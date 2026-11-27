@@ -93,7 +93,7 @@ enum AttnImpl : int { kAttnAuto = 0, kAttnSplit = 1, kAttnPerHead = 2 };
 // alone.  Also those cuda_bench and cuda_op_test exercise.
 inline constexpr int kMoeDp4aTypes[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XXS,
                                         FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_Q4_K,
-                                        FLYX_DT_GGML_NVFP4};
+                                        FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_MXFP4};
 #ifdef __CUDACC__
 __host__ __device__
 #endif
@@ -105,7 +105,8 @@ constexpr bool has_moe_dp4a_variants(int dtype) {
     case FLYX_DT_GGML_IQ2_XS:
     case FLYX_DT_GGML_IQ4_NL:
     case FLYX_DT_GGML_Q4_K:
-    case FLYX_DT_GGML_NVFP4: return true;
+    case FLYX_DT_GGML_NVFP4:
+    case FLYX_DT_GGML_MXFP4: return true;
     default: return false;
   }
 }
@@ -1348,7 +1349,8 @@ void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
                float norm_offset, float eps, double theta, int rot_dim, int nh, int nkv, int hd, int rows,
                const DevParams* P, int pos_sel, bool skip_if_noop, float* q_out, KvRef kv, cudaStream_t st,
                int pos_add = 0, const TreeRows* tree = nullptr, int strata_base = 0, CanvasKeys canvas = {},
-               MRoPE mrope = {});
+               MRoPE mrope = {},
+               const float* bias = nullptr);  // bias: added to the qkv row as read (at q_off, k_off, v_off: its layout)
 // The MTP layer's positions a draft step reads: its first src.sink positions and its last `window`,
 // [max(0, q - window + 1), q] (q = P->position + pos_add), of src (where src.slot_of says), K, V and their scales,
 // copied in order to dst's first rows; *P_out = *P but for the position at which an attention at pos_add reads
@@ -1370,10 +1372,11 @@ void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, 
 // (TreeRows); never the prefill kernels.
 // canvas (no tree, no window): a canvas pass's rows (CanvasKeys; base = P->start + 1 + pos_add), on the float32 kernels
 // at every length (attention_split's, never the tensor-core ones).
+// sinks [nh] (null: none): a logit per head in the denominator of each of its rows' softmax (gpt-oss).
 void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
-               CanvasKeys canvas = {});
+               CanvasKeys canvas = {}, const float* sinks = nullptr);
 size_t attention_partial_floats(int rows, int nh, int hd, int splits);
 // The inverse rotary frequencies of a (theta, rot_dim, yarn) tuple live in device memory, made once at load
 // with the kernels' own rope_inv. attn_prep and draft_ctx_kv can read the same bits without recomputing
@@ -1405,7 +1408,7 @@ void attention_split(const float* q, const kv16* Kc, const kv16* Vc, int nh, int
 void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial,
                      int splits, const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
-                     CanvasKeys canvas = {}, const SplitWindow& sw = SplitWindow{});
+                     CanvasKeys canvas = {}, const SplitWindow& sw = SplitWindow{}, const float* sinks = nullptr);
 bool attention_flash(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
                      int pos_add = 0);
@@ -1428,6 +1431,10 @@ struct FlashWindow {
   float* state = nullptr;  // [rows][nh][kFlashStateFloats(hd)]
   bool first = true, last = true;
   bool history = false;  // Every key in the window precedes the first query.
+  const float* sinks = nullptr;  // [nh]: attention()'s sinks, joining the last window's denominators
+  // A sliding window (attention()'s window, binary16 caches): a query at p attends to keys (p - sliding, p], held in
+  // a ring of `ring` slots (key p at p % ring; 0: at p); k_flash_prefill alone takes it.
+  int sliding = 0, ring = 0;
 };
 bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale, const DevParams* P,
                      const float* gate, int ld_gate, float* out, int ld_out, const Launch& L, int pos_add = 0,
@@ -2189,7 +2196,8 @@ __host__ __device__ constexpr size_t loop_row_floats(int rank) { return 2 * size
 void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, cudaStream_t st);
 // y[r][n] (+)= sum_k W[n][k] x[r][k] with the exact float32 values of W [N][K] (a sparse MoE's router, an
 // attention sink, a dynamic-tap projection, as rounds run them): an output a warp, its lanes 32 values of K apart in
-// order, then their tree.  A row has the same bits whatever rows run with it.
+// order, then their tree; where N <= 128 an output 8 warps, each every 8th run of K, their trees summed in order.  A
+// row has the same bits whatever rows run with it.
 void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                 cudaStream_t st);
 
@@ -2331,13 +2339,14 @@ size_t moe_a4_bytes(int rows, int K);
 // scale and e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.
 void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 // The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
-// the experts' NVFP4 planes, over sc's tasks of up to 64 pairs: paired (stacked gate|up, I_or_H = I): SiTU (fuse) or
-// both raw columns of each output; else the raw columns [pairs][ld_out] (gate|up) or the down projection into
-// down_buf's rows (is_down).  K % 128 == 0.
+// the experts' NVFP4 planes, over sc's tasks of up to 64 pairs: paired (stacked gate|up, I_or_H = I): mact's
+// activation (fuse; kernels.cuh MoeAct, its biases by the tasks' experts) or both raw columns of each output; else the
+// raw columns [pairs][ld_out] (gate|up) or the down projection into down_buf's rows (is_down).  K % 128 == 0.
 // out16 (is_down): the pairs in binary16 at out (MoeScratch::down16), each rounded once from its float32 value.
+struct MoeAct;
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
-              int top_k, float situ_beta, float situ_linear_beta, bool fuse, float* out, int ld_out,
-              const MoeScratch* sc, int max_tiles, const Launch& L, bool out16 = false);
+              int top_k, const MoeAct& mact, bool fuse, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
+              const Launch& L, bool out16 = false);
 // The rows of x in 8 bits where the expert GEMMs on packed blocks read them (sc.q8_a): a scale per 32 values and
 // the integers in place, not in round_q8_at's order; mins: also the scale times the sum of each 16 integers, which
 // a format with minima takes (moe_q8_mins).
@@ -2365,12 +2374,34 @@ struct L2Ranges {
   }
 };
 void l2_warm(const L2Ranges& r, cudaStream_t st);
+// logit_bias [E] (null: none): added to each row's logits before the gating (gpt-oss's router bias); bias shifts the
+// selection alone.
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
-               bool force_generic = false);
+               const float* logit_bias = nullptr, bool force_generic = false);
 // exact: situ_exact.h's sequence (moe_situ_exact) instead of tanhf and __expf.
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
                cudaStream_t st, bool exact = false);
+// The activation an expert's gate value g and up value u go through (kind a flyx_moe_act): SWIGLU silu(g) u; SITU
+// with a, b its betas; SWIGLU_OAI with a its alpha and b its limit.  bias (null: none): the experts' gate | up biases
+// [E, 2 I], gate's I then up's, added to g and u first.
+struct MoeAct {
+  int kind = FLYX_MOE_SWIGLU;
+  float a = 0.f, b = 0.f;
+  const float* bias = nullptr;
+};
+// Whether an activation is SwiGLU or SiTU with no biases: SiTU's two betas (moe_situ_beta, moe_situ_linear_beta: 0
+// for SwiGLU) say all of it, as the kernels taking betas (hybrid_finish, the CPU path, situ_rows) read it, and
+// moe_situ=exact's sequence applies to it.  The others (gpt-oss's clamped SwiGLU, gate|up biases) take a MoeAct.
+inline bool moe_act_base(const MoeAct& a) {
+  return !a.bias && (a.kind == FLYX_MOE_SWIGLU || a.kind == FLYX_MOE_SITU);
+}
+inline float moe_situ_beta(const MoeAct& a) { return a.kind == FLYX_MOE_SITU ? a.a : 0.f; }
+inline float moe_situ_linear_beta(const MoeAct& a) { return a.kind == FLYX_MOE_SITU ? a.b : 0.f; }
+// rows (r: a row and one of its experts, eidx[r]) of gate | up [2 I] -> act's activation [I]; SwiGLU and SiTU with
+// no biases (moe_act_base) as situ_rows writes them, exact as it takes it, the others with no exact form.
+void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const int* eidx, float* out, int ld_out,
+                  int rows, cudaStream_t st, bool exact = false);
 // The staged packed expert dp4a GEMMs' configurations (variants/candidates.toml, moe_dp4a), all with the same bits:
 // output columns a warp (gate/up pairs where the activation is fused) and K/32 units a lane has in flight; columns 0
 // and units 0, the original tiles, which every block type compiles (kMoeDp4aTypes compile the others).  _name:
@@ -2416,7 +2447,7 @@ bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScrat
 bool moe_round_q8_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 // gate_up over selected experts eidx [rows, top_k]: fuse_act=false writes [rows*top_k, 2*I];
-// fuse_act=true applies SiTU/SwiGLU in registers and writes [rows*top_k, I] (bit-identical to unfused + situ_rows).
+// fuse_act=true applies act in registers and writes [rows*top_k, I] (bit-identical to unfused + moe_act_rows).
 // act_bf16 (with fuse_act and moe_round_q8): the activations there in bf16, each rounded to nearest as staging
 // rounds it, not in out; storage of its own, as sc->bf16_a lies over the 8-bit rows this GEMM is reading.
 // Returns the rows a work tile holds of the grouping by expert it leaves in sc for all `rows` at once (0: none),
@@ -2425,9 +2456,10 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
 // (I % 32 == 0, and I % 128 == 0 when mins is true; bit-identical to swiglu followed by moe_stage_q8).
 void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st);
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-                float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
-                const Launch& L, bool q8_ready = false, bf16* act_bf16 = nullptr, const ExpertMat* W_up = nullptr);
-// Weighted down-projection: out[r, n] (=|+=) sum_{k=0..top_k-1} ew[r, k] * down_{eidx[r, k]}(act[r * top_k + k])[n].
+                const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
+                bool q8_ready = false, bf16* act_bf16 = nullptr, const ExpertMat* W_up = nullptr);
+// Weighted down-projection: out[r, n] (=|+=) sum_{k=0..top_k-1} ew[r, k] * (down_{eidx[r, k]}(act[r * top_k + k])[n]
+// + bias[eidx[r, k], n]) (bias [E, H], null: none).
 // act_bf16 (with moe_round_bf16_down): its input [rows*top_k, K] in bf16 already, read in place of act.
 // grouped: moe_gate_up's return for these eidx and rows, sc untouched since; its work tiles are taken where they are
 // the ones this GEMM would group (0: group them here).
@@ -2443,7 +2475,7 @@ bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int
                       const MoeScratch* sc, const Launch& L);
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
-              const bf16* act_bf16 = nullptr, int grouped = 0, bool q8_ready = false);
+              const bf16* act_bf16 = nullptr, int grouped = 0, const float* bias = nullptr, bool q8_ready = false);
 
 // Cold slots use a valid temporary expert until the CPU result replaces them.
 struct ResidentRoutes {
@@ -2586,13 +2618,14 @@ struct BankDispatch {
   BankRange range;
   bool defer_reduce = false;
 };
+// A bank's ids are its slots, not experts: biases (act.bias, the down's) on a bank are refused.
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-                     float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
-                     const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank,
-                     const ExpertMat* W_up = nullptr);
+                     const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
+                     bool q8_ready, bf16* act_bf16, BankRange bank, const ExpertMat* W_up = nullptr);
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
-                   const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch, bool q8_ready = false);
+                   const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch,
+                   const float* bias = nullptr, bool q8_ready = false);
 
 // ---- DSpark drafter kernels (dspark.cu) -----------------------------------------------------
 // Weighted sum of n_taps tapped features [rows, ld_feats] -> RMSNorm -> out [rows, H].

@@ -490,6 +490,9 @@ bool layer_major_takes(flyx_bmodel* m, std::string* why) {
     return no("every weight is resident: a pass stages nothing to share between sub-passes");
   if (m->layer_major_model_refusal) return no(m->layer_major_model_refusal);
   if (residual16_model(m)) return no("a bf16 residual");
+  for (const Block& blk : m->blocks)
+    if (const auto* a = std::get_if<AttnBlock>(&blk); a && (a->sinks || a->window))
+      return no("attention blocks' sinks or sliding windows (gpt-oss's)");
   return true;
 }
 
@@ -1027,6 +1030,15 @@ QsaShape qsa_shape(const flyx_bmodel* m, int kv) {
     if (const auto* a = std::get_if<AttnBlock>(&blk); a && a->kv == kv && a->index_state >= 0 && a->group > 0)
       return {a->group, a->budget / a->group};
   return {};
+}
+
+// Whether an attention block reads cache kv through a sliding window (AttnBlock::window: gpt-oss's).  attn_layer
+// writes a pass's rows into the window's ring before it attends, in one piece (rel_attn_layer and the drafters'
+// contexts write a wide pass's rows in sub-chunks), so a pass takes no more rows than the ring holds past the window.
+bool attn_window_ring(const flyx_bmodel* m, int kv) {
+  for (const Block& blk : m->blocks)
+    if (const auto* a = std::get_if<AttnBlock>(&blk); a && a->kv == kv && a->window > 0) return true;
+  return false;
 }
 
 // Whether that cache goes to host memory (BackendOptions::qsa_host): asked for, or (auto) where the layout puts
@@ -2076,6 +2088,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (b.swa_ring) {
       const int win = b.window > 0 ? b.window : k.window;
       s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, b.ring - win - b.sink));
+      // A temporary plan's passes (a prefill loan's) run as one only as far as the ring holds past the window.
+      if (attn_window_ring(m, int(s->kv.size())))
+        s->max_pass_rows = std::min(s->max_pass_rows, std::max(s->rows_cap, b.ring - win - b.sink));
     }
     // A QSA layer's K/V in host memory: on the device the positions below sink (every position a row that keeps all
     // its groups reads, the prompt's dense rows among them), the cache's slots (at least the most groups a tile reads:

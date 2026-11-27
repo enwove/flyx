@@ -44,11 +44,17 @@ void gemm_on_glu(const Lin& W, int N, int K, float* y, int ldy, int rows, bool a
   flyx::cuda::gemm_on_glu(W.w, W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
 }
 
+// Control projections read exact weights and float32 inputs in rounds of any width, in short prefill passes, and at
+// any length where they have 64 outputs or fewer (gpt-oss-20b's router of 32 experts: the tensor-core GEMM's tiles of
+// 64 rows leave the GPU all but idle there: at 145 rows 48 -> 15 us a layer, and its routing after it 50 -> 8 us, RTX
+// PRO 6000).  Larger prefill passes of the others use the usual bf16 GEMM (gemm below).
+bool gemm_takes_f32(const Lin& W, int N, int rows, const Launch& L) {
+  return (W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows || N <= 64);
+}
+
 void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
           const Launch& L) {
-  // Control projections read exact weights and float32 inputs in rounds of any width and in short prefill passes.
-  // Larger prefill passes use the usual bf16 GEMM below.
-  if ((W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows)) {
+  if (gemm_takes_f32(W, N, rows, L)) {
     log_shape(L.opt, "f32", N, K, rows);
     return linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);
   }

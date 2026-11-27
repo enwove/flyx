@@ -22,6 +22,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -565,6 +566,14 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
   lora(M, B.lora[FLYX_LIN_Q], h.data(), R, H, qw, qg.data());  // q's and the gate's rows, the weight's layout (open)
   lora(M, B.lora[FLYX_LIN_K], h.data(), R, H, nkv * hd, k.data());
   lora(M, B.lora[FLYX_LIN_V], h.data(), R, H, nkv * hd, v.data());
+  if (B.q_b >= 0 && B.gate) throw std::runtime_error("q biases on a gated attention block");
+  for (auto [bw, y, n] : {std::tuple{B.q_b, &qg, nh * hd}, {B.k_b, &k, nkv * hd}, {B.v_b, &v, nkv * hd}})
+    if (bw >= 0) {
+      const Vec& b = M->vec(bw);
+      for (int r = 0; r < R; ++r)
+        for (int c = 0; c < n; ++c) (*y)[size_t(r) * n + c] += b[size_t(c)];
+    }
+  const double* sinks = B.sinks >= 0 ? M->vec(B.sinks).data() : nullptr;
   Vec& KC = s->K[size_t(B.kv)][0];
   Vec& VC = s->V[size_t(B.kv)][0];
   Vec tmp(hd);
@@ -597,9 +606,16 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
     }
     for (int hh = 0; hh < nh; ++hh) {
       prep_head(M, B, B.q_norm, &qg[size_t(r) * qw + q_at(B, hh)], rope_pos, q.data(), p3);
-      attend(q.data(), selected.empty() ? KC.data() : selected_k.data(), selected.empty() ? VC.data() : selected_v.data(),
-             selected.empty() ? pos + 1 : int(selected.size()), nkv, hd, hh / (nh / nkv), 1.0 / std::sqrt(double(hd)),
-             &o[size_t(hh) * hd]);
+      const int from = B.window > 0 ? std::max(0, pos + 1 - B.window) : 0;  // a sliding window's first position
+      if (!selected.empty())
+        attend(q.data(), selected_k.data(), selected_v.data(), int(selected.size()), nkv, hd, hh / (nh / nkv),
+               1.0 / std::sqrt(double(hd)), &o[size_t(hh) * hd]);
+      else if (sinks)
+        attend_range_sink(q.data(), KC.data(), VC.data(), from, pos + 1, nkv, hd, hh / (nh / nkv),
+                          1.0 / std::sqrt(double(hd)), sinks[hh], &o[size_t(hh) * hd]);
+      else
+        attend_range(q.data(), KC.data(), VC.data(), from, pos + 1, nkv, hd, hh / (nh / nkv),
+                     1.0 / std::sqrt(double(hd)), &o[size_t(hh) * hd]);
     }
     if (B.gate)
       for (int hh = 0; hh < nh; ++hh) {
@@ -608,6 +624,8 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
       }
     lin(M, B.o, o.data(), 1, nh * hd, H, y.data(), R);
     lora(M, B.lora[FLYX_LIN_O], o.data(), 1, nh * hd, H, y.data());
+    if (B.o_b >= 0)
+      for (int c = 0; c < H; ++c) y[c] += M->vec(B.o_b)[size_t(c)];
     for (int c = 0; c < H; ++c) {
       auto& dst = s->x[size_t(r) * H + c];
       dst = B.body_only ? y[c] : residual_add(M, R, dst, y[c]);
@@ -796,9 +814,17 @@ void rel_attn_mixer(RefSeq* s, const flyx_rel_attn_block& B, bool verify) {
 
 void moe_row(const RefModel* M, const flyx_moe_block& B, const double* hr, double* dst, int gemm_rows) {
   const int H = B.hidden, I = B.inter, E = B.n_experts, K = B.top_k;
+  if ((B.gate_up >= 0) == (B.gate >= 0) || (B.gate >= 0) != (B.up >= 0))
+    throw std::runtime_error("an MoE block names its gate and up fused or apart, one way");
+  if (B.act == FLYX_MOE_SITU ? !(B.situ_beta > 0.f) : B.act != FLYX_MOE_SWIGLU && B.act != FLYX_MOE_SWIGLU_OAI)
+    throw std::runtime_error("an MoE block's activation out of range");
   Vec r_logits(static_cast<size_t>(E));
   lin(M, B.router, hr, 1, H, E, r_logits.data(), gemm_rows);
+  if (B.router_logit_b >= 0)
+    for (int e = 0; e < E; ++e) r_logits[size_t(e)] += M->vec(B.router_logit_b)[size_t(e)];
   const double* r_bias = B.router_bias >= 0 ? M->vec(B.router_bias).data() : nullptr;
+  // an expert's bias row (b [E, n]), none where the block names none
+  auto bias = [&](int bw, int e, int n) { return bw >= 0 ? M->vec(bw).data() + size_t(e) * size_t(n) : nullptr; };
   std::vector<int32_t> eidx(static_cast<size_t>(K));
   Vec ew(static_cast<size_t>(K)), gu(static_cast<size_t>(2 * I)), act(static_cast<size_t>(I)),
       down_out(static_cast<size_t>(H));
@@ -806,16 +832,25 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* hr, doubl
             ew.data());
   std::fill_n(dst, H, 0.0);
   for (int k = 0; k < K; ++k) {
-    if (B.separate_gate_up) {
-      lin_expert(M, B.gate, eidx[k], hr, H, I, gu.data(), gemm_rows);
-      lin_expert(M, B.up, eidx[k], hr, H, I, gu.data() + I, gemm_rows);
+    const int e = eidx[size_t(k)];
+    if (B.gate_up >= 0) {
+      lin_expert(M, B.gate_up, e, hr, H, 2 * I, gu.data(), gemm_rows);
     } else {
-      lin_expert(M, B.gate_up, eidx[k], hr, H, 2 * I, gu.data(), gemm_rows);
+      lin_expert(M, B.gate, e, hr, H, I, gu.data(), gemm_rows);
+      lin_expert(M, B.up, e, hr, H, I, gu.data() + I, gemm_rows);
     }
-    for (int i = 0; i < I; ++i)
-      act[size_t(i)] = B.situ_beta > 0.f ? situ(gu[size_t(i)], gu[size_t(I + i)], B.situ_beta, B.situ_linear_beta)
-                                         : silu(gu[size_t(i)]) * gu[size_t(I + i)];
-    lin_expert(M, B.down, eidx[size_t(k)], act.data(), I, H, down_out.data(), gemm_rows);
+    for (auto [b, off] : {std::pair{bias(B.gate_b, e, I), 0}, {bias(B.up_b, e, I), I}})
+      if (b)
+        for (int i = 0; i < I; ++i) gu[size_t(off + i)] += b[i];
+    for (int i = 0; i < I; ++i) {
+      const double g = gu[size_t(i)], u = gu[size_t(I + i)];
+      act[size_t(i)] = B.act == FLYX_MOE_SITU ? situ(g, u, B.situ_beta, B.situ_linear_beta)
+                       : B.act == FLYX_MOE_SWIGLU_OAI ? swiglu_oai(g, u, B.act_alpha, B.act_limit)
+                                                      : silu(g) * u;
+    }
+    lin_expert(M, B.down, e, act.data(), I, H, down_out.data(), gemm_rows);
+    if (const double* b = bias(B.down_b, e, H))
+      for (int c = 0; c < H; ++c) down_out[size_t(c)] += b[c];
     const double w = ew[size_t(k)];
     for (int c = 0; c < H; ++c) dst[c] += w * down_out[size_t(c)];
   }

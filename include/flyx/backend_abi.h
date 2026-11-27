@@ -57,8 +57,10 @@ extern "C" {
  * ABI 83: flyx_seq_size::pinned and optional flyx_backend_api::host_pinned (the page-locked memory a session takes, and
  *         what the process holds and may hold in all).
  * ABI 84: flyx_open_options::file_reads (flyx_file_reads: the core's unbuffered reads of the model file at load).
- * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused). */
-#define FLYX_BACKEND_ABI_VERSION 85u
+ * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused).
+ * ABI 86: flyx_attn_block's q/k/v/o biases, sinks and window; flyx_moe_block's act (flyx_moe_act), act_alpha /
+ *         act_limit, gate and up apart and stacked at load, gate_b / up_b / down_b and router_logit_b (gpt-oss). */
+#define FLYX_BACKEND_ABI_VERSION 86u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -433,6 +435,13 @@ typedef struct {
   int32_t group_size, token_budget, index_state;
   flyx_norm index_q_norm, index_k_norm;
   flyx_rope_yarn yarn;                 /* ABI 77: YaRN rotary scaling (factor <= 1.0: plain RoPE) */
+  /* ABI 86 (gpt-oss): biases added to q, k, v and o's outputs (-1: none); sinks [n_heads]: a logit per head in the
+   * denominator of every softmax of that head, its value read by none (-1: none); window: 0, every position up to
+   * the query's, or > 0, the window positions up to it (the query's own included), its K/V state then a ring of
+   * that window (flyx_state.window). */
+  int32_t q_b, k_b, v_b, o_b;
+  int32_t sinks;
+  int32_t window;
 } flyx_attn_block;
 
 /* Gated delta net, as ops/ops.h: from h = norm(x), mixed = qkv(h) through
@@ -811,9 +820,15 @@ typedef struct {
   int32_t kv, sconv;                   /* state indices: FLYX_STATE_KV and FLYX_STATE_SHORTCONV */
 } flyx_rel_attn_block;
 
+/* An expert's activation on its gate and up rows (ABI 86).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's
+ * (situ_beta, situ_linear_beta).  SWIGLU_OAI (gpt-oss): g = min(gate, act_limit), u = clamp(up, -act_limit,
+ * act_limit), (u + 1) * g * sigmoid(act_alpha * g).  ops/activation/ref.h. */
+typedef enum { FLYX_MOE_SWIGLU = 0, FLYX_MOE_SITU = 1, FLYX_MOE_SWIGLU_OAI = 2 } flyx_moe_act;
+
 /* Sparse Mixture-of-Experts block (ABI 45): optional depth-residual mix and cross-pass FFN controller,
  * RMSNorm, F32 router (softmax or sigmoid + optional bias), top-k routing with optional normalization & scale,
- * 3D fused gate_up [E, 2*I, H] + SiTU (situ_beta > 0) or SwiGLU + 3D down [E, H, I], optional post-FFN shortconv. */
+ * 3D gate and up [E, I, H] (fused [E, 2*I, H], or apart, ABI 86) + the activation + 3D down [E, H, I], optional
+ * post-FFN shortconv. */
 typedef struct {
   int32_t hidden, inter, n_experts, top_k, conv;
   int32_t gating;                      /* 0 = softmax, 1 = sigmoid */
@@ -827,6 +842,8 @@ typedef struct {
   int32_t loop_rank;                   /* 0 on pass 0 */
   int32_t loop_ctrl_down, loop_ctrl_gain, loop_ctrl_forget;
   int32_t sconv, sconv_offset;         /* FLYX_STATE_SHORTCONV index and channel offset */
+  /* gate_up -1: gate and up apart as two [E, I, H] weights; separate_gate_up runs them as two GEMMs, each in its
+   * own dtype, else they are stacked at load into one [E, 2*I, H]. */
   int32_t body_only, separate_gate_up, gate, up;
   int32_t has_shared, shared_inter, shared_gate, shared_up, shared_down, shared_router;
   /* ABI 66: optional routing count prior per expert, [n_experts] non-negative counts
@@ -834,6 +851,13 @@ typedef struct {
    * NULL = none).  Used only as an initial placement hint for expert offloading; never
    * affects math.  Model-owned until close (matching flyx_ple_block::multipliers). */
   const uint16_t* expert_prior;
+  /* ABI 86 (gpt-oss): the activation (flyx_moe_act) and SWIGLU_OAI's alpha and limit; biases added to an expert's
+   * gate, up ([E, I]) and down ([E, H]) outputs (-1: none); router_logit_b [E] added to the router's logits before
+   * the gating (router_bias shifts the selection alone). */
+  int32_t act;
+  float act_alpha, act_limit;
+  int32_t gate_b, up_b, down_b;
+  int32_t router_logit_b;
 } flyx_moe_block;
 
 /* One layer of a DSpark parallel block drafter (ABI 45): per-layer context tap mix + K/V projection,

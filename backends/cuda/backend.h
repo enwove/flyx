@@ -207,8 +207,9 @@ inline void destroy_side(SideStream& s) {
 //                         fusion=0 and round_glu=0, whose producers round their own outputs per 32)
 //   act_fp4=1|2           measurement: inputs first rounded as NVFP4 (1) or MXFP8 (2) activations would be
 //   moe_dp4a=default|original|1x1|1x2|2x1|2x2|4x1|4x2  measurement: every staged IQ3_XXS, IQ2_S, IQ2_XXS,
-//                         IQ2_XS, IQ4_NL and Q4_K expert dp4a GEMM in one configuration (variants/candidates.toml,
-//                         moe_dp4a): columns per warp x K/32 units in flight per lane, a fused column a gate/up pair;
+//                         IQ2_XS, IQ4_NL, Q4_K and MXFP4 expert dp4a GEMM in one configuration
+//                         (variants/candidates.toml, moe_dp4a): columns per warp x K/32 units in flight per lane, a
+//                         fused column a gate/up pair;
 //                         these specialize one-row grouped tiles.  default: the tables' rules (moe_gate_up) for fused
 //                         gate|up GEMMs, the original tiles elsewhere; original: those tiles everywhere.  A release
 //                         build compiles non-original configurations only for fused gate|up in the row bands and
@@ -473,6 +474,9 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
 void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
 // Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
+// Whether gemm takes the exact float32 weights of a control projection (Lin::round) for these rows (linear_f32), which
+// read float32 rows: no producer writes bf16 rows for it.
+bool gemm_takes_f32(const Lin& W, int N, int rows, const Launch& L);
 // A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L);
@@ -1349,8 +1353,9 @@ struct flyx_seq {
   // prefill loan's, runs as one up to max_pass_rows).
   int max_ctx = 0, cap = 0, rows_cap = 0, pass_cap = 0;
   // The most rows one pass run as one takes on this session (a pageable K/V layer's ring of slots holds that many,
-  // beside its recent window), and the most rows a pass may run past its intra-pass snapshot before a window ring wraps
-  // over the window there: what seq_limits reports, each at least rows_cap.
+  // beside its recent window, and an attention block's window ring past the window), and the most rows a pass may run
+  // past its intra-pass snapshot before a window ring wraps over the window there: what seq_limits reports, each at
+  // least rows_cap.
   int max_pass_rows = flyx::cuda::kMaxPrefillRows;
   int ring_snap_cap = flyx::cuda::kMaxPrefillRows;
   cudaStream_t st = nullptr;

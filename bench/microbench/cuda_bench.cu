@@ -271,11 +271,13 @@ void bench_moe_projection(int dtype, bool down) {
           moe_down(rounds_kind == kNvfp4RoundsMma ? x : act_f32, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc,
                    launch, rounds_kind == kNvfp4RoundsMma ? act : nullptr);
         else if (nvfp4)
-          moe_gate_up(act_f32, K, W, eidx, rows, top, I, K, 6.f, 8.f, true, gu_out, I, &sc, launch, q8, nullptr);
+          moe_gate_up(act_f32, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, gu_out, I, &sc,
+                      launch, q8, nullptr);
         else if (down)
           moe_down(x, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch, nullptr);
         else
-          moe_gate_up(x, K, W, eidx, rows, top, I, K, 6.f, 8.f, true, nullptr, I, &sc, launch, true, act);
+          moe_gate_up(x, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, nullptr, I, &sc, launch,
+                      true, act);
       }
       CK(cudaStreamEndCapture(st, &graph));
       CK(cudaGraphInstantiate(&exec, graph, 0));
@@ -468,7 +470,7 @@ void bench_moe_prefill(int argc, char** argv) {
     {
       auto call = [&] {
         if (down) moe_down(act, I, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch);
-        else moe_gate_up(x, H, W, eidx, rows, top, I, K, 6.f, 8.f, true, gu_out, I, &sc, launch);
+        else moe_gate_up(x, H, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, gu_out, I, &sc, launch);
       };
       CK(cudaStreamSynchronize(st));
       double ms = 0;

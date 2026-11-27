@@ -228,6 +228,7 @@ int Decoder::attn_block(const std::string& p, int ratio, bool draft, const GgufM
   auto& a = b.attn;
   a.body_only = hc_ ? 1 : 0;
   a.norm = input_norm(p + "attn_norm.weight", eps);
+  a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
   a.hidden = h_;
   a.n_heads = m.count("attention.head_count");
   a.n_kv = m.count("attention.head_count_kv");
@@ -368,6 +369,7 @@ int Decoder::moe_block(const std::string& p, const GgufMeta& m, double eps) {
   f.body_only = hc_ ? 1 : 0;
   f.norm.w = f.router_bias = f.res_query = f.post_conv = f.sconv = -1;
   if (!hc_) f.norm = tables_.norm(ffn_norm_name(p), h_, 0, eps);
+  f.gate_b = f.up_b = f.down_b = f.router_logit_b = -1;
   f.n_experts = m.count("expert_count");
   f.top_k = m.count("expert_used_count");
   f.inter = m.count("expert_feed_forward_length");
@@ -401,6 +403,7 @@ int Decoder::moe_block(const std::string& p, const GgufMeta& m, double eps) {
     f.up = tables_.weight(p + "ffn_up_exps.weight", {f.n_experts, f.inter, h_});
     f.gate_up = -1;
   } else {
+    f.gate = f.up = -1;
     f.gate_up = tables_.weight(p + "ffn_gate_up_exps.weight", {f.n_experts, product(2, f.inter), h_});
   }
   f.down = tables_.weight(p + "ffn_down_exps.weight", {f.n_experts, h_, f.inter});

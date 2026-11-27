@@ -7,6 +7,7 @@
 //   cuda_op_test --filter shortconv_res_mix_norm    fused sublayer boundaries
 //   cuda_op_test --filter inkling2_rel_attn         relative attention and its K/V preparation
 //   cuda_op_test --filter inkling2_moe              MoE routing, expert GEMMs and their dp4a configurations
+//   cuda_op_test --filter gpt_oss                   gpt-oss's experts, attention sinks and windows, YaRN
 //
 // Inputs are random; weights and caches go through bf16 on both sides, so
 // the remaining difference is float32 arithmetic (and bf16 activations in the
@@ -64,12 +65,13 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
+    if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
   }
   if (argc != 1 && !filtered_test) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|qsa|blocks|hc]\n");
+                 "separate_gate_up|hybrid_gate_up|qsa|blocks|hc|gpt_oss]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -287,5 +289,6 @@ int main(int argc, char** argv) {
   test_moe_separate_gate_up();
   test_hybrid_gate_up();
   test_dspark();
+  test_gpt_oss();
   return report_result();
 }

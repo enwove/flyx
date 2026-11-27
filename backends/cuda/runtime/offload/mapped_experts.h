@@ -50,6 +50,9 @@ struct MappedExpertPair {
   std::pair<int, int> weights{-1, -1};  // the gate|up (or gate) and down weights
   int hidden = 0, top_k = 0;  // the block's; the hybrid's calibration routes its visits
   float situ_beta = 0.f, situ_linear_beta = 0.f;
+  // Its activation SwiGLU or SiTU with no gate|up biases (kernels.cuh moe_act_base), which the hybrid's finish applies
+  // (k_hybrid_finish, SiTU's two betas): the hybrid takes none of a layer of another's experts (the clamped SwiGLU).
+  bool base_act = true;
   // The hybrid cold experts (expert_hybrid, weight-offload.md): [n_experts] by physical slot, the CPU's workers can
   // read every page of the expert's gate|up (ExpertAddressSpace::cpu_readable); null where this layer hands the CPU
   // none.  How many of a visit's candidates the CPU takes, by their count: for rounds of fewer than four rows and of

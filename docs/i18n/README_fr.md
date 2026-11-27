@@ -169,7 +169,7 @@ print(reply["content"])
 
 | Dimension | Pris en charge | Notes |
 |---|---|---|
-| Architectures | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, texte et vision), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, MoE clairsemé), Llama (MiniCPM5-1B) | Llama uniquement depuis `.flyx` |
+| Architectures | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, texte et vision), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, MoE clairsemé), gpt-oss-20b / 120b (`gpt-oss`, MoE clairsemé, GGUF), Llama (MiniCPM5-1B) | Llama uniquement depuis `.flyx` |
 | Drafters spéculatifs | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, recherche dans le prompt | MTP et DSpark s'attachent automatiquement ; DFlash2, DFlash, DSpine et EAGLE-4 sont des fichiers compagnons (`--drafter-file`, ou **Draft with it** dans le tableau de bord) |
 | Vision | Entrée d'images avec un projecteur `mmproj`, récupéré automatiquement depuis le dépôt Hub du modèle | Qwen3.5 / Qwen3.8 / Qwen4Exp / Inkling-2-Mini |
 | Formats de modèle | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4) ; `.flyx` (BF16, NVFP4 ; format 2 avec adaptateurs LoRA propres à la cible, V-LoRA, exécutés sans fusion ; drafter DV activé uniquement via `--drafter dv`, [conception](../design/dv.md)) | Placez tous les fragments d’un GGUF dans le même dossier. |

@@ -577,6 +577,7 @@ void hybrid_share_accounting() {
   mb.down = 4;
   mb.post_conv = mb.res_query = mb.sconv = -1;
   mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  mb.gate = mb.up = mb.gate_b = mb.up_b = mb.down_b = mb.router_logit_b = -1;
   blocks[2].kind = FLYX_BLOCK_HEAD;
   blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
 
@@ -663,6 +664,7 @@ void generic_expert_prior() {
   mb.down = 4;
   mb.post_conv = mb.res_query = mb.sconv = -1;
   mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  mb.gate = mb.up = mb.gate_b = mb.up_b = mb.down_b = mb.router_logit_b = -1;
   mb.expert_prior = prior.data();
   blocks[2].kind = FLYX_BLOCK_HEAD;
   blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
@@ -850,6 +852,7 @@ void mapped_plane_alignment() {
   mb.down = 5;
   mb.post_conv = mb.res_query = mb.sconv = -1;
   mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  mb.gate_b = mb.up_b = mb.down_b = mb.router_logit_b = -1;
   blocks[2].kind = FLYX_BLOCK_HEAD;
   blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 6, V, 0.f, 0};
 
@@ -1258,9 +1261,9 @@ void single_row_bank_and_gather() {
     const int ld = fuse_act ? I : full.N;
     CK(cudaMemset(ref_gu, 0xcd, size_t(top_k) * ld * sizeof(float)));
     CK(cudaMemset(bank_gu, 0xcd, size_t(top_k) * ld * sizeof(float)));
-    moe_gate_up(x_d, K, full, ids_d, 1, top_k, I, K, 0.f, 0.f, fuse_act, ref_gu, ld, &sc, L);
-    moe_bank_gate_up(x_d, K, lo_m, ids_d, 1, top_k, I, K, 0.f, 0.f, fuse_act, bank_gu, ld, &sc, L, false, nullptr, lo);
-    moe_bank_gate_up(x_d, K, hi_m, ids_d, 1, top_k, I, K, 0.f, 0.f, fuse_act, bank_gu, ld, &sc, L, false, nullptr, hi);
+    moe_gate_up(x_d, K, full, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, ref_gu, ld, &sc, L);
+    moe_bank_gate_up(x_d, K, lo_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L, false, nullptr, lo);
+    moe_bank_gate_up(x_d, K, hi_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L, false, nullptr, hi);
     check_equal(ref_gu, bank_gu, size_t(top_k) * ld, label);
 
     CK(cudaMemset(ref_down, 0, K * sizeof(float)));
@@ -1597,6 +1600,7 @@ void refused_page_moves() {
   mb.down = 4;
   mb.post_conv = mb.res_query = mb.sconv = -1;
   mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  mb.gate = mb.up = mb.gate_b = mb.up_b = mb.down_b = mb.router_logit_b = -1;
   blocks[2].kind = FLYX_BLOCK_HEAD;
   blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
 
@@ -1707,6 +1711,7 @@ int probe_refused_main() {
   b.moe.router = 2;
   b.moe.router_bias = -1;
   b.moe.down = 1;
+  b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
   flyx_model_desc d{};
   d.weights = weights;
   d.n_weights = 3;
@@ -2792,6 +2797,7 @@ void dense_stream_before_cpu_path() {
     a.attn.o = add(&square);
     a.attn.hidden = a.attn.head_dim = h;
     a.attn.n_heads = a.attn.n_kv = 1;
+    a.attn.q_b = a.attn.k_b = a.attn.v_b = a.attn.o_b = a.attn.sinks = -1;
     blocks.push_back(a);
     flyx_block f{};
     f.kind = FLYX_BLOCK_MLP;
@@ -2809,6 +2815,7 @@ void dense_stream_before_cpu_path() {
     b.top_k = 4;
     b.router_bias = -1;
     b.post_conv = b.res_query = b.sconv = -1;
+    b.gate_b = b.up_b = b.down_b = b.router_logit_b = -1;
     b.gate_up = add(&gate);
     b.down = add(&down);
     blocks.push_back(e);
@@ -2850,6 +2857,7 @@ void route_budget_and_ticket() {
     b.top_k = 4;
     b.router_bias = -1;
     b.post_conv = b.res_query = b.sconv = -1;
+    b.gate = b.up = b.gate_b = b.up_b = b.down_b = b.router_logit_b = -1;
     b.gate_up = int(weights.size());
     weights.push_back({&gate});
     b.down = int(weights.size());
@@ -3009,10 +3017,12 @@ void route_budget_and_ticket() {
     sblk.moe.router = 0;
     sblk.moe.router_bias = -1;
     sblk.moe.post_conv = sblk.moe.res_query = sblk.moe.sconv = -1;
+    sblk.moe.gate_up = -1;
     sblk.moe.separate_gate_up = 1;
     sblk.moe.gate = 1;
     sblk.moe.up = 2;
     sblk.moe.down = 3;
+    sblk.moe.gate_b = sblk.moe.up_b = sblk.moe.down_b = sblk.moe.router_logit_b = -1;
     flyx_model_desc sdesc{};
     sdesc.hidden = sh;
     sdesc.vocab = 64;
@@ -3107,6 +3117,7 @@ void router_f32_estimates() {
     b.moe.router = 2;
     b.moe.router_bias = -1;
     b.moe.down = 1;
+    b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
     flyx_model_desc d{};
     d.weights = weights;
     d.n_weights = 3;
@@ -3149,6 +3160,7 @@ void router_f32_estimates() {
   b.moe.router = 2;
   b.moe.router_bias = -1;
   b.moe.down = 1;
+  b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
   flyx_model_desc d{};
   d.weights = weights;
   d.n_weights = 3;
@@ -3263,6 +3275,7 @@ void expert_estimates() {
     b.moe.router = 2;
     b.moe.router_bias = -1;
     b.moe.down = 1;
+    b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
     flyx_model_desc d{};
     d.weights = weights;
     d.n_weights = 3;
@@ -3427,6 +3440,7 @@ void cold_archive_bounce() {
     b.moe.down = 3 * l + 1;
     b.moe.router = 3 * l + 2;
     b.moe.router_bias = -1;
+    b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
   }
   flyx_model_desc d{};
   d.weights = weights.data();
@@ -3512,6 +3526,7 @@ void ple_beside_offload() {
   b.moe.router = 2;
   b.moe.router_bias = -1;
   b.moe.down = 1;
+  b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
   flyx_model_desc d{};
   d.weights = weights;
   d.n_weights = 4;
@@ -4107,6 +4122,7 @@ void env_aliases() {
     for (int i = 0; i < 2; ++i) {
       blocks[i].kind = FLYX_BLOCK_MOE;
       blocks[i].moe.gate_up = 2 * i, blocks[i].moe.down = 2 * i + 1, blocks[i].moe.gate = blocks[i].moe.up = -1;
+      blocks[i].moe.gate_b = blocks[i].moe.up_b = blocks[i].moe.down_b = blocks[i].moe.router_logit_b = -1;
     }
     flyx_model_desc desc{};
     desc.n_weights = 4, desc.weights = weights, desc.n_blocks = 2, desc.blocks = blocks;
@@ -4183,6 +4199,7 @@ void env_aliases() {
     sep_block.moe.gate = 0;
     sep_block.moe.up = 1;
     sep_block.moe.down = 2;
+    sep_block.moe.gate_b = sep_block.moe.up_b = sep_block.moe.down_b = sep_block.moe.router_logit_b = -1;
     flyx_model_desc sep_desc{};
     sep_desc.n_weights = 3;
     sep_desc.weights = sep_weights;
@@ -4882,6 +4899,7 @@ void resolve_expert_path_guards() {
   blk.moe.router = 2;
   blk.moe.router_bias = -1;
   blk.moe.gate = blk.moe.up = -1;
+  blk.moe.gate_b = blk.moe.up_b = blk.moe.down_b = blk.moe.router_logit_b = -1;
   flyx_model_desc desc{};
   desc.n_weights = 3;
   desc.weights = weights;
@@ -5408,6 +5426,7 @@ void separate_gate_up_cpu_offload() {
   mb.down = 5;
   mb.post_conv = mb.res_query = mb.sconv = -1;
   mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  mb.gate_b = mb.up_b = mb.down_b = mb.router_logit_b = -1;
   blocks[2].kind = FLYX_BLOCK_HEAD;
   blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 6, V, 0.f, 0};
 
@@ -5879,6 +5898,7 @@ void cold_planes_drop_copy() {
       b.moe.down = 3 * l + 1;
       b.moe.router = 3 * l + 2;
       b.moe.router_bias = -1;
+      b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
     }
     flyx_model_desc d{};
     d.weights = weights.data();
@@ -6204,6 +6224,7 @@ void cpu_profile_estimate_parity(bool plans_only = false) {
     mb.down = down;
     mb.post_conv = mb.res_query = mb.sconv = -1;
     mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+    mb.gate_b = mb.up_b = mb.down_b = mb.router_logit_b = -1;
     return b;
   };
 
@@ -6670,6 +6691,7 @@ void probe_fatal_cuda_error_routing() {
   blocks[1].moe.router = 4;
   blocks[1].moe.router_bias = -1;
   blocks[1].moe.gate = blocks[1].moe.up = -1;
+  blocks[1].moe.gate_b = blocks[1].moe.up_b = blocks[1].moe.down_b = blocks[1].moe.router_logit_b = -1;
   blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
   blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
   blocks[2].kind = FLYX_BLOCK_HEAD;
@@ -6743,6 +6765,7 @@ void host_commit_guard_all_formats_and_profiled_auto() {
     blk.moe.router = 2;
     blk.moe.router_bias = -1;
     blk.moe.gate = blk.moe.up = -1;
+    blk.moe.gate_b = blk.moe.up_b = blk.moe.down_b = blk.moe.router_logit_b = -1;
     flyx_model_desc d{};
     d.hidden = H;
     d.weights = weights;
@@ -6807,6 +6830,7 @@ void host_commit_guard_all_formats_and_profiled_auto() {
       blks[l].moe.router = 3 * l + 2;
       blks[l].moe.router_bias = -1;
       blks[l].moe.gate = blks[l].moe.up = -1;
+      blks[l].moe.gate_b = blks[l].moe.up_b = blks[l].moe.down_b = blks[l].moe.router_logit_b = -1;
       blks[l].moe.expert_prior = l == 0 ? prior0 : prior1;
     }
     flyx_model_desc d{};
@@ -6929,6 +6953,7 @@ void estimate_cold_path_and_fallback_routes() {
   blocks[1].moe.router = 4;
   blocks[1].moe.router_bias = -1;
   blocks[1].moe.gate = blocks[1].moe.up = -1;
+  blocks[1].moe.gate_b = blocks[1].moe.up_b = blocks[1].moe.down_b = blocks[1].moe.router_logit_b = -1;
   blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
   blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
   blocks[1].moe.expert_prior = prior;
@@ -7043,6 +7068,7 @@ void ticket_handoff_probe_eligibility() {
   blocks[1].moe.router = 4;
   blocks[1].moe.router_bias = -1;
   blocks[1].moe.gate = blocks[1].moe.up = -1;
+  blocks[1].moe.gate_b = blocks[1].moe.up_b = blocks[1].moe.down_b = blocks[1].moe.router_logit_b = -1;
   blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
   blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
   blocks[2].kind = FLYX_BLOCK_HEAD;

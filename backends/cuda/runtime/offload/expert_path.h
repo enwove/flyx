@@ -110,7 +110,9 @@ void expert_path_times(const PathRates& r, int round_rows, double* mapped, doubl
 void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu);
 
 // Whether NVFP4 planes (GGUF NVFP4 experts) hold at least half of the bytes of the model's offloadable experts, gate|up
-// and down, and some experts are left past the residency cap.
+// and down, and some experts are left past the residency cap: the layers the CPU path computes (a stored gate|up, or
+// gate and up run apart, of SiTU or SwiGLU with no expert bias; the others keep every expert on the GPU off mapped
+// pages).
 bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts);
 // Fraction of cold expert bytes held by hybrid-eligible gate|up (or gate + up) projections vs total cold expert bytes
 // across MoE blocks under mapped_cold_split placement; ineligible gate|up bytes are charged to the serial bucket so
@@ -118,9 +120,10 @@ bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts);
 double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool packed_blocks = true, int rounds = 2);
 
 // Whether the model's routed experts are an NVFP4 expert file's: every MoE block's gate|up (or gate and up) and down
-// GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after).  Not a file of
-// other GGML blocks beside them (UD-Q2_K_XL, whose downs are NVFP4 in 11 layers), nor one of Q8_0 experts alone, nor
-// flyx's own NVFP4 planes (FLYX_DT_NVFP4, which the CPU path's GPU order does not read).
+// GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after), its activation
+// SwiGLU or SiTU with no expert bias (not gpt-oss's).  Not a file of other GGML blocks beside them (UD-Q2_K_XL, whose
+// downs are NVFP4 in 11 layers), nor one of Q8_0 experts alone, nor flyx's own NVFP4 planes (FLYX_DT_NVFP4, which the
+// CPU path's GPU order does not read).
 // With the packed-blocks option supplied, also require Q8_0 experts to remain packed and take Q8 inputs.
 bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_blocks = std::nullopt);
 // The NVFP4 decode options a load leaves to auto (option values "auto", the default; resolve_nvfp4_decode in
