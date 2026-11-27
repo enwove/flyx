@@ -497,6 +497,12 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     s->staged(s->position + n);
     ring_wrote(s, s->position, s->position + n);  // its context rows, counted first: a pass that fails wrote some
     forward(ps);
+    if (s->route_error) {
+      int invalid = 0;
+      CK(cudaMemcpyAsync(&invalid, s->route_error, sizeof(invalid), cudaMemcpyDeviceToHost, s->st));
+      sync_stream(s);
+      if (invalid) throw std::runtime_error("invalid MoE router expert ID");
+    }
     s->flush_page_prefill(s->position, n);
     s->snap_pos = s->pass_snap;
     s->pass_snap = -1;
@@ -1741,13 +1747,16 @@ RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
 
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n) {
-  if (n < 1) return fail("launch_batch: no sequences");
-  if (!plans || !seqs || !gens) return fail("launch_batch: missing inputs");
+  if (!plans || !seqs || !gens || n < 1 || n > FLYX_MAX_ROWS) return fail("launch_batch: invalid batch");
+  for (int i = 0; i < n; ++i) {
+    if (!seqs[i]) return no_sequence("launch_batch");
+    if (!plans[i] || seqs[i]->m != plans[i]->m) return fail("launch_batch: invalid plan");
+  }
   if (n == 1) return launch(plans[0], seqs[0], gens[0]);
-  if (!seqs[0]) return no_sequence("launch_batch");
   flyx_bmodel* m = seqs[0]->m;
   auto validate = [&](int i) {
-    if (!seqs[i] || seqs[i]->m != m) return fail("launch_batch: sequences of different models");
+    if (plans[i]->phase != FLYX_PHASE_ROUND || seqs[i]->m != m)
+      return fail("launch_batch: round plans of the sequences' model");
     for (int j = 0; j < i; ++j)
       if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
     return validate_round(plans[i], seqs[i], gens[i]);
@@ -1826,7 +1835,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     };
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
-    if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->opt.graphs) {
+    if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs()) {
       // Only capture once a batch key repeats enough to amortize graph instantiation cost.
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];
