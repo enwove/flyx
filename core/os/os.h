@@ -26,6 +26,8 @@ class MappedFile {
   // time when they are first touched.  It may return before they are read (Linux) or after (Windows).
   void read_ahead(size_t offset, size_t len) const;
   bool read_at(uint64_t offset, void* dst, size_t bytes) const;
+  // Reclaim clean resident pages of this read-only mapping. Its address and file contents stay valid.
+  void release_pages() const;
 
  private:
   const uint8_t* data_ = nullptr;
