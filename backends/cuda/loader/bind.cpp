@@ -811,7 +811,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu);
     f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down);
     if (plan.direct && plan.hot[b.gate_up] < b.n_experts)
-      L.model()->offload->mapped_experts().attach(L.model(), f, b.gate_up, b.down);
+      L.model()->offload->mapped_experts().attach(L.model(), f, b.gate_up, b.down, plan.hot[b.gate_up]);
   }
   if (b.has_shared) {
     f.shared_inter = b.shared_inter;
