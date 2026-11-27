@@ -89,6 +89,10 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
       std::fprintf(stderr, "error: %s\n", error.c_str()), std::exit(2);
   } else if (a == "--ple-hot-mb") {
     eo->ple_hot_bytes = uint64_t(whole_flag("--ple-hot-mb", value(), 0, INT_MAX)) << 20;
+  } else if (a == "--gpu-experts" || a == "--gpu-layers") {
+    const auto cap = whole_flag(a.c_str(), value(), 0, INT_MAX);
+    if (a == "--gpu-experts") eo->gpu_experts = int(cap);
+    else eo->gpu_layers = int(cap);
   } else if (a == "--backend-opt") {
     eo->backend_options += (eo->backend_options.empty() ? "" : ",") + value();
   } else if (a == "--backend") {
@@ -194,6 +198,8 @@ std::string engine_flags_help(int ctx) {
          "                       the first GPU CUDA lists: CUDA_VISIBLE_DEVICES=N in the environment makes that GPU N\n"
          "  --ple PLACE          n-gram table placement: auto, gpu, host, disk or hybrid\n"
          "  --ple-hot-mb N       maximum RAM for cached n-gram rows, in MiB (default 64)\n"
+         "  --gpu-layers N       keep N dense layers on GPU and stream later layers through VRAM\n"
+         "  --gpu-experts N      keep up to N routed experts per layer on GPU (default: fit to VRAM)\n"
          "  --backend-opt K=V    a backend option (repeatable; also FLYX_BACKEND_OPTIONS=K=V,...)\n"
          "  --no-spec            plain decoding, ignore the drafter\n"
          "  --no-lookup          no rounds drafted from the text itself where it repeats\n"
