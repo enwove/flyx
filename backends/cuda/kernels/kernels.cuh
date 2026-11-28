@@ -138,7 +138,10 @@ struct KernelOptions {
   bool pdl = false;           // programmatic dependent launch (launch_dependent); the backend: the GPU table's
                               // default (gemm_tuning_pdl) unless option pdl says
   bool head_cert = true;      // greedy rounds choose with the certified head
-  bool gdn_round = true;      // a GDN layer's round in one kernel (up to 4 rows)
+  bool gdn_round = true;      // a GDN layer's round in one kernel (up to 8 rows)
+  bool seq_batch = true;      // a round of several sessions: each session's GDN mixer and attention (where it reads
+                              // its K/V on the device) in one launch for all of them (gdn_round_seqs, attention_seqs);
+                              // the same bits as a launch a session
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
                               // (gemm_blocks_staged_runs)
   bool round_glu = true;      // a round's SwiGLU in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
@@ -1447,6 +1450,37 @@ bool attention_flash(const float* q, const kv16* Kc, const kv16* Vc, int nh, int
 bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra,
                         float scale, const DevParams* P, float* partial, int splits, const Launch& L, int pos_add,
                         int from, const TreeRows* tree = nullptr, const SplitWindow& sw = SplitWindow{});
+// A sequence of a round of several (attn_prep_seqs, attention_seqs): its rows [first, first + rows) of the launch's
+// buffers, the cache its rows' K/V go to and its attention reads (on the device), its parameters.
+struct AttnSeq {
+  KvRef kv;
+  const DevParams* P;
+  int first, rows;
+};
+// The sequences a launch takes (more: launches in turn): a kernel's parameters stay within the 1 KB a graph node is
+// priced at (kGraphParamBytes).
+constexpr int kAttnSeqs = 4;
+struct AttnSeqs {
+  AttnSeq s[kAttnSeqs];
+  int n;
+};
+// attn_prep of a round's rows (pos_sel kPosPosition, no tree, canvas, low-bit copy or 3D positions) for n sequences
+// in one launch: row r of sequence i is row first + r of qkv and q_out, at position P->position + r, its K/V into
+// its own cache; each row the bits attn_prep gives it in a launch of its sequence's own.
+void attn_prep_seqs(const AttnSeq* seqs, int n, const float* qkv, int ld, int q_off, int k_off, int v_off,
+                    const float* q_norm, const float* k_norm, float norm_offset, float eps, double theta, int rot_dim,
+                    int nh, int nkv, int hd, float* q_out, cudaStream_t st, MRoPE mrope = {});
+// attention of a round's rows (causal, no window, tree or canvas) for n sequences in one launch of each of its
+// kernels: sequence i's rows [first, first + rows) of q, gate, out (float32) and the partials, its keys its own; each
+// row the bits attention gives it in a launch of its sequence's own (the same kernels, splits and blocks).  false:
+// shapes or caches the KV-head-grouped kernels do not take (nothing ran).
+bool attention_seqs(const AttnSeq* seqs, int n, const float* q, int nh, int nkv, int hd, float scale,
+                    const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
+                    const Launch& L);
+// attention_rows_mma for the sequences of t (attention_seqs' first kernel: their rows of `from` keys or more), a
+// sequence's blocks those of its own launch; false: a shape it does not take, or FP8 and binary16 caches together.
+bool attention_rows_mma_seqs(const AttnSeqs& t, const float* q, int nh, int nkv, int hd, float scale, float* partial,
+                             int splits, const Launch& L, int from);
 // A prefill's attention a window of keys at a time: the keys [k_lo, k_hi) of each row's (k_lo a multiple
 // of kFlashWindowAlign; kv need hold only those), carrying each (row, head)'s softmax state (its maximum, its four
 // lanes' sums, its deferred FP8 value-scale exponent bit-cast in slot 5 for grouped FP8 kernels, and its output,
@@ -1704,6 +1738,24 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
                size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, const float* gw, float eps,
                GdnBufs bufs, const DevParams* P, int rows, float* y, const Launch& L, bool q8 = false,
                int total_rows = 0, int row_offset = 0, float* also = nullptr);  // also: Out::also, beside the split
+// A sequence of a round of several (gdn_round_seqs): its rows [first, first + rows) of the round's proj and output, its
+// window, state and replay buffers (a GdnBufs base; the dims, slot stride and rows of the launch's), its parameters,
+// next_sel as gdn_round's.
+struct GdnSeq {
+  float* win;
+  float* S;
+  float* replay;
+  const DevParams* P;
+  int first, rows, next_sel;
+};
+constexpr int kGdnSeqs = 16;  // the sequences a launch takes (more: launches in turn; its parameters within 1 KB)
+// gdn_round for n sequences in one launch, each sequence's blocks gdn_round's launched for it alone (its rows, window,
+// state, buffers and parameters; the same blocks, arithmetic and rounding): each sequence the bits gdn_round gives it.
+// y: float32 rows, sequence i's from row seqs[i].first; null: the split of total_rows rows (q8: 8 bits), sequence i's
+// slice from that row (split_out_slice).  false: a sequence whose rows or state gdn_round does not take (nothing ran).
+bool gdn_round_seqs(const GdnSeq* seqs, int n, const float* proj, int ld, const float* conv_w, size_t win_stride,
+                    size_t s_stride, const float* A_log, const float* dt_bias, const float* gw, float eps,
+                    GdnBufs bufs, float* y, const Launch& L, bool q8 = false, int total_rows = 0);
 
 // ---- head, drafter, round bookkeeping -----------------------------------------------
 // out[r] = argmax_v logits[r, v] (lowest index on ties).

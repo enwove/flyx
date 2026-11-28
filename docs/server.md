@@ -250,7 +250,8 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 | `graphs` | `0` \| `1` | `1` | Capture and replay decode rounds as CUDA graphs (each session's memory budget includes room for its graphs; `0`: none counted). |
 | `dv_conditional` | `0` \| `1` | `1` | DV's canvas pass in a round's graph as the body of a conditional node, skipped after a no-op round (`0`: inline, run every round; measurement and tests). |
 | `fusion` | `0` \| `1` | `1` | Enable fused region overrides (`0` = generic ops only). |
-| `gdn_round` | `0` \| `1` | `1` | Fused 1-kernel GDN round path for ≤ 4 rows. |
+| `gdn_round` | `0` \| `1` | `1` | Fused 1-kernel GDN round path for ≤ 8 rows. |
+| `seq_batch` | `0` \| `1` | `1` | Rounds of several sessions: each session's GDN mixer and attention in one launch for all the sessions (attention where a session reads its K/V on the GPU; `0`: a launch a session). Same bits. |
 | `stacks` | `0` \| `1` | `1` | Combine adjacent mixed-type projection runs in one round launch. |
 | `round_glu` | `0` \| `1` | `1` | Fuse SwiGLU into dp4a gate\|up GEMM on GGUF rounds. |
 | `side_stream` | `0` \| `1` | `1` | Run narrow stack GEMMs concurrently on a side stream. |

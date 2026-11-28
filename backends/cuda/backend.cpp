@@ -617,6 +617,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("dv_conditional", &BackendOptions::dv_conditional),
       flag_opt("fusion", &BackendOptions::fusion),
       kernel_flag_opt("gdn_round", &KernelOptions::gdn_round),
+      kernel_flag_opt("seq_batch", &KernelOptions::seq_batch),
       kernel_flag_opt("stacks", &KernelOptions::stacks),
       kernel_flag_opt("round_glu", &KernelOptions::round_glu),
       {"moe_dp4a",

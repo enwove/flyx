@@ -163,6 +163,19 @@ inline void expect(const std::string& what, const Vec& got, const Vec& want, dou
   if (!ok) ++g_fail;
 }
 
+// Two device buffers byte for byte (memcmp): what a launch for several sequences and their launches of their own leave.
+inline bool same_bytes(const void* a, const void* b, size_t bytes) {
+  CK(cudaDeviceSynchronize());
+  std::vector<unsigned char> x(bytes), y(bytes);
+  CK(cudaMemcpy(x.data(), a, bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(y.data(), b, bytes, cudaMemcpyDeviceToHost));
+  return std::memcmp(x.data(), y.data(), bytes) == 0;
+}
+inline void expect_same(const std::string& what, bool same) {
+  std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", what.c_str());
+  if (!same) ++g_fail;
+}
+
 // Launches of the tests: the default stream, the scratch set up in main(), the default options.
 inline Launch TL;
 
@@ -343,6 +356,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
                     bool qk_norm = true);
 void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
+void test_attention_seqs(int hd, int rot, int nh, int nkv, bool fp8);
 void test_kv16_saturation();
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8);
 void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx);
@@ -360,6 +374,7 @@ void test_qsa_store_bits();
 void test_qsa_fetch_probe();
 void test_ple();
 void test_gdn(const GdnDims d, const int rows, const double tol);
+void test_gdn_seqs(const GdnDims d);
 void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const double tol);
 void test_gemm_glu(int M, int I, int K);
 void test_gemm_w4a4(int M, int N, int K);

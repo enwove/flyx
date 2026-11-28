@@ -5090,6 +5090,28 @@ int main(int argc, char** argv) {
         own[3].seed = 29;
         batch_rounds(W, four, mix, what + ", the first stopped, grammar masks, a penalty", -1, own);
       }
+      // The first drafter's chains of 1, 3, 5 and 7 drafts beside a plain round, 31 rows, each sequence its own
+      // sampling, one under a grammar's mask, one stopping at its limit within the rounds: what a server's rounds of
+      // several sessions hold (each session's GDN mixer and attention in one launch for them all, seq_batch).
+      std::vector<size_t> chains;
+      for (int want : {1, 3, 5, 7})
+        for (size_t i = 0; i < W->widths().size(); ++i)
+          if (W->round_drafters()[i] == 0 && !W->round_trees()[i] && W->widths()[i] == want) {
+            chains.push_back(i);
+            break;
+          }
+      if (chains.size() == 4 && plain_round < W->widths().size()) {
+        const std::vector<size_t> plan_of = {chains[0], chains[1], chains[2], chains[3], chains[1], plain_round,
+                                             chains[2]};
+        const std::vector<std::vector<int32_t>> seven(many.begin(), many.begin() + std::ptrdiff_t(plan_of.size()));
+        std::vector<flyx_gen_params> own = mixed_sampling(plan_of.size());
+        std::vector<uint32_t> mask(size_t(W->model().desc().vocab + 31) / 32, 0);
+        for (int v = 0; v < W->model().desc().vocab; v += 3) mask[size_t(v) / 32] |= 1u << (v % 32);
+        own[4].mask = mask.data();
+        own[6].limit = int32_t(seven[6].size()) + 9;
+        batch_rounds(W, seven, plan_of, "chains of 1, 3, 5 and 7 drafts and a plain round, 31 rows, each its own "
+                     "sampling, a mask, a stop", -1, own);
+      }
     }
     if (k == 1 && backend == "cuda") {  // tree rounds (the reference backend has none)
       SamplingParams greedy, sampled, penalized;

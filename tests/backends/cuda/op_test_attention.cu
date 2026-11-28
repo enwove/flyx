@@ -1909,4 +1909,142 @@ void test_attention_tree(int hd, int nh, int nkv, int ctx) {
   for (void* p : std::initializer_list<void*>{dK, dV, dKr, dVr, P, dtree, part, part1, dout, d1}) CK(cudaFree(p));
 }
 
+// attn_prep_seqs and attention_seqs: several sequences' round rows (a round of several sessions) in one launch of each
+// kernel against attn_prep and attention launched for each sequence on its own rows, byte for byte: q, the caches (the
+// rows written, binary16 or e4m3 and their scales) and the outputs.  The sequences take 1 to 16 rows at their own
+// positions; with rows_attention_from inside them, a sequence's rows on both the tensor-core and the float32 kernels
+// (FP8: q in e4m3 too); more sequences than a launch takes.
+void test_attention_seqs(int hd, int rot, int nh, int nkv, bool fp8) {
+  std::printf("attention, several sequences in one launch (hd %d, %d heads on %d%s)\n", hd, nh, nkv,
+              fp8 ? ", fp8 cache" : "");
+  seed("attention seqs", hd, rot, nh, nkv, int(fp8));
+  const int w = nh * hd, ld = 2 * w + 2 * nkv * hd, splits = 64;  // q | gate | k | v; a round's splits
+  const double theta = 1e7;
+  const float scale = float(1.0 / std::sqrt(hd));
+  float *dqn = up(randv(hd, 0.2)), *dkn = up(randv(hd, 0.2));
+  struct Seq {
+    int rows, position;
+  };
+  struct Cache {
+    void *k, *v;
+    float *ks, *vs;
+    DevParams* P;
+  };
+  auto run = [&](const std::vector<Seq>& specs, const KernelOptions& o, const std::string& what,
+                 const MRoPE& mr = {}) {
+    Launch LC = TL;
+    LC.opt = &o;
+    const int n = int(specs.size());
+    std::vector<int> first(specs.size());
+    int R = 0;
+    for (int i = 0; i < n; ++i) first[size_t(i)] = R, R += specs[size_t(i)].rows;
+    float* dproj = up(randv(size_t(R) * ld));
+    std::vector<Cache> one(specs.size()), all(specs.size());
+    std::vector<size_t> elems(specs.size());
+    std::vector<AttnSeq> seqs;
+    for (int i = 0; i < n; ++i) {
+      const Seq& q = specs[size_t(i)];
+      const size_t cap = size_t(q.position + q.rows + 16), e = cap * nkv * hd;
+      elems[size_t(i)] = e;
+      std::vector<uint8_t> k8(e), v8(e);
+      std::vector<float> ks(cap * nkv), vs(cap * nkv);
+      std::vector<uint16_t> k16(e), v16(e);
+      std::uniform_int_distribution<int> byte(0, 255);
+      std::uniform_real_distribution<float> sc(0.001f, 0.01f);
+      for (size_t j = 0; j < e; ++j) {  // the cache before the round (e4m3: no NaN code)
+        k8[j] = uint8_t(byte(rng)), v8[j] = uint8_t(byte(rng));
+        if ((k8[j] & 0x7f) == 0x7f) k8[j] ^= 1;
+        if ((v8[j] & 0x7f) == 0x7f) v8[j] ^= 1;
+      }
+      for (size_t j = 0; j < ks.size(); ++j) ks[j] = sc(rng), vs[j] = sc(rng);
+      const Vec kx = randv(e), vx = randv(e);
+      for (size_t j = 0; j < e; ++j) k16[j] = to_f16(kx[j]), v16[j] = to_f16(vx[j]);
+      DevParams p{};
+      p.position = q.position;
+      for (Cache* c : {&one[size_t(i)], &all[size_t(i)]}) {
+        const size_t bytes = e * (fp8 ? 1 : 2);
+        c->k = dev<uint8_t>(bytes);
+        c->v = dev<uint8_t>(bytes);
+        CK(cudaMemcpy(c->k, fp8 ? static_cast<const void*>(k8.data()) : k16.data(), bytes, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(c->v, fp8 ? static_cast<const void*>(v8.data()) : v16.data(), bytes, cudaMemcpyHostToDevice));
+        c->ks = fp8 ? dev<float>(ks.size()) : nullptr;
+        c->vs = fp8 ? dev<float>(vs.size()) : nullptr;
+        if (fp8) {
+          CK(cudaMemcpy(c->ks, ks.data(), ks.size() * 4, cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(c->vs, vs.data(), vs.size() * 4, cudaMemcpyHostToDevice));
+        }
+        c->P = dev<DevParams>(1);
+        CK(cudaMemcpy(c->P, &p, sizeof p, cudaMemcpyHostToDevice));
+      }
+      const Cache& c = all[size_t(i)];
+      seqs.push_back({KvRef{c.k, c.v, c.ks, c.vs}, c.P, first[size_t(i)], q.rows});
+    }
+    float *q1 = dev<float>(size_t(R) * w), *q2 = dev<float>(size_t(R) * w);
+    float *out1 = dev<float>(size_t(R) * w), *out2 = dev<float>(size_t(R) * w);
+    CK(cudaMemset(out1, 0xff, size_t(R) * w * 4));  // NaN: rows no launch writes stay so in both
+    CK(cudaMemset(out2, 0xff, size_t(R) * w * 4));
+    float *part1 = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, splits)),
+          *part2 = dev<float>(attention_partial_floats(R, nh, hd, splits));
+    for (int i = 0; i < n; ++i) {  // a launch each, the partials of one sequence's rows at a time
+      const Seq& q = specs[size_t(i)];
+      const Cache& c = one[size_t(i)];
+      const KvRef kv{c.k, c.v, c.ks, c.vs};
+      const size_t at = size_t(first[size_t(i)]);
+      attn_prep(dproj + at * ld, ld, 0, 2 * w, 2 * w + nkv * hd, dqn, dkn, 1.f, 1e-6f, theta, rot, nh, nkv, hd, q.rows,
+                c.P, kPosPosition, false, q1 + at * w, kv, 0, 0, nullptr, 0, CanvasKeys{}, mr);
+      attention(q1 + at * w, kv, nh, nkv, hd, q.rows, true, 0, scale, c.P, dproj + at * ld + w, ld, out1 + at * w, w,
+                part1, splits, LC);
+    }
+    attn_prep_seqs(seqs.data(), n, dproj, ld, 0, 2 * w, 2 * w + nkv * hd, dqn, dkn, 1.f, 1e-6f, theta, rot, nh, nkv,
+                   hd, q2, 0, mr);
+    const bool ran = attention_seqs(seqs.data(), n, q2, nh, nkv, hd, scale, dproj + w, ld, out2, w, part2, splits, LC);
+    expect_same(what + ": launched", ran);
+    bool cache = true;
+    for (int i = 0; i < n; ++i) {
+      const size_t bytes = elems[size_t(i)] * (fp8 ? 1 : 2), scales = elems[size_t(i)] / hd * 4;
+      cache = same_bytes(one[size_t(i)].k, all[size_t(i)].k, bytes) && cache;
+      cache = same_bytes(one[size_t(i)].v, all[size_t(i)].v, bytes) && cache;
+      if (fp8)
+        cache = same_bytes(one[size_t(i)].ks, all[size_t(i)].ks, scales) &&
+                same_bytes(one[size_t(i)].vs, all[size_t(i)].vs, scales) && cache;
+    }
+    expect_same(what + ": q", same_bytes(q1, q2, size_t(R) * w * 4));
+    expect_same(what + ": the caches", cache);
+    expect_same(what + ": outputs", ran && same_bytes(out1, out2, size_t(R) * w * 4));
+    for (std::vector<Cache>* v : {&one, &all})
+      for (const Cache& c : *v)
+        for (void* p : std::initializer_list<void*>{c.k, c.v, c.ks, c.vs, c.P}) cudaFree(p);
+    for (void* p : std::initializer_list<void*>{dproj, q1, q2, out1, out2, part1, part2}) cudaFree(p);
+  };
+  const std::vector<Seq> mixed = {{3, 120}, {8, 497}, {1, 1000}, {16, 3}, {5, 760}, {2, 499}};
+  KernelOptions cores;  // the default: below 8192 keys every row on the float32 kernel
+  run(mixed, cores, "1 to 16 rows, the float32 kernel");
+  KernelOptions mma;
+  mma.rows_mma_from = 500;  // rows of 500 keys or more on tensor cores: some of a sequence's rows, all of others'
+  run(mixed, mma, "1 to 16 rows, about rows_attention_from");
+  if (fp8) {
+    KernelOptions q8 = mma;
+    q8.rows_mma_q8 = true;
+    q8.fp8_mma = sm90_or_newer();
+    run(mixed, q8, "1 to 16 rows, about rows_attention_from, q in e4m3");
+  }
+  std::vector<Seq> many;
+  for (int i = 0; i < kAttnSeqs + 3; ++i) many.push_back({1 + 3 * (i % 3), 40 + 57 * i});
+  run(many, mma, std::to_string(many.size()) + " sequences (more than a launch takes)");
+  // A block's YaRN rotary scaling (flyx_attn_block::yarn): attn_prep_seqs reads the rotary factors attn_prep reads,
+  // the scaled ones, where the plain ones of the same theta and rot_dim are registered beside them.
+  flyx_rope_yarn yarn_abi{};
+  yarn_abi.factor = 4.0;
+  yarn_abi.orig_ctx = 256;
+  yarn_abi.truncate = 1;
+  yarn_abi.beta_fast = 32.0;
+  yarn_abi.beta_slow = 1.0;
+  yarn_abi.ext_factor = 1.0;
+  MRoPE yarn{};
+  yarn.yarn = RopeYaRN::from(yarn_abi);
+  rope_register(theta, rot);
+  rope_register(theta, rot, yarn.yarn);
+  run(mixed, cores, "1 to 16 rows, YaRN rotary scaling", yarn);
+}
+
 }  // namespace flyx::optest

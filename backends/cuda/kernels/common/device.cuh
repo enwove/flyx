@@ -259,6 +259,29 @@ struct Out {
   float* also = nullptr;
 };
 
+// o from its row `row` on (rows of K values): a batch's sequence's slice (split_out_slice, gdn_round_seqs).  8 bits:
+// K a multiple of 32.
+__host__ __device__ inline Out out_from_row(Out o, int row, int K) {
+  if (row <= 0) return o;
+  const size_t off = size_t(row) * size_t(K);
+  if (o.y) o.y += off;
+  if (o.also) o.also += off;
+  if (o.q8) {
+    o.q8 += off;
+    o.q8_d += off / 32;
+    if (o.q8_sums) o.q8_sums += off / 16;
+  } else if (o.f32) {
+    o.f32 += off;
+  } else if (o.hi) {
+    o.hi += off;
+    if (o.mid) {
+      o.mid += off;
+      o.lo += off;
+    }
+  }
+  return o;
+}
+
 // A group of 32 values in 8 bits, as the staging kernels round them (gemm_blocks.cu): d = (their largest
 // magnitude) / 127 and p = the nearest integer of value / d, both in float32, written where the GEMM reads them.
 // p: this lane's integer, `at` (0..31) its place in the group; s16: the sum of its half's 16 integers (the half

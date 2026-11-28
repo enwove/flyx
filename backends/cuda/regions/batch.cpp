@@ -5,7 +5,10 @@
 // contexts) runs on its slice of the rows, from and into its own state.  The 1..16-row kernels give a row the same
 // bits whatever the other rows are, so every sequence gets what a round of its own gives it.  When fused, each
 // sequence's GDN mixer runs gdn_round straight into its slice of the shared presplit buffer before one output GEMM;
-// attention writes its slice to act before the shared output GEMM (same bits as the generic path).
+// attention writes its slice to act before the shared output GEMM (same bits as the generic path).  With option
+// seq_batch the fused regions launch the sequences' mixers that gdn_round takes once for them all (gdn_round_seqs),
+// and so the attention of those whose K/V are on the device (attn_prep_seqs, attention_seqs): each sequence's blocks
+// are the ones a launch of its own has, so its bits too.  The generic regions (fusion=0) launch each sequence's own.
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
@@ -18,6 +21,18 @@ void embed_rows(const BatchPass& bp, const EmbedBlock& e) {
     build_rows(ps.s->P, ps.s->drafts, -1, v.b.tokens + bp.first[i], ps.rows, v.L.st);
   }
   embed_tokens(e, v.b.tokens, v.b.x, bp.rows, v.L.st);
+}
+
+// Sequence i's part of gdn_round_seqs, where its buffers are laid out as the lead's (one launch's strides).
+bool gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, GdnSeq* out) {
+  const Pass& ps = bp.seq[i];
+  const GdnBuf& sb = ps.s->gdn[size_t(g.state)];
+  const GdnBuf& lead = bp.seq[0].s->gdn[size_t(g.state)];
+  if (sb.s_stride != lead.s_stride || sb.w_stride != lead.w_stride ||
+      sb.replay.slot_stride != lead.replay.slot_stride || sb.replay.rows_cap != lead.replay.rows_cap)
+    return false;
+  *out = {sb.win, sb.S, sb.replay.base, ps.s->P, bp.first[i], ps.rows, ps.p->width == 0 ? kSlotNext : -1};
+  return true;
 }
 
 // A sequence's round buffers for gdn_round with its layer's output gate (GdnDims::sigmoid_output: the block's dims
@@ -35,6 +50,8 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
   const GdnDims gd = g.gd;
   const int H = g.hidden, R = bp.rows, C = gd.C(), vd = g.v_width();
   const int ldu = bp.seq[0].s->m->need.lora;
+  const bool batch = opts(v.L).seq_batch && !g.lora;
+  const GdnBuf& lead = bp.seq[0].s->gdn[size_t(g.state)];
   cudaStream_t st = v.L.st;
   if (g.lora) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters (gdn_layer)
     norm_project_adapted(v, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, 4, ldu);
@@ -45,25 +62,31 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
   }
   if (fused_mixer) {
     const bool q8 = g.w_out.q8_inputs();
-    bool all_fit = true;
-    for (const Pass& ps : bp.seq) {
+    bool all_fit = true, one = batch;
+    std::vector<GdnSeq> seqs(bp.seq.size());
+    for (size_t i = 0; i < bp.seq.size(); ++i) {
+      const Pass& ps = bp.seq[i];
       const GdnBuf& sb = ps.s->gdn[size_t(g.state)];
       if (!gdn_round_fits(gd, ps.rows, sb.S, sb.s_stride, v.L, q8)) {
         all_fit = false;
         break;
       }
+      one = one && gdn_seq(bp, i, g, &seqs[i]);
     }
     if (all_fit) {
-      for (size_t i = 0; i < bp.seq.size(); ++i) {
-        const Pass& ps = bp.seq[i];
-        flyx_seq* s = ps.s;
-        GdnBuf& sb = s->gdn[size_t(g.state)];
-        const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
-        const int next = ps.p->width == 0 ? kSlotNext : -1;
-        gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
-                  g.gated.w, g.gated.eps, replay_of(sb, gd), s->P, ps.rows, nullptr, v.L, q8, R, bp.first[i],
-                  g.lora ? v.b.act + size_t(bp.first[i]) * vd : nullptr);
-      }
+      if (!one || !gdn_round_seqs(seqs.data(), int(seqs.size()), v.b.proj, v.ld_proj, g.conv_w, lead.w_stride,
+                                  lead.s_stride, g.A_log, g.dt_bias, g.gated.w, g.gated.eps, replay_of(lead, gd),
+                                  nullptr, v.L, q8, R))
+        for (size_t i = 0; i < bp.seq.size(); ++i) {
+          const Pass& ps = bp.seq[i];
+          flyx_seq* s = ps.s;
+          GdnBuf& sb = s->gdn[size_t(g.state)];
+          const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
+          const int next = ps.p->width == 0 ? kSlotNext : -1;
+          gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
+                    g.gated.w, g.gated.eps, replay_of(sb, gd), s->P, ps.rows, nullptr, v.L, q8, R, bp.first[i],
+                    g.lora ? v.b.act + size_t(bp.first[i]) * vd : nullptr);
+        }
       if (g.lora) lora_begin(v, g.lora.a_out, g.lora.rank, v.b.act, vd, vd, R, ldu, v.L);
       gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, v.L);
       if (g.lora) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
@@ -74,6 +97,8 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
   // output GEMM reads where its rows fit it (the bits of the convolution, recurrence and gated norm: numerics.md F),
   // else those kernels and the gated norm on its own rows; one output GEMM for them all.
   if (!generic && !fused && !g.lora) {
+    std::vector<GdnSeq> seqs;
+    seqs.reserve(bp.seq.size());
     for (size_t i = 0; i < bp.seq.size(); ++i) {
       const Pass& ps = bp.seq[i];
       flyx_seq* s = ps.s;
@@ -82,10 +107,16 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
       const bool direct = ps.p->width == 0;
       const int next = direct ? kSlotNext : -1;
       float* act = v.b.act + size_t(bp.first[i]) * vd;
-      if (gdn_round_fits(gd, ps.rows, sb.S, sb.s_stride, v.L) &&
-          gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
-                    g.gated.w, g.gated.eps, replay_of(sb, gd), s->P, ps.rows, act, v.L))
-        continue;
+      GdnSeq q;
+      if (gdn_round_fits(gd, ps.rows, sb.S, sb.s_stride, v.L)) {
+        if (batch && gdn_seq(bp, i, g, &q)) {
+          seqs.push_back(q);
+          continue;
+        }
+        if (gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
+                      g.gated.w, g.gated.eps, replay_of(sb, gd), s->P, ps.rows, act, v.L))
+          continue;
+      }
       const float* b = proj + C + vd;
       const float* a = b + gd.nv;
       const GdnBufs& bf = sb.replay;
@@ -97,6 +128,10 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
                 direct ? kSkipIfStopped : kSkipNever, st);
       gdn_gated_norm(o, proj + C, v.ld_proj, g.gated.w, g.gated.eps, act, ps.rows, gd, st);
     }
+    if (!seqs.empty() && !gdn_round_seqs(seqs.data(), int(seqs.size()), v.b.proj, v.ld_proj, g.conv_w, lead.w_stride,
+                                         lead.s_stride, g.A_log, g.dt_bias, g.gated.w, g.gated.eps,
+                                         replay_of(lead, gd), v.b.act, v.L))
+      throw std::logic_error("cuda: gdn_round_seqs refused sequences gdn_round takes");
     gemm(v.b.act, vd, g.w_out, H, vd, v.b.x, H, R, true, v.L);
     return;
   }
@@ -120,7 +155,7 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
   if (g.lora) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
 }
 
-void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
+void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, bool generic) {
   const RowView& v = bp.v;
   const int H = a.hidden, R = bp.rows, nh = a.nh, nkv = a.nkv, hd = a.hd, w = nh * hd;
   const int ldu = bp.seq[0].s->m->need.lora;
@@ -132,10 +167,17 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
   } else {
     norm_and_project(v, R, a.norm, a.w_in, a.n_in(), H, fused);
   }
+  const float scale = 1.f / std::sqrt(float(hd));
+  // The sequences whose K/V are on the device and whose rows read no low-bit copy: one launch for them all.
+  std::vector<AttnSeq> seqs;
   for (size_t i = 0; i < bp.seq.size(); ++i) {  // rotary, the K/V append and attention: each sequence's own
     const Pass& ps = bp.seq[i];
     flyx_seq* s = ps.s;
     const KvBuf& kb = s->kv[size_t(a.kv)];
+    if (opts(v.L).seq_batch && !generic && !kb.vk && !kb.kq && !ps.reads_copy(kb)) {
+      seqs.push_back({kb.ref(), s->P, bp.first[i], ps.rows});
+      continue;
+    }
     const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
     float* q = v.b.qbuf + size_t(bp.first[i]) * w;
     attn_prep(proj, v.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
@@ -143,9 +185,8 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
               nullptr, 0, CanvasKeys{}, a.mrope());
     if (ps.reads_cache(kb)) {
       s->stage_before(kb, 0, ps.rows, st);  // all its positions in host memory
-      attention(q, kb.staged(), nh, nkv, hd, ps.rows, true, 0, 1.f / std::sqrt(float(hd)), s->P,
-                a.gate ? proj + w : nullptr, v.ld_proj, v.b.act + size_t(bp.first[i]) * w, w, v.b.part, kRoundSplits,
-                v.L);
+      attention(q, kb.staged(), nh, nkv, hd, ps.rows, true, 0, scale, s->P, a.gate ? proj + w : nullptr, v.ld_proj,
+                v.b.act + size_t(bp.first[i]) * w, w, v.b.part, kRoundSplits, v.L);
     }
     if (ps.reads_copy(kb)) {
       s->check_strata_rows(ps.rows);
@@ -154,11 +195,24 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
       const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted && (!s->uses_shared_prefill() || s->copy_dev);
       StrataChunks chunks;
       if (chunked) s->copy_chunks(kb, s->P, ps.rows, st, &chunks);
-      attention_strata(q, kb.ref(), s->strata, nh, nkv, hd, ps.rows, 1.f / std::sqrt(float(hd)), s->P,
+      attention_strata(q, kb.ref(), s->strata, nh, nkv, hd, ps.rows, scale, s->P,
                        a.gate ? proj + w : nullptr, v.ld_proj, v.b.act + size_t(bp.first[i]) * w, w, v.b.part,
                        kRoundSplits, v.L, ps.strata == kStrataBoth ? s->strata_from : 0, nullptr, nullptr, {},
                        chunked ? &chunks : nullptr);
     }
+  }
+  if (!seqs.empty()) {  // each sequence's partials its own rows of part (a round's rows of them all)
+    const int n = int(seqs.size());
+    attn_prep_seqs(seqs.data(), n, v.b.proj, v.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w,
+                   a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, v.b.qbuf, st, a.mrope());
+    const float* gate = a.gate ? v.b.proj + w : nullptr;
+    if (!attention_seqs(seqs.data(), n, v.b.qbuf, nh, nkv, hd, scale, gate, v.ld_proj, v.b.act, w, v.b.part,
+                        kRoundSplits, v.L))
+      for (const AttnSeq& q : seqs) {
+        const size_t at = size_t(q.first);
+        attention(v.b.qbuf + at * w, q.kv, nh, nkv, hd, q.rows, true, 0, scale, q.P,
+                  gate ? gate + at * v.ld_proj : nullptr, v.ld_proj, v.b.act + at * w, w, v.b.part, kRoundSplits, v.L);
+      }
   }
   if (a.lora) lora_begin(v, a.lora.a_out, a.lora.rank, v.b.act, w, w, R, ldu, v.L);
   gemm(v.b.act, w, a.w_out, H, w, v.b.x, H, R, true, v.L);
@@ -662,7 +716,7 @@ void run_batch(const BatchPass& bp) {
       } else if (const auto* g = std::get_if<GdnBlock>(b)) {
         gdn_rows(bp, *g, fused, generic_impl(p0->impl[k]));
       } else if (const auto* a = std::get_if<AttnBlock>(b)) {
-        attn_rows(bp, *a, fused);
+        attn_rows(bp, *a, fused, generic_impl(p0->impl[k]));
       } else if (const auto* f = std::get_if<MlpBlock>(b)) {
         Pass all = bp.seq[0];  // row by row: every row at once
         all.rows = bp.rows;

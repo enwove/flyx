@@ -276,24 +276,7 @@ Out split_out(const Launch& L, int rows, int K, bool q8) {
 }
 
 Out split_out_slice(const Launch& L, int total_rows, int row_offset, int K, bool q8) {
-  Out o = split_out(L, total_rows, K, q8);
-  if (row_offset > 0) {
-    const size_t off = size_t(row_offset) * size_t(K);
-    if (o.q8) {
-      o.q8 += off;
-      o.q8_d += off / 32;
-      if (o.q8_sums) o.q8_sums += off / 16;
-    } else if (o.f32) {
-      o.f32 += off;
-    } else if (o.hi) {
-      o.hi += off;
-      if (o.mid) {
-        o.mid += off;
-        o.lo += off;
-      }
-    }
-  }
-  return o;
+  return out_from_row(split_out(L, total_rows, K, q8), row_offset, K);
 }
 
 namespace {

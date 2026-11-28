@@ -186,6 +186,11 @@ int main(int argc, char** argv) {
   test_attention_tree(128, 16, 2, 300);
   test_attention_tree(128, 16, 2, 8180);
   test_attention_tree(64, 16, 4, 1000);
+  // Rounds of several sessions: the 27B's layer (one row a grouped block), four query heads a KV head (two rows).
+  test_attention_seqs(256, 64, 24, 4, false);
+  test_attention_seqs(256, 64, 24, 4, true);
+  test_attention_seqs(128, 64, 16, 4, false);
+  test_attention_seqs(128, 64, 16, 4, true);
   std::printf("strata attention\n");
   test_strata(256, 24, 4, 7, 3000, 3, true);   // the 27B's shape, a round of MTP's rows, FP8 cache
   test_strata(256, 24, 4, 1, 257, 3, false);   // single-row 3-bit scan with binary16 K/V and a partial tile
@@ -235,6 +240,9 @@ int main(int argc, char** argv) {
   test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 6, 1e-5);     // one-kernel round path, 6 rows, a partial block
   test_gdn(GdnDims{2, 4, 32, 32, 2}, 3, 1e-5);     // one-kernel round path, ck 2
+  test_gdn_seqs(GdnDims{16, 48, 128, 128, 4});     // rounds of several sessions: Qwen3.8-27B's gated delta nets
+  test_gdn_seqs(GdnDims{2, 4, 64, 48, 4});         // a partial block of state rows
+  test_gdn_seqs(GdnDims{2, 4, 32, 32, 2});         // ck 2
   test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 300, 0, 1e-2);   // bf16 products (8 bits) into float32, as FLA's
   test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 200, 37, 1e-2);  // a pass starting inside a chunk
   test_gdn_chunk(GdnDims{2, 4, 128, 128, 4}, 1024, 0, 1e-2);  // a prefill chunk of the real size

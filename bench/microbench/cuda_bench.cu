@@ -7,6 +7,9 @@
 //   cuda_bench tune [FAMILIES] [FILE...] [NxK...]  measure every family, print this GPU's tuning table (TOML;
 //                          tune.cu; NxK: those bf16 GEMMs alone, of 1..16 rows with gemm, of 17..64 with rows)
 //   cuda_bench gdn [27b]   a GDN layer between its projections: four kernels or one (the 4B's, or the 27B's)
+//   cuda_bench seqs [CTX [ROWS...]]  a round of several sessions on Qwen3.8-27B: each session's GDN mixers and
+//                          attention a launch each, against one launch for all the sessions (gdn_round_seqs,
+//                          attn_prep_seqs and attention_seqs), ms a round
 //   cuda_bench decode      the NVFP4 decode GEMMs in graphs, against a read of their bytes
 //   cuda_bench tc          the prefill GEMM's configurations by shape and rows
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
@@ -566,6 +569,150 @@ void bench_fp4() {
 }
 
 void bench_gdn_prefill();
+
+// A round of several sessions on Qwen3.8-27B between the projections: the 48 gated delta nets' mixers and the 16
+// attention layers' rotary, K/V append and attention of each session (its own state, cache and rows), a launch a
+// session against one launch for them all, replayed as CUDA graphs of the whole round; ms a round.  ROWS: each
+// session's rows (default eight EAGLE-4 chains of 5 drafts: 6 rows each); CTX: the sessions' context (each a little
+// past it, so their positions differ).
+void bench_seqs(int ctx, std::vector<int> rows) {
+  header();
+  if (rows.empty()) rows.assign(8, 6);
+  const int n = int(rows.size());
+  int R = 0;
+  std::vector<int> first;
+  for (int r : rows) first.push_back(R), R += r;
+  const GdnDims d{16, 48, 128, 128, 4};
+  const int gdn_layers = 48, attn_layers = 16, nh = 24, nkv = 4, hd = 256, rot = 64, w = nh * hd, splits = 64;
+  const int C = d.C(), vd = d.nv * d.dv, ld_g = C + vd + 2 * d.nv, ld_a = 2 * w + 2 * nkv * hd;
+  std::printf("Qwen3.8-27B, %d sessions of", n);
+  for (int r : rows) std::printf(" %d", r);
+  std::printf(" rows (%d in all) at a context of about %d\n", R, ctx);
+  const size_t s_stride = size_t(d.nv) * d.dv * d.dk, w_stride = size_t(d.ck - 1) * C;
+  const GdnBufs bf = GdnBufs::round(16, d);
+  auto fill = [](float* p, size_t count, unsigned seed, float scale) {
+    k_fill_f<<<256, 256>>>(p, count, seed, -scale, 2 * scale);
+  };
+  // the sessions' buffers: a state, window and replay buffers a layer; a cache a layer
+  std::vector<float*> S(size_t(n) * gdn_layers), W(S.size()), B(S.size());
+  std::vector<kv16*> K(size_t(n) * attn_layers), V(K.size());
+  std::vector<DevParams*> P(rows.size());
+  for (size_t i = 0; i < S.size(); ++i) {
+    CK(cudaMalloc(&S[i], FLYX_ROUND_SLOTS * s_stride * 4));
+    fill(S[i], FLYX_ROUND_SLOTS * s_stride, 3u + unsigned(i), 0.1f);
+    CK(cudaMalloc(&W[i], FLYX_ROUND_SLOTS * w_stride * 4));
+    fill(W[i], FLYX_ROUND_SLOTS * w_stride, 5u + unsigned(i), 1.f);
+    CK(cudaMalloc(&B[i], kGdnReplaySlots * bf.slot_stride * 4));
+  }
+  const size_t cache = size_t(ctx + 16 * n + 64) * nkv * hd;
+  for (size_t i = 0; i < K.size(); ++i) {
+    CK(cudaMalloc(&K[i], cache * 2));
+    k_fill_kv<<<256, 256>>>(K[i], cache, 7u + unsigned(i), -1.f, 2.f);
+    CK(cudaMalloc(&V[i], cache * 2));
+    k_fill_kv<<<256, 256>>>(V[i], cache, 11u + unsigned(i), -1.f, 2.f);
+  }
+  for (int i = 0; i < n; ++i) {
+    DevParams hp{};
+    hp.position = ctx + 7 * i;
+    hp.round = i;
+    CK(cudaMalloc(&P[size_t(i)], sizeof(DevParams)));
+    CK(cudaMemcpy(P[size_t(i)], &hp, sizeof hp, cudaMemcpyHostToDevice));
+  }
+  float *proj_g, *proj_a, *cw, *al, *dt, *gw, *y, *qb, *out, *part, *qn, *kn;
+  CK(cudaMalloc(&proj_g, size_t(R) * ld_g * 4));
+  fill(proj_g, size_t(R) * ld_g, 13u, 1.f);
+  CK(cudaMalloc(&proj_a, size_t(R) * ld_a * 4));
+  fill(proj_a, size_t(R) * ld_a, 17u, 1.f);
+  CK(cudaMalloc(&cw, size_t(C) * d.ck * 4));
+  fill(cw, size_t(C) * d.ck, 19u, 0.5f);
+  CK(cudaMalloc(&al, d.nv * 4));
+  fill(al, d.nv, 23u, 0.5f);
+  CK(cudaMalloc(&dt, d.nv * 4));
+  fill(dt, d.nv, 29u, 0.5f);
+  CK(cudaMalloc(&gw, d.dv * 4));
+  fill(gw, d.dv, 31u, 1.f);
+  CK(cudaMalloc(&qn, hd * 4));
+  fill(qn, hd, 37u, 0.2f);
+  CK(cudaMalloc(&kn, hd * 4));
+  fill(kn, hd, 41u, 0.2f);
+  CK(cudaMalloc(&y, size_t(R) * vd * 4));
+  CK(cudaMalloc(&qb, size_t(R) * w * 4));
+  CK(cudaMalloc(&out, size_t(R) * w * 4));
+  CK(cudaMalloc(&part, attention_partial_floats(R, nh, hd, splits) * 4));
+  cudaStream_t st;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  const Launch L = BL(st);
+  auto graph_ms = [&](auto&& body) {
+    cudaGraph_t g;
+    cudaGraphExec_t ge;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    body();
+    CK(cudaStreamEndCapture(st, &g));
+    CK(cudaGraphInstantiate(&ge, g, 0));
+    const double ms = time_ms([&] { CK(cudaGraphLaunch(ge, 0)); }, 20);  // time_ms records on stream 0
+    cudaGraphExecDestroy(ge);
+    cudaGraphDestroy(g);
+    return ms;
+  };
+  auto gdn_seq = [&](int i, int l) {
+    return GdnSeq{W[size_t(i) * gdn_layers + l], S[size_t(i) * gdn_layers + l], B[size_t(i) * gdn_layers + l],
+                  P[size_t(i)], first[size_t(i)], rows[size_t(i)], -1};
+  };
+  const double gdn_each = graph_ms([&] {
+    for (int l = 0; l < gdn_layers; ++l)
+      for (int i = 0; i < n; ++i) {
+        const GdnSeq q = gdn_seq(i, l);
+        GdnBufs b = bf;
+        b.base = q.replay;
+        gdn_round(proj_g + size_t(q.first) * ld_g, ld_g, cw, q.win, w_stride, q.S, s_stride, -1, al, dt, gw, 1e-6f, b,
+                  q.P, q.rows, y + size_t(q.first) * vd, L);
+      }
+  });
+  const double gdn_one = graph_ms([&] {
+    std::vector<GdnSeq> seqs;
+    for (int l = 0; l < gdn_layers; ++l) {
+      seqs.clear();
+      for (int i = 0; i < n; ++i) seqs.push_back(gdn_seq(i, l));
+      gdn_round_seqs(seqs.data(), n, proj_g, ld_g, cw, w_stride, s_stride, al, dt, gw, 1e-6f, bf, y, L);
+    }
+  });
+  auto attn_seq = [&](int i, int l) {
+    return AttnSeq{KvRef{K[size_t(i) * attn_layers + l], V[size_t(i) * attn_layers + l], nullptr, nullptr},
+                   P[size_t(i)], first[size_t(i)], rows[size_t(i)]};
+  };
+  const float scale = 0.0625f;
+  const double attn_each = graph_ms([&] {
+    for (int l = 0; l < attn_layers; ++l)
+      for (int i = 0; i < n; ++i) {
+        const AttnSeq q = attn_seq(i, l);
+        const size_t at = size_t(q.first);
+        attn_prep(proj_a + at * ld_a, ld_a, 0, 2 * w, 2 * w + nkv * hd, qn, kn, 1.f, 1e-6f, 1e7, rot, nh, nkv, hd,
+                  q.rows, q.P, kPosPosition, false, qb + at * w, q.kv, st);
+        attention(qb + at * w, q.kv, nh, nkv, hd, q.rows, true, 0, scale, q.P, proj_a + at * ld_a + w, ld_a,
+                  out + at * w, w, part, splits, L);
+      }
+  });
+  const double attn_one = graph_ms([&] {
+    std::vector<AttnSeq> seqs;
+    for (int l = 0; l < attn_layers; ++l) {
+      seqs.clear();
+      for (int i = 0; i < n; ++i) seqs.push_back(attn_seq(i, l));
+      attn_prep_seqs(seqs.data(), n, proj_a, ld_a, 0, 2 * w, 2 * w + nkv * hd, qn, kn, 1.f, 1e-6f, 1e7, rot, nh, nkv,
+                     hd, qb, st);
+      attention_seqs(seqs.data(), n, qb, nh, nkv, hd, scale, proj_a + w, ld_a, out, w, part, splits, L);
+    }
+  });
+  std::printf("ms a round: %d GDN mixers, a launch a session %.3f, one launch %.3f; %d attention layers, a launch a "
+              "session %.3f, one launch %.3f\n", gdn_layers, gdn_each, gdn_one, attn_layers, attn_each, attn_one);
+  for (float* p : S) cudaFree(p);
+  for (float* p : W) cudaFree(p);
+  for (float* p : B) cudaFree(p);
+  for (kv16* p : K) cudaFree(p);
+  for (kv16* p : V) cudaFree(p);
+  for (DevParams* p : P) cudaFree(p);
+  for (float* p : {proj_g, proj_a, cw, al, dt, gw, y, qb, out, part, qn, kn}) cudaFree(p);
+  cudaStreamDestroy(st);
+}
 
 // One GDN layer's round path between the projections (Qwen3.5-4B shapes): the
 // four kernels against the one-kernel path, replayed as CUDA graphs of 24
@@ -3325,6 +3472,11 @@ int main(int argc, char** argv) {
   else if (what == "fp4") bench_fp4();
   else if (what == "tune") return tune(argc - 2, argv + 2);
   else if (what == "gdn") bench_gdn(argc > 2 && std::string(argv[2]) == "27b");
+  else if (what == "seqs") {
+    std::vector<int> rows;
+    for (int i = 3; i < argc; ++i) rows.push_back(std::atoi(argv[i]));
+    bench_seqs(argc > 2 ? std::atoi(argv[2]) : 1000, rows);
+  }
   else if (what == "decode") bench_decode();
   else if (what == "fp4cfgs") bench_fp4cfgs(argc, argv);
   else if (what == "fp4rows") bench_fp4rows(argc, argv);

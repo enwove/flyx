@@ -2736,17 +2736,18 @@ void test_qsa_host(const std::string& dir, bool fused) {
 // default) and whose rounds of several sessions run together (qwen4_gdn: one residual stream, gated delta nets, no QSA,
 // routed experts or PLE): each session's ring entries those of its own rounds alone (AGENTS.md rule 4), greedy and
 // sampled, in batches of plain rounds (2 rows), of lookup rounds past FLYX_MAX_ROWS rows whose sessions each fit
-// gdn_round (3 x 8 rows) and of a 16-row lookup round beside a plain one (17 rows).  The batch's mixers take the
-// block's output gate (regions/batch.cpp), which a sequence's state dims do not hold: on the state's, the batch's
-// gates would be SiLU's.
-void test_batched_sigmoid_gdn(const std::string& dir, bool fused) {
+// gdn_round (3 x 8 rows) and of a 16-row lookup round beside a plain one (17 rows); extra: more backend options
+// (seq_batch=0: each session's mixer a launch of its own, gdn_round; else one for them all, gdn_round_seqs).  The
+// batch's mixers take the block's output gate (regions/batch.cpp), which a sequence's state dims do not hold: on the
+// state's, the batch's gates would be SiLU's.
+void test_batched_sigmoid_gdn(const std::string& dir, bool fused, const std::string& extra) {
   const std::string stem = dir + "/qwen4_gdn";
   const auto base_prompt =
       nlohmann::json::parse(std::ifstream(stem + ".json")).at("prompt").get<std::vector<int32_t>>();
   EngineOptions opt = base_opts("cuda", fused);
-  opt.backend_options += ",wide=1";
+  opt.backend_options += ",wide=1" + extra;
   opt.max_ctx = 256;
-  const std::string tag = std::string("qwen4_gdn (cuda") + (fused ? "" : ", unfused") + ")";
+  const std::string tag = std::string("qwen4_gdn (cuda") + (fused ? "" : ", unfused") + extra + ")";
   Engine engine;
   load_or_throw(engine, stem + ".gguf", opt, tag);
   const auto* api = engine.api();
@@ -3655,7 +3656,8 @@ int main(int argc, char** argv) {
     test_qwen4_family(dir, backend, fused);
     test_qwen4_batch(dir, backend, fused);
     test_official_moe(dir, backend, fused);
-    if (backend == "cuda") test_batched_sigmoid_gdn(dir, fused);
+    if (backend == "cuda")
+      for (const char* extra : {"", ",seq_batch=0"}) test_batched_sigmoid_gdn(dir, fused, extra);
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);

@@ -716,13 +716,13 @@ __device__ __forceinline__ float block4_sum(const float (&w)[4]) { return (w[0] 
 // outputs adds the cluster's per-block sums, read through distributed shared
 // memory, as k_gdn_gated_norm's block_sum adds its warps' (block y of the
 // cluster holds what warp y there holds).  next_sel >= 0 (plain decoding, one
-// row): the advanced window and state go to that slot, unless P->stopped.
+// row): the advanced window and state go to that slot, unless P->stopped.  A block's work, k_gdn_round's and
+// k_gdn_round_seqs' for its sequence: the same code in both kernels.
 template <int DK, int CK, int RT>
-__global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, const float* conv_w,
-                                                   float* win, size_t win_stride, float* S, size_t s_stride,
-                                                   int next_sel, const float* A_log, const float* dt_bias,
-                                                   const float* gw, float eps, GdnBufs bufs, const DevParams* P,
-                                                   int rows, Out y) {
+__device__ __forceinline__ void gdn_round_block(const float* proj, int ld, const float* conv_w, float* win,
+                                                size_t win_stride, float* S, size_t s_stride, int next_sel,
+                                                const float* A_log, const float* dt_bias, const float* gw, float eps,
+                                                const GdnBufs& bufs, const DevParams* P, int rows, const Out& y) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   __trap();  // clusters are sm_90's: below it gdn_round_supported() runs the layer's kernels one by one instead
 #else
@@ -860,6 +860,34 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
 #endif
 }
 
+template <int DK, int CK, int RT>
+__global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, const float* conv_w,
+                                                   float* win, size_t win_stride, float* S, size_t s_stride,
+                                                   int next_sel, const float* A_log, const float* dt_bias,
+                                                   const float* gw, float eps, GdnBufs bufs, const DevParams* P,
+                                                   int rows, Out y) {
+  gdn_round_block<DK, CK, RT>(proj, ld, conv_w, win, win_stride, S, s_stride, next_sel, A_log, dt_bias, gw, eps, bufs,
+                              P, rows, y);
+}
+
+// Several sequences' rounds of one layer (gdn_round_seqs): grid (nv, ceil(dv / kGdnJB), sequences), z the sequence;
+// a sequence's blocks are those of k_gdn_round launched for it alone, on its rows of proj and y, its window, state,
+// replay buffers and parameters.
+struct GdnSeqTable {
+  GdnSeq s[kGdnSeqs];
+};
+template <int DK, int CK, int RT>
+__global__ void __launch_bounds__(128) k_gdn_round_seqs(const __grid_constant__ GdnSeqTable t, const float* proj,
+                                                        int ld, const float* conv_w, size_t win_stride,
+                                                        size_t s_stride, const float* A_log, const float* dt_bias,
+                                                        const float* gw, float eps, GdnBufs bufs, Out y) {
+  const GdnSeq& q = t.s[blockIdx.z];
+  GdnBufs b = bufs;
+  b.base = q.replay;
+  gdn_round_block<DK, CK, RT>(proj + size_t(q.first) * ld, ld, conv_w, q.win, win_stride, q.S, s_stride, q.next_sel,
+                              A_log, dt_bias, gw, eps, b, q.P, q.rows, out_from_row(y, q.first, b.d.nv * b.d.dv));
+}
+
 }  // namespace
 
 void gdn_conv(const float* mixed, int ld_mixed, const float* conv_w, float* win, size_t win_stride, int win_sel,
@@ -923,6 +951,29 @@ void launch_gdn_round_ck(const GdnDims& d, cudaStream_t st, Args... args) {
   else launch_gdn_round<DK, 0, RT>(d, st, args...);
 }
 
+// k_gdn_round_seqs: launch_gdn_round's grid and clusters, a z for each sequence.
+template <int DK, int CK, int RT>
+void launch_gdn_round_seqs(const GdnDims& d, int n, cudaStream_t st, const GdnSeqTable& t, const float* proj, int ld,
+                           const float* conv_w, size_t win_stride, size_t s_stride, const float* A_log,
+                           const float* dt_bias, const float* gw, float eps, GdnBufs bufs, Out y) {
+  const int ny = ceil_div(d.dv, kGdnJB);
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(d.nv, ny, n);
+  cfg.blockDim = dim3(128);
+  cfg.stream = st;
+  cudaLaunchAttribute at[2]{};
+  at[0].id = cudaLaunchAttributeClusterDimension;
+  at[0].val.clusterDim.x = 1;
+  at[0].val.clusterDim.y = ny;
+  at[0].val.clusterDim.z = 1;
+  at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[1].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at;
+  cfg.numAttrs = 2;
+  cudaLaunchKernelEx(&cfg, k_gdn_round_seqs<DK, CK, RT>, t, proj, ld, conv_w, win_stride, s_stride, A_log, dt_bias, gw,
+                     eps, bufs, y);
+}
+
 bool gdn_round_fits(const GdnDims& d, int rows, const float* S, size_t s_stride, const Launch& L, bool q8) {
   return gdn_round_supported(opts(L), d, rows, S, s_stride) && (!q8 || d.dv % 32 == 0);
 }
@@ -953,6 +1004,46 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
     case 128: return launch(std::integral_constant<int, 128>{});
     default: return false;
   }
+}
+
+// kGdnSeqs sequences a launch.  RT only sizes the shared rows (every loop runs over the sequence's own rows), so a
+// launch takes the 8-row kernel where any of its sequences has more than 4 rows.
+bool gdn_round_seqs(const GdnSeq* seqs, int n, const float* proj, int ld, const float* conv_w, size_t win_stride,
+                    size_t s_stride, const float* A_log, const float* dt_bias, const float* gw, float eps,
+                    GdnBufs bufs, float* y, const Launch& L, bool q8, int total_rows) {
+  for (int i = 0; i < n; ++i)
+    if (!gdn_round_fits(bufs.d, seqs[i].rows, seqs[i].S, s_stride, L, q8)) return false;
+  if (bufs.d.dk != 16 && bufs.d.dk != 32 && bufs.d.dk != 64 && bufs.d.dk != 128) return false;
+  const Out out = y ? Out{y, nullptr, nullptr} : split_out(L, total_rows, bufs.d.nv * bufs.d.dv, q8);
+  for (int i0 = 0; i0 < n; i0 += kGdnSeqs) {
+    const int k = std::min(kGdnSeqs, n - i0);
+    GdnSeqTable t{};
+    int most = 0;
+    for (int i = 0; i < k; ++i) {
+      t.s[i] = seqs[i0 + i];
+      most = std::max(most, t.s[i].rows);
+    }
+    auto launch = [&](auto dk, auto rt) {
+      constexpr int DK = decltype(dk)::value, RT = decltype(rt)::value;
+      if (bufs.d.ck == 4)
+        launch_gdn_round_seqs<DK, 4, RT>(bufs.d, k, L.st, t, proj, ld, conv_w, win_stride, s_stride, A_log, dt_bias,
+                                         gw, eps, bufs, out);
+      else
+        launch_gdn_round_seqs<DK, 0, RT>(bufs.d, k, L.st, t, proj, ld, conv_w, win_stride, s_stride, A_log, dt_bias,
+                                         gw, eps, bufs, out);
+    };
+    auto by_rows = [&](auto dk) {
+      if (most <= kGdnRoundFew) launch(dk, std::integral_constant<int, kGdnRoundFew>{});
+      else launch(dk, std::integral_constant<int, kGdnRoundRows>{});
+    };
+    switch (bufs.d.dk) {
+      case 16: by_rows(std::integral_constant<int, 16>{}); break;
+      case 32: by_rows(std::integral_constant<int, 32>{}); break;
+      case 64: by_rows(std::integral_constant<int, 64>{}); break;
+      default: by_rows(std::integral_constant<int, 128>{}); break;
+    }
+  }
+  return true;
 }
 
 void gdn_prep(GdnBufs bufs, int bufs_sel, const float* b, const float* a, int ld_ba, const float* A_log,
