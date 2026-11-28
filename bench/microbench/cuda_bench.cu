@@ -13,6 +13,8 @@
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
+//   cuda_bench head [NxK]  the 27B's output head over 1..64 rows at once and 16 at a time: FP8 scores, the certified
+//                          head, W12 and bf16
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
 //   cuda_bench host_read the GPU reading pinned host memory in place, mapped and write-combined
 //   cuda_bench w4a4        NVFP4 prefill GEMMs: bf16 activations against NVFP4 ones (W4A4, sm_120a)
@@ -1924,6 +1926,124 @@ void bench_w12() {
     cudaFree(p);
 }
 
+// Row r of x plus (1 + r / 10) times weight row 997 r: each row a leader, some sharper than others.
+__global__ void k_plant_leaders(float* x, int K, const bf16* w, int N) {
+  const int r = blockIdx.x;
+  const bf16* wr = w + size_t((997 * size_t(r)) % size_t(N)) * K;
+  const float a = 1.f + 0.1f * float(r);
+  for (int k = threadIdx.x; k < K; k += blockDim.x) x[size_t(r) * K + k] += a * __bfloat162float(wr[k]);
+}
+
+// The output head as rounds take it, by default Qwen3.8-27B's (248320 x 5120; `cuda_bench head [NxK]`): us for 1 to 64
+// rows over all of them at once and over groups of 16 (a batch's head a group of whole sequences of at most 16 rows
+// at a time): the FP8 copy's scores (gemm_fp8_skinny_cfg: every configuration), the certified head (those scores and
+// head_certify; each row with a planted leader, the survivors over all the rows), W12 (gemm_w12_rows, and past 16
+// rows every bf16_mt configuration of three parts) and bf16 (gemm on a round's rows).  The weights are read from
+// DRAM: each copy of the head is larger than L2.
+void bench_head(int argc, char** argv) {
+  header();
+  int N = 248320, K = 5120;
+  if (argc > 2 && (std::sscanf(argv[2], "%dx%d", &N, &K) != 2 || K % 256 || N < 64)) {
+    std::printf("usage: cuda_bench head [NxK]  (K %% 256 == 0)\n");
+    return;
+  }
+  bf16* w;
+  CK(cudaMalloc(&w, size_t(N) * K * 2));
+  k_fill_bf16<<<1024, 256>>>(w, size_t(N) * K, 101u, -0.05f, 0.1f);
+  uint8_t* q8;
+  float *rs, *coef;
+  CK(cudaMalloc(&q8, size_t(N) * K));
+  CK(cudaMalloc(&rs, size_t(N) * 4));
+  CK(cudaMalloc(&coef, size_t(2) * N * 4));
+  quantize_fp8_rows(w, N, K, q8, rs, 0);
+  head_cert_coef(w, q8, rs, N, K, coef, 0);
+  W12 c;
+  CK(cudaMalloc(&c.hi, size_t(N) * K));
+  CK(cudaMalloc(&c.lo, size_t(N) * K / 2));
+  CK(cudaMalloc(&c.e0, N));
+  CK(cudaMalloc(&c.esc_start, (size_t(N) + 1) * 4));
+  std::vector<int> starts(size_t(N) + 1);
+  const int esc = w12_encode(w, N, K, &c, starts.data(), 0);
+  CK(cudaMalloc(&c.esc_k, std::max(esc, 1) * 2));
+  CK(cudaMalloc(&c.esc_v, std::max(esc, 1) * 2));
+  const int bad = w12_finish(w, N, K, &c, 0);
+  constexpr int kRows = 64;
+  float *x, *y, *norms;
+  int *key, *cols, *count;
+  CK(cudaMalloc(&x, size_t(kRows) * K * 4));
+  k_fill_f<<<64, 256>>>(x, size_t(kRows) * K, 7u, -1.f, 2.f);
+  k_plant_leaders<<<kRows, 256>>>(x, K, w, N);
+  CK(cudaMalloc(&y, size_t(kRows) * N * 4));
+  CK(cudaMalloc(&norms, 2 * kRows * 4));
+  CK(cudaMalloc(&key, kRows * 4));
+  CK(cudaMalloc(&cols, size_t(N) * 4));
+  CK(cudaMalloc(&count, 4));
+  Launch L = BL(0);
+  L.round_rows = true;  // a round's rows: gemm takes bf16 rows past 16 on k_gemm_skinny_mt in three parts
+  std::printf("head %d x %d (bf16 %.2f GB, FP8 %.2f GB, W12 %.2f GB: %d escapes, %d bad groups); us, and in brackets "
+              "GB/s of the copy's bytes\n", N, K, double(N) * K * 2 / 1e9, double(N) * K / 1e9,
+              w12_plane_bytes(N, K) / 1e9, esc, bad);
+  const double gb_bf16 = double(N) * K * 2 / 1e9, gb_fp8 = double(N) * K / 1e9, gb_w12 = w12_plane_bytes(N, K) / 1e9;
+  for (int rows : {1, 8, 16, 32, 48, 64}) {
+    auto cell = [&](const char* what, double ms, double gb) {
+      std::printf(" %s %6.0f (%4.0f)", what, ms * 1e3, gb / (ms / 1e3));
+    };
+    auto groups = [&](auto&& f) {
+      for (int r0 = 0; r0 < rows; r0 += 16) f(r0, std::min(16, rows - r0));
+    };
+    std::printf("r%-2d fp8", rows);
+    for (int cfg = 0; cfg < kFp8Configs; ++cfg) {
+      char what[8];
+      std::snprintf(what, sizeof(what), "c%d", cfg);
+      cell(what, time_ms([&] { gemm_fp8_skinny_cfg(cfg, x, K, q8, rs, N, K, y, N, rows, false, L); }, 10), gb_fp8);
+    }
+    cell("16s", time_ms([&] {
+      groups([&](int r0, int rr) {
+        gemm_fp8_skinny(x + size_t(r0) * K, K, q8, rs, N, K, y + size_t(r0) * N, N, rr, false, L);
+      });
+    }, 10), gb_fp8);
+    std::printf("\n    certified");
+    cell("all", time_ms([&] {
+      gemm_fp8_skinny(x, K, q8, rs, N, K, y, N, rows, false, L);
+      head_certify(x, K, w, coef, N, K, y, N, rows, norms, key, cols, count, L);
+    }, 10), gb_fp8);
+    int survivors = 0;
+    CK(cudaMemcpy(&survivors, count, 4, cudaMemcpyDeviceToHost));
+    cell("16s", time_ms([&] {
+      groups([&](int r0, int rr) {
+        gemm_fp8_skinny(x + size_t(r0) * K, K, q8, rs, N, K, y + size_t(r0) * N, N, rr, false, L);
+        head_certify(x + size_t(r0) * K, K, w, coef, N, K, y + size_t(r0) * N, N, rr, norms, key, cols, count, L);
+      });
+    }, 10), gb_fp8);
+    std::printf(" (%d survivors over the rows)", survivors);
+    std::printf("\n    w12");
+    cell("rows", time_ms([&] { gemm_w12_rows(x, K, c, N, K, y, N, rows, false, L); }, 10), gb_w12);
+    cell("16s", time_ms([&] {
+      groups([&](int r0, int rr) {
+        gemm_w12_skinny(x + size_t(r0) * K, K, c, N, K, y + size_t(r0) * N, N, rr, false, L);
+      });
+    }, 10), gb_w12);
+    if (rows > 16)
+      for (int m = 0; m < kMtConfigCount; ++m)
+        if (kMtConfigs[m].parts == 3) {
+          char what[8];
+          std::snprintf(what, sizeof(what), "mt%d", m);
+          cell(what, time_ms([&] { gemm_w12_mt_cfg(m, x, K, c, N, K, y, N, rows, false, L); }, 10), gb_w12);
+        }
+    std::printf("\n    bf16");
+    cell("rows", time_ms([&] { gemm(x, K, w, N, K, y, N, rows, false, L); }, 10), gb_bf16);
+    cell("16s", time_ms([&] {
+      groups([&](int r0, int rr) { gemm(x + size_t(r0) * K, K, w, N, K, y + size_t(r0) * N, N, rr, false, L); });
+    }, 10), gb_bf16);
+    std::printf("\n");
+    std::fflush(stdout);
+  }
+  for (void* p : {(void*)w, (void*)q8, (void*)rs, (void*)coef, (void*)c.hi, (void*)c.lo, (void*)c.e0,
+                  (void*)c.esc_start, (void*)c.esc_k, (void*)c.esc_v, (void*)x, (void*)y, (void*)norms, (void*)key,
+                  (void*)cols, (void*)count})
+    cudaFree(p);
+}
+
 // GEMMs on packed GGML block weights, per block type, on the
 // shapes of Qwen3.8-27B: us per GEMM and GB/s of the packed bytes it reads,
 // for 1, 4 and 16 rows (the input staged once; weights from DRAM).  Random
@@ -3157,7 +3277,8 @@ int main(int argc, char** argv) {
   if (what == "tune" && argc > 2 && std::string(argv[2]) == "strata_placement") return tune(argc - 2, argv + 2);
 #if !FLYX_TUNE_CANDIDATES
   if (what == "skinny" || what == "fp4" || what == "fp4cfgs" || what == "fp4rows" || what == "tune" ||
-      what == "w12" || (what == "blocks" && argc > 3) || what == "q8runs" || what == "rounds" || what == "glu") {
+      what == "w12" || what == "head" || (what == "blocks" && argc > 3) || what == "q8runs" || what == "rounds" ||
+      what == "glu") {
     std::fprintf(stderr, "cuda_bench %s requires all tuning candidates; reconfigure with -DFLYX_TUNE_CANDIDATES=ON\n",
                  what.c_str());
     return 2;
@@ -3217,6 +3338,7 @@ int main(int argc, char** argv) {
   else if (what == "attnhost") bench_attn_host(argc, argv);
   else if (what == "qsa") bench_qsa(argc, argv);
   else if (what == "w12") bench_w12();
+  else if (what == "head") bench_head(argc, argv);
   else if (what == "pick") bench_pick();
   else if (what == "dots") bench_dots();
   else if (what == "blocks") bench_blocks(argc > 2 ? argv[2] : nullptr, argc > 3);
@@ -3233,10 +3355,9 @@ int main(int argc, char** argv) {
   else if (what == "mt") bench_mt(argc, argv);
   else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
-    std::printf("usage: cuda_bench "
-                "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|"
-                "q8runs|rounds|"
-                "round|moe|moepf|cold_dot|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
+    std::printf("usage: cuda_bench gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|"
+                "w12|head|pick|dots|blocks|q8runs|rounds|round|moe|moepf|cold_dot|glu|pass|stack|mma|host_read|"
+                "stream|graphs|paging|mt|qsa|planes|planes4\n");
     return 2;
   }
   return 0;

@@ -88,18 +88,28 @@ __device__ __forceinline__ float score_error_bound(float hn, float coef, float d
   return isnan(radius) ? INFINITY : radius;
 }
 
-// grid ceil(V / 256), block 256. key[r] is the largest lower bound in row r.
+// grid ceil(V / 256), block 256. key[r] is the largest lower bound in row r (the block's maxima of 8 rows at a time).
 __global__ void k_cert_lower(const float* __restrict__ s, int lds, int V, int rows, const float* __restrict__ coef,
                              const float* __restrict__ qn, const float* __restrict__ hn, const float* __restrict__ dn,
                              int* __restrict__ key) {
   pdl_trigger();
+  constexpr int kRows = 8;
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   const float c = n < V ? coef[n] : 0.f;
   const float q = n < V ? qn[n] : 0.f;
-  for (int r = 0; r < rows; ++r) {
-    float lb = n < V ? s[size_t(r) * lds + n] - score_error_bound(hn[r], c, dn[r], q) : -INFINITY;
-    lb = block_max(lb);
-    if (threadIdx.x == 0) atomicMax(&key[r], order_key(lb));
+  for (int r0 = 0; r0 < rows; r0 += kRows) {
+    float lb[kRows];
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      const int r = r0 + j;
+      lb[j] = n < V && r < rows ? s[size_t(r) * lds + n] - score_error_bound(hn[r], c, dn[r], q) : -INFINITY;
+    }
+    block_max_n(lb);
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int j = 0; j < kRows; ++j)
+        if (r0 + j < rows) atomicMax(&key[r0 + j], order_key(lb[j]));
+    }
   }
 }
 

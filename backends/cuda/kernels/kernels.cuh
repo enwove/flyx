@@ -496,14 +496,14 @@ int w12_encode(const bf16* W, int N, int K, W12* w, int* esc_start_host, cudaStr
 // Fills the escape lists and decodes every weight as the GEMM does: returns
 // the number of 8-weight groups that differ from W (0: lossless; -1: a CUDA error).
 int w12_finish(const bf16* W, int N, int K, W12* w, cudaStream_t st);
-// The columns cols[0 .. *count) of gemm_skinny(x, W) for 1..16 rows, each with
+// The columns cols[0 .. *count) of gemm_skinny(x, W) for 1..64 rows (16 at a time), each with
 // gemm_skinny's bits, written to y's column cols[j] (K % 32 == 0).
 void gemm_skinny_cols(const float* x, int ldx, const bf16* W, int K, const int* cols, const int* count, float* y,
                       int ldy, int rows, const Launch& L);
-// The certified output head, greedy, 1..16 rows. logits holds the scores from gemm_fp8_skinny and coef
+// The certified output head, greedy, 1..64 rows. logits holds the scores from gemm_fp8_skinny and coef
 // holds the two planes from head_cert_coef. Afterwards each surviving column holds gemm_skinny's bits
 // in every row and the others hold -inf. Each row's largest entry (lowest index on ties) matches
-// gemm_skinny(x, W) over the whole vocabulary. Scratch holds
+// gemm_skinny(x, W) over the whole vocabulary, whatever rows run with it. Scratch holds
 // norms [2 * rows] (input norms then input rounding-error norms), key [rows], cols [V], count [1].
 void head_certify(const float* x, int ldx, const bf16* W, const float* coef, int V, int K, float* logits, int ldl,
                   int rows, float* norms, int* key, int* cols, int* count, const Launch& L);
@@ -517,6 +517,14 @@ void gemm_w12_skinny(const float* x, int ldx, const W12& W, int N, int K, float*
                      bool accumulate, const Launch& L);
 void gemm_w12_skinny_cfg(int cfg, const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
                          bool accumulate, const Launch& L);
+// 1..64 rows of x times W12 weights, the weights read once (17..64: k_gemm_skinny_mt's arithmetic on W12 in the
+// configuration this GPU's table gives the shape, bf16_rows): every row the bits of gemm_skinny on the bf16 weights.
+// x and ldx as gemm_skinny takes them.
+void gemm_w12_rows(const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
+                   const Launch& L);
+// ... in a bf16_mt configuration of three parts (kMtConfigs: its tile and unroll), for benchmarks and tests.
+void gemm_w12_mt_cfg(int cfg, const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
+                     bool accumulate, const Launch& L);
 
 // Tuning tables (backends/cuda/variants/<arch>/tables): the one for this
 // device (KernelOptions::tuning): its own by name, else the one that serves its
@@ -594,10 +602,16 @@ extern const int kFp4ConfigCount;
 // FP8 weights for the output head (opt-in, KernelOptions::head_fp8): Q [N, K]
 // e4m3 codes, RS [N] = max|W[n]| / 448 (quantize_fp8_rows rounds to nearest).
 void quantize_fp8_rows(const bf16* W, int N, int K, uint8_t* Q, float* RS, cudaStream_t st);
-// gemm_fp8_skinny: 1..16 rows, K % 32 == 0. The sliced kernel reads only the bf16 high part of x.
+// gemm_fp8_skinny: 1..64 rows, K % 32 == 0. The sliced kernel reads only the bf16 high part of x.
 __host__ __device__ constexpr bool gemm_fp8_skinny_rounds_input(int K) { return K % 256 == 0; }
 void gemm_fp8_skinny(const float* x, int ldx, const uint8_t* W, const float* RS, int N, int K, float* y, int ldy,
                      int rows, bool accumulate, const Launch& L);
+// The sliced kernel's configurations (K % 256 == 0, 1..64 rows), the same bits: a block 16 weight rows reading the
+// input rows itself (0), or 32 (1) or 64 (2, gemm_fp8_skinny's) over the rows staged once in shared memory; for
+// benchmarks and tests.
+constexpr int kFp8Configs = 3;
+void gemm_fp8_skinny_cfg(int cfg, const float* x, int ldx, const uint8_t* W, const float* RS, int N, int K, float* y,
+                         int ldy, int rows, bool accumulate, const Launch& L);
 // ---- GGML block weights (GGUF files) packed on the device (gemm_blocks.cu) ----
 // A [rows, K] weight of a GGML block type (flyx_dtype), K / values blocks a
 // row: per block its payload (the file's block without the binary16 scales

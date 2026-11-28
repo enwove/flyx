@@ -519,6 +519,75 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(Parts x, const float
 #endif
 }
 
+// k_gemm_skinny_mt's loop and sums in three parts for any weight storage, k_gemm_w12_mt's body (k_gemm_skinny_mt keeps
+// a copy of its own: compiled through this body some of its configurations run up to a quarter slower): load(i, k)
+// returns the lane's 8 bf16 weights of column n_base + 8 i + g at k + 8t .. k + 8t + 7 (skinny_body's), store(r, col,
+// v) puts row r's result of column col (r < rows, col < N).  The block's rows: x32 (float32, at most 64: MT tiles of
+// 16), stride ldk.
+template <int NT, int UNROLL, int MT, class Load, class Store>
+__device__ __forceinline__ void mt3_body(const float* x32, int ldk, int K, int N, int rows, int n_base, Load load,
+                                         Store store) {
+  constexpr int CH = kSkinnyChunks;
+  __shared__ float red[CH][NT][32][4];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int spans = K >> 5;
+  pdl_wait();  // the activations come from the kernel before
+  float acc[MT][NT][4];
+#pragma unroll
+  for (int m = 0; m < MT; ++m)
+#pragma unroll
+    for (int i = 0; i < NT; ++i) acc[m][i][0] = acc[m][i][1] = acc[m][i][2] = acc[m][i][3] = 0.f;
+#pragma unroll UNROLL
+  // the warp's chunk: every CH-th pair of spans (k_gemm_skinny's)
+  for (int s = 2 * warp; s < spans; s += (s & 1) ? 2 * CH - 1 : 1) {
+    const int k = s << 5;
+    uint4 w[NT];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) w[i] = load(i, k);
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      const int ra_row = 16 * m + g, rb_row = ra_row + 8;
+      const size_t oa = size_t(ra_row) * ldk + 8 * t + k, ob = size_t(rb_row) * ldk + 8 * t + k;
+      uint4 ah, am, al, bh, bm, bl;
+      split8(x32 + oa, ra_row < rows, ah, am, al);
+      split8(x32 + ob, rb_row < rows, bh, bm, bl);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        uint32_t hi[4], mid[4], lo[4];
+        part_frags(ah, bh, j, hi);
+        part_frags(am, bm, j, mid);
+        part_frags(al, bl, j, lo);
+#pragma unroll
+        for (int i = 0; i < NT; ++i) {
+          const uint32_t bf[2] = {j == 0 ? w[i].x : w[i].z, j == 0 ? w[i].y : w[i].w};
+          mma_bf16(acc[m][i], lo, bf);
+          mma_bf16(acc[m][i], mid, bf);
+          mma_bf16(acc[m][i], hi, bf);
+        }
+      }
+    }
+  }
+  // Tile by tile: the chunks' sums in order, as k_gemm_skinny adds them.
+#pragma unroll
+  for (int m = 0; m < MT; ++m) {
+    if (16 * m >= rows) break;  // uniform across the block
+#pragma unroll
+    for (int i = 0; i < NT; ++i)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) red[warp][i][lane][e] = acc[m][i][e];
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x) {
+      const int i = idx / 128, l = (idx / 4) & 31, e = idx & 3;
+      float v = 0.f;
+#pragma unroll
+      for (int c = 0; c < CH; ++c) v += red[c][i][l][e];
+      const int r = 16 * m + (l >> 2) + (e >> 1) * 8, col = n_base + i * 8 + 2 * (l & 3) + (e & 1);
+      if (r < rows && col < N) store(r, col, v);
+    }
+    __syncthreads();  // red is written again for the next tile
+  }
+}
+
 // The columns cols[0 .. *count) of k_gemm_skinny's result (the certified head's
 // survivors): each with the bits k_gemm_skinny gives it, written
 // to y's column cols[j].  A block takes groups of 8 NT listed columns in turn.
@@ -654,6 +723,76 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_w12(Parts x, int ldk
     const uint4 w = w12_decode8(h, l, E2[i]);
     return w12_has_marker(h) ? w12_patch(w, W, nr[i], k + 8 * t) : w;
   }, blockIdx.x * 8 * NT);
+#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
+  }
+#endif
+}
+
+// A lane's weights of the columns n_base + 8 i + g (i < NT) of a W12 GEMM for mt3_body, k_gemm_skinny_w12's loads: the
+// bytes of a pair of spans loaded at its first span, each span's 8 weights decoded from them.
+template <int NT>
+struct W12Lanes {
+  const W12& W;
+  const uint8_t* hp[NT];
+  const uint8_t* lp[NT];
+  uint32_t E2[NT];
+  int nr[NT];
+  bool wv[NT];
+  uint4 hc[NT];  // the lane's bytes of the current span pair
+  uint2 lc[NT];
+  int pc = -1;   // that pair (the same for every i)
+  int t;
+  __device__ __forceinline__ W12Lanes(const W12& w, int N, int K, int n_base) : W(w), t(threadIdx.x & 3) {
+    const int g = (threadIdx.x & 31) >> 2;
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+      const int n = n_base + i * 8 + g;
+      wv[i] = n < N;
+      nr[i] = wv[i] ? n : 0;
+      hp[i] = W.hi + size_t(nr[i]) * K + 16 * t;
+      lp[i] = W.lo + size_t(nr[i]) * (K >> 1) + 8 * t;
+      const uint32_t e = uint32_t(W.e0[nr[i]]) << 7;
+      E2[i] = e | e << 16;
+    }
+  }
+  __device__ __forceinline__ uint4 operator()(int i, int k) {
+    const int pair = k >> 6;
+    if (pair != pc) {  // uniform: the first span of a pair (a chunk's spans come in pairs)
+#pragma unroll
+      for (int j = 0; j < NT; ++j) {
+        hc[j] = wv[j] ? ldg_stream(hp[j] + 64 * size_t(pair)) : make_uint4(0, 0, 0, 0);
+        lc[j] = wv[j] ? ldg_stream2(lp[j] + 32 * size_t(pair)) : make_uint2(0, 0);
+      }
+      pc = pair;
+    }
+    if (!wv[i]) return make_uint4(0, 0, 0, 0);
+    const bool second = (k >> 5) & 1;
+    const uint2 h = second ? make_uint2(hc[i].z, hc[i].w) : make_uint2(hc[i].x, hc[i].y);
+    const uint32_t l = second ? lc[i].y : lc[i].x;
+    const uint4 w = w12_decode8(h, l, E2[i]);
+    return w12_has_marker(h) ? w12_patch(w, W, nr[i], k + 8 * t) : w;
+  }
+};
+
+// 17..64 rows of the W12 head (a round of several sequences): mt3_body on W12Lanes, each pair of spans' bytes loaded
+// once and its weights decoded once for every tile of 16 rows: every row the bits k_gemm_skinny_mt gives it on the
+// bf16 weights, gemm_skinny's.  x: the float32 rows, stride ldk.
+template <int NT, int UNROLL, int MT>
+__global__ void __launch_bounds__(32 * kSkinnyChunks) k_gemm_w12_mt(const float* x, int ldk, W12 W, int N, int K,
+                                                                  float* __restrict__ y, int ldy, int rows,
+                                                                  int accumulate) {
+#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
+  if constexpr (!bf16_mt_active<NT, kSkinnyChunks, UNROLL, 3>(__CUDA_ARCH__ / 10)) {
+    __trap();
+  } else {
+#endif
+  pdl_trigger();
+  W12Lanes<NT> lanes(W, N, K, blockIdx.x * 8 * NT);
+  mt3_body<NT, UNROLL, MT>(x, ldk, K, N, rows, blockIdx.x * 8 * NT, [&](int i, int k) { return lanes(i, k); },
+                           [&](int r, int col, float v) {
+                             float* dst = y + size_t(r) * ldy + col;
+                             *dst = accumulate ? *dst + v : v;
+                           });
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
@@ -1166,6 +1305,109 @@ __global__ void __launch_bounds__(128) k_gemm_fp8_sliced(const bf16* xh, int ldk
   }
 }
 
+// k_gemm_fp8_sliced for up to 64 rows, a block M of its blocks' weight rows (16 M) and 4 M warps: warp w takes slice
+// w % 4 of the weight rows 16 (w / 4) .., as warp w % 4 of k_gemm_fp8_sliced's block does, its MMAs in that order, and
+// the slices are added in warp order, as there: the same bits.  The rows' values of each group of 256 go to shared
+// memory once for the block's M tiles (cp.async, the next group's in flight while the warps take the current one):
+// the rows are read once for 16 M weight rows, not once for 16.
+constexpr int kFp8RowsStride = 264;  // a staged row's bf16: its 256 and 8 more, rows 16 bytes apart in the banks
+template <int NT, int M>
+constexpr size_t fp8_rows_smem() {
+  const size_t staged = 2 * 8 * NT * kFp8RowsStride * sizeof(bf16), part = size_t(M) * 4 * 8 * NT * 20 * sizeof(float);
+  return staged > part ? staged : part;
+}
+template <int NT, int M>
+__global__ void __launch_bounds__(128 * M) k_gemm_fp8_sliced_rows(const bf16* xh, int ldk,
+                                                                 const uint8_t* __restrict__ W,
+                                                                 const float* __restrict__ RS, int N, int K,
+                                                                 float* __restrict__ y, int ldy, int rows,
+                                                                 int accumulate) {
+  pdl_trigger();
+  constexpr int KW = 4, PS = 20, XS = kFp8RowsStride, R = 8 * NT;
+  extern __shared__ __align__(16) unsigned char fp8_rows_smem_bytes[];
+  bf16* xs = reinterpret_cast<bf16*>(fp8_rows_smem_bytes);  // [2][R][XS]: groups grp & 1
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
+  const int slice = warp & 3, tile = warp >> 2;
+  const int row0 = (blockIdx.x * M + tile) * 16, groups = K / 256;
+  const int r0 = min(row0 + g, N - 1), r1 = min(row0 + g + 8, N - 1);  // rows past the last read the last
+  const uint8_t* w0 = W + size_t(r0) * K + 64 * slice + 16 * c;
+  const uint8_t* w1 = W + size_t(r1) * K + 64 * slice + 16 * c;
+  constexpr int AHEAD = 4;  // groups of weights in flight, the first ones before the wait (they are constant)
+  uint4 q0[AHEAD], q1[AHEAD];
+#pragma unroll
+  for (int i = 0; i < AHEAD; ++i)
+    if (i < groups) q0[i] = ldg_stream(w0 + size_t(i) * 256), q1[i] = ldg_stream(w1 + size_t(i) * 256);
+  pdl_wait();  // the input rows come from the kernel before
+  auto stage = [&](int grp) {  // the rows' values 256 grp .. 256 grp + 255, 32 pieces of 16 bytes a row (zeros past)
+    bf16* b = xs + size_t(grp & 1) * R * XS;
+    for (int i = threadIdx.x; i < R * 32; i += 128 * M) {
+      const int r = i >> 5, p = i & 31;
+      cp_async16(b + r * XS + 8 * p, xh + size_t(r < rows ? r : 0) * ldk + size_t(grp) * 256 + 8 * p, r < rows);
+    }
+    cp_async_commit();
+  };
+  stage(0);
+  if (groups > 1) stage(1);
+  const int xo = g * XS + 64 * slice + 16 * c;  // the thread's values of row g of a staged tile
+  float acc[NT][4] = {};
+#pragma unroll 1
+  for (int gb = 0; gb < groups; gb += AHEAD) {
+#pragma unroll
+    for (int i = 0; i < AHEAD; ++i) {
+      const int grp = gb + i;
+      if (grp >= groups) break;
+      uint32_t a0[8], a1[8];
+      fp8x8_to_bf16(make_uint2(q0[i].x, q0[i].y), a0);
+      fp8x8_to_bf16(make_uint2(q0[i].z, q0[i].w), a0 + 4);
+      fp8x8_to_bf16(make_uint2(q1[i].x, q1[i].y), a1);
+      fp8x8_to_bf16(make_uint2(q1[i].z, q1[i].w), a1 + 4);
+      if (grp + AHEAD < groups)
+        q0[i] = ldg_stream(w0 + size_t(grp + AHEAD) * 256), q1[i] = ldg_stream(w1 + size_t(grp + AHEAD) * 256);
+      if (grp + 1 < groups) cp_async_wait<1>();  // this group's copy done, the next one's may be in flight
+      else cp_async_wait<0>();
+      __syncthreads();
+      const bf16* xb = xs + size_t(grp & 1) * R * XS + xo;
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        if (t * 8 >= rows) continue;  // a tile wholly past the rows
+        const uint4 xa = *reinterpret_cast<const uint4*>(xb + t * 8 * XS);
+        const uint4 xc = *reinterpret_cast<const uint4*>(xb + t * 8 * XS + 8);
+        const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xc.x, xc.y, xc.z, xc.w};
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+          const uint32_t a[4] = {a0[2 * st], a1[2 * st], a0[2 * st + 1], a1[2 * st + 1]};
+          const uint32_t b[2] = {xw[2 * st], xw[2 * st + 1]};
+          mma_bf16(acc[t], a, b);
+        }
+      }
+      __syncthreads();  // every warp is done with the buffer before the group after the next fills it
+      if (grp + 2 < groups) stage(grp + 2);
+    }
+  }
+  // acc[t][e]: weight row g + 8 (e >> 1) of the tile, input row 8 t + 2 c + (e & 1); part [M][KW][R][PS] over the
+  // staging buffers (the last copy waited for above)
+  float* part = reinterpret_cast<float*>(fp8_rows_smem_bytes);
+#pragma unroll
+  for (int t = 0; t < NT; ++t)
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+      part[((tile * KW + slice) * R + 8 * t + 2 * c + (e & 1)) * PS + g + 8 * (e >> 1)] = acc[t][e];
+  __syncthreads();
+  for (int idx = threadIdx.x; idx < M * rows * 16; idx += 128 * M) {
+    const int m = idx / (rows * 16), col = (idx >> 4) - m * rows, r = idx & 15;
+    const int n = (blockIdx.x * M + m) * 16 + r;
+    const float* pp = part + (size_t(m) * KW * R + col) * PS + r;
+    float v = pp[0];
+#pragma unroll
+    for (int w = 1; w < KW; ++w) v += pp[size_t(w) * R * PS];
+    if (n < N) {
+      v *= RS[n];
+      float* dst = y + size_t(col) * ldy + n;
+      *dst = accumulate ? *dst + v : v;
+    }
+  }
+}
+
 // grid N; block 256.  RS[n] = max|W[n]| / 448; codes e4m3(w / RS[n]), nearest.
 __global__ void k_quantize_fp8_rows(const bf16* __restrict__ W, int K, uint8_t* __restrict__ Q, float* __restrict__ RS) {
   pdl_trigger();
@@ -1295,14 +1537,18 @@ void gemm_skinny_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int
 
 void gemm_skinny_cols(const float* x, int ldx, const bf16* W, int K, const int* cols, const int* count, float* y,
                       int ldy, int rows, const Launch& L) {
-  const Parts p = split_rows(L, x, ldx, rows, K);
-  // 8 columns a block, 16 warps; the grid covers a few hundred survivors in one
-  // pass and loops over more (any configuration gives the same bits).
-  constexpr int kBlocks = 256;
-  if (rows <= 8)
-    k_gemm_skinny_cols<1, false, 16, 8><<<kBlocks, 512, 0, L.st>>>(p, K, W, cols, count, K, y, ldy, rows);
-  else
-    k_gemm_skinny_cols<1, true, 16, 8><<<kBlocks, 512, 0, L.st>>>(p, K, W, cols, count, K, y, ldy, rows);
+  for (int r0 = 0; r0 < rows; r0 += 16) {  // 16 rows at a time: each its gemm_skinny bits
+    const int rr = std::min(16, rows - r0);
+    const Parts p = split_rows(L, x + size_t(r0) * ldx, ldx, rr, K);
+    float* yr = y + size_t(r0) * ldy;
+    // 8 columns a block, 16 warps; the grid covers a few hundred survivors in one
+    // pass and loops over more (any configuration gives the same bits).
+    constexpr int kBlocks = 256;
+    if (rr <= 8)
+      k_gemm_skinny_cols<1, false, 16, 8><<<kBlocks, 512, 0, L.st>>>(p, K, W, cols, count, K, yr, ldy, rr);
+    else
+      k_gemm_skinny_cols<1, true, 16, 8><<<kBlocks, 512, 0, L.st>>>(p, K, W, cols, count, K, yr, ldy, rr);
+  }
 }
 
 // ---- 17..64 rows: k_gemm_skinny_mt -----------------------------------------------------------
@@ -1395,6 +1641,38 @@ void gemm_w12_skinny_cfg(int cfg, const float* x, int ldx, const W12& W, int N, 
     launch_skinny_w12<nt, w, u>(x, ldx, W, N, K, y, ldy, rows, accumulate, L);     \
     break;
     FLYX_BF16_SKINNY(X)
+#undef X
+    default: std::abort();
+  }
+}
+
+namespace {
+template <int NT, int UNROLL>
+void launch_w12_mt(const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
+                   const Launch& L) {
+  if constexpr (!bf16_mt_active<NT, kSkinnyChunks, UNROLL, 3>(0)) {
+    std::abort();  // no table reaches it on any GPU (a release build compiles only what they reach)
+  } else {
+    const dim3 grid(ceil_div(N, 8 * NT)), block(32 * kSkinnyChunks);
+    auto run = [&](auto kernel) {
+      launch_dependent(kernel, grid, block, L, x, ldx, W, N, K, y, ldy, rows, int(accumulate));
+    };
+    if (rows <= 32) run(k_gemm_w12_mt<NT, UNROLL, 2>);
+    else if (rows <= 48) run(k_gemm_w12_mt<NT, UNROLL, 3>);
+    else run(k_gemm_w12_mt<NT, UNROLL, 4>);
+  }
+}
+}  // namespace
+
+void gemm_w12_mt_cfg(int cfg, const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
+                     bool accumulate, const Launch& L) {
+  if (rows < 1 || rows > 64 || cfg < 0 || cfg >= kMtConfigCount || kMtConfigs[cfg].parts != 3 ||
+      !skinny_fits(x, ldx, nullptr, K))
+    std::abort();
+  switch (cfg) {  // a configuration in three parts (checked above): its tile and unroll, chunks 16
+#define X(i, nt, ch, u, parts) \
+  case i: launch_w12_mt<nt, u>(x, ldx, W, N, K, y, ldy, rows, accumulate, L); break;
+    FLYX_BF16_MT(X)
 #undef X
     default: std::abort();
   }
@@ -1574,19 +1852,61 @@ void quantize_fp8_rows(const bf16* W, int N, int K, uint8_t* Q, float* RS, cudaS
   k_quantize_fp8_rows<<<N, 256, 0, st>>>(W, K, Q, RS);
 }
 
-// 1..16 rows (K % 32 == 0); one configuration (16 warps, the bf16 head's): every one gives the same bits.
+namespace {
+// The sliced kernel on rows of bf16 xh, rows <= 8 NT: a block's 16 weight rows reading the rows itself (cfg 0), or
+// 16 M of them over rows staged once (k_gemm_fp8_sliced_rows, M = 2 cfg 1, M = 4 cfg 2).
+template <int NT>
+void launch_fp8_sliced(int cfg, const bf16* xh, const uint8_t* W, const float* RS, int N, int K, float* y, int ldy,
+                       int rows, bool accumulate, const Launch& L) {
+  auto staged = [&](auto kernel, int m, size_t smem) {
+    launch_dependent_smem(kernel, dim3(ceil_div(N, 16 * m)), dim3(128 * m), smem, L, xh, K, W, RS, N, K, y, ldy, rows,
+                          int(accumulate));
+  };
+  if (cfg == 0) {
+    launch_dependent(k_gemm_fp8_sliced<NT>, dim3(ceil_div(N, 16)), dim3(128), L, xh, K, W, RS, N, K, y, ldy, rows,
+                     int(accumulate));
+  } else if (cfg == 1) {
+    static const bool attr = set_dynamic_smem(k_gemm_fp8_sliced_rows<NT, 2>, fp8_rows_smem<NT, 2>());
+    (void)attr;
+    staged(k_gemm_fp8_sliced_rows<NT, 2>, 2, fp8_rows_smem<NT, 2>());
+  } else {
+    static const bool attr = set_dynamic_smem(k_gemm_fp8_sliced_rows<NT, 4>, fp8_rows_smem<NT, 4>());
+    (void)attr;
+    staged(k_gemm_fp8_sliced_rows<NT, 4>, 4, fp8_rows_smem<NT, 4>());
+  }
+}
+}  // namespace
+
+void gemm_fp8_skinny_cfg(int cfg, const float* x, int ldx, const uint8_t* W, const float* RS, int N, int K, float* y,
+                         int ldy, int rows, bool accumulate, const Launch& L) {
+  if (rows < 1 || rows > 64 || cfg < 0 || cfg >= kFp8Configs || !gemm_fp8_skinny_rounds_input(K)) std::abort();
+  // the rows' high parts (bf16, nearest): split_rows' planes up to 16 rows, abuf past
+  const bf16* xh = rows <= 16 ? split_rows(L, x, ldx, rows, K).hi : rows_hi(L, x, ldx, rows, K);
+  if (rows <= 8) launch_fp8_sliced<1>(cfg, xh, W, RS, N, K, y, ldy, rows, accumulate, L);
+  else if (rows <= 16) launch_fp8_sliced<2>(cfg, xh, W, RS, N, K, y, ldy, rows, accumulate, L);
+  else if (rows <= 32) launch_fp8_sliced<4>(cfg, xh, W, RS, N, K, y, ldy, rows, accumulate, L);
+  else if (rows <= 48) launch_fp8_sliced<6>(cfg, xh, W, RS, N, K, y, ldy, rows, accumulate, L);
+  else launch_fp8_sliced<8>(cfg, xh, W, RS, N, K, y, ldy, rows, accumulate, L);
+}
+
+// 1..64 rows (K % 32 == 0).  Where K % 256 == 0 the sliced kernel, its sums K's alone, its rows staged once for 64
+// weight rows a block (cfg 2; RTX PRO 6000, the 27B's head, 1, 16, 32, 48 and 64 rows: 851, 843, 855, 888 and 1140 us
+// against 927, 1036, 1128, 1215 and 1560 with a block 16 weight rows reading the rows itself, cuda_bench head).  Else
+// the three-part kernel, one configuration (16 warps, the bf16 head's: every one gives the same bits), 16 rows at a
+// time.
 void gemm_fp8_skinny(const float* x, int ldx, const uint8_t* W, const float* RS, int N, int K, float* y, int ldy,
                      int rows, bool accumulate, const Launch& L) {
-  const Parts p = split_rows(L, x, ldx, rows, K);
-  if (gemm_fp8_skinny_rounds_input(K)) {  // the sliced kernel (bf16 rows); RTX PRO 6000, the 27B's head: 1.47 -> see the perf record
-    if (rows <= 8)
-      launch_dependent(k_gemm_fp8_sliced<1>, dim3(ceil_div(N, 16)), dim3(128), L, p.hi, K, W, RS, N, K, y, ldy, rows,
-                       int(accumulate));
-    else
-      launch_dependent(k_gemm_fp8_sliced<2>, dim3(ceil_div(N, 16)), dim3(128), L, p.hi, K, W, RS, N, K, y, ldy, rows,
-                       int(accumulate));
+  if (gemm_fp8_skinny_rounds_input(K)) {
+    gemm_fp8_skinny_cfg(2, x, ldx, W, RS, N, K, y, ldy, rows, accumulate, L);
     return;
   }
+  if (rows > 16) {
+    for (int r0 = 0; r0 < rows; r0 += 16)
+      gemm_fp8_skinny(x + size_t(r0) * ldx, ldx, W, RS, N, K, y + size_t(r0) * ldy, ldy, std::min(16, rows - r0),
+                      accumulate, L);
+    return;
+  }
+  const Parts p = split_rows(L, x, ldx, rows, K);
   if (rows <= 8)
     launch_dependent(k_gemm_skinny_fp8<1, false, 16, 16>, dim3(ceil_div(N, 8)), dim3(512), L, p, K, W, RS, N, K, y,
                      ldy, rows, int(accumulate));

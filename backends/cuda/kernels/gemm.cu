@@ -245,6 +245,15 @@ void gemm_w12_skinny(const float* x, int ldx, const W12& W, int N, int K, float*
   gemm_w12_skinny_cfg(pick_config(opts(L).tuning, 2, N, K, rows), x, ldx, W, N, K, y, ldy, rows, accumulate, L);
 }
 
+// Past 16 rows the shape's rule for a round's bf16 rows (bf16_rows): a configuration of three parts, as gemm() takes
+// for the same weights in bf16.
+void gemm_w12_rows(const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
+                   const Launch& L) {
+  if (rows <= 16) return gemm_w12_skinny(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
+  gemm_w12_mt_cfg(pick_config(opts(L).tuning, kFmtBf16Rows, N, K, std::min(rows, 64)), x, ldx, W, N, K, y, ldy, rows,
+                  accumulate, L);
+}
+
 void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
   if (rows > 16)
     gemm_tc_staged(W, nullptr, nullptr, nullptr, N, K, y, ldy, rows, accumulate, L);

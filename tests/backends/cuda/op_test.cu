@@ -245,8 +245,13 @@ int main(int argc, char** argv) {
   test_gemm_glu(200, 384, 512);   // W4A4 too
   test_gemm_glu(300, 1024, 2560);
   test_gemm_fp8(1000, 2560);   // a partial column tile
+  test_gemm_fp8(1500, 5120);   // the 27B's K: 20 groups of 256
+  test_gemm_fp8(77, 256);      // one group, a partial tile of every configuration
+  test_gemm_fp8(500, 1056);    // K % 256 != 0: three parts, 16 rows at a time
   test_head_cert(5003, 256);   // a partial column group
   test_head_cert(20000, 2560);
+  test_head_cert(12000, 5120);  // the 27B's K
+  test_head_cert(3001, 1056);   // K % 256 != 0: the three-part screen
   test_head_cert_input_rounding();
   test_gemm_w12(1000, 2560);
   test_gemm_w12(64, 256);

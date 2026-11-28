@@ -3,13 +3,33 @@
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
+namespace {
+// The same float32 bits in a and b (n of them; -0 and +0 differ).
+bool same_bits(const float* a, const float* b, size_t n) {
+  CK(cudaDeviceSynchronize());
+  std::vector<float> x(n), y(n);
+  CK(cudaMemcpy(x.data(), a, n * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(y.data(), b, n * 4, cudaMemcpyDeviceToHost));
+  return std::memcmp(x.data(), y.data(), n * 4) == 0;
+}
+void check_bits(const std::string& what, bool ok) {
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+  if (!ok) ++g_fail;
+}
+// gemm_skinny over 1..64 rows, 16 at a time: every row the 1..16-row kernel's bits.
+void skinny_16s(const float* x, int K, const bf16* W, int N, float* y, int rows) {
+  for (int r0 = 0; r0 < rows; r0 += 16)
+    gemm_skinny(x + size_t(r0) * K, K, W, N, K, y + size_t(r0) * N, N, std::min(16, rows - r0), false, TL);
+}
+}  // namespace
 
 // The FP8 output head (option head_fp8): codes as the host rounds them, the
 // product against float64 of the rounded weights, the same bits for a row
-// whatever rows run with it (1..16).
+// whatever rows run with it (1..64, every configuration).
 // The certified head: after gemm_fp8_skinny and head_certify,
 // every finite entry holds gemm_skinny's bits and each row's largest entry
-// (lowest index on ties) is gemm_skinny's over the whole vocabulary.  The
+// (lowest index on ties) is gemm_skinny's over the whole vocabulary, for 1 to
+// 64 rows (a batch's: the survivors of all of them).  The
 // weights hold exact duplicate rows (ties) and rows one bf16 step apart
 // (near ties), and some activation rows point at them. On these inputs the
 // score differences fit within ||x|| coef even before the input rounding term.
@@ -35,14 +55,14 @@ void test_head_cert(int V, int K) {
     Vec c = down(coef, V);
     return std::vector<float>(c.begin(), c.end());
   }();
-  float* norms = dev<float>(2 * 16);
-  int *key = dev<int>(16), *cols = dev<int>(V), *count = dev<int>(1);
-  for (int rows : {1, 5, 16}) {
+  float* norms = dev<float>(2 * 64);
+  int *key = dev<int>(64), *cols = dev<int>(V), *count = dev<int>(1);
+  for (int rows : {1, 5, 16, 40, 64}) {
     Vec x = randv(size_t(rows) * K);
     for (int r = 0; r < rows; r += 2)  // point at a tied or nearly tied pair: their scores lead
       for (int k = 0; k < K; ++k) x[size_t(r) * K + k] += 40.0 * from_bf16(wb[size_t(64 * (r / 2) + (r & 2)) * K + k]);
     float *dx = up(x), *full = dev<float>(size_t(rows) * V), *got = dev<float>(size_t(rows) * V);
-    gemm_skinny(dx, K, dw, V, K, full, V, rows, false, TL);
+    skinny_16s(dx, K, dw, V, full, rows);
     gemm_fp8_skinny(dx, K, dq, drs, V, K, got, V, rows, false, TL);
     const Vec approx = down(got, size_t(rows) * V);
     head_certify(dx, K, dw, coef, V, K, got, V, rows, norms, key, cols, count, TL);
@@ -160,11 +180,10 @@ void test_gemm_fp8(int N, int K) {
   }
   std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", "codes and row scales as the host rounds them");
   if (!same) ++g_fail;
-  Vec all;
-  for (int rows : {1, 5, 16}) {
+  // where K % 256 == 0 the rows enter as bf16 (k_gemm_fp8_sliced), else as three bf16 parts (exact)
+  const bool bf_rows = K % 256 == 0;
+  for (int rows : {1, 5, 16, 24, 40, 64}) {
     Vec x = randv(size_t(rows) * K), want(size_t(rows) * N);
-    // where K % 256 == 0 the rows enter as bf16 (k_gemm_fp8_sliced), else as three bf16 parts (exact)
-    const bool bf_rows = K % 256 == 0;
     for (int r = 0; r < rows; ++r)
       for (int n = 0; n < N; ++n) {
         double a = 0;
@@ -174,15 +193,27 @@ void test_gemm_fp8(int N, int K) {
         }
         want[size_t(r) * N + n] = a;
       }
-    float *dx = up(x), *dy = dev<float>(want.size());
+    float *dx = up(x), *dy = dev<float>(want.size()), *d16 = dev<float>(want.size());
     gemm_fp8_skinny(dx, K, dq, drs, N, K, dy, N, rows, false, TL);
     const Vec got = down(dy, want.size());
-    expect("rows " + std::to_string(rows) + ": product of the rounded weights", got, want, 2e-5);
-    if (rows == 16) {  // row r alone gives the bits it got with 15 others
-      float* dy1 = dev<float>(N);
-      gemm_fp8_skinny(dx + size_t(5) * K, K, dq, drs, N, K, dy1, N, 1, false, TL);
-      expect("a row alone: the bits it gets among 16", down(dy1, N), Vec(got.begin() + 5 * N, got.begin() + 6 * N), 0);
-    }
+    const std::string tag = "rows " + std::to_string(rows);
+    expect(tag + ": product of the rounded weights", got, want, 2e-5);
+    // 16 rows at a time, the 1..16-row kernels: every row's bits, whatever the rows beside it and the configuration
+    for (int r0 = 0; r0 < rows; r0 += 16)
+      gemm_fp8_skinny(dx + size_t(r0) * K, K, dq, drs, N, K, d16 + size_t(r0) * N, N, std::min(16, rows - r0), false,
+                      TL);
+    check_bits(tag + ": the bits of 16 rows at a time", same_bits(dy, d16, want.size()));
+    if (bf_rows)
+      for (int cfg = 0; cfg < kFp8Configs; ++cfg) {
+        CK(cudaMemset(dy, 0xff, want.size() * 4));
+        gemm_fp8_skinny_cfg(cfg, dx, K, dq, drs, N, K, dy, N, rows, false, TL);
+        check_bits(tag + ", configuration " + std::to_string(cfg) + ": the same bits", same_bits(dy, d16, want.size()));
+      }
+    const int r = rows / 2;  // a row alone gives the bits it got with the others
+    gemm_fp8_skinny(dx + size_t(r) * K, K, dq, drs, N, K, dy, N, 1, false, TL);
+    check_bits(tag + ": row " + std::to_string(r) + " alone, the bits it gets among them",
+               same_bits(dy, d16 + size_t(r) * N, N));
+    for (float* p : {dx, dy, d16}) CK(cudaFree(p));
   }
 }
 
@@ -256,6 +287,24 @@ void test_gemm_w12(int N, int K) {
       expect("configuration " + std::to_string(cfg) + ", rows " + std::to_string(rows) + ": the bf16 GEMM's bits",
              down(dz, size_t(rows) * N), down(dy, size_t(rows) * N), 0);
     }
+  // 17..64 rows (a batch's head): the weights read once, every row the bf16 kernel's bits 16 rows at a time, in
+  // every compiled configuration of three parts and in the table's (gemm_w12_rows)
+  for (int rows : {17, 33, 48, 64}) {
+    const Vec x = randv(size_t(rows) * K);
+    const std::string tag = "rows " + std::to_string(rows);
+    float *dx = up(x), *dy = dev<float>(size_t(rows) * N), *dz = dev<float>(size_t(rows) * N);
+    skinny_16s(dx, K, dw, N, dy, rows);
+    gemm_w12_rows(dx, K, c, N, K, dz, N, rows, false, TL);
+    check_bits(tag + ": gemm_w12_rows, the bf16 GEMM's bits 16 rows at a time", same_bits(dz, dy, size_t(rows) * N));
+    for (int cfg = 0; cfg < kMtConfigCount; ++cfg) {
+      if (kMtConfigs[cfg].parts != 3 || !gemm_mt_cfg_compiled(cfg)) continue;
+      CK(cudaMemset(dz, 0xff, size_t(rows) * N * 4));
+      gemm_w12_mt_cfg(cfg, dx, K, c, N, K, dz, N, rows, false, TL);
+      check_bits(tag + ", bf16_mt configuration " + std::to_string(cfg) + ": the same bits",
+                 same_bits(dz, dy, size_t(rows) * N));
+    }
+    for (float* p : {dx, dy, dz}) CK(cudaFree(p));
+  }
 }
 
 // The drafts' two-stage head (draft_pick): the 1-bit copy as the host makes
