@@ -1502,9 +1502,7 @@ ExpertMat shape_experts(const flyx_model_desc& d, const BackendOptions& o, int w
   if (t.dtype == FLYX_DT_NVFP4 || t.dtype == FLYX_DT_GGML_NVFP4) {
     e.q = kShaped;
   } else if (o.packed_blocks && t.ndim == 3 && blocks_supported(t.dtype, int(t.shape[2]))) {
-    e.blk.data = kShaped;
-    e.blk.dtype = t.dtype;
-    e.blk.q8 = d.weights[w].activations == FLYX_ACT_Q8;
+    e.blk = block_mat(kShaped, nullptr, t.dtype, 0, d.weights[w].activations);
   }
   return e;
 }

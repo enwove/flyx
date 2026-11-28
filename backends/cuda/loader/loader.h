@@ -84,6 +84,9 @@ struct PackedQuantScratch {
 
 class RowPool;
 
+// Packed GGML blocks with the inputs the weight takes (flyx_weight::activations).
+BlockMat block_mat(const uint8_t* data, const uint16_t* scales, int dtype, int rows, int activations);
+
 class WeightLoader {
  public:
   // The stored row that row r of an upload is, for a weight whose file keeps

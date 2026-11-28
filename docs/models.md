@@ -17,7 +17,7 @@ Qwen4Exp loads the Coder GGUF and the text trunk of the parent's split GGUF. Its
 Inkling-2-Mini stores 24 layers. Running its 12-layer core three times gives 48 effective layer applications. It combines sliding-window and global relative attention, ShortConv and AttnRes with 128 experts, routing each token to eight. Its trained window is 1,048,576 tokens. The usable window depends on available VRAM and host RAM.
 
 Key execution properties:
-- **Packed GGUF blocks:** GGML block weights remain packed on GPU, decoded in registers, and multiplied by 8-bit quantized activations (matching `llama.cpp` precision; `--activations exact` forces exact activations).
+- **Packed GGUF blocks:** GGML block weights remain packed on GPU and are decoded in registers (their inputs: [Precision](#precision)).
 - **Host-resident untied embeddings:** When output head and token embedding are untied (e.g., Qwen3.8-27B's 0.42 GB embedding), the embedding stays in host RAM where under 32 GB of GPU memory are left after the weights, its rows fetched over PCIe at negligible cost; above that it goes to the GPU (`--backend-opt embed=host` or `embed=gpu` chooses).
 - **Vision encoder offload and quantization:** Vision weights (`mmproj-*.gguf`, BF16/F16/F32 or pre-quantized GGML blocks) default to `--vision-device disk` + `--vision-quant q8`: floating-point vision linears are quantized on the fly to `Q8_0` (~46% smaller; 0.50 GB on Qwen3.8-27B, KL 0.00125 / 98.75% top-1 vs BF16 over 800 multimodal positions; pre-quantized `mmproj` files stay packed) and written to an auto-deleted temp file flushed clean to OS Standby/Page Cache (**0 bytes resident VRAM, 0 bytes locked host RAM at KV-budget time** — zero impact on `--kv-ram auto` context capacity). During `encode_vision`, weights stream through a 3-stage pipeline (lazy read-only OS page-cache map → 16 MiB lazy pinned host ring → double-buffered GPU staging) with **bit-identical outputs** to GPU-resident execution (~54–64 ms warm ViT on RTX 5070 Ti). The encoder borrows the prefill buffers the load sized; an image whose patches need more than those and the GPU memory free at encode time (on Windows, past the 768 MiB flyx keeps free there) is encoded at fewer tokens, with a warning naming them, rather than failing the request (at `--ctx max` on a 16 GB card, say). So where memory is that short, an image's token count depends on the GPU's memory, not on the request alone: the same image can get a different count from one load to the next (the prefill buffers a load sizes follow what the desktop and other programs hold of the GPU), with or without a drafter (its weights take GPU memory), and with other sessions running. A capped image keeps its count while the model stays loaded: an encode after the encoder's cache (128 MiB) evicts it asks no more tokens than it got, so a conversation keeps its prefix while the memory holds that many. A reply whose image was capped gives its images' tokens and those they would have taken uncapped in its own `usage.images` ([server](server.md#inference-endpoints)), and the request log (`usage.images` of `GET /v1/requests`, the dashboard's Requests page) and `GET /v1/telemetry` (`recent[].images`, `totals.images`) give them for every request with images; this is the one exception to [gate 4](../AGENTS.md#correctness-gates-all-required-before-landing) (a drafter never changes a reply's tokens otherwise); `count_tokens` counts an image at its budget, so it gives an upper bound. Override with `--vision-device host|gpu|auto` (`host`: pinned host RAM; `auto`: GPU when >= 8 GB free after weights, else `disk`) and `--vision-quant exact|nvfp4` (`exact`: file precision; `nvfp4`: ~70% smaller, opt-in).
 - **GGUF format details:** See [docs/design/gguf.md](design/gguf.md).
@@ -49,6 +49,38 @@ flyx serve model-Q4_K_M-00001-of-00003.gguf --shard /fast/ple-Q8_0.gguf   # its 
 ```
 
 Every n-gram table placement (`--ple auto|gpu|host|disk|hybrid`) reads a table from such a file as from the model's own. `flyx pack --shard` packs them into one `.flyx` file; the C API takes them as `flyx_load_options.shard_file` (one path a line) and the Python binding as `Engine(..., shard_file=...)`.
+
+### Precision
+
+`--activations PREFILL[/DECODE]` (or `FLYX_ACTIVATIONS`) names the inputs a weight multiplies in prefill passes (more than 16 rows), then in decoding rounds (1 to 16 rows: plain decoding and verifying drafts); `/DECODE` left out means the same as prefill. Unset, each weight takes what its file says. [Numerics](design/numerics.md#against-llamacpp) holds each choice against llama.cpp's.
+
+| Weights | Unset | `--activations` |
+|---|---|---|
+| `BF16`, `F16` | prefill bf16 (tensor cores); decode three bf16 parts (24 bits: exact products, float32 sums) | — |
+| `F32` matrices (Inkling-2's routers and loop controllers, for one) | float32; bf16 on tensor cores in prefill passes of more than 384 rows or more than 64 outputs | — |
+| GGML blocks (GGUF `Q*`, `IQ*`, `MXFP4`) | `q8`: 8 bits with a scale per 32 (llama.cpp's `q8_1`) | `exact`: binary16 over a row's power-of-two scale |
+| `NVFP4` matrices (ModelOpt `.flyx`, GGML `NVFP4`) | `nvfp4/bf16` on GPUs with FP4 tensor cores unless the file declares bf16; else bf16 | `nvfp4/bf16` whatever the file declares; `exact`: bf16 |
+| `NVFP4` MoE experts (3D) | prefill two FP4 terms an input on sm_120 (CUDA option `moe_nvfp4`), else bf16; decode bf16, `q8` on an NVFP4 expert file (every routed expert GGUF `NVFP4` or `Q8_0`; `moe_nvfp4_rounds`) | — |
+| `MXFP4` MoE experts (gpt-oss) | `q8` (llama.cpp's) | `bf16` (vLLM's, Marlin); `mxfp8`: e4m3 with a power-of-two scale per 32 (SGLang's, FlashInfer CUTLASS; sm_120); `mxfp8/q8` |
+
+Where prefill and decode take the same inputs, a row gets the same bits in a pass of any length and in a round, so speculation never changes the output; with `nvfp4/bf16` and `mxfp8/q8` that holds among rounds and among prefill passes, not between the two.
+
+Beside the linears:
+
+- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) where under 32 GB of GPU memory remain after the weights, binary16 above that and on Llama models.
+- **Residual stream:** float32; bf16 in prefill passes of stacks whose every residual add is a W4A4 GEMM.
+- **GDN recurrence:** chunked prefill with bf16 products on sm_86, 89, 120 and 121; float32 elsewhere and in rounds.
+- **LoRA adapters:** bf16 weights, float32 inputs and sums.
+- **Vision encoder** (`--vision-quant`): `q8` (`Q8_0` weights, 8-bit inputs) by default on floating-point `mmproj` files; `exact` keeps the file's type; `nvfp4`.
+
+By model:
+
+| Model | Files | Unset | `--activations` |
+|---|---|---|---|
+| Qwen3.5 / Qwen3.8, Qwen3 | GGUF; `.flyx` `BF16` or `NVFP4` | GGUF `q8`; `NVFP4` files `nvfp4/bf16` (Blackwell) | `exact`, `nvfp4/bf16` |
+| Llama (MiniCPM5-1B) | `.flyx` `BF16` or `NVFP4` | as Qwen3's `.flyx`; binary16 K/V | `exact`, `nvfp4/bf16` |
+| Inkling-2 | GGUF | `q8`; its `F32` matrices and `NVFP4` experts as above | `exact` |
+| gpt-oss | GGUF (`MXFP4` experts) | `q8` | `bf16`, `mxfp8`, `mxfp8/q8`, `exact` |
 
 ---
 
