@@ -178,14 +178,19 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
       if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
     }
-  n.fp4 = true;
+  n.fp4 = n.once = true;
+  auto read_once = [](const Lin& l) { return !l.packed() && (l.q || l.w); };  // by a GEMM of 17..64 rows
+  auto stack = [&](const Lin& in, const Lin& out) {
+    n.fp4 = n.fp4 && in.q && out.q;
+    n.once = n.once && read_once(in) && read_once(out);
+  };
   for (size_t i = 0; i < m->blocks.size(); ++i) {
     if (mtp_parts[i]) continue;
     const Block& b = m->blocks[i];
-    if (const auto* g = std::get_if<GdnBlock>(&b)) n.fp4 = n.fp4 && g->w_in.q && g->w_out.q;
-    else if (const auto* a = std::get_if<AttnBlock>(&b)) n.fp4 = n.fp4 && a->w_in.q && a->w_out.q;
-    else if (const auto* f = std::get_if<MlpBlock>(&b)) n.fp4 = n.fp4 && f->w_gu.q && f->w_down.q;
-    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = false;
+    if (const auto* g = std::get_if<GdnBlock>(&b)) stack(g->w_in, g->w_out);
+    else if (const auto* a = std::get_if<AttnBlock>(&b)) stack(a->w_in, a->w_out);
+    else if (const auto* f = std::get_if<MlpBlock>(&b)) stack(f->w_gu, f->w_down);
+    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = n.once = false;
   }
   return n;
 }

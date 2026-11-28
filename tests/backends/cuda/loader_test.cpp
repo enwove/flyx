@@ -2642,49 +2642,113 @@ void graph_room_hosted() {
           "sm_8x round-graph room exceeds 2 MiB where sm_90+ stays below it");
 }
 
-// estimate_load() wide_rows sizing for NVFP4 models: explicit free_vram honors the 24 GB post-weight threshold across
-// 16/24/32/80 GB budgets, and free_vram == 0 (unknown) mirrors open_model()'s live GPU memory minus weights.
+// estimate_load() wide_rows sizing (settle_rows on its shape model, each stack held as lin_stack holds it, in the form
+// of most of its weights): explicit free_vram honors the 24 GB post-weight threshold across 16/24/32/80 GB budgets
+// where every projection is NVFP4 or bf16 (an NVFP4 MLP, a bf16 one, and attention stacks of two formats held in the
+// majority's: NVFP4 or bf16 q beside Q8_0 k and v), and gives 16 rows at every budget where a stack is held as packed
+// blocks (Q8_0 q beside bf16 k and v); free_vram == 0 (unknown) mirrors open_model()'s live GPU memory minus weights.
 void estimate_load_wide_rows() {
-  constexpr int H = 2048, I = 8192, V = 1024;
-  const flyx_tensor_view nvfp4{"nvfp4", FLYX_DT_NVFP4, 2, {H, H}, nullptr, size_t(H) * (H / 2), nullptr, 0, nullptr};
-  const flyx_tensor_view scale{"scale", FLYX_DT_U8, 2, {H, H / 16}, nullptr, size_t(H) * (H / 16), nullptr, 0, nullptr};
-  const flyx_weight weights[] = {{&nvfp4, &scale, nullptr, 0, 0}};
-  flyx_block blocks[1]{};
-  blocks[0].kind = FLYX_BLOCK_MLP;
-  blocks[0].mlp.hidden = H;
-  blocks[0].mlp.inter = I;
-  blocks[0].mlp.gate = blocks[0].mlp.up = blocks[0].mlp.down = 0;
-  flyx_model_desc desc{};
-  desc.hidden = H;
-  desc.vocab = V;
-  desc.weights = weights;
-  desc.n_weights = 1;
-  desc.blocks = blocks;
-  desc.n_blocks = 1;
+  constexpr int H = 2048, I = 8192, V = 1024, kKv = 2, kHd = 128;  // attention: 16 heads of 128 over 2 KV heads
+  // Weights 0..5: an NVFP4, a bf16 and a Q8_0 [H, H] (q, o and the MLPs'), then the same three of k and v's [256, H];
+  // the NVFP4 ones with their scales.
+  const int64_t rows[] = {H, H, H, kKv * kHd, kKv * kHd, kKv * kHd};
+  const int dtypes[] = {FLYX_DT_NVFP4, FLYX_DT_BF16, FLYX_DT_GGML_Q8_0};
+  std::vector<flyx_tensor_view> views;
+  for (int i = 0; i < 6; ++i) {
+    const int dtype = dtypes[i % 3];
+    const uint64_t n = uint64_t(rows[i]) * H;
+    views.push_back({"matrix", dtype, 2, {rows[i], H}, nullptr,
+                     size_t(dtype == FLYX_DT_NVFP4 ? n / 2 : dtype == FLYX_DT_BF16 ? 2 * n : n / 32 * 34), nullptr, 0,
+                     nullptr});
+  }
+  for (const int64_t r : {int64_t(H), int64_t(kKv * kHd)})
+    views.push_back({"scale", FLYX_DT_U8, 2, {r, H / 16}, nullptr, size_t(r) * (H / 16), nullptr, 0, nullptr});
+  std::vector<flyx_weight> weights(6);
+  for (size_t i = 0; i < weights.size(); ++i) weights[i].t = &views[i];
+  weights[0].scale = &views[6];
+  weights[3].scale = &views[7];
+  constexpr int kFp4 = 0, kBf16 = 1, kQ8 = 2, kKvOf = 3;  // kKvOf + one of them: k and v's
+  auto mlp = [&](int w) {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MLP;
+    b.mlp.hidden = H;
+    b.mlp.inter = I;
+    b.mlp.norm.w = -1;
+    b.mlp.gate = b.mlp.up = b.mlp.down = w;
+    return b;
+  };
+  auto attn = [&](int q, int kv, int o) {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_ATTN;
+    b.attn.hidden = H;
+    b.attn.n_heads = H / kHd;
+    b.attn.n_kv = kKv;
+    b.attn.head_dim = b.attn.rot_dim = kHd;
+    b.attn.norm.w = b.attn.q_norm.w = b.attn.k_norm.w = -1;
+    b.attn.q = q;
+    b.attn.k = b.attn.v = kKvOf + kv;
+    b.attn.o = o;
+    b.attn.kv = 0;
+    return b;
+  };
+  flyx_state kv{};
+  kv.kind = FLYX_STATE_KV;
+  kv.layers = 1;
+  kv.n_kv = kKv;
+  kv.head_dim = kHd;
+  auto desc_of = [&](const std::vector<flyx_block>& blocks) {
+    flyx_model_desc d{};
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.states = &kv;
+    d.n_states = 1;
+    d.blocks = blocks.data();
+    d.n_blocks = int32_t(blocks.size());
+    return d;
+  };
+  constexpr uint64_t k24GB = uint64_t(24) * 1000000000;
+  // The estimate's rows under wide=auto at every budget: the wide=1 estimate's session where it reads every projection
+  // once and 24 GB stay free past the weights, else wide=0's.
+  auto check_rows = [&](const flyx_model_desc& desc, bool read_once, const std::string& what) {
+    flyx_open_options opts{};
+    opts.max_ctx = 4096;
+    opts.options = "wide=0";
+    flyx_load_estimate narrow{};
+    require(estimate_load(&desc, &opts, 0, 0, &narrow) == 0 && narrow.session_bytes > 0,
+            (what + ": wide=0 estimate sizes narrow session").c_str());
+    opts.options = "wide=1";
+    flyx_load_estimate wide{};
+    require(estimate_load(&desc, &opts, 0, 0, &wide) == 0 && wide.session_bytes > narrow.session_bytes,
+            (what + ": wide=1 estimate sizes wider session than wide=0").c_str());
+    opts.options = "";
+    for (uint64_t tight : {uint64_t(1), uint64_t(16) * 1000000000, k24GB}) {
+      flyx_load_estimate est{};
+      require(estimate_load(&desc, &opts, tight, tight, &est) == 0 && est.session_bytes == narrow.session_bytes,
+              (what + ": explicit free_vram leaving < 24 GB after weights picks narrow wide_rows").c_str());
+    }
+    for (uint64_t roomy : {k24GB + narrow.weights_bytes, uint64_t(32) * 1000000000, uint64_t(80) * 1000000000}) {
+      flyx_load_estimate est{};
+      require(estimate_load(&desc, &opts, roomy, roomy, &est) == 0 &&
+                  est.session_bytes == (read_once ? wide : narrow).session_bytes,
+              (what + (read_once ? ": explicit free_vram leaving >= 24 GB after weights picks wide wide_rows"
+                                 : ": explicit free_vram leaving >= 24 GB after weights keeps narrow wide_rows"))
+                  .c_str());
+    }
+    return std::pair{narrow, wide};
+  };
+  const std::vector<flyx_block> nvfp4_mlp = {mlp(kFp4)};
+  const flyx_model_desc desc = desc_of(nvfp4_mlp);
+  const auto [narrow, wide] = check_rows(desc, true, "NVFP4 MLP");
+  check_rows(desc_of({mlp(kBf16)}), true, "bf16 MLP");
+  check_rows(desc_of({attn(kFp4, kQ8, kFp4)}), true, "NVFP4 q beside Q8_0 k and v (held as NVFP4)");
+  check_rows(desc_of({attn(kBf16, kQ8, kBf16)}), true, "bf16 q beside Q8_0 k and v (held as bf16)");
+  check_rows(desc_of({attn(kQ8, kBf16, kBf16)}), false, "Q8_0 q beside bf16 k and v (held as packed blocks)");
 
   flyx_open_options opts{};
   opts.max_ctx = 4096;
-  opts.options = "wide=0";
-  flyx_load_estimate narrow{};
-  require(estimate_load(&desc, &opts, 0, 0, &narrow) == 0 && narrow.session_bytes > 0,
-          "NVFP4 wide=0 estimate sizes narrow session");
-  opts.options = "wide=1";
-  flyx_load_estimate wide{};
-  require(estimate_load(&desc, &opts, 0, 0, &wide) == 0 && wide.session_bytes > narrow.session_bytes,
-          "NVFP4 wide=1 estimate sizes wider session than wide=0");
-
   opts.options = "";
-  constexpr uint64_t k24GB = uint64_t(24) * 1000000000;
-  for (uint64_t tight : {uint64_t(1), uint64_t(16) * 1000000000, k24GB}) {
-    flyx_load_estimate est{};
-    require(estimate_load(&desc, &opts, tight, tight, &est) == 0 && est.session_bytes == narrow.session_bytes,
-            "explicit free_vram leaving < 24 GB after weights picks narrow wide_rows");
-  }
-  for (uint64_t roomy : {k24GB + narrow.weights_bytes, uint64_t(32) * 1000000000, uint64_t(80) * 1000000000}) {
-    flyx_load_estimate est{};
-    require(estimate_load(&desc, &opts, roomy, roomy, &est) == 0 && est.session_bytes == wide.session_bytes,
-            "explicit free_vram leaving >= 24 GB after weights picks wide wide_rows");
-  }
   size_t live_free = 0, live_total = 0;
   const bool have_live = gpu_memory(&live_free, &live_total);
   const bool live_roomy = have_live && live_free - std::min<uint64_t>(live_free, narrow.weights_bytes) >= k24GB;

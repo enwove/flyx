@@ -546,9 +546,11 @@ struct RowNeeds {
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
   size_t moe_mmq_inputs = 0;  // largest staged input per prompt token among eligible expert projections
   // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
-  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
-  // (wide=auto)
+  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out)
   bool fp4 = false;
+  // every projection of the stack NVFP4 or bf16 (an MTP layer's aside): its 17..64-row GEMMs read the weights once,
+  // where GGML blocks take 16-row strips (settle_rows' wide=auto)
+  bool once = false;
   bool dspark = false;
 };
 

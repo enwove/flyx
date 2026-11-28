@@ -1346,24 +1346,43 @@ std::vector<const Lin*> drafter_lins(const flyx_bmodel* m, int block) {
 // or an adapter leaves the estimate to min_runtime_bytes.
 
 // An address nothing reads: a weight the shape model has, of the kind the sizing asks about (packed GGML blocks and
-// their 8-bit inputs, NVFP4 planes, a DFlash2 selector's unit gate), no bytes behind it.
+// their 8-bit inputs, NVFP4 planes, bf16 copies, a DFlash2 selector's unit gate), no bytes behind it.
 const uint8_t kShaped[1] = {0};
 
-// The kind of weight bind makes of the description's weights `ws` stacked (WeightLoader::lin_stack's reading of them).
+// The kind of weight bind makes of the description's weights `ws` stacked, as WeightLoader::lin_stack holds them: in
+// the form of most of their weights (stack_format), the others quantized into it.  NVFP4 planes alone, a bf16 copy
+// alone, or packed blocks: each run of members of one block type as stored, each run of the others a Q8_0 matrix whose
+// inputs round as the first member kept does (settle_rows' wide=auto and row_needs read these, as the open's).
 Lin shape_lin(const flyx_model_desc& d, const BackendOptions& o, const std::vector<int>& ws) {
   Lin l;
-  for (const int w : ws) {
-    if (w < 0 || w >= d.n_weights || !d.weights[w].t) continue;
-    const flyx_tensor_view& t = *d.weights[w].t;
-    if (t.dtype == FLYX_DT_NVFP4 || t.dtype == FLYX_DT_GGML_NVFP4) {
-      l.q = const_cast<uint8_t*>(kShaped);
-    } else if (o.packed_blocks && t.ndim == 2 && blocks_supported(t.dtype, int(t.shape[1]))) {
-      BlockMat b;
-      b.data = kShaped;
-      b.dtype = t.dtype;
-      b.rows = int(t.shape[0]);
-      b.q8 = d.weights[w].activations == FLYX_ACT_Q8;
-      l.blk.push_back(b);
+  std::vector<int> held;  // the members with a tensor
+  for (const int w : ws)
+    if (w >= 0 && w < d.n_weights && d.weights[w].t) held.push_back(w);
+  if (held.empty()) return l;
+  switch (stack_format(d, held, o.packed_blocks)) {
+    case TargetQuant::kNvfp4: l.q = const_cast<uint8_t*>(kShaped); break;
+    case TargetQuant::kFloat: l.w = reinterpret_cast<bf16*>(const_cast<uint8_t*>(kShaped)); break;
+    case TargetQuant::kPacked: {
+      const int64_t K0 = d.weights[held[0]].t->shape[1];
+      auto kept = [&](int w) {  // lin_stack's members held as stored: packable, of the first member's width
+        const flyx_tensor_view& t = *d.weights[w].t;
+        return t.ndim == 2 && t.shape[1] == K0 && linear_format(d, w, o.packed_blocks) == TargetQuant::kPacked;
+      };
+      const auto first = std::find_if(held.begin(), held.end(), kept);
+      const bool q8 = first != held.end() && d.weights[*first].activations == FLYX_ACT_Q8;
+      for (size_t i = 0; i < held.size();) {
+        const bool as_stored = kept(held[i]);
+        const int dtype = d.weights[held[i]].t->dtype;
+        size_t end = i + 1;
+        while (end < held.size() &&
+               (as_stored ? kept(held[end]) && d.weights[held[end]].t->dtype == dtype : !kept(held[end])))
+          ++end;
+        int64_t rows = 0;
+        for (size_t j = i; j < end; ++j) rows += d.weights[held[j]].t->shape[0];
+        l.blk.push_back(BlockMat{kShaped, nullptr, as_stored ? dtype : FLYX_DT_GGML_Q8_0, int(rows), q8});
+        i = end;
+      }
+      break;
     }
   }
   return l;

@@ -1280,15 +1280,17 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   bool chunked = !m->states.gdn.empty();
   for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd);
   m->prefill_align = chunked ? gdn_chunk_align() : 1;
-  // Wide lookup rounds (up to FLYX_MAX_WIDE_ROWS rows, every row the 1..16-row bits): wide=1, or wide=auto where
-  // every projection of the stack is NVFP4 (17..64-row GEMMs that read the weights once) and 24 GB of the GPU stay
-  // free for the sequences' wider round buffers.
+  // Wide rounds (up to FLYX_MAX_WIDE_ROWS rows, every row the 1..16-row bits: wide lookup rounds, and rounds of
+  // several sessions as wide, launch_batch): wide=1, or wide=auto where every projection of the stack is NVFP4 or
+  // bf16 (17..64-row GEMMs that read the weights once; GGML blocks take 16-row strips) and 24 GB of the GPU stay free
+  // for the sequences' wider round buffers.  Qwen3.8-27B BF16 with EAGLE-4 on an RTX PRO 6000: 8 sessions 362.4
+  // tok/s with them against 266.9 in batches of 16 rows, one session 121.3 against 121.1.
   if (m->opt.wide != 1) {
     size_t free_b = 0, total_b = 0;
     const bool have_free =
         free_after_weights ? (free_b = size_t(*free_after_weights), true) : gpu_memory(&free_b, &total_b);
     const bool roomy = have_free && free_b >= size_t(24) * 1000000000;
-    if (m->opt.wide == 2 || (m->need.fp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::fp4
+    if (m->opt.wide == 2 || (m->need.once && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::once
   }
   // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
   // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of
