@@ -412,7 +412,10 @@ bool batch_takes(const flyx_plan* p) {
     if (p->nodes[k].kind != FLYX_NODE_RUN) continue;
     const Block* b = p->block[k];
     if (const auto* a = std::get_if<AttnBlock>(b)) {
-      if (a->qkv_b || a->o_b || a->sinks || a->window > 0 || a->rope) return false;
+      // nor Gemma 4's attention: a q.k scale of its own, v from k and its norm, a norm after its projection
+      if (a->qkv_b || a->o_b || a->sinks || a->window > 0 || a->rope || a->v_from_k || a->v_eps > 0.f ||
+          a->post_norm.w || a->scale != 1.f / std::sqrt(float(a->hd)))
+        return false;
     } else if (!std::holds_alternative<EmbedBlock>(*b) && !std::holds_alternative<GdnBlock>(*b) &&
                !std::holds_alternative<MlpBlock>(*b) && !std::holds_alternative<HeadBlock>(*b)) {
       return false;

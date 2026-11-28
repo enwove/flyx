@@ -83,13 +83,14 @@ bool residual16_model(flyx_bmodel* m) {
     for (size_t i = 0; i < m->blocks.size() && ok; ++i) {
       if (drafter_parts[i]) continue;
       const Block& b = m->blocks[i];
-      if (const auto* e = std::get_if<EmbedBlock>(&b)) ok = e->table != nullptr && !e->has_norm;
+      if (const auto* e = std::get_if<EmbedBlock>(&b)) ok = e->table != nullptr && !e->has_norm && e->scale == 1.f;
       else if (const auto* g = std::get_if<GdnBlock>(&b))
         ok = g->w_in.q && g->w_out.q && g->hidden % 128 == 0 && g->v_width() % 128 == 0 && !g->lora;
       else if (const auto* a = std::get_if<AttnBlock>(&b))  // adapters (ABI 43) add float32 products: float32 rows
-        ok = a->w_in.q && a->w_out.q && a->hidden % 128 == 0 && a->nh * a->hd % 128 == 0 && !a->lora;
+        ok = a->w_in.q && a->w_out.q && a->hidden % 128 == 0 && a->nh * a->hd % 128 == 0 && !a->lora &&
+             !a->post_norm.w;
       else if (const auto* f = std::get_if<MlpBlock>(&b))
-        ok = f->w_gu.q && f->w_down.q && f->hidden % 128 == 0 && f->inter % 128 == 0 && !f->lora;
+        ok = f->w_gu.q && f->w_down.q && f->hidden % 128 == 0 && f->inter % 128 == 0 && !f->lora && f->plain();
       else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b))
         ok = false;
     }
@@ -109,36 +110,49 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
               const Launch& L, bool fused, bool add16) {
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
+  // Gemma's: down's output into h (H wide: free past the gate|up GEMM, which the generic path's h fed), normed and
+  // added to x (norm_add), then x times its scalar
+  const bool post = f.post_norm.w != nullptr;
+  if (add16 && post) throw std::logic_error("cuda: a bf16 residual's MLP with a norm after down");
+  float* const down_y = post ? h : x;
+  auto finish = [&] {
+    if (post) norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L.st);
+  };
   if (fused) {
     rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
-    // SwiGLU in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both sides).
+    // The activation in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both sides).
     if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed()) {
-      gemm_glu_presplit(f.w_gu, I, H, R, L);
-      gemm_on_glu(f.w_down, H, I, x, H, R, true, L);
+      Launch gu = L;
+      gu.glu_act = f.act;
+      gemm_glu_presplit(f.w_gu, I, H, R, gu);
+      gemm_on_glu(f.w_down, H, I, down_y, H, R, !post, L);
+      finish();
       return;
     }
-    // A round on block weights with 8-bit inputs on both sides: the gate|up GEMM writes the SwiGLU too, beside its own
-    // input (the bits of swiglu_split), which the down GEMM takes.
+    // A round on block weights with 8-bit inputs on both sides: the gate|up GEMM writes the activated rows too, beside
+    // its own input (the bits of swiglu_split), which the down GEMM takes.
     if (R <= 16 && f.w_gu.packed() && f.w_down.q8_inputs() &&
         gemm_blocks_round_glu_takes(f.w_gu.blk.data(), int(f.w_gu.blk.size()), R, I, L)) {
-      const RoundGlu glu{proj, ld_proj, I};
+      const RoundGlu glu{proj, ld_proj, I, f.act};
       Launch gu = L;
       gu.glu = &glu;
       gemm_presplit(f.w_gu, 2 * I, H, proj, ld_proj, R, false, gu);
       const Scratch act_q8 = glu_inputs(*L.scratch);
       Launch down = L;
       down.scratch = &act_q8;
-      gemm_presplit(f.w_down, H, I, x, H, R, true, down);
+      gemm_presplit(f.w_down, H, I, down_y, H, R, !post, down);
+      finish();
       return;
     }
     gemm_presplit(f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
-    swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs());
-    gemm_presplit(f.w_down, H, I, x, H, R, true, L);
+    swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs(), nullptr, {}, f.act);
+    gemm_presplit(f.w_down, H, I, down_y, H, R, !post, L);
+    finish();
     return;
   }
   rmsnorm(x, H, n.w, n.offset, n.eps, h, H, R, H, L.st);
   gemm(h, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
-  swiglu(proj, ld_proj, I, act, ld_act, R, L.st);
+  swiglu(proj, ld_proj, I, act, ld_act, R, L.st, f.act);
   // The fused gate|up GEMM keeps the SwiGLU rows in bf16 (gemm_glu_staged); a down projection of NVFP4 inputs rounds
   // them from those rows (gemm_on_glu), whatever the gate|up weights are.
   if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && prefill_rows_bf16(L, f.w_down.q, I))
@@ -147,7 +161,8 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
     gemm(act, ld_act, f.w_down, H, I, h, H, R, false, L);
     add_rows_bf16(x, H, h, H, H, R, L.st);
   } else {
-    gemm(act, ld_act, f.w_down, H, I, x, H, R, true, L);
+    gemm(act, ld_act, f.w_down, H, I, down_y, H, R, !post, L);
+    finish();
   }
 }
 
@@ -1018,10 +1033,10 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   const bool forms_take =
       fused && !ps.round && a.index_state < 0 && attention_takes_forms(kb.ref(), hd, R, a.window, L);
   FlashForms forms;
-  if (attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w,
-                a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf,
-                kv, st, 0, tree, use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d), a.rope, a.qkv_b,
-                forms_take ? rv.b.qbuf : nullptr)) {
+  if (attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
+                a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf, kv, st, 0, tree,
+                use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d), a.rope, a.qkv_b,
+                forms_take ? rv.b.qbuf : nullptr, a.v_eps)) {
     forms.cs = rv.b.qbuf;
     forms.q_bias = a.qkv_b;
     forms.ld_q = rv.ld_proj;
@@ -1058,10 +1073,12 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   // The attention writes the out projection's input itself where split_out puts it: for weights that take no 8-bit
   // inputs (a round's three bf16 parts, a pass's rows in bf16 or, where the scratch keeps them for NVFP4 inputs, in
-  // float32), in 8 bits for those that do where it takes FlashForms; else float32 rows, which the out projection's GEMM
+  // float32; not in a prefill pass of a head dim without tensor-core kernels, 512: its rounds' kernel, 16 rows at a
+  // time), in 8 bits for those that do where it takes FlashForms; else float32 rows, which the out projection's GEMM
   // stages.
   forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs();
-  const bool split = (fused && !a.w_out.q8_inputs() && !a.lora) || forms.q8;
+  const bool split =
+      (fused && !a.w_out.q8_inputs() && !a.lora && (R <= FLYX_MAX_ROWS || attention_head_dim(hd))) || forms.q8;
   if (ps.reads_cache(kb)) {
     if (const int windows = ps.round ? 0 : s->windows(kb, R)) {
       attn_windows(ps, a, kb, windows, q_rows, split ? nullptr : rv.b.act, nh * hd, forms);
@@ -1115,6 +1132,11 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     if (a.o_b) throw std::logic_error("cuda: a bf16 residual's out projection with a bias");
     if (!split || !gemm_staged_bf16(a.w_out.q, a.w_out.s, a.w_out.rs, H, nh * hd, x16_of(rv), H, R, L, true))
       throw std::logic_error("cuda: a bf16 residual's out projection is a W4A4 GEMM");
+  } else if (a.post_norm.w) {  // Gemma's: o's output (and bias) into h, free here, normed and added to x
+    if (a.lora) throw std::logic_error("cuda: an out projection's adapter beside a norm after it");
+    if (split) gemm_presplit(a.w_out, H, nh * hd, rv.b.h, H, R, false, L, a.o_b);
+    else gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.h, H, R, false, L, a.o_b);
+    norm_add(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, R, H, st);
   } else if (split) {  // the bias onto the residual after the GEMM's sums (in a Q8_0 pass, in its epilogue)
     gemm_presplit(a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
   } else if (residual16_pass(ps)) {  // fusion=0: as gemm_staged_bf16 adds it; h (H wide; qbuf in a pass) is free here
