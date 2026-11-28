@@ -42,6 +42,7 @@ void test_gemm() {
       const Vec acc0 = down(dy, want.size());
       expect("pipelined accumulate " + tag, acc0, want16_acc, 2e-5);
       for (int c = 1; c < kTcConfigs; ++c) {
+        if (!gemm_tc_cfg_runs(c, false)) continue;
         CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), y0.size() * 4, cudaMemcpyHostToDevice));
         gemm_tc(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, true, TL, c);
         expect("pipelined configuration " + std::to_string(c) + ": same bits " + tag, down(dy, want.size()), acc0, 0);
@@ -431,8 +432,8 @@ void test_gemm_glu(int M, int I, int K) {
     expect(std::string(what) + ", next GEMM: same bits", down(dz1, size_t(M) * H), down(dz2, size_t(M) * H), 0);
   };
   for (int c = 0; c < kTcConfigs; ++c) {
-    run(("bf16 weights, configuration " + std::to_string(c)).c_str(), false, c, TL);
-    run(("nvfp4 weights, configuration " + std::to_string(c)).c_str(), true, c, TL);
+    if (gemm_tc_cfg_runs(c, false)) run(("bf16 weights, configuration " + std::to_string(c)).c_str(), false, c, TL);
+    if (gemm_tc_cfg_runs(c, true)) run(("nvfp4 weights, configuration " + std::to_string(c)).c_str(), true, c, TL);
   }
   if (gemm_w4a4_supported() && K % 128 == 0) {
     static KernelOptions o;
@@ -492,6 +493,199 @@ void test_gemm_glu(int M, int I, int K) {
              down(dz2, size_t(M) * H), 0);
     }
   }
+}
+
+namespace {
+// Values in [-span, span) from a hash of the index and the seed (inputs too large to draw on the host).
+__device__ __forceinline__ float hashed(size_t i, uint32_t seed, float span) {
+  uint32_t h = uint32_t(i) * 2654435761u ^ (seed + uint32_t(i >> 32) * 0x9e3779b9u);
+  h ^= h >> 15;
+  h *= 2246822519u;
+  h ^= h >> 13;
+  h *= 3266489917u;
+  h ^= h >> 16;
+  return span * (float(h >> 8) * (2.f / 16777216.f) - 1.f);
+}
+__global__ void k_fill_hashed(float* p, size_t n, uint32_t seed, float span) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    p[i] = hashed(i, seed, span);
+}
+__global__ void k_fill_hashed_bf16(bf16* p, size_t n, uint32_t seed, float span) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    p[i] = __float2bfloat16_rn(hashed(i, seed, span));
+}
+__global__ void k_words_differ(const uint32_t* a, const uint32_t* b, size_t n, unsigned long long* count) {
+  unsigned long long d = 0;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    d += a[i] != b[i];
+  for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+  if ((threadIdx.x & 31) == 0 && d) atomicAdd(count, d);
+}
+// The 32-bit words of `bytes` (a multiple of 4) where a and b differ, counted on the device.
+size_t words_differ(const void* a, const void* b, size_t bytes, unsigned long long* count) {
+  CK(cudaMemset(count, 0, sizeof(*count)));
+  k_words_differ<<<1024, 256>>>(static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b), bytes / 4, count);
+  unsigned long long d = 0;
+  CK(cudaMemcpy(&d, count, sizeof(d), cudaMemcpyDeviceToHost));
+  return size_t(d);
+}
+}  // namespace
+
+// The prefill GEMM's configurations on a pass's shapes (numerics.md gemm_tc: C, K): every configuration that runs
+// here gives, at each pass's rows, the bits of configuration 0's first rows at the most rows (memcmp on the device,
+// the output poisoned before each launch): Qwen3.8-27B's five GEMMs at 4096, 3968, 3392 and 1600 rows (a 200,000
+// token prompt's passes; on the TMA configuration a last m-tile of 128 rows or fewer, 64 or 128 of them, paired across
+// column tiles, and the last partial wave in halves), plain, accumulating and with SwiGLU; and odd shapes at 17..4096
+// rows: weight boxes past N (300, 130 and 64 columns, 2 I = 2000), an odd count of column tiles (333, 16480), N odd,
+// K = 64, 96 and 136 (not a multiple of 32), y at an odd float offset.  Configuration 0 against float64 on sampled
+// outputs (1e-4; with SwiGLU 1e-2, its bf16 rounding).
+void test_gemm_tc_units() {
+  std::printf("the prefill GEMM's configurations on a pass's shapes\n");
+  struct S {
+    const char* name;
+    int N, K;
+    bool glu, acc;
+    std::vector<int> rows;  // the most first
+  };
+  const std::vector<int> passes = {4096, 3968, 3392, 1600}, odd = {4096, 3968, 1000, 300, 129, 128, 77, 33, 17};
+  const S shapes[] = {{"gate|up", 34816, 5120, true, false, passes}, {"down", 5120, 17408, false, true, passes},
+                      {"gdn in", 16480, 5120, false, false, passes}, {"q|k|v|gate", 14336, 5120, false, false, passes},
+                      {"out", 5120, 6144, false, true, passes},      {"N 333", 333, 256, false, true, odd},
+                      {"N 300", 300, 128, false, true, odd},         {"N 130", 130, 96, false, false, odd},
+                      {"N 64", 64, 2560, false, true, odd},          {"I 1000", 2000, 512, true, false, odd},
+                      {"I 64", 128, 256, true, false, odd},          {"I 192", 384, 160, true, false, odd},
+                      {"K 64", 640, 64, false, false, odd},          {"K 136", 200, 136, false, true, odd},
+                      {"16480 x 96", 16480, 96, false, true, odd}};
+  const int most = 4096, k_max = 17408;
+  const size_t bytes = scratch_bytes(most, k_max, false);
+  void* mem = dev<unsigned char>(bytes);
+  const Scratch sc = scratch_in(mem, bytes, most, k_max, false);
+  Launch L = TL;
+  L.scratch = &sc;
+  auto* count = dev<unsigned long long>(1);
+  std::vector<int> runs;
+  for (int c = 0; c < kTcConfigs; ++c)
+    if (gemm_tc_cfg_runs(c, false)) runs.push_back(c);
+  for (const S& s : shapes) {
+    seed("gemm tc units", s.N, s.K);
+    const int M0 = s.rows.front(), I = s.N / 2;
+    const size_t out_cols = s.glu ? size_t(I) : size_t(s.N), elem = s.glu ? 2 : 4;
+    bf16* w = dev<bf16>(size_t(s.N) * s.K);
+    k_fill_hashed_bf16<<<1024, 256>>>(w, size_t(s.N) * s.K, uint32_t(rng()), std::sqrt(3.f / s.K));
+    float *x = nullptr, *y0 = nullptr, *y = nullptr;
+    const uint32_t xs = uint32_t(rng());
+    if (s.glu) {
+      k_fill_hashed_bf16<<<1024, 256>>>(sc.abuf, size_t(M0) * s.K, xs, 2.f);  // the staged rows gemm_glu_staged reads
+    } else {
+      x = dev<float>(size_t(M0) * s.K);
+      k_fill_hashed<<<1024, 256>>>(x, size_t(M0) * s.K, xs, 2.f);
+      y = dev<float>(size_t(M0) * s.N);
+      if (s.acc) {
+        y0 = dev<float>(size_t(M0) * s.N);
+        k_fill_hashed<<<1024, 256>>>(y0, size_t(M0) * s.N, uint32_t(rng()), 1.f);
+      }
+    }
+    void* out = s.glu ? static_cast<void*>(sc.glu) : static_cast<void*>(y);
+    auto run = [&](int cfg, int M) {
+      const size_t n = size_t(M) * out_cols * elem;
+      if (s.acc) CK(cudaMemcpy(y, y0, n, cudaMemcpyDeviceToDevice));
+      else CK(cudaMemset(out, 0xFF, n));  // a launch that wrote nothing differs
+      if (s.glu) gemm_glu_staged(w, nullptr, nullptr, nullptr, I, s.K, M, L, cfg);
+      else gemm_tc(x, s.K, w, s.N, s.K, y, s.N, M, s.acc, L, cfg);
+      CK(cudaGetLastError());
+      return n;
+    };
+    void* ref = dev<unsigned char>(size_t(M0) * out_cols * elem);
+    CK(cudaMemcpy(ref, out, run(0, M0), cudaMemcpyDeviceToDevice));
+    // configuration 0 at sampled outputs against float64 of its bf16 inputs (and y0, accumulating; SwiGLU of them)
+    double err = 0, scale = 1e-30;
+    for (int i = 0; i < 16; ++i) {
+      const int r = int(rng() % uint32_t(M0)), c = int(rng() % uint32_t(out_cols));
+      auto row = [&](const bf16* p, size_t off) {
+        std::vector<uint16_t> h(s.K);
+        CK(cudaMemcpy(h.data(), p + off, size_t(s.K) * 2, cudaMemcpyDeviceToHost));
+        Vec v(s.K);
+        for (int k = 0; k < s.K; ++k) v[k] = from_bf16(h[k]);
+        return v;
+      };
+      Vec a(s.K);
+      if (s.glu) {
+        a = row(sc.abuf, size_t(r) * s.K);
+      } else {
+        std::vector<float> h(s.K);
+        CK(cudaMemcpy(h.data(), x + size_t(r) * s.K, size_t(s.K) * 4, cudaMemcpyDeviceToHost));
+        for (int k = 0; k < s.K; ++k) a[k] = from_bf16(to_bf16(h[k]));
+      }
+      auto dot = [&](int n) {
+        const Vec b = row(w, size_t(n) * s.K);
+        double d = 0;
+        for (int k = 0; k < s.K; ++k) d += a[k] * b[k];
+        return d;
+      };
+      double want = 0, got = 0;
+      if (s.glu) {
+        const double g = dot(c), u = dot(I + c);
+        want = g / (1 + std::exp(-g)) * u;
+        uint16_t h = 0;
+        CK(cudaMemcpy(&h, static_cast<bf16*>(ref) + size_t(r) * I + c, 2, cudaMemcpyDeviceToHost));
+        got = from_bf16(h);
+      } else {
+        want = dot(c);
+        if (s.acc) {
+          float h0 = 0;
+          CK(cudaMemcpy(&h0, y0 + size_t(r) * s.N + c, 4, cudaMemcpyDeviceToHost));
+          want += h0;
+        }
+        float h = 0;
+        CK(cudaMemcpy(&h, static_cast<float*>(ref) + size_t(r) * s.N + c, 4, cudaMemcpyDeviceToHost));
+        got = h;
+      }
+      err = std::max(err, std::fabs(got - want));
+      scale = std::max(scale, std::fabs(want));
+    }
+    // SwiGLU: its bf16 rounding; float32 sums over K up to 17408 (2.3e-5 measured there)
+    const double tol = s.glu ? 1e-2 : 1e-4;
+    bool same = err / scale <= tol;
+    std::string what;
+    for (int M : s.rows) {
+      for (int c : runs) {
+        if (c == 0 && M == M0) continue;
+        const size_t d = words_differ(out, ref, run(c, M), count);
+        same &= d == 0;
+        if (d) what += " configuration " + std::to_string(c) + " at " + std::to_string(M) + " rows: " +
+                       std::to_string(d) + " words differ;";
+      }
+    }
+    std::printf("  %-4s %s %d x %d%s, %d configurations at %zu row counts: configuration 0's bits (sampled rel err "
+                "%.1e)%s\n", same ? "ok" : "FAIL", s.name, s.N, s.K, s.glu ? " (SwiGLU)" : s.acc ? " (+=)" : "",
+                int(runs.size()), s.rows.size(), err / scale, what.c_str());
+    g_fail += !same;
+    for (void* p : {static_cast<void*>(w), static_cast<void*>(x), static_cast<void*>(y0), static_cast<void*>(y), ref})
+      if (p) CK(cudaFree(p));
+  }
+  {  // y one float into its buffer (4-byte aligned, not 8): every configuration the same bits there
+    seed("gemm tc units, y offset");
+    const int M = 300, N = 640, K = 256;
+    bf16* w = dev<bf16>(size_t(N) * K);
+    float *x = dev<float>(size_t(M) * K), *y0 = dev<float>(size_t(M) * N), *y1 = dev<float>(size_t(M) * N + 1);
+    k_fill_hashed_bf16<<<1024, 256>>>(w, size_t(N) * K, uint32_t(rng()), std::sqrt(3.f / K));
+    k_fill_hashed<<<1024, 256>>>(x, size_t(M) * K, uint32_t(rng()), 2.f);
+    gemm_tc(x, K, w, N, K, y0, N, M, false, L, 0);
+    bool same = true;
+    for (int c : runs) {
+      CK(cudaMemset(y1, 0xFF, (size_t(M) * N + 1) * 4));
+      gemm_tc(x, K, w, N, K, y1 + 1, N, M, false, L, c);
+      CK(cudaGetLastError());
+      same &= words_differ(y1 + 1, y0, size_t(M) * N * 4, count) == 0;
+    }
+    std::printf("  %-4s y at an odd float offset, %d x %d, %d rows: every configuration gives configuration 0's bits\n",
+                same ? "ok" : "FAIL", N, K, M);
+    g_fail += !same;
+    for (void* p : {static_cast<void*>(w), static_cast<void*>(x), static_cast<void*>(y0), static_cast<void*>(y1)})
+      CK(cudaFree(p));
+  }
+  CK(cudaFree(count));
+  CK(cudaFree(mem));
 }
 
 // A release build (FLYX_TUNE_CANDIDATES off) compiles a GEMM configuration only for the architectures whose tables

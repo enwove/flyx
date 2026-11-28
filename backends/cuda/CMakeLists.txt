@@ -103,16 +103,17 @@ add_library(flyx_cuda_compat_kernels STATIC ${FLYX_CUDA_COMPAT_SOURCES})
 flyx_configure_cuda_lib(flyx_cuda_compat_kernels "${flyx_compat_archs}" USES_TABLES)
 target_link_libraries(flyx_cuda_kernels PUBLIC flyx_cuda_compat_kernels)
 
-# Kernels for sm_120a only (block-scaled FP4 tensor cores): their own library, machine code only (an sm_120a kernel
-# runs on no other GPU), a stub where sm_120 is not built.  The launchers check the device at run time.
+# Kernels for sm_120a only (block-scaled FP4 tensor cores, setmaxnreg): their own library, machine code only (an sm_120a
+# kernel runs on no other GPU), stubs where sm_120 is not built.  The launchers check the device at run time.
 set(flyx_arch_numbers ${FLYX_CUDA_ARCHS})
 list(TRANSFORM flyx_arch_numbers REPLACE "-(real|virtual)$" "")
 if("120" IN_LIST flyx_arch_numbers)
-  add_library(flyx_cuda_sm120a STATIC kernels/gemm_w4a4.cu kernels/moe_w4a4.cu kernels/gemm_q8_tma.cu)
+  add_library(flyx_cuda_sm120a STATIC kernels/gemm_w4a4.cu kernels/moe_w4a4.cu kernels/gemm_q8_tma.cu
+              kernels/gemm_tma.cu)
   flyx_configure_cuda_lib(flyx_cuda_sm120a "120a-real")
   target_link_libraries(flyx_cuda_kernels PUBLIC flyx_cuda_sm120a)
 else()
-  target_sources(flyx_cuda_kernels PRIVATE kernels/gemm_w4a4_none.cu)
+  target_sources(flyx_cuda_kernels PRIVATE kernels/gemm_w4a4_none.cu kernels/gemm_tma_none.cu)
 endif()
 
 set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp

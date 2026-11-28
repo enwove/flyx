@@ -378,6 +378,7 @@ void test_gdn(const GdnDims d, const int rows, const double tol);
 void test_gdn_seqs(const GdnDims d);
 void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const double tol);
 void test_gemm_glu(int M, int I, int K);
+void test_gemm_tc_units();
 void test_gemm_w4a4(int M, int N, int K);
 void test_head_cert(int V, int K);
 void test_head_cert_input_rounding();

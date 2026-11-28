@@ -422,30 +422,45 @@ void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, c
 }
 
 // Prefill GEMM configurations: backends/cuda/variants/candidates.toml (prefill_tc, FLYX_PREFILL_TC); all give the
-// same bits.
+// same bits.  The TMA one (gemm_tma.cu) runs bf16 weights on sm_120a alone.
 static_assert(FLYX_PREFILL_TC_COUNT == kTcConfigs, "kernels.cuh: kTcConfigs, the prefill_tc configurations");
-template <bool FP4, int WN, int WM, int ST, bool GLU, int BN>
+constexpr bool kTcTma[] = {
+#define FLYX_TC_TMA(i, bm, bn, wn, stages, tma) tma != 0,
+    FLYX_PREFILL_TC(FLYX_TC_TMA)
+#undef FLYX_TC_TMA
+};
+
+template <bool FP4, int WN, int WM, int ST, bool GLU, int BN, bool TMA>
 void launch_tc_cfg(const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
                    float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu) {
-  constexpr int BM = 64 * WM;
-  using Smem = TcSmem<FP4, BM, BN, ST>;
-  static const bool attr = set_dynamic_smem(k_gemm_tc<FP4, WN, WM, ST, GLU, BN>, sizeof(Smem), true);
-  (void)attr;
-  const dim3 grid(ceil_div(M, BM), ceil_div(N, BN));
-  k_gemm_tc<FP4, WN, WM, ST, GLU, BN><<<grid, 32 * WM * WN, sizeof(Smem), st>>>(a, K, W, Q, S, RS, N, K, y, ldy, M,
-                                                                                accumulate, glu);
+  if constexpr (TMA) {
+    if (FP4 || !gemm_tma_supported()) {
+      std::fprintf(stderr, "flyx-cuda: the TMA prefill GEMM takes bf16 weights on sm_120a (gemm_tc_cfg_runs)\n");
+      std::abort();
+    }
+    gemm_tma(a, W, N, K, y, ldy, M, accumulate, glu, st);
+  } else {
+    constexpr int BM = 64 * WM;
+    using Smem = TcSmem<FP4, BM, BN, ST>;
+    static const bool attr = set_dynamic_smem(k_gemm_tc<FP4, WN, WM, ST, GLU, BN>, sizeof(Smem), true);
+    (void)attr;
+    const dim3 grid(ceil_div(M, BM), ceil_div(N, BN));
+    k_gemm_tc<FP4, WN, WM, ST, GLU, BN><<<grid, 32 * WM * WN, sizeof(Smem), st>>>(a, K, W, Q, S, RS, N, K, y, ldy, M,
+                                                                                  accumulate, glu);
+  }
 }
 
 // The configuration a prefill GEMM gets: the first prefill_tc rule of the GPU's table (or the one it inherits,
-// else the defaults) for the weights' format, M rows and the GEMM's 64 x 128 tiles per SM.
+// else the defaults) for the weights' format, M rows and the GEMM's 64 x 128 tiles per SM whose configuration runs
+// here (the TMA one: bf16 weights on sm_120a).
 static int tc_config(int tuning, bool fp4, int M, int N) {
   const int s = tables::rules_sku(tuning, tables::kFamilyPrefillTc);
   const double tiles = double(ceil_div(M, 64)) * ceil_div(N, 128), sms = double(device_sm_count());
   for (const auto& r : tables::kPrefillTc)
     if (r.sku == s && (r.fmt < 0 || r.fmt == int(fp4)) && M >= r.lo && M <= r.hi &&
-        (r.tiles_below <= 0 || tiles < r.tiles_below * sms))
+        (r.tiles_below <= 0 || tiles < r.tiles_below * sms) && gemm_tc_cfg_runs(r.cfg, fp4))
       return r.cfg;
-  std::abort();  // the generator checks that each format ends at a rule for the rest
+  std::abort();  // the generator checks that each format ends at a rule for the rest, on a cp.async configuration
 }
 
 // glu non-null: the gate|up GEMM with SwiGLU in its epilogue (N = 2 I columns, glu [M][I]).
@@ -454,9 +469,9 @@ template <bool FP4, bool GLU>
 void launch_tc_glu(int cfg, const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N,
                    int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu) {
   switch (cfg) {
-#define FLYX_TC_CASE(i, bm, bn, wn, stages)                                                                         \
+#define FLYX_TC_CASE(i, bm, bn, wn, stages, tma)                                                                    \
   case i:                                                                                                          \
-    launch_tc_cfg<FP4, wn, bm / 64, stages, GLU, bn>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu);         \
+    launch_tc_cfg<FP4, wn, bm / 64, stages, GLU, bn, tma != 0>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu); \
     break;
     FLYX_PREFILL_TC(FLYX_TC_CASE)
 #undef FLYX_TC_CASE
@@ -502,6 +517,10 @@ void tc_rows(int cfg, const bf16* a, const bf16* W, const uint8_t* Q, const uint
   else launch_tc_by<false>(cfg, a, W, nullptr, nullptr, nullptr, N, K, y, ldy, M, accumulate, L.st, glu);
 }
 }  // namespace
+
+bool gemm_tc_cfg_runs(int cfg, bool fp4) {
+  return cfg >= 0 && cfg < kTcConfigs && (!kTcTma[cfg] || (!fp4 && gemm_tma_supported()));
+}
 
 bool prefill_rows_bf16(const Launch& L, const uint8_t* Q, int K) {
   return L.scratch && L.scratch->af32 && Q && w4a4(L, K);

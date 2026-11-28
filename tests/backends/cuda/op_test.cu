@@ -254,6 +254,7 @@ int main(int argc, char** argv) {
   test_gemm_glu(40, 136, 96);     // a partial tile; NVFP4 scales the slow way (K % 256 != 0)
   test_gemm_glu(200, 384, 512);   // W4A4 too
   test_gemm_glu(300, 1024, 2560);
+  test_gemm_tc_units();
   test_gemm_fp8(1000, 2560);   // a partial column tile
   test_gemm_fp8(1500, 5120);   // the 27B's K: 20 groups of 256
   test_gemm_fp8(77, 256);      // one group, a partial tile of every configuration

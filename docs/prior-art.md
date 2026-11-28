@@ -21,7 +21,7 @@
 
 | Source | License | Where |
 |---|---|---|
-| `basalt` (Jesús Gulfo) `src/prefill/fp4_dense.cu`, itself adapted from Infernix's `nvfp4_a4_tma_kernel` (Ian Ranson and the Infernix contributors) | MIT / Apache-2.0 | `backends/cuda/kernels/gemm_w4a4.cu` (`tma4`): the W4A4 prefill GEMM's TMA pipeline (three-stage mbarrier ring, a producer warpgroup beside eight consumer warps), its instructions shared in `backends/cuda/kernels/common/tma.h`; operands and epilogue are flyx's |
+| `basalt` (Jesús Gulfo) `src/prefill/fp4_dense.cu`, itself adapted from Infernix's `nvfp4_a4_tma_kernel` (Ian Ranson and the Infernix contributors) | MIT / Apache-2.0 | `backends/cuda/kernels/gemm_w4a4.cu` (`tma4`): the W4A4 prefill GEMM's TMA pipeline (three-stage mbarrier ring, a producer warpgroup beside eight consumer warps), its instructions shared in `backends/cuda/kernels/common/tma.h`; `backends/cuda/kernels/gemm_tma.cu`, the bf16 prefill GEMM's TMA configuration, the same pipeline design (four stages); operands, tile walk and epilogues are flyx's |
 
 ### Marks of Other Products
 

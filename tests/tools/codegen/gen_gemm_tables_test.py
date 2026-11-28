@@ -367,13 +367,24 @@ check(text is not None, "a table with prefill rules of its own generates", err)
 if text:
     tc = [list(map(str.strip, e.strip("{}").split(","))) for e in entries(text, "kPrefillTc")]
     cfg = {tuple(map(int, m.groups()[1:])): int(m.group(1))
-           for m in re.finditer(r"X\((\d+), (\d+), (\d+), (\d+), (\d+)\)", text)}
+           for m in re.finditer(r"X\((\d+), (\d+), (\d+), (\d+), (\d+), ([01])\)", text)}
     own = [r for r in tc if r[0] == "0"]
-    check(own == [["0", "0", "1", "128", "0.0", str(cfg[(64, 32, 2, 6)])],
-                  ["0", "1", "1", str(INF), "0.5", str(cfg[(64, 32, 2, 2)])],
-                  ["0", "-1", "1", str(INF), "0.0", str(cfg[(64, 128, 4, 2)])]],
+    check(own == [["0", "0", "1", "128", "0.0", str(cfg[(64, 32, 2, 6, 0)])],
+                  ["0", "1", "1", str(INF), "0.5", str(cfg[(64, 32, 2, 2, 0)])],
+                  ["0", "-1", "1", str(INF), "0.0", str(cfg[(64, 128, 4, 2, 0)])]],
           "the GPU's prefill rules in order, by format, rows and tiles per SM", own)
     check(any(r[0] == "-1" for r in tc), "the default prefill rules follow", tc)
+    check((256, 128, 2, 4, 1) in cfg, "the TMA configuration is compiled", sorted(cfg))
+# The TMA configuration: bf16 weights in a table of sm_120, the rest of them on a cp.async configuration.
+TC_TMA = '{ format = "bf16", rows = [385, 2147483647], pipe = "tma", bm = 256, bn = 128, wn = 2, stages = 4 }'
+text, err = generate({"a": f'sku = "a"\narchitectures = ["12.0"]\n[rules]\nprefill_tc = [{TC_TMA}, {TC_REST}]\n'})
+check(text is not None, "a table of sm_120 names the TMA configuration for bf16 weights", err)
+if text:
+    tma = [m.group(1) for m in re.finditer(r"X\((\d+), 256, 128, 2, 4, 1\)", text)]
+    own = [e for e in entries(text, "kPrefillTc") if e.startswith("{0,")]
+    check(len(tma) == 1 and own == [f"{{0, 0, 385, {INF}, 0.0, {tma[0]}}}", f"{{0, -1, 1, {INF}, 0.0, 0}}"],
+          "its rule, then the cp.async rule for the rest", own)
+TC_TMA_ANY = TC_TMA.replace('format = "bf16", ', "")
 refusals = {
     "a MoE rule for every type in a configuration the other types do not compile": (
         "[rules]\nmoe_gate_up = [{ columns = 2, units = 1 }]\n", "beside the original tiles"),
@@ -446,6 +457,24 @@ refusals = {
     "a prefill rule of no format": (
         f'[rules]\nprefill_tc = [{{ format = "fp8", bm = 64, bn = 32, wn = 2, stages = 6 }}, {TC_REST}]\n',
         "takes a format"),
+    "a pipeline that does not exist": (
+        f'[rules]\nprefill_tc = [{{ format = "bf16", pipe = "wgmma", bm = 64, bn = 32, wn = 2, stages = 6 }}, '
+        f'{TC_REST}]\n', "takes pipe"),
+    "the TMA configuration in a table of another architecture": (
+        f'architectures = ["9.0"]\n[rules]\nprefill_tc = [{TC_TMA}, {TC_REST}]\n', "a table of sm_120"),
+    "the TMA configuration in a table of no architecture": (
+        f'[rules]\nprefill_tc = [{TC_TMA}, {TC_REST}]\n', "a table of sm_120"),
+    "the TMA configuration for NVFP4 weights": (
+        f'architectures = ["12.0"]\n[rules]\nprefill_tc = [{TC_TMA.replace("bf16", "nvfp4")}, {TC_REST}]\n',
+        "a table of sm_120"),
+    "the TMA configuration for weights of any format": (
+        f'architectures = ["12.0"]\n[rules]\nprefill_tc = [{TC_TMA_ANY}, {TC_REST}]\n', "a table of sm_120"),
+    "the TMA configuration as the rule for the rest": (
+        'architectures = ["12.0"]\n[rules]\nprefill_tc = [{ format = "bf16", pipe = "tma", bm = 256, bn = 128, '
+        f'wn = 2, stages = 4 }}, {TC_REST}]\n', "leaves the rest to a cp.async one"),
+    "a TMA tile that is not compiled": (
+        f'architectures = ["12.0"]\n[rules]\nprefill_tc = [{TC_TMA.replace("stages = 4", "stages = 3")}, '
+        f'{TC_REST}]\n', "compiled configuration"),
     "a K partition per shape broken": ("[rules]\nblocks_q8_runs = [{ runs = 1 }, { n_max = 5120, runs = 2 }]\n",
                                        "rising n_max"),
 }

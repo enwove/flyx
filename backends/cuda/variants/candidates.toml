@@ -394,7 +394,10 @@ units = 2
 # columns (bn), warps along the columns (wn), pipeline stages.  Every one gives the same bits: each output is the
 # same sum in the same order.  64 x 128 of 2 stages takes 24 KB of shared memory (NVFP4 less), four blocks an SM;
 # 64 x 64 and 64 x 32 suit a pass whose 64 x 128 tiles leave SMs idle; deeper pipelines one of few rows, whose
-# blocks each stream their weight columns over K with little compute between the loads.
+# blocks each stream their weight columns over K with little compute between the loads.  pipe = "tma" (the last):
+# gemm_tma.cu for bf16 weights on sm_120a, 256 x 128 tiles of four stages in a TMA and mbarrier ring, a producer
+# warpgroup beside eight consumer warps of 64 x 64 (setmaxnreg), a block an SM walking the tiles; a table of sm_120
+# names it for bf16 weights, and its rule for the rest a cp.async one (where it does not run).
 [[prefill_tc]]
 bm = 64
 bn = 128
@@ -425,6 +428,12 @@ bm = 64
 bn = 64
 wn = 4
 stages = 4
+[[prefill_tc]]
+bm = 256
+bn = 128
+wn = 2
+stages = 4
+pipe = "tma"
 
 # The rules for shapes no table lists, on every GPU whose table (or one it inherits) has no rules of that family.
 [defaults]

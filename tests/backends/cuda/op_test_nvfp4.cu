@@ -297,6 +297,7 @@ void test_fp4() {
       const Vec tc0 = down(dy, want.size());
       expect("nvfp4 pipelined tensor-core path " + tag, tc0, want, 2e-5);
       for (int c = 1; c < kTcConfigs; ++c) {
+        if (!gemm_tc_cfg_runs(c, true)) continue;
         gemm_fp4_tc(dx, s.K, dq, ds, drs, s.N, s.K, dy, s.N, s.rows, false, TL, c);
         expect("nvfp4 pipelined configuration " + std::to_string(c) + ": same bits " + tag, down(dy, want.size()), tc0,
                0);

@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What gemm_w4a4.cu's TMA pipeline takes from here (gemm_q8_tma.cu keeps its own): a tensor map as a kernel argument
-// and its encoding on the host, the full/empty mbarrier ring's instructions and the copies into it.
+// What the TMA pipelines of gemm_w4a4.cu and gemm_tma.cu share (gemm_q8_tma.cu keeps its own): a tensor map as a
+// kernel argument and its encoding on the host, the full/empty mbarrier ring's instructions and the copies into it.
 #pragma once
 
 #include <cstdint>

@@ -885,11 +885,12 @@ void bench_gdn_prefill() {
 }
 
 // The prefill GEMM's configurations (gemm_tc cfg) by shape and rows, TFLOPS,
-// bf16 and NVFP4 weights.  Each call includes the float32 -> bf16 rounding of
-// the activations (k_to_bf16), which a prefill pass mostly leaves to the
-// producer kernels (gemm_tc_staged): the trace of a real pass shows the GEMM
-// alone (bench/trace).
-// cuda_bench tc [NxK ...]: the shapes given (default kShapes), 24..2048 rows.
+// bf16 and NVFP4 weights (the TMA configuration, cfg6: bf16 weights on
+// sm_120a; "-" where a configuration does not run).  Each call includes the
+// float32 -> bf16 rounding of the activations (k_to_bf16), which a prefill
+// pass mostly leaves to the producer kernels (gemm_tc_staged): the trace of a
+// real pass shows the GEMM alone (bench/trace).
+// cuda_bench tc [NxK ...]: the shapes given (default kShapes), 24..4096 rows.
 void bench_tc(int argc, char** argv) {
   header();
   std::printf("prefill GEMM TFLOPS per configuration (bf16 | nvfp4), random weights and activations\n");
@@ -901,6 +902,14 @@ void bench_tc(int argc, char** argv) {
       if (std::sscanf(argv[i], "%dx%d", &n, &k) == 2) shapes.push_back({argv[i], n, k});
     }
   }
+  const int most = 4096;
+  int k_max = 0;
+  for (const auto& s : shapes) k_max = std::max(k_max, s.K);
+  void* mem = nullptr;
+  const size_t bytes = scratch_bytes(most, k_max);
+  CK(cudaMalloc(&mem, bytes));
+  const Scratch scratch = scratch_in(mem, bytes, most, k_max);
+  const Launch L{0, &scratch, &g_bench_opts};
   for (const auto& s : shapes) {
     if (s.N == 248320) continue;
     Weights W(s, true);
@@ -913,17 +922,21 @@ void bench_tc(int argc, char** argv) {
     k_fill<<<1024, 256>>>(sc, sb, 13u, 0x28, 0x18);  // e4m3 scales around 0.125 .. 1
     CK(cudaMalloc(&rs, size_t(s.N) * 4));
     k_fill_f<<<64, 256>>>(rs, size_t(s.N), 17u, 0.01f, 0.01f);
-    CK(cudaMalloc(&x, size_t(2048) * s.K * 4));
-    k_fill_f<<<1024, 256>>>(x, size_t(2048) * s.K, 19u, -2.f, 4.f);
-    CK(cudaMalloc(&y, size_t(2048) * s.N * 4));
-    for (int rows : {24, 32, 48, 64, 96, 128, 256, 512, 1024, 2048}) {
+    CK(cudaMalloc(&x, size_t(most) * s.K * 4));
+    k_fill_f<<<1024, 256>>>(x, size_t(most) * s.K, 19u, -2.f, 4.f);
+    CK(cudaMalloc(&y, size_t(most) * s.N * 4));
+    for (int rows : {24, 32, 48, 64, 96, 128, 256, 384, 512, 1024, 1600, 2048, 3392, 3968, 4096}) {
       std::printf("%-14s r%-5d", s.name, rows);
       const double tf = 2.0 * rows * s.N * s.K / 1e12;
       for (int fp4 = 0; fp4 < 2; ++fp4) {
         for (int c = 0; c < kTcConfigs; ++c) {
+          if (!gemm_tc_cfg_runs(c, fp4)) {
+            std::printf(" cfg%d     -", c);
+            continue;
+          }
           const double ms = time_ms([&] {
-            if (fp4) gemm_fp4_tc(x, s.K, q, sc, rs, s.N, s.K, y, s.N, rows, true, BL(0), c);
-            else gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, true, BL(0), c);
+            if (fp4) gemm_fp4_tc(x, s.K, q, sc, rs, s.N, s.K, y, s.N, rows, true, L, c);
+            else gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, true, L, c);
           }, 10);
           std::printf(" cfg%d %5.1f", c, tf / (ms / 1e3));
         }
@@ -936,6 +949,7 @@ void bench_tc(int argc, char** argv) {
     cudaFree(x);
     cudaFree(y);
   }
+  cudaFree(mem);
 }
 
 // NVFP4 prefill GEMMs: bf16 activations on bf16 tensor cores (gemm_fp4_tc,

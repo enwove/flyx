@@ -428,7 +428,10 @@ void gemm_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y,
 // gemm_fp4() for more than 16 rows.  Explicit entry points for tests and
 // benchmarks: cfg picks one of kTcConfigs compiled configurations (all give
 // the same bits), -1 the GPU's table's (candidates.toml: prefill_tc).
-constexpr int kTcConfigs = 6;  // the prefill_tc configurations
+constexpr int kTcConfigs = 7;  // the prefill_tc configurations
+// Whether configuration cfg runs here for bf16 (fp4 false) or NVFP4 weights: the TMA one takes bf16 weights on an
+// sm_120 device of a build with sm_120a (gemm_tma.cu), the others any.
+bool gemm_tc_cfg_runs(int cfg, bool fp4);
 void gemm_tc(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int M, bool accumulate,
              const Launch& L, int cfg = -1);
 void gemm_fp4_tc(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,

@@ -72,9 +72,13 @@ three tensor-core kernels instead (``tensor_cores``); every one gives the same
 bits too.
 
 Prefill GEMMs on the bf16 tensor cores (``prefill_tc``: block tile rows and
-columns, warps along the columns, pipeline stages) have rules by the weights'
-format, the pass's rows and the GEMM's 64 x 128 tiles per SM; every one gives
-the same bits.
+columns, warps along the columns, pipeline stages, and the pipeline: cp.async,
+or ``pipe = "tma"``, gemm_tma.cu's 256 x 128 tiles on sm_120a, for bf16
+weights alone) have rules by the weights' format, the pass's rows and the
+GEMM's 64 x 128 tiles per SM; every one gives the same bits.  A rule naming the
+TMA configuration takes bf16 weights in a table of sm_120, and the backend
+passes over it where the configuration does not run (gemm_tc_cfg_runs), so each
+format's rule for the rest names a cp.async one.
 
 MoE layers' packed expert GEMMs on dp4a (``moe_dp4a``: output columns a warp,
 units a lane has in flight; 0 and 0, the original tiles) have rules for their
@@ -106,14 +110,26 @@ MT_KEYS = ("nt", "chunks", "unroll", "parts")
 FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll")
 BLOCKS_KEYS = ("nt", "nw", "kw")
 Q8_KEYS = ("bn", "qk", "bm")
-# Prefill GEMMs on the bf16 tensor cores (k_gemm_tc): block tile rows and columns, warps along the columns, stages.
+# Prefill GEMMs on the bf16 tensor cores (k_gemm_tc): block tile rows and columns, warps along the columns, stages;
+# pipe: "cp.async" (k_gemm_tc, the default) or "tma" (gemm_tma.cu: sm_120a, bf16 weights, its one tile).
 TC_KEYS = ("bm", "bn", "wn", "stages")
+TC_PIPES = ("cp.async", "tma")
+TC_TMA = (256, 128, 2, 4)  # the TMA configuration's tile: bm, bn, wn, stages
+TC_TMA_ARCH = 120  # the compute capability of the tables that may name it (its cubin is sm_120a's)
 TC_SMEM = 99 * 1024  # an SM's dynamic shared memory for one block (sm_86 and up: 99 KB)
 ROUND_KEYS = ("rows", "columns", "ahead", "warps", "staged", "parts")
 ROUND_DEFAULTS = {"warps": 8, "staged": 0, "parts": 1}  # a block of 8 warps; the rows read from global memory
 # The types k_round_blocks_warps takes (gemm_blocks_round_impl.cuh: WarpsType).
 WARPS_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K", "Q6_K"})
 ROUND_ROWS = (1, 2, 4, 8, 16)  # the rows a dp4a round kernel holds; a round runs the fewest that take its rows
+
+
+def tc_key(d: dict, where: str) -> tuple:
+    """A prefill_tc configuration: (bm, bn, wn, stages, tma: 0 or 1)."""
+    pipe = d.get("pipe", TC_PIPES[0])
+    if pipe not in TC_PIPES:
+        raise SystemExit(f"{where}: prefill_tc takes pipe {' or '.join(map(repr, TC_PIPES))}: {d}")
+    return (*key(d, TC_KEYS), TC_PIPES.index(pipe))
 
 
 def round_key(d: dict) -> tuple:
@@ -204,8 +220,13 @@ class Compiled:
                 or any(m != MOE_ORIGINAL and (m[0] not in (1, 2, 4) or m[1] not in (1, 2)) for m in self.moe)):
             raise SystemExit(f"{where}: moe_dp4a takes the original tiles (columns 0, units 0) and columns 1, 2 or 4 "
                              f"with units 1 or 2, each configuration once; got {self.moe}")
-        self.tc = [key(c, TC_KEYS) for c in cand["prefill_tc"]]
-        for bm, bn, wn, st in self.tc:
+        self.tc = [tc_key(c, where) for c in cand["prefill_tc"]]
+        for bm, bn, wn, st, tma in self.tc:
+            if tma:
+                if (bm, bn, wn, st) != TC_TMA or st * (bm + bn) * 64 > TC_SMEM:
+                    raise SystemExit(f"{where}: the TMA prefill_tc configuration is bm, bn, wn, stages "
+                                     f"{TC_TMA} (gemm_tma.cu); got {(bm, bn, wn, st)}")
+                continue
             threads = 32 * (bm // 64) * wn
             if (bm not in (64, 128) or bn not in (16, 32, 64, 128) or bn % (16 * wn) or bm * 4 % threads
                     or bn * 4 < threads or bn * 4 % threads or bn > threads or not 2 <= st <= 8
@@ -443,24 +464,30 @@ def moe_rules(rules, where, c: Compiled):
     return out
 
 
-def tc_rules(rules, where, c: Compiled):
+def tc_rules(rules, where, c: Compiled, arch: int):
     """Prefill GEMMs: the first rule that matches the weights' format (bf16 or nvfp4; none: both), the pass's rows
-    and the GEMM's 64 x 128 tiles per SM (below sm_tiles_below; none: any).  Each format ends at a rule for the
-    rest.  (fmt: -1 both, 0 bf16, 1 nvfp4; lo, hi, tiles_below, cfg)."""
+    and the GEMM's 64 x 128 tiles per SM (below sm_tiles_below; none: any), of a configuration that runs there.
+    Each format ends at a rule for the rest, a cp.async configuration; the TMA one serves bf16 weights in a table of
+    sm_120 (arch: the table's compute capability, 0 for the defaults).  (fmt: -1 both, 0 bf16, 1 nvfp4; lo, hi,
+    tiles_below, cfg)."""
     out, ends = [], set()
     for r in rules:
         fmt = {None: -1, "bf16": 0, "nvfp4": 1}.get(r.get("format"), -2)
         lo, hi = r.get("rows", [1, INF])
         below = float(r.get("sm_tiles_below", 0))
-        k = key(r, TC_KEYS) if set(TC_KEYS) <= set(r) else None
+        k = tc_key(r, where) if set(TC_KEYS) <= set(r) else None
         if (fmt == -2 or not 1 <= lo <= hi or ("sm_tiles_below" in r and below <= 0) or k not in c.tc
-                or set(r) - {"format", "rows", "sm_tiles_below", *TC_KEYS}):
+                or set(r) - {"format", "rows", "sm_tiles_below", "pipe", *TC_KEYS}):
             raise SystemExit(f"{where}: a prefill_tc rule takes a format (bf16 or nvfp4), rows from 1, "
                              f"sm_tiles_below > 0 and a compiled configuration: {r}")
         fmts = {0, 1} if fmt < 0 else {fmt}
         if fmts <= ends:
             raise SystemExit(f"{where}: a prefill_tc rule after the rules for the rest of its formats: {r}")
-        if (lo, hi) == (1, INF) and "sm_tiles_below" not in r:
+        rest = (lo, hi) == (1, INF) and "sm_tiles_below" not in r
+        if k[4] and (fmt != 0 or arch != TC_TMA_ARCH or rest):
+            raise SystemExit(f"{where}: a prefill_tc rule naming the TMA configuration takes format = \"bf16\" in a "
+                             f"table of sm_{TC_TMA_ARCH} and leaves the rest to a cp.async one: {r}")
+        if rest:
             ends |= fmts
         out.append((fmt, lo, hi, below, c.tc.index(k)))
     if ends != {0, 1}:
@@ -468,8 +495,9 @@ def tc_rules(rules, where, c: Compiled):
     return out
 
 
-def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=None) -> dict:
-    """The families of rules in `d` (candidates.toml's [defaults]: every one; a table's [rules]: any), checked."""
+def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=None, arch: int = 0) -> dict:
+    """The families of rules in `d` (candidates.toml's [defaults]: every one; a table's [rules]: any, arch its
+    compute capability), checked."""
     known = {k for keys in FAMILIES.values() for k in keys}
     if set(d) - known:
         raise SystemExit(f"{where}: unknown rules {sorted(set(d) - known)}; the families are {sorted(known)}")
@@ -495,7 +523,7 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=N
         elif family == "moe_gate_up":
             out[family] = moe_rules(d["moe_gate_up"], where, c)
         elif family == "prefill_tc":
-            out[family] = tc_rules(d["prefill_tc"], where, c)
+            out[family] = tc_rules(d["prefill_tc"], where, c, arch)
         else:
             out[family] = round_rules(d["blocks_round"], where, c, default_rounds)
     return out
@@ -761,7 +789,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     emit_xmacro("FLYX_BLOCKS_Q8", "X(index, bn, qk, bm)", c.q8)
     emit_xmacro("FLYX_BLOCKS_ROUND", "X(index, rows, columns, ahead, warps, staged, parts)", c.rounds)
     emit_xmacro("FLYX_MOE_DP4A", "X(index, columns, units): 0 and 0, the original tiles", c.moe)
-    emit_xmacro("FLYX_PREFILL_TC", "X(index, bm, bn, wn, stages)", c.tc)
+    emit_xmacro("FLYX_PREFILL_TC", "X(index, bm, bn, wn, stages, tma)", c.tc)
     out.append("")
     out.append("namespace flyx::cuda::tables {")
     out.append("// The families of rules a table may have beside its shapes (bit i: the i-th), as the defaults have them.")
@@ -1013,7 +1041,8 @@ def main(argv=None) -> int:
         rules += shape_rules(path, t, sid, c)
         flash_gqa += flash_gqa_rules(path, t, sid)
         strata_placement += strata_placement_rules(path, t, sid)
-        own = family_rules(t.get("rules", {}), f"{path} [rules]", c, every=False, default_rounds=defaults["blocks_round"])
+        own = family_rules(t.get("rules", {}), f"{path} [rules]", c, every=False,
+                           default_rounds=defaults["blocks_round"], arch=sku_archs[-1])
         if own:
             families.append((sid, own))
     for sid, (_, _, parent, _, _) in enumerate(skus):  # an inheritance chain ends
