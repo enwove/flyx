@@ -1102,10 +1102,11 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
 // type the prompt kernel is compiled for (mmq: moe_mmq_type) takes its 64-row tasks in every chunk, its last one of
 // 16 rows or fewer too, whatever their density, so a row's sums depend neither on the pass nor on where the chunks
 // fall (numerics class K).  Everything else keeps the rounds' bits: a dense chunk of more than FLYX_MAX_ROWS rows (2 or
-// more rows an expert on average) the 16-row kernel, the rest the low-register dp4a kernels (4-row tasks); so do
-// rounds, the passes of 16 rows or fewer, and every pass with option moe_mmq=0.
+// more rows an expert on average) the 16-row kernel, the rest the low-register dp4a kernels (4-row tasks); so do a
+// round's rows (Launch::round_rows, a wide round's up to FLYX_MAX_WIDE_ROWS: numerics class R), the passes of 16 rows
+// or fewer, and every pass with option moe_mmq=0.
 int moe_mma_rows(const Launch& L, int pass, int rc, int M, int n_experts, bool mmq) {
-  if (pass > FLYX_MAX_ROWS && opts(L).moe_mmq && mmq) return kMoeMmqRows;
+  if (!L.round_rows && pass > FLYX_MAX_ROWS && opts(L).moe_mmq && mmq) return kMoeMmqRows;
   return rc > FLYX_MAX_ROWS && M >= 2 * n_experts ? 16 : 0;
 }
 

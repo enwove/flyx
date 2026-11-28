@@ -2195,6 +2195,30 @@ void test_inkling2_moe() {
         expect_bits("moe_mmq down 33 + 4 rows of a 37-row pass == 37 " + label, down(y_split, size_t(R) * H),
                     down(y_full, size_t(R) * H));
       }
+      // A wide round (Launch::round_rows: a lookup or tree round of 17..64 rows) keeps the rounds' bits, never the
+      // prompt kernel's: each of its 37 rows has the bits it has alone (numerics class R), gate|up and down.
+      {
+        Launch round = TL;
+        round.round_rows = true;
+        float* act_round = dev<float>(size_t(R) * top_k * I);
+        float* act_one = dev<float>(size_t(R) * top_k * I);
+        float* y_round = dev<float>(size_t(R) * H);
+        float* y_one = dev<float>(size_t(R) * H);
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, act_round, I, &msc, round);
+        moe_down(act_round, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y_round, H, false, &msc, round);
+        for (int r = 0; r < R; ++r) {
+          const size_t pair = size_t(r) * top_k;
+          moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + pair, 1, top_k, I, H, beta, lb, true,
+                      act_one + pair * I, I, &msc, round);
+          moe_down(act_round + pair * I, I, w_dn, d_eidx + pair, d_ew + pair, 1, top_k, H, I, y_one + size_t(r) * H,
+                   H, false, &msc, round);
+        }
+        expect_bits("moe wide round of 37 rows gate|up == each row alone " + label,
+                    down(act_round, size_t(R) * top_k * I), down(act_one, size_t(R) * top_k * I));
+        expect_bits("moe wide round of 37 rows down == each row alone " + label, down(y_round, size_t(R) * H),
+                    down(y_one, size_t(R) * H));
+        for (void* q : {(void*)act_round, (void*)act_one, (void*)y_round, (void*)y_one}) cudaFree(q);
+      }
       // The 37 rows over and over in one pass of 300 (some 75 rows an expert: several 16-row slices and tasks), and
       // in passes of 260 and 257 rows the scratch splits as a sequence's does (MoeScratch::chunk_rows: min(R, 256),
       // state.cpp), into 256 rows and a last chunk of 4 or 1: each row has its bits of the 37-row pass.
