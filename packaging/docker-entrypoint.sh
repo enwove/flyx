@@ -20,7 +20,8 @@ set -euo pipefail
 
 # FLYX_ARGS: more flags for the server, split on whitespace, newlines included, with no shell evaluation of it.  A
 # flag whose own value contains a space belongs in the container's arguments below, where quoting survives
-# (`flyx:local --name "Inkling dev"`).
+# (`flyx:local --name "Inkling dev"`).  FLYX_ARGS is the flag list of the no-arguments case; arguments given to
+# `docker run` are the flag list of the other, and only the one in effect is read for the flags below.
 extra=()
 if [[ -n ${FLYX_ARGS:-} ]]; then
   read -ra extra <<< "${FLYX_ARGS//$'\n'/ }"
@@ -40,6 +41,11 @@ for arg in "$@"; do
     *) args+=("$arg") ;;
   esac
 done
+if (($#)); then
+  flags=("${args[@]}")
+else
+  flags=("${extra[@]}")
+fi
 
 # The binding, from FLYX_HOST and FLYX_PORT unless the caller named one: a port mapping published by Docker reaches
 # nothing bound to the container's own loopback, so it applies to the arguments case too.
@@ -51,28 +57,26 @@ if [[ $port_named -eq 0 ]]; then
   binding+=(--port "${FLYX_PORT:-8080}")
 fi
 
-# The port the address below prints: the last `--port` of the arguments and FLYX_ARGS, since `serve` takes the last,
-# and FLYX_PORT when none of them names one.
+# A key, in the environment: `flyx serve` reads FLYX_API_KEY (and its alias FLYX_KEY) there, and a key on the command
+# line would be readable by every local user through /proc/<pid>/cmdline.  So a generated key is exported, never
+# passed, and anyone who decided the question already is left alone: a key in the environment, --api-key in the flags
+# in effect, --no-auth (which makes the server ignore the environment's key), and --help, which loads nothing.
+decided=${FLYX_API_KEY:-}
+decided=${decided}${FLYX_KEY:-}
 port="${FLYX_PORT:-8080}"
 previous=""
-for word in "${args[@]}" "${extra[@]}"; do
+for word in "${flags[@]}"; do
+  case "$word" in
+    --api-key | --api-key=* | --no-auth | --help | -h) decided=1 ;;
+  esac
   if [[ $previous == --port ]]; then
     port="$word"
   fi
   previous="$word"
 done
-
-# A key, unless the caller supplied one: FLYX_API_KEY, --api-key, or --no-auth (the keyless answer for
-# network_mode: host, where the container has the machine's addresses).  None of those: a random key, kept in the
-# volume so a restart keeps the address a browser has bookmarked, and the address is printed because the dashboard
-# needs the key in its own address to load a model (docs/building.md's Docker section).
-words="${args[*]} ${extra[*]:-}"
-api=()
-if [[ -n ${FLYX_API_KEY:-} ]]; then
-  api=(--api-key "$FLYX_API_KEY")
-elif [[ $words == *--api-key* || $words == *--no-auth* ]]; then
-  :
-else
+if [[ -z $decided ]]; then
+  # The address printed below is the one a browser opens; the key goes to stderr, where the operator of the container
+  # reads it, and a read-only volume says so rather than failing: the key then lasts for the run.
   keyfile="${HOME:-/data}/docker-api-key"
   key=""
   if [[ -r $keyfile ]]; then
@@ -84,13 +88,13 @@ else
       echo "flyx-server: $keyfile is not writable, so this key lasts for the run only" >&2
     fi
   fi
-  api=(--api-key "$key")
+  export FLYX_API_KEY="$key"
   echo "flyx-server: the dashboard at http://127.0.0.1:${port}/#key=$key"
   echo "flyx-server: the same key as Authorization: Bearer $key"
 fi
 
 if (($#)); then
-  exec flyx serve "${binding[@]}" "${args[@]}" "${api[@]}"
+  exec flyx serve "${binding[@]}" "${args[@]}"
 fi
 
 serve=(flyx serve "${binding[@]}")
@@ -100,4 +104,4 @@ fi
 if ((${#extra[@]})); then
   serve+=("${extra[@]}")
 fi
-exec "${serve[@]}" "${api[@]}"
+exec "${serve[@]}"
