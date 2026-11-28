@@ -1015,6 +1015,112 @@ void test_cpu_experts_calibration_placement(const std::filesystem::path& path) {
         "experts on the CPU: raw prompt passes before any request leave the loaded placement");
 }
 
+// The mapped expert path: experts past the split stay in host pages behind the GPU addresses the resident ones have,
+// and the same kernels read them, so every split gives the fully resident bits.  The tiny models' expert planes are
+// smaller than the VMM granule (2 MiB), which sends them to the CPU path; this one is wider (8 experts of 256 x 512:
+// planes of 4 and 2 MiB), and 4 of its 8 experts per layer stay resident.  Its greedy tokens, its four-row lookup
+// round's logits (gathered: only the host experts copied, beside the resident ones' GEMMs), the round after it and a
+// round after a rewind, and two interleaved sessions' tokens, against full residency: with the gathered copies, the
+// copies made one projection after the other (expert_overlap=0), reads through the mapped pages (expert_gather=0), and
+// a decode profile written by one load and placing the next one's experts (page exchange at load and between
+// requests).
+void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
+  TinySpec wide = base;
+  wide.H = 256;
+  wide.inter = 512;
+  wide.n_experts = 8;
+  const auto path = dir / "tiny_inkling2_mapped.gguf";
+  write_tiny_inkling2(path, wide, false, 2004);
+  const auto profile = dir / "mapped_expert_profile";
+  std::error_code ec;
+  std::filesystem::remove_all(profile, ec);
+  const std::string split = ",gpu_experts=4", cached = ",expert_profile=" + profile.generic_string();
+  std::vector<int32_t> want_tokens, want_pair;
+  std::vector<float> want_logits;
+  for (const std::string place :
+       {std::string(",expert_profile=0"), ",expert_profile=0" + split, ",expert_profile=0,expert_overlap=0" + split,
+        ",expert_profile=0,expert_gather=0" + split, cached + split, cached + split}) {
+    const std::string options = "head_cert=0,blocks=packed" + place;
+    auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = options});
+    const auto* api = e->api();
+    if (place.find("gpu_experts") != std::string::npos) {
+      flyx_open_options oo{};
+      oo.options = options.c_str();
+      flyx_load_estimate est{};
+      check(api->estimate_load && api->estimate_load(&e->model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0 &&
+                est.experts_per_layer == 8 && est.cpu_experts == 0,
+            "the wide tiny model's split takes mapped expert pages, not the CPU (" + place + ")");
+    }
+    const auto tokens = fresh_gen(*e, prompt, 12);
+    // Two sessions interleaved, a round each in turn.
+    std::vector<int32_t> pair;
+    {
+      std::string error;
+      Session a(e.get()), b(e.get());
+      if (!a.init(&error) || !b.init(&error)) throw std::runtime_error(error);
+      GenerateRequest request;
+      request.prompt = prompt;
+      request.max_new_tokens = 12;
+      request.ignore_eos = true;
+      std::vector<int32_t> result[2];
+      auto collect = [&](int index) {
+        return [&, index](std::string_view, const int32_t* ids, int count) {
+          result[index].insert(result[index].end(), ids, ids + count);
+          return true;
+        };
+      };
+      Generation first(&a, request, collect(0)), second(&b, request, collect(1));
+      while (!first.done() || !second.done()) {
+        if (!first.done()) first.advance(true);
+        if (!second.done()) second.advance(true);
+      }
+      pair = result[0];
+      pair.insert(pair.end(), result[1].begin(), result[1].end());
+    }
+    // A four-row lookup round with its last draft rejected, the round after it, and a round after a rewind.
+    std::vector<float> logits;
+    {
+      Session s(e.get());
+      std::string err;
+      if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+      const int vocab = e->model().desc().vocab, prefix = int(prompt.size());
+      flyx_gen_params plain{};
+      plain.top_p = 1.f;
+      flyx_round_result r{};
+      if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), prefix, &plain) || api->read(s.seq(), &r))
+        throw std::runtime_error(api->last_error());
+      auto round = [&](flyx_plan* plan, const flyx_gen_params& g, int rows) {
+        if (api->launch(plan, s.seq(), &g) || api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
+        for (int row = 0; row < rows; ++row) {
+          const size_t at = logits.size();
+          logits.resize(at + vocab);
+          if (api->logits(s.seq(), row, logits.data() + at)) throw std::runtime_error(api->last_error());
+        }
+      };
+      const int32_t drafts[] = {tokens[1], tokens[2], (tokens[3] + 1) % vocab};
+      flyx_gen_params given = plain;
+      given.drafts = drafts;
+      given.n_drafts = 3;
+      given.drafts_at = prefix + 1;
+      round(e->lookup_plan(0), given, 4);
+      round(e->round_plan(0), plain, 1);
+      if (api->rewind(s.seq(), prefix + 1, tokens[1]) != 1) throw std::runtime_error("rewinding inside the round");
+      round(e->round_plan(0), plain, 1);
+    }
+    if (want_tokens.empty()) {
+      want_tokens = tokens;
+      want_pair = pair;
+      want_logits = logits;
+      check(tokens.size() == 12 && pair.size() == 24, "the wide tiny model decodes its reference");
+      continue;
+    }
+    check(tokens == want_tokens && pair == want_pair && logits == want_logits,
+          "mapped experts give the fully resident tokens and every round row's logits, bit for bit (" + place + ")");
+  }
+  check(std::filesystem::exists(profile), "the mapped split wrote its decode profile");
+  std::filesystem::remove_all(profile, ec);
+}
+
 // Device bytes the backend's model holds (weights and the copies made of them).
 uint64_t weight_bytes(const Engine& e) {
   flyx_memory_info mi{};
@@ -1464,6 +1570,7 @@ int main(int argc, char** argv) {
       // as well): BF16 and NVFP4 experts, then packed 8-bit gate|up beside NVFP4 down.
       test_cpu_experts_prompt_split(bf16_gguf, "BF16 trunk");
       test_cpu_experts_calibration_placement(bf16_gguf);
+      test_mapped_experts(dir, spec, prompt);
       {
         TinySpec experts = spec;
         experts.packed_gate_nvfp4_down = true;
