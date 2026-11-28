@@ -17,7 +17,8 @@
 * a tiny gpt-oss in MXFP4 and Q8_0, the same in float32 and at gpt-oss's head dimension, 64, with transformers'
   tokens for them (tiny_gpt_oss.py), and golden_test's prompts for the last (golden_gpt_oss_plain.json: held to its
   own plain decoding)
-* a tiny Gemma 4 in Q8_0 and the same in float32, with transformers' tokens for them (tiny_gemma4.py)
+* a tiny Gemma 4 in Q8_0 and the same in float32, with experts too (in Q8_0, float32 and GGML's NVFP4), with
+  transformers' tokens for them (tiny_gemma4.py)
 * a small tokenizer of Gemma 4's kind (SentencePiece's BPE) with tokenizers' ids (gemma4_tokenizer.py)
 """
 from __future__ import annotations
@@ -735,6 +736,7 @@ def main(out):
     tiny_gemma4.write(out, quant=False, stem="gemma4_f32")
     tiny_gemma4.write(out, stem="gemma4_moe", moe=True)
     tiny_gemma4.write(out, quant=False, stem="gemma4_moe_f32", moe=True)
+    tiny_gemma4.write(out, stem="gemma4_moe_nvfp4", moe=True, nvfp4=nvfp4_blocks)
     gemma4_tokenizer.write(out)
     print("wrote GGUF model, tokenizer and independent quantization fixtures")
 

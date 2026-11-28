@@ -348,6 +348,9 @@ int Gemma4::moe_block(const std::string& p, const Config& c, int mlp, const Tabl
   m.norm = T.norm(n(p + "moe.norm"), H, 0.0, c.eps);
   m.router = T.weight(n(p + "moe.router"), {E, H});
   m.router_bias = m.router_logit_b = -1;
+  // An expert tensor in GGML's NVFP4 has its own [E] scales (`.scale` beside `.weight`), which Tables::weight binds.
+  // Down's is not its own: it is expert_scale, as llama.cpp's converter folds the router's per_expert_scale into it,
+  // and the block takes it once, there.
   if (T.has(n(p + "moe.gate_up"))) {
     m.gate_up = T.weight(n(p + "moe.gate_up"), {E, 2 * I, H});
     m.gate = m.up = -1;
@@ -357,6 +360,8 @@ int Gemma4::moe_block(const std::string& p, const Config& c, int mlp, const Tabl
     m.up = T.weight(n(p + "moe.up"), {E, I, H});
   }
   m.down = T.weight(n(p + "moe.down"), {E, H, I});
+  flyx_weight& down = T.weights[size_t(m.down)];
+  if (down.scale2 == T.tensor(n(p + "moe.expert_scale"))) down.scale2 = nullptr;
   m.gate_b = m.up_b = m.down_b = -1;
   m.post_conv = m.res_query = -1;
   m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = -1;
