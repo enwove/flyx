@@ -323,13 +323,15 @@ void* expert_pages(size_t bytes, size_t resident, DevicePieces* out) {
   }, /*device_only=*/false);
 }
 
+// The driver's answer is probed once; a later refusal of device pieces turns VMM off for the process (map_range sets
+// g_vmm_fallback), and then expert_pages maps nothing either, so the plan takes the CPU path rather than fail to load.
 bool expert_pages_supported() {
   static const bool supported = [] {
     if (!vmm_supported()) return false;
     DevicePieces probe;
     return expert_pages(vmm_granularity(), 0, &probe) != nullptr;
   }();
-  return supported;
+  return supported && vmm_supported();
 }
 
 void* device_alias(size_t bytes, DevicePieces* out) {
