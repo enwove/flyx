@@ -2147,6 +2147,13 @@ struct MoeAct {
 // rows (r: a row and one of its experts, eidx[r]) of gate | up [2 I] -> act's activation [I].
 void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const int* eidx, float* out, int ld_out,
                   int rows, cudaStream_t st);
+// bf16 experts' GEMMs in a prefill pass on bf16 tensor cores (gemm_prefill.cu, k_gemm_tc's tiles): bf16 rows a
+// [..][lda] (gathered: a pair's row, or with !down its token's), bf16 W [n_experts][N][K], y [pair][ldy] (columns
+// N) times rs[expert] (null: 1), over the tasks group_tasks made of kTcExpertRows rows.
+constexpr int kTcExpertRows = 64;
+void gemm_tc_experts(const bf16* a, int lda, const bf16* W, int N, int K, float* y, int ldy, const MoeTask* tasks,
+                     const int* n_tasks, const int* pairs, int top_k, bool down, const float* rs, int max_tiles,
+                     cudaStream_t st);
 // The staged packed expert dp4a GEMMs' configurations (variants/candidates.toml, moe_dp4a), all with the same bits:
 // output columns a warp (gate/up pairs where the activation is fused) and K/32 units a lane has in flight; columns 0
 // and units 0, the original tiles, which every block type compiles (kMoeDp4aTypes compile the others).  _name:

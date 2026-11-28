@@ -219,25 +219,52 @@ struct TcSmem {
 // registers instead of 122, which would cost the second block per SM.
 // GLU: W is a gate|up weight and the N = 2 I columns follow glu_row (device.cuh);
 // the epilogue writes glu [M][I] = bf16(act(g) u) instead of y (act: glu_act, flyx_mlp_act).
-template <bool FP4, int WN, int WM, int ST, bool GLU, int BN>
+// GRP: experts' GEMMs (bf16 weights [n_experts][N][K]), a block a task of grp (blockIdx.x; up to BM of one expert's
+// pairs): its rows of A gathered (a pair's row: the pair, or the pair's token for the gate|up input), its outputs
+// scattered to the pairs' rows of y, times the expert's scale.  A row's sums are the same MMAs as ungrouped.
+struct TcGroup {
+  const MoeTask* tasks = nullptr;
+  const int* n_tasks = nullptr;
+  const int* pairs = nullptr;
+  const float* rs = nullptr;  // [n_experts] (null: 1)
+  int top_k = 1;
+  int down = 0;  // A's rows: the pairs' (down projection), else their tokens'
+};
+template <bool FP4, int WN, int WM, int ST, bool GLU, int BN, bool GRP = false>
 __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict__ A, int lda, const bf16* __restrict__ W,
                                                     const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S,
                                                     const float* __restrict__ RS, int N, int K, float* __restrict__ y,
                                                     int ldy, int M, int accumulate, bf16* __restrict__ glu,
-                                                    int act) {
+                                                    int act, TcGroup grp = {}) {
   pdl_trigger();
   constexpr int BM = 64 * WM, THREADS = 32 * WM * WN, NI = BN / WN / 8;
   constexpr int CPA = BM * 4 / THREADS, CPB = BN * 4 / THREADS;  // 16-byte copies per thread (A, bf16 W)
   // NVFP4: each thread loads at most one row's scale pair per k-tile (store_scales keeps one).
   static_assert(NI >= 1 && CPA >= 1 && CPB >= 1 && BN <= THREADS, "block tile and threads");
+  static_assert(!GRP || (!FP4 && !GLU), "experts' GEMMs: bf16 weights, no fused activation");
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<TcSmem<FP4, BM, BN, ST>*>(smem_raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wm = warp / WN, wn = warp % WN;  // warp tile: rows wm*64.., cols wn*(BN/WN)..
   // Blocks walk down M first: the blocks that share a weight tile run together, so each weight
   // tile comes from DRAM once (the activations, a few MB, stay in L2).
-  const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN;
+  const int m0 = GRP ? 0 : blockIdx.x * BM, n0 = blockIdx.y * BN;
   const int ktiles = (K + kTcBK - 1) / kTcBK;
+  __shared__ int g_row[GRP ? BM : 1], g_out[GRP ? BM : 1];  // GRP: the task's rows of A, and of y
+  int expert = 0;
+  if constexpr (GRP) {
+    if (int(blockIdx.x) >= *grp.n_tasks) return;
+    const MoeTask tk = grp.tasks[blockIdx.x];
+    expert = tk.expert;
+    M = tk.nb;
+    for (int i = tid; i < BM; i += THREADS) {
+      const int pid = i < M ? grp.pairs[tk.p0 + i] : 0;
+      g_out[i] = pid;
+      g_row[i] = grp.down ? pid : pid / grp.top_k;
+    }
+    __syncthreads();
+    W += size_t(expert) * N * K;
+  }
 
   // Each thread copies CPA x 16 bytes of A (BM rows x 64 bytes) and, for bf16, CPB x 16 of W.
   // NVFP4 scales: two bytes per row and k-tile.  When K % 256 == 0 the 16
@@ -264,7 +291,8 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
       const int idx = tid + i * THREADS, r = idx >> 2, c = (idx & 3) * 8;
       const int gm = m0 + r;
       const bool ok = gm < M && k0 + c < K;
-      cp_async16(&sm.a[stage][r][tc_swz(r, c)], ok ? A + size_t(gm) * lda + k0 + c : A, ok);
+      const size_t ar = GRP ? size_t(g_row[r]) : size_t(gm);
+      cp_async16(&sm.a[stage][r][tc_swz(r, c)], ok ? A + ar * lda + k0 + c : A, ok);
     }
     if constexpr (!FP4) {
 #pragma unroll
@@ -396,7 +424,8 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
           if (r < M && c < N) {
             float v = acc[mi][ni][e];
             if (FP4) v *= RS[c];
-            float* dst = y + size_t(r) * ldy + c;
+            if (GRP && grp.rs) v *= grp.rs[expert];
+            float* dst = y + size_t(GRP ? g_out[r] : r) * ldy + c;
             *dst = accumulate ? *dst + v : v;
           }
         }
@@ -435,6 +464,26 @@ void launch_tc_cfg(const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t
   const dim3 grid(ceil_div(M, BM), ceil_div(N, BN));
   k_gemm_tc<FP4, WN, WM, ST, GLU, BN><<<grid, 32 * WM * WN, sizeof(Smem), st>>>(a, K, W, Q, S, RS, N, K, y, ldy, M,
                                                                                 accumulate, glu, act);
+}
+
+// The experts' GEMMs of a pass on bf16 tensor cores (k_gemm_tc's 64 x 128 tiles, GRP): bf16 rows a [..][lda], the
+// tasks of grp (kTcExpertRows rows each, max_tiles of them at most), y's rows the pairs'.
+void gemm_tc_experts(const bf16* a, int lda, const bf16* W, int N, int K, float* y, int ldy, const MoeTask* tasks,
+                     const int* n_tasks, const int* pairs, int top_k, bool down, const float* rs, int max_tiles,
+                     cudaStream_t st) {
+  static_assert(kTcExpertRows == 64, "the tile's rows");
+  using Smem = TcSmem<false, 64, 128, 2>;
+  static const bool attr = set_dynamic_smem(k_gemm_tc<false, 4, 1, 2, false, 128, true>, sizeof(Smem), true);
+  (void)attr;
+  TcGroup grp;
+  grp.tasks = tasks;
+  grp.n_tasks = n_tasks;
+  grp.pairs = pairs;
+  grp.rs = rs;
+  grp.top_k = top_k;
+  grp.down = down ? 1 : 0;
+  k_gemm_tc<false, 4, 1, 2, false, 128, true><<<dim3(max_tiles, ceil_div(N, 128)), 128, sizeof(Smem), st>>>(
+      a, lda, W, nullptr, nullptr, nullptr, N, K, y, ldy, kTcExpertRows, 0, nullptr, 0, grp);
 }
 
 // The configuration a prefill GEMM gets, by its 64 x 128 tiles per SM (b):

@@ -588,9 +588,9 @@ void bench_route(int argc, char** argv) {
   for (void* p : mem) CK(cudaFree(p));
 }
 
-// Experts in prefill passes (`cuda_bench moe_prefill [gptoss|q8_0|mxfp4] [ROWS...]`, by default 256 1024 4096 rows):
+// Experts in prefill passes (`cuda_bench moe_prefill [gptoss|q8_0|mxfp4|bf16] [ROWS...]`, by default 256 1024 4096 rows):
 // Gemma 4 26B-A4B's (128 experts, 8 a row, H 2816, I 704; gate|up in Q4_K and down in Q5_1, the UD-Q4_K_M file's
-// types, or both in Q8_0 or MXFP4, its Q8_0 and MXFP4_MOE files') or gpt-oss-20b's (32 experts, 4 a row, H = I = 2880,
+// types, or both in Q8_0, MXFP4 or BF16, its Q8_0, MXFP4_MOE and BF16 files') or gpt-oss-20b's (32 experts, 4 a row, H = I = 2880,
 // MXFP4); the rows' experts random, gate|up with its activation fused; us a call (the rows' 8-bit staging and grouping
 // included) and TOPS.
 void bench_moe_prefill(int argc, char** argv) {
@@ -605,7 +605,9 @@ void bench_moe_prefill(int argc, char** argv) {
   if (list.empty()) list = {256, 1024, 4096};
   const int max_rows = *std::max_element(list.begin(), list.end()), max_pairs = max_rows * top;
   MoeBenchBuffers mem;
-  std::vector<BlockMat> gu = block_copies(gu_type, E * 2 * I, H), dn = block_copies(dn_type, E * H, I);
+  const bool bf = shape == "bf16";
+  std::vector<BlockMat> gu, dn;
+  if (!bf) gu = block_copies(gu_type, E * 2 * I, H), dn = block_copies(dn_type, E * H, I);
   float* rs = mem.alloc<float>(E);
   k_fill_f<<<1, 256>>>(rs, E, 7u, 0.5f, 0.5f);
   ExpertMat Wgu{}, Wdn{};
@@ -613,9 +615,18 @@ void bench_moe_prefill(int argc, char** argv) {
   Wgu.N = 2 * I;
   Wdn.N = H;
   Wgu.rs = Wdn.rs = rs;
-  Wgu.blk = gu.front();
-  Wdn.blk = dn.front();
-  Wgu.blk.q8 = Wdn.blk.q8 = true;
+  if (bf) {
+    bf16* wg = mem.alloc<bf16>(size_t(E) * 2 * I * H);
+    bf16* wd = mem.alloc<bf16>(size_t(E) * H * I);
+    k_fill_bf16<<<1024, 256>>>(wg, size_t(E) * 2 * I * H, 41u, -0.05f, 0.1f);
+    k_fill_bf16<<<1024, 256>>>(wd, size_t(E) * H * I, 43u, -0.05f, 0.1f);
+    Wgu.w = wg;
+    Wdn.w = wd;
+  } else {
+    Wgu.blk = gu.front();
+    Wdn.blk = dn.front();
+    Wgu.blk.q8 = Wdn.blk.q8 = true;
+  }
   MoeScratch sc{};
   sc.chunk_rows = max_rows;
   sc.max_experts = E;
@@ -627,6 +638,7 @@ void bench_moe_prefill(int argc, char** argv) {
   sc.q8_a = mem.alloc<int8_t>(sc.stage_elems);
   sc.q8_d = mem.alloc<float>(sc.stage_elems / 32);
   sc.q8_s = mem.alloc<float>(sc.stage_elems / 16);
+  sc.bf16_a = mem.alloc<bf16>(sc.stage_elems);  // (bf16 experts)
   sc.down_buf = mem.alloc<float>(size_t(max_pairs) * H);
   float* x = mem.alloc<float>(size_t(max_rows) * H);
   k_fill_f<<<256, 256>>>(x, size_t(max_rows) * H, 31u, -1.f, 2.f);
@@ -649,7 +661,7 @@ void bench_moe_prefill(int argc, char** argv) {
   const Launch launch{0, nullptr, &g_bench_opts};
   std::printf("%s experts (E %d, top %d, H %d, I %d): gate|up %s fused, down %s\n"
               "   rows   gate|up us  TOPS     down us  TOPS\n", gptoss ? "gpt-oss-20b" : "Gemma 4 26B-A4B", E, top, H, I,
-              block_type_name(gu_type), block_type_name(dn_type));
+              bf ? "BF16" : block_type_name(gu_type), bf ? "BF16" : block_type_name(dn_type));
   for (int rows : list) {
     const double pairs = double(rows) * top;
     const double gu_ms = time_ms([&] {

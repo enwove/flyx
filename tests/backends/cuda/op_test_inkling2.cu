@@ -2070,8 +2070,12 @@ void test_inkling2_moe() {
     TL.opt = vec ? &vec_opts : default_opts;
   };
   ExpertMat nvfp4_down{};
+  // prefill_bf16: the pass of R rows (a prefill pass) on bf16 tensor cores, its inputs rounded to bf16 (bf16 experts),
+  // while rounds keep float32 inputs: the pass against its own reference, and its rows against another pass's.
   auto run_and_check = [&](const std::string& label, const ExpertMat& w_gu, const ExpertMat& w_dn, const Vec& gu_f64,
-                           const Vec& dn_f64, bool round_a16, bool round_q8, bool round_a16h, double tol) {
+                           const Vec& dn_f64, bool round_a16, bool round_q8, bool round_a16h, double tol,
+                           bool prefill_bf16 = false) {
+    round_a16 = round_a16 || prefill_bf16;
     // Reference in float64 with the exact input rounding contract of this weight format.
     Vec want_gu(size_t(R) * top_k * 2 * I, 0.0);
     Vec want_act(size_t(R) * top_k * I, 0.0);
@@ -2214,8 +2218,22 @@ void test_inkling2_moe() {
       expect("moe R=1 direct ~ R=37 grouped " + label, got_y1, got_ygrp_rr, tol);
       cudaFree(d_act_p);
       cudaFree(d_y_p);
-    } else {
+    } else if (!prefill_bf16) {  // bf16 experts' passes: their inputs in bf16, not a round's
       expect_bits("moe R=1 direct == R=37 grouped " + label, got_y1, got_ygrp_rr);
+    }
+    if (prefill_bf16) {  // rows 16 .. 34 in a pass of their own: R=37's bits
+      const int p0 = 16, pr = 19;
+      float* d_act_p = dev<float>(size_t(pr) * top_k * I);
+      float* d_y_p = dev<float>(size_t(pr) * H);
+      const int gp = moe_gate_up(d_x + size_t(p0) * H, H, w_gu, d_eidx + size_t(p0) * top_k, pr, top_k, I, H,
+                                 MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_p, I, &msc, TL);
+      moe_down(d_act_p, I, w_dn, d_eidx + size_t(p0) * top_k, d_ew + size_t(p0) * top_k, pr, top_k, H, I, d_y_p, H,
+               false, &msc, TL, nullptr, gp);
+      const Vec yp = down(d_y_p, size_t(pr) * H);
+      expect_bits("moe R=19 pass == R=37 pass " + label, yp,
+                  Vec(got_y_grp.begin() + ptrdiff_t(p0) * H, got_y_grp.begin() + ptrdiff_t(p0 + pr) * H));
+      cudaFree(d_act_p);
+      cudaFree(d_y_p);
     }
 
     moe_gate_up(d_x + size_t(rr) * H, H, w_gu, d_eidx + size_t(rr) * top_k, 1, top_k, I, H, MoeAct{FLYX_MOE_SITU,
@@ -2224,7 +2242,8 @@ void test_inkling2_moe() {
     moe_down(d_act_1, I, w_dn, d_eidx + size_t(rr) * top_k, d_ew + size_t(rr) * top_k, 1, top_k, H, I, d_y_1, H, false,
              &msc, TL);
     const Vec got_y1_staged = down(d_y_1, size_t(H));
-    if (!pass_kernels) expect_bits("moe R=1 staged == R=37 grouped " + label, got_y1_staged, got_ygrp_rr);
+    if (!pass_kernels && !prefill_bf16)
+      expect_bits("moe R=1 staged == R=37 grouped " + label, got_y1_staged, got_ygrp_rr);
 
     const int r8_0 = 16;  // covers rr = 19 at offset 3
     float* d_act_8 = dev<float>(size_t(16) * top_k * I);  // 16 rows: the grouping checks below
@@ -2242,7 +2261,8 @@ void test_inkling2_moe() {
       expect("NVFP4 R=8 down vs float64", got_y8, Vec(y, y + 8 * H), 1.5e-4);
     }
     Vec got_y8_rr(got_y8.begin() + ptrdiff_t(rr - r8_0) * H, got_y8.begin() + ptrdiff_t(rr - r8_0 + 1) * H);
-    if (!pass_kernels) expect_bits("moe R=8 grouped == R=37 grouped " + label, got_y8_rr, got_ygrp_rr);
+    if (!pass_kernels && !prefill_bf16)
+      expect_bits("moe R=8 grouped == R=37 grouped " + label, got_y8_rr, got_ygrp_rr);
     expect_bits("moe R=8 grouped == R=1 staged " + label, got_y8_rr, got_y1_staged);
 
     if (w_gu.q && !w_gu.packed() && vec_nvfp4) {
@@ -2336,7 +2356,7 @@ void test_inkling2_moe() {
     w_dn.n_experts = E;
     w_dn.N = H;
     w_dn.w = up_bf16(dn);
-    run_and_check("bf16", w_gu, w_dn, gu, dn, false, false, false, 3e-5);
+    run_and_check("bf16", w_gu, w_dn, gu, dn, false, false, false, 3e-5, true);
     cudaFree(const_cast<bf16*>(w_gu.w));
     cudaFree(const_cast<bf16*>(w_dn.w));
   }
@@ -2612,7 +2632,18 @@ void test_inkling2_moe() {
       moe_down(d_act_g, IG, wdn, deig, dewg, RG, KG, HG, IG, d_y_g, HG, false, &sg, TL, nullptr, grouped);
       const Vec yg = down(d_y_g, size_t(RG) * HG);
       bool same = true;
+      if (!packed) {  // bf16 experts: a prefill pass's rows (bf16 tensor cores) the same in two passes of 35
+        for (int p0 : {0, 35}) {
+          const int gp = moe_gate_up(dxg + size_t(p0) * HG, HG, wgu, deig + size_t(p0) * KG, 35, KG, IG, HG,
+                                     MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_g, IG, &sg, TL);
+          moe_down(d_act_g, IG, wdn, deig + size_t(p0) * KG, dewg + size_t(p0) * KG, 35, KG, HG, IG, d_y_g, HG, false,
+                   &sg, TL, nullptr, gp);
+          const Vec yp = down(d_y_g, size_t(35) * HG);
+          same &= std::memcmp(yp.data(), yg.data() + size_t(p0) * HG, size_t(35) * HG * sizeof(double)) == 0;
+        }
+      }
       for (int rr : {0, 1, 33, 68, 69}) {
+        if (!packed) break;
         moe_gate_up(dxg + size_t(rr) * HG, HG, wgu, deig + size_t(rr) * KG, 1, KG, IG, HG, MoeAct{FLYX_MOE_SITU, beta,
                     lb}, true, d_act_1, IG,
                     &sg, TL);
@@ -2621,8 +2652,8 @@ void test_inkling2_moe() {
         const Vec y1 = down(d_y_1, size_t(HG));
         same &= std::memcmp(y1.data(), yg.data() + size_t(rr) * HG, size_t(HG) * sizeof(double)) == 0;
       }
-      std::printf("  %-4s moe grouping of %d experts, %d pairs: rows alone == R=%d (%s)\n", same ? "ok" : "FAIL", EG,
-                  RG * KG, RG, name);
+      std::printf("  %-4s moe grouping of %d experts, %d pairs: rows %s == R=%d (%s)\n", same ? "ok" : "FAIL", EG,
+                  RG * KG, packed ? "alone" : "in passes of 35", RG, name);
       if (!same) ++g_fail;
       if (packed) {
         cudaFree(const_cast<uint8_t*>(wgu.blk.data));
