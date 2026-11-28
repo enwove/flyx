@@ -292,10 +292,11 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
 }
 
 // Rounds of several sequences: sequences, each at the end of its own prompt, run rounds together
-// (launch_batch) with the plans given, whose drafters and widths may differ; each gets, round after round, the ring
-// entries (tokens, drafts, how many accepted, position) the same rounds give it alone.
+// (launch_batch) with the plans given, whose drafters and widths may differ, each with its own sampling (`own`: greedy
+// for all where empty); each gets, round after round, the ring entries (tokens, drafts, how many accepted, position)
+// the same rounds give it alone.
 void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<size_t>& plan_of,
-                  const std::string& what, int expected_drafts = -1) {
+                  const std::string& what, int expected_drafts = -1, const std::vector<flyx_gen_params>& own = {}) {
   const auto* api = e->api();
   const size_t n = prompts.size();
   std::string err;
@@ -311,15 +312,16 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
     plans.push_back(e->round_plan(plan_of[i]));
     seqs.push_back(together.back()->seq());
   }
-  flyx_gen_params g{};
-  g.top_p = 1.f;
-  const std::vector<const flyx_gen_params*> gens(n, &g);
+  flyx_gen_params greedy{};
+  greedy.top_p = 1.f;
+  std::vector<const flyx_gen_params*> gens(n, &greedy);
+  for (size_t i = 0; i < n && i < own.size(); ++i) gens[i] = &own[i];
   int same = 0, total = 0;
   bool ok = true;
   for (int r = 0; r < 6 && ok; ++r) {
     std::vector<flyx_round_result> a(n), b(n);
     for (size_t i = 0; i < n; ++i)
-      ok = ok && api->launch(plans[i], alone[i]->seq(), &g) == 0 && api->read(alone[i]->seq(), &a[i]) == 0;
+      ok = ok && api->launch(plans[i], alone[i]->seq(), gens[i]) == 0 && api->read(alone[i]->seq(), &a[i]) == 0;
     ok = ok && api->launch_batch(plans.data(), seqs.data(), gens.data(), static_cast<int32_t>(n)) == 0;
     for (size_t i = 0; i < n; ++i) ok = ok && api->read(seqs[i], &b[i]) == 0;
     if (!ok) {
@@ -337,6 +339,29 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
   }
   check(ok && total > 0 && same == total, what + ": each sequence gets what it gets alone (" + std::to_string(same) +
                                               " of " + std::to_string(total) + " ring entries)");
+}
+
+// Each of n sessions its own sampling, a pattern of four: greedy; T 0.7 with its own seed; T 1 under top-p 0.9 and
+// top-k 20 with its own seed; greedy under presence and frequency penalties.
+std::vector<flyx_gen_params> mixed_sampling(size_t n) {
+  std::vector<flyx_gen_params> out(n);
+  for (size_t i = 0; i < n; ++i) {
+    flyx_gen_params& g = out[i];
+    g.top_p = 1.f;
+    if (i % 4 == 1) {
+      g.temperature = 0.7f;
+      g.seed = 11 + i;
+    } else if (i % 4 == 2) {
+      g.temperature = 1.f;
+      g.top_p = 0.9f;
+      g.top_k = 20;
+      g.seed = 23 + i;
+    } else if (i % 4 == 3) {
+      g.presence_penalty = 0.5f;
+      g.frequency_penalty = 0.3f;
+    }
+  }
+  return out;
 }
 
 using TreePlans = std::vector<std::pair<int, flyx_plan*>>;
@@ -4986,6 +5011,9 @@ int main(int argc, char** argv) {
                    pick, "rounds of several sequences, plain and each drafter");
       batch_rounds(E, {prompt, other, twice}, {pick.back(), pick.back(), pick.back()},
                    "rounds of three sequences, one plan");
+      batch_rounds(E, std::vector<std::vector<int32_t>>(prompts.begin(), prompts.begin() + std::ptrdiff_t(pick.size())),
+                   pick, "rounds of several sequences, plain and each drafter, each its own sampling", -1,
+                   mixed_sampling(pick.size()));
     }
     if (k == 1 && backend == "cuda") {
       // Past 16 rows in all (wide rows, lookup's wide rounds lowered beside them: Engine::batch_rows): three sequences'
@@ -5006,9 +5034,13 @@ int main(int argc, char** argv) {
       other[0] = (other[0] + 7) % 300;
       auto twice = prompt;
       twice.insert(twice.end(), prompt.begin(), prompt.end());
-      if (widest < W->widths().size() && 3 * (W->widths()[widest] + 1) > FLYX_MAX_ROWS)
+      if (widest < W->widths().size() && 3 * (W->widths()[widest] + 1) > FLYX_MAX_ROWS) {
+        const std::string rows = std::to_string(3 * (W->widths()[widest] + 1));
         batch_rounds(W, {prompt, other, twice}, {widest, widest, widest},
-                     "a round of three sequences of " + std::to_string(3 * (W->widths()[widest] + 1)) + " rows");
+                     "a round of three sequences of " + rows + " rows");
+        batch_rounds(W, {prompt, other, twice}, {widest, widest, widest},
+                     "a round of three sequences of " + rows + " rows, each its own sampling", -1, mixed_sampling(3));
+      }
       std::vector<std::vector<int32_t>> many;
       for (int i = 0; i < 20; ++i) {
         auto p = prompt;
@@ -5016,8 +5048,11 @@ int main(int argc, char** argv) {
         many.push_back(p);
       }
       check(plain_round < W->widths().size(), "wide=1 beside lookup: a plain round");
-      if (plain_round < W->widths().size())
+      if (plain_round < W->widths().size()) {
         batch_rounds(W, many, std::vector<size_t>(many.size(), plain_round), "a round of twenty sequences, plain");
+        batch_rounds(W, many, std::vector<size_t>(many.size(), plain_round),
+                     "a round of twenty sequences, plain, each its own sampling", -1, mixed_sampling(many.size()));
+      }
       if (mtp1 < W->widths().size())
         batch_rounds(W, many, std::vector<size_t>(many.size(), mtp1), "a round of twenty sequences, MTP chains of 1");
     }

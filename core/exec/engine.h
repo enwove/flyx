@@ -339,8 +339,9 @@ class Engine {
   }
   const std::vector<double>& lookup_ms() const { return lookup_ms_; }
   // What each session past the first adds to a round of several (ms; its own mixers, attention, accept and commit):
-  // plain rounds of a few scratch sessions together, timed at load against one session's round of as many rows; 0
-  // where the engine was loaded for one session.
+  // rounds of a few scratch sessions together (lookup rounds of 7 drafts where such rounds run past FLYX_MAX_ROWS
+  // rows, else plain ones), timed at load against one session's round of as many rows; 0 where the engine was loaded
+  // for one session.
   double batch_session_ms() const { return batch_session_ms_; }
   flyx_plan* lookup_plan(size_t i) const { return plans_.given[i]; }
   // Rounds that verify a tree of given drafts (gen.parents), where the backend has them; empty: none.

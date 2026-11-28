@@ -994,9 +994,11 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   return true;
 }
 
-// batch_session_ms(): plain rounds of up to four scratch sessions together against one session's round of as many
-// rows (BatchCostModel::target_ms from the rounds just timed), what each session past the first adds.  Four where
-// load() was given no limit (0: the server's sessions, as many as it fits).
+// batch_session_ms(): rounds of up to four scratch sessions together against one session's round of as many rows
+// (BatchCostModel::target_ms from the rounds just timed), what each session past the first adds.  Where rounds of
+// several sessions run past FLYX_MAX_ROWS rows (batch_rows), lookup rounds of 7 drafts a session, the path such rounds
+// take (their GEMMs a wide round's, each session's mixers its own); else plain rounds.  Four sessions where load()
+// was given no limit (0: the server's sessions, as many as it fits).
 void Engine::time_batches(const std::vector<int32_t>& prompt) {
   batch_session_ms_ = 0;
   const int n = session_limit_ == 0 ? 4 : std::min(session_limit_, 4);
@@ -1004,18 +1006,25 @@ void Engine::time_batches(const std::vector<int32_t>& prompt) {
   for (size_t i = 0; i < plans_.widths.size(); ++i)
     if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
   if (n < 2 || plain == plans_.widths.size()) return;
+  flyx_plan* round = plans_.rounds[plain];
+  int rows = 1;
+  for (size_t k = 0; k < plans_.given_widths.size(); ++k)
+    if (plans_.given_widths[k] == 7 && n * 8 > FLYX_MAX_ROWS && n * 8 <= batch_rows()) {
+      round = plans_.given[k];
+      rows = 8;
+    }
   const double together =
-      spec::time_batch(api_, bm_, plans_.prefill, prefill_chunk_, prompt, plans_.rounds[plain], n, scratch_keep_);
+      spec::time_batch(api_, bm_, plans_.prefill, prefill_chunk_, prompt, round, n, scratch_keep_);
   if (together <= 0) {
     if (opt_.verbose) log::warn("flyx: timing a round of %d sessions failed: %s", n, api_->last_error());
     return;
   }
   BatchCostModel alone;
   alone.build(plans_.widths, plans_.drafters, round_ms_, plans_.given_widths, lookup_ms_, 0);
-  batch_session_ms_ = std::max(0.0, (together - alone.target_ms(n)) / (n - 1));
+  batch_session_ms_ = std::max(0.0, (together - alone.target_ms(n * rows)) / (n - 1));
   if (opt_.verbose)
-    log::info("flyx: a round of %d sessions %.2f ms, of one session's %d rows %.2f: %.2f ms a session past the first",
-              n, together, n, alone.target_ms(n), batch_session_ms_);
+    log::info("flyx: %d sessions' rounds of %d rows together %.2f ms, one of %d rows %.2f: %.2f ms a session past one",
+              n, rows, together, n * rows, alone.target_ms(n * rows), batch_session_ms_);
 }
 
 bool Engine::lower_and_time(std::string* err) {

@@ -28,7 +28,7 @@ GdnBufs replay_of(const GdnBuf& sb, const GdnDims& gd) {
   return r;
 }
 
-void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
+void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) {
   const bool fused_mixer = fused;  // adapters beside the generic producers, the mixer gdn_round's (gdn_layer)
   if (g.lora) fused = false;
   const RowView& v = bp.v;
@@ -60,10 +60,8 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
         GdnBuf& sb = s->gdn[size_t(g.state)];
         const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
         const int next = ps.p->width == 0 ? kSlotNext : -1;
-        GdnBufs replay = sb.replay;
-        replay.d.sigmoid_output = gd.sigmoid_output;
         gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
-                  g.gated.w, g.gated.eps, replay, s->P, ps.rows, nullptr, v.L, q8, R, bp.first[i],
+                  g.gated.w, g.gated.eps, replay_of(sb, gd), s->P, ps.rows, nullptr, v.L, q8, R, bp.first[i],
                   g.lora ? v.b.act + size_t(bp.first[i]) * vd : nullptr);
       }
       if (g.lora) lora_begin(v, g.lora.a_out, g.lora.rank, v.b.act, vd, vd, R, ldu, v.L);
@@ -72,28 +70,35 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
       return;
     }
   }
-  // Past FLYX_MAX_ROWS rows (the generic producers): each sequence's mixer gdn_round's into the float32 rows the output
-  // GEMM reads, where every sequence's rows fit it (the bits of the convolution, recurrence and gated norm: numerics.md
-  // F), one kernel a sequence for three and the shared gated norm.
-  if (!fused && !g.lora) {
-    bool all_fit = true;
-    for (const Pass& ps : bp.seq) {
-      const GdnBuf& sb = ps.s->gdn[size_t(g.state)];
-      all_fit = all_fit && gdn_round_fits(gd, ps.rows, sb.S, sb.s_stride, v.L);
+  // Past FLYX_MAX_ROWS rows on the fused paths' kernels: each sequence's mixer gdn_round's into the float32 rows the
+  // output GEMM reads where its rows fit it (the bits of the convolution, recurrence and gated norm: numerics.md F),
+  // else those kernels and the gated norm on its own rows; one output GEMM for them all.
+  if (!generic && !fused && !g.lora) {
+    for (size_t i = 0; i < bp.seq.size(); ++i) {
+      const Pass& ps = bp.seq[i];
+      flyx_seq* s = ps.s;
+      GdnBuf& sb = s->gdn[size_t(g.state)];
+      const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
+      const bool direct = ps.p->width == 0;
+      const int next = direct ? kSlotNext : -1;
+      float* act = v.b.act + size_t(bp.first[i]) * vd;
+      if (gdn_round_fits(gd, ps.rows, sb.S, sb.s_stride, v.L) &&
+          gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
+                    g.gated.w, g.gated.eps, replay_of(sb, gd), s->P, ps.rows, act, v.L))
+        continue;
+      const float* b = proj + C + vd;
+      const float* a = b + gd.nv;
+      const GdnBufs& bf = sb.replay;
+      float* o = v.b.gdn_o + size_t(bp.first[i]) * vd;
+      gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
+               ps.rows, st);
+      gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st);
+      gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, o, ps.rows, nullptr,
+                direct ? kSkipIfStopped : kSkipNever, st);
+      gdn_gated_norm(o, proj + C, v.ld_proj, g.gated.w, g.gated.eps, act, ps.rows, gd, st);
     }
-    if (all_fit) {
-      for (size_t i = 0; i < bp.seq.size(); ++i) {
-        const Pass& ps = bp.seq[i];
-        flyx_seq* s = ps.s;
-        GdnBuf& sb = s->gdn[size_t(g.state)];
-        const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
-        const int next = ps.p->width == 0 ? kSlotNext : -1;
-        gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
-                  g.gated.w, g.gated.eps, replay_of(sb, gd), s->P, ps.rows, v.b.act + size_t(bp.first[i]) * vd, v.L);
-      }
-      gemm(v.b.act, vd, g.w_out, H, vd, v.b.x, H, R, true, v.L);
-      return;
-    }
+    gemm(v.b.act, vd, g.w_out, H, vd, v.b.x, H, R, true, v.L);
+    return;
   }
   for (size_t i = 0; i < bp.seq.size(); ++i) {  // each sequence's convolution and recurrence, as in a round of its own
     const Pass& ps = bp.seq[i];
@@ -660,7 +665,7 @@ void run_batch(const BatchPass& bp) {
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
         embed_rows(bp, *e);
       } else if (const auto* g = std::get_if<GdnBlock>(b)) {
-        gdn_rows(bp, *g, fused);
+        gdn_rows(bp, *g, fused, generic_impl(p0->impl[k]));
       } else if (const auto* a = std::get_if<AttnBlock>(b)) {
         attn_rows(bp, *a, fused);
       } else if (const auto* f = std::get_if<MlpBlock>(b)) {
