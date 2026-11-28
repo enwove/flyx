@@ -1145,4 +1145,91 @@ void test_stop_decide() {
 #endif
 }
 
+// A lockstep chain's draft steps for several sequences in one launch of each kernel (mtp_gather_seqs,
+// pair_hidden_seqs, mtp_choose_seqs, draft_rows_seqs) against the launches of each sequence's own, byte for byte:
+// the gathered pairs, the hidden rows, every draft token and the drafts, over three steps (each step's tokens the
+// drafts before it, its hidden input the ring's at the first, a row of the step before's after), sequences of their
+// own positions, sampling (greedy, T > 0 with a seed, penalties on their own reply counts) and an oracle; more
+// sequences than a launch takes.
+void test_draft_seqs() {
+  std::printf("draft steps, several sequences in one launch\n");
+  seed("draft seqs");
+  const int H = 384, V = 5000, K = std::min(ops::kMtpCands, V), steps = 3, n = kDraftSeqs + 3;
+  const float offset = 1.f, eps = 1e-6f;
+  bf16* E = up_bf16(randv(size_t(V) * H));
+  float *we = up(randv(H, 0.2)), *wh = up(randv(H, 0.2)), *emb = up(randv(size_t(n) * H));
+  float *rows_before = up(randv(size_t(n) * H));  // the step before's normed rows (h0 from the second step)
+  std::uniform_int_distribution<int> tok(0, V - 1), cnt(0, 2);
+  struct Side {
+    int *mtok, *drafts;
+  };
+  std::vector<DraftSeq> seqs;
+  std::vector<Side> one, all;
+  for (int i = 0; i < n; ++i) {
+    DevParams p{};
+    p.position = 30 + 11 * i;
+    p.anchor = tok(rng);
+    if (i % 5 == 3) p.oracle_len = p.position + 3;  // forced drafts (tests' oracle) for the first two steps
+    DevParams* dP = dev<DevParams>(1);
+    CK(cudaMemcpy(dP, &p, sizeof p, cudaMemcpyHostToDevice));
+    DevGen g{};
+    g.top_p = 1.f;
+    if (i % 3 == 1) g.temperature = 0.7f, g.top_p = 0.9f, g.top_k = 40, g.seed = 7 + i;
+    if (i % 3 == 2) g.presence = 1.5f, g.frequency = 0.25f;
+    DevGen* dG = dev<DevGen>(1);
+    CK(cudaMemcpy(dG, &g, sizeof g, cudaMemcpyHostToDevice));
+    std::vector<int> counts(size_t(V), 0), oracle(size_t(p.position + 8), 0);
+    for (int& c : counts) c = cnt(rng) * (tok(rng) % 4 == 0);
+    for (int& o : oracle) o = tok(rng);
+    int *dcount = dev<int>(size_t(V)), *dor = dev<int>(oracle.size());
+    CK(cudaMemcpy(dcount, counts.data(), counts.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dor, oracle.data(), oracle.size() * 4, cudaMemcpyHostToDevice));
+    float* ring = up(randv(size_t(kHring) * H));
+    one.push_back({dev<int>(32), dev<int>(32)});
+    all.push_back({dev<int>(32), dev<int>(32)});
+    seqs.push_back({dP, dG, dcount, dor, nullptr, ring, all.back().mtok, all.back().drafts, 1 + i % 4});
+  }
+  float *cat1 = dev<float>(size_t(n) * 2 * H), *cat2 = dev<float>(size_t(n) * 2 * H);
+  float *out1 = dev<float>(size_t(n) * H), *out2 = dev<float>(size_t(n) * H);
+  bool gathered = true, paired = true;
+  for (int i = 0; i < n; ++i) build_rows(seqs[size_t(i)].P, nullptr, 0, one[size_t(i)].mtok, 1, 0);
+  draft_rows_seqs(seqs.data(), n, false, 0);
+  for (int step = 0; step < steps; ++step) {
+    const Vec val_v = randv(size_t(n) * K);
+    std::vector<int> cand(size_t(n) * K);
+    for (size_t c = 0; c < cand.size(); ++c) cand[c] = c % 37 == 5 ? -1 : c % 41 == 7 ? V + 3 : tok(rng);
+    int* dcand = dev<int>(cand.size());
+    CK(cudaMemcpy(dcand, cand.data(), cand.size() * 4, cudaMemcpyHostToDevice));
+    float* dval = up(val_v);
+    for (int i = 0; i < n; ++i) {
+      DraftSeq& q = seqs[size_t(i)];
+      q.h0 = step == 0 ? nullptr : rows_before + size_t((i + step) % n) * H;
+      int* mtok = one[size_t(i)].mtok;
+      mtp_gather(q.P, kPosPosition, false, q.h0, q.hring, nullptr, 0, mtok + step, E, emb + size_t(i) * H, we, wh,
+                 offset, eps, H, 1, cat1 + size_t(i) * 2 * H, 0);
+      pair_hidden(q.P, kPosPosition, q.h0, q.hring, H, out1 + size_t(i) * H, 0);
+      mtp_choose(q.P, q.G, q.reply_count, dcand + size_t(i) * K, dval + size_t(i) * K, K, V, step, mtok, 0);
+      mtp_oracle(q.P, q.oracle, step, mtok, 0);
+    }
+    mtp_gather_seqs(seqs.data(), n, step, E, emb, we, wh, offset, eps, H, cat2, 0);
+    pair_hidden_seqs(seqs.data(), n, H, out2, 0);
+    mtp_choose_seqs(seqs.data(), n, dcand, dval, K, V, step, 0);
+    gathered = same_bytes(cat1, cat2, size_t(n) * 2 * H * 4) && gathered;
+    paired = same_bytes(out1, out2, size_t(n) * H * 4) && paired;
+    cudaFree(dcand);
+    cudaFree(dval);
+  }
+  for (int i = 0; i < n; ++i) copy_ints(one[size_t(i)].mtok + 1, one[size_t(i)].drafts, seqs[size_t(i)].width, 0);
+  draft_rows_seqs(seqs.data(), n, true, 0);
+  bool tokens = true, drafts = true;
+  for (int i = 0; i < n; ++i) {
+    tokens = same_bytes(one[size_t(i)].mtok, all[size_t(i)].mtok, 32 * 4) && tokens;
+    drafts = same_bytes(one[size_t(i)].drafts, all[size_t(i)].drafts, 32 * 4) && drafts;
+  }
+  expect_same("mtp_gather_seqs: the pairs of every step", gathered);
+  expect_same("pair_hidden_seqs: the hidden rows of every step", paired);
+  expect_same("mtp_choose_seqs: the chains' tokens (anchors, drafts, oracle)", tokens);
+  expect_same("draft_rows_seqs: the drafts", drafts);
+}
+
 }  // namespace flyx::optest

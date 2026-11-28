@@ -1996,7 +1996,7 @@ void test_attention_seqs(int hd, int rot, int nh, int nkv, bool fp8) {
                 part1, splits, LC);
     }
     attn_prep_seqs(seqs.data(), n, dproj, ld, 0, 2 * w, 2 * w + nkv * hd, dqn, dkn, 1.f, 1e-6f, theta, rot, nh, nkv,
-                   hd, q2, 0, mr);
+                   hd, q2, 0, 0, mr);
     const bool ran = attention_seqs(seqs.data(), n, q2, nh, nkv, hd, scale, dproj + w, ld, out2, w, part2, splits, LC);
     expect_same(what + ": launched", ran);
     bool cache = true;
@@ -2045,6 +2045,68 @@ void test_attention_seqs(int hd, int rot, int nh, int nkv, bool fp8) {
   rope_register(theta, rot);
   rope_register(theta, rot, yarn.yarn);
   run(mixed, cores, "1 to 16 rows, YaRN rotary scaling", yarn);
+}
+
+// A lockstep chain's draft step for several sequences (EAGLE-4's drafter: a sliding window over a ring of binary16
+// K/V, rows at P->position + pos_add on) through attn_prep_seqs and attention_seqs, against attn_prep and attention
+// launched for each sequence, byte for byte: q, the rings and the outputs; the sequences' windows wrap their rings.
+void test_attention_seqs_window(int hd, int nh, int nkv) {
+  std::printf("draft step attention, several sequences in one launch (hd %d, %d heads on %d, a sliding window)\n", hd,
+              nh, nkv);
+  seed("attention seqs window", hd, nh, nkv);
+  const int w = nh * hd, ld = w + 2 * nkv * hd, splits = 64, window = 64, ring = 80;
+  const float scale = float(1.0 / std::sqrt(hd));
+  const std::vector<int> rows = {1, 1, 3, 1, 2, 1, 1, 1, 1, 1}, position = {10, 90, 200, 63, 130, 7, 300, 81, 64, 2};
+  for (const int pos_add : {-1, 2}) {  // a chain's first step reads its anchor's row at P->position - 1
+    const int n = int(rows.size());
+    int R = 0;
+    std::vector<int> first;
+    for (int r : rows) first.push_back(R), R += r;
+    float* dproj = up(randv(size_t(R) * ld));
+    std::vector<AttnSeq> seqs;
+    std::vector<KvRef> own;
+    for (int i = 0; i < n; ++i) {
+      const Vec K = randv(size_t(ring) * nkv * hd), Vv = randv(size_t(ring) * nkv * hd);
+      DevParams p{};
+      p.position = position[size_t(i)];
+      DevParams* dP = dev<DevParams>(1);
+      CK(cudaMemcpy(dP, &p, sizeof p, cudaMemcpyHostToDevice));
+      KvRef a{up_f16(K), up_f16(Vv), nullptr, nullptr}, b{up_f16(K), up_f16(Vv), nullptr, nullptr};
+      a.ring = b.ring = ring;
+      own.push_back(a);
+      seqs.push_back({b, dP, first[size_t(i)], rows[size_t(i)]});
+    }
+    float *q1 = dev<float>(size_t(R) * w), *q2 = dev<float>(size_t(R) * w);
+    float *out1 = dev<float>(size_t(R) * w), *out2 = dev<float>(size_t(R) * w);
+    float *part1 = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, splits)),
+          *part2 = dev<float>(attention_partial_floats(R, nh, hd, splits));
+    for (int i = 0; i < n; ++i) {
+      const size_t at = size_t(first[size_t(i)]);
+      attn_prep(dproj + at * ld, ld, 0, w, w + nkv * hd, nullptr, nullptr, 0.f, 0.f, 1e6, hd, nh, nkv, hd,
+                rows[size_t(i)], seqs[size_t(i)].P, kPosPosition, false, q1 + at * w, own[size_t(i)], 0, pos_add);
+      attention(q1 + at * w, own[size_t(i)], nh, nkv, hd, rows[size_t(i)], true, 0, scale, seqs[size_t(i)].P, nullptr,
+                0, out1 + at * w, w, part1, splits, TL, pos_add, window);
+    }
+    attn_prep_seqs(seqs.data(), n, dproj, ld, 0, w, w + nkv * hd, nullptr, nullptr, 0.f, 0.f, 1e6, hd, nh, nkv, hd, q2,
+                   0, pos_add);
+    const bool ran = attention_seqs(seqs.data(), n, q2, nh, nkv, hd, scale, nullptr, 0, out2, w, part2, splits, TL,
+                                    pos_add, window);
+    bool rings = true;
+    const size_t bytes = size_t(ring) * nkv * hd * 2;
+    for (int i = 0; i < n; ++i)
+      rings = same_bytes(own[size_t(i)].k, seqs[size_t(i)].kv.k, bytes) &&
+              same_bytes(own[size_t(i)].v, seqs[size_t(i)].kv.v, bytes) && rings;
+    const std::string at = " (pos_add " + std::to_string(pos_add) + ")";
+    expect_same("launched" + at, ran);
+    expect_same("q" + at, same_bytes(q1, q2, size_t(R) * w * 4));
+    expect_same("the rings" + at, rings);
+    expect_same("outputs" + at, ran && same_bytes(out1, out2, size_t(R) * w * 4));
+    for (int i = 0; i < n; ++i)
+      for (void* p : std::initializer_list<void*>{own[size_t(i)].k, own[size_t(i)].v, seqs[size_t(i)].kv.k,
+                                                  seqs[size_t(i)].kv.v, const_cast<DevParams*>(seqs[size_t(i)].P)})
+        cudaFree(p);
+    for (void* p : std::initializer_list<void*>{dproj, q1, q2, out1, out2, part1, part2}) cudaFree(p);
+  }
 }
 
 }  // namespace flyx::optest

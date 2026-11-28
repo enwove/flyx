@@ -357,6 +357,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
 void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
 void test_attention_seqs(int hd, int rot, int nh, int nkv, bool fp8);
+void test_attention_seqs_window(int hd, int nh, int nkv);
 void test_kv16_saturation();
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8);
 void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx);
@@ -396,6 +397,7 @@ void test_penalize();
 void test_wide_rows_choice();
 void test_sample();
 void test_select();
+void test_draft_seqs();
 void test_stop_decide();
 void test_dv();
 void test_dspine();

@@ -204,7 +204,8 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, bool generic
   if (!seqs.empty()) {  // each sequence's partials its own rows of part (a round's rows of them all)
     const int n = int(seqs.size());
     attn_prep_seqs(seqs.data(), n, v.b.proj, v.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w,
-                   a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, v.b.qbuf, st, a.mrope());
+                   a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, v.b.qbuf, st, 0,
+                   a.mrope());
     const float* gate = a.gate ? v.b.proj + w : nullptr;
     if (!attention_seqs(seqs.data(), n, v.b.qbuf, nh, nkv, hd, scale, gate, v.ld_proj, v.b.act, w, v.b.part,
                         kRoundSplits, v.L))
@@ -336,7 +337,9 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
 // a step's layer GEMMs (q|k|v over the pair, o, the MLP), its candidate head's low-rank GEMMs and the exact scores of
 // their candidates read the drafter's weights once for every sequence, while each sequence's pair gather, rotary,
 // K/V and attention, and draft choice (mtp_choose: its own sampling, counts and position) stay its own, as in
-// eagle4_draft.  Drafts only: what a round verifies keeps the output plain decoding's.
+// eagle4_draft.  Drafts only: what a round verifies keeps the output plain decoding's.  With seq_batch (fused) a
+// step's per-sequence kernels are one launch for the group (mtp_gather_seqs, pair_hidden_seqs, attn_prep_seqs,
+// attention_seqs, mtp_choose_seqs), a step's hidden input the step before's normed row in place (no copy).
 void eagle4_draft_rows(const BatchPass& bp, const Eagle4Block& b, const std::vector<size_t>& members, bool fused) {
   const RowView& v = bp.v;
   const flyx_bmodel* m = bp.seq[members[0]].s->m;
@@ -352,17 +355,62 @@ void eagle4_draft_rows(const BatchPass& bp, const Eagle4Block& b, const std::vec
     const size_t end = std::min(members.size(), off + size_t(kEagleBeamMax));
     float* ez = bp.seq[members[off]].s->ez;  // kEagleBeamMax rows of the low-rank code
     int max_w = 0;
+    // The group's sequences (their caches on the device, as the one launch reads them), each one's row in the step
+    // before (the normed row its next step starts from)
+    bool batch = opts(L).seq_batch && fused;
+    std::vector<DraftSeq> ds;
+    std::vector<int> row_before(end - off, -1);
     for (size_t g = off; g < end; ++g) {
       const Pass& ps = bp.seq[members[g]];
-      build_rows(ps.s->P, nullptr, 0, ps.s->mtok, 1, st);  // mtok[0] = anchor
+      flyx_seq* s = ps.s;
+      const KvBuf& kv = s->kv[size_t(a.kv)];
+      batch = batch && !kv.vk && !kv.kq;
+      ds.push_back({s->P, s->G, s->reply.count, s->oracle, nullptr, s->ring, s->mtok, s->drafts, ps.p->nodes[0].arg0});
       max_w = std::max(max_w, ps.p->nodes[0].arg0);
     }
+    if (batch) draft_rows_seqs(ds.data(), int(ds.size()), false, st);  // mtok[0] = anchor
+    else
+      for (const DraftSeq& q : ds) build_rows(q.P, nullptr, 0, q.mtok, 1, st);
     std::vector<size_t> active;
+    std::vector<DraftSeq> step;
+    std::vector<AttnSeq> att;
     for (int i = 0; i < max_w; ++i) {
       active.clear();
+      step.clear();
+      att.clear();
       for (size_t g = off; g < end; ++g)
-        if (i < bp.seq[members[g]].p->nodes[0].arg0) active.push_back(members[g]);
+        if (i < bp.seq[members[g]].p->nodes[0].arg0) {
+          DraftSeq q = ds[g - off];
+          if (i > 0) q.h0 = v.b.mhn + size_t(row_before[g - off]) * H;
+          row_before[g - off] = int(active.size());
+          active.push_back(members[g]);
+          step.push_back(q);
+          att.push_back({bp.seq[members[g]].s->kv[size_t(a.kv)].ref(), q.P, int(att.size()), 1});
+        }
       const int A = static_cast<int>(active.size());
+      if (batch) {
+        for (int j = 0; j < A && E.blk.data; ++j)
+          embed_blocks(bp.seq[active[size_t(j)]].s->mtok + i, E.blk, H, v.b.h + size_t(j) * H, 1, st);
+        mtp_gather_seqs(step.data(), A, i, E.table, v.b.h, b.in_norm.w, b.hidden_norm.w, b.in_norm.offset,
+                        b.in_norm.eps, H, v.b.mcat, st);
+        pair_hidden_seqs(step.data(), A, H, v.b.mx, st);
+        gemm(v.b.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, v.b.proj, v.ld_proj, A, false, L);
+        attn_prep_seqs(att.data(), A, v.b.proj, v.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr,
+                       0.f, 0.f, a.theta, a.rot, nh, nkv, hd, v.b.qbuf, st, i - 1, a.mrope());
+        if (!attention_seqs(att.data(), A, v.b.qbuf, nh, nkv, hd, scale, nullptr, 0, v.b.act, q_w, v.b.part,
+                            kRoundSplits, L, i - 1, b.window))
+          for (const AttnSeq& q : att)
+            attention(v.b.qbuf + size_t(q.first) * q_w, q.kv, nh, nkv, hd, 1, true, 0, scale, q.P, nullptr, 0,
+                      v.b.act + size_t(q.first) * q_w, q_w, v.b.part, kRoundSplits, L, i - 1, b.window);
+        gemm(v.b.act, q_w, a.w_out, H, q_w, v.b.mx, H, A, true, L);
+        mlp_body(v.b.mx, b.mlp, A, v.b.h, v.b.proj, v.ld_proj, v.b.act, v.ld_act, L, fused);
+        rmsnorm(v.b.mx, H, b.norm.w, b.norm.offset, b.norm.eps, v.b.mhn, H, A, H, st);
+        gemm(v.b.mhn, H, b.cand_down, b.cand_rank, H, ez, b.cand_rank, A, false, L);
+        gemm(ez, b.cand_rank, b.cand_up, V, b.cand_rank, v.logits, ld, A, false, L);
+        draft_pick_rough(v.b.mhn, H, b.head, V, H, A, b.n_cands, K, v.b.mcand, v.b.mval, v.logits, L);
+        mtp_choose_seqs(step.data(), A, v.b.mcand, v.b.mval, K, V, i, st);
+        continue;
+      }
       for (int j = 0; j < A; ++j) {
         flyx_seq* s = bp.seq[active[size_t(j)]].s;
         float* hj = v.b.h + size_t(j) * H;
@@ -399,6 +447,10 @@ void eagle4_draft_rows(const BatchPass& bp, const Eagle4Block& b, const std::vec
                    st);
         mtp_oracle(s->P, s->oracle, i, s->mtok, st);
       }
+    }
+    if (batch) {
+      draft_rows_seqs(ds.data(), int(ds.size()), true, st);
+      continue;
     }
     for (size_t g = off; g < end; ++g) {
       const Pass& ps = bp.seq[members[g]];

@@ -191,6 +191,8 @@ int main(int argc, char** argv) {
   test_attention_seqs(256, 64, 24, 4, true);
   test_attention_seqs(128, 64, 16, 4, false);
   test_attention_seqs(128, 64, 16, 4, true);
+  test_attention_seqs_window(128, 40, 40);  // Qwen3.8-27B's EAGLE-4 drafter
+  test_attention_seqs_window(64, 8, 2);
   std::printf("strata attention\n");
   test_strata(256, 24, 4, 7, 3000, 3, true);   // the 27B's shape, a round of MTP's rows, FP8 cache
   test_strata(256, 24, 4, 1, 257, 3, false);   // single-row 3-bit scan with binary16 K/V and a partial tile
@@ -271,6 +273,7 @@ int main(int argc, char** argv) {
   test_quantize_q8_0();
   test_grouped_conv();
   test_select();
+  test_draft_seqs();
   test_stop_decide();
   test_dv();
   test_dspine();

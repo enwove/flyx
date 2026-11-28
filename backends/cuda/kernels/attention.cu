@@ -290,19 +290,19 @@ __device__ __forceinline__ int seq_of_block(const AttnSeqs& t, int b, int rpb, i
 }
 
 // attn_prep_seqs: grid (ceil((nh + nkv) / hpb), the sequences' rows); a row's block k_attn_prep's of its sequence's
-// own launch (its row of qkv and q_out from its first, its position, cache and parameters).  Rounds only: no tree,
-// canvas, low-bit copy or 3D positions.
+// own launch (its row of qkv and q_out from its first, its position, cache and parameters).  Rounds and draft steps
+// only: no tree, canvas, low-bit copy or 3D positions.
 template <bool MROPE>
 __global__ void k_attn_prep_seqs(const __grid_constant__ AttnSeqs t, const float* qkv, int ld, int q_off, int k_off,
                                  int v_off, const float* q_norm, const float* k_norm, float norm_offset, float eps,
-                                 double theta, int rot_dim, int nh, int nkv, int hd, float* q_out, int hpb,
+                                 double theta, int rot_dim, int nh, int nkv, int hd, float* q_out, int pos_add, int hpb,
                                  const double* rope, MRoPE mrope) {
   int r;
   const AttnSeq& q = t.s[seq_of_block(t, blockIdx.y, 1, &r)];
   attn_prep_block<false, false, MROPE>(qkv + size_t(q.first) * ld, ld, q_off, k_off, v_off, q_norm, k_norm,
                                        norm_offset, eps, theta, rot_dim, nh, nkv, hd, q.P, kPosPosition, 0,
-                                       q_out + size_t(q.first) * nh * hd, q.kv, 0, hpb, nullptr, rope, 0, -1, mrope, r,
-                                       blockIdx.x);
+                                       q_out + size_t(q.first) * nh * hd, q.kv, pos_add, hpb, nullptr, rope, 0, -1,
+                                       mrope, r, blockIdx.x);
 }
 
 // Partial attention over one split of the keys for up to RT rows of one head.
@@ -313,18 +313,19 @@ __global__ void k_attn_prep_seqs(const __grid_constant__ AttnSeqs t, const float
 // window > 0: a row at position p sees only the keys j with |p - j| < window.
 // RT = 1 only for a tree round (its rows' round keys read from their ancestors' slots, tree_slot); RT = 4 has none of
 // that code.  CANVAS (RT = 4): a DV canvas pass's rows, base P->start + 1 + pos_add, the keys after P->start read
-// from canvas_s0 on (CanvasKeys).
-template <int HD, int RT, bool CANVAS = false>
-__global__ void __launch_bounds__(128) k_attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv,
-                                                   int rows, int causal, int extra, float scale, const DevParams* P,
-                                                   float* part, int pos_add, int window, int slots,
-                                                   const TreeRows* tree, int canvas_s0, SplitWindow sw = {},
-                                                   int ring = 0) {
+// from canvas_s0 on (CanvasKeys).  A block's work for head h, split `split` of `splits` and row block bz:
+// k_attention's, and k_attention_seqs' for its sequence (the same code in both kernels).
+template <int HD, int RT, bool CANVAS>
+__device__ __forceinline__ void attention_block(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv,
+                                                int rows, int causal, int extra, float scale, const DevParams* P,
+                                                float* part, int pos_add, int window, int slots,
+                                                const TreeRows* tree, int canvas_s0, const SplitWindow& sw, int ring,
+                                                int h, int split, int splits, int bz) {
   pdl_trigger();
   constexpr int DPL = HD / 32;
   __shared__ float s_m[4][RT], s_l[4][RT];
   __shared__ float s_acc[4][RT][HD];
-  const int h = blockIdx.x, split = blockIdx.y, splits = gridDim.y, r0 = blockIdx.z * RT;
+  const int r0 = bz * RT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int kvh = h / (nh / nkv);
   const int canvas_from = CANVAS ? P->start + 1 : 0;  // the first key in the canvas's slots
@@ -450,6 +451,31 @@ __global__ void __launch_bounds__(128) k_attention(const float* q, const kv16* K
     }
     pr[2 + d] = A;
   }
+}
+
+template <int HD, int RT, bool CANVAS = false>
+__global__ void __launch_bounds__(128) k_attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv,
+                                                   int rows, int causal, int extra, float scale, const DevParams* P,
+                                                   float* part, int pos_add, int window, int slots,
+                                                   const TreeRows* tree, int canvas_s0, SplitWindow sw = {},
+                                                   int ring = 0) {
+  attention_block<HD, RT, CANVAS>(q, Kc, Vc, nh, nkv, rows, causal, extra, scale, P, part, pos_add, window, slots,
+                                  tree, canvas_s0, sw, ring, blockIdx.x, blockIdx.y, gridDim.y, blockIdx.z);
+}
+
+// attention_seqs' per-head kernel (a drafter's sliding window, binary16 caches): grid (nh, splits, the sequences' row
+// blocks of 4); a block k_attention's of its sequence's own launch (its rows of q and the partials from its first,
+// its keys, their ring and its parameters), rows at P->position + pos_add on (causal).
+template <int HD>
+__global__ void __launch_bounds__(128) k_attention_seqs(const __grid_constant__ AttnSeqs t, const float* q, int nh,
+                                                        int nkv, float scale, float* part, int pos_add, int window,
+                                                        int slots) {
+  int b;
+  const AttnSeq& s = t.s[seq_of_block(t, blockIdx.z, 4, &b)];
+  attention_block<HD, 4, false>(q + size_t(s.first) * nh * HD, static_cast<const kv16*>(s.kv.k),
+                                static_cast<const kv16*>(s.kv.v), nh, nkv, s.rows, 1, 0, scale, s.P,
+                                part + size_t(s.first) * nh * slots * (HD + 2), pos_add, window, slots, nullptr, -1,
+                                SplitWindow{}, window > 0 ? s.kv.ring : 0, blockIdx.x, blockIdx.y, gridDim.y, b);
 }
 
 // Split attention for decode and verification, by KV head: a block takes the
@@ -903,16 +929,17 @@ __global__ void k_attention_combine(const float* part, int nh, int hd, int split
 }
 
 // attention_seqs' combine: grid (nh, the sequences' rows); a row's blocks k_attention_combine's of its sequence's own
-// launch (its rows of the partials, gate and out from its first; out float32 rows), a round's rows (causal).
+// launch (its rows of the partials, gate and out from its first; out float32 rows), rows at P->position + pos_add on
+// (causal).
 __global__ void k_attention_combine_seqs(const __grid_constant__ AttnSeqs t, const float* part, int nh, int hd,
                                          int splits, const float* gate, int ld_gate, float* out, int ld_out,
-                                         int from) {
+                                         int pos_add, int from) {
   int r;
   const AttnSeq& s = t.s[seq_of_block(t, blockIdx.y, 1, &r)];
   attention_combine_block<false>(part + size_t(s.first) * nh * splits * (hd + 2), nh, hd, splits,
                                  gate ? gate + size_t(s.first) * ld_gate : nullptr, ld_gate,
-                                 Out{out + size_t(s.first) * ld_out, nullptr, nullptr}, ld_out, s.P, 1, 0, 0, from,
-                                 nullptr, blockIdx.x, r);
+                                 Out{out + size_t(s.first) * ld_out, nullptr, nullptr}, ld_out, s.P, 1, 0, pos_add,
+                                 from, nullptr, blockIdx.x, r);
 }
 
 }  // namespace
@@ -1276,7 +1303,7 @@ bool attention_gqa_seqs(const AttnSeqs& t, const float* q, int nh, int nkv, int 
 
 void attn_prep_seqs(const AttnSeq* seqs, int n, const float* qkv, int ld, int q_off, int k_off, int v_off,
                     const float* q_norm, const float* k_norm, float norm_offset, float eps, double theta, int rot_dim,
-                    int nh, int nkv, int hd, float* q_out, cudaStream_t st, MRoPE mrope) {
+                    int nh, int nkv, int hd, float* q_out, cudaStream_t st, int pos_add, MRoPE mrope) {
   for (int i = 0; i < n; ++i)
     if (seqs[i].kv.kq || mrope.pos_3d) {
       std::fprintf(stderr, "flyx-cuda: attn_prep_seqs of a low-bit copy or 3D positions\n");
@@ -1293,33 +1320,55 @@ void attn_prep_seqs(const AttnSeq* seqs, int n, const float* qkv, int ld, int q_
     const dim3 grid((H + hpb - 1) / hpb, rows);
     if (mrope.active())
       k_attn_prep_seqs<true><<<grid, hd, shared, st>>>(t, qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset,
-                                                       eps, theta, rot_dim, nh, nkv, hd, q_out, hpb, rtab, mrope);
+                                                       eps, theta, rot_dim, nh, nkv, hd, q_out, pos_add, hpb, rtab,
+                                                       mrope);
     else
       k_attn_prep_seqs<false><<<grid, hd, shared, st>>>(t, qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset,
-                                                        eps, theta, rot_dim, nh, nkv, hd, q_out, hpb, rtab, mrope);
+                                                        eps, theta, rot_dim, nh, nkv, hd, q_out, pos_add, hpb, rtab,
+                                                        mrope);
   }
 }
 
-// attention_split's kernels for each sequence as a round's rows take them (window 0, no tree or canvas): the
-// tensor-core kernel for rows of rows_attention_from keys or more where it is on, the grouped float32 kernel for the
-// others, the combine; each a launch for kAttnSeqs sequences.
+// attention_split's kernels for each sequence as its own launch takes them (causal, no tree or canvas): without a
+// window, the tensor-core kernel for rows of rows_attention_from keys or more where it is on, the grouped float32
+// kernel for the others; with one (binary16 caches), the per-head kernel; then the combine; each a launch for
+// kAttnSeqs sequences.
 bool attention_seqs(const AttnSeq* seqs, int n, const float* q, int nh, int nkv, int hd, float scale,
                     const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
-                    const Launch& L) {
-  if (n < 1 || !out || !kv_fp8_supported(opts(L), nh, nkv, hd)) return false;
-  for (int i = 1; i < n; ++i)
-    if (seqs[i].kv.fp8() != seqs[0].kv.fp8()) return false;
+                    const Launch& L, int pos_add, int window) {
+  if (n < 1 || !out) return false;
+  for (int i = 0; i < n; ++i)
+    if (seqs[i].kv.fp8() != seqs[0].kv.fp8() || (window > 0 && (seqs[i].kv.fp8() || seqs[i].kv.sink > 0)))
+      return false;
+  if (window > 0 ? hd != 32 && hd != 64 && hd != 128 && hd != 256
+                 : pos_add != 0 || !kv_fp8_supported(opts(L), nh, nkv, hd))
+    return false;
   const cudaStream_t st = L.st;
   for (int i0 = 0; i0 < n; i0 += kAttnSeqs) {
     int rows, most;
     const AttnSeqs t = seqs_from(seqs, n, i0, &rows, &most);
     int from = INT_MAX;
-    const int want = opts(L).rows_mma_from;
-    if (opts(L).rows_mma && attention_rows_mma_seqs(t, q, nh, nkv, hd, scale, partial, splits, L, want)) from = want;
-    if (from > 0 && !attention_gqa_seqs(t, q, nh, nkv, hd, scale, partial, splits, from, st))
-      throw std::logic_error("flyx-cuda: attention_seqs of a shape the grouped kernel takes");
+    if (window > 0) {
+      int blocks = 0;
+      for (int i = 0; i < t.n; ++i) blocks += ceil_div(t.s[i].rows, 4);
+      const dim3 grid(nh, std::min(splits, kAttnCoresSplits), blocks);
+      auto per_head = [&](auto kernel) {
+        kernel<<<grid, 128, 0, st>>>(t, q, nh, nkv, scale, partial, pos_add, window, splits);
+      };
+      switch (hd) {
+      case 32: per_head(k_attention_seqs<32>); break;
+      case 64: per_head(k_attention_seqs<64>); break;
+      case 128: per_head(k_attention_seqs<128>); break;
+      default: per_head(k_attention_seqs<256>); break;
+      }
+    } else {
+      const int want = opts(L).rows_mma_from;
+      if (opts(L).rows_mma && attention_rows_mma_seqs(t, q, nh, nkv, hd, scale, partial, splits, L, want)) from = want;
+      if (from > 0 && !attention_gqa_seqs(t, q, nh, nkv, hd, scale, partial, splits, from, st))
+        throw std::logic_error("flyx-cuda: attention_seqs of a shape the grouped kernel takes");
+    }
     k_attention_combine_seqs<<<dim3(nh, rows), hd, 0, st>>>(t, partial, nh, hd, splits, gate, ld_gate, out, ld_out,
-                                                            from == INT_MAX ? -1 : from);
+                                                            pos_add, from == INT_MAX ? -1 : from);
   }
   return true;
 }

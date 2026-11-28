@@ -139,9 +139,10 @@ struct KernelOptions {
                               // default (gemm_tuning_pdl) unless option pdl says
   bool head_cert = true;      // greedy rounds choose with the certified head
   bool gdn_round = true;      // a GDN layer's round in one kernel (up to 8 rows)
-  bool seq_batch = true;      // a round of several sessions: each session's GDN mixer and attention (where it reads
-                              // its K/V on the device) in one launch for all of them (gdn_round_seqs, attention_seqs);
-                              // the same bits as a launch a session
+  bool seq_batch = true;      // a round of several sessions: each session's GDN mixer, attention (where it reads its
+                              // K/V on the device) and lockstep draft steps' own kernels in one launch for all of them
+                              // (gdn_round_seqs, attention_seqs, mtp_gather_seqs, ...); the same bits as a launch a
+                              // session
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
                               // (gemm_blocks_staged_runs)
   bool round_glu = true;      // a round's SwiGLU in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
@@ -1464,19 +1465,20 @@ struct AttnSeqs {
   AttnSeq s[kAttnSeqs];
   int n;
 };
-// attn_prep of a round's rows (pos_sel kPosPosition, no tree, canvas, low-bit copy or 3D positions) for n sequences
-// in one launch: row r of sequence i is row first + r of qkv and q_out, at position P->position + r, its K/V into
-// its own cache; each row the bits attn_prep gives it in a launch of its sequence's own.
+// attn_prep of a round's or a draft step's rows (pos_sel kPosPosition, no tree, canvas, low-bit copy or 3D positions)
+// for n sequences in one launch: row r of sequence i is row first + r of qkv and q_out, at position P->position +
+// pos_add + r, its K/V into its own cache; each row the bits attn_prep gives it in a launch of its sequence's own.
 void attn_prep_seqs(const AttnSeq* seqs, int n, const float* qkv, int ld, int q_off, int k_off, int v_off,
                     const float* q_norm, const float* k_norm, float norm_offset, float eps, double theta, int rot_dim,
-                    int nh, int nkv, int hd, float* q_out, cudaStream_t st, MRoPE mrope = {});
-// attention of a round's rows (causal, no window, tree or canvas) for n sequences in one launch of each of its
-// kernels: sequence i's rows [first, first + rows) of q, gate, out (float32) and the partials, its keys its own; each
-// row the bits attention gives it in a launch of its sequence's own (the same kernels, splits and blocks).  false:
-// shapes or caches the KV-head-grouped kernels do not take (nothing ran).
+                    int nh, int nkv, int hd, float* q_out, cudaStream_t st, int pos_add = 0, MRoPE mrope = {});
+// attention (causal, no tree or canvas) of n sequences' rows in one launch of each of its kernels: sequence i's rows
+// [first, first + rows) of q, gate, out (float32) and the partials, at P->position + pos_add on, its keys its own
+// (window > 0: a drafter's sliding window over binary16 caches, pos_add any; else pos_add 0, a round's); each row the
+// bits attention gives it in a launch of its sequence's own (the same kernels, splits and blocks).  false: shapes or
+// caches those kernels do not take (nothing ran).
 bool attention_seqs(const AttnSeq* seqs, int n, const float* q, int nh, int nkv, int hd, float scale,
                     const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
-                    const Launch& L);
+                    const Launch& L, int pos_add = 0, int window = 0);
 // attention_rows_mma for the sequences of t (attention_seqs' first kernel: their rows of `from` keys or more), a
 // sequence's blocks those of its own launch; false: a shape it does not take, or FP8 and binary16 caches together.
 bool attention_rows_mma_seqs(const AttnSeqs& t, const float* q, int nh, int nkv, int hd, float scale, float* partial,
@@ -1985,6 +1987,37 @@ void mtp_choose(const DevParams* P, const DevGen* G, const int* reply_count, con
 void shift_params(const DevParams* P, DevParams* dst, int add, cudaStream_t st);
 void given_drafts(const DevParams* P, const int* oracle, int width, int* drafts, cudaStream_t st);
 void copy_ints(const int* src, int* dst, int n, cudaStream_t st);
+// A sequence of a lockstep chain's draft step in a round of several sessions (mtp_gather_seqs, pair_hidden_seqs,
+// mtp_choose_seqs, draft_rows_seqs): its parameters, sampling, reply counts and oracle, the step's hidden row (null:
+// the ring's at P->position - 1, a first step's), its ring, its chain's tokens (mtok[0] the anchor, mtok[1 + step]
+// the step's draft), drafts and width.
+struct DraftSeq {
+  const DevParams* P;
+  const DevGen* G;
+  const int* reply_count;
+  const int* oracle;
+  const float* h0;
+  const float* hring;
+  int* mtok;
+  int* drafts;
+  int width;
+};
+constexpr int kDraftSeqs = 8;  // the sequences a launch takes (more: launches in turn; its parameters within 1 KB)
+struct DraftSeqs {
+  DraftSeq s[kDraftSeqs];
+  int n;
+};
+// A draft step's row of each of n sequences, in one launch of each kernel: row j sequence j's (emb's, cat's, out's
+// and the candidates' row j), each the bits of its own launch (mtp_gather's of one row, its token mtok[step];
+// pair_hidden's; mtp_choose's then mtp_oracle's).
+void mtp_gather_seqs(const DraftSeq* seqs, int n, int step, const bf16* E, const float* emb, const float* we,
+                     const float* wh, float offset, float eps, int H, float* cat, cudaStream_t st);
+void pair_hidden_seqs(const DraftSeq* seqs, int n, int H, float* out, cudaStream_t st);
+void mtp_choose_seqs(const DraftSeq* seqs, int n, const int* cand, const float* val, int k, int vocab, int step,
+                     cudaStream_t st);
+// Each sequence's chain start (copy false: mtok[0] = P->anchor, build_rows' row 0) or its drafts (copy: mtok[1 ..
+// width] to drafts, copy_ints'), one launch.
+void draft_rows_seqs(const DraftSeq* seqs, int n, bool copy, cudaStream_t st);
 // K/V in tiers: copies positions of a layer's K and V caches (`row` bytes a position, a multiple of
 // 16) from host memory to their views, the staging an attention then reads.  With at = P->position + pos_add, the
 // attention of rows [at, at + span) reads positions [from, min(cap, at + span)); kv_stage copies them all
