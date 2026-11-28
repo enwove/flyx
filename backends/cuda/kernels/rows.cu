@@ -312,8 +312,9 @@ __global__ void k_round_rows_bf16(float* x, int ld, int n, const float* y, int l
 
 void rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows, int n,
              cudaStream_t st) {
-  // The block size sets the order of the sum: rmsnorm_split uses the same, so both give the same bits.
-  if (rows <= 16)
+  // The block size sets the order of the sum: rmsnorm_split uses the same, so both give the same bits.  In place a
+  // row's blocks of the spread would read what another of them wrote: one block a row reads it whole first.
+  if (rows <= 16 && x != y)
     k_rmsnorm_spread<<<dim3(rows, ceil_div(n, 512)), 512, 0, st>>>(x, ldx, w, offset, eps, Out{y, nullptr, nullptr},
                                                                    ldy, n);
   else k_rmsnorm<<<rows, 512, 0, st>>>(x, ldx, w, offset, eps, Out{y, nullptr, nullptr}, ldy, n);

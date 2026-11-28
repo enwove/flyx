@@ -176,6 +176,12 @@ void test_rmsnorm() {
              down(y1, size_t(r) * n), 0);
     }
   }
+  {  // in place (EAGLE-4's taps), 1..16 rows of more than one spread block: the bits of the rows normed elsewhere
+    float *dw = up(w), *dx = up(x), *din = up(x), *dy = dev<float>(x.size());
+    rmsnorm(dx, n, dw, 1.f, 1e-6f, dy, n, rows, n, 0);
+    rmsnorm(din, n, dw, 1.f, 1e-6f, din, n, rows, n, 0);
+    expect("in place: the rows' bits", down(din, x.size()), down(dy, x.size()), 0);
+  }
   both_layouts(16, 5408, test_rmsnorm_q8_split);
 }
 

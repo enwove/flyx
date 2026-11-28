@@ -158,7 +158,8 @@ again on 2026-11-30 with A5's kernels (`f4351b26`), every number the same to the
 4. **Same block size, same sum.** Two launchers of one kernel that must agree
    use the same block size (`rmsnorm`, `rmsnorm_split`, `rmsnorm_q8_split` and `rmsnorm_moe_q8`: 512; a round's few
    rows spread over blocks of 512 that each sum the whole row as one block
-   does, then write a slice: `k_rmsnorm_q8`, `k_rmsnorm_spread`).
+   does, then write a slice: `k_rmsnorm_q8`, `k_rmsnorm_spread`; in place, one
+   block a row, which reads it whole before it writes: `k_rmsnorm`).
 5. **Dependent launch.** What the kernel before writes is never read through
    a `const __restrict__` pointer or `__ldg` (the compiler may hoist the load
    above `griddepcontrol.wait`).
