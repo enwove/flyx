@@ -2822,7 +2822,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     warm_side(ps, small);
   }
   // The router's bf16 rows written by the norm where gemm would stage them: not where it takes the router's exact
-  // weights (gemm_takes_f32: 64 experts or fewer, as gpt-oss-20b's 32, at any pass length), which read float32 rows.
+  // weights (gemm_takes_f32: 64 experts or fewer, as gpt-oss-20b's 32, in passes of up to 384 rows), which read
+  // float32 rows.
   const bool router_presplit = !ps.round && fused && opts(L).prefill_proj_fuse && !f.body_only &&
                                !gemm_takes_f32(f.router, E, R, L) && can_bf16_presplit(f.router, R, H, L);
   if (f.loop_rank > 0) {

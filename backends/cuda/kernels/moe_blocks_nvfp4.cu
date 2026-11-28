@@ -81,9 +81,10 @@ void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int row
                                     false, bank, nullptr);
 }
 
+// down_buf's pairs: the weighted sum after it adds the down biases.
 bool nvfp4_q8_down(const float*, int, const ExpertMat& W, const int* eidx, const float*, int rows, int top_k, int H,
                    int K, float*, int, bool, const MoeScratch* sc, int max_tiles, int mma, int dp4a, const Launch& L,
-                   BankRange bank) {
+                   BankRange bank, const float*) {
   if (mma || !W.blk.q8 || !sc || !sc->q8_a || !sc->down_buf ||
       sc->q8_capacity() < size_t(rows) * size_t(top_k) * size_t(K) || (rows > 1 && (!sc->tasks || max_tiles <= 0)))
     throw std::logic_error("moe_down: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");

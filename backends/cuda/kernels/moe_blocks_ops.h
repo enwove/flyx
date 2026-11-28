@@ -105,7 +105,7 @@ struct MoeBlockOps {
              int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank, const ExpertMat* W_up);
   bool (*down)(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
                int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, int max_tiles, int mma,
-               int dp4a, const Launch& L, BankRange bank);
+               int dp4a, const Launch& L, BankRange bank, const float* bias);
   // The hybrid cold experts' finish (hybrid.cu): only for the types the CPU computes with the GPU's bits.
   void (*hybrid_finish)(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st);
   // Whole-expert hybrid down finish (hybrid.cu): coalesced copy when in time, dp4a down when late (NVFP4/Q8_0/Q4_K/IQ3_XXS).
