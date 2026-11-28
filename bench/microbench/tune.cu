@@ -10,7 +10,8 @@
 // MiniCPM5-1B's layers, DV's adapters and head: bf16_rows, a round's in three parts, and bf16_draft, a drafting pass's
 // in one, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML block kernels'
 // rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full staged
-// window), and moe_gate_up (MoE layers' fused gate|up GEMMs on dp4a: a moe_dp4a configuration by block type and rows).
+// window, and whether the binary16 24:4 prefill takes k_flash_gqa32), and moe_gate_up (MoE layers' fused gate|up
+// GEMMs on dp4a: a moe_dp4a configuration by block type and rows).
 // FILE: GGUF files; the
 // block families are measured on their block matrices, each type and shape once, weighed by how many the files hold,
 // and moe_gate_up on their fused gate|up expert matrices (ffn_gate_up_exps).
@@ -873,8 +874,56 @@ void tune_flash_gqa_rows(int rows) {
   CK(cudaFree(cache));
 }
 
+// The binary16 24:4 head dim 256 prefill on k_flash_gqa (16-key softmax steps) and on k_flash_gqa32 (32-key): the
+// passes of a 65,536-token prompt in 4096 rows, and of 16,384 tokens in 1024 and in 256, each pass's two kernels in
+// both orders; the shape takes k_flash_gqa32 (at every row count: its softmax decides the bits) when it takes less
+// time in all.
+void tune_flash_gqa32() {
+  constexpr int nh = 24, nkv = 4, hd = 256, keys = 65536, most = 4096;
+  float *q, *gate, *out;
+  kv16 *K, *V;
+  DevParams* P;
+  CK(cudaMalloc(&q, size_t(most) * nh * hd * sizeof(float)));
+  CK(cudaMalloc(&gate, size_t(most) * nh * hd * sizeof(float)));
+  CK(cudaMalloc(&out, size_t(most) * nh * hd * sizeof(float)));
+  CK(cudaMalloc(&K, size_t(keys) * nkv * hd * sizeof(kv16)));
+  CK(cudaMalloc(&V, size_t(keys) * nkv * hd * sizeof(kv16)));
+  CK(cudaMalloc(&P, sizeof(DevParams)));
+  CK(cudaMemset(P, 0, sizeof(DevParams)));
+  k_fill_f<<<1024, 256>>>(q, size_t(most) * nh * hd, 3u, -2.f, 4.f);
+  k_fill_f<<<1024, 256>>>(gate, size_t(most) * nh * hd, 5u, -2.f, 4.f);
+  k_fill_kv<<<1024, 256>>>(K, size_t(keys) * nkv * hd, 7u, -2.f, 4.f);
+  k_fill_kv<<<1024, 256>>>(V, size_t(keys) * nkv * hd, 11u, -2.f, 4.f);
+  const KvRef kv{K, V, nullptr, nullptr};
+  KernelOptions plain = g_bench_opts;
+  plain.tuning = -1;  // no table: k_flash_gqa
+  const Launch LP{0, &g_bench_scratch, &plain};
+  std::array<double, 3> sum16{}, sum32{};
+  const int chunks[3] = {4096, 1024, 256}, totals[3] = {keys, 16384, 16384};
+  for (int c = 0; c < 3; ++c)
+    for (int p0 = 0; p0 < totals[c]; p0 += chunks[c]) {
+      const int rows = chunks[c];
+      auto hb3 = [&] { attention_flash(q, kv, nh, nkv, hd, rows, 0.0625f, P, gate, nh * hd, out, nh * hd, LP, p0); };
+      auto g32 = [&] {
+        if (!attention_flash_gqa32(q, kv, nh, nkv, hd, rows, 0.0625f, P, gate, nh * hd, out, nh * hd, BL(0), p0))
+          std::exit(2);
+      };
+      const double a = time_ms(hb3, 3), b = time_ms(g32, 3), b2 = time_ms(g32, 3), a2 = time_ms(hb3, 3);
+      sum16[c] += (a + a2) / 2;
+      sum32[c] += (b + b2) / 2;
+    }
+  std::printf("\n# binary16 24:4 HD 256 prefill, ms a layer: k_flash_gqa | k_flash_gqa32\n");
+  for (int c = 0; c < 3; ++c)
+    std::printf("#   %d tokens in %d-row passes: %.3f | %.3f\n", totals[c], chunks[c], sum16[c], sum32[c]);
+  const double all16 = sum16[0] + sum16[1] + sum16[2], all32 = sum32[0] + sum32[1] + sum32[2];
+  if (all32 < all16)
+    std::printf("[[flash_gqa]]\nfp8 = false\nnh = %d\nnkv = %d\nhd = %d\nkernel = \"gqa32\"\n", nh, nkv, hd);
+  for (void* p : {(void*)q, (void*)gate, (void*)out, (void*)K, (void*)V, (void*)P}) CK(cudaFree(p));
+}
+
 void tune_flash_gqa() {
   for (int rows : {256, 1024}) tune_flash_gqa_rows(rows);
+  tune_flash_gqa32();
 }
 
 // ---- MoE layers' fused gate|up GEMMs on dp4a (moe_gate_up) ----------------------------------------------------------

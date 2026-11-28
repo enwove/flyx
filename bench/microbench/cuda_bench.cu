@@ -89,17 +89,6 @@ namespace {
 const Shape kShapes[] = {{"attn qkv", 10240, 2560}, {"gdn in", 12352, 2560},    {"mlp gate|up", 18432, 2560},
                          {"mlp down", 2560, 9216},  {"attn/gdn out", 2560, 4096}, {"lm_head", 248320, 2560}};
 
-// K/V cache values (binary16) in [lo, lo + span).
-__global__ void k_fill_kv(kv16* p, size_t n, uint32_t seed, float lo, float span) {
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    uint32_t h = uint32_t(i) * 2654435761u ^ seed;
-    h ^= h >> 15;
-    h *= 2246822519u;
-    h ^= h >> 13;
-    p[i] = __float2half_rn(lo + span * float(h >> 8) * (1.f / 16777216.f));
-  }
-}
-
 // Random 32-bit words (codes of a low-bit copy).
 __global__ void k_fill_words(uint32_t* p, size_t n, uint32_t seed) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
@@ -1502,8 +1491,9 @@ void bench_mlp() {
 
 // Prefill attention of one long prompt in 1024-row passes (by default Qwen3.5-4B: 16 query heads over 4 KV heads,
 // head dim 256, the 5760-token prefill of the perf records; `cuda_bench flash NH NKV TOKENS CHUNK` another: the 27B
-// 24 4), random queries, keys and values, over a binary16 cache and an FP8 one (e4m3, a scale per position and
-// head: the default); ms per pass and in all.
+// 24 4), random queries, keys and values, over a binary16 cache (the kernels without a table's rules; with six query
+// heads a KV head also k_flash_gqa32, the 32-key softmax a table may give the shape) and an FP8 one (e4m3, a scale
+// per position and head: the default, as this GPU's table runs it); ms per pass and in all.
 void bench_flash(int argc, char** argv) {
   header();
   const int nh = argc > 2 ? std::atoi(argv[2]) : 16, nkv = argc > 3 ? std::atoi(argv[3]) : 4, hd = 256;
@@ -1533,25 +1523,34 @@ void bench_flash(int argc, char** argv) {
   CK(cudaMemset(P, 0, sizeof(DevParams)));
   const float scale = 1.f / 16.f;
   const KvRef caches[2] = {KvRef{K, V, nullptr, nullptr}, KvRef{K8, V8, ks, vs}};
-  double sum[2] = {0, 0};
-  std::printf("prefill attention, %d tokens in %d-row passes: ms per pass (TFLOPS), binary16 | FP8 cache\n", total,
-              chunk);
+  KernelOptions plain = g_bench_opts;
+  plain.tuning = -1;  // no table: the binary16 cache on k_flash_gqa
+  const Launch LP{0, &g_bench_scratch, &plain};
+  const bool gqa32 = nh == 6 * nkv;
+  double sum[3] = {0, 0, 0};
+  std::printf("prefill attention, %d tokens in %d-row passes: ms per pass (TFLOPS), binary16 cache%s | FP8 cache\n",
+              total, chunk, gqa32 ? " | the same on k_flash_gqa32" : "");
   for (int p0 = 0; p0 < total; p0 += chunk) {
     const int rows = std::min(chunk, total - p0);
     const double pairs = double(rows) * p0 + double(rows) * (rows + 1) / 2;  // causal (query, key) pairs
     std::printf("  rows %5d at %5d:", rows, p0);
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < 3; ++c) {
+      if (c == 1 && !gqa32) continue;
       const double ms = time_ms([&] {
-        attention_flash(q, caches[c], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, BL(0), p0);
+        if (c == 0) attention_flash(q, caches[0], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, LP, p0);
+        else if (c == 1)
+          attention_flash_gqa32(q, caches[0], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, BL(0), p0);
+        else attention_flash(q, caches[1], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, BL(0), p0);
       }, 10);
       std::printf(" %s %7.3f ms (%5.1f TFLOPS)", c ? "|" : "", ms, 4.0 * pairs * hd * nh / (ms * 1e9));
       sum[c] += ms;
     }
     std::printf("\n");
   }
-  const double pairs = double(total) * (total + 1) / 2;
-  std::printf("  all: %.3f ms (%.1f TFLOPS) | %.3f ms (%.1f TFLOPS) a layer\n", sum[0],
-              4.0 * pairs * hd * nh / (sum[0] * 1e9), sum[1], 4.0 * pairs * hd * nh / (sum[1] * 1e9));
+  const double flop = 4.0 * double(total) * (total + 1) / 2 * hd * nh;
+  std::printf("  all: %.3f ms (%.1f TFLOPS)", sum[0], flop / (sum[0] * 1e9));
+  if (gqa32) std::printf(" | %.3f ms (%.1f TFLOPS)", sum[1], flop / (sum[1] * 1e9));
+  std::printf(" | %.3f ms (%.1f TFLOPS) a layer\n", sum[2], flop / (sum[2] * 1e9));
   for (void* p : {(void*)q, (void*)gate, (void*)out, (void*)K, (void*)V, (void*)K8, (void*)V8, (void*)ks, (void*)vs,
                   (void*)P})
     cudaFree(p);
