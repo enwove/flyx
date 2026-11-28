@@ -637,7 +637,7 @@ void gemma4_mtp_draft(flyx_seq* s, const Gemma4MtpBlock& b, int width, const Lau
                 nullptr, 0, CanvasKeys{}, MRoPE{}, a.rope);
       s->stage_before(kb, -1, 1, st);
       attention(own.qbuf, kb.staged(), nh, a.nkv, hd, 1, true, 0, a.scale, s->P, nullptr, 0, own.act, nh * hd,
-                own.part, kRoundSplits, L, -1, a.window > 0 ? a.window - 1 : 0);
+                own.part, round_splits(hd, a.nkv), L, -1, a.window > 0 ? a.window - 1 : 0);
       gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.h, H, 1, false, L);
       norm_add(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, 1, H, st);
       mlp_body(own.mx, f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
@@ -1195,7 +1195,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       if (!direct) s->stage_before(kb, 0, R, st);
       attention(q_rows, direct ? kb.ref() : kb.staged(), nh, nkv, hd, R, true, 0, a.scale, s->P,
                 a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, split ? nullptr : rv.b.act, nh * hd, rv.b.part,
-                ps.round ? kRoundSplits : kPrefillSplits, L, 0, a.window, tree, CanvasKeys{}, a.sinks, forms);
+                ps.round ? round_splits(hd, nkv) : kPrefillSplits, L, 0, a.window, tree, CanvasKeys{}, a.sinks, forms);
       if (!direct) s->stage_after(kb, st);
     }
   }

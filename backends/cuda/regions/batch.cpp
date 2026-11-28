@@ -106,8 +106,8 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
     if (ps.reads_cache(kb)) {
       s->stage_before(kb, 0, ps.rows, st);  // all its positions in host memory
       attention(q, kb.staged(), nh, nkv, hd, ps.rows, true, 0, 1.f / std::sqrt(float(hd)), s->P,
-                a.gate ? proj + w : nullptr, v.ld_proj, v.b.act + size_t(bp.first[i]) * w, w, v.b.part, kRoundSplits,
-                v.L);
+                a.gate ? proj + w : nullptr, v.ld_proj, v.b.act + size_t(bp.first[i]) * w, w, v.b.part,
+                round_splits(hd, nkv), v.L);
     }
     if (ps.reads_copy(kb)) {
       s->check_strata_rows(ps.rows);

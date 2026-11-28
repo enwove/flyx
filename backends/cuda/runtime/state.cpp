@@ -12,6 +12,17 @@
 
 namespace flyx::cuda {
 
+int round_splits(int hd, int nkv) {
+  if (hd <= 256 || nkv < 1) return kRoundSplits;
+  static const int sms = [] {
+    int dev = 0, n = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+    return std::max(n, 1);
+  }();
+  return std::max(1, std::min(kRoundSplitsWide, sms / nkv));
+}
+
 RowNeeds row_needs(const flyx_bmodel* m) {
   RowNeeds n;
   int k = 0;  // largest GEMM K
@@ -253,7 +264,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       const bool flash = m->opt.kernels.attention != kAttnSplit;
       part = std::max(part, prefill ? attention_partial_floats(flash ? std::min(R, FLYX_MAX_ROWS) : R, a->nh, a->hd,
                                                                kPrefillSplits)
-                                    : attention_partial_floats(R, a->nh, a->hd, kRoundSplits));
+                                    : attention_partial_floats(R, a->nh, a->hd, round_splits(a->hd, a->nkv)));
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       part = std::max(part, attention_partial_floats(R, r->nh, r->hd, prefill ? kPrefillSplits : kRoundSplits));
     } else if (const auto* d = std::get_if<DFlashBlock>(&blk); d && !prefill) {

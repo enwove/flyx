@@ -1205,12 +1205,13 @@ void bench_fp4rows(int argc, char** argv) {
 // Decode attention (one row, Qwen3.5-4B: 16 query heads, 4 KV heads, head dim
 // 256, 32 key splits) over 8 layers' caches in a graph, by context length,
 // against a streaming read of the same K/V bytes.
-// cuda_bench attn [NH [SPLITS [CTX]]]: NH query heads over 4 KV heads of 256 (16: Qwen3.5-4B; 24: Qwen3.8-27B), SPLITS
-// the partials' slots (32; rounds run 64, kRoundSplits); CTX: only the short-context part, 1 row at that context (its
-// last launch is the one a profiler takes).
-void bench_attn(int nh, int splits, int only_ctx) {
+// cuda_bench attn [NH [SPLITS [CTX [NKV HD]]]]: NH query heads over NKV KV heads of HD (4 of 256 by default; 16:
+// Qwen3.5-4B, 24: Qwen3.8-27B; Gemma 4's global layers 32 4 512 (31B), 16 2 512 (26B-A4B), 8 1 512 (E2B)), SPLITS the
+// partials' slots (32; rounds run 64, kRoundSplits); CTX: only the short-context part, 1 row at that context (its last
+// launch is the one a profiler takes).  Long contexts (to 200K) on 2 layers' caches.
+void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
   header();
-  const int nkv = 4, hd = 256, layers = 8;
+  const int layers = 8;
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
   unsigned* sink;
@@ -1237,11 +1238,15 @@ void bench_attn(int nh, int splits, int only_ctx) {
     return ms * 1e3 / layers;
   };
   std::printf("decode attention, us per layer (graph of %d) | K/V MB | attention GB/s | read GB/s\n", layers);
-  for (int ctx : {1024, 4096, 8192, 16384, 32768}) {
+  for (int ctx : {1024, 4096, 8192, 16384, 32768, 65536, 131072, 200000}) {
     if (only_ctx) break;
     const size_t n = size_t(ctx) * nkv * hd;  // values per cache (binary16)
+    size_t free_b = 0, total_b = 0;
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    if (4 * n * 2 > free_b) break;  // two layers' K and V
+    const int ls = ctx > 32768 ? 2 : layers;
     std::vector<kv16*> K(layers), V(layers);
-    for (int i = 0; i < layers; ++i) {
+    for (int i = 0; i < ls; ++i) {
       CK(cudaMalloc(&K[i], n * 2));
       CK(cudaMemset(K[i], 0, n * 2));
       CK(cudaMalloc(&V[i], n * 2));
@@ -1252,17 +1257,18 @@ void bench_attn(int nh, int splits, int only_ctx) {
     CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
     const double att = graph_us([&] {
       for (int i = 0; i < layers; ++i)
-        attention(q, K[i], V[i], nh, nkv, hd, 1, true, 0, 0.0625f, P, nullptr, 0, out, nh * hd, part, splits, BL(st), 0);
+        attention(q, K[i % ls], V[i % ls], nh, nkv, hd, 1, true, 0, 0.0625f, P, nullptr, 0, out, nh * hd, part, splits,
+                  BL(st), 0);
     });
     const double rd = graph_us([&] {
       for (int i = 0; i < layers; ++i) {
-        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(K[i]), n * 2 / 16, sink);
-        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(V[i]), n * 2 / 16, sink);
+        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(K[i % ls]), n * 2 / 16, sink);
+        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(V[i % ls]), n * 2 / 16, sink);
       }
     });
     const double mb = 2.0 * n * 2 / 1e6;
-    std::printf("  ctx %5d | %6.1f us | %6.1f | %5.0f | %5.0f\n", ctx, att, mb, mb * 1e3 / att, mb * 1e3 / rd);
-    for (int i = 0; i < layers; ++i) {
+    std::printf("  ctx %6d | %7.1f us | %7.1f | %5.0f | %5.0f\n", ctx, att, mb, mb * 1e3 / att, mb * 1e3 / rd);
+    for (int i = 0; i < ls; ++i) {
       cudaFree(K[i]);
       cudaFree(V[i]);
     }
@@ -3007,7 +3013,8 @@ int main(int argc, char** argv) {
   else if (what == "fp4rows") bench_fp4rows(argc, argv);
   else if (what == "tc") bench_tc();
   else if (what == "attn") bench_attn(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atoi(argv[3]) : 32,
-                                       argc > 4 ? std::atoi(argv[4]) : 0);
+                                       argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? std::atoi(argv[5]) : 4,
+                                       argc > 6 ? std::atoi(argv[6]) : 256);
   else if (what == "mlp") bench_mlp();
   else if (what == "w4a4") bench_w4a4();
   else if (what == "flash") bench_flash(argc, argv);
