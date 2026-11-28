@@ -211,6 +211,18 @@ rules = [
   { rows = [33, 64], nt = 4, chunks = 16, unroll = 2, parts = 3 },  # r48 1375 r64 1091 (933 733); W12 955 692 (683 539)
 ]
 
+# Qwen3.8-27B's prefill attention over its binary16 cache (24 query heads over 4 KV heads, head dim 256) on
+# k_flash_gqa32 at every row count (its 32-key softmax decides the bits, so a pass's rows never choose it), ms a layer
+# against k_flash_gqa: `cuda_bench tune flash_gqa` 176.3 against 250.9 (65,536 tokens in 4096-row passes), 15.9
+# against 20.8 (16,384 in 1024 rows), 27.2 against 37.2 (in 256); `cuda_bench flash 24 4 200000 4096` 1610.1 against
+# 2307.4 (3968-row passes 1480.8 against 2387.7).
+[[flash_gqa]]
+fp8 = false
+nh = 24
+nkv = 4
+hd = 256
+kernel = "gqa32"
+
 [rules]
 # Prefill GEMMs with bf16 weights, from `cuda_bench tc` at 17..1024 rows (2026-11-29, TFLOPS) on Qwen3.8-27B's shapes
 # (34816x5120 5120x17408 16480x5120 14336x5120 5120x6144), its EAGLE-4 drafter's (15360x10240 5120x5120 32768x5120
