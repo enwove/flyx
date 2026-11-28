@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import gguf
+import numpy as np
 import torch
 from tokenizers.pre_tokenizers import ByteLevel
 from transformers import Qwen4ExpForCausalLM, Qwen4ExpTextConfig
@@ -50,7 +51,7 @@ def write_fixture(out, ple, mixed=False):
             mrope_interleaved=True,
         ),
         ple_layer_ids=[1] if ple else [],
-        ple_embed_dim=H,
+        ple_embed_dim=4 * 160 if mixed else H,
         heads_per_ngram=2,
         ngram_vocab_size_base=97,
         make_ngram_vocab_size_divisible_by=32,
@@ -194,7 +195,8 @@ def write_fixture(out, ple, mixed=False):
             e = b.ple_embedding
             for key, v in {"ngram_size": 3, "heads_per_ngram": 2, "conv_kernel": 4, "eos_token_id": eos}.items():
                 integer("ple." + key, v)
-            integer("embedding_length_per_layer_input", H // 4)
+            table = e.ngram_embedding.weight
+            integer("embedding_length_per_layer_input", table.shape[1])
             array("ple.layers", [i])
             for k, v in {
                 "layer_multipliers": e.layer_multipliers,
@@ -202,7 +204,22 @@ def write_fixture(out, ple, mixed=False):
                 "head_offsets": e.ngram_heads_offsets,
             }.items():
                 array("ple." + k, v.tolist())
-            tensor("per_layer_token_embd.weight", e.ngram_embedding.weight)
+            if mixed:
+                # Five IQ4_NL blocks per row; every block exercises both halves of the codebook.
+                rows, width = table.shape
+                blocks = np.empty((rows * (width // 32), 18), dtype=np.uint8)
+                index = np.arange(len(blocks))
+                scales = ((1 + index % 7) / 8192).astype("<f2")
+                blocks[:, :2] = scales.view(np.uint8).reshape(-1, 2)
+                lo = (index[:, None] + np.arange(16)) % 16
+                blocks[:, 2:] = lo | ((15 - lo) << 4)
+                raw = blocks.reshape(rows, -1)
+                dtype = gguf.GGMLQuantizationType.IQ4_NL
+                w.add_tensor("per_layer_token_embd.weight", raw, raw_dtype=dtype)
+                with torch.no_grad():
+                    table.copy_(torch.from_numpy(gguf.quants.dequantize(raw, dtype)))
+            else:
+                tensor("per_layer_token_embd.weight", table)
             for k in ("key", "value"):
                 tensor(p + "ple_" + k + ".weight", getattr(b, k + "_proj").weight)
             for k in ("key", "query", "conv"):

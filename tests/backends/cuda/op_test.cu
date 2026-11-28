@@ -2,6 +2,7 @@
 // Every CUDA kernel against the float64 reference ops (ops/ops.h).
 //
 //   cuda_op_test            run all checks, exit 1 on any failure
+//   cuda_op_test --filter ple                      hash, packed row decoding and PLE fusion
 //   cuda_op_test --filter attn_res_mix              AttnRes mixes (standalone)
 //   cuda_op_test --filter shortconv_res_mix_norm    fused sublayer boundaries
 //   cuda_op_test --filter inkling2_rel_attn         relative attention and its K/V preparation
@@ -31,6 +32,7 @@ int report_result() {
 int main(int argc, char** argv) {
   void (*filtered_test)() = nullptr;
   if (argc == 3 && std::strcmp(argv[1], "--filter") == 0) {
+    if (std::strcmp(argv[2], "ple") == 0) filtered_test = test_ple;
     if (std::strcmp(argv[2], "attn_res_mix") == 0) filtered_test = test_inkling2_attn_res;
     if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_inkling2_sublayer_fusion;
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
@@ -38,7 +40,7 @@ int main(int argc, char** argv) {
   }
   if (argc != 1 && !filtered_test) {
     std::fprintf(stderr,
-                 "usage: cuda_op_test [--filter attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe]\n");
+                 "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.

@@ -323,7 +323,7 @@ class GgufBytes {
       put(&offset, 8);
       offset += (t.values.size() * 4 + 31) / 32 * 32;
     }
-    out.resize((out.size() + 31) / 32 * 32);
+    if (!tensors_.empty()) out.resize((out.size() + 31) / 32 * 32);
     for (const auto& t : tensors_) {
       put(t.values.data(), t.values.size() * 4);
       out.resize((out.size() + 31) / 32 * 32);
@@ -374,6 +374,7 @@ void projector_split(const std::string& dir) {
     GgufBytes g;
     g.str("general.architecture", "clip");
     if (type) g.str("general.type", type);
+    if (first == last) g.str("general.name", std::string(30, 'x'));  // Ends six bytes before alignment.
     if (count > 1) {
       g.u16("split.no", uint16_t(no));
       g.u16("split.count", uint16_t(count));
@@ -384,6 +385,9 @@ void projector_split(const std::string& dir) {
     return os::from_path(tmp / file);
   };
   const std::string single = write("mmproj.gguf", 0, 3, "mmproj", 0, 1);
+  const std::string empty1 = write("empty-00001-of-00002.gguf", 0, 0, "mmproj", 0, 2);
+  const std::string empty2 = write("empty-00002-of-00002.gguf", 0, 3, nullptr, 1, 2);
+  check(fs::file_size(os::to_path(empty1)) % 32 == 26, "metadata-only first shard ends six bytes before alignment");
   const std::string split1 = write("mmproj-00001-of-00002.gguf", 0, 2, "mmproj", 0, 2);
   const std::string split2 = write("mmproj-00002-of-00002.gguf", 2, 3, nullptr, 1, 2);       // says no type
   const std::string typed1 = write("typed-00001-of-00002.gguf", 0, 1, "mmproj", 0, 2);
@@ -411,7 +415,7 @@ void projector_split(const std::string& dir) {
                 std::memcmp(one.tensors[it->second].data, t.values.data(), t.values.size() * 4) == 0;
   }
   check(values_ok, "the single-file projector's tensors are the ones written");
-  for (const std::string& path : {split1, split2, typed1, typed2}) {
+  for (const std::string& path : {split1, split2, typed1, typed2, empty1, empty2}) {
     std::vector<std::unique_ptr<os::MappedFile>> maps;
     ModelFile::Contents c;
     err.clear();
@@ -426,6 +430,14 @@ void projector_split(const std::string& dir) {
     }
     check(same, "a split projector opened from " + fs::path(path).filename().string() +
                     " gives the single file's tensor names and values " + err);
+  }
+  {
+    // Cut into the final tensor (three floats with 20 trailing padding bytes).
+    fs::resize_file(os::to_path(empty2), fs::file_size(os::to_path(empty2)) - 21);
+    std::vector<std::unique_ptr<os::MappedFile>> maps;
+    ModelFile::Contents c;
+    check(!contents(empty1, &maps, &c, &err) && err.find("tensor outside the file") != std::string::npos,
+          "truncated tensor-bearing sibling is refused");
   }
   // Through ModelFile, beside the tiny model: one companion per projector, its tensors under companion names.
   ModelFile mf;

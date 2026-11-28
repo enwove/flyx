@@ -6,6 +6,11 @@
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
+namespace ggml {
+#define GGML_COMMON_IMPL_CUDA
+#include "ggml/ggml-common.h"
+}  // namespace ggml
+
 namespace {
 
 __global__ void hash_rows(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, const DevParams* p,
@@ -38,6 +43,7 @@ __device__ float unpack(const uint8_t* src, int dtype, int d) {
   if (q8) return delta * reinterpret_cast<const int8_t*>(src + 2)[lane];
   const uint8_t packed = src[(q5 ? 6 : 2) + lane % 16];
   const int low = lane < 16 ? packed & 15 : packed >> 4;
+  if (dtype == FLYX_DT_GGML_IQ4_NL) return delta * ggml::kvalues_iq4nl[low];
   const int high = q5 ? ((src[2 + lane / 8] >> (lane % 8)) & 1) << 4 : 0;
   return delta * (low + high - (q5 ? 16 : 8));
 }

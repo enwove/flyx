@@ -99,16 +99,20 @@ void test_ple() {
   auto* emb = dev<float>(gather.size());
   ple_decode(reinterpret_cast<uint8_t*>(up(embed)), H * sizeof(float), FLYX_DT_F32, H, keys, R * 2, emb, 0);
   expect("packed PLE gather", down(emb, gather.size()), gather, 1e-7);
+  constexpr int width = 160;
+  Vec expected(R * 2 * width);
+  auto* decoded = dev<float>(expected.size());
   for (const int dtype : {FLYX_DT_BF16, FLYX_DT_F16, FLYX_DT_GGML_Q8_0,
-                          FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q4_0}) {
-    const int block = flyx_block_bytes(dtype), stride = block ? block : 2 * H;
+                          FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_IQ4_NL}) {
+    const int block = flyx_block_bytes(dtype), stride = block ? (width / 32) * block : 2 * width;
     std::vector<uint8_t> payload(52 * stride), staged(2 * R * stride);
     for (int i = 0; i < 52; ++i) {
       uint8_t *row = payload.data() + i * stride;
       for (int j = 0; j < stride; ++j)
         row[j] = uint8_t(17 * i + 31 * j);
-      for (int j = 0; j < (block ? 1 : H); ++j)
-        row[2 * j + 1] = uint8_t(0x38 + (j + i) % 8);
+      const int step = block ? block : 2;
+      for (int j = 0; j < stride; j += step)
+        row[j + 1] = uint8_t(0x38 + (j / step + i) % 8);
     }
     flyx_tensor_view source{};
     source.dtype = dtype;
@@ -116,16 +120,18 @@ void test_ple() {
     for (int i = 0; i < 2 * R; ++i) {
       std::copy_n(payload.data() + hits[i] * stride, stride,
                   staged.data() + i * stride);
-      for (int j = 0; j < H; ++j)
-        gather[i * H + j] = ops::load(&source, hits[i] * H + j);
+      for (int j = 0; j < width; ++j)
+        expected[i * width + j] = ops::load(&source, hits[i] * width + j);
     }
-    ple_decode(upload_values(payload.data(), payload.size()), stride, dtype, H,
-               keys, 2 * R, emb, 0);
-    const auto resident = down(emb, gather.size());
-    ple_decode(upload_values(staged.data(), staged.size()), stride, dtype, H,
-               nullptr, 2 * R, emb, 0);
-    if (resident != down(emb, gather.size()) || resident != gather)
+    ple_decode(upload_values(payload.data(), payload.size()), stride, dtype, width,
+               keys, 2 * R, decoded, 0);
+    const auto resident = down(decoded, expected.size());
+    ple_decode(upload_values(staged.data(), staged.size()), stride, dtype, width,
+               nullptr, 2 * R, decoded, 0);
+    if (resident != down(decoded, expected.size()) || resident != expected) {
+      std::printf("FAIL PLE row decode dtype %d, width %d\n", dtype, width);
       ++g_fail;
+    }
   }
   Vec k = randv(R * W), q = randv(R * W), v = randv(R * H), branch(R * W), u = randv(R * S), cw = randv(W * 4),
       wide(R * W);

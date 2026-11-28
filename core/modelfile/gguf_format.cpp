@@ -572,6 +572,7 @@ ShardHeader parse_shard_header(const uint8_t* data, size_t size, bool allow_zero
 
 void append_shard_tensors(const uint8_t* data, size_t size, const ShardHeader& h, ModelFile::Contents* result,
                           bool* quantized, const os::MappedFile* file = nullptr) {
+  if (!h.n_tensors) return;  // A metadata-only split shard has no tensor data section to align.
   Cursor r(data + h.tensor_pos, size - h.tensor_pos);
   struct Entry {
     uint64_t offset;
