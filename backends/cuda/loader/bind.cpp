@@ -1310,6 +1310,11 @@ DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeigh
                            : tq == TargetQuant::kPacked ? DraftQuant::kQ8
                                                         : DraftQuant::kNone;
   DraftQuants q{DraftQuant::kNvfp4, block, block, block, block};
+  // Gemma 4's E2B and E4B assistants (256 wide): their linears are a few MB, which NVFP4 makes no faster to read and
+  // costs acceptance (RTX PRO 6000, GSM8K, tokens a round in NVFP4 -> bf16: E2B 4.09 -> 4.46, E4B 4.90 -> 5.37,
+  // beside E2B's Q4_K_M 4.05 -> 4.33): as stored.  The wider ones' NVFP4 accepts as vLLM's bf16 does.
+  for (int i = 0; i < d.n_blocks; ++i)
+    if (d.blocks[i].kind == FLYX_BLOCK_GEMMA4_MTP && d.blocks[i].gemma4_mtp.hidden <= 512) q.mtp = DraftQuant::kNone;
   if (block == DraftQuant::kNone) {
     q.dspine = q.eagle4 = DraftQuant::kNvfp4;
     for (int i = 0; i < d.n_blocks; ++i) {
