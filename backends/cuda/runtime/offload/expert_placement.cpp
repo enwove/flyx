@@ -83,6 +83,10 @@ void OffloadRuntime::finish_prompt(cudaStream_t stream) {
 
 void OffloadRuntime::request_boundary(bool begin, cudaStream_t stream) {
   if (mapped_) mapped_->request_boundary(begin, stream);
+  if (cold_ && begin) {
+    std::lock_guard lock(cold_->mutex);
+    cold_->user_started = true;
+  }
 }
 
 std::shared_lock<std::shared_mutex> OffloadRuntime::expert_reads() {
@@ -109,6 +113,15 @@ void OffloadRuntime::maintain(flyx_bmodel* m) {
 void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
   if (ws.sessions || !ws.pending_counts) return;
   CK(cudaEventSynchronize(ws.ready));
+  if (!ws.user_started) {
+    // Routes of the load's calibration passes only (raw API, before any request): an engine with a drafter times
+    // other passes than plain decoding's, and on the CPU an expert's arithmetic depends on where it is, so they
+    // must not move one (Gate 4).
+    for (auto& [_, p] : ws.placements)
+      CK(cudaMemset(p.counts, 0, p.order.counts.size() * sizeof(uint32_t)));
+    ws.pending_counts = false;
+    return;
+  }
   size_t swaps = 0;
   try {
     for (auto& [_, scores] : ws.global_scores) std::fill(scores.begin(), scores.end(), 0);

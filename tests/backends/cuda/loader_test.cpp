@@ -594,9 +594,20 @@ void expert_estimates() {
         }
         auto& ws = *m.offload->experts();
         auto& place = ws.placements.at(shared.get());
-        m.offload->on_session_open(&m);
-        m.offload->on_session_open(&m);
         const uint32_t hits[e] = {0, 256};
+        // Routes counted before any request (the load's calibration passes) move no expert: they are dropped.
+        CK(cudaMemcpy(place.counts, hits, sizeof(hits), cudaMemcpyHostToDevice));
+        ws.pending_counts = true;
+        m.offload->maintain(&m);
+        {
+          uint32_t dropped[e];
+          CK(cudaMemcpy(dropped, place.counts, sizeof(dropped), cudaMemcpyDeviceToHost));
+          require(place.order.slot[1] == 1 && !ws.pending_counts && !dropped[1],
+                  "routes counted before any request move no expert");
+        }
+        m.offload->request_boundary(true, nullptr);  // a user's request: its passes' routes move experts
+        m.offload->on_session_open(&m);
+        m.offload->on_session_open(&m);
         CK(cudaMemcpy(place.counts, hits, sizeof(hits), cudaMemcpyHostToDevice));
         ws.pending_counts = true;
         m.offload->maintain(&m);

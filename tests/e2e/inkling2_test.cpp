@@ -979,6 +979,42 @@ void test_cpu_experts_prompt_split(const std::filesystem::path& path, const std:
         model + ": experts on the CPU, a prompt in passes of 32 and 24 rows == in one pass of 56 (class K)");
 }
 
+// With experts on the CPU their placement changes bits, so only users' requests move them (request_boundary): prompt
+// passes through the raw API before any request, as the load's calibration runs, leave the placement as loaded, and a
+// prompt's logits afterwards are a fresh engine's.  That prompt has 8 rows, below the staging threshold, so its cold
+// experts run on the CPU (a staged pass runs them all on the GPU, where placement changes nothing).
+void test_cpu_experts_calibration_placement(const std::filesystem::path& path) {
+  const LoadOpts opts{.prefill_chunk = 64, .backend_opts = "head_cert=0,gpu_experts=2,expert_prefill_min=32"};
+  std::vector<int32_t> busy, prompt;
+  for (int i = 0; i < 48; ++i) busy.push_back(200 + (i * 13) % 50);
+  for (int i = 0; i < 8; ++i) prompt.push_back(10 + (i * 7) % 240);
+  auto logits_after = [&](Engine& e, bool raw_passes) {
+    const auto* api = e.api();
+    flyx_gen_params plain{};
+    plain.top_p = 1.f;
+    flyx_round_result r{};
+    std::string err;
+    if (raw_passes)
+      for (int k = 0; k < 3; ++k) {
+        Session s(&e);
+        if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+        if (api->prefill(e.prefill_plan(), s.seq(), busy.data(), int(busy.size()), &plain) || api->read(s.seq(), &r))
+          throw std::runtime_error(api->last_error());
+      }
+    Session s(&e);
+    if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+    if (api->prefill(e.prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &plain) || api->read(s.seq(), &r))
+      throw std::runtime_error(api->last_error());
+    std::vector<float> logits(size_t(e.model().desc().vocab));
+    if (api->logits(s.seq(), 0, logits.data())) throw std::runtime_error(api->last_error());
+    return logits;
+  };
+  auto busy_engine = load_engine(path.string(), "cuda", opts);
+  auto fresh_engine = load_engine(path.string(), "cuda", opts);
+  check(logits_after(*busy_engine, true) == logits_after(*fresh_engine, false),
+        "experts on the CPU: raw prompt passes before any request leave the loaded placement");
+}
+
 // Device bytes the backend's model holds (weights and the copies made of them).
 uint64_t weight_bytes(const Engine& e) {
   flyx_memory_info mi{};
@@ -1427,6 +1463,7 @@ int main(int argc, char** argv) {
       // Over the BF16 trunk (the tiny quantized trunks miss this check with every expert on the GPU too, on main
       // as well): BF16 and NVFP4 experts, then packed 8-bit gate|up beside NVFP4 down.
       test_cpu_experts_prompt_split(bf16_gguf, "BF16 trunk");
+      test_cpu_experts_calibration_placement(bf16_gguf);
       {
         TinySpec experts = spec;
         experts.packed_gate_nvfp4_down = true;

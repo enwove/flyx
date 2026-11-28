@@ -26,6 +26,9 @@ struct ColdWorkspace {
   std::map<int, std::vector<uint64_t>> global_scores;
   size_t sessions = 0;
   bool pending_counts = false, failed = false;
+  // A user's request has begun (request_boundary): from then on prompt passes' routes move experts.  The load's own
+  // calibration passes, which differ between plain decoding and speculation, come before it and move none.
+  bool user_started = false;
   std::mutex mutex;
   int *ids = nullptr, *resident_ids = nullptr, *mapped_ids = nullptr;
   float *mapped_input = nullptr, *mapped_output = nullptr;
