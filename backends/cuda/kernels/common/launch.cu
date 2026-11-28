@@ -81,14 +81,15 @@ struct Carve {
 
 // The scratch's layout from `base` (a multiple of kScratchAlign): the one description that both sizes the scratch
 // (from 0) and carves it.  Returns where it ends.
-// A round set's 1..16-row GEMMs' planes come first, plane_gap(K) apart, planes_at into it (a session's round set
-// starts its arena: build_seq): 0, or for an NVFP4 stack (RowNeeds::fp4, whose GEMMs read the high plane alone) its
-// GPU's table's nvfp4_planes_kib (the measurements: there).  Counters stay dedicated (kernels expect them zeroed
-// between launches); the other GEMM staging areas are mutually exclusive per launch (1..16-row round staging vs
-// >16-row 8-bit block GEMMs vs >16-row bf16/NVFP4/non-Q8 GEMMs) and share one union base, where another scratch's
-// planes lie one after the other.
+// A round set's 1..16-row GEMMs' planes come first, plane_gap(K) apart, planes_at into it (a session's round set starts
+// its arena: build_seq): 0, or for an NVFP4 stack (RowNeeds::fp4, whose GEMMs read the high plane alone) its GPU's
+// table's nvfp4_planes_kib (the measurements: there); after them a split 1..16-row bf16 GEMM's chunk sums
+// (split_columns: the GPU's table's widest split configuration's, Sku::split_columns).  Counters stay dedicated
+// (kernels expect them zeroed between launches); the other GEMM staging areas are mutually exclusive per launch
+// (1..16-row round staging vs >16-row 8-bit block GEMMs vs >16-row bf16/NVFP4/non-Q8 GEMMs) and share one union base,
+// where another scratch's planes lie one after the other.
 uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4,
-                  size_t planes_at, Scratch* s) {
+                  size_t planes_at, int split_columns, Scratch* s) {
   Carve c{base};
   const bool first = planes_at != kPlanesStaged;
   s->planes_rows = std::min(rows, 16);
@@ -100,7 +101,12 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
     c.at += planes_at;
     s->planes = c.take<bf16>(planes, 256);
   }
-  // Dedicated zeroed tile counters and per-row scales (tiny, shared across paths).
+  if (split_columns > 0) {  // a tile of 8 NT <= 32 columns: 16 chunks x 16 rows x 8 NT sums
+    s->skinny_columns = split_columns;
+    s->skinny_parts = c.take<float>(size_t(256) * (split_columns + 32), 256);
+  }
+  // Dedicated zeroed tile counters and per-row scales (tiny, shared across paths): every counter from row_scale to the
+  // staging, counter_bytes.
   s->row_scale = c.take<float>(size_t(std::max(rows, 16) + 3) / 4 * 4, 16);
   // Shared by split Q8 round GEMMs (k_round_blocks_split) and fused relative-attention round combine (k_rel_round_gqa).
   s->round_count_cap = kRoundPartsColumns / 8;
@@ -110,7 +116,10 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
     s->side_count_cap = kSideColumns / 8;
     s->side_count = c.take<int>(s->side_count_cap, 16);
   }
+  // A split 1..16-row bf16 GEMM's (k_gemm_skinny_split): one a tile of its columns.
+  if (split_columns > 0) s->skinny_count = c.take<unsigned>(size_t(split_columns) / 8 + 1, 16);
   const uintptr_t work = (c.at + kScratchAlign - 1) / kScratchAlign * kScratchAlign;
+  s->counter_bytes = size_t(work - reinterpret_cast<uintptr_t>(s->row_scale));
 
   // Branch 1: 8-bit block-weight staging (q8, q8_scale) followed by either >16-row q8_parts OR <=16-row round staging
   // (the planes where not first, pairs, q8_sums, q8_glu, round_parts, side_parts).  A single launch never runs both >16
@@ -176,16 +185,18 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
 }
 }  // namespace
 
-size_t scratch_bytes(int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4, size_t planes_at) {
+size_t scratch_bytes(int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4, size_t planes_at,
+                     int split_columns) {
   Scratch s;
-  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, &s);
+  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, split_columns, &s);
 }
 
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu,
-                      bool need_q4, size_t planes_at) {
+                      bool need_q4, size_t planes_at, int split_columns) {
   Scratch s;
   const uintptr_t base = reinterpret_cast<uintptr_t>(mem);
-  const uintptr_t end = lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, &s);
+  const uintptr_t end =
+      lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, split_columns, &s);
   if (base % kScratchAlign || end - base > bytes) {  // a sizing bug in the caller, not a condition to recover from
     std::fprintf(stderr, "flyx-cuda: scratch for %d rows of %d needs %zu bytes from a %zu-byte boundary, has %zu\n",
                  rows, k_max, size_t(end - base), size_t(kScratchAlign), bytes);
@@ -194,14 +205,12 @@ Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_part
   return s;
 }
 
-Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, size_t planes_at) {
-  Scratch s = scratch_carve(mem, bytes, rows, k_max, q8_parts, f32_rows, true, true, planes_at);
+Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, size_t planes_at,
+                   int split_columns) {
+  Scratch s = scratch_carve(mem, bytes, rows, k_max, q8_parts, f32_rows, true, true, planes_at, split_columns);
   // The tiles' counters start at zero; every GEMM leaves them so.  Waited for: callers launch on streams that do
   // not wait for the default one.
-  if ((s.q8_count && cudaMemset(s.q8_count, 0, kQ8Tiles * sizeof(int)) != cudaSuccess) ||
-      (s.round_count && cudaMemset(s.round_count, 0, s.round_count_cap * sizeof(int)) != cudaSuccess) ||
-      (s.side_count && cudaMemset(s.side_count, 0, s.side_count_cap * sizeof(int)) != cudaSuccess) ||
-      ((s.q8_count || s.round_count) && cudaDeviceSynchronize() != cudaSuccess)) {
+  if (cudaMemset(s.row_scale, 0, s.counter_bytes) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
     std::fprintf(stderr, "flyx-cuda: scratch_in: %s\n", cudaGetErrorString(cudaGetLastError()));
     std::abort();
   }
@@ -222,6 +231,9 @@ Scratch side_scratch(const Scratch& s) {
   g.round_parts_cap = s.side_parts_cap;
   g.round_count = s.side_count;
   g.round_count_cap = s.side_count_cap;
+  g.skinny_parts = nullptr;  // the side stream's GEMMs take 8-bit inputs (layers.cpp: side_kv)
+  g.skinny_count = nullptr;
+  g.skinny_columns = 0;
   return g;
 }
 

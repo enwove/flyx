@@ -91,9 +91,15 @@ void test_gemm() {
       same &= a == b;
     }
     for (int cfg = 0; cfg < kSkinnyConfigs; ++cfg) {  // every compiled tuning configuration gives the same bits
-      if (!gemm_skinny_cfg_compiled(cfg, 1, false)) continue;
-      gemm_skinny_cfg(cfg, dx, K, dw, N, K, d1, N, 1, false, TL);
-      same &= down(d1, N) == down(d16, N);
+      if (gemm_skinny_cfg_compiled(cfg, 1, false)) {
+        gemm_skinny_cfg(cfg, dx, K, dw, N, K, d1, N, 1, false, TL);
+        same &= down(d1, N) == down(d16, N);
+      }
+      if (gemm_skinny_cfg_compiled(cfg, 16, false)) {  // 16 rows (a split configuration's last block adds them)
+        float* d16c = dev<float>(size_t(16) * N);
+        gemm_skinny_cfg(cfg, dx, K, dw, N, K, d16c, N, 16, false, TL);
+        same &= down(d16c, size_t(16) * N) == down(d16, size_t(16) * N);
+      }
     }
     std::printf("  %-4s skinny: a row's result does not depend on the row count or the configuration\n",
                 same ? "ok" : "FAIL");
@@ -617,6 +623,53 @@ void test_gemm_tuning_auto() {
   std::printf("  %-4s labels; this device (sm_%d, code sm_%d): %s\n", labels && live ? "ok" : "FAIL", dev_cc, code_cc,
               gemm_tuning_label(here, arch_cc, dev_cc).c_str());
   g_fail += !(labels && live);
+}
+
+// A scratch whose memory other work wrote over (encode_vision's arena; the prefill slab after a strata session, the
+// Strata probe or encode_vision borrowed it) and whose counters alone are zeroed again, as prefill_ex zeroes them
+// (Scratch::counter_bytes from row_scale): every split 1..16-row bf16 configuration gives a clean scratch's bits,
+// launch after launch.
+void test_scratch_counters() {
+  std::printf("a scratch written over, its counters zeroed again\n");
+  seed("scratch counters");
+  const int N = 1000, K = 2560, most = 64;  // a prefill pass's scratch, its split GEMMs' columns N
+  const Vec x = randv(size_t(16) * K), w = randv(size_t(N) * K, 1.0 / std::sqrt(K));
+  float *dx = up(x), *want = dev<float>(size_t(16) * N), *dy = dev<float>(size_t(16) * N);
+  bf16* dw = up_bf16(w);
+  const size_t bytes = scratch_bytes(most, K, true, false, true, true, kPlanesStaged, N);
+  unsigned char* mem = dev<unsigned char>(bytes);
+  const Scratch sc = scratch_carve(mem, bytes, most, K, true, false, true, true, kPlanesStaged, N);
+  Launch L = TL;
+  L.scratch = &sc;
+  bool same = true;
+  int runs = 0;
+  for (int cfg = 0; cfg < kSkinnyConfigs; ++cfg) {
+    if (kBf16Configs[cfg].split < 2) continue;
+    for (int rows : {5, 16}) {  // the kernel's forms of up to 8 rows and of 16
+      if (!gemm_skinny_cfg_compiled(cfg, rows, false)) continue;
+      gemm_skinny_cfg(cfg, dx, K, dw, N, K, want, N, rows, false, TL);  // main()'s scratch
+      CK(cudaMemset(mem, 0x5a, bytes));                                  // other work's bytes
+      CK(cudaMemset(sc.row_scale, 0, sc.counter_bytes));
+      for (int launch = 0; launch < 2; ++launch) {  // the second on the counters the first left
+        CK(cudaMemset(dy, 0xff, size_t(16) * N * sizeof(float)));  // NaN where no block wrote
+        gemm_skinny_cfg(cfg, dx, K, dw, N, K, dy, N, rows, false, L);
+        same &= down(dy, size_t(rows) * N) == down(want, size_t(rows) * N);
+      }
+      ++runs;
+    }
+  }
+  if (runs) {
+    std::printf("  %-4s split configurations on it (%d with row counts): a clean scratch's bits\n",
+                same ? "ok" : "FAIL", runs);
+    g_fail += !same;
+  } else {  // a release build: the configurations its architecture's tables reach
+    std::printf("  skip every split configuration: none compiled for the loaded code (sm_%d)\n", compiled_arch());
+  }
+  CK(cudaFree(dx));
+  CK(cudaFree(want));
+  CK(cudaFree(dy));
+  CK(cudaFree(dw));
+  CK(cudaFree(mem));
 }
 
 }  // namespace flyx::optest

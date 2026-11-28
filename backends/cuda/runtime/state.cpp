@@ -192,6 +192,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
     else if (const auto* f = std::get_if<MlpBlock>(&b)) stack(f->w_gu, f->w_down);
     else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = n.once = false;
   }
+  n.split_columns = gemm_split_columns(m->opt.kernels.tuning);
   return n;
 }
 
@@ -264,9 +265,10 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
   const size_t planes = prefill ? kPlanesStaged : n.fp4 ? gemm_tuning_nvfp4_planes_at(m->opt.kernels.tuning) : 0;
   auto carve_scratch = [&] {
-    const size_t bytes = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes);
-    b->scratch =
-        scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes);
+    const size_t bytes =
+        scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes, n.split_columns);
+    b->scratch = scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes,
+                               n.split_columns);
   };
   // A round set's scratch first, its GEMMs' planes first in it (lay_out): a session's arena starts with its round set
   // (build_seq), which puts them at the same places in the arena whatever the context and the passes.
@@ -648,13 +650,10 @@ void carve_prefill_rows(flyx_bmodel* m, int rows, void* base, LayerMajor lm) {
   m->layer_major = lm;
   m->prefill_zero_ptr = nullptr;
   m->prefill_zero_bytes = 0;
-  if (m->prefill_bufs.scratch.row_scale && m->prefill_bufs.scratch.q8) {
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(m->prefill_bufs.scratch.row_scale);
-    const uintptr_t hi = reinterpret_cast<uintptr_t>(m->prefill_bufs.scratch.q8);
-    if (hi > lo) {
-      m->prefill_zero_ptr = m->prefill_bufs.scratch.row_scale;
-      m->prefill_zero_bytes = size_t(hi - lo);
-    }
+  // Its scratch's counters, which prefill_ex zeroes again after other work wrote over the slab (prefill_dirty).
+  if (m->prefill_bufs.scratch.row_scale) {
+    m->prefill_zero_ptr = m->prefill_bufs.scratch.row_scale;
+    m->prefill_zero_bytes = m->prefill_bufs.scratch.counter_bytes;
   }
   if (has_vision_stem(m)) reserve_prefill_inputs(m, rows, rows);
 }
@@ -2592,8 +2591,9 @@ void alloc_dv(const flyx_bmodel* m, const DvBlock& v, flyx_seq* s) {
   d.part = s->alloc<float>(attention_partial_floats(v.slots, nh, hd, d.splits));
   // The GEMM inputs of `slots` rows (prefill's kernels past 16 rows); K up to the adapters' rank too.
   const int k_max = std::max(n.k_max, (rank + 63) / 64 * 64);
-  const size_t bytes = scratch_bytes(v.slots, k_max, n.q8, false);
-  d.scratch = scratch_carve(s->alloc<unsigned char>(bytes), bytes, v.slots, k_max, n.q8, false);
+  const size_t bytes = scratch_bytes(v.slots, k_max, n.q8, false, true, true, kPlanesStaged, n.split_columns);
+  d.scratch = scratch_carve(s->alloc<unsigned char>(bytes), bytes, v.slots, k_max, n.q8, false, true, true,
+                            kPlanesStaged, n.split_columns);
 }
 
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {

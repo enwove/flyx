@@ -805,6 +805,7 @@ struct VisionArena {
   int merge_size = 1, max_k = 64;
   size_t x_floats = 0, h_floats = 0, b1_floats = 0, b2_floats = 0;
   bool need_q8 = false, need_a4 = false;
+  int split_columns = 0;  // the split 1..16-row GEMMs' columns of the GPU's table, whose sums the scratch holds
   // Offloaded (host or disk) vision vectors and linears in exact execution order, for pipelined streaming.
   std::vector<const VisionVec*> host_vecs;
   size_t host_vec_bytes = 0, disk_vec_bytes = 0;
@@ -817,13 +818,15 @@ struct VisionArena {
     return align256(x_floats * sizeof(float)) + align256(h_floats * sizeof(float)) +
            align256(b1_floats * sizeof(float)) + align256(b2_floats * sizeof(float)) +
            align256(size_t(4 * N + n_segs + 1) * sizeof(int32_t)) +
-           align256(scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4)) + host_vec_bytes;
+           align256(scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4, kPlanesStaged, split_columns)) +
+           host_vec_bytes;
   }
   size_t slot_stride() const { return align256(max_stage_bytes); }
 };
 
 VisionArena size_vision_arena(const flyx_plan* p, int N, int patches) {
   VisionArena a;
+  a.split_columns = p->m->need.split_columns;
   int& merge_size = a.merge_size;
   int& max_k = a.max_k;
   size_t &x_floats = a.x_floats, &h_floats = a.h_floats, &b1_floats = a.b1_floats, &b2_floats = a.b2_floats;
@@ -996,7 +999,8 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
       cu_host = {0, N};
     }
 
-    const size_t sc_bytes = scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4);
+    const size_t sc_bytes =
+        scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4, kPlanesStaged, m->need.split_columns);
     const size_t base_bytes = sizes.base_bytes(N, n_segs);
     const size_t slot_stride = sizes.slot_stride();
 
@@ -1161,12 +1165,9 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     int32_t* d_gw = d_gh + N;
     int32_t* d_cu = d_gw + N;
     void* sc_mem = take(sc_bytes);
-    Scratch sc = scratch_carve(sc_mem, sc_bytes, N, max_k, need_q8, need_a4, false, need_a4);
-    if (sc.round_count) CK(cudaMemsetAsync(sc.round_count, 0, sc.round_count_cap * sizeof(int), sg.st));
-    if (need_q8) {
-      if (sc.q8_count) CK(cudaMemsetAsync(sc.q8_count, 0, kQ8Tiles * sizeof(int), sg.st));
-      if (sc.side_count) CK(cudaMemsetAsync(sc.side_count, 0, sc.side_count_cap * sizeof(int), sg.st));
-    }
+    Scratch sc = scratch_carve(sc_mem, sc_bytes, N, max_k, need_q8, need_a4, false, need_a4, kPlanesStaged,
+                               m->need.split_columns);
+    CK(cudaMemsetAsync(sc.row_scale, 0, sc.counter_bytes, sg.st));  // its counters: the arena held other work's bytes
 
     // Upload all offloaded float32 vision vectors (patch_w, pos_w, norms, biases) once at pass start.
     std::unordered_map<const VisionVec*, float*> vec_dev;

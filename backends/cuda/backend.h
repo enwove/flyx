@@ -537,6 +537,7 @@ struct RowNeeds {
   bool mtp = false;                         // MTP context rows (2 x hidden, hidden, hidden)
   bool glu = false;                         // non-packed MLP weights (prefill gemm_glu_staged)
   int k_max = 0;                            // largest GEMM K: the scratch staging GEMM inputs is sized by it
+  int split_columns = 0;                    // the table's split 1..16-row GEMMs' columns (gemm_split_columns)
   bool q8 = false;  // weights with inputs in 8 bits: a prefill scratch holds their GEMMs' runs of K side by side
   int ple_embed = 0, ple_input = 0, ple_heads = 0;
   int hc_streams = 0, index_proj = 0, index_group = 0, index_keep = 0;
@@ -1064,10 +1065,11 @@ struct flyx_bmodel : ModelAllocations {
   unsigned long long prefill_va = 0;
   size_t prefill_va_bytes = 0;     // mapped at prefill_va (prefill_slab's bytes)
   size_t prefill_va_reserved = 0;  // the addresses reserved there: prefill_vmm_resize widens within them
-  void* prefill_zero_ptr = nullptr;     // scratch counter header re-zeroed after a strata session borrowed the slab
+  void* prefill_zero_ptr = nullptr;     // the scratch's counters (Scratch::counter_bytes), zeroed again once dirty
   size_t prefill_zero_bytes = 0;
   flyx_seq* prefill_owner = nullptr;    // session whose strata pool currently occupies prefill_slab (under prefill_mu)
-  bool prefill_dirty = false;           // true when prefill_slab was written by a strata session since last prefill
+  // The slab written by other work since the last prefill: a strata session's pool, the Strata probe, encode_vision.
+  bool prefill_dirty = false;
   size_t prefill_bytes = 0;
   std::atomic<size_t> loan_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
   flyx::cuda::LentPages lent_pages;          // keep_lent_pages: a prefill loan's device pages between its moves
@@ -2197,7 +2199,8 @@ size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
 // The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names
 // (refused, saying why, where it is no table or not compiled for the loaded code), else the GPU's own or its
 // architecture's (gemm_tuning_auto; *arch_cc where given).  open_model and estimate_load share it, so an estimate sizes
-// a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open does.
+// a session's round scratch (gemm_tuning_nvfp4_planes_at) and the scratches' split 1..16-row configurations' sums
+// (gemm_split_columns) as the open does.
 bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
