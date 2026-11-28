@@ -465,8 +465,8 @@ chunk apart, 24.6 -> 30.6 tok/s on this GPU (the 27B's decode GEMMs 1.1-1.35 -> 
 
 ## 4. gpt-oss-20b against llama.cpp, vLLM and SGLang (RTX PRO 6000)
 
-One RTX PRO 6000 Blackwell Server Edition on Modal (96 GB, driver `620.70.06`); flyx at this section's commit
-(`cmake --preset dev -DFLYX_CUDA_ARCHS=120-real`, CUDA 13.0); greedy, up to 1024 new tokens a prompt, each prompt alone
+One RTX PRO 6000 Blackwell Server Edition on Modal (96 GB, driver `620.70.06`); flyx built with
+`cmake --preset dev -DFLYX_CUDA_ARCHS=120-real` and CUDA 13.0; greedy, up to 1024 new tokens a prompt, each prompt alone
 and in a fresh session, section 3's prompt sets, the chat template as flyx renders it (harmony, its default reasoning),
 every engine fed the same token ids. Each flyx mode ran on the same GPU as the engine whose activations it matches,
 right after it (the engine stopped first):
