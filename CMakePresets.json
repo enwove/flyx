@@ -139,6 +139,7 @@
         "FLYX_ADAPTIVE": "",
         "FLYX_LEARN_COSTS": "",
         "FLYX_STRATA_PROFILE_DIR": "",
+        "FLYX_WARM_PREFILL": "",
         "FLYX_API_KEY": "",
         "FLYX_KEY": "",
         "FLYX_MODELS_DIR": "",

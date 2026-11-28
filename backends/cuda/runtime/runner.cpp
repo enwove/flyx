@@ -1822,7 +1822,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
     return validate_round(plans[i], seqs[i], gens[i]);
   };
-  if (m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0)
+  if (m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || !batch_takes(plans[0]))
     return launch_serial_batch(n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i]); });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
