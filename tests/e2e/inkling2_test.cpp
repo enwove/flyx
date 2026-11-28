@@ -947,6 +947,38 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
   }
 }
 
+// Numerics class K with experts on the CPU: a prompt pass of more than 16 rows stages its cold experts to the GPU's
+// prompt kernels whatever expert_prefill_min says, so the prompt's last row has the same logits after one pass of 56
+// rows as after passes of 32 and 24 rows (with the threshold at 32, the 24-row pass once kept them on the CPU).
+void test_cpu_experts_prompt_split(const std::filesystem::path& path, const std::string& model) {
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 56; ++i) prompt.push_back(10 + (i * 11) % 240);
+  auto e = load_engine(path.string(), "cuda",
+                       {.prefill_chunk = 64, .backend_opts = "head_cert=0,gpu_experts=2,expert_prefill_min=32"});
+  const auto* api = e->api();
+  const int vocab = e->model().desc().vocab;
+  std::vector<float> logits[2];
+  for (int split = 0; split < 2; ++split) {
+    Session s(e.get());
+    std::string err;
+    if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+    flyx_gen_params plain{};
+    plain.top_p = 1.f;
+    flyx_round_result r{};
+    const int first = split ? 32 : int(prompt.size());
+    if (split && api->prefill(e->prefill_plan(), s.seq(), prompt.data(), first, nullptr))
+      throw std::runtime_error(api->last_error());
+    if (api->prefill(e->prefill_plan(), s.seq(), prompt.data() + (split ? first : 0),
+                     int(prompt.size()) - (split ? first : 0), &plain) ||
+        api->read(s.seq(), &r))
+      throw std::runtime_error(api->last_error());
+    logits[split].resize(size_t(vocab));
+    if (api->logits(s.seq(), 0, logits[split].data())) throw std::runtime_error(api->last_error());
+  }
+  check(std::memcmp(logits[0].data(), logits[1].data(), size_t(vocab) * sizeof(float)) == 0,
+        model + ": experts on the CPU, a prompt in passes of 32 and 24 rows == in one pass of 56 (class K)");
+}
+
 // Device bytes the backend's model holds (weights and the copies made of them).
 uint64_t weight_bytes(const Engine& e) {
   flyx_memory_info mi{};
@@ -1391,6 +1423,16 @@ int main(int argc, char** argv) {
         const auto path = dir / "tiny_inkling2_mixed_experts.gguf";
         write_tiny_inkling2(path, experts, true, 2002);
         test_fused_rounds(path, "mixed experts", prompt, 3e-4);
+      }
+      // Over the BF16 trunk (the tiny quantized trunks miss this check with every expert on the GPU too, on main
+      // as well): BF16 and NVFP4 experts, then packed 8-bit gate|up beside NVFP4 down.
+      test_cpu_experts_prompt_split(bf16_gguf, "BF16 trunk");
+      {
+        TinySpec experts = spec;
+        experts.packed_gate_nvfp4_down = true;
+        const auto path = dir / "tiny_inkling2_packed_experts.gguf";
+        write_tiny_inkling2(path, experts, false, 2003);
+        test_cpu_experts_prompt_split(path, "BF16 trunk, packed gate|up");
       }
       {
         auto held = [&](RoundMatrixCase round_case, const char* filename) {

@@ -195,7 +195,7 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 | `expert_profile` | `auto`, `0` or a directory | `auto` | Cache decode routing counts for mapped experts. A warm load uses them for initial placement. The default directory is `flyx/expert_profiles` under `%LOCALAPPDATA%` on Windows or `$XDG_CACHE_HOME` (default `~/.cache`) elsewhere. Set `0` to disable disk reads and writes. |
 | `expert_adapt` | `0` or `1` | 1 | Rank experts by decaying prompt route counts and exchange slots between sessions when streamed banks are enabled. |
 | `expert_global` | `0` or `1` | 0 | Pool expert counts across physical layers with the same expert count. |
-| `expert_prefill_min` | nonnegative integer | GPU table, otherwise one routed slot per expert | Minimum prompt rows for streamed expert banks. Zero uses CPU experts for every prompt size. |
+| `expert_prefill_min` | nonnegative integer | GPU table, otherwise one routed slot per expert | Minimum prompt rows for streamed expert banks. A pass of more than 16 rows streams whatever the value, so its rows keep numerics class K. Zero keeps no packed archive and uses CPU experts for every prompt size; a prompt row's bits then depend on its pass. |
 | `expert_threads` | nonnegative integer | 0 | Maximum CPU threads for cold experts, including the submitting thread. Zero uses up to 16 logical CPUs. An explicit maximum is bounded by the reported logical CPU count. |
 | `gpu_experts` | nonnegative integer | all | CUDA expert residency limit, also set by `--gpu-experts`. |
 | `gpu_layers` | nonnegative integer | all | CUDA dense-layer residency limit, also set by `--gpu-layers`. |
