@@ -112,6 +112,19 @@ text, err = generate({"a": OWN + FLASH, "b": INHERITS})
 check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2}"],
       "a staged FP8 attention rule names one SKU and one shape", err)
 
+GQA32 = """
+[[flash_gqa]]
+fp8 = false
+nh = 24
+nkv = 4
+hd = 256
+kernel = "gqa32"
+"""
+text, err = generate({"a": OWN + GQA32, "b": INHERITS})
+check(text and entries(text, "kFlashGqa32") == ["{0, 24, 4, 256}"],
+      "a binary16 attention rule gives one SKU's shape the 32-key kernel", err)
+check(text and entries(text, "kFlashGqa") == ["{-1, 0, 0, 0, 0, 0, 0}"], "and no FP8 rule", err)
+
 PLACEMENT = """
 [[strata_placement]]
 copies = 16
@@ -428,6 +441,11 @@ refusals = {
     "a false default marker": ("[rules]\nblocks_round = [{ defaults = false }]\n", "must end"),
     "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
+    "the 32-key kernel for some rows of a shape": (GQA32.replace("hd = 256", "hd = 256\nrows = 4096"),
+                                                   "a binary16 flash_gqa takes"),
+    "the 32-key kernel on a shape it does not take": (GQA32.replace("nh = 24", "nh = 48").replace("nkv = 4", "nkv = 8"),
+                                                      "24 query heads over 4"),
+    "the 32-key kernel twice for one shape": (GQA32 + GQA32, "duplicate binary16 flash_gqa"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),

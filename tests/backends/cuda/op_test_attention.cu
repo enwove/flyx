@@ -636,6 +636,168 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
   }
 }
 
+namespace {
+// binary16 cache values in [-1, 1) from their index (the long caches of test_attention_gqa32)
+__global__ void k_fill_kv16(kv16* p, size_t n, uint32_t seed) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    uint32_t h = uint32_t(i) * 2654435761u ^ seed;
+    h ^= h >> 15;
+    h *= 2246822519u;
+    h ^= h >> 13;
+    p[i] = __float2half_rn(float(h >> 8) * (2.f / 16777216.f) - 1.f);
+  }
+}
+__global__ void k_poke_kv16(kv16* p, size_t at, float v) { p[at] = __float2half_rn(v); }
+
+bool same_bits(const void* a, const void* b, size_t bytes) {
+  CK(cudaDeviceSynchronize());
+  std::vector<unsigned char> x(bytes), y(bytes);
+  CK(cudaMemcpy(x.data(), a, bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(y.data(), b, bytes, cudaMemcpyDeviceToHost));
+  return std::memcmp(x.data(), y.data(), bytes) == 0;
+}
+void report(bool ok, const std::string& what) {
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+  if (!ok) ++g_fail;
+}
+}  // namespace
+
+// k_flash_gqa32, the 32-key softmax (binary16 K/V, 24 query heads over 4 KV heads at head dim 256) a GPU's table may
+// give the 27B's shape at every row count: against float64 (binary16 q and p, as k_flash_gqa), and the bits K and C
+// promise: a row's whatever pass it is in (split at aligned and unaligned rows, at positions 32 mod 64 and deep in
+// the context), windows of keys with the state carried (one pass's bits), a partial last wave in pieces or whole, the
+// bf16 high part the out-projection reads (the float32 result rounded), with and without the output gate, and with
+// infinities in V (the windows' and the pieces' bits; NaN exactly where k_flash_gqa has it).
+void test_attention_gqa32() {
+  constexpr int nh = 24, nkv = 4, hd = 256, most = 4096, cap = 196640 + most + 64;
+  const size_t row = size_t(nkv) * hd, qrow = size_t(nh) * hd;
+  const float sc = 1.f / 16.f;
+  seed("attention gqa32");
+  kv16 *K = dev<kv16>(size_t(cap) * row), *V = dev<kv16>(size_t(cap) * row);
+  k_fill_kv16<<<1024, 256>>>(K, size_t(cap) * row, 7u);
+  k_fill_kv16<<<1024, 256>>>(V, size_t(cap) * row, 11u);
+  const Vec qv = randv(size_t(most) * qrow, 1.5), gv = randv(size_t(most) * qrow);
+  float *q = up(qv), *gate = up(gv);
+  float *out = dev<float>(size_t(most) * qrow), *other = dev<float>(size_t(most) * qrow);
+  float* state = dev<float>(size_t(most) * nh * kFlashStateFloats(hd));
+  kv16 *sk = dev<kv16>(size_t(16384) * row), *sv = dev<kv16>(size_t(16384) * row);
+  DevParams* P0 = params(0);
+  const KvRef kv{K, V, nullptr, nullptr};
+  // one pass of `rows` rows at p0 into dst (pieces false: a partial last wave whole)
+  auto pass = [&](int p0, int rows, const float* g, float* dst, bool pieces = true) {
+    if (!attention_flash_gqa32(q, kv, nh, nkv, hd, rows, sc, P0, g, qrow, dst, qrow, TL, p0, FlashWindow{}, pieces)) {
+      std::printf("  FAIL k_flash_gqa32 not taken\n");
+      ++g_fail;
+    }
+  };
+  struct Case {
+    int p0, rows, split, win;  // split: the rows of the first of two passes; win: windows of that many keys
+    bool gate, inf;
+  };
+  const Case cases[] = {
+      {0, 4096, 2048, 0, true, false},     {5, 4096, 1000, 0, true, false},    {37, 1000, 501, 1024, true, false},
+      {4112, 3000, 1024, 0, false, false}, {4128, 4096, 1999, 1024, true, false}, {3744, 3744, 1872, 0, true, false},
+      {8224, 3000, 640, 1024, true, false}, {11904, 3968, 1984, 0, true, false}, {196608, 4096, 1024, 0, true, false},
+      {196640, 4000, 17, 16384, false, false}, {4128, 17, 0, 0, true, false},   {4128, 100, 33, 0, true, false},
+      {196640, 385, 128, 0, true, false},  {96, 640, 320, 64, true, false},    {77, 4096, 2048, 0, true, true},
+      {4128, 2000, 1024, 1024, true, true}, {32, 3000, 1536, 2048, false, true},
+  };
+  for (const Case& c : cases) {
+    const std::string tag = "P " + std::to_string(c.p0) + " rows " + std::to_string(c.rows) +
+                            (c.gate ? "" : " no gate") + (c.inf ? " infinities in V" : "");
+    const float* g = c.gate ? gate : nullptr;
+    std::vector<size_t> poked;
+    if (c.inf)
+      for (int k = 0; k < 6; ++k) {
+        const int pos = c.p0 + 21 + 397 * k;
+        if (pos >= c.p0 + c.rows) break;
+        poked.push_back((size_t(pos) * nkv + (k & 3)) * hd + 17 * k);
+        k_poke_kv16<<<1, 1>>>(V, poked.back(), k & 1 ? -INFINITY : INFINITY);
+      }
+    const size_t bytes = size_t(c.rows) * qrow * sizeof(float);
+    pass(c.p0, c.rows, g, out);
+    pass(c.p0, c.rows, g, other, false);
+    report(same_bits(out, other, bytes), "k_flash_gqa32, a partial last wave in pieces or whole: same bits " + tag);
+    if (c.split > 0) {  // K: two passes, the first ending at row `split`
+      CK(cudaMemset(other, 0xff, bytes));
+      pass(c.p0, c.split, g, other);
+      if (!attention_flash_gqa32(q + size_t(c.split) * qrow, kv, nh, nkv, hd, c.rows - c.split, sc, P0,
+                                 g ? g + size_t(c.split) * qrow : nullptr, qrow, other + size_t(c.split) * qrow, qrow,
+                                 TL, c.p0 + c.split))
+        ++g_fail;
+      // with infinities in V a pass that ends inside a row group zero-fills the group's later keys, as k_flash_gqa
+      const bool aligned = c.split % 16 == 0;
+      if (!c.inf || aligned)
+        report(same_bits(out, other, bytes),
+               "k_flash_gqa32, the pass split at row " + std::to_string(c.split) + ": same bits " + tag);
+    }
+    if (c.win > 0) {  // the keys a window at a time: the first where the cache is, the others staged
+      const int end = c.p0 + c.rows;
+      FlashWindow fw;
+      fw.state = state;
+      CK(cudaMemset(other, 0xff, bytes));
+      for (int w0 = 0; w0 < end; w0 += c.win) {
+        const int w1 = std::min(end, w0 + c.win);
+        KvRef wk = kv;
+        if (w0 > 0) {
+          CK(cudaMemcpy(sk, K + size_t(w0) * row, size_t(w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+          CK(cudaMemcpy(sv, V + size_t(w0) * row, size_t(w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+          wk.k = sk - size_t(w0) * row;
+          wk.v = sv - size_t(w0) * row;
+        }
+        fw.k_lo = w0;
+        fw.k_hi = w1;
+        fw.last = w1 == end;
+        fw.history = w1 <= c.p0;
+        if (!attention_flash_gqa32(q, wk, nh, nkv, hd, c.rows, sc, P0, g, qrow, other, qrow, TL, c.p0, fw)) ++g_fail;
+        fw.first = false;
+      }
+      report(same_bits(out, other, bytes),
+             "k_flash_gqa32 in windows of " + std::to_string(c.win) + " keys: same bits " + tag);
+    }
+    if (c.inf) {  // NaN where k_flash_gqa (no table) has it
+      attention_flash(q, kv, nh, nkv, hd, c.rows, sc, P0, g, qrow, other, qrow, TL, c.p0);
+      const Vec a = down(out, size_t(c.rows) * qrow), b = down(other, size_t(c.rows) * qrow);
+      size_t nans = 0, differ = 0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        nans += std::isnan(a[i]);
+        differ += std::isnan(a[i]) != std::isnan(b[i]);
+      }
+      report(nans > 0 && differ == 0, "k_flash_gqa32 NaN where k_flash_gqa has it (" + std::to_string(nans) +
+                                          " outputs) " + tag);
+      for (size_t at : poked) k_poke_kv16<<<1, 1>>>(V, at, 0.25f);
+    }
+    if (!c.inf && c.rows <= 1024) {  // the out-projection's input: bf16 of the float32 result
+      if (!attention_flash_gqa32(q, kv, nh, nkv, hd, c.rows, sc, P0, g, qrow, nullptr, qrow, TL, c.p0)) ++g_fail;
+      const Vec f = down(out, size_t(c.rows) * qrow), h = down_bf16(TL.scratch->abuf, size_t(c.rows) * qrow);
+      bool same = true;
+      for (size_t i = 0; i < f.size(); ++i) same &= from_bf16(to_bf16(f[i])) == h[i];
+      report(same, "k_flash_gqa32 into the bf16 high part: the float32 result rounded " + tag);
+    }
+  }
+  // against float64 (the cache's first keys to the host)
+  for (const Case& c : {Case{0, 100, 0, 0, true, false}, Case{37, 300, 0, 0, true, false},
+                        Case{2000, 100, 0, 0, false, false}, Case{4128, 64, 0, 0, true, false}}) {
+    const int total = c.p0 + c.rows;
+    const Vec Kh = down_f16(K, size_t(total) * row), Vh = down_f16(V, size_t(total) * row);
+    const Vec qh = down(q, size_t(c.rows) * qrow);
+    Vec want(size_t(c.rows) * qrow);
+    for (int r = 0; r < c.rows; ++r)
+      for (int h = 0; h < nh; ++h) {
+        double* o = &want[(size_t(r) * nh + h) * hd];
+        ops::attend(&qh[(size_t(r) * nh + h) * hd], Kh.data(), Vh.data(), c.p0 + r + 1, nkv, hd, h / (nh / nkv), sc,
+                    o);
+        if (c.gate)
+          for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gv[size_t(r) * qrow + h * hd + d]);
+      }
+    pass(c.p0, c.rows, c.gate ? gate : nullptr, out);
+    expect("attention, k_flash_gqa32 (binary16 q and p) P " + std::to_string(c.p0) + " rows " +
+               std::to_string(c.rows),
+           down(out, want.size()), want, 3e-3);
+  }
+  for (void* x : std::initializer_list<void*>{K, V, q, gate, out, other, state, sk, sv, P0}) CK(cudaFree(x));
+}
+
 // Strata attention. attn_prep writes the low-bit copy: every value within half a step of the
 // rotated K / V (the grid from the head's least to its largest value, in binary16).  The tensor-core scan: the copy's
 // attention (the partials combined) against float64 attention over the copy as stored, and each pair's log-sum-exp;

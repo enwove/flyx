@@ -358,6 +358,7 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
 void test_attention_seqs(int hd, int rot, int nh, int nkv, bool fp8);
 void test_attention_seqs_window(int hd, int nh, int nkv);
+void test_attention_gqa32();
 void test_kv16_saturation();
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8);
 void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx);

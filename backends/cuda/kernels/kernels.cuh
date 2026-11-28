@@ -1508,6 +1508,13 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
 bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
                              const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
                              int pos_add = 0, const FlashWindow& win = FlashWindow{});
+// Binary16 K/V, 24 query heads over 4 KV heads at head dim 256, on k_flash_gqa32 (32-key softmax steps) whatever the
+// GPU's table gives the shape (tuner, cuda_bench and bit tests); pieces false: a partial last wave's units whole (the
+// same bits).  False: another shape or cache.
+bool attention_flash_gqa32(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
+                           const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
+                           const Launch& L, int pos_add = 0, const FlashWindow& win = FlashWindow{},
+                           bool pieces = true);
 // Strata attention for a round's causal rows at P->position + r: the low-bit copy's attention for
 // every position, each row's StrataScratch::how pairs most attended to replaced by the cache's own values (kv.k / kv.v,
 // FP8 or binary16, in device or host memory).  The shapes strata_supported names; `partial` as attention_split's.
