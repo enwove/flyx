@@ -8,6 +8,7 @@
 //   cuda_bench gdn [27b]   a GDN layer between its projections: four kernels or one (the 4B's, or the 27B's)
 //   cuda_bench decode      the NVFP4 decode GEMMs in graphs, against a read of their bytes
 //   cuda_bench tc          the prefill GEMM's configurations by shape and rows
+//   cuda_bench tcg [ROWS]  the same on Gemma 4's dense shapes at a short prompt's rows (24..256 by default), us
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
@@ -942,6 +943,41 @@ void bench_tc() {
     cudaFree(q);
     cudaFree(sc);
     cudaFree(rs);
+    cudaFree(x);
+    cudaFree(y);
+  }
+}
+
+// The prefill GEMM's configurations on Gemma 4's dense shapes at the row counts of short prompts
+// (`cuda_bench tcg [ROWS...]`): us a call and the weights' GB/s, bf16 weights; auto: the default's choice.
+void bench_tcg(int argc, char** argv) {
+  header();
+  const Shape shapes[] = {{"12B qkv", 8192, 3840},    {"12B o", 3840, 4096},     {"12B gate|up", 30720, 3840},
+                          {"12B down", 3840, 15360},  {"31B qkv", 16384, 5376},  {"31B o", 5376, 8192},
+                          {"31B gate|up", 43008, 5376}, {"31B down", 5376, 21504}, {"E4B qkv", 3072, 2560},
+                          {"E4B gate|up", 20480, 2560}, {"E4B down", 2560, 10240}, {"E2B gate|up", 12288, 1536},
+                          {"E2B down", 1536, 6144}};
+  std::vector<int> rows_list;
+  for (int i = 2; i < argc; ++i) rows_list.push_back(std::atoi(argv[i]));
+  if (rows_list.empty()) rows_list = {24, 48, 64, 96, 128, 160, 192, 256};
+  const int max_rows = *std::max_element(rows_list.begin(), rows_list.end());
+  std::printf("us a call (GB/s of weights): auto, then cfg 0..%d\n", kTcConfigs - 1);
+  for (const auto& s : shapes) {
+    Weights W(s, true);
+    float *x, *y;
+    CK(cudaMalloc(&x, size_t(max_rows) * s.K * 4));
+    k_fill_f<<<1024, 256>>>(x, size_t(max_rows) * s.K, 19u, -2.f, 4.f);
+    CK(cudaMalloc(&y, size_t(max_rows) * s.N * 4));
+    const double gb = double(s.N) * s.K * 2 / 1e9;
+    for (int rows : rows_list) {
+      std::printf("%-12s r%-4d", s.name, rows);
+      for (int c = -1; c < kTcConfigs; ++c) {
+        const double ms =
+            time_ms([&] { gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0), c); }, 20);
+        std::printf(" %s%7.1f(%4.0f)", c < 0 ? "auto" : "", ms * 1e3, gb / (ms / 1e3));
+      }
+      std::printf("\n");
+    }
     cudaFree(x);
     cudaFree(y);
   }
@@ -3024,6 +3060,7 @@ int main(int argc, char** argv) {
   else if (what == "fp4cfgs") bench_fp4cfgs(argc, argv);
   else if (what == "fp4rows") bench_fp4rows(argc, argv);
   else if (what == "tc") bench_tc();
+  else if (what == "tcg") bench_tcg(argc, argv);
   else if (what == "attn") bench_attn(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atoi(argv[3]) : 32,
                                        argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? std::atoi(argv[5]) : 4,
                                        argc > 6 ? std::atoi(argv[6]) : 256);
