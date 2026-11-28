@@ -4,7 +4,8 @@
 //   cuda_bench gemm        weight bandwidth of each GEMM path by row count
 //   cuda_bench skinny      every compiled skinny configuration, per shape and row count
 //   cuda_bench fp4         the same for NVFP4 weights
-//   cuda_bench tune [FAMILIES] [FILE...]  measure every family, print this GPU's tuning table (TOML; tune.cu)
+//   cuda_bench tune [FAMILIES] [FILE...] [NxK...]  measure every family, print this GPU's tuning table (TOML;
+//                          tune.cu; NxK: those bf16 GEMMs alone, of 1..16 rows with gemm, of 17..64 with rows)
 //   cuda_bench gdn [27b]   a GDN layer between its projections: four kernels or one (the 4B's, or the 27B's)
 //   cuda_bench decode      the NVFP4 decode GEMMs in graphs, against a read of their bytes
 //   cuda_bench tc          the prefill GEMM's configurations by shape and rows

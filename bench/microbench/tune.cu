@@ -1149,9 +1149,9 @@ const int kMtBands[3][3] = {{17, 32, 32}, {33, 48, 48}, {49, 64, 64}};  // lo, h
 
 // Per shape and band of rows the fastest configuration of its family's parts (a drafting pass's: of its K's chunks);
 // returns ms[shape][configuration][band] (infinite where it may not serve).
-std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
+std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes(const std::vector<MtShape>& shapes) {
   std::vector<std::vector<std::array<double, 3>>> all;
-  for (const MtShape& s : kMtShapes) {
+  for (const MtShape& s : shapes) {
     const int parts = std::strcmp(s.family, "bf16_rows") == 0 ? 3 : 1;
     const bool draft = parts == 1;
     const size_t bytes = size_t(s.N) * s.K * 2;
@@ -1328,8 +1328,8 @@ int tune(int argc, char** argv) {
   std::printf("sku = \"%s\"\ndevices = [\"%s\"]\n", sku.c_str(), p.name);
   std::fflush(stdout);
 
-  if (!shapes.empty() && !want("gemm")) {
-    std::fprintf(stderr, "cuda_bench tune: NxK shapes are the gemm family's: name gemm among the families\n");
+  if (!shapes.empty() && !want("gemm") && !want("rows")) {
+    std::fprintf(stderr, "cuda_bench tune: NxK shapes are the gemm and rows families': name one among the families\n");
     return 2;
   }
   if (want("flash_gqa")) tune_flash_gqa();
@@ -1342,7 +1342,14 @@ int tune(int argc, char** argv) {
     gemm_ms = tune_gemm_shapes(std::vector<GemmShape>(std::begin(kGemmShapes), std::end(kGemmShapes)));
   }
   std::vector<std::vector<std::array<double, 3>>> mt_ms;
-  if (want("rows")) mt_ms = tune_mt_shapes();
+  if (want("rows") && !shapes.empty()) {  // the given shapes' bf16 GEMMs of 17..64 rows (bf16_rows) alone
+    std::vector<MtShape> rows;
+    for (size_t i = 0; i < shapes.size(); ++i)
+      rows.push_back({"bf16_rows", shapes[i].N, shapes[i].K, given[i].c_str()});
+    (void)tune_mt_shapes(rows);
+  } else if (want("rows")) {
+    mt_ms = tune_mt_shapes(std::vector<MtShape>(std::begin(kMtShapes), std::end(kMtShapes)));
+  }
   const bool blocks = want("blocks") || want("blocks_q8") || want("blocks_q8_runs") || want("blocks_round");
   const std::vector<Mat> mats = blocks ? block_matrices(files) : std::vector<Mat>();
   const std::vector<MoeMat> moe = want("moe_gate_up") ? moe_matrices(files) : std::vector<MoeMat>();
