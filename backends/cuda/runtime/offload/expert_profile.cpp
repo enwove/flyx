@@ -26,7 +26,9 @@ namespace {
 constexpr char kMagic[8] = {'F', 'L', 'Y', 'X', 'E', 'X', 'P', '1'};
 constexpr uint32_t kVersion = 2;
 constexpr size_t kEdge = 64u << 10;
-// Serializes read/add/rename across engines and processes. The OS releases the lock on exit.
+// Serializes read/add/rename across engines and processes. The OS releases the lock on exit. It never waits: a lock
+// another engine holds (or one a suspended process or a stalled network share keeps) is contention, and the caller
+// keeps its counts for a later merge.
 class ProfileLock {
  public:
   explicit ProfileLock(std::filesystem::path path) {
@@ -35,7 +37,7 @@ class ProfileLock {
     handle_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     OVERLAPPED range{};
-    if (held() && !LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range)) {
+    if (held() && !LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range)) {
       CloseHandle(handle_);
       handle_ = INVALID_HANDLE_VALUE;
     }
@@ -43,7 +45,7 @@ class ProfileLock {
     fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd_ < 0) return;
     int rc;
-    do { rc = flock(fd_, LOCK_EX); } while (rc != 0 && errno == EINTR);
+    do { rc = flock(fd_, LOCK_EX | LOCK_NB); } while (rc != 0 && errno == EINTR);
     if (rc != 0) {
       ::close(fd_);
       fd_ = -1;

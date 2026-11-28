@@ -1,7 +1,21 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <thread>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -83,13 +97,46 @@ int main() {
       auto delta = written;
       return cuda::merge_expert_profile(file, print, &delta);
     };
+    // The file lock never waits: a writer that meets the other's lock keeps its counts and merges them later.
     bool other_ok = false;
     std::thread another([&] { other_ok = writer(); });
     const bool own_ok = writer();
     another.join();
-    test::check(own_ok && other_ok, "concurrent cache merge");
+    test::check(own_ok || other_ok, "concurrent cache merge: one writer at least");
+    for (bool ok : {own_ok, other_ok})
+      if (!ok) test::check(writer(), "a writer that met the lock merges on its retry");
     test::check(cuda::load_expert_profile(file, print, &layers) && layers[0].scores[0] == 36,
                 "overlapping writers preserve both increments");
+    {
+      // Another process holding the file's lock (suspended, or on a stalled share): the merge returns at once,
+      // without its counts in the file, and leaves them with the caller.
+      auto lock_path = file;
+      lock_path += ".lock";
+#ifdef _WIN32
+      HANDLE held = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      OVERLAPPED range{};
+      const bool locked = held != INVALID_HANDLE_VALUE && LockFileEx(held, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range);
+#else
+      const int held = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+      const bool locked = held >= 0 && flock(held, LOCK_EX) == 0;
+#endif
+      auto delta = written;
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool merged = cuda::merge_expert_profile(file, print, &delta);
+      const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      layers = empty();
+      test::check(locked && !merged && waited < 5 && delta[0].scores == written[0].scores &&
+                      cuda::load_expert_profile(file, print, &layers) && layers[0].scores[0] == 36,
+                  "a lock another process holds: no wait, the counts stay with the caller");
+#ifdef _WIN32
+      if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+#else
+      if (held >= 0) ::close(held);
+#endif
+      test::check(cuda::merge_expert_profile(file, print, &delta) && delta[0].scores[0] == 45,
+                  "the kept counts merge once the lock is free");
+    }
     std::string corrupt = bytes;
     corrupt[corrupt.size() - 10] ^= 1;
     test::check(refused(corrupt, print, empty()), "checksum rejects modified scores");

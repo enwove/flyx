@@ -76,7 +76,7 @@ private:
   bool record_decode(Histogram& h);
   void observe(bool between_requests = false);
   std::vector<ProfileLayer> profile_layers() const;
-  void save_profile();
+  void save_profile(std::vector<ProfileLayer> taken);
   void select_gather();
   enum class Placement { ColdPrompt, Load, BetweenRequests };
   void promote(Placement mode);

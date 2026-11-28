@@ -448,52 +448,60 @@ void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
 
 void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
   if (!scratch_) return;
-  std::unique_lock pages(pages_mu_);
-  std::lock_guard lock(mutex_);
   if (begin) {
+    std::unique_lock pages(pages_mu_);
+    std::lock_guard lock(mutex_);
     if (failed_) throw std::runtime_error("mapped expert placement failed");
     user_started_ = true;
     ++requests_;
     return;
   }
-  if (--requests_ || failed_) return;
-  const auto started = std::chrono::steady_clock::now();
-  try {
-    // A request can leave speculative work queued. Raw backend callers can also enqueue from another thread.
-    // Hold the submission lock through the fence, the exchanges, and publication of the resident mask.
-    if (sessions_ == 1 || !warm_start_) {
-      if (profile_.empty()) return;
-      // On a cache miss, also retain the base's frozen multi-session placement for this load.
-      // Other idle sessions can still have speculative work queued on their own streams.
-      if (sessions_ == 1) CK(cudaStreamSynchronize(stream));
-      else CK(cudaDeviceSynchronize());
-      bool changed = false;
-      for (auto& [_, h] : histograms_) {
-        const size_t n = h.decode.size();
-        CK(cudaMemcpy(h.decode.data(), h.device + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        changed |= record_decode(h);
+  // The counts this boundary takes for the profile file, merged once both locks are released: its I/O and another
+  // engine's lock on it must never hold up the sessions' submissions.
+  std::vector<ProfileLayer> taken;
+  {
+    std::unique_lock pages(pages_mu_);
+    std::lock_guard lock(mutex_);
+    if (--requests_ || failed_) return;
+    const auto started = std::chrono::steady_clock::now();
+    try {
+      // A request can leave speculative work queued. Raw backend callers can also enqueue from another thread.
+      // Hold the submission lock through the fence, the exchanges, and publication of the resident mask.
+      if (sessions_ == 1 || !warm_start_) {
+        if (profile_.empty()) return;
+        // On a cache miss, also retain the base's frozen multi-session placement for this load.
+        // Other idle sessions can still have speculative work queued on their own streams.
+        if (sessions_ == 1) CK(cudaStreamSynchronize(stream));
+        else CK(cudaDeviceSynchronize());
+        bool changed = false;
+        for (auto& [_, h] : histograms_) {
+          const size_t n = h.decode.size();
+          CK(cudaMemcpy(h.decode.data(), h.device + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+          changed |= record_decode(h);
+        }
+        if (changed) taken = profile_layers();
+        if (verbose_)
+          std::fprintf(stderr, "flyx-cuda: expert profile recording %.1f ms\n",
+                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+      } else {
+        CK(cudaDeviceSynchronize());
+        pending_ = false;
+        observe(true);
+        if (pending_) {
+          promote(Placement::BetweenRequests);
+          if (!profile_.empty()) taken = profile_layers();
+          if (verbose_)
+            std::fprintf(stderr, "flyx-cuda: between-request expert maintenance %.1f ms\n",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+        }
+        pending_ = false;
       }
-      if (changed) save_profile();
-      if (verbose_)
-        std::fprintf(stderr, "flyx-cuda: expert profile recording %.1f ms\n",
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
-      return;
+    } catch (...) {
+      failed_ = true;
+      throw;
     }
-    CK(cudaDeviceSynchronize());
-    pending_ = false;
-    observe(true);
-    if (pending_) {
-      promote(Placement::BetweenRequests);
-      save_profile();
-      if (verbose_)
-        std::fprintf(stderr, "flyx-cuda: between-request expert maintenance %.1f ms\n",
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
-    }
-    pending_ = false;
-  } catch (...) {
-    failed_ = true;
-    throw;
   }
+  if (!taken.empty()) save_profile(std::move(taken));
 }
 
 std::vector<ProfileLayer> ExpertAddressSpace::profile_layers() const {
@@ -502,14 +510,21 @@ std::vector<ProfileLayer> ExpertAddressSpace::profile_layers() const {
   return layers;
 }
 
-void ExpertAddressSpace::save_profile() {
-  if (profile_.empty()) return;
-  auto layers = profile_layers();
-  if (!merge_expert_profile(expert_profile_file(profile_, fingerprint_), fingerprint_, &layers)) return;
+// Merges the unsaved counts a request boundary took (profile_layers) into the profile file, then takes them off the
+// counts still unsaved: the file's totals plus what other boundaries recorded since are the lifetime counts.  On
+// contention or an I/O failure they stay unsaved for the next boundary.
+void ExpertAddressSpace::save_profile(std::vector<ProfileLayer> taken) {
+  auto totals = taken;
+  if (!merge_expert_profile(expert_profile_file(profile_, fingerprint_), fingerprint_, &totals)) return;
+  std::lock_guard lock(mutex_);
   size_t i = 0;
   for (auto& [_, h] : histograms_) {
-    h.heat = std::move(layers[i++].scores);
-    std::fill(h.unsaved.begin(), h.unsaved.end(), 0);
+    const auto& saved = taken[i].scores;
+    const auto& total = totals[i++].scores;
+    for (size_t e = 0; e < h.unsaved.size(); ++e) {
+      h.unsaved[e] -= std::min(h.unsaved[e], saved[e]);
+      h.heat[e] = add_routes(total[e], h.unsaved[e]);
+    }
   }
 }
 
