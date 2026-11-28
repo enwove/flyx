@@ -473,8 +473,8 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
 void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
 // Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
-// Whether gemm takes the exact float32 weights of a control projection (Lin::round) for these rows (linear_f32), which
-// read float32 rows: no producer writes bf16 rows for it.
+// Whether gemm takes the exact float32 weights of a control projection (Lin::round) for these rows (linear_f32,
+// linear_f32_pass), which read float32 rows: no producer writes bf16 rows for it.
 bool gemm_takes_f32(const Lin& W, int N, int rows, const Launch& L);
 // A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
@@ -548,6 +548,8 @@ struct RowNeeds {
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
   size_t moe_mmq_inputs = 0;  // largest staged input per prompt token among eligible expert projections
+  bool moe_mxfp4 = false;  // every sparse MoE's experts MXFP4 (gpt-oss): a pass's rows through the experts at once
+  bool moe_bf16 = false;   // MXFP4 experts with bf16 inputs (FLYX_ACT_BF16): the MoE stage holds their rows in bf16
   // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
   // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
   // (wide=auto)
@@ -2166,6 +2168,10 @@ struct BatchPass {
   bool cert = false;       // every sequence chooses with the certified head
 };
 void run_batch(const BatchPass& bp);
+// Whether run_batch computes a plan's target nodes: embeddings, gated delta nets, attention without gpt-oss's biases,
+// sinks or window, MLPs and the head (a sparse MoE, gpt-oss's attention: each sequence's round alone).  Checked before
+// anything of the batch is queued.
+bool batch_takes(const flyx_plan* p);
 
 // runtime/state.cpp
 RowNeeds row_needs(const flyx_bmodel* m);
