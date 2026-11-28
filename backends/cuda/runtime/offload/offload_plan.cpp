@@ -22,6 +22,8 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   OffloadPlan plan;
   plan.experts.resize(size_t(d.n_weights));
   std::vector<char> draft(size_t(d.n_blocks), 0);
+  // MoE blocks whose gate and up projections are stored apart: never offloaded (the expert planes stack gate|up).
+  std::vector<char> separate(size_t(d.n_blocks), 0);
   std::map<int, int> partner;
   auto link = [&](int a, int b) {
     auto [it, inserted] = partner.emplace(a, b);
@@ -43,6 +45,16 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     }
     if (b.kind != FLYX_BLOCK_MOE) continue;
     const auto& f = b.moe;
+    if (f.separate_gate_up) {
+      separate[size_t(i)] = 1;
+      for (int w : {f.gate, f.up, f.down}) {
+        if (plan.experts.at(size_t(w))) continue;
+        plan.experts[size_t(w)] = 1;
+        plan.resident_expert_bytes =
+            size_add(plan.resident_expert_bytes, expert_layout(weight(w), o.packed_blocks).bytes());
+      }
+      continue;
+    }
     if (f.hidden < 1 || f.inter < 1 || f.inter > INT_MAX / 2 || f.n_experts < 1 || f.n_experts > kMoeRouteMaxExperts ||
         f.top_k < 1 || f.top_k > std::min(f.n_experts, kMoeRouteMaxTopK))
       throw std::runtime_error("invalid MoE dimensions");
@@ -65,7 +77,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   std::set<int> seen;
   std::map<std::pair<int, int>, std::vector<const flyx_moe_block*>> groups;
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
     const auto& f = d.blocks[i].moe;
     if (f.gate_up != f.down && partner[f.gate_up] == f.down && partner[f.down] == f.gate_up &&
         seen.insert(f.gate_up).second && o.gpu_experts < f.n_experts)
@@ -92,7 +104,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     }
   }
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
     const auto& f = d.blocks[i].moe;
     if (plan.hot[f.gate_up] < f.n_experts) {
       if (o.expert_direct && expert_pages_supported())
@@ -146,7 +158,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     std::set<std::pair<int, int>> pairs;
     if (o.expert_adapt) plan.workspace_bytes = size_add(plan.workspace_bytes, vmm_granularity());
     for (int i = 0; i < d.n_blocks; ++i) {
-      if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+      if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
       const auto& f = d.blocks[i].moe;
       if (plan.hot[f.gate_up] < f.n_experts && pairs.emplace(f.gate_up, f.down).second) {
         const size_t n = f.n_experts;
@@ -158,7 +170,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   }
   std::set<int> placed, global_sizes;
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
     const auto& f = d.blocks[i].moe;
     if (plan.direct || !o.keep_expert_archive || !o.expert_adapt || !plan.hot[f.gate_up] ||
         plan.hot[f.gate_up] >= f.n_experts || f.gate_up == f.down || partner[f.gate_up] != f.down ||
