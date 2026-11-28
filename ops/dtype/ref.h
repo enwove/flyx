@@ -24,7 +24,7 @@ inline double bf16_to_double(uint16_t h) {
   return f;
 }
 
-// FP8 E4M3 (no infinities) and E2M1 (NVFP4 element) decoding.
+// FP8 E4M3 (no infinities) decoding.
 inline double e4m3_to_double(uint8_t b) {
   const int e = (b >> 3) & 0xF, m = b & 7;
   const double v = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1 + m / 8.0) * std::ldexp(1.0, e - 7);
@@ -77,6 +77,7 @@ inline void load_run(const flyx_tensor_view* t, size_t i, int n, double* out) {
   }
 }
 
+// E2M1 (NVFP4 element) decoding.
 inline double e2m1_to_double(uint8_t code) {
   static const double mag[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
   return (code & 8) ? -mag[code & 7] : mag[code & 7];
