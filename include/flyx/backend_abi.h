@@ -1082,6 +1082,9 @@ typedef struct {
    * Zero for both counts means that this backend/model cannot offload weights. */
   int32_t experts_per_layer, dense_layers;
   uint64_t offload_pinned_bytes, offload_pageable_bytes;
+  /* ABI 57: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
+   * split (CUDA without mapped expert pages); zero where every split gives the same tokens. */
+  int32_t cpu_experts;
 } flyx_load_estimate;
 
 /* Device memory as the backend sees it (0 = unknown, e.g. a CPU backend). */

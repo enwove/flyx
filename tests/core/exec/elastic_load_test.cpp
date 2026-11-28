@@ -43,6 +43,7 @@ bool g_non_vram_error = false;
 bool g_generic_rc_with_vram_text = false;
 int g_open_calls = 0;
 bool g_expert_caps = false, g_layer_caps = false;
+bool g_cpu_experts = false;  // a split of fewer than every expert takes the CPU's arithmetic (cpu_experts)
 uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
 int g_allocator_experts = -1;
@@ -111,8 +112,9 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     const int kept = requested ? int(requested - 1) : 8;
     out->experts_per_layer = g_expert_caps ? 8 : 0;
     out->dense_layers = g_layer_caps ? 8 : 0;
-    out->weights_bytes = g_target_bytes + uint64_t(kept) * (64ull << 20);
+    out->weights_bytes = g_target_bytes + draft_b + uint64_t(kept) * (64ull << 20);
     out->offload_pageable_bytes = uint64_t(8 - kept) * (64ull << 20);
+    out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
   }
   out->target_kv_bytes_per_position = g_kv_row_bytes;
   out->draft_weights_bytes = draft_b;
@@ -275,6 +277,7 @@ void reset_hooks() {
   g_generic_rc_with_vram_text = false;
   g_open_calls = 0;
   g_expert_caps = g_layer_caps = false;
+  g_cpu_experts = false;
   g_allocator_experts = -1;
   g_session_bytes = 0;
   g_target_options.clear();
@@ -415,6 +418,50 @@ int main(int argc, char** argv) {
     check(g_used_experts == 7 && g_open_calls == 2,
           allocator_refusal ? "an allocator refusal at seven experts retries at six" :
                               "after measuring a 48 MiB shortfall the retry releases one 64 MiB expert and retains six");
+  }
+
+  // Where a split leaves cold experts to the CPU's arithmetic (cpu_experts) the tokens depend on the split, so beside
+  // a named drafter the target keeps the split plain decoding fits.  Plain decoding keeps all eight experts here:
+  // the 300 MiB MTP drafter fits only with three, so its load fails and says why, where mapped experts (every split
+  // the same tokens) still give it their room; an explicit --gpu-experts chooses one split for both.  A 30 MiB
+  // drafter fits beside plain decoding's seven of eight and keeps them.
+  for (int scenario = 0; scenario < 4; ++scenario) {
+    reset_hooks();
+    g_expert_caps = true;
+    g_cpu_experts = scenario != 1;
+    g_total_vram = 12ull << 30;
+    const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    if (scenario == 3) g_mtp_bytes = 30ull << 20;
+    else g_allocator_experts = 3;  // the device refuses more beside the drafter
+    g_free_vram = g_target_bytes + (512ull << 20) + reserve + (scenario == 3 ? 7 * (64ull << 20) + (40ull << 20)
+                                                                            : 8 * (64ull << 20));
+    EngineOptions eo;
+    eo.prefill_chunk = 128;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 128;
+    eo.drafter = "mtp";
+    if (scenario == 2) eo.gpu_experts = 3;
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    if (scenario == 0)
+      check(!loaded && err.find("plain decoding's split") != std::string::npos &&
+                err.find("--gpu-experts") != std::string::npos,
+            "beside a named drafter, CPU experts keep plain decoding's split and the load says why: " + err);
+    else if (scenario == 1)
+      check(loaded && g_used_experts == 4 && std::string(e.drafter()) == "mtp",
+            "mapped experts give a named drafter room from the experts: " + err);
+    else if (scenario == 2)
+      check(loaded && g_used_experts == 4 && std::string(e.drafter()) == "mtp",
+            "an explicit --gpu-experts keeps a named drafter beside CPU experts: " + err);
+    else {
+      check(loaded && g_used_experts == 8 && std::string(e.drafter()) == "mtp",
+            "a drafter that fits beside plain decoding's split of seven keeps it: " + err);
+      eo.drafter = "none";
+      eo.speculative = false;
+      Engine plain;
+      check(plain.load(model, eo, &err) && g_used_experts == 8, "plain decoding fits the same seven experts: " + err);
+    }
   }
 
   // Exactly 32 decimal GB after the plain target. Adding any drafter crosses the old precision threshold.

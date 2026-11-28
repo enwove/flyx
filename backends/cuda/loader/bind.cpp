@@ -1874,6 +1874,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   out->draft_compact_savings = cur_draft_bytes > nvfp4_draft_bytes ? cur_draft_bytes - nvfp4_draft_bytes : 0;
   out->offload_pinned_bytes = offload.pinned_bytes;
   out->offload_pageable_bytes = offload.pageable_bytes;
+  out->cpu_experts = offload.cold.pairs != 0;  // ColdShape::include: a layer's cold experts on the CPU
   out->weights_bytes =
       size_add(size_add(target_bytes, vision_gpu_bytes),
                size_add(out->draft_weights_bytes, size_add(offload.resident_expert_bytes, offload.workspace_bytes)));

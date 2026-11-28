@@ -59,7 +59,7 @@ in every table and at every row count; a table (`bf16_draft`) and `cuda_bench tu
 unroll.  So the weights one launch takes each get the sums of a launch of their own (F: option fusion=0 runs them one
 by one), and no tuning run moves a canvas.
 
-Elastic load fixes target KV precision and the automatic Strata cutoff from the target-only budget before trying alternative drafter storage. Sliding-window DFlash2 context K/V is binary16 even for a single drafter layer beside an FP8 target. Rotary positions stay logical when storage wraps. A rewind or restore that needs an overwritten window triggers recomputation.
+Elastic load fixes target KV precision and the automatic Strata cutoff from the target-only budget before trying alternative drafter storage. Where a split of the experts leaves cold ones to the CPU, whose arithmetic is its own (`flyx_load_estimate::cpu_experts`), a drafter's load also keeps the expert split plain decoding fits from the target-only budget; a drafter the caller named that fits only beside fewer resident experts fails the load. Sliding-window DFlash2 context K/V is binary16 even for a single drafter layer beside an FP8 target. Rotary positions stay logical when storage wraps. A rewind or restore that needs an overwritten window triggers recomputation.
 
 ## Rules that keep the bits
 

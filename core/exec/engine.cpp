@@ -986,32 +986,69 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // Query the backend for physical sizes. A host-memory limit is checked after choosing the largest
   // feasible GPU partition, which also minimizes the amount we need to keep in RAM.
   plan::ResidencyFitter fitter;
+  // Where a split leaves cold experts to the CPU's own arithmetic (flyx_load_estimate::cpu_experts) the tokens depend
+  // on the split, so beside a neural drafter the target keeps the split plain decoding fits from its own weights
+  // (AGENTS.md rule 4, numerics.md), as it keeps plain decoding's K/V precision: the drafter fits beside it or goes
+  // down its own ladder, and a load that names it fails, as one that cannot keep a named drafter does.
+  std::optional<int> plain_experts;
+  bool kept_split_for_drafter = false;
   auto fit_weights = [&](const flyx_load_estimate& current, uint64_t free, uint64_t total, bool retry,
                          uint64_t shortfall) {
     auto host_room = [&] {
       const auto ram = os::system_memory();
       return plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
     };
+    auto reclaim = [&] {
+      ahead.stop();
+      file_.release_pages();
+    };
     const uint64_t room = free - std::min(free, device_reserve(total));
     using Caps = plan::ResidencyFitter::Caps;
     const Caps limits{fit_experts ? current.experts_per_layer : 0, fit_layers ? current.dense_layers : 0};
     const Caps before{resident_experts < 0 ? current.experts_per_layer : resident_experts,
                       resident_layers < 0 ? current.dense_layers : resident_layers};
-    auto probe = [&](Caps trial) -> std::optional<flyx_load_estimate> {
+    auto estimate_at = [&](const interfaces::Model& model, Caps trial, const flyx_load_estimate& from,
+                           uint64_t less) -> std::optional<flyx_load_estimate> {
       auto opts = make_open_options();
       if (trial[0] != before[0]) opts.gpu_experts_plus_one = flyx_encode_cap(trial[0]);
       if (trial[1] != before[1]) opts.gpu_layers_plus_one = flyx_encode_cap(trial[1]);
       flyx_load_estimate est{};
-      if (api_->estimate_load(&model_->desc(), &opts, free, total, &est) != 0 ||
-          est.weights_bytes >= current.weights_bytes || current.weights_bytes - est.weights_bytes < shortfall ||
+      if (api_->estimate_load(&model.desc(), &opts, free, total, &est) != 0 ||
+          est.weights_bytes >= from.weights_bytes || from.weights_bytes - est.weights_bytes < less ||
           est.min_runtime_bytes > room || est.weights_bytes > room - est.min_runtime_bytes)
         return std::nullopt;
       return est;
     };
-    auto cap = fitter.fit_weights(before, limits, retry && !shortfall, probe, host_room, [&] {
-      ahead.stop();
-      file_.release_pages();
-    });
+    const bool beside_drafter = fit_experts && model_->drafters() > 0;
+    if (beside_drafter && !plain_experts) {
+      // Plain decoding's fit: the same model and options without a drafter, from the same free memory.
+      plain_experts = before[0];
+      interfaces::ModelOptions base = mo;
+      base.drafter = "none";
+      base.speculative = false;
+      std::string why;
+      if (auto plain = interfaces::open_model(file_, base, &why)) {
+        const auto opts = make_open_options();
+        flyx_load_estimate whole{};
+        if (api_->estimate_load(&plain->desc(), &opts, free, total, &whole) == 0 &&
+            (whole.min_runtime_bytes > room || whole.weights_bytes > room - whole.min_runtime_bytes)) {
+          plan::ResidencyFitter target_only;
+          const auto cap = target_only.fit_weights(
+              before, limits, false, [&](Caps trial) { return estimate_at(*plain, trial, whole, 0); }, host_room,
+              reclaim);
+          if (cap) plain_experts = (*cap)[0];
+        }
+      }
+    }
+    auto probe = [&](Caps trial) -> std::optional<flyx_load_estimate> {
+      auto est = estimate_at(*model_, trial, current, shortfall);
+      if (est && beside_drafter && est->cpu_experts && trial[0] != *plain_experts) {
+        kept_split_for_drafter = true;
+        return std::nullopt;
+      }
+      return est;
+    };
+    auto cap = fitter.fit_weights(before, limits, retry && !shortfall, probe, host_room, reclaim);
     if (!cap) return false;
     if ((*cap)[0] != before[0]) {
       resident_experts = (*cap)[0];
@@ -1144,6 +1181,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       if (kept_for_drafter)
         *err += " Beside --drafter " + opt_.drafter + ", prefill passes stay " + std::to_string(prefill_chunk_) +
                 " rows: shorter ones could make its tokens differ from plain decoding's.";
+      if (kept_split_for_drafter && plain_experts)
+        *err += " Beside --drafter " + opt_.drafter + ", the target keeps plain decoding's split by the load's "
+                "estimate, " + std::to_string(*plain_experts) + " resident experts per layer: another would leave "
+                "other experts to the CPU, whose arithmetic makes the tokens depend on the split. --gpu-experts N "
+                "chooses one split for both.";
       return false;
     }
     log::warn("flyx: tight VRAM during load (%s); retrying with: %s", attempt_err.c_str(),
