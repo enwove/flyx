@@ -4,8 +4,8 @@
 // block whose experts (gate|up, or gate apart, and down) are MXFP4 8192 from 48 GB.  Experts in other formats
 // (Qwen3.8-Flash-Next's GGML experts; Inkling-2-Mini's; Qwen3.8-Flash-Coder's Q8_0), one MXFP4 weight of two, dense
 // models and blocks of other kinds whatever their fields read as an MoE block's keep the memory's rule; one MoE block
-// of MXFP4 experts among others is enough.  mxfp4_experts on the same descriptions.  Descriptions of blocks and
-// weights alone (no model file, no backend).
+// of MXFP4 experts among others is enough.  mxfp4_experts (the models the load's prefill warm-up runs for) on the same
+// descriptions.  Descriptions of blocks and weights alone (no model file, no backend).
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -130,7 +130,7 @@ int main() {
   for (const Case& c : cases) {
     const std::string n = c.name;
     check(flyx::mxfp4_experts(desc_of(*c.blocks)) == c.mxfp4,
-          n + (c.mxfp4 ? ": MXFP4 experts" : ": no MoE block of MXFP4 experts"));
+          n + (c.mxfp4 ? ": MXFP4 experts (the load's prefill warm-up)" : ": no MXFP4 experts (no prefill warm-up)"));
     const int roomy = c.mxfp4 ? 8192 : 4096;
     check(rows(96, *c.blocks) == roomy && rows(48, *c.blocks) == roomy,
           n + (c.mxfp4 ? ": 8192 rows from 48 GB" : ": 4096 rows from 48 GB too"));

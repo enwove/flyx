@@ -306,6 +306,8 @@ void apply_environment(EngineOptions* o) {
   else if (v == "on") o->load_reads = 1;
   else if (v == "auto") o->load_reads = 0;
   if (o->plan_calibration.empty()) o->plan_calibration = os::getenv_str(env::kPlanCalibration);
+  if (!o->warm_prefill_given)
+    if (const auto v = os::env_bool(env::kWarmPrefill)) o->warm_prefill = *v;
 }
 
 namespace {
@@ -5918,6 +5920,26 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 *keep_final < *room_cached ? "lowered" : "raised", gb(*keep_final).c_str());
   }
 
+  // Prefill passes past the rounds' rows (these prefilled the calibration prompt's 64), for a model of MXFP4 MoE experts
+  // where the device loads kernels on their first launch (a GPU), once the load has succeeded: 256 rows, then twice as
+  // many up to the longest pass, the expert pass kernels' tiles changing with the rows an expert gets (gpt-oss-20b on
+  // an RTX PRO 6000: 106.6 ms for its first pass of more than 384 rows, 32.5 ms once loaded).  Other models' kernels
+  // change with the rows too (the tuning tables' GEMM tiles past 128 rows; at 512 the GEMMs' of NVFP4 inputs and, over
+  // FP8 caches, the grouped flash kernel's), but their first prompt gains 0 to 3 ms for seconds of load (Qwen3.8-27B
+  // UD-IQ3_XXS: 3.6 s on an RTX PRO 6000, 12.3 s on an A100 80GB).
+  const double warm_t0 = os::now_ms();
+  if (device_.sm_major > 0 && opt_.warm_prefill && mxfp4_experts(model_->desc())) {
+    std::vector<int> lengths;
+    for (int n = 256; n < 2 * prefill_chunk_; n *= 2) {
+      const int len = std::min(n, prefill_chunk_) / prefill_align_ * prefill_align_;
+      if (len > 64 && (lengths.empty() || len > lengths.back())) lengths.push_back(len);
+    }
+    if (const std::string why = spec::warm_prefill(api_, bm_, plans_.prefill, lengths, calibration_prompt());
+        !why.empty() && opt_.verbose)
+      log::info("flyx: prefill warm-up stopped at %s", why.c_str());
+  }
+  const double warm_ms = os::now_ms() - warm_t0;
+
   // Record effective active drafter weight precision directly from the backend (ABI 48).
   if (drafter_ != "none" && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
@@ -6101,10 +6123,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   t[6] = os::now_ms();
   if (opt_.verbose)
     log::info("flyx: load %.2f s: file %.2f s (%s), tokenizer and chat template %.2f s, backend library "
-              "%.2f s, model %.2f s, backend open %.2f s, plans %.2f s, rounds timed %.2f s, memory %.2f s",
+              "%.2f s, model %.2f s, backend open %.2f s, plans %.2f s, rounds timed %.2f s, prefill warm-up %.2f s, "
+              "memory %.2f s",
               (t[6] - t[0]) / 1000, (t[1] - t[0]) / 1000, ahead.what().c_str(), (t[2] - t[1]) / 1000,
               (t[3] - t[2]) / 1000, (t[4] - t[3]) / 1000, (t[5] - t[4]) / 1000, lower_ms_ / 1000, timed_ms_ / 1000,
-              std::max(0.0, t[6] - t[5] - lower_ms_ - timed_ms_) / 1000);
+              warm_ms / 1000, std::max(0.0, t[6] - t[5] - lower_ms_ - timed_ms_ - warm_ms) / 1000);
   if (expert_fit) {
     // The mapped residency moves keep the open's arithmetic and may change the resident count.
     if (opened_expert_fit && resident_experts >= 0) opened_expert_fit->experts = resident_experts;

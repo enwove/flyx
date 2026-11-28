@@ -193,6 +193,11 @@ struct EngineOptions {
   // timings throughout.  FLYX_LEARN_COSTS=0 turns it off.  The output is the same either way.
   bool learn_costs = true;
   bool learn_costs_given = false;
+  // On a GPU, once the load of a model of MXFP4 MoE experts (mxfp4_experts: gpt-oss) succeeds: prefill passes of 256
+  // rows, then twice as many up to the longest, untimed, so a prompt's first pass of a length waits for no kernel's
+  // module.  FLYX_WARM_PREFILL=0 turns it off.  The output is the same either way.
+  bool warm_prefill = true;
+  bool warm_prefill_given = false;
   // Automatically step down VRAM-heavy optional features on tight GPUs (vision gpu->disk, draft_weights->nvfp4,
   // drop DFlash2 keeping MTP, drop drafters keeping prompt lookup). Never changes target output tokens.
   // Benchmarks set this to false so measurements never silently alter configuration.
@@ -238,7 +243,8 @@ bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, cons
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
 // Whether the model desc describes has a sparse MoE block whose experts (gate|up, or gate apart, and down) are MXFP4
-// weights (gpt-oss): its prefill passes of an automatic size (prefill_chunk_for) go by it.
+// weights (gpt-oss): its prefill passes of an automatic size (prefill_chunk_for) and the load's prefill warm-up
+// (EngineOptions::warm_prefill) go by it.
 bool mxfp4_experts(const flyx_model_desc& desc);
 // The upper bound on automatic and widened prefill passes of the model desc describes: kAutoMaxMxfp4PrefillRows where
 // it has MXFP4 experts, else kAutoMaxPrefillRows.
@@ -841,7 +847,8 @@ class Engine {
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
-  // The prompt the load's rounds are timed on (build_and_calibrate_plans), its last 64 tokens at most.
+  // The prompt the load's rounds are timed on (build_and_calibrate_plans) and its prefill warm-up runs on, its last 64
+  // tokens at most.
   std::vector<int32_t> calibration_prompt() const;
   // What the calibration's scratch sequence must leave the device (the memory plan's reserve), and what it lacked.
   uint64_t scratch_keep_ = 0, scratch_short_ = 0;
