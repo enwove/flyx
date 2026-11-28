@@ -2110,7 +2110,8 @@ void l2_warm(const L2Ranges& r, cudaStream_t st);
 // selection alone.
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
-               const float* logit_bias = nullptr);
+               const float* logit_bias = nullptr,
+               const float* expert_scale = nullptr);  // [E] (null: none): a routed weight times its expert's scale
 // A prefill pass's router W [n_experts, K] (exact weights: linear_f32_pass's) on rows x and moe_route after it, in one
 // launch but where logits says: the same experts and weights.  False (nothing launched) where moe_route_pass_takes
 // says no: not a pass (rows <= FLYX_MAX_ROWS or Launch::round_rows), no exact weights (W.f32 and W.b16 null), fewer
@@ -2124,8 +2125,8 @@ bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_expe
                     const float* bias, bool gating_sigmoid, bool norm_weights, float norm_eps, float route_scale,
                     int* idx_out, float* w_out, float* logits, const Launch& L, const float* logit_bias = nullptr);
 // The activation an expert's gate value g and up value u go through (kind a flyx_moe_act): SWIGLU silu(g) u; SITU
-// with a, b its betas; SWIGLU_OAI with a its alpha and b its limit.  bias (null: none): the experts' gate | up biases
-// [E, 2 I], gate's I then up's, added to g and u first.
+// with a, b its betas; SWIGLU_OAI with a its alpha and b its limit; GELU_TANH gelu_tanh(g) u.  bias (null: none):
+// the experts' gate | up biases [E, 2 I], gate's I then up's, added to g and u first.
 struct MoeAct {
   int kind = FLYX_MOE_SWIGLU;
   float a = 0.f, b = 0.f;

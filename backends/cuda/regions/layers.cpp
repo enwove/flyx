@@ -107,16 +107,18 @@ bool residual16_pass(const Pass& ps) {
 bool residual16(const Pass& ps) { return ps.s->m->opt.fusion && residual16_pass(ps); }
 
 void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
-              const Launch& L, bool fused, bool add16) {
+              const Launch& L, bool fused, bool add16, float* branch) {
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
   // Gemma's: down's output into h (H wide: free past the gate|up GEMM, which the generic path's h fed), normed and
-  // added to x (norm_add), then x times its scalar
+  // added to x (norm_add), then x times its scalar; or, beside its experts, normed into branch (x read alone)
   const bool post = f.post_norm.w != nullptr;
   if (add16 && post) throw std::logic_error("cuda: a bf16 residual's MLP with a norm after down");
+  if (branch && (!post || add16)) throw std::logic_error("cuda: an MLP beside experts without its norm after down");
   float* const down_y = post ? h : x;
   auto finish = [&] {
-    if (post) norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L.st);
+    if (branch) rmsnorm(h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, branch, H, R, H, L.st);
+    else if (post) norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L.st);
   };
   if (fused) {
     rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
@@ -1966,6 +1968,12 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     }
   }
 
+  // Gemma 4's MLP beside the experts, first: its normed output into post_raw (free: no ShortConv after these
+  // experts), its scratch (h, proj, act) theirs after it
+  float* const mlp_y = f.mlp >= 0 ? rv.b.post_raw : nullptr;
+  if (mlp_y)
+    mlp_body(const_cast<float*>(cur), block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act,
+             rv.ld_act, L, fused, false, mlp_y);
   if (f.body_only) {
     CK(cudaMemcpyAsync(rv.b.h, cur, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice, st));
   } else if (!norm_done) {
@@ -1974,18 +1982,23 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     else
       rmsnorm(cur, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
   }
+  const float* router_x = rv.b.h;
+  if (f.router_in) {  // the router's own input (act: free here)
+    rmsnorm(cur, H, f.router_in, 0.f, f.router_eps, rv.b.act, H, R, H, st);
+    router_x = rv.b.act;
+  }
   // A pass's router on exact weights where moe_route_pass takes it, its routing in the same launch but for 33 to 128
   // experts in a pass of up to 256 rows (fusion=0 always: linear_f32_pass's logits, then moe_route, the same experts
-  // and weights); else the router's GEMM, then moe_route
-  const bool route_pass = moe_route_pass_takes(rv.b.h, H, f.router.round, R, E, H, K, L);
+  // and weights); else, and for a block with expert scales (moe_route's alone), the router's GEMM, then moe_route
+  const bool route_pass = !f.expert_scale && moe_route_pass_takes(router_x, H, f.router.round, R, E, H, K, L);
   if (route_pass && fused) {
-    moe_route_pass(rv.b.h, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights, f.norm_eps,
+    moe_route_pass(router_x, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights, f.norm_eps,
                    f.route_scale, rv.b.moe_idx, rv.b.moe_w, rv.b.proj, L, f.router_logit_b);
   } else {
-    if (route_pass) linear_f32_pass(rv.b.h, H, f.router.round, E, H, rv.b.proj, E, R, false, st);
-    else gemm(rv.b.h, H, f.router, E, H, rv.b.proj, E, R, false, L);
+    if (route_pass) linear_f32_pass(router_x, H, f.router.round, E, H, rv.b.proj, E, R, false, st);
+    else gemm(router_x, H, f.router, E, H, rv.b.proj, E, R, false, L);
     moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
-              rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b);
+              rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b, f.expert_scale);
   }
 
   // The activations in bf16 straight into the down GEMM: an NVFP4 round's, or a pass's on MXFP4 bf16 experts (fused,
@@ -2033,6 +2046,13 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     float* x_cur = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
     shortconv_pass(rv.b.post_raw, H, f.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
                    rep_stride, kSlotCur, f.sconv_offset, sc.channels, H, f.conv, 0, s->P, R, x_cur, H, st, true);
+  } else if (mlp_y) {
+    // Gemma 4's: the experts' output into h (free past the gate|up GEMM), normed and added to the MLP's, the sum
+    // normed and added to x, x then times the layer's scalar
+    moe_down(rv.b.moe_act, I, f.down, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, rv.b.h, H, false, msc, L, act_bf16,
+             grouped, nullptr, act8);
+    norm_add(mlp_y, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, st);
+    norm_add(rv.b.x, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale, R, H, st);
   } else {
     float* x_cur = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
     // The next attention's norm of the rows the weighted sum leaves, in 8 bits as its producer writes them (in one
