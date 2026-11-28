@@ -24,6 +24,13 @@ inline double bf16_to_double(uint16_t h) {
   return f;
 }
 
+// FP8 E4M3 (no infinities) and E2M1 (NVFP4 element) decoding.
+inline double e4m3_to_double(uint8_t b) {
+  const int e = (b >> 3) & 0xF, m = b & 7;
+  const double v = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1 + m / 8.0) * std::ldexp(1.0, e - 7);
+  return (b & 0x80) ? -v : v;
+}
+
 // Element i of a stored tensor, as double (0 for types that are not numbers on their own).
 inline double load(const flyx_tensor_view* t, size_t i) {
   const auto* p = static_cast<const uint8_t*>(t->data);
@@ -48,6 +55,7 @@ inline double load(const flyx_tensor_view* t, size_t i) {
       std::memcpy(&d, p + 8 * i, 8);
       return d;
     }
+    case FLYX_DT_F8E4M3: return e4m3_to_double(p[i]);  // a GGUF's F8_E4M3 weights: their ".scale" applies on top
     default: return flyx_block_values(t->dtype) ? ggml::value(t->dtype, p, i) : 0.0;
   }
 }
@@ -69,12 +77,6 @@ inline void load_run(const flyx_tensor_view* t, size_t i, int n, double* out) {
   }
 }
 
-// FP8 E4M3 (no infinities) and E2M1 (NVFP4 element) decoding.
-inline double e4m3_to_double(uint8_t b) {
-  const int e = (b >> 3) & 0xF, m = b & 7;
-  const double v = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1 + m / 8.0) * std::ldexp(1.0, e - 7);
-  return (b & 0x80) ? -v : v;
-}
 inline double e2m1_to_double(uint8_t code) {
   static const double mag[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
   return (code & 8) ? -mag[code & 7] : mag[code & 7];

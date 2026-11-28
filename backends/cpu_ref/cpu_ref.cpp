@@ -1839,7 +1839,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // GGML's NVFP4 is a block type in the file and an NVFP4 weight in what it takes.
       const bool ggml_fp4 = dt == FLYX_DT_GGML_NVFP4;
       const bool blocks = flyx_block_values(dt) != 0 && !ggml_fp4, nvfp4 = dt == FLYX_DT_NVFP4 || ggml_fp4;
-      const bool floats = dt == FLYX_DT_BF16 || dt == FLYX_DT_F16 || dt == FLYX_DT_F32;
+      // F8_E4M3: a GGUF's FP8 matrices, their ".scale" (scale2) applied below
+      const bool floats = dt == FLYX_DT_BF16 || dt == FLYX_DT_F16 || dt == FLYX_DT_F32 || dt == FLYX_DT_F8E4M3;
       if (!blocks && !nvfp4 && !floats) {
         m->W.push_back(w.t);
         continue;
