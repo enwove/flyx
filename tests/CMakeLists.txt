@@ -243,7 +243,8 @@ set_tests_properties(make_qwen4exp PROPERTIES FIXTURES_SETUP qwen4exp_models LAB
 add_test(NAME qwen4exp_cpu_ref COMMAND qwen4exp_e2e_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS golden)
 flyx_add_unit_test(cold_dot_test backends/cuda/cold_dot_test.cpp)
-target_sources(cold_dot_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp)
+target_sources(cold_dot_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
 flyx_register_test(cold_expert_dot cold_dot_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
