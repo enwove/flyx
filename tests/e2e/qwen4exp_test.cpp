@@ -2732,6 +2732,156 @@ void test_qsa_host(const std::string& dir, bool fused) {
   check_stage(FLYX_KV_FP8, ",qsa_host_store=q4_0", "fp8+q4_0");
 }
 
+// Rounds of several sessions on a model whose gated delta nets gate their output by a sigmoid (Qwen4Exp's, a file's
+// default) and whose rounds of several sessions run together (qwen4_gdn: one residual stream, gated delta nets, no QSA,
+// routed experts or PLE): each session's ring entries those of its own rounds alone (AGENTS.md rule 4), greedy and
+// sampled, in batches of plain rounds (2 rows), of lookup rounds past FLYX_MAX_ROWS rows whose sessions each fit
+// gdn_round (3 x 8 rows) and of a 16-row lookup round beside a plain one (17 rows).  The batch's mixers take the
+// block's output gate (regions/batch.cpp), which a sequence's state dims do not hold: on the state's, the batch's
+// gates would be SiLU's.
+void test_batched_sigmoid_gdn(const std::string& dir, bool fused) {
+  const std::string stem = dir + "/qwen4_gdn";
+  const auto base_prompt =
+      nlohmann::json::parse(std::ifstream(stem + ".json")).at("prompt").get<std::vector<int32_t>>();
+  EngineOptions opt = base_opts("cuda", fused);
+  opt.backend_options += ",wide=1";
+  opt.max_ctx = 256;
+  const std::string tag = std::string("qwen4_gdn (cuda") + (fused ? "" : ", unfused") + ")";
+  Engine engine;
+  load_or_throw(engine, stem + ".gguf", opt, tag);
+  const auto* api = engine.api();
+  require(engine.batch_rows() == FLYX_MAX_WIDE_ROWS, tag + ": rounds of several sessions up to 64 rows");
+  const int vocab = engine.model().desc().vocab;
+  auto lookup = [&](int width) {
+    const auto& widths = engine.lookup_widths();
+    const auto it = std::find(widths.begin(), widths.end(), width);
+    require(it != widths.end(), tag + ": a lookup round of " + std::to_string(width) + " drafts");
+    return engine.lookup_plan(size_t(it - widths.begin()));
+  };
+  auto read = [&](Session& s) {
+    flyx_round_result r{};
+    require(api->read(s.seq(), &r) == 0, api->last_error());
+    return r;
+  };
+  // The batches below run their sessions' rounds together (run_batch, the batched GDN mixer), not one after the other
+  // (launch_serial_batch, whose rounds are each a session's own, so that its ring entries are those alone whatever the
+  // batched mixer does): a batch of more rows than the batch's rounds hold (five lookup rounds of 16 rows: 80, past
+  // 64), which a batch run one round after the other runs, is refused.
+  {
+    const size_t n = 5;
+    const int width = 15;
+    const std::vector<int32_t> drafts(size_t(width), 0);
+    std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<flyx_gen_params> gens(n);
+    std::vector<const flyx_gen_params*> gp;
+    std::vector<flyx_seq*> seqs;
+    std::vector<flyx_plan*> plans(n, lookup(width));
+    for (size_t i = 0; i < n; ++i) {
+      sessions.push_back(std::make_unique<Session>(&engine));
+      Session& s = *sessions.back();
+      std::string err;
+      require(s.init(&err), err);
+      flyx_gen_params& g = gens[i];
+      g.top_p = 1;
+      const int at = int(base_prompt.size());
+      require(api->prefill(engine.prefill_plan(), s.seq(), base_prompt.data(), at, &g) == 0, api->last_error());
+      g.drafts = drafts.data();
+      g.n_drafts = width;
+      g.drafts_at = read(s).position + 1;
+      gp.push_back(&g);
+      seqs.push_back(s.seq());
+    }
+    const int rc = api->launch_batch(plans.data(), seqs.data(), gp.data(), int32_t(n));
+    const std::string why = rc ? api->last_error() : "run, a session's round after another's";
+    if (rc == 0)
+      for (auto& s : sessions) read(*s);
+    check(rc != 0 && why.find("more rows than a round holds") != std::string::npos,
+          tag + ": a batch of " + std::to_string(n * size_t(width + 1)) + " rows refused, more than the " +
+              std::to_string(engine.batch_rows()) + " its rounds hold (" + why + ")");
+  }
+  struct Batch {
+    const char* what;
+    std::vector<int> widths;  // each session's drafts a round (0: plain decoding)
+  };
+  const Batch batches[] = {{"plain rounds of two sessions", {0, 0}},
+                           {"lookup rounds of 3 x 8 rows", {7, 7, 7}},
+                           {"a 16-row lookup round beside a plain one", {15, 0}}};
+  for (const Batch& b : batches)
+    for (bool sampled : {false, true}) {
+      const size_t n = b.widths.size();
+      std::vector<flyx_gen_params> gens(n);
+      std::vector<std::vector<int32_t>> prompts(n), want(n);
+      std::vector<std::unique_ptr<Session>> alone, together;
+      std::vector<flyx_plan*> plans;
+      std::vector<flyx_seq*> seqs;
+      std::vector<flyx_round_result> last(n);
+      for (size_t i = 0; i < n; ++i) {
+        flyx_gen_params& g = gens[i];
+        g.temperature = sampled ? .8f : 0.f;
+        g.top_p = 1;
+        g.seed = 1123 + i;
+        prompts[i] = base_prompt;
+        std::rotate(prompts[i].begin(), prompts[i].begin() + 5 * i, prompts[i].end());
+        // The session's own continuation, plain decoding's: the drafts its lookup rounds are given.
+        Session plain(&engine);
+        std::string err;
+        require(plain.init(&err), err);
+        const int at = int(prompts[i].size());
+        require(api->prefill(engine.prefill_plan(), plain.seq(), prompts[i].data(), at, &g) == 0, api->last_error());
+        want[i].push_back(read(plain).tokens[0]);
+        for (int j = 0; j < 100; ++j) {
+          require(api->launch(engine.round_plan(0), plain.seq(), &g) == 0, api->last_error());
+          want[i].push_back(read(plain).tokens[0]);
+        }
+        for (auto* v : {&alone, &together}) {
+          v->push_back(std::make_unique<Session>(&engine));
+          require(v->back()->init(&err), err);
+          require(api->prefill(engine.prefill_plan(), v->back()->seq(), prompts[i].data(), at, &g) == 0,
+                  api->last_error());
+          last[i] = read(*v->back());
+        }
+        plans.push_back(b.widths[i] ? lookup(b.widths[i]) : engine.round_plan(0));
+        seqs.push_back(together.back()->seq());
+      }
+      int same = 0, total = 0;
+      for (int r = 0; r < 6; ++r) {
+        // Each lookup round's drafts the plain continuation from the round's anchor on, its fifth draft another token
+        // in every other round (a draft rejected there).
+        std::vector<std::vector<int32_t>> drafts(n);
+        std::vector<const flyx_gen_params*> gp(n);
+        for (size_t i = 0; i < n; ++i) {
+          const int at = int(prompts[i].size()), from = last[i].position + 1;
+          for (int j = 0; j < b.widths[i]; ++j) {
+            const size_t k = size_t(from + j - at);
+            drafts[i].push_back(k < want[i].size() ? want[i][k] : 0);
+            if (j == 4 && r % 2) drafts[i].back() = (drafts[i].back() + 1) % vocab;
+          }
+          gens[i].drafts = b.widths[i] ? drafts[i].data() : nullptr;
+          gens[i].n_drafts = b.widths[i];
+          gens[i].drafts_at = from;
+          gp[i] = &gens[i];
+        }
+        std::vector<flyx_round_result> a(n), t(n);
+        for (size_t i = 0; i < n; ++i) {
+          require(api->launch(plans[i], alone[i]->seq(), gp[i]) == 0, api->last_error());
+          a[i] = read(*alone[i]);
+        }
+        require(api->launch_batch(plans.data(), seqs.data(), gp.data(), int32_t(n)) == 0, api->last_error());
+        for (size_t i = 0; i < n; ++i) {
+          t[i] = read(*together[i]);
+          ++total;
+          same += a[i].n_tokens == t[i].n_tokens && a[i].n_accepted == t[i].n_accepted &&
+                  a[i].position == t[i].position && a[i].stopped == t[i].stopped &&
+                  std::equal(a[i].tokens, a[i].tokens + a[i].n_tokens, t[i].tokens);
+          last[i] = a[i];
+        }
+      }
+      check(same == total, tag + ", " + b.what + (sampled ? ", sampled" : ", greedy") +
+                               ": each session's rounds together those it runs alone (" + std::to_string(same) +
+                               " of " + std::to_string(total) + " ring entries)");
+    }
+}
+
 // A conversation of one user message.
 std::vector<ChatMessage> user_says(const std::string& text) {
   ChatMessage m;
@@ -3505,6 +3655,7 @@ int main(int argc, char** argv) {
     test_qwen4_family(dir, backend, fused);
     test_qwen4_batch(dir, backend, fused);
     test_official_moe(dir, backend, fused);
+    if (backend == "cuda") test_batched_sigmoid_gdn(dir, fused);
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);

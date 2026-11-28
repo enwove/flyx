@@ -1091,10 +1091,11 @@ def write_qwen4_family(out):
     gated delta nets and PLE), Qwen4-27B's (a dense FFN, its own output.weight, an MTP layer of a dense FFN), and
     Qwen4-35B-A3B's (256 routed experts, top 8, and a shared one, PLE, an MTP layer of the same experts), each under a
     name llama.cpp or another converter may give it; and a dense model without hyper-connections, with QSA and gated
-    delta nets and an MTP layer (tied), and with attention alone (untied).  Routed experts whose kept weights are
-    not normalized (norm_topk_prob false: expert_weights_norm), llama.cpp's routing keys at their Qwen values beside it.
-    And files a load refuses: PLE without hyper-connections, a plain layer with both FFN norm names, routed experts in
-    a file without expert_count."""
+    delta nets and an MTP layer (tied), with gated delta nets and no QSA (untied; qwen4_gdn: rounds of several sessions
+    run together on it, through gated delta nets of the sigmoid output gate), and with attention alone (untied).
+    Routed experts whose kept weights are not normalized (norm_topk_prob false: expert_weights_norm), llama.cpp's
+    routing keys at their Qwen values beside it.  And files a load refuses: PLE without hyper-connections, a plain
+    layer with both FFN norm names, routed experts in a file without expert_count."""
     keys, merged, tok = write_qwen4_size(out, "qwen4_4b", "qwen4", dense=128, tied=True, ple=True)
     _write_gguf(out / "qwen4_bad_ple.gguf", "qwen4", [k for k in keys if not k[1].startswith("hyper_connection.")],
                 merged, tok)
@@ -1127,6 +1128,7 @@ def write_qwen4_family(out):
     table = next(x for x in merged if x[0] == "token_embd.weight")
     _write_gguf(out / "mtp-qwen4_plain-own-head.gguf", "qwen4_dense", keys,
                 [x for x in merged if x[0].startswith("blk.4.")] + [table, ("output.weight",) + tuple(table[1:])])
+    write_qwen4_size(out, "qwen4_gdn", "qwen4", dense=128, hc=False, qsa=False)
     write_qwen4_size(out, "qwen4_attn", "qwen4", dense=128, hc=False, qsa=False, gdn=False)
     write_qwen4_size(out, "qwen4_qsa_snapshot", "qwen4_dense", dense=128, tied=True, hc=False, gdn_dim=128)
     write_qwen4_size(out, "qwen4_plain_moe", "qwen4moe", experts=16, hc=False, qsa=False, gdn=False)
