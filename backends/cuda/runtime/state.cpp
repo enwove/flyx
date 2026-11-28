@@ -18,6 +18,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   int pass0_pushes = 0;
   bool has_rel_attn = false;
   bool mxfp4_moe = false, other_moe = false;  // sparse MoEs with MXFP4 experts, and with others
+  bool nvfp4_moe = false;                     // ... with NVFP4 experts (not GGML blocks)
   auto ks = [&](std::initializer_list<int> l) { k = std::max(k, std::max(l)); };
   // lora_down_rows' slice sums a row: the stacked a's (`linears` of them on the block's input, K `in`), the last's (K
   // `last_in`)
@@ -110,6 +111,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.moe_topk = std::max(n.moe_topk, e->top_k);
       n.moe_inter = std::max(n.moe_inter, e->inter);
       (e->down.packed() && e->down.blk.dtype == FLYX_DT_GGML_MXFP4 ? mxfp4_moe : other_moe) = true;
+      if (!e->down.packed() && e->down.q) nvfp4_moe = true;
       if (e->router_in) n.act = std::max(n.act, e->hidden);  // the router's own input rows (moe_layer)
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
       ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank});
@@ -168,6 +170,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   if (has_rel_attn) n.max_bank = std::max(pass0_pushes + 2, 4);
   n.k_max = (k + 63) / 64 * 64;
   n.moe_mxfp4 = mxfp4_moe && !other_moe;
+  n.moe_pass = (mxfp4_moe || other_moe) && !nvfp4_moe;
   std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks
   for (const Block& b : m->blocks)
     if (const auto* t = std::get_if<MtpBlock>(&b)) {
@@ -300,7 +303,10 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     // expert is MXFP4 (gpt-oss), whose kernels give a row the same bits at any rows an expert gets
     // (moe_mxfp4_mxfp8_pass, moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass): each expert's weights read once a pass, not
     // once every 256 rows.
-    const int chunk = n.moe_mxfp4 ? R : std::min(R, 256);
+    // The same for GGML blocks of other types (moe_blocks_q8_wide) and bf16 experts (gemm_tc_experts): 26B-A4B's
+    // 200K-token prompt on an RTX PRO 6000, its experts 30 -> 21 s; the staged rows grow with the chunk (passes of
+    // 4096 rows: 46 MB, from 3).  NVFP4 experts keep chunks of 256.
+    const int chunk = n.moe_mxfp4 || n.moe_pass ? R : std::min(R, 256);
     b->moe_sc.pairs = static_cast<int*>(alloc(size_t(chunk) * size_t(n.moe_topk) * sizeof(int)));
     b->moe_sc.tasks = static_cast<MoeTask*>(
         alloc(size_t(moe_task_room(chunk * n.moe_topk, n.moe_experts, chunk)) * sizeof(MoeTask)));
