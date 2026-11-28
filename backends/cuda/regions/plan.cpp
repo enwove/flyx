@@ -24,6 +24,7 @@ std::string node_name(const flyx_node& n, const Block* b) {
       if (std::holds_alternative<VitMlpBlock>(*b)) return "vit mlp";
       if (std::holds_alternative<VisionMergeBlock>(*b)) return "vision merge";
       if (std::holds_alternative<MoeBlock>(*b)) return "moe";
+      if (std::holds_alternative<PerLayerInputBlock>(*b)) return "per-layer inputs";
       return "head + choose";
     case FLYX_NODE_TAP: return "tap";
     case FLYX_NODE_DRAFT:
@@ -244,7 +245,8 @@ const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err
              std::holds_alternative<HeadBlock>(*b) || std::holds_alternative<VisionStemBlock>(*b) ||
              std::holds_alternative<VitAttnBlock>(*b) || std::holds_alternative<VitMlpBlock>(*b) ||
              std::holds_alternative<VisionMergeBlock>(*b) || std::holds_alternative<RelAttnBlock>(*b) ||
-             std::holds_alternative<MoeBlock>(*b) || std::holds_alternative<HcBlock>(*b) || std::holds_alternative<PleBlock>(*b);
+             std::holds_alternative<MoeBlock>(*b) || std::holds_alternative<HcBlock>(*b) ||
+             std::holds_alternative<PleBlock>(*b) || std::holds_alternative<PerLayerInputBlock>(*b);
       break;
     case FLYX_NODE_TAP: {
       const bool ok_flag = n.arg1 == 0 || n.arg1 == FLYX_TAP_NORMED ||
@@ -531,6 +533,8 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         hc_layer(ps, *hc);
       } else if (const auto* p = std::get_if<PleBlock>(b)) {
         ple_layer(ps, *p);
+      } else if (const auto* q = std::get_if<PerLayerInputBlock>(b)) {
+        per_layer_input_layer(ps, *q);
       } else if (const auto* g = std::get_if<GdnBlock>(b)) {
         gdn_layer(ps, *g);
       } else if (const auto* a = std::get_if<AttnBlock>(b)) {
