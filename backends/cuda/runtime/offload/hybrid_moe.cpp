@@ -8,7 +8,9 @@ namespace {
 void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, const MoeScratch& scratch, float* out,
                       bool accumulate, bool fused) {
   const auto& b = ps.v.b;
-  const auto& L = ps.v.L;
+  // The calls below split the pass; its kernels follow the whole pass (Launch::pass_rows, numerics class K).
+  Launch L = ps.v.L;
+  L.pass_rows = ps.rows;
   const int H = f.hidden, K = f.top_k, I = f.inter;
   // Produce all gate/up rows before touching down_buf. Generic gate/up and down_buf share the same allocation.
   for (bool down : {false, true}) {

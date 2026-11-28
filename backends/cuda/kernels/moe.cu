@@ -1097,15 +1097,16 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
   }
 }
 
-// The rows of a tensor-core task for a pass of rc rows and M pairs.  Every pass of more than FLYX_MAX_ROWS rows on a
-// block type the prompt kernel is compiled for (mmq: moe_mmq_type) takes its 64-row tasks whatever its density, so a
-// row's sums do not depend on the pass (numerics class K);
-// with option moe_mmq=0 a dense one (2 or more rows an expert on average) takes the 16-row kernel with the rounds'
-// bits, as before.  Rounds and the passes of 16 rows or fewer stay on the low-register dp4a kernels (4-row tasks).
-int moe_mma_rows(const KernelOptions& o, int rc, int M, int n_experts, bool mmq) {
-  if (rc <= FLYX_MAX_ROWS) return 0;
-  if (o.moe_mmq && mmq) return kMoeMmqRows;
-  return M >= 2 * n_experts ? 16 : 0;
+// The rows of a tensor-core task for a chunk of rc rows and M pairs of a pass of `pass` rows.  The prompt kernel follows
+// the pass, never the chunks the scratch splits it into: every prompt pass of more than FLYX_MAX_ROWS rows on a block
+// type the prompt kernel is compiled for (mmq: moe_mmq_type) takes its 64-row tasks in every chunk, its last one of
+// 16 rows or fewer too, whatever their density, so a row's sums depend neither on the pass nor on where the chunks
+// fall (numerics class K).  Everything else keeps the rounds' bits: a dense chunk of more than FLYX_MAX_ROWS rows (2 or
+// more rows an expert on average) the 16-row kernel, the rest the low-register dp4a kernels (4-row tasks); so do
+// rounds, the passes of 16 rows or fewer, and every pass with option moe_mmq=0.
+int moe_mma_rows(const Launch& L, int pass, int rc, int M, int n_experts, bool mmq) {
+  if (pass > FLYX_MAX_ROWS && opts(L).moe_mmq && mmq) return kMoeMmqRows;
+  return rc > FLYX_MAX_ROWS && M >= 2 * n_experts ? 16 : 0;
 }
 
 bool moe_round_scratch(const ExpertMat& W, int rows, int top_k, const MoeScratch* sc) {
@@ -1590,6 +1591,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     if (!ops) throw std::runtime_error("moe_gate_up: unsupported GGML block dtype " + std::to_string(W.blk.dtype));
     const bool has_sc = sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
     const int chunk = has_sc ? std::max(1, sc->chunk_rows) : rows;
+    const int pass = std::max(rows, L.pass_rows);
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0);
@@ -1599,9 +1601,9 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->stage_elems >= size_t(rc) * size_t(K);
       if (can_q8 && !q8_ready) moe_stage_q8(xc, ldx, K, rc, *sc, ops->mins, st);
       const int M = rc * top_k;
-      const int mma = can_q8 && has_sc ? moe_mma_rows(opts(L), rc, M, W.n_experts, ops->mmq) : 0;
+      const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
       int mt = 0;
-      if (rc > 1 && has_sc) {
+      if ((rc > 1 || mma) && has_sc) {
         const int bm = mma ? mma : 4;
         mt = max_work_tiles(M, W.n_experts, bm);
         group_tasks(ec, M, W.n_experts, bm, sc, st, first);
@@ -1671,6 +1673,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
     const bool has_sc =
         sc && sc->tasks && sc->pairs && sc->down_buf && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
     const int chunk = has_sc ? std::max(1, sc->chunk_rows) : rows;
+    const int pass = std::max(rows, L.pass_rows);
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0);
       const float* ac = act + size_t(r0) * top_k * ld_act;
@@ -1680,9 +1683,9 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       const int M = rc * top_k;
       const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->stage_elems >= size_t(M) * size_t(K);
       if (can_q8) moe_stage_q8(ac, ld_act, K, M, *sc, ops->mins, st);
-      const int mma = can_q8 && has_sc ? moe_mma_rows(opts(L), rc, M, W.n_experts, ops->mmq) : 0;
+      const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
       int mt = 0;
-      if (rc > 1 && has_sc) {
+      if ((rc > 1 || mma) && has_sc) {
         const int bm = mma ? mma : 4;
         mt = max_work_tiles(M, W.n_experts, bm);
         if (rc != rows || !tiles_serve(grouped, bm, rc)) group_tasks(ec, M, W.n_experts, bm, sc, st, first);

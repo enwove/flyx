@@ -1185,7 +1185,7 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
   if (act_bf16 && !(fuse_act && has_q8 && !mma && (rows == 1 || (sc->tasks && max_tiles > 0))))
     throw std::runtime_error("moe_gate_up: bf16 activations asked of a kernel that writes float32");
   if (has_q8 && (rows == 1 || (sc->tasks && max_tiles > 0))) {
-    if (rows > 1 && mma == kMmqRows) {
+    if (mma == kMmqRows) {  // a prompt pass's chunk, one of a single row too (moe_mma_rows)
       if constexpr (moe_mmq_type(F::kDtype))
         launch_mmq_q8<F, false>(W, I, K, top_k, situ_beta, situ_linear_beta, out, ld_out, sc, max_tiles, fuse_act, st);
       else
@@ -1242,7 +1242,7 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
   const bool has_q8 =
       W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->stage_elems >= size_t(rows) * size_t(top_k) * size_t(K);
   if (has_q8 && (rows == 1 || (sc->tasks && max_tiles > 0))) {
-    if (rows > 1 && mma == kMmqRows) {
+    if (mma == kMmqRows) {  // a prompt pass's chunk, one of a single row too (moe_mma_rows)
       if constexpr (moe_mmq_type(F::kDtype))
         launch_mmq_q8<F, true>(W, H, K, top_k, 0.f, 0.f, sc->down_buf, H, sc, max_tiles, false, st);
       else

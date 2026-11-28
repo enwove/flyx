@@ -288,6 +288,9 @@ struct Launch {
   // A round's rows (a sequence's own buffers): every row the bits of the 1..16-row kernels however many rows there
   // are (a wide lookup round's up to FLYX_MAX_WIDE_ROWS), never the prefill kernels'.
   bool round_rows = false;
+  // A prompt pass's rows where its caller splits them into several calls (0: the call's): a GGML block expert GEMM
+  // picks its kernel by the pass, so a split changes no row's bits (moe.cu's moe_mma_rows, numerics class K).
+  int pass_rows = 0;
   // A pass only drafting reads (DV's canvas): a bf16 GEMM of 17..64 rows takes bf16 inputs on k_gemm_skinny_mt,
   // deterministic, not a row's bits alone.
   bool draft = false;

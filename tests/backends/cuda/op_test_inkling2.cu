@@ -2178,10 +2178,27 @@ void test_inkling2_moe() {
       expect_bits("moe_mmq down 17 + 20 rows == 37 " + label, down(y_split, size_t(R) * H), down(y_full, size_t(R) * H));
       moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, act_split, I, &msc, TL);
       expect_bits("moe_mmq gate|up again " + label, down(act_split, size_t(R) * top_k * I), got_act_f);
-      // The 37 rows over and over in one pass of 300 (some 75 rows an expert: several 16-row slices and tasks): each
-      // row has its bits of the 37-row pass.
+      // A caller's split of the pass into calls of 33 and 4 rows (the CPU path's staged prompt pass): the calls name
+      // the pass (Launch::pass_rows), so the call of 4 rows takes the prompt kernel too and keeps the pass's bits.
       {
-        constexpr int RR = 300;
+        Launch split = TL;
+        split.pass_rows = R;
+        for (const auto& [r0, n] : {std::pair{0, R - 4}, std::pair{R - 4, 4}}) {
+          const size_t pair = size_t(r0) * top_k;
+          moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair, n, top_k, I, H, beta, lb, true,
+                      act_split + pair * I, I, &msc, split);
+          moe_down(d_act_fused + pair * I, I, w_dn, d_eidx + pair, d_ew + pair, n, top_k, H, I,
+                   y_split + size_t(r0) * H, H, false, &msc, split);
+        }
+        expect_bits("moe_mmq gate|up 33 + 4 rows of a 37-row pass == 37 " + label,
+                    down(act_split, size_t(R) * top_k * I), got_act_f);
+        expect_bits("moe_mmq down 33 + 4 rows of a 37-row pass == 37 " + label, down(y_split, size_t(R) * H),
+                    down(y_full, size_t(R) * H));
+      }
+      // The 37 rows over and over in one pass of 300 (some 75 rows an expert: several 16-row slices and tasks), and
+      // in passes of 260 and 257 rows the scratch splits as a sequence's does (MoeScratch::chunk_rows: min(R, 256),
+      // state.cpp), into 256 rows and a last chunk of 4 or 1: each row has its bits of the 37-row pass.
+      for (const auto& [RR, chunk] : {std::pair{300, 300}, std::pair{260, 256}, std::pair{257, 256}}) {
         Vec xs(size_t(RR) * H), ws(size_t(RR) * top_k);
         std::vector<int> ids(size_t(RR) * top_k);
         for (int r = 0; r < RR; ++r) {
@@ -2206,7 +2223,7 @@ void test_inkling2_moe() {
         big.q8_d = reinterpret_cast<float*>(stage + a_b);
         big.q8_s = reinterpret_cast<float*>(stage + a_b + d_b);
         big.bf16_a = nullptr;
-        big.chunk_rows = RR;
+        big.chunk_rows = chunk;
         float* acts = dev<float>(size_t(RR) * top_k * I);
         float* ys = dev<float>(size_t(RR) * H);
         moe_gate_up(d_xs, H, w_gu, d_ids, RR, top_k, I, H, beta, lb, true, acts, I, &big, TL);
@@ -2220,7 +2237,8 @@ void test_inkling2_moe() {
                              size_t(top_k) * I * sizeof(double)) == 0 &&
                  std::memcmp(got_ys.data() + size_t(r) * H, y37.data() + size_t(s) * H, size_t(H) * sizeof(double)) == 0;
         }
-        std::printf("  %-4s moe_mmq 300 rows of the 37 == their 37-row pass %s\n", same ? "ok" : "FAIL", label.c_str());
+        std::printf("  %-4s moe_mmq %d rows of the 37 in chunks of %d == their 37-row pass %s\n", same ? "ok" : "FAIL",
+                    RR, chunk, label.c_str());
         if (!same) ++g_fail;
         for (void* q : {(void*)d_xs, (void*)d_ws, (void*)d_ids, (void*)big.pairs, (void*)big.tasks,
                         (void*)big.down_buf, (void*)stage, (void*)acts, (void*)ys})
