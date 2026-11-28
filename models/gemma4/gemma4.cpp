@@ -283,12 +283,13 @@ class Gemma4 final : public Model {
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
 
  private:
-  void add_layers(std::vector<flyx_node>* p) const;
+  void add_layers(std::vector<flyx_node>* p, bool prefill) const;
   int moe_block(const std::string& p, const Config& c, int mlp, const Tables::NameFn& n);
 
   int embed_ = -1, head_ = -1;
   int per_layer_ = -1;       // every layer's input of its own (E2B, E4B)
   std::vector<int> layers_;  // per layer: attention block, MLP block
+  std::vector<char> shared_;  // per block of layers_: its layer reads another's K/V
   drafters::DrafterRegistry drafters_reg_;
 };
 
@@ -384,6 +385,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
       f.post_norm = T.norm(n(p + "mlp.post_norm_1"), H, 0.0, c.eps);
       layers_.push_back(moe_block(p, c, mlp, n));
     }
+    shared_.resize(layers_.size(), l.kv_source >= 0);
     const flyx_attn_block& ab = T.blocks[size_t(layers_[layers_.size() - 2])].attn;
     (l.sliding ? at.kv_sliding : at.kv_full) = ab.kv;  // its last layer of each kind's, by the end
     (l.sliding ? at.n_kv_sliding : at.n_kv_full) = l.n_kv;
@@ -462,15 +464,18 @@ int Gemma4::moe_block(const std::string& p, const Config& c, int mlp, const Tabl
   return T.block(mb);
 }
 
-void Gemma4::add_layers(std::vector<flyx_node>* p) const {
-  for (int b : layers_) p->push_back({FLYX_NODE_RUN, b, 0, 0});
+// A prefill pass's layers on another's K/V (E2B, E4B: transformers' kv_shared_layers, the cross decoder of YOCO) only
+// where the pass samples: nothing but the head reads their rows, as no cache holds them.
+void Gemma4::add_layers(std::vector<flyx_node>* p, bool prefill) const {
+  for (size_t i = 0; i < layers_.size(); ++i)
+    p->push_back({FLYX_NODE_RUN, layers_[i], 0, prefill && shared_[i] ? FLYX_RUN_SAMPLED : 0});
 }
 
 std::vector<flyx_node> Gemma4::prefill_program() const {
   std::vector<flyx_node> p;
   p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
   if (per_layer_ >= 0) p.push_back({FLYX_NODE_RUN, per_layer_, 0, 0});
-  add_layers(&p);
+  add_layers(&p, true);
   drafters_reg_.emit_contexts(&p);
   p.push_back({FLYX_NODE_RUN, head_, 1, 0});
   return p;
@@ -484,7 +489,7 @@ std::vector<flyx_node> Gemma4::round_program(int width, int d, bool given) const
                       : flyx_node{FLYX_NODE_DRAFT, drafters_.at(size_t(d)).block, width, 0});
   p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
   if (per_layer_ >= 0) p.push_back({FLYX_NODE_RUN, per_layer_, 0, 0});
-  add_layers(&p);
+  add_layers(&p, false);
   p.push_back({FLYX_NODE_RUN, head_, 0, 0});
   p.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
   p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});

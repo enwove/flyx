@@ -978,7 +978,8 @@ typedef struct {
 /* ---- Program nodes ---------------------------------------------------------- */
 
 typedef enum {
-  FLYX_NODE_RUN = 1,     /* run `block` on the pass's rows: embedding, mixer, MLP; head (arg0 = 1: last row only) */
+  FLYX_NODE_RUN = 1,     /* run `block` on the pass's rows: embedding, mixer, MLP; head (arg0 = 1: last row only);
+                             * arg1 = FLYX_RUN_SAMPLED: only in a prefill pass that samples (ABI 63) */
   FLYX_NODE_TAP,         /* residual rows -> feature slot arg0 of drafter `block`; arg1 = FLYX_TAP_NORMED: through
                              * the norm of the drafter's head block first (DSpark: ABI 45, DFlash2: ABI 46) */
   FLYX_NODE_DRAFT,       /* drafter `block` proposes arg0 tokens after the anchor; arg1 = FLYX_DRAFT_TREE: a
@@ -1001,6 +1002,12 @@ typedef enum {
   FLYX_NODE_RES_MIX = 11
 } flyx_node_kind;
 
+/* FLYX_NODE_RUN's arg1: a prefill pass that samples nothing skips the block, whose rows feed nothing but the head
+ * (no cache: Gemma 4's layers on another's K/V, transformers' kv_shared_layers).  The rows' residuals stay as the
+ * block before left them, which is what a drafter's context of those rows reads (the sampled row's: every block's).
+ * A backend may run it anyway (a pass that keeps a checkpoint inside it).  A pass that skips it saves no pre-head
+ * vector for replay_head (ABI 58): its last row's residual is not the head's input. */
+#define FLYX_RUN_SAMPLED 1
 /* FLYX_NODE_TAP's arg1:
  *   FLYX_TAP_NORMED  (1): copy after the norm of the drafter's head block (the target's output norm, or identity
  *                         when head.norm.w == -1) — the target's final hidden state.

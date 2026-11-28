@@ -2052,11 +2052,17 @@ void run_nodes(RefPlan* p, RefSeq* s) {
   const auto* M = s->m;
   const int H = M->hidden;
   const int tap_slots = M->total_taps;
+  bool skipped = false;  // blocks of FLYX_RUN_SAMPLED this pass did not run
   for (const auto& n : p->nodes) {
     const flyx_block* b = n.block >= 0 ? &M->block(n.block) : nullptr;
     const auto t0 = std::chrono::steady_clock::now();
     switch (n.kind) {
       case FLYX_NODE_RUN:
+        // a prefill pass that samples nothing skips the blocks only the head reads
+        if ((n.arg1 & FLYX_RUN_SAMPLED) && p->phase == FLYX_PHASE_PREFILL && !s->sample_last) {
+          skipped = true;
+          break;
+        }
         switch (b->kind) {
           case FLYX_BLOCK_EMBED:
             if (p->phase == FLYX_PHASE_ROUND) {
@@ -2082,7 +2088,8 @@ void run_nodes(RefPlan* p, RefSeq* s) {
               const int r = s->rows - 1;
               s->head_h.resize(size_t(b->head.hidden));
               norm(s->m, b->head.norm, &s->x[size_t(r) * size_t(b->head.hidden)], b->head.hidden, s->head_h.data());
-              s->head_pos = s->start + s->rows;
+              // replay_head's pre-head vector: none from a pass that skipped blocks, whose row is not the head's input
+              if (!skipped) s->head_pos = s->start + s->rows;
               if (s->sample_last)
                 s->choice[r] = head_sample_one(s, b->head, s->head_h.data(), r, int64_t(s->start) + s->rows);
             } else {
