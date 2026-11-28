@@ -449,7 +449,8 @@ void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
 void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
   if (!scratch_) return;
   if (begin) {
-    std::unique_lock pages(pages_mu_);
+    // A request's start only counts it (mutex_): no page moves, so the sessions' submissions in flight, which hold
+    // pages_mu_ shared, need not drain first, nor new ones wait behind a writer.
     std::lock_guard lock(mutex_);
     if (failed_) throw std::runtime_error("mapped expert placement failed");
     user_started_ = true;
