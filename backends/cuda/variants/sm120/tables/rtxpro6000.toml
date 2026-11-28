@@ -212,12 +212,20 @@ rules = [
 ]
 
 [rules]
-# Prefill GEMMs with bf16 weights by the rows, from `cuda_bench tc` on Qwen3.8-27B's and its EAGLE-4 drafter's shapes
-# (34816x5120 5120x17408 16480x5120 14336x5120 5120x6144 15360x10240 5120x5120 32768x5120 5120x16384), TFLOPS
-# against the defaults' tile counts: 24-128 rows 64 x 32 of 6 stages, 23-28 against 11-20 at 24 rows, 99-130
-# against 55-98 at 128; 256 rows 64 x 64 of 4 stages, 155-184 against 100-161 (within 11% of the best
-# configuration on each shape); 512-2048 rows 128 x 128, 217-330 against 174-279.  NVFP4 weights: the defaults'.
+# Prefill GEMMs with bf16 weights, from `cuda_bench tc` (2026-11-28, TFLOPS) on Qwen3.8-27B's shapes (34816x5120
+# 5120x17408 16480x5120 14336x5120 5120x6144): the TMA configuration (sm_120a) at every row count where the GEMM's
+# 64 x 128 tiles fill half the SMs (up to 160 rows) or all of them (up to 384): 323-398 against 128 x 128's 278-310 at
+# 3968 rows, 242-325 against 64 x 64 of 4 stages' 155-190 at 384, 145-160 against 64 x 32 of 6 stages' 100-118 at
+# 128 on the 34816, 16480 and 14336 columns; the 5120 columns at up to 128 rows on 64 x 32 of 6 stages (116 and 112
+# against the TMA configuration's 90 and 87 at 128), at 161 to 256 on 64 x 64 of 4.  Where the TMA configuration
+# does not run, the rules after it, from the same command on the 27B's and its EAGLE-4 drafter's shapes (and
+# 15360x10240 5120x5120 32768x5120 5120x16384): 64 x 32 of 6 stages up to 160 rows (23-28 against the defaults' 11-20
+# at 24 rows, 99-130 against 55-98 at 128), 64 x 64 of 4 up to 384 (155-184 against 100-161 at 256), 128 x 128
+# beyond (217-330 against 174-279 at 512-2048).  NVFP4 weights: the defaults'.
 prefill_tc = [
+  { format = "bf16", rows = [1, 160], sm_tiles_below = 0.5, bm = 64, bn = 32, wn = 2, stages = 6 },
+  { format = "bf16", rows = [161, 384], sm_tiles_below = 1, bm = 64, bn = 64, wn = 4, stages = 4 },
+  { format = "bf16", rows = [17, 2147483647], pipe = "tma", bm = 256, bn = 128, wn = 2, stages = 4 },
   { format = "bf16", rows = [1, 160], bm = 64, bn = 32, wn = 2, stages = 6 },
   { format = "bf16", rows = [161, 384], bm = 64, bn = 64, wn = 4, stages = 4 },
   { format = "bf16", bm = 128, bn = 128, wn = 4, stages = 3 },

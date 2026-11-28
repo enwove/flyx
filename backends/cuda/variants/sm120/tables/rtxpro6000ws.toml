@@ -102,3 +102,15 @@ rules = [
   { rows = [1, 8], nt = 4, warps = 16, unroll = 4 },  # r1 1542 r4 1535 r8 1515
   { rows = [9, 16], nt = 4, warps = 8, unroll = 4 },  # r16 1449
 ]
+
+[rules]
+# Prefill GEMMs: k_gemm_tc's tiles by the rows as the Server Edition measured them, not its TMA configuration's rules
+# (measured on the Server Edition alone); NVFP4 weights the defaults' tile counts.
+prefill_tc = [
+  { format = "bf16", rows = [1, 160], bm = 64, bn = 32, wn = 2, stages = 6 },
+  { format = "bf16", rows = [161, 384], bm = 64, bn = 64, wn = 4, stages = 4 },
+  { format = "bf16", bm = 128, bn = 128, wn = 4, stages = 3 },
+  { format = "nvfp4", sm_tiles_below = 0.5, bm = 64, bn = 32, wn = 2, stages = 2 },
+  { format = "nvfp4", sm_tiles_below = 6, bm = 64, bn = 64, wn = 4, stages = 2 },
+  { format = "nvfp4", bm = 64, bn = 128, wn = 4, stages = 2 },
+]
