@@ -663,7 +663,8 @@ typedef struct {
   int32_t first_layer, layers;         /* blocks first_layer + 2 i (attention) and + 2 i + 1 (MLP) for i < layers */
   int32_t head;                        /* block: FLYX_BLOCK_HEAD, hidden wide, its own norm and table */
   int32_t target_head;                 /* block: the target's head, whose norm its ring's rows take */
-  int32_t centroids, token_order;      /* [n_centroids, hidden], an integer [vocab]; -1: every token scored */
+  int32_t centroids, token_order;      /* [n_centroids, hidden], int32 or int64 [vocab] (each a token below vocab);
+                                        * -1: every token scored */
   int32_t n_centroids, top_k;
   int32_t ring;                        /* state (width target_hidden): the target's final-normed hidden a position */
   int32_t float_weights;               /* beside a float target: AUTO lets the backend choose, or Q8 / NVFP4 */
@@ -887,7 +888,8 @@ typedef struct {
   int32_t gate_b, up_b, down_b;
   int32_t router_logit_b;
   /* ABI 63 (Gemma 4's 26B-A4B), each off in a block built zeroed.  has_router_norm 1: the router reads
-   * router_norm(x) (its weight -1: none) * router_in [H] (-1: none) * router_mul, not the experts' normed rows;
+   * router_norm(x), an RMSNorm that is weightless where its w is -1 (then with offset 0: unlike a flyx_norm's none,
+   * it still normalizes), times router_in [H] (-1: none) and router_mul (0: 1), not the experts' normed rows;
    * has_expert_scale 1: the routed weights times expert_scale [E] after their normalization; has_mlp 1: the MLP
    * block `mlp` (FLYX_BLOCK_MLP of this block's width: its own norm before it, its post_norm after, which it must
    * have, and neither an out_scale nor a per-layer stage, which the backends refuse there) runs beside the experts
@@ -980,7 +982,7 @@ typedef struct {
 
 typedef enum {
   FLYX_NODE_RUN = 1,     /* run `block` on the pass's rows: embedding, mixer, MLP; head (arg0 = 1: last row only);
-                             * arg1 = FLYX_RUN_SAMPLED: only in a prefill pass that samples (ABI 63) */
+                             * arg1 = FLYX_RUN_SAMPLED: skipped by a prefill pass that samples nothing (ABI 63) */
   FLYX_NODE_TAP,         /* residual rows -> feature slot arg0 of drafter `block`; arg1 = FLYX_TAP_NORMED: through
                              * the norm of the drafter's head block first (DSpark: ABI 45, DFlash2: ABI 46) */
   FLYX_NODE_DRAFT,       /* drafter `block` proposes arg0 tokens after the anchor; arg1 = FLYX_DRAFT_TREE: a

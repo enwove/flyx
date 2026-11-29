@@ -2490,6 +2490,9 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // a layer scalar and a per-layer stage come with the norm after down (backend_abi.h), as in every Gemma MLP
       if (k == FLYX_BLOCK_MLP && (b.mlp.has_out_scale || b.mlp.has_per_layer) && !b.mlp.has_post_norm)
         throw std::runtime_error("an MLP block's layer scalar or per-layer stage without its norm after down");
+      // a weightless router norm (w -1) still normalizes, without an offset (backend_abi.h), as the CUDA bind takes it
+      if (k == FLYX_BLOCK_MOE && b.moe.has_router_norm && b.moe.router_norm.w < 0 && b.moe.router_norm.offset != 0.0)
+        throw std::runtime_error("an MoE block's weightless router norm with an offset");
       // an MoE block's MLP beside its experts: an MLP block of its width whose output (mlp_out, normed after down) is
       // added to theirs, as the CUDA backend's mlp_body gives it there: never a layer scalar or a per-layer stage
       if (k == FLYX_BLOCK_MOE && b.moe.has_mlp) {
