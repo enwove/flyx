@@ -640,6 +640,39 @@ void vision_estimates() {
           "mixed-format Q/K/V estimate uses the upload format of the stack");
 }
 
+// A table whose rows a pass gathers by token (an embedding's, Gemma 4's per-layer inputs') is counted where bind()
+// puts it: in host memory under embed=host (and auto without the room) unless a head reads it, else on the GPU.
+void token_table_estimates() {
+  const flyx_tensor_view table{"table", FLYX_DT_BF16, 2, {8, 64}, nullptr, 8 * 64 * 2};
+  const flyx_weight weights[] = {{&table}, {&table}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed.table = 0;
+  blocks[1].kind = FLYX_BLOCK_PER_LAYER_INPUT;
+  blocks[1].per_layer_input.table = 1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;  // tied to the embedding, from n_blocks 3
+  blocks[2].head.w = 0;
+  flyx_model_desc desc{};
+  desc.blocks = blocks;
+  desc.n_blocks = 2;
+  desc.weights = weights;
+  desc.n_weights = 2;
+  flyx_open_options opts{};
+  flyx_load_estimate est{};
+  const uint64_t bytes = 8 * 64 * 2;
+  for (const char* embed : {"embed=host", "embed=auto"}) {  // auto: host, no 32 GB to spare (free_vram 0)
+    opts.options = embed;
+    require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == 0,
+            "the embedding and the per-layer input table in host memory");
+  }
+  opts.options = "embed=gpu";
+  require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == 2 * bytes, "both tables on the GPU");
+  desc.n_blocks = 3;
+  opts.options = "embed=host";
+  require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == bytes,
+          "an embedding a head reads on the GPU under embed=host");
+}
+
 // Three distinct floating projections: the target's MLP, DSpine's fc and a co-loaded DSpark layer's q.
 // The K/V a position the estimate counts (target_kv_bytes_per_position, which places FLYX_KV_AUTO's switch): the
 // target's full-attention caches, FP8 with their scales or binary16; not a sliding window's ring (Inkling-2's 40
@@ -1020,6 +1053,7 @@ int main() {
   using namespace flyx::cuda;
   try {
     vision_estimates();
+    token_table_estimates();
     companion_estimates();
     kv_estimates();
     copy_layout();

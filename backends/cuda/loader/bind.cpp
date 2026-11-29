@@ -1236,6 +1236,30 @@ bool head_reads(const flyx_model_desc& d, int table) {
   return false;
 }
 
+// Where a table whose rows a pass gathers by token lives (an embedding's, Gemma 4's per-layer inputs'), with embed
+// the option as resolved (open_model: auto is host unless the GPU has room).  Every kernel that reads it gathers the
+// rows of a pass's tokens, a few kilobytes: in host memory it frees its size on the GPU, unless a head reads it whole.
+// bind() puts it there and estimate_load counts it there.
+bool token_table_on_host(const flyx_model_desc& d, int table, int embed) {
+  return embed == 1 && !head_reads(d, table);
+}
+
+// Such a table where token_table_on_host says, into e: packed GGML blocks kept packed (e.blk), else bf16 (e.table).
+// what names it in a refusal of the host memory.
+void place_token_table(WeightLoader& L, const flyx_model_desc& d, int table, EmbedBlock& e, const char* what) {
+  const bool host = token_table_on_host(d, table, L.model()->opt.embed);
+  try {
+    if (L.packable(table)) e.blk = host ? L.pack_host(table) : L.pack(table);
+    else e.table = host ? L.mat_host(table) : L.mat(table);
+  } catch (const OutOfDeviceMemory&) {
+    throw;  // Packed host embeddings can still require tables on the device.
+  } catch (const CudaError& err) {
+    if (!host) throw;
+    throw std::runtime_error(std::string(what) + " in host memory: " + err.what() +
+                             " (backend option embed=gpu keeps it on the GPU)");
+  }
+}
+
 enum class TargetQuant { kFloat, kNvfp4, kPacked };
 
 TargetQuant linear_format(const flyx_model_desc& d, int w, bool packed_blocks) {
@@ -1495,19 +1519,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         if (e.has_norm) e.norm = norm(L, b.embed.norm);
         if (b.embed.scale > 0.f) e.scale = b.embed.scale;
         expect(e.scale == 1.f || !e.has_norm, "an embedding scaled and normed");
-        // Every kernel that reads the table gathers the rows of a pass's tokens, a few kilobytes: a table no head
-        // reads stays in host memory and frees its size on the GPU, unless the GPU has room (embed=auto, open_model).
-        const bool host = m->opt.embed == 1 && !head_reads(d, b.embed.table);
-        try {
-          if (L.packable(b.embed.table)) e.blk = host ? L.pack_host(b.embed.table) : L.pack(b.embed.table);
-          else e.table = host ? L.mat_host(b.embed.table) : L.mat(b.embed.table);
-        } catch (const OutOfDeviceMemory&) {
-          throw;  // Packed host embeddings can still require tables on the device.
-        } catch (const CudaError& err) {
-          if (!host) throw;
-          throw std::runtime_error(std::string("the embedding in host memory: ") + err.what() +
-                                   " (backend option embed=gpu keeps it on the GPU)");
-        }
+        place_token_table(L, d, b.embed.table, e, "the embedding");
         put_block(m, i, std::move(e));
         break;
       }
@@ -1614,10 +1626,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         p.dim = q.dim;
         p.table.hidden = q.layers * q.dim;
         p.table.vocab = q.vocab;
-        // its rows gathered as an embedding's: in host memory under embed=host, as the embedding (no head reads it)
-        const bool host = m->opt.embed == 1;
-        if (L.packable(q.table)) p.table.blk = host ? L.pack_host(q.table) : L.pack(q.table);
-        else p.table.table = host ? L.mat_host(q.table) : L.mat(q.table);
+        place_token_table(L, d, q.table, p.table, "the per-layer input table");  // its rows gathered as an embedding's
         p.w_proj = L.lin(q.proj);
         p.norm = norm(L, q.norm);
         p.table_scale = q.table_scale;
@@ -2059,7 +2068,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   for (int i = 0; i < desc->n_blocks; ++i) {
     const flyx_block& b = desc->blocks[i];
     if (b.kind == FLYX_BLOCK_EMBED) {
-      if (bo.embed == 1 && !head_reads(*desc, b.embed.table)) mark(is_host_embed, b.embed.table);
+      if (token_table_on_host(*desc, b.embed.table, bo.embed)) mark(is_host_embed, b.embed.table);
+    } else if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) {
+      const int table = b.per_layer_input.table;
+      if (token_table_on_host(*desc, table, bo.embed)) mark(is_host_embed, table);
     } else if (b.kind == FLYX_BLOCK_PLE) {
       mark(is_host_embed, b.ple.table);
       const auto& table = *desc->weights[b.ple.table].t;
