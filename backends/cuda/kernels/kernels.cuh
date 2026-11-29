@@ -1474,7 +1474,8 @@ void attn_prep_seqs(const AttnSeq* seqs, int n, const float* qkv, int ld, int q_
 // attention (causal, no tree or canvas) of n sequences' rows in one launch of each of its kernels: sequence i's rows
 // [first, first + rows) of q, gate, out (float32) and the partials, at P->position + pos_add on, its keys its own
 // (window > 0: a drafter's sliding window over binary16 caches, pos_add any; else pos_add 0, a round's); each row the
-// bits attention gives it in a launch of its sequence's own (the same kernels, splits and blocks).  false: shapes or
+// bits attention gives it in a launch of its sequence's own (the same kernels and splits; a one-row sequence on the
+// two-row grouped kernel, which gives a row alone the same bits).  false: shapes or
 // caches those kernels do not take (nothing ran).
 bool attention_seqs(const AttnSeq* seqs, int n, const float* q, int nh, int nkv, int hd, float scale,
                     const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,

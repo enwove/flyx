@@ -23,16 +23,16 @@ void embed_rows(const BatchPass& bp, const EmbedBlock& e) {
   embed_tokens(e, v.b.tokens, v.b.x, bp.rows, v.L.st);
 }
 
-// Sequence i's part of gdn_round_seqs, where its buffers are laid out as the lead's (one launch's strides).
-bool gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, GdnSeq* out) {
+// Sequence i's part of gdn_round_seqs: its buffers laid out as the lead's (alloc_state's for the layer, so one
+// launch's strides serve them all).
+GdnSeq gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g) {
   const Pass& ps = bp.seq[i];
   const GdnBuf& sb = ps.s->gdn[size_t(g.state)];
   const GdnBuf& lead = bp.seq[0].s->gdn[size_t(g.state)];
   if (sb.s_stride != lead.s_stride || sb.w_stride != lead.w_stride ||
       sb.replay.slot_stride != lead.replay.slot_stride || sb.replay.rows_cap != lead.replay.rows_cap)
-    return false;
-  *out = {sb.win, sb.S, sb.replay.base, ps.s->P, bp.first[i], ps.rows, ps.p->width == 0 ? kSlotNext : -1};
-  return true;
+    std::abort();
+  return {sb.win, sb.S, sb.replay.base, ps.s->P, bp.first[i], ps.rows, ps.p->width == 0 ? kSlotNext : -1};
 }
 
 // A sequence's round buffers for gdn_round with its layer's output gate (GdnDims::sigmoid_output: the block's dims
@@ -71,7 +71,7 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
         all_fit = false;
         break;
       }
-      one = one && gdn_seq(bp, i, g, &seqs[i]);
+      if (one) seqs[i] = gdn_seq(bp, i, g);
     }
     if (all_fit) {
       if (!one || !gdn_round_seqs(seqs.data(), int(seqs.size()), v.b.proj, v.ld_proj, g.conv_w, lead.w_stride,
@@ -107,10 +107,9 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
       const bool direct = ps.p->width == 0;
       const int next = direct ? kSlotNext : -1;
       float* act = v.b.act + size_t(bp.first[i]) * vd;
-      GdnSeq q;
       if (gdn_round_fits(gd, ps.rows, sb.S, sb.s_stride, v.L)) {
-        if (batch && gdn_seq(bp, i, g, &q)) {
-          seqs.push_back(q);
+        if (batch) {
+          seqs.push_back(gdn_seq(bp, i, g));
           continue;
         }
         if (gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
@@ -168,13 +167,13 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, bool generic
     norm_and_project(v, R, a.norm, a.w_in, a.n_in(), H, fused);
   }
   const float scale = 1.f / std::sqrt(float(hd));
-  // The sequences whose K/V are on the device and whose rows read no low-bit copy: one launch for them all.
+  // The sequences whose K/V are on the device and that hold no low-bit copy: one launch for them all.
   std::vector<AttnSeq> seqs;
   for (size_t i = 0; i < bp.seq.size(); ++i) {  // rotary, the K/V append and attention: each sequence's own
     const Pass& ps = bp.seq[i];
     flyx_seq* s = ps.s;
     const KvBuf& kb = s->kv[size_t(a.kv)];
-    if (opts(v.L).seq_batch && !generic && !kb.vk && !kb.kq && !ps.reads_copy(kb)) {
+    if (opts(v.L).seq_batch && !generic && !kb.vk && !kb.kq) {
       seqs.push_back({kb.ref(), s->P, bp.first[i], ps.rows});
       continue;
     }
