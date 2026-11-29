@@ -1260,6 +1260,54 @@ void place_token_table(WeightLoader& L, const flyx_model_desc& d, int table, Emb
   }
 }
 
+// The drafters' blocks (draft: what bind() binds in its Pass 2, after the target's blocks), and of those the ones
+// whose linears take MTP's precision (mtp, DraftQuants::mtp: MTP's block and layer, Gemma 4's assistant and its
+// layers).  bind() and estimate_load both read them: what the load binds as a drafter's the estimate counts as one.
+struct DrafterBlocks {
+  std::vector<char> draft, mtp;  // by block index
+};
+
+DrafterBlocks drafter_blocks(const flyx_model_desc& d) {
+  const size_t n = size_t(std::max(d.n_blocks, 0));
+  DrafterBlocks out{std::vector<char>(n, 0), std::vector<char>(n, 0)};
+  auto ref = [&](int owner, int j, int kind, const char* what) {
+    expect(j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind,
+           "block " + std::to_string(owner) + " names no " + what + " block");
+    return size_t(j);
+  };
+  auto mtp = [&](size_t i) { out.draft[i] = out.mtp[i] = 1; };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP) {
+      mtp(size_t(i));
+      mtp(ref(i, b.mtp.attn, FLYX_BLOCK_ATTN, "attention"));
+      expect(b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
+                 (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
+             "block " + std::to_string(i) + " names no MLP or MoE block");
+      mtp(size_t(b.mtp.mlp));
+      if (b.mtp.has_hc) {
+        mtp(ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn"));
+        mtp(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"));
+        mtp(ref(i, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head"));
+      }
+    } else if (b.kind == FLYX_BLOCK_GEMMA4_MTP) {  // its layers beside MTP's; its head with the target's (Pass 1)
+      const auto& g = b.gemma4_mtp;
+      expect(g.layers >= 1 && g.first_layer >= 0 && int64_t(g.first_layer) + 2 * int64_t(g.layers) <= d.n_blocks,
+             "Gemma 4's assistant names layers past the blocks");
+      mtp(size_t(i));
+      for (int j = 0; j < g.layers; ++j) {
+        mtp(ref(i, g.first_layer + 2 * j, FLYX_BLOCK_ATTN, "attention"));
+        mtp(ref(i, g.first_layer + 2 * j + 1, FLYX_BLOCK_MLP, "MLP"));
+      }
+    } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPINE ||
+               b.kind == FLYX_BLOCK_DSPINE_LAYER || b.kind == FLYX_BLOCK_DSPARK || b.kind == FLYX_BLOCK_DSPARK_LAYER ||
+               b.kind == FLYX_BLOCK_EAGLE4) {  // EAGLE-4's bound beside the block drafters
+      out.draft[size_t(i)] = 1;
+    }
+  }
+  return out;
+}
+
 enum class TargetQuant { kFloat, kNvfp4, kPacked };
 
 TargetQuant linear_format(const flyx_model_desc& d, int w, bool packed_blocks) {
@@ -1451,47 +1499,12 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
 
   // Identify drafter blocks up front so Pass 1 binds all target, vision, and DV blocks first.
   // That establishes target precision and remaining GPU VRAM before Pass 2 stream-quantizes drafter weights.
-  std::vector<char> is_mtp(size_t(d.n_blocks), 0), is_dflash(size_t(d.n_blocks), 0), is_dspark(size_t(d.n_blocks), 0);
+  const std::vector<char> is_draft = drafter_blocks(d).draft;
   auto ref = [&](int owner, int j, int kind, const char* what) {
     expect(j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind,
            "block " + std::to_string(owner) + " names no " + what + " block");
     return j;
   };
-  for (int i = 0; i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP) {
-      is_mtp[size_t(i)] = 1;
-      is_mtp[size_t(ref(i, b.mtp.attn, FLYX_BLOCK_ATTN, "attention"))] = 1;
-      expect(b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
-                 (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
-             "block " + std::to_string(i) + " names no MLP or MoE block");
-      is_mtp[size_t(b.mtp.mlp)] = 1;
-      if (b.mtp.has_hc) {
-        is_mtp[size_t(ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn"))] = 1;
-        is_mtp[size_t(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"))] = 1;
-        is_mtp[size_t(ref(i, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head"))] = 1;
-      }
-    } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPINE ||
-               b.kind == FLYX_BLOCK_DSPINE_LAYER) {
-      is_dflash[size_t(i)] = 1;
-    } else if (b.kind == FLYX_BLOCK_DSPARK || b.kind == FLYX_BLOCK_DSPARK_LAYER) {
-      is_dspark[size_t(i)] = 1;
-    } else if (b.kind == FLYX_BLOCK_EAGLE4) {
-      is_dflash[size_t(i)] = 1;  // bound beside the block drafters, after the target
-    } else if (b.kind == FLYX_BLOCK_GEMMA4_MTP) {  // its layers beside MTP's; its head with the target's (Pass 1)
-      is_mtp[size_t(i)] = 1;
-      const auto& g = b.gemma4_mtp;
-      expect(g.layers >= 1 && g.first_layer >= 0 && g.first_layer + 2 * g.layers <= d.n_blocks,
-             "Gemma 4's assistant names layers past the blocks");
-      for (int j = 0; j < g.layers; ++j) {
-        is_mtp[size_t(ref(i, g.first_layer + 2 * j, FLYX_BLOCK_ATTN, "attention"))] = 1;
-        is_mtp[size_t(ref(i, g.first_layer + 2 * j + 1, FLYX_BLOCK_MLP, "MLP"))] = 1;
-      }
-    }
-  }
-  std::vector<char> is_draft(size_t(d.n_blocks), 0);
-  for (int i = 0; i < d.n_blocks; ++i)
-    is_draft[size_t(i)] = is_mtp[size_t(i)] || is_dflash[size_t(i)] || is_dspark[size_t(i)];
 
   AdapterCarve carve;
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -2007,26 +2020,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   };
   auto mark_norm = [&](std::vector<char>& vec, const flyx_norm& n) { mark(vec, n.w); };
 
-  // Identify MTP's referenced attn/mlp blocks so they are accounted as drafter weights rather than target weights.
-  std::vector<char> is_draft_blk(size_t(desc->n_blocks), 0), is_mtp_blk(size_t(desc->n_blocks), 0);
-  for (int i = 0; i < desc->n_blocks; ++i) {
-    const flyx_block& b = desc->blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP) {
-      is_draft_blk[size_t(i)] = is_mtp_blk[size_t(i)] = 1;
-      if (b.mtp.attn >= 0 && b.mtp.attn < desc->n_blocks)
-        is_draft_blk[size_t(b.mtp.attn)] = is_mtp_blk[size_t(b.mtp.attn)] = 1;
-      if (b.mtp.mlp >= 0 && b.mtp.mlp < desc->n_blocks)
-        is_draft_blk[size_t(b.mtp.mlp)] = is_mtp_blk[size_t(b.mtp.mlp)] = 1;
-      if (b.mtp.has_hc) {
-        for (int hb : {b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head})
-          if (hb >= 0 && hb < desc->n_blocks) is_draft_blk[size_t(hb)] = is_mtp_blk[size_t(hb)] = 1;
-      }
-    } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPARK ||
-               b.kind == FLYX_BLOCK_DSPARK_LAYER || b.kind == FLYX_BLOCK_DSPINE || b.kind == FLYX_BLOCK_DSPINE_LAYER ||
-               b.kind == FLYX_BLOCK_EAGLE4) {
-      is_draft_blk[size_t(i)] = 1;
-    }
-  }
+  // The drafters' blocks as bind() binds them, their weights accounted as drafter weights rather than target weights.
+  const DrafterBlocks drafters = drafter_blocks(*desc);
+  const std::vector<char>& is_draft_blk = drafters.draft;
+  const std::vector<char>& is_mtp_blk = drafters.mtp;
 
   const TargetQuant tq = target_quant(*desc, is_draft_blk, bo.packed_blocks);
   const DraftQuants q = resolve_draft_quant(*desc, bo.draft_weights, tq);
@@ -2089,13 +2086,28 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     } else if (b.kind == FLYX_BLOCK_ATTN) {
       if (is_mtp_blk[size_t(i)]) {
         mark_norm(is_drafter, b.attn.norm), mark_norm(is_drafter, b.attn.q_norm), mark_norm(is_drafter, b.attn.k_norm);
+        if (b.attn.has_post_norm) mark_norm(is_drafter, b.attn.post_norm);
         for (int w : {b.attn.q, b.attn.k, b.attn.v, b.attn.o}) mark_linear(w, q.mtp);
       }
     } else if (b.kind == FLYX_BLOCK_MLP) {
       if (is_mtp_blk[size_t(i)]) {
         mark_norm(is_drafter, b.mlp.norm);
+        if (b.mlp.has_post_norm) mark_norm(is_drafter, b.mlp.post_norm);
+        if (b.mlp.has_out_scale) mark(is_drafter, b.mlp.out_scale);
         for (int w : {b.mlp.gate, b.mlp.up, b.mlp.down}) mark_linear(w, q.mtp);
       }
+    } else if (b.kind == FLYX_BLOCK_GEMMA4_MTP) {
+      // Its projections at its layers' precision; its own head (bound with the target's, as stored), its clusters'
+      // centroids (as stored) and their token order (int32 on the device) beside them.
+      const flyx_gemma4_mtp_block& g = b.gemma4_mtp;
+      mark_linear(g.pre_proj, q.mtp), mark_linear(g.post_proj, q.mtp);
+      const bool own_head = g.head >= 0 && g.head < desc->n_blocks && g.head != g.target_head &&
+                            desc->blocks[g.head].kind == FLYX_BLOCK_HEAD;
+      if (own_head) {
+        const flyx_head_block& h = desc->blocks[g.head].head;
+        mark(is_drafter, h.w), mark_norm(is_drafter, h.norm);
+      }
+      mark(is_drafter, g.centroids), mark(is_drafter, g.token_order);
     } else if (b.kind == FLYX_BLOCK_MOE) {
       for (int w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down}) mark(is_expert, w);
       if (is_mtp_blk[size_t(i)]) {

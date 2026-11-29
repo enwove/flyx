@@ -765,6 +765,70 @@ void companion_estimates() {
   }
 }
 
+// Gemma 4's assistant counted as the drafter bind() binds: its layers' linears and projections at MTP's precision
+// (NVFP4 under auto), its own head, clusters and token order as stored, its layers' norms beside them.
+struct AssistantDesc {
+  flyx_tensor_view matrix{"matrix", FLYX_DT_BF16, 2, {3, 64}, nullptr, 3 * 128};
+  flyx_tensor_view vec{"vec", FLYX_DT_F32, 1, {64}, nullptr, 64 * 4};
+  flyx_tensor_view scalar{"scalar", FLYX_DT_F32, 1, {1}, nullptr, 4};
+  flyx_tensor_view order{"order", FLYX_DT_I32, 1, {8}, nullptr, 8 * 4};
+  // 0: none (what a field left 0 names); 1..7 the linears, 8 the head, 9 the centroids, 10 the token order, 11..13
+  // the norms and the layer scalar
+  flyx_weight weights[14] = {{},        {&matrix}, {&matrix}, {&matrix}, {&matrix}, {&matrix}, {&matrix},
+                             {&matrix}, {&matrix}, {&matrix}, {&order},  {&vec},    {&vec},    {&scalar}};
+  flyx_block blocks[4]{};
+  flyx_model_desc desc{};
+  static constexpr uint64_t kLinears = 7, kBf16 = 3 * 128, kNvfp4 = 3 * 40;
+  static constexpr uint64_t kFixed = 3 * 128 + 3 * 128 + 8 * 4 + 64 * 4 + 64 * 4 + 4;  // head, centroids, order, ...
+
+  AssistantDesc() {
+    flyx_attn_block& a = blocks[0].attn;  // its layer: q only (the target's K/V), o, its norm, its norm after o
+    blocks[0].kind = FLYX_BLOCK_ATTN;
+    a.kv_shared = 1;
+    a.q = 1, a.o = 2, a.k = a.v = -1;
+    a.norm.w = 11, a.q_norm.w = a.k_norm.w = -1;
+    a.has_post_norm = 1, a.post_norm.w = 12;
+    flyx_mlp_block& f = blocks[1].mlp;
+    blocks[1].kind = FLYX_BLOCK_MLP;
+    f.gate = 3, f.up = 4, f.down = 5;
+    f.norm.w = -1;
+    f.has_out_scale = 1, f.out_scale = 13;
+    blocks[2].kind = FLYX_BLOCK_HEAD;  // its own
+    blocks[2].head.w = 8;
+    blocks[2].head.norm.w = -1;
+    flyx_gemma4_mtp_block& g = blocks[3].gemma4_mtp;
+    blocks[3].kind = FLYX_BLOCK_GEMMA4_MTP;
+    g.hidden = 1024;  // a wide one's
+    g.first_layer = 0, g.layers = 1;
+    g.head = 2, g.target_head = -1, g.embed = -1;
+    g.pre_proj = 6, g.post_proj = 7;
+    g.centroids = 9, g.token_order = 10;
+    desc.blocks = blocks;
+    desc.n_blocks = 4;
+    desc.weights = weights;
+    desc.n_weights = 14;
+  }
+  // its draft weights' bytes as estimated under draft_weights (the open options') and their savings in NVFP4
+  std::pair<uint64_t, uint64_t> estimate(int32_t draft_weights) {
+    flyx_open_options opts{};
+    opts.draft_weights = draft_weights;
+    flyx_load_estimate est{};
+    require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == est.draft_weights_bytes,
+            "the assistant's weights, all a drafter's");
+    return {est.draft_weights_bytes, est.draft_compact_savings};
+  }
+};
+
+void assistant_estimates() {
+  AssistantDesc a;
+  using A = AssistantDesc;
+  const auto nvfp4 = std::make_pair(A::kLinears * A::kNvfp4 + A::kFixed, uint64_t(0));
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "the assistant's linears in NVFP4 under auto");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) ==
+              std::make_pair(A::kLinears * A::kBf16 + A::kFixed, A::kLinears * (A::kBf16 - A::kNvfp4)),
+          "the assistant's linears as stored under exact");
+}
+
 void expert_estimates() {
   constexpr int e = 2, n = 3, k = 256;
   // MXFP4: 8 blocks a row, 16 bytes of codes and a binary16 scale each; with MXFP8 inputs their E8M0 exponents on a
@@ -1057,6 +1121,7 @@ int main() {
     companion_estimates();
     kv_estimates();
     copy_layout();
+    assistant_estimates();
     expert_estimates();
     expert_staging();
     mxfp8_limits();
