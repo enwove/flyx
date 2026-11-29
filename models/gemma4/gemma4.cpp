@@ -23,19 +23,11 @@
 
 #include "models/drafters/registry.h"
 #include "models/gemma4/assistant.h"
+#include "models/gemma4/layer.h"
 #include "models/gguf.h"
 
 namespace flyx::models::gemma4 {
 namespace {
-
-struct Layer {
-  bool sliding = false;
-  int n_kv = 0, head_dim = 0, rot_dim = 0, inter = 0;
-  double theta = 0;
-  bool v_from_k = false;
-  bool moe = false;  // experts beside its MLP
-  int kv_source = -1;  // a layer reading another's K/V: that layer (E2B, E4B)
-};
 
 struct Config {
   int hidden = 0, vocab = 0, n_heads = 0, window = 0;
@@ -67,15 +59,14 @@ void share_kv(Config* c, int first_shared) {
   }
 }
 
-void validate(const Config& c, int hd_full, int hd_swa) {
+void validate(const Config& c) {
   if (c.hidden <= 0 || c.hidden > kMaxWidth || c.vocab <= 0 || c.vocab > kMaxVocab || c.layers.empty() ||
-      int(c.layers.size()) > kMaxLayers || c.n_heads <= 0 || c.n_heads > kMaxHeads || hd_full <= 0 ||
-      hd_full > kMaxHeadDim || hd_swa <= 0 || hd_swa > kMaxHeadDim || hd_full % 2 || hd_swa % 2 || !(c.eps > 0) ||
-      c.window < 1)
+      int(c.layers.size()) > kMaxLayers || c.n_heads <= 0 || c.n_heads > kMaxHeads || !(c.eps > 0) || c.window < 1)
     throw std::runtime_error("invalid Gemma 4 configuration");
   for (const Layer& l : c.layers)
-    if (l.n_kv < 1 || c.n_heads % l.n_kv || l.inter < 1 || l.inter > kMaxWidth || l.rot_dim < 2 ||
-        l.rot_dim > l.head_dim || l.rot_dim % 2 || !(l.theta > 0))
+    if (l.n_kv < 1 || c.n_heads % l.n_kv || l.head_dim < 1 || l.head_dim > kMaxHeadDim || l.head_dim % 2 ||
+        l.inter < 1 || l.inter > kMaxWidth || l.rot_dim < 2 || l.rot_dim > l.head_dim || l.rot_dim % 2 ||
+        !(l.theta > 0))
       throw std::runtime_error("invalid Gemma 4 layer configuration");
   const bool moe = std::any_of(c.layers.begin(), c.layers.end(), [](const Layer& l) { return l.moe; });
   if (moe && (c.n_experts < 1 || int64_t(c.n_experts) * std::max(c.moe_inter, c.hidden) > INT_MAX || c.top_k < 1 ||
@@ -131,7 +122,7 @@ Config read_flyx_config(const ModelFile& file) {
   share_kv(&c, first_shared);
   if (double_wide)  // Hugging Face's use_double_wide_mlp: the shared K/V layers' MLPs twice as wide
     for (size_t i = size_t(std::max(first_shared, 0)); i < c.layers.size(); ++i) c.layers[i].inter *= 2;
-  validate(c, hd_full, hd);
+  validate(c);
   return c;
 }
 
@@ -144,36 +135,7 @@ float round_bf16(float v) {
   return v;
 }
 
-// A per-layer key: a scalar for every layer, or an array of `layers` integers.
-std::vector<int> per_layer(const GgufMeta& m, const std::string& key, int layers) {
-  const auto& v = m.at(key);
-  if (v.is_number_integer()) return std::vector<int>(size_t(layers), m.count(key));
-  if (!v.is_array() || v.size() != size_t(layers))
-    throw std::runtime_error("GGUF gemma4." + key + ": not one value or one per layer");
-  std::vector<int> out;
-  for (const auto& e : v) {
-    if (!e.is_number_integer() || e.get<int64_t>() < 1 || e.get<int64_t>() > kMaxWidth)
-      throw std::runtime_error("GGUF gemma4." + key + ": a value out of range");
-    out.push_back(e.get<int>());
-  }
-  return out;
-}
-
-// The global layers' rotary dims from rope_freqs.weight: llama.cpp's factors over the head's pairs, 1 for each of the
-// first that turn and 1e30 (a frequency of nothing) for the rest.
-int proportional_rot_dim(const ModelFile& file, int head_dim) {
-  const flyx_tensor_view* t = file.tensor("rope_freqs.weight");
-  if (!t || t->dtype != FLYX_DT_F32 || t->ndim != 1 || t->shape[0] != head_dim / 2 || !t->data)
-    throw std::runtime_error("GGUF without a rope_freqs.weight of the global head's pairs (float32)");
-  const float* f = static_cast<const float*>(t->data);
-  int turned = 0;
-  while (turned < head_dim / 2 && f[turned] == 1.f) ++turned;
-  for (int i = turned; i < head_dim / 2; ++i)
-    if (!(f[i] >= 1e29f)) throw std::runtime_error("rope_freqs.weight: factors other than proportional rotary's");
-  if (turned == 0) throw std::runtime_error("rope_freqs.weight: no pair turns");
-  return 2 * turned;
-}
-
+// llama.cpp's GGUF file: what it says of each layer (gguf_layers), and which layers hold a v projection and a router.
 Config read_config(const ModelFile& file) {
   if (!GgufMeta::is(file)) return read_flyx_config(file);
   const GgufMeta m(file);
@@ -186,11 +148,11 @@ Config read_config(const ModelFile& file) {
   const int layers = m.count("block_count");
   c.n_heads = m.count("attention.head_count");
   c.window = m.count("attention.sliding_window");
+  if (!m.has("attention.layer_norm_rms_epsilon"))
+    throw std::runtime_error("GGUF without gemma4.attention.layer_norm_rms_epsilon");
   c.eps = m.real_or("attention.layer_norm_rms_epsilon", 0);
   c.softcap = float(m.real_or("final_logit_softcapping", 0));
   c.trained_ctx = m.count_or("context_length", 0, 0);
-  for (const char* key : {"attention.layer_norm_rms_epsilon", "rope.freq_base", "rope.freq_base_swa"})
-    if (!m.has(key)) throw std::runtime_error(std::string("GGUF without gemma4.") + key);
   c.per_layer_dim = m.count_or("embedding_length_per_layer_input", 0, 0);
   if (c.per_layer_dim) {
     const auto* t = file.tensor("per_layer_token_embd.weight");
@@ -203,29 +165,10 @@ Config read_config(const ModelFile& file) {
     c.top_k = m.count("expert_used_count");
     c.moe_inter = m.count("expert_feed_forward_length");
   }
-  const int hd_full = m.count("attention.key_length"), hd_swa = m.count("attention.key_length_swa");
-  if (m.count("attention.value_length") != hd_full || m.count("attention.value_length_swa") != hd_swa)
-    throw std::runtime_error("Gemma 4 attention key and value lengths differ");
-  const int rot_swa = m.count_or("rope.dimension_count_swa", hd_swa);
-  if (rot_swa != hd_swa) throw std::runtime_error("Gemma 4 sliding layers rotating part of the head");
-  if (m.count_or("rope.dimension_count", hd_full) != hd_full)
-    throw std::runtime_error("Gemma 4 global layers' rotary not over the head (llama.cpp's proportional layout)");
-  const int rot_full = proportional_rot_dim(file, hd_full);
-  const double theta = m.real_or("rope.freq_base", 0), theta_swa = m.real_or("rope.freq_base_swa", 0);
-  const auto& pattern = m.at("attention.sliding_window_pattern");
-  if (!pattern.is_array() || pattern.size() != size_t(layers))
-    throw std::runtime_error("GGUF gemma4.attention.sliding_window_pattern: not one flag per layer");
-  const std::vector<int> n_kv = per_layer(m, "attention.head_count_kv", layers);
-  const std::vector<int> inter = per_layer(m, "feed_forward_length", layers);
+  c.layers = gguf_layers(m, layers, file.tensor("rope_freqs.weight"), "Gemma 4");
+  const std::vector<int> inter = per_layer(m, "feed_forward_length", layers, "Gemma 4");
   for (int i = 0; i < layers; ++i) {
-    if (!pattern[size_t(i)].is_boolean())
-      throw std::runtime_error("GGUF gemma4.attention.sliding_window_pattern: not one flag per layer");
-    Layer l;
-    l.sliding = pattern[size_t(i)].get<bool>();
-    l.n_kv = n_kv[size_t(i)];
-    l.head_dim = l.sliding ? hd_swa : hd_full;
-    l.rot_dim = l.sliding ? rot_swa : rot_full;
-    l.theta = l.sliding ? theta_swa : theta;
+    Layer& l = c.layers[size_t(i)];
     l.inter = inter[size_t(i)];
     const bool shared = i >= layers - shared_kv;
     l.v_from_k = !shared && !file.tensor("blk." + std::to_string(i) + ".attn_v.weight");
@@ -233,10 +176,9 @@ Config read_config(const ModelFile& file) {
     if (l.moe && c.n_experts == 0) throw std::runtime_error("GGUF Gemma 4 router without gemma4.expert_count");
     if (l.sliding && l.v_from_k) throw std::runtime_error("Gemma 4 sliding layer without a v projection");
     if (c.n_heads % l.n_kv) throw std::runtime_error("Gemma 4 query heads not a multiple of a layer's K/V heads");
-    c.layers.push_back(l);
   }
   share_kv(&c, layers - shared_kv);
-  validate(c, hd_full, hd_swa);
+  validate(c);
   return c;
 }
 
@@ -251,28 +193,7 @@ std::string gguf_name(const std::string& name) {
   };
   for (const auto& [c, f] : kPerLayer)
     if (name == c) return f;
-  const size_t dot = name.find('.', 8);  // "target.L<i>."
-  const std::string layer = "blk." + name.substr(8, dot - 8) + ".";
-  const std::string_view suffix = std::string_view(name).substr(dot + 1);
-  if (suffix == "attn.post_norm") return layer + "post_attention_norm.weight";
-  if (suffix == "mlp.post_norm") return layer + "post_ffw_norm.weight";
-  if (suffix == "layer_scalar") return layer + "layer_output_scale.weight";
-  if (suffix == "per_layer.gate") return layer + "inp_gate.weight";
-  if (suffix == "per_layer.proj") return layer + "proj.weight";
-  if (suffix == "per_layer.post_norm") return layer + "post_norm.weight";
-  // a layer with experts: the dense MLP's norm after it, the experts' and the router's tensors
-  static const std::pair<std::string_view, const char*> kMoe[] = {
-      {"mlp.post_norm_1", "post_ffw_norm_1.weight"},  {"moe.norm", "pre_ffw_norm_2.weight"},
-      {"moe.post_norm", "post_ffw_norm_2.weight"},    {"moe.router", "ffn_gate_inp.weight"},
-      {"moe.router_in", "ffn_gate_inp.scale"},        {"moe.expert_scale", "ffn_down_exps.scale"},
-      {"moe.gate_up", "ffn_gate_up_exps.weight"},     {"moe.gate", "ffn_gate_exps.weight"},
-      {"moe.up", "ffn_up_exps.weight"},               {"moe.down", "ffn_down_exps.weight"},
-  };
-  for (const auto& [c, f] : kMoe)
-    if (suffix == c) return layer + f;
-  // "post_norm" is the MLP's own norm before it (Hugging Face's pre_feedforward_layernorm)
-  if (const char* mapped = gguf_dense_layer_name(suffix, "ffn_norm.weight")) return layer + mapped;
-  throw std::out_of_range("unknown Gemma 4 GGUF tensor: " + name);
+  return gguf_layer_name(name, "target.L");
 }
 
 class Gemma4 final : public Model {
@@ -308,7 +229,9 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
   AssistantTarget at;
   drafters::MtpHooks hooks{};
   hooks.claims = [&c](const nlohmann::json& h) { return is_assistant(h, c.hidden, c.vocab); };
-  hooks.build = [this, &file, &at](int companion) { return build_assistant(tables_, file, companion, at); };
+  hooks.build = [this, &file, &target, &at](int companion) {
+    return build_assistant(tables_, file, companion, target, at);
+  };
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, &hooks, /*has_dv=*/false, &unclaimed);
   if (!unclaimed.empty())
@@ -354,20 +277,11 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
   for (size_t i = 0; i < c.layers.size(); ++i) {
     const Layer& l = c.layers[i];
     const std::string p = "target.L" + std::to_string(i) + ".";
-    AttnBlockSpec a{H, c.n_heads, l.n_kv, l.head_dim, l.rot_dim, FLYX_GATE_NONE, l.theta, 0.0, c.eps};
-    a.window = l.sliding ? c.window : 0;
-    if (!l.sliding) a.rope.kind = FLYX_ROPE_PROPORTIONAL;
-    a.scale = 1.f;
-    a.v_from_k = l.v_from_k;
-    a.post_norm = true;
-    a.v_norm = l.kv_source < 0;  // a shared layer's v is its source's, normed there
-    if (l.kv_source >= 0) a.kv_from = T.blocks[size_t(attn_of[size_t(l.kv_source)])].attn.kv;
-    attn_of[i] = T.attn_block(p, a, n);
+    const int kv_from = l.kv_source < 0 ? -1 : T.at(attn_of[size_t(l.kv_source)]).attn.kv;
+    attn_of[i] = attention_block(T, p, l, H, c.n_heads, c.window, c.eps, kv_from, n);
     layers_.push_back(attn_of[i]);
-    const int mlp = T.mlp_block(p, H, l.inter, 0.0, c.eps, n);
-    flyx_mlp_block& f = T.blocks[size_t(mlp)].mlp;
-    f.act = FLYX_MOE_GELU_TANH;
-    f.has_post_norm = 1;
+    const int mlp = mlp_block(T, p, H, l.inter, c.eps, n);
+    flyx_mlp_block& f = T.at(mlp).mlp;
     if (P) {  // Hugging Face's per_layer_input_gate, per_layer_projection and post_per_layer_input_norm
       f.has_per_layer = 1;
       f.per_layer_input = per_layer_;
@@ -377,24 +291,16 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
       f.per_layer_norm = T.norm(n(p + "per_layer.post_norm"), H, 0.0, c.eps);
     }
     if (!l.moe) {
-      f.post_norm = T.norm(n(p + "mlp.post_norm"), H, 0.0, c.eps);
-      f.has_out_scale = 1;
-      f.out_scale = T.weight(n(p + "layer_scalar"), {1});
+      end_dense_layer(T, mlp, p, H, c.eps, n);
       layers_.push_back(mlp);
     } else {
       f.post_norm = T.norm(n(p + "mlp.post_norm_1"), H, 0.0, c.eps);
       layers_.push_back(moe_block(p, c, mlp, n));
     }
     shared_.resize(layers_.size(), l.kv_source >= 0);
-    const flyx_attn_block& ab = T.blocks[size_t(layers_[layers_.size() - 2])].attn;
-    (l.sliding ? at.kv_sliding : at.kv_full) = ab.kv;  // its last layer of each kind's, by the end
-    (l.sliding ? at.n_kv_sliding : at.n_kv_full) = l.n_kv;
-    (l.sliding ? at.hd_sliding : at.hd_full) = l.head_dim;
+    // its last layer of each kind's, by the end, is what its assistant reads
+    (l.sliding ? at.sliding : at.full) = TargetKv{T.at(attn_of[i]).attn.kv, l.n_kv, l.head_dim};
   }
-  at.hidden = H;
-  at.vocab = c.vocab;
-  at.embed = embed_;
-  at.head = head_;
   at.window = c.window;
   target.embed = embed_;
   target.head = head_;
