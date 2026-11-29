@@ -515,19 +515,21 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
            false;
   files->clear();
   // .flyx files at the top of the repository, a quantization each (flyx pack's): chosen by the quantization their
-  // names carry, as GGUFs are, one file at each step or the name is ambiguous.
+  // names carry, as GGUFs are, one file at each step or the name is ambiguous. Files in directories are no tiers: a
+  // repository with none at its top serves its one .flyx file to a name without a quantization, and nothing else.
   std::vector<const RepoFile*> tiers;
   for (const RepoFile* f : flyx)
     if (f->path.find('/') == std::string::npos) tiers.push_back(f);
-  auto flyx_listing = [&] {
+  const std::vector<const RepoFile*>& unnamed = tiers.empty() ? flyx : tiers;  // what a name without one picks from
+  auto flyx_listing = [&](const std::vector<const RepoFile*>& listed) {
     std::string s;
-    for (const RepoFile* f : tiers) {
+    for (const RepoFile* f : listed) {
       const std::string q = quant_in_name(f->path);
       s += "\n  " + r.id + ":" + (q.empty() ? detail::base_name(f->path) : q) + "  (" + detail::format_gb(f->size) + ")";
     }
     return s;
   };
-  if (!name.quant.empty() && !tiers.empty()) {
+  if (!name.quant.empty() && !flyx.empty()) {
     const std::string want = detail::lower(name.quant);
     // The files a step matches: its file name, else its quantization, else a tag its quantization ends with
     // ("IQ3_XXS" for a lone UD-IQ3_XXS).
@@ -545,7 +547,9 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
                kSep.find(q[q.size() - want.size() - 1]) != std::string_view::npos;
       });
     if (pick.empty())
-      return *err = r.id + " has no .flyx file for \"" + name.quant + "\"; it has:" + flyx_listing(), false;
+      return *err = r.id + " has no .flyx file for \"" + name.quant + "\"" +
+                    (tiers.empty() ? std::string(" at its top") : "; it has:" + flyx_listing(tiers)),
+             false;
     if (pick.size() > 1) {
       std::string which;
       for (const RepoFile* f : pick) which += "\n  " + r.id + ":" + f->path;
@@ -554,12 +558,12 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
     files->push_back(*pick[0]);
     return true;
   }
-  if (flyx.size() == 1) {
-    files->push_back(*flyx[0]);
+  if (unnamed.size() == 1) {
+    files->push_back(*unnamed[0]);
     return true;
   }
-  if (flyx.size() > 1)
-    return *err = r.id + " holds several .flyx files: name one (" + r.id + ":QUANT):" + flyx_listing(), false;
+  if (unnamed.size() > 1)
+    return *err = r.id + " holds several .flyx files: name one (" + r.id + ":QUANT):" + flyx_listing(unnamed), false;
   return *err = r.id + ": no model flyx reads there (a GGUF file, a drafter's config.json and safetensors, a .flyx file)",
          false;
 }

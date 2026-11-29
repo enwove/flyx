@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
   }
   bool staged_left = false;
   for (const auto& e : std::filesystem::directory_iterator(scratch))
-    staged_left = staged_left || e.path().filename().string().find(".partial") != std::string::npos;
+    staged_left = staged_left || e.path().filename().string().starts_with(".flyx-pack-");
   check(!staged_left, "no staging file left beside the files written");
 
   {  // what the writer refuses
@@ -157,6 +157,12 @@ int main(int argc, char** argv) {
     check(g.add(dir + "/peft_qwen35", &err, {}, ModelFile::CompanionRole::Lora), "a LoRA adapter beside it: " + err);
     check(!modelfile::write_packed(g, {}, out, &err) && err.find("drafter or a projector") != std::string::npos,
           "a LoRA adapter beside it: refused (" + err + ")");
+    json deep = json::object();
+    for (int i = 0; i < 63; ++i) deep = json{{"x", deep}};  // 64 deep: 65 in the header, beyond what its reader reads
+    ModelFile plain;
+    check(plain.open(dir + "/tiny_gguf.gguf", &err) && !modelfile::write_packed(plain, {{"recommended", deep}}, out, &err) &&
+              err.find("nested") != std::string::npos,
+          "a header nested deeper than its reader reads: refused (" + err + ")");
     check(!std::filesystem::exists(out), "nothing written when refused");
   }
 
@@ -183,6 +189,24 @@ int main(int argc, char** argv) {
           "requires \"gguf\" without a GGUF's header: refused (" + err + ")");
     check(!opens("{" + gguf_head + R"(, "tensors": {}, "bundled": []})", 1) && err.find("not packed") != std::string::npos,
           "bundled files in a file not packed from a GGUF: refused (" + err + ")");
+    const std::string q8 = R"("dtype": "ggml_q8_0", "shape": [1, 32], "nbytes": 34)";
+    check(!opens("{" + gguf_head + R"(, "requires": ["gguf"], "tensors": {"w": {)" + q8 + R"(, "offset": 0.5}}})", 2) &&
+              err.find("not a non-negative integer") != std::string::npos,
+          "an offset that is no integer: refused (" + err + ")");
+    check(!opens("{" + gguf_head + R"(, "requires": ["gguf"], "tensors": {"w": {"dtype": "ggml_q8_0", )"
+                                   R"("shape": [1.9, 32], "offset": 0, "nbytes": 34}}})", 2),
+          "a dimension that is no integer: refused (" + err + ")");
+    check(!opens("{" + gguf_head + R"(, "requires": ["gguf"], "tensors": {"w": {)" + q8 + R"(, "offset": 32}}})", 2) &&
+              err.find("not 256-byte aligned") != std::string::npos,
+          "a packed tensor off its alignment: refused (" + err + ")");
+    check(!opens("{" + gguf_head + R"(, "requires": ["gguf"], "tensors": {"a": {)" + q8 + R"(, "offset": 0}, )"
+                                   R"("b": {)" + q8 + R"(, "offset": 0}}})", 2) &&
+              err.find("overlaps") != std::string::npos,
+          "two packed tensors over one byte: refused (" + err + ")");
+    check(!opens("{" + gguf_head + R"(, "requires": ["gguf"], "tensors": {"a": {)" + q8 + R"(, "offset": 0}}, )"
+                                   R"("blobs": {"b": {"offset": 0, "nbytes": 4}}})", 2) &&
+              err.find("overlaps") != std::string::npos,
+          "a packed blob over a tensor: refused (" + err + ")");
     check(!opens("{" + gguf_head + R"(, "requires": ["gguf"], "tensors": {}, "bundled": [{"role": "lora", "header": {}, )"
                                    R"("tensors": {}}]})", 2),
           "a bundled file of a role other than a drafter's or a projector's: refused (" + err + ")");
@@ -204,6 +228,9 @@ int main(int argc, char** argv) {
                                        R"("header": {"arch": "clip"}, "tensors": {}}]})";
     write_file(path, flyx_file(with_projector, data, with_projector.size(), 2));
     check(packed_peek(path).projector && packed_peek(path).drafters.empty(), "peek: a bundled projector");
+    const std::string not_packed = "{" + gguf_head + R"(, "tensors": {}})";
+    write_file(path, flyx_file(not_packed, data, not_packed.size(), 1));
+    check(!packed_peek(path).packed, "peek: a \"gguf\" key without \"requires\": [\"gguf\"] is no packed file's");
     const std::string odd = "{" + gguf_head + R"(, "requires": ["gguf"], "tensors": {}, "bundled": [{"role": 1, )"
                             R"("header": {"arch": 2}}, {"role": "drafter", "header": {"arch": "dflash", "gguf": )"
                             R"({"dflash.has_markov_context": "yes"}}}]})";
@@ -217,6 +244,17 @@ int main(int argc, char** argv) {
     }
     check(!threw && peeked.packed && peeked.drafters == std::vector<std::string>{"dflash2"},
           "peek: fields of the wrong type read as absent, nothing thrown");
+    // A companion in the other's place: a projector given as a drafter, a drafter as the projector.
+    const std::string projector = R"({"arch": "clip", "tensors": {}})";
+    write_file(path, flyx_file(projector, data, projector.size(), 1));
+    ModelFile roles;
+    check(roles.open(dir + "/tiny_gguf.gguf", &err) && !roles.add(path, &err, {}, ModelFile::CompanionRole::Drafter) &&
+              err.find("a vision projector, not a drafter") != std::string::npos,
+          "a projector given as a drafter: refused (" + err + ")");
+    check(!roles.add(dir + "/tiny_draft_q8.gguf", &err, {}, ModelFile::CompanionRole::Projector) &&
+              err.find("not a vision projector") != std::string::npos,
+          "a drafter given as the projector: refused (" + err + ")");
+    check(roles.add(path, &err, {}, ModelFile::CompanionRole::Projector), "a projector as the projector: " + err);
     write_file(path, flyx_file(bundles, data, bundles.size(), 2));
     ModelFile g;
     check(g.open(dir + "/tiny_gguf.gguf", &err) && !g.add(path, &err) && err.find("as the model") != std::string::npos,

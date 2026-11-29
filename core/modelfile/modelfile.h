@@ -110,6 +110,9 @@ struct GgufPeek {
   std::vector<std::string> base_models;
 };
 std::string gguf_header_path(const std::string& path);  // shard 1 for a split GGUF
+// The files a GGUF read in `parts` parts (its header's source.shards; 1 for a single file, whatever its name says)
+// is read from, in order: as read_gguf opens them.
+std::vector<std::string> gguf_part_paths(const std::string& path, int parts);
 GgufPeek gguf_peek(const std::string& path, const PathAllowFn& allow_path = {});
 // A bounded prefix supplied by a Hub range request. An incomplete metadata table leaves valid false.
 GgufPeek gguf_peek_prefix(std::string prefix);

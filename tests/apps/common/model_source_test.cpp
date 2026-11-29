@@ -14,7 +14,6 @@
 
 #include "apps/common/model_source.h"
 #include "core/modelfile/readers.h"
-#include "core/modelfile/readers.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/os/path.h"

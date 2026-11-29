@@ -1,4 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -21,6 +22,7 @@ constexpr char kOldMagic[8] = {'F', 'A', 'S', 'T', 'E', 'S', 'T', '\0'};
 // build reads; a build that reads format 1 only refuses the others.
 constexpr uint32_t kPlainFormat = 1, kRequiresFormat = 2;
 constexpr size_t kAlignData = 4096;
+constexpr uint64_t kAlignEntry = 256;  // where each tensor and blob starts (fileformat.py's ALIGN_ENTRY, write_packed's)
 
 // A dtype by its name in a header; GGML's blocks (a packed GGUF's) by GGML's names.
 constexpr std::pair<const char*, int> kDtypes[] = {
@@ -98,6 +100,7 @@ bool read_header(const uint8_t* p, size_t size, const std::string& path, nlohman
                   std::to_string(kPlainFormat) + " and " + std::to_string(kRequiresFormat),
            false;
   if (*hlen > size - 24) return *err = path + ": truncated header", false;
+  if (*hlen > kMaxFlyxHeaderBytes) return *err = path + ": a header over 64 MiB", false;
   const std::string_view header_sv(reinterpret_cast<const char*>(p + 24), size_t(*hlen));
   if (!interfaces::json_depth_within(header_sv)) return *err = path + ": header JSON nested too deeply", false;
   try {
@@ -122,6 +125,21 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
   const size_t data_start = (24 + size_t(hlen) + kAlignData - 1) / kAlignData * kAlignData;
   const size_t data_size = data_start < size ? size - data_start : 0;
   auto inside = [&](uint64_t off, uint64_t n) { return data_start <= size && off <= data_size && n <= data_size - off; };
+  // A header's numbers of bytes and places are JSON integers (a 2.5 or a "-1" is no place, never rounded to one).
+  auto count = [](const nlohmann::json& j, const std::string& what) -> uint64_t {
+    if (!j.is_number_unsigned()) throw std::runtime_error(what + " is not a non-negative integer");
+    return j.get<uint64_t>();
+  };
+  // Where a packed file's tensors and blobs lie (write_packed's own layout): each at an entry's alignment, no two
+  // over one byte. A file converted from safetensors is read as fileformat.py wrote it.
+  bool packed_layout = false;
+  std::vector<std::pair<uint64_t, std::pair<uint64_t, std::string>>> spans;  // offset -> (bytes, what)
+  auto placed = [&](uint64_t off, uint64_t n, const std::string& what) {
+    if (!packed_layout) return true;
+    if (off % kAlignEntry) return *err = what + ": offset " + std::to_string(off) + " not 256-byte aligned", false;
+    spans.push_back({off, {n, what}});
+    return true;
+  };
   // A header's "tensors" as views into the data: each one inside the file, its size its shape's and dtype's.
   auto read_tensors = [&](const nlohmann::json& ts, ModelFile::Contents* c) -> bool {
     c->names.reserve(ts.size());
@@ -131,8 +149,14 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
       flyx_tensor_view v{};
       c->names.push_back(it.key());
       v.dtype = dtype_of(r.at("dtype").get<std::string>());
-      auto shape = r.at("shape").get<std::vector<int64_t>>();
-      if (v.dtype < 0 || shape.size() > 4) {
+      std::vector<int64_t> shape;
+      for (const auto& d : r.at("shape")) {
+        const uint64_t n = count(d, "tensor " + it.key() + ": a dimension");
+        if (n > uint64_t(std::numeric_limits<int64_t>::max()))
+          throw std::runtime_error("tensor " + it.key() + ": a dimension too large");
+        shape.push_back(int64_t(n));
+      }
+      if (!r.at("shape").is_array() || v.dtype < 0 || shape.size() > 4) {
         *err = "tensor " + it.key() + ": unsupported dtype or rank";
         return false;
       }
@@ -144,8 +168,9 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
         }
         v.shape[i] = shape[i];
       }
-      uint64_t off = r.at("offset").get<uint64_t>();
-      v.nbytes = r.at("nbytes").get<uint64_t>();
+      uint64_t off = count(r.at("offset"), "tensor " + it.key() + ": offset");
+      v.nbytes = count(r.at("nbytes"), "tensor " + it.key() + ": nbytes");
+      if (!placed(off, v.nbytes, "tensor " + it.key())) return false;
       if (!inside(off, v.nbytes)) {
         *err = "tensor " + it.key() + " lies outside the file (truncated download?)";
         return false;
@@ -186,15 +211,13 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
       }
     }
 
-    if (!read_tensors(out->header.at("tensors"), out)) return false;
-
     // A file packed from a GGUF (write_packed): its header is the GGUF reader's, its bundled files companions.
     bool packed = false;
     if (named) {
       auto& r = out->header["requires"];
-      for (auto it = r.begin(); it != r.end();)
-        if (*it == kGgufPart) packed = true, it = r.erase(it);
-        else ++it;
+      const auto kept = std::remove(r.begin(), r.end(), nlohmann::json(kGgufPart));
+      packed = kept != r.end();
+      r.erase(kept, r.end());
       if (r.empty()) out->header.erase("requires");
     }
     if (packed) {
@@ -205,6 +228,8 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
         return false;
       }
     }
+    packed_layout = packed;
+    if (!read_tensors(out->header.at("tensors"), out)) return false;
     if (out->header.contains("bundled")) {
       if (!packed) {
         *err = path + ": \"bundled\" files in a file not packed from a GGUF (\"requires\": [\"gguf\"])";
@@ -236,13 +261,23 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
 
     if (out->header.contains("blobs"))
       for (auto it = out->header["blobs"].begin(); it != out->header["blobs"].end(); ++it) {
-        uint64_t off = it->at("offset").get<uint64_t>(), n = it->at("nbytes").get<uint64_t>();
+        const uint64_t off = count(it->at("offset"), "blob " + it.key() + ": offset"),
+                       n = count(it->at("nbytes"), "blob " + it.key() + ": nbytes");
+        if (!placed(off, n, "blob " + it.key())) return false;
         if (!inside(off, n)) {
           *err = "blob " + it.key() + " lies outside the file (truncated download?)";
           return false;
         }
         out->blobs[it.key()] = {reinterpret_cast<const char*>(p + data_start + off), static_cast<size_t>(n)};
       }
+    std::sort(spans.begin(), spans.end());
+    for (size_t i = 1; i < spans.size(); ++i) {
+      const auto& [prev_off, prev] = spans[i - 1];
+      if (spans[i].first < prev_off + prev.first) {  // both inside the file: no wrap
+        *err = path + ": " + spans[i].second.second + " overlaps " + prev.second;
+        return false;
+      }
+    }
   } catch (const std::exception& e) {  // not JSON, or a description without what every file has
     *err = path + ": bad header: " + e.what();
     return false;
@@ -256,7 +291,7 @@ bool peek_flyx_header(const std::string& path, nlohmann::json* h) {
   if (!f.read(bytes.data(), 24) || !is_flyx(reinterpret_cast<const uint8_t*>(bytes.data()), 24)) return false;
   uint64_t hlen = 0;
   std::memcpy(&hlen, bytes.data() + 16, 8);
-  if (hlen > kPeekHeaderBytes) return false;
+  if (hlen > kMaxFlyxHeaderBytes) return false;
   bytes.resize(24 + size_t(hlen));
   if (!f.read(bytes.data() + 24, std::streamsize(hlen))) return false;
   uint32_t ver;

@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/modelfile/modelfile.h"
 
+#include <algorithm>
 #include <cstdint>
 
 #include "core/modelfile/readers.h"
@@ -92,6 +93,11 @@ bool ModelFile::add(const std::string& path, std::string* err, const PathAllowFn
   if (role == CompanionRole::Lora && !lora) return *err = path + ": not a LoRA adapter", false;
   if (lora && (role == CompanionRole::Drafter || role == CompanionRole::Projector))
     return *err = path + ": LoRA adapter requires --lora", false;
+  // A vision projector (mmproj: every architecture's is a "clip" GGUF) only as one, never as a drafter: the models find
+  // a projector by what it holds, so a file in the other's place would open and be packed under the wrong role.
+  const bool projector = more->c.header.is_object() && more->c.header.value("arch", "") == "clip";
+  if (role == CompanionRole::Drafter && projector) return *err = path + ": a vision projector, not a drafter", false;
+  if (role == CompanionRole::Projector && !projector) return *err = path + ": not a vision projector", false;
   more->role = lora ? CompanionRole::Lora : role;
   c_.header["companions"].push_back(more->c.header);
   companions_.push_back(std::move(more));
@@ -172,6 +178,11 @@ PackedPeek packed_peek(const std::string& path, const PathAllowFn& allow_path) {
   if (allow_path && !allow_path(path)) return out;
   nlohmann::json h;
   if (!modelfile::peek_flyx_header(path, &h) || !h.contains("gguf") || !h["gguf"].is_object()) return out;
+  // A packed file's header requires the "gguf" part (format 2, read_flyx): a "gguf" key alone makes none.
+  const auto requires_ = h.find("requires");
+  if (requires_ == h.end() || !requires_->is_array() ||
+      std::find(requires_->begin(), requires_->end(), nlohmann::json("gguf")) == requires_->end())
+    return out;
   // A string or object field of a header object, empty when it is absent or of another type.
   auto str = [](const nlohmann::json& o, const char* k) {
     const auto it = o.find(k);

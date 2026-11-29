@@ -326,6 +326,13 @@ void choices() {
               err.find("Other-NVFP4.flyx") != std::string::npos,
           ".flyx files: a quantization two files carry is ambiguous (" + err + ")");
     check(picked("Other-NVFP4.flyx") == "Other-NVFP4.flyx", ".flyx files: then named by its file name");
+    // Files in directories only: the one is what a name without a quantization picks, and a quantization finds none.
+    tiers.files = {file("aux/Other-Q8_0.flyx", 1)};
+    check(picked("F16").empty() && err.find("no .flyx file for \"F16\" at its top") != std::string::npos,
+          ".flyx files: none at the top, a quantization finds none (" + err + ")");
+    check(picked("") == "aux/Other-Q8_0.flyx", ".flyx files: none at the top, the one in a directory unnamed");
+    tiers.files = {file("Base-F16.flyx", 1), file("aux/Other-Q8_0.flyx", 1)};
+    check(picked("") == "Base-F16.flyx", ".flyx files: one at the top, a name without a quantization picks it");
   }
   check(flyx::hub::mtp_file(r) && flyx::hub::mtp_file(r)->path == "MTP/mtp-Qwen3.8-27B-Q4_0.gguf", "the MTP file");
   check(flyx::hub::mmproj_file(r) && flyx::hub::mmproj_file(r)->path == "mmproj-F16.gguf", "the mmproj file");

@@ -18,7 +18,6 @@
 #include <vector>
 
 #include "apps/common/model_source.h"
-#include "core/hub/hub.h"
 #include "core/hub/sha256.h"
 #include "core/interfaces/json_depth.h"
 #include "core/interfaces/model.h"
@@ -62,9 +61,11 @@ std::optional<std::string> sha256_of(const std::filesystem::path& path) {
   return h.hex();
 }
 
-// The files a model or companion is made of, by the names they go by: a split GGUF's every part, a drafter
-// directory's every file (relative to it, "/"-separated), else the one file. Never a path of this machine.
-std::vector<std::pair<std::string, std::filesystem::path>> physical_files(const std::string& path) {
+// The files a model or companion read from `path` is made of, by the names they go by: a drafter directory's every
+// file (relative to it, "/"-separated), a GGUF's parts (as many as its header says it was read in: `header`'s
+// source.shards), else the one file. Never a path of this machine.
+std::vector<std::pair<std::string, std::filesystem::path>> physical_files(const std::string& path,
+                                                                          const nlohmann::json& header) {
   const std::filesystem::path p = os::to_path(path);
   std::vector<std::pair<std::string, std::filesystem::path>> out;
   std::error_code ec;
@@ -77,18 +78,13 @@ std::vector<std::pair<std::string, std::filesystem::path>> physical_files(const 
     std::sort(out.begin(), out.end());
     return out;
   }
-  hub::SplitGguf sp;
-  if (hub::parse_split_gguf_name(path, &sp)) {
-    for (int i = 1; i <= sp.count; ++i) {
-      std::string n = std::to_string(i), c = std::to_string(sp.count);
-      n.insert(0, size_t(std::max(0, sp.digits - int(n.size()))), '0');
-      c.insert(0, size_t(std::max(0, sp.digits - int(c.size()))), '0');
-      const std::filesystem::path part = os::to_path(sp.prefix + "-" + n + "-of-" + c + sp.ext);
-      out.push_back({os::from_path(part.filename()), part});
-    }
-    return out;
+  int parts = 1;
+  if (header.is_object() && header.contains("source") && header["source"].is_object()) {
+    const auto it = header["source"].find("shards");
+    if (it != header["source"].end() && it->is_number_integer()) parts = it->get<int>();
   }
-  out.push_back({os::from_path(p.filename()), p});
+  for (const std::string& part : gguf_part_paths(path, parts))
+    out.push_back({os::from_path(os::to_path(part).filename()), os::to_path(part)});
   return out;
 }
 
@@ -127,7 +123,10 @@ int run(int argc, char** argv) {
   if (!recommended_file.empty()) {
     std::ifstream f(os::to_path(recommended_file), std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (!f.is_open() || !interfaces::json_depth_within(text)) bad_usage(recommended_file + ": not a JSON object");
+    // It goes one level down in the header, which its reader takes kMaxJsonDepth deep.
+    if (!f.is_open()) bad_usage(recommended_file + ": not a JSON object");
+    if (!interfaces::json_depth_within(text, interfaces::kMaxJsonDepth - 1))
+      bad_usage(recommended_file + ": nested more than " + std::to_string(interfaces::kMaxJsonDepth - 1) + " deep");
     const nlohmann::json r = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
     if (!r.is_object()) bad_usage(recommended_file + ": not a JSON object");
     extra["recommended"] = r;
@@ -154,16 +153,16 @@ int run(int argc, char** argv) {
     std::fprintf(stderr, "error: %s is packed already\n", fetched.model.c_str());
     return 1;
   }
-  std::error_code same_ec;
-  if (std::filesystem::equivalent(os::to_path(fetched.model), os::to_path(out), same_ec)) {
-    std::fprintf(stderr, "error: %s is the model itself\n", out.c_str());
-    return 1;
-  }
   nlohmann::json files = nlohmann::json::array();
   bool read_all = true;
-  auto packed_file = [&](const std::string& role, const std::string& path, const std::string& source) {
+  // Every file read for the output: what it must not be (the recommendation's file was read and closed already).
+  std::vector<std::filesystem::path> inputs;
+  if (!recommended_file.empty()) inputs.push_back(os::to_path(recommended_file));
+  auto packed_file = [&](const std::string& role, const std::string& path, const std::string& source,
+                         const nlohmann::json& header) {
     std::fprintf(stderr, "pack: %s %s\n", role.c_str(), source.c_str());
-    for (const auto& [name, physical] : physical_files(path)) {
+    for (const auto& [name, physical] : physical_files(path, header)) {
+      inputs.push_back(physical);
       const auto sha = sha256_of(physical);
       if (!sha) {
         std::fprintf(stderr, "error: %s: cannot be read\n", os::from_path(physical).c_str());
@@ -173,7 +172,7 @@ int run(int argc, char** argv) {
       files.push_back({{"role", role}, {"name", name}, {"source", source_name(source)}, {"sha256", *sha}});
     }
   };
-  packed_file("model", fetched.model, model);
+  packed_file("model", fetched.model, model, file.header());
   // drafter_sources lists the model file's own MTP layer first when it has one: the files' sources are its last ones.
   const size_t first_source = fetched.drafter_sources.size() - fetched.drafters.size();
   for (size_t i = 0; i < fetched.drafters.size(); ++i) {
@@ -182,14 +181,14 @@ int run(int argc, char** argv) {
       std::fprintf(stderr, "error: %s\n", err.c_str());
       return 1;
     }
-    packed_file("drafter", path, fetched.drafter_sources[first_source + i].from);
+    packed_file("drafter", path, fetched.drafter_sources[first_source + i].from, file.header()["companions"].back());
   }
   if (!fetched.mmproj.empty()) {
     if (!file.add(fetched.mmproj, &err, {}, ModelFile::CompanionRole::Projector)) {
       std::fprintf(stderr, "error: %s\n", err.c_str());
       return 1;
     }
-    packed_file("projector", fetched.mmproj, fetched.mmproj_source);
+    packed_file("projector", fetched.mmproj, fetched.mmproj_source, file.header()["companions"].back());
   }
   // As the engine opens it: a file the engine would refuse is not written.
   interfaces::ModelOptions as_loaded;  // with the drafter it recommends, as the engine would load it (apply_recommended)
@@ -201,6 +200,13 @@ int run(int argc, char** argv) {
     as_loaded.drafter = d.get<std::string>();
   }
   if (!read_all) return 1;
+  for (const auto& input : inputs) {
+    std::error_code same_ec;
+    if (std::filesystem::equivalent(input, os::to_path(out), same_ec)) {
+      std::fprintf(stderr, "error: %s is a file it is packed from\n", out.c_str());
+      return 1;
+    }
+  }
   const auto opened = interfaces::open_model(file, as_loaded, &err);
   if (!opened) {
     std::fprintf(stderr, "error: %s does not open as a model%s: %s\n", model.c_str(),

@@ -83,8 +83,8 @@ struct Bundled {
   ModelFile::Contents c;
 };
 bool is_flyx(const uint8_t* data, size_t size);
-// The largest header a .flyx file's peek reads (peek_flyx_header), and so the largest one flyx pack writes.
-inline constexpr uint64_t kPeekHeaderBytes = uint64_t(64) << 20;
+// The largest header a .flyx file has: what its reader, its peek (peek_flyx_header) and flyx pack take and write.
+inline constexpr uint64_t kMaxFlyxHeaderBytes = uint64_t(64) << 20;
 // The views read through `file` too (file, file_offset, read_at), as the GGUF reader's: a table placed on disk.
 bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::Contents* out, std::string* err,
                std::vector<Bundled>* bundled = nullptr);

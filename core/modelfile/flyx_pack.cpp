@@ -2,13 +2,15 @@
 // A .flyx file packed from a GGUF (flyx pack): what the GGUF reader read of a model and of the files beside it, written
 // out so that reading the packed file gives the same Contents (flyx_format.cpp takes "gguf" off "requires" and the
 // bundled files off the header).  The blocks are copied byte for byte; nothing is converted.
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <random>
 #include <string_view>
 #include <vector>
 
+#include "core/interfaces/json_depth.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
@@ -102,52 +104,70 @@ bool write_packed(const ModelFile& file, const nlohmann::json& extra, const std:
 
   const std::string text = header.dump();
   const uint64_t hlen = text.size();
-  if (hlen > kPeekHeaderBytes)
+  if (hlen > kMaxFlyxHeaderBytes)
     return *err = path + ": a header of " + std::to_string(hlen) + " bytes, over 64 MiB", false;
+  if (!interfaces::json_depth_within(text))  // what its reader would refuse (read_header)
+    return *err = path + ": a header nested more than " + std::to_string(interfaces::kMaxJsonDepth) + " deep", false;
   const uint64_t data_start = pad(24 + hlen, kAlignData);
 
   const std::filesystem::path target = os::to_path(path);
-  // Staged beside it under a name of this writer's own (two packs to one path never write one file, and a file there
-  // already is left alone), removed unless renamed into place.
-  std::filesystem::path staged = target;
-  staged += ".partial-" + std::to_string(os::process_id()) + "-" + std::to_string(std::random_device{}());
+  // Staged beside it under a short name of this writer's own, created only where nothing is (two packs to one path
+  // never write one file, a file there is never truncated or removed, and the name adds no length to a long path),
+  // removed unless renamed into place.
   struct Staging {
     std::filesystem::path path;
+    std::FILE* f = nullptr;
     bool placed = false;
     ~Staging() {
+      if (f) std::fclose(f);
       std::error_code ignored;
-      if (!placed) std::filesystem::remove(path, ignored);
+      if (!path.empty() && !placed) std::filesystem::remove(path, ignored);
     }
   };
-  std::error_code ec;
-  if (std::filesystem::exists(staged, ec) || ec) return *err = path + ": " + os::from_path(staged) + " is there", false;
-  Staging staging{staged};
+  Staging staging;
+  std::random_device rd;
+  for (int attempt = 0; attempt < 16 && !staging.f; ++attempt) {
+    char name[40];
+    std::snprintf(name, sizeof(name), ".flyx-pack-%08x%08x.tmp", unsigned(rd()), unsigned(rd()));
+    const std::filesystem::path p = target.parent_path() / name;
+#ifdef _WIN32
+    std::FILE* f = _wfopen(p.c_str(), L"wbx");  // "x": fails where a file is
+#else
+    std::FILE* f = std::fopen(p.c_str(), "wbx");
+#endif
+    if (f) staging.path = p, staging.f = f;
+  }
+  if (!staging.f) return *err = path + ": cannot create a file beside it to write into", false;
+  const std::filesystem::path& staged = staging.path;
   {
-    std::ofstream f(staged, std::ios::binary | std::ios::trunc);
-    if (!f) return *err = path + ": cannot write " + os::from_path(staged), false;
+    std::FILE* f = staging.f;
+    bool ok = true;
+    auto put = [&](const void* bytes, size_t n) { ok = ok && std::fwrite(bytes, 1, n, f) == n; };
     const uint32_t version = kRequiresFormat, reserved = 0;
-    f.write("FLYX\0\0\0\0", 8);
-    f.write(reinterpret_cast<const char*>(&version), 4);
-    f.write(reinterpret_cast<const char*>(&reserved), 4);
-    f.write(reinterpret_cast<const char*>(&hlen), 8);
-    f << text;
+    put("FLYX\0\0\0\0", 8);
+    put(&version, 4);
+    put(&reserved, 4);
+    put(&hlen, 8);
+    put(text.data(), text.size());
     uint64_t at = 24 + hlen;
     const std::vector<char> zeros(kAlignData, '\0');
     auto zero_to = [&](uint64_t to) {
       for (; at < to; at += std::min<uint64_t>(to - at, zeros.size()))
-        f.write(zeros.data(), std::streamsize(std::min<uint64_t>(to - at, zeros.size())));
+        put(zeros.data(), size_t(std::min<uint64_t>(to - at, zeros.size())));
     };
     for (const auto& piece : data.pieces) {
       zero_to(data_start + piece.offset);
       constexpr size_t kChunk = size_t(64) << 20;  // the mapping read a piece at a time
       for (size_t o = 0; o < piece.bytes.size(); o += kChunk)
-        f.write(piece.bytes.data() + o, std::streamsize(std::min(kChunk, piece.bytes.size() - o)));
+        put(piece.bytes.data() + o, std::min(kChunk, piece.bytes.size() - o));
       at += piece.bytes.size();
     }
     zero_to(data_start + data.end);
-    f.close();
-    if (!f) return *err = path + ": writing " + os::from_path(staged) + " failed", false;  // a disk that filled
+    staging.f = nullptr;
+    ok = std::fclose(f) == 0 && ok;
+    if (!ok) return *err = path + ": writing " + os::from_path(staged) + " failed", false;  // a disk that filled
   }
+  std::error_code ec;
   std::filesystem::rename(staged, target, ec);
   if (ec) return *err = path + ": " + ec.message(), false;
   staging.placed = true;
