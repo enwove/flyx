@@ -466,9 +466,13 @@ struct ChatTemplate::Impl {
   }
 
   // The generation prompt, from a one-message conversation rendered with and without it: what the template appends
-  // to open the reply.  The conversation ends where `text` ends with it.
-  std::optional<size_t> probe_conversation_end(const std::vector<ojson>& tools, const ChatOptions& opt,
-                                               const RenderedChat& rendered, bool* in_reasoning) const {
+  // to open the reply.  The conversation ends where `text` ends with it.  After tool results a template may open the
+  // reply otherwise (Gemma 4: the reply goes on in the model's turn, its thought reopened): there the conversation
+  // ends where it does rendered without one, if the rest is the template's own text.
+  std::optional<size_t> probe_conversation_end(const Conversation& conv, const RenderedChat& rendered,
+                                               bool* in_reasoning) const {
+    const std::vector<ojson>& tools = conv.tools;
+    const ChatOptions& opt = conv.opt;
     const std::string& text = rendered.text;
     if (!opt.add_generation_prompt) return text.size();
     std::optional<std::string> gen;
@@ -514,12 +518,21 @@ struct ChatTemplate::Impl {
     }
     std::optional<size_t> end;
     if (gen && text.ends_with(*gen)) end = text.size() - gen->size();
-    // Never scan untrusted message text if the 1-message probe did not match: only check a trailing template literal.
+    const auto& lit = rendered.literal;
+    const bool literal_tail = !lit.empty() && lit.back().end == text.size();
+    if (!end && literal_tail && !conv.msgs.empty() && conv.msgs.back().role == "tool") {
+      RenderedChat without;
+      std::string ignored;
+      if (render(conv, conv.msgs.size(), false, &without, &ignored) && text.size() > without.text.size() &&
+          text.starts_with(without.text) && lit.back().begin <= without.text.size())
+        end = without.text.size();
+    }
+    // Never scan untrusted message text if no probe matched: only check a trailing template literal.
     std::string_view tail;
     if (end) {
-      tail = std::string_view(*gen);
-    } else if (!rendered.literal.empty() && rendered.literal.back().end == text.size()) {
-      tail = std::string_view(text).substr(rendered.literal.back().begin);
+      tail = std::string_view(text).substr(*end);
+    } else if (literal_tail) {
+      tail = std::string_view(text).substr(lit.back().begin);
     }
     *in_reasoning = chat->opens_reasoning(tail);
     return end;
@@ -631,19 +644,7 @@ struct ChatTemplate::Impl {
     const auto& msgs = conv.msgs;
     const std::string& text = out->text;
     const size_t n = msgs.size();
-    std::optional<size_t> end = probe_conversation_end(conv.tools, conv.opt, *out, &out->in_reasoning);
-    // Tool results whose generation prompt is not a user turn's (Gemma 4: the reply goes on in the model's turn, its
-    // thought reopened): the conversation rendered without one, where the rest is the template's own text.
-    if (!end && conv.opt.add_generation_prompt && n > 0 && msgs.back().role == "tool") {
-      RenderedChat r;
-      std::string ignored;
-      const auto& lit = out->literal;
-      if (render(conv, n, false, &r, &ignored) && text.size() > r.text.size() && text.starts_with(r.text) &&
-          !lit.empty() && lit.back().begin <= r.text.size() && lit.back().end == text.size()) {
-        end = r.text.size();
-        out->in_reasoning = chat->opens_reasoning(std::string_view(text).substr(*end));
-      }
-    }
+    const std::optional<size_t> end = probe_conversation_end(conv, *out, &out->in_reasoning);
     if (end) out->conversation_end = *end;
 
     // Branch points, where a later request is likely to continue or diverge:
