@@ -1611,7 +1611,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         p.table_scale = q.table_scale;
         p.proj_scale = q.proj_scale;
         p.mix = q.mix;
-        expect(q.dim > 0 && q.layers > 0 && q.hidden == d.hidden, "a per-layer input block's dimensions");
+        expect(q.dim > 0 && q.layers > 0 && q.hidden == d.hidden && q.norm.w >= 0,
+               "a per-layer input block's dimensions, or its norm without a weight");
         put_block(m, i, std::move(p));
         break;
       }

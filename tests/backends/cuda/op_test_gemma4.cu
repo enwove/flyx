@@ -8,10 +8,12 @@
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "ops/activation/ref.h"
+#include "ops/draft/ref.h"
 #include "ops/dtype/ggml.h"
 #include "ops/dtype/ref.h"
 #include "ops/moe/ref.h"
 #include "ops/norm/ref.h"
+#include "ops/per_layer/ref.h"
 #include "ops/rope/ref.h"
 
 namespace flyx::optest {
@@ -205,21 +207,19 @@ void prefill_512_case() {
 }
 
 // Per-layer inputs (E2B, E4B): each of a row's layers' dim-wide slices normed alone, the table row times its scale
-// added, the sum times the mix; a row alone gives a pass's bits.
+// added, the sum times the mix (ops::per_layer_input_row, on the float32 values the kernel takes); a row alone gives
+// a pass's bits.
 void per_layer_inputs_case() {
   const int rows = 5, layers = 3, dim = 256, W = layers * dim, ldy = W + 3, ldp = W;
   seed("gemma4_per_layer_inputs", rows, layers, dim);
-  const Vec y = randv(size_t(rows) * ldy, 3.0), t = randv(size_t(rows) * ldp, 1.0), w = randv(dim, 0.5);
+  Vec y = randv(size_t(rows) * ldy, 3.0), t = randv(size_t(rows) * ldp, 1.0), w = randv(dim, 0.5);
+  for (Vec* v : {&y, &t, &w})
+    for (double& e : *v) e = float(e);
   const float ts = 16.f, mix = 0.70710677f, eps = 1e-6f;
-  Vec want(size_t(rows) * ldp), normed(dim);
+  Vec want(size_t(rows) * ldp);
   for (int r = 0; r < rows; ++r)
-    for (int l = 0; l < layers; ++l) {
-      Vec ys(y.begin() + ptrdiff_t(r) * ldy + l * dim, y.begin() + ptrdiff_t(r) * ldy + (l + 1) * dim);
-      for (double& v : ys) v = float(v);
-      ops::rmsnorm(ys.data(), w.data(), dim, eps, 0.0, normed.data());
-      for (int k = 0; k < dim; ++k)
-        want[size_t(r) * ldp + l * dim + k] = (normed[k] + float(t[size_t(r) * ldp + l * dim + k]) * ts) * mix;
-    }
+    ops::per_layer_input_row(&y[size_t(r) * ldy], &t[size_t(r) * ldp], layers, dim, w.data(), 0.0, eps, ts, mix,
+                             &want[size_t(r) * ldp]);
   float *dy = up(y), *dp = up(t), *dp1 = up(Vec(t.begin(), t.begin() + ldp)), *dw = up(w);
   per_layer_inputs(dy, ldy, dp, ldp, layers, dim, dw, 0.f, eps, ts, mix, rows, 0);
   per_layer_inputs(dy, ldy, dp1, ldp, layers, dim, dw, 0.f, eps, ts, mix, 1, 0);
@@ -231,7 +231,7 @@ void per_layer_inputs_case() {
     CK(cudaFree(q));
 }
 
-// An MLP's per-layer gate: g = act(g) * p, GELU (tanh) and SiLU.
+// An MLP's per-layer gate: g = act(g) * p, GELU (tanh) and SiLU (ops::per_layer_gate).
 void per_layer_gate_case() {
   const int rows = 6, dim = 256, ldg = 300, ldp = 1024;
   seed("gemma4_per_layer_gate", rows, dim);
@@ -242,7 +242,7 @@ void per_layer_gate_case() {
     for (int r = 0; r < rows; ++r)
       for (int k = 0; k < dim; ++k) {
         const double v = float(g[size_t(r) * ldg + k]);
-        want[size_t(r) * ldg + k] = ops::glu_act(act, v) * float(p[size_t(r) * ldp + k]);
+        want[size_t(r) * ldg + k] = ops::per_layer_gate(act, v, float(p[size_t(r) * ldp + k]));
       }
     float *dg = up(g), *dp = up(p);
     per_layer_gate(dg, ldg, dp, ldp, dim, act, rows, 0);
@@ -254,8 +254,8 @@ void per_layer_gate_case() {
   }
 }
 
-// The assistant's clustered head (E2B, E4B): its clusters' tokens in turn, each scored against the bf16 head in
-// float32, the chosen positions mapped back to tokens.
+// The assistant's clustered head (E2B, E4B): its clusters' tokens in turn (ops::cluster_candidates), each scored
+// against the bf16 head in float32, the chosen positions mapped back to tokens.
 void cluster_head_case() {
   const int V = 512, H = 64, clusters_n = 16, top_k = 4, per = V / clusters_n, C = top_k * per;
   seed("gemma4_cluster_head", V, H, clusters_n);
@@ -271,15 +271,15 @@ void cluster_head_case() {
   CK(cudaMemcpy(dcl, clusters.data(), top_k * 4, cudaMemcpyHostToDevice));
   cluster_candidates(dcl, top_k, dorder, per, dcand, 0);
   gather_logits(dh, H, dcand, C, dx, dscore, 0);
-  std::vector<int> cand(C), pos = {5, 0, C - 1}, ids(3);
+  std::vector<int> cand(C), want_cand(C), pos = {5, 0, C - 1}, ids(3);
   CK(cudaMemcpy(cand.data(), dcand, C * 4, cudaMemcpyDeviceToHost));
+  ops::cluster_candidates(clusters.data(), top_k, order.data(), per, want_cand.data());
   CK(cudaMemcpy(dpos, pos.data(), 3 * 4, cudaMemcpyHostToDevice));
   map_ids(dpos, dcand, 3, dids, 0);
   CK(cudaMemcpy(ids.data(), dids, 3 * 4, cudaMemcpyDeviceToHost));
-  bool same = true;
+  bool same = cand == want_cand;
   Vec want(C);
   for (int c = 0; c < C; ++c) {
-    same = same && cand[size_t(c)] == order[size_t(clusters[size_t(c / per)]) * per + c % per];
     double l = 0;
     for (int k = 0; k < H; ++k) l += head[size_t(cand[size_t(c)]) * H + k] * float(x[size_t(k)]);
     want[size_t(c)] = l;

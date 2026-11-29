@@ -62,6 +62,8 @@ struct RefModel {
   std::unordered_set<const flyx_tensor_view*> amxfp8;  // MXFP4 weights whose inputs are MXFP8 (FLYX_ACT_MXFP8)
   std::unordered_set<const flyx_tensor_view*> amxfp8_q8;  // ... MXFP8 in passes of more rows, 8 bits in rounds
   mutable std::unordered_map<int, Vec> cache;
+  // A clustered head's token order (flyx_gemma4_mtp_block token_order) as int32, by weight: checked at open.
+  std::unordered_map<int, std::vector<int32_t>> token_orders;
   int dflash = -1;  // the tapped drafter's block (DFlash2's, DSpine's or EAGLE-4's), -1: none
   int dspark = -1;  // the DSpark drafter block, -1: none
   int dflash_tap_off = 0, dspark_tap_off = 0, total_taps = 0;
@@ -339,25 +341,21 @@ void embed_rows(RefSeq* s, const flyx_embed_block& e, const int32_t* ids, int n,
 }
 
 // Every layer's input of its own (ABI 63, Gemma 4's E2B / E4B): pli[r] = (norm(proj(x[r]) * proj_scale)
-// + table[token[r]] * table_scale) * mix, each layer's dim-wide slice normed alone.
+// + table[token[r]] * table_scale) * mix, each layer's dim-wide slice normed alone (ops::per_layer_input_row).
 void per_layer_inputs(RefSeq* s, const flyx_per_layer_input_block& B) {
   const auto* M = s->m;
-  const int H = B.hidden, P = B.dim, W = B.layers * B.dim;
+  const int H = B.hidden, W = B.layers * B.dim;
   const auto* T = M->w(B.table);
   s->pli.assign(size_t(s->rows) * size_t(W), 0.0);
-  Vec y(static_cast<size_t>(W));
+  Vec y(static_cast<size_t>(W)), table(static_cast<size_t>(W));
   for (int r = 0; r < s->rows; ++r) {
     const int t = s->tok[size_t(r)];
     if (t < 0 || t >= B.vocab) throw std::runtime_error("per-layer inputs: a token outside their table");
     lin(M, B.proj, &s->x[size_t(r) * H], 1, H, W, y.data(), s->rows);
-    double* out = &s->pli[size_t(r) * size_t(W)];
-    for (int l = 0; l < B.layers; ++l) {
-      double* yl = &y[size_t(l) * P];
-      for (int k = 0; k < P; ++k) yl[k] *= double(B.proj_scale);
-      norm(M, B.norm, yl, P, yl);
-    }
-    for (int j = 0; j < W; ++j)
-      out[j] = (y[size_t(j)] + load(T, size_t(t) * W + size_t(j)) * double(B.table_scale)) * double(B.mix);
+    for (double& v : y) v *= double(B.proj_scale);
+    for (int j = 0; j < W; ++j) table[size_t(j)] = load(T, size_t(t) * W + size_t(j));
+    flyx::ops::per_layer_input_row(y.data(), table.data(), B.layers, B.dim, M->vec(B.norm.w).data(), B.norm.offset,
+                                   B.norm.eps, double(B.table_scale), double(B.mix), &s->pli[size_t(r) * size_t(W)]);
   }
 }
 
@@ -727,7 +725,7 @@ void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R, const Vec
     if (B.has_per_layer) {
       const double* pr = &(*pli)[size_t(r) * size_t(W) + size_t(B.per_layer_index) * size_t(P)];
       lin(M, B.per_layer_gate, xr, 1, H, P, pg.data(), R);
-      for (int k = 0; k < P; ++k) pg[size_t(k)] = flyx::ops::glu_act(B.act, pg[size_t(k)]) * pr[k];
+      for (int k = 0; k < P; ++k) pg[size_t(k)] = flyx::ops::per_layer_gate(B.act, pg[size_t(k)], pr[k]);
       lin(M, B.per_layer_proj, pg.data(), 1, P, H, y.data(), R);
       norm(M, B.per_layer_norm, y.data(), H, y.data());
       for (int c = 0; c < H; ++c) xr[c] = residual_add(M, R, xr[c], y[c]);
@@ -1816,18 +1814,29 @@ void gemma4_mtp_attention(RefSeq* s, const flyx_attn_block& B, double* x, int p)
   for (int c = 0; c < H; ++c) x[c] += y[c];
 }
 
-// Element i of an integer tensor (its token order: int32 or int64).
-int32_t token_at(const flyx_tensor_view* t, size_t i) {
+// A clustered head's token order (flyx_gemma4_mtp_block token_order) as int32, checked as the CUDA bind checks it:
+// int32 or int64, one a token, each a token below vocab.
+std::vector<int32_t> token_order_ids(const flyx_tensor_view* t, int vocab) {
+  size_t n = 1;
+  for (int d = 0; d < t->ndim; ++d) n *= size_t(t->shape[d]);
+  if ((t->dtype != FLYX_DT_I32 && t->dtype != FLYX_DT_I64) || n != size_t(vocab))
+    throw std::runtime_error("gemma4_mtp: its token order is not one int32 or int64 a token");
   const auto* p = static_cast<const uint8_t*>(t->data);
-  if (t->dtype == FLYX_DT_I32) {
-    int32_t v;
-    std::memcpy(&v, p + 4 * i, 4);
-    return v;
+  std::vector<int32_t> ids(n);
+  for (size_t i = 0; i < n; ++i) {
+    int64_t v;
+    if (t->dtype == FLYX_DT_I32) {
+      int32_t v32;
+      std::memcpy(&v32, p + 4 * i, 4);
+      v = v32;
+    } else {
+      std::memcpy(&v, p + 8 * i, 8);
+    }
+    if (v < 0 || v >= vocab)
+      throw std::runtime_error("gemma4_mtp: its token order names a token outside its vocabulary");
+    ids[i] = int32_t(v);
   }
-  if (t->dtype != FLYX_DT_I64) throw std::runtime_error("gemma4_mtp: its token order is not int32 or int64");
-  int64_t v;
-  std::memcpy(&v, p + 8 * i, 8);
-  return int32_t(v);
+  return ids;
 }
 
 // Drafts `width` tokens from the anchor at position p, a step each (backend_abi.h): step 1 from the target's
@@ -1863,10 +1872,8 @@ void gemma4_mtp_draft(RefSeq* s, const flyx_gemma4_mtp_block& B, int width) {
     if (B.centroids >= 0) {
       linear(g.data(), 1, H, M->w(B.centroids), B.n_centroids, cscore.data());
       topk(cscore.data(), B.n_centroids, B.top_k, clusters.data(), cval.data());
-      const auto* order = M->w(B.token_order);
-      for (int c = 0; c < B.top_k; ++c)
-        for (int j = 0; j < per; ++j)
-          ids[size_t(c) * per + j] = token_at(order, size_t(clusters[size_t(c)]) * per + j);
+      flyx::ops::cluster_candidates(clusters.data(), B.top_k, M->token_orders.at(B.token_order).data(), per,
+                                    ids.data());
     } else {
       for (int t = 0; t < V; ++t) ids[size_t(t)] = t;
     }
@@ -2458,7 +2465,11 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             (g.centroids >= 0 && (g.n_centroids < 1 || g.vocab % g.n_centroids || g.top_k < 1 ||
                                   g.top_k > g.n_centroids || g.token_order < 0)))
           throw std::runtime_error("gemma4_mtp: its target's width, at least one layer, whole clusters");
+        if (g.centroids >= 0) m->token_orders[g.token_order] = token_order_ids(m->w(g.token_order), g.vocab);
       }
+      // ops::per_layer_input_row's norm has a weight (a flyx_norm may be none only where a block says so)
+      if (k == FLYX_BLOCK_PER_LAYER_INPUT && b.per_layer_input.norm.w < 0)
+        throw std::runtime_error("a per-layer input block's norm without its weight");
       // its fc_norm per tap, its taps and its own width the target's (as the CUDA backend's bind checks)
       if (k == FLYX_BLOCK_EAGLE4 && (b.eagle4.n_taps < 1 || b.eagle4.n_taps > FLYX_EAGLE4_MAX_TAPS ||
                                      b.eagle4.target_hidden != desc->hidden || b.eagle4.hidden != desc->hidden))
