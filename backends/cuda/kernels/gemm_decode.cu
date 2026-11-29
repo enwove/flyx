@@ -227,15 +227,15 @@ __device__ __forceinline__ void skinny_body(Parts x, int ldk, int N, int K, floa
 #pragma unroll
       for (int i = 0; i < NT; ++i) w[i] = load(i, k);
       const uint4 z = make_uint4(0, 0, 0, 0);
+      // Row g's parts, then row g + 8's: in this order k_gemm_skinny's three parts at 9..16 rows run 3.5% faster than
+      // with both rows' high parts first (Qwen3.8-27B's head, cuda_bench head), W12's as fast.
+      constexpr bool three = PARTS == 3;
       const uint4 ah = ra ? *reinterpret_cast<const uint4*>(x.hi + oa + k) : z;
+      const uint4 am = three && ra ? *reinterpret_cast<const uint4*>(x.mid + oa + k) : z;
+      const uint4 al = three && ra ? *reinterpret_cast<const uint4*>(x.lo + oa + k) : z;
       const uint4 bh = rb ? *reinterpret_cast<const uint4*>(x.hi + ob + k) : z;
-      uint4 am = z, al = z, bm = z, bl = z;
-      if constexpr (PARTS == 3) {
-        am = ra ? *reinterpret_cast<const uint4*>(x.mid + oa + k) : z;
-        al = ra ? *reinterpret_cast<const uint4*>(x.lo + oa + k) : z;
-        bm = rb ? *reinterpret_cast<const uint4*>(x.mid + ob + k) : z;
-        bl = rb ? *reinterpret_cast<const uint4*>(x.lo + ob + k) : z;
-      }
+      const uint4 bm = three && rb ? *reinterpret_cast<const uint4*>(x.mid + ob + k) : z;
+      const uint4 bl = three && rb ? *reinterpret_cast<const uint4*>(x.lo + ob + k) : z;
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         // row g / row g+8, low pair then high pair (values 8t+4j+{0,1}, +{2,3})
