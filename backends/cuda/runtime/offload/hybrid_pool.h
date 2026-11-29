@@ -12,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <string>
 #include <thread>
 #include <vector>
 
@@ -21,18 +20,10 @@
 
 namespace flyx::cuda {
 
-// The CPUs a cgroup's CPU quota gives ("quota period", as cpu.max writes it), rounded down and at least one; 0 where
-// there is none ("max period", -1, or anything else).
-int cgroup_cpu_max_cpus(const std::string& cpu_max);
-// The workers by default: the cores but one (two hardware threads a core where the CPU runs them, so the engine's own
-// thread keeps a core), within the CPUs the process may use (its affinity, a container's CPU quota), at most 16.
-// Workers past a quota are throttled together, mid-visit: on a 96-thread host with a quota of 11.5 CPUs, 16 workers
-// left 109 of a session's 1,233 handed visits to the GPU, 10 left 2.
-int hybrid_default_threads(int logical, int usable);
-
 class HybridPool {
  public:
-  // threads: workers (0: hybrid_default_threads of this machine); isa: the widest instruction set to use.
+  // threads: workers (0: pool_threads of this process's cpu_budget, at most kDefaultMaxThreads); isa: the widest
+  // instruction set to use.
   HybridPool(int threads, CpuIsa isa);
   ~HybridPool();
   HybridPool(const HybridPool&) = delete;
@@ -59,6 +50,7 @@ class HybridPool {
   double time_visit(HybridMailbox* box, int repeat);
 
   static constexpr int kAwakeMs = 50;
+  static constexpr int kDefaultMaxThreads = 16;
 
  private:
   struct Box {

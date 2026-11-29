@@ -254,6 +254,9 @@ if(NOT MSVC)
   target_compile_options(cpu_gate_up_test PRIVATE -ffp-contract=off)
 endif()
 flyx_register_test(cpu_gate_up_bits cpu_gate_up_test)
+flyx_add_unit_test(cpu_budget_test backends/cuda/cpu_budget_test.cpp)
+target_sources(cpu_budget_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp)
+flyx_register_test(cpu_budget cpu_budget_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
@@ -695,7 +698,8 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp)
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)

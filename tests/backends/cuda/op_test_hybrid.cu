@@ -366,15 +366,6 @@ void test_hybrid_gate_up() {
               hybrid_next_gen(0x7fffffffu) == 1,
           "hybrid_next_gen: 31-bit generations from 1, past 0x7fffffff back to 1, never their own refusal");
   }
-  // The workers by default: the cores but one within the CPUs the process may use (a container's quota).
-  check(cgroup_cpu_max_cpus("1152000 100000\n") == 11 && cgroup_cpu_max_cpus("max 100000") == 0 &&
-            cgroup_cpu_max_cpus("50000 100000") == 1 && cgroup_cpu_max_cpus("-1\n 100000\n") == 0 &&
-            cgroup_cpu_max_cpus("") == 0,
-        "cgroup_cpu_max_cpus: a quota's CPUs, rounded down, at least one; none without a quota");
-  check(hybrid_default_threads(96, 11) == 10 && hybrid_default_threads(96, 96) == 16 &&
-            hybrid_default_threads(20, 20) == 9 && hybrid_default_threads(32, 32) == 15 &&
-            hybrid_default_threads(2, 1) == 1 && hybrid_default_threads(16, 4) == 3,
-        "hybrid_default_threads: the cores but one, within the usable CPUs, at most 16");
   hybrid_awake_case();
   // How many candidates the CPU takes: a table by their count (a share's, or as measured), at most kHybridMaxJobs; a
   // round is recorded with the hybrid only where its table hands the CPU any.
