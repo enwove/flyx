@@ -6,15 +6,19 @@
 // rows), and in passes the load widened (base's joined).  Then the engine's passes through a stub backend (the
 // reference backend with an alignment of 32 and rows of its own): the passes the planner gives and the reads they are
 // told of (prefill_reads), the tokens of passes of --prefill-chunk.  With the CUDA backend and an EAGLE-4 drafter of a
-// sliding window: its drafts those of every position's context where it leaves out what no draft reads.
+// sliding window: its drafts those of every position's context where it leaves out what no draft reads.  And on the
+// CUDA backend, passes of its rows (option prefill_rows) against passes of --prefill-chunk, bit for bit, and none of
+// its own beside adapters.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "backends/common/snapshot_format.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/exec/prefill_passes.h"
@@ -723,6 +727,265 @@ void test_drafter_reads(const char* model) {
         "position's context, and the same " + std::to_string(tokens[0].size()) + " tokens");
 }
 
+
+// ---- the GPU's passes of its rows, bit for bit ------------------------------------------------------------------
+
+int record_cuda_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  g_lengths.push_back(n);
+  return g_cuda->prefill(p, s, t, n, g);
+}
+int32_t forced_rows(flyx_bmodel*, int32_t most) { return std::min(96, most); }
+
+// A session after a request: the request's tokens and reuse, the last round's logits (backend option head_cert=0)
+// and the snapshot of each checkpoint the backend holds, by its position (one the session dropped and one it took
+// later may hold the same position: neither then), its head apart where it holds one (split_head).
+struct SeqBits {
+  std::vector<int32_t> tokens;
+  int reused = -1;
+  std::vector<float> logits;
+  std::map<int, std::vector<uint8_t>> snapshots;
+  std::map<int, std::vector<uint8_t>> heads;
+  std::vector<int> twice;
+};
+
+// The head a snapshot holds (kSnapshotHasHead: the post-norm pre-head vector at its position, its last `head_bytes`)
+// taken off it, its header then that of the snapshot without it.  A checkpoint at a pass's end holds that head, one
+// inside a pass (prefill_snapshot) none, and passes of the backend's rows end where a longer pass crosses a cut.
+std::vector<uint8_t> split_head(std::vector<uint8_t>* b, size_t head_bytes) {
+  flyx::backends::SnapshotHeader h;
+  if (b->size() < sizeof h + head_bytes) return {};
+  std::memcpy(&h, b->data(), sizeof h);
+  if (!(h.flags & flyx::backends::kSnapshotHasHead)) return {};
+  std::vector<uint8_t> head(b->begin() + (b->size() - head_bytes), b->end());
+  b->resize(b->size() - head_bytes);
+  h.flags &= ~flyx::backends::kSnapshotHasHead;
+  h.bytes -= head_bytes;
+  std::memcpy(b->data(), &h, sizeof h);
+  return head;
+}
+
+// The first token only: the logits are the prefill's last row's.
+SeqBits request_bits(Session& s, const std::vector<int32_t>& prompt, const std::vector<int32_t>& checkpoints) {
+  SeqBits out;
+  std::string err;
+  GenerateRequest rq;
+  rq.prompt = prompt;
+  rq.checkpoints = checkpoints;
+  rq.max_new_tokens = 1;
+  rq.ignore_eos = true;
+  GenerateResult res;
+  if (generate(s, rq,
+               [&](std::string_view, const int32_t* t, int nt) {
+                 out.tokens.insert(out.tokens.end(), t, t + nt);
+                 return true;
+               },
+               &res, &err) != 0)
+    check(false, "generate: " + err);
+  out.reused = res.usage.reused_tokens;
+  const flyx_backend_api* api = s.engine()->api();
+  out.logits.resize(size_t(s.engine()->model().desc().vocab));
+  if (api->logits(s.seq(), 0, out.logits.data()) != 0) out.logits.clear();
+  for (int slot = 0; slot < FLYX_CHECKPOINTS; ++slot) {
+    uint64_t bytes = 0;
+    if (api->snapshot_bytes(s.seq(), slot, 0, &bytes) != 0) continue;
+    std::vector<uint8_t> b(size_t(std::max<uint64_t>(bytes, 4096)));
+    void* at = b.data();
+    const flyx_host_pieces dst{&at, 1, 0, b.size()};
+    const int pos = api->snapshot_save(s.seq(), slot, 0, &dst, bytes);
+    b.resize(size_t(bytes));
+    if (pos < 0) continue;
+    // (the CUDA backend's head: `hidden` floats)
+    std::vector<uint8_t> head = split_head(&b, size_t(s.engine()->model().desc().hidden) * sizeof(float));
+    if (!out.snapshots.emplace(pos, std::move(b)).second) out.twice.push_back(pos);
+    else if (!head.empty()) out.heads[pos] = std::move(head);
+  }
+  for (int pos : out.twice) {
+    out.snapshots.erase(pos);
+    out.heads.erase(pos);
+  }
+  return out;
+}
+
+// What differs between two sessions' bits after the same request ("" where nothing does): the tokens, the reuse, the
+// logits, a checkpoint at a cut either lacks, or the snapshot of a checkpoint both hold (its head where both hold one).
+std::string bits_differ(const SeqBits& a, const SeqBits& b, const std::vector<int>& cuts) {
+  if (a.tokens != b.tokens || a.tokens.empty()) return "the tokens";
+  if (a.reused != b.reused) return "the reuse (" + std::to_string(a.reused) + ", " + std::to_string(b.reused) + ")";
+  if (a.logits.empty() || a.logits.size() != b.logits.size() ||
+      std::memcmp(a.logits.data(), b.logits.data(), a.logits.size() * sizeof(float)))
+    return "the logits";
+  auto holds = [](const SeqBits& x, int pos) {
+    return x.snapshots.count(pos) || std::find(x.twice.begin(), x.twice.end(), pos) != x.twice.end();
+  };
+  for (int cut : cuts)
+    if (!holds(a, cut) || !holds(b, cut)) return "a checkpoint at the cut " + std::to_string(cut);
+  int both = 0;
+  for (const auto& [pos, bytes] : a.snapshots) {
+    const auto it = b.snapshots.find(pos);
+    if (it == b.snapshots.end()) continue;
+    ++both;
+    if (it->second != bytes) return "the snapshot at " + std::to_string(pos);
+    const auto ha = a.heads.find(pos), hb = b.heads.find(pos);
+    if (ha != a.heads.end() && hb != b.heads.end() && ha->second != hb->second)
+      return "the head of the snapshot at " + std::to_string(pos);
+  }
+  return both ? "" : "no checkpoint in common";
+}
+
+// An engine of tiny models on the CUDA backend in passes of 256 rows at most, without drafters, every row of the head
+// scored (head_cert=0), through a stub where one is given; null with *err where it does not load.
+std::unique_ptr<Engine> cuda_engine(const char* model, const flyx_backend_api* through, const char* adapter,
+                                    const std::string& opts, std::string* err) {
+  if (through) flyx_test_delegate(through);
+  EngineOptions eo;
+  eo.backend = through ? "test-host-kv" : "cuda";
+  eo.max_ctx = 2048;
+  eo.speculative = false;
+  eo.drafter = "none";
+  eo.lookup = false;
+  eo.kv_method = "exact";
+  eo.prefill_chunk = 256;
+  eo.lora_file = adapter;
+  eo.backend_options = "head_cert=0" + opts;
+  auto e = std::make_unique<Engine>();
+  return e->load(model, eo, err) ? std::move(e) : nullptr;
+}
+
+// Prompts of 1..48 rows past 1..3 multiples of 96 (the backend's rows below) and of 256 (the caller's).
+std::vector<std::vector<int32_t>> bit_prompts(Engine* e) {
+  const std::vector<int32_t> base = e->tokenizer().encode("one two three four five six seven eight nine ten ");
+  std::vector<std::vector<int32_t>> prompts;
+  for (int mod : {96, 256})
+    for (int k = 1; k <= 3; ++k)
+      for (int r = 1; r <= 48; ++r) {
+        std::vector<int32_t> p;
+        for (int i = 0; i < k * mod + r; ++i) p.push_back(base[size_t(i) % base.size()]);
+        prompts.push_back(p);
+      }
+  return prompts;
+}
+
+const flyx_backend_api* recorded_cuda() {
+  static flyx_backend_api recorded;
+  recorded = *g_cuda;
+  recorded.prefill = record_cuda_prefill;
+  return &recorded;
+}
+
+// The CUDA backend's passes of its own rows give every row the bits of passes of --prefill-chunk: option
+// prefill_rows=96 within passes of 256, through a stub that records the passes, against passes of 256
+// (tiny_gdn128.flyx: the chunked GDN recurrence, an alignment of 32 on the GPUs that take it; tiny.flyx: the float32
+// one, of 1).  For each prompt a fresh prefill with a checkpoint at its middle, the conversation continued from the
+// position its first token left (off the alignment) and the prompt edited past the checkpoint (restored there): the
+// passes the planner gives, the tokens, reuse and logits, and every checkpoint's snapshot, byte for byte (its head,
+// which only a checkpoint at a pass's end holds, where both hold one).
+void test_cuda_bits(const char* model, const std::string& name) {
+  std::string err;
+  auto cut = cuda_engine(model, recorded_cuda(), "", ",prefill_rows=96", &err);
+  auto whole = cut ? cuda_engine(model, nullptr, "", "", &err) : nullptr;
+  check(cut && whole, name + " on the CUDA backend, with prefill_rows=96 and without, in passes of 256: " + err);
+  if (!cut || !whole) return;
+  const int align = cut->prefill_align();
+  check(cut->prefill_rows() == 96 && whole->prefill_rows() == 256,
+        name + ": the backend's rows (option prefill_rows) within the caller's, an alignment of " +
+            std::to_string(align) + " (" + std::to_string(cut->prefill_rows()) + ")");
+  const std::vector<int32_t> base = cut->tokenizer().encode("one two three four five six seven eight nine ten ");
+  const std::vector<std::vector<int32_t>> prompts = bit_prompts(cut.get());
+  const char* turns[3] = {"a fresh prefill", "continued from its first token", "edited past its checkpoint"};
+  int runs[3] = {0, 0, 0}, bad[3] = {0, 0, 0}, unplanned = 0, restored = 0;
+  for (const std::vector<int32_t>& first : prompts) {
+    Session s_cut(cut.get()), s_whole(whole.get());
+    if (!s_cut.init(&err) || !s_whole.init(&err)) return check(false, "sessions: " + err);
+    const int middle = int(first.size()) / 2 / 32 * 32;
+    std::vector<int32_t> prompt = first;
+    for (int turn = 0; turn < 3; ++turn) {
+      std::vector<int32_t> checkpoints;
+      if (turn == 0) checkpoints = {middle};
+      g_lengths.clear();
+      const SeqBits a = request_bits(s_cut, prompt, checkpoints);
+      const std::vector<int> lengths = g_lengths;
+      const SeqBits b = request_bits(s_whole, prompt, checkpoints);
+      PassCuts pc;
+      pc.from = a.reused;
+      pc.n = int(prompt.size());
+      pc.align = align;
+      pc.chunk = 256;
+      pc.rows = 96;
+      pc.snapshot = true;
+      if (turn == 0 && middle > pc.from && middle < pc.n) pc.cuts = {middle};
+      std::vector<int> want;
+      for (const PrefillPass& p : prefill_passes(pc)) want.push_back(p.end - p.begin);
+      if (lengths != want && ++unplanned <= 3)
+        check(false, name + ", " + turns[turn] + " of " + std::to_string(prompt.size()) + " tokens from " +
+                         std::to_string(pc.from) + ": the planner's passes" + describe(prefill_passes(pc)));
+      const std::string differs = bits_differ(a, b, pc.cuts);
+      ++runs[turn];
+      if (!differs.empty() && ++bad[turn] <= 3)
+        check(false, name + ", " + turns[turn] + " of " + std::to_string(prompt.size()) + " tokens from " +
+                         std::to_string(pc.from) + ": " + differs + " differ");
+      restored += turn == 2 && a.reused == middle && middle > 0;
+      if (turn == 0) {  // the conversation so far and 1..48 rows past 64 past the next multiple of 32
+        prompt = s_cut.tokens();
+        const int more = 32 - int(prompt.size()) % 32 + 65 + int(first.size()) % 48;
+        for (int i = 0; i < more; ++i) prompt.push_back(base[size_t(i) % base.size()]);
+      } else if (turn == 1) {  // the first prompt, another token just past its checkpoint
+        prompt = first;
+        prompt[size_t(middle) + 1] = prompt[size_t(middle) + 1] == base[0] ? base[1] : base[0];
+      }
+    }
+  }
+  check(unplanned == 0, name + ": " + std::to_string(runs[0] + runs[1] + runs[2]) +
+                            " requests with prefill_rows=96, the passes the planner gives");
+  for (int turn = 0; turn < 3; ++turn)
+    check(bad[turn] == 0, name + ": " + std::to_string(runs[turn]) + " prompts, " + turns[turn] +
+                              ": passes of 96 within 256 the tokens, reuse, logits and snapshots of passes of 256, " +
+                              "byte for byte");
+  check(restored == runs[2], name + ": " + std::to_string(restored) + " of " + std::to_string(runs[2]) +
+                                 " edited prompts restored at their checkpoint");
+}
+
+// Beside adapters (tiny.flyx's peft_qwen35) the CUDA backend names no rows of its own, option prefill_rows or not.
+// Made to (a stub of 96 rows within 256), exactly the prompts whose passes of 256 have one of more than 128 rows give
+// other bits: an adapter's first product is lora_down_rows' up to 128 rows a pass and gemm's past them.
+void test_cuda_adapters(const char* model, const char* lora) {
+  std::string err;
+  static flyx_backend_api forced;
+  forced = *recorded_cuda();
+  forced.prefill_rows = forced_rows;
+  auto adapted = cuda_engine(model, recorded_cuda(), lora, ",prefill_rows=96", &err);
+  auto whole = adapted ? cuda_engine(model, nullptr, lora, "", &err) : nullptr;
+  auto made = whole ? cuda_engine(model, &forced, lora, "", &err) : nullptr;
+  check(adapted && whole && made, "tiny.flyx with its adapters (peft_qwen35) on the CUDA backend: " + err);
+  if (!adapted || !whole || !made) return;
+  check(adapted->prefill_rows() == 256 && made->prefill_rows() == 96,
+        "beside adapters the backend names no rows of its own, prefill_rows=96 or not (" +
+            std::to_string(adapted->prefill_rows()) + ")");
+  const std::vector<std::vector<int32_t>> prompts = bit_prompts(whole.get());
+  int expected = 0, other = 0, same = 0;
+  for (const std::vector<int32_t>& first : prompts) {
+    Session s_made(made.get()), s_whole(whole.get());
+    if (!s_made.init(&err) || !s_whole.init(&err)) return check(false, "sessions: " + err);
+    const int middle = int(first.size()) / 2 / 32 * 32;
+    const SeqBits a = request_bits(s_made, first, {middle}), b = request_bits(s_whole, first, {middle});
+    PassCuts pc;
+    pc.n = int(first.size());
+    pc.align = whole->prefill_align();
+    pc.chunk = 256;
+    pc.snapshot = true;
+    pc.cuts = {middle};
+    bool past_128 = false;
+    for (const PrefillPass& p : caller_passes(pc)) past_128 = past_128 || p.end - p.begin > 128;
+    const bool differs = !bits_differ(a, b, pc.cuts).empty();
+    expected += differs == past_128;
+    other += differs;
+    same += !differs;
+  }
+  check(expected == int(prompts.size()) && other > 0 && same > 0,
+        "beside adapters, passes of 96 made: " + std::to_string(other) + " prompts with other bits, " +
+            std::to_string(same) + " the same, " + std::to_string(expected) + " of " +
+            std::to_string(prompts.size()) + " as a pass of more than 128 rows in passes of 256 says");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -741,13 +1004,16 @@ int main(int argc, char** argv) {
     }
     test_engine(argv[1]);
   }
-  if (argc == 4 && std::string(argv[2]) == "cuda") {
+  if (argc == 6 && std::string(argv[2]) == "cuda") {
     probe.backend = "cuda";
     if (!open_backend(probe, &cuda_lib, &g_cuda, &device, &err)) {
       std::fprintf(stderr, "%s\n", err.c_str());
       return 1;
     }
     test_drafter_reads(argv[3]);
+    test_cuda_bits(argv[4], "tiny_gdn128.flyx");
+    test_cuda_bits(argv[1], "tiny.flyx");
+    test_cuda_adapters(argv[1], argv[5]);
   }
   return flyx::test::finish("prefill_passes_test");
 }

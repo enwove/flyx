@@ -242,6 +242,8 @@ struct BackendOptions {
 #endif
   bool tuning_defaults = false;  // tuning=defaults
   std::string tuning_table;      // tuning=NAME
+  int prefill_rows = 0;          // prefill_rows=N: N rows a prefill pass where a [[prefill_rows]] rule could apply (0:
+                                 // the table's rules)
   bool pdl_given = false;        // option pdl was given: the GPU table's default does not apply
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width

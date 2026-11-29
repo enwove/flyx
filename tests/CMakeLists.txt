@@ -871,8 +871,10 @@ if(TARGET flyx-cuda)
                      ${qwen4exp_assets}/qwen4exp_wide.gguf@8)
   set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
   # EAGLE-4's context of a prefill pass left out where no draft reads it (prefill_reads): every position's drafts.
+  # Passes of the backend's rows (option prefill_rows) against passes of --prefill-chunk, bit for bit (the chunked
+  # GDN recurrence's alignment of 32, and 1); none of its own beside adapters.
   flyx_register_test(prefill_passes_cuda prefill_passes_test ${ASSETS}/tiny.flyx cuda
-                     ${ASSETS}/tiny_eagle4_window.flyx)
+                     ${ASSETS}/tiny_eagle4_window.flyx ${ASSETS}/tiny_gdn128.flyx ${ASSETS}/peft_qwen35)
   set_tests_properties(prefill_passes_cuda PROPERTIES FIXTURES_REQUIRED assets)
 
   # Packed block weights against the float64 backend on the same files; the generic regions too.  Programmatic

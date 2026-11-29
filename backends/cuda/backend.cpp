@@ -832,6 +832,13 @@ const std::vector<OptionSpec>& option_specs() {
          if (!o.tuning_table.empty()) return "tuning=" + o.tuning_table;
          return "";
        }},
+      {"prefill_rows",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         return parse_whole_val(key, val, &o->prefill_rows, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.prefill_rows != def.prefill_rows ? "prefill_rows=" + std::to_string(o.prefill_rows) : "";
+       }},
       kernel_flag_opt("log_shapes", &KernelOptions::log_shapes),
       kernel_whole_opt("strata_denom", &KernelOptions::strata_denom), // 0: no pairs refined (the copy alone)
       kernel_whole_opt("strata_least", &KernelOptions::strata_least, 1),
@@ -1602,10 +1609,11 @@ int32_t prefill_align(flyx_bmodel* m) { return m->prefill_align; }
 
 // The rows of a prefill pass where the caller allows up to `most`: the GPU's table's [[prefill_rows]] rule for the
 // target's attention, every block's heads, head dimension and cache alike, and its projections' weights, all bf16 or
-// all NVFP4 (the MTP layer's apart: it drafts); else `most`.  None beside a block's adapters: their first product is
-// lora_down_rows' up to kLoraEarlyRows rows a pass and gemm's past them (layers.cpp), so other rows a pass would move
-// a row's bits.  None beside the target's other blocks (relative attention, MoE, hyper-connections, n-gram embedding
-// tables, an indexer's sparse attention): the rules are of attention, gated delta net and MLP layers alone.
+// all NVFP4 (the MTP layer's apart: it drafts), or option prefill_rows's in place of the rules; else `most`.  None
+// beside a block's adapters: their first product is lora_down_rows' up to kLoraEarlyRows rows a pass and gemm's past
+// them (layers.cpp), so other rows a pass would move a row's bits.  None beside the target's other blocks (relative
+// attention, MoE, hyper-connections, n-gram embedding tables, an indexer's sparse attention): the rules and the
+// option take attention, gated delta net and MLP layers alone.
 int32_t prefill_rows(flyx_bmodel* m, int32_t most) {
   std::vector<bool> mtp_parts(m->blocks.size(), false);
   for (const Block& b : m->blocks)
@@ -1631,6 +1639,7 @@ int32_t prefill_rows(flyx_bmodel* m, int32_t most) {
       alike = false;
   }
   if (!alike || nh < 0 || weights > 1) return most;
+  if (m->opt.prefill_rows > 0) return std::min(m->opt.prefill_rows, most);
   return prefill_rows_rule(m->opt.kernels.tuning, nh, nkv, hd, fp8 == 1, weights, most);
 }
 
