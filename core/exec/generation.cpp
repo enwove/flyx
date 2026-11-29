@@ -282,8 +282,10 @@ bool Generation::prefill() {
   // K): the state after it is not what a fresh prefill of a longer prompt reproduces, which runs these rows in a
   // longer pass.  The pass's start is the prompt's restore point instead (and the kept one where the prompt's end
   // would be), so a longer prompt prefills on from there (Session::round_tail); the end's checkpoint serves only the
-  // same prompt again (checkpoint_prompt_end()).
-  const bool round_tail = last && end - pos_ <= FLYX_MAX_ROWS && e_->prefill_chunk() > FLYX_MAX_ROWS;
+  // same prompt again (checkpoint_prompt_end()).  With an alignment above 1 the backend's checkpoint already is such a
+  // pass's start where that is aligned (the multiple it crosses), and a pass starting elsewhere is no restore point.
+  const bool round_tail =
+      last && end - pos_ <= FLYX_MAX_ROWS && align == 1 && e_->prefill_chunk() > FLYX_MAX_ROWS;
   const bool tail_keep = round_tail && keep_ == n_;
   if (round_tail && anchor == Session::Anchor::None && pos_ > result_.usage.reused_tokens && s_->disk_cache() &&
       n_ / kAnchorTokens > result_.usage.reused_tokens / kAnchorTokens)
@@ -474,8 +476,7 @@ bool Generation::checkpoint_prompt_end() {
   // The last pass computed as a round: its start holds the prompt's checkpoint (prefill()).  The one at the end, its
   // pre-head vector for the same prompt again only, where the backend replays a head (Session::round_tail).
   if (tail_start_ >= 0) {
-    if (api_->replay_head && n_ % e_->prefill_align() == 0)
-      s_->take_checkpoint(req_.prompt, n_, false, Session::Anchor::None, false, media);
+    if (api_->replay_head) s_->take_checkpoint(req_.prompt, n_, false, Session::Anchor::None, false, media);
     return true;
   }
   if (replayed_first_) {
