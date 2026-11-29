@@ -163,14 +163,11 @@ bool Generation::start() {
   if (req_.park_previous) s_->park_for(prompt, &result_.parked, media);
   started_ms_ = os::now_ms();
   std::string err;
-  const int reused = s_->prepare(prompt, &result_.reuse, &err, media);
+  int reused = s_->prepare(prompt, &result_.reuse, &err, media);
   if (reused < 0) return fail(err, true);
   // Penalties count the reply's tokens, and a reply starts here with none.
   if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
     return fail(std::string("set_reply: ") + api_->last_error(), true);
-  result_.usage.prompt_tokens = n_;
-  result_.usage.reused_tokens = reused;
-  if (req_.on_prefill) req_.on_prefill(reused, n_);
 
   // The rest of the prompt goes in passes cut at the checkpoint positions
   // (the last two message boundaries past the reused part); the last pass
@@ -182,25 +179,45 @@ bool Generation::start() {
   keep_ = req_.keep_checkpoint >= 0 ? req_.keep_checkpoint / align * align : -1;
   if (keep_ >= 0 && vision::inside_media_span(req_.media_spans, keep_)) keep_ = -1;
   if (reused == n_) {
-    end_keep_ = keep_ == n_;
-    replayed_first_ = true;
-    pos_ = n_;
+    bool replay_ok = true;
     if (!req_.prefill_only) {
-      if (!api_->replay_head) return fail("replay_head: backend does not support prompt-end replay", true);
-      const int rc = api_->replay_head(e_->prefill_plan(), s_->seq(), &g_);
-      if (rc != 0) {
-        const char* detail = api_->last_error();
-        return fail(std::string("replay_head: ") + (detail && *detail ? detail : "no saved pre-head state"), true);
+      if (!api_->replay_head) {
+        replay_ok = false;
+      } else {
+        const int rc = api_->replay_head(e_->prefill_plan(), s_->seq(), &g_);
+        if (rc < 0) {
+          const char* detail = api_->last_error();
+          return fail(std::string("replay_head: ") + (detail && *detail ? detail : "failed"), true);
+        }
+        if (rc == 0) {
+          g_.mask = nullptr;
+        } else {
+          // ABI 58: rc == 1 means no valid pre-head vector matches the current position (state untouched).
+          replay_ok = false;
+        }
       }
-      g_.mask = nullptr;
     }
-    phase_ = Phase::kFinishPrefill;
-    return true;
+    if (replay_ok) {
+      result_.usage.prompt_tokens = n_;
+      result_.usage.reused_tokens = n_;
+      if (req_.on_prefill) req_.on_prefill(n_, n_);
+      end_keep_ = keep_ == n_;
+      replayed_first_ = true;
+      pos_ = n_;
+      phase_ = Phase::kFinishPrefill;
+      return true;
+    }
+    reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/false);
+    if (reused < 0) return fail(err, true);
+    if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
+      return fail(std::string("set_reply: ") + api_->last_error(), true);
   }
+  result_.usage.prompt_tokens = n_;
+  result_.usage.reused_tokens = reused;
+  if (req_.on_prefill) req_.on_prefill(reused, n_);
   for (int32_t at : req_.checkpoints) {
     // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
-    // that the conversation ends where the prompt does.  No pass is cut there; when the backend cannot replay the head
-    // from the prompt-end checkpoint, prefill() keeps the last pass's start.
+    // that the conversation ends where the prompt does.  No pass is cut there; prefill() keeps the last pass's start.
     if (at == n_) ends_at_boundary_ = true;
     at = at / align * align;
     if (at > reused && at < n_ && !vision::inside_media_span(req_.media_spans, at)) cuts_.push_back(at);
@@ -255,13 +272,14 @@ bool Generation::prefill() {
              ((s_->disk_cache() || !req_.cache_prefixes.empty()) && (pos_ - 1) / kAnchorTokens != (end - 1) / kAnchorTokens))
       anchor = Session::Anchor::Prefix;
   }
-  // Without replay_head, an identical follow-up must run its last token to choose its own first output. If the end
-  // checkpoint would include that token, keep the preceding prefill pass boundary: for a prompt only prefilled, and for
-  // one whose conversation ends where it does (ends_at_boundary_). With replay_head, the prompt-end checkpoint itself
-  // replays the first token directly and needs no preceding boundary checkpoint.
+  // Keep the preceding prefill pass boundary for prefill-only prompts and prompts whose conversation ends where they
+  // do (ends_at_boundary_): with replay_head, exact repeats replay directly from the prompt-end checkpoint, while
+  // prompts edited near the end (or backends without replay_head) still resume from this pass boundary instead of
+  // recomputing from scratch. Before the first pass, the reused state can come directly from decode and must not
+  // become a restorable prefill checkpoint.
   const bool last = end == n_;
-  const bool before_last = !api_->replay_head && (req_.prefill_only || ends_at_boundary_) && last &&
-                           n_ % align == 0 && pos_ > result_.usage.reused_tokens;
+  const bool before_last = (req_.prefill_only || ends_at_boundary_) && last && n_ % align == 0 &&
+                           pos_ > result_.usage.reused_tokens;
   if (checkpoint_due_ || anchor != Session::Anchor::None || before_last) {
     if (!vision::inside_media_span(req_.media_spans, pos_)) {
       s_->advanced(prompt, pos_, media);

@@ -390,7 +390,7 @@ std::pair<int, int> Session::checkpoint_for(const std::vector<int32_t>& prompt, 
   for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
     const auto& ck = ck_[c];
     const int pos = static_cast<int>(ck.prefix.size());
-    if (!ck.valid || (require_head && !ck.has_head) || pos > limit || pos < best_pos) continue;
+    if (!ck.valid || pos <= 0 || (require_head && !ck.has_head) || pos > limit || pos < best_pos) continue;
     if (pos == best_pos && best >= 0 && (!ck.has_head || ck_[best].has_head)) continue;
     if (vision::media_prefix_equal(ck.prefix, ck.media, prompt, media)) {
       best = c;
@@ -421,7 +421,7 @@ void Session::park_for(const std::vector<int32_t>& prompt, std::string* why,
 // Bring the device state to the longest usable prefix of `prompt`.  Returns
 // the number of prompt tokens already in the state, or -1.
 int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
-                     const std::vector<interfaces::MediaSpan>* media) {
+                     const std::vector<interfaces::MediaSpan>* media, bool allow_replay) {
   static const std::vector<interfaces::MediaSpan> kEmptyMedia;
   const auto& pm = media ? *media : kEmptyMedia;
   const auto* api = e_->api();
@@ -434,7 +434,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   }
   const int n = static_cast<int>(prompt.size());
   const int common = static_cast<int>(common_prefix(prompt, &pm));
-  const bool can_replay = api->replay_head != nullptr && n > 0;
+  const bool can_replay = allow_replay && api->replay_head != nullptr && n > 0;
   auto head_ready = [&]() { return can_replay && api->replay_head(e_->prefill_plan(), seq_, nullptr) == n; };
   auto rewind_failed = [&]() {
     needs_reset_ = true;

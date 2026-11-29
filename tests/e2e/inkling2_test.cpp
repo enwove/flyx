@@ -1648,6 +1648,16 @@ int main(int argc, char** argv) {
         check(got_sp.reused == int(longer.size()) && got_sp.passes == std::vector<int>{int(longer.size())} &&
                   same_tokens(got_sp.tokens, want_sp.tokens),
               "inkling2 prompt-end replay with changed sampling/penalties matches fresh (" + backend + ")");
+
+        // Editing the last token after prompt-end replays must still reuse the before_last pass boundary (32 of 56).
+        std::vector<int32_t> edited_last = longer;
+        edited_last.back() = (edited_last.back() + 1) % e->model().desc().vocab;
+        Session fresh_ed(e.get());
+        if (!fresh_ed.init(&serr)) throw std::runtime_error("session init: " + serr);
+        const Asked got_ed = ask(s, edited_last, false, false), want_ed = ask(fresh_ed, edited_last, false, false);
+        check(got_ed.reused == 32 && same_tokens(got_ed.tokens, want_ed.tokens),
+              "inkling2 end-edited prompt still reuses before_last checkpoint (" + std::to_string(got_ed.reused) +
+                  " of " + std::to_string(edited_last.size()) + " reused, " + backend + ")");
       }
 
       // A question that ends where its prompt does (one pass here: no pass start to keep): the checkpoint at its end

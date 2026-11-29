@@ -14,12 +14,13 @@ struct Reply {
   GenerateResult result;
 };
 
-Reply ask(Scheduler& scheduler, const std::string& prompt) {
+Reply ask(Scheduler& scheduler, const std::string& prompt, const SamplingParams& sp = {}) {
   Request rq;
   rq.chat = false;
   rq.text = prompt;
   rq.gen.max_new_tokens = 4;
   rq.gen.ignore_eos = true;
+  rq.gen.sampling = sp;
   std::string err;
   int status = 0;
   auto job = scheduler.submit(std::move(rq), &err, &status);
@@ -83,6 +84,69 @@ int main(int argc, char** argv) {
                            "vs \"%s\"\n", back.result.usage.new_tokens, fresh.result.usage.new_tokens,
                    back.text.c_str(), fresh.text.c_str());
       return 1;
+    }
+
+    // Multi-session PrefixCache prompt-end replay, tight-budget park_for protection, and eviction fallback.
+    const std::string pa = repeat(" Alpha prompt block.", 32);
+    const std::string pb = repeat(" Beta prompt block.", 32);
+    const std::string pc = repeat(" Gamma prompt block.", 32);
+    const SamplingParams sampled{0.9f, 0.9f, 16, 1337};
+    Scheduler cold_a(argv[1], engine, options);
+    if (!cold_a.ok(&err)) throw std::runtime_error(err);
+    const Reply want_a = ask(cold_a, pa, sampled);
+    const int na = want_a.result.usage.prompt_tokens;
+    if (na < 256) throw std::runtime_error("test prompt A must exceed kSnapshotWorth");
+
+    {
+      // Two sessions: C evicts LRU session A into SnapshotStore; returning A with changed sampling restores A's
+      // prompt-end snapshot through PrefixCache::acquire while protecting it during parking.
+      SchedulerOptions multi = options;
+      multi.max_sessions = 2;
+      multi.host_cache_bytes = 4 * SnapshotStore::kPieceBytes;
+      Scheduler sched(argv[1], engine, multi);
+      if (!sched.ok(&err)) throw std::runtime_error(err);
+      ask(sched, pa);
+      ask(sched, pb);
+      ask(sched, pc);
+      const Reply replay_a = ask(sched, pa, sampled);
+      std::printf("multi-session replay A: reused %d/%d (%s)\n",
+                  replay_a.result.usage.reused_tokens, na, replay_a.result.reuse.c_str());
+      if (replay_a.result.usage.reused_tokens != na ||
+          replay_a.result.reuse.find("loaded a snapshot") == std::string::npos ||
+          replay_a.text != want_a.text) {
+        std::fprintf(stderr, "FAIL multi-session PrefixCache prompt-end replay (reused %d/%d, reuse=\"%s\")\n",
+                     replay_a.result.usage.reused_tokens, na, replay_a.result.reuse.c_str());
+        return 1;
+      }
+    }
+    {
+      // Single session with tight 1-piece cache:
+      // 1) A -> B (parks A) -> A (changed sampling): park_for protects A's prompt-end snapshot so B does not evict it.
+      // 2) B -> C (evicts A's parked snapshot) -> A (changed sampling): cleanly falls back to cold prefill.
+      Scheduler sched(argv[1], engine, options);
+      if (!sched.ok(&err)) throw std::runtime_error(err);
+      ask(sched, pa);
+      ask(sched, pb);
+      const Reply protected_a = ask(sched, pa, sampled);
+      std::printf("tight-budget protected replay A: reused %d/%d (%s)\n",
+                  protected_a.result.usage.reused_tokens, na, protected_a.result.reuse.c_str());
+      if (protected_a.result.usage.reused_tokens != na ||
+          protected_a.result.reuse.find("loaded a snapshot") == std::string::npos ||
+          protected_a.text != want_a.text) {
+        std::fprintf(stderr, "FAIL tight-budget park_for protection of prompt-end snapshot (reused %d/%d, reuse=\"%s\")\n",
+                     protected_a.result.usage.reused_tokens, na, protected_a.result.reuse.c_str());
+        return 1;
+      }
+      ask(sched, pb);
+      ask(sched, pc);  // parks B, evicting A's parked snapshot since only one piece fits
+      const Reply evicted_a = ask(sched, pa, sampled);
+      std::printf("evicted fallback A: reused %d/%d (%s)\n",
+                  evicted_a.result.usage.reused_tokens, na, evicted_a.result.reuse.c_str());
+      if (evicted_a.result.usage.reused_tokens != 0 || evicted_a.text != want_a.text) {
+        std::fprintf(stderr, "FAIL eviction between parking and reuse fallback (reused %d/%d, text match=%d)\n",
+                     evicted_a.result.usage.reused_tokens, na, evicted_a.text == want_a.text);
+        return 1;
+      }
     }
     std::printf("parked_edit: ok\n");
     return 0;

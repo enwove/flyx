@@ -78,6 +78,7 @@ std::string first_difference(const std::vector<int32_t>& got, const std::vector<
 struct Out {
   std::vector<int32_t> tokens;
   flyx_usage usage{};
+  std::string reuse;
 };
 
 // How many of a run's drafts are the reference's (`rounds`: the reference's rounds; the run's first result is its
@@ -3293,6 +3294,7 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
                             &res, &err);
     check(rc == 0, "repeated_prompt_replay: generate: " + err);
     o.usage = res.usage;
+    o.reuse = res.reuse;
     return o;
   };
   auto make_req = [](const std::vector<int32_t>& prompt, int max_new, const SamplingParams& sp = {}) {
@@ -3325,21 +3327,27 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
     Session s(plain);
     init_checked(s);
     std::vector<int> passes;
-    const Out cold = run_req(s, make_req(p, 4, greedy), &passes);
-    check(cold.usage.reused_tokens == 0 && cold.tokens == std::vector<int32_t>(want_greedy.tokens.begin(), want_greedy.tokens.begin() + 4),
+    const Out cold = run_req(s, make_req(p, 2, greedy), &passes);
+    check(cold.usage.reused_tokens == 0 && cold.tokens == std::vector<int32_t>(want_greedy.tokens.begin(), want_greedy.tokens.begin() + 2),
           "prompt-end replay: cold baseline matches fresh");
 
     const Out in_window = run_req(s, make_req(p, kOut, greedy), &passes);
-    check(in_window.usage.reused_tokens == n && passes == std::vector<int>{n} && in_window.tokens == want_greedy.tokens,
+    check(in_window.usage.reused_tokens == n && passes == std::vector<int>{n} &&
+              in_window.reuse.find("rolled back to prompt end") != std::string::npos &&
+              in_window.tokens == want_greedy.tokens,
           "prompt-end replay: greedy retry inside rollback window (" + std::to_string(in_window.usage.reused_tokens) +
-              "/" + std::to_string(n) + ", " + first_difference(in_window.tokens, want_greedy.tokens) + ")");
+              "/" + std::to_string(n) + ", " + in_window.reuse + ", " +
+              first_difference(in_window.tokens, want_greedy.tokens) + ")");
 
     // Advance well past FLYX_ROUND_SLOTS so the next retry must restore the prompt-end checkpoint.
     run_req(s, make_req(p, 40, greedy));
     const Out from_ckpt = run_req(s, make_req(p, kOut, greedy), &passes);
-    check(from_ckpt.usage.reused_tokens == n && passes == std::vector<int>{n} && from_ckpt.tokens == want_greedy.tokens,
+    check(from_ckpt.usage.reused_tokens == n && passes == std::vector<int>{n} &&
+              from_ckpt.reuse.find("restored the prompt-end checkpoint") != std::string::npos &&
+              from_ckpt.tokens == want_greedy.tokens,
           "prompt-end replay: greedy retry past rollback window (" + std::to_string(from_ckpt.usage.reused_tokens) +
-              "/" + std::to_string(n) + ", " + first_difference(from_ckpt.tokens, want_greedy.tokens) + ")");
+              "/" + std::to_string(n) + ", " + from_ckpt.reuse + ", " +
+              first_difference(from_ckpt.tokens, want_greedy.tokens) + ")");
 
     // Same prompt with fixed-seed stochastic sampling, repeated twice, then changed seed/top_k/top_p and penalties.
     const Out ra1 = run_req(s, make_req(p, kOut, samp_a), &passes);
@@ -3451,33 +3459,127 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
       std::filesystem::remove_all(disk_dir, ec);
     }
 
-    // Edited prompt fallbacks: shorter, diverged last token, extended.
-    auto p_short = std::vector<int32_t>(p.begin(), p.begin() + n - 5);
+    // Edited prompt fallbacks past rollback window: extended reuses full prompt-end checkpoint `n`, while
+    // diverged/shorter end-edits reuse the preceding pass boundary (`before_last`) rather than dropping to 0.
+    const int chunk = plain->prefill_chunk();
+    const int prev_pass = n > chunk ? (n - 1) / chunk * chunk : 0;
+    const int short_len = prev_pass > 0 ? std::max(prev_pass + 2, n - 5) : n - 5;
+    auto p_short = std::vector<int32_t>(p.begin(), p.begin() + std::min(n - 1, short_len));
     auto p_flip = p;
     p_flip.back() = (p_flip.back() + 1) % vocab;
     auto p_ext = p;
     p_ext.insert(p_ext.end(), {1 % vocab, 2 % vocab, 3 % vocab});
-    for (const auto& [label, ep] :
-         std::vector<std::pair<const char*, std::vector<int32_t>>>{{"shorter", p_short}, {"diverged", p_flip}, {"extended", p_ext}}) {
-      run_req(s, make_req(p, 4, greedy));  // re-establish p at prompt end
-      const Out got_e = run_req(s, make_req(ep, 8, greedy));
-      const Out want_e = fresh(plain, make_req(ep, 8, greedy));
-      check(got_e.usage.reused_tokens < int(ep.size()) && got_e.tokens == want_e.tokens,
-            std::string("prompt-end replay: edited prompt fallback (") + label + "): " +
-                first_difference(got_e.tokens, want_e.tokens));
+    auto setup_edited = [&](Session& se) {
+      init_checked(se);
+      GenerateRequest rqp = make_req(p, 40, greedy);
+      rqp.checkpoints = {n};
+      run_req(se, rqp);
+      // Confirm an exact replay preserves the `before_last` checkpoint at `prev_pass`.
+      const Out rep = run_req(se, make_req(p, 40, greedy));
+      check(rep.usage.reused_tokens == n,
+            "prompt-end replay: exact replay before edited fallback (" + rep.reuse + ")");
+    };
+    struct EditCase {
+      const char* label;
+      std::vector<int32_t> prompt;
+      int want_reused;
+    };
+    for (const auto& ec : std::vector<EditCase>{
+             {"extended", p_ext, n},
+             {"diverged", p_flip, prev_pass},
+             {"shorter", p_short, prev_pass},
+         }) {
+      Session se(plain);
+      setup_edited(se);
+      const Out got_e = run_req(se, make_req(ec.prompt, 8, greedy));
+      const Out want_e = fresh(plain, make_req(ec.prompt, 8, greedy));
+      check(got_e.usage.reused_tokens == ec.want_reused && got_e.tokens == want_e.tokens,
+            std::string("prompt-end replay: edited prompt fallback (") + ec.label + ", reused " +
+                std::to_string(got_e.usage.reused_tokens) + "/" + std::to_string(ec.want_reused) + ", " + got_e.reuse +
+                "): " + first_difference(got_e.tokens, want_e.tokens));
     }
   }
 
-  // 2. Speculative decoding (drafter attached): exact parity vs plain on repeated prompt past rollback window.
+  // 1b. Non-aligned prompt length when prefill_align > 1: in-window rewind (Path 2) still replays from `n_u`,
+  // while past-window skips unaligned prompt-end checkpointing and safely falls back to the aligned checkpoint.
+  if (align > 1) {
+    const int n_u = std::min(2 * align + 5, plain->options().max_ctx - 80);
+    if (n_u > align && n_u % align != 0) {
+      std::vector<int32_t> pu;
+      pu.reserve(size_t(n_u));
+      for (int i = 0; i < n_u; ++i) pu.push_back(seed_prompt[size_t(i) % seed_prompt.size()]);
+      const int aligned_ck = n_u / align * align;
+      const Out want_ug = fresh(plain, make_req(pu, kOut, greedy));
+      const Out want_ua = fresh(plain, make_req(pu, kOut, samp_a));
+      Session su(plain);
+      init_checked(su);
+      std::vector<int> passes;
+      GenerateRequest rqc = make_req(pu, 2, greedy);
+      rqc.checkpoints = {aligned_ck};
+      run_req(su, rqc);
+      const Out u_rw_g = run_req(su, make_req(pu, 2, greedy), &passes);
+      check(u_rw_g.usage.reused_tokens == n_u && passes == std::vector<int>{n_u} &&
+                u_rw_g.reuse.find("rolled back to prompt end") != std::string::npos &&
+                u_rw_g.tokens == std::vector<int32_t>(want_ug.tokens.begin(), want_ug.tokens.begin() + 2),
+            "prompt-end replay: non-aligned in-window greedy (" + std::to_string(u_rw_g.usage.reused_tokens) + "/" +
+                std::to_string(n_u) + ", " + u_rw_g.reuse + ")");
+      const Out u_rw_a = run_req(su, make_req(pu, kOut, samp_a), &passes);
+      check(u_rw_a.usage.reused_tokens == n_u && passes == std::vector<int>{n_u} &&
+                u_rw_a.reuse.find("rolled back to prompt end") != std::string::npos && u_rw_a.tokens == want_ua.tokens,
+            "prompt-end replay: non-aligned in-window sampled (" + first_difference(u_rw_a.tokens, want_ua.tokens) +
+                ")");
+      // Advance past rollback window: unaligned prompt-end checkpoint was skipped, so fallback resumes at aligned_ck.
+      GenerateRequest rq_past = make_req(pu, 40, greedy);
+      rq_past.checkpoints = {aligned_ck};
+      run_req(su, rq_past);
+      const Out u_past = run_req(su, make_req(pu, kOut, greedy), &passes);
+      check(u_past.usage.reused_tokens == aligned_ck && u_past.tokens == want_ug.tokens,
+            "prompt-end replay: non-aligned past-window falls back to aligned checkpoint (" +
+                std::to_string(u_past.usage.reused_tokens) + "/" + std::to_string(aligned_ck) + ", " + u_past.reuse +
+                ", " + first_difference(u_past.tokens, want_ug.tokens) + ")");
+    }
+  }
+
+  // 2. Speculative decoding (drafter attached): exact parity vs plain on both Path 2 (in-window rewind)
+  // and Path 3 (past rollback window checkpoint restore), verifying drafted rounds run cleanly after replay.
   if (spec) {
     Session ss(spec);
     init_checked(ss);
     std::vector<int> passes;
+    std::vector<flyx_round_result> trace;
+    run_req(ss, make_req(p, 2, greedy));  // 1 round: inside FLYX_ROUND_SLOTS - 1 (= 2) rollback window
+    ss.trace = &trace;
+    const Out sg_rw = run_req(ss, make_req(p, 2, greedy), &passes);
+    ss.trace = nullptr;
+    int drafted_rw = 0;
+    for (size_t i = 1; i < trace.size(); ++i) drafted_rw += trace[i].n_drafts > 0;
+    check(sg_rw.usage.reused_tokens == n && passes == std::vector<int>{n} &&
+              sg_rw.reuse.find("rolled back to prompt end") != std::string::npos && drafted_rw > 0 &&
+              sg_rw.tokens == std::vector<int32_t>(want_greedy.tokens.begin(), want_greedy.tokens.begin() + 2),
+          "prompt-end replay (" + std::string(spec->drafter()) + "): greedy inside rollback window (" +
+              std::to_string(sg_rw.usage.reused_tokens) + "/" + std::to_string(n) + ", drafted=" +
+              std::to_string(drafted_rw) + ", " + sg_rw.reuse + ")");
+    trace.clear();
+    ss.trace = &trace;
+    const Out sa_rw = run_req(ss, make_req(p, kOut, samp_a), &passes);
+    ss.trace = nullptr;
+    int drafted_sa_rw = 0;
+    for (size_t i = 1; i < trace.size(); ++i) drafted_sa_rw += trace[i].n_drafts > 0;
+    check(sa_rw.usage.reused_tokens == n && passes == std::vector<int>{n} &&
+              sa_rw.reuse.find("rolled back to prompt end") != std::string::npos && drafted_sa_rw > 0 &&
+              sa_rw.tokens == want_a.tokens,
+          "prompt-end replay (" + std::string(spec->drafter()) + "): sampled inside rollback window (" +
+              std::to_string(sa_rw.usage.reused_tokens) + "/" + std::to_string(n) + ", drafted=" +
+              std::to_string(drafted_sa_rw) + ", " + sa_rw.reuse + ", " +
+              first_difference(sa_rw.tokens, want_a.tokens) + ")");
+
     run_req(ss, make_req(p, 40, greedy));  // past rollback window
     const Out sg = run_req(ss, make_req(p, kOut, greedy), &passes);
-    check(sg.usage.reused_tokens == n && passes == std::vector<int>{n} && sg.tokens == want_greedy.tokens,
+    check(sg.usage.reused_tokens == n && passes == std::vector<int>{n} &&
+              sg.reuse.find("restored the prompt-end checkpoint") != std::string::npos &&
+              sg.tokens == want_greedy.tokens,
           "prompt-end replay (" + std::string(spec->drafter()) + "): greedy past rollback (" +
-              std::to_string(sg.usage.reused_tokens) + "/" + std::to_string(n) + ", " +
+              std::to_string(sg.usage.reused_tokens) + "/" + std::to_string(n) + ", " + sg.reuse + ", " +
               first_difference(sg.tokens, want_greedy.tokens) + ")");
     const Out sa = run_req(ss, make_req(p, kOut, samp_a), &passes);
     check(sa.usage.reused_tokens == n && passes == std::vector<int>{n} && sa.tokens == want_a.tokens,

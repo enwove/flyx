@@ -68,7 +68,7 @@ class Session {
   // holds more of it than those, else nothing.  Returns the number of prompt
   // tokens in the state, or -1 with *err; *how says which it was.
   int prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
-              const std::vector<interfaces::MediaSpan>* media = nullptr);
+              const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true);
   // Save a displaced conversation while preserving the incoming prompt's best stored checkpoint.
   void park_for(const std::vector<int32_t>& prompt, std::string* why,
                 const std::vector<interfaces::MediaSpan>* media = nullptr);

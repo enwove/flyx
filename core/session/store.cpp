@@ -605,7 +605,7 @@ const SnapshotStore::Entry* SnapshotStore::find(const std::vector<int32_t>& prom
   for (const auto& e : entries_) {
     const size_t n = e->prefix.size();
     if (e->staging_only || (require_head && !e->has_head) || n <= floor || n > limit || n > prompt.size()) continue;
-    if (best && (n < best->prefix.size() || (n == best->prefix.size() && (!e->has_head || best->has_head)))) continue;
+    if (best && (n < best->prefix.size() || (n == best->prefix.size() && best->has_head && !e->has_head))) continue;
     if (vision::media_prefix_equal(e->prefix, e->media, prompt, pm) && available(*e)) best = e.get();
   }
   discard_failed_ranges();
