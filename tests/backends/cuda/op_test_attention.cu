@@ -4,6 +4,7 @@
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/blocks.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
+#include "flyx/gemm_tables.inc"
 
 namespace flyx::optest {
 
@@ -637,14 +638,24 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
 }
 
 namespace {
+__device__ uint32_t index_hash(size_t i, uint32_t seed) {
+  uint32_t h = uint32_t(i) * 2654435761u ^ seed;
+  h ^= h >> 15;
+  h *= 2246822519u;
+  h ^= h >> 13;
+  return h;
+}
 // binary16 cache values in [-1, 1) from their index (the long caches of test_attention_gqa32)
 __global__ void k_fill_kv16(kv16* p, size_t n, uint32_t seed) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    p[i] = __float2half_rn(float(index_hash(i, seed) >> 8) * (2.f / 16777216.f) - 1.f);
+}
+// an FP8 cache from the index: e4m3 codes below 2 in magnitude (exponent field at most 7, so never NaN), and its
+// scales in [1/4, 3/4)
+__global__ void k_fill_kv8(uint8_t* p, size_t n, float* scales, size_t ns, uint32_t seed) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    uint32_t h = uint32_t(i) * 2654435761u ^ seed;
-    h ^= h >> 15;
-    h *= 2246822519u;
-    h ^= h >> 13;
-    p[i] = __float2half_rn(float(h >> 8) * (2.f / 16777216.f) - 1.f);
+    p[i] = uint8_t(index_hash(i, seed) >> 8) & 0xBF;
+    if (i < ns) scales[i] = 0.25f + float(index_hash(i, ~seed) >> 8) * (0.5f / 16777216.f);
   }
 }
 __global__ void k_poke_kv16(kv16* p, size_t at, float v) { p[at] = __float2half_rn(v); }
@@ -667,7 +678,11 @@ void report(bool ok, const std::string& what) {
 // promise: a row's whatever pass it is in (split at aligned and unaligned rows, at positions 32 mod 64 and deep in
 // the context), windows of keys with the state carried (one pass's bits), a partial last wave in pieces or whole, the
 // bf16 high part the out-projection reads (the float32 result rounded), with and without the output gate, and with
-// infinities in V (the windows' and the pieces' bits; NaN exactly where k_flash_gqa has it).
+// infinities in V (the windows' and the pieces' bits; NaN exactly where k_flash_gqa has it).  And attention_flash as
+// the engine calls it, under a GPU's table (KernelOptions::tuning): the Server Edition's names the shape, so one
+// pass, two passes split at any row and windows of keys give k_flash_gqa32's bits; under every table its bits where
+// the generated tables name the shape and the defaults' (k_flash_gqa's, other bits) elsewhere; an FP8 cache of the
+// shape the defaults' bits under every table.
 void test_attention_gqa32() {
   constexpr int nh = 24, nkv = 4, hd = 256, most = 4096, cap = 196640 + most + 64;
   const size_t row = size_t(nkv) * hd, qrow = size_t(nh) * hd;
@@ -688,6 +703,40 @@ void test_attention_gqa32() {
     if (!attention_flash_gqa32(q, kv, nh, nkv, hd, rows, sc, P0, g, qrow, dst, qrow, TL, p0, FlashWindow{}, pieces)) {
       std::printf("  FAIL k_flash_gqa32 not taken\n");
       ++g_fail;
+    }
+  };
+  // rows [r0, r0 + rows) of a pass at p0 by attention_flash under the options of `on`
+  auto flash = [&](const Launch& on, const KvRef& c, int p0, int r0, int rows, const float* g, float* dst,
+                   const FlashWindow& fw = FlashWindow{}) {
+    const size_t at = size_t(r0) * qrow;
+    if (!attention_flash(q + at, c, nh, nkv, hd, rows, sc, P0, g ? g + at : nullptr, qrow, dst + at, qrow, on,
+                         p0 + r0, fw)) {
+      std::printf("  FAIL attention_flash refused the shape\n");
+      ++g_fail;
+    }
+  };
+  // the keys of a pass a window of `win` at a time, the state carried (the first window where the cache is, the
+  // others staged): run(keys, window) into dst
+  auto windows = [&](int p0, int rows, int win, float* dst, auto run) {
+    const int end = p0 + rows;
+    FlashWindow fw;
+    fw.state = state;
+    CK(cudaMemset(dst, 0xff, size_t(rows) * qrow * sizeof(float)));
+    for (int w0 = 0; w0 < end; w0 += win) {
+      const int w1 = std::min(end, w0 + win);
+      KvRef wk = kv;
+      if (w0 > 0) {
+        CK(cudaMemcpy(sk, K + size_t(w0) * row, size_t(w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(sv, V + size_t(w0) * row, size_t(w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+        wk.k = sk - size_t(w0) * row;
+        wk.v = sv - size_t(w0) * row;
+      }
+      fw.k_lo = w0;
+      fw.k_hi = w1;
+      fw.last = w1 == end;
+      fw.history = w1 <= p0;
+      run(wk, fw);
+      fw.first = false;
     }
   };
   struct Case {
@@ -731,27 +780,10 @@ void test_attention_gqa32() {
         report(same_bits(out, other, bytes),
                "k_flash_gqa32, the pass split at row " + std::to_string(c.split) + ": same bits " + tag);
     }
-    if (c.win > 0) {  // the keys a window at a time: the first where the cache is, the others staged
-      const int end = c.p0 + c.rows;
-      FlashWindow fw;
-      fw.state = state;
-      CK(cudaMemset(other, 0xff, bytes));
-      for (int w0 = 0; w0 < end; w0 += c.win) {
-        const int w1 = std::min(end, w0 + c.win);
-        KvRef wk = kv;
-        if (w0 > 0) {
-          CK(cudaMemcpy(sk, K + size_t(w0) * row, size_t(w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpy(sv, V + size_t(w0) * row, size_t(w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
-          wk.k = sk - size_t(w0) * row;
-          wk.v = sv - size_t(w0) * row;
-        }
-        fw.k_lo = w0;
-        fw.k_hi = w1;
-        fw.last = w1 == end;
-        fw.history = w1 <= c.p0;
+    if (c.win > 0) {
+      windows(c.p0, c.rows, c.win, other, [&](const KvRef& wk, const FlashWindow& fw) {
         if (!attention_flash_gqa32(q, wk, nh, nkv, hd, c.rows, sc, P0, g, qrow, other, qrow, TL, c.p0, fw)) ++g_fail;
-        fw.first = false;
-      }
+      });
       report(same_bits(out, other, bytes),
              "k_flash_gqa32 in windows of " + std::to_string(c.win) + " keys: same bits " + tag);
     }
@@ -794,6 +826,79 @@ void test_attention_gqa32() {
     expect("attention, k_flash_gqa32 (binary16 q and p) P " + std::to_string(c.p0) + " rows " +
                std::to_string(c.rows),
            down(out, want.size()), want, 3e-3);
+  }
+  // attention_flash under the GPU's table: the tables that name the shape (gen_gemm_tables.py, [[flash_gqa]] with
+  // fp8 = false) give it k_flash_gqa32
+  auto names_shape = [&](int sku) {
+    for (const auto& r : tables::kFlashGqa32)
+      if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd) return true;
+    return false;
+  };
+  KernelOptions pro;
+  pro.tuning = gemm_tuning_named("rtxpro6000");
+  Launch LP = TL;
+  LP.opt = &pro;
+  report(names_shape(pro.tuning), "the rtxpro6000 table names the shape for k_flash_gqa32");
+  for (const Case& c : {Case{4128, 17, 0, 0, true, false}, Case{37, 1000, 501, 1024, true, false},
+                        Case{11904, 3968, 17, 0, false, false}, Case{196640, 4000, 2000, 16384, true, false}}) {
+    const std::string tag = "P " + std::to_string(c.p0) + " rows " + std::to_string(c.rows) +
+                            (c.gate ? "" : " no gate");
+    const float* g = c.gate ? gate : nullptr;
+    const size_t bytes = size_t(c.rows) * qrow * sizeof(float);
+    pass(c.p0, c.rows, g, out);
+    CK(cudaMemset(other, 0xff, bytes));
+    flash(LP, kv, c.p0, 0, c.rows, g, other);
+    report(same_bits(out, other, bytes), "attention_flash, the rtxpro6000 table: k_flash_gqa32's bits " + tag);
+    if (c.split > 0) {
+      CK(cudaMemset(other, 0xff, bytes));
+      flash(LP, kv, c.p0, 0, c.split, g, other);
+      flash(LP, kv, c.p0, c.split, c.rows - c.split, g, other);
+      report(same_bits(out, other, bytes), "attention_flash, the rtxpro6000 table, the pass split at row " +
+                                               std::to_string(c.split) + ": k_flash_gqa32's bits " + tag);
+    }
+    if (c.win > 0) {
+      windows(c.p0, c.rows, c.win, other,
+              [&](const KvRef& wk, const FlashWindow& fw) { flash(LP, wk, c.p0, 0, c.rows, g, other, fw); });
+      report(same_bits(out, other, bytes), "attention_flash, the rtxpro6000 table, windows of " +
+                                               std::to_string(c.win) + " keys: k_flash_gqa32's bits " + tag);
+    }
+  }
+  {  // every table and the defaults; an FP8 cache of the shape (its grouped kernel's heads a block a table's choice)
+    constexpr int p0 = 4128, cap8 = 8192, rows_most = 1000;
+    uint8_t *K8 = dev<uint8_t>(size_t(cap8) * row), *V8 = dev<uint8_t>(size_t(cap8) * row);
+    float *Ks8 = dev<float>(size_t(cap8) * nkv), *Vs8 = dev<float>(size_t(cap8) * nkv);
+    k_fill_kv8<<<1024, 256>>>(K8, size_t(cap8) * row, Ks8, size_t(cap8) * nkv, 13u);
+    k_fill_kv8<<<1024, 256>>>(V8, size_t(cap8) * row, Vs8, size_t(cap8) * nkv, 17u);
+    const KvRef kv8{K8, V8, Ks8, Vs8};
+    float *dflt = dev<float>(size_t(rows_most) * qrow), *dflt8 = dev<float>(size_t(rows_most) * qrow);
+    for (int rows : {100, rows_most}) {
+      const std::string tag = "P " + std::to_string(p0) + " rows " + std::to_string(rows);
+      const size_t bytes = size_t(rows) * qrow * sizeof(float);
+      pass(p0, rows, gate, out);
+      flash(TL, kv, p0, 0, rows, gate, dflt);
+      flash(TL, kv8, p0, 0, rows, gate, dflt8);
+      report(!same_bits(out, dflt, bytes), "attention_flash, the defaults: not k_flash_gqa32's bits " + tag);
+      int named = 0, wrong = 0;
+      for (int t = 0; t < tables::kSkuCount; ++t) {
+        KernelOptions o;
+        o.tuning = t;
+        Launch L = TL;
+        L.opt = &o;
+        const bool g32 = names_shape(t);
+        named += g32;
+        CK(cudaMemset(other, 0xff, bytes));
+        flash(L, kv, p0, 0, rows, gate, other);
+        bool ok = same_bits(g32 ? out : dflt, other, bytes);
+        CK(cudaMemset(other, 0xff, bytes));
+        flash(L, kv8, p0, 0, rows, gate, other);
+        ok &= same_bits(dflt8, other, bytes);
+        if (!ok && ++wrong <= 4) std::printf("       table %s: other bits\n", tables::kSkus[t].name);
+      }
+      report(wrong == 0, "attention_flash under " + std::to_string(tables::kSkuCount) + " tables: k_flash_gqa32's bits "
+                         "under the " + std::to_string(named) + " naming the shape, the defaults' under the others, "
+                         "an FP8 cache the defaults' under all " + tag);
+    }
+    for (void* x : std::initializer_list<void*>{K8, V8, Ks8, Vs8, dflt, dflt8}) CK(cudaFree(x));
   }
   for (void* x : std::initializer_list<void*>{K, V, q, gate, out, other, state, sk, sv, P0}) CK(cudaFree(x));
 }
