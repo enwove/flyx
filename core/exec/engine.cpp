@@ -1269,8 +1269,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
                                                                      : load_adjustments_.back().detail.c_str());
   }
 
-  if (probe_split) {
-    // The drafter loaded at its own split, not plain decoding's: it names the split, and the load fails.
+  if (probe_split && resident_experts != plain_loaded) {
+    // The drafter loaded at its own split, not plain decoding's: it names the split, and the load fails.  (Where its
+    // retries stop at plain decoding's split, both decode with the same experts on the CPU, and the load stands.)
     *err = "Not enough VRAM for the target's experts at plain decoding's split beside the drafter." +
            split_for_drafter(resident_experts);
     plans_.free(api_);

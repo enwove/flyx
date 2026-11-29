@@ -510,6 +510,38 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Where the named drafter's retries stop at the split plain decoding loads at, the load stands: the estimate keeps
+  // all eight experts beside it, the device takes six with or without it, plain decoding settles at five and so does
+  // the drafter (review r3, R3-1).
+  {
+    reset_hooks();
+    g_expert_caps = true;
+    g_cpu_experts = true;
+    g_total_vram = 12ull << 30;
+    const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    g_allocator_experts = 6;
+    g_allocator_experts_plain = 6;
+    g_free_vram = g_target_bytes + (512ull << 20) + reserve + 8 * (64ull << 20);
+    EngineOptions eo;
+    eo.prefill_chunk = 128;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 128;
+    eo.drafter = "mtp";
+    Engine drafted;
+    err.clear();
+    const bool loaded = drafted.load(model, eo, &err);
+    const int drafted_split = int(g_used_experts) - 1;
+    check(loaded && std::string(drafted.drafter()) == "mtp" && drafted_split == 5,
+          "a named drafter whose retries stop at plain decoding's split loads there: " + err);
+    EngineOptions plain_eo = eo;
+    plain_eo.drafter = "none";
+    plain_eo.speculative = false;
+    Engine plain;  // loads last: the threshold checks below take its file bytes
+    check(loaded && plain.load(model, plain_eo, &err) && int(g_used_experts) - 1 == drafted_split &&
+              tokens(plain) == tokens(drafted),
+          "plain decoding loads at the same split and gives the same tokens: " + err);
+  }
+
   // Exactly 32 decimal GB after the plain target. Adding any drafter crosses the old precision threshold.
   const uint64_t target_file_bytes = g_file_bytes;
   auto threshold_device = [&] {
