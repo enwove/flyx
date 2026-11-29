@@ -233,6 +233,19 @@ OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
           }};
 }
 
+// expert_hybrid_share: a percent of a visit's host candidates, or -1 (the default) for the take the load measured.
+OptionSpec share_opt(const char* name, int BackendOptions::*field) {
+  OptionSpec spec = whole_opt(name, field);
+  spec.parse = [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
+    int v = -1;
+    if (value != "-1" && (!parse_whole_val(key, value, &v, error) || v > 100))
+      return *error = key + " takes -1 (the measured take) or a percent from 0 to 100, not \"" + value + "\"", false;
+    options->*field = v;
+    return true;
+  };
+  return spec;
+}
+
 const std::vector<OptionSpec>& option_specs() {
   static const std::vector<OptionSpec> specs = {
       whole_opt("gpu_layers", &BackendOptions::gpu_layers),
@@ -241,7 +254,7 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("expert_threads", &BackendOptions::expert_threads),
       whole_opt("expert_simd", &BackendOptions::expert_simd),
       whole_opt("expert_hybrid", &BackendOptions::expert_hybrid),
-      whole_opt("expert_hybrid_share", &BackendOptions::expert_hybrid_share),
+      share_opt("expert_hybrid_share", &BackendOptions::expert_hybrid_share),
       whole_opt("expert_hybrid_threads", &BackendOptions::expert_hybrid_threads),
       whole_opt("expert_hybrid_wait_us", &BackendOptions::expert_hybrid_wait_us),
       flag_opt("expert_gather", &BackendOptions::expert_gather),
