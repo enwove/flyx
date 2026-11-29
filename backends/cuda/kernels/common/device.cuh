@@ -257,6 +257,37 @@ __device__ __forceinline__ void q8_store(const Out& o, int row, int grp, int at,
 __device__ __forceinline__ int q8_of(float v, float dg) {
   return dg > 0.f && dg <= 3.402823466e38f ? __float2int_rn(v / dg) : 0;
 }
+// A group's scale m / 127 (m >= 0 its largest magnitude), with no division where m is finite: q0 = m c (c = 1 / 127 to
+// nearest) and the remainder's correction fma(fma(-q0, 127, m), c, q0) round as the quotient does for every finite
+// m >= 0 (all of them checked).
+__device__ __forceinline__ float q8_scale_of(float m) {
+  if (!(m <= 3.402823466e38f)) return m / 127.f;
+  const float c = 1.f / 127.f, q0 = m * c;
+  return fmaf(fmaf(-q0, 127.f, m), c, q0);
+}
+// q8_of(v, dg) for a value of dg's group (|v| <= its largest magnitude) from r = __frcp_rn(dg), with no quotient: v r
+// lies within 2^-16 of v / dg and the quotient q8_of rounds within 2^-17 of it, so both round to one integer wherever
+// v r is more than 2^-15 from a half-integer; elsewhere (and for a NaN v, a zero or NaN dg) ok is cleared, and q8_of
+// gives the value.  An infinite dg gives 0 either way.
+__device__ __forceinline__ int q8_of_rcp(float v, float r, bool& ok) {
+  const float q = v * r;
+  const int n = __float2int_rn(q);
+  ok = ok && fabsf(q - float(n)) < 0.499969482421875f;  // 1/2 - 2^-15
+  return n;
+}
+// A group of 32 values in MXFP8 (ops/dtype/ref.h round_mxfp8), as the expert GEMMs read them: s = the exponent field
+// of their largest magnitude m less 8, within [1, 254] (mxfp8_exp_of), and a value's nearest e4m3 of
+// value / 2^(s - 127) with __NV_SATFINITE, its magnitude's code and its sign (mxfp8_of).  |v| 2^(127 - s) is one
+// product (2^-127, s = 254: a subnormal factor), exact where it is normal, as ldexpf is, and under e4m3's least step
+// where it is not, a zero code either way: ldexpf's codes for every value at every s (all of them checked).
+__device__ __forceinline__ int mxfp8_exp_of(float m) {
+  return min(max(int((__float_as_uint(m) >> 23) & 0xFFu) - 8, 1), 254);
+}
+__device__ __forceinline__ uint32_t mxfp8_of(float v, int s) {
+  const float p2 = __uint_as_float(s < 254 ? uint32_t(254 - s) << 23 : 0x00400000u);
+  const __nv_fp8_storage_t c = __nv_cvt_float_to_fp8(fabsf(v) * p2, __NV_SATFINITE, __NV_E4M3);
+  return uint32_t(uint8_t(c)) | (v < 0.f ? 0x80u : 0u);
+}
 // A warp's 32 values, lane l value 32 grp + l of the row (every lane of the warp calls it).
 template <bool CONTIGUOUS = false, bool ALSO = false>
 __device__ __forceinline__ void put_q8(const Out& o, int row, int grp, float v) {

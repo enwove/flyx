@@ -1896,11 +1896,19 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   }
 
   // The activations in bf16 straight into the down GEMM: an NVFP4 round's, or a pass's on MXFP4 bf16 experts (fused,
-  // one gate|up matrix: the same bits as staging them)
-  const bool bf16_pass = fused && !f.separate_gate_up && moe_mxfp4_bf16_act_staged(f.gate_up, R, L);
+  // one gate|up matrix, the down matrix MXFP4 bf16 too: the same bits as staging them)
+  const bool bf16_pass = fused && !f.separate_gate_up && moe_mxfp4_bf16_act_staged(f.gate_up, R, L) &&
+                         moe_mxfp4_bf16_act_staged(f.down, R, L);
   bf16* act_bf16 = (round_q8 && moe_round_bf16_down(f.down, R, K, I, msc, L)) || bf16_pass
                        ? reinterpret_cast<bf16*>(rv.b.moe_act)
                        : nullptr;
+  // The activations staged for the down GEMM by the gate|up GEMM: a pass's on MXFP4 experts with MXFP8 or 8-bit inputs
+  // (fused, one gate|up matrix, both GEMMs' experts so: the same bits as staging them; values and scales under a third
+  // of moe_act)
+  uint8_t* act8 = fused && !f.separate_gate_up && moe_mxfp4_act8_staged(f.gate_up, R, L) &&
+                          moe_mxfp4_act8_staged(f.down, R, L)
+                      ? reinterpret_cast<uint8_t*>(rv.b.moe_act)
+                      : nullptr;
   // The grouping of the rows by expert that the gate|up GEMM leaves in the scratch, which the down GEMM takes over.
   int grouped = 0;
   if (f.separate_gate_up) {
@@ -1910,14 +1918,14 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, R * K, st);
   } else if (fused) {
     grouped = moe_gate_up(rv.b.h, H, f.gate_up, rv.b.moe_idx, R, K, I, H, f.act, true, rv.b.moe_act, I, msc, L,
-                          round_q8, act_bf16);
+                          round_q8, act_bf16, act8);
   } else {
     grouped = moe_gate_up(rv.b.h, H, f.gate_up, rv.b.moe_idx, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L);
     moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st);
   }
   if (f.post_conv) {
     moe_down(rv.b.moe_act, I, f.down, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, rv.b.post_raw, H, false, msc, L, act_bf16,
-             grouped);
+             grouped, nullptr, act8);
     if (fused && ps.round && R <= FLYX_MAX_ROWS && ps.res && rv.b.post_out && H <= 5120) {
       ps.res->pending = PendingPostConv{rv.b.post_raw, f.post_conv, f.sconv, f.sconv_offset, f.conv, false};
       return;
@@ -1940,7 +1948,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                            !f.body_only && !f.shared_inter && !na->body_only && !na->lora && na->hidden == H &&
                            na->w_in.q8_inputs() && !residual16(ps);
     moe_down(rv.b.moe_act, I, f.down, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, x_cur, H, !f.body_only, msc, L, act_bf16,
-             grouped, f.down_b, then_norm ? NextNorm{na->norm.w, na->norm.offset, na->norm.eps} : NextNorm{});
+             grouped, f.down_b, act8, then_norm ? NextNorm{na->norm.w, na->norm.offset, na->norm.eps} : NextNorm{});
     if (then_norm) ps.res->normed = na;
   }
   if (f.shared_inter) {

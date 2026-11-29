@@ -282,8 +282,9 @@ __global__ void k_moe_act_rows(const float* __restrict__ gu, int ld_gu, int I, M
 }
 
 // Rows of float32 values as MXFP8 (ops/dtype/ref.h round_mxfp8, FLYX_ACT_MXFP8): per 32 values the exponent field of
-// their largest magnitude less 8, within [1, 254] (q8_s: a byte each), each value's nearest e4m3 of value / 2^(s - 127)
-// with __NV_SATFINITE (its magnitude's code and its sign: the reference's bytes).  A warp a group of 32.
+// their largest magnitude less 8, within [1, 254] (s: a byte each), each value's nearest e4m3 of value / 2^(s - 127)
+// with __NV_SATFINITE (its magnitude's code and its sign: the reference's bytes; mxfp8_exp_of, mxfp8_of).  A warp a
+// group of 32.
 __global__ void __launch_bounds__(256)
     k_moe_stage_mxfp8(const float* x, int ldx, int K, uint8_t* __restrict__ q, uint8_t* __restrict__ s) {
   pdl_trigger();
@@ -294,9 +295,8 @@ __global__ void __launch_bounds__(256)
     float m = fabsf(a);
 #pragma unroll
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    const int se = min(max(int((__float_as_uint(m) >> 23) & 0xFFu) - 8, 1), 254);
-    const __nv_fp8_storage_t c = __nv_cvt_float_to_fp8(ldexpf(fabsf(a), 127 - se), __NV_SATFINITE, __NV_E4M3);
-    q[size_t(r) * K + 32 * grp + lane] = uint8_t(c) | (a < 0.f ? 0x80u : 0u);
+    const int se = mxfp8_exp_of(m);
+    q[size_t(r) * K + 32 * grp + lane] = uint8_t(mxfp8_of(a, se));
     if (lane == 0) s[size_t(r) * units + grp] = uint8_t(se);
   }
 }
@@ -1546,9 +1546,25 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
          sc->down_buf && sc->bf16_a && sc->stage_elems >= size_t(rows) * top_k * K;
 }
 
+// A pass (moe_gate_up and moe_down) on MXFP4 experts with MXFP8 inputs (FLYX_ACT_MXFP8, and FLYX_ACT_MXFP8_Q8's passes)
+// or 8-bit ones: the gate|up pass kernel writes the activations staged for the down pass kernel.
+bool moe_mxfp4_act8_staged(const ExpertMat& W, int rows, const Launch& L) {
+  return W.packed() && W.blk.dtype == FLYX_DT_GGML_MXFP4 && !W.blk.bf16 &&
+         (W.blk.mxfp8 || W.blk.mxfp8_q8 || W.blk.q8) && rows > FLYX_MAX_ROWS && !L.round_rows;
+}
+
+namespace {
+// Where act8 (moe_gate_up, moe_down) holds the chunk of rows from r0 of `rows`, top_k pairs a row and K values a pair:
+// its values, then its scales (sb bytes each) past every row's values.
+size_t act8_values(int r0, int top_k, int K) { return size_t(r0) * top_k * K; }
+size_t act8_scales(int rows, int r0, int top_k, int K, size_t sb) {
+  return size_t(rows) * top_k * K + size_t(r0) * top_k * (K / 32) * sb;
+}
+}  // namespace
+
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                 const MoeAct& mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
-                const Launch& L, bool q8_ready, bf16* act_bf16) {
+                const Launch& L, bool q8_ready, bf16* act_bf16, uint8_t* act8) {
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
   if (q8_ready && !moe_round_q8(W, rows, top_k, K, sc))
@@ -1557,6 +1573,8 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
     throw std::runtime_error("moe_gate_up: BF16 output requires a staged Q8 round or a pass on MXFP4 bf16 experts");
   if (act_bf16 && (!fuse_act || ld_out != I))
     throw std::runtime_error("moe_gate_up: BF16 output requires contiguous fused activations");
+  if (act8 && (!fuse_act || q8_ready || act_bf16 || !moe_mxfp4_act8_staged(W, rows, L)))
+    throw std::runtime_error("moe_gate_up: staged 8-bit output requires fused activations in a pass on MXFP4 experts");
   // A prefill pass of more than FLYX_MAX_ROWS rows; a round of any width (Launch::round_rows: a wide lookup round's
   // 17..64 rows too) takes a round's kernels and inputs, every row a 1..16-row round's bits
   const bool pass = rows > FLYX_MAX_ROWS && !L.round_rows;
@@ -1579,10 +1597,14 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
       const int bm = pass ? moe_mxfp4_mxfp8_pass_rows(M, W.n_experts) : moe_mxfp4_bm(M, W.n_experts);
       group_tasks(ec, M, W.n_experts, bm, sc, st);
       grouped = rc == rows ? bm : 0;
-      float* oc = out + size_t(r0) * top_k * ld_out;
+      float* oc = act8 ? nullptr : out + size_t(r0) * top_k * ld_out;
+      // act8: the down GEMM's inputs, e4m3 codes and ue8m0 exponents
+      uint8_t* oq = act8 ? act8 + act8_values(r0, top_k, I) : nullptr;
+      uint8_t* os = act8 ? act8 + act8_scales(rows, r0, top_k, I, 1) : nullptr;
       const int mt = max_work_tiles(M, W.n_experts, bm);
       if (pass)
-        moe_mxfp4_mxfp8_pass(fuse_act, false, bm, xa, xs, W, N_work, I, K, *sc, mt, top_k, mact, oc, ld_out, L);
+        moe_mxfp4_mxfp8_pass(fuse_act, false, bm, xa, xs, W, N_work, I, K, *sc, mt, top_k, mact, oc, ld_out, L, oq,
+                             os);
       else moe_mxfp4_mxfp8_mma(fuse_act, false, bm, xa, xs, W, N_work, I, K, *sc, mt, top_k, mact, oc, ld_out, L);
     }
     return grouped;
@@ -1626,8 +1648,12 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
       const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts);
       group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, bm, sc, st);
       grouped = rc == rows ? bm : 0;
+      float* oc = act8 ? nullptr : out + size_t(r0) * top_k * ld_out;
+      // act8: the down GEMM's inputs, int8 values and float32 scales
+      int8_t* oq = act8 ? reinterpret_cast<int8_t*>(act8 + act8_values(r0, top_k, I)) : nullptr;
+      float* os = act8 ? reinterpret_cast<float*>(act8 + act8_scales(rows, r0, top_k, I, sizeof(float))) : nullptr;
       moe_mxfp4_q8_pass(fuse_act, false, bm, sc->q8_a, sc->q8_d, W, N_work, I, K, *sc,
-                        max_work_tiles(M, W.n_experts, bm), top_k, mact, out + size_t(r0) * top_k * ld_out, ld_out, L);
+                        max_work_tiles(M, W.n_experts, bm), top_k, mact, oc, ld_out, L, oq, os);
     }
     return grouped;
   }
@@ -1705,7 +1731,8 @@ namespace {
 // moe_down; then: the next block's norm, true where the weighted sum applied it (a pass's MXFP4 kernels)
 bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
-                   const Launch& L, const bf16* act_bf16, int grouped, const float* bias, const NextNorm& then) {
+                   const Launch& L, const bf16* act_bf16, int grouped, const float* bias, const uint8_t* act8,
+                   const NextNorm& then) {
   cudaStream_t st = L.st;
   // a pass's weighted sum of a chunk of rc rows from r0, with the next block's norm where it is asked for
   const bool sum_norm = then.w && rows > FLYX_MAX_ROWS && H % 32 == 0 && H <= 5120 && top_k <= 8 && ld_out % 4 == 0 &&
@@ -1721,6 +1748,8 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
   };
   if (act_bf16 && !moe_round_bf16_down(W, rows, top_k, K, sc, L) && !moe_mxfp4_bf16_act_staged(W, rows, L))
     throw std::runtime_error("moe_down: pre-staged BF16 input requires an NVFP4 round or a pass on MXFP4 bf16 experts");
+  if (act8 && !moe_mxfp4_act8_staged(W, rows, L))
+    throw std::runtime_error("moe_down: pre-staged 8-bit input requires a pass on MXFP4 experts");
   const bool pass = rows > FLYX_MAX_ROWS && !L.round_rows;  // as moe_gate_up
   if (W.packed() && (W.blk.mxfp8 || (W.blk.mxfp8_q8 && pass))) {  // MXFP8 inputs (moe_gate_up)
     const bool has_down = sc && sc->down_buf && sc->tasks && sc->pairs && sc->q8_a && sc->q8_d &&
@@ -1732,9 +1761,14 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
       if (sc->stage_elems < size_t(M) * size_t(K)) throw std::runtime_error("moe_down: MXFP8 rows past the scratch");
       const int* ec = eidx + size_t(r0) * top_k;
-      auto* xa = reinterpret_cast<uint8_t*>(sc->q8_a);
-      auto* xs = reinterpret_cast<uint8_t*>(sc->q8_d);
-      launch_dependent(k_moe_stage_mxfp8, dim3(M), dim3(256), L, act + size_t(r0) * top_k * ld_act, ld_act, K, xa, xs);
+      // the rows in MXFP8: as moe_gate_up staged them (act8), else staged here
+      auto* sq = reinterpret_cast<uint8_t*>(sc->q8_a);
+      auto* ss = reinterpret_cast<uint8_t*>(sc->q8_d);
+      const uint8_t* xa = act8 ? act8 + act8_values(r0, top_k, K) : sq;
+      const uint8_t* xs = act8 ? act8 + act8_scales(rows, r0, top_k, K, 1) : ss;
+      if (!act8)
+        launch_dependent(k_moe_stage_mxfp8, dim3(M), dim3(256), L, act + size_t(r0) * top_k * ld_act, ld_act, K, sq,
+                         ss);
       const int bm = pass ? moe_mxfp4_mxfp8_pass_rows(M, W.n_experts) : moe_mxfp4_bm(M, W.n_experts);
       if (rc != rows || !tiles_serve(grouped, bm, rc)) group_tasks(ec, M, W.n_experts, bm, sc, st);
       const int mt = max_work_tiles(M, W.n_experts, bm);
@@ -1776,11 +1810,15 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
       if (sc->stage_elems < size_t(M) * size_t(K)) throw std::runtime_error("moe_down: 8-bit rows past the scratch");
       const int* ec = eidx + size_t(r0) * top_k;
-      moe_stage_q8(act + size_t(r0) * top_k * ld_act, ld_act, K, M, *sc, false, st);
+      // the rows in 8 bits: as moe_gate_up staged them (act8), else staged here
+      const int8_t* xa = act8 ? reinterpret_cast<const int8_t*>(act8 + act8_values(r0, top_k, K)) : sc->q8_a;
+      const float* xs =
+          act8 ? reinterpret_cast<const float*>(act8 + act8_scales(rows, r0, top_k, K, sizeof(float))) : sc->q8_d;
+      if (!act8) moe_stage_q8(act + size_t(r0) * top_k * ld_act, ld_act, K, M, *sc, false, st);
       const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts);
       if (rc != rows || !tiles_serve(grouped, bm, rc)) group_tasks(ec, M, W.n_experts, bm, sc, st);
-      moe_mxfp4_q8_pass(false, true, bm, sc->q8_a, sc->q8_d, W, H, H, K, *sc, max_work_tiles(M, W.n_experts, bm),
-                        top_k, MoeAct{}, sc->down_buf, H, L);
+      moe_mxfp4_q8_pass(false, true, bm, xa, xs, W, H, H, K, *sc, max_work_tiles(M, W.n_experts, bm), top_k,
+                        MoeAct{}, sc->down_buf, H, L);
       weighted_sum(r0, rc, ec);
     }
     return sum_norm;
@@ -1854,9 +1892,9 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
 
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
-              const bf16* act_bf16, int grouped, const float* bias, NextNorm then) {
+              const bf16* act_bf16, int grouped, const float* bias, const uint8_t* act8, NextNorm then) {
   if (!moe_down_rows(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, act_bf16, grouped,
-                     bias, then) &&
+                     bias, act8, then) &&
       then.w)
     rmsnorm_split(out, ld_out, then.w, then.offset, then.eps, rows, H, L, true);
 }

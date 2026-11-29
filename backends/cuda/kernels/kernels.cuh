@@ -2083,11 +2083,14 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
 // fuse_act=true applies act in registers and writes [rows*top_k, I] (bit-identical to unfused + moe_act_rows).
 // act_bf16 (with fuse_act and moe_round_q8): the activations there in bf16, each rounded to nearest as staging
 // rounds it, not in out; storage of its own, as sc->bf16_a lies over the 8-bit rows this GEMM is reading.
+// act8 (with fuse_act and moe_mxfp4_act8_staged): the activations there as moe_down's staging would leave them for
+// its pass kernel, not in out: [rows * top_k][I] bytes (e4m3 codes, or int8), then their scales [rows * top_k][I / 32]
+// (ue8m0 bytes, or float32); storage of its own too.
 // Returns the rows a work tile holds of the grouping by expert it leaves in sc for all `rows` at once (0: none),
 // what moe_down takes as `grouped` for the same eidx and rows.
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                 const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
-                bool q8_ready = false, bf16* act_bf16 = nullptr);
+                bool q8_ready = false, bf16* act_bf16 = nullptr, uint8_t* act8 = nullptr);
 // MXFP4 experts with MXFP8 inputs (FLYX_ACT_MXFP8) on sm_120a's block-scaled tensor cores (moe_mxfp4_mxfp8.cu; a stub
 // where sm_120 is not built): whether this device runs them, and the expert GEMM over the tasks sc holds (grouped by
 // moe_gate_up / moe_down, bm rows a task: moe_mxfp4_bm) of the inputs xa (e4m3 [rows][K]) with their scales xs (ue8m0
@@ -2099,9 +2102,12 @@ void moe_mxfp4_mxfp8_mma(bool fuse_act, bool is_down, int bm, const uint8_t* xa,
 // The same products for a prefill pass (more than FLYX_MAX_ROWS rows): one float32 sum an output in K's order, every
 // tile shape the same bits (within float32 sums of the rounds' kernel above); the rows a task by the rows an expert
 // has (moe_mxfp4_mxfp8_pass_rows), the tasks grouped so.
+// oq, os (gate|up with its activation alone, I_or_H % 32 == 0): the activations staged for the down pass as
+// k_moe_stage_mxfp8 stages them (e4m3 codes [pairs][I_or_H], ue8m0 exponents [pairs][I_or_H / 32]), in place of out.
 void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* xa, const uint8_t* xs,
                           const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles,
-                          int top_k, MoeAct mact, float* out, int ld_out, const Launch& L);
+                          int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, uint8_t* oq = nullptr,
+                          uint8_t* os = nullptr);
 // MXFP4 experts with bf16 inputs (FLYX_ACT_BF16) on the bf16 tensor cores (moe_mxfp4_bf16.cu): float32 rows staged as
 // bf16 with each 32-value block's values in the pairs (c, c + 16) (K a multiple of 32); the rows a task of the MXFP4
 // expert GEMMs (these and moe_mxfp4_mxfp8_mma) for `pairs` (row, expert) pairs over n_experts (16 or 32: the same
@@ -2127,10 +2133,15 @@ bool moe_mxfp4_bf16_act_staged(const ExpertMat& W, int rows, const Launch& L);
 // them (xa int8 [rows][K], xs a float32 scale a block of 32), the GGML values in int8 on mma.sync s8, a unit's exact
 // sum times both scales added unit after unit in K's order: every tile shape the same bits; the rows a task
 // (moe_mxfp4_q8_pass_rows: 16, 64 or 128 by the rows an expert averages), the tasks grouped so.
+// oq, os (gate|up with its activation alone, I_or_H % 32 == 0): the activations staged for the down pass as
+// moe_stage_q8 stages them (int8 [pairs][I_or_H], float32 scales [pairs][I_or_H / 32]), in place of out.
 int moe_mxfp4_q8_pass_rows(int pairs, int n_experts);
 void moe_mxfp4_q8_pass(bool fuse_act, bool is_down, int tok, const int8_t* xa, const float* xs, const ExpertMat& W,
                        int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact,
-                       float* out, int ld_out, const Launch& L);
+                       float* out, int ld_out, const Launch& L, int8_t* oq = nullptr, float* os = nullptr);
+// Whether a pass of `rows` on these MXFP4 experts with MXFP8 or 8-bit inputs takes its gate|up's activations staged
+// for the down GEMM by the gate|up pass kernel (moe_gate_up's and moe_down's act8; the same bits as staging them).
+bool moe_mxfp4_act8_staged(const ExpertMat& W, int rows, const Launch& L);
 // The rows a task of the MXFP4 pass kernels for `pairs` (row, expert) pairs over n_experts, by the rows an expert has
 // on average: moe_mxfp4_bf16_pass's (32, 64 or 128) and moe_mxfp4_mxfp8_pass's (16, 64 or 128).
 int moe_mxfp4_bf16_pass_rows(int pairs, int n_experts);
@@ -2138,6 +2149,7 @@ int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts);
 // Weighted down-projection: out[r, n] (=|+=) sum_{k=0..top_k-1} ew[r, k] * (down_{eidx[r, k]}(act[r * top_k + k])[n]
 // + bias[eidx[r, k], n]) (bias [E, H], null: none).
 // act_bf16 (with moe_round_bf16_down): its input [rows*top_k, K] in bf16 already, read in place of act.
+// act8 (with moe_mxfp4_act8_staged): its input staged already, as moe_gate_up's act8 leaves it, read in place of act.
 // grouped: moe_gate_up's return for these eidx and rows, sc untouched since; its work tiles are taken where they are
 // the ones this GEMM would group (0: group them here).
 // then (w set): the next block's norm of the rows out holds after, in 8 bits as rmsnorm_split writes them (its q8),
@@ -2148,7 +2160,8 @@ struct NextNorm {
 };
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
-              const bf16* act_bf16 = nullptr, int grouped = 0, const float* bias = nullptr, NextNorm then = {});
+              const bf16* act_bf16 = nullptr, int grouped = 0, const float* bias = nullptr,
+              const uint8_t* act8 = nullptr, NextNorm then = {});
 // The weighted sum of a pass's down rows (k_moe_weighted_sum's: out[r] (=|+=) sum_k ew[r, k] (down[r, k] +
 // bias[eidx[r, k]]), its sums column by column) and the norm of the rows it leaves in 8 bits (rmsnorm_split's q8 rows,
 // k_rmsnorm's sums), the rows r0 .. r0 + rows of a pass of total_rows: more than 16, H % 32 == 0, H <= 5120.
