@@ -410,10 +410,10 @@ within 0.5% of this table's. Against the plugin at 15 drafts flyx is 1.4-6.1% fa
 with widths chosen every round), at about the same tokens a round: its round is shorter. Every flyx answer is plain decoding's; SGLang's speculative answers were
 its own plain decoding's in 8 of the 30 GSM8K prompts (`--same-as` a run of the server without `--speculative-*`).
 
-This GPU's table (`backends/cuda/variants/sm120/tables/rtxpro6000.toml`, `cuda_bench tune gemm` on the four bf16 GEMMs
-Qwen3-8B runs, on bf16 inputs) gives them rules of their own at 1..16 rows, bit-identical configurations: q|k|v,
-attention out, mlp gate|up and mlp down read 1416, 1360, 1507 and 1431 GB/s at 1 row and 1354, 1327, 1447 and 1334 at 16
-(the mlp down from 9 rows with each column tile's chunks split among four blocks).
+This GPU's table (`backends/cuda/variants/sm120/tables/rtxpro6000.toml`, `cuda_bench tune gemm` on the four bf16
+GEMMs Qwen3-8B runs, on bf16 inputs, driver `620.70.06`) gives them rules of their own at 1..16 rows, bit-identical
+configurations: q|k|v, attention out, mlp gate|up and mlp down read 1416, 1360, 1507 and 1431 GB/s at 1 row and 1354,
+1327, 1447 and 1334 at 16 (the mlp down from 9 rows with each column tile's chunks split among four blocks).
 
 ### EAGLE-4 on Qwen3.8-27B BF16 against SGLang's EAGLE-4 (RTX PRO 6000 Server Edition)
 
@@ -476,16 +476,16 @@ of 4 for 10 steps, best first greedy; sampled, the candidates scored by how like
 verification](design/tree-verification.md)) and prompt-lookup rounds; eight sessions' rounds are batched up to 64 rows
 (`wide`; in batches of 16 rows, `wide=0`, 315.4 tok/s at T = 0), the chains drafted in lockstep, trees alone, a session
 past the first adding what the engine timed at load (0.11 and 0.25 ms in two loads): each session's GDN mixer (where
-every session's rows fit `gdn_round`: 8 at most) and attention, and each lockstep draft step's own kernels, one launch
-for all the sessions (`seq_batch`), the head over all the batch's rows at once (the certified head greedy, its W12 copy
-sampled), the GEMMs of 17..64 rows on the bf16 rows their fused producers write where they have them. Its bf16 GEMMs
-of rounds take their inputs rounded once to bf16
-(against three bf16 parts: KL 0.00010, GSM8K 95.22% against 95.15%, [numerics](design/numerics.md)), its head three bf16
-parts at every row count; most of its GEMMs of 5120 columns split a column tile's chunks among four blocks at 9..16 rows
-(the mlp down from 5 rows: 1365 GB/s at 16), its GEMMs of 17..64 rows read each span of weights once for up to four
-tiles of 16 rows (the gate|up at 64 rows 1316 GB/s), and its prefill GEMMs on bf16 weights a TMA pipeline of 256 x 128
-tiles (`k_gemm_tma`, `sm_120a`) where its blocks fill the SMs, else cp.async tiles of 64 rows (a chat prompt's first
-token after about 47 ms).
+every session's rows fit `gdn_round`: 8 at most, the layer without adapters) and attention, and each lockstep draft
+step's own kernels, one launch for all the sessions (`seq_batch`), the head over all the batch's rows at once (the
+certified head greedy, its W12 copy sampled), the GEMMs of 17..64 rows on the bf16 rows their fused producers write
+where they have them. Its bf16 GEMMs of rounds take their inputs rounded once to bf16 (against three bf16 parts: KL
+0.00010, GSM8K 95.22% against 95.15%, [numerics](design/numerics.md)), its head three bf16 parts at every row count;
+most of its GEMMs of 5120 columns split a column tile's chunks among four blocks at 9..16 rows (the mlp down from 5
+rows: 1365 GB/s at 16), its GEMMs of 17..64 rows read each span of weights once for up to four tiles of 16 rows (the
+gate|up at 64 rows 1316 GB/s), and its prefill GEMMs on bf16 weights a TMA pipeline of 256 x 128 tiles (`k_gemm_tma`,
+`sm_120a`) where its blocks fill the SMs, else cp.async tiles of 64 rows (a chat prompt's first token after about 47
+ms).
 
 #### 200,000-token prompts
 
@@ -598,7 +598,7 @@ done
 | `bench/tiers/run_tiers.sh` + `bench/tiers/tiers_table.py` | One model's quantization tiers against its drafters on those workloads: decode speed, size, peak VRAM, KL against the unquantized model, every drafted text checked against plain decoding; every tier and drafter loaded on a real card of each size, with a display and headless, at each RAM size (`--vram-reserve`; `--ram-reserve` with `--kv-ram auto`, so that K/V and streamed layers share half of it) for the context it gets and timed there (flyx streams layers from RAM to hold a context the card cannot), and two tiers to offer per card, drafted at 100 tok/s or faster (the best KL with 32K of context, the best with the model's own), several models' merged into one card table by perplexity; the recommended tiers packed with their drafters in order (`flyx pack`), checked to decode as their GGUFs do and to load on a real card as measured, and the repository's `flyx-tiers.json` that `flyx run` picks a card's tier by. A configuration file per model (`bench/tiers/models/`); the steps and checks are [`bench/tiers/README.md`](../bench/tiers/README.md). |
 | `bench/prompts/` | Fixed prefill prompt fixtures (`p512.txt`, `long.txt`, `prompt_6k.txt`), and the long chat prompts and the prompt sets DV is measured on. |
 | `bench/replay/agent_replay.py` | Multi-turn tool-using OpenAI replay measuring recomputed prompt tokens and TTFT p50/p95. |
-| `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `fp4`, `decode`, `tc`, `w4a4`, `w12`, `head`, `pick`, `gdn`, `attn`, `flash`, `mlp`, `blocks`, `q8runs`, `rounds`, `moe`, `strata`, `mma`, `host_read`, `graphs`) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]`; NxK: a model's bf16 GEMMs alone, of 1..16 rows with `gemm` and of 17..64 with `rows`, for a table that inherits the rest). |
+| `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `fp4`, `decode`, `tc`, `w4a4`, `w12`, `head`, `pick`, `gdn`, `attn`, `flash`, `mlp`, `blocks`, `q8runs`, `rounds`, `moe`, `strata`, `mma`, `host_read`, `graphs`) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]`; NxK: a model's linears alone, the shapes `--backend-opt log_shapes=1` prints, of 1..16 rows with `gemm` and of 17..64 with `rows`, for a table that inherits the rest; an output head's 17..64-row rule comes from `cuda_bench head NxK`, on the head's own kernels). |
 | `tree_bench` | Speculative tree verification latency and acceptance: `tree_bench MODEL [--ctx-at P] [--widths 1,15,31,63] [--drafted T]` (every width timed from the same context; trees of up to 63 drafts where the backend lowers them). |
 | `flyx bench --prompts` | A prompt set (`{"question"}`, `{"messages"}` or `{"ids"}` a line), every prompt's tokens and rounds in the `--json` record: `flyx bench MODEL --prompts FILE.jsonl [--suffix S] [--limit N] --json OUT.json`; `tests/e2e/check_dv.py` scores and compares such records. |
 | `bench/ab/paired_records.sh`, `bench/ab/summarize_records.py`, `bench/ab/same_runs.py` | Two builds' `flyx bench --prompts` runs in turns (waiting for a quiet GPU), their medians, and whether two runs give the same answers and rounds. |

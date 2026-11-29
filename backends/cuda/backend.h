@@ -135,7 +135,8 @@ inline void destroy_side(SideStream& s) {
 //   fusion=0              the generic implementation of every region, no fused overrides
 //   gdn_round=0           a GDN layer's round as four kernels, not one
 //   seq_batch=0           a round of several sessions launches each session's GDN mixer, attention and draft steps'
-//                         own kernels on its own, not one launch for all of them (the same bits)
+//                         own kernels on its own, not one launch for those that take one (KernelOptions::seq_batch;
+//                         the same bits)
 //   stacks=0              every run of one block type in a stack its own round launch (gemm_blocks_staged_runs)
 //   round_glu=0           a round's SwiGLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
