@@ -434,18 +434,25 @@ bool make_sign_head_for(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N
   return true;
 }
 
+// Whether drafts pick their candidates from a 1-bit copy of head h (draft_pick, draft_head=pick): a head of whole
+// groups of 128 values and kDraftPickFloats tokens or more, packed or at most 4096 wide.
+bool want_sign_head(const HeadBlock& h, const BackendOptions& o) {
+  return !o.full_draft_head && (h.w || h.wb.data) && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats &&
+         (h.wb.data || h.hidden <= 4096);
+}
+
 }  // namespace
 
 // Drafter linears were stream-quantized as Pass 2 of bind() uploaded them (WeightLoader::lin_stack_quant); what is
-// left here are the head copies drafts pick candidates from, for every drafter that reads the target's head (MTP,
-// DFlash2, DSpark).
+// left here are the head copies drafts pick candidates from: the heads MTP, DFlash2 and DSpark read (the target's, or
+// one of their own), and the 1-bit copy of Gemma 4's assistant's own head where its drafts score it whole (a
+// clustered head scores only its best clusters' tokens, on the head itself: no copy).
 void make_draft_weights(flyx_bmodel* m) {
   if (m->opt.draft_weights == interfaces::DraftWeightsMode::kExact) return;
-  // Gemma 4's assistant picks its drafts from a head of its own: its 1-bit copy (a table of bf16 rows)
   if (m->gemma4_mtp_block >= 0) {
-    auto& h = block<HeadBlock>(m, block<Gemma4MtpBlock>(m, m->gemma4_mtp_block).head);
-    if (!m->opt.full_draft_head && (h.w || h.wb.data) && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats &&
-        (h.wb.data || h.hidden <= 4096))
+    const auto& g = block<Gemma4MtpBlock>(m, m->gemma4_mtp_block);
+    auto& h = block<HeadBlock>(m, g.head);
+    if (!g.n_centroids && want_sign_head(h, m->opt))
       make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
                          "assistant head");
   }
@@ -461,9 +468,7 @@ void make_draft_weights(flyx_bmodel* m) {
 
   for (int hid : head_ids) {
     auto& h = block<HeadBlock>(m, hid);
-    const bool want_sign =
-        !m->opt.full_draft_head && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats && (h.wb.data || h.hidden <= 4096);
-    if (want_sign && (h.wb.data || h.w)) {
+    if (want_sign_head(h, m->opt)) {
       make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
                          "draft head");
     } else if (!h.wb.data && h.w && h.hidden % 32 == 0) {

@@ -996,6 +996,29 @@ void packed_drafter(bool compact) {
   require(std::string(held_precision({&lin})) == (compact ? "nvfp4" : "q8"), "a drafter's precision as it is held");
 }
 
+// Gemma 4's assistant's own head gets a 1-bit copy where its drafts score it whole, none where it is clustered (its
+// drafts score its best clusters' tokens on the head itself).
+void assistant_head_copy() {
+  for (const int clusters : {0, 16}) {
+    flyx_bmodel m;
+    HeadBlock h;
+    h.hidden = 128;
+    h.vocab = kDraftPickFloats;
+    const size_t n = size_t(h.vocab) * size_t(h.hidden);
+    h.w = m.alloc<bf16>(n);
+    CK(cudaMemset(h.w, 0, n * sizeof(bf16)));
+    Gemma4MtpBlock g;
+    g.head = 0;
+    g.n_centroids = clusters;
+    m.blocks = {h, g};
+    m.gemma4_mtp_block = 1;
+    make_draft_weights(&m);
+    const bool copied = block<HeadBlock>(&m, 0).coarse.bits != nullptr;
+    require(copied == !clusters, clusters ? "no 1-bit copy of a clustered assistant head"
+                                          : "a 1-bit copy of an assistant head scored whole");
+  }
+}
+
 void held_labels() {
   Lin dense, fp4, q8, q4k, unbound;
   dense.w = reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
@@ -1155,6 +1178,7 @@ int main() {
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
     packed_drafter(true);
+    assistant_head_copy();
     held_labels();
     env_aliases();
   } catch (const std::exception& e) {
