@@ -2,10 +2,15 @@
 // Gemma 4's pieces against the float64 reference: a norm after a projection added to the residual and the layer's
 // scalar (norm_add), the embedding's scale (scale_rows), GELU's tanh form in the gated rows (swiglu), and attn_prep
 // on its global layers (v as k's projection, normed without a weight; proportional rotary from the table its bind
-// makes: a quarter of the head turned at the whole head's frequencies) and its sliding ones (v normed).
+// makes: a quarter of the head turned at the whole head's frequencies) and its sliding ones (v normed); its experts
+// (26B-A4B): the routed weights times each expert's scale (moe_route) and GELU (tanh) of the gate times up, on bf16,
+// Q8_0 and NVFP4 experts, gate and up of the last over scales of their own as GGML's NVFP4 stores them.
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "ops/activation/ref.h"
+#include "ops/dtype/ggml.h"
+#include "ops/dtype/ref.h"
+#include "ops/moe/ref.h"
 #include "ops/norm/ref.h"
 #include "ops/rope/ref.h"
 
@@ -284,6 +289,209 @@ void cluster_head_case() {
     CK(cudaFree(q));
 }
 
+// moe_route as Gemma 4's router runs it (26B-A4B: the top 8 of 128 experts): a softmax over every expert, the top_k
+// normalized, each weight times its expert's scale (expert_scale), against ops::moe_route.
+void moe_route_case() {
+  const int R = 9, E = 128, top_k = 8;
+  seed("gemma4_moe_route", R, E, top_k);
+  Vec logits = randv(size_t(R) * E, 2.0), scale = randv(size_t(E), 0.5);
+  for (double& v : logits) v = float(v);
+  for (double& s : scale) s = float(std::exp(s));
+  std::vector<int> want_i(size_t(R) * top_k);
+  Vec want_w(size_t(R) * top_k);
+  for (int r = 0; r < R; ++r)
+    ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, false, true, 0.0, 1.0, &want_i[size_t(r) * top_k],
+                   &want_w[size_t(r) * top_k], scale.data());
+  float *dl = up(logits), *ds = up(scale), *dw = dev<float>(want_w.size());
+  int* di = dev<int>(want_i.size());
+  moe_route(dl, nullptr, R, E, top_k, false, true, 0.f, 1.f, di, dw, TL, nullptr, ds);
+  const bool same = down_i(di, want_i.size()) == want_i;
+  std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", "moe_route times each expert's scale: the experts");
+  g_fail += !same;
+  expect("moe_route times each expert's scale: the weights", down(dw, want_w.size()), want_w, 1e-5);
+  for (void* p : {static_cast<void*>(dl), static_cast<void*>(ds), static_cast<void*>(dw), static_cast<void*>(di)})
+    CK(cudaFree(p));
+}
+
+// The experts a case runs: bf16; GGML's Q8_0 with 8-bit inputs (FLYX_ACT_Q8); NVFP4 with gate and up over
+// per-expert scales of their own, as GGML's NVFP4 experts store them, stacked under gate's as the bind stacks them.
+enum class Experts { bf16, q8_0, nvfp4_apart };
+
+// Random NVFP4 experts [E][N][K] as the kernels read them (ExpertMat q and s; rs is the caller's): e2m1 codes and an
+// e4m3 scale near 1 for each 16 values; their values in float64, without rs.
+void nvfp4_experts(int E, int N, int K, ExpertMat* w, Vec* f64) {
+  std::uniform_int_distribution<int> code_pair(0, 255), block_scale(0x30, 0x3F);  // e4m3 0.5 .. 1.875
+  std::vector<uint8_t> q(size_t(E) * N * (K / 2)), s(size_t(E) * N * (K / 16));
+  for (uint8_t& b : q) b = uint8_t(code_pair(rng));
+  for (uint8_t& b : s) b = uint8_t(block_scale(rng));
+  f64->resize(size_t(E) * N * K);
+  for (size_t row = 0; row < size_t(E) * N; ++row)
+    for (int k = 0; k < K; ++k) {
+      const uint8_t pair = q[row * (K / 2) + k / 2];
+      (*f64)[row * K + k] = ops::e2m1_to_double(uint8_t((k & 1) ? pair >> 4 : pair & 15)) *
+                            ops::e4m3_to_double(s[row * (K / 16) + k / 16]);
+    }
+  auto upload = [](const std::vector<uint8_t>& h) {
+    uint8_t* d = dev<uint8_t>(h.size());
+    CK(cudaMemcpy(d, h.data(), h.size(), cudaMemcpyHostToDevice));
+    return d;
+  };
+  w->q = upload(q);
+  w->s = upload(s);
+}
+
+// Gemma 4's experts (26B-A4B's routing and activation at smaller widths) over R rows against float64, each GEMM on
+// the inputs its kernels take (bf16 experts: float32 in a round of up to 16 rows, bf16 in a prefill pass of more;
+// Q8_0: 8 bits; NVFP4: bf16): the routed weights from moe_route with the scales the bind gives it (each expert's,
+// times up's over gate's where gate and up have scales of their own); GELU (tanh) of the gate times up
+// (FLYX_MOE_GELU_TANH) in the gate|up GEMM's epilogue, moe_act_rows' bits on its raw rows; the down GEMM's weighted
+// sum, each expert's product under its own scales.  A round's rows, and a pass's where its kernels keep a round's
+// sums (not bf16 experts': moe_bf16_pass), are each row's alone, bit for bit.
+void moe_case(Experts kind, int R) {
+  const int E = 8, top_k = 2, H = 256, I = 192;
+  seed("gemma4_moe", int(kind), R, E, top_k, H, I);
+  const bool pass = R > FLYX_MAX_ROWS;
+  const std::string tag = std::string(kind == Experts::bf16   ? "bf16"
+                                      : kind == Experts::q8_0 ? "Q8_0 q8"
+                                                              : "NVFP4, gate and up over scales apart") +
+                          " R=" + std::to_string(R);
+  ExpertMat w_gu{}, w_dn{};
+  w_gu.n_experts = w_dn.n_experts = E;
+  w_gu.N = 2 * I;
+  w_dn.N = H;
+  Vec gu, dn;  // [E][2 I][H] (an expert's gate rows, then its up rows) and [E][H][I], each expert under its own scales
+  Vec up_over_gate(E, 1.0), routed_scale(E);  // up's scale over the one the stack holds it under; moe_route's scales
+  Vec scale = randv(size_t(E), 0.5);          // the experts' own (Gemma 4's per-expert scale)
+  for (double& s : scale) s = float(std::exp(s));
+  for (int e = 0; e < E; ++e) routed_scale[size_t(e)] = scale[size_t(e)];
+  double x_scale = 1.0;  // the rows' scale: the gate's values within GELU's bend
+  if (kind == Experts::bf16) {
+    gu = randv(size_t(E) * 2 * I * H, 0.1);
+    dn = randv(size_t(E) * H * I, 0.1);
+    round_bf16(gu);
+    round_bf16(dn);
+    w_gu.w = up_bf16(gu);
+    w_dn.w = up_bf16(dn);
+  } else if (kind == Experts::q8_0) {
+    auto blocks = [&](int K, ExpertMat* w, Vec* f64) {
+      const std::vector<uint8_t> raw = random_blocks(block_type(FLYX_DT_GGML_Q8_0), size_t(E) * w->N * (K / 32));
+      f64->resize(size_t(E) * w->N * K);
+      for (size_t i = 0; i < f64->size(); ++i) (*f64)[i] = ops::ggml::value(FLYX_DT_GGML_Q8_0, raw.data(), i);
+      w->blk = up_blocks(FLYX_DT_GGML_Q8_0, raw, E * w->N);
+      w->blk.q8 = true;
+    };
+    blocks(H, &w_gu, &gu);
+    blocks(I, &w_dn, &dn);
+    x_scale = 0.03;  // random blocks' values reach 16
+  } else {
+    nvfp4_experts(E, 2 * I, H, &w_gu, &gu);
+    nvfp4_experts(E, H, I, &w_dn, &dn);  // down's scale is in expert_scale, as GGML's converter puts it
+    const Vec lg = randv(size_t(E), 0.5), lu = randv(size_t(E), 0.5);
+    std::vector<float> sg(static_cast<size_t>(E));
+    for (int e = 0; e < E; ++e) {
+      const float g = float(0.03 * std::exp(lg[size_t(e)])), u = float(0.03 * std::exp(lu[size_t(e)]));
+      sg[size_t(e)] = g;
+      up_over_gate[size_t(e)] = double(u) / double(g);
+      routed_scale[size_t(e)] = float(scale[size_t(e)]) * (u / g);  // the bind's fold, in float32
+      for (int n = 0; n < 2 * I; ++n)
+        for (int k = 0; k < H; ++k) gu[(size_t(e) * 2 * I + n) * H + k] *= n < I ? g : u;
+    }
+    float* d_sg = dev<float>(sg.size());
+    CK(cudaMemcpy(d_sg, sg.data(), sg.size() * sizeof(float), cudaMemcpyHostToDevice));
+    w_gu.rs = d_sg;  // the stack of gate and up under gate's scales
+  }
+  Vec x = randv(size_t(R) * H, x_scale), logits = randv(size_t(R) * E, 1.0);
+  for (double& v : x) v = float(v);
+  for (double& v : logits) v = float(v);
+  std::vector<int> eidx(size_t(R) * top_k);
+  Vec ew(size_t(R) * top_k);
+  for (int r = 0; r < R; ++r)
+    ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, false, true, 0.0, 1.0, &eidx[size_t(r) * top_k],
+                   &ew[size_t(r) * top_k], scale.data());
+  float *d_x = up(x), *d_logits = up(logits), *d_scale = up(routed_scale), *d_ew = dev<float>(ew.size());
+  int* d_eidx = dev<int>(eidx.size());
+  moe_route(d_logits, nullptr, R, E, top_k, false, true, 0.f, 1.f, d_eidx, d_ew, TL, nullptr, d_scale);
+  const bool same_experts = down_i(d_eidx, eidx.size()) == eidx;
+  std::printf("  %-4s experts' routing %s: float64's experts\n", same_experts ? "ok" : "FAIL", tag.c_str());
+  g_fail += !same_experts;
+  Vec want_ew(ew.size());
+  for (size_t i = 0; i < ew.size(); ++i) want_ew[i] = ew[i] * up_over_gate[size_t(eidx[i])];
+  expect("experts' routed weights, up's over gate's in them " + tag, down(d_ew, ew.size()), want_ew, 1e-5);
+
+  // how the expert GEMMs take their rows: bf16 experts float32 in a round, bf16 in a pass; Q8_0 8 bits; NVFP4 bf16
+  auto round_in = [&](double* row, int K) {
+    if (kind == Experts::q8_0) round_q8_row(row, K);
+    else if (kind == Experts::nvfp4_apart || pass)
+      for (int i = 0; i < K; ++i) row[i] = ops::round_bf16(row[i]);
+  };
+  Vec want_gu(size_t(R) * top_k * 2 * I), want_act(size_t(R) * top_k * I);
+  for (int slot = 0; slot < R * top_k; ++slot) {
+    const int e = eidx[size_t(slot)];
+    Vec xr(x.begin() + ptrdiff_t(slot / top_k) * H, x.begin() + ptrdiff_t(slot / top_k + 1) * H), g(size_t(2) * I);
+    round_in(xr.data(), H);
+    ops::linear_expert_f64(xr.data(), H, gu.data(), e, 2 * I, g.data());
+    for (int i = 0; i < I; ++i) {
+      const double up_held = g[size_t(I + i)] / up_over_gate[size_t(e)];  // under gate's scale, as the stack holds it
+      want_gu[size_t(slot) * 2 * I + i] = g[size_t(i)];
+      want_gu[size_t(slot) * 2 * I + I + i] = up_held;
+      want_act[size_t(slot) * I + i] = ops::gelu_tanh(g[size_t(i)]) * up_held;
+    }
+  }
+  const MoeScratch msc = moe_scratch(R, top_k, E, H, I);
+  const MoeAct act{FLYX_MOE_GELU_TANH, 0.f, 0.f, nullptr};
+  float* d_gu = dev<float>(want_gu.size());
+  float* d_act_u = dev<float>(want_act.size());
+  float* d_act = dev<float>(want_act.size());
+  float* d_y = dev<float>(size_t(R) * H);
+  moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, false, d_gu, 2 * I, &msc, TL);
+  moe_act_rows(d_gu, 2 * I, I, act, d_eidx, d_act_u, I, R * top_k, 0);
+  const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_act, I, &msc, TL);
+  moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL, nullptr, grouped);
+  const double tol = kind == Experts::q8_0 ? 5e-5 : 3e-5;
+  const Vec got_act = down(d_act, want_act.size()), got_y = down(d_y, size_t(R) * H);
+  expect("experts' gate|up " + tag, down(d_gu, want_gu.size()), want_gu, tol);
+  expect("experts' GELU (tanh) of gate times up " + tag, got_act, want_act, tol);
+  expect("experts' activation fused in the GEMM, as moe_act_rows' " + tag, got_act, down(d_act_u, want_act.size()),
+         0);
+  // the down GEMM on the activations it was given, rounded as it takes its rows: each expert's product under its own
+  // scales, up's over gate's put back and the expert's scale in the routed weight
+  Vec want_y(size_t(R) * H, 0.0), a(static_cast<size_t>(I)), y(static_cast<size_t>(H));
+  for (int slot = 0; slot < R * top_k; ++slot) {
+    const int e = eidx[size_t(slot)];
+    std::copy_n(got_act.begin() + ptrdiff_t(slot) * I, I, a.begin());
+    round_in(a.data(), I);
+    ops::linear_expert_f64(a.data(), I, dn.data(), e, H, y.data());
+    for (int c = 0; c < H; ++c)
+      want_y[size_t(slot / top_k) * H + c] += ew[size_t(slot)] * up_over_gate[size_t(e)] * y[size_t(c)];
+  }
+  expect("experts' output " + tag, got_y, want_y, tol);
+  if (R > 1 && !(pass && kind == Experts::bf16)) {
+    float* d_a1 = dev<float>(size_t(top_k) * I);
+    float* d_y1 = dev<float>(size_t(H));
+    Vec act1(want_act.size()), y1(size_t(R) * H);
+    for (int r = 0; r < R; ++r) {
+      const int g1 = moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, 1, top_k, I, H, act, true,
+                                 d_a1, I, &msc, TL);
+      moe_down(d_a1, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, 1, top_k, H, I, d_y1, H, false,
+               &msc, TL, nullptr, g1);
+      const Vec a1 = down(d_a1, size_t(top_k) * I), o1 = down(d_y1, size_t(H));
+      std::copy(a1.begin(), a1.end(), act1.begin() + ptrdiff_t(r) * top_k * I);
+      std::copy(o1.begin(), o1.end(), y1.begin() + ptrdiff_t(r) * H);
+    }
+    expect("experts' activation, each row alone " + tag, got_act, act1, 0);
+    expect("experts' output, each row alone " + tag, got_y, y1, 0);
+    CK(cudaFree(d_a1));
+    CK(cudaFree(d_y1));
+  }
+  free_scratch(msc);
+  for (const void* p : std::initializer_list<const void*>{w_gu.w, w_dn.w, w_gu.q, w_gu.s, w_gu.rs, w_dn.q, w_dn.s,
+                                                          w_gu.blk.data, w_gu.blk.scales, w_dn.blk.data,
+                                                          w_dn.blk.scales})
+    if (p) CK(cudaFree(const_cast<void*>(p)));
+  for (void* p : std::initializer_list<void*>{d_x, d_logits, d_scale, d_ew, d_eidx, d_gu, d_act_u, d_act, d_y})
+    CK(cudaFree(p));
+}
+
 }  // namespace
 
 void test_gemma4() {
@@ -297,6 +505,9 @@ void test_gemma4() {
   prep_case(true);
   prep_case(false);
   prefill_512_case();
+  moe_route_case();
+  for (const Experts kind : {Experts::bf16, Experts::q8_0, Experts::nvfp4_apart})
+    for (const int R : {1, 8, 37}) moe_case(kind, R);
 }
 
 }  // namespace flyx::optest

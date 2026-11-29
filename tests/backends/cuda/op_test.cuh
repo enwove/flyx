@@ -357,6 +357,14 @@ inline void free_scratch(const MoeScratch& msc) {  // q8_a: the staging buffer's
                   static_cast<void*>(msc.down_buf), static_cast<void*>(msc.q8_a)})
     CK(cudaFree(p));
 }
+// A row as GGML block weights take it in 8 bits (FLYX_ACT_Q8, ops::round_q8): each value its integer times its
+// group's scale.
+inline void round_q8_row(double* row, int K) {
+  std::vector<int8_t> p(static_cast<size_t>(K));
+  std::vector<float> d(static_cast<size_t>(K / 32));
+  ops::round_q8(row, K, p.data(), d.data());
+  for (int i = 0; i < K; ++i) row[i] = double(p[size_t(i)]) * double(d[size_t(i / 32)]);
+}
 
 void test_gemm();
 void test_gemm_round();

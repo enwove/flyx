@@ -22,13 +22,6 @@ namespace {
 
 constexpr int kRounds = 64, kPrefills = 8;  // attention()'s splits in a round and a prefill (backend.h)
 
-void round_q8_row(double* row, int K) {
-  std::vector<int8_t> p(static_cast<size_t>(K));
-  std::vector<float> d(static_cast<size_t>(K / 32));
-  ops::round_q8(row, K, p.data(), d.data());
-  for (int i = 0; i < K; ++i) row[i] = double(p[size_t(i)]) * double(d[size_t(i / 32)]);
-}
-
 // How the experts take their inputs: binary16 pairs (the format's own), 8 bits (FLYX_ACT_Q8), bf16 (FLYX_ACT_BF16),
 // MXFP8 (FLYX_ACT_MXFP8), or MXFP8 in passes of more than FLYX_MAX_ROWS rows and 8 bits in the others
 // (FLYX_ACT_MXFP8_Q8).
