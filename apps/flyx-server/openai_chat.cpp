@@ -141,7 +141,8 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
   in.session_key = session_key(req, &body);
   std::string err;
   bool stream = false, include_usage = false;
-  if (!body.contains("messages") || !messages_from_openai(body["messages"], &in.messages, &err))
+  if (!body.contains("messages") ||
+      !messages_from_openai(body["messages"], &in.messages, &err, document_options(s)))
     return send_openai_error(res, 400, err.empty() ? "messages missing" : err);
   if (body.contains("tools") && !tools_from_openai(body["tools"], &in.tools, &err)) return send_openai_error(res, 400, err);
   if (!rules_from_openai(body, in.tools, &in.rules, &err)) return send_openai_error(res, 400, err);

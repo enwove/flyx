@@ -177,6 +177,13 @@ add_library(flyx_core STATIC
   core/grammar/grammar.cpp
   core/render/chat.cpp
   core/render/chat_json.cpp
+  core/document/document.cpp
+  core/document/inflate.cpp
+  core/document/ooxml.cpp
+  core/document/pdf.cpp
+  core/document/pdf_glyphs.cpp
+  core/document/xml.cpp
+  core/document/zip.cpp
   core/vision/image.cpp
   core/plan/plans.cpp
   core/plan/budget.cpp

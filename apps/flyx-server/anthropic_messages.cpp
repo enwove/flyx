@@ -94,7 +94,8 @@ ojson usage_json(const flyx_usage& u, int stop_token = -1) {
 bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
   bool dropped = false;
   if (!chat_from_anthropic(body, &in->messages, &in->tools, err, s->cfg.keep_billing_header, &dropped,
-                           &in->cache_points)) return false;
+                           &in->cache_points, document_options(s)))
+    return false;
   static std::atomic<bool> told{false};
   if (dropped && !told.exchange(true))
     std::fprintf(stderr,

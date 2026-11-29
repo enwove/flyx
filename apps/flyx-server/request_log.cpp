@@ -165,10 +165,11 @@ bool iequals_prefix(std::string_view s, std::string_view pfx) {
   return true;
 }
 
-// Replace large inline base64 image payloads (data:image/...;base64,... and Anthropic source.data)
-// with a compact placeholder so request logs do not waste 64 KiB on base64 noise or crush text clipping.
+// Replace large inline base64 payloads (data:<type>;base64,... URIs of images and documents, Anthropic source.data,
+// OpenAI file_data) with a compact placeholder so request logs do not waste 64 KiB on base64 noise or crush text
+// clipping.
 std::optional<std::string> redact_image_string(const std::string& s, const ojson* parent_obj, std::string_view key) {
-  if (s.size() > 64 && iequals_prefix(s, "data:image/")) {
+  if (s.size() > 64 && iequals_prefix(s, "data:")) {
     const size_t comma = s.find(',');
     if (comma != std::string::npos && comma <= 128) {
       const std::string_view meta(s.data() + 5, comma - 5);
@@ -190,6 +191,7 @@ std::optional<std::string> redact_image_string(const std::string& s, const ojson
     }
     return "<base64 " + media + ", " + std::to_string(s.size()) + " chars>";
   }
+  if (s.size() > 64 && key == "file_data") return "<base64 file, " + std::to_string(s.size()) + " chars>";
   return std::nullopt;
 }
 

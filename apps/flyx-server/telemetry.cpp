@@ -24,6 +24,7 @@
 #include "apps/flyx-server/agent_launch.h"
 #include "apps/flyx-server/gpu_apps.h"
 #include "apps/flyx-server/server.h"
+#include "core/document/document.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
 
@@ -209,6 +210,7 @@ ojson snapshot_json(const Server& s, int recent) {
     records.push_back(std::move(j));
   }
   const auto& tt = t.totals;
+  const document::CacheStats docs = document::cache_stats();
   ojson device_reserve = nullptr;
   if (t.loaded) {
     device_reserve = m.device_reserve;
@@ -247,7 +249,9 @@ ojson snapshot_json(const Server& s, int recent) {
                       {"output_tokens", tt.output_tokens}, {"tool_calls", tt.tool_calls},
                       {"grammar_fixes", tt.grammar_fixes},
                       {"session_keys", {{"requests", tt.keyed}, {"own", tt.keyed_own}, {"adopted", tt.keyed_adopted},
-                                        {"other", tt.keyed_other}}}}},
+                                        {"other", tt.keyed_other}}},
+                      {"documents", {{"read", docs.parsed}, {"cache_hits", docs.hits}, {"cached", docs.entries},
+                                     {"cached_bytes", docs.bytes}}}}},
           {"recent", records},
           {"load", s.host->status()}};
 }

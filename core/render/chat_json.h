@@ -8,13 +8,21 @@
 #include <string_view>
 #include <vector>
 
+#include "core/document/document.h"
 #include "core/render/chat.h"
 
 namespace flyx {
 
+// Documents in user and tool content (core/document/document.h): OpenAI chat's {"type": "file", "file":
+// {"filename", "file_data", "pages"}}, Responses' {"type": "input_file", "filename", "file_data", "file_url",
+// "pages"}, Anthropic's {"type": "document", "source": {"type": "base64" | "text" | "content" | "url", ...}, "title",
+// "context", "pages"}.  A URL must be a data: URI (nothing is fetched, as for images); a file_id is refused (this
+// server keeps no files).  `docs` says whether a scanned page goes as its image.
+
 // OpenAI chat messages: [{"role", "content" (string | parts), "reasoning_content",
 // "tool_calls": [{"id", "function": {"name", "arguments" (JSON text)}}], "tool_call_id"}].
-bool messages_from_openai(const ojson& messages, std::vector<ChatMessage>* out, std::string* err);
+bool messages_from_openai(const ojson& messages, std::vector<ChatMessage>* out, std::string* err,
+                          const document::Options& docs = {});
 // OpenAI tools: [{"type": "function", "function": {...}}]; kept as given.
 bool tools_from_openai(const ojson& tools, std::vector<ojson>* out, std::string* err);
 
@@ -30,7 +38,7 @@ bool tools_from_openai(const ojson& tools, std::vector<ojson>* out, std::string*
 // `keep_billing_header`; *dropped (if given) says whether it was there.
 bool chat_from_anthropic(const ojson& request, std::vector<ChatMessage>* out, std::vector<ojson>* tools,
                          std::string* err, bool keep_billing_header = false, bool* dropped = nullptr,
-                         std::vector<ChatCachePoint>* cache_points = nullptr);
+                         std::vector<ChatCachePoint>* cache_points = nullptr, const document::Options& docs = {});
 // Whether a line is Claude Code's billing line.
 bool is_billing_line(std::string_view line);
 
@@ -49,7 +57,7 @@ bool rules_from_anthropic(const ojson& request, const std::vector<ojson>& tools,
 // assistant items (reasoning, text, calls) are one assistant turn, as the
 // model wrote them.
 bool messages_from_responses(const std::string& instructions, const ojson& items, std::vector<ChatMessage>* out,
-                             std::string* err);
+                             std::string* err, const document::Options& docs = {});
 // Chat templates take flat function names. Keep the namespace of each qualified name to return
 // the original namespace and member separately on the Responses wire.
 using ResponsesNamespaces = std::map<std::string, std::string>;

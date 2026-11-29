@@ -901,6 +901,13 @@ uint64_t query_u64(const httplib::Request& req, const char* name, uint64_t dflt)
   return apps::parse_seed(req.get_param_value(name), &v) ? v : dflt;
 }
 
+document::Options document_options(Server* s) {
+  const ModelHost::Served served = s->host->served();
+  document::Options docs;
+  docs.vision = served.sched && served.sched->has_vision();
+  return docs;
+}
+
 bool serving(Server* s, httplib::Response& res, ModelHost::Served* out, bool anthropic) {
   *out = s->host->served();
   if (out->sched) return true;

@@ -280,13 +280,13 @@ Base URLs: OpenAI clients use `http://127.0.0.1:8080/v1`; Anthropic clients use 
 
 | Method & Path | API Family | Supported Request Fields & Output Contract |
 |---|---|---|
-| `POST /v1/chat/completions` | OpenAI Chat | `messages` (text or array of `text` and base64 `image_url` data URI parts), `tools` (`strict: false` allows arbitrary JSON object args), `tool_choice` (`auto`, `required`, `none`, `{"type":"function","function":{"name":...}}`), `parallel_tool_calls`, `response_format` (`json_object`, `json_schema`), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `presence_penalty`, `frequency_penalty`, `accept_min_p`, `accept_typical`, `stop`, `reasoning_effort`, `enable_thinking`, `chat_template_kwargs`. Template kwargs override the corresponding request fields. Template rendering, reply grammar, and sampling defaults share the resolved boolean `enable_thinking`. Returns `reasoning_content`, `tool_calls`, and `usage.prompt_tokens_details.cached_tokens`. |
-| `POST /v1/responses` | OpenAI Responses | `input` (string or items: messages with `input_text` / base64 `input_image`, `reasoning`, `function_call`, `function_call_output`), `instructions` (current request only; developer messages in `input` persist), `previous_response_id`, `store`, function `tools` (top-level or `namespace`), `tool_choice`, `parallel_tool_calls`, `text.format` (`json_object`, `json_schema`), `reasoning.effort` (`none` disables thinking), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stream` (`response.created` … `response.completed` / `response.incomplete`), `include: ["reasoning.encrypted_content"]`. Thinking returned as `reasoning` items (`reasoning_text`). Rejects built-in/custom tool types, `background`, `conversation`, `prompt` with HTTP 400. |
+| `POST /v1/chat/completions` | OpenAI Chat | `messages` (text or array of `text`, base64 `image_url` data URI and `file` parts; [documents](#document-input)), `tools` (`strict: false` allows arbitrary JSON object args), `tool_choice` (`auto`, `required`, `none`, `{"type":"function","function":{"name":...}}`), `parallel_tool_calls`, `response_format` (`json_object`, `json_schema`), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `presence_penalty`, `frequency_penalty`, `accept_min_p`, `accept_typical`, `stop`, `reasoning_effort`, `enable_thinking`, `chat_template_kwargs`. Template kwargs override the corresponding request fields. Template rendering, reply grammar, and sampling defaults share the resolved boolean `enable_thinking`. Returns `reasoning_content`, `tool_calls`, and `usage.prompt_tokens_details.cached_tokens`. |
+| `POST /v1/responses` | OpenAI Responses | `input` (string or items: messages with `input_text` / base64 `input_image` / `input_file`, `reasoning`, `function_call`, `function_call_output`; [documents](#document-input)), `instructions` (current request only; developer messages in `input` persist), `previous_response_id`, `store`, function `tools` (top-level or `namespace`), `tool_choice`, `parallel_tool_calls`, `text.format` (`json_object`, `json_schema`), `reasoning.effort` (`none` disables thinking), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stream` (`response.created` … `response.completed` / `response.incomplete`), `include: ["reasoning.encrypted_content"]`. Thinking returned as `reasoning` items (`reasoning_text`). Rejects built-in/custom tool types, `background`, `conversation`, `prompt` with HTTP 400. |
 | `GET`, `DELETE /v1/responses/{id}` | OpenAI Responses | Fetch or delete a stored response. Serialized JSON store cap is `256 MiB` (FIFO eviction; responses exceeding cap are returned unstored). |
 | `GET /v1/responses/{id}/input_items` | OpenAI Responses | Paginated input items: `order=asc\|desc` (default `desc`), `limit=1..100` (default `20`), `after=LAST_ID`. |
 | `POST /v1/completions` | OpenAI Legacy | Raw string `prompt`. Omitting `max_tokens` (or `null`) defaults to `16` tokens. |
 | `GET /v1/models` | OpenAI | Lists the active model (empty list when unloaded). |
-| `POST /v1/messages` | Anthropic Messages | `system`, content blocks (`text`, base64 `image`, `tool_use`, `tool_result`, `thinking`), `tools`, `tool_choice` (`auto`, `any`, `tool`, `none`; `disable_parallel_tool_use`), `thinking` (`enabled`/`adaptive`/`disabled`; absent: no thinking, as Anthropic's API, unless the server's `--no-think` or `--chat-template-kwargs` set `enable_thinking` / `reasoning_effort`; `budget_tokens`: the reply's thinking ends at that many tokens, the format's closing marker written and the answer following), `output_config.format` (`json_schema`; incompatible with assistant prefill), `stop_sequences`, `stream`, `max_tokens`. Reused tokens reported in `usage.cache_read_input_tokens`. **Prewarm mode:** `max_tokens: 0` with `stream: false` prefills and caches the prompt (rejects enabled thinking, `output_config.format`, or required tool use with HTTP 400). |
+| `POST /v1/messages` | Anthropic Messages | `system`, content blocks (`text`, base64 `image`, `document` ([documents](#document-input)), `tool_use`, `tool_result`, `thinking`), `tools`, `tool_choice` (`auto`, `any`, `tool`, `none`; `disable_parallel_tool_use`), `thinking` (`enabled`/`adaptive`/`disabled`; absent: no thinking, as Anthropic's API, unless the server's `--no-think` or `--chat-template-kwargs` set `enable_thinking` / `reasoning_effort`; `budget_tokens`: the reply's thinking ends at that many tokens, the format's closing marker written and the answer following), `output_config.format` (`json_schema`; incompatible with assistant prefill), `stop_sequences`, `stream`, `max_tokens`. Reused tokens reported in `usage.cache_read_input_tokens`. **Prewarm mode:** `max_tokens: 0` with `stream: false` prefills and caches the prompt (rejects enabled thinking, `output_config.format`, or required tool use with HTTP 400). |
 | `POST /v1/messages/count_tokens` | Anthropic Messages | Returns prompt token count for a Messages payload without generating (including expanded vision tokens when a vision encoder is loaded). |
 
 For image input, load a `qwen35` target with its `qwen3vl_merger` projector, or an `inkling2_loop` target with its `inkling2v` projector. The Hub can fetch it automatically, or select a local companion with **Use as projector**. The dashboard accepts pasted or dropped images. In a user message, send one of these content blocks alongside a text instruction (replace `BASE64` with the encoded PNG bytes).
@@ -296,6 +296,68 @@ For image input, load a `qwen35` target with its `qwen3vl_merger` projector, or 
 | `/v1/chat/completions` | `{"type":"image_url","image_url":{"url":"data:image/png;base64,BASE64"}}` |
 | `/v1/responses` | `{"type":"input_image","image_url":"data:image/png;base64,BASE64"}` |
 | `/v1/messages` | `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"BASE64"}}` |
+
+### Document input
+
+PDF, Word (`.docx`, `.docm`), PowerPoint (`.pptx`, `.pptm`), Excel (`.xlsx`, `.xlsm`) and text files (`text/*`,
+JSON, XML, YAML, TOML, CSV, source code) can be sent in user messages and in tool results (an Anthropic `tool_result`,
+a Responses `function_call_output`, an OpenAI `tool` message). Claude Code's Read tool on a PDF works this way. The
+server reads each file in process, with no external tool or library, and the model gets its text:
+
+| Endpoint | Document content block |
+|---|---|
+| `/v1/chat/completions` | `{"type":"file","file":{"filename":"r.pdf","file_data":"data:application/pdf;base64,BASE64","pages":"1-5,8"}}` |
+| `/v1/responses` | `{"type":"input_file","filename":"r.pdf","file_data":"data:application/pdf;base64,BASE64","pages":"1-5,8"}` (or `file_url` with a data URI) |
+| `/v1/messages` | `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"BASE64"},"title":"r.pdf","context":"...","pages":"1-5,8"}` |
+
+Anthropic's `source` can also be `{"type":"text","media_type":"text/plain","data":"..."}`, or
+`{"type":"content","content":[...]}` (text and image blocks, in order). OpenAI's `file_data` can be bare base64. The
+media type comes from the block, else from the file name, else from the bytes. `pages` (an extension) selects PDF
+pages or presentation slides: numbers from 1, ranges such as `2-4`, or `3-` for the rest.
+
+A document becomes a span of the user's text:
+
+```text
+<document name="r.pdf" pages="12" selected="1-5,8">
+<context>Anthropic's context, when given</context>
+[page 1]
+...
+</document>
+```
+
+The tag carries `pages="N"` for a PDF, `slides="N"` for a presentation and `sheets="N"` for a workbook. Text is
+marked `[page K]`, `[slide K]` (presentation order) and `[sheet NAME]`. A Word table, a slide table or a sheet row is
+one line, with its cells separated by ` | `. A PDF page with fewer than 200 characters of text that draws a raster
+image of at least 128 pixels a side counts as scanned. When the model reads images, the page's image follows its
+marker (`[page K: scanned, as an image]`, or `[page K, with its image]` when it has some text). A JPEG goes as it is;
+Flate or raw samples in gray, RGB, CMYK or indexed color go as a BMP, at most 2048 pixels a side. At most 64 pages of
+a document are sent as images. Without vision, such a page reads `[page K: no text]`.
+
+The PDF reader takes cross-reference tables and streams, object streams, and FlateDecode, LZWDecode, ASCIIHexDecode,
+ASCII85Decode and RunLengthDecode streams with PNG or TIFF predictors. For text it uses ToUnicode maps and the
+Standard, WinAnsi and MacRoman encodings with `/Differences`, and the text operators (`Tj`, `TJ`, `'`, `"`, `Td`,
+`TD`, `Tm`, `T*`) with their positions, which give line breaks and spaces. A damaged cross-reference is rebuilt by
+scanning the file. Text in annotations (form field values, comments) is not read.
+
+The document text is the user's text, never template text, so special tokens written in a document are read as plain
+text. Parsing is deterministic: the same bytes, `pages` and vision setting give the same prompt text, byte for byte. A
+cache keeps the last 32 documents parsed (64 MiB), keyed by the file's SHA-256, its `pages` and the vision setting. A
+conversation that sends a document on every turn therefore reads it once and keeps its prompt prefix and K/V reuse
+(`totals.documents` in `GET /v1/telemetry`).
+
+A request body over 64 MiB is refused before it is read (HTTP 413), so a base64 document can hold about 48 MiB. These
+requests get HTTP 400, with the document named in the message:
+
+- a document is over 64 MiB once decoded;
+- a file expands past 64 MiB per ZIP member or PDF stream, or 256 MiB in all; a ZIP member that would expand more
+  than 500 times its compressed size above 1 MiB is a zip bomb, refused before it is inflated;
+- a selection of more than 600 PDF pages, or a malformed `pages` value, or one past the last page;
+- an encrypted (password-protected) or damaged PDF, a legacy binary `.doc`/`.xls`/`.ppt`, or a ZIP that is not an
+  Office file;
+- text that is not UTF-8 (UTF-16 with a byte order mark is read), text with NUL bytes, or more than 16 MiB of text;
+- any other media type (images go in image blocks);
+- a `file_id` (the server keeps no uploaded files), or a URL that is not a `data:` URI. Remote and local URLs are never
+  fetched or opened, as for images.
 
 ### Management, Telemetry, and Hub Endpoints
 
@@ -336,7 +398,7 @@ To load Inkling and discover its DSpark and vision projector companions, post `{
 |---|---|
 | Unloaded server | `503` until a model is loaded. |
 | Context length exceeded | `400` before stream starts: OpenAI `context_length_exceeded` (`"This model's maximum context length is ..."`), Anthropic `"prompt is too long: N tokens > M maximum"`. If queued > 10 s on a streamed request, delivered as an in-stream error event. |
-| Unsupported modality / tool format | `400` for remote image URLs, images sent when no vision encoder (`--mmproj`) is loaded, audio/video/document inputs, or `tools` on a model whose template has no supported tool-call format. Request fields not listed above (`logprobs`, `logit_bias`, `repetition_penalty`, `min_p`, the legacy `functions`, ...) are ignored. |
+| Unsupported modality / tool format | `400` for remote image or document URLs, images sent when no vision encoder (`--mmproj`) is loaded, audio/video inputs, documents the server cannot read ([document input](#document-input)), or `tools` on a model whose template has no supported tool-call format. Request fields not listed above (`logprobs`, `logit_bias`, `repetition_penalty`, `min_p`, the legacy `functions`, ...) are ignored. |
 | Auth failure | `401` (invalid/missing API key); `403` (remote client accessing local-only management endpoint without API key). |
 | Request superseded (same conversation retry) | Running request cancelled (`cancel_reason: "superseded"`). A legacy `/v1/completions` prompt never supersedes another request, nor is it superseded: raw text carries no conversation, so two clients sending the same or overlapping prompts each get their own reply. Anthropic queued/non-streaming returns `409` (`conflict_error`, `x-should-retry: false`); OpenAI Responses returns `status: "incomplete"` / `response.incomplete`. |
 | Client isolation headers | Claude Code session/subagent headers and Codex `thread-id` headers isolate independent threads even with identical prompt histories. |

@@ -12,6 +12,7 @@
 #include "apps/common/engine_flags.h"
 #include "apps/flyx-server/model_host.h"
 #include "apps/flyx-server/request_log.h"
+#include "core/document/document.h"
 #include "core/exec/scheduler.h"
 #include "httplib/httplib.h"
 
@@ -143,6 +144,9 @@ bool read_stop(const ojson& v, std::vector<std::string>* out, std::string* err);
 // (Anthropic's metadata.user_id is not read: it names a user, who can hold many conversations at once.)
 inline constexpr size_t kMaxSessionValue = 512;
 std::string session_key(const httplib::Request& req, const ojson* body);
+
+// How a request's documents are read for the model served now: a scanned PDF page as its image where it reads images.
+document::Options document_options(Server* s);
 
 // The model a request goes to (*out), or false with 503 answered when the server has none.
 bool serving(Server* s, httplib::Response& res, ModelHost::Served* out, bool anthropic = false);

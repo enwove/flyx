@@ -1,0 +1,487 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/document/document.h"
+
+#include <algorithm>
+#include <list>
+#include <mutex>
+#include <unordered_map>
+
+#include "core/document/formats.h"
+#include "core/document/zip.h"
+#include "core/hub/sha256.h"
+
+namespace flyx::document {
+namespace {
+
+enum class Kind { kText, kPdf, kDocx, kPptx, kXlsx };
+
+std::string lower(std::string_view s) {
+  std::string out(s);
+  for (char& c : out)
+    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+  return out;
+}
+
+std::string trim(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+  return std::string(s);
+}
+
+std::string extension(std::string_view name) {
+  const size_t slash = name.find_last_of("/\\");
+  if (slash != std::string_view::npos) name = name.substr(slash + 1);
+  const size_t dot = name.rfind('.');
+  return dot == std::string_view::npos ? lower(name) : lower(name.substr(dot + 1));
+}
+
+bool text_media(std::string_view m) {
+  static constexpr std::string_view kTypes[] = {
+      "application/json",       "application/xml",          "application/yaml",      "application/x-yaml",
+      "application/toml",       "application/javascript",   "application/x-javascript", "application/ecmascript",
+      "application/sql",        "application/x-sh",         "application/x-python",  "application/csv",
+      "application/x-ndjson",   "application/x-tex",        "application/rtf",       "application/x-httpd-php",
+      "application/typescript", "application/graphql"};
+  if (m.starts_with("text/")) return true;
+  if (m.ends_with("+json") || m.ends_with("+xml")) return true;
+  return std::find(std::begin(kTypes), std::end(kTypes), m) != std::end(kTypes);
+}
+
+bool text_extension(std::string_view ext) {
+  static constexpr std::string_view kExt[] = {
+      "txt",  "text", "md",   "markdown", "csv",  "tsv",   "json",   "jsonl", "ndjson", "xml",  "yaml", "yml",
+      "toml", "ini",  "cfg",  "conf",     "log",  "py",    "js",     "mjs",   "cjs",    "ts",   "tsx",  "jsx",
+      "c",    "h",    "cc",   "cpp",      "cxx",  "hpp",   "hh",     "java",  "kt",     "go",   "rs",   "rb",
+      "php",  "sh",   "bash", "zsh",      "ps1",  "bat",   "sql",    "html",  "htm",    "css",  "scss", "tex",
+      "rst",  "org",  "swift", "m",       "mm",   "cs",    "fs",     "scala", "lua",    "pl",   "r",    "jl",
+      "dart", "vue",  "svelte", "proto",  "graphql", "gql", "cmake", "gradle", "properties", "env", "rtf", "srt",
+      "vtt",  "diff", "patch", "cu",      "cuh",  "ipynb", "lock",   "mk",    "dockerfile", "makefile"};
+  return std::find(std::begin(kExt), std::end(kExt), ext) != std::end(kExt);
+}
+
+// Strict UTF-8 (no overlong forms, surrogates or code points past U+10FFFF); *at: the first bad byte.
+bool valid_utf8(std::string_view s, size_t* at) {
+  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+  for (size_t i = 0; i < s.size();) {
+    const uint8_t c = p[i];
+    int len = 0;
+    uint32_t cp = 0, min = 0;
+    if (c < 0x80) {
+      ++i;
+      continue;
+    } else if ((c & 0xe0) == 0xc0) {
+      len = 2, cp = c & 0x1f, min = 0x80;
+    } else if ((c & 0xf0) == 0xe0) {
+      len = 3, cp = c & 0x0f, min = 0x800;
+    } else if ((c & 0xf8) == 0xf0) {
+      len = 4, cp = c & 0x07, min = 0x10000;
+    } else {
+      return *at = i, false;
+    }
+    if (i + size_t(len) > s.size()) return *at = i, false;
+    for (int k = 1; k < len; ++k) {
+      if ((p[i + size_t(k)] & 0xc0) != 0x80) return *at = i, false;
+      cp = cp << 6 | (p[i + size_t(k)] & 0x3f);
+    }
+    if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return *at = i, false;
+    i += size_t(len);
+  }
+  return true;
+}
+
+void put_utf8(uint32_t cp, std::string* out) {
+  if (cp < 0x80) {
+    out->push_back(char(cp));
+  } else if (cp < 0x800) {
+    out->push_back(char(0xc0 | (cp >> 6)));
+    out->push_back(char(0x80 | (cp & 0x3f)));
+  } else if (cp < 0x10000) {
+    out->push_back(char(0xe0 | (cp >> 12)));
+    out->push_back(char(0x80 | ((cp >> 6) & 0x3f)));
+    out->push_back(char(0x80 | (cp & 0x3f)));
+  } else {
+    out->push_back(char(0xf0 | (cp >> 18)));
+    out->push_back(char(0x80 | ((cp >> 12) & 0x3f)));
+    out->push_back(char(0x80 | ((cp >> 6) & 0x3f)));
+    out->push_back(char(0x80 | (cp & 0x3f)));
+  }
+}
+
+// A text file's bytes as UTF-8: a UTF-8 byte order mark dropped, UTF-16 with one transcoded; line ends as LF.
+bool text_of(const std::vector<uint8_t>& b, std::string* out, std::string* err) {
+  std::string s;
+  if (b.size() >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff))) {
+    const bool little = b[0] == 0xff;
+    if (b.size() % 2) return *err = "is UTF-16 text of an odd length", false;
+    auto unit = [&](size_t i) { return little ? uint32_t(b[i] | b[i + 1] << 8) : uint32_t(b[i] << 8 | b[i + 1]); };
+    for (size_t i = 2; i + 1 < b.size(); i += 2) {
+      uint32_t u = unit(i);
+      if (u >= 0xd800 && u < 0xdc00) {
+        i += 2;
+        const uint32_t lo = i + 1 < b.size() ? unit(i) : 0;
+        if (lo < 0xdc00 || lo >= 0xe000) return *err = "is UTF-16 text with an unpaired surrogate", false;
+        u = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00);
+      } else if (u >= 0xdc00 && u < 0xe000) {
+        return *err = "is UTF-16 text with an unpaired surrogate", false;
+      }
+      if (u == 0) return *err = "holds NUL characters (binary data, not text)", false;
+      put_utf8(u, &s);
+    }
+  } else {
+    size_t start = b.size() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf ? 3 : 0;
+    s.assign(reinterpret_cast<const char*>(b.data()) + start, b.size() - start);
+    size_t bad = 0;
+    if (!valid_utf8(s, &bad))
+      return *err = "is not UTF-8 text (an invalid byte at offset " + std::to_string(bad + start) + ")", false;
+    if (s.find('\0') != std::string::npos) return *err = "holds NUL bytes (binary data, not text)", false;
+  }
+  out->clear();
+  out->reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '\r') {
+      out->push_back('\n');
+      if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+    } else {
+      out->push_back(s[i]);
+    }
+  }
+  return true;
+}
+
+std::string escape_attr(std::string_view s) {
+  std::string out;
+  for (const char c : s) {
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '"': out += "&quot;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      default: out.push_back(uint8_t(c) < 0x20 ? ' ' : c);
+    }
+  }
+  return out;
+}
+
+constexpr const char* kLegacy =
+    "is a legacy binary Office file (.doc, .xls, .ppt), which is not read: save it as .docx, .xlsx or .pptx";
+
+bool office(const Input& in, std::string_view media, Kind* kind, std::string* err) {
+  const auto& b = in.bytes;
+  if (!(b.size() >= 4 && b[0] == 'P' && b[1] == 'K' && b[2] == 3 && b[3] == 4))
+    return *err = "is not an Office Open XML file (no ZIP signature)", false;
+  Zip zip;
+  if (!zip.open(b.data(), b.size(), err)) return false;
+  auto names = [&](std::string_view a, std::string_view b) {
+    return media.find(a) != std::string_view::npos || media.find(b) != std::string_view::npos;
+  };
+  const bool word = names("wordprocessingml", "ms-word");
+  const bool slides = names("presentationml", "ms-powerpoint");
+  const bool sheet = names("spreadsheetml", "ms-excel");
+  if (word || (!slides && !sheet && zip.has("word/document.xml"))) return *kind = Kind::kDocx, true;
+  if (slides || (!sheet && zip.has("ppt/presentation.xml"))) return *kind = Kind::kPptx, true;
+  if (sheet || zip.has("xl/workbook.xml")) return *kind = Kind::kXlsx, true;
+  return *err = "is a ZIP archive that is not a Word, PowerPoint or Excel file", false;
+}
+
+// What a file is: by the media type the client named, else by its name, else by its bytes.
+bool kind_of(const Input& in, Kind* kind, std::string* err) {
+  if (in.text) return *kind = Kind::kText, true;
+  const std::string media = lower(trim(in.media_type.substr(0, in.media_type.find(';'))));
+  const std::string ext = extension(in.name);
+  const auto& b = in.bytes;
+  const size_t head = std::min<size_t>(b.size(), 1024);
+  static constexpr char kPdf[] = "%PDF-";
+  const bool pdf_magic = std::search(b.begin(), b.begin() + std::ptrdiff_t(head), kPdf, kPdf + 5) !=
+                         b.begin() + std::ptrdiff_t(head);
+  const bool zip_magic = b.size() >= 4 && b[0] == 'P' && b[1] == 'K' && b[2] == 3 && b[3] == 4;
+  if (media == "application/msword" || media == "application/vnd.ms-excel" || media == "application/vnd.ms-powerpoint")
+    return *err = kLegacy, false;
+  if (media == "application/pdf" || media == "application/x-pdf") return *kind = Kind::kPdf, true;
+  if (media.starts_with("application/vnd.openxmlformats-officedocument.") || media.starts_with("application/vnd.ms-"))
+    return office(in, media, kind, err);
+  if (media.starts_with("image/")) return *err = "is an image: send it as an image block", false;
+  if (text_media(media)) return *kind = Kind::kText, true;
+  if (!media.empty() && media != "application/octet-stream" && media != "application/zip" &&
+      media != "binary/octet-stream")
+    return *err = "has the media type '" + media.substr(0, 100) +
+                  "', which is not read (PDF, Word, PowerPoint, Excel and text files are)",
+           false;
+  // No type named (or a generic one): the name, then the bytes.
+  if (ext == "pdf" || pdf_magic) return *kind = Kind::kPdf, true;
+  if (ext == "docx" || ext == "docm" || ext == "pptx" || ext == "pptm" || ext == "xlsx" || ext == "xlsm" || zip_magic)
+    return office(in, "", kind, err);
+  if (ext == "doc" || ext == "xls" || ext == "ppt") return *err = kLegacy, false;
+  if (text_extension(ext) || media != "application/zip") return *kind = Kind::kText, true;
+  return *err = "is not a file type that is read (PDF, Word, PowerPoint, Excel and text files are)", false;
+}
+
+// ---- the parse cache ----------------------------------------------------------------------------------------------
+
+constexpr size_t kCacheEntries = 32;
+constexpr size_t kCacheBytes = size_t(64) << 20;
+
+struct Cache {
+  struct Entry {
+    std::string key;
+    Body body;
+    size_t bytes = 0;
+  };
+  std::mutex mu;
+  std::list<Entry> lru;
+  std::unordered_map<std::string, std::list<Entry>::iterator> index;
+  size_t bytes = 0;
+  int64_t parsed = 0, hits = 0;
+
+  bool get(const std::string& key, Body* out) {
+    std::lock_guard<std::mutex> lock(mu);
+    const auto it = index.find(key);
+    if (it == index.end()) return false;
+    lru.splice(lru.begin(), lru, it->second);
+    *out = it->second->body;
+    ++hits;
+    return true;
+  }
+  void put(const std::string& key, const Body& body) {
+    size_t size = body.attrs.size();
+    for (const auto& p : body.parts) size += p.text.size() + (p.image ? p.image->bytes.size() : 0);
+    std::lock_guard<std::mutex> lock(mu);
+    ++parsed;
+    if (size > kCacheBytes / 2 || index.count(key)) return;
+    lru.push_front({key, body, size});
+    index[key] = lru.begin();
+    bytes += size;
+    while (lru.size() > kCacheEntries || bytes > kCacheBytes) {
+      bytes -= lru.back().bytes;
+      index.erase(lru.back().key);
+      lru.pop_back();
+    }
+  }
+};
+
+Cache& cache() {
+  static Cache c;
+  return c;
+}
+
+int base64_value(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+' || c == '-') return 62;
+  if (c == '/' || c == '_') return 63;
+  return -1;
+}
+
+}  // namespace
+
+bool select_pages(std::string_view spec, int count, const char* unit, std::vector<int>* out, std::string* err) {
+  out->clear();
+  if (trim(spec).empty()) {
+    for (int k = 1; k <= count; ++k) out->push_back(k);
+    return true;
+  }
+  const std::string bad = std::string(unit) +
+                          "s must be like \"1-5,8\" (numbers from 1, ranges low-high, \"3-\" to the end; got \"" +
+                          std::string(spec.substr(0, 64)) + "\")";
+  std::vector<bool> chosen(size_t(std::max(count, 0)) + 1, false);
+  size_t start = 0;
+  while (start <= spec.size()) {
+    const size_t comma = std::min(spec.find(',', start), spec.size());
+    const std::string item = trim(spec.substr(start, comma - start));
+    start = comma + 1;
+    if (item.empty()) return *err = bad, false;
+    const size_t dash = item.find('-');
+    auto number = [](std::string_view s, long long* v) {
+      if (s.empty() || s.size() > 9) return false;
+      *v = 0;
+      for (const char c : s) {
+        if (c < '0' || c > '9') return false;
+        *v = *v * 10 + (c - '0');
+      }
+      return true;
+    };
+    long long lo = 0, hi = 0;
+    if (dash == std::string::npos) {
+      if (!number(item, &lo)) return *err = bad, false;
+      hi = lo;
+    } else {
+      if (!number(trim(item.substr(0, dash)), &lo)) return *err = bad, false;
+      const std::string rest = trim(item.substr(dash + 1));
+      if (rest.empty()) hi = count;
+      else if (!number(rest, &hi)) return *err = bad, false;
+    }
+    if (lo < 1 || hi < lo) return *err = bad, false;
+    if (hi > count)
+      return *err = std::string(unit) + " " + std::to_string(hi) + " is past the document's " + std::to_string(count) +
+                    " " + unit + "s",
+             false;
+    for (long long k = lo; k <= hi; ++k) chosen[size_t(k)] = true;
+  }
+  for (int k = 1; k <= count; ++k)
+    if (chosen[size_t(k)]) out->push_back(k);
+  return true;
+}
+
+std::string tidy_text(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  size_t blank = 0;  // empty lines held back
+  size_t i = 0;
+  while (i <= s.size()) {
+    size_t end = i;
+    while (end < s.size() && s[end] != '\n' && s[end] != '\r') ++end;
+    std::string_view line = s.substr(i, end - i);
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
+    if (line.empty()) {
+      ++blank;
+    } else {
+      if (!out.empty()) out += blank ? "\n\n" : "\n";
+      out += line;
+      blank = 0;
+    }
+    if (end >= s.size()) break;
+    i = end + (s[end] == '\r' && end + 1 < s.size() && s[end + 1] == '\n' ? 2 : 1);
+  }
+  return out;
+}
+
+bool decode_base64(std::string_view in, std::vector<uint8_t>* out, std::string* err) {
+  out->clear();
+  out->reserve(std::min(in.size() / 4 * 3 + 3, kMaxBytes + 1));
+  uint32_t buf = 0;
+  int bits = 0, pad = 0;
+  for (const unsigned char c : in) {
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+    if (c == '=') {
+      if (++pad > 2) return *err = "invalid base64 padding", false;
+      continue;
+    }
+    if (pad) return *err = "invalid base64 data: characters after padding", false;
+    const int v = base64_value(c);
+    if (v < 0) return *err = "invalid base64 character", false;
+    buf = (buf << 6) | uint32_t(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out->push_back(uint8_t((buf >> bits) & 0xff));
+      if (out->size() > kMaxBytes) return *err = "larger than 64 MiB", false;
+    }
+  }
+  if (bits >= 6) return *err = "invalid base64 length", false;
+  return true;
+}
+
+bool parse_data_uri(std::string_view uri, std::vector<uint8_t>* bytes, std::string* media_type, std::string* err) {
+  if (uri.size() < 5 || lower(uri.substr(0, 5)) != "data:")
+    return *err = "must be a data: URI (remote URLs and local paths are not read)", false;
+  const size_t comma = uri.find(',');
+  if (comma == std::string_view::npos) return *err = "is a malformed data URI (no comma)", false;
+  const std::string meta = lower(uri.substr(5, comma - 5));
+  const std::string_view payload = uri.substr(comma + 1);
+  const bool base64 = meta.size() >= 7 && meta.ends_with(";base64");
+  *media_type = trim(meta.substr(0, meta.find(';')));
+  if (media_type->empty()) *media_type = "text/plain";
+  if (base64) return decode_base64(payload, bytes, err);
+  bytes->clear();
+  for (size_t i = 0; i < payload.size(); ++i) {
+    if (payload[i] == '%' && i + 2 < payload.size()) {
+      auto hex = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+      };
+      const int hi = hex(payload[i + 1]), lo = hex(payload[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        bytes->push_back(uint8_t(hi * 16 + lo));
+        i += 2;
+        continue;
+      }
+    }
+    bytes->push_back(uint8_t(payload[i]));
+    if (bytes->size() > kMaxBytes) return *err = "larger than 64 MiB", false;
+  }
+  return true;
+}
+
+CacheStats cache_stats() {
+  Cache& c = cache();
+  std::lock_guard<std::mutex> lock(c.mu);
+  return {c.parsed, c.hits, c.lru.size(), c.bytes};
+}
+
+void wrap(std::string_view name, std::string_view attrs, std::string_view context,
+          std::vector<interfaces::ContentPart> body, std::vector<interfaces::ContentPart>* out) {
+  std::string head = "<document";
+  if (!name.empty()) head += " name=\"" + escape_attr(name) + "\"";
+  head += std::string(attrs) + ">\n";
+  if (!context.empty()) head += "<context>" + std::string(context) + "</context>\n";
+  out->push_back(interfaces::ContentPart::make_text(head));
+  for (auto& p : body) {
+    if (p.kind == interfaces::ContentPart::kText && out->back().kind == interfaces::ContentPart::kText)
+      out->back().text += p.text;
+    else
+      out->push_back(std::move(p));
+  }
+  if (out->back().kind == interfaces::ContentPart::kText) {
+    std::string& tail = out->back().text;
+    while (tail.size() >= 2 && tail.ends_with("\n\n")) tail.pop_back();
+    if (!tail.ends_with("\n")) tail += "\n";
+    tail += "</document>\n";
+  } else {
+    out->push_back(interfaces::ContentPart::make_text("\n</document>\n"));
+  }
+}
+
+bool to_parts(const Input& in, const Options& opt, std::vector<interfaces::ContentPart>* out, std::string* err) {
+  const std::string label = in.name.empty() ? "a document" : "document \"" + escape_attr(in.name.substr(0, 200)) + "\"";
+  auto fail = [&](const std::string& why) {
+    *err = label + ": " + why;
+    return false;
+  };
+  if (in.bytes.size() > kMaxBytes) return fail("larger than 64 MiB");
+  Kind kind = Kind::kText;
+  std::string why;
+  if (!kind_of(in, &kind, &why)) return fail(why);
+  Body body;
+  if (kind == Kind::kText) {
+    if (!in.pages.empty()) return fail("pages selects pages of a PDF or slides of a presentation, not of a text file");
+    std::string text;
+    if (!text_of(in.bytes, &text, &why)) return fail(why);
+    if (text.size() > kMaxText) return fail("more than 16 MiB of text");
+    body.text(text);
+  } else {
+    if (!in.pages.empty() && kind != Kind::kPdf && kind != Kind::kPptx)
+      return fail("pages selects pages of a PDF or slides of a presentation, not parts of this file");
+    hub::Sha256 h;
+    h.update(in.bytes.data(), in.bytes.size());
+    static const char* const kKinds[] = {"text", "pdf", "docx", "pptx", "xlsx"};
+    const std::string key = std::string(kKinds[int(kind)]) + ":" + h.hex() + ":" + (opt.vision ? "vision" : "text") +
+                            ":" + trim(in.pages);
+    if (!cache().get(key, &body)) {
+      uint64_t budget = kMaxExpanded;
+      Failure failure;
+      bool ok = false;
+      if (kind == Kind::kPdf) {
+        PdfOptions po;
+        po.images = opt.vision;
+        po.max_pages = kMaxPages;
+        po.max_images = kMaxImages;
+        ok = read_pdf(in.bytes.data(), in.bytes.size(), trim(in.pages), po, &budget, &body, &why, &failure);
+      } else {
+        Zip zip;
+        ok = zip.open(in.bytes.data(), in.bytes.size(), &why);
+        if (ok && kind == Kind::kDocx) ok = read_docx(zip, &budget, &body, &why, &failure);
+        if (ok && kind == Kind::kPptx) ok = read_pptx(zip, trim(in.pages), &budget, &body, &why, &failure);
+        if (ok && kind == Kind::kXlsx) ok = read_xlsx(zip, &budget, &body, &why, &failure);
+      }
+      if (!ok) return fail(why);
+      if (body.text_bytes() > kMaxText) return fail("more than 16 MiB of text");
+      cache().put(key, body);
+    }
+  }
+  wrap(in.name, body.attrs, in.context, std::move(body.parts), out);
+  return true;
+}
+
+}  // namespace flyx::document
