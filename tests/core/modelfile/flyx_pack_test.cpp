@@ -246,20 +246,27 @@ int main(int argc, char** argv) {
           "peek: fields of the wrong type read as absent, nothing thrown");
     // A companion in the other's place: a projector given as a drafter, a drafter as the projector.
     const std::string projector = R"({"arch": "clip", "tensors": {}})";
-    write_file(path, flyx_file(projector, data, projector.size(), 1));
-    ModelFile roles;
-    check(roles.open(dir + "/tiny_gguf.gguf", &err) && !roles.add(path, &err, {}, ModelFile::CompanionRole::Drafter) &&
-              err.find("a vision projector, not a drafter") != std::string::npos,
-          "a projector given as a drafter: refused (" + err + ")");
-    check(!roles.add(dir + "/tiny_draft_q8.gguf", &err, {}, ModelFile::CompanionRole::Projector) &&
-              err.find("not a vision projector") != std::string::npos,
-          "a drafter given as the projector: refused (" + err + ")");
-    check(roles.add(path, &err, {}, ModelFile::CompanionRole::Projector), "a projector as the projector: " + err);
-    write_file(path, flyx_file(bundles, data, bundles.size(), 2));
-    ModelFile g;
-    check(g.open(dir + "/tiny_gguf.gguf", &err) && !g.add(path, &err) && err.find("as the model") != std::string::npos,
-          "a packed file given beside a model: refused (" + err + ")");
-    std::filesystem::remove(path);
+    check(write_file(path, flyx_file(projector, data, projector.size(), 1)), "a projector's file written");
+    {  // closed before the file is rewritten: Windows keeps a mapped file from being replaced or removed
+      ModelFile roles;
+      check(roles.open(dir + "/tiny_gguf.gguf", &err) &&
+                !roles.add(path, &err, {}, ModelFile::CompanionRole::Drafter) &&
+                err.find("a vision projector, not a drafter") != std::string::npos,
+            "a projector given as a drafter: refused (" + err + ")");
+      check(!roles.add(dir + "/tiny_draft_q8.gguf", &err, {}, ModelFile::CompanionRole::Projector) &&
+                err.find("not a vision projector") != std::string::npos,
+            "a drafter given as the projector: refused (" + err + ")");
+      check(roles.add(path, &err, {}, ModelFile::CompanionRole::Projector), "a projector as the projector: " + err);
+    }
+    check(write_file(path, flyx_file(bundles, data, bundles.size(), 2)), "a packed file's header rewritten");
+    {
+      ModelFile g;
+      check(g.open(dir + "/tiny_gguf.gguf", &err) && !g.add(path, &err) &&
+                err.find("as the model") != std::string::npos,
+            "a packed file given beside a model: refused (" + err + ")");
+    }
+    std::error_code removed;
+    check(std::filesystem::remove(path, removed) && !removed, "the test's file removed once nothing maps it");
   }
   std::error_code ignored;
   std::filesystem::remove_all(scratch, ignored);

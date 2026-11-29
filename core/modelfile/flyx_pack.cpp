@@ -3,6 +3,7 @@
 // out so that reading the packed file gives the same Contents (flyx_format.cpp takes "gguf" off "requires" and the
 // bundled files off the header).  The blocks are copied byte for byte; nothing is converted.
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -110,7 +111,18 @@ bool write_packed(const ModelFile& file, const nlohmann::json& extra, const std:
     return *err = path + ": a header nested more than " + std::to_string(interfaces::kMaxJsonDepth) + " deep", false;
   const uint64_t data_start = pad(24 + hlen, kAlignData);
 
-  const std::filesystem::path target = os::to_path(path);
+  std::filesystem::path target = os::to_path(path);
+#ifdef _WIN32
+  // Past MAX_PATH only in the extended-length form (\\?\: absolute, backslashes, no "." or ".."): a directory near
+  // the limit still takes the staging name beside the file, and the rename into place.
+  {
+    std::error_code ec;
+    std::wstring full = std::filesystem::absolute(target, ec).lexically_normal().make_preferred().native();
+    if (!ec && full.rfind(L"\\\\?\\", 0) != 0)
+      full = full.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC\\" + full.substr(2) : L"\\\\?\\" + full;
+    if (!ec) target = full;
+  }
+#endif
   // Staged beside it under a short name of this writer's own, created only where nothing is (two packs to one path
   // never write one file, a file there is never truncated or removed, and the name adds no length to a long path),
   // removed unless renamed into place.
@@ -129,13 +141,19 @@ bool write_packed(const ModelFile& file, const nlohmann::json& extra, const std:
   for (int attempt = 0; attempt < 16 && !staging.f; ++attempt) {
     char name[40];
     std::snprintf(name, sizeof(name), ".flyx-pack-%08x%08x.tmp", unsigned(rd()), unsigned(rd()));
-    const std::filesystem::path p = target.parent_path() / name;
+    std::filesystem::path p = target.parent_path() / name;
+    errno = 0;
 #ifdef _WIN32
     std::FILE* f = _wfopen(p.c_str(), L"wbx");  // "x": fails where a file is
 #else
     std::FILE* f = std::fopen(p.c_str(), "wbx");
 #endif
-    if (f) staging.path = p, staging.f = f;
+    if (f) {
+      staging.f = f;  // the guard holds it before anything else can throw
+      staging.path = std::move(p);
+    } else if (errno != EEXIST) {  // another name only helps where one was taken
+      return *err = path + ": cannot create a file beside it to write into: " + std::strerror(errno), false;
+    }
   }
   if (!staging.f) return *err = path + ": cannot create a file beside it to write into", false;
   const std::filesystem::path& staged = staging.path;

@@ -137,7 +137,7 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
   auto placed = [&](uint64_t off, uint64_t n, const std::string& what) {
     if (!packed_layout) return true;
     if (off % kAlignEntry) return *err = what + ": offset " + std::to_string(off) + " not 256-byte aligned", false;
-    spans.push_back({off, {n, what}});
+    if (n) spans.push_back({off, {n, what}});  // an empty one holds no byte another could share
     return true;
   };
   // A header's "tensors" as views into the data: each one inside the file, its size its shape's and dtype's.
