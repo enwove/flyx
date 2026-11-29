@@ -17,6 +17,13 @@ namespace flyx::cuda {
 constexpr size_t kLoadSlotBytes = size_t(64) << 20;
 
 // Every floating-point source and row order goes through a BF16 row in the pinned slot.
+// The form a stack of weights in several formats is held in (WeightLoader::lin_stack; stack_format and
+// estimate_stream size it the same way): that of most of its values, packed blocks before NVFP4 before bf16 on a tie.
+enum class StackForm { blocks, fp4, dense };
+inline StackForm stack_majority(uint64_t blocks, uint64_t fp4, uint64_t dense) {
+  return blocks >= std::max(fp4, dense) ? StackForm::blocks : fp4 >= dense ? StackForm::fp4 : StackForm::dense;
+}
+
 inline size_t quant_row_bytes(size_t columns, const char* name) {
   if (!columns || columns > kLoadSlotBytes / sizeof(uint16_t))
     throw std::runtime_error(std::string(name ? name : "weight") +

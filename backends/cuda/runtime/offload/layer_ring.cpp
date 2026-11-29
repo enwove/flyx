@@ -70,9 +70,8 @@ StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>
       size_t weights_of[3] = {};
       for (int w : weights)
         weights_of[form(w)] = size_add(weights_of[form(w)], size_mul(size_t(d.weights[w].t->shape[0]), cols));
-      const Form major = weights_of[kBlocks] >= std::max(weights_of[kFp4], weights_of[kDense]) ? kBlocks
-                         : weights_of[kFp4] >= weights_of[kDense]                               ? kFp4
-                                                                                                : kDense;
+      const StackForm held = stack_majority(weights_of[kBlocks], weights_of[kFp4], weights_of[kDense]);
+      const Form major = held == StackForm::blocks ? kBlocks : held == StackForm::fp4 ? kFp4 : kDense;
       const size_t values = size_mul(nrows, cols);
       if (major == kFp4) {
         plane(values / 2);

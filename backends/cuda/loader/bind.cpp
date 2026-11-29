@@ -1090,9 +1090,10 @@ TargetQuant stack_format(const flyx_model_desc& d, const std::vector<int>& ws, b
   const uint64_t packed = weights_of[int(TargetQuant::kPacked)], fp4 = weights_of[int(TargetQuant::kNvfp4)],
                  dense = weights_of[int(TargetQuant::kFloat)];
   if (packed + fp4 + dense == 0) return TargetQuant::kFloat;  // no weights: nothing held
-  return packed >= std::max(fp4, dense) ? TargetQuant::kPacked
-         : fp4 >= dense                    ? TargetQuant::kNvfp4
-                                           : TargetQuant::kFloat;
+  const StackForm held = stack_majority(packed, fp4, dense);
+  return held == StackForm::blocks ? TargetQuant::kPacked
+         : held == StackForm::fp4  ? TargetQuant::kNvfp4
+                                   : TargetQuant::kFloat;
 }
 
 // Both preflight and the binder choose AUTO from the same resident target linears, a fixed stack in its format.

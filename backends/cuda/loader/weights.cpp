@@ -596,9 +596,8 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   auto form = [&](int w) { return packable(w) && t(w)->shape[1] == K0 ? kBlocks : is_fp4(w) ? kFp4 : kDense; };
   size_t weights_of[3] = {};
   for (int w : ws) weights_of[form(w)] += numel(t(w));
-  const Form major = weights_of[kBlocks] >= std::max(weights_of[kFp4], weights_of[kDense]) ? kBlocks
-                     : weights_of[kFp4] >= weights_of[kDense]                               ? kFp4
-                                                                                            : kDense;
+  const StackForm held = stack_majority(weights_of[kBlocks], weights_of[kFp4], weights_of[kDense]);
+  const Form major = held == StackForm::blocks ? kBlocks : held == StackForm::fp4 ? kFp4 : kDense;
   const bool mixed = weights_of[major] != [&] {
     size_t all = 0;
     for (size_t n : weights_of) all += n;
