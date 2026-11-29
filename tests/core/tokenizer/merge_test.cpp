@@ -13,6 +13,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -327,6 +328,21 @@ int main(int argc, char** argv) {
           "inkling2 pretokenizer: CJK (Lo) + TitleCase stays one U*L+ piece");
     check(split("你好ABC") == std::vector<std::string>({"你好", "ABC"}),
           "inkling2 pretokenizer: CJK (Lo) followed by uppercase backtracks U*L+ before Lu");
+  }
+
+  // Gemma 4's split (its spaces written U+2581 already): runs of newlines cut from the rest, nothing else; a carriage
+  // return stays with its text.
+  {
+    auto split = [](std::string_view s) { return Tokenizer::pretokenize(s, Pretokenizer::kGemma4); };
+    const std::string m = "\xE2\x96\x81";  // U+2581
+    check(split("").empty(), "gemma4 pretokenizer: no text, no piece");
+    check(split("The" + m + "rain," + m + "3.14" + m + "日本語!") ==
+              std::vector<std::string>({"The" + m + "rain," + m + "3.14" + m + "日本語!"}),
+          "gemma4 pretokenizer: words, numbers, punctuation and other scripts are one piece");
+    check(split("a\nb\n\n\nc") == std::vector<std::string>({"a", "\n", "b", "\n\n\n", "c"}),
+          "gemma4 pretokenizer: each run of newlines a piece of its own");
+    check(split("\n\n" + m + "x\r\n") == std::vector<std::string>({"\n\n", m + "x\r", "\n"}),
+          "gemma4 pretokenizer: newlines that begin and end a text; a carriage return with its text");
   }
 
   std::printf("merge: %d texts against the rule\n", texts);

@@ -291,6 +291,16 @@ void pretokenize_kind(std::string_view s, size_t n, Pretokenizer kind, CpAt&& cp
 
 template <class Emit>
 void pretokenize_spans(std::string_view s, Pretokenizer kind, bool ascii_known, Emit&& emit) {
+  if (kind == Pretokenizer::kGemma4) {  // by bytes: a newline is one byte, which no other character holds
+    for (size_t a = 0; a < s.size();) {
+      const bool newline = s[a] == '\n';
+      size_t b = a + 1;
+      while (b < s.size() && (s[b] == '\n') == newline) ++b;
+      emit(s.substr(a, b - a));
+      a = b;
+    }
+    return;
+  }
   if (ascii_known || is_ascii(s)) {
     pretokenize_kind(
         s, s.size(), kind, [&](size_t i) { return static_cast<int32_t>(static_cast<unsigned char>(s[i])); },
@@ -314,6 +324,17 @@ uint32_t rd32(const char* p) {
   uint32_t v;
   std::memcpy(&v, p, 4);
   return v;
+}
+
+// SentencePiece's normalizer (Gemma 4's): each space written U+2581.
+std::string spaces_as_metaspace(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + s.size() / 4);
+  for (char c : s) {
+    if (c == ' ') out += "\xE2\x96\x81";
+    else out += c;
+  }
+  return out;
 }
 
 }  // namespace
@@ -355,9 +376,10 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   pretokenizer_ = pre == "qwen2"                           ? Pretokenizer::kQwen2
                   : pre == "minicpm5"                      ? Pretokenizer::kMiniCPM5
                   : (pre == "inkling2" || pre == "gpt-4o") ? Pretokenizer::kInkling2
+                  : pre == "gemma4"                        ? Pretokenizer::kGemma4
                                                            : Pretokenizer::kQwen35;
   normalize_nfc_ = normalizer == "nfc";
-  metaspace_ = pre == "gemma4";
+  spaces_as_metaspace_ = symbols_by_text_ = pre == "gemma4";  // SentencePiece's BPE
   by_bytes_.clear(); merges_.clear(); added_.clear(); cache_.clear();
   const int64_t n64 = t.contains("n_tokens") && t["n_tokens"].is_number_integer() ? t["n_tokens"].get<int64_t>() : 0;
   auto vb = file.blob("tokenizer.vocab");
@@ -410,7 +432,7 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   std::sort(added_.begin(), added_.end(),
             [](const Added& x, const Added& y) { return x.content.size() > y.content.size(); });
   by_bytes_.reserve(tokens_.size());
-  if (metaspace_) {  // the byte tokens <0x00>..<0xFF> by the header, the others by their text, spaces as U+2581
+  if (symbols_by_text_) {  // the byte tokens <0x00>..<0xFF> by the header, the others by their text, spaces as U+2581
     const auto& bytes = t.contains("byte_ids") ? t["byte_ids"] : nlohmann::json();
     if (!bytes.is_array() || bytes.size() != 256) {
       *err = "tokenizer.byte_ids: not the 256 byte tokens";
@@ -559,9 +581,9 @@ void Tokenizer::merge(std::vector<int32_t>* sym) const {
   s.resize(kept);
 }
 
-// A metaspace piece's symbols: each UTF-8 character's token by its text, else one byte token for each of its bytes
-// (a byte that begins no character: its byte token).
-void Tokenizer::metaspace_symbols(std::string_view piece, std::vector<int32_t>* sym) const {
+// A piece's symbols by their text: each UTF-8 character's token, else one byte token for each of its bytes (a byte
+// that begins no character: its byte token).
+void Tokenizer::character_symbols(std::string_view piece, std::vector<int32_t>* sym) const {
   size_t i = 0;
   while (i < piece.size()) {
     const auto c0 = static_cast<unsigned char>(piece[i]);
@@ -586,9 +608,9 @@ void Tokenizer::metaspace_symbols(std::string_view piece, std::vector<int32_t>* 
 
 std::vector<int32_t> Tokenizer::encode_uncached(std::string_view piece) const {
   std::vector<int32_t> sym;
-  if (metaspace_) {
+  if (symbols_by_text_) {
     sym.reserve(piece.size());
-    metaspace_symbols(piece, &sym);
+    character_symbols(piece, &sym);
     merge(&sym);
     return sym;
   }
@@ -656,33 +678,19 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
   auto flush = [&](size_t end) {
     if (end <= seg) return;
     const std::string_view raw = text.substr(seg, end - seg);
-    if (metaspace_) {  // spaces as U+2581, the text cut where newlines begin and end
-      std::string ms;
-      ms.reserve(raw.size() + raw.size() / 4);
-      for (char c : raw) {
-        if (c == ' ') ms += "\xE2\x96\x81";
-        else ms += c;
-      }
-      pieces.clear();
-      for (size_t a = 0; a < ms.size();) {
-        const bool nl = ms[a] == '\n';
-        size_t b = a + 1;
-        while (b < ms.size() && (ms[b] == '\n') == nl) ++b;
-        pieces.push_back(std::string_view(ms).substr(a, b - a));
-        a = b;
-      }
-      encode_pieces(pieces, &out);
-      return;
-    }
     const bool ascii = is_ascii(raw);
     std::string norm_buf;
     std::string_view src = raw;
-    if (normalize_nfc_ && !ascii) {
+    if (spaces_as_metaspace_) {
+      norm_buf = spaces_as_metaspace(raw);
+      src = norm_buf;
+    } else if (normalize_nfc_ && !ascii) {
       norm_buf = nfc(raw);
       src = norm_buf;
     }
     pieces.clear();
-    pretokenize_spans(src, pretokenizer_, ascii, [&](std::string_view piece) { pieces.push_back(piece); });
+    pretokenize_spans(src, pretokenizer_, ascii && norm_buf.empty(),  // known ASCII: the raw text, unchanged
+                      [&](std::string_view piece) { pieces.push_back(piece); });
     encode_pieces(pieces, &out);
   };
   // Whether [b, e) lies inside one literal span (b only grows).

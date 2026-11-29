@@ -6,10 +6,10 @@
 //   added tokens split out first (leftmost-longest)  ->  optional NFC on the rest  ->
 //   regex pre-tokenizer (hand-written, see pretokenize())  ->  BPE per piece;
 // a raw prompt then gets the post-processor's tokens before it (prefix()).
-// Gemma 4's (pretokenizer "gemma4"): no NFC; each space written U+2581 (SentencePiece's metaspace), the text cut where
-// newlines begin and end (no token mixes a newline with another character, so the pieces merge as the whole would),
-// a piece's symbols its characters by their text, one <0xNN> byte token for each byte of a character the vocabulary
-// lacks (and of a byte no character holds), then the merges by rank.
+// Gemma 4's (pretokenizer "gemma4"): each space written U+2581 (SentencePiece's metaspace) in NFC's place, the text cut
+// where newlines begin and end (Pretokenizer::kGemma4), a piece's symbols its characters by their text, one <0xNN>
+// byte token for each byte of a character the vocabulary lacks (and of a byte no character holds), then the merges by
+// rank.
 // The tables come from the model file (python/convert/tokenizer_export.py).
 //
 // A chat prompt mixes the template's own text with the client's strings.
@@ -41,7 +41,10 @@ using interfaces::TextSpan;
 //              of numbers as one
 //   kInkling2  GPT-4o / o200k case-aware letter runs with optional contractions, numbers in groups of 1..3,
 //              punctuation with trailing newlines or slashes
-enum class Pretokenizer { kQwen35, kQwen2, kMiniCPM5, kInkling2 };
+//   kGemma4    runs of newlines cut from the rest, nothing else split: Gemma 4's tokenizer splits nothing, but no token
+//              of its vocabulary mixes a newline with other text, so no merge joins a piece to the next and the pieces
+//              merge as the whole text would
+enum class Pretokenizer { kQwen35, kQwen2, kMiniCPM5, kInkling2, kGemma4 };
 
 class Tokenizer {
  public:
@@ -76,7 +79,7 @@ class Tokenizer {
   };
   void encode_pieces(const std::vector<std::string_view>& pieces, std::vector<int32_t>* out) const;
   std::vector<int32_t> encode_uncached(std::string_view piece) const;
-  void metaspace_symbols(std::string_view piece, std::vector<int32_t>* sym) const;
+  void character_symbols(std::string_view piece, std::vector<int32_t>* sym) const;
   void merge(std::vector<int32_t>* sym) const;
 
   std::vector<std::string> tokens_;
@@ -93,9 +96,12 @@ class Tokenizer {
   std::vector<bool> special_;
   std::vector<int32_t> prefix_;
   bool ignore_merges_ = false;
-  bool metaspace_ = false;  // Gemma 4's: by_bytes_ then maps a token's text, its spaces as U+2581, to its id
   Pretokenizer pretokenizer_ = Pretokenizer::kQwen35;
   bool normalize_nfc_ = true;
+  bool spaces_as_metaspace_ = false;  // each space written U+2581 before the split (SentencePiece's normalizer)
+  // A piece's first symbols: its characters' tokens by their text (SentencePiece's BPE: by_bytes_ then maps a token's
+  // text, its spaces as U+2581, to its id), else its bytes' tokens (byte-level BPE).
+  bool symbols_by_text_ = false;
   mutable std::shared_mutex cache_mu_;  // encode() may run concurrently across HTTP threads
   // Pieces met before: words come back, so most are.  Long pieces (a run of letters without a space) are rare and
   // would take the room of thousands of words: they are merged each time.
