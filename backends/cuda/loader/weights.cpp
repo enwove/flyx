@@ -710,7 +710,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   // The form the kernels take a member in.  A stack of several (llama.cpp's quantizers keep a gated delta net's two
   // small gate projections apart: BF16 or NVFP4 beside Q5_K, BF16 beside NVFP4) takes the form of most of its
   // weights, the others quantized into it as they are uploaded: Q8_0 blocks beside GGML blocks, NVFP4 planes beside
-  // NVFP4 ones (a bf16 copy of the whole, as before, held the large ones at 2 bytes a weight).
+  // NVFP4 ones (a bf16 copy of the whole would hold the large ones at 2 bytes a weight).
   enum Form { kBlocks, kFp4, kDense };
   const int64_t K0 = t(ws[0])->shape[1];
   auto form = [&](int w) { return packable(w) && t(w)->shape[1] == K0 ? kBlocks : is_fp4(w) ? kFp4 : kDense; };
@@ -806,9 +806,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
                              [&](size_t n, const auto& fn) { parallel_rows(n, fn); });
       upload_staged(L.q + r0 * K / 2, q.data(), q.size());
       upload_staged(L.s + r0 * K / 16, sc.data(), sc.size());
-      float g_scale = 1.f;
-      if (weights_[w].scale2) g_scale = static_cast<float>(flyx::ops::load(weights_[w].scale2, 0));
-      std::vector<float> one(nr, g_scale);
+      std::vector<float> one(nr, static_cast<float>(scale_of(w)));
       CK(cudaMemcpy(L.rs + r0, one.data(), nr * 4, cudaMemcpyHostToDevice));
       r0 += nr;
       continue;
@@ -1455,7 +1453,7 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
         if (K % 64) throw std::runtime_error(std::string(t(w)->name) + ": GGML NVFP4 K must be a multiple of 64");
         ggml_nvfp4_planes_with(t(w), {}, q_dst + r0 * K / 2, s_dst + r0 * K / 16,
                                [&](size_t n, const auto& fn) { parallel_rows(n, fn); });
-        std::fill_n(rs_dst + r0, nr, 1.f);
+        std::fill_n(rs_dst + r0, nr, static_cast<float>(scale_of(w)));
       } else {
         const auto* sc = weights_[w].scale;
         const auto* s2 = weights_[w].scale2;
@@ -1477,19 +1475,21 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
     return vl;
   }
 
-  // Helper to read row `r` of a floating-point tensor into float32 (fast path for BF16).
-  auto read_row_f32 = [](const flyx_tensor_view* v, size_t r, size_t cols, float* dst) {
-    if (v->dtype == FLYX_DT_BF16) {
+  // Row `r` of weight w as float32, times its scale_of (fast paths for BF16 and F32, which have none).
+  auto read_row_f32 = [&](int w, size_t r, size_t cols, float* dst) {
+    const flyx_tensor_view* v = t(w);
+    const double g = scale_of(w);
+    if (v->dtype == FLYX_DT_BF16 && g == 1) {
       const auto* in = static_cast<const uint16_t*>(v->data) + r * cols;
       for (size_t k = 0; k < cols; ++k) {
         const uint32_t u = uint32_t(in[k]) << 16;
         std::memcpy(dst + k, &u, 4);
       }
-    } else if (v->dtype == FLYX_DT_F32) {
+    } else if (v->dtype == FLYX_DT_F32 && g == 1) {
       const auto* in = static_cast<const float*>(v->data) + r * cols;
       std::memcpy(dst, in, cols * sizeof(float));
     } else {
-      for (size_t k = 0; k < cols; ++k) dst[k] = static_cast<float>(flyx::ops::load(v, r * cols + k));
+      for (size_t k = 0; k < cols; ++k) dst[k] = static_cast<float>(flyx::ops::load(v, r * cols + k) * g);
     }
   };
 
@@ -1523,7 +1523,7 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
       parallel_rows(nr, [&](size_t a, size_t e) {
         std::vector<float> row(K);
         for (size_t r = a; r < e; ++r) {
-          read_row_f32(v, r, K, row.data());
+          read_row_f32(w, r, K, row.data());
           flyx::ops::quantize_row_q8_0(row.data(), int(K), int(K_pad), pay_host + (r0 + r) * K_pad,
                                        sc_host + (r0 + r) * blocks_per_row);
         }
@@ -1579,7 +1579,7 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
       parallel_rows(nr, [&](size_t a, size_t e) {
         std::vector<float> row(K);
         for (size_t r = a; r < e; ++r) {
-          read_row_f32(v, r, K, row.data());
+          read_row_f32(w, r, K, row.data());
           flyx::ops::quantize_row_nvfp4(row.data(), int(K), int(K_pad), q_host + (r0 + r) * (K_pad / 2),
                                         s_host + (r0 + r) * (K_pad / 16), rs_host + (r0 + r));
         }
