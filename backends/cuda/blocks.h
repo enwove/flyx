@@ -129,8 +129,8 @@ struct AttnBlock {
   Norm index_q_norm, index_k_norm;
   // gpt-oss (ABI 61): q|k|v's biases stacked as w_in's rows ([n_in()]) and o's ([hidden]), null: none; sinks [nh] (a
   // logit per head in its softmax's denominator), null: none; window (0: every position); its rotary's factors
-  // (YaRN's; null: rope_table's for theta), and the softmax's scale (1 / sqrt(hd), times YaRN's mscale squared: q
-  // and k each scaled by it after the rotary).
+  // (YaRN's; null: rope_table's for theta), and the softmax's scale (the block's, else 1 / sqrt(hd); times YaRN's
+  // mscale squared: q and k each scaled by it after the rotary).
   float *qkv_b = nullptr, *o_b = nullptr, *sinks = nullptr;
   int window = 0;
   const double* rope = nullptr;

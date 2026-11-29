@@ -301,7 +301,8 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   a.mrope_section[1] = b.mrope_section[1];
   a.mrope_section[2] = b.mrope_section[2];
   a.mrope_interleaved = b.mrope_interleaved;
-  a.scale = 1.f / std::sqrt(float(b.head_dim));
+  // q.k's scale: the block's own (Gemma 4's, ABI 63), else 1 / sqrt(head_dim); YaRN's mscale squared on either
+  a.scale = b.scale > 0.f ? b.scale : 1.f / std::sqrt(float(b.head_dim));
   if (b.rope.kind == FLYX_ROPE_YARN) {  // its factors from the float64 reference's formula, q and k's mscale in scale
     expect(b.rot_dim == b.head_dim && b.mrope_section[0] == 0 && b.mrope_section[1] == 0 && b.mrope_section[2] == 0,
            "YaRN rotary on part of a head or with 3D sections");
@@ -312,7 +313,7 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     CK(cudaMemcpy(tab, inv.data(), inv.size() * sizeof(double), cudaMemcpyHostToDevice));
     a.rope = tab;
     const double ms = flyx::ops::yarn_mscale(b.rope.factor);
-    a.scale = float(ms * ms / std::sqrt(double(b.head_dim)));
+    a.scale = b.scale > 0.f ? float(ms * ms * double(b.scale)) : float(ms * ms / std::sqrt(double(b.head_dim)));
   } else if (b.rope.kind == FLYX_ROPE_PROPORTIONAL) {  // the whole head's pairs, those past rot_dim / 2 at 0 (still)
     expect(b.rot_dim > 0 && b.rot_dim <= b.head_dim && b.rot_dim % 2 == 0 && b.mrope_section[0] == 0 &&
                b.mrope_section[1] == 0 && b.mrope_section[2] == 0,
@@ -327,7 +328,6 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     expect(b.rope.kind == FLYX_ROPE_PLAIN, "unknown rotary scaling");
     rope_register(a.theta, a.rot);  // attn_prep's rotary factors, once
   }
-  if (b.scale > 0.f) a.scale = b.scale;  // Gemma 4's q.k, unscaled (ABI 63)
   a.v_from_k = b.v_from_k != 0;
   if (b.v_norm) a.v_eps = float(b.k_norm.eps);
   expect(!b.v_norm || (b.k_norm.w >= 0 && b.k_norm.eps > 0), "a weightless v norm without k's norm (its eps)");
