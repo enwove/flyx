@@ -3216,10 +3216,10 @@ int main(int argc, char** argv) {
   if (what == "paging") return bench_paging(argc, argv);  // the device's memory as it is, no scratch beside it
   {
     void* mem = nullptr;
-    // K up to the 27B's MLP down projection (17408).
-    const size_t bytes = scratch_bytes(2048, 17408);
+    // K up to Gemma 4 31B's MLP down projection (21504; Qwen3.8-27B's is 17408).
+    const size_t bytes = scratch_bytes(2048, 21504);
     CK(cudaMalloc(&mem, bytes));
-    g_bench_scratch = scratch_in(mem, bytes, 2048, 17408);
+    g_bench_scratch = scratch_in(mem, bytes, 2048, 21504);
   }
   if (what == "gemm") bench_gemm();
   else if (what == "skinny") bench_skinny();
