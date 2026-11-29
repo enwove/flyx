@@ -558,6 +558,7 @@ const std::vector<OptionSpec>& option_specs() {
       // Inkling-2's rounds (kEnvAliases: the environment spellings they had before they were options).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
+      kernel_flag_opt("moe_vec_rounds", &KernelOptions::moe_vec_rounds),
       kernel_flag_opt("moe_mmq", &KernelOptions::moe_mmq),
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
       {"warm",

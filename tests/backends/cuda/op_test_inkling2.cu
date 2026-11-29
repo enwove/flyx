@@ -2158,15 +2158,18 @@ void test_inkling2_moe() {
   msc.max_experts = E;
   msc.max_top_k = top_k;
 
-  // NVFP4 experts in either arithmetic contract (option moe_vec): bf16 inputs on tensor cores (the default) or float32
-  // inputs on the vector kernels, each against float64 with its own input rounding.
+  // NVFP4 experts in either arithmetic contract at every width: bf16 inputs on tensor cores (moe_vec_rounds=0) or
+  // float32 inputs on the vector kernels (moe_vec=1), each against float64 with its own input rounding.  The default
+  // takes the vector kernels for rounds and passes of 16 rows or fewer and the tensor cores for longer prompt passes
+  // (checked below against both).
   bool vec_nvfp4 = false;
   const KernelOptions* const default_opts = TL.opt;
-  KernelOptions vec_opts = opts(TL);
+  KernelOptions vec_opts = opts(TL), mma_opts = opts(TL);
   vec_opts.moe_vec = true;
+  mma_opts.moe_vec_rounds = false;
   auto set_moe_vec = [&](bool vec) {
     vec_nvfp4 = vec;
-    TL.opt = vec ? &vec_opts : default_opts;
+    TL.opt = vec ? &vec_opts : &mma_opts;
   };
   ExpertMat nvfp4_down{};
   auto run_and_check = [&](const std::string& label, const ExpertMat& w_gu, const ExpertMat& w_dn, const Vec& gu_f64,
@@ -2765,7 +2768,51 @@ void test_inkling2_moe() {
     make_nvfp4_experts(dn_raw, H, I, &nvfp4_down, &dn_f64);
     for (bool vec : {false, true}) {
       set_moe_vec(vec);
-      run_and_check(vec ? "nvfp4 moe_vec" : "nvfp4", w_gu, nvfp4_down, gu_f64, dn_f64, !vec, false, false, 3e-5);
+      run_and_check(vec ? "nvfp4 moe_vec" : "nvfp4 moe_vec_rounds=0", w_gu, nvfp4_down, gu_f64, dn_f64, !vec, false,
+                    false, 3e-5);
+    }
+    // The default (moe_vec_rounds): a call's bits are moe_vec's where its pass has 16 rows or fewer or it is a round's
+    // (Launch::round_rows, a wide round of 37 here), the tensor cores' where its pass is longer (Launch::pass_rows: a
+    // call of 4 rows of a pass of 37 too), gate|up SiTU and the down GEMM both.
+    {
+      auto run = [&](const KernelOptions* o, int r0, int rows, int pass, bool round) {
+        Launch l = TL;
+        l.opt = o;
+        l.pass_rows = pass;
+        l.round_rows = round;
+        const size_t pair = size_t(r0) * top_k;
+        float* act = dev<float>(size_t(rows) * top_k * I);
+        float* y = dev<float>(size_t(rows) * H);
+        moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair, rows, top_k, I, H, beta, lb, true, act, I, &msc, l);
+        moe_down(act, I, nvfp4_down, d_eidx + pair, d_ew + pair, rows, top_k, H, I, y, H, false, &msc, l);
+        Vec got = down(act, size_t(rows) * top_k * I);
+        const Vec ys = down(y, size_t(rows) * H);
+        got.insert(got.end(), ys.begin(), ys.end());
+        cudaFree(act);
+        cudaFree(y);
+        return got;
+      };
+      struct Case {
+        int r0, rows, pass;
+        bool round, vec;
+        const char* what;
+      };
+      for (const Case& c : {Case{19, 1, 0, false, true, "1 row"}, Case{16, 8, 0, false, true, "8 rows"},
+                            Case{0, 16, 0, false, true, "16 rows"}, Case{0, R, 0, false, false, "a pass of 37"},
+                            Case{R - 4, 4, R, false, false, "4 rows of a pass of 37"},
+                            Case{0, R, 0, true, true, "a wide round of 37"}}) {
+        KernelOptions defaults = opts(TL);
+        defaults.moe_vec = false;
+        defaults.moe_vec_rounds = true;
+        expect_bits(std::string("nvfp4 default: ") + c.what + (c.vec ? " == moe_vec" : " == moe_vec_rounds=0"),
+                    run(&defaults, c.r0, c.rows, c.pass, c.round),
+                    run(c.vec ? &vec_opts : &mma_opts, c.r0, c.rows, c.pass, c.round));
+      }
+      const bool rounds = moe_nvfp4_vec(Launch{}, 16) && !moe_nvfp4_vec(Launch{}, 17) &&
+                          !moe_round_bf16_down(nvfp4_down, 4, top_k, I, &msc, Launch{});
+      std::printf("  %-4s nvfp4 default: 16 rows or fewer on the vector kernels, float32 down inputs\n",
+                  rounds ? "ok" : "FAIL");
+      if (!rounds) ++g_fail;
     }
     set_moe_vec(false);
     // NVFP4 inputs (option moe_nvfp4=2, sm_120a's FP4 tensor cores): moe_quant_a4 against the host's rounding
@@ -3019,6 +3066,7 @@ void test_inkling2_moe() {
   cudaFree(const_cast<uint8_t*>(nvfp4_down.q));
   cudaFree(const_cast<uint8_t*>(nvfp4_down.s));
   cudaFree(const_cast<float*>(nvfp4_down.rs));
+  TL.opt = default_opts;  // set_moe_vec's options live in this function: the tests after it take the defaults again
 
   // (d) Multi-span non-power-of-2 K (Inkling-2 dimensions: H = 2304 -> 3 spans tail 8; I = 1152 -> 2 spans tail 4).
   {

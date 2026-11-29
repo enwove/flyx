@@ -177,6 +177,9 @@ struct KernelOptions {
                               // later, where the device fits it); 1: one block a row.  Same bits
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
+  bool moe_vec_rounds = true; // NVFP4 experts in rounds and in passes of 16 rows or fewer on those vector kernels
+                              // (moe_nvfp4_vec), prompt passes of more rows on the tensor cores; 0: tensor cores at
+                              // every width (bf16 inputs).  Another arithmetic contract, not a tuning
   bool moe_mmq = true;        // GGML block experts in prompt passes of more than 16 rows: 64-row tensor-core tiles, one
                               // float32 sum a K order (0: 16-row tiles with the rounds' 32-stream bits, where dense)
   int moe_nvfp4 = 1;          // NVFP4 experts in prompt passes of more than 16 rows: 1, the 16-row kernel over the
@@ -2053,6 +2056,11 @@ int moe_gate_up_dp4a(int tuning, int dtype, int rows);
 // (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
 // options without moe_vec) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
 bool moe_q8_mins(const ExpertMat& W);
+// Whether NVFP4 experts take the float32 vector kernels (k_moe_nvfp4_vec) in a call of `rows` rows: option moe_vec at
+// every width; with moe_vec_rounds (the default) a round's rows (Launch::round_rows) and a pass of 16 rows or fewer
+// (Launch::pass_rows where the caller names it, else the call's rows), so plain decoding, verification and the passes
+// that compute as rounds share one explicit order (numerics classes R and K) that a CPU can reproduce.
+bool moe_nvfp4_vec(const Launch& L, int rows);
 bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc);
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 // gate_up over selected experts eidx [rows, top_k]: fuse_act=false writes [rows*top_k, 2*I];

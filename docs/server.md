@@ -195,7 +195,7 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 | `expert_cpu_pool` | `0` or `1` | 1 | CPU cold-expert path: a layer visit's gate and up, then down, as one batch of small tasks its threads claim (an expert's down starts when its own gate and up are done); the threads spin `expert_cpu_spin_us` after a batch before they sleep. `expert_threads` sets their number; `0` takes the physical cores within the affinity and, on Linux, a cgroup CPU quota. The same results as without it. |
 | `expert_cpu_spin_us` | `0` or more | 2000 | With `expert_cpu_pool`: how long the threads spin after a visit before they sleep. |
 | `expert_cpu_handoff` | `0` or `1` | 1 | CPU cold-expert path: queue each visit's weighted sum before the CPU computes; the sum waits on the GPU for the host's word that the CPU's rows are written, so no launch follows the CPU's end. The same results. |
-| `expert_cpu_kernels` | `0` or `1` | 1 | CPU cold-expert path: NVFP4 experts on bfloat16 inputs with AVX512_BF16 (else a whole block decoded at once on AVX-512), Q8_0 experts on 8-bit inputs with AVX-512 VNNI. Other sums, the same tolerance against float64 (`cold_expert_dot`). |
+| `expert_cpu_kernels` | `0` or `1` | 1 | CPU cold-expert path: NVFP4 experts a whole block decoded at once on AVX-512 (on bfloat16 inputs with AVX512_BF16 where the rounds round their inputs to bfloat16, `moe_vec_rounds=0`), Q8_0 experts on 8-bit inputs with AVX-512 VNNI. Other sums, the same tolerance against float64 (`cold_expert_dot`). |
 | `expert_gather` | `0` or `1` | 1 | Gather repeated mapped expert reads in multirow rounds when recent decode routes predict that most verification rows need host weights. |
 | `expert_overlap` | `0` or `1` | 1 | In a gathered round, copy only the experts with host pages, on a second stream, while the device-resident experts' GEMMs run in place. `0` copies every selected expert before the GEMMs. Same results. |
 | `expert_direct` | `0` or `1` | 1 | Run expert kernels over device and pinned host pages when the mapping and host budget allow. Setting 0 selects CPU cold experts. |
@@ -286,11 +286,12 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 
 ### Inkling-2 Rounds
 
-Every option here but `moe_vec` changes only where and when kernels run, never a result bit. Each also has a legacy environment spelling ([Environment Variables](#4-environment-variables)).
+Every option here but `moe_vec` and `moe_vec_rounds` changes only where and when kernels run, never a result bit. Each but `moe_vec_rounds` also has a legacy environment spelling ([Environment Variables](#4-environment-variables)).
 
 | Key | Allowed Values | Default | Effect |
 |---|---|---|---|
 | `moe_vec` | `0` \| `1` | `0` | NVFP4 experts with float32 inputs on column-at-a-time vector kernels at every width (`1`) instead of bf16 inputs on tensor cores: another arithmetic contract (both are tested against float64, [Numerics](design/numerics.md)), kept for measurement. |
+| `moe_vec_rounds` | `0` \| `1` | `1` | NVFP4 experts in rounds and in prompt passes of 16 rows or fewer on those float32 vector kernels, longer prompt passes on the tensor cores (`1`): an explicit summation order the CPU reproduces, so the hybrid cold experts can take NVFP4 experts with the GPU's bits. `0` restores bf16 inputs on tensor cores at every width (the default before 2026-11-29): another arithmetic contract. |
 | `sc_cluster` | `1` \| `4` \| `8` | `8` | A fused sublayer's row over a cluster of this many blocks (sm_90 and later, where the device fits the cluster; otherwise, and with `1`, one block). |
 | `warm` | sum of `1`, `2`, `4`, `16` | `23` | L2 warming on the expert stream during rounds: the next MoE's router (`1`), loop controller (`2`), residual query and norm (`4`), and the next attention's small weights (`16`). `0`: none. |
 | `expert_prefetch` | `0` \| `1` \| `2` | `2` | Guess the next MoE's experts from the residual and prefetch their weights: in rounds of 2 or more rows (`2`), in every round (`1`) or never (`0`). |

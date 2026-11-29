@@ -725,7 +725,8 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
   };
   if (E < all) {
     auto matrix = std::make_shared<ColdMatrix>(weights_[w], int(E), layout);
-    matrix->resolve(m_->opt.expert_simd, m_->opt.expert_integer, m_->opt.expert_cpu_kernels, m_->opt.kernels.moe_vec);
+    matrix->resolve(m_->opt.expert_simd, m_->opt.expert_integer, m_->opt.expert_cpu_kernels,
+                    m_->opt.kernels.moe_vec || m_->opt.kernels.moe_vec_rounds);
     if (m_->opt.keep_expert_archive) matrix->pack_banks(layout, all);
     cold = cold_experts_[w] = std::move(matrix);
     m_->host_bytes += cold->bytes();

@@ -93,7 +93,8 @@ struct ColdMatrix {
   FloatDot float_dot = nullptr;
   HalfDot half_dot = nullptr;  // set: inputs are bfloat16 copies (pack_half)
   ExpertKernel kernel = nullptr, shared_kernel = nullptr;
-  // fast: expert_cpu_kernels; float_nvfp4: NVFP4 inputs stay float32 (moe_vec), so no bfloat16 kernel.
+  // fast: expert_cpu_kernels; float_nvfp4: NVFP4 inputs stay float32 (the GPU's rounds take them so: moe_vec_rounds,
+  // the default, or moe_vec), so no bfloat16 kernel.
   void resolve(int simd, bool integer, bool fast = false, bool float_nvfp4 = false);
   std::vector<uint8_t> data;
   std::vector<float> scales;

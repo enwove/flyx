@@ -17,7 +17,8 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     const auto& resident = down ? f.down : f.gate_up;
     const ColdMatrix& cold = down ? *f.cold_down : *f.cold_gu;
     auto launch = [&](const ExpertMat& mat, int first) {
-      const int capacity = opts(L).moe_vec && mat.q ? std::min(scratch.chunk_rows, FLYX_MAX_ROWS) : scratch.chunk_rows;
+      const int capacity =
+          mat.q && moe_nvfp4_vec(L, ps.rows) ? std::min(scratch.chunk_rows, FLYX_MAX_ROWS) : scratch.chunk_rows;
       for (int base = 0; base < ps.rows;) {
         int rows = std::min(ps.rows - base, capacity);
         // Filtered grouping needs at least two rows. Give the final tile two when the tail would be a singleton.
@@ -81,7 +82,10 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
   const auto& b = ps.v.b;
   int H = f.hidden, I = f.inter, K = f.top_k;
   if (ps.rows > INT_MAX / K) throw std::runtime_error("MoE pass exceeds routed pair index range");
-  const bool vec = opts(L).moe_vec;
+  // The cold NVFP4 dots' inputs, rounded as the GPU's rounds round them: float32 where those take the vector kernels
+  // (moe_vec_rounds, the default; moe_vec), else bf16 as the tensor cores take them.  The CPU computes only rounds and
+  // the passes that compute as rounds; longer prompt passes stage their cold experts to the GPU.
+  const bool vec = opts(L).moe_vec || opts(L).moe_vec_rounds;
   // One sequence orders successive visits on its own stream. Fence the former owner when ownership changes.
   if (ws.owner_sequence != ps.s || ws.owner != L.st) {
     if (ws.owner_sequence) CK(cudaEventRecord(ws.ready, ws.owner));
