@@ -52,7 +52,7 @@ fetch_file() {
 }
 
 fetch() {
-  export HF_HUB_ENABLE_HF_TRANSFER=1
+  export HF_XET_HIGH_PERFORMANCE=1  # the hub's Xet transfers at full parallelism
   local sets=("$@") what t
   [ ${#sets[@]} = 0 ] && sets=(tiers ref drafters oneoff)
   for what in "${sets[@]}"; do

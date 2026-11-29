@@ -19,7 +19,7 @@ apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
   git cmake ninja-build build-essential pkg-config python3 python3-pip curl libcurl4-openssl-dev libssl-dev \
   > "$LOGS/apt.log" 2>&1
 echo "apt=$?"
-pip3 install -q --break-system-packages "huggingface_hub[cli,hf_transfer]" > "$LOGS/pip.log" 2>&1
+pip3 install -q --break-system-packages "huggingface_hub[cli]" > "$LOGS/pip.log" 2>&1
 echo "pip=$?"
 cmake -S "$FLYX_SRC" -B "$FLYX_SRC/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DFLYX_TUNE_CANDIDATES=OFF \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc > "$LOGS/cfg.log" 2>&1 &&
