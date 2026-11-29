@@ -479,6 +479,10 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
 // Whether gemm reads a round's 1..16 rows of x as bf16 rows on the skinny kernel, which a producer may then write
 // itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
+// Whether gemm takes these rows on bf16 weights as bf16 parts of float32 rows (three under Launch::parts3, two under
+// Launch::parts2: 1..16 rows, or a round's): a producer leaves them in float32, never writes bf16 rows for
+// gemm_presplit.
+bool parts3_rows(const Lin& W, int rows, const Launch& L);
 // A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L);
@@ -559,6 +563,8 @@ struct RowNeeds {
   // where GGML blocks take 16-row strips (settle_rows' wide=auto)
   bool once = false;
   bool dspark = false;
+  // the stack (an MTP layer's aside) has routed experts (parts2_model)
+  bool routed = false;
 };
 
 // option head_cert: head_certify's scratch (row norms, bound keys, surviving columns and their count), shared in shape
@@ -1281,6 +1287,17 @@ struct flyx_plan {
 };
 
 namespace flyx::cuda {
+
+// A model with hyper-connections (HC blocks: a Qwen4Exp file's of more than one stream) keeps every pass's bf16 GEMMs
+// of 1..16 rows, and a round's of more 16 rows at a time, on three bf16 parts (Launch::parts3, rows_of): on one bf16
+// part their next tokens moved visibly (docs/design/numerics.md, "Against llama.cpp").
+inline bool parts3_model(const flyx_bmodel* m) { return m->need.hc_streams > 0; }
+
+// A model with routed experts and no hyper-connections (MoE blocks: Inkling-2, a Qwen4Exp file of one stream with
+// experts) keeps every pass's bf16 GEMMs of 1..16 rows, and a round's of more rows 16 at a time, on two bf16 parts
+// (Launch::parts2, rows_of): on one bf16 part a near tie of a router's top k turned with the rounding before it
+// (docs/design/numerics.md, "Against llama.cpp").
+inline bool parts2_model(const flyx_bmodel* m) { return m->need.routed && !parts3_model(m); }
 
 // The first node a round runs after its drafting (its drafter's, or the drafts it is given).
 inline size_t target_start(const flyx_plan* p) {

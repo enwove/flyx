@@ -249,6 +249,11 @@ most = [3968, 4096]
 rows = 3968
 
 [rules]
+# bf16x2: the 1..16-row GEMMs on two bf16 parts (gemm_skinny2, a model's with routed experts), from `cuda_bench parts`
+# on Inkling-2-Mini BF16's attention GEMMs (6528x2304 1024x2304 2304x3072 32x2304 24x2304) and a one-stream Qwen4
+# MoE's of hidden size 2048 (9216x2048 2048x4096 1024x2048 2048x512), 2026-12-03, us a call summed over the nine:
+# 9 to 16 rows 12.2% less than on the bf16 rules' configuration (nt 2, unroll 4), 1 to 8 rows the same.
+bf16x2 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 16 }]
 # Prefill GEMMs with bf16 weights, from `cuda_bench tc` at 17..1024 rows (2026-11-29, TFLOPS) on Qwen3.8-27B's shapes
 # (34816x5120 5120x17408 16480x5120 14336x5120 5120x6144), its EAGLE-4 drafter's (15360x10240 5120x5120 32768x5120
 # 5120x16384 5120x15360), Qwen3-8B's (6144x4096 4096x4096 24576x4096 4096x12288) and Qwen3.5-4B's (10240x2560

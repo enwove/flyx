@@ -6,7 +6,9 @@
 // pick, the chain; the test's oracle tokens in its place).  Each GEMM, on bf16 inputs as every round's, is held to the
 // reference on the rows the kernel before it left, which the reference rounds as the GEMM does (ops::dspine_mv): a
 // value float32 and float64 round to neighbouring bf16 values would move a product by a bf16 step, not an order of
-// sums.
+// sums.  As a model with hyper-connections runs them (Launch::parts3: three bf16 parts), against the reference on
+// those rows exact (ops::DSpineBridge::exact); as a model with routed experts does (Launch::parts2: two bf16 parts),
+// against the reference on those rows as two bf16 parts (ops::DSpineBridge::two).
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
@@ -17,8 +19,9 @@ struct Bridge {
   Vec codebook, gate, pred, prev, bias, read, write;  // bf16 values (the backend's), bias float32
   bf16 *d_codebook, *d_packed, *d_read, *d_write, *d_write_t;
   float* d_bias;
-  ops::DSpineBridge ref() const {
-    return {H, C, R, 1e-6, codebook.data(), gate.data(), pred.data(), prev.data(), bias.data()};
+  // parts: the GEMMs' inputs, 1 bf16, 2 and 3 bf16 parts
+  ops::DSpineBridge ref(int parts) const {
+    return {H, C, R, 1e-6, codebook.data(), gate.data(), pred.data(), prev.data(), bias.data(), parts == 3, parts == 2};
   }
 };
 
@@ -58,13 +61,24 @@ DevParams* anchored(int anchor, int position = 5, int oracle_len = 0) {
   return d;
 }
 
-// The write over `rows` rows, as dspine_block runs it (a layer's GEMMs on 1..16 rows), a kernel at a time.
-void test_dspine_write(int H, int C, int R, int rows) {
-  std::printf("dspine write, hidden %d, code %d, rank %d, %d rows\n", H, C, R, rows);
+// The parts the GEMMs take their inputs as, for a test's label.
+std::string parts_label(int parts) {
+  return parts == 3 ? " (three bf16 parts)" : parts == 2 ? " (two bf16 parts)" : " (bf16 inputs)";
+}
+
+// The write over `rows` rows, as dspine_block runs it (a layer's GEMMs on 1..16 rows), a kernel at a time; parts 3:
+// as a model with hyper-connections runs it, its GEMMs on three bf16 parts; 2: as a model with routed experts, two.
+void test_dspine_write(int H, int C, int R, int rows, int parts = 1) {
+  std::printf("dspine write, hidden %d, code %d, rank %d, %d rows%s\n", H, C, R, rows,
+              parts == 1 ? "" : parts_label(parts).c_str());
   seed("dspine write", H, C, R, rows);
   const int V = 300, anchor = 17;
   const Bridge b = random_bridge(H, C, R, V);
-  const ops::DSpineBridge br = b.ref();
+  const ops::DSpineBridge br = b.ref(parts);
+  Launch L = TL;
+  L.parts3 = parts == 3;
+  L.parts2 = parts == 2;
+  const std::string inputs = parts_label(parts);
   Vec x = randv(size_t(rows) * H, 2.0);
   for (auto& v : x) v = double(float(v));  // the rows as the device holds them
   Vec packed(b.gate);  // gate | pred | prev [3 R, C], as the device holds them
@@ -83,21 +97,21 @@ void test_dspine_write(int H, int C, int R, int rows) {
   expect("their rms", down(drms, rms.size()), rms, 1e-6);
   expect("the normalized rows", down(dxn, xn.size()), xn, 1e-6);
   const Vec gxn = down(dxn, xn.size()), grms = down(drms, rms.size());
-  gemm(dxn, H, b.d_read, C, H, dcodes, C, rows, false, TL);
+  gemm(dxn, H, b.d_read, C, H, dcodes, C, rows, false, L);
   Vec u(size_t(rows) * C);
-  for (int r = 0; r < rows; ++r) ops::dspine_mv(b.read.data(), C, H, &gxn[size_t(r) * H], &u[size_t(r) * C]);
-  expect("read on the normalized rows (bf16 inputs)", down(dcodes, u.size()), u, 2e-5);
+  for (int r = 0; r < rows; ++r) ops::dspine_mv(br, b.read.data(), C, H, &gxn[size_t(r) * H], &u[size_t(r) * C]);
+  expect("read on the normalized rows" + inputs, down(dcodes, u.size()), u, 2e-5);
   Vec code = down(dcodes, u.size());
   dspine_codes(dcodes, C, b.d_codebook, P, 1e-6f, rows, 0);
   ops::dspine_token_code(br, anchor, code.data());
   for (int r = 1; r < rows; ++r) ops::dspine_code_of(br, &code[size_t(r) * C]);
   expect("the codes (the anchor's its token's)", down(dcodes, code.size()), code, 1e-6);
   const Vec gcode = down(dcodes, code.size());
-  gemm(dcodes, C, b.d_packed, 3 * R, C, dgates, 3 * R, rows, false, TL);
+  gemm(dcodes, C, b.d_packed, 3 * R, C, dgates, 3 * R, rows, false, L);
   Vec gates(size_t(rows) * 3 * R);
   for (int r = 0; r < rows; ++r)
-    ops::dspine_mv(packed.data(), 3 * R, C, &gcode[size_t(r) * C], &gates[size_t(r) * 3 * R]);
-  expect("gate | pred | prev on the codes (bf16 inputs)", down(dgates, gates.size()), gates, 2e-5);
+    ops::dspine_mv(br, packed.data(), 3 * R, C, &gcode[size_t(r) * C], &gates[size_t(r) * 3 * R]);
+  expect("gate | pred | prev on the codes" + inputs, down(dgates, gates.size()), gates, 2e-5);
   const Vec ggates = down(dgates, gates.size());
   dspine_message(dgates, R, b.d_bias, rows, dmsg, dg, 0);
   Vec g(size_t(rows) * R), m(size_t(rows) * R, 0.0);
@@ -109,10 +123,12 @@ void test_dspine_write(int H, int C, int R, int rows) {
   expect("their gate projections", down(dg, g.size()), g, 0);
   expect("the messages", down(dmsg, m.size()), m, 2e-6);
   const Vec gm = down(dmsg, m.size());
-  gemm(dmsg, R, b.d_write, H, R, dd, H, rows, false, TL);
+  gemm(dmsg, R, b.d_write, H, R, dd, H, rows, false, L);
   Vec d(x.size());
-  for (int r = 0; r < rows; ++r) ops::dspine_mv(b.write.data(), H, R, &gm[size_t(r) * R], &d[size_t(r) * H]);
-  expect("write on the messages (bf16 inputs where the rank is a multiple of 32)", down(dd, d.size()), d, 2e-5);
+  for (int r = 0; r < rows; ++r) ops::dspine_mv(br, b.write.data(), H, R, &gm[size_t(r) * R], &d[size_t(r) * H]);
+  expect(parts == 1 ? "write on the messages (bf16 inputs where the rank is a multiple of 32)"
+                    : "write on the messages" + parts_label(parts) + ", float32 where the rank is no multiple of 32",
+         down(dd, d.size()), d, 2e-5);
   const Vec gd = down(dd, d.size());
   dspine_apply(dx, dd, drms, H, rows, dbefore, 0);
   Vec want = x;
@@ -125,11 +141,13 @@ void test_dspine_write(int H, int C, int R, int rows) {
 
 // The walk over the n rows after the anchor (k candidates a row), as dspine_block runs it: the candidates' heads as the
 // norm scales them and their base scores, the senders' codes, the heads through the last write and the codes' pred |
-// prev on the round GEMMs (bf16 inputs), every sender's pick, the chain.  The picks are held to the float64 scores of
-// the same senders on the rows those GEMMs took: the best, or within float32's sums of it; the chain to the float64
-// walk's drafts (its scores from its own codes and heads) where every pick is that walk's best too.
-void test_dspine_walk(int H, int C, int R, int k, int n) {
-  std::printf("dspine walk, hidden %d, code %d, rank %d, %d candidates, %d rows\n", H, C, R, k, n);
+// prev on the round GEMMs (bf16 inputs; parts 3: three bf16 parts, 16 rows a launch, as a model with hyper-connections
+// runs them; 2: two, as a model with routed experts does), every sender's pick, the chain.  The picks are held to the
+// float64 scores of the same senders on the rows those GEMMs took: the best, or within float32's sums of it; the chain
+// to the float64 walk's drafts (its scores from its own codes and heads) where every pick is that walk's best too.
+void test_dspine_walk(int H, int C, int R, int k, int n, int parts = 1) {
+  std::printf("dspine walk, hidden %d, code %d, rank %d, %d candidates, %d rows%s\n", H, C, R, k, n,
+              parts == 1 ? "" : parts_label(parts).c_str());
   seed("dspine walk", H, C, R, k, n);
   const int V = 2000, anchor = 42;
   const Bridge b = random_bridge(H, C, R, V);
@@ -151,7 +169,7 @@ void test_dspine_walk(int H, int C, int R, int k, int n) {
              cand.begin() + size_t(t) * k + c);
       cand[size_t(t) * k + c] = v;
     }
-  const ops::DSpineBridge br = b.ref();
+  const ops::DSpineBridge br = b.ref(parts);
   auto head_row = [&](int32_t t) { return &W[size_t(t) * H]; };
   const int senders = 1 + (n - 1) * k;
   auto row_of = [k](int i) { return i == 0 ? 0 : 1 + (i - 1) / k; };  // the row after sender i, less one
@@ -181,8 +199,10 @@ void test_dspine_walk(int H, int C, int R, int k, int n) {
   float *dcodes = dev<float>(size_t(senders) * C), *dsv = dev<float>(size_t(senders) * 2 * R);
   int *dpick = dev<int>(size_t(senders)), *ddrafts = dev<int>(size_t(n));
   DevParams* P = anchored(anchor);
-  Launch walk = TL;  // as dspine_block: a round's kernel, every row in one launch
+  Launch walk = TL;  // as dspine_block: a round's kernel, every row in one launch (on parts: 16 rows a launch)
   walk.round_rows = true;
+  walk.parts3 = parts == 3;
+  walk.parts2 = parts == 2;
   dspine_heads(dcand, dW, dnw, dbefore, H, k, n * k, dheads, dbase, 0);
   {  // a packed head (W null): the rows given as float32 (embed_blocks') in heads, the same bits
     std::vector<float> rows(size_t(n) * k * H);
@@ -223,11 +243,12 @@ void test_dspine_walk(int H, int C, int R, int k, int n) {
   for (int i = 0; i < n * k; ++i)
     ops::dspine_through_write(br, b.write.data(), &gheads[size_t(i) * H], &tg[size_t(i) * R]);
   for (int i = 0; i < senders; ++i) {
-    ops::dspine_mv(b.pred.data(), R, C, &gcodes[size_t(i) * C], &sv[size_t(i) * 2 * R]);
-    ops::dspine_mv(b.prev.data(), R, C, &gcodes[size_t(i) * C], &sv[size_t(i) * 2 * R + R]);
+    ops::dspine_mv(br, b.pred.data(), R, C, &gcodes[size_t(i) * C], &sv[size_t(i) * 2 * R]);
+    ops::dspine_mv(br, b.prev.data(), R, C, &gcodes[size_t(i) * C], &sv[size_t(i) * 2 * R + R]);
   }
-  expect("the heads through write^T (bf16 inputs)", down(dtg, tg.size()), tg, 2e-5);
-  expect("the codes' pred | prev (bf16 inputs)", down(dsv, sv.size()), sv, 2e-5);
+  const std::string inputs = parts_label(parts);
+  expect("the heads through write^T" + inputs, down(dtg, tg.size()), tg, 2e-5);
+  expect("the codes' pred | prev" + inputs, down(dsv, sv.size()), sv, 2e-5);
   // the picks: each the best of the float64 scores on those rows, or within float32's sums of it
   std::vector<double> ref_scores(size_t(senders) * k);
   Vec m(static_cast<size_t>(R));
@@ -293,6 +314,14 @@ void test_dspine() {
   test_dspine_walk(5120, 1024, 512, 16, 15);
   test_dspine_walk(4096, 1024, 512, 8, 6);
   test_dspine_walk(64, 32, kDSpineMaxRank, FLYX_DSPINE_MAX_TOPK, 2);  // the widest rank open takes: shared memory full
+  // as a model with hyper-connections runs them (Qwen4Exp's: Launch::parts3), the reference's inputs exact; as a
+  // model with routed experts does (Launch::parts2), the reference's inputs two bf16 parts
+  for (int parts : {3, 2}) {
+    test_dspine_write(64, 32, 16, 8, parts);  // the tiny Qwen4Exp's drafter: a block of 8
+    test_dspine_write(4096, 1024, 512, 16, parts);
+    test_dspine_walk(64, 32, 16, 16, 7, parts);
+    test_dspine_walk(4096, 1024, 512, 16, 15, parts);
+  }
 }
 
 }  // namespace flyx::optest

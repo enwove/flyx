@@ -1,9 +1,11 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""Teacher-forced Qwen4Exp text equations on CPU doubles and original checkpoint weights.  bf16_inputs: the inputs of
-the linears the engine runs on its bf16 GEMMs rounded once to bf16 as it rounds them (flyx_ref.load.a16_of's rule:
-K % 32 == 0), as cpu_ref and the CUDA backend compute; not the router's (a float32 file's, as make_qwen4exp.py
-writes it: lin_f32), the shared expert's gate's (a vector), the head's (three bf16 parts) or the experts'.  Without
-it, the model's own arithmetic (transformers')."""
+"""Teacher-forced Qwen4Exp text equations on CPU doubles and original checkpoint weights.  A model with
+hyper-connections (logits) runs its linears on the inputs as they are, as the engine's three bf16 parts take them.
+One of a single residual stream (plain_logits) runs them as the engine's bf16 GEMMs do, with bf16_inputs: the inputs
+of the linears the engine runs on its bf16 GEMMs rounded once to bf16 (flyx_ref.load.a16_of's rule: K % 32 == 0), or
+taken as two bf16 parts where the model has routed experts (round_bf16x2), as cpu_ref and the CUDA backend compute;
+not the router's (a float32 file's, as make_qwen4exp.py writes it: lin_f32), the shared expert's gate's (a vector),
+the head's (three bf16 parts) or the experts'."""
 import math
 
 import torch
@@ -17,20 +19,29 @@ def _norm(x, module):
     return rms_norm(x, module.weight.double().reshape(shape), module.eps, 1.0)
 
 
-def _linear(x, module, a16):
+def round_bf16x2(x):
+    """Two bf16 parts of each value, as a model with routed experts' bf16 GEMMs take their inputs (ops/linear/ref.h
+    round_bf16x2): the float32 value's bf16 and the bf16 of what that leaves."""
+    f = x.to(torch.float32)
+    hi = f.to(torch.bfloat16).to(torch.float32)
+    return hi.to(x.dtype) + (f - hi).to(torch.bfloat16).to(x.dtype)
+
+
+def _linear(x, module, a16=None):
+    """a16: how the engine's bf16 GEMM takes the input where K % 32 == 0 (round_bf16, round_bf16x2); none: as it is."""
     w = module.weight.double()
-    return F.linear(round_bf16(x) if a16 and w.shape[-1] % 32 == 0 else x, w)
+    return F.linear(a16(x) if a16 and w.shape[-1] % 32 == 0 else x, w)
 
 
-def _mix(wide, hc, a16):
+def _mix(wide, hc):
     normalized = _norm(wide, hc.hc_norm)
     flat = normalized.flatten(1)
     streams = wide.shape[1]
-    low = F.silu(_linear(flat, hc.input_mix_weight_down, a16) / streams)
-    selector = _linear(low, hc.input_mix_weight_up, a16).sigmoid().reshape_as(wide)
+    low = F.silu(_linear(flat, hc.input_mix_weight_down) / streams)
+    selector = _linear(low, hc.input_mix_weight_up).sigmoid().reshape_as(wide)
     body = (selector * normalized).mean(1)
     inject = hc.block_inject_weight
-    return body, None if inject is None else 2 * (_linear(flat, inject, a16) / streams).sigmoid().unsqueeze(-1)
+    return body, None if inject is None else 2 * (_linear(flat, inject) / streams).sigmoid().unsqueeze(-1)
 
 
 def _causal(x, module, dilation=1):
@@ -40,7 +51,7 @@ def _causal(x, module, dilation=1):
     return F.conv1d(padded, weight, groups=channels, dilation=dilation)[0].T
 
 
-def _gdn(x, g, a16):
+def _gdn(x, g, a16=False):
     qkv = F.silu(_causal(_linear(x, g.in_proj_qkv, a16), g.conv1d))
     q, k, v = qkv.split([g.key_dim, g.key_dim, g.value_dim], -1)
     dim, vdim = g.head_k_dim, g.head_v_dim
@@ -102,7 +113,7 @@ def _rope_yarn(x, pos, rp, rot_dim):
     return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s, x[..., rot_dim:]], dim=-1)
 
 
-def _attention(x, a, cfg, a16):
+def _attention(x, a, cfg, a16=False):
     t, dim = len(x), a.head_dim
     pos = torch.arange(t)
     rp = cfg.rope_parameters
@@ -143,8 +154,8 @@ def q8_inputs(x):
     return (codes.to(x.dtype) * scale.to(x.dtype)).reshape_as(x)
 
 
-def _experts(x, m, q8, a16):
-    scores = _linear(x, m.gate, False)
+def _experts(x, m, q8, a16=False):
+    scores = _linear(x, m.gate)
     vals, ids = scores.topk(m.gate.top_k)
     # The kept experts' share of the softmax over all of them, renormalized among them unless norm_topk_prob is false
     weights = vals.softmax(-1) if m.gate.norm_topk_prob else scores.softmax(-1).gather(-1, ids)
@@ -154,19 +165,19 @@ def _experts(x, m, q8, a16):
         for expert, weight in zip(ids[r], weights[r]):
             g, u = (m.experts.gate_up_proj[expert].double() @ routed[r]).chunk(2)
             out[r] += weight * (m.experts.down_proj[expert].double() @ (F.silu(g) * u))
-    return out + _linear(x, m.shared_expert_gate, False).sigmoid() * _dense(x, m.shared_expert, a16)
+    return out + _linear(x, m.shared_expert_gate).sigmoid() * _dense(x, m.shared_expert, a16)
 
 
-def _dense(x, mlp, a16):
+def _dense(x, mlp, a16=False):
     """A SwiGLU MLP: the shared expert, and the dense Qwen4 sizes' (4B, 27B) FFN in place of the routed experts."""
     return _linear(F.silu(_linear(x, mlp.gate_proj, a16)) * _linear(x, mlp.up_proj, a16), mlp.down_proj, a16)
 
 
-def _ffn(x, mlp, q8, a16):
+def _ffn(x, mlp, q8, a16=False):
     return _experts(x, mlp, q8, a16) if hasattr(mlp, "experts") else _dense(x, mlp, a16)
 
 
-def _ple(wide, tokens, b, a16):
+def _ple(wide, tokens, b):
     e = b.ple_embedding
     mul = e.layer_multipliers.tolist()
     offsets, sizes = e.ngram_heads_offsets.tolist(), e.ngram_heads_vocab_sizes.tolist()
@@ -182,41 +193,44 @@ def _ple(wide, tokens, b, a16):
         ids.append(row)
         history = [] if token == e.eos_token_id else (history + [token])[-len(mul):]
     embed = e.ngram_embedding.weight[torch.tensor(ids)].double().flatten(1)
-    k = _norm(_linear(embed, b.key_proj, a16).reshape_as(wide), b.norm_key)
+    k = _norm(_linear(embed, b.key_proj).reshape_as(wide), b.norm_key)
     alignment = (_norm(wide, b.norm_query) * k).sum(-1, keepdim=True) / math.sqrt(wide.shape[-1])
     gate = (alignment.sign() * alignment.abs().clamp_min(1e-6).sqrt()).sigmoid()
-    y = gate * _linear(embed, b.value_proj, a16)[:, None, :]
+    y = gate * _linear(embed, b.value_proj)[:, None, :]
     conv = _causal(_norm(y, b.norm_conv).flatten(1), b.conv1d, b.conv1d.dilation[0])
     return wide + (y + F.silu(conv).reshape_as(wide))
 
 
 @torch.inference_mode()
-def logits(model, tokens, q8_expert_layers=(), bf16_inputs=True):
+def logits(model, tokens, q8_expert_layers=()):
     cfg, trunk = model.config, model.model
     x = trunk.embed_tokens.weight[tokens].double()[:, None, :].expand(-1, cfg.hc_count, -1)
     for index, layer in enumerate(trunk.layers):
         if layer.ple is not None:
-            x = _ple(x, tokens, layer.ple, bf16_inputs)
-        body, inject = _mix(x, layer.attn_hyper_connection, bf16_inputs)
-        y = (_gdn(body, layer.linear_attn, bf16_inputs) if layer.layer_type == "linear_attention"
-             else _attention(body, layer.self_attn, cfg, bf16_inputs))
+            x = _ple(x, tokens, layer.ple)
+        body, inject = _mix(x, layer.attn_hyper_connection)
+        y = (_gdn(body, layer.linear_attn) if layer.layer_type == "linear_attention"
+             else _attention(body, layer.self_attn, cfg))
         x = x + inject * y[:, None, :]
-        body, inject = _mix(x, layer.mlp_hyper_connection, bf16_inputs)
-        x = x + inject * _ffn(body, layer.mlp, index in q8_expert_layers, bf16_inputs)[:, None, :]
-    out, _ = _mix(x, trunk.hyper_connection_mixer, bf16_inputs)
-    return _linear(out, model.lm_head, False)
+        body, inject = _mix(x, layer.mlp_hyper_connection)
+        x = x + inject * _ffn(body, layer.mlp, index in q8_expert_layers)[:, None, :]
+    out, _ = _mix(x, trunk.hyper_connection_mixer)
+    return _linear(out, model.lm_head)
 
 
 @torch.inference_mode()
 def plain_logits(model, tokens, layer_norms, final_norm, bf16_inputs=True):
     """The same layers on one residual stream, without hyper-connections: x += mixer(norm(x)), x += ffn(norm(x)), the
     logits of norm(x).  layer_norms: each layer's (mixer's, FFN's) norm; norms are modules with a zero-centered weight
-    (Qwen's) and eps, as Qwen4ExpTextRMSNorm.  bf16_inputs as logits'."""
+    (Qwen's) and eps, as Qwen4ExpTextRMSNorm.  bf16_inputs: the engine's rounding (the module's docstring: two bf16
+    parts where the layers have routed experts, else one); without it the model's own arithmetic."""
     cfg, trunk = model.config, model.model
+    routed = any(hasattr(layer.mlp, "experts") for layer in trunk.layers)
+    a16 = (round_bf16x2 if routed else round_bf16) if bf16_inputs else None
     x = trunk.embed_tokens.weight[tokens].double()
     for layer, (mixer_norm, ffn_norm) in zip(trunk.layers, layer_norms):
         h = _norm(x, mixer_norm)
-        x = x + (_gdn(h, layer.linear_attn, bf16_inputs) if layer.layer_type == "linear_attention"
-                 else _attention(h, layer.self_attn, cfg, bf16_inputs))
-        x = x + _ffn(_norm(x, ffn_norm), layer.mlp, False, bf16_inputs)
-    return _linear(_norm(x, final_norm), model.lm_head, False)
+        x = x + (_gdn(h, layer.linear_attn, a16) if layer.layer_type == "linear_attention"
+                 else _attention(h, layer.self_attn, cfg, a16))
+        x = x + _ffn(_norm(x, ffn_norm), layer.mlp, False, a16)
+    return _linear(_norm(x, final_norm), model.lm_head)

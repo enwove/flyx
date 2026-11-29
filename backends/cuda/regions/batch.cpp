@@ -76,7 +76,9 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
   } else {
     norm_and_project(v, R, g.norm, g.w_in, g.n_in(), H, fused);
   }
-  if (fused_mixer) {
+  // gdn_round's gated norm writes the out GEMM's bf16 rows: not under Launch::parts3 or parts2 (parts3_rows), whose
+  // GEMM takes the generic producers' float32 rows.
+  if (fused_mixer && !parts3_rows(g.w_out, R, v.L)) {
     const bool q8 = g.w_out.q8_inputs();
     bool all_fit = true, one = batch;
     std::vector<GdnSeq> seqs(bp.seq.size());
@@ -545,7 +547,7 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
         grouped_conv(df.dh + g * B * H, H, df.ddelta + g * B * 2 * TG, 2 * TG, l.mlp_base, H, Tp, b.conv_group,
                      df.dhc + g * B * H, H, B, false, st);
       gemm(df.dhc, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, R, false, L);
-      if (fused) {
+      if (fused && !parts3_rows(l.w_down, R, L)) {  // under Launch::parts3 or parts2 bf16 weights take float32 rows
         swiglu_split(df.dproj, df.ld_dproj, I, R, L, l.w_down.q8_inputs());
         gemm_presplit(l.w_down, H, I, df.dtmp, H, R, false, L);
       } else {

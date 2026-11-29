@@ -18,11 +18,12 @@ void test_gemm() {
     Vec x = randv(size_t(s.rows) * s.K), w = randv(size_t(s.N) * s.K, 1.0 / std::sqrt(s.K)), y0 = randv(size_t(s.rows) * s.N);
     std::vector<uint16_t> store;
     auto t = view_of(w, &store, s.N, s.K);
-    Vec want(size_t(s.rows) * s.N), want16(want.size());
+    Vec want(size_t(s.rows) * s.N), want16(want.size()), want2(want.size());
     ops::linear(x.data(), s.rows, s.K, &t, s.N, want.data());
     ops::linear_a16(x.data(), s.rows, s.K, &t, s.N, want16.data());  // the tensor-core paths take bf16 inputs
-    Vec want_acc = want, want16_acc = want16;
-    for (size_t i = 0; i < want.size(); ++i) want_acc[i] += y0[i], want16_acc[i] += y0[i];
+    ops::linear_a16x2(x.data(), s.rows, s.K, &t, s.N, want2.data());  // gemm_skinny2: two bf16 parts
+    Vec want_acc = want, want16_acc = want16, want2_acc = want2;
+    for (size_t i = 0; i < want.size(); ++i) want_acc[i] += y0[i], want16_acc[i] += y0[i], want2_acc[i] += y0[i];
     float* dx = up(x);
     bf16* dw = up_bf16(w);
     float* dy = up(y0);
@@ -56,6 +57,19 @@ void test_gemm() {
       expect("skinny accumulate " + tag, down(dy, want.size()), want16_acc, 2e-5);
       gemm_skinny3(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, false, TL);
       expect("the head's skinny path (three bf16 parts) " + tag, down(dy, want.size()), want, 2e-5);
+      gemm_skinny2(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, false, TL);
+      expect("the skinny path on two bf16 parts " + tag, down(dy, want.size()), want2, 2e-5);
+      CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), y0.size() * 4, cudaMemcpyHostToDevice));
+      gemm_skinny2(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, true, TL);
+      expect("two bf16 parts, accumulate " + tag, down(dy, want.size()), want2_acc, 2e-5);
+      // The float32 rows as gemm_skinny2 reads them: in place, a row stride of their own (a producer's buffer).
+      const int ld = s.K + 8;
+      Vec xs(size_t(s.rows) * ld, 1e30);
+      for (int r = 0; r < s.rows; ++r) std::copy_n(x.begin() + size_t(r) * s.K, s.K, xs.begin() + size_t(r) * ld);
+      float* dxs = up(xs);
+      gemm_skinny2(dxs, ld, dw, s.N, s.K, dy, s.N, s.rows, false, TL);
+      expect("two bf16 parts, rows " + std::to_string(ld) + " apart " + tag, down(dy, want.size()), want2, 2e-5);
+      CK(cudaFree(dxs));
     }
   }
   // K not a multiple of 8 must be rejected cleanly before launching any vectorized 16-byte load kernel.
@@ -127,6 +141,28 @@ void test_gemm() {
     std::printf("  %-4s the head's skinny path: a row's result does not depend on the row count or the configuration\n",
                 head ? "ok" : "FAIL");
     g_fail += !head;
+    // Two parts (gemm_skinny2): the same, in every compiled configuration of split 1 (the bf16x2 rules' among them).
+    bool two = true;
+    float* d2 = dev<float>(size_t(16) * N);
+    gemm_skinny2(dx, K, dw, N, K, d2, N, 16, false, TL);
+    for (int r : {0, 5, 9, 15}) {
+      gemm_skinny2(dx + size_t(r) * K, K, dw, N, K, d1, N, 1, false, TL);
+      two &= down(d2 + size_t(r) * N, N) == down(d1, N);
+    }
+    for (int cfg = 0; cfg < kSkinnyConfigs; ++cfg) {
+      if (kBf16Configs[cfg].split > 1) continue;
+      for (int rows : {1, 16}) {
+        if (!gemm_skinny_cfg_compiled(cfg, rows, true)) continue;
+        float* dc = dev<float>(size_t(rows) * N);
+        gemm_skinny2_cfg(cfg, dx, K, dw, N, K, dc, N, rows, false, TL);
+        two &= down(dc, size_t(rows) * N) == down(d2, size_t(rows) * N);
+        CK(cudaFree(dc));
+      }
+    }
+    std::printf("  %-4s two bf16 parts: a row's result does not depend on the row count or the configuration\n",
+                two ? "ok" : "FAIL");
+    g_fail += !two;
+    CK(cudaFree(d2));
   }
 }
 
@@ -160,10 +196,11 @@ void test_gemm_round() {
     float* drs = up(rsv);
     static KernelOptions row_opts;
     row_opts.row_gemms = true;
-    Launch LR = TL, LRR = TL, LF = TL;
+    Launch LR = TL, LRR = TL, LF = TL, L2 = TL, LR2 = TL;
     LR.round_rows = true;
     LRR.round_rows = true;
     LRR.opt = &row_opts;
+    L2.parts2 = LR2.parts2 = LR2.round_rows = true;  // a model with routed experts: two bf16 parts
     // A scratch of 16 rows stages none past them: k_gemm_skinny_mt on the float32 rows, rounded as it loads them.
     const size_t fbytes = scratch_bytes(16, s.K);
     unsigned char* fmem = dev<unsigned char>(fbytes);
@@ -216,6 +253,17 @@ void test_gemm_round() {
                       [&](int n, bool acc) { gemm_skinny_mt_cfg(c, dx, s.K, dw, s.N, s.K, dy, s.N, n, acc, *l); },
                       [&](int r, bool acc) { gemm(dx + size_t(r) * s.K, s.K, dw, s.N, s.K, d1, s.N, 1, acc, TL); });
         }
+      }
+      if (s.K % 32 == 0) {  // two parts (Launch::parts2), a round's rows 16 at a time
+        same_as_one("bf16 on two parts (the round's dispatch)", rows,
+                    [&](int n, bool acc) { gemm(dx, s.K, dw, s.N, s.K, dy, s.N, n, acc, LR2); },
+                    [&](int r, bool acc) { gemm(dx + size_t(r) * s.K, s.K, dw, s.N, s.K, d1, s.N, 1, acc, L2); });
+        Vec want(size_t(rows) * s.N);
+        ops::linear_a16x2(x.data(), rows, s.K, &wt, s.N, want.data());
+        gemm(dx, s.K, dw, s.N, s.K, dy, s.N, rows, false, LR2);
+        expect("  the round's rows (two bf16 parts) " + std::to_string(rows) + " rows " + std::to_string(s.N) + "x" +
+                   std::to_string(s.K),
+               down(dy, want.size()), want, 2e-5);
       }
       same_as_one("bf16, option row_gemms", rows,
                   [&](int n, bool acc) { gemm(dx, s.K, dw, s.N, s.K, dy, s.N, n, acc, LRR); },
@@ -773,6 +821,7 @@ void test_gemm_tables_compiled() {
           const int hi = rows > 8;
           has(t::kReachBf16Skinny[b][hi], gemm_config(tuning, 0, N, K, rows), "bf16", tuning, b, s, rows);
           has(t::kReachW12Skinny[b][hi], gemm_config(tuning, 2, N, K, rows), "w12", tuning, b, s, rows);
+          has(t::kReachW12Skinny[b][hi], gemm_config(tuning, 6, N, K, rows), "bf16x2", tuning, b, s, rows);
           has(t::kReachFp4Skinny[b][hi], gemm_config(tuning, 1, N, K, rows), "nvfp4", tuning, b, s, rows);
         }
         // gemm_fp4_rows: a round's rows past 16 on the 16-row configuration, its last slice of 1..8 rows too

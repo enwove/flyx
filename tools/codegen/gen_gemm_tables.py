@@ -51,6 +51,12 @@ every projection is NVFP4 (those GEMMs read the high plane alone):
 ``nvfp4_planes_kib = 16``, KiB into the round set's scratch, inherited the same
 way, else 0 (lay_out in kernels/common/launch.cu).  Neither changes a bit.
 
+The 1..16-row kernel on two bf16 parts of float32 rows (gemm_skinny2, a routed
+model's GEMMs) takes rules by the rows alone, for every shape (``bf16x2``, a
+family; no shape rules): the nearest table's that has either, its bf16x2 rules
+or, where it has none, its bf16 ones; else the defaults' bf16x2 rules.  Every
+configuration gives the same bits.
+
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
 all its rules, because the partition decides the bits and plain decoding must
@@ -157,7 +163,7 @@ GGML_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q
 FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": ("blocks",),
             "blocks_q8": ("blocks_q8",), "blocks_q8_runs": ("blocks_q8_runs",), "blocks_round": ("blocks_round",),
             "bf16_rows": ("bf16_rows",), "bf16_draft": ("bf16_draft",), "moe_gate_up": ("moe_gate_up",),
-            "prefill_tc": ("prefill_tc",)}
+            "prefill_tc": ("prefill_tc",), "bf16x2": ("bf16x2",)}
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
 MOE_KEYS = ("columns", "units")
 MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
@@ -261,7 +267,8 @@ class Compiled:
 
 
 def bf16_rules(rules, where, c: Compiled):
-    """Rules by the rows alone, for bf16 (and W12) shapes no table lists: (lo, hi, cfg), rows 1..16 once."""
+    """Rules by the rows alone, for bf16 (and W12) shapes no table lists, and for every shape on two bf16 parts
+    (bf16x2): (lo, hi, cfg), rows 1..16 once."""
     out, covered = [], [0] * 17
     for r in rules:
         lo, hi = r["rows"]
@@ -530,8 +537,8 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=N
             continue
         if not all(present):
             raise SystemExit(f"{where}: the {family} rules take {', '.join(keys)}")
-        if family == "bf16":
-            out[family] = bf16_rules(d["bf16"], where, c)
+        if family in ("bf16", "bf16x2"):
+            out[family] = bf16_rules(d[family], where, c)
         elif family == "nvfp4":
             out[family] = nvfp4_rules(d, where, c)
         elif family == "blocks":
@@ -710,6 +717,15 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
             s = skus[s][2]
         return defaults[family]
 
+    def resolve_bf16x2(sid):  # pick_config's kFmtBf16x2: the nearest table's bf16x2 rules, or its bf16 ones alone
+        s = sid
+        while s >= 0:
+            fam = fam_by_sku.get(s, {})
+            if "bf16x2" in fam or "bf16" in fam:
+                return fam.get("bf16x2", fam.get("bf16"))
+            s = skus[s][2]
+        return defaults["bf16x2"]
+
     def skus_for_bucket(bucket):
         if bucket == 0:
             return list(range(len(skus))) + [-1]
@@ -748,6 +764,11 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
                     w12_mask[bi][0] |= 1 << cfg
                 if hi > 8:
                     bf16_mask[bi][1] |= 1 << cfg
+                    w12_mask[bi][1] |= 1 << cfg
+            for lo, hi, cfg in resolve_bf16x2(sid):  # the two-part kernel takes the three-part ones' mask
+                if lo <= 8:
+                    w12_mask[bi][0] |= 1 << cfg
+                if hi > 8:
                     w12_mask[bi][1] |= 1 << cfg
             for cfg in resolve(sid, "nvfp4"):
                 fp4_mask[bi][0] |= 1 << cfg
@@ -950,6 +971,10 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("struct RowsRule { int sku, lo, hi, cfg; };")
     out.append("inline const RowsRule kBf16Rows[] = {")
     out += [f"    {{{sku}, {lo}, {hi}, {cfg}}}," for sku, (lo, hi, cfg) in rows_of("bf16")]
+    out.append("};")
+    out.append("// every shape on two bf16 parts (gemm_skinny2): by the rows")
+    out.append("inline const RowsRule kBf16x2Rows[] = {")
+    out += [f"    {{{sku}, {lo}, {hi}, {cfg}}}," for sku, (lo, hi, cfg) in rows_of("bf16x2")]
     out.append("};")
     out.append("// bf16 shapes no table lists, 17..64 rows (bf16_mt configurations): a round's")
     out.append("inline const RowsRule kBf16RowsRules[] = {")

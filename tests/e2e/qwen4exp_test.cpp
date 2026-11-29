@@ -36,6 +36,15 @@ namespace {
 void require(bool ok, const std::string& message) {
   if (!ok) throw std::runtime_error(message);
 }
+// A model of one residual stream, its bf16 GEMMs on bf16 inputs (two bf16 parts where it has routed experts): the KL
+// divergence its logits may have at any position from those of the exact inputs (and CUDA's from cpu_ref's), 0.001,
+// about what FP8 K/V makes on Qwen3.8-27B (0.0009 to 0.0016, numerics.md), a default there.  Measured (RTX PRO 6000
+// Server Edition): qwen4_plain at most 2.7e-4 on both backends (its largest logit error 0.060 of a spread of 1 a
+// position), qwen4_attn 9.0e-5 (0.037 on cpu_ref, 0.043 on CUDA), qwen4_plain_moe 1.7e-10 on cpu_ref and 3.7e-5 on
+// CUDA (3.5e-5 on an A100 and an L4; on one bf16 part a near tie of its last layer's top 8 at position 23 turned there,
+// 0.0023), every position's top token the exact inputs'; CUDA from cpu_ref at most 1.0e-6, 7.7e-5 and 3.7e-5.
+constexpr double kOneStreamKl = 1e-3;
+
 bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
   return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
 }
@@ -202,8 +211,30 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     if (decode_baseline.empty()) decode_baseline = decoded;
     else check(same_bits(decoded, decode_baseline), "graph-replayed logits match across every placement");
     const auto* api = engine.api();
+    // A model with hyper-connections keeps its bf16 GEMMs' inputs exact in rounds (three bf16 parts) and cpu_ref in
+    // every pass: cpu_ref within 2e-4 of Transformers' eager logits (wanted), CUDA within 0.04 of both (attention K/V
+    // in binary16, prefill passes of more than 16 rows on bf16 inputs).  A model of one residual stream takes them
+    // rounded once to bf16 on both backends (as two bf16 parts where it has routed experts, CUDA's prefill passes of
+    // more than 16 rows on one), as reference64 (make_qwen4exp.py's plain_logits) does: cpu_ref within 5e-6 of it.
+    // Under that rounding a difference before one rounding (binary16 K/V, float32 sums) moves every rounding after it,
+    // so CUDA's logits are as far from any float64 oracle as the rounding moves them (numerics.md); both backends are
+    // held to the exact inputs' distributions, and CUDA to cpu_ref's, by kOneStreamKl.
+    const bool hc = std::any_of(desc.blocks, desc.blocks + desc.n_blocks,
+                                [](const flyx_block& b) { return b.kind == FLYX_BLOCK_HC; });
+    const auto kl_of = [](auto&& p, auto&& q, size_t V) {  // KL(softmax p || softmax q)
+      auto lse = [V](auto&& x) {
+        double mx = -INFINITY, sum = 0;
+        for (size_t j = 0; j < V; ++j) mx = std::max(mx, double(x(j)));
+        for (size_t j = 0; j < V; ++j) sum += std::exp(double(x(j)) - mx);
+        return mx + std::log(sum);
+      };
+      const double lp = lse(p), lq = lse(q);
+      double kl = 0;
+      for (size_t j = 0; j < V; ++j) kl += std::exp(double(p(j)) - lp) * ((double(p(j)) - lp) - (double(q(j)) - lq));
+      return kl;
+    };
     std::vector<float> trace;
-    double maximum = 0, max_double_error = 0, max_cpu_error = 0;
+    double maximum = 0, max_double_error = 0, max_cpu_error = 0, max_kl = 0, max_cpu_kl = 0;
     for (int chunk : {1, 5, 32}) {
       Session s(&engine);
       require(s.init(&err), err);
@@ -219,16 +250,18 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
         require(api->logits(s.seq(), backend == "cuda" ? 0 : n - 1,
                             logits.data()) == 0,
                 api->last_error());
-        const auto& ref = wanted[i + n - 1];
-        for (size_t j = 0; j < logits.size(); ++j) {
+        const size_t V = logits.size(), row = size_t(i + n - 1);
+        const auto& ref = wanted[row];
+        const float* cpu_row = cpu_logits.empty() ? nullptr : cpu_logits.data() + row * V;
+        for (size_t j = 0; j < V; ++j) {
           require(std::isfinite(logits[j]), "finite output logits");
-          if (!cpu_logits.empty())
-            max_cpu_error = std::max(max_cpu_error, std::abs(double(logits[j]) - cpu_logits[(i + n - 1) * logits.size() + j]));
+          if (cpu_row) max_cpu_error = std::max(max_cpu_error, std::abs(double(logits[j]) - cpu_row[j]));
           maximum = std::max(maximum, std::abs(double(logits[j]) - ref[j]));
-          max_double_error =
-              std::max(max_double_error,
-                       std::abs(double(logits[j]) - precise[i + n - 1][j]));
+          max_double_error = std::max(max_double_error, std::abs(double(logits[j]) - precise[row][j]));
         }
+        const auto engine_at = [&](size_t j) { return logits[j]; };
+        max_kl = std::max(max_kl, kl_of([&](size_t j) { return ref[j]; }, engine_at, V));
+        if (cpu_row) max_cpu_kl = std::max(max_cpu_kl, kl_of([&](size_t j) { return cpu_row[j]; }, engine_at, V));
         if (chunk == 1)
           trace.insert(trace.end(), logits.begin(), logits.end());
         else if (backend == "cpu_ref")
@@ -236,19 +269,15 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
                 "chunk and step logits match exactly");
       }
     }
-    std::printf("%s tier %d max absolute logits error %.8g\n", stem.c_str(), tier, maximum);
+    std::printf("%s tier %d max absolute logits error %.8g (KL at most %.3g)\n", stem.c_str(), tier, maximum, max_kl);
     std::printf("  float64 reference logits max absolute error %.8g\n", max_double_error);
     if (!cpu_logits.empty()) {
-      std::printf("  cpu_ref logits max absolute error %.8g\n", max_cpu_error);
-      check(max_cpu_error < 0.04, "CUDA logits versus cpu_ref");
+      std::printf("  cpu_ref logits max absolute error %.8g (KL at most %.3g)\n", max_cpu_error, max_cpu_kl);
+      check(hc ? max_cpu_error < 0.04 : max_cpu_kl < kOneStreamKl, "CUDA logits versus cpu_ref");
     }
-    if (backend == "cpu_ref") {
-      check(max_double_error < 5e-6, "float64 reference logits");
-    }
-    // transformers' logits are those of exact inputs: both backends round their bf16 GEMMs' inputs (cpu_ref as the
-    // float64 reference above does, which make_qwen4exp.py holds to transformers on exact inputs), and CUDA stores
-    // attention K/V in binary16.
-    check(maximum < 0.04, "eager Transformers logits");
+    if (backend == "cpu_ref") check(max_double_error < 5e-6, "float64 reference logits");
+    if (hc) check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "eager Transformers logits");
+    else check(max_kl < kOneStreamKl, "the exact inputs' distributions");
     if (baseline.empty())
       baseline = trace;
     else
@@ -739,6 +768,70 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
                 mname + " CUDA vs cpu_ref HC-MTP draft parity (" + std::to_string(same) + "/" + std::to_string(total) +
                     ")");
         }
+      }
+
+      // DSpine on a model with hyper-connections: CUDA's bridge and walk on three bf16 parts (Launch::parts3),
+      // cpu_ref's on exact inputs (ops/dspine/ref.h DSpineBridge::exact).  Each prefix of the prompt of 2 to 16 tokens
+      // (its prefill a round's kernels, on three bf16 parts too) drafts a round from the same state on both: CUDA's
+      // anchors and drafts from exact weights the reference's.
+      if (backend == "cuda") {
+        require(prompt.size() >= 16, "dspine: a prompt of 16 tokens or more");
+        auto dopt = base_opts(backend, fused);
+        dopt.drafter = "dspine";
+        dopt.drafter_files = {dir + "/qwen4exp_dspine_hf"};
+        dopt.backend_options += ",draft_weights=exact";
+        dopt.lookup = false;
+        dopt.lookup_given = true;
+        dopt.adaptive = false;
+        dopt.adaptive_given = true;
+        dopt.width = 7;  // its block of 8
+        auto ropt = dopt;
+        ropt.backend = "cpu_ref";
+        ropt.backend_options.clear();
+        Engine dcuda, dref;
+        load_or_throw(dcuda, model_path, dopt, "dspine cuda w=7");
+        load_or_throw(dref, model_path, ropt, "dspine cpu_ref w=7");
+        auto round_drafts = [](Engine& eng, const std::vector<int32_t>& p) {  // the anchor, then the round's drafts
+          const auto* api = eng.api();
+          Session s(&eng);
+          std::string serr;
+          require(s.init(&serr), serr);
+          flyx_gen_params g{};
+          g.temperature = 0.f;
+          g.top_p = 1.f;
+          require(api->prefill(eng.prefill_plan(), s.seq(), p.data(), int32_t(p.size()), &g) == 0, api->last_error());
+          flyx_round_result r{};
+          require(api->read(s.seq(), &r) == 0, api->last_error());
+          require(r.n_tokens == 1, "dspine: the prefill's token");
+          std::vector<int32_t> out{r.tokens[0]};
+          require(api->launch(eng.round_plan(0), s.seq(), &g) == 0, api->last_error());
+          require(api->read(s.seq(), &r) == 0, api->last_error());
+          out.insert(out.end(), r.drafts, r.drafts + r.n_drafts);
+          return out;
+        };
+        auto text = [](const std::vector<int32_t>& v) {
+          std::string t;
+          for (int32_t x : v) t += (t.empty() ? "" : " ") + std::to_string(x);
+          return t;
+        };
+        int same = 0, total = 0;
+        bool anchors = true;
+        for (size_t n = 2; n <= 16; ++n) {
+          const std::vector<int32_t> p(prompt.begin(), prompt.begin() + std::ptrdiff_t(n));
+          const auto a = round_drafts(dcuda, p), b = round_drafts(dref, p);
+          require(a.size() == 8 && b.size() == 8, "dspine: an anchor and 7 drafts a round");
+          anchors = anchors && a[0] == b[0];
+          int m = 0;
+          for (size_t j = 1; j < a.size(); ++j) m += a[j] == b[j];
+          same += m;
+          total += 7;
+          if (a[0] != b[0] || m < 7)
+            std::printf("  %zu tokens: CUDA %s, cpu_ref %s\n", n, text(a).c_str(), text(b).c_str());
+        }
+        std::printf("%s: DSpine's drafts on CUDA the reference's: %d / %d\n", tag.c_str(), same, total);
+        check(anchors && same * 20 >= total * 19,
+              tag + " DSpine CUDA vs cpu_ref anchors and drafts on three bf16 parts (" + std::to_string(same) + "/" +
+                  std::to_string(total) + ")");
       }
 
       // M2(b): set_oracle forced long-acceptance runs, wide-ring snapshot restore, and rewind after multi-token accept.
@@ -1818,7 +1911,7 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
   for (int j = 0; j < vocab; ++j)
     maximum = std::max(maximum, std::abs(double(fresh_last[size_t(j)]) - wanted[size_t(j)]));
   std::printf("qwen4_wide last logits max absolute error %.8g\n", maximum);
-  check(maximum < 0.04, "qwen4_wide against Transformers");  // both backends round their bf16 GEMMs' inputs
+  check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "qwen4_wide against Transformers");
   check(fresh_generate(engine, make_text_req(prompt, 12, false)) ==
             fresh_generate(plain, make_text_req(prompt, 12, false)),
         "qwen4_wide MTP greedy == plain (Gate 4)");

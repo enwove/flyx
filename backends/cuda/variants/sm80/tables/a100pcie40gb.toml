@@ -185,6 +185,12 @@ rules = [
 
 # This GPU's rules: for shapes no [[gemm]] lists, and the GGML block kernels' on Qwen3.8-27B's and Qwen3.5-4B's layers, every block type.
 [rules]
+# bf16x2: the 1..16-row GEMMs on two bf16 parts (gemm_skinny2, a model's with routed experts), from `cuda_bench parts`
+# on an A100-SXM4-40GB (this table its architecture's) on Inkling-2-Mini BF16's attention GEMMs (6528x2304 1024x2304
+# 2304x3072 32x2304 24x2304) and a one-stream Qwen4 MoE's of hidden size 2048 (9216x2048 2048x4096 1024x2048
+# 2048x512), 2026-12-03, us a call summed over the nine: 1 to 8 rows 1.1 to 3.0% less than on the bf16 rules'
+# configuration (nt 2, unroll 8), 9 to 16 rows 6.7% less (nt 4, unroll 4).
+bf16x2 = [{ rows = [1, 8], nt = 1, warps = 16, unroll = 16 }, { rows = [9, 16], nt = 2, warps = 16, unroll = 8 }]
 bf16 = [
   { rows = [1, 8], nt = 2, warps = 16, unroll = 8 },
   { rows = [9, 16], nt = 4, warps = 16, unroll = 4 },

@@ -162,7 +162,9 @@ __global__ void __launch_bounds__(128) k_gemm_rows(const float* __restrict__ x, 
 // The kernels on three bf16 parts (the output head's, gemm_skinny3's) take the
 // float32 rows so (the high part, the remainder, the remainder's remainder: 24
 // significant bits, as float32), three MMAs a step, the smallest parts first.  The products of bf16
-// weights and bf16 parts are exact, so the sums are float32's.
+// weights and bf16 parts are exact, so the sums are float32's.  The kernel on two parts
+// (gemm_skinny2's) reads the float32 rows and splits each value as it loads it (its bf16
+// and the bf16 of what that leaves: 16 significant bits), two MMAs a step, the smaller first.
 //
 // K is cut into kSkinnyChunks fixed chunks, each summed on its own and the
 // chunks added in order, whatever the number of warps; chunk c is every
@@ -182,10 +184,26 @@ struct SkinnySameColumn {
 };
 
 // A skinny GEMM's input: rows of K values as bf16 planes, stride K each: hi the bf16 rows; for the kernels on three
-// parts also mid and lo, the parts k_split leaves.
+// parts also mid and lo, the parts k_split leaves; for the kernel on two parts none of them but the float32 rows, f32
+// (stride the kernel's ldk), which it splits as it loads them.
 struct Parts {
   const bf16 *hi, *mid, *lo;
+  const float* f32 = nullptr;
 };
+
+// A lane's eight float32 inputs of a span (8-byte aligned) as two bf16 parts (split2: each value's bf16 and the bf16 of
+// what that leaves), or zeros: the two-part kernel's.
+__device__ __forceinline__ void split8_two(const float* p, bool ok, uint4& hi, uint4& lo) {
+  hi = lo = make_uint4(0, 0, 0, 0);
+  if (!ok) return;
+  uint32_t* h = &hi.x;
+  uint32_t* l = &lo.x;
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const float2 v = *reinterpret_cast<const float2*>(p + 2 * q);
+    split2(v.x, v.y, h + q, l + q);
+  }
+}
 
 // The A fragments of one row half for k16 step j (values 8t+4j+{0,1} as the low pair, +{2,3} as the high pair).
 __device__ __forceinline__ void part_frags(const uint4& a, const uint4& b, int j, uint32_t (&f)[4]) {
@@ -200,12 +218,13 @@ __device__ __forceinline__ void part_frags(const uint4& a, const uint4& b, int j
 // k + 8t .. k + 8t + 7.  Two storages that load the same bf16 values give the
 // same bits.  Result column c (n_base <= c < n_base + 8 NT, c < N) goes to
 // y's column cols(c); a column's sum depends only on its own weights.  PARTS:
-// the input's, 1 (the bf16 rows, one MMA a step) or 3 (gemm_skinny3's, the head's).
+// the input's, 1 (the bf16 rows, one MMA a step), 2 (gemm_skinny2's: the float32 rows, split as they load) or 3
+// (gemm_skinny3's, the head's).
 template <int NT, bool R16, int WARPS, int UNROLL, int PARTS = 3, class Load, class Cols = SkinnySameColumn>
 __device__ __forceinline__ void skinny_body(Parts x, int ldk, int N, int K, float* y, int ldy, int rows,
                                             int accumulate, Load load, int n_base, Cols cols = {}) {
   static_assert(kSkinnyChunks % WARPS == 0, "warps must divide the chunks");
-  static_assert(PARTS == 1 || PARTS == 3, "the bf16 rows or three parts");
+  static_assert(PARTS >= 1 && PARTS <= 3, "the bf16 rows, two parts or three");
   constexpr int CPW = kSkinnyChunks / WARPS;
   __shared__ float red[kSkinnyChunks][NT][32][4];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -229,29 +248,32 @@ __device__ __forceinline__ void skinny_body(Parts x, int ldk, int N, int K, floa
       const uint4 z = make_uint4(0, 0, 0, 0);
       // Row g's parts, then row g + 8's: in this order k_gemm_skinny's three parts at 9..16 rows run 3.5% faster than
       // with both rows' high parts first (Qwen3.8-27B's head, cuda_bench head), W12's as fast.
-      constexpr bool three = PARTS == 3;
-      const uint4 ah = ra ? *reinterpret_cast<const uint4*>(x.hi + oa + k) : z;
-      const uint4 am = three && ra ? *reinterpret_cast<const uint4*>(x.mid + oa + k) : z;
-      const uint4 al = three && ra ? *reinterpret_cast<const uint4*>(x.lo + oa + k) : z;
-      const uint4 bh = rb ? *reinterpret_cast<const uint4*>(x.hi + ob + k) : z;
-      const uint4 bm = three && rb ? *reinterpret_cast<const uint4*>(x.mid + ob + k) : z;
-      const uint4 bl = three && rb ? *reinterpret_cast<const uint4*>(x.lo + ob + k) : z;
+      uint4 ah, am, al, bh, bm, bl;
+      if constexpr (PARTS == 2) {
+        split8_two(x.f32 + oa + k, ra, ah, am);
+        split8_two(x.f32 + ob + k, rb, bh, bm);
+        al = bl = z;
+      } else {
+        constexpr bool three = PARTS == 3;
+        ah = ra ? *reinterpret_cast<const uint4*>(x.hi + oa + k) : z;
+        am = three && ra ? *reinterpret_cast<const uint4*>(x.mid + oa + k) : z;
+        al = three && ra ? *reinterpret_cast<const uint4*>(x.lo + oa + k) : z;
+        bh = rb ? *reinterpret_cast<const uint4*>(x.hi + ob + k) : z;
+        bm = three && rb ? *reinterpret_cast<const uint4*>(x.mid + ob + k) : z;
+        bl = three && rb ? *reinterpret_cast<const uint4*>(x.lo + ob + k) : z;
+      }
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         // row g / row g+8, low pair then high pair (values 8t+4j+{0,1}, +{2,3})
         uint32_t hi[4], mid[4], lo[4];
         part_frags(ah, bh, j, hi);
-        if constexpr (PARTS == 3) {
-          part_frags(am, bm, j, mid);
-          part_frags(al, bl, j, lo);
-        }
+        if constexpr (PARTS >= 2) part_frags(am, bm, j, mid);
+        if constexpr (PARTS == 3) part_frags(al, bl, j, lo);
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
           const uint32_t bf[2] = {j == 0 ? w[i].x : w[i].z, j == 0 ? w[i].y : w[i].w};
-          if constexpr (PARTS == 3) {
-            mma_bf16(acc[i], lo, bf);
-            mma_bf16(acc[i], mid, bf);
-          }
+          if constexpr (PARTS == 3) mma_bf16(acc[i], lo, bf);
+          if constexpr (PARTS >= 2) mma_bf16(acc[i], mid, bf);
           mma_bf16(acc[i], hi, bf);
         }
       }
@@ -276,13 +298,14 @@ __device__ __forceinline__ void skinny_body(Parts x, int ldk, int N, int K, floa
   }
 }
 
-// PARTS 1: the bf16 rows (the bf16 rules' configurations); 3: three parts (gemm_skinny3: the w12 rules').
+// PARTS 1: the bf16 rows (the bf16 rules' configurations); 2: two parts of the float32 rows (gemm_skinny2: the bf16x2
+// rules'); 3: three parts (gemm_skinny3: the w12 rules'); 2 and 3 where the w12 rules or the bf16x2 ones reach.
 template <int NT, bool R16, int WARPS, int UNROLL, int PARTS>
 __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny(Parts x, int ldk, const bf16* __restrict__ W, int N,
                                                             int K, float* __restrict__ y, int ldy, int rows,
                                                             int accumulate) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!bf16_skinny_active<NT, R16, WARPS, UNROLL, PARTS == 3>(__CUDA_ARCH__ / 10)) {
+  if constexpr (!bf16_skinny_active<NT, R16, WARPS, UNROLL, (PARTS > 1)>(__CUDA_ARCH__ / 10)) {
     __trap();
   } else {
 #endif
@@ -1597,6 +1620,38 @@ void gemm_skinny3_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, in
   case i:                                                                           \
     if (sp != 1) std::abort(); /* split: bf16 weights alone (gen_gemm_tables.py) */ \
     launch_skinny3<nt, w, u>(x, ldx, W, N, K, y, ldy, rows, accumulate, L);         \
+    break;
+    FLYX_BF16_SKINNY(X)
+#undef X
+    default: std::abort();
+  }
+}
+
+template <int NT, int WARPS, int UNROLL>
+void launch_skinny2(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
+                    const Launch& L) {
+  const Parts p{nullptr, nullptr, nullptr, x};  // the float32 rows themselves, stride ldx: no launch splits them
+  const dim3 grid(ceil_div(N, 8 * NT));
+  if (rows <= 8) {
+    if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, true>(0))
+      launch_dependent(k_gemm_skinny<NT, false, WARPS, UNROLL, 2>, grid, dim3(32 * WARPS), L, p, ldx, W, N, K, y, ldy,
+                       rows, int(accumulate));
+    else std::abort();
+  } else {
+    if constexpr (bf16_skinny_active<NT, true, WARPS, UNROLL, true>(0))
+      launch_dependent(k_gemm_skinny<NT, true, WARPS, UNROLL, 2>, grid, dim3(32 * WARPS), L, p, ldx, W, N, K, y, ldy,
+                       rows, int(accumulate));
+    else std::abort();
+  }
+}
+
+void gemm_skinny2_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
+                      bool accumulate, const Launch& L) {
+  switch (cfg) {
+#define X(i, nt, w, u, sp)                                                          \
+  case i:                                                                           \
+    if (sp != 1) std::abort(); /* split: bf16 weights alone (gen_gemm_tables.py) */ \
+    launch_skinny2<nt, w, u>(x, ldx, W, N, K, y, ldy, rows, accumulate, L);         \
     break;
     FLYX_BF16_SKINNY(X)
 #undef X

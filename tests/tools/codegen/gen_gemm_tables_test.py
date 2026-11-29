@@ -232,6 +232,37 @@ if plain_t and mt_t:
     check(len(set(defaults[:6])) == 1 and defaults[0] != 0 and defaults[6] == defaults[0],
           "every architecture reaches the defaults' bf16_mt configurations", [hex(v) for v in defaults])
 
+# The two-part kernel's rules (bf16x2, gemm_skinny2): by the rows alone; a table with bf16x2 rules gives them, one with
+# bf16 rules alone (or inheriting such a table) its bf16 rules, every other the defaults' (pick_config's kFmtBf16x2);
+# a pruned build compiles them where the three-part kernels' are (kReachW12Skinny), on the table's architecture.
+X2_OWN = ('sku = "a"\narchitectures = ["12.0"]\n[rules]\nbf16x2 = [{ rows = [1, 8], nt = 4, warps = 8, unroll = 4 },'
+          ' { rows = [9, 16], nt = 1, warps = 8, unroll = 8 }]\n')
+X2_BF16 = ('sku = "b"\narchitectures = ["9.0"]\n[rules]\nbf16 = [{ rows = [1, 16], nt = 4, warps = 8, unroll = 4 }]\n')
+x2_t, err = generate({"a": X2_OWN, "b": X2_BF16})
+check(x2_t is not None, "tables with bf16x2 rules and with bf16 rules alone generate", err)
+x2c_t, err = generate({"a": X2_OWN, "b": X2_BF16, "c": 'sku = "c"\ninherit = "b"\n'})
+check(x2c_t is not None, "and one that inherits the second", err)
+if x2_t and x2c_t and plain_t:
+    nt4w8, nt1w8 = (int(re.search(rf"X\((\d+), {nt}, 8, {u}, 1\)", x2_t).group(1)) for nt, u in ((4, 4), (1, 8)))
+    rows2 = entries(x2_t, "kBf16x2Rows")
+    own = [r for r in rows2 if not r.startswith("{-1,")]
+    check(own == [f"{{0, 1, 8, {nt4w8}}}", f"{{0, 9, 16, {nt1w8}}}"], "a table's bf16x2 rules, its own alone", rows2)
+    check(rows2[len(own):] == entries(plain_t, "kBf16x2Rows")[-(len(rows2) - len(own)):],
+          "the defaults' bf16x2 rules after them", rows2)
+    x2_bit, bf16_bit = 1 << list(gen.FAMILIES).index("bf16x2"), 1 << list(gen.FAMILIES).index("bf16")
+    skus = entries(x2c_t, "kSkus")
+    check(f"-1, {x2_bit}u," in skus[0] and f"-1, {bf16_bit}u," in skus[1] and ", 1, 0u," in skus[2],
+          "the families each table has: bf16x2, bf16, none (it inherits bf16's)", skus)
+    w12 = lambda t: [[int(v, 16) for v in pair] for pair in
+                     re.findall(r"\{(0x[0-9a-f]+)u, (0x[0-9a-f]+)u\}",
+                                re.search(r"kReachW12Skinny\[7\]\[2\] = \{(.*?)\};", t).group(1))]
+    got, base = w12(x2_t), w12(plain_t)
+    check(got[5] == [base[5][0] | 1 << nt4w8, base[5][1] | 1 << nt1w8],
+          "the two-part kernel's configurations are compiled on the table's architecture (sm_120)",
+          [hex(v) for v in got[5]])
+    check(got[3] == [base[3][0] | 1 << nt4w8, base[3][1] | 1 << nt4w8],
+          "a table of bf16 rules alone (sm_90): its bf16 ones, for two parts too", [hex(v) for v in got[3]])
+
 # A drafting pass's K partition is K's alone (draft_chunks), in every table: a bf16_draft rule names the tile and the
 # unroll, and serves a shape in its K's chunks (the shapes no table lists: in either partition, by K at run time).
 DRAFT = """

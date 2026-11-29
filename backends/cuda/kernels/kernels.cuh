@@ -396,8 +396,12 @@ struct Launch {
   // deterministic, not a row's bits alone.
   bool draft = false;
   // A bf16 GEMM of 1..16 rows takes x as three bf16 parts (gemm_skinny3), and a round's of more rows 16 at a time so:
-  // DV's canvas pass and the vision encoder (the head's GEMMs take them so of their own).
+  // DV's canvas pass, the vision encoder and every pass of a model with hyper-connections (parts3_model; the head's
+  // GEMMs take them so of their own).
   bool parts3 = false;
+  // ... as two bf16 parts of its float32 rows (gemm_skinny2), and a round's of more rows 16 at a time so: every pass of
+  // a model with routed experts and no hyper-connections (parts2_model).
+  bool parts2 = false;
 };
 // The launch's options (the defaults when it has none).
 const KernelOptions& opts(const Launch& L);
@@ -411,10 +415,11 @@ bool sm90_or_newer();
 void prepare_sublayer_clusters(int cluster);
 
 // y[r, n] (=|+=) sum_k x[r, k] * W[n, k].  K % 8 == 0.  Chooses CUDA-core or tensor-core path by rows: 1..16 the
-// skinny kernel on x rounded to bf16 (under Launch::parts3 gemm_skinny3; gemm_rows where it does not fit, or with
-// option row_gemms); more, the prefill kernels, or a round's rows (Launch::round_rows: a linear's bf16 weights,
-// regions/linear.cpp) k_gemm_skinny_mt in the 1..16-row kernel's chunks (up to kMtMostRows rows; else the 1..16-row
-// choice 16 rows at a time), a drafting pass's (Launch::draft) k_gemm_skinny_mt in K's chunks (up to 64 rows).
+// skinny kernel on x rounded to bf16 (under Launch::parts3 gemm_skinny3, under Launch::parts2 gemm_skinny2; gemm_rows
+// where it does not fit, or with option row_gemms); more, the prefill kernels, or a round's rows (Launch::round_rows:
+// a linear's bf16 weights, regions/linear.cpp) k_gemm_skinny_mt in the 1..16-row kernel's chunks (up to kMtMostRows
+// rows; else the 1..16-row choice 16 rows at a time), a drafting pass's (Launch::draft) k_gemm_skinny_mt in K's chunks
+// (up to 64 rows).
 void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
           const Launch& L);
 // Whether gemm gives 1..16 of these rows to the skinny kernel, which reads them as bf16 rows (the rows' and the
@@ -445,6 +450,13 @@ void gemm_skinny3_rows(const float* x, int ldx, const bf16* W, int N, int K, flo
 // ... 17..64 rows in a bf16_mt configuration of 16 chunks (kMtConfigs: its tile and unroll), for benchmarks and tests.
 void gemm_skinny3_mt_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
                          bool accumulate, const Launch& L);
+// 1..16 rows of x as two bf16 parts (each float32 value's bf16 and the bf16 of what that leaves, 16 significant bits:
+// exact products, float32 sums) on bf16 weights, K in gemm_skinny's chunks, the parts made as the kernel loads x:
+// gemm's under Launch::parts2; the configuration the bf16x2 rules give the rows (gemm_skinny2_cfg: any of split 1).
+void gemm_skinny2(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
+                  const Launch& L);
+void gemm_skinny2_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
+                      bool accumulate, const Launch& L);
 // Prefill GEMMs, pipelined tensor cores (bf16 activations); used by gemm() /
 // gemm_fp4() for more than 16 rows.  Explicit entry points for tests and
 // benchmarks: cfg picks one of kTcConfigs compiled configurations (all give
@@ -595,9 +607,11 @@ int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* a
 // code's architecture's: sm_80)" on another.
 std::string gemm_tuning_label(int tuning, int arch_cc, int device_cc);
 // The configuration index a GEMM gets (fmt 0 = bf16, 1 = nvfp4, 2 = w12: the three-part kernels'; 17..64 rows on
-// k_gemm_skinny_mt, a kMtConfigs index: 3 = a round's, 4 = a drafting pass's) with a tuning table.
+// k_gemm_skinny_mt, a kMtConfigs index: 3 = a round's, 4 = a drafting pass's; 6 = bf16x2: the two-part kernel's,
+// gemm_skinny2) with a tuning table.
 int gemm_config(int tuning, int fmt, int N, int K, int rows);
-// head: the kernels on three bf16 parts (W12's, gemm_skinny3's), which the w12 rules reach.
+// head: the kernels on bf16 parts (W12's, gemm_skinny3's, gemm_skinny2's), which the w12 rules and the bf16x2 ones
+// reach.
 bool gemm_skinny_cfg_compiled(int cfg, int rows, bool head = false);
 bool gemm_fp4_cfg_compiled(int cfg, int rows);
 bool gemm_mt_cfg_compiled(int cfg);  // a kMtConfigs index

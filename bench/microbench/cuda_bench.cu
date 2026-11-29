@@ -3,6 +3,8 @@
 //
 //   cuda_bench gemm        weight bandwidth of each GEMM path by row count
 //   cuda_bench skinny      every compiled skinny configuration, per shape and row count
+//   cuda_bench parts [NxK...]  1..16 rows on one, two and three bf16 parts (gemm_presplit, gemm_skinny2,
+//                          gemm_skinny3), us a call in a graph: the table's configurations and every compiled one
 //   cuda_bench fp4         the same for NVFP4 weights
 //   cuda_bench tune [FAMILIES] [FILE...] [NxK...]  measure every family, print this GPU's tuning table (TOML;
 //                          tune.cu; NxK: those bf16 linears alone, of 1..16 rows with gemm, of 17..64 with rows; an
@@ -186,6 +188,91 @@ void bench_skinny() {
     CK(cudaFree(x));
     CK(cudaFree(y));
   }
+}
+
+// `cuda_bench parts [NxK ...]`: a 1..16-row GEMM on bf16 weights on one bf16 part of its rows (the bf16 rows a
+// producer wrote: gemm_presplit), two (gemm_skinny2, split as the kernel loads the float32 rows) and three
+// (gemm_skinny3, on k_split's planes, its launch counted), us a call: the calls of a CUDA graph over enough copies of
+// the weights to read them from DRAM.  Each row count's table line has this GPU's table's configurations; its 1, 2
+// and 3 lines every configuration's ("-": one that does not run them).
+void bench_parts(int argc, char** argv) {
+  header();
+  std::vector<Shape> shapes;
+  for (int i = 2; i < argc; ++i) {
+    int n = 0, k = 0;
+    if (std::sscanf(argv[i], "%dx%d", &n, &k) == 2 && n > 0 && k > 0 && k % 32 == 0) shapes.push_back({argv[i], n, k});
+  }
+  if (shapes.empty()) shapes.assign(std::begin(kShapes), std::end(kShapes));
+  cudaStream_t st;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  const Launch L = BL(st);
+  auto graph_us = [&](int calls, auto&& call) {
+    cudaGraph_t g;
+    cudaGraphExec_t ge;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    for (int i = 0; i < calls; ++i) call();
+    CK(cudaStreamEndCapture(st, &g));
+    CK(cudaGraphInstantiate(&ge, g, 0));
+    for (int i = 0; i < 3; ++i) CK(cudaGraphLaunch(ge, st));
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    constexpr int kReps = 10;
+    CK(cudaEventRecord(a, st));
+    for (int i = 0; i < kReps; ++i) CK(cudaGraphLaunch(ge, st));
+    CK(cudaEventRecord(b, st));
+    CK(cudaEventSynchronize(b));
+    float ms = 0;
+    CK(cudaEventElapsedTime(&ms, a, b));
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    CK(cudaGraphExecDestroy(ge));
+    CK(cudaGraphDestroy(g));
+    return 1e3 * ms / (kReps * calls);
+  };
+  std::printf("us a call; table: this GPU's table's configuration and time on 1, 2 and 3 parts\n");
+  for (const auto& s : shapes) {
+    Weights W(s, true);
+    const int calls = int(std::min<size_t>(W.copies.size(), 256));
+    float *x, *y;
+    CK(cudaMalloc(&x, size_t(16) * s.K * 4));
+    k_fill_f<<<256, 256>>>(x, size_t(16) * s.K, 7u, -1.f, 2.f);
+    CK(cudaMalloc(&y, size_t(16) * s.N * 4));
+    CK(cudaDeviceSynchronize());
+    for (int rows = 1; rows <= 16; ++rows) {
+      gemm_skinny(x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, L);  // the scratch's bf16 rows, gemm_presplit's
+      CK(cudaStreamSynchronize(st));
+      auto one = [&](int c) {
+        return graph_us(calls, [&] { gemm_skinny_cfg(c, nullptr, s.K, W.next(), s.N, s.K, y, s.N, rows, false, L); });
+      };
+      auto two = [&](int c) {
+        return graph_us(calls, [&] { gemm_skinny2_cfg(c, x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, L); });
+      };
+      auto three = [&](int c) {
+        return graph_us(calls, [&] { gemm_skinny3_cfg(c, x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, L); });
+      };
+      const int c1 = gemm_config(g_bench_opts.tuning, 0, s.N, s.K, rows);
+      const int c2 = gemm_config(g_bench_opts.tuning, 6, s.N, s.K, rows);  // bf16x2
+      const int c3 = gemm_config(g_bench_opts.tuning, 2, s.N, s.K, rows);  // w12
+      std::printf("%-12s r%-2d table | 1: cfg%d %8.2f | 2: cfg%d %8.2f | 3: cfg%d %8.2f\n", s.name, rows, c1, one(c1),
+                  c2, two(c2), c3, three(c3));
+      for (int parts = 1; parts <= 3; ++parts) {
+        std::printf("%-12s r%-2d %d    ", s.name, rows, parts);
+        for (int c = 0; c < kSkinnyConfigs; ++c) {
+          const bool runs = parts == 1
+                                ? bench_skinny_cfg_fits(c, s.N, false) && gemm_skinny_cfg_compiled(c, rows, false)
+                                : kBf16Configs[c].split == 1 && gemm_skinny_cfg_compiled(c, rows, true);
+          if (!runs) std::printf(" %8s", "-");
+          else std::printf(" %8.2f", parts == 1 ? one(c) : parts == 2 ? two(c) : three(c));
+        }
+        std::printf("\n");
+      }
+      std::fflush(stdout);
+    }
+    CK(cudaFree(x));
+    CK(cudaFree(y));
+  }
+  CK(cudaStreamDestroy(st));
 }
 
 // Inkling-2-Mini's MoE layers: a bank of 128 experts, 8 a token (make_moe_routes).
@@ -3495,6 +3582,7 @@ int main(int argc, char** argv) {
   }
   if (what == "gemm") bench_gemm();
   else if (what == "skinny") bench_skinny();
+  else if (what == "parts") bench_parts(argc, argv);
   else if (what == "fp4") bench_fp4();
   else if (what == "tune") return tune(argc - 2, argv + 2);
   else if (what == "gdn") bench_gdn(argc > 2 && std::string(argv[2]) == "27b");

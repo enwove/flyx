@@ -2447,6 +2447,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     bp.v.ld_ckv = m->need.ckv;
     bp.v.L = Launch{B.st, &lead->own.scratch, &m->opt.kernels, nullptr, &B.side};
     bp.v.L.round_rows = true;  // a round's rows (more than FLYX_MAX_ROWS: a wide round's GEMMs, the 1..16-row bits)
+    bp.v.L.parts3 = parts3_model(m);
+    bp.v.L.parts2 = parts2_model(m);
     BatchKey key;
     key.n = n;
     bool prefill_claimed = false;

@@ -192,6 +192,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
     else if (const auto* a = std::get_if<AttnBlock>(&b)) stack(a->w_in, a->w_out);
     else if (const auto* f = std::get_if<MlpBlock>(&b)) stack(f->w_gu, f->w_down);
     else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = n.once = false;
+    n.routed = n.routed || std::holds_alternative<MoeBlock>(b);
   }
   n.split_columns = gemm_split_columns(m->opt.kernels.tuning);
   return n;
@@ -492,6 +493,8 @@ RowView rows_of(flyx_seq* s, RowBufs* bufs) {
   v.ld_ckv = s->ld_ckv;
   v.L = Launch{s->st, &b.scratch, &s->m->opt.kernels, nullptr, &s->side};
   v.L.round_rows = bufs == nullptr;  // the sequence's own buffers hold rounds; prefill passes borrow the shared ones
+  v.L.parts3 = parts3_model(s->m);
+  v.L.parts2 = parts2_model(s->m);
   return v;
 }
 

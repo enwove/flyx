@@ -28,6 +28,9 @@ void log_shape(const KernelOptions* opt, const char* fmt, int N, int K, int rows
 // rows past 16 on bf16 weights alone (k_gemm_skinny_mt on the producer's bf16 rows, gemm()'s bits: gemm_reads_split).
 void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);
+  if (parts3_rows(W, rows, L))
+    throw std::logic_error(
+        "cuda: under Launch::parts3 or parts2 a GEMM on bf16 weights takes float32 rows, not bf16 ones");
   if (L.round_rows && rows > 16 && !gemm_reads_split(nullptr, K, W, K, L))
     throw std::logic_error("cuda: a fused producer's rows of a round past 16 rows feed a GEMM on bf16 weights only");
   if (W.packed()) {
@@ -76,7 +79,13 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
 // exact control projection stands in for.  Then a producer that writes the rows itself, and gemm_presplit after it,
 // give the same bits.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L) {
-  return !W.round.f32 && !W.round.b16 && !W.packed() && !W.q && W.w && gemm_skinny_takes(x, ldx, W.w, K, L);
+  return !L.parts3 && !L.parts2 && !W.round.f32 && !W.round.b16 && !W.packed() && !W.q && W.w &&
+         gemm_skinny_takes(x, ldx, W.w, K, L);
+}
+
+bool parts3_rows(const Lin& W, int rows, const Launch& L) {
+  return (L.parts3 || L.parts2) && (rows <= 16 || L.round_rows) && !W.round.f32 && !W.round.b16 && !W.packed() &&
+         !W.q && W.w;
 }
 
 // Draft logits for `rows` rows of x: the head's bf16 weights on 1..16 rows as the head's own GEMM takes them (three
