@@ -7,7 +7,8 @@
 //   * NVFP4: one fixed MMA span per K (bf16 inputs); option moe_vec=1: a fixed per-column F32 dot across all rows.
 //   * GGML blocks (q8): fixed 32-stream ascending K accumulation + balanced xor tree (1,2,4,8,16) shared by
 //     both k_moe_blocks_q8_dp4a and INT8 Tensor Core k_moe_blocks_q8_mma.
-//   * BF16: fixed kMoeKT=1024 per-lane FMA + balanced xor tree across decode and compacted grouped tasks.
+//   * BF16: fixed kMoeKT=1024 per-lane FMA + balanced xor tree across decode and compacted grouped tasks (rounds;
+//     prefill passes on bf16 tensor cores, moe_bf16_pass: a row the same in any pass).
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -1354,8 +1355,9 @@ __device__ __forceinline__ void stage_f32_tile(const float* __restrict__ x, int 
   }
 }
 
-// Columns a warp of the bf16 expert kernels takes: a row alone's one (blocks enough for every SM), a grouped pass's
-// gate|up two (two rows each, gate and up, where fused) and down four, whose rows (an expert's inner width) are short.
+// Columns a warp of the bf16 expert kernels takes: a row alone's one (blocks enough for every SM), a grouped launch's
+// (rounds, and the passes moe_bf16_pass does not take) gate|up two (two rows each, gate and up, where fused) and down
+// four, whose rows (an expert's inner width) are short.
 // A column's sums are the same at any width.
 constexpr int kBf16RowCols = 1, kBf16GuCols = 2, kBf16DownCols = 4;
 

@@ -2124,11 +2124,11 @@ struct L2Ranges {
 };
 void l2_warm(const L2Ranges& r, cudaStream_t st);
 // logit_bias [E] (null: none): added to each row's logits before the gating (gpt-oss's router bias); bias shifts the
-// selection alone.
+// selection alone.  expert_scale [E] (null: none): each routed weight times its expert's scale, after the
+// normalization and route_scale (Gemma 4's per-expert scale).
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
-               const float* logit_bias = nullptr,
-               const float* expert_scale = nullptr);  // [E] (null: none): a routed weight times its expert's scale
+               const float* logit_bias = nullptr, const float* expert_scale = nullptr);
 // A prefill pass's router W [n_experts, K] (exact weights: linear_f32_pass's) on rows x and moe_route after it, in one
 // launch but where logits says: the same experts and weights.  False (nothing launched) where moe_route_pass_takes
 // says no: not a pass (rows <= FLYX_MAX_ROWS or Launch::round_rows), no exact weights (W.f32 and W.b16 null), fewer

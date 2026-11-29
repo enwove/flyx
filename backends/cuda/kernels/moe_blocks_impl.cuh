@@ -1008,10 +1008,11 @@ void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
                    float* out, int ld_out, const MoeScratch* sc, int max_tiles, int rows, cudaStream_t st) {
   const MoeWideLayout lay = moe_wide_layout<F>(K, rows);
   // The wide kernel where it is faster: always, but for the types that decode cheaply (32 values a block, no minimum:
-  // Q8_0, MXFP4, ...) over K past one span in passes whose experts average fewer than 48 rows, where the MMA kernel's
-  // four warps a column keep more loads in flight (an RTX 5060 Ti, gpt-oss-20b's MXFP4 gate|up: 1.1 against 2.0 ms at
-  // 64 rows, even at 300, the wide kernel 1.3x faster at 4096; 26B-A4B's Q8_0 gate|up: the wide kernel faster from
-  // about 768 rows; its Q4_K and Q5_1 projections: 2-4x faster from 48 rows on).  The same bits either way.
+  // Q4_0, Q5_0, Q8_0, IQ4_NL; MXFP4's passes take moe_mxfp4_q8_pass, so only its wide rounds come here) over K past
+  // one span in passes whose experts average fewer than 48 rows (max_tiles under 4 n_experts), where the MMA kernel's
+  // four warps a column keep more loads in flight (an RTX 5060 Ti, 26B-A4B's Q8_0 gate|up: the wide kernel faster from
+  // about 768 rows, 48 an expert; its Q4_K and Q5_1 projections: 2-4x faster from 48 rows on).  The same bits either
+  // way.
   const bool cheap = F::kValues == 32 && F::kFlatRun == 0;
   const bool wide = !cheap || K <= 1024 || rows == 32 || max_tiles >= 4 * W.n_experts;
   if (wide && K <= kMoeWideMaxK && lay.bytes <= kMoeWideMaxSmem) {
