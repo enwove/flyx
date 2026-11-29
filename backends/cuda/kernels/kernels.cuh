@@ -472,8 +472,8 @@ bool gemm_tuning_pdl(int tuning);
 // GPU of this table where the rule that serves it does not say: the table's default.
 bool gemm_tuning_skinny_l1(int tuning);
 // Whether a 1..16-row bf16 GEMM of this shape and row count takes it with this table: its rule's (the shape's, else the
-// rules for shapes no table lists) skinny_l1, else the table's default.
-bool gemm_skinny_l1(int tuning, int N, int K, int rows);
+// rules for shapes no table lists) skinny_l1, else the table's default; listed = false as gemm_config's.
+bool gemm_skinny_l1(int tuning, int N, int K, int rows, bool listed = true);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it
@@ -487,8 +487,9 @@ int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* a
 // code's architecture's: sm_80)" on another.
 std::string gemm_tuning_label(int tuning, int arch_cc, int device_cc);
 // The configuration index a GEMM gets (fmt 0 = bf16, 1 = nvfp4, 2 = w12; 17..64 rows on k_gemm_skinny_mt, a
-// kMtConfigs index: 3 = a round's, 4 = a drafting pass's) with a tuning table.
-int gemm_config(int tuning, int fmt, int N, int K, int rows);
+// kMtConfigs index: 3 = a round's, 4 = a drafting pass's) with a tuning table; listed = false, as a shape no table
+// lists (the rules for the rest, whatever the tables list: cuda_bench place).
+int gemm_config(int tuning, int fmt, int N, int K, int rows, bool listed = true);
 bool gemm_skinny_cfg_compiled(int cfg, int rows, bool w12 = false);
 bool gemm_fp4_cfg_compiled(int cfg, int rows);
 bool gemm_mt_cfg_compiled(int cfg);  // a kMtConfigs index

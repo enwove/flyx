@@ -122,9 +122,9 @@ struct SkinnyPick {
   int cfg;
   bool l1;
 };
-SkinnyPick pick_skinny(int sku, int N, int K, int rows) {
+SkinnyPick pick_skinny(int sku, int N, int K, int rows, bool listed = true) {
   int cfg = 0, l1 = -1;
-  if (const auto* r = shape_rule(sku, 0, N, K, rows)) cfg = r->cfg, l1 = r->l1;
+  if (const auto* r = listed ? shape_rule(sku, 0, N, K, rows) : nullptr) cfg = r->cfg, l1 = r->l1;
   else if (const auto* f = unlisted_bf16_rule(sku, N, K, rows)) cfg = f->cfg, l1 = f->l1;
   return {cfg, l1 >= 0 ? l1 == 1 : gemm_tuning_skinny_l1(sku)};
 }
@@ -132,10 +132,10 @@ SkinnyPick pick_skinny(int sku, int N, int K, int rows) {
 // The configuration for one GEMM: the table of this GPU (or the one it
 // inherits) for the shape, else the rules for shapes no table lists (this
 // GPU's, else the defaults).  Never depends on anything but the table, the
-// format, the shape and the row count.
-int pick_config(int sku, int fmt, int N, int K, int rows) {
-  if (fmt == 0) return pick_skinny(sku, N, K, rows).cfg;
-  if (const auto* r = shape_rule(sku, fmt, N, K, rows)) return r->cfg;
+// format, the shape and the row count.  listed = false: as a shape no table lists.
+int pick_config(int sku, int fmt, int N, int K, int rows, bool listed = true) {
+  if (fmt == 0) return pick_skinny(sku, N, K, rows, listed).cfg;
+  if (const auto* r = listed ? shape_rule(sku, fmt, N, K, rows) : nullptr) return r->cfg;
   if (fmt == 1) {
     const int s = tables::rules_sku(sku, tables::kFamilyNvfp4);
     for (const auto& r : tables::kNvfp4Rules)
@@ -220,7 +220,9 @@ bool gemm_tuning_pdl(int tuning) { return tuning >= 0 && tables::kSkus[tuning].p
 
 bool gemm_tuning_skinny_l1(int tuning) { return tuning >= 0 && tables::kSkus[tuning].skinny_l1; }
 
-bool gemm_skinny_l1(int tuning, int N, int K, int rows) { return pick_skinny(tuning, N, K, rows).l1; }
+bool gemm_skinny_l1(int tuning, int N, int K, int rows, bool listed) {
+  return pick_skinny(tuning, N, K, rows, listed).l1;
+}
 
 size_t gemm_tuning_nvfp4_planes_at(int tuning) {
   return tuning >= 0 ? size_t(tables::kSkus[tuning].nvfp4_planes_kib) << 10 : 0;
@@ -251,7 +253,9 @@ std::string gemm_tuning_label(int tuning, int arch_cc, int device_cc) {
   return std::string(name) + " (" + whose + ": sm_" + std::to_string(arch_cc) + ")";
 }
 
-int gemm_config(int tuning, int fmt, int N, int K, int rows) { return pick_config(tuning, fmt, N, K, rows); }
+int gemm_config(int tuning, int fmt, int N, int K, int rows, bool listed) {
+  return pick_config(tuning, fmt, N, K, rows, listed);
+}
 
 int gemm_draft_chunks(int K) { return tables::draft_chunks(K); }
 

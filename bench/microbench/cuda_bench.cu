@@ -13,9 +13,10 @@
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
-//   cuda_bench place KMAX [w12:]NxK...  the 1..16-row GEMMs at 8 placements of a scratch for 16 rows of KMAX values,
-//                          in graphs: bf16 in the table's configuration with the driver's carveout and with skinny_l1,
-//                          a W12 head in every configuration compiled
+//   cuda_bench place KMAX [w12:|unlisted:]NxK...  the 1..16-row GEMMs at 8 placements of a scratch for 16 rows of
+//                          KMAX values, in graphs: bf16 in the table's configuration (unlisted: as a shape no table
+//                          lists) with the driver's carveout and with skinny_l1, the table's marked; a W12 head in
+//                          every configuration compiled
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
 //   cuda_bench host_read the GPU reading pinned host memory in place, mapped and write-combined
 //   cuda_bench w4a4        NVFP4 prefill GEMMs: bf16 activations against NVFP4 ones (W4A4, sm_120a)
@@ -1841,15 +1842,17 @@ void bench_w12() {
 // hundred lines of the scratch's three planes, and which L2 slices serve those lines follows their physical
 // addresses: here the planes of a round set's scratch for 16 rows of KMAX values (first in it, plane_gap(K) apart, as
 // a session's are: lay_out), at 8 placements of the scratch 256 KB apart in a 2 MB page, the rows presplit there as a
-// fused producer leaves them (Scratch::plane).  Each shape and row count in its configuration from this GPU's table,
-// timed as graphs of launches over weights past the L2: us a launch, the best, median and worst placement, with the
-// driver's carveout and with skinny_l1.  An output head in W12 (w12:NxK): every configuration the build compiled (a
-// release build: the ones a table gives), the table's marked.
+// fused producer leaves them (Scratch::plane).  Each shape and row count in its configuration from this GPU's table
+// (unlisted:NxK, the rules for shapes no table lists whatever the tables list), timed as graphs of launches over
+// weights past the L2: us a launch, the best, median and worst placement, with the driver's carveout and with
+// skinny_l1 (the least carveout that keeps the blocks an SM, its percent), and the one the table's rule gives the
+// shape at those rows.  An output head in W12 (w12:NxK): every configuration the build compiled (a release build: the
+// ones a table gives), the table's marked.
 void bench_place(int argc, char** argv) {
   header();
   const int kmax = argc > 2 ? std::atoi(argv[2]) : 0;
   if (kmax <= 0 || kmax % 32) {
-    std::printf("usage: cuda_bench place KMAX [w12:]NxK...\n");
+    std::printf("usage: cuda_bench place KMAX [w12:|unlisted:]NxK...\n");
     return;
   }
   constexpr int kPlacements = 8;
@@ -1889,9 +1892,9 @@ void bench_place(int argc, char** argv) {
               "launch: best, median, worst placement\n", kmax, kPlacements);
   for (int a = 3; a < argc; ++a) {
     const std::string arg = argv[a];
-    const bool w12 = arg.rfind("w12:", 0) == 0;
+    const bool w12 = arg.rfind("w12:", 0) == 0, listed = arg.rfind("unlisted:", 0) != 0;
     int N = 0, K = 0;
-    if (std::sscanf(arg.c_str() + (w12 ? 4 : 0), "%dx%d", &N, &K) != 2 || N <= 0 || K <= 0 || K > kmax ||
+    if (std::sscanf(arg.c_str() + (w12 ? 4 : listed ? 0 : 9), "%dx%d", &N, &K) != 2 || N <= 0 || K <= 0 || K > kmax ||
         K % (w12 ? 64 : 32)) {
       std::printf("%s: not a shape this scratch takes\n", arg.c_str());
       continue;
@@ -1939,7 +1942,7 @@ void bench_place(int argc, char** argv) {
           }
           continue;
         }
-        const int cfg = gemm_config(g_bench_opts.tuning, 0, N, K, rows);
+        const int cfg = gemm_config(g_bench_opts.tuning, 0, N, K, rows, listed);
         const int launches = int(std::clamp<size_t>((size_t(2048) << 20) / wbytes, 20, 400));
         std::vector<double> t[2];
         for (int rep = 0; rep < 3; ++rep)  // the two in turn, each first in turn
@@ -1968,11 +1971,13 @@ void bench_place(int argc, char** argv) {
         }
         continue;
       }
-      const int cfg = gemm_config(g_bench_opts.tuning, 0, N, K, rows);
+      const int cfg = gemm_config(g_bench_opts.tuning, 0, N, K, rows, listed);
       int slower = 0;  // placements where skinny_l1 takes over 1% longer
       for (int p = 0; p < kPlacements; ++p) slower += times[r][1][p] > 1.01 * times[r][0][p];
-      std::printf("bf16 %5d x %5d r%-2d cfg%d | driver's %s | skinny_l1 %s | %d slower\n", N, K, rows, cfg,
-                  spread(times[r][0]).c_str(), spread(times[r][1]).c_str(), slower);
+      std::printf("%s %5d x %5d r%-2d cfg%d | driver's %s | skinny_l1 (%2d%%) %s | %d slower | the table's: %s\n",
+                  listed ? "bf16    " : "unlisted", N, K, rows, cfg, spread(times[r][0]).c_str(),
+                  gemm_skinny_least_carveout(cfg, rows), spread(times[r][1]).c_str(), slower,
+                  gemm_skinny_l1(g_bench_opts.tuning, N, K, rows, listed) ? "skinny_l1" : "driver's");
     }
     std::fflush(stdout);
     for (bf16* w : W) cudaFree(w);
