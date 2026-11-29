@@ -339,6 +339,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
     expect("attention, sliding-window ring: same bits " + tag, down(doutr, out.size()), down(dout, out.size()), 0);
     for (void* p : std::initializer_list<void*>{dKr, dVr, dqr, doutr}) CK(cudaFree(p));
   }
+  Vec alone;  // causal: each row's bits decoded alone
   if (causal) {  // each row alone (decoding) gives the bits of all rows together (verification)
     const Vec all = down(dout, out.size());
     float* dout1 = dev<float>(out.size());
@@ -346,7 +347,8 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
       attention_split(dq + size_t(r) * nh * hd, dK, dV, nh, nkv, hd, 1, true, 1, float(1.0 / std::sqrt(hd)), P,
                       dqkv + size_t(r) * ld + nh * hd, ld, dout1 + size_t(r) * nh * hd, nh * hd, part, splits, TL, r,
                       window);
-    expect("attention row by row: same bits " + tag, down(dout1, out.size()), all, 0);
+    alone = down(dout1, out.size());
+    expect("attention row by row: same bits " + tag, alone, all, 0);
   }
   if (window == 0) {  // the float32 kernels alone, the tensor-core one for every row, and each for half the rows
     struct Choice {
@@ -391,6 +393,35 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
                           dqkv + nh * hd, ld, down(dout, out.size()));
     expect_windows<kv16>("attention, tensor cores " + tag, dq, dK, dV, nullptr, nullptr, nh, nkv, hd, rows, ctx + rows,
                          P, dqkv + nh * hd, ld, down(dout, out.size()));
+  }
+  if (causal && window == 0 && rows > FLYX_MAX_ROWS) {
+    // attention() of more causal rows than a round has: a prefill pass on the tensor-core kernel where it takes the
+    // pass (its bits); under attention=split on the split kernel (at head dim 512 16 rows at a time), each row the
+    // bits it has alone; a wide round's rows (Launch::round_rows) on the split kernel together, each the same.
+    const float sc = float(1.0 / std::sqrt(hd));
+    const KvRef kv{dK, dV, nullptr, nullptr};
+    float *dflash = dev<float>(out.size()), *dpass = dev<float>(out.size());
+    const bool flashed =
+        attention_flash(dq, dK, dV, nh, nkv, hd, rows, sc, P, dqkv + nh * hd, ld, dflash, nh * hd, TL);
+    attention(dq, kv, nh, nkv, hd, rows, true, 0, sc, P, dqkv + nh * hd, ld, dpass, nh * hd, part, splits, TL);
+    expect("attention(), a prefill pass: " + std::string(flashed ? "the tensor-core kernel's" : "each row's alone") +
+               " bits " + tag,
+           down(dpass, out.size()), flashed ? down(dflash, out.size()) : alone, 0);
+    KernelOptions split_only;
+    split_only.attention = kAttnSplit;
+    Launch LS = TL;
+    LS.opt = &split_only;
+    attention(dq, kv, nh, nkv, hd, rows, true, 0, sc, P, dqkv + nh * hd, ld, dpass, nh * hd, part, splits, LS);
+    const Vec split_pass = down(dpass, out.size());
+    expect("attention(), a prefill pass under attention=split " + tag, split_pass, out,
+           rows_tolerance(tc_rows, 0, nh, nkv, hd, ctx));
+    expect("attention(), a prefill pass under attention=split: each row's bits alone " + tag, split_pass, alone, 0);
+    Launch LR = TL;
+    LR.round_rows = true;
+    attention(dq, kv, nh, nkv, hd, rows, true, 0, sc, P, dqkv + nh * hd, ld, dpass, nh * hd, part, splits, LR);
+    expect("attention(), a wide round's rows: each row's bits alone " + tag, down(dpass, out.size()), alone, 0);
+    CK(cudaFree(dflash));
+    CK(cudaFree(dpass));
   }
 }
 

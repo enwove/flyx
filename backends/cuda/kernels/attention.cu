@@ -1108,9 +1108,11 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
       attention_flash(q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out, ld_out, L, pos_add, one, forms))
     return;
   if (forms.cs || forms.q8) throw std::logic_error("attention: FlashForms on the tensor-core prefill kernel alone");
-  if (causal && rows > FLYX_MAX_ROWS && !attention_head_dim(hd)) {
-    // A head dim the grouped kernels do not take (512) where the tensor-core kernel does not either (FP8 caches,
-    // option attention=split): the split kernel a round's rows at a time, each row the bits decoding it alone gives.
+  if (causal && rows > FLYX_MAX_ROWS && !L.round_rows && !attention_head_dim(hd)) {
+    // A prefill pass at head dim 512 that the tensor-core kernel does not take (option attention=split; a sliding
+    // window, which k_flash_prefill512 has not; FP8 caches are refused there at load): attention_split 16 rows at a
+    // time, as many as the prefill partials hold where that kernel is on (alloc_rows), each row the bits it has alone
+    // at the pass's splits.  A wide round's rows take attention_split together below, as at every head dim.
     if (!out || tree || canvas.s0 >= 0)
       throw std::logic_error("flyx-cuda: a prefill pass of head dim " + std::to_string(hd) +
                              " writes float32 rows (no staged output, tree or canvas)");

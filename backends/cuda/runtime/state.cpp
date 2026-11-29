@@ -246,7 +246,8 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (n.lora) b->lora = f(size_t(R) * n.lora);  // live beside every buffer below: a layer's linears read it
   if (n.lora_part) b->lora_part = f(size_t(std::min(R, kLoraEarlyRows)) * n.lora_part);
   // Prefill attention runs on tensor cores (no partials) above FLYX_MAX_ROWS rows, every head dim the backend
-  // loads (attention_head_dim) included; the split kernel then only takes a last chunk of at most that many rows.
+  // loads (attention_block_head_dim) included; the split kernel then only takes a last chunk of at most that many
+  // rows (at head dim 512 a pass the tensor-core kernel does not take too, a slice at a time: attention()).
   size_t part = 0;
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
