@@ -14,6 +14,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -195,6 +196,19 @@ int main(int argc, char** argv) {
   }
   // A cases file that holds none (or none this build renders) compares nothing: that is no pass.
   check(n > 0, std::string(argv[2]) + ": no case rendered, nothing compared with transformers");
+  // Nor does one that leaves a template's conversation out: every template has every one, thinking on and off.
+  {
+    std::map<std::string, std::set<std::string>> rendered;  // template -> its conversations
+    std::set<std::string> all;
+    for (const auto& c : cases) {
+      const std::string row = c["case"].get<std::string>() + (c["thinking"].get<bool>() ? " / thinking" : "");
+      rendered[c["template"].get<std::string>()].insert(row);
+      all.insert(row);
+    }
+    for (const auto& [name, rows] : rendered)
+      check(rows == all, name + ": " + std::to_string(rows.size()) + " of the " + std::to_string(all.size()) +
+                             " conversations in " + argv[2]);
+  }
 
   // A request that continues an earlier one branches where the earlier conversation ended:
   // an agent loop, one call and its result, then the next.
