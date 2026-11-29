@@ -18,7 +18,8 @@
                          ships them): a sliding and a global layer of 32 reading the tiny model's K/V (its last
                          sliding layer's and its last global one's), MLPs of 48, its own head; "drafts" in
                          golden_gemma4.json are what it drafts after each prompt, up to the first whose best two
-                         logits are less than MIN_DRAFT_MARGIN apart
+                         logits are less than MIN_DRAFT_MARGIN apart or that it drafts otherwise beside the target
+                         with every linear's weights and input rounded to bf16
     tiny_gemma4_assistant.gguf
                          the same assistant as llama.cpp's converter lays it out (arch "gemma4-assistant"), in
                          float32
@@ -412,17 +413,18 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
                 cases.append({"prompt": prompt, "tokens": tokens, "min_margin": margin})
     assert len(cases) == CASES, f"only {len(cases)} cases with a clear margin"
     if with_assistant:
-        write_assistant(assistant_dir, model, cases, rng, clustered=e, nkv_full=nkv_full, hd_full=hd_full)
+        write_assistant(assistant_dir, model, coarse, cases, rng, clustered=e, nkv_full=nkv_full, hd_full=hd_full)
     (out / f"golden_{stem}.json").write_text(json.dumps({"eos": eos, "cases": cases}), encoding="utf-8")
     stamp.write_text(digest)
 
 
-def write_assistant(out: Path, target, cases, rng, clustered: bool = False, nkv_full: int = NKV_FULL,
+def write_assistant(out: Path, target, coarse, cases, rng, clustered: bool = False, nkv_full: int = NKV_FULL,
                     hd_full: int = HD_FULL):
     """The tiny model's assistant into out, and each case's drafts from it (case["drafts"]): its steps at the position
     after the prompt, each reading the target's K/V before it (a sliding layer's from WINDOW - 1 back), as flyx's
-    drafts read them (backend_abi.h flyx_kv_shared_mtp_block).  nkv_full, hd_full: its global layer's K/V heads and head
-    dim, the target's global layers' (it reads their K/V)."""
+    drafts read them (backend_abi.h flyx_kv_shared_mtp_block), while it drafts the same beside coarse (the target with
+    every linear's weights and input in bf16).  nkv_full, hd_full: its global layer's K/V heads and head dim, the
+    target's global layers' (it reads their K/V)."""
     import torch
     from safetensors.torch import save_file
     from transformers import Gemma4AssistantConfig, Gemma4AssistantForCausalLM, Gemma4TextConfig
@@ -482,39 +484,50 @@ def write_assistant(out: Path, target, cases, rng, clustered: bool = False, nkv_
     model.load_state_dict(full)
     model = model.double()
 
+    def drafts_beside(tgt, prompt):
+        """What the assistant drafts after prompt beside tgt, up to a margin below MIN_DRAFT_MARGIN (or, clustered,
+        best clusters less than MIN_CLUSTER_MARGIN apart)."""
+        ids = torch.tensor([prompt])
+        base = tgt.model(input_ids=ids, return_shared_kv_states=True, use_cache=False)
+        kv = base.shared_kv_states
+        h = base.last_hidden_state[:, -1:]  # the target's final-normed hidden at the prompt's last position
+        tok = int(torch.argmax(tgt(input_ids=ids, use_cache=False).logits[0, -1]))  # the anchor
+        p = len(prompt)
+        keys = torch.arange(p)
+        full_mask = torch.zeros(1, 1, 1, p, dtype=torch.float64)
+        swa_mask = torch.where(keys >= p - WINDOW + 1, 0.0, float("-inf")).to(torch.float64).view(1, 1, 1, p)
+        drafts = []
+        for _ in range(DRAFTS):
+            e = tgt.model.embed_tokens(torch.tensor([[tok]]))
+            x = model.pre_projection(torch.cat([e, h], dim=-1))
+            o = model.model(inputs_embeds=x, position_ids=torch.tensor([[p]]), shared_kv_states=kv,
+                            attention_mask={"full_attention": full_mask, "sliding_attention": swa_mask},
+                            use_cache=False)
+            g = o.last_hidden_state
+            # its head as its forward runs it: the tokens of its best clusters where clustered
+            logits = (model.masked_embedding(g, model.lm_head.weight) if clustered else model.lm_head(g))[0, -1]
+            top = torch.topk(logits, 2).values
+            if float(top[0] - top[1]) < MIN_DRAFT_MARGIN:
+                break
+            if clustered:
+                c = torch.sort(model.masked_embedding.centroids(g)[0, -1], descending=True).values
+                if float(c[CENTROID_TOP - 1] - c[CENTROID_TOP]) < MIN_CLUSTER_MARGIN:
+                    break
+            tok = int(torch.argmax(logits))
+            drafts.append(tok)
+            h = model.post_projection(g)
+        return drafts
+
     with torch.no_grad():
         for case in cases:
-            prompt = case["prompt"]
-            ids = torch.tensor([prompt])
-            base = target.model(input_ids=ids, return_shared_kv_states=True, use_cache=False)
-            kv = base.shared_kv_states
-            h = base.last_hidden_state[:, -1:]  # the target's final-normed hidden at the prompt's last position
-            tok = int(torch.argmax(target(input_ids=ids, use_cache=False).logits[0, -1]))  # the anchor
-            p = len(prompt)
-            keys = torch.arange(p)
-            full_mask = torch.zeros(1, 1, 1, p, dtype=torch.float64)
-            swa_mask = torch.where(keys >= p - WINDOW + 1, 0.0, float("-inf")).to(torch.float64).view(1, 1, 1, p)
-            drafts = []
-            for _ in range(DRAFTS):
-                e = target.model.embed_tokens(torch.tensor([[tok]]))
-                x = model.pre_projection(torch.cat([e, h], dim=-1))
-                o = model.model(inputs_embeds=x, position_ids=torch.tensor([[p]]), shared_kv_states=kv,
-                                attention_mask={"full_attention": full_mask, "sliding_attention": swa_mask},
-                                use_cache=False)
-                g = o.last_hidden_state
-                # its head as its forward runs it: the tokens of its best clusters where clustered
-                logits = (model.masked_embedding(g, model.lm_head.weight) if clustered else model.lm_head(g))[0, -1]
-                top = torch.topk(logits, 2).values
-                if float(top[0] - top[1]) < MIN_DRAFT_MARGIN:
-                    break
-                if clustered:
-                    c = torch.sort(model.masked_embedding.centroids(g)[0, -1], descending=True).values
-                    if float(c[CENTROID_TOP - 1] - c[CENTROID_TOP]) < MIN_CLUSTER_MARGIN:
-                        break
-                tok = int(torch.argmax(logits))
-                drafts.append(tok)
-                h = model.post_projection(g)
-            case["drafts"] = drafts
+            # Each step drafts from the step before's h, so an engine's rounding of the target (bf16 inputs on
+            # block weights, binary16 K/V) grows from step to step past what one step's margins show: the drafts
+            # are kept while coarse's are the same, as the cases' tokens are.
+            drafts, rough = drafts_beside(target, case["prompt"]), drafts_beside(coarse, case["prompt"])
+            same = 0
+            while same < min(len(drafts), len(rough)) and drafts[same] == rough[same]:
+                same += 1
+            case["drafts"] = drafts[:same]
 
 
 def write_assistant_gguf(path: Path, w, nkv_full: int = NKV_FULL, hd_full: int = HD_FULL):

@@ -981,7 +981,7 @@ void gemma4_e(const std::string& dir, const std::string& backend) {
           "tiny gemma4_e: its clustered assistant's first drafts are transformers'");
     compared += k;
   }
-  check(compared >= 6, "tiny gemma4_e: " + std::to_string(compared) + " of its assistant's drafts compared");
+  check(compared >= 4, "tiny gemma4_e: " + std::to_string(compared) + " of its assistant's drafts compared");
 }
 
 // CUDA at head dim 512 (tiny_gemma4_e.gguf's global layers, its assistant's): a round's rows of rows_attention_from
