@@ -710,6 +710,11 @@ if(TARGET flyx-cuda)
   # head 16 rows at a time; Q8_0, and Q4_K for the K types' round kernels.
   flyx_add_golden_test(golden_cuda_quant_q8_0 ARGS cuda quant ${ASSETS}/quant_Q8_0.gguf FIXTURES gguf_assets)
   flyx_add_golden_test(golden_cuda_quant_q4_k ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf FIXTURES gguf_assets)
+  # The tiny gpt-oss at gpt-oss's head dimension, 64 (tiny_gpt_oss_hd64.gguf), held to its own plain decoding
+  # (golden_gpt_oss_plain.json): tree rounds of up to 63 drafts on wide rows, whose rows attn_prep takes to their
+  # depths' positions (not the pass kernel it takes for heads of 64 without a tree).
+  flyx_add_golden_test(golden_cuda_gpt_oss_hd64 ARGS cuda gpt_oss_plain ${ASSETS}/tiny_gpt_oss_hd64.gguf
+                       FIXTURES gguf_assets)
   set_tests_properties(gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl PROPERTIES FIXTURES_REQUIRED gguf_assets)
 
   # A family of kernels a file (op_test_*.cu), helpers in op_test.cuh, main() in op_test.cu.

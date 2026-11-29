@@ -1087,12 +1087,16 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
 // The state the table declares, for positions [0, s->cap).
 void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // Strata attention reads those caches through a low-bit copy; the query heads each one's attention
-  // blocks have, for the shapes its kernels take and the scratch.
+  // blocks have, for the shapes its kernels take and the scratch (and none with sinks or YaRN's rotary, which the
+  // copy's kernels do not have: strata_takes).
   const bool strata = s->kv_method == FLYX_KV_STRATA;
   int nh_most = 0, nkv_most = 0, hd_most = 0, g_hd_most = 0;  // the most of each, and of query heads times head dim
-  auto check_strata = [&](int kv_idx, int nh, int nkv, int hd) {
+  auto check_strata = [&](int kv_idx, int nh, int nkv, int hd, bool sinks_or_yarn = false) {
     const KvSpec& k = m->states.kv[size_t(kv_idx)];
     if (!strata || !tiered_cache(m, k)) return;
+    if (sinks_or_yarn)
+      throw std::runtime_error("strata attention: its low-bit copy's kernels take no attention sinks or YaRN's "
+                               "rotary");
     if (!strata_supported(nh, nkv, hd, s->kv_bits))
       throw std::runtime_error("strata attention: not compiled for " + std::to_string(nh) + " query heads of " +
                                std::to_string(hd) + " over " + std::to_string(nkv) + " KV heads at " +
@@ -1103,7 +1107,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     hd_most = std::max(hd_most, hd);
   };
   for (const Block& blk : m->blocks) {
-    if (const auto* a = std::get_if<AttnBlock>(&blk)) check_strata(a->kv, a->nh, a->nkv, a->hd);
+    if (const auto* a = std::get_if<AttnBlock>(&blk)) check_strata(a->kv, a->nh, a->nkv, a->hd, a->sinks || a->rope);
     else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) check_strata(r->kv, r->nh, r->nkv, r->hd);
   }
   // The stagings' size: with strata attention a prefill reads keys past them a window at a time, on

@@ -398,7 +398,8 @@ __global__ void __launch_bounds__(32 * WMW * WT)
         // a span's exponents lie inside the row's 16-byte stride, past its last unit too
         if (part == 2 && tid < WROWS)
           cp_async_s<SU>(so + uint32_t(offsetof(Stage, ws) + tid * SU), E8 + esrc + uint32_t(j) * SU);
-        // a word past a row's last scale stays inside the staged scales (4 bytes a unit)
+        // XW words from the one holding the span's first scale: up to SU + 3 bytes past the last row's last scale,
+        // inside the scratch's scales (4 bytes a unit) or the 20 bytes moe_gate_up's act8 holds past its (kernels.cuh)
         if (part == 3 && xs_mine) {
           const int r = opaque(tid - XS0);
 #pragma unroll

@@ -681,6 +681,10 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     *out = p.release();
     return 0;
   }
+  if (prog->phase == FLYX_PHASE_PREFILL && prog->max_rows > kMaxPrefillRows)
+    return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
+                std::to_string(kMaxPrefillRows) + " at most (--prefill-chunk 1 to " + std::to_string(kMaxPrefillRows) +
+                ")");
   if (prog->max_rows < 1 || (prog->phase == FLYX_PHASE_ROUND && prog->max_rows > m->wide_rows) ||
       prog->max_rows > kMaxPrefillRows)
     return fail("bad row count");

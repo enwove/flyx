@@ -61,10 +61,13 @@ int main(int argc, char** argv) {
     std::printf("no CUDA device\n");
     return 2;
   }
-  {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384)
-    const int rows = filtered_test ? 16 : 1024, width = filtered_test ? 5120 : 16384;
-    const size_t bytes = scratch_bytes(rows, width, !filtered_test);
-    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !filtered_test);
+  {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384; a filter's family a
+     // round's rows of up to 5120 values, gpt_oss's the whole of it for its passes), the 1..16-row GEMMs' planes first
+     // and plane_gap(K) apart as a session's round set holds them (test_fused_producers takes the other layout too)
+    const bool round_rows = filtered_test && filtered_test != test_gpt_oss;
+    const int rows = round_rows ? 16 : 1024, width = round_rows ? 5120 : 16384;
+    const size_t bytes = scratch_bytes(rows, width, !round_rows, false, true, true, 0);
+    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !round_rows, false, 0);
     TL.scratch = &sc;
   }
   cudaDeviceProp p{};

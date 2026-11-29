@@ -9,6 +9,9 @@
                           two logits along them; the cases kept have one of at least MIN_MARGIN, and every router of
                           every position a gap of at least MIN_ROUTER_GAP between the logits of its k-th and (k+1)-th
                           experts (an engine's rounding then moves no token and no expert)
+    tiny_gpt_oss_hd64.gguf, golden_gpt_oss_hd64.json
+                          the same at gpt-oss's head dimension, 64 (write's hd): the CUDA backend's kernels for a
+                          pass's heads of 64 (the attention making q itself, attn_prep's pass kernel) take its passes
 
 Its vocabulary: the 256 bytes as GPT-2 writes them, harmony's special tokens, reserved ones up to 512.
 """
@@ -60,9 +63,9 @@ def inputs_digest() -> str:
     return h.hexdigest()
 
 
-def write(out: Path, quant: bool = True, stem: str = "gpt_oss"):
-    """quant False: every tensor float32 (no input rounding anywhere).  Skipped where the files are there, made from
-    the same inputs (their stamp)."""
+def write(out: Path, quant: bool = True, stem: str = "gpt_oss", hd: int = HD):
+    """quant False: every tensor float32 (no input rounding anywhere); hd: the heads' dimension.  Skipped where the
+    files are there, made from the same inputs (their stamp)."""
     stamp = out / f"tiny_{stem}.stamp"
     if stamp.exists() and stamp.read_text() == inputs_digest() and (out / f"tiny_{stem}.gguf").exists() and \
             (out / f"golden_{stem}.json").exists():
@@ -75,7 +78,7 @@ def write(out: Path, quant: bool = True, stem: str = "gpt_oss"):
     rng = np.random.default_rng(20261127)
     cfg = GptOssConfig(
         num_hidden_layers=LAYERS, num_local_experts=E, vocab_size=VOCAB, hidden_size=H, intermediate_size=INTER,
-        head_dim=HD, num_attention_heads=NH, num_key_value_heads=NKV, sliding_window=WINDOW, rms_norm_eps=EPS,
+        head_dim=hd, num_attention_heads=NH, num_key_value_heads=NKV, sliding_window=WINDOW, rms_norm_eps=EPS,
         num_experts_per_tok=TOP_K, layer_types=["sliding_attention" if i % 2 == 0 else "full_attention"
                                                 for i in range(LAYERS)],
         rope_parameters={"rope_type": "yarn", "rope_theta": THETA, "factor": FACTOR,
@@ -114,10 +117,10 @@ def write(out: Path, quant: bool = True, stem: str = "gpt_oss"):
         b, p = f"blk.{i}.", f"model.layers.{i}."
         put(b + "attn_norm.weight", 1 + rnd((H,), 0.1), None, p + "input_layernorm.weight")
         put(b + "post_attention_norm.weight", 1 + rnd((H,), 0.1), None, p + "post_attention_layernorm.weight")
-        for n, rows in (("q", NH * HD), ("k", NKV * HD), ("v", NKV * HD)):
+        for n, rows in (("q", NH * hd), ("k", NKV * hd), ("v", NKV * hd)):
             put(b + f"attn_{n}.weight", rnd((rows, H), 1 / np.sqrt(H)), Q8, p + f"self_attn.{n}_proj.weight")
             put(b + f"attn_{n}.bias", rnd((rows,), 0.2), None, p + f"self_attn.{n}_proj.bias")
-        put(b + "attn_output.weight", rnd((H, NH * HD), 1 / np.sqrt(NH * HD)), Q8, p + "self_attn.o_proj.weight")
+        put(b + "attn_output.weight", rnd((H, NH * hd), 1 / np.sqrt(NH * hd)), Q8, p + "self_attn.o_proj.weight")
         put(b + "attn_output.bias", rnd((H,), 0.2), None, p + "self_attn.o_proj.bias")
         put(b + "attn_sinks.weight", rnd((NH,), 1.0), None, p + "self_attn.sinks")
         put(b + "ffn_gate_inp.weight", rnd((E, H), 8 / np.sqrt(H)), None, p + "mlp.router.weight")  # experts apart
@@ -153,8 +156,8 @@ def write(out: Path, quant: bool = True, stem: str = "gpt_oss"):
     w.add_feed_forward_length(INTER)
     w.add_head_count(NH)
     w.add_head_count_kv(NKV)
-    w.add_key_length(HD)
-    w.add_value_length(HD)
+    w.add_key_length(hd)
+    w.add_value_length(hd)
     w.add_layer_norm_rms_eps(EPS)
     w.add_expert_count(E)
     w.add_expert_used_count(TOP_K)

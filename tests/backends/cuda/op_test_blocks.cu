@@ -2,6 +2,9 @@
 // Kernel tests: GGML block weights, packed: every type and kernel against their float64 values.
 #include "tests/backends/cuda/op_test.cuh"
 
+#include <stdexcept>
+#include <tuple>
+
 namespace flyx::optest {
 
 // ---- GGML block weights kept packed (gemm_blocks.cu) -------------------------------------------
@@ -80,6 +83,9 @@ BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool h
 // Q8_0 passes of many rows with 8-bit inputs take gemm_q8_0_pass (gemm_q8_0_pass_takes): k_gemm_blocks_q8's bits from
 // every compiled configuration, onto y or not, the float64 reference within its tolerance, and a pass's rows the
 // rows of a shorter pass that k_gemm_blocks_q8 runs (a row's bits on either side of kQ8_0PassRows: numerics.md K).
+// Its stages handed over either way (a barrier a span on every GPU, mbarriers from sm_90 on); runs of K forced to 3
+// and 5; K of one span and of a short one; an odd count of columns into rows of odd ldy from a y off 8 bytes (the runs
+// added a column at a time).
 void test_q8_0_pass() {
   std::printf("Q8_0 passes of many rows (gemm_q8_0_pass)\n");
   seed("q8_0_pass");
@@ -129,6 +135,110 @@ void test_q8_0_pass() {
   std::printf("  %-4s Q8_0 600 rows onto y: k_gemm_blocks_q8's bits from every configuration\n",
               same_acc ? "ok" : "FAIL");
   g_fail += !same + !same_acc;
+  // the hand-overs this GPU runs; below sm_90 the mbarriers refused before a launch
+  std::vector<int> handovers{0};
+  if (sm90_or_newer()) {
+    handovers.push_back(1);
+  } else {
+    bool refused = false;
+    try {
+      gemm_q8_0_pass(W, K, dy, N, R, false, TL, 1);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    std::printf("  %-4s Q8_0 600 rows: the stages handed over by mbarriers refused below sm_90\n",
+                refused ? "ok" : "FAIL");
+    g_fail += !refused;
+  }
+  bool hands = true;
+  for (int mbar : handovers) {
+    CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+    gemm_q8_0_pass(W, K, dy, N, R, false, TL, mbar);
+    hands = hands && down(dy, want.size()) == got;
+    CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
+                  cudaMemcpyHostToDevice));
+    gemm_q8_0_pass(W, K, dy, N, R, true, TL, mbar);
+    hands = hands && down(dy, want.size()) == got_acc;
+  }
+  std::printf("  %-4s Q8_0 600 rows: the stages handed over by a barrier a span%s, the same bits, onto y or not\n",
+              hands ? "ok" : "FAIL", handovers.size() > 1 ? " and by mbarriers" : "");
+  g_fail += !hands;
+  // runs of K forced to 3 and 5 (of K's 12 windows): k_gemm_blocks_q8's bits at those runs, every configuration's
+  for (int runs : {3, 5}) {
+    Vec ref;
+    bool forced = true;
+    for (int cfg = 0; cfg < kBlocksQ8ConfigCount; ++cfg) {
+      if (!gemm_blocks_q8_cfg_compiled(W.dtype, cfg)) continue;
+      CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+      gemm_blocks_q8_cfg(cfg, W, K, dy, N, R, false, TL, -1, runs);
+      const Vec v = down(dy, want.size());
+      if (ref.empty()) ref = v;
+      forced = forced && v == ref;
+    }
+    for (int mbar : handovers) {
+      CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+      gemm_q8_0_pass(W, K, dy, N, R, false, TL, mbar, runs);
+      forced = forced && !ref.empty() && down(dy, want.size()) == ref;
+    }
+    std::printf("  %-4s Q8_0 600 rows in %d runs of K: k_gemm_blocks_q8's bits, either hand-over\n",
+                forced ? "ok" : "FAIL", runs);
+    g_fail += !forced;
+  }
+  // K of one span (128) and of a short one (64, two blocks); an odd count of columns into rows of an odd ldy from a y
+  // off 8 bytes: the float64 reference, and k_gemm_blocks_q8's bits from every configuration and either hand-over,
+  // onto y or not, the columns past N untouched
+  for (const auto& [n2, k2, ld2, off] : {std::tuple{1031, 64, 1033, 1}, std::tuple{1280, 128, 1280, 0}}) {
+    const int r2 = 300;
+    const auto f2 = random_blocks(bt, size_t(n2) * k2 / 32);
+    flyx_tensor_view v2 = view;
+    v2.shape[0] = n2;
+    v2.shape[1] = k2;
+    v2.data = f2.data();
+    v2.nbytes = f2.size();
+    BlockMat W2 = up_blocks(bt.dtype, f2, n2);
+    W2.q8 = true;
+    const Vec x2 = randv(size_t(r2) * k2);
+    Vec want2(size_t(r2) * n2);
+    ops::linear_a8(x2.data(), r2, k2, &v2, n2, want2.data());
+    const size_t span = size_t(r2) * ld2 + off;
+    const Vec yb = randv(span);
+    const std::vector<float> yb32(yb.begin(), yb.end());
+    float *dx2 = up(x2), *buf = dev<float>(span), *y2 = buf + off;
+    blocks_stage(dx2, k2, k2, r2, TL, true);
+    // the whole buffer after a GEMM onto it (from yb) or into it (bytes 0x55: a finite pattern the floats it leaves
+    // keep, compared as numbers)
+    auto into = [&](bool acc, auto&& gemm) {
+      if (acc) CK(cudaMemcpy(buf, yb32.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+      else CK(cudaMemset(buf, 0x55, span * sizeof(float)));
+      gemm(acc);
+      return down(buf, span);
+    };
+    const std::string tag = "Q8_0 " + std::to_string(r2) + " rows, N " + std::to_string(n2) + ", K " +
+                            std::to_string(k2) + ", ldy " + std::to_string(ld2) + (off ? ", y off 8 bytes" : "");
+    bool bits = gemm_q8_0_pass_takes(W2, k2, r2);
+    for (bool acc : {false, true}) {
+      const Vec ref = into(acc, [&](bool a) { gemm_q8_0_pass(W2, k2, y2, ld2, r2, a, TL); });
+      if (!acc) {
+        Vec got2(want2.size());
+        for (int r = 0; r < r2; ++r)
+          for (int c = 0; c < n2; ++c) got2[size_t(r) * n2 + c] = ref[off + size_t(r) * ld2 + c];
+        expect(tag, got2, want2, 2e-5);
+      }
+      for (int cfg = 0; cfg < kBlocksQ8ConfigCount; ++cfg)
+        if (gemm_blocks_q8_cfg_compiled(W2.dtype, cfg))
+          bits = bits && into(acc, [&](bool a) { gemm_blocks_q8_cfg(cfg, W2, k2, y2, ld2, r2, a, TL, 0, 0); }) == ref;
+      for (int mbar : handovers)
+        bits = bits && into(acc, [&](bool a) { gemm_q8_0_pass(W2, k2, y2, ld2, r2, a, TL, mbar); }) == ref;
+    }
+    CK(cudaGetLastError());
+    std::printf("  %-4s %s: k_gemm_blocks_q8's bits, either hand-over, onto y or not\n", bits ? "ok" : "FAIL",
+                tag.c_str());
+    g_fail += !bits;
+    CK(cudaFree(dx2));
+    CK(cudaFree(buf));
+    CK(cudaFree(const_cast<uint8_t*>(W2.data)));
+    CK(cudaFree(const_cast<uint16_t*>(W2.scales)));
+  }
   const int short_rows = kQ8_0PassRows - 1;  // k_gemm_blocks_q8's pass
   CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
   gemm_blocks(dx, K, W, K, dy, N, short_rows, false, TL);

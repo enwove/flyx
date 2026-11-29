@@ -1089,8 +1089,8 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
                const Launch& L, int pos_add, int window, const TreeRows* tree, CanvasKeys canvas,
                const float* sinks, FlashForms forms) {
   // Prefill (more causal rows than a round has): tensor cores, unless the options ask for the float32 kernel, a
-  // sliding window's too (gpt-oss's even layers: 58 -> 10 us a layer at 145 rows).  A canvas's rows read their keys
-  // through its map, which only the float32 kernels have.
+  // sliding window's too (gpt-oss's even layers at 145 rows, RTX PRO 6000: 10 us a layer, against 58 on the float32
+  // kernel).  A canvas's rows read their keys through its map, which only the float32 kernels have.
   FlashWindow one;
   one.sinks = sinks;
   one.sliding = window;
