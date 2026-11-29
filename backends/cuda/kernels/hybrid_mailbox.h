@@ -22,6 +22,7 @@ constexpr int kHybridMaxJobs = 8;   // experts one layer visit hands the CPU at 
 // A visit's CPU pairs: an expert takes a row at most once.
 constexpr int kHybridMaxPairs = kHybridMaxJobs * kHybridMaxRows;
 constexpr uint32_t kHybridRefused = 0x80000000u;  // ticket: the CPU did not compute this generation
+constexpr uint32_t kHybridWaitedLate = 0xffffffffu;  // HybridMailbox::waited_ns of an answer late or refused
 // The generation after `gen`: 31 bits, from 1, past 0x7fffffff back to 1 (0: a new mailbox, nothing rung), so a
 // refused ticket (gen | kHybridRefused) never equals an answered one however long a sequence decodes.  Unmasked, the
 // 2^31st visit's generation was its own refusal: a refusal then read as an answer, landing the mailbox's old sums.
@@ -44,7 +45,7 @@ struct HybridMailbox {
   alignas(64) int32_t dtype, K, N, jobs;   // the visit's block type, inputs, gate|up columns and jobs
   int32_t slot;                            // its layer's tuning slot (HybridPublish::slot)
   // The GPU's, once it has waited for a visit: its generation and how long it waited for the CPU's answer
-  // (0: the answer was there; the wait's bound: late or refused), for the CPU's online take (HybridPool::tune).
+  // (0: the answer was there; kHybridWaitedLate: late or refused), for the CPU's online take (HybridPool::tune).
   alignas(64) volatile uint32_t waited_gen, waited_ns;
   // Where the inputs and outputs start (bytes from the mailbox) and the outputs' row length in floats, fixed when the
   // mailbox is made for the widest layer it serves.

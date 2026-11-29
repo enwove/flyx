@@ -138,7 +138,7 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
       break;
     }
     if (ticket == (gen | kHybridRefused) || global_ns() - t0 > wait_ns) {
-      waited = wait_ns > 0xffffffffull ? 0xffffffffull : wait_ns;  // as long as it may: the CPU's take was too much
+      waited = kHybridWaitedLate;  // whatever the wait's bound: the CPU's take was too much
       break;
     }
 #if __CUDA_ARCH__ >= 700

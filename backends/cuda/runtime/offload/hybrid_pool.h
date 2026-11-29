@@ -32,7 +32,7 @@ class HybridTuner {
     uint64_t visits = 0, late = 0, slow = 0, raised = 0, lowered = 0, probes = 0;
     int low = 0, high = 0;  // the lowest and highest bias any slot reached
   };
-  static constexpr uint32_t kSlowNs = 20000, kLateNs = 1000000;
+  static constexpr uint32_t kSlowNs = 20000;
   static constexpr int kEarlyVisits = 8, kProbeMinMs = 50, kProbeMaxMs = 2000;
   // An answer's wait at `now_ns` for `slot`: true where its bias changed, to *bias.
   bool measured(int slot, uint32_t waited_ns, int64_t now_ns, int* bias);

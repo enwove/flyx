@@ -246,7 +246,7 @@ bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out) 
   t.last_ns = now;
   int bias = t.bias;
   ++stats_.visits;
-  if (waited_ns >= kLateNs) {  // late or refused: the CPU's share cost the round its wait
+  if (waited_ns == kHybridWaitedLate) {  // late or refused: the CPU's share cost the round its wait
     bias -= 2;
     t.early = 0;
     t.probe_ms = std::min<int64_t>(t.probe_ms * 2, kProbeMaxMs);

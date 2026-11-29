@@ -301,7 +301,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
                        (!(mode == HybridMode::wrap || mode == HybridMode::wrap_refused) || v.gen == 1) &&
                        // the wait recorded for the CPU's online take: this generation, waited for or not
                        (!handed || hb[size_t(i)].box->waited_gen == v.gen) &&
-                       (!handed || v.late == (hb[size_t(i)].box->waited_ns >= HybridTuner::kLateNs));
+                       (!handed || v.late == (hb[size_t(i)].box->waited_ns == kHybridWaitedLate));
     check(same && state, std::string("hybrid round ") + bt.name + " R=" + std::to_string(R) +
                              (fused ? " fused " : " raw ") + names[int(mode)] + ": the round's bits (CPU pairs " +
                              std::to_string(v.count) + ", late " + std::to_string(v.late) + ")");
@@ -386,12 +386,12 @@ void test_hybrid_gate_up() {
     for (int i = 0; i < HybridTuner::kEarlyVisits; ++i) raised += t.measured(5, 0, i * ms, &bias);
     const bool up = raised == 1 && t.bias(5) == 1 && bias == 1;
     const bool slow = t.measured(5, HybridTuner::kSlowNs + 1, 10 * ms, &bias) && t.bias(5) == 0;
-    const bool late = t.measured(5, 2000000, 11 * ms, &bias) && t.bias(5) == -2;
+    const bool late = t.measured(5, kHybridWaitedLate, 11 * ms, &bias) && t.bias(5) == -2;
     // The late answer doubled the probe interval to 100 ms: nothing at 60 ms on, one higher at 111 ms.
     const bool wait = t.probe(71 * ms).empty();
     const auto probed = t.probe(111 * ms);
     const bool probe = probed.size() == 1 && probed[0] == std::pair{5, -1} && t.bias(5) == -1 && t.bias(4) == 0;
-    for (int i = 0; i < 12; ++i) t.measured(6, 5000000, (200 + i) * ms, &bias);
+    for (int i = 0; i < 12; ++i) t.measured(6, kHybridWaitedLate, (200 + i) * ms, &bias);
     for (int i = 0; i < 12 * HybridTuner::kEarlyVisits; ++i) t.measured(7, 0, (300 + i) * ms, &bias);
     const bool bounded = t.bias(6) == -kHybridMaxJobs && t.bias(7) == kHybridMaxJobs;
     check(up && slow && late && wait && probe && bounded && t.stats().late == 13 && t.stats().slow == 1,
