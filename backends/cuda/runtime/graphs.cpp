@@ -82,6 +82,30 @@ bool conditional_bodies(cudaGraphNode_t node, unsigned* count, cudaGraph_t** gra
   return true;
 }
 
+// A copy node to or from host memory, page-locked or mapped for the device: priced at nothing past the graph's own
+// (`cuda_bench graphs`: 100 such copies, to the device, from it, or from mapped memory, take no more than a graph of
+// one node), where a copy between device buffers takes GraphPrices::copy.  By the copy's kind, else (cudaMemcpyDefault)
+// by where its pointers are; a node the driver says nothing of is priced as a device copy.
+bool host_copy(cudaGraphNode_t node) {
+  cudaMemcpy3DParms p{};
+  if (cudaGraphMemcpyNodeGetParams(node, &p) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  if (p.kind == cudaMemcpyHostToDevice || p.kind == cudaMemcpyDeviceToHost || p.kind == cudaMemcpyHostToHost)
+    return true;
+  if (p.kind != cudaMemcpyDefault) return false;
+  auto on_host = [](const void* ptr) {
+    cudaPointerAttributes a{};
+    if (!ptr || cudaPointerGetAttributes(&a, ptr) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    return a.type == cudaMemoryTypeHost;
+  };
+  return on_host(p.srcPtr.ptr) || on_host(p.dstPtr.ptr);
+}
+
 }  // namespace
 
 namespace {
@@ -132,7 +156,8 @@ void add_nodes(cudaGraph_t g, const GraphPrices& price, GraphSize& out) {
       out.bytes += price.kernel + kGraphParamCost * (params > kGraphParamBytes ? params - kGraphParamBytes : 0);
     } else if (type == cudaGraphNodeTypeMemcpy) {
       ++out.copies;
-      out.bytes += price.copy;
+      if (host_copy(node)) ++out.host_copies;
+      else out.bytes += price.copy;
     } else if (type == cudaGraphNodeTypeMemset) {
       ++out.sets;
       out.bytes += kGraphSetBytes;
@@ -222,7 +247,7 @@ size_t graph_keep(const flyx_seq& s, bool count) {
   auto* m = const_cast<flyx_bmodel*>(s.m);
   if (!m->opt.graphs) return 0;
   // What a round takes past its plan's count: other heads, the K/V in tiers, rounds that read low-bit copies.
-  size_t kernels = kGraphHeadNodes, copies = 0, others = 0;
+  size_t kernels = kGraphHeadNodes, others = 0, forks = 0;
   bool window = false;
   for (const KvBuf& b : s.kv) {
     kernels += b.vk ? kTierNodes : 0;
@@ -230,8 +255,18 @@ size_t graph_keep(const flyx_seq& s, bool count) {
   }
   if (s.kv_method == FLYX_KV_STRATA) {
     kernels += kStrataNodes * size_t(std::max(0, s.copies));
-    copies += kStrataCopyNodes * size_t(std::clamp(s.copy_host, 0, std::max(0, s.copies)));
+    // A copy in host memory through the copy ring, a chunk of the scan's splits at a time: past the first chunk
+    // another scan and another copy of the positions written since its DMA; each chunk's stage kernel where no DMA
+    // copies it (stage_dma=0); and, staged ahead, each chunk's two branches between the stage stream and the
+    // attention's (its DMA's to its scan, its scan's to the next DMA into its buffer).  Its DMA's copy nodes, from
+    // host memory, take nothing (graph_size: host_copy).
+    const size_t hosted = size_t(std::clamp(s.copy_host, 0, std::max(0, s.copies)));
+    const size_t chunks = size_t(std::max(1, s.copy_chunks_cap));
+    kernels += 2 * hosted * (chunks - 1) + (m->opt.stage_dma ? 0 : hosted * chunks);
+    if (m->opt.kernels.stage_ahead) forks += 2 * hosted * chunks;
   }
+  // a graph's first branch kGraphForkBytes (the plan's count may hold none), each other kGraphForkMoreBytes
+  const size_t fork_bytes = forks ? kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes : 0;
   const size_t page_n = s.page_spill_auto ? 0 : s.page_layers.size();
   if (page_n > 0) {
     kernels += 1 + page_n;  // kv_drain_pageable + extra claim/list/install kernel per pageable layer
@@ -248,18 +283,18 @@ size_t graph_keep(const flyx_seq& s, bool count) {
       // Auto mode may instantiate either all-pinned adaptive graphs or flat pageable graphs (up to s.copies layers).
       const size_t ad_branches = plan->adaptive() ? std::max<size_t>(1, plan->checkpoints.size()) : 1;
       const size_t round_pinned = g.bytes + (ad_branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
-                                  ad_branches * copies * m->graph_prices.copy + ad_branches * others * kGraphOtherBytes;
+                                  ad_branches * (others * kGraphOtherBytes + fork_bytes);
       const size_t page_k = s.copies > 0 ? 1 + size_t(s.copies) : 0;
       const size_t page_o = s.copies > 0 ? size_t(s.copies) : 0;
       const size_t round_paged = g.bytes + (kernels + page_k + kMtpWindowNodes * steps) * m->graph_prices.kernel +
-                                 copies * m->graph_prices.copy + (others + page_o) * kGraphOtherBytes;
+                                 (others + page_o) * kGraphOtherBytes + fork_bytes;
       round = std::max(round_pinned, round_paged);
     } else {
       const size_t branches = (plan->adaptive() && s.page_layers.empty())
                                   ? std::max<size_t>(1, plan->checkpoints.size())
                                   : 1;
       round = g.bytes + (branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
-              branches * copies * m->graph_prices.copy + branches * others * kGraphOtherBytes;
+              branches * (others * kGraphOtherBytes + fork_bytes);
     }
     room += round;
     most = std::max(most, round);

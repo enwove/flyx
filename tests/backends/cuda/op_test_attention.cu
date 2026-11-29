@@ -959,6 +959,67 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
     }
     verdict(same, "strata, a row alone: the same bits " + tag, same ? 0.0 : 2.0);
   }
+  {  // a copy in host memory read in chunks of the scan's splits (the copy ring, StrataChunks), its pairs' codes
+     // refined from the last chunk's buffer where it holds them (a copy in one chunk: all of them) and from the home in
+     // page-locked host memory before it: the partials, pair scores and output of the copy whole
+    KvRef home = kv;
+    home.kq = host_mapped(dkq, ncode);
+    home.vq = host_mapped(dvq, ncode);
+    home.kqs = host_mapped(dkqs, size_t(cap) * nkv);
+    home.vqs = host_mapped(dvqs, size_t(cap) * nkv);
+    const size_t outs = size_t(rows) * nh * hd, scores = size_t(rows) * nh * sc.lse_stride;
+    for (bool mma : {true, false}) {
+      KernelOptions options;
+      options.strata_mma = mma;
+      Launch launch = TL;
+      launch.opt = &options;
+      auto run = [&](const KvRef& at, const StrataChunks* chunks) {
+        CK(cudaMemset(part, 0, np * sizeof(float)));
+        CK(cudaMemset(sc.lse, 0x7f, scores * sizeof(__half)));
+        attention_strata(dqr, at, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots,
+                         launch, 0, nullptr, nullptr, {}, chunks);
+        std::vector<uint32_t> bits(outs + np + (scores + 1) / 2);
+        CK(cudaMemcpy(bits.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(bits.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(bits.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
+        return bits;
+      };
+      const auto whole = run(kv, nullptr);
+      const int splits = strata_scan_splits(slots, mma);
+      bool same = true;
+      for (int n : {1, 2, 8, 64}) {
+        if (n > splits) continue;
+        const StrataChunks chunks = chunked_copy(kv, nkv, cap, stored_words, ctx, rows, splits, n, TL.st);
+        same = same && run(home, &chunks) == whole;
+      }
+      verdict(same, std::string("strata, a copy in chunks of 1 to 64 splits: the same bits, ") +
+                        (mma ? "MMA " : "cores ") + tag, same ? 0.0 : 2.0);
+    }
+    for (const void* h : {static_cast<const void*>(home.kq), static_cast<const void*>(home.vq),
+                          static_cast<const void*>(home.kqs), static_cast<const void*>(home.vqs)})
+      CK(cudaFreeHost(const_cast<void*>(h)));
+  }
+  if (rows * G > 8) {  // a scan of rows over two warps' columns or more: the CTA-packed kernel (strata_cta2, 3 and 4
+                       // bits always) and a warp each, the same partials, pair scores and output bits
+    const size_t outs = size_t(rows) * nh * hd, scores = size_t(rows) * nh * sc.lse_stride;
+    auto run = [&](bool cta2) {
+      KernelOptions options;
+      options.strata_cta2 = cta2;
+      Launch launch = TL;
+      launch.opt = &options;
+      CK(cudaMemset(part, 0, np * sizeof(float)));
+      CK(cudaMemset(sc.lse, 0x7f, scores * sizeof(__half)));
+      attention_strata(dqr, kv, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots, launch);
+      std::vector<uint32_t> bits(outs + np + (scores + 1) / 2);
+      CK(cudaMemcpy(bits.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(bits.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(bits.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
+      return bits;
+    };
+    // (The default, CTA-packed where it applies, is the scan checked against float64 above.)
+    const bool same = run(true) == run(false);
+    verdict(same, "strata scan, CTA-packed and a warp each: the same bits " + tag, same ? 0.0 : 2.0);
+  }
   {  // every pair refined: the cache's attention.  The copy's attention is taken out as the scan sums it (q and p in
      // one binary16 part, 3e-3 as attention_rows_mma's) and the pairs' copy values put back as the correction sums
      // them (float32): the scan's rounding, scaled by the copy's mass over the cache's, twice the one part's limit.
@@ -1203,6 +1264,74 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8) {
   test_strata_layout(hd, nh, nkv, rows, ctx, bits, fp8, false);
   if (hd == 256 && bits == 3) test_strata_layout(hd, nh, nkv, rows, ctx, bits, fp8, true);
+}
+
+// A 2-bit copy's scan of the row counts rounds have (1 to 16), on the CTA-packed kernel (strata_cta2: two warps'
+// columns or more, 2 to 4 warps, a CTA along x or more: 10 and 12 rows of 3 query heads a KV head take CTAs of 4
+// warps, 12 two of them) and a warp each: the same partials, pair scores and output bits.
+// test_strata holds both against float64 at some of these shapes; here each row count, at a context that ends inside
+// a tile.
+void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx) {
+  seed("strata_cta2_rows", hd, nh, nkv, ctx);
+  constexpr int kMostRows = 16, bits = 2, slots = 64;
+  const int G = nh / nkv, ld = 2 * nh * hd + 2 * nkv * hd, total = ctx + kMostRows, cap = total + 16;
+  const int rot = hd < 64 ? hd : 64, words = strata_words(hd, bits);
+  const double scale = 1.0 / std::sqrt(hd);
+  Vec qkv = randv(size_t(total) * ld), qn = randv(hd, 0.2), kn = randv(hd, 0.2);
+  const size_t nv = size_t(cap) * nkv * hd, ncode = size_t(strata_positions(cap)) * nkv * words;
+  uint32_t *dkq = dev<uint32_t>(ncode), *dvq = dev<uint32_t>(ncode);
+  __half2 *dkqs = dev<__half2>(size_t(cap) * nkv), *dvqs = dev<__half2>(size_t(cap) * nkv);
+  const KvRef kv{dev<uint8_t>(nv), dev<uint8_t>(nv), dev<float>(size_t(cap) * nkv), dev<float>(size_t(cap) * nkv),
+                 dkq, dvq, dkqs, dvqs, bits, words, 0};
+  float *dqkv = up(qkv), *dqn = up(qn), *dkn = up(kn), *dq = dev<float>(size_t(total) * nh * hd);
+  attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, 1.0f, 1e-6f, 1e7, rot, nh, nkv, hd, total,
+            params(0), kPosPosition, false, dq, kv, 0);
+  StrataScratch sc;
+  sc.how.denom = 16;
+  sc.how.least = 1;
+  sc.lse_stride = ((cap + 1) / 2 + 7) / 8 * 8;
+  sc.sel_stride = std::max(1, (cap + 1) / 2);
+  sc.chunks = std::clamp((sc.lse_stride + kStrataSelChunk - 1) / kStrataSelChunk, 1, kStrataSelChunks);
+  const int n = kMostRows;
+  sc.lse = dev<__half>(size_t(n) * nh * sc.lse_stride);
+  sc.sel = dev<int>(size_t(n) * nkv * sc.sel_stride);
+  sc.sel_n = dev<int>(size_t(n) * nkv);
+  sc.cand = dev<int>(size_t(n) * nkv * sc.chunks * sc.sel_stride);
+  sc.cand_key = dev<uint32_t>(size_t(n) * nkv * sc.chunks * sc.sel_stride);
+  sc.cand_n = dev<int>(size_t(n) * nkv * sc.chunks);
+  sc.gathered = dev<int>(size_t(n) * nkv * sc.chunks * sc.sel_stride);
+  sc.gathered_key = dev<uint32_t>(size_t(n) * nkv * sc.chunks * sc.sel_stride);
+  sc.delta = dev<float>(size_t(n) * nkv * kStrataSlices * G * (2 * hd + 1));
+  sc.qr = dev<float>(size_t(n) * nh * hd);
+  const size_t np = attention_partial_floats(n, nh, hd, slots);
+  float *part = dev<float>(np), *dout = dev<float>(size_t(n) * nh * hd);
+  DevParams* P = params(ctx);
+  bool same = true;
+  std::string rows_seen;
+  for (const int rows : {1, 2, 3, 4, 6, 8, 10, 12, 16}) {
+    const size_t outs = size_t(rows) * nh * hd, scores = size_t(rows) * nh * sc.lse_stride;
+    auto run = [&](bool cta2) {
+      KernelOptions options;
+      options.strata_cta2 = cta2;
+      Launch launch = TL;
+      launch.opt = &options;
+      CK(cudaMemset(part, 0, np * sizeof(float)));
+      CK(cudaMemset(sc.lse, 0x7f, scores * sizeof(__half)));
+      attention_strata(dq + size_t(ctx) * nh * hd, kv, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout,
+                       nh * hd, part, slots, launch);
+      std::vector<uint32_t> bits_out(outs + np + (scores + 1) / 2);
+      CK(cudaMemcpy(bits_out.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(bits_out.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(bits_out.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
+      return bits_out;
+    };
+    const bool ok = run(true) == run(false);
+    same = same && ok;
+    rows_seen += (rows_seen.empty() ? "" : ",") + std::to_string(rows) + (ok ? "" : "!");
+  }
+  std::printf("  %-4s strata 2-bit scan, CTA-packed and a warp each, rows %s: the same bits (hd %d G %d ctx %d)\n",
+              same ? "ok" : "FAIL", rows_seen.c_str(), hd, G, ctx);
+  if (!same) ++g_fail;
 }
 
 void test_pageable_kv_ops() {

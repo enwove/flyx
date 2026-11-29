@@ -1078,16 +1078,48 @@ void test_images(const std::filesystem::path& dir, TinySpec spec, const std::str
     for (bool sampled : {false, true}) {
       Session decode(engine.get());
       if (!decode.init(&why)) throw std::runtime_error(why);
-      if (sampled) gen.sampling = {0.75f, 0.9f, 20, 42, 0.4f, 0.15f};
+      GenerateRequest rq = gen;
+      if (sampled) rq.sampling = {0.75f, 0.9f, 20, 42, 0.4f, 0.15f};
       GenerateResult result;
       std::vector<int32_t> tokens;
-      if (generate(decode, gen, [&](std::string_view, const int32_t* ids, int count) {
+      if (generate(decode, rq, [&](std::string_view, const int32_t* ids, int count) {
             tokens.insert(tokens.end(), ids, ids + count);
             return true;
           }, &result, &why) != 0) throw std::runtime_error(why);
       if (!speculative) plain[sampled] = tokens;
       check(tokens.size() == 6 && tokens == plain[sampled],
             sampled ? "multimodal sampled plain and DSpark agree" : "multimodal greedy plain and DSpark agree");
+    }
+    // Identical multimodal prompt replays prompt-end head under new sampling; changed image hash invalidates replay.
+    {
+      Session reuse(engine.get());
+      if (!reuse.init(&why)) throw std::runtime_error(why);
+      GenerateResult r0, r1, r2;
+      std::vector<int32_t> t0, t1, t2, t2_fresh;
+      auto run = [&](Session& s, const GenerateRequest& rq, std::vector<int32_t>* out, GenerateResult* res) {
+        if (generate(s, rq, [&](std::string_view, const int32_t* ids, int count) {
+              out->insert(out->end(), ids, ids + count);
+              return true;
+            }, res, &why) != 0) throw std::runtime_error(why);
+      };
+      run(reuse, gen, &t0, &r0);
+      GenerateRequest rq_samp = gen;
+      rq_samp.sampling = {0.75f, 0.9f, 20, 42, 0.4f, 0.15f};
+      run(reuse, rq_samp, &t1, &r1);
+      check(r1.usage.reused_tokens == int(gen.prompt.size()) && t1 == plain[1],
+            "multimodal repeated prompt replays head with new sampling (" + std::to_string(r1.usage.reused_tokens) +
+                "/" + std::to_string(gen.prompt.size()) + ")");
+      GenerateRequest rq_other_img = gen;
+      rq_other_img.media_spans[0].sha256[0] ^= 0xff;
+      for (float& f : rq_other_img.prompt_embeds) f *= -0.5f;
+      run(reuse, rq_other_img, &t2, &r2);
+      Session fresh_img(engine.get());
+      if (!fresh_img.init(&why)) throw std::runtime_error(why);
+      GenerateResult r2f;
+      run(fresh_img, rq_other_img, &t2_fresh, &r2f);
+      check(r2.usage.reused_tokens < int(gen.prompt.size()) && t2 == t2_fresh,
+            "multimodal changed image invalidates prompt-end replay (" + std::to_string(r2.usage.reused_tokens) +
+                "/" + std::to_string(gen.prompt.size()) + ")");
     }
   }
   if (backend == "cuda") {
@@ -1583,9 +1615,50 @@ int main(int argc, char** argv) {
       check(first.reused == 0 && first.passes == std::vector<int>{0, 32, 56} && unmarked.passes == first.passes &&
                 same_tokens(first.tokens, unmarked.tokens),
             "a boundary at the prompt's end adds no prefill pass and moves none (" + backend + ")");
-      check(again.reused == 32 && again.passes == std::vector<int>{32, 56} && same_tokens(again.tokens, first.tokens),
-            "a prompt asked again runs its last pass again (" + std::to_string(again.reused) + " of " +
-                std::to_string(longer.size()) + " reused), the same tokens (" + backend + ")");
+      check(again.reused == int(longer.size()) && again.passes == std::vector<int>{int(longer.size())} &&
+                same_tokens(again.tokens, first.tokens),
+            "a prompt asked again replays its head from the prompt-end checkpoint (" + std::to_string(again.reused) +
+                " of " + std::to_string(longer.size()) + " reused), the same tokens (" + backend + ")");
+      {
+        auto ask_sampled = [&](Session& sess, const SamplingParams& sp) {
+          Asked a;
+          GenerateRequest req;
+          req.prompt = longer;
+          req.max_new_tokens = 12;
+          req.ignore_eos = true;
+          req.sampling = sp;
+          req.checkpoints = {int32_t(longer.size())};
+          req.on_prefill = [&](int done, int) { a.passes.push_back(done); };
+          GenerateResult res;
+          std::string gerr;
+          if (generate(sess, req,
+                       [&](std::string_view, const int32_t* ids, int cnt) {
+                         a.tokens.insert(a.tokens.end(), ids, ids + cnt);
+                         return true;
+                       },
+                       &res, &gerr) != 0)
+            throw std::runtime_error("generate: " + gerr);
+          a.reused = res.usage.reused_tokens;
+          return a;
+        };
+        const SamplingParams sp{0.9f, 0.9f, 16, 777, 0.5f, 0.25f};
+        Session fresh_sp(e.get());
+        if (!fresh_sp.init(&serr)) throw std::runtime_error("session init: " + serr);
+        const Asked got_sp = ask_sampled(s, sp), want_sp = ask_sampled(fresh_sp, sp);
+        check(got_sp.reused == int(longer.size()) && got_sp.passes == std::vector<int>{int(longer.size())} &&
+                  same_tokens(got_sp.tokens, want_sp.tokens),
+              "inkling2 prompt-end replay with changed sampling/penalties matches fresh (" + backend + ")");
+
+        // Editing the last token after prompt-end replays must still reuse the before_last pass boundary (32 of 56).
+        std::vector<int32_t> edited_last = longer;
+        edited_last.back() = (edited_last.back() + 1) % e->model().desc().vocab;
+        Session fresh_ed(e.get());
+        if (!fresh_ed.init(&serr)) throw std::runtime_error("session init: " + serr);
+        const Asked got_ed = ask(s, edited_last, false, false), want_ed = ask(fresh_ed, edited_last, false, false);
+        check(got_ed.reused == 32 && same_tokens(got_ed.tokens, want_ed.tokens),
+              "inkling2 end-edited prompt still reuses before_last checkpoint (" + std::to_string(got_ed.reused) +
+                  " of " + std::to_string(edited_last.size()) + " reused, " + backend + ")");
+      }
 
       // A question that ends where its prompt does (one pass here: no pass start to keep): the checkpoint at its end
       // is the question's, kept through the turns that follow, six of them with a checkpoint each at its own end

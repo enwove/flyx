@@ -15,6 +15,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "backends/cuda/kernels/block_layout.h"
@@ -154,6 +155,8 @@ struct KernelOptions {
                               // past the device's part of the K/V)
   int strata_grid = 0;        // the low-bit copy's grid (KvRef::grid)
   bool strata_mma = true;     // the copy's scan on tensor cores (false: the float32 kernel, for measurement)
+  bool strata_cta2 = true;    // ... a 2-bit copy's of rows over two warps' columns or more on the CTA-packed kernel
+                              // (head dims 128 and 256; false: a warp each), as 3 and 4 bits are.  Same bits
   bool stage_ahead = true;    // K/V in tiers: a cache's positions in host memory copied to its staging beside the
                               // layers before its attention, two stagings taking turns (flyx_seq::stage_begin)
   int stage_blocks = 4;       // ... by this many blocks (kv_stage): fewer leave the bus idle, more take SMs from the
@@ -1168,10 +1171,35 @@ struct RelStrata {
   const float* sink = nullptr;  // [rows, ld_sink] per-query virtual sink logit
   int ld_sink = 0;
 };
+// A low-bit copy read a chunk of the scan's key splits at a time from device buffers (a copy in host memory: the
+// session's copy ring, runtime/tiers.cpp): chunk c is splits [split[c], split[c + 1]) of the scan's
+// strata_scan_splits(slots, ...), its codes and grids `view[c]` addressed by absolute position: positions from lo[c]
+// (a multiple of 32; INT_MAX: none) to its splits' last key are there.  before(c) runs on the attention's stream
+// before the chunk's scan is launched (the chunk's copy there), after(c) after it (its buffer free for another), and
+// for the last chunk after the pairs refined: they read the codes and grids of positions from lo[n - 1] on in its view
+// (a copy whole in one chunk: every pair's), the others' from `kv` (the home).  The scan's splits, their keys and
+// their order are the copy whole's, and a pair's codes are the same wherever they are read, so are its bits (rule 4).
+constexpr int kStrataMaxChunks = 64;
+struct StrataChunks {
+  struct View {
+    uint32_t *kq = nullptr, *vq = nullptr;
+    __half2 *kqs = nullptr, *vqs = nullptr;
+  };
+  int n = 0;
+  int split[kStrataMaxChunks + 1] = {};
+  int lo[kStrataMaxChunks] = {};
+  View view[kStrataMaxChunks] = {};
+  std::function<void(int)> before, after;
+};
+// The splits the scan of a round's strata attention takes of `slots`: the tensor-core scan all of them, the float32 one
+// (KernelOptions::strata_mma false: measurement) kAttnCoresSplits at most.
+inline int strata_scan_splits(int slots, bool mma) {
+  return mma || slots < kAttnCoresSplits ? slots : kAttnCoresSplits;
+}
 void attention_strata(const float* q, KvRef kv, const StrataScratch& scratch, int nh, int nkv, int hd, int rows,
                       float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
                       float* partial, int slots, const Launch& L, int from = 0, cudaEvent_t second_ready = nullptr,
-                      const DevParams* P_hot = nullptr, RelStrata rel = {});
+                      const DevParams* P_hot = nullptr, RelStrata rel = {}, const StrataChunks* chunks = nullptr);
 bool strata_supported(int nh, int nkv, int hd, int bits);
 int strata_words(int hd, int bits);  // 32-bit words of codes a position and head (StrataLayout)
 

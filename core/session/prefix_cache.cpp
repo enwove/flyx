@@ -189,8 +189,12 @@ void PrefixCache::cache_room(uint64_t pending_host, const SnapshotStore::Entry* 
 Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vector<int32_t>& prompt,
                               const std::vector<interfaces::MediaSpan>& media, Choice* choice, std::string* err) {
   const auto& plan = max_ == 1 ? e_->full_session() : requested;
-  auto restore = [&]() {
-    return store_ && !prompt.empty() ? store_->find(prompt, prompt.size() - 1, 0, &media) : nullptr;
+  auto restore = [&]() -> const SnapshotStore::Entry* {
+    if (!store_ || prompt.empty()) return nullptr;
+    if (e_->api()->replay_head)
+      if (const auto* end = store_->find(prompt, prompt.size(), prompt.size() - 1, &media, /*require_head=*/true))
+        return end;
+    return store_->find(prompt, prompt.size() - 1, 0, &media);
   };
   auto park = [&](auto victim) {
     if (store_ && store_->keeps() && victim->s->resident_tokens()) {

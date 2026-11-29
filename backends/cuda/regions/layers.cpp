@@ -169,12 +169,15 @@ void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, boo
   }
 }
 
-void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
-                 const KernelOptions& ko, bool x16) {
+void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16) {
+  const int H = h.hidden;
+  if (!h.norm.w) CK(cudaMemcpyAsync(dst, v.b.x + size_t(r0) * H, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, v.L.st));
+  else if (x16) rmsnorm(x16_of(v) + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
+  else rmsnorm(v.b.x + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
+}
+
+void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko) {
   const int H = h.hidden, V = h.vocab;
-  if (!h.norm.w) CK(cudaMemcpyAsync(v.b.h, v.b.x + size_t(r0) * H, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, v.L.st));
-  else if (x16) rmsnorm(x16_of(v) + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, v.b.h, H, n, H, v.L.st);
-  else rmsnorm(v.b.x + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, v.b.h, H, n, H, v.L.st);
   if (h.w8 && n <= 16 && ko.head_fp8) {  // option head_fp8: the copy's scores
     gemm_fp8_skinny(v.b.h, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
   } else if (h.cert && n <= 16 && cert && !ko.row_gemms) {  // option head_cert
@@ -187,6 +190,12 @@ void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert,
   } else {
     gemm(v.b.h, H, h.w, V, H, v.logits, V, n, false, v.L);
   }
+}
+
+void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
+                 const KernelOptions& ko, bool x16) {
+  head_norm(h, v, r0, n, v.b.h, x16);
+  head_gemm(h, v, n, cert, cs, ko);
 }
 
 // A block drafter's rows (tok) embedded from the target's table, then its norm where it has one: out (tmp: scratch).
@@ -778,6 +787,15 @@ void lora_up_any(const RowView& rv, const Adapters& l, const LoraUp& up, float* 
   if (round_adapters(R, L)) lora_up(rv.b.lora, ldu, l.rank, l.scale, up, y, ldy, R, L);
   else lora_up_rows(rv.b.lora, ldu, l.rank, l.scale, up, y, ldy, R, L);
 }
+// A wide round's 16 rows at a time over a copy in host memory of one chunk (flyx_seq::copy_chunks for all of the
+// round's rows): the first 16 wait for it and copy the positions written since, the last give its buffer back, the
+// others read it as it is.  The same chunk, splits and keys every time: the bits of one copied for each.
+StrataChunks wide_strip(const StrataChunks& all, bool first, bool last) {
+  StrataChunks c = all;
+  if (!first) c.before = [](int) {};
+  if (!last) c.after = [](int) {};
+  return c;
+}
 }  // namespace
 
 void lora_begin(const RowView& rv, const bf16* a, int n, const float* x, int ldx, int K, int R, int ldu,
@@ -874,7 +892,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   const bool stage_strata =
       !ps.round && !tree && rv.b.act && kb.kq && kb.kq_host && kb.kq == kb.kq_host && kb.ring == 0 &&
       R >= 16 && (R & 15) == 0 && (s->position & 15) == 0;
-  const bool stage_grids = kb.copy_slot >= 0;  // copy_slot < 0 keeps kqs/vqs directly on device
+  const bool stage_grids = kb.copy_hosted;  // a copy on the device keeps kqs/vqs there
   const size_t q_words = size_t(R) * size_t(nkv) * size_t(kb.words);
   const size_t grid_cnt = size_t(R) * size_t(nkv);
   const size_t need_bytes =
@@ -949,26 +967,33 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // A round reads the low-bit copy, a few positions the cache; about the switch, its rows replace
   // exact attention's at the switch and past it.
   if (ps.reads_copy(kb)) {
-    const bool only = ps.reads_copy_only(kb);
-    const cudaEvent_t full = only ? s->copy_before(kb, R, st, true) : nullptr;
+    s->check_strata_rows(R);
+    // A copy in host memory, in a round that reads only the copy: its chunks through the copy ring.
+    const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
+    StrataChunks chunks;
     const float scale = 1.f / std::sqrt(float(hd));
     const int from = ps.strata == kStrataBoth ? s->strata_from : 0;
     if (R <= FLYX_MAX_ROWS) {
-      attention_strata(rv.b.qbuf, kb.copy_read(only), s->strata, nh, nkv, hd, R, scale, s->P,
+      if (chunked) s->copy_chunks(kb, s->P, R, st, &chunks);
+      attention_strata(rv.b.qbuf, kb.ref(), s->strata, nh, nkv, hd, R, scale, s->P,
                        a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, split ? nullptr : rv.b.act, nh * hd,
-                       rv.b.part, kRoundSplits, L, from, full);
+                       rv.b.part, kRoundSplits, L, from, nullptr, nullptr, {}, chunked ? &chunks : nullptr);
     } else {  // a wide round (generic: float32 out): 16 rows at a time, each as a round's rows at its own position
       const size_t q_row = size_t(nh) * hd;
+      const bool once = chunked && s->copy_plan.n == 1;
+      if (once) s->copy_chunks(kb, s->P, R, st, &chunks);
       for (int a0 = 0; a0 < R; a0 += FLYX_MAX_ROWS) {
         const int k = std::min(FLYX_MAX_ROWS, R - a0);
         shift_params(s->P, s->P_shift, a0, st);
-        attention_strata(rv.b.qbuf + a0 * q_row, kb.copy_read(only), s->strata, nh, nkv, hd, k, scale, s->P_shift,
+        StrataChunks strip;
+        if (once) strip = wide_strip(chunks, a0 == 0, a0 + k >= R);
+        else if (chunked) s->copy_chunks(kb, s->P_shift, k, st, &strip);
+        attention_strata(rv.b.qbuf + a0 * q_row, kb.ref(), s->strata, nh, nkv, hd, k, scale, s->P_shift,
                          a.gate ? rv.b.proj + size_t(a0) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
-                         rv.b.act + a0 * q_row, nh * hd, rv.b.part, kRoundSplits, L, from, a0 == 0 ? full : nullptr,
-                         s->P);
+                         rv.b.act + a0 * q_row, nh * hd, rv.b.part, kRoundSplits, L, from, nullptr, s->P, {},
+                         chunked ? &strip : nullptr);
       }
     }
-    if (only) s->stage_after(kb, st);
   }
   if (a.lora) lora_begin(rv, a.lora.a_out, a.lora.rank, rv.b.act, nh * hd, nh * hd, R, ldu, L);
   if (x16) {
@@ -1478,7 +1503,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   const bool stage_strata =
       !ps.round && rv.b.act && kb.kq && kb.kq_host && kb.kq == kb.kq_host && kb.ring == 0 && R >= 16 && (R & 15) == 0 &&
       (s->position & 15) == 0;
-  const bool stage_grids = kb.copy_slot >= 0;
+  const bool stage_grids = kb.copy_hosted;
   const size_t q_words = size_t(R) * size_t(nkv) * size_t(kb.words);
   const size_t grid_cnt = size_t(R) * size_t(nkv);
   const size_t need_bytes =
@@ -1536,29 +1561,36 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
   }
   if (ps.reads_copy(kb)) {
-    const bool only = ps.reads_copy_only(kb);
-    const cudaEvent_t full = only ? s->copy_before(kb, R, st, true) : nullptr;
+    s->check_strata_rows(R);
+    // A copy in host memory, in a round that reads only the copy: its chunks through the copy ring.
+    const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
+    StrataChunks chunks;
     const float scale = 1.f / std::sqrt(float(hd));
     const int from = ps.strata == kStrataBoth ? s->strata_from : 0;
     if (R <= FLYX_MAX_ROWS) {
       rel_bias_table(rv.b.rel_q, a.rel_bias, nh, dr, a.rel_extent, R, rv.b.rel_btab, st);
       const RelStrata rel{rv.b.rel_btab, a.rel_extent, rv.b.sink, nh};
-      attention_strata(rv.b.qbuf, kb.copy_read(only), s->strata, nh, nkv, hd, R, scale, s->P, rv.b.proj + q_dim,
-                       rv.ld_proj, split ? nullptr : rv.b.act, q_dim, rv.b.part, kRoundSplits, L, from, full, nullptr,
-                       rel);
+      if (chunked) s->copy_chunks(kb, s->P, R, st, &chunks);
+      attention_strata(rv.b.qbuf, kb.ref(), s->strata, nh, nkv, hd, R, scale, s->P, rv.b.proj + q_dim, rv.ld_proj,
+                       split ? nullptr : rv.b.act, q_dim, rv.b.part, kRoundSplits, L, from, nullptr, nullptr, rel,
+                       chunked ? &chunks : nullptr);
     } else {
       const size_t q_row = size_t(q_dim), rq_row = size_t(nh) * dr;
+      const bool once = chunked && s->copy_plan.n == 1;
+      if (once) s->copy_chunks(kb, s->P, R, st, &chunks);
       for (int a0 = 0; a0 < R; a0 += FLYX_MAX_ROWS) {
         const int k = std::min(FLYX_MAX_ROWS, R - a0);
         shift_params(s->P, s->P_shift, a0, st);
         rel_bias_table(rv.b.rel_q + a0 * rq_row, a.rel_bias, nh, dr, a.rel_extent, k, rv.b.rel_btab, st);
         const RelStrata rel{rv.b.rel_btab, a.rel_extent, rv.b.sink + size_t(a0) * nh, nh};
-        attention_strata(rv.b.qbuf + a0 * q_row, kb.copy_read(only), s->strata, nh, nkv, hd, k, scale, s->P_shift,
+        StrataChunks strip;
+        if (once) strip = wide_strip(chunks, a0 == 0, a0 + k >= R);
+        else if (chunked) s->copy_chunks(kb, s->P_shift, k, st, &strip);
+        attention_strata(rv.b.qbuf + a0 * q_row, kb.ref(), s->strata, nh, nkv, hd, k, scale, s->P_shift,
                          rv.b.proj + size_t(a0) * rv.ld_proj + q_dim, rv.ld_proj, rv.b.act + a0 * q_row, q_dim,
-                         rv.b.part, kRoundSplits, L, from, a0 == 0 ? full : nullptr, s->P, rel);
+                         rv.b.part, kRoundSplits, L, from, nullptr, s->P, rel, chunked ? &strip : nullptr);
       }
     }
-    if (only) s->stage_after(kb, st);
   }
 
   if (split || q8_out) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);

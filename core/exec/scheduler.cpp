@@ -216,6 +216,10 @@ bool Scheduler::load(std::string* err) {
   if (const int rows = engine_->budget().declined_pair_host_rows)
     log::info("flyx: preserving the full-context GPU prefix: a second full session would move %d exact rows "
               "before the Strata switch to host memory; --sessions 2 allows that trade", rows);
+  if (const int copies = engine_->budget().declined_pair_copies)
+    log::info("flyx: keeping the Strata copies on the GPU: a second full session would move the copies of %d more "
+              "layers to host memory, read over the bus every round past the switch; --sessions 2 allows that trade",
+              copies);
   log::info("flyx: up to %d resident sessions, %d at full context", wanted,
             std::min(wanted, engine_->sessions_that_fit()));
   const uint64_t credit = eo_.kv_ram < 0 ? store_.reserved() : 0;

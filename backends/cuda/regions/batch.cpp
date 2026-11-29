@@ -110,11 +110,16 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
                 v.L);
     }
     if (ps.reads_copy(kb)) {
-      const bool stage_copy = ps.reads_copy_only(kb) && (!s->uses_shared_prefill() || s->copy_dev);
-      if (stage_copy) s->copy_before(kb, ps.rows, st);  // a copy in host memory, all of it
-      attention_strata(q, kb.copy_read(stage_copy), s->strata, nh, nkv, hd, ps.rows, 1.f / std::sqrt(float(hd)), s->P,
+      s->check_strata_rows(ps.rows);
+      // A copy in host memory through the copy ring, its chunks copied on the batch's stream; where the ring is the
+      // shared prefill memory another session holds (copy_dev false), read where it is.
+      const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted && (!s->uses_shared_prefill() || s->copy_dev);
+      StrataChunks chunks;
+      if (chunked) s->copy_chunks(kb, s->P, ps.rows, st, &chunks);
+      attention_strata(q, kb.ref(), s->strata, nh, nkv, hd, ps.rows, 1.f / std::sqrt(float(hd)), s->P,
                        a.gate ? proj + w : nullptr, v.ld_proj, v.b.act + size_t(bp.first[i]) * w, w, v.b.part,
-                       kRoundSplits, v.L, ps.strata == kStrataBoth ? s->strata_from : 0);
+                       kRoundSplits, v.L, ps.strata == kStrataBoth ? s->strata_from : 0, nullptr, nullptr, {},
+                       chunked ? &chunks : nullptr);
     }
   }
   if (a.lora) lora_begin(v, a.lora.a_out, a.lora.rank, v.b.act, w, w, R, ldu, v.L);

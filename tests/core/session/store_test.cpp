@@ -299,6 +299,50 @@ int main() {
     check(saved && store.load(&api, &restored, *saved, 0, &why) == source.pos && restored.rows == prefix,
           "and restores its exact rows");
   }
+  {
+    // Equal-length tie-break in SnapshotStore::find: a newer equal-length entry (e.g., RAM over an older disk-chain
+    // entry) still wins when both lack or both have a prompt-end head, while a head-bearing entry beats a non-head
+    // entry of the same length regardless of order.
+    flyx::SnapshotStore store(16384, 4096);
+    std::string why;
+    if (!store.set_disk(flyx::os::from_path(dir), 30000, &why)) return 1;
+    source.pos = 400;
+    const std::vector<int32_t> p1(source.rows.begin(), source.rows.begin() + source.pos);
+    uint64_t tip1 = 0;
+    check(store.put(&api, &source, 0, p1, &why, {.disk_tip = &tip1, .has_head = false}),
+          "tie-break: older non-head disk-chain entry");
+    check(store.put(&api, &source, 0, p1, &why, {.has_head = false}),
+          "tie-break: newer non-head RAM entry of equal prefix");
+    const auto* f1 = store.find(p1, p1.size(), 0);
+    check(f1 && f1->disk_id == 0 && !f1->has_head,
+          "tie-break (false/false): newer RAM entry beats older disk-chain entry");
+
+    ++source.rows.front();
+    const std::vector<int32_t> p2(source.rows.begin(), source.rows.begin() + source.pos);
+    uint64_t tip2 = 0;
+    check(store.put(&api, &source, 0, p2, &why, {.disk_tip = &tip2, .has_head = true}),
+          "tie-break: older head-bearing disk-chain entry");
+    check(store.put(&api, &source, 0, p2, &why, {.has_head = false}),
+          "tie-break: newer non-head RAM entry of equal prefix");
+    const auto* f2 = store.find(p2, p2.size(), 0, nullptr, false);
+    const auto* f2_req = store.find(p2, p2.size(), 0, nullptr, true);
+    check(f2 && f2->disk_id == tip2 && f2->has_head && f2_req == f2,
+          "tie-break (true/false): head-bearing entry beats newer non-head entry");
+
+    check(store.put(&api, &source, 0, p2, &why, {.has_head = true}),
+          "tie-break: newer head-bearing RAM entry upgrades equal prefix");
+    const auto* f3 = store.find(p2, p2.size(), 0, nullptr, false);
+    const auto* f3_req = store.find(p2, p2.size(), 0, nullptr, true);
+    check(f3 && f3->disk_id == 0 && f3->has_head && f3_req == f3,
+          "tie-break (true/true): newer head-bearing RAM entry beats older head-bearing disk-chain entry");
+
+    check(store.put(&api, &source, 0, p2, &why, {.has_head = false}),
+          "tie-break: later non-head RAM put does not downgrade existing head-bearing RAM entry");
+    const auto* f4 = store.find(p2, p2.size(), 0, nullptr, true);
+    check(f4 && f4->disk_id == 0 && f4->has_head,
+          "tie-break: head-bearing RAM entry preserved after non-head put");
+    --source.rows.front();
+  }
   fs::remove(dir);
   return flyx::test::finish("snapshot_store_test");
 }

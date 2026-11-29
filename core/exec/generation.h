@@ -259,6 +259,7 @@ class Generation {
   bool due_keep_ = false;          // that checkpoint is the kept one (keep_)
   bool end_keep_ = false;          // the last pass crossed keep_, or keep_ is the prompt's end: the checkpoint after
                                    // the first token is the kept one
+  bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
   // reply
   int emitted_ = 0;                // tokens counted against max_new
   int finish_ = 0;                 // flyx_finish_reason once the reply has ended

@@ -210,6 +210,8 @@ struct Ckpt {
   std::vector<Vec> S, conv;
   std::vector<Vec> sc;
   Vec ring_h;  // the ring's vector at pos - 1 (the MTP / DSpark drafter's next input)
+  bool has_head = false;
+  Vec head_h;  // post-norm pre-head hidden vector at pos (for replay_head)
 };
 
 struct RefSeq {
@@ -223,6 +225,8 @@ struct RefSeq {
   int rope_delta = 0;                  // ABI 44: scalar MRoPE decode offset (0 for text-only)
   int32_t prev_pos3d[3] = {0, 0, 0};   // last prefill token's 3D pos (for cross-chunk MTP row 0)
   int prev_pos3d_at = -1;              // sequence position that prev_pos3d corresponds to (-1: none)
+  Vec head_h;                          // saved post-norm pre-head hidden vector at head_pos
+  int head_pos = -1;                   // sequence position head_h was captured for (-1: none)
   Vec head_logits;  // the head's rows of the last pass, vocab each (logits())
   bool stopped = false;
   std::deque<flyx_round_result> ring;
@@ -277,6 +281,7 @@ void reset_state(RefSeq* s) {
   s->round = 0;
   s->rope_delta = 0;
   s->prev_pos3d_at = -1;
+  s->head_pos = -1;
   s->stopped = false;
 }
 
@@ -848,6 +853,23 @@ void count_token(RefSeq* s, int32_t t) {
   if (!penalized(s->gen)) return;
   if (s->counts.empty()) s->counts.assign(size_t(s->m->vocab), 0);
   ++s->counts[size_t(t)];
+}
+
+// Evaluate a single post-norm pre-head hidden vector through the output head and sampler.
+int32_t head_sample_one(RefSeq* s, const flyx_head_block& B, const double* hn, int dst_row, int64_t sample_pos) {
+  const int H = B.hidden, V = B.vocab_out > 0 ? B.vocab_out : B.vocab;
+  Vec logits(V);
+  lin(s->m, B.w, hn, 1, H, V, logits.data(), 1);
+  if (B.softcap > 0.f)
+    for (int v = 0; v < V; ++v) logits[size_t(v)] = softcap(logits[size_t(v)], double(B.softcap));
+  if (s->head_logits.size() < size_t(dst_row + 1) * V) s->head_logits.resize(size_t(dst_row + 1) * V);
+  std::copy(logits.begin(), logits.end(), s->head_logits.begin() + ptrdiff_t(dst_row) * V);
+  std::vector<int> counts;
+  if (penalized(s->gen)) {
+    counts = s->counts;
+    counts.resize(size_t(V), 0);
+  }
+  return sample_token(logits.data(), V, s->gen, sample_pos, s->gen.mask, counts.empty() ? nullptr : counts.data());
 }
 
 // round: rows after the first read drafts, which count as the reply for the rows after them.
@@ -1673,7 +1695,12 @@ void run_nodes(RefPlan* p, RefSeq* s) {
           case FLYX_BLOCK_MOE: moe_ffn(s, b->moe, p->phase == FLYX_PHASE_ROUND); break;
           case FLYX_BLOCK_HEAD:
             if (n.arg0) {
-              if (s->sample_last) head_rows(s, b->head, s->rows - 1, s->rows, false);
+              const int r = s->rows - 1;
+              s->head_h.resize(size_t(b->head.hidden));
+              norm(s->m, b->head.norm, &s->x[size_t(r) * size_t(b->head.hidden)], b->head.hidden, s->head_h.data());
+              s->head_pos = s->start + s->rows;
+              if (s->sample_last)
+                s->choice[r] = head_sample_one(s, b->head, s->head_h.data(), r, int64_t(s->start) + s->rows);
             } else {
               head_rows(s, b->head, 0, s->rows, true);
             }
@@ -2293,6 +2320,7 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
     // A prefill changes the current state in place: older rounds stay foldable,
     // but the current slot no longer starts a recorded round.
     s->slot[cur_slot(s)].replay_valid = false;
+    s->head_pos = -1;
     run_nodes(p, s);
     if (in->pos_3d) {
       s->prev_pos3d[0] = in->pos_3d[size_t(n - 1) * 3 + 0];
@@ -2318,6 +2346,7 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
       s->ring.push_back(r);
     }
   } catch (const std::exception& e) {
+    s->head_pos = -1;
     s->embed_override.clear();
     s->pos_3d = nullptr;
     return fail(e.what());
@@ -2730,6 +2759,7 @@ int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
     for (int k = 1; k <= back; ++k) s->slot[flyx_round_slot(r + k)].replay_valid = false;
     s->rope_delta = a.rope_delta;
     s->prev_pos3d_at = -1;
+    if (pos < s->head_pos) s->head_pos = -1;
     s->round = r + 1;
     s->position = pos;
     s->anchor = anchor;
@@ -2745,7 +2775,8 @@ int checkpoint(flyx_seq* bs, int32_t c) {
   RefSeq* s = as_s(bs);
   if (c < 0 || c >= FLYX_CHECKPOINTS) return fail("bad checkpoint slot");
   const Slot& sl = s->slot[cur_slot(s)];
-  s->ck[c] = {true, s->position, s->rope_delta, sl.S, sl.conv, sl.sc, {}};
+  const bool has_head = s->head_pos == s->position && s->position > 0 && int(s->head_h.size()) == s->m->hidden;
+  s->ck[c] = {true, s->position, s->rope_delta, sl.S, sl.conv, sl.sc, {}, has_head, has_head ? s->head_h : Vec{}};
   if (!s->hidden_at.empty() && s->position > 0) {
     const size_t W = size_t(s->m->ring_width);
     s->ck[c].ring_h.assign(s->hidden_at.begin() + (s->position - 1) * W, s->hidden_at.begin() + s->position * W);
@@ -2764,6 +2795,12 @@ int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
   s->position = s->ck[c].pos;
   s->rope_delta = s->ck[c].rope_delta;
   s->prev_pos3d_at = -1;
+  if (s->ck[c].has_head && s->ck[c].pos > 0 && int(s->ck[c].head_h.size()) == s->m->hidden) {
+    s->head_h = s->ck[c].head_h;
+    s->head_pos = s->ck[c].pos;
+  } else {
+    s->head_pos = -1;
+  }
   if (!s->ck[c].ring_h.empty())
     std::copy(s->ck[c].ring_h.begin(), s->ck[c].ring_h.end(),
               s->hidden_at.begin() + size_t(s->position - 1) * s->m->ring_width);
@@ -2832,9 +2869,11 @@ int set_reply(flyx_seq* bs, const int32_t* tokens, int32_t n) {
 // ---- snapshots: a checkpoint in host memory ---------------------------------------------------------
 // A header, then in doubles: per K/V state and layer the positions [begin, pos) of K and of V, per state the
 // checkpoint's recurrent part (a gated delta net's state and convolution window; nothing for the others), the
-// ring's vector before pos.  The header names the layout (the state table), which loading checks.
+// ring's vector before pos, and (when kSnapshotHasHead is set) the post-norm pre-head hidden vector at pos.
+// The header names the layout (the state table), which loading checks.
 using flyx::backends::HostCursor;
 using flyx::backends::kDeltaVersion;
+using flyx::backends::kSnapshotHasHead;
 using flyx::backends::kSnapshotMagic;
 using flyx::backends::kSnapshotVersion;
 using flyx::backends::pieces_hold;
@@ -2856,13 +2895,14 @@ size_t recurrent_doubles(const flyx_state& st) {
   return 0;
 }
 
-uint64_t snapshot_size(const RefSeq* s, int begin, int pos) {
+uint64_t snapshot_size(const RefSeq* s, int begin, int pos, int flags) {
   size_t n = size_t(s->m->ring_width);
   for (const auto& st : s->m->states) {
     if (st.kind == FLYX_STATE_KV) n += 2 * size_t(st.layers) * size_t(pos - begin) * st.n_kv * st.head_dim;
     if (st.kind == FLYX_STATE_INDEXER) n += size_t(pos - begin) * (st.head_dim + 3);
     n += recurrent_doubles(st);
   }
+  if (flags & kSnapshotHasHead) n += size_t(s->m->hidden);
   return sizeof(SnapshotHeader) + n * sizeof(double);
 }
 
@@ -2870,7 +2910,8 @@ int snapshot_bytes(flyx_seq* bs, int32_t c, int32_t begin, uint64_t* out) {
   RefSeq* s = as_s(bs);
   if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ck[c].valid) return fail("no checkpoint in that slot");
   if (begin < 0 || begin > s->ck[c].pos) return fail("snapshot starts outside the checkpoint");
-  *out = snapshot_size(s, begin, s->ck[c].pos);
+  const int flags = s->ck[c].has_head ? kSnapshotHasHead : 0;
+  *out = snapshot_size(s, begin, s->ck[c].pos, flags);
   return 0;
 }
 
@@ -2881,8 +2922,9 @@ int snapshot_save(flyx_seq* bs, int32_t c, int32_t begin, const flyx_host_pieces
   const Ckpt& ck = s->ck[c];
   if (bytes < need || !pieces_hold(dst, need))
     return fail("a snapshot of this checkpoint takes " + std::to_string(need) + " bytes");
+  const int flags = ck.has_head ? kSnapshotHasHead : 0;
   const SnapshotHeader h{kSnapshotMagic, begin ? kDeltaVersion : kSnapshotVersion, layout_hash(s->m),
-                         ck.pos, begin, need, ck.rope_delta, 0};
+                         ck.pos, begin, need, ck.rope_delta, flags};
   HostCursor out{dst};
   out.put(&h, sizeof h);
   auto put = [&](const double* v, size_t n) { out.put(v, n * sizeof(double)); };
@@ -2907,6 +2949,7 @@ int snapshot_save(flyx_seq* bs, int32_t c, int32_t begin, const flyx_host_pieces
   }
   const Vec zeros(size_t(s->m->ring_width), 0.0);
   put(ck.ring_h.empty() ? zeros.data() : ck.ring_h.data(), zeros.size());
+  if (ck.has_head) put(ck.head_h.data(), size_t(s->m->hidden));
   return ck.pos;
 }
 
@@ -2916,7 +2959,7 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
   std::string err;
   if (!flyx::backends::validate_snapshot_header(
           src, bytes, layout_hash(s->m), s->max_ctx, s->position,
-          [&](int begin, int pos) { return snapshot_size(s, begin, pos); }, &h, &err))
+          [&](int begin, int pos, int flags) { return snapshot_size(s, begin, pos, flags); }, &h, &err))
     return fail(err);
   HostCursor in{src, sizeof h};
   auto get = [&](double* v, size_t n) { in.get(v, n * sizeof(double)); };
@@ -2948,6 +2991,13 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
   // Straight to its place: a load a few pieces at a time (ABI 31) leaves what a skipped piece would set as it is.
   if (s->m->ring_width > 0 && h.pos > 0)
     get(s->hidden_at.data() + size_t(h.pos - 1) * s->m->ring_width, size_t(s->m->ring_width));
+  if (h.flags & kSnapshotHasHead) {
+    s->head_h.resize(size_t(s->m->hidden));
+    get(s->head_h.data(), size_t(s->m->hidden));
+    s->head_pos = h.pos > 0 ? h.pos : -1;
+  } else {
+    s->head_pos = -1;
+  }
   s->position = h.pos;
   s->rope_delta = h.rope_delta;
   s->prev_pos3d_at = -1;
@@ -2955,6 +3005,39 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
   s->stopped = false;
   s->ring.clear();
   return s->position;
+}
+
+int replay_head(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* sample) {
+  RefPlan* p = as_p(bp);
+  RefSeq* s = as_s(bs);
+  if (!p || !s) return fail("replay_head: null plan or sequence");
+  if (!sample) return s->head_pos > 0 ? s->head_pos : 0;
+  if (p->phase != FLYX_PHASE_PREFILL) return fail("replay_head: not a prefill plan");
+  if (s->head_pos <= 0 || s->head_pos != s->position || int(s->head_h.size()) != s->m->hidden) return 1;
+  if (!flyx_room(s->position, s->max_ctx)) return fail("context is full");
+  const flyx_head_block* hb = nullptr;
+  for (const flyx_node& n : p->nodes) {
+    if (n.kind == FLYX_NODE_RUN && n.arg0 && s->m->block(n.block).kind == FLYX_BLOCK_HEAD) {
+      hb = &s->m->block(n.block).head;
+      break;
+    }
+  }
+  if (!hb) return 1;
+  try {
+    s->gen = *sample;
+    s->anchor = head_sample_one(s, *hb, s->head_h.data(), 0, int64_t(s->position));
+    s->stopped = false;
+    count_token(s, s->anchor);
+    flyx_round_result r{};
+    r.seq_no = ++s->seq_no;
+    r.n_tokens = 1;
+    r.tokens[0] = s->anchor;
+    r.position = s->position;
+    s->ring.push_back(r);
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+  return 0;
 }
 
 // The float64 reference runs each sequence's round in turn: what each gets alone, by definition.
@@ -2988,6 +3071,7 @@ const flyx_backend_api kApi = {
     prefill_ex,
     nullptr,  // estimate_load: CPU reference has no GPU VRAM budget
     nullptr,  // draft_weights: CPU reference keeps exact float64 weights
+    replay_head,
 };
 
 }  // namespace

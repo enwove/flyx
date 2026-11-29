@@ -520,12 +520,10 @@ struct KvBuf {
   uint32_t *kq_dev = nullptr, *vq_dev = nullptr, *kq_host = nullptr, *vq_host = nullptr;
   size_t copy_off = 0, q_group = 0, q_bytes = 0;
   size_t q_span() const { return (q_bytes + 255) / 256 * 256; }
-  // A copy in host memory (flyx_seq_layout::copy_host): kq and vq are always its host home, where the
-  // passes write it; a round that reads only the copy reads kq_stage and vq_stage, a device staging in the pool that
-  // copy_stage fills (copy_slot: which one; the copies take turns).  Null: the copy is on the device (above).
-  uint32_t *kq_stage = nullptr, *vq_stage = nullptr;
-  __half2 *kqs_stage = nullptr, *vqs_stage = nullptr;  // its grids' (kqs and vqs in host memory too)
-  int copy_slot = -1;
+  // A copy in host memory (flyx_seq_layout::copy_host): kq and vq, and its grids kqs and vqs, are always its home
+  // there, where the passes write it; a round that reads only the copy scans it a chunk of splits at a time through
+  // the session's copy ring (flyx_seq::copy_chunks) and refines its pairs from the home.  False: on the device.
+  bool copy_hosted = false;
   size_t grid_span() const { return (size_t(cap) * nkv * sizeof(__half2) + 255) / 256 * 256; }
   __half2 *kqs = nullptr, *vqs = nullptr;
   int bits = 0, words = 0, grid = 0;
@@ -572,13 +570,6 @@ struct KvBuf {
     }
     return r;
   }
-  // What strata attention reads: the copy where it is, or, in a round that reads only the copy, after copy_stage()
-  // the staging of a copy in host memory.
-  KvRef copy_read(bool copy_only) const {
-    KvRef r = ref();
-    if (copy_only && kq_stage) r.kq = kq_stage, r.vq = vq_stage, r.kqs = kqs_stage, r.vqs = vqs_stage;
-    return r;
-  }
   // Copies (a part of) the positions an attention of rows [P->position + pos_add, + span) reads from host memory to
   // the views (nothing for one tier; kv_stage).  flyx_seq::stage_before decides which.
   void stage(const DevParams* P, int pos_add, int span, KvStagePart part, int blocks, cudaStream_t st) const {
@@ -589,12 +580,13 @@ struct KvBuf {
   }
   // The positions the view holds: past them its staging ends.
   int staged_cap() const { return int(std::min<long long>(cap, (long long)device_positions + stage_rows)); }
-  // The same for a copy in host memory: its 16s of positions to its staging (StrataLayout's unit, q_group bytes).
-  void copy_stage(const DevParams* P, int span, KvStagePart part, int blocks, cudaStream_t st, int from = 0) const {
-    if (!kq_stage) return;
+  // The same for a copy in host memory: positions [from, min(end, ...)) of its codes (whole 16s: StrataLayout's
+  // unit, q_group bytes) and grids to the views `to` of a chunk of the copy ring, addressed by position as the home is.
+  void copy_stage(const StrataChunks::View& to, int from, int end, const DevParams* P, int span, KvStagePart part,
+                  int blocks, cudaStream_t st) const {
     const KvStageScales grids{reinterpret_cast<const float*>(kqs), reinterpret_cast<const float*>(vqs),
-                              reinterpret_cast<float*>(kqs_stage), reinterpret_cast<float*>(vqs_stage), nkv};
-    kv_stage(kq, kq_stage, vq, vq_stage, q_group, from, cap, P, 0, span, part, blocks, st, 16, grids);
+                              reinterpret_cast<float*>(to.kqs), reinterpret_cast<float*>(to.vqs), nkv};
+    kv_stage(kq, to.kq, vq, to.vq, q_group, from, end, P, 0, span, part, blocks, st, 16, grids);
   }
   kv16* k16(int layer = 0) const { return static_cast<kv16*>(k) + size_t(layer) * layer_stride; }
   kv16* v16(int layer = 0) const { return static_cast<kv16*>(v) + size_t(layer) * layer_stride; }

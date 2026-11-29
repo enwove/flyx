@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 57u
+#define FLYX_BACKEND_ABI_VERSION 58u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1323,6 +1323,17 @@ typedef struct flyx_backend_api {
    * policy asked): "nvfp4", "q8" (Q8_0 blocks), "exact" (the file's own precision: bf16, or GGML blocks of another
    * type kept as stored), or "" when no neural drafter is active.  NULL: backend does not report it. */
   const char* (*draft_weights)(flyx_bmodel* m);
+  /* Replay the output head and token choice from the sequence's saved prompt-end pre-head hidden vector (ABI 58).
+   * `p` must be the prefill plan.
+   * sample == NULL: query mode; returns the position (> 0) for which the sequence currently holds a valid saved
+   * pre-head vector (which may be below the current sequence position after decoded rounds), 0 when none is held,
+   * or negative on error.
+   * sample != NULL: requires the saved pre-head vector to match the current sequence position (> 0); evaluates
+   * the 1-row output head, softcap, penalties, vocabulary mask, and sampling under `sample`, sets the chosen token
+   * as the next anchor, increments reply penalty counts, and emits it as a ring entry. Returns 0 on success,
+   * 1 when no valid saved pre-head vector matches the current position (leaving sequence state untouched),
+   * or negative on error. NULL when the backend does not implement head replay. */
+  int (*replay_head)(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

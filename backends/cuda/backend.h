@@ -105,7 +105,13 @@ inline void destroy_side(SideStream& s) {
 //                         layers before it; stage_blocks=N: the blocks that copy beside them;
 //                         stage_window=N: with strata or auto, a staging's positions (16384)
 //   stage_dma=0           use staging kernels for host Strata prefixes and historical prefill KV windows
-//   strata_copy_slots=2|3 device staging slots for host Strata copies with stage_ahead=1 (default 2)
+//   strata_copy_slots=2|3 host Strata copies staged at once with stage_ahead=1 (default 2, no more than there are): the
+//                         copy ring's buffers, twice as many (and more where the pool holds them anyway) when they
+//                         hold chunks of a copy
+//   strata_copy_chunks=N  a host Strata copy at the full context streamed through the copy ring N chunks of the scan's
+//                         splits at a time (1 to 64, a power of two; 1: whole copies, as many buffers as
+//                         strata_copy_slots); default 0: 16 chunks where the ring is what keeps copies on the GPU
+//                         (copy_ring_buys), whole copies elsewhere
 //   strata_compact=1       remove the structural padding from hosted 256d three-bit Strata copies
 //   mtp_window=N          past 8 N positions of context, the MTP layer's draft steps read its last N positions
 //                         exactly (4096; 0: its whole cache on the device, every position exact) and the others
@@ -116,7 +122,8 @@ inline void destroy_side(SideStream& s) {
 //   strata_denom=N strata attention refines one pair of positions in N a row (default 16 with
 //                         a 2-bit copy, 64 with more; 0: none, the copy alone), at least strata_least=N pairs (32),
 //                         plus the last strata_recent=N positions, and at most strata_most=N pairs (256; 0: no
-//                         bound); strata_scan=cores, strata_grid=normal: measurement
+//                         bound); strata_scan=cores, strata_grid=normal: measurement; strata_cta2=0: a 2-bit
+//                         copy's scan a warp each, not on the CTA-packed kernel (same bits)
 //   strata_from=N         --kv-method auto: read the copy from position N on (overrides the engine's
 //                         target-only reference position)
 //   act_group=64|128|256  measurement: 8-bit inputs with one scale this many values (bench/quality/kld.cpp; with
@@ -160,6 +167,7 @@ struct BackendOptions {
   int vision_quant = FLYX_VISION_QUANT_Q8;   // vision_quant=q8 (0), exact (1), nvfp4 (2)
   int wide = 0;                  // wide=auto (0: wide lookup rounds where the GPU has room, open_model), 0 (1), 1 (2)
   int strata_copy_slots = 2;
+  int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
   // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
   //   auto: keep low-bit copies and as many K/V layers as fit in WDDM pinned budget, spill remaining K/V layers to
@@ -307,15 +315,16 @@ struct LoadTimes {
 // what it holds (`cuda_bench graphs` measures each kind of node; RTX 5060 Ti, driver 610.88; a node's figure there has
 // the graph's own 96 KiB in it): a kernel node GraphPrices::kernel (chains of 100, 400 and 1000: 3.5, 3.3 and 2.7 KiB a
 // node; launched with programmatic dependent launch the same) while its parameters take kGraphParamBytes at most, and
-// kGraphParamCost times each byte past them (4 KB of parameters: 11.5 KiB a node); a copy node GraphPrices::copy (100
-// between device buffers: 5.8 KiB a node; 100 to or from pinned or host-mapped memory take no more than the graph's
-// own 96 KiB, as do 100 memsets); a memset node kGraphSetBytes; any other kGraphOtherBytes, and the graphs it holds
-// (a conditional node's bodies: DV's canvas pass, regions/layers.cpp; a child graph) each a graph of its own, its nodes
-// priced the same way (a conditional node with a body of 1, 100 and 400 kernels: 192, 256 and 1440 KiB a graph, 96 and
-// 128 KiB more than a chain of 1 and 400); the graph itself kGraphBytes (96 KiB for a graph of one node); and its
-// branches past a node's first (a side stream's forks), the first kGraphForkBytes and each other kGraphForkMoreBytes
-// (chains of 200 and 400 kernels with 1, 10 and 50 forks to a second stream of one kernel each: 102, 113 to 164 and
-// 154 to 256 KiB a graph past its kernels; RTX 5090, driver 615).
+// kGraphParamCost times each byte past them (4 KB of parameters: 11.5 KiB a node); a copy node between device buffers
+// GraphPrices::copy (100 of them: 5.8 KiB a node), one to or from host memory nothing (100 to or from pinned or
+// host-mapped memory take no more than the graph's own 96 KiB, as do 100 memsets); a memset node kGraphSetBytes; any
+// other kGraphOtherBytes, and the graphs it holds (a conditional node's bodies: DV's canvas pass, regions/layers.cpp;
+// a child graph) each a graph of its own, its nodes priced the same way (a conditional node with a body of 1, 100 and
+// 400 kernels: 192, 256 and 1440 KiB a graph, 96 and 128 KiB more than a chain of 1 and 400); the graph itself
+// kGraphBytes (96 KiB for a graph of one node); and its branches past a node's first (a side stream's forks), the
+// first kGraphForkBytes and each other kGraphForkMoreBytes (chains of 200 and 400 kernels with 1, 10 and 50 forks to
+// a second stream of one kernel each: 102, 113 to 164 and 154 to 256 KiB a graph past its kernels; RTX 5090, driver
+// 615).
 constexpr size_t kGraphParamBytes = 1024, kGraphParamCost = 3;
 constexpr size_t kGraphSetBytes = 1 << 10, kGraphOtherBytes = 16 << 10;
 constexpr size_t kGraphBytes = 128 << 10, kGraphForkBytes = 128 << 10, kGraphForkMoreBytes = 6 << 10;
@@ -343,6 +352,7 @@ constexpr GraphPrices graph_prices(int cc) {  // cc: the device's compute capabi
 // at most (graph_size).
 struct GraphSize {
   size_t kernels = 0, copies = 0, sets = 0, others = 0, params_most = 0, bytes = 0;
+  size_t host_copies = 0;     // of its copies, those to or from host memory (priced at nothing)
   size_t forks = 0;           // branches past a node's first (a side stream's: regions' SideStream)
   size_t params_unknown = 0;  // kernels whose parameters the driver did not say (priced at kGraphParamBytes)
   size_t bodies = 0;          // graphs its nodes hold (a conditional node's bodies), each priced as a graph
@@ -357,15 +367,19 @@ struct GraphSize {
 //   kMtpWindowNodes      an MTP draft step where the context holds more than 8 MTP windows (the window's gather: +3);
 //   kTierNodes           a cache in tiers (its stagings: +2);
 //   kStrataNodes         a low-bit copy the session's rounds read (+3; +6 with the copies in host memory or about
-//                        auto's switch; +10 with both: 12, a fifth more), kStrataCopyNodes more copy nodes a copy in
-//                        host memory (its stagings: +4).
+//                        auto's switch; +10 with both: 12, a fifth more); a copy in host memory read a chunk at a time
+//                        through the copy ring, past its first chunk 2 kernels a chunk (another scan, another copy of
+//                        the positions written since its DMA), a stage kernel a chunk without DMA (stage_dma=0), and,
+//                        staged ahead, 2 branches a chunk between the stage stream and the attention's (the graph's
+//                        first kGraphForkBytes, each other kGraphForkMoreBytes); its DMA's copies, from host memory,
+//                        nothing (graph_size prices no copy to or from host memory).
 // And a share of a batch graph (graph_keep: what the session's graphs may hold), and a kGraphPoolPart-th of that more,
 // which they may not hold, for the driver's pool (graph_room: what seq_bytes counts): it keeps what the graphs a
 // session gave up held and gives that to later graphs only where they fit.  In the memory tests, where sessions give up
 // graphs for others again and again, the device lost 0.72-0.77 (K/V on the GPU) to 0.96-0.99 (K/V and copies in host
 // memory) of what their graphs held at these prices: the part leaves room for a driver that takes a quarter more.
 constexpr int kGraphCountCtx = 64;
-constexpr size_t kGraphHeadNodes = 8, kMtpWindowNodes = 3, kTierNodes = 2, kStrataNodes = 12, kStrataCopyNodes = 4;
+constexpr size_t kGraphHeadNodes = 8, kMtpWindowNodes = 3, kTierNodes = 2, kStrataNodes = 12;
 constexpr size_t kGraphPoolPart = 4;
 struct PlanGraph {
   size_t bytes = 0;       // its counted graph's (graph_size); 0 where its round's capture failed
@@ -492,6 +506,27 @@ bool vmm_supported();
 size_t pieces_floor();
 // Minimum VRAM reserve floor the backend requires for its device allocations (Windows WDDM: pieces_floor(); 0 elsewhere).
 uint64_t device_reserve_floor();
+// The copy ring (flyx_seq::copy_ring): the positions a buffer holds, a multiple of 32, for a copy read `chunks` of the
+// scan's `splits` at a time at contexts of `cap` positions at most (the keys a chunk's splits read wherever a round
+// graph runs: kCopyPlanReach, and whole tiles); all of a copy (strata_positions) where that is no more.  A buffer's
+// bytes for one cache's copy: its codes (whole 16s) and grids, K's and V's, each 256-byte aligned.
+int copy_chunk_positions(int cap, int splits, int chunks);
+size_t copy_chunk_span(const KvBuf& b, int positions);
+// strata_copy_chunks=0 (auto): a copy at the full context in this many chunks where the ring is used.
+constexpr int kCopyChunksAuto = 16;
+// The device bytes a session's pool takes of its own (flyx_seq::pool_finish) for `need` bytes of copies on the device
+// and the copy ring past them: they overlay the K/V stagings, idle while rounds read only the copies, and past them
+// the model's prefill slab (`prefill_avail` bytes, the model's: 0 without one); only past both their own.
+size_t pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_t gran);
+// strata_copy_chunks=0: whether a session's copies in host memory stream through the copy ring in chunks, not whole.
+// The engine's placement (core/plan/budget.cpp, tiered) hosts the fewest copies that fit and then keeps as many K/V
+// positions on the GPU as the room left holds, so the positions a layout keeps there (`positions_bytes` of device
+// memory) never take what one more copy on the GPU would (`copy_bytes`) where the room decided the copies' count;
+// past it the count was asked for (--kv-copy-gpu) and the ring would buy positions, not a copy.  Nor where they take
+// what whole copies' buffers take past the ring's (`whole_more`): with those positions given back whole copies fit.
+// Below both the ring is what holds the copies the GPU keeps; else whole copies, whose DMA overlaps the layers
+// between them rather than only the ring's buffers' worth.
+bool copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes);
 
 }  // namespace flyx::cuda
 
@@ -528,6 +563,13 @@ struct flyx_bmodel {
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
   // FLYX_MAX_ROWS.  Each sequence's round buffers hold this many rows.
   int wide_rows = FLYX_MAX_ROWS;
+  // The rows of the widest round plan lowered, FLYX_MAX_ROWS at most (a wider one reads strata attention 16 rows at a
+  // time): a session's strata scratch holds this many rows, whose log-sum-exps grow with its context.
+  int round_rows = 1;
+  // A chain round plan past FLYX_MAX_ROWS lowered (a wide lookup round): its strata attention reads the copy 16 rows
+  // at a time, so a session's copy ring then holds whole copies, each staged once for all of a round's rows
+  // (copy_ring_geometry), rather than chunks every 16 rows would copy again.
+  bool wide_round = false;
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
@@ -672,6 +714,12 @@ enum StrataPhase { kStrataNone, kStrataAll, kStrataBoth };
 // length); once a session spills into host memory, switching immediately (0 host overhang) avoids sizing the device
 // staging window for a 32K exact host suffix and keeps long-context budgeting compact on tight 16 GB cards.
 constexpr int kStrataHostExact = 0;
+// A round graph reading copies in host memory holds the committed prefix it was captured at (RoundGraph::copy_prefix,
+// a multiple of 16): rounds launch it while the session's prefix is no more than kCopyPrefixSpan past it, then it is
+// captured again.  Its copy chunks (flyx_seq::CopyPlan) hold the keys its rows' splits read at any position it runs
+// at: the prefix's next span, the rows of the rounds in flight past it and a wide round's.
+constexpr int kCopyPrefixSpan = 4096;
+constexpr int kCopyPlanReach = kCopyPrefixSpan + 16 + (FLYX_MAX_IN_FLIGHT + 1) * FLYX_MAX_WIDE_ROWS;
 constexpr int kMaxPrefillRows = 4096;
 constexpr int kPrefillSplits = 8;
 
@@ -734,9 +782,12 @@ struct flyx_seq {
   float* ring = nullptr;               // the hidden ring (MTP/DSpark input), kHring x ring_width
   float* ring_snap = nullptr;          // 1-row hidden snapshot at pass_snap - 1 (preserved past kHring overwrites)
   float* ring_ckp[FLYX_CHECKPOINTS]{};  // host memory, as the GDN checkpoints (host_alloc)
+  float* head_h = nullptr;              // saved prompt-end post-norm pre-head hidden vector [hidden] (device)
+  float* head_ckp[FLYX_CHECKPOINTS]{};  // host checkpoint copy of head_h (in ckp_arena[c])
   flyx::cuda::RowBufs own;              // this session's row buffers (rounds)
   struct Ckpt {
     bool valid = false;
+    bool has_head = false;
     int pos = 0;
     int rope_delta = 0;
   } ckp[FLYX_CHECKPOINTS];
@@ -845,6 +896,8 @@ struct flyx_seq {
   int rope_delta = 0;                 // scalar MRoPE offset for decode / follow-up text turns
   int32_t prev_pos3d[3] = {0, 0, 0};  // last row's 3D position from previous multimodal prefill chunk (for MTP)
   int prev_pos3d_at = -1;             // sequence position that prev_pos3d corresponds to (-1: none)
+  int head_pos = -1;                  // sequence position head_h was captured for (-1: none)
+  bool head_captured = false;         // set by prefill head node during forward(ps)
   // The GDN state and conv window at the last multiple of prefill_align the
   // last prefill pass crossed (pass_snap: where the pass in progress puts it),
   // in round slot snap_slot; -1: none.  Valid until the next pass or round.
@@ -970,6 +1023,14 @@ struct flyx_seq {
   // written again.
   void forget_hot();
   flyx::cuda::StrataScratch strata;
+  // The rows strata holds: flyx_bmodel::round_rows when the session was built, every round plan being lowered before
+  // the sessions (plan::build).  A wide round (past FLYX_MAX_ROWS) reads strata attention 16 rows at a time.
+  int strata_rows = 0;
+  void check_strata_rows(int rows) const {
+    if (std::min(rows, FLYX_MAX_ROWS) > strata_rows)
+      throw std::logic_error("cuda: a round of " + std::to_string(rows) + " rows past its session's strata scratch (" +
+                             std::to_string(strata_rows) + " rows)");
+  }
   size_t strata_lse_bytes = 0;  // device bytes of strata.lse (reused for head logits / sampling sort after layers)
   struct Mapped {
     unsigned long long va = 0, view = 0;
@@ -1012,11 +1073,34 @@ struct flyx_seq {
   std::shared_ptr<flyx::cuda::VmmSlab> shared_prefill;  // model's prefill VMM slab mapped at [owned_pool_bytes, pool_bytes)
   unsigned long long pool_va = 0;
   size_t pool_bytes = 0, owned_pool_bytes = 0, prefill_shared = 0, staging_bytes = 0, copy_bytes = 0;
-  // The copies in host memory: copy_host of the copies (flyx_seq_layout), spread over the layers,
-  // read through copy_slots stagings of copy_slot_bytes in the pool (both parts), after the copies on the device.
-  int copy_host = 0, copies = 0, copy_slots = 0;
-  int copy_scan_end = 0;  // complete key tiles needed by the first half of a staged Strata scan's splits
-  size_t copy_slot_bytes = 0, copy_stage_off = 0;
+  // The copies in host memory: copy_host of the copies (flyx_seq_layout), spread over the layers. A round that reads
+  // only the copy scans each a chunk of its splits at a time (CopyPlan) through the copy ring: copy_ring buffers of
+  // copy_chunk_bytes in the pool from copy_stage_off, after the copies on the device, each holding copy_chunk_positions
+  // positions of one copy's K and V codes and grids.  At the full context a copy takes copy_chunks_cap chunks at most
+  // (option strata_copy_chunks, copy_ring_geometry): 1 holds whole copies, as two layers' stagings did.
+  int copy_host = 0, copies = 0, copy_ring = 0, copy_chunk_positions = 0, copy_chunks_cap = 0;
+  size_t copy_chunk_bytes = 0, copy_stage_off = 0;
+  // The chunks of a pass's copies in host memory: chunk c is splits [split[c], split[c + 1]) of the scan's and holds
+  // positions [lo[c], hi[c]) (lo a multiple of 32), the keys those splits read at every position a launch made at
+  // `anchor` can run at (kCopyPlanReach); positions before dma_end are copied ahead by DMA (0: by the stage kernel).
+  struct CopyPlan {
+    int anchor = -1, dma_end = 0, n = 0;
+    int split[flyx::cuda::kStrataMaxChunks + 1] = {};
+    int lo[flyx::cuda::kStrataMaxChunks] = {}, hi[flyx::cuda::kStrataMaxChunks] = {};
+  };
+  CopyPlan copy_plan;
+  // The fewest chunks of the scan's `splits` (a power of two) whose keys every launch made at `anchor` reads, at
+  // contexts of `cap` positions, fit buffers of `positions` positions each; the pass's (copy_for) for rounds launched
+  // at committed prefix `anchor`; a chunk's buffer and its views, addressed by position as the home is; what
+  // attention_strata reads a copy in host memory through.
+  static CopyPlan plan_copy_chunks(int cap, int splits, int positions, int anchor);
+  void plan_copies(int anchor);
+  uint8_t* copy_ring_at(int slot) const {
+    return reinterpret_cast<uint8_t*>(pool_va + copy_stage_off) + size_t(slot) * copy_chunk_bytes;
+  }
+  flyx::cuda::StrataChunks::View copy_view(const flyx::cuda::KvBuf& kb, int slot, int first) const;
+  void copy_chunks(const flyx::cuda::KvBuf& kb, const flyx::cuda::DevParams* P, int rows, cudaStream_t st,
+                   flyx::cuda::StrataChunks* out);
   bool copy_pooled = false, copy_dev = false, prefill_clobbered = true;
   bool uses_shared_prefill() const { return prefill_shared > 0 && shared_prefill && m && shared_prefill == m->prefill_slab; }
   int copy_dirty_from = 0, staged_to = 0;
@@ -1065,16 +1149,18 @@ struct flyx_seq {
   // The copies to the staging beside the pass (runtime/tiers.cpp). stage_begin, given what the pass's
   // attentions read through stagings in their order (a cache's views, or its copy in host memory),
   // forks the stage stream and starts the first one's copy of each staging there: the positions written before the
-  // pass, while the layers before its attention run.  stage_before (copy_before for a copy), before an attention,
-  // waits for its copy and copies the pass's own rows (all of them without stage_begin: a batch's pass); stage_after
-  // marks the staging free and starts the copy of the next one that uses it; stage_end joins the stream back.
+  // pass, while the layers before its attention run.  stage_before (copy_chunks for a copy's chunks), before an
+  // attention, waits for its copy and copies the pass's own rows (all of them without stage_begin: a batch's pass);
+  // stage_after marks the staging free and starts the copy of the next one that uses it; stage_end joins the stream
+  // back.
   // stage_text, for a pass after the round's attentions (DV's canvas, whose own rows go to the staging past the
   // text): the positions in host memory before P->position, at once.
   struct StageItem {
     int kv = -1;        // the cache (index in kv)
-    bool copy = false;  // its low-bit copy, else its views
-    int from = 0;  // first position the staging kernel copies; for a low-bit copy, DMA handles [0, from)
-    int to = 0, parity = -1;  // prefill window [from, to) at parity; for DMA, first segment [0, to) when nonempty
+    bool copy = false;  // a chunk of its low-bit copy (copy_plan's `chunk`, in ring buffer `slot`), else its views
+    int from = 0;  // first position the staging kernel copies; for a copy's chunk, DMA handles those before it
+    int to = 0, parity = -1;  // prefill window [from, to) at parity
+    int chunk = -1, slot = -1;
   };
   flyx::cuda::SideStream stage_side{};
   std::vector<cudaEvent_t> stage_ready, stage_free;  // per staging: the K/V's (k's index), then the copies'
@@ -1083,7 +1169,7 @@ struct flyx_seq {
   bool stage_on = false;
   size_t stage_event(const StageItem& x) const {
     const flyx::cuda::KvBuf& b = kv[size_t(x.kv)];
-    return x.copy ? staging.size() + size_t(b.copy_slot) : size_t(x.parity >= 0 ? b.wslot[x.parity] : b.slot);
+    return x.copy ? staging.size() + size_t(x.slot) : size_t(x.parity >= 0 ? b.wslot[x.parity] : b.slot);
   }
   // A prefill's windows of a cache's keys: none when its stagings hold what it reads, else the ones
   // past the device part's whole 64s, of the stagings' positions each (the first starts at window_from).
@@ -1106,10 +1192,8 @@ struct flyx_seq {
   }
   void stage_begin(std::vector<StageItem> order, cudaStream_t st);
   void stage_ahead(const StageItem& x);
-  void stage_wait(const flyx::cuda::KvBuf& kb, bool copy, cudaStream_t st, bool first_segment = false);
+  void stage_wait(const flyx::cuda::KvBuf& kb, bool copy, cudaStream_t st);
   void stage_before(const flyx::cuda::KvBuf& kb, int pos_add, int span, cudaStream_t st);
-  // When the first segment suffices to start the scan, return the event for the rest of the prefix.
-  cudaEvent_t copy_before(const flyx::cuda::KvBuf& kb, int span, cudaStream_t st, bool scan_halves = false);
   void stage_after(const flyx::cuda::KvBuf& kb, cudaStream_t st);
   void stage_end(cudaStream_t st);
   void stage_text(const flyx::cuda::KvBuf& kb, cudaStream_t st);
@@ -1319,6 +1403,16 @@ int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
 int memory(flyx_bmodel* m, flyx_memory_info* out);
 void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
+// Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times
+// the head dim, at most; 0: nh / nkv * hd), its selection `st.how` set; s->strata's log-sum-exp bytes in
+// s->strata_lse_bytes.
+void strata_scratch(const flyx_bmodel* m, flyx_seq* s, flyx::cuda::StrataScratch& st, int rows, int nh, int nkv,
+                    int hd, int g_hd = 0);
+// runtime/tiers.cpp: the copy ring of a session with copies in host memory, by its cap and layout:
+// s->copy_chunk_positions, copy_chunks_cap and copy_ring (strata_copy_chunks a copy at the full context, 0: where
+// copy_ring_buys, kCopyChunksAuto; whole copies where a wide round plan is lowered, flyx_bmodel::wide_round, or where
+// a chunk would hold no less), after every cache of the session's state is made (its stagings, positions and copies).
+void copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s);
 
 // runtime/graphs.cpp: a captured graph's nodes by kind and what it takes at most once instantiated; a
 // round plan lowered, its first graph's size (counted once: the first capture's), freed; the room for a session's
@@ -1371,6 +1465,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor);
 int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);
 int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes);
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);
+int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n);
 
 }  // namespace flyx::cuda

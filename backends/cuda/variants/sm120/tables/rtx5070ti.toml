@@ -23,7 +23,6 @@ nkv = 4
 hd = 256
 min_capacity = 311296
 edge_host = 2
-scan_halves = true
 
 # cuda_bench tune flash_gqa
 [[flash_gqa]]
