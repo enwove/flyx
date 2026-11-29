@@ -121,6 +121,7 @@ int main(int argc, char** argv) {
   test_attention(512, 128, 32, 4, 16, 300, true, 1e6);   // the 31B's verify rows
   test_attention(512, 128, 32, 4, 1, 3000, true, 1e6);   // the 31B's decode deep in the context
   test_attention(512, 128, 16, 1, 40, 100, true, 1e6);   // the 12B's prefill rows
+  test_attention(512, 128, 16, 2, 70, 200, true, 1e6);   // prefill rows: two 64-row blocks of the tensor-core kernel, G 8
   // No q/k norms (Llama) in MiniCPM5-1B's layer: 16 query heads on 2 KV heads of 128, the whole head
   // rotated.  100 rows give a block three heads, which the barrier standing in for the norm's sum keeps apart.
   test_attention(128, 128, 16, 2, 16, 300, true, 5e6, 0, false);   // verify rows

@@ -66,7 +66,7 @@ void expect_flash_splits(const std::string& what, const float* dq, const KvRef& 
 template <class T>
 void expect_windows(const std::string& what, const float* dq, const T* dK, const T* dV, const float* dKs,
                     const float* dVs, int nh, int nkv, int hd, int rows, int total, const DevParams* P,
-                    const float* gate, int ld, const Vec& whole, int hb) {
+                    const float* gate, int ld, const Vec& whole, int hb = 0) {
   const size_t row = size_t(nkv) * hd;  // values a position
   const int W = kFlashWindowAlign, first = 2 * W;
   float* state = dev<float>(size_t(rows) * nh * kFlashStateFloats(hd));
@@ -130,9 +130,6 @@ void expect_windows(const std::string& what, const float* dq, const T* dK, const
   if (!same) ++g_fail;
   for (void* x : std::initializer_list<void*>{state, dw, sk, sv, scale_buf}) CK(cudaFree(x));
 }
-template void expect_windows<kv16>(const std::string&, const float*, const kv16*, const kv16*, const float*,
-                                   const float*, int, int, int, int, int, const DevParams*, const float*, int,
-                                   const Vec&, int);
 
 // A block drafter's binary16 K/V cache holds 65504 for what is past it, an infinity included (kv16_of,
 // ops/dtype/ref.h round_kv16): attn_prep's k and v (no q/k norms: k rotated as projected) and draft_ctx_kv's v, each
