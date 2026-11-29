@@ -5,12 +5,13 @@
 namespace flyx::optest {
 
 namespace {
-// Raw bits of the three planes that k_split or the RMS producer left in the skinny GEMM scratch.
-std::vector<uint16_t> split_bits(size_t count) {
+// Raw bits of the three planes that k_split or the RMS producer left in the skinny GEMM scratch for rows x n.
+std::vector<uint16_t> split_bits(int rows, int n) {
   const Scratch& sc = *TL.scratch;
+  const size_t count = size_t(rows) * n;
   std::vector<uint16_t> parts(3 * count);
-  for (size_t p = 0; p < 3; ++p)
-    CK(cudaMemcpy(parts.data() + p * count, sc.split + p * sc.split_cap, count * sizeof(uint16_t),
+  for (int p = 0; p < 3; ++p)
+    CK(cudaMemcpy(parts.data() + p * count, sc.plane(p, rows, n, "the test"), count * sizeof(uint16_t),
                   cudaMemcpyDeviceToHost));
   return parts;
 }
@@ -34,9 +35,9 @@ DualRows dual_rows_as_staged(const Vec& x, int ldx, const Vec& w, float offset, 
   CK(cudaMemset(sc.q8, 0x80, count));
   CK(cudaMemset(sc.q8_scale, 0xff, count / 32 * sizeof(float)));
   CK(cudaMemset(sc.q8_sums, 0xff, count / 16 * sizeof(float)));
-  for (size_t p = 0; p < 3; ++p) CK(cudaMemset(sc.split + p * sc.split_cap, 0xff, count * sizeof(bf16)));
+  for (int p = 0; p < 3; ++p) CK(cudaMemset(sc.plane(p, rows, n, "the test"), 0xff, count * sizeof(bf16)));
   rmsnorm_q8_split(dx, ldx, dw, offset, eps, rows, n, TL);
-  DualRows got{q8_rows(rows, n), split_bits(count), {}};
+  DualRows got{q8_rows(rows, n), split_bits(rows, n), {}};
 
   for (int r = 0; r < rows; ++r)
     rmsnorm(dx + size_t(r) * ldx, ldx, dw, offset, eps, h + size_t(r) * n, n, 1, n, TL.st);
@@ -44,7 +45,7 @@ DualRows dual_rows_as_staged(const Vec& x, int ldx, const Vec& w, float offset, 
   blocks_stage(h, n, n, rows, TL, true);
   const bool same_q8 = got.q8 == q8_rows(rows, n);
   gemm_skinny(h, n, weight, cols, n, y, cols, rows, false, TL);
-  const bool same_parts = got.parts == split_bits(count);
+  const bool same_parts = got.parts == split_bits(rows, n);
   std::printf("  %-4s dual-layout RMSNorm: Q8 codes, scales and half sums vs blocks_stage%s\n",
               same_q8 ? "ok" : "FAIL", tag.c_str());
   std::printf("  %-4s dual-layout RMSNorm: all three BF16 planes vs k_split%s\n", same_parts ? "ok" : "FAIL",

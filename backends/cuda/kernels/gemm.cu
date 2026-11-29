@@ -190,6 +190,10 @@ bool gemm_tuning_compiled_for(int tuning, int cc) {
 
 bool gemm_tuning_pdl(int tuning) { return tuning >= 0 && tables::kSkus[tuning].pdl; }
 
+size_t gemm_tuning_nvfp4_planes_at(int tuning) {
+  return tuning >= 0 ? size_t(tables::kSkus[tuning].nvfp4_planes_kib) << 10 : 0;
+}
+
 int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* arch_cc,
                      bool (*compiled)(int tuning, int cc)) {
   if (!compiled) compiled = gemm_tuning_compiled_for;

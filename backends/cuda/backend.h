@@ -303,6 +303,10 @@ struct RowNeeds {
   int rel_q = 0, max_rel_nh = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   bool moe_mxfp4 = false;  // every sparse MoE's experts MXFP4 (gpt-oss): a pass's rows through the experts at once
+  // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
+  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
+  // (wide=auto)
+  bool fp4 = false;
   bool dspark = false;
 };
 

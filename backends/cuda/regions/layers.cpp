@@ -1528,7 +1528,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   const bool kv_shares_q = in_raw[0] == in_raw[1] && in_raw[0] == in_raw[2] && same_norm(a.q_norm_in, a.k_norm_in) &&
                            same_norm(a.q_norm_in, a.v_norm_in);
   // K and V weights in 8 bits only: their norms then write the side scratch's q8 rows, never the bf16 split rows
-  // the q path's GEMMs share (rmsnorm_split of other weights writes Scratch::split).
+  // the q path's GEMMs share (rmsnorm_split of other weights writes the scratch's planes).
   const bool kv_beside = ko.side_kv && ps.round && is_swa && fused && H % 64 == 0 && round_q8 && a.conv <= 64 &&
                          a.w_k.q8_inputs() && a.w_v.q8_inputs() &&
                          !kv_shares_q && L.side && L.side->st && ko.side_stream && !q_normed;

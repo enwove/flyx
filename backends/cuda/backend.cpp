@@ -824,24 +824,9 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     // every projection of the stack is NVFP4 (17..64-row GEMMs that read the weights once) and 24 GB of the GPU stay
     // free for the sequences' wider round buffers.
     if (m->opt.wide != 1) {
-      bool nvfp4 = true;
-      std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks run no wide round
-      for (const Block& b : m->blocks)
-        if (const auto* t = std::get_if<MtpBlock>(&b)) {
-          if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
-          if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
-        }
-      for (size_t i = 0; i < m->blocks.size(); ++i) {
-        if (mtp_parts[i]) continue;
-        const Block& b = m->blocks[i];
-        if (const auto* g = std::get_if<GdnBlock>(&b)) nvfp4 = nvfp4 && g->w_in.q && g->w_out.q;
-        else if (const auto* a = std::get_if<AttnBlock>(&b)) nvfp4 = nvfp4 && a->w_in.q && a->w_out.q;
-        else if (const auto* f = std::get_if<MlpBlock>(&b)) nvfp4 = nvfp4 && f->w_gu.q && f->w_down.q;
-        else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) nvfp4 = false;
-      }
       size_t free_b = 0, total_b = 0;
       const bool roomy = gpu_memory(&free_b, &total_b) && free_b >= size_t(24) * 1000000000;
-      if (m->opt.wide == 2 || (nvfp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;
+      if (m->opt.wide == 2 || (m->need.fp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::fp4
     }
     // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
     // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of
