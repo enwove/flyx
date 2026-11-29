@@ -533,11 +533,19 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   // NVFP4 at 40960 tokens on an RTX 5060 Ti, with 0.1 GB more free, kept its certified head (0.64 GB) and 6144
   // positions on the GPU and decoded a 35K-token prompt at 41 tok/s, against 82 with the head given back and every
   // position there (the head alone: 127 against 106 tok/s on short prompts).  An explicit --kv-gpu keeps the copies.
+  // So do the low-bit copies of a long context: one in host memory crosses the bus whole every round past the switch
+  // (Inkling-2-Mini at 1M positions: 604 MB a layer, 22 ms on PCIe 4 x16), where those copies save a part of a
+  // millisecond; where their room keeps one more of them on the GPU, they go (plan::speed_frees_copies).
   const int asked = opt_.max_ctx;
   auto speed_in_the_way = [&] {
     flyx_memory_info mi{};
-    return tiers->gpu < 0 && ledger_.budget() > 0 && budget_.whole_bytes > budget_.sessions_room && api_->memory &&
-           api_->memory(bm_, &mi) == 0 && mi.speed > 0 && budget_.whole_bytes - budget_.sessions_room <= mi.speed;
+    if (tiers->gpu >= 0 || ledger_.budget() == 0 || !api_->memory || api_->memory(bm_, &mi) != 0 || mi.speed == 0)
+      return false;
+    if (budget_.whole_bytes > budget_.sessions_room && budget_.whole_bytes - budget_.sessions_room <= mi.speed)
+      return true;
+    const int bits = budget_.layout.method_arg ? budget_.layout.method_arg : 2;
+    const uint64_t copy_round = plan::copy_position_bytes(model_->desc(), bits) * uint64_t(budget_.layout.max_ctx);
+    return plan::speed_frees_copies(api_, bm_, *tiers, budget_, mi.speed, copy_round);
   };
   for (;;) {
     for (;;) {
@@ -584,9 +592,18 @@ void Engine::log_memory_plan(int asked_ctx) const {
       else
         log::info("flyx: K/V read through a %d-bit copy, the positions each token attends to most read exactly", bits);
     }
-    if (budget_.layout.copy_host > 0 && size.copies > 0)
-      log::info("flyx: the copy of %d of the %d layers in host memory",
-                std::min(budget_.layout.copy_host, size.copies), size.copies);
+    if (budget_.layout.copy_host > 0 && size.copies > 0) {
+      const int hosted = std::min(budget_.layout.copy_host, size.copies);
+      log::info("flyx: the copy of %d of the %d layers in host memory", hosted, size.copies);
+      // Each crosses the bus whole every round past the switch: its bytes grow with the conversation.
+      const int bits = budget_.layout.method_arg ? budget_.layout.method_arg : 2;
+      if (const uint64_t per = plan::copy_position_bytes(model_->desc(), bits); per > 0) {
+        const uint64_t at_ctx = uint64_t(hosted) * per * uint64_t(opt_.max_ctx);
+        log::info("flyx: a round past the switch copies them to the GPU: %s%s at %d tokens, %.2f MB for every 1,000 "
+                  "tokens of the conversation", bits == 3 ? "at least " : "", gb(at_ctx).c_str(), opt_.max_ctx,
+                  double(uint64_t(hosted) * per) * 1000.0 / 1e6);
+      }
+    }
   }
   if (const int dev = budget_.layout.device_positions; dev == 0) {
     log::info("flyx: context %d tokens: K/V in host memory, read over the bus every step (%s of host memory "
@@ -597,6 +614,14 @@ void Engine::log_memory_plan(int asked_ctx) const {
               "the bus once a conversation passes %d tokens (%s of host memory a session with its "
               "checkpoints)",
               opt_.max_ctx, dev, dev, gb(budget_.session_host_bytes).c_str());
+    // Positions read exactly past the GPU's part cross the bus every round, up to the switch (all of them without one).
+    if (flyx_seq_size sz{}; api_->seq_size(bm_, &budget_.layout, &sz) == 0 && sz.host_mapped > 0) {
+      const int end = budget_.layout.method == FLYX_KV_READ_ALL ? opt_.max_ctx : std::min(sz.strata_from, opt_.max_ctx);
+      if (end > dev)
+        log::info("flyx: a round reads the K/V of positions %d to %d over the bus while it reads them exactly: about "
+                  "%s a round at %d tokens", dev, end,
+                  gb(sz.host_mapped / uint64_t(opt_.max_ctx - dev) * uint64_t(end - dev)).c_str(), end);
+    }
   }
   if (opt_.ctx_max && model_->trained_ctx() <= 0)
     log::info("flyx: --ctx max: the model's file names no context of its own; %d tokens at most",

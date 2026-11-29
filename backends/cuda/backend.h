@@ -528,6 +528,9 @@ struct flyx_bmodel {
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
   // FLYX_MAX_ROWS.  Each sequence's round buffers hold this many rows.
   int wide_rows = FLYX_MAX_ROWS;
+  // The rows of the widest round plan lowered, FLYX_MAX_ROWS at most (a wider one reads strata attention 16 rows at a
+  // time): a session's strata scratch holds this many rows, whose log-sum-exps grow with its context.
+  int round_rows = 1;
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
@@ -970,6 +973,14 @@ struct flyx_seq {
   // written again.
   void forget_hot();
   flyx::cuda::StrataScratch strata;
+  // The rows strata holds: flyx_bmodel::round_rows when the session was built, every round plan being lowered before
+  // the sessions (plan::build).  A wide round (past FLYX_MAX_ROWS) reads strata attention 16 rows at a time.
+  int strata_rows = 0;
+  void check_strata_rows(int rows) const {
+    if (std::min(rows, FLYX_MAX_ROWS) > strata_rows)
+      throw std::logic_error("cuda: a round of " + std::to_string(rows) + " rows past its session's strata scratch (" +
+                             std::to_string(strata_rows) + " rows)");
+  }
   size_t strata_lse_bytes = 0;  // device bytes of strata.lse (reused for head logits / sampling sort after layers)
   struct Mapped {
     unsigned long long va = 0, view = 0;
@@ -1319,6 +1330,11 @@ int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
 int memory(flyx_bmodel* m, flyx_memory_info* out);
 void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
+// Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times
+// the head dim, at most; 0: nh / nkv * hd), its selection `st.how` set; s->strata's log-sum-exp bytes in
+// s->strata_lse_bytes.
+void strata_scratch(const flyx_bmodel* m, flyx_seq* s, flyx::cuda::StrataScratch& st, int rows, int nh, int nkv,
+                    int hd, int g_hd = 0);
 
 // runtime/graphs.cpp: a captured graph's nodes by kind and what it takes at most once instantiated; a
 // round plan lowered, its first graph's size (counted once: the first capture's), freed; the room for a session's

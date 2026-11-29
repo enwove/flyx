@@ -949,6 +949,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // A round reads the low-bit copy, a few positions the cache; about the switch, its rows replace
   // exact attention's at the switch and past it.
   if (ps.reads_copy(kb)) {
+    s->check_strata_rows(R);
     const bool only = ps.reads_copy_only(kb);
     const cudaEvent_t full = only ? s->copy_before(kb, R, st, true) : nullptr;
     const float scale = 1.f / std::sqrt(float(hd));
@@ -1536,6 +1537,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
   }
   if (ps.reads_copy(kb)) {
+    s->check_strata_rows(R);
     const bool only = ps.reads_copy_only(kb);
     const cudaEvent_t full = only ? s->copy_before(kb, R, st, true) : nullptr;
     const float scale = 1.f / std::sqrt(float(hd));

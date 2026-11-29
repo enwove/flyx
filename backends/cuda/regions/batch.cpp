@@ -110,6 +110,7 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
                 v.L);
     }
     if (ps.reads_copy(kb)) {
+      s->check_strata_rows(ps.rows);
       const bool stage_copy = ps.reads_copy_only(kb) && (!s->uses_shared_prefill() || s->copy_dev);
       if (stage_copy) s->copy_before(kb, ps.rows, st);  // a copy in host memory, all of it
       attention_strata(q, kb.copy_read(stage_copy), s->strata, nh, nkv, hd, ps.rows, 1.f / std::sqrt(float(hd)), s->P,

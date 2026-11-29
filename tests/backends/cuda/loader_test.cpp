@@ -214,6 +214,24 @@ void staging_width() {
   refuse_room = false;
 }
 
+// A session's strata scratch keeps log-sum-exps for every row it holds: rows x query heads x half the context in
+// binary16.  Inkling-2's 24 heads at 1M positions take 403 MB for FLYX_MAX_ROWS rows, 201 MB for DSpark's widest
+// round of 8, so the session holds the widest lowered round's rows (flyx_bmodel::round_rows), not FLYX_MAX_ROWS.
+void strata_scratch_rows() {
+  flyx_bmodel m;
+  auto lse = [&](int rows) {
+    flyx_seq s;
+    s.dry = true;
+    s.cap = 1 << 20;
+    s.strata.how = {16, 32, 0, 256};
+    strata_scratch(&m, &s, s.strata, rows, 24, 8, 128);
+    return s.strata_lse_bytes;
+  };
+  require(lse(16) == size_t(16) * 24 * 524288 * 2 && lse(8) * 2 == lse(16),
+          "strata log-sum-exps sized by the rows the scratch holds");
+  require(m.round_rows == 1, "a model with no round lowered holds one row");
+}
+
 template <class T>
 bool on_device(const T* ptr, const std::vector<T>& expected) {
   std::vector<T> actual(expected.size());
@@ -539,6 +557,7 @@ int main() {
     residual_query_extent();
     drafter_dimensions();
     staging_width();
+    strata_scratch_rows();
     oom_paths();
     memory_figures();
     pieces_and_alias();

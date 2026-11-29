@@ -649,10 +649,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   return 0;
 }
 
-// Strata attention's scratch for `rows` rows of nh query heads (g_hd: query heads a KV head times the head dim, at
-// most) over nkv KV heads, its selection `st.how` set.
 void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int rows, int nh, int nkv, int hd,
-                    int g_hd = 0) {
+                    int g_hd) {
   if (!g_hd) g_hd = nh / nkv * hd;
   st.lse_stride = ((s->cap + 1) / 2 + 7) / 8 * 8;
   st.sel_stride = std::max(1, st.how.groups(s->cap));
@@ -1119,13 +1117,16 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   s->pool_finish();  // the stagings and the copy's device home
   s->forget_hot();
   s->create_stage_stream();  // the copies to those caches' stagings
-  if (strata && nh_most > 0) {  // the scratch of a round's strata attention, FLYX_MAX_ROWS rows
+  if (strata && nh_most > 0) {  // the scratch of a round's strata attention: the widest round plan's rows
     StrataScratch& st = s->strata;
     st.how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom : s->kv_bits == 2 ? 16 : 64;
     st.how.least = m->opt.kernels.strata_least;
     st.how.recent = m->opt.kernels.strata_recent;
     st.how.most = m->opt.kernels.strata_most;
-    strata_scratch(m, s, st, FLYX_MAX_ROWS, nh_most, nkv_most, hd_most, g_hd_most);
+    // Its log-sum-exps take rows x query heads x half the context in binary16 (403 MB at 1M positions for 16 rows of
+    // 24 heads): no more rows than a lowered round has (flyx_seq::check_strata_rows refuses a wider one).
+    s->strata_rows = std::clamp(m->round_rows, 1, FLYX_MAX_ROWS);
+    strata_scratch(m, s, st, s->strata_rows, nh_most, nkv_most, hd_most, g_hd_most);
   }
   if (!s->page_layers.empty()) {
     const size_t max_misses = size_t(FLYX_MAX_ROWS) * size_t(nkv_most) * size_t(s->strata.sel_stride);

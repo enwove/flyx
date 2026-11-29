@@ -747,6 +747,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   // Its graphs' size, in every session's room (graph_room): a round plan's, but for a tree of given drafts, which the
   // engine lowers and never runs (tests and tree_bench do: a session keeps those in the room the others leave).
   if (p->phase == FLYX_PHASE_ROUND && !(p->tree && !p->drafted_tree)) plan_lowered(m, p.get());
+  if (p->phase == FLYX_PHASE_ROUND) m->round_rows = std::max(m->round_rows, std::min(p->max_rows, FLYX_MAX_ROWS));
   *out = p.release();
   return 0;
 }

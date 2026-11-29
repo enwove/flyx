@@ -458,6 +458,48 @@ int main() {
           "a copy the GPU does not hold: the fewest layers' copies in host memory (" +
               std::to_string(b.layout.copy_host) + ", want 4), the GPU's room left to K/V positions (" +
               std::to_string(b.layout.device_positions) + ", want 1024)");
+    // The head's copies kept for speed against those 4 in host memory (Engine::plan_memory gives them back first):
+    // 1 GiB more room holds every copy on the GPU, 100 MiB not one more (a copy is 293 MiB).
+    const uint64_t round = plan::kCopyRoundFloor;
+    check(plan::speed_frees_copies(&api_copy, nullptr, tiers, b, kGiB, round) &&
+              plan::speed_frees_copies(&api_copy, nullptr, tiers, b, 300 * kMiB, round) &&
+              !plan::speed_frees_copies(&api_copy, nullptr, tiers, b, 100 * kMiB, round),
+          "a copy kept for speed goes where its room keeps another low-bit copy on the GPU, and only there");
+    check(!plan::speed_frees_copies(&api_copy, nullptr, tiers, b, kGiB, round - 1) &&
+              !plan::speed_frees_copies(&api_copy, nullptr, tiers, b, 0, round),
+          "not for a copy that costs a round less than the head's copies save, nor with nothing to give");
+    plan::KvTiers users = tiers;
+    users.copy_gpu = 12;
+    plan::KvTiers capped = tiers;
+    capped.gpu = 1024;
+    const bool kept = !plan::speed_frees_copies(&api_copy, nullptr, users, b, kGiB, round) &&
+                      !plan::speed_frees_copies(&api_copy, nullptr, capped, b, kGiB, round);
+    b.layout.method = FLYX_KV_READ_ALL;
+    const bool exact = !plan::speed_frees_copies(&api_copy, nullptr, tiers, b, kGiB, round);
+    b.layout.method = FLYX_KV_STRATA;
+    check(kept && exact, "--kv-copy-gpu and --kv-gpu keep the user's placement; an exact layout has no copy to keep");
+    {
+      // copy_position_bytes: the first full-attention target cache (a drafter's and a sliding window's skipped), K's
+      // and V's codes in whole words and two binary16 pairs a KV head.
+      flyx_state st[4]{};
+      st[0].kind = FLYX_STATE_KV, st[0].layers = 1, st[0].n_kv = 8, st[0].head_dim = 128, st[0].window = 1024;
+      st[1].kind = FLYX_STATE_KV, st[1].layers = 1, st[1].n_kv = 8, st[1].head_dim = 128, st[1].draft = 1;
+      st[2].kind = FLYX_STATE_GDN;
+      st[3].kind = FLYX_STATE_KV, st[3].layers = 1, st[3].n_kv = 8, st[3].head_dim = 128;
+      flyx_model_desc d{};
+      d.n_states = 4;
+      d.states = st;
+      flyx_state q27[1]{};
+      q27[0].kind = FLYX_STATE_KV, q27[0].layers = 1, q27[0].n_kv = 4, q27[0].head_dim = 256;
+      flyx_model_desc d27{};
+      d27.n_states = 1;
+      d27.states = q27;
+      flyx_model_desc none{};
+      check(plan::copy_position_bytes(d, 2) == 576 && plan::copy_position_bytes(d, 3) == 832 &&
+                plan::copy_position_bytes(d, 4) == 1088 && plan::copy_position_bytes(d27, 2) == 544 &&
+                plan::copy_position_bytes(d, 5) == 0 && plan::copy_position_bytes(none, 2) == 0,
+            "a copy's bytes a position: Inkling-2's global layer 576 at 2 bits, the 27B's 544");
+    }
     ResourceLedger ledger2;
     plan::Budget b2;  // its leases are ledger2's: after it
     tiers.copy_gpu = 10;
