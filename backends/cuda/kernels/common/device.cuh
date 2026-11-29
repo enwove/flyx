@@ -570,6 +570,15 @@ __device__ __forceinline__ void cp_async8(void* smem, const void* gmem, bool pre
   const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(s), "l"(gmem), "r"(pred ? 8 : 0));
 }
+// v, opaque to the optimizer: a shared memory address indexed with it shares no intermediate with one indexed with v.
+// The MoE kernels' staging loops index their rows' destinations with it: CUDA 13.4's NVVM (its straight-line strength
+// reduction) based &S.rows[r] (a stride of 544) on &sm.rids[r] (the same r, a stride of 4) ahead of computing
+// &sm.rids[r], so k_moe_mxfp4_mxfp8_mma's cp.async destinations read an undefined register (stray shared writes).
+__device__ __forceinline__ int opaque(int v) {
+  asm("" : "+r"(v));
+  return v;
+}
+
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
   const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));

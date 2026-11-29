@@ -106,14 +106,14 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
       const int r = i / (RB / 16), c = i % (RB / 16);
       const bool ok = r < nb && c < 2 * n_s;
       const size_t src = ok ? (size_t(sm.rids[r]) * K + size_t(j) * RB + 16 * c) : 0;
-      cp_async16(&S.rows[r][16 * c], xa + src, ok);
+      cp_async16(&S.rows[opaque(r)][16 * c], xa + src, ok);
     }
     // the rows' scales: the 4-byte words that hold a span's (K / 32 bytes a row, any alignment; a word or so past a
     // row's last scale stays inside the scratch, which holds 4 bytes a unit)
     for (int i = tid; i < nb * (kXs / 4); i += NT) {
       const int r = i / (kXs / 4), c = i % (kXs / 4);
       const size_t at = (size_t(sm.rids[r]) * units + size_t(kSpan) * j) & ~size_t(3);
-      cp_async4(&S.xs[r][4 * c], xsc + at + 4 * c);
+      cp_async4(&S.xs[opaque(r)][4 * c], xsc + at + 4 * c);
     }
     for (int i = tid; i < NC * kSpan; i += NT) {  // a unit's 16 bytes a thread
       const int c = i / kSpan, u = i % kSpan;
@@ -296,14 +296,14 @@ __global__ void __launch_bounds__(32 * WMW * WT)
       const int r = i / (SU * 2), c = i % (SU * 2);
       const bool ok = r < nb && c < 2 * n_s;
       const size_t src = ok ? (size_t(sm.rids[r]) * K + size_t(j) * (SU * 32) + 16 * c) : 0;
-      cp_async16(&S.x[r][16 * c], xa + src, ok);
+      cp_async16(&S.x[opaque(r)][16 * c], xa + src, ok);
     }
     // the rows' scales: the 4-byte words that hold a span's (K / 32 bytes a row; a word past a row's last one stays
     // inside the scratch, which holds 4 bytes a unit)
     for (int i = tid; i < nb * XW; i += NTH) {
       const int r = i / XW, c = i % XW;
       const size_t at = (size_t(sm.rids[r]) * units + size_t(SU) * j) & ~size_t(3);
-      cp_async4(&S.xs[r][4 * c], xsc + at + 4 * c);
+      cp_async4(&S.xs[opaque(r)][4 * c], xsc + at + 4 * c);
     }
     for (int i = tid; i < WROWS * SU; i += NTH) {  // a unit's 16 bytes a thread
       const int s = i / SU, u = i % SU;

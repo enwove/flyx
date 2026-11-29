@@ -417,20 +417,20 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
       const int r = i / chunks, c = i - r * chunks;
       const bool ok = r < nb;
       const size_t src = ok ? (size_t(sm.rids[r]) * K + size_t(j) * 1024 + 16 * c) : 0;
-      cp_async16(&sm.rows[buf][r][16 * c], q8_a + src, ok);
+      cp_async16(&sm.rows[buf][opaque(r)][16 * c], q8_a + src, ok);
     }
     for (int i = tid; i < 16 * n_s; i += THREADS) {
       const int r = i / n_s, c = i - r * n_s;
       const bool ok = r < nb;
       const size_t src = ok ? (size_t(sm.rids[r]) * units + 32 * j + c) : 0;
-      cp_async4(&sm.d[buf][r][c], q8_d + src, ok);
+      cp_async4(&sm.d[buf][opaque(r)][c], q8_d + src, ok);
     }
     if constexpr (MINS) {
       for (int i = tid; i < 16 * chunks; i += THREADS) {
         const int r = i / chunks, c = i - r * chunks;
         const bool ok = r < nb;
         const size_t src = ok ? ((size_t(sm.rids[r]) * units + 32 * j) * 2 + c) : 0;
-        cp_async4(&sm.sums[buf][r][c], q8_s + src, ok);
+        cp_async4(&sm.sums[buf][opaque(r)][c], q8_s + src, ok);
       }
     }
     cp_async_commit();
