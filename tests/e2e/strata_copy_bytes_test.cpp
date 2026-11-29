@@ -56,7 +56,10 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, const 
     if (st.kind == FLYX_STATE_KV && !st.draft && st.window <= 0)
       want_kv += 2ull * st.layers * st.n_kv * (st.layers == 1 ? st.head_dim + sizeof(float) : 2 * st.head_dim);
   }
-  check(api->estimate_load(&desc, &oo, 0, 0, &est) == 0 && est.target_kv_bytes_per_position == want_kv,
+  // The estimate first: a message built in the same call could read est before estimate_load fills it (GCC
+  // evaluates check()'s arguments right to left).
+  const bool estimated = api->estimate_load(&desc, &oo, 0, 0, &est) == 0;
+  check(estimated && est.target_kv_bytes_per_position == want_kv,
         path + ": K/V a position by the estimate " + std::to_string(est.target_kv_bytes_per_position) + ", want " +
             std::to_string(want_kv) + " (the full-attention caches', no sliding window's)");
 
