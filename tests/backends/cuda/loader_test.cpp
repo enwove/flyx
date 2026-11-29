@@ -15,6 +15,7 @@
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
+#include "backends/cuda/runtime/offload/mapped_experts.h"
 
 namespace flyx::cuda {
 namespace {
@@ -183,10 +184,33 @@ void pieces_and_alias() {
     CK(cudaMalloc(&scratch, gran));
     CK(cudaMemset(a, 0x45, gran));
     CK(cudaMemset(b + gran, 0x98, gran));
+    DevicePieces slot;
+    auto* staging = static_cast<uint8_t*>(expert_pages(2 * gran, 2 * gran, &slot));
+    require(staging != nullptr, "device prompt slot");
+    std::vector<uint8_t> hot{1, 0};
+    MappedExpertPair::PromptPlane prompt;
+    prompt.hot = &hot;
+    prompt.source = a;
+    prompt.bytes = gran + 13;  // the final granule is padded in VMM, but only 13 bytes belong to the plane
+    prompt.dest = static_cast<uint8_t*>(expert_page_view({first.handles[0], slot.handles[1]}, &prompt.view));
+    require(prompt.dest != nullptr, "contiguous prompt plane");
+    CK(cudaMemset(staging, 0xaa, 2 * gran));
+    CK(cudaMemset(a + gran, 0x72, gran));
+    prompt.upload(nullptr);
+    std::array<uint8_t, 15> edge{};
+    CK(cudaMemcpy(edge.data(), prompt.dest + gran - 1, edge.size(), cudaMemcpyDeviceToHost));
+    require(edge.front() == 0x45 && edge[1] == 0x72 && edge[13] == 0x72 && edge.back() == 0xaa,
+            "resident and staged host pages preserve the tail of the slot");
     const auto resident = first.handles[0], host = second.handles[1];
     copy_expert_pages(first, 0, second, 1, scratch);
     CK(cudaStreamSynchronize(nullptr));
     exchange_expert_backing(first, 0, second, 1);
+    replace_expert_view_page(prompt.view, 0, slot.handles[0]);
+    hot[0] = 0;
+    prompt.upload(nullptr);
+    CK(cudaMemcpy(edge.data(), prompt.dest + gran - 1, edge.size(), cudaMemcpyDeviceToHost));
+    require(edge.front() == 0x45 && edge[1] == 0x72 && edge.back() == 0xaa,
+            "a demoted resident page is staged at the same prompt address");
     require(first.handles[0] == host && second.handles[1] == resident, "global page exchange preserves device quota");
     std::vector<uint8_t> bytes(gran);
     for (const auto [src, expected] : {std::pair{a, 0x45}, std::pair{b + gran, 0x98}}) {

@@ -290,6 +290,27 @@ void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, 
   copy_page_bytes(bp, scratch, gran, nullptr);
 }
 
+void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out) {
+  return map_range(size_mul(handles.size(), vmm_granularity()), out, [&](const Vmm& v, CUdeviceptr va, size_t) {
+    out->granule_mappings = true;
+    for (auto h : handles) {
+      piece_check(v.map(va + out->mapped, v.gran, 0, h, 0), "mapping prompt expert page", v.gran);
+      out->mapped += v.gran;
+    }
+  }, /*device_only=*/false);
+}
+
+void replace_expert_view_page(DevicePieces& view, size_t page, unsigned long long handle) {
+  const Vmm& v = vmm();
+  const CUdeviceptr address = view.va + page * v.gran;
+  check(v.unmap(address, v.gran), "unmapping prompt expert page");
+  check(v.map(address, v.gran, 0, handle, 0), "remapping prompt expert page");
+  CUmemAccessDesc access{};
+  access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+  access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  check(v.set_access(address, v.gran, &access, 1), "granting access to prompt expert page");
+}
+
 void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t bi) {
   const Vmm& v = vmm();
   const auto av = CUdeviceptr(a.va + ai * v.gran), bv = CUdeviceptr(b.va + bi * v.gran);

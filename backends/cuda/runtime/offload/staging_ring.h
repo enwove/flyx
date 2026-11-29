@@ -101,13 +101,14 @@ class StagingRing {
     bool released_ = false;
   };
 
-  void allocate(flyx_bmodel* model, const std::array<size_t, N>& capacities, bool bounce, RowPool* pool = nullptr) {
+  void allocate(flyx_bmodel* model, const std::array<size_t, N>& capacities, bool bounce, RowPool* pool = nullptr,
+                const std::array<uint8_t*, N>& backing = {}) {
     pool_ = pool;
     copy_.create();
     for (size_t i = 0; i < N; ++i) {
       auto& slot = slots_[i];
       if (!(slot.capacity = capacities[i])) continue;
-      slot.device = model->alloc<uint8_t>(slot.capacity);
+      slot.device = backing[i] ? backing[i] : model->alloc<uint8_t>(slot.capacity);
       if (bounce) slot.bounce = model->host_pinned<uint8_t>(slot.capacity);
       slot.uploaded.create();
       slot.consumed.create();

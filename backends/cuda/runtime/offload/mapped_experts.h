@@ -17,14 +17,24 @@ namespace flyx::cuda {
 // Every round sees stable projection addresses. At quiescence, equally sized pages can exchange
 // physical backing across weights without increasing the device budget or changing any value.
 struct MappedExpertPair {
+  struct PromptPlane {
+    DevicePieces view;
+    const DevicePieces* slot = nullptr;
+    size_t first = 0, bytes = 0;
+    const std::vector<uint8_t>* hot = nullptr;
+    const uint8_t* source = nullptr;
+    uint8_t* dest = nullptr;
+    void upload(cudaStream_t stream) const;
+  };
   struct Projection {
     ExpertMat mat;
     size_t payload = 0, scales = 0;
+    ExpertMat prompt;
+    std::array<PromptPlane, 2> planes;
     size_t gather_bytes(int pairs) const;
     ExpertMat gather(uint8_t* buffer, const int* ids, int* compact, int pairs, cudaStream_t stream) const;
     // `count` copies of its experts in `buffer` (gather's layout), and the planes that copy into them.
     ExpertMat copies(uint8_t* buffer, int count, GatherPlanes* planes) const;
-    ExpertMat stage(uint8_t* buffer, cudaStream_t stream) const;
   };
   Projection gate, down;
   const std::atomic<bool>* gather = nullptr;
@@ -94,6 +104,7 @@ private:
     uint8_t* data = nullptr;
     std::vector<uint8_t> hot;
     bool host_reads = false;  // its host pages readable by the CPU (start_hybrid, promote)
+    std::vector<MappedExpertPair::PromptPlane*> views;
   };
   struct Histogram {
     explicit Histogram(size_t n) : order(n), decode(n), recorded(n), heat(n), unsaved(n) {}
@@ -130,9 +141,10 @@ private:
   enum class Placement { ColdPrompt, Load, BetweenRequests };
   void promote(Placement mode);
   void rank_experts(bool all);
-  std::deque<MappedExpertPair> pairs_;
-  StagingRing<2> prefill_ring_;
+  std::array<DevicePieces, 2> prefill_backing_;
   std::deque<Plane> planes_;
+  std::deque<MappedExpertPair> pairs_;
+  StagingRing<2> prefill_ring_;  // drains before the views or their backing are released
   std::map<std::pair<int, int>, Histogram> histograms_;
   uint8_t* scratch_ = nullptr;
   size_t granule_ = 0, sessions_ = 0;

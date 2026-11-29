@@ -60,23 +60,70 @@ ExpertMat MappedExpertPair::Projection::copies(uint8_t* buffer, int pairs, Gathe
   return staged;
 }
 
-ExpertMat MappedExpertPair::Projection::stage(uint8_t* buffer, cudaStream_t stream) const {
-  auto staged = mat;
-  auto copy = [&](auto& ptr, size_t bytes, size_t offset) {
-    if (!ptr || !bytes) return;
-    CK(cudaMemcpyAsync(buffer + offset, ptr, bytes, cudaMemcpyDeviceToDevice, stream));
-    ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(buffer + offset);
-  };
-  copy(staged.w, payload, 0);
-  copy(staged.q, payload, 0);
-  copy(staged.blk.data, payload, 0);
-  copy(staged.s, scales, checkpoint_align(payload));
-  copy(staged.blk.scales, scales, checkpoint_align(payload));
-  return staged;
+void MappedExpertPair::PromptPlane::upload(cudaStream_t stream) const {
+  if (!bytes) return;
+  if (!view.va) {
+    CK(cudaMemcpyAsync(dest, source, bytes, cudaMemcpyDeviceToDevice, stream));
+    return;
+  }
+  const size_t gran = vmm_granularity();
+  for (size_t p = 0; p < hot->size();) {
+    if ((*hot)[p]) {
+      ++p;
+      continue;
+    }
+    const size_t start = p * gran;
+    do { ++p; } while (p < hot->size() && !(*hot)[p]);
+    const size_t end = std::min(bytes, p * gran);
+    CK(cudaMemcpyAsync(dest + start, source + start, end - start, cudaMemcpyDeviceToDevice, stream));
+  }
 }
 
 void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_t, 2>& slots) {
-  prefill_ring_.allocate(model, slots, false);
+  std::array<uint8_t*, 2> backing{};
+  for (size_t i = 0; i < slots.size(); ++i) {
+    backing[i] = static_cast<uint8_t*>(expert_pages(slots[i], slots[i], &prefill_backing_[i]));
+    if (backing[i]) model->bytes = size_add(model->bytes, slots[i]);
+  }
+  prefill_ring_.allocate(model, slots, false, nullptr, backing);
+  for (auto& pair : pairs_) {
+    if (pair.stage_min_rows == INT_MAX) continue;
+    for (size_t i = 0; i < slots.size(); ++i) {
+      auto& projection = i ? pair.down : pair.gate;
+      auto& mat = projection.prompt = projection.mat;
+      size_t first = 0;
+      auto bind = [&](auto& ptr, size_t bytes, size_t index) {
+        if (!ptr || !bytes) return;
+        auto it = std::find_if(planes_.begin(), planes_.end(), [&](const Plane& plane) {
+          return static_cast<const void*>(ptr) == plane.data;
+        });
+        if (it == planes_.end()) throw std::logic_error("missing prompt expert plane");
+        if (it->hot.empty()) return;  // small resident plane, already directly addressable
+        auto& p = projection.planes[index];
+        p.bytes = bytes;
+        p.first = first;
+        p.hot = &it->hot;
+        p.slot = &prefill_backing_[i];
+        p.source = it->data;
+        first = size_add(first, it->hot.size());
+        if (first > slots[i] / granule_) throw std::logic_error("expert projection exceeds prefill slot");
+        if (backing[i]) {
+          std::vector<unsigned long long> handles(it->hot.size());
+          for (size_t j = 0; j < handles.size(); ++j)
+            handles[j] = it->hot[j] ? it->memory.handles[j] : p.slot->handles[p.first + j];
+          p.dest = static_cast<uint8_t*>(expert_page_view(handles, &p.view));
+        }
+        if (p.dest) it->views.push_back(&p);
+        else p.dest = prefill_ring_.device(i) + p.first * granule_;
+        ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(p.dest);
+      };
+      bind(mat.w, projection.payload, 0);
+      bind(mat.q, projection.payload, 0);
+      bind(mat.blk.data, projection.payload, 0);
+      bind(mat.s, projection.scales, 1);
+      bind(mat.blk.scales, projection.scales, 1);
+    }
+  }
 }
 
 void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate,
@@ -87,11 +134,9 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
   int grouped = 0;
   for (int i = 0; i < 2; ++i) {
     const auto& projection = i ? f.mapped->down : f.mapped->gate;
-    ExpertMat mat;
-    StagingRing<2>::Lease lease(prefill_ring_, i, launch.st, [&](uint8_t* buffer, size_t size, cudaStream_t copy) {
-      if (size_add(checkpoint_align(projection.payload), projection.scales) > size)
-        throw std::logic_error("expert projection exceeds prefill slot");
-      mat = projection.stage(buffer, copy);
+    const auto& mat = projection.prompt;
+    StagingRing<2>::Lease lease(prefill_ring_, i, launch.st, [&](uint8_t*, size_t, cudaStream_t copy) {
+      for (const auto& plane : projection.planes) plane.upload(copy);
     });
     lease.wait();
     if (!i) {
@@ -150,8 +195,8 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     if (model->opt.expert_adapt && !scratch_) scratch_ = model->alloc<uint8_t>(vmm_granularity());
   }
   {
-    auto projection = [&](int weight, const ExpertMat& mat) {
-      MappedExpertPair::Projection result{mat};
+    auto projection = [&](int weight, const ExpertMat& mat, MappedExpertPair::Projection& result) {
+      result.mat = mat;
       for (const auto& plane : planes_) {
         if (plane.weight != weight) continue;
         const size_t bytes = plane.stride * block.n_experts;
@@ -159,11 +204,10 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
         if (addr == mat.w || addr == mat.q || addr == mat.blk.data) result.payload = bytes;
         if (addr == mat.s || addr == mat.blk.scales) result.scales = bytes;
       }
-      return result;
     };
     auto& mapped = pairs_.emplace_back();
-    mapped.gate = projection(gate, block.gate_up);
-    mapped.down = projection(down, block.down);
+    projection(gate, block.gate_up, mapped.gate);
+    projection(down, block.down, mapped.down);
     mapped.weights = {gate, down};
     mapped.hidden = block.hidden;
     mapped.top_k = block.top_k;
@@ -458,6 +502,11 @@ void ExpertAddressSpace::promote(Placement mode) {
       hybrid_->set_readable(a.plane->data, a.index, a.plane->host_reads);
       hybrid_->set_readable(b.plane->data, b.index, false);
     }
+    // Rounds keep their original VA. Refresh the prompt aliases at the same quiescent boundary.
+    for (auto* view : a.plane->views)
+      replace_expert_view_page(view->view, a.index, view->slot->handles[view->first + a.index]);
+    for (auto* view : b.plane->views)
+      replace_expert_view_page(view->view, b.index, b.plane->memory.handles[b.index]);
   }
   if (i) {
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);

@@ -540,6 +540,9 @@ struct DevicePieces {
 void* device_pieces(size_t bytes, DevicePieces* out);
 void* device_alias(size_t bytes, DevicePieces* out);
 void* expert_pages(size_t total, size_t resident, DevicePieces* out);
+// A contiguous view of existing granule handles. The mappings borrow their backing.
+void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out);
+void replace_expert_view_page(DevicePieces& view, size_t page, unsigned long long handle);
 void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, size_t bi, uint8_t* scratch);
 void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t bi);
 // The CPU's reads of a host-located expert page (the hybrid cold experts' workers), beside the device's access; a

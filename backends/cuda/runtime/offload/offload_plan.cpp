@@ -117,7 +117,10 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
           int64_t(f.n_experts - plan.hot[w]) * f.top_k >= f.n_experts) {
         const auto projection = expert_layout(weight(w), o.packed_blocks);
         auto& slot = plan.prefill_slots[w == f.down];
-        slot = std::max(slot, size_add(checkpoint_align(projection.payload_bytes()), projection.scale_bytes()));
+        // Each plane starts on a VMM granule so its resident pages can appear in the prompt view.
+        const size_t gran = vmm_granularity();
+        auto rounded = [gran](size_t n) { return size_add(n, gran - 1) / gran * gran; };
+        slot = std::max(slot, size_add(rounded(projection.payload_bytes()), rounded(projection.scale_bytes())));
       }
       if (plan.experts[w]) continue;
       plan.experts[w] = 1;
