@@ -29,32 +29,6 @@ void round_q8_row(double* row, int K) {
   for (int i = 0; i < K; ++i) row[i] = double(p[size_t(i)]) * double(d[size_t(i / 32)]);
 }
 
-MoeScratch moe_scratch(int R, int top_k, int E, int H, int I) {
-  MoeScratch msc{};
-  msc.pairs = dev<int>(size_t(R) * top_k);
-  msc.tasks = dev<MoeTask>(size_t(moe_task_room(R * top_k, E, R)));
-  msc.n_tasks = dev<int>(kMoeTaskClasses);
-  msc.down_buf = dev<float>(size_t(R) * top_k * std::max(H, 2 * I));
-  msc.stage_elems = std::max(size_t(R) * H, size_t(R) * top_k * I);
-  const size_t q8_a = (msc.stage_elems + 255) / 256 * 256;
-  const size_t q8_d = (((msc.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
-  const size_t q8_s = (((msc.stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
-  uint8_t* stage = dev<uint8_t>(std::max(msc.stage_elems * sizeof(bf16), q8_a + q8_d + q8_s));
-  msc.q8_a = reinterpret_cast<int8_t*>(stage);
-  msc.q8_d = reinterpret_cast<float*>(stage + q8_a);
-  msc.q8_s = reinterpret_cast<float*>(stage + q8_a + q8_d);
-  msc.bf16_a = reinterpret_cast<bf16*>(stage);
-  msc.chunk_rows = R;
-  msc.max_experts = E;
-  msc.max_top_k = top_k;
-  return msc;
-}
-void free_scratch(const MoeScratch& msc) {  // q8_a: the staging buffer's start
-  for (void* p : {static_cast<void*>(msc.pairs), static_cast<void*>(msc.tasks), static_cast<void*>(msc.n_tasks),
-                  static_cast<void*>(msc.down_buf), static_cast<void*>(msc.q8_a)})
-    CK(cudaFree(p));
-}
-
 // How the experts take their inputs: binary16 pairs (the format's own), 8 bits (FLYX_ACT_Q8), bf16 (FLYX_ACT_BF16),
 // MXFP8 (FLYX_ACT_MXFP8), or MXFP8 in passes of more than FLYX_MAX_ROWS rows and 8 bits in the others
 // (FLYX_ACT_MXFP8_Q8).

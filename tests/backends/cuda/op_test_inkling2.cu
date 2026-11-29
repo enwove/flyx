@@ -1891,8 +1891,6 @@ void test_moe_dp4a_variants() {
     CK(cudaFree(p));
 }
 
-}  // namespace
-
 // BF16 experts whose rows do not all start on 16 bytes and whose widths end inside a load (K of 100 and 52): the
 // one-value loads sum as the 16-byte ones do; a round of 5 rows and a prefill pass of 37 (whose widths keep it off the
 // tensor cores, moe_bf16_pass_takes, though its scratch holds the bf16 rows they would take) against float64, and
@@ -1920,16 +1918,7 @@ void test_moe_bf16_unaligned() {
   int* d_eidx = dev<int>(eidx.size());
   CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * 4, cudaMemcpyHostToDevice));
   float* d_ew = up(ew);
-  MoeScratch msc{};
-  msc.pairs = dev<int>(size_t(P) * top_k);
-  msc.tasks = dev<MoeTask>(size_t(P) * top_k);
-  msc.n_tasks = dev<int>(1);
-  msc.down_buf = dev<float>(size_t(P) * top_k * std::max(H, 2 * I));
-  msc.stage_elems = std::max(size_t(P) * H, size_t(P) * top_k * I);
-  msc.bf16_a = dev<bf16>(msc.stage_elems);
-  msc.chunk_rows = P;
-  msc.max_experts = E;
-  msc.max_top_k = top_k;
+  const MoeScratch msc = moe_scratch(P, top_k, E, H, I);
   const MoeAct act{FLYX_MOE_SWIGLU, 0.f, 0.f, nullptr};
 
   Vec want_act(size_t(P) * top_k * I), want_y(size_t(P) * H, 0.0);
@@ -1938,7 +1927,7 @@ void test_moe_bf16_unaligned() {
       const int slot = r * top_k + k, e = eidx[size_t(slot)];
       Vec g(size_t(2) * I), d(static_cast<size_t>(H));
       ops::linear_expert_f64(x.data() + size_t(r) * H, H, gu.data(), e, 2 * I, g.data());
-      for (int i = 0; i < I; ++i) want_act[size_t(slot) * I + i] = g[i] / (1.0 + std::exp(-g[i])) * g[I + i];
+      for (int i = 0; i < I; ++i) want_act[size_t(slot) * I + i] = ops::silu(g[i]) * g[I + i];
       ops::linear_expert_f64(want_act.data() + size_t(slot) * I, I, dn.data(), e, H, d.data());
       for (int c = 0; c < H; ++c) want_y[size_t(r) * H + c] += ew[size_t(slot)] * d[c];
     }
@@ -1967,13 +1956,14 @@ void test_moe_bf16_unaligned() {
     expect_bits("moe_gate_up bf16 unaligned, each row alone" + tag, act_r, Vec(act1.begin(), act1.begin() + na));
     expect_bits("moe_down bf16 unaligned, each row alone" + tag, y_r, Vec(y1.begin(), y1.begin() + ny));
   }
+  free_scratch(msc);
   for (void* p : {static_cast<void*>(const_cast<bf16*>(w_gu.w)), static_cast<void*>(const_cast<bf16*>(w_dn.w)),
                   static_cast<void*>(d_x), static_cast<void*>(d_eidx), static_cast<void*>(d_ew),
-                  static_cast<void*>(msc.pairs), static_cast<void*>(msc.tasks), static_cast<void*>(msc.n_tasks),
-                  static_cast<void*>(msc.down_buf), static_cast<void*>(msc.bf16_a), static_cast<void*>(d_act),
-                  static_cast<void*>(d_y)})
+                  static_cast<void*>(d_act), static_cast<void*>(d_y)})
     cudaFree(p);
 }
+
+}  // namespace
 
 void test_inkling2_moe() {
   test_inkling2_moe_norm();
