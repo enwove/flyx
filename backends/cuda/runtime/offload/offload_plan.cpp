@@ -302,9 +302,16 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
     for (int w : projections(*layers.at(trained[l].weights))) plan.hot[w] = keep[l];
 }
 
-bool cpu_computes_experts(const flyx_moe_block& f) {
+bool cpu_computes_experts(const flyx_model_desc& d, const flyx_moe_block& f) {
+  // The inputs the GPU's kernels give the experts' resident part and staged banks: their format's or 8 bits (bf16 and
+  // MXFP8 inputs take planes the CPU path's banks do not hold)
+  auto inputs = [&](int w) {
+    const int a = w >= 0 && w < d.n_weights ? d.weights[w].activations : FLYX_ACT_FORMAT;
+    return a == FLYX_ACT_FORMAT || a == FLYX_ACT_Q8;
+  };
   return (f.gate_up >= 0 || f.separate_gate_up) && (f.act == FLYX_MOE_SITU || f.act == FLYX_MOE_SWIGLU) &&
-         f.gate_b < 0 && f.up_b < 0 && f.down_b < 0;
+         f.gate_b < 0 && f.up_b < 0 && f.down_b < 0 && inputs(f.gate_up < 0 ? f.gate : f.gate_up) &&
+         (f.gate_up >= 0 || inputs(f.up)) && inputs(f.down);
 }
 
 // Mapped experts run the GPU's own kernels wherever they live, so a layer's cold experts cost only the reads of the
@@ -430,7 +437,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    if (stacked_at_load(f) || (!mapped && !cpu_computes_experts(f))) {
+    if (stacked_at_load(f) || (!mapped && !cpu_computes_experts(d, f))) {
       // Every expert stays on the device: off the mapped path where the CPU path does not compute the layer.
       if (o.gpu_experts < f.n_experts && seen.insert(first(f)).second) ++plan.kept_whole;
       for (int w : projections(f)) plan.hot[w] = f.n_experts;
@@ -482,7 +489,8 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     size_t max_stride = 0;
     for (const int w : ws) {
       const auto layout = expert_layout(weight(w), o.packed_blocks);
-      for (size_t bytes : {layout.payload_bytes(), layout.scale_bytes(), layout.expert_scales * sizeof(float)})
+      for (size_t bytes : {layout.payload_bytes(), layout.scale_bytes(), layout.e8_bytes(),
+                           layout.expert_scales * sizeof(float)})
         max_stride = std::max(max_stride, bytes / e);
     }
     for (const int w : ws) plan.layer_max_stride[size_t(w)] = std::max(plan.layer_max_stride[size_t(w)], max_stride);
@@ -501,7 +509,8 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         // Each plane starts on a VMM granule so its resident pages can appear in the prompt view.
         const size_t gran = vmm_granularity();
         auto rounded = [gran](size_t n) { return size_add(n, gran - 1) / gran * gran; };
-        slot = std::max(slot, size_add(rounded(projection.payload_bytes()), rounded(projection.scale_bytes())));
+        slot = std::max(slot, size_add(size_add(rounded(projection.payload_bytes()), rounded(projection.scale_bytes())),
+                                       rounded(projection.e8_bytes())));
       }
       if (plan.experts[w]) continue;
       plan.experts[w] = 1;
@@ -512,7 +521,8 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         const size_t granule = vmm_granularity();
         plan.largest_plane = std::max(plan.largest_plane, layout.payload_bytes());
         const size_t slots = mapped_layer_resident_slots(plan.layer_max_stride[size_t(w)], e, hot, granule);
-        for (size_t bytes : {layout.payload_bytes(), layout.scale_bytes(), layout.expert_scales * sizeof(float)}) {
+        for (size_t bytes : {layout.payload_bytes(), layout.scale_bytes(), layout.e8_bytes(),
+                             layout.expert_scales * sizeof(float)}) {
           if (bytes < granule && hot) {
             plan.resident_expert_bytes = size_add(plan.resident_expert_bytes, bytes);
             continue;

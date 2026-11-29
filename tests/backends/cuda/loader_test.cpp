@@ -3251,12 +3251,17 @@ void router_f32_estimates() {
 
 void expert_estimates() {
   constexpr int e = 2, k = 256;
-  struct Case { int dtype, file_row, device_row; bool packed, scale; };
+  // MXFP4: 8 blocks a row, 16 bytes of codes and a binary16 scale each; with MXFP8 inputs their E8M0 exponents on a
+  // 16-byte stride, in place of the scales (every pass MXFP8) or beside them (8-bit rounds)
+  struct Case { int dtype, file_row, device_row; bool packed, scale; int act = FLYX_ACT_FORMAT; };
   for (const auto& c : {
            Case{FLYX_DT_GGML_Q4_K, 144, 148, true, false}, Case{FLYX_DT_GGML_Q4_K, 144, 148, true, true},
            Case{FLYX_DT_GGML_Q4_K, 144, 512, false, true}, Case{FLYX_DT_GGML_Q8_0, 272, 272, true, false},
            Case{FLYX_DT_GGML_NVFP4, 144, 144, true, false}, Case{FLYX_DT_GGML_NVFP4, 144, 144, false, true},
-           Case{FLYX_DT_F32, 1024, 512, true, true}, Case{FLYX_DT_BF16, 512, 512, true, false}}) {
+           Case{FLYX_DT_F32, 1024, 512, true, true}, Case{FLYX_DT_BF16, 512, 512, true, false},
+           Case{FLYX_DT_GGML_MXFP4, 136, 144, true, false},
+           Case{FLYX_DT_GGML_MXFP4, 136, 144, true, false, FLYX_ACT_MXFP8},
+           Case{FLYX_DT_GGML_MXFP4, 136, 160, true, false, FLYX_ACT_MXFP8_Q8}}) {
     std::vector<uint8_t> data(e * 2 * k * c.file_row);
     for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i % 31);
     float scales[e] = {1.f, 2.f};
@@ -3265,7 +3270,7 @@ void expert_estimates() {
     flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
     flyx_tensor_view s{"scales", FLYX_DT_F32, 1, {e}, scales, sizeof(scales)};
     flyx_weight weights[] = {
-        {&gu, nullptr, c.scale ? &s : nullptr}, {&down, nullptr, c.scale ? &s : nullptr}, {&router}};
+        {&gu, nullptr, c.scale ? &s : nullptr, c.act}, {&down, nullptr, c.scale ? &s : nullptr}, {&router}};
     if (c.dtype == FLYX_DT_GGML_Q8_0) weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
     flyx_block b{};
     b.kind = FLYX_BLOCK_MOE;
@@ -3335,7 +3340,12 @@ void expert_estimates() {
       require(m.bytes == est.weights_bytes && m.pinned_bytes == est.offload_pinned_bytes &&
                   m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
               "resident planes, adaptive placement and split host scratch match estimate");
-      if (hot == 1) {
+      // MXFP8 inputs take an E8M0 plane the CPU path's banks do not hold (cpu_computes_experts): the layer keeps every
+      // expert on the GPU (OffloadPlan::kept_whole), as the estimate has it
+      const bool mxfp8 = c.act == FLYX_ACT_MXFP8 || c.act == FLYX_ACT_MXFP8_Q8;
+      require(!mxfp8 || (!f.cold_gu && !f.cold_down && plan.kept_whole == (hot < e ? 1 : 0)),
+              "MXFP8 inputs keep the layer whole on the GPU");
+      if (hot == 1 && !mxfp8) {
         if (shared->q8) {
           std::vector<float> row(k, -1.f);
           row[0] = INFINITY;
@@ -3935,6 +3945,102 @@ void layer_estimates() {
   options.gpu_layers = 0;
   auto plan = plan_offload(d, options);
   require(plan.stream.blocks == std::vector<char>({1, 1, 0, 0, 0}), "DV context projections stay resident");
+}
+
+// The planes WeightLoader::expert_mat stages for MXFP4 experts with MXFP8 or 8-bit inputs, as the host packs them:
+// gpt-oss's gate and up stacked expert by expert, random blocks (every exponent), K 2880 (90 units: E8M0 rows of 96
+// bytes, 6 of them zeros), more rows than a staging slot holds in every mode (chunks starting inside an expert, the
+// last one short).  Every pass MXFP8: no scales; 8-bit rounds: the scales beside the exponents; q8: no exponents.
+void expert_staging() {
+  constexpr size_t E = 4, N = 11000, K = 2880, units = K / 32, pitch = 96, file_row = units * 17, rows = E * 2 * N;
+  require(mxfp4_e8_pitch(int(K)) == int(pitch), "E8M0 rows of 90 units on 96 bytes");
+  std::vector<uint8_t> gate(E * N * file_row), up(gate.size());
+  uint32_t h = 2166136261u;
+  for (auto* v : {&gate, &up})
+    for (uint8_t& b : *v) b = uint8_t((h = h * 1664525u + 1013904223u) >> 24);
+  // the stack's rows as the host packs them: expert e's gate rows, then its up rows
+  std::vector<uint8_t> codes(rows * units * 16), e8(rows * pitch, 0);
+  std::vector<uint16_t> scales(rows * units);
+  for (size_t r = 0; r < rows; ++r) {
+    const size_t e = r / (2 * N), j = r % (2 * N);
+    const uint8_t* src = (j < N ? gate : up).data() + (e * N + j % N) * file_row;
+    blocks_pack(FLYX_DT_GGML_MXFP4, src, units, codes.data() + r * units * 16, scales.data() + r * units);
+    blocks_e8m0(src, units, e8.data() + r * pitch);
+  }
+  for (int act : {FLYX_ACT_MXFP8, FLYX_ACT_MXFP8_Q8, FLYX_ACT_Q8}) {
+    const int64_t shape[3] = {int64_t(E), int64_t(N), int64_t(K)};
+    flyx_tensor_view vg{"gate", FLYX_DT_GGML_MXFP4, 3, {shape[0], shape[1], shape[2]}, gate.data(), gate.size()};
+    flyx_tensor_view vu{"up", FLYX_DT_GGML_MXFP4, 3, {shape[0], shape[1], shape[2]}, up.data(), up.size()};
+    flyx_weight ws[2] = {{&vg, nullptr, nullptr, act}, {&vu, nullptr, nullptr, act}};
+    flyx_model_desc d{};
+    d.weights = ws;
+    d.n_weights = 2;
+    flyx_bmodel m;
+    WeightLoader loader(&m, d);
+    std::shared_ptr<ColdMatrix> cold;
+    const ExpertMat em = loader.expert_mat(std::vector<int>{0, 1}, int(E), false, cold);
+    loader.finish();
+    const size_t slot_rows = (kLoadSlotBytes - (act == FLYX_ACT_Q8 ? 16 : 32)) /
+                             (units * 16 + (act == FLYX_ACT_MXFP8 ? 0 : units * 2) + (act == FLYX_ACT_Q8 ? 0 : pitch));
+    require(rows > 2 * slot_rows && rows % slot_rows && (slot_rows % (2 * N)) % N, "chunks inside the experts");
+    auto plane = [](const void* dev_ptr, size_t bytes) {
+      std::vector<uint8_t> v(bytes);
+      CK(cudaMemcpy(v.data(), dev_ptr, bytes, cudaMemcpyDeviceToHost));
+      return v;
+    };
+    const auto* sb = reinterpret_cast<const uint8_t*>(scales.data());
+    const std::vector<uint8_t> scale_bytes(sb, sb + scales.size() * sizeof(uint16_t));
+    require(size_t(em.n_experts) == E && size_t(em.N) == 2 * N && plane(em.blk.data, codes.size()) == codes,
+            "the staged codes");
+    require(act == FLYX_ACT_MXFP8 ? !em.blk.scales : plane(em.blk.scales, scale_bytes.size()) == scale_bytes,
+            "the staged scales, where rounds read them");
+    require(act == FLYX_ACT_Q8 ? !em.blk.e8 : plane(em.blk.e8, e8.size()) == e8,
+            "the staged E8M0 exponents, rows of 96 bytes ending in zeros");
+  }
+}
+
+// The MXFP8 pass kernels' offsets in 32 bits (kernel_limits, before a load allocates): the experts' codes and a
+// prefill pass's staged rows under 4 GiB; and bf16 or MXFP8 inputs on MXFP4 experts kept packed alone (mxfp4_inputs).
+// Shapes alone: nothing is read or allocated.
+void mxfp8_limits() {
+  flyx_tensor_view gu{"gate_up", FLYX_DT_GGML_MXFP4, 3, {128, 2 * 2880, 2880}};
+  flyx_tensor_view dn{"down", FLYX_DT_GGML_MXFP4, 3, {128, 2880, 2880}};
+  flyx_weight ws[2] = {{&gu, nullptr, nullptr, FLYX_ACT_MXFP8}, {&dn, nullptr, nullptr, FLYX_ACT_MXFP8}};
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  b.moe.hidden = b.moe.inter = 2880;
+  b.moe.n_experts = 128;
+  b.moe.top_k = 4;
+  b.moe.gate_up = 0, b.moe.down = 1;
+  b.moe.gate = b.moe.up = b.moe.post_conv = -1;
+  flyx_model_desc d{};
+  d.weights = ws;
+  d.n_weights = 2;
+  d.blocks = &b;
+  d.n_blocks = 1;
+  std::string why;
+  require(kernel_limits(d, &why), "gpt-oss-120b's experts with MXFP8 inputs (1.06 GB of codes a matrix)");
+  b.moe.n_experts = 1024;  // 8.5 GB of codes
+  require(!kernel_limits(d, &why) && why.find("32-bit") != std::string::npos, "experts' codes past 4 GiB");
+  for (auto& w : ws) w.activations = FLYX_ACT_MXFP8_Q8;
+  require(!kernel_limits(d, &why), "... with MXFP8 inputs in passes alone");
+  for (auto& w : ws) w.activations = FLYX_ACT_Q8;
+  require(kernel_limits(d, &why), "... with 8-bit inputs: no 32-bit offsets");
+  for (auto& w : ws) w.activations = FLYX_ACT_MXFP8;
+  b.moe.n_experts = 64;
+  b.moe.top_k = 64;
+  b.moe.inter = 8192;  // 16384 rows x 64 x 8192: 8.6 GB staged for the down pass
+  require(!kernel_limits(d, &why) && why.find("32-bit") != std::string::npos, "a pass's staged rows past 4 GiB");
+  b.moe.inter = 2048;  // 2.1 GB
+  require(kernel_limits(d, &why), "a pass's staged rows under 4 GiB");
+
+  for (int act : {FLYX_ACT_BF16, FLYX_ACT_MXFP8, FLYX_ACT_MXFP8_Q8}) {
+    for (auto& w : ws) w.activations = act;
+    require(!mxfp4_inputs(d, false, &why) && why.find("blocks=bf16") != std::string::npos,
+            "bf16 and MXFP8 inputs on MXFP4 experts decoded at load (blocks=bf16): refused");
+    require(mxfp4_inputs(d, true, &why) == (act == FLYX_ACT_BF16 || moe_mxfp4_mxfp8_supported()),
+            "bf16 and MXFP8 inputs on MXFP4 experts kept packed");
+  }
 }
 
 void packed_drafter(bool compact) {
@@ -7361,6 +7467,8 @@ int main(int argc, char** argv) {
     layer_estimates();
     staging_rollover();
     prefill_slab_zero_refused();
+    expert_staging();
+    mxfp8_limits();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();

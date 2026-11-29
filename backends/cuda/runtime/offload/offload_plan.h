@@ -30,8 +30,9 @@ inline size_t mapped_plane_device_pages(size_t total_pages, size_t stride, size_
   return std::min(total_pages, size_add(size_mul(resident_slots, stride), granule - 1) / granule);
 }
 // Whether the CPU path's kernels compute the layer's cold experts: a stored gate|up, or gate and up run apart, of SiTU
-// or SwiGLU with no expert bias (the GPU's kernels take any layer).
-bool cpu_computes_experts(const flyx_moe_block& f);
+// or SwiGLU with no expert bias, the experts taking their format's inputs or 8-bit ones (the GPU's kernels take any
+// layer).
+bool cpu_computes_experts(const flyx_model_desc& d, const flyx_moe_block& f);
 // The projection index is 0 for gate (or stacked gate|up), 1 for separate up, and 2 for down. Ordinary passes can
 // reuse the separate gate's slot for down; layer-major passes keep each projection live across the sub-passes.
 inline int prompt_slot(bool separate, int projection, bool hold) {
@@ -74,8 +75,7 @@ struct OffloadPlan {
   // granularity).  Empty otherwise.
   std::string cpu_why;
   // MoE layers kept whole on the device where fewer experts were asked for: off the mapped path those the CPU path's
-  // kernels do not compute (they take a stored gate|up, or gate and up run apart, of SiTU or SwiGLU with no expert
-  // bias), and gate and up stacked at load on either path.
+  // kernels do not compute (cpu_computes_experts), and gate and up stacked at load on either path.
   int kept_whole = 0;
   // The streamed dense layers' host copy to pageable memory, only their ring pinned (bounce_layers).
   void bounce_stream();

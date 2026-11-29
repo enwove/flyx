@@ -847,7 +847,8 @@ WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, i
     }
     c.rows = c.E * c.N;
   }
-  // A staging slot holds a chunk's packed rows and, 16-byte aligned after them, its scales (expert_mat's loops).
+  // A staging slot holds a chunk's packed rows and, 16-byte aligned after them, its scales and (MXFP4 blocks that take
+  // MXFP8 inputs) its E8M0 exponents (expert_mat's loops).
   if (layout.format == ExpertLayout::nvfp4) {
     c.file_row = c.K / 64 * 36;
     c.chunk = std::max<size_t>(1, (LoadStaging::kBytes - 16) / (layout.payload_row + layout.scales_row));
@@ -856,7 +857,8 @@ WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, i
     if (!l.values) throw std::runtime_error(std::string(v->name) + ": an expert block type the kernels do not take");
     c.file_row = c.K / size_t(l.values) * size_t(l.bytes);
     const size_t scale_bytes = layout.scales_row / sizeof(uint16_t) * sizeof(uint16_t);
-    c.chunk = std::max<size_t>(1, (LoadStaging::kBytes - 16) / (layout.payload_row + scale_bytes));
+    c.chunk = std::max<size_t>(1, (LoadStaging::kBytes - (layout.e8_row ? 32 : 16)) /
+                                      (layout.payload_row + scale_bytes + layout.e8_row));
   }
   return c;
 }
@@ -1067,8 +1069,12 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
     const size_t per_row = K / size_t(l.values);
     const size_t row_bytes = layout.payload_row, row_scales = layout.scales_row / sizeof(uint16_t);
     const size_t file_row = copy.file_row;
+    // MXFP4 blocks that take MXFP8 inputs: their E8M0 exponents, a row of them on a 16-byte stride, beside the scales
+    // or in their place (ExpertLayout)
+    const size_t e8_row = layout.e8_row;
     uint8_t* data = plane.operator()<uint8_t>(layout.payload_bytes());
-    uint16_t* scales = plane.operator()<uint16_t>(layout.scale_bytes() / sizeof(uint16_t));
+    uint16_t* scales = row_scales ? plane.operator()<uint16_t>(layout.scale_bytes() / sizeof(uint16_t)) : nullptr;
+    uint8_t* e8 = e8_row ? plane.operator()<uint8_t>(layout.e8_bytes()) : nullptr;
     times_.file_bytes += total_rows * file_row;
     if (!staging_) staging_ = std::make_unique<LoadStaging>();
     LoadStaging& S = *staging_;
@@ -1084,28 +1090,37 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
       const double t1 = load_clock();
       const ChunkReads src = chunk_reads(r0, nr);
       const double t2 = load_clock();
+      // the slot: the chunk's payloads, then its scales, then its exponents, each from a 16-byte boundary
       uint8_t* hp = S.slots[b].buf;
-      auto* hs = reinterpret_cast<uint16_t*>(hp + (nr * row_bytes + 15) / 16 * 16);
+      uint8_t* hs = hp + (nr * row_bytes + 15) / 16 * 16;
+      uint8_t* he = hs + (nr * scale_bytes + 15) / 16 * 16;
+      auto scales_at = [&](size_t r) { return scales ? reinterpret_cast<uint16_t*>(hs) + r * row_scales : nullptr; };
       parallel_rows(nr, [&](size_t a, size_t e) {
         if (ws.size() == 1) {  // the rows as stored: one run, or one an expert where the load orders them
-          while (a < e) {
-            const size_t take = order.empty() ? e - a : std::min(e - a, N - (r0 + a) % N);
-            blocks_pack(dtype, file_at(src, r0 + a), take * per_row, hp + a * row_bytes, hs + a * row_scales);
-            a += take;
+          for (size_t r = a; r < e;) {
+            const size_t take = order.empty() ? e - r : std::min(e - r, N - (r0 + r) % N);
+            blocks_pack(dtype, file_at(src, r0 + r), take * per_row, hp + r * row_bytes, scales_at(r));
+            r += take;
           }
-          return;
+        } else {
+          for (size_t r = a; r < e; ++r)
+            blocks_pack(dtype, file_at(src, r0 + r), per_row, hp + r * row_bytes, scales_at(r));
         }
-        for (size_t r = a; r < e; ++r)
-          blocks_pack(dtype, file_at(src, r0 + r), per_row, hp + r * row_bytes, hs + r * row_scales);
+        for (size_t r = a; e8_row && r < e; ++r) {
+          blocks_e8m0(file_at(src, r0 + r), per_row, he + r * e8_row);
+          std::memset(he + r * e8_row + per_row, 0, e8_row - per_row);
+        }
       });
       CK(cudaMemcpyAsync(data + r0 * row_bytes, hp, nr * row_bytes, cudaMemcpyHostToDevice, S.st));
-      CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, nr * scale_bytes, cudaMemcpyHostToDevice, S.st));
+      if (scales) CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, nr * scale_bytes, cudaMemcpyHostToDevice, S.st));
+      if (e8) CK(cudaMemcpyAsync(e8 + r0 * e8_row, he, nr * e8_row, cudaMemcpyHostToDevice, S.st));
       CK(cudaEventRecord(S.slots[b].done, S.st));
       times_.copy_s += t1 - t0;
       times_.read_s += t2 - t1;
       times_.pack_s += load_clock() - t2;
     }
     em.blk = block_mat(data, scales, v->dtype, int(total_rows), weights_[w].activations);
+    em.blk.e8 = e8;
     auto* gains = upload_expert_scales();
     em.rs = gains;
     if (cold) cold->resident = {data, scales, gains};

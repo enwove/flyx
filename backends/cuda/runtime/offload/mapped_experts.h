@@ -29,9 +29,9 @@ struct MappedExpertPair {
   };
   struct Projection {
     ExpertMat mat;
-    size_t payload = 0, scales = 0;
+    size_t payload = 0, scales = 0, e8 = 0;  // e8: MXFP4 experts' E8M0 exponents for MXFP8 inputs (BlockMat::e8)
     ExpertMat prompt;
-    std::array<PromptPlane, 2> planes;
+    std::array<PromptPlane, 3> planes;  // payload, scales and E8M0 exponents
     size_t gather_bytes(int pairs) const;
     ExpertMat gather(uint8_t* buffer, const int* ids, int* compact, int pairs, cudaStream_t stream) const;
     // `count` copies of its experts in `buffer` (gather's layout), and the planes that copy into them.

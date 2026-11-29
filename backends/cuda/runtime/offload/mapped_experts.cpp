@@ -28,7 +28,8 @@ void expert_move_pairs_for_test(int pairs) { g_forced_pairs.store(std::max(pairs
 
 size_t MappedExpertPair::Projection::gather_bytes(int pairs) const {
   return checkpoint_align(size_mul(pairs, payload / mat.n_experts)) +
-         checkpoint_align(size_mul(pairs, scales / mat.n_experts)) + pairs * sizeof(float);
+         checkpoint_align(size_mul(pairs, scales / mat.n_experts)) +
+         checkpoint_align(size_mul(pairs, e8 / mat.n_experts)) + pairs * sizeof(float);
 }
 
 size_t ExpertAddressSpace::gather_bytes(int pairs) const {
@@ -58,15 +59,17 @@ ExpertMat MappedExpertPair::Projection::copies(uint8_t* buffer, int pairs, Gathe
     planes.blocks += blocks;
     ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(buffer + offset);
   };
-  const size_t data = payload / mat.n_experts, scale = scales / mat.n_experts;
+  const size_t data = payload / mat.n_experts, scale = scales / mat.n_experts, exps = e8 / mat.n_experts;
   const size_t scale_at = checkpoint_align(size_mul(data, pairs));
-  const size_t gains_at = scale_at + checkpoint_align(size_mul(scale, pairs));
+  const size_t e8_at = scale_at + checkpoint_align(size_mul(scale, pairs));
+  const size_t gains_at = e8_at + checkpoint_align(size_mul(exps, pairs));
   auto staged = mat;
   copy(staged.w, data, 0);
   copy(staged.q, data, 0);
   copy(staged.blk.data, data, 0);
   copy(staged.s, scale, scale_at);
   copy(staged.blk.scales, scale, scale_at);
+  copy(staged.blk.e8, exps, e8_at);
   copy(staged.rs, sizeof(float), gains_at);
   staged.n_experts = pairs;
   if (staged.blk.data) staged.blk.rows = pairs * staged.N;
@@ -137,6 +140,7 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
       bind(mat.blk.data, projection.payload, 0);
       bind(mat.s, projection.scales, 1);
       bind(mat.blk.scales, projection.scales, 1);
+      bind(mat.blk.e8, projection.e8, 2);
     }
   }
 }
@@ -330,11 +334,12 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
           payload_stride = plane.stride;
         }
         if (addr == mat.s || addr == mat.blk.scales) result.scales = bytes;
+        if (addr == mat.blk.e8) result.e8 = bytes;
       }
       for (auto& plane : planes_) {
         if (plane.weight != weight) continue;
         const void* addr = plane.data;
-        if (addr == mat.s || addr == mat.blk.scales || addr == mat.rs) {
+        if (addr == mat.s || addr == mat.blk.scales || addr == mat.blk.e8 || addr == mat.rs) {
           plane.is_scale = true;
           plane.payload_stride = payload_stride;
         }

@@ -67,15 +67,19 @@ inline void check_linear_payload(const flyx_weight& w) {
     throw std::runtime_error("invalid linear gain");
 }
 
-// Resident planes of a MoE matrix [experts, output rows, input columns]. Scales are counted in bytes.
+// Resident planes of a MoE matrix [experts, output rows, input columns]. Scales are counted in bytes; e8_row: MXFP4
+// blocks that take MXFP8 inputs keep their E8M0 exponents (BlockMat::e8), in place of their scales where every pass
+// takes MXFP8 inputs (FLYX_ACT_MXFP8), beside them where rounds take 8-bit ones (FLYX_ACT_MXFP8_Q8).
 struct ExpertLayout {
   enum Format { bf16_rows, ggml_blocks, nvfp4 };
   Format format;
-  size_t rows, payload_row, scales_row, expert_scales;
+  size_t rows, payload_row, scales_row, expert_scales, e8_row = 0;
   size_t payload_bytes() const { return size_mul(rows, payload_row); }
   size_t scale_bytes() const { return size_mul(rows, scales_row); }
+  size_t e8_bytes() const { return size_mul(rows, e8_row); }
   size_t bytes() const {
-    return size_add(size_add(payload_bytes(), scale_bytes()), size_mul(expert_scales, sizeof(float)));
+    return size_add(size_add(size_add(payload_bytes(), scale_bytes()), e8_bytes()),
+                    size_mul(expert_scales, sizeof(float)));
   }
 };
 
@@ -115,9 +119,15 @@ inline ExpertLayout expert_layout(const flyx_weight& w, bool packed) {
   const auto lo = packed ? blocks_layout(v.dtype) : BlockLayout{};
   if (lo.values && k % lo.values == 0) {
     const size_t blocks = k / lo.values;
-    if (size_mul(blocks, lo.stride + lo.scales * sizeof(uint16_t)) > kLoadSlotBytes - 16)
+    const bool mxfp4 = v.dtype == FLYX_DT_GGML_MXFP4;
+    const bool e8 = mxfp4 && (w.activations == FLYX_ACT_MXFP8 || w.activations == FLYX_ACT_MXFP8_Q8);
+    const bool scales = !mxfp4 || w.activations != FLYX_ACT_MXFP8;
+    const size_t scales_row = scales ? blocks * lo.scales * sizeof(uint16_t) : 0;
+    const size_t e8_row = e8 ? size_t(mxfp4_e8_pitch(int(k))) : 0;
+    // a row's planes in the load's staging slot, each from a 16-byte boundary (WeightLoader::expert_mat)
+    if (size_add(size_mul(blocks, lo.stride), size_add(scales_row, e8_row)) > kLoadSlotBytes - (e8 ? 32 : 16))
       throw std::runtime_error("packed expert row exceeds load slot");
-    return {ExpertLayout::ggml_blocks, rows, blocks * lo.stride, blocks * lo.scales * sizeof(uint16_t), w.scale2 ? e : 0};
+    return {ExpertLayout::ggml_blocks, rows, blocks * lo.stride, scales_row, w.scale2 ? e : 0, e8_row};
   }
   return {ExpertLayout::bf16_rows, rows, quant_row_bytes(k, v.name), 0, w.scale2 ? e : 0};
 }

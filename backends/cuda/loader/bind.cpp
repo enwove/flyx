@@ -82,7 +82,7 @@ void say_kept_whole(int layers, const std::string& why) {
   std::fprintf(stderr,
                "flyx-cuda: %d MoE layers keep every expert on the GPU: their cold experts take mapped expert pages "
                "only, the CPU path's kernels computing a stored gate|up, or gate and up run apart, of SiTU or SwiGLU "
-               "with no expert bias (%s)\n",
+               "with no expert bias, on its format's or 8-bit inputs (%s)\n",
                layers, why.empty() ? "mapped expert pages unavailable" : why.c_str());
 }
 
@@ -1991,7 +1991,8 @@ uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, con
       const ExpertLayout l = expert_layout(d.weights[w], bo.packed_blocks);
       const size_t e = size_t(d.weights[w].t->shape[0]);
       most = std::max(most, checkpoint_align(size_mul(pairs, l.payload_bytes() / e)) +
-                                checkpoint_align(size_mul(pairs, l.scale_bytes() / e)) + pairs * sizeof(float));
+                                checkpoint_align(size_mul(pairs, l.scale_bytes() / e)) +
+                                checkpoint_align(size_mul(pairs, l.e8_bytes() / e)) + pairs * sizeof(float));
     }
   }
   if (!most) return 0;
@@ -2798,7 +2799,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       // (OffloadPlan::kept_whole); whether the driver maps them is asked only where the split leaves the layer cold
       // experts, as make_plan asks it.  Gate and up stacked at load give up none.
       const bool stacked = b.moe.gate_up < 0 && !b.moe.separate_gate_up;
-      if (!stacked && (cpu_computes_experts(b.moe) || bo.gpu_experts >= b.moe.n_experts ||
+      if (!stacked && (cpu_computes_experts(*desc, b.moe) || bo.gpu_experts >= b.moe.n_experts ||
                        (bo.expert_direct && expert_pages_supported())))
         out->experts_per_layer = std::max(out->experts_per_layer, b.moe.n_experts);
       if (is_mtp_blk[size_t(i)]) {
