@@ -43,12 +43,15 @@ int cold_dot_bench(int argc, char** argv) {
     int dtype;
     const char* name;
     int fast = 0;  // 1: expert_cpu_kernels' float or 8-bit kernel, 2: its bfloat16 one
+    CpuIsa isa = CpuIsa::avx512;
   };
   const Type types[] = {{FLYX_DT_GGML_Q2_K, "Q2_K"},   {FLYX_DT_GGML_Q3_K, "Q3_K"},   {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS"},
                         {FLYX_DT_GGML_Q4_K, "Q4_K"},   {FLYX_DT_GGML_Q6_K, "Q6_K"},   {FLYX_DT_GGML_IQ2_S, "IQ2_S"},
                         {FLYX_DT_GGML_NVFP4, "NVFP4"}, {FLYX_DT_GGML_MXFP4, "MXFP4"}, {FLYX_DT_GGML_Q2_0, "Q2_0"},
                         {FLYX_DT_GGML_NVFP4, "NVFP4_fast", 1}, {FLYX_DT_GGML_NVFP4, "NVFP4_bf16", 2},
-                        {FLYX_DT_GGML_Q8_0, "Q8_0"}, {FLYX_DT_GGML_Q8_0, "Q8_0_fast", 1}};
+                        {FLYX_DT_GGML_Q8_0, "Q8_0"}, {FLYX_DT_GGML_Q8_0, "Q8_0_fast", 1},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_fast_avx2", 1, CpuIsa::avx2},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_fast_avx2", 1, CpuIsa::avx2}};
   std::puts("dtype,threads,activation_rows,columns,projection_rows,compressed_GB_per_s,checksum");
   if (count == 1) {
     // Match the dot pass's expert-sized dispatches and disjoint row shards, but read unencoded words.
@@ -88,14 +91,14 @@ int cold_dot_bench(int argc, char** argv) {
     }
     for (size_t n = 1; n < banks; ++n) std::copy_n(weights.data(), expert, weights.data() + n * expert);
     ExpertKernel shared = nullptr;
-    const auto hdot = type.fast == 2 ? cold_half_kernel(type.dtype, cols, CpuIsa::avx512, &shared) : nullptr;
+    const auto hdot = type.fast == 2 ? cold_half_kernel(type.dtype, cols, type.isa, &shared) : nullptr;
     if (type.fast == 2 && !hdot) continue;
     const auto qdot = hdot             ? nullptr
-                      : type.fast == 1 ? cold_fast_q8_kernel(type.dtype, cols, CpuIsa::avx512, &shared)
-                                       : cold_q8_kernel(type.dtype, CpuIsa::avx512, &shared);
+                      : type.fast == 1 ? cold_fast_q8_kernel(type.dtype, cols, type.isa, &shared)
+                                       : cold_q8_kernel(type.dtype, type.isa, &shared);
     const auto fdot = hdot             ? nullptr
-                      : type.fast == 1 ? cold_fast_float_kernel(type.dtype, cols, CpuIsa::avx512, qdot ? nullptr : &shared)
-                                       : cold_float_kernel(type.dtype, cols, CpuIsa::avx512, qdot ? nullptr : &shared);
+                      : type.fast == 1 ? cold_fast_float_kernel(type.dtype, cols, type.isa, qdot ? nullptr : &shared)
+                                       : cold_float_kernel(type.dtype, cols, type.isa, qdot ? nullptr : &shared);
     ActRows x{ids, count, 1, cols, type.dtype, input.data(), q.data(), 1.f, fdot, qdot, half.data(), hdot};
     auto pass = [&](size_t bank) {
       auto* w = weights.data() + bank * expert;

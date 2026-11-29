@@ -431,7 +431,7 @@ int main() {
         }
         return sum;
       };
-      const auto isa = cuda::CpuIsa::avx512;
+      for (const auto isa : {cuda::CpuIsa::avx2, cuda::CpuIsa::avx512}) {
       cuda::ExpertKernel shared = nullptr;
       int input = 0;
       cuda::HalfDot hdot = nullptr;
@@ -448,7 +448,8 @@ int main() {
           hdot = cuda::cold_half_kernel(dtype, cols, isa, &shared);
           input = 1;
           if (!hdot) {
-            std::printf("cold_dot: no AVX512_BF16 here; the bfloat16 NVFP4 kernel is untested\n");
+            if (isa == cuda::CpuIsa::avx512 && cols == 64)
+              std::printf("cold_dot: no AVX512_BF16 here; the bfloat16 NVFP4 kernel is untested\n");
             continue;
           }
         } else {
@@ -457,7 +458,8 @@ int main() {
         }
         if (!hdot && !fdot && !qdot) continue;
         const std::string name = std::string(dtype == FLYX_DT_GGML_NVFP4 ? "NVFP4" : "Q8_0") +
-                                 (input == 1 ? " bf16" : input == 0 ? " float" : " q8") + " K=" + std::to_string(cols);
+                                 (input == 1 ? " bf16" : input == 0 ? " float" : " q8") + " K=" + std::to_string(cols) +
+                                 (isa == cuda::CpuIsa::avx2 ? " AVX2" : " AVX-512");
         for (int r = 0; r < 8; ++r) {
           double norm = 0;
           const double want = reference(r, input, &norm);
@@ -483,6 +485,7 @@ int main() {
           }
           test::check(same, "fast shared expert dot preserves single-row bits: " + name);
         }
+      }
       }
     }
   }

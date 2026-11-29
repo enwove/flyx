@@ -696,6 +696,92 @@ FLYX_VNNI float q8_0_vnni_dot(const uint8_t* row, const ColdQ8* x, int cols) {
   q8_0_vnni_rows<1>(row, &x, cols, &sum);
   return sum;
 }
+// AVX2: each group's eight magnitudes through vpermps from its scaled table, the sign from the code's bit 3.
+template <int M>
+FLYX_AVX2 void nvfp4_fast256_rows(const uint8_t* row, const float* const* inputs, int cols, float* result) {
+  const __m256 magnitudes = _mm256_loadu_ps(kFp4Codes.data());  // codes 0..7: +0 .. 6
+  const __m256i nibble = _mm256_set1_epi8(15), sign = _mm256_set1_epi32(int(0x80000000u));
+  __m256 lo[M], hi[M];
+  for (int r = 0; r < M; ++r) lo[r] = hi[r] = _mm256_setzero_ps();
+  for (int k = 0; k < cols; k += 64) {
+    const uint8_t* b = row + size_t(k / 64) * 36;
+    uint32_t sbytes;
+    std::memcpy(&sbytes, b, 4);
+    __m128 s4;
+    FLYX_E4M3X4(sbytes, s4);
+    alignas(16) float sv[4];
+    _mm_store_ps(sv, s4);
+    const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 4));
+    const __m256i low = _mm256_and_si256(q, nibble), high = _mm256_and_si256(_mm256_srli_epi16(q, 4), nibble);
+    const __m256i a = _mm256_unpacklo_epi64(low, high), c = _mm256_unpackhi_epi64(low, high);  // [g0 g2], [g1 g3]
+    const __m128i codes[4] = {_mm256_castsi256_si128(a), _mm256_castsi256_si128(c), _mm256_extracti128_si256(a, 1),
+                              _mm256_extracti128_si256(c, 1)};
+    for (int g = 0; g < 4; ++g) {
+      const __m256 table = _mm256_mul_ps(magnitudes, _mm256_set1_ps(sv[g]));
+      __m256 w[2];
+      for (int h = 0; h < 2; ++h) {
+        const __m256i idx = _mm256_cvtepu8_epi32(h ? _mm_srli_si128(codes[g], 8) : codes[g]);
+        const __m256 m = _mm256_permutevar8x32_ps(table, idx);
+        w[h] = _mm256_xor_ps(m, _mm256_castsi256_ps(_mm256_and_si256(_mm256_slli_epi32(idx, 28), sign)));
+      }
+      for (int r = 0; r < M; ++r) {
+        const float* x = inputs[r] + k + 16 * g;
+        lo[r] = _mm256_fmadd_ps(w[0], _mm256_loadu_ps(x), lo[r]);
+        hi[r] = _mm256_fmadd_ps(w[1], _mm256_loadu_ps(x + 8), hi[r]);
+      }
+    }
+  }
+  for (int r = 0; r < M; ++r) {
+    alignas(32) float lanes[8];
+    _mm256_store_ps(lanes, _mm256_add_ps(lo[r], hi[r]));
+    float sum = 0;
+    for (float v : lanes) sum += v;
+    result[r] = sum;
+  }
+}
+
+FLYX_AVX2 float nvfp4_fast256_dot(const uint8_t* row, const float* x, int cols) {
+  float sum;
+  nvfp4_fast256_rows<1>(row, &x, cols, &sum);
+  return sum;
+}
+
+// AVX2 Q8_0: a block's 32 exact products through vpmaddubsw (|w| at most 128 and |x| at most 127: no saturation) and
+// vpmaddwd, eight lanes, each times the block's two scales into float.
+template <int M>
+FLYX_AVX2 void q8_0_avx2_rows(const uint8_t* row, const ColdQ8* const* inputs, int cols, float* result) {
+  const float* half = half_scales();
+  const __m256i ones = _mm256_set1_epi16(1);
+  __m256 acc[M];
+  for (int r = 0; r < M; ++r) acc[r] = _mm256_setzero_ps();
+  for (int k = 0; k < cols; k += 32) {
+    const uint8_t* b = row + size_t(k / 32) * 34;
+    uint16_t d;
+    std::memcpy(&d, b, 2);
+    const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 2));
+    const __m256i magnitude = _mm256_abs_epi8(w);
+    const float dw = half[d];
+    for (int r = 0; r < M; ++r) {
+      const ColdQ8* x = inputs[r] + k / 32;
+      const __m256i v = _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x->q)), w);
+      const __m256i dot = _mm256_madd_epi16(_mm256_maddubs_epi16(magnitude, v), ones);
+      acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(dw * x->d), acc[r]);
+    }
+  }
+  for (int r = 0; r < M; ++r) {
+    alignas(32) float lanes[8];
+    _mm256_store_ps(lanes, acc[r]);
+    float sum = 0;
+    for (float v : lanes) sum += v;
+    result[r] = sum;
+  }
+}
+
+FLYX_AVX2 float q8_0_avx2_dot(const uint8_t* row, const ColdQ8* x, int cols) {
+  float sum;
+  q8_0_avx2_rows<1>(row, &x, cols, &sum);
+  return sum;
+}
 #undef FLYX_E4M3X4
 
 template <class Input, auto Two, auto Four, auto Eight>
@@ -859,6 +945,12 @@ FloatDot cold_fast_float_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKerne
       *shared = project_shared<float, nvfp4_fast512_rows<2>, nvfp4_fast512_rows<4>, nvfp4_fast512_rows<8>>;
     return nvfp4_fast512_dot;
   }
+  static const bool avx2 = has_avx2();
+  if (avx2 && max_isa >= CpuIsa::avx2 && dtype == FLYX_DT_GGML_NVFP4 && cols % 64 == 0) {
+    if (shared)
+      *shared = project_shared<float, nvfp4_fast256_rows<2>, nvfp4_fast256_rows<4>, nvfp4_fast256_rows<8>>;
+    return nvfp4_fast256_dot;
+  }
 #endif
   return cold_float_kernel(dtype, cols, max_isa, shared);
 }
@@ -869,6 +961,11 @@ QuantDot cold_fast_q8_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* 
   if (vnni && max_isa >= CpuIsa::avx512 && dtype == FLYX_DT_GGML_Q8_0 && cols % 64 == 0) {
     if (shared) *shared = project_shared<ColdQ8, q8_0_vnni_rows<2>, q8_0_vnni_rows<4>, q8_0_vnni_rows<8>>;
     return q8_0_vnni_dot;
+  }
+  static const bool avx2 = has_avx2();
+  if (avx2 && max_isa >= CpuIsa::avx2 && dtype == FLYX_DT_GGML_Q8_0 && cols % 32 == 0) {
+    if (shared) *shared = project_shared<ColdQ8, q8_0_avx2_rows<2>, q8_0_avx2_rows<4>, q8_0_avx2_rows<8>>;
+    return q8_0_avx2_dot;
   }
 #endif
   return cold_q8_kernel(dtype, max_isa, shared);
