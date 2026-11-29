@@ -1024,37 +1024,72 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   return true;
 }
 
-// batch_session_ms(): rounds of up to four scratch sessions together against one session's round of as many rows
-// (BatchCostModel::target_ms from the rounds just timed), what each session past the first adds.  Where rounds of
-// several sessions run past FLYX_MAX_ROWS rows (batch_rows), lookup rounds of 7 drafts a session, the path such rounds
-// take (their GEMMs a wide round's, each session's mixers its own); else plain rounds.  Four sessions where load()
-// was given no limit (0: the server's sessions, as many as it fits).
+// batch_timings(): the engine's sessions (load()'s limit, kDefaultSessions where it is 0; at most FLYX_MAX_ROWS, and no
+// more than a batch's rows, as many as the device makes scratch sequences for) at the end of the calibration prompt,
+// running rounds together (batch_timing_mixes): each drafter's chains whose rows fit a round of several sessions
+// (batch_rows) on every session, and the target's rounds, plain decoding and lookup rounds (one session's chain
+// beside them where they make no such rows), at the first and last row of each tile of FLYX_MAX_ROWS rows the
+// sessions reach.
 void Engine::time_batches(const std::vector<int32_t>& prompt) {
-  batch_session_ms_ = 0;
-  const int n = session_limit_ == 0 ? 4 : std::min(session_limit_, 4);
+  batch_timings_.clear();
   size_t plain = plans_.widths.size();
   for (size_t i = 0; i < plans_.widths.size(); ++i)
     if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
-  if (n < 2 || plain == plans_.widths.size()) return;
-  flyx_plan* round = plans_.rounds[plain];
-  int rows = 1;
+  const int limit = session_limit_ == 0 ? kDefaultSessions : session_limit_;
+  const int wanted = std::min({limit, int(FLYX_MAX_ROWS), batch_rows()});
+  if (wanted < 2 || plain == plans_.widths.size()) return;
+  // As many scratch sessions as the device makes room for, the engine's at most.
+  spec::BatchTimer timer(api_, bm_, plans_.prefill, prefill_chunk_, prompt, wanted, scratch_keep_);
+  const int n = timer.size();
+  if (n < wanted && opt_.verbose)
+    log::warn("flyx: timing rounds of %d sessions: %d scratch sessions made", wanted, n);
+  if (n < 2) return;
+  // A session's rounds beside the others' (of up to FLYX_MAX_ROWS rows): plain decoding, the lookup rounds, the chains.
+  std::vector<BatchTimingRound> rounds = {{0, -1}};
+  std::vector<flyx_plan*> plan_of = {plans_.rounds[plain]};
+  std::vector<std::string> name_of = {"0"};
   for (size_t k = 0; k < plans_.given_widths.size(); ++k)
-    if (plans_.given_widths[k] == 7 && n * 8 > FLYX_MAX_ROWS && n * 8 <= batch_rows()) {
-      round = plans_.given[k];
-      rows = 8;
+    if (plans_.given_widths[k] + 1 <= FLYX_MAX_ROWS) {
+      rounds.push_back({plans_.given_widths[k], -1});
+      plan_of.push_back(plans_.given[k]);
+      name_of.push_back("lookup " + std::to_string(plans_.given_widths[k]));
     }
-  const double together =
-      spec::time_batch(api_, bm_, plans_.prefill, prefill_chunk_, prompt, round, n, scratch_keep_);
-  if (together <= 0) {
-    if (opt_.verbose) log::warn("flyx: timing a round of %d sessions failed: %s", n, api_->last_error());
-    return;
+  for (size_t i = 0; i < plans_.widths.size(); ++i)
+    if (plans_.drafters[i] >= 0 && plans_.widths[i] > 0 && !plans_.drafter_trees[i] &&
+        plans_.widths[i] + 1 <= FLYX_MAX_ROWS) {
+      rounds.push_back({plans_.widths[i], plans_.drafters[i]});
+      plan_of.push_back(plans_.rounds[i]);
+      name_of.push_back(round_name(i));
+    }
+  std::vector<int> missed;
+  std::string line;
+  for (const BatchTimingMix& mix : batch_timing_mixes(n, batch_rows(), rounds, &missed)) {
+    std::vector<flyx_plan*> plans;
+    std::string label =
+        mix.shape.members >= 2 ? name_of[size_t(mix.rounds[0])] : std::to_string(mix.shape.rows) + " rows";
+    for (int r : mix.rounds) {
+      plans.push_back(plan_of[size_t(r)]);
+      if (mix.shape.members == 1 && rounds[size_t(r)].drafter >= 0) label += " (" + name_of[size_t(r)] + " on one)";
+    }
+    const double ms = timer.time(plans);
+    if (ms <= 0) {
+      if (opt_.verbose) log::warn("flyx: timing %d sessions' rounds of %s failed: %s", n, label.c_str(),
+                                  api_->last_error());
+      continue;
+    }
+    BatchCostModel::Timed t = mix.shape;
+    t.ms = ms;
+    batch_timings_.push_back(t);
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), " %s=%.2f ms", label.c_str(), ms);
+    line += buf;
   }
-  BatchCostModel alone;
-  alone.build(plans_.widths, plans_.drafters, round_ms_, plans_.given_widths, lookup_ms_, 0);
-  batch_session_ms_ = std::max(0.0, (together - alone.target_ms(n * rows)) / (n - 1));
-  if (opt_.verbose)
-    log::info("flyx: %d sessions' rounds of %d rows together %.2f ms, one of %d rows %.2f: %.2f ms a session past one",
-              n, rows, together, n * rows, alone.target_ms(n * rows), batch_session_ms_);
+  if (!opt_.verbose) return;
+  if (!line.empty()) log::info("flyx: rounds of %d sessions together:%s", n, line.c_str());
+  const int reach = std::min(batch_rows(), n * FLYX_MAX_ROWS);
+  for (int tile : missed)  // the target's rows there priced as one session's rounds rise past the rows timed
+    log::info("flyx: rounds of %d sessions together: no rounds of the target make %d to %d rows, none timed there", n,
+              std::max(n, (tile - 1) * FLYX_MAX_ROWS + 1), std::min(tile * FLYX_MAX_ROWS, reach));
 }
 
 bool Engine::lower_and_time(std::string* err) {

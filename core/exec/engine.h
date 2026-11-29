@@ -27,6 +27,7 @@
 #include "core/plan/request_plan.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
+#include "core/speculation/batch_schedule.h"
 #include "core/speculation/calibrate.h"
 #include "core/speculation/controller.h"
 #include "core/speculation/round_costs.h"
@@ -334,11 +335,10 @@ class Engine {
   // many as the widest of them, lookup rounds or not (Plans::batch_rows).
   int batch_rows() const { return plans_.batch_rows; }
   const std::vector<double>& lookup_ms() const { return lookup_ms_; }
-  // What each session past the first adds to a round of several (ms; its own mixers, attention, accept and commit):
-  // rounds of a few scratch sessions together (lookup rounds of 7 drafts where such rounds run past FLYX_MAX_ROWS
-  // rows, else plain ones), timed at load against one session's round of as many rows; 0 where the engine was loaded
-  // for one session.
-  double batch_session_ms() const { return batch_session_ms_; }
+  // Rounds of several sessions timed at load (time_batches, batch_timing_mixes): the engine's sessions running each
+  // drafter's chains together and the target's rounds at every tile's ends (BatchCostModel::build); empty where the
+  // engine was loaded for one session.
+  const std::vector<BatchCostModel::Timed>& batch_timings() const { return batch_timings_; }
   flyx_plan* lookup_plan(size_t i) const { return plans_.given[i]; }
   // Rounds that verify a tree of given drafts (gen.parents), where the backend has them; empty: none.
   const std::vector<int>& tree_widths() const { return plans_.tree_widths; }
@@ -921,7 +921,7 @@ class Engine {
   std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
-  double batch_session_ms_ = 0;             // batch_session_ms()
+  std::vector<BatchCostModel::Timed> batch_timings_;  // batch_timings()
   int session_limit_ = 1;                   // load()'s: the sessions the engine may run at once (0: automatic)
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;

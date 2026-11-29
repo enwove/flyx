@@ -213,7 +213,20 @@ bool Scheduler::load(std::string* err) {
     engine_ = std::move(e);
   }
   batch_cost_.build(engine_->widths(), engine_->round_drafters(), engine_->round_ms(), engine_->lookup_widths(),
-                    engine_->lookup_ms(), engine_->batch_session_ms());
+                    engine_->lookup_ms(), engine_->batch_timings());
+  if (opt_.verbose && batch_cost_.timed_sessions() > 1) {
+    std::string steps;  // the drafters whose chains were timed on every session
+    for (int d = 0; d < engine_->model().drafters(); ++d)
+      if (batch_cost_.lockstep(d)) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), " %s %.3f ms a step, %.3f a session's", engine_->model().drafter_name(d),
+                      batch_cost_.step_ms(d), batch_cost_.session_step_ms(d));
+        steps += buf;
+      }
+    if (!steps.empty())
+      log::info("flyx: a batch's lockstep drafting (%d sessions timed):%s", batch_cost_.timed_sessions(),
+                steps.c_str());
+  }
   if (const int rows = engine_->budget().declined_pair_host_rows)
     log::info("flyx: preserving the full-context GPU prefix: a second full session would move %d exact rows "
               "before the Strata switch to host memory; --sessions 2 allows that trade", rows);

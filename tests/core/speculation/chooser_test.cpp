@@ -638,11 +638,38 @@ int main() {
     const std::vector<double> round_ms = {14.0, 15.6, 17.7, 19.3, 22.8, 25.6, 31.3};
     const std::vector<int> lookup_w = {3, 7, 15};
     const std::vector<double> lookup_ms = {16.5, 24.5, 36.5};
+    // Rounds of n sessions as the load times them (batch_timing_mixes, every round of max_rows rows at most), of a
+    // target whose sessions past the first add `per` ms each to one session's rows and a drafter whose lockstep steps
+    // take `step` ms each and `session_step` more for each session drafting in them (a session's chain beside the
+    // target's rounds, alone: its round less its rows of the target).
+    auto timings = [&](const std::vector<int>& lw, const std::vector<double>& lms, int n, double per, double step,
+                       double session_step, int max_rows) {
+      BatchCostModel one;
+      one.build(widths, drafters, round_ms, lw, lms, {});
+      std::vector<BatchTimingRound> rounds = {{0, -1}};
+      for (int k : lw)
+        if (k + 1 <= FLYX_MAX_ROWS) rounds.push_back({k, -1});
+      for (size_t i = 1; i < widths.size(); ++i) rounds.push_back({widths[i], 0});
+      std::vector<BatchCostModel::Timed> t;
+      for (const BatchTimingMix& mix : batch_timing_mixes(n, max_rows, rounds)) {
+        BatchCostModel::Timed x = mix.shape;
+        x.ms = one.target_ms(x.rows) + per * (n - 1);
+        if (x.members == 1)
+          x.ms += round_ms[size_t(std::find(widths.begin(), widths.end(), x.width) - widths.begin())] -
+                  one.target_ms(x.width + 1);
+        if (x.members >= 2) x.ms += step * x.width + session_step * x.steps;
+        t.push_back(x);
+      }
+      return t;
+    };
     BatchCostModel cost;
-    cost.build(widths, drafters, round_ms, lookup_w, lookup_ms, 0.5);
+    cost.build(widths, drafters, round_ms, lookup_w, lookup_ms, timings(lookup_w, lookup_ms, 4, 0.5, 0.8, 0.15, 16));
     check(cost.target_ms(1) == 14.0 && cost.target_ms(4) == 16.5 && cost.target_ms(8) == 24.5 &&
               cost.target_ms(16) == 36.5,
           "BatchCostModel reproduces calibrated plain and lookup knots");
+    check(cost.lockstep(0) && cost.step_ms(0) > 0 && cost.session_step_ms(0) > 0 &&
+              std::abs(cost.target_ms(12, 3) - (cost.target_ms(12) + 1.0)) < 1e-9,
+          "rounds of several sessions timed at load give a lockstep step and what each session past the first adds");
 
     // Helper: build a session's candidates with per-position acceptance p^k.
     auto make_session = [&](double p) {
@@ -742,18 +769,20 @@ int main() {
     // lookup knots that wide, 8 sessions share one batch of more than 16 rows, none of a session's rounds past 16 rows,
     // and 20 sessions decoding plainly share one batch (more sessions than FLYX_MAX_ROWS).
     BatchCostModel wide_cost;
-    wide_cost.build(widths, drafters, round_ms, {3, 7, 15, 31, 47, 63}, {16.5, 24.5, 36.5, 52.0, 66.0, 80.0}, 0.5);
+    const std::vector<int> wide_w = {3, 7, 15, 31, 47, 63};
+    const std::vector<double> wide_ms = {16.5, 24.5, 36.5, 52.0, 66.0, 80.0};
+    wide_cost.build(widths, drafters, round_ms, wide_w, wide_ms, timings(wide_w, wide_ms, 8, 0.5, 0.8, 0.15, 64));
     check(wide_cost.target_ms(32) == 52.0 && wide_cost.target_ms(64) == 80.0, "BatchCostModel knots past 16 rows");
     // Past 16 rows by the round's tiles of 16: 17 rows cost what 32 do, 33 what 48 do; up to 16 by the rows.
     check(wide_cost.target_ms(17) == 52.0 && wide_cost.target_ms(33) == 66.0 && wide_cost.target_ms(49) == 80.0 &&
               wide_cost.target_ms(12) == 30.5,
           "BatchCostModel past 16 rows by tiles of 16 rows, below by the rows");
     BatchCostModel sparse;  // knots at 16 and 64 rows only: 20 rows are two of four tiles
-    sparse.build(widths, drafters, round_ms, {3, 7, 15, 63}, {16.5, 24.5, 36.5, 80.0}, 0.5);
+    sparse.build(widths, drafters, round_ms, {3, 7, 15, 63}, {16.5, 24.5, 36.5, 80.0}, {});
     check(std::abs(sparse.target_ms(20) - (36.5 + (80.0 - 36.5) / 3)) < 1e-9,
           "BatchCostModel tiles between sparse knots");
-    check(wide_cost.batch_ms(8, 8, 0.0) == wide_cost.target_ms(8) + 7 * 0.5,
-          "a batch's sessions past the first each add the session cost timed at load");
+    check(std::abs(wide_cost.batch_ms(8, 8, 0.0) - (wide_cost.target_ms(8) + 7 * 0.5)) < 1e-9,
+          "a batch's sessions past the first each add what rounds of several sessions timed at load say");
     std::vector<std::vector<RoundCandidate>> s8;
     for (double p : {0.9, 0.85, 0.8, 0.8, 0.75, 0.7, 0.65, 0.6}) s8.push_back(make_session(p));
     const auto wb = plan_batches(wide_cost, s8, FLYX_MAX_WIDE_ROWS);
@@ -770,6 +799,254 @@ int main() {
                                                              {{false, 0, 0, -1}, 1.0, round_ms[0], true, true}});
     const auto pb = plan_batches(wide_cost, plain20, FLYX_MAX_WIDE_ROWS);
     check(pb.size() == 1 && pb[0].items.size() == 20, "20 plain sessions share one batch of 20 rows");
+  }
+
+  // BatchCostModel from rounds of several sessions timed at load (batch_timing_mixes' rounds of 8 sessions), of a
+  // target whose 8 sessions' rows cost one session's as many and 2 + 0.05 a row more up to a tile of rows, and past it
+  // 40.2 ms at 17 rows, 0.11 a row more and 0.5 a tile, and a drafter whose lockstep steps take 0.28 ms each and 0.012
+  // more for each session drafting in them: every timing priced back at it, the rows between them and the steps
+  // recovered, mixed widths priced as their lockstep steps run, the sessions between one and the timed ones and past
+  // them in proportion, never less for more rows or sessions; without lookup rounds; with no rounds of several timed;
+  // and the rounds a load of the 27B timed before the target's rows were timed at every tile's ends.
+  {
+    const std::vector<int> widths = {0, 1, 3, 5, 7, 15};
+    const std::vector<int> drafters = {-1, 0, 0, 0, 0, 0};
+    const std::vector<int> lookup_w = {3, 7, 15, 31, 47, 63};
+    const std::vector<double> lookup_ms = {35.7, 35.8, 37.1, 39.2, 42.0, 44.5};
+    BatchCostModel one;  // one session's prices (no rounds of several timed)
+    one.build(widths, drafters, std::vector<double>(widths.size(), 35.4), lookup_w, lookup_ms, {});
+    const double step = 0.28, session_step = 0.012;
+    std::vector<double> round_ms;
+    for (size_t i = 0; i < widths.size(); ++i)
+      round_ms.push_back(i == 0 ? 35.4 : one.target_ms(widths[i] + 1) + (step + session_step) * widths[i]);
+    const int n = 8;
+    auto tiles = [](int rows) { return (rows + FLYX_MAX_ROWS - 1) / FLYX_MAX_ROWS; };
+    auto target = [&](int rows) {  // n sessions' rows
+      return rows <= FLYX_MAX_ROWS ? one.target_ms(rows) + 2.0 + 0.05 * rows
+                                   : 40.2 + 0.11 * (rows - 17) + 0.5 * (tiles(rows) - 2);
+    };
+    auto drafting = [&](const BatchCostModel::Timed& t) {
+      return t.members == 1 ? (step + session_step) * t.width
+                            : t.members >= 2 ? step * t.width + session_step * t.steps : 0.0;
+    };
+    const std::vector<BatchTimingRound> rounds = {{0, -1}, {3, -1}, {7, -1}, {15, -1}, {1, 0},
+                                                  {3, 0},  {5, 0},  {7, 0},  {15, 0}};
+    const std::vector<BatchTimingMix> mixes = batch_timing_mixes(n, FLYX_MAX_WIDE_ROWS, rounds);
+    std::vector<BatchCostModel::Timed> timed;
+    for (const BatchTimingMix& mix : mixes) {
+      BatchCostModel::Timed t = mix.shape;
+      t.ms = target(t.rows) + drafting(t);
+      timed.push_back(t);
+    }
+    BatchCostModel cost;
+    cost.build(widths, drafters, round_ms, lookup_w, lookup_ms, timed);
+    check(cost.timed_sessions() == n && cost.lockstep(0) && std::abs(cost.step_ms(0) - step) < 1e-9 &&
+              std::abs(cost.session_step_ms(0) - session_step) < 1e-9,
+          "a drafter's lockstep steps from its chains alone and on the timed sessions (" +
+              std::to_string(cost.step_ms(0)) + " ms a step, " + std::to_string(cost.session_step_ms(0)) +
+              " a session's)");
+    // A mix's sessions' rounds as candidates, each chain at its round's cost alone.
+    auto cands_of = [&](const std::vector<BatchTimingRound>& from, const std::vector<int>& mix,
+                        const std::vector<double>& alone_ms) {
+      std::vector<RoundCandidate> c;
+      for (int r : mix) {
+        const BatchTimingRound& k = from[size_t(r)];
+        double solo = 0;
+        for (size_t i = 0; i < widths.size(); ++i)
+          if (k.drafter >= 0 && drafters[i] == k.drafter && widths[i] == k.width) solo = alone_ms[i];
+        c.push_back({{k.drafter < 0 && k.width > 0, 0, k.width, k.drafter}, 1.0, solo, true, false});
+      }
+      return c;
+    };
+    auto priced = [](const BatchCostModel& m, const std::vector<RoundCandidate>& c, int rows) {
+      std::vector<const RoundCandidate*> p;
+      for (const auto& x : c) p.push_back(&x);
+      return m.batch_ms(rows, int(c.size()), m.shared_draft_ms(p));
+    };
+    bool back = true;
+    for (size_t i = 0; i < mixes.size(); ++i)
+      back = back && std::abs(priced(cost, cands_of(rounds, mixes[i].rounds, round_ms), timed[i].rows) - timed[i].ms) <
+                         1e-9;
+    check(back && mixes.size() == 12,
+          "every round of 8 sessions timed at load is priced at its timing (" + std::to_string(mixes.size()) + ")");
+    bool between = true;
+    for (int r = n; r <= FLYX_MAX_WIDE_ROWS; ++r)
+      between = between && std::abs(cost.target_ms(r, n) - target(r)) < 1e-9;
+    check(between, "the target's rows between those timed: up to a tile one session's and what the sessions add, past "
+                   "it a tile's step and its rows' slope");
+    std::vector<RoundCandidate> mixed;  // half the sessions 7 drafts, half 1: the steps of the widest, a step a session
+    for (int i = 0; i < n; ++i)
+      mixed.push_back({{false, 0, i < n / 2 ? 7 : 1, 0}, 1.0, round_ms[i < n / 2 ? 4 : 1], true, false});
+    std::vector<const RoundCandidate*> mp;
+    for (const auto& c : mixed) mp.push_back(&c);
+    check(std::abs(cost.shared_draft_ms(mp) - (step * 7 + session_step * (n / 2 * 7 + n / 2 * 1))) < 1e-9 &&
+              std::abs(cost.shared_draft_ms({&mixed[0]}) - (round_ms[4] - one.target_ms(8))) < 1e-9,
+          "mixed widths priced as their lockstep steps run, one session's chain at its drafting alone");
+    auto excess = [&](int rows) { return target(rows) - one.target_ms(rows); };  // where one session's rows were timed
+    const double e40 = (excess(32) + excess(48)) / 2;
+    check(std::abs(cost.target_ms(12, 4) - (one.target_ms(12) + excess(12) * 3.0 / 7.0)) < 1e-9 &&
+              cost.target_ms(12, 1) == one.target_ms(12) &&
+              std::abs(cost.target_ms(40, 4) - (target(40) - e40 * 4.0 / 7.0)) < 1e-9 &&
+              std::abs(cost.target_ms(40, 12) - (target(40) + e40 * 4.0 / 7.0)) < 1e-9,
+          "the sessions between one and the timed ones and past them: what each adds over one session's rows where "
+          "those were timed, in proportion");
+    // Never less for more rows, nor (from two sessions, and past one within a tile of rows) for more sessions.
+    auto ordered = [](const BatchCostModel& m) {
+      for (int s = 1; s <= FLYX_MAX_WIDE_ROWS; ++s)
+        for (int r = 1; r <= FLYX_MAX_WIDE_ROWS; ++r) {
+          if (r > 1 && m.target_ms(r, s) < m.target_ms(r - 1, s)) return false;
+          if (s > 2 || (s == 2 && r <= FLYX_MAX_ROWS))
+            if (m.target_ms(r, s) < m.target_ms(r, s - 1)) return false;
+        }
+      return true;
+    };
+    check(ordered(cost), "never less for more rows or more sessions");
+
+    // Without lookup rounds (--no-lookup): the target's rows timed beside one session's chain (8, 15 and 23 rows), the
+    // tiles past them untimed; those timings priced back at them, the chains on every session within what one
+    // session's rows past its plain round (untimed: half its chains' rise a row) and the target's past the rows timed
+    // leave unknown, the steps fitted from them all; never less for more rows or sessions.
+    const std::vector<BatchTimingRound> bare_rounds = {{0, -1}, {1, 0}, {3, 0}, {5, 0}, {7, 0}, {15, 0}};
+    std::vector<int> missed;
+    const std::vector<BatchTimingMix> bare_mixes = batch_timing_mixes(n, FLYX_MAX_WIDE_ROWS, bare_rounds, &missed);
+    std::vector<BatchCostModel::Timed> bare_timed;
+    for (const BatchTimingMix& mix : bare_mixes) {
+      BatchCostModel::Timed t = mix.shape;
+      t.ms = target(t.rows) + drafting(t);
+      bare_timed.push_back(t);
+    }
+    BatchCostModel bare;
+    bare.build(widths, drafters, round_ms, {}, {}, bare_timed);
+    bool bare_back = bare.lockstep(0) && bare.step_ms(0) > 0;
+    double worst = 0;
+    for (size_t i = 0; i < bare_mixes.size(); ++i) {
+      const double err = priced(bare, cands_of(bare_rounds, bare_mixes[i].rounds, round_ms), bare_timed[i].rows) -
+                         bare_timed[i].ms;
+      if (bare_timed[i].members < 2) bare_back = bare_back && std::abs(err) < 1e-9;
+      else worst = std::max(worst, std::abs(err) / bare_timed[i].ms);
+    }
+    check(bare_back && worst < 0.03 && missed == std::vector<int>{3, 4} && ordered(bare),
+          "without lookup rounds: the target's timings priced back, the chains on every session within " +
+              std::to_string(100 * worst) + "%, the tiles untimed said");
+
+    BatchCostModel untimed;  // one session's timings alone (rounds of several sessions untimed or refused)
+    untimed.build(widths, drafters, round_ms, lookup_w, lookup_ms, {});
+    double alone_sum = 0;
+    for (const auto& c : mixed) alone_sum += untimed.draft_ms(c);
+    check(untimed.timed_sessions() == 0 && !untimed.lockstep(0) && untimed.target_ms(32, n) == one.target_ms(32) &&
+              std::abs(untimed.shared_draft_ms(mp) - alone_sum) < 1e-9,
+          "no rounds of several sessions timed: one session's prices, each session's drafting its own");
+
+    // A load of Qwen3.8-27B BF16 with EAGLE-4 on an RTX PRO 6000 Server Edition (8 sessions) that timed the target's
+    // rows at 8, 17, 32, 33, 49 and 64 only (plain decoding, lookup rounds of 3 and 7 drafts on every session, and
+    // mixes) beside the chains of 1, 3, 5 and 7 on every session: no dearer at 16 rows than at 17, nor at 48 than at
+    // 49, never less for more rows or sessions; the target's timings priced back, the steps at least nothing.
+    const std::vector<int> w27 = {0, 1, 3, 5, 7, 15, 15};
+    const std::vector<int> d27 = {-1, 0, 0, 0, 0, 0, 0};
+    const std::vector<double> r27 = {35.39, 35.73, 36.61, 36.85, 37.96, 41.39, 41.03};
+    const std::vector<double> l27 = {35.67, 35.76, 37.09, 39.23, 42.06, 44.54};
+    const std::vector<BatchCostModel::Timed> t27 = {
+        {8, 8, -1, 0, 0, 0, 37.91},  {8, 32, -1, 0, 0, 0, 41.67}, {8, 64, -1, 0, 0, 0, 45.78},
+        {8, 17, -1, 0, 0, 0, 39.91}, {8, 33, -1, 0, 0, 0, 42.34}, {8, 49, -1, 0, 0, 0, 44.26},
+        {8, 16, 0, 8, 1, 8, 40.55},  {8, 32, 0, 8, 3, 24, 42.80}, {8, 48, 0, 8, 5, 40, 45.81},
+        {8, 64, 0, 8, 7, 56, 48.19}};
+    BatchCostModel m27;
+    m27.build(w27, d27, r27, lookup_w, l27, t27);
+    bool knots27 = true;
+    for (const auto& t : t27)
+      if (t.members == 0) knots27 = knots27 && std::abs(m27.target_ms(t.rows, 8) - t.ms) < 1e-9;
+    check(knots27 && m27.target_ms(16, 8) <= m27.target_ms(17, 8) && m27.target_ms(48, 8) <= m27.target_ms(49, 8) &&
+              m27.lockstep(0) && m27.step_ms(0) >= 0 && m27.session_step_ms(0) >= 0 && ordered(m27),
+          "the 27B's rounds of 8 sessions: 16 rows " + std::to_string(m27.target_ms(16, 8)) + " ms against 17's " +
+              std::to_string(m27.target_ms(17, 8)) + ", 48 " + std::to_string(m27.target_ms(48, 8)) + " against 49's " +
+              std::to_string(m27.target_ms(49, 8)) + ", " + std::to_string(m27.step_ms(0)) + " ms a step and " +
+              std::to_string(m27.session_step_ms(0)) + " a session's");
+    // A load on that GPU timing the target's rows at every tile's ends (16 rows beside a chain of 5): every target
+    // timing priced back at it, the chains on every session within 1.5% (the chain of 1 a step dearer than the
+    // others' steps), 16 rows no dearer than 17, never less for more rows or sessions.
+    const std::vector<double> r27b = {35.39, 35.68, 36.66, 37.03, 38.05, 41.94, 41.38};
+    const std::vector<double> l27b = {35.98, 35.92, 37.11, 39.49, 41.96, 44.51};
+    const std::vector<BatchCostModel::Timed> t27b = {
+        {8, 8, -1, 0, 0, 0, 37.81},  {8, 16, 0, 1, 5, 5, 40.82},  {8, 17, -1, 0, 0, 0, 39.95},
+        {8, 32, -1, 0, 0, 0, 41.75}, {8, 33, -1, 0, 0, 0, 42.44}, {8, 48, -1, 0, 0, 0, 43.56},
+        {8, 49, -1, 0, 0, 0, 44.49}, {8, 64, -1, 0, 0, 0, 45.58}, {8, 16, 0, 8, 1, 8, 40.70},
+        {8, 32, 0, 8, 3, 24, 42.82}, {8, 48, 0, 8, 5, 40, 45.51}, {8, 64, 0, 8, 7, 56, 48.23}};
+    BatchCostModel n27;
+    n27.build(w27, d27, r27b, lookup_w, l27b, t27b);
+    bool back27 = true;
+    double worst27 = 0;
+    for (const auto& t : t27b) {
+      std::vector<RoundCandidate> c;  // the timing's sessions: its chains, else plain decoding (a lookup round's rows)
+      for (int i = 0; i < t.sessions; ++i) {
+        const bool drafting = i < t.members;
+        const size_t k = drafting ? size_t(std::find(w27.begin(), w27.end(), t.width) - w27.begin()) : 0;
+        c.push_back({{false, k, drafting ? t.width : 0, drafting ? 0 : -1}, 1.0, r27b[k], true, false});
+      }
+      const double err = priced(n27, c, t.rows) / t.ms - 1;
+      if (t.members < 2) back27 = back27 && std::abs(err) < 1e-9;
+      else worst27 = std::max(worst27, std::abs(err));
+    }
+    check(back27 && worst27 < 0.015 && n27.target_ms(16, 8) <= n27.target_ms(17, 8) && ordered(n27),
+          "the 27B's rounds of 8 sessions timed at every tile's ends: the target's priced back, the chains within " +
+              std::to_string(100 * worst27) + "%");
+  }
+
+  // batch_timing_mixes for 2 to 16 sessions (EAGLE-4's chains of 1, 3, 5, 7 and 15 beside lookup rounds of 3, 7 and
+  // 15 drafts, rounds of 64 rows at most): the target's rows at the first and the last row of every tile the sessions
+  // reach (the row nearest it they make where they make none there), one session's chain at most beside plain decoding
+  // and lookup rounds, every chain on every session where its rows fit; the fewest drafting, then the sessions' rows as
+  // even as make them; without lookup rounds the tiles none make said.
+  {
+    const std::vector<BatchTimingRound> rounds = {{0, -1}, {3, -1}, {7, -1}, {15, -1}, {1, 0},
+                                                  {3, 0},  {5, 0},  {7, 0},  {15, 0}};
+    std::string bad;
+    for (int n = 2; n <= FLYX_MAX_ROWS; ++n) {
+      std::vector<int> missed;
+      std::vector<int> made, want;
+      int chains = 0, want_chains = 0;
+      for (const BatchTimingMix& mix : batch_timing_mixes(n, FLYX_MAX_WIDE_ROWS, rounds, &missed)) {
+        int rows = 0, drafting = 0, widest = 0, drafts = 0, drafter = -1;
+        for (int r : mix.rounds) {
+          rows += rounds[size_t(r)].width + 1;
+          if (rounds[size_t(r)].drafter < 0) continue;
+          ++drafting;
+          widest = std::max(widest, rounds[size_t(r)].width);
+          drafts += rounds[size_t(r)].width;
+          drafter = rounds[size_t(r)].drafter;
+        }
+        const BatchCostModel::Timed& t = mix.shape;
+        if (mix.rounds.size() != size_t(n) || t.sessions != n || t.rows != rows || rows > FLYX_MAX_WIDE_ROWS ||
+            t.members != drafting || t.width != widest || t.steps != drafts || t.drafter != drafter ||
+            (drafting >= 2 && drafting != n))
+          bad += " n=" + std::to_string(n) + " (" + std::to_string(rows) + " rows: its shape)";
+        if (drafting >= 2) ++chains;
+        else made.push_back(rows);
+      }
+      const int reach = std::min(FLYX_MAX_WIDE_ROWS, n * FLYX_MAX_ROWS);
+      for (int first = 1; first <= reach; first += FLYX_MAX_ROWS) {
+        const int lo = std::max(first, n), hi = std::min(first + FLYX_MAX_ROWS - 1, reach);
+        if (lo > hi) continue;
+        // Two rows past one a session need two sessions' chains: 15 sessions make 18 rows first, 14 make 15 at most.
+        want.push_back(n == 15 && lo == 17 ? 18 : lo);
+        if (hi > lo) want.push_back(n == 14 && hi == 16 ? 15 : hi);
+      }
+      for (int w : {1, 3, 5, 7, 15}) want_chains += n * (w + 1) <= FLYX_MAX_WIDE_ROWS;
+      if (made != want || chains != want_chains || !missed.empty()) bad += " n=" + std::to_string(n);
+    }
+    const std::vector<BatchTimingMix> m8 = batch_timing_mixes(8, FLYX_MAX_WIDE_ROWS, rounds);
+    bool even = false, beside = false;
+    for (const BatchTimingMix& mix : m8) {
+      std::vector<int> r = mix.rounds;
+      std::sort(r.begin(), r.end());
+      if (mix.shape.members == 0 && mix.shape.rows == 32) even = r == std::vector<int>(8, 1);  // 8 lookup rounds of 3
+      if (mix.shape.members == 1 && mix.shape.rows == 16) beside = r == std::vector<int>{0, 0, 0, 0, 0, 0, 1, 6};
+    }
+    std::vector<int> missed, made;
+    const std::vector<BatchTimingRound> bare = {{0, -1}, {1, 0}, {3, 0}, {5, 0}, {7, 0}, {15, 0}};
+    for (const BatchTimingMix& mix : batch_timing_mixes(8, FLYX_MAX_WIDE_ROWS, bare, &missed))
+      if (mix.shape.members < 2) made.push_back(mix.shape.rows);
+    check(bad.empty() && even && beside && made == std::vector<int>{8, 15, 23} && missed == std::vector<int>{3, 4},
+          "rounds of 2 to 16 sessions timed at the first and last row of every tile they reach" + bad);
   }
 
   // LookupDrafter flat hash table: latest match wins, periodic repeat, cut() invalidates stale entries, growth/rehash.

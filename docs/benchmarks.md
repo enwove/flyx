@@ -482,9 +482,11 @@ bf16 weights, 9% slower one at a time on chat and MT-Bench, `q8` 3%), its rounds
 drafter's chains of 1 to 15, its trees of 15 drafts (a beam of 4 for 10 steps, best first greedy; sampled, the
 candidates scored by how likely each is the target's choice, [tree verification](design/tree-verification.md)) and
 prompt-lookup rounds; eight sessions' rounds are batched up to 64 rows (`wide`; in batches of 16 rows, `wide=0`, 318.2
-tok/s at T = 0), the chains drafted in lockstep, trees alone, a session past the first adding what the engine timed at
-load (0.11 and 0.25 ms in two loads): each session's GDN mixer (where every session's rows fit `gdn_round`: 8 at most,
-the layer without adapters) and attention, each lockstep draft step's own kernels and the sampling of the sessions that
+tok/s at T = 0), the chains drafted in lockstep, trees alone, each batch priced by rounds of eight sessions the engine
+times at load (the target's rows at the first and the last row of each tile of 16, of plain decoding and lookup rounds
+of 3 and 7 drafts, beside a chain of 5 at 16 rows; the chains of 1, 3, 5 and 7 on every session, a lockstep step and a
+session's step fitted to them); each session's GDN mixer (where every session's rows fit `gdn_round`: 8 at most, the
+layer without adapters) and attention, each lockstep draft step's own kernels and the sampling of the sessions that
 sample, one launch for all the sessions (`seq_batch`), the head over all the batch's rows at once (the certified head,
 greedy and sampled from the top k as the server's default 20 with top-p 1: an e4m3 screen of the vocabulary, each
 sampled row's key from the exact scores of the columns leading its 40 best warps of lower bounds, the columns that may
