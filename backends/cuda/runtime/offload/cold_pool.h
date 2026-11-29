@@ -35,16 +35,20 @@ class ColdPool {
   // fn(task) for every task in [0, n), on the workers and the calling thread; returns once every call has returned,
   // rethrowing the first exception one threw.
   void run(int n, const std::function<void(int)>& fn);
+  static constexpr int kMaxBatch = 0xFFFF;  // tasks a batch claims (run splits more into batches)
 
  private:
   void worker();
   void drain(uint32_t epoch);
-  // The batch's epoch (high 32 bits) and its next unclaimed task: a claim made for an older batch fails.
+  void batch(int base, int n, const std::function<void(int)>& fn);
+  // One word holds the batch's epoch (bits 32..63), its task count (16..31) and its next unclaimed task (0..15), so a
+  // claim sees a count and an index of the same batch, and a claim made for an older batch fails: a worker that read
+  // a new count beside an old head would claim a task the new batch's claims then take again.
   std::atomic<uint64_t> head_{0};
   std::atomic<uint32_t> epoch_{0};
   std::atomic<int> done_{0}, sleepers_{0};
   std::atomic<bool> stop_{false};
-  std::atomic<int> n_{0};
+  int base_ = 0;
   const std::function<void(int)>* fn_ = nullptr;
   const int spin_us_;
   std::mutex error_mu_;

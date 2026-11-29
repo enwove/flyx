@@ -248,6 +248,12 @@ int main() {
       std::atomic<int> after{0};
       pool.run(9, [&](int) { after.fetch_add(1); });
       test::check(after.load() == 9, "the cold pool runs after an exception");
+      const int many = cuda::ColdPool::kMaxBatch * 2 + 17;  // more tasks than a batch claims
+      std::vector<std::atomic<int>> each(static_cast<size_t>(many));
+      pool.run(many, [&](int task) { each[size_t(task)].fetch_add(1); });
+      bool all_once = true;
+      for (auto& h : each) all_once = all_once && h.load() == 1;
+      test::check(all_once, "the cold pool splits more tasks than a batch claims");
     }
   }
   test::check(cuda::cold_quota_cpus("768000 100000") == 7 && cuda::cold_quota_cpus("max 100000") == 0 &&

@@ -129,10 +129,10 @@ ColdPool::~ColdPool() {
 void ColdPool::drain(uint32_t epoch) {
   uint64_t h = head_.load(std::memory_order_acquire);
   for (;;) {
-    if (uint32_t(h >> 32) != epoch || int(uint32_t(h)) >= n_.load(std::memory_order_relaxed)) return;
+    if (uint32_t(h >> 32) != epoch || (h & 0xFFFF) >= ((h >> 16) & 0xFFFF)) return;
     if (!head_.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire)) continue;
     try {
-      (*fn_)(int(uint32_t(h)));
+      (*fn_)(base_ + int(h & 0xFFFF));
     } catch (...) {
       std::lock_guard lock(error_mu_);
       if (!error_) error_ = std::current_exception();
@@ -165,20 +165,24 @@ void ColdPool::worker() {
 }
 
 void ColdPool::run(int n, const std::function<void(int)>& fn) {
-  if (n <= 0) return;
-  fn_ = &fn;
-  n_.store(n, std::memory_order_relaxed);
   error_ = nullptr;
+  for (int base = 0; base < n; base += kMaxBatch) batch(base, std::min(kMaxBatch, n - base), fn);
+  if (error_) std::rethrow_exception(error_);
+}
+
+void ColdPool::batch(int base, int n, const std::function<void(int)>& fn) {
+  fn_ = &fn;
+  base_ = base;
   done_.store(0, std::memory_order_relaxed);
   const uint32_t epoch = epoch_.load(std::memory_order_relaxed) + 1;
-  // The batch (fn_, n_, done_) before its head, the head before the epoch the workers watch.
-  head_.store(uint64_t(epoch) << 32, std::memory_order_release);
+  // The batch (fn_, base_, done_) before its head, the head before the epoch the workers watch.  No claim of the
+  // previous batch is open: they all ended (done_), and its head's index has reached its count.
+  head_.store(uint64_t(epoch) << 32 | uint64_t(n) << 16, std::memory_order_release);
   epoch_.store(epoch, std::memory_order_seq_cst);
   if (sleepers_.load(std::memory_order_seq_cst)) epoch_.notify_all();
   drain(epoch);
   while (done_.load(std::memory_order_acquire) < n) relax();
   fn_ = nullptr;
-  if (error_) std::rethrow_exception(error_);
 }
 
 }  // namespace flyx::cuda
