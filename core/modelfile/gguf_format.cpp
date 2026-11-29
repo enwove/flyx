@@ -368,8 +368,10 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   for (int i = 0; i < n; ++i) {
     const std::string_view s = raw.tokens[size_t(i)];
     if (!insert_id(s, uint32_t(i))) invalid("duplicate GGUF tokenizer token");
-    // GGUF token types: 1 normal, 3 control (special), 4 user defined (added, not special), 6 byte.
-    const int type = raw.types[size_t(i)];
+    // GGUF token types: 1 normal, 3 control (special), 4 user defined (added, not special), 6 byte.  Gemma 4's <eos>,
+    // which its GGUF files name a normal token: the special added token its tokenizer.json has, so a raw prompt's
+    // <eos> is that token, as in transformers and the model's .flyx file.
+    const int type = metaspace && s == "<eos>" ? 3 : raw.types[size_t(i)];
     const bool is_added = type != 1 && type != 6;
     if (is_added) {
       vocab_buf.insert(vocab_buf.end(), reinterpret_cast<const uint8_t*>(s.data()),

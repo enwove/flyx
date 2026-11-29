@@ -4,10 +4,10 @@ U+2581, BPE over a segment's characters by merge rank, <0xNN> byte tokens for a 
 llama.cpp's converter writes Gemma 4's into a GGUF file (tokenizer.ggml.model "gemma4") and as python/convert writes
 it from its tokenizer.json, and tokenizers' own ids.
 
-    gemma4_tok.gguf   the vocabulary (special tokens, the 256 byte tokens, a few hundred pieces trained on the texts
-                      below, none mixing a newline with another character, as Gemma 4's own) and its merges;
-                      add_bos_token, as Gemma 4's files have it (a raw prompt still takes tokenizers' tokens, no
-                      <bos> first: the chat template writes it)
+    gemma4_tok.gguf   the vocabulary (special tokens, <eos> a normal one there as in Gemma 4's GGUF files, the 256
+                      byte tokens, a few hundred pieces trained on the texts below, none mixing a newline with another
+                      character, as Gemma 4's own) and its merges; add_bos_token, as Gemma 4's files have it (a raw
+                      prompt still takes tokenizers' tokens, no <bos> first: the chat template writes it)
     hf_gemma4_tok/tokenizer.json
                       the same tokenizer as tokenizers saves it, the marks of its replies special added tokens there
                       as in Gemma 4's (text in the GGUF file, as llama.cpp writes them)
@@ -37,7 +37,7 @@ CORPUS = [
 TEXTS = [
     "the quick brown fox", " leading space", "trailing space ", "  two  spaces  ", "\n", "\n\n\n\n", "a\nb\n\nc",
     "line one\r\nline two\r\n", "tab\tseparated", "naïve façade", "é decomposed, é composed",
-    "日本語のテキスト", "emoji 😀 and \U00010348", "<|turn>user\nhi<turn|>", "<bos> written",
+    "日本語のテキスト", "emoji 😀 and \U00010348", "<|turn>user\nhi<turn|>", "<bos> written", "one<eos>two",
     "<|tool_call>call:f{}<tool_call|> <|channel>thought<channel|>", "▁ a metaspace", "\x00\x01 bytes",
     "the " * 70, "x" * 300,
 ]
@@ -88,6 +88,7 @@ def write(out: Path):
     tokens = [t for t, _ in sorted(vocab.items(), key=lambda kv: kv[1])]
     types = [3] * len(SPECIALS) + [4] * len(VISIBLE) + [6] * 256 + [1] * (len(tokens) - len(SPECIALS) - len(VISIBLE)
                                                                          - 256)
+    types[vocab["<eos>"]] = 1  # a normal token in Gemma 4's GGUF files (special in its tokenizer.json)
     w = gguf.GGUFWriter(str(out / "gemma4_tok.gguf"), "gemma4")
     w.add_name("gemma4-tokenizer")
     w.add_string("tokenizer.ggml.model", "gemma4")

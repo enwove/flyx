@@ -204,9 +204,10 @@ void same_gemma4_tokenizer(const std::string& flyx, const std::string& gguf) {
       if (t.is_object() && t.value("content", "") == content) return t.value("special", true) ? 1 : 0;
     return -1;
   };
-  check(added_a.is_array() && added_a == added(b) && special("<bos>") == 1 && special("<turn|>") == 1 &&
-            special("<|channel>") == 0 && special("<tool_call|>") == 0,
-        "gemma4 tokenizer: the same added tokens; <bos> and its turns' marks special, its replies' marks text");
+  check(added_a.is_array() && added_a == added(b) && special("<bos>") == 1 && special("<eos>") == 1 &&
+            special("<turn|>") == 1 && special("<|channel>") == 0 && special("<tool_call|>") == 0,
+        "gemma4 tokenizer: the same added tokens; <bos>, <eos> (a normal token in the GGUF file) and its turns' "
+        "marks special, its replies' marks text");
   Tokenizer ta, tb;
   check(ta.load(a, &error) && tb.load(b, &error), "gemma4 tokenizer loads: " + error);
   for (const std::string s : {"the quick  brown fox\n\nline two ", "<|turn>user\nhi<turn|><|channel>thought<channel|>",
@@ -298,7 +299,7 @@ void damaged_gemma4_tokenizer(const std::string& path) {
     auto data = original;
     bool patched = false;
     for (size_t i = 0; i < tokens.size() && !patched; ++i) {
-      if (type_at(i) != 1) continue;
+      if (type_at(i) != 1 || text(i).front() == '<') continue;  // a learned piece, not <eos>
       for (size_t k = 0; k < tokens[i].second && !patched; ++k) {
         uint8_t& c = data[tokens[i].first + k];
         if (c >= 'a' && c <= 'z') {
