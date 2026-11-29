@@ -241,6 +241,9 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     }
     if (mode == HybridMode::two) CK(cudaStreamCreateWithFlags(&streams[size_t(i)], cudaStreamNonBlocking));
   }
+  // The setup's memsets and copies ran on the legacy stream, which two mailboxes' non-blocking streams do not wait
+  // for: a busy device could otherwise clear a visit's count or its outputs after the round wrote them.
+  CK(cudaDeviceSynchronize());
   pool.wake();
   const int wait_us = mode == HybridMode::late ? 300 : 200000;
   for (int i = 0; i < boxes; ++i) {
