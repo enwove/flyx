@@ -734,9 +734,12 @@ struct flyx_seq {
   float* ring = nullptr;               // the hidden ring (MTP/DSpark input), kHring x ring_width
   float* ring_snap = nullptr;          // 1-row hidden snapshot at pass_snap - 1 (preserved past kHring overwrites)
   float* ring_ckp[FLYX_CHECKPOINTS]{};  // host memory, as the GDN checkpoints (host_alloc)
+  float* head_h = nullptr;              // saved prompt-end post-norm pre-head hidden vector [hidden] (device)
+  float* head_ckp[FLYX_CHECKPOINTS]{};  // host checkpoint copy of head_h (in ckp_arena[c])
   flyx::cuda::RowBufs own;              // this session's row buffers (rounds)
   struct Ckpt {
     bool valid = false;
+    bool has_head = false;
     int pos = 0;
     int rope_delta = 0;
   } ckp[FLYX_CHECKPOINTS];
@@ -845,6 +848,8 @@ struct flyx_seq {
   int rope_delta = 0;                 // scalar MRoPE offset for decode / follow-up text turns
   int32_t prev_pos3d[3] = {0, 0, 0};  // last row's 3D position from previous multimodal prefill chunk (for MTP)
   int prev_pos3d_at = -1;             // sequence position that prev_pos3d corresponds to (-1: none)
+  int head_pos = -1;                  // sequence position head_h was captured for (-1: none)
+  bool head_captured = false;         // set by prefill head node during forward(ps)
   // The GDN state and conv window at the last multiple of prefill_align the
   // last prefill pass crossed (pass_snap: where the pass in progress puts it),
   // in round slot snap_slot; -1: none.  Valid until the next pass or round.
@@ -1371,6 +1376,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor);
 int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);
 int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes);
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);
+int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n);
 
 }  // namespace flyx::cuda

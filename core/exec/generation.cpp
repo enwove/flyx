@@ -179,9 +179,28 @@ bool Generation::start() {
   // fresh prefill would reproduce it bit for bit (numerics.md: K); a
   // checkpoint at a message boundary keeps the boundary before it.
   const int align = e_->prefill_align();
+  keep_ = req_.keep_checkpoint >= 0 ? req_.keep_checkpoint / align * align : -1;
+  if (keep_ >= 0 && vision::inside_media_span(req_.media_spans, keep_)) keep_ = -1;
+  if (reused == n_) {
+    end_keep_ = keep_ == n_;
+    replayed_first_ = true;
+    pos_ = n_;
+    if (!req_.prefill_only) {
+      if (!api_->replay_head) return fail("replay_head: backend does not support prompt-end replay", true);
+      const int rc = api_->replay_head(e_->prefill_plan(), s_->seq(), &g_);
+      if (rc != 0) {
+        const char* detail = api_->last_error();
+        return fail(std::string("replay_head: ") + (detail && *detail ? detail : "no saved pre-head state"), true);
+      }
+      g_.mask = nullptr;
+    }
+    phase_ = Phase::kFinishPrefill;
+    return true;
+  }
   for (int32_t at : req_.checkpoints) {
     // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
-    // that the conversation ends where the prompt does.  No pass is cut there; prefill() keeps the last pass's start.
+    // that the conversation ends where the prompt does.  No pass is cut there; when the backend cannot replay the head
+    // from the prompt-end checkpoint, prefill() keeps the last pass's start.
     if (at == n_) ends_at_boundary_ = true;
     at = at / align * align;
     if (at > reused && at < n_ && !vision::inside_media_span(req_.media_spans, at)) cuts_.push_back(at);
@@ -189,8 +208,6 @@ bool Generation::start() {
   std::sort(cuts_.begin(), cuts_.end());
   cuts_.erase(std::unique(cuts_.begin(), cuts_.end()), cuts_.end());
   if (cuts_.size() > 2) cuts_.erase(cuts_.begin(), cuts_.end() - 2);
-  keep_ = req_.keep_checkpoint >= 0 ? req_.keep_checkpoint / align * align : -1;
-  if (keep_ >= 0 && vision::inside_media_span(req_.media_spans, keep_)) keep_ = -1;
   pos_ = reused;
   phase_ = Phase::kPrefill;
   return true;
@@ -238,16 +255,13 @@ bool Generation::prefill() {
              ((s_->disk_cache() || !req_.cache_prefixes.empty()) && (pos_ - 1) / kAnchorTokens != (end - 1) / kAnchorTokens))
       anchor = Session::Anchor::Prefix;
   }
-  // An identical follow-up must run its last token to choose its own first output. If the end checkpoint
-  // would include that token, keep the preceding prefill pass boundary: for a prompt only prefilled, and for one whose
-  // conversation ends where it does (ends_at_boundary_), which has no boundary before its end for the same prompt
-  // asked again (a retry, another sample) to start from; that request computed its whole prompt once the reply had
-  // left the rollback window (6,303 tokens on Inkling-2-Mini: 2.9 s). It now runs this last pass again, the rows that
-  // ran here, so its first token is computed as this one's was. Before the first pass, the reused
-  // state can come directly from decode and must not become a restorable prefill checkpoint.
+  // Without replay_head, an identical follow-up must run its last token to choose its own first output. If the end
+  // checkpoint would include that token, keep the preceding prefill pass boundary: for a prompt only prefilled, and for
+  // one whose conversation ends where it does (ends_at_boundary_). With replay_head, the prompt-end checkpoint itself
+  // replays the first token directly and needs no preceding boundary checkpoint.
   const bool last = end == n_;
-  const bool before_last = (req_.prefill_only || ends_at_boundary_) && last && n_ % align == 0 &&
-                           pos_ > result_.usage.reused_tokens;
+  const bool before_last = !api_->replay_head && (req_.prefill_only || ends_at_boundary_) && last &&
+                           n_ % align == 0 && pos_ > result_.usage.reused_tokens;
   if (checkpoint_due_ || anchor != Session::Anchor::None || before_last) {
     if (!vision::inside_media_span(req_.media_spans, pos_)) {
       s_->advanced(prompt, pos_, media);
@@ -421,6 +435,10 @@ bool Generation::checkpoint_prompt_end() {
   // A follow-up can reuse a long decoded tail. Its end-of-prefill checkpoint can now own those staged
   // KV pages and a restorable recurrent state. Short continuations keep their usual cheap checkpoint.
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
+  if (replayed_first_) {
+    if (s_->touch_checkpoint(req_.prompt, n_, end_keep_, /*require_head=*/true, media)) return true;
+    if (n_ % e_->prefill_align() != 0) return true;
+  }
   const bool crossed_interval = n_ / kAnchorTokens > result_.usage.reused_tokens / kAnchorTokens;
   return s_->take_checkpoint(req_.prompt, n_, end_keep_,
                              s_->disk_cache() && crossed_interval ? Session::Anchor::Prefix : Session::Anchor::None,

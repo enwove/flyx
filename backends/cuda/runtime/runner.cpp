@@ -12,6 +12,7 @@
 
 #include "backends/common/snapshot_format.h"
 #include "backends/cuda/backend.h"
+#include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/ple_io.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
 #include "backends/cuda/runtime/window_ring.h"
@@ -143,6 +144,10 @@ void ensure_checkpoint_slot(flyx_seq* s, int c) {
     s->ring_ckp[c] = take(size_t(w) * sizeof(float));
     std::memset(s->ring_ckp[c], 0, size_t(w) * sizeof(float));
   }
+  if (const int h = s->m->hidden; h > 0) {
+    s->head_ckp[c] = take(size_t(h) * sizeof(float));
+    std::memset(s->head_ckp[c], 0, size_t(h) * sizeof(float));
+  }
   s->ckp_arena[c] = base;
 }
 
@@ -177,6 +182,9 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
     float* dev = (save && snap && s->ring_snap) ? s->ring_snap : s->ring + size_t((pos - 1) % kHring) * w;
     move(s->ring_ckp[c], dev, sizeof(float) * w);
   }
+  const bool copy_head = save ? (!snap && s->head_pos == pos && pos > 0) : s->ckp[c].has_head;
+  if (copy_head && s->head_h && s->head_ckp[c])
+    move(s->head_ckp[c], s->head_h, size_t(s->m->hidden) * sizeof(float));
 }
 
 // Before the shared prefill slab goes to another borrower: its owner's copy goes home, and prefill_ev marks the
@@ -284,6 +292,7 @@ void reset_state(flyx_seq* s, int anchor) {
   for (auto& mt : s->meta) mt = {};
   s->rope_delta = 0;
   s->prev_pos3d_at = -1;
+  s->head_pos = -1;
   s->ring_hi = 0;  // the rings are written again from position 0, in order
   s->dring.reset();
   set_params(s, 0, anchor, 0);
@@ -497,6 +506,8 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     s->copy_written(s->position);
     s->staged(s->position + n);
     ring_wrote(s, s->position, s->position + n);  // its context rows, counted first: a pass that fails wrote some
+    s->head_pos = -1;
+    s->head_captured = false;
     forward(ps);
     s->flush_page_prefill(s->position, n);
     s->snap_pos = s->pass_snap;
@@ -517,6 +528,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     prefill_done(s->P, n, m->prefill_bufs.choice, sample_last, s->ring_dev, s->G, s->reply, s->st);
     CK(cudaEventRecord(m->prefill_ev, s->st));
     s->position += n;
+    if (s->head_captured) s->head_pos = s->position;
     s->ring_hi = std::max(s->ring_hi, s->position);
     if (sample_last) {
       copy_ring(s, false);
@@ -535,6 +547,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     if (in->n_embeds > 0 || in->pos_3d || in->set_rope_delta || !s->ple_stages.empty()) sync_stream(s);
     if (s->ple_failed.load(std::memory_order_acquire)) {
       s->position -= n;  // restore may still use a checkpoint ending before this pass
+      s->head_pos = -1;
       check_ple_io(s);
     }
     CK(cudaGetLastError());
@@ -2101,6 +2114,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
       for (int k = 1; k <= back; ++k) s->meta[flyx_round_slot(r + k)].valid = false;
       s->rope_delta = mt.rope_delta;
       s->prev_pos3d_at = -1;
+      if (pos < s->head_pos) s->head_pos = -1;
       set_params(s, pos, anchor, r + 1);
       s->reload_page_ring(pos);
       CK(cudaGetLastError());
@@ -2124,11 +2138,13 @@ int checkpoint(flyx_seq* s, int32_t c) {
     const int sl = snap ? s->snap_slot : flyx_round_slot(s->round);
     if (!s->dring.holds(pos)) {
       s->ckp[c].valid = false;
+      s->ckp[c].has_head = false;
       return fail("checkpoint: the drafter's window at " + std::to_string(pos) + " is no longer in its ring");
     }
     copy_checkpoint_state(s, c, sl, pos, true, snap);
     s->dring.keep(c, pos);
     s->ckp[c].valid = true;
+    s->ckp[c].has_head = !snap && s->head_pos == pos && pos > 0 && s->head_h && s->head_ckp[c];
     s->ckp[c].pos = pos;
     s->ckp[c].rope_delta = snap ? s->snap_rope_delta : s->rope_delta;
     return pos;
@@ -2157,6 +2173,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
     for (auto& mt : s->meta) mt = {};
     s->rope_delta = s->ckp[c].rope_delta;
     s->prev_pos3d_at = -1;
+    s->head_pos = s->ckp[c].has_head ? s->ckp[c].pos : -1;
     // The rings as the checkpoint saved them, at most a pass past its position (which their headroom covers); the
     // rounds rewinds go back to are those after it.
     s->ring_hi = s->ckp[c].pos;
@@ -2175,11 +2192,13 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
 // ---- snapshots: a checkpoint in host memory ---------------------------------------------------------
 // A header, then per K/V cache of the state table and per stacked layer the positions [begin, pos) of k and v (and of
 // their FP8 scales), then per gated delta net the checkpoint's state and convolution window, then the hidden ring's
-// row before pos.  The header names the layout (the state table's dimensions and formats); loading checks it.
+// row before pos, and (when kSnapshotHasHead is set) the post-norm pre-head hidden vector at pos.
+// The header names the layout (the state table's dimensions and formats); loading checks it.
 namespace {
 
 using flyx::backends::HostCursor;
 using flyx::backends::kDeltaVersion;
+using flyx::backends::kSnapshotHasHead;
 using flyx::backends::kSnapshotMagic;
 using flyx::backends::kSnapshotVersion;
 using flyx::backends::pieces_hold;
@@ -2225,7 +2244,7 @@ uint64_t layout_hash(const flyx_seq* s) {
   return h;
 }
 
-uint64_t snapshot_size(const flyx_seq* s, int begin, int pos) {
+uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
   uint64_t n = sizeof(SnapshotHeader);
   for (int w : s->m->states.index_width) n += uint64_t(pos - begin) * w * sizeof(float);
   for (size_t i = 0; i < s->m->states.kv.size(); ++i) {
@@ -2240,12 +2259,14 @@ uint64_t snapshot_size(const flyx_seq* s, int begin, int pos) {
   }
   for (const GdnBuf& g : s->gdn) n += (g.s_stride + g.w_stride) * sizeof(float);
   for (const ShortConvBuf& sc : s->sconv) n += sc.w_stride * sizeof(float);
-  return n + uint64_t(s->m->states.ring_width) * sizeof(float);
+  n += uint64_t(s->m->states.ring_width) * sizeof(float);
+  if (flags & kSnapshotHasHead) n += uint64_t(s->m->hidden) * sizeof(float);
+  return n;
 }
 
 // Every part of a snapshot of the state at `pos`, between the host pieces and the device in the layout above.
 // Saving reads checkpoint c's recurrent part; loading writes the current round slot's, as restore() does.
-void snapshot_parts(flyx_seq* s, int c, int begin, int pos, HostCursor& host, bool save) {
+void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCursor& host, bool save) {
   auto copy = [&](void* dev, size_t bytes) {
     host.take(bytes, [&](uint8_t* h, uint64_t o, uint64_t len) {
       uint8_t* d = static_cast<uint8_t*>(dev) + o;
@@ -2366,6 +2387,8 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, HostCursor& host, bo
   if (w && pos > 0) copy(save ? s->ring_ckp[c] : s->ring + size_t((pos - 1) % kHring) * (w / sizeof(float)), w);
   else if (w && save)  // no row before position 0
     host.take(w, [](uint8_t* h, uint64_t, uint64_t len) { std::memset(h, 0, len); });
+  if ((flags & kSnapshotHasHead) && s->m->hidden > 0)
+    copy(save ? s->head_ckp[c] : s->head_h, size_t(s->m->hidden) * sizeof(float));
 }
 
 }  // namespace
@@ -2376,7 +2399,8 @@ int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out) {
   if (begin < 0 || begin > s->ckp[c].pos) return fail("snapshot starts outside the checkpoint");
   // A ring is saved as its slots are now: the checkpoint's window must still be there.
   if (!s->dring.kept(c)) return fail("snapshot: the drafter's window of that checkpoint is no longer in its ring");
-  *out = snapshot_size(s, begin, s->ckp[c].pos);
+  const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
+  *out = snapshot_size(s, begin, s->ckp[c].pos, flags);
   return 0;
 }
 
@@ -2388,12 +2412,13 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
     return fail("a snapshot of this checkpoint takes " + std::to_string(need) + " bytes");
   return guarded([&] {
     check_idle(s);
+    const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
     const SnapshotHeader h{kSnapshotMagic, begin ? kDeltaVersion : kSnapshotVersion, layout_hash(s), pos, begin, need,
-                           s->ckp[c].rope_delta, 0};
+                           s->ckp[c].rope_delta, flags};
     HostCursor host{dst};
     host.put(&h, sizeof h);
     s->copy_home(false);  // the copy saved from its host home
-    snapshot_parts(s, c, begin, pos, host, true);
+    snapshot_parts(s, c, begin, pos, flags, host, true);
     sync_stream(s);
     return pos;
   });
@@ -2405,19 +2430,20 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
   std::string err;
   if (!flyx::backends::validate_snapshot_header(
           src, bytes, layout_hash(s), s->max_ctx, s->position,
-          [&](int begin, int pos) { return snapshot_size(s, begin, pos); }, &h, &err))
+          [&](int begin, int pos, int flags) { return snapshot_size(s, begin, pos, flags); }, &h, &err))
     return fail(err);
   return guarded([&] {
     check_idle(s, h.begin == 0);
     HostCursor host{src, sizeof h};
     s->copy_home(false);  // the copy loaded to its host home, every position changed
     s->dring.replacing();  // a ring's every slot
-    snapshot_parts(s, -1, h.begin, h.pos, host, false);
+    snapshot_parts(s, -1, h.begin, h.pos, h.flags, host, false);
     s->reload_page_ring(h.pos);
     s->copy_written(h.begin);
     for (auto& mt : s->meta) mt = {};
     s->rope_delta = h.rope_delta;
     s->prev_pos3d_at = -1;
+    s->head_pos = (h.flags & kSnapshotHasHead) && h.pos > 0 ? h.pos : -1;
     s->ring_hi = h.pos;  // as restore: the rings the snapshot's checkpoint saved
     set_params(s, h.pos, anchor, s->round);
     s->dring.loaded(h.pos);
@@ -2426,6 +2452,48 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
       for (auto& ck : s->ckp) ck.valid = false;
     }
     return s->position;
+  });
+}
+
+int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
+  if (!s) return no_sequence("replay_head");
+  if (!sample) {
+    if (s->ple_failed.load(std::memory_order_acquire)) return 0;
+    return s->head_pos > 0 ? s->head_pos : 0;
+  }
+  if (!p || p->phase != FLYX_PHASE_PREFILL) return fail("replay_head: not a prefill plan");
+  return guarded([&] {
+    check_idle(s);
+    if (s->head_pos <= 0 || s->head_pos != s->position || !s->head_h) return 1;
+    if (!flyx_room(s->position, s->max_ctx)) return fail("context is full");
+    const HeadBlock* hb = nullptr;
+    for (size_t i = 0; i < p->nodes.size(); ++i) {
+      if (p->nodes[i].kind == FLYX_NODE_RUN && p->nodes[i].arg0 && p->block[i]) {
+        if (const auto* h = std::get_if<HeadBlock>(p->block[i])) {
+          hb = h;
+          break;
+        }
+      }
+    }
+    if (!hb) return 1;
+    set_gen(s, sample);
+    forget_canvas(s, s->st);
+    RowView rv = rows_of(s, nullptr);
+    CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
+    const int V = hb->vocab;
+    head_gemm(*hb, rv, 1, certified(s, sample), s->cert, s->m->opt.kernels);
+    if (hb->softcap > 0.f) softcap_rows(rv.logits, V, V, 1, hb->softcap, s->st);
+    if (penalized(sample)) penalize_rows(rv.logits, V, V, 1, s->G, s->reply, nullptr, s->st, nullptr);
+    choose_rows(rv.logits, V, V, 1, s->P, 0, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, rv.b.choice, s->st,
+                nullptr);
+    prefill_done(s->P, 0, rv.b.choice, 1, s->ring_dev, s->G, s->reply, s->st);
+    copy_ring(s, false);
+    ++s->seq_no;
+    CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
+    s->pending.push_back({'P', 0});
+    s->update_write_hi();
+    CK(cudaGetLastError());
+    return 0;
   });
 }
 

@@ -169,12 +169,15 @@ void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, boo
   }
 }
 
-void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
-                 const KernelOptions& ko, bool x16) {
+void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16) {
+  const int H = h.hidden;
+  if (!h.norm.w) CK(cudaMemcpyAsync(dst, v.b.x + size_t(r0) * H, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, v.L.st));
+  else if (x16) rmsnorm(x16_of(v) + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
+  else rmsnorm(v.b.x + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
+}
+
+void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko) {
   const int H = h.hidden, V = h.vocab;
-  if (!h.norm.w) CK(cudaMemcpyAsync(v.b.h, v.b.x + size_t(r0) * H, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, v.L.st));
-  else if (x16) rmsnorm(x16_of(v) + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, v.b.h, H, n, H, v.L.st);
-  else rmsnorm(v.b.x + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, v.b.h, H, n, H, v.L.st);
   if (h.w8 && n <= 16 && ko.head_fp8) {  // option head_fp8: the copy's scores
     gemm_fp8_skinny(v.b.h, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
   } else if (h.cert && n <= 16 && cert && !ko.row_gemms) {  // option head_cert
@@ -187,6 +190,12 @@ void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert,
   } else {
     gemm(v.b.h, H, h.w, V, H, v.logits, V, n, false, v.L);
   }
+}
+
+void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
+                 const KernelOptions& ko, bool x16) {
+  head_norm(h, v, r0, n, v.b.h, x16);
+  head_gemm(h, v, n, cert, cs, ko);
 }
 
 // A block drafter's rows (tok) embedded from the target's table, then its norm where it has one: out (tmp: scratch).

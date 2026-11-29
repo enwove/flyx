@@ -757,6 +757,7 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
       if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
     }
   if (m->states.ring_width) add(size_mul(m->states.ring_width, sizeof(float)));
+  if (m->hidden > 0) add(size_mul(size_t(m->hidden), sizeof(float)));
   return n;
 }
 
@@ -1484,6 +1485,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->reply.seen = s->alloc<int>(size_t(std::min(s->cap, V)));
   s->reply.n_seen = s->alloc<int>(1);
   s->ring_dev = s->alloc<flyx_round_result>(kRing);
+  if (H > 0) s->head_h = s->alloc<float>(size_t(H));
   alloc_state(m, s);
 
   s->ld_proj = n.proj;

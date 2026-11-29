@@ -476,8 +476,15 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         moe_layer(ps, *me);
       } else if (!n.arg0) {
         head(ps, std::get<HeadBlock>(*b), false);
-      } else if (ps.sample_last) {
-        head(ps, std::get<HeadBlock>(*b), true);
+      } else {
+        const auto& hb = std::get<HeadBlock>(*b);
+        if (ps.sample_last) {
+          head(ps, hb, true);
+          CK(cudaMemcpyAsync(s->head_h, rv.b.h, size_t(hb.hidden) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        } else {
+          head_norm(hb, rv, ps.rows - 1, 1, s->head_h, residual16(ps));
+        }
+        s->head_captured = true;
       }
       break;
     case FLYX_NODE_TAP: {
