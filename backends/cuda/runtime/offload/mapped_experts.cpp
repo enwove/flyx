@@ -15,8 +15,8 @@
 
 namespace flyx::cuda {
 
-// Each embedded training slot contributes four pseudo-slots. The file contains only local observations.
-constexpr uint64_t kPriorWeight = 4;
+// Each embedded training slot contributes two pseudo-slots. The file contains only local observations.
+constexpr uint64_t kPriorWeight = 2;
 
 size_t MappedExpertPair::Projection::gather_bytes(int pairs) const {
   return checkpoint_align(size_mul(pairs, payload / mat.n_experts)) +
@@ -351,7 +351,7 @@ void ExpertAddressSpace::observe(bool between_requests) {
     CK(cudaMemset(h.device, 0, 2 * n * sizeof(uint32_t)));
     if (user_started_) record_decode(h);
     std::fill(h.recorded.begin(), h.recorded.end(), 0);
-    const bool prompt_prior = has_prior_ && user_started_ && !between_requests;
+    const bool prompt_prior = has_prior_ && sole_requests_ == 2 && !between_requests;
     if (between_requests) h.lifetime_scores = has_prior_;
     if (prompt_prior && h.order.observe_prompt(h.decode, h.heat, h.lifetime_scores)) h.lifetime_scores = false;
     uint64_t count = 0, cold = 0;
@@ -585,6 +585,7 @@ void ExpertAddressSpace::open() {
     pending_ = false;
   }
   ++sessions_;
+  sole_requests_ = 0;
 }
 
 void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
@@ -597,6 +598,7 @@ void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
   } catch (...) {
     failed_ = true;
   }
+  sole_requests_ = 0;
 }
 
 void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
@@ -607,6 +609,8 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
     std::lock_guard lock(mutex_);
     if (failed_) throw std::runtime_error("mapped expert placement failed");
     user_started_ = true;
+    // A server opens its pool lazily. Its first session may still become a shared placement.
+    if (sessions_ == 1) sole_requests_ = std::min(sole_requests_ + 1, 2u);
     ++requests_;
     return;
   }
