@@ -1,18 +1,15 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-# Tuning table for NVIDIA RTX PRO 6000 Blackwell Server Edition, written by `cuda_bench tune gemm 6144x4096 4096x4096
-# 24576x4096 4096x12288` (GB/s of weights streamed in brackets): Qwen3-8B's bf16 GEMMs as the engine runs them
-# (q|k|v, attention out, mlp gate|up, mlp down), every other shape and family the RTX 5090's but the prefill GEMMs'
-# (its own prefill_tc rules, below).
-# 2026-11-25, RTX PRO 6000 Blackwell Server Edition 96 GB, 600 W, driver 620.70.06, CUDA 13.4.
-# Qwen3.8-27B's bf16 GEMMs and its EAGLE-4 drafter's (the Workstation Edition table's shapes), written by
-# `cuda_bench tune gemm 34816x5120 5120x17408 16480x5120 14336x5120 5120x6144 15360x10240 5120x5120 32768x5120
-# 5120x16384 5120x15360` on a Modal RTX PRO 6000 Blackwell Server Edition (driver 620.70.06), 2026-11-28; their
-# 9..16-row rules over K of 15360 and more the split configuration (`cuda_bench skinny`, the same GPU), and the 27B's
-# GEMMs of 17..64 rows (bf16_rows: rounds of several sessions and wide lookup rounds) in the tile and unroll
-# `cuda_bench mt 34816x5120 5120x17408 16480x5120 14336x5120 5120x6144` chose on the same GPU; its head's (the
-# three-part kernels of its W12 and bf16 copies) from `cuda_bench head`, GB/s of the copy's bytes.
-# Verified on Qwen3-8B (BF16) with DSpine at 15 drafts (docs/benchmarks.md section 3, the same answers): GSM8K 617.6 to
-# 642.6 tok/s, HumanEval 490.8 to 505.0 against the RTX 5090's table.
+# Tuning table for NVIDIA RTX PRO 6000 Blackwell Server Edition (GB/s of weights streamed in brackets), its bf16
+# GEMMs on bf16 inputs, written on a Modal RTX PRO 6000 Blackwell Server Edition (driver 620.70.06), 2026-11-28, by
+# `cuda_bench tune gemm 6144x4096 4096x4096 24576x4096 4096x12288` (Qwen3-8B's q|k|v, attention out, mlp gate|up, mlp
+# down), `cuda_bench tune gemm 34816x5120 5120x17408 16480x5120 14336x5120 5120x6144 15360x10240 5120x5120 32768x5120
+# 5120x16384 5120x15360` (Qwen3.8-27B's and its EAGLE-4 drafter's, the Workstation Edition table's shapes) and
+# `cuda_bench tune rows 34816x5120 5120x17408 16480x5120 14336x5120 5120x6144` (the 27B's GEMMs of 17..64 rows,
+# bf16_rows: rounds of several sessions and wide lookup rounds; its head's, the three-part kernels of its W12 and bf16
+# copies, from `cuda_bench head`, GB/s of the copy's bytes); every other shape and family the RTX 5090's but the
+# prefill GEMMs' (its own prefill_tc rules, below).
+# Verified on Qwen3-8B (BF16) with DSpine at 15 drafts (docs/benchmarks.md section 3's files, every answer plain
+# decoding's): GSM8K 750.1 tok/s, HumanEval 596.9, MT-Bench 278.5 (three bf16 parts: 695.0, 556.9, 259.3).
 sku = "rtxpro6000"
 devices = ["NVIDIA RTX PRO 6000 Blackwell Server Edition"]
 inherit = "rtx5090"
@@ -32,9 +29,8 @@ format = "bf16"
 n = 6144
 k = 4096
 rules = [
-  { rows = [1, 4], nt = 1, warps = 16, unroll = 8 },  # r1 1402 r4 1354
-  { rows = [5, 8], nt = 1, warps = 16, unroll = 16 },  # r8 1251
-  { rows = [9, 16], nt = 2, warps = 16, unroll = 8 },  # r16 1100
+  { rows = [1, 8], nt = 1, warps = 16, unroll = 8 },  # r1 1416 r4 1416 r8 1416
+  { rows = [9, 16], nt = 1, warps = 16, unroll = 4 },  # r16 1354
 ]
 
 [[gemm]]  # qwen3-8b attention out
@@ -42,8 +38,7 @@ format = "bf16"
 n = 4096
 k = 4096
 rules = [
-  { rows = [1, 1], nt = 1, warps = 16, unroll = 16 },  # r1 1340
-  { rows = [2, 16], nt = 4, warps = 16, unroll = 4 },  # r4 1306 r8 1295 r16 1255
+  { rows = [1, 16], nt = 1, warps = 16, unroll = 8 },  # r1 1360 r4 1360 r8 1348 r16 1327
 ]
 
 [[gemm]]  # qwen3-8b mlp gate|up
@@ -51,9 +46,9 @@ format = "bf16"
 n = 24576
 k = 4096
 rules = [
-  { rows = [1, 4], nt = 1, warps = 16, unroll = 4 },  # r1 1505 r4 1420
-  { rows = [5, 8], nt = 4, warps = 16, unroll = 4 },  # r8 1391
-  { rows = [9, 16], nt = 2, warps = 16, unroll = 8 },  # r16 1372
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 4 },  # r1 1507
+  { rows = [2, 8], nt = 1, warps = 16, unroll = 8 },  # r4 1499 r8 1486
+  { rows = [9, 16], nt = 1, warps = 16, unroll = 16 },  # r16 1447
 ]
 
 [[gemm]]  # qwen3-8b mlp down
@@ -61,10 +56,10 @@ format = "bf16"
 n = 4096
 k = 12288
 rules = [
-  { rows = [1, 1], nt = 1, warps = 16, unroll = 8 },  # r1 1032
-  { rows = [2, 4], nt = 2, warps = 16, unroll = 8 },  # r4 1023
-  { rows = [5, 8], nt = 1, warps = 16, unroll = 16 },  # r8 1040
-  { rows = [9, 16], nt = 4, warps = 16, unroll = 4 },  # r16 1008
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 8 },  # r1 1431
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 4 },  # r4 1419
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 8 },  # r8 1394
+  { rows = [9, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r16 1334
 ]
 
 [[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 34816x5120
@@ -72,9 +67,8 @@ format = "bf16"
 n = 34816
 k = 5120
 rules = [
-  { rows = [1, 1], nt = 1, warps = 16, unroll = 16 },  # r1 1516
-  { rows = [2, 4], nt = 1, warps = 16, unroll = 8 },  # r4 1479
-  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1423 r16 1402
+  { rows = [1, 4], nt = 1, warps = 16, unroll = 8 },  # r1 1520 r4 1510
+  { rows = [5, 16], nt = 1, warps = 16, unroll = 4 },  # r8 1492 r16 1425
 ]
 
 [[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 5120x17408
@@ -82,8 +76,9 @@ format = "bf16"
 n = 5120
 k = 17408
 rules = [
-  { rows = [1, 8], nt = 4, warps = 16, unroll = 4 },  # r1 1407 r4 1396 r8 1376
-  { rows = [9, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r16 1346 (one block a tile: 1206)
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 16 },  # r1 1410
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 8 },  # r4 1396
+  { rows = [5, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r8 1359 r16 1365
 ]
 
 [[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 16480x5120
@@ -91,9 +86,10 @@ format = "bf16"
 n = 16480
 k = 5120
 rules = [
-  { rows = [1, 1], nt = 1, warps = 16, unroll = 8 },  # r1 1489
-  { rows = [2, 4], nt = 1, warps = 16, unroll = 4 },  # r4 1452
-  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1384 r16 1348
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 4 },  # r1 1495
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 16 },  # r4 1489
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 8 },  # r8 1467
+  { rows = [9, 16], nt = 1, warps = 16, unroll = 16 },  # r16 1403
 ]
 
 [[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 14336x5120
@@ -101,10 +97,10 @@ format = "bf16"
 n = 14336
 k = 5120
 rules = [
-  { rows = [1, 1], nt = 1, warps = 16, unroll = 16 },  # r1 1464
-  { rows = [2, 4], nt = 1, warps = 16, unroll = 4 },  # r4 1432
-  { rows = [5, 8], nt = 2, warps = 16, unroll = 4 },  # r8 1326
-  { rows = [9, 16], nt = 4, warps = 16, unroll = 4 },  # r16 1326
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 8 },  # r1 1478
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 16 },  # r4 1472
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 8 },  # r8 1451
+  { rows = [9, 16], nt = 1, warps = 16, unroll = 16 },  # r16 1393
 ]
 
 [[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 5120x6144
@@ -112,9 +108,9 @@ format = "bf16"
 n = 5120
 k = 6144
 rules = [
-  { rows = [1, 1], nt = 1, warps = 8, unroll = 8 },  # r1 1368
-  { rows = [2, 4], nt = 2, warps = 8, unroll = 8 },  # r4 1283
-  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1272 r16 1251
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1393 r4 1362
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 16 },  # r8 1307
+  { rows = [9, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r16 1288
 ]
 
 [[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 15360x10240
@@ -122,8 +118,10 @@ format = "bf16"
 n = 15360
 k = 10240
 rules = [
-  { rows = [1, 4], nt = 1, warps = 16, unroll = 4 },  # r1 1493 r4 1412
-  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1381 r16 1306
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 4 },  # r1 1496
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 8 },  # r4 1491
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 16 },  # r8 1459
+  { rows = [9, 16], nt = 1, warps = 16, unroll = 8 },  # r16 1336
 ]
 
 [[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 5120x5120
@@ -131,8 +129,10 @@ format = "bf16"
 n = 5120
 k = 5120
 rules = [
-  { rows = [1, 1], nt = 1, warps = 8, unroll = 8 },  # r1 1365
-  { rows = [2, 16], nt = 4, warps = 16, unroll = 4 },  # r4 1290 r8 1277 r16 1258
+  { rows = [1, 1], nt = 1, warps = 8, unroll = 8 },  # r1 1388
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 8 },  # r4 1359
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 4 },  # r8 1326
+  { rows = [9, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r16 1290
 ]
 
 [[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 32768x5120
@@ -140,8 +140,8 @@ format = "bf16"
 n = 32768
 k = 5120
 rules = [
-  { rows = [1, 4], nt = 1, warps = 16, unroll = 4 },  # r1 1511 r4 1474
-  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1409 r16 1406
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 8 },  # r1 1516
+  { rows = [2, 16], nt = 1, warps = 16, unroll = 4 },  # r4 1510 r8 1493 r16 1428
 ]
 
 [[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 5120x16384
@@ -149,8 +149,9 @@ format = "bf16"
 n = 5120
 k = 16384
 rules = [
-  { rows = [1, 8], nt = 4, warps = 16, unroll = 4 },  # r1 1477 r4 1467 r8 1449
-  { rows = [9, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r16 1370 (one block a tile: 1244)
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 8 },  # r1 1434
+  { rows = [2, 8], nt = 2, warps = 16, unroll = 8 },  # r4 1426 r8 1416
+  { rows = [9, 16], nt = 2, warps = 8, unroll = 8 },  # r16 1394
 ]
 
 [[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 5120x15360
@@ -158,17 +159,18 @@ format = "bf16"
 n = 5120
 k = 15360
 rules = [
-  { rows = [1, 8], nt = 4, warps = 16, unroll = 4 },  # r1 1408 r4 1398 r8 1380
-  { rows = [9, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r16 1337 (one block a tile: 1233)
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 16 },  # r1 1416
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 4 },  # r4 1395
+  { rows = [5, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r8 1361 r16 1361
 ]
 
-# bf16_rows: the tiles and unrolls below on k_gemm_skinny_mt's bf16 inputs; their rates untimed on this GPU.
 [[gemm]]  # qwen3.8-27b gate|up, 17..64 rows
 format = "bf16_rows"
 n = 34816
 k = 5120
 rules = [
-  { rows = [17, 64], nt = 4, chunks = 16, unroll = 2 },
+  { rows = [17, 32], nt = 2, chunks = 16, unroll = 8 },  # r32 1396 (255.4 us)
+  { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },  # r48 1359 (262.2 us) r64 1316 (270.8 us)
 ]
 
 [[gemm]]  # qwen3.8-27b mlp down, 17..64 rows
@@ -176,7 +178,9 @@ format = "bf16_rows"
 n = 5120
 k = 17408
 rules = [
-  { rows = [17, 64], nt = 4, chunks = 16, unroll = 2 },
+  { rows = [17, 32], nt = 2, chunks = 16, unroll = 8 },  # r32 1374 (129.7 us)
+  { rows = [33, 48], nt = 2, chunks = 16, unroll = 4 },  # r48 1277 (139.6 us)
+  { rows = [49, 64], nt = 4, chunks = 16, unroll = 2 },  # r64 1262 (141.2 us)
 ]
 
 [[gemm]]  # qwen3.8-27b GDN in, 17..64 rows
@@ -184,7 +188,8 @@ format = "bf16_rows"
 n = 16480
 k = 5120
 rules = [
-  { rows = [17, 64], nt = 4, chunks = 16, unroll = 2 },
+  { rows = [17, 32], nt = 4, chunks = 16, unroll = 4 },  # r32 1326 (127.3 us)
+  { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },  # r48 1299 (129.9 us) r64 1240 (136.1 us)
 ]
 
 [[gemm]]  # qwen3.8-27b attention q|k|v|gate, 17..64 rows
@@ -192,7 +197,9 @@ format = "bf16_rows"
 n = 14336
 k = 5120
 rules = [
-  { rows = [17, 64], nt = 4, chunks = 16, unroll = 2 },
+  { rows = [17, 32], nt = 2, chunks = 16, unroll = 8 },  # r32 1336 (109.9 us)
+  { rows = [33, 48], nt = 2, chunks = 16, unroll = 4 },  # r48 1277 (115.0 us)
+  { rows = [49, 64], nt = 4, chunks = 16, unroll = 2 },  # r64 1182 (124.2 us)
 ]
 
 [[gemm]]  # qwen3.8-27b GDN and attention out, 17..64 rows
@@ -200,7 +207,8 @@ format = "bf16_rows"
 n = 5120
 k = 6144
 rules = [
-  { rows = [17, 64], nt = 4, chunks = 16, unroll = 2 },
+  { rows = [17, 32], nt = 2, chunks = 16, unroll = 8 },  # r32 1269 (49.6 us)
+  { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },  # r48 1217 (51.7 us) r64 1179 (53.4 us)
 ]
 
 [[gemm]]  # qwen3.8-27b head, 17..64 rows (a batch's: its copies' three-part kernels, gemm_w12_rows, gemm_skinny3_rows)
