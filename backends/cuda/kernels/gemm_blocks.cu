@@ -474,7 +474,8 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
     std::fprintf(stderr, "flyx-cuda: a SwiGLU in a GEMM that is not a round's in 8 bits\n");
     std::abort();
   }
-  if (rows > 16 && W.q8)
+  if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(W, K, rows)) gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L);
+  else if (rows > 16 && W.q8)
     ops.q8(default_q8_config(tuning, W.dtype, W.rows, rows), W, K, y, ldy, rows, accumulate, L, -1, 0);
   else if (rows > 16) ops.rows(W, K, y, ldy, rows, accumulate, L);
   else if (W.q8) gemm_blocks_round_q8(W, K, y, ldy, rows, accumulate, L);
