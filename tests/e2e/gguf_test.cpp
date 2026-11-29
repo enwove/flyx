@@ -23,8 +23,9 @@
 // * Gemma 4 (tests/core/modelfile/tiny_gemma4.py): dense, its experts in
 //   Q8_0, float32 and GGML's NVFP4, E2B's and E4B's layers, its assistant from
 //   its directory and from its GGUF, and the same weights through
-//   python/convert as .flyx files; a prompt's last row the same logits, bit
-//   for bit, whichever passes of more than 16 rows prefill it.
+//   python/convert as .flyx files; two sessions decoding at once, and a
+//   session's continuation and edited prompt; a prompt's last row the same
+//   logits, bit for bit, whichever passes of more than 16 rows prefill it.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -247,6 +248,38 @@ int forced_agreement(Engine& e, const std::vector<int32_t>& prompt, const std::v
     agree += tokens_of(e, p, 1)[0] == want[i];
   }
   return agree;
+}
+
+// golden()'s sequence in one session of e, against fresh sessions of `fresh` (e itself, or plain decoding's engine
+// beside a drafter's): 48 tokens; in the same session the prompt and their first 24 give the other 24, then the prompt
+// with its last token edited gives a fresh session's tokens (the session's state rolled back, restored at a checkpoint
+// or recomputed, as the backend can).
+void one_session(Engine& e, Engine& fresh, const std::vector<int32_t>& prompt, const std::string& what) {
+  Session s(&e);
+  std::string error;
+  if (!s.init(&error)) throw std::runtime_error(error);
+  const auto want = tokens_of(fresh, prompt, 48);
+  check(same_tokens(generate_tokens(s, prompt, 48), want), what + ": 48 tokens in a session, a fresh session's");
+  auto continued = prompt;
+  continued.insert(continued.end(), want.begin(), want.begin() + 24);
+  check(same_tokens(generate_tokens(s, continued, 24), std::vector<int32_t>(want.begin() + 24, want.end())),
+        what + ": in that session, the prompt and their first 24 give the other 24");
+  auto edit = prompt;
+  edit.back() = (edit.back() + 1) % 256;  // another byte token
+  check(same_tokens(generate_tokens(s, edit, 24), tokens_of(fresh, edit, 24)),
+        what + ": then the prompt with its last token edited, a fresh session's tokens");
+}
+
+// Two requests decoding at once, their rounds launched together (dual_batched; a backend may run each alone, as CUDA
+// does a model whose blocks are no batch's): the prompt and its reverse, each the tokens a fresh session of `plain`
+// gives it (e itself, or plain decoding's engine beside a drafter's).
+void two_sessions(Engine& e, Engine& plain, const std::vector<int32_t>& p, const std::string& what) {
+  const std::vector<int32_t> q(p.rbegin(), p.rend());
+  int paired = 0;
+  const auto [ta, tb] = dual_batched(e, p, q, 24, &paired);
+  check(paired > 0 && ta == tokens_of(plain, p, 24) && tb == tokens_of(plain, q, 24),
+        what + ": two sessions' rounds launched together (" + std::to_string(paired) +
+            " paired) give each session's own tokens");
 }
 
 void golden(const std::string& dir, const std::string& backend) {
@@ -662,8 +695,9 @@ void gpt_oss_thinking_budget(const std::string& dir, const std::string& backend)
 // on a quarter of those heads, per-head q, k and (weightless) v norms with q.k unscaled, norms after attention and the
 // MLP, GELU (tanh) MLPs, each layer's scalar, the scaled embedding tied to the softcapped head, through prefill passes
 // of up to 16 and 64 rows.  The file with its default 8-bit inputs: prompt lookup's rounds give plain decoding's
-// tokens, greedy and seeded, and on CUDA the unfused kernels the fused ones' and, teacher forced, the float64
-// backend's next token at all but at most four of 24 places.
+// tokens, greedy and seeded; two sessions whose rounds are launched together each their own, past the window's ring;
+// golden()'s sequence in one session (a continuation, an edited prompt) a fresh session's; on CUDA the unfused kernels
+// the fused ones' and, teacher forced, the float64 backend's next token at all but at most four of 24 places.
 void gemma4_dense(const std::string& dir, const std::string& backend) {
   for (const std::string stem : {"gemma4", "gemma4_f32"}) {
     std::ifstream f(dir + "/golden_" + stem + ".json");
@@ -697,6 +731,8 @@ void gemma4_dense(const std::string& dir, const std::string& backend) {
     check(tokens_of(*lookup, p, 24) == want, "tiny gemma4: prompt lookup's rounds give plain decoding's tokens");
     check(tokens_of(*lookup, p, 24, true) == tokens_of(*plain, p, 24, true),
           "tiny gemma4: prompt lookup preserves seeded sampling");
+    two_sessions(*plain, *plain, p, "tiny gemma4");
+    one_session(*plain, *plain, p, "tiny gemma4");
     if (unfused) {
       check(tokens_of(*unfused, p, 24) == want, "tiny gemma4: fusion=0 gives the fused kernels' tokens");
       const int agree = forced_agreement(*plain, p, tokens_of(*ref, p, 24));
@@ -793,7 +829,7 @@ void gemma4_moe_nvfp4(const std::string& dir, const std::string& backend) {
 
 // Gemma 4's assistant beside the tiny model (models/gemma4/assistant.h): the first round drafts what transformers'
 // assistant drafts on the same K/V (its drafts of a clear margin), and its rounds give plain decoding's tokens, greedy
-// and seeded.
+// and seeded, also in two sessions whose rounds are launched together and through golden()'s sequence in one session.
 void gemma4_assistant(const std::string& dir, const std::string& backend) {
   const std::string path = dir + "/tiny_gemma4.gguf", assistant = dir + "/tiny_gemma4_assistant";
   std::ifstream f(dir + "/golden_gemma4.json");
@@ -815,6 +851,8 @@ void gemma4_assistant(const std::string& dir, const std::string& backend) {
     check(tokens_of(*mtp, p, 24) == want, "tiny gemma4: its assistant's rounds give plain decoding's tokens");
     check(tokens_of(*mtp, p, 24, true) == tokens_of(*plain, p, 24, true),
           "tiny gemma4: its assistant's rounds preserve seeded sampling");
+    two_sessions(*mtp, *plain, p, "tiny gemma4, its assistant's rounds");
+    one_session(*mtp, *plain, p, "tiny gemma4, its assistant's rounds");
     const auto trace = traced(*mtp_exact, p, 24, &got);  // its inputs as transformers' float64 model reads them
     const flyx_round_result* first = trace.size() > 1 ? &trace[1] : nullptr;
     const size_t n = first ? std::min(size_t(first->n_drafts), drafts.size()) : 0;
@@ -868,10 +906,11 @@ void gemma4_flyx(const std::string& dir, const std::string& backend) {
 
 // Gemma 4's E2B and E4B layers (tiny_gemma4_e.gguf): an input of its own for every layer through a stage after each
 // MLP, global layers of heads of 512 as every real Gemma 4's, the last layers reading the K/V of the last of their
-// kind before them.  Transformers' tokens, prefill in passes of up to 16 and 64 rows; prompt lookup's rounds and the
-// unfused kernels give plain decoding's; its assistant, its head clustered as E4B's, drafts as transformers' does
-// after each prompt (from its directory: its GGUF, as llama.cpp's converter writes one, has no clusters and scores
-// every token) and its rounds give plain decoding's tokens.
+// kind before them.  Transformers' tokens, prefill in passes of up to 16 and 64 rows; prompt lookup's rounds, the
+// unfused kernels and two sessions whose rounds are launched together give plain decoding's, golden()'s sequence in
+// one session a fresh session's; its assistant, its head clustered as E4B's, drafts as transformers' does after each
+// prompt (from its directory: its GGUF, as llama.cpp's converter writes one, has no clusters and scores every token)
+// and its rounds give plain decoding's tokens, also two sessions' at once and through golden()'s sequence.
 void gemma4_e(const std::string& dir, const std::string& backend) {
   const std::string path = dir + "/tiny_gemma4_e.gguf", assistant = dir + "/tiny_gemma4_e_assistant";
   std::ifstream f(dir + "/golden_gemma4_e.json");
@@ -902,10 +941,14 @@ void gemma4_e(const std::string& dir, const std::string& backend) {
     const auto plain_q = tokens_of(*plain, q, 24);
     check(tokens_of(*lookup, q, 24) == plain_q, "tiny gemma4_e: prompt lookup's rounds give plain decoding's tokens");
     if (unfused) check(tokens_of(*unfused, q, 24) == plain_q, "tiny gemma4_e: fusion=0 gives the fused kernels' tokens");
+    two_sessions(*plain, *plain, q, "tiny gemma4_e");
+    one_session(*plain, *plain, q, "tiny gemma4_e");
     const auto plain_p = tokens_of(*plain, p, 24);
     check(tokens_of(*mtp, p, 24) == plain_p, "tiny gemma4_e: its assistant's rounds give plain decoding's tokens");
     check(tokens_of(*mtp, p, 24, true) == tokens_of(*plain, p, 24, true),
           "tiny gemma4_e: its assistant's rounds preserve seeded sampling");
+    two_sessions(*mtp, *plain, p, "tiny gemma4_e, its assistant's rounds");
+    one_session(*mtp, *plain, p, "tiny gemma4_e, its assistant's rounds");
     check(tokens_of(*mtp_gguf, p, 24) == plain_p,
           "tiny gemma4_e: its assistant's GGUF (every token scored) rounds give plain decoding's tokens");
     const auto drafts = item.at("drafts").get<std::vector<int32_t>>();
