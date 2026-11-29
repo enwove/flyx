@@ -1418,15 +1418,19 @@ void wide_rounds(const std::string& model, const std::string& backend, const std
   wide_rounds_of(plain.get(), wide.get(), prompt, "wide rounds");
 }
 
+flyx_graph_stats graph_stats(Engine* e, Session& s);
+
 // Strata's copies in host memory read through the copy ring a chunk of the scan's splits at a time
-// (runtime/tiers.cpp copy_chunks): at 21,000 to 29,600 positions in buffers of 16,384, two to four chunks a copy,
-// staged ahead by DMA (and by the stage kernel: stage_dma=0), copied on the attention's stream (stage_ahead=0), the
-// float32 scan's 32 splits (strata_scan=cores), whole copies (strata_copy_chunks=1), plain decoding and each drafter's
-// rows, and two sessions' rounds batched.  Each session decodes, takes an edited prompt that keeps the first 21,000
-// tokens (a rewind below the positions its round graphs were made for: they are made again), then one that runs on
-// past 29,000 (past their 4,096 positions: made again, at four chunks).  Every one gives the tokens of the same engine
-// with every copy on the GPU, whose scan reads the whole copies.  And wide lookup rounds (wide=1: a copy staged once
-// for all of a round's rows, flyx_bmodel::wide_round) the tokens of that engine's plain decoding.
+// (runtime/tiers.cpp copy_chunks, strata_copy_chunks=16): at 21,000 to 29,600 positions in buffers of 16,384, two to
+// four chunks a copy, staged ahead by DMA (and by the stage kernel: stage_dma=0), copied on the attention's stream
+// (stage_ahead=0), the float32 scan's 32 splits (strata_scan=cores), plain decoding and each drafter's rows, and two
+// sessions' rounds batched; whole copies (strata_copy_chunks=1), and as the default chooses (here, where the ring's
+// buffers take no less than whole copies', whole).  Each session decodes, takes an edited prompt that keeps the first
+// 21,000 tokens (a rewind below the positions its round graphs were made for: they are made again), then one that
+// runs on past 29,000 (past their 4,096 positions: made again, at four chunks).  Every one gives the tokens of the
+// same engine with every copy on the GPU, whose scan reads the whole copies; the chunks' rounds hold graphs of more
+// nodes than whole copies' (their scans and copies a chunk: the chunks ran).  And wide lookup rounds (wide=1: a copy
+// staged once for all of a round's rows, flyx_bmodel::wide_round) the tokens of that engine's plain decoding.
 void copy_ring_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& seed) {
   if (backend != "cuda") return;
   constexpr int kCtx = 32768, kChunk = 512, kN = 40, kFirst = 24000, kKept = 21000, kLast = 29600;
@@ -1444,6 +1448,7 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
   struct Run {
     std::vector<int32_t> tokens;
     int reused = -1;
+    flyx_graph_stats graphs{};  // the session's at its end: the graphs of the last request's rounds
   };
   // A session's three requests: the first prompt, the edited one, the edited one and its reply run on past kLast.
   auto three = [&](Engine* e) {
@@ -1460,6 +1465,7 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
     out.tokens.insert(out.tokens.end(), b.tokens.begin(), b.tokens.end());
     out.tokens.insert(out.tokens.end(), c.tokens.begin(), c.tokens.end());
     out.reused = b.usage.reused_tokens;
+    out.graphs = graph_stats(e, s);
     return out;
   };
   auto gpu = engine(false, "", "", -1);
@@ -1470,31 +1476,43 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
   const Run want = three(gpu.get());
   check(want.tokens.size() == size_t(3 * kN) && want.reused <= kKept,
         "copy ring: the reference decodes, the edited prompt reusing " + std::to_string(want.reused) + " tokens");
+  // Whole copies first: the graphs the chunks' rounds hold are more than theirs.
+  const std::string chunked = "strata_copy_chunks=16";
+  auto hosted_whole = engine(false, "", "strata_copy_chunks=1", 0);
+  const Run whole = three(hosted_whole.get());
+  check(hosted_whole->kv_layout().copy_host > 0 && whole.tokens == want.tokens && whole.graphs.held > 0,
+        "copy ring, whole copies (strata_copy_chunks=1): every copy in host memory, the tokens of the copies on the "
+        "GPU");
+  hosted_whole.reset();
   const struct {
     const char* what;
     bool spec;
     std::string drafter, options;
     bool own_scan;  // its scan's sums are not the tensor-core scan's: held to the copies on the GPU scanned the same
+    int graphs;     // against whole copies' graphs: 1 more (the chunks ran), 0 the same, -1 not compared
   } cases[] = {
-      {"plain decoding", false, "", "", false},
-      {"staged by the stage kernel (stage_dma=0)", false, "", "stage_dma=0", false},
-      {"copied on the attention's stream (stage_ahead=0)", false, "", "stage_ahead=0", false},
-      {"the float32 scan (strata_scan=cores)", false, "", "strata_scan=cores", true},
-      {"whole copies (strata_copy_chunks=1)", false, "", "strata_copy_chunks=1", false},
-      {"MTP's rows", true, "mtp", "", false},
-      {"the block drafter's rows", true, g_block, "", false},
+      {"plain decoding", false, "", chunked, false, 1},
+      {"staged by the stage kernel (stage_dma=0)", false, "", chunked + ",stage_dma=0", false, 1},
+      {"copied on the attention's stream (stage_ahead=0)", false, "", chunked + ",stage_ahead=0", false, -1},
+      {"the float32 scan (strata_scan=cores)", false, "", chunked + ",strata_scan=cores", true, -1},
+      {"MTP's rows", true, "mtp", chunked, false, -1},
+      {"the block drafter's rows", true, g_block, chunked, false, -1},
+      {"as the default chooses (whole copies here)", false, "", "", false, 0},
   };
   for (const auto& c : cases) {
     const Run ref = c.own_scan ? three(engine(false, "", c.options, -1).get()) : want;
     auto hosted = engine(c.spec, c.drafter, c.options, 0);
     const int copies = hosted->kv_layout().copy_host;
     const Run got = three(hosted.get());
-    check(copies > 0 && ref.tokens.size() == size_t(3 * kN) && got.tokens == ref.tokens,
+    const bool held = c.graphs < 0 || (c.graphs > 0 ? got.graphs.held > whole.graphs.held
+                                                    : got.graphs.held == whole.graphs.held);
+    check(copies > 0 && ref.tokens.size() == size_t(3 * kN) && got.tokens == ref.tokens && held,
           std::string("copy ring, ") + c.what + ": every copy in host memory (" + std::to_string(copies) +
-              "), the tokens of the copies on the GPU");
+              "), the tokens of the copies on the GPU, graphs holding " + std::to_string(got.graphs.held) +
+              " bytes (whole copies' " + std::to_string(whole.graphs.held) + ")");
   }
   {  // two sessions' rounds batched: each chunk copied on the batch's stream
-    auto hosted = engine(false, "", "", 0);
+    auto hosted = engine(false, "", chunked, 0);
     std::vector<int32_t> other = first;
     other[0] = (other[0] + 5) % 300;
     std::vector<size_t> plain_round;

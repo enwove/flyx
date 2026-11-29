@@ -547,10 +547,29 @@ void flyx_seq::pool_finish() {
   for (const flyx::cuda::KvBuf& b : kv)  // a chunk's codes and grids, K's and V's
     if (b.copy_hosted) copy_chunk_bytes = std::max(copy_chunk_bytes, copy_chunk_span(b, copy_chunk_positions));
   copy_stage_off = copy_bytes;
-  copy_bytes += size_t(copy_ring) * copy_chunk_bytes;
-  const size_t copy_need = round_up(copy_bytes, v.gran);
   const std::shared_ptr<flyx::cuda::VmmSlab> slab = m ? m->prefill_slab : nullptr;
   const size_t prefill_avail = slab ? slab->bytes : 0;
+  // A ring of chunks staged ahead takes more buffers where the pool's memory holds them anyway (the stagings and the
+  // prefill slab it overlays), up to a copy's chunks and two layers' first ones more, all of a layer then copied while
+  // the layers before it run: the pool's own bytes, and whether it maps the slab, those of the ring it was sized with.
+  if (m && copy_chunks_cap > 1 && copy_ring > 1 && copy_chunk_bytes > 0) {
+    const size_t sized = round_up(copy_bytes + size_t(copy_ring) * copy_chunk_bytes, v.gran);
+    const bool slab_used = sized > staging_bytes && prefill_avail > 0;
+    const size_t owned = pool_owned(sized, staging_bytes, prefill_avail, v.gran);
+    const size_t room = owned + (slab_used ? prefill_avail : 0);
+    const int most = copy_chunks_cap + 2 * m->opt.strata_copy_slots;
+    int ring = copy_ring;
+    while (ring < most && copy_bytes + size_t(ring + 1) * copy_chunk_bytes <= room) ++ring;
+    auto same = [&](int r) {
+      const size_t need = round_up(copy_bytes + size_t(r) * copy_chunk_bytes, v.gran);
+      return pool_owned(need, staging_bytes, prefill_avail, v.gran) == owned &&
+             (need > staging_bytes && prefill_avail > 0) == slab_used;
+    };
+    while (ring > copy_ring && !same(ring)) --ring;
+    copy_ring = ring;
+  }
+  copy_bytes += size_t(copy_ring) * copy_chunk_bytes;
+  const size_t copy_need = round_up(copy_bytes, v.gran);
   if (copy_need > staging_bytes && prefill_avail > 0) {
     prefill_shared = std::min(prefill_avail, copy_need - staging_bytes);
     owned_pool_bytes = copy_need - prefill_shared;  // >= staging_bytes
@@ -942,6 +961,7 @@ namespace flyx::cuda {
 
 int copy_chunk_positions(int cap, int splits, int chunks) {
   const long long whole = strata_positions(cap);
+  chunks = std::min(chunks, splits);  // a chunk holds a split at least (plan_copy_chunks makes no more than splits)
   if (chunks <= 1 || splits <= 1) return int(whole);
   // A chunk of `per` splits holds their keys at the largest total a launch reaches (a split's at most `split`, a
   // multiple of 32) and their starts' moves over the launch's reach (each split's start s * its keys, which a reach
@@ -1013,17 +1033,66 @@ flyx_seq::CopyPlan flyx_seq::plan_copy_chunks(int cap, int splits, int positions
                          " positions, anchor " + std::to_string(anchor) + ")");
 }
 
+size_t flyx::cuda::pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_t gran) {
+  need = round_up(need, std::max<size_t>(1, gran));
+  if (need > staging_bytes && prefill_avail > 0) return need - std::min(prefill_avail, need - staging_bytes);
+  return std::max(staging_bytes, need);
+}
+
+bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes) {
+  return positions_bytes < std::min(whole_more, copy_bytes);
+}
+
 void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
   const int splits = strata_scan_splits(kRoundSplits, m->opt.kernels.strata_mma);
+  int hosted = 0;
+  size_t copy_bytes = 0, positions_bytes = 0;  // a copy's on the device; the layout's positions' on the device
+  for (const KvBuf& b : s->kv) {
+    if (b.copy_hosted) {
+      ++hosted;
+      copy_bytes = std::max(copy_bytes, 2 * b.q_span() + 2 * b.grid_span());
+    }
+    if (b.vk)  // K's and V's rows, and their scales where they are fp8 (ks_host: every position's in host memory)
+      positions_bytes += size_t(std::max(0, b.device_positions)) *
+                         (2 * b.row + (b.ks_host ? 2 * size_t(b.nkv) * sizeof(float) : 0));
+  }
+  const int slots = m->opt.strata_copy_slots;
+  // Whole copies: two layers' a turn (stage_ahead: one a layer staged while the other is read), as many as there are
+  // in host memory at most; without stage_ahead one, the attention's stream copying it itself.
+  auto whole = [&] {
+    s->copy_chunk_positions = int(strata_positions(s->cap));
+    s->copy_chunks_cap = 1;
+    s->copy_ring = m->opt.kernels.stage_ahead ? std::max(1, std::min(slots, hosted)) : 1;
+  };
   // A wide round reads the copy 16 rows at a time: of one chunk, it is copied once for all of them (layers.cpp
   // wide_strip); of more, every 16 rows would copy every chunk again, its whole copy over the bus each time.
-  const int chunks = m->wide_round ? 1 : std::clamp(m->opt.strata_copy_chunks, 1, splits);
+  const int asked = m->opt.strata_copy_chunks;
+  if (m->wide_round || asked == 1) return whole();
+  const int chunks = std::min(asked > 0 ? asked : kCopyChunksAuto, splits);
   s->copy_chunk_positions = copy_chunk_positions(s->cap, splits, chunks);
-  const bool whole = s->copy_chunk_positions >= strata_positions(s->cap);
-  s->copy_chunks_cap = whole ? 1 : chunks;
-  // Two layers' copies a turn as with whole copies (stage_ahead: one a layer staged while the other is read), or
-  // twice as many chunks of a layer; without stage_ahead the attention's stream copies each chunk itself.
-  s->copy_ring = m->opt.kernels.stage_ahead ? (whole ? 1 : 2) * m->opt.strata_copy_slots : 1;
+  if (s->copy_chunk_positions >= strata_positions(s->cap)) return whole();
+  // Twice as many chunks of a layer as whole copies' buffers (pool_finish adds more where the pool holds them anyway);
+  // without stage_ahead one, the attention's stream copying each chunk itself.
+  s->copy_chunks_cap = chunks;
+  s->copy_ring = m->opt.kernels.stage_ahead ? 2 * slots : 1;
+  if (asked > 0) return;
+  // strata_copy_chunks=0: the ring only where it is what keeps copies on the GPU (copy_ring_buys), whole copies,
+  // whose DMA overlaps the layers between them, elsewhere.  The bytes whole copies' buffers take past the ring's, as
+  // the pool takes them (the stagings and the prefill slab it overlays first).
+  size_t whole_span = 0, chunk_span = 0;
+  for (const KvBuf& b : s->kv)
+    if (b.copy_hosted) {
+      whole_span = std::max(whole_span, copy_chunk_span(b, int(strata_positions(s->cap))));
+      chunk_span = std::max(chunk_span, copy_chunk_span(b, s->copy_chunk_positions));
+    }
+  const int whole_ring = m->opt.kernels.stage_ahead ? std::max(1, std::min(slots, hosted)) : 1;
+  const size_t prefill_avail = m->prefill_slab ? m->prefill_slab->bytes : 0;
+  const size_t gran = vmm().gran;
+  auto owned = [&](int buffers, size_t span) {
+    return pool_owned(s->copy_bytes + size_t(buffers) * span, s->staging_bytes, prefill_avail, gran);
+  };
+  const size_t ring = owned(s->copy_ring, chunk_span), all = owned(whole_ring, whole_span);
+  if (!copy_ring_buys(positions_bytes, all > ring ? all - ring : 0, copy_bytes)) whole();
 }
 
 void flyx_seq::plan_copies(int anchor) {

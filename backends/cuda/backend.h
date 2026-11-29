@@ -105,11 +105,13 @@ inline void destroy_side(SideStream& s) {
 //                         layers before it; stage_blocks=N: the blocks that copy beside them;
 //                         stage_window=N: with strata or auto, a staging's positions (16384)
 //   stage_dma=0           use staging kernels for host Strata prefixes and historical prefill KV windows
-//   strata_copy_slots=2|3 host Strata copies staged at once with stage_ahead=1 (default 2): the copy ring's buffers,
-//                         twice as many when they hold chunks of a copy
+//   strata_copy_slots=2|3 host Strata copies staged at once with stage_ahead=1 (default 2, no more than there are): the
+//                         copy ring's buffers, twice as many (and more where the pool holds them anyway) when they
+//                         hold chunks of a copy
 //   strata_copy_chunks=N  a host Strata copy at the full context streamed through the copy ring N chunks of the scan's
-//                         splits at a time (1 to 64, a power of two; default 16; 1: whole copies, as many buffers
-//                         as strata_copy_slots)
+//                         splits at a time (1 to 64, a power of two; 1: whole copies, as many buffers as
+//                         strata_copy_slots); default 0: 16 chunks where the ring is what keeps copies on the GPU
+//                         (copy_ring_buys), whole copies elsewhere
 //   strata_compact=1       remove the structural padding from hosted 256d three-bit Strata copies
 //   mtp_window=N          past 8 N positions of context, the MTP layer's draft steps read its last N positions
 //                         exactly (4096; 0: its whole cache on the device, every position exact) and the others
@@ -165,7 +167,7 @@ struct BackendOptions {
   int vision_quant = FLYX_VISION_QUANT_Q8;   // vision_quant=q8 (0), exact (1), nvfp4 (2)
   int wide = 0;                  // wide=auto (0: wide lookup rounds where the GPU has room, open_model), 0 (1), 1 (2)
   int strata_copy_slots = 2;
-  int strata_copy_chunks = 16;
+  int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
   // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
   //   auto: keep low-bit copies and as many K/V layers as fit in WDDM pinned budget, spill remaining K/V layers to
@@ -510,6 +512,21 @@ uint64_t device_reserve_floor();
 // bytes for one cache's copy: its codes (whole 16s) and grids, K's and V's, each 256-byte aligned.
 int copy_chunk_positions(int cap, int splits, int chunks);
 size_t copy_chunk_span(const KvBuf& b, int positions);
+// strata_copy_chunks=0 (auto): a copy at the full context in this many chunks where the ring is used.
+constexpr int kCopyChunksAuto = 16;
+// The device bytes a session's pool takes of its own (flyx_seq::pool_finish) for `need` bytes of copies on the device
+// and the copy ring past them: they overlay the K/V stagings, idle while rounds read only the copies, and past them
+// the model's prefill slab (`prefill_avail` bytes, the model's: 0 without one); only past both their own.
+size_t pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_t gran);
+// strata_copy_chunks=0: whether a session's copies in host memory stream through the copy ring in chunks, not whole.
+// The engine's placement (core/plan/budget.cpp, tiered) hosts the fewest copies that fit and then keeps as many K/V
+// positions on the GPU as the room left holds, so the positions a layout keeps there (`positions_bytes` of device
+// memory) never take what one more copy on the GPU would (`copy_bytes`) where the room decided the copies' count;
+// past it the count was asked for (--kv-copy-gpu) and the ring would buy positions, not a copy.  Nor where they take
+// what whole copies' buffers take past the ring's (`whole_more`): with those positions given back whole copies fit.
+// Below both the ring is what holds the copies the GPU keeps; else whole copies, whose DMA overlaps the layers
+// between them rather than only the ring's buffers' worth.
+bool copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes);
 
 }  // namespace flyx::cuda
 
@@ -1055,7 +1072,7 @@ struct flyx_seq {
   // only the copy scans each a chunk of its splits at a time (CopyPlan) through the copy ring: copy_ring buffers of
   // copy_chunk_bytes in the pool from copy_stage_off, after the copies on the device, each holding copy_chunk_positions
   // positions of one copy's K and V codes and grids.  At the full context a copy takes copy_chunks_cap chunks at most
-  // (option strata_copy_chunks): 1 holds whole copies, as two layers' stagings did.
+  // (option strata_copy_chunks, copy_ring_geometry): 1 holds whole copies, as two layers' stagings did.
   int copy_host = 0, copies = 0, copy_ring = 0, copy_chunk_positions = 0, copy_chunks_cap = 0;
   size_t copy_chunk_bytes = 0, copy_stage_off = 0;
   // The chunks of a pass's copies in host memory: chunk c is splits [split[c], split[c + 1]) of the scan's and holds
@@ -1386,9 +1403,10 @@ void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
 // s->strata_lse_bytes.
 void strata_scratch(const flyx_bmodel* m, flyx_seq* s, flyx::cuda::StrataScratch& st, int rows, int nh, int nkv,
                     int hd, int g_hd = 0);
-// runtime/tiers.cpp: the copy ring of a session with copies in host memory, by its cap: s->copy_chunk_positions,
-// copy_chunks_cap and copy_ring (strata_copy_chunks a copy at the full context; whole copies where a wide round plan
-// is lowered, flyx_bmodel::wide_round, or where a chunk would hold no less).
+// runtime/tiers.cpp: the copy ring of a session with copies in host memory, by its cap and layout:
+// s->copy_chunk_positions, copy_chunks_cap and copy_ring (strata_copy_chunks a copy at the full context, 0: where
+// copy_ring_buys, kCopyChunksAuto; whole copies where a wide round plan is lowered, flyx_bmodel::wide_round, or where
+// a chunk would hold no less), after every cache of the session's state is made (its stagings, positions and copies).
 void copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s);
 
 // runtime/graphs.cpp: a captured graph's nodes by kind and what it takes at most once instantiated; a

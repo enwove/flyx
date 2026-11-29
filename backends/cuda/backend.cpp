@@ -457,8 +457,9 @@ const std::vector<OptionSpec>& option_specs() {
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->strata_copy_chunks, err)) return false;
          const int n = o->strata_copy_chunks;
-         if (n < 1 || n > kStrataMaxChunks || (n & (n - 1))) {
-           *err = key + " takes a power of two from 1 to " + std::to_string(kStrataMaxChunks);
+         if (n < 0 || n > kStrataMaxChunks || (n & (n - 1))) {
+           *err = key + " takes 0 (where the ring keeps copies on the GPU) or a power of two from 1 to " +
+                  std::to_string(kStrataMaxChunks);
            return false;
          }
          return true;
