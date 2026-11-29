@@ -120,7 +120,7 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, const 
 
   flyx_bmodel* bm = nullptr;
   if (api->open(&desc, &oo, &bm) != 0) return check(false, path + ": open: " + api->last_error());
-  const flyx_seq_layout exact{kCtx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0};
+  const flyx_seq_layout exact{kCtx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   flyx_seq_size ex{};
   if (api->seq_size(bm, &exact, &ex) != 0) {
     check(false, path + ": exact layout: " + api->last_error());
@@ -130,7 +130,7 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, const 
   int64_t took[5] = {}, priced[5] = {};
   bool sized[5] = {};
   for (int bits = 2; bits <= 4; ++bits) {
-    const flyx_seq_layout strata{kCtx, INT32_MAX, FLYX_KV_STRATA, bits, 0};
+    const flyx_seq_layout strata{kCtx, INT32_MAX, FLYX_KV_STRATA, bits, 0, FLYX_STRATA_INHERIT};
     flyx_seq_size s{};
     const std::string at = path + ", " + std::to_string(bits) + " bits";
     if (api->seq_size(bm, &strata, &s) != 0) {  // strata's kernels do not take this attention: auto reads it exactly

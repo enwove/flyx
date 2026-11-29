@@ -4330,7 +4330,7 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
       if (on->e->api()->lower(on->e->bmodel(), &rp, &p) == 0) on->plans.push_back(p);
     }
   const auto* api = b->api();
-  const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0};
+  const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   flyx_seq* s = nullptr;
   bool ran = on_a.plans.size() == rounds.size() && on_b.plans.size() == rounds.size() &&
              api->seq_new_in(b->bmodel(), &layout, &s) == 0;

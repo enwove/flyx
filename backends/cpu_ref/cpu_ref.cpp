@@ -3079,6 +3079,7 @@ const flyx_backend_api kApi = {
     nullptr,  // estimate_load: CPU reference has no GPU VRAM budget
     nullptr,  // draft_weights: CPU reference keeps exact float64 weights
     replay_head,
+    nullptr,  // prepare_strata_advice: it reads every position exactly, nothing to measure
 };
 
 }  // namespace

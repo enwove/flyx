@@ -67,7 +67,7 @@ int seq_size_auto(flyx_bmodel* bm, const flyx_seq_layout* l, flyx_seq_size* out)
 }
 
 void check_request_plans() {
-  const plan::SessionPlan full{{8192, 3200, FLYX_KV_AUTO, 3, 2}, {9000, 8000, 3200, 4000, 4, 6000}};
+  const plan::SessionPlan full{{8192, 3200, FLYX_KV_AUTO, 3, 2, FLYX_STRATA_INHERIT}, {9000, 8000, 3200, 4000, 4, 6000}};
   auto api = fake();
   api.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
     const int d = std::min(l->max_ctx, l->device_positions);
@@ -987,7 +987,7 @@ int main() {
     tiers.method = FLYX_KV_STRATA;
     const bool ok = plan::account(&api_copy, nullptr, false, false, &ctx, 4096, tiers, &ledger, &b, &err);
     flyx_seq_size three{};
-    const flyx_seq_layout l3{ctx, 0, FLYX_KV_STRATA, 0, 3};
+    const flyx_seq_layout l3{ctx, 0, FLYX_KV_STRATA, 0, 3, FLYX_STRATA_INHERIT};
     seq_size_copy(nullptr, &l3, &three);
     check(ok && ctx == 300000 && b.layout.copy_host == 4 && b.session_bytes <= ledger.available() &&
               three.device > ledger.available() && b.layout.device_positions == 1024,

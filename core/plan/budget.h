@@ -47,7 +47,7 @@ struct Budget {
   CtxLimit ctx_limit = CtxLimit::kNone;
   uint64_t ctx_need_more = 0;  // extra bytes on ctx_limit's side needed to reach the wanted context (0: unknown/none)
   // Where a session's K/V caches go, the host memory that takes, and how much may be taken.
-  flyx_seq_layout layout{0, INT32_MAX, FLYX_KV_READ_ALL, 0, 0};
+  flyx_seq_layout layout{0, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   uint64_t session_host_bytes = 0, host_budget = 0;
   // Of session_host_bytes: what is mapped for the device only, in no process memory figure (flyx_seq_size.host_mapped).
   uint64_t session_host_mapped = 0;
