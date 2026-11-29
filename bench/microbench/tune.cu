@@ -626,6 +626,8 @@ void tune_exact(const std::vector<Mat>& mats, Bed& bed) {
 }
 
 // ---- the bf16, NVFP4 and W12 GEMMs of Qwen3.5-4B, and Qwen3.8-27B's NVFP4 ones (gemm) ---------------------------------
+// The bf16 rules serve a model's linears; the output head's 1..16 rows take the w12 rules, in W12 and on its bf16 copy
+// alike (gemm_w12_skinny, gemm_skinny3), so the head is here in W12 alone.
 struct GemmShape {
   int fmt, N, K;  // fmt: 0 bf16, 1 nvfp4, 2 w12
   const char* what;
@@ -633,10 +635,10 @@ struct GemmShape {
 const GemmShape kGemmShapes[] = {
     {1, 10240, 2560, "attention q|k|v"}, {1, 12352, 2560, "gdn in (qkv|z|b|a)"}, {1, 18432, 2560, "mlp gate|up"},
     {1, 2560, 9216, "mlp down"},         {1, 2560, 4096, "attention / gdn out"},
-    {0, 248320, 2560, "lm head"},        {0, 10240, 2560, "mtp q|k|v, dflash2 context k|v"},
-    {0, 18432, 2560, "mtp / dflash2 mlp gate|up"}, {0, 2560, 9216, "mtp / dflash2 mlp down"},
-    {0, 2560, 4096, "mtp / dflash2 attention out"}, {0, 2560, 5120, "mtp fc"}, {0, 6144, 2560, "dflash2 q|k|v"},
-    {0, 640, 2560, "dflash2 conv proj"},  {0, 2560, 12800, "dflash2 fc"}, {0, 256, 2560, "dflash2 selector"},
+    {0, 10240, 2560, "mtp q|k|v, dflash2 context k|v"}, {0, 18432, 2560, "mtp / dflash2 mlp gate|up"},
+    {0, 2560, 9216, "mtp / dflash2 mlp down"},         {0, 2560, 4096, "mtp / dflash2 attention out"},
+    {0, 2560, 5120, "mtp fc"},  {0, 6144, 2560, "dflash2 q|k|v"},  {0, 640, 2560, "dflash2 conv proj"},
+    {0, 2560, 12800, "dflash2 fc"}, {0, 256, 2560, "dflash2 selector"},
     {2, 248320, 2560, "lm head in W12 (the same bits as bf16)"},
     // Qwen3.8-27B in NVFP4 (GGML's, repacked), its stacks as the engine forms them.
     {1, 14336, 5120, "27B attention q|k|v"}, {1, 16480, 5120, "27B gdn in (qkv|z|b|a)"},
@@ -1177,9 +1179,11 @@ int tune_strata_placement(const char* file) {
   return 0;
 }
 // ---- bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (rows): bf16_rows and bf16_draft --------------------------------
-// MiniCPM5-1B's layers and head, what a tree round of more than 16 rows verifies (bf16_rows), and the
+// MiniCPM5-1B's layers, what a tree round of more than 16 rows verifies (bf16_rows), and the
 // shapes the first weight of each of a DV canvas pass's launches has (bf16_draft: dv_context's gemm_draft picks its
-// tile and unroll by it; the chunks are K's, gemm_draft_chunks, so only those configurations are measured).
+// tile and unroll by it; the chunks are K's, gemm_draft_chunks, so only those configurations are measured).  An output
+// head's bf16_rows rule serves the three-part kernels of its W12 and bf16 copies (k_gemm_w12_mt, k_gemm_skinny3_mt),
+// which `cuda_bench head NxK` times in every configuration of 16 chunks, not k_gemm_skinny_mt: no head here.
 struct MtShape {
   const char* family;
   int N, K;
@@ -1188,11 +1192,10 @@ struct MtShape {
 const MtShape kMtShapes[] = {
     {"bf16_rows", 2560, 1536, "MiniCPM5-1B q|k|v"},        {"bf16_rows", 1536, 2048, "MiniCPM5-1B out"},
     {"bf16_rows", 9216, 1536, "MiniCPM5-1B gate|up"},      {"bf16_rows", 1536, 4608, "MiniCPM5-1B down"},
-    {"bf16_rows", 130560, 1536, "MiniCPM5-1B head"},       {"bf16_draft", 2560, 1536, "DV canvas q|k|v (and a)"},
-    {"bf16_draft", 2048, 256, "DV canvas b of q, k, v"},   {"bf16_draft", 1536, 2048, "DV canvas out (and a)"},
-    {"bf16_draft", 1536, 256, "DV canvas b of out, down"}, {"bf16_draft", 9216, 1536, "DV canvas gate|up (and a)"},
-    {"bf16_draft", 4608, 256, "DV canvas b of gate, up"},  {"bf16_draft", 1536, 4608, "DV canvas down (and a)"},
-    {"bf16_draft", 130560, 1536, "DV canvas head"}};
+    {"bf16_draft", 2560, 1536, "DV canvas q|k|v (and a)"}, {"bf16_draft", 2048, 256, "DV canvas b of q, k, v"},
+    {"bf16_draft", 1536, 2048, "DV canvas out (and a)"},   {"bf16_draft", 1536, 256, "DV canvas b of out, down"},
+    {"bf16_draft", 9216, 1536, "DV canvas gate|up (and a)"}, {"bf16_draft", 4608, 256, "DV canvas b of gate, up"},
+    {"bf16_draft", 1536, 4608, "DV canvas down (and a)"},  {"bf16_draft", 130560, 1536, "DV canvas head"}};
 const int kMtBands[3][3] = {{17, 32, 32}, {33, 48, 48}, {49, 64, 64}};  // lo, hi, rows measured
 // A round's chunks: the 1..16-row kernel's K partition (gemm_decode.cu kSkinnyChunks; gen_gemm_tables.py checks the
 // rules for it).
@@ -1329,7 +1332,7 @@ int tune(int argc, char** argv) {
   }
   std::set<std::string> families;
   std::vector<std::string> files;
-  std::vector<std::string> given;  // NxK: bf16 GEMMs of a model (their comments' text)
+  std::vector<std::string> given;  // NxK: a model's bf16 linears (their comments' text), never its output head
   std::vector<GemmShape> shapes;
   for (int i = 0; i < argc; ++i) {
     std::string a = argv[i];

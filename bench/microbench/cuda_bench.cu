@@ -5,7 +5,8 @@
 //   cuda_bench skinny      every compiled skinny configuration, per shape and row count
 //   cuda_bench fp4         the same for NVFP4 weights
 //   cuda_bench tune [FAMILIES] [FILE...] [NxK...]  measure every family, print this GPU's tuning table (TOML;
-//                          tune.cu; NxK: those bf16 GEMMs alone, of 1..16 rows with gemm, of 17..64 with rows)
+//                          tune.cu; NxK: those bf16 linears alone, of 1..16 rows with gemm, of 17..64 with rows; an
+//                          output head's 17..64-row rule from `cuda_bench head NxK`)
 //   cuda_bench gdn [27b]   a GDN layer between its projections: four kernels or one (the 4B's, or the 27B's)
 //   cuda_bench seqs [CTX [ROWS...]]  a round of several sessions on Qwen3.8-27B: each session's GDN mixers and
 //                          attention a launch each, against one launch for all the sessions (gdn_round_seqs,
