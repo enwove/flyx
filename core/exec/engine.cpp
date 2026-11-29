@@ -558,16 +558,17 @@ bool Engine::lower_and_time(std::string* err) {
   }
 }
 
-// Passes of 4096 rows where the weights leave the device 16 GB or more, 2048 from 8 GB, else 1024: the K/V and the
-// passes' buffers (about 1.5 GB for the 27B at 4096 rows) still fit beside them, and a prompt's rows take fewer
-// passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000 (96 GB),
-// QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 350-390 -> 295 ms.  The same bits at any pass length
-// (numerics.md: K).
+// Passes of 8192 rows where the weights leave the device 48 GB or more, 4096 from 16 GB, 2048 from 8 GB, else 1024:
+// the K/V and the passes' buffers (about 1.5 GB for the 27B at 4096 rows) still fit beside them, and a prompt's rows
+// take fewer passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000
+// (96 GB), QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 350-390 -> 295 ms with 4096 against 1024;
+// gpt-oss-20b, a 16K-token prompt with 8192 against 4096: q8 561 -> 544 ms, bf16 593 -> 577, mxfp8 442 -> 430.  The
+// same bits at any pass length (numerics.md: K).
 int Engine::auto_prefill_chunk() const {
   flyx_memory_info info{};
   if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return 1024;
   const double free_gb = double(info.free) / 1e9;
-  return free_gb >= 16 ? 4096 : free_gb >= 8 ? 2048 : 1024;
+  return free_gb >= 48 ? 8192 : free_gb >= 16 ? 4096 : free_gb >= 8 ? 2048 : 1024;
 }
 
 bool Engine::give_back() {
