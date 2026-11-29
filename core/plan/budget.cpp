@@ -534,7 +534,8 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
 }
 
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
-                        const ResourceLedger& ledger, Budget* budget) {
+                        const ResourceLedger& ledger, Budget* budget, bool preserve_exact_prefix) {
+  budget->declined_pair_host_rows = 0;
   const uint64_t device = ledger.budget() ? ledger.available() / 2 : UINT64_MAX;
   const uint64_t host = budget->host_budget / 2;
   if (!host || (budget->session_bytes <= device && budget->session_host_bytes <= host)) return;
@@ -560,6 +561,11 @@ void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
         size.strata_from != original.strata_from) return;
   }
   if (size.host > host) return;
+  if (preserve_exact_prefix && pair.method == FLYX_KV_AUTO && original.copies > 0 &&
+      size.device_positions < std::min(original.device_positions, original.strata_from)) {
+    budget->declined_pair_host_rows = original.strata_from - size.device_positions;
+    return;
+  }
   budget->layout = layout;
   budget->session_bytes = size.device;
   budget->session_host_bytes = size.host;

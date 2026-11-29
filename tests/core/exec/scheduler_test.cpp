@@ -284,6 +284,56 @@ void check_prewarmed_history(Scheduler& sched) {
         "TTFT includes time before submit, is absent on prewarm, and defaults to submit for a direct caller");
 }
 
+// At 4096 tokens a full session holds eight 1 MiB layer copies and 4 MiB of exact rows.
+// At the fixed AUTO switch (3072) the exact prefix takes 3 MiB. Moving one copy would free 1024 rows.
+void check_session_budget(const char* model, EngineOptions eo) {
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* api = nullptr;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &api, &device, &err)) return check(false, err);
+  auto backend = *api;
+  constexpr uint64_t mib = 1u << 20;
+  backend.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+    *out = {0, 0, 24 * mib, 24 * mib, 0};
+    return 0;
+  };
+  backend.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+    const int copies = l->method == FLYX_KV_READ_ALL ? 0 : 8;
+    const int host = std::min(int(l->copy_host), copies);
+    const int dev = std::min(l->max_ctx, l->device_positions);
+    *out = {(copies - host) * mib + uint64_t(dev) * 1024, host * mib + uint64_t(l->max_ctx - dev) * 1024,
+            dev, 3072, copies};
+    return 0;
+  };
+  flyx_test_delegate(&backend);
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 4096;
+  eo.ctx_given = true;
+  eo.speculative = false;
+  eo.kv_ram = 16 * mib;
+  SchedulerOptions so;
+  so.host_cache_bytes = 0;
+  auto run = [&](int room_mib, int requested, int sessions, int prefix, int declined_rows, const char* why) {
+    eo.vram_reserve = (24 - room_mib) * mib;
+    so.max_sessions = requested;
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    const auto& b = sched.engine()->budget();
+    check(sched.max_sessions() == sessions && std::min(b.layout.device_positions, eo.max_ctx) == prefix &&
+              b.layout.copy_host == 0 && b.declined_pair_host_rows == declined_rows, why);
+  };
+  run(20, 0, 1, 4096, 1024, "automatic sessions decline the pair that would spill 1024 exact rows");
+  run(22, 0, 2, 3072, 0, "automatic sessions accept the pair that fits the exact prefix up to the switch");
+  run(20, 2, 2, 2048, 0, "explicit concurrency keeps the original pair layout and all eight copies on GPU");
+  run(10, 1, 1, 2048, 0, "a single session keeps all eight copies on GPU even when moving one would cover the switch");
+  eo.kv_ram = 0;
+  run(20, 0, 1, 4096, 0, "with host KV disabled only one full session fits");
+  eo.kv_ram = 16 * mib;
+  eo.kv_method = "strata";
+  run(20, 0, 2, 2048, 0, "explicit Strata has no exact prefix to protect");
+}
+
 // Pause the fourth pass while a retry replaces the prewarm. Its next request must find all four
 // completed passes in the original slot even when a second slot is available.
 const flyx_backend_api* cpu = nullptr;
@@ -482,6 +532,10 @@ int main(int argc, char** argv) {
   }
   so.verbose = std::getenv("FLYX_TEST_VERBOSE") ? 1 : 0;  // the scheduler's request log
   const std::string mode = argc > 3 ? argv[3] : "";
+  if (mode == "session-budget") {
+    check_session_budget(argv[1], eo);
+    return flyx::test::finish("scheduler session budget");
+  }
   if (mode == "raw-clients") so.max_sessions = 1;
   if (mode == "interrupted-prewarm" || mode == "reassigned-prewarm" || mode == "repeated-prewarm") {
     check_interrupted_prewarm(argv[1], eo, so, mode);
