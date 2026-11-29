@@ -815,10 +815,6 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
       L.model()->offload->mapped_experts().attach(L.model(), f, b.gate_up, b.down, plan.hot[b.gate_up],
                                                   {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
                                                    L.t(b.gate_up), L.t(b.down)});
-    else if (f.cold_gu && L.model()->opt.expert_cpu_profile)
-      L.model()->offload->note_cold_layer(f.cold_gu.get(), b.gate_up, b.down,
-                                          {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
-                                           L.t(b.gate_up), L.t(b.down)});
   }
   if (b.has_shared) {
     f.shared_inter = b.shared_inter;

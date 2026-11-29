@@ -1,8 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/offload/offload_plan.h"
 
+#include <algorithm>
 #include <map>
 #include <set>
+#include <tuple>
+
+#include "backends/cuda/runtime/offload/expert_profile.h"
 
 namespace flyx::cuda {
 
@@ -14,6 +18,65 @@ void OffloadPlan::fit_pinned(uint64_t budget) {
     bounce_layers = true;
   }
   if (pinned_bytes > budget) throw std::runtime_error("offload staging exceeds pinned host budget");
+}
+
+// expert_cpu_profile on the CPU path: the routes the local decode profile holds for the offloaded layers.  The file
+// and its fingerprint are the mapped path's (ExpertAddressSpace::attach: each offloaded layer's router, router bias,
+// gate|up and down, in block order, a layer once), so a profile the mapped path recorded at this split is read.  With
+// 2, the layers' resident counts follow it too: the budget of the uniform split, in bytes, goes to the experts with
+// the most routes a byte across all layers (as the mapped path's warm placement ranks them), so a layer a program
+// visits three times keeps more.
+static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o, const std::vector<char>& separate,
+                             std::map<int, int>& partner, OffloadPlan& plan) {
+  const auto folder = expert_profile_folder(o.expert_profile);
+  if (folder.empty()) return;
+  uint64_t print = kFingerprintSeed;
+  std::map<std::pair<int, int>, const flyx_moe_block*> layers;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
+    const auto& f = d.blocks[i].moe;
+    if (f.gate_up == f.down || partner[f.gate_up] != f.down || partner[f.down] != f.gate_up ||
+        plan.hot[f.gate_up] >= f.n_experts || !layers.try_emplace({f.gate_up, f.down}, &f).second)
+      continue;
+    const flyx_tensor_view* views[4] = {d.weights[f.router].t, f.router_bias >= 0 ? d.weights[f.router_bias].t : nullptr,
+                                        d.weights[f.gate_up].t, d.weights[f.down].t};
+    for (int v = 0; v < 4; ++v) print = fingerprint_tensor(print, views[v], v < 2);
+  }
+  if (layers.empty()) return;
+  std::vector<ProfileLayer> profile;
+  for (const auto& [weights, f] : layers) profile.push_back({weights, std::vector<uint64_t>(size_t(f->n_experts))});
+  if (!load_expert_profile(expert_profile_file(folder, print), print, &profile)) return;
+  if (std::none_of(profile.begin(), profile.end(), [](const ProfileLayer& l) {
+        return std::any_of(l.scores.begin(), l.scores.end(), [](uint64_t n) { return n != 0; });
+      }))
+    return;
+  for (const auto& layer : profile) plan.cpu_profile[layer.weights] = layer.scores;
+  if (o.expert_cpu_profile < 2) return;
+  std::vector<size_t> bytes;
+  size_t budget = 0;
+  for (const auto& [weights, f] : layers) {
+    bytes.push_back(size_add(expert_layout(d.weights[weights.first], o.packed_blocks).bytes(),
+                             expert_layout(d.weights[weights.second], o.packed_blocks).bytes()) /
+                    size_t(f->n_experts));
+    budget = size_add(budget, size_mul(size_t(plan.hot[weights.first]), bytes.back()));
+  }
+  // Most routes a byte first; ties to the earlier layer, then the lower expert ID.
+  std::vector<std::tuple<double, size_t, int>> order;
+  for (size_t l = 0; l < profile.size(); ++l)
+    for (size_t e = 0; e < profile[l].scores.size(); ++e)
+      order.emplace_back(-double(profile[l].scores[e]) / double(bytes[l]), l, int(e));
+  std::sort(order.begin(), order.end());
+  std::vector<int> keep(profile.size(), 0);
+  size_t used = 0;
+  for (const auto& [_, l, e] : order) {
+    if (bytes[l] > budget - used) continue;
+    used += bytes[l];
+    ++keep[l];
+  }
+  size_t l = 0;
+  for (const auto& [weights, f] : layers) {
+    plan.hot[weights.first] = plan.hot[weights.second] = keep[l++];
+  }
 }
 
 static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) {
@@ -103,6 +166,9 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       remaining -= n;
     }
   }
+  if (!(o.expert_direct && expert_pages_supported()) && o.expert_cpu_profile > 0 && o.keep_expert_archive &&
+      o.expert_adapt)
+    read_cpu_profile(d, o, separate, partner, plan);
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
     const auto& f = d.blocks[i].moe;
@@ -180,6 +246,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         partner[f.down] != f.gate_up || !placed.insert(f.gate_up).second)
       continue;
     plan.placement_blocks.push_back(i);
+    plan.placement_weights.emplace_back(f.gate_up, f.down);
     const size_t n = f.n_experts;
     plan.workspace_bytes = size_add(plan.workspace_bytes, n * (sizeof(int) + sizeof(uint32_t)));
     plan.pageable_bytes = size_add(plan.pageable_bytes, n * (2 * sizeof(int) + sizeof(uint64_t) + sizeof(uint32_t)));

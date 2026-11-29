@@ -284,7 +284,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_mapped_output", &BackendOptions::expert_mapped_output),
       flag_opt("expert_integer", &BackendOptions::expert_integer),
       flag_opt("expert_cpu_kernels", &BackendOptions::expert_cpu_kernels),
-      flag_opt("expert_cpu_profile", &BackendOptions::expert_cpu_profile),
+      whole_opt("expert_cpu_profile", &BackendOptions::expert_cpu_profile),
       flag_opt("expert_cpu_pool", &BackendOptions::expert_cpu_pool),
       whole_opt("expert_cpu_spin_us", &BackendOptions::expert_cpu_spin_us),
       flag_opt("expert_adapt", &BackendOptions::expert_adapt),

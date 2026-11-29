@@ -1,16 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <array>
 #include <cstddef>
-#include <cstdint>
 #include <cstdio>
-#include <map>
 #include <memory>
 #include <shared_mutex>
 #include <cuda_runtime_api.h>
 
-#include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/offload_stats.h"
 
 struct flyx_bmodel;
@@ -20,7 +16,6 @@ struct LayerRing;
 struct ColdWorkspace;
 class ExpertAddressSpace;
 class HybridPool;
-struct ColdMatrix;
 
 class OffloadRuntime {
  public:
@@ -48,15 +43,10 @@ class OffloadRuntime {
   LayerRing* layers() const { return layers_.get(); }
   ColdWorkspace* experts() const { return cold_.get(); }
   void init_experts(flyx_bmodel* m, const struct OffloadPlan& plan);
-  // A CPU-path MoE layer (expert_direct=0), named as the mapped path names its layers: the profile's key, in the same
-  // order and fingerprint (ExpertAddressSpace::attach), so expert_cpu_profile can place its experts from that file.
-  void note_cold_layer(const ColdMatrix* gate_up, int gate, int down, const std::array<const flyx_tensor_view*, 4>& views);
 
  private:
   static void maintain_locked(flyx_bmodel* m, ColdWorkspace& ws);
-  void place_from_profile(flyx_bmodel* m);
-  std::map<std::pair<int, int>, const ColdMatrix*> cold_layers_;
-  uint64_t cold_fingerprint_ = kFingerprintSeed;
+  void place_from_profile(flyx_bmodel* m, const struct OffloadPlan& plan);
   OffloadStats stats_;
   std::unique_ptr<ExpertAddressSpace> mapped_;
   std::unique_ptr<LayerRing> layers_;

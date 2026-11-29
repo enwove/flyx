@@ -2,6 +2,8 @@
 #include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 
+#include <set>
+
 namespace flyx::cuda {
 ExpertAddressSpace& OffloadRuntime::mapped_experts() {
   if (!mapped_) mapped_ = std::make_unique<ExpertAddressSpace>();
@@ -87,42 +89,27 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   w->ready.create();
   CK(cudaEventRecord(w->ready, nullptr));
   cold_ = std::move(w);
-  if (m->opt.expert_cpu_profile) place_from_profile(m);
+  if (m->opt.expert_cpu_profile) place_from_profile(m, plan);
 }
 
-void OffloadRuntime::note_cold_layer(const ColdMatrix* gate_up, int gate, int down,
-                                     const std::array<const flyx_tensor_view*, 4>& views) {
-  if (!cold_layers_.try_emplace({gate, down}, gate_up).second) return;
-  for (size_t i = 0; i < views.size(); ++i) cold_fingerprint_ = fingerprint_tensor(cold_fingerprint_, views[i], i < 2);
-}
-
-// expert_cpu_profile: each layer's resident experts the ones the local decode profile routed to most (the file the
-// mapped path keeps, ExpertAddressSpace::save_profile), read once here, before any session: plain decoding and
-// speculation load the same placement from the same file.  Within each layer only: the plan fixed how many a layer
-// keeps.  A missing, untrained or other model's profile leaves the placement as it was.
-void OffloadRuntime::place_from_profile(flyx_bmodel* m) {
+// expert_cpu_profile: each layer's resident experts the ones the local decode profile routed to most, from the plan's
+// reading of the file (read_cpu_profile, before any session: plain decoding and speculation load the same placement).
+// A missing, untrained or other model's profile leaves the placement as it was.
+void OffloadRuntime::place_from_profile(flyx_bmodel* m, const OffloadPlan& plan) {
   auto& ws = *cold_;
-  const auto folder = expert_profile_folder(m->opt.expert_profile);
-  if (folder.empty() || cold_layers_.empty()) return;
-  std::vector<ProfileLayer> layers;
-  std::vector<ExpertResidency*> owners;
-  for (const auto& [weights, matrix] : cold_layers_) {
-    const auto it = ws.placements.find(matrix);
-    if (it == ws.placements.end()) return;
-    layers.push_back({weights, std::vector<uint64_t>(it->second.order.slot.size())});
-    owners.push_back(&it->second);
-  }
-  if (!load_expert_profile(expert_profile_file(folder, cold_fingerprint_), cold_fingerprint_, &layers)) return;
-  const bool trained = std::any_of(layers.begin(), layers.end(), [](const auto& layer) {
-    return std::any_of(layer.scores.begin(), layer.scores.end(), [](uint64_t n) { return n != 0; });
-  });
-  if (!trained) return;
+  if (plan.cpu_profile.empty()) return;
   std::lock_guard lock(ws.mutex);
-  size_t swaps = 0;
+  size_t swaps = 0, layers = 0;
+  std::set<const ExpertResidency*> placed;
   try {
-    for (size_t i = 0; i < layers.size(); ++i) {
-      auto& p = *owners[i];
-      p.order.scores = std::move(layers[i].scores);
+    for (size_t k = 0; k < plan.placement_blocks.size(); ++k) {
+      const auto* f = &std::get<MoeBlock>(m->blocks.at(size_t(plan.placement_blocks[k])));
+      const auto it = ws.placements.find(f->cold_gu.get());
+      const auto routes = plan.cpu_profile.find(plan.placement_weights[k]);
+      if (it == ws.placements.end() || routes == plan.cpu_profile.end() || !placed.insert(&it->second).second) continue;
+      auto& p = it->second;
+      if (routes->second.size() != p.order.scores.size()) continue;
+      p.order.scores = routes->second;
       const int total = int(p.order.slot.size());
       const size_t changed = p.order.update(
           p.gate_up->first, p.order.scores.data(),
@@ -134,13 +121,15 @@ void OffloadRuntime::place_from_profile(flyx_bmodel* m) {
       if (changed)
         CK(cudaMemcpy(p.slots, p.order.slot.data(), p.order.slot.size() * sizeof(int), cudaMemcpyHostToDevice));
       swaps += changed;
+      ++layers;
     }
   } catch (...) {
     ws.failed = true;
     throw;
   }
   if (m->verbose)
-    std::fprintf(stderr, "flyx-cuda: CPU cold experts placed from the local decode profile (%zu exchanges)\n", swaps);
+    std::fprintf(stderr, "flyx-cuda: CPU cold experts placed from the local decode profile (%zu layers, %zu exchanges)\n",
+                 layers, swaps);
 }
 
 void OffloadRuntime::finish_prompt(cudaStream_t stream) {
