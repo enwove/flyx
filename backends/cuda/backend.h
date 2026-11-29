@@ -34,6 +34,7 @@
 #include "backends/cuda/errors.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/runtime/draft_ring.h"
+#include "backends/cuda/runtime/strata_profile.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
 #include "flyx/backend_abi.h"
@@ -126,6 +127,10 @@ inline void destroy_side(SideStream& s) {
 //                         copy's scan a warp each, not on the CTA-packed kernel (same bits)
 //   strata_from=N         --kv-method auto: read the copy from position N on (outranks the switch the engine
 //                         sets in each layout and the open's)
+//   strata_profile=auto|off|nocache  --kv-method auto: the switch from one layer's attention measured at load
+//                         (prepare_strata_advice, runtime/strata_probe.cpp) and kept in the user's cache for the next
+//                         load of this machine, model and placement (auto); off: the placement's switch alone (Phase
+//                         1's rule); nocache: measured at every load, nothing read from or written to the cache
 //   act_group=64|128|256  measurement: 8-bit inputs with one scale this many values (bench/quality/kld.cpp; with
 //                         fusion=0 and round_glu=0, whose producers round their own outputs per 32)
 //   act_fp4=1|2           measurement: inputs first rounded as NVFP4 (1) or MXFP8 (2) activations would be
@@ -176,6 +181,7 @@ struct BackendOptions {
   //   off:  always pin all host K/V via cuMemCreate/cudaHostAlloc.
   PageableKvMode pageable_kv = PageableKvMode::automatic;
   int pinned_host_mb = -1;  // override pinned host budget in MiB (-1: query DXGI NON_LOCAL on Windows, unlimited else)
+  strata_profile::Mode strata_profile = strata_profile::Mode::automatic;  // strata_profile=auto|off|nocache
 };
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
 // The environment as apply_env_aliases reads it (null: std::getenv; tests pass their own).
@@ -548,6 +554,9 @@ struct flyx_bmodel {
   // one (strata_from 0) and the latest the advice recommends (take_method).  -1: none.  A backend option's
   // strata_from (KernelOptions) is the user's and outranks it.
   int auto_from = -1;
+  // FLYX_KV_AUTO's measurements (prepare_strata_advice), for the context they were measured at: advise_switch decides
+  // from them (strata_profile::decide) for any layout of it.  Null: none (Phase 1's rule).
+  std::shared_ptr<const flyx::cuda::strata_profile::Evidence> strata_evidence;
 
   // The model as blocks (blocks.h), built by bind() at open: blocks[i] is the
   // description's block i, so program nodes name them by the same index.
@@ -1470,6 +1479,8 @@ int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);
 int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes);
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);
 int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
+int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
+                          flyx_strata_report* out);
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n);
 
 }  // namespace flyx::cuda

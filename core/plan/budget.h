@@ -59,6 +59,10 @@ struct Budget {
   int declined_pair_copies = 0;     // low-bit copies more in host memory in a feasible but declined pair
   // FLYX_KV_AUTO: where layout.strata_from, the load's switch, came from (freeze_auto_switch); "" before it.
   std::string switch_note;
+  // What the backend's preparation of its advice said (prepare_strata_advice; switch_measured: it was asked and
+  // answered): where the switch came from (measured, a record of an earlier load's, the rule's) and its time.
+  bool switch_measured = false;
+  flyx_strata_report switch_report{};
   // True when account() returned false due to insufficient device memory (not a non-OOM backend error).
   bool oom = false;
 };
@@ -157,13 +161,18 @@ bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
 // FLYX_KV_AUTO's switch for the load: one position, frozen in budget->layout.strata_from (and tiers->strata_from, for
 // the placements tried after it) before any session or second session, so that every session of the load, plain,
 // drafted, short or restored, reads the same rows exactly.  account() placed the session with the switch the open
-// set (the engine's compatibility estimate): that placement is kept where it is wholly exact on the GPU, the user
-// set the GPU's part (tiers.gpu) or no K/V may go to host memory.  Else the session's placement with the copy (any
-// switch before the context) is asked of the backend (FLYX_STRATA_ADVISE), which recommends a switch for it; that
-// switch is placed as a fixed position, and the backend asked again for the placement it gave: the same answer is
-// the switch.  Another answer is placed once more; a second miss, or a placement that does not fit the budget,
-// keeps account()'s.  Only placements are tried: no lease moves.
-void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget);
+// set (the engine's compatibility estimate): that placement is kept where the user set the GPU's part (tiers.gpu) or
+// no K/V may go to host memory, and where it is wholly exact on the GPU unless the backend measures.  Else the
+// session's placement with the copy (any switch before the context) is asked of the backend: with `measure` (the
+// load's rounds) and a backend that measures, prepare_strata_advice first, once (budget->switch_report says what it
+// did); then FLYX_STRATA_ADVISE, which recommends a switch for it.  That switch is placed as a fixed position, and the
+// backend asked again for the placement it gave: the same answer is the switch.  Another answer is placed once more;
+// a second miss, or a placement that does not fit the budget, keeps account()'s.  A session wholly exact on the GPU
+// takes the copy only where the recommended switch is before its end, the copies cost none of its positions on the
+// GPU, and, with `pair_share` (a second session's share of the device, where one may be admitted), a pair that fit
+// exact still fits.  Only placements are tried: no lease moves.
+void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget,
+                        const flyx_strata_request* measure = nullptr, uint64_t pair_share = 0);
 
 // Try to fit two sessions at the context, attention precision and switch account() and freeze_auto_switch selected
 // for one.  The model and workspace are already charged to the ledger.  With preserve_placement (sessions the

@@ -1153,6 +1153,31 @@ typedef struct {
   uint64_t host_mapped;
 } flyx_seq_size;
 
+/* FLYX_KV_AUTO's measured advice (ABI 59, prepare_strata_advice): the load's rounds as the engine timed them, for a
+ * backend that measures its attention once to recommend the switch FLYX_STRATA_ADVISE reports. */
+#define FLYX_STRATA_WIDTHS 4
+typedef struct {
+  int32_t n_widths;                       /* rounds in rows[]: rows[0] is plain decoding's (1), then the primary ones */
+  int32_t rows[FLYX_STRATA_WIDTHS];       /* a round's rows: 1 + its drafts */
+  double round_ms[FLYX_STRATA_WIDTHS];    /* the whole round timed at load at round_at positions; 0: not timed */
+  int32_t round_at;                       /* the context the rounds were timed at */
+  uint64_t plan_id;    /* the engine's identity of the model's files and drafters (from their names, sizes and times) */
+  const char* cache_dir; /* where measured advice is kept between loads of this user; NULL or "": nowhere */
+} flyx_strata_request;
+
+/* Where the advice for a prepared layout comes from (flyx_strata_report::source). */
+#define FLYX_STRATA_DEFAULT 0  /* the backend's rule without measurements (nothing measured, or nothing decided) */
+#define FLYX_STRATA_MEASURED 1 /* measured by this call */
+#define FLYX_STRATA_CACHED 2   /* measured by an earlier load of the same machine, model and placement */
+#define FLYX_STRATA_PINNED 3   /* a backend option sets the switch: nothing measured */
+typedef struct {
+  int32_t source;      /* FLYX_STRATA_* above */
+  int32_t strata_from; /* what FLYX_STRATA_ADVISE now reports for the layout prepared (max_ctx or more: no copy) */
+  int32_t points;      /* depths measured (0: none) */
+  double wall_ms;      /* the host time the call took */
+  char note[160];      /* why, for the load's log (NUL-terminated) */
+} flyx_strata_report;
+
 /* A sequence's round graphs (ABI 35; measurement and tests): the device bytes counted for the graphs it holds (its
  * own and its shares of rounds of several sequences') and for its room, which seq_bytes counts; its rounds launched
  * from a graph and without one, and the graphs captured for it (its own and the batch graphs it is in); the largest
@@ -1350,6 +1375,14 @@ typedef struct flyx_backend_api {
    * 1 when no valid saved pre-head vector matches the current position (leaving sequence state untouched),
    * or negative on error. NULL when the backend does not implement head replay. */
   int (*replay_head)(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
+  /* Prepare FLYX_KV_AUTO's advice for layouts like `layout` (ABI 59): measure, once for the load (or find what an
+   * earlier load measured), what the backend needs to recommend a switch, given the rounds `req` describes.  It may
+   * run kernels and allocate briefly; it creates no sequence and leaves the memory it found.  seq_size's
+   * FLYX_STRATA_ADVISE then reports the measured switch for any layout of this context (and stays free of device
+   * work).  Returns 0 with `out` filled, non-zero on error (the advice then as before).  NULL: the advice needs no
+   * preparation. */
+  int (*prepare_strata_advice)(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
+                               flyx_strata_report* out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

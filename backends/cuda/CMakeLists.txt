@@ -47,7 +47,7 @@ set(FLYX_CUDA_KERNEL_SOURCES
     kernels/common/launch.cu
     kernels/gemm.cu kernels/gemm_decode.cu kernels/gemm_prefill.cu
     kernels/gemm_blocks.cu kernels/gemm_blocks_round.cu kernels/gemm_blocks_tables.cu
-    kernels/attention.cu kernels/attention_flash.cu kernels/attention_rows.cu kernels/tree.cu
+    kernels/attention.cu kernels/attention_flash.cu kernels/attention_rows.cu kernels/strata_probe.cu kernels/tree.cu
     kernels/gdn_chunk.cu kernels/rows.cu kernels/sampling.cu kernels/draft.cu kernels/draft_head.cu kernels/eagle4.cu
     kernels/dv.cu kernels/head_cert.cu kernels/stop_decide.cu kernels/vision.cu kernels/inkling2.cu kernels/hyper_connection.cu kernels/indexed_attention.cu kernels/ple.cu
     kernels/moe.cu kernels/dspark.cu kernels/dspine.cu)
@@ -115,14 +115,14 @@ else()
   target_sources(flyx_cuda_kernels PRIVATE kernels/gemm_w4a4_none.cu)
 endif()
 
-set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp
+set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp runtime/strata_probe.cpp
                             PROPERTIES OBJECT_DEPENDS ${FLYX_GEMM_TABLES})
 
 # Host code only: built by the C++ compiler, kernels come from the static library.
 set(FLYX_CUDA_HOST_SOURCES
   loader/bind.cpp loader/weights.cpp
   runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/device_stats.cpp runtime/tiers.cpp
-  runtime/vision_disk.cpp
+  runtime/vision_disk.cpp runtime/strata_profile.cpp runtime/strata_probe.cpp
   regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/plan.cpp)
 # Reuse the same loader, plan and sequence objects in the allocation-failure integration test.
 add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES})

@@ -569,7 +569,10 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
       if (f > tiers->min_vram_reserve) device_.reserve_floor = tiers->min_vram_reserve = f;
     }
     // One switch for the load before any second session (which places at it), short session or public session.
-    plan::freeze_auto_switch(api_, bm_, tiers, &budget_);
+    std::string strata_dir;
+    const flyx_strata_request measure = strata_request(&strata_dir);
+    const uint64_t pair_share = session_limit != 1 && ledger_.budget() ? ledger_.available() / 2 : 0;
+    plan::freeze_auto_switch(api_, bm_, tiers, &budget_, &measure, pair_share);
     if (session_limit != 1) plan::fit_second_session(api_, bm_, *tiers, ledger_, &budget_, session_limit == 0);
     const uint64_t f = current_floor();
     if (f <= tiers->min_vram_reserve) break;
@@ -582,6 +585,33 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
     log::info("flyx: %s of GPU memory the backend kept only for speed given back so that a session fits (the same "
               "output, a little slower; -v says what)", gb(given_back_).c_str());
   return true;
+}
+
+flyx_strata_request Engine::strata_request(std::string* dir) const {
+  flyx_strata_request r{};
+  r.round_at = round_ms_at_;
+  r.plan_id = files_id_;
+  // Plain decoding's round and a drafter's widest chain (the most rows its verify rounds take), as timed at load; none
+  // timed (one plan, no lookup: nothing chooses among them) leaves the backend nothing to price the switch against.
+  size_t plain = plans_.widths.size(), wide = plans_.widths.size();
+  for (size_t i = 0; i < plans_.widths.size(); ++i) {
+    if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
+    else if (plans_.drafters[i] >= 0 && !plans_.drafter_trees[i] && plans_.widths[i] > 0 &&
+             plans_.widths[i] + 1 <= FLYX_MAX_ROWS && (wide == plans_.widths.size() || plans_.widths[i] > plans_.widths[wide]))
+      wide = i;
+  }
+  const auto timed = [&](size_t i) { return costs_chosen_ && i < round_ms_.size() ? round_ms_[i] : 0.0; };
+  if (plain < plans_.widths.size()) {
+    r.rows[r.n_widths] = 1;
+    r.round_ms[r.n_widths++] = timed(plain);
+    if (wide < plans_.widths.size()) {
+      r.rows[r.n_widths] = plans_.widths[wide] + 1;
+      r.round_ms[r.n_widths++] = timed(wide);
+    }
+  }
+  *dir = os::strata_profile_dir();
+  r.cache_dir = dir->c_str();
+  return r;
 }
 
 void Engine::log_memory_plan(int asked_ctx) const {
@@ -599,6 +629,16 @@ void Engine::log_memory_plan(int asked_ctx) const {
                   bits, why.c_str());
     } else if (budget_.layout.method == FLYX_KV_AUTO && !why.empty()) {
       log::info("flyx: K/V read exactly at every position%s", why.c_str());
+    }
+    // The backend's preparation of its advice: what it measured or found, and the time the load spent on it.
+    if (const flyx_strata_report& r = budget_.switch_report; budget_.switch_measured) {
+      const char* source = r.source == FLYX_STRATA_MEASURED ? "measured"
+                           : r.source == FLYX_STRATA_CACHED ? "profile cache"
+                           : r.source == FLYX_STRATA_PINNED ? "explicit"
+                                                            : "placement rule";
+      const std::string at = size.strata_from < opt_.max_ctx ? std::to_string(size.strata_from) : "none";
+      log::info("flyx: AUTO switch %s (%s: %d depths in %.0f ms; %s)", at.c_str(), source, r.points, r.wall_ms,
+                r.note);
     }
     if (budget_.layout.copy_host > 0 && size.copies > 0) {
       const int hosted = std::min(budget_.layout.copy_host, size.copies);
@@ -697,6 +737,21 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     return false;
   if (opt_.vision && !opt_.mmproj_file.empty())
     if (!file_.add(opt_.mmproj_file, err, opt_.allow_path, ModelFile::CompanionRole::Projector)) return false;
+  {  // The files' identity for the backend's records of measurements: names, sizes and times, no weight read.
+    std::vector<std::string> files{path};
+    files.insert(files.end(), opt_.drafter_files.begin(), opt_.drafter_files.end());
+    if (!opt_.lora_file.empty()) files.push_back(opt_.lora_file);
+    std::string id;
+    for (const std::string& f : files) {
+      std::error_code ec;
+      const auto size = std::filesystem::file_size(os::to_path(f), ec);
+      const auto time = std::filesystem::last_write_time(os::to_path(f), ec);
+      id += f + "|" + std::to_string(ec ? 0 : uint64_t(size)) + "|" +
+            std::to_string(ec ? 0 : int64_t(time.time_since_epoch().count())) + ";";
+    }
+    files_id_ = 1469598103934665603ull;  // FNV-1a
+    for (const char c : id) files_id_ = (files_id_ ^ uint8_t(c)) * 1099511628211ull;
+  }
   const auto* ple = interfaces::ple_table(file_);
   ReadAhead ahead;
   if (!ple) ahead.start(file_);

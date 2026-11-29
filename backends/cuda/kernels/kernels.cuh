@@ -1203,6 +1203,12 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& scratch, in
 bool strata_supported(int nh, int nkv, int hd, int bits);
 int strata_words(int hd, int bits);  // 32-bit words of codes a position and head (StrataLayout)
 
+// Synthetic inputs for the eager probe. dst starts at element first in its plane, so a separately
+// allocated host suffix can reproduce the exact device history at the same positions.
+enum class ProbeValues { f16, e4m3, scale, codes, grid, f32 };
+void strata_probe_fill(void* dst, size_t count, ProbeValues type, uint32_t seed, size_t first, cudaStream_t st,
+                       int bits = 2);
+
 // out = silu(a) * b, a and b are column blocks of the same rows.
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st);
 // Each of n values of `rows` rows x [rows][ld] rounded to bf16 in place (the generic regions' rows where a fused

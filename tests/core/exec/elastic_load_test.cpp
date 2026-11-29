@@ -15,6 +15,7 @@
 
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
+#include "core/os/env.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
 
@@ -68,6 +69,11 @@ bool g_strata = false;
 int g_lock = -1;
 uint64_t g_copy_bytes = 0;
 int g_advice_calls = 0;
+// Measuring (prepare_strata_advice, when the test puts hook_prepare in the table): its calls, what the engine passed
+// (the cache directory's name copied), and the switch it then advises (-1: the hook's rule above).
+int g_prepare_calls = 0, g_measured = -1;
+flyx_strata_request g_request{};
+std::string g_request_dir;
 std::vector<flyx_seq_layout> g_seq_layouts;  // the layouts sessions were made of (seq_new_in)
 
 
@@ -224,7 +230,7 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     } else if (layout->strata_from == FLYX_STRATA_ADVISE) {
       ++g_advice_calls;
       const int host = dev >= ctx ? ctx : dev >= kFloor ? dev : std::min(ctx, kFloor);
-      from = std::min(g_lock >= 0 ? g_lock : INT32_MAX, host);
+      from = g_measured >= 0 ? g_measured : std::min(g_lock >= 0 ? g_lock : INT32_MAX, host);
     } else {
       from = g_lock >= 0 ? g_lock : dev;
     }
@@ -234,6 +240,19 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     if (copy) out->device += g_copy_bytes * uint64_t(ctx);
   }
   return rc;
+}
+
+int hook_prepare(flyx_bmodel*, const flyx_seq_layout* layout, const flyx_strata_request* req, flyx_strata_report* out) {
+  ++g_prepare_calls;
+  g_request = *req;
+  g_request_dir = req->cache_dir ? req->cache_dir : "";
+  *out = {};
+  out->source = FLYX_STRATA_MEASURED;
+  out->strata_from = std::min(g_measured, layout->max_ctx);
+  out->points = 2;
+  out->wall_ms = 1;
+  std::snprintf(out->note, sizeof(out->note), "hook");
+  return 0;
 }
 
 int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
@@ -298,6 +317,9 @@ void reset_hooks() {
   g_lock = -1;
   g_copy_bytes = 0;
   g_advice_calls = 0;
+  g_prepare_calls = 0;  // g_measured stays: the test sets it around the loads it measures in
+  g_request = {};
+  g_request_dir.clear();
   g_seq_layouts.clear();
 }
 
@@ -1063,6 +1085,38 @@ int main(int argc, char** argv) {
       const Loaded other = load(spill, m);
       check(other.ok && other.frozen == FLYX_STRATA_INHERIT && other.note.empty() && g_advice_calls == 0,
             std::string("--kv-method ") + m + ": no switch frozen");
+    }
+    // A backend that measures (prepare_strata_advice): asked once, for the placement with the copy, with the rounds the
+    // load timed (plain decoding's and the widest drafter chain's), the files' identity and the record directory
+    // (FLYX_STRATA_PROFILE_DIR); the switch it then advises frozen.  Without a drafter, plain decoding's round alone
+    // (round_ms 0 where nothing was timed: one plan and no lookup rounds).
+    {
+      const std::string dir = (std::filesystem::temp_directory_path() / "flyx-elastic-strata-profile").string();
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+      delegated.prepare_strata_advice = hook_prepare;
+      g_measured = 1500;
+      const Loaded mtp = load(spill, "auto", -1, -1, "", "mtp");
+      check(mtp.ok && mtp.frozen == 1500 && mtp.effective == 1500 && mtp.note == "measured for this placement",
+            "a backend that measures: its 1,500 frozen (" + mtp.note + ")");
+      check(g_prepare_calls == 1 && g_request.n_widths == 2 && g_request.rows[0] == 1 && g_request.rows[1] >= 2 &&
+                g_request.round_ms[0] > 0 && g_request.round_ms[1] > 0 && g_request.round_at > 0 &&
+                g_request.plan_id != 0 && g_request_dir == dir,
+            "prepared once with plain decoding's and MTP's widest round as timed (" + std::to_string(g_request.rows[1]) +
+                " rows), the files' identity and FLYX_STRATA_PROFILE_DIR");
+      const Loaded plain_only = load(spill);
+      check(plain_only.ok && g_prepare_calls == 1 && g_request.n_widths == 1 && g_request.rows[0] == 1,
+            "no drafter: plain decoding's round alone (timed beside the lookup rounds)");
+      delegated.prepare_strata_advice = nullptr;
+      g_measured = -1;
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, "");
+#else
+      unsetenv(env::kStrataProfileDir);
+#endif
     }
     // The cpu_ref backend refuses a switch ABI 59 does not define.
     reset_hooks();

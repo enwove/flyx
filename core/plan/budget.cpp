@@ -615,7 +615,10 @@ int32_t literal_switch(int position) { return position > 0 ? position : FLYX_STR
 
 }  // namespace
 
-void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget) {
+void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget,
+                        const flyx_strata_request* measure, uint64_t pair_share) {
+  budget->switch_measured = false;
+  budget->switch_report = flyx_strata_report{};
   flyx_seq_layout& kept = budget->layout;
   if (kept.method != FLYX_KV_AUTO) return;
   const int ctx = kept.max_ctx;
@@ -640,7 +643,13 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
     return freeze(kept, now, at_one.strata_from < ctx ? "a backend option" : "the backend keeps no copy for this model");
   if (tiers->gpu >= 0) return freeze(kept, now, "--kv-gpu");
   if (tiers->ram == 0 || budget->host_budget == 0) return freeze(kept, now, "no host memory for K/V");
-  if (whole && now.strata_from >= ctx) return freeze(kept, now, "every position on the GPU, read exactly");
+  // A backend that measures (prepare_strata_advice) may find the copy faster even with every position on the GPU: a
+  // session read exactly there is tried with the copy too, kept only where the copy costs it no position on the GPU
+  // and no second session it would have had, and the measurements put the switch before its end.
+  const bool measures = measure && api->prepare_strata_advice;
+  const bool resident = whole && now.strata_from >= ctx;
+  constexpr const char* kExact = "every position on the GPU, read exactly";
+  if (resident && !measures) return freeze(kept, now, kExact);
   // The placement with the copy, its rounds past position 0 through it: the device part a copied session has.
   const uint64_t room = budget->sessions_room ? budget->sessions_room : UINT64_MAX;
   KvTiers t = *tiers;
@@ -648,27 +657,43 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
   flyx_seq_layout probe{};
   flyx_seq_size probed{};
   std::string why;
+  // Where the trial would leave the GPU: positions to host memory, or a second session's share exceeded that the
+  // exact session fits.
+  const auto leaves = [&](const flyx_seq_layout& l, const flyx_seq_size& size) {
+    return std::min(l.device_positions, ctx) < ctx ||
+           (pair_share && now.device <= pair_share && now.host <= budget->host_budget / 2 &&
+            (size.device > pair_share || size.host > budget->host_budget / 2));
+  };
   if (!tiered(api, bm, ctx, t, room, &probe, &probed, &why) || probed.host > budget->host_budget)
-    return freeze(kept, now, "the load's estimate (no placement with the copy fits)");
+    return freeze(kept, now, resident ? kExact : "the load's estimate (no placement with the copy fits)");
+  if (resident && leaves(probe, probed)) return freeze(kept, now, kExact);
+  if (measures) {
+    budget->switch_measured = api->prepare_strata_advice(bm, &probe, measure, &budget->switch_report) == 0;
+    budget->switch_report.note[sizeof(budget->switch_report.note) - 1] = '\0';
+  }
+  const char* placed_why = budget->switch_measured && budget->switch_report.source != FLYX_STRATA_DEFAULT
+                               ? "measured for this placement"
+                               : "the backend's for this placement";
   for (int tries = 0; tries < 2; ++tries) {
     flyx_seq_layout ask = probe;
     ask.strata_from = FLYX_STRATA_ADVISE;
     flyx_seq_size advice{};
     if (api->seq_size(bm, &ask, &advice) != 0) break;
+    if (resident && advice.strata_from >= ctx) return freeze(kept, now, kExact);
     // The switch it recommends, placed as a fixed position: its stagings and device part priced as they will be.
     t.strata_from = literal_switch(std::min(advice.strata_from, ctx));
     flyx_seq_layout placed{};
     flyx_seq_size size{};
     if (!tiered(api, bm, ctx, t, room, &placed, &size, &why) || size.host > budget->host_budget) break;
+    if (resident && leaves(placed, size)) break;
     flyx_seq_layout again = placed;
     again.strata_from = FLYX_STRATA_ADVISE;
     flyx_seq_size check{};
     if (api->seq_size(bm, &again, &check) != 0) break;
-    if (std::min(check.strata_from, ctx) == std::min(advice.strata_from, ctx))
-      return freeze(placed, size, "the backend's for this placement");
+    if (std::min(check.strata_from, ctx) == std::min(advice.strata_from, ctx)) return freeze(placed, size, placed_why);
     probe = placed;  // another device part: its advice, once
   }
-  freeze(kept, now, "the load's estimate (the advice did not hold its placement)");
+  freeze(kept, now, resident ? kExact : "the load's estimate (the advice did not hold its placement)");
 }
 
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
