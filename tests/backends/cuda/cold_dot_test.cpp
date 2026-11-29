@@ -1,4 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -22,6 +23,7 @@
 #include "backends/cuda/runtime/row_pool.h"
 #include <vector>
 
+#include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
@@ -219,6 +221,39 @@ int main() {
       test::check(caught, "caller and worker exceptions reach the submitter");
     }
   }
+  // expert_cpu_pool's workers: every task of a batch exactly once, batch after batch (sleeping between some), with any
+  // thread count, and a task's exception at the caller.
+  for (int threads : {1, 2, 5}) {
+    for (int spin : {0, 200}) {
+      cuda::ColdPool pool(threads, spin);
+      test::check(pool.threads() == threads, "cold pool thread count");
+      for (int batch = 0; batch < 40; ++batch) {
+        const int n = 1 + batch * 7 % 61;
+        std::vector<std::atomic<int>> hits(static_cast<size_t>(n));
+        pool.run(n, [&](int task) { hits[size_t(task)].fetch_add(1); });
+        bool once = true;
+        for (auto& h : hits) once = once && h.load() == 1;
+        test::check(once, "cold pool runs every task once");
+        if (batch % 13 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      bool caught = false;
+      try {
+        pool.run(30, [&](int task) {
+          if (task == 17) throw std::runtime_error("task");
+        });
+      } catch (const std::runtime_error&) {
+        caught = true;
+      }
+      test::check(caught, "a cold pool task's exception reaches the caller");
+      std::atomic<int> after{0};
+      pool.run(9, [&](int) { after.fetch_add(1); });
+      test::check(after.load() == 9, "the cold pool runs after an exception");
+    }
+  }
+  test::check(cuda::cold_quota_cpus("768000 100000") == 7 && cuda::cold_quota_cpus("max 100000") == 0 &&
+                  cuda::cold_quota_cpus("50000 100000") == 1 && cuda::cold_quota_cpus("") == 0,
+              "cgroup cpu.max quota");
+  test::check(cuda::cold_pool_default_threads() >= 1, "cold pool default threads");
   {
     float values[65]{};
     values[1] = INFINITY;
@@ -356,6 +391,99 @@ int main() {
       test::check(std::fabs(cuda::cold_dot_limited(dtype, data.data(), x.data(), cols, cuda::cpu_isa_limit(isa)) -
                             expected) <= 2e-6 * norm,
                   "compressed CPU GEMV vs float64 for dtype " + std::to_string(dtype));
+    }
+  }
+  // expert_cpu_kernels: NVFP4 on bfloat16 and on float inputs, Q8_0 on 8-bit inputs, against float64 of the inputs
+  // they read, and their multirow sums equal to their single-row ones (plain decoding == speculation).
+  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
+    for (int cols : {64, 512, 1152, 2304}) {
+      const int per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype);
+      std::vector<uint8_t> data(size_t(cols / per) * bytes);
+      for (auto& b : data) b = uint8_t(rng());
+      for (size_t i = 0; i < data.size(); i += bytes) {
+        if (dtype == FLYX_DT_GGML_NVFP4) {
+          for (int g = 0; g < 4; ++g) data[i + g] = uint8_t(rng() % 4 ? 40 + rng() % 40 : rng());  // 0x7F, signs too
+        } else {
+          data[i] = uint8_t(rng());
+          data[i + 1] = uint8_t(36 | ((i / bytes) % 2) << 7);
+        }
+      }
+      flyx_tensor_view view{};
+      view.dtype = dtype;
+      view.data = data.data();
+      std::vector<float> x(size_t(8) * cols), xb(x.size());
+      std::vector<uint16_t> half(x.size());
+      std::vector<cuda::ColdQ8> q(x.size() / 32);
+      for (size_t i = 0; i < x.size(); ++i) {
+        x[i] = float(int(rng() % 4097) - 2048) / 2048.f * (i % 97 == 0 ? 1e-3f : 1.f);
+        half[i] = ops::bf16_bits(x[i]);
+        xb[i] = float(ops::round_bf16(x[i]));
+      }
+      cuda::prepare_cold_q8(x.data(), q.data(), int(x.size()));
+      auto reference = [&](int r, int input, double* norm) {  // input 0: x, 1: bf16 x, 2: 8-bit x
+        double sum = 0;
+        *norm = 0;
+        for (int k = 0; k < cols; ++k) {
+          const size_t i = size_t(r) * cols + k;
+          const double v = input == 0 ? x[i] : input == 1 ? xb[i] : double(q[i / 32].d) * q[i / 32].q[i % 32];
+          sum += ops::load(&view, k) * v;
+          *norm += std::fabs(ops::load(&view, k) * v);
+        }
+        return sum;
+      };
+      const auto isa = cuda::CpuIsa::avx512;
+      cuda::ExpertKernel shared = nullptr;
+      int input = 0;
+      cuda::HalfDot hdot = nullptr;
+      cuda::FloatDot fdot = nullptr;
+      cuda::QuantDot qdot = nullptr;
+      for (int kind = 0; kind < 2; ++kind) {
+        shared = nullptr;
+        hdot = nullptr, fdot = nullptr, qdot = nullptr;
+        if (dtype == FLYX_DT_GGML_Q8_0) {
+          if (kind) break;
+          qdot = cuda::cold_fast_q8_kernel(dtype, cols, isa, &shared);
+          input = 2;
+        } else if (kind == 0) {
+          hdot = cuda::cold_half_kernel(dtype, cols, isa, &shared);
+          input = 1;
+          if (!hdot) {
+            std::printf("cold_dot: no AVX512_BF16 here; the bfloat16 NVFP4 kernel is untested\n");
+            continue;
+          }
+        } else {
+          fdot = cuda::cold_fast_float_kernel(dtype, cols, isa, &shared);
+          input = 0;
+        }
+        if (!hdot && !fdot && !qdot) continue;
+        const std::string name = std::string(dtype == FLYX_DT_GGML_NVFP4 ? "NVFP4" : "Q8_0") +
+                                 (input == 1 ? " bf16" : input == 0 ? " float" : " q8") + " K=" + std::to_string(cols);
+        for (int r = 0; r < 8; ++r) {
+          double norm = 0;
+          const double want = reference(r, input, &norm);
+          const size_t at = size_t(r) * cols;
+          const float got = hdot ? hdot(data.data(), half.data() + at, cols)
+                            : fdot ? fdot(data.data(), x.data() + at, cols)
+                                   : qdot(data.data(), q.data() + at / 32, cols);
+          test::check(std::fabs(got - want) <= 2e-6 * norm, "fast cold dot vs float64: " + name);
+        }
+        if (!shared) continue;
+        int slots[8] = {6, 1, 7, 0, 3, 2, 5, 4};
+        for (int n = 1; n <= 8; ++n) {
+          cuda::ActRows rows{slots, n, 1, cols, dtype, x.data(), q.data(), 0.25f, fdot, qdot, half.data(), hdot};
+          float result[16]{};
+          shared(data.data(), data.size(), 0, 1, rows, result, 2);
+          bool same = true;
+          for (int r = 0; r < n; ++r) {
+            const size_t at = size_t(slots[r]) * cols;
+            const float one = hdot ? hdot(data.data(), half.data() + at, cols)
+                              : fdot ? fdot(data.data(), x.data() + at, cols)
+                                     : qdot(data.data(), q.data() + at / 32, cols);
+            same = same && result[2 * r] == 0.25f * one && result[2 * r + 1] == 0;
+          }
+          test::check(same, "fast shared expert dot preserves single-row bits: " + name);
+        }
+      }
     }
   }
   return test::finish("cold_dot");

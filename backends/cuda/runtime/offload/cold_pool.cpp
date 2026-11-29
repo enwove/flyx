@@ -1,0 +1,184 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "backends/cuda/runtime/offload/cold_pool.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <set>
+#include <string>
+#include <utility>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <sched.h>
+#endif
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
+namespace flyx::cuda {
+namespace {
+void relax() {
+#if defined(_M_X64) || defined(__x86_64__)
+  _mm_pause();
+#else
+  std::this_thread::yield();
+#endif
+}
+
+#if defined(__linux__)
+std::string first_line(const std::string& path) {
+  std::string s;
+  if (FILE* f = std::fopen(path.c_str(), "r")) {
+    char buf[128];
+    if (std::fgets(buf, sizeof(buf), f)) s = buf;
+    std::fclose(f);
+  }
+  return s;
+}
+#endif
+
+int physical_cores() {
+#if defined(_WIN32)
+  DWORD_PTR process = 0, system = 0;
+  if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system)) process = ~DWORD_PTR(0);
+  DWORD bytes = 0;
+  GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+  std::vector<char> buf(bytes);
+  auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
+  if (!bytes || !GetLogicalProcessorInformationEx(RelationProcessorCore, info, &bytes))
+    return int(std::max(1u, std::thread::hardware_concurrency()));
+  int cores = 0;
+  for (DWORD at = 0; at < bytes;) {
+    auto* p = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + at);
+    if (p->Relationship == RelationProcessorCore && p->Processor.GroupCount > 0 &&
+        (p->Processor.GroupMask[0].Group != 0 || (p->Processor.GroupMask[0].Mask & process)))
+      ++cores;
+    at += p->Size;
+  }
+  return std::max(1, cores);
+#elif defined(__linux__)
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) != 0) return int(std::max(1u, std::thread::hardware_concurrency()));
+  std::set<std::pair<std::string, std::string>> cores;
+  int cpus = 0;
+  for (int c = 0; c < CPU_SETSIZE; ++c) {
+    if (!CPU_ISSET(c, &set)) continue;
+    ++cpus;
+    const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
+    const std::string core = first_line(base + "core_id"), package = first_line(base + "physical_package_id");
+    cores.emplace(package, core.empty() ? std::to_string(c) : core);
+  }
+  return std::max(1, cores.empty() ? cpus : int(cores.size()));
+#else
+  return int(std::max(1u, std::thread::hardware_concurrency()));
+#endif
+}
+}  // namespace
+
+int cold_quota_cpus(const char* cpu_max) {
+  long long quota = 0, period = 0;
+  if (!cpu_max || std::sscanf(cpu_max, "%lld %lld", &quota, &period) != 2 || quota <= 0 || period <= 0) return 0;
+  return int(std::max(1LL, quota / period));
+}
+
+int cold_pool_default_threads() {
+  int n = physical_cores();
+#if defined(__linux__)
+  int quota = cold_quota_cpus(first_line("/sys/fs/cgroup/cpu.max").c_str());
+  if (!quota) {  // cgroup v1: the quota and the period in two files (-1: none)
+    const std::string v1 = first_line("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") + " " +
+                           first_line("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+    quota = cold_quota_cpus(v1.c_str());
+  }
+  if (quota > 0) n = std::min(n, quota);
+#endif
+  return std::clamp(n, 1, 64);
+}
+
+ColdPool::ColdPool(int threads, int spin_us) : spin_us_(std::max(0, spin_us)) {
+  const int n = std::clamp(threads, 1, 64);
+  workers_.reserve(size_t(n - 1));
+  try {
+    for (int i = 1; i < n; ++i) workers_.emplace_back([this] { worker(); });
+  } catch (...) {
+    stop_.store(true);
+    epoch_.fetch_add(1);
+    epoch_.notify_all();
+    for (auto& t : workers_) t.join();
+    throw;
+  }
+}
+
+ColdPool::~ColdPool() {
+  stop_.store(true, std::memory_order_seq_cst);
+  epoch_.fetch_add(1, std::memory_order_seq_cst);
+  epoch_.notify_all();
+  for (auto& t : workers_)
+    if (t.joinable()) t.join();
+}
+
+void ColdPool::drain(uint32_t epoch) {
+  uint64_t h = head_.load(std::memory_order_acquire);
+  for (;;) {
+    if (uint32_t(h >> 32) != epoch || int(uint32_t(h)) >= n_.load(std::memory_order_relaxed)) return;
+    if (!head_.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire)) continue;
+    try {
+      (*fn_)(int(uint32_t(h)));
+    } catch (...) {
+      std::lock_guard lock(error_mu_);
+      if (!error_) error_ = std::current_exception();
+    }
+    done_.fetch_add(1, std::memory_order_release);
+    h = head_.load(std::memory_order_acquire);
+  }
+}
+
+void ColdPool::worker() {
+  uint32_t seen = epoch_.load(std::memory_order_acquire);
+  auto awake = std::chrono::steady_clock::now();
+  for (;;) {
+    uint32_t spins = 0;
+    while (epoch_.load(std::memory_order_acquire) == seen) {
+      if (stop_.load(std::memory_order_relaxed)) return;
+      relax();
+      if ((++spins & 63u) || std::chrono::steady_clock::now() - awake < std::chrono::microseconds(spin_us_)) continue;
+      // Past the spin window: sleep until the next batch.  seq_cst against run(): it sees this sleeper, or this
+      // sees its epoch, so no batch is slept through.
+      sleepers_.fetch_add(1, std::memory_order_seq_cst);
+      epoch_.wait(seen, std::memory_order_seq_cst);
+      sleepers_.fetch_sub(1, std::memory_order_relaxed);
+    }
+    if (stop_.load(std::memory_order_acquire)) return;
+    seen = epoch_.load(std::memory_order_acquire);
+    drain(seen);
+    awake = std::chrono::steady_clock::now();
+  }
+}
+
+void ColdPool::run(int n, const std::function<void(int)>& fn) {
+  if (n <= 0) return;
+  fn_ = &fn;
+  n_.store(n, std::memory_order_relaxed);
+  error_ = nullptr;
+  done_.store(0, std::memory_order_relaxed);
+  const uint32_t epoch = epoch_.load(std::memory_order_relaxed) + 1;
+  // The batch (fn_, n_, done_) before its head, the head before the epoch the workers watch.
+  head_.store(uint64_t(epoch) << 32, std::memory_order_release);
+  epoch_.store(epoch, std::memory_order_seq_cst);
+  if (sleepers_.load(std::memory_order_seq_cst)) epoch_.notify_all();
+  drain(epoch);
+  while (done_.load(std::memory_order_acquire) < n) relax();
+  fn_ = nullptr;
+  if (error_) std::rethrow_exception(error_);
+}
+
+}  // namespace flyx::cuda

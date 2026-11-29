@@ -181,11 +181,13 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
         for (int slot : ws.cold) {
           const int row = slot / K;
           if (row != last_row) {
-            if (f.cold_gu->quant_dot)
+            if (f.cold_gu->quant_dot) {
               prepare_cold_q8(ws.input + size_t(row) * H, ws.gu_q8.data() + size_t(row) * (H / 32), H,
                               f.cold_gu->max_isa);
-            else
+            } else {
               f.cold_gu->prepare(ws.input + size_t(row) * H, vec);
+              if (f.cold_gu->half_dot) f.cold_gu->pack_half(ws.input + size_t(row) * H, ws.gu16.data() + size_t(row) * H);
+            }
           }
           last_row = row;
         }
@@ -197,16 +199,26 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
           if (!i || ws.ids[ws.cold[i]] != ws.ids[ws.cold[i - 1]]) starts[groups++] = i;
         starts[groups] = int(ws.cold.size());
         const ColdMatrix::Groups group{ws.ids, ws.cold.data(), starts.data(), groups, K};
-        f.cold_gu->project(ws.pool, group, true, f.situ_beta, f.situ_linear_beta, ws.input, ws.gu_q8.data(),
-                           ws.act.data());
-        for (int slot : ws.cold) {
+        auto prepare_down = [&](int slot) {
           float* x = ws.act.data() + size_t(slot) * I;
-          if (f.cold_down->quant_dot)
+          if (f.cold_down->quant_dot) {
             prepare_cold_q8(x, ws.down_q8.data() + size_t(slot) * (I / 32), I, f.cold_down->max_isa);
-          else
+          } else {
             f.cold_down->prepare(x, vec);
+            if (f.cold_down->half_dot) f.cold_down->pack_half(x, ws.down16.data() + size_t(slot) * I);
+          }
+        };
+        if (ws.cold_pool) {
+          cold_visit(*ws.cold_pool, {f.cold_gu.get(), f.cold_down.get(), group, f.situ_beta, f.situ_linear_beta,
+                                     ws.input, ws.gu_q8.data(), ws.gu16.data(), ws.act.data(), ws.down_q8.data(),
+                                     ws.down16.data(), ws.cpu_slots, prepare_down});
+        } else {
+          f.cold_gu->project(ws.pool, group, true, f.situ_beta, f.situ_linear_beta, ws.input, ws.gu_q8.data(),
+                             ws.act.data(), ws.gu16.data());
+          for (int slot : ws.cold) prepare_down(slot);
+          f.cold_down->project(ws.pool, group, false, 0.f, 0.f, ws.act.data(), ws.down_q8.data(), ws.cpu_slots,
+                               ws.down16.data());
         }
-        f.cold_down->project(ws.pool, group, false, 0.f, 0.f, ws.act.data(), ws.down_q8.data(), ws.cpu_slots);
         if (rows > 1) std::sort(ws.cold.begin(), ws.cold.end());
         if (ws.stats.verbose || t) {
           const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

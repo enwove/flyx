@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/offload_plan.h"
 #include "backends/cuda/runtime/offload/offload_stats.h"
@@ -20,6 +21,7 @@ struct ColdWorkspace {
   ColdWorkspace(size_t threads, OffloadStats& stats) : stats(stats), pool(threads, true) {}
   OffloadStats& stats;
   RowPool pool;
+  std::unique_ptr<ColdPool> cold_pool;  // expert_cpu_pool: a visit's projections on these workers instead
   StagingRing<2> staging;
   size_t next_slot = 0;
   std::map<const ColdMatrix*, ExpertResidency> placements;
@@ -37,6 +39,7 @@ struct ColdWorkspace {
   float *input = nullptr, *cpu_slots = nullptr, *gpu_slots = nullptr, *ones = nullptr;
   std::vector<float> act;
   std::vector<ColdQ8> gu_q8, down_q8;
+  std::vector<uint16_t> gu16, down16;  // bfloat16 copies of the inputs for HalfDot kernels (expert_cpu_kernels)
   std::vector<int> cold;
   CudaEvent ready, handoff, timer[5];
   const flyx_seq* owner_sequence = nullptr;

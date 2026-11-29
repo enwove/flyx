@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <vector>
 
 #include "backends/cuda/runtime/offload/expert_archive.h"
@@ -35,6 +36,8 @@ struct ColdShape {
     return size_add(size_mul(size_add(outputs, size_mul(2, pairs)), sizeof(float)), size_mul(2, bank_bytes));
   }
   size_t quant_bytes() const { return size_mul((inputs + 31) / 32 + (activations + 31) / 32, sizeof(ColdQ8)); }
+  // bfloat16 copies of the inputs (expert_cpu_kernels: OffloadPlan adds them where the option is on).
+  size_t half_bytes() const { return size_mul(size_add(inputs, activations), sizeof(uint16_t)); }
   size_t pinned_bytes() const {
     return size_add(pairs ? sizeof(uint32_t) : 0,
                     size_add(size_mul(size_add(inputs, outputs), sizeof(float)),
@@ -55,6 +58,7 @@ void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit = C
 void round_cold_q8(float* input, int cols, CpuIsa limit);
 
 using FloatDot = float (*)(const uint8_t*, const float*, int);
+using HalfDot = float (*)(const uint8_t*, const uint16_t*, int);  // bfloat16 inputs
 
 struct ActRows {
   const int* slots;
@@ -64,12 +68,20 @@ struct ActRows {
   float gain;
   FloatDot float_dot;
   QuantDot quant_dot;
+  const uint16_t* half = nullptr;  // bfloat16 copies of values (HalfDot kernels)
+  HalfDot half_dot = nullptr;
 };
 using ExpertKernel = void (*)(const uint8_t* weights, size_t stride, int begin, int end, const ActRows& x, float* out,
                               size_t ld_out);
 
 QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa = CpuIsa::avx512, ExpertKernel* shared = nullptr);
 FloatDot cold_float_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr);
+// expert_cpu_kernels=1: NVFP4 on bfloat16 inputs (AVX512_BF16), NVFP4 on float inputs (AVX-512 F, a block's codes
+// decoded at once) and Q8_0 on 8-bit inputs (AVX-512 VNNI); null (half) or the default kernels where this CPU or shape
+// has none.
+HalfDot cold_half_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* shared = nullptr);
+FloatDot cold_fast_float_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* shared = nullptr);
+QuantDot cold_fast_q8_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* shared = nullptr);
 
 // Pageable, model-owned copy. The ABI caller may unmap the source immediately after open.
 struct ColdMatrix {
@@ -79,8 +91,10 @@ struct ColdMatrix {
   CpuIsa max_isa = CpuIsa::avx512;
   QuantDot quant_dot = nullptr;
   FloatDot float_dot = nullptr;
+  HalfDot half_dot = nullptr;  // set: inputs are bfloat16 copies (pack_half)
   ExpertKernel kernel = nullptr, shared_kernel = nullptr;
-  void resolve(int simd, bool integer);
+  // fast: expert_cpu_kernels; float_nvfp4: NVFP4 inputs stay float32 (moe_vec), so no bfloat16 kernel.
+  void resolve(int simd, bool integer, bool fast = false, bool float_nvfp4 = false);
   std::vector<uint8_t> data;
   std::vector<float> scales;
   ExpertBankLayout bank{};
@@ -95,6 +109,8 @@ struct ColdMatrix {
   ColdMatrix(const flyx_weight& w, int hot, const ExpertLayout& layout);
   size_t bytes() const { return data.size() + scales.size() * sizeof(float) + archive.size(); }
   void prepare(float* input, bool vector_nvfp4) const;
+  // The bfloat16 bits of a prepared (bf16-rounded) row, for half_dot.
+  void pack_half(const float* input, uint16_t* out) const;
   struct Groups {
     const int* ids;      // physical expert for each routed slot
     const int* slots;    // cold slots grouped by expert
@@ -102,8 +118,32 @@ struct ColdMatrix {
     int count, top_k;
   };
   void project(RowPool& pool, const Groups& groups, bool gate_up, float beta, float linear_beta, const float* values,
-               const ColdQ8* quant, float* output) const;
+               const ColdQ8* quant, float* output, const uint16_t* half = nullptr) const;
+  // Output columns [j0, j1) of one group's expert (SiTU columns for gate|up), for every row of the group.
+  void project_columns(const Groups& groups, int group, int j0, int j1, bool gate_up, float beta, float linear_beta,
+                       const float* values, const ColdQ8* quant, const uint16_t* half, float* output) const;
 };
+
+// One layer visit's cold experts on ColdPool (expert_cpu_pool): every expert's gate|up columns, then its down rows,
+// in small tasks of one batch; an expert's down tasks start once its gate|up tasks are done and the last of them has
+// prepared the down inputs (prepare_down(slot) for each of its slots), so the visit has no barrier between the two
+// projections.  Each output is the one ColdMatrix::project computes.
+struct ColdVisit {
+  const ColdMatrix* gate_up;
+  const ColdMatrix* down;
+  ColdMatrix::Groups groups;
+  float beta, linear_beta;
+  const float* values;
+  const ColdQ8* quant;
+  const uint16_t* half;
+  float* act;  // gate|up's output, down's input
+  const ColdQ8* down_quant;
+  const uint16_t* down_half;
+  float* output;
+  std::function<void(int slot)> prepare_down;
+};
+class ColdPool;
+void cold_visit(ColdPool& pool, const ColdVisit& visit);
 
 float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int cols, CpuIsa max_isa);
 float cold_dot(int dtype, const uint8_t* row, const float* input, int cols);

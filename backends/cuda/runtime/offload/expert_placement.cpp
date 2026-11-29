@@ -22,7 +22,7 @@ void OffloadRuntime::count_fully_resident(size_t routes) {
 void OffloadRuntime::report(FILE* file) {
   if (mapped_) mapped_->report(file);
   if (layers_) layers_->finish_samples();
-  stats_.report(file, cold_ ? cold_->pool.threads() : 0);
+  stats_.report(file, cold_ ? (cold_->cold_pool ? size_t(cold_->cold_pool->threads()) : cold_->pool.threads()) : 0);
 }
 
 void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
@@ -31,6 +31,13 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
                                                                   std::max(1u, std::thread::hardware_concurrency()))
                                                : RowPool::default_threads();
   auto w = std::make_unique<ColdWorkspace>(threads, stats_);
+  if (m->opt.expert_cpu_pool) {
+    const int n = m->opt.expert_threads ? m->opt.expert_threads : cold_pool_default_threads();
+    w->cold_pool = std::make_unique<ColdPool>(n, m->opt.expert_cpu_spin_us);
+    if (m->verbose)
+      std::fprintf(stderr, "flyx-cuda: CPU cold experts on %d threads (expert_cpu_pool, spin %d us)\n",
+                   w->cold_pool->threads(), m->opt.expert_cpu_spin_us);
+  }
   w->stats.verbose = m->verbose;
   w->stats.profile = m->opt.profile;
   if (w->stats.profile)
@@ -69,12 +76,71 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   w->gu_q8.resize((shape.inputs + 31) / 32);
   w->down_q8.resize((shape.activations + 31) / 32);
   m->host_bytes += shape.quant_bytes();
+  if (m->opt.expert_cpu_kernels) {
+    w->gu16.resize(shape.inputs);
+    w->down16.resize(shape.activations);
+    m->host_bytes += shape.half_bytes();
+  }
   w->cold.reserve(shape.pairs);
   m->host_bytes += shape.activations * sizeof(float) + shape.pairs * sizeof(int);
   w->handoff.create();
   w->ready.create();
   CK(cudaEventRecord(w->ready, nullptr));
   cold_ = std::move(w);
+  if (m->opt.expert_cpu_profile) place_from_profile(m);
+}
+
+void OffloadRuntime::note_cold_layer(const ColdMatrix* gate_up, int gate, int down,
+                                     const std::array<const flyx_tensor_view*, 4>& views) {
+  if (!cold_layers_.try_emplace({gate, down}, gate_up).second) return;
+  for (size_t i = 0; i < views.size(); ++i) cold_fingerprint_ = fingerprint_tensor(cold_fingerprint_, views[i], i < 2);
+}
+
+// expert_cpu_profile: each layer's resident experts the ones the local decode profile routed to most (the file the
+// mapped path keeps, ExpertAddressSpace::save_profile), read once here, before any session: plain decoding and
+// speculation load the same placement from the same file.  Within each layer only: the plan fixed how many a layer
+// keeps.  A missing, untrained or other model's profile leaves the placement as it was.
+void OffloadRuntime::place_from_profile(flyx_bmodel* m) {
+  auto& ws = *cold_;
+  const auto folder = expert_profile_folder(m->opt.expert_profile);
+  if (folder.empty() || cold_layers_.empty()) return;
+  std::vector<ProfileLayer> layers;
+  std::vector<ExpertResidency*> owners;
+  for (const auto& [weights, matrix] : cold_layers_) {
+    const auto it = ws.placements.find(matrix);
+    if (it == ws.placements.end()) return;
+    layers.push_back({weights, std::vector<uint64_t>(it->second.order.slot.size())});
+    owners.push_back(&it->second);
+  }
+  if (!load_expert_profile(expert_profile_file(folder, cold_fingerprint_), cold_fingerprint_, &layers)) return;
+  const bool trained = std::any_of(layers.begin(), layers.end(), [](const auto& layer) {
+    return std::any_of(layer.scores.begin(), layer.scores.end(), [](uint64_t n) { return n != 0; });
+  });
+  if (!trained) return;
+  std::lock_guard lock(ws.mutex);
+  size_t swaps = 0;
+  try {
+    for (size_t i = 0; i < layers.size(); ++i) {
+      auto& p = *owners[i];
+      p.order.scores = std::move(layers[i].scores);
+      const int total = int(p.order.slot.size());
+      const size_t changed = p.order.update(
+          p.gate_up->first, p.order.scores.data(),
+          [&](int hot, int cold) {
+            p.gate_up->exchange(hot, cold, total, ws.staging.bounce(0));
+            p.down->exchange(hot, cold, total, ws.staging.bounce(0));
+          },
+          true);
+      if (changed)
+        CK(cudaMemcpy(p.slots, p.order.slot.data(), p.order.slot.size() * sizeof(int), cudaMemcpyHostToDevice));
+      swaps += changed;
+    }
+  } catch (...) {
+    ws.failed = true;
+    throw;
+  }
+  if (m->verbose)
+    std::fprintf(stderr, "flyx-cuda: CPU cold experts placed from the local decode profile (%zu exchanges)\n", swaps);
 }
 
 void OffloadRuntime::finish_prompt(cudaStream_t stream) {

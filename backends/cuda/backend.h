@@ -176,6 +176,17 @@ struct BackendOptions {
   bool keep_expert_archive = true;
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
+  // The CPU cold-expert path's own kernels (weight-offload.md): NVFP4 on bfloat16 inputs (AVX512_BF16) or with a whole
+  // block decoded at once (AVX-512 F), Q8_0 on 8-bit inputs (AVX-512 VNNI); off keeps the PR's kernels.
+  bool expert_cpu_kernels = false;
+  // The CPU cold-expert path places each layer's resident experts from the local decode profile at load (expert_profile
+  // names its folder); off keeps the path's own placement (IDs in order, then prompt routes between sessions).
+  bool expert_cpu_profile = false;
+  // The CPU cold-expert path's own workers (cold_pool.h): a visit's gate|up and down in one batch of small tasks the
+  // threads claim, spinning spin_us after a batch before they sleep; expert_threads sets their number (0: the physical
+  // cores within the affinity and a CPU quota).  Off keeps RowPool.
+  bool expert_cpu_pool = false;
+  int expert_cpu_spin_us = 2000;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
   // off).  share: the percent of a visit's host experts the CPU takes (-1: the measured crossover); threads: its
   // workers (0: the cores but one); wait_us: how long a round waits for them before computing those experts itself.
