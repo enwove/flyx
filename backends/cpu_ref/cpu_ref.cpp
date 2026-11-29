@@ -1921,7 +1921,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       }
       // An F8_E4M3 matrix is held as bf16 there (each value times its scale, rounded once), but where it is read as
       // float32: a vector, the vision stem's float32 matrices, a vision linear quantized at load from float32 rows.
-      if (dt == FLYX_DT_F8E4M3 && w.t->ndim >= 2 && !vision_f32.count(i) && !vision_lin_w.count(i))
+      // An expert stack keeps its codes exact in bf16, its scale applied after the float32 product (moe.cu).
+      if (dt == FLYX_DT_F8E4M3 && w.t->ndim == 2 && !vision_f32.count(i) && !vision_lin_w.count(i))
         for (double& x : *data) x = flyx::ops::round_bf16(x);
       const auto stacked = held.find(i);
       if (stacked != held.end()) {

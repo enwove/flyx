@@ -267,7 +267,9 @@ inline void quantize_row_q8_0(const float* src, int K, int K_pad, uint8_t* paylo
     const float inv = d > 0.f ? 1.f / d : 0.f;
     scales[b] = dh_bits;
     for (int e = 0; e < 32; ++e) {
-      const int q = std::clamp(static_cast<int>(std::nearbyint(v[e] * inv)), -127, 127);
+      // A NaN (an F8_E4M3 weight's 0x7F / 0xFF code) has no integer: it becomes 0, the block's scale set by the rest.
+      const float x = std::nearbyint(v[e] * inv);
+      const int q = std::isnan(x) ? 0 : static_cast<int>(std::clamp(x, -127.f, 127.f));
       payload[32 * b + e] = static_cast<uint8_t>(static_cast<int8_t>(q));
     }
   }
