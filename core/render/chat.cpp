@@ -467,8 +467,8 @@ struct ChatTemplate::Impl {
 
   // The generation prompt, from a one-message conversation rendered with and without it: what the template appends
   // to open the reply.  The conversation ends where `text` ends with it.  After tool results a template may open the
-  // reply otherwise (Gemma 4: the reply goes on in the model's turn, its thought reopened): there the conversation
-  // ends where it does rendered without one, if the rest is the template's own text.
+  // reply otherwise (Gemma 4: the reply goes on in the model's turn, its thought reopened or nothing written at all):
+  // there the conversation ends where it does rendered without one, if the rest (if any) is the template's own text.
   std::optional<size_t> probe_conversation_end(const Conversation& conv, const RenderedChat& rendered,
                                                bool* in_reasoning) const {
     const std::vector<ojson>& tools = conv.tools;
@@ -523,8 +523,8 @@ struct ChatTemplate::Impl {
     if (!end && literal_tail && !conv.msgs.empty() && conv.msgs.back().role == "tool") {
       RenderedChat without;
       std::string ignored;
-      if (render(conv, conv.msgs.size(), false, &without, &ignored) && text.size() > without.text.size() &&
-          text.starts_with(without.text) && lit.back().begin <= without.text.size())
+      if (render(conv, conv.msgs.size(), false, &without, &ignored) && text.starts_with(without.text) &&
+          lit.back().begin <= without.text.size())
         end = without.text.size();
     }
     // Never scan untrusted message text if no probe matched: only check a trailing template literal.

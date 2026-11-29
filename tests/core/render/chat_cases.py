@@ -148,7 +148,7 @@ def expected(tok, template: str, messages, tools, thinking: bool) -> dict:
     end = len(full) - len(gen) if gen is not None and full.endswith(gen) else None
     if end is None and messages[-1]["role"] == "tool":  # a generation prompt of its own after tool results (Gemma 4)
         before = render(messages, False)
-        if len(full) > len(before) and full.startswith(before):
+        if full.startswith(before):  # an empty one too: the reply goes on with nothing written
             end, gen = len(before), full[len(before):]
     bounds, tried = [], 0
     for k in range(len(messages) - 1, 0, -1):
