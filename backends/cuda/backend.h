@@ -120,7 +120,8 @@ inline void destroy_side(SideStream& s) {
 //   strata_denom=N strata attention refines one pair of positions in N a row (default 16 with
 //                         a 2-bit copy, 64 with more; 0: none, the copy alone), at least strata_least=N pairs (32),
 //                         plus the last strata_recent=N positions, and at most strata_most=N pairs (256; 0: no
-//                         bound); strata_scan=cores, strata_grid=normal: measurement
+//                         bound); strata_scan=cores, strata_grid=normal: measurement; strata_cta2=0: a 2-bit
+//                         copy's scan a warp each, not on the CTA-packed kernel (same bits)
 //   strata_from=N         --kv-method auto: read the copy from position N on (overrides the engine's
 //                         target-only reference position)
 //   act_group=64|128|256  measurement: 8-bit inputs with one scale this many values (bench/quality/kld.cpp; with

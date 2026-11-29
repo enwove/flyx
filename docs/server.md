@@ -245,6 +245,7 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 | `strata_copy_chunks` | power of two, `1`..`64` | `16` | Stream a hosted StrataFlux copy through the copy ring in this many chunks of the scan's key splits at the full context (fewer at shorter ones): 170 MB of ring instead of 1.21 GB of whole-copy slots for Inkling-2-Mini at 1M positions, the same output bits. `1`: whole copies. |
 | `strata_compact` | `0` \| `1` | `0` | Pack 256-dim hosted 3-bit StrataFlux copies (24 words/pos instead of 26). |
 | `strata_scan` | `mma` \| `cores` | `mma` | Tensor-core (`mma`) vs FP32 (`cores`, measurement) StrataFlux scan. |
+| `strata_cta2` | `0` \| `1` | `1` | A 2-bit StrataFlux copy's tensor-core scan of a round's rows past one warp's eight columns (head dims 128 and 256) on the CTA-packed kernel, each key tile loaded once for all of them, as 3- and 4-bit copies always are; `0`: a warp each, re-reading the copy (the same output bits). |
 | `pageable_kv` | `auto` \| `on` \| `off` | `auto` | Spill tiered StrataFlux K/V overflow layers past the pinned host budget (WDDM non-local cap on Windows) into OS pageable RAM (`VirtualAlloc`/`mmap`) while keeping low-bit Strata copies and within-budget K/V layers pinned. |
 | `pinned_host_mb` | `N` (≥ 0) | unset (auto) | Override the pinned host K/V budget in MiB for `pageable_kv=auto` (unset: the DXGI non-local budget on Windows, unlimited on Linux). |
 | `strata_grid` | `range` \| `normal` | `range` | StrataFlux low-bit quantization grid mode. |

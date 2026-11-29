@@ -1565,6 +1565,21 @@ void test_inkling2_rel_strata() {
         CK(cudaFreeHost(const_cast<void*>(h)));
     }
 
+    // 6. The scan of the rows' columns on the CTA-packed kernel (2 bits: strata_cta2) and a warp each: the same bits.
+    {
+      Vec out[2];
+      for (bool cta2 : {false, true}) {
+        KernelOptions kopt{};
+        kopt.strata_cta2 = cta2;
+        Launch L = TL;
+        L.opt = &kopt;
+        attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
+                         q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
+        out[cta2] = down(d_out, size_t(c.rows) * q_dim);
+      }
+      expect_bits("rel_strata CTA-packed == a warp each " + tag, out[1], out[0]);
+    }
+
     cudaFree(P0);
     cudaFree(P);
     cudaFree(dK);

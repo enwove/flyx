@@ -155,6 +155,8 @@ struct KernelOptions {
                               // past the device's part of the K/V)
   int strata_grid = 0;        // the low-bit copy's grid (KvRef::grid)
   bool strata_mma = true;     // the copy's scan on tensor cores (false: the float32 kernel, for measurement)
+  bool strata_cta2 = true;    // ... a 2-bit copy's of rows over two warps' columns or more on the CTA-packed kernel
+                              // (head dims 128 and 256; false: a warp each), as 3 and 4 bits are.  Same bits
   bool stage_ahead = true;    // K/V in tiers: a cache's positions in host memory copied to its staging beside the
                               // layers before its attention, two stagings taking turns (flyx_seq::stage_begin)
   int stage_blocks = 4;       // ... by this many blocks (kv_stage): fewer leave the bus idle, more take SMs from the

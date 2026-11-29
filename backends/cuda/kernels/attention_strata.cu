@@ -2343,7 +2343,7 @@ template <int HD, int G, int BITS, bool Compact = false>
 void launch_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, int nkv, int rows, float scale,
                    const DevParams* P, const float* gate, int ld_gate, Out o, int ld_out, float* partial, int slots,
                    cudaStream_t st, bool cores, int from, cudaEvent_t second_ready, const DevParams* P_hot,
-                   RelStrata rel, const StrataChunks* chunks) {
+                   RelStrata rel, const StrataChunks* chunks, bool cta2) {
   k_strata_rotate_q<HD><<<dim3(rows, nh), HD, 0, st>>>(q, sc.qr);
   auto wait_for_copy = [&] {
     const cudaError_t status = cudaStreamWaitEvent(st, second_ready, 0);
@@ -2358,8 +2358,11 @@ void launch_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, in
     const int total_warps = (rows * G + 7) / 8;
     const int fs = subset ? offset : 0;
     const int ts = subset ? splits : 0;
-    if constexpr (BITS >= 3) {
-      if (rows >= 2 && total_warps >= 2) {
+    // The CTA-packed scan stages each tile once for its warps' columns (rows x query heads, 8 a warp): the same
+    // per-column arithmetic, key order and partials as a warp each.  2 bits: the head dims the models have (128,
+    // 256), the other shapes a warp each.
+    if constexpr (BITS >= 3 || HD == 128 || HD == 256) {
+      if (rows >= 2 && total_warps >= 2 && (BITS >= 3 || cta2)) {
         auto run_packed = [&](auto w_tag) {
           constexpr int W = decltype(w_tag)::value;
           prefer_shared_scan_mma_cta<HD, BITS, W, Compact>();
@@ -2473,22 +2476,22 @@ template <int HD, int G>
 bool by_bits(const float* q, KvRef kv, const StrataScratch& sc, int nh, int nkv, int rows, float scale,
              const DevParams* P, const float* gate, int ld_gate, Out o, int ld_out, float* partial, int slots,
              cudaStream_t st, bool cores, int from, cudaEvent_t second_ready, const DevParams* P_hot, RelStrata rel,
-             const StrataChunks* chunks) {
+             const StrataChunks* chunks, bool cta2) {
   switch (kv.bits) {
     case 2: launch_strata<HD, G, 2>(q, kv, sc, nh, nkv, rows, scale, P, gate, ld_gate, o, ld_out, partial, slots, st,
-                                    cores, from, second_ready, P_hot, rel, chunks);
+                                    cores, from, second_ready, P_hot, rel, chunks, cta2);
       return true;
     case 3:
       if constexpr (HD == 256) if (kv.words == 24) {
         launch_strata<HD, G, 3, true>(q, kv, sc, nh, nkv, rows, scale, P, gate, ld_gate, o, ld_out, partial, slots,
-                                      st, cores, from, second_ready, P_hot, rel, chunks);
+                                      st, cores, from, second_ready, P_hot, rel, chunks, cta2);
         return true;
       }
       launch_strata<HD, G, 3>(q, kv, sc, nh, nkv, rows, scale, P, gate, ld_gate, o, ld_out, partial, slots, st,
-                                    cores, from, second_ready, P_hot, rel, chunks);
+                                    cores, from, second_ready, P_hot, rel, chunks, cta2);
       return true;
     case 4: launch_strata<HD, G, 4>(q, kv, sc, nh, nkv, rows, scale, P, gate, ld_gate, o, ld_out, partial, slots, st,
-                                    cores, from, second_ready, P_hot, rel, chunks);
+                                    cores, from, second_ready, P_hot, rel, chunks, cta2);
       return true;
     default: return false;
   }
@@ -2519,10 +2522,10 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
   const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd);
   const int g = nh / nkv;
   bool ok = false;
-  const bool cores = !opts(L).strata_mma;
+  const bool cores = !opts(L).strata_mma, cta2 = opts(L).strata_cta2;
 #define FLYX_STRATA(HD_, G_) \
   if (hd == HD_ && g == G_) ok = by_bits<HD_, G_>(q, kv, sc, nh, nkv, rows, scale, P, gate, ld_gate, o, ld_out, partial, slots, L.st, \
-                                    cores, from, second_ready, hot_P, rel, chunks);
+                                    cores, from, second_ready, hot_P, rel, chunks, cta2);
   FLYX_STRATA(32, 1) FLYX_STRATA(32, 2) FLYX_STRATA(32, 3) FLYX_STRATA(32, 4)
   FLYX_STRATA(64, 1) FLYX_STRATA(64, 2) FLYX_STRATA(64, 3) FLYX_STRATA(64, 4)
   FLYX_STRATA(128, 1) FLYX_STRATA(128, 2) FLYX_STRATA(128, 3) FLYX_STRATA(128, 4)
