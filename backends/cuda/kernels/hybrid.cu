@@ -50,13 +50,15 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
   };
   const int n = __syncthreads_count(t < M && candidate(t));
   if (t == 0) {
-    // Host memory only where the table hands the CPU some: the bias (never above 0) cannot give it any elsewhere, so
-    // a visit the table keeps on the GPU crosses the link not at all.  The ticket and the bias load together.
+    // Host memory only where the table hands the CPU some: the online share (of 255, at most the table's take)
+    // cannot give it any elsewhere, so a visit the table keeps on the GPU crosses the link not at all.  The ticket
+    // and the share load together.
     int take = hybrid_take(n, a.take);
     if (take > 0) {
       const uint32_t ticket = a.box->ticket;
-      const int bias = a.bias ? a.bias[a.slot] : 0;
-      take = (ticket & ~kHybridRefused) == a.visit->gen ? take + bias : 0;
+      const int share = a.share ? int(a.share[a.slot]) : 255;
+      const int part = (n * share + 128) >> 8;
+      take = (ticket & ~kHybridRefused) == a.visit->gen ? (part < take ? part : take) : 0;
     }
     s_take = take <= 0 ? 0 : take < n ? (take < kHybridMaxJobs ? take : kHybridMaxJobs) : n;
   }

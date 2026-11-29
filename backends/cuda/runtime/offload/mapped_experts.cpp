@@ -741,41 +741,45 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     return;
   }
   const char* isa_name = isa == CpuIsa::avx512 ? "AVX-512" : isa == CpuIsa::avx2 ? "AVX2" : "scalar";
+  // The table a visit's take stays within, and the online share's start (of 255): by default every candidate within
+  // reach and half of them at first; a share asked for, that share and all of it; the measured tables, all of them.
   const int share = std::min(o.expert_hybrid_share, 100);
-  if (share >= 0) {
-    // A share of a visit's candidates, 50% by default: the share that decoded fastest on PCIe 5.0, 4.0 and 3.0 links,
-    // plain and drafted, for Q2_K_XL's and IQ3_XXS's types (weight-offload.md); the online take only lowers it.
-    const HybridTake take = hybrid_share_take(share * 10);
+  int start = 255;
+  if (share >= 0 || share == -1) {
+    const HybridTake take = hybrid_share_take(share >= 0 ? share * 10 : 1000);
     for (auto& layer : pairs_)
       if (layer.cpu_ok) layer.hybrid_take[0] = layer.hybrid_take[1] = take;
+    if (share == -1) start = 128;
   } else {
     measured_takes(model, isa);
   }
-  // The online take: a bias a layer and row class, which the workers tune from each visit's wait (HybridPool::tune),
-  // so the CPU takes what it finishes in time under the load it has, from the tables' measure.
-  void* bias = nullptr;
-  CK(cudaHostAlloc(&bias, kHybridSlots, cudaHostAllocMapped));
-  std::memset(bias, 0, kHybridSlots);
-  hybrid_bias_.host = static_cast<int8_t*>(bias);
+  // The online take: a share of a visit's candidates, a layer and row class each, which the workers tune from each
+  // visit's wait (HybridPool::tune): more while the CPU answers before the GPU looks, less while the GPU waits.
+  void* shares = nullptr;
+  CK(cudaHostAlloc(&shares, kHybridSlots, cudaHostAllocMapped));
+  std::memset(shares, start, kHybridSlots);
+  hybrid_share_.host = static_cast<uint8_t*>(shares);
   void* device = nullptr;
-  CK(cudaHostGetDevicePointer(&device, bias, 0));
+  CK(cudaHostGetDevicePointer(&device, shares, 0));
   int index = 0;
   for (auto& layer : pairs_)
     if (layer.cpu_ok && index < kHybridSlots / 2) {
-      layer.hybrid_bias = static_cast<const volatile int8_t*>(device);
+      layer.hybrid_share = static_cast<const volatile uint8_t*>(device);
       layer.hybrid_index = index++;
     }
-  hybrid_->tune(hybrid_bias_.host);
-  if (verbose_ && share >= 0)
-    std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s), %d%% of a visit's host experts "
-                         "(expert_hybrid_share), the take tuned online below it\n",
-                 hybrid_->threads(), isa_name, share);
+  hybrid_->tune(hybrid_share_.host, start);
+  if (verbose_ && share == -1)
+    std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s), a share of a visit's host experts tuned "
+                         "online from half\n", hybrid_->threads(), isa_name);
+  else if (verbose_ && share >= 0)
+    std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s), at most %d%% of a visit's host experts "
+                         "(expert_hybrid_share), tuned online below it\n", hybrid_->threads(), isa_name, share);
   else if (verbose_)
     std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s), the measured take tuned online below "
                          "it\n", hybrid_->threads(), isa_name);
 }
 
-// expert_hybrid_share=-1: what pays, measured.  For each gate|up shape the CPU takes, on one of its layers, a round's
+// expert_hybrid_share=-2: what pays, measured.  For each gate|up shape the CPU takes, on one of its layers, a round's
 // visit with the GPU alone against with some of its host experts handed over, for rounds of one row and of
 // kHybridTakeWideRows; from the cache where this machine measured these shapes before (expert_hybrid_cache), else
 // measured and kept there.  The layers take their shape's tables and values, and their histograms the expected-gain

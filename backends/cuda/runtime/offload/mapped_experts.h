@@ -37,7 +37,8 @@ struct MappedExpertPair {
   // The hybrid cold experts (expert_hybrid, weight-offload.md): [n_experts] by physical slot, the CPU's workers can
   // read every page of the expert's gate|up (ExpertAddressSpace::cpu_readable); null where this layer hands the CPU
   // none.  How many of a visit's candidates the CPU takes, by their count: for rounds of fewer than four rows and of
-  // four or more (hybrid_take_for): a share (option expert_hybrid_share, 50% by default) or measured at load (-1).
+  // four or more (hybrid_take_for): every candidate (the default), a share (option expert_hybrid_share) or measured at
+  // load (-2); the online share takes part of it.
   const uint8_t* cpu_ok = nullptr;
   HybridTake hybrid_take[2];
   const HybridTake& hybrid_take_for(int rows) const { return hybrid_take[rows >= kHybridTakeWideRows]; }
@@ -49,9 +50,9 @@ struct MappedExpertPair {
   bool hybrid_pays_for(int rows) const {
     return !hybrid_pays || hybrid_pays[rows >= kHybridTakeWideRows].load(std::memory_order_relaxed);
   }
-  // The online take's bias the GPU reads (mapped host memory; null: the table's take alone) and this layer's slots
+  // The online take's share the GPU reads (mapped host memory; null: the table's take alone) and this layer's slots
   // in it, a row class each.
-  const volatile int8_t* hybrid_bias = nullptr;
+  const volatile uint8_t* hybrid_share = nullptr;
   int hybrid_index = 0;
   int hybrid_slot(int rows) const { return 2 * hybrid_index + (rows >= kHybridTakeWideRows); }
   // The gate|up block scales the CPU reads: the mapped plane, or a host copy of a plane small enough to sit in device
@@ -118,7 +119,7 @@ private:
   // The CPU's take on the layer for rounds of `rows` rows, measured (mapped_experts.cpp); note: what it measured.
   HybridTake calibrate_take(flyx_bmodel* model, const MappedExpertPair& layer, int rows, HybridValue* value,
                             std::string* note);
-  // expert_hybrid_share=-1: every hybrid layer's tables measured, or this machine's from the cache (start_hybrid).
+  // expert_hybrid_share=-2: every hybrid layer's tables measured, or this machine's from the cache (start_hybrid).
   void measured_takes(flyx_bmodel* model, CpuIsa isa);
   void publish_residency(std::pair<int, int> pair, Histogram& h) const;
   bool record_decode(Histogram& h);
@@ -145,13 +146,13 @@ private:
   std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   std::mutex mutex_;
   std::atomic<int> max_rows_{0};
-  // The online take's bias (kHybridSlots bytes of mapped host memory, HybridPool::tune): freed after the pool's workers.
-  struct HostBias {
-    int8_t* host = nullptr;
-    ~HostBias() {
+  // The online take's shares (kHybridSlots bytes of mapped host memory, HybridPool::tune): freed after the pool's workers.
+  struct HostShare {
+    uint8_t* host = nullptr;
+    ~HostShare() {
       if (host) cudaFreeHost(host);
     }
-  } hybrid_bias_;
+  } hybrid_share_;
   std::unique_ptr<HybridPool> hybrid_;
   // Host copies of small scale planes in device memory, for the CPU's workers: rank_experts moves experts between
   // slots in them too, so promote takes them again before the workers resume.

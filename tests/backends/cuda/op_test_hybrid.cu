@@ -186,15 +186,15 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   const int stride = cpu_gate_up_stride(dtype), blocks = K / 256;
   const size_t payload_bytes = size_t(E) * N * blocks * stride, scale_bytes = size_t(E) * N * blocks * 2;
   HybridPool pool(2, cpu_gate_up_isa());
-  int8_t* held_host = nullptr;  // held: the online bias, in mapped host memory as the pool keeps it
-  const volatile int8_t* held_bias = nullptr;
+  uint8_t* held_host = nullptr;  // held: the online share, in mapped host memory as the pool keeps it
+  const volatile uint8_t* held_share = nullptr;
   if (mode == HybridMode::held) {
     CK(cudaHostAlloc(reinterpret_cast<void**>(&held_host), kHybridSlots, cudaHostAllocMapped));
-    std::memset(held_host, 0, kHybridSlots);
-    held_host[3] = -kHybridMaxJobs;
+    std::memset(held_host, 255, kHybridSlots);
+    held_host[3] = 0;
     void* device = nullptr;
     CK(cudaHostGetDevicePointer(&device, held_host, 0));
-    held_bias = static_cast<const volatile int8_t*>(device);
+    held_share = static_cast<const volatile uint8_t*>(device);
   }
   constexpr size_t kPage = 4096;
   for (auto [base, bytes] : {std::pair{static_cast<const uint8_t*>(w.blk.data), payload_bytes},
@@ -259,7 +259,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     a.cpu_ok = cpu_ok;
     a.take = hybrid_share_take(500);
     if (mode == HybridMode::held) {
-      a.bias = held_bias;
+      a.share = held_share;
       a.slot = 3;
     }
     a.q8_a = sc.q8_a;
@@ -393,29 +393,29 @@ void hybrid_awake_case() {
 }  // namespace
 
 void test_hybrid_gate_up() {
-  // The online take's controller: a slow answer lowers a slot's bias by 1, a late one by 2 (and doubles its probe
-  // interval); kEarlyVisits answers in time give 1 back, up to the table's take and never past it; a bias below 0 with
-  // no answer for its interval is tried 1 higher; the bias stays within -kHybridMaxJobs and 0; other slots untouched.
+  // The online take's controller: kEarlyVisits answers in time raise a slot's share by kStep, a slow one lowers it by
+  // kStep, a late one by a quarter (and doubles its probe interval); a share with no answer for its interval is tried
+  // kStep higher; shares stay within 0 and 255; other slots untouched.
   {
-    HybridTuner t;
+    HybridTuner t(128);
     constexpr int64_t ms = 1000000;
-    int bias = 0, raised = 0;
-    for (int i = 0; i < HybridTuner::kEarlyVisits; ++i) raised += t.measured(5, 0, i * ms, &bias);
-    const bool capped = raised == 0 && t.bias(5) == 0;  // early answers at the table's take: no more
-    const bool slow = t.measured(5, HybridTuner::kSlowNs + 1, 10 * ms, &bias) && t.bias(5) == -1;
-    const bool late = t.measured(5, kHybridWaitedLate, 11 * ms, &bias) && t.bias(5) == -3;
-    for (int i = 0; i < HybridTuner::kEarlyVisits; ++i) raised += t.measured(5, 0, (12 + i) * ms, &bias);
-    const bool back = raised == 1 && t.bias(5) == -2;  // answers in time again: one back, the probe interval 50 ms
-    const bool wait = t.probe(60 * ms).empty();
-    const auto probed = t.probe(69 * ms);
-    const bool probe = probed.size() == 1 && probed[0] == std::pair{5, -1} && t.bias(5) == -1 && t.bias(4) == 0;
-    for (int i = 0; i < 12; ++i) t.measured(6, kHybridWaitedLate, (200 + i) * ms, &bias);
-    for (int i = 0; i < 12 * HybridTuner::kEarlyVisits; ++i) t.measured(7, 0, (300 + i) * ms, &bias);
-    const bool bounded = t.bias(6) == -kHybridMaxJobs && t.bias(7) == 0;
-    check(capped && slow && late && back && wait && probe && bounded && t.stats().late == 13 && t.stats().slow == 1 &&
-              t.stats().high == 0,
-          "HybridTuner: slow and late answers lower the take, answers in time give it back up to the table's, an idle "
-          "low bias is probed");
+    constexpr int step = HybridTuner::kStep;
+    int share = 0, raised = 0;
+    for (int i = 0; i < HybridTuner::kEarlyVisits; ++i) raised += t.measured(5, 0, i * ms, &share);
+    const bool up = raised == 1 && t.share(5) == 128 + step && share == 128 + step;  // the CPU kept ahead: more
+    const bool slow = t.measured(5, HybridTuner::kSlowNs + 1, 10 * ms, &share) && t.share(5) == 128;
+    const bool late = t.measured(5, kHybridWaitedLate, 11 * ms, &share) && t.share(5) == 128 - 32;
+    for (int i = 0; i < HybridTuner::kEarlyVisits - 1; ++i) raised += t.measured(5, 0, (12 + i) * ms, &share);
+    const bool streak = raised == 1 && t.share(5) == 96;  // a slow or late answer restarts the streak
+    const bool wait = t.probe(60 * ms).empty();  // the late answer doubled its interval to 100 ms
+    const auto probed = t.probe(120 * ms);
+    const bool probe = probed.size() == 1 && probed[0] == std::pair{5, 96 + step} && t.share(4) == 128;
+    for (int i = 0; i < 40; ++i) t.measured(6, kHybridWaitedLate, (200 + i) * ms, &share);
+    for (int i = 0; i < 40 * HybridTuner::kEarlyVisits; ++i) t.measured(7, 0, (300 + i) * ms, &share);
+    const bool bounded = t.share(6) == 0 && t.share(7) == 255;
+    check(up && slow && late && streak && wait && probe && bounded && t.stats().late == 41 && t.stats().slow == 1 &&
+              t.stats().low == 0 && t.stats().high == 255,
+          "HybridTuner: answers in time raise a slot's share, slow and late ones lower it, an idle one is probed");
   }
   // A visit's generation: 31 bits from 1, wrapping past 0x7fffffff to 1; its refusal never equals it.
   {

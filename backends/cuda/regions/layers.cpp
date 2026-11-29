@@ -1683,7 +1683,7 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   a.experts = f.n_experts;
   a.cpu_ok = f.mapped->cpu_ok;
   a.take = f.mapped->hybrid_take_for(ps.rows);
-  a.bias = f.mapped->hybrid_bias;
+  a.share = f.mapped->hybrid_share;
   a.slot = f.mapped->hybrid_slot(ps.rows);
   a.q8_a = sc.q8_a;
   a.q8_d = sc.q8_d;

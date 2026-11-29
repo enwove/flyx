@@ -917,8 +917,10 @@ void env_aliases() {
   const KernelOptions given = resolved("sc_cluster=1,warm=0,side_companion=0", empty).kernels;
   require(given.sc_cluster == 1 && given.warm == 0 && !given.side_companion, "options beside empty variables");
 
-  // expert_hybrid_share as docs/server.md has it: -1 (the measured take) or a percent from 0 to 100 (50 the default).
-  for (const auto& [text, want] : {std::pair{"expert_hybrid_share=-1", -1}, std::pair{"expert_hybrid_share=0", 0},
+  // expert_hybrid_share as docs/server.md has it: -1 (the online share, the default), -2 (the measured take) or a
+  // percent from 0 to 100.
+  for (const auto& [text, want] : {std::pair{"expert_hybrid_share=-1", -1}, std::pair{"expert_hybrid_share=-2", -2},
+                                   std::pair{"expert_hybrid_share=0", 0},
                                    std::pair{"expert_hybrid_share=100", 100}}) {
     BackendOptions o;
     o.expert_hybrid_share = 7;
@@ -929,7 +931,7 @@ void env_aliases() {
   // The options' own values: strict.
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "expert_hybrid_share=101",
-                          "expert_hybrid_share=-2", "expert_hybrid_share="}) {
+                          "expert_hybrid_share=-3", "expert_hybrid_share="}) {
     BackendOptions o;
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);

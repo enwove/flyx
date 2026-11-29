@@ -21,31 +21,33 @@
 
 namespace flyx::cuda {
 
-// The online take's controller (HybridPool::tune), a bias a slot (a layer and row class): pure, the times given, so
-// the tests drive it.  A late or refused answer takes 2 from its slot's bias, an answer the GPU waited more than
-// kSlowNs for takes 1, and kEarlyVisits answers in a row there before the GPU looked give 1 back, up to the table's
-// take and never past it: the table, measured with the CPU's reads beside the GPU's, says what pays (on a fast link
-// an early answer does not: handing more lost 1.2 to 2% on PCIe 5.0 x16), the bias how much less a busy CPU can do.
-// A bias below 0 that leaves its slot no answer to measure for a while (kProbeMinMs, doubling up to
-// kProbeMaxMs while it stays late) is tried 1 higher.  Biases stay within -kHybridMaxJobs and 0.
+// The online take's controller (HybridPool::tune), a share a slot (a layer and row class; of 255, the part of a visit's
+// candidates the CPU takes within its table's take): pure, the times given, so the tests drive it.  The best share is
+// where the CPU's part of a visit ends as the GPU's does: on rented RTX 5070 Tis 50% on PCIe 5.0 x16 with 5 workers,
+// 75 to 100% on 4.0 x16 with 15 and on 3.0 x4 with 4 (weight-offload.md).  So kEarlyVisits answers in a row the GPU
+// waited at most kSlowNs for raise the share by kStep, an answer it waited longer for lowers it by kStep, and a late
+// or refused one by a quarter (at least kStep).  A share that leaves its slot no answer to measure for a while
+// (kProbeMinMs, doubling up to kProbeMaxMs while it stays late) is tried kStep higher.  Shares stay within 0 and 255.
 class HybridTuner {
  public:
   struct Stats {
     uint64_t visits = 0, late = 0, slow = 0, raised = 0, lowered = 0, probes = 0;
-    int low = 0, high = 0;  // the lowest and highest bias any slot reached
+    int low = 255, high = 0;  // the lowest and highest share any slot reached
   };
   static constexpr uint32_t kSlowNs = 20000;
-  static constexpr int kEarlyVisits = 8, kProbeMinMs = 50, kProbeMaxMs = 2000;
-  // An answer's wait at `now_ns` for `slot`: true where its bias changed, to *bias.
-  bool measured(int slot, uint32_t waited_ns, int64_t now_ns, int* bias);
-  // The slots a probe raises at `now_ns`, with their new biases.
+  static constexpr int kEarlyVisits = 8, kStep = 16, kProbeMinMs = 50, kProbeMaxMs = 2000;
+  // Every slot's share before its first answer.
+  explicit HybridTuner(int start = 255);
+  // An answer's wait at `now_ns` for `slot`: true where its share changed, to *share.
+  bool measured(int slot, uint32_t waited_ns, int64_t now_ns, int* share);
+  // The slots a probe raises at `now_ns`, with their new shares.
   std::vector<std::pair<int, int>> probe(int64_t now_ns);
-  int bias(int slot) const { return slot >= 0 && slot < kHybridSlots ? tune_[slot].bias : 0; }
+  int share(int slot) const { return slot >= 0 && slot < kHybridSlots ? tune_[slot].share : 0; }
   const Stats& stats() const { return stats_; }
 
  private:
   struct Tune {
-    int bias = 0, early = 0;
+    int share = 255, early = 0;
     bool used = false;
     int64_t last_ns = 0, probe_ms = kProbeMinMs;
   };
@@ -81,10 +83,10 @@ class HybridPool {
   // Seconds the workers take for one visit's jobs (as a mailbox carries them), timed `repeat` times: the calibration
   // of the share the CPU takes (mapped_experts.cpp).  The box is the caller's, in ordinary memory, not added.
   double time_visit(HybridMailbox* box, int repeat);
-  // The online take: `bias` (kHybridSlots bytes the GPU's publish reads, HybridPublish::bias), tuned by a HybridTuner
-  // from each visit's wait as the next one starts (HybridMailbox::waited_ns).  Null: the take stays the table's.
-  // Before any visit (the calibration runs without it).
-  void tune(volatile int8_t* bias);
+  // The online take: `share` (kHybridSlots bytes the GPU's publish reads, HybridPublish::share), every slot `start` at
+  // first, tuned by a HybridTuner from each visit's wait as the next one starts (HybridMailbox::waited_ns).  Null: the
+  // take stays the table's.  Before any visit (the calibration runs without it).
+  void tune(volatile uint8_t* share, int start);
   HybridTuner::Stats tune_stats() const;
 
   static constexpr int kAwakeMs = 50;
@@ -97,7 +99,7 @@ class HybridPool {
     uint32_t gen = 0;  // the last visit started from it, and its slot: the wait the GPU records for it
     int slot = -1;
   };
-  void set_bias(int slot, int bias);  // under lead_mu_
+  void set_share(int slot, int share);  // under lead_mu_
   struct Plane {
     const uint8_t* base = nullptr;
     size_t pages = 0, granule = 0;
@@ -142,8 +144,8 @@ class HybridPool {
   std::atomic<int> helpers_waiting_{0};
   std::mutex visit_mu_;
   std::condition_variable visit_cv_;
-  // The online take (tune): the GPU's bias array, the lead's state a slot, and their counts.
-  volatile int8_t* bias_ = nullptr;
+  // The online take (tune): the GPU's share array, the lead's state a slot, and their counts.
+  volatile uint8_t* share_ = nullptr;
   HybridTuner tuner_;  // under lead_mu_
   mutable std::mutex stats_mu_;
   HybridTuner::Stats stats_;  // tuner_'s, for tune_stats

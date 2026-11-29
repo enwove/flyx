@@ -2063,7 +2063,7 @@ struct HybridPublish {
   HybridTake take;  // how many of a visit's candidates the CPU takes, by their count
   // The online bias (mapped host memory the CPU's pool tunes, HybridPool::tune; null: none) and this layer's and row
   // class's slot in it: added to the table's take, the sum clamped to [0, the candidates, kHybridMaxJobs].
-  const volatile int8_t* bias = nullptr;
+  const volatile uint8_t* share = nullptr;
   int slot = 0;
   const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
   const float* q8_d = nullptr;
