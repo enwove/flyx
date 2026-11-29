@@ -2396,6 +2396,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     if (!same_target(plans[0], plans[i])) return fail("launch_batch: plans that run different target nodes");
     if (plans[i]->tree || plans[i]->adaptive() || relaxed(gens[i]))
       return fail("launch_batch: tree, adaptive, and relaxed rounds run alone");
+    if (plans[i]->width + 1 > FLYX_MAX_ROWS)
+      return fail("launch_batch: a round of more than FLYX_MAX_ROWS rows runs alone");
     rows += plans[i]->width + 1;
   }
   // Up to the rows a sequence's own buffers hold (m->wide_rows: FLYX_MAX_WIDE_ROWS where wide rounds are on), every

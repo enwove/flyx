@@ -498,8 +498,9 @@ void run_batch(const BatchPass& bp) {
   // per-sequence hc_wide/hc_norm buffers; fail loudly if that invariant is ever relaxed without updating slice().
   if (bp.seq[0].s->m->need.hc_streams > 0)
     throw std::runtime_error("run_batch: hyper-connection models must be serialized by launch_batch");
-  // Drafting: batch sequences drafting on the same MtpBlock (lockstep) or DFlashBlock (grouped up to FLYX_MAX_ROWS)
-  // so drafter weights are shared across sessions; other drafters and given-draft nodes run per sequence.
+  // Drafting: batch sequences drafting on the same MtpBlock or Eagle4Block (lockstep chains) or DFlashBlock (grouped up
+  // to FLYX_MAX_ROWS) so drafter weights are shared across sessions; other drafters and given-draft nodes run per
+  // sequence.
   const MtpBlock* mtp_blk = nullptr;
   const DFlashBlock* dflash_blk = nullptr;
   const Eagle4Block* e4_blk = nullptr;

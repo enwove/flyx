@@ -57,8 +57,10 @@ extern "C" {
  * ABI 83: flyx_seq_size::pinned and optional flyx_backend_api::host_pinned (the page-locked memory a session takes, and
  *         what the process holds and may hold in all).
  * ABI 84: flyx_open_options::file_reads (flyx_file_reads: the core's unbuffered reads of the model file at load).
- * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused). */
-#define FLYX_BACKEND_ABI_VERSION 85u
+ * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused).
+ * ABI 86: flyx_backend_api::launch_batch's rows in all up to the widest round of given drafts the backend lowers
+ *         (FLYX_MAX_WIDE_ROWS at most), each sequence's round at most FLYX_MAX_ROWS rows. */
+#define FLYX_BACKEND_ABI_VERSION 86u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -70,7 +72,8 @@ extern "C" {
 #define FLYX_MAX_ROWS 16       /* rows in one round: the anchor plus up to 15 drafts */
 #define FLYX_DSPINE_MAX_TOPK 16 /* the head's candidates DSpine's walk scores a row, at most (ABI 51) */
 /* Rows of a round whose drafts are given (a lookup round, ABI 36), where the backend lowers such plans: a copy of
- * the context verified up to 63 drafts at once.  A round result holds this many tokens. */
+ * the context verified up to 63 drafts at once; and of a round of several sequences there (launch_batch, ABI 86).
+ * A round result holds this many tokens. */
 #define FLYX_MAX_WIDE_ROWS 64
 #define FLYX_MAX_STOP_IDS 8
 #define FLYX_MAX_STOP_BUCKETS 8 /* sorted verify checkpoints in an adaptive round plan */
@@ -1657,13 +1660,15 @@ typedef struct flyx_backend_api {
   int (*snapshot_load)(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);
   /* One round of several sequences (ABI 21): sequence i runs
    * round plan plans[i] with gens[i], its rows after sequence i - 1's, at most
-   * FLYX_MAX_ROWS rows in all; the plans may differ in their drafter and
-   * width only.  Each sequence gets what launch(plans[i], seqs[i], gens[i])
-   * gives it, read with read(); the weights are read once for all of them.
-   * Returns without waiting.  It fails only before any sequence's round
-   * went out (the caller launches a refused batch's rounds again one by
-   * one): a sequence whose round fails after another's went out reports
-   * that failure at its read, after its rounds before. */
+   * FLYX_MAX_ROWS rows a sequence; in all FLYX_MAX_ROWS, or where the backend
+   * lowers rounds of more given drafts, as many rows as the widest of them
+   * (ABI 86; at most FLYX_MAX_WIDE_ROWS).  The plans may differ in their
+   * drafter and width only.  Each sequence gets what launch(plans[i], seqs[i],
+   * gens[i]) gives it, read with read(); the weights are read once for all of
+   * them.  Returns without waiting.  It fails only before any sequence's
+   * round went out (the caller launches a refused batch's rounds again one by
+   * one): a sequence whose round fails after another's went out reports that
+   * failure at its read, after its rounds before. */
   int (*launch_batch)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                       int32_t n);
   /* Host memory the device copies to and from at the bus's speed (ABI 22):
