@@ -598,6 +598,31 @@ void Engine::log_memory_plan(int asked_ctx) const {
               "checkpoints)",
               opt_.max_ctx, dev, dev, gb(budget_.session_host_bytes).c_str());
   }
+  // Positions read exactly past the GPU's part cross the bus every round, up to the switch (all of them without one).
+  if (const int dev = budget_.layout.device_positions; dev < opt_.max_ctx) {
+    if (flyx_seq_size sz{}; api_->seq_size(bm_, &budget_.layout, &sz) == 0 && sz.host_mapped > 0) {
+      const bool exact = budget_.layout.method == FLYX_KV_READ_ALL;
+      const int end = exact ? opt_.max_ctx : std::min(sz.strata_from, opt_.max_ctx);
+      if (end > dev) {
+        const uint64_t round = sz.host_mapped / uint64_t(opt_.max_ctx - dev) * uint64_t(end - dev);
+        log::info("flyx: a round reads the K/V of positions %d to %d over the bus while it reads them exactly: about "
+                  "%s a round at %d tokens", dev, end, gb(round).c_str(), end);
+        // The bus is some 16 times slower than the GPU's memory (an RTX 5060 Ti's PCIe 5.0 x8: about 26 GB/s against
+        // 448): a sixteenth of the weights over it makes a round twice as long as the weights alone make it.
+        constexpr uint64_t kBusSlower = 16;
+        if (const uint64_t weights = budget_.weights.bytes(); weights > 0 && round >= weights / kBusSlower) {
+          if (exact)
+            log::warn("flyx: that is %.0f%% of the %s of weights a round reads from the GPU: decoding past %d tokens "
+                      "runs much slower (--kv-method auto reads the K/V past the GPU's part through a low-bit copy)",
+                      100.0 * double(round) / double(weights), gb(weights).c_str(), dev);
+          else
+            log::warn("flyx: that is %.0f%% of the %s of weights a round reads from the GPU: decoding from %d to %d "
+                      "tokens runs much slower than past %d (--backend-opt strata_from=N switches at N)",
+                      100.0 * double(round) / double(weights), gb(weights).c_str(), dev, end, end);
+        }
+      }
+    }
+  }
   if (opt_.ctx_max && model_->trained_ctx() <= 0)
     log::info("flyx: --ctx max: the model's file names no context of its own; %d tokens at most",
               kCtxMaxUnnamed);
