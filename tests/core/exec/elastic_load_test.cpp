@@ -549,6 +549,28 @@ int main(int argc, char** argv) {
           "plain decoding loads at the same split and gives the same tokens: " + err);
   }
 
+  // Where host memory, not the GPU, stops the elastic fit (no RAM left beside --ram-reserve for the experts that would
+  // leave the device), the error says so.
+  {
+    reset_hooks();
+    g_expert_caps = true;
+    g_allocator_experts = 6;  // the device refuses more than six experts per layer
+    g_total_vram = 12ull << 30;
+    g_free_vram = g_target_bytes + (512ull << 20) + 4 * (64ull << 20) +
+                  plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    EngineOptions eo;
+    eo.prefill_chunk = 128;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 128;
+    eo.speculative = false;
+    eo.drafter = "none";
+    eo.ram_reserve = int64_t(os::system_memory().available);  // nothing left for weights off the GPU
+    Engine e;
+    err.clear();
+    check(!e.load(model, eo, &err) && err.find("Host memory limits it too") != std::string::npos,
+          "where host memory stops the fit, the error names it: " + err);
+  }
+
   // Exactly 32 decimal GB after the plain target. Adding any drafter crosses the old precision threshold.
   const uint64_t target_file_bytes = g_file_bytes;
   auto threshold_device = [&] {

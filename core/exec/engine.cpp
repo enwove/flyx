@@ -1265,6 +1265,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
                 " rows: shorter ones could make its tokens differ from plain decoding's.";
       if (kept_split_for_drafter && plain_experts)
         *err += split_for_drafter(-1);
+      if (fitter.host_limited())
+        *err += " Host memory limits it too: the weights that would leave the GPU need more than the " +
+                std::to_string(fitter.last_host_room() >> 20) +
+                " MiB the available RAM leaves them (less --ram-reserve and the host reservation).";
       return false;
     }
     log::warn("flyx: tight VRAM during load (%s); retrying with: %s", attempt_err.c_str(),

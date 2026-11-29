@@ -29,8 +29,10 @@ class ResidencyFitter {
 
   template <class Probe, class Room, class Reclaim>
   std::optional<Caps> fit_weights(Caps before, Caps limits, bool retry, Probe probe, Room room, Reclaim reclaim) {
+    host_limited_ = false;
     for (int pass = 0; pass < 2; ++pass) {
       const uint64_t available = room();
+      host_room_ = available;
       bool host_limited = false;
       auto cap = fit(before, limits, retry, [&](Caps trial) {
         const auto estimate = probe(trial);
@@ -41,7 +43,10 @@ class ResidencyFitter {
         host_limited = true;
         return false;
       });
-      if (cap || !host_limited || pass) return cap;
+      if (cap || !host_limited || pass) {
+        host_limited_ = !cap && host_limited;
+        return cap;
+      }
       reclaim();
     }
     return std::nullopt;
@@ -72,7 +77,14 @@ class ResidencyFitter {
     return std::nullopt;
   }
 
+  // Whether the last fit_weights found no split because the host room held none of the GPU-fitting ones' host bytes,
+  // and that room.
+  bool host_limited() const { return host_limited_; }
+  uint64_t last_host_room() const { return host_room_; }
+
  private:
+  bool host_limited_ = false;
+  uint64_t host_room_ = 0;
   Caps backoff_{1, 1};
 };
 }  // namespace flyx::plan
