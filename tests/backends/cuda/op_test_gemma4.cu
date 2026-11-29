@@ -1,10 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Gemma 4's pieces against the float64 reference: a norm after a projection added to the residual and the layer's
-// scalar (norm_add), the embedding's scale (scale_rows), GELU's tanh form in the gated rows (swiglu), and attn_prep
-// on its global layers (v as k's projection, normed without a weight; proportional rotary from the table its bind
-// makes: a quarter of the head turned at the whole head's frequencies) and its sliding ones (v normed); its experts
-// (26B-A4B): the routed weights times each expert's scale (moe_route) and GELU (tanh) of the gate times up, on bf16,
-// Q8_0 and NVFP4 experts, gate and up of the last over scales of their own as GGML's NVFP4 stores them.
+// Gemma 4's pieces against their float64 references (ops/): E2B's and E4B's per-layer inputs (per_layer_inputs) and
+// their MLPs' per-layer gate (per_layer_gate); their assistants' clustered head (cluster_candidates, gather_logits,
+// map_ids); a norm after a projection added to the residual and the layer's scalar (norm_add); the embedding's scale
+// (scale_rows, on a stream and on a Launch); GELU's tanh form in the gated rows (swiglu); attn_prep on its global
+// layers (v as k's projection, normed without a weight; proportional rotary from the table its bind makes: a quarter
+// of the head turned at the whole head's frequencies) and its sliding ones (v normed); its experts (26B-A4B): the
+// routed weights times each expert's scale (moe_route) and GELU (tanh) of the gate times up, on bf16, Q8_0 and NVFP4
+// experts, gate and up of the last over scales of their own as GGML's NVFP4 stores them.
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "ops/activation/ref.h"

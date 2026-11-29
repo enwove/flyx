@@ -8,6 +8,8 @@
 //   cuda_op_test --filter inkling2_rel_attn         relative attention and its K/V preparation
 //   cuda_op_test --filter inkling2_moe              MoE routing, expert GEMMs and their dp4a configurations
 //   cuda_op_test --filter gpt_oss                   gpt-oss's experts, attention sinks and windows, YaRN
+//   cuda_op_test --filter gemma4                    Gemma 4's norms after projections, scales, GELU (tanh),
+//                                                   attn_prep, per-layer inputs, clustered head and experts
 //
 // Inputs are random; weights and caches go through bf16 on both sides, so
 // the remaining difference is float32 arithmetic (and bf16 activations in the
@@ -44,7 +46,7 @@ int main(int argc, char** argv) {
   if (argc != 1 && !filtered_test) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
-                 "gpt_oss]\n");
+                 "gpt_oss|gemma4]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -121,7 +123,7 @@ int main(int argc, char** argv) {
   test_attention(512, 128, 32, 4, 16, 300, true, 1e6);   // the 31B's verify rows
   test_attention(512, 128, 32, 4, 1, 3000, true, 1e6);   // the 31B's decode deep in the context
   test_attention(512, 128, 16, 1, 40, 100, true, 1e6);   // the 12B's prefill rows
-  test_attention(512, 128, 16, 2, 70, 200, true, 1e6);   // prefill rows: two 64-row blocks of the tensor-core kernel, G 8
+  test_attention(512, 128, 16, 2, 70, 200, true, 1e6);   // the 26B-A4B's prefill rows: two tensor-core blocks
   // No q/k norms (Llama) in MiniCPM5-1B's layer: 16 query heads on 2 KV heads of 128, the whole head
   // rotated.  100 rows give a block three heads, which the barrier standing in for the norm's sum keeps apart.
   test_attention(128, 128, 16, 2, 16, 300, true, 5e6, 0, false);   // verify rows
