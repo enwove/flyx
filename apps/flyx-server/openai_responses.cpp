@@ -288,6 +288,7 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
 
   Request in;
   in.label = "responses";
+  in.session_key = session_key(req, &body);
   const std::string thread = req.get_header_value("thread-id");
   if (!thread.empty()) in.conversation_id = "responses:" + thread;
   in.join_leading_system = true;

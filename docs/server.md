@@ -340,6 +340,7 @@ To load Inkling and discover its DSpark and vision projector companions, post `{
 | Auth failure | `401` (invalid/missing API key); `403` (remote client accessing local-only management endpoint without API key). |
 | Request superseded (same conversation retry) | Running request cancelled (`cancel_reason: "superseded"`). A legacy `/v1/completions` prompt never supersedes another request, nor is it superseded: raw text carries no conversation, so two clients sending the same or overlapping prompts each get their own reply. Anthropic queued/non-streaming returns `409` (`conflict_error`, `x-should-retry: false`); OpenAI Responses returns `status: "incomplete"` / `response.incomplete`. |
 | Client isolation headers | Claude Code session/subagent headers and Codex `thread-id` headers isolate independent threads even with identical prompt histories. |
+| Session affinity headers | A request naming its session (`x-flyx-session-id`, `x-session-id`, `x-claude-code-session-id`, `x-codex-session-id`, `x-conversation-id`, `thread-id`, then the body's `prompt_cache_key`) prefers the resident slot and checkpoints its session last used, and never takes or waits for another session's slot because their prompts match. See [Session affinity](#session-affinity). |
 | Default sampling | Each field inherits the CLI override, the model's mode-aware recommendation, verified checkpoint profile, flat file metadata, then a truncated fallback. Explicit request fields take priority. See [Sampling defaults](#sampling-defaults). |
 | Grammar enforcement | Enabled automatically when `tools` or `response_format` / `output_config.format` is set. Compiled once per tool/schema set and cached; checked after each speculative round with rollback on rejected tokens. |
 | Tools or a schema no grammar can be made from | `400` (`invalid_request_error`, the message beginning `reply grammar:`) when the request requires the grammar (`response_format`, `tool_choice` `required` or a named tool); with `tool_choice: auto` the request runs unconstrained and the server logs why. |
@@ -348,6 +349,40 @@ To load Inkling and discover its DSpark and vision projector companions, post `{
 | Server stopped serving before the request ran | `503` for a request still queued when the model is unloaded or switched, or that waited in the queue past `--queue-timeout`: send it again. |
 
 ---
+
+### Session affinity
+
+Without a session key, a request goes to the resident slot whose history its prompt continues furthest. Two agents
+that share a long system prompt and the same first question then look like one conversation: the second can take over
+or wait for the first's slot. A request that names its session keeps to that session's slots instead.
+
+The server reads the key from the first of these that holds a value: the headers `x-flyx-session-id`, `x-session-id`,
+`x-claude-code-session-id`, `x-codex-session-id`, `x-conversation-id` and `thread-id`, then the body field
+`prompt_cache_key` (OpenAI Chat Completions and Responses). `prompt_cache_key` comes last because a client may give one
+key to several conversations that share a prefix. A Claude Code subagent's `x-claude-code-agent-id` is part of the key,
+so a main agent and its subagents keep separate slots. Anthropic's `metadata.user_id` is not read: it names a user,
+who may run many conversations at once. The value is trimmed of spaces and tabs. A value longer than 512 bytes, or one
+with control characters, is ignored, and the next source is tried. The server keeps only a SHA-256 digest of the value,
+never the value itself. Logs (`-v`) and `GET /v1/telemetry` show the digest's first 8 hex digits.
+
+With a key, slot selection works as follows:
+
+1. The request continues the best slot its own key last ran, when the prompt continues that slot's history by the
+   usual test (it shares the history up to the end of the first user message, or most of the turns after the system
+   prompt).
+2. Otherwise, it can continue a slot no key ran, by the usual test. It can also continue another key's idle slot whose
+   whole history the prompt extends, such as a conversation resent under a new session id. Nothing of that
+   conversation is lost: its history is the start of this prompt.
+3. Otherwise, it takes a new slot while the slot ceiling (`--sessions`) and both byte budgets allow one.
+4. When all slots are taken, it takes the place of an idle slot. It prefers its own key's slot that shares its prefix,
+   then a keyless slot sharing the most, then the least recently used slot of other keys. Its own key's other slots go
+   last: they hold the conversation it is about to come back to. It never waits for a busy slot of another session.
+5. A conversation that outgrows its slot moves to a larger one, and the new slot stays its key's.
+
+Parked checkpoints are found by their tokens, and the snapshot cache keeps one snapshot per token prefix. A session's
+own parked checkpoint is therefore the one that holds the most of its prompt. A request without a key chooses exactly
+as before, whatever keys the slots hold. The key affects placement only. Replacing a running request for the same
+conversation still follows the conversation identity (Claude Code session and agent headers, Codex `thread-id`).
 
 ### Sampling defaults
 

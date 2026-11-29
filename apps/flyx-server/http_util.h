@@ -134,6 +134,16 @@ bool read_sampling(const ojson& body, bool thinking, apps::SamplingOverrides* ou
 // "stop": a string or a list of strings.
 bool read_stop(const ojson& v, std::vector<std::string>* out, std::string* err);
 
+// The session a request names, as Request::session_key: a digest of the client's value (never the value itself, which
+// can be a secret), from the first of these that holds one: the headers x-flyx-session-id, x-session-id,
+// x-claude-code-session-id, x-codex-session-id, x-conversation-id and thread-id, then the body's prompt_cache_key
+// (OpenAI's; a client can give one to several conversations, so it comes after the headers that name one).  A Claude
+// Code subagent's x-claude-code-agent-id is part of the key.  A value counts with its surrounding spaces and tabs
+// removed, when that leaves 1 to kMaxSessionValue bytes and no control characters.  "" when nothing names a session.
+// (Anthropic's metadata.user_id is not read: it names a user, who can hold many conversations at once.)
+inline constexpr size_t kMaxSessionValue = 512;
+std::string session_key(const httplib::Request& req, const ojson* body);
+
 // The model a request goes to (*out), or false with 503 answered when the server has none.
 bool serving(Server* s, httplib::Response& res, ModelHost::Served* out, bool anthropic = false);
 

@@ -15,6 +15,20 @@
 // With a SnapshotStore, a session that takes another
 // conversation keeps its own one's checkpoints there first, and every
 // session loads from it a snapshot that holds more of a prompt than it does.
+//
+// A request can name its session (Request::session_key, from a client's
+// session header): each slot remembers the key of the request it last ran.
+// Such a request continues the best of its own key's slots that its prompt
+// continues, before any other; it continues another key's slot only where it
+// extends that slot's whole history and the slot is idle (a conversation the
+// client resent under a new key), so two sessions with the same prompt so far
+// never take each other's slot or wait for it.  When it needs a slot and all
+// are taken, it takes its own key's idle slot that shares its prefix, else the
+// least recently used slot of other keys (or of none), its own key's other
+// slots last; it never waits for a busy sibling.  A request without a key
+// chooses as before, whatever keys the slots hold.  Parked checkpoints are
+// found by their tokens (one snapshot per prefix), so a session's own is the
+// one that holds the most of its prompt.
 #pragma once
 
 #include <cstdint>
@@ -41,9 +55,15 @@ class PrefixCache {
     bool busy = false;
     bool pressure = false;
     bool park = false;  // save the displaced conversation once the incoming prompt is known
+    std::string key;    // the request's session key (empty: none), as history() was given it
+    // Where a request with a key went: a slot its key last ran (continued, grown or reused), another key's slot
+    // whose whole history it continues, or any other (a new slot, or one that ran another key or none).
+    enum class Keyed { kNone, kOwn, kAdopted, kOther } keyed = Keyed::kNone;
   };
   // Find the history to tokenize against without allocating or changing the assignment of a sequence.
-  Session* history(const interfaces::RenderedChat& prompt, Choice* choice, uint64_t resume_assignment = 0) const;
+  // session_key: the request's (Request::session_key; empty: none).
+  Session* history(const interfaces::RenderedChat& prompt, Choice* choice, uint64_t resume_assignment = 0,
+                   const std::string& session_key = {}) const;
   Session* acquire(const plan::SessionPlan& plan, const std::vector<int32_t>& prompt,
                    const std::vector<interfaces::MediaSpan>& media, Choice* choice, std::string* err);
   int size() const { return static_cast<int>(slots_.size()); }
@@ -51,6 +71,7 @@ class PrefixCache {
   struct SlotInfo {
     int id = 0, tokens = 0, capacity = 0;
     uint64_t device_bytes = 0, host_bytes = 0;
+    std::string key;  // the session key of the request it last ran (empty: none)
   };
   std::vector<SlotInfo> slots() const;
   // Frees every session (idle unload), its checkpoints kept in the store first.
@@ -61,6 +82,7 @@ class PrefixCache {
     std::unique_ptr<Session> s;
     uint64_t used = 0;
     int id = 0;
+    std::string owner;  // the session key of the request it last ran (empty: none)
   };
   void cache_room(uint64_t pending_host, const SnapshotStore::Entry* restore = nullptr);
   Engine* e_;

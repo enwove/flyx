@@ -208,6 +208,12 @@ void Telemetry::finish(int id, RequestRecord r) {
   t.output_tokens += r.output_tokens;
   t.tool_calls += r.tool_calls;
   t.grammar_fixes += r.grammar_fixes;
+  if (r.keyed != RequestRecord::Keyed::kNone) {
+    ++t.keyed;
+    t.keyed_own += r.keyed == RequestRecord::Keyed::kOwn;
+    t.keyed_adopted += r.keyed == RequestRecord::Keyed::kAdopted;
+    t.keyed_other += r.keyed == RequestRecord::Keyed::kOther;
+  }
   recent_.push_front(std::move(r));
   if (recent_.size() > kRecent) recent_.pop_back();
 }

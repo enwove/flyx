@@ -138,6 +138,7 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
   if (!parse_json_object(req, res, &body)) return;
   Request in;
   in.label = "chat";
+  in.session_key = session_key(req, &body);
   std::string err;
   bool stream = false, include_usage = false;
   if (!body.contains("messages") || !messages_from_openai(body["messages"], &in.messages, &err))
@@ -242,6 +243,7 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
   Request in;
   in.label = "completion";
   in.chat = false;
+  in.session_key = session_key(req, &body);
   std::string err;
   bool stream = false, include_usage = false;
   if (!body.contains("prompt") || !body["prompt"].is_string())

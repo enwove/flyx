@@ -154,6 +154,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
   if (!parse_json_object(req, res, &body, true)) return;
   Request in;
   in.label = "messages";
+  in.session_key = session_key(req, &body);
   const std::string session = req.get_header_value("x-claude-code-session-id");
   if (!session.empty()) {
     // The length separates the two opaque values even if either contains a delimiter.

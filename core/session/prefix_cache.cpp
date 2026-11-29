@@ -2,6 +2,7 @@
 #include "core/session/prefix_cache.h"
 
 #include <algorithm>
+#include <tuple>
 
 namespace flyx {
 namespace {
@@ -63,41 +64,59 @@ std::vector<PrefixCache::SlotInfo> PrefixCache::slots() const {
   std::vector<SlotInfo> out;
   for (const Slot* slot : order) {
     const Session& s = *slot->s;
-    out.push_back({slot->id, static_cast<int>(s.resident_tokens()), s.capacity(), s.bytes().device, s.bytes().host});
+    out.push_back({slot->id, static_cast<int>(s.resident_tokens()), s.capacity(), s.bytes().device, s.bytes().host,
+                   slot->owner});
   }
   return out;
 }
 
-Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* choice, uint64_t resume_assignment) const {
+Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* choice, uint64_t resume_assignment,
+                              const std::string& key) const {
   *choice = {};
+  choice->key = key;
   auto continuation = [&](int i, std::string reason) -> Session* {
     const Slot& slot = slots_[size_t(i)];
     choice->busy = slot.s->in_use();
     choice->id = slot.id;
     choice->reason = std::move(reason);
+    if (!key.empty())
+      choice->keyed = slot.owner == key   ? Choice::Keyed::kOwn
+                      : slot.owner.empty() ? Choice::Keyed::kOther
+                                           : Choice::Keyed::kAdopted;
     return slot.s.get();
   };
-  // Best match by shared text with each session's published history.
-  int best = -1, sibling_slot = -1;
-  size_t best_len = 0;
-  for (size_t i = 0; i < slots_.size(); ++i) {
-    // A replaced prewarm may have completed passes without publishing any conversation history yet.
+  // A replaced prewarm may have completed passes without publishing any conversation history yet.
+  for (size_t i = 0; i < slots_.size(); ++i)
     if (slots_[i].used == resume_assignment)
       return continuation(static_cast<int>(i), "session " + std::to_string(slots_[i].id) + " (continues its prewarm)");
-    const auto& history = slots_[i].s->history_text();
-    const size_t c = common_rendered(prompt, history, slots_[i].s->history_images());
-    if (best < 0 || c > best_len) {
-      best = static_cast<int>(i);
-      sibling_slot = best;
-      best_len = c;
-    } else if (c == best_len) {
-      // A whole published history is a continuation even when a longer branch shares exactly that many bytes.
-      if (c > 0 && c == history.size() && c < slots_[best].s->history_text().size()) best = static_cast<int>(i);
-      const auto& sibling = slots_[sibling_slot];
-      if (!slots_[i].s->in_use() && (sibling.s->in_use() || slots_[i].used < sibling.used))
-        sibling_slot = static_cast<int>(i);
+  std::vector<size_t> shared(slots_.size());
+  for (size_t i = 0; i < slots_.size(); ++i)
+    shared[i] = common_rendered(prompt, slots_[i].s->history_text(), slots_[i].s->history_images());
+  // The best match by shared text with the published history of the slots `eligible` admits; and of the slots that
+  // share that much, the one to take the place of: an idle one first, then the least recently used.
+  struct Match {
+    int best = -1, sibling = -1;
+    size_t len = 0;
+  };
+  auto match = [&](auto&& eligible) {
+    Match m;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      if (!eligible(i)) continue;
+      const size_t c = shared[i];
+      if (m.best < 0 || c > m.len) {
+        m.best = m.sibling = static_cast<int>(i);
+        m.len = c;
+      } else if (c == m.len) {
+        // A whole published history is a continuation even when a longer branch shares exactly that many bytes.
+        if (c > 0 && c == slots_[i].s->history_text().size() && c < slots_[size_t(m.best)].s->history_text().size())
+          m.best = static_cast<int>(i);
+        const auto& sibling = slots_[size_t(m.sibling)];
+        if (!slots_[i].s->in_use() && (sibling.s->in_use() || slots_[i].used < sibling.used))
+          m.sibling = static_cast<int>(i);
+      }
     }
-  }
+    return m;
+  };
   // A request continues a session when it shares that session's history up to
   // the end of its first user message, or at least half of the history after the system instructions.
   // This also recognizes a follow-up when a new question made the template drop the
@@ -105,16 +124,54 @@ Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* ch
   // session's kept checkpoint is where it resumes).  Two conversations that
   // only share a system prompt (an agent and its sub-agent) get separate
   // sessions, so neither evicts the other's state while slots are free.
-  if (best >= 0) {
-    const auto& h = slots_[best].s->history_text();
-    const bool same_start = prompt.first_user_end > 0 && best_len >= prompt.first_user_end;
+  auto continues = [&](const Match& m) {
+    if (m.best < 0) return false;
+    const auto& h = slots_[size_t(m.best)].s->history_text();
+    const bool same_start = prompt.first_user_end > 0 && m.len >= prompt.first_user_end;
     const size_t root = prompt.system_end;
-    const bool shared_turns = best_len > root && best_len - root >= h.size() - best_len;
-    if (!h.empty() && (same_start || best_len == h.size() || shared_turns))
-      return continuation(best, "session " + std::to_string(slots_[best].id) + " (continues its history)");
+    const bool shared_turns = m.len > root && m.len - root >= h.size() - m.len;
+    return !h.empty() && (same_start || m.len == h.size() || shared_turns);
+  };
+  auto said = [&](const Match& m, const char* how) {
+    return "session " + std::to_string(slots_[size_t(m.best)].id) + " (" + how + ")";
+  };
+  const Match all = match([](size_t) { return true; });
+  if (key.empty()) {
+    if (continues(all)) return continuation(all.best, said(all, "continues its history"));
+  } else {
+    // The key's own slots first.  Then the slots of no key, and another key's idle slot whose whole history this
+    // prompt extends (nothing of that conversation is lost: it is the start of this one).
+    const Match own = match([&](size_t i) { return slots_[i].owner == key; });
+    if (continues(own)) return continuation(own.best, said(own, "continues its history"));
+    const Match open = match([&](size_t i) {
+      const Slot& slot = slots_[i];
+      if (slot.owner.empty() || slot.owner == key) return true;
+      const auto& h = slot.s->history_text();
+      return !slot.s->in_use() && !h.empty() && shared[i] == h.size();
+    });
+    if (continues(open)) {
+      const std::string& owner = slots_[size_t(open.best)].owner;
+      return continuation(open.best, said(open, owner.empty() || owner == key
+                                                    ? "continues its history"
+                                                    : "continues the whole history of another session key"));
+    }
   }
-  if (best >= 0 && prompt.system_end && best_len >= prompt.system_end) choice->share = slots_[best].id;
-  if (best_len >= kSharedWorth) choice->sibling = slots_[sibling_slot].id;
+  if (all.best >= 0 && prompt.system_end && all.len >= prompt.system_end) choice->share = slots_[size_t(all.best)].id;
+  if (key.empty()) {
+    if (all.len >= kSharedWorth) choice->sibling = slots_[size_t(all.sibling)].id;
+    return nullptr;
+  }
+  // The slot to take the place of when none is free: an idle one of this key that shares a real prefix, else the
+  // idle one of no key that shares the most (the least recently used of those).  Another key's slot is no sibling
+  // (it goes by its age, after these), and a busy slot is never waited for.
+  int sibling = -1;
+  auto rank = [&](size_t i) { return std::make_tuple(slots_[i].owner == key, shared[i], ~slots_[i].used); };
+  for (size_t i = 0; i < slots_.size(); ++i) {
+    const Slot& slot = slots_[i];
+    if (slot.s->in_use() || shared[i] < kSharedWorth || !(slot.owner.empty() || slot.owner == key)) continue;
+    if (sibling < 0 || rank(i) > rank(size_t(sibling))) sibling = static_cast<int>(i);
+  }
+  if (sibling >= 0) choice->sibling = slots_[size_t(sibling)].id;
   return nullptr;
 }
 
@@ -145,11 +202,17 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     slots_.erase(victim);
     cache_room(0, restore());
   };
+  const std::string& key = choice->key;
   auto give = [&](Slot& slot) {
+    if (!key.empty() && choice->keyed == Choice::Keyed::kNone)
+      choice->keyed = slot.owner == key ? Choice::Keyed::kOwn : Choice::Keyed::kOther;
+    slot.owner = key;
     choice->id = slot.id;
     choice->assignment = slot.used = ++clock_;
     return slot.s.get();
   };
+  // A request with a key reclaims its own key's other slots last: they hold the state it is about to come back to.
+  auto own = [&](const Slot& slot) { return !key.empty() && slot.owner == key; };
   auto by_id = [&](int id) {
     return std::find_if(slots_.begin(), slots_.end(), [&](const Slot& slot) { return slot.id == id; });
   };
@@ -179,7 +242,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
         auto share = by_id(choice->share);
         if (share != slots_.end()) share->s->share_system_checkpoint(restore());
         session->set_store(store_);
-        slots_.push_back({std::move(session), 0, next_id_++});
+        slots_.push_back({std::move(session), 0, next_id_++, {}});
         choice->reason = "new session " + std::to_string(slots_.back().id);
         return give(slots_.back());
       }
@@ -206,10 +269,15 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       possible_device += std::min(bytes.device, UINT64_MAX - possible_device);
       possible_host += std::min(bytes.host, UINT64_MAX - possible_host);
       if (reusable(*it) && (sibling == slots_.end() || it == sibling) &&
-          (reuse == slots_.end() || it->used < reuse->used)) reuse = it;
-      // Release the growing conversation last. When its successor can coexist, init above commits first.
-      if (victim == slots_.end() || std::make_pair(it->id == previous, it->used) <
-                                    std::make_pair(victim->id == previous, victim->used)) victim = it;
+          (reuse == slots_.end() || std::make_pair(own(*it), it->used) < std::make_pair(own(*reuse), reuse->used)))
+        reuse = it;
+      // Release the growing conversation last. When its successor can coexist, init above commits first.  With a
+      // key: the sibling first (its own stale state, or a keyless one sharing its prefix), its own key's slots last.
+      auto order = [&](auto slot) {
+        return std::make_tuple(slot->id == previous, key.empty() || slot == sibling ? 0 : 1 + int(own(*slot)),
+                               slot->used);
+      };
+      if (victim == slots_.end() || order(it) < order(victim)) victim = it;
     }
     if (!backend_oom && reuse != slots_.end()) {
       const int id = reuse->id;
