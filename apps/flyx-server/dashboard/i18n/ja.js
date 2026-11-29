@@ -931,7 +931,7 @@ export default {
     "plain decoding; no drafts from the text where it repeats": "通常のデコード。テキストの繰り返し部分からのドラフトも行わない",
     "fix the model drafter's width at N, up to its maximum (default: chosen per round). Prompt lookup can still verify 15 drafts from earlier text. Use <code>--no-lookup</code> to disable it. Not beside a DV drafter: its rounds then run alone, its widest of at most N every round.": "モデル drafter の幅を N に固定（最大値まで。既定：ラウンドごとに選択）。プロンプトルックアップでは、以前のテキストからのドラフト 15 個を引き続き検証できます。無効にするには <code>--no-lookup</code> を使います。ただし DV drafter と併用する場合は別です。そのときは DV のラウンドだけを実行し、毎ラウンド N 以下で最大の幅を使います。",
     "drafters also propose trees": "drafter がツリーも提案",
-    "prompt rows per prefill pass (1024 to 4096 by free GPU memory)": "プリフィル 1 パスあたりのプロンプト行数（空き GPU メモリに応じて 1024～4096）",
+    "prompt rows per prefill pass (1024 to 8192 by free GPU memory and the model's MoE experts)": "プリフィル 1 パスあたりのプロンプト行数（空き GPU メモリとモデルの MoE エキスパートに応じて 1024～8192）",
     "the GPU, or the float64 reference; <code>CUDA_VISIBLE_DEVICES</code> picks the GPU": "GPU、または float64 リファレンス。<code>CUDA_VISIBLE_DEVICES</code> で GPU を選択",
     "a backend option, repeatable (also <code>FLYX_BACKEND_OPTIONS</code>)": "バックエンドオプション。複数指定可（<code>FLYX_BACKEND_OPTIONS</code> でも指定可）",
     "exact: every linear rounds its inputs as its format does; nvfp4: NVFP4 weights take NVFP4 inputs in prefill passes whatever the file says (a GPU with FP4 tensor cores)": "exact：各線形層は入力をその形式どおりに丸める。nvfp4：ファイルの指定にかかわらず、プリフィルパスで NVFP4 重みに NVFP4 入力を使う（FP4 Tensor Core を備えた GPU）",

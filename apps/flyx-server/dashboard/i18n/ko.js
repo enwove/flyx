@@ -931,7 +931,7 @@ export default {
     "plain decoding; no drafts from the text where it repeats": "일반 디코딩. 텍스트가 반복되는 부분에서 초안을 만들지 않음",
     "fix the model drafter's width at N, up to its maximum (default: chosen per round). Prompt lookup can still verify 15 drafts from earlier text. Use <code>--no-lookup</code> to disable it. Not beside a DV drafter: its rounds then run alone, its widest of at most N every round.": "모델 drafter의 폭을 최대값 이내의 N으로 고정(기본값: 라운드마다 선택). 프롬프트 조회는 여전히 이전 텍스트에서 초안 15개를 검증할 수 있습니다. 끄려면 <code>--no-lookup</code>을 사용하세요. 단, DV drafter와 함께 쓰면 예외입니다. 이때는 DV의 라운드만 실행되며, 라운드마다 N 이하에서 가장 넓은 폭을 사용합니다.",
     "drafters also propose trees": "drafter가 트리 형태의 초안도 제안",
-    "prompt rows per prefill pass (1024 to 4096 by free GPU memory)": "프리필 패스당 프롬프트 행 수(여유 GPU 메모리에 따라 1024~4096)",
+    "prompt rows per prefill pass (1024 to 8192 by free GPU memory and the model's MoE experts)": "프리필 패스당 프롬프트 행 수(여유 GPU 메모리와 모델의 MoE 전문가에 따라 1024~8192)",
     "the GPU, or the float64 reference; <code>CUDA_VISIBLE_DEVICES</code> picks the GPU": "GPU 또는 float64 참조 구현. <code>CUDA_VISIBLE_DEVICES</code>로 GPU 선택",
     "a backend option, repeatable (also <code>FLYX_BACKEND_OPTIONS</code>)": "백엔드 옵션, 반복 가능(<code>FLYX_BACKEND_OPTIONS</code>로도 지정)",
     "exact: every linear rounds its inputs as its format does; nvfp4: NVFP4 weights take NVFP4 inputs in prefill passes whatever the file says (a GPU with FP4 tensor cores)": "exact: 모든 linear가 자기 형식대로 입력을 반올림. nvfp4: 파일 설정과 관계없이 프리필 패스에서 NVFP4 가중치에 NVFP4 입력을 사용(FP4 텐서 코어가 있는 GPU)",

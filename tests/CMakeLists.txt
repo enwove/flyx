@@ -242,6 +242,7 @@ flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_loan_test core/plan/prefill_loan_test.cpp)
+flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
@@ -608,6 +609,9 @@ add_test(NAME file_fit COMMAND file_fit_test)
 # Prefill loans: temporarily lending cold resident experts during prefill to widen passes, priced with separate lend
 # and return rates, workspace alloc/free overhead, host budget, and kJointTie (no model, no GPU).
 add_test(NAME prefill_loan COMMAND prefill_loan_test)
+# The rows of a prefill pass of an automatic size: by the memory the weights leave and the model's MoE blocks (no
+# model, no GPU).
+add_test(NAME prefill_chunk COMMAND prefill_chunk_test)
 # The round plans: a drafter whose state follows its own rounds (DV) beside plain decoding's and lookup's (pinned:
 # alone) where the backend runs them, else as without it.
 add_test(NAME round_plans COMMAND plans_test)

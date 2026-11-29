@@ -1050,28 +1050,57 @@ bool Engine::lower_and_time(std::string* err) {
   }
 }
 
+namespace {
+
+// An MoE block whose experts (gate|up, or gate apart, and down) are MXFP4 weights of desc (an index past the table or
+// without a view: not).
+bool mxfp4_moe(const flyx_model_desc& desc, const flyx_block& b) {
+  auto mxfp4 = [&](int32_t w) {
+    return w >= 0 && w < desc.n_weights && desc.weights[w].t && desc.weights[w].t->dtype == FLYX_DT_GGML_MXFP4;
+  };
+  return b.kind == FLYX_BLOCK_MOE && mxfp4(b.moe.gate_up >= 0 ? b.moe.gate_up : b.moe.gate) && mxfp4(b.moe.down);
+}
+
+}  // namespace
+
+bool mxfp4_experts(const flyx_model_desc& desc) {
+  for (int i = 0; i < desc.n_blocks; ++i)
+    if (mxfp4_moe(desc, desc.blocks[i])) return true;
+  return false;
+}
+
 // Passes of 4096 rows where the weights leave the device 16 GB or more, 2048 from 8 GB, else 1024: the K/V and the
 // passes' buffers (about 1.5 GB for the 27B at 4096 rows) still fit beside them, and a prompt's rows take fewer
 // passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000 (96 GB),
-// QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 350-390 -> 295 ms.  The same bits at any pass length
-// (numerics.md: K).
+// QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 295 ms with 4096 against 350-390 with 1024.  A model
+// with a sparse MoE block of MXFP4 experts takes 8192 from 48 GB: gpt-oss-20b on the RTX PRO 6000, a 16K-token
+// prompt, q8 544 ms with 8192 against 561 with 4096, bf16 577 against 593, mxfp8 430 against 442.  Other models keep
+// 4096 there, where 8192 gains little or loses: Qwen3.8-27B UD-IQ3_XXS and QUASAR's NVFP4 27B, prompts of 15K and 62K
+// tokens with 8192 against 4096, +2.7%/+1.3% and +2.8%/+1.3% on an A100 80GB, -1.4%/-1.0% and +1.2%/+1.1% on an H100
+// 80GB; on the RTX PRO 6000 prompts of 6K to 24K tokens up to 0.3% (the 27B) and 1.5% (QUASAR) longer, past
+// 32K faster (64K: -1.2% and -2.0%).  The same bits at any pass length (numerics.md: K).
+int auto_max_prefill_rows(const flyx_model_desc& desc) {
+  return mxfp4_experts(desc) ? kAutoMaxMxfp4PrefillRows : kAutoMaxPrefillRows;
+}
+
+int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int max_rows) {
+  const int most = auto_max_prefill_rows(desc);
+  const int cap = max_rows > 0 ? std::min(most, max_rows) : most;
+  const double free_gb = double(free_bytes) / 1e9;
+  const int rows = free_gb >= 48 ? most : free_gb >= 16 ? kAutoMaxPrefillRows : free_gb >= 8 ? 2048 : 1024;
+  return std::min(rows, cap);
+}
+
 int Engine::max_auto_prefill_rows() const {
-  return device_.max_prefill_rows > 0 ? std::min(kAutoMaxPrefillRows, int(device_.max_prefill_rows))
-                                      : kAutoMaxPrefillRows;
+  const int most = auto_max_prefill_rows(model_->desc());
+  return device_.max_prefill_rows > 0 ? std::min(most, int(device_.max_prefill_rows)) : most;
 }
 
 int Engine::auto_prefill_chunk() const {
   const int cap = max_auto_prefill_rows();
   flyx_memory_info info{};
   if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return std::min(1024, cap);
-  return auto_prefill_rows(info.free, cap);
-}
-
-int Engine::auto_prefill_rows(uint64_t free_after_weights, int max_rows) {
-  const int cap = max_rows > 0 ? std::min(kAutoMaxPrefillRows, max_rows) : kAutoMaxPrefillRows;
-  const double free_gb = double(free_after_weights) / 1e9;
-  const int rows = free_gb >= 16 ? kAutoMaxPrefillRows : free_gb >= 8 ? 2048 : 1024;
-  return std::min(rows, cap);
+  return prefill_chunk_for(info.free, model_->desc(), cap);
 }
 
 // Spend only the room left after placing the experts, K/V and `keep_sessions` full-context sessions, on passes of at
@@ -2437,7 +2466,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           t.target_kv_bytes_per_position > 0) {
         const int max_rows = max_auto_prefill_rows();
         const int min_pf = std::min(kElasticMinPrefill, max_rows);
-        const int t_wide = auto_prefill_rows(device_.mem_free - std::min(device_.mem_free, t.weights_bytes), max_rows);
+        const int t_wide = prefill_chunk_for(device_.mem_free - std::min(device_.mem_free, t.weights_bytes),
+                                             target.desc(), max_rows);
         if (min_pf < std::min(t_wide, joint_ctx)) {
           auto target_rt = [&](int rows) -> uint64_t {
             const int64_t sess =
@@ -2525,7 +2555,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.prefill_chunk > 0) return opt_.prefill_chunk;
     const int max_rows = max_auto_prefill_rows();
     return drafter_named && !target_resident_auto
-               ? auto_prefill_rows(free - std::min(free, e.weights_bytes), max_rows)
+               ? prefill_chunk_for(free - std::min(free, e.weights_bytes), model_->desc(), max_rows)
                : std::min(kElasticMinPrefill, max_rows);
   };
   // What a session takes past the estimate's, measured on an open of this load (the round graphs' room, which only
@@ -4077,7 +4107,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           // and 2,048 positions on the GPU, by a few MB of free memory).  Not where cold experts run on the CPU (no
           // price: their passes' cost is not link bytes), nor on a split the caller gave.
           const int least = fit_rows(est, free_vram),
-                    wide = auto_prefill_rows(free_vram - std::min(free_vram, est.weights_bytes),
+                    wide = prefill_chunk_for(free_vram - std::min(free_vram, est.weights_bytes), model_->desc(),
                                              max_auto_prefill_rows());
           const bool link_prices_experts = est.cold_path != plan::kCpuPath && !est.cpu_experts;
           const bool fit_off_gpu =

@@ -8032,7 +8032,7 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
     reset_hooks();
     g_layer_caps = true;
     g_target_bytes = 4ull << 30;
-    g_expert_bytes = 512ull << 20;  // whole = 8 GiB; free - weights = 14 GiB -> auto_prefill_rows == 4096
+    g_expert_bytes = 512ull << 20;  // whole = 8 GiB; free - weights = 14 GiB -> prefill_chunk_for == 4096
     g_ws_fixed = 200ull << 20;
     g_ws_per_row = 256ull << 10;
     g_seq_fixed_bytes = 64ull << 20;
@@ -8330,7 +8330,7 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
     std::filesystem::remove_all(dir, ec);
   }
 
-  // Item 6b: --ctx 256 where auto_prefill_rows would be 1024 must emit NO bogus "prefill_chunk" load adjustment
+  // Item 6b: --ctx 256 where prefill_chunk_for would be 1024 must emit NO bogus "prefill_chunk" load adjustment
   // and run 0 probes in 1 open.
   {
     reset_hooks();
@@ -9125,7 +9125,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
               "-row passes, " + std::to_string(e.sessions_that_fit()) + " sessions fit");
   }
   // Backend-reported flyx_device_info::max_prefill_rows (ABI 66) clamps both automatic initial prefill widths
-  // (auto_prefill_chunk / auto_prefill_rows) and widen_prefill so lower() is never asked for rows past the cap.
+  // (auto_prefill_chunk / prefill_chunk_for) and widen_prefill so lower() is never asked for rows past the cap.
   {
     reset_hooks();
     g_total_vram = 32ull << 30;

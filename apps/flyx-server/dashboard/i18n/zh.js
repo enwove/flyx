@@ -657,7 +657,7 @@ export default {
     "plain decoding; no drafts from the text where it repeats": "普通解码；不从重复的文本中起草",
     "fix the model drafter's width at N, up to its maximum (default: chosen per round). Prompt lookup can still verify 15 drafts from earlier text. Use <code>--no-lookup</code> to disable it. Not beside a DV drafter: its rounds then run alone, its widest of at most N every round.": "将模型 drafter 的宽度固定为 N，最多到其上限（默认：每轮选择）。提示词查找仍可根据前文验证 15 个草稿。使用 <code>--no-lookup</code> 可关闭它。DV drafter 在用时则不会：此时只运行 DV 的轮次，每轮都取不超过 N 的最大宽度。",
     "drafters also propose trees": "drafter 还会提出树状草稿",
-    "prompt rows per prefill pass (1024 to 4096 by free GPU memory)": "每次 Prefill 处理的提示词行数（根据空闲显存取 1024 到 4096）",
+    "prompt rows per prefill pass (1024 to 8192 by free GPU memory and the model's MoE experts)": "每次 Prefill 处理的提示词行数（根据空闲显存和模型的 MoE 专家取 1024 到 8192）",
     "the GPU, or the float64 reference; <code>CUDA_VISIBLE_DEVICES</code> picks the GPU": "GPU，或 float64 参考实现；<code>CUDA_VISIBLE_DEVICES</code> 选择 GPU",
     "a backend option, repeatable (also <code>FLYX_BACKEND_OPTIONS</code>)": "后端选项，可重复（也可用 <code>FLYX_BACKEND_OPTIONS</code>）",
     "exact: every linear rounds its inputs as its format does; nvfp4: NVFP4 weights take NVFP4 inputs in prefill passes whatever the file says (a GPU with FP4 tensor cores)": "exact：每个线性层按其格式对输入做舍入；nvfp4：无论文件如何设定，NVFP4 权重在 Prefill 时都使用 NVFP4 输入（需要带 FP4 Tensor Core 的 GPU）",

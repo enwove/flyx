@@ -58,8 +58,10 @@ inline constexpr int kDefaultSessions = 8;
 // Sessions kept by default when --sessions is unset on an offloaded model (before widening prefill passes or growing
 // resident experts for per-request plans): two active conversations fit while giving spare VRAM to prompt speed.
 inline constexpr int kOffloadDefaultSessions = 2;
-// Upper bound on automatic and widened prefill passes (same ceiling as auto_prefill_rows).
+// Upper bound on automatic and widened prefill passes (auto_max_prefill_rows): kAutoMaxPrefillRows, and
+// kAutoMaxMxfp4PrefillRows for a model with a sparse MoE block of MXFP4 experts.
 inline constexpr int kAutoMaxPrefillRows = 4096;
+inline constexpr int kAutoMaxMxfp4PrefillRows = 8192;
 // Step divisor when a widened prefill pass is refused by the exact workspace/session bill: retry a quarter narrower
 // (rounded down to whole base passes, at least one base pass), so intermediate widths such as 3,072 are checked
 // before dropping to half.
@@ -117,7 +119,8 @@ struct EngineOptions {
   int verbose = 0;
   // Prompt rows per prefill pass.  Larger chunks keep the GEMMs busier; the
   // buffers for one chunk are shared by all sessions.
-  // 0: by the device memory the weights leave (Engine::auto_prefill_chunk).
+  // 0: by the device memory the weights leave and the model's sparse MoE blocks of MXFP4 experts
+  // (prefill_chunk_for).
   int prefill_chunk = 0;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and the attention reads, the
   // next-token distributions as close to binary16's as the 8-bit inputs of the weights already make them),
@@ -234,6 +237,16 @@ bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, cons
 // The device a model would run on, before one is named (flyx serve: which files fit).  The library stays loaded for
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
+// Whether the model desc describes has a sparse MoE block whose experts (gate|up, or gate apart, and down) are MXFP4
+// weights (gpt-oss): its prefill passes of an automatic size (prefill_chunk_for) go by it.
+bool mxfp4_experts(const flyx_model_desc& desc);
+// The upper bound on automatic and widened prefill passes of the model desc describes: kAutoMaxMxfp4PrefillRows where
+// it has MXFP4 experts, else kAutoMaxPrefillRows.
+int auto_max_prefill_rows(const flyx_model_desc& desc);
+// The rows of a prefill pass of an automatic size (EngineOptions::prefill_chunk 0): by the device memory the weights
+// leave, free_bytes, and the sparse MoE blocks of MXFP4 experts of the model desc describes (engine.cpp says why), at
+// most max_rows where positive.
+int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int max_rows = 0);
 
 class Engine {
  public:
@@ -424,9 +437,9 @@ class Engine {
     return owns_prefill_loan(s) && loan_.yield_requested.load(std::memory_order_acquire);
   }
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
-  int max_auto_prefill_rows() const;  // min(kAutoMaxPrefillRows, device_.max_prefill_rows) when backend caps rows
-  int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left
-  static int auto_prefill_rows(uint64_t free_after_weights, int max_rows = kAutoMaxPrefillRows);  // same rule, capped
+  // auto_max_prefill_rows, at most device_.max_prefill_rows where the backend caps rows
+  int max_auto_prefill_rows() const;
+  int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: prefill_chunk_for the device memory left
   const std::vector<int32_t>& eos() const { return eos_; }
   // A reply's limit where its request names none (EngineOptions::max_new_tokens, else the model file's); 0: none,
   // the context's end.
