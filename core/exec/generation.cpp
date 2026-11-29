@@ -14,6 +14,11 @@ namespace flyx {
 
 namespace {
 constexpr int kAnchorTokens = 10 * 1024;
+
+int output_limit(const Engine& engine, const GenerateRequest& request) {
+  const int limit = request.max_new_tokens > 0 ? request.max_new_tokens : engine.default_max_new_tokens();
+  return limit > 0 ? limit : engine.options().max_ctx;
+}
 }
 
 Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
@@ -53,7 +58,26 @@ Generation::Progress Generation::advance(bool wait) {
   return phase_ == Phase::kDone ? Progress::kDone : busy ? Progress::kBusy : Progress::kWorked;
 }
 
-std::string prompt_too_long(int tokens, int max_ctx) {
+int request_capacity(const Engine& engine, const GenerateRequest& request) {
+  const int ctx = engine.options().max_ctx;
+  if (request.prompt.size() >= size_t(ctx)) return ctx;
+  // A prewarm reserves the same logical output envelope as its follow-up. Bucket that envelope before
+  // adding physical guard rows, so a request right at a tier boundary still gets that tier.
+  const int64_t logical = int64_t(request.prompt.size()) + output_limit(engine, request);
+  if (logical >= ctx) return ctx;
+  int64_t base = 4096;
+  while (base + base / 2 < logical) base *= 2;
+  const int64_t tier = logical <= base ? base : base + base / 2;
+
+  // The verifier may roll back a wide round with another already submitted. Keep flyx_room's guard
+  // beyond both and round the extra positions up to one allocation unit.
+  constexpr int64_t guard = FLYX_MAX_IN_FLIGHT * FLYX_MAX_WIDE_ROWS + FLYX_MAX_ROWS;
+  constexpr int64_t alignment = 1024;
+  constexpr int64_t headroom = (guard + alignment - 1) / alignment * alignment;
+  return int(std::min<int64_t>(ctx, tier + headroom));
+}
+
+std::string prompt_too_long(size_t tokens, int max_ctx) {
   // A context under FLYX_MAX_ROWS holds no prompt at all: 0, not the negative figure the subtraction gives.
   return "prompt does not fit the context (" + std::to_string(tokens) + " tokens, at most " +
          std::to_string(std::max(0, prompt_limit(max_ctx))) + " in a context of " + std::to_string(max_ctx) + ")";
@@ -74,7 +98,7 @@ bool Generation::cancelled() const {
 bool prompt_runs(const Engine& e, const std::vector<int32_t>& prompt, std::string* why) {
   const int n = static_cast<int>(prompt.size()), max_ctx = e.options().max_ctx;
   if (n == 0) return *why = "empty prompt", false;
-  if (!flyx_room(n, max_ctx)) return *why = prompt_too_long(n, max_ctx), false;
+  if (prompt.size() > size_t(std::max(0, prompt_limit(max_ctx)))) return *why = prompt_too_long(prompt.size(), max_ctx), false;
   for (int32_t t : prompt) {
     if (t < 0 || t >= e.model().desc().vocab) {
       *why = "token id " + std::to_string(t) + " is outside the vocabulary";
@@ -96,6 +120,7 @@ bool Generation::start() {
   const int max_ctx = e_->options().max_ctx;
   std::string why;
   if (!prompt_runs(*e_, prompt, &why)) return fail(why, false);
+  if (s_->capacity() < request_capacity(*e_, req_)) return fail("request exceeds the allocated sequence capacity", false);
 
   auto finite = [](float v, float fallback = 0.f) { return std::isfinite(v) ? v : fallback; };
   g_ = {};
@@ -120,8 +145,7 @@ bool Generation::start() {
     for (int32_t id : e_->eos()) add_stop(id);
   for (int32_t id : req_.stop_tokens) add_stop(id);
   // A request naming no limit takes the engine's (serve --max-tokens, the model's own), else the context's end.
-  const int limit = req_.max_new_tokens > 0 ? req_.max_new_tokens : e_->default_max_new_tokens();
-  max_new_ = limit > 0 ? limit : max_ctx;
+  max_new_ = output_limit(*e_, req_);
   g_.limit = static_cast<int32_t>(std::min<long long>(static_cast<long long>(n_) + max_new_ - 1, max_ctx));
   thinking_ = ThinkingBudget(req_.thinking_open, req_.thinking_close, req_.thinking_budget, req_.thinking_inside);
   // A grammar or a spent thinking budget: the first token is chosen under the mask (nothing to undo before it);

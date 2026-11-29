@@ -79,7 +79,7 @@ Every entrypoint (HTTP server via `Scheduler`, C API, Python binding, CLI) build
 
 One dedicated thread (`Scheduler`) owns the GPU and drives a set of `Generation` state machines (`advance_all()` / `advance()` execute one unit of work—prefill chunk, round launch, or result drain—with zero request state kept on the C++ call stack):
 
-- **Admission:** Scans queued jobs in order, assigns available sessions without head-of-line blocking when another job's target session is busy, and caps concurrent execution at `max_sessions`.
+- **Admission:** Scans queued jobs in order and caps resident sessions at `max_sessions`. A busy target session delays its own continuations. A foreground request waiting for device or host bytes holds priority over younger jobs, while a prewarm waiting for memory lets them proceed.
 - **Single active request:** Uses blocking `advance(true)` with zero scheduling overhead.
 - **Multiple active requests:** Polls readiness (`ready()`) without starving any stream. Sessions in their decode phase batch rounds together (`launch_batch`, up to `FLYX_MAX_ROWS = 16` total rows) so target weights are read once across concurrent sessions while each session's attention/GDN runs on its own slice—producing bit-identical outputs to solo execution (`--no-batch` reverts to turn-taking).
 - **Host & disk snapshots:** Evicted sessions copy recurrent state and positional KV prefixes into reusable 32 MiB pinned host slabs (`SnapshotStore`), restoring 30K-token 27B prompts in ~0.2 s instead of ~15 s prefill. With `--kv-disk DIR[:GB]`, incremental prompt-prefix snapshots spill to disk so single-slot GPU setups survive short side requests (e.g., title/permission prompts) without losing long conversation caches.

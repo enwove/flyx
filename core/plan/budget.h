@@ -25,6 +25,17 @@ struct GpuHeld {
 // the GPU or the host memory K/V may take.
 enum class CtxLimit { kNone, kGpu, kHost };
 
+// One immutable layout and its complete sequence bill, including future checkpoints and round graphs.
+struct SessionPlan {
+  flyx_seq_layout layout{};
+  flyx_seq_size size{};
+};
+
+// Project the loaded placement onto a shorter capacity; the device boundary, copy policy, precision and
+// logical AUTO switch are fixed by the load. Fall back to the verified full layout if the projection differs.
+SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, const SessionPlan& full, int capacity,
+                              uint64_t device_room, uint64_t host_room);
+
 struct Budget {
   Lease weights, workspace;
   uint64_t session_bytes = 0;  // one session's device memory at the engine's context
@@ -70,6 +81,7 @@ struct KvTiers {
 // sixteenth of it, at least 2 GiB (32 GB: 2 GiB; 64 GB: 4; 128 GB: 8).  The K/V's host memory is page-locked, so
 // nothing else can have it back while the model is served.
 uint64_t host_keep(uint64_t total_ram);
+uint64_t host_budget(const KvTiers& tiers);
 
 // Device VRAM held back for the CUDA context, fragmentation, and desktop stability: max(384 MiB, total / 40), at least
 // 832 MiB where Windows pages the GPU's memory out of the backend's sight (WSL2).

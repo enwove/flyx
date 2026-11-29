@@ -34,6 +34,7 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N
     "max_width": 7,
     "chat_format": "qwen35",
     "max_sessions": 2,
+    "full_context_sessions": 1,
     "vision": true,
     "vision_device": "disk",
     "vision_quant": "q8",
@@ -73,7 +74,7 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N
     "device_reserve": 534773760,
     "runtime": 540585984,
     "host_mapped": 9987850240,
-    "sessions": [{ "id": 1, "tokens": 1152 }]
+    "sessions": [{ "id": 1, "tokens": 1152, "capacity": 262144, "device_bytes": 2610000000, "host_bytes": 10410000000 }]
   },
   "device": {
     "name": "NVIDIA GeForce RTX 5070 Ti",
@@ -105,6 +106,8 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N
 Field semantics (defined in `apps/flyx-server/telemetry.cpp`):
 - `model.draft_weights`, `model.degraded`, `load.degraded`: Active drafter linear weight precision (`"nvfp4"`, `"q8"`, `"exact"`, or `null` when no neural drafter is active or on `cpu_ref`), and the list of elastic VRAM adjustments (`[{"kind", "from", "to", "detail"}]`) applied during load (empty when the requested settings fit).
 - `model.vision`, `model.vision_device`, `model.vision_quant`, `model.vision_max_tokens`: Whether a vision encoder is loaded (`true`/`false`), where its weights live (`"disk"`, `"host"`, `"gpu"`, `"auto"`), its linear quantization mode (`"q8"`, `"exact"`, `"nvfp4"`), and any per-image token cap (`0` = auto). `load.vision_projector` reports `{"from", "size"}` for a companion `mmproj` file, or `null` when absent or vision is off.
+- `model.max_sessions` is the resident slot ceiling. `model.full_context_sessions` is the number of full-context layouts that fit at load, capped by that ceiling. Shorter requests can occupy additional slots within both byte budgets.
+- Each `memory.sessions` entry reports its resident tokens, its immutable `capacity` in token positions, and the device and host leases in bytes (`device_bytes` and `host_bytes`). Idle sequences keep these leases until reclamation.
 - `model.context_limit`: Present only when memory cut the context under the one wanted (`--ctx max`: the model's own; no `--ctx`: the default). `by` is `gpu` or `host`; `wanted` the context it would have had; `short` whether what it got is under 32,768 tokens; `left` the bytes that side had (GPU: what the sessions share after the weights and the workspace; host: what K/V may take); `need_more` extra bytes needed on `by`'s side to reach `wanted` (`null` if unknown); `gpu_tokens` the K/V positions placed on the GPU (`0..context`, the rest in host RAM). For `gpu`: `others` is what other programs and the driver hold of the GPU, `runtime` flyx's own CUDA runtime beside the model where the system counts a process's share (Windows), else `null` with that runtime inside `others`; `closable` whether other programs hold enough for closing them to matter. Example: `{"by": "gpu", "wanted": 262144, "short": true, "left": 823806362, "need_more": 5120000000, "gpu_tokens": 8192, "others": 3600134144, "closable": true, "runtime": 540585984}`.
 - `server.enable_thinking`: What a request that sets no thinking mode gets, as inference resolves the server's defaults: `false` under `--no-think` or a `--chat-template-kwargs` with `enable_thinking: false` or `reasoning_effort: "none"`, `true` where they turn it on (an `enable_thinking: true`, another `reasoning_effort`), `null` where they say nothing of either (the chat template's own default). The dashboard's Chat shows it until the viewer picks a mode, and sends `enable_thinking` only then.
 - `server.cors`: Which pages a browser lets call the inference API from another origin (`--cors`): `loopback` this machine's own pages, `any` every page, `origins` the ones named.

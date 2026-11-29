@@ -65,6 +65,45 @@ int seq_size_auto(flyx_bmodel* bm, const flyx_seq_layout* l, flyx_seq_size* out)
   return l->method == FLYX_KV_READ_ALL ? seq_size(bm, l, out) : seq_size_copy(bm, l, out);
 }
 
+void check_request_plans() {
+  const plan::SessionPlan full{{8192, 3200, FLYX_KV_AUTO, 3, 2}, {9000, 8000, 3200, 4000, 4, 6000}};
+  auto api = fake();
+  api.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+    const int d = std::min(l->max_ctx, l->device_positions);
+    *out = {uint64_t(l->max_ctx), uint64_t(l->max_ctx - d), d, std::min(4000, l->max_ctx),
+            l->max_ctx > 4000 ? 4 : 0};
+    return 0;
+  };
+  auto size = [&](int ctx) { return plan::plan_for_capacity(&api, nullptr, full, ctx, 9000, 8000); };
+  const auto low = size(2048), high = size(4096);
+  check(low.layout.max_ctx == 2048 && low.size.copies == 0 && high.layout.max_ctx == 4096 &&
+            high.size.copies == 4 && high.size.strata_from == 4000 &&
+            high.layout.device_positions == 3200 && high.layout.copy_host == 2 && high.layout.method_arg == 3,
+        "shortened placement retains the loaded switch, GPU cap, hosted layers and bit precision");
+  api.seq_size = [](flyx_bmodel*, const flyx_seq_layout*, flyx_seq_size* out) {
+    *out = {1000, 1000, 3200, 3200, 4};
+    return 0;
+  };
+  check(size(4096).layout.max_ctx == 8192, "a backend that moves AUTO's semantic switch keeps the full layout");
+  api.seq_size = [](flyx_bmodel*, const flyx_seq_layout*, flyx_seq_size* out) {
+    *out = {1000, 9000, 3200, 4000, 4};
+    return 0;
+  };
+  check(size(4096).layout.max_ctx == 8192, "a short layout whose host bill cannot fit uses the verified full bill");
+  api.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+    *out = {l->max_ctx == 4096 ? 9001u : 8999u, l->max_ctx == 4096 ? 7999u : 8001u, 3200, 4000, 4};
+    return 0;
+  };
+  for (int ctx : {4096, 4160})
+    check(plan::plan_for_capacity(&api, nullptr, full, ctx, 20000, 20000).layout.max_ctx == full.layout.max_ctx,
+          "a shorter layout cannot cost more on either ledger even with spare budget");
+  ResourceLedger unbounded;
+  std::string err;
+  auto last = unbounded.reserve("session", "1", UINT64_MAX, &err);
+  check(last && !unbounded.reserve("session", "2", 1, &err) && unbounded.used() == UINT64_MAX,
+        "even an unknown device budget cannot overflow its byte count");
+}
+
 const plan::KvTiers kGpuOnly{-1, 0};
 
 void check_shortfall_replay(flyx_backend_api api, plan::KvTiers tiers, const plan::Budget& before, int wanted,
@@ -102,6 +141,7 @@ void check_shortfall_replay(flyx_backend_api api, plan::KvTiers tiers, const pla
 
 int main() {
   flyx::test::print_passes = true;
+  check_request_plans();
   const flyx_backend_api api = fake();
   // The budget: 16 GiB less the reserve (16 GiB / 40) = 15.6 GiB; 5.1 GiB after weights and workspace, so a context
   // of up to (5.1 GiB - 1 GiB) / 64 KiB = 65,536 tokens' worth less a little.

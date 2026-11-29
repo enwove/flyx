@@ -8,7 +8,7 @@
 //
 //   render_request   the prompt text: the model's chat template, or the raw
 //                    text.  Needs no session and no device; any thread.
-//   prepare_request  for the session that will run it: the tokens (the
+//   prepare_request  against the selected history, before a sequence is required: the tokens (the
 //                    session's history keeps its own), where checkpoints go,
 //                    the grammar the reply must match and the parser that
 //                    splits it into thinking, answer and tool calls.

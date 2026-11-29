@@ -74,8 +74,10 @@ class SnapshotStore {
  public:
   // budget 0 and no disk tier: the store keeps nothing.  piece_bytes: kPieceBytes (tests: smaller, 4096 at least).
   explicit SnapshotStore(uint64_t budget, uint64_t piece_bytes = kPieceBytes) : budget_(budget), piece_(piece_bytes) {}
-  // Set at model load and idle reload, between requests. Spill or evict old snapshots if fewer pieces now fit.
-  void set_budget(uint64_t budget);
+  // Set between scheduler steps as live session leases change. Spill or evict old snapshots if fewer pieces now fit.
+  struct Entry;
+  // False if the incoming checkpoint cannot fit or move to disk. The previous budget still applies.
+  bool set_budget(uint64_t budget, const Entry* restore = nullptr);
   ~SnapshotStore();
   SnapshotStore(const SnapshotStore&) = delete;
   SnapshotStore& operator=(const SnapshotStore&) = delete;

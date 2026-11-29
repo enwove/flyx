@@ -130,7 +130,9 @@ struct GenerateResult {
 // The longest prompt a context of max_ctx positions takes (flyx_room keeps a round's room after it), and what a
 // request whose prompt is longer is told.
 inline int prompt_limit(int max_ctx) { return max_ctx - FLYX_MAX_ROWS; }
-std::string prompt_too_long(int tokens, int max_ctx);
+// Immutable sequence capacity for a prepared request, including rows the backend may verify past its last output.
+int request_capacity(const Engine& engine, const GenerateRequest& request);
+std::string prompt_too_long(size_t tokens, int max_ctx);
 
 class Generation {
  public:
