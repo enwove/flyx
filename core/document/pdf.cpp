@@ -105,7 +105,19 @@ struct Lexer {
       if (ws(p[i])) {
         ++i;
       } else if (p[i] == '%') {
-        while (i < n && p[i] != '\n' && p[i] != '\r') ++i;
+        // A comment, to its line's end: looked for a block at a time, so a long one is cheap (each byte is looked at
+        // at most twice).
+        for (;;) {
+          const size_t block = std::min<size_t>(n - i, 4096);
+          const auto* lf = static_cast<const uint8_t*>(std::memchr(p + i, '\n', block));
+          const size_t span = lf ? size_t(lf - (p + i)) : block;
+          if (const auto* cr = static_cast<const uint8_t*>(std::memchr(p + i, '\r', span))) {
+            i = size_t(cr - p);
+            break;
+          }
+          i += span;
+          if (lf || i >= n) break;
+        }
       } else {
         break;
       }

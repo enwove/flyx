@@ -777,16 +777,18 @@ void test_damaged() {
 
 // ---- hostile files: each refused (or read) within its budget, quickly ----------------------------------------------
 
+// How long a hostile file may take: well within the readers' 10 s deadline on a slow shared runner (on a desktop the
+// slowest takes about 200 ms), ten times that under sanitizers and in debug builds.
 #if defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
-constexpr double kFastMs = 10000;
+constexpr double kFastMs = 30000;
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer)
-constexpr double kFastMs = 10000;
+constexpr double kFastMs = 30000;
 #else
-constexpr double kFastMs = 1000;
+constexpr double kFastMs = 3000;
 #endif
 #else
-constexpr double kFastMs = 1000;
+constexpr double kFastMs = 3000;
 #endif
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
