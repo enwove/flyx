@@ -3,20 +3,15 @@
 
 #include <algorithm>
 
+#include "core/document/formats.h"
 #include "core/document/inflate.h"
+#include "core/document/text.h"
 
 namespace flyx::document {
 namespace {
 
 uint32_t u16(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8; }
 uint32_t u32(const uint8_t* p) { return u16(p) | u16(p + 2) << 16; }
-
-std::string lower(std::string_view s) {
-  std::string out(s);
-  for (char& c : out)
-    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-  return out;
-}
 
 std::string mib(uint64_t bytes) { return std::to_string(bytes >> 20) + " MiB"; }
 
@@ -44,6 +39,7 @@ bool Zip::open(const uint8_t* data, size_t n, std::string* err) {
     return *err = "ZIP64 archives are not supported", false;
   if (disk != 0 || cd_disk != 0) return *err = "split ZIP archives are not supported", false;
   if (cd_offset > end || cd_size > end - cd_offset) return *err = "damaged ZIP archive (central directory)", false;
+  members_.reserve(count);
   size_t at = size_t(cd_offset);
   const size_t stop = size_t(cd_offset + cd_size);
   for (uint32_t i = 0; i < count; ++i) {
@@ -58,40 +54,35 @@ bool Zip::open(const uint8_t* data, size_t n, std::string* err) {
     const size_t name_len = u16(c + 28), extra = u16(c + 30), comment = u16(c + 32);
     m.offset = u32(c + 42);
     if (stop - at - 46 < name_len + extra + comment) return *err = "damaged ZIP archive (directory entry)", false;
-    m.key = lower(std::string_view(reinterpret_cast<const char*>(c + 46), name_len));
     if (m.packed == 0xffffffffu || m.size == 0xffffffffu || m.offset == 0xffffffffu)
       return *err = "ZIP64 archives are not supported", false;
+    members_.try_emplace(ascii_lower(std::string_view(reinterpret_cast<const char*>(c + 46), name_len)), m);
     at += 46 + name_len + extra + comment;
-    if (members_.size() >= kMaxMembers) return *err = "too many ZIP members", false;
-    if (!find(m.key)) members_.push_back(std::move(m));
   }
   return true;
 }
 
 const Zip::Member* Zip::find(std::string_view name) const {
   if (!name.empty() && name.front() == '/') name.remove_prefix(1);
-  const std::string key = lower(name);
-  for (const auto& m : members_)
-    if (m.key == key) return &m;
-  return nullptr;
+  const auto it = members_.find(ascii_lower(name));
+  return it == members_.end() ? nullptr : &it->second;
 }
 
 bool Zip::has(std::string_view name) const { return find(name) != nullptr; }
 
-bool Zip::read(std::string_view name, std::string* out, uint64_t* budget, std::string* err, bool* bomb) const {
-  if (bomb) *bomb = false;
+bool Zip::read(std::string_view name, std::string* out, Budget* b, std::string* err) const {
   const Member* m = find(name);
   if (!m) return *err = "the archive has no " + std::string(name), false;
   const std::string what = "member " + std::string(name);
   if (m->flags & 1) return *err = what + " is encrypted", false;
   if (m->method != 0 && m->method != 8) return *err = what + " uses an unsupported compression method", false;
   auto refuse = [&](const std::string& why) {
-    if (bomb) *bomb = true;
+    if (b->ok()) b->hit = Budget::kExpand;
     *err = what + " " + why;
     return false;
   };
   if (m->size > kMaxMember) return refuse("expands to more than " + mib(kMaxMember));
-  if (m->size > *budget) return refuse("expands past what one document may (" + mib(*budget) + " left)");
+  if (m->size > b->expand) return refuse("expands past what one document may (" + mib(b->expand) + " left)");
   if (m->size > kBombFloor && m->size / std::max<uint64_t>(m->packed, 1) > kMaxRatio)
     return refuse("expands " + std::to_string(m->size / std::max<uint64_t>(m->packed, 1)) +
                   " times its compressed size (a zip bomb)");
@@ -106,12 +97,13 @@ bool Zip::read(std::string_view name, std::string* out, uint64_t* budget, std::s
     if (m->packed != m->size) return *err = what + " is damaged (stored sizes differ)", false;
     bytes.assign(packed, packed + m->packed);
   } else {
-    const Inflated r = inflate(packed, size_t(m->packed), false, size_t(m->size), &bytes);
+    const Inflated r = inflate(packed, size_t(m->packed), false, size_t(m->size), &bytes, &b->work);
+    if (r == Inflated::kWork) return b->hit = Budget::kWork, *err = what, false;
     if (r == Inflated::kLimit) return refuse("expands past the size it declares");
     if (r != Inflated::kOk || bytes.size() != m->size) return *err = what + " is damaged (deflate data)", false;
   }
   if (crc32(bytes.data(), bytes.size()) != m->crc) return *err = what + " is damaged (CRC mismatch)", false;
-  *budget -= bytes.size();
+  if (!b->take(&b->expand, bytes.size(), Budget::kExpand)) return *err = what, false;
   out->append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
   return true;
 }

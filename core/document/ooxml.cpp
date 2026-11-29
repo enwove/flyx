@@ -6,28 +6,31 @@
 #include <map>
 
 #include "core/document/formats.h"
+#include "core/document/text.h"
 #include "core/document/xml.h"
 #include "core/document/zip.h"
 
 namespace flyx::document {
 namespace {
 
-bool member(const Zip& zip, const std::string& name, uint64_t* budget, std::string* out, std::string* err,
-            Failure* why) {
-  bool bomb = false;
-  if (zip.read(name, out, budget, err, &bomb)) return true;
-  why->limit = bomb;
-  return false;
+// Slides or sheets listed past this are not counted on (kMaxPages of them are read).
+constexpr size_t kMaxListed = 65536;
+
+bool member(const Zip& zip, const std::string& name, Budget* b, std::string* out, std::string* err) {
+  return zip.read(name, out, b, err);
 }
+
+// The next XML event, a step of work spent on it; kError where the budget ran out.
+XmlReader::Event next(XmlReader& x, Budget* b) { return b->step() ? x.next() : XmlReader::kError; }
 
 struct Rel {
   std::string id, type, target;
 };
 
-std::vector<Rel> relationships(std::string_view xml) {
+std::vector<Rel> relationships(std::string_view xml, Budget* b) {
   std::vector<Rel> out;
   XmlReader x(xml);
-  for (auto ev = x.next(); ev != XmlReader::kDone && ev != XmlReader::kError; ev = x.next())
+  for (auto ev = next(x, b); ev != XmlReader::kDone && ev != XmlReader::kError; ev = next(x, b))
     if (ev == XmlReader::kStart && x.name() == "Relationship" && x.attr("TargetMode") != "External")
       out.push_back({x.attr("Id"), x.attr("Type"), x.attr("Target")});
   return out;
@@ -66,11 +69,10 @@ std::string resolve(const std::string& source, const std::string& target) {
 bool ends_with(std::string_view s, std::string_view tail) { return s.size() >= tail.size() && s.ends_with(tail); }
 
 // The package's main part (_rels/.rels' officeDocument), else the usual name.
-std::string main_part(const Zip& zip, const char* usual, uint64_t* budget) {
+std::string main_part(const Zip& zip, const char* usual, Budget* b) {
   std::string xml, ignored;
-  Failure why;
-  if (zip.has("_rels/.rels") && member(zip, "_rels/.rels", budget, &xml, &ignored, &why))
-    for (const auto& r : relationships(xml))
+  if (zip.has("_rels/.rels") && member(zip, "_rels/.rels", b, &xml, &ignored))
+    for (const auto& r : relationships(xml, b))
       if (ends_with(r.type, "/officeDocument")) {
         const std::string part = resolve("", r.target);
         if (zip.has(part)) return part;
@@ -94,8 +96,9 @@ std::string squeeze(std::string_view s) {
 
 // The text of WordprocessingML (word) or DrawingML body XML: a paragraph a line; a table a line a row, its cells'
 // text separated by " | " (a nested table's rows inside its cell).  Deleted revisions, field codes, phonetic guides and
-// the fallback copy of alternate content are left out.
-std::string body_text(std::string_view xml, bool word) {
+// the fallback copy of alternate content are left out.  The text is spent from b as it is written: reading stops the
+// moment it would pass what is left.
+std::string body_text(std::string_view xml, bool word, Budget* b) {
   XmlReader x(xml);
   std::string out;
   std::vector<std::string_view> open;
@@ -106,6 +109,7 @@ std::string body_text(std::string_view xml, bool word) {
   std::vector<Table> tables;
   int skip = 0;
   auto emit = [&](std::string_view s) {
+    if (!b->take_text(s.size())) return;
     if (tables.empty()) {
       out += s;
       return;
@@ -113,7 +117,7 @@ std::string body_text(std::string_view xml, bool word) {
     for (const char c : s) tables.back().cell.push_back(c == '\n' || c == '\t' ? ' ' : c);
   };
   auto parent = [&] { return open.size() > 1 ? open[open.size() - 2] : std::string_view(); };
-  for (auto ev = x.next(); ev != XmlReader::kDone && ev != XmlReader::kError; ev = x.next()) {
+  for (auto ev = next(x, b); ev != XmlReader::kDone && ev != XmlReader::kError && b->ok(); ev = next(x, b)) {
     if (ev == XmlReader::kStart) {
       const std::string_view n = x.name();
       if (skip || n == "Fallback" || n == "delText" || n == "instrText" || n == "rPh" || n == "pPr" || n == "rPr" ||
@@ -155,6 +159,7 @@ std::string body_text(std::string_view xml, bool word) {
       tables.back().cell.clear();
     } else if (n == "tr" && !tables.empty()) {
       auto& t = tables.back();
+      if (!b->take_text(3 * t.cells.size() + 1)) break;
       std::string line;
       for (size_t i = 0; i < t.cells.size(); ++i) line += (i ? " | " : "") + t.cells[i];
       t.cells.clear();
@@ -180,12 +185,12 @@ int column_of(std::string_view ref) {
   return col;
 }
 
-std::vector<std::string> shared_strings(std::string_view xml) {
+std::vector<std::string> shared_strings(std::string_view xml, Budget* b) {
   std::vector<std::string> out;
   XmlReader x(xml);
   std::vector<std::string_view> open;
   int skip = 0;
-  for (auto ev = x.next(); ev != XmlReader::kDone && ev != XmlReader::kError; ev = x.next()) {
+  for (auto ev = next(x, b); ev != XmlReader::kDone && ev != XmlReader::kError; ev = next(x, b)) {
     if (ev == XmlReader::kStart) {
       if (skip || x.name() == "rPh") {
         ++skip;
@@ -204,8 +209,9 @@ std::vector<std::string> shared_strings(std::string_view xml) {
   return out;
 }
 
-// A sheet's rows: a line each, its cells from column A separated by " | " (at most kMaxColumns of them).
-std::string sheet_text(std::string_view xml, const std::vector<std::string>& strings) {
+// A sheet's rows: a line each, its cells from column A separated by " | " (at most kMaxColumns of them).  A cell's
+// text is spent from b before it is copied (a shared string can be repeated in millions of cells).
+std::string sheet_text(std::string_view xml, const std::vector<std::string>& strings, Budget* b) {
   constexpr int kMaxColumns = 1024;
   XmlReader x(xml);
   std::string out;
@@ -215,7 +221,7 @@ std::string sheet_text(std::string_view xml, const std::vector<std::string>& str
   std::string type, value, inline_text;
   bool in_cell = false;
   int col = 0;
-  for (auto ev = x.next(); ev != XmlReader::kDone && ev != XmlReader::kError; ev = x.next()) {
+  for (auto ev = next(x, b); ev != XmlReader::kDone && ev != XmlReader::kError && b->ok(); ev = next(x, b)) {
     if (ev == XmlReader::kStart) {
       const std::string_view n = x.name();
       if (skip || n == "rPh" || n == "f") {
@@ -252,18 +258,19 @@ std::string sheet_text(std::string_view xml, const std::vector<std::string>& str
     open.pop_back();
     if (n == "c" && in_cell) {
       in_cell = false;
-      std::string text;
+      const std::string* source = &value;
+      static const std::string kTrue = "TRUE", kFalse = "FALSE", kNone;
       if (type == "s") {
         char* end = nullptr;
         const unsigned long index = std::strtoul(value.c_str(), &end, 10);
-        if (end && *end == 0 && !value.empty() && index < strings.size()) text = strings[index];
+        source = end && *end == 0 && !value.empty() && index < strings.size() ? &strings[index] : &kNone;
       } else if (type == "inlineStr") {
-        text = inline_text;
+        source = &inline_text;
       } else if (type == "b") {
-        text = value == "1" ? "TRUE" : value == "0" ? "FALSE" : value;
-      } else {
-        text = value;
+        source = value == "1" ? &kTrue : value == "0" ? &kFalse : &value;
       }
+      if (!b->take_text(source->size() + 3)) break;
+      std::string text = *source;
       last_col = col;
       text = squeeze(text);
       if (!text.empty() && col <= kMaxColumns) row[col] = std::move(text);
@@ -282,68 +289,90 @@ std::string sheet_text(std::string_view xml, const std::vector<std::string>& str
 
 }  // namespace
 
-bool read_docx(const Zip& zip, uint64_t* budget, Body* out, std::string* err, Failure* why) {
-  const std::string part = main_part(zip, "word/document.xml", budget);
+bool read_docx(const Zip& zip, Budget* b, Body* out, std::string* err) {
+  const std::string part = main_part(zip, "word/document.xml", b);
   std::string xml;
-  if (!member(zip, part, budget, &xml, err, why)) return false;
-  out->text(tidy_text(body_text(xml, true)));
+  if (!member(zip, part, b, &xml, err)) return false;
+  const std::string text = body_text(xml, true, b);
+  if (!b->ok()) return false;
+  out->text(tidy_text(text));
   return true;
 }
 
-bool read_pptx(const Zip& zip, std::string_view pages, uint64_t* budget, Body* out, std::string* err, Failure* why) {
-  const std::string part = main_part(zip, "ppt/presentation.xml", budget);
+bool read_pptx(const Zip& zip, std::string_view pages, Budget* b, Body* out, std::string* err) {
+  const std::string part = main_part(zip, "ppt/presentation.xml", b);
   std::string xml, rels_xml;
-  if (!member(zip, part, budget, &xml, err, why)) return false;
-  if (zip.has(rels_of(part)) && !member(zip, rels_of(part), budget, &rels_xml, err, why)) return false;
+  if (!member(zip, part, b, &xml, err)) return false;
+  if (zip.has(rels_of(part)) && !member(zip, rels_of(part), b, &rels_xml, err)) return false;
   std::map<std::string, std::string> targets;
-  for (const auto& r : relationships(rels_xml)) targets[r.id] = resolve(part, r.target);
+  for (const auto& r : relationships(rels_xml, b)) targets[r.id] = resolve(part, r.target);
   std::vector<std::string> slides;
   XmlReader x(xml);
-  for (auto ev = x.next(); ev != XmlReader::kDone && ev != XmlReader::kError; ev = x.next())
+  for (auto ev = next(x, b); ev != XmlReader::kDone && ev != XmlReader::kError; ev = next(x, b))
     if (ev == XmlReader::kStart && x.name() == "sldId")
-      if (auto it = targets.find(x.attr("id", true)); it != targets.end() && zip.has(it->second))
+      if (auto it = targets.find(x.attr("id", true)); it != targets.end() && zip.has(it->second)) {
+        if (slides.size() == kMaxListed) return *err = "lists more than 65536 slides", false;
         slides.push_back(it->second);
+      }
+  if (!b->ok()) return false;
   std::vector<int> chosen;
   if (!select_pages(pages, int(slides.size()), "slide", &chosen, err)) return false;
+  if (chosen.size() > size_t(kMaxPages))
+    return *err = (pages.empty() ? "has " : "selects ") + std::to_string(chosen.size()) + " slides; at most " +
+                  std::to_string(kMaxPages) + " are read at once" +
+                  (pages.empty() ? ": name the ones to read in `pages`" : ""),
+           false;
   out->attrs = " slides=\"" + std::to_string(slides.size()) + "\"";
   if (!pages.empty()) out->attrs += " selected=\"" + std::string(pages) + "\"";
   for (const int k : chosen) {
     std::string slide;
-    if (!member(zip, slides[size_t(k - 1)], budget, &slide, err, why)) return false;
-    const std::string text = tidy_text(body_text(slide, false));
-    out->text("[slide " + std::to_string(k) + "]\n" + (text.empty() ? "" : text + "\n") + "\n");
+    if (!member(zip, slides[size_t(k - 1)], b, &slide, err)) return false;
+    const std::string text = body_text(slide, false, b);
+    if (!b->ok()) return *err = "slide " + std::to_string(k), false;
+    const std::string tidy = tidy_text(text);
+    out->text("[slide " + std::to_string(k) + "]\n" + (tidy.empty() ? "" : tidy + "\n") + "\n");
   }
   return true;
 }
 
-bool read_xlsx(const Zip& zip, uint64_t* budget, Body* out, std::string* err, Failure* why) {
-  const std::string part = main_part(zip, "xl/workbook.xml", budget);
+bool read_xlsx(const Zip& zip, Budget* b, Body* out, std::string* err) {
+  const std::string part = main_part(zip, "xl/workbook.xml", b);
   std::string xml, rels_xml, strings_xml;
-  if (!member(zip, part, budget, &xml, err, why)) return false;
-  if (zip.has(rels_of(part)) && !member(zip, rels_of(part), budget, &rels_xml, err, why)) return false;
+  if (!member(zip, part, b, &xml, err)) return false;
+  if (zip.has(rels_of(part)) && !member(zip, rels_of(part), b, &rels_xml, err)) return false;
   std::map<std::string, std::string> targets;
   std::string strings_part = resolve(part, "sharedStrings.xml");
-  for (const auto& r : relationships(rels_xml)) {
+  for (const auto& r : relationships(rels_xml, b)) {
     targets[r.id] = resolve(part, r.target);
     if (ends_with(r.type, "/sharedStrings")) strings_part = resolve(part, r.target);
   }
   std::vector<std::string> strings;
   if (zip.has(strings_part)) {
-    if (!member(zip, strings_part, budget, &strings_xml, err, why)) return false;
-    strings = shared_strings(strings_xml);
+    if (!member(zip, strings_part, b, &strings_xml, err)) return false;
+    strings = shared_strings(strings_xml, b);
   }
   std::vector<std::pair<std::string, std::string>> sheets;  // name, part
   XmlReader x(xml);
-  for (auto ev = x.next(); ev != XmlReader::kDone && ev != XmlReader::kError; ev = x.next())
+  for (auto ev = next(x, b); ev != XmlReader::kDone && ev != XmlReader::kError; ev = next(x, b))
     if (ev == XmlReader::kStart && x.name() == "sheet")
-      if (auto it = targets.find(x.attr("id", true)); it != targets.end() && zip.has(it->second))
+      if (auto it = targets.find(x.attr("id", true)); it != targets.end() && zip.has(it->second)) {
+        if (sheets.size() == kMaxListed) return *err = "lists more than 65536 sheets", false;
         sheets.push_back({x.attr("name"), it->second});
+      }
+  if (!b->ok()) return false;
+  if (sheets.size() > size_t(kMaxPages))
+    return *err = "has " + std::to_string(sheets.size()) + " sheets; at most " + std::to_string(kMaxPages) +
+                  " are read",
+           false;
   out->attrs = " sheets=\"" + std::to_string(sheets.size()) + "\"";
   for (const auto& [name, sheet_part] : sheets) {
     std::string sheet;
-    if (!member(zip, sheet_part, budget, &sheet, err, why)) return false;
-    const std::string text = tidy_text(sheet_text(sheet, strings));
-    out->text("[sheet " + name + "]\n" + (text.empty() ? "" : text + "\n") + "\n");
+    if (!member(zip, sheet_part, b, &sheet, err)) return false;
+    const std::string text = sheet_text(sheet, strings, b);
+    if (!b->ok()) return *err = "sheet " + clip_utf8(name, 64), false;
+    const std::string tidy = tidy_text(text);
+    // The sheet's name is the writer's: its markup characters as entities, like the wrapper's attributes.
+    out->text("[sheet " + escape_markup(name, true) + "]\n" + (tidy.empty() ? "" : tidy + "\n") + "\n");
   }
   return true;
 }

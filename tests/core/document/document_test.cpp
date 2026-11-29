@@ -5,6 +5,7 @@
 // scanned pages as images where the model reads them), text files (UTF-8, UTF-16, refusals), the <document> wrapper
 // and its parse cache, and the three APIs' document blocks (core/render/chat_json.h).  Every file is made here.
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -363,7 +364,7 @@ void test_zip() {
   const std::string file = z.finish();
   Zip zip;
   std::string err, out;
-  uint64_t budget = 1 << 20;
+  Budget budget;
   check(zip.open(reinterpret_cast<const uint8_t*>(file.data()), file.size(), &err) && zip.has("dir/b.xml") &&
             zip.read("a.txt", &out, &budget, &err) && out == "stored member" &&
             zip.read("dir/b.xml", &out, &budget, &err) && out == "stored member<x>deflated member</x>",
@@ -372,23 +373,23 @@ void test_zip() {
   bomb.add("word/document.xml", std::string(64, 'x'), true, 200u << 20);
   const std::string bomb_file = bomb.finish();
   Zip b;
-  bool refused = false;
-  budget = kMaxExpanded;
+  budget = Budget{};
   check(b.open(reinterpret_cast<const uint8_t*>(bomb_file.data()), bomb_file.size(), &err) &&
-            !b.read("word/document.xml", &out, &budget, &err, &refused) && refused && has(err, "64 MiB"),
+            !b.read("word/document.xml", &out, &budget, &err) && budget.hit == Budget::kExpand && has(err, "64 MiB"),
         "a member claiming 200 MiB is refused before it is inflated: " + err);
   ZipWriter ratio;
   ratio.add("x.xml", std::string(64, 'x'), true, 8u << 20);
   const std::string ratio_file = ratio.finish();
   Zip r;
   check(r.open(reinterpret_cast<const uint8_t*>(ratio_file.data()), ratio_file.size(), &err) &&
-            !r.read("x.xml", &out, &budget, &err, &refused) && refused && has(err, "zip bomb"),
+            !r.read("x.xml", &out, (budget = Budget{}, &budget), &err) && budget.hit == Budget::kExpand &&
+            has(err, "zip bomb"),
         "a member expanding thousands of times its size is a zip bomb: " + err);
   std::string damaged = file;
   damaged[30 + 5 + 2] ^= 0x20;  // the stored member's bytes
   Zip d;
   check(d.open(reinterpret_cast<const uint8_t*>(damaged.data()), damaged.size(), &err) &&
-            !d.read("a.txt", &out, &budget, &err) && has(err, "CRC"),
+            !d.read("a.txt", &out, (budget = Budget{}, &budget), &err) && budget.ok() && has(err, "CRC"),
         "a damaged member fails its CRC: " + err);
   const Read docx_bomb = read(bomb_file, "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                               "bomb.docx");
@@ -410,7 +411,7 @@ void test_office() {
         "a .pptx slide range");
   const Read x = read(xlsx(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "book.xlsx");
   check(x.ok && x.text == "<document name=\"book.xlsx\" sheets=\"2\">\n[sheet Sales]\nRegion | Total\nNorth | 42.5 |  | "
-                          "TRUE\n\n[sheet Notes & more]\n | inline note\n</document>\n",
+                          "TRUE\n\n[sheet Notes &amp; more]\n | inline note\n</document>\n",
         "an .xlsx: sheets by name, shared and inline strings, cached formula values, booleans (" + x.text + x.err + ")");
   const Read legacy = read("\xd0\xcf\x11\xe0", "application/msword", "old.doc");
   check(!legacy.ok && has(legacy.err, "legacy binary Office"), "a .doc is refused: " + legacy.err);
@@ -464,15 +465,15 @@ void test_pdf() {
     const Read cut = read(w.finish(1), "application/pdf");
     check(cut.ok && has(cut.text, "Line 1 of a compressed page") && !has(cut.text, "Line 12"),
           "a cut-off Flate stream gives the text before the cut");
-    uint64_t budget = 100;
+    Budget budget;
+    budget.expand = 100;
     Body body;
     std::string err;
-    Failure why;
     const std::string small = w.finish(1);
     w.set(4, PdfWriter::stream("/Filter /FlateDecode", unhex(kDynamicZlib)));
     const std::string whole = w.finish(1);
-    check(!read_pdf(reinterpret_cast<const uint8_t*>(whole.data()), whole.size(), "", {}, &budget, &body, &err, &why) &&
-              why.limit && has(err, "limit"),
+    check(!read_pdf(reinterpret_cast<const uint8_t*>(whole.data()), whole.size(), "", {}, &budget, &body, &err) &&
+              budget.hit == Budget::kExpand,
           "a page expanding past the budget is refused: " + err);
   }
   // Pages: a range, refusals, and the most read at once.
@@ -486,15 +487,24 @@ void test_pdf() {
     check(!r2.ok && has(r2.err, "document \"r.pdf\""), std::string("pages \"") + bad + "\" is refused: " + r2.err);
   }
   {
-    uint64_t budget = kMaxExpanded;
+    // Pages past kMaxPages: a tree of 601 leaves (one page object named 601 times).
+    std::string kids;
+    for (int k = 0; k < 601; ++k) kids += "3 0 R ";
+    PdfWriter w;
+    w.add("<< /Type /Catalog /Pages 2 0 R >>");
+    w.add("<< /Type /Pages /Kids [" + kids + "] /Count 601 >>");
+    w.add("<< /Type /Page /Parent 2 0 R >>");
+    const Read many = read(w.finish(1), "application/pdf", "many.pdf");
+    check(!many.ok && has(many.err, "601 pages; at most 600"), "more pages than are read at once are refused: " +
+                                                                   many.err);
+    // A step budget run out: the document is too complex to read.
+    Budget little;
+    little.work = 50;
     Body body;
     std::string err;
-    Failure why;
-    PdfOptions opt;
-    opt.max_pages = 2;
-    check(!read_pdf(reinterpret_cast<const uint8_t*>(four.data()), four.size(), "", opt, &budget, &body, &err, &why) &&
-              has(err, "4 pages; at most 2"),
-          "more pages than are read at once are refused: " + err);
+    check(!read_pdf(reinterpret_cast<const uint8_t*>(four.data()), four.size(), "", {}, &little, &body, &err) &&
+              little.hit == Budget::kWork,
+          "a document needing more steps than its budget is refused");
   }
   // Damaged cross-reference: every offset wrong, and startxref pointing nowhere.
   const Read shifted = read(pdf_of({page_text(1)}, "", {}, "", 7), "application/pdf");
@@ -681,6 +691,189 @@ void test_damaged() {
                           " still read)");
 }
 
+// ---- hostile files: each refused (or read) within its budget, quickly ----------------------------------------------
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// A file of objects with no cross-reference, or with the one given, as its bytes.
+std::string raw_pdf(const std::string& body, const std::string& tail = "") { return "%PDF-1.7\n" + body + tail; }
+
+void test_hostile() {
+  // B1: a trailer holding its catalog, page tree and a page inline, whose other kids fail to load until the file is
+  // scanned for them.  The scan must not replace the trailer the page tree is being read from.
+  {
+    const std::string content = "BT /F1 12 Tf 72 700 Td (Found by the scan.) Tj ET";
+    std::string body = "5 0 obj << /Type /Page /Contents 7 0 R /Resources << /Font << /F1 8 0 R >> >> >> endobj\n"
+                       "6 0 obj << /Type /Page >> endobj\n"
+                       "7 0 obj << /Length " + std::to_string(content.size()) + " >>\nstream\n" + content +
+                       "\nendstream endobj\n"
+                       "8 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n";
+    std::string file = raw_pdf(body);
+    const size_t xref = file.size();
+    file += "xref\n0 1\n0000000000 65535 f \ntrailer\n"
+            "<< /Root << /Pages << /Kids [ << /Type /Page /Contents 9 0 R >> 5 0 R 6 0 R ] >> >> >>\n"
+            "startxref\n" + std::to_string(xref) + "\n%%EOF\n";
+    const Read r = read(file, "application/pdf", "inline.pdf");
+    check(r.ok && has(r.text, "pages=\"3\"") && has(r.text, "[page 2]\nFound by the scan."),
+          "a trailer's inline page tree stays readable while a failed load scans the file (" + r.text + r.err + ")");
+  }
+  // B2: one raw 1 MiB stream named 65536 times in a page's /Contents: refused within the stream limits.
+  {
+    const std::string mib(size_t(1) << 20, ' ');
+    std::string refs;
+    for (int k = 0; k < 65536; ++k) refs += "4 0 R ";
+    PdfWriter w;
+    w.add("<< /Type /Catalog /Pages 2 0 R >>");
+    w.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    w.add("<< /Type /Page /Parent 2 0 R /Contents [" + refs + "] >>");
+    w.add(PdfWriter::stream("", mib));
+    const auto t0 = std::chrono::steady_clock::now();
+    const Read r = read(w.finish(1), "application/pdf", "repeat.pdf");
+    const double ms = ms_since(t0);
+    check(!r.ok && has(r.err, "expands past its limits") && ms < 1000,
+          "a raw stream named 65536 times in /Contents is refused in " + std::to_string(int(ms)) + " ms: " + r.err);
+  }
+  // B3: a form of 64 KB of text drawn 260 times on each of 600 pages (one page object shared): refused at the first
+  // page past 16 MiB, not after gigabytes.
+  {
+    std::string draws;
+    for (int k = 0; k < 260; ++k) draws += "/X Do ";
+    std::string kids;
+    for (int k = 0; k < 600; ++k) kids += "3 0 R ";
+    PdfWriter w;
+    w.add("<< /Type /Catalog /Pages 2 0 R >>");
+    w.add("<< /Type /Pages /Kids [" + kids + "] /Count 600 >>");
+    w.add("<< /Type /Page /Parent 2 0 R /Resources << /XObject << /X 5 0 R >> >> /Contents 4 0 R >>");
+    w.add(PdfWriter::stream("", draws));
+    w.add(PdfWriter::stream("/Type /XObject /Subtype /Form /Resources << /Font << /F1 6 0 R >> >> /Filter /FlateDecode",
+                            zlib_literals("BT /F1 12 Tf 72 700 Td (" + std::string(65536, 'A') + ") Tj ET")));
+    w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    const auto t0 = std::chrono::steady_clock::now();
+    const Read r = read(w.finish(1), "application/pdf", "forms.pdf");
+    const double ms = ms_since(t0);
+    check(!r.ok && has(r.err, "more than 16 MiB of text") && has(r.err, "page 1") && ms < 1000,
+          "a form drawn into more than 16 MiB of text is refused at its page in " + std::to_string(int(ms)) +
+              " ms: " + r.err);
+  }
+  // B3: a stored 1 MiB shared string in 100000 cells: refused once 16 MiB of text is reached.
+  {
+    ZipWriter z;
+    z.add("xl/workbook.xml",
+          "<workbook xmlns:r=\"r\"><sheets><sheet name=\"S\" r:id=\"rId1\"/></sheets></workbook>", false);
+    z.add("xl/_rels/workbook.xml.rels",
+          "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>", false);
+    z.add("xl/sharedStrings.xml", "<sst><si><t>" + std::string(size_t(1) << 20, 'B') + "</t></si></sst>", false);
+    std::string cells;
+    for (int k = 0; k < 100000; ++k) cells += "<c t=\"s\"><v>0</v></c>";
+    z.add("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row>" + cells + "</row></sheetData></worksheet>", false);
+    const auto t0 = std::chrono::steady_clock::now();
+    const Read r = read(z.finish(), "", "strings.xlsx");
+    const double ms = ms_since(t0);
+    check(!r.ok && has(r.err, "more than 16 MiB of text") && ms < 1000,
+          "a shared string repeated past 16 MiB is refused in " + std::to_string(int(ms)) + " ms: " + r.err);
+  }
+  // H1: an object stream holding an array of 1.3 million numbers: refused at the parsed-object budget.
+  {
+    std::string arrays = "[";
+    for (int k = 0; k < 20; ++k) {
+      arrays += "[";
+      for (int j = 0; j < 65000; ++j) arrays += "0 ";
+      arrays += "] ";
+    }
+    arrays += "]";
+    const std::string header = "3 0 ";
+    std::string body = "1 0 obj << /Type /Catalog /Pages 3 0 R >> endobj\n2 0 obj << /Type /ObjStm /N 1 /First " +
+                       std::to_string(header.size()) + " /Length " + std::to_string(header.size() + arrays.size()) +
+                       " >>\nstream\n" + header + arrays + "\nendstream endobj\n";
+    const auto t0 = std::chrono::steady_clock::now();
+    const Read r = read(raw_pdf(body), "application/pdf", "nodes.pdf");
+    const double ms = ms_since(t0);
+    check(!r.ok && has(r.err, "too many objects") && ms < 1000,
+          "an object of 1.3 million parsed objects is refused in " + std::to_string(int(ms)) + " ms: " + r.err);
+  }
+  // H2: files that made the readers' work grow faster than their size, each answered in well under a second.
+  auto timed = [](const char* what, const std::string& file, const std::string& media, const std::string& pages = "") {
+    const auto t0 = std::chrono::steady_clock::now();
+    const Read r = read(file, media, "hostile", false, pages);
+    const double ms = ms_since(t0);
+    check(ms < 1000, std::string(what) + " answered in " + std::to_string(int(ms)) + " ms (" +
+                         (r.ok ? "read" : r.err.substr(0, 120)) + ")");
+  };
+  {
+    std::string file = "%PDF-1.7\n";
+    for (int k = 0; k < 300000; ++k) file += "trailer<<";
+    timed("no startxref and 300000 nested trailer dictionaries", file, "application/pdf");
+  }
+  {
+    std::string file = "%PDF-1.7\n";
+    for (int k = 0; k < 200000; ++k) file += "1 0 obj\n";
+    file += "1 0 obj << /Type /Catalog /Junk [";
+    for (int k = 0; k < 1000000; ++k) file += "0 ";
+    file += "] >> endobj\n";
+    timed("1 0 obj written 200000 times before a 2 MB object", file, "application/pdf");
+  }
+  {
+    std::string file = "%PDF-1.7\n";
+    for (int k = 1; k <= 100000; ++k) file += std::to_string(k) + " 0 obj<<>>stream\n";
+    timed("100000 streams with no endstream", file, "application/pdf");
+  }
+  {
+    // 3000 page-tree nodes, each with the same /Kids array of all 3000.
+    std::string kids;
+    for (int k = 10; k < 3010; ++k) kids += std::to_string(k) + " 0 R ";
+    std::string body = "1 0 obj << /Type /Catalog /Pages 10 0 R >> endobj\n4 0 obj [" + kids + "] endobj\n";
+    for (int k = 10; k < 3010; ++k) body += std::to_string(k) + " 0 obj << /Type /Pages /Kids 4 0 R >> endobj\n";
+    timed("3000 page-tree nodes sharing one /Kids array of all of them", raw_pdf(body), "application/pdf");
+  }
+  {
+    // A ToUnicode map of 200000 ranges (100 a block) and 200000 glyphs looked up in it.
+    std::string cmap = "/CIDInit /ProcSet findresource begin begincmap 1 begincodespacerange <0000> <FFFF> "
+                       "endcodespacerange\n";
+    char entry[64];
+    for (int block = 0; block < 2000; ++block) {
+      cmap += "100 beginbfrange\n";
+      for (int k = 0; k < 100; ++k) {
+        const int code = (block * 100 + k) % 65536;
+        std::snprintf(entry, sizeof entry, "<%04X> <%04X> <0041>\n", code, code);
+        cmap += entry;
+      }
+      cmap += "endbfrange\n";
+    }
+    cmap += "endcmap end";
+    std::string glyphs;
+    for (int k = 0; k < 200000; ++k) {
+      std::snprintf(entry, sizeof entry, "%04X", (k * 7) % 65536);
+      glyphs += entry;
+    }
+    PdfWriter w;
+    w.add("<< /Type /Catalog /Pages 2 0 R >>");
+    w.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    w.add("<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>");
+    w.add(PdfWriter::stream("", "BT /F1 1 Tf <" + glyphs + "> Tj ET"));
+    w.add("<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>");
+    w.add("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /DW 500 >>");
+    w.add(PdfWriter::stream("", cmap));
+    timed("a 200000-range ToUnicode map looked up for 200000 glyphs", w.finish(1), "application/pdf");
+  }
+  {
+    ZipWriter z;
+    for (int k = 0; k < 65000; ++k) z.add("x/" + std::to_string(k) + ".xml", "x", false);
+    timed("a ZIP of 65000 members", z.finish(), "");
+  }
+  {
+    const std::string four = pdf_of({page_text(1), page_text(2)});
+    std::string pages;
+    while (pages.size() < (size_t(1) << 20)) pages += "1-2,";
+    pages += "1";
+    const auto t0 = std::chrono::steady_clock::now();
+    const Read r = read(four, "application/pdf", "spec.pdf", false, pages);
+    check(!r.ok && has(r.err, "longer than 256 bytes") && ms_since(t0) < 1000, "a 1 MiB pages string is refused: " +
+                                                                                  r.err);
+  }
+}
+
 void test_chat_json() {
   const std::string pdf = pdf_of({page_text(1)});
   const std::string pdf_b64 = base64(pdf);
@@ -729,7 +922,8 @@ void test_chat_json() {
       {"type": "file", "file": {"filename": "r.pdf", "file_data": ""}}]}])");
   chat[1]["content"][1]["file"]["file_data"] = "data:application/pdf;base64," + pdf_b64;
   check(messages_from_openai(chat, &msgs, &err) && msgs.size() == 2 &&
-            msgs[1].content == "Read: <document name=\"r.pdf\" pages=\"1\">\n[page 1]\nPage 1 body text.\n</document>\n",
+            msgs[1].content ==
+                "Read: \n<document name=\"r.pdf\" pages=\"1\">\n[page 1]\nPage 1 body text.\n</document>\n",
         "an OpenAI chat file part " + err);
   ojson bare = chat;
   bare[1]["content"][1]["file"]["file_data"] = pdf_b64;
@@ -748,7 +942,7 @@ void test_chat_json() {
       {"type": "input_file", "filename": "t.txt", "file_data": "data:text/plain;base64,aGVsbG8="}]}])");
   items[0]["content"][1]["file_url"] = "data:application/pdf;base64," + pdf_b64;
   check(messages_from_responses("", items, &msgs, &err) && msgs.size() == 3 &&
-            has(msgs[0].content, "See <document name=\"s.pdf\" pages=\"1\" selected=\"1\">") &&
+            has(msgs[0].content, "See \n<document name=\"s.pdf\" pages=\"1\" selected=\"1\">") &&
             msgs[2].content == "<document name=\"t.txt\">\nhello\n</document>\n",
         "Responses input_file parts in a user message and a function call's output " + err);
   ojson remote = ojson::parse(R"([{"role": "user", "content": [{"type": "input_file", "file_url": "http://10.0.0.1/x"}]}])");
@@ -793,6 +987,7 @@ int main(int argc, char** argv) {
   test_text();
   test_cache();
   test_damaged();
+  test_hostile();
   test_chat_json();
   return flyx::test::finish("document_test");
 }

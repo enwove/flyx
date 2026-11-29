@@ -141,7 +141,7 @@ struct Fixed {
 
 }  // namespace
 
-Inflated inflate(const uint8_t* in, size_t n, bool zlib, size_t limit, std::vector<uint8_t>* out) {
+Inflated inflate(const uint8_t* in, size_t n, bool zlib, size_t limit, std::vector<uint8_t>* out, uint64_t* work) {
   if (zlib) {
     if (n < 2) return Inflated::kTruncated;
     const unsigned cmf = in[0], flg = in[1];
@@ -159,6 +159,11 @@ Inflated inflate(const uint8_t* in, size_t n, bool zlib, size_t limit, std::vect
   for (;;) {
     uint32_t last = 0, type = 0;
     if (!bits.get(1, &last) || !bits.get(2, &type)) return Inflated::kTruncated;
+    if (work) {
+      const uint64_t cost = type == 2 ? kDynamicBlockSteps : 1;
+      if (*work < cost) return Inflated::kWork;
+      *work -= cost;
+    }
     if (type == 0) {
       bits.align();
       if (n - bits.pos < 4) return Inflated::kTruncated;

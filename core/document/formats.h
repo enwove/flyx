@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The readers behind core/document/document.h: each turns one kind of file into the body of its <document> element
-// (its text, with [page K] / [slide K] / [sheet NAME] markers, and for a scanned PDF page its image).  All of them
-// expand at most `budget` bytes (decompressed streams and archive members) and refuse what would go past it.
+// (its text, with [page K] / [slide K] / [sheet NAME] markers, and for a scanned PDF page its image).  Each spends a
+// Budget as it reads and stops the moment any part of it runs out.
 #pragma once
 
 #include <cstdint>
@@ -10,11 +10,44 @@
 #include <string_view>
 #include <vector>
 
+#include "core/document/document.h"
 #include "core/interfaces/chat.h"
 
 namespace flyx::document {
 
 class Zip;
+
+// What reading one document may cost, spent as it is read: what it expands to, what it keeps parsed, the steps it
+// takes and the time; and the text its request may still take.  A reader that runs out of one stops at once and
+// fails; `hit` says which ran out (the request's error names it).  Every limit is the request's (HTTP 400).
+struct Budget {
+  uint64_t expand = kMaxExpanded;  // bytes taken out of the file: streams decompressed or copied, archive members
+  uint64_t nodes = kMaxNodes;      // PDF objects parsed and kept, CMap entries, object stream index entries
+  uint64_t work = kMaxWork;        // steps: tokens, operators, glyphs, lookups, page-tree visits, DEFLATE blocks
+  size_t text = kMaxText;          // text bytes the request may still take
+  double deadline_ms = 0;          // os::now_ms() past this, the document took too long (0: no deadline)
+  enum Hit { kNone, kExpand, kNodes, kWork, kTime, kText } hit = kNone;
+
+  bool ok() const { return hit == kNone; }
+  // Takes n of *left, or records `why` and refuses.
+  bool take(uint64_t* left, uint64_t n, Hit why) {
+    if (hit != kNone) return false;
+    if (n > *left) return hit = why, false;
+    *left -= n;
+    return true;
+  }
+  bool take_text(size_t n) {
+    if (hit != kNone) return false;
+    if (n > text) return hit = kText, false;
+    text -= n;
+    return true;
+  }
+  // n steps of work; now and then the clock too.
+  bool step(uint64_t n = 1);
+
+ private:
+  uint64_t since_clock_ = 0;
+};
 
 // What a reader gives: attributes for the <document> tag (` pages="12"`), and its content in order.
 struct Body {
@@ -34,31 +67,37 @@ struct Body {
     for (const auto& p : parts) n += p.text.size();
     return n;
   }
-};
-
-// Why a reader failed, beyond its message: a limit refused the input (HTTP 400 either way; the limit is named).
-struct Failure {
-  bool limit = false;
+  int images() const {
+    int n = 0;
+    for (const auto& p : parts) n += p.kind == interfaces::ContentPart::kImage;
+    return n;
+  }
+  size_t image_bytes() const {
+    size_t n = 0;
+    for (const auto& p : parts) n += p.image ? p.image->bytes.size() : 0;
+    return n;
+  }
 };
 
 // Sorted, distinct 1-based numbers in [1, count] from "1-5,8", "3", "2-" (to the last); "" selects all.  False (and
-// *err) where the spec is malformed or names a number past `count` (`unit`: "page", "slide").
+// *err) where the spec is malformed, longer than kMaxPagesSpec bytes, or names a number past `count` (`unit`:
+// "page", "slide").
 bool select_pages(std::string_view spec, int count, const char* unit, std::vector<int>* out, std::string* err);
 
-// Office Open XML: the main parts read from the archive.
-bool read_docx(const Zip& zip, uint64_t* budget, Body* out, std::string* err, Failure* why);
-bool read_pptx(const Zip& zip, std::string_view pages, uint64_t* budget, Body* out, std::string* err, Failure* why);
-bool read_xlsx(const Zip& zip, uint64_t* budget, Body* out, std::string* err, Failure* why);
+// Office Open XML: the main parts read from the archive.  At most kMaxPages slides or sheets.
+bool read_docx(const Zip& zip, Budget* b, Body* out, std::string* err);
+bool read_pptx(const Zip& zip, std::string_view pages, Budget* b, Body* out, std::string* err);
+bool read_xlsx(const Zip& zip, Budget* b, Body* out, std::string* err);
 
-// PDF.  images: a scanned page (almost no text, a raster image of some size) gives that image after its marker; else
-// the marker says the page has no text.  max_pages: the most pages read at once.
+// PDF.  images: a scanned page (almost no text, a raster image of some size) gives that image after its marker,
+// while max_images and max_image_bytes allow; else the marker says the page has no text.
 struct PdfOptions {
   bool images = false;
-  int max_pages = 600;
-  int max_images = 64;
+  int max_images = 0;
+  size_t max_image_bytes = 0;
 };
-bool read_pdf(const uint8_t* data, size_t n, std::string_view pages, const PdfOptions& opt, uint64_t* budget, Body* out,
-              std::string* err, Failure* why);
+bool read_pdf(const uint8_t* data, size_t n, std::string_view pages, const PdfOptions& opt, Budget* b, Body* out,
+              std::string* err);
 
 // Text tidied for the model: CR LF and lone CR as LF, no spaces or tabs before a line's end, at most one empty line in
 // a row, none at the start or the end.

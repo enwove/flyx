@@ -17,6 +17,7 @@
 #include "core/document/formats.h"
 #include "core/document/inflate.h"
 #include "core/document/pdf_glyphs.h"
+#include "core/document/text.h"
 #include "core/vision/image.h"
 
 namespace flyx::document {
@@ -28,8 +29,8 @@ namespace {
 struct Obj {
   enum Type : uint8_t { kNull, kBool, kNum, kName, kStr, kArr, kDict, kRef, kStream } t = kNull;
   bool b = false;
-  double n = 0;
   int ref = 0;
+  double n = 0;
   std::string s;                  // kName (without the slash), kStr (bytes)
   std::vector<Obj> a;             // kArr
   std::vector<std::string> keys;  // kDict, kStream: the dictionary's keys and values
@@ -59,17 +60,37 @@ int hexval(uint8_t c) {
 }
 
 constexpr int kMaxDepth = 64;
-constexpr uint64_t kMaxStream = uint64_t(64) << 20;  // bytes one stream expands to
-constexpr size_t kMaxItems = size_t(1) << 16;  // elements of one array or dictionary
-constexpr long long kMaxObjects = 1 << 21;      // object numbers
-constexpr size_t kMaxLoaded = 500000;           // objects parsed and kept for one document
-constexpr int kMaxNesting = 64;                 // objects loading other objects (object streams, lengths)
+constexpr size_t kMaxArrayItems = size_t(1) << 16;  // elements of one array kept
+constexpr size_t kMaxDictKeys = size_t(1) << 12;    // keys of one dictionary kept (a lookup scans them)
+constexpr long long kMaxObjects = 1 << 21;          // object numbers
+constexpr size_t kMaxLoaded = 500000;               // objects parsed and kept for one document
+constexpr int kMaxNesting = 64;                     // objects loading other objects (object streams, lengths)
+// Objects one operator's operands may hold, or one object parsed and dropped (the file scanned for its objects).
+constexpr uint64_t kMaxTransient = uint64_t(1) << 17;
 
-// PDF's tokens over bytes: objects, and the keywords (operators) between them.
+// PDF's tokens over bytes: objects, and the keywords (operators) between them.  Each object read is a step of b's
+// work and one of *nodes (b's kept objects, or an allowance for objects parsed and soon dropped); with `soft`, the
+// allowance running out only ends the parse (exhausted), without failing the document.
 struct Lexer {
   const uint8_t* p = nullptr;
   size_t n = 0, i = 0;
+  Budget* b = nullptr;
+  uint64_t* nodes = nullptr;
+  bool soft = false, exhausted = false;
 
+  bool stopped() const { return exhausted || (b && !b->ok()); }
+  bool spend() {
+    if (!b) return true;
+    if (!b->step()) return false;
+    if (!nodes) return true;
+    if (*nodes == 0) {
+      exhausted = true;
+      if (!soft && b->ok()) b->hit = Budget::kNodes;
+      return false;
+    }
+    --*nodes;
+    return true;
+  }
   void skip() {
     while (i < n) {
       if (ws(p[i])) {
@@ -186,10 +207,11 @@ struct Lexer {
       }
     }
   }
-  // One object here.  False at a keyword (i left at it) or at a stray delimiter (i past it), or at the end.
+  // One object here.  False at a keyword (i left at it), at a stray delimiter (i past it), at the end, or where the
+  // budget ran out (stopped()).
   bool value(Obj* out, int depth = 0) {
     skip();
-    if (i >= n || depth > kMaxDepth) return false;
+    if (i >= n || depth > kMaxDepth || stopped() || !spend()) return false;
     const uint8_t c = p[i];
     *out = Obj{};
     if (c == '/') {
@@ -208,7 +230,7 @@ struct Lexer {
         out->t = Obj::kDict;
         for (;;) {
           skip();
-          if (i >= n) return true;
+          if (i >= n || stopped()) return true;
           if (p[i] == '>') {
             i += (i + 1 < n && p[i + 1] == '>') ? 2 : 1;
             return true;
@@ -216,7 +238,7 @@ struct Lexer {
           if (p[i] != '/') {
             Obj ignored;
             const size_t at = i;
-            if (!value(&ignored, depth + 1) && i == at) {
+            if (!value(&ignored, depth + 1) && i == at && !stopped()) {
               if (word().empty()) ++i;
             }
             continue;
@@ -226,11 +248,12 @@ struct Lexer {
           Obj v;
           const size_t at = i;
           if (!value(&v, depth + 1)) {
+            if (stopped()) return true;
             skip();
             if (i < n && p[i] == '>') v = Obj{};
             else if (i == at && word().empty() && i < n) ++i;
           }
-          if (out->keys.size() < kMaxItems) {
+          if (out->keys.size() < kMaxDictKeys) {
             out->keys.push_back(std::move(key));
             out->vals.push_back(std::move(v));
           }
@@ -245,7 +268,7 @@ struct Lexer {
       out->t = Obj::kArr;
       for (;;) {
         skip();
-        if (i >= n) return true;
+        if (i >= n || stopped()) return true;
         if (p[i] == ']') {
           ++i;
           return true;
@@ -253,8 +276,8 @@ struct Lexer {
         Obj v;
         const size_t at = i;
         if (value(&v, depth + 1)) {
-          if (out->a.size() < kMaxItems) out->a.push_back(std::move(v));
-        } else if (i == at && word().empty() && i < n) {
+          if (out->a.size() < kMaxArrayItems) out->a.push_back(std::move(v));
+        } else if (i == at && !stopped() && word().empty() && i < n) {
           ++i;
         }
       }
@@ -482,24 +505,6 @@ void unpredict(const Obj* parms, std::string* data) {
 
 // ---- text helpers -------------------------------------------------------------------------------------------------
 
-void put_utf8(uint32_t cp, std::string* out) {
-  if (cp < 0x80) {
-    out->push_back(char(cp));
-  } else if (cp < 0x800) {
-    out->push_back(char(0xc0 | (cp >> 6)));
-    out->push_back(char(0x80 | (cp & 0x3f)));
-  } else if (cp < 0x10000) {
-    out->push_back(char(0xe0 | (cp >> 12)));
-    out->push_back(char(0x80 | ((cp >> 6) & 0x3f)));
-    out->push_back(char(0x80 | (cp & 0x3f)));
-  } else {
-    out->push_back(char(0xf0 | (cp >> 18)));
-    out->push_back(char(0x80 | ((cp >> 12) & 0x3f)));
-    out->push_back(char(0x80 | ((cp >> 6) & 0x3f)));
-    out->push_back(char(0x80 | (cp & 0x3f)));
-  }
-}
-
 // A code point as text: ligatures spelled out, a no-break space as a space, controls, soft hyphens, replacement
 // characters and private-use symbols (a symbol font's glyphs) left out.
 void put_text(uint32_t cp, std::string* out) {
@@ -525,10 +530,10 @@ void put_text(uint32_t cp, std::string* out) {
 }
 
 // UTF-16BE code units as text.
-void put_utf16(const std::vector<uint16_t>& units, std::string* out) {
-  for (size_t i = 0; i < units.size(); ++i) {
+void put_utf16(const uint16_t* units, size_t n, std::string* out) {
+  for (size_t i = 0; i < n; ++i) {
     uint32_t cp = units[i];
-    if (cp >= 0xd800 && cp < 0xdc00 && i + 1 < units.size() && units[i + 1] >= 0xdc00 && units[i + 1] < 0xe000)
+    if (cp >= 0xd800 && cp < 0xdc00 && i + 1 < n && units[i + 1] >= 0xdc00 && units[i + 1] < 0xe000)
       cp = 0x10000 + ((cp - 0xd800) << 10) + (units[++i] - 0xdc00);
     put_text(cp, out);
   }
@@ -542,7 +547,8 @@ uint32_t code_of(std::string_view bytes) {
 
 // ---- CMaps --------------------------------------------------------------------------------------------------------
 
-constexpr size_t kMaxMappings = size_t(1) << 20;
+constexpr size_t kMaxMappings = size_t(1) << 20;  // a CMap's entries (each also a kept node of the budget)
+constexpr size_t kMaxSpaces = 64;                 // a CMap's codespace ranges (writers give one to four)
 
 struct CMap {
   struct Space {
@@ -557,7 +563,9 @@ struct CMap {
   std::vector<Space> space;
   std::unordered_map<uint32_t, std::vector<uint16_t>> chars;
   std::unordered_map<uint32_t, uint32_t> cid_chars;
+  // Sorted by their first code once read (finish()); reach[k]: the highest last code of ranges[0..k].
   std::vector<Range> ranges, cid_ranges;
+  std::vector<uint32_t> reach, cid_reach;
   size_t mappings = 0;
 
   bool empty() const { return chars.empty() && ranges.empty() && cid_chars.empty() && cid_ranges.empty(); }
@@ -570,24 +578,44 @@ struct CMap {
     }
     return std::min<int>(fallback, int(bytes.size() - i));
   }
+  static void sort(std::vector<Range>* rs, std::vector<uint32_t>* reach) {
+    std::stable_sort(rs->begin(), rs->end(), [](const Range& x, const Range& y) { return x.lo < y.lo; });
+    reach->clear();
+    uint32_t top = 0;
+    for (const auto& r : *rs) reach->push_back(top = std::max(top, r.hi));
+  }
+  void finish() {
+    sort(&ranges, &reach);
+    sort(&cid_ranges, &cid_reach);
+  }
+  // The range holding `code`: the last that starts at or before it, else (overlapping ranges) one of the few before
+  // that whose reach still covers it.
+  static const Range* range_of(const std::vector<Range>& rs, const std::vector<uint32_t>& reach, uint32_t code) {
+    auto it = std::upper_bound(rs.begin(), rs.end(), code, [](uint32_t c, const Range& r) { return c < r.lo; });
+    for (int tries = 0; it != rs.begin() && tries < 8; ++tries) {
+      --it;
+      if (reach[size_t(it - rs.begin())] < code) return nullptr;
+      if (code <= it->hi) return &*it;
+    }
+    return nullptr;
+  }
   bool unicode(uint32_t code, std::string* out) const {
     if (const auto it = chars.find(code); it != chars.end()) {
-      put_utf16(it->second, out);
+      put_utf16(it->second.data(), it->second.size(), out);
       return true;
     }
-    for (const auto& r : ranges)
-      if (code >= r.lo && code <= r.hi && !r.base.empty()) {
-        std::vector<uint16_t> units = r.base;
-        units.back() = uint16_t(units.back() + (code - r.lo));
-        put_utf16(units, out);
-        return true;
-      }
-    return false;
+    const Range* r = range_of(ranges, reach, code);
+    if (!r || r->base.empty()) return false;
+    uint16_t units[8];
+    const size_t n = std::min<size_t>(r->base.size(), 8);
+    std::copy(r->base.begin(), r->base.begin() + std::ptrdiff_t(n), units);
+    units[n - 1] = uint16_t(units[n - 1] + (code - r->lo));
+    put_utf16(units, n, out);
+    return true;
   }
   bool cid(uint32_t code, uint32_t* out) const {
     if (const auto it = cid_chars.find(code); it != cid_chars.end()) return *out = it->second, true;
-    for (const auto& r : cid_ranges)
-      if (code >= r.lo && code <= r.hi) return *out = r.cid + (code - r.lo), true;
+    if (const Range* r = range_of(cid_ranges, cid_reach, code)) return *out = r->cid + (code - r->lo), true;
     return false;
   }
 };
@@ -599,34 +627,39 @@ std::vector<uint16_t> utf16_units(std::string_view s) {
   return out;
 }
 
-void parse_cmap(std::string_view data, CMap* m) {
-  Lexer L{reinterpret_cast<const uint8_t*>(data.data()), data.size()};
+// A CMap's codespace, character and range mappings.  Its tokens are steps of b's work, the operands of each block an
+// allowance of transient objects, and its entries kept nodes of b.
+void parse_cmap(std::string_view data, CMap* m, Budget* b) {
+  uint64_t allowance = kMaxTransient;
+  Lexer L{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 0, b, &allowance};
   std::vector<Obj> ops;
   auto take = [&](auto&& each, size_t arity) {
-    for (size_t k = 0; k + arity <= ops.size(); k += arity) each(&ops[k]);
+    for (size_t k = 0; k + arity <= ops.size() && b->ok(); k += arity) each(&ops[k]);
   };
+  auto mapping = [&] { return m->mappings < kMaxMappings && b->take(&b->nodes, 1, Budget::kNodes) && ++m->mappings; };
   for (;;) {
     Obj v;
     if (L.value(&v)) {
       if (ops.size() < 3 * 10000) ops.push_back(std::move(v));
       continue;
     }
-    if (L.end()) break;
+    if (L.stopped() || L.end()) break;
     const std::string_view w = L.word();
     if (w.empty()) {
       ++L.i;
       ops.clear();
+      allowance = kMaxTransient;
       continue;
     }
     if (w == "endcodespacerange") {
       take([&](Obj* o) {
-        if (o[0].t == Obj::kStr && o[1].t == Obj::kStr && !o[0].s.empty() && o[0].s.size() <= 4)
+        if (o[0].t == Obj::kStr && o[1].t == Obj::kStr && !o[0].s.empty() && o[0].s.size() <= 4 &&
+            m->space.size() < kMaxSpaces)
           m->space.push_back({code_of(o[0].s), code_of(o[1].s), int(o[0].s.size())});
       }, 2);
     } else if (w == "endbfchar") {
       take([&](Obj* o) {
-        if (o[0].t != Obj::kStr || m->mappings >= kMaxMappings) return;
-        ++m->mappings;
+        if (o[0].t != Obj::kStr || !mapping()) return;
         if (o[1].t == Obj::kStr) {
           m->chars[code_of(o[0].s)] = utf16_units(o[1].s);
         } else if (o[1].t == Obj::kName) {
@@ -647,30 +680,31 @@ void parse_cmap(std::string_view data, CMap* m) {
       }, 2);
     } else if (w == "endbfrange") {
       take([&](Obj* o) {
-        if (o[0].t != Obj::kStr || o[1].t != Obj::kStr || m->mappings >= kMaxMappings) return;
+        if (o[0].t != Obj::kStr || o[1].t != Obj::kStr) return;
         const uint32_t lo = code_of(o[0].s), hi = std::min(code_of(o[1].s), lo + 0xffffu);
         if (hi < lo) return;
         if (o[2].t == Obj::kStr) {
-          ++m->mappings;
-          m->ranges.push_back({lo, hi, utf16_units(o[2].s)});
+          if (mapping()) m->ranges.push_back({lo, hi, utf16_units(o[2].s)});
         } else if (o[2].t == Obj::kArr) {
-          for (size_t k = 0; k < o[2].a.size() && lo + k <= hi && m->mappings < kMaxMappings; ++k, ++m->mappings)
+          for (size_t k = 0; k < o[2].a.size() && lo + k <= hi && mapping(); ++k)
             if (o[2].a[k].t == Obj::kStr) m->chars[lo + uint32_t(k)] = utf16_units(o[2].a[k].s);
         }
       }, 3);
     } else if (w == "endcidrange") {
       take([&](Obj* o) {
-        if (o[0].t == Obj::kStr && o[1].t == Obj::kStr && o[2].t == Obj::kNum && m->mappings++ < kMaxMappings)
+        if (o[0].t == Obj::kStr && o[1].t == Obj::kStr && o[2].t == Obj::kNum && mapping())
           m->cid_ranges.push_back({code_of(o[0].s), code_of(o[1].s), {}, uint32_t(whole(o[2].n, 0, UINT32_MAX))});
       }, 3);
     } else if (w == "endcidchar") {
       take([&](Obj* o) {
-        if (o[0].t == Obj::kStr && o[1].t == Obj::kNum && m->mappings++ < kMaxMappings)
+        if (o[0].t == Obj::kStr && o[1].t == Obj::kNum && mapping())
           m->cid_chars[code_of(o[0].s)] = uint32_t(whole(o[1].n, 0, UINT32_MAX));
       }, 2);
     }
     ops.clear();
+    allowance = kMaxTransient;
   }
+  m->finish();
 }
 
 // ---- matrices -----------------------------------------------------------------------------------------------------
@@ -695,8 +729,7 @@ M matrix(const Obj* ops) {
 struct Font {
   bool composite = false, identity = true, utf16 = false, mono = false, symbolic = false;
   int code_bytes = 1;
-  CMap to_unicode, encoding;
-  bool has_to_unicode = false, has_encoding = false;
+  std::shared_ptr<const CMap> to_unicode, encoding;  // null: none (shared by the fonts whose stream it is)
   uint32_t simple[256] = {};
   int first_char = 0;
   std::vector<double> widths;
@@ -705,15 +738,16 @@ struct Font {
     uint32_t lo, hi;
     double w;
   };
-  std::vector<CidWidth> cid_widths;
+  std::vector<CidWidth> cid_widths;  // sorted by lo
 
   // A glyph's advance in thousandths of the font size (the size's units for a Type3 font, by its FontMatrix).
   double width(uint32_t code, uint32_t cp) const {
     if (composite) {
       uint32_t cid = code;
-      if (!identity && has_encoding && !encoding.cid(code, &cid)) cid = code;
-      for (const auto& r : cid_widths)
-        if (cid >= r.lo && cid <= r.hi) return r.w;
+      if (!identity && encoding && !encoding->cid(code, &cid)) cid = code;
+      auto it = std::upper_bound(cid_widths.begin(), cid_widths.end(), cid,
+                                 [](uint32_t c, const CidWidth& r) { return c < r.lo; });
+      if (it != cid_widths.begin() && cid <= (it - 1)->hi) return (it - 1)->w;
       return dw;
     }
     if (code >= uint32_t(first_char) && code - uint32_t(first_char) < widths.size() &&
@@ -732,45 +766,66 @@ struct Font {
   }
 };
 
-constexpr size_t kMaxPageObjects = 100000;
+constexpr size_t kMaxPageObjects = 100000;         // pages in a page tree
+constexpr uint64_t kMaxPageVisits = uint64_t(1) << 20;  // page-tree nodes visited (kids shared by many nodes)
+constexpr size_t kMaxTrailerTries = 256;           // a damaged file's "trailer" dictionaries tried, the last first
+constexpr size_t kTrailerWindow = size_t(1) << 16;  // the bytes one of them is read from
 
 class Doc {
  public:
-  Doc(const uint8_t* p, size_t n, uint64_t* budget) : p_(p), n_(n), budget_(budget) {}
+  Doc(const uint8_t* p, size_t n, Budget* b) : p_(p), n_(n), b_(b) {}
 
+  // The cross-reference and the page tree.  A cross-reference that cannot be read, or whose trailer leads to no
+  // pages, is rebuilt by scanning the file for its objects (scan()).  The trailer is replaced only here, while nothing
+  // refers into it (the old one is kept aside, so a reference taken from it anyway stays good); later, a failed load
+  // rescans the cross-reference alone.
   bool open(std::string* err) {
-    if (!read_xref() || !trailer_.find("Root")) rebuild();
+    const bool chain = read_xref() && trailer_.find("Root");
+    xref_read_ = true;
+    if (!chain) {
+      scan();
+      adopt_scanned_trailer();
+    }
+    if (!b_->ok()) return false;
     if (encrypted()) return *err = "is encrypted (password-protected PDFs are not supported)", false;
-    if (open_pages(err) || rebuilt_) return !pages.empty();
+    if (open_pages(err)) return true;
+    if (!b_->ok() || adopted_) return false;
     pages.clear();
-    rebuild();
+    scan();
+    if (!adopt_scanned_trailer() || !b_->ok()) return false;
     if (encrypted()) return *err = "is encrypted (password-protected PDFs are not supported)", false;
     return open_pages(err);
   }
+
+  Budget* budget() const { return b_; }
 
   const Obj& get(const Obj& o) {
     const Obj* cur = &o;
     for (int hop = 0; cur->t == Obj::kRef && hop < 16; ++hop) cur = &object(cur->ref);
     return cur->t == Obj::kRef ? kNull : *cur;
   }
+  // A dictionary's value, resolved; a step of work, and more for a dictionary of many keys (the lookup scans them).
   const Obj& at(const Obj& dict, std::string_view key) {
-    if (!dict.dict()) return kNull;
+    if (!dict.dict() || !b_->step(1 + dict.keys.size() / 8)) return kNull;
     const Obj* v = dict.find(key);
     return v ? get(*v) : kNull;
   }
 
   // A stream's bytes through its filters.  An image codec (DCT, JPX, CCITT, JBIG2) as the last filter is not
-  // decoded: *codec names it.  False (and *why) where a filter is unknown or the budget ran out (over_budget()).
+  // decoded: *codec names it.  The raw bytes copied and every filter's output are spent from the budget's expand
+  // bytes (one stream's at most kMaxStream).  False (and *why) where a filter is unknown or the budget ran out.
   bool decode(const Obj& s, std::string* out, std::string* codec, std::string* why) {
     out->clear();
     if (codec) codec->clear();
     if (s.t != Obj::kStream) return *why = "not a stream", false;
+    if (!b_->take(&b_->expand, s.len, Budget::kExpand)) return *why = "expands past the limit", false;
     std::string cur(reinterpret_cast<const char*>(p_ + s.data), s.len);
     std::vector<const Obj*> filters, parms;
     const Obj& f = at(s, "Filter");
     const Obj& dp = at(s, s.find("DecodeParms") ? "DecodeParms" : "DP");
     if (f.t == Obj::kName) filters.push_back(&f);
-    for (const auto& x : f.a) filters.push_back(&get(x));
+    if (f.t == Obj::kArr)
+      for (const auto& x : f.a) filters.push_back(&get(x));
     if (dp.t == Obj::kArr) {
       for (const auto& x : dp.a) parms.push_back(&get(x));
     } else {
@@ -780,26 +835,35 @@ class Doc {
       const std::string& name = filters[k]->s;
       const Obj* parm = k < parms.size() ? parms[k] : nullptr;
       std::string next;
-      const size_t limit = size_t(std::min<uint64_t>(*budget_, kMaxStream));
+      const size_t limit = size_t(std::min<uint64_t>(b_->expand, kMaxStream));
+      auto past = [&] {
+        if (b_->ok()) b_->hit = Budget::kExpand;
+        *why = "expands past the limit";
+        return false;
+      };
       if (name == "FlateDecode" || name == "Fl") {
         std::vector<uint8_t> bytes;
         const auto* in = reinterpret_cast<const uint8_t*>(cur.data());
-        Inflated r = inflate(in, cur.size(), true, limit, &bytes);
-        if (r == Inflated::kCorrupt && bytes.empty()) r = inflate(in, cur.size(), false, limit, &bytes);
-        if (r == Inflated::kLimit) return over_ = true, *why = "expands past the limit", false;
+        Inflated r = inflate(in, cur.size(), true, limit, &bytes, &b_->work);
+        if (r == Inflated::kCorrupt && bytes.empty()) r = inflate(in, cur.size(), false, limit, &bytes, &b_->work);
+        if (r == Inflated::kWork) return b_->hit = Budget::kWork, *why = "too many blocks", false;
+        if (r == Inflated::kLimit) return past();
         next.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         unpredict(parm, &next);
       } else if (name == "LZWDecode" || name == "LZW") {
         const Obj* early = parm && parm->dict() ? parm->find("EarlyChange") : nullptr;
-        if (!lzw(cur, !early || num(*early, 1) != 0, &next, limit))
-          return over_ = next.size() >= limit, *why = "LZW data cannot be read", false;
+        if (!b_->step(1 + cur.size() / 16)) return *why = "too complex", false;
+        if (!lzw(cur, !early || num(*early, 1) != 0, &next, limit)) {
+          if (next.size() >= limit) return past();
+          return *why = "LZW data cannot be read", false;
+        }
         unpredict(parm, &next);
       } else if (name == "ASCIIHexDecode" || name == "AHx") {
         ascii_hex(cur, &next);
       } else if (name == "ASCII85Decode" || name == "A85") {
         if (!ascii85(cur, &next)) return *why = "ASCII85 data cannot be read", false;
       } else if (name == "RunLengthDecode" || name == "RL") {
-        if (!run_length(cur, &next, limit)) return over_ = true, *why = "expands past the limit", false;
+        if (!run_length(cur, &next, limit)) return past();
       } else if (name == "DCTDecode" || name == "DCT" || name == "JPXDecode" || name == "CCITTFaxDecode" ||
                  name == "CCF" || name == "JBIG2Decode") {
         if (k + 1 != filters.size() || !codec) return *why = "an image codec inside a stream", false;
@@ -809,12 +873,20 @@ class Doc {
       } else {
         return *why = "uses the unsupported filter " + name, false;
       }
-      if (next.size() > *budget_) return over_ = true, *why = "expands past the limit", false;
-      *budget_ -= next.size();
+      if (next.size() > kMaxStream || !b_->take(&b_->expand, next.size(), Budget::kExpand)) return past();
       cur = std::move(next);
     }
     *out = std::move(cur);
     return true;
+  }
+
+  // A form XObject's content, decoded once for the document (a header drawn on every page is spent from the budget
+  // once; each drawing of it is still steps of work).  Null where it cannot be decoded.
+  const std::string* form(const Obj& x) {
+    auto [it, fresh] = forms_.try_emplace(&x, std::string(), true);
+    std::string why;
+    if (fresh && !decode(x, &it->second.first, nullptr, &why)) it->second.second = false;
+    return it->second.second && !it->second.first.empty() ? &it->second.first : nullptr;
   }
 
   const Font* font(const Obj& resources, const std::string& name) {
@@ -827,7 +899,7 @@ class Doc {
     return (fonts_[&dict] = std::move(f)).get();
   }
 
-  bool over_budget() const { return over_; }
+  bool over_budget() const { return !b_->ok(); }
   struct Page {
     const Obj* dict;
     const Obj* resources;
@@ -842,15 +914,28 @@ class Doc {
   };
   struct ObjStm {
     std::string data;
-    std::vector<std::pair<int, size_t>> index;
+    std::vector<std::pair<int, size_t>> index;  // object number, offset in data, in the stream's order
+    std::unordered_map<int, size_t> where;      // object number -> offset (the first of a number)
   };
 
-  // An /Encrypt entry in the trailer; or, where the trailer was rebuilt from the objects found, an /Encrypt key
-  // anywhere (the rebuilt trailer can lack it).
+  // An /Encrypt entry in the trailer; or, where the trailer came from scanning the file, an /Encrypt key anywhere in
+  // it (the rebuilt trailer can lack it).  That also refuses a damaged file that merely quotes "/Encrypt" in a raw
+  // stream: such a file is read on a best effort, and an encrypted one read as plain text would give garbage.
   bool encrypted() const {
     if (const Obj* e = trailer_.find("Encrypt"); e && e->t != Obj::kNull) return true;
     static constexpr char kKey[] = "/Encrypt";
-    return rebuilt_ && std::search(p_, p_ + n_, kKey, kKey + 8) != p_ + n_;
+    return adopted_ && std::search(p_, p_ + n_, kKey, kKey + 8) != p_ + n_;
+  }
+
+  // The trailer scanning found, as this document's (the old one kept aside).
+  bool adopt_scanned_trailer() {
+    if (!scanned_trailer_.find("Root")) return false;
+    retired_.push_back(std::make_unique<Obj>(std::move(trailer_)));
+    trailer_ = Obj{};
+    trailer_.t = Obj::kDict;
+    merge_trailer(scanned_trailer_);
+    adopted_ = true;
+    return true;
   }
 
   bool open_pages(std::string* err) {
@@ -859,14 +944,19 @@ class Doc {
     const Obj& catalog = get(*root);
     const Obj& tree = at(catalog, "Pages");
     std::unordered_set<const Obj*> seen;
+    visits_ = 0;
     collect(tree, nullptr, 0, &seen);
+    if (!b_->ok()) return false;
     if (pages.size() >= kMaxPageObjects) return *err = "has more than 100000 pages", false;
+    if (visits_ > kMaxPageVisits) return *err = "has a page tree too large to read", false;
     if (pages.empty()) return *err = "has no pages (or its page tree is damaged)", false;
     return true;
   }
 
   void collect(const Obj& node, const Obj* resources, int depth, std::unordered_set<const Obj*>* seen) {
-    if (!node.dict() || depth > kMaxDepth || pages.size() >= kMaxPageObjects) return;
+    if (!node.dict() || depth > kMaxDepth || pages.size() >= kMaxPageObjects || ++visits_ > kMaxPageVisits ||
+        !b_->step())
+      return;
     const Obj& own = at(node, "Resources");
     if (own.dict()) resources = &own;
     const Obj& kids = at(node, "Kids");
@@ -877,19 +967,23 @@ class Doc {
       return;
     }
     if (!seen->insert(&node).second) return;
-    for (const auto& kid : kids.a) collect(get(kid), resources, depth + 1, seen);
+    for (const auto& kid : kids.a) {
+      if (!b_->ok() || visits_ > kMaxPageVisits) return;
+      collect(get(kid), resources, depth + 1, seen);
+    }
   }
 
   const Obj& object(int number) {
-    if (number <= 0) return kNull;
+    if (number <= 0 || !b_->ok()) return kNull;
     if (const auto it = cache_.find(number); it != cache_.end()) return *it->second;
     if (failed_.count(number) || loading_.count(number) || loading_.size() >= size_t(kMaxNesting)) return kNull;
-    if (cache_.size() >= kMaxLoaded) return over_ = true, kNull;
+    if (cache_.size() >= kMaxLoaded) return b_->hit = Budget::kNodes, kNull;
     loading_.insert(number);
     auto obj = std::make_unique<Obj>();
     bool ok = load(number, obj.get());
-    if (!ok && !rebuilt_ && loading_.size() == 1) {
-      rebuild();
+    // A cross-reference whose offsets are wrong: the objects found in the file instead (the trailer stays).
+    if (!ok && b_->ok() && !scanned_ && xref_read_ && loading_.size() == 1) {
+      scan();
       ok = load(number, obj.get());
     }
     loading_.erase(number);
@@ -905,19 +999,18 @@ class Doc {
     if (it == xref_.end() || it->second.type == 0) return false;
     if (it->second.type == 1) {
       int found = 0;
-      return it->second.a < n_ && indirect(size_t(it->second.a), &found, out) && found == number;
+      return it->second.a < n_ && indirect(size_t(it->second.a), &found, out, &b_->nodes) && found == number;
     }
     ObjStm* stm = object_stream(int(it->second.a));
     if (!stm) return false;
     size_t offset = std::string::npos;
     if (it->second.b < stm->index.size() && stm->index[it->second.b].first == number) {
       offset = stm->index[it->second.b].second;
-    } else {
-      for (const auto& [num_in, off] : stm->index)
-        if (num_in == number) offset = off;
+    } else if (const auto w = stm->where.find(number); w != stm->where.end()) {
+      offset = w->second;
     }
     if (offset == std::string::npos || offset >= stm->data.size()) return false;
-    Lexer L{reinterpret_cast<const uint8_t*>(stm->data.data()), stm->data.size(), offset};
+    Lexer L{reinterpret_cast<const uint8_t*>(stm->data.data()), stm->data.size(), offset, b_, &b_->nodes};
     if (!L.value(out)) return false;
     if (out->t == Obj::kStream) out->t = Obj::kDict;  // object streams hold no streams
     return true;
@@ -933,10 +1026,12 @@ class Doc {
       const int count = int(whole(at(s, "N"), 0, 0, 1000000));
       const size_t first = size_t(whole(at(s, "First"), 0, 0, 1ll << 40));
       Lexer L{reinterpret_cast<const uint8_t*>(stm->data.data()), std::min(first, stm->data.size())};
-      for (int k = 0; k < count; ++k) {
+      for (int k = 0; k < count && b_->step() && b_->take(&b_->nodes, 1, Budget::kNodes); ++k) {
         long long objnum = 0, off = 0;
         if (!L.integer(&objnum) || !L.integer(&off)) break;
-        stm->index.push_back({int(std::min<long long>(objnum, INT32_MAX)), first + size_t(off)});
+        const int num_in = int(std::min<long long>(objnum, INT32_MAX));
+        stm->index.push_back({num_in, first + size_t(off)});
+        stm->where.try_emplace(num_in, first + size_t(off));
       }
       result = stm.get();
     }
@@ -944,13 +1039,27 @@ class Doc {
     return result;
   }
 
-  // "N G obj ... endobj" at `offset`, a stream's data located.
-  bool indirect(size_t offset, int* number, Obj* out) {
-    Lexer L{p_, n_, offset};
+  // Where the first "endstream" at or after `from` starts (n_ where none): the file is searched for them once.
+  size_t endstream_after(size_t from) {
+    if (!endstreams_found_) {
+      endstreams_found_ = true;
+      b_->step(1 + n_ / 64);
+      static constexpr char kEnd[] = "endstream";
+      for (const uint8_t* q = p_; (q = std::search(q, p_ + n_, kEnd, kEnd + 9)) != p_ + n_; ++q)
+        endstreams_.push_back(size_t(q - p_));
+    }
+    const auto it = std::lower_bound(endstreams_.begin(), endstreams_.end(), from);
+    return it == endstreams_.end() ? n_ : *it;
+  }
+
+  // "N G obj ... endobj" at `offset`, a stream's data located; its objects spent from *nodes.
+  bool indirect(size_t offset, int* number, Obj* out, uint64_t* nodes, bool soft = false) {
+    Lexer L{p_, n_, offset, b_, nodes, soft};
     long long num_v = 0, gen = 0;
     if (!L.integer(&num_v) || !L.integer(&gen) || L.word() != "obj") return false;
     *number = int(std::min<long long>(num_v, INT32_MAX));
     if (!L.value(out)) *out = Obj{};
+    if (L.stopped()) return !soft ? false : out->dict();
     if (out->t != Obj::kDict) return true;
     const size_t after = L.i;
     if (L.word() != "stream") {
@@ -975,9 +1084,7 @@ class Doc {
       return true;
     }
     // A wrong or missing /Length: the data runs to "endstream".
-    static constexpr char kEnd[] = "endstream";
-    const auto* hit = std::search(p_ + start, p_ + n_, kEnd, kEnd + 9);
-    size_t end = size_t(hit - p_);
+    size_t end = endstream_after(start);
     if (end > start && p_[end - 1] == '\n') --end;
     if (end > start && p_[end - 1] == '\r') --end;
     out->len = end - start;
@@ -1020,7 +1127,7 @@ class Doc {
       merge_trailer(trailer);
       if (const Obj* stm = trailer.find("XRefStm"); stm && stm->t == Obj::kNum) {
         Obj ignored;
-        stream_section(size_t(stm->n), &ignored, true);
+        stream_section(size_t(whole(*stm, 0, 0, 1ll << 40)), &ignored, true);
       }
       const Obj* prev = trailer.find("Prev");
       offset = prev ? whole(*prev, 0, 0, 1ll << 40) : 0;
@@ -1029,7 +1136,7 @@ class Doc {
   }
 
   bool section(size_t offset, Obj* trailer) {
-    Lexer L{p_, n_, offset};
+    Lexer L{p_, n_, offset, b_, &b_->nodes};
     const size_t at = L.i;
     if (L.word() != "xref") return stream_section(at, trailer, false);
     for (;;) {
@@ -1041,7 +1148,7 @@ class Doc {
       }
       for (long long k = 0; k < count && !L.end(); ++k) {
         long long off = 0, gen = 0;
-        if (!L.integer(&off) || !L.integer(&gen)) return false;
+        if (!b_->step() || !L.integer(&off) || !L.integer(&gen)) return false;
         const std::string_view kind = L.word();
         if (first + k < kMaxObjects) set(int(first + k), {uint8_t(kind == "n" ? 1 : 0), uint64_t(off), 0});
       }
@@ -1054,7 +1161,7 @@ class Doc {
   bool stream_section(size_t offset, Obj* trailer, bool supplement) {
     Obj s;
     int number = 0;
-    if (offset >= n_ || !indirect(offset, &number, &s) || s.t != Obj::kStream) return false;
+    if (offset >= n_ || !indirect(offset, &number, &s, &b_->nodes) || s.t != Obj::kStream) return false;
     const Obj* w = s.find("W");
     if (!w || w->t != Obj::kArr || w->a.size() < 3) return false;
     int width[3];
@@ -1076,7 +1183,7 @@ class Doc {
       return width[k] ? v : dflt;
     };
     for (const auto& [first, count] : index)
-      for (long long k = 0; k < count && at + row <= data.size(); ++k) {
+      for (long long k = 0; k < count && at + row <= data.size() && b_->step(); ++k) {
         const uint64_t type = field(0, 1), a = field(1, 0), b = field(2, 0);
         if (first + k >= 0 && first + k < kMaxObjects && type <= 2)
           set(int(first + k), {uint8_t(type), a, uint32_t(std::min<uint64_t>(b, UINT32_MAX))}, supplement);
@@ -1087,13 +1194,13 @@ class Doc {
   }
 
   // The objects found by scanning the file ("N G obj"), the last of a number winning, and those in their object
-  // streams; the trailer the last one with a /Root, else a catalog object.
-  void rebuild() {
-    if (rebuilt_) return;
-    rebuilt_ = true;
-    xref_.clear();
-    failed_.clear();
-    std::vector<int> found;
+  // streams, as the cross-reference; and the trailer they suggest (scanned_trailer_): the last "trailer" with a /Root
+  // (the last kMaxTrailerTries tried, each read from kTrailerWindow bytes), else a cross-reference stream's, else a
+  // catalog's.  Each number's object is parsed once, as an allowance of transient objects.
+  void scan() {
+    if (scanned_) return;
+    scanned_ = true;
+    std::unordered_map<int, Entry> found;
     static constexpr char kObj[] = "obj";
     for (const uint8_t* q = p_; (q = std::search(q, p_ + n_, kObj, kObj + 3)) != p_ + n_; ++q) {
       const size_t at = size_t(q - p_);
@@ -1114,24 +1221,37 @@ class Doc {
       if (!back_digits() || (j > 0 && regular(p_[j - 1]))) continue;
       long long number = 0;
       for (size_t k = j; k < num_end; ++k) number = std::min<long long>(number * 10 + (p_[k] - '0'), kMaxObjects);
-      if (number > 0 && number < kMaxObjects) {
-        xref_[int(number)] = {1, j, 0};
-        found.push_back(int(number));
+      if (number > 0 && number < kMaxObjects) found[int(number)] = {1, j, 0};
+      if (!b_->step()) return;
+    }
+    std::vector<size_t> trailers;
+    static constexpr char kTrailer[] = "trailer";
+    for (const uint8_t* q = p_; (q = std::search(q, p_ + n_, kTrailer, kTrailer + 7)) != p_ + n_; ++q)
+      trailers.push_back(size_t(q - p_));
+    Obj last;
+    for (size_t tried = 0; tried < kMaxTrailerTries && tried < trailers.size() && b_->ok(); ++tried) {
+      const size_t from = trailers[trailers.size() - 1 - tried] + 7;
+      uint64_t allowance = kMaxTransient;
+      Lexer L{p_, std::min(n_, from + kTrailerWindow), from, b_, &allowance, true};
+      Obj t;
+      if (L.value(&t) && t.t == Obj::kDict && t.find("Root")) {
+        last = std::move(t);
+        break;
       }
     }
-    static constexpr char kTrailer[] = "trailer";
-    Obj last;
-    for (const uint8_t* q = p_; (q = std::search(q, p_ + n_, kTrailer, kTrailer + 7)) != p_ + n_; ++q) {
-      Lexer L{p_, n_, size_t(q - p_) + 7};
-      Obj t;
-      if (L.value(&t) && t.t == Obj::kDict && t.find("Root")) last = std::move(t);
-    }
+    xref_ = found;
+    failed_.clear();
+    std::vector<int> numbers;
+    numbers.reserve(found.size());
+    for (const auto& kv : found) numbers.push_back(kv.first);
+    std::sort(numbers.begin(), numbers.end());
     std::unordered_map<int, Entry> packed;
-    for (const int number : found) {
-      const Entry e = xref_[number];
+    for (const int number : numbers) {
+      if (!b_->ok()) return;
       Obj o;
       int got = 0;
-      if (!indirect(size_t(e.a), &got, &o) || !o.dict()) continue;
+      uint64_t allowance = kMaxTransient;
+      if (!indirect(size_t(found[number].a), &got, &o, &allowance, true) || !o.dict()) continue;
       const Obj* type = o.find("Type");
       if (!type || type->t != Obj::kName) continue;
       if (type->s == "Catalog" && !last.find("Root")) {
@@ -1153,10 +1273,23 @@ class Doc {
     }
     for (const auto& [number, e] : packed) xref_.try_emplace(number, e);
     if (last.find("Root")) {
-      trailer_ = Obj{};
-      trailer_.t = Obj::kDict;
-      merge_trailer(last);
+      scanned_trailer_ = std::move(last);
+      scanned_trailer_.t = Obj::kDict;
     }
+  }
+
+  // A stream's CMap, parsed once for every font that names it.
+  std::shared_ptr<const CMap> cmap(const Obj& stream) {
+    if (stream.t != Obj::kStream) return nullptr;
+    if (const auto it = cmaps_.find(&stream); it != cmaps_.end()) return it->second;
+    std::string data, why;
+    std::shared_ptr<CMap> m;
+    if (decode(stream, &data, nullptr, &why)) {
+      m = std::make_shared<CMap>();
+      parse_cmap(data, m.get(), b_);
+      if (m->empty() && m->space.empty()) m.reset();
+    }
+    return cmaps_[&stream] = m;
   }
 
   void load_font(const Obj& dict, Font* f) {
@@ -1164,11 +1297,9 @@ class Doc {
     const Obj& base = at(dict, "BaseFont");
     const std::string& base_name = base.s;
     f->mono = base_name.find("Courier") != std::string::npos || base_name.find("Mono") != std::string::npos;
-    std::string data, why;
-    if (const Obj& tu = at(dict, "ToUnicode"); tu.t == Obj::kStream && decode(tu, &data, nullptr, &why)) {
-      parse_cmap(data, &f->to_unicode);
-      f->has_to_unicode = !f->to_unicode.empty();
-    }
+    f->to_unicode = cmap(at(dict, "ToUnicode"));
+    if (f->to_unicode && f->to_unicode->empty()) f->to_unicode.reset();
+    b_->take(&b_->nodes, 8, Budget::kNodes);  // the font itself
     if (subtype.s == "Type0") {
       f->composite = true;
       f->code_bytes = 2;
@@ -1178,25 +1309,28 @@ class Doc {
         f->identity = e == "Identity-H" || e == "Identity-V";
         f->utf16 = e.starts_with("Uni") && (e.find("-UCS2-") != std::string::npos ||
                                             e.find("-UTF16-") != std::string::npos);
-      } else if (enc.t == Obj::kStream && decode(enc, &data, nullptr, &why)) {
-        parse_cmap(data, &f->encoding);
-        f->has_encoding = true;
+      } else if (enc.t == Obj::kStream) {
+        f->encoding = cmap(enc);
         f->identity = false;
       }
       const Obj& kids = at(dict, "DescendantFonts");
       const Obj& desc = kids.t == Obj::kArr && !kids.a.empty() ? get(kids.a[0]) : kNull;
       f->dw = num(at(desc, "DW"), 1000);
       const Obj& w = at(desc, "W");
-      for (size_t k = 0; k < w.a.size();) {
+      auto width_entry = [&] {
+        return f->cid_widths.size() < kMaxMappings && b_->take(&b_->nodes, 1, Budget::kNodes);
+      };
+      for (size_t k = 0; w.t == Obj::kArr && k < w.a.size() && b_->ok();) {
         const double first = num(get(w.a[k]));
         if (k + 1 < w.a.size() && get(w.a[k + 1]).t == Obj::kArr) {
           const Obj& list = get(w.a[k + 1]);
-          for (size_t j = 0; j < list.a.size() && f->cid_widths.size() < kMaxMappings; ++j) {
+          for (size_t j = 0; j < list.a.size() && width_entry(); ++j) {
             const uint32_t cid = uint32_t(whole(first, 0, 1 << 24)) + uint32_t(j);
             f->cid_widths.push_back({cid, cid, num(get(list.a[j]), f->dw)});
           }
           k += 2;
         } else if (k + 2 < w.a.size()) {
+          if (!width_entry()) break;
           f->cid_widths.push_back({uint32_t(whole(first, 0, 1 << 24)), uint32_t(whole(get(w.a[k + 1]), 0, 0, 1 << 24)),
                                    num(get(w.a[k + 2]), f->dw)});
           k += 3;
@@ -1204,6 +1338,8 @@ class Doc {
           break;
         }
       }
+      std::stable_sort(f->cid_widths.begin(), f->cid_widths.end(),
+                       [](const Font::CidWidth& x, const Font::CidWidth& y) { return x.lo < y.lo; });
       const Obj& fd = at(desc, "FontDescriptor");
       f->mono = f->mono || (whole(at(fd, "Flags"), 0, 0, 1 << 30) & 1);
       return;
@@ -1223,7 +1359,7 @@ class Doc {
       for (int c = 0; c < 256; ++c) f->simple[c] = encoding_unicode(enc, uint8_t(c));
     const Obj& diffs = at(e, "Differences");
     int code = 0;
-    for (const auto& item : diffs.a) {
+    for (const auto& item : diffs.t == Obj::kArr ? diffs.a : kNull.a) {
       const Obj& v = get(item);
       if (v.t == Obj::kNum) {
         code = int(whole(v.n, -1, 256));
@@ -1249,7 +1385,8 @@ class Doc {
     }
     f->first_char = int(whole(at(dict, "FirstChar"), 0, 0, 1 << 24));
     const Obj& widths = at(dict, "Widths");
-    for (const auto& item : widths.a) f->widths.push_back(num(get(item)));
+    if (widths.t == Obj::kArr && b_->take(&b_->nodes, widths.a.size() / 4, Budget::kNodes))
+      for (const auto& item : widths.a) f->widths.push_back(num(get(item)));
     f->missing = num(at(fd, "MissingWidth"));
     if (subtype.s == "Type3") {
       const Obj& fm = at(dict, "FontMatrix");
@@ -1260,14 +1397,19 @@ class Doc {
 
   const uint8_t* p_;
   size_t n_;
-  uint64_t* budget_;
-  bool over_ = false, rebuilt_ = false;
-  Obj trailer_;
+  Budget* b_;
+  bool xref_read_ = false, scanned_ = false, adopted_ = false, endstreams_found_ = false;
+  Obj trailer_, scanned_trailer_;
+  std::vector<std::unique_ptr<Obj>> retired_;  // trailers replaced: what referred into them stays good
+  uint64_t visits_ = 0;
+  std::vector<size_t> endstreams_;
   std::unordered_map<int, Entry> xref_;
   std::unordered_map<int, std::unique_ptr<Obj>> cache_;
   std::unordered_set<int> failed_, loading_;
   std::unordered_map<int, std::unique_ptr<ObjStm>> streams_;
   std::unordered_map<const Obj*, std::unique_ptr<Font>> fonts_;
+  std::unordered_map<const Obj*, std::shared_ptr<const CMap>> cmaps_;
+  std::unordered_map<const Obj*, std::pair<std::string, bool>> forms_;  // decoded, and whether that worked
 };
 
 // ---- a page's content ---------------------------------------------------------------------------------------------
@@ -1278,11 +1420,11 @@ struct Image {
 };
 
 constexpr size_t kMaxOperators = size_t(4) << 20;  // a page's operators, its forms' included
-constexpr size_t kMaxPageText = size_t(16) << 20;  // a page's text
 
 class PageReader {
  public:
-  explicit PageReader(Doc& doc) : doc_(doc) {}
+  // A page's text may take what the document's text budget has left.
+  explicit PageReader(Doc& doc) : doc_(doc), b_(doc.budget()), cap_(doc.budget()->text) {}
   std::string text;
   Image largest;
 
@@ -1291,11 +1433,20 @@ class PageReader {
     std::string data, part, why;
     if (contents.t == Obj::kStream) {
       doc_.decode(contents, &data, nullptr, &why);
-    } else {
+    } else if (contents.t == Obj::kArr) {
+      // Every part is spent from the budget as it is decoded (a raw stream named many times too), and the page's
+      // content together is at most kMaxStream.
       for (const auto& c : contents.a) {
         const Obj& s = doc_.get(c);
-        if (s.t == Obj::kStream && doc_.decode(s, &part, nullptr, &why)) data += part + "\n";
-        if (doc_.over_budget()) return;
+        if (s.t == Obj::kStream && doc_.decode(s, &part, nullptr, &why)) {
+          if (data.size() + part.size() + 1 > kMaxStream) {
+            if (b_->ok()) b_->hit = Budget::kExpand;
+            return;
+          }
+          data += part;
+          data += '\n';
+        }
+        if (!b_->ok()) return;
       }
     }
     State st;
@@ -1311,6 +1462,8 @@ class PageReader {
 
   M rendering(const State& st) const { return mul(mul({st.size * st.th, 0, 0, st.size, 0, st.ts}, st.tm), st.ctm); }
 
+  // The text of a string shown in the current font, each glyph a step of work; the page's text stops the document
+  // (kText) the moment it passes what the document's text budget has left.
   void show(State& st, const std::string& bytes) {
     if (!st.font || bytes.empty()) return;
     const Font& f = *st.font;
@@ -1328,18 +1481,23 @@ class PageReader {
       }
     }
     for (size_t i = 0; i < bytes.size();) {
+      if (!b_->step()) return;
+      if (text.size() > cap_) {
+        if (b_->ok()) b_->hit = Budget::kText;
+        return;
+      }
       // A simple font's codes are single bytes, whatever codespace its ToUnicode map declares (writers often give
       // <0000> <FFFF> there).  A composite font's are its encoding CMap's: Identity's two bytes, an embedded CMap's
       // codespace, else (a predefined CMap not read here) the ToUnicode map's codespace.
-      const int len = !f.composite       ? 1
-                      : f.has_encoding   ? f.encoding.code_length(bytes, i, f.code_bytes)
-                      : !f.identity && f.has_to_unicode ? f.to_unicode.code_length(bytes, i, f.code_bytes)
-                                         : std::min<int>(f.code_bytes, int(bytes.size() - i));
+      const int len = !f.composite                   ? 1
+                      : f.encoding                   ? f.encoding->code_length(bytes, i, f.code_bytes)
+                      : !f.identity && f.to_unicode ? f.to_unicode->code_length(bytes, i, f.code_bytes)
+                                                     : std::min<int>(f.code_bytes, int(bytes.size() - i));
       const uint32_t code = code_of(std::string_view(bytes).substr(i, size_t(std::max(len, 1))));
       i += size_t(std::max(len, 1));
       uint32_t cp = 0;
       const size_t before = text.size();
-      if (f.has_to_unicode && f.to_unicode.unicode(code, &text)) {
+      if (f.to_unicode && f.to_unicode->unicode(code, &text)) {
         cp = before < text.size() ? uint8_t(text[before]) : 0;
       } else if (f.composite) {
         if (f.utf16) {
@@ -1386,8 +1544,11 @@ class PageReader {
     L.i = L.n;
   }
 
+  // A content stream's operators.  Its operands are steps of work and, until their operator has run, an allowance
+  // of transient objects (an operand of more objects than that stops the document).
   void interpret(std::string_view content, const Obj& resources, State st, int depth) {
-    Lexer L{reinterpret_cast<const uint8_t*>(content.data()), content.size()};
+    uint64_t allowance = kMaxTransient;
+    Lexer L{reinterpret_cast<const uint8_t*>(content.data()), content.size(), 0, b_, &allowance};
     std::vector<Obj> ops;
     std::vector<State> saved;
     auto nums = [&](size_t k) { return ops.size() >= k; };
@@ -1397,11 +1558,12 @@ class PageReader {
         if (ops.size() < 64) ops.push_back(std::move(v));
         continue;
       }
-      if (L.end() || doc_.over_budget() || ++operators_ > kMaxOperators || text.size() > kMaxPageText) break;
+      if (L.stopped() || L.end() || !b_->ok() || ++operators_ > kMaxOperators) break;
       const std::string_view op = L.word();
       if (op.empty()) {
         ++L.i;
         ops.clear();
+        allowance = kMaxTransient;
         continue;
       }
       if (op == "BI") {
@@ -1463,7 +1625,7 @@ class PageReader {
           if (item.t == Obj::kStr) show(st, item.s);
           else if (item.t == Obj::kNum) st.tm = mul({1, 0, 0, 1, -item.n / 1000 * st.size * st.th, 0}, st.tm);
         }
-      } else if (op == "Do" && nums(1) && ops.back().t == Obj::kName) {
+      } else if (op == "Do" && nums(1) && ops.back().t == Obj::kName && b_->step()) {
         const Obj& x = doc_.at(doc_.at(resources, "XObject"), ops.back().s);
         const Obj& subtype = doc_.at(x, "Subtype");
         if (subtype.s == "Image") {
@@ -1471,12 +1633,8 @@ class PageReader {
           const int h = int(whole(doc_.at(x, "Height"), 0, 0, 1000000));
           if (int64_t(w) * h > int64_t(largest.w) * largest.h) largest = {&x, w, h};
         } else if (subtype.s == "Form" && depth < 8 && active_.insert(&x).second) {
-          // A form drawn again (a logo on every page's header, a pattern of tiles) is decoded once a page.
-          auto [it, fresh] = forms_.try_emplace(&x);
-          std::string why;
-          if (fresh && !doc_.decode(x, &it->second, nullptr, &why)) it->second.clear();
-          if (!it->second.empty()) {
-            const std::string& data = it->second;
+          if (const std::string* form = doc_.form(x)) {
+            const std::string& data = *form;
             State inner = st;
             const Obj& fm = doc_.at(x, "Matrix");
             if (fm.a.size() >= 6) {
@@ -1491,15 +1649,17 @@ class PageReader {
         }
       }
       ops.clear();
+      allowance = kMaxTransient;
     }
   }
 
   Doc& doc_;
+  Budget* b_;
+  size_t cap_;
   bool have_last_ = false;
   double last_x_ = 0, last_y_ = 0, last_h_ = 0;
   size_t operators_ = 0;
   std::unordered_set<const Obj*> active_;
-  std::unordered_map<const Obj*, std::string> forms_;
 };
 
 // ---- page images --------------------------------------------------------------------------------------------------
@@ -1554,16 +1714,19 @@ std::shared_ptr<const interfaces::ImageInput> page_image(Doc& doc, const Obj& x,
   std::string data, codec;
   if (!doc.decode(x, &data, &codec, why)) return nullptr;
   if (codec == "DCTDecode") {
-    interfaces::RgbImage rgb;
-    if (!vision::decode_image_bytes(reinterpret_cast<const uint8_t*>(data.data()), data.size(), &rgb, why))
-      return nullptr;
-    if (rgb.width <= kMaxSide && rgb.height <= kMaxSide) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
+    int width = 0, height = 0;
+    if (!vision::image_size(bytes, data.size(), &width, &height, why)) return nullptr;
+    if (width <= kMaxSide && height <= kMaxSide) {
       auto img = std::make_shared<interfaces::ImageInput>();
       if (!vision::make_image_from_bytes(std::vector<uint8_t>(data.begin(), data.end()), "image/jpeg", "", img.get(),
                                          why))
         return nullptr;
       return img;
     }
+    if (!doc.budget()->step(1 + uint64_t(width) * uint64_t(height) / 64)) return *why = "too complex", nullptr;
+    interfaces::RgbImage rgb;
+    if (!vision::decode_image_bytes(bytes, data.size(), &rgb, why)) return nullptr;
     const int w = rgb.width;
     return bmp(rgb.width, rgb.height, [&](int x, int y, uint8_t* o) {
       std::memcpy(o, rgb.rgb.data() + (size_t(y) * size_t(w) + size_t(x)) * 3, 3);
@@ -1626,6 +1789,7 @@ std::shared_ptr<const interfaces::ImageInput> page_image(Doc& doc, const Obj& x,
     }
   };
   const uint32_t top = bpc == 16 ? 255 : (1u << bpc) - 1;
+  if (!doc.budget()->step(1 + uint64_t(w) * uint64_t(h) / 64)) return *why = "too complex", nullptr;
   return bmp(w, h, [&](int px, int y, uint8_t* o) {
       uint8_t c[4] = {};
       if (base_comps) {
@@ -1664,70 +1828,69 @@ size_t code_points(std::string_view s) {
 }  // namespace
 }  // namespace pdf
 
-bool read_pdf(const uint8_t* data, size_t n, std::string_view pages, const PdfOptions& opt, uint64_t* budget, Body* out,
-              std::string* err, Failure* why) {
+bool read_pdf(const uint8_t* data, size_t n, std::string_view pages, const PdfOptions& opt, Budget* b, Body* out,
+              std::string* err) {
   static constexpr char kMagic[] = "%PDF-";
   const size_t head = std::min<size_t>(n, 1024);
   const uint8_t* magic = std::search(data, data + head, kMagic, kMagic + 5);
   if (magic == data + head) return *err = "is not a PDF file (no %PDF- header)", false;
   // Offsets count from the header: bytes before it (a mail gateway's, say) are not the file's.
   const size_t skip = size_t(magic - data);
-  pdf::Doc doc(data + skip, n - skip, budget);
-  if (!doc.open(err)) {
-    why->limit = doc.over_budget();
-    if (why->limit) *err = "expands past its limits (64 MiB a stream, 256 MiB in all) while its structure is read";
-    return false;
-  }
+  pdf::Doc doc(data + skip, n - skip, b);
+  if (!doc.open(err)) return false;
   const int count = int(doc.pages.size());
   std::vector<int> chosen;
   if (!select_pages(pages, count, "page", &chosen, err)) return false;
-  if (int(chosen.size()) > opt.max_pages) {
-    why->limit = true;
-    *err = pages.empty() ? "has " + std::to_string(count) + " pages; at most " + std::to_string(opt.max_pages) +
+  if (int(chosen.size()) > kMaxPages) {
+    *err = pages.empty() ? "has " + std::to_string(count) + " pages; at most " + std::to_string(kMaxPages) +
                                " are read at once: name the ones to read in `pages` (\"1-" +
-                               std::to_string(opt.max_pages) + "\")"
+                               std::to_string(kMaxPages) + "\")"
                          : "selects " + std::to_string(chosen.size()) + " pages; at most " +
-                               std::to_string(opt.max_pages) + " are read at once";
+                               std::to_string(kMaxPages) + " are read at once";
     return false;
   }
   out->attrs = " pages=\"" + std::to_string(count) + "\"";
   if (!pages.empty()) out->attrs += " selected=\"" + std::string(pages) + "\"";
   int images = 0;
+  size_t image_bytes = 0;
+  // A page image drawn on several pages is read once (and its bytes counted once).
+  std::unordered_map<const pdf::Obj*, std::pair<std::shared_ptr<const interfaces::ImageInput>, std::string>> seen;
   for (const int k : chosen) {
     const auto& page = doc.pages[size_t(k - 1)];
     pdf::PageReader reader(doc);
     reader.run(*page.dict, page.resources);
-    if (doc.over_budget()) {
-      why->limit = true;
-      *err = "expands past its limits (64 MiB a stream, 256 MiB in all) on page " + std::to_string(k);
-      return false;
-    }
-    const std::string text = tidy_text(reader.text);
     const std::string number = std::to_string(k);
+    if (!b->ok()) return *err = "page " + number, false;
+    const std::string text = tidy_text(reader.text);
+    if (!b->take_text(text.size())) return *err = "page " + number, false;
     const bool scan = pdf::code_points(text) < 200 && reader.largest.obj && reader.largest.w >= 128 &&
                       reader.largest.h >= 128;
     if (scan && opt.images && images < opt.max_images) {
-      std::string bad;
-      if (auto img = pdf::page_image(doc, *reader.largest.obj, &bad)) {
+      auto [it, fresh] = seen.try_emplace(reader.largest.obj);
+      if (fresh) it->second.first = pdf::page_image(doc, *reader.largest.obj, &it->second.second);
+      if (!b->ok()) return *err = "page " + number + "'s image", false;
+      const auto& img = it->second.first;
+      const size_t more = img && fresh ? img->bytes.size() : 0;
+      if (img && image_bytes + more <= opt.max_image_bytes) {
         ++images;
+        image_bytes += more;
         out->text(text.empty() ? "[page " + number + ": scanned, as an image]\n"
                                : "[page " + number + ", with its image]\n");
-        out->image(std::move(img));
+        out->image(img);
         out->text(text.empty() ? "\n\n" : "\n" + text + "\n\n");
         continue;
       }
-      if (doc.over_budget()) {
-        why->limit = true;
-        *err = "expands past its limits (64 MiB a stream, 256 MiB in all) in page " + number + "'s image";
-        return false;
-      }
       if (text.empty()) {
-        out->text("[page " + number + ": no text; " + bad + "]\n\n");
+        out->text("[page " + number + ": no text; " +
+                  (img ? "the request's page images already take " + std::to_string(opt.max_image_bytes >> 20) +
+                             " MiB"
+                       : it->second.second) +
+                  "]\n\n");
         continue;
       }
     } else if (scan && opt.images && text.empty()) {
       out->text("[page " + number + ": no text; at most " + std::to_string(opt.max_images) +
-                " pages of a document are sent as images]\n\n");
+                " pages of the request's documents are sent as images]\n\n");
       continue;
     }
     out->text(text.empty() ? "[page " + number + ": no text]\n\n" : "[page " + number + "]\n" + text + "\n\n");

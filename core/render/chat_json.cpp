@@ -102,11 +102,15 @@ bool parse_image_part(const ojson& part, const std::string& type, std::shared_pt
   return true;
 }
 
-// A part's optional page range: a string ("1-5,8") or one page number.
+// A part's optional page range: a string ("1-5,8") of at most document::kMaxPagesSpec bytes, or one page number.
 bool read_pages(const ojson& holder, std::string* pages, std::string* err) {
   const auto it = holder.find("pages");
   if (it == holder.end() || it->is_null()) return true;
-  if (it->is_string()) return *pages = it->get<std::string>(), true;
+  if (it->is_string()) {
+    if (it->get_ref<const std::string&>().size() > document::kMaxPagesSpec)
+      return *err = "pages is longer than " + std::to_string(document::kMaxPagesSpec) + " bytes", false;
+    return *pages = it->get<std::string>(), true;
+  }
   if (it->is_number_integer() && it->get<int64_t>() > 0) return *pages = std::to_string(it->get<int64_t>()), true;
   return *err = "pages must be a string like \"1-5,8\"", false;
 }
@@ -132,6 +136,12 @@ bool document_data(const std::string& data, document::Input* in, std::string* er
 
 bool parse_content_parts(const ojson& content, std::string* text_out, std::vector<ContentPart>* parts_out,
                          bool allow_images, std::string* err, const document::Options* docs = nullptr);
+
+// A document's parts after the text before them: on a line of their own.
+void own_line(const std::string& before, std::vector<ContentPart>* doc) {
+  if (!before.empty() && before.back() != '\n' && !doc->empty() && doc->front().kind == ContentPart::kText)
+    doc->front().text.insert(0, "\n");
+}
 
 // A document block of any API (Anthropic `document`, OpenAI `file`, Responses `input_file`) as its content parts.
 bool parse_document_part(const ojson& part, const std::string& type, const document::Options& docs,
@@ -265,6 +275,7 @@ bool parse_content_parts(const ojson& content, std::string* text_out, std::vecto
       }
       std::vector<ContentPart> doc;
       if (!parse_document_part(part, type, *docs, &doc, err)) return false;
+      own_line(*text_out, &doc);
       for (auto& p : doc) {
         if (p.kind == ContentPart::kImage) has_image = true;
         else *text_out += p.text;
@@ -288,8 +299,21 @@ bool content_text(const ojson& content, std::string* out, std::string* err) {
   return parse_content_parts(content, out, nullptr, false, err);
 }
 
+namespace {
+
+// The options a request's documents are read with: the caller's, the request's quota theirs or this one.
+document::Options with_quota(const document::Options& docs, document::Quota* quota) {
+  document::Options o = docs;
+  if (!o.quota) o.quota = quota;
+  return o;
+}
+
+}  // namespace
+
 bool messages_from_openai(const ojson& messages, std::vector<ChatMessage>* out, std::string* err,
-                          const document::Options& docs) {
+                          const document::Options& request_docs) {
+  document::Quota quota;
+  const document::Options docs = with_quota(request_docs, &quota);
   out->clear();
   if (!messages.is_array() || messages.empty()) {
     *err = "messages must be a non-empty list";
@@ -443,7 +467,9 @@ std::string reasoning_text(const ojson& item) {
 }
 
 bool messages_from_responses(const std::string& instructions, const ojson& items, std::vector<ChatMessage>* out,
-                             std::string* err, const document::Options& docs) {
+                             std::string* err, const document::Options& request_docs) {
+  document::Quota quota;
+  const document::Options docs = with_quota(request_docs, &quota);
   out->clear();
   if (!instructions.empty()) out->push_back({"system", instructions, std::nullopt, {}, ""});
   if (!items.is_array()) return *err = "input must be a string or a list of items", false;
@@ -743,6 +769,7 @@ bool parse_anthropic_user(const ojson& m, const ojson& content, const AnthropicC
     } else if (type == "document") {
       std::vector<ContentPart> doc;
       if (!parse_document_part(b, type, docs, &doc, err)) return false;
+      own_line(text, &doc);
       for (auto& p : doc) {
         if (p.kind == ContentPart::kImage) has_user_image = true;
         else text += p.text;
@@ -799,7 +826,9 @@ bool parse_anthropic_tools(const ojson& req, const AnthropicCache& cache, std::v
 
 bool chat_from_anthropic(const ojson& req, std::vector<ChatMessage>* out, std::vector<ojson>* tools,
                          std::string* err, bool keep_billing_header, bool* dropped,
-                         std::vector<ChatCachePoint>* cache_points, const document::Options& docs) {
+                         std::vector<ChatCachePoint>* cache_points, const document::Options& request_docs) {
+  document::Quota quota;
+  const document::Options docs = with_quota(request_docs, &quota);
   out->clear();
   tools->clear();
   if (cache_points) cache_points->clear();

@@ -2,31 +2,24 @@
 #include "core/document/document.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <list>
 #include <mutex>
 #include <unordered_map>
 
 #include "core/document/formats.h"
+#include "core/document/text.h"
 #include "core/document/zip.h"
 #include "core/hub/sha256.h"
+#include "core/os/os.h"
 
 namespace flyx::document {
 namespace {
 
 enum class Kind { kText, kPdf, kDocx, kPptx, kXlsx };
 
-std::string lower(std::string_view s) {
-  std::string out(s);
-  for (char& c : out)
-    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-  return out;
-}
-
-std::string trim(std::string_view s) {
-  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
-  return std::string(s);
-}
+std::string lower(std::string_view s) { return ascii_lower(s); }
+std::string trim(std::string_view s) { return trim_blanks(s); }
 
 std::string extension(std::string_view name) {
   const size_t slash = name.find_last_of("/\\");
@@ -89,24 +82,6 @@ bool valid_utf8(std::string_view s, size_t* at) {
   return true;
 }
 
-void put_utf8(uint32_t cp, std::string* out) {
-  if (cp < 0x80) {
-    out->push_back(char(cp));
-  } else if (cp < 0x800) {
-    out->push_back(char(0xc0 | (cp >> 6)));
-    out->push_back(char(0x80 | (cp & 0x3f)));
-  } else if (cp < 0x10000) {
-    out->push_back(char(0xe0 | (cp >> 12)));
-    out->push_back(char(0x80 | ((cp >> 6) & 0x3f)));
-    out->push_back(char(0x80 | (cp & 0x3f)));
-  } else {
-    out->push_back(char(0xf0 | (cp >> 18)));
-    out->push_back(char(0x80 | ((cp >> 12) & 0x3f)));
-    out->push_back(char(0x80 | ((cp >> 6) & 0x3f)));
-    out->push_back(char(0x80 | (cp & 0x3f)));
-  }
-}
-
 // A text file's bytes as UTF-8: a UTF-8 byte order mark dropped, UTF-16 with one transcoded; line ends as LF.
 bool text_of(const std::vector<uint8_t>& b, std::string* out, std::string* err) {
   std::string s;
@@ -148,20 +123,6 @@ bool text_of(const std::vector<uint8_t>& b, std::string* out, std::string* err) 
   return true;
 }
 
-std::string escape_attr(std::string_view s) {
-  std::string out;
-  for (const char c : s) {
-    switch (c) {
-      case '&': out += "&amp;"; break;
-      case '"': out += "&quot;"; break;
-      case '<': out += "&lt;"; break;
-      case '>': out += "&gt;"; break;
-      default: out.push_back(uint8_t(c) < 0x20 ? ' ' : c);
-    }
-  }
-  return out;
-}
-
 constexpr const char* kLegacy =
     "is a legacy binary Office file (.doc, .xls, .ppt), which is not read: save it as .docx, .xlsx or .pptx";
 
@@ -177,6 +138,8 @@ bool office(const Input& in, std::string_view media, Kind* kind, std::string* er
   const bool word = names("wordprocessingml", "ms-word");
   const bool slides = names("presentationml", "ms-powerpoint");
   const bool sheet = names("spreadsheetml", "ms-excel");
+  if (media.find("sheet.binary") != std::string_view::npos || zip.has("xl/workbook.bin"))
+    return *err = "is an Excel binary workbook (.xlsb), which is not read: save it as .xlsx", false;
   if (word || (!slides && !sheet && zip.has("word/document.xml"))) return *kind = Kind::kDocx, true;
   if (slides || (!sheet && zip.has("ppt/presentation.xml"))) return *kind = Kind::kPptx, true;
   if (sheet || zip.has("xl/workbook.xml")) return *kind = Kind::kXlsx, true;
@@ -203,13 +166,14 @@ bool kind_of(const Input& in, Kind* kind, std::string* err) {
   if (text_media(media)) return *kind = Kind::kText, true;
   if (!media.empty() && media != "application/octet-stream" && media != "application/zip" &&
       media != "binary/octet-stream")
-    return *err = "has the media type '" + media.substr(0, 100) +
+    return *err = "has the media type '" + clip_utf8(media, 100) +
                   "', which is not read (PDF, Word, PowerPoint, Excel and text files are)",
            false;
   // No type named (or a generic one): the name, then the bytes.
   if (ext == "pdf" || pdf_magic) return *kind = Kind::kPdf, true;
-  if (ext == "docx" || ext == "docm" || ext == "pptx" || ext == "pptm" || ext == "xlsx" || ext == "xlsm" || zip_magic)
-    return office(in, "", kind, err);
+  if (ext == "docx" || ext == "docm" || ext == "pptx" || ext == "pptm" || ext == "xlsx" || ext == "xlsm" ||
+      ext == "xlsb" || zip_magic)
+    return office(in, ext == "xlsb" ? "sheet.binary" : "", kind, err);
   if (ext == "doc" || ext == "xls" || ext == "ppt") return *err = kLegacy, false;
   if (text_extension(ext) || media != "application/zip") return *kind = Kind::kText, true;
   return *err = "is not a file type that is read (PDF, Word, PowerPoint, Excel and text files are)", false;
@@ -263,6 +227,52 @@ Cache& cache() {
   return c;
 }
 
+// At most kMaxConcurrent documents are read at once in the process; a request with another waits for its turn (its
+// reading's clock starts once it has one).
+class Turns {
+ public:
+  void take() {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [&] { return busy_ < kMaxConcurrent; });
+    ++busy_;
+  }
+  void give() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      --busy_;
+    }
+    cv_.notify_one();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  int busy_ = 0;
+};
+
+struct Turn {
+  Turn() { turns().take(); }
+  ~Turn() { turns().give(); }
+  static Turns& turns() {
+    static Turns t;
+    return t;
+  }
+};
+
+// Why a document was refused where its budget ran out.
+std::string limit_message(const Budget& b) {
+  switch (b.hit) {
+    case Budget::kExpand: return "expands past its limits (64 MiB a stream or archive member, 256 MiB in all)";
+    case Budget::kNodes: return "holds too many objects to read (more than 1048576)";
+    case Budget::kWork: return "is too complex to read (more than 134217728 steps)";
+    case Budget::kTime:
+      return "is too complex to read (more than " + std::to_string(kMaxSeconds) + " seconds)";
+    case Budget::kText: return "holds more than 16 MiB of text";
+    case Budget::kNone: break;
+  }
+  return "could not be read";
+}
+
 int base64_value(unsigned char c) {
   if (c >= 'A' && c <= 'Z') return c - 'A';
   if (c >= 'a' && c <= 'z') return c - 'a' + 26;
@@ -274,16 +284,28 @@ int base64_value(unsigned char c) {
 
 }  // namespace
 
+bool Budget::step(uint64_t n) {
+  if (!take(&work, n, kWork)) return false;
+  since_clock_ += n;
+  if (since_clock_ >= 4096) {
+    since_clock_ = 0;
+    if (deadline_ms > 0 && os::now_ms() > deadline_ms) return hit = kTime, false;
+  }
+  return true;
+}
+
 bool select_pages(std::string_view spec, int count, const char* unit, std::vector<int>* out, std::string* err) {
   out->clear();
   if (trim(spec).empty()) {
     for (int k = 1; k <= count; ++k) out->push_back(k);
     return true;
   }
+  if (spec.size() > kMaxPagesSpec)
+    return *err = std::string(unit) + "s is longer than " + std::to_string(kMaxPagesSpec) + " bytes", false;
   const std::string bad = std::string(unit) +
                           "s must be like \"1-5,8\" (numbers from 1, ranges low-high, \"3-\" to the end; got \"" +
-                          std::string(spec.substr(0, 64)) + "\")";
-  std::vector<bool> chosen(size_t(std::max(count, 0)) + 1, false);
+                          clip_utf8(spec, 64) + "\")";
+  std::vector<std::pair<long long, long long>> ranges;
   size_t start = 0;
   while (start <= spec.size()) {
     const size_t comma = std::min(spec.find(',', start), spec.size());
@@ -315,10 +337,14 @@ bool select_pages(std::string_view spec, int count, const char* unit, std::vecto
       return *err = std::string(unit) + " " + std::to_string(hi) + " is past the document's " + std::to_string(count) +
                     " " + unit + "s",
              false;
-    for (long long k = lo; k <= hi; ++k) chosen[size_t(k)] = true;
+    ranges.push_back({lo, hi});
   }
-  for (int k = 1; k <= count; ++k)
-    if (chosen[size_t(k)]) out->push_back(k);
+  std::sort(ranges.begin(), ranges.end());
+  long long next = 1;  // the first number not given yet
+  for (const auto& [lo, hi] : ranges) {
+    for (long long k = std::max(lo, next); k <= hi; ++k) out->push_back(int(k));
+    next = std::max(next, hi + 1);
+  }
   return true;
 }
 
@@ -413,11 +439,12 @@ CacheStats cache_stats() {
 void wrap(std::string_view name, std::string_view attrs, std::string_view context,
           std::vector<interfaces::ContentPart> body, std::vector<interfaces::ContentPart>* out) {
   std::string head = "<document";
-  if (!name.empty()) head += " name=\"" + escape_attr(name) + "\"";
+  if (!name.empty()) head += " name=\"" + escape_markup(name, true) + "\"";
   head += std::string(attrs) + ">\n";
-  if (!context.empty()) head += "<context>" + std::string(context) + "</context>\n";
+  if (!context.empty()) head += "<context>" + escape_markup(context) + "</context>\n";
   out->push_back(interfaces::ContentPart::make_text(head));
   for (auto& p : body) {
+    if (p.kind == interfaces::ContentPart::kText) defuse_wrapper(&p.text);
     if (p.kind == interfaces::ContentPart::kText && out->back().kind == interfaces::ContentPart::kText)
       out->back().text += p.text;
     else
@@ -434,12 +461,17 @@ void wrap(std::string_view name, std::string_view attrs, std::string_view contex
 }
 
 bool to_parts(const Input& in, const Options& opt, std::vector<interfaces::ContentPart>* out, std::string* err) {
-  const std::string label = in.name.empty() ? "a document" : "document \"" + escape_attr(in.name.substr(0, 200)) + "\"";
+  const std::string label =
+      in.name.empty() ? "a document" : "document \"" + escape_markup(clip_utf8(in.name, 200), true) + "\"";
   auto fail = [&](const std::string& why) {
     *err = label + ": " + why;
     return false;
   };
+  Quota alone;
+  Quota& quota = opt.quota ? *opt.quota : alone;
   if (in.bytes.size() > kMaxBytes) return fail("larger than 64 MiB");
+  if (in.bytes.size() > quota.bytes) return fail("the request's documents hold more than 64 MiB in all");
+  quota.bytes -= in.bytes.size();
   Kind kind = Kind::kText;
   std::string why;
   if (!kind_of(in, &kind, &why)) return fail(why);
@@ -448,38 +480,52 @@ bool to_parts(const Input& in, const Options& opt, std::vector<interfaces::Conte
     if (!in.pages.empty()) return fail("pages selects pages of a PDF or slides of a presentation, not of a text file");
     std::string text;
     if (!text_of(in.bytes, &text, &why)) return fail(why);
-    if (text.size() > kMaxText) return fail("more than 16 MiB of text");
     body.text(text);
   } else {
     if (!in.pages.empty() && kind != Kind::kPdf && kind != Kind::kPptx)
       return fail("pages selects pages of a PDF or slides of a presentation, not parts of this file");
+    // What the request still allows of page images is part of what was read (and of the cache's key): the same
+    // request gives the same parts whether its documents are cached or not.
+    const bool images = opt.vision && kind == Kind::kPdf;
+    PdfOptions po;
+    po.images = images;
+    po.max_images = images ? quota.images : 0;
+    po.max_image_bytes = images ? quota.image_bytes : 0;
     hub::Sha256 h;
     h.update(in.bytes.data(), in.bytes.size());
     static const char* const kKinds[] = {"text", "pdf", "docx", "pptx", "xlsx"};
-    const std::string key = std::string(kKinds[int(kind)]) + ":" + h.hex() + ":" + (opt.vision ? "vision" : "text") +
+    const std::string key = std::string(kKinds[int(kind)]) + ":" + h.hex() + ":" +
+                            (images ? "vision " + std::to_string(po.max_images) + " " +
+                                          std::to_string(po.max_image_bytes)
+                                    : "text") +
                             ":" + trim(in.pages);
     if (!cache().get(key, &body)) {
-      uint64_t budget = kMaxExpanded;
-      Failure failure;
+      Turn turn;
+      Budget b;
+      b.deadline_ms = os::now_ms() + kMaxSeconds * 1000.0;
       bool ok = false;
       if (kind == Kind::kPdf) {
-        PdfOptions po;
-        po.images = opt.vision;
-        po.max_pages = kMaxPages;
-        po.max_images = kMaxImages;
-        ok = read_pdf(in.bytes.data(), in.bytes.size(), trim(in.pages), po, &budget, &body, &why, &failure);
+        ok = read_pdf(in.bytes.data(), in.bytes.size(), trim(in.pages), po, &b, &body, &why);
       } else {
         Zip zip;
         ok = zip.open(in.bytes.data(), in.bytes.size(), &why);
-        if (ok && kind == Kind::kDocx) ok = read_docx(zip, &budget, &body, &why, &failure);
-        if (ok && kind == Kind::kPptx) ok = read_pptx(zip, trim(in.pages), &budget, &body, &why, &failure);
-        if (ok && kind == Kind::kXlsx) ok = read_xlsx(zip, &budget, &body, &why, &failure);
+        if (ok && kind == Kind::kDocx) ok = read_docx(zip, &b, &body, &why);
+        if (ok && kind == Kind::kPptx) ok = read_pptx(zip, trim(in.pages), &b, &body, &why);
+        if (ok && kind == Kind::kXlsx) ok = read_xlsx(zip, &b, &body, &why);
       }
+      if (!b.ok()) return fail(limit_message(b) + (why.empty() ? "" : " (" + why + ")"));
       if (!ok) return fail(why);
-      if (body.text_bytes() > kMaxText) return fail("more than 16 MiB of text");
+      if (body.text_bytes() > kMaxText) return fail("holds more than 16 MiB of text");
       cache().put(key, body);
     }
   }
+  // What the request's documents take together.
+  if (body.text_bytes() > quota.text) return fail("the request's documents hold more than 16 MiB of text");
+  if (body.images() > quota.images || body.image_bytes() > quota.image_bytes)
+    return fail("the request's documents hold more page images than are sent");
+  quota.text -= body.text_bytes();
+  quota.images -= body.images();
+  quota.image_bytes -= body.image_bytes();
   wrap(in.name, body.attrs, in.context, std::move(body.parts), out);
   return true;
 }

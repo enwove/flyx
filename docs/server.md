@@ -315,7 +315,8 @@ Anthropic's `source` can also be `{"type":"text","media_type":"text/plain","data
 media type comes from the block, else from the file name, else from the bytes. `pages` (an extension) selects PDF
 pages or presentation slides: numbers from 1, ranges such as `2-4`, or `3-` for the rest.
 
-A document becomes a span of the user's text:
+A document becomes a span of the user's text, on lines of its own (a line break is put before it when the text
+before it ends without one):
 
 ```text
 <document name="r.pdf" pages="12" selected="1-5,8">
@@ -330,8 +331,11 @@ marked `[page K]`, `[slide K]` (presentation order) and `[sheet NAME]`. A Word t
 one line, with its cells separated by ` | `. A PDF page with fewer than 200 characters of text that draws a raster
 image of at least 128 pixels a side counts as scanned. When the model reads images, the page's image follows its
 marker (`[page K: scanned, as an image]`, or `[page K, with its image]` when it has some text). A JPEG goes as it is;
-Flate or raw samples in gray, RGB, CMYK or indexed color go as a BMP, at most 2048 pixels a side. At most 64 pages of
-a document are sent as images. Without vision, such a page reads `[page K: no text]`.
+Flate or raw samples in gray, RGB, CMYK or indexed color go as a BMP, at most 2048 pixels a side. An image drawn on
+several pages is read once. At most 64 page images, of 256 MiB in all, are sent for the documents of one request;
+the pages past that read `[page K: no text; ...]`. Without vision, a scanned page reads `[page K: no text]`. The C API
+reads documents with the loaded model's vision. `flyx bench --prompts` and `flyx template` read their messages
+before a model is loaded, so scanned pages read as having no text there.
 
 The PDF reader takes cross-reference tables and streams, object streams, and FlateDecode, LZWDecode, ASCIIHexDecode,
 ASCII85Decode and RunLengthDecode streams with PNG or TIFF predictors. For text it uses ToUnicode maps and the
@@ -340,20 +344,40 @@ Standard, WinAnsi and MacRoman encodings with `/Differences`, and the text opera
 scanning the file. Text in annotations (form field values, comments) is not read.
 
 The document text is the user's text, never template text, so special tokens written in a document are read as plain
-text. Parsing is deterministic: the same bytes, `pages` and vision setting give the same prompt text, byte for byte. A
-cache keeps the last 32 documents parsed (64 MiB), keyed by the file's SHA-256, its `pages` and the vision setting. A
-conversation that sends a document on every turn therefore reads it once and keeps its prompt prefix and K/V reuse
-(`totals.documents` in `GET /v1/telemetry`).
+text. The wrapper's markup stays the server's: `name`, the context and sheet names have `&`, `<`, `>` and `"` written
+as entities, and a `</document` in a document's text is written `&lt;/document`, so the text cannot close its wrapper
+early. Parsing is deterministic: the same bytes, `pages`, vision setting and page-image allowance give the same prompt
+text, byte for byte. A cache keeps the last 32 documents parsed (64 MiB), keyed by the file's SHA-256, its `pages`,
+the vision setting and the page images the request still allows. A conversation that sends a document on every turn
+therefore reads it once and keeps its prompt prefix and K/V reuse (`totals.documents` in `GET /v1/telemetry`).
+
+Reading a document is bounded as it happens, not afterwards: each reader stops the moment one of these runs out.
+
+| Bound | Limit | Counts |
+|---|---|---|
+| One stream or archive member | 64 MiB | its decompressed bytes |
+| Bytes taken out of one document | 256 MiB | every stream decoded, a raw (unfiltered) stream's copy included each time it is read, every archive member, a page's content streams together (at most 64 MiB a page) |
+| Objects kept while one PDF is read | 1,048,576 | parsed objects, CMap entries, font widths, object stream index entries; an operator's operands at most 131,072 more |
+| Steps of reading one document | 134,217,728 | tokens, operators, glyphs, dictionary lookups, page-tree visits, DEFLATE blocks (a block with its own code tables 64), decoded image pixels / 64 |
+| Time reading one document | 10 s | checked every 4096 steps |
+| Pages, slides or sheets read | 600 | of one document; a `pages` value of at most 256 bytes |
+| Text of one request's documents | 16 MiB | counted as each page, slide, sheet cell and paragraph is written |
+| Decoded bytes of one request's documents | 64 MiB | |
+
+At most 2 documents are read at once in the process; a request with another waits for its turn, and its 10 s start
+when it gets one.
 
 A request body over 64 MiB is refused before it is read (HTTP 413), so a base64 document can hold about 48 MiB. These
 requests get HTTP 400, with the document named in the message:
 
-- a document is over 64 MiB once decoded;
-- a file expands past 64 MiB per ZIP member or PDF stream, or 256 MiB in all; a ZIP member that would expand more
-  than 500 times its compressed size above 1 MiB is a zip bomb, refused before it is inflated;
-- a selection of more than 600 PDF pages, or a malformed `pages` value, or one past the last page;
-- an encrypted (password-protected) or damaged PDF, a legacy binary `.doc`/`.xls`/`.ppt`, or a ZIP that is not an
-  Office file;
+- a document is over 64 MiB once decoded, or a request's documents together;
+- any bound in the table above runs out (the message names it: "expands past its limits", "holds too many objects",
+  "is too complex to read", "holds more than 16 MiB of text"); a ZIP member over 1 MiB that would expand more than 500
+  times its compressed size is a zip bomb, refused before it is inflated;
+- more than 600 pages, slides or sheets at once, or a malformed `pages` value, one longer than 256 bytes, or one past
+  the last page;
+- an encrypted (password-protected) or damaged PDF, a legacy binary `.doc`/`.xls`/`.ppt`, an Excel binary workbook
+  (`.xlsb`), or a ZIP that is not an Office file;
 - text that is not UTF-8 (UTF-16 with a byte order mark is read), text with NUL bytes, or more than 16 MiB of text;
 - any other media type (images go in image blocks);
 - a `file_id` (the server keeps no uploaded files), or a URL that is not a `data:` URI. Remote and local URLs are never
