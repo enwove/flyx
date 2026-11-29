@@ -512,15 +512,16 @@ int main(int argc, char** argv) {
 
   // Where the named drafter's retries stop at the split plain decoding loads at, the load stands: the estimate keeps
   // all eight experts beside it, the device takes six with or without it, plain decoding settles at five and so does
-  // the drafter (review r3, R3-1).
-  {
+  // the drafter (review r3, R3-1).  And where plain decoding's own load fails too, the error names no split for it.
+  for (int plain_fails = 0; plain_fails < 2; ++plain_fails) {
     reset_hooks();
     g_expert_caps = true;
     g_cpu_experts = true;
     g_total_vram = 12ull << 30;
     const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
-    g_allocator_experts = 6;
-    g_allocator_experts_plain = 6;
+    g_allocator_experts = plain_fails ? 0 : 6;
+    g_allocator_experts_plain = plain_fails ? 0 : 6;
+    if (plain_fails) g_oom_always = true;
     g_free_vram = g_target_bytes + (512ull << 20) + reserve + 8 * (64ull << 20);
     EngineOptions eo;
     eo.prefill_chunk = 128;
@@ -530,6 +531,12 @@ int main(int argc, char** argv) {
     Engine drafted;
     err.clear();
     const bool loaded = drafted.load(model, eo, &err);
+    if (plain_fails) {
+      check(!loaded && err.find("plain decoding does not load here either") != std::string::npos &&
+                err.find("every expert resident") == std::string::npos,
+            "where plain decoding's own load fails, the error names no split for it: " + err);
+      continue;
+    }
     const int drafted_split = int(g_used_experts) - 1;
     check(loaded && std::string(drafted.drafter()) == "mtp" && drafted_split == 5,
           "a named drafter whose retries stop at plain decoding's split loads there: " + err);

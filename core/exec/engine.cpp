@@ -1013,8 +1013,12 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       return n < 0 ? std::string("every expert resident") : std::to_string(n) + " resident experts per layer";
     };
     std::string s = " Beside --drafter " + opt_.drafter + ", the target keeps the split plain decoding loads at";
-    s += probe != Probe::none && before_probe ? ", " + split(plain_loaded) + " here"
-                                              : " (" + split(plain_experts.value_or(-1)) + " by the load's estimate)";
+    if (probe == Probe::drafter)
+      s += ", " + split(plain_loaded) + " here";
+    else if (probe == Probe::plain)  // plain decoding's own load failed: it names no split
+      s += " (plain decoding does not load here either)";
+    else
+      s += " (" + split(plain_experts.value_or(-1)) + " by the load's estimate)";
     s += ": another split would leave other experts to the CPU, whose arithmetic makes the tokens depend on it.";
     if (fits >= 0)
       s += " --gpu-experts " + std::to_string(fits) + " fits both and gives both the same tokens.";
