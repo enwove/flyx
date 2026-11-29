@@ -107,6 +107,15 @@ class Session {
   // refresh its recency/keep state without copying device state again.
   bool touch_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, bool require_head = false,
                         const std::vector<interfaces::MediaSpan>* media = nullptr);
+  // The state's prompt ends in a pass of a round's rows or fewer, [from, to), that computed as a round (numerics.md:
+  // K) where a fresh prefill of a longer prompt gives those rows a longer pass's bits; `from` is a restore point (a
+  // checkpoint there, or the start).  Only a prompt that ends at `to`, or one whose fresh prefill computes those rows
+  // in a round's pass from `from` too, reuses the state there or a checkpoint taken there (which is never kept nor
+  // stored); another, longer one that leaves the state at `to` resumes from `from`.
+  void round_tail(int from, int to) {
+    tail_from_ = from;
+    tail_to_ = to;
+  }
   // The state is unknown after a device error: start over next time.
   void reset_after_error();
   // The reply ended.  What the client saw of it (the first `published` of
@@ -146,6 +155,8 @@ class Session {
                                    const std::vector<interfaces::MediaSpan>& media, std::string* how,
                                    std::string* err, bool require_head = false);
   void cut_checkpoints(int pos);
+  // Whether the state at `to`, a round tail from `from` (-1: none), serves a prompt of n tokens (round_tail).
+  bool tail_serves(int from, int to, size_t n) const;
 
   Engine* e_;
   flyx_seq* seq_ = nullptr;
@@ -153,6 +164,7 @@ class Session {
   std::vector<int32_t> tokens_;   // every token this session's state has seen or emitted
   std::vector<interfaces::MediaSpan> media_;  // media spans within tokens_
   int state_pos_ = 0;             // tokens processed into the device state
+  int tail_from_ = -1, tail_to_ = -1;  // the state's round tail (round_tail); -1: none
   std::vector<int32_t> history_;  // prompt + published output of the last generation
   std::string history_text_;      // its text (unexpanded template text + reply for multimodal)
   PromptEncoding history_encoding_;  // how its prompt was read
@@ -174,6 +186,7 @@ class Session {
     bool keep = false;            // not replaced until another is kept (GenerateRequest::keep_checkpoint)
     bool system = false;          // restore point shared by different branches near the start
     bool has_head = false;        // checkpoint holds the prompt-end pre-head hidden vector for replay_head
+    int tail_from = -1;           // >= 0: it ends a round tail [tail_from, pos) (round_tail): for a prompt of pos tokens
   } ck_[FLYX_CHECKPOINTS];
   uint64_t ck_clock_ = 0;
 };

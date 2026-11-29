@@ -1147,6 +1147,102 @@ std::vector<int32_t> fresh_gen(Engine& e, const std::vector<int32_t>& prompt, in
   return run_gen(s, prompt, n, sampled);
 }
 
+// The bytes snapshot_save writes for the session's checkpoint of the first `pos` tokens of `prompt` (its K/V, ring
+// slots, recurrent state and hidden row): equal bytes, equal state.
+std::vector<uint8_t> checkpoint_bytes(Session& s, const std::vector<int32_t>& prompt, int pos) {
+  SnapshotStore store(64ull << 20, 64ull << 10);
+  std::string why;
+  s.save_to(store, &why);
+  const SnapshotStore::Entry* e = store.find(prompt, size_t(pos), size_t(pos - 1));
+  if (!e) throw std::runtime_error("no checkpoint of " + std::to_string(pos) + " tokens to save (" + why + ")");
+  std::vector<uint8_t> out;
+  for (size_t i = 0; i < e->at.size(); ++i) {
+    const uint64_t n = std::min<uint64_t>(e->piece, e->bytes - i * e->piece);
+    const auto* p = static_cast<const uint8_t*>(e->at[i]);
+    out.insert(out.end(), p, p + n);
+  }
+  return out;
+}
+
+// Gate 3: a prompt extended from a kept checkpoint decodes as a fresh prefill of the same tokens does, from the same
+// state.  A first request asks for the prompt's first `k` tokens and keeps the checkpoint a token before their end,
+// as a client sending one conversation's growing prompts does: its last pass is one row, which computes as a round
+// (numerics.md: K).  Then a reply long enough to run the sliding-window rings round several times and leave the
+// rounds' rollback far behind, one the rollback still reaches, or none (the request prefills only); the whole prompt
+// then prefills on from the state before that row, in passes cut off the chunk grid.  A fresh session asked the whole
+// prompt with a boundary at the same place (its passes cut there, no reply between) separates a cut's effect from a
+// restore's.  `drafted`: the same requests with drafted rounds (gate 4).
+void test_extended_prompt(Engine& e, Engine* drafted, const std::string& tag, int k, int n, int out) {
+  std::vector<int32_t> whole;
+  for (int i = 0; i < n; ++i) whole.push_back(11 + int((uint32_t(i) * 2654435761u) >> 8) % 250);
+  const std::vector<int32_t> head(whole.begin(), whole.begin() + k);
+  auto session = [](Engine* on) {
+    auto s = std::make_unique<Session>(on);
+    std::string err;
+    if (!s->init(&err)) throw std::runtime_error("session init: " + err);
+    return s;
+  };
+  // The first request: a reply of `reply` tokens, or -1 for none (prefill_only).
+  auto ask_head = [&](Session& s, int reply, bool sampled) {
+    if (reply >= 0) return (void)run_gen(s, head, reply, sampled, {k - 1}, k - 1);
+    GenerateRequest req;
+    req.prompt = head;
+    req.prefill_only = true;
+    req.checkpoints = {k - 1};
+    req.keep_checkpoint = k - 1;
+    GenerateResult res;
+    std::string err;
+    if (generate(s, req, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) != 0)
+      throw std::runtime_error("generate: " + err);
+  };
+  for (const bool sampled : {false, true}) {
+    const std::string what = tag + (sampled ? ", sampled" : ", greedy");
+    auto fresh = session(&e), cut = session(&e);
+    const auto want = run_gen(*fresh, whole, out, sampled, {n - 1}, n - 1);
+    const auto want_state = checkpoint_bytes(*fresh, whole, n - 1);
+    const auto got_cut = run_gen(*cut, whole, out, sampled, {k - 1, n - 1}, n - 1);
+    check(same_tokens(got_cut, want) && checkpoint_bytes(*cut, whole, n - 1) == want_state,
+          "Gate 3: a fresh prefill cut at " + std::to_string(k - 1) + " == one cut at the grid, tokens and state (" +
+              what + ")");
+    for (const int reply : {230, 2, -1}) {
+      const std::string between = reply < 0 ? "no reply" : "a " + std::to_string(reply) + "-token reply";
+      auto grown = session(&e);
+      ask_head(*grown, reply, sampled);
+      GenerateResult res;
+      const auto got = run_gen(*grown, whole, out, sampled, {n - 1}, n - 1, &res);
+      check(res.usage.reused_tokens == k - 1,
+            "the whole prompt after " + between + " prefills on from before the first request's one-row pass (" +
+                res.reuse + ", " + std::to_string(res.usage.reused_tokens) + " of " + std::to_string(k) +
+                " reused, " + what + ")");
+      check(same_tokens(got, want) && checkpoint_bytes(*grown, whole, n - 1) == want_state,
+            "Gate 3: a prompt extended after " + between + " == a fresh prefill of it, tokens and state (" + what +
+                ")");
+    }
+    {
+      // A prompt of 10 tokens prefilled only (one pass, a round's rows), then 14: a fresh prefill of those computes
+      // them in one round's pass too, so the state is continued.
+      const std::vector<int32_t> ten(whole.begin(), whole.begin() + 10), more(whole.begin(), whole.begin() + 14);
+      auto warm = session(&e), cold = session(&e);
+      GenerateRequest req;
+      req.prompt = ten;
+      req.prefill_only = true;
+      GenerateResult pre, res;
+      std::string err;
+      if (generate(*warm, req, [](std::string_view, const int32_t*, int) { return true; }, &pre, &err) != 0)
+        throw std::runtime_error("generate: " + err);
+      const auto got = run_gen(*warm, more, out, sampled, {}, -1, &res);
+      check(res.usage.reused_tokens == 10 && same_tokens(got, run_gen(*cold, more, out, sampled)),
+            "a prompt continued within a round's rows keeps the state (" + res.reuse + ", " + what + ")");
+    }
+    if (drafted) {
+      auto spec = session(drafted);
+      ask_head(*spec, 230, sampled);
+      check(same_tokens(run_gen(*spec, whole, out, sampled, {n - 1}, n - 1), want),
+            "Gate 4: the extended prompt's drafted rounds == plain decoding (" + what + ")");
+    }
+  }
+}
+
 // Gate 2 on every row of a round: a fused round's producers, each writing what the next GEMM reads, against the
 // generic layers.  All of a four-row round's logits, with its last draft rejected, then the next round's, and the
 // round after a rewind into the accepted ones.
@@ -1678,6 +1774,42 @@ int main(int argc, char** argv) {
             "a question's checkpoint at its prompt's end is kept through six turns (" +
                 std::to_string(asked_next.reused) + " of " + std::to_string(question.size()) + " reused, " + backend +
                 ")");
+    }
+
+    // A conversation's longer prompt from its kept checkpoint == a fresh prefill (gates 3 and 4): passes of 128 rows,
+    // the checkpoint at 199 (71 past the grid), 500 rows prefilled on.  On CUDA also FP8
+    // and 2-bit copies (read from the start, and past a switch), 8-bit and NVFP4 weights, and K/V in host memory read
+    // in windows.
+    {
+      struct Extended {
+        const char* tag;
+        const std::filesystem::path* target;
+        const std::filesystem::path* drafter;
+        int kv;
+        const char* method;
+        std::string opts;
+        int kv_gpu;
+      };
+      const std::string narrow = "strata_denom=8,strata_least=1";
+      std::vector<Extended> cases = {{"bf16", &bf16_gguf, &dspark_bf16, FLYX_KV_16, "exact", "", -1}};
+      if (backend == "cuda") {
+        cases.push_back({"bf16 fp8", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "exact", "", -1});
+        cases.push_back({"bf16 fp8 strata", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "strata", narrow, -1});
+        cases.push_back({"bf16 fp8 auto past 400", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "auto",
+                         narrow + ",strata_from=400", -1});
+        cases.push_back({"mixed fp8", &mixed_gguf, &dspark_q8, FLYX_KV_FP8, "exact", "", -1});
+        cases.push_back({"bf16 fp8 host K/V", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "exact", "stage_window=64", 0});
+      }
+      for (const Extended& c : cases) {
+        LoadOpts o{.max_ctx = 1024, .prefill_chunk = 128, .kv = c.kv, .kv_gpu = c.kv_gpu,
+                   .kv_ram = c.kv_gpu == 0 ? (256ll << 20) : 0, .kv_method = c.method, .backend_opts = c.opts};
+        auto plain = load_engine(c.target->string(), backend, o);
+        o.speculative = true;
+        o.drafter = "dspark";
+        o.drafter_files = {c.drafter->string()};
+        auto drafted = load_engine(c.target->string(), backend, o);
+        test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24);
+      }
     }
 
     if (backend == "cuda") {
