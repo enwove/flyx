@@ -56,9 +56,9 @@ bash bench/tiers/run_tiers.sh kl     bench/tiers/models/<model>.sh
 OUT=<merged> bash bench/tiers/run_tiers.sh table bench/tiers/models/<model>.sh > table.md
 ```
 
-`speed` is tiers x drafters x 4 workloads x `REPS` runs of `flyx run` (Qwen3.8-27B on an RTX 5090: 38 minutes for six tiers and seven configurations);
-start it in the background (`nohup`) and check on it rather than
-holding a terminal. Copy each machine's `$OUT` home before destroying it.
+`speed` is tiers x drafters x 4 workloads x `REPS` runs of `flyx run` (Qwen3.8-27B on an RTX 5090: 38 minutes
+for six tiers and seven configurations). Start it in the background (`nohup`) and check on it rather than holding a
+terminal. Copy each machine's `$OUT` home before destroying it.
 
 ## 4. Check before concluding
 
