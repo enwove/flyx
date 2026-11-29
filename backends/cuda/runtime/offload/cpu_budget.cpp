@@ -14,8 +14,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <intrin.h>
 #elif defined(__linux__)
 #include <sched.h>
+#endif
+#if !defined(_WIN32) && (defined(__x86_64__) || defined(__i386__))
+#include <cpuid.h>
 #endif
 
 namespace flyx::cuda {
@@ -86,6 +90,34 @@ int pool_threads(const CpuBudget& b, int cap) {
   if (b.quota > 0) usable = std::min(usable, std::max(1, int(std::floor(b.quota + 1e-9))));
   const int cores = b.cores > 0 ? std::min(b.cores, logical) : std::max(1, logical / 2);
   return std::clamp(std::min(cores, usable) - 1, 1, std::max(1, cap));
+}
+
+std::string cpu_brand() {
+  std::string brand;
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+  unsigned regs[12] = {};
+  for (unsigned i = 0; i < 3; ++i) {
+#if defined(_WIN32)
+    int r[4];
+    __cpuid(r, int(0x80000002u + i));
+    for (int j = 0; j < 4; ++j) regs[4 * i + j] = unsigned(r[j]);
+#else
+    __get_cpuid(0x80000002u + i, &regs[4 * i], &regs[4 * i + 1], &regs[4 * i + 2], &regs[4 * i + 3]);
+#endif
+  }
+  brand.assign(reinterpret_cast<const char*>(regs), sizeof(regs));
+  brand.resize(brand.find('\0') == std::string::npos ? brand.size() : brand.find('\0'));
+#elif defined(__linux__)
+  std::istringstream lines(read_text("/proc/cpuinfo"));
+  for (std::string line; std::getline(lines, line);)
+    if (line.rfind("model name", 0) == 0 || line.rfind("CPU part", 0) == 0) {
+      brand = line.substr(line.find(':') == std::string::npos ? 0 : line.find(':') + 1);
+      break;
+    }
+#endif
+  while (!brand.empty() && brand.back() == ' ') brand.pop_back();
+  const size_t first = brand.find_first_not_of(' ');
+  return first == std::string::npos ? std::string() : brand.substr(first);
 }
 
 CpuBudget cpu_budget() {

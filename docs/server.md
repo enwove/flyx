@@ -205,6 +205,7 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 | `expert_hybrid_share` | integer, -1 to 100 | -1 | Percent of a visit's host experts the CPU takes. `-1` takes what the load measured to pay (a round's visit timed with the GPU alone and with some of its host experts handed to the CPU), then tunes it online by how long the GPU waits for the CPU's answers. |
 | `expert_hybrid_threads` | nonnegative integer | 0 | CPU workers for `expert_hybrid`. Zero uses the cores but one within the CPUs the process may use (its affinity, a container's CPU quota), at most 16. |
 | `expert_hybrid_wait_us` | nonnegative integer | 2000 | How long a round waits for the CPU's answer before computing those experts itself. |
+| `expert_hybrid_cache` | `auto`, `0` or a directory | `auto` | Keep the hybrid's measured take tables between loads, a file for each machine (the GPU, its PCI slot and driver, the CPU, the workers) and model's shapes, so a load that finds its tables skips their calibration (5 to 6 s). The default directory is `flyx/hybrid_takes` beside the expert profiles. A missing file, another key or a broken checksum is measured again. |
 | `gpu_experts` | nonnegative integer | all | CUDA expert residency limit, also set by `--gpu-experts`. |
 | `gpu_layers` | nonnegative integer | all | CUDA dense-layer residency limit, also set by `--gpu-layers`. |
 | `graphs` | `0` \| `1` | `1` | Capture and replay decode rounds as CUDA graphs (each session's memory budget includes room for its graphs; `0`: none counted). |

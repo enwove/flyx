@@ -163,6 +163,7 @@ struct BackendOptions {
   bool expert_overlap = true;  // gathered rounds copy only host-resident experts, beside the device-resident GEMMs
   // Local decode route cache: auto, 0 (disabled), or a directory.
   std::string expert_profile = "auto";
+  std::string expert_hybrid_cache = "auto";  // the hybrid's measured take tables between loads: auto, 0 or a folder
   bool expert_ticket = true, expert_mapped_output = true, expert_direct = true;
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
   bool keep_expert_archive = true;

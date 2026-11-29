@@ -255,7 +255,9 @@ if(NOT MSVC)
 endif()
 flyx_register_test(cpu_gate_up_bits cpu_gate_up_test)
 flyx_add_unit_test(cpu_budget_test backends/cuda/cpu_budget_test.cpp)
-target_sources(cpu_budget_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp)
+target_sources(cpu_budget_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp
+                                       ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_cache.cpp
+                                       ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
 flyx_register_test(cpu_budget cpu_budget_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)

@@ -1564,14 +1564,18 @@ void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base,
   wide.iq_gate = true;
   const auto path = dir / "tiny_inkling2_hybrid.gguf";
   write_tiny_inkling2(path, wide, false, 2005);
+  // The measured take, twice: the first load measures the tables and keeps them in `cache`, the second reads them.
+  const auto cache = dir / "hybrid_takes";
+  std::error_code ec;
+  std::filesystem::remove_all(cache, ec);
+  const std::string measured = ",expert_hybrid=1,expert_hybrid_cache=" + cache.generic_string();
   std::vector<int32_t> want_tokens, want_pair;
   std::vector<float> want_logits;
   for (const std::string place :
        {std::string(""), std::string(",expert_hybrid=1,expert_hybrid_share=50"),
         std::string(",expert_hybrid=1,expert_hybrid_share=100"),
-        std::string(",expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0"),
-        std::string(",expert_hybrid=1"), std::string(",expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1,"
-                                                     "fusion=0")}) {
+        std::string(",expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0"), measured, measured,
+        std::string(",expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1,fusion=0")}) {
     const std::string options = "head_cert=0,expert_profile=0,gpu_experts=4" + place;
     auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = options});
     const auto* api = e->api();
@@ -1637,6 +1641,22 @@ void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base,
     check(tokens == want_tokens && pair == want_pair && logits == want_logits,
           "hybrid cold experts give the split's tokens and round logits, bit for bit (" + place + ")");
   }
+  // The measured tables were kept, one file for this machine and model, and a third load reads them, not the GPU.
+  int files = 0;
+  for (const auto& f : std::filesystem::directory_iterator(cache, ec)) files += f.path().extension() == ".txt";
+  std::string report;
+  {
+    StderrCapture capture(dir / "hybrid_cache.log");
+    auto e = load_engine(path.string(), "cuda",
+                         {.backend_opts = "head_cert=0,expert_profile=0,gpu_experts=4" + measured, .verbose = 1});
+    report = capture.finish();
+  }
+  const bool reached = report.find("flyx-cuda:") != std::string::npos;
+  check(files == 1 && (!reached || (report.find("the take tables this machine measured") != std::string::npos &&
+                                    report.find("the CPU's take by candidates") == std::string::npos)),
+        "the hybrid's measured take tables are kept and read back at the next load (" + std::to_string(files) +
+            " file" + (reached ? "" : "; the backend's report did not reach the capture") + ")");
+  std::filesystem::remove_all(cache, ec);
 }
 
 // Device bytes the backend's model holds (weights and the copies made of them).

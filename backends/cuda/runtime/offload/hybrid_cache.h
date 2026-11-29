@@ -1,0 +1,38 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The hybrid cold experts' measured take tables kept between loads on this machine (option expert_hybrid_cache), as
+// the decode profile keeps routes: the file a machine and model's key names, its text, and where it is.  A load that
+// finds its tables there skips their calibration (5 to 6 s); one that finds none, or a file of another key, version or
+// a broken checksum, measures them as before and writes the file.  Nothing here touches the device.
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "backends/cuda/kernels/hybrid_mailbox.h"
+
+namespace flyx::cuda {
+
+// A gate|up shape the CPU computes, its layer's host experts at calibration, and its tables (rounds of fewer than
+// kHybridTakeWideRows rows, and of more).
+struct HybridTakeEntry {
+  int dtype = 0, N = 0, K = 0, host = 0;
+  HybridTake take[2];
+};
+
+// "0": none; "auto": the cache's own folder (beside the decode profiles); else that folder.
+std::filesystem::path hybrid_cache_folder(const std::string& option);
+// The key: the machine's identity (the GPU, its PCI slot and driver, the CPU and the workers it runs; the caller's
+// text) and the shapes the model's layers calibrate.
+uint64_t hybrid_cache_key(const std::string& machine, const std::vector<HybridTakeEntry>& shapes);
+std::filesystem::path hybrid_cache_file(const std::filesystem::path& folder, uint64_t key);
+// The text: a version line, the key, a line a shape, a checksum.  decode: false, and *out as it was, unless the text is
+// a whole file of this key.
+std::string encode_hybrid_takes(uint64_t key, const std::vector<HybridTakeEntry>& entries);
+bool decode_hybrid_takes(const std::string& text, uint64_t key, std::vector<HybridTakeEntry>* out);
+bool load_hybrid_takes(const std::filesystem::path& file, uint64_t key, std::vector<HybridTakeEntry>* out);
+// Written beside, then renamed over the file, so a reader never sees half of one; false where it could not.
+bool save_hybrid_takes(const std::filesystem::path& file, uint64_t key, const std::vector<HybridTakeEntry>& entries);
+
+}  // namespace flyx::cuda

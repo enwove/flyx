@@ -1,11 +1,16 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CPUs a worker pool may take (backends/cuda/runtime/offload/cpu_budget.h), without CUDA: the quota parsers, the
 // cgroup tree from /proc/self/cgroup, physical cores, a Windows job's rate, the default worker count, and this
-// process's own budget read on this system.
+// process's own budget read on this system; and the hybrid's take tables kept between loads (hybrid_cache.h).
 #include "backends/cuda/runtime/offload/cpu_budget.h"
+#include "backends/cuda/runtime/offload/hybrid_cache.h"
 
+#include <algorithm>
+#include <filesystem>
+#include <iterator>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "tests/common/check.h"
 
@@ -52,7 +57,44 @@ int main() {
   check(here.logical >= 1 && (system == 0 || here.logical <= int(system)) && here.cores >= 0 &&
             here.cores <= here.logical && here.quota >= 0 && threads >= 1 && threads <= 16,
         "cpu_budget: this process's threads, cores and quota, and a pool size from them");
-  std::printf("cpu_budget here: %d threads, %d cores, quota %.2f CPUs: %d workers\n", here.logical, here.cores,
-              here.quota, threads);
+  std::printf("cpu_budget here: %d threads, %d cores, quota %.2f CPUs: %d workers; CPU \"%s\"\n", here.logical,
+              here.cores, here.quota, threads, cpu_brand().c_str());
+
+  // The hybrid's take tables between loads (hybrid_cache.h): a file of this key and its shapes, whole, or nothing.
+  std::vector<HybridTakeEntry> entries(2);
+  entries[0].dtype = 16, entries[0].N = 2048, entries[0].K = 2560, entries[0].host = 59;
+  entries[1].dtype = 29, entries[1].N = 2048, entries[1].K = 2560, entries[1].host = 59;
+  for (int n = 0; n < kHybridTakeEntries; ++n) {
+    entries[0].take[0].k[n] = uint8_t(std::min(n / 2, 4));
+    entries[1].take[1].k[n] = uint8_t(n % 9);
+  }
+  const uint64_t key = hybrid_cache_key("RTX 5070 Ti|ab12|0000:01:00|13000|AMD Ryzen 9 5950X|15|1|2000", entries);
+  const std::string text = encode_hybrid_takes(key, entries);
+  std::vector<HybridTakeEntry> back;
+  const bool round = decode_hybrid_takes(text, key, &back) && back.size() == 2 && back[0].host == 59 &&
+                     back[1].dtype == 29 && std::equal(std::begin(back[0].take[0].k), std::end(back[0].take[0].k),
+                                                       std::begin(entries[0].take[0].k)) &&
+                     back[1].take[1].k[17] == 17 % 9;
+  std::vector<HybridTakeEntry> untouched(1);
+  std::string flipped = text;
+  flipped[text.find("shape") + 8] ^= 1;  // a digit of the first shape's dtype
+  const bool refused = !decode_hybrid_takes(text, key + 1, &untouched) && !decode_hybrid_takes(flipped, key, &untouched) &&
+                       !decode_hybrid_takes(text.substr(0, text.rfind("sum")), key, &untouched) &&
+                       !decode_hybrid_takes("", key, &untouched) && untouched.size() == 1;
+  const bool keyed = hybrid_cache_key("another machine", entries) != key &&
+                     hybrid_cache_key("RTX 5070 Ti|ab12|0000:01:00|13000|AMD Ryzen 9 5950X|15|1|2000",
+                                      {entries[0]}) != key;
+  check(round && refused && keyed && hybrid_cache_folder("0").empty() &&
+            hybrid_cache_folder("/tmp/x") == std::filesystem::path("/tmp/x"),
+        "hybrid take cache: the text round-trips; another key, a changed byte or a missing checksum is refused");
+  const auto folder = std::filesystem::temp_directory_path() / "flyx_hybrid_cache_test";
+  std::filesystem::remove_all(folder);
+  const auto file = hybrid_cache_file(folder, key);
+  std::vector<HybridTakeEntry> loaded;
+  check(!load_hybrid_takes(file, key, &loaded) && save_hybrid_takes(file, key, entries) &&
+            load_hybrid_takes(file, key, &loaded) && loaded.size() == 2 && save_hybrid_takes(file, key, entries) &&
+            !std::filesystem::exists(std::filesystem::path(file.string() + ".tmp")),
+        "hybrid take cache: none before, kept and read back, rewritten in place without its temporary");
+  std::filesystem::remove_all(folder);
   return flyx::test::finish("cpu_budget_test");
 }

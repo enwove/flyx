@@ -2,7 +2,9 @@
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/runtime/offload/cpu_budget.h"
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
+#include "backends/cuda/runtime/offload/hybrid_cache.h"
 
 #include <algorithm>
 #include <chrono>
@@ -627,6 +629,27 @@ void ExpertAddressSpace::refresh_scale_copies() noexcept {
 
 namespace {
 const char* hybrid_type_name(int dtype);
+
+// What a take table measured on this machine depends on: the GPU (its UUID), the PCI slot it is in and its driver, the
+// CPU and the workers and instruction set it runs, and how long a round waits for them.
+std::string hybrid_machine(int threads, CpuIsa isa, int wait_us) {
+  int device = 0, driver = 0;
+  cudaDeviceProp p{};
+  if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&p, device) != cudaSuccess) return "";
+  cudaDriverGetVersion(&driver);
+  std::string s = p.name;
+  char part[96];
+  for (unsigned char b : p.uuid.bytes) {
+    std::snprintf(part, sizeof(part), "%02x", unsigned(b));
+    s += part;
+  }
+  std::snprintf(part, sizeof(part), "|%04x:%02x:%02x|%d|", unsigned(p.pciDomainID), unsigned(p.pciBusID),
+                unsigned(p.pciDeviceID), driver);
+  s += part;
+  s += cpu_brand();
+  std::snprintf(part, sizeof(part), "|%d|%d|%d", threads, int(isa), wait_us);
+  return s + part;
+}
 }  // namespace
 
 void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
@@ -707,26 +730,58 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     return;
   }
   // What pays, measured: for each gate|up shape the CPU takes, on one of its layers, a round's visit with the GPU alone
-  // against with some of its host experts handed over, for rounds of one row and of kHybridTakeWideRows.
-  std::map<std::tuple<int, int, int>, std::array<HybridTake, 2>> measured;
-  for (auto& layer : pairs_) {
-    if (!layer.cpu_ok) continue;
+  // against with some of its host experts handed over, for rounds of one row and of kHybridTakeWideRows.  From the
+  // cache where this machine measured these shapes before (expert_hybrid_cache), else measured and kept there.
+  std::vector<HybridTakeEntry> shapes;
+  std::vector<MappedExpertPair*> first_layer;
+  auto shape_of = [&](const MappedExpertPair& layer) {
     const ExpertMat& g = layer.gate.mat;
-    const auto shape = std::make_tuple(g.blk.dtype, g.N, layer.hidden);
-    auto it = measured.find(shape);
-    if (it == measured.end()) {
-      std::array<HybridTake, 2> takes;
+    for (size_t i = 0; i < shapes.size(); ++i)
+      if (shapes[i].dtype == g.blk.dtype && shapes[i].N == g.N && shapes[i].K == layer.hidden) return int(i);
+    return -1;
+  };
+  for (auto& layer : pairs_) {
+    if (!layer.cpu_ok || shape_of(layer) >= 0) continue;
+    HybridTakeEntry e;
+    e.dtype = layer.gate.mat.blk.dtype;
+    e.N = layer.gate.mat.N;
+    e.K = layer.hidden;
+    for (int slot = 0; slot < layer.gate.mat.n_experts; ++slot) e.host += !device_resident(layer, size_t(slot));
+    shapes.push_back(e);
+    first_layer.push_back(&layer);
+  }
+  const auto folder = hybrid_cache_folder(o.expert_hybrid_cache);
+  const uint64_t key = hybrid_cache_key(hybrid_machine(hybrid_->threads(), isa, o.expert_hybrid_wait_us), shapes);
+  const auto file = folder.empty() ? folder : hybrid_cache_file(folder, key);
+  std::vector<HybridTakeEntry> cached;
+  bool hit = !folder.empty() && load_hybrid_takes(file, key, &cached) && cached.size() == shapes.size();
+  for (size_t i = 0; hit && i < shapes.size(); ++i)
+    hit = cached[i].dtype == shapes[i].dtype && cached[i].N == shapes[i].N && cached[i].K == shapes[i].K &&
+          cached[i].host == shapes[i].host;
+  if (hit) {
+    shapes = cached;
+    if (verbose_)
+      std::fprintf(stderr, "flyx-cuda: hybrid cold experts: the take tables this machine measured (%s)\n",
+                   file.string().c_str());
+  } else {
+    for (size_t i = 0; i < shapes.size(); ++i) {
       std::string note[2];
       for (int wide = 0; wide < 2; ++wide)
-        takes[size_t(wide)] = calibrate_take(model, layer, wide ? kHybridTakeWideRows : 1, &note[wide]);
-      it = measured.emplace(shape, takes).first;
+        shapes[i].take[wide] = calibrate_take(model, *first_layer[i], wide ? kHybridTakeWideRows : 1, &note[wide]);
       if (verbose_)
         std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %s gate|up, the CPU's take by candidates: 1 row %s; %d rows "
-                             "%s\n", hybrid_type_name(g.blk.dtype), note[0].c_str(), kHybridTakeWideRows,
+                             "%s\n", hybrid_type_name(shapes[i].dtype), note[0].c_str(), kHybridTakeWideRows,
                      note[1].c_str());
     }
-    layer.hybrid_take[0] = it->second[0];
-    layer.hybrid_take[1] = it->second[1];
+    if (!folder.empty() && !save_hybrid_takes(file, key, shapes) && verbose_)
+      std::fprintf(stderr, "flyx-cuda: hybrid cold experts: could not keep the take tables in %s\n",
+                   file.string().c_str());
+  }
+  for (auto& layer : pairs_) {
+    if (!layer.cpu_ok) continue;
+    const int i = shape_of(layer);
+    layer.hybrid_take[0] = shapes[size_t(i)].take[0];
+    layer.hybrid_take[1] = shapes[size_t(i)].take[1];
   }
   // The online take: a bias a layer and row class, which the workers tune from each visit's wait (HybridPool::tune),
   // so the CPU takes what it finishes in time under the load it has, from the tables' measure.
