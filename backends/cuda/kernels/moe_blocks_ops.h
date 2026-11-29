@@ -59,8 +59,8 @@ constexpr bool moe_dp4a_kernel_active(int cc) {
   }
 }
 
-// mma_rows: the tensor-core kernels on the tasks sc holds, that many rows each (moe_mma_rows: 16 or 32), else 0: the
-// dp4a kernel in configuration dp4a, one compiled for the type (moe_dp4a_cfg_compiled).
+// gu and down's mma_rows: the tensor-core kernels on the tasks sc holds, that many rows each (16 or 32, the type's
+// mma_rows), else 0: the dp4a kernel in configuration dp4a, one compiled for the type (moe_dp4a_cfg_compiled).
 struct MoeBlockOps {
   bool mins;  // F::kFlatRun != 0 (requires q8_s half-group sums during staging)
   void (*gu)(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
@@ -69,6 +69,9 @@ struct MoeBlockOps {
   bool (*down)(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
                int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, int max_tiles,
                int mma_rows, int dp4a, cudaStream_t st, const float* bias);
+  // The rows of a tensor-core task for M (row, expert) pairs over n_experts, rows of K values: 16, or 32 where the
+  // wide kernel takes two tiles a task (moe_blocks_impl.cuh, moe_mma_rows).
+  int (*mma_rows)(int M, int n_experts, int K);
 };
 
 const MoeBlockOps* moe_block_ops_legacy(int dtype);   // Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 MXFP4 Q2_0

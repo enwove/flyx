@@ -1001,8 +1001,17 @@ __global__ void __launch_bounds__(128)
 template <class F>
 constexpr int kMoeMmaCT = std::is_same_v<F, FMXFP4> ? 8 : 2;
 
-// The MMA kernels on tasks of `rows` rows (16, or 32 where moe_mma_rows asks for them: the wide kernel's two tiles a
-// task, a K it takes so).
+// The rows of a tensor-core task (MoeBlockOps::mma_rows): 32, two tiles a task in the wide kernel (a unit's weights
+// decoded once for both), where the experts average 32 rows or more and the wide kernel holds 32 rows of K (measured
+// to K 1536: an RTX 5060 Ti, 26B-A4B's Q5_1 down projection in a pass of 4096 rows, 14 -> 19 TOPS), else 16.  The
+// same bits at every height: a row's sums are its own.
+template <class F>
+int moe_mma_rows(int M, int n_experts, int K) {
+  return M >= 32 * n_experts && K <= 1536 && moe_wide_layout<F>(K, 32).bytes <= kMoeWideMaxSmem ? 32 : 16;
+}
+
+// The MMA kernels on tasks of `rows` rows (16, or 32 where moe_mma_rows gives them: always the wide kernel's two tiles
+// a task).
 template <class F, bool FUSE_ACT, bool IS_DOWN>
 void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact,
                    float* out, int ld_out, const MoeScratch* sc, int max_tiles, int rows, cudaStream_t st) {
@@ -1185,7 +1194,7 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
 
 template <class F>
 const MoeBlockOps* moe_block_ops_one() {
-  static const MoeBlockOps ops{F::kFlatRun != 0, &moe_blocks_gu<F>, &moe_blocks_down<F>};
+  static const MoeBlockOps ops{F::kFlatRun != 0, &moe_blocks_gu<F>, &moe_blocks_down<F>, &moe_mma_rows<F>};
   return &ops;
 }
 
