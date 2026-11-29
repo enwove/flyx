@@ -2070,37 +2070,46 @@ void test_inkling2_moe() {
   };
   ExpertMat nvfp4_down{};
   // prefill_bf16: the pass of R rows (a prefill pass) on bf16 tensor cores, its inputs rounded to bf16 (bf16 experts),
-  // while rounds keep float32 inputs: the pass against its own reference, and its rows against another pass's.
+  // while rounds keep float32 inputs: the pass against its own reference and its rows against another pass's, the
+  // rounds' rows against float64 on float32 inputs.
   auto run_and_check = [&](const std::string& label, const ExpertMat& w_gu, const ExpertMat& w_dn, const Vec& gu_f64,
                            const Vec& dn_f64, bool round_a16, bool round_q8, bool round_a16h, double tol,
                            bool prefill_bf16 = false) {
-    round_a16 = round_a16 || prefill_bf16;
-    // Reference in float64 with the exact input rounding contract of this weight format.
-    Vec want_gu(size_t(R) * top_k * 2 * I, 0.0);
-    Vec want_act(size_t(R) * top_k * I, 0.0);
-    Vec want_out(size_t(R) * H, 0.0);
-    for (int r = 0; r < R; ++r) {
-      Vec xr(x.begin() + ptrdiff_t(r) * H, x.begin() + ptrdiff_t(r + 1) * H);
-      if (round_a16) round_bf16(xr);
-      else if (round_q8) round_q8_inplace(xr.data(), H);
-      else if (round_a16h) ops::round_a16h(xr.data(), H);
-      for (int k = 0; k < top_k; ++k) {
-        const int e = eidx[size_t(r) * top_k + k];
-        Vec gu(static_cast<size_t>(2 * I), 0.0);
-        ops::linear_expert_f64(xr.data(), H, gu_f64.data(), e, 2 * I, gu.data());
-        std::copy(gu.begin(), gu.end(), want_gu.begin() + ptrdiff_t(r * top_k + k) * 2 * I);
-        Vec a(static_cast<size_t>(I));
-        for (int i = 0; i < I; ++i) a[i] = ops::situ(gu[i], gu[I + i], beta, lb);
-        std::copy(a.begin(), a.end(), want_act.begin() + ptrdiff_t(r * top_k + k) * I);
-        Vec a_in = a;
-        if (round_a16) round_bf16(a_in);
-        else if (round_q8) round_q8_inplace(a_in.data(), I);
-        else if (round_a16h) ops::round_a16h(a_in.data(), I);
-        Vec dn(static_cast<size_t>(H), 0.0);
-        ops::linear_expert_f64(a_in.data(), I, dn_f64.data(), e, H, dn.data());
-        for (int c = 0; c < H; ++c) want_out[size_t(r) * H + c] += ew[size_t(r) * top_k + k] * dn[c];
+    // Reference in float64 with the exact input rounding contract of this weight format (a16: bf16 inputs).
+    auto reference = [&](bool a16, Vec* want_gu, Vec* want_act, Vec* want_out) {
+      want_gu->assign(size_t(R) * top_k * 2 * I, 0.0);
+      want_act->assign(size_t(R) * top_k * I, 0.0);
+      want_out->assign(size_t(R) * H, 0.0);
+      for (int r = 0; r < R; ++r) {
+        Vec xr(x.begin() + ptrdiff_t(r) * H, x.begin() + ptrdiff_t(r + 1) * H);
+        if (a16) round_bf16(xr);
+        else if (round_q8) round_q8_inplace(xr.data(), H);
+        else if (round_a16h) ops::round_a16h(xr.data(), H);
+        for (int k = 0; k < top_k; ++k) {
+          const int e = eidx[size_t(r) * top_k + k];
+          Vec gu(static_cast<size_t>(2 * I), 0.0);
+          ops::linear_expert_f64(xr.data(), H, gu_f64.data(), e, 2 * I, gu.data());
+          std::copy(gu.begin(), gu.end(), want_gu->begin() + ptrdiff_t(r * top_k + k) * 2 * I);
+          Vec a(static_cast<size_t>(I));
+          for (int i = 0; i < I; ++i) a[i] = ops::situ(gu[i], gu[I + i], beta, lb);
+          std::copy(a.begin(), a.end(), want_act->begin() + ptrdiff_t(r * top_k + k) * I);
+          Vec a_in = a;
+          if (a16) round_bf16(a_in);
+          else if (round_q8) round_q8_inplace(a_in.data(), I);
+          else if (round_a16h) ops::round_a16h(a_in.data(), I);
+          Vec dn(static_cast<size_t>(H), 0.0);
+          ops::linear_expert_f64(a_in.data(), I, dn_f64.data(), e, H, dn.data());
+          for (int c = 0; c < H; ++c) (*want_out)[size_t(r) * H + c] += ew[size_t(r) * top_k + k] * dn[c];
+        }
       }
-    }
+    };
+    Vec want_gu, want_act, want_out;
+    reference(round_a16 || prefill_bf16, &want_gu, &want_act, &want_out);
+    Vec round_gu, round_act, round_out;  // prefill_bf16: a round's, on the caller's (float32) inputs
+    if (prefill_bf16) reference(round_a16, &round_gu, &round_act, &round_out);
+    auto round_rows = [&](int r0, int n) {
+      return Vec(round_out.begin() + ptrdiff_t(r0) * H, round_out.begin() + ptrdiff_t(r0 + n) * H);
+    };
 
     // Prefill grouped fused (R = 37, sc = &msc).
     float* d_act_fused = dev<float>(size_t(R) * top_k * I);
@@ -2217,8 +2226,10 @@ void test_inkling2_moe() {
       expect("moe R=1 direct ~ R=37 grouped " + label, got_y1, got_ygrp_rr, tol);
       cudaFree(d_act_p);
       cudaFree(d_y_p);
-    } else if (!prefill_bf16) {  // bf16 experts' passes: their inputs in bf16, not a round's
+    } else if (!prefill_bf16) {
       expect_bits("moe R=1 direct == R=37 grouped " + label, got_y1, got_ygrp_rr);
+    } else {  // bf16 experts' passes take their inputs in bf16, a round float32 ones: the round against those
+      expect("moe R=1 direct vs float64 on float32 inputs " + label, got_y1, round_rows(rr, 1), tol);
     }
     if (prefill_bf16) {  // rows 16 .. 34 in a pass of their own: R=37's bits
       const int p0 = 16, pr = 19;
@@ -2282,6 +2293,8 @@ void test_inkling2_moe() {
     const Vec got_y1_staged = down(d_y_1, size_t(H));
     if (!pass_kernels && !prefill_bf16)
       expect_bits("moe R=1 staged == R=37 grouped " + label, got_y1_staged, got_ygrp_rr);
+    if (prefill_bf16)
+      expect("moe R=1 staged vs float64 on float32 inputs " + label, got_y1_staged, round_rows(rr, 1), tol);
 
     const int r8_0 = 16;  // covers rr = 19 at offset 3
     float* d_act_8 = dev<float>(size_t(16) * top_k * I);  // 16 rows: the grouping checks below
@@ -2292,6 +2305,7 @@ void test_inkling2_moe() {
     moe_down(d_act_8, I, w_dn, d_eidx + size_t(r8_0) * top_k, d_ew + size_t(r8_0) * top_k, 8, top_k, H, I, d_y_8, H,
              false, &msc, TL);
     Vec got_y8 = down(d_y_8, size_t(8) * H);
+    if (prefill_bf16) expect("moe R=8 grouped vs float64 on float32 inputs " + label, got_y8, round_rows(r8_0, 8), tol);
     if (w_gu.q && !w_gu.packed() && vec_nvfp4) {
       const auto a = want_act.begin() + ptrdiff_t(r8_0) * top_k * I;
       const auto y = want_out.begin() + ptrdiff_t(r8_0) * H;
@@ -2534,7 +2548,7 @@ void test_inkling2_moe() {
     sm.pairs = dev<int>(size_t(RM) * KM);
     sm.tasks = dev<MoeTask>(size_t(RM) * KM);
     sm.n_tasks = dev<int>(1);
-    sm.down_buf = dev<float>(size_t(RM) * KM * HM);
+    sm.down_buf = dev<float>(size_t(RM) * KM * std::max(HM, 2 * IM));
     sm.stage_elems = std::max(size_t(RM) * HM, size_t(RM) * KM * IM);
     const size_t qa = (sm.stage_elems + 255) / 256 * 256;
     const size_t qd = (((sm.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
@@ -2590,6 +2604,69 @@ void test_inkling2_moe() {
       cudaFree(const_cast<uint16_t*>(wgu.blk.scales));
       cudaFree(const_cast<uint8_t*>(wdn.blk.data));
       cudaFree(const_cast<uint16_t*>(wdn.blk.scales));
+    }
+    // bf16 experts at these widths, against float64: a round's lanes over several 256-value steps and 1024-value
+    // tiles (1 and 8 rows, float32 inputs; the rows each row's alone) and a prefill pass of RM rows on tensor cores
+    // (moe_bf16_pass, bf16 inputs)
+    {
+      Vec gu = randv(size_t(EM) * 2 * IM * HM, 0.05), dn = randv(size_t(EM) * HM * IM, 0.05);
+      round_bf16(gu);
+      round_bf16(dn);
+      ExpertMat wgu{}, wdn{};
+      wgu.n_experts = wdn.n_experts = EM;
+      wgu.N = 2 * IM;
+      wdn.N = HM;
+      wgu.w = up_bf16(gu);
+      wdn.w = up_bf16(dn);
+      // float64 of rows [r0, r0 + n): the activations of their pairs (inputs rounded to bf16 where a16), and the down
+      // GEMM's weighted sum of activations `act` of those pairs (rounded likewise)
+      auto act_ref = [&](int r0, int n, bool a16) {
+        Vec act(size_t(n) * KM * IM), g(size_t(2) * IM);
+        for (int p = 0; p < n * KM; ++p) {
+          const int r = r0 + p / KM;
+          Vec xr(xm.begin() + ptrdiff_t(r) * HM, xm.begin() + ptrdiff_t(r + 1) * HM);
+          if (a16) round_bf16(xr);
+          ops::linear_expert_f64(xr.data(), HM, gu.data(), eim[size_t(r) * KM + p % KM], 2 * IM, g.data());
+          for (int i = 0; i < IM; ++i) act[size_t(p) * IM + i] = ops::situ(g[i], g[IM + i], beta, lb);
+        }
+        return act;
+      };
+      auto out_ref = [&](int r0, int n, bool a16, Vec act) {
+        if (a16) round_bf16(act);
+        Vec out(size_t(n) * HM, 0.0), y(static_cast<size_t>(HM));
+        for (int p = 0; p < n * KM; ++p) {
+          const int slot = r0 * KM + p;
+          ops::linear_expert_f64(act.data() + size_t(p) * IM, IM, dn.data(), eim[size_t(slot)], HM, y.data());
+          for (int c = 0; c < HM; ++c) out[size_t(p / KM) * HM + c] += ewm[size_t(slot)] * y[c];
+        }
+        return out;
+      };
+      const MoeAct act{FLYX_MOE_SITU, beta, lb};
+      const std::string pass = "moe multispan 2304x1152 bf16, a pass of " + std::to_string(RM) + " rows: ";
+      moe_gate_up(dxm, HM, wgu, deim, RM, KM, IM, HM, act, true, d_act_m, IM, &sm, TL);
+      moe_down(d_act_m, IM, wdn, deim, dewm, RM, KM, HM, IM, d_y_m, HM, false, &sm, TL);
+      const Vec act_m = down(d_act_m, size_t(RM) * KM * IM);
+      expect(pass + "SiTU", act_m, act_ref(0, RM, true), 3e-5);
+      // the down GEMM on its own inputs: float64's activations may round to another bf16 than the kernels' do
+      expect(pass + "down", down(d_y_m, size_t(RM) * HM), out_ref(0, RM, true, act_m), 3e-5);
+      const int rr = 11, r8 = 8;
+      moe_gate_up(dxm + size_t(rr) * HM, HM, wgu, deim + size_t(rr) * KM, 1, KM, IM, HM, act, true, d_act_1, IM, &sm,
+                  TL);
+      moe_down(d_act_1, IM, wdn, deim + size_t(rr) * KM, dewm + size_t(rr) * KM, 1, KM, HM, IM, d_y_1, HM, false, &sm,
+               TL);
+      moe_gate_up(dxm + size_t(r8) * HM, HM, wgu, deim + size_t(r8) * KM, 8, KM, IM, HM, act, true, d_act_8, IM, &sm,
+                  TL);
+      moe_down(d_act_8, IM, wdn, deim + size_t(r8) * KM, dewm + size_t(r8) * KM, 8, KM, HM, IM, d_y_8, HM, false, &sm,
+               TL);
+      const Vec y1 = down(d_y_1, size_t(HM)), y8 = down(d_y_8, size_t(8) * HM);
+      expect("moe multispan 2304x1152 bf16 R=1 vs float64 on float32 inputs", y1,
+             out_ref(rr, 1, false, act_ref(rr, 1, false)), 3e-5);
+      expect("moe multispan 2304x1152 bf16 R=8 vs float64 on float32 inputs", y8,
+             out_ref(r8, 8, false, act_ref(r8, 8, false)), 3e-5);
+      expect_bits("moe multispan 2304x1152 bf16 R=8 == R=1",
+                  Vec(y8.begin() + ptrdiff_t(rr - r8) * HM, y8.begin() + ptrdiff_t(rr - r8 + 1) * HM), y1);
+      cudaFree(const_cast<bf16*>(wgu.w));
+      cudaFree(const_cast<bf16*>(wdn.w));
     }
     cudaFree(dxm);
     cudaFree(deim);
@@ -2670,7 +2747,16 @@ void test_inkling2_moe() {
       moe_down(d_act_g, IG, wdn, deig, dewg, RG, KG, HG, IG, d_y_g, HG, false, &sg, TL, nullptr, grouped);
       const Vec yg = down(d_y_g, size_t(RG) * HG);
       bool same = true;
-      if (!packed) {  // bf16 experts: a prefill pass's rows (bf16 tensor cores) the same in two passes of 35
+      if (packed) {  // Q8_0: each row alone
+        for (int rr : {0, 1, 33, 68, 69}) {
+          moe_gate_up(dxg + size_t(rr) * HG, HG, wgu, deig + size_t(rr) * KG, 1, KG, IG, HG,
+                      MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_1, IG, &sg, TL);
+          moe_down(d_act_1, IG, wdn, deig + size_t(rr) * KG, dewg + size_t(rr) * KG, 1, KG, HG, IG, d_y_1, HG, false,
+                   &sg, TL);
+          const Vec y1 = down(d_y_1, size_t(HG));
+          same &= std::memcmp(y1.data(), yg.data() + size_t(rr) * HG, size_t(HG) * sizeof(double)) == 0;
+        }
+      } else {  // bf16 experts: a prefill pass's rows (bf16 tensor cores) the same in two passes of 35
         for (int p0 : {0, 35}) {
           const int gp = moe_gate_up(dxg + size_t(p0) * HG, HG, wgu, deig + size_t(p0) * KG, 35, KG, IG, HG,
                                      MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_g, IG, &sg, TL);
@@ -2679,16 +2765,6 @@ void test_inkling2_moe() {
           const Vec yp = down(d_y_g, size_t(35) * HG);
           same &= std::memcmp(yp.data(), yg.data() + size_t(p0) * HG, size_t(35) * HG * sizeof(double)) == 0;
         }
-      }
-      for (int rr : {0, 1, 33, 68, 69}) {
-        if (!packed) break;
-        moe_gate_up(dxg + size_t(rr) * HG, HG, wgu, deig + size_t(rr) * KG, 1, KG, IG, HG, MoeAct{FLYX_MOE_SITU, beta,
-                    lb}, true, d_act_1, IG,
-                    &sg, TL);
-        moe_down(d_act_1, IG, wdn, deig + size_t(rr) * KG, dewg + size_t(rr) * KG, 1, KG, HG, IG, d_y_1, HG, false,
-                 &sg, TL);
-        const Vec y1 = down(d_y_1, size_t(HG));
-        same &= std::memcmp(y1.data(), yg.data() + size_t(rr) * HG, size_t(HG) * sizeof(double)) == 0;
       }
       std::printf("  %-4s moe grouping of %d experts, %d pairs: rows %s == R=%d (%s)\n", same ? "ok" : "FAIL", EG,
                   RG * KG, packed ? "alone" : "in passes of 35", RG, name);
