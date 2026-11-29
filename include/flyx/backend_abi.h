@@ -477,14 +477,15 @@ typedef struct {
   /* ABI 63 (Gemma 4): act, a flyx_moe_act: FLYX_MOE_SWIGLU (silu(gate) * up) or FLYX_MOE_GELU_TANH (gelu_tanh(gate)
    * * up, Gemma's gelu_pytorch_tanh); the backends refuse the others here, whose parameters an MoE block holds;
    * has_post_norm 1: x += post_norm(down(...)) instead of x += down(...); has_out_scale 1: then x *= out_scale ([1],
-   * Gemma's layer_scalar: the whole residual, after the add).  Zero, as a block built zeroed has: SwiGLU, neither. */
+   * Gemma's layer_scalar: the whole residual, after the add), only with has_post_norm (the backends refuse it
+   * without; every Gemma MLP has both).  Zero, as a block built zeroed has: SwiGLU, neither. */
   int32_t act;
   int32_t has_post_norm;
   flyx_norm post_norm;
   int32_t has_out_scale, out_scale;
-  /* ABI 63 (Gemma 4's E2B / E4B): has_per_layer 1: after the residual add, before out_scale,
-   * x += per_layer_norm(per_layer_proj(act(per_layer_gate(x)) * pli[per_layer_index])), pli the pass's
-   * FLYX_BLOCK_PER_LAYER_INPUT rows (block per_layer_input), act this block's. */
+  /* ABI 63 (Gemma 4's E2B / E4B): has_per_layer 1, only with has_post_norm as has_out_scale: after the residual add,
+   * before out_scale, x += per_layer_norm(per_layer_proj(act(per_layer_gate(x)) * pli[per_layer_index])), pli the
+   * pass's FLYX_BLOCK_PER_LAYER_INPUT rows (block per_layer_input), act this block's. */
   int32_t has_per_layer, per_layer_input, per_layer_index;
   int32_t per_layer_gate, per_layer_proj; /* [dim, hidden], [hidden, dim] */
   int32_t pad1;

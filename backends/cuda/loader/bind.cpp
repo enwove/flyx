@@ -477,8 +477,9 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
          "an MLP block's activation is not SwiGLU or GELU (tanh)");
   f.act = b.act;
   if (b.has_post_norm) f.post_norm = norm(L, b.post_norm);
-  if (b.has_out_scale) {
-    expect(L.t(b.out_scale)->ndim >= 1 && L.t(b.out_scale)->shape[0] == 1, "an MLP block's out scale is not [1]");
+  if (b.has_out_scale) {  // mlp_body applies it with the norm after down (norm_add), which it comes with
+    expect(b.has_post_norm && L.t(b.out_scale)->ndim >= 1 && L.t(b.out_scale)->shape[0] == 1,
+           "an MLP block's out scale is not [1], or comes without its norm after down");
     f.out_scale = L.vec(b.out_scale);
   }
   if (b.has_per_layer) {  // Gemma 4's E2B / E4B: its layer's input of its own

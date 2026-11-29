@@ -2487,6 +2487,9 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // an MLP's activation: a flyx_moe_act without parameters (an MoE block holds SITU's and SWIGLU_OAI's)
       if (k == FLYX_BLOCK_MLP && b.mlp.act != FLYX_MOE_SWIGLU && b.mlp.act != FLYX_MOE_GELU_TANH)
         throw std::runtime_error("an MLP block's activation is not SwiGLU or GELU (tanh)");
+      // a layer scalar and a per-layer stage come with the norm after down (backend_abi.h), as in every Gemma MLP
+      if (k == FLYX_BLOCK_MLP && (b.mlp.has_out_scale || b.mlp.has_per_layer) && !b.mlp.has_post_norm)
+        throw std::runtime_error("an MLP block's layer scalar or per-layer stage without its norm after down");
       // an MoE block's MLP beside its experts: an MLP block of its width whose output (mlp_out, normed after down) is
       // added to theirs, as the CUDA backend's mlp_body gives it there: never a layer scalar or a per-layer stage
       if (k == FLYX_BLOCK_MOE && b.moe.has_mlp) {
