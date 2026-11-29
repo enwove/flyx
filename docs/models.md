@@ -143,9 +143,10 @@ A target's own adapters (a **V-LoRA**: LoRA beside the target's linears, e.g. bi
 `flyx pack` writes a GGUF model, the drafters the engine would take beside it and the settings measured best for it into one `.flyx` file, so that the file runs at its best with nothing beside it and no flag. It reads the GGUF with the engine's own reader and writes what it read: the GGML blocks byte for byte under their GGUF names, the GGUF's metadata, tokenizer and chat template, and each drafter (or a projector, when named) as a bundled file attached on open in place of a sidecar. Reading the packed file gives the engine what reading the GGUF and its drafters gave it (`flyx_pack` and `gguf_cpu_ref` hold the two to each other, byte for byte and round for round).
 
 ```sh
-# The model, its repository's MTP layer and DSpark drafter (unless --no-auto-drafters), and drafters named
-flyx pack unsloth/Qwen3.8-27B-GGUF:UD-IQ3_XXS --drafter-file z-lab/Qwen3.8-27B-DFlash2 \
-  --recommended recommended.json -o Qwen3.8-27B-UD-IQ3_XXS.flyx
+# The model, its repository's MTP layer and DSpark drafter (unless --no-auto-drafters), and drafters named;
+# recommended.json: {"drafter": "dflash2"}, the fastest of the 27B's drafters on this tier
+flyx pack unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS --drafter-file z-lab/Qwen3.8-27B-DFlash2 \
+  --recommended recommended.json -o Qwen3.8-27B-UD-IQ4_XS.flyx
 ```
 
 `--recommended FILE` puts a JSON object in the header's `"recommended"`: `"drafter"` (a `--drafter` word) is the drafter used when neither `--drafter`, `FLYX_DRAFTER` nor a `--drafter-file` names one, and `"backend_options"` go before the environment's and the command line's (a key given again is theirs); other keys (the measurements behind them) are kept for the reader. `flyx pack` opens the model with that drafter before writing, and records the files it packed with their SHA-256 (`"packed"`). The file is `.flyx` format 2 requiring `"gguf"`: a build that does not read packed files refuses it. A file packed from a model already packed, a LoRA adapter (`--lora` stays a run's choice) and a model not read from a GGUF are refused.
