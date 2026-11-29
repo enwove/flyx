@@ -458,11 +458,26 @@ std::shared_lock<std::shared_mutex> ExpertAddressSpace::reading() {
 void ExpertAddressSpace::finish_prompt(cudaStream_t stream) {
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
-  if (!scratch_ || sessions_ != 1 || (warm_start_ && !user_started_)) return;
-  CK(cudaStreamSynchronize(stream));
+  // One session, or one request among resident sessions: a server keeps a session for each conversation it has
+  // served but runs one request at a time, and a short reply's session (a "Hello") must not freeze the placement every
+  // later request decodes with (2,899 prompt rows then 256 tokens, NVFP4, 71 experts per layer, DSpark w3: 61.2 tok/s
+  // with a second session resident against 86.0 placed, the --sessions 1 rate).  The others are idle: what they still
+  // have queued drains first, and their later submissions wait on pages_mu_, as a request starting now waits on mutex_.
+  const bool sole = sessions_ == 1 || requests_ == 1;
+  if (!scratch_ || !sole || (warm_start_ && !user_started_)) return;
+  if (sessions_ == 1) CK(cudaStreamSynchronize(stream));
+  else CK(cudaDeviceSynchronize());
   try {
+    // Beside other sessions a warm placement keeps its gather choice: the rows observed since the profile's placement
+    // (a short reply's) are no measure of where the next rounds read cold weights, and choosing again from them took
+    // warm Q2_K_XL's round graph from 1,679 kernels to 1,274 and its decode from 132.6 to 96.1 tok/s, at the same
+    // hit rate.
+    std::vector<std::pair<std::atomic<bool>*, bool>> held;
+    if (warm_start_ && sessions_ > 1)
+      for (auto& [_, h] : histograms_) held.emplace_back(&h.gather, h.gather.load());
     observe();
     if (pending_) promote(Placement::ColdPrompt);
+    for (auto [gather, value] : held) gather->store(value);
     pending_ = false;
   } catch (...) {
     failed_ = true;

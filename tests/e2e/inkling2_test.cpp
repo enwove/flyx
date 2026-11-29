@@ -20,7 +20,15 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "core/exec/request.h"
 #include "core/grammar/grammar.h"
@@ -837,6 +845,7 @@ struct LoadOpts {
   std::string projector;
   std::string vision_quant = "exact", vision_device = "disk";
   bool draft_trees = false;  // EngineOptions::draft_trees: the drafters' trees beside their chains
+  int verbose = 0;           // EngineOptions::verbose: the backend's own report on stderr
 };
 
 std::unique_ptr<Engine> load_engine(const std::string& path, const std::string& backend, const LoadOpts& o = {}) {
@@ -862,6 +871,7 @@ std::unique_ptr<Engine> load_engine(const std::string& path, const std::string& 
   eo.kv_copy_gpu = o.kv_copy_gpu;
   eo.kv_ram = o.kv_ram;
   eo.kv_method = o.kv_method;
+  eo.verbose = o.verbose;
   if (o.draft_trees) eo.draft_trees = eo.draft_trees_given = true;
   auto e = std::make_unique<Engine>();
   std::string err;
@@ -1430,6 +1440,116 @@ void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base,
   std::filesystem::remove_all(profile, ec);
 }
 
+// The process's stderr (file descriptor 2, the backend's verbose report) into `file` while it lives; finish() gives
+// what was written.  What placement did is in that report only.
+class StderrCapture {
+ public:
+  explicit StderrCapture(const std::filesystem::path& file) : file_(file) {
+    std::fflush(stderr);
+#ifdef _WIN32
+    saved_ = _dup(2);
+    const int fd = _open(file.string().c_str(), _O_CREAT | _O_TRUNC | _O_WRONLY, 0644);
+    _dup2(fd, 2);
+    _close(fd);
+#else
+    saved_ = dup(2);
+    const int fd = open(file.string().c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    dup2(fd, 2);
+    close(fd);
+#endif
+  }
+  std::string finish() {
+    if (saved_ >= 0) {
+      std::fflush(stderr);
+#ifdef _WIN32
+      _dup2(saved_, 2);
+      _close(saved_);
+#else
+      dup2(saved_, 2);
+      close(saved_);
+#endif
+      saved_ = -1;
+    }
+    std::ifstream in(file_);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  }
+  ~StderrCapture() { finish(); }
+
+ private:
+  std::filesystem::path file_;
+  int saved_ = -1;
+};
+
+// A server keeps a session for each conversation it has served and runs one request at a time.  With one request
+// active among resident sessions, its prompt's end places the experts, as with one session: session a decodes a short
+// reply and stays open, and session b's prompt then ends with a redistribution in the backend's report.  Before,
+// with a second session open nothing moved, and the placement a's reply left served every later request.  Placement
+// changes no bit: b's tokens are a fresh engine's, and two sessions decoding at once, on two threads, give each the
+// tokens it gives alone.
+void test_sole_request_placement(const std::filesystem::path& dir, const TinySpec& base,
+                                 const std::vector<int32_t>& prompt) {
+  TinySpec wide = base;
+  wide.H = 256;
+  wide.inter = 512;
+  wide.n_experts = 8;
+  const auto path = dir / "tiny_inkling2_sole.gguf";
+  write_tiny_inkling2(path, wide, false, 2004);
+  const std::string options = "head_cert=0,blocks=packed,expert_profile=0,gpu_experts=4";
+  std::vector<int32_t> other;
+  for (int i = 0; i < 24; ++i) other.push_back(40 + (i * 13) % 200);
+  std::vector<int32_t> want_first, want_other;
+  {
+    auto reference = load_engine(path.string(), "cuda", {.backend_opts = options});
+    want_first = fresh_gen(*reference, prompt, 12);
+    want_other = fresh_gen(*reference, other, 12);
+  }
+  auto e = load_engine(path.string(), "cuda", {.backend_opts = options, .verbose = 1});
+  auto generate = [&](Session& s, const std::vector<int32_t>& p) {
+    GenerateRequest request;
+    request.prompt = p;
+    request.max_new_tokens = 12;
+    request.ignore_eos = true;
+    std::vector<int32_t> out;
+    Generation g(&s, request, [&](std::string_view, const int32_t* ids, int count) {
+      out.insert(out.end(), ids, ids + count);
+      return true;
+    });
+    while (!g.done()) g.advance(true);
+    return out;
+  };
+  std::string error, report;
+  std::vector<int32_t> first, second;
+  {
+    auto a = std::make_unique<Session>(e.get()), b = std::make_unique<Session>(e.get());
+    if (!a->init(&error) || !b->init(&error)) throw std::runtime_error(error);
+    first = generate(*a, prompt);
+    StderrCapture capture(dir / "sole_request.log");
+    second = generate(*b, other);
+    a.reset();
+    b.reset();  // the last session's close reports its hit rate: the report reached the capture
+    report = capture.finish();
+  }
+  if (report.find("expert cache hit rate") == std::string::npos) {
+    std::printf("  (the backend's report did not reach the capture: sole-request placement not checked)\n");
+  } else {
+    check(report.find("expert pages at quiescence") != std::string::npos,
+          "one request among two resident sessions places the experts at its prompt's end");
+  }
+  check(first == want_first && second == want_other, "with two sessions resident, each request's tokens are a "
+                                                     "fresh engine's (placement changes no bit)");
+  std::vector<int32_t> threaded[2];
+  {
+    Session a(e.get()), b(e.get());
+    if (!a.init(&error) || !b.init(&error)) throw std::runtime_error(error);
+    std::thread one([&] { threaded[0] = generate(a, prompt); });
+    std::thread two([&] { threaded[1] = generate(b, other); });
+    one.join();
+    two.join();
+  }
+  check(threaded[0] == want_first && threaded[1] == want_other,
+        "two requests decoding at once, either one's prompt end able to place the experts, give their own tokens");
+}
+
 // The hybrid cold experts (expert_hybrid) end to end: a tiny model whose gate|up is IQ2_XXS in a plane of the VMM
 // granule (8 experts of 512 x 1024), split 4 of 8 on the mapped path, so every expert's gate|up stays in host pages
 // the CPU's workers read (the scale plane, small, in device memory with a host copy for them).  With the CPU taking
@@ -1972,6 +2092,7 @@ int main(int argc, char** argv) {
       test_cpu_experts_calibration_placement(bf16_gguf);
       test_cpu_experts_short_pass(mixed_gguf, "mixed weights");
       test_mapped_experts(dir, spec, prompt);
+      test_sole_request_placement(dir, spec, prompt);
       test_hybrid_experts(dir, spec, prompt);
       {
         TinySpec experts = spec;
