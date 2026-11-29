@@ -2365,7 +2365,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
           if (sep_fuse) {
             act_bf16 = moe_round_bf16_down(d, 1, top_k, I, &sc, L) ? reinterpret_cast<bf16*>(act) : nullptr;
             grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, MoeAct{}, true, act, I, &sc, L, false, act_bf16,
-                                  &layer->up.mat);
+                                  nullptr, &layer->up.mat);
           } else if (sep_q8) {
             moe_stage_q8(x, K, K, 1, sc, moe_q8_mins(g) || moe_q8_mins(layer->up.mat), st);
             moe_gate_up(x, K, g, ids, 1, top_k, I, K, MoeAct{}, false, gu, 2 * I, &sc, L, true);
@@ -2391,7 +2391,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
           grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, layer_act, false, gu, 2 * I, &sc, L);
           situ_rows(gu, 2 * I, I, layer->situ_beta, layer->situ_linear_beta, act, I, top_k, st);
         }
-        moe_down(act, I, d, ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, grouped, nullptr, {},
+        moe_down(act, I, d, ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, grouped, nullptr, nullptr, {},
                  down_q8_ready);
       }, before, kMeasureReps);
     };
@@ -2654,7 +2654,7 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
               moe_gate_up(x, K, g, ids, rows, top_k, I, K, MoeAct{}, false, gu, ld, &sc, L, true);
               moe_gate_up(x, K, *up, ids, rows, top_k, I, K, MoeAct{}, false, gu + I, ld, &sc, L, true);
             } else {
-              moe_gate_up(x, K, g, ids, rows, top_k, I, K, MoeAct{}, fused, gu, ld, &sc, L, true, nullptr, up);
+              moe_gate_up(x, K, g, ids, rows, top_k, I, K, MoeAct{}, fused, gu, ld, &sc, L, true, nullptr, nullptr, up);
             }
           },
           route_for, 9);
@@ -2737,7 +2737,7 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
                 hybrid_finish(fu, up->blk.dtype, false, pairs, st);
               } else {
                 moe_bank_gate_up(x, K, g, ids_out, rows, top_k, I, K, MoeAct{}, fused, gu, ld, &sc, L, true, nullptr,
-                                 range, up);
+                                 range, nullptr, up);
                 hybrid_wait(box, visit, wait_us, st);
                 hybrid_finish(f, g.blk.dtype, fused, pairs, st);
               }

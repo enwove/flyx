@@ -967,7 +967,8 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   const Launch paired = paired_rounds(gate_dtype, &rounds);
   if (!f32) moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w) || moe_q8_mins(up_e.w), TL.st);
   if (can_fuse) {
-    moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, true, want_d, ld, &sc, paired, true, nullptr, &up_e.w);
+    moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, true, want_d, ld, &sc, paired, true, nullptr, nullptr,
+                &up_e.w);
   } else {
     moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, false, want_d, ld, &sc, paired, !f32);
     moe_gate_up(x, K, up_e.w, eidx, R, top_k, I, K, MoeAct{}, false, want_d + I, ld, &sc, paired, !f32);
@@ -1041,7 +1042,7 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
   if (can_fuse) {
     moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, true, got_d, ld, &sc, paired, true, nullptr,
-                     every, &up_e.w);
+                     every, nullptr, &up_e.w);
   } else {
     moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, false, got_d, ld, &sc, paired, !f32, nullptr,
                      every);
@@ -1182,7 +1183,8 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
 
   // Baseline GPU-only whole expert.
   moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
-  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, true, act, I, &sc, paired, true, nullptr, &up_e.w);
+  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, true, act, I, &sc, paired, true, nullptr, nullptr,
+              &up_e.w);
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
   const auto want_slots = fetch(sc.down_buf, size_t(M) * H);
@@ -1265,7 +1267,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
 
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
   const int grouped = moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, true, act, I, &sc, paired,
-                                       true, nullptr, every, &up_e.w);
+                                       true, nullptr, every, nullptr, &up_e.w);
   moe_bank_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired, nullptr, grouped,
                 {every, true});
   hybrid_wait(box, visit, late ? 10 : 500000, TL.st);

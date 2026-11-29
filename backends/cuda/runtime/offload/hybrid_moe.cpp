@@ -458,7 +458,7 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
           const bool exact_situ = moe_situ_exact(L, ps.rows, f.gate_up);
           if (sep_fuse) {
             moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.act, true, b.moe_act, I, sc, L, false,
-                        nullptr, &f.up);
+                        nullptr, nullptr, &f.up);
           } else if (sep_q8) {
             const bool need_mins = moe_q8_mins(f.gate_up) || moe_q8_mins(f.up);
             moe_stage_q8(input, H, H, rows, *sc, need_mins, L.st);

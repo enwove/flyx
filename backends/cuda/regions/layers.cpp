@@ -2940,11 +2940,19 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                         (!moe_q8_mins(gate) || x_staged_moe_mins) && moe_round_q8(gate, R, K, H, msc, L);
     const bool q8_in = round_q8 || pre_q8;
     // The activations in bf16 straight into the down GEMM: an NVFP4 round's, or a pass's on MXFP4 bf16 experts (fused,
-    // one gate|up matrix: the same bits as staging them)
-    const bool bf16_pass = fused && !f.separate_gate_up && moe_mxfp4_bf16_act_staged(f.gate_up, R, L);
+    // one gate|up matrix, the down matrix MXFP4 bf16 too: the same bits as staging them)
+    const bool bf16_pass = fused && !f.separate_gate_up && moe_mxfp4_bf16_act_staged(f.gate_up, R, L) &&
+                           moe_mxfp4_bf16_act_staged(f.down, R, L);
     bf16* act_bf16 = (q8_in && moe_round_bf16_down(f.down, R, K, I, msc, L)) || bf16_pass
                          ? reinterpret_cast<bf16*>(rv.b.moe_act)
                          : nullptr;
+    // The activations staged for the down GEMM by the gate|up GEMM: a pass's on MXFP4 experts with MXFP8 or 8-bit inputs
+    // (fused, one gate|up matrix, both GEMMs' experts so: the same bits as staging them; values and scales under a
+    // third of moe_act)
+    uint8_t* act8 = fused && !f.separate_gate_up && moe_mxfp4_act8_staged(f.gate_up, R, L) &&
+                            moe_mxfp4_act8_staged(f.down, R, L)
+                        ? reinterpret_cast<uint8_t*>(rv.b.moe_act)
+                        : nullptr;
     // The hybrid cold experts through the mapped pages (not with the gathered copies of every expert): the gate|up
     // GEMM leaves the CPU's pairs out (a round of two or more rows filters them as a bank of every expert; one of a
     // row skips them), and its tiles do not serve the down GEMM, which takes every pair unless hybrid_down hands down
@@ -2968,7 +2976,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         if (sep_fuse) {
           bf16* sep_bf16 = hybrid_down ? nullptr : act_bf16;
           grouped = moe_bank_gate_up(moe_in, H, gate, gate_ids, R, K, I, H, f.act, true, rv.b.moe_act, I, msc, L, true,
-                                     sep_bf16, every, &f.up);
+                                     sep_bf16, every, nullptr, &f.up);
           if (!hybrid_down) hybrid_land(ps, f, *msc, true, sep_bf16);
         } else {
           act_bf16 = nullptr;
@@ -2999,7 +3007,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       const bool exact_situ = moe_situ_exact(L, R, gate);
       if (sep_fuse) {
         grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.act, true, rv.b.moe_act, I, msc, L, pre_q8, act_bf16,
-                              &f.up);
+                              nullptr, &f.up);
       } else if (sep_q8) {
         act_bf16 = nullptr;
         const bool need_mins = moe_q8_mins(gate) || moe_q8_mins(f.up);
@@ -3023,7 +3031,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, ids, rv.b.moe_act, I, R * K, st, exact_situ);
       }
     } else if (fused) {
-      grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.act, true, rv.b.moe_act, I, msc, L, q8_in, act_bf16);
+      grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.act, true, rv.b.moe_act, I, msc, L, q8_in, act_bf16,
+                            act8);
     } else {
       grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L);
       moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, ids, rv.b.moe_act, I, R * K, st, moe_situ_exact(L, R, f.gate_up));
@@ -3043,7 +3052,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                              down_out == rv.b.x && !f.body_only && !f.shared_inter && !na->body_only && !na->lora &&
                              na->hidden == H && na->w_in.q8_inputs() && !residual16(ps);
       moe_down(rv.b.moe_act, I, down, ids, rv.b.moe_w, R, K, H, I, down_out, H, !f.post_conv && !f.body_only, msc, L,
-               act_bf16, hybrid ? 0 : grouped, f.down_b,
+               act_bf16, hybrid ? 0 : grouped, f.down_b, act8,
                then_norm ? NextNorm{na->norm.w, na->norm.offset, na->norm.eps} : NextNorm{}, down_q8_ready);
       if (then_norm) ps.res->normed = na;
     }

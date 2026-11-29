@@ -152,7 +152,7 @@ void moe_case(int E, int top_k, int H, int I, int R, In in) {
     const Vec x0 = randv(size_t(R) * H, 1.0);
     float *d_x1 = up(x0), *d_x2 = up(x0);
     const NextNorm then{d_nw, 0.f, 1e-5f};
-    moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_x1, H, true, &msc, TL, nullptr, 0, d_dnb, then);
+    moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_x1, H, true, &msc, TL, nullptr, 0, d_dnb, nullptr, then);
     const Q8Rows one = q8_rows(R, H);
     moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_x2, H, true, &msc, TL, nullptr, 0, d_dnb);
     rmsnorm_split(d_x2, H, d_nw, 0.f, 1e-5f, R, H, TL, true);
@@ -163,15 +163,22 @@ void moe_case(int E, int top_k, int H, int I, int R, In in) {
     g_fail += !same8;
     for (float* q : {d_nw, d_x1, d_x2}) CK(cudaFree(q));
   }
-  if (moe_mxfp4_bf16_act_staged(w_gu, R, TL)) {  // the activations straight to the down GEMM in bf16: the same bits
-    bf16* d_a16 = dev<bf16>(size_t(R) * top_k * I);
-    float* d_y16 = dev<float>(size_t(R) * H);
-    const int g16 = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_fused, I, &msc, TL, false, d_a16);
-    moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y16, H, false, &msc, TL, d_a16, g16, d_dnb);
-    expect("gpt-oss experts' output, activations staged by the gate|up GEMM, " + tag, down(d_y16, want_y.size()),
+  // The activations staged for the down GEMM by the gate|up GEMM (a pass's: bf16, or MXFP8 and 8 bits with their
+  // scales) give the bits staging them gives; the float32 activations they stand in for NaN, never read.
+  const bool staged16 = moe_mxfp4_bf16_act_staged(w_gu, R, TL), staged8 = moe_mxfp4_act8_staged(w_gu, R, TL);
+  if (staged16 || staged8) {
+    // values and scales (at most 1 1/8 bytes a value), and past them the bytes the MXFP8 down pass's scale words reach
+    uint8_t* d_as = dev<uint8_t>(size_t(R) * top_k * I * 2 + 64);
+    float* d_nan = dev<float>(size_t(R) * top_k * I);
+    float* d_ys = dev<float>(size_t(R) * H);
+    CK(cudaMemset(d_nan, 0xFF, size_t(R) * top_k * I * sizeof(float)));
+    bf16* a16 = staged16 ? reinterpret_cast<bf16*>(d_as) : nullptr;
+    uint8_t* a8 = staged8 ? d_as : nullptr;
+    const int gs = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_nan, I, &msc, TL, false, a16, a8);
+    moe_down(d_nan, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_ys, H, false, &msc, TL, a16, gs, d_dnb, a8);
+    expect("gpt-oss experts' output, activations staged by the gate|up GEMM, " + tag, down(d_ys, want_y.size()),
            down(d_y, want_y.size()), 0.0);
-    CK(cudaFree(d_a16));
-    CK(cudaFree(d_y16));
+    for (void* p : {static_cast<void*>(d_as), static_cast<void*>(d_nan), static_cast<void*>(d_ys)}) CK(cudaFree(p));
   }
   // The rows' bits: a round's (16 rows or fewer) each row's alone, in every mode.  A pass's (more rows): 8-bit, bf16 and
   // MXFP8 inputs take the pass kernels (one sum an output in K's order, every tile shape), so a pass's rows are those of
@@ -593,6 +600,7 @@ void test_gpt_oss() {
     for (auto [H, I] : {std::pair{64, 96}, {64, 160}, {256, 192}}) {
       for (int R : {1, 5, 37}) moe_case(4, 2, H, I, R, in);
     }
+    moe_case(4, 2, 64, 96, 100, in);  // 50 rows an expert: the 8-bit and MXFP8 passes' middle tiles
     moe_case(4, 2, 64, 96, 300, in);  // 150 rows an expert: 8-bit and MXFP8 passes' widest tiles, bf16's of 64
     if (in == In::bf16) moe_case(4, 2, 128, 96, 340, in);  // 170: bf16's widest, a tile's K over two stages
     for (int R : {1, 3, 40}) moe_case(32, 4, 2880, 2880, R, in);  // gpt-oss-20b's experts
