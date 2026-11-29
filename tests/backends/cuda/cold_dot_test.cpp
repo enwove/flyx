@@ -46,6 +46,16 @@ int main() {
     test::check(o.update(0, o.scores.data(), exchange) == 0 && o.update(8, o.scores.data(), exchange) == 0,
                 "empty and full resident sets have no swaps");
   }
+  // The trained row binds to a physical router and expert dimension across quantizations.
+  {
+    constexpr uint64_t router = 0x8ea2955866f6a8f5ull;
+    const auto prior = cuda::default_expert_scores(router, 128);
+    test::check(prior.size() == 128 && std::any_of(prior.begin(), prior.end(), [](auto n) { return n > 0; }),
+                "Inkling-2-Mini router has trained scores");
+    test::check(cuda::default_expert_scores(router + 1, 128).empty() &&
+                    cuda::default_expert_scores(router, 64).empty(),
+                "unrecognized router or expert count has no default");
+  }
   // The expert profile: its bytes round-trip, and only a whole file of the same fingerprint and layers is read.
   {
     const std::vector<cuda::ProfileLayer> written{{{3, 4}, {9, 0, 7}}, {{5, 6}, {1, 2, 3, 4}}};

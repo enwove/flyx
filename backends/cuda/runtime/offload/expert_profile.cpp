@@ -23,6 +23,12 @@
 
 namespace flyx::cuda {
 namespace {
+struct DefaultRow {
+  uint64_t router;
+  uint16_t scores[128];
+};
+#include "backends/cuda/runtime/offload/default_expert_scores.inc"
+
 constexpr char kMagic[8] = {'F', 'L', 'Y', 'X', 'E', 'X', 'P', '1'};
 constexpr uint32_t kVersion = 2;
 constexpr size_t kEdge = 64u << 10;
@@ -76,6 +82,12 @@ size_t file_size_for(const std::vector<ProfileLayer>& layers) {
 
 uint64_t add_routes(uint64_t a, uint64_t b) {
   return a + std::min(UINT64_MAX - a, b);
+}
+
+std::span<const uint16_t> default_expert_scores(uint64_t router, size_t experts) {
+  for (const auto& row : kDefaultRows)
+    if (router == row.router && experts == std::size(row.scores)) return row.scores;
+  return {};
 }
 
 uint64_t fingerprint_bytes(uint64_t h, const void* data, size_t bytes) {
