@@ -120,16 +120,18 @@ set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp
 
 # Host code only: built by the C++ compiler, kernels come from the static library.
 set(FLYX_CUDA_HOST_SOURCES
-  loader/bind.cpp loader/weights.cpp runtime/offload/layer_ring.cpp runtime/offload/split_round.cpp runtime/offload/mapped_experts.cpp runtime/offload/expert_profile.cpp runtime/offload/offload_plan.cpp runtime/offload/expert_placement.cpp runtime/offload/expert_store.cpp runtime/offload/expert_archive.cpp runtime/offload/hybrid_moe.cpp runtime/offload/cold_dot.cpp
+  loader/bind.cpp loader/weights.cpp runtime/offload/layer_ring.cpp runtime/offload/split_round.cpp runtime/offload/mapped_experts.cpp runtime/offload/expert_profile.cpp runtime/offload/offload_plan.cpp runtime/offload/expert_placement.cpp runtime/offload/expert_store.cpp runtime/offload/expert_archive.cpp runtime/offload/hybrid_moe.cpp runtime/offload/cold_dot.cpp runtime/offload/cold_q8.cpp
   runtime/offload/cold_pool.cpp runtime/offload/expert_path.cpp runtime/offload/expert_path_rates.cpp
   runtime/offload/cpu_gate_up.cpp runtime/offload/hybrid_pool.cpp runtime/offload/cpu_budget.cpp runtime/offload/hybrid_cache.cpp
   runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/device_stats.cpp runtime/tiers.cpp
   runtime/vision_disk.cpp
   regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/plan.cpp)
-# The CPU gate|up gives the GPU's bits only with its roundings as written: GCC and Clang in GNU mode would fuse a
-# multiply and an add into one rounding, even across statements (tests/CMakeLists.txt sets the same for cuda_op_test).
+# The CPU gate|up gives the GPU's bits, and the CPU path's ggml dots their scalar form's, only with their roundings as
+# written: GCC and Clang in GNU mode would fuse a multiply and an add into one rounding, even across statements
+# (tests/CMakeLists.txt and bench/CMakeLists.txt set the same).
 if(NOT MSVC)
-  set_source_files_properties(runtime/offload/cpu_gate_up.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  set_source_files_properties(runtime/offload/cpu_gate_up.cpp runtime/offload/cold_q8.cpp
+                              PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 # Reuse the same loader, plan and sequence objects in the allocation-failure integration test.
 add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES})

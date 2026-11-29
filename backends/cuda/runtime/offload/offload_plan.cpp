@@ -282,7 +282,6 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   plan.stream = estimate_stream(d, draft, o);
   plan.workspace_bytes = size_add(plan.workspace_bytes, size_add(plan.stream.ring_bytes, plan.cold.device_bytes()));
   plan.pageable_bytes = size_add(plan.pageable_bytes, plan.cold.pageable_bytes());
-  if (o.expert_cpu_kernels) plan.pageable_bytes = size_add(plan.pageable_bytes, plan.cold.half_bytes());
   plan.pinned_bytes = size_add(plan.pinned_bytes, size_add(plan.cold.pinned_bytes(), plan.stream.host_bytes));
   // expert_cpu_handoff's word, beside the ticket (init_experts: on every device that maps host memory)
   if (plan.cold.pairs && o.expert_cpu_handoff && o.expert_ticket && o.expert_mapped_output)

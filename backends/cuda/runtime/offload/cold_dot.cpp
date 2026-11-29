@@ -13,17 +13,13 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #define FLYX_AVX512 __declspec(noinline)
 #define FLYX_VNNI __declspec(noinline)
-#define FLYX_BF16 __declspec(noinline)
 #define FLYX_AVX2 __declspec(noinline)
 #define FLYX_AVX_INLINE __forceinline
-#define FLYX_BH(v) (v)
 #else
 #define FLYX_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,fma")))
 #define FLYX_VNNI __attribute__((target("avx512f,avx512bw,avx512dq,avx512vnni,fma")))
-#define FLYX_BF16 __attribute__((target("avx2,avx512f,avx512bw,avx512dq,avx512vl,avx512bf16,fma")))
 #define FLYX_AVX2 __attribute__((target("avx2,fma")))
 #define FLYX_AVX_INLINE inline __attribute__((target("avx2,fma"), always_inline))
-#define FLYX_BH(v) ((__m512bh)(v))
 #endif
 #endif
 
@@ -157,19 +153,6 @@ bool has_vnni() {
   return has_avx512() && (r[2] & (1 << 11));
 #else
   return has_avx512() && __builtin_cpu_supports("avx512vnni");
-#endif
-}
-
-// AVX512_BF16 (vdpbf16ps): CPUID leaf 7 subleaf 1, EAX bit 5, beside AVX-512 F, BW, DQ and VL.
-bool has_bf16() {
-#if defined(_MSC_VER)
-  int r[4];
-  __cpuidex(r, 7, 0);
-  if (!has_avx512() || !(unsigned(r[1]) & (1u << 31)) || r[0] < 1) return false;  // VL, and subleaf 1 exists
-  __cpuidex(r, 7, 1);
-  return (r[0] & (1 << 5)) != 0;
-#else
-  return has_avx512() && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bf16");
 #endif
 }
 
@@ -551,239 +534,6 @@ template <int Type, class B, int Span> FLYX_AVX512 float vector_dot_512(const ui
   return sum;
 }
 
-// ---- expert_cpu_kernels=1 ----------------------------------------------------------------------------------------
-// NVFP4 blocks of 64 values: four e4m3 scales, then 32 bytes of codes; group g's values 0..7 are the low nibbles of
-// bytes 8g..8g+7 and its values 8..15 their high nibbles.  The kernels below decode a whole block at once and keep a
-// row's sum in two independent accumulators, so neither the decode nor one dependency chain bounds them.
-
-// The e2m1 codes as bfloat16 (exact), the upper 16 entries a copy for vpermw's 5-bit indices.
-const auto kFp4Bf16 = [] {
-  std::array<uint16_t, 32> t{};
-  for (size_t i = 0; i < t.size(); ++i) {
-    uint32_t bits;
-    std::memcpy(&bits, &kFp4Codes[i % 16], 4);
-    t[i] = uint16_t(bits >> 16);
-  }
-  return t;
-}();
-
-// The block's four e4m3 scales (sign ignored, 0x7F as zero) as floats, from their bits: (1 + m / 8) 2^(e - 7) for
-// e > 0 through the float's own exponent, m 2^-9 for e == 0 (no denormal float arises on the way).
-#define FLYX_E4M3X4(bytes, out)                                                                                        \
-  do {                                                                                                                 \
-    const __m128i e_ = _mm_and_si128(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(int(bytes))), _mm_set1_epi32(127));        \
-    const __m128 normal_ = _mm_castsi128_ps(_mm_add_epi32(_mm_slli_epi32(e_, 20), _mm_set1_epi32(120 << 23)));        \
-    const __m128 tiny_ = _mm_mul_ps(_mm_cvtepi32_ps(e_), _mm_set1_ps(1.f / 512));                                     \
-    const __m128 s_ = _mm_blendv_ps(normal_, tiny_, _mm_castsi128_ps(_mm_cmplt_epi32(e_, _mm_set1_epi32(8))));        \
-    out = _mm_andnot_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(e_, _mm_set1_epi32(127))), s_);                            \
-  } while (0)
-
-// bfloat16 inputs (the rounds' NVFP4 inputs are bf16 on the GPU too) against bf16 codes: vdpbf16ps sums each pair of
-// exact products into a float lane, lanes 0..7 one group's and 8..15 the next one's, then one fused multiply-add
-// applies the lanes' scales.
-template <int M>
-FLYX_BF16 void nvfp4_bf16_rows(const uint8_t* row, const uint16_t* const* inputs, int cols, float* result) {
-  const __m512i lut = _mm512_loadu_si512(kFp4Bf16.data());
-  const __m512i pick01 = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
-  const __m512i pick23 = _mm512_setr_epi32(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
-  const __m256i nibble = _mm256_set1_epi8(15);
-  __m512 lo[M], hi[M];
-  for (int r = 0; r < M; ++r) lo[r] = hi[r] = _mm512_setzero_ps();
-  for (int k = 0; k < cols; k += 64) {
-    const uint8_t* b = row + size_t(k / 64) * 36;
-    uint32_t sbytes;
-    std::memcpy(&sbytes, b, 4);
-    __m128 s4;
-    FLYX_E4M3X4(sbytes, s4);
-    const __m512 s = _mm512_castps128_ps512(s4);
-    const __m512 s01 = _mm512_permutexvar_ps(pick01, s), s23 = _mm512_permutexvar_ps(pick23, s);
-    const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 4));
-    const __m256i low = _mm256_and_si256(q, nibble), high = _mm256_and_si256(_mm256_srli_epi16(q, 4), nibble);
-    const __m256i a = _mm256_unpacklo_epi64(low, high), c = _mm256_unpackhi_epi64(low, high);  // [g0 g2], [g1 g3]
-    const __m512i w01 = _mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(_mm256_permute2x128_si256(a, c, 0x20)), lut);
-    const __m512i w23 = _mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(_mm256_permute2x128_si256(a, c, 0x31)), lut);
-    for (int r = 0; r < M; ++r) {
-      const __m512i x01 = _mm512_loadu_si512(inputs[r] + k), x23 = _mm512_loadu_si512(inputs[r] + k + 32);
-      lo[r] = _mm512_fmadd_ps(_mm512_dpbf16_ps(_mm512_setzero_ps(), FLYX_BH(w01), FLYX_BH(x01)), s01, lo[r]);
-      hi[r] = _mm512_fmadd_ps(_mm512_dpbf16_ps(_mm512_setzero_ps(), FLYX_BH(w23), FLYX_BH(x23)), s23, hi[r]);
-    }
-  }
-  for (int r = 0; r < M; ++r) result[r] = _mm512_reduce_add_ps(_mm512_add_ps(lo[r], hi[r]));
-}
-
-FLYX_BF16 float nvfp4_bf16_dot(const uint8_t* row, const uint16_t* x, int cols) {
-  float sum;
-  nvfp4_bf16_rows<1>(row, &x, cols, &sum);
-  return sum;
-}
-
-// float32 inputs on AVX-512 F: each group's codes through its scaled lookup table (exact products), two accumulators.
-template <int M>
-FLYX_AVX512 void nvfp4_fast512_rows(const uint8_t* row, const float* const* inputs, int cols, float* result) {
-  const __m512 lut = _mm512_loadu_ps(kFp4Codes.data());
-  const __m256i nibble = _mm256_set1_epi8(15);
-  __m512 lo[M], hi[M];
-  for (int r = 0; r < M; ++r) lo[r] = hi[r] = _mm512_setzero_ps();
-  for (int k = 0; k < cols; k += 64) {
-    const uint8_t* b = row + size_t(k / 64) * 36;
-    uint32_t sbytes;
-    std::memcpy(&sbytes, b, 4);
-    __m128 s4;
-    FLYX_E4M3X4(sbytes, s4);
-    alignas(16) float sv[4];
-    _mm_store_ps(sv, s4);
-    const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 4));
-    const __m256i low = _mm256_and_si256(q, nibble), high = _mm256_and_si256(_mm256_srli_epi16(q, 4), nibble);
-    const __m256i a = _mm256_unpacklo_epi64(low, high), c = _mm256_unpackhi_epi64(low, high);  // [g0 g2], [g1 g3]
-    const __m128i codes[4] = {_mm256_castsi256_si128(a), _mm256_castsi256_si128(c), _mm256_extracti128_si256(a, 1),
-                              _mm256_extracti128_si256(c, 1)};
-    __m512 w[4];
-    for (int g = 0; g < 4; ++g)
-      w[g] = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(codes[g]), _mm512_mul_ps(lut, _mm512_set1_ps(sv[g])));
-    for (int r = 0; r < M; ++r) {
-      const float* x = inputs[r] + k;
-      lo[r] = _mm512_fmadd_ps(w[0], _mm512_loadu_ps(x), lo[r]);
-      hi[r] = _mm512_fmadd_ps(w[1], _mm512_loadu_ps(x + 16), hi[r]);
-      lo[r] = _mm512_fmadd_ps(w[2], _mm512_loadu_ps(x + 32), lo[r]);
-      hi[r] = _mm512_fmadd_ps(w[3], _mm512_loadu_ps(x + 48), hi[r]);
-    }
-  }
-  for (int r = 0; r < M; ++r) result[r] = _mm512_reduce_add_ps(_mm512_add_ps(lo[r], hi[r]));
-}
-
-FLYX_AVX512 float nvfp4_fast512_dot(const uint8_t* row, const float* x, int cols) {
-  float sum;
-  nvfp4_fast512_rows<1>(row, &x, cols, &sum);
-  return sum;
-}
-
-// Q8_0 weights against the 8-bit inputs (ColdQ8: the GPU's q8 inputs): two 32-value blocks a vector, exact integer
-// products of four values a lane (vpdpbusd on |w| and the input with w's sign), each lane's sum times the two
-// blocks' scales into float.
-template <int M>
-FLYX_VNNI void q8_0_vnni_rows(const uint8_t* row, const ColdQ8* const* inputs, int cols, float* result) {
-  const float* half = half_scales();
-  __m512 acc[M];
-  for (int r = 0; r < M; ++r) acc[r] = _mm512_setzero_ps();
-  for (int k = 0; k < cols; k += 64) {
-    const uint8_t* b0 = row + size_t(k / 32) * 34;
-    const uint8_t* b1 = b0 + 34;
-    uint16_t d0, d1;
-    std::memcpy(&d0, b0, 2);
-    std::memcpy(&d1, b1, 2);
-    const __m512i w = _mm512_inserti64x4(
-        _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + 2))),
-        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1 + 2)), 1);
-    const __m512i magnitude = _mm512_abs_epi8(w);
-    const __mmask64 negative = _mm512_movepi8_mask(w);
-    const float w0 = half[d0], w1 = half[d1];
-    for (int r = 0; r < M; ++r) {
-      const ColdQ8* x = inputs[r] + k / 32;
-      const __m512i v = _mm512_inserti64x4(
-          _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[0].q))),
-          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[1].q)), 1);
-      const __m512i signed_v = _mm512_mask_sub_epi8(v, negative, _mm512_setzero_si512(), v);
-      const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), magnitude, signed_v);
-      const __m512 scale = _mm512_insertf32x8(_mm512_set1_ps(w0 * x[0].d), _mm256_set1_ps(w1 * x[1].d), 1);
-      acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), scale, acc[r]);
-    }
-  }
-  for (int r = 0; r < M; ++r) result[r] = _mm512_reduce_add_ps(acc[r]);
-}
-
-FLYX_VNNI float q8_0_vnni_dot(const uint8_t* row, const ColdQ8* x, int cols) {
-  float sum;
-  q8_0_vnni_rows<1>(row, &x, cols, &sum);
-  return sum;
-}
-// AVX2: each group's eight magnitudes through vpermps from its scaled table, the sign from the code's bit 3.
-template <int M>
-FLYX_AVX2 void nvfp4_fast256_rows(const uint8_t* row, const float* const* inputs, int cols, float* result) {
-  const __m256 magnitudes = _mm256_loadu_ps(kFp4Codes.data());  // codes 0..7: +0 .. 6
-  const __m256i nibble = _mm256_set1_epi8(15), sign = _mm256_set1_epi32(int(0x80000000u));
-  __m256 lo[M], hi[M];
-  for (int r = 0; r < M; ++r) lo[r] = hi[r] = _mm256_setzero_ps();
-  for (int k = 0; k < cols; k += 64) {
-    const uint8_t* b = row + size_t(k / 64) * 36;
-    uint32_t sbytes;
-    std::memcpy(&sbytes, b, 4);
-    __m128 s4;
-    FLYX_E4M3X4(sbytes, s4);
-    alignas(16) float sv[4];
-    _mm_store_ps(sv, s4);
-    const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 4));
-    const __m256i low = _mm256_and_si256(q, nibble), high = _mm256_and_si256(_mm256_srli_epi16(q, 4), nibble);
-    const __m256i a = _mm256_unpacklo_epi64(low, high), c = _mm256_unpackhi_epi64(low, high);  // [g0 g2], [g1 g3]
-    const __m128i codes[4] = {_mm256_castsi256_si128(a), _mm256_castsi256_si128(c), _mm256_extracti128_si256(a, 1),
-                              _mm256_extracti128_si256(c, 1)};
-    for (int g = 0; g < 4; ++g) {
-      const __m256 table = _mm256_mul_ps(magnitudes, _mm256_set1_ps(sv[g]));
-      __m256 w[2];
-      for (int h = 0; h < 2; ++h) {
-        const __m256i idx = _mm256_cvtepu8_epi32(h ? _mm_srli_si128(codes[g], 8) : codes[g]);
-        const __m256 m = _mm256_permutevar8x32_ps(table, idx);
-        w[h] = _mm256_xor_ps(m, _mm256_castsi256_ps(_mm256_and_si256(_mm256_slli_epi32(idx, 28), sign)));
-      }
-      for (int r = 0; r < M; ++r) {
-        const float* x = inputs[r] + k + 16 * g;
-        lo[r] = _mm256_fmadd_ps(w[0], _mm256_loadu_ps(x), lo[r]);
-        hi[r] = _mm256_fmadd_ps(w[1], _mm256_loadu_ps(x + 8), hi[r]);
-      }
-    }
-  }
-  for (int r = 0; r < M; ++r) {
-    alignas(32) float lanes[8];
-    _mm256_store_ps(lanes, _mm256_add_ps(lo[r], hi[r]));
-    float sum = 0;
-    for (float v : lanes) sum += v;
-    result[r] = sum;
-  }
-}
-
-FLYX_AVX2 float nvfp4_fast256_dot(const uint8_t* row, const float* x, int cols) {
-  float sum;
-  nvfp4_fast256_rows<1>(row, &x, cols, &sum);
-  return sum;
-}
-
-// AVX2 Q8_0: a block's 32 exact products through vpmaddubsw (|w| at most 128 and |x| at most 127: no saturation) and
-// vpmaddwd, eight lanes, each times the block's two scales into float.
-template <int M>
-FLYX_AVX2 void q8_0_avx2_rows(const uint8_t* row, const ColdQ8* const* inputs, int cols, float* result) {
-  const float* half = half_scales();
-  const __m256i ones = _mm256_set1_epi16(1);
-  __m256 acc[M];
-  for (int r = 0; r < M; ++r) acc[r] = _mm256_setzero_ps();
-  for (int k = 0; k < cols; k += 32) {
-    const uint8_t* b = row + size_t(k / 32) * 34;
-    uint16_t d;
-    std::memcpy(&d, b, 2);
-    const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 2));
-    const __m256i magnitude = _mm256_abs_epi8(w);
-    const float dw = half[d];
-    for (int r = 0; r < M; ++r) {
-      const ColdQ8* x = inputs[r] + k / 32;
-      const __m256i v = _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x->q)), w);
-      const __m256i dot = _mm256_madd_epi16(_mm256_maddubs_epi16(magnitude, v), ones);
-      acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(dw * x->d), acc[r]);
-    }
-  }
-  for (int r = 0; r < M; ++r) {
-    alignas(32) float lanes[8];
-    _mm256_store_ps(lanes, acc[r]);
-    float sum = 0;
-    for (float v : lanes) sum += v;
-    result[r] = sum;
-  }
-}
-
-FLYX_AVX2 float q8_0_avx2_dot(const uint8_t* row, const ColdQ8* x, int cols) {
-  float sum;
-  q8_0_avx2_rows<1>(row, &x, cols, &sum);
-  return sum;
-}
-#undef FLYX_E4M3X4
-
 template <class Input, auto Two, auto Four, auto Eight>
 void project_shared(const uint8_t* weights, size_t stride, int begin, int end, const ActRows& x, float* out,
                     size_t ld_out) {
@@ -795,8 +545,6 @@ void project_shared(const uint8_t* weights, size_t stride, int begin, int end, c
       const size_t offset = size_t(x.slots[r + i] / x.divisor) * x.cols;
       if constexpr (std::is_same_v<Input, ColdQ8>)
         inputs[i] = x.quant + offset / 32;
-      else if constexpr (std::is_same_v<Input, uint16_t>)
-        inputs[i] = x.half + offset;
       else
         inputs[i] = x.values + offset;
     }
@@ -808,8 +556,6 @@ void project_shared(const uint8_t* weights, size_t stride, int begin, int end, c
         dot(row, inputs, x.cols, sums);
       else if constexpr (std::is_same_v<Input, ColdQ8>)
         sums[0] = x.quant_dot(row, inputs[0], x.cols);
-      else if constexpr (std::is_same_v<Input, uint16_t>)
-        sums[0] = x.half_dot(row, inputs[0], x.cols);
       else
         sums[0] = x.float_dot(row, inputs[0], x.cols);
       for (int i = 0; i < n; ++i) out[size_t(r + i) * ld_out + j - begin] = x.gain * sums[i];
@@ -838,6 +584,32 @@ void round_groups(const float* input, ColdQ8* bytes, float* floats, int cols, Cp
   }
 }
 }  // namespace
+
+const ColdCpu& cold_cpu() {
+  static const ColdCpu cpu = [] {
+    ColdCpu c;
+#ifdef FLYX_AVX2
+    c.avx2 = has_avx2();
+    c.avx512 = has_avx512();
+    c.vnni = has_vnni();
+#endif
+    return c;
+  }();
+  return cpu;
+}
+
+const float* cold_half_values() {
+#ifdef FLYX_AVX2
+  return half_scales();
+#else
+  static const auto table = [] {
+    std::vector<float> values(65536);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = float(half(uint16_t(i)));
+    return values;
+  }();
+  return table.data();
+#endif
+}
 
 void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit) {
   round_groups<true>(input, out, nullptr, cols, limit);
@@ -925,52 +697,6 @@ FloatDot cold_float_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* sh
 #endif
   return nullptr;
 }
-HalfDot cold_half_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* shared) {
-#ifdef FLYX_AVX2
-  static const bool bf16 = has_bf16();
-  if (bf16 && max_isa >= CpuIsa::avx512 && dtype == FLYX_DT_GGML_NVFP4 && cols % 64 == 0) {
-    if (shared)
-      *shared = project_shared<uint16_t, nvfp4_bf16_rows<2>, nvfp4_bf16_rows<4>, nvfp4_bf16_rows<8>>;
-    return nvfp4_bf16_dot;
-  }
-#endif
-  return nullptr;
-}
-
-FloatDot cold_fast_float_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* shared) {
-#ifdef FLYX_AVX2
-  static const bool wide = has_avx512();
-  if (wide && max_isa >= CpuIsa::avx512 && dtype == FLYX_DT_GGML_NVFP4 && cols % 64 == 0) {
-    if (shared)
-      *shared = project_shared<float, nvfp4_fast512_rows<2>, nvfp4_fast512_rows<4>, nvfp4_fast512_rows<8>>;
-    return nvfp4_fast512_dot;
-  }
-  static const bool avx2 = has_avx2();
-  if (avx2 && max_isa >= CpuIsa::avx2 && dtype == FLYX_DT_GGML_NVFP4 && cols % 64 == 0) {
-    if (shared)
-      *shared = project_shared<float, nvfp4_fast256_rows<2>, nvfp4_fast256_rows<4>, nvfp4_fast256_rows<8>>;
-    return nvfp4_fast256_dot;
-  }
-#endif
-  return cold_float_kernel(dtype, cols, max_isa, shared);
-}
-
-QuantDot cold_fast_q8_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* shared) {
-#ifdef FLYX_AVX2
-  static const bool vnni = has_vnni();
-  if (vnni && max_isa >= CpuIsa::avx512 && dtype == FLYX_DT_GGML_Q8_0 && cols % 64 == 0) {
-    if (shared) *shared = project_shared<ColdQ8, q8_0_vnni_rows<2>, q8_0_vnni_rows<4>, q8_0_vnni_rows<8>>;
-    return q8_0_vnni_dot;
-  }
-  static const bool avx2 = has_avx2();
-  if (avx2 && max_isa >= CpuIsa::avx2 && dtype == FLYX_DT_GGML_Q8_0 && cols % 32 == 0) {
-    if (shared) *shared = project_shared<ColdQ8, q8_0_avx2_rows<2>, q8_0_avx2_rows<4>, q8_0_avx2_rows<8>>;
-    return q8_0_avx2_dot;
-  }
-#endif
-  return cold_q8_kernel(dtype, max_isa, shared);
-}
-
 float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int cols, CpuIsa limit) {
   const auto dot = cold_float_kernel(dtype, cols, limit);
   return dot ? dot(row, input, cols) : cold_dot_scalar(dtype, row, input, cols);

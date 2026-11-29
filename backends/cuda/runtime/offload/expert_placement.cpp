@@ -82,11 +82,6 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   w->gu_q8.resize((shape.inputs + 31) / 32);
   w->down_q8.resize((shape.activations + 31) / 32);
   m->host_bytes += shape.quant_bytes();
-  if (m->opt.expert_cpu_kernels) {
-    w->gu16.resize(shape.inputs);
-    w->down16.resize(shape.activations);
-    m->host_bytes += shape.half_bytes();
-  }
   w->cold.reserve(shape.pairs);
   m->host_bytes += shape.activations * sizeof(float) + shape.pairs * sizeof(int);
   w->handoff.create();

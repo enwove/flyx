@@ -67,12 +67,15 @@ void ColdMatrix::prepare(float* x, bool vector_nvfp4) const {
   }
 }
 
-void ColdMatrix::pack_half(const float* x, uint16_t* out) const {
-  for (int i = 0; i < cols; ++i) out[i] = ops::bf16_bits(x[i]);
+void ColdMatrix::quantize(const float* x, ColdQ8* out) const {
+  if (ggml)
+    quantize_ggml_q8_0(x, out, cols, max_isa);
+  else
+    prepare_cold_q8(x, out, cols, max_isa);
 }
 
 namespace {
-enum class Inputs { quant, scalar, floats, half };
+enum class Inputs { quant, scalar, floats };
 template <Inputs In>
 void project_rows(const uint8_t* weights, size_t stride, int begin, int end, const ActRows& x, float* out,
                   size_t ld_out) {
@@ -87,8 +90,6 @@ void project_rows(const uint8_t* weights, size_t stride, int begin, int end, con
         dot = x.quant_dot(w, quant, x.cols);
       else if constexpr (In == Inputs::scalar)
         dot = cold_dot_scalar(x.dtype, w, values, x.cols);
-      else if constexpr (In == Inputs::half)
-        dot = x.half_dot(w, x.half + row * x.cols, x.cols);
       else
         dot = x.float_dot(w, values, x.cols);
       out[size_t(r) * ld_out + j - begin] = x.gain * dot;
@@ -97,30 +98,25 @@ void project_rows(const uint8_t* weights, size_t stride, int begin, int end, con
 }
 }  // namespace
 
-void ColdMatrix::resolve(int simd, bool integer, bool fast, bool float_nvfp4) {
+void ColdMatrix::resolve(int simd, bool integer, bool fast) {
   max_isa = cpu_isa_limit(simd);
   shared_kernel = nullptr;
-  half_dot = nullptr;
-  if (fast && nvfp4 && !float_nvfp4 && (half_dot = cold_half_kernel(dtype, cols, max_isa, &shared_kernel))) {
-    quant_dot = nullptr;
+  // llama.cpp's CPU arithmetic for GGUF NVFP4, and for Q8_0 where the GPU too takes 8-bit inputs (not under
+  // --activations exact): Basalt's, the CPU path's own contract (placement-dependent output).
+  ggml = fast && (nvfp4 || q8) && (quant_dot = cold_ggml_kernel(dtype, cols, max_isa, &shared_kernel));
+  if (ggml) {
     float_dot = nullptr;
-    kernel = project_rows<Inputs::half>;
+    kernel = project_rows<Inputs::quant>;
     return;
   }
-  if (fast) {
-    quant_dot = q8 && integer ? cold_fast_q8_kernel(dtype, cols, max_isa, &shared_kernel) : nullptr;
-    float_dot = cold_fast_float_kernel(dtype, cols, max_isa, quant_dot ? nullptr : &shared_kernel);
-  } else {
-    quant_dot = q8 && integer ? cold_q8_kernel(dtype, max_isa, &shared_kernel) : nullptr;
-    float_dot = cold_float_kernel(dtype, cols, max_isa, quant_dot ? nullptr : &shared_kernel);
-  }
+  quant_dot = q8 && integer ? cold_q8_kernel(dtype, max_isa, &shared_kernel) : nullptr;
+  float_dot = cold_float_kernel(dtype, cols, max_isa, quant_dot ? nullptr : &shared_kernel);
   kernel = quant_dot   ? project_rows<Inputs::quant>
            : float_dot ? project_rows<Inputs::floats>
                        : project_rows<Inputs::scalar>;
 }
 void ColdMatrix::project_columns(const Groups& groups, int group, int j0, int j1, bool gate, float beta,
-                                 float linear_beta, const float* values, const ColdQ8* quant, const uint16_t* half,
-                                 float* output) const {
+                                 float linear_beta, const float* values, const ColdQ8* quant, float* output) const {
   const int width = gate ? rows / 2 : rows;
   constexpr int tile = 32;
   float lo[ColdShape::chunk * tile], hi[ColdShape::chunk * tile];
@@ -137,9 +133,7 @@ void ColdMatrix::project_columns(const Groups& groups, int group, int j0, int j1
               quant,
               scales.empty() ? 1.f : scales[expert],
               float_dot,
-              quant_dot,
-              half,
-              half_dot};
+              quant_dot};
     const auto project_tile = count > 1 && shared_kernel ? shared_kernel : kernel;
     if (!gate && count == 1) {
       kernel(w, stride, j0, j1, x, output + size_t(*x.slots) * width + j0, width);
@@ -166,7 +160,7 @@ void ColdMatrix::project_columns(const Groups& groups, int group, int j0, int j1
 }
 
 void ColdMatrix::project(RowPool& pool, const Groups& groups, bool gate, float beta, float linear_beta,
-                         const float* values, const ColdQ8* quant, float* output, const uint16_t* half) const {
+                         const float* values, const ColdQ8* quant, float* output) const {
   const int width = gate ? rows / 2 : rows;
   constexpr size_t rows_per_line = 64 / sizeof(float);
   const size_t lines = (size_t(width) + rows_per_line - 1) / rows_per_line;
@@ -177,7 +171,7 @@ void ColdMatrix::project(RowPool& pool, const Groups& groups, bool gate, float b
       const size_t stop_line = std::min(end, (group + 1) * lines);
       const int j0 = int((begin % lines) * rows_per_line);
       const int j1 = int(std::min(size_t(width), (stop_line - group * lines) * rows_per_line));
-      project_columns(groups, int(group), j0, j1, gate, beta, linear_beta, values, quant, half, output);
+      project_columns(groups, int(group), j0, j1, gate, beta, linear_beta, values, quant, output);
       begin = stop_line;
     }
   });
@@ -216,7 +210,7 @@ void cold_visit(ColdPool& pool, const ColdVisit& v) {
       };
       try {
         gu.project_columns(v.groups, g, part * kGateCols, std::min(width, (part + 1) * kGateCols), true, v.beta,
-                           v.linear_beta, v.values, v.quant, v.half, v.act);
+                           v.linear_beta, v.values, v.quant, v.act);
       } catch (...) {
         failed.store(true, std::memory_order_relaxed);
         finish();
@@ -237,7 +231,7 @@ void cold_visit(ColdPool& pool, const ColdVisit& v) {
     }
     if (failed.load(std::memory_order_relaxed)) return;
     dn.project_columns(v.groups, g, part * kDownRows, std::min(dn.rows, (part + 1) * kDownRows), false, 0.f, 0.f,
-                       v.act, v.down_quant, v.down_half, v.output);
+                       v.act, v.down_quant, v.output);
   });
 }
 }  // namespace flyx::cuda

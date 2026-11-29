@@ -82,9 +82,10 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
   const auto& b = ps.v.b;
   int H = f.hidden, I = f.inter, K = f.top_k;
   if (ps.rows > INT_MAX / K) throw std::runtime_error("MoE pass exceeds routed pair index range");
-  // The cold NVFP4 dots' inputs, rounded as the GPU's rounds round them: float32 where those take the vector kernels
-  // (moe_vec_rounds, the default; moe_vec), else bf16 as the tensor cores take them.  The CPU computes only rounds and
-  // the passes that compute as rounds; longer prompt passes stage their cold experts to the GPU.
+  // With expert_cpu_kernels=0, the cold NVFP4 dots' inputs rounded as the GPU's rounds round them: float32 where those
+  // take the vector kernels (moe_vec_rounds, the default; moe_vec), else bf16 as the tensor cores take them (by default
+  // they are ggml's Q8_0 blocks: ColdMatrix::quantize).  The CPU computes only rounds and the passes that compute as
+  // rounds; longer prompt passes stage their cold experts to the GPU.
   const bool vec = opts(L).moe_vec || opts(L).moe_vec_rounds;
   // One sequence orders successive visits on its own stream. Fence the former owner when ownership changes.
   if (ws.owner_sequence != ps.s || ws.owner != L.st) {
@@ -192,13 +193,10 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
         for (int slot : ws.cold) {
           const int row = slot / K;
           if (row != last_row) {
-            if (f.cold_gu->quant_dot) {
-              prepare_cold_q8(ws.input + size_t(row) * H, ws.gu_q8.data() + size_t(row) * (H / 32), H,
-                              f.cold_gu->max_isa);
-            } else {
+            if (f.cold_gu->quant_dot)
+              f.cold_gu->quantize(ws.input + size_t(row) * H, ws.gu_q8.data() + size_t(row) * (H / 32));
+            else
               f.cold_gu->prepare(ws.input + size_t(row) * H, vec);
-              if (f.cold_gu->half_dot) f.cold_gu->pack_half(ws.input + size_t(row) * H, ws.gu16.data() + size_t(row) * H);
-            }
           }
           last_row = row;
         }
@@ -212,23 +210,20 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
         const ColdMatrix::Groups group{ws.ids, ws.cold.data(), starts.data(), groups, K};
         auto prepare_down = [&](int slot) {
           float* x = ws.act.data() + size_t(slot) * I;
-          if (f.cold_down->quant_dot) {
-            prepare_cold_q8(x, ws.down_q8.data() + size_t(slot) * (I / 32), I, f.cold_down->max_isa);
-          } else {
+          if (f.cold_down->quant_dot)
+            f.cold_down->quantize(x, ws.down_q8.data() + size_t(slot) * (I / 32));
+          else
             f.cold_down->prepare(x, vec);
-            if (f.cold_down->half_dot) f.cold_down->pack_half(x, ws.down16.data() + size_t(slot) * I);
-          }
         };
         if (ws.cold_pool) {
           cold_visit(*ws.cold_pool, {f.cold_gu.get(), f.cold_down.get(), group, f.situ_beta, f.situ_linear_beta,
-                                     ws.input, ws.gu_q8.data(), ws.gu16.data(), ws.act.data(), ws.down_q8.data(),
-                                     ws.down16.data(), ws.cpu_slots, prepare_down});
+                                     ws.input, ws.gu_q8.data(), ws.act.data(), ws.down_q8.data(), ws.cpu_slots,
+                                     prepare_down});
         } else {
           f.cold_gu->project(ws.pool, group, true, f.situ_beta, f.situ_linear_beta, ws.input, ws.gu_q8.data(),
-                             ws.act.data(), ws.gu16.data());
+                             ws.act.data());
           for (int slot : ws.cold) prepare_down(slot);
-          f.cold_down->project(ws.pool, group, false, 0.f, 0.f, ws.act.data(), ws.down_q8.data(), ws.cpu_slots,
-                               ws.down16.data());
+          f.cold_down->project(ws.pool, group, false, 0.f, 0.f, ws.act.data(), ws.down_q8.data(), ws.cpu_slots);
         }
         if (rows > 1) std::sort(ws.cold.begin(), ws.cold.end());
         if (ws.stats.verbose || t) {

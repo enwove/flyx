@@ -76,23 +76,23 @@ double best_pass(int threads, size_t n, Fn fn) {
   return best;
 }
 
-// The CPU path's NVFP4 dot (its kernels as ColdMatrix::resolve picks them with expert_cpu_kernels: bfloat16 inputs
-// where AVX512_BF16 runs them and the rounds round the inputs to bf16, else the fast float kernels) over GGUF NVFP4
-// rows of the plane, one input row.
-double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast, bool float_inputs) {
+// The CPU path's NVFP4 dot (its kernels as ColdMatrix::resolve picks them: with expert_cpu_kernels ggml's Q8_0 inputs
+// and integer dot, else the generic float kernel) over GGUF NVFP4 rows of the plane, one input row.
+double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast) {
   const int dt = FLYX_DT_GGML_NVFP4;
   const size_t row = size_t(kHidden) / size_t(flyx_block_values(dt)) * size_t(flyx_block_bytes(dt));
   const size_t rows = kPlaneBytes / row;
-  const HalfDot half = fast && !float_inputs ? cold_half_kernel(dt, kHidden, isa) : nullptr;
-  const FloatDot floats = half ? nullptr : fast ? cold_fast_float_kernel(dt, kHidden, isa) : cold_float_kernel(dt, kHidden, isa);
-  if (!half && !floats) return 0;
-  const std::vector<uint16_t> x16(kHidden, 0x3f80);  // bfloat16 1
+  const QuantDot quant = fast ? cold_ggml_kernel(dt, kHidden, isa) : nullptr;
+  const FloatDot floats = quant ? nullptr : cold_float_kernel(dt, kHidden, isa);
+  if (!quant && !floats) return 0;
   const std::vector<float> x32(kHidden, 1.f);
+  std::vector<ColdQ8> x8(kHidden / 32);
+  quantize_ggml_q8_0(x32.data(), x8.data(), kHidden, isa);
   std::atomic<float> sink{0};
   const double s = best_pass(threads, rows, [&](size_t first, size_t last) {
     float sum = 0;
     for (size_t r = first; r < last; ++r)
-      sum += half ? half(plane + r * row, x16.data(), kHidden) : floats(plane + r * row, x32.data(), kHidden);
+      sum += quant ? quant(plane + r * row, x8.data(), kHidden) : floats(plane + r * row, x32.data(), kHidden);
     sink.store(sum, std::memory_order_relaxed);
   });
   return s > 0 ? double(rows * row) / s / 1e9 : 0;
@@ -164,8 +164,7 @@ PathRates measure_rates(const BackendOptions& o) {
     const uint64_t v = rng();
     std::memcpy(plane.data() + i, &v, 8);
   }
-  r.cpu = measure_cpu_path(plane.data(), r.cpu_threads, cpu_isa_limit(o.expert_simd), o.expert_cpu_kernels,
-                           o.kernels.moe_vec || o.kernels.moe_vec_rounds);
+  r.cpu = measure_cpu_path(plane.data(), r.cpu_threads, cpu_isa_limit(o.expert_simd), o.expert_cpu_kernels);
   r.exact = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o));
   return r;
 }

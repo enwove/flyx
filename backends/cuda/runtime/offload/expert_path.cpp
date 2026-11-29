@@ -13,7 +13,7 @@
 namespace flyx::cuda {
 namespace {
 // 1: the rates' method (64 MiB of pinned copies; 256 MiB of NVFP4 rows on the CPU path's and the hybrid's threads).
-constexpr unsigned kVersion = 1;
+constexpr unsigned kVersion = 2;  // 2: the CPU path's NVFP4 dot in ggml's arithmetic
 constexpr const char* kMagic = "flyx expert path rates";
 }  // namespace
 

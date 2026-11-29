@@ -36,8 +36,6 @@ struct ColdShape {
     return size_add(size_mul(size_add(outputs, size_mul(2, pairs)), sizeof(float)), size_mul(2, bank_bytes));
   }
   size_t quant_bytes() const { return size_mul((inputs + 31) / 32 + (activations + 31) / 32, sizeof(ColdQ8)); }
-  // bfloat16 copies of the inputs (expert_cpu_kernels: OffloadPlan adds them where the option is on).
-  size_t half_bytes() const { return size_mul(size_add(inputs, activations), sizeof(uint16_t)); }
   size_t pinned_bytes() const {
     return size_add(pairs ? sizeof(uint32_t) : 0,
                     size_add(size_mul(size_add(inputs, outputs), sizeof(float)),
@@ -58,7 +56,13 @@ void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit = C
 void round_cold_q8(float* input, int cols, CpuIsa limit);
 
 using FloatDot = float (*)(const uint8_t*, const float*, int);
-using HalfDot = float (*)(const uint8_t*, const uint16_t*, int);  // bfloat16 inputs
+
+// The cold dots' CPU: AVX2 with FMA; AVX-512 F, BW and DQ; AVX-512 VNNI; each with the operating system's vector state.
+struct ColdCpu {
+  bool avx2 = false, avx512 = false, vnni = false;
+};
+const ColdCpu& cold_cpu();
+const float* cold_half_values();  // every binary16 bit pattern's value as float32
 
 struct ActRows {
   const int* slots;
@@ -68,20 +72,21 @@ struct ActRows {
   float gain;
   FloatDot float_dot;
   QuantDot quant_dot;
-  const uint16_t* half = nullptr;  // bfloat16 copies of values (HalfDot kernels)
-  HalfDot half_dot = nullptr;
 };
 using ExpertKernel = void (*)(const uint8_t* weights, size_t stride, int begin, int end, const ActRows& x, float* out,
                               size_t ld_out);
 
 QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa = CpuIsa::avx512, ExpertKernel* shared = nullptr);
 FloatDot cold_float_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr);
-// expert_cpu_kernels=1: NVFP4 on bfloat16 inputs (AVX512_BF16), NVFP4 on float inputs (AVX-512 F, a block's codes
-// decoded at once) and Q8_0 on 8-bit inputs (AVX-512 VNNI); null (half) or the default kernels where this CPU or shape
-// has none.
-HalfDot cold_half_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* shared = nullptr);
-FloatDot cold_fast_float_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* shared = nullptr);
-QuantDot cold_fast_q8_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* shared = nullptr);
+
+// expert_cpu_kernels=1 (cold_q8.cpp): GGUF NVFP4 and Q8_0 in llama.cpp's CPU arithmetic.  The inputs are ggml's Q8_0
+// blocks (quantize_ggml_q8_0: per 32 values d = binary16(m / 127), q = the nearest integer, ties to even, of
+// value * (127 / m)); the dots are ggml's NVFP4 x Q8_0 (AVX-512 order) and Q8_0 x Q8_0 sums.  The scalar function
+// defines the bits, which every instruction set and every tile of up to eight input rows give.  Null for another type,
+// or a row that is not whole blocks.  vnni = false keeps AVX-512 CPUs with VNNI on the BW kernels (tests).
+void quantize_ggml_q8_0(const float* input, ColdQ8* out, int cols, CpuIsa limit = CpuIsa::avx512);
+QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr, bool vnni = true);
+float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
 
 // Pageable, model-owned copy. The ABI caller may unmap the source immediately after open.
 struct ColdMatrix {
@@ -91,11 +96,12 @@ struct ColdMatrix {
   CpuIsa max_isa = CpuIsa::avx512;
   QuantDot quant_dot = nullptr;
   FloatDot float_dot = nullptr;
-  HalfDot half_dot = nullptr;  // set: inputs are bfloat16 copies (pack_half)
   ExpertKernel kernel = nullptr, shared_kernel = nullptr;
-  // fast: expert_cpu_kernels; float_nvfp4: NVFP4 inputs stay float32 (the GPU's rounds take them so: moe_vec_rounds,
-  // the default, or moe_vec), so no bfloat16 kernel.
-  void resolve(int simd, bool integer, bool fast = false, bool float_nvfp4 = false);
+  // ggml: GGUF NVFP4, and Q8_0 on 8-bit inputs, in llama.cpp's CPU arithmetic (cold_ggml_kernel), the default with
+  // expert_cpu_kernels; the inputs then go through quantize_ggml_q8_0 rather than prepare.
+  bool ggml = false;
+  // fast: expert_cpu_kernels.
+  void resolve(int simd, bool integer, bool fast = false);
   std::vector<uint8_t> data;
   std::vector<float> scales;
   ExpertBankLayout bank{};
@@ -110,8 +116,8 @@ struct ColdMatrix {
   ColdMatrix(const flyx_weight& w, int hot, const ExpertLayout& layout);
   size_t bytes() const { return data.size() + scales.size() * sizeof(float) + archive.size(); }
   void prepare(float* input, bool vector_nvfp4) const;
-  // The bfloat16 bits of a prepared (bf16-rounded) row, for half_dot.
-  void pack_half(const float* input, uint16_t* out) const;
+  // The 8-bit inputs of quant_dot: ggml's Q8_0 blocks (ggml) or the GPU's q8 groups (prepare_cold_q8).
+  void quantize(const float* input, ColdQ8* out) const;
   struct Groups {
     const int* ids;      // physical expert for each routed slot
     const int* slots;    // cold slots grouped by expert
@@ -119,10 +125,10 @@ struct ColdMatrix {
     int count, top_k;
   };
   void project(RowPool& pool, const Groups& groups, bool gate_up, float beta, float linear_beta, const float* values,
-               const ColdQ8* quant, float* output, const uint16_t* half = nullptr) const;
+               const ColdQ8* quant, float* output) const;
   // Output columns [j0, j1) of one group's expert (SiTU columns for gate|up), for every row of the group.
   void project_columns(const Groups& groups, int group, int j0, int j1, bool gate_up, float beta, float linear_beta,
-                       const float* values, const ColdQ8* quant, const uint16_t* half, float* output) const;
+                       const float* values, const ColdQ8* quant, float* output) const;
 };
 
 // One layer visit's cold experts on ColdPool (expert_cpu_pool): every expert's gate|up columns, then its down rows,
@@ -136,10 +142,8 @@ struct ColdVisit {
   float beta, linear_beta;
   const float* values;
   const ColdQ8* quant;
-  const uint16_t* half;
   float* act;  // gate|up's output, down's input
   const ColdQ8* down_quant;
-  const uint16_t* down_half;
   float* output;
   std::function<void(int slot)> prepare_down;
 };

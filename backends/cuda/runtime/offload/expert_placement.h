@@ -40,7 +40,6 @@ struct ColdWorkspace {
   float *input = nullptr, *cpu_slots = nullptr, *gpu_slots = nullptr, *ones = nullptr;
   std::vector<float> act;
   std::vector<ColdQ8> gu_q8, down_q8;
-  std::vector<uint16_t> gu16, down16;  // bfloat16 copies of the inputs for HalfDot kernels (expert_cpu_kernels)
   std::vector<int> cold;
   CudaEvent ready, handoff, timer[5];
   const flyx_seq* owner_sequence = nullptr;

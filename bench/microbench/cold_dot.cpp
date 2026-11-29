@@ -34,24 +34,24 @@ int cold_dot_bench(int argc, char** argv) {
   std::mt19937 rng(817);
   std::vector<float> input(size_t(cols) * count), output(size_t(rows) * count);
   for (auto& x : input) x = float(int(rng() % 1024) - 512) / 512.f;
-  std::vector<ColdQ8> q(input.size() / 32);
+  std::vector<ColdQ8> q(input.size() / 32), g(input.size() / 32);
   prepare_cold_q8(input.data(), q.data(), int(input.size()));
+  quantize_ggml_q8_0(input.data(), g.data(), int(input.size()));
   int ids[] = {0, 1, 2, 3, 4, 5, 6, 7};
-  std::vector<uint16_t> half(input.size());
-  for (size_t i = 0; i < input.size(); ++i) half[i] = ops::bf16_bits(input[i]);
   struct Type {
     int dtype;
     const char* name;
-    int fast = 0;  // 1: expert_cpu_kernels' float or 8-bit kernel, 2: its bfloat16 one
+    bool ggml = false;  // expert_cpu_kernels: ggml's Q8_0 inputs and integer dots (cold_ggml_kernel)
     CpuIsa isa = CpuIsa::avx512;
   };
   const Type types[] = {{FLYX_DT_GGML_Q2_K, "Q2_K"},   {FLYX_DT_GGML_Q3_K, "Q3_K"},   {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS"},
                         {FLYX_DT_GGML_Q4_K, "Q4_K"},   {FLYX_DT_GGML_Q6_K, "Q6_K"},   {FLYX_DT_GGML_IQ2_S, "IQ2_S"},
                         {FLYX_DT_GGML_NVFP4, "NVFP4"}, {FLYX_DT_GGML_MXFP4, "MXFP4"}, {FLYX_DT_GGML_Q2_0, "Q2_0"},
-                        {FLYX_DT_GGML_NVFP4, "NVFP4_fast", 1}, {FLYX_DT_GGML_NVFP4, "NVFP4_bf16", 2},
-                        {FLYX_DT_GGML_Q8_0, "Q8_0"}, {FLYX_DT_GGML_Q8_0, "Q8_0_fast", 1},
-                        {FLYX_DT_GGML_NVFP4, "NVFP4_fast_avx2", 1, CpuIsa::avx2},
-                        {FLYX_DT_GGML_Q8_0, "Q8_0_fast_avx2", 1, CpuIsa::avx2}};
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_ggml", true}, {FLYX_DT_GGML_Q8_0, "Q8_0"},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_ggml", true},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_ggml_avx2", true, CpuIsa::avx2},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_ggml_avx2", true, CpuIsa::avx2},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_ggml_scalar", true, CpuIsa::scalar}};
   std::puts("dtype,threads,activation_rows,columns,projection_rows,compressed_GB_per_s,checksum");
   if (count == 1) {
     // Match the dot pass's expert-sized dispatches and disjoint row shards, but read unencoded words.
@@ -91,15 +91,12 @@ int cold_dot_bench(int argc, char** argv) {
     }
     for (size_t n = 1; n < banks; ++n) std::copy_n(weights.data(), expert, weights.data() + n * expert);
     ExpertKernel shared = nullptr;
-    const auto hdot = type.fast == 2 ? cold_half_kernel(type.dtype, cols, type.isa, &shared) : nullptr;
-    if (type.fast == 2 && !hdot) continue;
-    const auto qdot = hdot             ? nullptr
-                      : type.fast == 1 ? cold_fast_q8_kernel(type.dtype, cols, type.isa, &shared)
-                                       : cold_q8_kernel(type.dtype, type.isa, &shared);
-    const auto fdot = hdot             ? nullptr
-                      : type.fast == 1 ? cold_fast_float_kernel(type.dtype, cols, type.isa, qdot ? nullptr : &shared)
-                                       : cold_float_kernel(type.dtype, cols, type.isa, qdot ? nullptr : &shared);
-    ActRows x{ids, count, 1, cols, type.dtype, input.data(), q.data(), 1.f, fdot, qdot, half.data(), hdot};
+    const auto qdot = type.ggml ? cold_ggml_kernel(type.dtype, cols, type.isa, &shared)
+                                : cold_q8_kernel(type.dtype, type.isa, &shared);
+    if (type.ggml && !qdot) continue;
+    const auto fdot = type.ggml ? nullptr : cold_float_kernel(type.dtype, cols, type.isa, qdot ? nullptr : &shared);
+    const ColdQ8* quant = type.ggml ? g.data() : q.data();
+    ActRows x{ids, count, 1, cols, type.dtype, input.data(), quant, 1.f, fdot, qdot};
     auto pass = [&](size_t bank) {
       auto* w = weights.data() + bank * expert;
       pool.run(rows, [&](size_t first, size_t last) {
@@ -111,8 +108,7 @@ int cold_dot_bench(int argc, char** argv) {
           for (size_t j = first; j < last; ++j) {
             const auto* row = w + j * stride;
             const auto* values = input.data() + r * cols;
-            output[size_t(r) * rows + j] = hdot   ? hdot(row, half.data() + r * cols, cols)
-                                           : qdot ? qdot(row, q.data() + r * (cols / 32), cols)
+            output[size_t(r) * rows + j] = qdot   ? qdot(row, quant + r * (cols / 32), cols)
                                            : fdot ? fdot(row, values, cols)
                                                   : cold_dot_scalar(type.dtype, row, values, cols);
           }
