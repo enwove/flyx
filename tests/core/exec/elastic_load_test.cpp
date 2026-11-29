@@ -5,6 +5,7 @@
 // error message mentions VRAM), and Gate 4 bit-identical greedy outputs across every degraded tier.
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -48,6 +49,9 @@ uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
 int g_allocator_experts = -1;
 int g_allocator_experts_plain = -1;  // without a drafter, when set: the device takes more experts (-2: every one)
+std::vector<int> g_refused_experts;  // splits (resident experts per layer) whose weights the device refuses
+uint64_t g_expert_bytes = 64ull << 20;  // an expert's bytes, every layer's, on the GPU or in host memory
+uint64_t g_session_host_bytes = 0;  // host memory every session keeps (its checkpoints), whatever its layout
 std::vector<int32_t> g_seen_dw;
 std::string g_active_dw;
 std::string g_opaque_options;
@@ -113,8 +117,8 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     const int kept = requested ? int(requested - 1) : 8;
     out->experts_per_layer = g_expert_caps ? 8 : 0;
     out->dense_layers = g_layer_caps ? 8 : 0;
-    out->weights_bytes = g_target_bytes + draft_b + uint64_t(kept) * (64ull << 20);
-    out->offload_pageable_bytes = uint64_t(8 - kept) * (64ull << 20);
+    out->weights_bytes = g_target_bytes + draft_b + uint64_t(kept) * g_expert_bytes;
+    out->offload_pageable_bytes = uint64_t(8 - kept) * g_expert_bytes;
     out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
   }
   out->target_kv_bytes_per_position = g_kv_row_bytes;
@@ -152,7 +156,8 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   const bool drafted = has_block(desc, FLYX_BLOCK_DFLASH2) || has_block(desc, FLYX_BLOCK_MTP);
   const int allowed = !drafted && g_allocator_experts_plain != -1 ? g_allocator_experts_plain : g_allocator_experts;
   if (g_oom_always || (g_oom_eagle4 && has_block(desc, FLYX_BLOCK_EAGLE4)) ||
-      (allowed >= 0 && (!g_used_experts || int(g_used_experts - 1) > allowed))) {
+      (allowed >= 0 && (!g_used_experts || int(g_used_experts - 1) > allowed)) ||
+      (g_used_experts && std::count(g_refused_experts.begin(), g_refused_experts.end(), int(g_used_experts - 1)))) {
     g_err = "Not enough VRAM while loading weights (16.00 GB GPU). Use a smaller quantization.";
     return FLYX_ERR_OOM;
   }
@@ -214,6 +219,7 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     out->host = uint64_t(std::max(layout->max_ctx - std::max(dev_pos, 0), 0)) * g_seq_per_ctx_bytes;
   }
   if (!rc && g_session_bytes) out->device = g_session_bytes;
+  if (!rc) out->host += g_session_host_bytes;
   if (!rc && g_auto_switch >= 0 && layout->method == FLYX_KV_AUTO) out->strata_from = g_auto_switch;
   return rc;
 }
@@ -223,7 +229,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     const unsigned kept = g_used_experts ? g_used_experts - 1 : 8;
     *out = {};
     out->total = g_total_vram;
-    out->weights = g_target_bytes + uint64_t(kept) * (64ull << 20);
+    out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes;
     out->workspace = 512ull << 20;
     out->free = g_free_vram - out->weights - out->workspace;
     return 0;
@@ -283,6 +289,9 @@ void reset_hooks() {
   g_cpu_experts = false;
   g_allocator_experts = -1;
   g_allocator_experts_plain = -1;
+  g_refused_experts.clear();
+  g_expert_bytes = 64ull << 20;
+  g_session_host_bytes = 0;
   g_session_bytes = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
@@ -569,6 +578,57 @@ int main(int argc, char** argv) {
     err.clear();
     check(!e.load(model, eo, &err) && err.find("Host memory limits it too") != std::string::npos,
           "where host memory stops the fit, the error names it: " + err);
+  }
+
+  // The fit leaves a session's own host memory (its checkpoints) room beside the experts it moves off the GPU, from
+  // the first attempt whose weights opened.  512 MiB experts; every one fits the estimate, but a session's 256 MiB do
+  // not fit beside them (the first attempt, which opens), and the device then refuses seven and six resident.  Host
+  // room: 4.5 experts.  Unknown to the fit, the session's 512 MiB would leave 3.5: after the refusal at six the
+  // retry's step down to four would take 4 experts of host memory, where five leaves the session its share; counted,
+  // the fit takes five.  With 1.5 experts of host room and a session of 1.5, no split leaves the session any: the fit
+  // fails, naming host memory and the session's share, where without it the load takes seven.
+  if (const uint64_t avail = os::system_memory().available; avail > (6ull << 30)) {
+    for (int scenario = 0; scenario < 4; ++scenario) {
+      const bool counted = scenario % 2 == 1, tight = scenario >= 2;
+      reset_hooks();
+      g_expert_caps = true;
+      g_expert_bytes = 512ull << 20;
+      g_session_bytes = 256ull << 20;
+      g_session_host_bytes = counted ? (tight ? 768ull << 20 : 512ull << 20) : 0;
+      if (!tight) g_refused_experts = {7, 6};
+      g_total_vram = 24ull << 30;
+      g_free_vram = g_target_bytes + (512ull << 20) + 8 * g_expert_bytes +
+                    plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      EngineOptions eo;
+      eo.prefill_chunk = 128;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 128;
+      eo.speculative = false;
+      eo.drafter = "none";
+      const uint64_t room = tight ? 768ull << 20 : 2304ull << 20;
+      eo.ram_reserve = int64_t(os::system_memory().available - room);
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      if (!tight)
+        check(loaded && int(g_used_experts) - 1 == (counted ? 5 : 4),
+              std::string(counted ? "the fit leaves the session's host memory room: five experts resident, not four"
+                                  : "with no session host memory the retry steps down to four") +
+                  " (" + std::to_string(int(g_used_experts) - 1) + "): " + err);
+      else if (counted) {
+        // The share named: the test's 768 MiB and what the backend's own session keeps there (CUDA: checkpoints).
+        const size_t at = err.find(" MiB a session keeps there");
+        const size_t from = at == std::string::npos ? at : err.rfind(' ', at - 1);
+        const long share = at == std::string::npos ? 0 : std::atol(err.c_str() + from + 1);
+        check(!loaded && err.find("Host memory limits it too") != std::string::npos && share >= 768,
+              "where no split leaves the session its host memory, the fit fails naming it (" +
+                  std::to_string(share) + " MiB): " + err);
+      } else
+        check(loaded && int(g_used_experts) - 1 == 7, "without the session's host memory seven fit: " + err);
+    }
+  } else {
+    std::printf("elastic_load_test: the session host room scenarios need 6 GiB of available memory (%llu MiB)\n",
+                (unsigned long long)(avail >> 20));
   }
 
   // Exactly 32 decimal GB after the plain target. Adding any drafter crosses the old precision threshold.

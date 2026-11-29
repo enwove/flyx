@@ -1001,6 +1001,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // Query the backend for physical sizes. A host-memory limit is checked after choosing the largest
   // feasible GPU partition, which also minimizes the amount we need to keep in RAM.
   plan::ResidencyFitter fitter;
+  // The host memory a session keeps whatever the split (its checkpoints, at the shortest context this load accepts,
+  // its K/V on the GPU), from the first attempt whose weights opened: the fit leaves it room beside the weights it
+  // moves off the GPU, so it does not pick a split whose session then finds no host memory at the end of the load.
+  uint64_t session_host_least = 0;
   // Where a split leaves cold experts to the CPU's own arithmetic (flyx_load_estimate::cpu_experts) the tokens depend
   // on the split, so beside a neural drafter the target keeps the split plain decoding fits from its own weights
   // (AGENTS.md rule 4, numerics.md), as it keeps plain decoding's K/V precision: the drafter fits beside it or goes
@@ -1030,7 +1034,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
                          uint64_t shortfall) {
     auto host_room = [&] {
       const auto ram = os::system_memory();
-      return plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+      const uint64_t r =
+          plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+      return r == UINT64_MAX ? r : r - std::min(r, session_host_least);
     };
     auto reclaim = [&] {
       ahead.stop();
@@ -1202,6 +1208,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       probe = Probe::drafter;
       probe_split = true;
       fitter = plan::ResidencyFitter{};
+      session_host_least = 0;  // the drafter's session, from its own first attempt
       continue;
     }
     if (ok) break;
@@ -1212,6 +1219,14 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       return false;
     }
     const uint64_t shortfall = budget_.ctx_need_more;
+    if (bm_ && opened && !session_host_least) {
+      const int least_ctx = opt_.ctx_max     ? 1024
+                            : opt_.ctx_given ? initial_max_ctx
+                                             : std::min(initial_max_ctx, kMinFittedCtx);
+      const flyx_seq_layout on_gpu{least_ctx, least_ctx, attempt_tiers.method, attempt_tiers.method_arg, 0};
+      flyx_seq_size size{};
+      if (api_->seq_size(bm_, &on_gpu, &size) == 0) session_host_least = size.host;
+    }
     // Tear down partial GPU allocations before stepping down a tier and retrying.
     plans_.free(api_);
     if (bm_) {
@@ -1254,6 +1269,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
         model_ = std::move(plain);
         probe = Probe::plain;
         fitter = plan::ResidencyFitter{};  // retries as plain decoding's own load takes them
+        session_host_least = 0;
         fitted = true;
       }
     }
@@ -1267,8 +1283,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
         *err += split_for_drafter(-1);
       if (fitter.host_limited())
         *err += " Host memory limits it too: the weights that would leave the GPU need more than the " +
-                std::to_string(fitter.last_host_room() >> 20) +
-                " MiB the available RAM leaves them (less --ram-reserve and the host reservation).";
+                std::to_string(fitter.last_host_room() >> 20) + " MiB the available RAM leaves them (less --ram-reserve" +
+                (session_host_least ? ", the host reservation and the " + std::to_string(session_host_least >> 20) +
+                                          " MiB a session keeps there)."
+                                    : " and the host reservation).");
       return false;
     }
     log::warn("flyx: tight VRAM during load (%s); retrying with: %s", attempt_err.c_str(),
@@ -1318,7 +1336,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     return false;
   }
   if (full_session_.size.host > host_room()) {
-    *err = "not enough host memory for the session's K/V and checkpoints";
+    *err = "not enough host memory for the session's K/V and checkpoints (" + gb(full_session_.size.host) + ", " +
+           gb(host_room()) + " left" +
+           (resident_experts >= 0 || resident_layers >= 0 ? " beside the weights the GPU leaves there)" : ")");
     return false;
   }
   wanted_ctx_ = asked_ctx;
