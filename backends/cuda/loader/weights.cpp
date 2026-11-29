@@ -983,8 +983,12 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws) {
     const size_t per_row = K / size_t(l.values);
     const size_t row_bytes = layout.payload_row, row_scales = layout.scales_row / sizeof(uint16_t);
     const size_t file_row = per_row * size_t(l.bytes);
+    // MXFP4 blocks that take MXFP8 inputs: their E8M0 exponents, a row of them on a 16-byte stride, beside the scales
+    // or in their place (ExpertLayout)
+    const size_t e8_row = layout.e8_row;
     uint8_t* data = m_->alloc<uint8_t>(layout.payload_bytes());
-    uint16_t* scales = m_->alloc<uint16_t>(layout.scale_bytes() / sizeof(uint16_t));
+    uint16_t* scales = row_scales ? m_->alloc<uint16_t>(layout.scale_bytes() / sizeof(uint16_t)) : nullptr;
+    uint8_t* e8 = e8_row ? m_->alloc<uint8_t>(layout.e8_bytes()) : nullptr;
     auto file_at = [&](size_t r) {
       size_t row = 0;
       return static_cast<const uint8_t*>(source(r, &row)->data) + row * file_row;
@@ -993,7 +997,7 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws) {
     if (!staging_) staging_ = std::make_unique<LoadStaging>();
     LoadStaging& S = *staging_;
     const size_t scale_bytes = row_scales * sizeof(uint16_t);
-    const size_t chunk = std::max<size_t>(1, (LoadStaging::kBytes - 16) / (row_bytes + scale_bytes));
+    const size_t chunk = std::max<size_t>(1, (LoadStaging::kBytes - 32) / (row_bytes + scale_bytes + e8_row));
     const int dtype = v->dtype;
     for (size_t r0 = 0; r0 < total_rows; r0 += chunk) {
       const size_t nr = std::min(chunk, total_rows - r0);
@@ -1002,23 +1006,31 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws) {
       const double t0 = load_clock();
       CK(cudaEventSynchronize(S.slots[b].done));
       const double t1 = load_clock();
+      // the slot: the chunk's payloads, then its scales, then its exponents, each from a 16-byte boundary
       uint8_t* hp = S.slots[b].buf;
-      auto* hs = reinterpret_cast<uint16_t*>(hp + (nr * row_bytes + 15) / 16 * 16);
+      uint8_t* hs = hp + (nr * row_bytes + 15) / 16 * 16;
+      uint8_t* he = hs + (nr * scale_bytes + 15) / 16 * 16;
+      auto scales_at = [&](size_t r) { return scales ? reinterpret_cast<uint16_t*>(hs) + r * row_scales : nullptr; };
       parallel_rows(nr, [&](size_t a, size_t e) {
         if (ws.size() == 1) {  // the rows as stored, one run
-          blocks_pack(dtype, file_at(r0 + a), (e - a) * per_row, hp + a * row_bytes, hs + a * row_scales);
-          return;
+          blocks_pack(dtype, file_at(r0 + a), (e - a) * per_row, hp + a * row_bytes, scales_at(a));
+        } else {
+          for (size_t r = a; r < e; ++r) blocks_pack(dtype, file_at(r0 + r), per_row, hp + r * row_bytes, scales_at(r));
         }
-        for (size_t r = a; r < e; ++r)
-          blocks_pack(dtype, file_at(r0 + r), per_row, hp + r * row_bytes, hs + r * row_scales);
+        for (size_t r = a; e8_row && r < e; ++r) {
+          blocks_e8m0(file_at(r0 + r), per_row, he + r * e8_row);
+          std::memset(he + r * e8_row + per_row, 0, e8_row - per_row);
+        }
       });
       CK(cudaMemcpyAsync(data + r0 * row_bytes, hp, nr * row_bytes, cudaMemcpyHostToDevice, S.st));
-      CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, nr * scale_bytes, cudaMemcpyHostToDevice, S.st));
+      if (scales) CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, nr * scale_bytes, cudaMemcpyHostToDevice, S.st));
+      if (e8) CK(cudaMemcpyAsync(e8 + r0 * e8_row, he, nr * e8_row, cudaMemcpyHostToDevice, S.st));
       CK(cudaEventRecord(S.slots[b].done, S.st));
       times_.copy_s += t1 - t0;
       times_.pack_s += load_clock() - t1;
     }
     em.blk = block_mat(data, scales, v->dtype, int(total_rows), weights_[w].activations);
+    em.blk.e8 = e8;
     em.rs = upload_expert_scales();
     return experts_[ws] = em;
   }

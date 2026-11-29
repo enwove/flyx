@@ -467,6 +467,29 @@ void test_blocks() {
     CK(cudaFree(const_cast<uint8_t*>(W.data)));
     CK(cudaFree(const_cast<uint16_t*>(W.scales)));
   }
+  {  // MXFP4's E8M0 exponents, all 256 (e < 2: a subnormal scale): blocks_pack's codes with the scales or without them;
+     // its scales exact (2^(e - 128): GGML's values are twice the e2m1 codes); blocks_e8m0's bytes e, the E8M0 exponent
+     // of that scale too (its bf16 exponent field plus one, the two subnormals' from the mantissa).  The planes of
+     // experts with MXFP8 inputs (BlockMat::e8, the scales beside them where rounds take 8 bits) say the same.
+    const BlockType& bt = block_type(FLYX_DT_GGML_MXFP4);
+    const size_t bytes = size_t(flyx_block_bytes(bt.dtype));
+    std::vector<uint8_t> file = random_blocks(bt, 256);
+    for (size_t e = 0; e < 256; ++e) file[e * bytes] = uint8_t(e);
+    std::vector<uint8_t> codes(256 * 16), bare(256 * 16), e8(256);
+    std::vector<uint16_t> scales(256);
+    blocks_pack(bt.dtype, file.data(), 256, codes.data(), scales.data());
+    blocks_pack(bt.dtype, file.data(), 256, bare.data(), nullptr);
+    blocks_e8m0(file.data(), 256, e8.data());
+    bool ok = codes == bare;
+    for (int e = 0; e < 256; ++e) {
+      const uint32_t s = scales[size_t(e)], field = (s >> 7) & 0xFFu;
+      const uint32_t of_scale = field ? field + 1 : (s & 0x40u) ? 1u : 0u;
+      ok = ok && e8[size_t(e)] == e && of_scale == uint32_t(e) && from_bf16(uint16_t(s)) == std::ldexp(1.0, e - 128);
+    }
+    std::printf("  %-4s MXFP4 exponents 0..255: the codes with or without the scales, the scales 2^(e - 128), the E8M0 "
+                "plane e\n", ok ? "ok" : "FAIL");
+    g_fail += !ok;
+  }
 }
 
 // The DFlash2 drafter's Q8_0 copy of its bf16 projections (quantize_q8_0): every code and scale as the

@@ -23,15 +23,19 @@ inline size_t quant_row_bytes(size_t columns, const char* name) {
   return columns * sizeof(uint16_t);
 }
 
-// Resident planes of a MoE matrix [experts, output rows, input columns]. Scales are counted in bytes.
+// Resident planes of a MoE matrix [experts, output rows, input columns]. Scales are counted in bytes; e8_row: MXFP4
+// blocks that take MXFP8 inputs keep their E8M0 exponents (BlockMat::e8), in place of their scales where every pass
+// takes MXFP8 inputs (FLYX_ACT_MXFP8), beside them where rounds take 8-bit ones (FLYX_ACT_MXFP8_Q8).
 struct ExpertLayout {
   enum Format { bf16_rows, ggml_blocks, nvfp4 };
   Format format;
-  size_t rows, payload_row, scales_row, expert_scales;
+  size_t rows, payload_row, scales_row, expert_scales, e8_row = 0;
   size_t payload_bytes() const { return size_mul(rows, payload_row); }
   size_t scale_bytes() const { return size_mul(rows, scales_row); }
+  size_t e8_bytes() const { return size_mul(rows, e8_row); }
   size_t bytes() const {
-    return size_add(size_add(payload_bytes(), scale_bytes()), size_mul(expert_scales, sizeof(float)));
+    return size_add(size_add(size_add(payload_bytes(), scale_bytes()), e8_bytes()),
+                    size_mul(expert_scales, sizeof(float)));
   }
 };
 
@@ -48,7 +52,11 @@ inline ExpertLayout expert_layout(const flyx_weight& w, bool packed) {
   const auto lo = packed ? blocks_layout(v.dtype) : BlockLayout{};
   if (lo.values && k % lo.values == 0) {
     const size_t blocks = k / lo.values;
-    return {ExpertLayout::ggml_blocks, rows, blocks * lo.stride, blocks * lo.scales * sizeof(uint16_t), w.scale2 ? e : 0};
+    const bool mxfp4 = v.dtype == FLYX_DT_GGML_MXFP4;
+    const bool e8 = mxfp4 && (w.activations == FLYX_ACT_MXFP8 || w.activations == FLYX_ACT_MXFP8_Q8);
+    const bool scales = !mxfp4 || w.activations != FLYX_ACT_MXFP8;
+    return {ExpertLayout::ggml_blocks, rows, blocks * lo.stride, scales ? blocks * lo.scales * sizeof(uint16_t) : 0,
+            w.scale2 ? e : 0, e8 ? size_t(mxfp4_e8_pitch(int(k))) : 0};
   }
   return {ExpertLayout::bf16_rows, rows, k * sizeof(uint16_t), 0, w.scale2 ? e : 0};
 }

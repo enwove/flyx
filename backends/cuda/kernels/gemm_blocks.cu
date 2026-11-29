@@ -421,7 +421,6 @@ void blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uin
   for (size_t i = 0; i < n; ++i) {
     const uint8_t* b = file + i * size_t(l.bytes);
     uint8_t* p = payload + i * size_t(l.stride);
-    uint16_t* s = scales + i * size_t(l.scales);
     if (dtype == FLYX_DT_GGML_IQ4_XS) {  // the codes lane-major (FIQ4_XS)
       for (int G = 0; G < 8; ++G)
         for (int j = 0; j < 16; ++j) p[FIQ4_XS::lane_major(G, j)] = b[skip + 16 * G + j];
@@ -434,6 +433,8 @@ void blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uin
       std::memcpy(p, b + skip, kept);
       std::memset(p + kept, 0, size_t(l.stride) - kept);  // IQ3_S, Q3_K: 108 bytes in 112
     }
+    if (!scales) continue;
+    uint16_t* s = scales + i * size_t(l.scales);
     if (head) {  // the block's head: its scales and their bits (kHeadInScales)
       std::memcpy(s, b + s0, 2 * size_t(l.scales));
       continue;
@@ -453,6 +454,10 @@ void blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uin
     std::memcpy(s, b + s0, 2);
     if (s1 >= 0) std::memcpy(s + 1, b + s1, 2);
   }
+}
+
+void blocks_e8m0(const uint8_t* file, size_t n, uint8_t* e8) {
+  for (size_t i = 0; i < n; ++i) e8[i] = file[i * sizeof(block_mxfp4) + offsetof(block_mxfp4, e)];
 }
 
 void blocks_stage(const float* x, int ldx, int K, int rows, const Launch& L, bool q8) {

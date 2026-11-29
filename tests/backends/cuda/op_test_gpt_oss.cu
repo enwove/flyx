@@ -8,6 +8,9 @@
 
 #include "tests/backends/cuda/op_test.cuh"
 
+#include <cstdint>
+#include <stdexcept>
+
 #include "ops/activation/ref.h"
 #include "ops/attention/ref.h"
 #include "ops/dtype/ggml.h"
@@ -46,6 +49,11 @@ MoeScratch moe_scratch(int R, int top_k, int E, int H, int I) {
   msc.max_top_k = top_k;
   return msc;
 }
+void free_scratch(const MoeScratch& msc) {  // q8_a: the staging buffer's start
+  for (void* p : {static_cast<void*>(msc.pairs), static_cast<void*>(msc.tasks), static_cast<void*>(msc.n_tasks),
+                  static_cast<void*>(msc.down_buf), static_cast<void*>(msc.q8_a)})
+    CK(cudaFree(p));
+}
 
 // How the experts take their inputs: binary16 pairs (the format's own), 8 bits (FLYX_ACT_Q8), bf16 (FLYX_ACT_BF16),
 // MXFP8 (FLYX_ACT_MXFP8), or MXFP8 in passes of more than FLYX_MAX_ROWS rows and 8 bits in the others
@@ -62,10 +70,46 @@ void round_in(In in, double* row, int K) {
   else ops::round_a16h(row, K);
 }
 
+template <class T>
+T* up_plane(const std::vector<T>& v) {
+  if (v.empty()) return nullptr;
+  T* d = dev<T>(v.size());
+  CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+  return d;
+}
+
+// E MXFP4 experts [N][K] from the file's blocks raw, taking inputs as `in` says, in the planes the loader makes
+// (WeightLoader::expert_mat, ExpertLayout): the codes; the blocks' binary16 scales but where every pass takes MXFP8
+// inputs; their E8M0 exponents where passes take MXFP8 inputs.  So a kernel that read a plane the loader leaves out
+// would read address 0.
+ExpertMat expert_mat(int E, int N, int K, const std::vector<uint8_t>& raw, In in) {
+  const bool e8 = in == In::mxfp8 || in == In::mxfp8_q8, scales = in != In::mxfp8;
+  const size_t rows = size_t(E) * N, units = size_t(K / 32), pitch = size_t(mxfp4_e8_pitch(K));
+  const size_t file_row = units * size_t(flyx_block_bytes(FLYX_DT_GGML_MXFP4));
+  std::vector<uint8_t> payload(rows * units * 16), ex(e8 ? rows * pitch : 0, 0);
+  std::vector<uint16_t> sc(scales ? rows * units : 0);
+  blocks_pack(FLYX_DT_GGML_MXFP4, raw.data(), rows * units, payload.data(), scales ? sc.data() : nullptr);
+  for (size_t r = 0; e8 && r < rows; ++r) blocks_e8m0(raw.data() + r * file_row, units, ex.data() + r * pitch);
+  ExpertMat W{};
+  W.n_experts = E;
+  W.N = N;
+  W.blk = BlockMat{up_plane(payload), up_plane(sc), FLYX_DT_GGML_MXFP4, int(rows)};
+  W.blk.e8 = up_plane(ex);
+  W.blk.q8 = in == In::q8 || in == In::mxfp8_q8;
+  W.blk.bf16 = in == In::bf16;
+  W.blk.mxfp8 = in == In::mxfp8;
+  W.blk.mxfp8_q8 = in == In::mxfp8_q8;
+  return W;
+}
+void free_experts(const ExpertMat& W) {
+  for (const void* p : {static_cast<const void*>(W.blk.data), static_cast<const void*>(W.blk.scales),
+                        static_cast<const void*>(W.blk.e8)})
+    CK(cudaFree(const_cast<void*>(p)));
+}
+
 // The experts at (E, top_k, H, I), R rows, MXFP4 with inputs as `in` says.
 void moe_case(int E, int top_k, int H, int I, int R, In in) {
   const float alpha = 1.702f, limit = 7.f;
-  const bool q8 = in == In::q8 || in == In::mxfp8_q8;
   // the rounding this pass's rows take
   const In pass_in = in != In::mxfp8_q8 ? in : R > FLYX_MAX_ROWS ? In::mxfp8 : In::q8;
   seed("gpt_oss_moe", E, top_k, H, I, R, int(in));
@@ -74,13 +118,7 @@ void moe_case(int E, int top_k, int H, int I, int R, In in) {
     const std::vector<uint8_t> raw = random_blocks(bt, size_t(E) * N * (K / 32));
     f64->resize(size_t(E) * N * K);
     for (size_t i = 0; i < f64->size(); ++i) (*f64)[i] = ops::ggml::value(FLYX_DT_GGML_MXFP4, raw.data(), i);
-    out->n_experts = E;
-    out->N = N;
-    out->blk = up_blocks(FLYX_DT_GGML_MXFP4, raw, E * N);
-    out->blk.q8 = q8;
-    out->blk.bf16 = in == In::bf16;
-    out->blk.mxfp8 = in == In::mxfp8;
-    out->blk.mxfp8_q8 = in == In::mxfp8_q8;
+    *out = expert_mat(E, N, K, raw, in);
   };
   ExpertMat w_gu{}, w_dn{};
   Vec gu, dn;
@@ -97,24 +135,24 @@ void moe_case(int E, int top_k, int H, int I, int R, In in) {
     ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, false, true, 0.0, 1.0, &eidx[size_t(r) * top_k],
                    &ew[size_t(r) * top_k]);
 
-  Vec want_act(size_t(R) * top_k * I), want_y(size_t(R) * H, 0.0);
+  // The reference takes what the kernels take (the float32 rows and biases) and rounds it as they round it: the
+  // activations from the rows; the output from the activations the gate|up GEMM gave (checked against these), so that
+  // its tolerance covers the order of its sums alone, not a value at a rounding step's tie in float32 and off it in
+  // float64.
+  auto f32 = [](double v) { return double(float(v)); };
+  Vec want_act(size_t(R) * top_k * I);
   for (int r = 0; r < R; ++r) {
-    Vec xr(x.begin() + ptrdiff_t(r) * H, x.begin() + ptrdiff_t(r + 1) * H);
+    Vec xr(static_cast<size_t>(H));
+    for (int c = 0; c < H; ++c) xr[size_t(c)] = f32(x[size_t(r) * H + c]);
     round_in(pass_in, xr.data(), H);
     for (int k = 0; k < top_k; ++k) {
       const int e = eidx[size_t(r) * top_k + k];
       Vec g(size_t(2) * I);
       ops::linear_expert_f64(xr.data(), H, gu.data(), e, 2 * I, g.data());
-      Vec a(static_cast<size_t>(I));
       for (int i = 0; i < I; ++i)
-        a[size_t(i)] = ops::swiglu_oai(g[size_t(i)] + gu_b[size_t(e) * 2 * I + i],
-                                        g[size_t(I + i)] + gu_b[size_t(e) * 2 * I + I + i], alpha, limit);
-      std::copy(a.begin(), a.end(), want_act.begin() + ptrdiff_t(r * top_k + k) * I);
-      round_in(pass_in, a.data(), I);
-      Vec y(static_cast<size_t>(H));
-      ops::linear_expert_f64(a.data(), I, dn.data(), e, H, y.data());
-      for (int c = 0; c < H; ++c)
-        want_y[size_t(r) * H + c] += ew[size_t(r) * top_k + k] * (y[size_t(c)] + dn_b[size_t(e) * H + c]);
+        want_act[size_t(r * top_k + k) * I + i] =
+            ops::swiglu_oai(g[size_t(i)] + f32(gu_b[size_t(e) * 2 * I + i]),
+                            g[size_t(I + i)] + f32(gu_b[size_t(e) * 2 * I + I + i]), alpha, limit);
     }
   }
 
@@ -139,12 +177,18 @@ void moe_case(int E, int top_k, int H, int I, int R, In in) {
   const Vec unfused = down(d_act, want_act.size()), fused = down(d_fused, want_act.size());
   expect("gpt-oss experts' activation " + tag, unfused, want_act, 5e-5);
   expect("gpt-oss experts' activation fused in the GEMM, as moe_act_rows' " + tag, fused, unfused, 0.0);
-  // MXFP8: the down GEMM's inputs rounded from the float32 activations here, from float64 ones there: a value at an
-  // e4m3 tie of one is 2^-4 of itself off in the other
-  // A pass on the pass kernels: the down GEMM's 8-bit inputs round from float32 activations here, float64 ones there,
-  // a value at a step's tie in one a step off in the other (1/127 of its block's largest)
-  const double tol_y = pass_in == In::mxfp8 ? 1e-4 : pass_in == In::q8 && R > FLYX_MAX_ROWS ? 3e-4 : 5e-5;
-  expect("gpt-oss experts' output " + tag, down(d_y, want_y.size()), want_y, tol_y);
+  Vec want_y(size_t(R) * H, 0.0);
+  for (int r = 0; r < R; ++r)
+    for (int k = 0; k < top_k; ++k) {
+      const int e = eidx[size_t(r) * top_k + k];
+      Vec a(fused.begin() + ptrdiff_t(r * top_k + k) * I, fused.begin() + ptrdiff_t(r * top_k + k + 1) * I);
+      round_in(pass_in, a.data(), I);
+      Vec y(static_cast<size_t>(H));
+      ops::linear_expert_f64(a.data(), I, dn.data(), e, H, y.data());
+      for (int c = 0; c < H; ++c)
+        want_y[size_t(r) * H + c] += f32(ew[size_t(r) * top_k + k]) * (y[size_t(c)] + f32(dn_b[size_t(e) * H + c]));
+    }
+  expect("gpt-oss experts' output " + tag, down(d_y, want_y.size()), want_y, 5e-5);
   // The next block's norm in moe_down (a pass's in the weighted sum's launch: moe_weighted_sum_norm): the rows, and
   // the norm's 8-bit rows, of moe_down and rmsnorm_split after it
   if (R > FLYX_MAX_ROWS && TL.scratch->abuf_cap >= size_t(R) * H) {
@@ -242,6 +286,88 @@ void moe_case(int E, int top_k, int H, int I, int R, In in) {
                   static_cast<void*>(d_ew), static_cast<void*>(d_eidx), static_cast<void*>(d_gu),
                   static_cast<void*>(d_act), static_cast<void*>(d_fused), static_cast<void*>(d_y)})
     CK(cudaFree(p));
+  free_scratch(msc);
+  free_experts(w_gu);
+  free_experts(w_dn);
+}
+
+// Whether two device arrays of n floats hold the same bits.
+void expect_bits(const std::string& what, const float* a, const float* b, size_t n) {
+  CK(cudaDeviceSynchronize());
+  std::vector<float> x(n), y(n);
+  CK(cudaMemcpy(x.data(), a, n * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(y.data(), b, n * 4, cudaMemcpyDeviceToHost));
+  size_t diff = 0;
+  for (size_t i = 0; i < n; ++i) diff += std::memcmp(&x[i], &y[i], 4) != 0;
+  std::printf("  %-4s %-48s %zu of %zu differ\n", diff ? "FAIL" : "ok", what.c_str(), diff, n);
+  g_fail += diff != 0;
+}
+
+// A pass of R rows on the experts at (E, top_k, H, I) with MXFP8 inputs, on the tiles of `tile` rows its rows an expert
+// take (moe_mxfp4_mxfp8_pass_rows): every output the bits of passes of 17 rows (the smallest tiles) over the same
+// rows, the fused activation that of moe_act_rows on gate|up apart (its tiles of its own), and the down GEMM's output
+// with its inputs staged by the gate|up GEMM that of staging them.  No float64 here: test_gpt_oss's smaller cases check
+// the 17-row passes against it, and its cases at H = I = 576 the 64- and 128-row tiles over several spans.
+void moe_tiles_case(int E, int top_k, int H, int I, int R, In in, int tile) {
+  seed("gpt_oss_moe_tiles", E, top_k, H, I, R, int(in));
+  const int picked = moe_mxfp4_mxfp8_pass_rows(R * top_k, E);
+  std::printf("  %-4s %d rows of %d experts, %d an expert: tiles of %d rows (%d)\n", picked == tile ? "ok" : "FAIL", R,
+              E, R * top_k / E, tile, picked);
+  g_fail += picked != tile;
+  const BlockType& bt = block_type(FLYX_DT_GGML_MXFP4);
+  const ExpertMat w_gu = expert_mat(E, 2 * I, H, random_blocks(bt, size_t(E) * 2 * I * (H / 32)), in);
+  const ExpertMat w_dn = expert_mat(E, H, I, random_blocks(bt, size_t(E) * H * (I / 32)), in);
+  const Vec x = randv(size_t(R) * H, 0.02);
+  const Vec gu_b = randv(size_t(E) * 2 * I, 1.0), dn_b = randv(size_t(E) * H, 1.0);
+  const Vec logits = randv(size_t(R) * E, 1.0);
+  std::vector<int> eidx(size_t(R) * top_k);
+  Vec ew(size_t(R) * top_k);
+  for (int r = 0; r < R; ++r)
+    ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, false, true, 0.0, 1.0, &eidx[size_t(r) * top_k],
+                   &ew[size_t(r) * top_k]);
+  float *d_x = up(x), *d_gub = up(gu_b), *d_dnb = up(dn_b), *d_ew = up(ew);
+  int* d_eidx = dev<int>(eidx.size());
+  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  const size_t n_act = size_t(R) * top_k * I, n_y = size_t(R) * H;
+  float *d_act = dev<float>(n_act), *d_y = dev<float>(n_y), *d_act1 = dev<float>(n_act), *d_y1 = dev<float>(n_y);
+  float *d_gu = dev<float>(size_t(R) * top_k * 2 * I), *d_act2 = dev<float>(n_act), *d_y2 = dev<float>(n_y);
+  MoeScratch msc = moe_scratch(R, top_k, E, H, I);
+  const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, d_gub};
+  const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_act, I, &msc, TL);
+  moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL, nullptr, grouped, d_dnb);
+  const int R2 = FLYX_MAX_ROWS + 1;
+  for (int r = 0; r < R; r += R2) {  // R a multiple of 17
+    float* a1 = d_act1 + size_t(r) * top_k * I;
+    const int g1 = moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, R2, top_k, I, H, act, true,
+                               a1, I, &msc, TL);
+    moe_down(a1, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, R2, top_k, H, I, d_y1 + size_t(r) * H,
+             H, false, &msc, TL, nullptr, g1, d_dnb);
+  }
+  moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, false, d_gu, 2 * I, &msc, TL);
+  moe_act_rows(d_gu, 2 * I, I, act, d_eidx, d_act2, I, R * top_k, 0);
+  const std::string tag = "E " + std::to_string(E) + " k " + std::to_string(top_k) + " H " + std::to_string(H) +
+                          " I " + std::to_string(I) + " R " + std::to_string(R) + in_name(in) + ", tiles of " +
+                          std::to_string(picked) + " rows";
+  expect_bits("gpt-oss experts' activation as passes of 17 rows " + tag, d_act, d_act1, n_act);
+  expect_bits("gpt-oss experts' output as passes of 17 rows " + tag, d_y, d_y1, n_y);
+  expect_bits("gpt-oss experts' activation as moe_act_rows' " + tag, d_act, d_act2, n_act);
+  if (moe_mxfp4_act8_staged(w_gu, R, TL)) {
+    uint8_t* d_as = dev<uint8_t>(n_act * 2 + 64);  // values, scales, and the words the down pass reads past them
+    CK(cudaMemset(d_act2, 0xFF, n_act * sizeof(float)));  // NaN: never read
+    const int gs =
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_act2, I, &msc, TL, false, nullptr, d_as);
+    moe_down(d_act2, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y2, H, false, &msc, TL, nullptr, gs, d_dnb, d_as);
+    expect_bits("gpt-oss experts' output, activations staged by the gate|up GEMM, " + tag, d_y, d_y2, n_y);
+    CK(cudaFree(d_as));
+  }
+  for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_gub), static_cast<void*>(d_dnb),
+                  static_cast<void*>(d_ew), static_cast<void*>(d_eidx), static_cast<void*>(d_act),
+                  static_cast<void*>(d_y), static_cast<void*>(d_act1), static_cast<void*>(d_y1),
+                  static_cast<void*>(d_gu), static_cast<void*>(d_act2), static_cast<void*>(d_y2)})
+    CK(cudaFree(p));
+  free_scratch(msc);
+  free_experts(w_gu);
+  free_experts(w_dn);
 }
 
 // One head's attention as the engine runs a round's rows: the rows at positions base .. base + R - 1 over a cache
@@ -733,6 +859,34 @@ void yarn_case() {
     CK(cudaFree(p));
 }
 
+// The MXFP8 kernels refuse experts without their blocks' E8M0 exponents (BlockMat::e8, as a load that kept them
+// apart would leave them) before they launch anything: none of the pointers here is read.
+void mxfp8_without_e8_case() {
+  const auto* fake = reinterpret_cast<const uint8_t*>(uintptr_t(256));
+  ExpertMat W{};
+  W.n_experts = 4;
+  W.N = 64;
+  W.blk = BlockMat{fake, nullptr, FLYX_DT_GGML_MXFP4, 4 * 64};
+  W.blk.mxfp8 = true;
+  const MoeScratch sc{};
+  auto refused = [](const char* what, auto&& call) {
+    bool ok = false;
+    try {
+      call();
+    } catch (const std::runtime_error& e) {
+      ok = std::strstr(e.what(), "BlockMat::e8") != nullptr;
+    }
+    std::printf("  %-4s %s refuses experts without their E8M0 exponents\n", ok ? "ok" : "FAIL", what);
+    g_fail += !ok;
+  };
+  refused("moe_mxfp4_mxfp8_mma", [&] {
+    moe_mxfp4_mxfp8_mma(false, true, 16, fake, fake, W, 64, 64, 64, sc, 1, 2, MoeAct{}, nullptr, 64, TL);
+  });
+  refused("moe_mxfp4_mxfp8_pass", [&] {
+    moe_mxfp4_mxfp8_pass(false, true, 16, fake, fake, W, 64, 64, 64, sc, 1, 2, MoeAct{}, nullptr, 64, TL);
+  });
+}
+
 // More (row, expert) pairs than gridDim.y's 65,535 (8200 rows of 8 experts): moe_act_rows after the unfused gate | up
 // GEMM gives the activations the fused GEMM does, bit for bit.
 void act_rows_pairs_case() {
@@ -769,6 +923,8 @@ void act_rows_pairs_case() {
   for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_gub), static_cast<void*>(d_eidx),
                   static_cast<void*>(d_gu), static_cast<void*>(d_act), static_cast<void*>(d_fused)})
     CK(cudaFree(p));
+  free_scratch(msc);
+  free_experts(w_gu);
 }
 
 }  // namespace
@@ -785,8 +941,22 @@ void test_gpt_oss() {
     }
     moe_case(4, 2, 64, 96, 100, in);  // 50 rows an expert: the 8-bit and MXFP8 passes' middle tiles
     moe_case(4, 2, 64, 96, 300, in);  // 150 rows an expert: 8-bit and MXFP8 passes' widest tiles, bf16's of 64
+    // a last span of one unit: down's K of 160 (5 units) on the MXFP8 passes' widest tiles (spans of 4), K of 288 (9)
+    // on their middle ones (spans of 8)
+    moe_case(4, 2, 64, 160, 300, in);
+    moe_case(4, 2, 288, 288, 100, in);
+    // K of 576 (18 units) over several spans of each tile: 20, 50 and 150 rows an expert
+    for (int R : {40, 100, 300}) moe_case(4, 2, 576, 576, R, in);
     if (in == In::bf16) moe_case(4, 2, 128, 96, 340, in);  // 170: bf16's widest, a tile's K over two stages
     for (int R : {1, 3, 40}) moe_case(32, 4, 2880, 2880, R, in);  // gpt-oss-20b's experts
+    // gpt-oss-120b's 128 experts: a round; passes of 9 rows an expert and (the pass kernels') 75 (MXFP8: tiles of 16
+    // and of 128 rows)
+    for (int R : {3, 300}) moe_case(128, 4, 64, 96, R, in);
+    if (in != In::a16h) moe_case(128, 4, 64, 96, 2400, in);
+    // ... in passes on each tile shape: 17, 34 and 102 rows an expert (tiles of 16, 64 and 128 rows)
+    if (in == In::mxfp8 || in == In::mxfp8_q8)
+      for (auto [R, tile] : {std::pair{136, 16}, {272, 64}, {816, 128}}) moe_tiles_case(32, 4, 2880, 2880, R, in, tile);
+    if (in == In::mxfp8) mxfp8_without_e8_case();
   }
   act_rows_pairs_case();
   // Rounds and prefills, with and without sinks, the grouped kernel's 8 heads of 64 a KV head, and a sliding window of

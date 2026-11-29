@@ -40,9 +40,11 @@ Key execution properties:
 
 A row gets the same bits in a round of any width (so speculation never changes the output) and in a prefill pass of more than 16 rows whatever its length (so a reused prompt prefix continues as a fresh prefill does where the passes past it are longer than 16 rows; a pass of 16 rows or fewer computes as a round: [contract K](design/numerics.md#bits-that-must-agree)); prefill and rounds agree within float32 sums, or within their inputs' rounding where they differ (`nvfp4/bf16`, `mxfp8/q8`).
 
+`MXFP4` experts on the GPU, a block of 32 weights (17 bytes in the file): its 16 bytes of codes and its scale, as a bf16 number (2 bytes: `q8`, `bf16`, `exact`), as its E8M0 exponent (a byte, on rows padded to 16 bytes: `mxfp8`), or both (`mxfp8/q8`: its rounds read the one, its prefill passes the other). gpt-oss-20b's experts take 10.75 GB, 10.19 GB and 11.39 GB that way (10.15 GB in the file), gpt-oss-120b's 64.5 GB, 61.2 GB and 68.3 GB (60.9 GB). `bf16` and `mxfp8` inputs need the experts packed: the option `blocks=bf16` (bf16 weights, float32 inputs) is refused with them.
+
 Beside the linears:
 
-- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) where under 32 GB of GPU memory remain after the weights, binary16 above that and on Llama models.
+- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) where under 32 GB of GPU memory remain after the weights (their size in the file), binary16 above that and on Llama models.
 - **Residual stream:** float32; bf16 in prefill passes of stacks whose every residual add is a W4A4 GEMM.
 - **GDN recurrence:** chunked prefill with bf16 products on sm_86, 89, 120 and 121; float32 elsewhere and in rounds.
 - **LoRA adapters:** bf16 weights, float32 inputs and sums.

@@ -192,6 +192,10 @@ void apply_env_aliases(BackendOptions* o, EnvLookup lookup = nullptr);
 // The options a load runs with: those environment spellings, then `text` (FLYX_BACKEND_OPTIONS and --backend-opt),
 // which overrides them.
 bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvLookup lookup = nullptr);
+// The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): MXFP4 experts alone, kept
+// packed (BackendOptions::packed_blocks), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and the block-scaled
+// ones (moe_mxfp4_mxfp8.cu, sm_120) take; refused here otherwise rather than computed another way.
+bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err);
 
 // runtime/device_stats.cpp: NVML figures of the device probe() chose.
 void remember_device(int device);

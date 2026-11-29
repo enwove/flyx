@@ -502,7 +502,7 @@ void gemm_fp8_skinny(const float* x, int ldx, const uint8_t* W, const float* RS,
 // in a plane of their own.  blocks_pack lays the file's blocks out that way.
 struct BlockMat {
   const uint8_t* data = nullptr;    // [rows * K / values] payloads
-  const uint16_t* scales = nullptr; // their binary16 scales
+  const uint16_t* scales = nullptr; // their binary16 scales (null on MXFP4 experts with MXFP8 inputs alone: e8)
   int dtype = 0;
   int rows = 0;
   bool q8 = false;                  // every pass takes its inputs in 8 bits (FLYX_ACT_Q8)
@@ -510,6 +510,8 @@ struct BlockMat {
   bool mxfp8 = false;                 // ... in MXFP8 (FLYX_ACT_MXFP8; MXFP4 experts on sm_120a, moe_mxfp4_mxfp8.cu)
   bool mxfp8_q8 = false;              // MXFP8 in passes of more than FLYX_MAX_ROWS rows, 8 bits in the others
                                     // (FLYX_ACT_MXFP8_Q8)
+  const uint8_t* e8 = nullptr;      // mxfp8, mxfp8_q8: the blocks' E8M0 exponents, rows of mxfp4_e8_pitch(K) bytes
+                                    // (blocks_e8m0), which the MXFP8 kernels read (moe_mxfp4_mxfp8.cu)
 };
 // Builds the device tables the decoders read (ggml's codebooks as selectors
 // of their rows' magnitudes, bit fields and scales as binary16), once per
@@ -519,8 +521,10 @@ struct BlockMat {
 void blocks_init();
 // Whether the kernels take a [N, K] weight of this type (a GGML block type, rows of whole blocks).
 bool blocks_supported(int dtype, int K);
-// Host: n blocks as the file stores them -> their payloads and scales.
+// Host: n blocks as the file stores them -> their payloads and scales (scales null: the payloads alone).
 void blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uint16_t* scales);
+// Host: n MXFP4 blocks as the file stores them -> their E8M0 exponents, a byte each (BlockMat::e8's rows).
+void blocks_e8m0(const uint8_t* file, size_t n, uint8_t* e8);
 // y[r, n] (=|+=) sum_k a(x)[r, k] W[n, k] with W's exact weights, a(x) the
 // rows as the kernels hold them: rounded to bf16, then binary16 over a power
 // of two per row (ops/linear/ref.h: linear_a16h).  Any number of rows (1..16:
@@ -2095,14 +2099,15 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
 // MXFP4 experts with MXFP8 inputs (FLYX_ACT_MXFP8) on sm_120a's block-scaled tensor cores (moe_mxfp4_mxfp8.cu; a stub
 // where sm_120 is not built): whether this device runs them, and the expert GEMM over the tasks sc holds (grouped by
 // moe_gate_up / moe_down, bm rows a task: moe_mxfp4_bm) of the inputs xa (e4m3 [rows][K]) with their scales xs (ue8m0
-// [rows][K/32]): is_down the down projection (to sc's down_buf), else gate | up, fuse_act its activation.
+// [rows][K/32]): is_down the down projection (to sc's down_buf), else gate | up, fuse_act its activation.  The
+// weights' exponents from W.blk.e8 (this kernel's and the passes' below).
 bool moe_mxfp4_mxfp8_supported();
 void moe_mxfp4_mxfp8_mma(bool fuse_act, bool is_down, int bm, const uint8_t* xa, const uint8_t* xs, const ExpertMat& W,
                          int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact,
                          float* out, int ld_out, const Launch& L);
 // The same products for a prefill pass (more than FLYX_MAX_ROWS rows): one float32 sum an output in K's order, every
 // tile shape the same bits (within float32 sums of the rounds' kernel above); the rows a task by the rows an expert
-// has (moe_mxfp4_mxfp8_pass_rows), the tasks grouped so.
+// has (moe_mxfp4_mxfp8_pass_rows), the tasks grouped so; offsets in 32 bits (kernel_limits).
 // oq, os (gate|up with its activation alone, I_or_H % 32 == 0): the activations staged for the down pass as
 // k_moe_stage_mxfp8 stages them (e4m3 codes [pairs][I_or_H], ue8m0 exponents [pairs][I_or_H / 32]), in place of out.
 void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* xa, const uint8_t* xs,

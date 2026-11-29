@@ -520,17 +520,21 @@ bool moe_mxfp4_bf16_act_staged(const ExpertMat& W, int rows, const Launch& L) {
   return W.packed() && W.blk.dtype == FLYX_DT_GGML_MXFP4 && W.blk.bf16 && rows > FLYX_MAX_ROWS && !L.round_rows;
 }
 
-// The pass kernels' rows a task by the rows an expert averages (RTX PRO 6000, gpt-oss-20b's experts, gate|up and down
-// in us: bf16 at 96 rows an expert 869 with 32-row tasks against 917 with 64; at 128 rows 963 with 64 against 995 with
-// 128 and 1,107 with 32; at 192 rows 1,149 with 128 against 1,206 with 64.  MXFP8 at 18 rows 346 with 16 against 372
-// with 64; at 32 rows 399 with 64 against 442 with 16; at 128 rows 764 with 128 against 916 with 64).  Either kernel
-// gives every shape the same bits.
+// The pass kernels' rows a task by the rows an expert averages (RTX PRO 6000 Server, gpt-oss-20b's experts).  us of
+// the gate|up pass writing the down GEMM's inputs and the down pass, routing uniform at random (cuda_bench moe_pass
+// MODE 32 N): bf16 at 96 rows an expert 885 with 32-row tasks against 931 with 64; at 128 rows 976 with 64 against
+// 1,016 with 128 and 1,151 with 32; at 192 rows 1,135 with either 64 or 128.  MXFP8 at 16 rows 322 with 16 against 352
+// with 64; at 80 rows 503 with 128 against 556 with 64.  In between, prefill ms by the prompts' own routing (flyx bench
+// --activations mxfp8 -n 1 --no-spec): docs/benchmarks.md section 3's six sets' 26 prompts of 160 to 199 tokens (20 to
+// 25 rows an expert) 335.1 in all with 64 against 349.2 with 16; GSM8K's prompts end to end cut at 560 tokens (70 rows)
+// 18.9 with 64 against 20.0 with 128.  The uniform routing puts both crossovers elsewhere (at 24 rows 348 with 16
+// against 360 with 64, at 72 rows 497 with 128 against 530 with 64).  Either kernel gives every shape the same bits.
 
 int moe_mxfp4_bf16_pass_rows(int pairs, int n_experts) {
   return pairs <= 112 * n_experts ? 32 : pairs <= 160 * n_experts ? 64 : 128;
 }
 int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts) {
-  return pairs <= 24 * n_experts ? 16 : pairs <= 96 * n_experts ? 64 : 128;
+  return pairs <= 20 * n_experts ? 16 : pairs <= 72 * n_experts ? 64 : 128;
 }
 
 void moe_mxfp4_bf16_mma(bool fuse_act, bool is_down, int bm, const bf16* xa, const ExpertMat& W, int N_work, int I_or_H,

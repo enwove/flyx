@@ -637,10 +637,7 @@ bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err) {
   return true;
 }
 
-// The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): MXFP4 experts alone,
-// which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and the block-scaled ones (moe_mxfp4_mxfp8.cu, sm_120) take;
-// refused here otherwise rather than computed another way.
-bool mxfp4_inputs(const flyx_model_desc& desc, std::string* err) {
+bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err) {
   for (int i = 0; i < desc.n_weights; ++i) {
     const flyx_weight& w = desc.weights[i];
     const bool mxfp8 = w.activations == FLYX_ACT_MXFP8 || w.activations == FLYX_ACT_MXFP8_Q8;
@@ -648,6 +645,9 @@ bool mxfp4_inputs(const flyx_model_desc& desc, std::string* err) {
     const char* what = w.activations == FLYX_ACT_BF16 ? "bf16" : "MXFP8";
     if (w.t->dtype != FLYX_DT_GGML_MXFP4 || w.t->ndim != 3)
       return *err = std::string(w.t->name) + ": " + what + " inputs on CUDA are MXFP4 experts' alone", false;
+    if (!packed_blocks)
+      return *err = std::string(w.t->name) + ": " + what + " inputs on MXFP4 experts kept packed alone (the option "
+                    "blocks=bf16 decodes them, whose kernels take float32 inputs)", false;
     if (mxfp8 && !moe_mxfp4_mxfp8_supported())
       return *err = "MXFP8 inputs need block-scaled tensor cores this device or build does not have (sm_120)", false;
   }
@@ -744,7 +744,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         m->ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
         break;
       }
-    if (!mxfp4_inputs(*desc, &err)) return fail(err);
+    if (!mxfp4_inputs(*desc, m->opt.packed_blocks, &err)) return fail(err);
     if (m->opt.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
       // free after the weights the memory is not missed, and a prefill pass reads its rows faster on the GPU (the

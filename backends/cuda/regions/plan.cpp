@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdint>
 
 namespace flyx::cuda {
 
@@ -133,9 +134,9 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
 }
 
 // The kernels' hard limits on a model description, before the load allocates anything (supported() checks the bound
-// blocks again): MoE routing (moe_route), the AttnRes bank's depth (row_needs: max_bank, which attn_res_mix and
-// shortconv_res_mix_norm read with the current state), the ShortConvs' taps.  Counts in 64 bits: a description's
-// int32 fields can multiply past an int.
+// blocks again): MoE routing (moe_route), the MXFP8 expert passes' 32-bit offsets, the AttnRes bank's depth
+// (row_needs: max_bank, which attn_res_mix and shortconv_res_mix_norm read with the current state), the ShortConvs'
+// taps.  Counts in 64 bits: a description's int32 fields can multiply past an int.
 bool kernel_limits(const flyx_model_desc& d, std::string* why) {
   auto no = [&](const std::string& w) { return *why = w, false; };
   if (d.n_blocks < 0 || (d.n_blocks > 0 && !d.blocks)) return no("a model description without its blocks");
@@ -165,6 +166,20 @@ bool kernel_limits(const flyx_model_desc& d, std::string* why) {
       if (e.post_conv >= 0 && (e.conv < 2 || e.conv > 64))
         return no("MoE block " + std::to_string(i) + ": ShortConv of " + std::to_string(e.conv) +
                   " taps, where the CUDA kernels take 2..64");
+      // MXFP4 experts with MXFP8 inputs: the pass kernels' 32-bit offsets (moe_mxfp4_mxfp8_pass) into the experts'
+      // codes (gate|up's E x 2 I rows of H / 2 bytes, as many as down's) and into the rows a prefill pass stages for
+      // them (gate|up's of H bytes, top_k as many of I for down)
+      bool mxfp8 = false;
+      for (int w : {e.gate_up, e.gate, e.up, e.down})
+        mxfp8 = mxfp8 || (w >= 0 && w < d.n_weights && (d.weights[w].activations == FLYX_ACT_MXFP8 ||
+                                                        d.weights[w].activations == FLYX_ACT_MXFP8_Q8));
+      const int64_t plane = int64_t(e.inter) * e.hidden;  // n_experts: at most kMoeRouteMaxExperts (above)
+      const int64_t codes = plane > INT64_MAX / kMoeRouteMaxExperts ? INT64_MAX : plane * e.n_experts;
+      const int64_t staged = int64_t(kMaxPrefillRows) * std::max<int64_t>(e.hidden, int64_t(e.top_k) * e.inter);
+      if (mxfp8 && std::max(codes, staged) > int64_t(UINT32_MAX))
+        return no("MoE block " + std::to_string(i) + ": MXFP8 inputs on experts of " + std::to_string(codes) +
+                  " bytes of codes, " + std::to_string(staged) + " of a prefill pass's staged rows: past the kernels' "
+                  "32-bit offsets");
     } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
       const flyx_rel_attn_block& r = b.rel_attn;
       if (r.d_rel < 1 || r.d_rel > 1024) return no("CUDA relative attention width must be in 1..1024");
