@@ -410,6 +410,11 @@ within 0.5% of this table's. Against the plugin at 15 drafts flyx is 1.4-6.1% fa
 with widths chosen every round), at about the same tokens a round: its round is shorter. Every flyx answer is plain decoding's; SGLang's speculative answers were
 its own plain decoding's in 8 of the 30 GSM8K prompts (`--same-as` a run of the server without `--speculative-*`).
 
+This GPU's table (`backends/cuda/variants/sm120/tables/rtxpro6000.toml`, `cuda_bench tune gemm` on the four bf16 GEMMs
+Qwen3-8B runs, on bf16 inputs) gives them rules of their own at 1..16 rows, bit-identical configurations: q|k|v,
+attention out, mlp gate|up and mlp down read 1416, 1360, 1507 and 1431 GB/s at 1 row and 1354, 1327, 1447 and 1334 at 16
+(the mlp down from 9 rows with each column tile's chunks split among four blocks).
+
 ### EAGLE-4 on Qwen3.8-27B BF16 against SGLang's EAGLE-4 (RTX PRO 6000 Server Edition)
 
 One RTX PRO 6000 Blackwell Server Edition (96 GB, 600 W, driver `620.70.06`, a Modal instance; flyx built with
