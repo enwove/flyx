@@ -69,7 +69,7 @@ Refused, with the file named: a width or vocabulary other than the target's (whe
 - **F8_E4M3 (type 43):** Held as bf16, each value times its `NAME.scale` rounded once, and executed as bf16 weights.
 - **A stack of several formats:** Linears that share an input run as one GEMM of their stacked rows (a gated delta net's qkv, z, b and a). Where quantizers keep the two small gate projections (`ssm_beta`, `ssm_alpha`: one row a value head) in another format than the rest (ISTA-DASLab's GSQ-RCO files: BF16 beside IQ3 blocks; cdiamond's NVFP4 file: NVFP4 beside Q5_K; waseigo's and prithivMLmods': BF16 beside NVFP4), the stack takes the format of most of its weights and the others are quantized into it at load: `Q8_0` blocks beside GGML blocks, NVFP4 planes with their own row scales beside NVFP4 (`WeightLoader::lin_stack`). What that rounding costs: [numerics](numerics.md#against-llamacpp).
 - **Host-resident embeddings:** When untied from the head, `embed_blocks` reads packed embedding rows directly from host memory over PCIe (`--backend-opt embed=gpu` uploads to VRAM).
-- **Reference backend (`cpu_ref`):** Decodes block weights to float64 via `ops/dtype/ggml.h` and applies identical input rounding (`linear_a8` / `linear_a16h` / `linear_a4`).
+- **Reference backend (`cpu_ref`):** Decodes block weights to float64 via `ops/dtype/ggml.h` and applies identical input rounding (`linear_a8` / `linear_a16h` / `linear_a4`), and reads what the device holds where it holds weights otherwise than the file: a stack's members quantized into its format, `F8_E4M3` rounded to bf16.
 
 ---
 

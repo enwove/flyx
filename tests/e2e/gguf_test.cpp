@@ -1101,8 +1101,8 @@ void tier_mixes(const std::string& dir, const std::string& backend) {
     const int near = forced_agreement(*ref, prompt, model);  // 27 to 29 (unscaled: 0)
     check(near >= 24, std::string(name) + ": teacher forced, the float32 model's tokens at " + std::to_string(near) +
                           " of 32 places");
-    // Mixed in a stack, the kernels' formats differ from the file's (the gates quantized into the stack's): teacher
-    // forced as the quantization cases above.
+    // The gates quantized into their stack's format, by both backends alike (cpu_ref as lin_stack): teacher forced as
+    // the quantization cases above, where an 8-bit group's rounding may part near ties.
     const auto want = tokens_of(*ref, prompt, 32);
     for (int chunk : {16, 64}) {
       const int agree =
