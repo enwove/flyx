@@ -203,13 +203,23 @@ bool Generation::start() {
   prefill_epoch_ = e_->generation_epoch();
   std::string err;
   fresh_ = fresh_passes();
-  int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
+  // A live state a prefill stopped between passes left serves the reads at or past Session::live_reads() only: this
+  // prompt continues it where its own first read past it is one of those (one that ends at the live state reads it
+  // there, as its head replayed from it would: Session::prepare).
+  auto serves = [&] {
+    const int live = s_->state_pos();
+    return s_->live_reads() <= live || (live < n_ && plan(live) >= s_->live_reads());
+  };
+  live_ok_ = serves();
+  int reused = s_->prepare(prompt, &result_.reuse, &err, media, live_ok_, true, fresh_);
   if (reused < 0) return fail(err, true);
   // The request's plan (Engine::plan_boundary), its prefix reuse known: before its request boundary opens, as the
   // backend moves expert residency at quiescence alone.  Its time counts in the request's, the first token's too.
+  // The state it moved (Session::relayout) serves the reads it served where it is where it was, else every read.
   if (e_->plan_boundary(*s_, req_, reused, &result_.plan_note)) {
     if (!s_->seq()) return fail("the request's plan left the session no sequence (" + s_->init_error() + ")", false);
-    reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
+    live_ok_ = serves();
+    reused = s_->prepare(prompt, &result_.reuse, &err, media, live_ok_, true, fresh_);
     if (reused < 0) return fail(err, true);
   }
   result_.plan = e_->plan_facts(s_->plan());
@@ -220,7 +230,11 @@ bool Generation::start() {
 
 bool Generation::admit(bool wait) {
   std::string loan_note;
-  const auto opened = e_->open_request(*s_, pos_, n_, wait, &prefill_loaned_, &loan_note);
+  // A live state a stopped prefill left, whose reads it limited (Session::live_reads: it continues where this prompt's
+  // first read past it is at or past them, start()'s serves), runs the session's own passes, whose reads that was
+  // judged by: a prefill loan's wider ones take their checkpoints elsewhere.
+  const bool lend = s_->live_reads() <= pos_;
+  const auto opened = e_->open_request(*s_, pos_, n_, lend, wait, &prefill_loaned_, &loan_note);
   if (!opened) {
     if (wait) os::sleep_us(1000);
     return false;
@@ -238,12 +252,6 @@ bool Generation::admit(bool wait) {
   if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
     return fail(std::string("set_reply: ") + api_->last_error(), true);
 
-  // The rest of the prompt goes in passes cut at the checkpoint positions
-  // (the last two message boundaries past the reused part); the last pass
-  // chooses the first token when a reply is requested. Cuts and pass ends sit on multiples of the
-  // backend's prefill alignment, so every pass after the first starts where a
-  // fresh prefill would reproduce it bit for bit (numerics.md: K); a
-  // checkpoint at a message boundary keeps the boundary before it.  The passes: prefill_passes.h.
   const int align = e_->prefill_align();
   keep_ = req_.keep_checkpoint >= 0 ? req_.keep_checkpoint / align * align : -1;
   if (keep_ >= 0 && vision::inside_media_span(req_.media_spans, keep_)) keep_ = -1;
@@ -278,7 +286,7 @@ bool Generation::admit(bool wait) {
       return true;
     }
     std::string err;
-    reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/false, fresh_);
+    reused = s_->prepare(prompt, &result_.reuse, &err, media, live_ok_, /*allow_replay=*/false, fresh_);
     if (reused < 0) return fail(err, true);
     if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
       return fail(std::string("set_reply: ") + api_->last_error(), true);
@@ -287,22 +295,36 @@ bool Generation::admit(bool wait) {
   result_.usage.reused_tokens = reused;
   shadow_begin(reused);
   if (req_.on_prefill) req_.on_prefill(reused, n_);
+  plan(reused);
+  pass_ = 0;
+  pos_ = reused;
+  phase_ = Phase::kPrefill;
+  return true;
+}
+
+int Generation::plan(int from) {
+  // The rest of the prompt goes in passes cut at the checkpoint positions
+  // (the last two message boundaries past the reused part); the last pass
+  // chooses the first token when a reply is requested. Cuts and pass ends sit on multiples of the
+  // backend's prefill alignment, so every pass after the first starts where a
+  // fresh prefill would reproduce it bit for bit (numerics.md: K); a
+  // checkpoint at a message boundary keeps the boundary before it.  The passes: prefill_passes.h.
+  from_ = from;
+  const int align = e_->prefill_align();
+  cuts_.clear();
   for (int32_t at : req_.checkpoints) {
     // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
     // that the conversation ends where the prompt does.  No pass is cut there; prefill() keeps the last pass's start.
     if (at == n_) ends_at_boundary_ = true;
     at = at / align * align;
-    if (at > reused && at < n_ && !vision::inside_media_span(req_.media_spans, at)) cuts_.push_back(at);
+    if (at > from && at < n_ && !vision::inside_media_span(req_.media_spans, at)) cuts_.push_back(at);
   }
   std::sort(cuts_.begin(), cuts_.end());
   cuts_.erase(std::unique(cuts_.begin(), cuts_.end()), cuts_.end());
   if (cuts_.size() > 2) cuts_.erase(cuts_.begin(), cuts_.end() - 2);
-  passes_ = prefill_passes(pass_cuts(reused));
-  pass_ = 0;
+  passes_ = prefill_passes(pass_cuts(from));
   plan_reads();
-  pos_ = reused;
-  phase_ = Phase::kPrefill;
-  return true;
+  return *std::upper_bound(reads_.begin(), reads_.end(), from);
 }
 
 PassCuts Generation::pass_cuts(int from) const {
@@ -361,7 +383,7 @@ FreshPasses Generation::fresh_passes() const {
 // inserting a short pass here could change the math.  Before the first pass, the reused state can come directly from
 // decode and must not become a restorable prefill checkpoint.
 Session::Anchor Generation::anchor_at(const PrefillPass& p) const {
-  if (p.begin <= result_.usage.reused_tokens) return Session::Anchor::None;
+  if (p.begin <= from_) return Session::Anchor::None;
   const auto mark = std::lower_bound(req_.cache_prefixes.begin(), req_.cache_prefixes.end(), p.begin);
   if (p.begin <= req_.system_end && req_.system_end < p.end) return Session::Anchor::System;
   if ((mark != req_.cache_prefixes.end() && *mark < p.end) ||
@@ -378,14 +400,14 @@ Session::Anchor Generation::anchor_at(const PrefillPass& p) const {
 // restorable prefill checkpoint.
 bool Generation::before_last(const PrefillPass& p) const {
   return (req_.prefill_only || ends_at_boundary_) && p.end == n_ && n_ % e_->prefill_align() == 0 &&
-         p.begin > result_.usage.reused_tokens;
+         p.begin > from_;
 }
 
 // The last pass of a round's rows or fewer where the engine's passes (or its prefill loan's) are longer (alignment
 // 1): its start, past the reused state, may be its round tail's, which keeps a checkpoint there (prefill()).
 bool Generation::tail_pass(const PrefillPass& p) const {
   return p.end == n_ && p.end - p.begin <= FLYX_MAX_ROWS && e_->prefill_align() == 1 &&
-         e_->active_prefill_chunk(*s_) > FLYX_MAX_ROWS && p.begin > result_.usage.reused_tokens;
+         e_->active_prefill_chunk(*s_) > FLYX_MAX_ROWS && p.begin > from_;
 }
 
 bool Generation::prefill(bool wait) {
@@ -396,7 +418,11 @@ bool Generation::prefill(bool wait) {
     if (vision::inside_media_span(req_.media_spans, pos_)) {
       s_->reset_after_error();
     } else {
-      s_->advanced(prompt, pos_, media);
+      // A read before told_ that reaches back past pos_ (one before pos_ + reach_) may take in what the passes left
+      // out (prefill_reads), and one before live_reads() what the state they continued lacks: a later prompt
+      // continues this one from a read at or past both.
+      const int reads = told_ > pos_ ? std::min(pos_ + reach_, told_) : 0;
+      s_->advanced(prompt, pos_, media, std::max(s_->live_reads(), reads));
       if (checkpoint_due_)
         s_->take_checkpoint(prompt, pos_, due_keep_, Session::Anchor::None, false, media);
     }
@@ -454,7 +480,7 @@ bool Generation::prefill(bool wait) {
     anchor = Session::Anchor::Prefix;  // the disk anchor the prompt's end would have been
   if (checkpoint_due_ || anchor != Session::Anchor::None || before_last(pass) || tail_here) {
     if (!vision::inside_media_span(req_.media_spans, pos_)) {
-      s_->advanced(prompt, pos_, media);
+      s_->advanced(prompt, pos_, media, 0);  // at a read, or past a cut the pass before crossed: read anywhere past it
       const bool share = pos_ <= req_.share_system_prefix && req_.share_system_prefix < end;
       s_->take_checkpoint(prompt, pos_, (checkpoint_due_ && due_keep_) || (tail_keep && tail_here), anchor, share,
                           media);
@@ -493,8 +519,11 @@ bool Generation::prefill(bool wait) {
   if (!multimodal) {
     // A text prompt's checkpoints are where reads_ says (a media span moves the backend's own snapshot).
     const int read = *std::upper_bound(reads_.begin(), reads_.end(), pos_);
-    if (api_->prefill_reads && api_->prefill_reads(s_->seq(), read) != 0)
-      return fail(std::string("prefill_reads: ") + api_->last_error(), true);
+    if (api_->prefill_reads) {
+      const int reach = api_->prefill_reads(s_->seq(), read);
+      if (reach < 0) return fail(std::string("prefill_reads: ") + api_->last_error(), true);
+      if (reach > 0) told_ = read, reach_ = reach;
+    }
     ++shadow_passes_;
     if (api_->prefill(e_->active_prefill_plan(*s_), s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr) !=
         0)
@@ -573,7 +602,7 @@ bool Generation::prefill(bool wait) {
   // the last pass crossed the question's end, or where the question ends with the prompt (no generation prompt after
   // it: the next question's prompt differs from this conversation right there).
   end_keep_ = (crossed >= 0 && crossed == keep_) || keep_ == n_;
-  s_->advanced(prompt, n_, media);
+  s_->advanced(prompt, n_, media, 0);
   if (tail_start_ >= 0) s_->round_tail(tail_start_, n_);
   g_.mask = nullptr;  // rounds run unmasked unless a token has to be chosen again
   phase_ = Phase::kFinishPrefill;

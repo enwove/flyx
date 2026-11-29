@@ -2809,7 +2809,10 @@ int seq_limits(flyx_seq* s, flyx_seq_limits* out) {
 int prefill_reads(flyx_seq* s, int32_t pos) {
   if (!s) return no_sequence("prefill_reads");
   s->want_reads = pos;
-  return 0;
+  // eagle4_context leaves out the EAGLE-4 drafter's context its sliding window does not reach from pos: a read
+  // reaches back the window.
+  const flyx_bmodel* m = s->m;
+  return m->eagle4_block >= 0 ? block<Eagle4Block>(m, m->eagle4_block).window : 0;
 }
 
 int restore(flyx_seq* s, int32_t c, int32_t anchor) {

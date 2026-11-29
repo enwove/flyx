@@ -404,8 +404,8 @@ class Engine {
   // when the loan began), else Session::backend_rows.
   int active_prefill_chunk(const Session& s) const;
   int active_backend_rows(const Session& s) const;
-  // Admit a prepared request, optionally taking a loan. No result means the caller should retry admission.
-  std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* loaned, std::string* note);
+  // Admit a prepared request, taking a loan where `lend` allows one. No result means the caller should retry admission.
+  std::optional<int> open_request(Session& s, int from, int to, bool lend, bool wait, bool* loaned, std::string* note);
   // Ends `s`'s loan (nothing for any other session's): frees the wide plan and returns the lent experts.  Inside its
   // request that takes the prefill barrier (request_boundary(seq, 2)); where the backend refuses it (another request
   // open), the experts stay lent and settle_loan_return() finishes the return later.

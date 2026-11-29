@@ -5361,7 +5361,7 @@ int main(int argc, char** argv) {
         if (!s2.init(&err)) throw std::runtime_error(err);
         s2.set_store(&store);
         std::string how;
-        const int kept = s2.prepare(prefix261, &how, &err);
+        const int kept = s2.prepare(prefix261, &how, &err, nullptr, true);
         check(kept == 260 && how.find("snapshot") != std::string::npos,
               "fresh session prepared pos 260 from snapshot (" + how + ")");
         auto after_snap = run_gen(s2, prefix261, 16, false);

@@ -221,6 +221,9 @@ class Generation {
 
   bool start();
   bool admit(bool wait);
+  // The prompt's passes from `from` (cuts_, passes_) and where a later step reads the state they leave (reads_):
+  // the first such read past `from`.
+  int plan(int from);
   // The checkpoints a pass takes at its start besides the one due from the pass before: an anchor for a prefix a
   // cache keeps, the last pass's start for a prompt asked again, and (tail_pass: where it may be) a round tail's.
   Session::Anchor anchor_at(const PrefillPass& p) const;
@@ -293,6 +296,9 @@ class Generation {
   std::vector<PrefillPass> passes_;  // the prompt's passes (prefill_passes)
   size_t pass_ = 0;                // the next one
   std::vector<int> reads_;         // where a later step reads their state (prefill_reads), ascending: n_ the last
+  int from_ = 0;                   // where the passes start (plan)
+  int told_ = 0, reach_ = 0;       // the last pass that may leave something out: its read and reach (prefill_reads)
+  bool live_ok_ = false;           // the live state serves this prompt's reads (start(): Session::prepare's live)
   int pos_ = 0;                    // prompt tokens given to the device
   int keep_ = -1;                  // the cut whose checkpoint is kept
   bool ends_at_boundary_ = false;  // a requested checkpoint is the prompt's end: the last pass's start is kept for it

@@ -2066,7 +2066,8 @@ int Engine::return_lent_experts(int base, int from, int* landed, flyx_residency_
   return result;
 }
 
-std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait, bool* loaned, std::string* note) {
+std::optional<int> Engine::open_request(Session& s, int from, int to, bool lend, bool wait, bool* loaned,
+                                        std::string* note) {
   // Hold the lock through both the potential lend and the boundary. Another thread can be lending or returning
   // pages before this request reaches admission, even when the scheduler's earlier owner check passed.
   std::unique_lock lock(loan_mu_, std::defer_lock);
@@ -2080,7 +2081,7 @@ std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait,
     std::unique_lock admission_lock(session_mu_, std::defer_lock);
     if (wait) admission_lock.lock();
     else if (!admission_lock.try_lock()) return std::nullopt;
-    *loaned = from < to && begin_prefill_loan_locked(s, from, to, note);
+    *loaned = lend && from < to && begin_prefill_loan_locked(s, from, to, note);
   }
   return api_->request_boundary ? api_->request_boundary(s.seq(), 1) : 0;
 }

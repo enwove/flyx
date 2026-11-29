@@ -207,6 +207,9 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
     forget_state();
   } else {
     cut_checkpoints(pos);
+    // A checkpoint before the live state serves every read (live_reads, as a restored one); the live state itself, a
+    // prefill stopped there, keeps the reads it serves.
+    if (pos != state_pos_) live_reads_ = 0;
     state_pos_ = pos;
     if (tokens_.size() > size_t(pos) + 1) tokens_.resize(size_t(pos) + 1);
     media_ = vision::slice_media_prefix(media_, size_t(pos));
@@ -237,6 +240,7 @@ void Session::abandon(Parked& parked) {
 
 void Session::forget_state() {
   state_pos_ = 0;
+  live_reads_ = 0;
   tokens_.clear();
   media_.clear();
   rounds_.forget();
@@ -356,6 +360,7 @@ void Session::reset_after_error() {
   // The state is unknown after a failure: reset to 0 now, or retry on the next prepare() if rewind fails.
   needs_reset_ = e_->api()->rewind(seq_, 0, 0) != 1;
   state_pos_ = 0;
+  live_reads_ = 0;
   tokens_.clear();
   media_.clear();
   rounds_.forget();
@@ -405,12 +410,13 @@ void Session::restored(int c) {
   canon_ = ck_[c].canon;
 }
 
-void Session::advanced(const std::vector<int32_t>& prompt, int pos,
-                       const std::vector<interfaces::MediaSpan>* media) {
+void Session::advanced(const std::vector<int32_t>& prompt, int pos, const std::vector<interfaces::MediaSpan>* media,
+                       int reads) {
   tokens_.assign(prompt.begin(), prompt.begin() + pos);
   if (media) media_ = vision::slice_media_prefix(*media, size_t(pos));
   else media_.clear();
   state_pos_ = pos;
+  live_reads_ = reads > pos ? reads : 0;
 }
 
 void Session::record(const flyx_round_result& r, int round) {
@@ -418,6 +424,7 @@ void Session::record(const flyx_round_result& r, int round) {
   if (trace && trace_rounds) trace_rounds->push_back(round);
   tokens_.insert(tokens_.end(), r.tokens, r.tokens + r.n_tokens);
   state_pos_ = r.position;
+  live_reads_ = 0;
 }
 
 void Session::rolled_back(int pos) {
@@ -425,6 +432,7 @@ void Session::rolled_back(int pos) {
   media_ = vision::slice_media_prefix(media_, size_t(pos));
   rounds_.cut(tokens_.size());
   state_pos_ = pos;
+  live_reads_ = 0;
   cut_checkpoints(pos);
 }
 
@@ -643,6 +651,7 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
     if (why.empty()) why = "the restored position did not match its checkpoint";
     if (first_failure.empty()) first_failure = why;
     state_pos_ = 0;
+    live_reads_ = 0;
     tokens_.clear();
     media_.clear();
     rounds_.forget();
@@ -668,6 +677,7 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
   canon_ = pos;  // a stored snapshot is a checkpoint (store.h)
   disk_tip_ = e->disk_id;
   state_pos_ = pos;
+  live_reads_ = 0;
   tokens_.assign(prompt.begin(), prompt.begin() + pos);
   media_ = e->media;
   rounds_.forget();
@@ -719,7 +729,8 @@ void Session::park_for(const std::vector<int32_t>& prompt, std::string* why,
 // Bring the device state to the longest usable prefix of `prompt`.  Returns
 // the number of prompt tokens already in the state, or -1.
 int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
-                     const std::vector<interfaces::MediaSpan>* media, bool allow_replay, FreshPasses fresh) {
+                     const std::vector<interfaces::MediaSpan>* media, bool live, bool allow_replay,
+                     FreshPasses fresh) {
   static const std::vector<interfaces::MediaSpan> kEmptyMedia;
   const auto& pm = media ? *media : kEmptyMedia;
   const auto* api = e_->api();
@@ -745,9 +756,10 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   const FreshPasses* restart = tail_again ? &fresh : nullptr;
   const bool can_replay = allow_replay && api->replay_head != nullptr && n > 0;
   auto head_ready = [&]() { return can_replay && api->replay_head(e_->prefill_plan(), seq_, nullptr) == n; };
-  auto rewind_failed = [&]() {
+  auto rewind_failed = [&]() {  // the device state is unknown
     needs_reset_ = true;
     state_pos_ = 0;
+    live_reads_ = 0;
     tokens_.clear();
     media_.clear();
     rounds_.forget();
@@ -760,8 +772,9 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   // Exact repeated-prompt fast path: reuse the prompt-end state at `n` and let Generation::start() replay the head
   // under the new request's sampling/grammar settings instead of re-running the final prefill pass.
   if (can_replay) {
-    // 1. Live state already at prompt end with matching pre-head vector (e.g., after prefill_only).
-    if (common == n && state_pos_ == n && head_ready()) {
+    // 1. Live state already at prompt end with matching pre-head vector (e.g., after prefill_only), where it serves
+    //    the prompt's read at its end (live: drafting starts there).
+    if (common == n && state_pos_ == n && live && head_ready()) {
       tokens_.resize(size_t(n));
       media_ = vision::slice_media_prefix(pm, size_t(n));
       rounds_.cut(tokens_.size());
@@ -772,6 +785,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     if (common == n && state_pos_ > n && head_ready()) {
       const int r = api->rewind(seq_, n, 0);
       if (r < 0) return rewind_failed();
+      live_reads_ = 0;
       if (r == 1) {
         state_pos_ = n;
         cut_checkpoints(n);
@@ -790,6 +804,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     // 3. Local prompt-end checkpoint with saved pre-head vector (outside the rollback window, or after a restore).
     const auto [head_slot, head_pos] = checkpoint_for(prompt, n, pm, /*require_head=*/true);
     if (head_slot >= 0 && head_pos == n && api->restore(seq_, head_slot, 0) == n) {
+      live_reads_ = 0;
       if (head_ready()) {
         state_pos_ = n;
         ck_[head_slot].stamp = ++ck_clock_;
@@ -817,7 +832,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   }
 
   const int L = std::min(common, n - 1);  // the last prompt token must run to produce the first output
-  if (!device_reset && state_pos_ <= L) {
+  if (!device_reset && state_pos_ <= L && (live || state_pos_ == 0)) {
     // A stored snapshot may hold more of the prompt than the live state (any of it but the last token).
     if (auto got = load_snapshot(prompt, n - 1, state_pos_, pm, how, err, false, restart)) return *got;
     *how = state_pos_ == 0 ? (tokens_.empty() ? "cold start" : "nothing reusable") : "continued the live state";
@@ -826,12 +841,19 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     rounds_.cut(tokens_.size());
     return state_pos_;
   }
-  const std::string at = " (prompt differs from the session at token " + std::to_string(shared) + ")";
-  if (!device_reset) {
+  std::string at = " (prompt differs from the session at token " + std::to_string(shared) + ")";
+  if (!device_reset && state_pos_ <= L) {
+    // The prompt's first read past the live state comes before live_reads_, where what the prefill that stopped
+    // there kept starts to serve (prefill_reads): the live state goes as one outside the rollback window does.
+    at = " (the live state, a prefill stopped at token " + std::to_string(state_pos_) + ", serves reads from token " +
+         std::to_string(live_reads_) + ")";
+    if (api->rewind(seq_, 0, prompt.front()) != 1) return rewind_failed();
+  } else if (!device_reset) {
     const int r = api->rewind(seq_, L, prompt[L]);
     if (r < 0) return rewind_failed();
     if (r == 1) {
       state_pos_ = L;
+      live_reads_ = 0;
       cut_checkpoints(L);
       tokens_.resize(L);
       media_ = vision::slice_media_prefix(pm, size_t(L));
@@ -845,6 +867,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
       return L;
     }
   }
+  live_reads_ = 0;
   // Outside the rollback window: newest usable checkpoint, else from scratch.
   const auto [best, best_pos] = checkpoint_for(prompt, L, pm, false, fresh, tail_again);
   state_pos_ = 0;

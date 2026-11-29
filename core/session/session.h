@@ -132,10 +132,12 @@ class Session {
   // live state, a rollback inside the last rounds, the newest checkpoint at
   // or before the common prefix, a snapshot in the store (set_store) that
   // holds more of it than those, else nothing.  Returns the number of prompt
-  // tokens in the state, or -1 with *err; *how says which it was.  fresh: how a fresh prefill of `prompt` under the
-  // request's own boundaries ends its passes (round_tail; none: not known).
+  // tokens in the state, or -1 with *err; *how says which it was.
+  // live: the prompt's first read past the live state is at or past live_reads() (one that ends there reads it at its
+  // end); else the live state is not continued (a checkpoint, a snapshot or the start instead).  fresh: how a fresh
+  // prefill of `prompt` under the request's own boundaries ends its passes (round_tail; none: not known).
   int prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
-              const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true,
+              const std::vector<interfaces::MediaSpan>* media, bool live, bool allow_replay = true,
               FreshPasses fresh = {});
   // Save a displaced conversation while preserving the incoming prompt's best stored checkpoint.
   void park_for(const std::vector<int32_t>& prompt, std::string* why,
@@ -155,9 +157,13 @@ class Session {
   // A new conversation shares these instructions. Offer its canonical system checkpoint
   // to the other slot through the configured cache, leaving this conversation resident.
   void share_system_checkpoint(const SnapshotStore::Entry* restore);
-  // Prefill brought the state to prompt[0, pos).
-  void advanced(const std::vector<int32_t>& prompt, int pos,
-                const std::vector<interfaces::MediaSpan>* media = nullptr);
+  // Prefill brought the state to prompt[0, pos); a later step reads it at `reads` or past it (live_reads), 0: anywhere.
+  void advanced(const std::vector<int32_t>& prompt, int pos, const std::vector<interfaces::MediaSpan>* media,
+                int reads);
+  // Where a later step may first read the live state, past its position (0: anywhere): a prefill stopped between
+  // passes at P, its last pass told of a read at R that reaches back w (prefill_reads), serves the reads from
+  // min(P + w, R) on.
+  int live_reads() const { return live_reads_; }
   // A ring entry: its tokens follow the sequence, the state holds r.position tokens.  round: the round it was
   // (Engine::round_name's index; -1 a lookup round, -2 a prefill's first token, -3 not known), for trace_rounds.
   void record(const flyx_round_result& r, int round = -3);
@@ -266,6 +272,7 @@ class Session {
   int tail_from_ = -1, tail_to_ = -1;  // the state's round tail (round_tail); -1: none
   int canon_ = 0;                 // canonical()
   int pass_from_ = 0, pass_to_ = 0;  // the last prefill pass (prefilled())
+  int live_reads_ = 0;            // live_reads()
   std::vector<int32_t> history_;  // prompt + published output of the last generation
   std::string history_text_;      // its text (unexpanded template text + reply for multimodal)
   PromptEncoding history_encoding_;  // how its prompt was read

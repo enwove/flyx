@@ -10,6 +10,7 @@
 // CUDA backend, passes of its rows (option prefill_rows) against passes of --prefill-chunk, bit for bit, and none of
 // its own beside adapters.
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -392,13 +393,14 @@ std::vector<int> g_lengths;             // the passes' rows, as the engine runs 
 int32_t align_32(flyx_bmodel*) { return 32; }
 int32_t stub_rows(flyx_bmodel*, int32_t most) { return g_rows ? std::min(g_rows, most) : most; }
 std::vector<int> g_reads;               // the read each pass was told of (prefill_reads), as the engine gives it
+int g_reach = 0;                        // what the stub's prefill_reads says: how far back a read reaches (0: none)
 int record_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
   g_lengths.push_back(n);
   return g_cpu->prefill(p, s, t, n, g);
 }
 int record_reads(flyx_seq*, int32_t pos) {
   g_reads.push_back(pos);
-  return 0;
+  return g_reach;
 }
 bool g_replay = true;  // the stub's replay_head: the reference's, else one that holds no prompt end's head
 int stub_replay(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
@@ -572,6 +574,105 @@ void test_engine(const char* model) {
             "), without the end's head from the last pass's start (" + std::to_string(again) + ")");
 }
 
+// A request on `s` its tokens, reused tokens and finish; stopped (cancelled) as the pass ending at `stop` ends, where
+// stop > 0.
+struct Ran {
+  std::vector<int32_t> tokens;
+  int reused = -1, finish = 0;
+};
+Ran run_request(Session& s, const std::vector<int32_t>& prompt, const std::vector<int32_t>& checkpoints, int stop,
+                int new_tokens, std::vector<flyx_round_result>* trace = nullptr) {
+  Ran out;
+  std::string err;
+  std::atomic<bool> cancel{false};
+  GenerateRequest rq;
+  rq.prompt = prompt;
+  rq.checkpoints = checkpoints;
+  rq.max_new_tokens = new_tokens;
+  rq.ignore_eos = true;
+  rq.cancel = &cancel;
+  rq.on_prefill = [&](int done, int) {
+    if (stop > 0 && done == stop) cancel = true;
+  };
+  GenerateResult res;
+  s.trace = trace;
+  const int rc = generate(s, rq,
+                          [&](std::string_view, const int32_t* t, int nt) {
+                            out.tokens.insert(out.tokens.end(), t, t + nt);
+                            return true;
+                          },
+                          &res, &err);
+  s.trace = nullptr;
+  if (rc != 0) check(false, "generate: " + err);
+  out.reused = res.usage.reused_tokens;
+  out.finish = res.usage.finish_reason;
+  return out;
+}
+
+// A prefill stopped between passes (the request cancelled as a pass ends) off any read, past the checkpoint at a
+// message boundary: the same prompt again continues the live state there, and so does a prompt ending 96 tokens past
+// it, whose first read reaches back no further than it.  A prompt ending a token past it, whose first read reaches
+// back before it and comes before the read the last pass was told of, continues it too where prefill_reads says the
+// passes leave nothing out; where they may (a reach of 64), it restores the checkpoint instead (Session::live_reads).
+// Every request's tokens those of a fresh prefill.
+void test_stopped(const char* model) {
+  std::string err;
+  auto e = stub_engine(model, 96, &err);
+  check(e != nullptr, "an engine on the stub backend's rows of 96 within passes of 128: " + err);
+  if (!e) return;
+  const std::vector<int32_t> base = e->tokenizer().encode("one two three four five six seven eight nine ten ");
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 700; ++i) prompt.push_back(base[size_t(i) % base.size()]);
+  const int mark = 160;
+  PassCuts pc;
+  pc.n = int(prompt.size());
+  pc.align = 32;
+  pc.chunk = 128;
+  pc.rows = 96;
+  pc.cuts = {mark};
+  const std::vector<int> reads = {mark, pc.n / 32 * 32, pc.n};
+  int stop = -1;  // the end of the first pass from the checkpoint on, no read and a multiple of 32 before the next one
+  for (const PrefillPass& p : prefill_passes(pc))
+    if (stop < 0 && p.begin >= mark && p.end + 32 < reads[1]) stop = p.end;
+  check(stop > mark, "a pass ends past the checkpoint at " + std::to_string(mark) + " before the prompt's end (" +
+                         std::to_string(stop) + ")");
+  if (stop <= mark) return;
+  struct Next {
+    const char* what;
+    std::vector<int32_t> prompt, checkpoints;
+    bool restores;  // where the passes may leave something out
+  };
+  const Next next[3] = {{"the same prompt again", prompt, {mark}, false},
+                        {"a prompt ending 96 tokens past it", {prompt.begin(), prompt.begin() + stop + 96}, {}, false},
+                        {"a prompt ending a token past it", {prompt.begin(), prompt.begin() + stop + 1}, {}, true}};
+  std::vector<int32_t> want[3];
+  for (int i = 0; i < 3; ++i) {
+    Session s(e.get());
+    if (!s.init(&err)) return check(false, "session: " + err);
+    want[i] = run_request(s, next[i].prompt, next[i].checkpoints, 0, 3).tokens;
+  }
+  for (int reach : {64, 0}) {
+    g_reach = reach;
+    const std::string how = reach ? "passes that may leave something out" : "passes that leave nothing out";
+    for (int i = 0; i < 3; ++i) {
+      Session s(e.get());
+      if (!s.init(&err)) return check(false, "session: " + err);
+      const Ran a = run_request(s, prompt, {mark}, stop, 3);
+      const int reads_from = reach ? std::min(stop + reach, reads[1]) : 0;
+      check(a.finish == FLYX_FINISH_CANCEL && a.tokens.empty() && s.state_pos() == stop &&
+                s.live_reads() == reads_from,
+            how + ": a prefill stopped at " + std::to_string(stop) + " (at " + std::to_string(s.state_pos()) +
+                ", read from " + std::to_string(s.live_reads()) + ")");
+      const Ran b = run_request(s, next[i].prompt, next[i].checkpoints, 0, 3);
+      const int from = reach && next[i].restores ? mark : stop;
+      check(b.reused == from && b.tokens == want[i],
+            how + ", stopped at " + std::to_string(stop) + ": " + next[i].what + " from " + std::to_string(from) +
+                " (" + std::to_string(b.reused) + "), the tokens of a fresh prefill");
+    }
+  }
+  g_reach = 0;
+}
+
 // ---- EAGLE-4's context left out where nothing reads it ----------------------------------------------------------
 
 const flyx_backend_api* g_cuda = nullptr;
@@ -690,6 +791,42 @@ void test_drafter_reads(const char* model) {
     run(near, prompt, {keep}, 0, "1,000 tokens on new sessions, a checkpoint at 512");
     run(near, std::vector<int32_t>(edited.begin(), edited.begin() + keep + 2), {}, keep,
         "edited past the checkpoint at 512, 2 tokens on");
+  }
+  // A prefill stopped between passes (cancelled at 448, past a checkpoint at 256; its passes from there, told of the
+  // read at 512, whose drafts read from 488, kept none of their context): the same prompt again continues it on both
+  // engines, and so does a prompt ending at 480, whose drafts read from 456, their drafts reading what the passes after
+  // it keep.  A prompt ending at 460, whose drafts read from 436, restores the checkpoint at 256 instead where
+  // prefill_reads left the context out, and continues the live state where every position's is there: the same drafts
+  // and tokens either way.
+  for (int again = 0; again < 3; ++again) {
+    Session t0(left_out.get()), t1(every_row.get());
+    if (!t0.init(&err) || !t1.init(&err)) return check(false, "sessions: " + err);
+    Session* stopped[2] = {&t0, &t1};
+    const std::vector<int32_t> checkpoints = {256, keep};
+    bool at = true;
+    for (Session* s : stopped) {
+      const Ran a = run_request(*s, prompt, checkpoints, 448, 48);
+      at = at && a.finish == FLYX_FINISH_CANCEL && s->state_pos() == 448;
+    }
+    check(at, "1,000 tokens with checkpoints at 256 and 512 stopped at 448 on both engines");
+    const int ends = again == 1 ? 460 : again == 2 ? 480 : int(prompt.size());
+    const std::vector<int32_t> p(prompt.begin(), prompt.begin() + ends);
+    std::vector<flyx_round_result> trace[2];
+    Ran b[2];
+    for (int e = 0; e < 2; ++e)
+      b[e] = run_request(*stopped[e], p, again ? std::vector<int32_t>{} : checkpoints, 0, 48, &trace[e]);
+    int drafts = 0;
+    for (const flyx_round_result& r : trace[0]) drafts += r.n_drafts;
+    const std::string differs = first_difference(trace[0], trace[1]);
+    const int want = again == 1 ? 256 : 448;
+    check(differs.empty() && !b[0].tokens.empty() && b[0].tokens == b[1].tokens && drafts > 0 &&
+              b[0].reused == want && b[1].reused == 448,
+          (again ? "a prompt ending at " + std::to_string(ends) : std::string("the same prompt again")) +
+              " after the prefill stopped at " +
+              "448: " + std::to_string(trace[0].size()) + " rounds' " + std::to_string(drafts) + " drafts and " +
+              "tokens those of every position's context, from " + std::to_string(want) + " (" +
+              std::to_string(b[0].reused) + ") and 448 (" + std::to_string(b[1].reused) + ")" +
+              (differs.empty() ? "" : "; " + differs));
   }
 
   // Told of a read past the prompt's end, the backend leaves out every pass's context, its rings holding what another
@@ -1003,6 +1140,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     test_engine(argv[1]);
+    test_stopped(argv[1]);
   }
   if (argc == 6 && std::string(argv[2]) == "cuda") {
     probe.backend = "cuda";

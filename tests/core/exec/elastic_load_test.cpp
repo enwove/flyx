@@ -5657,7 +5657,7 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
     if (!fill) return check(false, "measured lend fixture reserve: " + err);
     e.generation_began();
     bool loaned = false;
-    const auto rc = e.open_request(owner, 0, 4096, true, &loaned, &err);
+    const auto rc = e.open_request(owner, 0, 4096, /*lend=*/true, /*wait=*/true, &loaned, &err);
     check(rc == 0 && loaned && g_used_experts == 3,
           "a page plateau preserves the known fitting loan at two experts (" + err + ")");
     e.end_prefill_loan(owner, false);
@@ -5793,7 +5793,7 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
       if (!fill) return check(false, "cached loan split reserve: " + err);
       engine.generation_began();
       bool loaned = false;
-      const auto rc = engine.open_request(owner, 0, 4096, true, &loaned, &err);
+      const auto rc = engine.open_request(owner, 0, 4096, /*lend=*/true, /*wait=*/true, &loaned, &err);
       const auto chosen = std::pair{engine.active_prefill_chunk(owner), int(g_used_experts) - 1};
       check(rc == 0 && loaned && chosen.first >= 1024 && chosen.second < 3,
             "the measured deeper split fits a loan (" + err + ")");
@@ -5852,7 +5852,7 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
   e.generation_began();
   auto open = [&](int expected_rows) {
     bool loaned = false;
-    const auto rc = e.open_request(owner, 0, 4096, true, &loaned, &err);
+    const auto rc = e.open_request(owner, 0, 4096, /*lend=*/true, /*wait=*/true, &loaned, &err);
     check(rc == 0 && loaned && e.active_prefill_chunk(owner) == expected_rows,
           "loan takes " + std::to_string(expected_rows) + " rows (" + err + ")");
   };
