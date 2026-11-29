@@ -180,7 +180,8 @@ struct BackendOptions {
   // block decoded at once (AVX-512 F), Q8_0 on 8-bit inputs (AVX-512 VNNI); off keeps the PR's kernels.
   bool expert_cpu_kernels = false;
   // The CPU cold-expert path places each layer's resident experts from the local decode profile at load (expert_profile
-  // names its folder): 1 within each layer's count, 2 the layers' counts from it too (the uniform split's bytes); 0
+  // names its folder): 1 within each layer's count, 2 the layers' counts from it too (the uniform split's bytes, by
+  // routes a byte), 3 the same by routes (the fewest bytes the CPU reads); 0
   // keeps the path's own placement (IDs in order, then prompt routes between sessions).
   int expert_cpu_profile = 0;
   // The CPU cold-expert path's own workers (cold_pool.h): a visit's gate|up and down in one batch of small tasks the

@@ -60,11 +60,16 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o, 
                     size_t(f->n_experts));
     budget = size_add(budget, size_mul(size_t(plan.hot[weights.first]), bytes.back()));
   }
-  // Most routes a byte first; ties to the earlier layer, then the lower expert ID.
+  // 2: most routes a byte first (the most routes served on the GPU, as the mapped path ranks); 3: most routes first,
+  // whatever an expert's size: a cold route costs its expert's bytes, so a resident byte saves the CPU its expert's
+  // routes, and the CPU's time is the bytes it reads (on the trained Inkling profile at 71/128, 5.9% fewer cold bytes
+  // than 2, and a third of them in the Q8_0 layers' four visits instead of half).  Ties to the earlier layer, then the
+  // lower expert ID.
+  const bool by_routes = o.expert_cpu_profile >= 3;
   std::vector<std::tuple<double, size_t, int>> order;
   for (size_t l = 0; l < profile.size(); ++l)
     for (size_t e = 0; e < profile[l].scores.size(); ++e)
-      order.emplace_back(-double(profile[l].scores[e]) / double(bytes[l]), l, int(e));
+      order.emplace_back(-double(profile[l].scores[e]) / (by_routes ? 1.0 : double(bytes[l])), l, int(e));
   std::sort(order.begin(), order.end());
   std::vector<int> keep(profile.size(), 0);
   size_t used = 0;
