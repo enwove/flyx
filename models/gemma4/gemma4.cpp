@@ -79,9 +79,8 @@ void validate(const Config& c) {
     throw std::runtime_error("invalid Gemma 4 per-layer inputs' configuration");
 }
 
-// A .flyx file's config (python/convert canonical_gemma4_config).
-Config read_flyx_config(const ModelFile& file) {
-  const nlohmann::json& j = file.header().at("config");
+// A .flyx file's config, its header's "config" (python/convert canonical_gemma4_config).
+Config read_config(const nlohmann::json& j) {
   Config c;
   c.hidden = j.at("hidden");
   c.vocab = j.at("vocab");
@@ -136,8 +135,7 @@ float round_bf16(float v) {
 }
 
 // llama.cpp's GGUF file: what it says of each layer (gguf_layers), and which layers hold a v projection and a router.
-Config read_config(const ModelFile& file) {
-  if (!GgufMeta::is(file)) return read_flyx_config(file);
+Config read_gguf_config(const ModelFile& file) {
   const GgufMeta m(file);
   Config c;
   c.gguf = true;
@@ -215,7 +213,7 @@ class Gemma4 final : public Model {
 };
 
 bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
-  const Config c = read_config(file);
+  const Config c = GgufMeta::is(file) ? read_gguf_config(file) : read_config(file.header().at("config"));
   trained_ctx_ = c.trained_ctx;
   kv_fp8_by_default_ = false;  // binary16 K/V until a real model's measures say FP8 costs nothing
   verify_scales_with_width_ = c.n_experts > 0;  // with experts, every row reads its own
