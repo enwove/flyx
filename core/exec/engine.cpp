@@ -38,6 +38,7 @@
 #include "core/plan/pass_width.h"
 #include "core/plan/residency_fitter.h"
 #include "core/resources/core_ledger.h"
+#include "core/speculation/batch_schedule.h"
 #include "core/speculation/calibrate.h"
 
 namespace flyx {
@@ -986,8 +987,35 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   for (size_t k = 1; k < lookup_narrower.size(); ++k) lookup_narrower[k] = int(k - 1);
   round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
   lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
+  time_batches(prompt);
+  // A round of several sessions can find the device's context failed as well: the load fails as above.
+  if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   *t_rounds = os::now_ms();
   return true;
+}
+
+// batch_session_ms(): plain rounds of up to four scratch sessions together against one session's round of as many
+// rows (BatchCostModel::target_ms from the rounds just timed), what each session past the first adds.  Four where
+// load() was given no limit (0: the server's sessions, as many as it fits).
+void Engine::time_batches(const std::vector<int32_t>& prompt) {
+  batch_session_ms_ = 0;
+  const int n = session_limit_ == 0 ? 4 : std::min(session_limit_, 4);
+  size_t plain = plans_.widths.size();
+  for (size_t i = 0; i < plans_.widths.size(); ++i)
+    if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
+  if (n < 2 || plain == plans_.widths.size()) return;
+  const double together =
+      spec::time_batch(api_, bm_, plans_.prefill, prefill_chunk_, prompt, plans_.rounds[plain], n, scratch_keep_);
+  if (together <= 0) {
+    if (opt_.verbose) log::warn("flyx: timing a round of %d sessions failed: %s", n, api_->last_error());
+    return;
+  }
+  BatchCostModel alone;
+  alone.build(plans_.widths, plans_.drafters, round_ms_, plans_.given_widths, lookup_ms_, 0);
+  batch_session_ms_ = std::max(0.0, (together - alone.target_ms(n)) / (n - 1));
+  if (opt_.verbose)
+    log::info("flyx: a round of %d sessions %.2f ms, of one session's %d rows %.2f: %.2f ms a session past the first",
+              n, together, n, alone.target_ms(n), batch_session_ms_);
 }
 
 bool Engine::lower_and_time(std::string* err) {
@@ -1708,6 +1736,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   link_bytes_per_ms_ = 0;
   link_rate_probed_ = false;
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
+  session_limit_ = std::max(0, session_limit);
   load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
   qsa_auto_rounded_sink_ = 0;

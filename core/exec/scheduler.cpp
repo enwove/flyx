@@ -213,7 +213,7 @@ bool Scheduler::load(std::string* err) {
     engine_ = std::move(e);
   }
   batch_cost_.build(engine_->widths(), engine_->round_drafters(), engine_->round_ms(), engine_->lookup_widths(),
-                    engine_->lookup_ms());
+                    engine_->lookup_ms(), engine_->batch_session_ms());
   if (const int rows = engine_->budget().declined_pair_host_rows)
     log::info("flyx: preserving the full-context GPU prefix: a second full session would move %d exact rows "
               "before the Strata switch to host memory; --sessions 2 allows that trade", rows);
