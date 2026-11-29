@@ -391,6 +391,14 @@ bool has_tool(const std::vector<ojson>& tools, const std::string& name) {
   return false;
 }
 
+bool has_function(const std::vector<ojson>& tools) {
+  for (const auto& t : tools) {
+    const ojson& f = t.contains("function") && t["function"].is_object() ? t["function"] : t;
+    if (f.is_object() && f.contains("name") && f["name"].is_string()) return true;
+  }
+  return false;
+}
+
 namespace {
 
 std::string responses_function_name(const std::string& scope, const std::string& name) {

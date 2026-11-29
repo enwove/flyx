@@ -517,7 +517,10 @@ llama.cpp and decodes 21-22% faster; `bf16` 7-22% and 42-43% faster than vLLM; `
 than SGLang. `mxfp8/q8` prefills as fast as `mxfp8` and decodes as fast as `q8`.
 
 Against the exact path's distributions (`bench/quality/kld`, `--activations exact` saved, 2048 positions of
-`bench/prompts/prompt_6k.txt` and `bench/quality/texts/zh.txt` from position 64, teacher forced):
+`bench/prompts/prompt_6k.txt` and `bench/quality/texts/zh.txt` from position 64, teacher forced: a 64-token prefill,
+then a round of one row a position, so `mxfp8/q8` differs from `q8` in those 64 positions' MXFP8 prefill alone),
+measured on a later build than the tables above (PR #72 at `49149511`). A few near ties dominate each mean: a change
+of prefill bits alone moves them 20-30%, so the same top-1 is the steadier comparison of the modes:
 
 | `--activations` | KL | same top-1 |
 |---|---|---|
