@@ -1801,8 +1801,14 @@ int main(int argc, char** argv) {
         cases.push_back({"bf16 fp8 host K/V", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "exact", "stage_window=64", 0});
       }
       for (const Extended& c : cases) {
-        LoadOpts o{.max_ctx = 1024, .prefill_chunk = 128, .kv = c.kv, .kv_gpu = c.kv_gpu,
-                   .kv_ram = c.kv_gpu == 0 ? (256ll << 20) : 0, .kv_method = c.method, .backend_opts = c.opts};
+        LoadOpts o;
+        o.max_ctx = 1024;
+        o.prefill_chunk = 128;
+        o.kv = c.kv;
+        o.kv_gpu = c.kv_gpu;
+        o.kv_ram = c.kv_gpu == 0 ? (256ll << 20) : 0;
+        o.kv_method = c.method;
+        o.backend_opts = c.opts;
         auto plain = load_engine(c.target->string(), backend, o);
         o.speculative = true;
         o.drafter = "dspark";
