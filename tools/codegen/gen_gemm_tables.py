@@ -29,12 +29,12 @@ for FP8 attention by the exact head shape, row count and staged key-window lengt
 with fp8 = false and kernel = "gqa32" they give the binary16 head shape of 24
 query heads over 4 KV heads at head dim 256 k_flash_gqa32, whose softmax
 decides the bits, so at every row count (no rows: a pass's bits never depend on
-its length).  Its [[prefill_rows]]
-entries give the rows of a prefill pass (whole waves of its kernels) by the
-target's attention (every block's query and KV heads, head dimension and FP8 or
-binary16 cache), its projections' weights (bf16 or nvfp4) and the rows a pass
-may have at most (`most`, a range): the first that matches
-(flyx_backend_api::prefill_rows; the engine keeps every row's bits, numerics.md: K).
+its length).  Its [[prefill_rows]] entries give the rows of a prefill pass
+(whole waves of its kernels) by the target's attention (every block's query and
+KV heads, head dimension and FP8 or binary16 cache), its projections' weights
+(bf16 or nvfp4) and the rows a pass may have at most (`most`, a range): the
+first that matches (flyx_backend_api::prefill_rows; the engine keeps every
+row's bits, numerics.md: K).
 [[strata_placement]] entries spread the resident low-bit copies across the
 interior layers of a measured host-to-device transfer layout.
 
