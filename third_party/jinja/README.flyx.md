@@ -22,7 +22,10 @@ nlohmann/json is ours (`third_party/nlohmann`). Differences from upstream:
 * `jinja/value.cpp`, `jinja/value.h`: `dictsort` compares strings
   case-insensitively unless `case_sensitive` is given (Jinja2's default),
   in a stable sort as Python's `sorted()`; upstream always compared them as
-  they are.  A float printed (`{{ x }}`, `~`) is Python's `repr()` of it
+  they are.  Strings are lowercased as the engine's `lower` filter lowers
+  them, ASCII letters only; Jinja2 lowers all of Unicode, so keys that
+  differ in a capital beyond ASCII (`Ä`, `Ω`) can sort otherwise than in
+  transformers.  A float printed (`{{ x }}`, `~`) is Python's `repr()` of it
   (upstream: six decimals, trailing zeros removed).  Gemma 4's template
   sorts a tool's properties and a call's arguments by `dictsort` and prints
   numbers bare, so without these a key that begins in capitals or a float
