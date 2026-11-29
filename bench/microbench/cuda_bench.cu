@@ -46,7 +46,8 @@
 //                          (Windows pages them to host memory), one cudaMalloc or VMM pieces a step (paging.cu)
 //   cuda_bench mt [ROWS ...] [NxK ...]  bf16 GEMMs of 17..64 rows (by default 17, 32, 48 and 64) on the shapes given
 //                          (by default MiniCPM5-1B's layers, DV's adapters and head): the prefill kernel, the 1..16-row
-//                          kernel a tile of 16 rows at a time, and every k_gemm_skinny_mt configuration (bf16_mt), us
+//                          kernel a tile of 16 rows at a time, every k_gemm_skinny_mt configuration (bf16_mt) and
+//                          every k_gemm_skinny_fold one (bf16_fold), those alone on the rows staged in bf16 once, us
 //                          and GB/s of weights
 //   cuda_bench planes N K ROWS K_MAX [PAGES [KIB,...]]  the 1..16-row bf16 GEMM on three bf16 parts (gemm_skinny3,
 //                          the output head's; this GPU's table's w12 configuration) on its planes from the start of
@@ -3341,10 +3342,15 @@ void bench_mt(int argc, char** argv) {
   if (rows_list.empty()) rows_list = {17, 32, 48, 64};
   if (shapes.empty()) shapes.assign(std::begin(kRowsShapes), std::end(kRowsShapes));
   std::printf("us (GB/s of weights) per GEMM: prefill = gemm_tc, tiles = the 1..16-row kernel 16 rows at a time; "
-              "mt c = bf16_mt configuration c (nt, chunks, unroll) on the rows staged in bf16 (gemm_skinny_mt_cfg)\n");
+              "mt c = bf16_mt configuration c (nt, chunks, unroll, gemm_skinny_mt_cfg), fold c = bf16_fold "
+              "configuration c (warps, tiles, group: gemm_skinny_fold_cfg), the kernel alone on the rows staged in "
+              "bf16 once (as a round's fused producers leave them)\n");
   for (int c = 0; c < kMtConfigCount; ++c)
     std::printf("  mt %2d: nt %d, chunks %2d, unroll %d\n", c, kMtConfigs[c].nt, kMtConfigs[c].chunks,
                 kMtConfigs[c].unroll);
+  for (int c = 0; c < kFoldConfigCount; ++c)
+    std::printf("  fold %d: warps %2d, tiles %d, group %d\n", c, kFoldConfigs[c].warps, kFoldConfigs[c].tiles,
+                kFoldConfigs[c].group);
   for (const auto& s : shapes) {
     Weights W(s, true);
     float *x, *y;
@@ -3363,11 +3369,19 @@ void bench_mt(int argc, char** argv) {
           gemm_skinny(x + size_t(r0) * s.K, s.K, w, s.N, s.K, y + size_t(r0) * s.N, s.N, std::min(16, rows - r0),
                       false, BL(0));
       }, 20));
+      stage_bf16(x, s.K, rows, s.K, BL(0));  // the rows the configurations below read (x null: the scratch's)
       std::printf("\n%-38s", "");
       for (int c = 0; c < kMtConfigCount; ++c) {
         std::printf(" mt%d", c);
-        cell(time_ms([&] { gemm_skinny_mt_cfg(c, x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0)); }, 20));
+        cell(time_ms([&] { gemm_skinny_mt_cfg(c, nullptr, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0)); }, 20));
         if (c % 6 == 5 && c + 1 < kMtConfigCount) std::printf("\n%-38s", "");
+      }
+      std::printf("\n%-38s", "");
+      for (int c = 0; c < kFoldConfigCount; ++c) {
+        std::printf(" fold%d", c);
+        cell(time_ms([&] { gemm_skinny_fold_cfg(c, nullptr, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0)); },
+                     20));
+        if (c % 6 == 5 && c + 1 < kFoldConfigCount) std::printf("\n%-38s", "");
       }
       std::printf("\n");
       std::fflush(stdout);

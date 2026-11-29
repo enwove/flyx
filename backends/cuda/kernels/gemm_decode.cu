@@ -89,6 +89,22 @@ __host__ __device__ constexpr bool bf16_mt_active(int cc) {
 #endif
 }
 
+template <int WARPS, int TILES, int GROUP>
+__host__ __device__ constexpr bool bf16_fold_active(int cc) {
+#if FLYX_TUNE_CANDIDATES
+  (void)cc;
+  return true;
+#else
+  const unsigned mask = tables::kReachBf16Fold[tables::arch_bucket(cc)];
+  bool hit = false;
+#define X(i, w, t, g) \
+  if ((mask & (1u << i)) && w == WARPS && t == TILES && g == GROUP) hit = true;
+  FLYX_BF16_FOLD(X)
+#undef X
+  return hit;
+#endif
+}
+
 // ---- GEMM: few rows (decode, verify, drafter) ------------------------------------------
 // Each warp owns COLS output columns for all rows; lanes split K in 8-element
 // slices; activations are staged in shared memory one K tile at a time.
@@ -526,6 +542,133 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(const T* x, int ldk,
     }
     __syncthreads();  // red is written again for the next tile
   }
+#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
+  }
+#endif
+}
+
+// A round's rows past 16 with its chunks folded in order: k_gemm_skinny's MMAs, chunks and sum for every row, so its
+// bits, with each chunk's sum added to the row's total (from zero, in chunk order: the 1..16-row kernel's ordered sum)
+// once the chunk is done, so that only GROUP chunks are summed at a time and a block's warps take columns, not chunks.
+// A block of WARPS warps computes 8 WARPS columns (8 a warp) of 16 TILES rows; the chunks GROUP at a time, chunk group
+// q (chunks q GROUP ..) in steps of K's order, step j the pairs of spans q GROUP + p + 16 j (p < GROUP, each pair's
+// spans in order).  A step's rows go to shared memory by cp.async a step ahead (two steps' buffers), the warp's
+// weights to registers a step ahead.  Against k_gemm_skinny_mt, whose warps each sum one chunk for all of a block's
+// columns and so hold sixteen chunks' sums of them at once, a block reads its rows from L2 for more columns (RTX PRO
+// 6000, Qwen3.8-27B's gate|up at 64 rows: 241 us against 268), and its row groups (blocks of the same columns, adjacent
+// in launch order: (column tile, row group) a block, row groups fastest) read the columns' weights from DRAM once,
+// the others from L2, so a GEMM of few columns still fills the SMs.  x: the bf16 rows (stride ldk), which the kernel
+// before writes (no __restrict__).
+template <int WARPS, int TILES, int GROUP>
+__global__ void __launch_bounds__(32 * WARPS, 1) k_gemm_skinny_fold(const bf16* x, int ldk, const bf16* __restrict__ W,
+                                                                    int N, int K, float* __restrict__ y, int ldy,
+                                                                    int rows, int accumulate) {
+#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
+  if constexpr (!bf16_fold_active<WARPS, TILES, GROUP>(__CUDA_ARCH__ / 10)) {
+    __trap();
+  } else {
+#endif
+  static_assert(kSkinnyChunks % GROUP == 0, "the groups take the chunks evenly");
+  constexpr int SPANS = 2 * GROUP, ROWS = 16 * TILES, THREADS = 32 * WARPS;
+  constexpr int STAGE = SPANS * ROWS * 4;  // a step's rows in shared memory, 16 bytes a piece: [SPANS][ROWS][4]
+  extern __shared__ uint4 fold_rows[];     // two steps'
+  pdl_trigger();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int groups = (rows + ROWS - 1) / ROWS, tile = int(blockIdx.x) / groups;
+  const int r0 = (int(blockIdx.x) - tile * groups) * ROWS, nr = min(rows - r0, ROWS);  // the block's rows
+  const int n = tile * 8 * WARPS + warp * 8 + g;
+  const bool wv = n < N;
+  const bf16* wp = W + size_t(wv ? n : 0) * K + 8 * t;
+  const bf16* xr = x + size_t(r0) * ldk;
+  const int spans = K >> 5;
+  // a group's steps: chunk q GROUP's pairs, the most of the group's chunks
+  const int steps = (((spans + 1) >> 1) + kSkinnyChunks - 1) / kSkinnyChunks, total = kSkinnyChunks / GROUP * steps;
+  // the span s of step st's s-th (pair p = s / 2, its span s % 2); spans >= `spans` are past K
+  auto span_of = [&](int st, int s) {
+    const int q = st / steps, j = st - q * steps;
+    return 2 * (q * GROUP + (s >> 1) + kSkinnyChunks * j) + (s & 1);
+  };
+  // step st's rows (a row's two spans of a pair, 128 bytes, together) into buffer st % 2; zeros past the rows and K
+  auto stage = [&](int st) {
+    uint4* dst = fold_rows + (st & 1) * STAGE;
+    for (int i = threadIdx.x; i < STAGE; i += THREADS) {
+      const int p = i / (ROWS * 8), r = (i >> 3) % ROWS, s = 2 * p + ((i >> 2) & 1), q = i & 3;
+      const int sp = span_of(st, s);
+      const bool ok = r < nr && sp < spans;
+      cp_async16(dst + (s * ROWS + r) * 4 + q, xr + (ok ? size_t(r) * ldk + sp * 32 + 8 * q : 0), ok);
+    }
+  };
+  auto load_w = [&](int st, uint4 (&w)[SPANS]) {
+#pragma unroll
+    for (int s = 0; s < SPANS; ++s) {
+      const int sp = span_of(st, s);
+      w[s] = wv && sp < spans ? ldg_stream(wp + sp * 32) : make_uint4(0, 0, 0, 0);
+    }
+  };
+  float acc[GROUP][TILES][4], tot[TILES][4];
+#pragma unroll
+  for (int m = 0; m < TILES; ++m)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      tot[m][e] = 0.f;
+#pragma unroll
+      for (int p = 0; p < GROUP; ++p) acc[p][m][e] = 0.f;
+    }
+  uint4 wn[SPANS];
+  pdl_wait();  // the rows (and y, accumulating) come from the kernels before
+  load_w(0, wn);
+  stage(0);
+  cp_async_commit();
+  for (int st = 0; st < total; ++st) {
+    uint4 w[SPANS];
+#pragma unroll
+    for (int s = 0; s < SPANS; ++s) w[s] = wn[s];
+    if (st + 1 < total) {
+      stage(st + 1);
+      load_w(st + 1, wn);
+    }
+    cp_async_commit();
+    cp_async_wait<1>();  // step st's rows are in
+    __syncthreads();
+    const uint4* a = fold_rows + (st & 1) * STAGE;
+#pragma unroll
+    for (int s = 0; s < SPANS; ++s) {
+      if (span_of(st, s) >= spans) continue;  // uniform: past K (a chunk with fewer pairs, an odd span count)
+#pragma unroll
+      for (int m = 0; m < TILES; ++m) {
+        const uint4 ah = a[(s * ROWS + 16 * m + g) * 4 + t], bh = a[(s * ROWS + 16 * m + g + 8) * 4 + t];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          uint32_t hi[4];
+          part_frags(ah, bh, j, hi);
+          const uint32_t bf[2] = {j == 0 ? w[s].x : w[s].z, j == 0 ? w[s].y : w[s].w};
+          mma_bf16(acc[s >> 1][m], hi, bf);
+        }
+      }
+    }
+    if ((st + 1) % steps == 0) {  // the group's chunks are done: into the totals in chunk order
+#pragma unroll
+      for (int p = 0; p < GROUP; ++p)
+#pragma unroll
+        for (int m = 0; m < TILES; ++m)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            tot[m][e] += acc[p][m][e];
+            acc[p][m][e] = 0.f;
+          }
+    }
+    __syncthreads();  // buffer st % 2 read by every warp before step st + 2's rows refill it
+  }
+#pragma unroll
+  for (int m = 0; m < TILES; ++m)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const int r = 16 * m + g + (e >> 1) * 8, col = tile * 8 * WARPS + warp * 8 + 2 * t + (e & 1);
+      if (r < nr && col < N) {
+        float* dst = y + size_t(r0 + r) * ldy + col;
+        *dst = accumulate ? *dst + tot[m][e] : tot[m][e];
+      }
+    }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
@@ -1733,7 +1876,8 @@ void gemm_skinny_mt_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, 
   skinny_mt(cfg, x, ldx, K, gs, rows, L);
 }
 
-// Rows of more than 16 (gemm_skinny_mt_cfg, gemm_fp4_rows) as bf16 in abuf, as many as the scratch's rows.
+// Rows of more than 16 (gemm_skinny_mt_cfg, gemm_skinny_fold_cfg, gemm_fp4_rows, gemm_fp8_skinny_cfg; a drafting
+// pass's, gemm_draft's input) as bf16 in abuf, as many as the scratch's rows.
 const bf16* stage_bf16(const float* x, int ldx, int rows, int K, const Launch& L) {
   const Scratch& sc = scratch(L);
   check_fits(size_t(rows) * K, sc.abuf_cap, "a round's GEMM of more than 16 rows");
@@ -1746,6 +1890,47 @@ void gemm_draft_cfg(int cfg, const bf16* x, int ldx, int K, const MtGroups& gs, 
       ldx % 8 || reinterpret_cast<uintptr_t>(x) % 16)
     std::abort();
   skinny_mt(cfg, x, ldx, K, gs, rows, L);
+}
+
+// ---- a round's 17..64 rows, its chunks folded in order: k_gemm_skinny_fold ------------------------------------------
+namespace {
+template <int WARPS, int TILES, int GROUP>
+void launch_skinny_fold(const bf16* xh, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
+                        const Launch& L) {
+  if constexpr (!bf16_fold_active<WARPS, TILES, GROUP>(0)) {
+    std::abort();  // no table reaches it on any GPU (a release build compiles only what they reach)
+  } else {
+    constexpr size_t smem = 2 * size_t(2 * GROUP) * 16 * TILES * 64;  // two steps' rows
+    static const bool attr = set_dynamic_smem(k_gemm_skinny_fold<WARPS, TILES, GROUP>, smem);
+    if (!attr) std::abort();
+    const int blocks = ceil_div(N, 8 * WARPS) * ceil_div(rows, 16 * TILES);
+    launch_dependent_smem(k_gemm_skinny_fold<WARPS, TILES, GROUP>, dim3(blocks), dim3(32 * WARPS), smem, L, xh, K, W,
+                          N, K, y, ldy, rows, int(accumulate));
+  }
+}
+}  // namespace
+
+const FoldConfig kFoldConfigs[] = {
+#define X(i, w, t, g) {w, t, g},
+    FLYX_BF16_FOLD(X)
+#undef X
+};
+const int kFoldConfigCount = FLYX_BF16_FOLD_COUNT;
+
+void gemm_skinny_fold_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
+                          bool accumulate, const Launch& L) {
+  if (rows < 1 || rows > 64 || cfg < 0 || cfg >= kFoldConfigCount || K % 32) std::abort();
+  // the bf16 rows in the launch's scratch: a fused producer's (x null), else x's staged there
+  const Scratch& sc = scratch(L);
+  check_fits(size_t(rows) * K, sc.abuf_cap, "a round's GEMM of more than 16 rows");
+  const bf16* xh = x ? stage_bf16(x, ldx, rows, K, L) : sc.abuf;
+  switch (cfg) {
+#define X(i, w, t, g) \
+  case i: launch_skinny_fold<w, t, g>(xh, W, N, K, y, ldy, rows, accumulate, L); break;
+    FLYX_BF16_FOLD(X)
+#undef X
+    default: std::abort();
+  }
 }
 
 template <int NT, int WARPS, int UNROLL>
@@ -1911,6 +2096,17 @@ bool gemm_mt_cfg_compiled(int cfg) {
   const int arch = compiled_arch();  // the loaded image's (a 120-virtual build's PTX on a newer GPU: 120's tables)
   if (arch <= 0 || cfg < 0 || cfg >= FLYX_BF16_MT_COUNT) return false;
   return (tables::kReachBf16Mt[tables::arch_bucket(arch)] & (1u << cfg)) != 0;
+#endif
+}
+
+bool gemm_fold_cfg_compiled(int cfg) {
+#if FLYX_TUNE_CANDIDATES
+  (void)cfg;
+  return true;
+#else
+  const int arch = compiled_arch();
+  if (arch <= 0 || cfg < 0 || cfg >= FLYX_BF16_FOLD_COUNT) return false;
+  return (tables::kReachBf16Fold[tables::arch_bucket(arch)] & (1u << cfg)) != 0;
 #endif
 }
 

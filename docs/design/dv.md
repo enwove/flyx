@@ -182,9 +182,10 @@ by the tokens its own rounds give. `--width N` pins the widest at most N.
 
 Such rounds keep every verify row's one-row bits (AGENTS.md gate 4): a round of more than 16 rows runs as a wide lookup
 round does, its GEMMs on the 1..16-row kernels' arithmetic for every 16-row tile (`k_gemm_skinny_mt` for bf16 weights,
-the weights read once for up to four tiles; `gemm_fp4_rows` for NVFP4), its head and choice 16 rows at a time, each
-tree row at its depth's position ([numerics](numerics.md) classes R and C). The canvas pass has no such rule: only
-drafting reads it, so it must be deterministic, not row-count invariant.
+the weights read once for up to four tiles, or `k_gemm_skinny_fold` where the GPU's table has `bf16_fold` rules for
+the shape; `gemm_fp4_rows` for NVFP4), its head and choice 16 rows at a time, each tree row at its depth's position
+([numerics](numerics.md) classes R and C). The canvas pass has no such rule: only drafting reads it, so it must be
+deterministic, not row-count invariant.
 
 Wide lookup rounds and DV: lookup rounds, of any width, run only where the controller would not run DV (no lookup
 round while DV drafts), never batched; a lookup round leaves DV's canvas behind, so DV's next round after one is its
@@ -310,9 +311,9 @@ canvas rows run the base linears. flyx does the same:
   DV; `flyx_convert --dv` takes the export's V-LoRA with its DV, `--lora` a V-LoRA alone.
 * **Backends.** `cpu_ref` adds `scale b (a x)` in float64 (`ops::linear_lora`). The CUDA backend runs each block's
   adapters beside its linears on the rows they read (`lora_down`, then `gemm` on its product, after the linear's own),
-  so a round's rows past 16 keep their one-row bits on `k_gemm_skinny_mt`, and a fused region gives the generic one's
-  bits (`test_lora`). Adapters on GGML block weights, on an attention with an output gate, or on an MTP layer are
-  refused.
+  so a round's rows past 16 keep their one-row bits on `k_gemm_skinny_mt` (or `k_gemm_skinny_fold`, where the GPU's
+  table has `bf16_fold` rules for the shape), and a fused region gives the generic one's bits (`test_lora`). Adapters
+  on GGML block weights, on an attention with an output gate, or on an MTP layer are refused.
 * **Numerics.** float32 sums; unmerged, because a bf16 merge `bf16(W + B A)` loses about 70% of the delta.
 
 On GSM8K's 1319 questions with `lora_g_b2h`, plain decoding gives 846 correct answers (bifill-dv's own plain decoding

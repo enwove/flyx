@@ -99,9 +99,11 @@ namespace {
 // format, the shape and the row count.
 // k_gemm_skinny_mt's formats (17..64 rows, a bf16_mt configuration): a round's in the 1..16-row kernel's 16 chunks
 // (the head's three-part kernels take its tile and unroll too), a drafting pass's in K's (tables::draft_chunks)
-// whatever the table.  The two-part kernel's (gemm_skinny2): by the rows alone, for every shape: the nearest table's
-// that has bf16x2 or bf16 rules, its bf16x2 ones or, where it has none, its bf16 ones; else the defaults' bf16x2 rules.
-constexpr int kFmtBf16Rows = 3, kFmtBf16Draft = 4, kFmtBf16x2 = 6;
+// whatever the table; k_gemm_skinny_fold's (a round's 17..64 rows on a linear's weights, a bf16_fold configuration):
+// the shapes a table has rules of that format for alone.  The two-part kernel's (gemm_skinny2): by the rows alone, for
+// every shape: the nearest table's that has bf16x2 or bf16 rules, its bf16x2 ones or, where it has none, its bf16
+// ones; else the defaults' bf16x2 rules.
+constexpr int kFmtBf16Rows = 3, kFmtBf16Draft = 4, kFmtBf16Fold = 5, kFmtBf16x2 = 6;
 
 int pick_config(int sku, int fmt, int N, int K, int rows) {
   if (fmt == kFmtBf16x2) {
@@ -114,11 +116,14 @@ int pick_config(int sku, int fmt, int N, int K, int rows) {
     return s >= 0 && !(tables::kSkus[s].families & tables::kFamilyBf16x2) ? by_rows(tables::kBf16Rows)
                                                                           : by_rows(tables::kBf16x2Rows);
   }
-  for (int s = sku; s >= 0; s = tables::kSkus[s].parent)
+  // bf16_fold rules serve their own table's GPU alone, not the tables that inherit it (their blocks are chosen for
+  // whole waves on that GPU); no family of rules: else k_gemm_skinny_mt in the bf16_rows rule's configuration
+  for (int s = sku; s >= 0; s = fmt == kFmtBf16Fold ? -1 : tables::kSkus[s].parent)
     for (int i = 0; i < tables::kRuleCount; ++i) {
       const auto& r = tables::kRules[i];
       if (r.sku == s && r.fmt == fmt && r.n == N && r.k == K && rows >= r.lo && rows <= r.hi) return r.cfg;
     }
+  if (fmt == kFmtBf16Fold) return -1;
   if (fmt == 1) {
     const int s = tables::rules_sku(sku, tables::kFamilyNvfp4);
     for (const auto& r : tables::kNvfp4Rules)
@@ -291,10 +296,24 @@ void gemm_skinny3_rows(const float* x, int ldx, const bf16* W, int N, int K, flo
                       rows, accumulate, L);
 }
 
+namespace {
+// A round's rows past 16 on a linear's bf16 weights (x null: the bf16 rows a fused producer wrote in the scratch): the
+// shape's bf16_fold rule on k_gemm_skinny_fold where the table has one for these rows and the scratch holds them as
+// bf16, else its bf16_rows rule on k_gemm_skinny_mt; every row the 1..16-row kernel's bits either way (numerics.md R,
+// C).
+void gemm_round_rows(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
+                     const Launch& L) {
+  const int fold = pick_config(opts(L).tuning, kFmtBf16Fold, N, K, rows);
+  if (fold >= 0 && size_t(rows) * K <= scratch(L).abuf_cap)
+    return gemm_skinny_fold_cfg(fold, x, ldx, W, N, K, y, ldy, rows, accumulate, L);
+  gemm_skinny_mt_cfg(pick_config(opts(L).tuning, kFmtBf16Rows, N, K, std::min(rows, 64)), x, ldx, W, N, K, y, ldy, rows,
+                     accumulate, L);
+}
+}  // namespace
+
 void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
   if (rows > 16 && L.round_rows)  // a round's bf16 rows: gemm()'s of the float32 rows, every row's 1..16-row bits
-    gemm_skinny_mt_cfg(pick_config(opts(L).tuning, kFmtBf16Rows, N, K, std::min(rows, 64)), nullptr, K, W, N, K, y,
-                       ldy, rows, accumulate, L);
+    gemm_round_rows(nullptr, K, W, N, K, y, ldy, rows, accumulate, L);
   else if (rows > 16)
     gemm_tc_staged(W, nullptr, nullptr, nullptr, N, K, y, ldy, rows, accumulate, L);
   else
@@ -648,9 +667,9 @@ void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ld
     // weights, regions/linear.cpp; numerics.md R, C), or K's chunks (a drafting pass's: deterministic).
     // A round's of more than 64 rows (DSpine's walk) in one launch, each 64 on the configuration of 64.
     if ((rows <= 64 || (L.round_rows && rows <= kMtMostRows)) && skinny && !(L.round_rows && (L.parts3 || L.parts2))) {
-      const int fmt = L.round_rows ? kFmtBf16Rows : kFmtBf16Draft;
-      gemm_skinny_mt_cfg(pick_config(opts(L).tuning, fmt, N, K, std::min(rows, 64)), x, ldx, W, N, K, y, ldy, rows,
-                         accumulate, L);
+      if (L.round_rows) return gemm_round_rows(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
+      gemm_skinny_mt_cfg(pick_config(opts(L).tuning, kFmtBf16Draft, N, K, std::min(rows, 64)), x, ldx, W, N, K, y, ldy,
+                         rows, accumulate, L);
       return;
     }
     if (L.round_rows) {  // a round's: the 1..16-row choice a tile of 16 rows at a time (numerics.md: R, C)

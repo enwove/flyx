@@ -4,10 +4,11 @@
 # `cuda_bench tune gemm 6144x4096 4096x4096 24576x4096 4096x12288` (Qwen3-8B's q|k|v, attention out, mlp gate|up, mlp
 # down), `cuda_bench tune gemm 34816x5120 5120x17408 16480x5120 14336x5120 5120x6144 15360x10240 5120x5120 32768x5120
 # 5120x16384 5120x15360` (Qwen3.8-27B's and its EAGLE-4 drafter's, the Workstation Edition table's shapes) and
-# `cuda_bench tune rows 34816x5120 5120x17408 16480x5120 14336x5120 5120x6144` (the 27B's GEMMs of 17..64 rows,
-# bf16_rows: rounds of several sessions and wide lookup rounds; its head's, the three-part kernels of its W12 and bf16
-# copies, from `cuda_bench head`, GB/s of the copy's bytes); every other shape and family the RTX 5090's but the
-# prefill GEMMs' (its own prefill_tc rules, below).
+# `cuda_bench tune rows 34816x5120 5120x17408 16480x5120 14336x5120 5120x6144` (the 27B's GEMMs of 17..64 rows in
+# rounds of several sessions and wide lookup rounds: bf16_rows, which the Workstation Edition's table inherits, and
+# this GPU's own bf16_fold, 2026-11-29; its head's, the three-part kernels of its W12 and bf16 copies, from
+# `cuda_bench head`, GB/s of the copy's bytes); every other shape and family the RTX 5090's but the prefill GEMMs'
+# (its own prefill_tc rules, below).
 # Verified on Qwen3-8B (BF16) with DSpine at 15 drafts (docs/benchmarks.md section 3's files, every answer plain
 # decoding's): GSM8K 750.1 tok/s, HumanEval 596.9, MT-Bench 278.5 (three bf16 parts: 695.0, 556.9, 259.3).
 sku = "rtxpro6000"
@@ -209,6 +210,56 @@ k = 6144
 rules = [
   { rows = [17, 32], nt = 2, chunks = 16, unroll = 8 },  # r32 1269 (49.6 us)
   { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },  # r48 1217 (51.7 us) r64 1179 (53.4 us)
+]
+
+# A round's GEMMs of 17..64 rows on k_gemm_skinny_fold (bf16_fold, this GPU's alone; the rtxpro6000ws table, which
+# inherits this one, keeps k_gemm_skinny_mt on the bf16_rows rules above): `cuda_bench tune rows 34816x5120 5120x17408
+# 16480x5120 14336x5120 5120x6144` (2026-11-29), each kernel alone on the bf16 rows staged once, as a round's fused
+# producers leave them: GB/s (us; k_gemm_skinny_mt's fastest GB/s at those rows).
+[[gemm]]  # qwen3.8-27b gate|up, 17..64 rows on k_gemm_skinny_fold
+format = "bf16_fold"
+n = 34816
+k = 5120
+rules = [
+  # r32 1492 (239.0 us; 1409) r48 1483 (240.3; 1373) r64 1478 (241.3; 1331)
+  { rows = [17, 64], warps = 8, tiles = 4, group = 2 },
+]
+
+[[gemm]]  # qwen3.8-27b mlp down, 17..64 rows on k_gemm_skinny_fold
+format = "bf16_fold"
+n = 5120
+k = 17408
+rules = [
+  # r32 1502 (118.7 us; 1435) r48 1468 (121.4; 1371) r64 1453 (122.7; 1316)
+  { rows = [17, 64], warps = 7, tiles = 2, group = 4 },
+]
+
+[[gemm]]  # qwen3.8-27b GDN in, 17..64 rows on k_gemm_skinny_fold
+format = "bf16_fold"
+n = 16480
+k = 5120
+rules = [
+  { rows = [17, 32], warps = 8, tiles = 1, group = 4 },  # r32 1469 (114.9 us; 1348)
+  { rows = [33, 48], warps = 11, tiles = 1, group = 4 },  # r48 1438 (117.3 us; 1318)
+  { rows = [49, 64], warps = 11, tiles = 2, group = 4 },  # r64 1426 (118.4 us; 1259)
+]
+
+[[gemm]]  # qwen3.8-27b attention q|k|v|gate, 17..64 rows on k_gemm_skinny_fold
+format = "bf16_fold"
+n = 14336
+k = 5120
+rules = [
+  { rows = [17, 32], warps = 7, tiles = 1, group = 4 },  # r32 1466 (100.1 us; 1359)
+  { rows = [33, 64], warps = 10, tiles = 2, group = 4 },  # r48 1434 (102.4 us; 1300) r64 1419 (103.4; 1204)
+]
+
+[[gemm]]  # qwen3.8-27b GDN and attention out, 17..64 rows on k_gemm_skinny_fold
+format = "bf16_fold"
+n = 5120
+k = 6144
+rules = [
+  { rows = [17, 32], warps = 8, tiles = 1, group = 4 },  # r32 1422 (44.2 us; 1316)
+  { rows = [33, 64], warps = 7, tiles = 2, group = 4 },  # r48 1390 (45.3 us; 1277) r64 1379 (45.6; 1236)
 ]
 
 # The head's: GB/s of its bf16 copy on k_gemm_skinny3_mt and of its W12 copy on k_gemm_w12_mt (`cuda_bench head`), in

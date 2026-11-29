@@ -417,9 +417,10 @@ void prepare_sublayer_clusters(int cluster);
 // y[r, n] (=|+=) sum_k x[r, k] * W[n, k].  K % 8 == 0.  Chooses CUDA-core or tensor-core path by rows: 1..16 the
 // skinny kernel on x rounded to bf16 (under Launch::parts3 gemm_skinny3, under Launch::parts2 gemm_skinny2; gemm_rows
 // where it does not fit, or with option row_gemms); more, the prefill kernels, or a round's rows (Launch::round_rows:
-// a linear's bf16 weights, regions/linear.cpp) k_gemm_skinny_mt in the 1..16-row kernel's chunks (up to kMtMostRows
-// rows; else the 1..16-row choice 16 rows at a time), a drafting pass's (Launch::draft) k_gemm_skinny_mt in K's chunks
-// (up to 64 rows).
+// a linear's bf16 weights, regions/linear.cpp) in the 1..16-row kernel's chunks: k_gemm_skinny_fold where the GPU's
+// table has a bf16_fold rule for the shape and rows (17..64, the rows staged in the launch's scratch), else
+// k_gemm_skinny_mt (up to kMtMostRows rows; else the 1..16-row choice 16 rows at a time); a drafting pass's
+// (Launch::draft) k_gemm_skinny_mt in K's chunks (up to 64 rows).
 void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
           const Launch& L);
 // Whether gemm gives 1..16 of these rows to the skinny kernel, which reads them as bf16 rows (the rows' and the
@@ -495,6 +496,18 @@ extern const MtConfig kMtConfigs[];
 extern const int kMtConfigCount;
 void gemm_skinny_mt_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
                         bool accumulate, const Launch& L);
+// A round's 1..64 rows of bf16 weights a launch on k_gemm_skinny_fold (candidates.toml, bf16_fold), x's float32 rows
+// staged as bf16 in the launch's scratch (x null: the bf16 rows a fused producer wrote there), which must hold them:
+// the 1..16-row kernel's 16 chunks, each chunk's sum folded into the row's total in chunk order as it ends, `group`
+// chunks at a time, a block `warps` warps of 8 columns over `tiles` tiles of 16 rows; every row the bits the
+// 1..16-row kernel gives it (those of gemm_skinny_mt_cfg's 16-chunk configurations).
+struct FoldConfig {
+  int warps, tiles, group;
+};
+extern const FoldConfig kFoldConfigs[];
+extern const int kFoldConfigCount;
+void gemm_skinny_fold_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
+                          bool accumulate, const Launch& L);
 // Weights a launch of k_gemm_skinny_mt takes on the same rows, each its own N columns (y [rows][ldy], += with
 // accumulate; or bf16 into y16), from columns x_col .. x_col + K of the input; first_block: the launcher's.
 struct MtOut {
@@ -518,7 +531,7 @@ void gemm_draft(const bf16* x, int ldx, int K, const MtGroups& gs, int rows, con
 // at every row count (tools/codegen/gen_gemm_tables.py, draft_chunks).
 int gemm_draft_chunks(int K);
 // float32 rows x [rows][ldx] as bf16 (to nearest) in the launch's abuf, stride K: gemm_draft's input (and
-// gemm_skinny_mt_cfg's).
+// gemm_skinny_mt_cfg's, gemm_skinny_fold_cfg's, gemm_fp4_rows' and gemm_fp8_skinny_cfg's past 16 rows).
 const bf16* stage_bf16(const float* x, int ldx, int rows, int K, const Launch& L);
 
 // W12 (lossless 12-bit bf16 weights; gemm_decode.cu): a row's weights in an
@@ -607,14 +620,16 @@ int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* a
 // code's architecture's: sm_80)" on another.
 std::string gemm_tuning_label(int tuning, int arch_cc, int device_cc);
 // The configuration index a GEMM gets (fmt 0 = bf16, 1 = nvfp4, 2 = w12: the three-part kernels'; 17..64 rows on
-// k_gemm_skinny_mt, a kMtConfigs index: 3 = a round's, 4 = a drafting pass's; 6 = bf16x2: the two-part kernel's,
-// gemm_skinny2) with a tuning table.
+// k_gemm_skinny_mt, a kMtConfigs index: 3 = a round's, 4 = a drafting pass's; 5 = a round's on k_gemm_skinny_fold, a
+// kFoldConfigs index, -1 where the table has no bf16_fold rule for the shape and rows; 6 = bf16x2: the two-part
+// kernel's, gemm_skinny2) with a tuning table.
 int gemm_config(int tuning, int fmt, int N, int K, int rows);
 // head: the kernels on bf16 parts (W12's, gemm_skinny3's, gemm_skinny2's), which the w12 rules and the bf16x2 ones
 // reach.
 bool gemm_skinny_cfg_compiled(int cfg, int rows, bool head = false);
 bool gemm_fp4_cfg_compiled(int cfg, int rows);
-bool gemm_mt_cfg_compiled(int cfg);  // a kMtConfigs index
+bool gemm_mt_cfg_compiled(int cfg);    // a kMtConfigs index
+bool gemm_fold_cfg_compiled(int cfg);  // a kFoldConfigs index
 
 // NVFP4 weights (W4A16): Q [N, K/2] two e2m1 per byte (low nibble first),
 // S [N, K/16] e4m3 block scales, RS [N] per-output-column scale (the tensor's
@@ -2183,8 +2198,9 @@ void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float*
                           const Launch& L, bool q8 = false);
 void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8 = false);  // z: bf16 rows (gdn_conv's bf16 overload)
-// gemm on the rows a fused producer wrote: 1..16 the skinny kernel's, a round's past 16 (Launch::round_rows)
-// k_gemm_skinny_mt's in the 1..16-row kernel's chunks (bf16_rows), a prefill pass's the tensor cores'.
+// gemm on the rows a fused producer wrote: 1..16 the skinny kernel's, a round's past 16 (Launch::round_rows) gemm's in
+// the 1..16-row kernel's chunks (k_gemm_skinny_fold where bf16_fold rules have the shape, else k_gemm_skinny_mt in the
+// bf16_rows rule's configuration), a prefill pass's the tensor cores'.
 void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
 // A low-rank adapter's first product beside a linear (backend_abi.h flyx_lora): u [rows][ldu] = scale (x a^T), a
 // [n, K] bf16 (the a's of the linears that read x, stacked), on the float32 rows the linear read, through gemm() (a

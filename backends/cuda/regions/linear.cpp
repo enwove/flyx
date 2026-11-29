@@ -25,7 +25,8 @@ void log_shape(const KernelOptions* opt, const char* fmt, int N, int K, int rows
 }
 
 // Skinny GEMM whose input a fused producer already wrote into the split scratch (8-bit inputs: in 8 bits); a round's
-// rows past 16 on bf16 weights alone (k_gemm_skinny_mt on the producer's bf16 rows, gemm()'s bits: gemm_reads_split).
+// rows past 16 on bf16 weights alone (on the producer's bf16 rows, k_gemm_skinny_fold where the GPU's table has a
+// bf16_fold rule for the shape and rows, else k_gemm_skinny_mt: gemm()'s bits, gemm_reads_split).
 void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);
   if (parts3_rows(W, rows, L))
@@ -62,7 +63,8 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);
   if (L.round_rows && rows > 16) {  // a wide round: the 1..16-row bits for every row
     if (W.q && !W.packed()) return gemm_fp4_rows(x, ldx, W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
-    // bf16: k_gemm_skinny_mt, the weights read once for every 16-row tile (gemm's round rows)
+    // bf16: gemm's round rows (k_gemm_skinny_fold where the GPU's table has a bf16_fold rule for the shape and rows,
+    // else k_gemm_skinny_mt), every row the 1..16-row kernel's bits
     if (!W.packed()) return flyx::cuda::gemm(x, ldx, W.w, N, K, y, ldy, rows, accumulate, L);
     for (int r0 = 0; r0 < rows; r0 += 16)
       gemm(x + size_t(r0) * ldx, ldx, W, N, K, y + size_t(r0) * ldy, ldy, std::min(16, rows - r0), accumulate, L);

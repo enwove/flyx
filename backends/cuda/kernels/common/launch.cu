@@ -248,10 +248,11 @@ void check_fits(size_t n, size_t cap, const char* what) {
 // Where a fused producer leaves `rows` rows of K values for gemm_presplit /
 // gemm_fp4_presplit: rounded to bf16 in the skinny GEMMs' input plane (up to
 // 16 rows) or in the prefill GEMM's input buffer (a round's rows past 16 too,
-// k_gemm_skinny_mt's), or in a prefill pass's float32 where the scratch has
-// room for them (NVFP4 inputs: the W4A4 kernels round once); q8 (GGML block
-// weights with 8-bit inputs): in 8 bits where the block kernels read them, a
-// round's layout with its sums up to 16 rows, a prefill pass's beyond.
+// k_gemm_skinny_fold's and k_gemm_skinny_mt's), or in a prefill pass's float32
+// where the scratch has room for them (NVFP4 inputs: the W4A4 kernels round
+// once); q8 (GGML block weights with 8-bit inputs): in 8 bits where the block
+// kernels read them, a round's layout with its sums up to 16 rows, a prefill
+// pass's beyond.
 Out split_out(const Launch& L, int rows, int K, bool q8) {
   const Scratch& sc = scratch(L);
   if (q8) {

@@ -465,9 +465,9 @@ throughput, every new token over the wall time of the 174 requests.
 
 | concurrency 8 | flyx | SGLang |
 |---|---:|---:|
-| T = 0 | 565.7 | **594.2** |
-| T = 0.7 | 540.6 | **559.7** |
-| T = 1 | 519.0 | **543.3** |
+| T = 0 | 586.2 | **594.2** |
+| T = 0.7 | **559.7** | **559.7** |
+| T = 1 | 538.1 | **543.3** |
 
 Greedy, every flyx reply is its plain decoding's, alone and eight at a time; sampled, every reply eight at a time is the
 one it gets alone with the same seed. flyx's drafts are NVFP4 (`draft_weights=auto` beside a BF16 target; `exact`, its
@@ -484,9 +484,12 @@ logits), the GEMMs of 17..64 rows on the bf16 rows their fused producers write w
 rounds take their inputs rounded once to bf16 (against three bf16 parts: KL 0.00010, GSM8K 95.22% against 95.15%,
 [numerics](design/numerics.md)), its head three bf16 parts at every row count; most of its GEMMs of 5120 columns split a
 column tile's chunks among four blocks at 9..16 rows (the mlp down from 5 rows: 1365 GB/s at 16), its GEMMs of 17..64
-rows read each span of weights once for up to four tiles of 16 rows (the gate|up at 64 rows 1316 GB/s), and its prefill
-GEMMs on bf16 weights a TMA pipeline of 256 x 128 tiles (`k_gemm_tma`, `sm_120a`) where its blocks fill the SMs, else
-cp.async tiles of 64 rows (a chat prompt's first token after about 47 ms).
+rows read each span of weights once for every tile of 16 rows, their 16 chunks of K four at a time (the gate|up's two),
+each chunk's sum added to its row's total in chunk order (`k_gemm_skinny_fold`, a block's warps 8 columns each, from 7
+to 11 a block as the shape's tiles fill the 188 SMs: at 64 rows the gate|up 1478 GB/s, the mlp down 1453, the GDN in
+1426, q|k|v|gate 1419, the out projections 1379, the kernel alone on the bf16 rows), and its prefill GEMMs on bf16
+weights a TMA pipeline of 256 x 128 tiles (`k_gemm_tma`, `sm_120a`) where its blocks fill the SMs, else cp.async tiles
+of 64 rows (a chat prompt's first token after about 47 ms).
 
 #### 200,000-token prompts
 

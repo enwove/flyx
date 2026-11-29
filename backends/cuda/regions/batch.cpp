@@ -16,8 +16,9 @@ namespace flyx::cuda {
 namespace {
 
 // A batch of more than FLYX_MAX_ROWS rows on a block's fused path: its producers write the round's bf16 rows for the
-// GEMMs after them (split_out; gemm_presplit on k_gemm_skinny_mt, gemm()'s bits on the generic producers' float32
-// rows: numerics.md F), where those GEMMs are on bf16 weights (gemm_reads_split) and no adapter reads the float32 rows.
+// GEMMs after them (split_out; gemm_presplit on k_gemm_skinny_fold where the GPU's table has a bf16_fold rule for the
+// shape and rows, else on k_gemm_skinny_mt, gemm()'s bits on the generic producers' float32 rows: numerics.md F),
+// where those GEMMs are on bf16 weights (gemm_reads_split) and no adapter reads the float32 rows.
 bool wide_fused(const Block& b, const Launch& L) {
   if (const auto* g = std::get_if<GdnBlock>(&b))
     return !g->lora && gemm_reads_split(nullptr, g->hidden, g->w_in, g->hidden, L) &&

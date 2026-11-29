@@ -76,6 +76,17 @@ so the weights one launch takes on the same rows (one K) each get the sums of a
 launch of their own, and a bf16_draft rule names only the tile and the unroll
 (``nt``, ``unroll``).
 
+A round's GEMMs of 17..64 rows on a linear's bf16 weights may run on
+k_gemm_skinny_fold instead (``bf16_fold``: warps of 8 columns a block, tiles of 16
+rows a block, chunks a group): the same 16 chunks, each chunk's sum folded into
+its row's total in chunk order, so every configuration gives the bits of the
+16-chunk bf16_mt ones.  Only a table's shapes have them (the format
+``bf16_fold``, rules for rows within 17..64, each at most once; no family of
+rules by the rows), and they serve that table's GPU alone, not the tables
+that inherit it (their blocks are chosen for whole waves on its SMs):
+elsewhere, and for the output head's three-part kernels, which take a bf16_rows
+rule's tile and unroll, the bf16_rows rules serve.
+
 The 1..16-row kernel of GGML block weights (``blocks_skinny``: tiles a warp,
 warps that share a window, runs of K at once) has its configurations here and
 rules by a layer's columns; every one of them gives the same bits.  So has
@@ -127,6 +138,8 @@ def bf16_key(d: dict) -> tuple:
     """A 1..16-row bf16 configuration: (tile, warps, unroll, blocks a tile's chunks are shared by)."""
     return key({"split": 1, **d}, BF16_KEYS)
 MT_KEYS = ("nt", "chunks", "unroll")
+# k_gemm_skinny_fold (bf16_fold): warps a block (8 columns each), tiles of 16 rows a block, chunks a group.
+FOLD_KEYS = ("warps", "tiles", "group")
 FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll")
 BLOCKS_KEYS = ("nt", "nw", "kw")
 Q8_KEYS = ("bn", "qk", "bm")
@@ -221,6 +234,17 @@ class Compiled:
             raise SystemExit(f"{where}: a bf16_mt configuration listed twice")
         if len(self.mt) > 32:
             raise SystemExit(f"{where}: at most 32 bf16_mt configurations (kReachBf16Mt holds one bit each)")
+        for f in cand["bf16_fold"]:
+            if set(f) != set(FOLD_KEYS):
+                raise SystemExit(f"{where}: a bf16_fold configuration names {', '.join(FOLD_KEYS)}: {f}")
+        self.fold = [key(f, FOLD_KEYS) for f in cand["bf16_fold"]]
+        for warps, tiles, group in self.fold:
+            if not 1 <= warps <= 16 or tiles not in (1, 2, 4) or group not in (1, 2, 4, 8, 16):
+                raise SystemExit(f"{where}: bf16_fold takes warps 1..16, tiles 1, 2 or 4 and a group of chunks that "
+                                 f"divides {SKINNY_CHUNKS}: {(warps, tiles, group)}")
+        if len(set(self.fold)) != len(self.fold) or len(self.fold) > 32:
+            raise SystemExit(f"{where}: each bf16_fold configuration once, at most 32 (kReachBf16Fold holds one bit "
+                             f"each)")
         self.blocks = [key(c, BLOCKS_KEYS) for c in cand["blocks_skinny"]]
         for nt, nw, kw in self.blocks:
             if nt not in (1, 2, 4) or kw not in (1, 2, 4) or not 1 <= nw * kw <= 32:
@@ -321,6 +345,27 @@ def mt_rules(rules, where, c: Compiled, family: str, k_shape: int | None = None)
         out.append((lo, hi, *cfg))
     if covered[lo_all:] != [1] * (hi_all - lo_all + 1):
         raise SystemExit(f"{where}: the {family} rules cover rows {lo_all}..{hi_all} once")
+    return out
+
+
+def fold_rules(rules, where, c: Compiled):
+    """A shape's bf16_fold rules: (lo, hi, cfg) of bf16_fold configurations, rows within 17..64 at most once (the
+    others: the shape's bf16_rows rules)."""
+    lo_all, hi_all = MT_ROWS
+    out, covered = [], [0] * (hi_all + 1)
+    for r in rules:
+        if set(r) != {"rows", *FOLD_KEYS}:
+            raise SystemExit(f"{where}: a bf16_fold rule names rows, {', '.join(FOLD_KEYS)}: {r}")
+        lo, hi = r["rows"]
+        k = key(r, FOLD_KEYS)
+        if not lo_all <= lo <= hi <= hi_all or k not in c.fold:
+            raise SystemExit(f"{where}: a bf16_fold rule takes rows within {lo_all}..{hi_all} and a compiled "
+                             f"bf16_fold configuration: {r}")
+        for i in range(lo, hi + 1):
+            covered[i] += 1
+        out.append((lo, hi, c.fold.index(k)))
+    if max(covered) > 1 or not out:
+        raise SystemExit(f"{where}: the bf16_fold rules take rows within {lo_all}..{hi_all} at most once, some")
     return out
 
 
@@ -560,10 +605,15 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=N
 
 def shape_rules(path, t, sid, c: Compiled):
     """A table's rules per GEMM shape: (sku, fmt, n, k, lo, hi, cfg); the formats bf16_rows and bf16_draft (fmt 3
-    and 4: 17..64 rows, bf16_mt configurations) as their families' rules have them."""
+    and 4: 17..64 rows, bf16_mt configurations) as their families' rules have them, bf16_fold (fmt 5: 17..64 rows,
+    bf16_fold configurations) as fold_rules."""
     rules = []
     for g in t.get("gemm", []):
-        fmt = {"bf16": 0, "nvfp4": 1, "w12": 2, "bf16_rows": 3, "bf16_draft": 4}[g["format"]]
+        fmt = {"bf16": 0, "nvfp4": 1, "w12": 2, "bf16_rows": 3, "bf16_draft": 4, "bf16_fold": 5}[g["format"]]
+        if fmt == 5:
+            rules += [(sid, fmt, g["n"], g["k"], lo, hi, cfg)
+                      for lo, hi, cfg in fold_rules(g["rules"], f"{path}: bf16_fold {g['n']}x{g['k']}", c)]
+            continue
         if fmt >= 3:
             where = f"{path}: {g['format']} {g['n']}x{g['k']}"
             rules += [(sid, fmt, g["n"], g["k"], lo, hi, cfg)
@@ -744,6 +794,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
     w12_mask = [[0, 0] for _ in range(n_b)]
     fp4_mask = [[0, 0] for _ in range(n_b)]
     mt_mask = [0] * n_b  # bf16_mt configurations (k_gemm_skinny_mt, 17..64 rows)
+    fold_mask = [0] * n_b  # bf16_fold configurations (k_gemm_skinny_fold, a table's shapes alone)
     # moe_dp4a configurations for fused gate|up by rows band (0: rows == 1, 1: rows >= 2);
     # the original tiles stay compiled for every type in both bands (and for down / unfused projections).
     orig_bit = 1 << c.moe.index(MOE_ORIGINAL)
@@ -781,10 +832,14 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
                     for cfg in cfgs:
                         mt_mask[bi] |= 1 << cfg
             if sid >= 0:
-                # Include inherited shape rules too
+                # Include inherited shape rules too (bf16_fold rules: the table's own alone, as the dispatch takes them)
                 s = sid
                 while s >= 0:
                     for fmt, lo, hi, cfg in rules_by_sku.get(s, ()):
+                        if fmt == 5:
+                            if s == sid:
+                                fold_mask[bi] |= 1 << cfg
+                            continue
                         if fmt >= 3:
                             mt_mask[bi] |= 1 << cfg
                             continue
@@ -854,7 +909,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
     return {
         "round_dp4a": round_dp4a, "round_stack": round_stack, "round_glu": round_glu,
         "round_tc": round_tc, "blocks_q8": blocks_q8, "blocks_skinny": blocks_skinny,
-        "bf16": bf16_mask, "w12": w12_mask, "fp4": fp4_mask, "mt": mt_mask, "moe": moe,
+        "bf16": bf16_mask, "w12": w12_mask, "fp4": fp4_mask, "mt": mt_mask, "fold": fold_mask, "moe": moe,
     }
 
 
@@ -873,6 +928,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
 
     emit_xmacro("FLYX_BF16_SKINNY", "X(index, nt, warps, unroll, split)", c.bf16)
     emit_xmacro("FLYX_BF16_MT", "X(index, nt, chunks, unroll)", c.mt)
+    emit_xmacro("FLYX_BF16_FOLD", "X(index, warps, tiles, group)", c.fold)
     emit_xmacro("FLYX_FP4_SKINNY", "X(index, span, chunks, nt, warps, unroll)", c.fp4)
     emit_xmacro("FLYX_BLOCKS_SKINNY", "X(index, nt, nw, kw)", c.blocks)
     emit_xmacro("FLYX_BLOCKS_Q8", "X(index, bn, qk, bm)", c.q8)
@@ -929,7 +985,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("    if (kSkus[s].families & family) return s;")
     out.append("  return -1;")
     out.append("}")
-    out.append("// fmt: 0 bf16, 1 nvfp4, 2 w12; 3 bf16_rows, 4 bf16_draft (cfg: a bf16_mt configuration)")
+    out.append("// fmt: 0 bf16, 1 nvfp4, 2 w12; 3 bf16_rows, 4 bf16_draft (cfg: a bf16_mt configuration); 5 bf16_fold")
+    out.append("// (cfg: a bf16_fold configuration)")
     out.append("struct Rule { int sku, fmt, n, k, lo, hi, cfg; };")
     out.append("inline const Rule kRules[] = {")
     out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in rules]
@@ -1090,6 +1147,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append(f"inline constexpr unsigned kReachBlocksSkinny[{n_buckets}] = {{" +
                ", ".join(f"{v:#x}u" for v in reach["blocks_skinny"]) + "};")
     out.append("inline constexpr unsigned kReachBf16Mt[7] = {" + ", ".join(f"{v:#x}u" for v in reach["mt"]) + "};")
+    out.append(f"inline constexpr unsigned kReachBf16Fold[{n_buckets}] = {{" +
+               ", ".join(f"{v:#x}u" for v in reach["fold"]) + "};")
     for name, key_name in (("kReachBf16Skinny", "bf16"), ("kReachW12Skinny", "w12"), ("kReachFp4Skinny", "fp4")):
         out.append(f"inline constexpr unsigned {name}[{n_buckets}][2] = {{" +
                    ", ".join(f"{{{lo:#x}u, {hi:#x}u}}" for lo, hi in reach[key_name]) + "};")

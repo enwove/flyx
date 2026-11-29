@@ -8,7 +8,8 @@
 // alone, shape by shape, for a table that inherits the rest: a model's GEMMs as the engine runs them,
 // --backend-opt log_shapes), rows (bf16 GEMMs of 17..64 rows on
 // MiniCPM5-1B's layers, DV's adapters and head: bf16_rows, a round's in the 1..16-row kernel's chunks, and bf16_draft,
-// a drafting pass's in K's, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML
+// a drafting pass's in K's, shape by shape and as rules; a round's shapes on k_gemm_skinny_fold too, bf16_fold rules
+// where it is faster), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML
 // block kernels' rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full
 // staged window, and whether the binary16 24:4 prefill takes k_flash_gqa32), and moe_gate_up (MoE layers' fused
 // gate|up GEMMs on dp4a: a moe_dp4a configuration by block type and rows).  FILE: GGUF files; the
@@ -1178,7 +1179,7 @@ int tune_strata_placement(const char* file) {
   }
   return 0;
 }
-// ---- bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (rows): bf16_rows and bf16_draft --------------------------------
+// ---- bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt and k_gemm_skinny_fold (rows): bf16_rows, bf16_draft, bf16_fold --
 // MiniCPM5-1B's layers, what a tree round of more than 16 rows verifies (bf16_rows), and the
 // shapes the first weight of each of a DV canvas pass's launches has (bf16_draft: dv_context's gemm_draft picks its
 // tile and unroll by it; the chunks are K's, gemm_draft_chunks, so only those configurations are measured).  An output
@@ -1202,7 +1203,10 @@ const int kMtBands[3][3] = {{17, 32, 32}, {33, 48, 48}, {49, 64, 64}};  // lo, h
 constexpr int kRoundMtChunks = 16;
 
 // Per shape and band of rows the fastest configuration in its family's chunks (a round's: the 1..16-row kernel's 16;
-// a drafting pass's: its K's); returns ms[shape][configuration][band] (infinite where it may not serve).
+// a drafting pass's: its K's), on the bf16 rows staged once in the scratch (as a round's fused producers leave them),
+// the kernel alone; a round's shapes on k_gemm_skinny_fold too: its rules (bf16_fold) for the bands where its fastest
+// configuration is faster than k_gemm_skinny_mt's.  Returns ms[shape][bf16_mt configuration][band] (infinite where it
+// may not serve).
 std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes(const std::vector<MtShape>& shapes) {
   std::vector<std::vector<std::array<double, 3>>> all;
   for (const MtShape& s : shapes) {
@@ -1219,26 +1223,39 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes(const std::vector
     CK(cudaMalloc(&x, size_t(64) * s.K * 4));
     k_fill_f<<<64, 256>>>(x, size_t(64) * s.K, 7u, -1.f, 2.f);
     CK(cudaMalloc(&y, size_t(64) * s.N * 4));
-    std::vector<std::array<double, 3>> ms(kMtConfigCount);
+    stage_bf16(x, s.K, 64, s.K, BL(0));  // the rows every timing reads (x null: the scratch's)
     size_t it = 0;
+    // the median of five means of 10 calls of the kernel at each band's rows
+    auto band_ms = [&](auto run) {
+      std::array<double, 3> t;
+      for (int b = 0; b < 3; ++b) {
+        std::vector<double> runs;
+        for (int rep = 0; rep < 5; ++rep) runs.push_back(time_ms([&] { run(w[it++ % copies], kMtBands[b][2]); }, 10));
+        std::sort(runs.begin(), runs.end());
+        t[b] = runs[2];
+      }
+      return t;
+    };
+    std::vector<std::array<double, 3>> ms(kMtConfigCount);
     for (int c = 0; c < kMtConfigCount; ++c) {
       ms[c].fill(1e30);
       if (kMtConfigs[c].chunks != chunks) continue;
-      for (int b = 0; b < 3; ++b) {
-        std::vector<double> runs;
-        for (int rep = 0; rep < 5; ++rep)
-          runs.push_back(time_ms([&] {
-            gemm_skinny_mt_cfg(c, x, s.K, w[it++ % copies], s.N, s.K, y, s.N, kMtBands[b][2], false, BL(0));
-          }, 10));
-        std::sort(runs.begin(), runs.end());
-        ms[c][b] = runs[2];
-      }
+      ms[c] = band_ms([&](const bf16* wc, int rows) {
+        gemm_skinny_mt_cfg(c, nullptr, s.K, wc, s.N, s.K, y, s.N, rows, false, BL(0));
+      });
     }
-    int pick[3];
+    std::vector<std::array<double, 3>> fold(draft ? 0 : kFoldConfigCount);
+    for (int c = 0; c < int(fold.size()); ++c)
+      fold[c] = band_ms([&](const bf16* wc, int rows) {
+        gemm_skinny_fold_cfg(c, nullptr, s.K, wc, s.N, s.K, y, s.N, rows, false, BL(0));
+      });
+    int pick[3], fpick[3] = {-1, -1, -1};
     for (int b = 0; b < 3; ++b) {
       pick[b] = 0;
       for (int c = 1; c < kMtConfigCount; ++c)
         if (ms[c][b] < ms[pick[b]][b]) pick[b] = c;
+      for (int c = 0; c < int(fold.size()); ++c)
+        if (fold[c][b] < ms[pick[b]][b] && (fpick[b] < 0 || fold[c][b] < fold[fpick[b]][b])) fpick[b] = c;
     }
     std::printf("\n[[gemm]]  # %s\nformat = \"%s\"\nn = %d\nk = %d\nrules = [\n", s.what, s.family, s.N, s.K);
     for (int b = 0; b < 3;) {
@@ -1256,6 +1273,25 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes(const std::vector
       b = e + 1;
     }
     std::printf("]\n");
+    if (fpick[0] >= 0 || fpick[1] >= 0 || fpick[2] >= 0) {
+      std::printf("\n[[gemm]]  # %s on k_gemm_skinny_fold (k_gemm_skinny_mt's in brackets)\nformat = \"bf16_fold\"\n"
+                  "n = %d\nk = %d\nrules = [\n", s.what, s.N, s.K);
+      for (int b = 0; b < 3;) {
+        int e = b;
+        while (e + 1 < 3 && fpick[e + 1] == fpick[b]) ++e;
+        if (fpick[b] >= 0) {
+          const FoldConfig& c = kFoldConfigs[fpick[b]];
+          std::printf("  { rows = [%d, %d], warps = %d, tiles = %d, group = %d },  #", kMtBands[b][0],
+                      kMtBands[e][1], c.warps, c.tiles, c.group);
+          for (int k = b; k <= e; ++k)
+            std::printf(" r%d %.0f (%.1f us; %.0f)", kMtBands[k][2], bytes / 1e9 / (fold[fpick[b]][k] / 1e3),
+                        fold[fpick[b]][k] * 1e3, bytes / 1e9 / (ms[pick[k]][k] / 1e3));
+          std::printf("\n");
+        }
+        b = e + 1;
+      }
+      std::printf("]\n");
+    }
     std::fflush(stdout);
     for (bf16* p : w) cudaFree(p);
     cudaFree(x);

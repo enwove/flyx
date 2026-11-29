@@ -372,6 +372,109 @@ void test_gemm_round() {
   }
 }
 
+// A round's GEMM of 17..64 rows on k_gemm_skinny_fold (bf16_fold): every compiled configuration gives the bits of
+// k_gemm_skinny_mt's 16-chunk configurations (so every row the bits it has alone, test_gemm_round) at every row count
+// 1..64, plain and accumulating, on x staged by the launch and on the scratch's bf16 rows (x null: a fused producer's,
+// test_fused_producers); on K of whole 1024s (the 27B's 5120), chunks of unequal pairs (1536, 2080), an odd span count
+// (96) and columns no configuration's tile divides.  And the dispatch of each table with bf16_fold rules (gemm(), a
+// round's rows) on its smallest such shape: every row the bits it has alone.
+void test_gemm_fold() {
+  std::printf("a round's GEMM of more than 16 rows on k_gemm_skinny_fold\n");
+  namespace t = tables;
+  // A release build compiles the configurations the tables of the loaded code's architecture reach (kReachBf16Fold):
+  // none where none of those tables has bf16_fold rules, and the checks of every configuration skip.
+#if defined(FLYX_TUNE_CANDIDATES) && !FLYX_TUNE_CANDIDATES
+  const bool none_here = t::kReachBf16Fold[t::arch_bucket(compiled_arch())] == 0;
+#else
+  const bool none_here = false;
+#endif
+  if (none_here)
+    std::printf("  skip every configuration: none compiled for the loaded code (sm_%d), whose tables have no bf16_fold "
+                "rules\n", compiled_arch());
+  int mt = -1;  // a compiled k_gemm_skinny_mt configuration of 16 chunks
+  for (int c = 0; c < kMtConfigCount && mt < 0; ++c)
+    if (kMtConfigs[c].chunks == 16 && gemm_mt_cfg_compiled(c)) mt = c;
+  struct S { int N, K; };
+  for (S s : {S{1000, 5120}, S{2560, 1536}, S{333, 96}, S{77, 2080}}) {
+    if (none_here) break;
+    seed("gemm fold", s.N, s.K);
+    const Vec x = randv(size_t(64) * s.K), y0 = randv(size_t(64) * s.N);
+    float *dx = up(x), *dy = dev<float>(size_t(64) * s.N), *dr = dev<float>(size_t(64) * s.N);
+    bf16* dw = up_bf16(randv(size_t(s.N) * s.K, 1.0 / std::sqrt(s.K)));
+    const std::vector<float> f0 = as_f32(y0);
+    int configs = 0, wrong = 0;
+    for (int c = 0; c < kFoldConfigCount; ++c) {
+      if (!gemm_fold_cfg_compiled(c)) continue;
+      ++configs;
+      for (int rows = 1; rows <= 64; ++rows)
+        for (bool acc : {false, true})
+          for (bool staged : {true, false}) {
+            const size_t n = size_t(rows) * s.N;
+            CK(cudaMemcpy(dr, f0.data(), n * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dy, f0.data(), n * 4, cudaMemcpyHostToDevice));
+            gemm_skinny_mt_cfg(mt, dx, s.K, dw, s.N, s.K, dr, s.N, rows, acc, TL);  // stages x in the scratch
+            gemm_skinny_fold_cfg(c, staged ? dx : nullptr, s.K, dw, s.N, s.K, dy, s.N, rows, acc, TL);
+            wrong += !same_bytes(dy, dr, n * 4);
+          }
+    }
+    std::printf("  %-4s %d x %d: %d configurations, rows 1..64, plain and accumulating, staged and the scratch's "
+                "rows: k_gemm_skinny_mt's bits (%d wrong)\n", wrong == 0 && configs > 0 ? "ok" : "FAIL", s.N, s.K,
+                configs, wrong);
+    g_fail += wrong != 0 || configs == 0;
+    for (void* p : std::initializer_list<void*>{dx, dy, dr, dw}) CK(cudaFree(p));
+  }
+  // The dispatch: each table with bf16_fold rules whose kernels this build has for the device, on its smallest such
+  // shape, a round's rows through gemm(): every row the bits the 1..16-row kernel gives it alone.
+  for (int tuning = 0; tuning < t::kSkuCount; ++tuning) {
+    if (!gemm_tuning_compiled_for(tuning, compiled_arch())) continue;
+    int N = 0, K = 0;
+    for (int i = 0; i < t::kRuleCount; ++i) {
+      const auto& r = t::kRules[i];
+      if (r.sku == tuning && r.fmt == 5 && (!N || size_t(r.n) * r.k < size_t(N) * K)) N = r.n, K = r.k;
+    }
+    if (!N) continue;
+    seed("gemm fold dispatch", N, K);
+    static KernelOptions o;
+    o.tuning = tuning;
+    Launch LR = TL;
+    LR.round_rows = true;
+    LR.opt = &o;
+    Launch L1 = TL;
+    L1.opt = &o;
+    const Vec x = randv(size_t(64) * K);
+    float *dx = up(x), *dy = dev<float>(size_t(64) * N), *d1 = dev<float>(N);
+    bf16* dw = up_bf16(randv(size_t(N) * K, 1.0 / std::sqrt(K)));
+    int folds = 0, wrong = 0;
+    for (int rows = 17; rows <= 64; ++rows) {
+      folds += gemm_config(tuning, 5, N, K, rows) >= 0;
+      gemm(dx, K, dw, N, K, dy, N, rows, false, LR);
+      for (int r = 0; r < rows; ++r) {
+        gemm(dx + size_t(r) * K, K, dw, N, K, d1, N, 1, false, L1);
+        wrong += !same_bytes(d1, dy + size_t(r) * N, size_t(N) * 4);
+      }
+    }
+    std::printf("  %-4s table %s, %d x %d, rows 17..64 (%d on bf16_fold rules): every row the bits it has alone (%d "
+                "rows wrong)\n", wrong == 0 ? "ok" : "FAIL", t::kSkus[tuning].name, N, K, folds, wrong);
+    g_fail += wrong != 0;
+    for (void* p : std::initializer_list<void*>{dx, dy, d1, dw}) CK(cudaFree(p));
+  }
+  // A table's bf16_fold rules serve its own GPU alone: a table that inherits it runs its shapes on k_gemm_skinny_mt.
+  int inherited = 0;
+  for (int tuning = 0; tuning < t::kSkuCount; ++tuning)
+    for (int s = t::kSkus[tuning].parent; s >= 0; s = t::kSkus[s].parent)
+      for (int i = 0; i < t::kRuleCount; ++i) {
+        const auto& r = t::kRules[i];
+        if (r.sku != s || r.fmt != 5) continue;
+        bool own = false;
+        for (int j = 0; j < t::kRuleCount; ++j)
+          own |= t::kRules[j].sku == tuning && t::kRules[j].fmt == 5 && t::kRules[j].n == r.n && t::kRules[j].k == r.k;
+        inherited += !own && gemm_config(tuning, 5, r.n, r.k, r.lo) >= 0;
+      }
+  std::printf("  %-4s a table's bf16_fold rules: none taken by the tables that inherit it (%d taken)\n",
+              inherited == 0 ? "ok" : "FAIL", inherited);
+  g_fail += inherited != 0;
+}
+
 // A drafting pass's GEMMs (DV's canvas) under every tuning table (the defaults and each GPU's): the K partition is
 // K's alone (gemm_draft_chunks) at every row count of 17..64, whatever the shape; and the weights gemm_draft takes in
 // one launch, of other shapes than the first (MiniCPM5-1B's canvas groups, which run in the first weight's tile and
@@ -829,6 +932,8 @@ void test_gemm_tables_compiled() {
         for (int rows = 17; rows <= 64; ++rows) {
           has(t::kReachBf16Mt[b], gemm_config(tuning, 3, N, K, rows), "bf16 round", tuning, b, s, rows);
           has(t::kReachBf16Mt[b], gemm_config(tuning, 4, N, K, rows), "bf16 drafting pass", tuning, b, s, rows);
+          if (const int fold = gemm_config(tuning, 5, N, K, rows); fold >= 0)
+            has(t::kReachBf16Fold[b], fold, "bf16 round on k_gemm_skinny_fold", tuning, b, s, rows);
         }
       }
     }

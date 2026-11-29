@@ -352,6 +352,7 @@ inline flyx_tensor_view view_of(const Vec& w, std::vector<uint16_t>* store, int 
 
 void test_gemm();
 void test_gemm_round();
+void test_gemm_fold();
 void test_gemm_draft_tables();
 void test_gemm_tables_compiled();
 void test_gemm_tuning_auto();

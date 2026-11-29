@@ -263,6 +263,55 @@ if x2_t and x2c_t and plain_t:
     check(got[3] == [base[3][0] | 1 << nt4w8, base[3][1] | 1 << nt4w8],
           "a table of bf16 rules alone (sm_90): its bf16 ones, for two parts too", [hex(v) for v in got[3]])
 
+# A round's GEMMs of 17..64 rows on a linear's weights on k_gemm_skinny_fold (bf16_fold): a table's shapes alone, rules
+# naming compiled configurations for rows within 17..64, each at most once (the rest the shape's bf16_rows rules); a
+# pruned build compiles what they reach on their architecture (kReachBf16Fold), the defaults none.
+FOLD = ('sku = "a"\narchitectures = ["12.0"]\n[[gemm]]\nformat = "bf16_fold"\nn = 5120\nk = 6144\nrules = [\n'
+        '  { rows = [17, 32], warps = 8, tiles = 1, group = 4 },\n'
+        '  { rows = [33, 64], warps = 7, tiles = 2, group = 4 },\n]\n'
+        '[[gemm]]\nformat = "bf16_fold"\nn = 14336\nk = 5120\n'
+        'rules = [{ rows = [49, 64], warps = 10, tiles = 2, group = 4 }]\n')
+fold_t, err = generate({"a": FOLD})
+check(fold_t is not None, "a table with bf16_fold rules generates", err)
+if fold_t and plain_t:
+    listed = fold_t.split("#define FLYX_BF16_FOLD(X)")[1].split("#define FLYX_BF16_FOLD_COUNT")[0]
+    fold = {tuple(int(v) for v in m.groups()[1:]): int(m.group(1))
+            for m in re.finditer(r"X\((\d+), (\d+), (\d+), (\d+)\) \\", listed)}
+    rules = entries(fold_t, "kRules")
+    want = [f"{{0, 5, 5120, 6144, 17, 32, {fold[(8, 1, 4)]}}}", f"{{0, 5, 5120, 6144, 33, 64, {fold[(7, 2, 4)]}}}",
+            f"{{0, 5, 14336, 5120, 49, 64, {fold[(10, 2, 4)]}}}"]
+    check(rules == want, "its rules name bf16_fold configurations (fmt 5), some rows of a shape alone", rules)
+    fold_reach = lambda t: [int(v.rstrip("u"), 16) for v in
+                            re.search(r"kReachBf16Fold\[7\] = \{(.*?)\};", t).group(1).split(", ")]
+    bits = 1 << fold[(8, 1, 4)] | 1 << fold[(7, 2, 4)] | 1 << fold[(10, 2, 4)]
+    check(fold_reach(fold_t) == [bits if b >= 5 else 0 for b in range(7)],
+          "they are reached on their architecture (sm_120) and in a build for any",
+          [hex(v) for v in fold_reach(fold_t)])
+    check(fold_reach(plain_t) == [0] * 7, "the defaults reach none", [hex(v) for v in fold_reach(plain_t)])
+    others = lambda t: [l for l in t.split("\n")
+                        if l.startswith("inline constexpr unsigned kReach") and "Fold" not in l]
+    check(others(fold_t) == others(plain_t), "they reach no other kernel")
+for rules, why in (("{ rows = [17, 40], warps = 8, tiles = 1, group = 4 }, { rows = [33, 64], warps = 8, tiles = 1, "
+                    "group = 4 }", "rows twice"),
+                   ("{ rows = [9, 32], warps = 8, tiles = 1, group = 4 }", "rows past 17..64"),
+                   ("{ rows = [17, 64], warps = 9, tiles = 1, group = 4 }", "a configuration not compiled"),
+                   ("{ rows = [17, 64], warps = 8, tiles = 1, group = 4, nt = 2 }", "a key of another kernel")):
+    _, err = generate({"a": f'sku = "a"\n[[gemm]]\nformat = "bf16_fold"\nn = 5120\nk = 6144\nrules = [{rules}]\n'})
+    check(err is not None and "bf16_fold" in err, f"refused: a bf16_fold rule of {why}", err)
+with open(CANDIDATES, encoding="utf-8") as f:
+    bad_fold = f.read().replace("[[nvfp4_skinny]]", "[[bf16_fold]]\nwarps = 8\ntiles = 3\ngroup = 4\n\n"
+                                                    "[[nvfp4_skinny]]", 1)
+with tempfile.TemporaryDirectory() as d:
+    path = os.path.join(d, "candidates.toml")
+    open(path, "w", encoding="utf-8").write(bad_fold)
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+        err = None
+    except SystemExit as e:
+        err = str(e)
+check(err is not None and "tiles 1, 2 or 4" in err, "refused: a bf16_fold configuration of 3 tiles", err)
+
 # A drafting pass's K partition is K's alone (draft_chunks), in every table: a bf16_draft rule names the tile and the
 # unroll, and serves a shape in its K's chunks (the shapes no table lists: in either partition, by K at run time).
 DRAFT = """

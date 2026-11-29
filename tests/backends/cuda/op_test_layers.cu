@@ -202,12 +202,13 @@ void test_round_rows_bf16() {
 // Rule 2 at the kernel level: a fused producer (writing the next GEMM's input
 // already rounded) followed by the GEMM that reads it gives the bits of the
 // generic producer and GEMM, for decode rows (split input) and prefill rows
-// (bf16 input), with bf16 and NVFP4 weights; for a round's rows past 16
-// (Launch::round_rows: k_gemm_skinny_mt) with bf16 weights; both layouts of the planes.  The generic GEMM stages its
-// own input where the producer writes it and the GEMM after it reads it (the skinny GEMMs' plane up to 16 rows, the
-// prefill GEMM's, a round's too, past them), so that input is poisoned between the two (NaN in bf16; in 8 bits
-// integers of -128, which no rounding gives, and NaN scales and sums), and the producer's own rows are held to the
-// generic producer's: in bf16 rows_to_bf16's of its float32 rows, in 8 bits blocks_stage's.
+// (bf16 input), with bf16 and NVFP4 weights; for a round's rows past 16 (Launch::round_rows: gemm()'s, these shapes
+// on k_gemm_skinny_mt, and every compiled k_gemm_skinny_fold configuration on the producer's rows) with bf16
+// weights; both layouts of the planes.  The generic GEMM stages its own input where the producer writes it and the
+// GEMM after it reads it (the skinny GEMMs' plane up to 16 rows, the prefill GEMM's, a round's too, past them), so
+// that input is poisoned between the two (NaN in bf16; in 8 bits integers of -128, which no rounding gives, and NaN
+// scales and sums), and the producer's own rows are held to the generic producer's: in bf16 rows_to_bf16's of its
+// float32 rows, in 8 bits blocks_stage's.
 namespace {
 void fused_producers(const std::string& layout) {
   seed("fused producers");
@@ -338,6 +339,18 @@ void fused_producers(const std::string& layout) {
     if (rows > 16) {  // a round's rows: the producers' bf16 rows for the bf16 GEMMs of 17..64 rows
       Launch LR = TL;
       LR.round_rows = true;
+      // ... on every compiled k_gemm_skinny_fold configuration too (x null: those rows), y2 from y2's values first
+      auto same_folds = [&](const bf16* w, int K, bool acc, const std::vector<float>& before, const std::string& what) {
+        bool all = true;
+        for (int c = 0; c < kFoldConfigCount; ++c) {
+          if (!gemm_fold_cfg_compiled(c)) continue;
+          CK(cudaMemcpy(y2, before.data(), before.size() * 4, cudaMemcpyHostToDevice));
+          gemm_skinny_fold_cfg(c, nullptr, K, w, N, K, y2, N, rows, acc, LR);
+          all &= same_bytes(y2, y1, before.size() * 4);
+        }
+        expect_same(what + tag, all);
+      };
+      const std::vector<float> zeros(size_t(rows) * N, 0.f);
       float *x = up(randv(size_t(rows) * H)), *h = dev<float>(size_t(rows) * H);
       rmsnorm(x, H, dwn, 1.f, 1e-6f, h, H, rows, H, 0);
       gemm(h, H, bg, N, H, y1, N, rows, false, LR);
@@ -346,6 +359,7 @@ void fused_producers(const std::string& layout) {
       rows_of(h, H, "a round's rmsnorm_split bf16 rows: rmsnorm's");
       gemm_presplit(bg, N, H, y2, N, rows, false, LR);
       same("a round's rmsnorm, bf16 GEMM");
+      same_folds(bg, H, false, zeros, "a round's rmsnorm, bf16 GEMM, every k_gemm_skinny_fold configuration");
       float *gu = up(randv(size_t(rows) * 2 * I)), *act = dev<float>(size_t(rows) * I);
       swiglu(gu, 2 * I, I, act, I, rows, 0);
       gemm(act, I, bi, N, I, y1, N, rows, false, LR);
@@ -354,16 +368,20 @@ void fused_producers(const std::string& layout) {
       rows_of(act, I, "a round's swiglu_split bf16 rows: swiglu's");
       gemm_presplit(bi, N, I, y2, N, rows, false, LR);
       same("a round's SwiGLU, bf16 GEMM");
+      same_folds(bi, I, false, zeros, "a round's SwiGLU, bf16 GEMM, every k_gemm_skinny_fold configuration");
       float *o = up(randv(size_t(rows) * vd)), *z = up(randv(size_t(rows) * vd)), *g = dev<float>(size_t(rows) * vd);
       gdn_gated_norm(o, z, vd, dgw, 1e-6f, g, rows, gd, 0);
-      CK(cudaMemset(y2, 0, size_t(rows) * N * 4));
-      CK(cudaMemset(y1, 0, size_t(rows) * N * 4));
+      const std::vector<float> resid = as_f32(randv(size_t(rows) * N));  // a residual the projection adds to
+      CK(cudaMemcpy(y1, resid.data(), resid.size() * 4, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(y2, resid.data(), resid.size() * 4, cudaMemcpyHostToDevice));
       gemm(g, vd, bv, N, vd, y1, N, rows, true, LR);
       poison(vd);
       gdn_gated_norm_split(o, z, vd, dgw, 1e-6f, rows, gd, LR);
       rows_of(g, vd, "a round's gdn_gated_norm_split bf16 rows: gdn_gated_norm's");
       gemm_presplit(bv, N, vd, y2, N, rows, true, LR);
       same("a round's gated norm, bf16 GEMM (accumulate)");
+      same_folds(bv, vd, true, resid, "a round's gated norm, bf16 GEMM (accumulate), every k_gemm_skinny_fold "
+                                      "configuration");
       for (float* p : {x, h, gu, act, o, z, g}) CK(cudaFree(p));
     }
   }
