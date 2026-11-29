@@ -425,9 +425,9 @@ void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock
   };
   {
     std::vector<std::unique_ptr<Reply>> eight;
-    eight.push_back(job(66, 32300));
+    eight.push_back(job(66, 32768 - 64));
     check(eight_gate.wait(1), "lead 32K request reached prefill");
-    for (int i = 0; i < 7; ++i) eight.push_back(job(87 + i, 32300));
+    for (int i = 0; i < 7; ++i) eight.push_back(job(87 + i, 32768 - 64));
     eight_gate.allow(1);
     check(eight_gate.wait(2), "32K requests reached their next scheduling boundary");
     TelemetrySnapshot t;
@@ -435,9 +435,9 @@ void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock
     bool ok = false;
     sched.telemetry(&t, &d, &ok);
     check(t.running == 8 && t.sessions.size() == 8 && t.model.full_context_sessions == 1 &&
-              std::all_of(t.sessions.begin(), t.sessions.end(), [](auto s) { return s.capacity == 32768; }) &&
+              std::all_of(t.sessions.begin(), t.sessions.end(), [](auto s) { return s.capacity == 33792; }) &&
               t.ledger_used <= kRoom + kWeights + kWorkspace,
-          "eight active independent 32K layouts admitted by the scheduler on the 12.62 GB mock budget");
+          "eight simultaneous exact-32K requests fit with 33,792 positions each on the 12.62 GB mock budget");
     for (auto& r : eight) r->job->cancel();
     eight_gate.allow(2);
   }
@@ -531,12 +531,12 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   rq.prompt.assign(320, 7);
   rq.ignore_eos = true;
   const auto full = engine.plan_for_capacity(request_capacity(engine, rq));
-  rq.max_new_tokens = 32000;
+  rq.max_new_tokens = 32768 - int(rq.prompt.size());
   const auto small = engine.plan_for_capacity(request_capacity(engine, rq));
   check(full.layout.max_ctx == kMillion && full.size.device_positions >= full.size.strata_from &&
             full.size.strata_from == kSwitch && full.size.copies == 8 && engine.sessions_that_fit() == 1,
         "unbounded solo request keeps the loaded 1M layout and the entire exact AUTO prefix");
-  check(small.layout.max_ctx == 32768 && small.size.copies == 0 && small.size.device <= kRoom / 8 &&
+  check(small.layout.max_ctx == 33792 && small.size.copies == 0 && small.size.device <= kRoom / 8 &&
             engine.ledger().used() == kWeights + kWorkspace, "side-effect-free 32K quotes share one workspace");
   SnapshotStore store(8 << 20, 4096);
   PrefixCache cache(&engine, 8, &store);
@@ -567,6 +567,7 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   for (auto* s : active) s->set_in_use(false);
   // Replace the earlier (large-layout) checkpoint by a short conversation's own history.
   rq.prompt.assign(340, 8);
+  rq.max_new_tokens = 32768 - int(rq.prompt.size());
   if (generate(*active.front(), rq, {}, &result, &err)) return check(false, err);
   auto* long_again = acquire(full);
   if (!long_again) return check(false, err);

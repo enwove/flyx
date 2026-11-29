@@ -558,16 +558,20 @@ void test_capacity_parity(const char* model) {
     Session standalone(&e), bounded(&e);
     const auto plan = e.plan_for_capacity(request_capacity(e, rq));
     if (!standalone.init(&err) || !bounded.init(plan, &err)) return check(false, err);
-    check(standalone.capacity() == options.max_ctx && bounded.capacity() == 4096 && plan.size.host == 0 &&
+    check(standalone.capacity() == options.max_ctx && bounded.capacity() == 5120 && plan.size.host == 0 &&
               collect(standalone) == collect(bounded), "full and bounded cpu_ref generate identical token IDs");
   }
+  rq.max_new_tokens = 6144 - int(rq.prompt.size());
+  check(request_capacity(e, rq) == 7168, "exact half-step retains one aligned headroom allowance");
+  ++rq.max_new_tokens;
+  check(request_capacity(e, rq) == 9216, "one logical position over the half-step advances to the next tier");
   rq.max_new_tokens = INT32_MAX;
   check(request_capacity(e, rq) == options.max_ctx, "wide prompt plus limit arithmetic saturates at model context");
   rq.prefill_only = true;
   check(request_capacity(e, rq) == options.max_ctx, "prewarm reserves the requested follow-up envelope");
   rq.max_new_tokens = 0;
-  rq.prompt.resize(3950);
-  check(request_capacity(e, rq) == 8192, "prewarm crosses the tier boundary with the engine reply default");
+  rq.prompt.resize(4090);
+  check(request_capacity(e, rq) == 7168, "prewarm crosses the tier boundary with the engine reply default");
 }
 
 }  // namespace

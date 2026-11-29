@@ -61,15 +61,20 @@ Generation::Progress Generation::advance(bool wait) {
 int request_capacity(const Engine& engine, const GenerateRequest& request) {
   const int ctx = engine.options().max_ctx;
   if (request.prompt.size() >= size_t(ctx)) return ctx;
-  // The verifier can write a wide round and roll it back, with another already submitted.
-  // Leave flyx_room's guard beyond every such row; neither a round nor a canonical prefill pass is cut.
-  const int64_t reach = int64_t(request.prompt.size()) + output_limit(engine, request) +
-                        FLYX_MAX_IN_FLIGHT * FLYX_MAX_WIDE_ROWS + FLYX_MAX_ROWS;
-  // A prewarm reserves the same reply envelope as its follow-up. Growing conversations cross
-  // at most one tier per doubling, including the final tier at the model context.
-  int64_t tier = 4096;
-  while (tier < reach && tier < ctx) tier *= 2;
-  return int(std::min<int64_t>(ctx, tier));
+  // A prewarm reserves the same logical output envelope as its follow-up. Bucket that envelope before
+  // adding physical guard rows, so a request right at a tier boundary still gets that tier.
+  const int64_t logical = int64_t(request.prompt.size()) + output_limit(engine, request);
+  if (logical >= ctx) return ctx;
+  int64_t base = 4096;
+  while (base + base / 2 < logical) base *= 2;
+  const int64_t tier = logical <= base ? base : base + base / 2;
+
+  // The verifier may roll back a wide round with another already submitted. Keep flyx_room's guard
+  // beyond both and round the extra positions up to one allocation unit.
+  constexpr int64_t guard = FLYX_MAX_IN_FLIGHT * FLYX_MAX_WIDE_ROWS + FLYX_MAX_ROWS;
+  constexpr int64_t alignment = 1024;
+  constexpr int64_t headroom = (guard + alignment - 1) / alignment * alignment;
+  return int(std::min<int64_t>(ctx, tier + headroom));
 }
 
 std::string prompt_too_long(size_t tokens, int max_ctx) {

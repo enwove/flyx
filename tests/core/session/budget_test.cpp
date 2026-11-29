@@ -9,6 +9,7 @@
 #include <future>
 #include <thread>
 
+#include "core/exec/generation.h"
 #include "core/session/prefix_cache.h"
 
 using namespace flyx;
@@ -195,6 +196,52 @@ int main(int argc, char** argv) {
     check(s && held && store.load(&snapshot, s->seq(), *held, 3, &err) == 2 && !store.find({4, 5}, 2, 0) &&
               store.reserved() == 4096 && tiered.host_in_use() == 4096,
           "host-tier admission preserves the older incoming snapshot while shrinking the cache");
+
+    GenerateRequest request;
+    request.prompt = prompt;
+    request.max_new_tokens = 1;
+    request.ignore_eos = true;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      // The first full grant has to free both the short resident and its matching RAM-only checkpoint.
+      // Force fresh admission on retry as well, so live reuse cannot mask a sticky cache error.
+      auto* full = pool.acquire(tiered.full_session(), prompt, {}, &c, &err);
+      GenerateResult result;
+      check(full && !c.pressure && !store.find(prompt, 2, 0) && store.reserved() == 0 &&
+                tiered.host_in_use() == 8192 && generate(*full, request, {}, &result, &err) == 0 &&
+                result.usage.reused_tokens == 0 && result.reuse == "cold start" && result.usage.new_tokens == 1,
+            attempt ? "a fresh retry also completes cold" : "an unspillable checkpoint yields to full host admission");
+      pool.clear();
+      c = {};
+    }
+  }
+  {
+    options.max_ctx = 16384;
+    host_per_position = 4096;
+    options.kv_ram = options.max_ctx * host_per_position;
+    Engine tiered;
+    if (!tiered.load(argv[1], options, &err)) return 1;
+    SnapshotStore store(tiered.host_room(), 4096);
+    PrefixCache pool(&tiered, 2, &store);
+    PrefixCache::Choice choice;
+    GenerateRequest request;
+    request.prompt.assign(320, 7);
+    request.prefill_only = true;
+    request.max_new_tokens = 1;
+    const auto small = tiered.plan_for_capacity(request_capacity(tiered, request));
+    auto* first = pool.acquire(small, request.prompt, {}, &choice, &err);
+    GenerateResult result;
+    if (!first || generate(*first, request, {}, &result, &err)) return 1;
+    request.prompt.push_back(8);
+    const auto larger = tiered.plan_for_capacity(2 * small.layout.max_ctx);
+    observe_allocation = [&] {
+      check(store.find(request.prompt, 320, 0) && store.budget() == tiered.host_room() - small.size.host - larger.size.host,
+            "the growing history is parked and protected under the reduced cache budget before allocation");
+    };
+    auto* next = pool.acquire(larger, request.prompt, {}, &choice, &err);
+    observe_allocation = {};
+    check(next && pool.size() == 1 && generate(*next, request, {}, &result, &err) == 0 &&
+              result.usage.reused_tokens == 320 && result.reuse.find("host memory") != std::string::npos,
+          "a compatible snapshot carries the original prompt into the larger sequence");
   }
   return failures != 0;
 }

@@ -118,15 +118,15 @@ Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* ch
   return nullptr;
 }
 
-uint64_t PrefixCache::cache_budget(uint64_t available_host, uint64_t pending_host) const {
-  const uint64_t left = available_host - std::min(available_host, pending_host);
-  // On an automatic-budget reload, the old store pieces were already missing from the free-RAM reading.
-  return std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left));
-}
-
-bool PrefixCache::cache_room(uint64_t pending_host, const SnapshotStore::Entry* restore) {
+void PrefixCache::cache_room(uint64_t pending_host, const SnapshotStore::Entry* restore) {
+  if (!store_) return;
   const uint64_t room = e_->host_room();
-  return !store_ || store_->set_budget(cache_budget(room - std::min(room, e_->host_in_use()), pending_host), restore);
+  const uint64_t available = room - std::min(room, e_->host_in_use());
+  const uint64_t left = available - std::min(available, pending_host);
+  // On an automatic-budget reload, the old store pieces were already missing from the free-RAM reading.
+  const uint64_t budget = std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left));
+  // Try to keep or spill the incoming checkpoint. If it cannot coexist with the sequence, admit it cold.
+  if (!restore || !store_->set_budget(budget, restore)) store_->set_budget(budget);
 }
 
 Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vector<int32_t>& prompt,
@@ -135,11 +135,13 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   auto restore = [&]() {
     return store_ && !prompt.empty() ? store_->find(prompt, prompt.size() - 1, 0, &media) : nullptr;
   };
-  auto evict = [&](auto victim) {
+  auto park = [&](auto victim) {
     if (store_ && store_->keeps() && victim->s->resident_tokens()) {
       std::string why;
       victim->s->save_to(*store_, &why, restore());
     }
+  };
+  auto release = [&](auto victim) {
     slots_.erase(victim);
     cache_room(0, restore());
   };
@@ -165,25 +167,26 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     const bool fits = device >= plan.size.device && host >= plan.size.host;
     bool backend_oom = false;
     if (size() < max_ && fits) {
-      const auto* incoming = restore();
-      if (cache_room(plan.size.host, incoming)) {
-        auto session = std::make_unique<Session>(e_);
-        Session::InitFailure failure;
-        if (session->init(plan, err, &failure)) {
-          preferred = by_id(previous);
-          if (preferred != slots_.end()) evict(preferred);
-          auto share = by_id(choice->share);
-          if (share != slots_.end()) share->s->share_system_checkpoint(restore());
-          session->set_store(store_);
-          slots_.push_back({std::move(session), 0, next_id_++});
-          choice->reason = "new session " + std::to_string(slots_.back().id);
-          return give(slots_.back());
-        }
-        cache_room(0, incoming);
-        if (failure == Session::InitFailure::kError) return nullptr;
-        backend_oom = failure == Session::InitFailure::kBackendOom;
-        if (!backend_oom) return wait();  // a concurrent reservation won the race
+      preferred = by_id(previous);
+      // Park the growing history before the new host lease shrinks the cache. Keep its sequence live
+      // through init, so an allocation failure can still reclaim an unrelated resident first.
+      if (preferred != slots_.end()) park(preferred);
+      cache_room(plan.size.host, restore());
+      auto session = std::make_unique<Session>(e_);
+      Session::InitFailure failure;
+      if (session->init(plan, err, &failure)) {
+        if (preferred != slots_.end()) release(preferred);
+        auto share = by_id(choice->share);
+        if (share != slots_.end()) share->s->share_system_checkpoint(restore());
+        session->set_store(store_);
+        slots_.push_back({std::move(session), 0, next_id_++});
+        choice->reason = "new session " + std::to_string(slots_.back().id);
+        return give(slots_.back());
       }
+      cache_room(0, restore());
+      if (failure == Session::InitFailure::kError) return nullptr;
+      backend_oom = failure == Session::InitFailure::kBackendOom;
+      if (!backend_oom) return wait();  // a concurrent reservation won the race
     }
 
     auto sibling = by_id(choice->sibling);
@@ -211,7 +214,10 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     if (!backend_oom && reuse != slots_.end()) {
       const int id = reuse->id;
       preferred = by_id(previous);
-      if (preferred != slots_.end()) evict(preferred);
+      if (preferred != slots_.end()) {
+        park(preferred);
+        release(preferred);
+      }
       auto& slot = *by_id(id);
       choice->reason = "session " + std::to_string(id) + " reused (" +
                        (choice->sibling ? "shares a prefix)" : "least recently used)");
@@ -219,17 +225,9 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       return give(slot);
     }
     if (possible_device < plan.size.device || possible_host < plan.size.host) return wait();
-    // The incoming snapshot is also a host resident. If it cannot coexist even after idle reclamation,
-    // move it to disk while every live history is still intact, or wait for busy host leases to return.
-    const auto* held = restore();
-    const uint64_t eventual_cache = cache_budget(possible_host, plan.size.host);
-    if (held && held->pieces.size() > eventual_cache / held->piece && !store_->set_budget(eventual_cache, held)) {
-      if (held->pieces.size() <= cache_budget(e_->host_room(), plan.size.host) / held->piece) return wait();
-      *err = "the session and its incoming checkpoint exceed host RAM; increase --kv-ram or enable --kv-disk";
-      return nullptr;
-    }
     if (victim == slots_.end()) return backend_oom ? nullptr : wait();
-    evict(victim);  // checkpoint and release both leases before retrying the allocator
+    park(victim);
+    release(victim);  // checkpoint and release both leases before retrying the allocator
   }
 }
 
