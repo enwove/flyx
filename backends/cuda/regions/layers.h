@@ -67,6 +67,24 @@ inline void draft_head_pick(const HeadBlock& head, const float* x, int nr, int k
                             const Launch& L, float* prob = nullptr, float* margin = nullptr) {
   draft_head_pick(head, x, nr, k, idx, val, pick_scratch(s), L, false, prob, margin);
 }
+// Gemma 4's clustered assistant head's pick of k drafts (cluster_head_pick) in a row's draft-pick room
+// (DraftPickScratch::logits), in floats from its start: the centroids' scores, the best top_k clusters' scores, their
+// top_k * per tokens' scores, then as ints those clusters, their tokens and the places of the k picked.  end: the
+// room it takes, which bind() checks a row has.
+struct ClusterPickRoom {
+  int64_t cscore, cval, score, clusters, cand, pos, end;
+};
+inline ClusterPickRoom cluster_pick_room(int n_centroids, int top_k, int per, int k) {
+  ClusterPickRoom r{};
+  const int64_t C = int64_t(top_k) * per;
+  r.cval = r.cscore + n_centroids;
+  r.score = r.cval + top_k;
+  r.clusters = r.score + C;
+  r.cand = r.clusters + top_k;
+  r.pos = r.cand + C;
+  r.end = r.pos + k;
+  return r;
+}
 // Shared two-stage rough+exact pick for additive draft heads: softcap(head(x_base) + extra(x_extra) + bias).
 bool draft_head_additive_ready(const HeadBlock& head, const Lin& extra, const SignHead& extra_coarse, int K_extra);
 void draft_head_pick_additive_step(const HeadBlock& head, const float* x_base, const Lin& extra,

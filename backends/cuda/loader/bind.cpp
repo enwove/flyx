@@ -8,6 +8,7 @@
 #include "backends/common/target_stacks.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/ple_budget.h"
+#include "backends/cuda/regions/layers.h"
 #include "ops/rope/ref.h"
 #include "ops/sampling/sampling.h"
 
@@ -1798,8 +1799,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         t.layers = g.layers;
         if (g.centroids >= 0) {  // its clustered head (E2B / E4B)
           const int V = g.vocab;
-          expect(g.n_centroids > 0 && V % g.n_centroids == 0 && g.top_k > 0 && g.top_k <= std::min(g.n_centroids, kWalkMax) &&
-                     g.n_centroids + 2 * (g.top_k * (V / g.n_centroids) + g.top_k) + ops::kMtpCands <=
+          expect(g.n_centroids > 0 && V % g.n_centroids == 0 && g.top_k > 0 &&
+                     g.top_k <= std::min(g.n_centroids, kWalkMax) &&
+                     cluster_pick_room(g.n_centroids, g.top_k, V / g.n_centroids, ops::kMtpCands).end <=
                          std::max(V, kDraftPickFloats),
                  "Gemma 4's assistant: clusters that do not split its vocabulary, or more than its pick's room");
           t.centroids = L.lin(g.centroids);

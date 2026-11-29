@@ -26,18 +26,20 @@ void draft_head_pick(const HeadBlock& head, const float* x, int nr, int k, int* 
 }
 
 // Gemma 4's clustered assistant head (E2B / E4B), a row: its centroids' logits, the tokens of its top_k best clusters
-// scored by its bf16 head, their best k (ids and logits; prob and margin over those candidates), in the pick's room.
+// scored by its bf16 head, their best k (ids and logits; prob and margin over those candidates), in the pick's room
+// as cluster_pick_room lays it out.
 void cluster_head_pick(const Gemma4MtpBlock& b, const HeadBlock& head, const float* x, int k, int* idx, float* val,
                        const DraftPickScratch& sc, const Launch& L, float* prob, float* margin) {
   // supported() refuses such a head at load
   if (!head.w || head.softcap > 0.f) throw std::logic_error("cuda: a clustered assistant head not in bf16, or capped");
   const int H = head.hidden, per = head.vocab / b.n_centroids, C = b.top_k * per;
-  float* cscore = sc.logits;              // [n_centroids]
-  float* cval = cscore + b.n_centroids;   // [top_k]
-  float* score = cval + b.top_k;          // [C]
-  int* clusters = reinterpret_cast<int*>(score + C);  // [top_k]
-  int* cand = clusters + b.top_k;         // [C]
-  int* pos = cand + C;                    // [k]
+  const ClusterPickRoom room = cluster_pick_room(b.n_centroids, b.top_k, per, k);
+  float* cscore = sc.logits + room.cscore;
+  float* cval = sc.logits + room.cval;
+  float* score = sc.logits + room.score;
+  int* clusters = reinterpret_cast<int*>(sc.logits + room.clusters);
+  int* cand = reinterpret_cast<int*>(sc.logits + room.cand);
+  int* pos = reinterpret_cast<int*>(sc.logits + room.pos);
   gemm(x, H, b.centroids, b.n_centroids, H, cscore, b.n_centroids, 1, false, L);
   topk_rows(cscore, b.n_centroids, b.n_centroids, b.top_k, clusters, cval, 1, L.st);
   cluster_candidates(clusters, b.top_k, b.token_order, per, cand, L.st);
