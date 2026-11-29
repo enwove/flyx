@@ -632,6 +632,67 @@ void expert_estimates() {
   }
 }
 
+// A PLE table beside cold experts: on the host it takes the room the experts' host storage leaves, and it counts in
+// the host storage the estimate reports (the caller's host check sees both).
+void ple_beside_offload() {
+  constexpr int e = 2, k = 256, rows = 64, row_bytes = 34;
+  std::vector<uint8_t> data(e * 2 * k * 272), table(rows * row_bytes);
+  flyx_tensor_view gu{"gate_up", FLYX_DT_GGML_Q8_0, 3, {e, 2 * k, k}, data.data(), data.size()};
+  flyx_tensor_view down{"down", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
+  flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
+  flyx_tensor_view ple{"ple", FLYX_DT_GGML_Q8_0, 2, {rows, row_bytes}, table.data(), table.size()};
+  ple.read_at = [](const void*, uint64_t, void*, size_t) { return 0; };
+  flyx_weight weights[] = {{&gu}, {&down}, {&router}, {&ple}};
+  weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
+  flyx_block blocks[2]{};
+  blocks[0].kind = FLYX_BLOCK_PLE;
+  blocks[0].ple.hidden = k;
+  blocks[0].ple.ngram = 2;
+  blocks[0].ple.heads_per_order = 1;
+  blocks[0].ple.table = 3;
+  auto& b = blocks[1];
+  b.kind = FLYX_BLOCK_MOE;
+  b.moe.hidden = b.moe.inter = k;
+  b.moe.n_experts = e;
+  b.moe.top_k = 2;
+  b.moe.router = 2;
+  b.moe.router_bias = -1;
+  b.moe.down = 1;
+  flyx_model_desc d{};
+  d.weights = weights;
+  d.n_weights = 4;
+  d.blocks = blocks;
+  d.n_blocks = 2;
+  flyx_open_options opts{};
+  opts.options = "blocks=packed";
+  opts.gpu_experts_plus_one = flyx_encode_cap(0);
+  flyx_load_estimate cold{};
+  opts.ple_placement = FLYX_PLE_DISK;
+  require(estimate_load(&d, &opts, 0, 0, &cold) == 0 && cold.ple_placement == FLYX_PLE_DISK,
+          "estimate cold experts beside a PLE table on disk");
+  const uint64_t offloaded = cold.offload_pinned_bytes + cold.offload_pageable_bytes;
+  require(offloaded > 0, "cold experts take host storage");
+  opts.ple_placement = FLYX_PLE_AUTO;
+  for (const auto& [room, placement] : {std::pair{offloaded + table.size(), int(FLYX_PLE_HOST)},
+                                        std::pair{offloaded + table.size() - 1, int(FLYX_PLE_DISK)},
+                                        std::pair{uint64_t(table.size()), int(FLYX_PLE_DISK)}}) {
+    opts.ple_host_room = room;
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0 && est.ple_placement == placement,
+            "a PLE table on the host takes the room the cold experts leave");
+    require(est.offload_pinned_bytes == cold.offload_pinned_bytes &&
+                est.offload_pageable_bytes == cold.offload_pageable_bytes +
+                                                  (placement == FLYX_PLE_HOST ? table.size() : 0),
+            "a PLE table on the host counts in the host storage the load needs");
+  }
+  opts.ple_host_room = table.size();
+  opts.ple_hot_bytes = 1000;
+  flyx_load_estimate hybrid{};
+  require(estimate_load(&d, &opts, 0, 0, &hybrid) == 0 && hybrid.ple_placement == FLYX_PLE_HYBRID &&
+              hybrid.offload_pageable_bytes == cold.offload_pageable_bytes + 1000,
+          "a hybrid PLE table counts its row cache in the host storage");
+}
+
 void staging_rollover() {
   constexpr int passes = 5, width = (1 << 20) + 17;
   for (bool bounce : {false, true}) {
@@ -901,6 +962,7 @@ int main() {
     companion_estimates();
     route_budget_and_ticket();
     expert_estimates();
+    ple_beside_offload();
     layer_estimates();
     staging_rollover();
     residual_query_extent();

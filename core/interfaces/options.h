@@ -2,6 +2,7 @@
 // Typed configuration option enums and canonical string parsers shared by core, models, and apps.
 #pragma once
 
+#include <algorithm>
 #include <charconv>
 #include <iterator>
 #include <string>
@@ -86,6 +87,11 @@ inline bool parse_kv_method(std::string_view value, KvMethodSpec* out, std::stri
 inline int host_ple_placement(uint64_t bytes, bool file_backed, uint64_t room, uint64_t hot_bytes) {
   if (!file_backed || bytes <= room) return FLYX_PLE_HOST;
   return hot_bytes ? FLYX_PLE_HYBRID : FLYX_PLE_DISK;
+}
+
+// Host memory a PLE table of `bytes` takes at a placement: all of it on the host, at most its row cache in hybrid.
+inline uint64_t ple_host_bytes(int placement, uint64_t bytes, uint64_t hot_bytes) {
+  return placement == FLYX_PLE_HOST ? bytes : placement == FLYX_PLE_HYBRID ? std::min(bytes, hot_bytes) : 0;
 }
 
 inline bool parse_ple_placement(std::string_view value, int* out, std::string* err) {

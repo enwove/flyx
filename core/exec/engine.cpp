@@ -1218,7 +1218,14 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
 
     if (ple && ple_placement == FLYX_PLE_AUTO && oo.ple_placement == FLYX_PLE_GPU) {
       ahead.stop();
-      ple_placement = interfaces::host_ple_placement(ple->nbytes, ple->read_at != nullptr, oo.ple_host_room, oo.ple_hot_bytes);
+      // Off the device: the backend's placement for no free VRAM where it gives one (its host room leaves the
+      // offloaded weights theirs), else the table's room alone.
+      flyx_load_estimate off_device{};
+      ple_placement = query_estimate(0, 0, &off_device) && off_device.ple_placement &&
+                              off_device.ple_placement != FLYX_PLE_GPU
+                          ? off_device.ple_placement
+                          : interfaces::host_ple_placement(ple->nbytes, ple->read_at != nullptr, oo.ple_host_room,
+                                                           oo.ple_hot_bytes);
       upsert_adj("ple", "gpu", "off-device", "moved PLE table off device after a VRAM allocation failure");
       continue;
     }

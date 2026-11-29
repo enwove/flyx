@@ -1881,15 +1881,21 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   // Minimum non-weight device headroom: CUDA context + kernel modules + workspace + minimal KV/graphs.
   if (ple_tables) {
     const uint64_t resident = size_add(out->weights_bytes, ple_tables);
+    const uint64_t hot_bytes = opts ? opts->ple_hot_bytes : 0;
     out->ple_placement = opts ? opts->ple_placement : FLYX_PLE_AUTO;
     if (out->ple_placement == FLYX_PLE_AUTO) {
       const int ctx = std::max<int>(FLYX_MAX_ROWS, opts ? opts->max_ctx : 0);
+      // On the host the table takes the room the split's offloaded weights leave.
+      const uint64_t room = opts ? opts->ple_host_room : 0;
+      const uint64_t left = room - std::min(room, size_add(offload.pinned_bytes, offload.pageable_bytes));
       out->ple_placement = ple_fits_gpu(free_vram, total_vram, resident, out->target_kv_bytes_per_position, ctx)
                                ? FLYX_PLE_GPU
-                               : interfaces::host_ple_placement(ple_tables, file_backed, opts ? opts->ple_host_room : 0,
-                                                                opts ? opts->ple_hot_bytes : 0);
+                               : interfaces::host_ple_placement(ple_tables, file_backed, left, hot_bytes);
     }
     if (out->ple_placement == FLYX_PLE_GPU) out->weights_bytes = resident;
+    // And beside them, it is host storage the load needs: the caller's host check counts both.
+    out->offload_pageable_bytes = size_add(out->offload_pageable_bytes,
+                                           interfaces::ple_host_bytes(out->ple_placement, ple_tables, hot_bytes));
   }
   out->min_runtime_bytes = min_runtime(out->weights_bytes);
   // Extra headroom above hard_need to keep drafter weights at full auto precision (vs compacting to NVFP4).

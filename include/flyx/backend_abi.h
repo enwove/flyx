@@ -1078,8 +1078,9 @@ typedef struct {
   uint64_t target_kv_bytes_per_position; /* resident exact target K/V, including scales, before placement (ABI 48) */
   int32_t vision_device;                 /* resolved flyx_vision_device for this estimate (ABI 48) */
   int32_t ple_placement;                 /* resolved table placement, AUTO when no PLE table (ABI 56) */
-  /* ABI 57: supported placement axes and additional host storage required for the requested split.
-   * Zero for both counts means that this backend/model cannot offload weights. */
+  /* ABI 57: supported placement axes and additional host storage required for the requested split (a PLE table the
+   * load keeps in host memory included, in the pageable bytes). Zero for both counts means that this backend/model
+   * cannot offload weights. */
   int32_t experts_per_layer, dense_layers;
   uint64_t offload_pinned_bytes, offload_pageable_bytes;
   /* ABI 57: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
