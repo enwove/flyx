@@ -1166,6 +1166,10 @@ int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd) {
   return hd > 256 ? std::min(opt.rows_mma_from, per_head_keys_512(nh)) : 0;
 }
 
+int round_splits(int hd, int nkv) {
+  return hd <= 256 || nkv < 1 ? kRoundSplits : std::max(1, std::min(kRoundSplitsWide, device_sm_count() / nkv));
+}
+
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd) {
   if (opt.attention == kAttnPerHead || nkv <= 0 || nh % nkv != 0) return false;
   return gqa_compiled(hd, nh / nkv);

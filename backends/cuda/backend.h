@@ -732,17 +732,6 @@ inline size_t target_start(const flyx_plan* p) {
   return i;
 }
 
-// Key splits of a round's attention (the partials' slots): the tensor-core kernel uses up to 64, the float32 ones up
-// to kAttnCoresSplits (fewer at short contexts).
-constexpr int kRoundSplits = 64;
-// A round's key splits for an attention layer of head dim hd over nkv K/V heads: kRoundSplits, but at head dim 512
-// (Gemma 4's global layers: one to four K/V heads, up to a few GB of them a token at 200K keys) one wave of the rows
-// kernel's blocks (one an SM there): the device's SMs over the K/V heads, at most kRoundSplitsWide.  64 left blocks of
-// a nearly empty second wave (cuda_bench attn, RTX PRO 6000, 200K keys: four K/V heads 1263 -> 1502 GB/s with 47,
-// one 826 -> 1322 with 128; RTX 5060 Ti, one at 4K keys: 47 -> 29 us a layer with 36).  Fixed per layer and device:
-// a row's splits are its own keys' (attn_split_range), whatever rows its round has.
-constexpr int kRoundSplitsWide = 128;
-int round_splits(int hd, int nkv);
 // What a round's attention reads of a cache with a low-bit copy: the cache (every position), the
 // copy (strata attention), or both, the copy's output replacing the rows at the switch or past it.
 enum StrataPhase { kStrataNone, kStrataAll, kStrataBoth };

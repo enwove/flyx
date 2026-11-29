@@ -12,17 +12,6 @@
 
 namespace flyx::cuda {
 
-int round_splits(int hd, int nkv) {
-  if (hd <= 256 || nkv < 1) return kRoundSplits;
-  static const int sms = [] {
-    int dev = 0, n = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-    return std::max(n, 1);
-  }();
-  return std::max(1, std::min(kRoundSplitsWide, sms / nkv));
-}
-
 RowNeeds row_needs(const flyx_bmodel* m) {
   RowNeeds n;
   int k = 0;  // largest GEMM K
