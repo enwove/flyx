@@ -68,8 +68,9 @@ struct RefModel {
   int dspark = -1;  // the DSpark drafter block, -1: none
   int dflash_tap_off = 0, dspark_tap_off = 0, total_taps = 0;
   int ring_width = 0;
-  // Every residual add of the stack a weight with NVFP4 inputs and the embedding a bf16 table: the engine keeps a
-  // prefill pass's residual in bf16 (as vLLM, SGLang and basalt do), each sum in float32 then rounded.
+  // Every residual add of the stack a weight with NVFP4 inputs, its product added as it is, and the embedding a bf16
+  // table, its rows as stored: the engine keeps a prefill pass's residual in bf16 (as vLLM, SGLang and basalt do),
+  // each sum in float32 then rounded.
   bool res16 = false;
   // Option profile=1: milliseconds by kind of node, printed when the model closes.
   bool profile = false;
@@ -2283,7 +2284,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     // formats in the format of most of its weights and quantizes the others into it at load: Q8_0 from their bf16
     // values beside GGML blocks (taking the stack's 8-bit or binary16 inputs), NVFP4 planes of their own rows' scales
     // beside NVFP4 ones (bf16 inputs, NVFP4 in long passes as the model's NVFP4 weights take them), all of it bf16
-    // beside floats.  The reference reads those members so.  (MTP's layer is a drafter's: its weights stay exact.)
+    // beside floats.  The reference reads those members so.  (MTP's layer and Gemma 4's assistant's are a drafter's:
+    // their weights stay exact.)
     enum class Held { kQ8, kNvfp4, kBf16 };
     struct HeldAs {
       Held as;
@@ -2302,11 +2304,16 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         if (b.kind == FLYX_BLOCK_MTP) {
           drafting.insert({b.mtp.attn, b.mtp.mlp});
           if (b.mtp.has_hc) drafting.insert({b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head});
+        } else if (b.kind == FLYX_BLOCK_GEMMA4_MTP) {
+          for (int j = 0; j < 2 * b.gemma4_mtp.layers; ++j) drafting.insert(b.gemma4_mtp.first_layer + j);
         }
-      auto stack = [&](std::initializer_list<int> ws) {
+      auto stack = [&](std::initializer_list<int> members) {
+        std::vector<int> ws;  // the members a block has (Gemma 4's attention, its v k's projection: q|k)
+        for (int w : members)
+          if (w >= 0) ws.push_back(w);
         size_t weights_of[3] = {};
         for (int w : ws) {
-          if (w < 0 || w >= desc->n_weights || !desc->weights[w].t || desc->weights[w].t->ndim != 2) return;
+          if (w >= desc->n_weights || !desc->weights[w].t || desc->weights[w].t->ndim != 2) return;
           weights_of[form(w)] += size_t(desc->weights[w].t->shape[0]) * size_t(desc->weights[w].t->shape[1]);
         }
         const Form major = weights_of[kBlocks] >= std::max(weights_of[kFp4], weights_of[kFloat]) ? kBlocks
@@ -2604,34 +2611,39 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       }
     }
     {
-      std::vector<char> drafter(size_t(desc->n_blocks), 0);  // the MTP layer's blocks add to no residual of a pass
-      for (int i = 0; i < desc->n_blocks; ++i)
-        if (desc->blocks[i].kind == FLYX_BLOCK_MTP) {
-          const auto& t = desc->blocks[i].mtp;
-          drafter[size_t(t.attn)] = 1;
-          drafter[size_t(t.mlp)] = 1;
-          if (t.has_hc) {
-            drafter[size_t(t.hc_attn)] = 1;
-            drafter[size_t(t.hc_ffn)] = 1;
-            drafter[size_t(t.hc_head)] = 1;
+      // The drafters' layers (the MTP layer's blocks, the assistant's) add to no residual of a pass.
+      std::vector<char> drafter(size_t(desc->n_blocks), 0);
+      for (int i = 0; i < desc->n_blocks; ++i) {
+        const flyx_block& b = desc->blocks[i];
+        if (b.kind == FLYX_BLOCK_MTP) {
+          drafter[size_t(b.mtp.attn)] = 1;
+          drafter[size_t(b.mtp.mlp)] = 1;
+          if (b.mtp.has_hc) {
+            drafter[size_t(b.mtp.hc_attn)] = 1;
+            drafter[size_t(b.mtp.hc_ffn)] = 1;
+            drafter[size_t(b.mtp.hc_head)] = 1;
           }
+        } else if (b.kind == FLYX_BLOCK_GEMMA4_MTP) {  // its layers' range checked above (open_gemma4_mtp)
+          for (int j = 0; j < 2 * b.gemma4_mtp.layers; ++j) drafter[size_t(b.gemma4_mtp.first_layer + j)] = 1;
         }
+      }
       bool ok = !m->a4.empty();
-      // A block with adapters (ABI 43) adds them in float32 to float32 rows, as the CUDA backend (residual16).
-      auto adapters = [](const flyx_lora* l, int n) {
-        for (int i = 0; i < n; ++i)
-          if (l[i].rank > 0) return true;
-        return false;
-      };
+      // As the CUDA backend's residual16_model: a block with adapters (ABI 43) adds them in float32 to float32 rows,
+      // and so does one whose output is normed before its add (Gemma's), an MLP of another activation, a layer scalar
+      // or a per-layer stage, and an embedding whose rows are scaled.
       for (int i = 0; i < desc->n_blocks && ok; ++i) {
         if (drafter[size_t(i)]) continue;
         const flyx_block& b = desc->blocks[i];
         if (b.kind == FLYX_BLOCK_EMBED)  // the file's table (W holds float64 copies)
-          ok = !b.embed.has_norm && desc->weights[b.embed.table].t &&
+          ok = !b.embed.has_norm && embed_scale(b.embed) == 1.0 && desc->weights[b.embed.table].t &&
                desc->weights[b.embed.table].t->dtype == FLYX_DT_BF16;
-        else if (b.kind == FLYX_BLOCK_GDN) ok = m->a4.count(m->w(b.gdn.out)) > 0 && !adapters(b.gdn.lora, FLYX_GDN_LINS);
-        else if (b.kind == FLYX_BLOCK_ATTN) ok = m->a4.count(m->w(b.attn.o)) > 0 && !adapters(b.attn.lora, 4);
-        else if (b.kind == FLYX_BLOCK_MLP) ok = m->a4.count(m->w(b.mlp.down)) > 0 && !adapters(b.mlp.lora, 3);
+        else if (b.kind == FLYX_BLOCK_GDN)
+          ok = m->a4.count(m->w(b.gdn.out)) > 0 && !any_adapter(b.gdn.lora, FLYX_GDN_LINS);
+        else if (b.kind == FLYX_BLOCK_ATTN)
+          ok = m->a4.count(m->w(b.attn.o)) > 0 && !any_adapter(b.attn.lora, 4) && !b.attn.has_post_norm;
+        else if (b.kind == FLYX_BLOCK_MLP)  // SwiGLU added as it is (MlpBlock::plain)
+          ok = m->a4.count(m->w(b.mlp.down)) > 0 && !any_adapter(b.mlp.lora, 3) && b.mlp.act == FLYX_MOE_SWIGLU &&
+               !b.mlp.has_post_norm && !b.mlp.has_out_scale && !b.mlp.has_per_layer;
         else if (b.kind == FLYX_BLOCK_REL_ATTN || b.kind == FLYX_BLOCK_MOE) ok = false;
       }
       m->res16 = ok;

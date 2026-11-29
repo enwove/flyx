@@ -94,11 +94,14 @@ void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int 
 bool residual16_model(flyx_bmodel* m) {
   if (m->res16 < 0) {  // every block of the stack: the embedding a bf16 table, each residual add a W4A4 GEMM
     bool ok = m->opt.kernels.prefill_fp4 && gemm_w4a4_supported();
-    std::vector<bool> drafter_parts(m->blocks.size(), false);  // the MTP layer's blocks add to no residual here
+    // the drafters' layers (the MTP layer's blocks, the assistant's) add to no residual here
+    std::vector<bool> drafter_parts(m->blocks.size(), false);
     for (const Block& b : m->blocks)
       if (const auto* t = std::get_if<MtpBlock>(&b)) {
         if (t->attn >= 0) drafter_parts[size_t(t->attn)] = true;
         if (t->mlp >= 0) drafter_parts[size_t(t->mlp)] = true;
+      } else if (const auto* g = std::get_if<Gemma4MtpBlock>(&b)) {
+        for (int j = 0; j < 2 * g->layers; ++j) drafter_parts[size_t(g->first_layer + j)] = true;
       }
     for (size_t i = 0; i < m->blocks.size() && ok; ++i) {
       if (drafter_parts[i]) continue;
