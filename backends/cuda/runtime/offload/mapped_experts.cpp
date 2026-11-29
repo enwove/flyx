@@ -231,7 +231,24 @@ bool ExpertAddressSpace::resident(std::pair<int, int> pair, size_t slot) const {
 }
 
 void ExpertAddressSpace::select_gather() {
+  int kept = 0, classes = 0;
   for (auto& [pair, h] : histograms_) {
+    // The hybrid's kernels in a layer's rounds of each row class where a visit, its routes on host experts as often as
+    // the layer's routes go to the CPU's now, is expected to save more with them than they cost (hybrid_visit_gain).
+    if (const MappedExpertPair* layer = h.hybrid_layer) {
+      uint64_t total = 0, host = 0;
+      for (size_t i = 0; i < h.order.scores.size(); ++i) {
+        total += h.order.scores[i];
+        if (cpu_readable(*layer, h.order.slot[i])) host += h.order.scores[i];
+      }
+      for (int wide = 0; wide < 2 && total; ++wide) {
+        const int pairs = std::min((wide ? kHybridTakeWideRows : 1) * h.top_k, layer->gate.mat.n_experts);
+        const double gain =
+            hybrid_visit_gain(layer->hybrid_take[wide], layer->hybrid_value[wide], pairs, double(host) / double(total));
+        h.hybrid[wide] = gain > 0;
+      }
+      for (int wide = 0; wide < 2; ++wide) kept += h.hybrid[wide].load(), ++classes;
+    }
     if (observed_rows_) {
       h.gather = 2 * observed_remote_rows_ >= observed_rows_;
       continue;
@@ -244,6 +261,10 @@ void ExpertAddressSpace::select_gather() {
     // Gather repeated reads when at least one routed expert per row is expected to use the host.
     if (total) h.gather = double(cold) * h.top_k >= double(total);
   }
+  if (verbose_ && classes && kept != hybrid_kept_)
+    std::fprintf(stderr, "flyx-cuda: hybrid cold experts: rounds with the hybrid's kernels in %d of %d layer row "
+                         "classes (where a visit is expected to save more than they cost)\n", kept, classes);
+  hybrid_kept_ = kept;
 }
 
 void ExpertAddressSpace::count_resident(size_t routes) {
@@ -767,7 +788,8 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     for (size_t i = 0; i < shapes.size(); ++i) {
       std::string note[2];
       for (int wide = 0; wide < 2; ++wide)
-        shapes[i].take[wide] = calibrate_take(model, *first_layer[i], wide ? kHybridTakeWideRows : 1, &note[wide]);
+        shapes[i].take[wide] = calibrate_take(model, *first_layer[i], wide ? kHybridTakeWideRows : 1,
+                                              &shapes[i].value[wide], &note[wide]);
       if (verbose_)
         std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %s gate|up, the CPU's take by candidates: 1 row %s; %d rows "
                              "%s\n", hybrid_type_name(shapes[i].dtype), note[0].c_str(), kHybridTakeWideRows,
@@ -780,8 +802,14 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   for (auto& layer : pairs_) {
     if (!layer.cpu_ok) continue;
     const int i = shape_of(layer);
-    layer.hybrid_take[0] = shapes[size_t(i)].take[0];
-    layer.hybrid_take[1] = shapes[size_t(i)].take[1];
+    for (int wide = 0; wide < 2; ++wide) {
+      layer.hybrid_take[wide] = shapes[size_t(i)].take[wide];
+      layer.hybrid_value[wide] = shapes[size_t(i)].value[wide];
+    }
+    // Whether its rounds take the hybrid's kernels at all: the placements decide, from the layer's routes (select_gather).
+    auto& h = histograms_.at(layer.weights);
+    if (!h.hybrid_layer) h.hybrid_layer = &layer;
+    layer.hybrid_pays = h.hybrid;
   }
   // The online take: a bias a layer and row class, which the workers tune from each visit's wait (HybridPool::tune),
   // so the CPU takes what it finishes in time under the load it has, from the tables' measure.
@@ -887,10 +915,12 @@ double replay_ms(cudaStream_t st, Launch launch, Before before, int reps, std::s
 // to the CPU (publish, the GEMM over the rest, wait, finish), k from 1 to kHybridMaxJobs.  The best k where it saves at least 1%
 // and 3 us of the visit, else none; a count between two measured takes the lower one's.  The CPU's DDR reads, the GPU's
 // reads of the same DDR over the link and the hybrid kernels' own time are all in what it measures.  None where it
-// cannot measure.  note: the measured counts' takes.
+// cannot measure.  value: what each count's take saves, and what the kernels cost a visit that hands none (the first
+// count's visit with them and a take of none, against alone).  note: the measured counts' takes.
 HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedExpertPair& layer, int rows,
-                                              std::string* note) {
+                                              HybridValue* value, std::string* note) {
   HybridTake take;
+  *value = HybridValue{};
   const ExpertMat& g = layer.gate.mat;
   const int K = layer.hidden, N = g.N, I = N / 2, E = g.n_experts, top_k = layer.top_k, M = rows * top_k;
   std::vector<int> host, resident;
@@ -964,6 +994,7 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
     };
     const int wait_us = model->opt.expert_hybrid_wait_us;
     std::vector<std::pair<int, int>> chosen;  // (count, take)
+    std::vector<float> saved;                 // what each chosen take saves a visit, us
     std::string failed;  // the first handed replay that did not run, and why
     for (int n : counts) {
       if (n > M || n > int(host.size()) || M - n > int(resident.size())) break;
@@ -986,7 +1017,7 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
       int best_k = 0;
       double best = alone;
       std::string failure, each;  // each k's time, us
-      for (int k = 1; k <= std::min(n, kHybridMaxJobs); ++k) {
+      auto handed_ms = [&](int k, std::string* why) {
         HybridPublish a;
         a.slots = ids;
         a.ids = ids;
@@ -1025,7 +1056,7 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
         f.top_k = top_k;
         f.out = gu;
         f.ld_out = N;
-        const double handed = replay_ms(
+        return replay_ms(
             st,
             [&] {
               hybrid_publish(a, st);
@@ -1034,13 +1065,21 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
               hybrid_wait(box, visit, wait_us, st);
               hybrid_finish(f, g.blk.dtype, false, std::min(M, kHybridMaxJobs * rows), st);
             },
-            [&](int i) { answered(); route_for(i); }, 9, &failure);
+            [&](int i) { answered(); route_for(i); }, 9, why);
+      };
+      if (chosen.empty()) {  // the kernels in a visit that hands none: what a round pays where its table hands none
+        const double idle = handed_ms(0, nullptr);
+        if (idle > 0) value->idle_us = float(std::max(0.0, idle - alone) * 1e3), value->measured = true;
+      }
+      for (int k = 1; k <= std::min(n, kHybridMaxJobs); ++k) {
+        const double handed = handed_ms(k, &failure);
         if (handed <= 0 && failed.empty()) failed = failure;
         if (handed > 0 && handed < best) best = handed, best_k = k;
         each += (k > 1 ? "/" : "") + (handed > 0 ? std::to_string(int(handed * 1e3 + 0.5)) : std::string("-"));
       }
       const bool pays = best_k && alone - best >= std::max(0.003, 0.01 * alone);
       chosen.emplace_back(n, pays ? best_k : 0);
+      saved.push_back(pays ? float((alone - best) * 1e3) : 0.f);
       char buf[96];
       std::snprintf(buf, sizeof(buf), "%s%d:%d (%.0f us alone; k=1..: %s)", chosen.size() > 1 ? ", " : "", n,
                     pays ? best_k : 0, alone * 1e3, each.c_str());
@@ -1048,12 +1087,21 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
     }
     answered();
     if (!failed.empty()) measured_note += "; a handed visit did not run: " + failed;
+    if (value->measured) {
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), "; the kernels %.1f us in a visit that hands none", value->idle_us);
+      measured_note += buf;
+    }
     for (size_t i = 0; i < chosen.size(); ++i) {
       const int from = chosen[i].first, to = i + 1 < chosen.size() ? chosen[i + 1].first : kHybridTakeEntries;
-      for (int n = from; n < to && n < kHybridTakeEntries; ++n) take.k[n] = uint8_t(std::min(chosen[i].second, n));
+      for (int n = from; n < to && n < kHybridTakeEntries; ++n) {
+        take.k[n] = uint8_t(std::min(chosen[i].second, n));
+        value->save_us[n] = take.k[n] ? saved[i] : 0.f;
+      }
     }
   } catch (const std::exception& e) {
     take = HybridTake{};
+    *value = HybridValue{};
     measured_note = std::string("not measured: ") + e.what();
   }
   if (registered) hybrid_->remove(box);

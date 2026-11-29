@@ -14,11 +14,25 @@
 
 namespace flyx::cuda {
 
-// A gate|up shape the CPU computes, its layer's host experts at calibration, and its tables (rounds of fewer than
-// kHybridTakeWideRows rows, and of more).
+// What a row class's table is worth, measured beside it: by candidate count, the time a visit saves with the table's
+// take handed to the CPU (us; 0 where the table hands none), and what the hybrid's kernels cost a visit that hands
+// none (idle_us).  Unmeasured (a share): the kernels stay in every round the table hands some in.
+struct HybridValue {
+  bool measured = false;
+  float idle_us = 0;
+  float save_us[kHybridTakeEntries] = {};
+};
+// A visit's expected saving (us) with the hybrid's kernels in its round, against without: its `pairs` routes each on a
+// host expert with probability host_share (the layer's host share of its routes), the measured saving where the take
+// hands some, the kernels' cost where it hands none.  Unmeasured: +1.
+double hybrid_visit_gain(const HybridTake& take, const HybridValue& value, int pairs, double host_share);
+
+// A gate|up shape the CPU computes, its layer's host experts at calibration, and its tables and their values (rounds
+// of fewer than kHybridTakeWideRows rows, and of more).
 struct HybridTakeEntry {
   int dtype = 0, N = 0, K = 0, host = 0;
   HybridTake take[2];
+  HybridValue value[2];
 };
 
 // "0": none; "auto": the cache's own folder (beside the decode profiles); else that folder.

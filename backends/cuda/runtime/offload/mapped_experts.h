@@ -4,6 +4,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "backends/cuda/runtime/offload/hybrid_cache.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/staging_ring.h"
 
@@ -40,6 +41,14 @@ struct MappedExpertPair {
   const uint8_t* cpu_ok = nullptr;
   HybridTake hybrid_take[2];
   const HybridTake& hybrid_take_for(int rows) const { return hybrid_take[rows >= kHybridTakeWideRows]; }
+  // What its tables save, measured with them, and whether a round of each class takes the hybrid's kernels at all:
+  // [2], set by each placement from the layer's routes (ExpertAddressSpace::select_gather); null: wherever the table
+  // hands some.
+  HybridValue hybrid_value[2];
+  const std::atomic<bool>* hybrid_pays = nullptr;
+  bool hybrid_pays_for(int rows) const {
+    return !hybrid_pays || hybrid_pays[rows >= kHybridTakeWideRows].load(std::memory_order_relaxed);
+  }
   // The online take's bias the GPU reads (mapped host memory; null: the table's take alone) and this layer's slots
   // in it, a row class each.
   const volatile int8_t* hybrid_bias = nullptr;
@@ -97,13 +106,18 @@ private:
     int top_k = 0;
     uint8_t* resident = nullptr;  // resident() by physical slot on the device, for the round gathers
     uint8_t* cpu_ok = nullptr;    // cpu_readable() by physical slot on the device (hybrid layers)
+    // The hybrid's kernels in rounds of fewer than kHybridTakeWideRows rows and of more (select_gather), and a layer of
+    // these weights, whose tables they take (start_hybrid).
+    std::atomic<bool> hybrid[2] = {true, true};
+    const MappedExpertPair* hybrid_layer = nullptr;
   };
   bool resident(std::pair<int, int> pair, size_t slot) const;
   bool cpu_readable(const MappedExpertPair& layer, size_t slot) const;
   // Every page of the slot's gate|up payload on the device.
   bool device_resident(const MappedExpertPair& layer, size_t slot) const;
   // The CPU's take on the layer for rounds of `rows` rows, measured (mapped_experts.cpp); note: what it measured.
-  HybridTake calibrate_take(flyx_bmodel* model, const MappedExpertPair& layer, int rows, std::string* note);
+  HybridTake calibrate_take(flyx_bmodel* model, const MappedExpertPair& layer, int rows, HybridValue* value,
+                            std::string* note);
   void publish_residency(std::pair<int, int> pair, Histogram& h) const;
   bool record_decode(Histogram& h);
   void observe(bool between_requests = false);
@@ -147,5 +161,6 @@ private:
   std::deque<ScaleCopy> scale_copies_;
   void refresh_scale_copies() noexcept;
   int hybrid_K_ = 0, hybrid_N_ = 0;
+  int hybrid_kept_ = -1;  // the row classes with the hybrid's kernels at the last placement, for the verbose report
 };
 } // namespace flyx::cuda

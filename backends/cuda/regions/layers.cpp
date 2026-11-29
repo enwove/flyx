@@ -1656,11 +1656,12 @@ void hc_layer(const Pass& ps, const HcBlock& hc) {
 // The hybrid cold experts (weight-offload.md): a round on a sequence's own stream whose layer has the CPU kernel for
 // its gate|up type hands some of its host experts' gate|up to the CPU, and its 8-bit inputs are staged (by the norm,
 // or here) before they go.  A round none of whose visits would give the CPU any (the layer's table for its rows, up to
-// a host expert for every pair) records none of it.
+// a host expert for every pair), or whose visits are expected to save less than its kernels cost (the placement's
+// look at the layer's routes, hybrid_pays_for), records none of it.
 static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {
   const RowView& rv = ps.v;
   const auto* m = f.mapped;
-  return ps.round && m && m->cpu_ok && rv.b.hybrid_box &&
+  return ps.round && m && m->cpu_ok && rv.b.hybrid_box && m->hybrid_pays_for(ps.rows) &&
          hybrid_takes_any(m->hybrid_take_for(ps.rows), std::min(ps.rows * f.top_k, f.n_experts)) &&
          ps.rows <= kHybridMaxRows && ps.rows * f.top_k <= kHybridPublishPairs && rv.L.st == ps.s->st &&
          !f.separate_gate_up && moe_round_q8(f.gate_up, ps.rows, f.top_k, f.hidden, msc);

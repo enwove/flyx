@@ -1,11 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CPUs a worker pool may take (backends/cuda/runtime/offload/cpu_budget.h), without CUDA: the quota parsers, the
 // cgroup tree from /proc/self/cgroup, physical cores, a Windows job's rate, the default worker count, and this
-// process's own budget read on this system; and the hybrid's take tables kept between loads (hybrid_cache.h).
+// process's own budget read on this system; and the hybrid's take tables kept between loads, and what they are worth
+// to a layer's rounds (hybrid_cache.h).
 #include "backends/cuda/runtime/offload/cpu_budget.h"
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <iterator>
 #include <string>
@@ -67,14 +69,19 @@ int main() {
   for (int n = 0; n < kHybridTakeEntries; ++n) {
     entries[0].take[0].k[n] = uint8_t(std::min(n / 2, 4));
     entries[1].take[1].k[n] = uint8_t(n % 9);
+    entries[0].value[0].save_us[n] = n / 2 ? 0.1f * float(n) : 0.f;
   }
+  entries[0].value[0].measured = true;
+  entries[0].value[0].idle_us = 4.3f;
   const uint64_t key = hybrid_cache_key("RTX 5070 Ti|ab12|0000:01:00|13000|AMD Ryzen 9 5950X|15|1|2000", entries);
   const std::string text = encode_hybrid_takes(key, entries);
   std::vector<HybridTakeEntry> back;
   const bool round = decode_hybrid_takes(text, key, &back) && back.size() == 2 && back[0].host == 59 &&
                      back[1].dtype == 29 && std::equal(std::begin(back[0].take[0].k), std::end(back[0].take[0].k),
                                                        std::begin(entries[0].take[0].k)) &&
-                     back[1].take[1].k[17] == 17 % 9;
+                     back[1].take[1].k[17] == 17 % 9 && back[0].value[0].measured && back[0].value[0].idle_us == 4.3f &&
+                     std::abs(back[0].value[0].save_us[17] - 1.7f) < 1e-4f && back[0].value[0].save_us[1] == 0 &&
+                     !back[0].value[1].measured && !back[1].value[0].measured;
   std::vector<HybridTakeEntry> untouched(1);
   std::string flipped = text;
   flipped[text.find("shape") + 8] ^= 1;  // a digit of the first shape's dtype
@@ -96,5 +103,19 @@ int main() {
             !std::filesystem::exists(std::filesystem::path(file.string() + ".tmp")),
         "hybrid take cache: none before, kept and read back, rewritten in place without its temporary");
   std::filesystem::remove_all(folder);
+
+  // Whether a layer's rounds take the hybrid's kernels (hybrid_visit_gain): a visit's expected saving with them, its
+  // routes on host experts as often as the layer's go there, the measured saving where the take hands some and the
+  // kernels' cost where it hands none.  One row of 8 routes, the table handing 1 from 3 candidates on (13 us saved) and
+  // the kernels 4 us: at a host share of 0.15 (P(n >= 3) = 0.105) the visit loses 2.2 us, at 0.5 (0.855) it saves 10.5.
+  HybridTake from3;
+  HybridValue v;
+  v.measured = true, v.idle_us = 4;
+  for (int n = 3; n < kHybridTakeEntries; ++n) from3.k[n] = 1, v.save_us[n] = 13;
+  const double rare = hybrid_visit_gain(from3, v, 8, 0.15), often = hybrid_visit_gain(from3, v, 8, 0.5);
+  const double none = hybrid_visit_gain(from3, v, 8, 0), all = hybrid_visit_gain(from3, v, 8, 1);
+  check(std::abs(rare - (0.10522 * 13 - 0.89478 * 4)) < 1e-3 && std::abs(often - (0.85547 * 13 - 0.14453 * 4)) < 1e-3 &&
+            none == -4 && all == 13 && hybrid_visit_gain(from3, HybridValue{}, 8, 0.15) > 0,
+        "hybrid_visit_gain: a binomial visit's saving with the kernels, against their cost where none is handed");
   return flyx::test::finish("cpu_budget_test");
 }

@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -11,8 +12,8 @@
 
 namespace flyx::cuda {
 namespace {
-// The calibration's method as well as the file's: 2 measures takes up to kHybridMaxJobs (1 up to 4), so tables 1
-// measured are measured again.
+// The calibration's method as well as the file's: 2 measures takes up to kHybridMaxJobs (1 up to 4) and keeps what
+// each saves and the kernels' idle cost, so tables 1 measured are measured again.
 constexpr unsigned kVersion = 2;
 constexpr const char* kMagic = "flyx hybrid takes";
 
@@ -33,7 +34,61 @@ bool unhex_take(const std::string& s, HybridTake* t) {
   }
   return true;
 }
+// A value's times in tenths of a microsecond: the idle cost, then 4 hex digits a count; "-" unmeasured.
+std::string encode_value(const HybridValue& v) {
+  if (!v.measured) return "-";
+  auto tenths = [](float us) { return unsigned(us <= 0 ? 0 : us >= 6553.5f ? 65535 : int(us * 10 + 0.5f)); };
+  char buf[8];
+  std::string s = std::to_string(tenths(v.idle_us)) + ":";
+  for (float us : v.save_us) {
+    std::snprintf(buf, sizeof(buf), "%04x", tenths(us));
+    s += buf;
+  }
+  return s;
+}
+
+bool decode_value(const std::string& s, HybridValue* v) {
+  *v = HybridValue{};
+  if (s == "-") return true;
+  const size_t colon = s.find(':');
+  if (colon == std::string::npos || colon == 0 || colon > 5 || s.size() != colon + 1 + 4 * size_t(kHybridTakeEntries))
+    return false;
+  unsigned idle = 0;
+  for (size_t i = 0; i < colon; ++i) {
+    if (s[i] < '0' || s[i] > '9') return false;
+    idle = idle * 10 + unsigned(s[i] - '0');
+  }
+  if (idle > 65535) return false;
+  v->idle_us = float(idle) / 10;
+  for (int n = 0; n < kHybridTakeEntries; ++n) {
+    unsigned t = 0;
+    for (size_t i = 0; i < 4; ++i) {
+      const char c = s[colon + 1 + 4 * size_t(n) + i];
+      const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+      if (d < 0) return false;
+      t = t * 16 + unsigned(d);
+    }
+    v->save_us[n] = float(t) / 10;
+  }
+  v->measured = true;
+  return true;
+}
 }  // namespace
+
+double hybrid_visit_gain(const HybridTake& take, const HybridValue& value, int pairs, double host_share) {
+  if (!value.measured) return 1;
+  const double p = host_share < 0 ? 0 : host_share > 1 ? 1 : host_share;
+  pairs = pairs < 0 ? 0 : pairs;
+  // The binomial's terms from n = 0: (1 - p)^pairs, then each from the one before (p = 1: all at n = pairs).
+  double gain = 0, mass = p < 1 ? std::pow(1 - p, pairs) : 0;
+  for (int n = 0; n <= pairs; ++n) {
+    if (p >= 1) mass = n == pairs;
+    const int at = n < kHybridTakeEntries ? n : kHybridTakeEntries - 1;
+    gain += mass * (hybrid_take(n, take) > 0 ? double(value.save_us[at]) : -double(value.idle_us));
+    if (p < 1) mass *= double(pairs - n) / double(n + 1) * p / (1 - p);
+  }
+  return gain;
+}
 
 std::filesystem::path hybrid_cache_folder(const std::string& option) {
   if (option == "0") return {};
@@ -64,7 +119,7 @@ std::string encode_hybrid_takes(uint64_t key, const std::vector<HybridTakeEntry>
   s << line;
   for (const auto& e : entries)
     s << "shape " << e.dtype << ' ' << e.N << ' ' << e.K << ' ' << e.host << ' ' << hex_take(e.take[0]) << ' '
-      << hex_take(e.take[1]) << '\n';
+      << hex_take(e.take[1]) << ' ' << encode_value(e.value[0]) << ' ' << encode_value(e.value[1]) << '\n';
   const std::string body = s.str();
   std::snprintf(line, sizeof(line), "sum %016llx\n",
                 static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, body.data(), body.size())));
@@ -90,10 +145,11 @@ bool decode_hybrid_takes(const std::string& text, uint64_t key, std::vector<Hybr
   std::vector<HybridTakeEntry> entries;
   while (std::getline(lines, line)) {
     std::istringstream f(line);
-    std::string word, one, wide;
+    std::string word, one, wide, one_value, wide_value, rest;
     HybridTakeEntry e;
-    if (!(f >> word >> e.dtype >> e.N >> e.K >> e.host >> one >> wide) || word != "shape" ||
-        !unhex_take(one, &e.take[0]) || !unhex_take(wide, &e.take[1]))
+    if (!(f >> word >> e.dtype >> e.N >> e.K >> e.host >> one >> wide >> one_value >> wide_value) || (f >> rest) ||
+        word != "shape" || !unhex_take(one, &e.take[0]) || !unhex_take(wide, &e.take[1]) ||
+        !decode_value(one_value, &e.value[0]) || !decode_value(wide_value, &e.value[1]))
       return false;
     entries.push_back(e);
   }
