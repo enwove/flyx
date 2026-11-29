@@ -187,6 +187,58 @@ if text:
     check(kib == ["16", "16", "0", "0"],
           "nvfp4_planes_kib: the table's own, the inherited one, an inheriting table's own, none", kib)
 
+# The 1..16-row bf16 GEMM's carveout by rule: a bf16 rule, of a shape or of the rules for shapes no table lists, says
+# skinny_l1 itself (1, 0) or leaves it to the table of the GPU that runs it (-1); a rule of the family may serve a box
+# of shapes alone, before the rule for every shape at its rows, in a configuration of its own too.
+CARVEOUT = """
+sku = "a"
+skinny_l1 = true
+[[gemm]]
+format = "bf16"
+n = 4096
+k = 17408
+rules = [
+  { rows = [1, 4], nt = 1, warps = 16, unroll = 8 },
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [9, 16], nt = 2, warps = 16, unroll = 4, skinny_l1 = true },
+]
+[rules]
+bf16 = [
+  { rows = [1, 4], nt = 1, warps = 16, unroll = 8 },
+  { rows = [5, 8], n_min = 4095, k_min = 8191, nt = 1, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [5, 8], k_max = 2048, nt = 4, warps = 16, unroll = 4 },
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 4 },
+  { rows = [9, 16], nt = 2, warps = 16, unroll = 4 },
+]
+"""
+NO_BOX_CFG = "  { rows = [5, 8], k_max = 2048, nt = 4, warps = 16, unroll = 4 },\n"
+text, err = generate({"a": CARVEOUT})
+plain_t, _ = generate({"a": CARVEOUT.replace(NO_BOX_CFG, "")})
+check(text is not None and plain_t is not None, "a table whose bf16 rules say their carveout generates", err)
+if text and plain_t:
+    listed = text.split("#define FLYX_BF16_SKINNY(X)")[1].split("#define FLYX_BF16_SKINNY_COUNT")[0]
+    bf16 = {tuple(int(v) for v in m.groups()[1:]): int(m.group(1))
+            for m in re.finditer(r"X\((\d+), (\d+), (\d+), (\d+)\) \\", listed)}
+    rules = entries(text, "kRules")
+    check(rules == [f"{{0, 0, 4096, 17408, 1, 4, {bf16[(1, 16, 8)]}, -1}}",
+                    f"{{0, 0, 4096, 17408, 5, 8, {bf16[(1, 16, 4)]}, 0}}",
+                    f"{{0, 0, 4096, 17408, 9, 16, {bf16[(2, 16, 4)]}, 1}}"],
+          "a shape's rules: the table's carveout, the driver's, the least", rules)
+    family = [r for r in entries(text, "kBf16Rows") if r.startswith("{0,")]
+    check(family == [f"{{0, 1, 4, 0, {INF}, 0, {INF}, {bf16[(1, 16, 8)]}, -1}}",
+                     f"{{0, 5, 8, 4095, {INF}, 8191, {INF}, {bf16[(1, 16, 4)]}, 0}}",
+                     f"{{0, 5, 8, 0, {INF}, 0, 2048, {bf16[(4, 16, 4)]}, -1}}",
+                     f"{{0, 5, 8, 0, {INF}, 0, {INF}, {bf16[(1, 16, 4)]}, -1}}",
+                     f"{{0, 9, 16, 0, {INF}, 0, {INF}, {bf16[(2, 16, 4)]}, -1}}"],
+          "the rules for shapes no table lists: their boxes in order, before the rule for every shape", family)
+
+    def bf16_reach(t):  # kReachBf16Skinny: per architecture bucket, the configurations of 1..8 rows and of 9..16
+        pairs = re.search(r"kReachBf16Skinny\[7\]\[2\] = \{(.*?)\};", t).group(1)
+        return [tuple(int(v.rstrip("u"), 16) for v in p.split(", ")) for p in re.findall(r"\{([^{}]*)\}", pairs)]
+    box_bit = 1 << bf16[(4, 16, 4)]
+    check(all(lo & box_bit for lo, _ in bf16_reach(text)) and not any(lo & box_bit for lo, _ in bf16_reach(plain_t)),
+          "a release build compiles a box's configuration at its rows", [hex(lo) for lo, _ in bf16_reach(text)])
+
 # A table that also serves the GPUs of its architectures without one of their own.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["8.6", "8.0"]\n', "b": 'sku = "b"\narchitectures = ["12.0"]\n',
                       "c": 'sku = "c"\n'})
@@ -249,8 +301,8 @@ if text:
     check(f"kDraftLongK = {gen.DRAFT_LONG_K}, kDraftChunks = 8, kDraftChunksLong = 16" in text,
           "the header says the same")
     rules = entries(text, "kRules")
-    want = [f"{{0, 4, 1536, 4608, 17, 32, {mt[(1, 16, 4, 1)]}}}", f"{{0, 4, 1536, 4608, 33, 64, {mt[(2, 16, 4, 1)]}}}",
-            f"{{0, 4, 2560, 1536, 17, 64, {mt[(2, 8, 4, 1)]}}}"]
+    want = [f"{{0, 4, 1536, 4608, 17, 32, {mt[(1, 16, 4, 1)]}, -1}}",
+            f"{{0, 4, 1536, 4608, 33, 64, {mt[(2, 16, 4, 1)]}, -1}}", f"{{0, 4, 2560, 1536, 17, 64, {mt[(2, 8, 4, 1)]}, -1}}"]
     check(rules == want, "a shape's rules run its K's chunks (K 4608: 16, K 1536: 8)", rules)
     family = [r for r in entries(text, "kBf16DraftRules") if r.startswith("{0,")]
     check(family == [f"{{0, 17, 48, {mt[(1, 8, 4, 1)]}, {mt[(1, 16, 4, 1)]}}}",
@@ -377,6 +429,24 @@ refusals = {
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "skinny_l1 that is not true or false": ("skinny_l1 = 1\n", "skinny_l1 takes true or false"),
+    "a bf16 rule's skinny_l1 that is not true or false": (
+        "[rules]\nbf16 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8, skinny_l1 = 1 }]\n",
+        "skinny_l1 takes true or false"),
+    "skinny_l1 on a W12 rule": (
+        '[[gemm]]\nformat = "w12"\nn = 1024\nk = 1024\n'
+        "rules = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8, skinny_l1 = true }]\n", "is a bf16 rule's"),
+    "a bf16 rule with a key it does not take": (
+        "[rules]\nbf16 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8, n_mx = 4096 }]\n",
+        "a bf16 rule takes rows"),
+    "a bf16 rule's box of no shapes": (
+        "[rules]\nbf16 = [{ rows = [1, 16], n_min = 4096, n_max = 4096, nt = 1, warps = 16, unroll = 8 }, "
+        "{ rows = [1, 16], nt = 1, warps = 16, unroll = 8 }]\n", "n_min < n_max"),
+    "a bf16 rule's box after the rule for every shape at its rows": (
+        "[rules]\nbf16 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8 }, "
+        "{ rows = [5, 8], k_min = 8192, nt = 1, warps = 16, unroll = 4 }]\n", "comes before the rule for every shape"),
+    "bf16 rules that leave rows to boxes alone": (
+        "[rules]\nbf16 = [{ rows = [1, 16], k_max = 8192, nt = 1, warps = 16, unroll = 8 }]\n",
+        "without a box of shapes cover rows 1..16 once"),
     "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),
     "a drafting rule that names its chunks": (

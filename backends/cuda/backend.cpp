@@ -285,14 +285,7 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
          return (o.kernels.pdl || o.pdl_given) ? (o.kernels.pdl ? "pdl=1" : "pdl=0") : "";
        }},
-      {"skinny_l1",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         o->skinny_l1_given = true;
-         return parse_flag_val(key, val, &o->kernels.skinny_l1, err);
-       },
-       [](const BackendOptions& o, const BackendOptions&) -> std::string {
-         return (o.kernels.skinny_l1 || o.skinny_l1_given) ? (o.kernels.skinny_l1 ? "skinny_l1=1" : "skinny_l1=0") : "";
-       }},
+      kernel_int_choice_opt("skinny_l1", &KernelOptions::skinny_l1, {"0", "1"}),
       kernel_flag_opt("head_fp8", &KernelOptions::head_fp8),
       kernel_flag_opt("head_cert", &KernelOptions::head_cert),
       kernel_flag_opt("head_w12", &KernelOptions::head_w12),
@@ -797,7 +790,6 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       m->opt.kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, &arch_cc);
     }
     if (!m->opt.pdl_given) m->opt.kernels.pdl = gemm_tuning_pdl(m->opt.kernels.tuning);
-    if (!m->opt.skinny_l1_given) m->opt.kernels.skinny_l1 = gemm_tuning_skinny_l1(m->opt.kernels.tuning);
     if (m->verbose) {
       const std::string table = gemm_tuning_label(m->opt.kernels.tuning, arch_cc, dev_cc);
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s\n", describe(m->opt).c_str(), table.c_str());

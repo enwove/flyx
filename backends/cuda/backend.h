@@ -90,8 +90,8 @@ inline void destroy_side(SideStream& s) {
 //   attention=split|head  prefill attention in float32 / no KV-head grouping (and no FP8 K/V)
 //   gemm=rows             every GEMM on the CUDA-core row path
 //   pdl=0|1 programmatic dependent launch off / on (default: the GPU's table)
-//   skinny_l1=0|1         the 1..16-row bf16 GEMM with the driver's shared memory carveout / with the least that
-//                         keeps its blocks an SM, the rest L1 (the same bits; default: the GPU's table)
+//   skinny_l1=0|1         every 1..16-row bf16 GEMM with the driver's shared memory carveout / with the least that
+//                         keeps its blocks an SM, the rest L1 (the same bits; default: the GPU's table, by rule)
 //   head_cert=0 greedy choices read the whole head, not the certified head (a softcapped head is never certified)
 //   wait=spin|poll|auto   wait for the device by spinning (lowest latency, one core busy), by polling with short sleeps
 //                         (the default on Linux), or (auto, the default on Windows) spinning while the last waits for a
@@ -163,7 +163,6 @@ struct BackendOptions {
   bool tuning_defaults = false;  // tuning=defaults
   std::string tuning_table;      // tuning=NAME
   bool pdl_given = false;        // option pdl was given: the GPU table's default does not apply
-  bool skinny_l1_given = false;  // option skinny_l1 was given: the same
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
   // asks, eagle4_tree_steps(): 2 width / 3)

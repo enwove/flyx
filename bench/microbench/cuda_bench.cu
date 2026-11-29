@@ -62,9 +62,10 @@
 // forward pass where every weight is read once per round.  Kernels launch as
 // the engine launches them: as programmatic dependents where the GPU's table
 // says so (FLYX_BENCH_PDL=0|1 otherwise), the 1..16-row bf16 GEMM with the
-// least carveout that keeps its occupancy where it says skinny_l1
-// (FLYX_BENCH_SKINNY_L1=0|1 otherwise); the configurations are the GPU's
-// table's, or FLYX_BENCH_TUNING's (a table's name: the option tuning=NAME).
+// carveout its rule in the table gives it, in an explicit configuration the
+// table's default (FLYX_BENCH_SKINNY_L1=0|1: every one the driver's / the least
+// that keeps its occupancy); the configurations are the GPU's table's, or
+// FLYX_BENCH_TUNING's (a table's name: the option tuning=NAME).
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1860,8 +1861,8 @@ void bench_place(int argc, char** argv) {
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   float* y = nullptr;
   KernelOptions off = g_bench_opts, on = g_bench_opts;
-  off.skinny_l1 = false;
-  on.skinny_l1 = true;
+  off.skinny_l1 = 0;
+  on.skinny_l1 = 1;
   // us a launch of `launches` calls of f(i) as one graph (captured as the engine captures a round's): the median of
   // three timings of three replays
   auto graph_us = [&](int launches, auto&& f) {
@@ -3194,8 +3195,7 @@ int main(int argc, char** argv) {
     // otherwise.
     g_bench_opts.pdl = gemm_tuning_pdl(g_bench_opts.tuning);
     if (const char* e = std::getenv("FLYX_BENCH_PDL")) g_bench_opts.pdl = std::string(e) == "1";
-    g_bench_opts.skinny_l1 = gemm_tuning_skinny_l1(g_bench_opts.tuning);
-    if (const char* e = std::getenv("FLYX_BENCH_SKINNY_L1")) g_bench_opts.skinny_l1 = std::string(e) == "1";
+    if (const char* e = std::getenv("FLYX_BENCH_SKINNY_L1")) g_bench_opts.skinny_l1 = std::string(e) == "1" ? 1 : 0;
   }
   if (what == "moe") {  // uses its own routing and staging scratch
     bench_moe();

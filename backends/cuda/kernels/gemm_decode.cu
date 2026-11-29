@@ -1,11 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // GEMMs for 1..16 rows (decode, verification, drafting): CUDA-core rows, bf16 and NVFP4 on tensor cores.
 #include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -1138,56 +1136,25 @@ Parts split_rows(const Launch& L, const float* x, int ldx, int rows, int K) {
 // The input a fused producer left for x == nullptr.
 Parts presplit(const Launch& L, int rows, int K) { return parts_of(scratch(L), rows, K); }
 
-// Sets `kernel`'s preferred carveout (percent of an SM's shared memory) to the least at which it keeps as many blocks
-// an SM as with the most shared memory (blocks an SM only grow with the carveout); to the driver's default where the
-// occupancy cannot be had.
-template <class Kernel>
-void set_least_carveout(Kernel kernel, int threads) {
-  auto blocks_at = [&](int percent) {
-    int blocks = 0;
-    if (cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, percent) != cudaSuccess ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, 0) != cudaSuccess) {
-      cudaGetLastError();
-      return 0;
-    }
-    return blocks;
-  };
-  const int most = blocks_at(int(cudaSharedmemCarveoutMaxShared));
-  if (most < 1) {
-    if (cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                             int(cudaSharedmemCarveoutDefault)) != cudaSuccess)
-      cudaGetLastError();
-    return;
-  }
-  int lo = 0, hi = int(cudaSharedmemCarveoutMaxShared);
-  while (lo < hi) {
-    const int mid = (lo + hi) / 2;
-    if (blocks_at(mid) >= most) hi = mid;
-    else lo = mid + 1;
-  }
-  blocks_at(lo);
-}
-
-// k_gemm_skinny's carveout as the launch's options say.  Every block reads all of its rows' K values in three planes
-// (at 8 rows three times the weight bytes an nt = 1 block streams), from L1 as far as the shared memory beside it
-// leaves room.  The driver's default carveout leaves L1 little of it (an RTX PRO 6000: 64 KB of the SM's 128 shared
-// at nt = 1, 100 KB at nt = 2), and the reads L1 misses go to the L2 slices the planes' addresses map to, a few hundred
-// hot lines: the kernel's speed then follows where a session's scratch lands.  skinny_l1: the least carveout that
-// keeps the blocks an SM, the rest L1; else the driver's default.  No instruction changes, so no bits.  Set when it
-// changes (a process keeps its options).
+// The carveout a launch of k_gemm_skinny asks for (launch_dependent_carved).  Every block reads all of its rows' K
+// values in three planes (at 8 rows three times the weight bytes an nt = 1 block streams), from L1 as far as the
+// shared memory beside it leaves room.  The driver's carveout leaves L1 little of it (an RTX PRO 6000: 64 KB of the
+// SM's 128 shared at nt = 1, 100 KB at nt = 2), and the reads L1 misses go to the L2 slices the planes' addresses map
+// to, a few hundred hot lines: the kernel's speed then follows where a session's scratch lands.  l1 (the tables'
+// skinny_l1, by rule): the least carveout that keeps the blocks an SM, the rest L1, a property of the kernel and the
+// device found once an instance; else -1, the driver's.  No instruction changes, so no bits.
 template <int NT, bool R16, int WARPS, int UNROLL>
-void skinny_carveout(bool l1) {
-  static std::atomic<bool> least{false};  // what is set: the least carveout (true) or the driver's default
-  static std::mutex setting;              // one thread sets it; launches wanting it wait until it is set
-  if (least.load(std::memory_order_acquire) == l1) return;
-  std::lock_guard<std::mutex> lock(setting);
-  if (least.load(std::memory_order_relaxed) == l1) return;
-  const auto kernel = k_gemm_skinny<NT, R16, WARPS, UNROLL>;
-  if (l1) set_least_carveout(kernel, 32 * WARPS);
-  else if (cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                int(cudaSharedmemCarveoutDefault)) != cudaSuccess)
-    cudaGetLastError();
-  least.store(l1, std::memory_order_release);
+int skinny_carveout(bool l1) {
+  if (!l1) return -1;
+  static const int least = [] {
+    cudaFuncAttributes kernel{};
+    if (cudaFuncGetAttributes(&kernel, k_gemm_skinny<NT, R16, WARPS, UNROLL>) != cudaSuccess) {
+      cudaGetLastError();
+      return -1;
+    }
+    return least_carveout(kernel, 32 * WARPS);
+  }();
+  return least;
 }
 
 // Rows of a round of more than 16 (gemm_fp4_rows) as bf16 in abuf: the high part split_rows() gives them (the same
@@ -1202,36 +1169,63 @@ const bf16* rows_hi(const Launch& L, const float* x, int ldx, int rows, int K) {
 
 template <int NT, int WARPS, int UNROLL>
 void launch_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-                   const Launch& L) {
+                   bool l1, const Launch& L) {
   const Parts p = x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K);  // x == nullptr: a producer split it
   const dim3 grid(ceil_div(N, 8 * NT));
   if (rows <= 8) {
-    if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, false>(0)) {
-      skinny_carveout<NT, false, WARPS, UNROLL>(opts(L).skinny_l1);
-      launch_dependent(k_gemm_skinny<NT, false, WARPS, UNROLL>, grid, dim3(32 * WARPS), L, p, K, W, N, K, y, ldy, rows,
-                       int(accumulate));
-    } else {
-      std::abort();
-    }
+    if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, false>(0))
+      launch_dependent_carved(k_gemm_skinny<NT, false, WARPS, UNROLL>, grid, dim3(32 * WARPS), 0,
+                              skinny_carveout<NT, false, WARPS, UNROLL>(l1), L, p, K, W, N, K, y, ldy, rows,
+                              int(accumulate));
+    else std::abort();
   } else {
-    if constexpr (bf16_skinny_active<NT, true, WARPS, UNROLL, false>(0)) {
-      skinny_carveout<NT, true, WARPS, UNROLL>(opts(L).skinny_l1);
-      launch_dependent(k_gemm_skinny<NT, true, WARPS, UNROLL>, grid, dim3(32 * WARPS), L, p, K, W, N, K, y, ldy, rows,
-                       int(accumulate));
-    } else {
-      std::abort();
-    }
+    if constexpr (bf16_skinny_active<NT, true, WARPS, UNROLL, false>(0))
+      launch_dependent_carved(k_gemm_skinny<NT, true, WARPS, UNROLL>, grid, dim3(32 * WARPS), 0,
+                              skinny_carveout<NT, true, WARPS, UNROLL>(l1), L, p, K, W, N, K, y, ldy, rows,
+                              int(accumulate));
+    else std::abort();
+  }
+}
+
+void gemm_skinny_launch(int cfg, bool l1, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy,
+                        int rows, bool accumulate, const Launch& L) {
+  switch (cfg) {
+#define X(i, nt, w, u) \
+  case i: launch_skinny<nt, w, u>(x, ldx, W, N, K, y, ldy, rows, accumulate, l1, L); break;
+    FLYX_BF16_SKINNY(X)
+#undef X
+    default: std::abort();
   }
 }
 
 void gemm_skinny_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
                      bool accumulate, const Launch& L) {
+  const int l1 = opts(L).skinny_l1;
+  gemm_skinny_launch(cfg, l1 >= 0 ? l1 == 1 : gemm_tuning_skinny_l1(opts(L).tuning), x, ldx, W, N, K, y, ldy, rows,
+                     accumulate, L);
+}
+
+namespace {
+template <int NT, int WARPS, int UNROLL>
+int least_skinny_carveout(int rows) {
+  if (rows <= 8) {
+    if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, false>(0))
+      return skinny_carveout<NT, false, WARPS, UNROLL>(true);
+  } else {
+    if constexpr (bf16_skinny_active<NT, true, WARPS, UNROLL, false>(0))
+      return skinny_carveout<NT, true, WARPS, UNROLL>(true);
+  }
+  return -1;  // not compiled for this GPU (a release build): never launched
+}
+}  // namespace
+
+int gemm_skinny_least_carveout(int cfg, int rows) {
   switch (cfg) {
 #define X(i, nt, w, u) \
-  case i: launch_skinny<nt, w, u>(x, ldx, W, N, K, y, ldy, rows, accumulate, L); break;
+  case i: return least_skinny_carveout<nt, w, u>(rows);
     FLYX_BF16_SKINNY(X)
 #undef X
-    default: std::abort();
+    default: return -1;
   }
 }
 

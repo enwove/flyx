@@ -2,6 +2,8 @@
 // Options and scratch of a launch (common/launch.h).
 #include "backends/cuda/kernels/common/launch.h"
 
+#include <cuda_occupancy.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -332,6 +334,41 @@ size_t device_max_smem_optin() {
     return bytes > 0 ? size_t(bytes) : size_t(48 * 1024);
   }();
   return limit;
+}
+
+int least_carveout(const cudaFuncAttributes& kernel, int threads) {
+  static const cudaOccDeviceProp device = [] {
+    int dev = 0;
+    cudaDeviceProp p{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+      cudaGetLastError();
+      return cudaOccDeviceProp();  // compute capability 0: a device the calculator does not know
+    }
+    return cudaOccDeviceProp(p);
+  }();
+  const cudaOccFuncAttributes attributes(kernel);
+  cudaOccResult r{};
+  auto blocks_at = [&](int percent) {
+    cudaOccDeviceState state;
+    state.carveoutConfig = percent;
+    r = cudaOccResult{};
+    return cudaOccMaxActiveBlocksPerMultiprocessor(&r, &device, &attributes, &state, threads, 0) == CUDA_OCC_SUCCESS
+               ? r.activeBlocksPerMultiprocessor
+               : 0;
+  };
+  const int most = blocks_at(SHAREDMEM_CARVEOUT_MAX_SHARED);
+  if (most < 1 || device.sharedMemPerMultiprocessor == 0) return -1;
+  // A preference too small for one block's shared memory is not kept (the driver fits a block whatever it says), so
+  // the search starts where it holds a block; from there blocks an SM only grow with the carveout.
+  const size_t block = r.allocatedSharedMemPerBlock, sm = device.sharedMemPerMultiprocessor;
+  int lo = int(std::min<size_t>((block * 100 + sm - 1) / sm, SHAREDMEM_CARVEOUT_MAX_SHARED));
+  int hi = SHAREDMEM_CARVEOUT_MAX_SHARED;
+  while (lo < hi) {
+    const int mid = (lo + hi) / 2;
+    if (blocks_at(mid) >= most) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
 }
 
 namespace {

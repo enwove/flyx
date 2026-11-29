@@ -9,6 +9,11 @@ namespace flyx::cuda {
 // Whether the 1..16-row tensor-core path takes this input and weight (alignment, K % 32).
 bool skinny_fits(const float* x, int ldx, const bf16* W, int K);
 
+// The 1..16-row bf16 GEMM in configuration cfg (kBf16Configs), with the least shared memory carveout that keeps its
+// occupancy (l1) or the driver's; x == nullptr: the rows a fused producer split into the scratch.
+void gemm_skinny_launch(int cfg, bool l1, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy,
+                        int rows, bool accumulate, const Launch& L);
+
 // The prefill GEMM on the rows a fused producer left in the launch's scratch (float32 in af32 when it has it, else
 // bf16 in abuf): W (bf16) or Q/S/RS (NVFP4).
 void gemm_tc_staged(const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y, int ldy,
