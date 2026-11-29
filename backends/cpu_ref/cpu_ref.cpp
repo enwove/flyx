@@ -703,12 +703,30 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
   }
 }
 
-// x += down(act(gate(h)) * up(h)), h = norm(x), for R rows of x; then, with a per-layer stage, x += per_layer_norm(
-// per_layer_proj(act(per_layer_gate(x)) * pli)) (pli: R rows of the pass's per-layer inputs); then x *= out_scale where
-// the block has one.
+// An MLP block's output y for one row x, before anything adds it: post_norm(down(act(gate(h)) * up(h))), h = norm(x),
+// each linear with its adapter; the engine's GEMMs take gemm_rows rows at once.
+void mlp_out(const RefModel* M, const flyx_mlp_block& F, const double* x, int gemm_rows, double* y) {
+  const int H = F.hidden, I = F.inter;
+  Vec h(H), g(I), u(I);
+  norm(M, F.norm, x, H, h.data());
+  lin(M, F.gate, h.data(), 1, H, I, g.data(), gemm_rows);
+  lin(M, F.up, h.data(), 1, H, I, u.data(), gemm_rows);
+  lora(M, F.lora[0], h.data(), 1, H, I, g.data());
+  lora(M, F.lora[1], h.data(), 1, H, I, u.data());
+  for (int i = 0; i < I; ++i) g[i] = flyx::ops::glu_act(F.act, g[i]) * u[i];
+  // NVFP4 inputs in a pass: the engine's gate|up GEMM leaves its activated rows in bf16 (as vLLM's and SGLang's)
+  if (gemm_rows > FLYX_MAX_ROWS && M->a4.count(M->w(F.down)))
+    for (int i = 0; i < I; ++i) g[i] = flyx::ops::round_bf16(g[i]);
+  lin(M, F.down, g.data(), 1, I, H, y, gemm_rows);
+  lora(M, F.lora[2], g.data(), 1, I, H, y);
+  if (F.has_post_norm) norm(M, F.post_norm, y, H, y);
+}
+
+// x += mlp_out(x) for R rows of x; then, with a per-layer stage, x += per_layer_norm(per_layer_proj(act(
+// per_layer_gate(x)) * pli)) (pli: R rows of the pass's per-layer inputs); then x *= out_scale where the block has one.
 void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R, const Vec* pli = nullptr) {
-  const int H = B.hidden, I = B.inter;
-  Vec h(H), g(I), u(I), y(H);
+  const int H = B.hidden;
+  Vec y(H);
   int P = 0, W = 0;
   if (B.has_per_layer) {
     const auto& q = M->block(B.per_layer_input).per_layer_input;
@@ -720,18 +738,7 @@ void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R, const Vec
   Vec pg(static_cast<size_t>(P));
   for (int r = 0; r < R; ++r) {
     double* xr = &x[size_t(r) * H];
-    norm(M, B.norm, xr, H, h.data());
-    lin(M, B.gate, h.data(), 1, H, I, g.data(), R);
-    lin(M, B.up, h.data(), 1, H, I, u.data(), R);
-    lora(M, B.lora[0], h.data(), 1, H, I, g.data());
-    lora(M, B.lora[1], h.data(), 1, H, I, u.data());
-    for (int i = 0; i < I; ++i) g[i] = flyx::ops::glu_act(B.act, g[i]) * u[i];
-    // NVFP4 inputs in a pass: the engine's gate|up GEMM leaves its SwiGLU rows in bf16 (as vLLM's and SGLang's)
-    if (R > FLYX_MAX_ROWS && M->a4.count(M->w(B.down)))
-      for (int i = 0; i < I; ++i) g[i] = flyx::ops::round_bf16(g[i]);
-    lin(M, B.down, g.data(), 1, I, H, y.data(), R);
-    lora(M, B.lora[2], g.data(), 1, I, H, y.data());
-    if (B.has_post_norm) norm(M, B.post_norm, y.data(), H, y.data());
+    mlp_out(M, B, xr, R, y.data());
     for (int c = 0; c < H; ++c) xr[c] = residual_add(M, R, xr[c], y[c]);
     if (B.has_per_layer) {
       const double* pr = &(*pli)[size_t(r) * size_t(W) + size_t(B.per_layer_index) * size_t(P)];
@@ -1009,19 +1016,10 @@ void moe_ffn(RefSeq* s, const flyx_moe_block& B, bool verify) {
   }
   if (B.has_post_norm)
     for (int r = 0; r < R; ++r) norm(M, B.post_norm, &moe_out[size_t(r) * H], H, &moe_out[size_t(r) * H]);
-  if (B.has_mlp) {  // the MLP beside the experts, on the same rows: its own norms, its output added to theirs
-    const flyx_mlp_block& F = M->block(B.mlp).mlp;
-    if (M->block(B.mlp).kind != FLYX_BLOCK_MLP || F.hidden != H)
-      throw std::runtime_error("an MoE block's MLP beside its experts: not an MLP block of its width");
-    const int Is = F.inter;
-    Vec hs(H), g(Is), u(Is), y(H);
+  if (B.has_mlp) {  // the MLP beside the experts (checked at open), on the same rows: its output added to theirs
+    Vec y(H);
     for (int r = 0; r < R; ++r) {
-      norm(M, F.norm, cur.data() + size_t(r) * size_t(H), H, hs.data());
-      lin(M, F.gate, hs.data(), 1, H, Is, g.data(), R);
-      lin(M, F.up, hs.data(), 1, H, Is, u.data(), R);
-      for (int i = 0; i < Is; ++i) g[size_t(i)] = flyx::ops::glu_act(F.act, g[size_t(i)]) * u[size_t(i)];
-      lin(M, F.down, g.data(), 1, Is, H, y.data(), R);
-      if (F.has_post_norm) norm(M, F.post_norm, y.data(), H, y.data());
+      mlp_out(M, M->block(B.mlp).mlp, cur.data() + size_t(r) * size_t(H), R, y.data());
       for (int c = 0; c < H; ++c) moe_out[size_t(r) * H + c] += y[size_t(c)];
     }
   }
@@ -2489,6 +2487,16 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // an MLP's activation: a flyx_moe_act without parameters (an MoE block holds SITU's and SWIGLU_OAI's)
       if (k == FLYX_BLOCK_MLP && b.mlp.act != FLYX_MOE_SWIGLU && b.mlp.act != FLYX_MOE_GELU_TANH)
         throw std::runtime_error("an MLP block's activation is not SwiGLU or GELU (tanh)");
+      // an MoE block's MLP beside its experts: an MLP block of its width whose output (mlp_out, normed after down) is
+      // added to theirs, as the CUDA backend's mlp_body gives it there: never a layer scalar or a per-layer stage
+      if (k == FLYX_BLOCK_MOE && b.moe.has_mlp) {
+        const int j = b.moe.mlp;
+        const bool is_mlp = j >= 0 && j < desc->n_blocks && desc->blocks[j].kind == FLYX_BLOCK_MLP;
+        const flyx_mlp_block* f = is_mlp ? &desc->blocks[j].mlp : nullptr;
+        if (!f || f->hidden != b.moe.hidden || !f->has_post_norm || f->has_out_scale || f->has_per_layer)
+          throw std::runtime_error("an MoE block's MLP beside its experts: not an MLP block of its width with its "
+                                   "norm after down, or one with a layer scalar or a per-layer stage");
+      }
       if (k == FLYX_BLOCK_GEMMA4_MTP) open_gemma4_mtp(m.get(), *desc, b.gemma4_mtp);
       // ops::per_layer_input_row's norm has a weight (a flyx_norm may be none only where a block says so)
       if (k == FLYX_BLOCK_PER_LAYER_INPUT && b.per_layer_input.norm.w < 0)
