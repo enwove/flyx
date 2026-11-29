@@ -21,11 +21,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 
 #include "core/exec/generation.h"
 #include "core/modelfile/readers.h"
+#include "core/os/os.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
@@ -323,12 +325,24 @@ void one_file(const std::string& dir, const std::string& backend) {
   };
   const Pair pairs[] = {{"tiny_q8_target.gguf", "tiny_q8_mtp.gguf", "mtp"},
                         {"tiny_gguf.gguf", "tiny_draft_q8.gguf", "dflash2"}};
+  // The packed files in a directory of this run's own (the backends' runs of this test may run at once), removed
+  // once every engine reading them is gone: declared first, destroyed last.
+  struct Scratch {
+    std::filesystem::path path;
+    ~Scratch() {
+      std::error_code ignored;
+      std::filesystem::remove_all(path, ignored);
+    }
+  } scratch{std::filesystem::temp_directory_path() /
+            ("flyx-gguf-one-file-" + backend + "-" + std::to_string(flyx::os::process_id()))};
+  std::filesystem::create_directories(scratch.path);
+  const std::string out = scratch.path.string();
   std::ifstream f(dir + "/golden.json");
   const json golden = json::parse(f);
   for (const Pair& pair : pairs) {
     ModelFile two_files;
     std::string err;
-    const std::string packed = dir + "/one_file_" + pair.kind + ".flyx";
+    const std::string packed = out + "/one_file_" + pair.kind + ".flyx";
     check(two_files.open(dir + "/" + pair.model, &err) &&
               two_files.add(dir + "/" + pair.drafter, &err, {}, ModelFile::CompanionRole::Drafter) &&
               modelfile::write_packed(two_files, {}, packed, &err),
@@ -355,7 +369,7 @@ void one_file(const std::string& dir, const std::string& backend) {
   // tiny model's own MTP layer and the bundled DFlash2 drafter both there), and a drafter named is the one named.
   ModelFile two_files;
   std::string err;
-  const std::string recommending = dir + "/one_file_recommended.flyx";
+  const std::string recommending = out + "/one_file_recommended.flyx";
   check(two_files.open(dir + "/tiny_gguf.gguf", &err) &&
             two_files.add(dir + "/tiny_draft_q8.gguf", &err, {}, ModelFile::CompanionRole::Drafter) &&
             modelfile::write_packed(two_files, {{"recommended", {{"drafter", "dflash2"}}}}, recommending, &err),

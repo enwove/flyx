@@ -83,8 +83,11 @@ struct Bundled {
   ModelFile::Contents c;
 };
 bool is_flyx(const uint8_t* data, size_t size);
-bool read_flyx(const uint8_t* data, size_t size, const std::string& path, ModelFile::Contents* out,
-               std::string* err, std::vector<Bundled>* bundled = nullptr);
+// The largest header a .flyx file's peek reads (peek_flyx_header), and so the largest one flyx pack writes.
+inline constexpr uint64_t kPeekHeaderBytes = uint64_t(64) << 20;
+// The views read through `file` too (file, file_offset, read_at), as the GGUF reader's: a table placed on disk.
+bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::Contents* out, std::string* err,
+               std::vector<Bundled>* bundled = nullptr);
 // The dtype's name in a .flyx header ("bf16", "ggml_q4_k", ...); null for one a file never holds.
 const char* flyx_dtype_name(int dtype);
 // A .flyx file holding what `file` read of a GGUF model and its companions (drafters, a projector; not a LoRA

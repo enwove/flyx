@@ -20,7 +20,7 @@ bool read(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string&
   if (!first->open(path, err)) return false;
   *c = {};
   if (modelfile::is_flyx(first->data(), first->size()))
-    return modelfile::read_flyx(first->data(), first->size(), path, c, err, bundled);
+    return modelfile::read_flyx(*first, path, c, err, bundled);
   if (modelfile::is_gguf(first->data(), first->size()))
     return modelfile::read_gguf(maps, path, c, err, need_tokenizer, allow_path);
   *err = path + ": not a model file this build reads (.flyx or .gguf)";
@@ -167,38 +167,54 @@ int ModelFile::max_new_tokens() const {
   return n > 0 && n <= INT32_MAX ? static_cast<int>(n) : 0;
 }
 
-std::vector<std::string> packed_drafters(const std::string& path, const PathAllowFn& allow_path) {
-  std::vector<std::string> out;
+PackedPeek packed_peek(const std::string& path, const PathAllowFn& allow_path) {
+  PackedPeek out;
   if (allow_path && !allow_path(path)) return out;
   nlohmann::json h;
   if (!modelfile::peek_flyx_header(path, &h) || !h.contains("gguf") || !h["gguf"].is_object()) return out;
-  // A GGUF header's MTP layers (<arch>.nextn_predict_layers), 0 when it says none.
-  auto mtp_layers = [](const nlohmann::json& one) {
-    if (!one.contains("arch") || !one["arch"].is_string() || !one.contains("gguf") || !one["gguf"].is_object()) return 0;
-    const auto it = one["gguf"].find(one["arch"].get<std::string>() + ".nextn_predict_layers");
-    return it != one["gguf"].end() && it->is_number_integer() ? it->get<int>() : 0;
+  // A string or object field of a header object, empty when it is absent or of another type.
+  auto str = [](const nlohmann::json& o, const char* k) {
+    const auto it = o.find(k);
+    return it != o.end() && it->is_string() ? it->get<std::string>() : std::string();
   };
-  if (mtp_layers(h) > 0) out.push_back("mtp");
-  if (!h.contains("bundled") || !h["bundled"].is_array()) return out;
-  for (const auto& b : h["bundled"]) {
-    if (!b.is_object() || b.value("role", "") != "drafter" || !b.contains("header") || !b["header"].is_object()) continue;
-    const auto& bh = b["header"];
+  auto obj = [](const nlohmann::json& o, const char* k) -> const nlohmann::json& {
+    static const nlohmann::json none = nlohmann::json::object();
+    const auto it = o.find(k);
+    return it != o.end() && it->is_object() ? *it : none;
+  };
+  // A GGUF header's MTP layers (<arch>.nextn_predict_layers), 0 when it says none.
+  auto mtp_layers = [&](const nlohmann::json& one) {
+    const auto& g = obj(one, "gguf");
+    const auto it = g.find(str(one, "arch") + ".nextn_predict_layers");
+    return it != g.end() && it->is_number_integer() ? it->get<int64_t>() : 0;
+  };
+  out.packed = true;
+  if (mtp_layers(h) > 0) out.drafters.push_back("mtp");
+  const auto bundled = h.find("bundled");
+  if (bundled == h.end() || !bundled->is_array()) return out;
+  for (const auto& b : *bundled) {
+    if (!b.is_object()) continue;
+    const std::string role = str(b, "role");
+    out.projector = out.projector || role == "projector";
+    if (role != "drafter") continue;
+    const auto& bh = obj(b, "header");
     std::string kind;
-    if (bh.value("arch", "") == "dflash") {  // llama.cpp's: a Markov head is DSpark's
-      const auto& g = bh.contains("gguf") && bh["gguf"].is_object() ? bh["gguf"] : nlohmann::json::object();
-      kind = g.value("dflash.has_markov_context", false) ? "dspark" : "dflash2";
+    if (str(bh, "arch") == "dflash") {  // llama.cpp's: a Markov head is DSpark's
+      const auto& g = obj(bh, "gguf");
+      const auto markov = g.find("dflash.has_markov_context");
+      kind = markov != g.end() && markov->is_boolean() && markov->get<bool>() ? "dspark" : "dflash2";
     } else if (mtp_layers(bh) > 0) {
       kind = "mtp";
-    } else if (bh.contains("draft") && bh["draft"].is_object()) {
-      kind = bh["draft"].value("kind", "");
-    } else if (b.contains("directory_config") && b["directory_config"].is_object() &&
-               b["directory_config"].contains("architectures") && b["directory_config"]["architectures"].is_array()) {
+    } else if (!obj(bh, "draft").empty()) {
+      kind = str(obj(bh, "draft"), "kind");
+    } else if (const auto& dc = obj(b, "directory_config");
+               dc.contains("architectures") && dc["architectures"].is_array()) {
       std::vector<std::string> names;
-      for (const auto& a : b["directory_config"]["architectures"])
+      for (const auto& a : dc["architectures"])
         if (a.is_string()) names.push_back(a.get<std::string>());
       kind = drafter_kind_of(names);
     }
-    out.push_back(kind);
+    out.drafters.push_back(kind);
   }
   return out;
 }

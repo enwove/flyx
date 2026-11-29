@@ -110,8 +110,10 @@ bool read_header(const uint8_t* p, size_t size, const std::string& path, nlohman
 
 }  // namespace
 
-bool read_flyx(const uint8_t* p, size_t size, const std::string& path, ModelFile::Contents* out,
-               std::string* err, std::vector<Bundled>* bundled) {
+bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::Contents* out, std::string* err,
+               std::vector<Bundled>* bundled) {
+  const uint8_t* p = file.data();
+  const size_t size = file.size();
   uint32_t ver;
   uint64_t hlen;
   if (!read_header(p, size, path, &out->header, &ver, &hlen, err)) return false;
@@ -154,6 +156,11 @@ bool read_flyx(const uint8_t* p, size_t size, const std::string& path, ModelFile
         return false;
       }
       v.data = p + data_start + off;
+      v.file = &file;
+      v.file_offset = data_start + off;
+      v.read_at = [](const void* f, uint64_t at, void* dst, size_t bytes) {
+        return static_cast<const os::MappedFile*>(f)->read_at(at, dst, bytes) ? 0 : -1;
+      };
       c->index[it.key()] = c->tensors.size();
       c->tensors.push_back(v);
     }
@@ -207,6 +214,10 @@ bool read_flyx(const uint8_t* p, size_t size, const std::string& path, ModelFile
         *err = path + " bundles files of its own: give it as the model, not beside one";
         return false;
       }
+      if (!out->header["bundled"].is_array()) {
+        *err = path + ": \"bundled\" is not a list of files";
+        return false;
+      }
       for (const auto& b : out->header.at("bundled")) {
         Bundled one;
         one.role = role_of(b.at("role").get<std::string>());
@@ -245,7 +256,7 @@ bool peek_flyx_header(const std::string& path, nlohmann::json* h) {
   if (!f.read(bytes.data(), 24) || !is_flyx(reinterpret_cast<const uint8_t*>(bytes.data()), 24)) return false;
   uint64_t hlen = 0;
   std::memcpy(&hlen, bytes.data() + 16, 8);
-  if (hlen > (uint64_t(64) << 20)) return false;
+  if (hlen > kPeekHeaderBytes) return false;
   bytes.resize(24 + size_t(hlen));
   if (!f.read(bytes.data() + 24, std::streamsize(hlen))) return false;
   uint32_t ver;

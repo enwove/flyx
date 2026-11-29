@@ -31,7 +31,9 @@ A file packed from a GGUF (``flyx pack``, core/modelfile/flyx_pack.cpp) requires
 ``gguf``), its tensors GGML blocks (dtype ``ggml_<type>``) under their GGUF
 names, its drafters ``bundled`` files ({role, header, tensors}) whose tensors
 are in the same data section, and ``recommended`` the settings measured best
-for it.  This module neither writes nor reads such files.
+for it.  This module does not write such files, and nothing here decodes GGML
+blocks or loads such a model; ``Reader`` still opens it, its header and each
+tensor's bytes (``raw``) like any other file's.
 """
 from __future__ import annotations
 

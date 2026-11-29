@@ -7,15 +7,20 @@
 // settings measured best for the file when given (--recommended: "recommended").
 #include "apps/flyx-cli/pack.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "apps/common/model_source.h"
+#include "core/hub/hub.h"
 #include "core/hub/sha256.h"
+#include "core/interfaces/json_depth.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/options.h"
 #include "core/modelfile/readers.h"
@@ -43,19 +48,55 @@ namespace {
   std::exit(2);
 }
 
-// A file's SHA-256, read a piece at a time; "" for a directory (a drafter as published) or a file not read.
-std::string sha256_of(const std::string& path) {
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(os::to_path(path), ec)) return "";
-  std::ifstream f(os::to_path(path), std::ios::binary);
-  if (!f) return "";
+// A file's SHA-256, read a piece at a time; none when it cannot be read to its end.
+std::optional<std::string> sha256_of(const std::filesystem::path& path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return std::nullopt;
   hub::Sha256 h;
   std::vector<char> buf(size_t(16) << 20);
-  while (f) {
-    f.read(buf.data(), std::streamsize(buf.size()));
-    if (f.gcount() > 0) h.update(buf.data(), size_t(f.gcount()));
+  while (f.read(buf.data(), std::streamsize(buf.size())) || f.gcount() > 0) {
+    h.update(buf.data(), size_t(f.gcount()));
+    if (!f) break;
   }
+  if (f.bad() || !f.eof()) return std::nullopt;
   return h.hex();
+}
+
+// The files a model or companion is made of, by the names they go by: a split GGUF's every part, a drafter
+// directory's every file (relative to it, "/"-separated), else the one file. Never a path of this machine.
+std::vector<std::pair<std::string, std::filesystem::path>> physical_files(const std::string& path) {
+  const std::filesystem::path p = os::to_path(path);
+  std::vector<std::pair<std::string, std::filesystem::path>> out;
+  std::error_code ec;
+  if (std::filesystem::is_directory(p, ec)) {
+    for (const auto& e : std::filesystem::recursive_directory_iterator(p, ec)) {
+      if (!e.is_regular_file(ec)) continue;
+      const auto name = e.path().lexically_relative(p).generic_u8string();  // "/" on every system
+      out.push_back({std::string(name.begin(), name.end()), e.path()});
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  }
+  hub::SplitGguf sp;
+  if (hub::parse_split_gguf_name(path, &sp)) {
+    for (int i = 1; i <= sp.count; ++i) {
+      std::string n = std::to_string(i), c = std::to_string(sp.count);
+      n.insert(0, size_t(std::max(0, sp.digits - int(n.size()))), '0');
+      c.insert(0, size_t(std::max(0, sp.digits - int(c.size()))), '0');
+      const std::filesystem::path part = os::to_path(sp.prefix + "-" + n + "-of-" + c + sp.ext);
+      out.push_back({os::from_path(part.filename()), part});
+    }
+    return out;
+  }
+  out.push_back({os::from_path(p.filename()), p});
+  return out;
+}
+
+// What a packed file records of where a part came from: a Hugging Face name as given, a local path by its file
+// name alone (the machine's own directories stay out of a file that is passed on).
+std::string source_name(const std::string& source) {
+  std::error_code ec;
+  return std::filesystem::exists(os::to_path(source), ec) ? os::from_path(os::to_path(source).filename()) : source;
 }
 
 }  // namespace
@@ -67,7 +108,7 @@ int run(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     const std::string s = argv[i];
     auto next = [&]() -> std::string {
-      if (i + 1 >= argc) bad_usage(s + " needs a value");
+      if (i + 1 >= argc || (argv[i + 1][0] == '-' && argv[i + 1][1] != '\0')) bad_usage(s + " needs a value");
       return argv[++i];
     };
     if (s == "-h" || s == "--help") usage(true);
@@ -85,16 +126,20 @@ int run(int argc, char** argv) {
   nlohmann::json extra = nlohmann::json::object();
   if (!recommended_file.empty()) {
     std::ifstream f(os::to_path(recommended_file), std::ios::binary);
-    const nlohmann::json r = nlohmann::json::parse(f, nullptr, /*allow_exceptions=*/false);
-    if (!f.is_open() || !r.is_object()) bad_usage(recommended_file + ": not a JSON object");
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (!f.is_open() || !interfaces::json_depth_within(text)) bad_usage(recommended_file + ": not a JSON object");
+    const nlohmann::json r = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
+    if (!r.is_object()) bad_usage(recommended_file + ": not a JSON object");
     extra["recommended"] = r;
   }
 
   std::string err;
   apps::Fetched fetched;
+  // The drafters `flyx run MODEL --drafter-file ...` would take: a DSpark drafter beside the model only when none is
+  // named (apps::wants_dspark).
   if (!apps::fetch_model(model, drafters, /*want_mtp=*/auto_drafters, apps::make_progress_logger("pack", 2000, {}),
                          nullptr, &fetched, &err, mmproj, /*want_vision=*/!mmproj.empty(),
-                         /*want_dspark=*/auto_drafters, /*lora=*/"", {})) {
+                         /*want_dspark=*/auto_drafters && drafters.empty(), /*lora=*/"", {})) {
     std::fprintf(stderr, "error: %s\n", err.c_str());
     return 1;
   }
@@ -105,17 +150,28 @@ int run(int argc, char** argv) {
     std::fprintf(stderr, "error: %s\n", err.c_str());
     return 1;
   }
-  if (file.bundled()) {
+  if (packed_peek(fetched.model).packed) {
     std::fprintf(stderr, "error: %s is packed already\n", fetched.model.c_str());
     return 1;
   }
+  std::error_code same_ec;
+  if (std::filesystem::equivalent(os::to_path(fetched.model), os::to_path(out), same_ec)) {
+    std::fprintf(stderr, "error: %s is the model itself\n", out.c_str());
+    return 1;
+  }
   nlohmann::json files = nlohmann::json::array();
+  bool read_all = true;
   auto packed_file = [&](const std::string& role, const std::string& path, const std::string& source) {
     std::fprintf(stderr, "pack: %s %s\n", role.c_str(), source.c_str());
-    files.push_back({{"role", role},
-                     {"name", os::from_path(os::to_path(path).filename())},
-                     {"source", source},
-                     {"sha256", sha256_of(path)}});
+    for (const auto& [name, physical] : physical_files(path)) {
+      const auto sha = sha256_of(physical);
+      if (!sha) {
+        std::fprintf(stderr, "error: %s: cannot be read\n", os::from_path(physical).c_str());
+        read_all = false;
+        continue;
+      }
+      files.push_back({{"role", role}, {"name", name}, {"source", source_name(source)}, {"sha256", *sha}});
+    }
   };
   packed_file("model", fetched.model, model);
   // drafter_sources lists the model file's own MTP layer first when it has one: the files' sources are its last ones.
@@ -144,9 +200,15 @@ int run(int argc, char** argv) {
       bad_usage(recommended_file + ": \"drafter\" is not a drafter (" + interfaces::drafter_mode_words() + ")");
     as_loaded.drafter = d.get<std::string>();
   }
-  if (!interfaces::open_model(file, as_loaded, &err)) {
+  if (!read_all) return 1;
+  const auto opened = interfaces::open_model(file, as_loaded, &err);
+  if (!opened) {
     std::fprintf(stderr, "error: %s does not open as a model%s: %s\n", model.c_str(),
                  as_loaded.drafter.empty() ? "" : (" with drafter " + as_loaded.drafter).c_str(), err.c_str());
+    return 1;
+  }
+  if (!fetched.mmproj.empty() && !opened->vision()) {  // a file given as the projector that the model does not see with
+    std::fprintf(stderr, "error: %s: not a vision projector of %s\n", mmproj.c_str(), model.c_str());
     return 1;
   }
   extra["packed"] = {{"files", files}};

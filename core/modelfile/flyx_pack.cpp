@@ -5,10 +5,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string_view>
 #include <vector>
 
 #include "core/modelfile/readers.h"
+#include "core/os/os.h"
 #include "core/os/path.h"
 
 namespace flyx::modelfile {
@@ -100,11 +102,26 @@ bool write_packed(const ModelFile& file, const nlohmann::json& extra, const std:
 
   const std::string text = header.dump();
   const uint64_t hlen = text.size();
+  if (hlen > kPeekHeaderBytes)
+    return *err = path + ": a header of " + std::to_string(hlen) + " bytes, over 64 MiB", false;
   const uint64_t data_start = pad(24 + hlen, kAlignData);
 
   const std::filesystem::path target = os::to_path(path);
+  // Staged beside it under a name of this writer's own (two packs to one path never write one file, and a file there
+  // already is left alone), removed unless renamed into place.
   std::filesystem::path staged = target;
-  staged += ".partial";
+  staged += ".partial-" + std::to_string(os::process_id()) + "-" + std::to_string(std::random_device{}());
+  struct Staging {
+    std::filesystem::path path;
+    bool placed = false;
+    ~Staging() {
+      std::error_code ignored;
+      if (!placed) std::filesystem::remove(path, ignored);
+    }
+  };
+  std::error_code ec;
+  if (std::filesystem::exists(staged, ec) || ec) return *err = path + ": " + os::from_path(staged) + " is there", false;
+  Staging staging{staged};
   {
     std::ofstream f(staged, std::ios::binary | std::ios::trunc);
     if (!f) return *err = path + ": cannot write " + os::from_path(staged), false;
@@ -129,19 +146,11 @@ bool write_packed(const ModelFile& file, const nlohmann::json& extra, const std:
     }
     zero_to(data_start + data.end);
     f.close();
-    if (!f) {
-      std::error_code ignored;
-      std::filesystem::remove(staged, ignored);  // a disk that filled leaves no half file behind
-      return *err = path + ": writing " + os::from_path(staged) + " failed", false;
-    }
+    if (!f) return *err = path + ": writing " + os::from_path(staged) + " failed", false;  // a disk that filled
   }
-  std::error_code ec;
   std::filesystem::rename(staged, target, ec);
-  if (ec) {
-    std::error_code ignored;
-    std::filesystem::remove(staged, ignored);
-    return *err = path + ": " + ec.message(), false;
-  }
+  if (ec) return *err = path + ": " + ec.message(), false;
+  staging.placed = true;
   return true;
 }
 

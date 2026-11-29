@@ -39,7 +39,7 @@ flyx serve unsloth/Qwen3.8-27B-GGUF:UD-IQ2_S --drafter-file z-lab/Qwen3.8-27B-DF
 
 | Rule | Behavior |
 |---|---|
-| `org/repo:QUANT` | Selects the GGUF carrying `QUANT` (falls back to `UD-<QUANT>` when unique). Passing `org/repo` without `:QUANT` lists available GGUFs and sizes. A repository of `.flyx` files and no GGUF model (`flyx pack`'s, one quantization a file) is chosen from the same way. |
+| `org/repo:QUANT` | Selects the GGUF carrying `QUANT` (falls back to `UD-<QUANT>` when unique). Passing `org/repo` without `:QUANT` lists available GGUFs and sizes. A repository of `.flyx` files and no GGUF model (`flyx pack`'s, one quantization a file at its top) is chosen from the same way; a quantization two of them carry is refused, and either is then named by its file name. |
 | `org/repo:QUANT@REV` | Pins a branch or commit hash (also used to address older cached snapshots). |
 | Auto MTP sidecar | If a GGUF lacks an embedded MTP layer and the repo contains `MTP/*.gguf` (e.g., `unsloth/Qwen3.8-27B-GGUF`), `flyx` fetches and attaches it automatically. |
 | Auto DSpark sidecar | FLYX tries complete DSpark GGUFs in the model's Hub repository, or matching `dspark-<model name>*.gguf` files beside a local GGUF. It prefers the base quantization when several files share it, then the smaller download. For example, `dspark-Inkling-2-Mini-Q8_0.gguf` precedes `dspark-Inkling-2-Mini-Q8_0_Old.gguf`. It attaches the first candidate whose Markov header and model dimensions pass validation. Use `--drafter none` for no neural drafter. The modes `mtp` and `dflash2` also suppress DSpark, as does `--no-spec`. In auto mode, naming a drafter suppresses implicit DSpark. With `dspark` or `all`, a named drafter of another kind still allows discovery. |
@@ -140,16 +140,16 @@ A target's own adapters (a **V-LoRA**: LoRA beside the target's linears, e.g. bi
 
 ### Packing a GGUF with its drafters
 
-`flyx pack` writes a GGUF model, the drafters the engine would take beside it and the settings measured best for it into one `.flyx` file, so that the file runs at its best with nothing beside it and no flag. It reads the GGUF with the engine's own reader and writes what it read: the GGML blocks byte for byte under their GGUF names, the GGUF's metadata, tokenizer and chat template, and each drafter (or a projector, when named) as a bundled file attached on open in place of a sidecar. Reading the packed file gives the engine what reading the GGUF and its drafters gave it (`flyx_pack` and `gguf_cpu_ref` hold the two to each other, byte for byte and round for round).
+`flyx pack` writes a GGUF model, the drafters the engine would take beside it and the settings measured best for it into one `.flyx` file, so that the file runs at its best with nothing beside it and no flag. It reads the GGUF with the engine's own reader and writes what it read: the GGML blocks byte for byte under their GGUF names, the GGUF's metadata, tokenizer and chat template, and each drafter (or a projector, when named) as a bundled file attached on open in place of a sidecar: no drafter is looked for beside a packed file, nor a projector when it bundles one. Reading the packed file gives the engine what reading the GGUF and its drafters gave it (`flyx_pack` and `gguf_cpu_ref` hold the two to each other, byte for byte and round for round).
 
 ```sh
-# The model, its repository's MTP layer and DSpark drafter (unless --no-auto-drafters), and drafters named;
-# recommended.json: {"drafter": "dflash2"}, the fastest of the 27B's drafters on this tier
+# The model, its repository's MTP layer (unless --no-auto-drafters), and the drafters named (a DSpark drafter
+# beside it only when none is named, as flyx run takes it); recommended.json, for example: {"drafter": "dflash2"}
 flyx pack unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS --drafter-file z-lab/Qwen3.8-27B-DFlash2 \
   --recommended recommended.json -o Qwen3.8-27B-UD-IQ4_XS.flyx
 ```
 
-`--recommended FILE` puts a JSON object in the header's `"recommended"`: `"drafter"` (a `--drafter` word) is the drafter used when neither `--drafter`, `FLYX_DRAFTER` nor a `--drafter-file` names one, and `"backend_options"` go before the environment's and the command line's (a key given again is theirs); other keys (the measurements behind them) are kept for the reader. `flyx pack` opens the model with that drafter before writing, and records the files it packed with their SHA-256 (`"packed"`). The file is `.flyx` format 2 requiring `"gguf"`: a build that does not read packed files refuses it. A file packed from a model already packed, a LoRA adapter (`--lora` stays a run's choice) and a model not read from a GGUF are refused.
+`--recommended FILE` puts a JSON object in the header's `"recommended"`: `"drafter"` (a `--drafter` word) is the drafter used when neither `--drafter`, `FLYX_DRAFTER` nor a `--drafter-file` names one; other keys (the measurements behind them) are kept for the reader, and backend options stay the command line's and the environment's. `flyx pack` opens the model with that drafter before writing (a `--mmproj` file must give it vision), and records every file it packed (each part of a split GGUF, each file of a drafter directory) with its SHA-256 and where it came from (`"packed"`: a Hub name as given, a local file by its name alone). The file is `.flyx` format 2 requiring `"gguf"`: a build that does not read packed files refuses it. A file packed from a model already packed, a LoRA adapter (`--lora` stays a run's choice) and a model not read from a GGUF are refused.
 
 > **WSL2 note:** Store models on the Linux filesystem (`~/models`), not `/mnt/c`.
 

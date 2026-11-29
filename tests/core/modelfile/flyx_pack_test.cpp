@@ -17,6 +17,7 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "core/modelfile/readers.h"
+#include "core/os/os.h"
 #include "tests/common/check.h"
 #include "tests/core/modelfile/write_flyx.h"
 
@@ -73,6 +74,11 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::string dir = argv[1];
+  // What it writes, in a directory of its own (never the assets, which other tests read at the same time).
+  const std::filesystem::path scratch =
+      std::filesystem::temp_directory_path() / ("flyx-pack-test-" + std::to_string(flyx::os::process_id()));
+  std::filesystem::create_directories(scratch);
+  const std::string out_dir = scratch.string();
   const auto drafter = ModelFile::CompanionRole::Drafter;
   std::vector<Case> cases = {
       {"tiny_gguf.gguf", {}},
@@ -89,7 +95,7 @@ int main(int argc, char** argv) {
     const std::string name = e.path().filename().string();
     if (name.starts_with("quant_") && name.ends_with(".gguf")) cases.push_back({name, {}});
   }
-  const json recommended = {{"drafter", "mtp"}, {"backend_opts", {{"draft_weights", "auto"}}}};
+  const json recommended = {{"drafter", "mtp"}, {"measured", {{"decode_tok_s", {{"mtp", 271.2}}}}}};
   std::string err;
   int n = 0;
   for (const Case& c : cases) {
@@ -100,37 +106,44 @@ int main(int argc, char** argv) {
     bool added = true;
     for (const auto& [file, role] : c.beside) added = added && gguf.add(dir + "/" + file, &err, {}, role);
     if (!held(added, what + ": its companions: " + err)) continue;
-    const std::string packed = dir + "/packed_" + std::to_string(n++) + ".flyx";
+    const std::string packed = out_dir + "/packed_" + std::to_string(n++) + ".flyx";
     if (!held(modelfile::write_packed(gguf, {{"recommended", recommended}}, packed, &err), what + ": packs: " + err))
       continue;
-    ModelFile back;
-    if (!held(back.open(packed, &err), what + ": the packed file opens: " + err)) continue;
-    const std::string part = parting(gguf.contents(), back.contents());
-    check(part.empty(), what + ": the packed file reads as the GGUF" + (part.empty() ? "" : " (not " + part + ")"));
-    check(back.header().at("recommended") == recommended, what + ": its recommended settings in the header");
-    check(!back.header().contains("requires") && !back.header().contains("bundled"),
-          what + ": the reader's parts taken off the header");
-    check(back.bundled() == gguf.companions() && back.companions() == gguf.companions(),
-          what + ": the files beside it its companions");
-    for (int i = 0; i < gguf.companions() && i < back.companions(); ++i) {
-      const std::string cpart = parting(gguf.companion(i), back.companion(i));
-      check(back.companion_role(i) == gguf.companion_role(i) && cpart.empty(),
-            what + ": companion " + std::to_string(i) + " reads as the file it was" +
-                (cpart.empty() ? "" : " (not " + cpart + ")"));
+    {  // every reader of it gone before it is removed (Windows removes no file a process has open)
+      ModelFile back;
+      if (held(back.open(packed, &err), what + ": the packed file opens: " + err)) {
+        const std::string part = parting(gguf.contents(), back.contents());
+        check(part.empty(), what + ": the packed file reads as the GGUF" + (part.empty() ? "" : " (not " + part + ")"));
+        check(back.header().at("recommended") == recommended, what + ": its recommended settings in the header");
+        check(!back.header().contains("requires") && !back.header().contains("bundled"),
+              what + ": the reader's parts taken off the header");
+        check(back.bundled() == gguf.companions() && back.companions() == gguf.companions(),
+              what + ": the files beside it its companions");
+        for (int i = 0; i < gguf.companions() && i < back.companions(); ++i) {
+          const std::string cpart = parting(gguf.companion(i), back.companion(i));
+          check(back.companion_role(i) == gguf.companion_role(i) && cpart.empty(),
+                what + ": companion " + std::to_string(i) + " reads as the file it was" +
+                    (cpart.empty() ? "" : " (not " + cpart + ")"));
+        }
+        check(interfaces::open_model(back, {}, &err) != nullptr, what + ": opens as a model: " + err);
+        // What the loader reads of it before opening it: the model's own MTP layer, then each bundled drafter's kind.
+        const auto kinds = packed_peek(packed).drafters;
+        const size_t own_mtp = gguf_peek(dir + "/" + c.model).mtp_layers > 0 ? 1 : 0;
+        bool named = kinds.size() == own_mtp + c.beside.size();
+        std::string listed;
+        for (const auto& k : kinds) named = named && !k.empty(), listed += " " + k;
+        check(named, what + ": its drafters read from its header:" + listed);
+      }
     }
-    check(interfaces::open_model(back, {}, &err) != nullptr, what + ": opens as a model: " + err);
-    // What the loader reads of it before opening it: the model's own MTP layer, then each bundled drafter's kind.
-    const auto kinds = packed_drafters(packed);
-    const size_t own_mtp = gguf_peek(dir + "/" + c.model).mtp_layers > 0 ? 1 : 0;
-    bool named = kinds.size() == own_mtp + c.beside.size();
-    std::string listed;
-    for (const auto& k : kinds) named = named && !k.empty(), listed += " " + k;
-    check(named, what + ": its drafters read from its header:" + listed);
     std::filesystem::remove(packed);
   }
+  bool staged_left = false;
+  for (const auto& e : std::filesystem::directory_iterator(scratch))
+    staged_left = staged_left || e.path().filename().string().find(".partial") != std::string::npos;
+  check(!staged_left, "no staging file left beside the files written");
 
   {  // what the writer refuses
-    const std::string out = dir + "/packed_refused.flyx";
+    const std::string out = out_dir + "/packed_refused.flyx";
     ModelFile f;
     check(f.open(dir + "/tiny.flyx", &err), "tiny.flyx opens: " + err);
     check(!modelfile::write_packed(f, {}, out, &err) && err.find("GGUF") != std::string::npos,
@@ -148,7 +161,7 @@ int main(int argc, char** argv) {
   }
 
   {  // what the reader refuses of a packed header
-    const std::string path = dir + "/packed_header.flyx";
+    const std::string path = out_dir + "/packed_header.flyx";
     const std::string data(64, '\0');
     const std::string gguf_head = R"("arch": "qwen35", "source": {"format": "gguf"}, "gguf": {})";
     auto opens = [&](const std::string& header, uint32_t version) {
@@ -176,11 +189,41 @@ int main(int argc, char** argv) {
     const std::string bundles = "{" + gguf_head + R"(, "requires": ["gguf"], "tensors": {}, "bundled": [{"role": )"
                                 R"("drafter", "header": {"arch": "dflash"}, "tensors": {}}]})";
     check(opens(bundles, 2), "a packed file with a bundled drafter: read (" + err + ")");
+    check(!opens("{" + gguf_head + R"(, "requires": ["gguf"], "tensors": {}, "bundled": {"one": {"role": "drafter", )"
+                                   R"("header": {"arch": "dflash"}, "tensors": {}}}})", 2) &&
+              err.find("not a list") != std::string::npos,
+          "\"bundled\" not a list: refused (" + err + ")");
+    // The loader's peek at a packed header: its drafters and projector, and nothing thrown for fields of the wrong
+    // type (a header it cannot read is no packed file's).
+    write_file(path, flyx_file(bundles, data, bundles.size(), 2));
+    const PackedPeek one = packed_peek(path);
+    check(one.packed && one.drafters == std::vector<std::string>{"dflash2"} && !one.projector,
+          "peek: a packed file's bundled DFlash2 drafter");
+    const std::string with_projector = "{" + gguf_head +
+                                       R"(, "requires": ["gguf"], "tensors": {}, "bundled": [{"role": "projector", )"
+                                       R"("header": {"arch": "clip"}, "tensors": {}}]})";
+    write_file(path, flyx_file(with_projector, data, with_projector.size(), 2));
+    check(packed_peek(path).projector && packed_peek(path).drafters.empty(), "peek: a bundled projector");
+    const std::string odd = "{" + gguf_head + R"(, "requires": ["gguf"], "tensors": {}, "bundled": [{"role": 1, )"
+                            R"("header": {"arch": 2}}, {"role": "drafter", "header": {"arch": "dflash", "gguf": )"
+                            R"({"dflash.has_markov_context": "yes"}}}]})";
+    write_file(path, flyx_file(odd, data, odd.size(), 2));
+    bool threw = false;
+    PackedPeek peeked;
+    try {
+      peeked = packed_peek(path);
+    } catch (...) {
+      threw = true;
+    }
+    check(!threw && peeked.packed && peeked.drafters == std::vector<std::string>{"dflash2"},
+          "peek: fields of the wrong type read as absent, nothing thrown");
     write_file(path, flyx_file(bundles, data, bundles.size(), 2));
     ModelFile g;
     check(g.open(dir + "/tiny_gguf.gguf", &err) && !g.add(path, &err) && err.find("as the model") != std::string::npos,
           "a packed file given beside a model: refused (" + err + ")");
     std::filesystem::remove(path);
   }
+  std::error_code ignored;
+  std::filesystem::remove_all(scratch, ignored);
   return flyx::test::finish("flyx_pack_test");
 }

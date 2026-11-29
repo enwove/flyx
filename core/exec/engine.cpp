@@ -129,8 +129,8 @@ std::string nvfp4_adjustment(const interfaces::Model& m) {
 }  // namespace
 
 // The settings measured best for a model file (its header's "recommended": flyx pack --recommended), under every other
-// word: its drafter when neither the caller nor the environment named one (nor a drafter file to draft with), its
-// backend options before theirs (a key they give again is theirs).  Keys of another type are read as absent.
+// word: its drafter when neither the caller nor the environment named one (nor a drafter file to draft with).  Only
+// the drafter: backend options stay the caller's and the environment's, so a downloaded file changes no rounding.
 void apply_recommended(const nlohmann::json& h, EngineOptions* o) {
   const auto rec = h.is_object() ? h.find("recommended") : h.end();
   if (!h.is_object() || rec == h.end() || !rec->is_object()) return;
@@ -141,12 +141,6 @@ void apply_recommended(const nlohmann::json& h, EngineOptions* o) {
       interfaces::parse_drafter_mode(drafter->get_ref<const std::string&>(), &mode)) {
     o->drafter = drafter->get<std::string>();
     applied += " drafter " + o->drafter;
-  }
-  const auto opts = rec->find("backend_options");
-  if (opts != rec->end() && opts->is_string() && !opts->get_ref<const std::string&>().empty()) {
-    const std::string& r = opts->get_ref<const std::string&>();
-    o->backend_options = o->backend_options.empty() ? r : r + "," + o->backend_options;
-    applied += " backend options " + r;
   }
   if (!applied.empty()) log::info("flyx: the model file's recommended settings:%s", applied.c_str());
 }
