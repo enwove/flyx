@@ -3543,19 +3543,21 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
           "prompt-end replay: changed presence/frequency penalties (" +
               first_difference(rpen.tokens, want_pen.tokens) + ")");
 
-    // Thinking-budget forced first-token mask (guarantees first token differs from greedy).
+    // A thinking budget (at least 1 token, which leaves the replayed first token to the model): its close forced at
+    // the second token, a token the greedy reply has at neither of the two.
     const int vocab = plain->model().desc().vocab;
-    const int32_t forced_tok = (want_greedy.tokens[0] + 1) % vocab;
+    int32_t forced_tok = (want_greedy.tokens[1] + 1) % vocab;
+    if (forced_tok == want_greedy.tokens[0]) forced_tok = (forced_tok + 1) % vocab;
     GenerateRequest rq_think = make_req(p, kOut, greedy);
-    rq_think.thinking_budget = 0;
+    rq_think.thinking_budget = 1;
     rq_think.thinking_inside = true;
     rq_think.thinking_close = {forced_tok};
     const Out want_think = fresh(plain, rq_think);
     const Out got_think = run_req(s, rq_think, &passes);
-    check(got_think.usage.reused_tokens == n && passes == std::vector<int>{n} && !got_think.tokens.empty() &&
-              got_think.tokens[0] == forced_tok && got_think.tokens[0] != want_greedy.tokens[0] &&
-              got_think.tokens == want_think.tokens,
-          "prompt-end replay: forced first-token thinking mask (" +
+    check(got_think.usage.reused_tokens == n && passes == std::vector<int>{n} && got_think.tokens.size() > 1 &&
+              got_think.tokens[0] == want_greedy.tokens[0] && got_think.tokens[1] == forced_tok &&
+              got_think.tokens[1] != want_greedy.tokens[1] && got_think.tokens == want_think.tokens,
+          "prompt-end replay: a thinking budget's close forced after the replayed first token (" +
               first_difference(got_think.tokens, want_think.tokens) + ")");
 
     // Grammar mask that rejects the greedy first token and accepts an alternate ASCII token.

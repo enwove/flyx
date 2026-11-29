@@ -18,6 +18,7 @@
 //   float64 backend's tokens, teacher forced, with the same prefill passes
 //   (the rounding depends on a pass's rows); asked for by name
 //   (--activations nvfp4/bf16) in a file that says bf16 inputs, the same tokens.
+// * gpt-oss's thinking budget through the request path: its analysis closed and its final channel read.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -30,6 +31,7 @@
 #include <vector>
 
 #include "core/exec/generation.h"
+#include "core/exec/request.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "nlohmann/json.hpp"
@@ -63,6 +65,7 @@ struct Load {
   std::string lora_file{};  // EngineOptions::lora_file
   int kv = FLYX_KV_16;  // the golden tokens and drafts are binary16 K/V's
   bool lookup = false;  // prompt lookup's rounds (speculative, drafter "none")
+  std::string chat_template{};  // EngineOptions::chat_template ("": the file's)
 };
 
 // The engine; a load that fails throws, or with `failed` says why there.
@@ -82,6 +85,7 @@ std::unique_ptr<Engine> engine(const std::string& path, const std::string& backe
   options.activations = how.activations;
   options.lora_file = how.lora_file;
   options.kv = how.kv;
+  options.chat_template = how.chat_template;
   auto result = std::make_unique<Engine>();
   std::string error;
   if (!result->load(path, options, &error)) {
@@ -442,6 +446,140 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
       }
     }
   }
+}
+
+// gpt-oss's thinking budget through the request path (core/exec/request.h: the prompt the template renders, the
+// budget's markers and the reply's parser from the format, harmony's), on the tiny gpt-oss with a template whose
+// generation prompt leaves an analysis message open (a random model opens none itself).  Under a budget of 6 the reply
+// is the reply without one for its first 6 tokens, then <|end|> and the final channel's header, then the model's own
+// tokens; its parser reads the 6 as thinking and what follows the header as the answer.  On the float64 backend the
+// tokens after the header are what the model writes after the prompt, the 6 and the header with no budget.  Prompt
+// lookup's rounds give plain decoding's reply under the budget.  The question is the first of a few whose reply
+// thinks past the budget without one and writes text after the header (the random model may end a message or the
+// reply anywhere).  A reply that ends its analysis itself, its own <|end|> as the budget runs out (a budget of its
+// analysis's length; sampled), is the reply with no budget, plain and looked up: the close its own, no header written
+// after it.
+void gpt_oss_thinking_budget(const std::string& dir, const std::string& backend) {
+  constexpr int kBudget = 6, kAfter = 4, kLook = 48;
+  Load harmony{.chat_template =
+                   "{% for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|end|>{% endfor %}"
+                   "{% if add_generation_prompt %}<|start|>assistant<|channel|>analysis<|message|>{% endif %}"};
+  Load lookup = harmony;
+  lookup.speculative = true, lookup.drafter = "none", lookup.lookup = true;
+  const std::string path = dir + "/tiny_gpt_oss.gguf";
+  auto plain = engine(path, backend, harmony), drafted = engine(path, backend, lookup);
+  const Tokenizer& tok = plain->tokenizer();
+  struct Reply {
+    std::vector<int32_t> prompt, tokens, close, answer;
+    std::string reasoning, content;
+  };
+  // temperature above 0: sampled with that seed.
+  auto reply = [](Engine& e, const std::string& question, int budget, int n, float temperature = 0.f,
+                  uint64_t seed = 1) {
+    Session s(&e);
+    std::string err;
+    Request rq;
+    rq.messages.emplace_back();
+    rq.messages.back().role = "user";
+    rq.messages.back().content = question;
+    rq.thinking_budget = budget;
+    rq.gen.max_new_tokens = n;
+    rq.gen.sampling.temperature = temperature;
+    rq.gen.sampling.seed = seed;
+    RenderedChat rc;
+    PreparedRequest p;
+    if (!s.init(&err) || !render_request(e.chat(), e.tokenizer(), rq, &rc, &err) ||
+        !prepare_request(e, s, rq, rc, &p, &err) || !p.parser)
+      throw std::runtime_error("a chat request on the tiny gpt-oss: " + err);
+    Reply r;
+    auto take = [&](const std::vector<OutputEvent>& ev) {
+      for (const auto& x : ev) {
+        if (x.kind == OutputEvent::kReasoning) r.reasoning += x.text;
+        if (x.kind == OutputEvent::kContent) r.content += x.text;
+      }
+    };
+    GenerateResult res;
+    if (generate(s, p.gen,
+                 [&](std::string_view text, const int32_t* ids, int count) {
+                   r.tokens.insert(r.tokens.end(), ids, ids + count);
+                   take(p.parser->feed(text));
+                   return true;
+                 },
+                 &res, &err) != 0)
+      throw std::runtime_error("generate: " + err);
+    take(p.parser->finish());
+    r.prompt = p.gen.prompt, r.close = p.gen.thinking_close, r.answer = p.gen.thinking_answer;
+    return r;
+  };
+  const int32_t end = tok.added_id("<|end|>");
+  auto no_end = [&](const std::vector<int32_t>& t, size_t from, size_t to) {
+    return t.size() >= to && std::find(t.begin() + std::ptrdiff_t(from), t.begin() + std::ptrdiff_t(to), end) ==
+                                 t.begin() + std::ptrdiff_t(to);
+  };
+  const Reply marks = reply(*plain, "Hi.", kBudget, 1);  // the markers the request takes
+  const size_t header = marks.close.size() + marks.answer.size();
+  check(marks.close == std::vector<int32_t>{end} && marks.answer.size() > 5,
+        "tiny gpt_oss: a request's budget closes with <|end|> and opens the final channel after it");
+  std::string question;
+  Reply unbudgeted, capped;
+  for (const char* q : {"Name the third planet.", "Count to five, slowly.", "What is two and two?",
+                        "Say hello in French.", "Which is larger, 7 or 9?", "Spell the word cat."}) {
+    unbudgeted = reply(*plain, q, -1, kBudget + 2);
+    if (!no_end(unbudgeted.tokens, 0, kBudget + 1)) continue;  // it ends its analysis (or the reply) itself in time
+    capped = reply(*plain, q, kBudget, int(kBudget + header) + kAfter);
+    if (!no_end(capped.tokens, kBudget + header, kBudget + header + 1)) continue;  // no text after the header
+    question = q;
+    break;
+  }
+  check(!question.empty(), "tiny gpt_oss: a question whose reply thinks past the budget and answers after the header");
+  if (question.empty()) return;
+  const std::vector<int32_t> thought(capped.tokens.begin(), capped.tokens.begin() + kBudget);
+  std::vector<int32_t> forced = marks.close;
+  forced.insert(forced.end(), marks.answer.begin(), marks.answer.end());
+  const std::vector<int32_t> after(capped.tokens.begin() + std::ptrdiff_t(kBudget + header), capped.tokens.end());
+  const size_t own = size_t(std::find(after.begin(), after.end(), end) - after.begin());  // the final message's
+  check(std::equal(thought.begin(), thought.end(), unbudgeted.tokens.begin()) &&
+            std::equal(forced.begin(), forced.end(), capped.tokens.begin() + kBudget),
+        "tiny gpt_oss, budget 6 (\"" + question + "\"): the unbudgeted reply's first 6 tokens, then <|end|> and the "
+        "final channel's header (" + std::to_string(header) + " tokens)");
+  check(capped.reasoning == tok.decode(thought) &&
+            capped.content == tok.decode(std::vector<int32_t>(after.begin(), after.begin() + std::ptrdiff_t(own))) &&
+            !capped.content.empty(),
+        "  its parser reads the 6 as thinking and the final channel's text as the answer (\"" + capped.content + "\")");
+  if (backend == "cpu_ref") {
+    std::vector<int32_t> head = capped.prompt;
+    head.insert(head.end(), capped.tokens.begin(), capped.tokens.begin() + std::ptrdiff_t(kBudget + header));
+    check(tokens_of(*plain, head, int(after.size())) == after,
+          "  after the header, the model's own tokens: what it writes there with no budget");
+  }
+  check(reply(*drafted, question, kBudget, int(kBudget + header) + kAfter).tokens == capped.tokens,
+        "  prompt lookup's rounds under the budget give plain decoding's reply");
+
+  // The model's own <|end|> as the budget runs out, under a budget of its analysis's length: replies sampled nearly
+  // uniformly (the random model's greedy ones seldom write <|end|>), the seed the first of a few dozen whose reply with
+  // no budget ends its analysis itself, about once in a vocabulary of 512 tokens.  The seed, not the question, is
+  // what varies: the noise is keyed on the seed, the position and the token, so that at one seed nearly uniform
+  // replies to different questions are nearly one reply.
+  constexpr float kHot = 8.f;
+  int analysis = -1;
+  uint64_t seed = 0;
+  for (uint64_t s = 1; s <= 128 && analysis < 0; ++s) {
+    const std::vector<int32_t> t = reply(*plain, question, -1, kLook, kHot, s).tokens;
+    const auto at = std::find(t.begin(), t.end(), end);
+    if (at != t.end() && at != t.begin()) analysis = int(at - t.begin()), seed = s;
+  }
+  check(analysis > 0, "tiny gpt_oss, sampled: a seed whose reply ends its analysis itself within " +
+                          std::to_string(kLook) + " tokens");
+  if (analysis < 0) return;
+  const int n = analysis + int(header) + kAfter + 1;
+  const Reply natural = reply(*plain, question, -1, n, kHot, seed),
+              at_end = reply(*plain, question, analysis, n, kHot, seed),
+              looked = reply(*drafted, question, analysis, n, kHot, seed);
+  check(at_end.tokens == natural.tokens && at_end.reasoning == natural.reasoning && at_end.content == natural.content,
+        "tiny gpt_oss, sampled (seed " + std::to_string(seed) + "), budget " + std::to_string(analysis) + ": its "
+        "analysis that long, its own <|end|> the close, the reply with no budget, no header written (" +
+        std::to_string(at_end.tokens.size()) + " tokens)");
+  check(looked.tokens == natural.tokens, "  prompt lookup's rounds give it too");
 }
 
 // The MTP layer in a file of its own (EngineOptions::drafter_files; unsloth ships the 27B's so): the quantized tiny
@@ -1423,6 +1561,7 @@ int main(int argc, char** argv) {
     tier_mixes(dir, backend);
     gpt_oss(dir, backend);
     gpt_oss_passes(dir, backend);
+    gpt_oss_thinking_budget(dir, backend);
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);

@@ -458,75 +458,366 @@ void test_default_max_new_tokens(const char* model, const flyx_backend_api* cpu)
     check(got > 7 && got <= 96, "no limit anywhere: up to the context's end (" + std::to_string(got) + " tokens)");
 }
 
+// Each round's result as it was read: where its first token sits in the sequence, and how many it has (a test's own
+// record).
+struct RoundRead {
+  int32_t first, n;
+};
+std::vector<RoundRead> g_round_reads;
+int record_read(flyx_seq* s, flyx_round_result* r) {
+  const int rc = g_cpu->read(s, r);
+  if (rc == 0) g_round_reads.push_back({r->position - r->n_tokens + 1, r->n_tokens});
+  return rc;
+}
+
 // A thinking budget (GenerateRequest::thinking_budget): the reply thinks that many tokens and then writes the closing
-// marker, with a drafter as without one (the budget is held as a grammar is: a speculative round gives plain
-// decoding's tokens).  The markers here are ordinary words, so the model writes them only when made to.
+// marker, and after it the answer's start where one is given (harmony's final channel's header), with a drafter as
+// without one (the budget is held as a grammar is: a speculative round gives plain decoding's tokens), then goes on as
+// the model would from there.  The markers are ordinary words, so the model writes them only when made to; or the
+// close is one of the model's own tokens where it first comes in the reply with no budget, the budget running out
+// there.  Where the budget runs out the model chooses first: a close it writes there is its own, the reply the one
+// with no budget, nothing written after it; another token is refused and the close chosen in its place, the budget's,
+// the answer's start written after that close only.  A close of one token with an answer's start (harmony's <|end|>
+// and final channel's header) at the first round's first token (budget 1, the round launched with nothing in flight)
+// and later (rounds in flight), plain, with prompt lookup's rounds and with MTP's and lookup's.  Sampled (a reply
+// unlike the greedy one) too, and with drafts given that the model accepts, so that the budget runs out in a drafted
+// row: the model's own close accepted there, or its other token refused there and the close chosen at the next
+// round's first.  The budget's refusals are counted apart from the grammar's; a budget of 0 is refused.
 void test_thinking_budget(const char* model, const flyx_backend_api* cpu) {
   g_cpu = cpu;
-  flyx_test_delegate(cpu);
+  flyx_backend_api delegated = *cpu;
+  delegated.read = record_read;
+  flyx_test_delegate(&delegated);
   constexpr int kBudget = 9, kReply = 40;
-  // A reply from `prompt`: under the budget (budget >= 0) or none; its tokens.
-  auto run = [&](bool speculative, const std::vector<int32_t>* prompt, int budget, int max_new,
-                 std::vector<int32_t>* out, std::vector<int32_t>* base, std::vector<int32_t>* close) {
+  constexpr float kHot = 4.f;  // sampled replies far from the greedy ones
+  struct Budget {
+    int tokens = -1;  // -1: none
+    std::vector<int32_t> close, answer;
+    float presence = 0;
+    float temperature = 0;  // above 0: sampled, with a fixed seed
+  };
+  // The rounds: none drafted (plain decoding); prompt lookup's; MTP's and lookup's; MTP's of 3 drafts, the drafts
+  // given (set_oracle).
+  enum Mode { kPlain, kLookup, kMtp, kGiven };
+  const char* const kModeNames[] = {"plain", "lookup", "MTP and lookup", "drafts given"};
+  std::vector<int32_t> open, words, answer;  // the markers; the start of an answer
+  // The reply to `prompt` under `how`: its tokens, and the generation's result; kGiven's drafts are `given`'s tokens
+  // (a reply to the prompt).  The rounds read: g_round_reads.
+  auto run = [&](Mode mode, const std::vector<int32_t>& prompt, const Budget& how, int max_new,
+                 std::vector<int32_t>* out, GenerateResult* result = nullptr,
+                 const std::vector<int32_t>* given = nullptr) {
     EngineOptions eo;
     eo.backend = "test-host-kv";
     eo.max_ctx = 160;
-    eo.speculative = speculative;
-    if (speculative) eo.drafter = "mtp";
+    eo.speculative = mode != kPlain;
+    if (mode != kPlain) eo.drafter = mode == kLookup ? "none" : "mtp";
+    if (mode == kGiven) eo.lookup = false, eo.lookup_given = true, eo.width = 3, eo.adaptive = false;
     Engine engine;
     std::string err;
     if (!engine.load(model, eo, &err)) return check(false, "load engine for the thinking budget: " + err), false;
     Session s(&engine);
     if (!s.init(&err)) return check(false, "session init: " + err), false;
-    GenerateRequest rq;
-    if (prompt) {
-      rq.prompt = *prompt;
-    } else {
-      for (int k = 0; k < 3; ++k) {
-        const auto ids = engine.tokenizer().encode("one two three four five six seven eight ");
-        rq.prompt.insert(rq.prompt.end(), ids.begin(), ids.end());
-      }
+    std::vector<int32_t> drafts;
+    if (given) {
+      drafts = prompt;
+      drafts.insert(drafts.end(), given->begin(), given->end());
+      engine.api()->set_oracle(s.seq(), drafts.data(), int32_t(drafts.size()));
     }
-    if (base) *base = rq.prompt;
+    GenerateRequest rq;
+    rq.prompt = prompt;
     rq.max_new_tokens = max_new;
     rq.ignore_eos = true;
-    rq.thinking_budget = budget;
-    rq.thinking_open = engine.tokenizer().encode(" open");
-    rq.thinking_close = engine.tokenizer().encode(" lighthouse harbor");
-    if (close) *close = rq.thinking_close;
+    rq.thinking_budget = how.tokens;
+    rq.thinking_open = open;
+    rq.thinking_close = how.close;
+    rq.thinking_answer = how.answer;
     rq.thinking_inside = true;
+    rq.sampling.presence_penalty = how.presence;
+    rq.sampling.temperature = how.temperature;
+    rq.sampling.seed = 20261129;
+    g_round_reads.clear();
     GenerateResult res;
     if (generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) != 0)
       return check(false, "generate: " + err), false;
     // The reply: the tokens after the prompt (a drafter's session may hold a round's past the reply's end).
     const auto from = s.tokens().begin() + long(rq.prompt.size());
     *out = std::vector<int32_t>(from, from + res.usage.new_tokens);
+    if (result) *result = res;
     return true;
   };
-  std::vector<int32_t> plain, spec, base, close;
-  if (!run(false, nullptr, kBudget, kReply, &plain, &base, &close) ||
-      !run(true, nullptr, kBudget, kReply, &spec, nullptr, nullptr))
-    return;
-  const size_t marked = kBudget + close.size();
-  const bool at_budget = plain.size() > marked && std::equal(close.begin(), close.end(), plain.begin() + kBudget);
-  check(at_budget, "the closing marker written right after the " + std::to_string(kBudget) + " tokens of the budget");
-  size_t differ = 0;
-  while (differ < spec.size() && differ < plain.size() && spec[differ] == plain[differ]) ++differ;
-  std::string around;
-  for (size_t k = differ > 2 ? differ - 2 : 0; k < std::min(plain.size(), differ + 3); ++k)
-    around += " " + std::to_string(plain[k]) + "/" + (k < spec.size() ? std::to_string(spec[k]) : "-");
-  check(spec == plain, "a drafter's reply under a thinking budget is plain decoding's (" +
-                           std::to_string(spec.size()) + " and " + std::to_string(plain.size()) +
-                           " tokens; first difference at " + std::to_string(differ) + ", plain/drafted:" + around + ")");
-  if (!at_budget) return;
-  // After the marker the reply goes on as the model would from it: what follows the prompt, the thought and the
-  // marker with no budget (two rounds in flight must not write a second marker, nor drop a token).
-  std::vector<int32_t> head = base, after;
-  head.insert(head.end(), plain.begin(), plain.begin() + long(marked));
-  if (!run(false, &head, -1, kReply - int(marked), &after, nullptr, nullptr)) return;
-  const std::vector<int32_t> tail(plain.begin() + long(marked), plain.end());
-  check(tail == after, "after the marker, the model's own continuation (" + std::to_string(tail.size()) +
-                           " tokens against " + std::to_string(after.size()) + ")");
+  auto join = [](std::vector<int32_t> a, const std::vector<int32_t>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+  };
+  auto head = [](const std::vector<int32_t>& r, size_t n) {
+    return std::vector<int32_t>(r.begin(), r.begin() + long(std::min(n, r.size())));
+  };
+  // Where two replies part: their lengths, and the tokens around the first difference (a's/b's).
+  auto first_difference = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    size_t differ = 0;
+    while (differ < a.size() && differ < b.size() && a[differ] == b[differ]) ++differ;
+    std::string around;
+    for (size_t k = differ > 2 ? differ - 2 : 0; k < std::max(a.size(), b.size()) && k < differ + 3; ++k)
+      around += " " + (k < a.size() ? std::to_string(a[k]) : "-") + "/" + (k < b.size() ? std::to_string(b[k]) : "-");
+    return std::to_string(a.size()) + " and " + std::to_string(b.size()) + " tokens; first difference at " +
+           std::to_string(differ) + ":" + around;
+  };
+  // Where a token first comes in a reply.
+  auto firsts = [](const std::vector<int32_t>& r) {
+    std::vector<size_t> at;
+    for (size_t k = 0; k < r.size(); ++k)
+      if (std::find(r.begin(), r.begin() + long(k), r[k]) == r.begin() + long(k)) at.push_back(k);
+    return at;
+  };
+  // A token of the words that is not among the reply's first k + 1: a close of one token the model has not written
+  // by the budget's end at k, nor writes there (-1: none).
+  auto unwritten = [&](const std::vector<int32_t>& r, size_t k) {
+    const std::vector<int32_t> upto = head(r, k + 1);
+    for (int32_t t : words)
+      if (std::find(upto.begin(), upto.end(), t) == upto.end()) return t;
+    return int32_t(-1);
+  };
+  // Whether the reply's token k (after a prompt of n tokens) came in a round's drafted rows, after its first token, in
+  // the rounds the last run read.
+  auto drafted_row = [](size_t n, size_t k) {
+    const int32_t at = int32_t(n + k);
+    for (const RoundRead& r : g_round_reads)
+      if (r.n > 1 && at > r.first && at < r.first + r.n) return true;
+    return false;
+  };
+  auto fixes = [](const GenerateResult& r) {
+    return std::to_string(r.thinking_fixes) + " refused by the budget, " + std::to_string(r.grammar_fixes) +
+           " by the grammar";
+  };
+  std::vector<int32_t> base;
+  std::vector<std::vector<int32_t>> prompts;  // the base prompt, then the same with a few words after it
+  {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.speculative = false;
+    Engine engine;
+    std::string err;
+    if (!engine.load(model, eo, &err)) return check(false, "load engine for the thinking budget: " + err);
+    const Tokenizer& tok = engine.tokenizer();
+    for (int k = 0; k < 3; ++k) base = join(base, tok.encode("one two three four five six seven eight "));
+    prompts.push_back(base);
+    for (const char* more : {"nine", "ten eleven", "twelve", "thirteen fourteen", "fifteen", "sixteen seventeen"})
+      prompts.push_back(join(base, tok.encode(more)));
+    open = tok.encode(" open the gate");
+    words = tok.encode(" lighthouse harbor");
+    answer = tok.encode(" answer now");
+  }
+  std::vector<int32_t> own;  // the reply with no budget
+  if (!run(kPlain, base, {}, kReply, &own)) return;
+  check(std::search(own.begin(), own.end(), open.begin(), open.end()) == own.end() &&
+            std::search(own.begin(), own.end(), words.begin(), words.end()) == own.end(),
+        "the reply with no budget writes neither marker of words");
+
+  // The budget's close of words: after its tokens, the reply with no budget's, the marker and the answer's start where
+  // given, whatever the model would write there; then the model's own continuation (two rounds in flight must not
+  // write a second marker, nor drop a token).
+  const std::pair<int, bool> budgets[] = {{kBudget, false}, {kBudget, true}, {1, true}};
+  for (const auto& [tokens, with_answer] : budgets) {
+    const Budget how{tokens, words, with_answer ? answer : std::vector<int32_t>()};
+    const std::string what = "budget " + std::to_string(tokens) + (with_answer ? ", an answer's start" : "");
+    std::vector<int32_t> plain, mtp, looked;
+    GenerateResult res;
+    if (!run(kPlain, base, how, kReply, &plain, &res) || !run(kMtp, base, how, kReply, &mtp) ||
+        !run(kLookup, base, how, kReply, &looked))
+      return;
+    const std::vector<int32_t> written = join(words, how.answer);
+    const size_t marked = size_t(tokens) + written.size();
+    const bool at_budget = plain.size() > marked && std::equal(own.begin(), own.begin() + tokens, plain.begin()) &&
+                           std::equal(written.begin(), written.end(), plain.begin() + tokens);
+    check(at_budget && res.thinking_fixes >= 1 && res.grammar_fixes == 0,
+          what + ": the closing marker" + (with_answer ? " and the answer's start" : "") +
+              " written right after the reply's first " + std::to_string(tokens) + " tokens (" + fixes(res) + ")");
+    check(mtp == plain && looked == plain, "  MTP's and lookup's rounds give plain decoding's reply (" +
+                                               first_difference(mtp, plain) + "; " + first_difference(looked, plain) +
+                                               ")");
+    if (!at_budget) continue;
+    std::vector<int32_t> after;
+    if (!run(kPlain, join(base, head(plain, marked)), {}, kReply - int(marked), &after)) return;
+    const std::vector<int32_t> tail(plain.begin() + long(marked), plain.end());
+    check(tail == after, "  after it, the model's own continuation (" + std::to_string(tail.size()) +
+                             " tokens against " + std::to_string(after.size()) + ")");
+  }
+
+  // The prompt for a close of one of the model's own tokens: the first of a few whose reply with no budget has a new
+  // token at 1 and after it (a random model may write its first token again), and no open marker.
+  std::vector<int32_t> prompt, mine;  // the prompt, and its reply with no budget
+  std::vector<size_t> ends;           // the budget's ends: 1, and the next place a token first comes in the reply
+  std::string seen;
+  for (const auto& p : prompts) {
+    if (!run(kPlain, p, {}, kReply, &mine)) return;
+    const std::vector<size_t> at = firsts(mine);
+    seen += " [";
+    for (size_t k = 0; k < std::min<size_t>(mine.size(), 4); ++k) seen += (k ? " " : "") + std::to_string(mine[k]);
+    seen += "]";
+    if (at.size() >= 3 && at[1] == 1 && std::search(mine.begin(), mine.end(), open.begin(), open.end()) == mine.end()) {
+      prompt = p, ends = {1, at[2]};
+      break;
+    }
+  }
+  check(!prompt.empty(), "a prompt whose reply with no budget has a new token at 1 and after it (" + seen + ")");
+  if (prompt.empty()) return;
+
+  // The rule where the budget runs out, on a close of one token and an answer's start: at the first round's first
+  // token (budget 1: the first token is the prompt's, and the round is launched with nothing in flight) and at the
+  // next new token (rounds in flight).  The close the model writes there itself is its own: the reply with no budget,
+  // no answer's start written, nothing refused.  A close it does not write there comes in place of its token, the
+  // budget's: the answer's start written after it, then the model's own continuation.
+  for (size_t at : ends) {
+    const std::string budget = "budget " + std::to_string(at) + ", a close of one token and an answer's start";
+    const Budget mine_close{int(at), {mine[at]}, answer};
+    const int32_t c = unwritten(mine, at);
+    const Budget cut{int(at), {c}, answer};
+    check(c >= 0, budget + ": a token of the words the reply has not written by then");
+    if (c < 0) return;
+    const std::vector<int32_t> want = join(join(head(mine, at), {c}), answer);
+    std::vector<int32_t> plain_cut;
+    for (Mode m : {kPlain, kLookup, kMtp}) {
+      std::vector<int32_t> got;
+      GenerateResult res;
+      if (!run(m, prompt, mine_close, kReply, &got, &res)) return;
+      check(got == mine && res.thinking_fixes == 0 && res.grammar_fixes == 0,
+            budget + ", the model's own token there the close, " + kModeNames[m] + ": its own close, the reply the "
+            "one with no budget, no answer's start (" + first_difference(got, mine) + "; " + fixes(res) + ")");
+      if (!run(m, prompt, cut, kReply, &got, &res)) return;
+      if (m == kPlain) {
+        plain_cut = got;
+        check(got.size() > want.size() && std::equal(want.begin(), want.end(), got.begin()) &&
+                  res.thinking_fixes >= 1 && res.grammar_fixes == 0,
+              budget + ", another token the close, plain: the close in place of the model's token, the budget's, the "
+              "answer's start after it (" + first_difference(got, want) + "; " + fixes(res) + ")");
+      } else {
+        check(got == plain_cut && res.thinking_fixes >= 1,
+              "  " + std::string(kModeNames[m]) + ": plain decoding's reply (" + first_difference(got, plain_cut) +
+                  "; " + fixes(res) + ")");
+      }
+    }
+    if (plain_cut.size() <= want.size()) continue;
+    std::vector<int32_t> after;
+    if (!run(kPlain, join(prompt, want), {}, kReply - int(want.size()), &after)) return;
+    check(std::vector<int32_t>(plain_cut.begin() + long(want.size()), plain_cut.end()) == after,
+          "  after the answer's start, the model's own continuation");
+  }
+
+  // Sampled, the seed fixed, at a temperature whose reply is not the greedy one.  Drafts given, the sampled reply's
+  // own: the model accepts them, the rounds three drafts wide, so that the budget runs out in a drafted row.  The
+  // budget's close there: the model's token in that row refused, the close chosen at the next round's first token, the
+  // answer's start after it, the reply plain decoding's (drafts given the sampled reply's, or the budget's reply's);
+  // the model's own close in a drafted row: its own, the sampled reply.
+  {
+    Budget sampled;
+    sampled.temperature = kHot;
+    std::vector<int32_t> hot, got;
+    GenerateResult res;
+    if (!run(kPlain, prompt, sampled, kReply, &hot) || !run(kGiven, prompt, sampled, kReply, &got, &res, &hot)) return;
+    std::vector<size_t> rows;  // the reply's tokens that came in drafted rows
+    for (size_t k = 1; k < hot.size(); ++k)
+      if (drafted_row(prompt.size(), k)) rows.push_back(k);
+    check(hot != mine && got == hot && !rows.empty() && res.usage.accepted_drafts > 0,
+          "sampled at temperature " + std::to_string(int(kHot)) + ": a reply unlike the greedy one (" +
+              first_difference(hot, mine) + "), drafts given its own accepted (" +
+              std::to_string(res.usage.accepted_drafts) + "), " + std::to_string(rows.size()) +
+              " of its tokens in drafted rows");
+    // Drafted rows to end the budget in, the first and the last with room for the answer's start after them: for the
+    // budget's close, where a word is not yet written; for the model's own, where a token first comes.
+    const std::vector<size_t> new_at = firsts(hot);
+    std::vector<size_t> cut_at, own_at;
+    for (size_t k : rows) {
+      if (k + 1 + answer.size() >= hot.size()) break;
+      if (unwritten(hot, k) >= 0) cut_at.push_back(k);
+      if (std::find(new_at.begin(), new_at.end(), k) != new_at.end()) own_at.push_back(k);
+    }
+    for (auto* v : {&cut_at, &own_at})
+      if (v->size() > 2) *v = {v->front(), v->back()};
+    check(!cut_at.empty() && !own_at.empty(), "  drafted rows to end the budget in");
+    for (size_t at : cut_at) {
+      Budget cut = sampled;
+      cut.tokens = int(at), cut.close = {unwritten(hot, at)}, cut.answer = answer;
+      const std::vector<int32_t> want = join(join(head(hot, at), cut.close), answer);
+      std::vector<int32_t> plain_cut;
+      if (!run(kPlain, prompt, cut, kReply, &plain_cut, &res)) return;
+      check(plain_cut.size() > want.size() && std::equal(want.begin(), want.end(), plain_cut.begin()) &&
+                res.thinking_fixes >= 1,
+            "  budget " + std::to_string(at) + ", a close of one token: the sampled reply's first tokens, the close in "
+            "place of the model's token, the answer's start (" + first_difference(plain_cut, want) + "; " +
+                fixes(res) + ")");
+      for (Mode m : {kLookup, kMtp, kGiven}) {
+        if (!run(m, prompt, cut, kReply, &got, &res, m == kGiven ? &hot : nullptr)) return;
+        const bool in_row = drafted_row(prompt.size(), at);
+        check(got == plain_cut && (m != kGiven || (in_row && res.thinking_fixes >= 1)),
+              "    " + std::string(kModeNames[m]) + ": plain decoding's reply" +
+                  (m == kGiven ? std::string(", the budget's end in a drafted row (") + (in_row ? "yes" : "no") +
+                                     "), the model's token there refused"
+                               : std::string()) +
+                  " (" + first_difference(got, plain_cut) + "; " + fixes(res) + ")");
+      }
+      if (!run(kGiven, prompt, cut, kReply, &got, &res, &plain_cut)) return;
+      check(got == plain_cut, "    drafts given, the budget's reply: plain decoding's (" +
+                                  first_difference(got, plain_cut) + "; " + fixes(res) + ")");
+    }
+    for (size_t at : own_at) {
+      Budget own_close = sampled;
+      own_close.tokens = int(at), own_close.close = {hot[at]}, own_close.answer = answer;
+      for (Mode m : {kPlain, kLookup, kMtp, kGiven}) {
+        if (!run(m, prompt, own_close, kReply, &got, &res, m == kGiven ? &hot : nullptr)) return;
+        const bool in_row = drafted_row(prompt.size(), at);
+        check(got == hot && res.thinking_fixes == 0 && (m != kGiven || in_row),
+              "  budget " + std::to_string(at) + ", the model's sampled token there the close, " + kModeNames[m] +
+                  ": its own, the sampled reply" +
+                  (m == kGiven ? std::string(", the close accepted in a drafted row (") + (in_row ? "yes" : "no") + ")"
+                               : std::string()) +
+                  " (" + first_difference(got, hot) + "; " + fixes(res) + ")");
+      }
+    }
+  }
+
+  // Under a presence penalty: the budget's close at the first round's first token and the answer's start, MTP's and
+  // lookup's rounds plain decoding's reply (a refused token rolled back out of the reply the penalties count).
+  {
+    Budget penalized{-1, {}, {}, 1.5f};
+    std::vector<int32_t> free_reply, plain, got;
+    if (!run(kPlain, prompt, penalized, kReply, &free_reply)) return;
+    penalized.tokens = 1, penalized.close = {unwritten(free_reply, 1)}, penalized.answer = answer;
+    const std::vector<int32_t> want = join(join(head(free_reply, 1), penalized.close), answer);
+    if (!run(kPlain, prompt, penalized, kReply, &plain)) return;
+    check(penalized.close[0] >= 0 && plain.size() > want.size() && std::equal(want.begin(), want.end(), plain.begin()),
+          "under a presence penalty, budget 1: the close and the answer's start after the first token (" +
+              first_difference(plain, want) + ")");
+    for (Mode m : {kLookup, kMtp}) {
+      if (!run(m, prompt, penalized, kReply, &got)) return;
+      check(got == plain, "  " + std::string(kModeNames[m]) + ": plain decoding's reply (" +
+                              first_difference(got, plain) + ")");
+    }
+  }
+
+  // A budget of 0 is refused: nothing runs.
+  {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 160;
+    Engine engine;
+    std::string err;
+    if (!engine.load(model, eo, &err)) return check(false, "load engine for the thinking budget: " + err);
+    Session s(&engine);
+    if (!s.init(&err)) return check(false, "session init: " + err);
+    GenerateRequest rq;
+    rq.prompt = base;
+    rq.max_new_tokens = 8;
+    rq.thinking_budget = 0;
+    rq.thinking_open = open;
+    rq.thinking_close = words;
+    rq.thinking_inside = true;
+    GenerateResult res;
+    size_t shown = 0;
+    const int rc = generate(s, rq, [&](std::string_view, const int32_t*, int n) { return shown += size_t(n), true; },
+                            &res, &err);
+    check(rc != 0 && err == kZeroThinkingBudget && shown == 0 && res.usage.new_tokens == 0,
+          "a thinking budget of 0 is refused, nothing generated (\"" + err + "\")");
+  }
 }
 
 void test_capacity_parity(const char* model) {

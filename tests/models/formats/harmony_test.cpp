@@ -1,7 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Reading gpt-oss's harmony replies back (models/formats/harmony.h): the analysis channel as thinking, final and
 // commentary as text, a message to functions.NAME as that tool's call, the same whether the reply arrives at once
-// or byte by byte; a reply that is no harmony at all as text; the template recognised by its control tokens.
+// or byte by byte; a reply that is no harmony at all as text; a reply after a generation prompt that leaves an
+// analysis message open, from inside it; the reply a thinking budget closes (its markers), its final channel read;
+// the template recognised by its control tokens.
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -25,8 +27,9 @@ struct Reply {
 };
 
 // The reply's events fed `step` bytes at a time, neighbouring deltas joined.
-Reply read(const std::string& reply, size_t step, const std::vector<ojson>* tools = &kTools) {
-  auto p = make_harmony_parser(tools);
+Reply read(const std::string& reply, size_t step, const std::vector<ojson>* tools = &kTools,
+           bool in_reasoning = false) {
+  auto p = make_harmony_parser(in_reasoning, tools);
   Reply r;
   auto take = [&](std::vector<OutputEvent> ev) {
     for (auto& e : ev) {
@@ -41,9 +44,9 @@ Reply read(const std::string& reply, size_t step, const std::vector<ojson>* tool
 }
 
 void same_at_every_step(const std::string& what, const std::string& reply, const Reply& want,
-                        const std::vector<ojson>* tools = &kTools) {
+                        const std::vector<ojson>* tools = &kTools, bool in_reasoning = false) {
   for (size_t step : {reply.size(), size_t(7), size_t(1)}) {
-    const Reply got = read(reply, step, tools);
+    const Reply got = read(reply, step, tools, in_reasoning);
     bool calls = got.calls.size() == want.calls.size();
     for (size_t i = 0; calls && i < got.calls.size(); ++i)
       calls = got.calls[i].name == want.calls[i].name && got.calls[i].arguments == want.calls[i].arguments;
@@ -81,6 +84,35 @@ int main() {
   same_at_every_step("a reply cut short inside the next message's header: the header left out",
                      "<|channel|>final<|message|>Answer.<|end|><|start|>assistant<|channel|>fin", {"", "Answer.", {}});
   same_at_every_step("text that is no harmony", "just words <|end|>", {"", "just words ", {}});
+
+  // A generation prompt that leaves an analysis message open: the reply starts in its body.
+  const std::string open_analysis = "<|start|>assistant<|channel|>analysis<|message|>";
+  check(harmony_opens_reasoning(open_analysis) && !harmony_opens_reasoning("<|start|>assistant") &&
+            !harmony_opens_reasoning("<|start|>assistant<|channel|>final<|message|>") &&
+            !harmony_opens_reasoning(open_analysis + "Done.<|end|><|start|>assistant") &&
+            !harmony_opens_reasoning("<|start|>assistant<|channel|>analysis to=python code<|message|>") &&
+            !harmony_opens_reasoning("<|start|>assistant to=functions.get_weather<|channel|>analysis<|message|>"),
+        "a generation prompt opens reasoning where it ends inside an analysis message (gpt-oss's own ends at "
+        "<|start|>assistant; a call on analysis, its recipient in the channel or the role, is no thinking)");
+  same_at_every_step("from inside an analysis message the prompt opened",
+                     "Weigh it.<|end|><|start|>assistant<|channel|>final<|message|>Yes.<|return|>",
+                     {"Weigh it.", "Yes.", {}}, &kTools, true);
+  same_at_every_step("from inside an analysis message, cut short", "Still weig", {"Still weig", "", {}}, &kTools, true);
+
+  // The reply a thinking budget closes: its thinking up to the close, the final channel's header written after it,
+  // and the answer the model writes there read as text.
+  std::string open, close, answer;
+  harmony_thinking_markers(&open, &close, &answer);
+  check(open == "<|start|>assistant<|channel|>analysis<|message|>" && close == "<|end|>" &&
+            answer == "<|start|>assistant<|channel|>final<|message|>",
+        "thinking markers: an analysis message's header from its <|start|>assistant and its <|end|>, then the final "
+        "channel's header");
+  const std::string role = "<|start|>assistant";  // gpt-oss's generation prompt: the header's start
+  same_at_every_step("a reply whose analysis a thinking budget closed",
+                     open.substr(role.size()) + "The user asks wh" + close + answer + "Paris.",
+                     {"The user asks wh", "Paris.", {}});
+  same_at_every_step("closed by a budget from inside the analysis the prompt opened",
+                     "Count th" + close + answer + "Three.", {"Count th", "Three.", {}}, &kTools, true);
   check(is_harmony_template("{{- '<|start|>' + role + '<|channel|>final<|message|>' + content + '<|end|>' }}"),
         "a template with harmony's control tokens is harmony's");
   check(!is_harmony_template("<|im_start|>{{ role }}<|im_end|>"), "ChatML is not harmony");

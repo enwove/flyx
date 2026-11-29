@@ -80,14 +80,15 @@ class Chat : public interfaces::Chat {
   }
 
   bool opens_reasoning(std::string_view gen) const override {
-    if (inkling2_ || harmony_ || !syntax_.thinking) return false;  // harmony: its reply's header opens a channel
+    if (harmony_) return harmony_opens_reasoning(gen);
+    if (inkling2_ || !syntax_.thinking) return false;
     size_t open = gen.rfind("<think>");
     return open != std::string_view::npos && gen.find("</think>", open) == std::string_view::npos;
   }
 
   std::unique_ptr<interfaces::OutputParser> parser(bool in_reasoning, const std::vector<ojson>* tools) const override {
     if (inkling2_) return make_inkling2_parser(inkling2_tools_ ? tools : nullptr);
-    if (harmony_) return make_harmony_parser(tools);
+    if (harmony_) return make_harmony_parser(in_reasoning, tools);
     TagSyntax s = syntax_;
     if (!tools || tools->empty()) s.calls = nullptr;
     if (!s.thinking && !s.calls) return std::make_unique<PlainParser>();
@@ -105,8 +106,9 @@ class Chat : public interfaces::Chat {
     return inkling2_ ? inkling2_reply_tokens() : harmony_ ? harmony_reply_tokens() : std::vector<std::string>();
   }
 
-  bool thinking_markers(std::string* open, std::string* close) const override {
+  bool thinking_markers(std::string* open, std::string* close, std::string* answer) const override {
     if (inkling2_) return *open = "<|content_thinking|>", *close = "<|end_message|>", true;
+    if (harmony_) return harmony_thinking_markers(open, close, answer), true;
     if (!syntax_.thinking) return false;
     return *open = "<think>", *close = "</think>", true;
   }
@@ -133,7 +135,7 @@ class Chat : public interfaces::Chat {
   bool inkling2_ = false;
   bool inkling2_tools_ = false;
   bool harmony_ = false;
-  TagSyntax syntax_;
+  TagSyntax syntax_{.thinking = false};  // the tag formats' (set above); Inkling-2's and harmony's replies are no tags
 };
 
 }  // namespace

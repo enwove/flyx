@@ -747,8 +747,8 @@ std::vector<std::string> ChatTemplate::reply_tokens() const {
   return impl_ ? impl_->chat->reply_tokens() : std::vector<std::string>();
 }
 
-bool ChatTemplate::thinking_markers(std::string* open, std::string* close) const {
-  return impl_ && impl_->chat->thinking_markers(open, close);
+bool ChatTemplate::thinking_markers(std::string* open, std::string* close, std::string* answer) const {
+  return impl_ && impl_->chat->thinking_markers(open, close, answer);
 }
 
 std::unique_ptr<OutputParser> ChatTemplate::parser(const RenderedChat& r, const std::vector<ojson>* tools) const {
