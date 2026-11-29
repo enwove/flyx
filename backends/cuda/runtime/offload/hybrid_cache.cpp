@@ -11,7 +11,9 @@
 
 namespace flyx::cuda {
 namespace {
-constexpr unsigned kVersion = 1;
+// The calibration's method as well as the file's: 2 measures takes up to kHybridMaxJobs (1 up to 4), so tables 1
+// measured are measured again.
+constexpr unsigned kVersion = 2;
 constexpr const char* kMagic = "flyx hybrid takes";
 
 std::string hex_take(const HybridTake& t) {
