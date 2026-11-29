@@ -663,15 +663,20 @@ void bench_moe_prefill(int argc, char** argv) {
   std::printf("%s experts (E %d, top %d, H %d, I %d): gate|up %s fused, down %s\n"
               "   rows   gate|up us  TOPS     down us  TOPS\n", gptoss ? "gpt-oss-20b" : "Gemma 4 26B-A4B", E, top, H, I,
               bf ? "BF16" : block_type_name(gu_type), bf ? "BF16" : block_type_name(dn_type));
-  for (int rows : list) {
-    const double pairs = double(rows) * top;
-    const double gu_ms = time_ms([&] {
-      moe_gate_up(x, H, Wgu, eidx, rows, top, I, H, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, act, I, &sc, launch);
-    }, 10);
-    const double dn_ms = time_ms([&] { moe_down(act, I, Wdn, eidx, ew, rows, top, H, I, y, H, false, &sc, launch); }, 10);
-    std::printf("  %5d %11.1f %5.1f %11.1f %5.1f\n", rows, gu_ms * 1e3, 2 * pairs * 2 * I * H / (gu_ms * 1e9),
-                dn_ms * 1e3, 2 * pairs * H * I / (dn_ms * 1e9));
-  }
+  for (int rows : list)
+    for (int c = bf ? -1 : -2; c < (bf ? kTcExpertConfigs : -1); ++c) {  // bf16: the default, then every configuration
+      g_bench_opts.moe_tc = std::max(c, -1);
+      const double pairs = double(rows) * top;
+      const double gu_ms = time_ms([&] {
+        moe_gate_up(x, H, Wgu, eidx, rows, top, I, H, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, act, I, &sc, launch);
+      }, 10);
+      const double dn_ms = time_ms([&] { moe_down(act, I, Wdn, eidx, ew, rows, top, H, I, y, H, false, &sc, launch); },
+                                   10);
+      std::printf("  %5d %11.1f %5.1f %11.1f %5.1f", rows, gu_ms * 1e3, 2 * pairs * 2 * I * H / (gu_ms * 1e9),
+                  dn_ms * 1e3, 2 * pairs * H * I / (dn_ms * 1e9));
+      std::printf(c >= 0 ? "  (configuration %d)\n" : "\n", c);
+    }
+  g_bench_opts.moe_tc = -1;
   free_copies(gu);
   free_copies(dn);
 }

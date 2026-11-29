@@ -2234,6 +2234,22 @@ void test_inkling2_moe() {
                   Vec(got_y_grp.begin() + ptrdiff_t(p0) * H, got_y_grp.begin() + ptrdiff_t(p0 + pr) * H));
       cudaFree(d_act_p);
       cudaFree(d_y_p);
+      // every configuration of the experts' GEMMs (tiles, stages, k-tiles of 32 or 64) gives the pass's bits
+      float* d_act_c = dev<float>(size_t(R) * top_k * I);
+      float* d_y_c = dev<float>(size_t(R) * H);
+      for (int c = 0; c < kTcExpertConfigs; ++c) {
+        KernelOptions oc = TL.opt ? *TL.opt : KernelOptions{};
+        oc.moe_tc = c;
+        Launch Lc = TL;
+        Lc.opt = &oc;
+        const int gc = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_c,
+                                   I, &msc, Lc);
+        moe_down(d_act_c, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y_c, H, false, &msc, Lc, nullptr, gc);
+        expect_bits("moe R=37 pass, experts' configuration " + std::to_string(c) + " " + label,
+                    down(d_y_c, size_t(R) * H), got_y_grp);
+      }
+      cudaFree(d_act_c);
+      cudaFree(d_y_c);
     }
 
     moe_gate_up(d_x + size_t(rr) * H, H, w_gu, d_eidx + size_t(rr) * top_k, 1, top_k, I, H, MoeAct{FLYX_MOE_SITU,

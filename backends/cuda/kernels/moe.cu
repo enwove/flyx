@@ -2096,7 +2096,7 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
       group_tasks(ec, M, W.n_experts, kTcExpertRows, sc, st);
       grouped = rc == rows ? kTcExpertRows : 0;
       gemm_tc_experts(sc->bf16_a, K, W.w, W.N, K, raw, fuse_act ? W.N : ld_out, sc->tasks, sc->n_tasks, sc->pairs,
-                      top_k, false, W.rs, max_work_tiles(M, W.n_experts, kTcExpertRows), st);
+                      top_k, false, W.rs, max_work_tiles(M, W.n_experts, kTcExpertRows), st, opts(L).moe_tc);
       if (fuse_act) moe_act_rows(raw, W.N, I, mact, ec, oc, ld_out, M, st);
     }
     return grouped;
@@ -2286,7 +2286,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       rows_to_bf16(act + size_t(r0) * top_k * ld_act, ld_act, M, K, sc->bf16_a, st);
       if (rc != rows || !tiles_serve(grouped, kTcExpertRows, rc)) group_tasks(ec, M, W.n_experts, kTcExpertRows, sc, st);
       gemm_tc_experts(sc->bf16_a, K, W.w, H, K, sc->down_buf, H, sc->tasks, sc->n_tasks, sc->pairs, top_k, true, W.rs,
-                      max_work_tiles(M, W.n_experts, kTcExpertRows), st);
+                      max_work_tiles(M, W.n_experts, kTcExpertRows), st, opts(L).moe_tc);
       k_moe_weighted_sum<<<dim3(ceil_div(H, 256), rc), 256, 0, st>>>(sc->down_buf, ew + size_t(r0) * top_k, top_k, H,
                                                                      out + size_t(r0) * ld_out, ld_out, int(accumulate),
                                                                      ec, bias);

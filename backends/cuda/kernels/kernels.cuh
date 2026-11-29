@@ -121,6 +121,7 @@ struct KernelOptions {
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
                               // (gemm_blocks_staged_runs)
   bool round_glu = true;      // a round's SwiGLU in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
+  int moe_tc = -1;            // measurement: bf16 experts' prefill GEMMs in this of kTcExpertConfigs (-1: the pass's)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
                               // configuration (moe_dp4a_name); -1: the tables' rules (moe_gate_up_dp4a)
   bool side_stream = true;    // a round's narrow GEMMs of a stack on the launch's side stream (gemm_blocks_staged_runs)
@@ -345,8 +346,9 @@ void gemm_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y,
 // gemm_fp4() for more than 16 rows.  Explicit entry points for tests and
 // benchmarks: cfg picks one of kTcConfigs compiled configurations (all give
 // the same bits), -1 the default.
-// block tiles 64 x 128, 128 x 128, 64 x 64, 64 x 32; 64 x 32, 64 x 64, 64 x 128 deeper; 128 x 32, 128 x 64
-constexpr int kTcConfigs = 9;
+// block tiles 64 x 128, 128 x 128, 64 x 64, 64 x 32; 64 x 32, 64 x 64, 64 x 128 deeper; 128 x 32, 128 x 64; 64 x 64,
+// 64 x 32, 64 x 128 in k-tiles of 64 (bf16 weights, K % 64 == 0)
+constexpr int kTcConfigs = 12;
 void gemm_tc(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int M, bool accumulate,
              const Launch& L, int cfg = -1);
 void gemm_fp4_tc(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
@@ -2151,10 +2153,12 @@ void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const in
 // bf16 experts' GEMMs in a prefill pass on bf16 tensor cores (gemm_prefill.cu, k_gemm_tc's tiles): bf16 rows a
 // [..][lda] (gathered: a pair's row, or with !down its token's), bf16 W [n_experts][N][K], y [pair][ldy] (columns
 // N) times rs[expert] (null: 1), over the tasks group_tasks made of kTcExpertRows rows.
-constexpr int kTcExpertRows = 64;
+// cfg: one of kTcExpertConfigs (64 rows by 128 columns in 2 or 4 stages, 64 in 4, 32 in 6; 128 and 64 in k-tiles of
+// 64 where K % 64 == 0: the same bits), -1 the default (4: 128 columns in k-tiles of 64).
+constexpr int kTcExpertRows = 64, kTcExpertConfigs = 6;
 void gemm_tc_experts(const bf16* a, int lda, const bf16* W, int N, int K, float* y, int ldy, const MoeTask* tasks,
                      const int* n_tasks, const int* pairs, int top_k, bool down, const float* rs, int max_tiles,
-                     cudaStream_t st);
+                     cudaStream_t st, int cfg = -1);
 // The staged packed expert dp4a GEMMs' configurations (variants/candidates.toml, moe_dp4a), all with the same bits:
 // output columns a warp (gate/up pairs where the activation is fused) and K/32 units a lane has in flight; columns 0
 // and units 0, the original tiles, which every block type compiles (kMoeDp4aTypes compile the others).  _name:
