@@ -80,6 +80,13 @@ def _check_metaspace(tj: dict) -> dict:
         raise ValueError(f"byte fallback without the token of byte {missing[0]}")
     if any(" " in t for t in vocab):
         raise ValueError("a SentencePiece token with a space in it (spaces are U+2581)")
+    # The engine cuts a text at its newlines (core/tokenizer's Pretokenizer::kGemma4), which merges as the whole does
+    # only while no merge can join a newline to other text.  An added token is matched whole before any merge.
+    added = {a["id"] for a in tj.get("added_tokens", [])}
+    mixed = [t for t, i in vocab.items() if "\n" in t and t.strip("\n") and i not in added]
+    if mixed:
+        raise ValueError(f"SentencePiece token {mixed[0]!r} mixes a newline with other text (the engine cuts a text "
+                         "at its newlines)")
     info = {"pretokenizer": "gemma4", "normalizer": "none", "ignore_merges": False,
             "byte_ids": [int(vocab[f"<0x{b:02X}>"]) for b in range(256)]}
     prefix = _prefix_ids(tj.get("post_processor"))

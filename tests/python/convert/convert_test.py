@@ -219,12 +219,22 @@ def metaspace(tmp: str):
     refusals = {
         "the token of a byte missing": (pop("<0x41>"), "byte fallback without the token of byte 65"),
         "a piece with a space in it": (add("a b"), "with a space in it"),
+        # the engine cuts a text at its newlines: a merge into such a piece would join what the cut keeps apart
+        "a piece that mixes a newline with other text": (add("a\n"), "mixes a newline with other text"),
         "dropout": (lambda tj: tj["model"].update(dropout=0.1), "unsupported SentencePiece BPE"),
         "no byte fallback (no pipeline the engine runs)": (lambda tj: tj["model"].update(byte_fallback=False),
                                                            "unsupported normalizer"),
     }
     for what, (edit, because) in refusals.items():
         check(refused(export, tokenizer_json(edit), because), f"Gemma 4's pipeline with {what}: refused")
+
+    def added_token(tj):  # matched whole where it stands, before the cut and the merges
+        tj["model"]["vocab"]["<br>\n"] = n
+        tj["added_tokens"].append({"id": n, "content": "<br>\n", "single_word": False, "lstrip": False,
+                                   "rstrip": False, "normalized": False, "special": False})
+    info, blobs = export(tokenizer_json(added_token))
+    check(info["n_tokens"] == n + 1 and {"id": n, "content": "<br>\n", "special": False} in
+          json.loads(blobs["tokenizer.added"]), "an added token that mixes a newline with other text: taken")
 
 
 def save_safetensors(path: str, tensors: dict):

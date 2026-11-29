@@ -449,9 +449,18 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
       is_byte[size_t(id)] = true;
     }
     for (int i = 0; i < n; ++i) {
-      if (is_added[size_t(i)] || is_byte[size_t(i)] || tokens_[size_t(i)].empty()) continue;
+      const std::string& text = tokens_[size_t(i)];
+      if (is_added[size_t(i)] || is_byte[size_t(i)] || text.empty()) continue;
+      // The cut at newlines (Pretokenizer::kGemma4) merges as the whole text would only while no token joins a
+      // newline to other text: a merge could make one across the cut.
+      if (pretokenizer_ == Pretokenizer::kGemma4 && text.find('\n') != std::string::npos &&
+          text.find_first_not_of('\n') != std::string::npos) {
+        *err = "tokenizer.vocab: token " + std::to_string(i) +
+               " mixes a newline with other text (the gemma4 pipeline cuts a text at its newlines)";
+        return false;
+      }
       std::string piece;
-      for (char c : tokens_[size_t(i)]) piece += c == ' ' ? std::string("\xE2\x96\x81") : std::string(1, c);
+      for (char c : text) piece += c == ' ' ? std::string("\xE2\x96\x81") : std::string(1, c);
       by_bytes_.emplace(std::move(piece), i);
     }
   } else {
