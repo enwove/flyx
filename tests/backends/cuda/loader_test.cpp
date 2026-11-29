@@ -354,6 +354,44 @@ void fp8_cache_shapes() {
   require(supported(&m, a, &why), "an FP8 cache at head dim 256, 4 query heads a KV head");
 }
 
+// MTP's, EAGLE-4's and DV's drafts gather the target's embedding rows as stored: each is refused beside an embedding
+// with a scale (Gemma's), and opens beside one without.
+void drafters_beside_scaled_embedding() {
+  flyx_bmodel m;
+  m.hidden = m.states.ring_width = 64;
+  m.states.kv = {KvSpec{}};
+  EmbedBlock e;
+  e.hidden = 64;
+  AttnBlock a;
+  a.hidden = a.hd = 64;
+  a.nh = a.nkv = 1;
+  a.kv = 0;
+  MtpBlock t;
+  t.embed = 0;
+  t.attn = 1;
+  Eagle4Block g;
+  g.hidden = g.target_hidden = 64;
+  g.vocab = 512;
+  g.n_cands = 64;
+  g.embed = 0;
+  g.attn = a;
+  DvBlock v;
+  v.hidden = 64;
+  v.topk = v.res_k = 16;
+  v.embed = 0;
+  std::string why;
+  for (const bool with_scale : {false, true}) {
+    e.scale = with_scale ? 8.f : 1.f;
+    m.blocks = {e, a};
+    require(supported(&m, t, &why) != with_scale, with_scale ? "an MTP layer beside a scaled embedding is refused"
+                                                             : "an MTP layer beside an embedding as stored opens");
+    require(supported(&m, g, &why) != with_scale, with_scale ? "EAGLE-4 beside a scaled embedding is refused"
+                                                             : "EAGLE-4 beside an embedding as stored opens");
+    require(supported(&m, v, &why) != with_scale, with_scale ? "DV beside a scaled embedding is refused"
+                                                             : "DV beside an embedding as stored opens");
+  }
+}
+
 void staging_width() {
   const size_t limit = kLoadSlotBytes / sizeof(uint16_t);
   require(quant_row_bytes(limit, "matrix") == kLoadSlotBytes, "a BF16 row fits at the limit");
@@ -1215,6 +1253,7 @@ int main() {
     drafter_dimensions();
     clustered_assistant_head();
     fp8_cache_shapes();
+    drafters_beside_scaled_embedding();
     staging_width();
     strata_scratch_rows();
     copy_chunk_plans();

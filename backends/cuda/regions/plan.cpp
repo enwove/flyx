@@ -55,6 +55,9 @@ std::string node_name(const flyx_node& n, const Block* b) {
 // ---- which blocks the kernels take ----------------------------------------------------------
 bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   auto no = [&](const std::string& w) { return *why = w, false; };
+  // The drafts that gather the target's embedding rows themselves (mtp_gather: MTP's and EAGLE-4's; canvas_input:
+  // DV's) take them as stored: beside an embedding with a scale (Gemma's) they would draft from rows it never reads.
+  auto scaled = [&](int embed) { return block<EmbedBlock>(m, embed).scale != 1.f; };
   if (const auto* a = std::get_if<AttnBlock>(&blk)) {
     if (!attention_block_head_dim(a->hd) || a->rot > a->hd || a->rot % 2 || a->nkv < 1 || a->nh % a->nkv)
       return no("attention dimensions outside what the CUDA kernels take (head dim 32, 64, 128, 256 or 512)");
@@ -92,6 +95,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     const int ring_w = t->has_hc ? block<HcBlock>(m, t->hc_attn).streams * block<AttnBlock>(m, t->attn).hidden
                                  : block<AttnBlock>(m, t->attn).hidden;
     if (m->states.ring_width != ring_w) return no("the MTP ring keeps one hidden vector per position");
+    if (scaled(t->embed)) return no("an MTP layer beside a scaled embedding (the MTP gather reads its rows unscaled)");
   } else if (const auto* d = std::get_if<DFlashBlock>(&blk)) {
     if (!attention_head_dim(d->hd) || d->sel_topk > kWalkMax || d->block < 2 || d->block > FLYX_MAX_ROWS ||
         (d->conv() && (d->conv_group < 1 || d->hidden % d->conv_group)) || d->nkv < 1 || d->nh % d->nkv)
@@ -117,6 +121,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
       return no("the EAGLE-4 gather takes one offset and eps for its two norms");
     if (m->states.ring_width != e->hidden) return no("the EAGLE-4 ring keeps one hidden vector per position");
     if (m->states.kv[size_t(a.kv)].fp8) return no("the EAGLE-4 cache in binary16 (its window's attention reads it)");
+    if (scaled(e->embed)) return no("an EAGLE-4 drafter beside a scaled embedding (its gather reads the rows unscaled)");
   } else if (const auto* g = std::get_if<Gemma4MtpBlock>(&blk)) {
     if (m->states.ring_width != g->target_hidden || g->target_hidden != m->hidden)
       return no("the Gemma 4 assistant's ring keeps its target's hidden vector a position");
@@ -140,6 +145,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* v = std::get_if<DvBlock>(&blk)) {
     if (v->hidden != m->hidden || v->topk != 16 || v->res_k != 16)  // a slot's 16 candidates (DV's kernels: kDvTop)
       return no("DV dimensions outside what the CUDA backend takes (its hidden size, 16 candidates a slot)");
+    if (scaled(v->embed)) return no("a DV drafter beside a scaled embedding (its canvas reads the rows unscaled)");
   } else if (const auto* va = std::get_if<VitAttnBlock>(&blk)) {
     if (va->nh < 1 || va->hd < 1 || va->hd > 256 || va->hidden % 8 || (va->nh * va->hd) % 8)
       return no("vit_attn dimensions outside what the CUDA kernels support (head_dim <= 256, widths multiple of 8)");

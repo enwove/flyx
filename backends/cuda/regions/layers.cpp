@@ -627,9 +627,7 @@ void gemma4_mtp_draft(flyx_seq* s, const Gemma4MtpBlock& b, int width, const Lau
   cudaStream_t st = L.st;
   if (start == 0) build_rows(s->P, nullptr, 0, s->mtok, 1, st);  // mtok[0] = anchor
   for (int i = start; i < width; ++i) {
-    if (E.blk.data) embed_blocks(s->mtok + i, E.blk, Ht, own.mcat, 1, st);
-    else embed(s->mtok + i, E.table, Ht, own.mcat, 1, st);
-    if (E.scale != 1.f) scale_rows(own.mcat, 2 * Ht, Ht, E.scale, 1, st);
+    embed_tokens(E, s->mtok + i, own.mcat, 1, st);
     pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : s->mg, s->ring, Ht, own.mcat + Ht, st);
     gemm(own.mcat, 2 * Ht, b.pre_proj, H, 2 * Ht, own.mx, H, 1, false, L);
     for (int j = 0; j < b.layers; ++j) {
