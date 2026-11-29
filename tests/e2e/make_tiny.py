@@ -1171,8 +1171,8 @@ def make_llama_lora(out: str, ldir: str, prompts) -> int:
     through the converter's whole path: bifill-dv's checkpoint format (dv_tiny/vlora16.pt; random_vlora),
     python/convert/export_dv.py --vlora (dv_tiny/export_vlora/: rank 16 with --vlora-scale 0.5, so that the scale's
     path is held too), flyx_convert --lora: tiny_llama_lora.flyx; and its golden tokens from transformers in float64
-    with the adapters merged (golden_llama_lora.json; vlora_golden), which the V-LoRA changes.  Returns the prompts it
-    kept.  Its own generator: nothing above changes.  DV beside a V-LoRA is make_llama_dv_lora's."""
+    with the adapters beside its linears (golden_llama_lora.json; vlora_golden), which the V-LoRA changes.  Returns the
+    prompts it kept.  Its own generator: nothing above changes.  DV beside a V-LoRA is make_llama_dv_lora's."""
     import export_dv
     cfg, _ = dv.hf_llama(ldir)
     ddir = os.path.join(out, "dv_tiny")
@@ -1220,8 +1220,8 @@ def make_qwen3_peft(out: str, q3dir: str, prompts) -> int:
     that is not a multiple of 8, which the CUDA backend widens with zeros, as the Hub's ranks 1, 3 and 4), on
     q, v, o, gate and down of layers 0 to 2, none on k and up nor on layer 3 (a block's linears without one run as
     zeros beside those with one), float32 values that bf16 holds (the engines run adapters in bf16); and its golden
-    tokens from transformers in float64 with it merged (golden_qwen3_lora.json; write_golden_hf).  The adapter changes
-    every case's tokens.  Returns the prompts kept.  Its own generator: nothing above changes."""
+    tokens from transformers in float64 with it beside its linears (golden_qwen3_lora.json; write_golden_hf).  The
+    adapter changes every case's tokens.  Returns the prompts kept.  Its own generator: nothing above changes."""
     from safetensors.torch import save_file
     from transformers import AutoConfig
     cfg = AutoConfig.from_pretrained(q3dir)
@@ -1263,8 +1263,9 @@ def make_qwen35_peft(out: str, tdir: str, prompts) -> int:
     layers' qkv, z, a and out (none on b: zeros beside them), every MLP's gate and down, float32 values that bf16
     holds; tiny.flyx keeps a head's q rows before its gate rows and a key head's value heads together, tiny_gguf.gguf
     each head's gate after its q and the value heads tiled, so the backends' reordering of the adapter's rows to the
-    weights' is held on both.  Its golden tokens from transformers in float64 with it merged (golden_qwen35_lora.json),
-    which change every case's.  Returns the prompts kept.  Its own generator: nothing above changes."""
+    weights' is held on both.  Its golden tokens from transformers in float64 with it beside its linears
+    (golden_qwen35_lora.json; write_golden_hf), which change every case's.  Returns the prompts kept.  Its own
+    generator: nothing above changes."""
     from safetensors.torch import save_file
     from transformers import AutoConfig
     cfg = AutoConfig.from_pretrained(tdir)

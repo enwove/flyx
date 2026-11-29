@@ -446,10 +446,10 @@ add_test(NAME gguf_qwen2_none COMMAND tokenizer_test ${ASSETS}/qwen2_none.gguf $
 add_test(NAME gguf_cpu_ref COMMAND gguf_e2e_test ${ASSETS} cpu_ref)
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf ARGS cpu_ref qwen3 ${ASSETS}/tiny_qwen3_gguf.gguf FIXTURES gguf_assets)
 # The tiny Qwen3.5 of GGUF (each head's gate rows after its q rows, value heads tiled) with a PEFT LoRA adapter in
-# Hugging Face's layout beside it (--lora), against transformers with it merged.
+# Hugging Face's layout beside it (--lora), against transformers with it beside its linears.
 flyx_add_golden_test(golden_cpu_ref_qwen35_gguf_lora ARGS cpu_ref qwen35_lora ${ASSETS}/tiny_gguf.gguf
                      ${ASSETS}/peft_qwen35 FIXTURES gguf_assets)
-# The same GGUF file with a PEFT LoRA adapter beside it (--lora), against transformers with it merged.
+# The same GGUF file with a PEFT LoRA adapter beside it (--lora), against transformers with it beside its linears.
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf_lora ARGS cpu_ref qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
                      ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
 set_tests_properties(gguf_reader flyx_pack ggml_blocks gguf_models dflash2_models gguf_qwen2_nfc gguf_qwen2_none gguf_cpu_ref
@@ -752,14 +752,15 @@ flyx_add_golden_test(golden_cpu_ref_nvfp4 ARGS cpu_ref nvfp4)
 # A second architecture (Qwen3) through models/, against transformers: no backend knows it by name.
 flyx_add_golden_test(golden_cpu_ref_qwen3 ARGS cpu_ref qwen3)
 # The tiny Qwen3 with a LoRA adapter as Hugging Face PEFT saves one (--lora: on some linears of some layers, float32),
-# against transformers with it merged.
+# against transformers with it beside its linears.
 flyx_add_golden_test(golden_cpu_ref_qwen3_lora ARGS cpu_ref qwen3_lora ${ASSETS}/tiny_qwen3.flyx ${ASSETS}/peft_qwen3)
 # The tiny Qwen3.5 (gated attention, gated delta nets, its drafters) with a PEFT LoRA adapter on attention, GDN and
-# MLP linears (--lora), against transformers with it merged; drafting must give the same tokens.
+# MLP linears (--lora), against transformers with it beside its linears; drafting must give the same tokens.
 flyx_add_golden_test(golden_cpu_ref_qwen35_lora ARGS cpu_ref qwen35_lora ${ASSETS}/tiny.flyx ${ASSETS}/peft_qwen35)
 # Llama's attention without q/k norms (MiniCPM5's layers), against transformers.
 flyx_add_golden_test(golden_cpu_ref_llama ARGS cpu_ref llama)
-# The tiny Llama with a V-LoRA of its own (the target's adapters, ABI 43) against transformers with it merged.
+# The tiny Llama with a V-LoRA of its own (the target's adapters, ABI 43) against transformers with it beside its
+# linears.
 flyx_add_golden_test(golden_cpu_ref_llama_lora ARGS cpu_ref llama_lora)
 # GDN heads of 128: the CUDA prefill takes the chunked recurrence.
 flyx_add_golden_test(golden_cpu_ref_gdn128 ARGS cpu_ref gdn128)
@@ -977,9 +978,9 @@ if(TARGET flyx-cuda)
   # The tiny Llama's NVFP4 copy, held to its own plain decoding: tree rounds past 16 rows on gemm_fp4_rows.
   flyx_add_golden_test(golden_cuda_llama_nvfp4 ARGS cuda llama_nvfp4)
   flyx_add_golden_test(golden_cuda_llama_nvfp4_unfused ARGS cuda llama_nvfp4 ENV FLYX_BACKEND_OPTIONS=fusion=0)
-  # A V-LoRA (the target's own adapters, ABI 43) on every pass: against transformers with it merged, with the generic
-  # regions (gate 2) and the verify rows' attention on tensor cores; tree rounds of 31 to 63 drafts give plain
-  # decoding's tokens (gate 4); beside NVFP4 linears, held to its own plain decoding.
+  # A V-LoRA (the target's own adapters, ABI 43) on every pass: against transformers with it beside its linears, with
+  # the generic regions (gate 2) and the verify rows' attention on tensor cores; tree rounds of 31 to 63 drafts give
+  # plain decoding's tokens (gate 4); beside NVFP4 linears, held to its own plain decoding.
   flyx_add_golden_test(golden_cuda_llama_lora ARGS cuda llama_lora)
   flyx_add_golden_test(golden_cuda_llama_lora_unfused ARGS cuda llama_lora ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_llama_lora_rows_mma ARGS cuda llama_lora
