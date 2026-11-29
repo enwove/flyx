@@ -321,6 +321,9 @@ void reset_state(RefSeq* s) {
   s->stopped = false;
 }
 
+// What an embedding multiplies each row by (flyx_embed_block.scale, 0: 1).
+double embed_scale(const flyx_embed_block& e) { return e.scale > 0.f ? double(e.scale) : 1.0; }
+
 // residual16: a target pass whose residual is bf16 (residual_add), where an injected row is stored so too.
 void embed_rows(RefSeq* s, const flyx_embed_block& e, const int32_t* ids, int n, Vec* x, bool residual16 = false) {
   const auto* E = s->m->w(e.table);
@@ -333,7 +336,7 @@ void embed_rows(RefSeq* s, const flyx_embed_block& e, const int32_t* ids, int n,
       for (int c = 0; c < H; ++c)
         row[c] = residual16 ? flyx::ops::round_bf16(double(ov->second[c])) : double(ov->second[c]);
     } else {
-      const double scale = e.scale > 0.f ? double(e.scale) : 1.0;
+      const double scale = embed_scale(e);
       for (int c = 0; c < H; ++c) row[c] = load(E, size_t(ids[r]) * H + c) * scale;
       if (e.has_norm) norm(s->m, e.norm, row, H, row);
     }
@@ -1093,6 +1096,36 @@ int32_t forced_draft(const RefSeq* s, int pos) {
   return pos < static_cast<int>(s->oracle.size()) ? s->oracle[pos] : 0;
 }
 
+// A sequential drafter's draft at step `step` of its round (MTP's, EAGLE-4's, Gemma 4's assistant's), from n
+// candidates `ids` and their scores, float as the CUDA backend ranks them: their best kMtpCands (the higher score, the
+// lower id on ties), the draft as ops::draft_choice takes it over those (the reply's penalties: its counts and this
+// round's drafts before it; the sampling and the noise at its position), as the CUDA backend's mtp_choose.  A forced
+// draft (forced_drafts) in its place.
+int32_t choose_draft(const RefSeq* s, const int32_t* ids, const float* score, int n, int step, int vocab) {
+  const int64_t pos = int64_t(s->position) + 1 + step;
+  if (forced_drafts(s)) return forced_draft(s, int(pos));
+  const int k = std::min(flyx::ops::kMtpCands, n);
+  std::vector<int> order(static_cast<size_t>(n));
+  for (int c = 0; c < n; ++c) order[size_t(c)] = c;
+  // a NaN score below every other (draft_choice skips it), so the order stays a strict weak one
+  auto key = [&](int c) { return score[c] != score[c] ? -INFINITY : score[c]; };
+  std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                    [&](int a, int b) { return key(a) != key(b) ? key(a) > key(b) : ids[a] < ids[b]; });
+  int32_t cand[flyx::ops::kMtpCands];
+  int count[flyx::ops::kMtpCands];
+  float val[flyx::ops::kMtpCands];
+  const bool pen = penalized(s->gen);
+  for (int c = 0; c < k; ++c) {
+    cand[c] = ids[order[size_t(c)]];
+    val[c] = score[order[size_t(c)]];
+    count[c] = pen && !s->counts.empty() ? s->counts[size_t(cand[c])] : 0;
+    for (int j = 0; pen && j < step; ++j) count[c] += s->drafts[size_t(j)] == cand[c];
+  }
+  const flyx_gen_params& g = s->gen;
+  return flyx::ops::draft_choice(cand, val, pen ? count : nullptr, k, vocab, g.temperature, g.top_p, g.top_k,
+                                 g.presence_penalty, g.frequency_penalty, g.seed, pos);
+}
+
 // A block drafter's context (DFlash2's, DSpine's; layer: its layer j): fc(the taps) -> hidden_norm -> each layer's k
 // (k_norm, rope) and v into its cache at the pass's positions.
 template <class Block, class Layer>
@@ -1590,26 +1623,15 @@ void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
       norm(M, B.norm, x.data(), H, h.data());
       linear(h.data(), 1, H, M->w(head.w), V, logits.data());
     }
-    // The head's best kMtpCands, the draft as ops::draft_choice takes it: the reply's penalties (its counts and this
-    // round's drafts before it), the sampling and the noise at its position, as the CUDA backend's mtp_choose.
-    // Its candidates: no padding row, at most the vocabulary.
+    // The head's best kMtpCands (no padding row, at most the vocabulary), the draft from them (choose_draft).
     const int Vc = head.vocab_out > 0 ? head.vocab_out : V, k = std::min(flyx::ops::kMtpCands, Vc);
-    int32_t cand[flyx::ops::kMtpCands], count[flyx::ops::kMtpCands];
+    int32_t cand[flyx::ops::kMtpCands];
     double val[flyx::ops::kMtpCands];
     float fval[flyx::ops::kMtpCands];
     topk(logits.data(), Vc, k, cand, val);
-    const bool pen = penalized(s->gen);
-    for (int c = 0; c < k; ++c) {
-      fval[c] = float(val[c]);
-      count[c] = pen && !s->counts.empty() ? s->counts[size_t(cand[c])] : 0;
-      for (int j = 0; pen && j < i; ++j) count[c] += s->drafts[size_t(j)] == cand[c];
-    }
-    const flyx_gen_params& gp = s->gen;
-    int d = flyx::ops::draft_choice(cand, fval, pen ? count : nullptr, k, Vc, gp.temperature, gp.top_p, gp.top_k,
-                                    gp.presence_penalty, gp.frequency_penalty, gp.seed, p + 1 + i);
-    if (forced_drafts(s)) d = forced_draft(s, p + 1 + i);
-    s->drafts[i] = d;
-    tok = d;
+    for (int c = 0; c < k; ++c) fval[c] = float(val[c]);
+    s->drafts[i] = choose_draft(s, cand, fval, k, i, Vc);
+    tok = s->drafts[i];
   }
 }
 
@@ -1736,42 +1758,21 @@ void eagle4_draft(RefSeq* s, const flyx_eagle4_block& B, int width) {
     for (int c = 0; c < H; ++c) r[c] += y[c];
     norm(M, B.norm, r.data(), H, h.data());
     // The candidate head: its low-rank scores over the vocabulary, their best C (the lower id on ties), each scored
-    // exactly by the head; the draft as ops::draft_choice takes it over the best kMtpCands of those (the higher
-    // score, the lower id on ties), as MTP's over the head's best and as the CUDA backend's.
+    // exactly by the head; the draft from those (choose_draft), as MTP's from the head's best and as the CUDA
+    // backend's.
     lin(M, B.cand_down, h.data(), 1, H, R, z.data(), 1);
     lin(M, B.cand_up, z.data(), 1, R, V, score.data(), 1);
-    std::vector<int32_t> cand(C), count(C);
+    std::vector<int32_t> cand(C);
     std::vector<double> sval(C);
     std::vector<float> fval(C);
     topk(score.data(), V, C, cand.data(), sval.data());
-    const bool pen = penalized(s->gen);
     for (int c = 0; c < C; ++c) {
       double l = 0;
       for (int k = 0; k < H; ++k) l += load(head, size_t(cand[c]) * H + k) * h[k];
       fval[c] = float(l);
     }
-    std::vector<int> order(size_t(C), 0);
-    for (int c = 0; c < C; ++c) order[size_t(c)] = c;
-    const int Kc = std::min(flyx::ops::kMtpCands, C);
-    // a NaN score below every other (draft_choice skips it), so the order stays a strict weak one
-    auto key = [&](int c) { return fval[size_t(c)] != fval[size_t(c)] ? -INFINITY : fval[size_t(c)]; };
-    std::partial_sort(order.begin(), order.begin() + Kc, order.end(), [&](int a, int b) {
-      return key(a) != key(b) ? key(a) > key(b) : cand[size_t(a)] < cand[size_t(b)];
-    });
-    std::vector<int32_t> kcand(size_t(Kc), 0);
-    std::vector<float> kval(size_t(Kc), 0.f);
-    for (int c = 0; c < Kc; ++c) {
-      kcand[size_t(c)] = cand[size_t(order[size_t(c)])];
-      kval[size_t(c)] = fval[size_t(order[size_t(c)])];
-      count[size_t(c)] = pen && !s->counts.empty() ? s->counts[size_t(kcand[size_t(c)])] : 0;
-      for (int j = 0; pen && j < i; ++j) count[size_t(c)] += s->drafts[size_t(j)] == kcand[size_t(c)];
-    }
-    const flyx_gen_params& gp = s->gen;
-    int d = flyx::ops::draft_choice(kcand.data(), kval.data(), pen ? count.data() : nullptr, Kc, V, gp.temperature,
-                                    gp.top_p, gp.top_k, gp.presence_penalty, gp.frequency_penalty, gp.seed, p + 1 + i);
-    if (forced_drafts(s)) d = forced_draft(s, p + 1 + i);
-    s->drafts[i] = d;
-    tok = d;
+    s->drafts[i] = choose_draft(s, cand.data(), fval.data(), C, i, V);
+    tok = s->drafts[i];
   }
 }
 
@@ -1847,13 +1848,14 @@ void gemma4_mtp_draft(RefSeq* s, const flyx_gemma4_mtp_block& B, int width) {
   const auto& head = M->block(B.head).head;
   const int H = B.hidden, Ht = B.target_hidden, V = B.vocab, p = s->position;
   const auto* E = M->w(e.table);
-  const double escale = e.scale > 0.f ? double(e.scale) : 1.0;
+  const double escale = embed_scale(e);
   Vec h(s->hidden_at.begin() + size_t(p - 1) * Ht, s->hidden_at.begin() + size_t(p) * Ht);
   Vec cat(2 * size_t(Ht)), x(H), g(H);
   const int per = B.centroids >= 0 ? V / B.n_centroids : 0;
   const int C = B.centroids >= 0 ? B.top_k * per : V;  // the tokens scored
   const size_t n_clusters = B.centroids >= 0 ? size_t(B.top_k) : 0;
-  Vec cscore(B.centroids >= 0 ? size_t(B.n_centroids) : 0), score(static_cast<size_t>(C)), cval(n_clusters);
+  Vec cscore(B.centroids >= 0 ? size_t(B.n_centroids) : 0), cval(n_clusters);
+  std::vector<float> score(static_cast<size_t>(C));
   std::vector<int32_t> ids(static_cast<size_t>(C)), clusters(n_clusters);
   int tok = s->anchor;
   s->drafts.assign(width, 0);
@@ -1881,32 +1883,10 @@ void gemma4_mtp_draft(RefSeq* s, const flyx_gemma4_mtp_block& B, int width) {
     for (int c = 0; c < C; ++c) {
       double l = 0;
       for (int k = 0; k < H; ++k) l += load(W, size_t(ids[size_t(c)]) * H + k) * g[size_t(k)];
-      score[size_t(c)] = l;
+      score[size_t(c)] = float(l);
     }
-    // the draft as ops::draft_choice takes it over the best kMtpCands (the higher score, the lower id on ties), as
-    // MTP's and as the CUDA backend's
-    const int k = std::min(flyx::ops::kMtpCands, C);
-    std::vector<int> order(static_cast<size_t>(C));
-    for (int c = 0; c < C; ++c) order[size_t(c)] = c;
-    auto key = [&](int c) { return score[size_t(c)] != score[size_t(c)] ? -INFINITY : score[size_t(c)]; };
-    std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int a, int b) {
-      return key(a) != key(b) ? key(a) > key(b) : ids[size_t(a)] < ids[size_t(b)];
-    });
-    int32_t cand[flyx::ops::kMtpCands], count[flyx::ops::kMtpCands];
-    float fval[flyx::ops::kMtpCands];
-    const bool pen = penalized(s->gen);
-    for (int c = 0; c < k; ++c) {
-      cand[c] = ids[size_t(order[size_t(c)])];
-      fval[c] = float(score[size_t(order[size_t(c)])]);
-      count[c] = pen && !s->counts.empty() ? s->counts[size_t(cand[c])] : 0;
-      for (int j = 0; pen && j < i; ++j) count[c] += s->drafts[size_t(j)] == cand[c];
-    }
-    const flyx_gen_params& gp = s->gen;
-    int d = flyx::ops::draft_choice(cand, fval, pen ? count : nullptr, k, V, gp.temperature, gp.top_p, gp.top_k,
-                                    gp.presence_penalty, gp.frequency_penalty, gp.seed, p + 1 + i);
-    if (forced_drafts(s)) d = forced_draft(s, p + 1 + i);
-    s->drafts[i] = d;
-    tok = d;
+    s->drafts[i] = choose_draft(s, ids.data(), score.data(), C, i, V);  // as MTP's and as the CUDA backend's
+    tok = s->drafts[i];
   }
 }
 
