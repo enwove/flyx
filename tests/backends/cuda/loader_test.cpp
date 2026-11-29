@@ -312,7 +312,7 @@ void clustered_assistant_head() {
   h.hidden = 32;
   h.vocab = 512;
   h.w = reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
-  Gemma4MtpBlock g;
+  KvSharedMtpBlock g;
   g.target_hidden = 64;
   g.head = 0;
   g.n_centroids = 16;
@@ -900,8 +900,8 @@ struct AssistantDesc {
     blocks[2].kind = FLYX_BLOCK_HEAD;  // its own
     blocks[2].head.w = 8;
     blocks[2].head.norm.w = -1;
-    flyx_gemma4_mtp_block& g = blocks[3].gemma4_mtp;
-    blocks[3].kind = FLYX_BLOCK_GEMMA4_MTP;
+    flyx_kv_shared_mtp_block& g = blocks[3].kv_shared_mtp;
+    blocks[3].kind = FLYX_BLOCK_KV_SHARED_MTP;
     g.hidden = 1024;  // a wide one's
     g.first_layer = 0, g.layers = 1;
     g.head = 2, g.target_head = -1, g.embed = -1;
@@ -932,7 +932,7 @@ void assistant_estimates() {
   require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) == stored, "the assistant's linears as stored under exact");
   // Its block's request (float_weights) decides under auto, whatever its width; an explicit draft_weights decides
   // over it.
-  flyx_gemma4_mtp_block& g = a.blocks[3].gemma4_mtp;
+  flyx_kv_shared_mtp_block& g = a.blocks[3].kv_shared_mtp;
   g.hidden = 256;
   require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "no width rule in the backend: NVFP4 under auto");
   g.float_weights = FLYX_DRAFT_WEIGHTS_EXACT;
@@ -1111,11 +1111,11 @@ void assistant_head_copy() {
     const size_t n = size_t(h.vocab) * size_t(h.hidden);
     h.w = m.alloc<bf16>(n);
     CK(cudaMemset(h.w, 0, n * sizeof(bf16)));
-    Gemma4MtpBlock g;
+    KvSharedMtpBlock g;
     g.head = 0;
     g.n_centroids = clusters;
     m.blocks = {h, g};
-    m.gemma4_mtp_block = 1;
+    m.kv_shared_mtp_block = 1;
     make_draft_weights(&m);
     const bool copied = block<HeadBlock>(&m, 0).coarse.bits != nullptr;
     require(copied == !clusters, clusters ? "no 1-bit copy of a clustered assistant head"

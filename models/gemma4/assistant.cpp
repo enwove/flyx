@@ -248,8 +248,8 @@ int build_assistant(Tables& T, const ModelFile& file, int comp, const drafters::
   const int head = T.block(hb);
 
   flyx_block b{};
-  b.kind = FLYX_BLOCK_GEMMA4_MTP;
-  auto& g = b.gemma4_mtp;
+  b.kind = FLYX_BLOCK_KV_SHARED_MTP;
+  auto& g = b.kv_shared_mtp;
   g.hidden = H;
   g.target_hidden = target.hidden;
   g.vocab = V;

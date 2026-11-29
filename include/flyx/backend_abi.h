@@ -330,7 +330,7 @@ typedef enum {
   FLYX_BLOCK_EAGLE4 = 21,       /* ABI 55: EAGLE-4, a one-layer drafter run a step a draft from target taps */
   FLYX_BLOCK_HC = 22,
   FLYX_BLOCK_PLE = 23,
-  FLYX_BLOCK_GEMMA4_MTP = 24,   /* ABI 63: Gemma 4's assistant, layers that read the target's K/V, a step a draft */
+  FLYX_BLOCK_KV_SHARED_MTP = 24, /* ABI 63: MTP on the target's K/V, a step a draft (Gemma 4's assistant) */
   FLYX_BLOCK_PER_LAYER_INPUT = 25 /* ABI 63: every layer's input of its own (Gemma 4's E2B / E4B) */
 } flyx_block_kind;
 
@@ -646,10 +646,11 @@ typedef struct {
   int32_t float_weights;               /* beside a float target: AUTO lets the backend choose, or request Q8 / NVFP4 */
 } flyx_eagle4_block;
 
-/* Gemma 4's assistant (multi-token prediction, ABI 63; transformers' Gemma4AssistantForCausalLM): `layers` Gemma 4
- * layers of its own width (FLYX_BLOCK_ATTN, kv_shared: q only, reading the K/V of the target's last layer of its kind,
- * sliding or global; FLYX_BLOCK_MLP), run a step a draft from (h, the token t), at the anchor's position p every
- * step: each step reads the target's K/V before p (a sliding layer's from p - window + 1), and writes none.
+/* Multi-token prediction on the target's K/V (ABI 63; Gemma 4's assistant, transformers'
+ * Gemma4AssistantForCausalLM): `layers` layers of its own width (FLYX_BLOCK_ATTN, kv_shared: q only, reading the K/V
+ * of the target's last layer of its kind, sliding or global; FLYX_BLOCK_MLP), run a step a draft from (h, the token
+ * t), at the anchor's position p every step: each step reads the target's K/V before p (a sliding layer's from
+ * p - window + 1), and writes none.
  *   x = pre_proj [embed(t) | h]         (embed: the target's table and scale; h target_hidden wide)
  *   the layers; g = head.norm(x); h' = post_proj g: the next step's h
  *   the draft: the best of head.w[t] . g over every token (centroids -1), or over the tokens of the top_k clusters
@@ -669,7 +670,7 @@ typedef struct {
   int32_t ring;                        /* state (width target_hidden): the target's final-normed hidden a position */
   int32_t float_weights;               /* its float linears under draft_weights=auto, beside any target: AUTO lets
                                         * the backend choose (MTP's), or request EXACT (as stored), Q8 or NVFP4 */
-} flyx_gemma4_mtp_block;
+} flyx_kv_shared_mtp_block;
 
 /* The tree DV drafts (flyx_dv_block.tree; ops/draft/ref.h). */
 typedef enum {
@@ -966,7 +967,7 @@ typedef struct {
     flyx_eagle4_block eagle4;             /* ABI 55 */
     flyx_hc_block hc;
     flyx_ple_block ple;
-    flyx_gemma4_mtp_block gemma4_mtp;     /* ABI 63 */
+    flyx_kv_shared_mtp_block kv_shared_mtp;     /* ABI 63 */
     flyx_per_layer_input_block per_layer_input; /* ABI 63 */
   };
 } flyx_block;

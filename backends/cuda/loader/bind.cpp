@@ -1262,7 +1262,7 @@ void place_token_table(WeightLoader& L, const flyx_model_desc& d, int table, Emb
 }
 
 // The drafters' blocks (draft: what bind() binds in its Pass 2, after the target's blocks), and of those the ones
-// whose linears take MTP's precision (mtp, DraftQuants::mtp: MTP's block and layer, Gemma 4's assistant and its
+// whose linears take MTP's precision (mtp, DraftQuants::mtp: MTP's block and layer, the kv-shared MTP block and its
 // layers).  bind() and estimate_load both read them: what the load binds as a drafter's the estimate counts as one.
 struct DrafterBlocks {
   std::vector<char> draft, mtp;  // by block index
@@ -1291,10 +1291,10 @@ DrafterBlocks drafter_blocks(const flyx_model_desc& d) {
         mtp(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"));
         mtp(ref(i, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head"));
       }
-    } else if (b.kind == FLYX_BLOCK_GEMMA4_MTP) {  // its layers beside MTP's; its head with the target's (Pass 1)
-      const auto& g = b.gemma4_mtp;
+    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {  // its layers beside MTP's; its head with the target's (Pass 1)
+      const auto& g = b.kv_shared_mtp;
       expect(g.layers >= 1 && g.first_layer >= 0 && int64_t(g.first_layer) + 2 * int64_t(g.layers) <= d.n_blocks,
-             "Gemma 4's assistant names layers past the blocks");
+             "the kv-shared MTP drafter names layers past the blocks");
       mtp(size_t(i));
       for (int j = 0; j < g.layers; ++j) {
         mtp(ref(i, g.first_layer + 2 * j, FLYX_BLOCK_ATTN, "attention"));
@@ -1398,11 +1398,11 @@ DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeigh
                            : tq == TargetQuant::kPacked ? DraftQuant::kQ8
                                                         : DraftQuant::kNone;
   DraftQuants q{DraftQuant::kNvfp4, block, block, block, block};
-  // Gemma 4's assistant asks for its float linears' precision beside any target (its layers take MTP's): as stored,
-  // Q8_0 or NVFP4, else MTP's NVFP4.
+  // The kv-shared MTP drafter asks for its float linears' precision beside any target (its layers take MTP's): as
+  // stored, Q8_0 or NVFP4, else MTP's NVFP4.
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_GEMMA4_MTP) continue;
-    const int asked = d.blocks[i].gemma4_mtp.float_weights;
+    if (d.blocks[i].kind != FLYX_BLOCK_KV_SHARED_MTP) continue;
+    const int asked = d.blocks[i].kv_shared_mtp.float_weights;
     if (asked == FLYX_DRAFT_WEIGHTS_EXACT) q.mtp = DraftQuant::kNone;
     else if (asked == FLYX_DRAFT_WEIGHTS_Q8) q.mtp = DraftQuant::kQ8;
   }
@@ -1456,7 +1456,7 @@ std::vector<const Lin*> drafter_lins(const flyx_bmodel* m, int block) {
     }
   } else if (const auto* e = std::get_if<Eagle4Block>(&m->blocks[size_t(block)])) {
     out = {&e->fc, &e->attn.w_in, &e->attn.w_out, &e->mlp.w_gu, &e->mlp.w_down};
-  } else if (const auto* g = std::get_if<Gemma4MtpBlock>(&m->blocks[size_t(block)])) {
+  } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&m->blocks[size_t(block)])) {
     out = {&g->pre_proj, &g->post_proj};
     for (int j = 0; j < g->layers; ++j) {
       const auto& a = std::get<AttnBlock>(m->blocks[size_t(g->first_layer + 2 * j)]);
@@ -1610,11 +1610,12 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         HeadBlock h;
         h.hidden = b.head.hidden;
         // replay_head's pre-head vector is the target head's input, the model's width.  The one head of another
-        // width is Gemma 4's assistant's own, bound here beside the target's; its block checks it in Pass 2.
+        // width is the kv-shared MTP drafter's own (Gemma 4's assistant's), bound here beside the target's; its block
+        // checks it in Pass 2.
         bool drafters_own = false;
         for (int j = 0; j < d.n_blocks && !drafters_own; ++j)
-          drafters_own = d.blocks[j].kind == FLYX_BLOCK_GEMMA4_MTP && d.blocks[j].gemma4_mtp.head == i &&
-                         d.blocks[j].gemma4_mtp.target_head != i;
+          drafters_own = d.blocks[j].kind == FLYX_BLOCK_KV_SHARED_MTP && d.blocks[j].kv_shared_mtp.head == i &&
+                         d.blocks[j].kv_shared_mtp.target_head != i;
         expect(h.hidden == m->hidden || drafters_own, "head hidden width does not match model hidden width");
         h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
         h.softcap = b.head.softcap;
@@ -1786,9 +1787,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         put_block(m, i, eagle4(L, d, b.eagle4, sm, q.eagle4));
         break;
       }
-      case FLYX_BLOCK_GEMMA4_MTP: {
-        const auto& g = b.gemma4_mtp;
-        Gemma4MtpBlock t;
+      case FLYX_BLOCK_KV_SHARED_MTP: {
+        const auto& g = b.kv_shared_mtp;
+        KvSharedMtpBlock t;
         t.hidden = g.hidden;
         t.target_hidden = g.target_hidden;
         t.vocab = g.vocab;
@@ -1803,19 +1804,20 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
                      g.top_k <= std::min(g.n_centroids, kWalkMax) &&
                      cluster_pick_room(g.n_centroids, g.top_k, V / g.n_centroids, ops::kMtpCands).end <=
                          std::max(V, kDraftPickFloats),
-                 "Gemma 4's assistant: clusters that do not split its vocabulary, or more than its pick's room");
+                 "the kv-shared MTP drafter: clusters that do not split its vocabulary, or more than its pick's room");
           t.centroids = L.lin(g.centroids);
           t.n_centroids = g.n_centroids;
           t.top_k = g.top_k;
           const flyx_tensor_view* o = L.t(g.token_order);
           expect(o && (o->dtype == FLYX_DT_I32 || o->dtype == FLYX_DT_I64) && WeightLoader::numel(o) == size_t(V),
-                 "Gemma 4's assistant: its token order is not one int32 or int64 a token");
+                 "the kv-shared MTP drafter: its token order is not one int32 or int64 a token");
           std::vector<int> order(static_cast<size_t>(V));
           for (size_t j = 0; j < order.size(); ++j) {
             int64_t v = 0;
             if (o->dtype == FLYX_DT_I32) v = static_cast<const int32_t*>(o->data)[j];
             else std::memcpy(&v, static_cast<const uint8_t*>(o->data) + 8 * j, 8);
-            expect(v >= 0 && v < V, "Gemma 4's assistant: its token order names a token outside its vocabulary");
+            expect(v >= 0 && v < V,
+                   "the kv-shared MTP drafter: its token order names a token outside its vocabulary");
             order[j] = int(v);
           }
           t.token_order = m->alloc<int>(order.size());
@@ -1823,30 +1825,30 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         }
         expect(g.target_hidden == d.hidden && d.blocks[t.head].head.hidden == g.hidden &&
                    d.blocks[t.head].head.vocab == g.vocab,
-               "Gemma 4's assistant: its widths are not its head's and its target's");
+               "the kv-shared MTP drafter: its widths are not its head's and its target's");
         for (int j = 0; j < g.layers; ++j) {
           const flyx_attn_block& a = d.blocks[g.first_layer + 2 * j].attn;
           const flyx_mlp_block& f = d.blocks[g.first_layer + 2 * j + 1].mlp;
           expect(a.kv_shared && a.hidden == g.hidden && f.hidden == g.hidden,
-                 "Gemma 4's assistant: a layer of another width, or one with K/V of its own");
-          // Its draft steps (regions/layers.cpp gemma4_mtp_draft) run q, its norms, rotary and window, o, the norm
+                 "the kv-shared MTP drafter: a layer of another width, or one with K/V of its own");
+          // Its draft steps (regions/layers.cpp kv_shared_mtp_draft) run q, its norms, rotary and window, o, the norm
           // after o and mlp_body; kv_shared refused an output gate, q's bias, sinks and the attention's adapters.
           expect(a.o_b < 0 && a.mrope_section[0] == 0 && a.mrope_section[1] == 0 && a.mrope_section[2] == 0 &&
                      !a.has_indexer && !a.body_only && a.has_post_norm && !block_rank(f.lora, 3) && !f.has_per_layer,
-                 "Gemma 4's assistant: a layer with what its draft steps do not run (o's bias, 3D rotary, an indexer, "
-                 "adapters, a per-layer stage), or without its norm after o");
+                 "the kv-shared MTP drafter: a layer with what its draft steps do not run (o's bias, 3D rotary, an "
+                 "indexer, adapters, a per-layer stage), or without its norm after o");
         }
         expect(g.float_weights == FLYX_DRAFT_WEIGHTS_AUTO || g.float_weights == FLYX_DRAFT_WEIGHTS_EXACT ||
                    g.float_weights == FLYX_DRAFT_WEIGHTS_Q8 || g.float_weights == FLYX_DRAFT_WEIGHTS_NVFP4,
-               "Gemma 4's assistant's float linears: the backend's own, as stored, Q8_0 or NVFP4");
+               "the kv-shared MTP drafter's float linears: the backend's own, as stored, Q8_0 or NVFP4");
         t.pre_proj = L.lin_quant(g.pre_proj, q.mtp);
         t.post_proj = L.lin_quant(g.post_proj, q.mtp);
         expect(g.ring >= 0 && g.ring < d.n_states && sm.ring[size_t(g.ring)] &&
                    d.states[g.ring].width == g.target_hidden,
-               "Gemma 4's assistant names no ring of its target's width");
-        expect(m->mtp_block < 0 && m->eagle4_block < 0 && m->gemma4_mtp_block < 0,
-               "Gemma 4's assistant beside another drafter of its kind (MTP's, EAGLE-4's)");
-        m->gemma4_mtp_block = i;
+               "the kv-shared MTP drafter names no ring of its target's width");
+        expect(m->mtp_block < 0 && m->eagle4_block < 0 && m->kv_shared_mtp_block < 0,
+               "the kv-shared MTP drafter beside another drafter of its kind (MTP's, EAGLE-4's)");
+        m->kv_shared_mtp_block = i;
         put_block(m, i, std::move(t));
         break;
       }
@@ -1862,15 +1864,15 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   const std::string dflash_held = held_precision(drafter_lins(m, m->dflash_block));
   const std::string dspark_held = held_precision(drafter_lins(m, m->dspark_block));
   const std::string eagle4_held = held_precision(drafter_lins(m, m->eagle4_block));
-  const std::string gemma4_held = held_precision(drafter_lins(m, m->gemma4_mtp_block));
-  if (m->gemma4_mtp_block >= 0) m->active_draft_weights = gemma4_held;
+  const std::string kv_shared_mtp_held = held_precision(drafter_lins(m, m->kv_shared_mtp_block));
+  if (m->kv_shared_mtp_block >= 0) m->active_draft_weights = kv_shared_mtp_held;
   else if (m->eagle4_block >= 0) m->active_draft_weights = eagle4_held;
   else if (m->dflash_block >= 0) m->active_draft_weights = dflash_held;
   else if (m->dspark_block >= 0) m->active_draft_weights = dspark_held;
   else if (m->mtp_block >= 0) m->active_draft_weights = mtp_held;
   else if (m->dv_block >= 0) m->active_draft_weights = "exact";
   if (m->verbose && (m->mtp_block >= 0 || m->dflash_block >= 0 || m->dspark_block >= 0 || m->eagle4_block >= 0 ||
-                     m->gemma4_mtp_block >= 0)) {
+                     m->kv_shared_mtp_block >= 0)) {
     std::string what;
     auto say = [&](const char* name, const std::string& held) {
       what += (what.empty() ? "" : ", ") + std::string(name) + "=" + held;
@@ -1879,7 +1881,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     if (m->dflash_block >= 0) say(block<DFlashBlock>(m, m->dflash_block).name(), dflash_held);
     if (m->dspark_block >= 0) say("dspark", dspark_held);
     if (m->eagle4_block >= 0) say("eagle4", eagle4_held);
-    if (m->gemma4_mtp_block >= 0) say("gemma4 assistant", gemma4_held);
+    if (m->kv_shared_mtp_block >= 0) say("kv-shared mtp", kv_shared_mtp_held);
     std::fprintf(stderr, "flyx-cuda: drafter weights %s (%.2f GB on GPU)\n", what.c_str(),
                  double(m->bytes - pre_draft_bytes) / 1e9);
   }
@@ -2104,10 +2106,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
         if (b.mlp.has_out_scale) mark(is_drafter, b.mlp.out_scale);
         for (int w : {b.mlp.gate, b.mlp.up, b.mlp.down}) mark_linear(w, q.mtp);
       }
-    } else if (b.kind == FLYX_BLOCK_GEMMA4_MTP) {
+    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
       // Its projections at its layers' precision; its own head (bound with the target's, as stored), its clusters'
       // centroids (as stored) and their token order (int32 on the device) beside them.
-      const flyx_gemma4_mtp_block& g = b.gemma4_mtp;
+      const flyx_kv_shared_mtp_block& g = b.kv_shared_mtp;
       mark_linear(g.pre_proj, q.mtp), mark_linear(g.post_proj, q.mtp);
       const bool own_head = g.head >= 0 && g.head < desc->n_blocks && g.head != g.target_head &&
                             desc->blocks[g.head].kind == FLYX_BLOCK_HEAD;

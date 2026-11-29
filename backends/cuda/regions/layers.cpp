@@ -28,10 +28,11 @@ void draft_head_pick(const HeadBlock& head, const float* x, int nr, int k, int* 
 // Gemma 4's clustered assistant head (E2B / E4B), a row: its centroids' logits, the tokens of its top_k best clusters
 // scored by its bf16 head, their best k (ids and logits; prob and margin over those candidates), in the pick's room
 // as cluster_pick_room lays it out.
-void cluster_head_pick(const Gemma4MtpBlock& b, const HeadBlock& head, const float* x, int k, int* idx, float* val,
+void cluster_head_pick(const KvSharedMtpBlock& b, const HeadBlock& head, const float* x, int k, int* idx, float* val,
                        const DraftPickScratch& sc, const Launch& L, float* prob, float* margin) {
   // supported() refuses such a head at load
-  if (!head.w || head.softcap > 0.f) throw std::logic_error("cuda: a clustered assistant head not in bf16, or capped");
+  if (!head.w || head.softcap > 0.f)
+    throw std::logic_error("cuda: a clustered kv-shared MTP head not in bf16, or capped");
   const int H = head.hidden, per = head.vocab / b.n_centroids, C = b.top_k * per;
   const ClusterPickRoom room = cluster_pick_room(b.n_centroids, b.top_k, per, k);
   float* cscore = sc.logits + room.cscore;
@@ -103,7 +104,7 @@ bool residual16_model(flyx_bmodel* m) {
       if (const auto* t = std::get_if<MtpBlock>(&b)) {
         if (t->attn >= 0) drafter_parts[size_t(t->attn)] = true;
         if (t->mlp >= 0) drafter_parts[size_t(t->mlp)] = true;
-      } else if (const auto* g = std::get_if<Gemma4MtpBlock>(&b)) {
+      } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&b)) {
         for (int j = 0; j < 2 * g->layers; ++j) drafter_parts[size_t(g->first_layer + j)] = true;
       }
     for (size_t i = 0; i < m->blocks.size() && ok; ++i) {
@@ -614,11 +615,12 @@ void eagle4_draft_tree(flyx_seq* s, const Eagle4Block& b, int width, const Launc
   eagle_tree_finish(s->etree, width, kEagleTrunk, s->drafts, s->tree, st);
 }
 
-// Gemma 4's assistant: draft step i from [embed(t) * scale | h] at the anchor's position P->position, its layers'
-// queries there reading the target's K/V before it (a sliding layer's from P->position - window + 1: the attention
-// at P->position - 1 over window - 1 keys), none written; h the ring's at P->position - 1 for the first step, the step
-// before's post_proj output (s->mg) after it.  The draft as MTP's: its head's best kMtpCands, then mtp_choose.
-void gemma4_mtp_draft(flyx_seq* s, const Gemma4MtpBlock& b, int width, const Launch& L, bool fused, int start) {
+// MTP on the target's K/V (Gemma 4's assistant): draft step i from [embed(t) * scale | h] at the anchor's position
+// P->position, its layers' queries there reading the target's K/V before it (a sliding layer's from P->position -
+// window + 1: the attention at P->position - 1 over window - 1 keys), none written; h the ring's at P->position - 1
+// for the first step, the step before's post_proj output (s->mg) after it.  The draft as MTP's: its head's best
+// kMtpCands, then mtp_choose.
+void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, const Launch& L, bool fused, int start) {
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
@@ -676,7 +678,7 @@ void put_context_ring(const Pass& ps, const float* rows, int H) {
 }  // namespace
 
 // After a pass: each row's final-normed hidden (the target's head's norm) into the ring.
-void gemma4_mtp_context(const Pass& ps, const Gemma4MtpBlock& b) {
+void kv_shared_mtp_context(const Pass& ps, const KvSharedMtpBlock& b) {
   const RowView& rv = ps.v;
   const auto& head = block<HeadBlock>(ps.s->m, b.target_head);
   const int H = b.target_hidden, R = ps.rows;

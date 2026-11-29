@@ -62,7 +62,7 @@ struct RefModel {
   std::unordered_set<const flyx_tensor_view*> amxfp8;  // MXFP4 weights whose inputs are MXFP8 (FLYX_ACT_MXFP8)
   std::unordered_set<const flyx_tensor_view*> amxfp8_q8;  // ... MXFP8 in passes of more rows, 8 bits in rounds
   mutable std::unordered_map<int, Vec> cache;
-  // A clustered head's token order (flyx_gemma4_mtp_block token_order) as int32, by weight: checked at open.
+  // A clustered head's token order (flyx_kv_shared_mtp_block token_order) as int32, by weight: checked at open.
   std::unordered_map<int, std::vector<int32_t>> token_orders;
   int dflash = -1;  // the tapped drafter's block (DFlash2's, DSpine's or EAGLE-4's), -1: none
   int dspark = -1;  // the DSpark drafter block, -1: none
@@ -1798,11 +1798,11 @@ void eagle4_context(RefSeq* s, const flyx_eagle4_block& B, int rows) {
   for (int r = 0; r < rows; ++r) std::copy_n(&hs[size_t(r) * H], H, &s->hidden_at[size_t(base + r) * H]);
 }
 
-// ---- Gemma 4's assistant (flyx_gemma4_mtp_block) -------------------------------
+// ---- kv-shared MTP drafter (flyx_kv_shared_mtp_block: Gemma 4's assistant) -----
 
 // One of its layers' attention on its row x, the query at position p: q only, over the target's K/V before p (a
 // sliding layer's from p - window + 1); x += post_norm(o(...)).
-void gemma4_mtp_attention(RefSeq* s, const flyx_attn_block& B, double* x, int p) {
+void kv_shared_mtp_attention(RefSeq* s, const flyx_attn_block& B, double* x, int p) {
   const auto* M = s->m;
   const int H = B.hidden, nh = B.n_heads, nkv = B.n_kv, hd = B.head_dim;
   Vec h(H), qa(size_t(nh) * hd), q(hd), o(size_t(nh) * hd), y(H);
@@ -1821,13 +1821,13 @@ void gemma4_mtp_attention(RefSeq* s, const flyx_attn_block& B, double* x, int p)
   for (int c = 0; c < H; ++c) x[c] += y[c];
 }
 
-// A clustered head's token order (flyx_gemma4_mtp_block token_order) as int32, checked as the CUDA bind checks it:
+// A clustered head's token order (flyx_kv_shared_mtp_block token_order) as int32, checked as the CUDA bind checks it:
 // int32 or int64, one a token, each a token below vocab.
 std::vector<int32_t> token_order_ids(const flyx_tensor_view* t, int vocab) {
   size_t n = 1;
   for (int d = 0; d < t->ndim; ++d) n *= size_t(t->shape[d]);
   if ((t->dtype != FLYX_DT_I32 && t->dtype != FLYX_DT_I64) || n != size_t(vocab))
-    throw std::runtime_error("gemma4_mtp: its token order is not one int32 or int64 a token");
+    throw std::runtime_error("kv_shared_mtp: its token order is not one int32 or int64 a token");
   const auto* p = static_cast<const uint8_t*>(t->data);
   std::vector<int32_t> ids(n);
   for (size_t i = 0; i < n; ++i) {
@@ -1840,7 +1840,7 @@ std::vector<int32_t> token_order_ids(const flyx_tensor_view* t, int vocab) {
       std::memcpy(&v, p + 8 * i, 8);
     }
     if (v < 0 || v >= vocab)
-      throw std::runtime_error("gemma4_mtp: its token order names a token outside its vocabulary");
+      throw std::runtime_error("kv_shared_mtp: its token order names a token outside its vocabulary");
     ids[i] = int32_t(v);
   }
   return ids;
@@ -1848,11 +1848,11 @@ std::vector<int32_t> token_order_ids(const flyx_tensor_view* t, int vocab) {
 
 // The assistant at open, as the CUDA backend's bind takes it: its blocks where it names them, its layers of its own
 // width on the target's K/V, its head's width and vocabulary, a ring of its target's width, whole clusters (the token
-// order decoded once into m->token_orders).  Its draft steps (gemma4_mtp_attention, mlp) run its layers' q, norms,
+// order decoded once into m->token_orders).  Its draft steps (kv_shared_mtp_attention, mlp) run its layers' q, norms,
 // rotary, window, o, the norm after o and the MLP: a layer with more is refused, as both backends refuse it.
-void open_gemma4_mtp(RefModel* m, const flyx_model_desc& d, const flyx_gemma4_mtp_block& g) {
+void open_kv_shared_mtp(RefModel* m, const flyx_model_desc& d, const flyx_kv_shared_mtp_block& g) {
   auto is = [&](int j, int kind) { return j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind; };
-  auto refuse = [](const std::string& what) { throw std::runtime_error("gemma4_mtp: " + what); };
+  auto refuse = [](const std::string& what) { throw std::runtime_error("kv_shared_mtp: " + what); };
   if (!is(g.embed, FLYX_BLOCK_EMBED) || !is(g.head, FLYX_BLOCK_HEAD) || !is(g.target_head, FLYX_BLOCK_HEAD))
     refuse("no embedding or head block where it names one");
   const flyx_head_block& head = d.blocks[g.head].head;
@@ -1884,7 +1884,7 @@ void open_gemma4_mtp(RefModel* m, const flyx_model_desc& d, const flyx_gemma4_mt
 
 // Drafts `width` tokens from the anchor at position p, a step each (backend_abi.h): step 1 from the target's
 // final-normed hidden at p - 1, step i from the step before's h' and draft.
-void gemma4_mtp_draft(RefSeq* s, const flyx_gemma4_mtp_block& B, int width) {
+void kv_shared_mtp_draft(RefSeq* s, const flyx_kv_shared_mtp_block& B, int width) {
   const auto* M = s->m;
   const auto& e = M->block(B.embed).embed;
   const auto& head = M->block(B.head).head;
@@ -1906,7 +1906,7 @@ void gemma4_mtp_draft(RefSeq* s, const flyx_gemma4_mtp_block& B, int width) {
     std::copy(h.begin(), h.end(), cat.begin() + Ht);
     lin(M, B.pre_proj, cat.data(), 1, 2 * Ht, H, x.data(), 1);
     for (int l = 0; l < B.layers; ++l) {
-      gemma4_mtp_attention(s, M->block(B.first_layer + 2 * l).attn, x.data(), p);
+      kv_shared_mtp_attention(s, M->block(B.first_layer + 2 * l).attn, x.data(), p);
       mlp(M, M->block(B.first_layer + 2 * l + 1).mlp, x.data(), 1);
     }
     norm(M, head.norm, x.data(), H, g.data());
@@ -1934,7 +1934,7 @@ void gemma4_mtp_draft(RefSeq* s, const flyx_gemma4_mtp_block& B, int width) {
 
 // After a pass over `rows` rows from position base: each row's final-normed hidden into the ring (the assistant's
 // layers read the target's own K/V, which the pass wrote).
-void gemma4_mtp_context(RefSeq* s, const flyx_gemma4_mtp_block& B, int rows) {
+void kv_shared_mtp_context(RefSeq* s, const flyx_kv_shared_mtp_block& B, int rows) {
   const auto* M = s->m;
   const auto& head = M->block(B.target_head).head;
   const int Ht = B.target_hidden;
@@ -2054,13 +2054,13 @@ const char* node_label(const flyx_node& n, const flyx_block* b, int phase) {
     case FLYX_NODE_DRAFT:
       if (b->kind == FLYX_BLOCK_MTP) return "draft mtp";
       if (b->kind == FLYX_BLOCK_EAGLE4) return "draft eagle4";
-      if (b->kind == FLYX_BLOCK_GEMMA4_MTP) return "draft gemma4_mtp";
+      if (b->kind == FLYX_BLOCK_KV_SHARED_MTP) return "draft kv_shared_mtp";
       return b->kind == FLYX_BLOCK_DSPARK ? "draft dspark" : b->kind == FLYX_BLOCK_DSPINE ? "draft dspine" : "draft dflash2";
     case FLYX_NODE_CONTEXT:
       if (b->kind == FLYX_BLOCK_DV) return "context dv";
       if (b->kind == FLYX_BLOCK_MTP) return "context mtp";
       if (b->kind == FLYX_BLOCK_EAGLE4) return "context eagle4";
-      if (b->kind == FLYX_BLOCK_GEMMA4_MTP) return "context gemma4_mtp";
+      if (b->kind == FLYX_BLOCK_KV_SHARED_MTP) return "context kv_shared_mtp";
       return b->kind == FLYX_BLOCK_DSPARK   ? "context dspark"
              : b->kind == FLYX_BLOCK_DSPINE ? "context dspine"
                                             : "context dflash2";
@@ -2157,7 +2157,7 @@ void run_nodes(RefPlan* p, RefSeq* s) {
       case FLYX_NODE_DRAFT:
         if (b->kind == FLYX_BLOCK_MTP) mtp_draft(s, b->mtp, n.arg0);
         else if (b->kind == FLYX_BLOCK_EAGLE4) eagle4_draft(s, b->eagle4, n.arg0);
-        else if (b->kind == FLYX_BLOCK_GEMMA4_MTP) gemma4_mtp_draft(s, b->gemma4_mtp, n.arg0);
+        else if (b->kind == FLYX_BLOCK_KV_SHARED_MTP) kv_shared_mtp_draft(s, b->kv_shared_mtp, n.arg0);
         else if (b->kind == FLYX_BLOCK_DSPARK) dspark_draft(s, b->dspark, n.arg0);
         else if (b->kind == FLYX_BLOCK_DSPINE) dspine_block(s, b->dspine, n.arg0);
         else draft_block(s, b->dflash2, n.arg0);
@@ -2168,7 +2168,7 @@ void run_nodes(RefPlan* p, RefSeq* s) {
         if (rows == 0) break;
         if (b->kind == FLYX_BLOCK_MTP) mtp_context(s, b->mtp, rows);
         else if (b->kind == FLYX_BLOCK_EAGLE4) eagle4_context(s, b->eagle4, rows);
-        else if (b->kind == FLYX_BLOCK_GEMMA4_MTP) gemma4_mtp_context(s, b->gemma4_mtp, rows);
+        else if (b->kind == FLYX_BLOCK_KV_SHARED_MTP) kv_shared_mtp_context(s, b->kv_shared_mtp, rows);
         else if (b->kind == FLYX_BLOCK_DSPARK) dspark_context(s, b->dspark, rows);
         else if (b->kind == FLYX_BLOCK_DSPINE) block_context(s, b->dspine, rows, slayer);
         else block_context(s, b->dflash2, rows, dlayer);
@@ -2302,8 +2302,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         if (b.kind == FLYX_BLOCK_MTP) {
           drafting.insert({b.mtp.attn, b.mtp.mlp});
           if (b.mtp.has_hc) drafting.insert({b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head});
-        } else if (b.kind == FLYX_BLOCK_GEMMA4_MTP) {
-          for (int j = 0; j < 2 * b.gemma4_mtp.layers; ++j) drafting.insert(b.gemma4_mtp.first_layer + j);
+        } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
+          for (int j = 0; j < 2 * b.kv_shared_mtp.layers; ++j) drafting.insert(b.kv_shared_mtp.first_layer + j);
         }
       auto stack = [&](std::initializer_list<int> members) {
         std::vector<int> ws;  // the members a block has (Gemma 4's attention, its v k's projection: q|k)
@@ -2503,7 +2503,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           throw std::runtime_error("an MoE block's MLP beside its experts: not an MLP block of its width with its "
                                    "norm after down, or one with a layer scalar or a per-layer stage");
       }
-      if (k == FLYX_BLOCK_GEMMA4_MTP) open_gemma4_mtp(m.get(), *desc, b.gemma4_mtp);
+      if (k == FLYX_BLOCK_KV_SHARED_MTP) open_kv_shared_mtp(m.get(), *desc, b.kv_shared_mtp);
       // ops::per_layer_input_row's norm has a weight (a flyx_norm may be none only where a block says so)
       if (k == FLYX_BLOCK_PER_LAYER_INPUT && b.per_layer_input.norm.w < 0)
         throw std::runtime_error("a per-layer input block's norm without its weight");
@@ -2637,8 +2637,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             drafter[size_t(b.mtp.hc_ffn)] = 1;
             drafter[size_t(b.mtp.hc_head)] = 1;
           }
-        } else if (b.kind == FLYX_BLOCK_GEMMA4_MTP) {  // its layers' range checked above (open_gemma4_mtp)
-          for (int j = 0; j < 2 * b.gemma4_mtp.layers; ++j) drafter[size_t(b.gemma4_mtp.first_layer + j)] = 1;
+        } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {  // its layers' range checked above (open_kv_shared_mtp)
+          for (int j = 0; j < 2 * b.kv_shared_mtp.layers; ++j) drafter[size_t(b.kv_shared_mtp.first_layer + j)] = 1;
         }
       }
       bool ok = !m->a4.empty();
@@ -2740,7 +2740,7 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
       most = b.kind == FLYX_BLOCK_DFLASH2  ? std::max(b.dflash2.block, FLYX_MAX_ROWS) - 1
              : b.kind == FLYX_BLOCK_DSPARK ? b.dspark.block - 1
              : b.kind == FLYX_BLOCK_DSPINE ? b.dspine.block - 1  // the rows it was made for: no wider block
-             : b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_GEMMA4_MTP
+             : b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_KV_SHARED_MTP
                  ? FLYX_MAX_ROWS - 1
                                            : 0;
     }

@@ -243,11 +243,12 @@ struct Eagle4Block {
   const bf16* head = nullptr;                      // [rows, hidden], bf16
 };
 
-// Gemma 4's assistant (flyx_gemma4_mtp_block; regions/layers.cpp gemma4_mtp_draft): its layers (blocks first_layer
-// + 2 i: an AttnBlock reading the target's K/V, kv_shared; + 2 i + 1: an MlpBlock) a step a draft at the anchor's
-// position, from [embed(t) | h] through pre_proj; its own head (a HeadBlock of its width), whose norm's output
-// post_proj takes to the next step's h.  Its ring (MTP's) keeps the target's final-normed hidden.
-struct Gemma4MtpBlock {
+// MTP on the target's K/V (flyx_kv_shared_mtp_block, Gemma 4's assistant; regions/layers.cpp kv_shared_mtp_draft):
+// its layers (blocks first_layer + 2 i: an AttnBlock reading the target's K/V, kv_shared; + 2 i + 1: an MlpBlock) a
+// step a draft at the anchor's position, from [embed(t) | h] through pre_proj; its own head (a HeadBlock of its
+// width), whose norm's output post_proj takes to the next step's h.  Its ring (MTP's) keeps the target's
+// final-normed hidden.
+struct KvSharedMtpBlock {
   int hidden = 0, target_hidden = 0, vocab = 0;
   int embed = -1, head = -1, target_head = -1;  // blocks: the target's embedding, its own head, the target's head
   int first_layer = -1, layers = 0;
@@ -556,7 +557,7 @@ struct DSparkBlock {
 using Block = std::variant<EmbedBlock, AttnBlock, GdnBlock, MlpBlock, HeadBlock, MtpBlock, DFlashBlock, DFlashLayer,
                            DvBlock, DvLayer, VisionStemBlock, VitAttnBlock, VitMlpBlock, VisionMergeBlock,
                            RelAttnBlock, MoeBlock, DSparkBlock, DSparkLayer, Eagle4Block, HcBlock, PleBlock,
-                           Gemma4MtpBlock, PerLayerInputBlock>;
+                           KvSharedMtpBlock, PerLayerInputBlock>;
 
 // ---- a sequence's state, as the table declares it -------------------------------------------
 struct KvBuf {

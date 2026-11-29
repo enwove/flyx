@@ -445,16 +445,16 @@ bool want_sign_head(const HeadBlock& h, const BackendOptions& o) {
 
 // Drafter linears were stream-quantized as Pass 2 of bind() uploaded them (WeightLoader::lin_stack_quant); what is
 // left here are the head copies drafts pick candidates from: the heads MTP, DFlash2 and DSpark read (the target's, or
-// one of their own), and the 1-bit copy of Gemma 4's assistant's own head where its drafts score it whole (a
-// clustered head scores only its best clusters' tokens, on the head itself: no copy).
+// one of their own), and the 1-bit copy of the kv-shared MTP drafter's own head where its drafts score it whole
+// (a clustered head scores only its best clusters' tokens, on the head itself: no copy).
 void make_draft_weights(flyx_bmodel* m) {
   if (m->opt.draft_weights == interfaces::DraftWeightsMode::kExact) return;
-  if (m->gemma4_mtp_block >= 0) {
-    const auto& g = block<Gemma4MtpBlock>(m, m->gemma4_mtp_block);
+  if (m->kv_shared_mtp_block >= 0) {
+    const auto& g = block<KvSharedMtpBlock>(m, m->kv_shared_mtp_block);
     auto& h = block<HeadBlock>(m, g.head);
     if (!g.n_centroids && want_sign_head(h, m->opt))
       make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
-                         "assistant head");
+                         "kv-shared mtp head");
   }
   if (m->mtp_block < 0 && m->dflash_block < 0 && m->dspark_block < 0) return;
 
