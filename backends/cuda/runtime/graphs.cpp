@@ -230,7 +230,13 @@ size_t graph_keep(const flyx_seq& s, bool count) {
   }
   if (s.kv_method == FLYX_KV_STRATA) {
     kernels += kStrataNodes * size_t(std::max(0, s.copies));
-    copies += kStrataCopyNodes * size_t(std::clamp(s.copy_host, 0, std::max(0, s.copies)));
+    // A copy in host memory, its chunks through the copy ring: each chunk's DMA, and past the first chunk another
+    // scan and copy of the pass's rows, and each chunk's wait for its copy and the release of its buffer.
+    const size_t hosted = size_t(std::clamp(s.copy_host, 0, std::max(0, s.copies)));
+    const size_t chunks = size_t(std::max(1, s.copy_chunks_cap));
+    copies += kStrataCopyNodes * hosted * chunks;
+    kernels += 2 * hosted * (chunks - 1);
+    others += 2 * hosted * chunks;
   }
   const size_t page_n = s.page_spill_auto ? 0 : s.page_layers.size();
   if (page_n > 0) {

@@ -232,6 +232,41 @@ void strata_scratch_rows() {
   require(m.round_rows == 1, "a model with no round lowered holds one row");
 }
 
+// The copy ring's chunks (flyx_seq::plan_copy_chunks): each holds every key its splits read for rows at every total a
+// launch made at its anchor reaches (kCopyPlanReach), whole 32-key tiles, within the ring's buffers
+// (copy_chunk_positions); at the full context no more chunks than asked; at 1M positions a sixteenth of a copy each.
+void copy_chunk_plans() {
+  for (const int cap : {3000, 20000, 131072, 400000, 1 << 20}) {
+    for (const int splits : {64, 32}) {
+      for (const int asked : {1, 4, 16, 64}) {
+        const int positions = copy_chunk_positions(cap, splits, asked);
+        require(positions % 32 == 0 && positions <= strata_positions(cap), "a copy ring buffer of whole tiles");
+        const int last = std::max(0, cap - kCopyPlanReach) / 16 * 16;
+        for (const int anchor : {0, 16, 4096, 8000, 8064, 8192, cap / 3 / 16 * 16, last, (cap - 17) / 16 * 16}) {
+          if (anchor >= cap) continue;
+          const flyx_seq::CopyPlan p = flyx_seq::plan_copy_chunks(cap, splits, positions, anchor);
+          require(p.n >= 1 && p.n <= splits && p.split[0] == 0 && p.split[p.n] == splits && p.anchor == anchor,
+                  "a copy's chunks cover the scan's splits");
+          require(anchor != last || p.n <= std::max(1, std::min(asked, splits)), "no more chunks than asked");
+          const int t1 = int(std::min<long long>(cap, (long long)anchor + kCopyPlanReach));
+          for (int c = 0; c < p.n; ++c) {
+            require(p.lo[c] % 32 == 0 && p.hi[c] >= p.lo[c] && (p.hi[c] + 31) / 32 * 32 - p.lo[c] <= positions,
+                    "a chunk in a ring buffer");
+            for (int t = std::min(cap, anchor + 1); t <= t1; ++t)
+              for (int sp = p.split[c]; sp < p.split[c + 1]; ++sp) {
+                int ks = 0, ke = 0;
+                attn_split_range(t, sp, splits, &ks, &ke);
+                require(ks >= ke || (ks >= p.lo[c] && ke <= p.hi[c]), "a chunk holds every key its splits read");
+              }
+          }
+        }
+      }
+    }
+  }
+  require(copy_chunk_positions(1 << 20, 64, 16) * 8 < (1 << 20) && copy_chunk_positions(1 << 20, 64, 1) == 1 << 20,
+          "at 1M positions a chunk of 16 holds under an eighth of a copy");
+}
+
 template <class T>
 bool on_device(const T* ptr, const std::vector<T>& expected) {
   std::vector<T> actual(expected.size());
@@ -558,6 +593,7 @@ int main() {
     drafter_dimensions();
     staging_width();
     strata_scratch_rows();
+    copy_chunk_plans();
     oom_paths();
     memory_figures();
     pieces_and_alias();

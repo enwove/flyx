@@ -1533,6 +1533,38 @@ void test_inkling2_rel_strata() {
       }
     }
 
+    // 5. A copy in host memory read in chunks of the scan's splits (the copy ring, StrataChunks), its pairs' codes
+    //    refined from the home in page-locked host memory: the copy whole's bits, both scans.
+    {
+      KvRef home = kv;
+      home.kq = host_mapped(dkq, ncode);
+      home.vq = host_mapped(dvq, ncode);
+      home.kqs = host_mapped(dkqs, size_t(cap) * c.nkv);
+      home.vqs = host_mapped(dvqs, size_t(cap) * c.nkv);
+      for (bool mma : {true, false}) {
+        KernelOptions kopt{};
+        kopt.strata_mma = mma;
+        Launch L = TL;
+        L.opt = &kopt;
+        attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
+                         q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
+        const Vec whole = down(d_out, size_t(c.rows) * q_dim);
+        const int splits = strata_scan_splits(slots, mma);
+        for (int n : {2, 8, 32}) {
+          if (n > splits) continue;
+          const StrataChunks chunks = chunked_copy(kv, c.nkv, cap, words, c.ctx, c.rows, splits, n, TL.st);
+          attention_strata(dq_out + size_t(c.ctx) * q_dim, home, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P,
+                           d_gate, q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel, &chunks);
+          expect_bits(std::string("rel_strata, a copy in ") + std::to_string(n) + " chunks == whole" +
+                          (mma ? " mma " : " cores ") + tag,
+                      down(d_out, size_t(c.rows) * q_dim), whole);
+        }
+      }
+      for (const void* h : {static_cast<const void*>(home.kq), static_cast<const void*>(home.vq),
+                            static_cast<const void*>(home.kqs), static_cast<const void*>(home.vqs)})
+        CK(cudaFreeHost(const_cast<void*>(h)));
+    }
+
     cudaFree(P0);
     cudaFree(P);
     cudaFree(dK);

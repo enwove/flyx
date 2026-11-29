@@ -541,12 +541,13 @@ void flyx_seq::pool_finish() {
   // The copies in host memory read through stagings after the copies on the device: the K/V stagings
   // and (when available) the model's VMM prefill slab share the tail of the pool.  During prefill, K/V stagings occupy
   // [owned_pool_bytes - staging_bytes, owned_pool_bytes) and prefill_bufs occupies [owned_pool_bytes, pool_bytes),
-  // disjoint from each other; during strata-only decode both are idle and the whole pool holds resident copies + slots.
-  copy_slot_bytes = 0;
-  for (const flyx::cuda::KvBuf& b : kv)  // its codes and its grids
-    if (b.copy_slot >= 0) copy_slot_bytes = std::max(copy_slot_bytes, 2 * b.q_span() + 2 * b.grid_span());
+  // disjoint from each other; during strata-only decode both are idle and the whole pool holds resident copies and the
+  // copy ring.
+  copy_chunk_bytes = 0;
+  for (const flyx::cuda::KvBuf& b : kv)  // a chunk's codes and grids, K's and V's
+    if (b.copy_hosted) copy_chunk_bytes = std::max(copy_chunk_bytes, copy_chunk_span(b, copy_chunk_positions));
   copy_stage_off = copy_bytes;
-  copy_bytes += size_t(copy_slots) * copy_slot_bytes;
+  copy_bytes += size_t(copy_ring) * copy_chunk_bytes;
   const size_t copy_need = round_up(copy_bytes, v.gran);
   const std::shared_ptr<flyx::cuda::VmmSlab> slab = m ? m->prefill_slab : nullptr;
   const size_t prefill_avail = slab ? slab->bytes : 0;
@@ -563,7 +564,7 @@ void flyx_seq::pool_finish() {
   // home so they can park there during prefill / exact rounds and DMA back on strata decode.
   const size_t staged_from = owned_pool_bytes - staging_bytes;
   for (flyx::cuda::KvBuf& b : kv)
-    if (b.copy_slot >= 0) {  // in host memory for good
+    if (b.copy_hosted) {  // in host memory for good
       b.kq = b.kq_host = host_alloc<uint32_t>(b.q_bytes / sizeof(uint32_t));
       b.vq = b.vq_host = host_alloc<uint32_t>(b.q_bytes / sizeof(uint32_t));
     } else if (b.q_bytes && b.copy_off + 2 * b.q_span() > staged_from) {
@@ -628,13 +629,7 @@ void flyx_seq::pool_finish() {
     }
   }
   for (flyx::cuda::KvBuf& b : kv)
-    if (b.copy_slot >= 0) {
-      uint8_t* at = reinterpret_cast<uint8_t*>(pool_va + copy_stage_off + size_t(b.copy_slot) * copy_slot_bytes);
-      b.kq_stage = reinterpret_cast<uint32_t*>(at);
-      b.vq_stage = reinterpret_cast<uint32_t*>(at + b.q_span());
-      b.kqs_stage = reinterpret_cast<__half2*>(at + 2 * b.q_span());
-      b.vqs_stage = reinterpret_cast<__half2*>(at + 2 * b.q_span() + b.grid_span());
-    } else if (b.q_bytes) {  // the copy at the pool's start
+    if (b.q_bytes && !b.copy_hosted) {  // the copy at the pool's start
       b.kq_dev = reinterpret_cast<uint32_t*>(pool_va + b.copy_off);
       b.vq_dev = reinterpret_cast<uint32_t*>(pool_va + b.copy_off + b.q_span());
       if (!b.kq_host) b.kq = b.kq_dev, b.vq = b.vq_dev;  // never reached by the stagings: always there
@@ -656,7 +651,7 @@ void flyx_seq::copy_home(bool dev) {
       CK(cudaMemcpyAsync(d, src, to - from, cudaMemcpyDefault, st));
     };
     for (flyx::cuda::KvBuf& b : kv) {
-      if (!b.kq_host || b.copy_slot >= 0) continue;  // a copy in host memory for good stays there
+      if (!b.kq_host || b.copy_hosted) continue;  // a copy in host memory for good stays there
       // the 16s of positions written since the copy last moved
       const size_t f = size_t(lo / 16) * b.q_group, t = std::min(b.q_bytes, size_t((hi + 15) / 16) * b.q_group);
       move(b.kq_host, b.kq_dev, f, t);
@@ -684,7 +679,7 @@ void flyx_seq::copy_home(bool dev) {
         restore_range(owned_pool_bytes, owned_pool_bytes + prefill_shared);
     }
     for (flyx::cuda::KvBuf& b : kv)
-      if (b.kq_host && b.copy_slot < 0) {
+      if (b.kq_host && !b.copy_hosted) {
         b.kq = dev ? b.kq_dev : b.kq_host;
         b.vq = dev ? b.vq_dev : b.vq_host;
       }
@@ -706,9 +701,8 @@ void flyx_seq::create_stage_stream() {
   CK(cudaStreamCreateWithPriority(&stage_side.st, cudaStreamNonBlocking, greatest));
   CK(cudaEventCreateWithFlags(&stage_side.fork, cudaEventDisableTiming));
   CK(cudaEventCreateWithFlags(&stage_side.join, cudaEventDisableTiming));
-  for (auto* evs : {&stage_ready, &stage_free}) {
-    const int early_events = evs == &stage_ready && copy_scan_end > 0 ? copy_slots : 0;
-    evs->resize(staging.size() + size_t(copy_slots + early_events));
+  for (auto* evs : {&stage_ready, &stage_free}) {  // a staging's, then a ring buffer's
+    evs->resize(staging.size() + size_t(copy_ring));
     for (auto& e : *evs) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   }
 }
@@ -741,25 +735,26 @@ void flyx_seq::stage_begin(std::vector<StageItem> order, cudaStream_t s) {
 void flyx_seq::stage_ahead(const StageItem& x) {
   const KvBuf& b = kv[size_t(x.kv)];
   const int blocks = m->opt.kernels.stage_blocks;
-  if (x.copy) {
-    if (x.from > 0) {
-      auto move = [&](int from, int to) {
-        const size_t code = size_t(from / 16) * b.q_group / sizeof(uint32_t);
-        const size_t grid = size_t(from) * b.nkv;
-        const size_t codes = size_t((to - from) / 16) * b.q_group;
-        const size_t grids = size_t(to - from) * b.nkv * sizeof(__half2);
-        CK(cudaMemcpyAsync(b.kq_stage + code, b.kq_host + code, codes, cudaMemcpyHostToDevice, stage_side.st));
-        CK(cudaMemcpyAsync(b.vq_stage + code, b.vq_host + code, codes, cudaMemcpyHostToDevice, stage_side.st));
-        CK(cudaMemcpyAsync(b.kqs_stage + grid, b.kqs + grid, grids, cudaMemcpyHostToDevice, stage_side.st));
-        CK(cudaMemcpyAsync(b.vqs_stage + grid, b.vqs + grid, grids, cudaMemcpyHostToDevice, stage_side.st));
-      };
-      if (x.to > 0) {
-        move(0, x.to);
-        CK(cudaEventRecord(stage_ready[stage_event(x) + copy_slots], stage_side.st));
+  if (x.copy) {  // a chunk of a copy in host memory to its ring buffer
+    const int lo = copy_plan.lo[x.chunk], hi = copy_plan.hi[x.chunk];
+    if (hi <= lo) return;
+    const StrataChunks::View to = copy_view(b, x.slot, lo);
+    if (x.from > 0) {  // by DMA: its codes (whole tiles) and grids written before the round graph's prefix
+      const int codes_end = std::min((hi + 31) / 32 * 32, x.from), grids_end = std::min(hi, x.from);
+      if (codes_end > lo) {
+        const size_t at = size_t(lo / 16) * b.q_group, n = size_t((codes_end - lo) / 16) * b.q_group;
+        CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(to.kq) + at, reinterpret_cast<const uint8_t*>(b.kq) + at, n,
+                           cudaMemcpyHostToDevice, stage_side.st));
+        CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(to.vq) + at, reinterpret_cast<const uint8_t*>(b.vq) + at, n,
+                           cudaMemcpyHostToDevice, stage_side.st));
       }
-      move(x.to, x.from);
-    } else {
-      b.copy_stage(P, 0, kStageBefore, blocks, stage_side.st);
+      if (grids_end > lo) {
+        const size_t at = size_t(lo) * b.nkv, n = size_t(grids_end - lo) * b.nkv * sizeof(__half2);
+        CK(cudaMemcpyAsync(to.kqs + at, b.kqs + at, n, cudaMemcpyHostToDevice, stage_side.st));
+        CK(cudaMemcpyAsync(to.vqs + at, b.vqs + at, n, cudaMemcpyHostToDevice, stage_side.st));
+      }
+    } else {  // by the stage kernel: those written before the pass
+      b.copy_stage(to, lo, hi, P, 0, kStageBefore, blocks, stage_side.st);
     }
   } else if (x.parity >= 0) {
     // Prefill starts with an idle sequence: this whole historical window is already written.
@@ -895,12 +890,11 @@ flyx::cuda::KvRef flyx_seq::window_before(const KvBuf& kb, int w0, int w1, int r
 }
 
 // Before the item's attention: its copy started ahead done (the attentions come in the order stage_begin was given).
-void flyx_seq::stage_wait(const KvBuf& kb, bool copy, cudaStream_t s, bool first_segment) {
+void flyx_seq::stage_wait(const KvBuf& kb, bool copy, cudaStream_t s) {
   if (stage_next >= stage_order.size() || &kv[size_t(stage_order[stage_next].kv)] != &kb ||
       stage_order[stage_next].copy != copy)
     throw std::logic_error("cuda: an attention out of the order its copies were started in");
-  const size_t e = stage_event(stage_order[stage_next]) + (first_segment ? copy_slots : 0);
-  CK(cudaStreamWaitEvent(s, stage_ready[e], 0));
+  CK(cudaStreamWaitEvent(s, stage_ready[stage_event(stage_order[stage_next])], 0));
 }
 
 void flyx_seq::stage_before(const KvBuf& kb, int pos_add, int span, cudaStream_t s) {
@@ -944,26 +938,140 @@ void flyx_seq::stage_before(const KvBuf& kb, int pos_add, int span, cudaStream_t
   kb.stage(P, pos_add, span, kStagePass, kStageBlocksAll, s);
 }
 
-cudaEvent_t flyx_seq::copy_before(const KvBuf& kb, int span, cudaStream_t s, bool scan_halves) {
-  if (!kb.kq_stage) return nullptr;
-  if (!stage_on) {
-    kb.copy_stage(P, span, kStageAll, kStageBlocksAll, s);
-    return nullptr;
+namespace flyx::cuda {
+
+int copy_chunk_positions(int cap, int splits, int chunks) {
+  const long long whole = strata_positions(cap);
+  if (chunks <= 1 || splits <= 1) return int(whole);
+  // A chunk of `per` splits holds their keys at the largest total a launch reaches (a split's at most `split`, a
+  // multiple of 32) and their starts' moves over the launch's reach (each split's start s * its keys, which a reach
+  // of kCopyPlanReach moves by `moved` a split at most), and whole tiles at both ends.
+  const long long per = splits / chunks;
+  const long long split = (((long long)cap + splits - 1) / splits + 31) / 32 * 32;
+  const long long moved = (((long long)kCopyPlanReach + splits - 1) / splits + 31) / 32 * 32 + 32;
+  const long long need = (per * split + splits * moved + 64 + 31) / 32 * 32;
+  // At least the copy of a short context's every position, which a plan of one chunk reads (plan_copy_chunks).
+  return int(std::min(whole, std::max<long long>(need, 16384)));
+}
+
+size_t copy_chunk_span(const KvBuf& b, int positions) {
+  return 2 * round_up(size_t(positions / 16) * b.q_group, 256) +
+         2 * round_up(size_t(positions) * size_t(b.nkv) * sizeof(__half2), 256);
+}
+
+}  // namespace flyx::cuda
+
+namespace {
+
+// The keys [*lo, *hi) splits [s0, s1) of `splits` read for a row attending to any of totals [t0, t1].  Where every
+// split is used (past (splits - 1) kAttnMinSplitKeys keys) a split's first and last keys grow with the total, so the
+// two ends say it; below, each total is asked.
+void split_keys(int s0, int s1, int splits, int t0, int t1, int* lo, int* hi) {
+  *lo = INT_MAX, *hi = 0;
+  auto at = [&](int t) {
+    int a = 0, b = 0, c = 0, d = 0;
+    attn_split_range(t, s0, splits, &a, &b);
+    attn_split_range(t, s1 - 1, splits, &c, &d);
+    *lo = std::min(*lo, a);
+    *hi = std::max(*hi, d);
+  };
+  if (t0 > (splits - 1) * kAttnMinSplitKeys) {
+    at(t0);
+    at(t1);
+  } else {
+    for (int t = t0; t <= t1; ++t) at(t);
   }
-  const StageItem& x = stage_order.at(stage_next);
-  if (scan_halves && x.to > 0) {
-    // The tail and the committed DMA prefix start on separate 16-position tiles. The previous reader
-    // of this slot and the current layer's writer precede the tail on this stream.
-    kb.copy_stage(P, span, kStageAll, kStageBlocksAll, s, x.from);
-    stage_wait(kb, true, s, true);
-    return stage_ready[stage_event(x)];
+}
+
+}  // namespace
+
+flyx_seq::CopyPlan flyx_seq::plan_copy_chunks(int cap, int splits, int positions, int anchor) {
+  // The totals a launch made at `anchor` reads: its first row at the anchor or past it, its last within the reach.
+  const int t0 = std::min(cap, anchor + 1);
+  const int t1 = int(std::min<long long>(cap, (long long)anchor + kCopyPlanReach));
+  for (int n = 1; n <= std::min(splits, kStrataMaxChunks); n *= 2) {
+    if (splits % n) break;
+    CopyPlan p;
+    p.anchor = anchor;
+    p.n = n;
+    bool fits = true;
+    for (int c = 0; c < n && fits; ++c) {
+      const int s0 = c * splits / n, s1 = (c + 1) * splits / n;
+      int lo = 0, hi = 0;
+      split_keys(s0, s1, splits, t0, t1, &lo, &hi);
+      lo = lo / 32 * 32;  // the scan reads whole 32-key tiles of codes
+      hi = std::max(hi, lo);
+      p.split[c] = s0;
+      p.lo[c] = lo;
+      p.hi[c] = hi;
+      fits = (hi + 31) / 32 * 32 - lo <= positions;
+    }
+    p.split[n] = splits;
+    if (fits) return p;
   }
-  stage_wait(kb, true, s);
-  // The writer has finished. With a DMA prefix the unread history and the new rows now form one range.
-  // Copy it here so successive H2D transfers on the stage stream have no kernel between them.
-  const int prefix = x.from;
-  kb.copy_stage(P, span, prefix ? kStageAll : kStagePass, kStageBlocksAll, s, prefix);
-  return nullptr;
+  throw std::logic_error("cuda: a copy's chunks past the copy ring's buffers (" + std::to_string(positions) +
+                         " positions, anchor " + std::to_string(anchor) + ")");
+}
+
+void flyx_seq::plan_copies(int anchor) {
+  if (copy_ring <= 0) return;
+  copy_plan = plan_copy_chunks(cap, strata_scan_splits(flyx::cuda::kRoundSplits, m->opt.kernels.strata_mma),
+                               copy_chunk_positions, anchor);
+}
+
+// Addressed by position as the home is: position `first` (a multiple of 32) at the buffer's start.
+StrataChunks::View flyx_seq::copy_view(const KvBuf& kb, int slot, int first) const {
+  uint8_t* at = copy_ring_at(slot);
+  const size_t codes = round_up(size_t(copy_chunk_positions / 16) * kb.q_group, 256);
+  const size_t grids = round_up(size_t(copy_chunk_positions) * size_t(kb.nkv) * sizeof(__half2), 256);
+  const size_t code_off = size_t(first / 16) * kb.q_group, grid_off = size_t(first) * size_t(kb.nkv) * sizeof(__half2);
+  auto back = [](uint8_t* p, size_t off) { return reinterpret_cast<uintptr_t>(p) - off; };
+  StrataChunks::View v;
+  v.kq = reinterpret_cast<uint32_t*>(back(at, code_off));
+  v.vq = reinterpret_cast<uint32_t*>(back(at + codes, code_off));
+  v.kqs = reinterpret_cast<__half2*>(back(at + 2 * codes, grid_off));
+  v.vqs = reinterpret_cast<__half2*>(back(at + 2 * codes + grids, grid_off));
+  return v;
+}
+
+// A copy in host memory a chunk of the scan's splits at a time (StrataChunks): the chunks' views in their ring buffers
+// (the stage order's next items' when the pass staged them ahead, else the ring in turn), and before each chunk's scan
+// its copy waited for and the positions written since copied on the attention's stream: from the round graph's prefix
+// after a DMA (kStageAll), the pass's rows after the stage kernel (kStagePass), or all of them (no stage_begin: a
+// batch's pass, a wide round's 16 rows at a time; kStageAll).
+void flyx_seq::copy_chunks(const KvBuf& kb, const DevParams* Pr, int rows, cudaStream_t st, StrataChunks* out) {
+  const CopyPlan& cp = copy_plan;
+  if (cp.anchor < 0 || cp.n <= 0 || copy_ring <= 0)
+    throw std::logic_error("cuda: a copy in host memory read without its chunks planned");
+  const int idx = int(&kb - kv.data());
+  const bool staged = stage_on && stage_next < stage_order.size() && stage_order[stage_next].copy &&
+                      stage_order[stage_next].kv == idx;
+  out->n = cp.n;
+  for (int c = 0; c <= cp.n; ++c) out->split[c] = cp.split[c];
+  for (int c = 0; c < cp.n; ++c) {
+    int slot = c % copy_ring;
+    if (staged) {
+      const StageItem& x = stage_order.at(stage_next + size_t(c));
+      if (!x.copy || x.kv != idx || x.chunk != c)
+        throw std::logic_error("cuda: a copy's chunks out of the order they were staged in");
+      slot = x.slot;
+    }
+    out->view[c] = copy_view(kb, slot, cp.lo[c]);
+  }
+  out->before = [this, &kb, Pr, rows, st, staged, out](int c) {
+    const int lo = copy_plan.lo[c], hi = copy_plan.hi[c];
+    if (staged) stage_wait(kb, true, st);
+    if (hi <= lo) return;
+    if (!staged)
+      kb.copy_stage(out->view[c], lo, hi, Pr, rows, kStageAll, kStageBlocksAll, st);
+    else if (copy_plan.dma_end > 0)
+      kb.copy_stage(out->view[c], std::max(lo, copy_plan.dma_end), hi, Pr, rows, kStageAll, kStageBlocksAll, st);
+    else
+      kb.copy_stage(out->view[c], lo, hi, Pr, rows, kStagePass, kStageBlocksAll, st);
+  };
+  out->after = [this, &kb, st, staged](int) {
+    if (staged) stage_after(kb, st);  // its buffer free: the next chunk staged in it starts
+  };
 }
 
 void flyx_seq::stage_after(const KvBuf& kb, cudaStream_t s) {

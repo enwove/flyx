@@ -1287,9 +1287,12 @@ namespace flyx::cuda {
 // Where a round's copy is: in the pool for a round that reads only the copy, else at home in host
 // memory, the stagings free for the caches; and what the round writes, and stages.  When the session shares the
 // model's VMM prefill slab, coordinate ownership under prefill_mu (at most one session holds it at a time).
-// Callers holding prefill_mu across submission pass prefill_locked = true.
-void copy_for(flyx_seq* s, int strata, int rows, bool allow_prefill_pool = true, bool prefill_locked = false) {
+// Callers holding prefill_mu across submission pass prefill_locked = true.  A round reading only the copy, with copies
+// in host memory: their chunks planned for launches at committed prefix `anchor` (flyx_seq::plan_copies).
+void copy_for(flyx_seq* s, int strata, int rows, int anchor, bool allow_prefill_pool = true,
+              bool prefill_locked = false) {
   const bool copy_only = strata == kStrataAll;
+  if (copy_only && s->copy_ring > 0) s->plan_copies(anchor);
   const long long reach = (long long)s->position + s->in_flight_rows() + rows;
   // A round reading the caches stays inside their stagings (they reach auto's switch and the rows of the
   // rounds in flight past it, 4 x 16 rows: a wide round's up to 64 run alone, and a tree's only below the switch).
@@ -1365,13 +1368,14 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
   ps.relaxed = p->width > 0 && relaxed(g);
   ps.strata = s->strata_phase(rows);
   ps.v = rows_of(s);
-  copy_for(s, ps.strata, rows, true, prefill_locked);
+  // The host knows this prefix is committed even with rounds in flight. A code tile can be copied ahead
+  // only when all its 16 positions precede the pass. The staging kernel reads the actual end from P.  Copies in host
+  // memory are read in chunks planned at the prefix: its graph is captured again as the prefix moves on.
+  const bool hosted = s->copy_ring > 0 && ps.strata == kStrataAll;
+  r.prefix = hosted ? s->position / 16 * 16 : 0;
+  copy_for(s, ps.strata, rows, r.prefix, true, prefill_locked);
   r.key = std::make_pair(static_cast<const flyx_plan*>(p),
                          (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
-  // The host knows this prefix is committed even with rounds in flight. A code tile can be copied ahead
-  // only when all its 16 positions precede the pass. The staging kernel reads the actual end from P.
-  const bool dma = s->m->opt.stage_dma && s->m->opt.kernels.stage_ahead && s->copy_slots && ps.strata == kStrataAll;
-  r.prefix = dma ? s->position / 16 * 16 : 0;
   return r;
 }
 
@@ -1604,10 +1608,12 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
     const bool page_exact = s->has_page_exact(ps.strata, ps.rows);
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
-    // A rewind may shorten the safe prefix. As it grows, recapture at most once per 4096 positions per
-    // graph so a long generation also benefits.  The old graph goes once its launches are done:
-    // destroyed in flight, what it holds would stay the driver's beside the new one's until they end.
-    if (it != s->graph.end() && (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= 4096)) {
+    // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
+    // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  The old
+    // graph goes once its launches are done: destroyed in flight, what it holds would stay the driver's beside the new
+    // one's until they end.
+    if (it != s->graph.end() &&
+        (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan)) {
       if (it->second.used > s->read_no) sync_stream(s);
       CK(cudaGraphExecDestroy(it->second.exec));
       s->graph_held -= it->second.bytes;
@@ -1802,7 +1808,11 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       set_drafts(s, gens[idx]);
       const bool allow_shared = (strata == kStrataAll) && s->uses_shared_prefill() && !prefill_claimed;
       if (allow_shared) prefill_claimed = true;
-      copy_for(s, strata, seq_rows, allow_shared, any_shared);  // on the sequence's stream, before the batch's waits
+      // A batch's graph is the same for every launch of its key: its copy chunks are planned at the start of the
+      // sequence's span of positions, which the key holds (copy_epoch below).
+      const int copy_epoch = s->copy_ring > 0 && strata == kStrataAll ? s->position / kCopyPrefixSpan : -1;
+      copy_for(s, strata, seq_rows, copy_epoch < 0 ? 0 : copy_epoch * kCopyPrefixSpan, allow_shared,
+               any_shared);  // on the sequence's stream, before the batch's waits
       // The batch's stream after everything on the sequence's (its rounds in flight, the uploads above).
       CK(cudaEventRecord(s->ready_ev, s->st));
       CK(cudaStreamWaitEvent(B.st, s->ready_ev, 0));
@@ -1814,7 +1824,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       bp.first.push_back(at);
       at += ps.rows;
       key.seqs[i] = {uintptr_t(s), uintptr_t(plans[idx]),
-                     (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.strata << 2) | (s->copy_dev ? 16 : 0)};
+                     (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.strata << 2) | (s->copy_dev ? 16 : 0) |
+                         ((copy_epoch + 1) << 5)};
     }
     key.cert = bp.cert;
     ++B.launched;

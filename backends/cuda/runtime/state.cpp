@@ -805,13 +805,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       if (!std::all_of(m->states.kv.begin(), m->states.kv.end(), [&](const KvSpec& k) {
             return !tiered_cache(m, k) || (k.fp8 && k.nkv == rule.nkv && k.hd == rule.hd);
           })) continue;
+      // (A rule's scan_halves started a copy's scan at half its splits; its chunks now start where each lands.)
       edge = rule.edge_host;
-      if (rule.scan_halves && m->opt.kernels.strata_mma && s->cap >= kRoundSplits * kAttnMinSplitKeys) {
-        // With all splits populated the 32-key-aligned chunk grows monotonically. At shorter lengths
-        // with fewer splits it is at most kAttnMinSplitKeys. This covers all rows of every captured round.
-        int lo;
-        attn_split_range(s->cap, kRoundSplits / 2 - 1, kRoundSplits, &lo, &s->copy_scan_end);
-      }
       break;
     }
   auto hosted = [&](int i) {
@@ -1040,8 +1035,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           b.q_bytes = qn * sizeof(uint32_t);
           b.q_group = size_t(k.nkv) * 16 * b.words * sizeof(uint32_t);
           if (hosted(i)) {
-            b.copy_slot = m->opt.kernels.stage_ahead ? copy_streamed++ % m->opt.strata_copy_slots : 0;
-            s->copy_slots = std::max(s->copy_slots, b.copy_slot + 1);
+            b.copy_hosted = true;
+            ++copy_streamed;
           } else {
             b.copy_off = s->copy_bytes;
             s->copy_bytes += 2 * b.q_span();
@@ -1050,7 +1045,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           b.kq = s->alloc<uint32_t>(qn);
           b.vq = s->alloc<uint32_t>(qn);
         }
-        if (b.copy_slot >= 0) {  // a copy in host memory keeps its grids there, staged with its codes
+        if (b.copy_hosted) {  // a copy in host memory keeps its grids there, staged with its codes
           b.kqs = s->host_alloc<__half2>(size_t(s->cap) * k.nkv);
           b.vqs = s->host_alloc<__half2>(size_t(s->cap) * k.nkv);
         } else {
@@ -1113,6 +1108,16 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       s->P_window = s->alloc<DevParams>(1);
     }
     s->kv.push_back(b);
+  }
+  if (copy_streamed > 0) {  // the copy ring: chunks of the scan's splits (copy_chunk_positions)
+    const int splits = strata_scan_splits(kRoundSplits, m->opt.kernels.strata_mma);
+    const int chunks = std::clamp(m->opt.strata_copy_chunks, 1, splits);
+    s->copy_chunk_positions = copy_chunk_positions(s->cap, splits, chunks);
+    const bool whole = s->copy_chunk_positions >= strata_positions(s->cap);
+    s->copy_chunks_cap = whole ? 1 : chunks;
+    // Two layers' copies a turn as with whole copies (stage_ahead: one a layer staged while the other is read), or
+    // twice as many chunks of a layer; without stage_ahead the attention's stream copies each chunk itself.
+    s->copy_ring = m->opt.kernels.stage_ahead ? (whole ? 1 : 2) * m->opt.strata_copy_slots : 1;
   }
   s->pool_finish();  // the stagings and the copy's device home
   s->forget_hot();

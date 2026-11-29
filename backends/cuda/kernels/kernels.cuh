@@ -15,6 +15,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "backends/cuda/kernels/block_layout.h"
@@ -1168,10 +1169,32 @@ struct RelStrata {
   const float* sink = nullptr;  // [rows, ld_sink] per-query virtual sink logit
   int ld_sink = 0;
 };
+// A low-bit copy read a chunk of the scan's key splits at a time from device buffers (a copy in host memory: the
+// session's copy ring, runtime/tiers.cpp): chunk c is splits [split[c], split[c + 1]) of the scan's
+// strata_scan_splits(slots, ...), its codes and grids `view[c]` addressed by absolute position (only the positions
+// those splits read are there).  before(c) runs on the attention's stream before the chunk's scan is launched (the
+// chunk's copy there), after(c) after it (its buffer free for another).  The scan's splits, their keys and their
+// order are the copy whole's, so are its bits (rule 4); the rest of the attention (the pairs refined) reads `kv`.
+constexpr int kStrataMaxChunks = 64;
+struct StrataChunks {
+  struct View {
+    uint32_t *kq = nullptr, *vq = nullptr;
+    __half2 *kqs = nullptr, *vqs = nullptr;
+  };
+  int n = 0;
+  int split[kStrataMaxChunks + 1] = {};
+  View view[kStrataMaxChunks] = {};
+  std::function<void(int)> before, after;
+};
+// The splits the scan of a round's strata attention takes of `slots`: the tensor-core scan all of them, the float32 one
+// (KernelOptions::strata_mma false: measurement) kAttnCoresSplits at most.
+inline int strata_scan_splits(int slots, bool mma) {
+  return mma || slots < kAttnCoresSplits ? slots : kAttnCoresSplits;
+}
 void attention_strata(const float* q, KvRef kv, const StrataScratch& scratch, int nh, int nkv, int hd, int rows,
                       float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
                       float* partial, int slots, const Launch& L, int from = 0, cudaEvent_t second_ready = nullptr,
-                      const DevParams* P_hot = nullptr, RelStrata rel = {});
+                      const DevParams* P_hot = nullptr, RelStrata rel = {}, const StrataChunks* chunks = nullptr);
 bool strata_supported(int nh, int nkv, int hd, int bits);
 int strata_words(int hd, int bits);  // 32-bit words of codes a position and head (StrataLayout)
 

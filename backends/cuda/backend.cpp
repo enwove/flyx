@@ -452,6 +452,21 @@ const std::vector<OptionSpec>& option_specs() {
                     ? "strata_copy_slots=" + std::to_string(o.strata_copy_slots)
                     : "";
        }},
+      {"strata_copy_chunks",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->strata_copy_chunks, err)) return false;
+         const int n = o->strata_copy_chunks;
+         if (n < 1 || n > kStrataMaxChunks || (n & (n - 1))) {
+           *err = key + " takes a power of two from 1 to " + std::to_string(kStrataMaxChunks);
+           return false;
+         }
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.strata_copy_chunks != def.strata_copy_chunks
+                    ? "strata_copy_chunks=" + std::to_string(o.strata_copy_chunks)
+                    : "";
+       }},
       kernel_whole_opt("stage_blocks", &KernelOptions::stage_blocks, 1),
       {"stage_window",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {

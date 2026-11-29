@@ -341,6 +341,12 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   // A prefill's windows of keys past the stagings take the two parities in turn, a small pass past them none (0074).
   std::vector<flyx_seq::StageItem> staged;
   int parity = 0;
+  // A copy in host memory: its chunks (copy_plan, made for the round's prefix by copy_for), each to a buffer of the
+  // copy ring in turn, by DMA up to the prefix (stage_dma) or by the stage kernel.  A wide round reads the copy 16 rows
+  // at a time, each copying its chunks itself (flyx_seq::copy_chunks).
+  const int dma_end = s->m->opt.stage_dma ? copy_prefix : 0;
+  int copy_items = 0;
+  if (s->copy_ring > 0) s->copy_plan.dma_end = dma_end;
   auto stage_kv = [&](int kv_idx) {
     const KvBuf& kb = s->kv[size_t(kv_idx)];
     if (kb.vk && ps.reads_cache(kb)) {
@@ -355,8 +361,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
         staged.push_back({kv_idx, false});
       }
     }
-    if (kb.kq_stage && ps.reads_copy_only(kb))
-      staged.push_back({kv_idx, true, copy_prefix, s->copy_scan_end < copy_prefix ? s->copy_scan_end : 0});
+    if (kb.copy_hosted && ps.reads_copy_only(kb) && ps.rows <= FLYX_MAX_ROWS)
+      for (int c = 0; c < s->copy_plan.n; ++c)
+        staged.push_back({kv_idx, true, dma_end, 0, -1, c, copy_items++ % s->copy_ring});
   };
   for (size_t i = begin; i < end; ++i) {
     if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i]) continue;
