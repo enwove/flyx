@@ -196,16 +196,33 @@ void cold_visit(ColdPool& pool, const ColdVisit& v) {
     left[size_t(g)].store(gate_parts, std::memory_order_relaxed);
     ready[size_t(g)].store(0, std::memory_order_relaxed);
   }
+  // A part that throws still counts and readies its expert, so no down part waits for it; the pool rethrows.
+  std::atomic<bool> failed{false};
   pool.run(n * (gate_parts + down_parts), [&](int task) {
     if (task < n * gate_parts) {
       const int g = task / gate_parts, part = task % gate_parts;
-      gu.project_columns(v.groups, g, part * kGateCols, std::min(width, (part + 1) * kGateCols), true, v.beta,
-                         v.linear_beta, v.values, v.quant, v.half, v.act);
-      // The expert's last gate|up part prepares its slots' down inputs; its down parts wait for that.
-      if (left[size_t(g)].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        for (int i = v.groups.offsets[g]; i < v.groups.offsets[g + 1]; ++i) v.prepare_down(v.groups.slots[i]);
+      auto finish = [&] {
+        // The expert's last gate|up part prepares its slots' down inputs; its down parts wait for that.
+        if (left[size_t(g)].fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        try {
+          if (!failed.load(std::memory_order_relaxed))
+            for (int i = v.groups.offsets[g]; i < v.groups.offsets[g + 1]; ++i) v.prepare_down(v.groups.slots[i]);
+        } catch (...) {
+          failed.store(true, std::memory_order_relaxed);
+          ready[size_t(g)].store(1, std::memory_order_release);
+          throw;
+        }
         ready[size_t(g)].store(1, std::memory_order_release);
+      };
+      try {
+        gu.project_columns(v.groups, g, part * kGateCols, std::min(width, (part + 1) * kGateCols), true, v.beta,
+                           v.linear_beta, v.values, v.quant, v.half, v.act);
+      } catch (...) {
+        failed.store(true, std::memory_order_relaxed);
+        finish();
+        throw;
       }
+      finish();
       return;
     }
     task -= n * gate_parts;
@@ -218,6 +235,7 @@ void cold_visit(ColdPool& pool, const ColdVisit& v) {
       std::this_thread::yield();
 #endif
     }
+    if (failed.load(std::memory_order_relaxed)) return;
     dn.project_columns(v.groups, g, part * kDownRows, std::min(dn.rows, (part + 1) * kDownRows), false, 0.f, 0.f,
                        v.act, v.down_quant, v.down_half, v.output);
   });
