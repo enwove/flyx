@@ -228,8 +228,8 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
     sum += __shfl_xor_sync(0xffffffffu, sum, 2);
     const int row = wrow0 + g + 8 * half;
     if (row >= rows) continue;
-    // a sink joins the denominator, in the scores' log2 units (exp2 of its excess over the row's maximum)
-    if (win.sinks) sum += exp2f(fminf(win.sinks[h] * 1.4426950408889634f - m[half], 126.f));
+    // a sink joins the denominator, in the scores' log2 units (exp2 of its excess over the row's maximum, one rounding)
+    if (win.sinks) sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
     const float inv = sum > 0.f ? 1.f / sum : 0.f;
 #pragma unroll
     for (int n = 0; n < NT; ++n)
@@ -525,7 +525,7 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
     const int row = wrow0 + g + 8 * half;
     const bool live = row < rows;
     if (!out.q8 && !live) continue;
-    if (live && win.sinks) sum += exp2f(fminf(win.sinks[h] * 1.4426950408889634f - m[half], 126.f));
+    if (live && win.sinks) sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
     const float inv = sum > 0.f ? 1.f / sum : 0.f;
     float v[NT][2];
 #pragma unroll
@@ -932,7 +932,8 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
     sum += __shfl_xor_sync(0xffffffffu, sum, 2);
     const int row = wrow0 + g + 8 * half;
     if (row >= rows) continue;
-    if (win.sinks) sum += exp2f(fminf(win.sinks[h] * 1.4426950408889634f - m[half], 126.f));  // as k_flash_prefill
+    if (win.sinks)  // as k_flash_prefill
+      sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
     const int ve = ve_get(ve_pack, half);
     const float vback = FP8 && ve != kGqaVeUnset ? pow2_f32(ve - kGqaPTop) : 1.f;
     const float inv = (sum > 0.f ? 1.f / sum : 0.f) * vback;

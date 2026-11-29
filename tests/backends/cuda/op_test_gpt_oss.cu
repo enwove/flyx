@@ -808,6 +808,12 @@ void test_gpt_oss() {
     attention_case(64, 8, 64, 100, 96, 32, 160, sinks, kPrefills, 37);
     attention_case(64, 8, 64, 300, 96, 128, 128 + 96, sinks, kPrefills, 41);
     attention_case(64, 8, 64, 200, 96, 0, 0, sinks, kPrefills, 29);
+    // the tiny model's heads (4 of 32 over 2: the per-head kernel), its window of 8 over a ring and the full layers'
+    // keys: passes split 8 rows off a warp's 16 (every row in the other half of its fragments) and off the key tiles
+    for (int split : {40, 37}) {
+      attention_case(4, 2, 32, 300, 96, 0, 0, sinks, kPrefills, split);
+      attention_case(4, 2, 32, 300, 96, 8, 8 + 96, sinks, kPrefills, split);
+    }
   }
   // The prefill kernel at gpt-oss's heads in passes of whole blocks of 128 rows past many keys: the loop of the tiles
   // its blocks see whole and the other loop give a row the same bits.
