@@ -156,7 +156,7 @@ private:
   std::filesystem::path profile_;
   uint64_t fingerprint_ = kFingerprintSeed;
   size_t requests_ = 0;
-  unsigned sole_requests_ = 0;  // saturates at two while the same session remains the only one open
+  unsigned sole_requests_ = 0;  // consecutive requests started at quiescence, saturated at two
   bool profiles_enabled_ = false, has_prior_ = false, warm_start_ = false, user_started_ = false;
   std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   std::mutex mutex_;

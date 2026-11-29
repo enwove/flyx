@@ -585,7 +585,6 @@ void ExpertAddressSpace::open() {
     pending_ = false;
   }
   ++sessions_;
-  sole_requests_ = 0;
 }
 
 void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
@@ -598,7 +597,6 @@ void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
   } catch (...) {
     failed_ = true;
   }
-  sole_requests_ = 0;
 }
 
 void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
@@ -609,8 +607,8 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
     std::lock_guard lock(mutex_);
     if (failed_) throw std::runtime_error("mapped expert placement failed");
     user_started_ = true;
-    // A server opens its pool lazily. Its first session may still become a shared placement.
-    if (sessions_ == 1) sole_requests_ = std::min(sole_requests_ + 1, 2u);
+    // Idle sessions do not contribute routes. Overlapping requests share the histogram.
+    sole_requests_ = requests_ == 0 ? std::min(sole_requests_ + 1, 2u) : 0;
     ++requests_;
     return;
   }
