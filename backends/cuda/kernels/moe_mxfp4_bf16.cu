@@ -345,7 +345,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
     for (int q = 0; q < WQ; ++q) {
       if (WC % NTH == 0 || tid + q * NTH < WC) {
         const bool ok = wu[q] < n_s;
-        cp_async16(S.w + wdst[q], W + size_t(wsrc[q] + uint32_t(ok ? u0 : 0)) * 16, ok);
+        cp_async16(S.w + wdst[q], W + size_t(ok ? wsrc[q] + uint32_t(u0) : wsrc[q] - uint32_t(wu[q])) * 16, ok);
       }
     }
     if (s4) {
@@ -353,7 +353,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
       for (int q = 0; q < SQ; ++q) {
         if (SC % NTH == 0 || tid + q * NTH < SC) {
           const bool ok = su[q] < n_s;
-          cp_async4(S.s + sdst[q], D + ssrc[q] + uint32_t(ok ? u0 : 0), ok);
+          cp_async4(S.s + sdst[q], D + (ok ? ssrc[q] + uint32_t(u0) : ssrc[q] - uint32_t(su[q])), ok);
         }
       }
     } else {
