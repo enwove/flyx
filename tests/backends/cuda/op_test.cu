@@ -92,9 +92,10 @@ int main(int argc, char** argv) {
   {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384; a small filter's a round's
      // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
      // holds them (test_fused_producers takes the other layout too)
-    // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM
+    // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
+    // gpt_oss's takes the whole of it for its passes
     const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_rel_attention &&
-                       filtered_test != test_inkling2_loop_ctrl;
+                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
     static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);

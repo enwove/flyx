@@ -935,8 +935,8 @@ __global__ void __launch_bounds__(128)
 
 // The column sets of 8 a block of the MMA kernel takes: a wider block stages its tile's rows once for more columns.
 // MXFP4: 8 (1024 threads; its units decode within the 64 registers that leaves; gpt-oss-20b's 145-token prefill pass
-// on an RTX PRO 6000, 28 -> 21 ms, 2 -> 4 -> 8 sets 437 -> 381 -> 291 us an expert GEMM); the other types 2, whose
-// units spill at 64 registers.
+// on an RTX PRO 6000: 21 ms against 28 with 2 sets, an expert GEMM 291 us against 381 with 4 and 437 with 2); the other
+// types 2, whose units spill at 64 registers.
 template <class F>
 constexpr int kMoeMmaCT = std::is_same_v<F, FMXFP4> ? 8 : 2;
 

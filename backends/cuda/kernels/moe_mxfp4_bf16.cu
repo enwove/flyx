@@ -1,14 +1,15 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// MXFP4 experts with bf16 inputs (FLYX_ACT_BF16, gpt-oss's experts as vLLM runs them) on the bf16 tensor cores:
-// mma.sync m16n8k16, A the inputs rounded once to bf16 (k_moe_stage_mxfp4_bf16), B the experts' e2m1 codes times their
+// MXFP4 experts with bf16 inputs (FLYX_ACT_BF16, gpt-oss's experts as vLLM runs them) on the bf16 tensor cores
+// (mma.sync m16n8k16): the inputs rounded once to bf16 (k_moe_stage_mxfp4_bf16), the experts' e2m1 codes times their
 // blocks' scales (exact in bf16), float32 sums.
 //
-// Tasks of 16 or 32 rows of one expert (moe_mxfp4_bm: 32 where the experts average more than 14 rows), column sets of
-// 8 columns of 4 warps; spans of 16 units of K (a unit a GGML block of 32 values), the rows, the weights and their
-// scales staged in shared memory a span ahead (cp.async), warp wi of a set its units 4 wi .. 4 wi + 3 of each span:
-// one float32 sum a lane, MMA after MMA in K's order, then the four warps' sums in a fixed tree.  Every row gets the
-// same MMAs in the same order whatever other rows its task holds and whichever task size: the same bits at every row
-// count (rounds and passes take these kernels alike).
+// Rounds (1..16 rows, and wide rounds' 17..64: k_moe_mxfp4_bf16_mma), A the rows and B the weights: tasks of 16 or 32
+// rows of one expert (moe_mxfp4_bm: 32 where the experts average more than 14 rows), column sets of 8 columns of 4
+// warps; spans of 16 units of K (a unit a GGML block of 32 values), the rows, the weights and their scales staged in
+// shared memory a span ahead (cp.async), warp wi of a set its units 4 wi .. 4 wi + 3 of each span: one float32 sum a
+// lane, MMA after MMA in K's order, then the four warps' sums in a fixed tree.  Every row gets the same MMAs in the
+// same order whatever other rows its task holds and whichever task size: the same bits at every row count.  Prefill
+// passes (more than FLYX_MAX_ROWS rows) take the swap-AB kernels below (k_moe_mxfp4_bf16_pass), bits of their own.
 //
 // A unit's 16 bytes: byte b's low nibble value b, its high nibble value b + 16.  Lane t4 takes bytes 4 t4 .. 4 t4 + 3
 // of its column's block, eight codes whose bf16 pairs (mxfp4x8_to_bf16) are values (4 t4 + i, 4 t4 + 16 + i),
@@ -405,8 +406,8 @@ __global__ void __launch_bounds__(32 * WM, MINB)
         a[mt][0][0] = pa[0], a[mt][0][1] = pb[0], a[mt][0][2] = pa[1], a[mt][0][3] = pb[1];
         a[mt][1][0] = pa[2], a[mt][1][1] = pb[2], a[mt][1][2] = pa[3], a[mt][1][3] = pb[3];
       }
-      // groups of up to 4 n8 tiles: the unit's first MMA of each, then its second (no MMA right after the one it waits
-      // on; the same order an output)
+      // groups of up to 4 n8 tiles: the unit's first MMA of each, then its second, GRP MT - 1 MMAs between the two of
+      // an accumulator (none where GRP MT is 1: the 32-row tasks' instance of one n8 tile); the same order an output
       constexpr int GRP = NA <= 4 ? NA : NA % 4 == 0 ? 4 : 3;
       const int xo = xl + 16 * ((4 * u + t4) ^ xsw);
 #pragma unroll

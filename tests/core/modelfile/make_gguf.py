@@ -14,7 +14,9 @@
   LoRA adapter for them as Hugging Face PEFT saves one (peft_quant/)
 * the tiny Qwen3.5 with its matrices quantized (tiny_q8.gguf: the block types
   of 32 weights, mixed, as its matrices are 64 and 128 wide)
-* a tiny gpt-oss in MXFP4 and Q8_0 and the same in float32, with transformers' tokens for them (tiny_gpt_oss.py)
+* a tiny gpt-oss in MXFP4 and Q8_0, the same in float32 and at gpt-oss's head dimension, 64, with transformers'
+  tokens for them (tiny_gpt_oss.py), and golden_test's prompts for the last (golden_gpt_oss_plain.json: held to its
+  own plain decoding)
 """
 from __future__ import annotations
 
@@ -748,6 +750,16 @@ def main(out):
     dflash2_ggufs(out)
     tiny_gpt_oss.write(out)
     tiny_gpt_oss.write(out, quant=False, stem="gpt_oss_f32")
+    tiny_gpt_oss.write(out, stem="gpt_oss_hd64", hd=64)
+    # golden_test's prompts for tiny_gpt_oss_hd64.gguf (golden_test ASSET_DIR cuda gpt_oss_plain ...): its default 8-bit
+    # inputs round more coarsely than transformers' cases' margins absorb, so the file is held to its own plain
+    # decoding, its tree rounds of more than 16 rows included; not after a prompt's long pass, whose kernels round
+    # apart from a round's (own_through_passes)
+    golden = json.loads((out / "golden_gpt_oss_hd64.json").read_text(encoding="utf-8"))
+    cases = [{"prompt": c["prompt"]} for c in golden["cases"]]
+    (out / "golden_gpt_oss_plain.json").write_text(json.dumps({"eos": golden["eos"], "plain_only": True,
+                                                               "own_through_passes": False, "cases": cases}),
+                                                   encoding="utf-8")
     print("wrote GGUF model, tokenizer and independent quantization fixtures")
 
 

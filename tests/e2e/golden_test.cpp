@@ -785,17 +785,19 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
   flyx_seq_layout seven = e->kv_layout();
   seven.method_arg = 7;
   check(e->api()->seq_size(e->bmodel(), &seven, &size) != 0, "auto with a copy of 7 bits: refused, switch or not");
-  // What to expect apart from the backend's own say (strata_supported, which auto and an explicit strata both read):
-  // of the models this runs on, only the tiny Llama's attention (MiniCPM5-1B's: 8 query heads a KV head of 128) has
-  // no strata kernels.
+  // What to expect apart from the backend's own say (strata_supported and the copy's sinks, which auto and an explicit
+  // strata both read): of the models this runs on, the tiny Llama's attention (MiniCPM5-1B's: 8 query heads a KV head
+  // of 128) has no strata kernels, and the tiny gpt-oss's has sinks, which the copy's kernels do not take.
   bool kernels = true;
   const flyx_model_desc& d = e->model().desc();
   for (int i = 0; i < d.n_blocks; ++i)
     if (const flyx_block& b = d.blocks[i];
-        b.kind == FLYX_BLOCK_ATTN && b.attn.head_dim == 128 && b.attn.n_heads == 8 * b.attn.n_kv)
+        b.kind == FLYX_BLOCK_ATTN &&
+        ((b.attn.head_dim == 128 && b.attn.n_heads == 8 * b.attn.n_kv) || b.attn.sinks >= 0))
       kernels = false;
   check(no_switch != kernels, kernels ? "a model strata has kernels for: auto switches"
-                                     : "the tiny Llama (no strata kernels): auto takes no switch");
+                                     : "a model strata has no kernels for (the tiny Llama's heads, gpt-oss's sinks): "
+                                       "auto takes no switch");
   EngineOptions strata = o;
   strata.kv_method = "strata";
   std::string why;
@@ -4110,6 +4112,10 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
           std::string("default K/V cache: ") +
               (llama ? "binary16 on a Llama" : roomy ? "binary16 with room" : "FP8 on a Qwen3"));
   }
+  // A file held to its own plain decoding is held to it after a prompt's pass of more than 16 rows too, but where its
+  // golden file says its passes round apart from its rounds ("own_through_passes": false: the tiny gpt-oss, whose
+  // 8-bit inputs on the pass kernels give other bits than a round's, numerics.md), so that a near tie parts them.
+  const bool own_through_passes = g.value("own_through_passes", true);
   for (const auto& c : g["cases"]) {
     auto prompt = c["prompt"].get<std::vector<int32_t>>();
     Session sp(plain.get());
@@ -4156,7 +4162,9 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     Session fresh(plain.get());
     init_checked(fresh);
     check(o.tokens == gen(fresh, p4, 16).tokens, "edited prompt: reused session == fresh session");
-    {  // the prompt and the reference's first 40 tokens in one pass of more than 16 rows, then its last 8 tokens
+    if (own && !own_through_passes) {
+      std::printf("  --   a prompt in one pass of more than 16 rows: its own tokens not held (passes round apart)\n");
+    } else {  // the prompt and the reference's first 40 tokens in one pass of more than 16 rows, then its last 8 tokens
       const int at = N - 8;
       auto p5 = prompt;
       p5.insert(p5.end(), want.begin(), want.begin() + at);

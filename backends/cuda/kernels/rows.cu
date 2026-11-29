@@ -166,8 +166,8 @@ __global__ void __launch_bounds__(512) k_rmsnorm_spread(const float* x, int ldx,
 // rmsnorm_split writes them, without reading the rows again: a block of 256 threads a row, the sums 4 columns a thread
 // (their row kept in shared memory), then k_rmsnorm's sums and put_q8's groups as its 512 threads make them, thread t
 // those of its threads t and t + 256; the down rows, read once, loaded evict-first.  RTX PRO 6000, gpt-oss-20b's passes
-// of 8192 rows: k_moe_weighted_sum and k_rmsnorm 396 + 82 us -> 389 us (the down rows loaded as usual: 421 us; a
-// block of 512 threads, k_rmsnorm's own: 444 us).
+// of 8192 rows: 389 us, against 396 + 82 for k_moe_weighted_sum and k_rmsnorm apart, 421 with the down rows loaded as
+// usual, 444 with a block of 512 threads (k_rmsnorm's own).
 constexpr int kSumNormTop = 8, kSumNormThreads = 256;
 __global__ void __launch_bounds__(kSumNormThreads, 4)
     k_moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,

@@ -1180,8 +1180,9 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   if (qsa) qsa_flush(*qsa, kv, s->P, 0, qsa_copies ? R : 0, st);
   // A pass's attention on the kernel for heads of 64 on binary16 caches (gpt-oss's) makes q from the projection's rows
   // itself, by the rows' rotary factors attn_prep leaves in qbuf, and writes the out projection's 8-bit rows itself
-  // (FlashForms).  A 16K-token prompt's layer on 8192 rows: attn_prep 229 -> 24 us, k_stage_q8's 85 us gone, the
-  // attention 4.90 -> 4.74 ms.
+  // (FlashForms).  RTX PRO 6000, gpt-oss-20b, a 16K-token prompt's layer on 8192 rows: attn_prep 24 us leaving the
+  // factors against 229 writing q (k_attn_prep), no k_stage_q8 (85 us), the attention 4.74 ms against 4.90 reading q
+  // and writing float32 rows.
   const bool forms_take =
       fused && !ps.round && a.index_state < 0 && attention_takes_forms(kb.ref(), hd, R, a.window, L);
   FlashForms forms;
@@ -1308,8 +1309,10 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
     return;
   }
-  // The attention writes the out projection's input itself: in bf16 for weights that take no 8-bit inputs, in 8 bits
-  // for those that do where it takes FlashForms; else float32, which the out projection's GEMM stages.
+  // The attention writes the out projection's input itself where split_out puts it: for weights that take no 8-bit
+  // inputs (a round's three bf16 parts, a pass's rows in bf16 or, where the scratch keeps them for NVFP4 inputs, in
+  // float32), in 8 bits for those that do where it takes FlashForms; else float32 rows, which the out projection's GEMM
+  // stages.
   forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs();
   const bool split = (fused && !a.w_out.q8_inputs() && !a.lora) || forms.q8;
   if (ps.reads_cache(kb)) {
@@ -2947,10 +2950,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                          ? reinterpret_cast<bf16*>(rv.b.moe_act)
                          : nullptr;
     // The activations staged for the down GEMM by the gate|up GEMM: a pass's on MXFP4 experts with MXFP8 or 8-bit inputs
-    // (fused, one gate|up matrix, both GEMMs' experts so: the same bits as staging them; values and scales under a
-    // third of moe_act)
+    // (fused, one gate|up matrix, both GEMMs' experts so and in one of the two formats, else each GEMM stages its own:
+    // the same bits as staging them; values and scales under a third of moe_act)
+    const auto mxfp8_pass = [](const ExpertMat& w) { return w.blk.mxfp8 || w.blk.mxfp8_q8; };  // MXFP8 in a pass
     uint8_t* act8 = fused && !f.separate_gate_up && moe_mxfp4_act8_staged(f.gate_up, R, L) &&
-                            moe_mxfp4_act8_staged(f.down, R, L)
+                            moe_mxfp4_act8_staged(f.down, R, L) && mxfp8_pass(f.gate_up) == mxfp8_pass(f.down)
                         ? reinterpret_cast<uint8_t*>(rv.b.moe_act)
                         : nullptr;
     // The hybrid cold experts through the mapped pages (not with the gathered copies of every expert): the gate|up

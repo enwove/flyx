@@ -9,11 +9,16 @@
 // A block: BM rows x BN columns, WM x WN warps of 16 MI rows x 8 NI columns; spans of SU blocks of K in NS stages:
 // the rows (int8 [M][K]) and the weights' codes (int8 [N][K]) by cp.async, 16-byte chunks of a row swizzled by its
 // row (chunk c at c ^ (r & 7)) so ldmatrix reads them without bank conflicts; the row scales by cp.async and the
-// weight scales loaded, converted to float32 and stored, both in the order a thread reads its own (one vector load a
-// block).  A span's copies go in three parts, each before one of blocks 0..2 of the span before it (all at once after
-// the barrier, they filled the load queues and held back the fragments' loads).  At 8192 rows the pass reads L2 at
+// weight scales loaded, converted to float32 and stored, both where a thread reads its own of a block of K together
+// (its 2 MI row scales and 2 NI weight scales, in 16-byte loads).  A span's copies go out in three parts while the
+// span before it is read, part p between block p's fragment loads and its MMAs (p = 0..2): issued at once after the
+// wait for a stage, they fill the load queues ahead of the fragments' loads.  The stages are handed over by mbarriers
+// (MBAR, sm_90 on: a thread waits for a stage's copies to land and for its readers to be done with it) or by a barrier
+// a span; the launcher takes the mbarriers from sm_90 on, the tests either; the same arithmetic, the same bits.  RTX
+// PRO 6000, gpt-oss-20b's QKV (N 5120, K 2880) and O (N 2880, K 4096) projections: at 8192 rows the pass reads L2 at
 // about 80% of its throughput, so the tile is the most the registers hold (512 threads, 124 registers; 256 x 128
-// spills).
+// spills); the mbarriers 5 to 12% faster than a barrier a span at 4096 to 16384 rows.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -28,15 +33,6 @@ namespace flyx::cuda {
 namespace {
 
 constexpr int kQ8Window = 256;  // k_gemm_blocks_q8's window: runs start at multiples of it
-
-// Stages hand over by mbarriers from sm_90 on (mbarrier.try_wait): a thread waits for a stage's copies to land and
-// for its readers to be done with it, not for every warp at a barrier a span (5 to 12% faster at 4096..16384 rows,
-// RTX PRO 6000).  Below sm_90, a barrier a span.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-constexpr bool kMbar = false;
-#else
-constexpr bool kMbar = true;
-#endif
 
 template <int BM, int BN, int NS, int SU>
 struct Q8PassSmem {
@@ -105,10 +101,15 @@ __device__ __forceinline__ void lds_floats(const float* p, float* v) {
   }
 }
 
-template <int BM, int BN, int WM, int WN, int NS, int SU>
+template <int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR>
 __global__ void __launch_bounds__(32 * WM * WN)
     k_gemm_q8_0_pass(const int8_t* A, const float* d_a, const int8_t* __restrict__ W, const uint16_t* __restrict__ D,
                      int N, int K, float* y, int ldy, int M, int accumulate, int runs) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+  if constexpr (MBAR) {  // mbarrier.try_wait is sm_90's: the launcher takes this kernel from sm_90 on alone
+    __trap();
+  } else {
+#endif
   constexpr int NTH = 32 * WM * WN, MI = BM / (16 * WM), NI = BN / (8 * WN), CH = SU * 2, ROW = SU * 32;
   static_assert(MI >= 1 && NI >= 2 && NI % 2 == 0, "the tile");
   static_assert(CH % 8 == 0, "a row's chunks in groups of 8 (the swizzle)");
@@ -246,7 +247,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
   const int da_at = wm * 16 * MI + g * 2 * MI, fw_at = wn * 8 * NI + t * 2 * NI;
   const uint32_t full0 = smem0 + uint32_t(offsetof(S_t, full)), empty0 = smem0 + uint32_t(offsetof(S_t, empty));
 
-  if constexpr (kMbar) {  // full: each thread's copies and its weight scales (2 NTH arrivals); empty: NTH readers
+  if constexpr (MBAR) {  // full: each thread's copies and its weight scales (2 NTH arrivals); empty: NTH readers
     if (tid == 0) {
 #pragma unroll
       for (int k = 0; k < NS; ++k) mbar_init(full0 + 8 * k, 2 * NTH), mbar_init(empty0 + 8 * k, NTH);
@@ -261,7 +262,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
 #pragma unroll
       for (int part = 0; part < 3; ++part) stage_part(p, part);
     }
-    if constexpr (kMbar) {
+    if constexpr (MBAR) {
       if (p < spans) {
         mbar_arrive_copies(full0 + 8 * p);
         store_fw(p);
@@ -273,7 +274,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
     }
   }
   for (int j = 0; j < spans; ++j) {
-    if constexpr (kMbar) {
+    if constexpr (MBAR) {
       mbar_wait(full0 + 8 * (j % NS), (j / NS) & 1);
     } else {
       cp_async_wait<NS - 2>();
@@ -315,23 +316,23 @@ __global__ void __launch_bounds__(32 * WM * WN)
 #pragma unroll
     for (int s = 0; s < SU; ++s) {
       if (s < n_s) load(s);
-      if constexpr (kMbar) {
+      if constexpr (MBAR) {
         if (s == SU - 1) mbar_arrive(empty0 + 8 * (j % NS));  // this span's stage read
         if (s == 0 && jn < spans && jn >= NS) mbar_wait(empty0 + 8 * kn, (jn / NS - 1) & 1);  // kn's readers done
       }
       if (s < 3 && jn < spans) stage_part(jn, s);
-      if constexpr (kMbar) {
+      if constexpr (MBAR) {
         if (s == 2 && jn < spans) mbar_arrive_copies(full0 + 8 * kn);
       }
       if (s < n_s) compute();
-      if constexpr (kMbar) {
+      if constexpr (MBAR) {
         if (s == 2 && jn < spans) {
           store_fw(jn);
           mbar_arrive(full0 + 8 * kn);
         }
       }
     }
-    if constexpr (!kMbar) {
+    if constexpr (!MBAR) {
       cp_async_commit();
       if (jn < spans) store_fw(jn);
     }
@@ -340,12 +341,15 @@ __global__ void __launch_bounds__(32 * WM * WN)
       run_end = run_end_unit(++run + 1);
     }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+  }
+#endif
 }
 
-template <int BM, int BN, int WM, int WN, int NS, int SU>
+template <int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR>
 void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, int runs, const Launch& L) {
   using S_t = Q8PassSmem<BM, BN, NS, SU>;
-  auto* kernel = k_gemm_q8_0_pass<BM, BN, WM, WN, NS, SU>;
+  auto* kernel = k_gemm_q8_0_pass<BM, BN, WM, WN, NS, SU, MBAR>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
   if (!ready) throw std::runtime_error("gemm_q8_0_pass: the device refused its shared memory");
   const Scratch& sc = scratch(L);
@@ -358,13 +362,20 @@ void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accu
 }  // namespace
 
 bool gemm_q8_0_pass_takes(const BlockMat& W, int K, int rows) {
-  // narrow matrices leave its tiles' columns idle (200 columns at 600 rows: twice k_gemm_blocks_q8's time)
+  // narrow matrices leave its tiles' columns idle (RTX PRO 6000, 200 columns at 600 rows: twice k_gemm_blocks_q8's
+  // time); K % 64 == 0, the shapes it is measured and tested at (its copies take any whole blocks of 32: 16-byte rows,
+  // scales one by one)
   return W.q8 && W.dtype == FLYX_DT_GGML_Q8_0 && rows >= kQ8_0PassRows && W.rows >= 1024 && K % 64 == 0;
 }
 
-void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
-  const int runs = gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
-  launch_cfg<128, 128, 4, 4, 2, 4>(W, K, y, ldy, rows, accumulate, runs, L);
+void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L, int mbar,
+                    int runs) {
+  const bool mb = mbar < 0 ? sm90_or_newer() : mbar != 0;
+  if (mb && !sm90_or_newer()) throw std::runtime_error("gemm_q8_0_pass: stages handed over by mbarriers need sm_90");
+  const int n_runs = runs > 0 ? std::min(runs, (K + kQ8Window - 1) / kQ8Window)
+                              : gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
+  if (mb) launch_cfg<128, 128, 4, 4, 2, 4, true>(W, K, y, ldy, rows, accumulate, n_runs, L);
+  else launch_cfg<128, 128, 4, 4, 2, 4, false>(W, K, y, ldy, rows, accumulate, n_runs, L);
 }
 
 }  // namespace flyx::cuda

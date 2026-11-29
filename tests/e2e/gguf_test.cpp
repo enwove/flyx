@@ -350,15 +350,16 @@ void packed(const std::string& dir, const std::string& backend) {
 }
 
 // gpt-oss (tests/core/modelfile/tiny_gpt_oss.py): the tiny model as llama.cpp lays it out, with its experts in MXFP4
-// and its attention in Q8_0, and the same in float32.  With exact inputs (every linear's input rounded as its format
-// does, binary16 pairs for GGML blocks) both give transformers' tokens on every golden case (cases far from a tie in
-// the next token and in every router's k-th expert): its biases, sinks, sliding windows (8 positions, a ring past
-// them), YaRN rotary, routing and clamped expert activation, through prefill passes of up to 16 and 64 rows.  The file
-// as the real model ships it, with the default 8-bit inputs (a coarser rounding than the golden cases' margins
-// absorb): prompt lookup's rounds give plain decoding's tokens, greedy and seeded, and on CUDA the unfused kernels
-// the fused ones' and, teacher forced, the float64 backend's next token at all but at most four of 24 places.
+// and its attention in Q8_0, the same in float32, and the same at gpt-oss's head dimension (64).  With exact inputs
+// (every linear's input rounded as its format does, binary16 pairs for GGML blocks) each gives transformers' tokens on
+// every golden case (cases far from a tie in the next token and in every router's k-th expert): its biases, sinks,
+// sliding windows (8 positions, a ring past them), YaRN rotary, routing and clamped expert activation, through
+// prefill passes of up to 16 and 64 rows.  The file as the real model ships it, with the default 8-bit inputs (a
+// coarser rounding than the golden cases' margins absorb): prompt lookup's rounds give plain decoding's tokens,
+// greedy and seeded, and on CUDA the unfused kernels the fused ones' and, teacher forced, the float64 backend's next
+// token at all but at most four of 24 places.
 void gpt_oss(const std::string& dir, const std::string& backend) {
-  for (const std::string stem : {"gpt_oss", "gpt_oss_f32"}) {
+  for (const std::string stem : {"gpt_oss", "gpt_oss_f32", "gpt_oss_hd64"}) {
     std::ifstream f(dir + "/golden_" + stem + ".json");
     const json golden = json::parse(f);
     const std::string path = dir + "/tiny_" + stem + ".gguf";
@@ -764,44 +765,54 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
   return true;
 }
 
-// gpt-oss and numerics.md K: a prompt's last row gets the same logits, bit for bit, whichever passes of more than 16
-// rows prefilled it (prefill_align 1: starting anywhere): one pass of 700 rows, 300 then 400 (the router's float32
-// linear in passes on either side of 384 rows), 37 then 663 (the sliding window's key tiles off its pass's start), in
-// each mode of the experts' inputs.
+// gpt-oss and numerics.md K and F: a prompt's last row gets the same logits, bit for bit, whichever passes of more than
+// 16 rows prefilled it (prefill_align 1: starting anywhere), and with fusion=0: one pass of 700 rows, 300 then 400, 37
+// then 663 (the sliding window's key tiles off its pass's start), and one pass of the generic regions, in each mode of
+// the experts' inputs; on the tiny gpt-oss and on the one of heads of 64, whose passes take the CUDA backend's kernels
+// for gpt-oss's heads (the attention making q from the rows' rotary factors attn_prep's pass kernel leaves, and the out
+// projection's 8-bit rows).
 void gpt_oss_passes(const std::string& dir, const std::string& backend) {
   std::vector<int32_t> prompt(700);
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
-  for (const std::string act : {"", "bf16", "mxfp8", "mxfp8/q8"}) {
-    std::string why;
-    auto e = engine(dir + "/tiny_gpt_oss.gguf", backend, {.prefill_chunk = 1024, .max_ctx = 1024, .activations = act},
-                    &why);
-    if (!e) {
-      std::printf("  skip tiny gpt_oss passes, activations %s: %s\n", act.c_str(), why.c_str());
-      continue;
-    }
-    const auto* api = e->api();
-    const size_t vocab = size_t(e->model().desc().vocab);
-    auto last_logits = [&](size_t split) {
-      Session s(e.get());
-      std::string err;
-      flyx_gen_params g{};
-      g.top_p = 1.f;
-      flyx_round_result rr{};
-      std::vector<float> z(vocab);
-      const bool ok = s.init(&err) && (split == 0 || prefill_span(*e, s, prompt, 0, split, split)) &&
-                      api->prefill(e->prefill_plan(), s.seq(), prompt.data() + split, int32_t(prompt.size() - split),
-                                   &g) == 0 &&
-                      api->read(s.seq(), &rr) == 0 && api->logits(s.seq(), 0, z.data()) == 0;
-      if (!ok) z.clear();
-      return z;
-    };
-    const auto one = last_logits(0);
-    for (size_t split : {size_t(300), size_t(37)}) {
-      const auto two = last_logits(split);
-      check(!one.empty() && two.size() == one.size() && std::memcmp(two.data(), one.data(), one.size() * 4) == 0,
-            "tiny gpt_oss" + (act.empty() ? std::string() : ", activations " + act) + ": prefill as passes of " +
-                std::to_string(split) + " and " + std::to_string(prompt.size() - split) +
-                " rows, the last row's logits are one pass's bits");
+  for (const std::string stem : {"gpt_oss", "gpt_oss_hd64"}) {
+    const std::string path = dir + "/tiny_" + stem + ".gguf";
+    for (const std::string act : {"", "bf16", "mxfp8", "mxfp8/q8"}) {
+      std::string why;
+      auto e = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .activations = act}, &why);
+      const std::string what = "tiny " + stem + (act.empty() ? std::string() : ", activations " + act);
+      if (!e) {
+        std::printf("  skip %s passes: %s\n", what.c_str(), why.c_str());
+        continue;
+      }
+      auto unfused = backend == "cpu_ref" ? nullptr
+                                          : engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024,
+                                                                   .options = "fusion=0", .activations = act});
+      auto last_logits = [&](Engine& en, size_t split) {
+        const auto* api = en.api();
+        Session s(&en);
+        std::string err;
+        flyx_gen_params g{};
+        g.top_p = 1.f;
+        flyx_round_result rr{};
+        std::vector<float> z(size_t(en.model().desc().vocab));
+        const bool ok = s.init(&err) && (split == 0 || prefill_span(en, s, prompt, 0, split, split)) &&
+                        api->prefill(en.prefill_plan(), s.seq(), prompt.data() + split,
+                                     int32_t(prompt.size() - split), &g) == 0 &&
+                        api->read(s.seq(), &rr) == 0 && api->logits(s.seq(), 0, z.data()) == 0;
+        if (!ok) z.clear();
+        return z;
+      };
+      const auto one = last_logits(*e, 0);
+      auto same = [&](const std::vector<float>& z) {
+        return !one.empty() && z.size() == one.size() && std::memcmp(z.data(), one.data(), one.size() * 4) == 0;
+      };
+      for (size_t split : {size_t(300), size_t(37)})
+        check(same(last_logits(*e, split)), what + ": prefill as passes of " + std::to_string(split) + " and " +
+                                                std::to_string(prompt.size() - split) +
+                                                " rows, the last row's logits are one pass's bits");
+      if (unfused)
+        check(same(last_logits(*unfused, 0)), what + ": prefill with fusion=0, the last row's logits are the fused "
+                                                     "regions' bits");
     }
   }
 }

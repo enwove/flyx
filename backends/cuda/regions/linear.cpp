@@ -47,8 +47,8 @@ void gemm_on_glu(const Lin& W, int N, int K, float* y, int ldy, int rows, bool a
 // Control projections read exact weights and float32 inputs in rounds of any width and in prefill passes of 16 rows
 // or fewer (linear_f32), and where they have 64 outputs or fewer in passes of any length too (linear_f32_pass: its own
 // order of sums, the same at every pass length).  The tensor-core GEMM's tiles of 64 rows leave the GPU all but idle on
-// so few outputs (gpt-oss-20b's router of 32 experts at 145 rows: 48 -> 15 us a layer, its routing after it 50 -> 8 us,
-// RTX PRO 6000).  Longer passes of the others use the usual bf16 GEMM (gemm below).
+// so few outputs (gpt-oss-20b's router of 32 experts at 145 rows, RTX PRO 6000: 15 us a layer against 48 on the tensor
+// cores, its routing after it 8 us against 50).  Longer passes of the others use the usual bf16 GEMM (gemm below).
 bool gemm_takes_f32(const Lin& W, int N, int rows, const Launch& L) {
   return (W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows || N <= 64);
 }

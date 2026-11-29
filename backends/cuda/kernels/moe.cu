@@ -2669,6 +2669,10 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
         W.n_experts > sc->max_experts || top_k > sc->max_top_k)
       throw std::runtime_error("moe_gate_up: MXFP8 inputs on MXFP4 experts with the MoE scratch alone");
     const int chunk = std::max(1, sc->chunk_rows);
+    // act8 a chunk at a time: each chunk's scales from a 4-byte word, as the down pass reads them
+    if (act8 && rows > chunk && size_t(chunk) * size_t(top_k) * size_t(I / 32) % 4)
+      throw std::runtime_error("moe_gate_up: MXFP8 inputs staged for the down GEMM in chunks whose scales start off "
+                               "4-byte words");
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
@@ -2865,6 +2869,10 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
     if (W.blk.dtype != FLYX_DT_GGML_MXFP4 || !has_down)
       throw std::runtime_error("moe_down: MXFP8 inputs on MXFP4 experts with the MoE scratch alone");
     const int chunk = std::max(1, sc->chunk_rows);
+    // act8 a chunk at a time: each chunk's scales from a 4-byte word, as the pass kernel reads them
+    if (act8 && rows > chunk && size_t(chunk) * size_t(top_k) * size_t(K / 32) % 4)
+      throw std::runtime_error("moe_down: MXFP8 inputs staged by the gate|up GEMM in chunks whose scales start off "
+                               "4-byte words");
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
       if (sc->stage_elems < size_t(M) * size_t(K)) throw std::runtime_error("moe_down: MXFP8 rows past the scratch");
