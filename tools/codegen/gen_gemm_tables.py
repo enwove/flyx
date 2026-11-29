@@ -33,14 +33,17 @@ A table may also serve the GPUs of an architecture that have no table of their
 own: ``architectures = ["8.9"]``, compute capabilities, each in one table at most
 . A GPU's own table, matched by its name, comes first.
 
-A table may also say how kernels launch on its GPU: ``pdl = true``, programmatic
-dependent launch unless the backend's options say otherwise (a
-table that inherits takes its parent's unless it says).  It never changes the
-bits: a kernel reads what the one before wrote only after waiting for it.  And
-where the 1..16-row GEMMs' input planes start in a session's round set when
-every projection is NVFP4 (those GEMMs read the high plane alone):
-``nvfp4_planes_kib = 16``, KiB into the round set's scratch, inherited the same
-way, else 0 (lay_out in kernels/common/launch.cu).  Neither changes a bit.
+A table may also say how kernels launch on its GPU, each unless the backend's
+options say otherwise (a table that inherits takes its parent's unless it
+says): ``pdl = true``, programmatic dependent launch; ``skinny_l1 = true``, the
+1..16-row bf16 GEMM's blocks keep of an SM's shared memory only what the
+blocks the SM holds need, the rest of it is L1.  Neither changes the bits: a
+kernel reads what the one before wrote only after waiting for it, and the
+carveout changes no instruction.  And where the 1..16-row GEMMs' input planes
+start in a session's round set when every projection is NVFP4 (those GEMMs read
+the high plane alone): ``nvfp4_planes_kib = 16``, KiB into the round set's
+scratch, inherited the same way, else 0 (lay_out in kernels/common/launch.cu);
+it changes no bit either.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
@@ -122,6 +125,9 @@ MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "
 MT_PARTS = {"bf16_rows": 3, "bf16_draft": 1}
 MT_ROWS = (17, 64)
 DRAFT_KEYS = ("nt", "unroll")  # a bf16_draft rule's: its chunks are K's, its parts 1
+# How kernels launch on a table's GPU (KernelOptions of these names): true or false, a table's own, else the nearest
+# inherited table's that says, else off.
+LAUNCH_FLAGS = ("pdl", "skinny_l1")
 # A drafting pass's K partition: 8 chunks, 16 from K = 4096, so that a warp has 8 spans of 32 or more where K has them
 # (at 32 rows MiniCPM5-1B's down GEMM, K = 4608, takes 27% longer in 8 chunks, its GEMMs over K = 1536
 # and 2048 3 to 10% longer in 16).
@@ -705,19 +711,21 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("enum : unsigned {")
     out += [f"  kFamily{''.join(w.capitalize() for w in f.split('_'))} = {1 << i}u," for i, f in enumerate(FAMILIES)]
     out.append("};")
-    out.append("// pdl: kernels launch as programmatic dependents on this GPU unless the options say otherwise;")
+    out.append("// How kernels launch on this GPU unless the options say otherwise: pdl, as programmatic dependents;")
+    out.append("// skinny_l1, the 1..16-row bf16 GEMM with the least shared memory carveout that keeps its occupancy;")
     out.append("// nvfp4_planes_kib: an NVFP4 stack's round set has its planes that far into its scratch (lay_out)")
     out.append("struct Sku { const char* name; const char* const* devices; int n_devices; int parent; unsigned families; "
-               "bool pdl; int nvfp4_planes_kib; };")
+               + " ".join(f"bool {f};" for f in LAUNCH_FLAGS) + " int nvfp4_planes_kib; };")
     for i, (n, devs, _, _, _) in enumerate(skus):
         lst = ", ".join('"' + x.replace('"', '\\"') + '"' for x in devs) or "nullptr"
         out.append(f"inline const char* const kDevices{i}[] = {{{lst}}};")
     has = {sku: sum(1 << i for i, f in enumerate(FAMILIES) if f in fam) for sku, fam in families}
     out.append("inline const Sku kSkus[] = {")
-    out += [f'    {{"{n}", kDevices{i}, {len(devs)}, {p}, {has.get(i, 0)}u, {"true" if pdl else "false"}, {kib}}},'
-            for i, (n, devs, p, pdl, kib) in enumerate(skus)]
+    out += [f'    {{"{n}", kDevices{i}, {len(devs)}, {p}, {has.get(i, 0)}u, '
+            + ", ".join("true" if v else "false" for v in flags) + f", {kib}}},"
+            for i, (n, devs, p, flags, kib) in enumerate(skus)]
     if not skus:
-        out.append('    {"none", nullptr, 0, -1, 0u, false, 0},')
+        out.append('    {"none", nullptr, 0, -1, 0u, ' + ", ".join("false" for _ in LAUNCH_FLAGS) + ", 0},")
     out.append("};")
     out.append(f"inline constexpr int kSkuCount = {len(skus)};")
     out.append("// The table of a GPU that has none of its own, by its compute capability (major * 10 + minor).")
@@ -905,12 +913,13 @@ def main(argv=None) -> int:
         if t.get("inherit") and t["inherit"] not in names:
             raise SystemExit(f"{path}: inherits unknown sku {t['inherit']!r}")
         parent = names.index(t["inherit"]) if t.get("inherit") else -1
-        if not isinstance(t.get("pdl", False), bool):
-            raise SystemExit(f"{path}: pdl takes true or false, not {t['pdl']!r}")
+        for flag in LAUNCH_FLAGS:
+            if not isinstance(t.get(flag, False), bool):
+                raise SystemExit(f"{path}: {flag} takes true or false, not {t[flag]!r}")
         kib = t.get("nvfp4_planes_kib")
         if kib is not None and (isinstance(kib, bool) or not isinstance(kib, int) or not 0 <= kib <= 1024):
             raise SystemExit(f"{path}: nvfp4_planes_kib takes KiB from 0 to 1024, not {kib!r}")
-        skus.append((t["sku"], list(t.get("devices", [])), parent, t.get("pdl"), kib))
+        skus.append((t["sku"], list(t.get("devices", [])), parent, tuple(t.get(f) for f in LAUNCH_FLAGS), kib))
         sku_archs.append(table_arch(path, t))
         sid = len(skus) - 1
         for arch in t.get("architectures", []):
@@ -933,16 +942,19 @@ def main(argv=None) -> int:
                 raise SystemExit(f"the tables' inherit chain from {skus[sid][0]} goes round")
             seen.add(s)
             s = skus[s][2]
-    # A table's own pdl and nvfp4_planes_kib, else the nearest inherited table's that says, else off (0).
+    # Each launch flag and nvfp4_planes_kib: a table's own, else the nearest inherited table's that says, else off (0).
     resolved = []
-    for name, devs, parent, pdl, kib in skus:
-        s = parent
-        while pdl is None and s >= 0:
-            pdl, s = skus[s][3], skus[s][2]
+    for name, devs, parent, flags, kib in skus:
+        values = []
+        for i, v in enumerate(flags):
+            s = parent
+            while v is None and s >= 0:
+                v, s = skus[s][3][i], skus[s][2]
+            values.append(bool(v))
         s = parent
         while kib is None and s >= 0:
             kib, s = skus[s][4], skus[s][2]
-        resolved.append((name, devs, parent, bool(pdl), kib or 0))
+        resolved.append((name, devs, parent, tuple(values), kib or 0))
     skus = resolved
     families.append((-1, defaults))
 

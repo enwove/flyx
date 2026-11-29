@@ -190,6 +190,8 @@ bool gemm_tuning_compiled_for(int tuning, int cc) {
 
 bool gemm_tuning_pdl(int tuning) { return tuning >= 0 && tables::kSkus[tuning].pdl; }
 
+bool gemm_tuning_skinny_l1(int tuning) { return tuning >= 0 && tables::kSkus[tuning].skinny_l1; }
+
 size_t gemm_tuning_nvfp4_planes_at(int tuning) {
   return tuning >= 0 ? size_t(tables::kSkus[tuning].nvfp4_planes_kib) << 10 : 0;
 }

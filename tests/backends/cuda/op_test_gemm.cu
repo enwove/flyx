@@ -77,6 +77,32 @@ void test_gemm() {
     std::printf("  %-4s skinny: a row's result does not depend on the row count or the configuration\n",
                 same ? "ok" : "FAIL");
     g_fail += !same;
+    // Every compiled configuration at every row count, with the driver's shared memory carveout and with the least
+    // that keeps the blocks an SM (option skinny_l1, a GPU's table): the dispatch's bits.  The carveout changes no
+    // instruction; switching it back and forth sets it each time.
+    KernelOptions least_carveout;
+    least_carveout.skinny_l1 = true;
+    Launch l1 = TL;
+    l1.opt = &least_carveout;
+    float* dy = dev<float>(size_t(16) * N);
+    int checked = 0, wrong = 0;
+    for (int rows = 1; rows <= 16; ++rows) {
+      gemm_skinny(dx, K, dw, N, K, d16, N, rows, false, TL);
+      const Vec want = down(d16, size_t(rows) * N);
+      for (int cfg = 0; cfg < kSkinnyConfigs; ++cfg) {
+        if (!gemm_skinny_cfg_compiled(cfg, rows, false)) continue;
+        for (const Launch* on : {&l1, &TL}) {
+          CK(cudaMemset(dy, 0xFF, size_t(rows) * N * 4));
+          gemm_skinny_cfg(cfg, dx, K, dw, N, K, dy, N, rows, false, *on);
+          ++checked;
+          wrong += down(dy, size_t(rows) * N) != want;
+        }
+      }
+    }
+    CK(cudaGetLastError());
+    std::printf("  %-4s skinny: every configuration and row count, either carveout (skinny_l1), the same bits "
+                "(%d of %d differ)\n", wrong == 0 && checked > 0 ? "ok" : "FAIL", wrong, checked);
+    g_fail += wrong != 0 || checked == 0;
   }
 }
 

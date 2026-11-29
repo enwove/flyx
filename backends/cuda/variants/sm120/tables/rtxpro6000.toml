@@ -19,6 +19,15 @@ inherit = "rtx5090"
 # 428.3 from the page's start; at 7 drafts 412.5 and 412.5.  The L40S, H100 and A100 ran these shapes as fast or
 # faster from the page's start as from 2 to 96 KiB on (their tables say none).
 nvfp4_planes_kib = 192
+# The 1..16-row bf16 GEMM with the least shared memory carveout that keeps its blocks an SM: 32 KB of the SM's 128 for
+# 16 warps of nt = 1 (64 under the driver's default), 64 KB at nt = 2 (100), the rest L1, where the blocks find the rows
+# they all read (else a few L2 slices serve them, as the rows' addresses fall).  2026-11-29, driver 620.70.06, CUDA
+# 13.4, a round set's planes first in its arena, plane_gap(K) apart: `cuda_bench place 12288` on Gemma 4 E2B's bf16
+# GEMMs, the worst of 8 placements of the rows: gate|up 12288x1536 at 8 rows 26.9 -> 26.0 us, down 1536x6144
+# 25.9 -> 18.4, at 16 rows 34.1 -> 31.8 and 35.7 -> 29.9; at 1 row the same; none of E2B's or E4B's 31 shapes more than
+# 1% slower at any placement.  E2B BF16 with its assistant (GSM8K, the engine's widths and prompt lookup): 726 -> 754
+# tok/s against option skinny_l1=0, the same tokens.
+skinny_l1 = true
 
 [[gemm]]  # qwen3-8b attention q|k|v
 format = "bf16"

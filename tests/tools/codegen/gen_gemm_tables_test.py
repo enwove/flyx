@@ -22,6 +22,7 @@ gen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gen)
 CANDIDATES = os.path.join(ROOT, "backends/cuda/variants/candidates.toml")
 INF = 2**31 - 1
+NO_FLAGS = ", ".join("false" for _ in gen.LAUNCH_FLAGS)  # a kSkus entry's launch flags, none set
 
 # A GPU with rules of its own for rounds and for the runs of K, and a second GPU of the same chip that inherits them.
 OWN = """
@@ -71,9 +72,9 @@ check(text is not None, "a table with rules of its own generates", err)
 if text:
     skus = entries(text, "kSkus")
     round_bit, runs_bit = 1 << list(gen.FAMILIES).index("blocks_round"), 1 << list(gen.FAMILIES).index("blocks_q8_runs")
-    check(skus[0] == f'{{"a", kDevices0, 1, -1, {round_bit | runs_bit}u, false, 0}}',
+    check(skus[0] == f'{{"a", kDevices0, 1, -1, {round_bit | runs_bit}u, {NO_FLAGS}, 0}}',
           "the GPU's table says which families it has", skus[0])
-    check(skus[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
+    check(skus[1] == f'{{"b", kDevices1, 1, 0, 0u, {NO_FLAGS}, 0}}',
           "the GPU that inherits has none of its own and names its parent", skus[1])
     rounds = entries(text, "kBlocksRound")
     own = [r for r in rounds if r.startswith("{0,")]
@@ -153,14 +154,29 @@ if text:
     rule = [r for r in entries(text, "kBlocksRound") if r.startswith("{0, -1, 9, 16,")]
     check(bool(rule and rule[0].endswith(", -1, 3}")), "its rule runs kernel 3", rule)
 
-# Programmatic dependent launch by GPU: a table's own, else the one it inherits, else off.
+# How kernels launch by GPU (programmatic dependent launch, the 1..16-row GEMM's carveout), each flag on its own: a
+# table's own, else the one it inherits, else off.
+def launch_flags(text):
+    """Each sku's launch flags, in gen.LAUNCH_FLAGS order, from its kSkus entry (they end it, but for the
+    nvfp4_planes_kib after them)."""
+    n = len(gen.LAUNCH_FLAGS)
+    return [tuple(s.rstrip("}").split(", ")[-n - 1:-1]) for s in entries(text, "kSkus")]
+
+
 text, err = generate({"a": 'sku = "a"\npdl = true\n', "b": 'sku = "b"\ninherit = "a"\n',
                       "c": 'sku = "c"\ninherit = "a"\npdl = false\n', "d": 'sku = "d"\n'})
 check(text is not None, "tables that say pdl generate", err)
 if text:
-    pdl = [s.rsplit(", ", 2)[1] for s in entries(text, "kSkus")]
+    pdl = [f[gen.LAUNCH_FLAGS.index("pdl")] for f in launch_flags(text)]
     check(pdl == ["true", "true", "false", "false"],
           "pdl: the table's own, the inherited one, an inheriting table's own, none", pdl)
+text, err = generate({"a": 'sku = "a"\nskinny_l1 = true\n', "b": 'sku = "b"\ninherit = "a"\npdl = true\n',
+                      "c": 'sku = "c"\ninherit = "b"\nskinny_l1 = false\n', "d": 'sku = "d"\npdl = true\n'})
+check(text is not None, "tables that say skinny_l1 generate", err)
+if text:
+    got = launch_flags(text)
+    check(got == [("false", "true"), ("true", "true"), ("true", "false"), ("true", "false")],
+          "skinny_l1 apart from pdl: the table's own, the inherited one, an inheriting table's own, none", got)
 
 # Where an NVFP4 stack's round set has its planes, by GPU: a table's own, else the one it inherits, else none (0).
 text, err = generate({"a": 'sku = "a"\nnvfp4_planes_kib = 16\n', "b": 'sku = "b"\ninherit = "a"\n',
@@ -280,7 +296,7 @@ if text and base:
                   f"{{0, FLYX_DT_GGML_IQ2_S, 1, {INF}, {moe[(1, 2)]}}}", f"{{0, -1, 1, {INF}, {original}}}"],
           "the GPU's MoE rules: its type's in order, then the original tiles for every type", own)
     moe_bit = 1 << list(gen.FAMILIES).index("moe_gate_up")
-    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {moe_bit}u, false, 0}}',
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {moe_bit}u, {NO_FLAGS}, 0}}',
           "the GPU's table says it has the family", entries(text, "kSkus")[0])
     check(entries(base, "kMoeGateUp")[-1] == f"{{-1, -1, 1, {INF}, {original}}}",
           "the defaults end with the original tiles for every type", entries(base, "kMoeGateUp")[-1])
@@ -360,6 +376,7 @@ refusals = {
     "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
+    "skinny_l1 that is not true or false": ("skinny_l1 = 1\n", "skinny_l1 takes true or false"),
     "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),
     "a drafting rule that names its chunks": (
