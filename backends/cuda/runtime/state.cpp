@@ -548,7 +548,11 @@ size_t kv_row_bytes(const KvSpec& k) { return size_t(k.nkv) * k.hd * (k.fp8 ? 1 
 // stagings on the device (as large as one's host part): a cache alone of its size would save no device memory.  A
 // drafter's stays on the device: its draft steps read it a row at a time.
 bool tiered_cache(const flyx_bmodel* m, const KvSpec& k) {
-  // a head dim without tensor-core kernels (512) has no windowed prefill (attn_windows): on the device
+  // Head dim 512 (Gemma 4's global layers) stays on the device: Gemma 4's assistant reads those caches in its draft
+  // steps a row at a time, at the position before the round's (stage_before(kb, -1, 1)), which a cache in tiers does
+  // not take (stage-ahead stages a pass's own rows and refuses others; without it each step restages the host
+  // part), and no whole-model test runs a cache of 512 in tiers.  k_flash_prefill512 keeps its windows of keys
+  // (FlashWindow, attn_windows'), whose bits op_test checks, for when these caches go to tiers.
   if (k.layers != 1 || k.draft || k.window > 0 || k.sparse || !attention_head_dim(k.hd)) return false;
   int n = 0;
   for (const KvSpec& o : m->states.kv)
