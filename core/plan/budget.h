@@ -57,6 +57,8 @@ struct Budget {
   std::string copy_note;
   int declined_pair_host_rows = 0;  // exact host rows before AUTO's switch in a feasible but declined pair
   int declined_pair_copies = 0;     // low-bit copies more in host memory in a feasible but declined pair
+  // FLYX_KV_AUTO: where layout.strata_from, the load's switch, came from (freeze_auto_switch); "" before it.
+  std::string switch_note;
   // True when account() returned false due to insufficient device memory (not a non-OOM backend error).
   bool oom = false;
 };
@@ -77,6 +79,9 @@ struct KvTiers {
   int method = FLYX_KV_READ_ALL, method_arg = 0;  // how rounds read the K/V (flyx_seq_layout)
   bool gpu_paged = false;  // Windows pages the GPU's memory unseen (os::gpu_memory_paged, WSL2): reserve 832 MiB
   bool allow_auto_exact = true;  // a locked AUTO switch must survive placement and retries
+  // The switch every layout placed from these tiers takes (flyx_seq_layout::strata_from): 0 the open's, as before
+  // the load freezes one; then a literal position (freeze_auto_switch), the same in every placement tried.
+  int strata_from = FLYX_STRATA_INHERIT;
 };
 
 // The host memory kv_ram's auto leaves to the system and other programs, of a machine with `total_ram` bytes: a
@@ -140,43 +145,6 @@ int copy_words(int head_dim, int bits);
 // 2, 3 and 4 bits hold exactly this.  0: no such cache.
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
 
-// Each low-bit copy a session of `model` keeps, its bytes a position (copy_position_bytes' layout), in the order of
-// the model's states: one for each cache in tiers, the target's full-attention K/V of one layer that two or more caches
-// of its row's size share (as the CUDA backend tiers them: not a drafter's, a sliding window's, or sparse attention's,
-// whose indexer reads it).  Empty for bits outside 2 to 4.  A backend whose strata kernels do not take the model's
-// attention keeps no copy, and reads every position exactly whatever the switch.
-std::vector<uint64_t> copy_layers(const flyx_model_desc& model, int bits);
-
-// Their bytes a position together, at most `copy_gpu` of them (--kv-copy-gpu; -1: every one): the smallest, host
-// memory taking the largest first (auto_switch).
-uint64_t copies_position_bytes(const flyx_model_desc& model, int bits, int copy_gpu = -1);
-
-// FLYX_KV_AUTO's switch under automatic placement (Engine::load's auto_from): how many positions of the plain
-// target's K/V (kv_bytes each) `room` bytes of the GPU hold, read exactly.  Where all `ctx` positions fit, as many as
-// fit, past the context: no switch.  Where they do not, the session spills and keeps the low-bit copies of `ctx`
-// positions (`layers`: copy_layers' bytes a position) on the GPU before any K/V position, as tiered() places them: every
-// copy where they fit, else the fewest in host memory that leave room (the largest first: every architecture's
-// copies are of one size), the rest of the room the K/V's; with --kv-copy-gpu N (copy_gpu), N copies on the GPU.  So
-// the switch is where such a session's GPU part ends once its fixed state is counted (which `room` leaves out), and
-// not past it: rows before the switch read every position exactly, those in host memory over the bus every round
-// (Qwen3.8-27B: 33 MB a round for every 1,000 of them, ~1.3 ms on an RTX 5060 Ti's PCIe 5.0 x8).  A spilled session's
-// switch is kMaxAutoSwitch at most, wherever its room would read more exactly.  INT32_MAX at most; INT32_MAX (no
-// switch) where a position's K/V has no size.
-int auto_switch(uint64_t room, uint64_t kv_bytes, const std::vector<uint64_t>& layers, int ctx, int copy_gpu = -1);
-
-// The latest switch auto_switch gives a context that spills.  Past it, rows read through the copy even where every
-// position's K/V is on the GPU: exact attention over that many positions is slower than the copy's scan.  Measured on
-// an RTX 5090, Inkling-2-Mini at 1M: plain rounds -14% at 150k, -29% at 300k; DSpark's rounds of up to 8 rows -50% and
-// -71%.  A context that fits whole keeps every position exact, however long (no copy).  --backend-opt strata_from=N,
-// --kv-gpu N and --kv-method exact|strata choose their own switch.
-constexpr int kMaxAutoSwitch = 131072;
-
-// The context the switch sizes the copies at where the load may fit a shorter one than `ctx` (--ctx max, or no
-// --ctx): the longest that `device` bytes of the GPU and `host` bytes of host memory hold with a K/V of kv_bytes and
-// low-bit copies of copy_bytes a position, at most `ctx`; copies of positions no session will have would move the
-// switch earlier for nothing.
-int held_context(uint64_t device, uint64_t host, uint64_t kv_bytes, uint64_t copy_bytes, int ctx);
-
 // A low-bit copy in host memory crosses the bus whole every round past the switch; a copy the backend keeps only for
 // speed (flyx_memory_info::speed: the head's) saves a part of a round.  Whether `speed` bytes more room would keep
 // fewer of budget.layout's copies in host memory, the layout placed again as account() placed it, and a copy's
@@ -186,12 +154,23 @@ constexpr uint64_t kCopyRoundFloor = 128ull << 20;
 bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
                         uint64_t speed, uint64_t copy_round);
 
-// Try to fit two sessions at the context and attention precision account() selected for one.
-// The model and workspace are already charged to the ledger.
-// With preserve_placement (sessions the engine decides, not --sessions), keep the single-session layout if the pair
-// would spill more rows read before AUTO's switch (declined_pair_host_rows) or keep more layers' low-bit copies in host
-// memory (declined_pair_copies): each is read over the bus every round, and a second full-context session only pays
-// under two long conversations at once.
+// FLYX_KV_AUTO's switch for the load: one position, frozen in budget->layout.strata_from (and tiers->strata_from, for
+// the placements tried after it) before any session or second session, so that every session of the load, plain,
+// drafted, short or restored, reads the same rows exactly.  account() placed the session with the switch the open
+// set (the engine's compatibility estimate): that placement is kept where it is wholly exact on the GPU, the user
+// set the GPU's part (tiers.gpu) or no K/V may go to host memory.  Else the session's placement with the copy (any
+// switch before the context) is asked of the backend (FLYX_STRATA_ADVISE), which recommends a switch for it; that
+// switch is placed as a fixed position, and the backend asked again for the placement it gave: the same answer is
+// the switch.  Another answer is placed once more; a second miss, or a placement that does not fit the budget,
+// keeps account()'s.  Only placements are tried: no lease moves.
+void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget);
+
+// Try to fit two sessions at the context, attention precision and switch account() and freeze_auto_switch selected
+// for one.  The model and workspace are already charged to the ledger.  With preserve_placement (sessions the
+// engine decides, not --sessions), keep the single-session layout if the pair would read more positions before AUTO's
+// switch past its GPU part, over the bus (declined_pair_host_rows), or keep more layers' low-bit copies in host
+// memory (declined_pair_copies): each crosses the bus every round, and a second full-context session only pays under
+// two long conversations at once.
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
                         const ResourceLedger& ledger, Budget* budget, bool preserve_placement = false);
 

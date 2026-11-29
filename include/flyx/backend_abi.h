@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 58u
+#define FLYX_BACKEND_ABI_VERSION 59u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1056,7 +1056,8 @@ typedef struct {
   int32_t vision_device;        /* flyx_vision_device (ABI 44; 0 = disk) */
   int32_t vision_quant;         /* flyx_vision_quant (ABI 44; 0 = q8) */
   int32_t draft_weights;        /* flyx_draft_weights (ABI 48; 0 = auto) */
-  /* ABI 48: use this target-only position as AUTO's default switch on every layout. An explicit backend
+  /* ABI 48: use this target-only position as AUTO's default switch on every layout (ABI 59: every layout whose
+   * strata_from is 0), and since ABI 59 as the latest switch FLYX_STRATA_ADVISE recommends. An explicit backend
    * switch still wins. A zero-initialized direct caller retains layout-dependent AUTO. */
   int32_t lock_auto_from, auto_from;
   int32_t ple_placement;
@@ -1072,6 +1073,10 @@ typedef struct {
   uint64_t min_runtime_bytes;     /* minimum non-weight device overhead (context, workspace, tiny KV/graphs) */
   uint64_t comfort_margin_bytes;  /* headroom above weights + min_runtime to keep full auto drafter precision */
   uint64_t target_kv_bytes_per_position; /* resident exact target K/V, including scales, before placement (ABI 48) */
+  /* ABI 59: the target's sliding-window K/V a position below its windows' length, which target_kv_bytes_per_position
+   * leaves out (a window's cache is a ring of fixed size past it).  FLYX_KV_AUTO's compatibility switch counts it as
+   * the estimate did before. */
+  uint64_t window_kv_bytes_per_position;
   int32_t vision_device;                 /* resolved flyx_vision_device for this estimate (ABI 48) */
   int32_t ple_placement;                 /* resolved table placement, AUTO when no PLE table (ABI 56) */
 } flyx_load_estimate;
@@ -1108,19 +1113,30 @@ typedef struct flyx_seq flyx_seq;
 #define FLYX_KV_STRATA 1
 /* Exact where it costs nothing, the copy where exact would be slower (ABI 29): a round's row at a
  * position below the switch reads every position, as FLYX_KV_READ_ALL; at the switch or past it, as FLYX_KV_STRATA.
- * The backend picks the switch: where its exact attention, reading the positions past the device's part over the
- * bus, would get slower than the copy's; a session whose every position is below it keeps no copy.  The switch is a
- * position, never a time, so drafts do not change the output.  method_arg: the copy's bits (0: 2). */
+ * The layout's strata_from sets the switch (ABI 59), else the open's or the backend's own; a session whose every
+ * position is below it keeps no copy.  The switch is a position, never a time, so drafts do not change the output.
+ * method_arg: the copy's bits (0: 2). */
 #define FLYX_KV_AUTO 2
 /* copy_host (ABI 30): of the low-bit copies of the caches in host memory (FLYX_KV_STRATA, FLYX_KV_AUTO),
  * how many are in host memory too, each read through a device staging that a round fills while the layers before
  * the copy's attention run; 0: every copy on the device. */
+/* strata_from (ABI 59): FLYX_KV_AUTO's switch for this sequence, the first position a round's row reads through the
+ * copy.  0: the switch the open set (flyx_open_options::auto_from) or the backend's own, as before ABI 59, so a
+ * layout written without the field keeps its meaning; N > 0: position N (N >= max_ctx: every position exact, no
+ * copy); -1: position 0, every row through the copy; -2 (FLYX_STRATA_ADVISE): the switch the backend recommends for
+ * this layout, which seq_size reports in flyx_seq_size::strata_from without creating anything, for the engine to
+ * pass back as a literal; below -2: refused.  A backend option naming the switch outranks every value here.  Other
+ * methods ignore the field. */
+#define FLYX_STRATA_INHERIT 0
+#define FLYX_STRATA_AT_ZERO (-1)
+#define FLYX_STRATA_ADVISE (-2)
 typedef struct {
   int32_t max_ctx;
   int32_t device_positions;
   int32_t method; /* FLYX_KV_READ_ALL, FLYX_KV_STRATA (ABI 28) or FLYX_KV_AUTO (ABI 29) */
   int32_t method_arg;
   int32_t copy_host;
+  int32_t strata_from; /* ABI 59 */
 } flyx_seq_layout;
 
 /* What a sequence of a layout takes: device and host bytes (device: its round graphs among them, as seq_bytes's, ABI

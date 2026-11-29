@@ -506,22 +506,66 @@ bool strata_takes(const flyx_bmodel* m, int bits) {
   return true;
 }
 
+// FLYX_KV_AUTO's advice (FLYX_STRATA_ADVISE), its two bounds: the earlier one is the switch.
+//
+// Resident: the latest switch a layout's every position on the device takes.  Exact attention over many positions
+// is slower than the copy's scan even with all of them on the device (RTX 5090, Inkling-2-Mini at 1M: plain rounds
+// 14% slower at 150k than through the copy, 29% at 300k; DSpark's rounds of up to 8 rows 50% and 71%), and where
+// it starts to lose is a measurement of the GPU, the shapes and the rounds, none of which is here yet.  Until it is,
+// the switch the open locked (flyx_bmodel::auto_from: the engine's compatibility estimate, as before ABI 59), and
+// none without one.  Measured per-SKU cost profiles are what replace this function.
+int resident_switch(const flyx_bmodel* m, const flyx_seq_layout*) {
+  return m->auto_from >= 0 ? m->auto_from : INT32_MAX;
+}
+
+// The host: a row before the switch reads every position, those past the device's part over the bus every round
+// (Qwen3.8-27B: 33 MB for every 1,000 positions, ~1.3 ms on PCIe 5.0 x8), so no later than the device's part.  A
+// device part shorter than kAutoExactFloor still keeps the first kAutoExactFloor positions exact (the context, if
+// shorter): a short conversation reads them over the bus for as long as it is short (136 MB a round at 4,096 on the
+// 27B, ~5 ms) and keeps exact attention's output.  The device holding every position: no bound.
+constexpr int kAutoExactFloor = 4096;
+int host_switch(const flyx_seq_layout* l) {
+  const int ctx = std::max(0, l->max_ctx);
+  const int dev = std::clamp(l->device_positions, 0, ctx);  // INT32_MAX: every position on the device
+  if (dev >= ctx) return ctx;
+  return dev >= kAutoExactFloor ? dev : std::min(ctx, kAutoExactFloor);
+}
+
+int advise_switch(const flyx_bmodel* m, const flyx_seq_layout* l) {
+  return std::min(resident_switch(m, l), host_switch(l));
+}
+
 }  // namespace
 
-// The layout's method for the sequence: exact, strata with a low-bit copy of 2 to 4 bits, or exact
-// below a switch and strata past it. The engine sets the switch before preflight. Direct ABI callers
-// can leave it at the layout default. A session whose every position is exact keeps no copy, and so does one of
-// a model whose attention strata's kernels do not take (MiniCPM5-1B's 8 query heads a KV head): exact is the
-// method auto has left.
+// The layout's method for the sequence: exact, strata with a low-bit copy of 2 to 4 bits, or exact below a switch
+// and strata past it.  FLYX_KV_AUTO's switch, the first match of: a backend option's strata_from (the user's); the
+// layout's strata_from (ABI 59: a position, -1 for 0, FLYX_STRATA_ADVISE for advise_switch's); the switch the open
+// locked; the device's part plus kStrataHostExact.  seq_size and seq_new_in both take it from here, so a session
+// built from the layout a size was asked for has the same switch, stagings and bytes.  A session whose every position
+// is exact keeps no copy, and so does one of a model whose attention strata's kernels do not take (MiniCPM5-1B's 8
+// query heads a KV head): exact is the method auto has left.
 bool take_method(const flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq* s) {
   if (!layout) return false;
+  if (layout->strata_from < FLYX_STRATA_ADVISE) return false;  // no such switch
   if (layout->method == FLYX_KV_READ_ALL) return true;
   const int bits = layout->method_arg ? layout->method_arg : 2;
   if (bits < 2 || bits > 4) return false;  // the copy's bits, asked for whether auto then keeps a copy or not
   if (layout->method == FLYX_KV_AUTO) {
-    const int asked = m->opt.kernels.strata_from;
-    const long long past = (long long)std::max(0, layout->device_positions) + kStrataHostExact;
-    const int from = asked >= 0 ? asked : int(std::min<long long>(INT32_MAX, past));
+    int from = 0;
+    if (const int user = m->opt.kernels.strata_from; user >= 0) {
+      from = user;
+    } else if (layout->strata_from > 0) {
+      from = layout->strata_from;
+    } else if (layout->strata_from == FLYX_STRATA_AT_ZERO) {
+      from = 0;
+    } else if (layout->strata_from == FLYX_STRATA_ADVISE) {
+      from = advise_switch(m, layout);
+    } else if (m->auto_from >= 0) {
+      from = m->auto_from;
+    } else {
+      const long long past = (long long)std::max(0, layout->device_positions) + kStrataHostExact;
+      from = int(std::min<long long>(INT32_MAX, past));
+    }
     if (from >= layout->max_ctx || !strata_takes(m, bits)) return true;
     s->strata_from = from;
   } else if (layout->method != FLYX_KV_STRATA) {

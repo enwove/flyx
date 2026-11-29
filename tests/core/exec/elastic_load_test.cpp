@@ -5,6 +5,7 @@
 // error message mentions VRAM), and Gate 4 bit-identical greedy outputs across every degraded tier.
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -46,7 +47,6 @@ std::string g_active_dw;
 std::string g_opaque_options;
 int g_vision_device = 0, g_vision_quant = 0;
 uint64_t g_file_bytes = 0, g_kv_row_bytes = 0;
-uint64_t g_copies = 0;  // the plain target's low-bit copies, bytes a position (plan::copies_position_bytes)
 std::vector<std::pair<int, int>> g_target_options;
 enum class Refusal { none, lower, size };
 Refusal g_refusal = Refusal::none;
@@ -59,6 +59,16 @@ uint64_t g_mem_workspace = 0;
 uint64_t g_seq_per_ctx_bytes = 0;
 uint64_t g_oom_raise_floor = 0;
 int g_seq_new_calls = 0;
+// A strata-capable backend under the cpu_ref one (ABI 59, FLYX_KV_AUTO): its switch a backend option's
+// (strata_from=N among the options the engine passes), else the layout's (a position; -1: 0; FLYX_STRATA_ADVISE: the
+// GPU part, at least kFloor positions, no later than the open's), else the open's (g_lock); a session with a switch
+// before its context keeps copies of g_copy_bytes a position on the device.  Off: cpu_ref's own (every position
+// exact, no switch).
+bool g_strata = false;
+int g_lock = -1;
+uint64_t g_copy_bytes = 0;
+int g_advice_calls = 0;
+std::vector<flyx_seq_layout> g_seq_layouts;  // the layouts sessions were made of (seq_new_in)
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -119,6 +129,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   for (int i = 0; i < desc->n_weights; ++i)
     if (auto* t = desc->weights[i].t) g_file_bytes += t->nbytes;
   g_target_options.emplace_back(opts->kv_fp8, opts->lock_auto_from ? opts->auto_from : -1);
+  g_lock = opts->lock_auto_from ? opts->auto_from : -1;
   const int32_t dw = opts ? opts->draft_weights : FLYX_DRAFT_WEIGHTS_AUTO;
   g_seen_dw.push_back(dw);
   g_opaque_options = opts->options;
@@ -194,6 +205,34 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     out->host = uint64_t(std::max(layout->max_ctx - std::max(dev_pos, 0), 0)) * g_seq_per_ctx_bytes;
   }
   if (!rc && g_auto_switch >= 0 && layout->method == FLYX_KV_AUTO) out->strata_from = g_auto_switch;
+  if (!rc && g_strata) {
+    constexpr int kFloor = 1024;
+    const int ctx = layout->max_ctx, dev = std::clamp(layout->device_positions, 0, ctx);
+    out->device_positions = dev;  // the part priced (cpu_ref reports every position, a host backend's)
+    out->host_mapped = uint64_t(ctx - dev) * g_seq_per_ctx_bytes;
+    int from = ctx;
+    if (layout->method == FLYX_KV_STRATA) {
+      from = 0;
+    } else if (layout->method != FLYX_KV_AUTO) {
+      from = ctx;
+    } else if (const auto at = g_opaque_options.find("strata_from="); at != std::string::npos) {
+      from = std::atoi(g_opaque_options.c_str() + at + 12);
+    } else if (layout->strata_from > 0) {
+      from = layout->strata_from;
+    } else if (layout->strata_from == FLYX_STRATA_AT_ZERO) {
+      from = 0;
+    } else if (layout->strata_from == FLYX_STRATA_ADVISE) {
+      ++g_advice_calls;
+      const int host = dev >= ctx ? ctx : dev >= kFloor ? dev : std::min(ctx, kFloor);
+      from = std::min(g_lock >= 0 ? g_lock : INT32_MAX, host);
+    } else {
+      from = g_lock >= 0 ? g_lock : dev;
+    }
+    const bool copy = from < ctx;
+    out->strata_from = copy ? from : ctx;
+    out->copies = copy ? 2 : 0;
+    if (copy) out->device += g_copy_bytes * uint64_t(ctx);
+  }
   return rc;
 }
 
@@ -218,6 +257,7 @@ int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** ou
   }
   const int rc = g_backend->seq_new_in(m, layout, out);
   if (rc) g_err = g_backend->last_error();
+  if (!rc) g_seq_layouts.push_back(*layout);
   return rc;
 }
 
@@ -254,6 +294,11 @@ void reset_hooks() {
   g_refusal = Refusal::none;
   g_seen_dw.clear();
   g_active_dw.clear();
+  g_strata = false;
+  g_lock = -1;
+  g_copy_bytes = 0;
+  g_advice_calls = 0;
+  g_seq_layouts.clear();
 }
 
 void set_vram(uint64_t total, uint64_t free, uint64_t reserve_floor = 0) {
@@ -334,10 +379,6 @@ int main(int argc, char** argv) {
     if (!plain.load(model, eo, &err)) { check(false, err); return 1; }
     ref_tokens = tokens(plain);
     check(ref_tokens.size() == 12, "plain reference generated 12 tokens");
-    // The low-bit copies of a position (2 bits) a session of the plain target keeps once its context spills: the
-    // tiny Qwen3.5's 2 full-attention caches of 2 KV heads of 32, 48 bytes each (Engine::load's auto_from).
-    g_copies = plan::copies_position_bytes(plain.model().desc(), 2);
-    check(g_copies == 96, "the tiny target's copies: 96 bytes a position (got " + std::to_string(g_copies) + ")");
   }
 
   // Exactly 32 decimal GB after the plain target. Adding any drafter crosses the old precision threshold.
@@ -346,10 +387,9 @@ int main(int argc, char** argv) {
     reset_hooks();
     g_total_vram = 40ull << 30;
     g_free_vram = 32000000000ull + target_file_bytes;
-    // The target-only estimate leaves room for exactly 512 K/V positions beside the low-bit copies of the 1024-token
-    // context, which does not fit. Generate on both sides of the switch.
+    // The target-only estimate leaves room for exactly 512 K/V positions. Generate on both sides of the switch.
     const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
-    g_kv_row_bytes = (g_free_vram - g_target_bytes - (512ull << 20) - reserve - g_copies * 1024) / 512;
+    g_kv_row_bytes = (g_free_vram - g_target_bytes - (512ull << 20) - reserve) / 512;
   };
   EngineOptions contract;
   contract.backend = "test-host-kv";
@@ -801,7 +841,7 @@ int main(int argc, char** argv) {
     eo.max_ctx = 4096;
     eo.drafter = "none";
     eo.kv_method = "auto";
-    eo.vram_reserve = int64_t(1ull << 30);  // 1 GiB reserve -> 2.5 GiB left -> 2560 tokens, 2559 beside the copies
+    eo.vram_reserve = int64_t(1ull << 30);  // 1 GiB reserve -> 2.5 GiB left -> 2560 tokens
     Engine e_lo;
     check(e_lo.load(model, eo, &err), "auto_from with 1 GiB vram_reserve loads: " + err);
     const int auto_from_1g = g_target_options.empty() ? -1 : g_target_options.back().second;
@@ -810,13 +850,11 @@ int main(int argc, char** argv) {
     set_vram(16ull << 30, 12ull << 30);
     g_target_bytes = 8ull << 30;
     g_kv_row_bytes = 1ull << 20;
-    eo.vram_reserve = int64_t(2ull << 30);  // 2 GiB reserve -> 1.5 GiB left -> 1535 tokens (1024 fewer)
+    eo.vram_reserve = int64_t(2ull << 30);  // 2 GiB reserve -> 1.5 GiB left -> 1536 tokens (1024 fewer)
     Engine e_hi;
     check(e_hi.load(model, eo, &err), "auto_from with 2 GiB vram_reserve loads: " + err);
     const int auto_from_2g = g_target_options.empty() ? -1 : g_target_options.back().second;
-    // The 4096-token context does not fit: its copies (96 bytes a position) come off the room first.
-    const int beside_1g = int(((2560ull << 20) - g_copies * 4096) >> 20), beside_2g = beside_1g - 1024;
-    check(auto_from_1g == beside_1g && auto_from_2g == beside_2g && beside_1g == 2559,
+    check(auto_from_1g == 2560 && auto_from_2g == 1536,
           "vram_reserve shifts AUTO exact/Strata auto_from boundary (" + std::to_string(auto_from_1g) + " -> " +
               std::to_string(auto_from_2g) + ")");
 
@@ -829,7 +867,7 @@ int main(int argc, char** argv) {
     Engine e_floor;
     check(e_floor.load(model, eo, &err), "auto_from with 0 vram_reserve and 1 GiB reserve_floor loads: " + err);
     const int auto_from_floor = g_target_options.empty() ? -1 : g_target_options.back().second;
-    check(auto_from_floor == beside_1g,
+    check(auto_from_floor == 2560,
           "backend reserve_floor clamps vram_reserve=0 on auto_from (got " + std::to_string(auto_from_floor) + ")");
 
     // Elastic pre-flight: target 8.5 GiB + dflash 3.8 GiB + min_runtime 0.5 GiB = 12.8 GiB.
@@ -935,98 +973,113 @@ int main(int argc, char** argv) {
     check(tokens(e_high) == ref_tokens, "upfront floor-fitted engine reproduces plain greedy tokens");
   }
 
-  // 13. Issue #103: where the context spills, AUTO's switch (auto_from) is the K/V that fits beside the low-bit copies
-  // a plain session of the context keeps on the GPU first (the fewest in host memory where they fill the room),
-  // computed from the target alone: the same with every drafter (gate 4); --kv-copy-gpu and the copy's bits size those
-  // copies; --kv-gpu and --kv-method exact keep their own switch; with --ctx max or none given, the copies are of the
-  // context the GPU and host memory hold.
+  // 13. FLYX_KV_AUTO's switch for a load (ABI 59): the open locks the compatibility estimate (target-only, as before),
+  // account() places the session with it, and the load freezes one literal position before any session: the
+  // backend's advice for the placement with the copy, priced at it (plan::freeze_auto_switch).  Every session of the
+  // load, short ones too, is made of that layout.  A backend option, --kv-gpu, --kv-ram 0 and --kv-method exact or
+  // strata keep their own.
   {
     constexpr int kCtx = 4096;
-    constexpr uint64_t kRow = 384;  // a position's K/V by the estimate: 4 times its copies (96 bytes)
-    auto switch_for = [&](const std::string& drafter, uint64_t room, const std::string& method = "auto",
-                          int kv_gpu = -1, int copy_gpu = -1, int64_t kv_ram = -1, bool ctx_given = false,
-                          int ctx = 0) {
+    struct Loaded {
+      bool ok = false;
+      int lock = -1, frozen = 0, dev = 0, effective = 0, short_frozen = 0;
+      std::string note;
+      std::vector<flyx_seq_layout> sessions;
+    };
+    // `room`: the sessions' share of the GPU after the reserve; a position's K/V 1 MiB (640 KiB by the estimate the
+    // open's switch is made of), its copies 16 KiB.
+    auto load = [&](uint64_t room, const std::string& method = "auto", int kv_gpu = -1, int64_t kv_ram = -1,
+                    const std::string& backend_opts = "", const std::string& drafter = "none") {
       reset_hooks();
+      g_strata = true;
+      g_custom_memory = true;
       g_total_vram = 16ull << 30;
-      g_target_bytes = 8ull << 30;
-      g_mtp_bytes = g_dflash_bytes = g_dflash_savings = 0;  // every drafter passes the pre-flight alike
-      g_free_vram =
-          g_target_bytes + (512ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + room;
-      g_kv_row_bytes = kRow;
+      g_target_bytes = 0;
+      g_mtp_bytes = g_dflash_bytes = g_dflash_savings = 0;
+      g_free_vram = room + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      g_seq_per_ctx_bytes = 1ull << 20;
+      g_kv_row_bytes = 640ull << 10;  // the estimate's: its room (2,048 MiB) holds 3,276 positions
+      g_copy_bytes = 16ull << 10;
       EngineOptions eo;
       eo.backend = "test-host-kv";
-      eo.max_ctx = ctx > 0 ? ctx : kCtx;
+      eo.max_ctx = kCtx;
+      eo.ctx_given = true;
       eo.drafter = drafter;
       eo.kv_method = method;
       eo.kv_gpu = kv_gpu;
-      eo.kv_copy_gpu = copy_gpu;
       eo.kv_ram = kv_ram;
-      eo.ctx_given = ctx_given;
+      eo.backend_options = backend_opts;
+      Loaded r;
       Engine e;
       std::string why;
-      if (!e.load(model, eo, &why)) {
-        check(false, "--drafter " + drafter + " --kv-method " + method + " loads: " + why);
-        return -2;
+      r.ok = e.load(model, eo, &why);
+      if (!r.ok) {
+        check(false, "--kv-method " + method + " loads: " + why);
+        return r;
       }
-      const int s = g_target_options.empty() ? -3 : g_target_options.front().second;
-      for (const auto& opened : g_target_options)
-        if (opened.second != s) return -4;  // an elastic retry opened with another switch
-      return s;
+      r.lock = g_lock;
+      r.frozen = e.kv_layout().strata_from;
+      r.dev = e.kv_layout().device_positions;
+      r.note = e.budget().switch_note;
+      flyx_seq_size size{};
+      flyx_seq_layout l = e.kv_layout();
+      r.effective = e.api()->seq_size(e.bmodel(), &l, &size) == 0 ? size.strata_from : -100;
+      tokens(e);
+      r.short_frozen = e.plan_for_capacity(kCtx / 2).layout.strata_from;
+      r.sessions = g_seq_layouts;
+      return r;
     };
-    const uint64_t room = 4000 * kRow;  // 4000 positions alone, fewer than the context's 4096
-    const int beside = int((room - g_copies * kCtx) / kRow);
-    const int none = switch_for("none", room);
-    check(none == beside && beside == 2976,
-          "a context that spills: its switch beside its copies (" + std::to_string(none) +
-              ", want 2976; 4000 positions alone)");
-    for (const char* d : {"mtp", "dflash2", "all"})
-      check(switch_for(d, room) == none,
-            std::string("--drafter ") + d + ": the target's switch, the same as plain decoding's (gate 4)");
-    check(switch_for("none", 4096 * kRow) == 4096, "a context that fits whole keeps every position exact: no copies off");
-    check(switch_for("none", room, "auto:3") == int((room - 160 * uint64_t(kCtx)) / kRow) &&
-              switch_for("none", room, "auto", -1, 1) == int((room - 48 * uint64_t(kCtx)) / kRow) &&
-              switch_for("none", room, "auto", -1, 0) == 4000,
-          "3-bit copies take 160 bytes a position (4 words a head, padded as the backend packs them); --kv-copy-gpu 1 "
-          "one layer's 48, --kv-copy-gpu 0 none on the GPU");
-    check(switch_for("none", room, "auto", 1000) == 1000 && switch_for("none", room, "exact") == -1,
-          "--kv-gpu 1000 is the switch; --kv-method exact locks none");
-    // The copies of the context fill the room (two layers' of 196,608 bytes): the fewest go to host memory, and the
-    // positions that fit beside the others are read exactly (as plan::tiered places them), not none.
-    const std::vector<uint64_t> layers(2, g_copies / 2);
-    check(switch_for("none", 300000) == plan::auto_switch(300000, kRow, layers, kCtx) &&
-              plan::auto_switch(300000, kRow, layers, kCtx) == 269 && switch_for("none", 100000) == 260 &&
-              switch_for("none", 0) == 0,
-          "copies that fill the room: one in host memory, then both, the K/V beside the rest (269, 260 positions)");
-    int last = -1;
-    bool monotone = true;
-    for (uint64_t r : {g_copies * kCtx, uint64_t(500000), room, 4096 * kRow, uint64_t(1) << 30}) {
-      const int s = switch_for("none", r);
-      monotone = monotone && s >= last && s >= 0;
-      last = s;
+    // Spilled: 2,560 MiB for the sessions, the open's switch (3,276) past the GPU part (2,048): frozen at the part.
+    const uint64_t spill = 2560ull << 20;
+    const Loaded none = load(spill);
+    bool same_layouts = !none.sessions.empty();
+    for (const flyx_seq_layout& l : none.sessions) same_layouts = same_layouts && l.strata_from == none.frozen;
+    check(none.ok && none.dev == 2048 && none.frozen == 2048 && none.effective == 2048 && none.lock > none.dev &&
+              none.note == "the backend's for this placement" && g_advice_calls >= 2 && same_layouts &&
+              none.short_frozen == none.frozen,
+          "spilled: the switch frozen at the GPU part " + std::to_string(none.frozen) + " (the open's " +
+              std::to_string(none.lock) + "), every session made of it, a short one's layout too");
+    for (const char* d : {"mtp", "dflash2", "all"}) {
+      const Loaded spec = load(spill, "auto", -1, -1, "", d);
+      check(spec.ok && spec.frozen == spec.effective && spec.lock == none.lock,
+            std::string("--drafter ") + d + ": the same open's switch, a frozen one its sessions read (" +
+                std::to_string(spec.frozen) + ")");
     }
-    check(monotone, "where every copy fits, more free memory never moves the switch earlier");
-    // No --ctx and 100,000 bytes of host memory for K/V: the GPU and host memory hold 3,408 positions with their
-    // copies (plan::held_context), which the GPU holds whole: no switch.  The context given: its copies.
-    check(switch_for("none", room, "auto", -1, -1, 100000) == 4000 &&
-              switch_for("none", room, "auto", -1, -1, 100000, true) == 2976,
-          "--ctx max or none given: the copies of the context the GPU and host memory hold, not of the one asked for");
-    // Past 131,072 positions (plan::kMaxAutoSwitch): a context of 262,144 that spills, 200,000 positions of room,
-    // would read 134,464 exactly beside its copies; its switch is 131,072, with every drafter.  --kv-gpu is the
-    // user's switch, past the cap too; a context the GPU holds whole keeps every position exact.
-    constexpr int kLong = 262144;
-    const uint64_t room_long = 200000 * kRow;
-    check(int((room_long - g_copies * uint64_t(kLong)) / kRow) == 134464 &&
-              switch_for("none", room_long, "auto", -1, -1, -1, true, kLong) == plan::kMaxAutoSwitch,
-          "262,144 positions that spill, 134,464 exact beside the copies: the switch at 131,072");
-    for (const char* d : {"mtp", "dflash2", "all"})
-      check(switch_for(d, room_long, "auto", -1, -1, -1, true, kLong) == plan::kMaxAutoSwitch,
-            std::string("--drafter ") + d + " past the cap: the same switch (gate 4)");
-    check(switch_for("none", room_long, "auto", 150000, -1, -1, true, kLong) == 150000 &&
-              switch_for("none", room_long, "exact", -1, -1, -1, true, kLong) == -1 &&
-              switch_for("none", room_long, "strata", -1, -1, -1, true, kLong) == -1,
-          "--kv-gpu 150000 is the switch, uncapped; --kv-method exact and strata lock none");
-    check(switch_for("none", uint64_t(kLong) * kRow, "auto", -1, -1, -1, true, kLong) == kLong,
-          "262,144 positions the GPU holds whole: no switch, every position exact (the cap is a spilled context's)");
+    // The whole context on the GPU, exact (the open's switch past it): no copy, no advice.
+    const Loaded whole = load(8ull << 30);
+    check(whole.ok && whole.frozen == kCtx && whole.effective == kCtx && whole.dev >= kCtx && g_advice_calls == 0,
+          "a whole context read exactly: frozen exact, no advice (" + whole.note + ")");
+    // The user's.
+    const Loaded pinned = load(spill, "auto", -1, -1, "strata_from=1500");
+    check(pinned.ok && pinned.frozen == 1500 && pinned.effective == 1500 && pinned.note == "a backend option" &&
+              g_advice_calls == 0,
+          "--backend-opt strata_from=1500: 1,500, no advice");
+    const Loaded capped = load(spill, "auto", 1000);
+    check(capped.ok && capped.lock == 1000 && capped.frozen == 1000 && capped.note == "--kv-gpu",
+          "--kv-gpu 1000: its own switch");
+    const Loaded no_host = load(8ull << 30, "auto", -1, 0);
+    check(no_host.ok && no_host.note == "no host memory for K/V" && g_advice_calls == 0, "--kv-ram 0: no advice");
+    for (const char* m : {"exact", "strata"}) {
+      const Loaded other = load(spill, m);
+      check(other.ok && other.frozen == FLYX_STRATA_INHERIT && other.note.empty() && g_advice_calls == 0,
+            std::string("--kv-method ") + m + ": no switch frozen");
+    }
+    // The cpu_ref backend refuses a switch ABI 59 does not define.
+    reset_hooks();
+    EngineOptions plain;
+    plain.backend = "test-host-kv";
+    plain.max_ctx = 128;
+    plain.speculative = false;
+    Engine e;
+    if (e.load(model, plain, &err)) {
+      flyx_seq_layout l = e.kv_layout();
+      flyx_seq_size size{};
+      l.strata_from = -3;
+      const bool refused = g_backend->seq_size(e.bmodel(), &l, &size) != 0;
+      l.strata_from = FLYX_STRATA_ADVISE;
+      check(refused && g_backend->seq_size(e.bmodel(), &l, &size) == 0 && size.strata_from == l.max_ctx,
+            "cpu_ref: strata_from -3 refused; the advice for a backend that reads every position: no switch");
+    }
   }
 
   return flyx::test::finish("elastic_load_test");

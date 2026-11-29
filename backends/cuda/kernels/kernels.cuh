@@ -151,8 +151,8 @@ struct KernelOptions {
   int strata_chunk = kStrataSelChunk;  // the selection's pairs a chunk (tests: small, for many chunks)
   int strata_hot = 2048;      // pairs a KV head strata attention keeps on the device of those it re-reads from host
                               // memory (a power of two; 0: none)
-  int strata_from = -1;       // FLYX_KV_AUTO: rounds read the copy from this position on (-1: kStrataHostExact
-                              // past the device's part of the K/V)
+  int strata_from = -1;       // FLYX_KV_AUTO: the user's switch (backend option strata_from), above every layout's
+                              // (-1: none given)
   int strata_grid = 0;        // the low-bit copy's grid (KvRef::grid)
   bool strata_mma = true;     // the copy's scan on tensor cores (false: the float32 kernel, for measurement)
   bool strata_cta2 = true;    // ... a 2-bit copy's of rows over two warps' columns or more on the CTA-packed kernel

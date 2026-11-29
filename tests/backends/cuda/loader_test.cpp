@@ -534,14 +534,16 @@ void kv_estimates() {
   flyx_open_options opts{};
   opts.kv_fp8 = 1;
   flyx_load_estimate e{};
-  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.target_kv_bytes_per_position == 2 * 8 * (128 + 4),
-          "FP8 K/V a position: the full-attention cache's codes and scales, no sliding window's or drafter's");
+  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.target_kv_bytes_per_position == 2 * 8 * (128 + 4) &&
+              e.window_kv_bytes_per_position == 2 * 8 * (128 + 4),
+          "FP8 K/V a position: the full-attention cache's codes and scales, the sliding window's apart, no drafter's");
   opts.kv_fp8 = 0;
-  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.target_kv_bytes_per_position == 2 * 8 * 128 * 2,
-          "binary16 K/V a position: the full-attention cache's alone");
+  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.target_kv_bytes_per_position == 2 * 8 * 128 * 2 &&
+              e.window_kv_bytes_per_position == 2 * 8 * 128 * 2,
+          "binary16 K/V a position: the full-attention cache's, the sliding window's apart");
 }
 
-// The low-bit copy's layout core's switch prices (plan::copy_words, copy_position_bytes) is the one sessions
+// The low-bit copy's layout core prices (plan::copy_words, copy_position_bytes) is the one sessions
 // allocate (strata_words: K's and V's codes of each KV head, kq and vq; and a binary16 pair of each, kqs and vqs).
 void copy_layout() {
   for (int hd : {32, 64, 128, 256})
@@ -557,9 +559,7 @@ void copy_layout() {
       desc.n_states = 2;
       desc.states = st;
       const uint64_t layer = 2 * (2 * uint64_t(strata_words(hd, bits)) * sizeof(uint32_t) + 2 * sizeof(__half2));
-      require(flyx::plan::copy_position_bytes(desc, bits) == layer &&
-                  flyx::plan::copies_position_bytes(desc, bits) == 2 * layer,
-              ("a copy's bytes a position, " + at).c_str());
+      require(flyx::plan::copy_position_bytes(desc, bits) == layer, ("a copy's bytes a position, " + at).c_str());
     }
 }
 

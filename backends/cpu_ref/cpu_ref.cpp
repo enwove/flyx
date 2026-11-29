@@ -2837,14 +2837,21 @@ int seq_bytes(flyx_bmodel*, int32_t, uint64_t* out) {
 }
 
 // Host memory only: a layout places nothing; every position exact, with FLYX_KV_AUTO too (0066).
+// A layout this backend reads: every position exact, so FLYX_KV_AUTO's switch is never reached, whatever the layout's
+// strata_from asks (ABI 59), though one it does not define is refused as the CUDA backend refuses it.
+bool readable(const flyx_seq_layout* layout) {
+  return layout && (layout->method == FLYX_KV_READ_ALL || layout->method == FLYX_KV_AUTO) &&
+         layout->strata_from >= FLYX_STRATA_ADVISE;
+}
+
 int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
-  if (!layout || (layout->method != FLYX_KV_READ_ALL && layout->method != FLYX_KV_AUTO))
-    return fail("seq_new: a K/V layout this backend does not read");
+  if (!readable(layout)) return fail("seq_new: a K/V layout this backend does not read");
   return seq_new(m, layout->max_ctx, out);
 }
 
 int seq_size(flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* out) {
   *out = {};
+  if (layout && layout->strata_from < FLYX_STRATA_ADVISE) return fail("seq_size: no such FLYX_KV_AUTO switch");
   out->device_positions = layout ? layout->max_ctx : 0;
   out->strata_from = out->device_positions;
   return 0;

@@ -687,7 +687,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     cudaGetDeviceProperties(&prop, 0);
     std::string err;
     if (opts) {
-      if (opts->lock_auto_from) m->opt.kernels.strata_from = opts->auto_from;
+      if (opts->lock_auto_from) m->auto_from = std::max(0, opts->auto_from);
       m->opt.vision = opts->vision_device;
       m->opt.vision_quant = opts->vision_quant;
       if (opts->draft_weights == FLYX_DRAFT_WEIGHTS_NVFP4)

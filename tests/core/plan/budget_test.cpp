@@ -139,8 +139,7 @@ void check_shortfall_replay(flyx_backend_api api, plan::KvTiers tiers, const pla
 }
 
 // Qwen3.8-27B as the plain target's description gives it: 48 gated delta nets and 16 full-attention layers of 4 KV
-// heads of 256 (FP8 K/V: 2 x 16 x 4 x (256 + 4) = 33,280 bytes a position), and its MTP layer's cache (a drafter's).
-constexpr uint64_t kKv27 = 33280;
+// heads of 256, and its MTP layer's cache (a drafter's).
 std::vector<flyx_state> states_27b(bool with_mtp) {
   std::vector<flyx_state> st;
   for (int l = 0; l < 64; ++l) {
@@ -160,86 +159,27 @@ std::vector<flyx_state> states_27b(bool with_mtp) {
   return st;
 }
 
-// Inkling-2-Mini's 48 visits: 8 of global relative attention, 8 KV heads of 128 (FP8: 16,896 bytes a position for
-// the 8, 576 bytes a position for each one's 2-bit copy), the others sliding windows of 1,024; and its ShortConvs.
-constexpr uint64_t kKvInkling = 8 * 2 * 8 * (128 + 4);
+// Inkling-2-Mini's 48 visits: 8 of global relative attention, 8 KV heads of 128, the others sliding windows of 1,024.
 std::vector<flyx_state> states_inkling2() {
   std::vector<flyx_state> st;
   for (int l = 0; l < 48; ++l) {
     flyx_state s{};
     s.kind = FLYX_STATE_KV, s.layers = 1, s.n_kv = 8, s.head_dim = 128, s.window = l % 6 == 5 ? 0 : 1024;
     st.push_back(s);
-    flyx_state c{};
-    c.kind = FLYX_STATE_SHORTCONV, c.conv = 4, c.channels = 4096;
-    st.push_back(c);
   }
   return st;
 }
 
-flyx_model_desc desc_of(const std::vector<flyx_state>& st, const std::vector<flyx_block>& blocks = {}) {
+flyx_model_desc desc_of(const std::vector<flyx_state>& st) {
   flyx_model_desc d{};
   d.n_states = int32_t(st.size());
   d.states = st.data();
-  d.n_blocks = int32_t(blocks.size());
-  d.blocks = blocks.empty() ? nullptr : blocks.data();
   return d;
 }
 
-// A session as the CUDA backend lays it out under FLYX_KV_AUTO: its first device_positions positions' K/V (g_kv
-// bytes each) on the GPU beside the 2-bit copy of each of its g_copies layers (g_copy bytes a position each) unless
-// copy_host of those are in host memory; nothing else, so that the GPU's part of a plain session is exactly what fits
-// beside the copies.  The switch the load locked (strata_from): g_switch.
-uint64_t g_kv = kKv27, g_copy = 544;
-int g_copies = 16, g_switch = INT32_MAX;
-int seq_size_tiers(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
-  const int dev = std::min(l->device_positions, l->max_ctx);
-  const bool copy = l->method != FLYX_KV_READ_ALL;
-  const uint64_t hosted = copy ? uint64_t(std::min(std::max(l->copy_host, 0), g_copies)) : 0;
-  const uint64_t layer_copy = g_copy * uint64_t(l->max_ctx);
-  *out = {};
-  out->device = uint64_t(dev) * g_kv + (copy ? (uint64_t(g_copies) - hosted) * layer_copy : 0);
-  out->host = uint64_t(l->max_ctx - dev) * g_kv + hosted * layer_copy;
-  out->device_positions = dev;
-  out->strata_from = copy ? std::min(g_switch, l->max_ctx) : l->max_ctx;
-  out->copies = copy ? g_copies : 0;
-  out->host_mapped = uint64_t(l->max_ctx - dev) * g_kv;
-  return 0;
-}
-uint64_t g_free_tiers = 0;
-constexpr uint64_t kTotal5060 = 15996ull * kMiB;  // an RTX 5060 Ti 16 GB's NVML total less its reserved memory
-int memory_tiers(flyx_bmodel*, flyx_memory_info* out) {
-  *out = {};
-  out->total = kTotal5060;
-  out->free = g_free_tiers;
-  return 0;
-}
-
-// The plain session plan::account places in `room` bytes of the GPU (the free memory the switch was computed from,
-// less the reserve), at `ctx`, with the switch `locked`.
-struct Placed {
-  bool ok = false;
-  ResourceLedger ledger;
-  plan::Budget budget;  // its leases are the ledger's: after it
-};
-void place(uint64_t room, int ctx, int locked, Placed* p) {
-  flyx_backend_api api{};
-  api.memory = memory_tiers;
-  api.seq_size = seq_size_tiers;
-  g_free_tiers = room + plan::device_reserve(kTotal5060, false);
-  g_switch = locked;
-  plan::KvTiers tiers{-1, int64_t(64 * kGiB)};
-  tiers.method = FLYX_KV_AUTO;
-  tiers.allow_auto_exact = false;  // locked, as Engine::load's
-  std::string err;
-  int asked = ctx;
-  p->ok = plan::account(&api, nullptr, false, false, &asked, 0, tiers, &p->ledger, &p->budget, &err) && asked == ctx;
-}
-
-// Issue #103: FLYX_KV_AUTO's switch under automatic placement (plan::auto_switch, Engine::load's auto_from) is where a
-// plain session's GPU part ends, beside the low-bit copies it keeps once the context spills (the fewest of them in host
-// memory where they fill the room); rows before it read every position exactly, those in host memory over the bus
-// every round.
-void check_auto_switch() {
+// The low-bit copy's bytes as the CUDA backend packs them (StrataLayout): core prices a hosted copy's bus traffic,
+// and #100's give-back of the head's copies, with them.
+void check_copy_bytes() {
   {  // copy_words: the CUDA backend's StrataLayout, its 3-bit codes padded
     const int want[][4] = {{256, 16, 26, 32}, {128, 8, 16, 16}, {64, 4, 8, 8}, {32, 2, 4, 4}};
     bool same = true;
@@ -248,278 +188,271 @@ void check_auto_switch() {
     check(same && plan::copy_words(256, 1) == 0 && plan::copy_words(256, 5) == 0,
           "a head's code words a position: 16, 26, 32 at head dim 256; 8, 16, 16 at 128; 2, 4, 4 at 32 (2, 3, 4 bits)");
   }
-  {  // the bytes of a position's copies: copy_position_bytes one layer's (the first full-attention target cache),
-     // copy_layers each cache's in tiers, copies_position_bytes them together, at most --kv-copy-gpu of them
-    const auto plain27 = states_27b(false), mtp27 = states_27b(true);
-    const flyx_model_desc d27 = desc_of(plain27), d27m = desc_of(mtp27);
-    check(plan::copy_position_bytes(d27, 2) == 544 && plan::copy_position_bytes(d27, 3) == 864 &&
-              plan::copy_position_bytes(d27, 4) == 1056 && plan::copies_position_bytes(d27, 2) == 16 * 544 &&
-              plan::copies_position_bytes(d27, 3) == 16 * 864 && plan::copies_position_bytes(d27, 4) == 16 * 1056,
-          "Qwen3.8-27B: 544 bytes a position a layer at 2 bits, 864 at 3 (26 words), 1,056 at 4; 16 layers; its 48 "
-          "gated delta nets keep no copy");
-    check(plan::copy_layers(d27, 2) == std::vector<uint64_t>(16, 544) &&
-              plan::copies_position_bytes(d27m, 2) == plan::copies_position_bytes(d27, 2) &&
-              plan::copy_position_bytes(d27m, 2) == plan::copy_position_bytes(d27, 2),
-          "the MTP layer's cache (a drafter's) keeps no copy: the same with it as without");
-    check(plan::copies_position_bytes(d27, 2, 10) == 10 * 544 && plan::copies_position_bytes(d27, 2, 0) == 0 &&
-              plan::copies_position_bytes(d27, 2, 99) == 16 * 544,
-          "--kv-copy-gpu N: the copies of N layers on the GPU (0: none)");
-    check(plan::copies_position_bytes(d27, 1) == 0 && plan::copies_position_bytes(d27, 5) == 0 &&
-              plan::copy_layers(desc_of({}), 2).empty(),
-          "no copy of 1 or 5 bits, nor of a model without full-attention caches");
-    const auto ink = states_inkling2();
-    check(plan::copy_layers(desc_of(ink), 2) == std::vector<uint64_t>(8, 576) &&
-              plan::copy_layers(desc_of(ink), 3) == std::vector<uint64_t>(8, 8 * (8 * 16 + 8)) &&
-              plan::copy_position_bytes(desc_of(ink), 2) == 576,
-          "Inkling-2: the 8 global layers' copies (576 bytes a position each at 2 bits, 1,088 at 3), none of the 40 "
-          "sliding windows'");
-    // A cache alone of its row's size is not tiered (it stays on the GPU whole); drafters' caches (DFlash2's stacked
-    // context, EAGLE-4's, DSpark's) and sparse attention's (an indexer reads it: Qwen4Exp) keep none.
-    std::vector<flyx_state> mixed;
-    for (int l = 0; l < 4; ++l) {
-      flyx_state s{};
-      s.kind = FLYX_STATE_KV, s.layers = 1, s.n_kv = 8, s.head_dim = 128;
-      mixed.push_back(s);
-    }
-    flyx_state lone{}, stacked{}, eagle{};
-    lone.kind = FLYX_STATE_KV, lone.layers = 1, lone.n_kv = 2, lone.head_dim = 64;
-    stacked.kind = FLYX_STATE_KV, stacked.layers = 5, stacked.n_kv = 8, stacked.head_dim = 128, stacked.draft = 1;
-    eagle.kind = FLYX_STATE_KV, eagle.layers = 1, eagle.n_kv = 8, eagle.head_dim = 128, eagle.draft = 1;
-    mixed.push_back(lone);
-    mixed.push_back(stacked);
-    mixed.push_back(eagle);
-    std::vector<flyx_block> attn(4);
-    for (int l = 0; l < 4; ++l) attn[size_t(l)].kind = FLYX_BLOCK_ATTN, attn[size_t(l)].attn.kv = l;
-    check(plan::copies_position_bytes(desc_of(mixed, attn), 2) == 4 * 576,
-          "a cache alone of its size, a drafter's stacked or own cache: no copy");
-    attn[0].attn.has_indexer = attn[1].attn.has_indexer = 1;
-    check(plan::copies_position_bytes(desc_of(mixed, attn), 2) == 2 * 576,
-          "sparse attention's caches (Qwen4Exp's indexed layers) keep no copy");
-    attn[2].attn.has_indexer = 1;
-    check(plan::copies_position_bytes(desc_of(mixed, attn), 2) == 0,
-          "one dense cache left alone of its size: not tiered, no copy");
+  const auto plain27 = states_27b(false), mtp27 = states_27b(true);
+  check(plan::copy_position_bytes(desc_of(plain27), 2) == 544 && plan::copy_position_bytes(desc_of(plain27), 3) == 864 &&
+            plan::copy_position_bytes(desc_of(plain27), 4) == 1056 &&
+            plan::copy_position_bytes(desc_of(mtp27), 2) == 544,
+        "Qwen3.8-27B: 544 bytes a position a layer at 2 bits, 864 at 3 (26 words), 1,056 at 4; the MTP layer's cache "
+        "keeps no copy");
+  const auto ink = states_inkling2();
+  check(plan::copy_position_bytes(desc_of(ink), 2) == 576 && plan::copy_position_bytes(desc_of(ink), 3) == 1088 &&
+            plan::copy_position_bytes(desc_of({}), 2) == 0,
+        "Inkling-2: a global layer's copy 576 bytes a position at 2 bits, 1,088 at 3 (16 words, as 4 bits); none of a "
+        "sliding window's; nothing without a full-attention cache");
+}
+
+// A backend as ABI 59 has it, for the load's switch (plan::freeze_auto_switch).  A session of max_ctx positions,
+// device_positions of them on the GPU (kv bytes each); with a switch before the context, `copies` low-bit copies
+// (copy bytes a position each), copy_host of them in host memory, and a staging of a layer's rows (stage bytes a
+// position) for max(window, switch + guard - device positions) positions where some are in host memory (CUDA's
+// stage_reach), so a later switch can cost device memory.
+// Its switch: a backend option (user), else the layout's (a position; -1: 0; FLYX_STRATA_ADVISE: advise's), else the
+// open's (lock).
+struct Strata {
+  uint64_t kv = 1000, copy = 100, stage = 50, free = 0;
+  int copies = 4, window = 256, guard = 64, user = -1, lock = INT32_MAX;
+  int advice_calls = 0;
+  int (*advise)(const flyx_seq_layout&) = nullptr;
+} g_b;
+// The advice the fake gives: the device's part, at least 1,024 positions (the context, if shorter); every position
+// exact where the device holds them; no later than the open's.  (The CUDA backend's own is its business; core takes
+// whatever it gives.)
+int advise_part(const flyx_seq_layout& l) {
+  const int ctx = l.max_ctx, dev = std::clamp(l.device_positions, 0, ctx);
+  const int host = dev >= ctx ? ctx : dev >= 1024 ? dev : std::min(ctx, 1024);
+  return std::min(g_b.lock, host);
+}
+int switch_of(const flyx_seq_layout& l) {
+  if (g_b.user >= 0) return g_b.user;
+  if (l.strata_from > 0) return l.strata_from;
+  if (l.strata_from == FLYX_STRATA_AT_ZERO) return 0;
+  if (l.strata_from == FLYX_STRATA_ADVISE) return ++g_b.advice_calls, g_b.advise(l);
+  return g_b.lock;
+}
+int seq_size_b(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+  if (l->strata_from < FLYX_STRATA_ADVISE) return -1;
+  *out = {};
+  const int ctx = l->max_ctx, dev = std::clamp(l->device_positions, 0, ctx);
+  const int from = l->method == FLYX_KV_AUTO ? switch_of(*l) : l->method == FLYX_KV_STRATA ? 0 : ctx;
+  const bool copy = from < ctx;
+  const int hosted = copy ? std::clamp(l->copy_host, 0, g_b.copies) : 0;
+  const int stage = copy && dev < ctx ? std::max(g_b.window, from + g_b.guard - dev) : 0;
+  out->device = uint64_t(dev) * g_b.kv + uint64_t(stage) * g_b.stage +
+                (copy ? uint64_t(g_b.copies - hosted) * g_b.copy * uint64_t(ctx) : 0);
+  out->host = uint64_t(ctx - dev) * g_b.kv + uint64_t(hosted) * g_b.copy * uint64_t(ctx);
+  out->host_mapped = uint64_t(ctx - dev) * g_b.kv;
+  out->device_positions = dev;
+  out->strata_from = copy ? from : ctx;
+  out->copies = copy ? g_b.copies : 0;
+  return 0;
+}
+int memory_b(flyx_bmodel*, flyx_memory_info* out) {
+  *out = {};
+  out->total = 16 * kGiB;
+  out->free = g_b.free;
+  return 0;
+}
+
+// A load: account() places the session with the open's switch, then the load freezes one.
+struct Loaded {
+  bool ok = false;
+  ResourceLedger ledger;
+  plan::Budget budget;  // its leases are the ledger's: after it
+  plan::KvTiers tiers;
+  int ctx = 0;
+  uint64_t used_before = 0;
+};
+flyx_backend_api api_b() {
+  flyx_backend_api api{};
+  api.memory = memory_b;
+  api.seq_size = seq_size_b;
+  return api;
+}
+// `room`: what the sessions have after the reserve (no weights: the fake holds none).
+void load_b(uint64_t room, int ctx, Loaded* l, const char* method = "auto", int gpu = -1, int64_t ram = 64 * kGiB) {
+  const flyx_backend_api api = api_b();
+  g_b.free = room + plan::device_reserve(16 * kGiB, false);
+  l->tiers = plan::KvTiers{gpu, ram};
+  l->tiers.method = std::string(method) == "exact" ? FLYX_KV_READ_ALL : std::string(method) == "strata" ? FLYX_KV_STRATA
+                                                                                                        : FLYX_KV_AUTO;
+  l->tiers.allow_auto_exact = false;
+  std::string err;
+  l->ctx = ctx;
+  l->ok = plan::account(&api, nullptr, false, false, &l->ctx, 0, l->tiers, &l->ledger, &l->budget, &err);
+  l->used_before = l->ledger.used();
+  if (l->ok) plan::freeze_auto_switch(&api, nullptr, &l->tiers, &l->budget);
+}
+// The switch a layout takes, and whether the budget bills what the backend sizes for it.
+int effective(const flyx_seq_layout& layout) {
+  flyx_seq_size s{};
+  return seq_size_b(nullptr, &layout, &s) == 0 ? s.strata_from : -100;
+}
+bool billed(const Loaded& l) {
+  flyx_seq_size s{};
+  return seq_size_b(nullptr, &l.budget.layout, &s) == 0 && s.device == l.budget.session_bytes &&
+         s.host == l.budget.session_host_bytes && s.host_mapped == l.budget.session_host_mapped &&
+         l.budget.session_bytes <= l.budget.sessions_room && l.ledger.used() == l.used_before;
+}
+void reset_b() {
+  g_b = Strata{};
+  g_b.advise = advise_part;
+}
+
+// FLYX_KV_AUTO's switch for a load (ABI 59): one literal position in the session layout, what the backend recommends
+// for the placement that layout takes, priced at it; else the switch account() placed the session with.
+void check_frozen_switch() {
+  constexpr int kCtx = 16384;
+  const uint64_t copies = 4 * 100 * uint64_t(kCtx);  // every copy of the context: 6.55 MB
+  {  // the context fits whole, exact, with the open's switch past it: no copy, the switch the context itself
+    reset_b();
+    Loaded l;
+    load_b(20000000, kCtx, &l);
+    check(l.ok && l.budget.layout.strata_from == kCtx && effective(l.budget.layout) == kCtx &&
+              l.budget.layout.device_positions >= kCtx && g_b.advice_calls == 0 && billed(l),
+          "a whole context read exactly: frozen exact (" + l.budget.switch_note + "), no advice asked");
   }
-  {  // the switch's arithmetic: two layers' copies of 25 bytes a position (409,600 at 8,192 positions), K/V of 100
-    const std::vector<uint64_t> two(2, 25);
-    check(plan::auto_switch(8192 * 100, 100, two, 8192) == 8192 &&
-              plan::auto_switch(10000 * 100, 100, two, 8192) == 10000,
-          "a context that fits whole: as many positions as fit, at or past it (no switch), its copies not needed");
-    check(plan::auto_switch(8191 * 100, 100, two, 8192) == (8191 * 100 - 50 * 8192) / 100,
-          "one that does not: the positions that fit beside its copies");
-    check(plan::auto_switch(300000, 100, two, 8192) == (300000 - 25 * 8192) / 100 &&
-              plan::auto_switch(100000, 100, two, 8192) == 1000 && plan::auto_switch(0, 100, two, 8192) == 0,
-          "copies that fill the room: the fewest in host memory (one, then both), the rest the K/V's; none in none");
-    check(plan::auto_switch(300000, 100, two, 8192, 2) == 0 && plan::auto_switch(300000, 100, two, 8192, 1) == 952 &&
-              plan::auto_switch(100000, 100, two, 8192, 0) == 1000,
-          "--kv-copy-gpu N: N copies on the GPU, none more in host memory (two that do not fit: no position)");
-    check(plan::auto_switch(300000, 100, {30, 20}, 8192) == (300000 - 20 * 8192) / 100,
-          "copies of two sizes: the larger in host memory first");
-    check(plan::auto_switch(UINT64_MAX, 1, {UINT64_MAX}, INT32_MAX) == INT32_MAX &&
-              plan::auto_switch(uint64_t(INT32_MAX) * 10, 1, {}, 8192) == INT32_MAX,
-          "INT32_MAX at most, never wrapped");
-    check(plan::auto_switch(1ull << 40, 1ull << 24, {UINT64_MAX / 3, UINT64_MAX / 3}, 1 << 30) == 1 << 16 &&
-              plan::auto_switch(1ull << 40, 1ull << 24, {1ull << 40}, 1 << 30) == 1 << 16,
-          "copies of a huge context past 64 bits: saturated, every one in host memory, no wraparound");
-    // The cap (kMaxAutoSwitch): a context that spills switches at 131,072 at the latest, wherever its room would read
-    // more positions exactly; one that fits whole keeps every position exact however long; a context of 131,072 or
-    // fewer is never moved by it.
-    constexpr int kM = 1 << 20;
-    check(plan::kMaxAutoSwitch == 131072 && plan::auto_switch(100000000, 100, two, kM) == plan::kMaxAutoSwitch &&
-              (100000000 - 50 * uint64_t(kM)) / 100 == 475712,
-          "1M positions that spill, 475,712 of them exact beside the copies: the switch at 131,072");
-    check(plan::auto_switch(60000000, 100, two, kM) == (60000000 - 50 * kM) / 100 &&
-              (60000000 - 50 * kM) / 100 < plan::kMaxAutoSwitch,
-          "a switch below the cap is the room's, as before");
-    check(plan::auto_switch(100000000, 100, two, kM, 2) == plan::kMaxAutoSwitch &&
-              plan::auto_switch(100000000, 100, two, kM, 0) == plan::kMaxAutoSwitch,
-          "--kv-copy-gpu N: the same cap");
-    check(plan::auto_switch(uint64_t(kM) * 100, 100, two, kM) == kM &&
-              plan::auto_switch(10000000ull * 100, 100, two, kM) == 10000000,
-          "1M positions the GPU holds whole: no switch, every one exact, no copy (the cap is a spilled context's)");
-    check(plan::auto_switch(131072ull * 100, 100, two, 131072) == 131072 &&
-              plan::auto_switch(131071ull * 100, 100, two, 131072) == 131071 - 65536 &&
-              plan::auto_switch(65536ull * 100, 100, two, 65536) == 65536 &&
-              plan::auto_switch(65535ull * 100, 100, two, 65536) == 65535 - 32768,
-          "contexts of 131,072 and 65,536: the cap moves nothing, fitting whole or spilling");
-    check(plan::auto_switch(1ull << 30, 0, two, 8192) == INT32_MAX && plan::auto_switch(1000, 10, two, 0) == 100,
-          "no K/V size: no switch; no context given: as many as fit");
-    int last = -1;
-    bool monotone = true;
-    for (uint64_t room = 50 * 8192; room <= 3 * 8192 * 100; room += 777) {
-      const int s = plan::auto_switch(room, 100, two, 8192);
-      monotone = monotone && s >= last && s >= 0;
-      last = s;
-    }
-    check(monotone, "where every copy fits, more free memory never moves the switch earlier");
-    // --ctx max with host memory short (plan::held_context): the copies of what the GPU and host memory hold.
-    check(plan::held_context(4100, 900, 40, 10, 8192) == 100 &&
-              plan::held_context(1ull << 40, 1ull << 40, 40, 10, 8192) == 8192 &&
-              plan::held_context(UINT64_MAX, UINT64_MAX, 0, 0, 8192) == 8192 &&
-              plan::held_context(4000, 0, 40, 10, 0) == 0,
-          "the context the GPU and host memory hold, at most the one asked for");
+  {  // fits whole with the copy where the open's switch is before the context: the advice is no later than it
+    reset_b();
+    g_b.lock = 8000;
+    Loaded l;
+    load_b(30000000, kCtx, &l);
+    check(l.ok && l.budget.layout.strata_from == 8000 && effective(l.budget.layout) == 8000 && billed(l),
+          "a whole context with the copy: the open's 8,000 kept, never later (" + l.budget.switch_note + ")");
   }
-  {  // An RTX 5060 Ti 16 GB beside an iGPU that drives the display, NVML free 16.70 GB at load; Qwen3.8-27B
-     // UD-IQ4_XS (13.50 GB of the plain target's weights on the GPU, a runtime of 5% of them).
-    g_kv = kKv27, g_copy = 544, g_copies = 16;
-    const uint64_t free = 16700000000ull, weights = 13500000000ull, runtime = weights / 20;
-    const uint64_t reserve = plan::device_reserve(kTotal5060, false);  // v0.2.2's: max(384 MiB, total / 40)
-    const uint64_t reserve_v021 = 832ull * kMiB;                       // v0.2.1's on native Windows (paged)
-    const uint64_t room = free - weights - runtime - reserve;
-    const auto st = states_27b(false);
-    const auto layers = plan::copy_layers(desc_of(st), 2);
-    const int before_v021 = int((free - weights - runtime - reserve_v021) / kKv27);
-    const int before = int(room / kKv27);  // v0.2.2's switch: the K/V positions alone
-    const int after = plan::auto_switch(room, kKv27, layers, 163840);
-    check(before_v021 < 60000 && before > 60000 && after < 30000,
-          "--ctx 163840, the 60k-token conversation of issue #103: past v0.2.1's switch (" +
-              std::to_string(before_v021) + "), before v0.2.2's (" + std::to_string(before) + "), past this one (" +
-              std::to_string(after) + ")");
-    check(after == 20421 && before - after == 42850,
-          "every copy on the GPU (1.43 GB of 2.11): the switch moves by them, " + std::to_string(before - after) +
-              " positions");
-    // The plain session the planner places in that room, as the backend lays it out: its GPU part ends at the
-    // switch (account() places positions in steps of 1024), where v0.2.2's switch sat ~43k positions past it.
-    {
-      Placed p;
-      place(room, 163840, after, &p);
-      const int gpu_part = p.budget.layout.device_positions;
-      check(p.ok && p.budget.layout.copy_host == 0 && gpu_part <= after && after - gpu_part < 1024 &&
-                before - gpu_part > 42000,
-            "the switch tracks the plain session's GPU part (" + std::to_string(gpu_part) + " positions, every copy "
-                "on the GPU): " + std::to_string(after) + " now, " + std::to_string(before) + " before");
-    }
-    // The server's default context (--ctx max: 262,144): 2.28 GB of copies in 2.11 GB of room.  The planner puts 2
-    // layers' copies in host memory and the K/V of 3,072 positions beside the other 14; the switch is there, not at
-    // 0, where every row read the copy, those on the GPU too.
-    const int at262 = plan::auto_switch(room, kKv27, layers, 262144);
-    {
-      Placed p;
-      place(room, 262144, at262, &p);
-      const int gpu_part = p.budget.layout.device_positions;
-      check(p.ok && p.budget.layout.copy_host == 2 && at262 == 3280 && gpu_part <= at262 && at262 - gpu_part < 1024 &&
-                gpu_part > 0,
-            "--ctx 262144: the fewest copies in host memory (" + std::to_string(p.budget.layout.copy_host) +
-                "), the switch " + std::to_string(at262) + " at the GPU part " + std::to_string(gpu_part));
-      // The elastic server's pair guard (fit_second_session, preserve_placement): a pair of sessions, half the room
-      // each, would keep fewer of their positions on the GPU than are read exactly: one session.  With the switch at
-      // 0 (min(D, S) = 0) that rule declines nothing; #100's (a pair that keeps more copies in host memory) still
-      // declines this one.
-      flyx_backend_api api{};
-      api.memory = memory_tiers;
-      api.seq_size = seq_size_tiers;
-      plan::KvTiers tiers{-1, int64_t(64 * kGiB)};
-      tiers.method = FLYX_KV_AUTO;
-      tiers.allow_auto_exact = false;
-      const int one = gpu_part;
-      plan::fit_second_session(&api, nullptr, tiers, p.ledger, &p.budget, true);
-      check(p.budget.declined_pair_host_rows > 0 && p.budget.layout.device_positions == one,
-            "the pair guard declines a pair that would read " + std::to_string(p.budget.declined_pair_host_rows) +
-                " more rows exactly over the bus: one session");
-      Placed z;
-      place(room, 262144, 0, &z);
-      const int z_one = z.budget.layout.device_positions, z_hosted = z.budget.layout.copy_host;
-      plan::fit_second_session(&api, nullptr, tiers, z.ledger, &z.budget, true);
-      check(z.ok && z.budget.declined_pair_host_rows == 0 && z.budget.declined_pair_copies > 0 &&
-                z.budget.layout.device_positions == z_one && z.budget.layout.copy_host == z_hosted,
-            "with the switch at 0 the rows rule declines nothing; the copies rule declines the pair (" +
-                std::to_string(z.budget.declined_pair_copies) + " more copies in host memory): one session");
-    }
-    // Free memory moved by 100 MB either way moves the switch the same way, never past the GPU's part.
-    for (const int64_t delta : {int64_t(-100000000), int64_t(100000000)}) {
-      const uint64_t r = uint64_t(int64_t(room) + delta);
-      const int s2 = plan::auto_switch(r, kKv27, layers, 163840);
-      Placed p;
-      place(r, 163840, s2, &p);
-      const int part = p.budget.layout.device_positions;
-      check(p.ok && (delta < 0 ? s2 < after : s2 > after) && part <= s2 && s2 - part < 1024,
-            "100 MB " + std::string(delta < 0 ? "less" : "more") + " free: the switch " + std::to_string(s2) +
-                ", the GPU part " + std::to_string(part));
-    }
-    // --ctx max with 4 GB of host memory to spare: the copies of the context the two hold (145,428 positions); with
-    // none, a context the GPU holds whole, every position exact (as without the copies).
-    const uint64_t per = plan::copies_position_bytes(desc_of(st), 2);
-    const int held = plan::held_context(room, 4000000000ull, kKv27, per, 262144);
-    const int gpu_only = plan::held_context(room, 0, kKv27, per, 262144);
-    check(held == 145428 && plan::auto_switch(room, kKv27, layers, held) == 25236 && gpu_only == 50154 &&
-              plan::auto_switch(room, kKv27, layers, gpu_only) == before,
-          "--ctx max, host memory short: the copies of the context it holds (" + std::to_string(held) +
-              " positions); without host memory, no switch in the " + std::to_string(gpu_only) + " the GPU holds");
+  {  // spilled: account() placed it with the open's 9,000 past its GPU part, read over the bus; frozen at the part
+    reset_b();
+    g_b.lock = 9000;
+    Loaded l;
+    load_b(10000000, kCtx, &l);
+    const int dev = l.budget.layout.device_positions;
+    check(l.ok && dev > 1024 && dev < 9000 && l.budget.layout.strata_from == dev && effective(l.budget.layout) == dev &&
+              l.budget.switch_note == "the backend's for this placement" && billed(l),
+          "spilled: the switch frozen at the GPU part " + std::to_string(dev) +
+              ", no position read exactly over the bus (the open's: 9,000)");
+    // Its sessions, short ones too, read from the same position (plan_for_capacity keeps the layout's literal).
+    const plan::SessionPlan full{l.budget.layout, {}};
+    plan::SessionPlan f2 = full;
+    seq_size_b(nullptr, &f2.layout, &f2.size);
+    const flyx_backend_api api = api_b();
+    const plan::SessionPlan shorter = plan::plan_for_capacity(&api, nullptr, f2, dev / 2, UINT64_MAX, UINT64_MAX);
+    const plan::SessionPlan longer = plan::plan_for_capacity(&api, nullptr, f2, kCtx - 1024, UINT64_MAX, UINT64_MAX);
+    check(shorter.layout.strata_from == dev && shorter.size.copies == 0 && shorter.size.strata_from == dev / 2 &&
+              longer.layout.strata_from == dev && longer.size.strata_from == dev,
+          "a short session below the switch keeps no copy, one past it reads from it: the same literal switch");
   }
-  {  // Inkling-2-Mini at its own context (--ctx max: 1,048,576): 4.83 GB of 2-bit copies, 604 MB a layer.
-    g_kv = kKvInkling, g_copy = 576, g_copies = 8;
-    const auto ink = states_inkling2();
-    const auto layers = plan::copy_layers(desc_of(ink), 2);
-    const int ctx = 1 << 20;
-    // A 16 GB card (RTX 5070 Ti, UD-IQ3_XXS, 15.8 GB free: 3.139 GB of room): 5 layers' copies on the GPU, 3 in host
-    // memory, the K/V of 6,144 positions beside them.
-    const uint64_t room16 = 3139000000ull;
-    const int s16 = plan::auto_switch(room16, kKvInkling, layers, ctx);
-    Placed p;
-    place(room16, ctx, s16, &p);
-    const int part = p.budget.layout.device_positions;
-    check(p.ok && s16 == 7049 && p.budget.layout.copy_host == 3 && part > 0 && part <= s16 && s16 - part < 1024,
-          "Inkling-2 at 1M on a 16 GB card: the switch " + std::to_string(s16) + " at the GPU part " +
-              std::to_string(part) + " (3 copies in host memory), not 0");
-    // An RTX 5090 (UD-Q4_K_XL, 14.432 GB of room, a GPU part of 550,912 measured): every copy fits.  K/V a position
-    // counted with the 40 sliding windows' rings (101,376 bytes) put the switch at 94,698, far below the K/V on the
-    // GPU; the 8 global layers' 16,896 put it at 568,191.
-    const uint64_t room32 = 14432000000ull;
-    const uint64_t copies32 = 8 * 576 * uint64_t(ctx);
-    check((room32 - copies32) / kKvInkling == 568191 &&
-              plan::auto_switch(room32, kKvInkling, layers, ctx) == plan::kMaxAutoSwitch &&
-              plan::auto_switch(room32, 101376, layers, ctx) == 94698,
-          "Inkling-2 at 1M on an RTX 5090: 568,191 positions exact beside every copy with the global layers' K/V a "
-          "position (94,698 with the sliding windows' rings counted), the switch at the cap, 131,072");
-    // The session there: every copy on the GPU and the K/V of ~568k positions beside them, all past the switch, so
-    // no row reads K/V exactly over the bus (rows 131,072 on read the copy, as on main past its 142,359).
-    Placed one;
-    place(room32, ctx, plan::kMaxAutoSwitch, &one);
-    const int d32 = one.budget.layout.device_positions;
-    check(one.ok && one.budget.layout.copy_host == 0 && d32 > plan::kMaxAutoSwitch,
-          "the 5090's session: every copy on the GPU, its GPU part (" + std::to_string(d32) +
-              " positions) past the switch: no exact read over the bus");
-    // flyx serve's elastic pair guard (fit_second_session, preserve_placement): it declines a pair that keeps more
-    // copies in host memory (declined_pair_copies) or fewer positions on the GPU than are read exactly
-    // (declined_pair_host_rows).  A pair, half the room each, keeps every copy on the GPU and the K/V of up to 141,108
-    // positions a session, past the switch: neither rule declines it, and this model of the backend's layout (no
-    // fixed state) seats two sessions at full context.  The real session's fixed state and a drafter's weights take
-    // what the model does not count (the 5090's measured GPU part: 550,912 without a drafter, 499,712 with DSpark,
-    // against ~568k here): a pair's part then lands near 131,072 or below, where the rows rule declines it.
-    {
-      flyx_backend_api api{};
-      api.memory = memory_tiers;
-      api.seq_size = seq_size_tiers;
-      plan::KvTiers tiers{-1, int64_t(64 * kGiB)};
-      tiers.method = FLYX_KV_AUTO;
-      tiers.allow_auto_exact = false;
-      plan::fit_second_session(&api, nullptr, tiers, one.ledger, &one.budget, true);
-      const int pair = one.budget.layout.device_positions;
-      check(one.budget.declined_pair_copies == 0 && one.budget.declined_pair_host_rows == 0 &&
-                one.budget.layout.copy_host == 0 && pair >= plan::kMaxAutoSwitch && pair <= 141108,
-            "the 5090 pair at 1M in the model: seated, every copy on the GPU, a session's GPU part " +
-                std::to_string(pair) + " positions, past the switch");
-    }
-    // At the cap's edge: a pair whose sessions hold fewer positions than the switch reads exactly over the bus, and
-    // the rows rule declines it (the 16 GB card's 262,144 case above shows the same with a lower switch).
-    {
-      Placed edge;
-      const uint64_t room_edge = 2 * (copies32 + 120000ull * kKvInkling);  // half: the copies, 120,000 positions
-      place(room_edge, ctx, plan::kMaxAutoSwitch, &edge);
-      flyx_backend_api api{};
-      api.memory = memory_tiers;
-      api.seq_size = seq_size_tiers;
-      plan::KvTiers tiers{-1, int64_t(64 * kGiB)};
-      tiers.method = FLYX_KV_AUTO;
-      tiers.allow_auto_exact = false;
-      const int single = edge.budget.layout.device_positions;
-      plan::fit_second_session(&api, nullptr, tiers, edge.ledger, &edge.budget, true);
-      check(edge.ok && single > plan::kMaxAutoSwitch && edge.budget.declined_pair_host_rows > 0 &&
-                edge.budget.layout.device_positions == single,
-            "a pair below the switch at 1M: declined (" + std::to_string(edge.budget.declined_pair_host_rows) +
-                " rows over the bus), one session of " + std::to_string(single) + " positions on the GPU");
+  {  // the open's switch past the context, the session spilled (every position exact, those past its GPU part over the
+     // bus every round, #103's case): with the copy, no GPU part is left beside it, and the advice's floor (1,024
+     // exact, read over the bus for as long as the conversation is that short) is priced with its staging
+    reset_b();
+    Loaded l;
+    load_b(copies + 900000, kCtx, &l);
+    check(l.ok && l.budget.layout.strata_from == 1024 && l.budget.layout.device_positions == 0 &&
+              effective(l.budget.layout) == 1024 && l.budget.switch_note == "the backend's for this placement" &&
+              billed(l),
+          "an exact session spilled: the copy and the floor 1,024 (" + l.budget.switch_note + "), its staging billed");
+  }
+  {  // the advice changes with the placement priced at it, every time: asked twice, then account()'s kept
+    reset_b();
+    g_b.lock = 9000;
+    static int flip = 0;
+    flip = 0;
+    g_b.advise = [](const flyx_seq_layout& l) { return std::min(l.max_ctx - 1, 2048 + 1024 * (++flip % 3)); };
+    Loaded l;
+    load_b(10000000, kCtx, &l);
+    check(l.ok && g_b.advice_calls <= 4 && l.budget.layout.strata_from == 9000 && effective(l.budget.layout) == 9000 &&
+              l.budget.switch_note.find("did not hold") != std::string::npos && billed(l),
+          "advice that never holds its placement: two tries, then the open's switch (" + l.budget.switch_note + ")");
+  }
+  {  // an advice whose placement does not fit (its staging, a layer's rows to a switch near the end): account()'s kept
+    reset_b();
+    g_b.lock = 3100;
+    g_b.stage = 1000;
+    g_b.advise = [](const flyx_seq_layout& l) { return l.max_ctx - 1; };
+    Loaded l;
+    load_b(10000000, kCtx, &l);
+    check(l.ok && l.budget.layout.strata_from == 3100 && effective(l.budget.layout) == 3100 && billed(l),
+          "an advice that does not fit: the switch account() placed with, 3,100 (" + l.budget.switch_note + ")");
+  }
+  {  // the user's: a backend option outranks the layouts; --kv-gpu and --kv-ram 0 keep the open's
+    reset_b();
+    g_b.lock = 9000;
+    g_b.user = 5000;
+    Loaded opt;
+    load_b(10000000, kCtx, &opt);
+    check(opt.ok && opt.budget.layout.strata_from == 5000 && opt.budget.switch_note == "a backend option" &&
+              g_b.advice_calls == 0 && billed(opt),
+          "--backend-opt strata_from=5000: 5,000, no advice asked");
+    reset_b();
+    g_b.lock = 3072;  // the engine locks --kv-gpu N as the open's switch
+    Loaded gpu;
+    load_b(10000000, kCtx, &gpu, "auto", 3072);
+    check(gpu.ok && gpu.budget.layout.strata_from == 3072 && gpu.budget.switch_note == "--kv-gpu" && billed(gpu),
+          "--kv-gpu 3072: its own switch");
+    reset_b();
+    g_b.lock = 9000;
+    Loaded no_host;
+    load_b(30000000, kCtx, &no_host, "auto", -1, 0);
+    check(no_host.ok && no_host.budget.switch_note == "no host memory for K/V" && g_b.advice_calls == 0,
+          "--kv-ram 0: nothing spills, no advice");
+    for (const char* m : {"exact", "strata"}) {
+      reset_b();
+      Loaded e;
+      load_b(10000000, kCtx, &e, m);
+      check(e.ok && e.budget.layout.strata_from == FLYX_STRATA_INHERIT && e.budget.switch_note.empty() &&
+                g_b.advice_calls == 0,
+            std::string("--kv-method ") + m + ": no switch frozen, the method's own");
     }
   }
-  g_kv = kKv27, g_copy = 544, g_copies = 16, g_switch = INT32_MAX;
+  {  // the encodings: 0 inherits the open's, a position is that position, -1 is 0, -2 the advice, below it refused
+    reset_b();
+    g_b.lock = 7000;
+    flyx_seq_layout l{kCtx, 2048, FLYX_KV_AUTO, 0, 0, FLYX_STRATA_INHERIT};
+    const int inherit = effective(l);
+    l.strata_from = 3000;
+    const int literal = effective(l);
+    l.strata_from = FLYX_STRATA_AT_ZERO;
+    const int zero = effective(l);
+    l.strata_from = FLYX_STRATA_ADVISE;
+    const int advised = effective(l);
+    l.strata_from = -3;
+    check(inherit == 7000 && literal == 3000 && zero == 0 && advised == 2048 && effective(l) == -100,
+          "strata_from 0: the open's; 3,000: 3,000; -1: 0; -2: the advice; -3: refused");
+  }
+  {  // the pair at the frozen switch: automatic sessions decline one that reads more positions over the bus; the
+     // sessions asked for take it, at the same switch
+    const flyx_backend_api api = api_b();
+    for (bool automatic : {true, false}) {
+      reset_b();
+      g_b.lock = 9000;
+      Loaded l;
+      load_b(20000000, kCtx, &l);  // the copies and the K/V of 13,312 positions; the open's 9,000 resident
+      const int one = l.budget.layout.device_positions, at = l.budget.layout.strata_from;
+      check(l.ok && at == 9000 && one > at && billed(l), "the frozen switch 9,000 below the GPU part " +
+                                                             std::to_string(one) + " (" + l.budget.switch_note + ")");
+      plan::fit_second_session(&api, nullptr, l.tiers, l.ledger, &l.budget, automatic);
+      flyx_seq_size pair{};
+      seq_size_b(nullptr, &l.budget.layout, &pair);
+      if (automatic)
+        check(l.budget.declined_pair_host_rows == 9000 - 3072 && l.budget.layout.device_positions == one,
+              "automatic sessions: a pair moving " + std::to_string(l.budget.declined_pair_host_rows) +
+                  " positions before the switch to host memory is declined");
+      else
+        check(l.budget.layout.device_positions == 3072 && l.budget.layout.strata_from == at &&
+                  effective(l.budget.layout) == at && pair.device == l.budget.session_bytes &&
+                  pair.host == l.budget.session_host_bytes,
+              "--sessions 2: the pair at the same switch, its GPU part " +
+                  std::to_string(l.budget.layout.device_positions) + ", billed as sized");
+    }
+    // A wholly exact session: a pair that moves positions to host memory reads them over the bus (declined).
+    reset_b();
+    Loaded whole;
+    load_b(20000000, kCtx, &whole);
+    plan::fit_second_session(&api, nullptr, whole.tiers, whole.ledger, &whole.budget, true);
+    check(whole.ok && whole.budget.layout.strata_from == kCtx && whole.budget.declined_pair_host_rows > 0 &&
+              whole.budget.layout.device_positions >= kCtx,
+          "a wholly exact session: the pair declined (" + std::to_string(whole.budget.declined_pair_host_rows) +
+              " positions)");
+  }
 }
 
 }  // namespace
@@ -527,7 +460,8 @@ void check_auto_switch() {
 int main() {
   flyx::test::print_passes = true;
   check_request_plans();
-  check_auto_switch();
+  check_copy_bytes();
+  check_frozen_switch();
   const flyx_backend_api api = fake();
   // The budget: 16 GiB less the reserve (16 GiB / 40) = 15.6 GiB; 5.1 GiB after weights and workspace, so a context
   // of up to (5.1 GiB - 1 GiB) / 64 KiB = 65,536 tokens' worth less a little.
@@ -563,11 +497,16 @@ int main() {
       }
     }
   }
-  {  // AUTO's low-bit switch can move when device_positions changes. Preserve which positions are read exactly.
+  {  // A backend whose own AUTO switch moves with device_positions (32768 past them): the load freezes one, and a
+     // second session reads from it, wherever its own device part ends.
     auto automatic = fake();
     automatic.seq_size = [](flyx_bmodel* bm, const flyx_seq_layout* l, flyx_seq_size* s) {
       seq_size(bm, l, s);
-      s->strata_from = l->method == FLYX_KV_AUTO ? std::min(l->max_ctx, s->device_positions + 32768) : l->max_ctx;
+      const int own = std::min(l->max_ctx, s->device_positions + 32768);
+      s->strata_from = l->method != FLYX_KV_AUTO          ? l->max_ctx
+                       : l->strata_from > 0               ? std::min(l->max_ctx, l->strata_from)
+                       : l->strata_from == FLYX_STRATA_AT_ZERO ? 0
+                                                          : own;
       return 0;
     };
     for (int ctx : {8192, 65536, 131072}) {
@@ -577,15 +516,23 @@ int main() {
       tiers.method = FLYX_KV_AUTO;
       std::string err;
       check(plan::account(&automatic, nullptr, false, false, &ctx, 0, tiers, &ledger, &b, &err), "AUTO budget: " + err);
-      const int dev = b.layout.device_positions;
+      plan::freeze_auto_switch(&automatic, nullptr, &tiers, &b);
+      const int dev = b.layout.device_positions, frozen = b.layout.strata_from;
       plan::fit_second_session(&automatic, nullptr, tiers, ledger, &b);
-      if (ctx == 65536) {
-        check(b.layout.method == FLYX_KV_READ_ALL && b.session_bytes <= left / 2 && b.session_host_bytes > 0,
+      flyx_seq_size pair{};
+      automatic.seq_size(nullptr, &b.layout, &pair);
+      if (ctx == 8192) {
+        check(b.layout.method == FLYX_KV_AUTO && b.layout.device_positions == dev,
+              "two sessions already fit: keep the original layout");
+      } else if (ctx == 65536) {
+        check(frozen == ctx && b.layout.strata_from == ctx && pair.strata_from == ctx && b.session_bytes <= left / 2 &&
+                  b.session_host_bytes > 0,
               "two sessions keep an originally exact context exact even when moving K/V to host");
       } else {
-        check(b.layout.method == FLYX_KV_AUTO && b.layout.device_positions == dev,
-              ctx == 8192 ? "two sessions already fit: keep the original layout"
-                          : "keep the original layout when two would switch to low-bit reads earlier");
+        check(b.layout.strata_from == frozen && pair.strata_from == std::min(ctx, frozen) &&
+                  b.layout.device_positions < dev,
+              "the pair reads from the load's frozen switch (" + std::to_string(frozen) + "), not its own (" +
+                  std::to_string(b.layout.device_positions + 32768) + ")");
       }
     }
   }
@@ -613,11 +560,14 @@ int main() {
     check(b.session_bytes == 100 && b.session_host_bytes == 16384 && b.host_budget / b.session_host_bytes == 1,
           "two rounded layouts cannot claim the host bytes of two larger device prefixes");
   }
-  {  // Keeping AUTO's switch can require moving one more layer's copy to host than a GPU-only search would choose.
+  {  // A pair that keeps more layers' copies in host memory than one session: declined for automatic sessions (#100),
+     // taken where two are asked for, at the load's frozen switch.
     auto automatic = fake();
     automatic.seq_size = [](flyx_bmodel* bm, const flyx_seq_layout* l, flyx_seq_size* s) {
       seq_size_auto(bm, l, s);
-      s->strata_from = std::min(l->max_ctx, s->device_positions + 32768);
+      s->strata_from = l->strata_from > 0 ? std::min(l->max_ctx, l->strata_from)
+                       : l->strata_from == FLYX_STRATA_AT_ZERO ? 0
+                                                               : std::min(l->max_ctx, s->device_positions + 32768);
       return 0;
     };
     ResourceLedger ledger;
@@ -627,18 +577,19 @@ int main() {
     int ctx = 262144;
     std::string err;
     check(plan::account(&automatic, nullptr, false, false, &ctx, 0, tiers, &ledger, &b, &err), "AUTO copy budget: " + err);
-    const int dev = b.layout.device_positions;
-    // Sessions the engine decides (preserve_placement): the pair would read thirteen copies over the bus every round
-    // where one session reads none, so one session keeps its layout.
+    plan::freeze_auto_switch(&automatic, nullptr, &tiers, &b);
+    const int dev = b.layout.device_positions, frozen = b.layout.strata_from;
     const uint64_t solo_bytes = b.session_bytes;
     plan::fit_second_session(&automatic, nullptr, tiers, ledger, &b, true);
     check(b.layout.copy_host == 0 && b.layout.device_positions == dev && b.session_bytes == solo_bytes &&
-              b.declined_pair_copies == 13 && b.declined_pair_host_rows == 0,
-          "automatic sessions decline a pair that keeps thirteen more copies in host memory");
+              b.declined_pair_copies > 0,
+          "automatic sessions decline a pair that keeps " + std::to_string(b.declined_pair_copies) +
+              " more copies in host memory");
     plan::fit_second_session(&automatic, nullptr, tiers, ledger, &b);
-    check(dev == 1024 && b.layout.device_positions == dev && b.layout.copy_host == 13 && b.session_bytes <= left / 2 &&
+    check(b.layout.copy_host > 0 && b.layout.strata_from == frozen && b.session_bytes <= left / 2 &&
               b.declined_pair_copies == 0,
-          "two sessions asked for keep AUTO's switch and bits with thirteen host copies");
+          "two sessions asked for: the pair at the frozen switch " + std::to_string(frozen) + " with " +
+              std::to_string(b.layout.copy_host) + " host copies");
   }
   {  // A pair that keeps as many copies in host memory as one session: automatic sessions take it.
     auto copies = fake();

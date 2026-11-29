@@ -549,6 +549,7 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   };
   for (;;) {
     for (;;) {
+      tiers->strata_from = FLYX_STRATA_INHERIT;  // placed with the open's switch; frozen once it is placed
       const bool placed = plan::account(api_, bm_, model_->drafters() > 0, 2 * bf16 > all, &opt_.max_ctx, min_ctx,
                                         *tiers, &ledger_, &budget_, err, opt_.ctx_max);
       if (placed && !speed_in_the_way()) break;
@@ -567,6 +568,8 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
       const uint64_t f = current_floor();
       if (f > tiers->min_vram_reserve) device_.reserve_floor = tiers->min_vram_reserve = f;
     }
+    // One switch for the load before any second session (which places at it), short session or public session.
+    plan::freeze_auto_switch(api_, bm_, tiers, &budget_);
     if (session_limit != 1) plan::fit_second_session(api_, bm_, *tiers, ledger_, &budget_, session_limit == 0);
     const uint64_t f = current_floor();
     if (f <= tiers->min_vram_reserve) break;
@@ -584,13 +587,18 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
 void Engine::log_memory_plan(int asked_ctx) const {
   if (flyx_seq_size size{};
       budget_.layout.method != FLYX_KV_READ_ALL && api_->seq_size(bm_, &budget_.layout, &size) == 0) {
+    // The load's switch, frozen (plan::freeze_auto_switch), and where it came from.
+    const std::string why = budget_.switch_note.empty() ? "" : " (the switch: " + budget_.switch_note + ")";
     if (budget_.layout.method == FLYX_KV_AUTO && size.strata_from < opt_.max_ctx) {
       const int bits = budget_.layout.method_arg ? budget_.layout.method_arg : 2;
       if (size.strata_from > 0)
         log::info("flyx: K/V read exactly up to %d tokens, then through a %d-bit copy, the positions each "
-                  "token attends to most read exactly", size.strata_from, bits);
+                  "token attends to most read exactly%s", size.strata_from, bits, why.c_str());
       else
-        log::info("flyx: K/V read through a %d-bit copy, the positions each token attends to most read exactly", bits);
+        log::info("flyx: K/V read through a %d-bit copy, the positions each token attends to most read exactly%s",
+                  bits, why.c_str());
+    } else if (budget_.layout.method == FLYX_KV_AUTO && !why.empty()) {
+      log::info("flyx: K/V read exactly at every position%s", why.c_str());
     }
     if (budget_.layout.copy_host > 0 && size.copies > 0) {
       const int hosted = std::min(budget_.layout.copy_host, size.copies);
@@ -858,13 +866,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     if (target.file_drafts_trees() && tiers.method == FLYX_KV_AUTO) tiers.method = FLYX_KV_READ_ALL;
     if (tiers.method == FLYX_KV_AUTO) {
       tiers.allow_auto_exact = false;
-      // With automatic placement use the exact target K/V that fits beside the plain weights and runtime, and, where
-      // the context does not fit, beside the low-bit copies of it that a session then keeps on the GPU first
-      // (plan::auto_switch): rows before the switch read every position exactly, the ones past the GPU's part over
-      // the bus every round.  Where the context spills, the switch is at most plan::kMaxAutoSwitch: past it exact
-      // attention is slower than the copy even on the GPU.  The physical split can still move. An explicit GPU cap or
-      // strata_from selects its own switch.  Of the target alone, never a drafter's: the same with any drafter
-      // (AGENTS.md gate 4).
+      // The open's switch, every layout's until the load freezes one (plan::freeze_auto_switch): the exact target
+      // K/V that fits beside the plain weights and runtime, as the estimate before ABI 59 counted it (its sliding
+      // windows' K/V a position too).  account() places the session with it; the backend's advice for the placement
+      // it then has is no later.  An explicit GPU cap or strata_from selects its own switch.  Of the target alone,
+      // never a drafter's.
       if (opt_.kv_gpu < 0 && opt_.kv_ram != 0 && api_->estimate_load && device_.mem_total) {
         const auto oo = make_open_options();
         flyx_load_estimate base{};
@@ -873,20 +879,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
           uint64_t room = device_.mem_free;
           for (uint64_t held : {base.weights_bytes, base.min_runtime_bytes, device_reserve(device_.mem_total)})
             room -= std::min(room, held);
-          const int bits = tiers.method_arg ? tiers.method_arg : 2;
-          int ctx = opt_.ctx_max ? (target.trained_ctx() > 0 ? target.trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
-          // A context the load may shorten (--ctx max, or none given: plan::account) to what the GPU and host memory
-          // hold: the copies of that one, not of positions no session will have.
-          if (opt_.ctx_max || !opt_.ctx_given) {
-            plan::KvTiers host = tiers;
-            host.ram = opt_.kv_ram;
-            host.reserved = opt_.host_reserved;
-            host.ram_reserve = opt_.ram_reserve;
-            ctx = plan::held_context(room, plan::host_budget(host), base.target_kv_bytes_per_position,
-                                     plan::copies_position_bytes(target.desc(), bits), ctx);
-          }
-          auto_from = plan::auto_switch(room, base.target_kv_bytes_per_position,
-                                        plan::copy_layers(target.desc(), bits), ctx, opt_.kv_copy_gpu);
+          const uint64_t position = base.target_kv_bytes_per_position + base.window_kv_bytes_per_position;
+          auto_from = int(std::min<uint64_t>(INT32_MAX, room / position));
         }
       }
     }

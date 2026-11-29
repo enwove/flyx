@@ -3,8 +3,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <functional>
-#include <map>
 #include <vector>
 
 #include "core/interfaces/memory_policy.h"
@@ -69,7 +67,7 @@ namespace {
 bool tiered(const flyx_backend_api* api, flyx_bmodel* bm, int ctx, const KvTiers& tiers, uint64_t available,
             flyx_seq_layout* layout, flyx_seq_size* size, std::string* why, int min_device_positions = 0) {
   auto size_of = [&](int dev, int copy_host, flyx_seq_size* s) {
-    const flyx_seq_layout l{ctx, dev, tiers.method, tiers.method_arg, copy_host};
+    const flyx_seq_layout l{ctx, dev, tiers.method, tiers.method_arg, copy_host, tiers.strata_from};
     *s = {};
     const int r = api->seq_size(bm, &l, s);
     if (r != 0) *why = api->last_error();
@@ -133,7 +131,8 @@ bool tiered(const flyx_backend_api* api, flyx_bmodel* bm, int ctx, const KvTiers
     placed = most(copy_host, &best_size);
   }
   if (!placed) return false;
-  *layout = {ctx, best_size.device_positions, tiers.method, tiers.method_arg, std::min(copy_host, best_size.copies)};
+  *layout = {ctx,          best_size.device_positions, tiers.method, tiers.method_arg, std::min(copy_host, best_size.copies),
+             tiers.strata_from};
   // A backend can round different caches at different granularities. Asking every cache for the common
   // boundary can change the host bytes and AUTO's switch from the probe that produced that boundary.
   if (layout->device_positions != sized_positions || layout->copy_host != copy_host)
@@ -153,7 +152,7 @@ KvTiers exact_of(KvTiers t) {
 bool device_bytes(const flyx_backend_api* api, flyx_bmodel* bm, int ctx, const KvTiers& tiers, uint64_t* out,
                   std::string* err = nullptr, bool* oom = nullptr) {
   if (oom) *oom = false;
-  const flyx_seq_layout l{ctx, INT32_MAX, tiers.method, tiers.method_arg, 0};
+  const flyx_seq_layout l{ctx, INT32_MAX, tiers.method, tiers.method_arg, 0, tiers.strata_from};
   flyx_seq_size s{};
   if (const int rc = api->seq_size(bm, &l, &s); rc != 0) {
     if (oom) *oom = rc == FLYX_ERR_OOM;
@@ -315,11 +314,11 @@ struct TierPlacer {
         int copy_host = t.method == FLYX_KV_READ_ALL ? 0 : INT32_MAX;
         if (copy_host && t.copy_gpu >= 0) {
           flyx_seq_size all{};
-          const flyx_seq_layout la{wanted_ctx, 0, t.method, t.method_arg, INT32_MAX};
+          const flyx_seq_layout la{wanted_ctx, 0, t.method, t.method_arg, INT32_MAX, t.strata_from};
           if (api->seq_size(bm, &la, &all) != 0) return 0;
           copy_host = std::max(0, all.copies - t.copy_gpu);
         }
-        l = {wanted_ctx, 0, t.method, t.method_arg, copy_host};
+        l = {wanted_ctx, 0, t.method, t.method_arg, copy_host, t.strata_from};
         if (api->seq_size(bm, &l, &s) != 0 || s.host > out->host_budget || s.device <= room) return 0;
         device = s.device;
       }
@@ -391,7 +390,7 @@ uint64_t least_session(const TierPlacer& placer, bool in_host) {
   // FLYX_KV_AUTO falls back to exact when Strata copies do not fit, so the true floor is exact.
   const bool exact = placer.tiers.allow_auto_exact && placer.tiers.method == FLYX_KV_AUTO;
   const KvTiers t = exact ? exact_of(placer.tiers) : placer.tiers;
-  const flyx_seq_layout l{kLeastCtx, 0, t.method, t.method_arg, INT32_MAX};
+  const flyx_seq_layout l{kLeastCtx, 0, t.method, t.method_arg, INT32_MAX, t.strata_from};
   flyx_seq_size s{};
   return placer.api->seq_size(placer.bm, &l, &s) == 0 ? s.device : 0;
 }
@@ -485,7 +484,7 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
              int min_ctx, const KvTiers& tiers, ResourceLedger* ledger, Budget* out, std::string* err, bool longest) {
   const int max_ctx = *fitted_ctx;
   *out = Budget{};  // a call before held leases: reserved again beside them, the weights would count twice
-  out->layout = {max_ctx, INT32_MAX, tiers.method, tiers.method_arg, 0};
+  out->layout = {max_ctx, INT32_MAX, tiers.method, tiers.method_arg, 0, tiers.strata_from};
   out->host_budget = host_budget(tiers);
   flyx_memory_info mi{};
   uint64_t reserve = 0;
@@ -591,75 +590,6 @@ uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
   return 0;
 }
 
-std::vector<uint64_t> copy_layers(const flyx_model_desc& model, int bits) {
-  if (bits < 2 || bits > 4 || model.n_states <= 0 || !model.states) return {};
-  const size_t n = size_t(model.n_states);
-  // The caches sparse attention reads (its indexer picks the positions: Qwen4Exp's) keep no copy.
-  std::vector<char> sparse(n, 0);
-  for (int b = 0; b < model.n_blocks && model.blocks; ++b) {
-    const flyx_block& blk = model.blocks[b];
-    if (blk.kind == FLYX_BLOCK_ATTN && blk.attn.has_indexer && blk.attn.kv >= 0 && size_t(blk.attn.kv) < n)
-      sparse[size_t(blk.attn.kv)] = 1;
-  }
-  auto full = [&](size_t i) {
-    const flyx_state& st = model.states[i];
-    return st.kind == FLYX_STATE_KV && !st.draft && st.layers == 1 && st.window <= 0 && st.n_kv > 0 &&
-           st.head_dim > 0 && !sparse[i];
-  };
-  auto row = [&](size_t i) { return uint64_t(model.states[i].n_kv) * uint64_t(model.states[i].head_dim); };
-  std::map<uint64_t, int> rows;  // the full-attention caches of a row's size
-  for (size_t i = 0; i < n; ++i)
-    if (full(i)) ++rows[row(i)];
-  std::vector<uint64_t> layers;
-  for (size_t i = 0; i < n; ++i)
-    if (full(i) && rows[row(i)] >= 2)  // a cache alone of its size stays on the GPU whole, with no copy
-      layers.push_back(layer_copy_bytes(model.states[i], bits));
-  return layers;
-}
-
-uint64_t copies_position_bytes(const flyx_model_desc& model, int bits, int copy_gpu) {
-  std::vector<uint64_t> layers = copy_layers(model, bits);
-  std::sort(layers.begin(), layers.end());  // host memory takes the largest first (auto_switch)
-  if (copy_gpu >= 0 && size_t(copy_gpu) < layers.size()) layers.resize(size_t(copy_gpu));
-  uint64_t bytes = 0;
-  for (uint64_t b : layers) bytes += b;
-  return bytes;
-}
-
-int auto_switch(uint64_t room, uint64_t kv_bytes, const std::vector<uint64_t>& layers, int ctx, int copy_gpu) {
-  if (kv_bytes == 0) return INT32_MAX;
-  const uint64_t whole = room / kv_bytes;
-  if (ctx <= 0 || whole >= uint64_t(ctx)) return int(std::min<uint64_t>(INT32_MAX, whole));
-  // Each copy of the whole context, saturating; the largest first, host memory's first.
-  std::vector<uint64_t> at;
-  at.reserve(layers.size());
-  for (uint64_t b : layers) at.push_back(b > UINT64_MAX / uint64_t(ctx) ? UINT64_MAX : b * uint64_t(ctx));
-  std::sort(at.begin(), at.end(), std::greater<>());
-  size_t kept = copy_gpu >= 0 ? std::min(at.size(), size_t(copy_gpu)) : at.size();
-  auto resident = [&] {
-    uint64_t sum = 0;
-    for (size_t i = at.size() - kept; i < at.size(); ++i) sum = at[i] > UINT64_MAX - sum ? UINT64_MAX : sum + at[i];
-    return sum;
-  };
-  // The GPU keeps the smallest `kept`; where they fill the room, tiered() puts the fewest in host memory that leave
-  // room for the session, and none more where --kv-copy-gpu says how many stay (the load then fits no session).
-  uint64_t on_gpu = resident();
-  while (copy_gpu < 0 && on_gpu > room && kept > 0) {
-    --kept;
-    on_gpu = resident();
-  }
-  const uint64_t exact = (room > on_gpu ? room - on_gpu : 0) / kv_bytes;  // below `whole`, itself below ctx
-  return int(std::min<uint64_t>(exact, uint64_t(kMaxAutoSwitch)));
-}
-
-int held_context(uint64_t device, uint64_t host, uint64_t kv_bytes, uint64_t copy_bytes, int ctx) {
-  if (ctx <= 0) return ctx;
-  const uint64_t room = device > UINT64_MAX - host ? UINT64_MAX : device + host;
-  const uint64_t per = kv_bytes > UINT64_MAX - copy_bytes ? UINT64_MAX : kv_bytes + copy_bytes;
-  if (per == 0) return ctx;
-  return int(std::min<uint64_t>(uint64_t(ctx), room / per));
-}
-
 bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
                         uint64_t speed, uint64_t copy_round) {
   const flyx_seq_layout& l = budget.layout;
@@ -669,12 +599,76 @@ bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   KvTiers t = tiers;
   t.method = l.method;
   t.method_arg = l.method_arg;
+  t.strata_from = l.strata_from;
   const uint64_t room = budget.sessions_room > UINT64_MAX - speed ? UINT64_MAX : budget.sessions_room + speed;
   flyx_seq_layout more{};
   flyx_seq_size size{};
   std::string why;
   return tiered(api, bm, l.max_ctx, t, room, &more, &size, &why) && more.copy_host < l.copy_host &&
          size.host <= budget.host_budget;
+}
+
+namespace {
+
+// A switch as flyx_seq_layout::strata_from holds a literal one: position 0 is FLYX_STRATA_AT_ZERO.
+int32_t literal_switch(int position) { return position > 0 ? position : FLYX_STRATA_AT_ZERO; }
+
+}  // namespace
+
+void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget) {
+  flyx_seq_layout& kept = budget->layout;
+  if (kept.method != FLYX_KV_AUTO) return;
+  const int ctx = kept.max_ctx;
+  flyx_seq_size now{};
+  if (api->seq_size(bm, &kept, &now) != 0) return;  // as placed: the open's switch reads it
+  auto freeze = [&](const flyx_seq_layout& l, const flyx_seq_size& size, const char* why) {
+    const int at = std::min(size.strata_from, ctx);  // ctx: none (every position exact)
+    budget->layout = l;
+    budget->layout.strata_from = literal_switch(at);
+    budget->session_bytes = size.device;
+    budget->session_host_bytes = size.host;
+    budget->session_host_mapped = size.host_mapped;
+    budget->switch_note = why;
+    tiers->strata_from = budget->layout.strata_from;
+  };
+  const bool whole = std::min(now.device_positions, ctx) >= ctx;
+  // A layout asking for position 1 that reads from another: a backend option naming the switch outranks every
+  // layout's, or the backend keeps no copy for this model (every position exact whatever the switch).
+  flyx_seq_layout one = kept;
+  one.strata_from = 1;
+  if (flyx_seq_size at_one{}; ctx > 1 && api->seq_size(bm, &one, &at_one) == 0 && at_one.strata_from != 1)
+    return freeze(kept, now, at_one.strata_from < ctx ? "a backend option" : "the backend keeps no copy for this model");
+  if (tiers->gpu >= 0) return freeze(kept, now, "--kv-gpu");
+  if (tiers->ram == 0 || budget->host_budget == 0) return freeze(kept, now, "no host memory for K/V");
+  if (whole && now.strata_from >= ctx) return freeze(kept, now, "every position on the GPU, read exactly");
+  // The placement with the copy, its rounds past position 0 through it: the device part a copied session has.
+  const uint64_t room = budget->sessions_room ? budget->sessions_room : UINT64_MAX;
+  KvTiers t = *tiers;
+  t.strata_from = FLYX_STRATA_AT_ZERO;
+  flyx_seq_layout probe{};
+  flyx_seq_size probed{};
+  std::string why;
+  if (!tiered(api, bm, ctx, t, room, &probe, &probed, &why) || probed.host > budget->host_budget)
+    return freeze(kept, now, "the load's estimate (no placement with the copy fits)");
+  for (int tries = 0; tries < 2; ++tries) {
+    flyx_seq_layout ask = probe;
+    ask.strata_from = FLYX_STRATA_ADVISE;
+    flyx_seq_size advice{};
+    if (api->seq_size(bm, &ask, &advice) != 0) break;
+    // The switch it recommends, placed as a fixed position: its stagings and device part priced as they will be.
+    t.strata_from = literal_switch(std::min(advice.strata_from, ctx));
+    flyx_seq_layout placed{};
+    flyx_seq_size size{};
+    if (!tiered(api, bm, ctx, t, room, &placed, &size, &why) || size.host > budget->host_budget) break;
+    flyx_seq_layout again = placed;
+    again.strata_from = FLYX_STRATA_ADVISE;
+    flyx_seq_size check{};
+    if (api->seq_size(bm, &again, &check) != 0) break;
+    if (std::min(check.strata_from, ctx) == std::min(advice.strata_from, ctx))
+      return freeze(placed, size, "the backend's for this placement");
+    probe = placed;  // another device part: its advice, once
+  }
+  freeze(kept, now, "the load's estimate (the advice did not hold its placement)");
 }
 
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
@@ -689,30 +683,25 @@ void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   KvTiers pair = tiers;
   pair.method = budget->layout.method;
   pair.method_arg = budget->layout.method_arg;
+  pair.strata_from = budget->layout.strata_from;  // the load's switch: a pair reads as the one session does
   flyx_seq_size original{};
-  if (pair.method == FLYX_KV_AUTO) {
-    if (api->seq_size(bm, &budget->layout, &original) != 0) return;
-    // Moving the device boundary can start using a low-bit copy earlier. Keep a wholly exact context exact.
-    if (original.strata_from >= ctx) pair = exact_of(pair);
-  }
+  if (api->seq_size(bm, &budget->layout, &original) != 0) return;
   flyx_seq_layout layout{};
   flyx_seq_size size{};
   std::string why;
   if (!tiered(api, bm, ctx, pair, device, &layout, &size, &why)) return;
-  if (pair.method == FLYX_KV_AUTO && size.strata_from != original.strata_from) {
-    // Keep the old device boundary and move more layers' copies instead.
-    pair.gpu = original.device_positions;
-    if (!original.copies || !tiered(api, bm, ctx, pair, device, &layout, &size, &why, original.device_positions) ||
-        size.strata_from != original.strata_from) return;
-  }
   if (size.host > host) return;
   if (preserve_placement) {
-    // Exact rows moved before AUTO's switch, or more layers' copies in host memory: each crosses the bus every round
-    // (a copy whole past the switch: 604 MB a layer at 1M positions for Inkling-2-Mini), the second session's room
-    // used only while two long conversations run at once.
-    if (pair.method == FLYX_KV_AUTO && original.copies > 0 &&
-        size.device_positions < std::min(original.device_positions, original.strata_from))
-      budget->declined_pair_host_rows = original.strata_from - size.device_positions;
+    // Positions before AUTO's switch past the GPU's part, read exactly over the bus every round, or more layers'
+    // copies in host memory (a copy whole past the switch: 604 MB a layer at 1M positions for Inkling-2-Mini): the
+    // second session's room is used only while two long conversations run at once.  A wholly exact session counts
+    // too: a pair that moves its positions to host memory reads them over the bus.
+    if (pair.method == FLYX_KV_AUTO) {
+      const int at = std::min(original.strata_from, ctx);
+      const int one = std::max(0, at - std::min(original.device_positions, ctx));
+      const int two = std::max(0, at - std::min(size.device_positions, ctx));
+      if (two > one) budget->declined_pair_host_rows = two - one;
+    }
     if (layout.copy_host > budget->layout.copy_host)
       budget->declined_pair_copies = layout.copy_host - budget->layout.copy_host;
     if (budget->declined_pair_host_rows || budget->declined_pair_copies) return;
