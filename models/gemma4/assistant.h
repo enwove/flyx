@@ -12,11 +12,12 @@
 
 namespace flyx::models::gemma4 {
 
-// The K/V a layer of the assistant reads: its target's last layer of that kind's, and the heads that layer wrote it
-// with.
+// The K/V a layer of the assistant reads: its target's last layer of that kind's, and the heads and rotary that
+// layer wrote it with.
 struct TargetKv {
   int state = -1;  // -1: the target has no layer of the kind
-  int n_kv = 0, head_dim = 0;
+  int n_kv = 0, head_dim = 0, rot_dim = 0;
+  double theta = 0;
 };
 
 // What the assistant reads of its target beside drafters::TargetSpec's width, vocabulary, embedding and head.

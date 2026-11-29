@@ -299,7 +299,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     }
     shared_.resize(layers_.size(), l.kv_source >= 0);
     // its last layer of each kind's, by the end, is what its assistant reads
-    (l.sliding ? at.sliding : at.full) = TargetKv{T.at(attn_of[i]).attn.kv, l.n_kv, l.head_dim};
+    (l.sliding ? at.sliding : at.full) = TargetKv{T.at(attn_of[i]).attn.kv, l.n_kv, l.head_dim, l.rot_dim, l.theta};
   }
   at.window = c.window;
   target.embed = embed_;

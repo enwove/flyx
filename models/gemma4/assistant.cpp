@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "models/gemma4/assistant.h"
 
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -174,6 +175,13 @@ Config gguf_config(const ModelFile& file, const json& h, int comp) {
 
 bool is_gguf_assistant(const json& h) { return GgufMeta::is_header(h) && h.value("arch", "") == kGgufArch; }
 
+// A layer's rotary in a message: "16 dims at theta 1000000".
+std::string rotary(int rot_dim, double theta) {
+  char s[64];
+  std::snprintf(s, sizeof s, "%d dims at theta %.9g", rot_dim, theta);
+  return s;
+}
+
 }  // namespace
 
 bool is_assistant(const json& h, int target_hidden, int target_vocab) {
@@ -217,11 +225,15 @@ int build_assistant(Tables& T, const ModelFile& file, int comp, const drafters::
     const Layer& l = c.layers[size_t(i)];
     const std::string p = "draft.L" + std::to_string(i) + ".";
     if (l.inter < 1 || l.inter > kMaxWidth) throw std::runtime_error("invalid Gemma 4 assistant configuration");
-    // it reads its target's K/V as the target wrote them: the same heads
+    // it reads its target's K/V as the target wrote them: the same heads, its q turned as the target turned k
     const TargetKv& kv = l.sliding ? t.sliding : t.full;
     if (kv.state < 0 || l.head_dim != kv.head_dim || l.n_kv != kv.n_kv)
       throw std::runtime_error("Gemma 4 assistant: its layer " + std::to_string(i) + "'s K/V heads are not its "
                                "target's (" + std::to_string(l.n_kv) + " of " + std::to_string(l.head_dim) + ")");
+    // the bases as float32, as a GGUF file holds them: a config.json's double beside one is the same base
+    if (l.rot_dim != kv.rot_dim || float(l.theta) != float(kv.theta))
+      throw std::runtime_error("Gemma 4 assistant: its layer " + std::to_string(i) + "'s rotary is not its target's (" +
+                               rotary(l.rot_dim, l.theta) + "; the target's " + rotary(kv.rot_dim, kv.theta) + ")");
     if (attention_block(T, p, l, H, c.n_heads, c.window, c.eps, kv.state, n) != first + 2 * i)
       throw std::logic_error("Gemma 4 assistant: its blocks not in turn");
     const int mlp = mlp_block(T, p, H, l.inter, c.eps, n);
