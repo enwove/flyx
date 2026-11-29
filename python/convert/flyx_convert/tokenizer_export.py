@@ -170,12 +170,12 @@ def export(tokenizer_json_path: str):
         a, b = (m.split(" ", 1) if isinstance(m, str) else m)
         triples += [vocab[a], vocab[b], vocab[a + b]]
     merges_blob = struct.pack(f"<{len(triples)}I", *triples)
-    def special(a):
+    def is_special(a):
         return bool(a.get("special")) and not (metaspace and a["content"] in GEMMA4_TEXT_MARKS)
-    added_blob = json.dumps([{"id": a["id"], "content": a["content"], "special": special(a)}
+    added_blob = json.dumps([{"id": a["id"], "content": a["content"], "special": is_special(a)}
                              for a in added], ensure_ascii=False).encode()
     # The engine writes the prefix as its tokens' text where special tokens are read: each must be one.
-    special = {a["id"] for a in added if special(a)}
+    special = {a["id"] for a in added if is_special(a)}
     if any(i not in special for i in info.get("prefix_ids", [])):
         raise ValueError(f"the post-processor's tokens {info['prefix_ids']} are not all special added tokens")
     info.update(n_tokens=n, n_merges=len(triples) // 3)
