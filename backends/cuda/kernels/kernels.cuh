@@ -2061,6 +2061,10 @@ struct HybridPublish {
   int rows = 0, top_k = 0, experts = 0;
   const uint8_t* cpu_ok = nullptr;  // [experts] by slot: the CPU can read the expert's gate|up pages
   HybridTake take;  // how many of a visit's candidates the CPU takes, by their count
+  // The online bias (mapped host memory the CPU's pool tunes, HybridPool::tune; null: none) and this layer's and row
+  // class's slot in it: added to the table's take, the sum clamped to [0, the candidates, kHybridMaxJobs].
+  const volatile int8_t* bias = nullptr;
+  int slot = 0;
   const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
   const float* q8_d = nullptr;
   int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type
@@ -2075,7 +2079,7 @@ struct HybridPublish {
   int* copies_out = nullptr;          // gather_plan's copy slots without the CPU's (with copies)
 };
 void hybrid_publish(const HybridPublish& a, cudaStream_t st);
-void hybrid_wait(const HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st);
+void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st);
 struct HybridFinish {
   const HybridMailbox* box = nullptr;
   const HybridVisit* visit = nullptr;

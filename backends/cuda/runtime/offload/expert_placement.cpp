@@ -169,11 +169,16 @@ void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) 
     HybridVisit v{};
     const bool read =
         m && m->verbose && cudaMemcpy(&v, sequence->own.hybrid_visit, sizeof(v), cudaMemcpyDeviceToHost) == cudaSuccess;
-    if (read && v.handed)
+    if (read && v.handed) {
+      const auto t = pool->tune_stats();
       std::fprintf(stderr,
                    "flyx-cuda: hybrid cold experts: a session's layer visits handed the CPU %u times, %u of them "
-                   "computed by the GPU (late or refused)\n",
-                   v.handed, v.landed_late);
+                   "computed by the GPU (late or refused); the online take: %llu answers measured, %llu late, %llu "
+                   "slow, raised %llu, lowered %llu, %llu probes, bias %d to %d\n",
+                   v.handed, v.landed_late, (unsigned long long)t.visits, (unsigned long long)t.late,
+                   (unsigned long long)t.slow, (unsigned long long)t.raised, (unsigned long long)t.lowered,
+                   (unsigned long long)t.probes, t.low, t.high);
+    }
   }
   if (mapped_) mapped_->close(sequence);
   if (!cold_) return;

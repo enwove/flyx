@@ -13,12 +13,43 @@
 #include <cstdint>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "backends/cuda/kernels/hybrid_mailbox.h"
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
 
 namespace flyx::cuda {
+
+// The online take's controller (HybridPool::tune), a bias a slot (a layer and row class): pure, the times given, so
+// the tests drive it.  A late or refused answer takes 2 from its slot's bias, an answer the GPU waited more than
+// kSlowNs for takes 1, and kEarlyVisits answers in a row there before the GPU looked add 1: the CPU takes as much as it
+// finishes in time.  A bias below 0 that leaves its slot no answer to measure for a while (kProbeMinMs, doubling up to
+// kProbeMaxMs while it stays late) is tried 1 higher.  Biases stay within -kHybridMaxJobs and kHybridMaxJobs.
+class HybridTuner {
+ public:
+  struct Stats {
+    uint64_t visits = 0, late = 0, slow = 0, raised = 0, lowered = 0, probes = 0;
+    int low = 0, high = 0;  // the lowest and highest bias any slot reached
+  };
+  static constexpr uint32_t kSlowNs = 20000, kLateNs = 1000000;
+  static constexpr int kEarlyVisits = 8, kProbeMinMs = 50, kProbeMaxMs = 2000;
+  // An answer's wait at `now_ns` for `slot`: true where its bias changed, to *bias.
+  bool measured(int slot, uint32_t waited_ns, int64_t now_ns, int* bias);
+  // The slots a probe raises at `now_ns`, with their new biases.
+  std::vector<std::pair<int, int>> probe(int64_t now_ns);
+  int bias(int slot) const { return slot >= 0 && slot < kHybridSlots ? tune_[slot].bias : 0; }
+  const Stats& stats() const { return stats_; }
+
+ private:
+  struct Tune {
+    int bias = 0, early = 0;
+    bool used = false;
+    int64_t last_ns = 0, probe_ms = kProbeMinMs;
+  };
+  Tune tune_[kHybridSlots];
+  Stats stats_;
+};
 
 class HybridPool {
  public:
@@ -48,6 +79,11 @@ class HybridPool {
   // Seconds the workers take for one visit's jobs (as a mailbox carries them), timed `repeat` times: the calibration
   // of the share the CPU takes (mapped_experts.cpp).  The box is the caller's, in ordinary memory, not added.
   double time_visit(HybridMailbox* box, int repeat);
+  // The online take: `bias` (kHybridSlots bytes the GPU's publish reads, HybridPublish::bias), tuned by a HybridTuner
+  // from each visit's wait as the next one starts (HybridMailbox::waited_ns).  Null: the take stays the table's.
+  // Before any visit (the calibration runs without it).
+  void tune(volatile int8_t* bias);
+  HybridTuner::Stats tune_stats() const;
 
   static constexpr int kAwakeMs = 50;
   static constexpr int kDefaultMaxThreads = 16;
@@ -56,7 +92,10 @@ class HybridPool {
   struct Box {
     HybridMailbox* box = nullptr;
     uint32_t seen = 0;
+    uint32_t gen = 0;  // the last visit started from it, and its slot: the wait the GPU records for it
+    int slot = -1;
   };
+  void set_bias(int slot, int bias);  // under lead_mu_
   struct Plane {
     const uint8_t* base = nullptr;
     size_t pages = 0, granule = 0;
@@ -101,6 +140,12 @@ class HybridPool {
   std::atomic<int> helpers_waiting_{0};
   std::mutex visit_mu_;
   std::condition_variable visit_cv_;
+  // The online take (tune): the GPU's bias array, the lead's state a slot, and their counts.
+  volatile int8_t* bias_ = nullptr;
+  HybridTuner tuner_;  // under lead_mu_
+  mutable std::mutex stats_mu_;
+  HybridTuner::Stats stats_;  // tuner_'s, for tune_stats
+  int64_t next_probe_ns_ = 0;
 };
 
 }  // namespace flyx::cuda

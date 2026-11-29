@@ -203,10 +203,84 @@ bool HybridPool::lead() {
     // 130 ms at width 3) would otherwise find the workers asleep for its last visits.
     awake_until_.store(now_ns() + int64_t(kAwakeMs) * 1000000);
     std::atomic_thread_fence(std::memory_order_acquire);  // the visit's contents after its doorbell
+    // The box's last visit's wait, which the GPU recorded before it rang this one.
+    if (bias_ && b.gen && b.box->waited_gen == b.gen) {
+      if (int bias = 0; tuner_.measured(b.slot, b.box->waited_ns, now_ns(), &bias)) bias_[b.slot] = int8_t(bias);
+      std::lock_guard lock(stats_mu_);
+      stats_ = tuner_.stats();
+    }
     if (!start(b, bell)) b.box->ticket = bell | kHybridRefused;
+    b.gen = bell;
+    b.slot = b.box->slot;
     return true;
   }
+  if (bias_ && now_ns() >= next_probe_ns_) {
+    next_probe_ns_ = now_ns() + 1000000;  // a look a millisecond
+    for (auto [slot, bias] : tuner_.probe(now_ns())) set_bias(slot, bias);
+  }
   return false;
+}
+
+void HybridPool::tune(volatile int8_t* bias) {
+  std::lock_guard lead(lead_mu_);
+  bias_ = bias;
+  if (bias_)
+    for (int i = 0; i < kHybridSlots; ++i) bias_[i] = 0;
+}
+
+HybridTuner::Stats HybridPool::tune_stats() const {
+  std::lock_guard lock(stats_mu_);
+  return stats_;
+}
+
+void HybridPool::set_bias(int slot, int bias) {
+  bias_[slot] = int8_t(bias);
+  std::lock_guard lock(stats_mu_);
+  stats_ = tuner_.stats();
+}
+
+bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out) {
+  if (slot < 0 || slot >= kHybridSlots) return false;
+  Tune& t = tune_[slot];
+  t.used = true;
+  t.last_ns = now;
+  int bias = t.bias;
+  ++stats_.visits;
+  if (waited_ns >= kLateNs) {  // late or refused: the CPU's share cost the round its wait
+    bias -= 2;
+    t.early = 0;
+    t.probe_ms = std::min<int64_t>(t.probe_ms * 2, kProbeMaxMs);
+    ++stats_.late;
+  } else if (waited_ns > kSlowNs) {  // the GPU waited for the CPU: one expert fewer
+    bias -= 1;
+    t.early = 0;
+    ++stats_.slow;
+  } else if (++t.early >= kEarlyVisits) {  // the answers keep coming before the GPU looks: one more
+    bias += 1;
+    t.early = 0;
+    t.probe_ms = kProbeMinMs;
+  }
+  bias = std::clamp(bias, -kHybridMaxJobs, kHybridMaxJobs);
+  if (bias == t.bias) return false;
+  (bias > t.bias ? stats_.raised : stats_.lowered) += 1;
+  t.bias = *out = bias;
+  stats_.low = std::min(stats_.low, bias);
+  stats_.high = std::max(stats_.high, bias);
+  return true;
+}
+
+std::vector<std::pair<int, int>> HybridTuner::probe(int64_t now) {
+  std::vector<std::pair<int, int>> raised;
+  for (int slot = 0; slot < kHybridSlots; ++slot) {
+    Tune& t = tune_[slot];
+    if (!t.used || t.bias >= 0 || now - t.last_ns < t.probe_ms * 1000000) continue;
+    // No answer measured for a while below the table's take: perhaps it now hands none.  Try one more.
+    t.last_ns = now;
+    raised.emplace_back(slot, ++t.bias);
+    ++stats_.probes;
+    stats_.high = std::max(stats_.high, t.bias);
+  }
+  return raised;
 }
 
 // A visit's jobs, checked before any worker reads a page: a block type the CPU computes, shapes within the mailbox's,

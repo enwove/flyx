@@ -121,7 +121,8 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
 // and two mailboxes on two streams the same workers serve at once.  Wrap and wrap refused: answered and refused at the
 // generation after 0x7fffffff (a sequence's 2^31st visit), which wraps to 1: unmasked it was 0x80000000, its own refusal
 // (gen | kHybridRefused), and a refused visit then read as answered and landed the mailbox's old sums.
-enum class HybridMode { in_time, refused, late, busy, two, wrap, wrap_refused };
+// Held: the online bias at -kHybridMaxJobs, so the CPU takes none of the visit (the GPU computes every pair).
+enum class HybridMode { in_time, refused, late, busy, two, wrap, wrap_refused, held };
 
 struct HybridBox {
   HybridMailbox* box = nullptr;
@@ -172,6 +173,16 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
   const int stride = cpu_gate_up_stride(dtype), blocks = K / 256;
   const size_t payload_bytes = size_t(E) * N * blocks * stride, scale_bytes = size_t(E) * N * blocks * 2;
   HybridPool pool(2, cpu_gate_up_isa());
+  int8_t* held_host = nullptr;  // held: the online bias, in mapped host memory as the pool keeps it
+  const volatile int8_t* held_bias = nullptr;
+  if (mode == HybridMode::held) {
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&held_host), kHybridSlots, cudaHostAllocMapped));
+    std::memset(held_host, 0, kHybridSlots);
+    held_host[3] = -kHybridMaxJobs;
+    void* device = nullptr;
+    CK(cudaHostGetDevicePointer(&device, held_host, 0));
+    held_bias = static_cast<const volatile int8_t*>(device);
+  }
   constexpr size_t kPage = 4096;
   for (auto [base, bytes] : {std::pair{static_cast<const uint8_t*>(w.blk.data), payload_bytes},
                              std::pair{reinterpret_cast<const uint8_t*>(w.blk.scales), scale_bytes}}) {
@@ -231,6 +242,10 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
     a.experts = E;
     a.cpu_ok = cpu_ok;
     a.take = hybrid_share_take(500);
+    if (mode == HybridMode::held) {
+      a.bias = held_bias;
+      a.slot = 3;
+    }
     a.q8_a = sc.q8_a;
     a.q8_d = sc.q8_d;
     a.K = K;
@@ -270,7 +285,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
     hybrid_finish(f, dtype, fused, M, L.st);
   }
   CK(cudaDeviceSynchronize());
-  const char* names[] = {"in time", "refused", "late", "busy", "two mailboxes", "wrap", "wrap refused"};
+  const char* names[] = {"in time", "refused", "late", "busy", "two mailboxes", "wrap", "wrap refused", "held"};
   for (int i = 0; i < boxes; ++i) {
     const auto got = fetch(hb[size_t(i)].out, size_t(M) * ld);
     HybridVisit v{};
@@ -280,8 +295,13 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
       same &= std::memcmp(&got[size_t(p) * ld], &want[size_t(p) * ld], size_t(N_work) * sizeof(float)) == 0;
     const bool handed = v.count > 0;
     const bool answered = mode == HybridMode::in_time || mode == HybridMode::two || mode == HybridMode::wrap;
-    const bool state = (mode == HybridMode::busy ? !handed : answered ? handed && !v.late : handed && v.late) &&
-                       (!(mode == HybridMode::wrap || mode == HybridMode::wrap_refused) || v.gen == 1);
+    const bool state = (mode == HybridMode::busy || mode == HybridMode::held ? !handed
+                        : answered                                         ? handed && !v.late
+                                                                           : handed && v.late) &&
+                       (!(mode == HybridMode::wrap || mode == HybridMode::wrap_refused) || v.gen == 1) &&
+                       // the wait recorded for the CPU's online take: this generation, waited for or not
+                       (!handed || hb[size_t(i)].box->waited_gen == v.gen) &&
+                       (!handed || v.late == (hb[size_t(i)].box->waited_ns >= HybridTuner::kLateNs));
     check(same && state, std::string("hybrid round ") + bt.name + " R=" + std::to_string(R) +
                              (fused ? " fused " : " raw ") + names[int(mode)] + ": the round's bits (CPU pairs " +
                              std::to_string(v.count) + ", late " + std::to_string(v.late) + ")");
@@ -297,6 +317,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
   for (void* p : std::initializer_list<void*>{eidx, x, rs, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
                                               want_d, cpu_ok})
     if (p) CK(cudaFree(p));
+  if (held_host) CK(cudaFreeHost(held_host));
   CK(cudaFreeHost(const_cast<uint8_t*>(w.blk.data)));
   CK(cudaFreeHost(const_cast<uint16_t*>(w.blk.scales)));
 }
@@ -355,6 +376,27 @@ void hybrid_awake_case() {
 }  // namespace
 
 void test_hybrid_gate_up() {
+  // The online take's controller: kEarlyVisits answers in time raise a slot's bias, a slow one lowers it by 1, a late
+  // one by 2 (and doubles its probe interval); a bias below 0 with no answer for its interval is tried 1 higher; the
+  // bias stays within kHybridMaxJobs either way; other slots are untouched.
+  {
+    HybridTuner t;
+    constexpr int64_t ms = 1000000;
+    int bias = 0, raised = 0;
+    for (int i = 0; i < HybridTuner::kEarlyVisits; ++i) raised += t.measured(5, 0, i * ms, &bias);
+    const bool up = raised == 1 && t.bias(5) == 1 && bias == 1;
+    const bool slow = t.measured(5, HybridTuner::kSlowNs + 1, 10 * ms, &bias) && t.bias(5) == 0;
+    const bool late = t.measured(5, 2000000, 11 * ms, &bias) && t.bias(5) == -2;
+    // The late answer doubled the probe interval to 100 ms: nothing at 60 ms on, one higher at 111 ms.
+    const bool wait = t.probe(71 * ms).empty();
+    const auto probed = t.probe(111 * ms);
+    const bool probe = probed.size() == 1 && probed[0] == std::pair{5, -1} && t.bias(5) == -1 && t.bias(4) == 0;
+    for (int i = 0; i < 12; ++i) t.measured(6, 5000000, (200 + i) * ms, &bias);
+    for (int i = 0; i < 12 * HybridTuner::kEarlyVisits; ++i) t.measured(7, 0, (300 + i) * ms, &bias);
+    const bool bounded = t.bias(6) == -kHybridMaxJobs && t.bias(7) == kHybridMaxJobs;
+    check(up && slow && late && wait && probe && bounded && t.stats().late == 13 && t.stats().slow == 1,
+          "HybridTuner: answers in time raise the take, slow and late ones lower it, an idle low bias is probed");
+  }
   // A visit's generation: 31 bits from 1, wrapping past 0x7fffffff to 1; its refusal never equals it.
   {
     bool apart = true;
@@ -394,7 +436,7 @@ void test_hybrid_gate_up() {
     for (int R : {1, 4})
       for (bool fused : {true, false})
         for (HybridMode mode : {HybridMode::in_time, HybridMode::refused, HybridMode::late, HybridMode::busy,
-                                HybridMode::two, HybridMode::wrap, HybridMode::wrap_refused})
+                                HybridMode::two, HybridMode::wrap, HybridMode::wrap_refused, HybridMode::held})
           hybrid_round_case(dtype, R, fused, mode);
 }
 

@@ -728,8 +728,24 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     layer.hybrid_take[0] = it->second[0];
     layer.hybrid_take[1] = it->second[1];
   }
+  // The online take: a bias a layer and row class, which the workers tune from each visit's wait (HybridPool::tune),
+  // so the CPU takes what it finishes in time under the load it has, from the tables' measure.
+  void* bias = nullptr;
+  CK(cudaHostAlloc(&bias, kHybridSlots, cudaHostAllocMapped));
+  std::memset(bias, 0, kHybridSlots);
+  hybrid_bias_.host = static_cast<int8_t*>(bias);
+  void* device = nullptr;
+  CK(cudaHostGetDevicePointer(&device, bias, 0));
+  int index = 0;
+  for (auto& layer : pairs_)
+    if (layer.cpu_ok && index < kHybridSlots / 2) {
+      layer.hybrid_bias = static_cast<const volatile int8_t*>(device);
+      layer.hybrid_index = index++;
+    }
+  hybrid_->tune(hybrid_bias_.host);
   if (verbose_)
-    std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s)\n", hybrid_->threads(), isa_name);
+    std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s), the take tuned online\n",
+                 hybrid_->threads(), isa_name);
 }
 
 bool ExpertAddressSpace::device_resident(const MappedExpertPair& layer, size_t slot) const {

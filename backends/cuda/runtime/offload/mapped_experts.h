@@ -40,6 +40,11 @@ struct MappedExpertPair {
   const uint8_t* cpu_ok = nullptr;
   HybridTake hybrid_take[2];
   const HybridTake& hybrid_take_for(int rows) const { return hybrid_take[rows >= kHybridTakeWideRows]; }
+  // The online take's bias the GPU reads (mapped host memory; null: the table's take alone) and this layer's slots
+  // in it, a row class each.
+  const volatile int8_t* hybrid_bias = nullptr;
+  int hybrid_index = 0;
+  int hybrid_slot(int rows) const { return 2 * hybrid_index + (rows >= kHybridTakeWideRows); }
   // The gate|up block scales the CPU reads: the mapped plane, or a host copy of a plane small enough to sit in device
   // memory (ExpertAddressSpace::allocate; scales never change).
   const uint16_t* cpu_scales = nullptr;
@@ -124,6 +129,13 @@ private:
   std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   std::mutex mutex_;
   std::atomic<int> max_rows_{0};
+  // The online take's bias (kHybridSlots bytes of mapped host memory, HybridPool::tune): freed after the pool's workers.
+  struct HostBias {
+    int8_t* host = nullptr;
+    ~HostBias() {
+      if (host) cudaFreeHost(host);
+    }
+  } hybrid_bias_;
   std::unique_ptr<HybridPool> hybrid_;
   // Host copies of small scale planes in device memory, for the CPU's workers: rank_experts moves experts between
   // slots in them too, so promote takes them again before the workers resume.

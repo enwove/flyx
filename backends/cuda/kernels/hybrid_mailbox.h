@@ -42,6 +42,10 @@ struct HybridMailbox {
   alignas(64) volatile uint32_t doorbell;  // the GPU's: the generation it asks for
   alignas(64) volatile uint32_t ticket;    // the CPU's: the generation it answered
   alignas(64) int32_t dtype, K, N, jobs;   // the visit's block type, inputs, gate|up columns and jobs
+  int32_t slot;                            // its layer's tuning slot (HybridPublish::slot)
+  // The GPU's, once it has waited for a visit: its generation and how long it waited for the CPU's answer
+  // (0: the answer was there; the wait's bound: late or refused), for the CPU's online take (HybridPool::tune).
+  alignas(64) volatile uint32_t waited_gen, waited_ns;
   // Where the inputs and outputs start (bytes from the mailbox) and the outputs' row length in floats, fixed when the
   // mailbox is made for the widest layer it serves.
   uint32_t x_at, dx_at, out_at, ld_out, rows, K_max, N_max;
@@ -56,6 +60,8 @@ struct HybridMailbox {
 // measured at load for the layer and the round's rows (the visit times with and without handing k of them over,
 // mapped_experts.cpp), or a share of them (option expert_hybrid_share).  At most kHybridMaxJobs.
 constexpr int kHybridTakeEntries = 129;
+// The online take's bias for a layer and row class (HybridPublish::bias): added to its table's take, from -8 to 8.
+constexpr int kHybridSlots = 256;
 constexpr int kHybridTakeWideRows = 4;  // rounds of this many rows or more: a layer's second table
 struct HybridTake {
   uint8_t k[kHybridTakeEntries] = {};

@@ -50,7 +50,11 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     return s_first[p] == p && unsigned(e) < unsigned(a.experts) && a.cpu_ok[e];
   };
   const int n = __syncthreads_count(t < M && candidate(t));
-  if (t == 0) s_take = s_free ? hybrid_take(n, a.take) : 0;
+  if (t == 0) {
+    int take = hybrid_take(n, a.take);
+    if (a.bias) take = take + a.bias[a.slot] < 0 ? 0 : take + a.bias[a.slot];
+    s_take = s_free ? (take < n ? (take < kHybridMaxJobs ? take : kHybridMaxJobs) : n) : 0;
+  }
   __syncthreads();
   const int take = s_take;
   for (int p = t; p < M; p += blockDim.x) {
@@ -106,6 +110,7 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     box->K = a.K;
     box->N = a.N;
     box->jobs = take;
+    box->slot = a.slot;
   }
   __threadfence_system();  // every thread's writes reach the host before the doorbell
   __syncthreads();
@@ -119,18 +124,23 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
   }
 }
 
-__global__ void k_hybrid_wait(const HybridMailbox* box, HybridVisit* visit, unsigned long long wait_ns) {
+__global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned long long wait_ns) {
   if (visit->count == 0) return;
   const uint32_t gen = visit->gen;
   const unsigned long long t0 = global_ns();
   int late = 1;
-  for (;;) {
+  unsigned long long waited = 0;
+  for (bool first = true;; first = false) {
     const uint32_t ticket = box->ticket;
     if (ticket == gen) {
       late = 0;
+      if (!first) waited = global_ns() - t0;
       break;
     }
-    if (ticket == (gen | kHybridRefused) || global_ns() - t0 > wait_ns) break;
+    if (ticket == (gen | kHybridRefused) || global_ns() - t0 > wait_ns) {
+      waited = wait_ns > 0xffffffffull ? 0xffffffffull : wait_ns;  // as long as it may: the CPU's take was too much
+      break;
+    }
 #if __CUDA_ARCH__ >= 700
     __nanosleep(256);
 #endif
@@ -138,6 +148,10 @@ __global__ void k_hybrid_wait(const HybridMailbox* box, HybridVisit* visit, unsi
   visit->late = late;
   ++visit->handed;
   visit->landed_late += late;
+  // For the CPU's online take: this generation's wait, read as the next visit starts (its doorbell comes after).
+  box->waited_ns = uint32_t(waited > 0xffffffffull ? 0xffffffffull : waited);
+  __threadfence_system();
+  box->waited_gen = gen;
 }
 }  // namespace
 
@@ -148,7 +162,7 @@ void hybrid_publish(const HybridPublish& a, cudaStream_t st) {
   k_hybrid_publish<<<1, kPublishThreads, 0, st>>>(a);
 }
 
-void hybrid_wait(const HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st) {
+void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st) {
   k_hybrid_wait<<<1, 1, 0, st>>>(box, visit, (unsigned long long)std::max(0, wait_us) * 1000ull);
 }
 
