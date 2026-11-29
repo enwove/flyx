@@ -1602,7 +1602,10 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->stage_elems >= size_t(rc) * size_t(K);
       if (can_q8 && !q8_ready) moe_stage_q8(xc, ldx, K, rc, *sc, ops->mins, st);
       const int M = rc * top_k;
-      const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
+      // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
+      // rows: separately stored gate and up (Qwen4Exp) take it unfused.
+      const bool mmq = ops->mmq && (!fuse_act || W.N == 2 * I);
+      const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma) && has_sc) {
         const int bm = mma ? mma : 4;

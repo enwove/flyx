@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python" / "referen
 from flyx_ref.qwen4exp import logits as reference_logits, q8_inputs
 
 
-def write_fixture(out, ple, mixed=False):
+def write_fixture(out, ple, mixed=False, mmq=False):
     torch.manual_seed(31415)
     H, C, D, I, R = 64, 4, 32, 64, 16
     tokens = sorted(ByteLevel.alphabet()) + ["aa", "<|im_end|>", "<|endoftext|>"]
@@ -76,7 +76,7 @@ def write_fixture(out, ple, mixed=False):
         # The dedicated selection test exercises the engine's chronological tie policy.
         index_qk = model.model.layers[1].self_attn.indexer.index_qk_proj.weight
         index_qk[D : 2 * D].copy_(-index_qk[:D])
-    stem = "qwen4exp_mixed" if mixed else "qwen4exp_parent" if ple else "qwen4exp_coder"
+    stem = "qwen4exp_mmq" if mmq else "qwen4exp_mixed" if mixed else "qwen4exp_parent" if ple else "qwen4exp_coder"
     w = gguf.GGUFWriter(out / (stem + ".gguf"), "qwen4exp")
     w.add_quantization_version(2)
     w.add_string("tokenizer.ggml.model", "gpt2")
@@ -150,8 +150,11 @@ def write_fixture(out, ple, mixed=False):
         tensor(p + "ffn_gate_inp.weight", f.gate.weight)
         gate, up = f.experts.gate_up_proj.chunk(2, dim=1)
         if mixed and i == 0:
-            quantized(p + "ffn_gate_exps.weight", gate, gguf.GGMLQuantizationType.Q8_0)
-            quantized(p + "ffn_up_exps.weight", up, gguf.GGMLQuantizationType.Q4_0)
+            # mmq: a type the 64-row prompt kernel takes, the gate and up stored apart (prompt passes of 19 rows).
+            gate_type = gguf.GGMLQuantizationType.MXFP4 if mmq else gguf.GGMLQuantizationType.Q8_0
+            up_type = gguf.GGMLQuantizationType.MXFP4 if mmq else gguf.GGMLQuantizationType.Q4_0
+            quantized(p + "ffn_gate_exps.weight", gate, gate_type)
+            quantized(p + "ffn_up_exps.weight", up, up_type)
         elif not ple and i == 1:
             tensor(p + "ffn_gate_up_exps.weight", f.experts.gate_up_proj)
         else:
@@ -250,3 +253,4 @@ if __name__ == "__main__":
     for parent in (False, True):
         write_fixture(target, parent)
     write_fixture(target, True, mixed=True)
+    write_fixture(target, True, mixed=True, mmq=True)

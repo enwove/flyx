@@ -134,7 +134,8 @@ std::vector<float> reference_trace(const std::string& stem, const std::vector<in
   return trace;
 }
 
-void fixture(const std::string& stem, bool parent, const std::string& backend, bool fused) {
+void fixture(const std::string& stem, bool parent, const std::string& backend, bool fused,
+             const std::string& extra = "") {
   const auto golden = nlohmann::json::parse(std::ifstream(stem + ".json"));
   const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
   const auto wanted = golden.at("logits").get<std::vector<std::vector<float>>>();
@@ -147,7 +148,7 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     EngineOptions opt;
     opt.backend = backend;
     if (backend == "cuda")
-      opt.backend_options = fused ? "head_cert=0" : "head_cert=0,fusion=0";
+      opt.backend_options = std::string(fused ? "head_cert=0" : "head_cert=0,fusion=0") + extra;
     opt.prefill_chunk = 32;
     opt.max_ctx = 128;
     opt.ple_placement = tier;
@@ -231,6 +232,9 @@ int main(int argc, char** argv) {
     fixture(std::string(argv[1]) + "/qwen4exp_coder", false, backend, fused);
     fixture(std::string(argv[1]) + "/qwen4exp_parent", true, backend, fused);
     fixture(std::string(argv[1]) + "/qwen4exp_mixed", true, backend, fused);
+    // Separately stored gate and up in MXFP4: the prompt pass takes the 64-row kernel, and with moe_mmq=0 the 16-row.
+    fixture(std::string(argv[1]) + "/qwen4exp_mmq", true, backend, fused);
+    if (backend == "cuda") fixture(std::string(argv[1]) + "/qwen4exp_mmq", true, backend, fused, ",moe_mmq=0");
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "%s\n", ex.what());
     return 1;

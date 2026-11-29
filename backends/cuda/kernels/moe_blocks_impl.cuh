@@ -1104,7 +1104,7 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
         o[col] = moe_situ(v, acc[NP - 1][sl][e4] * rs, situ_beta, situ_linear_beta);
       } else {
         o[col] = v;
-        o[col + I_or_H] = acc[NP - 1][sl][e4] * rs;
+        if (col + I_or_H < N_exp) o[col + I_or_H] = acc[NP - 1][sl][e4] * rs;  // an odd count's last half is short
       }
     }
   }
@@ -1187,7 +1187,10 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
   if (has_q8 && (rows == 1 || (sc->tasks && max_tiles > 0))) {
     if (mma == kMmqRows) {  // a prompt pass's chunk, one of a single row too (moe_mma_rows)
       if constexpr (moe_mmq_type(F::kDtype))
-        launch_mmq_q8<F, false>(W, I, K, top_k, situ_beta, situ_linear_beta, out, ld_out, sc, max_tiles, fuse_act, st);
+        // Raw columns: the matrix's W.N columns as two halves a warp computes side by side, the stacked gate|up's I
+        // and I, a separate gate's or up's (W.N + 1) / 2 and the rest; each column the same sum either way.
+        launch_mmq_q8<F, false>(W, fuse_act ? I : (W.N + 1) / 2, K, top_k, situ_beta, situ_linear_beta, out, ld_out,
+                                sc, max_tiles, fuse_act, st);
       else
         throw std::runtime_error("moe_gate_up: no prompt kernel for this block type");
     } else if (rows > 1 && mma) {
