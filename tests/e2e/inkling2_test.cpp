@@ -1149,11 +1149,12 @@ std::vector<int32_t> fresh_gen(Engine& e, const std::vector<int32_t>& prompt, in
 
 // The bytes snapshot_save writes for the session's checkpoint of the first `pos` tokens of `prompt` (its K/V, ring
 // slots, recurrent state and hidden row): equal bytes, equal state.
-std::vector<uint8_t> checkpoint_bytes(Session& s, const std::vector<int32_t>& prompt, int pos) {
+std::vector<uint8_t> checkpoint_bytes(Session& s, const std::vector<int32_t>& prompt, int pos,
+                                      const std::vector<interfaces::MediaSpan>* media = nullptr) {
   SnapshotStore store(64ull << 20, 64ull << 10);
   std::string why;
   s.save_to(store, &why);
-  const SnapshotStore::Entry* e = store.find(prompt, size_t(pos), size_t(pos - 1));
+  const SnapshotStore::Entry* e = store.find(prompt, size_t(pos), size_t(pos - 1), media);
   if (!e) throw std::runtime_error("no checkpoint of " + std::to_string(pos) + " tokens to save (" + why + ")");
   std::vector<uint8_t> out;
   for (size_t i = 0; i < e->at.size(); ++i) {
@@ -1240,6 +1241,141 @@ void test_extended_prompt(Engine& e, Engine* drafted, const std::string& tag, in
       check(same_tokens(run_gen(*spec, whole, out, sampled, {n - 1}, n - 1), want),
             "Gate 4: the extended prompt's drafted rounds == plain decoding (" + what + ")");
     }
+  }
+}
+
+// Round tails (Session::round_tail) through what moves a session's state, on an engine of 128-row passes; each longer
+// prompt is checked against a fresh session: where it resumes, its tokens and its checkpoint's snapshot bytes.
+//   * A 266-token prompt (its last pass [256, 266) a round), a 2-token reply, then 270 tokens that leave the reply
+//     at once (prefilled only: the rollback to 266 leaves the reply's round a rollback source there): a fresh
+//     prefill of 270 computes [256, 270) as one round too, so the state is continued, and its tail still starts at
+//     256.  Then 356 tokens resume at 256, not at 266.  The same after a 230-token reply: the 270 tokens restore the
+//     checkpoint at 266 (one ending a tail, through the general restore), and 356 again resume at 256.
+//   * A stored 384-token snapshot loaded into a fresh session and prefilled to 385 (one row): 385 is not stored, and
+//     480 tokens load 384 again.
+//   * A boundary in the longer request: 138 tokens, then 142 with a boundary at 64 (a fresh prefill: passes of 64 and
+//     78 rows) resume at 128, where 142 without it continue at 138.
+//   * A last pass starting inside an image's span ([120, 132), 136 tokens: [128, 136)), where no checkpoint can be:
+//     300 tokens with the same image start over.
+void test_round_tails(Engine& e, const std::string& tag, int out) {
+  const int hidden = e.model().desc().hidden;
+  std::vector<int32_t> whole;
+  for (int i = 0; i < 700; ++i) whole.push_back(11 + int((uint32_t(i) * 2654435761u) >> 8) % 250);
+  auto first = [&](int n) { return std::vector<int32_t>(whole.begin(), whole.begin() + n); };
+  struct Media {
+    std::vector<interfaces::MediaSpan> spans;
+    std::vector<float> embeds;
+    std::vector<int32_t> rows;
+  };
+  auto session = [&]() {
+    auto s = std::make_unique<Session>(&e);
+    std::string err;
+    if (!s->init(&err)) throw std::runtime_error("session init: " + err);
+    return s;
+  };
+  // n_out < 0: prefill only.
+  auto ask = [&](Session& s, const std::vector<int32_t>& prompt, int n_out, std::vector<int32_t> ckps, int keep,
+                 const Media* m = nullptr, GenerateResult* result = nullptr) {
+    GenerateRequest req;
+    req.prompt = prompt;
+    req.prefill_only = n_out < 0;
+    req.max_new_tokens = n_out < 0 ? 1 : n_out;
+    req.ignore_eos = true;
+    req.checkpoints = ckps.empty() ? std::vector<int32_t>{int32_t(prompt.size())} : ckps;
+    req.keep_checkpoint = keep;
+    if (m) {
+      req.media_spans = m->spans;
+      req.prompt_embeds = m->embeds;
+      req.prompt_embed_rows = m->rows;
+    }
+    GenerateResult res;
+    std::string err;
+    std::vector<int32_t> tokens;
+    if (generate(s, req,
+                 [&](std::string_view, const int32_t* ids, int cnt) {
+                   tokens.insert(tokens.end(), ids, ids + cnt);
+                   return true;
+                 },
+                 &res, &err) != 0)
+      throw std::runtime_error("generate: " + err);
+    if (result) *result = res;
+    return tokens;
+  };
+  // A longer prompt `p` on `warm`: it resumes at `at`, and gives a fresh session's tokens and state.
+  auto longer = [&](Session& warm, const std::vector<int32_t>& p, int at, const std::string& what,
+                    const Media* m = nullptr) {
+    const int n = int(p.size());
+    GenerateResult res;
+    const auto got = ask(warm, p, out, {n - 1}, n - 1, m, &res);
+    auto cold = session();
+    const auto want = ask(*cold, p, out, {n - 1}, n - 1, m);
+    const auto* spans = m ? &m->spans : nullptr;
+    check(res.usage.reused_tokens == at && same_tokens(got, want) &&
+              checkpoint_bytes(warm, p, n - 1, spans) == checkpoint_bytes(*cold, p, n - 1, spans),
+          what + ": " + std::to_string(n) + " tokens resume at " + std::to_string(at) + " and give a fresh prefill's "
+              "tokens and state (" + res.reuse + ", " + std::to_string(res.usage.reused_tokens) + " reused, " + tag +
+              ")");
+  };
+
+  for (const int reply : {2, 230}) {
+    const std::string what = "a round tail after a " + std::to_string(reply) + "-token reply";
+    auto warm = session();
+    const auto said = ask(*warm, first(266), reply, {}, -1);
+    std::vector<int32_t> b = first(266);
+    b.push_back(said.at(0) == 30 ? 31 : 30);  // leaves the reply at its first token
+    b.insert(b.end(), whole.begin() + 267, whole.begin() + 270);
+    GenerateResult res;
+    ask(*warm, b, -1, {}, -1, nullptr, &res);
+    check(res.usage.reused_tokens == 266, what + ": 270 tokens a fresh prefill computes [256, 270) of in one round's "
+                                                 "pass keep the 266 (" + res.reuse + ", " + tag + ")");
+    std::vector<int32_t> c = b;
+    c.insert(c.end(), whole.begin() + 270, whole.begin() + 356);
+    longer(*warm, c, 256, what);
+  }
+  {
+    SnapshotStore stored(64ull << 20, 64ull << 10);
+    auto writer = session();
+    ask(*writer, first(384), -1, {}, -1);
+    std::string why;
+    check(writer->save_to(stored, &why) == 384, "the 384-token snapshot is stored (" + why + ", " + tag + ")");
+    auto warm = session();
+    warm->set_store(&stored);
+    GenerateResult res;
+    ask(*warm, first(385), -1, {}, -1, nullptr, &res);
+    SnapshotStore again(64ull << 20, 64ull << 10);
+    warm->save_to(again, &why);
+    check(res.usage.reused_tokens == 384 && !again.find(first(385), 385, 384),
+          "a stored snapshot then one row: the 385 is not stored (" + res.reuse + ", " + tag + ")");
+    longer(*warm, first(480), 384, "a round tail after a stored snapshot");
+  }
+  {
+    auto cut = session(), plain = session();
+    ask(*cut, first(138), -1, {}, -1);
+    ask(*plain, first(138), -1, {}, -1);
+    GenerateResult with, without;
+    ask(*cut, first(142), out, {64, 142}, -1, nullptr, &with);
+    const auto got = ask(*plain, first(142), out, {}, -1, nullptr, &without);
+    auto cold = session();
+    check(with.usage.reused_tokens == 128 && without.usage.reused_tokens == 138 &&
+              same_tokens(got, ask(*cold, first(142), out, {}, -1)),
+          "142 tokens with a boundary at 64 resume at 128, without it continue at 138 (" + with.reuse + "; " +
+              without.reuse + ", " + tag + ")");
+  }
+  {
+    Media m;
+    interfaces::MediaSpan span;
+    span.token_pos = 120;
+    span.n_tokens = 12;
+    span.n_embeds = 12;
+    for (int i = 0; i < 32; ++i) span.sha256[size_t(i)] = uint8_t(i * 7 + 1);
+    m.spans = {span};
+    for (int r = 0; r < 12; ++r) {
+      m.rows.push_back(120 + r);
+      for (int d = 0; d < hidden; ++d) m.embeds.push_back(0.02f * std::sin(0.37f * float(r * hidden + d)));
+    }
+    auto warm = session();
+    ask(*warm, first(136), -1, {}, -1, &m);
+    longer(*warm, first(300), 0, "a round tail starting inside an image's span", &m);
   }
 }
 
@@ -1815,6 +1951,7 @@ int main(int argc, char** argv) {
         o.drafter_files = {c.drafter->string()};
         auto drafted = load_engine(c.target->string(), backend, o);
         test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24);
+        test_round_tails(*plain, backend + " " + c.tag, 24);
       }
     }
 

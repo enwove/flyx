@@ -3,6 +3,7 @@
 // 1. Grammar rollback near max_ctx must not launch a speculative round past flyx_room(at, max_ctx).
 // 2. Failed Session::prepare() (rewind error) must reset device and host session state cleanly.
 // 3. Session::tokenize() must not match an empty history_text_ against every subsequent prompt.
+// 4. A backend error taking a round tail's end checkpoint fails a prefill-only request.
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -582,6 +583,57 @@ int hook_replay_head_miss(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 }
 const char* hook_stale_last_error() { return "stale unrelated error"; }
 
+// A prefill-only prompt whose last pass is a round's rows (passes of 32): its restore point is the pass's start, and
+// the checkpoint at its end serves only the same prompt again (Session::round_tail).  A backend error taking that
+// checkpoint fails the request, as one taking any other prompt-end checkpoint does.
+int g_ck_calls = 0, g_fail_ck_at = -1;
+int hook_counted_checkpoint(flyx_seq* s, int32_t c) {
+  if (++g_ck_calls == g_fail_ck_at) return -1;
+  return g_cpu->checkpoint(s, c);
+}
+
+void test_round_tail_checkpoint_error(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  auto delegated = *cpu;
+  delegated.checkpoint = hook_counted_checkpoint;
+  flyx_test_delegate(&delegated);
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 128;
+  eo.prefill_chunk = 32;
+  eo.speculative = false;
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    check(false, "load engine for the round tail's checkpoint error: " + err);
+    return;
+  }
+  const auto seed = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
+  GenerateRequest rq;
+  for (int i = 0; i < 40; ++i) rq.prompt.push_back(seed[size_t(i) % seed.size()]);
+  rq.prefill_only = true;
+  for (const bool fail : {false, true}) {
+    Session s(&engine);
+    if (!s.init(&err)) {
+      check(false, "session init: " + err);
+      return;
+    }
+    g_ck_calls = 0;
+    g_fail_ck_at = fail ? 2 : -1;
+    GenerateResult res;
+    std::string gerr;
+    const int rc = generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &gerr);
+    if (!fail)
+      check(rc == 0 && g_ck_calls == 2,
+            "a prefill-only prompt ending in a round's pass checkpoints the pass's start and its end (" +
+                std::to_string(g_ck_calls) + " checkpoints)");
+    else
+      check(rc != 0 && gerr.find("could not checkpoint") != std::string::npos && s.state_pos() == 0,
+            "a backend error checkpointing the end of a round tail fails the prefill-only request (" + gerr + ")");
+  }
+  g_fail_ck_at = -1;
+}
+
 void test_replay_head_miss_falls_back(const char* model, const flyx_backend_api* cpu) {
   g_cpu = cpu;
   g_replay_miss_calls = 0;
@@ -782,5 +834,6 @@ int main(int argc, char** argv) {
   test_capacity_parity(argv[1]);
   test_replay_head_miss_falls_back(argv[1], cpu);
   test_unaligned_prompt_end_replay(argv[1], cpu);
+  test_round_tail_checkpoint_error(argv[1], cpu);
   return flyx::test::finish("generation_test");
 }
