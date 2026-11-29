@@ -13,7 +13,6 @@
 #include <cctype>
 #include <climits>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -282,6 +281,18 @@ void append_token_bytes(std::string_view encoded, std::vector<uint8_t>* out) {
 
 void write_u32(uint8_t* dst, uint32_t v) { std::memcpy(dst, &v, 4); }
 
+// The byte a SentencePiece byte token names ("<0x0A>": 10): "<0x", two hexadecimal digits, ">"; -1 for any other text.
+int byte_token_value(std::string_view s) {
+  auto digit = [](char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+  };
+  if (s.size() != 6 || s.substr(0, 3) != "<0x" || s[5] != '>') return -1;
+  const int hi = digit(s[3]), lo = digit(s[4]);
+  return hi < 0 || lo < 0 ? -1 : hi * 16 + lo;
+}
+
 // The tokenizer tables core/tokenizer reads (the layout python/convert
 // writes), the stop tokens and the chat template, from GGUF's tokenizer keys.
 // GGUF's tokenizer models read here: gpt2 (byte-level BPE, its tokens in GPT-2's byte alphabet) and gemma4
@@ -365,12 +376,10 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
                        reinterpret_cast<const uint8_t*>(s.data() + s.size()));
       added.push_back({{"id", i}, {"content", std::string(s)}, {"special", type != 4}});
     } else if (metaspace && type == 6) {  // <0xNN>: the byte
-      unsigned v = 0;
-      if (s.size() != 6 || s.substr(0, 3) != "<0x" || s[5] != '>' || std::sscanf(std::string(s.substr(3, 2)).c_str(),
-                                                                                    "%2x", &v) != 1)
-        invalid("GGUF gemma4 byte token is not <0xNN>");
-      if (byte_token[v] >= 0) invalid("GGUF gemma4 byte token twice");
-      byte_token[v] = i;
+      const int v = byte_token_value(s);
+      if (v < 0) invalid("GGUF gemma4 byte token is not <0xNN>");
+      if (byte_token[size_t(v)] >= 0) invalid("GGUF gemma4 byte token twice");
+      byte_token[size_t(v)] = i;
       vocab_buf.push_back(uint8_t(v));
     } else if (metaspace) {  // its text, spaces written U+2581 as SentencePiece writes them
       for (size_t k = 0; k < s.size();) {

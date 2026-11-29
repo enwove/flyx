@@ -179,6 +179,101 @@ void damaged(const std::string& path) {
         "any architecture name is read");
 }
 
+// Where the elements of a GGUF metadata array (`key`, of `element` type) begin in the file: each string's bytes and
+// its length (element 8), or each 4-byte integer (4, 5; length 4).
+std::vector<std::pair<size_t, size_t>> gguf_array(const std::vector<uint8_t>& data, const std::string& key,
+                                                  uint32_t element) {
+  size_t at = locate(data, key) + key.size();
+  uint32_t type = 0, got = 0;
+  uint64_t count = 0;
+  if (at + 16 > data.size()) throw std::runtime_error("bad fixture array " + key);
+  std::memcpy(&type, data.data() + at, 4);
+  std::memcpy(&got, data.data() + at + 4, 4);
+  std::memcpy(&count, data.data() + at + 8, 8);
+  if (type != 9 || got != element) throw std::runtime_error("fixture array of another type: " + key);
+  at += 16;
+  std::vector<std::pair<size_t, size_t>> out;
+  for (uint64_t i = 0; i < count; ++i) {
+    uint64_t length = 4;
+    if (element == 8) {
+      if (at + 8 > data.size()) throw std::runtime_error("bad fixture array " + key);
+      std::memcpy(&length, data.data() + at, 8);
+      at += 8;
+    }
+    if (length > data.size() - at) throw std::runtime_error("bad fixture array " + key);
+    out.push_back({at, size_t(length)});
+    at += size_t(length);
+  }
+  return out;
+}
+
+// A gemma4 tokenizer whose byte tokens are not <0x00>..<0xFF> once each, or with a raw space in a piece (SentencePiece
+// writes a space U+2581): rejected with a message, nothing kept.
+void damaged_gemma4_tokenizer(const std::string& path) {
+  const auto original = read(path);
+  const auto tokens = gguf_array(original, "tokenizer.ggml.tokens", 8);
+  const auto types = gguf_array(original, "tokenizer.ggml.token_type", 5);
+  auto text = [&](size_t i) { return std::string(original.begin() + tokens[i].first,
+                                                 original.begin() + tokens[i].first + tokens[i].second); };
+  auto token = [&](const std::string& s) {
+    for (size_t i = 0; i < tokens.size(); ++i)
+      if (text(i) == s) return i;
+    throw std::runtime_error("missing fixture token " + s);
+  };
+  auto type_at = [&](size_t i) {
+    int32_t t;
+    std::memcpy(&t, original.data() + types.at(i).first, 4);
+    return t;
+  };
+  auto reject = [&](const std::vector<uint8_t>& data, const std::string& what, const std::string& because) {
+    ModelFile::Contents c;
+    std::string error;
+    const bool ok = modelfile::read_gguf(data.data(), data.size(), "fixture", &c, &error);
+    check(!ok && error.find(because) != std::string::npos && c.tensors.empty() && c.owned.empty(),
+          "reject a gemma4 tokenizer with " + what + (ok ? "" : ": " + error));
+  };
+  {
+    ModelFile::Contents c;
+    std::string error;
+    check(tokens.size() == types.size() && type_at(token("<0x41>")) == 6 &&
+              modelfile::read_gguf(original.data(), original.size(), "fixture", &c, &error),
+          "the gemma4 tokenizer as written: " + error);
+  }
+  // Two hexadecimal digits: no sign (a negative byte indexed far past the reader's table of 256), space or other.
+  for (const char* digits : {"G1", "-1", "+1", " 1", "-F"}) {
+    auto data = original;
+    std::memcpy(data.data() + tokens[token("<0x41>")].first + 3, digits, 2);
+    reject(data, std::string("byte token <0x") + digits + ">", "byte token is not <0xNN>");
+  }
+  {
+    auto data = original;  // <0x6A> written <0x4a>: byte 0x4A's second token (the same text twice is a duplicate)
+    std::memcpy(data.data() + tokens[token("<0x6A>")].first + 3, "4a", 2);
+    reject(data, "the token of byte 0x4A twice", "byte token twice");
+  }
+  {
+    auto data = original;
+    const int32_t normal = 1;
+    std::memcpy(data.data() + types[token("<0x41>")].first, &normal, 4);
+    reject(data, "no byte token for 0x41 (<0x41> a piece)", "without the token of byte 65");
+  }
+  {
+    auto data = original;
+    bool patched = false;
+    for (size_t i = 0; i < tokens.size() && !patched; ++i) {
+      if (type_at(i) != 1) continue;
+      for (size_t k = 0; k < tokens[i].second && !patched; ++k) {
+        uint8_t& c = data[tokens[i].first + k];
+        if (c >= 'a' && c <= 'z') {
+          c = ' ';
+          patched = true;
+        }
+      }
+    }
+    check(patched, "a piece with a letter in the gemma4 tokenizer");
+    reject(data, "a space in a piece", "token with a space in it");
+  }
+}
+
 void quantization_version(const std::string& path) {
   auto data = read(path);
   const std::string key = "general.quantization_version";
@@ -588,6 +683,7 @@ int main(int argc, char** argv) {
   same_file(dir + "/tiny.flyx", dir + "/tiny_bf16.gguf", "qwen35");
   same_file(dir + "/tiny_qwen3.flyx", dir + "/tiny_qwen3_gguf.gguf", "qwen3");
   damaged(dir + "/tiny_qwen3_gguf.gguf");
+  damaged_gemma4_tokenizer(dir + "/gemma4_tok.gguf");
   quantization_version(dir + "/quant_Q4_K.gguf");
   split_gguf(dir);
   companion_skips_tokenizer(dir + "/tiny_gguf.gguf");
