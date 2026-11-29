@@ -2472,6 +2472,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       CK(cudaEventRecord(s->ready_ev, s->st));
       CK(cudaStreamWaitEvent(B.st, s->ready_ev, 0));
       Pass ps{plans[idx], s, seq_rows, true, false, certified(s, gens[idx]), penalized(gens[idx])};
+      ps.sampled = gens[idx]->temperature > 0.f;  // set_gen's G->temperature > 0
       ps.strata = strata;
       ps.v = slice(bp.v, m, at);
       bp.cert = bp.cert && ps.cert;
@@ -2480,7 +2481,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       at += ps.rows;
       key.seqs[i] = {uintptr_t(s), uintptr_t(plans[idx]),
                      (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.strata << 2) | (s->copy_dev ? 16 : 0) |
-                         ((copy_epoch + 1) << 5)};
+                         (ps.sampled ? 32 : 0) | ((copy_epoch + 1) << 6)};
     }
     key.cert = bp.cert;
     ++B.launched;

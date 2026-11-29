@@ -280,6 +280,8 @@ int main(int argc, char** argv) {
   test_dv();
   test_dspine();
   test_sample();
+  test_sample_topk();
+  test_sample_seqs();
   test_penalize();
   test_wide_rows_choice();
   test_fp4();

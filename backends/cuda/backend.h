@@ -134,9 +134,9 @@ inline void destroy_side(SideStream& s) {
 //                         skips it after a no-op round (measurement and tests: what the conditional node takes)
 //   fusion=0              the generic implementation of every region, no fused overrides
 //   gdn_round=0           a GDN layer's round as four kernels, not one
-//   seq_batch=0           a round of several sessions launches each session's GDN mixer, attention and draft steps'
-//                         own kernels on its own, not one launch for those that take one (KernelOptions::seq_batch;
-//                         the same bits)
+//   seq_batch=0           a round of several sessions launches each session's GDN mixer, attention, draft steps' own
+//                         kernels and sampling on its own, not one launch for those that take one
+//                         (KernelOptions::seq_batch; the same bits)
 //   stacks=0              every run of one block type in a stack its own round launch (gemm_blocks_staged_runs)
 //   round_glu=0           a round's SwiGLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
@@ -2085,6 +2085,8 @@ struct Pass {
   bool sample_last;      // prefill: head on the last row
   bool cert = false;     // the head chooses with the certified head (greedy, no mask, option head_cert)
   bool pen = false;      // the request has a penalty: the head's logits are penalized before the choice
+  bool sampled = false;  // the request samples (temperature > 0): a batch's head samples its rows (sample_seqs),
+                         // else choose_rows' greedy half alone chooses them (seq_batch, fusion)
   bool relaxed = false;  // the request asks for relaxed acceptance (a round with drafts)
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,

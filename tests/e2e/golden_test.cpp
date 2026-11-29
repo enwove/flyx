@@ -5103,8 +5103,10 @@ int main(int argc, char** argv) {
         batch_rounds(W, four, mix, what + ", the first stopped, grammar masks, a penalty", -1, own);
       }
       // The first drafter's chains of 1, 3, 5 and 7 drafts beside a plain round, 31 rows, each sequence its own
-      // sampling, one under a grammar's mask, one stopping at its limit within the rounds: what a server's rounds of
-      // several sessions hold (each session's GDN mixer and attention in one launch for them all, seq_batch).
+      // sampling (one Qwen3.5's without thinking, as serve resolves it for such a checkpoint: T 0.7, top-p 0.8, top-k
+      // 20, presence 1.5), one under a grammar's mask, one stopping at its limit within the rounds: what a server's
+      // rounds of several sessions hold (each session's GDN mixer and attention, and the sampling of those that sample,
+      // in one launch for them all, seq_batch).
       std::vector<size_t> chains;
       for (int want : {1, 3, 5, 7})
         for (size_t i = 0; i < W->widths().size(); ++i)
@@ -5119,10 +5121,13 @@ int main(int argc, char** argv) {
         std::vector<flyx_gen_params> own = mixed_sampling(plan_of.size());
         std::vector<uint32_t> mask(size_t(W->model().desc().vocab + 31) / 32, 0);
         for (int v = 0; v < W->model().desc().vocab; v += 3) mask[size_t(v) / 32] |= 1u << (v % 32);
+        own[1].top_p = 0.8f;  // T 0.7: mixed_sampling's
+        own[1].top_k = 20;
+        own[1].presence_penalty = 1.5f;
         own[4].mask = mask.data();
         own[6].limit = int32_t(seven[6].size()) + 9;
         batch_rounds(W, seven, plan_of, "chains of 1, 3, 5 and 7 drafts and a plain round, 31 rows, each its own "
-                     "sampling, a mask, a stop", -1, own);
+                     "sampling (one Qwen3.5's without thinking), a mask, a stop", -1, own);
       }
     }
     if (k == 1 && backend == "cuda") {  // tree rounds (the reference backend has none)

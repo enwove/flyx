@@ -453,6 +453,328 @@ void test_sample() {
   }
 }
 
+// Sampling's two shortcuts (sample_rows: a list of a row's largest logits for 0 < top_k <= 1024, one pass where every
+// candidate is kept) against its general path alone (sample_rows_generic), byte for byte, in launches of waves of a
+// row an SM: ordinary rows; rows whose k-th listed logit is more than -kSampleZMin temperatures below the max (the list
+// sorted, then the general path), each wave of them followed by a wave of rows with fewer than top_k logits not NaN
+// (the rest NaN; their blocks on SMs whose shared memory still holds the lists before); z tied across tau (the k-th
+// largest of the threads' maxima) at a raw logit's scale, the k-th largest logit's z that of the one below it; more
+// logits tied at the top than the list holds; infinities; NaN among the logits; top_k from 1 to the vocabulary and 0,
+// top_p from 1e-6 to 1, temperatures from 1e-40 to 100; a vocabulary the float4 loads do not divide; the grammar's mask
+// on row 0 (a quarter of the tokens; all but the row's 64 largest, which leaves the fallback).  And the float64
+// reference's tokens on rows without near ties.
+void test_sample_topk() {
+  std::printf("sampling's shortcuts against its general path\n");
+  seed("sampling shortcuts");
+  int device = 0, sms = 0;
+  CK(cudaGetDevice(&device));
+  CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+  enum Kind { kOrdinary, kFar, kFew, kTied, kOverflow, kInf, kNan };
+  const float u10 = 9.5367431640625e-07f;  // ulp(10)
+  const float qnan = std::numeric_limits<float>::quiet_NaN(), pinf = std::numeric_limits<float>::infinity();
+  std::normal_distribution<float> nd(0.f, 1.f);
+  auto fill = [&](Kind kind, int r, float* L, int V) {
+    switch (kind) {
+      case kOrdinary:  // a bulk near 0, a few up to about 30: a real head's shape
+      case kNan:
+        for (int v = 0; v < V; ++v) L[v] = 3.f * nd(rng);
+        for (int j = 0; j < 40; ++j) L[(j * 1031 + r * 7) % V] = 30.f - 0.6f * float(j) + 0.1f * nd(rng);
+        if (kind == kNan)
+          for (int v = r % 10; v < V; v += 10) L[v] = qnan;
+        break;
+      case kFar:  // the list's k-th logit far below the max at T <= 1
+        for (int v = 0; v < V; ++v) L[v] = 3.f * nd(rng);
+        for (int j = 0; j < 40; ++j) L[(j * 1031 + r * 7 + 13) % V] = 50.f - 0.5f * float(j);
+        L[(r * 3137 + 5) % V] = 100.f;
+        break;
+      case kFew:  // ten logits in [-2, 2], none at token 0
+        for (int v = 0; v < V; ++v) L[v] = qnan;
+        for (int j = 0; j < 10; ++j) L[1000 + 1499 * j + r % 97] = 2.f - 0.4f * float(j);
+        break;
+      case kTied:  // the max 30 and 25 logits 10 + j ulp(10) each in its own thread: fl(L - 30) pairs them
+        for (int v = 0; v < V; ++v) L[v] = nd(rng) - 5.f;
+        for (int j = 0; j < 25; ++j) L[4 * (41 * j + 7) + r % 4] = 10.f + float(j + r % 3) * u10;
+        L[4 * 900] = 30.f;
+        break;
+      case kOverflow:  // 3000 logits tied at the top
+        for (int v = 0; v < V; ++v) L[v] = nd(rng);
+        for (int j = 0; j < 3000; ++j) L[(j * 7919 + r) % V] = 5.f;
+        break;
+      case kInf:  // one +inf; half the vocabulary -inf; all but five -inf
+        for (int v = 0; v < V; ++v) L[v] = r % 3 == 2 ? -pinf : 3.f * nd(rng);
+        if (r % 3 == 0) L[(r * 131 + 17) % V] = pinf;
+        if (r % 3 == 1)
+          for (int v = 0; v < V; v += 2) L[v] = -pinf;
+        if (r % 3 == 2)
+          for (int j = 0; j < 5; ++j) L[(r * 37 + j * 2011) % V] = 1.f - float(j);
+        break;
+    }
+  };
+  struct Gen {
+    float T, top_p;
+    int top_k;
+  };
+  auto gen = [](const Gen& c, uint64_t seed, bool mask) { return gen_params(c.T, c.top_p, c.top_k, seed, mask); };
+  DevParams* P = params(321);
+  // Every launch of `rows` rows (logits ld V) both ways, for each configuration: the rows whose tokens differ.
+  auto compare = [&](const float* dl, int V, int rows, const std::vector<Gen>& cfgs, const char* what) {
+    float* cz = dev<float>(size_t(rows) * V);
+    int* ci = dev<int>(size_t(rows) * V);
+    int *fast = dev<int>(rows), *general = dev<int>(rows);
+    long differ = 0, total = 0;
+    for (const Gen& c : cfgs) {
+      DevGen* G = gen(c, 99 + uint64_t(c.top_k), false);
+      sample_rows(dl, V, V, rows, P, 1, G, nullptr, cz, ci, fast, 0);
+      sample_rows_generic(dl, V, V, rows, P, 1, G, nullptr, cz, ci, general, 0);
+      const auto a = down_i(fast, rows), b = down_i(general, rows);
+      for (int r = 0; r < rows; ++r) differ += a[size_t(r)] != b[size_t(r)];
+      total += rows;
+      CK(cudaFree(G));
+    }
+    std::printf("  %-4s %s: %ld of %ld tokens differ\n", differ ? "FAIL" : "ok", what, differ, total);
+    g_fail += differ != 0;
+    CK(cudaFree(cz));
+    CK(cudaFree(ci));
+    CK(cudaFree(fast));
+    CK(cudaFree(general));
+  };
+  std::vector<Gen> sweep;
+  const int V = 16384, V_odd = 16387;
+  for (float T : {1e-40f, 0.01f, 0.7f, 1.f, 100.f})
+    for (int k : {1, 20, 1023, 1024, 1025, V - 1, V, 0})
+      for (float p : {1.f, 0.95f, 0.5f, 1e-6f}) sweep.push_back({T, p, k});
+  for (float T : {1.f, 0.7f, 1.3f})  // z ties at the cut (the tied rows' 18th to 22nd largest)
+    for (int k : {18, 19, 20, 21, 22})
+      for (float p : {1.f, 0.9f}) sweep.push_back({T, p, k});
+  const std::vector<Kind> waves = {kFar, kFew, kFar, kFew, kOrdinary, kTied, kOverflow, kInf, kNan};
+  const int rows = int(waves.size()) * sms;
+  std::vector<float> host(size_t(rows) * V);
+  for (int r = 0; r < rows; ++r) fill(waves[size_t(r / sms)], r, host.data() + size_t(r) * V, V);
+  float* dl = dev<float>(host.size());
+  CK(cudaMemcpy(dl, host.data(), host.size() * 4, cudaMemcpyHostToDevice));
+  compare(dl, V, rows, sweep, ("every kind of row, " + std::to_string(sweep.size()) + " configurations").c_str());
+  {  // the rows tied at the cut are there: the k-th largest logit's z (float32, as the kernels scale) the next one's
+    long tied = 0;
+    for (float T : {1.f, 0.7f, 1.3f})
+      for (int k : {18, 19, 20, 21, 22})
+        for (int r = 5 * sms; r < 6 * sms; ++r) {
+          std::vector<float> top;
+          for (int j = 0; j < 25; ++j) top.push_back(host[size_t(r) * V + size_t(4 * (41 * j + 7) + r % 4)]);
+          std::sort(top.begin(), top.end(), [](float x, float y) { return x > y; });
+          const float invT = 1.f / T;
+          tied += (top[size_t(k - 2)] - 30.f) * invT == (top[size_t(k - 1)] - 30.f) * invT;
+        }
+    std::printf("  %-4s z tied across the cut: %ld of %d rows\n", tied ? "ok" : "FAIL", tied, 15 * sms);
+    g_fail += tied == 0;
+  }
+  {  // the grammar's mask on row 0, a launch a row
+    std::vector<Gen> cfgs;
+    for (float T : {0.01f, 0.7f, 1.f})
+      for (int k : {1, 20, 1024, 0})
+        for (float p : {1.f, 0.5f}) cfgs.push_back({T, p, k});
+    const int words = (V + 31) / 32;
+    float* cz = dev<float>(size_t(V));
+    int* ci = dev<int>(size_t(V));
+    int* out = dev<int>(2);
+    uint32_t* dmask = dev<uint32_t>(size_t(words));
+    long differ = 0, total = 0;
+    for (size_t w = 0; w < waves.size(); ++w)
+      for (int r = int(w) * sms; r < int(w) * sms + 2; ++r) {
+        const float* L = host.data() + size_t(r) * V;
+        std::vector<int> order(static_cast<size_t>(V));
+        for (int v = 0; v < V; ++v) order[size_t(v)] = v;
+        std::partial_sort(order.begin(), order.begin() + 64, order.end(), [&](int a, int b) {
+          return std::isnan(L[b]) ? !std::isnan(L[a]) : !std::isnan(L[a]) && L[a] > L[b];
+        });
+        std::vector<uint32_t> quarter(size_t(words), 0), not_top(size_t(words), ~0u);
+        for (int v = 0; v < V; ++v)
+          if (ops::mix64(uint64_t(v) * 7919u) % 4 == 0) quarter[size_t(v >> 5)] |= 1u << (v & 31);
+        for (int i = 0; i < 64; ++i) not_top[size_t(order[size_t(i)] >> 5)] &= ~(1u << (order[size_t(i)] & 31));
+        for (const auto* mask : {&quarter, &not_top}) {
+          CK(cudaMemcpy(dmask, mask->data(), size_t(words) * 4, cudaMemcpyHostToDevice));
+          for (const Gen& c : cfgs) {
+            DevGen* G = gen(c, 5 + uint64_t(r), true);
+            sample_rows(dl + size_t(r) * V, V, V, 1, P, 1, G, dmask, cz, ci, out, 0);
+            sample_rows_generic(dl + size_t(r) * V, V, V, 1, P, 1, G, dmask, cz, ci, out + 1, 0);
+            const auto got = down_i(out, 2);
+            differ += got[0] != got[1];
+            ++total;
+            CK(cudaFree(G));
+          }
+        }
+      }
+    std::printf("  %-4s the grammar's mask on row 0: %ld of %ld tokens differ\n", differ ? "FAIL" : "ok", differ,
+                total);
+    g_fail += differ != 0;
+    CK(cudaFree(cz));
+    CK(cudaFree(ci));
+    CK(cudaFree(out));
+    CK(cudaFree(dmask));
+  }
+  {  // the float64 reference: ordinary rows, with NaN among them, and the rows of fewer logits than top_k (NaN -inf
+     // to it: neither is a candidate or the max)
+    std::vector<Gen> cfgs;
+    for (float T : {0.7f, 1.f})
+      for (int k : {1, 20, 1024, 0})
+        for (float p : {1.f, 0.95f}) cfgs.push_back({T, p, k});
+    int* out = dev<int>(rows);
+    float* cz = dev<float>(size_t(rows) * V);
+    int* ci = dev<int>(size_t(rows) * V);
+    long mism = 0, n = 0;
+    std::vector<double> row(static_cast<size_t>(V));
+    for (const Gen& c : cfgs) {
+      DevGen* G = gen(c, 2024, false);
+      sample_rows(dl, V, V, rows, P, 1, G, nullptr, cz, ci, out, 0);
+      const auto got = down_i(out, rows);
+      flyx_gen_params g{};
+      g.temperature = c.T;
+      g.top_p = c.top_p;
+      g.top_k = c.top_k;
+      g.seed = 2024;
+      for (int r = 0; r < rows; ++r) {
+        const Kind kind = waves[size_t(r / sms)];
+        if (!(kind == kFew || ((kind == kOrdinary || kind == kNan) && r % sms < 16))) continue;
+        for (int v = 0; v < V; ++v) {
+          const float x = host[size_t(r) * V + size_t(v)];
+          row[size_t(v)] = std::isnan(x) ? -INFINITY : double(x);
+        }
+        mism += got[size_t(r)] != ops::sample_token(row.data(), V, g, 322 + r);
+        ++n;
+      }
+      CK(cudaFree(G));
+    }
+    const bool ok = mism * 50 <= n;  // float32 vs float64 near-ties only
+    std::printf("  %-4s == float64 reference (%ld of %ld differ)\n", ok ? "ok" : "FAIL", mism, n);
+    g_fail += !ok;
+    CK(cudaFree(out));
+    CK(cudaFree(cz));
+    CK(cudaFree(ci));
+  }
+  CK(cudaFree(dl));
+  {  // scalar loads: a vocabulary the float4 loads do not divide
+    const std::vector<Kind> odd_waves = {kFar, kFew, kOrdinary, kTied};
+    const int rows_odd = int(odd_waves.size()) * sms;
+    std::vector<float> h(size_t(rows_odd) * V_odd);
+    for (int r = 0; r < rows_odd; ++r) fill(odd_waves[size_t(r / sms)], r, h.data() + size_t(r) * V_odd, V_odd);
+    float* d = dev<float>(h.size());
+    CK(cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+    std::vector<Gen> cfgs;
+    for (float T : {0.01f, 0.7f, 1.f})
+      for (int k : {1, 20, 1024, 0})
+        for (float p : {1.f, 0.5f}) cfgs.push_back({T, p, k});
+    compare(d, V_odd, rows_odd, cfgs, "a vocabulary of 16387, 24 configurations");
+    CK(cudaFree(d));
+  }
+}
+
+// The sampled half of a round of several sessions in one launch (sample_seqs) against each session's own choose_rows,
+// byte for byte: kSampleSeqs + 8 sessions (more than a launch takes), listed out of their rows' order, of 1 to 16 rows
+// at their own positions, after their own penalties (penalize_rows: their reply counts and drafts): greedy ones
+// (choose_rows_greedy, as a round of several sessions chooses them; one also in sample_seqs' list, its rows left as
+// they are), sampled ones of their own temperatures, top_k (past 1024 too), top_p, seeds and rows' positions, the
+// grammar's mask on a session's row 0, one whose rows hold fewer than top_k logits not NaN.
+void test_sample_seqs() {
+  std::printf("sampling, several sequences in one launch\n");
+  seed("sample seqs");
+  const int V = 16384, n = kSampleSeqs + 8, chunks = (V + 4095) / 4096;
+  struct Seq {
+    DevParams* P;
+    DevGen* G;
+    uint32_t* mask;
+    Reply reply;
+    int* drafts;
+    float *cz1, *cz2, *argv;
+    int *ci1, *ci2, *argi;
+    int first, rows, base_add;
+    bool sampled;
+  };
+  std::vector<Seq> seqs(static_cast<size_t>(n));
+  std::uniform_int_distribution<int> tok(0, V - 1);
+  int total = 0;
+  for (int i = 0; i < n; ++i) {
+    Seq& q = seqs[size_t(i)];
+    q.rows = 1 + (7 * i) % 16;
+    q.first = total;
+    total += q.rows;
+    q.base_add = i % 6 == 4 ? 3 : 1;
+    q.P = params(50 + 13 * i);
+    DevGen g{};
+    g.top_p = 1.f;
+    g.seed = 1000 + uint64_t(i);
+    if (i % 4 == 1) g.temperature = 0.7f, g.top_p = 0.8f, g.top_k = 20;  // serve's for Qwen3.5 and Qwen3, no thinking
+    if (i % 4 == 2) g.temperature = 1.f;
+    if (i % 4 == 3) g.temperature = 0.5f + 0.1f * float(i % 7), g.top_p = 0.95f, g.top_k = 1 + (97 * i) % 1100;
+    if (i % 3 == 1) g.presence = 1.5f, g.frequency = 0.25f;
+    g.mask = i % 5 == 2;
+    q.sampled = g.temperature > 0.f;
+    q.G = dev<DevGen>(1);
+    CK(cudaMemcpy(q.G, &g, sizeof g, cudaMemcpyHostToDevice));
+    const int words = (V + 31) / 32;
+    std::vector<uint32_t> mask(size_t(words), 0);
+    for (int v = 0; v < V; ++v)
+      if (ops::mix64(uint64_t(v) * 31 + uint64_t(i)) % 4 == 0) mask[size_t(v >> 5)] |= 1u << (v & 31);
+    q.mask = dev<uint32_t>(size_t(words));
+    CK(cudaMemcpy(q.mask, mask.data(), size_t(words) * 4, cudaMemcpyHostToDevice));
+    std::vector<int> count(size_t(V), 0), seen;
+    for (int j = 0; j < 40; ++j) {
+      const int t = tok(rng);
+      if (count[size_t(t)]++ == 0) seen.push_back(t);
+    }
+    const int n_seen = int(seen.size());
+    q.reply = {dev<int>(size_t(V)), dev<int>(seen.size()), dev<int>(1)};
+    CK(cudaMemcpy(q.reply.count, count.data(), size_t(V) * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(q.reply.seen, seen.data(), seen.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(q.reply.n_seen, &n_seen, 4, cudaMemcpyHostToDevice));
+    std::vector<int> drafts(16);  // the reply's tokens among them
+    for (int& d : drafts) d = tok(rng) % 3 == 0 ? seen[size_t(tok(rng)) % seen.size()] : tok(rng);
+    q.drafts = dev<int>(16);
+    CK(cudaMemcpy(q.drafts, drafts.data(), 16 * 4, cudaMemcpyHostToDevice));
+    q.cz1 = dev<float>(size_t(q.rows) * V), q.cz2 = dev<float>(size_t(q.rows) * V);
+    q.ci1 = dev<int>(size_t(q.rows) * V), q.ci2 = dev<int>(size_t(q.rows) * V);
+    q.argv = dev<float>(size_t(q.rows) * chunks), q.argi = dev<int>(size_t(q.rows) * chunks);
+  }
+  std::vector<float> host(size_t(total) * V);
+  std::normal_distribution<float> nd(0.f, 3.f);
+  for (int r = 0; r < total; ++r) {
+    float* L = host.data() + size_t(r) * V;
+    for (int v = 0; v < V; ++v) L[v] = nd(rng);
+    for (int j = 0; j < 30; ++j) L[(j * 1031 + r * 7) % V] = 25.f - 0.5f * float(j);
+  }
+  for (int r = seqs[5].first; r < seqs[5].first + seqs[5].rows; ++r) {  // fewer logits than its top_k (20)
+    float* L = host.data() + size_t(r) * V;
+    for (int v = 0; v < V; ++v) L[v] = std::numeric_limits<float>::quiet_NaN();
+    for (int j = 0; j < 10; ++j) L[1000 + 1499 * j + r % 97] = 2.f - 0.4f * float(j);
+  }
+  float *alone = dev<float>(host.size()), *together = dev<float>(host.size());
+  CK(cudaMemcpy(alone, host.data(), host.size() * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(together, host.data(), host.size() * 4, cudaMemcpyHostToDevice));
+  int *out1 = dev<int>(size_t(total)), *out2 = dev<int>(size_t(total));
+  CK(cudaMemset(out1, 0xFF, size_t(total) * 4));
+  CK(cudaMemset(out2, 0xFF, size_t(total) * 4));
+  for (const Seq& q : seqs) {  // each session's own launches
+    float* lg = alone + size_t(q.first) * V;
+    penalize_rows(lg, V, V, q.rows, q.G, q.reply, q.drafts, 0);
+    choose_rows(lg, V, V, q.rows, q.P, q.base_add, q.G, q.mask, q.cz1, q.ci1, q.argv, q.argi, out1 + q.first, 0);
+  }
+  std::vector<SampleSeq> list;
+  for (int odd = 1; odd >= 0; --odd)  // odd sessions first, then even ones: not in their rows' order
+    for (int i = odd; i < n; i += 2) {
+      const Seq& q = seqs[size_t(i)];
+      float* lg = together + size_t(q.first) * V;
+      penalize_rows(lg, V, V, q.rows, q.G, q.reply, q.drafts, 0);
+      if (!q.sampled) choose_rows_greedy(lg, V, V, q.rows, q.G, q.mask, q.argv, q.argi, out2 + q.first, 0);
+      if (q.sampled || i == 0)
+        list.push_back({q.P, q.G, q.mask, q.cz2, q.ci2, out2 + q.first, q.first, q.rows, q.base_add});
+    }
+  sample_seqs(list.data(), int(list.size()), together, V, V, 0);
+  expect_same("the penalized logits", same_bytes(alone, together, host.size() * 4));
+  expect_same("every session's tokens those of its own choose_rows", same_bytes(out1, out2, size_t(total) * 4));
+  int sampled = 0;
+  for (const Seq& q : seqs) sampled += q.sampled;
+  std::printf("       (%d sessions, %d sampled, %d rows, %d launches)\n", n, sampled, total,
+              (int(list.size()) + kSampleSeqs - 1) / kSampleSeqs);
+}
+
 void test_select() {
   std::printf("argmax, top-k, candidate walk\n");
   seed("argmax");

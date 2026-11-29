@@ -7,8 +7,9 @@
 // sequence's GDN mixer runs gdn_round straight into its slice of the shared presplit buffer before one output GEMM;
 // attention writes its slice to act before the shared output GEMM (same bits as the generic path).  With option
 // seq_batch the fused regions launch the sequences' mixers that gdn_round takes once for them all (gdn_round_seqs),
-// and so the attention of those whose K/V are on the device (attn_prep_seqs, attention_seqs): each sequence's blocks
-// are the ones a launch of its own has, so its bits too.  The generic regions (fusion=0) launch each sequence's own.
+// and so the attention of those whose K/V are on the device (attn_prep_seqs, attention_seqs) and the sampling of those
+// that sample (sample_seqs): each sequence's blocks are the ones a launch of its own has, so its bits too.  The generic
+// regions (fusion=0) launch each sequence's own.
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
@@ -238,7 +239,10 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, bool generic
 // The head over all the rows at once, the weights read once; each sequence's penalties and choice on its rows.  The
 // certified head when every sequence chooses with it (it gives the token the full head gives, whatever rows run with
 // it), else the full head for all: every row the bits a round of 16 gives it.  The logits: the lead's (a round's
-// FLYX_MAX_ROWS rows), a wide batch's the batch's (BatchRounds::logits).
+// FLYX_MAX_ROWS rows), a wide batch's the batch's (BatchRounds::logits).  With seq_batch and fusion the sequences that
+// sample choose in one launch for them all (sample_seqs: each row the token choose_rows gives it), the others with
+// choose_rows' greedy half (Pass::sampled, a bit of the batch graph's key, says which); fusion=0 or seq_batch=0, a
+// sequence at a time (choose_rows).
 void head_rows(const BatchPass& bp, const HeadBlock& h) {
   flyx_seq* lead = bp.seq[0].s;
   flyx_bmodel* m = lead->m;
@@ -248,14 +252,20 @@ void head_rows(const BatchPass& bp, const HeadBlock& h) {
   RowView v = bp.v;
   if (wide) v.logits = B.logits;
   head_logits(h, v, 0, bp.rows, bp.cert, wide ? B.cert : lead->cert, m->opt.kernels);
+  const bool one_launch = opts(v.L).seq_batch && m->opt.fusion;  // the option: a head node has no fused override
+  std::vector<SampleSeq> sampled;
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& ps = bp.seq[i];
     flyx_seq* s = ps.s;
     float* lg = v.logits + size_t(bp.first[i]) * V;
+    int* out = v.b.choice + bp.first[i];
     if (ps.pen) penalize_rows(lg, V, V, ps.rows, s->G, s->reply, s->drafts, v.L.st);
-    choose_rows(lg, V, V, ps.rows, s->P, 1, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, v.b.choice + bp.first[i],
-                v.L.st);
+    if (!one_launch)
+      choose_rows(lg, V, V, ps.rows, s->P, 1, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, out, v.L.st);
+    else if (ps.sampled) sampled.push_back({s->P, s->G, s->mask, s->cz, s->ci, out, bp.first[i], ps.rows, 1});
+    else choose_rows_greedy(lg, V, V, ps.rows, s->G, s->mask, s->argv, s->argi, out, v.L.st);
   }
+  if (!sampled.empty()) sample_seqs(sampled.data(), int(sampled.size()), v.logits, V, V, v.L.st);
 }
 
 // Lockstep batched MTP drafting across the sequences drafting on the same MtpBlock, FLYX_MAX_ROWS at a time (a step's

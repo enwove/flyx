@@ -141,8 +141,8 @@ struct KernelOptions {
   bool gdn_round = true;      // a GDN layer's round in one kernel (up to 8 rows)
   bool seq_batch = true;      // a round of several sessions: each session's GDN mixer (a layer without adapters,
                               // where every session's rows fit gdn_round; past 16 rows those that do), attention
-                              // (where it reads its K/V on the device) and lockstep draft steps' own kernels in one
-                              // launch for all of them
+                              // (where it reads its K/V on the device), lockstep draft steps' own kernels and
+                              // sampling (sample_seqs) in one launch for all of them
                               // (gdn_round_seqs, attention_seqs, mtp_gather_seqs, ...); the same bits as a launch a
                               // session
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
@@ -1811,12 +1811,43 @@ void argmax_rows(const float* logits, int ld, int V, int* out, int rows, float* 
 void choose_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, float* scratch, int* iscratch, int* out, cudaStream_t st,
                  const TreeRows* tree = nullptr, int tree_from = 0);
+// The greedy half of choose_rows (no-op when G->temperature > 0).
+void choose_rows_greedy(const float* logits, int ld, int V, int rows, const DevGen* G, const uint32_t* mask,
+                        float* scratch, int* iscratch, int* out, cudaStream_t st);
 // Sampling-only half of choose_rows (no-op when G->temperature <= 0; used by DSpark's full-vocab fallback path).
 void sample_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st,
                  const TreeRows* tree = nullptr, int tree_from = 0);
 // tree: row r samples position P->position + base_add + depth - tree_from, its depth the tree's row tree_from + r's
 // (a wide round's 16 rows at a time from row tree_from, base_add = tree_from + 1).
+// sample_rows on its general path alone (every candidate compacted into cz/ci, the cuts by bisection), not the
+// shortcuts it takes to the same tokens (a list of a row's largest logits for top_k up to 1024, one pass when every
+// candidate is kept): the tests' reference for them.
+void sample_rows_generic(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add,
+                         const DevGen* G, const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st,
+                         const TreeRows* tree = nullptr, int tree_from = 0);
+// A sequence's chain rows of a round of several sessions for sample_seqs: rows [first, first + rows) of the round's
+// logits, row r at position P->position + base_add + r (the mask on row 0 where G->mask), its token in out[r], cz/ci
+// its scratch (rows * V each).
+struct SampleSeq {
+  const DevParams* P;
+  const DevGen* G;
+  const uint32_t* mask;
+  float* cz;
+  int* ci;
+  int* out;
+  int first;
+  int rows;
+  int base_add;
+};
+constexpr int kSampleSeqs = 16;  // the sequences a launch takes (more: launches in turn)
+struct SampleSeqs {
+  SampleSeq s[kSampleSeqs];
+  int n;
+};
+// sample_rows of n sequences' rows in one launch: each row the token sample_rows gives it (k_sample's block on its
+// row; a greedy sequence's rows untouched).
+void sample_seqs(const SampleSeq* seqs, int n, const float* logits, int ld, int V, cudaStream_t st);
 // The penalties of ops/sampling/sampling.h, in place and before choose_rows:
 // logits[r][v] -= penalty(count of v), for the tokens the reply has.  drafts
 // (a round; null for the pass that chooses a reply's first token): row r also

@@ -408,6 +408,8 @@ void test_hybrid_gate_up();  // op_test_hybrid.cu
 void test_penalize();
 void test_wide_rows_choice();
 void test_sample();
+void test_sample_topk();
+void test_sample_seqs();
 void test_select();
 void test_draft_seqs();
 void test_stop_decide();
