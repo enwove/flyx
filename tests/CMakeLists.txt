@@ -480,7 +480,7 @@ add_test(NAME chat_gemma4 COMMAND gemma4_format_test ${CMAKE_SOURCE_DIR}/tests/c
 # Qwen3.5's own renderer against the Jinja engine on generated conversations, and its calls read back.
 add_test(NAME chat_qwen35 COMMAND qwen35_format_test ${ASSETS}/tiny.flyx
                                   ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja)
-# Reply grammars (tool_choice, response_format) in both call languages, on the tiny model's tokenizer.
+# Reply grammars (tool_choice, response_format) in both call languages and in Gemma 4's, on the tiny model's tokenizer.
 add_test(NAME reply_grammars COMMAND grammar_test ${ASSETS}/tiny.flyx)
 flyx_register_test(xgrammar_local_changes xgrammar_local_changes_test)
 add_test(NAME telemetry COMMAND telemetry_test)
