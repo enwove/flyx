@@ -52,7 +52,7 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
   for (int i = 0; i < file.companions(); ++i) {
     const json& h = hdr.at("companions").at(size_t(i));
     const std::string what = companion_label(i);
-    // the architecture's own MTP drafter (Gemma 4's assistant)
+    // an architecture's own drafter, claimed by its hooks
     if (mtp && mtp->claims && in_companion(i, [&] { return mtp->claims(h); })) {
       if (sources_.mtp) throw std::runtime_error(what + "the model has its MTP drafter already");
       sources_.mtp = true;
@@ -60,9 +60,12 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
       mtp_companion_ = i;
       continue;
     }
-    if (h.is_object() && h.contains("draft") && h["draft"].is_object() &&
-        h["draft"].value("kind", "") == "gemma4_mtp")
-      throw std::runtime_error(what + "Gemma 4's assistant, which a " + target.arch + " model does not run");
+    // A drafter of no kind of the target's taps that the model's hooks did not claim: another architecture's own
+    // (Gemma 4's assistant beside a Qwen3), or none this build runs.
+    if (h.is_object() && h.value("kind", "") == "drafter" && h.contains("draft") && h["draft"].is_object() &&
+        block_drafter_kind(h["draft"]) == Drafter::kNone)
+      throw std::runtime_error(what + "a drafter of kind '" + h["draft"].value("kind", "") + "', which a " +
+                               target.arch + " model does not run");
     // llama.cpp's DSpark GGUF (its own block, beside a drafter of DFlash2's block), or a drafter of DFlash2's block
     // (a drafter file's "draft", or an arch "dflash" GGUF).  One DSpark a model, of either.
     if (is_dspark_companion(h)) {

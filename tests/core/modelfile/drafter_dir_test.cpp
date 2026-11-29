@@ -194,5 +194,21 @@ int main(int argc, char** argv) {
     refused("a kappa that is no number", [](nlohmann::json& dc) { dc["selected_prefix_code_bridge"]["kappa"] = "10"; });
     fs::remove_all(tmp, ec);
   }
+  {
+    // Another architecture's own drafter (Gemma 4's assistant, tiny_gemma4.py's) beside a model whose hooks do not
+    // claim it: refused by its kind, chosen or not.
+    for (const char* drafter : {"mtp", "none"}) {
+      flyx::ModelFile f;
+      std::string err;
+      flyx::interfaces::ModelOptions o;
+      o.speculative = true;
+      o.drafter = drafter;
+      const bool refused = with(model, dir + "/tiny_gemma4_assistant", &f) && !flyx::interfaces::open_model(f, o, &err) &&
+                           err.find("a drafter of kind 'gemma4_mtp', which a qwen35 model does not run") !=
+                               std::string::npos;
+      check(refused, std::string("Gemma 4's assistant beside a Qwen3.5, --drafter ") + drafter + ": refused (" + err +
+                         ")");
+    }
+  }
   return flyx::test::finish("drafter_dir_test");
 }
