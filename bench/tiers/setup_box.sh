@@ -5,7 +5,8 @@
 # for run_tiers.sh: build tools, the Hugging Face CLI, and flyx built from a source tarball of the commit to measure.
 #
 #   git archive --format=tar.gz -o flyx-src.tgz COMMIT          # on your machine
-#   scp flyx-src.tgz root@HOST:/root/ && ssh root@HOST 'mkdir -p /root/flyx && tar xzf /root/flyx-src.tgz -C /root/flyx &&
+#   scp flyx-src.tgz root@HOST:/root/
+#   ssh root@HOST 'mkdir -p /root/flyx && tar xzf /root/flyx-src.tgz -C /root/flyx &&
 #     bash /root/flyx/bench/tiers/setup_box.sh'
 #
 # Builds flyx-cli, the CUDA backend and kld into $FLYX_SRC/build (default: this script's checkout) for this

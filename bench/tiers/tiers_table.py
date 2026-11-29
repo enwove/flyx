@@ -88,15 +88,16 @@ def main(argv):
                           + (" MISMATCH" if (t, d) in mismatched else ""))
         vram = peak_vram(out, t, best) if best else None
         print(f"| {t} | {sizes.get(t, float('nan')):.2f} | "
-              + (f"{float(kl[2]):.4f} | {float(kl[4]):.3f} | {float(kl[5]):.2f} | {float(kl[6]):.3f} ({float(kl[7]):.3f})"
-                 if kl else "- | - | - | -")
+              + (f"{float(kl[2]):.4f} | {float(kl[4]):.3f} | {float(kl[5]):.2f} | "
+                 f"{float(kl[6]):.3f} ({float(kl[7]):.3f})" if kl else "- | - | - | -")
               + f" | {cell('plain')} | {best or '-'} | {ok[best]['tok_s'] if best else float('nan'):.1f} | "
               + " | ".join(cell(d) for d in drafted) + f" | {vram if vram else float('nan'):.1f} |")
         for d in drafters:
             r = res[d]
             v = peak_vram(out, t, d)
-            detail.append(f"| {t} | {d} | " + (" | ".join(f"{r['per'][w][0]:.1f} ({r['per'][w][1]:.2f})" for w in WORKLOADS)
-                                               if r else " | ".join("fail" for _ in WORKLOADS))
+            per = (" | ".join(f"{r['per'][w][0]:.1f} ({r['per'][w][1]:.2f})" for w in WORKLOADS) if r
+                   else " | ".join("fail" for _ in WORKLOADS))
+            detail.append(f"| {t} | {d} | " + per
                           + f" | {v if v else float('nan'):.1f} |")
     print("\nPer workload: median tok/s (tokens/round) over repetitions; peak VRAM (GB, nvidia-smi memory.used)\n")
     print("| tier | drafter | " + " | ".join(WORKLOADS) + " | peak VRAM GB |")

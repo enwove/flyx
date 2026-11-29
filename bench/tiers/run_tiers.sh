@@ -123,7 +123,8 @@ oneoff() {
   mkdir -p "$dir"
   for t in "${ONEOFF[@]}"; do
     split_tier "$t"
-    "$BIN/flyx" run "$path" -p "What is the capital of France? Answer in one sentence, then name three famous landmarks there." \
+    "$BIN/flyx" run "$path" \
+      -p "What is the capital of France? Answer in one sentence, then name three famous landmarks there." \
       --chat --no-think -n 96 --no-spec > "$dir/$name.chat.out" 2> "$dir/$name.chat.err"
     echo "$name chat: exit $?"
     "$BIN/flyx" run "$path" -p "The quick brown fox jumps over the lazy dog. The quick brown fox" -n 48 --no-spec \
