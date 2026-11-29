@@ -2064,6 +2064,7 @@ struct ResState {
   bool x_staged_q8 = false;     // true: 8-bit round layout in L.scratch; false: skinny/prefill split
   bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout
   bool x_staged_moe_mins = false;
+  const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
 };
 
 struct Pass {
@@ -2108,6 +2109,7 @@ struct Pass {
   // forward() of a layer-major pass on a session with pageable K/V ran its sub-passes one after the other and moved
   // each one's rows to host memory itself (flush_page_prefill): the caller's flush of the pass is done.
   bool* pages_flushed = nullptr;
+  const AttnBlock* next_fused_attn = nullptr;  // the attention right after this node, on its fused producers
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }

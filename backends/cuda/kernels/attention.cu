@@ -259,6 +259,80 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
   if (kv.host_writes) host_writes_done();  // the row and its copy where the kernel after reads them
 }
 
+// k_attn_prep for a prefill pass's rows whose heads take no norm and are rotated whole (rot_dim == HD) into a
+// binary16 cache with no low-bit copy: a block a row, a warp a head at a time (lane i its pairs i + 32 j and their
+// partners i + 32 j + HD / 2), so no barrier between heads; each warp's loads of all its heads issued before the
+// row's rotary factors are ready (one barrier).  The same values: k_attn_prep's sums, its products as it compiles them
+// (fma(a, c, -(b s)) and fma(b, c, a s)), the same roundings.  rope_cs: the k heads alone, and the row's factors there
+// for the attention to rotate q itself (FlashForms::cs).  RTX PRO 6000, gpt-oss-20b's passes of 8192 rows: 229 us
+// (k_attn_prep) -> 215 us, 24 us with rope_cs.
+constexpr int kPrepPassWarps = 8, kPrepPassHeads = 12;  // a block's warps; the most heads (q and k) a warp takes
+template <int HD>
+__global__ void __launch_bounds__(32 * kPrepPassWarps)
+    k_attn_prep_pass(const float* qkv, int ld, int q_off, int k_off, int v_off, int nh, int nkv, const DevParams* P,
+                     int pos_sel, int skip_if_noop, float* q_out, KvRef kv, int pos_add, const double* rope,
+                     float mscale, const float* __restrict__ bias, float* rope_cs) {
+  pdl_trigger();
+  constexpr int HALF = HD / 2, PL = HALF / 32;  // pairs a lane
+  __shared__ float cs[2][HALF];
+  if (skip_if_noop && P->noop) return;
+  const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add, pos = base + r;
+  const int first = rope_cs ? nh : 0;  // the heads this launch writes: q's (unless rope_cs) and k's
+  const float* row = qkv + size_t(r) * ld;
+  float lo[kPrepPassHeads][PL], hi[kPrepPassHeads][PL], vlo[kPrepPassHeads][PL], vhi[kPrepPassHeads][PL];
+#pragma unroll
+  for (int j = 0; j < kPrepPassHeads; ++j) {
+    const int hidx = first + warp + kPrepPassWarps * j;
+    if (hidx >= nh + nkv) break;
+    const int off = hidx < nh ? q_off + hidx * HD : k_off + (hidx - nh) * HD, voff = v_off + (hidx - nh) * HD;
+#pragma unroll
+    for (int p = 0; p < PL; ++p) {
+      const int i = lane + 32 * p;
+      lo[j][p] = row[off + i] + (bias ? bias[off + i] : 0.f);
+      hi[j][p] = row[off + i + HALF] + (bias ? bias[off + i + HALF] : 0.f);
+      if (hidx >= nh) {  // a k head's v
+        vlo[j][p] = row[voff + i] + (bias ? bias[voff + i] : 0.f);
+        vhi[j][p] = row[voff + i + HALF] + (bias ? bias[voff + i + HALF] : 0.f);
+      }
+    }
+  }
+  // each pair's cosine and sine as k_attn_prep takes them: the table's factor, and the block's YaRN mscale on both
+  for (int i = threadIdx.x; i < HALF; i += 32 * kPrepPassWarps) {
+    rope_cs_inv(pos, rope[i], &cs[0][i], &cs[1][i], mscale);
+    if (rope_cs) rope_cs[size_t(r) * HD + i] = cs[0][i], rope_cs[size_t(r) * HD + HALF + i] = cs[1][i];
+  }
+  __syncthreads();
+  const int cell = kv.slot_of(pos);
+#pragma unroll
+  for (int j = 0; j < kPrepPassHeads; ++j) {
+    const int hidx = first + warp + kPrepPassWarps * j;
+    if (hidx >= nh + nkv) break;
+    const bool is_q = hidx < nh;
+    const int head = is_q ? hidx : hidx - nh;
+#pragma unroll
+    for (int p = 0; p < PL; ++p) {
+      const int i = lane + 32 * p;
+      const float c = cs[0][i], s = cs[1][i], a = lo[j][p], b = hi[j][p];
+      const float out_lo = __fmaf_rn(a, c, -__fmul_rn(b, s)), out_hi = __fmaf_rn(b, c, __fmul_rn(a, s));
+      if (is_q) {
+        float* q = q_out + (size_t(r) * nh + head) * HD;
+        q[i] = out_lo;
+        q[i + HALF] = out_hi;
+      } else if (pos >= 0) {
+        const size_t at = (size_t(cell) * nkv + head) * HD + i;
+        kv16* K = static_cast<kv16*>(kv.k);
+        kv16* V = static_cast<kv16*>(kv.v);
+        K[at] = kv.saturate ? kv16_of(out_lo) : __float2half_rn(out_lo);
+        K[at + HALF] = kv.saturate ? kv16_of(out_hi) : __float2half_rn(out_hi);
+        V[at] = kv.saturate ? kv16_of(vlo[j][p]) : __float2half_rn(vlo[j][p]);
+        V[at + HALF] = kv.saturate ? kv16_of(vhi[j][p]) : __float2half_rn(vhi[j][p]);
+      }
+    }
+  }
+  if (kv.host_writes) host_writes_done();
+}
+
 // Partial attention over one split of the keys for up to RT rows of one head.
 // grid (nh, splits, ceil(rows / RT)); block 128 (4 warps; warp w takes the keys
 // j with j % 4 == w).  A row's keys are split by its own position (causal:
@@ -825,11 +899,11 @@ __global__ void k_attention_combine(const float* part, int nh, int hd, int split
 
 }  // namespace
 
-void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm, const float* k_norm,
+bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm, const float* k_norm,
                float norm_offset, float eps, double theta, int rot_dim, int nh, int nkv, int hd, int rows,
                const DevParams* P, int pos_sel, bool skip_if_noop, float* q_out, KvRef kv, cudaStream_t st,
                int pos_add, const TreeRows* tree, int strata_base, CanvasKeys canvas, MRoPE mrope,
-               const float* bias) {
+               const float* bias, float* rope_cs) {
   // Heads per block: enough blocks to fill the GPU (about 512), else fewer rotations.  Every
   // grouping gives the same bits.  A 5760-token prefill: one head per block 11.5 ms of
   // attn_prep, all 20 of a row 2.9 ms (bench/trace).
@@ -853,7 +927,15 @@ void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
                                                                 eps, theta, rot_dim, nh, nkv, hd, P, pos_sel, skip_if_noop,
                                                                 q_out, kv, pos_add, hpb, nullptr, rtab, 0, canvas.s0,
                                                                 mrope);
-    return;
+    return false;
+  }
+  // A pass's heads of 64 with no norm, rotated whole into a binary16 cache (gpt-oss's): a warp a head
+  if (rows > FLYX_MAX_ROWS && hd == 64 && rot_dim == hd && !q_norm && !k_norm && !kv.fp8() && !kv.kq &&
+      !tree_on(tree) && !use_mrope && nh + nkv <= kPrepPassWarps * kPrepPassHeads) {
+    k_attn_prep_pass<64><<<rows, 32 * kPrepPassWarps, 0, st>>>(qkv, ld, q_off, k_off, v_off, nh, nkv, P, pos_sel,
+                                                                int(skip_if_noop), q_out, kv, pos_add, rtab,
+                                                                mrope.yarn.mscale(), bias, rope_cs);
+    return rope_cs != nullptr;
   }
   auto run = [&](auto compact_tag, auto mrope_tag) {
     k_attn_prep<decltype(compact_tag)::value, false, decltype(mrope_tag)::value><<<grid, hd, shared, st>>>(
@@ -865,6 +947,7 @@ void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
   else if (compact) run(std::true_type{}, std::false_type{});
   else if (use_mrope) run(std::false_type{}, std::true_type{});
   else run(std::false_type{}, std::false_type{});
+  return false;
 }
 
 namespace {
@@ -994,10 +1077,22 @@ void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, 
             scale, P, gate, ld_gate, out, ld_out, partial, splits, L, pos_add, window);
 }
 
+namespace {
+// The rows attention() gives the tensor-core prefill kernels (with no canvas): more causal rows than a round has,
+// unless the options ask for the float32 kernel; a sliding window's on a cache with no first positions kept for good.
+bool attention_flash_takes(const KvRef& kv, int rows, int window, const Launch& L) {
+  return rows > FLYX_MAX_ROWS && !L.round_rows && opts(L).attention != kAttnSplit && (window == 0 || kv.sink == 0);
+}
+}  // namespace
+
+bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const Launch& L) {
+  return attention_flash_takes(kv, rows, window, L) && hd == 64 && !kv.fp8();
+}
+
 void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                const Launch& L, int pos_add, int window, const TreeRows* tree, CanvasKeys canvas,
-               const float* sinks) {
+               const float* sinks, FlashForms forms) {
   // Prefill (more causal rows than a round has): tensor cores, unless the options ask for the float32 kernel, a
   // sliding window's too (gpt-oss's even layers: 58 -> 10 us a layer at 145 rows).  A canvas's rows read their keys
   // through its map, which only the float32 kernels have.
@@ -1005,10 +1100,10 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
   one.sinks = sinks;
   one.sliding = window;
   one.ring = window > 0 ? kv.ring : 0;
-  if (causal && rows > FLYX_MAX_ROWS && !L.round_rows && canvas.s0 < 0 && opts(L).attention != kAttnSplit &&
-      (window == 0 || kv.sink == 0) &&
-      attention_flash(q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out, ld_out, L, pos_add, one))
+  if (causal && canvas.s0 < 0 && attention_flash_takes(kv, rows, window, L) &&
+      attention_flash(q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out, ld_out, L, pos_add, one, forms))
     return;
+  if (forms.cs || forms.q8) throw std::logic_error("attention: FlashForms on the tensor-core prefill kernel alone");
   attention_split(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, gate, ld_gate, out, ld_out, partial, splits, L,
                   pos_add, window, tree, canvas, SplitWindow{}, sinks);
 }

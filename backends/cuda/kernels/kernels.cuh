@@ -1355,12 +1355,16 @@ void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
 // so prefill can stage host-pinned Strata writes contiguously from offset 0 before flushing via cudaMemcpyAsync.
 // tree: rotary positions by depth, K/V by row.  canvas (no tree): row r rotated to P->start + 1 + pos_add + r (pos_sel
 // unused), its K/V written to slot canvas.s0 + pos_add + r.
-void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm, const float* k_norm,
+// rope_cs: no q, but the rows' rotary factors ([rows][hd]: each pair's cosine, then their sines) for the attention to
+// make q itself (FlashForms::cs), where a pass's kernel takes the heads (64 dims with no norm, rotated whole into a
+// binary16 cache, no tree, no MRoPE): true then, else q in q_out as without it.
+bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm, const float* k_norm,
                float norm_offset, float eps, double theta, int rot_dim, int nh, int nkv, int hd, int rows,
                const DevParams* P, int pos_sel, bool skip_if_noop, float* q_out, KvRef kv, cudaStream_t st,
                int pos_add = 0, const TreeRows* tree = nullptr, int strata_base = 0, CanvasKeys canvas = {},
                MRoPE mrope = {},
-               const float* bias = nullptr);  // bias: added to the qkv row as read (at q_off, k_off, v_off: its layout)
+               const float* bias = nullptr,  // bias: added to the qkv row as read (at q_off, k_off, v_off: its layout)
+               float* rope_cs = nullptr);
 // The MTP layer's positions a draft step reads: its first src.sink positions and its last `window`,
 // [max(0, q - window + 1), q] (q = P->position + pos_add), of src (where src.slot_of says), K, V and their scales,
 // copied in order to dst's first rows; *P_out = *P but for the position at which an attention at pos_add reads
@@ -1383,10 +1387,21 @@ void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, 
 // canvas (no tree, no window): a canvas pass's rows (CanvasKeys; base = P->start + 1 + pos_add), on the float32 kernels
 // at every length (attention_split's, never the tensor-core ones).
 // sinks [nh] (null: none): a logit per head in the denominator of each of its rows' softmax (gpt-oss).
+// forms: what the prefill kernel for heads of 64 on binary16 caches reads and writes besides float32 (FlashForms),
+// which a caller asks for where attention_takes_forms says a pass's causal rows with no canvas run on it.
+struct FlashForms {
+  // cs set: q is the projection's rows (q's columns first, ld_q apart), from which the kernel makes q as attn_prep does
+  // (q_bias added, each pair rotated by the row's factors that attn_prep left in cs: its rope_cs)
+  const float* cs = nullptr;
+  const float* q_bias = nullptr;
+  int ld_q = 0;
+  bool q8 = false;  // out null: the rows in 8 bits where split_out puts them, as blocks_stage rounds the float32 ones
+};
 void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
-               CanvasKeys canvas = {}, const float* sinks = nullptr);
+               CanvasKeys canvas = {}, const float* sinks = nullptr, FlashForms forms = {});
+bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const Launch& L);
 size_t attention_partial_floats(int rows, int nh, int hd, int splits);
 // The inverse rotary frequencies of a (theta, rot_dim, yarn) tuple live in device memory, made once at load
 // with the kernels' own rope_inv. attn_prep and draft_ctx_kv can read the same bits without recomputing
@@ -1446,9 +1461,10 @@ struct FlashWindow {
   // a ring of `ring` slots (key p at p % ring; 0: at p); k_flash_prefill alone takes it.
   int sliding = 0, ring = 0;
 };
+// forms: FlashForms, on binary16 caches and heads of 64 alone (attention_takes_forms).
 bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale, const DevParams* P,
                      const float* gate, int ld_gate, float* out, int ld_out, const Launch& L, int pos_add = 0,
-                     const FlashWindow& win = FlashWindow{});
+                     const FlashWindow& win = FlashWindow{}, FlashForms forms = {});
 // The FP8 24:4, HD 256 grouped kernel with 2, 3 or 6 query heads per block (tuner and bit tests).
 bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
                              const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
@@ -2393,6 +2409,12 @@ void l2_warm(const L2Ranges& r, cudaStream_t st);
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
                const float* logit_bias = nullptr, bool force_generic = false);
+// A prefill pass's router W [n_experts, K] (exact weights: linear_f32_pass's) on rows x and moe_route after it in one
+// launch: the same experts and weights.  False (nothing launched): not a pass (rows <= FLYX_MAX_ROWS or
+// Launch::round_rows), more than 32 experts, K % 8, or rows or weights off 16 bytes.
+bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
+                    const float* bias, bool gating_sigmoid, bool norm_weights, float norm_eps, float route_scale,
+                    int* idx_out, float* w_out, const Launch& L, const float* logit_bias = nullptr);
 // exact: situ_exact.h's sequence (moe_situ_exact) instead of tanhf and __expf.
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
                cudaStream_t st, bool exact = false);
@@ -2534,9 +2556,22 @@ void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k
 // moe_q8_fast's prompt kernel).  nvfp4: NVFP4 weights; else packed blocks of blk_dtype (blk_q8: 8-bit inputs).
 bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int H, int K,
                       const MoeScratch* sc, const Launch& L);
+// then (w set): the next block's norm of the rows out holds after, in 8 bits as rmsnorm_split writes them (its q8),
+// in the weighted sum's launch where it is a pass's (moe_weighted_sum_norm), else by rmsnorm_split after it.
+struct NextNorm {
+  const float* w = nullptr;
+  float offset = 0.f, eps = 0.f;
+};
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
-              const bf16* act_bf16 = nullptr, int grouped = 0, const float* bias = nullptr, bool q8_ready = false);
+              const bf16* act_bf16 = nullptr, int grouped = 0, const float* bias = nullptr, NextNorm then = {},
+              bool q8_ready = false);
+// The weighted sum of a pass's down rows (k_moe_weighted_sum's: out[r] (=|+=) sum_k ew[r, k] (down[r, k] +
+// bias[eidx[r, k]]), its sums column by column) and the norm of the rows it leaves in 8 bits (rmsnorm_split's q8 rows,
+// k_rmsnorm's sums), the rows r0 .. r0 + rows of a pass of total_rows: more than 16, H % 32 == 0, H <= 5120.
+void moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,
+                           bool accumulate, const int* eidx, const float* bias, const NextNorm& norm, int rows, int r0,
+                           int total_rows, const Launch& L);
 
 // Cold slots use a valid temporary expert until the CPU result replaces them.
 struct ResidentRoutes {

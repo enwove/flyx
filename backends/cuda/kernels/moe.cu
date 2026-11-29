@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/situ_exact.h"
@@ -271,6 +272,152 @@ __global__ void __launch_bounds__(512)
       out_i[k] = s_top_i[k];
       out_w[k] = s_top_w[k] * norm;
     }
+  }
+}
+
+// k_moe_route's choice for one row of E <= 32 experts, lane e holding expert e's logit (every lane of the warp calls
+// it): its softmax's sum is block_sum's there (warp 0 held every value, the other warps zeros), its ranks the same
+// count, its weights the same sum in rank order: the same experts and weights.
+__device__ __forceinline__ void route_warp(float logit, int E, const float* logit_bias, const float* bias, int top_k,
+                                           int gating_sigmoid, int norm_weights, float norm_eps, float route_scale,
+                                           int* out_i, float* out_w) {
+  const int lane = threadIdx.x & 31;
+  const bool on = lane < E;
+  const float lg = on ? logit + (logit_bias ? logit_bias[lane] : 0.f) : 0.f;
+  float prob = 0.f, sel = -INFINITY;
+  if (gating_sigmoid) {
+    if (on) prob = sigm(lg);
+  } else {
+    float mx = on ? fmaxf(-INFINITY, lg) : -INFINITY;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    const float v = on ? expf(lg - mx) : 0.f;
+    prob = v * (1.f / warp_sum(v));
+  }
+  if (on) sel = prob + (bias ? bias[lane] : 0.f);
+  int before = 0;
+  for (int j = 0; j < E; ++j) {
+    const float sj = __shfl_sync(0xffffffffu, sel, j);
+    before += (j != lane && score_better(sj, j, sel, lane)) ? 1 : 0;
+  }
+  float sum_w = 0.f, my_w = 0.f;
+  int my_i = 0;
+  for (int k = 0; k < top_k; ++k) {
+    const unsigned m = __ballot_sync(0xffffffffu, on && before == k);
+    const int e = m ? __ffs(int(m)) - 1 : 0;
+    const float wk = __shfl_sync(0xffffffffu, prob, e);
+    sum_w += wk;
+    if (lane == k) my_i = e, my_w = wk;
+  }
+  const float s_norm = norm_weights ? (route_scale / (sum_w + norm_eps)) : route_scale;
+  if (lane < top_k) {
+    out_i[lane] = my_i;
+    out_w[lane] = my_w * s_norm;
+  }
+}
+
+// A prefill pass's router (exact float32 or bf16 weights, E <= 32 experts) and its routing in one launch.  The logits
+// as linear_f32_pass (inkling2.cu) sums them: a lane an expert, warp p of 8 over K's 8-element chunks p, p + 8, ... in
+// K's order, the 8 warps' sums then added in order (the same bits); TR rows a block, which take each weight once,
+// staged in shared memory KS floats of a row at a time in coalesced 16-byte copies, kRoutePassStages of them in flight
+// (PREF: a warp's weights of the next step loaded during this one).  Then a warp a row chooses as k_moe_route does
+// (route_warp).  RTX PRO 6000, gpt-oss-20b's router (bf16 values) on a pass's 8192 rows: 197 us of k_linear_f32_pass
+// and 11 of k_moe_route -> 100 us (16 rows, steps of 128; 74 us with the rows in L2 alone, where 8 or 32 rows a
+// block, steps of 64 or 256, 4 stages, weights loaded ahead, or a lane 4 experts x 4 rows took 77-147 us).  A short
+// pass (38 rows: 3 blocks waiting on each step's weights): 4 rows a block, steps of 256, weights ahead.
+constexpr int kRoutePassStages = 3;
+template <int TR, int KS>
+constexpr size_t route_pass_smem() {
+  return std::max(size_t(kRoutePassStages) * TR * KS, size_t(8) * TR * 32) * sizeof(float);
+}
+__device__ __forceinline__ void route_w8(const float* w, int k, float (&out)[8]) {
+  const float4 a = __ldg(reinterpret_cast<const float4*>(w + k)), b = __ldg(reinterpret_cast<const float4*>(w + k + 4));
+  out[0] = a.x, out[1] = a.y, out[2] = a.z, out[3] = a.w, out[4] = b.x, out[5] = b.y, out[6] = b.z, out[7] = b.w;
+}
+__device__ __forceinline__ void route_w8(const bf16* w, int k, float (&out)[8]) {
+  unpack8(__ldg(reinterpret_cast<const uint4*>(w + k)), out);
+}
+template <typename Weight, int TR, int KS, bool PREF>
+__global__ void __launch_bounds__(256)
+    k_moe_route_pass(const float* x, int ldx, const Weight* __restrict__ W, int E, int K, int rows,
+                     const float* __restrict__ logit_bias, const float* __restrict__ bias, int top_k,
+                     int gating_sigmoid, int norm_weights, float norm_eps, float route_scale, int* __restrict__ idx_out,
+                     float* __restrict__ w_out) {
+  pdl_trigger();
+  extern __shared__ __align__(16) float sx[];  // [kRoutePassStages][TR][KS]
+  constexpr int kTile = TR * KS, kChunks = KS / 64;  // a warp's chunks of a step: p, p + 8, ...
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, r0 = int(blockIdx.x) * TR;
+  const Weight* w = W + size_t(min(lane, E - 1)) * K;
+  const int steps = (K + KS - 1) / KS;
+  auto stage = [&](int s) {
+    if (s < steps) {
+      float* dst = sx + (s % kRoutePassStages) * kTile;
+      const int k0 = s * KS, n = min(KS, K - k0);
+      for (int i = threadIdx.x; i < kTile / 4; i += 256) {
+        const int r = i / (KS / 4), c = 4 * (i % (KS / 4));
+        const bool ok = c < n && r0 + r < rows;
+        cp_async16(dst + r * KS + c, x + size_t(ok ? r0 + r : r0) * ldx + k0 + (ok ? c : 0), ok);
+      }
+    }
+    cp_async_commit();
+  };
+  auto weights = [&](int s, float (&wv)[kChunks][8]) {  // this warp's weights of step s
+    const int k0 = s * KS, n = min(KS, K - k0);
+#pragma unroll
+    for (int j = 0; j < kChunks; ++j)
+      if (s < steps && 8 * (warp + 8 * j) < n) route_w8(w, k0 + 8 * (warp + 8 * j), wv[j]);
+  };
+  pdl_wait();
+#pragma unroll
+  for (int s = 0; s < kRoutePassStages - 1; ++s) stage(s);
+  float acc[TR];
+#pragma unroll
+  for (int r = 0; r < TR; ++r) acc[r] = 0.f;
+  float wv[kChunks][8], wn[kChunks][8];
+  if (PREF) weights(0, wn);
+  for (int s = 0; s < steps; ++s) {
+    stage(s + kRoutePassStages - 1);  // into the buffer the step before read
+    if (PREF) {
+#pragma unroll
+      for (int j = 0; j < kChunks; ++j)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) wv[j][e] = wn[j][e];
+      weights(s + 1, wn);
+    } else {
+      weights(s, wv);  // while the step's rows land
+    }
+    cp_async_wait<kRoutePassStages - 1>();
+    __syncthreads();
+    const float* xs = sx + (s % kRoutePassStages) * kTile;
+    const int n = min(KS, K - s * KS);
+#pragma unroll
+    for (int j = 0; j < kChunks; ++j) {
+      const int c = 8 * (warp + 8 * j);
+      if (c >= n) continue;
+#pragma unroll
+      for (int r = 0; r < TR; ++r) {
+        const float4 a = *reinterpret_cast<const float4*>(xs + r * KS + c);
+        const float4 b = *reinterpret_cast<const float4*>(xs + r * KS + c + 4);
+        float t = acc[r];
+        t = __fmaf_rn(wv[j][0], a.x, t), t = __fmaf_rn(wv[j][1], a.y, t), t = __fmaf_rn(wv[j][2], a.z, t);
+        t = __fmaf_rn(wv[j][3], a.w, t), t = __fmaf_rn(wv[j][4], b.x, t), t = __fmaf_rn(wv[j][5], b.y, t);
+        t = __fmaf_rn(wv[j][6], b.z, t), t = __fmaf_rn(wv[j][7], b.w, t);
+        acc[r] = t;
+      }
+    }
+    __syncthreads();  // the step's buffer read: the step after next loads into it
+  }
+  float* parts = sx;  // [8 warps][TR][32]: every copy landed and read
+#pragma unroll
+  for (int r = 0; r < TR; ++r) parts[(warp * TR + r) * 32 + lane] = acc[r];
+  __syncthreads();
+  for (int rr = warp; rr < TR && r0 + rr < rows; rr += 8) {
+    float v = parts[rr * 32 + lane];
+#pragma unroll
+    for (int p = 1; p < 8; ++p) v += parts[(p * TR + rr) * 32 + lane];
+    const size_t at = size_t(r0 + rr) * top_k;
+    route_warp(v, E, logit_bias, bias, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out + at,
+               w_out + at);
   }
 }
 
@@ -1993,6 +2140,30 @@ void moe_route(const float* logits, const float* bias, int rows, int n_experts, 
                         int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out, logit_bias);
 }
 
+bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
+                    const float* bias, bool gating_sigmoid, bool norm_weights, float norm_eps, float route_scale,
+                    int* idx_out, float* w_out, const Launch& L, const float* logit_bias) {
+  const void* w = W.b16 ? static_cast<const void*>(W.b16) : static_cast<const void*>(W.f32);
+  if (rows <= FLYX_MAX_ROWS || L.round_rows || !w || n_experts < 1 || n_experts > 32 || top_k < 1 ||
+      top_k > n_experts || K % 8 || ldx % 4 || reinterpret_cast<uintptr_t>(x) % 16 ||
+      reinterpret_cast<uintptr_t>(w) % 16)
+    return false;
+  auto run = [&](auto tr, auto ks, auto pref, const auto* w) {
+    constexpr int TR = decltype(tr)::value, KS = decltype(ks)::value;
+    using Weight = std::remove_cv_t<std::remove_pointer_t<decltype(w)>>;
+    launch_dependent_smem(k_moe_route_pass<Weight, TR, KS, decltype(pref)::value>, dim3(ceil_div(rows, TR)),
+                          dim3(256), route_pass_smem<TR, KS>(), L, x, ldx, w, n_experts, K, rows, logit_bias, bias,
+                          top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);
+  };
+  auto pick = [&](const auto* w) {
+    if (rows >= 2048) run(std::integral_constant<int, 16>{}, std::integral_constant<int, 128>{}, std::false_type{}, w);
+    else run(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{}, std::true_type{}, w);
+  };
+  if (W.b16) pick(W.b16);
+  else pick(W.f32);
+  return true;
+}
+
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
                cudaStream_t st, bool exact) {
   if (rows <= 0 || I <= 0) return;
@@ -2625,13 +2796,16 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
   return rows <= chunk ? 8 : 0;
 }
 
-void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
+namespace {
+// moe_bank_down; then: the next block's norm, true where the weighted sum applied it (a pass's MXFP4 kernels)
+bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch, const float* bias,
-                   bool q8_ready) {
+                   const NextNorm& then, bool q8_ready) {
+  // An NVFP4 expert file's q8 rounds (q8x) on the planes' 8-bit view: moe_down's calls as a bank's
   if (!W.packed() && W.q && !act_bf16 && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8)
-    return moe_bank_down(act, ld_act, nvfp4_q8_view(W), eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L,
-                         nullptr, grouped, dispatch, bias, q8_ready);
+    return moe_down_rows(act, ld_act, nvfp4_q8_view(W), eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L,
+                         nullptr, grouped, dispatch, bias, then, q8_ready);
   check_bank(dispatch.range, W, rows, top_k, sc, L);
   const int first = dispatch.range.first;
   if ((dispatch.defer_reduce || first >= 0) && (!sc || !sc->down_buf))
@@ -2640,6 +2814,19 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
   if (bias && (dispatch.defer_reduce || first >= 0))
     throw std::logic_error("moe_down: down biases on an expert bank");
   cudaStream_t st = L.st;
+  // a pass's weighted sum of a chunk of rc rows from r0, with the next block's norm where it is asked for
+  const bool sum_norm = then.w && !dispatch.defer_reduce && rows > FLYX_MAX_ROWS && H % 32 == 0 && H <= 5120 &&
+                        top_k <= 8 && ld_out % 4 == 0 && reinterpret_cast<uintptr_t>(out) % 16 == 0 &&
+                        reinterpret_cast<uintptr_t>(bias) % 16 == 0;
+  auto weighted_sum = [&](int r0, int rc, const int* ec) {
+    if (sum_norm)
+      moe_weighted_sum_norm(sc->down_buf, ew + size_t(r0) * top_k, top_k, H, out + size_t(r0) * ld_out, ld_out,
+                            accumulate, ec, bias, then, rc, r0, rows, L);
+    else
+      k_moe_weighted_sum<<<dim3(ceil_div(H, 256), rc), 256, 0, st>>>(sc->down_buf, ew + size_t(r0) * top_k, top_k, H,
+                                                                     out + size_t(r0) * ld_out, ld_out,
+                                                                     int(accumulate), ec, bias);
+  };
   if (act_bf16 && !moe_round_bf16_down(W, rows, top_k, K, sc, L) && !moe_mxfp4_bf16_act_staged(W, rows, L))
     throw std::runtime_error("moe_down: pre-staged BF16 input requires an NVFP4 round or a pass on MXFP4 bf16 experts");
   const bool pass = (L.pass_rows ? L.pass_rows : rows) > FLYX_MAX_ROWS && !L.round_rows;  // as moe_gate_up
@@ -2662,11 +2849,9 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       if (pass) moe_mxfp4_mxfp8_pass(false, true, bm, xa, xs, W, H, H, K, *sc, mt, top_k, MoeAct{}, sc->down_buf, H, L);
       else moe_mxfp4_mxfp8_mma(false, true, bm, xa, xs, W, H, H, K, *sc, mt, top_k, MoeAct{}, sc->down_buf, H, L);
       if (!dispatch.defer_reduce)
-        k_moe_weighted_sum<<<dim3(ceil_div(H, 256), rc), 256, 0, st>>>(sc->down_buf, ew + size_t(r0) * top_k, top_k, H,
-                                                                     out + size_t(r0) * ld_out, ld_out,
-                                                                     int(accumulate), ec, bias);
+        weighted_sum(r0, rc, ec);
     }
-    return;
+    return sum_norm;
   }
   if (W.packed() && W.blk.bf16) {  // MXFP4 experts with bf16 inputs (moe_gate_up)
     const bool has_down = sc && sc->down_buf && sc->tasks && sc->pairs && sc->bf16_a &&
@@ -2687,11 +2872,9 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       if (pass) moe_mxfp4_bf16_pass(false, true, bm, xa, W, H, H, K, *sc, mt, top_k, MoeAct{}, sc->down_buf, H, L);
       else moe_mxfp4_bf16_mma(false, true, bm, xa, W, H, H, K, *sc, mt, top_k, MoeAct{}, sc->down_buf, H, L);
       if (!dispatch.defer_reduce)
-        k_moe_weighted_sum<<<dim3(ceil_div(H, 256), rc), 256, 0, st>>>(sc->down_buf, ew + size_t(r0) * top_k, top_k, H,
-                                                                     out + size_t(r0) * ld_out, ld_out,
-                                                                     int(accumulate), ec, bias);
+        weighted_sum(r0, rc, ec);
     }
-    return;
+    return sum_norm;
   }
   if (W.packed() && pass && W.blk.dtype == FLYX_DT_GGML_MXFP4 && W.blk.q8 && !act_bf16) {  // as moe_gate_up
     const bool has_down = sc && sc->down_buf && sc->tasks && sc->pairs && sc->q8_a && sc->q8_d &&
@@ -2714,11 +2897,9 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       moe_mxfp4_q8_pass(false, true, bm, sc->q8_a, sc->q8_d, W, H, H, K, *sc, max_work_tiles(M, W.n_experts, bm),
                         top_k, MoeAct{}, pairs, H, L);
       if (!dispatch.defer_reduce)
-        k_moe_weighted_sum<<<dim3(ceil_div(H, 256), rc), 256, 0, st>>>(sc->down_buf, ew + size_t(r0) * top_k, top_k, H,
-                                                                     out + size_t(r0) * ld_out, ld_out,
-                                                                     int(accumulate), ec, bias);
+        weighted_sum(r0, rc, ec);
     }
-    return;
+    return sum_norm;
   }
   if (W.packed()) {
     blocks_init();
@@ -2767,7 +2948,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
         launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L, packed_pdl(L), sc->down16,
                             ec, bias);
     }
-    return;
+    return false;
   }
   if (W.q) {
     if (K % 128 == 0)
@@ -2778,7 +2959,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
                             grouped, first, dispatch.defer_reduce, dispatch.range.staged, bias);
     else
       throw std::runtime_error("moe_down: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
-    return;
+    return false;
   }
   if (sc && sc->down16) throw std::logic_error("moe_pairs_f16: bf16 experts write float32 pairs");
   const bool tiled = (rows > 1 || first >= 0) && sc && sc->tasks && sc->pairs && sc->down_buf &&
@@ -2786,7 +2967,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
   if (!tiled) {
     k_moe_bf16_down_decode<<<dim3(ceil_div(H, kMoeWarps), rows), 32 * kMoeWarps, 0, st>>>(
         act, ld_act, W.w, W.rs, H, K, eidx, ew, top_k, out, ld_out, int(accumulate), bias);
-    return;
+    return false;
   }
   const int chunk = std::max(1, sc->chunk_rows);
   for (int r0 = 0; r0 < rows; r0 += chunk) {
@@ -2803,6 +2984,16 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
                           accumulate, L, true, nullptr, eidx + size_t(r0) * top_k, bias);
   }
+  return false;
+}
+}  // namespace
+
+void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
+                   int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
+                   const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch, const float* bias,
+                   bool q8_ready) {
+  moe_down_rows(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, act_bf16, grouped, dispatch,
+                bias, {}, q8_ready);
 }
 
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
@@ -2814,9 +3005,11 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
 
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
-              const bf16* act_bf16, int grouped, const float* bias, bool q8_ready) {
-  moe_bank_down(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, act_bf16, grouped, {},
-                bias, q8_ready);
+              const bf16* act_bf16, int grouped, const float* bias, NextNorm then, bool q8_ready) {
+  if (!moe_down_rows(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, act_bf16, grouped,
+                     {}, bias, then, q8_ready) &&
+      then.w)
+    rmsnorm_split(out, ld_out, then.w, then.offset, then.eps, rows, H, L, true);
 }
 
 }  // namespace flyx::cuda

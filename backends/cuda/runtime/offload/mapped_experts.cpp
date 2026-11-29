@@ -2391,7 +2391,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
           grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, layer_act, false, gu, 2 * I, &sc, L);
           situ_rows(gu, 2 * I, I, layer->situ_beta, layer->situ_linear_beta, act, I, top_k, st);
         }
-        moe_down(act, I, d, ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, grouped, nullptr,
+        moe_down(act, I, d, ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, grouped, nullptr, {},
                  down_q8_ready);
       }, before, kMeasureReps);
     };

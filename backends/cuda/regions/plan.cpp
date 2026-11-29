@@ -472,6 +472,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     cur.next_attn = (next_is_run && std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
                         ? &std::get<RelAttnBlock>(*ps.p->block[i + 1])
                         : nullptr;
+    cur.next_fused_attn = (i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1] &&
+                           ps.p->impl[i + 1] != &kGeneric && std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
+                              ? &std::get<AttnBlock>(*ps.p->block[i + 1])
+                              : nullptr;
     if (s->m->offload && nd.kind == FLYX_NODE_RUN && s->m->offload->wraps_node(size_t(nd.block))) {
       if (cur.split) {
         cur.split->begin_layer(cur, nd.block);

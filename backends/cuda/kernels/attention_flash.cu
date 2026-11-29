@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -264,7 +265,8 @@ constexpr size_t flash_pipe_smem() { return size_t(4) * 64 * (64 + 8) * sizeof(k
 __global__ void __launch_bounds__(2 * kFlashPipeRows)
     k_flash_prefill_pipe(const float* __restrict__ q, KvRef kv, int nh, int nkv, int rows, float scale,
                          const DevParams* P, int pos_add, const float* __restrict__ gate, int ld_gate, Out out,
-                         int ld_out, FlashWindow win) {
+                         int ld_out, FlashWindow win, const float* __restrict__ cs, const float* __restrict__ q_bias,
+                         int ld_q) {
   pdl_trigger();
   constexpr int HD = 64, KT = 64, LD = HD + 8, NT = HD / 8, ST = KT / 8, KQ = HD / 16;
   extern __shared__ __align__(16) unsigned char sm_raw[];
@@ -277,11 +279,52 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows)
   const int base = P->position + pos_add;
   const float sl2 = scale * 1.4426950408889634f;  // q times it: the scores in log2 units
   kv16(*Qs)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw);  // q's rows, in binary16, before the tiles
-  for (int i = tid; i < kFlashPipeRows * HD / 2; i += 2 * kFlashPipeRows) {
-    const int r = i / (HD / 2), c = 2 * (i % (HD / 2));
-    float2 v = make_float2(0.f, 0.f);
-    if (r0 + r < rows) v = *reinterpret_cast<const float2*>(q + (size_t(r0 + r) * nh + h) * HD + c);
-    *reinterpret_cast<__half2*>(&Qs[r][c]) = __floats2half2_rn(v.x * sl2, v.y * sl2);
+  if (cs) {  // q from the projection's rows as attn_prep makes it (FlashForms::cs), then as below: a thread pairs
+             // 4 g .. 4 g + 3 (and their partners + 32) of 4 rows 32 apart, 16 bytes a load, every load issued first
+    constexpr int kGroups = HD / 8, kIters = kFlashPipeRows * kGroups / (2 * kFlashPipeRows);
+    const int g = tid % kGroups;
+    const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4 blo = q_bias ? *reinterpret_cast<const float4*>(q_bias + h * HD + 4 * g) : zero;
+    const float4 bhi = q_bias ? *reinterpret_cast<const float4*>(q_bias + h * HD + HD / 2 + 4 * g) : zero;
+    float4 qlo[kIters], qhi[kIters], c4[kIters], s4[kIters];
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+      const int r = tid / kGroups + it * (2 * kFlashPipeRows / kGroups);
+      qlo[it] = qhi[it] = c4[it] = s4[it] = zero;
+      if (r0 + r < rows) {
+        const float* qr = q + size_t(r0 + r) * ld_q + h * HD + 4 * g;
+        const float* cr = cs + size_t(r0 + r) * HD + 4 * g;
+        qlo[it] = *reinterpret_cast<const float4*>(qr), qhi[it] = *reinterpret_cast<const float4*>(qr + HD / 2);
+        c4[it] = *reinterpret_cast<const float4*>(cr), s4[it] = *reinterpret_cast<const float4*>(cr + HD / 2);
+      }
+    }
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+      const int r = tid / kGroups + it * (2 * kFlashPipeRows / kGroups);
+      const bool live = r0 + r < rows;
+      const float xa[4] = {qlo[it].x, qlo[it].y, qlo[it].z, qlo[it].w};
+      const float xb[4] = {qhi[it].x, qhi[it].y, qhi[it].z, qhi[it].w};
+      const float ba[4] = {blo.x, blo.y, blo.z, blo.w}, bb[4] = {bhi.x, bhi.y, bhi.z, bhi.w};
+      const float c[4] = {c4[it].x, c4[it].y, c4[it].z, c4[it].w}, sn[4] = {s4[it].x, s4[it].y, s4[it].z, s4[it].w};
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        float lo = 0.f, hi = 0.f;
+        if (live) {  // the bias added as attn_prep adds it (0 without one)
+          const float a = xa[e] + ba[e], b = xb[e] + bb[e];
+          lo = __fmaf_rn(a, c[e], -__fmul_rn(b, sn[e]));
+          hi = __fmaf_rn(b, c[e], __fmul_rn(a, sn[e]));
+        }
+        Qs[r][4 * g + e] = __float2half_rn(lo * sl2);
+        Qs[r][HD / 2 + 4 * g + e] = __float2half_rn(hi * sl2);
+      }
+    }
+  } else {
+    for (int i = tid; i < kFlashPipeRows * HD / 2; i += 2 * kFlashPipeRows) {
+      const int r = i / (HD / 2), c = 2 * (i % (HD / 2));
+      float2 v = make_float2(0.f, 0.f);
+      if (r0 + r < rows) v = *reinterpret_cast<const float2*>(q + (size_t(r0 + r) * nh + h) * HD + c);
+      *reinterpret_cast<__half2*>(&Qs[r][c]) = __floats2half2_rn(v.x * sl2, v.y * sl2);
+    }
   }
   __syncthreads();
   uint32_t qa[KQ][4];
@@ -424,18 +467,40 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows)
     sum += __shfl_xor_sync(0xffffffffu, sum, 1);
     sum += __shfl_xor_sync(0xffffffffu, sum, 2);
     const int row = wrow0 + g + 8 * half;
-    if (row >= rows) continue;
-    if (win.sinks) sum += exp2f(fminf(win.sinks[h] * 1.4426950408889634f - m[half], 126.f));
+    const bool live = row < rows;
+    if (!out.q8 && !live) continue;
+    if (live && win.sinks) sum += exp2f(fminf(win.sinks[h] * 1.4426950408889634f - m[half], 126.f));
     const float inv = sum > 0.f ? 1.f / sum : 0.f;
+    float v[NT][2];
 #pragma unroll
     for (int n = 0; n < NT; ++n)
 #pragma unroll
       for (int e = 0; e < 2; ++e) {
         const int d = n * 8 + 2 * t + e;
-        float v = o[n][2 * half + e] * inv;
-        if (gate) v *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + h * HD + d]));
-        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
+        v[n][e] = o[n][2 * half + e] * inv;
+        if (gate && live) v[n][e] *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + h * HD + d]));
+        if (!out.q8) put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v[n][e]);
       }
+    if (!out.q8) continue;
+    // The out projection's 8-bit rows, as k_stage_q8 rounds these values: a group of 32 dims is the row's quad's
+    // 8 values a lane, its largest magnitude theirs over the quad (every lane of the warp here).
+#pragma unroll
+    for (int grp = 0; grp < 2; ++grp) {
+      float mx = fabsf(v[4 * grp][0]);
+#pragma unroll
+      for (int n = 4 * grp; n < 4 * grp + 4; ++n) mx = fmaxf(mx, fmaxf(fabsf(v[n][0]), fabsf(v[n][1])));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      const float dg = mx / 127.f;
+      if (!live) continue;
+      int8_t* qr = out.q8 + size_t(row) * out.q8_k + h * HD;
+#pragma unroll
+      for (int n = 4 * grp; n < 4 * grp + 4; ++n) {
+        const uint32_t lo = uint8_t(int8_t(q8_of(v[n][0], dg))), hi = uint8_t(int8_t(q8_of(v[n][1], dg)));
+        *reinterpret_cast<uint16_t*>(qr + n * 8 + 2 * t) = uint16_t(lo | hi << 8);
+      }
+      if (t == 0) out.q8_d[size_t(row) * (out.q8_k / 32) + 2 * h + grp] = dg;
+    }
   }
 }
 
@@ -832,14 +897,15 @@ void launch_flash_gqa(const float* q, KvRef kv, int nh, int nkv, int rows, float
 
 template <int HD, bool FP8>
 void launch_flash(const float* q, KvRef kv, int nh, int nkv, int rows, float scale, const DevParams* P, int pos_add,
-                  const float* gate, int ld_gate, Out out, int ld_out, cudaStream_t st, const FlashWindow& win) {
+                  const float* gate, int ld_gate, Out out, int ld_out, cudaStream_t st, const FlashWindow& win,
+                  const FlashForms& forms) {
   static const bool attr = set_dynamic_smem(k_flash_prefill<HD, FP8>, flash_smem<HD>());
   (void)attr;
   if constexpr (HD == 64 && !FP8) {  // gpt-oss's heads: k_flash_prefill's bits, scheduled for long passes
     static const bool pipe_attr = set_dynamic_smem(k_flash_prefill_pipe, flash_pipe_smem());
     (void)pipe_attr;
     k_flash_prefill_pipe<<<dim3(nh, ceil_div(rows, kFlashPipeRows)), 2 * kFlashPipeRows, flash_pipe_smem(), st>>>(
-        q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win);
+        q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win, forms.cs, forms.q_bias, forms.ld_q);
     return;
   }
   if constexpr (HD == 256 || HD == 128) {
@@ -925,7 +991,12 @@ bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, 
 
 bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale, const DevParams* P,
                      const float* gate, int ld_gate, float* out_f, int ld_out, const Launch& L, int pos_add,
-                     const FlashWindow& win) {
+                     const FlashWindow& win, FlashForms forms) {
+  if ((forms.cs || forms.q8) && (kv.fp8() || hd != 64 || (forms.q8 && out_f)))
+    throw std::logic_error("attention_flash: FlashForms on the binary16 kernel of heads of 64 alone");
+  if (forms.cs && (forms.ld_q % 4 || reinterpret_cast<uintptr_t>(q) % 16 ||
+                   reinterpret_cast<uintptr_t>(forms.cs) % 16 || reinterpret_cast<uintptr_t>(forms.q_bias) % 16))
+    throw std::logic_error("attention_flash: the projection's rows, their bias and factors on 16 bytes");
   if (kv.fp8() && win.sliding) return false;  // a sliding window's caches are binary16
   if (kv.fp8()) {
     const int sku = opts(L).tuning, keys = win.k_hi - win.k_lo;
@@ -942,13 +1013,16 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
                                        pos_add, win);
   }
   const cudaStream_t st = L.st;
-  const Out out = out_f ? Out{out_f, nullptr, nullptr} : split_out(L, rows, nh * hd);  // null: the next GEMM's input
-#define FLYX_FLASH(HD_)                                                                                       \
-  case HD_:                                                                                                   \
-    if (kv.fp8())                                                                                             \
-      launch_flash<HD_, true>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, st, win);  \
-    else                                                                                                      \
-      launch_flash<HD_, false>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, st, win); \
+  // null out_f: the next GEMM's input
+  const Out out = out_f ? Out{out_f, nullptr, nullptr} : split_out(L, rows, nh * hd, forms.q8);
+#define FLYX_FLASH(HD_)                                                                                        \
+  case HD_:                                                                                                    \
+    if (kv.fp8())                                                                                              \
+      launch_flash<HD_, true>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, st, win,    \
+                              forms);                                                                          \
+    else                                                                                                       \
+      launch_flash<HD_, false>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, st, win,   \
+                               forms);                                                                         \
     return true;
   switch (hd) {
     FLYX_FLASH(32)
