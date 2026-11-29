@@ -141,6 +141,7 @@ struct Lexer {
     size_t j = i;
     long long x = 0;
     while (j < n && p[j] >= '0' && p[j] <= '9' && x < (1ll << 40)) x = x * 10 + (p[j++] - '0');
+    if (b && j > i) b->scan(j - i);
     if (j == i || (j < n && regular(p[j]))) return false;
     *v = x;
     i = j;
@@ -1150,9 +1151,13 @@ class Doc {
     double len = -1;
     if (length && length->t == Obj::kNum) len = length->n;
     else if (length && length->t == Obj::kRef) len = num(get(*length), -1);
+    // Whether "endstream" follows `end` after a little white space: a fixed few bytes looked at, whatever lies there.
     auto ends_at = [&](size_t end) {
-      Lexer E{p_, n_, end};
-      return E.word() == "endstream";
+      static constexpr std::string_view kEnd = "endstream";
+      size_t k = end;
+      while (k < n_ && k - end < 32 && ws(p_[k])) ++k;
+      return n_ - k >= kEnd.size() && std::memcmp(p_ + k, kEnd.data(), kEnd.size()) == 0 &&
+             (k + kEnd.size() == n_ || !regular(p_[k + kEnd.size()]));
     };
     if (len >= 0 && double(start) + len <= double(n_) && ends_at(start + size_t(len))) {
       out->len = size_t(len);
@@ -1781,7 +1786,17 @@ std::shared_ptr<const interfaces::ImageInput> bmp(int w, int h, Pixel pixel) {
   put32(42, 2835);
   std::vector<uint32_t> sum(size_t(ow) * 3);
   const uint32_t area = uint32_t(factor) * uint32_t(factor);
-  for (int y = 0; y < oh; ++y) {
+  for (int y = 0; y < oh && factor == 1; ++y) {  // not scaled: each pixel as it is
+    uint8_t* row = file.data() + 54 + stride * size_t(oh - 1 - y);
+    for (int x = 0; x < ow; ++x) {
+      uint8_t rgb[3];
+      pixel(x, y, rgb);
+      row[x * 3] = rgb[2];
+      row[x * 3 + 1] = rgb[1];
+      row[x * 3 + 2] = rgb[0];
+    }
+  }
+  for (int y = 0; y < oh && factor > 1; ++y) {
     std::fill(sum.begin(), sum.end(), 0u);
     for (int dy = 0; dy < factor; ++dy)
       for (int x = 0; x < ow * factor; ++x) {
@@ -1879,6 +1894,8 @@ std::shared_ptr<const interfaces::ImageInput> page_image(Doc& doc, const Obj& x,
     }
   };
   const uint32_t top = bpc == 16 ? 255 : (1u << bpc) - 1;
+  uint8_t level[256];  // a sample's 8-bit value, inverted where the image says so
+  for (uint32_t v = 0; v <= top; ++v) level[v] = uint8_t(invert ? 255 - v * 255 / top : v * 255 / top);
   if (!doc.budget()->step(1 + uint64_t(w) * uint64_t(h) / 64)) return *why = "too complex", nullptr;
   return bmp(w, h, [&](int px, int y, uint8_t* o) {
       uint8_t c[4] = {};
@@ -1889,11 +1906,7 @@ std::shared_ptr<const interfaces::ImageInput> page_image(Doc& doc, const Obj& x,
           c[k] = at < lookup.size() ? uint8_t(lookup[at]) : 0;
         }
       } else {
-        for (int k = 0; k < comps; ++k) {
-          uint32_t v = sample(size_t(y), size_t(px) * size_t(comps) + size_t(k)) * 255 / top;
-          if (invert) v = 255 - v;
-          c[k] = uint8_t(v);
-        }
+        for (int k = 0; k < comps; ++k) c[k] = level[sample(size_t(y), size_t(px) * size_t(comps) + size_t(k))];
       }
       const int n = base_comps ? base_comps : comps;
       if (n == 1) {
@@ -1943,8 +1956,13 @@ bool read_pdf(const uint8_t* data, size_t n, std::string_view pages, const PdfOp
   if (!pages.empty()) out->attrs += " selected=\"" + std::string(pages) + "\"";
   int images = 0;
   size_t image_bytes = 0;
-  // A page image drawn on several pages is decoded once, and sent (and counted) with each page that draws it.
+  // A page image drawn on several pages is decoded once, and sent (and counted) with each page that draws it.  An
+  // image is decoded only where the document's bytes left (expand) cover it, and kept only while it is sent: one that
+  // does not fit the request's page images is released at once, and no page image after it is decoded (`full`).
   std::unordered_map<const pdf::Obj*, std::pair<std::shared_ptr<const interfaces::ImageInput>, std::string>> seen;
+  bool full = false;
+  const std::string full_note =
+      "the request's page images already take " + std::to_string(opt.max_image_bytes >> 20) + " MiB";
   for (const int k : chosen) {
     const auto& page = doc.pages[size_t(k - 1)];
     pdf::PageReader reader(doc);
@@ -1962,9 +1980,18 @@ bool read_pdf(const uint8_t* data, size_t n, std::string_view pages, const PdfOp
                       reader.largest.h >= 128;
     if (scan && opt.images && images < opt.max_images) {
       auto [it, fresh] = seen.try_emplace(reader.largest.obj);
-      if (fresh) it->second.first = pdf::page_image(doc, *reader.largest.obj, &it->second.second);
-      if (!b->ok()) return *err = "page " + number + "'s image", false;
-      const auto& img = it->second.first;
+      auto& [img, note] = it->second;
+      if (fresh && full) {
+        note = full_note;
+      } else if (fresh) {
+        img = pdf::page_image(doc, *reader.largest.obj, &note);
+        if (!b->ok()) return *err = "page " + number + "'s image", false;
+        if (img && img->bytes.size() > b->expand) {
+          img.reset();
+          note = "its image would take the document past its 256 MiB of decoded data";
+          full = true;
+        }
+      }
       if (img && image_bytes + img->bytes.size() <= opt.max_image_bytes) {
         ++images;
         image_bytes += img->bytes.size();
@@ -1975,13 +2002,13 @@ bool read_pdf(const uint8_t* data, size_t n, std::string_view pages, const PdfOp
         if (!put(text.empty() ? "\n\n" : "\n" + text + "\n\n")) return *err = "page " + number, false;
         continue;
       }
+      if (img) {  // decoded but not sent: not kept
+        img.reset();
+        note = full_note;
+        full = true;
+      }
       if (text.empty()) {
-        if (!put("[page " + number + ": no text; " +
-                 (img ? "the request's page images already take " + std::to_string(opt.max_image_bytes >> 20) +
-                            " MiB"
-                      : it->second.second) +
-                 "]\n\n"))
-          return *err = "page " + number, false;
+        if (!put("[page " + number + ": no text; " + note + "]\n\n")) return *err = "page " + number, false;
         continue;
       }
     } else if (scan && opt.images && text.empty()) {

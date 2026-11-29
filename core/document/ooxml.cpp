@@ -167,14 +167,17 @@ std::string body_text(std::string_view xml, bool word, Budget* b) {
     if (n == "p") {
       emit("\n");
     } else if (n == "tc" && !tables.empty()) {
-      if (!b->scan(tables.back().cell.size())) break;
+      // A cell is kept (an object of b's) until its row is written, and its " | " is spent as it closes: a row of
+      // millions of empty cells is refused as it grows.
+      if (!b->scan(tables.back().cell.size()) || !b->take(&b->nodes, 1, Budget::kNodes) || !b->take_text(3)) break;
       tables.back().cells.push_back(squeeze(tables.back().cell));
       tables.back().cell.clear();
     } else if (n == "tr" && !tables.empty()) {
-      // The cells' text was spent as it was written; the separators and the line's end are spent here, and the copy
+      // The cells' text and separators were spent as they were written; the line's end is spent here, and the copy
       // into the enclosing cell (a nested table's row) is work.
       auto& t = tables.back();
-      if (!b->take_text(3 * t.cells.size() + 1)) break;
+      if (!b->take_text(1)) break;
+      b->nodes += t.cells.size();  // the row's cells, kept until now
       std::string line;
       for (size_t i = 0; i < t.cells.size(); ++i) line += (i ? " | " : "") + t.cells[i];
       t.cells.clear();

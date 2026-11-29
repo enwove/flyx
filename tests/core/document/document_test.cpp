@@ -1184,6 +1184,43 @@ void test_hostile_round2() {
               has(c.r.text, "[page 22: no text; the request's page images already take 256 MiB]"),
           "a 12 MiB scan on 30 pages is sent with 21 of them" + costs(c));
   }
+  // R3-H1: 600 pages, each drawing its own 2048 x 2048 RGB image of a 1-byte stream (12 MiB each once decoded), with
+  // vision: the images sent fill the request's 256 MiB, the one that does not fit is released, and no later one is
+  // decoded.  Its time is the 22 images decoded (21 of them sent), so it is given three times the others'.
+  {
+    PdfWriter w;
+    w.add("<< /Type /Catalog /Pages 2 0 R >>");
+    w.add("");  // the page tree, below
+    const int content = w.add(PdfWriter::stream("", "q 600 0 0 780 6 6 cm /Im Do Q"));
+    std::string kids;
+    for (int k = 0; k < 600; ++k) {
+      const int image = w.add(PdfWriter::stream(
+          "/Type /XObject /Subtype /Image /Width 2048 /Height 2048 /ColorSpace /DeviceRGB /BitsPerComponent 8", "x"));
+      const int page = w.add("<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im " + std::to_string(image) +
+                             " 0 R >> >> /Contents " + std::to_string(content) + " 0 R >>");
+      kids += std::to_string(page) + " 0 R ";
+    }
+    w.set(2, "<< /Type /Pages /Kids [" + kids + "] /Count 600 >>");
+    const std::string file = w.finish(1);
+    const Cost c = cost([&] { return read(file, "application/pdf", "images.pdf", true); });
+    check(c.ms < 3 * kFastMs && c.peak_mib < 384 && c.r.ok && c.r.images == 21 &&
+              has(c.r.text, "[page 22: no text; the request's page images already take 256 MiB]") &&
+              has(c.r.text, "[page 600: no text; the request's page images already take 256 MiB]"),
+          "600 pages of distinct 12 MiB images (a " + std::to_string(file.size() >> 10) +
+              " KB file) keep only the 21 sent" + costs(c));
+  }
+  // R3-L2: a Word table row of 2 million empty cells: each cell a kept object until its row is written, refused at
+  // 1048576.
+  {
+    std::string xml = std::string("<w:document ") + kWordNs + "><w:body><w:tbl><w:tr>";
+    for (int k = 0; k < 2000000; ++k) xml += "<w:tc/>";
+    xml += "</w:tr></w:tbl></w:body></w:document>";
+    ZipWriter z;
+    z.add("word/document.xml", xml, false);
+    const Cost c = cost([&] { return read(z.finish(), "", "cells.docx"); });
+    check(c.ms < kFastMs && c.peak_mib < 256 && !c.r.ok && has(c.r.err, "too many objects"),
+          "a row of 2 million empty cells is refused as it grows" + costs(c));
+  }
   // R2-5: 8 MiB of <a> never closed: refused at 256 elements deep, the open elements never kept past that.
   {
     std::string xml = std::string("<w:document ") + kWordNs + ">";

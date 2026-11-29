@@ -333,7 +333,9 @@ image of at least 128 pixels a side counts as scanned. When the model reads imag
 marker (`[page K: scanned, as an image]`, or `[page K, with its image]` when it has some text). A JPEG goes as it is;
 Flate or raw samples in gray, RGB, CMYK or indexed color go as a BMP, at most 2048 pixels a side. An image drawn on
 several pages is decoded once and sent with each of them. At most 64 page images, of 256 MiB in all (an image counted
-each time it is sent), go with the documents of one request; the pages past that read `[page K: no text; ...]`. Without vision, a scanned page reads `[page K: no text]`. The C API
+each time it is sent), go with the documents of one request; the pages past that read `[page K: no text; ...]`. A
+decoded image is kept only while it is sent: the first that does not fit is released, and no page image after it is
+decoded. Without vision, a scanned page reads `[page K: no text]`. The C API
 reads documents with the loaded model's vision. `flyx bench --prompts` and `flyx template` read their messages
 before a model is loaded, so scanned pages read as having no text there.
 
