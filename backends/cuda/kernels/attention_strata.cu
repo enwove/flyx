@@ -1793,7 +1793,7 @@ __global__ void __launch_bounds__(256) k_strata_fill(KvRef kv, int nkv, const in
 // Cold pairs [host_from, ring_lo) live in pageable RAM; positions < host_from and >= ring_lo live on GPU (slot_of).
 // 1) k_strata_page_claim claims hot-cache slots across rows (deduplicating pairs shared across rows).
 // 2) k_strata_page_list emits unique cold misses into mapped pinned PageGatherReq[] (and bounce indices for collisions).
-// 3) strata_page_gather_host (captured as a CUDA graph host node via cudaLaunchHostFunc) copies cold pairs from
+// 3) After the request count is copied to the host, strata_page_gather_host (a graph host node) copies cold pairs from
 //    pageable RAM into mapped pinned bounce_kv/bounce_scale.
 // 4) k_strata_page_install installs winning misses into VRAM kv.hot/kv.hot_scale and clears hot_claim.
 struct PageBounce {
@@ -1811,10 +1811,7 @@ __global__ void __launch_bounds__(256)
     k_strata_page_claim(KvRef kv, int nkv, const int* __restrict__ sel, int sel_stride, const int* __restrict__ sel_n,
                         const DevParams* P, int32_t* miss_count) {
   pdl_trigger();
-  if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
-    *miss_count = 0;  // page-locked host memory k_strata_page_list counts in next
-    host_writes_done();
-  }
+  if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) *miss_count = 0;
   if (!kv.hot) return;
   const int r = blockIdx.x, kvh = blockIdx.y, n = sel_n[size_t(r) * nkv + kvh];
   const int ring_lo = page_ring_lo(kv, P->position);
@@ -1857,7 +1854,7 @@ __global__ void __launch_bounds__(256)
       const int win = claim[sl];
       if (win >= 0) {
         if (win == q * rows + r) {
-          const int m = atomicAdd_system(miss_count, 1);
+          const int m = atomicAdd(miss_count, 1);
           req_dev[m] = PageGatherReq{kvh, q, sl, 0};
           map_row[i] = -1;
           continue;
@@ -1868,7 +1865,7 @@ __global__ void __launch_bounds__(256)
         }
       }
     }
-    const int m = atomicAdd_system(miss_count, 1);
+    const int m = atomicAdd(miss_count, 1);
     req_dev[m] = PageGatherReq{kvh, q, -1, 0};
     map_row[i] = m;
   }
@@ -2450,6 +2447,9 @@ void launch_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, in
                                                          pc->miss_count_dev);
     k_strata_page_list<<<dim3(rows, nkv), 256, 0, st>>>(kv, nkv, sc.sel, sc.sel_stride, sc.sel_n, P_hot, pc->req_dev,
                                                         pc->miss_count_dev, pc->miss_map);
+    const cudaError_t copy_err = cudaMemcpyAsync(pc->miss_count_host, pc->miss_count_dev, sizeof(int32_t),
+                                                 cudaMemcpyDeviceToHost, st);
+    if (copy_err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(copy_err));
     const cudaError_t host_err = cudaLaunchHostFunc(st, strata_page_gather_host, pc);
     if (host_err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(host_err));
     if (kv.hot) {

@@ -1126,7 +1126,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   }
   if (!s->page_layers.empty()) {
     const size_t max_misses = size_t(FLYX_MAX_ROWS) * size_t(nkv_most) * size_t(s->strata.sel_stride);
-    int32_t* miss_map = s->alloc<int32_t>(max_misses);
+    int32_t* miss_map = s->alloc<int32_t>(max_misses + 1);  // the final word counts this gather's requests
     s->page_drain_dev = s->alloc<PageDrainLayer>(s->page_layers.size());
     size_t off = 0;
     const size_t req_off = off;
@@ -1169,7 +1169,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       auto* req_h = reinterpret_cast<PageGatherReq*>(hbase + req_off);
       auto* req_d = reinterpret_cast<PageGatherReq*>(dbase + req_off);
       auto* cnt_h = reinterpret_cast<int32_t*>(hbase + cnt_off);
-      auto* cnt_d = reinterpret_cast<int32_t*>(dbase + cnt_off);
       uint8_t* bkv_h = hbase + bkv_off;
       uint8_t* bkv_d = dbase + bkv_off;
       auto* bsc_h = reinterpret_cast<float*>(hbase + bsc_off);
@@ -1187,7 +1186,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         ctx.req_host = req_h;
         ctx.req_dev = req_d;
         ctx.miss_count_host = cnt_h;
-        ctx.miss_count_dev = cnt_d;
+        ctx.miss_count_dev = miss_map + max_misses;
         ctx.miss_map = miss_map;
         ctx.bounce_kv_host = bkv_h;
         ctx.bounce_kv_dev = bkv_d;
@@ -1279,7 +1278,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         extra_vram += 2 * align256(tags * sizeof(int32_t)) + align256(tags * 4 * size_t(k.hd) * sizeof(kv16));
       }
     }
-    if (s->page_layers.empty()) extra_vram += align256(max_misses * sizeof(int32_t));
+    if (s->page_layers.empty()) extra_vram += align256((max_misses + 1) * sizeof(int32_t));
     const size_t cur_drain_dev =
         s->page_layers.empty() ? 0 : align256(s->page_layers.size() * sizeof(PageDrainLayer));
     const size_t all_drain_dev = align256(size_t(s->copies) * sizeof(PageDrainLayer));
