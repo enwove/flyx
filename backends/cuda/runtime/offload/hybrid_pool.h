@@ -96,6 +96,11 @@ class HybridPool {
   std::atomic<int> sleeping_{0};
   std::mutex sleep_mu_;
   std::condition_variable sleep_cv_;
+  // The helpers' wait between visits: the visits started (under visit_mu_) and the helpers waiting for the next.
+  uint64_t visits_started_ = 0;
+  std::atomic<int> helpers_waiting_{0};
+  std::mutex visit_mu_;
+  std::condition_variable visit_cv_;
 };
 
 }  // namespace flyx::cuda

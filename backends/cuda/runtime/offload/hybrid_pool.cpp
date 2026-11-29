@@ -29,19 +29,32 @@ void relax() {
 HybridPool::HybridPool(int threads, CpuIsa isa) : isa_(isa) {
   const int n = threads > 0 ? std::min(threads, 64) : pool_threads(cpu_budget(), kDefaultMaxThreads);
   for (int i = 0; i < n; ++i) workers_.emplace_back([this, i] {
+    uint64_t seen = 0;  // a helper's: the last visit it woke for
     while (!stop_.load(std::memory_order_relaxed)) {
       if (take_chunk()) continue;
-      // One worker starts the visits: the others only take chunks, so the boxes' lock is not contended.
-      if (i == 0 && lead()) continue;
-      if (now_ns() < awake_until_.load()) {
-        relax();
+      if (i == 0) {
+        // One worker, the lead, watches the doorbells (the GPU writes them into host memory: nothing wakes a
+        // sleeper) and starts the visits, so the boxes' lock is not contended.
+        if (lead()) continue;
+        if (now_ns() < awake_until_.load()) {
+          relax();
+          continue;
+        }
+        std::unique_lock lock(sleep_mu_);
+        ++sleeping_;
+        sleep_cv_.wait_for(lock, std::chrono::milliseconds(200),
+                           [&] { return stop_.load() || now_ns() < awake_until_.load(); });
+        --sleeping_;
         continue;
       }
-      std::unique_lock lock(sleep_mu_);
-      ++sleeping_;
-      sleep_cv_.wait_for(lock, std::chrono::milliseconds(200),
-                         [&] { return stop_.load() || now_ns() < awake_until_.load(); });
-      --sleeping_;
+      // The helpers block between visits: the lead wakes them as it starts one (a visit's chunks outlast their
+      // wake-up), so a decoding round keeps one core spinning, not the pool's.
+      std::unique_lock lock(visit_mu_);
+      ++helpers_waiting_;
+      visit_cv_.wait_for(lock, std::chrono::milliseconds(200),
+                         [&] { return stop_.load() || visits_started_ != seen; });
+      --helpers_waiting_;
+      seen = visits_started_;
     }
   });
 }
@@ -52,6 +65,10 @@ HybridPool::~HybridPool() {
     std::lock_guard lock(sleep_mu_);
   }
   sleep_cv_.notify_all();
+  {
+    std::lock_guard lock(visit_mu_);
+  }
+  visit_cv_.notify_all();
   for (auto& t : workers_) t.join();
 }
 
@@ -229,6 +246,11 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   v.chunks.store(jobs * v.per_job, std::memory_order_release);
   ++visit_id_;
   cursor_.store(visit_id_ << 32, std::memory_order_release);
+  {
+    std::lock_guard lock(visit_mu_);
+    ++visits_started_;
+  }
+  if (helpers_waiting_.load(std::memory_order_relaxed)) visit_cv_.notify_all();
   return true;
 }
 
