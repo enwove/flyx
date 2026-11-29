@@ -8,7 +8,7 @@
 //   cuda_bench gdn [27b]   a GDN layer between its projections: four kernels or one (the 4B's, or the 27B's)
 //   cuda_bench decode      the NVFP4 decode GEMMs in graphs, against a read of their bytes
 //   cuda_bench tc          the prefill GEMM's configurations by shape and rows
-//   cuda_bench tcg [ROWS]  the same on Gemma 4's dense shapes at a short prompt's rows (24..256 by default), us
+//   cuda_bench tcg [ROWS...]  the same on Gemma 4's dense shapes at a short prompt's rows (24..256 by default), us
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
@@ -30,7 +30,9 @@
 //                          moe_mxfp4_mxfp8_pass_rows, moe_mxfp4_bf16_pass_plan and moe_mxfp4_q8_pass_rows)
 //   cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  a prefill pass's router and its routing: moe_route_pass,
 //                          its fusion=0 launches and the bf16 GEMM with moe_route (behind moe_route_pass's shapes)
-//   cuda_bench moe_prefill experts in prefill passes of many rows: Gemma 4 26B-A4B's (Q4_K/Q5_1, Q8_0, MXFP4), gpt-oss's
+//   cuda_bench moe_prefill [gptoss|q8_0|mxfp4|bf16] [ROWS...]  experts in prefill passes of many rows, each model's
+//                          activation fused: Gemma 4 26B-A4B's (Q4_K/Q5_1, Q8_0, MXFP4, BF16), gpt-oss-20b's
+//                          (MXFP4); MXFP4 on the gpt-oss pass kernels (moe_mxfp4_q8_pass)
 //   cuda_bench round T LAYER ROWS [KERNEL [CFG]]  one round on one layer, 43 launches (for a profiler)
 //   cuda_bench pass T LAYER ROWS  one prefill pass's GEMM (inputs in 8 bits) on one layer (for a profiler)
 //   cuda_bench stack ROWS K T:N [T:N ...]  a stack of projections of one input, one launch per run of a block type,
@@ -591,9 +593,11 @@ void bench_route(int argc, char** argv) {
 
 // Experts in prefill passes (`cuda_bench moe_prefill [gptoss|q8_0|mxfp4|bf16] [ROWS...]`, by default 256 1024 4096 rows):
 // Gemma 4 26B-A4B's (128 experts, 8 a row, H 2816, I 704; gate|up in Q4_K and down in Q5_1, the UD-Q4_K_M file's
-// types, or both in Q8_0, MXFP4 or BF16, its Q8_0, MXFP4_MOE and BF16 files') or gpt-oss-20b's (32 experts, 4 a row, H = I = 2880,
-// MXFP4); the rows' experts random, gate|up with its activation fused; us a call (the rows' 8-bit staging and grouping
-// included) and TOPS.
+// types, or both in Q8_0, MXFP4 or BF16, its Q8_0, MXFP4_MOE and BF16 files') or gpt-oss-20b's (32 experts, 4 a
+// row, H = I = 2880, MXFP4); the rows' experts random, gate|up with the model's activation fused (Gemma 4's GELU
+// (tanh), gpt-oss's clamped SwiGLU); us a call (the rows' 8-bit staging and grouping included) and TOPS.  MXFP4
+// experts' passes take the gpt-oss pass kernels (moe_mxfp4_q8_pass), the other GGML types moe_blocks_q8's, BF16
+// experts moe_bf16_pass: the default, then each configuration of kMoeBf16PassConfigs.
 void bench_moe_prefill(int argc, char** argv) {
   header();
   const std::string shape = argc > 2 && !std::isdigit(static_cast<unsigned char>(argv[2][0])) ? argv[2] : "";
@@ -663,6 +667,8 @@ void bench_moe_prefill(int argc, char** argv) {
   std::printf("%s experts (E %d, top %d, H %d, I %d): gate|up %s fused, down %s\n"
               "   rows   gate|up us  TOPS     down us  TOPS\n", gptoss ? "gpt-oss-20b" : "Gemma 4 26B-A4B", E, top, H, I,
               bf ? "BF16" : block_type_name(gu_type), bf ? "BF16" : block_type_name(dn_type));
+  const MoeAct mact = gptoss ? MoeAct{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, nullptr}  // alpha, limit
+                             : MoeAct{FLYX_MOE_GELU_TANH, 0.f, 0.f, nullptr};
   std::vector<int> configs = {-1};  // the default; bf16 experts: then every configuration of their GEMMs
   if (bf) configs.insert(configs.end(), std::begin(kMoeBf16PassConfigs), std::end(kMoeBf16PassConfigs));
   for (int rows : list)
@@ -670,7 +676,7 @@ void bench_moe_prefill(int argc, char** argv) {
       g_bench_opts.moe_tc = c;
       const double pairs = double(rows) * top;
       const double gu_ms = time_ms([&] {
-        moe_gate_up(x, H, Wgu, eidx, rows, top, I, H, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, act, I, &sc, launch);
+        moe_gate_up(x, H, Wgu, eidx, rows, top, I, H, mact, true, act, I, &sc, launch);
       }, 10);
       const double dn_ms = time_ms([&] { moe_down(act, I, Wdn, eidx, ew, rows, top, H, I, y, H, false, &sc, launch); },
                                    10);
@@ -3095,9 +3101,9 @@ int main(int argc, char** argv) {
   else if (what == "mt") bench_mt(argc, argv);
   else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
-    std::printf("usage: cuda_bench gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|q8runs|rounds|"
-                "round|moe|moe_pass|route|moe_prefill|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|planes|"
-                "planes4\n");
+    std::printf("usage: cuda_bench gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|strata|mlp|w4a4|"
+                "w12|pick|dots|blocks|q8runs|rounds|round|moe|moe_pass|route|moe_prefill|glu|pass|stack|mma|host_read|"
+                "stream|graphs|paging|mt|planes|planes4\n");
     return 2;
   }
   return 0;
