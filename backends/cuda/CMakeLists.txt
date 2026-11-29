@@ -125,6 +125,11 @@ set(FLYX_CUDA_HOST_SOURCES
   runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/device_stats.cpp runtime/tiers.cpp
   runtime/vision_disk.cpp
   regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/plan.cpp)
+# The CPU gate|up gives the GPU's bits only with its roundings as written: GCC and Clang in GNU mode would fuse a
+# multiply and an add into one rounding, even across statements (tests/CMakeLists.txt sets the same for cuda_op_test).
+if(NOT MSVC)
+  set_source_files_properties(runtime/offload/cpu_gate_up.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
 # Reuse the same loader, plan and sequence objects in the allocation-failure integration test.
 add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES})
 target_link_libraries(flyx_cuda_host PUBLIC flyx_cuda_kernels CUDA::cudart_static ${CMAKE_DL_LIBS})
