@@ -209,6 +209,23 @@ int main(int argc, char** argv) {
       check(refused, std::string("Gemma 4's assistant beside a Qwen3.5, --drafter ") + drafter + ": refused (" + err +
                          ")");
     }
+    // Its directory as read: the draft description's kind gemma4_mtp (what models/gemma4 claims), made for the width
+    // and vocabulary its config gives its target; and what --drafter calls it (the model lists, a load's mode): mtp.
+    const std::string assistant = dir + "/tiny_gemma4_assistant";
+    nlohmann::json cfg;
+    {
+      std::ifstream in(assistant + "/config.json");
+      cfg = nlohmann::json::parse(in);
+    }
+    flyx::ModelFile f;
+    if (with(model, assistant, &f)) {
+      const auto& draft = f.header()["companions"][0]["draft"];
+      check(draft.value("kind", "") == "gemma4_mtp" &&
+                draft["target"] == nlohmann::json({{"hidden", cfg.at("backbone_hidden_size")},
+                                                   {"vocab", cfg.at("text_config").at("vocab_size")}}),
+            "Gemma 4's assistant's directory: kind gemma4_mtp, its target's width and vocabulary: " + draft.dump());
+    }
+    check(flyx::drafter_source_kind(assistant) == "mtp", "and --drafter's word for it: mtp");
   }
   return flyx::test::finish("drafter_dir_test");
 }
