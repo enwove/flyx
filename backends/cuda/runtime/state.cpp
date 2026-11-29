@@ -250,8 +250,8 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->moe_act = f(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter));
     // The rows a chunk of the expert GEMMs takes: 256 (the scratch's size bounded), a pass's rows at once where every
     // expert is MXFP4 (gpt-oss), whose kernels give a row the same bits at any rows an expert gets
-    // (moe_mxfp4_mxfp8_pass, moe_mxfp4_bf16_mma, moe_blocks_q8): each expert's weights read once a pass, not once
-    // every 256 rows (gpt-oss-20b, 16K tokens in passes of 4,096 on an RTX PRO 6000: MoE 561 -> MS ms).
+    // (moe_mxfp4_mxfp8_pass, moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass): each expert's weights read once a pass, not
+    // once every 256 rows.
     const int chunk = n.moe_mxfp4 ? R : std::min(R, 256);
     b->moe_sc.pairs = static_cast<int*>(alloc(size_t(chunk) * size_t(n.moe_topk) * sizeof(int)));
     b->moe_sc.tasks = static_cast<MoeTask*>(alloc(size_t(chunk) * size_t(n.moe_topk) * sizeof(MoeTask)));
