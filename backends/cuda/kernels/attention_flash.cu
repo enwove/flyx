@@ -1,10 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Prefill attention on tensor cores (FlashAttention-2 style).
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -240,15 +242,21 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
 
 // Prefill attention for head dim 64 on binary16 caches (gpt-oss's 64 heads of 64 over 8 KV heads), k_flash_prefill's
 // tiles of 64 keys on absolute positions, scheduled for long passes: a block 128 query rows of one head (8 warps of 16,
-// each key and value tile read from L2 once for all of them), the tiles double-buffered (the next loads while this one
-// is used), q times scale * log2(e) in registers (the scores in log2 units: no product a score), a key tile's two B
-// fragments in one ldmatrix (and a value tile's), the blocks with the most keys first, a tile no key of which a warp's
-// rows mask (below the diagonal, inside the window) taken without the mask's tests, exponents on the SFU alone
-// (ex2.approx.ftz), and o not rescaled where no row of the warp gets a larger maximum (alpha 1 exactly).  A row's tiles
-// and their order depend only on its position, so its bits do not depend on its pass (numerics.md K); it takes every
-// pass of these heads.  RTX PRO 6000, gpt-oss-20b's full layer, 4,096 rows after 12,288 keys: k_flash_prefill 4.70 ms,
-// this 3.10 (after 61,440: 20.0 -> 13.0 ms; from position 0: 788 -> 488 us).  256 rows a block: 3.71 ms (16 warps
-// waiting at each tile's barrier).
+// each key and value tile read from L2 once for all of them), the blocks with the most keys first, q times
+// scale * log2(e) in registers (the scores in log2 units: no product a score), a key tile's two B fragments in one
+// ldmatrix (and a value tile's).  The tiles are double-buffered with one barrier a tile: past it every thread's loads
+// of the tile are in and every warp is done with the other buffer, which the next tile's loads take behind this tile's
+// Q K^T (FlashAttention-2's order).  The tiles every row of the block sees whole (a block of rows all in the pass,
+// at or below its first row's position, inside the window's keys; no sliding window, no ring) run a loop of their
+// own: no mask, no tests, the loads at the keys' own positions (no ring's slots, no zero fill).  In the other loop a
+// warp passes over a tile its rows all precede or have all left behind, and takes one none of whose keys its rows mask
+// without the mask's tests.
+// The softmax of a lane's two rows is one stretch: their maxima as trees (exact: any order, the same value), o rescaled
+// on one vote of the warp (not where no row of it gets a larger maximum: alpha 1 exactly), exponents on the SFU alone
+// (ex2.approx.ftz), and every product and sum rounded on its own (__fmul_rn, __fadd_rn, __fsub_rn: ptxas contracts none
+// of them in either loop), a row's sum taking its keys in their order: both loops give a row the same bits.  A row's
+// tiles and their order depend only on its position, so its bits do not depend on its pass (numerics.md K); it takes
+// every pass of these heads.  bf16 output (the next GEMM's rows): a lane's two adjacent columns in one store.
 // 2^x on the SFU alone (results below 2^-126 flushed to zero: a probability that small adds nothing to a sum of at
 // least one)
 __device__ __forceinline__ float ex2_ftz(float x) {
@@ -259,7 +267,7 @@ __device__ __forceinline__ float ex2_ftz(float x) {
 constexpr int kFlashPipeRows = 128;  // a block's query rows: 8 warps of 16, all reading every tile
 constexpr size_t flash_pipe_smem() { return size_t(4) * 64 * (64 + 8) * sizeof(kv16); }  // K, V x 2 buffers
 
-__global__ void __launch_bounds__(2 * kFlashPipeRows)
+__global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
     k_flash_prefill_pipe(const float* __restrict__ q, KvRef kv, int nh, int nkv, int rows, float scale,
                          const DevParams* P, int pos_add, const float* __restrict__ gate, int ld_gate, Out out,
                          int ld_out, FlashWindow win, const float* __restrict__ cs, const float* __restrict__ q_bias,
@@ -339,120 +347,168 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows)
   if (!win.first) flash_state<NT>(false, win.state, nh, h, wrow0, rows, g, t, o, m, l);
   const kv16* Kc = static_cast<const kv16*>(kv.k);
   const kv16* Vc = static_cast<const kv16*>(kv.v);
+  // A thread's share of a tile's loads: rows lr and lr + 32, dims lc .. lc + 7 of its keys and of its values.
+  static_assert(KT * HD / 8 == 2 * (2 * kFlashPipeRows), "a tile's 16-byte pieces: two a thread");
+  const int lr = tid / (HD / 8), lc = 8 * (tid % (HD / 8));
+  // The tile at k0 into buffer buf: a ring's slots in turn (win.ring >= KT: the tile wraps once at most), positions
+  // past the window zero-filled (from the tile's first slot, which is in it).
   auto load = [&](int buf, int k0) {
-    for (int i = tid; i < KT * HD / 8; i += 2 * kFlashPipeRows) {
-      const int r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = k0 + r;
-      const bool ok = pos < kwin;
-      const int slot = ok ? (win.ring ? pos % win.ring : pos) : kfirst;
-      const size_t at = (size_t(slot) * nkv + kvh) * HD + c;
-      cp_async16(&Kb[buf][r][c], Kc + at, ok);
-      cp_async16(&Vb[buf][r][c], Vc + at, ok);
+    const int ring = win.ring, rk0 = ring ? k0 % ring : k0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int r = lr + 32 * i;
+      int slot = rk0 + r;
+      if (ring && slot >= ring) slot -= ring;
+      const bool ok = k0 + r < kwin;
+      const size_t at = (size_t(ok ? slot : rk0) * nkv + kvh) * HD + lc;
+      // the destinations' rows through opaque(): CUDA 13.4's staging rule (common/device.cuh)
+      cp_async16(&Kb[buf][opaque(r)][lc], Kc + at, ok);
+      cp_async16(&Vb[buf][opaque(r)][lc], Vc + at, ok);
     }
     cp_async_commit();
   };
-  __syncthreads();  // q read: the buffers are the tiles' from here
-  if (kfirst < kwin) load(0, kfirst);
-  int buf = 0;
-  for (int k0 = kfirst; k0 < kwin; k0 += KT, buf ^= 1) {
-    if (k0 + KT < kwin) {  // the next tile loads while this one is used
-      load(buf ^ 1, k0 + KT);
-      cp_async_wait<1>();
-    } else {
-      cp_async_wait<0>();
-    }
-    __syncthreads();
+  // ... every position of which is in the window and the cache's (no ring): no slot, no zero fill
+  auto load_whole = [&](int buf, int k0) {
+    const size_t at = (size_t(k0 + lr) * nkv + kvh) * HD + lc, at32 = at + size_t(32) * nkv * HD;
+    cp_async16(&Kb[buf][opaque(lr)][lc], Kc + at);
+    cp_async16(&Vb[buf][opaque(lr)][lc], Vc + at);
+    cp_async16(&Kb[buf][opaque(lr) + 32][lc], Kc + at32);
+    cp_async16(&Vb[buf][opaque(lr) + 32][lc], Vc + at32);
+    cp_async_commit();
+  };
+  // A tile: Q K^T, the next tile's loads, the softmax, P V.  WHOLE: every row of the block sees each of its keys.
+  auto tile = [&](int k0, int buf, auto whole) {
+    constexpr bool kWhole = decltype(whole)::value;
     kv16(*Ks)[LD] = Kb[buf];
     kv16(*Vs)[LD] = Vb[buf];
-    // this warp's rows all precede the tile, or are all past it: only the barrier below
-    const bool skip = (wrow0 >= rows || base + wrow0 + 15 < k0) ||
-                      (win.sliding && k0 + KT <= base + wrow0 + 1 - win.sliding);
-    if (!skip) {
-      // no key of the tile masked for the warp's rows
-      const bool full = wrow0 + 15 < rows && k0 + KT - 1 <= base + wrow0 &&
-                        (!win.sliding || k0 > base + wrow0 + 15 - win.sliding);
-      float s[ST][4];
+    const bool more = k0 + KT < kwin;
+    // this warp's rows all precede the tile, or are all past it: its share of the next tile's loads alone
+    if (!kWhole && ((wrow0 >= rows || base + wrow0 + 15 < k0) ||
+                    (win.sliding && k0 + KT <= base + wrow0 + 1 - win.sliding))) {
+      if (more) load(buf ^ 1, k0 + KT);
+      return;
+    }
+    // no key of the tile masked for the warp's rows
+    const bool full = kWhole || (wrow0 + 15 < rows && k0 + KT - 1 <= base + wrow0 &&
+                                 (!win.sliding || k0 > base + wrow0 + 15 - win.sliding));
+    float s[ST][4];
 #pragma unroll
-      for (int j = 0; j < ST; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
+    for (int j = 0; j < ST; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
 #pragma unroll
-      for (int kq = 0; kq < KQ; ++kq)
+    for (int kq = 0; kq < KQ; ++kq)
 #pragma unroll
-        for (int j = 0; j < ST; j += 2) {  // keys j * 8 .. + 15: two B fragments
-          uint32_t b[4];
-          ldmatrix_x4(b, &Ks[j * 8 + (lane & 7) + ((lane >> 4) & 1) * 8][16 * kq + ((lane >> 3) & 1) * 8]);
-          mma_f16(s[j], qa[kq], b);
-          mma_f16(s[j + 1], qa[kq], b + 2);
-        }
+      for (int j = 0; j < ST; j += 2) {  // keys j * 8 .. + 15: two B fragments
+        uint32_t b[4];
+        ldmatrix_x4(b, &Ks[j * 8 + (lane & 7) + ((lane >> 4) & 1) * 8][16 * kq + ((lane >> 3) & 1) * 8]);
+        mma_f16(s[j], qa[kq], b);
+        mma_f16(s[j + 1], qa[kq], b + 2);
+      }
+    if (more) {  // the next tile's loads, behind this one's Q K^T (a whole tile's next lies in the keys too: windows
+                 // bounded on tiles)
+      if (kWhole && k0 + 2 * KT <= kwin) load_whole(buf ^ 1, k0 + KT);
+      else load(buf ^ 1, k0 + KT);
+    }
+    if (!full) {  // rows g and g + 8 of the warp's 16
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
         const int row = wrow0 + g + 8 * half, qpos = base + row;
-        float mx = -INFINITY;
-        if (full) {  // the mask's tests all pass
 #pragma unroll
-          for (int j = 0; j < ST; ++j)
+        for (int j = 0; j < ST; ++j)
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-              float& v = s[j][2 * half + e];
-              mx = fmaxf(mx, v);
-            }
-        } else {
-#pragma unroll
-          for (int j = 0; j < ST; ++j)
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-              const int key = k0 + j * 8 + 2 * t + e;
-              float& v = s[j][2 * half + e];
-              v = (row < rows && key <= qpos && (!win.sliding || key > qpos - win.sliding)) ? v : -INFINITY;
-              mx = fmaxf(mx, v);
-            }
-        }
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-        const float mnew = fmaxf(m[half], mx);
-        const float alpha = mnew == -INFINITY ? 1.f : ex2_ftz(m[half] - mnew);
-        m[half] = mnew;
-        l[half] *= alpha;
-        if (!__all_sync(0xffffffffu, alpha == 1.f)) {  // times 1: the same bits
-#pragma unroll
-          for (int n = 0; n < NT; ++n) {
-            o[n][2 * half] *= alpha;
-            o[n][2 * half + 1] *= alpha;
+          for (int e = 0; e < 2; ++e) {
+            const int key = k0 + j * 8 + 2 * t + e;
+            float& v = s[j][2 * half + e];
+            v = (row < rows && key <= qpos && (!win.sliding || key > qpos - win.sliding)) ? v : -INFINITY;
           }
-        }
-        if (full) {  // mnew finite
-#pragma unroll
-          for (int j = 0; j < ST; ++j)
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-              float& v = s[j][2 * half + e];
-              v = ex2_ftz(v - mnew);
-              l[half] += v;
-            }
-        } else {
-#pragma unroll
-          for (int j = 0; j < ST; ++j)
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-              float& v = s[j][2 * half + e];
-              v = mnew == -INFINITY ? 0.f : ex2_ftz(v - mnew);
-              l[half] += v;
-            }
-        }
-      }
-#pragma unroll
-      for (int kk = 0; kk < KT; kk += 16) {
-        const int j = kk / 8;
-        const uint32_t a[4] = {pack_f16(s[j][0], s[j][1]), pack_f16(s[j][2], s[j][3]),
-                               pack_f16(s[j + 1][0], s[j + 1][1]), pack_f16(s[j + 1][2], s[j + 1][3])};
-#pragma unroll
-        for (int n = 0; n < NT; n += 2) {  // dims n * 8 .. + 15: two B fragments
-          uint32_t b[4];
-          ldmatrix_x4_t(b, &Vs[kk + (lane & 15)][(n + (lane >> 4)) * 8]);
-          mma_f16(o[n], a, b);
-          mma_f16(o[n + 1], a, b + 2);
-        }
       }
     }
-    __syncthreads();  // this buffer is read: the tile after next loads into it
+    float mx[2];  // each half's largest score: a tree of its lane's 16, then over its quad
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      float a[ST];
+#pragma unroll
+      for (int j = 0; j < ST; ++j) a[j] = fmaxf(s[j][2 * half], s[j][2 * half + 1]);
+#pragma unroll
+      for (int w = ST / 2; w >= 1; w /= 2)
+#pragma unroll
+        for (int j = 0; j < w; ++j) a[j] = fmaxf(a[j], a[j + w]);
+      mx[half] = a[0];
+    }
+#pragma unroll
+    for (int x = 1; x <= 2; x *= 2)
+#pragma unroll
+      for (int half = 0; half < 2; ++half) mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], x));
+    float mnew[2], alpha[2];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      mnew[half] = fmaxf(m[half], mx[half]);
+      alpha[half] = mnew[half] == -INFINITY ? 1.f : ex2_ftz(m[half] - mnew[half]);
+      m[half] = mnew[half];
+      l[half] = __fmul_rn(l[half], alpha[half]);
+    }
+    if (!__all_sync(0xffffffffu, alpha[0] == 1.f && alpha[1] == 1.f)) {  // times 1: the same bits
+#pragma unroll
+      for (int n = 0; n < NT; ++n) {
+        o[n][0] = __fmul_rn(o[n][0], alpha[0]);
+        o[n][1] = __fmul_rn(o[n][1], alpha[0]);
+        o[n][2] = __fmul_rn(o[n][2], alpha[1]);
+        o[n][3] = __fmul_rn(o[n][3], alpha[1]);
+      }
+    }
+    // the probabilities, the halves in turn, each half's sum over its keys in their order
+    if (full) {  // mnew finite
+#pragma unroll
+      for (int j = 0; j < ST; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e)
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            float& v = s[j][2 * half + e];
+            v = ex2_ftz(__fsub_rn(v, mnew[half]));
+            l[half] = __fadd_rn(l[half], v);
+          }
+    } else {
+#pragma unroll
+      for (int j = 0; j < ST; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e)
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            float& v = s[j][2 * half + e];
+            v = mnew[half] == -INFINITY ? 0.f : ex2_ftz(__fsub_rn(v, mnew[half]));
+            l[half] = __fadd_rn(l[half], v);
+          }
+    }
+#pragma unroll
+    for (int kk = 0; kk < KT; kk += 16) {
+      const int j = kk / 8;
+      const uint32_t a[4] = {pack_f16(s[j][0], s[j][1]), pack_f16(s[j][2], s[j][3]),
+                             pack_f16(s[j + 1][0], s[j + 1][1]), pack_f16(s[j + 1][2], s[j + 1][3])};
+#pragma unroll
+      for (int n = 0; n < NT; n += 2) {  // dims n * 8 .. + 15: two B fragments
+        uint32_t b[4];
+        ldmatrix_x4_t(b, &Vs[kk + (lane & 15)][(n + (lane >> 4)) * 8]);
+        mma_f16(o[n], a, b);
+        mma_f16(o[n + 1], a, b + 2);
+      }
+    }
+  };
+  __syncthreads();  // q read: the buffers are the tiles' from here
+  if (kfirst < kwin) load(0, kfirst);
+  // The tiles every row of the block sees whole: the block's rows all in the pass, no sliding window (nor ring), and
+  // the tile before the block's first row's position and inside the window's keys.
+  const int k_whole =
+      !win.sliding && !win.ring && r0 + kFlashPipeRows <= rows ? min(base + r0 + 1, kwin) - KT : INT_MIN;
+  int k0 = kfirst, buf = 0;
+  for (; k0 <= k_whole; k0 += KT, buf ^= 1) {
+    cp_async_wait<0>();
+    __syncthreads();  // the tile in for every thread, and every warp done with the other buffer
+    tile(k0, buf, std::true_type{});
+  }
+  for (; k0 < kwin; k0 += KT, buf ^= 1) {
+    cp_async_wait<0>();
+    __syncthreads();
+    tile(k0, buf, std::false_type{});
   }
   if (!win.last) {  // the next window goes on from here
     flash_state<NT>(true, win.state, nh, h, wrow0, rows, g, t, o, m, l);
@@ -473,12 +529,23 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows)
     for (int n = 0; n < NT; ++n)
 #pragma unroll
       for (int e = 0; e < 2; ++e) {
-        const int d = n * 8 + 2 * t + e;
         v[n][e] = o[n][2 * half + e] * inv;
-        if (gate && live) v[n][e] *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + h * HD + d]));
-        if (!out.q8) put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v[n][e]);
+        if (gate && live) v[n][e] *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + h * HD + n * 8 + 2 * t + e]));
       }
-    if (!out.q8) continue;
+    if (!out.q8) {  // the lane's columns n * 8 + 2 t and the next
+      const size_t at_y = size_t(row) * ld_out + h * HD + 2 * t, at = size_t(row) * nh * HD + h * HD + 2 * t;
+      if (out.hi && !out.mid && !out.f32) {  // bf16 rows (split_out's): the two columns in one store
+#pragma unroll
+        for (int n = 0; n < NT; ++n)
+          *reinterpret_cast<__nv_bfloat162*>(out.hi + at + n * 8) = __floats2bfloat162_rn(v[n][0], v[n][1]);
+      } else {
+#pragma unroll
+        for (int n = 0; n < NT; ++n)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) put(out, at_y + n * 8 + e, at + n * 8 + e, v[n][e]);
+      }
+      continue;
+    }
     // The out projection's 8-bit rows, as k_stage_q8 rounds these values: a group of 32 dims is the row's quad's
     // 8 values a lane, its largest magnitude theirs over the quad (every lane of the warp here).
 #pragma unroll
@@ -892,19 +959,14 @@ void launch_flash_gqa(const float* q, KvRef kv, int nh, int nkv, int rows, float
       q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win);
 }
 
+// The heads other than gpt-oss's (heads of 64 on binary16 caches): the grouped kernels where they take the shape, else
+// k_flash_prefill.
 template <int HD, bool FP8>
-void launch_flash(const float* q, KvRef kv, int nh, int nkv, int rows, float scale, const DevParams* P, int pos_add,
-                  const float* gate, int ld_gate, Out out, int ld_out, cudaStream_t st, const FlashWindow& win,
-                  const FlashForms& forms) {
+void launch_flash_general(const float* q, KvRef kv, int nh, int nkv, int rows, float scale, const DevParams* P,
+                          int pos_add, const float* gate, int ld_gate, Out out, int ld_out, cudaStream_t st,
+                          const FlashWindow& win) {
   static const bool attr = set_dynamic_smem(k_flash_prefill<HD, FP8>, flash_smem<HD>());
   (void)attr;
-  if constexpr (HD == 64 && !FP8) {  // gpt-oss's heads: k_flash_prefill's bits, scheduled for long passes
-    static const bool pipe_attr = set_dynamic_smem(k_flash_prefill_pipe, flash_pipe_smem());
-    (void)pipe_attr;
-    k_flash_prefill_pipe<<<dim3(nh, ceil_div(rows, kFlashPipeRows)), 2 * kFlashPipeRows, flash_pipe_smem(), st>>>(
-        q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win, forms.cs, forms.q_bias, forms.ld_q);
-    return;
-  }
   if constexpr (HD == 256 || HD == 128) {
     if (win.sliding) {  // the grouped kernels take no sliding window
       k_flash_prefill<HD, FP8><<<dim3(nh, ceil_div(rows, 64)), 128, flash_smem<HD>(), st>>>(
@@ -948,6 +1010,22 @@ void launch_flash(const float* q, KvRef kv, int nh, int nkv, int rows, float sca
   }
   k_flash_prefill<HD, FP8><<<dim3(nh, ceil_div(rows, 64)), 128, flash_smem<HD>(), st>>>(
       q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win);
+}
+
+template <int HD, bool FP8>
+void launch_flash(const float* q, KvRef kv, int nh, int nkv, int rows, float scale, const DevParams* P, int pos_add,
+                  const float* gate, int ld_gate, Out out, int ld_out, cudaStream_t st, const FlashWindow& win,
+                  const FlashForms& forms) {
+  if constexpr (HD == 64 && !FP8) {  // gpt-oss's heads: k_flash_prefill's tiles, scheduled for long passes
+    if (win.ring && win.ring < 64)
+      throw std::logic_error("attention_flash: a ring of fewer slots than a tile's 64 keys");
+    static const bool pipe_attr = set_dynamic_smem(k_flash_prefill_pipe, flash_pipe_smem());
+    (void)pipe_attr;
+    k_flash_prefill_pipe<<<dim3(nh, ceil_div(rows, kFlashPipeRows)), 2 * kFlashPipeRows, flash_pipe_smem(), st>>>(
+        q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win, forms.cs, forms.q_bias, forms.ld_q);
+  } else {
+    launch_flash_general<HD, FP8>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, st, win);
+  }
 }
 
 bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,

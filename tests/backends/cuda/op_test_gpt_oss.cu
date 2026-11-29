@@ -4,6 +4,8 @@
 // at its shapes and the tiny model's,
 // and its attention (a learned sink a head; a sliding window over a ring of slots; 8 query heads of 64 dims a KV head;
 // YaRN rotary factors in attn_prep).
+#include <stdexcept>
+
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "ops/activation/ref.h"
@@ -297,7 +299,7 @@ void attention_case(int nh, int nkv, int hd, int base, int R, int window, int ri
                           (sinks ? " sinks" : "");
   // The kernels round q and the probabilities through binary16 on the tensor-core paths: their tolerance.
   const Vec whole = down(d_out, want.size());
-  expect("attention " + tag, whole, want, R > FLYX_MAX_ROWS ? 4e-3 : 2e-4);
+  expect("attention " + tag, whole, want, R > FLYX_MAX_ROWS ? 3e-3 : 2e-4);
   // A pass's rows in 8 bits for the out projection's 8-bit weights (FlashForms::q8): blocks_stage's of the float32 ones
   if (attention_takes_forms(kv, hd, R, window, TL) && TL.scratch->abuf_cap >= size_t(R) * nh * hd) {
     blocks_stage(d_out, nh * hd, nh * hd, R, TL, true);
@@ -331,6 +333,167 @@ void attention_case(int nh, int nkv, int hd, int base, int R, int window, int ri
                   static_cast<void*>(d_part), static_cast<void*>(dP)})
     CK(cudaFree(p));
   if (ds) CK(cudaFree(ds));
+}
+
+// The prefill kernel of heads of 64 on binary16 caches (k_flash_prefill_pipe) at gpt-oss's 64 heads over 8: R rows at
+// positions base .. base + R - 1 against the float64 reference (sampled rows), and each row's bits whatever its pass
+// (numerics.md K): the rows as passes from other starts (off the tiles of 64 keys and the blocks of 128 rows, so a
+// row's tiles go through the loop of the tiles its block sees whole in one pass and through the other loop in
+// another), full layers and sliding windows over a ring of slots (a ring not a multiple of 64: tiles wrap inside it);
+// a full layer's keys a window at a time too (FlashWindow: the first window where the cache is, the others from a
+// staging, the last cut inside a tile).  The rows the next GEMM reads (split_out's): bf16, the float32 output's
+// rounded (two columns a store); float32 rows, its bits; 8 bits, blocks_stage's of it.
+void flash_pipe_case(int base, int R, int window, int ring, bool sinks, bool gated) {
+  const int nh = 64, nkv = 8, hd = 64, T = base + R, qw = nh * hd;
+  seed("gpt_oss_flash_pipe", base, R, window, ring, int(sinks), int(gated));
+  const Vec q = randv(size_t(R) * qw, 1.0), gate = randv(size_t(R) * qw, 1.0), sink = randv(size_t(nh), 2.0);
+  Vec K = randv(size_t(T) * nkv * hd, 1.0), V = randv(size_t(T) * nkv * hd, 1.0);
+  round_f16(K);  // a binary16 cache
+  round_f16(V);
+  const int slots = ring > 0 ? ring : T;
+  Vec Kslots(size_t(slots) * nkv * hd, 0.0), Vslots(Kslots.size(), 0.0);
+  for (int p = ring > 0 ? std::max(0, T - ring) : 0; p < T; ++p)
+    for (int i = 0; i < nkv * hd; ++i) {
+      const size_t s = size_t(ring > 0 ? p % ring : p) * nkv * hd + i;
+      Kslots[s] = K[size_t(p) * nkv * hd + i];
+      Vslots[s] = V[size_t(p) * nkv * hd + i];
+    }
+  kv16 *dk = up_f16(Kslots), *dv = up_f16(Vslots);
+  KvRef kv{dk, dv, nullptr, nullptr};
+  kv.ring = ring;
+  float *dq = up(q), *dg = gated ? up(gate) : nullptr, *ds = sinks ? up(sink) : nullptr;
+  const float scale = 0.125f;
+  FlashWindow win;
+  win.sinks = ds;
+  win.sliding = window;
+  win.ring = ring;
+  DevParams* dP = params(base);
+  const size_t n = size_t(R) * qw;
+  float* d_one = dev<float>(n);
+  attention_flash(dq, kv, nh, nkv, hd, R, scale, dP, dg, qw, d_one, qw, TL, 0, win);
+  const Vec one = down(d_one, n);
+  const std::string tag = "rows " + std::to_string(R) + " pos " + std::to_string(base) +
+                          (window ? " window " + std::to_string(window) + " ring " + std::to_string(ring) : " full") +
+                          (sinks ? " sinks" : "") + (gated ? " gate" : "");
+  {  // the kernels round q and the probabilities through binary16: attention_case's tolerance
+    std::vector<int> rows;
+    for (int r = 0; r < R; r += std::max(23, R / 16)) rows.push_back(r);
+    rows.push_back(R - 1);
+    Vec want(rows.size() * qw), got(rows.size() * qw);
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const int r = rows[i], pos = base + r, from = window > 0 ? std::max(0, pos + 1 - window) : 0;
+      for (int h = 0; h < nh; ++h) {
+        const double* qr = &q[(size_t(r) * nh + h) * hd];
+        double* o = &want[(i * nh + h) * hd];
+        if (sinks)
+          ops::attend_range_sink(qr, K.data(), V.data(), from, pos + 1, nkv, hd, h / (nh / nkv), scale,
+                                 sink[size_t(h)], o);
+        else
+          ops::attend_range(qr, K.data(), V.data(), from, pos + 1, nkv, hd, h / (nh / nkv), scale, o);
+        if (gated)
+          for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
+      }
+      std::copy_n(one.begin() + ptrdiff_t(r) * qw, qw, got.begin() + ptrdiff_t(i) * qw);
+    }
+    expect("flash pipe " + tag + " (sampled rows)", got, want, 3e-3);
+  }
+  // passes from other starts: one pass's bits
+  for (const std::vector<int>& cut : {std::vector<int>{37}, {R / 2 + 29}, {R - 157}, {128, 256}, {129, R / 2 + 3}}) {
+    std::vector<int> starts{0};
+    for (int c : cut)
+      if (c > starts.back() && c < R) starts.push_back(c);
+    starts.push_back(R);
+    float* d_parts = dev<float>(n);
+    std::vector<DevParams*> ps;
+    std::string what = "flash pipe " + tag + " as passes of";
+    for (size_t i = 0; i + 1 < starts.size(); ++i) {
+      const int s = starts[i], rows = starts[i + 1] - s;
+      ps.push_back(params(base + s));
+      attention_flash(dq + size_t(s) * qw, kv, nh, nkv, hd, rows, scale, ps.back(), dg ? dg + size_t(s) * qw : nullptr,
+                      qw, d_parts + size_t(s) * qw, qw, TL, 0, win);
+      what += " " + std::to_string(rows);
+    }
+    expect(what + " rows: the same bits", down(d_parts, n), one, 0.0);
+    CK(cudaFree(d_parts));
+    for (DevParams* p : ps) CK(cudaFree(p));
+  }
+  if (window == 0) {  // a window of keys at a time, the softmax state carried between them
+    const size_t row = size_t(nkv) * hd;
+    const int first = 192, len = 448;
+    float *state = dev<float>(size_t(R) * nh * kFlashStateFloats(hd)), *d_win = dev<float>(n);
+    kv16 *sk = dev<kv16>(size_t(len) * row), *sv = dev<kv16>(size_t(len) * row);
+    FlashWindow fw = win;
+    fw.state = state;
+    int windows = 0;
+    for (int w0 = 0; w0 < T; w0 = w0 == 0 ? first : w0 + len, ++windows) {
+      const int w1 = std::min(T, w0 == 0 ? first : w0 + len);
+      KvRef kw = kv;
+      if (w0 > 0) {  // staged: the window's keys alone, read at their own positions
+        CK(cudaMemcpy(sk, dk + w0 * row, (w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(sv, dv + w0 * row, (w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+        kw.k = sk - w0 * row;
+        kw.v = sv - w0 * row;
+      }
+      fw.k_lo = w0;
+      fw.k_hi = w1;
+      fw.first = w0 == 0;
+      fw.last = w1 == T;
+      fw.history = w1 <= base;
+      attention_flash(dq, kw, nh, nkv, hd, R, scale, dP, dg, qw, d_win, qw, TL, 0, fw);
+    }
+    expect("flash pipe " + tag + " in " + std::to_string(windows) + " windows of keys: the same bits", down(d_win, n),
+           one, 0.0);
+    for (void* p : {static_cast<void*>(state), static_cast<void*>(d_win), static_cast<void*>(sk),
+                    static_cast<void*>(sv)})
+      CK(cudaFree(p));
+  }
+  // the next GEMM's rows where split_out puts them
+  for (bool f32_rows : {false, true}) {
+    const size_t bytes = scratch_bytes(R, qw, false, f32_rows);
+    unsigned char* mem = dev<unsigned char>(bytes);
+    Scratch sc = scratch_in(mem, bytes, R, qw, false, f32_rows);
+    Launch L = TL;
+    L.scratch = &sc;
+    attention_flash(dq, kv, nh, nkv, hd, R, scale, dP, dg, qw, nullptr, qw, L, 0, win);
+    CK(cudaDeviceSynchronize());
+    if (f32_rows) {
+      expect("flash pipe " + tag + ": float32 rows, the output's bits", down(sc.af32, n), one, 0.0);
+    } else {
+      std::vector<uint16_t> rows16(n);
+      CK(cudaMemcpy(rows16.data(), sc.abuf, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+      size_t bad = 0;
+      for (size_t i = 0; i < n; ++i) bad += rows16[i] != to_bf16(one[i]);
+      const std::string what = "flash pipe " + tag + ": bf16 rows, the output's rounded";
+      std::printf("  %-4s %-48s\n", bad ? "FAIL" : "ok", what.c_str());
+      g_fail += bad != 0;
+      // 8 bits: blocks_stage's rows of the float32 output (the same scratch: read before the next writes it)
+      auto rows8 = [&] {
+        CK(cudaDeviceSynchronize());
+        std::vector<int8_t> v(n);
+        std::vector<float> d(n / 32);
+        CK(cudaMemcpy(v.data(), sc.q8, n, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(d.data(), sc.q8_scale, d.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        return std::pair{v, d};
+      };
+      FlashForms forms;
+      forms.q8 = true;
+      attention_flash(dq, kv, nh, nkv, hd, R, scale, dP, dg, qw, nullptr, qw, L, 0, win, forms);
+      const auto got8 = rows8();
+      blocks_stage(d_one, qw, qw, R, L, true);
+      const auto want8 = rows8();
+      const bool same8 = got8.first == want8.first &&
+                         std::memcmp(got8.second.data(), want8.second.data(), got8.second.size() * sizeof(float)) == 0;
+      std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL",
+                  ("flash pipe " + tag + ": 8-bit rows, blocks_stage's of the output").c_str());
+      g_fail += !same8;
+    }
+    CK(cudaFree(mem));
+  }
+  for (void* p : {static_cast<void*>(dk), static_cast<void*>(dv), static_cast<void*>(dq), static_cast<void*>(dP),
+                  static_cast<void*>(d_one)})
+    CK(cudaFree(p));
+  for (float* p : {dg, ds})
+    if (p) CK(cudaFree(p));
 }
 
 // moe_route with a bias on the router's logits (gpt-oss's): the softmax over the k best of logits + bias.
@@ -492,6 +655,30 @@ void prep_pass_case(int R, int base, int ring) {
 
 // attn_prep's rotary with YaRN's factors (gpt-oss's: theta 150000, factor 32 over 4096, betas 32 and 1, the ramp not
 // rounded) for q and k heads at far positions, against ops::rope_with on the float64 factors.
+// A ring of fewer slots than a tile's 64 keys at gpt-oss's heads: refused (window_ring_slots gives whole tiles).
+void flash_pipe_short_ring_case() {
+  const int nh = 64, nkv = 8, hd = 64, R = 32, ring = 48, qw = nh * hd;
+  kv16 *dk = dev<kv16>(size_t(ring) * nkv * hd), *dv = dev<kv16>(size_t(ring) * nkv * hd);
+  KvRef kv{dk, dv, nullptr, nullptr};
+  kv.ring = ring;
+  FlashWindow win;
+  win.sliding = 32;
+  win.ring = ring;
+  float *dq = dev<float>(size_t(R) * qw), *d_out = dev<float>(size_t(R) * qw);
+  bool refused = false;
+  try {
+    attention_flash(dq, kv, nh, nkv, hd, R, 0.125f, params(100), nullptr, qw, d_out, qw, TL, 0, win);
+  } catch (const std::logic_error&) {
+    refused = true;
+  }
+  std::printf("  %-4s %-48s\n", refused ? "ok" : "FAIL", "flash pipe refuses a ring of 48 slots");
+  g_fail += !refused;
+  CK(cudaFree(dk));
+  CK(cudaFree(dv));
+  CK(cudaFree(dq));
+  CK(cudaFree(d_out));
+}
+
 void yarn_case() {
   const int nh = 4, nkv = 2, hd = 64, R = 3;
   seed("gpt_oss_yarn", nh, nkv, hd, R);
@@ -610,7 +797,7 @@ void test_gpt_oss() {
     attention_case(64, 8, 64, 200, 96, 0, 0, sinks, kPrefills);
     for (int R : {1, 4}) attention_case(64, 8, 64, 500, R, 128, 128 + FLYX_MAX_ROWS, sinks, kRounds);
     attention_case(64, 8, 64, 0, 40, 128, 128 + 64, sinks, kPrefills);
-    // prefill passes the window bites in (k_flash_prefill's sliding window), and whose keys wrap the ring
+    // prefill passes the window bites in (the pass kernel's sliding window), and whose keys wrap the ring
     attention_case(64, 8, 64, 100, 96, 32, 160, sinks, kPrefills);
     attention_case(64, 8, 64, 300, 40, 128, 128 + 64, sinks, kPrefills);
     // split at positions off the key tiles: a row's tiles don't depend on where its pass starts
@@ -618,6 +805,15 @@ void test_gpt_oss() {
     attention_case(64, 8, 64, 300, 96, 128, 128 + 96, sinks, kPrefills, 41);
     attention_case(64, 8, 64, 200, 96, 0, 0, sinks, kPrefills, 29);
   }
+  // The prefill kernel at gpt-oss's heads in passes of whole blocks of 128 rows past many keys: the loop of the tiles
+  // its blocks see whole and the other loop give a row the same bits.
+  flash_pipe_case(1000, 600, 0, 0, true, false);                 // a full layer deep in the context
+  flash_pipe_case(0, 333, 0, 0, false, true);                    // from position 0, a partial block; a gate
+  flash_pipe_case(3001, 1000, 0, 0, true, false);                // more blocks, the window cut inside a tile
+  flash_pipe_case(2000, 500, 128, 128 + 500 + 37, true, false);  // a sliding window over a ring tiles wrap inside
+  flash_pipe_case(300, 256, 128, 448, true, true);               // a ring of whole tiles (window_ring_slots')
+  flash_pipe_case(700, 300, 128, 0, true, false);                // a sliding window on a slot a position (no ring)
+  flash_pipe_short_ring_case();
   yarn_case();
   route_case();
   for (bool b16 : {false, true}) {
