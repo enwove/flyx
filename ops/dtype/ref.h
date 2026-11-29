@@ -55,8 +55,12 @@ inline double load(const flyx_tensor_view* t, size_t i) {
       std::memcpy(&d, p + 8 * i, 8);
       return d;
     }
-    case FLYX_DT_F8E4M3: return e4m3_to_double(p[i]);  // a GGUF's F8_E4M3 weights: their ".scale" applies on top
-    default: return flyx_block_values(t->dtype) ? ggml::value(t->dtype, p, i) : 0.0;
+    // A GGUF's F8_E4M3 weights (their ".scale" applies on top) here, not as a case: with FMA, GCC builds a switch of
+    // one case more so that a sum of load()s rounds unlike linear()'s (tests/ops/sums_test.cpp).
+    default:
+      return t->dtype == FLYX_DT_F8E4M3       ? e4m3_to_double(p[i])
+             : flyx_block_values(t->dtype) ? ggml::value(t->dtype, p, i)
+                                           : 0.0;
   }
 }
 
