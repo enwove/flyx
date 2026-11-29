@@ -964,6 +964,10 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
     auto* ids = static_cast<int*>(dev(size_t(M) * sizeof(int)));
     auto* ids_out = static_cast<int*>(dev(size_t(M) * sizeof(int)));
     auto* gu = static_cast<float*>(dev(size_t(M) * N * sizeof(float)));
+    // The kernels a round runs: with fusion on (the default), gate|up with SiTU in one GEMM writing the activation (I
+    // wide), and the finish's fused form; else the raw gate|up (N wide).
+    const bool fused = model->opt.fusion;
+    const int ld = fused ? I : N;
     auto* visit = static_cast<HybridVisit*>(dev(sizeof(HybridVisit)));
     CK(cudaMemset(visit, 0, sizeof(HybridVisit)));
     std::vector<float> xh(size_t(rows) * K);
@@ -1012,7 +1016,7 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
       };
       route_for(0);
       const double alone = replay_ms(
-          st, [&] { moe_gate_up(x, K, g, ids, rows, top_k, I, K, 0.f, 0.f, false, gu, N, &sc, L, true); }, route_for, 9);
+          st, [&] { moe_gate_up(x, K, g, ids, rows, top_k, I, K, 0.f, 0.f, fused, gu, ld, &sc, L, true); }, route_for, 9);
       if (alone <= 0) break;
       int best_k = 0;
       double best = alone;
@@ -1055,15 +1059,15 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
         f.K = K;
         f.top_k = top_k;
         f.out = gu;
-        f.ld_out = N;
+        f.ld_out = ld;
         return replay_ms(
             st,
             [&] {
               hybrid_publish(a, st);
-              moe_bank_gate_up(x, K, g, ids_out, rows, top_k, I, K, 0.f, 0.f, false, gu, N, &sc, L, true, nullptr,
+              moe_bank_gate_up(x, K, g, ids_out, rows, top_k, I, K, 0.f, 0.f, fused, gu, ld, &sc, L, true, nullptr,
                                rows > 1 ? BankRange{0, E} : BankRange{});
               hybrid_wait(box, visit, wait_us, st);
-              hybrid_finish(f, g.blk.dtype, false, std::min(M, kHybridMaxJobs * rows), st);
+              hybrid_finish(f, g.blk.dtype, fused, std::min(M, kHybridMaxJobs * rows), st);
             },
             [&](int i) { answered(); route_for(i); }, 9, why);
       };
