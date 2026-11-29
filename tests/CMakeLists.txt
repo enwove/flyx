@@ -260,6 +260,8 @@ add_dependencies(inkling2_test flyx-cpu_ref)
 # Each run writes the models it reads: a directory of its own, so the two can run at once (ctest -j).
 flyx_register_test(inkling2_cpu_ref inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref cpu_ref)
 set_tests_properties(inkling2_cpu_ref PROPERTIES FIXTURES_SETUP inkling2_models)
+flyx_add_py_test(inkling2_vision_reference ${CMAKE_CURRENT_SOURCE_DIR}/e2e/inkling2_vision.py
+                 ARGS ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref FIXTURES inkling2_models)
 
 flyx_add_unit_test(sampling_defaults_test apps/common/sampling_defaults_test.cpp)
 target_sources(sampling_defaults_test PRIVATE ${CMAKE_SOURCE_DIR}/apps/common/sampling_defaults.cpp)

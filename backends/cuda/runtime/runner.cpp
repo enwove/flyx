@@ -15,6 +15,7 @@
 #include "backends/cuda/runtime/ple_io.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
 #include "backends/cuda/runtime/window_ring.h"
+#include "ops/vision/ref.h"
 
 namespace flyx::cuda {
 
@@ -557,7 +558,11 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     return fail("encode_vision: invalid patch or grid count");
   return guarded([&] {
     flyx_bmodel* m = p->m;
-    const int N = in->n_patches;
+    const int patches = in->n_patches;
+    const auto& stem = std::get<VisionStemBlock>(*p->block.front());
+    const auto class_segments = stem.cls_token.present() ? flyx::ops::vision_class_segments(*in)
+                                                          : std::vector<int32_t>{};
+    const int N = class_segments.empty() ? patches : class_segments.back();
     int merge_size = 1;
     size_t x_floats = 0, h_floats = 0, b1_floats = 0, b2_floats = 0;
     int max_k = 64;
@@ -602,6 +607,7 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         b1_floats = std::max(b1_floats, size_t(N) * size_t(st->in_dim));
         merge_size = std::max(merge_size, st->merge_size);
         note_vec(st->patch_w), note_vec(st->patch_b), note_vec(st->pos_w), note_vec(st->cls_token);
+        note_vec(st->cls_position);
         note_vnorm(st->pre_norm);
       } else if (const auto* va = std::get_if<VitAttnBlock>(blk)) {
         const int pw = va->nh * va->hd;
@@ -631,7 +637,7 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         note_lin(vf->w_fc2);
       } else if (const auto* vm = std::get_if<VisionMergeBlock>(blk)) {
         const int ms = std::max(1, vm->merge_size), grp = ms * ms;
-        const int out_r = vm->merge_mode != FLYX_VMERGE_NONE ? (N / grp) : N;
+        const int out_r = vm->merge_mode != FLYX_VMERGE_NONE ? (patches / grp) : patches;
         const int merged = vm->merge_mode == FLYX_VMERGE_SPATIAL_CONCAT ? vm->in_hidden * grp : vm->in_hidden;
         const bool has_fc1 = vm->w_fc1.present(), has_fc2 = vm->w_fc2.present();
         const int ld_m1 = std::max(merged, has_fc1 ? vm->w_fc1.eff_k() : (has_fc2 ? vm->w_fc2.eff_k() : 0));
@@ -662,6 +668,12 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
       const int W = in->grid_thw[g * 3 + 2];
       if (T <= 0 || H <= 0 || W <= 0 || (H % merge_size) != 0 || (W % merge_size) != 0)
         throw std::runtime_error("encode_vision: grid_thw dimensions invalid or not divisible by merge_size");
+      if (!class_segments.empty()) {
+        coords_h.push_back(-1);
+        coords_w.push_back(-1);
+        row_gh.push_back(H);
+        row_gw.push_back(W);
+      }
       const int bh_n = H / merge_size, bw_n = W / merge_size;
       for (int t = 0; t < T; ++t)
         for (int bh = 0; bh < bh_n; ++bh)
@@ -679,7 +691,10 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
                                ") != n_patches (" + std::to_string(N) + ")");
     std::vector<int32_t> cu_host;
     int n_segs = 1;
-    if (in->n_segs > 0) {
+    if (!class_segments.empty()) {
+      cu_host = class_segments;
+      n_segs = in->n_grids;
+    } else if (in->n_segs > 0) {
       if (!in->cu_seqlens) throw std::runtime_error("encode_vision: n_segs > 0 with null cu_seqlens");
       n_segs = in->n_segs;
       cu_host.assign(in->cu_seqlens, in->cu_seqlens + n_segs + 1);
@@ -895,7 +910,7 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     Launch L{sg.st, &sc, &m->opt.kernels, nullptr, nullptr};
 
     // Upload patches and metadata to device.
-    CK(cudaMemcpyAsync(b1, in->patches, size_t(N) * size_t(in->patch_dim) * sizeof(float), cudaMemcpyHostToDevice,
+    CK(cudaMemcpyAsync(b1, in->patches, size_t(patches) * size_t(in->patch_dim) * sizeof(float), cudaMemcpyHostToDevice,
                        sg.st));
     meta_host.resize(size_t(4 * N + n_segs + 1));
     std::memcpy(meta_host.data(), coords_h.data(), size_t(N) * sizeof(int32_t));
@@ -1104,13 +1119,33 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     int cur_rows = N, cur_width = 0;
     for (const Block* blk : p->block) {
       if (const auto* st = std::get_if<VisionStemBlock>(blk)) {
-        gemm_f32(b1, st->in_dim, dev_vec(st->patch_w), st->hidden, st->in_dim, x, st->hidden, N, false, sg.st);
-        if (st->patch_b.present()) add_bias(x, st->hidden, dev_vec(st->patch_b), N, st->hidden, sg.st);
-        if (st->pos_mode == FLYX_VPOS_ADD_FIXED && st->pos_w.present())
-          vision_pos_embed_add(x, dev_vec(st->pos_w), st->pos_rows, st->hidden, N, sg.st);
-        else if (st->pos_mode == FLYX_VPOS_BILINEAR_2D && st->pos_w.present())
-          vision_pos_embed_bilinear_add(x, dev_vec(st->pos_w), st->pos_grid_h, st->pos_grid_w, st->hidden, d_ch, d_cw,
-                                        d_gh, d_gw, N, sg.st);
+        float* patch_rows = class_segments.empty() ? x : h;
+        gemm_f32(b1, st->in_dim, dev_vec(st->patch_w), st->hidden, st->in_dim, patch_rows, st->hidden, patches, false, sg.st);
+        if (st->patch_b.present()) add_bias(patch_rows, st->hidden, dev_vec(st->patch_b), patches, st->hidden, sg.st);
+        auto add_positions = [&](int start, int count) {
+          float* dst = x + size_t(start) * st->hidden;
+          if (st->pos_mode == FLYX_VPOS_ADD_FIXED && st->pos_w.present())
+            vision_pos_embed_add(dst, dev_vec(st->pos_w), st->pos_rows, st->hidden, count, sg.st);
+          else if ((st->pos_mode == FLYX_VPOS_BILINEAR_2D || st->pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL) &&
+                   st->pos_w.present())
+            vision_pos_embed_bilinear_add(dst, dev_vec(st->pos_w), st->pos_grid_h, st->pos_grid_w, st->hidden,
+                                          d_ch + start, d_cw + start, d_gh + start, d_gw + start, count, sg.st,
+                                          st->pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL);
+        };
+        if (class_segments.empty()) {
+          add_positions(0, patches);
+        } else {
+          const size_t row_bytes = size_t(st->hidden) * sizeof(float);
+          for (int g = 0; g < n_segs; ++g) {
+            const int start = class_segments[g], count = class_segments[g + 1] - start - 1;
+            float* dst = x + size_t(start) * st->hidden;
+            CK(cudaMemcpyAsync(dst, dev_vec(st->cls_token), row_bytes, cudaMemcpyDeviceToDevice, sg.st));
+            if (st->cls_position.present()) add_bias(dst, st->hidden, dev_vec(st->cls_position), 1, st->hidden, sg.st);
+            CK(cudaMemcpyAsync(dst + st->hidden, h + size_t(start - g) * st->hidden, count * row_bytes,
+                               cudaMemcpyDeviceToDevice, sg.st));
+            add_positions(start + 1, count);
+          }
+        }
         if (st->pre_norm.present()) {
           run_vnorm(st->pre_norm, x, st->hidden, h, st->hidden, N, st->hidden);
           CK(cudaMemcpyAsync(x, h, size_t(N) * size_t(st->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, sg.st));
@@ -1135,8 +1170,9 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         };
         head_norm(va->q_norm, 0);
         head_norm(va->k_norm, pw);
-        if (va->rope_mode == FLYX_VROPE_AXIAL_2D)
-          vision_rope_2d(b1, 3 * pw, 0, pw, va->nh, va->hd, va->theta, d_ch, d_cw, cur_rows, sg.st);
+        if (va->rope_mode == FLYX_VROPE_AXIAL_2D || va->rope_mode == FLYX_VROPE_PAIRWISE_WH)
+          vision_rope_2d(b1, 3 * pw, 0, pw, va->nh, va->hd, va->theta, d_ch, d_cw, cur_rows, sg.st,
+                         va->rope_mode == FLYX_VROPE_PAIRWISE_WH);
         vision_attention(b1, 3 * pw, 0, pw, 2 * pw, va->nh, va->hd, d_cu, n_segs, cur_rows,
                          1.f / std::sqrt(float(va->hd)), b2, ld_o, sg.st);
         if (ld_o > pw) vision_zero_tail(b2, cur_rows, pw, ld_o, sg.st);
@@ -1174,6 +1210,16 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         }
       } else if (const auto* vm = std::get_if<VisionMergeBlock>(blk)) {
         const int ms = std::max(1, vm->merge_size), grp = ms * ms;
+        if (!class_segments.empty()) {
+          const size_t row_bytes = size_t(vm->in_hidden) * sizeof(float);
+          for (int g = 0; g < n_segs; ++g) {
+            const int start = class_segments[g], count = class_segments[g + 1] - start - 1;
+            CK(cudaMemcpyAsync(h + size_t(start - g) * vm->in_hidden, x + size_t(start + 1) * vm->in_hidden,
+                               count * row_bytes, cudaMemcpyDeviceToDevice, sg.st));
+          }
+          CK(cudaMemcpyAsync(x, h, patches * row_bytes, cudaMemcpyDeviceToDevice, sg.st));
+          cur_rows = patches;
+        }
         if (!vm->post_norm && vm->norm.present()) {
           run_vnorm(vm->norm, x, vm->in_hidden, h, vm->in_hidden, cur_rows, vm->in_hidden);
           CK(cudaMemcpyAsync(x, h, size_t(cur_rows) * size_t(vm->in_hidden) * sizeof(float), cudaMemcpyDeviceToDevice,

@@ -945,14 +945,21 @@ VisionStemBlock vision_stem(WeightLoader& L, const flyx_vision_stem_block& b) {
     const size_t n = WeightLoader::numel(L.t(b.pos_w));
     expect(n % size_t(s.hidden) == 0, "vision_stem: pos_w size not divisible by hidden");
     s.pos_rows = int(n / size_t(s.hidden));
-    if (s.pos_mode == FLYX_VPOS_BILINEAR_2D) {
+    if (s.pos_mode == FLYX_VPOS_BILINEAR_2D || s.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL) {
       expect(s.pos_grid_h > 0 && s.pos_grid_w > 0 &&
                  size_t(s.pos_grid_h) * size_t(s.pos_grid_w) <= size_t(s.pos_rows),
              "vision_stem: pos_grid_h * pos_grid_w exceeds pos_w rows");
     }
     s.pos_w = L.vision_vec(b.pos_w);
   }
-  expect(b.cls_token < 0, "vision_stem: cls_token is not yet implemented by this backend");
+  if (b.cls_token >= 0) {
+    s.cls_token = L.vision_vec(b.cls_token);
+    expect(s.cls_token.bytes() == size_t(s.hidden) * sizeof(float), "vision_stem: invalid class vector");
+    if (b.cls_position >= 0) {
+      s.cls_position = L.vision_vec(b.cls_position);
+      expect(s.cls_position.bytes() == s.cls_token.bytes(), "vision_stem: invalid class position");
+    }
+  }
   s.pre_norm = bind_vnorm(L, b.pre_norm);
   return s;
 }
@@ -1530,6 +1537,7 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
     if (b.kind == FLYX_BLOCK_VISION_STEM) {
       mv(b.vision_stem.patch_w), mv(b.vision_stem.patch_w2), mv(b.vision_stem.patch_b), mv(b.vision_stem.pos_w),
           mv(b.vision_stem.cls_token);
+      if (b.vision_stem.cls_token >= 0) mv(b.vision_stem.cls_position);
       mn(b.vision_stem.pre_norm);
     } else if (b.kind == FLYX_BLOCK_VIT_ATTN) {
       // Separate Q/K/V biases are uploaded as one vector, with missing lanes zero-filled.

@@ -114,7 +114,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* va = std::get_if<VitAttnBlock>(&blk)) {
     if (va->nh < 1 || va->hd < 1 || va->hd > 256 || va->hidden % 8 || (va->nh * va->hd) % 8)
       return no("vit_attn dimensions outside what the CUDA kernels support (head_dim <= 256, widths multiple of 8)");
-    if (va->rope_mode == FLYX_VROPE_AXIAL_2D && va->hd % 4 != 0)
+    if ((va->rope_mode == FLYX_VROPE_AXIAL_2D || va->rope_mode == FLYX_VROPE_PAIRWISE_WH) && va->hd % 4 != 0)
       return no("vit_attn 2D axial RoPE requires head_dim divisible by 4");
   } else if (const auto* vf = std::get_if<VitMlpBlock>(&blk)) {
     if (vf->hidden % 8 || vf->inter % 8)

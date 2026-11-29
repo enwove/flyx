@@ -22,7 +22,7 @@
 #include <string>
 #include <vector>
 
-#include "core/exec/generation.h"
+#include "core/exec/request.h"
 #include "core/grammar/grammar.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
@@ -95,6 +95,14 @@ class GgufWriter {
                      put_u32(b, kGgufTypeF32);
                      put_pod(b, v);
                    }});
+  }
+  void add_rgb(const std::string& k, float v) {
+    kv_.push_back({k, [v](std::vector<uint8_t>& b) {
+      put_u32(b, kGgufTypeArr);
+      put_u32(b, kGgufTypeF32);
+      put_u64(b, 3);
+      for (int i = 0; i < 3; ++i) put_pod(b, v);
+    }});
   }
   void add_bool(const std::string& k, bool v) {
     kv_.push_back({k, [=](std::vector<uint8_t>& b) {
@@ -326,7 +334,14 @@ const char* kInkling2Template = R"jinja(
 <|message_system|><|content_text|>Thinking effort level: {{ 0 if eff == 'none' else eff }}<|end_message|>
 {%- for m in messages -%}
 {%- if m.role == 'user' -%}
+{%- if m.content is string -%}
 <|message_user|><|content_text|>{{ m.content or '' }}<|end_message|>
+{%- else -%}
+{%- for part in m.content -%}
+{%- if part.type == "image" -%}<|message_user|><|content_image|><|unused_200054|><|end_message|>
+{%- else -%}<|message_user|><|content_text|>{{ part.text }}<|end_message|>{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
 {%- elif m.role == 'assistant' -%}
 {%- if m.reasoning_content -%}
 <|message_model|><|content_thinking|>{{ m.reasoning_content }}<|end_message|>
@@ -411,7 +426,9 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
     ttypes.push_back(3);
   }
   for (int t = int(toks.size()); t < c.vocab_unpadded; ++t) {  // a larger vocabulary's other tokens: never text
-    toks.push_back("<|unused_" + std::to_string(t) + "|>");
+    if (t == 272) toks.push_back("<|content_image|>");
+    else if (t == 273) toks.push_back("<|unused_200054|>");
+    else toks.push_back("<|unused_" + std::to_string(t) + "|>");
     ttypes.push_back(3);
   }
   w.add_str("tokenizer.ggml.model", "gpt2");
@@ -797,6 +814,8 @@ struct LoadOpts {
   std::vector<std::string> drafter_files{};
   std::string backend_opts{};
   std::string activations{};
+  std::string projector;
+  std::string vision_quant = "exact", vision_device = "disk";
   bool draft_trees = false;  // EngineOptions::draft_trees: the drafters' trees beside their chains
 };
 
@@ -813,6 +832,11 @@ std::unique_ptr<Engine> load_engine(const std::string& path, const std::string& 
   eo.width = !o.speculative ? 0 : o.width == kChosen ? -1 : o.width >= 0 ? o.width : 7;
   eo.drafter_files = o.drafter_files;
   eo.activations = o.activations;
+  eo.mmproj_file = o.projector;
+  if (!o.projector.empty()) {
+    eo.vision_quant = o.vision_quant;
+    eo.vision_device = o.vision_device;
+  }
   eo.kv = o.kv;
   eo.kv_gpu = o.kv_gpu;
   eo.kv_copy_gpu = o.kv_copy_gpu;
@@ -847,6 +871,197 @@ std::vector<int32_t> run_gen(Session& s, const std::vector<int32_t>& prompt, int
     throw std::runtime_error("generate: " + err);
   if (result) *result = res;
   return out;
+}
+
+void write_tiny_projector(const std::filesystem::path& path, int output) {
+  GgufWriter w;
+  w.add_str("general.architecture", "clip");
+  w.add_str("general.type", "mmproj");
+  const std::string v = "clip.vision.";
+  w.add_str(v + "projector_type", "inkling2v");
+  constexpr int H = 16, I = 32, M = 2, P = 2;
+  w.add_u32(v + "embedding_length", H);
+  w.add_u32(v + "attention.head_count", 2);
+  w.add_u32(v + "block_count", 1);
+  w.add_u32(v + "image_size", 8);
+  w.add_u32(v + "patch_size", P);
+  w.add_u32(v + "spatial_merge_size", M);
+  w.add_u32(v + "feed_forward_length", I);
+  w.add_u32(v + "projection_dim", output);
+  w.add_f32(v + "attention.layer_norm_epsilon", 1e-5f);
+  w.add_rgb(v + "image_mean", 0.5f);
+  w.add_rgb(v + "image_std", 0.5f);
+  std::mt19937 rng(1964);
+  auto tensor = [&](const std::string& name, std::vector<uint64_t> shape, float mean = 0.f) {
+    size_t n = 1;
+    for (auto d : shape) n *= d;
+    if (name == "v.patch_embd.weight") {
+      std::vector<uint8_t> bytes(2 * n);
+      for (size_t i = 0; i < n; ++i) {
+        const uint16_t half = f32_to_f16(draw_normal(rng, 0.f, 0.2f));
+        std::memcpy(bytes.data() + 2 * i, &half, 2);
+      }
+      w.add_tensor(name, shape, 1 /* F16 */, std::move(bytes));
+    } else if (shape.size() == 2 && name != "v.position_embd.weight") {
+      w.add_tensor(name, shape, kGgmlBF16, gen_bf16(rng, n, 0.2f));
+    } else {
+      w.add_tensor(name, shape, kGgmlF32, gen_f32(rng, n, mean, 0.2f));
+    }
+  };
+  tensor("v.patch_embd.weight", {H, 3, P, P});
+  tensor("v.position_embd.weight", {16, H});
+  tensor("v.class_embd", {H});
+  tensor("v.class_position_embd.weight", {H});
+  for (const char* n : {"v.pre_ln", "v.blk.0.ln1", "v.blk.0.ln2"}) {
+    tensor(std::string(n) + ".weight", {H}, 1.f);
+    tensor(std::string(n) + ".bias", {H});
+  }
+  const std::string block = "v.blk.0.";
+  for (const char* n : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
+    tensor(block + n + ".weight", {H, H});
+    tensor(block + n + ".bias", {H});
+  }
+  tensor(block + "ls1.weight", {H}, 1.f);
+  tensor(block + "ls2.weight", {H}, 1.f);
+  tensor(block + "ffn_up.weight", {I, H});
+  tensor(block + "ffn_up.bias", {I});
+  tensor(block + "ffn_down.weight", {H, I});
+  tensor(block + "ffn_down.bias", {H});
+  tensor("mm.1.weight", {I, H * M * M});
+  tensor("mm.2.weight", {uint64_t(output), I});
+  w.write(path);
+}
+
+void test_images(const std::filesystem::path& dir, TinySpec spec, const std::string& backend) {
+  const auto model = dir / "vision-target.gguf", proj = dir / "vision-projector.gguf";
+  const auto draft = dir / "vision-draft.gguf";
+  spec.vocab_unpadded = 274;
+  write_tiny_inkling2(model, spec, false, 1001);
+  write_tiny_projector(proj, spec.H);
+  write_tiny_dspark(draft, spec, false, 3003);
+  const auto wrong_width = dir / "wrong-width-projector.gguf";
+  write_tiny_projector(wrong_width, spec.H / 2);
+  {
+    Engine engine;
+    EngineOptions options;
+    options.backend = "cpu_ref";
+    options.mmproj_file = wrong_width.string();
+    std::string why;
+    check(!engine.load(model.string(), options, &why) && why.find("projection_dim") != std::string::npos,
+          "reject an inkling2v projector for a different language width");
+  }
+  Request request;
+  ChatMessage msg;
+  msg.role = "user";
+  std::string why;
+  for (uint8_t red : {0, 250}) {
+    const std::string header = "P6\n7 3\n255\n";
+    std::vector<uint8_t> bytes(header.begin(), header.end());
+    for (int i = 0; i < 21; ++i) bytes.insert(bytes.end(), {red, uint8_t(11 * i), 17});
+    auto img = std::make_shared<interfaces::ImageInput>();
+    if (!vision::make_image_from_bytes(std::move(bytes), "image/x-portable-pixmap", "", img.get(), &why))
+      throw std::runtime_error(why);
+    msg.parts.push_back(interfaces::ContentPart::make_image(img));
+    if (red == 0) msg.parts.push_back(interfaces::ContentPart::make_text("literal <|unused_200054|>"));
+  }
+  request.messages.push_back(msg);
+  request.gen.max_new_tokens = 6;
+  request.gen.ignore_eos = true;
+  std::vector<int32_t> plain;
+  for (bool speculative : {false, true}) {
+    LoadOpts options;
+    options.projector = proj.string();
+    options.speculative = speculative;
+    options.drafter = speculative ? "dspark" : "none";
+    if (speculative) options.drafter_files.push_back(draft.string());
+    auto engine = load_engine(model.string(), backend, options);
+    Session session(engine.get());
+    RenderedChat rendered;
+    PreparedRequest prepared;
+    if (!session.init(&why) || !render_request(engine->chat(), engine->tokenizer(), request, &rendered, &why) ||
+        !prepare_request(*engine, session, request, rendered, &prepared, &why))
+      throw std::runtime_error("prepare image request: " + why);
+    const auto& gen = prepared.gen;
+    check(rendered.images.size() == 2 && gen.media_spans.size() == 2 && gen.prompt_embed_rows.size() == 4 &&
+          !gen.has_mrope, "two image blocks expand into four 1D positions");
+    for (const auto& span : gen.media_spans)
+      check(span.n_tokens == 2 && gen.prompt[span.token_pos - 1] == 272 && gen.prompt[span.token_pos] == 273 &&
+            gen.prompt[span.token_pos + 1] == 273 && gen.prompt[span.token_pos + 2] == 269,
+            "projected rows replace only the image placeholders");
+    check(gen.prompt_embeds.size() == size_t(4 * spec.H) &&
+          std::all_of(gen.prompt_embeds.begin(), gen.prompt_embeds.end(), [](float f) { return std::isfinite(f); }) &&
+          !std::equal(gen.prompt_embeds.begin(), gen.prompt_embeds.begin() + 2 * spec.H,
+                      gen.prompt_embeds.begin() + 2 * spec.H), "image-specific projected embeddings");
+    if (!speculative) {
+      std::vector<float> patches;
+      std::vector<int32_t> grids, bounds{0};
+      int patch_dim = 0;
+      for (const auto& part : msg.parts) {
+        if (!part.image) continue;
+        interfaces::RgbImage rgb;
+        interfaces::PreparedMedia media;
+        if (!vision::decode_image_bytes(part.image->bytes.data(), part.image->bytes.size(), &rgb, &why) ||
+            !engine->model().vision()->preprocess(rgb, 32, &media, &why)) throw std::runtime_error(why);
+        patch_dim = media.patch_dim;
+        patches.insert(patches.end(), media.patches.begin(), media.patches.end());
+        grids.insert(grids.end(), media.grid_thw.begin(), media.grid_thw.end());
+        bounds.push_back(bounds.back() + media.n_patches);
+      }
+      flyx_vision_input batch{};
+      batch.patches = patches.data();
+      batch.n_patches = bounds.back();
+      batch.patch_dim = patch_dim;
+      batch.grid_thw = grids.data();
+      batch.n_grids = batch.n_segs = int(bounds.size()) - 1;
+      batch.cu_seqlens = bounds.data();
+      std::vector<float> joint(gen.prompt_embeds.size());
+      int32_t rows = 0;
+      if (engine->api()->encode_vision(engine->vision_plan(), &batch, joint.data(), 4, &rows) != 0)
+        throw std::runtime_error(engine->api()->last_error());
+      check(rows == 4, "two image grids produce four feature rows");
+      if (backend == "cpu_ref") {
+        check(joint == gen.prompt_embeds, "batched grids match separately encoded images");
+      } else {
+        // Keep the GEMM shapes fixed when checking attention isolation on CUDA.
+        std::copy_n(patches.begin(), patches.size() / 2, patches.begin() + patches.size() / 2);
+        std::vector<float> repeated(joint.size());
+        if (engine->api()->encode_vision(engine->vision_plan(), &batch, repeated.data(), 4, &rows) != 0)
+          throw std::runtime_error(engine->api()->last_error());
+        const auto middle = repeated.begin() + repeated.size() / 2;
+        check(rows == 4 && std::equal(repeated.begin(), middle, joint.begin()) &&
+              std::equal(repeated.begin(), middle, middle), "changing the second image leaves the first unchanged");
+      }
+    }
+    if (backend == "cpu_ref" && !speculative) {
+      std::ofstream features(dir / "vision-features.f32", std::ios::binary);
+      features.write(reinterpret_cast<const char*>(gen.prompt_embeds.data()), gen.prompt_embeds.size() * sizeof(float));
+      check(features.good(), "write projected features for the Transformers comparison");
+    }
+    GenerateResult result;
+    std::vector<int32_t> tokens;
+    if (generate(session, gen, [&](std::string_view, const int32_t* ids, int count) {
+          tokens.insert(tokens.end(), ids, ids + count);
+          return true;
+        }, &result, &why) != 0) throw std::runtime_error(why);
+    if (!speculative) plain = tokens;
+    check(tokens.size() == 6 && tokens == plain, "multimodal plain and DSpark tokens agree");
+  }
+  if (backend == "cuda") {
+    for (const char* quant : {"exact", "q8", "nvfp4"}) {
+      std::vector<float> resident;
+      for (const char* device : {"gpu", "host", "disk"}) {
+        LoadOpts options;
+        options.projector = proj.string();
+        options.vision_quant = quant;
+        options.vision_device = device;
+        auto engine = load_engine(model.string(), backend, options);
+        std::shared_ptr<const vision::CachedVision> output;
+        if (!engine->encode_image(*msg.parts[0].image, 32, &output, &why)) throw std::runtime_error(why);
+        if (resident.empty()) resident = output->embeds;
+        check(output->embeds == resident, std::string("inkling2v ") + quant + " projected embeddings on " + device);
+      }
+    }
+  }
 }
 
 std::vector<int32_t> fresh_gen(Engine& e, const std::vector<int32_t>& prompt, int n, bool sampled = false) {
@@ -1204,6 +1419,7 @@ int main(int argc, char** argv) {
             "excessive attention head count rejected before forming weight dimensions");
     }
     test_chat_and_format(bf16_gguf.string());
+    test_images(dir, spec, backend);
 
     std::vector<int32_t> prompt;
     for (int i = 0; i < 20; ++i) prompt.push_back(10 + (i * 7) % 240);
@@ -1262,9 +1478,10 @@ int main(int argc, char** argv) {
       }
     }
     {
-      const auto clip_gguf = dir / "mmproj-BF16.gguf";
+      const auto clip_gguf = dir / "invalid-projector.gguf";
       GgufWriter cw;
       cw.add_str("general.architecture", "clip");
+      cw.add_str("clip.vision.projector_type", "qwen3vl_merger");
       cw.add_tensor("v.dummy", {4}, kGgmlF32, std::vector<uint8_t>(16, 0));
       cw.write(clip_gguf);
       EngineOptions clip_opts{};
@@ -1275,7 +1492,7 @@ int main(int argc, char** argv) {
       const bool ok = clip_eng.load(bf16_gguf.string(), clip_opts, &clip_err);
       check(!ok && clip_err.find("vision projector") != std::string::npos &&
                 clip_err.find("drafter file") == std::string::npos,
-            "inkling2_loop refuses --mmproj clip companion with a vision projector message (" + clip_err + ")");
+            "inkling2_loop refuses an incompatible projector family (" + clip_err + ")");
     }
 
     // A prompt asked again, its conversation ending where the prompt does (the real template opens a reply with

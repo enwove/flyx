@@ -358,6 +358,7 @@ struct VisionStemBlock {
   int pos_mode = FLYX_VPOS_NONE;
   VisionVec pos_w;               // [pos_rows, hidden] float32 (optional)
   int pos_rows = 0, pos_grid_h = 0, pos_grid_w = 0, merge_size = 1;
+  VisionVec cls_position;        // optional additive class position
   VisionVec cls_token;           // [hidden] float32 (optional)
   VNorm pre_norm;
 };

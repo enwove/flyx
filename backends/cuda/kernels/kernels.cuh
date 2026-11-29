@@ -1751,10 +1751,10 @@ void vision_pos_embed_add(float* x, const float* pos, int pos_rows, int H, int r
 // Add bilinearly interpolated 2D position embedding from [pos_h, pos_w, H] using per-row coords and grid dims.
 void vision_pos_embed_bilinear_add(float* x, const float* pos, int pos_h, int pos_w, int H, const int32_t* coords_h,
                                    const int32_t* coords_w, const int32_t* row_gh, const int32_t* row_gw, int rows,
-                                   cudaStream_t st);
+                                   cudaStream_t st, bool half_pixel = false);
 // 2D axial Vision RoPE in-place on Q and K heads inside qkv [rows, ld] at offsets q_off, k_off.
 void vision_rope_2d(float* qkv, int ld, int q_off, int k_off, int nh, int hd, double theta, const int32_t* coords_h,
-                    const int32_t* coords_w, int rows, cudaStream_t st);
+                    const int32_t* coords_w, int rows, cudaStream_t st, bool pairwise_wh = false);
 // Bidirectional block-diagonal vision attention (arbitrary hd <= 256, float32 online softmax) over cu_seqlens segments.
 void vision_attention(const float* qkv, int ld, int q_off, int k_off, int v_off, int nh, int hd,
                       const int32_t* cu_seqlens, int n_segs, int rows, float scale, float* out, int ld_out,

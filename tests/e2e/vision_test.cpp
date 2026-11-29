@@ -302,6 +302,39 @@ void test_chat_json_and_media_prefix() {
     const std::vector<int32_t> half = {1, 2, 100, 100};
     CHECK(vision::media_prefix_match(toks, {m1}, half, {}) == 2, "must never split inside MediaSpan");
   }
+  {
+    models::vision::Inkling2VisionAdapter adapter({20, 2, 2304, 77, {.5f, .5f, .5f}, {.5f, .5f, .5f}});
+    interfaces::RgbImage rgb;
+    rgb.width = 41;
+    rgb.height = 21;
+    rgb.rgb.resize(41 * 21 * 3);
+    for (int y = 0; y < 21; ++y)
+      for (int x = 0; x < 41; ++x) {
+        rgb.rgb[(y * 41 + x) * 3] = uint8_t(x);
+        rgb.rgb[(y * 41 + x) * 3 + 1] = uint8_t(y);
+        rgb.rgb[(y * 41 + x) * 3 + 2] = uint8_t(17 * x + 29 * y);
+      }
+    interfaces::PreparedMedia pm;
+    CHECK(adapter.preprocess(rgb, 0, &pm, &err), err);
+    CHECK(pm.grid_thw == std::vector<int32_t>({1, 2, 4}) && pm.tokens == std::vector<int32_t>({77, 77}) &&
+          pm.patch_dim == 1200 && pm.n_patches == 8 && pm.cu_seqlens == std::vector<int32_t>({0, 8}),
+          "Inkling pads 41x21 to 80x40");
+    auto value = [&](int patch, int channel, int y, int x) {
+      return pm.patches[((patch * 3 + channel) * 20 + y) * 20 + x];
+    };
+    CHECK(value(1, 0, 0, 0) == (20.f - 127.5f) / 127.5f && value(2, 1, 0, 0) == (20.f - 127.5f) / 127.5f &&
+          value(4, 0, 0, 0) == (40.f - 127.5f) / 127.5f && value(4, 0, 0, 1) == -128.5f / 127.5f &&
+          value(2, 2, 1, 0) == -128.5f / 127.5f, "RGB channels, tile order and negative padding");
+    CHECK(adapter.preprocess(rgb, 1, &pm, &err) && pm.n_embeds == 1 && pm.n_patches == 4,
+          "Inkling obeys a one-token image budget");
+    CHECK(value(0, 2, 18, 19) == (86.f - 127.5f) / 127.5f && value(3, 2, 1, 0) == (150.f - 127.5f) / 127.5f,
+          "budget resize matches byte bicubic interpolation on both axes");
+    rgb.width = 188;
+    rgb.height = 47;
+    rgb.rgb.resize(188 * 47 * 3);
+    CHECK(adapter.preprocess(rgb, 4, &pm, &err) && pm.grid_thw == std::vector<int32_t>({1, 2, 8}),
+          "resize preserves the fourth tile at an exact floating-point boundary");
+  }
   // Qwen35VisionAdapter preprocessing & 3D MRoPE positions
   {
     models::vision::Qwen35VisionParams vp;

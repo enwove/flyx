@@ -51,19 +51,22 @@ inline void rope_3d(double* x, int pt, int ph, int pw, double theta, int rot_dim
 // 2D axial Vision RoPE (Qwen3-VL / Qwen3.5 / Qwen3.8): spatial_dim = head_dim / 2,
 // quarter = head_dim / 4 frequency pairs for H (dims 0..quarter-1 paired with half..half+quarter-1)
 // and quarter pairs for W (dims quarter..half-1 paired with half+quarter..head_dim-1).
-inline void rope_2d_axial(double* x, int ph, int pw, double theta, int head_dim) {
+// Pairwise WH rotates adjacent channels, one-based patches and zero for the class row (coordinate -1).
+inline void rope_2d_axial(double* x, int ph, int pw, double theta, int head_dim, bool pairwise_wh = false) {
   const int half = head_dim / 2;
   const int spatial_dim = half;
   const int quarter = spatial_dim / 2;
   for (int i = 0; i < half; ++i) {
-    const bool is_w = i >= quarter;
-    const int j = is_w ? i - quarter : i;
-    const int coord = is_w ? pw : ph;
+    const bool second_axis = i >= quarter;
+    const int j = second_axis ? i - quarter : i;
+    const int coord = pairwise_wh ? (second_axis ? ph : pw) + 1 : (second_axis ? pw : ph);
     const double inv = 1.0 / std::pow(theta, (2.0 * j) / spatial_dim);
     const double a = coord * inv, c = std::cos(a), s = std::sin(a);
-    const double x1 = x[i], x2 = x[i + half];
-    x[i] = x1 * c - x2 * s;
-    x[i + half] = x2 * c + x1 * s;
+    const int a0 = pairwise_wh ? 2 * i : i;
+    const int a1 = pairwise_wh ? a0 + 1 : i + half;
+    const double x1 = x[a0], x2 = x[a1];
+    x[a0] = x1 * c - x2 * s;
+    x[a1] = x2 * c + x1 * s;
   }
 }
 

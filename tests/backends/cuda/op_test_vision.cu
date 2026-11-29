@@ -158,6 +158,13 @@ void test_vision_pos_embed() {
   vision_pos_embed_bilinear_add(dx, dpos, pos_h, pos_w, H, dch, dcw, dgh, dgw, N, 0);
   expect("vision_pos_embed_bilinear_add 2 grids", down(dx, x.size()), want_bi, 1e-5);
 
+  float* centered = up(x);
+  want_bi = x;
+  ops::vision_pos_embed_bilinear_add(want_bi.data(), pos.data(), pos_h, pos_w, H, grids, 2, merge, true);
+  vision_pos_embed_bilinear_add(centered, dpos, pos_h, pos_w, H, dch, dcw, dgh, dgw, N, 0, true);
+  expect("half-pixel vision position embeddings", down(centered, x.size()), want_bi, 1e-5);
+  cudaFree(centered);
+
   // Fixed position embedding modulo pos_rows
   const int pos_rows = 64;
   Vec want_fix = x;
@@ -187,22 +194,25 @@ void test_vision_rope_2d() {
     std::vector<int32_t> ch, cw;
     ops::vision_spatial_coords(grid, 1, 2, &ch, &cw);
     const Vec qkv = randv(size_t(N) * ld);
-    Vec want = qkv;
-    for (int r = 0; r < N; ++r) {
-      for (int h = 0; h < nh; ++h) {
-        ops::rope_2d_axial(&want[size_t(r) * ld + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd);
-        ops::rope_2d_axial(&want[size_t(r) * ld + pw + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd);
+    for (bool pairwise : {false, true}) {
+      if (pairwise) ch[0] = cw[0] = -1;  // CLS has zero angle in both axes.
+      Vec want = qkv;
+      for (int r = 0; r < N; ++r) {
+        for (int h = 0; h < nh; ++h) {
+          ops::rope_2d_axial(&want[size_t(r) * ld + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd, pairwise);
+          ops::rope_2d_axial(&want[size_t(r) * ld + pw + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd, pairwise);
+        }
       }
+      float* dqkv = up(qkv);
+      int32_t *dch = dev<int32_t>(N), *dcw = dev<int32_t>(N);
+      CK(cudaMemcpy(dch, ch.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dcw, cw.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
+      vision_rope_2d(dqkv, ld, 0, pw, nh, hd, theta, dch, dcw, N, 0, pairwise);
+      expect("vision_rope_2d hd=" + std::to_string(hd), down(dqkv, qkv.size()), want, 1e-5);
+      cudaFree(dqkv);
+      cudaFree(dch);
+      cudaFree(dcw);
     }
-    float* dqkv = up(qkv);
-    int32_t *dch = dev<int32_t>(N), *dcw = dev<int32_t>(N);
-    CK(cudaMemcpy(dch, ch.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dcw, cw.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
-    vision_rope_2d(dqkv, ld, 0, pw, nh, hd, theta, dch, dcw, N, 0);
-    expect("vision_rope_2d hd=" + std::to_string(hd), down(dqkv, qkv.size()), want, 1e-5);
-    cudaFree(dqkv);
-    cudaFree(dch);
-    cudaFree(dcw);
   }
 }
 

@@ -306,8 +306,8 @@ against the reference) rather than by a kernel test.
 | vact_apply, vact_gated | ops::vact (ops/activation/ref.h): GELU (tanh and erf), SiLU, QuickGELU, plain and gated | 1e-5 | R | test_vact |
 | vision_zero_tail | exact zero fill of padded columns `[valid_cols, ld)` per row for quantized vision linears with `K` not divisible by 32/64 | exact | R | test_vact |
 | gemm_f32 | ops::linear (ops/linear/ref.h) on float32 inputs and float32 weights for arbitrary K (vision patch stems, including patch_size=14) | 2e-5 | R | test_gemm_f32 |
-| vision_pos_embed_add, vision_pos_embed_bilinear_add | fixed modulo and ops::vision_pos_embed_bilinear_add (ops/vision/ref.h): align_corners=true bilinear interpolation in float64 coordinates, float32 accumulation | 1e-5 | R | test_vision_pos_embed |
-| vision_rope_2d | ops::rope_2d_axial (ops/rope/ref.h): 2D axial rotary embedding in double angles, float32 sin/cos | 1e-5 | R | test_vision_rope_2d |
+| vision_pos_embed_add, vision_pos_embed_bilinear_add | fixed modulo and ops::vision_pos_embed_bilinear_add (ops/vision/ref.h): align-corners and border-clamped half-pixel bilinear interpolation in float64 coordinates, float32 accumulation | 1e-5 | R | test_vision_pos_embed |
+| vision_rope_2d | ops::rope_2d_axial (ops/rope/ref.h): split-half H/W and adjacent-pair W/H axial rotary embeddings in double angles, float32 sin/cos | 1e-5 | R | test_vision_rope_2d |
 | vision_attention | ops::attend_range (ops/attention/ref.h): bidirectional block-diagonal online-softmax attention in float32 for arbitrary head_dim <= 256 (including Qwen3.8 head_dim=72) | 1e-5 | R | test_vision_attention |
 | vision_avg_pool_blocks | ops::vision_avg_pool_blocks (ops/vision/ref.h): float32 mean over contiguous spatial blocks | 1e-6 | R | test_vision_avg_pool |
 | embed_scatter | row-wise overwrite of float32 or bf16 residual rows with precomputed multimodal embeddings | exact | R | test_embed_scatter |
