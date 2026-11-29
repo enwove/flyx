@@ -791,7 +791,8 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
 // layers and the windows before it), the rows' softmax state carried between them.  The bits of one pass.
 namespace {
 
-void attn_windows(const Pass& ps, const AttnBlock& a, const KvBuf& kb, int windows, float* out, int ld_out) {
+void attn_windows(const Pass& ps, const AttnBlock& a, const KvBuf& kb, int windows, const float* q, float* out,
+                  int ld_out, FlashForms forms) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
   const int R = ps.rows, nh = a.nh, nkv = a.nkv, hd = a.hd;
@@ -814,7 +815,7 @@ void attn_windows(const Pass& ps, const AttnBlock& a, const KvBuf& kb, int windo
       sw.last = last;
       sw.state = planes[launches & 1];
       sw.carry = planes[(launches + 1) & 1];
-      attention_split(rv.b.qbuf, kv, nh, nkv, hd, R, true, 0, scale, s->P, gate, rv.ld_proj, out, ld_out, rv.b.part,
+      attention_split(q, kv, nh, nkv, hd, R, true, 0, scale, s->P, gate, rv.ld_proj, out, ld_out, rv.b.part,
                       kPrefillSplits, rv.L, 0, 0, nullptr, {}, sw, a.sinks);
       sw.first = false;
       ++launches;
@@ -836,7 +837,7 @@ void attn_windows(const Pass& ps, const AttnBlock& a, const KvBuf& kb, int windo
     w.k_hi = k_hi;
     w.last = last;
     w.history = k_hi <= s->position;
-    if (!attention_flash(rv.b.qbuf, kv, nh, nkv, hd, R, scale, s->P, gate, rv.ld_proj, out, ld_out, rv.L, 0, w))
+    if (!attention_flash(q, kv, nh, nkv, hd, R, scale, s->P, gate, rv.ld_proj, out, ld_out, rv.L, 0, w, forms))
       throw std::logic_error("cuda: windows of keys on a head dim the tensor-core prefill does not take");
     w.first = false;
   };
@@ -971,9 +972,12 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     norm_project_adapted(rv, R, a.norm, a.w_in, a.n_in(), H, fused, a.lora, 3, ldu);
     const int out[3] = {a.q_width(), nkv * hd, nkv * hd};  // q's covers the gate's rows (with one)
     lora_in_end(rv, a.lora, 3, out, rv.b.h, H, H, R, ldu, L);
+  } else if (fused && ps.res && ps.res->normed == &a) {  // the MoE before wrote the norm's 8-bit rows (moe_layer)
+    gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
   } else {
     norm_and_project(rv, R, a.norm, a.w_in, a.n_in(), H, fused);
   }
+  if (ps.res) ps.res->normed = nullptr;
   const KvBuf& kb = s->kv[size_t(a.kv)];
   KvRef kv = kb.ref();
   const TreeRows* tree = tree_of(ps);
@@ -1006,9 +1010,22 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       kv.vqs = kb.vqs + goff;
     }
   }
-  attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
-            a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf, kv, st, 0, tree,
-            use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d), a.rope, a.qkv_b);
+  // A pass's attention on the kernel for heads of 64 on binary16 caches (gpt-oss's) makes q from the projection's rows
+  // itself, by the rows' rotary factors attn_prep leaves in qbuf, and writes the out projection's 8-bit rows itself
+  // (FlashForms).  A 16K-token prompt's layer on 8192 rows: attn_prep 229 -> 24 us, k_stage_q8's 85 us gone, the
+  // attention 4.90 -> 4.74 ms.
+  const bool forms_take =
+      fused && !ps.round && a.index_state < 0 && attention_takes_forms(kb.ref(), hd, R, a.window, L);
+  FlashForms forms;
+  if (attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w,
+                a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf,
+                kv, st, 0, tree, use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d), a.rope, a.qkv_b,
+                forms_take ? rv.b.qbuf : nullptr)) {
+    forms.cs = rv.b.qbuf;
+    forms.q_bias = a.qkv_b;
+    forms.ld_q = rv.ld_proj;
+  }
+  const float* q_rows = forms.cs ? rv.b.proj : rv.b.qbuf;
   if (use_stage) {
     const size_t woff = strata_words_at(s->position, 0, nkv, kb.words);
     CK(cudaMemcpyAsync(kb.kq + woff, stg_kq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));
@@ -1038,19 +1055,21 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
     return;
   }
-  // The attention writes the out projection's input itself, but not in 8 bits: for such weights it stays float32.
-  const bool split = fused && !a.w_out.q8_inputs() && !a.lora;
+  // The attention writes the out projection's input itself: in bf16 for weights that take no 8-bit inputs, in 8 bits
+  // for those that do where it takes FlashForms; else float32, which the out projection's GEMM stages.
+  forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs();
+  const bool split = (fused && !a.w_out.q8_inputs() && !a.lora) || forms.q8;
   if (ps.reads_cache(kb)) {
     if (const int windows = ps.round ? 0 : s->windows(kb, R)) {
-      attn_windows(ps, a, kb, windows, split ? nullptr : rv.b.act, nh * hd);
+      attn_windows(ps, a, kb, windows, q_rows, split ? nullptr : rv.b.act, nh * hd, forms);
     } else {
       // The positions in host memory through the stagings, the rows just written among them; a small
       // pass past them, where they are (0074).
       const bool direct = s->reads_direct(kb, R, ps.round);
       if (!direct) s->stage_before(kb, 0, R, st);
-      attention(rv.b.qbuf, direct ? kb.ref() : kb.staged(), nh, nkv, hd, R, true, 0, a.scale, s->P,
+      attention(q_rows, direct ? kb.ref() : kb.staged(), nh, nkv, hd, R, true, 0, a.scale, s->P,
                 a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, split ? nullptr : rv.b.act, nh * hd, rv.b.part,
-                ps.round ? kRoundSplits : kPrefillSplits, L, 0, a.window, tree, CanvasKeys{}, a.sinks);
+                ps.round ? kRoundSplits : kPrefillSplits, L, 0, a.window, tree, CanvasKeys{}, a.sinks, forms);
       if (!direct) s->stage_after(kb, st);
     }
   }
@@ -1867,9 +1886,14 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     else
       rmsnorm(cur, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
   }
-  gemm(rv.b.h, H, f.router, E, H, rv.b.proj, E, R, false, L);
-  moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
-            rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b);
+  // A pass's router on exact weights and its routing in one launch: the same experts and weights
+  if (!fused || !moe_route_pass(rv.b.h, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid,
+                                f.norm_weights, f.norm_eps, f.route_scale, rv.b.moe_idx, rv.b.moe_w, L,
+                                f.router_logit_b)) {
+    gemm(rv.b.h, H, f.router, E, H, rv.b.proj, E, R, false, L);
+    moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
+              rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b);
+  }
 
   // The activations in bf16 straight into the down GEMM: an NVFP4 round's, or a pass's on MXFP4 bf16 experts (fused,
   // one gate|up matrix: the same bits as staging them)
@@ -1909,8 +1933,15 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                    rep_stride, kSlotCur, f.sconv_offset, sc.channels, H, f.conv, 0, s->P, R, x_cur, H, st, true);
   } else {
     float* x_cur = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
+    // The next attention's norm of the rows the weighted sum leaves, in 8 bits as its producer writes them (in one
+    // launch for a pass: moe_weighted_sum_norm), where that attention takes them (attn_layer)
+    const AttnBlock* na = ps.next_fused_attn;
+    const bool then_norm = fused && na && ps.res && !ps.round && R > FLYX_MAX_ROWS && x_cur == rv.b.x &&
+                           !f.body_only && !f.shared_inter && !na->body_only && !na->lora && na->hidden == H &&
+                           na->w_in.q8_inputs() && !residual16(ps);
     moe_down(rv.b.moe_act, I, f.down, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, x_cur, H, !f.body_only, msc, L, act_bf16,
-             grouped, f.down_b);
+             grouped, f.down_b, then_norm ? NextNorm{na->norm.w, na->norm.offset, na->norm.eps} : NextNorm{});
+    if (then_norm) ps.res->normed = na;
   }
   if (f.shared_inter) {
     const int I_shared = f.shared_inter;

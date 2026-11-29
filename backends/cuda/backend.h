@@ -1320,6 +1320,7 @@ struct ResState {
   float* x_cur = nullptr;       // active residual buffer (rv.b.x or rv.b.post_out)
   PendingPostConv pending{};    // deferred post_conv to fuse into next sublayer
   bool expert_work = false;     // this pass forked onto expert_side and must rejoin before leaving capture
+  const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
 };
 
 struct Pass {
@@ -1345,6 +1346,7 @@ struct Pass {
   ResState* res = nullptr;  // pass-local AttnRes / loop bank counters (stack-owned by forward_nodes)
   const MoeBlock* next_moe = nullptr;       // the MoE right after this node (forward_nodes): its L2 warm-up
   const RelAttnBlock* next_attn = nullptr;  // the attention right after this node: its L2 warm-up
+  const AttnBlock* next_fused_attn = nullptr;  // the attention right after this node, on its fused producers
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }

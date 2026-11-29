@@ -161,6 +161,80 @@ __global__ void __launch_bounds__(512) k_rmsnorm_spread(const float* x, int ldx,
   if (i < n) put<true>(o, size_t(blockIdx.x) * ldy + i, size_t(blockIdx.x) * n + i, rms_value(xi, inv, offset, wi));
 }
 
+// A pass's weighted sum of its experts' down rows (k_moe_weighted_sum's, moe.cu: each column's sum over its top_k <=
+// kSumNormTop experts in order, the same bits) and the next block's norm of the rows it leaves, in 8 bits as
+// rmsnorm_split writes them, without reading the rows again: a block of 256 threads a row, the sums 4 columns a thread
+// (their row kept in shared memory), then k_rmsnorm's sums and put_q8's groups as its 512 threads make them, thread t
+// those of its threads t and t + 256; the down rows, read once, loaded evict-first.  RTX PRO 6000, gpt-oss-20b's passes
+// of 8192 rows: k_moe_weighted_sum and k_rmsnorm 396 + 82 us -> 389 us (the down rows loaded as usual: 421 us; a
+// block of 512 threads, k_rmsnorm's own: 444 us).
+constexpr int kSumNormTop = 8, kSumNormThreads = 256;
+__global__ void __launch_bounds__(kSumNormThreads, 4)
+    k_moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,
+                            int accumulate, const int* eidx, const float* bias, const float* w, float offset, float eps,
+                            Out o) {
+  pdl_trigger();
+  pdl_wait();
+  extern __shared__ __align__(16) float xs[];  // [H]: the row the sums leave
+  __shared__ float sh[16];
+  const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  float ek[kSumNormTop];
+  const float* bk[kSumNormTop];
+#pragma unroll
+  for (int k = 0; k < kSumNormTop; ++k)
+    if (k < top_k) {
+      ek[k] = ew[size_t(r) * top_k + k];
+      bk[k] = bias ? bias + size_t(eidx[size_t(r) * top_k + k]) * H : nullptr;
+    }
+  const float* dr = down_buf + size_t(r) * top_k * H;
+  float* xr = out + size_t(r) * ld_out;
+  constexpr int kIters = kNormCache * 512 / (4 * kSumNormThreads);  // H <= 5120
+#pragma unroll
+  for (int j = 0; j < kIters; ++j) {
+    const int c = 4 * (threadIdx.x + kSumNormThreads * j);
+    if (c >= H) break;
+    float4 t = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int k = 0; k < kSumNormTop; ++k)
+      if (k < top_k) {
+        float4 v = __ldcs(reinterpret_cast<const float4*>(dr + size_t(k) * H + c));  // read once: L2's last choice
+        if (bias) {
+          const float4 b = *reinterpret_cast<const float4*>(bk[k] + c);
+          v.x += b.x, v.y += b.y, v.z += b.z, v.w += b.w;
+        }
+        t.x = __fmaf_rn(ek[k], v.x, t.x), t.y = __fmaf_rn(ek[k], v.y, t.y);
+        t.z = __fmaf_rn(ek[k], v.z, t.z), t.w = __fmaf_rn(ek[k], v.w, t.w);
+      }
+    if (accumulate) {
+      const float4 x = *reinterpret_cast<const float4*>(xr + c);
+      t.x = x.x + t.x, t.y = x.y + t.y, t.z = x.z + t.z, t.w = x.w + t.w;
+    }
+    *reinterpret_cast<float4*>(xr + c) = t;
+    *reinterpret_cast<float4*>(xs + c) = t;
+  }
+  __syncthreads();
+  // block512_sum of k_rmsnorm's partial sums: its warps w and w + 8 here as warp w's two halves
+  float ss[2] = {0.f, 0.f};
+#pragma unroll
+  for (int h = 0; h < 2; ++h)
+#pragma unroll
+    for (int u = 0; u < kNormCache; ++u) {
+      const int i = threadIdx.x + kSumNormThreads * h + 512 * u;
+      if (i < H) ss[h] = __fmaf_rn(xs[i], xs[i], ss[h]);
+    }
+  const float v0 = warp_sum(ss[0]), v1 = warp_sum(ss[1]);
+  if (lane == 0) sh[warp] = v0, sh[warp + 8] = v1;
+  __syncthreads();
+  const float inv = rsqrtf(warp_sum(lane < 16 ? sh[lane] : 0.f) / H + eps);
+#pragma unroll
+  for (int h = 0; h < 2; ++h)
+#pragma unroll
+    for (int u = 0; u < kNormCache; ++u) {
+      const int i = threadIdx.x + kSumNormThreads * h + 512 * u;
+      if (i < H) put_q8<false, true>(o, blockIdx.x, i >> 5, rms_value(xs[i], inv, offset, w[i]));
+    }
+}
+
 __global__ void k_embed(const int* tokens, const bf16* E, int H, float* x) {
   pdl_trigger();
   const size_t row = size_t(tokens[blockIdx.x]) * H;
@@ -346,6 +420,18 @@ void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float
                     int n, const MoeScratch& sc, bool mins, cudaStream_t st) {
   Out o{y, nullptr, nullptr, nullptr, sc.q8_a, sc.q8_d, mins ? sc.q8_s : nullptr, n};
   k_rmsnorm_q8<Q8Also::Float><<<dim3(rows, ceil_div(n, 512)), 512, 0, st>>>(x, ldx, w, offset, eps, o, ldy, n);
+}
+
+void moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,
+                           bool accumulate, const int* eidx, const float* bias, const NextNorm& norm, int rows, int r0,
+                           int total_rows, const Launch& L) {
+  if (total_rows <= FLYX_MAX_ROWS || H % 32 || H > kNormCache * 512 || top_k < 1 || top_k > kSumNormTop ||
+      ld_out % 4 || reinterpret_cast<uintptr_t>(out) % 16 || reinterpret_cast<uintptr_t>(down_buf) % 16 ||
+      reinterpret_cast<uintptr_t>(bias) % 16)
+    throw std::logic_error("moe_weighted_sum_norm: a pass's 16-byte rows of H <= 5120 (H % 32), 8 experts or fewer");
+  const Out o = split_out_slice(L, total_rows, r0, H, true);
+  k_moe_weighted_sum_norm<<<rows, kSumNormThreads, size_t(H) * sizeof(float), L.st>>>(
+      down_buf, ew, top_k, H, out, ld_out, int(accumulate), eidx, bias, norm.w, norm.offset, norm.eps, o);
 }
 
 void embed(const int* tokens, const bf16* E, int H, float* x, int rows, cudaStream_t st) {

@@ -399,6 +399,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
                      std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
                         ? &std::get<RelAttnBlock>(*ps.p->block[i + 1])
                         : nullptr;
+    cur.next_fused_attn = (i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1] &&
+                           ps.p->impl[i + 1] != &kGeneric && std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
+                              ? &std::get<AttnBlock>(*ps.p->block[i + 1])
+                              : nullptr;
     ps.p->impl[i]->fn(cur, nd, blk);
     if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
   }

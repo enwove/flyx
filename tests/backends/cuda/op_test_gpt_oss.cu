@@ -143,6 +143,26 @@ void moe_case(int E, int top_k, int H, int I, int R, In in) {
   // a value at a step's tie in one a step off in the other (1/127 of its block's largest)
   const double tol_y = pass_in == In::mxfp8 ? 1e-4 : pass_in == In::q8 && R > FLYX_MAX_ROWS ? 3e-4 : 5e-5;
   expect("gpt-oss experts' output " + tag, down(d_y, want_y.size()), want_y, tol_y);
+  // The next block's norm in moe_down (a pass's in the weighted sum's launch: moe_weighted_sum_norm): the rows, and
+  // the norm's 8-bit rows, of moe_down and rmsnorm_split after it
+  if (R > FLYX_MAX_ROWS && TL.scratch->abuf_cap >= size_t(R) * H) {
+    Vec nw = randv(size_t(H), 0.2);
+    for (double& v : nw) v += 1.0;
+    float* d_nw = up(nw);
+    const Vec x0 = randv(size_t(R) * H, 1.0);
+    float *d_x1 = up(x0), *d_x2 = up(x0);
+    const NextNorm then{d_nw, 0.f, 1e-5f};
+    moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_x1, H, true, &msc, TL, nullptr, 0, d_dnb, then);
+    const Q8Rows one = q8_rows(R, H);
+    moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_x2, H, true, &msc, TL, nullptr, 0, d_dnb);
+    rmsnorm_split(d_x2, H, d_nw, 0.f, 1e-5f, R, H, TL, true);
+    expect("gpt-oss experts' output with the next norm, as without it " + tag, down(d_x1, x0.size()),
+           down(d_x2, x0.size()), 0.0);
+    const bool same8 = q8_rows(R, H) == one;
+    std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL", ("the next norm in 8 bits: rmsnorm_split's " + tag).c_str());
+    g_fail += !same8;
+    for (float* q : {d_nw, d_x1, d_x2}) CK(cudaFree(q));
+  }
   if (moe_mxfp4_bf16_act_staged(w_gu, R, TL)) {  // the activations straight to the down GEMM in bf16: the same bits
     bf16* d_a16 = dev<bf16>(size_t(R) * top_k * I);
     float* d_y16 = dev<float>(size_t(R) * H);
@@ -271,6 +291,19 @@ void attention_case(int nh, int nkv, int hd, int base, int R, int window, int ri
   // The kernels round q and the probabilities through binary16 on the tensor-core paths: their tolerance.
   const Vec whole = down(d_out, want.size());
   expect("attention " + tag, whole, want, R > FLYX_MAX_ROWS ? 4e-3 : 2e-4);
+  // A pass's rows in 8 bits for the out projection's 8-bit weights (FlashForms::q8): blocks_stage's of the float32 ones
+  if (attention_takes_forms(kv, hd, R, window, TL) && TL.scratch->abuf_cap >= size_t(R) * nh * hd) {
+    blocks_stage(d_out, nh * hd, nh * hd, R, TL, true);
+    const Q8Rows staged = q8_rows(R, nh * hd);
+    FlashForms forms;
+    forms.q8 = true;
+    attention(dq, kv, nh, nkv, hd, R, true, 0, float(scale), dP, nullptr, 0, nullptr, nh * hd, d_part, splits, TL, 0,
+              window, nullptr, CanvasKeys{}, ds, forms);
+    const bool same8 = q8_rows(R, nh * hd) == staged;
+    const std::string what = "attention " + tag + " in 8 bits: blocks_stage's rows";
+    std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL", what.c_str());
+    g_fail += !same8;
+  }
   if (split > 0) {
     float* d_two = dev<float>(want.size());
     DevParams P2{};
@@ -318,6 +351,135 @@ void route_case() {
   g_fail += !same;
   expect("moe_route with the router's logit bias: the weights", down(dw, want_w.size()), want_w, 1e-5);
   for (void* p : {static_cast<void*>(dl), static_cast<void*>(db), static_cast<void*>(di), static_cast<void*>(dw)})
+    CK(cudaFree(p));
+}
+
+// moe_route_pass: a pass's router (linear_f32_pass) and moe_route in one launch, the same experts and weights.
+// gpt-oss's (32 experts over 2880, the router's logit bias, the 4 best of a softmax) with float32 and bf16 weights;
+// fewer experts with sigmoid gating and a selection bias; a single choice; a round's rows refused.
+void route_pass_case(int E, int K, int R, int top_k, bool sigmoid, bool b16) {
+  seed("gpt_oss_route_pass", E, K, R, top_k, int(sigmoid), int(b16));
+  const Vec x = randv(size_t(R) * K, 1.0), w = randv(size_t(E) * K, 0.05), lb = randv(size_t(E), 0.5),
+            sb = randv(size_t(E), 0.1);
+  float* dx = up(x);
+  float* dlb = up(lb);
+  float* dsb = sigmoid ? up(sb) : nullptr;
+  RoundWeight rw{};
+  void* dw = nullptr;
+  if (b16) dw = const_cast<bf16*>(rw.b16 = up_bf16(w));
+  else dw = const_cast<float*>(rw.f32 = up(w));
+  float* logits = dev<float>(size_t(R) * E);
+  int *i1 = dev<int>(size_t(R) * top_k), *i2 = dev<int>(size_t(R) * top_k);
+  float *w1 = dev<float>(size_t(R) * top_k), *w2 = dev<float>(size_t(R) * top_k);
+  linear_f32_pass(dx, K, rw, E, K, logits, E, R, false, 0);
+  moe_route(logits, dsb, R, E, top_k, sigmoid, true, 1e-20f, 2.5f, i1, w1, TL, dlb);
+  const bool ran = moe_route_pass(dx, K, rw, R, E, K, top_k, dsb, sigmoid, true, 1e-20f, 2.5f, i2, w2, TL, dlb);
+  const std::string tag = std::to_string(E) + "x" + std::to_string(K) + " rows " + std::to_string(R) + " top " +
+                          std::to_string(top_k) + (sigmoid ? " sigmoid" : " softmax") + (b16 ? " bf16" : " f32");
+  if (R <= FLYX_MAX_ROWS) {
+    std::printf("  %-4s %-48s\n", ran ? "FAIL" : "ok", ("moe_route_pass refuses a round's rows " + tag).c_str());
+    g_fail += ran;
+  } else {
+    const bool same = ran && down_i(i2, size_t(R) * top_k) == down_i(i1, size_t(R) * top_k);
+    std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", ("moe_route_pass: linear_f32_pass's experts " + tag).c_str());
+    g_fail += !same;
+    expect("moe_route_pass: the weights " + tag, down(w2, size_t(R) * top_k), down(w1, size_t(R) * top_k), 0.0);
+  }
+  for (void* p : {static_cast<void*>(dx), static_cast<void*>(dlb), dw, static_cast<void*>(logits),
+                  static_cast<void*>(i1), static_cast<void*>(i2), static_cast<void*>(w1), static_cast<void*>(w2)})
+    CK(cudaFree(p));
+  if (dsb) CK(cudaFree(dsb));
+}
+
+// attn_prep of a pass (k_attn_prep_pass: a warp a head) against the round kernel 16 rows at a time (each row's bits
+// alone): the same q, K and V, deep in the context and around a ring of slots (a sliding window's cache).  With
+// rope_cs, the same K and V and the rows' rotary factors, by which the attention makes q from the projection's rows
+// itself (FlashForms::cs): q rotated by them is attn_prep's, and the attention's rows (in float32 and in 8 bits) are
+// those of attn_prep's q.
+void prep_pass_case(int R, int base, int ring) {
+  const int nh = 64, nkv = 8, hd = 64, ld = (nh + 2 * nkv) * hd;
+  seed("gpt_oss_prep_pass", R, base, ring);
+  std::vector<double> inv(size_t(hd / 2));
+  ops::yarn_inv_freq(150000.0, hd, 32.0, 4096, 32.0, 1.0, false, inv.data());
+  double* d_inv = dev<double>(inv.size());
+  CK(cudaMemcpy(d_inv, inv.data(), inv.size() * sizeof(double), cudaMemcpyHostToDevice));
+  const std::vector<float> qkv = as_f32(randv(size_t(R) * ld, 1.0)), bias = as_f32(randv(size_t(ld), 0.5));
+  float* d_qkv = up(Vec(qkv.begin(), qkv.end()));
+  float* d_bias = up(Vec(bias.begin(), bias.end()));
+  const int slots = ring > 0 ? ring : base + R;
+  float *q1 = dev<float>(size_t(R) * nh * hd), *q2 = dev<float>(size_t(R) * nh * hd);
+  float* d_cs = dev<float>(size_t(R) * hd);
+  kv16 *k1 = dev<kv16>(size_t(slots) * nkv * hd), *v1 = dev<kv16>(size_t(slots) * nkv * hd);
+  kv16 *k2 = dev<kv16>(size_t(slots) * nkv * hd), *v2 = dev<kv16>(size_t(slots) * nkv * hd);
+  kv16 *k3 = dev<kv16>(size_t(slots) * nkv * hd), *v3 = dev<kv16>(size_t(slots) * nkv * hd);
+  DevParams* dP = params(base);
+  KvRef pass{k1, v1, nullptr, nullptr}, rows16{k2, v2, nullptr, nullptr}, kv_cs{k3, v3, nullptr, nullptr};
+  pass.ring = rows16.ring = kv_cs.ring = ring;
+  attn_prep(d_qkv, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, 0.f, 150000.0, hd, nh, nkv, hd, R, dP,
+            kPosPosition, false, q1, pass, 0, 0, nullptr, 0, CanvasKeys{}, MRoPE{}, d_inv, d_bias);
+  for (int r0 = 0; r0 < R; r0 += FLYX_MAX_ROWS)
+    attn_prep(d_qkv + size_t(r0) * ld, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, 0.f, 150000.0, hd, nh,
+              nkv, hd, std::min(FLYX_MAX_ROWS, R - r0), dP, kPosPosition, false, q2 + size_t(r0) * nh * hd, rows16,
+              0, r0, nullptr, 0, CanvasKeys{}, MRoPE{}, d_inv, d_bias);
+  const std::string tag = "rows " + std::to_string(R) + " pos " + std::to_string(base) +
+                          (ring ? " ring " + std::to_string(ring) : "");
+  const Vec q32 = down(q1, size_t(R) * nh * hd);
+  expect("attn_prep of a pass: q as 16 rows at a time " + tag, q32, down(q2, size_t(R) * nh * hd), 0.0);
+  const Vec K = down_f16(k1, size_t(slots) * nkv * hd), V = down_f16(v1, size_t(slots) * nkv * hd);
+  expect("attn_prep of a pass: K as 16 rows at a time " + tag, K, down_f16(k2, size_t(slots) * nkv * hd), 0.0);
+  expect("attn_prep of a pass: V as 16 rows at a time " + tag, V, down_f16(v2, size_t(slots) * nkv * hd), 0.0);
+  const bool wrote_cs = attn_prep(d_qkv, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, 0.f, 150000.0, hd,
+                                  nh, nkv, hd, R, dP, kPosPosition, false, q2, kv_cs, 0, 0, nullptr, 0, CanvasKeys{},
+                                  MRoPE{}, d_inv, d_bias, d_cs);
+  std::printf("  %-4s %-48s\n", wrote_cs ? "ok" : "FAIL", ("attn_prep of a pass writes rope_cs " + tag).c_str());
+  g_fail += !wrote_cs;
+  expect("attn_prep of a pass, rope_cs: K " + tag, down_f16(k3, size_t(slots) * nkv * hd), K, 0.0);
+  expect("attn_prep of a pass, rope_cs: V " + tag, down_f16(v3, size_t(slots) * nkv * hd), V, 0.0);
+  const Vec cs = down(d_cs, size_t(R) * hd);
+  Vec q_cs(q32.size());
+  for (int r = 0; r < R; ++r)
+    for (int h = 0; h < nh; ++h)
+      for (int i = 0; i < hd / 2; ++i) {  // attn_prep's sums and products from the factors
+        const float a = qkv[size_t(r) * ld + h * hd + i] + bias[size_t(h) * hd + i];
+        const float b = qkv[size_t(r) * ld + h * hd + i + hd / 2] + bias[size_t(h) * hd + i + hd / 2];
+        const float c = float(cs[size_t(r) * hd + i]), s = float(cs[size_t(r) * hd + hd / 2 + i]);
+        q_cs[(size_t(r) * nh + h) * hd + i] = std::fmaf(a, c, -(b * s));
+        q_cs[(size_t(r) * nh + h) * hd + i + hd / 2] = std::fmaf(b, c, a * s);
+      }
+  expect("attn_prep of a pass, rope_cs: q rotated by them " + tag, q_cs, q32, 0.0);
+  const int window = ring ? 128 : 0;
+  if (attention_takes_forms(pass, hd, R, window, TL)) {
+    float* ds = up(randv(size_t(nh), 2.0));
+    float *d_part = dev<float>(attention_partial_floats(R, nh, hd, kPrefills)), *o1 = dev<float>(q32.size()),
+          *o2 = dev<float>(q32.size());
+    const float scale = 0.125f * 1.35f;
+    attention(q1, pass, nh, nkv, hd, R, true, 0, scale, dP, nullptr, 0, o1, nh * hd, d_part, kPrefills, TL, 0, window,
+              nullptr, CanvasKeys{}, ds);
+    FlashForms forms;
+    forms.cs = d_cs;
+    forms.q_bias = d_bias;
+    forms.ld_q = ld;
+    attention(d_qkv, pass, nh, nkv, hd, R, true, 0, scale, dP, nullptr, 0, o2, nh * hd, d_part, kPrefills, TL, 0,
+              window, nullptr, CanvasKeys{}, ds, forms);
+    expect("attention on the projection's rows (rope_cs): attn_prep's q's rows " + tag, down(o2, q32.size()),
+           down(o1, q32.size()), 0.0);
+    if (TL.scratch->abuf_cap >= size_t(R) * nh * hd) {
+      blocks_stage(o1, nh * hd, nh * hd, R, TL, true);
+      const Q8Rows staged = q8_rows(R, nh * hd);
+      forms.q8 = true;
+      attention(d_qkv, pass, nh, nkv, hd, R, true, 0, scale, dP, nullptr, 0, nullptr, nh * hd, d_part, kPrefills, TL,
+                0, window, nullptr, CanvasKeys{}, ds, forms);
+      const bool same8 = q8_rows(R, nh * hd) == staged;
+      const std::string what = "attention on the projection's rows in 8 bits: blocks_stage's " + tag;
+      std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL", what.c_str());
+      g_fail += !same8;
+    }
+    for (float* p : {ds, d_part, o1, o2}) CK(cudaFree(p));
+  }
+  for (void* p : {static_cast<void*>(d_inv), static_cast<void*>(d_qkv), static_cast<void*>(d_bias),
+                  static_cast<void*>(q1), static_cast<void*>(q2), static_cast<void*>(d_cs), static_cast<void*>(k1),
+                  static_cast<void*>(v1), static_cast<void*>(k2), static_cast<void*>(v2), static_cast<void*>(k3),
+                  static_cast<void*>(v3), static_cast<void*>(dP)})
     CK(cudaFree(p));
 }
 
@@ -449,6 +611,15 @@ void test_gpt_oss() {
   }
   yarn_case();
   route_case();
+  for (bool b16 : {false, true}) {
+    route_pass_case(32, 2880, 300, 4, false, b16);
+    route_pass_case(32, 2880, 5000, 4, false, b16);
+  }
+  route_pass_case(8, 64, 40, 2, true, false);
+  route_pass_case(32, 2880, 17, 1, false, false);
+  route_pass_case(32, 2880, 16, 4, false, false);
+  for (int base : {0, 70000}) prep_pass_case(300, base, 0);
+  prep_pass_case(77, 1000, 77 + 200);
 }
 
 }  // namespace flyx::optest
