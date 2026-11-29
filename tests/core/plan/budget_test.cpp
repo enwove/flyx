@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include "core/plan/budget.h"
 #include "tests/common/check.h"
@@ -137,11 +138,206 @@ void check_shortfall_replay(flyx_backend_api api, plan::KvTiers tiers, const pla
             " positions: " + err);
 }
 
+// Qwen3.8-27B as the plain target's description gives it: 48 gated delta nets and 16 full-attention layers of 4 KV
+// heads of 256 (FP8 K/V: 2 x 16 x 4 x (256 + 4) = 33,280 bytes a position), and its MTP layer's cache (a drafter's).
+constexpr uint64_t kKv27 = 33280;
+std::vector<flyx_state> states_27b(bool with_mtp) {
+  std::vector<flyx_state> st;
+  for (int l = 0; l < 64; ++l) {
+    flyx_state s{};
+    if (l % 4 == 3) {
+      s.kind = FLYX_STATE_KV, s.layers = 1, s.n_kv = 4, s.head_dim = 256;
+    } else {
+      s.kind = FLYX_STATE_GDN, s.nk = 16, s.nv = 48, s.dk = s.dv = 128, s.conv = 4;
+    }
+    st.push_back(s);
+  }
+  if (with_mtp) {
+    flyx_state m{};
+    m.kind = FLYX_STATE_KV, m.draft = 1, m.layers = 1, m.n_kv = 4, m.head_dim = 256;
+    st.push_back(m);
+  }
+  return st;
+}
+
+flyx_model_desc desc_of(const std::vector<flyx_state>& st, const std::vector<flyx_block>& blocks = {}) {
+  flyx_model_desc d{};
+  d.n_states = int32_t(st.size());
+  d.states = st.data();
+  d.n_blocks = int32_t(blocks.size());
+  d.blocks = blocks.empty() ? nullptr : blocks.data();
+  return d;
+}
+
+// The 27B's session as the CUDA backend lays it out under FLYX_KV_AUTO: its first device_positions positions' K/V on
+// the GPU beside the 2-bit copy of each of its 16 layers (544 bytes a position each) unless copy_host of those are in
+// host memory; nothing else, so that the GPU's part of a plain session is exactly what fits beside the copies.
+int seq_size_27b(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+  const int dev = std::min(l->device_positions, l->max_ctx);
+  const bool copy = l->method != FLYX_KV_READ_ALL;
+  const uint64_t hosted = copy ? uint64_t(std::min(std::max(l->copy_host, 0), 16)) : 0;
+  const uint64_t layer_copy = 544ull * uint64_t(l->max_ctx);
+  *out = {};
+  out->device = uint64_t(dev) * kKv27 + (copy ? (16 - hosted) * layer_copy : 0);
+  out->host = uint64_t(l->max_ctx - dev) * kKv27 + hosted * layer_copy;
+  out->device_positions = dev;
+  out->strata_from = l->max_ctx;
+  out->copies = copy ? 16 : 0;
+  out->host_mapped = uint64_t(l->max_ctx - dev) * kKv27;
+  return 0;
+}
+uint64_t g_free_27b = 0;
+constexpr uint64_t kTotal27 = 15996ull * kMiB;  // an RTX 5060 Ti 16 GB's NVML total less its reserved memory
+int memory_27b(flyx_bmodel*, flyx_memory_info* out) {
+  *out = {};
+  out->total = kTotal27;
+  out->free = g_free_27b;
+  return 0;
+}
+
+// Issue #103: FLYX_KV_AUTO's switch under automatic placement (plan::auto_switch, Engine::load's auto_from) is where a
+// plain session's GPU part ends, beside the low-bit copies it keeps once the context spills; rows before it read
+// every position exactly, those in host memory over the bus every round.
+void check_auto_switch() {
+  {  // the bytes of a position's copies: copy_position_bytes one layer's (the first full-attention target cache),
+     // copies_position_bytes all the caches in tiers together, at most --kv-copy-gpu of them
+    const auto plain27 = states_27b(false), mtp27 = states_27b(true);
+    const flyx_model_desc d27 = desc_of(plain27), d27m = desc_of(mtp27);
+    check(plan::copy_position_bytes(d27, 2) == 544 && plan::copies_position_bytes(d27, 2) == 16 * 544 &&
+              plan::copies_position_bytes(d27, 3) == 16 * 800 && plan::copies_position_bytes(d27, 4) == 16 * 1056,
+          "Qwen3.8-27B: 544 bytes a position a layer at 2 bits, 16 layers' 8,704 (12,800 at 3 bits, 16,896 at 4); "
+          "its 48 gated delta nets keep no copy");
+    check(plan::copies_position_bytes(d27m, 2) == plan::copies_position_bytes(d27, 2) &&
+              plan::copy_position_bytes(d27m, 2) == plan::copy_position_bytes(d27, 2),
+          "the MTP layer's cache (a drafter's) keeps no copy: the same with it as without");
+    check(plan::copies_position_bytes(d27, 2, 10) == 10 * 544 && plan::copies_position_bytes(d27, 2, 0) == 0 &&
+              plan::copies_position_bytes(d27, 2, 99) == 16 * 544,
+          "--kv-copy-gpu N: the copies of N layers on the GPU (0: none)");
+    check(plan::copies_position_bytes(d27, 1) == 0 && plan::copies_position_bytes(d27, 5) == 0 &&
+              plan::copies_position_bytes(desc_of({}), 2) == 0,
+          "no copy of 1 or 5 bits, nor of a model without full-attention caches");
+    // Inkling-2's shape: global relative attention of 8 KV heads of 128 (576 bytes a position at 2 bits) between
+    // sliding-window layers, whose rings hold no copy; and its ShortConv states.
+    std::vector<flyx_state> ink;
+    for (int l = 0; l < 48; ++l) {
+      flyx_state s{};
+      s.kind = FLYX_STATE_KV, s.layers = 1, s.n_kv = 8, s.head_dim = 128, s.window = l % 6 == 5 ? 0 : 4096;
+      ink.push_back(s);
+      flyx_state c{};
+      c.kind = FLYX_STATE_SHORTCONV, c.conv = 4, c.channels = 4096;
+      ink.push_back(c);
+    }
+    check(plan::copies_position_bytes(desc_of(ink), 2) == 8 * 576 && plan::copy_position_bytes(desc_of(ink), 2) == 576,
+          "Inkling-2: the 8 global layers' copies (576 bytes a position each), none of the 40 sliding windows'");
+    // A cache alone of its row's size is not tiered (it stays on the GPU whole); drafters' caches (DFlash2's stacked
+    // context, EAGLE-4's, DSpark's) and sparse attention's (an indexer reads it: Qwen4Exp) keep none.
+    std::vector<flyx_state> mixed;
+    for (int l = 0; l < 4; ++l) {
+      flyx_state s{};
+      s.kind = FLYX_STATE_KV, s.layers = 1, s.n_kv = 8, s.head_dim = 128;
+      mixed.push_back(s);
+    }
+    flyx_state lone{}, stacked{}, eagle{};
+    lone.kind = FLYX_STATE_KV, lone.layers = 1, lone.n_kv = 2, lone.head_dim = 64;
+    stacked.kind = FLYX_STATE_KV, stacked.layers = 5, stacked.n_kv = 8, stacked.head_dim = 128, stacked.draft = 1;
+    eagle.kind = FLYX_STATE_KV, eagle.layers = 1, eagle.n_kv = 8, eagle.head_dim = 128, eagle.draft = 1;
+    mixed.push_back(lone);
+    mixed.push_back(stacked);
+    mixed.push_back(eagle);
+    std::vector<flyx_block> attn(4);
+    for (int l = 0; l < 4; ++l) attn[size_t(l)].kind = FLYX_BLOCK_ATTN, attn[size_t(l)].attn.kv = l;
+    check(plan::copies_position_bytes(desc_of(mixed, attn), 2) == 4 * 576,
+          "a cache alone of its size, a drafter's stacked or own cache: no copy");
+    attn[0].attn.has_indexer = attn[1].attn.has_indexer = 1;
+    check(plan::copies_position_bytes(desc_of(mixed, attn), 2) == 2 * 576,
+          "sparse attention's caches (Qwen4Exp's indexed layers) keep no copy");
+    attn[2].attn.has_indexer = 1;
+    check(plan::copies_position_bytes(desc_of(mixed, attn), 2) == 0,
+          "one dense cache left alone of its size: not tiered, no copy");
+  }
+  {  // the switch's arithmetic
+    check(plan::auto_switch(8192 * 100, 100, 50, 8192) == 8192 && plan::auto_switch(10000 * 100, 100, 50, 8192) == 10000,
+          "a context that fits whole: as many positions as fit, at or past it (no switch), its copies not needed");
+    check(plan::auto_switch(8191 * 100, 100, 50, 8192) == (8191 * 100 - 50 * 8192) / 100,
+          "one that does not: the positions that fit beside its copies");
+    check(plan::auto_switch(4000, 100, 50, 8192) == 0 && plan::auto_switch(0, 100, 50, 8192) == 0,
+          "copies that fill the room: none read exactly, the switch at the start");
+    check(plan::auto_switch(UINT64_MAX, 1, UINT64_MAX, INT32_MAX) == INT32_MAX &&
+              plan::auto_switch(uint64_t(INT32_MAX) * 10, 1, 0, 8192) == INT32_MAX,
+          "INT32_MAX at most, never wrapped");
+    check(plan::auto_switch(1ull << 40, 1ull << 20, UINT64_MAX / 3, 1 << 30) == 0 &&
+              plan::auto_switch(1ull << 40, 1ull << 20, 1ull << 40, 1 << 30) == 0,
+          "copies of a huge context past 64 bits: saturated, no position exact, no wraparound");
+    check(plan::auto_switch(1ull << 30, 0, 50, 8192) == INT32_MAX && plan::auto_switch(1000, 10, 5, 0) == 100,
+          "no K/V size: no switch; no context given: as many as fit");
+    int last = -1;
+    bool monotone = true;
+    for (uint64_t room = 0; room <= 3 * 8192 * 100; room += 777) {
+      const int s = plan::auto_switch(room, 100, 50, 8192);
+      monotone = monotone && s >= last && s >= 0;
+      last = s;
+    }
+    check(monotone, "more free memory never moves the switch earlier");
+  }
+  {  // An RTX 5060 Ti 16 GB beside an iGPU that drives the display, NVML free 16.70 GB at load; Qwen3.8-27B
+     // UD-IQ4_XS (13.50 GB of the plain target's weights on the GPU, a runtime of 5% of them) at --ctx 163840.
+    const int ctx = 163840;
+    const uint64_t free = 16700000000ull, weights = 13500000000ull, runtime = weights / 20;
+    const uint64_t reserve = plan::device_reserve(kTotal27, false);  // v0.2.2's: max(384 MiB, total / 40)
+    const uint64_t reserve_v021 = 832ull * kMiB;                     // v0.2.1's on native Windows (paged)
+    const uint64_t room = free - weights - runtime - reserve;
+    const auto st = states_27b(false);
+    const uint64_t copies = plan::copies_position_bytes(desc_of(st), 2);
+    const int before_v021 = int((free - weights - runtime - reserve_v021) / kKv27);
+    const int before = int(room / kKv27);  // v0.2.2's switch: the K/V positions alone
+    const int after = plan::auto_switch(room, kKv27, copies, ctx);
+    check(before_v021 < 60000 && before > 60000 && after < 30000,
+          "the 60k-token conversation of issue #103: past v0.2.1's switch (" + std::to_string(before_v021) +
+              "), before v0.2.2's (" + std::to_string(before) + "), past this one (" + std::to_string(after) + ")");
+    check(before - after == int(copies * ctx / kKv27) || before - after == int(copies * ctx / kKv27) + 1,
+          "the switch moves by the copies' 1.43 GB: " + std::to_string(before - after) + " positions");
+    // The plain session the planner places in that room, as the backend lays it out: its GPU part ends at the
+    // switch (account() places positions in steps of 1024), where v0.2.2's switch sat ~43k positions past it.
+    flyx_backend_api api27{};
+    api27.memory = memory_27b;
+    api27.seq_size = seq_size_27b;
+    g_free_27b = room + reserve;  // a session's room: what the switch was computed in
+    plan::KvTiers tiers{-1, int64_t(64 * kGiB)};
+    tiers.method = FLYX_KV_AUTO;
+    tiers.allow_auto_exact = false;  // locked, as Engine::load's
+    ResourceLedger ledger;
+    plan::Budget b;
+    std::string err;
+    int asked = ctx;
+    const bool placed = plan::account(&api27, nullptr, false, false, &asked, 0, tiers, &ledger, &b, &err);
+    check(placed && asked == ctx, "the 27B's session at --ctx 163840 places" + (err.empty() ? "" : ": " + err));
+    const int gpu_part = b.layout.device_positions;
+    check(b.layout.copy_host == 0 && gpu_part <= after && after - gpu_part < 1024 && before - gpu_part > 42000,
+          "the switch tracks the plain session's GPU part (" + std::to_string(gpu_part) + " positions, every copy on "
+              "the GPU): " + std::to_string(after) + " now, " + std::to_string(before) + " before");
+    // Free memory moved by 100 MB either way moves the switch the same way, never past the GPU's part.
+    for (const int64_t delta : {int64_t(-100000000), int64_t(100000000)}) {
+      const uint64_t r = uint64_t(int64_t(room) + delta);
+      g_free_27b = r + reserve;
+      ResourceLedger l2;
+      plan::Budget b2;
+      int c2 = ctx;
+      const int s2 = plan::auto_switch(r, kKv27, copies, ctx);
+      const bool placed = plan::account(&api27, nullptr, false, false, &c2, 0, tiers, &l2, &b2, &err);
+      const int part = b2.layout.device_positions;
+      check(placed && (delta < 0 ? s2 < after : s2 > after) && part <= s2 && s2 - part < 1024,
+            "100 MB " + std::string(delta < 0 ? "less" : "more") + " free: the switch " + std::to_string(s2) +
+                ", the GPU part " + std::to_string(part));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   flyx::test::print_passes = true;
   check_request_plans();
+  check_auto_switch();
   const flyx_backend_api api = fake();
   // The budget: 16 GiB less the reserve (16 GiB / 40) = 15.6 GiB; 5.1 GiB after weights and workspace, so a context
   // of up to (5.1 GiB - 1 GiB) / 64 KiB = 65,536 tokens' worth less a little.

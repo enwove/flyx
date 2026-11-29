@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
+#include <vector>
 
 #include "core/interfaces/memory_policy.h"
 #include "core/os/os.h"
@@ -552,6 +554,58 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
     return false;
   }
   return true;
+}
+
+uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
+  if (bits < 2 || bits > 4) return 0;
+  for (int i = 0; i < model.n_states; ++i) {
+    const flyx_state& st = model.states[i];
+    if (st.kind != FLYX_STATE_KV || st.draft || st.layers != 1 || st.window > 0 || st.n_kv <= 0 || st.head_dim <= 0)
+      continue;
+    const uint64_t words = (uint64_t(st.head_dim) * uint64_t(bits) + 31) / 32;  // of K's codes, and of V's
+    return uint64_t(st.n_kv) * (2 * words * sizeof(uint32_t) + 2 * 2 * sizeof(uint16_t));
+  }
+  return 0;
+}
+
+uint64_t copies_position_bytes(const flyx_model_desc& model, int bits, int copy_gpu) {
+  if (bits < 2 || bits > 4 || copy_gpu == 0 || model.n_states <= 0 || !model.states) return 0;
+  const size_t n = size_t(model.n_states);
+  // The caches sparse attention reads (its indexer picks the positions: Qwen4Exp's) keep no copy.
+  std::vector<char> sparse(n, 0);
+  for (int b = 0; b < model.n_blocks && model.blocks; ++b) {
+    const flyx_block& blk = model.blocks[b];
+    if (blk.kind == FLYX_BLOCK_ATTN && blk.attn.has_indexer && blk.attn.kv >= 0 && size_t(blk.attn.kv) < n)
+      sparse[size_t(blk.attn.kv)] = 1;
+  }
+  auto full = [&](size_t i) {
+    const flyx_state& st = model.states[i];
+    return st.kind == FLYX_STATE_KV && !st.draft && st.layers == 1 && st.window <= 0 && st.n_kv > 0 &&
+           st.head_dim > 0 && !sparse[i];
+  };
+  auto row = [&](size_t i) { return uint64_t(model.states[i].n_kv) * uint64_t(model.states[i].head_dim); };
+  std::map<uint64_t, int> rows;  // the full-attention caches of a row's size
+  for (size_t i = 0; i < n; ++i)
+    if (full(i)) ++rows[row(i)];
+  uint64_t bytes = 0;
+  int kept = 0;
+  for (size_t i = 0; i < n && (copy_gpu < 0 || kept < copy_gpu); ++i) {
+    if (!full(i) || rows[row(i)] < 2) continue;  // a cache alone of its size stays on the GPU whole, with no copy
+    const flyx_state& st = model.states[i];
+    const uint64_t words = (uint64_t(st.head_dim) * uint64_t(bits) + 31) / 32;  // as copy_position_bytes
+    bytes += uint64_t(st.n_kv) * (2 * words * sizeof(uint32_t) + 2 * 2 * sizeof(uint16_t));
+    ++kept;
+  }
+  return bytes;
+}
+
+int auto_switch(uint64_t room, uint64_t kv_bytes, uint64_t copy_bytes, int ctx) {
+  if (kv_bytes == 0) return INT32_MAX;
+  const uint64_t whole = room / kv_bytes;
+  if (ctx <= 0 || whole >= uint64_t(ctx)) return int(std::min<uint64_t>(INT32_MAX, whole));
+  // The copies of the whole context, saturating: more than `room` leaves no position read exactly.
+  const uint64_t copies = copy_bytes > UINT64_MAX / uint64_t(ctx) ? UINT64_MAX : copy_bytes * uint64_t(ctx);
+  return int((room > copies ? room - copies : 0) / kv_bytes);  // below `whole`, itself below ctx
 }
 
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,

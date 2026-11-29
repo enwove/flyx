@@ -816,8 +816,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     if (target.file_drafts_trees() && tiers.method == FLYX_KV_AUTO) tiers.method = FLYX_KV_READ_ALL;
     if (tiers.method == FLYX_KV_AUTO) {
       tiers.allow_auto_exact = false;
-      // With automatic placement use the exact target K/V that fits beside the plain weights and runtime.
-      // The physical split can still move. An explicit GPU cap or strata_from selects its own switch.
+      // With automatic placement use the exact target K/V that fits beside the plain weights and runtime, and, where
+      // the context does not fit, beside the low-bit copies of it that a session then keeps on the GPU first
+      // (plan::auto_switch): rows before the switch read every position exactly, the ones past the GPU's part over
+      // the bus every round.  The physical split can still move. An explicit GPU cap or strata_from selects its own
+      // switch.  Of the target alone, never a drafter's: the same with any drafter (AGENTS.md gate 4).
       if (opt_.kv_gpu < 0 && opt_.kv_ram != 0 && api_->estimate_load && device_.mem_total) {
         const auto oo = make_open_options();
         flyx_load_estimate base{};
@@ -826,7 +829,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
           uint64_t room = device_.mem_free;
           for (uint64_t held : {base.weights_bytes, base.min_runtime_bytes, device_reserve(device_.mem_total)})
             room -= std::min(room, held);
-          auto_from = int(std::min<uint64_t>(INT32_MAX, room / base.target_kv_bytes_per_position));
+          const int ctx =
+              opt_.ctx_max ? (target.trained_ctx() > 0 ? target.trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
+          const int bits = tiers.method_arg ? tiers.method_arg : 2;
+          auto_from = plan::auto_switch(room, base.target_kv_bytes_per_position,
+                                        plan::copies_position_bytes(target.desc(), bits, opt_.kv_copy_gpu), ctx);
         }
       }
     }

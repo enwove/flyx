@@ -46,6 +46,7 @@ std::string g_active_dw;
 std::string g_opaque_options;
 int g_vision_device = 0, g_vision_quant = 0;
 uint64_t g_file_bytes = 0, g_kv_row_bytes = 0;
+uint64_t g_copies = 0;  // the plain target's low-bit copies, bytes a position (plan::copies_position_bytes)
 std::vector<std::pair<int, int>> g_target_options;
 enum class Refusal { none, lower, size };
 Refusal g_refusal = Refusal::none;
@@ -333,6 +334,10 @@ int main(int argc, char** argv) {
     if (!plain.load(model, eo, &err)) { check(false, err); return 1; }
     ref_tokens = tokens(plain);
     check(ref_tokens.size() == 12, "plain reference generated 12 tokens");
+    // The low-bit copies of a position (2 bits) a session of the plain target keeps once its context spills: the
+    // tiny Qwen3.5's 2 full-attention caches of 2 KV heads of 32, 48 bytes each (Engine::load's auto_from).
+    g_copies = plan::copies_position_bytes(plain.model().desc(), 2);
+    check(g_copies == 96, "the tiny target's copies: 96 bytes a position (got " + std::to_string(g_copies) + ")");
   }
 
   // Exactly 32 decimal GB after the plain target. Adding any drafter crosses the old precision threshold.
@@ -341,9 +346,10 @@ int main(int argc, char** argv) {
     reset_hooks();
     g_total_vram = 40ull << 30;
     g_free_vram = 32000000000ull + target_file_bytes;
-    // The target-only estimate leaves room for exactly 512 K/V positions. Generate on both sides of the switch.
+    // The target-only estimate leaves room for exactly 512 K/V positions beside the low-bit copies of the 1024-token
+    // context, which does not fit. Generate on both sides of the switch.
     const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
-    g_kv_row_bytes = (g_free_vram - g_target_bytes - (512ull << 20) - reserve) / 512;
+    g_kv_row_bytes = (g_free_vram - g_target_bytes - (512ull << 20) - reserve - g_copies * 1024) / 512;
   };
   EngineOptions contract;
   contract.backend = "test-host-kv";
@@ -791,7 +797,7 @@ int main(int argc, char** argv) {
     eo.max_ctx = 4096;
     eo.drafter = "none";
     eo.kv_method = "auto";
-    eo.vram_reserve = int64_t(1ull << 30);  // 1 GiB reserve -> 2.5 GiB left -> 2560 tokens
+    eo.vram_reserve = int64_t(1ull << 30);  // 1 GiB reserve -> 2.5 GiB left -> 2560 tokens, 2559 beside the copies
     Engine e_lo;
     check(e_lo.load(model, eo, &err), "auto_from with 1 GiB vram_reserve loads: " + err);
     const int auto_from_1g = g_target_options.empty() ? -1 : g_target_options.back().second;
@@ -800,11 +806,13 @@ int main(int argc, char** argv) {
     set_vram(16ull << 30, 12ull << 30);
     g_target_bytes = 8ull << 30;
     g_kv_row_bytes = 1ull << 20;
-    eo.vram_reserve = int64_t(2ull << 30);  // 2 GiB reserve -> 1.5 GiB left -> 1536 tokens (1024 fewer)
+    eo.vram_reserve = int64_t(2ull << 30);  // 2 GiB reserve -> 1.5 GiB left -> 1535 tokens (1024 fewer)
     Engine e_hi;
     check(e_hi.load(model, eo, &err), "auto_from with 2 GiB vram_reserve loads: " + err);
     const int auto_from_2g = g_target_options.empty() ? -1 : g_target_options.back().second;
-    check(auto_from_1g == 2560 && auto_from_2g == 1536,
+    // The 4096-token context does not fit: its copies (96 bytes a position) come off the room first.
+    const int beside_1g = int(((2560ull << 20) - g_copies * 4096) >> 20), beside_2g = beside_1g - 1024;
+    check(auto_from_1g == beside_1g && auto_from_2g == beside_2g && beside_1g == 2559,
           "vram_reserve shifts AUTO exact/Strata auto_from boundary (" + std::to_string(auto_from_1g) + " -> " +
               std::to_string(auto_from_2g) + ")");
 
@@ -817,7 +825,7 @@ int main(int argc, char** argv) {
     Engine e_floor;
     check(e_floor.load(model, eo, &err), "auto_from with 0 vram_reserve and 1 GiB reserve_floor loads: " + err);
     const int auto_from_floor = g_target_options.empty() ? -1 : g_target_options.back().second;
-    check(auto_from_floor == 2560,
+    check(auto_from_floor == beside_1g,
           "backend reserve_floor clamps vram_reserve=0 on auto_from (got " + std::to_string(auto_from_floor) + ")");
 
     // Elastic pre-flight: target 8.5 GiB + dflash 3.8 GiB + min_runtime 0.5 GiB = 12.8 GiB.
@@ -921,6 +929,68 @@ int main(int argc, char** argv) {
     check(e_high.budget().device_reserve == (768ull << 20) && e_high.options().max_ctx < 8192,
           "upfront 768 MiB floor shrinks context at load time (" + std::to_string(e_high.options().max_ctx) + ")");
     check(tokens(e_high) == ref_tokens, "upfront floor-fitted engine reproduces plain greedy tokens");
+  }
+
+  // 13. Issue #103: where the context spills, AUTO's switch (auto_from) is the K/V that fits beside the low-bit copies
+  // a plain session of the context keeps on the GPU first, computed from the target alone: the same with every
+  // drafter (gate 4); --kv-copy-gpu and the copy's bits size those copies; --kv-gpu and --kv-method exact keep their
+  // own switch; more free memory never moves it earlier.
+  {
+    constexpr int kCtx = 4096;
+    constexpr uint64_t kRow = 384;  // a position's K/V by the estimate: 4 times its copies (96 bytes)
+    auto switch_for = [&](const std::string& drafter, uint64_t room, const std::string& method = "auto",
+                          int kv_gpu = -1, int copy_gpu = -1) {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_target_bytes = 8ull << 30;
+      g_mtp_bytes = g_dflash_bytes = g_dflash_savings = 0;  // every drafter passes the pre-flight alike
+      g_free_vram =
+          g_target_bytes + (512ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + room;
+      g_kv_row_bytes = kRow;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = kCtx;
+      eo.drafter = drafter;
+      eo.kv_method = method;
+      eo.kv_gpu = kv_gpu;
+      eo.kv_copy_gpu = copy_gpu;
+      Engine e;
+      std::string why;
+      if (!e.load(model, eo, &why)) {
+        check(false, "--drafter " + drafter + " --kv-method " + method + " loads: " + why);
+        return -2;
+      }
+      const int s = g_target_options.empty() ? -3 : g_target_options.front().second;
+      for (const auto& opened : g_target_options)
+        if (opened.second != s) return -4;  // an elastic retry opened with another switch
+      return s;
+    };
+    const uint64_t room = 4000 * kRow;  // 4000 positions alone, fewer than the context's 4096
+    const int beside = int((room - g_copies * kCtx) / kRow);
+    const int none = switch_for("none", room);
+    check(none == beside && beside == 2976,
+          "a context that spills: its switch beside its copies (" + std::to_string(none) +
+              ", want 2976; 4000 positions alone)");
+    for (const char* d : {"mtp", "dflash2", "all"})
+      check(switch_for(d, room) == none,
+            std::string("--drafter ") + d + ": the target's switch, the same as plain decoding's (gate 4)");
+    check(switch_for("none", 4096 * kRow) == 4096, "a context that fits whole keeps every position exact: no copies off");
+    check(switch_for("none", room, "auto:3") == int((room - 128 * uint64_t(kCtx)) / kRow) &&
+              switch_for("none", room, "auto", -1, 1) == int((room - 48 * uint64_t(kCtx)) / kRow) &&
+              switch_for("none", room, "auto", -1, 0) == 4000,
+          "3-bit copies take 128 bytes a position; --kv-copy-gpu 1 one layer's 48, --kv-copy-gpu 0 none on the GPU");
+    check(switch_for("none", room, "auto", 1000) == 1000 && switch_for("none", room, "exact") == -1,
+          "--kv-gpu 1000 is the switch; --kv-method exact locks none");
+    int last = -1;
+    bool monotone = true;
+    for (uint64_t r : {uint64_t(0), uint64_t(100000), uint64_t(393216), uint64_t(500000), room, 4096 * kRow,
+                       uint64_t(1) << 30}) {
+      const int s = switch_for("none", r);
+      monotone = monotone && s >= last && s >= 0;
+      last = s;
+    }
+    check(monotone && switch_for("none", 0) == 0,
+          "more free memory never moves the switch earlier; copies that fill the room leave it at the start");
   }
 
   return flyx::test::finish("elastic_load_test");
