@@ -658,23 +658,32 @@ void gemma4_mtp_draft(flyx_seq* s, const Gemma4MtpBlock& b, int width, const Lau
   copy_ints(s->mtok + 1 + start, s->drafts + start, width - start, st);
 }
 
+namespace {
+// A context pass's rows (H wide, a position's h each) into the ring (hring_put; a round's from its start), after
+// keeping h[pass_snap - 1] (ring_snap) where the pass keeps a checkpoint inside it: hring_put overwrites the
+// kHring-slot ring when end - pass_snap >= kHring.
+void put_context_ring(const Pass& ps, const float* rows, int H) {
+  auto* s = ps.s;
+  cudaStream_t st = ps.v.L.st;
+  if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
+    const int snap_row = s->pass_snap - s->position;
+    const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(H)
+                                     : rows + size_t(snap_row - 1) * size_t(H);
+    CK(cudaMemcpyAsync(s->ring_snap, src, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+  }
+  hring_put(s->P, ps.round ? kPosStart : kPosPosition, ps.round, rows, H, ps.rows, s->ring, H, st);
+}
+}  // namespace
+
 // After a pass: each row's final-normed hidden (the target's head's norm) into the ring.
 void gemma4_mtp_context(const Pass& ps, const Gemma4MtpBlock& b) {
   const RowView& rv = ps.v;
-  auto* s = ps.s;
-  const auto& head = block<HeadBlock>(s->m, b.target_head);
+  const auto& head = block<HeadBlock>(ps.s->m, b.target_head);
   const int H = b.target_hidden, R = ps.rows;
-  const int sel = ps.round ? kPosStart : kPosPosition;
   cudaStream_t st = rv.L.st;
   if (residual16(ps)) rmsnorm(x16_of(rv), H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
   else rmsnorm(rv.b.x, H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
-  if (!ps.round && s->pass_snap > 0 && s->ring_snap) {  // as mtp_context: h[pass_snap - 1] before hring_put
-    const int snap_row = s->pass_snap - s->position;
-    const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(H)
-                                     : rv.b.mhn + size_t(snap_row - 1) * size_t(H);
-    CK(cudaMemcpyAsync(s->ring_snap, src, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-  }
-  hring_put(s->P, sel, ps.round, rv.b.mhn, H, R, s->ring, H, st);
+  put_context_ring(ps, rv.b.mhn, H);
 }
 
 // After a pass: each row's h = fc([fc_norm_i(tap_i)]) into the ring, and the K/V of the positions base-1 ..
@@ -706,14 +715,7 @@ void eagle4_context(const Pass& ps, const Eagle4Block& b, bool) {
   const bf16* table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
   mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, table, rv.b.h, b.in_norm.w,
              b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, R, rv.b.mcat, st);
-  if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
-    // Capture h[pass_snap - 1] before hring_put overwrites the kHring-slot ring when end - pass_snap >= kHring.
-    const int snap_row = s->pass_snap - s->position;
-    const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(H)
-                                     : rv.b.mhn + size_t(snap_row - 1) * size_t(H);
-    CK(cudaMemcpyAsync(s->ring_snap, src, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-  }
-  hring_put(s->P, sel, ps.round, rv.b.mhn, H, R, s->ring, H, st);
+  put_context_ring(ps, rv.b.mhn, H);
   // q|k|v into act: in a prefill pass mcat and mhn sit in proj's slot (alloc_rows)
   const int n_in = a.n_in();
   gemm(rv.b.mcat, 2 * H, a.w_in, n_in, 2 * H, rv.b.act, n_in, R, false, L);
@@ -791,14 +793,7 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   const bf16* mtp_table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
   mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, mtp_table, rv.b.h, b.norm_emb.w,
              b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, R, rv.b.mcat, st);
-  if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
-    // Capture hidden[pass_snap - 1] before hring_put overwrites the kHring-slot ring when end - pass_snap >= kHring.
-    const int snap_row = s->pass_snap - s->position;
-    const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(H)
-                                     : rv.b.mhn + size_t(snap_row - 1) * size_t(H);
-    CK(cudaMemcpyAsync(s->ring_snap, src, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-  }
-  hring_put(s->P, sel, ps.round, rv.b.mhn, H, R, s->ring, H, st);
+  put_context_ring(ps, rv.b.mhn, H);
   gemm(rv.b.mcat, 2 * H, b.fc, H, 2 * H, rv.b.mx, H, R, false, L);
   norm_project(rv.b.mx, rv.b.h, rv.b.proj, rv.ld_proj, R, a.norm, a.w_in, a.n_in(), H, L, fused);
   attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
@@ -2140,13 +2135,7 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
   const float* feats = rv.b.feats + b.feats_offset;
   dspark_ctx_mix_norm(feats, rv.ld_feats, b.markov_ctx_mix, b.markov_ctx_norm.w, b.markov_ctx_norm.eps, b.n_taps,
                       R, H, rv.b.cx, st);
-  if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
-    const int snap_row = s->pass_snap - s->position;
-    const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(H)
-                                     : rv.b.cx + size_t(snap_row - 1) * size_t(H);
-    CK(cudaMemcpyAsync(s->ring_snap, src, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-  }
-  hring_put(s->P, sel, ps.round, rv.b.cx, H, R, s->ring, H, st);
+  put_context_ring(ps, rv.b.cx, H);
 
   for (int j = 0; j < b.layers(); ++j) {
     const auto& l = block<DSparkLayer>(m, b.first_layer + j);
