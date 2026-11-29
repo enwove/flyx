@@ -72,7 +72,8 @@ class HybridPool {
   // A sequence's mailbox.  remove returns once no worker uses it.
   void add(HybridMailbox* box);
   void remove(HybridMailbox* box);
-  // A round launch: the workers watch the mailboxes until kAwakeMs past the last visit they started (or the launch).
+  // A round launch: the workers watch the mailboxes until twice the rounds' recent length past it (the time between
+  // launches, gaps of kRoundMaxMs or more not counted; at least kAwakeMs), and kAwakeMs past the last visit started.
   void wake();
   // Before expert pages change content or backing: no new visit is taken, the current one ends, and a visit rung and
   // not yet answered is refused; resume() lets the workers take visits again.
@@ -89,7 +90,7 @@ class HybridPool {
   void tune(volatile uint8_t* share, int start);
   HybridTuner::Stats tune_stats() const;
 
-  static constexpr int kAwakeMs = 50;
+  static constexpr int kAwakeMs = 50, kRoundMaxMs = 1000;
   static constexpr int kDefaultMaxThreads = 16;
 
  private:
@@ -136,6 +137,8 @@ class HybridPool {
   std::atomic<uint64_t> cursor_{0};    // (visit id << 32) | its next chunk
   std::atomic<bool> paused_{false}, stop_{false};
   std::atomic<int64_t> awake_until_{0};  // steady clock nanoseconds
+  std::atomic<int64_t> last_wake_ns_{0}, round_ns_{0};  // the last launch, and the rounds' recent length (wake)
+  void awake_at_least(int64_t until_ns);
   std::atomic<int> sleeping_{0};
   std::mutex sleep_mu_;
   std::condition_variable sleep_cv_;

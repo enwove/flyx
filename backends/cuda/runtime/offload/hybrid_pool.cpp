@@ -115,8 +115,24 @@ void HybridPool::remove(HybridMailbox* box) {
   next_box_ = 0;
 }
 
+void HybridPool::awake_at_least(int64_t until) {
+  int64_t was = awake_until_.load();
+  while (was < until && !awake_until_.compare_exchange_weak(was, until)) {
+  }
+}
+
 void HybridPool::wake() {
-  awake_until_.store(now_ns() + int64_t(kAwakeMs) * 1000000);
+  // Rounds launch back to back while a sequence decodes, so the time between launches is a round's.  The workers
+  // watch for twice the rounds' recent length past this launch: a narrow link's rounds outlast kAwakeMs (PCIe 3.0 x4:
+  // 104 ms plain, over 200 ms at width 3), and a visit late in one found the lead asleep, the GPU waiting its whole
+  // wait_us and then computing the pairs itself (29% of hand-offs late there at a 25% share, 3% at 50%).
+  const int64_t now = now_ns(), last = last_wake_ns_.exchange(now);
+  int64_t round = round_ns_.load(std::memory_order_relaxed);
+  if (last && now - last < int64_t(kRoundMaxMs) * 1000000) {
+    round = round ? (3 * round + (now - last)) / 4 : now - last;
+    round_ns_.store(round, std::memory_order_relaxed);
+  }
+  awake_at_least(now + std::max<int64_t>(int64_t(kAwakeMs) * 1000000, 2 * round));
   if (sleeping_.load()) {
     std::lock_guard lock(sleep_mu_);
     sleep_cv_.notify_all();
@@ -199,9 +215,8 @@ bool HybridPool::lead() {
     if (bell == b.seen) continue;
     next_box_ = (next_box_ + i + 1) % boxes_.size();
     b.seen = bell;
-    // Awake until kAwakeMs past the last visit, not only the round's launch: a round longer than that (a narrow link's,
-    // 130 ms at width 3) would otherwise find the workers asleep for its last visits.
-    awake_until_.store(now_ns() + int64_t(kAwakeMs) * 1000000);
+    // Awake until kAwakeMs past the last visit too, never shortening the launch's window (wake).
+    awake_at_least(now_ns() + int64_t(kAwakeMs) * 1000000);
     std::atomic_thread_fence(std::memory_order_acquire);  // the visit's contents after its doorbell
     // The box's last visit's wait, which the GPU recorded before it rang this one.
     if (share_ && b.gen && b.box->waited_gen == b.gen) {

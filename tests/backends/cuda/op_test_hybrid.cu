@@ -390,6 +390,52 @@ void hybrid_awake_case() {
             " ms answered, the slowest in " + std::to_string(worst_ms) + " ms (awake past the last visit)");
 }
 
+// Rounds longer than kAwakeMs (a narrow link's): launches 120 ms apart, then one visit 100 ms after the last launch,
+// past kAwakeMs from it and from any visit, is answered at once: the launch keeps the workers watching for twice the
+// rounds' length.  Before, the lead was asleep by then and answered only at its sleep's end, 150 ms later.
+void hybrid_long_round_case() {
+  constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_IQ2_XXS;
+  const int stride = cpu_gate_up_stride(dtype);
+  std::vector<uint8_t> payload(size_t(N) * (K / 256) * stride, 0x11);
+  std::vector<uint16_t> scales(size_t(N) * (K / 256), 0);
+  HybridPool pool(2, cpu_gate_up_isa());
+  for (auto [base, size] : {std::pair{static_cast<const uint8_t*>(payload.data()), payload.size()},
+                            std::pair{reinterpret_cast<const uint8_t*>(scales.data()), scales.size() * 2}}) {
+    const size_t pages = (size + 4095) / 4096;
+    pool.add_plane(base, pages, 4096);
+    for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, true);
+  }
+  HybridMailbox layout{};
+  const size_t bytes = hybrid_mailbox_layout(K, N, &layout);
+  void* mem = ::operator new(bytes, std::align_val_t(64));
+  std::memset(mem, 0, bytes);
+  auto* box = static_cast<HybridMailbox*>(mem);
+  box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+  box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
+  box->dtype = dtype, box->K = K, box->N = N, box->jobs = 1;
+  box->job[0].payload = uint64_t(uintptr_t(payload.data()));
+  box->job[0].scales = uint64_t(uintptr_t(scales.data()));
+  box->job[0].rows = 1;
+  pool.add(box);
+  using clock = std::chrono::steady_clock;
+  for (int launch = 0; launch < 3; ++launch) {
+    if (launch) std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    pool.wake();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  std::atomic_thread_fence(std::memory_order_release);
+  const auto rung = clock::now();
+  box->doorbell = 1;
+  while ((box->ticket & ~kHybridRefused) != 1 && clock::now() - rung < std::chrono::milliseconds(400))
+    std::this_thread::yield();
+  const double ms = std::chrono::duration<double, std::milli>(clock::now() - rung).count();
+  const bool answered = box->ticket == 1;
+  pool.remove(box);
+  ::operator delete(mem, std::align_val_t(64));
+  check(answered && ms < 40, "hybrid workers: rounds of 120 ms, a visit 100 ms after a launch answered in " +
+                                 std::to_string(ms) + " ms (awake for the rounds' length)");
+}
+
 }  // namespace
 
 void test_hybrid_gate_up() {
@@ -429,6 +475,7 @@ void test_hybrid_gate_up() {
           "hybrid_next_gen: 31-bit generations from 1, past 0x7fffffff back to 1, never their own refusal");
   }
   hybrid_awake_case();
+  hybrid_long_round_case();
   // How many candidates the CPU takes: a table by their count (a share's, or as measured), at most kHybridMaxJobs; a
   // round is recorded with the hybrid only where its table hands the CPU any.
   {
