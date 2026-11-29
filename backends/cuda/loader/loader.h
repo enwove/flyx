@@ -125,6 +125,13 @@ class WeightLoader {
                       const std::vector<RowOrder>& orders = {});
 
   std::vector<float> host_f32(int w) const;
+  // A matrix's per-tensor scale (a GGUF's NAME.scale beside NVFP4 or F8_E4M3 blocks: flyx_weight::scale2), which
+  // its values are read times; 1 when it has none (and for ModelOpt's NVFP4, whose scale2 the planes carry).
+  double scale_of(int w) const;
+  // Rows of ws (each in its order), decoded on the host and quantized on the device as they stream through the
+  // staging buffers: Q8_0 blocks at q8_payload / q8_scales (q kQ8), or NVFP4 planes at fq / fs / frs (kNvfp4).
+  void quantize_rows(const std::vector<int>& ws, const std::vector<RowOrder>& orders, DraftQuant q,
+                     uint8_t* q8_payload, uint16_t* q8_scales, uint8_t* fq, uint8_t* fs, float* frs);
   // A round's exact float32 values, sharing the row-major prefill matrix (or its slice) when bf16 holds them.
   RoundWeight round_weight(int w, const bf16* prefill);
   // A small control linear with exact float32 weights and activations in rounds for F32, F16 and F64 files.
@@ -152,6 +159,7 @@ class WeightLoader {
   std::unordered_map<int, float*> vecs_;     // 1D/small float vectors uploaded once (shared across loop passes)
   std::unordered_map<int, RoundWeight> round_weights_;  // one decision and upload across all loop passes
   std::map<std::vector<int>, Lin> lins_;     // stacked/single linears uploaded once (shared across loop passes)
+  std::map<std::vector<int>, std::string> mixed_;  // lin_stack's stacks of several formats, for finish()'s report
   std::unordered_map<int, ExpertMat> experts_;  // 3D expert tensors uploaded once (shared across loop passes)
   std::unique_ptr<PackedQuantScratch> packed_scratch_;
   std::unique_ptr<LoadStaging> staging_;     // destroyed before packed_scratch_ (syncs st before scratch frees)

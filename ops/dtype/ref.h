@@ -24,6 +24,15 @@ inline double bf16_to_double(uint16_t h) {
   return f;
 }
 
+// FP8 E4M3 decoding (OCP's E4M3FN: no infinities, 0x7F and 0xFF the NaN; GGML NVFP4's unsigned block scales have
+// a decoder of their own, ggml::value).
+inline double e4m3_to_double(uint8_t b) {
+  const int e = (b >> 3) & 0xF, m = b & 7;
+  if (e == 15 && m == 7) return (b & 0x80) ? -NAN : NAN;
+  const double v = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1 + m / 8.0) * std::ldexp(1.0, e - 7);
+  return (b & 0x80) ? -v : v;
+}
+
 // Element i of a stored tensor, as double (0 for types that are not numbers on their own).
 inline double load(const flyx_tensor_view* t, size_t i) {
   const auto* p = static_cast<const uint8_t*>(t->data);
@@ -48,7 +57,12 @@ inline double load(const flyx_tensor_view* t, size_t i) {
       std::memcpy(&d, p + 8 * i, 8);
       return d;
     }
-    default: return flyx_block_values(t->dtype) ? ggml::value(t->dtype, p, i) : 0.0;
+    // A GGUF's F8_E4M3 weights (their ".scale" applies on top) here, not as a case: with FMA, GCC builds a switch of
+    // one case more so that a sum of load()s rounds unlike linear()'s (tests/ops/sums_test.cpp).
+    default:
+      return t->dtype == FLYX_DT_F8E4M3       ? e4m3_to_double(p[i])
+             : flyx_block_values(t->dtype) ? ggml::value(t->dtype, p, i)
+                                           : 0.0;
   }
 }
 
@@ -69,12 +83,7 @@ inline void load_run(const flyx_tensor_view* t, size_t i, int n, double* out) {
   }
 }
 
-// FP8 E4M3 (no infinities) and E2M1 (NVFP4 element) decoding.
-inline double e4m3_to_double(uint8_t b) {
-  const int e = (b >> 3) & 0xF, m = b & 7;
-  const double v = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1 + m / 8.0) * std::ldexp(1.0, e - 7);
-  return (b & 0x80) ? -v : v;
-}
+// E2M1 (NVFP4 element) decoding.
 inline double e2m1_to_double(uint8_t code) {
   static const double mag[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
   return (code & 8) ? -mag[code & 7] : mag[code & 7];
@@ -258,7 +267,9 @@ inline void quantize_row_q8_0(const float* src, int K, int K_pad, uint8_t* paylo
     const float inv = d > 0.f ? 1.f / d : 0.f;
     scales[b] = dh_bits;
     for (int e = 0; e < 32; ++e) {
-      const int q = std::clamp(static_cast<int>(std::nearbyint(v[e] * inv)), -127, 127);
+      // A NaN (an F8_E4M3 weight's 0x7F / 0xFF code) has no integer: it becomes 0, the block's scale set by the rest.
+      const float x = std::nearbyint(v[e] * inv);
+      const int q = std::isnan(x) ? 0 : static_cast<int>(std::clamp(x, -127.f, 127.f));
       payload[32 * b + e] = static_cast<uint8_t>(static_cast<int8_t>(q));
     }
   }

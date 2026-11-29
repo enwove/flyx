@@ -5,6 +5,7 @@
 // stacked (q|k|v, gate|up, the GDN in-projection, every DFlash2 layer's
 // context k|v, DV's adapters on one input), norms as float.  Knows block
 // kinds, not models.
+#include "backends/common/target_stacks.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/ple_budget.h"
 
@@ -1054,41 +1055,55 @@ bool head_reads(const flyx_model_desc& d, int table) {
 
 enum class TargetQuant { kFloat, kNvfp4, kPacked };
 
-// Both preflight and the binder choose AUTO from the same resident target linears. A fixed stack (q|k|v,
-// gate|up or the GDN input) falls back to BF16 when only some members can stay in packed GGML blocks.
+TargetQuant linear_format(const flyx_model_desc& d, int w, bool packed_blocks) {
+  if (w < 0 || w >= d.n_weights || !d.weights[w].t) return TargetQuant::kFloat;
+  const auto& t = *d.weights[w].t;
+  if (t.dtype == FLYX_DT_NVFP4 || t.dtype == FLYX_DT_GGML_NVFP4) return TargetQuant::kNvfp4;
+  if (packed_blocks && (t.ndim == 2 || t.ndim == 3)) {
+    const int64_t k = t.shape[t.ndim - 1];
+    if (k > 0 && k <= INT_MAX && blocks_supported(t.dtype, int(k))) return TargetQuant::kPacked;
+  }
+  return TargetQuant::kFloat;
+}
+
+// The format WeightLoader::lin_stack holds a fixed stack (q|k|v, gate|up or the GDN input) in: that of most of its
+// weights (packed blocks, then NVFP4, on a tie), the others quantized into it.
+TargetQuant stack_format(const flyx_model_desc& d, const std::vector<int>& ws, bool packed_blocks) {
+  uint64_t weights_of[3] = {};
+  for (int w : ws) {
+    if (w < 0 || w >= d.n_weights || !d.weights[w].t) continue;
+    uint64_t n = 1;
+    for (int i = 0; i < d.weights[w].t->ndim; ++i) n *= uint64_t(d.weights[w].t->shape[i]);
+    weights_of[int(linear_format(d, w, packed_blocks))] += n;
+  }
+  const uint64_t packed = weights_of[int(TargetQuant::kPacked)], fp4 = weights_of[int(TargetQuant::kNvfp4)],
+                 dense = weights_of[int(TargetQuant::kFloat)];
+  if (packed + fp4 + dense == 0) return TargetQuant::kFloat;  // no weights: nothing held
+  return packed >= std::max(fp4, dense) ? TargetQuant::kPacked
+         : fp4 >= dense                    ? TargetQuant::kNvfp4
+                                           : TargetQuant::kFloat;
+}
+
+// Both preflight and the binder choose AUTO from the same resident target linears, a fixed stack in its format.
 TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_draft, bool packed_blocks) {
   TargetQuant result = TargetQuant::kFloat;
-  auto format = [&](int w) {
-    if (w < 0 || w >= d.n_weights || !d.weights[w].t) return TargetQuant::kFloat;
-    const auto& t = *d.weights[w].t;
-    if (t.dtype == FLYX_DT_NVFP4 || t.dtype == FLYX_DT_GGML_NVFP4) return TargetQuant::kNvfp4;
-    if (packed_blocks && (t.ndim == 2 || t.ndim == 3)) {
-      const int64_t k = t.shape[t.ndim - 1];
-      if (k > 0 && k <= INT_MAX && blocks_supported(t.dtype, int(k))) return TargetQuant::kPacked;
-    }
-    return TargetQuant::kFloat;
-  };
+  auto format = [&](int w) { return linear_format(d, w, packed_blocks); };
   auto saw = [&](TargetQuant q) {
     if (q == TargetQuant::kNvfp4 || result == TargetQuant::kFloat) result = q;
   };
   auto linears = [&](std::initializer_list<int> ws) {
     for (int w : ws) saw(format(w));
   };
-  auto stack = [&](std::initializer_list<int> ws) {
-    const auto q = format(*ws.begin());
-    if (std::all_of(ws.begin(), ws.end(), [&](int w) { return format(w) == q; })) saw(q);
-  };
+  auto stack = [&](std::initializer_list<int> ws) { saw(stack_format(d, ws, packed_blocks)); };
   for (int i = 0; i < d.n_blocks; ++i) {
     if (is_draft[size_t(i)]) continue;
     const auto& b = d.blocks[i];
+    flyx::backends::for_each_target_stack(b, stack);
     if (b.kind == FLYX_BLOCK_MLP) {
-      stack({b.mlp.gate, b.mlp.up});
       linears({b.mlp.down});
     } else if (b.kind == FLYX_BLOCK_ATTN) {
-      stack({b.attn.q, b.attn.k, b.attn.v});
       linears({b.attn.o});
     } else if (b.kind == FLYX_BLOCK_GDN) {
-      stack({b.gdn.qkv, b.gdn.z, b.gdn.b, b.gdn.a});
       linears({b.gdn.out});
     } else if (b.kind == FLYX_BLOCK_MOE) {
       const auto& e = b.moe;
@@ -1096,7 +1111,7 @@ TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_d
         linears({e.gate, e.up, e.down, e.router});
       else
         linears({e.gate_up, e.down, e.router});
-      if (e.has_shared) linears({e.shared_gate, e.shared_up, e.shared_down});
+      if (e.has_shared) linears({e.shared_down});
       if (e.loop_rank > 0) linears({e.loop_ctrl_down, e.loop_ctrl_gain, e.loop_ctrl_forget});
     } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
       // The binder splits q|gate|rel and loop gain|forget when their formats differ.
@@ -1664,6 +1679,19 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   uint64_t vision_gpu_bytes = 0;
   out->vision_device = resolve_vision_device(*desc, bo, free_vram, &vision_gpu_bytes, &is_vis);
 
+  // A target stack's members held in another format than their own: the stack's (stack_format).
+  std::vector<std::optional<TargetQuant>> held_as(static_cast<size_t>(nw));
+  for (int i = 0; i < desc->n_blocks; ++i) {
+    if (is_draft_blk[size_t(i)]) continue;
+    const auto& b = desc->blocks[i];
+    auto stack = [&](std::initializer_list<int> ws) {
+      const TargetQuant q = stack_format(*desc, ws, bo.packed_blocks);
+      for (int w : ws)
+        if (w >= 0 && w < nw && linear_format(*desc, w, bo.packed_blocks) != q) held_as[size_t(w)] = q;
+    };
+    flyx::backends::for_each_target_stack(b, stack);
+  }
+
   std::vector<char> is_expert(size_t(nw), 0);
   uint64_t dv_extra = 0, block_extra = 0, ple_bytes = 0, ple_tables = 0;
   bool file_backed = true;
@@ -1799,6 +1827,53 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     }
     return nel * sizeof(uint16_t);
   };
+  // The device bytes of a matrix quantized into a stack's format: Q8_0 beside packed blocks, NVFP4 beside NVFP4,
+  // bf16 beside floats.
+  auto held_bytes = [](const flyx_tensor_view& v, TargetQuant q) -> uint64_t {
+    const uint64_t R = uint64_t(v.shape[0]), K = uint64_t(v.shape[1]);
+    return q == TargetQuant::kPacked  ? R * K + R * (K / 32) * sizeof(uint16_t)
+           : q == TargetQuant::kNvfp4 ? R * K / 2 + R * K / 16 + R * sizeof(float)
+                                      : R * K * sizeof(uint16_t);
+  };
+  // A drafter's stack with an NVFP4 member among others is held as a target's is, in its stack's format whatever
+  // draft_weights asks (lin_stack_quant hands it to lin_stack): each member costs the same in either mode. (DSpark's
+  // layer stacks only members that agree, can_stack.)
+  auto drafter_stack_bytes = [&](const std::vector<int>& ws) -> std::optional<std::vector<uint64_t>> {
+    bool fp4 = false, other = false;
+    for (int w : ws) {
+      if (w < 0 || w >= nw || !desc->weights[w].t || desc->weights[w].t->ndim != 2) return std::nullopt;
+      (linear_format(*desc, w, bo.packed_blocks) == TargetQuant::kNvfp4 ? fp4 : other) = true;
+    }
+    if (!fp4 || !other) return std::nullopt;
+    const TargetQuant q = stack_format(*desc, ws, bo.packed_blocks);
+    std::vector<uint64_t> bytes;
+    for (int w : ws) {
+      const flyx_tensor_view& v = *desc->weights[w].t;
+      bytes.push_back(linear_format(*desc, w, bo.packed_blocks) == q ? tensor_dev_bytes(&v, true, DraftQuant::kNone)
+                                                                     : held_bytes(v, q));
+    }
+    return bytes;
+  };
+  std::vector<std::optional<uint64_t>> drafter_held(static_cast<size_t>(nw));
+  auto drafter_stack = [&](const std::vector<int>& ws) {
+    if (const auto bytes = drafter_stack_bytes(ws))
+      for (size_t j = 0; j < ws.size(); ++j) drafter_held[size_t(ws[j])] = (*bytes)[j];
+  };
+  for (int i = 0; i < desc->n_blocks; ++i) {
+    if (!is_draft_blk[size_t(i)]) continue;
+    const auto& b = desc->blocks[i];
+    flyx::backends::for_each_target_stack(b, [&](std::initializer_list<int> ws) { drafter_stack(ws); });
+    if (b.kind == FLYX_BLOCK_DFLASH2_LAYER) {
+      drafter_stack({b.dflash2_layer.q, b.dflash2_layer.k, b.dflash2_layer.v});
+      drafter_stack({b.dflash2_layer.gate, b.dflash2_layer.up});
+    } else if (b.kind == FLYX_BLOCK_DSPINE_LAYER) {
+      drafter_stack({b.dspine_layer.q, b.dspine_layer.k, b.dspine_layer.v});
+      drafter_stack({b.dspine_layer.gate, b.dspine_layer.up});
+    } else if (b.kind == FLYX_BLOCK_EAGLE4) {
+      drafter_stack({b.eagle4.q, b.eagle4.k, b.eagle4.v});
+      drafter_stack({b.eagle4.gate, b.eagle4.up});
+    }
+  }
 
   uint64_t target_bytes = 0, dv_bytes = dv_extra, cur_draft_bytes = 0, nvfp4_draft_bytes = 0;
   const bool compact = bo.draft_weights == interfaces::DraftWeightsMode::kNvfp4;
@@ -1807,20 +1882,29 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     if (!v || is_vis[size_t(i)]) continue;
     if (is_expert[size_t(i)]) {
       target_bytes = size_add(target_bytes, expert_layout(desc->weights[i], bo.packed_blocks).bytes());
+    } else if (is_drafter[size_t(i)] && drafter_held[size_t(i)]) {
+      cur_draft_bytes += *drafter_held[size_t(i)];
+      nvfp4_draft_bytes += *drafter_held[size_t(i)];
     } else if (is_drafter[size_t(i)]) {
       const auto quant = linear_quant[size_t(i)];
       cur_draft_bytes += tensor_dev_bytes(v, quant.has_value(), quant.value_or(DraftQuant::kNone), compact);
       nvfp4_draft_bytes += tensor_dev_bytes(v, quant.has_value(), DraftQuant::kNvfp4, true);
     } else if (is_dv_w[size_t(i)]) {
       dv_bytes += tensor_dev_bytes(v, false, DraftQuant::kNone);
+    } else if (const auto held = held_as[size_t(i)]; held && v->ndim == 2) {
+      target_bytes += held_bytes(*v, *held);
     } else if (!is_host_embed[size_t(i)]) {
       target_bytes += tensor_dev_bytes(v, v->ndim == 2, DraftQuant::kNone);
     }
   }
-  for (int w : dflash_ctx_ws) {
-    if (w < 0 || w >= nw || !desc->weights[w].t) continue;
-    cur_draft_bytes += tensor_dev_bytes(desc->weights[w].t, true, *linear_quant[size_t(w)], compact);
-    nvfp4_draft_bytes += tensor_dev_bytes(desc->weights[w].t, true, DraftQuant::kNvfp4, true);
+  if (const auto held = drafter_stack_bytes(dflash_ctx_ws)) {  // the context k|v stack, as the layers' above
+    for (uint64_t bytes : *held) cur_draft_bytes += bytes, nvfp4_draft_bytes += bytes;
+  } else {
+    for (int w : dflash_ctx_ws) {
+      if (w < 0 || w >= nw || !desc->weights[w].t) continue;
+      cur_draft_bytes += tensor_dev_bytes(desc->weights[w].t, true, *linear_quant[size_t(w)], compact);
+      nvfp4_draft_bytes += tensor_dev_bytes(desc->weights[w].t, true, DraftQuant::kNvfp4, true);
+    }
   }
   for (int i = 0; i < desc->n_states; ++i) {
     const flyx_state& state = desc->states[i];

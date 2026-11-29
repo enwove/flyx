@@ -26,6 +26,7 @@
 
 #include "backends/common/snapshot_format.h"
 #include "backends/common/packed_rows.h"
+#include "backends/common/target_stacks.h"
 #include "flyx/backend_abi.h"
 #include "ops/ops.h"
 #include "ops/ple/ref.h"
@@ -1822,6 +1823,60 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         }
       }
     }
+    // The CUDA backend's WeightLoader::lin_stack holds a target's stack (backends/common/target_stacks.h) of several
+    // formats in the format of most of its weights and quantizes the others into it at load: Q8_0 from their bf16
+    // values beside GGML blocks (taking the stack's 8-bit or binary16 inputs), NVFP4 planes of their own rows' scales
+    // beside NVFP4 ones (bf16 inputs, NVFP4 in long passes as the model's NVFP4 weights take them), all of it bf16
+    // beside floats.  The reference reads those members so.  (MTP's layer is a drafter's: its weights stay exact.)
+    enum class Held { kQ8, kNvfp4, kBf16 };
+    struct HeldAs {
+      Held as;
+      bool q8 = false, a4 = false;  // the inputs it takes: the stack's
+    };
+    std::unordered_map<int, HeldAs> held;
+    {
+      enum Form { kBlocks, kFp4, kFloat };
+      auto form = [&](int w) {
+        const int dt = desc->weights[w].t->dtype;
+        if (dt == FLYX_DT_NVFP4 || dt == FLYX_DT_GGML_NVFP4) return kFp4;
+        return flyx_block_values(dt) != 0 ? kBlocks : kFloat;
+      };
+      std::unordered_set<int> drafting;
+      for (const flyx_block& b : m->blocks)
+        if (b.kind == FLYX_BLOCK_MTP) drafting.insert({b.mtp.attn, b.mtp.mlp});
+      auto stack = [&](std::initializer_list<int> ws) {
+        size_t weights_of[3] = {};
+        for (int w : ws) {
+          if (w < 0 || w >= desc->n_weights || !desc->weights[w].t || desc->weights[w].t->ndim != 2) return;
+          weights_of[form(w)] += size_t(desc->weights[w].t->shape[0]) * size_t(desc->weights[w].t->shape[1]);
+        }
+        const Form major = weights_of[kBlocks] >= std::max(weights_of[kFp4], weights_of[kFloat]) ? kBlocks
+                           : weights_of[kFp4] >= weights_of[kFloat]                                ? kFp4
+                                                                                                   : kFloat;
+        bool q8 = false, a4 = false, mixed = false;
+        int first = -1;
+        for (int w : ws) {
+          mixed = mixed || form(w) != major;
+          if (form(w) == major && first < 0) first = w;
+          a4 = a4 || desc->weights[w].activations == FLYX_ACT_NVFP4;
+        }
+        if (!mixed) return;
+        q8 = desc->weights[first].activations == FLYX_ACT_Q8;
+        for (int w : ws)
+          if (major == kFloat || form(w) != major)
+            held[w] = {major == kBlocks ? Held::kQ8 : major == kFp4 ? Held::kNvfp4 : Held::kBf16, q8,
+                       major == kFp4 && a4};
+      };
+      for (int i = 0; i < desc->n_blocks; ++i) {
+        const flyx_block& b = desc->blocks[i];
+        if (!drafting.count(i)) flyx::backends::for_each_target_stack(b, stack);
+      }
+    }
+    // The vision stem's matrices the CUDA backend reads as float32 (patch embedding, position table), not bf16.
+    std::unordered_set<int> vision_f32;
+    for (const flyx_block& b : m->blocks)
+      if (b.kind == FLYX_BLOCK_VISION_STEM)
+        vision_f32.insert({b.vision_stem.patch_w, b.vision_stem.patch_w2, b.vision_stem.pos_w});
     std::unordered_set<int> lookup_tables;
     for (const auto& b : m->blocks)
       if (b.kind == FLYX_BLOCK_PLE) lookup_tables.insert(b.ple.table);
@@ -1839,7 +1894,9 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // GGML's NVFP4 is a block type in the file and an NVFP4 weight in what it takes.
       const bool ggml_fp4 = dt == FLYX_DT_GGML_NVFP4;
       const bool blocks = flyx_block_values(dt) != 0 && !ggml_fp4, nvfp4 = dt == FLYX_DT_NVFP4 || ggml_fp4;
-      const bool floats = dt == FLYX_DT_BF16 || dt == FLYX_DT_F16 || dt == FLYX_DT_F32;
+      // F8_E4M3: a GGUF's FP8 matrices, their ".scale" (scale2) applied below
+      const bool floats = dt == FLYX_DT_BF16 || dt == FLYX_DT_F16 || dt == FLYX_DT_F32 || dt == FLYX_DT_F64 ||
+                          dt == FLYX_DT_F8E4M3;
       if (!blocks && !nvfp4 && !floats) {
         m->W.push_back(w.t);
         continue;
@@ -1859,6 +1916,40 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           for (size_t e = 0; e < E; ++e) {
             const double g = flyx::ops::load(w.scale2, e);
             for (size_t j = 0; j < slice; ++j) (*data)[e * slice + j] *= g;
+          }
+        }
+      }
+      // An F8_E4M3 matrix is held as bf16 there (each value times its scale, rounded once), but where it is read as
+      // float32: a vector, the vision stem's float32 matrices, a vision linear quantized at load from float32 rows.
+      // An expert stack keeps its codes exact in bf16, its scale applied after the float32 product (moe.cu).
+      if (dt == FLYX_DT_F8E4M3 && w.t->ndim == 2 && !vision_f32.count(i) && !vision_lin_w.count(i))
+        for (double& x : *data) x = flyx::ops::round_bf16(x);
+      const auto stacked = held.find(i);
+      if (stacked != held.end()) {
+        const int N = int(w.t->shape[0]), K = int(w.t->shape[1]);
+        if ((stacked->second.as == Held::kQ8 && K % 32) || (stacked->second.as == Held::kNvfp4 && K % 64))
+          throw std::runtime_error(std::string(w.t->name) + ": a stack member its stack's groups do not divide");
+        std::vector<float> row_f(static_cast<size_t>(K));
+        for (int r = 0; r < N; ++r) {
+          double* row = data->data() + size_t(r) * K;
+          for (int k = 0; k < K; ++k) row_f[size_t(k)] = static_cast<float>(flyx::ops::round_bf16(row[k]));
+          if (stacked->second.as == Held::kQ8) {
+            std::vector<uint8_t> payload(static_cast<size_t>(K));
+            std::vector<uint16_t> scales(static_cast<size_t>(K / 32));
+            flyx::ops::quantize_row_q8_0(row_f.data(), K, K, payload.data(), scales.data());
+            for (int k = 0; k < K; ++k)
+              row[k] = flyx::ops::ggml::half(scales[size_t(k / 32)]) * double(static_cast<int8_t>(payload[size_t(k)]));
+          } else if (stacked->second.as == Held::kNvfp4) {
+            std::vector<uint8_t> q(static_cast<size_t>(K / 2)), sc(static_cast<size_t>(K / 16));
+            float rs = 1.f;
+            flyx::ops::quantize_row_nvfp4(row_f.data(), K, K, q.data(), sc.data(), &rs);
+            for (int k = 0; k < K; ++k) {
+              const uint8_t byte = q[size_t(k / 2)];
+              row[k] = flyx::ops::e2m1_to_double((k & 1) ? (byte >> 4) : (byte & 0xF)) *
+                       flyx::ops::e4m3_to_double(sc[size_t(k / 16)]) * double(rs);
+            }
+          } else {
+            for (int k = 0; k < K; ++k) row[k] = row_f[size_t(k)];
           }
         }
       }
@@ -1901,10 +1992,18 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       v->data = data->data();
       v->nbytes = data->size() * sizeof(double);
       m->W.push_back(v.get());
-      if (blocks) m->a16h.insert(v.get());
-      if (nvfp4 || q_fp4) m->a16.insert(v.get());
-      if ((blocks && w.activations == FLYX_ACT_Q8) || q_q8) m->q8.insert(v.get());
-      if (nvfp4 && w.activations == FLYX_ACT_NVFP4) m->a4.insert(v.get());
+      if (stacked != held.end()) {
+        const HeldAs& h = stacked->second;
+        if (h.as == Held::kQ8) m->a16h.insert(v.get());
+        if (h.as == Held::kQ8 && h.q8) m->q8.insert(v.get());
+        if (h.as == Held::kNvfp4) m->a16.insert(v.get());
+        if (h.as == Held::kNvfp4 && h.a4) m->a4.insert(v.get());
+      } else {
+        if (blocks) m->a16h.insert(v.get());
+        if (nvfp4 || q_fp4) m->a16.insert(v.get());
+        if ((blocks && w.activations == FLYX_ACT_Q8) || q_q8) m->q8.insert(v.get());
+        if (nvfp4 && w.activations == FLYX_ACT_NVFP4) m->a4.insert(v.get());
+      }
       m->owned.push_back(std::move(data));
       m->owned_views.push_back(std::move(v));
     }

@@ -219,6 +219,7 @@ int dtype_of(uint32_t ggml_type) {
     case 39: return FLYX_DT_GGML_MXFP4;
     case 40: return FLYX_DT_GGML_NVFP4;
     case 42: return FLYX_DT_GGML_Q2_0;
+    case 43: return FLYX_DT_F8E4M3;  // F8_E4M3, its NAME.scale (float32 [1]) beside it
     default: return -1;
   }
 }
