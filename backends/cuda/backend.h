@@ -177,21 +177,22 @@ struct BackendOptions {
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
   // The CPU cold-expert path's own kernels (weight-offload.md): NVFP4 on bfloat16 inputs (AVX512_BF16) or with a whole
-  // block decoded at once (AVX-512 F), Q8_0 on 8-bit inputs (AVX-512 VNNI); off keeps the PR's kernels.
-  bool expert_cpu_kernels = false;
+  // block decoded at once (AVX-512 F), Q8_0 on 8-bit inputs (AVX-512 VNNI); 0 keeps the generic cold dots.  The four
+  // expert_cpu_* options are on by default: they apply only where the CPU path runs.
+  bool expert_cpu_kernels = true;
   // The CPU cold-expert path places each layer's resident experts from the local decode profile at load (expert_profile
   // names its folder): 1 within each layer's count, 2 the layers' counts from it too (the uniform split's bytes, by
-  // routes a byte), 3 the same by routes (the fewest bytes the CPU reads); 0
-  // keeps the path's own placement (IDs in order, then prompt routes between sessions).
-  int expert_cpu_profile = 0;
+  // routes a byte), 3 (the default) the same by routes (the fewest bytes the CPU reads); 0 keeps the path's own
+  // placement (IDs in order, then prompt routes between sessions).
+  int expert_cpu_profile = 3;
   // The CPU cold-expert path's own workers (cold_pool.h): a visit's gate|up and down in one batch of small tasks the
   // threads claim, spinning spin_us after a batch before they sleep; expert_threads sets their number (0: the physical
-  // cores within the affinity and a CPU quota).  Off keeps RowPool.
-  bool expert_cpu_pool = false;
+  // cores within the affinity and a CPU quota).  0 keeps RowPool.
+  bool expert_cpu_pool = true;
   int expert_cpu_spin_us = 2000;
   // The CPU cold-expert path queues a visit's weighted sum before the CPU computes, the sum waiting on the GPU for the
   // host's word that the CPU's rows are written, so no launch stands between the CPU's end and the sum.
-  bool expert_cpu_handoff = false;
+  bool expert_cpu_handoff = true;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
   // off).  share: the percent of a visit's host experts the CPU takes (-1: the measured crossover); threads: its
   // workers (0: the cores but one); wait_us: how long a round waits for them before computing those experts itself.
