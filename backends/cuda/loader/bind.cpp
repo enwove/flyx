@@ -891,13 +891,14 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm) {
          "an MoE block names its gate and up fused or apart, one way");
   const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
   // Gate and up apart with per-expert scales of their own (GGML's NVFP4 experts), stacked into one GEMM: under
-  // gate's, each expert's weight times up's over gate's, as SiLU(gate) up and GELU(gate) up are linear in up.
+  // gate's, each expert's routed weight times up's over gate's, as SiLU(gate) up and GELU(gate) up are linear in up.
+  // Not with biases, which the ratio would scale too: up's before the activation, down's inside w (down + b).
   std::vector<float> up_over_gate;
   if (b.gate_up < 0 && b.separate_gate_up == 0) {
     const std::vector<float> sg = L.expert_scales(b.gate), su = L.expert_scales(b.up);
     if (sg != su) {
-      expect((b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_GELU_TANH) && b.gate_b < 0 && b.up_b < 0,
-             "an MoE block's gate and up with scales apart, under an activation not linear in up");
+      expect((b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_GELU_TANH) && b.gate_b < 0 && b.up_b < 0 && b.down_b < 0,
+             "an MoE block's gate and up with scales apart, under an activation not linear in up or with biases");
       up_over_gate.resize(E);
       for (size_t e = 0; e < E; ++e) {
         expect(sg[e] > 0.f && std::isfinite(su[e] / sg[e]), "an MoE block's gate scale is not positive");
