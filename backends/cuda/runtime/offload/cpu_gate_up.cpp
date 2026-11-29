@@ -1,9 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The rounds' gate|up of a cold expert on the CPU with the GPU's bits (cpu_gate_up.h).  A weight row is decoded once
-// into its 8-bit codes and its groups' factors exactly as the GPU's unit_codes and unit_factors give them
-// (gemm_blocks_types.cuh: ggml's codebook magnitudes, their signs, and 0.125 d (2 s + 1) or 0.25 d (2 s + 1)), then
-// every input row takes the integer products of its groups, the 32 lanes' fused multiply-adds in ascending K, and the
-// warp's tree of sums.
+// The round's raw gate and up projections (cpu_gate_up.h). The scalar implementation decodes one weight row at a
+// time. SIMD decodes eight dp4a groups together and reuses the resulting block for a tile of input rows.
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
 
 #include <algorithm>
@@ -21,9 +18,11 @@
 #include <intrin.h>
 #endif
 #if defined(_MSC_VER) && !defined(__clang__)
+#define FLYX_GU_INLINE __forceinline
 #define FLYX_GU_AVX2
 #define FLYX_GU_VNNI
 #else
+#define FLYX_GU_INLINE __attribute__((always_inline)) inline
 #define FLYX_GU_AVX2 __attribute__((target("avx2,fma")))
 #define FLYX_GU_VNNI __attribute__((target("avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")))
 #endif
@@ -200,109 +199,294 @@ void rows_scalar(const CpuGateUpJob& job, const int8_t* codes, const float* f0, 
 }
 
 #ifdef FLYX_GU_X86
-// The products' sums of four groups' 8 lanes (lane k: weights 4 k .. 4 k + 3): [sums of weights 0..15 | 16..31].
-FLYX_GU_AVX2 inline __m256i halves_of_four(__m256i a, __m256i b, __m256i c, __m256i d) {
-  return _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
+// Transpose four 8-byte words of each activation group across the eight groups in a block.
+// A codebook lookup then fills eight independent warp lanes, and all rows reuse it.
+// Bias the signed weight by 64 so both dot instructions take an unsigned first operand.
+// Even IQ3_XXS (largest magnitude 62) fits: maddubs' two-product int16 sums cannot saturate.
+struct alignas(64) InputBlock {
+  uint64_t words[4][8];
+  int correction[2][8];
+};
+
+void pack_input(InputBlock& block, const int8_t* x, bool sub16) {
+  for (int g = 0; g < 8; ++g) {
+    for (int half = 0; half < 2; ++half) {
+      const int8_t* v = x + 32 * g + 16 * half;
+      int sum = 0;
+      for (int i = 0; i < 16; ++i) sum += v[i];
+      block.correction[half][g] = 64 * sum;
+      for (int j = 0; j < 2; ++j) std::memcpy(&block.words[2 * half + j][g], v + 8 * j, 8);
+    }
+    if (!sub16) block.correction[0][g] += block.correction[1][g];
+  }
 }
 
-// The lanes' accumulation and tree with eight lanes a vector (lanes 8 q .. 8 q + 7 in acc[q]), after the integer
-// sums: dot0 (and dot1) a group, padded with zeros to a whole number of 32 groups, as are dxf0 and dxf1.
-FLYX_GU_AVX2 float lanes_avx2(const int* dot0, const int* dot1, const float* dxf0, const float* dxf1, int padded,
-                              bool sub16) {
-  __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
-  for (int j = 0; j < padded; j += kLanes)
-    for (int q = 0; q < 4; ++q) {
-      const int u = j + 8 * q;
-      const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dot0 + u));
-      acc[q] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a), _mm256_loadu_ps(dxf0 + u), acc[q]);
-      if (sub16) {
-        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dot1 + u));
-        acc[q] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(b), _mm256_loadu_ps(dxf1 + u), acc[q]);
+struct alignas(64) WeightBlock {
+  uint64_t words[4][8];
+  __m256 f0, f1;
+};
+
+FLYX_GU_AVX2 inline __m256i bytes8(const uint8_t* p) {
+  return _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)));
+}
+FLYX_GU_AVX2 inline __m256i load8(const uint8_t* p) {
+  return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+}
+FLYX_GU_AVX2 inline __m256i field(__m256i v, int shift, unsigned mask) {
+  return _mm256_and_si256(_mm256_srli_epi32(v, shift), _mm256_set1_epi32(mask));
+}
+
+// Lo and hi are the two consecutive words belonging to each group in the interleaved formats.
+FLYX_GU_AVX2 inline void deinterleave(const uint8_t* p, __m256i& lo, __m256i& hi) {
+  __m256i a = load8(p), b = load8(p + 32);
+  __m256i i = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+  a = _mm256_permutevar8x32_epi32(a, i);
+  b = _mm256_permutevar8x32_epi32(b, i);
+  lo = _mm256_permute2x128_si256(a, b, 0x20);
+  hi = _mm256_permute2x128_si256(a, b, 0x31);
+}
+
+template <int Type>
+FLYX_GU_AVX2 void lookup4(uint64_t* out, __m128i index, __m128i second, __m128i sign, const uint64_t* grid) {
+  __m256i w;
+  if constexpr (Type == FLYX_DT_GGML_IQ3_XXS) {
+    const auto a = _mm_i32gather_epi32(reinterpret_cast<const int*>(iq3xxs_grid), index, 4);
+    const auto b = _mm_i32gather_epi32(reinterpret_cast<const int*>(iq3xxs_grid), second, 4);
+    w = _mm256_set_m128i(_mm_unpackhi_epi32(a, b), _mm_unpacklo_epi32(a, b));
+  } else {
+    w = _mm256_i32gather_epi64(reinterpret_cast<const long long*>(grid), index, 8);
+  }
+  if constexpr (Type == FLYX_DT_GGML_IQ1_S) {
+    const auto down = _mm256_cvtepi32_epi64(sign);
+    w = _mm256_sub_epi8(w, _mm256_and_si256(down, _mm256_set1_epi8(2)));
+  } else {
+    const uint64_t* table = Type == FLYX_DT_GGML_IQ2_S ? sign_bytes().data() : ksigns64;
+    const auto s = _mm256_i32gather_epi64(reinterpret_cast<const long long*>(table), sign, 8);
+    w = _mm256_sub_epi8(_mm256_xor_si256(w, s), s);
+  }
+  _mm256_store_si256(reinterpret_cast<__m256i*>(out), _mm256_add_epi8(w, _mm256_set1_epi8(64)));
+}
+
+template <int Type>
+FLYX_GU_VNNI void lookup8(uint64_t* out, __m256i index, __m256i second, __m256i sign, const uint64_t* grid) {
+  __m512i w;
+  if constexpr (Type == FLYX_DT_GGML_IQ3_XXS) {
+    const auto i = _mm512_or_si512(_mm512_cvtepu32_epi64(index), _mm512_slli_epi64(_mm512_cvtepu32_epi64(second), 32));
+    w = _mm512_i32gather_epi32(i, iq3xxs_grid, 4);
+  } else {
+    w = _mm512_i32gather_epi64(index, grid, 8);
+  }
+  uint64_t bits = uint64_t(_mm_cvtsi128_si64(_mm256_cvtepi32_epi8(sign)));
+  if constexpr (Type == FLYX_DT_GGML_IQ1_S) {
+    w = _mm512_mask_sub_epi8(w, bits, w, _mm512_set1_epi8(2));
+  } else {
+    if constexpr (Type != FLYX_DT_GGML_IQ2_S) {
+      // ksigns appends the parity of the low seven bits as the high bit of each byte.
+      uint64_t parity = bits ^ (bits << 4);
+      parity ^= parity << 2;
+      parity ^= parity << 1;
+      bits |= parity & 0x8080808080808080ull;
+    }
+    w = _mm512_mask_sub_epi8(w, bits, _mm512_setzero_si512(), w);
+  }
+  _mm512_store_si512(out, _mm512_add_epi8(w, _mm512_set1_epi8(64)));
+}
+
+template <int Type, bool Vnni>
+FLYX_GU_AVX2 FLYX_GU_INLINE void unpack(const uint8_t* p, float d, WeightBlock& w) {
+  __m256i lo{}, hi{}, extra{}, signs{}, scale;
+  const uint64_t* grid = nullptr;
+  if constexpr (Type == FLYX_DT_GGML_IQ1_S) {
+    lo = load8(p);
+    extra = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32)));
+    scale = field(extra, 12, 7);
+    // The two IQ1 codebooks differ by 2 in every byte. Keep only the +1 table in the SIMD working set.
+    grid = iq1_codes()[0].data();
+  } else if constexpr (Type == FLYX_DT_GGML_IQ2_S) {
+    lo = load8(p);
+    extra = bytes8(p + 64);
+    signs = load8(p + 32);
+    scale = bytes8(p + 72);
+    grid = iq2s_grid;
+  } else {
+    deinterleave(p, lo, hi);
+    if constexpr (Type == FLYX_DT_GGML_IQ2_XS) {
+      scale = bytes8(p + 64);
+      grid = iq2xs_grid;
+    } else {
+      signs = Type == FLYX_DT_GGML_IQ2_XXS ? hi : load8(p + 64);
+      scale = field(signs, 28, 15);
+      grid = iq2xxs_grid;
+    }
+  }
+  const auto base = _mm256_set1_ps(d * (Type == FLYX_DT_GGML_IQ3_XXS ? 0.25f : 0.125f));
+  const auto one = _mm256_set1_epi32(1);
+  if constexpr (Type == FLYX_DT_GGML_IQ2_XS || Type == FLYX_DT_GGML_IQ2_S) {
+    auto high = _mm256_or_si256(_mm256_slli_epi32(field(scale, 4, 15), 1), one);
+    w.f1 = _mm256_mul_ps(base, _mm256_cvtepi32_ps(high));
+    scale = field(scale, 0, 15);
+  }
+  w.f0 = _mm256_mul_ps(base, _mm256_cvtepi32_ps(_mm256_or_si256(_mm256_slli_epi32(scale, 1), one)));
+  for (int j = 0; j < 4; ++j) {
+    __m256i i, second{}, sign{};
+    if constexpr (Type == FLYX_DT_GGML_IQ1_S) {
+      i = _mm256_or_si256(field(lo, 8 * j, 255), _mm256_slli_epi32(field(extra, 3 * j, 7), 8));
+      sign = _mm256_sub_epi32(_mm256_setzero_si256(), field(extra, 15, 1));
+    } else if constexpr (Type == FLYX_DT_GGML_IQ2_S) {
+      i = _mm256_or_si256(field(lo, 8 * j, 255), _mm256_slli_epi32(field(extra, 2 * j, 3), 8));
+      sign = field(signs, 8 * j, 255);
+    } else if constexpr (Type == FLYX_DT_GGML_IQ2_XXS) {
+      i = field(lo, 8 * j, 255);
+      sign = field(signs, 7 * j, 127);
+    } else {
+      const auto pair = j < 2 ? lo : hi;
+      const int shift = 16 * (j % 2);
+      if constexpr (Type == FLYX_DT_GGML_IQ2_XS) {
+        i = field(pair, shift, 511);
+        sign = field(pair, shift + 9, 127);
+      } else {
+        i = field(pair, shift, 255);
+        second = field(pair, shift + 8, 255);
+        sign = field(signs, 7 * j, 127);
       }
     }
+    if constexpr (Vnni) lookup8<Type>(w.words[j], i, second, sign, grid);
+    else {
+      lookup4<Type>(w.words[j], _mm256_castsi256_si128(i), _mm256_castsi256_si128(second),
+                    _mm256_castsi256_si128(sign), grid);
+      lookup4<Type>(w.words[j] + 4, _mm256_extracti128_si256(i, 1), _mm256_extracti128_si256(second, 1),
+                    _mm256_extracti128_si256(sign, 1), grid);
+    }
+  }
+}
+
+template <int Words>
+FLYX_GU_VNNI inline __m256i dot_vnni(const WeightBlock& w, const InputBlock& x, int h) {
+  __m512i s = _mm512_setzero_si512();
+  for (int j = 2 * h; j < 2 * h + Words; ++j)
+    s = _mm512_dpbusd_epi32(s, _mm512_load_si512(w.words[j]), _mm512_load_si512(x.words[j]));
+  return _mm256_sub_epi32(_mm512_cvtepi64_epi32(_mm512_add_epi32(s, _mm512_srli_epi64(s, 32))),
+                          _mm256_load_si256(reinterpret_cast<const __m256i*>(x.correction[h])));
+}
+
+template <int Words>
+FLYX_GU_AVX2 inline __m256i dot_avx2(const WeightBlock& w, const InputBlock& x, int h) {
+  __m256i part[2];
+  for (int q = 0; q < 2; ++q) {
+    __m256i s = _mm256_setzero_si256();
+    for (int j = 2 * h; j < 2 * h + Words; ++j) {
+      const auto a = _mm256_load_si256(reinterpret_cast<const __m256i*>(w.words[j] + 4 * q));
+      const auto b = _mm256_load_si256(reinterpret_cast<const __m256i*>(x.words[j] + 4 * q));
+      s = _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), _mm256_set1_epi16(1)));
+    }
+    part[q] = s;
+  }
+  const auto sums = _mm256_permute4x64_epi64(_mm256_hadd_epi32(part[0], part[1]), 0xd8);
+  return _mm256_sub_epi32(sums, _mm256_load_si256(reinterpret_cast<const __m256i*>(x.correction[h])));
+}
+
+using Accumulators = __m256[4];
+constexpr int kTileRows = 8;
+struct RowTile {
+  const InputBlock* inputs;
+  int rows;
+  const float* dx[kTileRows];
+  float* out[kTileRows];
+};
+using Compute = void (*)(const CpuGateUpJob&, const RowTile&, int, int, int);
+
+template <int Type, bool Vnni>
+FLYX_GU_AVX2 FLYX_GU_INLINE void compute_block(const uint8_t* p, float scale, const InputBlock* inputs,
+                                               const float* const* dx, int b, int rows, Accumulators* acc) {
+  WeightBlock weights;
+  unpack<Type, Vnni>(p, scale, weights);
+  for (int r = 0; r < rows; ++r) {
+    const auto& x = inputs[r];
+    constexpr bool split = Type == FLYX_DT_GGML_IQ2_S || Type == FLYX_DT_GGML_IQ2_XS;
+    constexpr int words = split ? 2 : 4;
+    const auto lo = Vnni ? dot_vnni<words>(weights, x, 0) : dot_avx2<words>(weights, x, 0);
+    __m256& a = acc[r][b % 4];
+    const __m256 d = _mm256_loadu_ps(dx[r] + 8 * b);
+    a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo), _mm256_mul_ps(d, weights.f0), a);
+    if constexpr (split) {
+      const auto hi = Vnni ? dot_vnni<2>(weights, x, 1) : dot_avx2<2>(weights, x, 1);
+      a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi), _mm256_mul_ps(d, weights.f1), a);
+    }
+  }
+}
+
+FLYX_GU_AVX2 float warp_sum(const __m256* acc) {
+  __m128 partial[4];
   for (int q = 0; q < 4; ++q) {
-    acc[q] = _mm256_add_ps(acc[q], _mm256_permute_ps(acc[q], 0xB1));                // xor 1
-    acc[q] = _mm256_add_ps(acc[q], _mm256_permute_ps(acc[q], 0x4E));                // xor 2
-    acc[q] = _mm256_add_ps(acc[q], _mm256_permute2f128_ps(acc[q], acc[q], 0x01));  // xor 4
+    auto v = _mm256_hadd_ps(acc[q], acc[q]);
+    v = _mm256_hadd_ps(v, v);
+    partial[q] = _mm_add_ss(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
   }
-  const __m256 sum = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));  // xor 8, then 16
-  return _mm256_cvtss_f32(sum);
+  return _mm_cvtss_f32(_mm_add_ss(_mm_add_ss(partial[0], partial[1]), _mm_add_ss(partial[2], partial[3])));
 }
 
-// The integer sums of one row's groups: groups 4 at a time, the products by maddubs (or VNNI's dpbusd) of |code| and
-// the input with the code's sign; every sum is exact, however it is formed.
-FLYX_GU_VNNI void sums_vnni(const int8_t* codes, const int8_t* x, int units, int* dot0, int* dot1, bool sub16) {
-  const __m512i zero = _mm512_setzero_si512();
-  for (int u = 0; u < units; u += 4) {
-    __m256i p[4];
-    for (int t = 0; t < 4; t += 2) {
-      if (u + t >= units) {
-        p[t] = p[t + 1] = _mm256_setzero_si256();
-        continue;
-      }
-      // A last odd group reads its own 32 bytes only (the inputs end there).
-      const __mmask64 bytes = u + t + 1 < units ? ~__mmask64(0) : __mmask64(0xFFFFFFFFull);
-      const __m512i c = _mm512_maskz_loadu_epi8(bytes, codes + 32 * (u + t));
-      const __m512i v = _mm512_maskz_loadu_epi8(bytes, x + 32 * (u + t));
-      const __m512i signed_v = _mm512_mask_sub_epi8(v, _mm512_movepi8_mask(c), zero, v);
-      const __m512i s = _mm512_dpbusd_epi32(zero, _mm512_abs_epi8(c), signed_v);
-      p[t] = _mm512_castsi512_si256(s);
-      p[t + 1] = u + t + 1 < units ? _mm512_extracti64x4_epi64(s, 1) : _mm256_setzero_si256();
+template <int Type, bool Vnni>
+FLYX_GU_AVX2 FLYX_GU_INLINE void columns(const CpuGateUpJob& job, const RowTile& tile, int first, int last, int stride) {
+  const int blocks = job.K / kBlock;
+  const auto& halves = half_floats();
+  for (int n = first; n < last; ++n) {
+    Accumulators acc[kTileRows];
+    for (int r = 0; r < tile.rows; ++r)
+      for (auto& a : acc[r]) a = _mm256_setzero_ps();
+    for (int b = 0; b < blocks; ++b) {
+      const size_t index = size_t(n) * blocks + b;
+      compute_block<Type, Vnni>(job.payload + index * stride, halves[job.scales[index]], tile.inputs + b * tile.rows,
+                                tile.dx, b, tile.rows, acc);
     }
-    const __m256i h = halves_of_four(p[0], p[1], p[2], p[3]);
-    if (sub16) {
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dot0 + u), _mm256_castsi256_si128(h));
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dot1 + u), _mm256_extracti128_si256(h, 1));
-    } else {
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dot0 + u),
-                       _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)));
-    }
+    for (int r = 0; r < tile.rows; ++r) tile.out[r][n] = warp_sum(acc[r]) * job.gain;
   }
 }
 
-FLYX_GU_AVX2 void sums_avx2(const int8_t* codes, const int8_t* x, int units, int* dot0, int* dot1, bool sub16) {
-  const __m256i ones = _mm256_set1_epi16(1);
-  for (int u = 0; u < units; u += 4) {
-    __m256i p[4];
-    for (int t = 0; t < 4; ++t) {
-      if (u + t >= units) {
-        p[t] = _mm256_setzero_si256();
-        continue;
-      }
-      const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes + 32 * (u + t)));
-      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + 32 * (u + t)));
-      p[t] = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(c, c), _mm256_sign_epi8(v, c)), ones);
-    }
-    const __m256i h = halves_of_four(p[0], p[1], p[2], p[3]);
-    if (sub16) {
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dot0 + u), _mm256_castsi256_si128(h));
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dot1 + u), _mm256_extracti128_si256(h, 1));
-    } else {
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dot0 + u),
-                       _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)));
-    }
+template <int Type>
+FLYX_GU_VNNI void compute_vnni(const CpuGateUpJob& job, const RowTile& tile, int first, int last, int stride) {
+  columns<Type, true>(job, tile, first, last, stride);
+}
+
+template <int Type>
+FLYX_GU_AVX2 void compute_avx2(const CpuGateUpJob& job, const RowTile& tile, int first, int last, int stride) {
+  columns<Type, false>(job, tile, first, last, stride);
+}
+
+template <int Type>
+Compute choose(CpuIsa isa) {
+  return isa == CpuIsa::avx512 ? compute_vnni<Type> : compute_avx2<Type>;
+}
+
+Compute compute_for(int dtype, CpuIsa isa) {
+  switch (dtype) {
+    case FLYX_DT_GGML_IQ1_S: return choose<FLYX_DT_GGML_IQ1_S>(isa);
+    case FLYX_DT_GGML_IQ2_XXS: return choose<FLYX_DT_GGML_IQ2_XXS>(isa);
+    case FLYX_DT_GGML_IQ2_XS: return choose<FLYX_DT_GGML_IQ2_XS>(isa);
+    case FLYX_DT_GGML_IQ2_S: return choose<FLYX_DT_GGML_IQ2_S>(isa);
+    case FLYX_DT_GGML_IQ3_XXS: return choose<FLYX_DT_GGML_IQ3_XXS>(isa);
+    default: return nullptr;
   }
 }
 
-template <bool Vnni>
-void rows_simd(const CpuGateUpJob& job, const int8_t* codes, const float* f0, const float* f1, int units, int column) {
+void rows_simd(const CpuGateUpJob& job, int first, int last, int stride, CpuIsa isa) {
+  // Bound the worker's scratch to 40 KiB even for K=32768.
+  constexpr int capacity = kMaxK / kBlock;
+  InputBlock inputs[capacity];
+  const int blocks = job.K / kBlock;
+  const int rows_per_tile = std::min(kTileRows, capacity / blocks);
+  const auto compute = compute_for(job.dtype, isa);
   const bool sub16 = sixteen(job.dtype);
-  const int padded = (units + kLanes - 1) / kLanes * kLanes;
-  alignas(64) int dot0[kMaxUnits + 4], dot1[kMaxUnits + 4];
-  alignas(64) float dxf0[kMaxUnits], dxf1[kMaxUnits];
-  for (int r = 0; r < job.rows; ++r) {
-    const size_t xr = size_t(job.x_rows ? job.x_rows[r] : r);
-    const int8_t* x = job.x + xr * job.K;
-    const float* dx = job.dx + xr * units;
-    if constexpr (Vnni) sums_vnni(codes, x, units, dot0, dot1, sub16);
-    else sums_avx2(codes, x, units, dot0, dot1, sub16);
-    for (int u = 0; u < units; ++u) {
-      dxf0[u] = dx[u] * f0[u];
-      dxf1[u] = dx[u] * f1[u];
+  for (int start = 0; start < job.rows; start += rows_per_tile) {
+    RowTile tile{inputs, std::min(job.rows - start, rows_per_tile), {}, {}};
+    for (int r = 0; r < tile.rows; ++r) {
+      const int src = job.x_rows ? job.x_rows[start + r] : start + r;
+      const int dst = job.out_rows ? job.out_rows[start + r] : start + r;
+      tile.dx[r] = job.dx + size_t(src) * blocks * kGroups;
+      tile.out[r] = job.out + size_t(dst) * job.ld_out;
+      for (int b = 0; b < blocks; ++b)
+        pack_input(inputs[b * tile.rows + r], job.x + size_t(src) * job.K + b * kBlock, sub16);
     }
-    for (int u = units; u < padded; ++u) dot0[u] = dot1[u] = 0, dxf0[u] = dxf1[u] = 0.f;
-    job.out[size_t(job.out_rows ? job.out_rows[r] : r) * job.ld_out + column] =
-        lanes_avx2(dot0, dot1, dxf0, dxf1, padded, sub16) * job.gain;
+    compute(job, tile, first, last, stride);
   }
 }
 
@@ -365,23 +549,17 @@ void cpu_gate_up(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa) {
   const int stride = cpu_gate_up_stride(job.dtype);
   if (!stride || job.K <= 0 || job.K % kBlock || job.K > kMaxK || job.rows < 0 || c0 < 0 || c1 < c0)
     throw std::invalid_argument("cpu_gate_up: unsupported job");
+  if (c0 == c1 || job.rows == 0) return;
   isa = std::min(isa, cpu_gate_up_isa());
+#ifdef FLYX_GU_X86
+  if (isa >= CpuIsa::avx2) return rows_simd(job, c0, c1, stride, isa);
+#endif
   const int units = job.K / 32, blocks = job.K / kBlock;
   alignas(64) int8_t codes[kMaxK + 64];
   alignas(64) float f0[kMaxUnits], f1[kMaxUnits];
   for (int n = c0; n < c1; ++n) {
     decode_row(job.dtype, job.payload + size_t(n) * blocks * stride, job.scales + size_t(n) * blocks, job.K, codes,
                f0, f1);
-#ifdef FLYX_GU_X86
-    if (isa == CpuIsa::avx512) {
-      rows_simd<true>(job, codes, f0, f1, units, n);
-      continue;
-    }
-    if (isa == CpuIsa::avx2) {
-      rows_simd<false>(job, codes, f0, f1, units, n);
-      continue;
-    }
-#endif
     rows_scalar(job, codes, f0, f1, units, n);
   }
 }
