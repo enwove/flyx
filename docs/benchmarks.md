@@ -451,41 +451,42 @@ the end-to-end throughput (every new token over the wall time, time to the first
 
 | concurrency 1 | flyx T = 0 | SGLang T = 0 | flyx T = 0.7 | SGLang T = 0.7 | flyx T = 1 | SGLang T = 1 |
 |---|---:|---:|---:|---:|---:|---:|
-| chat (24) | **95.4** | 89.6 | **87.1** | 83.3 | **81.6** | 78.6 |
-| GSM8K | **160.4** | 148.1 | **155.1** | 141.9 | **147.9** | 133.6 |
-| HumanEval | **281.3** | 206.4 | **265.7** | 204.0 | **254.2** | 183.3 |
-| MATH-500 | **150.5** | 136.4 | **145.9** | 130.5 | **133.4** | 123.6 |
-| MBPP | **161.3** | 147.9 | **146.8** | 139.0 | **139.8** | 133.4 |
-| MT-Bench | **88.0** | 79.9 | **82.0** | 76.4 | **75.7** | 74.4 |
-| all 174 | **132.3** | 119.6 | **124.8** | 113.9 | **116.5** | 108.7 |
-| throughput | **128.8** | 116.4 | **121.6** | 111.0 | **113.7** | 106.1 |
+| chat (24) | **95.4** | 89.6 | **87.8** | 83.3 | **83.4** | 78.6 |
+| GSM8K | **160.4** | 148.1 | **155.9** | 141.9 | **151.1** | 133.6 |
+| HumanEval | **281.3** | 206.4 | **267.5** | 204.0 | **260.0** | 183.3 |
+| MATH-500 | **150.5** | 136.4 | **146.5** | 130.5 | **136.2** | 123.6 |
+| MBPP | **161.3** | 147.9 | **147.7** | 139.0 | **142.8** | 133.4 |
+| MT-Bench | **88.0** | 79.9 | **83.1** | 76.4 | **77.4** | 74.4 |
+| all 174 | **132.3** | 119.6 | **125.8** | 113.9 | **119.0** | 108.7 |
+| throughput | **128.8** | 116.4 | **122.5** | 111.0 | **116.1** | 106.1 |
 
 Eight requests at a time (`--sessions 8`; SGLang's measured recipe, its quickstart one 543.5, 516.4 and 493.8):
 throughput, every new token over the wall time of the 174 requests.
 
 | concurrency 8 | flyx | SGLang |
 |---|---:|---:|
-| T = 0 | 551.8 | **594.2** |
-| T = 0.7 | 509.4 | **559.7** |
-| T = 1 | 455.0 | **543.3** |
+| T = 0 | 553.3 | **594.2** |
+| T = 0.7 | 531.0 | **559.7** |
+| T = 1 | 511.6 | **543.3** |
 
-Greedy, every flyx reply is its plain decoding's, alone and eight at a time. flyx's drafts are NVFP4
-(`draft_weights=auto` beside a BF16 target; `exact`, its bf16 weights, 9% slower one at a time on chat and MT-Bench,
-`q8` 3%), its rounds chosen by cost and acceptance among the drafter's chains of 1 to 15, its trees of 15 drafts (a beam
-of 4 for 10 steps, best first greedy; sampled, the candidates scored by how likely each is the target's choice, [tree
-verification](design/tree-verification.md)) and prompt-lookup rounds; eight sessions' rounds are batched up to 64 rows
-(`wide`; in batches of 16 rows, `wide=0`, 315.4 tok/s at T = 0), the chains drafted in lockstep, trees alone, a session
-past the first adding what the engine timed at load (0.11 and 0.25 ms in two loads): each session's GDN mixer (where
-every session's rows fit `gdn_round`: 8 at most, the layer without adapters) and attention, and each lockstep draft
-step's own kernels, one launch for all the sessions (`seq_batch`), the head over all the batch's rows at once (the
-certified head greedy, its W12 copy sampled), the GEMMs of 17..64 rows on the bf16 rows their fused producers write
-where they have them. Its bf16 GEMMs of rounds take their inputs rounded once to bf16 (against three bf16 parts: KL
-0.00010, GSM8K 95.22% against 95.15%, [numerics](design/numerics.md)), its head three bf16 parts at every row count;
-most of its GEMMs of 5120 columns split a column tile's chunks among four blocks at 9..16 rows (the mlp down from 5
-rows: 1365 GB/s at 16), its GEMMs of 17..64 rows read each span of weights once for up to four tiles of 16 rows (the
-gate|up at 64 rows 1316 GB/s), and its prefill GEMMs on bf16 weights a TMA pipeline of 256 x 128 tiles (`k_gemm_tma`,
-`sm_120a`) where its blocks fill the SMs, else cp.async tiles of 64 rows (a chat prompt's first token after about 47
-ms).
+Greedy, every flyx reply is its plain decoding's, alone and eight at a time; sampled, every reply eight at a time is the
+one it gets alone with the same seed. flyx's drafts are NVFP4 (`draft_weights=auto` beside a BF16 target; `exact`, its
+bf16 weights, 9% slower one at a time on chat and MT-Bench, `q8` 3%), its rounds chosen by cost and acceptance among the
+drafter's chains of 1 to 15, its trees of 15 drafts (a beam of 4 for 10 steps, best first greedy; sampled, the
+candidates scored by how likely each is the target's choice, [tree verification](design/tree-verification.md)) and
+prompt-lookup rounds; eight sessions' rounds are batched up to 64 rows (`wide`; in batches of 16 rows, `wide=0`, 315.4
+tok/s at T = 0), the chains drafted in lockstep, trees alone, a session past the first adding what the engine timed at
+load (0.11 and 0.25 ms in two loads): each session's GDN mixer (where every session's rows fit `gdn_round`: 8 at most,
+the layer without adapters) and attention, each lockstep draft step's own kernels and the sampling of the sessions that
+sample, one launch for all the sessions (`seq_batch`), the head over all the batch's rows at once (the certified head
+greedy, its W12 copy sampled; a sampled row's top-k, up to 1024 as the server's default 20, from a list of its largest
+logits), the GEMMs of 17..64 rows on the bf16 rows their fused producers write where they have them. Its bf16 GEMMs of
+rounds take their inputs rounded once to bf16 (against three bf16 parts: KL 0.00010, GSM8K 95.22% against 95.15%,
+[numerics](design/numerics.md)), its head three bf16 parts at every row count; most of its GEMMs of 5120 columns split a
+column tile's chunks among four blocks at 9..16 rows (the mlp down from 5 rows: 1365 GB/s at 16), its GEMMs of 17..64
+rows read each span of weights once for up to four tiles of 16 rows (the gate|up at 64 rows 1316 GB/s), and its prefill
+GEMMs on bf16 weights a TMA pipeline of 256 x 128 tiles (`k_gemm_tma`, `sm_120a`) where its blocks fill the SMs, else
+cp.async tiles of 64 rows (a chat prompt's first token after about 47 ms).
 
 #### 200,000-token prompts
 
