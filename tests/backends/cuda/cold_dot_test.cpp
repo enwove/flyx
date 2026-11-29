@@ -46,6 +46,21 @@ int main() {
     test::check(o.update(0, o.scores.data(), exchange) == 0 && o.update(8, o.scores.data(), exchange) == 0,
                 "empty and full resident sets have no swaps");
   }
+  {
+    cuda::ExpertOrder o(3);
+    const auto max = std::numeric_limits<uint64_t>::max();
+    const std::vector<uint64_t> heat{max, max, 0};
+    o.scores = heat;
+    const std::vector<uint32_t> decode{0, 0, 0};
+    o.observe_prompt(decode, heat, true);
+    test::check(o.scores == heat, "an empty observation preserves load placement");
+    o.counts = {0, 0, 40};
+    o.observe_prompt(decode, heat, true);
+    test::check(o.scores == std::vector<uint64_t>{5, 5, 40}, "live routing outweighs lifetime scores");
+    o.counts = {0, 0, 0};
+    o.observe_prompt(std::vector<uint32_t>{0, 40, 0}, heat, false);
+    test::check(o.scores == std::vector<uint64_t>{7, 47, 20}, "recent demand decays and verify routes contribute");
+  }
   // The trained row binds to a physical router and expert dimension across quantizations.
   {
     constexpr uint64_t router = 0x8ea2955866f6a8f5ull;

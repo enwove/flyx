@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <numeric>
+#include <span>
 #include <vector>
 
 namespace flyx::cuda {
@@ -16,6 +17,21 @@ struct ExpertOrder {
   std::vector<int> slot, id;
   std::vector<uint64_t> scores;
   std::vector<uint32_t> counts;
+
+  // At a prompt boundary, credit the long-term distribution with a quarter of the observed slots.
+  // Load and multi-session placement leave lifetime counts in scores. Start fresh when such a seed is used.
+  bool observe_prompt(std::span<const uint32_t> decode, std::span<const uint64_t> heat, bool lifetime_scores) {
+    const uint64_t live = std::accumulate(counts.begin(), counts.end(), uint64_t{0}) +
+                          std::accumulate(decode.begin(), decode.end(), uint64_t{0});
+    if (!live && lifetime_scores) return false;
+    const double total = std::accumulate(heat.begin(), heat.end(), 0.0);
+    const double scale = total ? double(live) / (4 * total) : 0.0;
+    for (size_t i = 0; i < scores.size(); ++i) {
+      const uint64_t carry = lifetime_scores ? 0 : scores[i] / 2;
+      scores[i] = carry + counts[i] + decode[i] + uint64_t(scale * heat[i]);
+    }
+    return live != 0;
+  }
 
   void observe() {
     for (size_t i = 0; i < scores.size(); ++i) scores[i] = scores[i] / 2 + counts[i];

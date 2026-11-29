@@ -114,6 +114,7 @@ private:
     std::vector<uint32_t> decode, recorded;
     std::vector<uint64_t> heat, unsaved;  // lifetime decode counts and the increments awaiting a cache merge
     std::span<const uint16_t> prior;
+    bool lifetime_scores = false;
     size_t desired = 0;
     std::atomic<bool> gather{false};
     int top_k = 0;
@@ -155,7 +156,7 @@ private:
   std::filesystem::path profile_;
   uint64_t fingerprint_ = kFingerprintSeed;
   size_t requests_ = 0;
-  bool profiles_enabled_ = false, default_start_ = false, warm_start_ = false, user_started_ = false;
+  bool profiles_enabled_ = false, has_prior_ = false, warm_start_ = false, user_started_ = false;
   std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   std::mutex mutex_;
   std::atomic<int> max_rows_{0};

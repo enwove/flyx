@@ -15,6 +15,9 @@
 
 namespace flyx::cuda {
 
+// Each embedded training slot contributes four pseudo-slots. The file contains only local observations.
+constexpr uint64_t kPriorWeight = 4;
+
 size_t MappedExpertPair::Projection::gather_bytes(int pairs) const {
   return checkpoint_align(size_mul(pairs, payload / mat.n_experts)) +
          checkpoint_align(size_mul(pairs, scales / mat.n_experts)) + pairs * sizeof(float);
@@ -348,6 +351,9 @@ void ExpertAddressSpace::observe(bool between_requests) {
     CK(cudaMemset(h.device, 0, 2 * n * sizeof(uint32_t)));
     if (user_started_) record_decode(h);
     std::fill(h.recorded.begin(), h.recorded.end(), 0);
+    const bool prompt_prior = has_prior_ && user_started_ && !between_requests;
+    if (between_requests) h.lifetime_scores = has_prior_;
+    if (prompt_prior && h.order.observe_prompt(h.decode, h.heat, h.lifetime_scores)) h.lifetime_scores = false;
     uint64_t count = 0, cold = 0;
     for (size_t i = 0; i < n; ++i) {
       const uint32_t decode = h.decode[i];
@@ -355,7 +361,7 @@ void ExpertAddressSpace::observe(bool between_requests) {
         h.order.scores[i] = h.heat[i];
         pending_ |= decode != 0;
       } else if (user_started_ || !warm_start_) {
-        h.order.scores[i] = h.order.scores[i] / 2 + uint64_t(h.order.counts[i]) + decode;
+        if (!prompt_prior) h.order.scores[i] = h.order.scores[i] / 2 + uint64_t(h.order.counts[i]) + decode;
         pending_ |= h.order.counts[i] != 0 || decode != 0;
       }
       if (!decode) continue;
@@ -671,7 +677,7 @@ void ExpertAddressSpace::save_profile(std::vector<ProfileLayer> taken) {
     const auto& total = totals[i++].scores;
     for (size_t e = 0; e < h.unsaved.size(); ++e) {
       h.unsaved[e] -= std::min(h.unsaved[e], saved[e]);
-      h.heat[e] = add_routes(add_routes(total[e], h.unsaved[e]), default_start_ ? h.prior[e] : 0);
+      h.heat[e] = add_routes(add_routes(total[e], h.unsaved[e]), has_prior_ ? h.prior[e] * kPriorWeight : 0);
     }
   }
 }
@@ -680,33 +686,28 @@ void ExpertAddressSpace::load_profile() {
   if (!profiles_enabled_ || histograms_.empty()) return;
   auto layers = profile_layers();
   if (!profile_.empty()) load_expert_profile(expert_profile_file(profile_, fingerprint_), fingerprint_, &layers);
-  uint64_t local_slots = 0, prior_slots = 0;
+  uint64_t local_slots = 0;
   for (const auto& layer : layers)
     for (const auto n : layer.scores) local_slots = add_routes(local_slots, n);
-  for (const auto& [_, h] : histograms_) {
-    if (h.prior.empty()) {
-      prior_slots = 0;
-      break;
-    }
-    for (const auto n : h.prior) prior_slots += n;
-  }
-  // Pick the prior once per model load. Once a quarter of its routed slots have been observed locally,
-  // the machine's own distribution alone determines placement. The cache always stores only observed slots.
-  default_start_ = local_slots < (prior_slots + 3) / 4;
-  if (!default_start_ && !local_slots) return;
+  has_prior_ = std::all_of(histograms_.begin(), histograms_.end(), [](const auto& entry) {
+    return !entry.second.prior.empty();
+  });
+  if (!has_prior_ && !local_slots) return;
   size_t i = 0;
   for (auto& [_, h] : histograms_) {
     h.heat = std::move(layers[i++].scores);
-    if (default_start_)
-      for (size_t e = 0; e < h.heat.size(); ++e) h.heat[e] = add_routes(h.heat[e], h.prior[e]);
+    if (has_prior_)
+      for (size_t e = 0; e < h.heat.size(); ++e) h.heat[e] = add_routes(h.heat[e], h.prior[e] * kPriorWeight);
     h.order.scores = h.heat;
+    h.lifetime_scores = has_prior_;
   }
   warm_start_ = true;
   CK(cudaDeviceSynchronize());
   promote(Placement::Load);
   if (verbose_)
     std::fprintf(stderr, "flyx-cuda: loaded %s decode expert profile (%llu local routed slots)\n",
-                 default_start_ ? "default" : "local", static_cast<unsigned long long>(local_slots));
+                 has_prior_ ? (local_slots ? "blended" : "default") : "local",
+                 static_cast<unsigned long long>(local_slots));
 }
 
 void ExpertAddressSpace::refresh_scale_copies() noexcept {
