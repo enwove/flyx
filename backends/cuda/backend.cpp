@@ -1292,7 +1292,7 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   // several sessions as wide, launch_batch): wide=1, or wide=auto where every projection of the stack is NVFP4 or
   // bf16 (17..64-row GEMMs that read the weights once; GGML blocks take 16-row strips) and 24 GB of the GPU stay free
   // for the sequences' wider round buffers.  Qwen3.8-27B BF16 with EAGLE-4 on an RTX PRO 6000 Server Edition: 8
-  // sessions 443.6 tok/s with them against 290.2 in batches of 16 rows, one session 128.2 against 126.2.
+  // sessions 552.6 tok/s with them against 315.4 in batches of 16 rows, one session 132.4 against 130.7.
   if (m->opt.wide != 1) {
     size_t free_b = 0, total_b = 0;
     const bool have_free =
