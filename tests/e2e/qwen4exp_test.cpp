@@ -2811,8 +2811,8 @@ void test_qwen4_chat(const std::string& dir) {
         "the reply's </think> token ends its thinking: '" + reasoning + "' / '" + content + "'");
 
   // The thinking budget's markers: the format's text, as the tokenizer writes it with special tokens read.
-  std::string open, close;
-  check(engine.chat().thinking_markers(&open, &close) && close == "</think>", "the format's thinking markers");
+  std::string open, close, answer;
+  check(engine.chat().thinking_markers(&open, &close, &answer) && close == "</think>", "the format's thinking markers");
 
   // A grammar takes the special tokens where it writes a tag, and never the tag spelled out.
   const std::vector<ojson> tools = {ojson::parse(R"({"type": "function", "function": {"name": "get_time",

@@ -43,7 +43,7 @@ struct Request {
   std::vector<ChatCachePoint> cache_points;
   ReplyRules rules;                  // chat: tool_choice, parallel calls, a JSON answer (core/grammar)
   bool split_output = true;          // chat: thinking and tool calls as their own events
-  int thinking_budget = -1;          // chat: the most tokens the reply thinks (-1: no limit; GenerateRequest's)
+  int thinking_budget = -1;          // chat: the most tokens the reply thinks (GenerateRequest's: -1 none, 0 refused)
   // chat: the reply is asked to think (Anthropic's thinking.type "enabled", thinking left on): render_request refuses
   // it, the request's fault, where the format has no thinking markers this build reads (ChatTemplate::thinking_markers
   // false).

@@ -14,6 +14,10 @@ constexpr std::string_view kStart = "<|start|>", kChannel = "<|channel|>", kMess
                            kEnd = "<|end|>", kReturn = "<|return|>", kCall = "<|call|>", kConstrain = "<|constrain|>";
 constexpr std::array kEnds = {kEnd, kReturn, kCall};
 constexpr std::string_view kFunctions = "functions.";
+// An analysis message's header and a final one's, from their <|start|>: a message with a recipient, in its role
+// (<|start|>assistant to=functions.NAME<|channel|>analysis<|message|>) or its channel, is neither.
+constexpr std::string_view kAnalysisHeader = "<|start|>assistant<|channel|>analysis<|message|>",
+                           kFinalHeader = "<|start|>assistant<|channel|>final<|message|>";
 
 bool has(std::string_view s, std::string_view what) { return s.find(what) != std::string_view::npos; }
 
@@ -46,7 +50,8 @@ size_t partial_end(std::string_view s) {
 
 class HarmonyParser final : public interfaces::OutputParser {
  public:
-  explicit HarmonyParser(const std::vector<ojson>* tools) : tools_(tools) {}
+  HarmonyParser(bool in_reasoning, const std::vector<ojson>* tools)
+      : tools_(tools), mode_(in_reasoning ? kReasoning : kHeader), messages_(in_reasoning ? 1 : 0) {}
 
   std::vector<OutputEvent> feed(std::string_view text) override {
     std::vector<OutputEvent> ev;
@@ -139,9 +144,11 @@ class HarmonyParser final : public interfaces::OutputParser {
 
   const std::vector<ojson>* tools_;
   std::string buf_, header_, call_, tool_;
-  Mode mode_ = kHeader;  // the generation prompt ends "<|start|>assistant": the reply's first message's header
+  // The generation prompt ends "<|start|>assistant": the reply's first message's header; or inside an analysis
+  // message: its body.
+  Mode mode_;
   int n_calls_ = 0;
-  int messages_ = 0;  // headers read
+  int messages_;  // messages begun (their headers read, or the prompt's)
 };
 
 }  // namespace
@@ -150,8 +157,21 @@ bool is_harmony_template(std::string_view source) {
   return has(source, kChannel) && has(source, kMessage) && has(source, kStart) && has(source, kEnd);
 }
 
-std::unique_ptr<interfaces::OutputParser> make_harmony_parser(const std::vector<ojson>* tools) {
-  return std::make_unique<HarmonyParser>(tools);
+bool harmony_opens_reasoning(std::string_view generation_prompt) {
+  const size_t open = generation_prompt.rfind(kAnalysisHeader);
+  if (open == std::string_view::npos) return false;
+  const std::string_view body = generation_prompt.substr(open + kAnalysisHeader.size());
+  return std::none_of(kEnds.begin(), kEnds.end(), [&](std::string_view t) { return has(body, t); });
+}
+
+std::unique_ptr<interfaces::OutputParser> make_harmony_parser(bool in_reasoning, const std::vector<ojson>* tools) {
+  return std::make_unique<HarmonyParser>(in_reasoning, tools);
+}
+
+void harmony_thinking_markers(std::string* open, std::string* close, std::string* answer) {
+  *open = kAnalysisHeader;
+  *close = kEnd;
+  *answer = kFinalHeader;
 }
 
 std::vector<std::string> harmony_reply_tokens() {

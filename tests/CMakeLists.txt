@@ -618,10 +618,12 @@ add_test(NAME round_plans COMMAND plans_test)
 # A reply's text: characters shown whole, stop strings, which tokens count as shown (the tiny model's tokenizer).
 add_test(NAME reply_text COMMAND reply_text_test ${ASSETS}/tiny.flyx)
 # The request pipeline every entry point shares, on the tiny model (float64 backend) with Qwen3.5's template; a raw
-# prompt on the tiny Llama, whose tokenizer puts <s> before a text (MiniCPM5's post-processor).
+# prompt on the tiny Llama, whose tokenizer puts <s> before a text (MiniCPM5's post-processor); a thinking budget's
+# markers on the tiny gpt-oss's tokenizer (harmony's control tokens).
 add_test(NAME request COMMAND request_test ${ASSETS}/tiny.flyx
                                  ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
-                                 ${ASSETS}/tiny_llama.flyx)
+                                 ${ASSETS}/tiny_llama.flyx ${ASSETS}/tiny_gpt_oss.gguf)
+set_tests_properties(request PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 add_test(NAME ref_sums COMMAND sums_test)
 add_test(NAME vision COMMAND vision_test)
 set_tests_properties(vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:vision_test>")
@@ -789,7 +791,7 @@ flyx_add_golden_test(golden_cpu_ref_dflash ARGS cpu_ref dflash)
 flyx_add_golden_test(golden_cpu_ref_dflash8 ARGS cpu_ref dflash8)  # a block of 8
 flyx_add_golden_test(golden_cpu_ref_qwen3_dflash ARGS cpu_ref qwen3 ${ASSETS}/tiny_qwen3_dflash.flyx - dflash)
 
-set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammars request reply_text
+set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammars reply_text
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys

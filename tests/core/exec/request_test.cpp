@@ -6,9 +6,11 @@
 // tokenizer puts <s> before a text (the tiny Llama).  A history keeps its
 // tokens only for a request that reads its prompt's special tokens alike: a
 // raw prompt after a chat prewarm whose user spelled "<|im_end|>" gets a fresh
-// session's tokens.
+// session's tokens.  A thinking budget on the tiny gpt-oss (harmony's control
+// tokens special in its vocabulary): the format's markers as its tokenizer
+// writes them.
 //
-//   request_test MODEL.flyx TEMPLATE.jinja [PREFIXED.flyx]
+//   request_test MODEL.flyx TEMPLATE.jinja [PREFIXED.flyx [HARMONY.gguf]]
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -309,6 +311,81 @@ void no_grammar_format(const std::string& model) {
         "a harmony reply, optional tools: unconstrained, read by its parser " + err);
 }
 
+// A thinking budget on harmony's tokenizer (the tiny gpt-oss: harmony's control tokens special, its words bytes): the
+// format's markers as that tokenizer writes them, each control token itself and each word its text's tokens: an
+// analysis message's header from its <|start|>assistant and its <|end|>, and the final channel's header the budget
+// writes after a close of its own.  gpt-oss's own generation prompt ends at <|start|>assistant, as the header begins:
+// the reply opens its analysis itself; one that leaves an analysis message open starts the reply inside the section,
+// and the request's parser reads it so.  No budget: no markers.
+void harmony_budget(const std::string& model) {
+  const std::string turns =
+      "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}"
+      "<|message|>{{ m.content }}<|end|>{% endfor %}";
+  auto load = [&](Engine& e, const std::string& generation_prompt) {
+    EngineOptions o;
+    o.backend = "cpu_ref";
+    o.max_ctx = 512;
+    o.speculative = false;
+    o.chat_template = turns + "{% if add_generation_prompt %}" + generation_prompt + "{% endif %}";
+    std::string err;
+    return e.load(model, o, &err) || (check(false, "load " + model + " with a harmony template: " + err), false);
+  };
+  Engine e, opened;
+  if (!load(e, "<|start|>assistant") || !load(opened, "<|start|>assistant<|channel|>analysis<|message|>")) return;
+  check(std::string(e.chat().format()) == "harmony" && std::string(opened.chat().format()) == "harmony",
+        "both templates are harmony's");
+  const Tokenizer& tok = e.tokenizer();
+  auto special = [&](const char* text) {
+    const int32_t id = tok.added_id(text);
+    return std::vector<int32_t>{tok.special(id) ? id : -1};
+  };
+  auto join = [](std::initializer_list<std::vector<int32_t>> parts) {
+    std::vector<int32_t> all;
+    for (const auto& p : parts) all.insert(all.end(), p.begin(), p.end());
+    return all;
+  };
+  const auto role = join({special("<|start|>"), tok.encode("assistant")});
+  const auto open = join({role, special("<|channel|>"), tok.encode("analysis"), special("<|message|>")});
+  const auto close = special("<|end|>");
+  const auto answer = join({role, special("<|channel|>"), tok.encode("final"), special("<|message|>")});
+  check(std::find(open.begin(), open.end(), -1) == open.end() && close[0] >= 0 &&
+            std::find(answer.begin(), answer.end(), -1) == answer.end() && open.size() > 5 && answer.size() > 5,
+        "the tiny gpt-oss's vocabulary: harmony's control tokens special, its words in more than one token");
+  std::string err;
+  Session s(&e);
+  check(s.init(&err), "a session " + err);
+  Request rq;
+  rq.messages = {msg("user", "Count to three.")};
+  rq.thinking_budget = 8;
+  RenderedChat rc;
+  PreparedRequest p;
+  check(ready(e, s, rq, &rc, &p, &err) && p.gen.thinking_budget == 8 && p.gen.thinking_open == open &&
+            p.gen.thinking_close == close && p.gen.thinking_answer == answer && !p.gen.thinking_inside &&
+            p.gen.prompt.size() > role.size() &&
+            std::equal(role.begin(), role.end(), p.gen.prompt.end() - long(role.size())),
+        "a harmony reply's budget: the analysis header and <|end|>, then the final channel's header, as the "
+        "tokenizer writes them; the prompt ends as the header begins, at <|start|>assistant " + err);
+  Request none = rq;
+  none.thinking_budget = -1;
+  check(ready(e, s, none, &rc, &p, &err) && p.gen.thinking_budget == -1 && p.gen.thinking_open.empty() &&
+            p.gen.thinking_close.empty() && p.gen.thinking_answer.empty(),
+        "no budget: no markers " + err);
+  Session so(&opened);
+  check(so.init(&err), "a session on the template that opens analysis " + err);
+  check(ready(opened, so, rq, &rc, &p, &err) && rc.in_reasoning && p.gen.thinking_inside && p.parser,
+        "a generation prompt that leaves an analysis message open: the reply starts inside the section " + err);
+  std::string reasoning, content;
+  auto take = [&](const std::vector<OutputEvent>& ev) {
+    for (const auto& x : ev) (x.kind == OutputEvent::kReasoning ? reasoning : content) += x.text;
+  };
+  if (p.parser) {
+    take(p.parser->feed("One, two<|end|><|start|>assistant<|channel|>final<|message|>Three."));
+    take(p.parser->finish());
+  }
+  check(reasoning == "One, two" && content == "Three.",
+        "  its parser reads the reply from inside the analysis (\"" + reasoning + "\", \"" + content + "\")");
+}
+
 // A reply asked to think (Request::thinking_required: Anthropic's thinking.type "enabled"): rendered where the format
 // has thinking (Qwen3.5's template), refused where its replies have none (a template that writes no thinking markers),
 // the request's fault, before anything runs: render_request is the step the server takes as a request arrives, and
@@ -343,7 +420,7 @@ void thinking_required(Engine& thinks, const std::string& model) {
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
-    std::fprintf(stderr, "usage: request_test MODEL.flyx TEMPLATE.jinja [PREFIXED.flyx]\n");
+    std::fprintf(stderr, "usage: request_test MODEL.flyx TEMPLATE.jinja [PREFIXED.flyx [HARMONY.gguf]]\n");
     return 2;
   }
   std::ifstream f(argv[2], std::ios::binary);
@@ -409,6 +486,19 @@ int main(int argc, char** argv) {
   check(!p2.gen.checkpoints.empty() && p2.gen.keep_checkpoint == p2.gen.checkpoints.back() &&
             p2.gen.keep_checkpoint > p.gen.keep_checkpoint,
         "the new question's end is the checkpoint kept");
+
+  // A thinking budget: the format's markers (<think>, </think>), no answer's start written after a close of the
+  // budget's (the close is all); a budget of 0 is the request's fault, nothing made ready.
+  Request budgeted = ask;
+  budgeted.thinking_budget = 1;
+  check(ready(e, s, budgeted, &rc, &p, &err) && p.gen.thinking_budget == 1 && !p.gen.thinking_open.empty() &&
+            !p.gen.thinking_close.empty() && p.gen.thinking_answer.empty(),
+        "a thinking budget of 1: the markers <think> and </think>, no answer's start " + err);
+  budgeted.thinking_budget = 0;
+  std::string why;
+  const bool zero_ready = ready(e, s, budgeted, &rc, &p, &why);  // first: MSVC builds a call's arguments right to left
+  check(!zero_ready && p.invalid && why == kZeroThinkingBudget,
+        "a thinking budget of 0: refused, the request's fault (" + why + ")");
 
   // Tool results are not a question: checkpoints, none of them kept.
   Request tool_turn = ask;
@@ -557,6 +647,7 @@ int main(int argc, char** argv) {
   check(!ready(e, s, empty, &rc, &p, &err) && err == "empty prompt", "no prompt at all is refused");
   check(tok.prefix().empty(), "a tokenizer without a post-processor's tokens: no prefix (raw text as it is, above)");
   if (argc > 3) raw_prompt_after_prefix(argv[3]);
+  if (argc > 4) harmony_budget(argv[4]);
   no_grammar_format(argv[1]);
   thinking_required(e, argv[1]);
   special_spelling_across_modes(e);

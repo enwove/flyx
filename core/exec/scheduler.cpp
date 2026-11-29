@@ -968,7 +968,7 @@ void Scheduler::finish(Running& r) {
                                                   : "";
   if (opt_.verbose || u.finish_reason == FLYX_FINISH_CANCEL)
     log::info("flyx: %s | %s | prompt %d, reused %d (%s%s%s) | prefill %.0f ms | %d tokens, %.1f tok/s, %.2f "
-              "tokens/round%s | %s%s%s",
+              "tokens/round%s | %s%s%s%s",
               in.label.c_str(), r.why.c_str(), u.prompt_tokens, u.reused_tokens, res.reuse.c_str(),
               r.prepared.tokenized.empty() ? "" : "; ", r.prepared.tokenized.c_str(), u.prefill_ms, res.output_tokens(),
               u.decode_ms > 0 && res.output_tokens() > 1 ? (res.output_tokens() - 1) * 1000.0 / u.decode_ms : 0.0,
@@ -977,7 +977,11 @@ void Scheduler::finish(Running& r) {
               r.prepared.grammar ? (" | grammar " + std::to_string(int(r.prepared.grammar_ms + 0.5)) + " ms" +
                                     (r.prepared.grammar_cached ? " (compiled ahead)" : "") + ", " +
                                     std::to_string(res.grammar_fixes) + " tokens corrected").c_str()
-                                 : "");
+                                 : "",
+              r.prepared.gen.thinking_budget > 0
+                  ? (" | thinking budget " + std::to_string(r.prepared.gen.thinking_budget) + ", " +
+                     std::to_string(res.thinking_fixes) + " tokens chosen again").c_str()
+                  : "");
   RequestRecord& rec = r.rec;
   rec.finished_at = os::unix_seconds();
   rec.status = u.finish_reason == FLYX_FINISH_CANCEL   ? "cancelled"
