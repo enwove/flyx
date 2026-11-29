@@ -24,9 +24,11 @@ inline double bf16_to_double(uint16_t h) {
   return f;
 }
 
-// FP8 E4M3 (no infinities) decoding.
+// FP8 E4M3 decoding (OCP's E4M3FN: no infinities, 0x7F and 0xFF the NaN; GGML NVFP4's unsigned block scales have
+// a decoder of their own, ggml::value).
 inline double e4m3_to_double(uint8_t b) {
   const int e = (b >> 3) & 0xF, m = b & 7;
+  if (e == 15 && m == 7) return (b & 0x80) ? -NAN : NAN;
   const double v = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1 + m / 8.0) * std::ldexp(1.0, e - 7);
   return (b & 0x80) ? -v : v;
 }

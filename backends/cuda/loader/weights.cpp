@@ -692,6 +692,7 @@ bool WeightLoader::can_stack(const std::vector<int>& ws) const {
 }
 
 Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std::vector<RowOrder>& orders) {
+  if (ws.empty()) throw std::runtime_error("a stacked linear without weights");
   bool any_order = false;
   for (const auto& o : orders)
     if (o) any_order = true;
@@ -1478,10 +1479,9 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
     return vl;
   }
 
-  // Row `r` of weight w as float32, times its scale_of (fast paths for BF16 and F32, which have none).
-  auto read_row_f32 = [&](int w, size_t r, size_t cols, float* dst) {
-    const flyx_tensor_view* v = t(w);
-    const double g = scale_of(w);
+  // Row `r` of v as float32, times g (its weight's scale_of; fast paths for BF16 and F32 without one). The row
+  // workers call it: v and g are resolved on the calling thread, since t() records the weight as asked.
+  auto read_row_f32 = [](const flyx_tensor_view* v, double g, size_t r, size_t cols, float* dst) {
     if (v->dtype == FLYX_DT_BF16 && g == 1) {
       const auto* in = static_cast<const uint16_t*>(v->data) + r * cols;
       for (size_t k = 0; k < cols; ++k) {
@@ -1523,10 +1523,11 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
       const auto* v = t(w);
       if (!numbers(v)) throw std::runtime_error(std::string(v->name) + ": unsupported vision weight dtype");
       const size_t nr = size_t(v->shape[0]);
+      const double g = scale_of(w);
       parallel_rows(nr, [&](size_t a, size_t e) {
         std::vector<float> row(K);
         for (size_t r = a; r < e; ++r) {
-          read_row_f32(w, r, K, row.data());
+          read_row_f32(v, g, r, K, row.data());
           flyx::ops::quantize_row_q8_0(row.data(), int(K), int(K_pad), pay_host + (r0 + r) * K_pad,
                                        sc_host + (r0 + r) * blocks_per_row);
         }
@@ -1579,10 +1580,11 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
       const auto* v = t(w);
       if (!numbers(v)) throw std::runtime_error(std::string(v->name) + ": unsupported vision weight dtype");
       const size_t nr = size_t(v->shape[0]);
+      const double g = scale_of(w);
       parallel_rows(nr, [&](size_t a, size_t e) {
         std::vector<float> row(K);
         for (size_t r = a; r < e; ++r) {
-          read_row_f32(w, r, K, row.data());
+          read_row_f32(v, g, r, K, row.data());
           flyx::ops::quantize_row_nvfp4(row.data(), int(K), int(K_pad), q_host + (r0 + r) * (K_pad / 2),
                                         s_host + (r0 + r) * (K_pad / 16), rs_host + (r0 + r));
         }

@@ -86,9 +86,8 @@ def e4m3_codes(a):
     return codes[pick].reshape(a.shape)
 
 
-def _retype(path, names, code):
-    """Rewrites the GGML type of the named tensors in a GGUF file's header."""
-    data = bytearray(Path(path).read_bytes())
+def _tensor_infos(data):
+    """A GGUF file's tensor infos: each tensor's name, its type field's offset and its data's offset in the file."""
     o = 4 + 4
     nt, nkv = struct.unpack_from("<QQ", data, o)
     o += 16
@@ -98,8 +97,9 @@ def _retype(path, names, code):
         o += 8 + n
         return bytes(data[o - n:o]).decode()
     sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    alignment = 32
     for _ in range(nkv):
-        string()
+        key = string()
         t = struct.unpack_from("<I", data, o)[0]
         o += 4
         if t == 8:
@@ -113,16 +113,28 @@ def _retype(path, names, code):
                 else:
                     o += sizes[at]
         else:
+            if key == "general.alignment":
+                alignment = struct.unpack_from("<I", data, o)[0]
             o += sizes[t]
-    left = set(names)
+    infos = []
     for _ in range(nt):
         name = string()
         nd = struct.unpack_from("<I", data, o)[0]
         o += 4 + 8 * nd
-        if name in left:
-            struct.pack_into("<I", data, o, code)
-            left.discard(name)
+        infos.append((name, o, struct.unpack_from("<Q", data, o + 4)[0]))
         o += 12
+    start = (o + alignment - 1) // alignment * alignment
+    return [(name, type_at, start + offset) for name, type_at, offset in infos]
+
+
+def _retype(path, names, code):
+    """Rewrites the GGML type of the named tensors in a GGUF file's header."""
+    data = bytearray(Path(path).read_bytes())
+    left = set(names)
+    for name, type_at, _ in _tensor_infos(data):
+        if name in left:
+            struct.pack_into("<I", data, type_at, code)
+            left.discard(name)
     assert not left, left
     Path(path).write_bytes(bytes(data))
 
@@ -426,7 +438,8 @@ def tier_mixes(out):
     """The tiny Qwen3.5 as GGUF quantizations of the 27B other than unsloth's store it: a gated delta net's two gate
     projections (ssm_alpha, ssm_beta) in another format than its other in-projections beside them (GSQ-RCO's BF16
     beside its blocks, cdiamond's NVFP4 beside Q5_K, waseigo's BF16 beside NVFP4), NVFP4 and F8_E4M3 matrices with
-    their per-tensor NAME.scale (waseigo's and prithivMLmods' QAD files), and PrismML's Hadamard-rotated basis."""
+    their per-tensor NAME.scale (waseigo's and prithivMLmods' QAD files), and PrismML's Hadamard-rotated basis, in a
+    model and in an MTP layer's file of its own; and an F8_E4M3 file whose NAME.scale is NaN."""
     T = gguf.GGMLQuantizationType
     gates = lambda name: name.endswith((".gdn.a", ".gdn.b"))
     ends = lambda name: name in {"target.embed", "target.lm_head"}  # BF16 in those files
@@ -442,6 +455,13 @@ def tier_mixes(out):
            else (F8_E4M3, 1 / 512) if eighths(name) else (T.NVFP4, 1 / 64))
     export(out / "tiny.flyx", out / "hf_target", out / "tiny_hadamard.gguf", encode=lambda name: T.Q8_0,
            keys=[("prism.hadamard.version", 1)])
+    export(out / "tiny.flyx", out / "hf_target", out / "tiny_mtp_hadamard.gguf", encode=lambda name: T.Q8_0,
+           part="mtp", keys=[("prism.hadamard.version", 1)])
+    # tiny_fp8.gguf with one NAME.scale NaN (the first layer's, which every load reads), which a load refuses.
+    data = bytearray((out / "tiny_fp8.gguf").read_bytes())
+    at = next(at for name, _, at in _tensor_infos(data) if name.startswith("blk.0.") and name.endswith(".scale"))
+    struct.pack_into("<f", data, at, float("nan"))
+    (out / "tiny_fp8_nan_scale.gguf").write_bytes(bytes(data))
 
 
 def explicit_head_dim(out):

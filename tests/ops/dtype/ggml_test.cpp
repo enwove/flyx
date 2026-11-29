@@ -2,7 +2,7 @@
 // The float64 reference of GGML block weights (ops/dtype/ggml.h) against the
 // gguf Python package's decoder: random blocks of every type, every value
 // (tests/core/modelfile/make_gguf.py wrote them with scales short enough for
-// the package's float32 arithmetic to be exact).  And binary16, all of it.
+// the package's float32 arithmetic to be exact).  And binary16 and FP8 E4M3 (ops/dtype/ref.h), all of them.
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -76,6 +76,22 @@ void halves() {
   check(all, "all 65536 binary16 encodings match the definition");
 }
 
+void e4m3s() {
+  bool all = true;
+  for (uint32_t code = 0; code <= 255; ++code) {
+    const int exponent = (code >> 3) & 15, mantissa = code & 7;
+    double want = exponent == 15 && mantissa == 7 ? NAN
+                  : exponent == 0                 ? std::ldexp(double(mantissa), -9)
+                                                  : std::ldexp(1 + mantissa / 8.0, exponent - 7);
+    if (code & 0x80) want = -want;
+    const double got = ops::e4m3_to_double(uint8_t(code));
+    all &= std::isnan(want) ? std::isnan(got) : got == want && std::signbit(got) == std::signbit(want);
+  }
+  check(all && ops::e4m3_to_double(0x7E) == 448 && std::isnan(ops::e4m3_to_double(0x7F)) &&
+            std::isnan(ops::e4m3_to_double(0xFF)),
+        "all 256 FP8 E4M3 encodings match OCP's E4M3FN (448 the largest, 0x7F and 0xFF NaN)");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -83,5 +99,6 @@ int main(int argc, char** argv) {
   if (argc != 2) return 2;
   blocks(std::string(argv[1]) + "/gguf_quant_cases.json");
   halves();
+  e4m3s();
   return flyx::test::finish("ggml_test");
 }

@@ -13,7 +13,9 @@ from transformers import Qwen4ExpForCausalLM, Qwen4ExpTextConfig
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python" / "reference"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core" / "modelfile"))
 from flyx_ref.qwen4exp import logits as reference_logits, q8_inputs
+from make_gguf import F8_E4M3, _retype, e4m3_codes
 
 
 def write_fixture(out, ple, mixed=False):
@@ -132,6 +134,18 @@ def write_fixture(out, ple, mixed=False):
         with torch.no_grad():
             value.copy_(torch.from_numpy(gguf.quants.dequantize(raw, dtype)))
 
+    fp8_names = []
+
+    def fp8(prefix, value, g):
+        codes = e4m3_codes(value.detach().double().numpy() / g)
+        w.add_tensor(prefix + ".weight", codes.view(np.int8), raw_dtype=gguf.GGMLQuantizationType.I8)
+        w.add_tensor(prefix + ".scale", np.array([g], np.float32))
+        fp8_names.append(prefix + ".weight")
+        e, m = (codes.astype(np.int64) >> 3) & 0xF, (codes & 7).astype(np.float64)
+        mag = np.where(e == 0, m / 8 * 2.0 ** -6, (1 + m / 8) * 2.0 ** (e - 7))
+        with torch.no_grad():
+            value.copy_(torch.from_numpy(np.where(codes & 0x80, -mag, mag) * g))
+
     def hc(prefix, block):
         tensor(prefix + "norm.weight", 1 + block.hc_norm.weight)
         tensor(prefix + "down.weight", block.input_mix_weight_down.weight)
@@ -157,7 +171,11 @@ def write_fixture(out, ple, mixed=False):
         else:
             tensor(p + "ffn_gate_exps.weight", gate)
             tensor(p + "ffn_up_exps.weight", up)
-        tensor(p + "ffn_down_exps.weight", f.experts.down_proj)
+        if mixed and i == 0:
+            # F8_E4M3 experts, their values / g stored and g as NAME.scale (float32 [1], as llama.cpp keeps it).
+            fp8(p + "ffn_down_exps", f.experts.down_proj, 2.0 ** -6)
+        else:
+            tensor(p + "ffn_down_exps.weight", f.experts.down_proj)
         for key in ("gate", "up", "down"):
             tensor(p + "ffn_" + key + "_shexp.weight", getattr(f.shared_expert, key + "_proj").weight)
         tensor(p + "ffn_gate_inp_shexp.weight", f.shared_expert_gate.weight.flatten())
@@ -229,6 +247,8 @@ def write_fixture(out, ple, mixed=False):
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
+    if fp8_names:
+        _retype(out / (stem + ".gguf"), fp8_names, F8_E4M3)
     prompt = [42, 43, 44, 2, 57, 8, 11, 32, 7, 13, 39, 81, 49, 0, 28, 34, 12, eos, 42]
     if mixed:
         # Both packed projections take q8 inputs. The router and shared expert still see x.

@@ -1114,6 +1114,12 @@ void tier_mixes(const std::string& dir, const std::string& backend) {
   }
   const std::string why = refusal(dir + "/tiny_hadamard.gguf", backend, {});
   check(why.find("Hadamard-rotated basis") != std::string::npos, "PrismML's Hadamard-rotated weights refused: " + why);
+  const std::string mtp = refusal(dir + "/tiny_q8_target.gguf", backend,
+                                  {.speculative = true, .drafter_files = {dir + "/tiny_mtp_hadamard.gguf"}});
+  check(mtp.find("companion 1") != std::string::npos && mtp.find("Hadamard-rotated basis") != std::string::npos,
+        "a Hadamard-rotated MTP file beside a plain model refused, the file named: " + mtp);
+  const std::string nan = refusal(dir + "/tiny_fp8_nan_scale.gguf", backend, {});
+  check(nan.find("not a positive finite number") != std::string::npos, "a NaN NAME.scale refused: " + nan);
 }
 
 int main(int argc, char** argv) {
