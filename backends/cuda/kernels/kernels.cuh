@@ -2155,7 +2155,10 @@ void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const in
 // N) times rs[expert] (null: 1), over the tasks group_tasks made of kTcExpertRows rows.
 // cfg: one of kTcExpertConfigs (64 rows by 128 columns in 2 or 4 stages, 64 in 4, 32 in 6; 128 and 64 in k-tiles of
 // 64 where K % 64 == 0: the same bits), -1 the default (4: 128 columns in k-tiles of 64).
+// gemm_tc_experts_takes: whether they take rows of K values (their 16-byte loads); other widths keep the CUDA-core
+// kernels.
 constexpr int kTcExpertRows = 64, kTcExpertConfigs = 6;
+bool gemm_tc_experts_takes(int K);
 void gemm_tc_experts(const bf16* a, int lda, const bf16* W, int N, int K, float* y, int ldy, const MoeTask* tasks,
                      const int* n_tasks, const int* pairs, int top_k, bool down, const float* rs, int max_tiles,
                      cudaStream_t st, int cfg = -1);

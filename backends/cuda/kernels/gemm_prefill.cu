@@ -497,6 +497,10 @@ void launch_tc_experts(const bf16* a, int lda, const bf16* W, int N, int K, floa
       a, lda, W, nullptr, nullptr, nullptr, N, K, y, ldy, kTcExpertRows, 0, nullptr, 0, grp);
 }
 
+// A row of K values starts and ends on k_gemm_tc's 16-byte loads where K % 32 == 0, the dense prefill GEMM's rule
+// (gemm.cu's tc_fits).
+bool gemm_tc_experts_takes(int K) { return K > 0 && K % 32 == 0; }
+
 void gemm_tc_experts(const bf16* a, int lda, const bf16* W, int N, int K, float* y, int ldy, const MoeTask* tasks,
                      const int* n_tasks, const int* pairs, int top_k, bool down, const float* rs, int max_tiles,
                      cudaStream_t st, int cfg) {
