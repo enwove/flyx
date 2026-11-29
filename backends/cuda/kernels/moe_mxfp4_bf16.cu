@@ -242,30 +242,36 @@ void launch(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H, int K, c
 // A the experts' weight rows (their codes times the stored scale, exact in bf16), B the task's rows (bf16, staged in
 // the blocks' pairs (c, c + 16)), C[weight row][row]: one float32 sum an output, MMA after MMA in K's order, so every
 // tile shape gives the same bits (numerics.md K) and the shape follows the rows an expert has
-// (moe_mxfp4_bf16_pass_rows).  Rounds take the K-split kernels above.  A block: 16 MT WMW weight rows (fused gate|up:
-// an m16 tile 8 columns' gate rows then their up rows) x 8 NT WT rows of one expert; warps WMW x WT, a warp MT m16 x NT
-// n8 tiles; spans of SU units staged a span ahead (cp.async), NS stages.
-template <int WROWS, int TOK, int NS, int SU>
+// (moe_mxfp4_bf16_pass_rows).  Rounds take the K-split kernels above.  A block: 16 MT WM weight rows (fused gate|up:
+// an m16 tile 8 columns' gate rows then their up rows) x 8 NT rows of one expert, WM warps of MT m16 x NT n8 tiles
+// (every warp all the task's rows; the n8 tiles past them skipped in chunks of NT / 4, a block-uniform choice of the
+// main loop), MINB blocks an SM; stages of SU units staged NS - 1 ahead (cp.async), a stage's units unrolled with no
+// per-MMA branch.  The rows unpadded in shared memory, a row's 16-byte chunks XOR-swizzled by its parity; a weight
+// row's two units (SU = 2) swizzled by bit 2 of its index (a warp's rows g and g + 4 apart in banks).
+template <int BM, int BN, int NS, int SU>
 struct PassSmem {
+  static constexpr int kXrow = SU * 64;                      // bytes a row a stage
+  static constexpr int kWrow = SU == 2 ? 32 : SU * 16 + 16;  // bytes a weight row a stage
+  static constexpr int kSrow = SU + 2;                       // a weight row's scales a stage (u16): 4-byte pairs
   struct Stage {
-    alignas(16) bf16 x[TOK][SU * 32 + 32];       // rows: 16 banks apart (a quarter warp's 16-byte reads)
-    alignas(16) uint8_t w[WROWS][SU * 16 + 16];  // codes: 4 banks apart
-    alignas(16) uint16_t ws[WROWS][SU + 2];      // a weight row's span of scales (bf16 bits)
+    alignas(16) uint8_t x[BN * kXrow];
+    alignas(16) uint8_t w[BM * kWrow];
+    alignas(16) uint16_t s[BM * kSrow];
   };
   Stage st[NS];
-  int pids[TOK];
-  int rids[TOK];
+  int pids[BN];
 };
 
-template <bool FUSE_ACT, bool IS_DOWN, int MT, int NT, int WMW, int WT, int NS, int SU>
-__global__ void __launch_bounds__(32 * WMW * WT)
+template <bool FUSE_ACT, bool IS_DOWN, int MT, int NT, int WM, int NS, int SU, int MINB>
+__global__ void __launch_bounds__(32 * WM, MINB)
     k_moe_mxfp4_bf16_pass(const bf16* xa, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
                           const float* __restrict__ RS, int N_exp, int I_or_H, int K, const MoeTask* tasks,
                           const int* n_tasks, const int* pairs, int top_k, MoeAct mact, float* __restrict__ out,
                           int ld_out, bf16* __restrict__ out16) {
-  constexpr int WROWS = 16 * MT * WMW, TOK = 8 * NT * WT, NTH = 32 * WMW * WT;
-  constexpr int COLS = FUSE_ACT ? WROWS / 2 : WROWS;
-  using S_t = PassSmem<WROWS, TOK, NS, SU>;
+  constexpr int BM = 16 * MT * WM, BN = 8 * NT, NTH = 32 * WM, COLS = FUSE_ACT ? BM / 2 : BM;
+  using S_t = PassSmem<BM, BN, NS, SU>;
+  constexpr int XR = S_t::kXrow, WR = S_t::kWrow, SR = S_t::kSrow;
+  static_assert(SU % 2 == 0 && NT % 4 == 0, "stages of pairs of units (scales 4 bytes at a time), chunks of NT / 4");
   pdl_trigger();
   pdl_wait();  // the staged rows and the tasks: the kernels before
   const int tid_y = int(blockIdx.y);
@@ -274,20 +280,12 @@ __global__ void __launch_bounds__(32 * WMW * WT)
   const int e = tk.expert, nb = tk.nb;
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
-  const int tid = threadIdx.x;
-  const int units = K >> 5, spans = (units + SU - 1) / SU;
-  if (tid < nb) {
-    const int pid = pairs[tk.p0 + tid];
-    sm.pids[tid] = pid;
-    sm.rids[tid] = IS_DOWN ? pid : (pid / top_k);
-  }
-  __syncthreads();
-  const int lane = tid & 31, warp = tid >> 5, ww = warp / WT, wt = warp % WT;
-  const int g = lane >> 2, t4 = lane & 3;
+  const int tid = threadIdx.x, lane = tid & 31, wm = tid >> 5, g = lane >> 2, t4 = lane & 3;
+  const int units = K >> 5, stages = (units + SU - 1) / SU;
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
   const int c0 = int(blockIdx.x) * COLS;
-  const float rs = RS ? RS[e] : 1.f;
-  const int rows_st = min(TOK, (nb + 7) & ~7);
+  for (int i = tid; i < nb; i += NTH) sm.pids[i] = pairs[tk.p0 + i];
+  __syncthreads();
   auto wrow = [&](int s) {
     if constexpr (FUSE_ACT) {
       const int col = min(c0 + 8 * (s >> 4) + (s & 7), N_work - 1);
@@ -296,36 +294,72 @@ __global__ void __launch_bounds__(32 * WMW * WT)
       return min(c0 + s, N_exp - 1);
     }
   };
+  // a thread's copies, the same every stage: chunk xc (16 bytes) of rows xr + q XRP (past nb: zeros); chunks
+  // (weight row, unit) tid + q NTH; scale pairs tid + q NTH (4 bytes, where a row's units are even, else one by one)
+  constexpr int XC = 4 * SU, XRP = NTH / XC, XQ = BN / XRP;
+  static_assert(NTH % XC == 0 && BN % XRP == 0 && XRP % 2 == 0, "row copies");
+  const int xc = tid % XC, xr = tid / XC;
+  uint32_t xsrc[XQ];  // elements; ~0u: a row past nb
+#pragma unroll
+  for (int q = 0; q < XQ; ++q) {
+    const int r = xr + q * XRP;
+    const int pid = r < nb ? sm.pids[r] : 0;
+    xsrc[q] = r < nb ? uint32_t(IS_DOWN ? pid : pid / top_k) * uint32_t(K) + 8u * uint32_t(xc) : ~0u;
+  }
+  const int xro = opaque(xr);  // xdst shares no intermediate with &sm.pids[xr + q XRP] (device.cuh: opaque)
+  const uint32_t xdst = uint32_t(xro * XR + 16 * (xc ^ (4 * (xro & 1))));
+  constexpr int WC = BM * SU, WQ = (WC + NTH - 1) / NTH;
+  uint32_t wsrc[WQ], wdst[WQ];
+  int wu[WQ];
+#pragma unroll
+  for (int q = 0; q < WQ; ++q) {
+    const int i = min(tid + q * NTH, WC - 1), s = i / SU;
+    wu[q] = i % SU;
+    wsrc[q] = (uint32_t(e) * uint32_t(N_exp) + uint32_t(wrow(s))) * uint32_t(units) + uint32_t(wu[q]);
+    wdst[q] = uint32_t(s * WR + 16 * (SU == 2 ? (wu[q] ^ ((s >> 2) & 1)) : wu[q]));
+  }
+  const bool s4 = (units & 1) == 0;
+  constexpr int SC = BM * SU / 2, SQ = (SC + NTH - 1) / NTH;
+  uint32_t ssrc[SQ], sdst[SQ];
+  int su[SQ];
+#pragma unroll
+  for (int q = 0; q < SQ; ++q) {
+    const int i = min(tid + q * NTH, SC - 1), s = i / (SU / 2);
+    su[q] = 2 * (i % (SU / 2));
+    ssrc[q] = (uint32_t(e) * uint32_t(N_exp) + uint32_t(wrow(s))) * uint32_t(units) + uint32_t(su[q]);
+    sdst[q] = uint32_t(s * SR + su[q]);
+  }
   auto stage = [&](int j) {
-    if (j >= spans) {
+    if (j >= stages) {
       cp_async_commit();
       return;
     }
     auto& S = sm.st[j % NS];
-    const int n_s = min(SU, units - SU * j);
-    for (int i = tid; i < rows_st * (SU * 4); i += NTH) {  // 16 bytes (8 bf16) a thread
-      const int r = i / (SU * 4), c = i % (SU * 4);
-      const bool ok = r < nb && c < 4 * n_s;
-      const size_t src = ok ? (size_t(sm.rids[r]) * K + size_t(j) * (SU * 32) + 8 * c) : 0;
-      cp_async16(&S.x[opaque(r)][8 * c], xa + src, ok);
+    const int u0 = j * SU, n_s = min(SU, units - u0);
+#pragma unroll
+    for (int q = 0; q < XQ; ++q) {
+      const bool ok = xsrc[q] != ~0u && (xc >> 2) < n_s;
+      cp_async16(S.x + xdst + q * XRP * XR, xa + (ok ? xsrc[q] + uint32_t(u0) * 32u : 0u), ok);
     }
-    for (int i = tid; i < WROWS * SU; i += NTH) {  // a unit's 16 bytes a thread
-      const int s = i / SU, u = i % SU;
-      const size_t r = size_t(e) * N_exp + wrow(s);
-      const bool ok = u < n_s;
-      cp_async16(&S.w[s][16 * u], W + (r * size_t(units) + size_t(SU) * j + (ok ? u : 0)) * 16, ok);
+#pragma unroll
+    for (int q = 0; q < WQ; ++q) {
+      if (WC % NTH == 0 || tid + q * NTH < WC) {
+        const bool ok = wu[q] < n_s;
+        cp_async16(S.w + wdst[q], W + size_t(wsrc[q] + uint32_t(ok ? u0 : 0)) * 16, ok);
+      }
     }
-    if ((units & 1) == 0) {  // their scales two at a time (4 bytes, aligned where a row's units are even)
-      for (int i = tid; i < WROWS * (SU / 2); i += NTH) {
-        const int s = i / (SU / 2), u = 2 * (i % (SU / 2));
-        const size_t r = size_t(e) * N_exp + wrow(s);
-        const bool ok = u < n_s;
-        cp_async4(&S.ws[s][u], D + r * size_t(units) + size_t(SU) * j + (ok ? u : 0), ok);
+    if (s4) {
+#pragma unroll
+      for (int q = 0; q < SQ; ++q) {
+        if (SC % NTH == 0 || tid + q * NTH < SC) {
+          const bool ok = su[q] < n_s;
+          cp_async4(S.s + sdst[q], D + ssrc[q] + uint32_t(ok ? u0 : 0), ok);
+        }
       }
     } else {
-      for (int i = tid; i < WROWS * n_s; i += NTH) {
+      for (int i = tid; i < BM * n_s; i += NTH) {
         const int s = i / n_s, u = i - s * n_s;
-        S.ws[s][u] = D[(size_t(e) * N_exp + wrow(s)) * size_t(units) + size_t(SU) * j + u];
+        S.s[s * SR + u] = D[(size_t(e) * N_exp + wrow(s)) * size_t(units) + u0 + u];
       }
     }
     cp_async_commit();
@@ -335,22 +369,30 @@ __global__ void __launch_bounds__(32 * WMW * WT)
   for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.f;
-  auto mul = [&](int j) {
+  const bool active = (FUSE_ACT ? c0 + 8 * MT * wm : c0 + 16 * MT * wm) < N_work;
+  // a lane's offsets in a stage: rows g (+ 8 nt), weight rows 16 (MT wm + mt) + g and + 8
+  const int xl = g * XR, wl = (16 * MT * wm + g) * WR + 4 * t4, sl = (16 * MT * wm + g) * SR;
+  const int xsw = 4 * (g & 1), wsw = SU == 2 ? (g >> 2) & 1 : 0;
+  // stage j's units; NA n8 tiles (the rows' chunks)
+  auto mul = [&](int j, auto na) {
+    constexpr int NA = decltype(na)::value;
     const auto& S = sm.st[j % NS];
-    const int n_s = min(SU, units - SU * j);
+    const int n_s = min(SU, units - j * SU);
 #pragma unroll
-    for (int ul = 0; ul < SU; ++ul) {
-      if (ul >= n_s) break;
+    for (int u = 0; u < SU; ++u) {
+      if (u >= n_s) break;
       // weight rows 16 t + g and + 8: bytes 4 t4 .. 4 t4 + 3 of the block, pairs (4 t4 + i, 4 t4 + 16 + i) times the
       // scale; rows 8 t + g: their 16 bytes at 8 t4, the same pairs
-      uint32_t a[MT][2][4], b[NT][4];
+      uint32_t a[MT][2][4];
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
-        const int ra = 16 * (MT * ww + mt) + g, rb = ra + 8;
-        const uint32_t qa = *reinterpret_cast<const uint32_t*>(&S.w[ra][16 * ul + 4 * t4]);
-        const uint32_t qb = *reinterpret_cast<const uint32_t*>(&S.w[rb][16 * ul + 4 * t4]);
-        const uint32_t sa = __byte_perm(uint32_t(S.ws[ra][ul]), 0u, 0x1010);
-        const uint32_t sb = __byte_perm(uint32_t(S.ws[rb][ul]), 0u, 0x1010);
+        const int wo = wl + 16 * mt * WR + 16 * (SU == 2 ? u ^ wsw : u);
+        const uint32_t qa = *reinterpret_cast<const uint32_t*>(S.w + wo);
+        const uint32_t qb = *reinterpret_cast<const uint32_t*>(S.w + wo + 8 * WR);
+        const uint32_t sel = (u & 1) ? 0x3232u : 0x1010u;  // the stored scale 0.5 2^(e - 127) on both halves
+        const uint16_t* sp = S.s + sl + 16 * mt * SR + (u & ~1);
+        const uint32_t sa = __byte_perm(*reinterpret_cast<const uint32_t*>(sp), 0u, sel);
+        const uint32_t sb = __byte_perm(*reinterpret_cast<const uint32_t*>(sp + 8 * SR), 0u, sel);
         uint32_t pa[4], pb[4];
         mxfp4x8_to_bf16(qa, pa);
         mxfp4x8_to_bf16(qb, pb);
@@ -363,46 +405,55 @@ __global__ void __launch_bounds__(32 * WMW * WT)
         a[mt][0][0] = pa[0], a[mt][0][1] = pb[0], a[mt][0][2] = pa[1], a[mt][0][3] = pb[1];
         a[mt][1][0] = pa[2], a[mt][1][1] = pb[2], a[mt][1][2] = pa[3], a[mt][1][3] = pb[3];
       }
+      // groups of up to 4 n8 tiles: the unit's first MMA of each, then its second (no MMA right after the one it waits
+      // on; the same order an output)
+      constexpr int GRP = NA <= 4 ? NA : NA % 4 == 0 ? 4 : 3;
+      const int xo = xl + 16 * ((4 * u + t4) ^ xsw);
 #pragma unroll
-      for (int nt = 0; nt < NT; ++nt) {
-        const int tr = 8 * (NT * wt + nt) + g;
-        const uint4 x = *reinterpret_cast<const uint4*>(&S.x[tr][32 * ul + 8 * t4]);
-        b[nt][0] = x.x, b[nt][1] = x.y, b[nt][2] = x.z, b[nt][3] = x.w;
+      for (int n0 = 0; n0 < NA; n0 += GRP) {
+        uint4 x[GRP];
+#pragma unroll
+        for (int i = 0; i < GRP; ++i) x[i] = *reinterpret_cast<const uint4*>(S.x + xo + (n0 + i) * 8 * XR);
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+          for (int i = 0; i < GRP; ++i)
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+              const uint32_t b[2] = {h ? x[i].z : x[i].x, h ? x[i].w : x[i].y};
+              mma_bf16(acc[mt][n0 + i], a[mt][h], b);
+            }
       }
-      // the unit's first MMA of every tile, then its second: no MMA waits on the one before it (the same order an
-      // output)
-#pragma unroll
-      for (int h = 0; h < 2; ++h)
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-          if (8 * (NT * wt + nt) >= nb) break;
-#pragma unroll
-          for (int mt = 0; mt < MT; ++mt) {
-            const uint32_t bh[2] = {b[nt][2 * h], b[nt][2 * h + 1]};
-            mma_bf16(acc[mt][nt], a[mt][h], bh);
-          }
-        }
     }
   };
+  auto run = [&](auto na) {
 #pragma unroll
-  for (int p = 0; p < NS - 1; ++p) stage(p);
-  for (int j = 0; j < spans; ++j) {
-    cp_async_wait<NS - 2>();
-    __syncthreads();
-    stage(j + NS - 1);
-    mul(j);
-  }
+    for (int p = 0; p < NS - 1; ++p) stage(p);
+    for (int j = 0; j < stages; ++j) {
+      cp_async_wait<NS - 2>();
+      __syncthreads();
+      stage(j + NS - 1);
+      if (active) mul(j, na);
+    }
+  };
+  constexpr int CH = NT / 4;  // n8 tiles a chunk
+  const int chunks = (nb + 8 * CH - 1) / (8 * CH);
+  if (chunks >= 4) run(std::integral_constant<int, NT>{});
+  else if (chunks == 3) run(std::integral_constant<int, 3 * CH>{});
+  else if (chunks == 2) run(std::integral_constant<int, 2 * CH>{});
+  else run(std::integral_constant<int, CH>{});
+  const float rs = RS ? RS[e] : 1.f;
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        const int tr = 8 * (NT * wt + nt) + 2 * t4 + (k & 1);
+        const int tr = 8 * nt + 2 * t4 + (k & 1);
         if (tr >= nb) continue;
         if constexpr (FUSE_ACT) {
           if (k >= 2) continue;  // the up row's sum: k + 2
-          const int col = c0 + 8 * (MT * ww + mt) + g;
+          const int col = c0 + 8 * (MT * wm + mt) + g;
           if (col >= N_work) continue;
           const float v = moe_act_val(mact, acc[mt][nt][k] * rs, acc[mt][nt][k + 2] * rs, e, col, I_or_H);
           // out16: the down GEMM's input as moe_mxfp4_bf16_stage would leave it (bf16, a block's values c, c + 16 at
@@ -412,25 +463,31 @@ __global__ void __launch_bounds__(32 * WMW * WT)
                 __float2bfloat16_rn(v);
           else out[size_t(sm.pids[tr]) * ld_out + col] = v;
         } else {
-          const int col = c0 + 16 * (MT * ww + mt) + g + 8 * (k >> 1);
+          const int col = c0 + 16 * (MT * wm + mt) + g + 8 * (k >> 1);
           if (col >= N_work) continue;
           out[size_t(sm.pids[tr]) * ld_out + col] = acc[mt][nt][k] * rs;
         }
       }
 }
 
-// The three shapes, by the rows an expert has: 16 rows a task, 128 weight rows (8 warps, spans of 8); 64, 128 (8 warps
-// 4 x 2, spans of 4); 128, 128 (16 warps 4 x 4, spans of 2, 3 stages).
-template <bool FUSE_ACT, bool IS_DOWN, int MT, int NT, int WMW, int WT, int NS, int SU>
+// The three shapes, by the rows an expert has (RTX PRO 6000, gpt-oss-20b's experts, gate|up and down): 32 rows a task,
+// 128 weight rows (8 warps, a warp 16 x 32), stages of 8 units (at 48 rows an expert 488 us against 520 with 4 warps of
+// 32 x 32 and stages of 4); 64, 128 (4 warps, 32 x 64), stages of 2, 3 blocks an SM; 128, 128 (4 warps, 32 x 128),
+// stages of 2, 2 blocks an SM (at 1,024 rows an expert 4,799 us against 5,209 with 4 warps of 32 x 64 in 3 blocks an
+// SM, 5,699 with 4 warps of 64 x 64, 5,845 with 8 warps of 32 x 128 in one persistent block an SM).
+template <bool FUSE_ACT, bool IS_DOWN, int MT, int NT, int WM, int NS, int SU, int MINB>
 void launch_pass_cfg(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc,
-                     int max_tiles, int top_k, MoeAct mact, float* out, int ld_out, const Launch& L,
-                     bf16* out16 = nullptr) {
-  constexpr int WROWS = 16 * MT * WMW, TOK = 8 * NT * WT, COLS = FUSE_ACT ? WROWS / 2 : WROWS;
-  using S_t = PassSmem<WROWS, TOK, NS, SU>;
-  auto* kernel = k_moe_mxfp4_bf16_pass<FUSE_ACT, IS_DOWN, MT, NT, WMW, WT, NS, SU>;
+                     int max_tiles, int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, bf16* out16) {
+  constexpr int BM = 16 * MT * WM, COLS = FUSE_ACT ? BM / 2 : BM;
+  using S_t = PassSmem<BM, 8 * NT, NS, SU>;
+  auto* kernel = k_moe_mxfp4_bf16_pass<FUSE_ACT, IS_DOWN, MT, NT, WM, NS, SU, MINB>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
   if (!ready) throw std::runtime_error("moe_mxfp4_bf16_pass: the device refused its shared memory");
-  launch_dependent_smem(kernel, dim3(ceil_div(N_work, COLS), max_tiles), dim3(32 * WMW * WT), sizeof(S_t), L, xa,
+  // the copies' offsets in 32 bits: the experts' units, the staged rows' values (and a row past nb, ~0u)
+  if (size_t(W.n_experts) * size_t(W.N) * size_t(K / 32) > 0xFFFFFFFFu ||
+      size_t(sc.chunk_rows) * size_t(sc.max_top_k) * size_t(K) >= 0xFFFFFFFFu)
+    throw std::runtime_error("moe_mxfp4_bf16_pass: offsets past 32 bits");
+  launch_dependent_smem(kernel, dim3(ceil_div(N_work, COLS), max_tiles), dim3(32 * WM), sizeof(S_t), L, xa,
                         W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc.tasks, sc.n_tasks, sc.pairs, top_k, mact,
                         out, ld_out, out16);
 }
@@ -438,14 +495,15 @@ void launch_pass_cfg(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H,
 template <bool FUSE_ACT, bool IS_DOWN, int TOK>
 void launch_pass(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc,
                  int max_tiles, int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, bf16* out16) {
-  // 128 rows: a warp's 16 weight rows dequantized once for 8 n8 tiles (gpt-oss-20b's experts at 512 rows an expert,
-  // gate|up and down: 3,629 us against 4,119 with 32 weight rows x 4 n8 tiles a warp)
-  constexpr int MT = TOK == 64 ? 2 : 1, NT = TOK == 128 ? 8 : 4;
-  constexpr int WMW = TOK == 64 ? 4 : 8, WT = TOK == 32 ? 1 : 2;
-  constexpr int NS = TOK == 128 ? 3 : 2, SU = TOK == 32 ? 8 : TOK == 64 ? 4 : 2;
-  static_assert(8 * NT * WT == TOK);
-  launch_pass_cfg<FUSE_ACT, IS_DOWN, MT, NT, WMW, WT, NS, SU>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
-                                                             ld_out, L, out16);
+  if constexpr (TOK == 32)
+    launch_pass_cfg<FUSE_ACT, IS_DOWN, 1, 4, 8, 2, 8, 1>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
+                                                        ld_out, L, out16);
+  else if constexpr (TOK == 64)
+    launch_pass_cfg<FUSE_ACT, IS_DOWN, 2, 8, 4, 2, 2, 3>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
+                                                        ld_out, L, out16);
+  else
+    launch_pass_cfg<FUSE_ACT, IS_DOWN, 2, 16, 4, 2, 2, 2>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
+                                                         ld_out, L, out16);
 }
 
 }  // namespace
@@ -463,13 +521,13 @@ bool moe_mxfp4_bf16_act_staged(const ExpertMat& W, int rows, const Launch& L) {
 }
 
 // The pass kernels' rows a task by the rows an expert averages (RTX PRO 6000, gpt-oss-20b's experts, gate|up and down
-// in us: bf16 at 18 rows an expert 377 with 32-row tasks against 537 with 64; at 64 rows 774 with 64 against 899 with
-// 128; at 128 rows 1,135 with 128 against 1,284 with 64.  MXFP8 at 18 rows 346 with 16 against 372 with 64; at 32
-// rows 399 with 64 against 442 with 16; at 128 rows 764 with 128 against 916 with 64).  Either kernel gives every
-// shape the same bits.
+// in us: bf16 at 96 rows an expert 869 with 32-row tasks against 917 with 64; at 128 rows 963 with 64 against 995 with
+// 128 and 1,107 with 32; at 192 rows 1,149 with 128 against 1,206 with 64.  MXFP8 at 18 rows 346 with 16 against 372
+// with 64; at 32 rows 399 with 64 against 442 with 16; at 128 rows 764 with 128 against 916 with 64).  Either kernel
+// gives every shape the same bits.
 
 int moe_mxfp4_bf16_pass_rows(int pairs, int n_experts) {
-  return pairs <= 40 * n_experts ? 32 : pairs <= 96 * n_experts ? 64 : 128;
+  return pairs <= 112 * n_experts ? 32 : pairs <= 160 * n_experts ? 64 : 128;
 }
 int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts) {
   return pairs <= 24 * n_experts ? 16 : pairs <= 96 * n_experts ? 64 : 128;

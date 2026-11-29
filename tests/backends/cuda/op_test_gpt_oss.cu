@@ -593,7 +593,8 @@ void test_gpt_oss() {
     for (auto [H, I] : {std::pair{64, 96}, {64, 160}, {256, 192}}) {
       for (int R : {1, 5, 37}) moe_case(4, 2, H, I, R, in);
     }
-    moe_case(4, 2, 64, 96, 300, in);  // more than 128 rows an expert: the pass kernels' widest tiles
+    moe_case(4, 2, 64, 96, 300, in);  // 150 rows an expert: 8-bit and MXFP8 passes' widest tiles, bf16's of 64
+    if (in == In::bf16) moe_case(4, 2, 128, 96, 340, in);  // 170: bf16's widest, a tile's K over two stages
     for (int R : {1, 3, 40}) moe_case(32, 4, 2880, 2880, R, in);  // gpt-oss-20b's experts
   }
   act_rows_pairs_case();
