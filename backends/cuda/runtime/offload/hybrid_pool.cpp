@@ -279,7 +279,7 @@ double HybridPool::time_visit(HybridMailbox* box, int repeat) {
   bool refused = false;
   for (int i = 0; i < repeat && !refused; ++i) {
     wake();
-    const uint32_t bell = box->doorbell + 1;
+    const uint32_t bell = hybrid_next_gen(box->doorbell);
     const auto t0 = std::chrono::steady_clock::now();
     box->doorbell = bell;
     while ((box->ticket & ~kHybridRefused) != bell) relax();

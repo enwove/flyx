@@ -110,7 +110,7 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
   __threadfence_system();  // every thread's writes reach the host before the doorbell
   __syncthreads();
   if (t == 0) {
-    const uint32_t gen = a.visit->gen + 1;
+    const uint32_t gen = hybrid_next_gen(a.visit->gen);
     a.visit->gen = gen;
     a.visit->count = s_offset[take];
     a.visit->late = 0;

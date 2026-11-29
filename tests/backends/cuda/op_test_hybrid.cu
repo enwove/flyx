@@ -118,8 +118,10 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
 // pairs, and hybrid_wait and hybrid_finish land the CPU's; the activations (fused) or the raw rows bit for bit, for
 // every way the CPU's part can end: answered in time; refused (pages not marked readable); late (no worker serves the
 // mailbox: the wait runs out and the GPU computes them); busy (a generation still unanswered: the GPU takes them all);
-// and two mailboxes on two streams the same workers serve at once.
-enum class HybridMode { in_time, refused, late, busy, two };
+// and two mailboxes on two streams the same workers serve at once.  Wrap and wrap refused: answered and refused at the
+// generation after 0x7fffffff (a sequence's 2^31st visit), which wraps to 1: unmasked it was 0x80000000, its own refusal
+// (gen | kHybridRefused), and a refused visit then read as answered and landed the mailbox's old sums.
+enum class HybridMode { in_time, refused, late, busy, two, wrap, wrap_refused };
 
 struct HybridBox {
   HybridMailbox* box = nullptr;
@@ -175,7 +177,8 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
                              std::pair{reinterpret_cast<const uint8_t*>(w.blk.scales), scale_bytes}}) {
     const size_t pages = (bytes + kPage - 1) / kPage;
     pool.add_plane(base, pages, kPage);
-    for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, mode != HybridMode::refused);
+    for (size_t p = 0; p < pages; ++p)
+      pool.set_readable(base, p, mode != HybridMode::refused && mode != HybridMode::wrap_refused);
   }
   uint8_t* cpu_ok = dev<uint8_t>(E);
   CK(cudaMemset(cpu_ok, 1, E));
@@ -201,6 +204,12 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
     hb[size_t(i)].sc.tasks = dev<MoeTask>(ids.size());
     hb[size_t(i)].sc.n_tasks = dev<int>(1);
     CK(cudaMemset(hb[size_t(i)].out, 0xff, size_t(M) * ld * sizeof(float)));
+    const bool wraps = mode == HybridMode::wrap || mode == HybridMode::wrap_refused;
+    if (wraps) {  // the last 31-bit generation rung and answered
+      constexpr uint32_t last = 0x7fffffffu;
+      box->doorbell = box->ticket = last;
+      CK(cudaMemcpy(&hb[size_t(i)].visit->gen, &last, sizeof(last), cudaMemcpyHostToDevice));
+    }
     if (mode != HybridMode::late) pool.add(box);
     if (mode == HybridMode::busy) {
       const uint32_t gen = 5;
@@ -261,7 +270,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
     hybrid_finish(f, dtype, fused, M, L.st);
   }
   CK(cudaDeviceSynchronize());
-  const char* names[] = {"in time", "refused", "late", "busy", "two mailboxes"};
+  const char* names[] = {"in time", "refused", "late", "busy", "two mailboxes", "wrap", "wrap refused"};
   for (int i = 0; i < boxes; ++i) {
     const auto got = fetch(hb[size_t(i)].out, size_t(M) * ld);
     HybridVisit v{};
@@ -270,9 +279,9 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
     for (int p = 0; p < M; ++p)
       same &= std::memcmp(&got[size_t(p) * ld], &want[size_t(p) * ld], size_t(N_work) * sizeof(float)) == 0;
     const bool handed = v.count > 0;
-    const bool state = mode == HybridMode::busy ? !handed
-                       : mode == HybridMode::in_time || mode == HybridMode::two ? handed && !v.late
-                                                                               : handed && v.late;
+    const bool answered = mode == HybridMode::in_time || mode == HybridMode::two || mode == HybridMode::wrap;
+    const bool state = (mode == HybridMode::busy ? !handed : answered ? handed && !v.late : handed && v.late) &&
+                       (!(mode == HybridMode::wrap || mode == HybridMode::wrap_refused) || v.gen == 1);
     check(same && state, std::string("hybrid round ") + bt.name + " R=" + std::to_string(R) +
                              (fused ? " fused " : " raw ") + names[int(mode)] + ": the round's bits (CPU pairs " +
                              std::to_string(v.count) + ", late " + std::to_string(v.late) + ")");
@@ -346,6 +355,17 @@ void hybrid_awake_case() {
 }  // namespace
 
 void test_hybrid_gate_up() {
+  // A visit's generation: 31 bits from 1, wrapping past 0x7fffffff to 1; its refusal never equals it.
+  {
+    bool apart = true;
+    for (uint32_t g : {0u, 1u, 0x7ffffffeu, 0x7fffffffu, 0x80000000u, 0xffffffffu}) {
+      const uint32_t n = hybrid_next_gen(g);
+      apart &= n != 0 && !(n & kHybridRefused) && (n | kHybridRefused) != n;
+    }
+    check(apart && hybrid_next_gen(0) == 1 && hybrid_next_gen(41) == 42 && hybrid_next_gen(0x7ffffffeu) == 0x7fffffffu &&
+              hybrid_next_gen(0x7fffffffu) == 1,
+          "hybrid_next_gen: 31-bit generations from 1, past 0x7fffffff back to 1, never their own refusal");
+  }
   // The workers by default: the cores but one within the CPUs the process may use (a container's quota).
   check(cgroup_cpu_max_cpus("1152000 100000\n") == 11 && cgroup_cpu_max_cpus("max 100000") == 0 &&
             cgroup_cpu_max_cpus("50000 100000") == 1 && cgroup_cpu_max_cpus("-1\n 100000\n") == 0 &&
@@ -383,7 +403,7 @@ void test_hybrid_gate_up() {
     for (int R : {1, 4})
       for (bool fused : {true, false})
         for (HybridMode mode : {HybridMode::in_time, HybridMode::refused, HybridMode::late, HybridMode::busy,
-                                HybridMode::two})
+                                HybridMode::two, HybridMode::wrap, HybridMode::wrap_refused})
           hybrid_round_case(dtype, R, fused, mode);
 }
 
