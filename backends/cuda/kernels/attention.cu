@@ -929,9 +929,10 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
                                                                 mrope);
     return false;
   }
-  // A pass's heads of 64 with no norm, rotated whole into a binary16 cache (gpt-oss's): a warp a head
-  if (rows > FLYX_MAX_ROWS && hd == 64 && rot_dim == hd && !q_norm && !k_norm && !kv.fp8() && !kv.kq &&
-      !tree_on(tree) && !use_mrope && nh + nkv <= kPrepPassWarps * kPrepPassHeads) {
+  // A pass's heads of 64 with no norm, rotated whole into a binary16 cache from a registered table (gpt-oss's): a
+  // warp a head.  Not a tree's round (tree, a device pointer, holds its rows' depths: k_attn_prep's).
+  if (rows > FLYX_MAX_ROWS && hd == 64 && rot_dim == hd && !q_norm && !k_norm && !kv.fp8() && !kv.kq && !tree &&
+      rtab && !use_mrope && nh + nkv <= kPrepPassWarps * kPrepPassHeads) {
     k_attn_prep_pass<64><<<rows, 32 * kPrepPassWarps, 0, st>>>(qkv, ld, q_off, k_off, v_off, nh, nkv, P, pos_sel,
                                                                 int(skip_if_noop), q_out, kv, pos_add, rtab,
                                                                 mrope.yarn.mscale(), bias, rope_cs);
