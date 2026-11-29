@@ -5,6 +5,7 @@
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/split_round.h"
+#include "ops/vision/ref.h"
 
 #include <algorithm>
 #include <climits>
@@ -116,7 +117,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* va = std::get_if<VitAttnBlock>(&blk)) {
     if (va->nh < 1 || va->hd < 1 || va->hd > 256 || va->hidden % 8 || (va->nh * va->hd) % 8)
       return no("vit_attn dimensions outside what the CUDA kernels support (head_dim <= 256, widths multiple of 8)");
-    if (va->rope_mode == FLYX_VROPE_AXIAL_2D && va->hd % 4 != 0)
+    if ((va->rope_mode == FLYX_VROPE_AXIAL_2D || va->rope_mode == FLYX_VROPE_PAIRWISE_WH) && va->hd % 4 != 0)
       return no("vit_attn 2D axial RoPE requires head_dim divisible by 4");
   } else if (const auto* vf = std::get_if<VitMlpBlock>(&blk)) {
     if (vf->hidden % 8 || vf->inter % 8)
@@ -621,6 +622,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     p->phase = prog->phase;
     p->width = 0;
     p->max_rows = prog->max_rows;
+    bool has_class = false;
     p->nodes.assign(prog->nodes, prog->nodes + prog->n_nodes);
     for (const auto& n : p->nodes) {
       std::string err;
@@ -630,6 +632,12 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
                       (std::holds_alternative<VisionStemBlock>(*b) || std::holds_alternative<VitAttnBlock>(*b) ||
                        std::holds_alternative<VitMlpBlock>(*b) || std::holds_alternative<VisionMergeBlock>(*b));
       if (!ok) return fail("lower: vision plan contains non-vision node");
+      if (const auto* stem = std::get_if<VisionStemBlock>(b)) {
+        has_class = stem->cls_token.present();
+        if (!ops::vision_pos_supported(stem->pos_mode, has_class)) return fail("lower: unsupported stem position mode");
+      }
+      if (const auto* attn = std::get_if<VitAttnBlock>(b); attn && !ops::vision_rope_supported(attn->rope_mode, has_class))
+        return fail("lower: unsupported attention rotary mode");
       p->block.push_back(b);
       p->impl.push_back(&kGeneric);
     }

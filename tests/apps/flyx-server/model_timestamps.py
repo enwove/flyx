@@ -154,9 +154,10 @@ def check_listing(url, file):
     assert loc_row["kind"] == "drafter" and loc_row["drafter_kind"] == "dflash2", loc_row
 
     # Cached Hub repos with an mmproj file: vision-capable arch (qwen35) advertises mmproj; non-vision arch
-    # (inkling2_loop) suppresses mmproj in both /v1/hub/cached and /v1/hub/files.
+    # (qwen3) suppresses it. Inkling-2 supports a projector alongside its drafter.
     for repo_dir, fname, arch in (
         ("models--acme--Mini-Qwen35-GGUF", "Mini-Qwen35-Q4_K_M.gguf", "qwen35"),
+        ("models--acme--Mini-Qwen3-GGUF", "Mini-Qwen3-Q4_K_M.gguf", "qwen3"),
         ("models--acme--Mini-Inkling2-GGUF", "Mini-Inkling2-Q4_K_M.gguf", "inkling2_loop"),
     ):
         rdir = root / "hub" / repo_dir
@@ -169,14 +170,18 @@ def check_listing(url, file):
     with urlopen(url + "/v1/hub/cached", timeout=5) as response:
         by_key4 = {(m["source"], m["file"]): m for m in json.load(response)["models"]}
     assert by_key4[("hub", "Mini-Qwen35-Q4_K_M.gguf")]["mmproj"] == "in-repo", by_key4[("hub", "Mini-Qwen35-Q4_K_M.gguf")]
-    assert by_key4[("hub", "Mini-Inkling2-Q4_K_M.gguf")]["mmproj"] is None, by_key4[("hub", "Mini-Inkling2-Q4_K_M.gguf")]
+    assert by_key4[("hub", "Mini-Inkling2-Q4_K_M.gguf")]["mmproj"] == "in-repo", by_key4[("hub", "Mini-Inkling2-Q4_K_M.gguf")]
     with urlopen(url + "/v1/hub/files?repo=acme/Mini-Qwen35-GGUF", timeout=5) as response:
         q_repo = json.load(response)
     assert q_repo["mmproj"] is not None and any(c["kind"] == "mmproj" for c in q_repo["companions"]), q_repo
     with urlopen(url + "/v1/hub/files?repo=acme/Mini-Inkling2-GGUF", timeout=5) as response:
         i_repo = json.load(response)
-    assert i_repo["mmproj"] is None and not any(c["kind"] == "mmproj" for c in i_repo["companions"]), i_repo
+    assert i_repo["mmproj"] is not None and any(c["kind"] == "mmproj" for c in i_repo["companions"]), i_repo
 
+    assert by_key4[("hub", "Mini-Qwen3-Q4_K_M.gguf")]["mmproj"] is None
+    with urlopen(url + "/v1/hub/files?repo=acme/Mini-Qwen3-GGUF", timeout=5) as response:
+        nonvision = json.load(response)
+    assert nonvision["mmproj"] is None and not any(c["kind"] == "mmproj" for c in nonvision["companions"])
 
     # These are complete GGUF headers; filenames deliberately disagree with their contents.  The models are of an
     # architecture this build reads a projector beside (qwen35).

@@ -15,7 +15,7 @@ namespace flyx::models::vision {
 // Separable bicubic resize (Keys cubic a = -0.5 with antialiasing filter support
 // when downsampling, matching PIL/PyTorch BICUBIC resampling) on RGB888 images.
 // Returns float32 RGB in [0, 255] of size [dst_h * dst_w * 3].
-std::vector<float> resize_bicubic_rgb(const uint8_t* src, int sw, int sh, int dw, int dh);
+std::vector<float> resize_bicubic_rgb(const uint8_t* src, int sw, int sh, int dw, int dh, bool byte_output = false);
 
 // Qwen-VL / Qwen3.5 / Qwen3.8 aspect-preserving smart resize: rounds dimensions
 // to multiples of `factor` (= patch_size * merge_size) while keeping total pixels
@@ -53,6 +53,27 @@ class Qwen35VisionAdapter final : public interfaces::VisionAdapter {
 
  private:
   Qwen35VisionParams p_;
+};
+
+struct Inkling2VisionParams {
+  int patch_size, merge_size, out_hidden, placeholder_token;
+  std::array<float, 3> mean, std;
+};
+
+class Inkling2VisionAdapter final : public interfaces::VisionAdapter {
+ public:
+  explicit Inkling2VisionAdapter(Inkling2VisionParams params) : p_(params) {}
+  const char* name() const override { return "inkling2v"; }
+  interfaces::AlphaBackground alpha_background() const override { return {204, 153, 8}; }
+  int32_t placeholder_token() const override { return p_.placeholder_token; }
+  int32_t out_hidden() const override { return p_.out_hidden; }
+  bool preprocess(const interfaces::RgbImage& img, int max_tokens_budget, interfaces::PreparedMedia* out,
+                  std::string* err) const override;
+  interfaces::PromptPositions build_positions(std::span<const int32_t>, std::span<const interfaces::MediaSpan>)
+      const override { return {}; }
+
+ private:
+  Inkling2VisionParams p_;
 };
 
 }  // namespace flyx::models::vision

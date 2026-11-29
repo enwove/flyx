@@ -192,7 +192,7 @@ __global__ void k_vision_pos_embed_add(float* x, const float* pos, int pos_rows,
 
 __global__ void k_vision_pos_embed_bilinear_add(float* x, const float* pos, int pos_h, int pos_w, int H,
                                                 const int32_t* coords_h, const int32_t* coords_w,
-                                                const int32_t* row_gh, const int32_t* row_gw, int rows) {
+                                                const int32_t* row_gh, const int32_t* row_gw, int rows, bool half_pixel) {
   pdl_trigger();
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= H) return;
@@ -200,8 +200,8 @@ __global__ void k_vision_pos_embed_bilinear_add(float* x, const float* pos, int 
     const int h = coords_h[r], w = coords_w[r], gh = row_gh[r], gw = row_gw[r];
     const double sy = gh > 1 ? double(pos_h - 1) / double(gh - 1) : 0.0;
     const double sx = gw > 1 ? double(pos_w - 1) / double(gw - 1) : 0.0;
-    const double yf = h * sy;
-    const double xf = w * sx;
+    const double yf = half_pixel ? fmin(double(pos_h - 1), fmax(0.0, (h + 0.5) * pos_h / gh - 0.5)) : h * sy;
+    const double xf = half_pixel ? fmin(double(pos_w - 1), fmax(0.0, (w + 0.5) * pos_w / gw - 0.5)) : w * sx;
     const int y0 = min(pos_h - 1, max(0, int(floor(yf))));
     const int x0 = min(pos_w - 1, max(0, int(floor(xf))));
     const int y1 = min(pos_h - 1, y0 + 1);
@@ -224,7 +224,7 @@ __global__ void k_vision_pos_embed_bilinear_add(float* x, const float* pos, int 
 // Caches cos/sin for all half = hd / 2 pairs in shared memory once per row, then rotates all nh Q and K heads.
 __global__ void __launch_bounds__(256) k_vision_rope_2d(float* qkv, int ld, int q_off, int k_off, int nh, int hd,
                                                         double theta, const int32_t* coords_h,
-                                                        const int32_t* coords_w) {
+                                                        const int32_t* coords_w, bool pairwise_wh) {
   pdl_trigger();
   extern __shared__ float cs[];  // [2 * half]: cos[0..half-1], sin[0..half-1]
   const int r = blockIdx.x;
@@ -232,9 +232,9 @@ __global__ void __launch_bounds__(256) k_vision_rope_2d(float* qkv, int ld, int 
   const int quarter = half / 2;
   const int ph = coords_h[r], pw = coords_w[r];
   for (int i = threadIdx.x; i < half; i += blockDim.x) {
-    const bool is_w = i >= quarter;
-    const int j = is_w ? i - quarter : i;
-    const int coord = is_w ? pw : ph;
+    const bool second_axis = i >= quarter;
+    const int j = second_axis ? i - quarter : i;
+    const int coord = pairwise_wh ? (second_axis ? ph : pw) + 1 : (second_axis ? pw : ph);
     const double inv = pow(theta, -2.0 * j / double(half));
     float c, s;
     rope_cs_inv(coord, inv, &c, &s);
@@ -249,13 +249,15 @@ __global__ void __launch_bounds__(256) k_vision_rope_2d(float* qkv, int ld, int 
     const int i = idx - h * half;
     const float c = cs[i], s = cs[half + i];
     float* q = row + q_off + h * hd;
-    const float q1 = q[i], q2 = q[i + half];
-    q[i] = q1 * c - q2 * s;
-    q[i + half] = q2 * c + q1 * s;
+    const int a0 = pairwise_wh ? 2 * i : i;
+    const int a1 = pairwise_wh ? a0 + 1 : i + half;
+    const float q1 = q[a0], q2 = q[a1];
+    q[a0] = q1 * c - q2 * s;
+    q[a1] = q2 * c + q1 * s;
     float* k = row + k_off + h * hd;
-    const float k1 = k[i], k2 = k[i + half];
-    k[i] = k1 * c - k2 * s;
-    k[i + half] = k2 * c + k1 * s;
+    const float k1 = k[a0], k2 = k[a1];
+    k[a0] = k1 * c - k2 * s;
+    k[a1] = k2 * c + k1 * s;
   }
 }
 
@@ -427,17 +429,17 @@ void vision_pos_embed_add(float* x, const float* pos, int pos_rows, int H, int r
 
 void vision_pos_embed_bilinear_add(float* x, const float* pos, int pos_h, int pos_w, int H, const int32_t* coords_h,
                                    const int32_t* coords_w, const int32_t* row_gh, const int32_t* row_gw, int rows,
-                                   cudaStream_t st) {
+                                   cudaStream_t st, bool half_pixel) {
   if (rows <= 0 || H <= 0) return;
   k_vision_pos_embed_bilinear_add<<<dim3(ceil_div(H, 256), std::min(rows, 65535)), 256, 0, st>>>(
-      x, pos, pos_h, pos_w, H, coords_h, coords_w, row_gh, row_gw, rows);
+      x, pos, pos_h, pos_w, H, coords_h, coords_w, row_gh, row_gw, rows, half_pixel);
 }
 
 void vision_rope_2d(float* qkv, int ld, int q_off, int k_off, int nh, int hd, double theta, const int32_t* coords_h,
-                    const int32_t* coords_w, int rows, cudaStream_t st) {
+                    const int32_t* coords_w, int rows, cudaStream_t st, bool pairwise_wh) {
   if (rows <= 0 || nh <= 0 || hd <= 0) return;
   const size_t shared = size_t(hd) * sizeof(float);  // 2 * (hd / 2) floats
-  k_vision_rope_2d<<<rows, 256, shared, st>>>(qkv, ld, q_off, k_off, nh, hd, theta, coords_h, coords_w);
+  k_vision_rope_2d<<<rows, 256, shared, st>>>(qkv, ld, q_off, k_off, nh, hd, theta, coords_h, coords_w, pairwise_wh);
 }
 
 void vision_attention(const float* qkv, int ld, int q_off, int k_off, int v_off, int nh, int hd,

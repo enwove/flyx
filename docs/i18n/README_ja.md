@@ -160,7 +160,7 @@ print(reply["content"])
 |---|---|---|
 | アーキテクチャ | Qwen3.5 / Qwen3.8（`qwen35`）、Qwen3（`qwen3`）、Inkling-2-Mini（`inkling2_loop`、疎な MoE）、Llama（MiniCPM5-1B） | Llama は `.flyx` のみ |
 | 投機ドラフター | MTP、DFlash2、DSpark、プロンプト検索 | MTP と DSpark は自動で接続。DFlash2 は付属ファイル（`--drafter-file`、またはダッシュボードの **Draft with it**）。DSpark は Inkling-2-Mini 用 |
-| ビジョン | `mmproj` プロジェクターによる画像入力（モデルの Hub リポジトリから自動取得） | 現在は Qwen3.5 / Qwen3.8 に対応。Inkling-2-Mini はテキストのみ |
+| ビジョン | `mmproj` プロジェクターによる画像入力（モデルの Hub リポジトリから自動取得） | Qwen3.5 / Qwen3.8 / Inkling-2-Mini |
 | モデル形式 | GGUF（`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4）；`.flyx`（BF16, NVFP4；フォーマット 2 では対象モデル付属の LoRA アダプター V-LoRA を未マージのまま実行可能。DV ドラフターは `--drafter dv` 指定時のみ有効、[設計](../design/dv.md)） | 分割 GGUF の全ファイルは同じフォルダーに置きます。 |
 | GPU | RTX 30 / 40 / 50 シリーズ、L4、L40S、A100、H100（`sm_80`–`sm_120`、Linux リリースは `sm_100` も収録） | 1 プロセス 1 GPU（`CUDA_VISIBLE_DEVICES`）、ドライバ ≥ 580 |
 | プラットフォーム | Windows（ネイティブ MSVC）、Linux、WSL2 | Windows は単一 `.exe` / ZIP / wheel、Linux は tar.gz / `manylinux` wheel |

@@ -6,8 +6,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include "flyx/backend_abi.h"
 
 namespace flyx::ops {
 
@@ -21,11 +25,15 @@ inline void add_bias(double* y, int ld, const double* b, int rows, int cols) {
 // for each grid (T, H, W): for t in [0, T), bh in [0, H/m), bw in [0, W/m), mh in [0, m), mw in [0, m):
 //   coord = (bh * m + mh, bw * m + mw).
 inline void vision_spatial_coords(const int32_t* grid_thw, int n_grids, int merge_size,
-                                  std::vector<int32_t>* h_out, std::vector<int32_t>* w_out) {
+                                  std::vector<int32_t>* h_out, std::vector<int32_t>* w_out, bool class_row = false) {
   h_out->clear();
   w_out->clear();
   const int m = std::max(1, merge_size);
   for (int g = 0; g < n_grids; ++g) {
+    if (class_row) {
+      h_out->push_back(-1);
+      w_out->push_back(-1);
+    }
     const int T = grid_thw[g * 3 + 0];
     const int H = grid_thw[g * 3 + 1];
     const int W = grid_thw[g * 3 + 2];
@@ -41,10 +49,39 @@ inline void vision_spatial_coords(const int32_t* grid_thw, int n_grids, int merg
   }
 }
 
-// Bilinearly interpolate learned 2D pos_table [pos_h * pos_w, hidden] (align_corners = true)
+inline bool vision_pos_supported(int mode, bool has_class) {
+  return mode == FLYX_VPOS_NONE || mode == FLYX_VPOS_BILINEAR_HALF_PIXEL ||
+         (!has_class && (mode == FLYX_VPOS_ADD_FIXED || mode == FLYX_VPOS_BILINEAR_2D));
+}
+
+inline bool vision_rope_supported(int mode, bool has_class) {
+  return mode == FLYX_VROPE_NONE || mode == FLYX_VROPE_PAIRWISE_WH || (!has_class && mode == FLYX_VROPE_AXIAL_2D);
+}
+
+// Encoder row boundaries including one class token per image. Input segments count only patches.
+inline std::vector<int32_t> vision_class_segments(const flyx_vision_input& in) {
+  if (in.n_grids > std::numeric_limits<int32_t>::max() - in.n_patches ||
+      (in.n_segs && (in.n_segs != in.n_grids || !in.cu_seqlens || in.cu_seqlens[0] != 0)))
+    throw std::runtime_error("vision class tokens require one attention segment per image");
+  std::vector<int32_t> bounds{0};
+  int patches = 0;
+  for (int g = 0; g < in.n_grids; ++g) {
+    const int32_t* grid = in.grid_thw + 3 * g;
+    if (grid[0] != 1 || grid[1] <= 0 || grid[2] <= 0 || grid[1] > (in.n_patches - patches) / grid[2])
+      throw std::runtime_error("invalid image grid for class token");
+    patches += grid[1] * grid[2];
+    if (in.n_segs && in.cu_seqlens[g + 1] != patches)
+      throw std::runtime_error("vision segment does not match image grid");
+    bounds.push_back(patches + g + 1);
+  }
+  if (patches != in.n_patches) throw std::runtime_error("image grid patch count mismatch");
+  return bounds;
+}
+
+// Bilinearly interpolate learned 2D pos_table [pos_h * pos_w, hidden] (align corners or half-pixel centers)
 // to each grid's (H, W) in spatial-merge block order and add into x [n_patches, hidden].
 inline void vision_pos_embed_bilinear_add(double* x, const double* pos_table, int pos_h, int pos_w, int hidden,
-                                          const int32_t* grid_thw, int n_grids, int merge_size) {
+                                          const int32_t* grid_thw, int n_grids, int merge_size, bool half_pixel = false) {
   const int m = std::max(1, merge_size);
   int row = 0;
   for (int g = 0; g < n_grids; ++g) {
@@ -61,8 +98,10 @@ inline void vision_pos_embed_bilinear_add(double* x, const double* pos_table, in
             for (int mw = 0; mw < m; ++mw) {
               const int h = bh * m + mh;
               const int w = bw * m + mw;
-              const double yf = h * sy;
-              const double xf = w * sx;
+              const double yf = half_pixel
+                  ? std::clamp((h + 0.5) * pos_h / H - 0.5, 0.0, double(pos_h - 1)) : h * sy;
+              const double xf = half_pixel
+                  ? std::clamp((w + 0.5) * pos_w / W - 0.5, 0.0, double(pos_w - 1)) : w * sx;
               const int y0 = std::min(pos_h - 1, std::max(0, int(std::floor(yf))));
               const int x0 = std::min(pos_w - 1, std::max(0, int(std::floor(xf))));
               const int y1 = std::min(pos_h - 1, y0 + 1);

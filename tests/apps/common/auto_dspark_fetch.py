@@ -23,11 +23,12 @@ incompatible = "dspark-Ink-Q8_0_A.gguf"
 valid = "dspark-Ink-Q8_0_B.gguf"
 unused = "dspark-Ink-Q8_0_C.gguf"
 files = {
-    "Ink-Q4_K_M.gguf": (assets / "tiny_inkling2_bf16.gguf").read_bytes(),
+    "Ink-Q4_K_M.gguf": (assets / "vision-target.gguf").read_bytes(),
+    "mmproj-F16.gguf": (assets / "vision-projector.gguf").read_bytes(),
     wrong: (assets / "dflash2-tiny-bf16.gguf").read_bytes(),
     incompatible: (assets / "dspark_excess_heads.gguf").read_bytes(),
-    valid: (assets / "dspark-tiny-bf16.gguf").read_bytes(),
-    unused: (assets / "dspark-tiny-bf16.gguf").read_bytes(),
+    valid: (assets / "vision-draft.gguf").read_bytes(),
+    unused: (assets / "vision-draft.gguf").read_bytes(),
 }
 listing = json.dumps({"sha": commit, "siblings": [
     {"rfilename": name, "size": len(data), "lfs": {"sha256": hashlib.sha256(data).hexdigest()}}
@@ -75,6 +76,7 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0),
         wrong_ranges = [(first, last) for name, first, last in requests if name == wrong]
         assert len(wrong_ranges) == 1 and wrong_ranges[0][0] == 0 and 0 < wrong_ranges[0][1] < len(files[wrong]) - 1, requests
         assert (incompatible, 0, len(files[incompatible]) - 1) in requests, requests
+        assert ("mmproj-F16.gguf", 0, len(files["mmproj-F16.gguf"]) - 1) in requests, requests
         assert (valid, 0, len(files[valid]) - 1) in requests, requests
         assert all(name != unused for name, _, _ in requests), requests
     finally:

@@ -1914,8 +1914,6 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // DV's blocks (ABI 42) are taken and never run: such a model decodes here as without DV (lower).
       if (k < FLYX_BLOCK_EMBED || k > FLYX_BLOCK_PLE)
         throw std::runtime_error("block kind " + std::to_string(k) + ": not implemented by cpu_ref");
-      if (k == FLYX_BLOCK_VISION_STEM && b.vision_stem.cls_token >= 0)
-        throw std::runtime_error("vision_stem: cls_token is not yet implemented by cpu_ref");
       // its fc_norm per tap, its taps and its own width the target's (as the CUDA backend's bind checks)
       if (k == FLYX_BLOCK_EAGLE4 && (b.eagle4.n_taps < 1 || b.eagle4.n_taps > FLYX_EAGLE4_MAX_TAPS ||
                                      b.eagle4.target_hidden != desc->hidden || b.eagle4.hidden != desc->hidden))
@@ -2061,11 +2059,20 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
   RefModel* m = as_m(bm);
   if (prog->phase == FLYX_PHASE_VISION) {
     if (prog->max_rows < 1 || prog->n_nodes < 1 || !prog->nodes) return fail("vision program: empty");
+    bool has_class = false;
     for (int i = 0; i < prog->n_nodes; ++i) {
       const flyx_node& n = prog->nodes[i];
       if (n.kind != FLYX_NODE_RUN || n.block < 0 || n.block >= int(m->blocks.size()))
         return fail("vision program: invalid node");
-      const int k = m->block(n.block).kind;
+      const auto& block = m->block(n.block);
+      const int k = block.kind;
+      if (k == FLYX_BLOCK_VISION_STEM) {
+        has_class = block.vision_stem.cls_token >= 0;
+        if (!flyx::ops::vision_pos_supported(block.vision_stem.pos_mode, has_class))
+          return fail("vision program: unsupported stem position mode");
+      }
+      if (k == FLYX_BLOCK_VIT_ATTN && !flyx::ops::vision_rope_supported(block.vit_attn.rope_mode, has_class))
+        return fail("vision program: unsupported attention rotary mode");
       if (k < FLYX_BLOCK_VISION_STEM || k > FLYX_BLOCK_VISION_MERGE)
         return fail("vision program: non-vision block kind " + std::to_string(k));
     }
@@ -2229,6 +2236,7 @@ int prefill(flyx_plan* bp, flyx_seq* bs, const int32_t* tokens, int32_t n, const
 // ---- Stateless Vision Encoder (ABI 44) --------------------------------------------------
 
 struct VisionState {
+  std::vector<int32_t> class_segments;
   int rows = 0;
   int width = 0;
   Vec x;
@@ -2271,17 +2279,38 @@ void run_vision_stem(const RefModel* M, const flyx_vision_stem_block& B, const f
       const size_t idx = size_t(r % pos_rows) * H;
       for (int c = 0; c < H; ++c) vs->x[size_t(r) * H + c] += pos[idx + c];
     }
-  } else if (B.pos_mode == FLYX_VPOS_BILINEAR_2D && B.pos_w >= 0) {
+  } else if ((B.pos_mode == FLYX_VPOS_BILINEAR_2D || B.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL) && B.pos_w >= 0) {
     const Vec& pos = M->vec(B.pos_w);
     if (B.pos_grid_h <= 0 || B.pos_grid_w <= 0 ||
         size_t(B.pos_grid_h) * size_t(B.pos_grid_w) * size_t(H) > pos.size())
       throw std::runtime_error("vision_stem: pos_grid_h * pos_grid_w exceeds pos_w rows");
     vision_pos_embed_bilinear_add(vs->x.data(), pos.data(), B.pos_grid_h, B.pos_grid_w, H,
-                                  vs->grid_thw, vs->n_grids, B.merge_size);
+                                  vs->grid_thw, vs->n_grids, B.merge_size, B.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL);
+  }
+  if (B.cls_token >= 0) {
+    vs->class_segments = vision_class_segments(*in);
+    vs->cu_seqlens = vs->class_segments.data();
+    vs->n_segs = in->n_grids;
+    vs->rows = vs->class_segments.back();
+    Vec cls = M->vec(B.cls_token);
+    if (cls.size() != size_t(H)) throw std::runtime_error("invalid vision class vector");
+    if (B.cls_position >= 0) {
+      const auto& pos = M->vec(B.cls_position);
+      if (pos.size() != cls.size()) throw std::runtime_error("invalid vision class position");
+      for (int i = 0; i < H; ++i) cls[i] += pos[i];
+    }
+    Vec expanded(size_t(vs->rows) * H);
+    for (int g = 0; g < vs->n_grids; ++g) {
+      const int start = vs->cu_seqlens[g];
+      auto dst = expanded.begin() + size_t(start) * H;
+      std::copy(cls.begin(), cls.end(), dst);
+      std::copy_n(vs->x.data() + size_t(start - g) * H, size_t(vs->cu_seqlens[g + 1] - start - 1) * H, dst + H);
+    }
+    vs->x.swap(expanded);
   }
   if (B.pre_norm.w >= 0 || B.pre_norm.b >= 0) {
     Vec tmp(static_cast<size_t>(H));
-    for (int r = 0; r < N; ++r) {
+    for (int r = 0; r < vs->rows; ++r) {
       vnorm(M, B.pre_norm, &vs->x[size_t(r) * H], H, tmp.data());
       std::copy(tmp.begin(), tmp.end(), &vs->x[size_t(r) * H]);
     }
@@ -2327,14 +2356,15 @@ void run_vit_attn(const RefModel* M, const flyx_vit_attn_block& B, VisionState* 
       }
     }
   }
-  if (B.rope_mode == FLYX_VROPE_AXIAL_2D) {
+  if (B.rope_mode == FLYX_VROPE_AXIAL_2D || B.rope_mode == FLYX_VROPE_PAIRWISE_WH) {
     std::vector<int32_t> ch, cw;
-    vision_spatial_coords(vs->grid_thw, vs->n_grids, B.merge_size, &ch, &cw);
+    const bool pairwise = B.rope_mode == FLYX_VROPE_PAIRWISE_WH;
+    vision_spatial_coords(vs->grid_thw, vs->n_grids, B.merge_size, &ch, &cw, !vs->class_segments.empty());
     if (int(ch.size()) != N) throw std::runtime_error("vit_attn: grid_thw patch count mismatch");
     for (int r = 0; r < N; ++r)
       for (int hh = 0; hh < nh; ++hh) {
-        rope_2d_axial(&Q[(size_t(r) * nh + hh) * hd], ch[size_t(r)], cw[size_t(r)], B.theta, hd);
-        rope_2d_axial(&K[(size_t(r) * nh + hh) * hd], ch[size_t(r)], cw[size_t(r)], B.theta, hd);
+        rope_2d_axial(&Q[(size_t(r) * nh + hh) * hd], ch[size_t(r)], cw[size_t(r)], B.theta, hd, pairwise);
+        rope_2d_axial(&K[(size_t(r) * nh + hh) * hd], ch[size_t(r)], cw[size_t(r)], B.theta, hd, pairwise);
       }
   }
   Vec out(size_t(N) * proj_w, 0.0);
@@ -2388,6 +2418,17 @@ void run_vit_mlp(const RefModel* M, const flyx_vit_mlp_block& B, VisionState* vs
 }
 
 void run_vision_merge(const RefModel* M, const flyx_vision_merge_block& B, VisionState* vs) {
+  if (!vs->class_segments.empty()) {
+    for (int g = 0; g < vs->n_grids; ++g) {
+      const int start = vs->class_segments[g];
+      const size_t count = size_t(vs->class_segments[g + 1] - start - 1) * vs->width;
+      std::memmove(vs->x.data() + size_t(start - g) * vs->width, vs->x.data() + size_t(start + 1) * vs->width,
+                   count * sizeof(double));
+    }
+    vs->rows -= vs->n_grids;
+    vs->x.resize(size_t(vs->rows) * vs->width);
+    vs->class_segments.clear();
+  }
   const int N = vs->rows, H = B.in_hidden;
   const int m = std::max(1, B.merge_size);
   const int group = m * m;

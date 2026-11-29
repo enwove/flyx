@@ -174,7 +174,8 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
       if (model.drafts_trees(d)) {
         if (!lower_trees(d)) return false;
         if (pinned >= 0) {  // its rounds alone
-          out->widths.assign(1, out->widths.back());
+          const int width = out->widths.back();
+          out->widths.assign(1, width);
           out->drafters.assign(1, d);
           out->drafter_trees.assign(1, true);
           flyx_plan* keep = out->rounds.back();

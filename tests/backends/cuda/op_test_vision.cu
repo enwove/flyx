@@ -132,48 +132,57 @@ void test_gemm_f32() {
   }
 }
 
-void test_vision_pos_embed() {
-  std::printf("vision_pos_embed\n");
-  seed("vision_pos_embed", 48, 1152);
-  const int H = 128, pos_h = 48, pos_w = 48, merge = 2;
-  const int32_t grids[6] = {1, 12, 16, 1, 8, 10};
-  const int N = 12 * 16 + 8 * 10;
-  const Vec x = randv(size_t(N) * H);
-  const Vec pos = randv(size_t(pos_h * pos_w) * H);
-
-  Vec want_bi = x;
-  ops::vision_pos_embed_bilinear_add(want_bi.data(), pos.data(), pos_h, pos_w, H, grids, 2, merge);
-
+void test_bilinear_positions(const std::vector<int32_t>& grids, int side, bool half_pixel) {
+  const int hidden = 128, merge = 2, n_grids = int(grids.size()) / 3;
   std::vector<int32_t> ch, cw, rgh, rgw;
-  ops::vision_spatial_coords(grids, 2, merge, &ch, &cw);
-  for (int i = 0; i < 12 * 16; ++i) rgh.push_back(12), rgw.push_back(16);
-  for (int i = 0; i < 8 * 10; ++i) rgh.push_back(8), rgw.push_back(10);
-
-  float *dx = up(x), *dpos = up(pos);
-  int32_t *dch = dev<int32_t>(N), *dcw = dev<int32_t>(N), *dgh = dev<int32_t>(N), *dgw = dev<int32_t>(N);
-  CK(cudaMemcpy(dch, ch.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dcw, cw.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dgh, rgh.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dgw, rgw.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
-  vision_pos_embed_bilinear_add(dx, dpos, pos_h, pos_w, H, dch, dcw, dgh, dgw, N, 0);
-  expect("vision_pos_embed_bilinear_add 2 grids", down(dx, x.size()), want_bi, 1e-5);
-
-  // Fixed position embedding modulo pos_rows
-  const int pos_rows = 64;
-  Vec want_fix = x;
-  for (int r = 0; r < N; ++r)
-    for (int c = 0; c < H; ++c) want_fix[size_t(r) * H + c] += pos[size_t(r % pos_rows) * H + c];
-  float* dx2 = up(x);
-  vision_pos_embed_add(dx2, dpos, pos_rows, H, N, 0);
-  expect("vision_pos_embed_add fixed", down(dx2, x.size()), want_fix, 1e-6);
-
+  ops::vision_spatial_coords(grids.data(), n_grids, merge, &ch, &cw);
+  for (int g = 0; g < n_grids; ++g) {
+    const int h = grids[3 * g + 1], w = grids[3 * g + 2];
+    rgh.insert(rgh.end(), h * w, h);
+    rgw.insert(rgw.end(), h * w, w);
+  }
+  const int rows = int(ch.size());
+  const Vec x = randv(size_t(rows) * hidden), table = randv(size_t(side) * side * hidden);
+  Vec expected = x;
+  ops::vision_pos_embed_bilinear_add(expected.data(), table.data(), side, side, hidden, grids.data(), n_grids,
+                                     merge, half_pixel);
+  auto upload = [&](const std::vector<int32_t>& coords) {
+    auto* p = dev<int32_t>(rows);
+    CK(cudaMemcpy(p, coords.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice));
+    return p;
+  };
+  auto *dch = upload(ch), *dcw = upload(cw), *dgh = upload(rgh), *dgw = upload(rgw);
+  float *dx = up(x), *dpos = up(table);
+  vision_pos_embed_bilinear_add(dx, dpos, side, side, hidden, dch, dcw, dgh, dgw, rows, 0, half_pixel);
+  expect(half_pixel ? "half-pixel vision positions" : "align-corners vision positions",
+         down(dx, x.size()), expected, 1e-5);
   cudaFree(dx);
-  cudaFree(dx2);
   cudaFree(dpos);
   cudaFree(dch);
   cudaFree(dcw);
   cudaFree(dgh);
   cudaFree(dgw);
+}
+
+void test_vision_pos_embed() {
+  std::printf("vision_pos_embed\n");
+  seed("vision_pos_embed", 48, 1152);
+  const std::vector<int32_t> grids = {1, 12, 16, 1, 8, 10};
+  test_bilinear_positions(grids, 48, false);
+  test_bilinear_positions(grids, 48, true);
+  test_bilinear_positions({1, 64, 2, 1, 70, 70, 1, 2, 128}, 32, true);
+
+  // Fixed positions wrap at the end of the table.
+  const int rows = 272, pos_rows = 64, hidden = 128;
+  const Vec x = randv(size_t(rows) * hidden), pos = randv(size_t(pos_rows) * hidden);
+  Vec expected = x;
+  for (int r = 0; r < rows; ++r)
+    for (int c = 0; c < hidden; ++c) expected[size_t(r) * hidden + c] += pos[size_t(r % pos_rows) * hidden + c];
+  float *dx = up(x), *dpos = up(pos);
+  vision_pos_embed_add(dx, dpos, pos_rows, hidden, rows, 0);
+  expect("vision_pos_embed_add fixed", down(dx, x.size()), expected, 1e-6);
+  cudaFree(dx);
+  cudaFree(dpos);
 }
 
 void test_vision_rope_2d() {
@@ -187,22 +196,25 @@ void test_vision_rope_2d() {
     std::vector<int32_t> ch, cw;
     ops::vision_spatial_coords(grid, 1, 2, &ch, &cw);
     const Vec qkv = randv(size_t(N) * ld);
-    Vec want = qkv;
-    for (int r = 0; r < N; ++r) {
-      for (int h = 0; h < nh; ++h) {
-        ops::rope_2d_axial(&want[size_t(r) * ld + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd);
-        ops::rope_2d_axial(&want[size_t(r) * ld + pw + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd);
+    for (bool pairwise : {false, true}) {
+      if (pairwise) ch[0] = cw[0] = -1;  // CLS has zero angle in both axes.
+      Vec want = qkv;
+      for (int r = 0; r < N; ++r) {
+        for (int h = 0; h < nh; ++h) {
+          ops::rope_2d_axial(&want[size_t(r) * ld + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd, pairwise);
+          ops::rope_2d_axial(&want[size_t(r) * ld + pw + size_t(h) * hd], ch[size_t(r)], cw[size_t(r)], theta, hd, pairwise);
+        }
       }
+      float* dqkv = up(qkv);
+      int32_t *dch = dev<int32_t>(N), *dcw = dev<int32_t>(N);
+      CK(cudaMemcpy(dch, ch.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dcw, cw.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
+      vision_rope_2d(dqkv, ld, 0, pw, nh, hd, theta, dch, dcw, N, 0, pairwise);
+      expect("vision_rope_2d hd=" + std::to_string(hd), down(dqkv, qkv.size()), want, 1e-5);
+      cudaFree(dqkv);
+      cudaFree(dch);
+      cudaFree(dcw);
     }
-    float* dqkv = up(qkv);
-    int32_t *dch = dev<int32_t>(N), *dcw = dev<int32_t>(N);
-    CK(cudaMemcpy(dch, ch.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dcw, cw.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
-    vision_rope_2d(dqkv, ld, 0, pw, nh, hd, theta, dch, dcw, N, 0);
-    expect("vision_rope_2d hd=" + std::to_string(hd), down(dqkv, qkv.size()), want, 1e-5);
-    cudaFree(dqkv);
-    cudaFree(dch);
-    cudaFree(dcw);
   }
 }
 

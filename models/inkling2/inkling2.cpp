@@ -17,6 +17,8 @@
 
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
+#include "models/formats/inkling2.h"
+#include "models/vision/preprocess.h"
 
 namespace flyx::models::inkling2 {
 namespace {
@@ -131,6 +133,7 @@ class Inkling2 final : public Model {
     int moe = -1;
   };
   LogicalLayer build_logical_layer(int ip, int pass, const Config& c);
+  void build_vision(const ModelFile&, const Config&, int companion);
   void add_body(std::vector<flyx_node>* p) const;
 
   int embed_ = -1, head_ = -1, output_res_query_ = -1;
@@ -268,6 +271,117 @@ Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Con
   return {attn_id, moe_id};
 }
 
+void Inkling2::build_vision(const ModelFile& file, const Config& c, int companion) {
+  const GgufMeta meta(file.header().at("companions").at(companion));
+  if (meta.text_or("vision.projector_type", "") != "inkling2v")
+    throw std::runtime_error("Inkling-2 requires an inkling2v vision projector");
+  const int H = meta.count("vision.embedding_length"), heads = meta.count("vision.attention.head_count");
+  const int I = meta.count("vision.feed_forward_length"), layers = meta.count("vision.block_count");
+  const int P = meta.count("vision.patch_size"), M = meta.count("vision.spatial_merge_size");
+  const int base = meta.count("vision.image_size"), side = base / P;
+  const int D = meta.count("vision.projection_dim");
+  if (D != c.hidden) throw std::runtime_error("inkling2v projection_dim differs from target embedding width");
+  if (H % heads || H / heads % 4 || H > INT_MAX / 3 || base % P || !side ||
+      side > INT_MAX / side || P > INT_MAX / 3 / P || M > INT_MAX / M / H || M > INT_MAX / P)
+    throw std::runtime_error("invalid inkling2v dimensions");
+  const int token = find_added_token(file, formats::kInkling2ImagePlaceholder);
+  if (token < 0 || token >= c.vocab_unpadded)
+    throw std::runtime_error("inkling2v requires its image placeholder in the target vocabulary");
+  vision::Inkling2VisionParams params{P, M, D, token, {}, {}};
+  if (meta.at("vision.image_mean").size() != 3 || meta.at("vision.image_std").size() != 3)
+    throw std::runtime_error("inkling2v requires three RGB normalization components");
+  params.mean = meta.at("vision.image_mean").get<std::array<float, 3>>();
+  params.std = meta.at("vision.image_std").get<std::array<float, 3>>();
+  for (int i = 0; i < 3; ++i)
+    if (!std::isfinite(params.mean[i]) || !std::isfinite(params.std[i]) || !(params.std[i] > 0))
+      throw std::runtime_error("invalid inkling2v image normalization");
+  const double eps = meta.real_or("vision.attention.layer_norm_epsilon", 1e-5);
+  auto name = [&](const std::string& n) { return ModelFile::companion_name(companion, n); };
+  auto weight = [&](const std::string& n, std::vector<int64_t> dims) {
+    return tables_.weight(name(n), std::move(dims));
+  };
+  auto norm = [&](const std::string& n) {
+    return tables_.vnorm(FLYX_NORM_LAYER, name(n + ".weight"), name(n + ".bias"), H, 0, eps);
+  };
+  const flyx_vnorm no_norm{FLYX_NORM_LAYER, -1, -1, 0, 0, eps};
+  std::vector<flyx_node> nodes;
+  auto run = [&](const flyx_block& block) { nodes.push_back({FLYX_NODE_RUN, tables_.block(block), 0, 0}); };
+
+  flyx_block stem{};
+  stem.kind = FLYX_BLOCK_VISION_STEM;
+  auto& s = stem.vision_stem;
+  s.hidden = H;
+  s.in_dim = 3 * P * P;
+  s.patch_w = weight("v.patch_embd.weight", {H, 3, P, P});
+  s.patch_w2 = s.patch_b = -1;
+  s.cls_token = weight("v.class_embd", {H});
+  s.cls_position = weight("v.class_position_embd.weight", {H});
+  s.pos_mode = FLYX_VPOS_BILINEAR_HALF_PIXEL;
+  s.pos_w = weight("v.position_embd.weight", {side * side, H});
+  s.pos_grid_h = s.pos_grid_w = side;
+  s.merge_size = M;
+  s.pre_norm = norm("v.pre_ln");
+  run(stem);
+  for (int layer = 0; layer < layers; ++layer) {
+    const auto prefix = "v.blk." + std::to_string(layer) + ".";
+    flyx_block attn{};
+    attn.kind = FLYX_BLOCK_VIT_ATTN;
+    auto& a = attn.vit_attn;
+    a.hidden = H;
+    a.n_heads = heads;
+    a.head_dim = H / heads;
+    a.norm = norm(prefix + "ln1");
+    a.q_norm = a.k_norm = no_norm;
+    a.rope_mode = FLYX_VROPE_PAIRWISE_WH;
+    a.merge_size = M;
+    a.theta = 10000;
+    a.qkv = a.qkv_b = -1;
+    a.q = weight(prefix + "attn_q.weight", {H, H});
+    a.k = weight(prefix + "attn_k.weight", {H, H});
+    a.v = weight(prefix + "attn_v.weight", {H, H});
+    a.q_b = weight(prefix + "attn_q.bias", {H});
+    a.k_b = weight(prefix + "attn_k.bias", {H});
+    a.v_b = weight(prefix + "attn_v.bias", {H});
+    a.o = weight(prefix + "attn_out.weight", {H, H});
+    a.o_b = weight(prefix + "attn_out.bias", {H});
+    a.layer_scale = weight(prefix + "ls1.weight", {H});
+    run(attn);
+    flyx_block mlp{};
+    mlp.kind = FLYX_BLOCK_VIT_MLP;
+    auto& f = mlp.vit_mlp;
+    f.hidden = H;
+    f.inter = I;
+    f.norm = norm(prefix + "ln2");
+    f.act = FLYX_VACT_GELU;
+    f.gate = f.gate_b = -1;
+    f.fc1 = weight(prefix + "ffn_up.weight", {I, H});
+    f.fc1_b = weight(prefix + "ffn_up.bias", {I});
+    f.fc2 = weight(prefix + "ffn_down.weight", {H, I});
+    f.fc2_b = weight(prefix + "ffn_down.bias", {H});
+    f.layer_scale = weight(prefix + "ls2.weight", {H});
+    run(mlp);
+  }
+  flyx_block merge{};
+  merge.kind = FLYX_BLOCK_VISION_MERGE;
+  auto& m = merge.vision_merge;
+  m.merge_mode = FLYX_VMERGE_SPATIAL_CONCAT;
+  m.merge_size = M;
+  m.in_hidden = H;
+  m.out_hidden = D;
+  m.norm = no_norm;
+  m.act = FLYX_VACT_GELU;
+  const auto* fc = file.tensor(name("mm.1.weight"));
+  if (!fc || fc->ndim != 2 || fc->shape[0] < 1 || fc->shape[0] > INT_MAX)
+    throw std::runtime_error("invalid inkling2v mm.1.weight");
+  m.fc1_out = int(fc->shape[0]);
+  m.fc1 = weight("mm.1.weight", {m.fc1_out, M * M * H});
+  m.fc2 = weight("mm.2.weight", {D, m.fc1_out});
+  m.fc1_b = tables_.has(name("mm.1.bias")) ? weight("mm.1.bias", {m.fc1_out}) : -1;
+  m.fc2_b = tables_.has(name("mm.2.bias")) ? weight("mm.2.bias", {D}) : -1;
+  run(merge);
+  set_vision(std::make_unique<vision::Inkling2VisionAdapter>(params), std::move(nodes));
+}
+
 bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
   Config c = read_gguf_config(file);
   const int n_visits = c.core_start + c.n_passes * (c.core_end - c.core_start) + (c.n_phys - c.core_end);
@@ -284,14 +398,14 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
 
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, nullptr, /*has_dv=*/false, &unclaimed);
-  if (!unclaimed.empty()) {
-    const int i = unclaimed.front();
-    const json& ch = file.header().at("companions").at(size_t(i));
-    if (ch.is_object() && ch.value("arch", "") == "clip")
-      return *err = "an inkling2_loop model does not support a vision projector (--mmproj)", false;
-    return *err = "companion file " + std::to_string(i + 1) +
-                  ": inkling2_loop requires a supported companion drafter",
-           false;
+  int projector = -1;
+  for (int i : unclaimed) {
+    const auto& header = file.header().at("companions").at(i);
+    if (!header.is_object() || header.value("arch", "") != "clip")
+      return *err = "companion file " + std::to_string(i + 1) +
+                    ": inkling2_loop requires a supported companion drafter or vision projector", false;
+    if (projector >= 0) return *err = "duplicate vision projector for inkling2_loop", false;
+    projector = i;
   }
 
   trained_ctx_ = c.trained_ctx;
@@ -347,6 +461,7 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
     const int blk = drafters_reg_.attach(kind, file, T, target, nullptr, &reach);
     add_drafter(kind, blk, reach);
   }
+  if (o.vision && projector >= 0) build_vision(file, c, projector);
   finish(c.hidden, c.vocab_unpadded);
   return true;
 }

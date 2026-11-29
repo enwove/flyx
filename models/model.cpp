@@ -495,7 +495,7 @@ constexpr ArchEntry kArchitectures[] = {
     {"qwen4exp", qwen4exp::open, true, false, nullptr, qwen4exp::kPleTable},
     {"qwen3", llama::open, true, false, "lora"},  // Llama's layer with q/k norms; their own adapters (a V-LoRA)
     {"llama", llama::open, false, false, "lora"},
-    {"inkling2_loop", inkling2::open, true, false, nullptr},
+    {"inkling2_loop", inkling2::open, true, true, nullptr},
 };
 
 }  // namespace

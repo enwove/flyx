@@ -17,6 +17,9 @@ using interfaces::ojson;
 using interfaces::OutputEvent;
 using interfaces::ReplyRules;
 
+// One literal per image in the upstream template, between content_image and end_message.
+inline constexpr std::string_view kInkling2ImagePlaceholder = "<|unused_200054|>";
+
 bool is_inkling2_template(std::string_view source);
 
 std::unique_ptr<interfaces::OutputParser> make_inkling2_parser(const std::vector<ojson>* tools);
