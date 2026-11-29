@@ -753,28 +753,35 @@ void gemma4(const std::string& dir, const std::string& backend) {
                              " of 24 places (8-bit inputs)");
     }
   }
-  // With experts beside every MLP (26B-A4B's layers): transformers' tokens on float32 weights, and its tokens teacher
-  // forced in passes of 64 rows (bf16 tensor cores) and on Q8_0 weights (half-precision inputs).  A row's experts
-  // are the router's two best of eight: of the hundreds of choices a case makes some nearly tie, and the rounding of
-  // an input moves an expert there, which can move a token.  Prompt lookup's rounds and the unfused kernels give
-  // plain decoding's tokens; the float64 backend's, teacher forced, at 8-bit inputs.
+  // With experts beside every MLP (26B-A4B's layers): transformers' tokens on float32 weights, from the GGUF file and
+  // from transformers' layout through python/convert (tiny_gemma4_moe_f32.flyx: its MoE rules, models/gemma4's .flyx
+  // names of the experts), and its tokens teacher forced in passes of 64 rows (bf16 tensor cores) and on Q8_0 weights
+  // (half-precision inputs).  A row's experts are the router's two best of eight: of the hundreds of choices a case
+  // makes some nearly tie, and the rounding of an input moves an expert there, which can move a token.  Prompt
+  // lookup's rounds and the unfused kernels give plain decoding's tokens; the float64 backend's, teacher forced, at
+  // 8-bit inputs.
   {
     const std::string moe = dir + "/tiny_gemma4_moe.gguf", moe32 = dir + "/tiny_gemma4_moe_f32.gguf";
     std::ifstream fm(dir + "/golden_gemma4_moe.json"), fm32(dir + "/golden_gemma4_moe_f32.json");
     const json gm = json::parse(fm), gm32 = json::parse(fm32);
     auto f32_exact = engine(moe32, backend, {.activations = "exact"});
     auto f32_long = engine(moe32, backend, {.prefill_chunk = 64, .activations = "exact"});
+    auto flyx32_exact = engine(dir + "/tiny_gemma4_moe_f32.flyx", backend, {.activations = "exact"});
     auto q8_exact = engine(moe, backend, {.activations = "exact"});
+    const std::pair<Engine*, std::string> f32_files[] = {
+        {f32_exact.get(), "tiny gemma4_moe_f32"}, {flyx32_exact.get(), "tiny gemma4_moe_f32 .flyx (python/convert)"}};
     for (const auto& item : gm32.at("cases")) {
       const auto p = item.at("prompt").get<std::vector<int32_t>>();
       const auto want = item.at("tokens").get<std::vector<int32_t>>();
-      if (backend == "cpu_ref") {
-        check(same_tokens(tokens_of(*f32_exact, p, int(want.size())), want), "tiny gemma4_moe_f32: transformers' tokens");
-      } else {  // a pass's 1..16-row GEMMs read float32 inputs as two bf16 halves: a routing tie closer than that moves
-        const int short_agree = forced_agreement(*f32_exact, p, want);
-        check(short_agree + 1 >= int(want.size()), "tiny gemma4_moe_f32: transformers' tokens teacher forced, at " +
-                                                       std::to_string(short_agree) + " of " +
-                                                       std::to_string(want.size()));
+      for (const auto& [e, what] : f32_files) {
+        if (backend == "cpu_ref") {
+          check(same_tokens(tokens_of(*e, p, int(want.size())), want), what + ": transformers' tokens");
+        } else {  // a pass's 1..16-row GEMMs read float32 inputs as two bf16 halves: a closer routing tie moves
+          const int short_agree = forced_agreement(*e, p, want);
+          check(short_agree + 1 >= int(want.size()), what + ": transformers' tokens teacher forced, at " +
+                                                         std::to_string(short_agree) + " of " +
+                                                         std::to_string(want.size()));
+        }
       }
       const int agree = forced_agreement(*f32_long, p, want);
       check(agree + 1 >= int(want.size()), "tiny gemma4_moe_f32: transformers' tokens teacher forced in passes of up "

@@ -35,6 +35,9 @@
                          the same with experts of 64 in GGML's NVFP4 as llama.cpp's converter writes NVIDIA's
                          26B-A4B: gate and up apart, each expert's matrices over a scale of its own (`.scale`, [E]),
                          the router's per-expert scale folded into down's
+    tiny_gemma4_moe_f32.gguf, golden_gemma4_moe_f32.json, hf_gemma4_moe_f32/, tiny_gemma4_moe_f32.flyx
+                         tiny_gemma4_moe.gguf's model in float32, also as a Hugging Face directory, and python/convert's
+                         .flyx of that (its MoE rules)
     tiny_gemma4_e.gguf, golden_gemma4_e.json, tiny_gemma4_e_assistant/, hf_gemma4_e/, tiny_gemma4_e.flyx
                          the same layers as E2B and E4B lay theirs out: an input of its own for every layer (64 wide,
                          per_layer_token_embd and per_layer_model_proj) through a stage after each MLP, v projected on
@@ -141,13 +144,17 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     """quant False: every tensor float32 (no input rounding anywhere); moe: experts beside every MLP; nvfp4: those
     experts in GGML's NVFP4, through this writer of its blocks (make_gguf.py's nvfp4_blocks).  Skipped where the files
     are there, made from the same inputs (their stamp).  e: E2B's and E4B's layers (per-layer inputs, shared K/V)."""
-    extras = quant and not moe  # the assistant, the HF directory and its .flyx files: the dense Q8 models'
+    with_assistant = quant and not moe  # the dense Q8 models': an assistant, the MLPs in NVFP4 (but E2B's and E4B's)
+    # the HF directory and its .flyx file: theirs, and the float32 experts' (python/convert's MoE rules)
+    with_flyx = with_assistant or (moe and not quant and nvfp4 is None)
     stamp = out / f"tiny_{stem}.stamp"
     digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
     assistant_dir = out / f"tiny_{stem}_assistant"
     made = [out / f"tiny_{stem}.gguf", out / f"golden_{stem}.json"]
-    if extras:
-        made += [assistant_dir / "model.safetensors", out / f"tiny_{stem}_assistant.gguf", out / f"tiny_{stem}.flyx"]
+    if with_flyx:
+        made += [out / f"tiny_{stem}.flyx"]
+    if with_assistant:
+        made += [assistant_dir / "model.safetensors", out / f"tiny_{stem}_assistant.gguf"]
         if not e:
             made += [out / f"tiny_{stem}_nvfp4.flyx"]
     if stamp.exists() and stamp.read_text() == digest and all(m.exists() for m in made):
@@ -336,13 +343,13 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     w.close()
 
     eos = [special["<turn|>"], special["<eos>"]]
-    if extras:  # the same weights (the blocks' values) through transformers' layout and python/convert
+    if with_flyx:  # the same weights (the blocks' values) through transformers' layout and python/convert
         sys.path.insert(0, str(CONVERT))
         from flyx_convert import convert  # noqa: E402
         merge_pairs = [(bt[ord("t")], bt[ord("h")]), (bt[ord("h")], bt[ord("e")])]
         write_hf(out / f"hf_{stem}", cfg, sd, tokens, merge_pairs, SPECIALS)
         convert(str(out / f"hf_{stem}"), str(out / f"tiny_{stem}.flyx"), None, log=lambda *_: None)
-        if not e:
+        if with_assistant and not e:
             write_nvfp4(out / f"hf_{stem}", out / f"hf_{stem}_nvfp4")
             convert(str(out / f"hf_{stem}_nvfp4"), str(out / f"tiny_{stem}_nvfp4.flyx"), None, log=lambda *_: None)
 
@@ -396,7 +403,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
                     (weights_only is None or greedy(weights_only, prompt)[0] == tokens)):
                 cases.append({"prompt": prompt, "tokens": tokens, "min_margin": margin})
     assert len(cases) == CASES, f"only {len(cases)} cases with a clear margin"
-    if extras:
+    if with_assistant:
         write_assistant(assistant_dir, model, cases, rng, clustered=e, nkv_full=nkv_full)
     (out / f"golden_{stem}.json").write_text(json.dumps({"eos": eos, "cases": cases}), encoding="utf-8")
     stamp.write_text(digest)
