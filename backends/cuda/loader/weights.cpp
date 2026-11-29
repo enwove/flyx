@@ -724,10 +724,12 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     for (size_t n : weights_of) all += n;
     return all;
   }();
-  for (int w : ws)  // what is quantized into the stack's form: matrices of its width whose values this reads
-    if (mixed && major != kDense && form(w) != major &&
-        (t(w)->ndim != 2 || t(w)->shape[1] != K0 || !numbers(t(w))))
-      throw std::runtime_error(std::string(t(w)->name) + ": a stack member of another width or format");
+  for (int w : ws)  // what is quantized into the stack's form: matrices of its width whose values this reads, their
+    if (mixed && major != kDense && form(w) != major) {  // rows within the staging slots (before any allocation)
+      if (t(w)->ndim != 2 || t(w)->shape[1] != K0 || !numbers(t(w)))
+        throw std::runtime_error(std::string(t(w)->name) + ": a stack member of another width or format");
+      quant_row_bytes(size_t(K0), t(w)->name);
+    }
   if (mixed)
     mixed_.emplace(ws, std::string(t(ws[0])->name) +
                            (major == kBlocks ? ": the others quantized to Q8_0"
@@ -1141,6 +1143,7 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
       throw std::runtime_error(std::string(v->name) + ": stacked linear width mismatch");
     rows += size_t(v->shape[0]);
   }
+  quant_row_bytes(K, t(ws[0])->name);  // a row wider than the staging slots: refused before anything is allocated
   if ((q == DraftQuant::kNvfp4 && K % 64 != 0) || (q == DraftQuant::kQ8 && K % 32 != 0))
     return lin_stack(ws, rows_out, orders);
 

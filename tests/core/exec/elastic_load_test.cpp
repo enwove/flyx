@@ -396,12 +396,14 @@ int main(int argc, char** argv) {
           "preflight preserves greedy and fixed-seed decoding across the switch");
   }
   if (probe_eo.backend == "cuda") {
-    // A packed down projection selects Q8 for an otherwise floating target. A single packed member of a fixed
-    // gate|up stack is converted to BF16 along with the other member. The drafter projection reveals AUTO's choice.
+    // A packed down projection selects Q8 for an otherwise floating target. A fixed gate|up stack of a packed and
+    // a floating member is held in the format of most of its weights (packed blocks on a tie, the other member
+    // quantized into it), BF16 when the floating one is larger. The drafter projection reveals AUTO's choice.
     const flyx_tensor_view dense{"float", FLYX_DT_BF16, 2, {3, 256, 0, 0}, nullptr, 3 * 512};
     const flyx_tensor_view packed{"down", FLYX_DT_GGML_Q4_K, 2, {3, 256, 0, 0}, nullptr, 3 * 144};
+    const flyx_tensor_view wider{"float", FLYX_DT_BF16, 2, {6, 256, 0, 0}, nullptr, 6 * 512};
     const flyx_weight ws[] = {{&dense, nullptr, nullptr, FLYX_ACT_Q8, 0}, {&packed, nullptr, nullptr, FLYX_ACT_Q8, 0},
-                              {&dense, nullptr, nullptr, FLYX_ACT_Q8, 0}};
+                              {&dense, nullptr, nullptr, FLYX_ACT_Q8, 0}, {&wider, nullptr, nullptr, FLYX_ACT_Q8, 0}};
     flyx_block blocks[2]{};
     blocks[0].kind = FLYX_BLOCK_MLP;
     blocks[0].mlp.gate = blocks[0].mlp.up = 0;
@@ -413,7 +415,7 @@ int main(int argc, char** argv) {
     df.fc = 2;
     df.hidden_norm.w = df.norm.w = df.sel_hid = df.sel_pred = df.sel_succ = -1;
     flyx_model_desc d{};
-    d.n_weights = 3;
+    d.n_weights = 4;
     d.weights = ws;
     d.n_blocks = 2;
     d.blocks = blocks;
@@ -424,7 +426,9 @@ int main(int argc, char** argv) {
     };
     check(draft_bytes() == 3 * 272, "AUTO sees the packed down projection of a mixed target");
     std::swap(blocks[0].mlp.up, blocks[0].mlp.down);
-    check(draft_bytes() == 3 * 512, "AUTO sees the BF16 resident format of the mixed gate/up stack");
+    check(draft_bytes() == 3 * 272, "AUTO sees a gate/up stack half packed as held packed");
+    blocks[0].mlp.gate = 3;
+    check(draft_bytes() == 3 * 512, "AUTO sees a gate/up stack mostly floating as held in BF16");
     return flyx::test::finish("elastic_load_test");
   }
 
