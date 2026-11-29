@@ -640,7 +640,7 @@ void bench_moe_prefill(int argc, char** argv) {
   sc.q8_d = mem.alloc<float>(sc.stage_elems / 32);
   sc.q8_s = mem.alloc<float>(sc.stage_elems / 16);
   sc.bf16_a = mem.alloc<bf16>(sc.stage_elems);  // (bf16 experts)
-  sc.down_buf = mem.alloc<float>(size_t(max_pairs) * H);
+  sc.down_buf = mem.alloc<float>(size_t(max_pairs) * std::max(H, 2 * I));
   float* x = mem.alloc<float>(size_t(max_rows) * H);
   k_fill_f<<<256, 256>>>(x, size_t(max_rows) * H, 31u, -1.f, 2.f);
   float* act = mem.alloc<float>(size_t(max_pairs) * I);

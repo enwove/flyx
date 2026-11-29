@@ -2083,7 +2083,8 @@ struct MoeScratch {
   int* pairs = nullptr;        // [chunk_rows * max_top_k]
   MoeTask* tasks = nullptr;    // [moe_task_room(chunk_rows * max_top_k, max_experts, chunk_rows)] (compacted tasks)
   int* n_tasks = nullptr;      // [kMoeTaskClasses]
-  float* down_buf = nullptr;   // [chunk_rows * max_top_k * H]
+  float* down_buf = nullptr;   // [chunk_rows * max_top_k * max(H, 2 I)]: the down GEMM's outputs, and a bf16 experts'
+                               // pass's gate | up ahead of their activation
   // Pre-staged activations (q8_* and bf16_a alias one buffer sized for stage_elems).
   int8_t* q8_a = nullptr;      // [stage_elems]
   float* q8_d = nullptr;       // [stage_elems / 32]

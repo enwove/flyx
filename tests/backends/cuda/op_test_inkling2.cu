@@ -1924,7 +1924,7 @@ void test_moe_bf16_unaligned() {
   msc.pairs = dev<int>(size_t(P) * top_k);
   msc.tasks = dev<MoeTask>(size_t(P) * top_k);
   msc.n_tasks = dev<int>(1);
-  msc.down_buf = dev<float>(size_t(P) * top_k * H);
+  msc.down_buf = dev<float>(size_t(P) * top_k * std::max(H, 2 * I));
   msc.stage_elems = std::max(size_t(P) * H, size_t(P) * top_k * I);
   msc.bf16_a = dev<bf16>(msc.stage_elems);
   msc.chunk_rows = P;
@@ -2053,7 +2053,7 @@ void test_inkling2_moe() {
   msc.pairs = dev<int>(size_t(R) * top_k);
   msc.tasks = dev<MoeTask>(size_t(R) * top_k);
   msc.n_tasks = dev<int>(1);
-  msc.down_buf = dev<float>(size_t(R) * top_k * H);
+  msc.down_buf = dev<float>(size_t(R) * top_k * std::max(H, 2 * I));
   msc.stage_elems = std::max(size_t(R) * H, size_t(R) * top_k * I);
   const size_t q8_a_b = (msc.stage_elems + 255) / 256 * 256;
   const size_t q8_d_b = (((msc.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
