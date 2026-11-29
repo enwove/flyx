@@ -23,7 +23,8 @@
 // * Gemma 4 (tests/core/modelfile/tiny_gemma4.py): dense, its experts in
 //   Q8_0, float32 and GGML's NVFP4, E2B's and E4B's layers, its assistant from
 //   its directory and from its GGUF, and the same weights through
-//   python/convert as .flyx files.
+//   python/convert as .flyx files; a prompt's last row the same logits, bit
+//   for bit, whichever passes of more than 16 rows prefill it.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1102,58 +1103,63 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
   return true;
 }
 
-// gpt-oss and numerics.md K and F: a prompt's last row gets the same logits, bit for bit, whichever passes of more than
-// 16 rows prefilled it (prefill_align 1: starting anywhere), and with fusion=0: one pass of 700 rows, 300 then 400 (the
-// router's float32 linear in passes on either side of 384 rows), 37 then 663 (the sliding window's key tiles off its
-// pass's start), and one pass of the generic regions, in each mode of the experts' inputs; on the tiny gpt-oss and on
-// the one of heads of 64, whose passes take the CUDA backend's kernels for gpt-oss's heads (the attention making q
-// from the rows' rotary factors attn_prep's pass kernel leaves, and the out projection's 8-bit rows).  On CUDA a
-// prefill chunk of 16384 rows loads and one past it, more than the backend's passes take, is refused at load, saying
-// so.
-void gpt_oss_passes(const std::string& dir, const std::string& backend) {
+// numerics.md K and F: a prompt's last row gets the same logits, bit for bit, whichever passes of more than 16 rows
+// prefilled it (prefill_align 1: starting anywhere), and with fusion=0: one pass of 700 rows, 300 then 400 (a router's
+// float32 linear in passes on either side of 384 rows), 37 then 663 (the sliding window's key tiles off its pass's
+// start), and one pass of the generic regions, with each of `activations` (--activations; "": as the file has it).  A
+// pass's rows go through the experts in one chunk (moe_pass: MXFP4, GGML-block and bf16 experts), so an expert takes as
+// many rows as the pass routes to it.
+void prefill_passes(const std::string& path, const std::string& name, const std::vector<std::string>& activations,
+                    const std::string& backend) {
   std::vector<int32_t> prompt(700);
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
-  for (const std::string stem : {"gpt_oss", "gpt_oss_hd64"}) {
-    const std::string path = dir + "/tiny_" + stem + ".gguf";
-    for (const std::string act : {"", "bf16", "mxfp8", "mxfp8/q8"}) {
-      std::string why;
-      auto e = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .activations = act}, &why);
-      const std::string what = "tiny " + stem + (act.empty() ? std::string() : ", activations " + act);
-      if (!e) {
-        std::printf("  skip %s passes: %s\n", what.c_str(), why.c_str());
-        continue;
-      }
-      auto unfused = backend == "cpu_ref" ? nullptr
-                                          : engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024,
-                                                                   .options = "fusion=0", .activations = act});
-      auto last_logits = [&](Engine& en, size_t split) {
-        const auto* api = en.api();
-        Session s(&en);
-        std::string err;
-        flyx_gen_params g{};
-        g.top_p = 1.f;
-        flyx_round_result rr{};
-        std::vector<float> z(size_t(en.model().desc().vocab));
-        const bool ok = s.init(&err) && (split == 0 || prefill_span(en, s, prompt, 0, split, split)) &&
-                        api->prefill(en.prefill_plan(), s.seq(), prompt.data() + split,
-                                     int32_t(prompt.size() - split), &g) == 0 &&
-                        api->read(s.seq(), &rr) == 0 && api->logits(s.seq(), 0, z.data()) == 0;
-        if (!ok) z.clear();
-        return z;
-      };
-      const auto one = last_logits(*e, 0);
-      auto same = [&](const std::vector<float>& z) {
-        return !one.empty() && z.size() == one.size() && std::memcmp(z.data(), one.data(), one.size() * 4) == 0;
-      };
-      for (size_t split : {size_t(300), size_t(37)})
-        check(same(last_logits(*e, split)), what + ": prefill as passes of " + std::to_string(split) + " and " +
-                                                std::to_string(prompt.size() - split) +
-                                                " rows, the last row's logits are one pass's bits");
-      if (unfused)
-        check(same(last_logits(*unfused, 0)), what + ": prefill with fusion=0, the last row's logits are the fused "
-                                                     "regions' bits");
+  for (const std::string& act : activations) {
+    std::string why;
+    auto e = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .activations = act}, &why);
+    const std::string what = name + (act.empty() ? std::string() : ", activations " + act);
+    if (!e) {
+      std::printf("  skip %s passes: %s\n", what.c_str(), why.c_str());
+      continue;
     }
+    auto unfused = backend == "cpu_ref" ? nullptr
+                                        : engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024,
+                                                                 .options = "fusion=0", .activations = act});
+    auto last_logits = [&](Engine& en, size_t split) {
+      const auto* api = en.api();
+      Session s(&en);
+      std::string err;
+      flyx_gen_params g{};
+      g.top_p = 1.f;
+      flyx_round_result rr{};
+      std::vector<float> z(size_t(en.model().desc().vocab));
+      const bool ok = s.init(&err) && (split == 0 || prefill_span(en, s, prompt, 0, split, split)) &&
+                      api->prefill(en.prefill_plan(), s.seq(), prompt.data() + split, int32_t(prompt.size() - split),
+                                   &g) == 0 &&
+                      api->read(s.seq(), &rr) == 0 && api->logits(s.seq(), 0, z.data()) == 0;
+      if (!ok) z.clear();
+      return z;
+    };
+    const auto one = last_logits(*e, 0);
+    auto same = [&](const std::vector<float>& z) {
+      return !one.empty() && z.size() == one.size() && std::memcmp(z.data(), one.data(), one.size() * 4) == 0;
+    };
+    for (size_t split : {size_t(300), size_t(37)})
+      check(same(last_logits(*e, split)), what + ": prefill as passes of " + std::to_string(split) + " and " +
+                                              std::to_string(prompt.size() - split) +
+                                              " rows, the last row's logits are one pass's bits");
+    if (unfused)
+      check(same(last_logits(*unfused, 0)), what + ": prefill with fusion=0, the last row's logits are the fused "
+                                                   "regions' bits");
   }
+}
+
+// gpt-oss's: its MXFP4 experts in each mode of their inputs, on the tiny gpt-oss and on the one of heads of 64, whose
+// passes take the CUDA backend's kernels for gpt-oss's heads (the attention making q from the rows' rotary factors
+// attn_prep's pass kernel leaves, and the out projection's 8-bit rows).  On CUDA a prefill chunk of 16384 rows loads
+// and one past it, more than the backend's passes take, is refused at load, saying so.
+void gpt_oss_passes(const std::string& dir, const std::string& backend) {
+  for (const std::string stem : {"gpt_oss", "gpt_oss_hd64"})
+    prefill_passes(dir + "/tiny_" + stem + ".gguf", "tiny " + stem, {"", "bf16", "mxfp8", "mxfp8/q8"}, backend);
   if (backend == "cuda") {
     std::string why;
     const std::string path = dir + "/tiny_gpt_oss.gguf";
@@ -1164,6 +1170,16 @@ void gpt_oss_passes(const std::string& dir, const std::string& backend) {
     check(most && past, "--prefill-chunk 16384 loads" + (most ? std::string() : " (" + loaded + ")") +
                             ", 16385 refused at load (" + why + ")");
   }
+}
+
+// Gemma 4's: its experts in GGML blocks (Q8_0, 8-bit inputs) and in bf16 (the float32 file's in a pass, on bf16 tensor
+// cores, beside dense GEMMs whose configuration a pass's rows choose: a short pass's at 37 rows, a long one's at the
+// others); E2B's and E4B's layers, where a pass that samples nothing (the first of two) skips the layers that read
+// another's K/V.
+void gemma4_passes(const std::string& dir, const std::string& backend) {
+  prefill_passes(dir + "/tiny_gemma4_moe.gguf", "tiny gemma4_moe", {""}, backend);
+  prefill_passes(dir + "/tiny_gemma4_moe_f32.gguf", "tiny gemma4_moe_f32", {""}, backend);
+  prefill_passes(dir + "/tiny_gemma4_e.gguf", "tiny gemma4_e", {""}, backend);
 }
 
 // Greedy through a session, the prompt checkpointed at `checkpoints`: the tokens, every result the device gave, and
@@ -1975,6 +1991,7 @@ int main(int argc, char** argv) {
     gemma4_flyx(dir, backend);
     gemma4_e(dir, backend);
     gemma4_e_head_dim_512(dir, backend);
+    gemma4_passes(dir, backend);
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);
