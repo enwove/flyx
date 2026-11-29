@@ -9,6 +9,7 @@
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/runtime/offload/offload_plan.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 
@@ -1681,6 +1682,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   std::string err;
   if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return -1;
   if (!apply_weight_caps(opts, &bo)) return fail("GPU residency cap exceeds INT_MAX");
+  resolve_expert_path(*desc, &bo);  // the load's own choice (expert_path.h): the same rates, the same path
 
   if (desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))

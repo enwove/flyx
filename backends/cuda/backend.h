@@ -197,6 +197,14 @@ struct BackendOptions {
   // off).  share: the percent of a visit's host experts the CPU takes (-1: the measured crossover); threads: its
   // workers (0: the cores but one); wait_us: how long a round waits for them before computing those experts itself.
   int expert_hybrid = 0, expert_hybrid_share = -1, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
+  // NVFP4 expert offload's path (runtime/offload/expert_path.h): 0 auto (the default: chosen per machine from its
+  // measured link and CPU rates where the offloaded experts are mostly NVFP4, else as expert_direct and expert_hybrid
+  // say), 1 mapped, 2 hybrid (mapped with part of gate|up on the CPU), 3 cpu (the CPU cold-expert path).  Under auto,
+  // expert_direct or expert_hybrid given by name decide as before.  expert_path_cache: the machine's measured rates
+  // between loads (auto, 0 or a folder).
+  int expert_path = 0;
+  std::string expert_path_cache = "auto";
+  bool expert_direct_given = false, expert_hybrid_given = false;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
   int embed = 0;                 // embed=auto (0: host memory unless the GPU has room, open_model), host (1), gpu (2)

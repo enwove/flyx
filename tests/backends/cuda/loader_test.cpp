@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
@@ -767,7 +768,7 @@ void expert_estimates() {
     d.blocks = &b;
     d.n_blocks = 1;
     flyx_open_options opts{};
-    opts.options = c.packed ? "blocks=packed" : "blocks=bf16";
+    opts.options = c.packed ? "blocks=packed,expert_path_cache=0" : "blocks=bf16,expert_path_cache=0";
     opts.gpu_experts_plus_one = flyx_encode_cap(0);
     auto rejected = [&](auto& field, auto bad) {
       auto original = field;
@@ -792,6 +793,8 @@ void expert_estimates() {
       BackendOptions options;
       options.packed_blocks = c.packed;
       options.gpu_experts = hot;
+      options.expert_path_cache = "0";
+      resolve_expert_path(d, &options);  // as the load does (expert_path=auto: NVFP4 experts on this machine's path)
       flyx_bmodel m(options);
       auto plan = plan_offload(d, m.opt);
       WeightLoader loader(&m, d);

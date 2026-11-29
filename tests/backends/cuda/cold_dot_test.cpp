@@ -26,12 +26,49 @@
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
 
 int main() {
   using namespace flyx;
+  // The expert path's choice (expert_path.h) from a machine's rates, GB/s (link, the CPU path's dots, the hybrid's
+  // exact gate|up): no link measured keeps the mapped path, and so does a CPU path below kCpuPathRatio of the link
+  // (round 2's PCIe 5.0 x16 host); at or past it the CPU path (round 2's x8 host, round 1's); the hybrid only where it
+  // beats the mapped path by kHybridPathMargin.  And the rates' file: its text round-trips, another key, version or
+  // checksum is not read.
+  {
+    using cuda::ExpertPath;
+    using cuda::PathRates;
+    auto pick = [](double link, double cpu, double exact) {
+      PathRates r;
+      r.link = link, r.cpu = cpu, r.exact = exact;
+      return cuda::choose_expert_path(r);
+    };
+    test::check(pick(0, 60, 40) == ExpertPath::mapped && pick(52.5, 25.1, 29.3) == ExpertPath::mapped &&
+                    pick(50, 34, 0) == ExpertPath::mapped,
+                "expert path: no link measured, or a CPU path below its ratio of the link, stays mapped");
+    test::check(pick(19.2, 27.7, 26.6) == ExpertPath::cpu && pick(28.9, 58, 40) == ExpertPath::cpu &&
+                    pick(50, 35, 0) == ExpertPath::cpu,
+                "expert path: the CPU path at its ratio of the link or past it");
+    test::check(pick(20, 0, 40) == ExpertPath::hybrid && pick(20, 0, 3) == ExpertPath::mapped,
+                "expert path: the hybrid where its predicted cold reads beat the link by its margin");
+    PathRates r;
+    r.link = 27.25, r.cpu = 58.5, r.exact = 41.125, r.cpu_threads = 7, r.hybrid_threads = 6;
+    const uint64_t key = cuda::expert_path_key("RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6");
+    const std::string text = cuda::encode_path_rates(key, r);
+    PathRates back, untouched;
+    std::string broken = text;
+    broken[broken.find("58.5")] = '9';
+    test::check(cuda::decode_path_rates(text, key, &back) && back.link == r.link && back.cpu == r.cpu &&
+                    back.exact == r.exact && back.cpu_threads == 7 && back.hybrid_threads == 6 &&
+                    !cuda::decode_path_rates(text, key + 1, &untouched) &&
+                    !cuda::decode_path_rates(broken, key, &untouched) && untouched.link == 0 &&
+                    cuda::expert_path_file("f", key) != cuda::expert_path_file("f", key + 1) &&
+                    cuda::expert_path_folder("0").empty(),
+                "expert path rates: the file round-trips; another key or a broken checksum is not read");
+  }
   {
     cuda::ExpertOrder o(8);
     o.counts = {1, 1, 1, 1, 8, 7, 0, 0};

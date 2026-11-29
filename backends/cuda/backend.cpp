@@ -11,6 +11,7 @@
 //   committing the accepted rows and rolling back inside the last rounds are
 //   both folds of a saved state, never a recompute of the prompt.
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/regions/layers.h"
 #include "core/interfaces/memory_policy.h"
@@ -255,7 +256,35 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),
       whole_opt("expert_threads", &BackendOptions::expert_threads),
       whole_opt("expert_simd", &BackendOptions::expert_simd),
-      whole_opt("expert_hybrid", &BackendOptions::expert_hybrid),
+      {"expert_hybrid",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->expert_hybrid_given = true;
+         return parse_whole_val(key, val, &o->expert_hybrid, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_hybrid != def.expert_hybrid || o.expert_hybrid_given
+                    ? "expert_hybrid=" + std::to_string(o.expert_hybrid)
+                    : "";
+       }},
+      {"expert_path",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "mapped", "hybrid", "cpu"}, err)) return false;
+         o->expert_path = val == "mapped" ? 1 : val == "hybrid" ? 2 : val == "cpu" ? 3 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         static const char* names[] = {"auto", "mapped", "hybrid", "cpu"};
+         return o.expert_path ? std::string("expert_path=") + names[o.expert_path & 3] : "";
+       }},
+      {"expert_path_cache",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
+         o->expert_path_cache = val;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_path_cache != def.expert_path_cache ? "expert_path_cache=" + o.expert_path_cache : "";
+       }},
       share_opt("expert_hybrid_share", &BackendOptions::expert_hybrid_share),
       whole_opt("expert_hybrid_threads", &BackendOptions::expert_hybrid_threads),
       whole_opt("expert_hybrid_wait_us", &BackendOptions::expert_hybrid_wait_us),
@@ -279,7 +308,16 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.expert_hybrid_cache != def.expert_hybrid_cache ? "expert_hybrid_cache=" + o.expert_hybrid_cache : "";
        }},
-      flag_opt("expert_direct", &BackendOptions::expert_direct),
+      {"expert_direct",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->expert_direct_given = true;
+         return parse_flag_val(key, val, &o->expert_direct, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_direct != def.expert_direct || o.expert_direct_given
+                    ? std::string("expert_direct=") + (o.expert_direct ? "1" : "0")
+                    : "";
+       }},
       flag_opt("expert_ticket", &BackendOptions::expert_ticket),
       flag_opt("expert_mapped_output", &BackendOptions::expert_mapped_output),
       flag_opt("expert_integer", &BackendOptions::expert_integer),
@@ -774,6 +812,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
+    std::string expert_path;
+    resolve_expert_path(*desc, &resolved, &expert_path);
     if (!nvfp4_inputs(*desc, &resolved.kernels.prefill_fp4, &err)) return fail(err);
     if (resolved.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
@@ -857,6 +897,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (inputs.empty()) inputs = "exact";
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s; inputs %s\n", describe(m->opt).c_str(),
                    table.c_str(), inputs.c_str());
+      if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());
     }
   }
   // The kernels' hard limits, before anything is allocated for the model.

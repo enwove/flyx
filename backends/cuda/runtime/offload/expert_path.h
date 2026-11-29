@@ -1,0 +1,74 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Where NVFP4 expert offload computes its cold experts (option expert_path, weight-offload.md): the mapped path (the
+// GPU reads their host pages over the link: the GPU's bits), the mapped path with part of each round's host gate|up
+// on the CPU (the hybrid cold experts, plan A: the GPU's bits too), or the CPU cold-expert path (the CPU computes
+// them: its own arithmetic, so the output depends on the placement and on the machine).  auto, the default, chooses
+// for a model whose offloaded experts are mostly NVFP4 from this machine's measured rates: the link's (pinned host
+// to device copies), the CPU path's NVFP4 dots on its threads over host memory, and the hybrid's exact NVFP4 gate|up
+// on its workers.  They are measured once a machine (about 0.3 s) and kept in a versioned, checksummed file keyed by
+// the GPU, its PCI slot and driver, the CPU and the thread counts (option expert_path_cache), so every load on the
+// machine, every estimate and the load itself, takes the same choice: it holds for the model's lifetime.
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+
+#include "flyx/backend_abi.h"
+
+namespace flyx::cuda {
+
+struct BackendOptions;
+
+enum class ExpertPath { automatic = 0, mapped = 1, hybrid = 2, cpu = 3 };
+const char* expert_path_name(ExpertPath path);
+
+// A machine's rates, GB/s of expert bytes (0: not measured).
+struct PathRates {
+  double link = 0;   // pinned host memory to the device
+  double cpu = 0;    // the CPU path's NVFP4 dots (its kernels, one input row) on cpu_threads over host memory
+  double exact = 0;  // the hybrid's exact NVFP4 gate|up (cpu_gate_up, one row) on hybrid_threads
+  int cpu_threads = 0, hybrid_threads = 0;
+};
+
+// The CPU path where its dots read host memory at kCpuPathRatio of the link's rate or more.  It does better than its
+// rate says: its cold dots overlap the GPU's resident work instead of stalling it, and its placement by routes leaves
+// it fewer cold bytes (88-89% hits against 85%).  Measured (RTX 5070 Ti, Inkling-2-Mini NVFP4 at 71/128, warm
+// profile, town prompt): at 0.48 (PCIe 5.0 x16, 6 cores) it ties the mapped path (-6% plain, +5% DSpark w3); at 1.44
+// (PCIe 5.0 x8 at 19 GB/s, 12 threads) it decodes 2.3 times as fast; at 2.0 (x8 at 29 GB/s, 7 threads, round 1)
+// 1.2 to 1.5 times.  0.7 leaves the tie to the mapped path, whose output is the GPU's on every machine.  The hybrid
+// takes the rest only where its predicted cold reads beat the mapped path's by kHybridPathMargin: on both hosts it
+// lost to the faster of the other two (x16: -3 to -6% against mapped; x8: +30% against mapped, -42% against the CPU
+// path).
+constexpr double kCpuPathRatio = 0.7, kHybridPathMargin = 1.25;
+// The choice from the rates.  Per byte of a round's cold experts (a SwiGLU expert's gate|up two thirds of its bytes,
+// down one third): mapped 1 / link; the hybrid the CPU's share s of gate|up at `exact` beside the rest over the link,
+// s balancing the two, and never faster than the CPU reads memory (`cpu`); the CPU path 1 / cpu.  No link measured:
+// mapped, today's default.
+ExpertPath choose_expert_path(const PathRates& r);
+// The predicted seconds per byte of each path, for the report.
+void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu);
+
+// Whether NVFP4 planes (GGUF NVFP4 experts) hold at least half of the bytes of the model's offloadable experts, gate|up
+// and down, and some experts are left past the residency cap.
+bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts);
+
+// "0": none; "auto": beside the decode profiles; else that folder.
+std::filesystem::path expert_path_folder(const std::string& option);
+// The file of a machine (its identity: the caller's text) and its text: a version line, the key, the rates, a checksum.
+// The rest of this header is CUDA-free (tests run it on the CPU); the last two need the device (expert_path_rates.cpp).
+uint64_t expert_path_key(const std::string& machine);
+std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint64_t key);
+std::string encode_path_rates(uint64_t key, const PathRates& r);
+bool decode_path_rates(const std::string& text, uint64_t key, PathRates* r);
+
+// This machine's rates: in memory after the first look this process, else the cache's file, else measured and written
+// there (expert_path_rates.cpp; needs the device).  source: "cached", "measured" or "kept" (this process's).
+PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr);
+
+// o's path: expert_path, or with auto (neither expert_direct nor expert_hybrid given) the choice above where the
+// model's offload is NVFP4 expert offload over mapped pages; it sets expert_direct and expert_hybrid.  why: what was
+// chosen and from what, for the verbose report ("" where auto left the options as they were).
+void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr);
+
+}  // namespace flyx::cuda
