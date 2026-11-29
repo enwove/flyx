@@ -53,15 +53,6 @@ rules = [
   { rows = [1, 16], span = 128, chunks = 8, nt = 1, warps = 4, unroll = 4 },  # r1 519 r4 510 r8 514 r16 497
 ]
 
-[[gemm]]  # lm head
-format = "bf16"
-n = 248320
-k = 2560
-rules = [
-  { rows = [1, 8], nt = 1, warps = 16, unroll = 8 },  # r1 703 r4 702 r8 702
-  { rows = [9, 16], nt = 2, warps = 16, unroll = 4 },  # r16 676
-]
-
 [[gemm]]  # mtp q|k|v, dflash2 context k|v
 format = "bf16"
 n = 10240

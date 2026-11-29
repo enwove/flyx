@@ -86,16 +86,6 @@ rules = [
   { rows = [9, 16], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r16 506
 ]
 
-[[gemm]]  # lm head
-format = "bf16"
-n = 248320
-k = 2560
-rules = [
-  { rows = [1, 4], nt = 1, warps = 16, unroll = 8 },  # r1 957 r4 957
-  { rows = [5, 8], nt = 1, warps = 16, unroll = 4 },  # r8 955
-  { rows = [9, 16], nt = 2, warps = 16, unroll = 8 },  # r16 917
-]
-
 [[gemm]]  # mtp q|k|v, dflash2 context k|v
 format = "bf16"
 n = 10240
@@ -236,7 +226,8 @@ rules = [
   { rows = [5, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r8 726 r16 672
 ]
 
-# bf16_rows: the tiles and unrolls below on k_gemm_skinny_mt's bf16 inputs; their rates untimed on this GPU.
+# bf16_rows: the tiles and unrolls below on k_gemm_skinny_mt's bf16 inputs, the MiniCPM5-1B head's on the three-part
+# kernels of its W12 and bf16 copies (k_gemm_w12_mt, k_gemm_skinny3_mt); their rates untimed on this GPU.
 [[gemm]]  # MiniCPM5-1B q|k|v
 format = "bf16_rows"
 n = 2560
