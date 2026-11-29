@@ -51,16 +51,18 @@ Gemma's tokenizer, is what these files test).
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
 import sys
-from importlib import metadata
 from pathlib import Path
 
 import gguf
 import numpy as np
 
+from fixture_stamp import ROOT, inputs_digest
+from tiny_gpt_oss import byte_tokens, quantized  # the tiny gpt-oss's: the same byte tokens, the same GGML blocks
+
+CONVERT, E2E = ROOT / "python" / "convert", ROOT / "tests" / "e2e"
 H, NH, INTER, WINDOW, VOCAB = 64, 4, 96, 8, 512
 SLIDING = [True, True, False, True, True, False]
 NKV_SWA, HD_SWA, NKV_FULL, HD_FULL, ROTARY = 2, 32, 1, 64, 0.25
@@ -76,34 +78,13 @@ A_H, A_INTER, A_LAYERS, DRAFTS, MIN_DRAFT_MARGIN = 32, 48, [True, False], 7, 0.2
 QK_LO, QK_HI = 0.6, 0.8  # q and k norm weights (see put below)
 
 
-def byte_tokens():
-    """GPT-2's printable stand-ins for the 256 bytes (its bytes_to_unicode)."""
-    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
-    cs = bs[:]
-    n = 0
-    for b in range(256):
-        if b not in bs:
-            bs.append(b)
-            cs.append(256 + n)
-            n += 1
-    table = dict(zip(bs, cs))
-    return [chr(table[b]) for b in range(256)]
-
-
-def quantized(a, typ):
-    """a's rows in GGML blocks of type typ, and the values they decode to (typ None: float32 as it is)."""
-    if typ is None:
-        return a.astype(np.float32), a.astype(np.float32)
-    q = gguf.quants.quantize(np.ascontiguousarray(a, dtype=np.float32), typ)
-    return q, gguf.quants.dequantize(q, typ).reshape(a.shape).astype(np.float32)
-
-
-def inputs_digest() -> str:
-    """What the files are made from: this script and the packages that make them."""
-    h = hashlib.sha256(Path(__file__).read_bytes())
-    for pkg in ("torch", "transformers", "gguf", "numpy"):
-        h.update(f"{pkg} {metadata.version(pkg)}\0".encode())
-    return h.hexdigest()
+def made_from() -> str:
+    """What the files are made from (their stamp): this script; tiny_gpt_oss.py (byte_tokens, quantized); make_gguf.py
+    (nvfp4_blocks, the nvfp4 writer make_gguf.main passes) and tests/e2e/make_tiny.py (quantize_nvfp4, write_nvfp4's);
+    python/convert (the .flyx files, write_hf's split); the packages that make them."""
+    here = Path(__file__).resolve().parent
+    return inputs_digest(Path(__file__), ("torch", "transformers", "tokenizers", "safetensors", "gguf", "numpy"),
+                         files=(here / "tiny_gpt_oss.py", here / "make_gguf.py", E2E / "make_tiny.py"), dirs=(CONVERT,))
 
 
 def write_hf(out: Path, cfg, sd, tokens, merges, specials):
@@ -134,7 +115,7 @@ def write_nvfp4(src: Path, dst: Path):
     as they are and named in the config's ignore list, as NVIDIA's Gemma 4 checkpoints."""
     import shutil
     from safetensors.torch import load_file, save_file
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "e2e"))
+    sys.path.insert(0, str(E2E))
     from make_tiny import quantize_nvfp4  # noqa: E402
     dst.mkdir(parents=True, exist_ok=True)
     shutil.copy(src / "tokenizer.json", dst / "tokenizer.json")
@@ -162,13 +143,14 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     are there, made from the same inputs (their stamp).  e: E2B's and E4B's layers (per-layer inputs, shared K/V)."""
     extras = quant and not moe  # the assistant, the HF directory and its .flyx files: the dense Q8 models'
     stamp = out / f"tiny_{stem}.stamp"
+    digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
     assistant_dir = out / f"tiny_{stem}_assistant"
     made = [out / f"tiny_{stem}.gguf", out / f"golden_{stem}.json"]
     if extras:
         made += [assistant_dir / "model.safetensors", out / f"tiny_{stem}_assistant.gguf", out / f"tiny_{stem}.flyx"]
         if not e:
             made += [out / f"tiny_{stem}_nvfp4.flyx"]
-    if stamp.exists() and stamp.read_text() == inputs_digest() and all(m.exists() for m in made):
+    if stamp.exists() and stamp.read_text() == digest and all(m.exists() for m in made):
         return
     import torch
     from transformers import Gemma4ForCausalLM, Gemma4TextConfig
@@ -355,7 +337,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
 
     eos = [special["<turn|>"], special["<eos>"]]
     if extras:  # the same weights (the blocks' values) through transformers' layout and python/convert
-        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "python" / "convert"))
+        sys.path.insert(0, str(CONVERT))
         from flyx_convert import convert  # noqa: E402
         merge_pairs = [(bt[ord("t")], bt[ord("h")]), (bt[ord("h")], bt[ord("e")])]
         write_hf(out / f"hf_{stem}", cfg, sd, tokens, merge_pairs, SPECIALS)
@@ -417,7 +399,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     if extras:
         write_assistant(assistant_dir, model, cases, rng, clustered=e, nkv_full=nkv_full)
     (out / f"golden_{stem}.json").write_text(json.dumps({"eos": eos, "cases": cases}), encoding="utf-8")
-    stamp.write_text(inputs_digest())
+    stamp.write_text(digest)
 
 
 def write_assistant(out: Path, target, cases, rng, clustered: bool = False, nkv_full: int = NKV_FULL):

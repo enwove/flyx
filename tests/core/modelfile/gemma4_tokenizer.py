@@ -16,16 +16,16 @@ it from its tokenizer.json, and tokenizers' own ids.
 """
 from __future__ import annotations
 
-import hashlib
 import json
-from importlib import metadata
 from pathlib import Path
 import sys
 
 import gguf
 import numpy as np
 
-CONVERT = Path(__file__).resolve().parents[3] / "python" / "convert"
+from fixture_stamp import inputs_digest
+
+CONVERT =Path(__file__).resolve().parents[3] / "python" / "convert"
 SPECIALS = ["<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>"]
 VISIBLE = ["<|tool_call>", "<tool_call|>", "<|channel>", "<channel|>"]  # text in the GGUF file (llama.cpp's USER_DEFINED)
 CORPUS = [
@@ -43,22 +43,19 @@ TEXTS = [
 ]
 
 
-def inputs_digest() -> str:
-    """What the files are made from: this script, python/convert's tables and its file writer, and the packages that
-    make them."""
-    h = hashlib.sha256(Path(__file__).read_bytes())
-    for module in ("tokenizer_export.py", "fileformat.py"):
-        h.update((CONVERT / "flyx_convert" / module).read_bytes())
-    for pkg in ("tokenizers", "gguf", "numpy"):
-        h.update(f"{pkg} {metadata.version(pkg)}\0".encode())
-    return h.hexdigest()
+def made_from() -> str:
+    """What the files are made from (their stamp): this script, python/convert's tables and its file writer, and the
+    packages that make them."""
+    return inputs_digest(Path(__file__), ("tokenizers", "gguf", "numpy"),
+                         files=[CONVERT / "flyx_convert" / m for m in ("tokenizer_export.py", "fileformat.py")])
 
 
 def write(out: Path):
     stamp = out / "gemma4_tok.stamp"
+    digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
     tokenizer_json, flyx = out / "hf_gemma4_tok" / "tokenizer.json", out / "gemma4_tok.flyx"
     made = [out / "gemma4_tok.gguf", tokenizer_json, flyx, out / "gemma4_tok.json"]
-    if stamp.exists() and stamp.read_text() == inputs_digest() and all(p.exists() for p in made):
+    if stamp.exists() and stamp.read_text() == digest and all(p.exists() for p in made):
         return
     from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
     sys.path.insert(0, str(CONVERT))
@@ -122,7 +119,7 @@ def write(out: Path):
         ids = tok.encode(text, add_special_tokens=False).ids
         cases.append({"text": text, "ids": ids, "prompt_ids": tok.encode(text).ids})
     (out / "gemma4_tok.json").write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
-    stamp.write_text(inputs_digest())
+    stamp.write_text(digest)
 
 
 if __name__ == "__main__":
