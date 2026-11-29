@@ -869,7 +869,7 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
-MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm) {
+MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const flyx_model_desc& d) {
   MoeBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
@@ -953,12 +953,23 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm) {
     f.sconv = state_of(sm.sconv, b.sconv, "ShortConv");
     f.sconv_offset = b.sconv_offset;
   }
-  // Gemma 4's (ABI 63): its MLP beside the experts, the norms after both and after their sum, together
-  const bool gemma = b.has_mlp || b.has_post_norm || b.has_out_norm;
-  expect(!gemma || (b.has_mlp && b.has_post_norm && b.has_out_norm && b.post_conv < 0 && b.res_query < 0 &&
-                    b.loop_rank == 0 && b.down_b < 0),
-         "an MoE block with some of Gemma 4's MLP beside its experts and norms after them, not all");
-  if (gemma) {
+  // ABI 63: an MLP beside the experts, the norm after them and the norm after their sum, which moe_layer takes
+  // together (its mlp_y path, where the experts' output lands in h, the input shared experts would read, and nothing
+  // else follows the experts)
+  const bool beside_mlp = b.has_mlp || b.has_post_norm || b.has_out_norm;
+  expect(!beside_mlp || (b.has_mlp && b.has_post_norm && b.has_out_norm && b.post_conv < 0 && b.res_query < 0 &&
+                         b.loop_rank == 0 && b.down_b < 0 && !b.has_shared),
+         "an MoE block with some but not all of an MLP beside its experts, the norm after them and the norm after "
+         "their sum (CUDA takes the three together), or with them beside a ShortConv, a depth-residual mix, a loop "
+         "controller, down biases or shared experts");
+  if (beside_mlp) {
+    // what mlp_body runs beside experts (its branch): an MLP block of this width with its norm after down, without a
+    // layer scalar or a per-layer stage
+    const bool is_mlp = b.mlp >= 0 && b.mlp < d.n_blocks && d.blocks[b.mlp].kind == FLYX_BLOCK_MLP;
+    const flyx_mlp_block* g = is_mlp ? &d.blocks[b.mlp].mlp : nullptr;
+    expect(g && g->hidden == b.hidden && g->has_post_norm && !g->has_out_scale && !g->has_per_layer,
+           "an MoE block's MLP beside its experts: not an MLP block of its width with its norm after down, or one "
+           "with a layer scalar or a per-layer stage");
     f.mlp = b.mlp;
     f.post_norm = norm(L, b.post_norm);
     f.out_norm = norm(L, b.out_norm);
@@ -1618,7 +1629,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         break;
       }
       case FLYX_BLOCK_REL_ATTN: put_block(m, i, rel_attn(L, b.rel_attn, sm)); break;
-      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm)); break;
+      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm, d)); break;
       case FLYX_BLOCK_DV: {
         const int e = ref(i, b.dv.embed, FLYX_BLOCK_EMBED, "embedding");
         const int head = ref(i, b.dv.head, FLYX_BLOCK_HEAD, "head");
@@ -1653,7 +1664,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     switch (b.kind) {
       case FLYX_BLOCK_ATTN: put_block(m, i, attention(L, b.attn, sm, carve, q.mtp)); break;
       case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve, q.mtp)); break;
-      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm)); break;
+      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm, d)); break;
       case FLYX_BLOCK_HC: {
         HcBlock hc{};
         hc.phase = b.hc.phase;

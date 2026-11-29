@@ -889,9 +889,12 @@ typedef struct {
   /* ABI 63 (Gemma 4's 26B-A4B), each off in a block built zeroed.  has_router_norm 1: the router reads
    * router_norm(x) (its weight -1: none) * router_in [H] (-1: none) * router_mul, not the experts' normed rows;
    * has_expert_scale 1: the routed weights times expert_scale [E] after their normalization; has_mlp 1: the MLP
-   * block `mlp` (FLYX_BLOCK_MLP: its own norm before it, its post_norm after, never its out_scale) runs beside the
-   * experts on the same rows, its output added to theirs; has_post_norm 1: the experts' output normed (post_norm)
-   * before that sum; has_out_norm 1: x = (x + out_norm(the sum)) * out_scale ([1], -1: 1) in place of x += it. */
+   * block `mlp` (FLYX_BLOCK_MLP of this block's width: its own norm before it, its post_norm after, which it must
+   * have, and neither an out_scale nor a per-layer stage, which the backends refuse there) runs beside the experts
+   * on the same rows, its output added to theirs; has_post_norm 1: the experts' output normed (post_norm) before
+   * that sum; has_out_norm 1: x = (x + out_norm(the sum)) * out_scale ([1], -1: 1) in place of x += it.  The CUDA
+   * backend takes has_mlp, has_post_norm and has_out_norm together, on a block without a ShortConv, depth-residual
+   * mix, loop controller, down biases or shared experts. */
   int32_t has_router_norm;
   flyx_norm router_norm;
   int32_t router_in;
