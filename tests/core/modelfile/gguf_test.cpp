@@ -179,6 +179,44 @@ void damaged(const std::string& path) {
         "any architecture name is read");
 }
 
+// Gemma 4's kind of tokenizer (SentencePiece's BPE) as llama.cpp's converter writes it into a GGUF file
+// (tokenizer.ggml.model gemma4), and through python/convert from its tokenizer.json (gemma4_tokenizer.py): the same
+// description and tables, the marks of its replies text in both (special in the tokenizer.json), the same tokens.
+void same_gemma4_tokenizer(const std::string& flyx, const std::string& gguf) {
+  ModelFile a, b;
+  std::string error;
+  if (!a.open(flyx, &error) || !b.open(gguf, &error)) {
+    check(false, error);
+    return;
+  }
+  check(a.header().at("tokenizer") == b.header().at("tokenizer") &&
+            a.header().at("tokenizer").value("pretokenizer", "") == "gemma4",
+        "gemma4 tokenizer: the same description (pipeline gemma4, the byte tokens' ids)");
+  for (const char* key : {"tokenizer.vocab", "tokenizer.merges"})
+    check(!a.blob(key).empty() && a.blob(key) == b.blob(key), std::string("gemma4 tokenizer: blob ") + key);
+  auto added = [](const ModelFile& f) {
+    const auto blob = f.blob("tokenizer.added");
+    return nlohmann::json::parse(blob.begin(), blob.end(), nullptr, false);
+  };
+  const auto added_a = added(a);
+  auto special = [&](const std::string& content) {  // 1 special, 0 text, -1 not added
+    for (const auto& t : added_a)
+      if (t.is_object() && t.value("content", "") == content) return t.value("special", true) ? 1 : 0;
+    return -1;
+  };
+  check(added_a.is_array() && added_a == added(b) && special("<bos>") == 1 && special("<turn|>") == 1 &&
+            special("<|channel>") == 0 && special("<tool_call|>") == 0,
+        "gemma4 tokenizer: the same added tokens; <bos> and its turns' marks special, its replies' marks text");
+  Tokenizer ta, tb;
+  check(ta.load(a, &error) && tb.load(b, &error), "gemma4 tokenizer loads: " + error);
+  for (const std::string s : {"the quick  brown fox\n\nline two ", "<|turn>user\nhi<turn|><|channel>thought<channel|>",
+                             "na\xc3\xafve \xe6\x97\xa5\xe6\x9c\xac \xf0\x9f\x98\x80"}) {
+    check(ta.encode(s) == tb.encode(s), "gemma4 tokenizer: raw prompt tokenization");
+    const std::vector<TextSpan> literal;
+    check(ta.encode(s, &literal) == tb.encode(s, &literal), "gemma4 tokenizer: client text special-token handling");
+  }
+}
+
 // Where the elements of a GGUF metadata array (`key`, of `element` type) begin in the file: each string's bytes and
 // its length (element 8), or each 4-byte integer (4, 5; length 4).
 std::vector<std::pair<size_t, size_t>> gguf_array(const std::vector<uint8_t>& data, const std::string& key,
@@ -683,6 +721,7 @@ int main(int argc, char** argv) {
   same_file(dir + "/tiny.flyx", dir + "/tiny_bf16.gguf", "qwen35");
   same_file(dir + "/tiny_qwen3.flyx", dir + "/tiny_qwen3_gguf.gguf", "qwen3");
   damaged(dir + "/tiny_qwen3_gguf.gguf");
+  same_gemma4_tokenizer(dir + "/gemma4_tok.flyx", dir + "/gemma4_tok.gguf");
   damaged_gemma4_tokenizer(dir + "/gemma4_tok.gguf");
   quantization_version(dir + "/quant_Q4_K.gguf");
   split_gguf(dir);

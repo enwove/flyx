@@ -1,12 +1,17 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """A small tokenizer of Gemma 4's kind (SentencePiece's BPE as Hugging Face's tokenizers runs it: every space written
 U+2581, BPE over a segment's characters by merge rank, <0xNN> byte tokens for a character the vocabulary lacks), as
-llama.cpp's converter writes Gemma 4's into a GGUF file (tokenizer.ggml.model "gemma4"), and tokenizers' own ids.
+llama.cpp's converter writes Gemma 4's into a GGUF file (tokenizer.ggml.model "gemma4") and as python/convert writes
+it from its tokenizer.json, and tokenizers' own ids.
 
     gemma4_tok.gguf   the vocabulary (special tokens, the 256 byte tokens, a few hundred pieces trained on the texts
                       below, none mixing a newline with another character, as Gemma 4's own) and its merges;
                       add_bos_token, as Gemma 4's files have it (a raw prompt still takes tokenizers' tokens, no
                       <bos> first: the chat template writes it)
+    hf_gemma4_tok/tokenizer.json
+                      the same tokenizer as tokenizers saves it, the marks of its replies special added tokens there
+                      as in Gemma 4's (text in the GGUF file, as llama.cpp writes them)
+    gemma4_tok.flyx   python/convert's tables of that tokenizer.json (flyx_convert.tokenizer_export), nothing else
     gemma4_tok.json   tokenizer_test's cases: each text's ids from tokenizers, alone and as a raw prompt
 """
 from __future__ import annotations
@@ -15,12 +20,14 @@ import hashlib
 import json
 from importlib import metadata
 from pathlib import Path
+import sys
 
 import gguf
 import numpy as np
 
+CONVERT = Path(__file__).resolve().parents[3] / "python" / "convert"
 SPECIALS = ["<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>"]
-VISIBLE = ["<|tool_call>", "<tool_call|>", "<|channel>", "<channel|>"]  # read as text (llama.cpp's USER_DEFINED)
+VISIBLE = ["<|tool_call>", "<tool_call|>", "<|channel>", "<channel|>"]  # text in the GGUF file (llama.cpp's USER_DEFINED)
 CORPUS = [
     "the quick brown fox jumps over the lazy dog", "The rain in Spain stays mainly in the plain.",
     "def tokenize(text):\n    return [piece for piece in text.split()]\n", "numbers 0123456789 and 3.14159",
@@ -37,8 +44,11 @@ TEXTS = [
 
 
 def inputs_digest() -> str:
-    """What the files are made from: this script and the packages that make them."""
+    """What the files are made from: this script, python/convert's tables and its file writer, and the packages that
+    make them."""
     h = hashlib.sha256(Path(__file__).read_bytes())
+    for module in ("tokenizer_export.py", "fileformat.py"):
+        h.update((CONVERT / "flyx_convert" / module).read_bytes())
     for pkg in ("tokenizers", "gguf", "numpy"):
         h.update(f"{pkg} {metadata.version(pkg)}\0".encode())
     return h.hexdigest()
@@ -46,10 +56,14 @@ def inputs_digest() -> str:
 
 def write(out: Path):
     stamp = out / "gemma4_tok.stamp"
-    if stamp.exists() and stamp.read_text() == inputs_digest() and (out / "gemma4_tok.gguf").exists() and \
-            (out / "gemma4_tok.json").exists():
+    tokenizer_json, flyx = out / "hf_gemma4_tok" / "tokenizer.json", out / "gemma4_tok.flyx"
+    made = [out / "gemma4_tok.gguf", tokenizer_json, flyx, out / "gemma4_tok.json"]
+    if stamp.exists() and stamp.read_text() == inputs_digest() and all(p.exists() for p in made):
         return
     from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
+    sys.path.insert(0, str(CONVERT))
+    from flyx_convert.fileformat import Writer
+    from flyx_convert.tokenizer_export import export
 
     # Trained with newlines apart (Gemma 4's vocabulary mixes none with another character), then run as Gemma 4's
     # tokenizer.json runs: the spaces replaced, no split (its Split on " " finds none left), byte fallback.
@@ -69,8 +83,7 @@ def write(out: Path):
     tok.normalizer = normalizers.Replace(" ", "▁")
     tok.pre_tokenizer = pre_tokenizers.Split(" ", "merged_with_previous")
     tok.decoder = decoders.Sequence([decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse()])
-    tok.add_special_tokens([AddedToken(t, special=True, normalized=False) for t in SPECIALS])
-    tok.add_tokens([AddedToken(t, special=False, normalized=False) for t in VISIBLE])
+    tok.add_special_tokens([AddedToken(t, special=True, normalized=False) for t in SPECIALS + VISIBLE])
 
     tokens = [t for t, _ in sorted(vocab.items(), key=lambda kv: kv[1])]
     types = [3] * len(SPECIALS) + [4] * len(VISIBLE) + [6] * 256 + [1] * (len(tokens) - len(SPECIALS) - len(VISIBLE)
@@ -94,6 +107,15 @@ def write(out: Path):
     w.write_tensors_to_file()
     w.close()
 
+    tokenizer_json.parent.mkdir(exist_ok=True)
+    tok.save(str(tokenizer_json))
+    info, blobs = export(str(tokenizer_json))
+    f = Writer()
+    for name, data in blobs.items():
+        f.add_blob(name, data)
+    f.meta = {"tokenizer": info}
+    f.write(str(flyx))
+
     cases = []
     for text in TEXTS:
         ids = tok.encode(text, add_special_tokens=False).ids
@@ -103,5 +125,4 @@ def write(out: Path):
 
 
 if __name__ == "__main__":
-    import sys
     write(Path(sys.argv[1]))
