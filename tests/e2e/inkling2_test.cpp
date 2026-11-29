@@ -1177,12 +1177,18 @@ std::vector<int32_t> fresh_gen(Engine& e, const std::vector<int32_t>& prompt, in
   return run_gen(s, prompt, n, sampled);
 }
 
+// The CPU path's ggml arithmetic against resident experts on the tiny models (8-bit inputs on NVFP4 and Q8_0): measured
+// 0.0047 on the BF16 trunk and 0.0004 on mixed weights (RTX 5070 Ti, AVX2 and AVX-512 the same bits).
+constexpr double kCpuKlBf16Trunk = 1e-2, kCpuKlMixed = 1e-3;
+
 // Gate 2 on every row of a round: a fused round's producers, each writing what
 // the next GEMM reads, against the generic layers.  All of a four-row round's
 // logits, with its last draft rejected, then the next round's, and the round
 // after a rewind into the accepted ones.
+// kl_limit bounds the placements with every expert on the GPU and cpu_kl_limit those with experts on the CPU, whose
+// default arithmetic (expert_cpu_kernels: ggml's 8-bit inputs on NVFP4 and Q8_0) is its own.
 void test_fused_rounds(const std::filesystem::path& path, const std::string& model, const std::vector<int32_t>& prompt,
-                       double kl_limit) {
+                       double kl_limit, double cpu_kl_limit) {
   std::vector<int32_t> want;
   std::vector<float> resident_logits, generic_logits;
   for (const std::string fusion :
@@ -1263,8 +1269,10 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
       const double kl = delta / za + std::log(zb / za);
       worst_kl = std::isfinite(kl) ? std::max(worst_kl, kl) : INFINITY;
     }
-    check(same_top1 && worst_kl <= kl_limit,
-          model + ": every row matches resident top-1, maximum KL " + std::to_string(worst_kl) + " (" + fusion + ")");
+    const double limit = fusion.find("gpu_experts") == std::string::npos ? kl_limit : cpu_kl_limit;
+    check(same_top1, model + ": every row matches resident top-1 (" + fusion + ")");
+    check(worst_kl <= limit, model + ": maximum KL " + std::to_string(worst_kl) + " against resident, at most " +
+                                 std::to_string(limit) + " (" + fusion + ")");
   }
 }
 
@@ -2168,16 +2176,16 @@ int main(int argc, char** argv) {
 
     if (backend == "cuda") {
       // The attention's producers on the mixed weights; the MoE's on experts whose gate|up GEMM reads 8-bit rows
-      // and whose down GEMM is NVFP4.  Experts on the CPU add in an order of their own (0.000175 with every expert
-      // there); beside device experts in the prompt passes' kernel (moe_mmq) 0.000211, so the bound has room.
-      test_fused_rounds(bf16_gguf, "BF16 trunk", prompt, 1e-6);
-      test_fused_rounds(mixed_gguf, "mixed weights", prompt, 3e-4);
+      // and whose down GEMM is NVFP4.  Experts on the CPU take ggml's 8-bit inputs on NVFP4 and Q8_0 and add in an
+      // order of their own (kCpuKl*); beside device experts in the prompt passes' kernel (moe_mmq) 0.000211.
+      test_fused_rounds(bf16_gguf, "BF16 trunk", prompt, 1e-6, kCpuKlBf16Trunk);
+      test_fused_rounds(mixed_gguf, "mixed weights", prompt, 3e-4, kCpuKlMixed);
       {
         TinySpec experts = spec;
         experts.packed_gate_nvfp4_down = true;
         const auto path = dir / "tiny_inkling2_mixed_experts.gguf";
         write_tiny_inkling2(path, experts, true, 2002);
-        test_fused_rounds(path, "mixed experts", prompt, 3e-4);
+        test_fused_rounds(path, "mixed experts", prompt, 3e-4, kCpuKlMixed);
       }
       // Over the BF16 trunk (the tiny quantized trunks miss this check with every expert on the GPU too, on main
       // as well): BF16 and NVFP4 experts, then packed 8-bit gate|up beside NVFP4 down.
@@ -2265,8 +2273,11 @@ int main(int argc, char** argv) {
       check(std::string(cu_dspark->drafter()) == "dspark", "cuda loaded DSpark companion drafter");
 
       const auto cu_greedy = fresh_gen(*cu_plain, prompt, 24, false);
-      for (const auto* cap :
-           {"gpu_experts=2", "gpu_experts=0", "gpu_experts=2,fusion=0", "gpu_experts=0,expert_prefill_min=2"}) {
+      // The CPU path's machinery (routes, gathers, handoff, placement) on its generic dots, whose inputs round as the
+      // GPU's do; its default arithmetic (8-bit inputs) is bounded by test_fused_rounds instead.
+      for (const auto* cap : {"gpu_experts=2,expert_cpu_kernels=0", "gpu_experts=0,expert_cpu_kernels=0",
+                              "gpu_experts=2,fusion=0,expert_cpu_kernels=0",
+                              "gpu_experts=0,expert_prefill_min=2,expert_cpu_kernels=0"}) {
         auto hybrid = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = cap});
         check(same_tokens(fresh_gen(*hybrid, prompt, 24, false), cu_greedy),
               std::string("hybrid routed experts match resident greedy tokens: ") + cap);
