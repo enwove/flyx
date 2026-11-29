@@ -317,9 +317,30 @@ void check_auto_switch() {
     check(plan::auto_switch(UINT64_MAX, 1, {UINT64_MAX}, INT32_MAX) == INT32_MAX &&
               plan::auto_switch(uint64_t(INT32_MAX) * 10, 1, {}, 8192) == INT32_MAX,
           "INT32_MAX at most, never wrapped");
-    check(plan::auto_switch(1ull << 40, 1ull << 20, {UINT64_MAX / 3, UINT64_MAX / 3}, 1 << 30) == 1 << 20 &&
-              plan::auto_switch(1ull << 40, 1ull << 20, {1ull << 40}, 1 << 30) == 1 << 20,
+    check(plan::auto_switch(1ull << 40, 1ull << 24, {UINT64_MAX / 3, UINT64_MAX / 3}, 1 << 30) == 1 << 16 &&
+              plan::auto_switch(1ull << 40, 1ull << 24, {1ull << 40}, 1 << 30) == 1 << 16,
           "copies of a huge context past 64 bits: saturated, every one in host memory, no wraparound");
+    // The cap (kMaxAutoSwitch): a context that spills switches at 131,072 at the latest, wherever its room would read
+    // more positions exactly; one that fits whole keeps every position exact however long; a context of 131,072 or
+    // fewer is never moved by it.
+    constexpr int kM = 1 << 20;
+    check(plan::kMaxAutoSwitch == 131072 && plan::auto_switch(100000000, 100, two, kM) == plan::kMaxAutoSwitch &&
+              (100000000 - 50 * uint64_t(kM)) / 100 == 475712,
+          "1M positions that spill, 475,712 of them exact beside the copies: the switch at 131,072");
+    check(plan::auto_switch(60000000, 100, two, kM) == (60000000 - 50 * kM) / 100 &&
+              (60000000 - 50 * kM) / 100 < plan::kMaxAutoSwitch,
+          "a switch below the cap is the room's, as before");
+    check(plan::auto_switch(100000000, 100, two, kM, 2) == plan::kMaxAutoSwitch &&
+              plan::auto_switch(100000000, 100, two, kM, 0) == plan::kMaxAutoSwitch,
+          "--kv-copy-gpu N: the same cap");
+    check(plan::auto_switch(uint64_t(kM) * 100, 100, two, kM) == kM &&
+              plan::auto_switch(10000000ull * 100, 100, two, kM) == 10000000,
+          "1M positions the GPU holds whole: no switch, every one exact, no copy (the cap is a spilled context's)");
+    check(plan::auto_switch(131072ull * 100, 100, two, 131072) == 131072 &&
+              plan::auto_switch(131071ull * 100, 100, two, 131072) == 131071 - 65536 &&
+              plan::auto_switch(65536ull * 100, 100, two, 65536) == 65536 &&
+              plan::auto_switch(65535ull * 100, 100, two, 65536) == 65535 - 32768,
+          "contexts of 131,072 and 65,536: the cap moves nothing, fitting whole or spilling");
     check(plan::auto_switch(1ull << 30, 0, two, 8192) == INT32_MAX && plan::auto_switch(1000, 10, two, 0) == 100,
           "no K/V size: no switch; no context given: as many as fit");
     int last = -1;
@@ -443,10 +464,60 @@ void check_auto_switch() {
     // counted with the 40 sliding windows' rings (101,376 bytes) put the switch at 94,698, far below the K/V on the
     // GPU; the 8 global layers' 16,896 put it at 568,191.
     const uint64_t room32 = 14432000000ull;
-    check(plan::auto_switch(room32, kKvInkling, layers, ctx) == 568191 &&
+    const uint64_t copies32 = 8 * 576 * uint64_t(ctx);
+    check((room32 - copies32) / kKvInkling == 568191 &&
+              plan::auto_switch(room32, kKvInkling, layers, ctx) == plan::kMaxAutoSwitch &&
               plan::auto_switch(room32, 101376, layers, ctx) == 94698,
-          "Inkling-2 at 1M on an RTX 5090: the switch 568,191 with the global layers' K/V a position (94,698 with the "
-          "sliding windows' rings counted)");
+          "Inkling-2 at 1M on an RTX 5090: 568,191 positions exact beside every copy with the global layers' K/V a "
+          "position (94,698 with the sliding windows' rings counted), the switch at the cap, 131,072");
+    // The session there: every copy on the GPU and the K/V of ~568k positions beside them, all past the switch, so
+    // no row reads K/V exactly over the bus (rows 131,072 on read the copy, as on main past its 142,359).
+    Placed one;
+    place(room32, ctx, plan::kMaxAutoSwitch, &one);
+    const int d32 = one.budget.layout.device_positions;
+    check(one.ok && one.budget.layout.copy_host == 0 && d32 > plan::kMaxAutoSwitch,
+          "the 5090's session: every copy on the GPU, its GPU part (" + std::to_string(d32) +
+              " positions) past the switch: no exact read over the bus");
+    // flyx serve's elastic pair guard (fit_second_session, preserve_placement): it declines a pair that keeps more
+    // copies in host memory (declined_pair_copies) or fewer positions on the GPU than are read exactly
+    // (declined_pair_host_rows).  A pair, half the room each, keeps every copy on the GPU and the K/V of up to 141,108
+    // positions a session, past the switch: neither rule declines it, and this model of the backend's layout (no
+    // fixed state) seats two sessions at full context.  The real session's fixed state and a drafter's weights take
+    // what the model does not count (the 5090's measured GPU part: 550,912 without a drafter, 499,712 with DSpark,
+    // against ~568k here): a pair's part then lands near 131,072 or below, where the rows rule declines it.
+    {
+      flyx_backend_api api{};
+      api.memory = memory_tiers;
+      api.seq_size = seq_size_tiers;
+      plan::KvTiers tiers{-1, int64_t(64 * kGiB)};
+      tiers.method = FLYX_KV_AUTO;
+      tiers.allow_auto_exact = false;
+      plan::fit_second_session(&api, nullptr, tiers, one.ledger, &one.budget, true);
+      const int pair = one.budget.layout.device_positions;
+      check(one.budget.declined_pair_copies == 0 && one.budget.declined_pair_host_rows == 0 &&
+                one.budget.layout.copy_host == 0 && pair >= plan::kMaxAutoSwitch && pair <= 141108,
+            "the 5090 pair at 1M in the model: seated, every copy on the GPU, a session's GPU part " +
+                std::to_string(pair) + " positions, past the switch");
+    }
+    // At the cap's edge: a pair whose sessions hold fewer positions than the switch reads exactly over the bus, and
+    // the rows rule declines it (the 16 GB card's 262,144 case above shows the same with a lower switch).
+    {
+      Placed edge;
+      const uint64_t room_edge = 2 * (copies32 + 120000ull * kKvInkling);  // half: the copies, 120,000 positions
+      place(room_edge, ctx, plan::kMaxAutoSwitch, &edge);
+      flyx_backend_api api{};
+      api.memory = memory_tiers;
+      api.seq_size = seq_size_tiers;
+      plan::KvTiers tiers{-1, int64_t(64 * kGiB)};
+      tiers.method = FLYX_KV_AUTO;
+      tiers.allow_auto_exact = false;
+      const int single = edge.budget.layout.device_positions;
+      plan::fit_second_session(&api, nullptr, tiers, edge.ledger, &edge.budget, true);
+      check(edge.ok && single > plan::kMaxAutoSwitch && edge.budget.declined_pair_host_rows > 0 &&
+                edge.budget.layout.device_positions == single,
+            "a pair below the switch at 1M: declined (" + std::to_string(edge.budget.declined_pair_host_rows) +
+                " rows over the bus), one session of " + std::to_string(single) + " positions on the GPU");
+    }
   }
   g_kv = kKv27, g_copy = 544, g_copies = 16, g_switch = INT32_MAX;
 }

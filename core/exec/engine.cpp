@@ -861,8 +861,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       // With automatic placement use the exact target K/V that fits beside the plain weights and runtime, and, where
       // the context does not fit, beside the low-bit copies of it that a session then keeps on the GPU first
       // (plan::auto_switch): rows before the switch read every position exactly, the ones past the GPU's part over
-      // the bus every round.  The physical split can still move. An explicit GPU cap or strata_from selects its own
-      // switch.  Of the target alone, never a drafter's: the same with any drafter (AGENTS.md gate 4).
+      // the bus every round.  Where the context spills, the switch is at most plan::kMaxAutoSwitch: past it exact
+      // attention is slower than the copy even on the GPU.  The physical split can still move. An explicit GPU cap or
+      // strata_from selects its own switch.  Of the target alone, never a drafter's: the same with any drafter
+      // (AGENTS.md gate 4).
       if (opt_.kv_gpu < 0 && opt_.kv_ram != 0 && api_->estimate_load && device_.mem_total) {
         const auto oo = make_open_options();
         flyx_load_estimate base{};

@@ -944,7 +944,8 @@ int main(int argc, char** argv) {
     constexpr int kCtx = 4096;
     constexpr uint64_t kRow = 384;  // a position's K/V by the estimate: 4 times its copies (96 bytes)
     auto switch_for = [&](const std::string& drafter, uint64_t room, const std::string& method = "auto",
-                          int kv_gpu = -1, int copy_gpu = -1, int64_t kv_ram = -1, bool ctx_given = false) {
+                          int kv_gpu = -1, int copy_gpu = -1, int64_t kv_ram = -1, bool ctx_given = false,
+                          int ctx = 0) {
       reset_hooks();
       g_total_vram = 16ull << 30;
       g_target_bytes = 8ull << 30;
@@ -954,7 +955,7 @@ int main(int argc, char** argv) {
       g_kv_row_bytes = kRow;
       EngineOptions eo;
       eo.backend = "test-host-kv";
-      eo.max_ctx = kCtx;
+      eo.max_ctx = ctx > 0 ? ctx : kCtx;
       eo.drafter = drafter;
       eo.kv_method = method;
       eo.kv_gpu = kv_gpu;
@@ -1009,6 +1010,23 @@ int main(int argc, char** argv) {
     check(switch_for("none", room, "auto", -1, -1, 100000) == 4000 &&
               switch_for("none", room, "auto", -1, -1, 100000, true) == 2976,
           "--ctx max or none given: the copies of the context the GPU and host memory hold, not of the one asked for");
+    // Past 131,072 positions (plan::kMaxAutoSwitch): a context of 262,144 that spills, 200,000 positions of room,
+    // would read 134,464 exactly beside its copies; its switch is 131,072, with every drafter.  --kv-gpu is the
+    // user's switch, past the cap too; a context the GPU holds whole keeps every position exact.
+    constexpr int kLong = 262144;
+    const uint64_t room_long = 200000 * kRow;
+    check(int((room_long - g_copies * uint64_t(kLong)) / kRow) == 134464 &&
+              switch_for("none", room_long, "auto", -1, -1, -1, true, kLong) == plan::kMaxAutoSwitch,
+          "262,144 positions that spill, 134,464 exact beside the copies: the switch at 131,072");
+    for (const char* d : {"mtp", "dflash2", "all"})
+      check(switch_for(d, room_long, "auto", -1, -1, -1, true, kLong) == plan::kMaxAutoSwitch,
+            std::string("--drafter ") + d + " past the cap: the same switch (gate 4)");
+    check(switch_for("none", room_long, "auto", 150000, -1, -1, true, kLong) == 150000 &&
+              switch_for("none", room_long, "exact", -1, -1, -1, true, kLong) == -1 &&
+              switch_for("none", room_long, "strata", -1, -1, -1, true, kLong) == -1,
+          "--kv-gpu 150000 is the switch, uncapped; --kv-method exact and strata lock none");
+    check(switch_for("none", uint64_t(kLong) * kRow, "auto", -1, -1, -1, true, kLong) == kLong,
+          "262,144 positions the GPU holds whole: no switch, every position exact (the cap is a spilled context's)");
   }
 
   return flyx::test::finish("elastic_load_test");

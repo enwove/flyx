@@ -648,7 +648,8 @@ int auto_switch(uint64_t room, uint64_t kv_bytes, const std::vector<uint64_t>& l
     --kept;
     on_gpu = resident();
   }
-  return int((room > on_gpu ? room - on_gpu : 0) / kv_bytes);  // below `whole`, itself below ctx
+  const uint64_t exact = (room > on_gpu ? room - on_gpu : 0) / kv_bytes;  // below `whole`, itself below ctx
+  return int(std::min<uint64_t>(exact, uint64_t(kMaxAutoSwitch)));
 }
 
 int held_context(uint64_t device, uint64_t host, uint64_t kv_bytes, uint64_t copy_bytes, int ctx) {

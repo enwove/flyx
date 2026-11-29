@@ -159,9 +159,17 @@ uint64_t copies_position_bytes(const flyx_model_desc& model, int bits, int copy_
 // copies are of one size), the rest of the room the K/V's; with --kv-copy-gpu N (copy_gpu), N copies on the GPU.  So
 // the switch is where such a session's GPU part ends once its fixed state is counted (which `room` leaves out), and
 // not past it: rows before the switch read every position exactly, those in host memory over the bus every round
-// (Qwen3.8-27B: 33 MB a round for every 1,000 of them, ~1.3 ms on an RTX 5060 Ti's PCIe 5.0 x8).  INT32_MAX at
-// most; INT32_MAX (no switch) where a position's K/V has no size.
+// (Qwen3.8-27B: 33 MB a round for every 1,000 of them, ~1.3 ms on an RTX 5060 Ti's PCIe 5.0 x8).  A spilled session's
+// switch is kMaxAutoSwitch at most, wherever its room would read more exactly.  INT32_MAX at most; INT32_MAX (no
+// switch) where a position's K/V has no size.
 int auto_switch(uint64_t room, uint64_t kv_bytes, const std::vector<uint64_t>& layers, int ctx, int copy_gpu = -1);
+
+// The latest switch auto_switch gives a context that spills.  Past it, rows read through the copy even where every
+// position's K/V is on the GPU: exact attention over that many positions is slower than the copy's scan.  Measured on
+// an RTX 5090, Inkling-2-Mini at 1M: plain rounds -14% at 150k, -29% at 300k; DSpark's rounds of up to 8 rows -50% and
+// -71%.  A context that fits whole keeps every position exact, however long (no copy).  --backend-opt strata_from=N,
+// --kv-gpu N and --kv-method exact|strata choose their own switch.
+constexpr int kMaxAutoSwitch = 131072;
 
 // The context the switch sizes the copies at where the load may fit a shorter one than `ctx` (--ctx max, or no
 // --ctx): the longest that `device` bytes of the GPU and `host` bytes of host memory hold with a K/V of kv_bytes and
