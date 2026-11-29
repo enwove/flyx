@@ -315,8 +315,9 @@ void bench_moe_prefill(int argc, char** argv) {
                         {FLYX_DT_GGML_IQ1_S, "IQ1_S", false},     {FLYX_DT_GGML_IQ2_XS, "IQ2_XS", false},
                         {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS", false}, {FLYX_DT_GGML_Q4_K, "Q4_K", false},
                         {FLYX_DT_GGML_Q2_0, "Q2_0", true},        {FLYX_DT_GGML_MXFP4, "MXFP4", true},
-                        {FLYX_DT_GGML_IQ4_NL, "IQ4_NL", true},    {FLYX_DT_GGML_Q8_0, "Q8_0", true},
-                        {FLYX_DT_GGML_NVFP4, "NVFP4", false},     {FLYX_DT_GGML_NVFP4, "NVFP4", true}};
+                        {FLYX_DT_GGML_IQ4_NL, "IQ4_NL", true},    {FLYX_DT_GGML_Q8_0, "Q8_0", false},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0", true},        {FLYX_DT_GGML_NVFP4, "NVFP4", false},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4", true}};
   header();
   std::printf("Inkling-2-Mini prefill experts, E=%d top=%d, %d rows, Zipf 0.8 routes\n"
               "op      format    rows       us   eff_TOPS  checksum\n", E, top, rows);

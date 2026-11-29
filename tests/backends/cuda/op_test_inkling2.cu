@@ -3050,11 +3050,12 @@ void test_inkling2_moe() {
     float* d_y_1 = dev<float>(size_t(HM));
     float* d_act_8 = dev<float>(size_t(8) * KM * IM);
     float* d_y_8 = dev<float>(size_t(8) * HM);
-    for (int gu_dt : {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K}) {
+    for (int gu_dt : {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0}) {
       const BlockType& gbt = block_type(gu_dt);
-      const BlockType& dbt = block_type(FLYX_DT_GGML_IQ4_NL);
+      const int down_dt = gu_dt == FLYX_DT_GGML_Q8_0 ? gu_dt : FLYX_DT_GGML_IQ4_NL;
+      const BlockType& dbt = block_type(down_dt);
       std::vector<uint8_t> graw = random_blocks(gbt, size_t(EM) * 2 * IM * (HM / flyx_block_values(gu_dt)));
-      std::vector<uint8_t> draw = random_blocks(dbt, size_t(EM) * HM * (IM / flyx_block_values(FLYX_DT_GGML_IQ4_NL)));
+      std::vector<uint8_t> draw = random_blocks(dbt, size_t(EM) * HM * (IM / flyx_block_values(down_dt)));
       ExpertMat wgu{}, wdn{};
       wgu.n_experts = EM;
       wgu.N = 2 * IM;
@@ -3062,7 +3063,7 @@ void test_inkling2_moe() {
       wgu.blk.q8 = true;
       wdn.n_experts = EM;
       wdn.N = HM;
-      wdn.blk = up_blocks(FLYX_DT_GGML_IQ4_NL, draw, EM * HM);
+      wdn.blk = up_blocks(down_dt, draw, EM * HM);
       wdn.blk.q8 = true;
       // A pass of 19 rows takes the prompt kernel (moe_mmq; K = 1152 ends in half a span): within tolerance of the
       // 16-row kernel with the rounds' bits (moe_mmq=0) and the same bits twice; the rounds are held to the latter.
