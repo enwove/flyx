@@ -33,9 +33,8 @@ __device__ __forceinline__ float moe_act_val(const MoeAct& mact, float g, float 
 // tr0 + 8 nt + 2 t4 + k of the task at ((mt NT + nt) 2 + k) NTH + t (pids: the task's pairs, nb of them); q [pairs][N]
 // and s [pairs][N / 32]: the down GEMM's rows and their scales.  A block's largest magnitude: over the lanes of a row
 // (one t4) in registers, then where the block is 4 / MT warps' over theirs in red ([WMW][TOK]); the block's every
-// thread calls this.  Columns past N (whole blocks) and rows past nb are left out.  Not inlined, so that the pass
-// kernel's loop over K keeps the code it has with the float32 epilogue (q8, gpt-oss-20b's experts at 8192 rows on an
-// RTX PRO 6000: 4,176 us, inlined 4,240, the float32 epilogue's kernel 4,158).
+// thread calls this.  Columns past N (whole blocks) and rows past nb are left out.  Not inlined, so that its registers
+// do not weigh on the pass kernel's loop over K.
 template <bool MXFP8, int MT, int NT, int TOK, int NTH>
 __device__ __noinline__ void moe_act8_store(const float* sa, int cw, int N, int tr0, int nb, const int* pids,
                                             float* red, int ww, uint8_t* q, void* s) {

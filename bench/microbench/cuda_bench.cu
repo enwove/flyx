@@ -598,7 +598,7 @@ void bench_moe_pass(int argc, char** argv) {
   auto* staged = static_cast<uint8_t*>(alloc(size_t(M_max) * I * 2 + 64));  // the down pass's inputs
   auto* eidx = static_cast<int*>(alloc(size_t(M_max) * 4));
   const Launch L = BL(0);
-  const std::vector<int> tiles = b16 ? std::vector<int>{32, 64, 128} : std::vector<int>{16, 64, 128};
+  const std::vector<int> tiles = mx ? std::vector<int>{16, 64, 128} : std::vector<int>{32, 64, 128};
   std::printf("gpt-oss's experts, E %d, top-4, H = I = 2880, %s passes: us a call, 10 runs after 3\n"
               "rows/expert   rows  tile   gate|up      down       sum\n", E, mode.c_str());
   for (int n : per) {
@@ -620,7 +620,7 @@ void bench_moe_pass(int argc, char** argv) {
     bf16* a16 = b16 ? reinterpret_cast<bf16*>(staged) : nullptr;
     moe_gate_up(x, H, w_gu, eidx, R, top_k, I, H, act, true, nullptr, I, &sc, L, false, a16, a8);
     const int rule = mx ? moe_mxfp4_mxfp8_pass_rows(M, E) : b16 ? moe_mxfp4_bf16_pass_rows(M, E)
-                                                               : moe_mxfp4_q8_pass_rows(M, E);
+                                                               : moe_mxfp4_q8_pass_rows(M, E, false);
     for (int tok : tiles) {
       // tasks of tok rows in ascending expert order, an expert's pairs in row order (moe_gate_up's grouping)
       std::vector<int> pairs;

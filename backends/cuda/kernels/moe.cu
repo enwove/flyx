@@ -2732,7 +2732,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       // the rows in 8 bits as the GGML experts' packed path stages them (BankRange::staged: once for a pass's banks)
       if (stage_inputs(bank.staged, MoeStaged::q8, rc, rows))
         moe_stage_q8(x + size_t(r0) * ldx, ldx, K, rc, *sc, false, st);
-      const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts);
+      const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts, !act8);
       group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, bm, sc, st, first);
       grouped = rc == rows ? bm : 0;
       float* oc = act8 ? nullptr : out + size_t(r0) * top_k * ld_out;
@@ -2928,7 +2928,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
           act8 ? reinterpret_cast<const float*>(act8 + act8_scales(rows, r0, top_k, K, sizeof(float))) : sc->q8_d;
       if (!act8 && stage_inputs(dispatch.range.staged, MoeStaged::q8, rc, rows))
         moe_stage_q8(act + size_t(r0) * top_k * ld_act, ld_act, K, M, *sc, false, st);
-      const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts);
+      const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts, false);
       if (rc != rows || !tiles_serve(grouped, bm, rc)) group_tasks(ec, M, W.n_experts, bm, sc, st, first);
       // A deferred reduction (a bank of a staged pass) reads every pair of the call's rows from down_buf: this chunk's
       // at their own place.
