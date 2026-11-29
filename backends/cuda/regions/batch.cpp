@@ -14,6 +14,21 @@
 namespace flyx::cuda {
 namespace {
 
+// A batch of more than FLYX_MAX_ROWS rows on a block's fused path: its producers write the round's bf16 rows for the
+// GEMMs after them (split_out; gemm_presplit on k_gemm_skinny_mt, gemm()'s bits on the generic producers' float32
+// rows: numerics.md F), where those GEMMs are on bf16 weights (gemm_reads_split) and no adapter reads the float32 rows.
+bool wide_fused(const Block& b, const Launch& L) {
+  if (const auto* g = std::get_if<GdnBlock>(&b))
+    return !g->lora && gemm_reads_split(nullptr, g->hidden, g->w_in, g->hidden, L) &&
+           gemm_reads_split(nullptr, g->v_width(), g->w_out, g->v_width(), L);
+  if (const auto* a = std::get_if<AttnBlock>(&b))  // its output projection the generic one's (attn_rows)
+    return !a->lora && gemm_reads_split(nullptr, a->hidden, a->w_in, a->hidden, L);
+  if (const auto* f = std::get_if<MlpBlock>(&b))
+    return !f->lora && gemm_reads_split(nullptr, f->hidden, f->w_gu, f->hidden, L) &&
+           gemm_reads_split(nullptr, f->inter, f->w_down, f->inter, L);
+  return false;
+}
+
 void embed_rows(const BatchPass& bp, const EmbedBlock& e) {
   const RowView& v = bp.v;
   for (size_t i = 0; i < bp.seq.size(); ++i) {
@@ -93,10 +108,11 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
       return;
     }
   }
-  // Past FLYX_MAX_ROWS rows on the fused paths' kernels: each sequence's mixer gdn_round's into the float32 rows the
-  // output GEMM reads where its rows fit it (the bits of the convolution, recurrence and gated norm: numerics.md F),
-  // else those kernels and the gated norm on its own rows; one output GEMM for them all.
-  if (!generic && !fused && !g.lora) {
+  // Past FLYX_MAX_ROWS rows on the fused paths' kernels, where the producers are not fused or a sequence's rows do not
+  // fit gdn_round: each sequence's mixer gdn_round's into the float32 rows the output GEMM reads where its rows fit it
+  // (the bits of the convolution, recurrence and gated norm: numerics.md F), else those kernels and the gated norm on
+  // its own rows; one output GEMM for them all.
+  if (!generic && (!fused || R > FLYX_MAX_ROWS) && !g.lora) {
     std::vector<GdnSeq> seqs;
     seqs.reserve(bp.seq.size());
     for (size_t i = 0; i < bp.seq.size(); ++i) {
@@ -758,9 +774,10 @@ void run_batch(const BatchPass& bp) {
   for (size_t k = t0; k < p0->nodes.size(); ++k) {
     const flyx_node& n = p0->nodes[k];
     const Block* b = p0->block[k];
-    // A wide batch (more than FLYX_MAX_ROWS rows) on the generic paths: their GEMMs a wide round's (Launch::round_rows,
-    // the 1..16-row bits), where the fused producers' staged ones take the prefill kernels past 16 rows.
-    const bool fused = !generic_impl(p0->impl[k]) && bp.rows <= FLYX_MAX_ROWS;
+    // A wide batch (more than FLYX_MAX_ROWS rows): its GEMMs a wide round's (Launch::round_rows, the 1..16-row bits),
+    // after the fused producers where they write bf16 rows for bf16 weights (wide_fused), else the generic ones.
+    const bool fused =
+        !generic_impl(p0->impl[k]) && (bp.rows <= FLYX_MAX_ROWS || (b && wide_fused(*b, bp.v.L)));
     if (n.kind == FLYX_NODE_RUN) {
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
         embed_rows(bp, *e);

@@ -126,8 +126,9 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
   }
   if (fused) {
     rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
-    // SwiGLU in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both sides).
-    if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed()) {
+    // A prefill pass's SwiGLU in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both
+    // sides).  A round's rows past 16 (bf16 weights) take gate|up, the SwiGLU's bf16 rows and down as 16 rows do.
+    if (R > 16 && !L.round_rows && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed()) {
       gemm_glu_presplit(f.w_gu, I, H, R, L);
       gemm_on_glu(f.w_down, H, I, x, H, R, true, L);
       return;

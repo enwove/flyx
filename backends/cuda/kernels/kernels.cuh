@@ -468,11 +468,12 @@ extern const int kSkinnyConfigs;
 // The most rows gemm_skinny_mt_cfg takes in one launch (64 a grid row: DSpine's walk).
 constexpr int kMtMostRows = 64 * 64;
 // 17..64 rows of bf16 weights a launch (backends/cuda/variants/candidates.toml, bf16_mt), x's float32 rows as bf16
-// (stage_bf16 where the launch's scratch holds them, else rounded as the kernel loads them): each span of weights read
-// once for every 16-row tile.  In 16 chunks (the 1..16-row kernel's K partition) every row has the bits the 1..16-row
-// kernel gives it (a round's: bf16_rows; the output head's three-part kernels take such a configuration's tile and
-// unroll, gemm_w12_rows and gemm_skinny3_rows); in 8 (a drafting pass's below K = 4096, gemm_draft_chunks)
-// deterministic, those of no other kernel.
+// (stage_bf16 where the launch's scratch holds them, else rounded as the kernel loads them; x null: the bf16 rows a
+// fused producer wrote in the scratch, gemm_presplit's): each span of weights read once for every 16-row tile.  In 16
+// chunks (the 1..16-row kernel's K partition) every row has the bits the 1..16-row kernel gives it (a round's:
+// bf16_rows; the output head's three-part kernels take such a configuration's tile and unroll, gemm_w12_rows and
+// gemm_skinny3_rows); in 8 (a drafting pass's below K = 4096, gemm_draft_chunks) deterministic, those of no other
+// kernel.
 struct MtConfig {
   int nt, chunks, unroll;
 };
@@ -2102,9 +2103,10 @@ bool gemm_staged_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N
 bool gemm_on_glu_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, bf16* y16, int ldy, int M,
                       bool accumulate, const Launch& L);
 
-// Fused producers (rows <= 16): write their output already split into the
-// skinny GEMMs' scratch (stride = the output width), so the next GEMM skips
-// its split kernel; gemm_presplit / gemm_fp4_presplit then read it.  Same
+// Fused producers: write their output already rounded for the next GEMM in the
+// scratch (split_out, stride = the output width: 1..16 rows as the skinny
+// GEMMs' bf16 rows; more, a prefill pass's or a round's), so the next GEMM
+// skips its staging; gemm_presplit / gemm_fp4_presplit then read it.  Same
 // bits as the unfused pair.  attention() with out == nullptr does the same.
 // q8: for GGML block weights whose inputs are 8 bits, the output in 8 bits
 // where the block kernels read it (blocks_stage's work, the same bits; the
@@ -2134,6 +2136,8 @@ void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float*
                           const Launch& L, bool q8 = false);
 void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8 = false);  // z: bf16 rows (gdn_conv's bf16 overload)
+// gemm on the rows a fused producer wrote: 1..16 the skinny kernel's, a round's past 16 (Launch::round_rows)
+// k_gemm_skinny_mt's in the 1..16-row kernel's chunks (bf16_rows), a prefill pass's the tensor cores'.
 void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
 // A low-rank adapter's first product beside a linear (backend_abi.h flyx_lora): u [rows][ldu] = scale (x a^T), a
 // [n, K] bf16 (the a's of the linears that read x, stacked), on the float32 rows the linear read, through gemm() (a

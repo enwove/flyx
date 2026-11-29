@@ -1661,14 +1661,20 @@ const int kMtConfigCount = FLYX_BF16_MT_COUNT;
 
 void gemm_skinny_mt_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
                         bool accumulate, const Launch& L) {
-  if (rows < 1 || rows > kMtMostRows || cfg < 0 || cfg >= kMtConfigCount || !x) std::abort();
+  if (rows < 1 || rows > kMtMostRows || cfg < 0 || cfg >= kMtConfigCount) std::abort();
   MtGroups gs;
   gs.n = 1;
   gs.g[0] = MtOut{W, y, nullptr, N, ldy, 0, int(accumulate), 0};
-  // Every block of columns reads all the rows from L2: staged in bf16 where the launch's scratch holds them (a wide
-  // round's, a batch's, a drafting pass's), half the bytes of float32 rows; else (DSpine's walk past the rows of its
-  // sequence's scratch) the float32 rows, which the kernel rounds as it loads them.  The same bf16 values either way.
-  if (size_t(rows) * K <= scratch(L).abuf_cap) return skinny_mt(cfg, stage_bf16(x, ldx, rows, K, L), K, K, gs, rows, L);
+  // Every block of columns reads all the rows from L2: in bf16, half the bytes of float32 rows, where the launch's
+  // scratch holds them (a wide round's, a batch's, a drafting pass's): x == nullptr what a fused producer wrote there
+  // (split_out), else x staged; else (DSpine's walk past the rows of its sequence's scratch) the float32 rows, which
+  // the kernel rounds as it loads them.  The same bf16 values every way.
+  const Scratch& sc = scratch(L);
+  if (!x) {
+    check_fits(size_t(rows) * K, sc.abuf_cap, "a round's GEMM of more than 16 rows");
+    return skinny_mt(cfg, static_cast<const bf16*>(sc.abuf), K, K, gs, rows, L);
+  }
+  if (size_t(rows) * K <= sc.abuf_cap) return skinny_mt(cfg, stage_bf16(x, ldx, rows, K, L), K, K, gs, rows, L);
   skinny_mt(cfg, x, ldx, K, gs, rows, L);
 }
 

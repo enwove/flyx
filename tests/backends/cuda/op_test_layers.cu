@@ -202,7 +202,8 @@ void test_round_rows_bf16() {
 // Rule 2 at the kernel level: a fused producer (writing the next GEMM's input
 // already rounded) followed by the GEMM that reads it gives the bits of the
 // generic producer and GEMM, for decode rows (split input) and prefill rows
-// (bf16 input), with bf16 and NVFP4 weights; both layouts of the planes.
+// (bf16 input), with bf16 and NVFP4 weights; for a round's rows past 16
+// (Launch::round_rows: k_gemm_skinny_mt) with bf16 weights; both layouts of the planes.
 namespace {
 void fused_producers(const std::string& layout) {
   seed("fused producers");
@@ -234,7 +235,7 @@ void fused_producers(const std::string& layout) {
     return b;
   };
   const BlockMat qg = q8_of(H), qi = q8_of(I), qv = q8_of(vd);
-  for (int rows : {1, 5, 16, 40}) {
+  for (int rows : {1, 5, 16, 40, 64}) {
     const std::string tag = " (" + std::to_string(rows) + " rows" + layout + ")";
     float *y1 = dev<float>(size_t(rows) * N), *y2 = dev<float>(size_t(rows) * N);
     auto same = [&](const std::string& what) {
@@ -305,6 +306,31 @@ void fused_producers(const std::string& layout) {
       gemm_blocks_staged(qv, vd, y2, N, rows, false, TL);
       same("gated norm in 8 bits, Q4_K GEMM");
     }
+    if (rows > 16) {  // a round's rows: the producers' bf16 rows for the bf16 GEMMs of 17..64 rows
+      Launch LR = TL;
+      LR.round_rows = true;
+      float *x = up(randv(size_t(rows) * H)), *h = dev<float>(size_t(rows) * H);
+      rmsnorm(x, H, dwn, 1.f, 1e-6f, h, H, rows, H, 0);
+      gemm(h, H, bg, N, H, y1, N, rows, false, LR);
+      rmsnorm_split(x, H, dwn, 1.f, 1e-6f, rows, H, LR);
+      gemm_presplit(bg, N, H, y2, N, rows, false, LR);
+      same("a round's rmsnorm, bf16 GEMM");
+      float *gu = up(randv(size_t(rows) * 2 * I)), *act = dev<float>(size_t(rows) * I);
+      swiglu(gu, 2 * I, I, act, I, rows, 0);
+      gemm(act, I, bi, N, I, y1, N, rows, false, LR);
+      swiglu_split(gu, 2 * I, I, rows, LR);
+      gemm_presplit(bi, N, I, y2, N, rows, false, LR);
+      same("a round's SwiGLU, bf16 GEMM");
+      float *o = up(randv(size_t(rows) * vd)), *z = up(randv(size_t(rows) * vd)), *g = dev<float>(size_t(rows) * vd);
+      gdn_gated_norm(o, z, vd, dgw, 1e-6f, g, rows, gd, 0);
+      CK(cudaMemset(y2, 0, size_t(rows) * N * 4));
+      CK(cudaMemset(y1, 0, size_t(rows) * N * 4));
+      gemm(g, vd, bv, N, vd, y1, N, rows, true, LR);
+      gdn_gated_norm_split(o, z, vd, dgw, 1e-6f, rows, gd, LR);
+      gemm_presplit(bv, N, vd, y2, N, rows, true, LR);
+      same("a round's gated norm, bf16 GEMM (accumulate)");
+      for (float* p : {x, h, gu, act, o, z, g}) CK(cudaFree(p));
+    }
   }
 }
 
@@ -312,7 +338,7 @@ void fused_producers(const std::string& layout) {
 
 void test_fused_producers() {
   std::printf("fused producers\n");
-  both_layouts(40, 512, fused_producers);
+  both_layouts(64, 512, fused_producers);  // the widest rows it runs, 64
 }
 
 // A linear with a low-rank adapter (ABI 43, a V-LoRA: lora_down, then gemm on its product, accumulating): against

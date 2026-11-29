@@ -24,9 +24,12 @@ void log_shape(const KernelOptions* opt, const char* fmt, int N, int K, int rows
   if (seen[key]++ == 0) std::fprintf(stderr, "gemm shape %s (rows %d)\n", key.c_str(), rows);
 }
 
-// Skinny GEMM whose input a fused producer already wrote into the split scratch (8-bit inputs: in 8 bits).
+// Skinny GEMM whose input a fused producer already wrote into the split scratch (8-bit inputs: in 8 bits); a round's
+// rows past 16 on bf16 weights alone (k_gemm_skinny_mt on the producer's bf16 rows, gemm()'s bits: gemm_reads_split).
 void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);
+  if (L.round_rows && rows > 16 && !gemm_reads_split(nullptr, K, W, K, L))
+    throw std::logic_error("cuda: a fused producer's rows of a round past 16 rows feed a GEMM on bf16 weights only");
   if (W.packed()) {
     if (!W.q8_inputs()) blocks_stage_presplit(K, rows, L, false);  // the producer's bf16 rows as these kernels hold them
     gemm_packed(W, K, y, ldy, rows, accumulate, L);
@@ -36,6 +39,7 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
 
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L) {
   log_shape(L.opt, W.q ? "nvfp4" : "bf16", 2 * I, K, rows);
+  if (L.round_rows) throw std::logic_error("cuda: the SwiGLU in the gate|up GEMM's epilogue is a prefill pass's");
   gemm_glu_staged(W.w, W.q, W.s, W.rs, I, K, rows, L);
 }
 

@@ -276,7 +276,10 @@ void gemm_skinny3_rows(const float* x, int ldx, const bf16* W, int N, int K, flo
 }
 
 void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
-  if (rows > 16)
+  if (rows > 16 && L.round_rows)  // a round's bf16 rows: gemm()'s of the float32 rows, every row's 1..16-row bits
+    gemm_skinny_mt_cfg(pick_config(opts(L).tuning, kFmtBf16Rows, N, K, std::min(rows, 64)), nullptr, K, W, N, K, y,
+                       ldy, rows, accumulate, L);
+  else if (rows > 16)
     gemm_tc_staged(W, nullptr, nullptr, nullptr, N, K, y, ldy, rows, accumulate, L);
   else
     gemm_skinny_cfg(pick_config(opts(L).tuning, 0, N, K, rows), nullptr, K, W, N, K, y, ldy, rows, accumulate, L);
