@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <iterator>
 #include <thread>
 
 #include "backends/cuda/runtime/offload/cpu_budget.h"
@@ -133,6 +135,9 @@ void HybridPool::wake() {
     round_ns_.store(round, std::memory_order_relaxed);
   }
   awake_at_least(now + std::max<int64_t>(int64_t(kAwakeMs) * 1000000, 2 * round));
+  round_sample_ns_.store(last && now - last < int64_t(kRoundMaxMs) * 1000000 ? now - last : 0,
+                         std::memory_order_relaxed);
+  launches_.fetch_add(1, std::memory_order_release);
   if (sleeping_.load()) {
     std::lock_guard lock(sleep_mu_);
     sleep_cv_.notify_all();
@@ -208,6 +213,19 @@ bool HybridPool::lead() {
   if (paused_.load()) return false;
   std::unique_lock lead(lead_mu_, std::try_to_lock);
   if (!lead || paused_.load() || !current_done()) return false;
+  // A launch: the round before it for the cap's trials, and the shares of the round starting (HybridTuner::round).
+  // A launch missed (two since the last look) gives no length.
+  if (share_) {
+    const uint64_t launches = launches_.load(std::memory_order_acquire);
+    if (launches != launches_seen_) {
+      const int64_t ns = launches == launches_seen_ + 1 ? round_sample_ns_.load(std::memory_order_relaxed) : 0;
+      launches_seen_ = launches;
+      if (tuner_.round(ns))
+        for (int slot = 0; slot < kHybridSlots; ++slot) share_[slot] = uint8_t(tuner_.share(slot));
+      std::lock_guard lock(stats_mu_);
+      stats_ = tuner_.stats();
+    }
+  }
   std::lock_guard lock(boxes_mu_);
   for (size_t i = 0; i < boxes_.size(); ++i) {
     Box& b = boxes_[(next_box_ + i) % boxes_.size()];
@@ -231,7 +249,7 @@ bool HybridPool::lead() {
   }
   if (share_ && now_ns() >= next_probe_ns_) {
     next_probe_ns_ = now_ns() + 1000000;  // a look a millisecond
-    for (auto [slot, share] : tuner_.probe(now_ns())) set_share(slot, share);
+    for (auto [slot, raised] : tuner_.probe(now_ns())) set_share(slot, tuner_.share(slot));
   }
   return false;
 }
@@ -240,6 +258,7 @@ void HybridPool::tune(volatile uint8_t* share, int start) {
   std::lock_guard lead(lead_mu_);
   share_ = share;
   tuner_ = HybridTuner(start);
+  launches_seen_ = launches_.load();
   if (share_)
     for (int i = 0; i < kHybridSlots; ++i) share_[i] = uint8_t(std::clamp(start, 0, 255));
 }
@@ -266,13 +285,15 @@ bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out) 
   t.last_ns = now;
   int share = t.share;
   ++stats_.visits;
+  // A share above the cap takes the cap: a slow or late answer lowers the share it came at.
   if (waited_ns == kHybridWaitedLate) {  // late or refused: the CPU's share cost the round its wait
+    share = std::min(share, cap());
     share -= std::max(kStep, share / 4);
     t.early = 0;
     t.probe_ms = std::min<int64_t>(t.probe_ms * 2, kProbeMaxMs);
     ++stats_.late;
   } else if (waited_ns > kSlowNs) {  // the GPU waited for the CPU: a smaller part
-    share -= kStep;
+    share = std::min(share, cap()) - kStep;
     t.early = 0;
     ++stats_.slow;
   } else if (++t.early >= kEarlyVisits) {  // the CPU's part ended before the GPU's, again and again: a larger one
@@ -283,10 +304,86 @@ bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out) 
   share = std::clamp(share, 0, 255);
   if (share == t.share) return false;
   (share > t.share ? stats_.raised : stats_.lowered) += 1;
-  t.share = *out = share;
+  t.share = share;
+  *out = this->share(slot);
   stats_.low = std::min(stats_.low, share);
   stats_.high = std::max(stats_.high, share);
   return true;
+}
+
+bool HybridTuner::round(int64_t ns) {
+  const int before = cap();
+  // A length of three times the recent ones or more spans something else (a prompt pass, an idle gap): not used.
+  const bool usable = ns > 0 && (!round_ewma_ns_ || ns < 3 * round_ewma_ns_);
+  if (usable) round_ewma_ns_ = round_ewma_ns_ ? (3 * round_ewma_ns_ + ns) / 4 : ns;
+  if (trial_.on) {
+    (candidate_round(trial_.round) ? trial_.at_candidate_ns : trial_.at_cap_ns) = usable ? ns : -1;
+    if (trial_.round & 1) {  // a pair's second round ended
+      if (trial_.at_candidate_ns > 0 && trial_.at_cap_ns > 0) {
+        const double d = double(trial_.at_candidate_ns - trial_.at_cap_ns) / double(trial_.at_cap_ns);
+        trial_.sum += d;
+        trial_.sum2 += d * d;
+        ++trial_.pairs;
+      }
+      trial_.at_candidate_ns = trial_.at_cap_ns = 0;
+    }
+    ++trial_.round;
+    if (trial_.pairs >= kTrialPairs || trial_.round >= 4 * kTrialPairs) decide();
+  } else if (--wait_ <= 0) {
+    start_trial();
+  }
+  return cap() != before;
+}
+
+void HybridTuner::start_trial() {
+  wait_ = gap_;
+  int top = 0;  // the highest share any slot takes
+  for (const Tune& t : tune_)
+    if (t.used) top = std::max(top, std::min(t.share, cap_));
+  if (top == 0) return;  // nothing handed: nothing to compare
+  int candidate;
+  if (dir_ > 0 && cap_ < 255 && std::any_of(std::begin(tune_), std::end(tune_),
+                                            [&](const Tune& t) { return t.used && t.share > cap_; })) {
+    candidate = std::min(255, cap_ + step_);  // shares press against the cap: try it higher
+  } else {
+    dir_ = -1;
+    candidate = std::max(0, top - step_);
+  }
+  trial_ = Trial{};
+  trial_.on = true;
+  trial_.candidate = candidate;
+  ++stats_.trials;
+}
+
+void HybridTuner::decide() {
+  trial_.on = false;
+  const int n = trial_.pairs;
+  bool move = false, leaning = false;
+  if (n >= kTrialPairs / 2) {
+    const double mean = trial_.sum / n, var = std::max(0.0, (trial_.sum2 - n * mean * mean) / (n - 1));
+    const double se = std::sqrt(var / n);
+    move = mean < -kMovePermille / 1000.0 && (se == 0 || mean / se < -kMoveT);
+    leaning = mean < 0;
+  }
+  if (move) {  // the candidate's rounds were shorter: take it, and look on that way at once, a larger step
+    cap_ = trial_.candidate;
+    ++stats_.moves;
+    stats_.cap = cap_;
+    stats_.cap_low = std::min(stats_.cap_low, cap_);
+    step_ = std::min(2 * step_, kCapStepMax);
+    gap_ = kTrialGapMin;
+    wait_ = 1;
+  } else if (leaning) {
+    // Shorter but not surely: a step that binds a few slots may show too little, so try twice as far that way soon
+    // (down to off).
+    step_ = std::min(2 * step_, 255);
+    wait_ = kTrialGapMin;
+  } else {  // longer: the other way, later, from the smallest step
+    dir_ = -dir_;
+    step_ = kCapStep;
+    gap_ = std::min<int64_t>(gap_ * 2, kTrialGapMax);
+    wait_ = gap_;
+  }
 }
 
 std::vector<std::pair<int, int>> HybridTuner::probe(int64_t now) {

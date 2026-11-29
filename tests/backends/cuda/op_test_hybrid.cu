@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <new>
 #include <thread>
@@ -462,6 +463,60 @@ void test_hybrid_gate_up() {
     check(up && slow && late && streak && wait && probe && bounded && t.stats().late == 41 && t.stats().slow == 1 &&
               t.stats().low == 0 && t.stats().high == 255,
           "HybridTuner: answers in time raise a slot's share, slow and late ones lower it, an idle one is probed");
+  }
+  // The cap, tuned by the rounds' length: 24 slots whose answers are always in time, rounds of modelled length with
+  // 3% noise (a fixed generator).  Where a larger share costs the rounds what the GPU's wait does not show (shortest at
+  // 128, 8% longer at 255) the cap comes down near 128 from 255; where any share costs them (off is best: 3% at 128),
+  // to off; where more is always better (a narrow link) it never moves; rounds of no known length decide nothing.
+  {
+    struct Sim {
+      HybridTuner t;
+      uint64_t rng = 1;
+      int below = 0;
+      explicit Sim(int start) : t(start) {}
+      void run(int rounds, double (*cost)(double)) {
+        int64_t now = 0, last = 0;
+        for (int r = 0; r < rounds; ++r) {
+          t.round(last);
+          double e = 0;
+          for (int s = 0; s < 24; ++s) {
+            int share = 0;
+            e += t.share(2 * s);
+            t.measured(2 * s, 0, now, &share);
+          }
+          below += t.cap() < 255;
+          rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+          const double noise = 0.03 * (double(rng >> 11) / double(1ull << 52) - 1.0);
+          last = int64_t(cost(e / 24) * (1 + noise));
+          now += last;
+        }
+      }
+    };
+    Sim contention(255);
+    contention.run(1024, [](double e) { return 1e7 * (1 + 0.08 * std::fabs(e - 128) / 127 - 0.03 * std::min(e, 128.0) / 128); });
+    const int cap = contention.t.stats().cap;
+    const bool down = cap >= 96 && cap <= 160 && contention.t.stats().moves >= 3;
+    Sim busy(128);
+    busy.run(1024, [](double e) { return 1e7 * (1 + 0.03 * e / 128); });
+    const bool off = busy.t.stats().cap <= 16;
+    Sim narrow(128);
+    narrow.run(1024, [](double e) { return 1e8 * (1 - 0.16 * e / 255); });
+    const bool kept = narrow.t.stats().cap == 255 && narrow.t.stats().moves == 0 && narrow.below <= 96 &&
+                      narrow.t.share(0) == narrow.t.cap();
+    HybridTuner unknown(255);
+    int share = 0;
+    for (int i = 0; i < 24; ++i) unknown.measured(0, 0, 0, &share);
+    for (int r = 0; r < 4096; ++r) unknown.round(0);
+    const bool none = unknown.stats().trials > 0 && unknown.stats().moves == 0 && unknown.cap() == 255;
+    // A slow answer at a share above the cap lowers it from the cap it came at.
+    const int at = contention.t.cap();
+    contention.t.measured(0, HybridTuner::kSlowNs + 1, 0, &share);
+    const bool from_cap = contention.t.share(0) == at - HybridTuner::kStep && share == at - HybridTuner::kStep;
+    check(down && off && kept && none && from_cap,
+          "HybridTuner: the cap comes down to " + std::to_string(cap * 100 / 255) + "% where rounds grow with the share "
+          "the GPU's wait misses, to " + std::to_string(busy.t.stats().cap * 100 / 255) + "% where any share costs, "
+          "stays at 100% on a narrow link (" + std::to_string(narrow.below) + " rounds of 1024 tried lower), never "
+          "moves without round lengths");
   }
   // A visit's generation: 31 bits from 1, wrapping past 0x7fffffff to 1; its refusal never equals it.
   {

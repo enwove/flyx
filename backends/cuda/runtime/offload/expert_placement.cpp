@@ -174,11 +174,13 @@ void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) 
       std::fprintf(stderr,
                    "flyx-cuda: hybrid cold experts: a session's layer visits handed the CPU %u times, %u of them "
                    "computed by the GPU (late or refused); the online take: %llu answers measured, %llu late, %llu "
-                   "slow, raised %llu, lowered %llu, %llu probes, share %d%% to %d%%\n",
+                   "slow, raised %llu, lowered %llu, %llu probes, share %d%% to %d%%; cap %d%% (lowest %d%%), %llu "
+                   "trials, %llu moved\n",
                    v.handed, v.landed_late, (unsigned long long)t.visits, (unsigned long long)t.late,
                    (unsigned long long)t.slow, (unsigned long long)t.raised, (unsigned long long)t.lowered,
                    (unsigned long long)t.probes, t.low > t.high ? 0 : (t.low * 100 + 127) / 255,
-                   (t.high * 100 + 127) / 255);
+                   (t.high * 100 + 127) / 255, (t.cap * 100 + 127) / 255, (t.cap_low * 100 + 127) / 255,
+                   (unsigned long long)t.trials, (unsigned long long)t.moves);
     }
   }
   if (mapped_) mapped_->close(sequence);
