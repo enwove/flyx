@@ -1099,14 +1099,10 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   if (ps.res) ps.res->normed = nullptr;
   const KvBuf& kb = s->kv[size_t(a.kv)];
-  KvRef kv = kb.ref();
+  // A block reading another's K/V (kv_shared: Gemma 4's E2B / E4B) preps q alone, over what its source layer wrote
+  // this pass: no K/V heads and no cache to write (the bind gives it no k norm, bias or v norm either)
+  KvRef kv = a.kv_shared ? KvRef{} : kb.ref();
   const TreeRows* tree = tree_of(ps);
-  if (a.kv_shared) {  // Gemma 4's E2B / E4B: q alone, over the K/V its source layer wrote this pass
-    attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width(), a.q_norm.w, nullptr, a.q_norm.offset, a.q_norm.eps,
-              a.theta, a.rot, nh, 0, hd, R, s->P, kPosPosition, false, rv.b.qbuf, KvRef{}, st, 0, tree, 0,
-              CanvasKeys{}, a.mrope(ps.pos_3d), a.rope);
-    kv = {};
-  }
   // Stage aligned 16-row prefill Strata writes in dead device memory (rv.b.act) and flush contiguously
   // via cudaMemcpyAsync instead of scattering 4-byte writes across PCIe into host-pinned Strata buffers.
   const bool stage_strata = !a.kv_shared &&
@@ -1144,11 +1140,10 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   const bool forms_take =
       fused && !ps.round && a.index_state < 0 && attention_takes_forms(kb.ref(), hd, R, a.window, L);
   FlashForms forms;
-  if (!a.kv_shared &&  // (a layer on another's K/V has its q from above)
-      attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
-                a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf, kv, st, 0, tree,
-                use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d), a.rope, a.qkv_b,
-                forms_take ? rv.b.qbuf : nullptr, a.v_eps)) {
+  if (attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
+                a.q_norm.eps, a.theta, a.rot, nh, a.kv_shared ? 0 : nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf,
+                kv, st, 0, tree, use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d), a.rope, a.qkv_b,
+                forms_take && !a.kv_shared ? rv.b.qbuf : nullptr, a.v_eps)) {
     forms.cs = rv.b.qbuf;
     forms.q_bias = a.qkv_b;
     forms.ld_q = rv.ld_proj;
