@@ -889,8 +889,13 @@ void Scheduler::advance_all() {
     return;
   }
   // Several: the rounds they would launch now go out together, the weights read once for all of them;
-  // then each does what the device is ready for, none waited for.
-  for (auto& r : running_) r->gen->set_alone(false);  // the time between its reads is others' rounds' too
+  // then each does what the device is ready for, none waited for.  Every one is batched before any is advanced: one
+  // that launched its own rounds beside the others' (a request just past its prefill) would read the weights again
+  // for its rows alone, and the others' next rounds would wait for its two.
+  for (auto& r : running_) {
+    r->gen->set_alone(false);  // the time between its reads is others' rounds' too
+    r->gen->set_batched(opt_.batch_rounds);
+  }
   bool worked = opt_.batch_rounds && launch_rounds();
   for (auto& r : running_)
     if (!r->gen->done() && r->gen->advance(false) != Generation::Progress::kBusy) worked = true;
@@ -903,10 +908,8 @@ void Scheduler::advance_all() {
 // round phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds
 // rather than each keeping its own two in flight at its own times.
 bool Scheduler::launch_rounds() {
-  for (auto& r : running_) {
-    r->gen->set_batched(true);
+  for (auto& r : running_)
     if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
-  }
   batch_ready_.clear();
   size_t idx = 0;
   for (auto& r : running_) {

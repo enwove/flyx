@@ -465,9 +465,9 @@ throughput, every new token over the wall time of the 174 requests.
 
 | concurrency 8 | flyx | SGLang |
 |---|---:|---:|
-| T = 0 | 553.3 | **594.2** |
-| T = 0.7 | 531.0 | **559.7** |
-| T = 1 | 511.6 | **543.3** |
+| T = 0 | 565.7 | **594.2** |
+| T = 0.7 | 540.6 | **559.7** |
+| T = 1 | 519.0 | **543.3** |
 
 Greedy, every flyx reply is its plain decoding's, alone and eight at a time; sampled, every reply eight at a time is the
 one it gets alone with the same seed. flyx's drafts are NVFP4 (`draft_weights=auto` beside a BF16 target; `exact`, its

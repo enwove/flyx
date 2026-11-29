@@ -715,6 +715,9 @@ add_test(NAME scheduler_reassigned_prewarm COMMAND scheduler_test ${ASSETS}/tiny
 add_test(NAME scheduler_repeated_prewarm COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref repeated-prewarm)
 add_test(NAME scheduler_marked_system COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref marked-system)
 add_test(NAME scheduler_session_keys COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref session-keys)
+# A request that starts while others' rounds are in flight at their limit: each of its rounds goes out in the same
+# launch_rounds pass as both of theirs, none alone or while theirs are held.
+add_test(NAME scheduler_newcomer COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref newcomer)
 add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.flyx)
 # A model switch loads the new model once the old one is closed, not once nobody holds it: the last request lets go
 # of it on its own thread while the backend's close is held up there, and the backend holds one model at a time.
@@ -792,7 +795,7 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
-                     scheduler_device_failure scheduler_seq_refused
+                     scheduler_device_failure scheduler_seq_refused scheduler_newcomer
                      session_host_budget generation_edges elastic_load speed_copies capi
                      prefill_passes
                      model_host

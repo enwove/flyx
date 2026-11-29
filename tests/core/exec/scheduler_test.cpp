@@ -7,7 +7,7 @@
 // a queued job can be cancelled; a prompt longer than the context is refused
 // when it starts.  With `dv`, a DV file's rounds in requests at once (dv_main).
 //
-//   scheduler_test MODEL.flyx BACKEND [dv | queue | history | raw-clients | session-keys | ...]
+//   scheduler_test MODEL.flyx BACKEND [dv | queue | history | raw-clients | session-keys | newcomer | ...]
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1007,6 +1007,140 @@ void check_interrupted_prewarm(const char* model, EngineOptions eo, const Schedu
         "when another job takes the prewarm slot, the retry uses the freed title slot while the other job runs");
 }
 
+// A request that starts while others are in their rounds, theirs in flight at the limit as its prefill ends: each of
+// its rounds goes out in the same pass of Scheduler::launch_rounds as both of theirs (every generation in its rounds
+// has one to launch; the pass's batches launched one after another, the backend asked nothing between them), none
+// launched by its generation alone (launch) or while theirs are held, which would read the weights for its rows alone
+// and hold the others' next rounds.  The others' rounds are held unread (ready: not yet) from before it is sent, until
+// no round has gone out for 50 ms (the scheduler waits for theirs), then until 100 ms past its first token (10 s at
+// most).
+constexpr int32_t kLeadTokens[2] = {66, 67}, kNewcomerToken = 77;
+std::atomic<bool> watching{false}, holding{false};
+std::atomic<double> held_at{0}, newcomer_read_at{0};
+std::atomic<flyx_seq*> lead_seqs[2] = {nullptr, nullptr}, newcomer_seq{nullptr};
+std::atomic<int> launches{0}, newcomer_alone{0}, newcomer_batched{0}, newcomer_held{0}, newcomer_apart{0};
+std::atomic<int> pass_rounds{0};  // whose rounds the pass going out holds: bits 1 and 2 the others', 4 the newcomer's
+
+bool leads_held() {  // the others' rounds unread, as above
+  const double now = os::now_ms(), read = newcomer_read_at.load();
+  return holding.load() && now - held_at.load() < 10000 && (read == 0 || now - read < 100);
+}
+// The backend asked whether a round has run or for its result: the pass before has gone out.
+void pass_out() {
+  const int rounds = pass_rounds.exchange(0);
+  if ((rounds & 4) && (rounds & 3) != 3) ++newcomer_apart;
+}
+void launching(flyx_seq* const* s, int32_t n) {
+  ++launches;
+  for (int32_t i = 0; i < n; ++i) {
+    const int whose = s[i] == lead_seqs[0].load()   ? 1
+                      : s[i] == lead_seqs[1].load() ? 2
+                      : s[i] == newcomer_seq.load() ? 4
+                                                    : 0;
+    pass_rounds |= whose;
+    if (whose == 4 && leads_held()) ++newcomer_held;
+  }
+}
+
+int newcomer_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  for (int i = 0; i < 2; ++i)
+    if (watching.load() && n > 0 && t[0] == kLeadTokens[i]) lead_seqs[i].store(s);
+  if (watching.load() && n > 0 && t[0] == kNewcomerToken) newcomer_seq.store(s);
+  return cpu->prefill(p, s, t, n, g);
+}
+int newcomer_ready(flyx_seq* s) {
+  pass_out();
+  if ((s == lead_seqs[0].load() || s == lead_seqs[1].load()) && leads_held()) return 0;
+  return cpu->ready(s);
+}
+int newcomer_read(flyx_seq* s, flyx_round_result* out) {
+  pass_out();
+  if (s == newcomer_seq.load() && newcomer_read_at.load() == 0) newcomer_read_at.store(os::now_ms());
+  return cpu->read(s, out);
+}
+int newcomer_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  launching(&s, 1);
+  if (s == newcomer_seq.load()) ++newcomer_alone;
+  return cpu->launch(p, s, g);
+}
+int newcomer_launch_batch(flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
+  launching(s, n);
+  for (int32_t i = 0; i < n; ++i)
+    if (s[i] == newcomer_seq.load()) ++newcomer_batched;
+  return cpu->launch_batch(p, s, g, n);
+}
+
+void check_newcomer(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  auto held = *cpu;
+  held.prefill = newcomer_prefill;
+  held.ready = newcomer_ready;
+  held.read = newcomer_read;
+  held.launch = newcomer_launch;
+  held.launch_batch = newcomer_launch_batch;
+  flyx_test_delegate(&held);
+  eo.backend = "test-host-kv";
+  so.max_sessions = 3;
+  auto job = [](Scheduler& sched, int32_t token, int limit) {
+    Request r;
+    r.label = std::to_string(token);
+    r.chat = false;
+    r.tokens.assign(64, token);
+    r.gen.max_new_tokens = limit;
+    r.gen.ignore_eos = true;
+    return send(sched, r);
+  };
+  const int kLead = 1200, kNewcomer = 8;
+  std::string alone[3];
+  {  // each alone first, on a scheduler of its own (the one below reuses none of these prompts)
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    for (int i = 0; i < 3; ++i) {
+      auto r = job(sched, i < 2 ? kLeadTokens[i] : kNewcomerToken, i < 2 ? kLead : kNewcomer);
+      r->wait();
+      alone[i] = r->text;
+    }
+  }
+  Scheduler sched(model, eo, so);
+  if (!sched.ok(&err)) return check(false, err);
+  watching.store(true);
+  auto lead0 = job(sched, kLeadTokens[0], kLead), lead1 = job(sched, kLeadTokens[1], kLead);
+  lead0->wait_started();
+  lead1->wait_started();
+  held_at.store(os::now_ms());
+  holding.store(true);
+  // Their rounds in flight at the limit: none goes out for 50 ms.
+  int seen = launches.load(), quiet = 0;
+  while (quiet < 50 && os::now_ms() - held_at.load() < 5000) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const int now = launches.load();
+    quiet = now == seen ? quiet + 1 : 0;
+    seen = now;
+  }
+  const bool waiting = quiet >= 50;
+  auto newcomer = job(sched, kNewcomerToken, kNewcomer);
+  newcomer->wait();
+  const bool beside = !lead0->job->finished() && !lead1->job->finished();
+  lead0->wait();
+  lead1->wait();
+  holding.store(false);
+  check(waiting && lead_seqs[0].load() && lead_seqs[1].load() && newcomer_seq.load() && newcomer_read_at.load() > 0 &&
+            beside,
+        "a request starts and ends while two others are in their rounds, theirs in flight at the limit as it starts");
+  check(newcomer_alone.load() == 0 && newcomer_held.load() == 0 && newcomer_apart.load() == 0 &&
+            newcomer_batched.load() > 0,
+        "it launches none of its rounds alone or while theirs are held: each goes out in a pass with both of theirs (" +
+            std::to_string(newcomer_alone.load()) + " alone, " + std::to_string(newcomer_held.load()) +
+            " while theirs are held, " + std::to_string(newcomer_apart.load()) + " passes without both of theirs, " +
+            std::to_string(newcomer_batched.load()) + " batched)");
+  check(lead0->done && lead1->done && newcomer->done && lead0->text == alone[0] && lead1->text == alone[1] &&
+            newcomer->text == alone[2],
+        "and each gives what it gives alone");
+}
+
 // A device whose context failed (FLYX_ERR_DEVICE): the backend answers it from every call from then on, memory()
 // among them.  The request it ends and every later one answer with the backend's message, as unavailable (503), and
 // the scheduler says so (device_failure, which /health reports); a request before it is untouched.
@@ -1304,6 +1438,10 @@ int main(int argc, char** argv) {
   if (mode == "session-keys") {
     check_session_keys(argv[1], eo, so);
     return flyx::test::finish("scheduler session keys");
+  }
+  if (mode == "newcomer") {
+    check_newcomer(argv[1], eo, so);
+    return flyx::test::finish("scheduler newcomer");
   }
   if (mode == "device-failure") {
     check_device_failure(argv[1], eo, so);
