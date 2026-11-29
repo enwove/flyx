@@ -1045,6 +1045,12 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
 
 int32_t hook_align(flyx_bmodel* m) { return g_align > 0 ? g_align : g_backend->prefill_align(m); }
 
+// The backend's rows a pass (prefill_rows, ABI 87): g_backend_rows where the caller allows g_backend_rows_at, else all.
+int g_backend_rows_at = 0, g_backend_rows = 0;
+int32_t hook_prefill_rows(flyx_bmodel*, int32_t most) {
+  return g_backend_rows > 0 && most == g_backend_rows_at ? g_backend_rows : most;
+}
+
 int hook_seq_new(flyx_bmodel* m, int32_t capacity, flyx_seq** out) {
   if (g_scratch_refuse && g_scratch_bytes) {
     flyx_memory_info mi{};
@@ -1356,6 +1362,7 @@ void reset_hooks() {
   g_residency_ms = g_seq_ms = g_snapshot_ms = 0.0;
   g_last_snapshot_bytes = 0;
   g_shrink_refusals = 0;
+  g_backend_rows_at = g_backend_rows = 0;
   g_pass_rows.clear();
   g_split_ws_per_row = 0;
 }
@@ -1703,6 +1710,70 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(std::get<1>(m1_warm)) + " experts, " + std::to_string(std::get<2>(m1_warm)) +
               " rows, opens " + std::to_string(std::get<3>(m1_warm)) + ", timed passes " +
               std::to_string(std::get<4>(m1_warm)) + "): " + std::get<6>(m1_warm));
+
+    // A width the backend runs in fewer rows a pass (prefill_rows, ABI 87: 928 within 1,024): its C(rows) times the
+    // passes a prompt of 1,024 rows runs at that width, 928 and 96 rows, never one pass of 1,024.  Their mocked times
+    // add up to the non-linear curve's 1,024 (170 ms), so the pick is that curve's (17 experts @ 1,024 rows) on the
+    // cold load and on the warm one, which reads the curve the cold one wrote.
+    {
+      const std::string rows_dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-rows").string();
+      std::filesystem::remove_all(rows_dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, rows_dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, rows_dir.c_str(), 1);
+#endif
+      delegated->prefill_rows = hook_prefill_rows;
+      auto run_rows = [&] {
+        EngineOptions eo = setup(4096);
+        eo.backend_options = "moe_nvfp4=2,rows=928";
+        g_backend_rows_at = 1024;
+        g_backend_rows = 928;
+        g_link_rate_bytes_per_ms = 16e6;
+        g_pass_ms = {{256, 150}, {512, 160}, {928, 110}, {96, 60}};
+        g_pass_ms_mock = true;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        g_pass_ms_mock = false;
+        g_pass_ms.clear();
+        int whole = 0, backend = 0, tail = 0;  // the probe's passes at 1,024 rows: one, or the backend's two
+        for (const int n : g_pass_rows) {
+          whole += n == 1024;
+          backend += n == 928;
+          tail += n == 96;
+        }
+        const std::vector<int32_t> toks = loaded ? tokens(e, 300) : std::vector<int32_t>{};
+        return std::tuple{loaded, int(g_used_experts) - 1, loaded ? e.prefill_chunk() : 0, g_open_calls,
+                          loaded ? e.prefill_rows() : 0, whole, backend, tail, toks, err};
+      };
+      const auto rc = run_rows();
+      const auto rw = run_rows();
+      auto said = [](const auto& r) {
+        return std::to_string(std::get<1>(r)) + " experts, " + std::to_string(std::get<2>(r)) + " rows run " +
+               std::to_string(std::get<4>(r)) + " at a time, opens " + std::to_string(std::get<3>(r)) + ", passes of " +
+               "1,024 / 928 / 96 rows " + std::to_string(std::get<5>(r)) + " / " + std::to_string(std::get<6>(r)) +
+               " / " + std::to_string(std::get<7>(r)) + "): " + std::get<9>(r);
+      };
+      check(std::get<0>(rc) && std::get<1>(rc) == 17 && std::get<2>(rc) == 1024 && std::get<4>(rc) == 928 &&
+                std::get<3>(rc) == 2 && std::get<5>(rc) == 0 && std::get<6>(rc) >= 3 &&
+                std::get<6>(rc) == std::get<7>(rc),
+            "pass compute cold load, the backend's rows within 1,024: C(1,024) times its passes of 928 and 96 rows (" +
+                said(rc));
+      check(std::get<0>(rw) && std::get<1>(rw) == 17 && std::get<2>(rw) == 1024 && std::get<3>(rw) == 1 &&
+                std::get<5>(rw) == 0 && std::get<6>(rw) == 0 && std::get<7>(rw) == 0,
+            "pass compute warm load, the backend's rows within 1,024: the cold load's pick in 1 open, nothing timed (" +
+                said(rw));
+      check(!least_tokens.empty() && std::get<8>(rc) == least_tokens && std::get<8>(rw) == least_tokens,
+            "pass compute, the backend's rows within 1,024: tokens identical to baseline");
+      delegated->prefill_rows = nullptr;
+      std::filesystem::remove_all(rows_dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+    }
 
     // Tight VRAM boundary (8 MiB slack) with 40 MiB of persistent driver/module VRAM consumed on the first prefill
     // pass (simulating lazy CUDA kernel module loading): the cold load's workspace restoration must still
@@ -2132,7 +2203,7 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
   // Layer-major widening (prefill_rows_like) must preserve the pre-widening round-tail grid (prefill_base):
   // drafter tap buffers make prefill_rows_like() return a narrower width for DSpark/DFlash2 than for plain
   // (e.g., 585 vs 633 from a 256-row base). Keeping unmerged_chunk_ == 256 lets Generation::fresh_passes() /
-  // Session::first_long_pass() split a 590-token prompt as {590} vs {573, 17} (both > FLYX_MAX_ROWS, no 5-row
+  // first_long_pass() split a 590-token prompt as {590} vs {573, 17} (both > FLYX_MAX_ROWS, no 5-row
   // round tail) while a 260-token prompt keeps {256, 4} on both loads (Gate 4 / Class K).
   {
     delegated->prefill_rows_like = hook_prefill_rows_like;
@@ -9023,6 +9094,55 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     check(e.prefill_chunk() == rows[trial] && g_used_experts == 4 && e.options().max_ctx == 4096 &&
               g_open_calls == opens[trial],
           "mapped prefill fits spare workspace or restores the original pass at the same residency");
+  }
+  // Trial 0's load where the backend runs 3,968 rows within passes of 4,096 (prefill_rows, ABI 87; its own 1,024 within
+  // passes of 1,024): the load asks for the backend's rows again once it widens its passes to 4,096
+  // (settle_prefill_rows), the joined passes are cut by them, the 1-to-16-row tails of the load's own passes still a
+  // round's, and every token is that of passes the backend runs whole.
+  {
+    const std::vector<int> lengths = {2049, 2064, 4000};
+    auto load = [&](Engine* e, bool backend_rows) {
+      reset_hooks();
+      g_expert_caps = g_mapped_experts = true;
+      g_total_vram = 16ull << 30;
+      g_free_vram = 15ull << 30;
+      g_session_bytes = 1ull << 30;
+      g_backend_rows_at = 4096;
+      g_backend_rows = 3968;
+      delegated.prefill_rows = backend_rows ? hook_prefill_rows : nullptr;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.gpu_experts = 3;
+      eo.speculative = false;
+      eo.elastic_load = false;
+      return e->load(model, eo, &err, 1);
+    };
+    std::vector<std::vector<int32_t>> whole_tokens;
+    {
+      Engine whole;
+      check(load(&whole, false) && whole.prefill_chunk() == 4096 && whole.prefill_rows() == 4096,
+            "widened passes the backend runs whole: 4,096 rows at a time");
+      for (const int n : lengths) whole_tokens.push_back(tokens(whole, n));
+    }
+    Engine cut;
+    const bool loaded = load(&cut, true);
+    check(loaded && cut.prefill_chunk() == 4096 && cut.prefill_rows() == 3968,
+          "the backend's rows asked again after the load widens its passes: " +
+              std::to_string(loaded ? cut.prefill_rows() : 0) + " within " +
+              std::to_string(loaded ? cut.prefill_chunk() : 0) + ": " + err);
+    for (size_t i = 0; loaded && i < lengths.size(); ++i) {
+      const int n = lengths[i];
+      g_pass_rows.clear();
+      const std::vector<int32_t> toks = tokens(cut, n);
+      const std::vector<int> want = n == 4000 ? std::vector<int>{3968, 32} : std::vector<int>{2048, n - 2048};
+      std::string passes;
+      for (int r : g_pass_rows) passes += " " + std::to_string(r);
+      check(g_pass_rows == want && !toks.empty() && toks == whole_tokens[i],
+            "joined passes cut by the backend's 3,968 rows, a " + std::to_string(n) + "-token prompt: passes" +
+                passes + ", the tokens of passes the backend runs whole");
+    }
+    delegated.prefill_rows = nullptr;
   }
 
   // Every weight on the device widens its passes into spare room left *after* reserving the default full-context

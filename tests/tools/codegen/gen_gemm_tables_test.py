@@ -139,6 +139,22 @@ text, err = generate({"a": OWN + PLACEMENT, "b": INHERITS})
 check(text and entries(text, "kStrataPlacement") == ["{0, 16, 12, 2, 4, 256, 311296, 2}"],
       "a host-copy placement names exactly the measured SKU and layout", err)
 
+ROWS = """
+[[prefill_rows]]
+nh = 24
+nkv = 4
+hd = 256
+fp8 = false
+weights = "bf16"
+most = [3968, 4096]
+rows = 3968
+"""
+text, err = generate({"a": OWN + ROWS, "b": INHERITS})
+check(text and entries(text, "kPrefillRows") == ["{0, 24, 4, 256, 0, 0, 3968, 4096, 3968}"],
+      "a prefill pass's rows name one SKU, the attention, the weights and the rows a pass may have at most", err)
+check(text and entries(generate({"a": OWN})[0], "kPrefillRows") == ["{-1, 0, 0, 0, 0, 0, 0, 0, 0}"],
+      "no prefill_rows rule: none for any SKU")
+
 # A configuration with the rows staged in shared memory (and its warps) is named like any other.
 STAGED = """
 sku = "a"
@@ -449,6 +465,18 @@ refusals = {
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),
+    "a pass's rows off the chunked recurrence's alignment": (ROWS.replace("rows = 3968", "rows = 3970"),
+                                                              "is a multiple of 32"),
+    "a pass's rows above the rows a pass may have": (ROWS.replace("most = [3968, 4096]", "most = [3900, 4096]"),
+                                                    "to the least of most"),
+    "a pass's rows of too few rows for a run's last pass": (
+        ROWS.replace("rows = 3968", "rows = 64"), "is a multiple of 32 from 96"),
+    "a pass's rows for weights of no format": (ROWS.replace('weights = "bf16"', 'weights = "fp8"'),
+                                              "takes weights bf16 or nvfp4"),
+    "a pass's rows with a key it does not take": (ROWS.replace("rows = 3968", "rows = 3968\nkeys = 1"),
+                                                 "prefill_rows takes fp8, weights, most"),
+    "two pass rules for one attention and overlapping rows at most": (
+        ROWS + ROWS.replace("most = [3968, 4096]", "most = [4000, 8192]"), "two prefill_rows rules"),
     "a drafting rule that names its chunks": (
         "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",
         "names rows, nt and unroll alone"),

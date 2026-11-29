@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "core/exec/prefill_passes.h"
 #include "core/exec/reply_text.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
@@ -226,6 +227,8 @@ class Generation {
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
   // alignment above 1 or passes of a round's rows: no round tails there).
   FreshPasses fresh_passes() const;
+  // The passes' split from `from` (prefill_passes.h): the session's passes, or its prefill loan's, at cuts_.
+  PassCuts pass_cuts(int from) const;
   bool round(bool wait, bool* busy);
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
   bool finish_up();
@@ -280,6 +283,8 @@ class Generation {
   // prefill
   std::vector<int> cuts_;          // prompt positions where a pass ends and a checkpoint is taken
   size_t cut_ = 0;
+  std::vector<PrefillPass> passes_;  // the prompt's passes (prefill_passes)
+  size_t pass_ = 0;                // the next one
   int pos_ = 0;                    // prompt tokens given to the device
   int keep_ = -1;                  // the cut whose checkpoint is kept
   bool ends_at_boundary_ = false;  // a requested checkpoint is the prompt's end: the last pass's start is kept for it

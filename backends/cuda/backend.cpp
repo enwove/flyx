@@ -1600,6 +1600,40 @@ const char* last_error() { return g_error.c_str(); }
 
 int32_t prefill_align(flyx_bmodel* m) { return m->prefill_align; }
 
+// The rows of a prefill pass where the caller allows up to `most`: the GPU's table's [[prefill_rows]] rule for the
+// target's attention, every block's heads, head dimension and cache alike, and its projections' weights, all bf16 or
+// all NVFP4 (the MTP layer's apart: it drafts); else `most`.  None beside a block's adapters: their first product is
+// lora_down_rows' up to kLoraEarlyRows rows a pass and gemm's past them (layers.cpp), so other rows a pass would move
+// a row's bits.  None beside the target's other blocks (relative attention, MoE, hyper-connections, n-gram embedding
+// tables, an indexer's sparse attention): the rules are of attention, gated delta net and MLP layers alone.
+int32_t prefill_rows(flyx_bmodel* m, int32_t most) {
+  std::vector<bool> mtp_parts(m->blocks.size(), false);
+  for (const Block& b : m->blocks)
+    if (const auto* t = std::get_if<MtpBlock>(&b)) {
+      if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
+      if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
+    }
+  int nh = -1, nkv = -1, hd = -1, fp8 = -1, weights = -1;
+  auto same = [](int* have, int v) { return (*have < 0 ? *have = v : *have) == v; };
+  auto format = [](const Lin& l) { return l.packed() || (!l.q && !l.w) ? 2 : l.q ? 1 : 0; };
+  auto lins = [&](const Lin& in, const Lin& out) { return same(&weights, format(in)) && same(&weights, format(out)); };
+  bool alike = true;
+  for (size_t i = 0; i < m->blocks.size() && alike; ++i) {
+    const Block& b = m->blocks[i];
+    if (mtp_parts[i]) continue;
+    if (const auto* a = std::get_if<AttnBlock>(&b))
+      alike = !a->lora && a->index_state < 0 && same(&nh, a->nh) && same(&nkv, a->nkv) && same(&hd, a->hd) &&
+              same(&fp8, m->states.kv[size_t(a->kv)].fp8) && lins(a->w_in, a->w_out);
+    else if (const auto* g = std::get_if<GdnBlock>(&b)) alike = !g->lora && lins(g->w_in, g->w_out);
+    else if (const auto* f = std::get_if<MlpBlock>(&b)) alike = !f->lora && lins(f->w_gu, f->w_down);
+    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b) ||
+             std::holds_alternative<HcBlock>(b) || std::holds_alternative<PleBlock>(b))
+      alike = false;
+  }
+  if (!alike || nh < 0 || weights > 1) return most;
+  return prefill_rows_rule(m->opt.kernels.tuning, nh, nkv, hd, fp8 == 1, weights, most);
+}
+
 // Page-locked, portable (any context may copy through it): a 32K-token snapshot of the 27B (2.3 GB) moves in about
 // 0.1 s instead of the second or two that fresh pageable memory took.
 void* pinned_alloc(uint64_t bytes) {
@@ -1813,7 +1847,7 @@ const flyx_backend_api kApi = {
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
-    keep_lent_pages, vision_room, host_pinned,
+    keep_lent_pages, vision_room, host_pinned, prefill_rows,
 };
 
 }  // namespace flyx::cuda

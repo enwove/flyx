@@ -27,6 +27,7 @@
 
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
+#include "core/exec/prefill_passes.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
 #include "core/os/env.h"
@@ -386,6 +387,12 @@ uint64_t Engine::workspace_at(int rows) const {
 
 bool Engine::set_pass_rows(int rows, std::string* err) {
   if (rows == prefill_chunk_) return true;
+  // The backend's rows within the passes asked for, checked as the load checks its own (settle_prefill_rows): rows no
+  // cut takes refuse the width before anything moves.
+  if (std::string why; backend_prefill_rows(rows, &why) < 0) {
+    if (err) *err = why;
+    return false;
+  }
   ++session_bill_epoch_;
   const int had = prefill_chunk_, base = dyn_.base_rows > 0 ? dyn_.base_rows : prefill_base();
   auto take = [&](flyx_plan* plan, int plan_rows) {
@@ -428,6 +435,11 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
     }
     if (!made) log::error("flyx: prefill passes of %d rows left no prefill buffers, and none could be made again", rows);
     changed = changed && made && prefill_chunk_ == rows;
+  }
+  // The backend's rows within the passes now (prefill_rows_: each width checked before it was the engine's).
+  if (std::string why; !settle_prefill_rows(&why)) {
+    if (err) *err = why;
+    changed = false;
   }
   // The workspace's lease and the sessions' room follow the buffers.
   if (api_->memory && api_->memory(bm_, &mi) == 0) {
@@ -1768,20 +1780,10 @@ int Engine::active_prefill_chunk(const Session& s) const {
   return loan_.wide_chunk > own ? loan_.wide_chunk : own;
 }
 
-int Engine::active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const {
-  const int wide = active_prefill_chunk(s);
-  if (wide <= s.pass_rows()) return prefill_end(pos, tokens, next_cut, s.pass_rows());
-  const int base = prefill_base();
-  const int start = pos / prefill_align_ * prefill_align_;
-  const int limit = start + std::min(wide, tokens - start);
-  int end = start + std::min(base, tokens - start);
-  // Class K: preserve any original <= FLYX_MAX_ROWS short tail on the base grid, matching widen_prefill/prefill_end.
-  while (end - pos > FLYX_MAX_ROWS && end < limit && end < next_cut) {
-    const int next = end + std::min(base, tokens - end);
-    if (next > limit || std::min(next, next_cut) - end <= FLYX_MAX_ROWS) break;
-    end = next;
-  }
-  return end;
+int Engine::active_backend_rows(const Session& s) const {
+  if (!owns_prefill_loan(s)) return s.backend_rows();
+  std::lock_guard<std::mutex> lock(loan_mu_);
+  return loan_.wide_chunk > s.pass_rows() ? loan_.wide_rows : s.backend_rows();
 }
 
 flyx_seq_limits Engine::pass_limits(Session& s) const {
@@ -1880,6 +1882,19 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
   loan_.split_known = true;
   bool residency_stopped = false;
   for (const auto& cand : choice.candidates) {
+    // The backend's rows within the width (prefill_rows), as within the load's own passes (settle_prefill_rows): a
+    // width whose rows no cut takes is not tried.  Where they cut its passes again, a yield leaves what is left of them
+    // to the session's own rows, cut as runs are (Generation::prefill: cut_runs), which takes min_prefill_rows.
+    std::string why_rows;
+    const int rows = backend_prefill_rows(cand.rows, &why_rows);
+    if (rows < 0 || (rows < cand.rows && s.backend_rows() < min_prefill_rows(prefill_align_))) {
+      if (opt_.verbose)
+        log::info("flyx: prefill loan of %d rows not tried: %s", cand.rows,
+                  rows < 0 ? why_rows.c_str()
+                           : "the backend's rows cut its passes, and the session's own rows are too few to cut again "
+                             "what a yield leaves of them");
+      continue;
+    }
     if (cand.experts != cur_experts || !loan_.split_known) {
       flyx_memory_info before{}, after{};
       api_->memory(bm_, &before);
@@ -1936,6 +1951,7 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
       }
       loan_.wide_plan = wide;
       loan_.wide_chunk = cand.rows;
+      loan_.wide_rows = rows;
       loan_.base_experts = base_experts;
       loan_.current_experts = cur_experts;
       loan_.lend_bytes = lent;
@@ -2119,6 +2135,7 @@ void Engine::end_prefill_loan(Session& s, bool inside_request) {
               from_experts, loan_.return_due ? base_experts : landed, back.ms);
 
   loan_.wide_chunk = 0;
+  loan_.wide_rows = 0;
   loan_.lend_bytes = 0;
   loan_.ws_bytes = 0;
   if (!loan_.return_due) {
@@ -2208,8 +2225,9 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   // context), else half as many rows while that stays above the load's pass.  Then the load's pass on its own plan, and
   // twice as wide on a temporary plan each (flyx_program::temporary), lowered after lending what the estimate says its
   // workspace needs beside the room the sequence leaves (plan::lend_to_fit, a loan's own rule), the lent pages kept for
-  // it (KeepLentPages), and freed after; one pass each, timed from its submission until the device finished it (a
-  // loan's first pass runs on a plan as freshly lowered).  Their times price a loan's passes and its base's
+  // it (KeepLentPages), and freed after; one pass each (a prompt of its rows in the passes of the backend's rows within
+  // it, as a loan's and the load's own run: prefill_passes), timed from its first submission until the device finished
+  // its last (a loan's first pass runs on a plan as freshly lowered).  Their times price a loan's passes and its base's
   // (plan::PassTimes); their lowerings and frees are the workspace's first cost points (WorkspaceCost).  Every width a
   // request plan takes (plan_widths: a request's base passes) is timed, then wider ones while a row costs less than at
   // the width before: a loan gains only where its rows cost less than the base's, and past the width where a row
@@ -2346,6 +2364,18 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
     const int first = cached_passes ? 2 * record.passes.back().rows : base;
     double last_row_ms = cached_passes ? record.passes.back().ms / record.passes.back().rows : 0;
     for (int rows = first; seq && rows <= widest; rows *= 2) {
+      // A prompt of the width's rows in the passes a load of that width runs it in, as a loan's run (prefill_passes:
+      // the backend's rows within it) and as the pass compute probe times C(rows).
+      PassCuts width;
+      width.n = rows;
+      width.align = prefill_align_;
+      width.chunk = rows;
+      std::string why_rows;
+      width.rows = backend_prefill_rows(rows, &why_rows);
+      if (width.rows < 0) {
+        stopped = std::to_string(rows) + " rows: " + why_rows;
+        break;
+      }
       int want = record.passes.empty() ? experts : std::min(experts, record.passes.back().experts);
       if (rows > base) {
         const uint64_t ws = loan_workspace_at(rows);
@@ -2409,7 +2439,10 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
       double ms = -1;
       if (api_->rewind(seq, 0, 0) >= 0) {
         const double t0 = os::now_ms();
-        if (api_->prefill(plan, seq, tokens.data(), rows, nullptr) == 0) {
+        bool sent = true;
+        for (const PrefillPass& p : prefill_passes(width))
+          if (!(sent = api_->prefill(plan, seq, tokens.data() + p.begin, p.end - p.begin, nullptr) == 0)) break;
+        if (sent) {
           int ready = 0;
           while ((ready = api_->ready(seq)) == 0) os::sleep_us(50);
           if (ready > 0) ms = os::now_ms() - t0;

@@ -3273,6 +3273,8 @@ const flyx_backend_api kApi = {
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
     nullptr,  // keep_lent_pages: it moves no pages
     vision_room,
+    nullptr,  // host_pinned: it pins no host memory
+    nullptr,  // prefill_rows: row by row, a pass of any length runs alike
 };
 
 }  // namespace

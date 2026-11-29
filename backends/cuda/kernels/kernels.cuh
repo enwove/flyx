@@ -553,6 +553,10 @@ int gemm_tuning_expert_prefill(int tuning);
 // The most columns of a shape the table (and those it inherits) runs in a split 1..16-row configuration: the
 // columns a scratch holds the chunks' sums of (scratch_bytes); 0: none, and with no table.
 int gemm_split_columns(int tuning);
+// A prefill pass's rows (flyx_backend_api::prefill_rows): the first [[prefill_rows]] rule of table `tuning` for the
+// target's attention (nh query and nkv KV heads of hd, an FP8 cache or a binary16 one) and its projections' weights
+// (0 bf16, 1 nvfp4) whose range of rows at most holds `most`; else `most`.
+int prefill_rows_rule(int tuning, int nh, int nkv, int hd, bool fp8, int weights, int most);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it

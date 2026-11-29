@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "core/exec/generation.h"
+#include "core/exec/prefill_passes.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
 #include "core/modelfile/load_reads.h"
@@ -821,9 +822,37 @@ bool Engine::layer_major_passes(std::string* err) {
     workspace_at_.clear();
     if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace)
       workspace_at_[prefill_chunk_] = mi.workspace;
+    // The backend's rows within the wider passes (prefill_rows): they are the caller's passes, which those cut again.
+    if (!settle_prefill_rows(err)) return false;
   } else {
-    prefill_chunk_ = rows;
+    prefill_chunk_ = rows;  // the passes the plan had (rows is prefill_chunk_): prefill_rows_ as settled for them
   }
+  return true;
+}
+
+// The backend's rows a pass within passes of `most` rows (whole waves of its kernels): runs of passes of more than
+// FLYX_MAX_ROWS rows cut again by them, every row's bits those of the caller's passes (prefill_passes.h).  -1, with
+// *err, where the backend names rows no such cut takes.
+int Engine::backend_prefill_rows(int most, std::string* err) const {
+  const int rows = api_->prefill_rows ? int(api_->prefill_rows(bm_, most)) : most;
+  if (rows != most && (rows % prefill_align_ || rows > most || rows < min_prefill_rows(prefill_align_))) {
+    *err = "backend " + backend_name_ + ": prefill_rows(" + std::to_string(most) + ") gave " + std::to_string(rows) +
+           " rows, not a multiple of " + std::to_string(prefill_align_) + " from " +
+           std::to_string(min_prefill_rows(prefill_align_)) + " to " + std::to_string(most);
+    return -1;
+  }
+  return rows;
+}
+
+// prefill_rows_ for prefill_chunk_: again wherever prefill_chunk_ changes (widen_prefill, layer_major_passes, a
+// request's plan: set_pass_rows).
+bool Engine::settle_prefill_rows(std::string* err) {
+  const int rows = backend_prefill_rows(prefill_chunk_, err);
+  if (rows < 0) return false;
+  prefill_rows_ = rows;
+  if (opt_.verbose && prefill_rows_ != prefill_chunk_)
+    log::info("flyx: prefill passes of up to %d rows run %d at a time (the backend's rows)", prefill_chunk_,
+              prefill_rows_);
   return true;
 }
 
@@ -836,6 +865,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   int chunk = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : cost_rows_ > 0 ? cost_rows_ : auto_prefill_chunk();
   if (prefill_cap_ > 0) chunk = std::min(chunk, prefill_cap_);
   prefill_chunk_ = std::max(prefill_align_, chunk / prefill_align_ * prefill_align_);
+  if (!settle_prefill_rows(err)) return false;
 
   // Lookup rounds are speculation too: none when the caller asks for plain decoding.
   if (!plan::build(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative, opt_.draft_trees,
@@ -1231,22 +1261,12 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
   unmerged_chunk_ = prefill_chunk_;
   prefill_chunk_ = rows;
   workspace_at_[rows] = budget_.workspace.bytes();
-  return true;
+  return true;  // the backend's rows within the wider passes: settle_prefill_rows, at the call
 }
 
 int Engine::prefill_end(int pos, int tokens, int next_cut, int most) const {
-  const int start = pos / prefill_align_ * prefill_align_;
-  const int limit = start + std::min(most > 0 ? std::min(most, prefill_chunk_) : prefill_chunk_, tokens - start);
-  if (!unmerged_chunk_) return limit;
-  int end = start + std::min(unmerged_chunk_, tokens - start);
-  // Class K covers passes longer than a round. Preserve each original short tail, including
-  // one created by a checkpoint or a reused prefix. Only the last joined pass can contain a cut.
-  while (end - pos > FLYX_MAX_ROWS && end < limit && end < next_cut) {
-    const int next = end + std::min(unmerged_chunk_, tokens - end);
-    if (next > limit || std::min(next, next_cut) - end <= FLYX_MAX_ROWS) break;
-    end = next;
-  }
-  return end;
+  return caller_pass_end(pos, tokens, prefill_align_, most > 0 ? std::min(most, prefill_chunk_) : prefill_chunk_,
+                         unmerged_chunk_, next_cut);
 }
 
 bool Engine::give_back() {
@@ -4751,6 +4771,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             probe_failed = true;
             break;
           }
+          // C(r) prices a pass of r rows: a prompt of r rows in the passes a load of r-row passes runs it in (the
+          // backend's rows within them: prefill_rows, prefill_passes.h).
+          PassCuts width;
+          width.n = r;
+          width.align = prefill_align_;
+          width.chunk = r;
+          width.rows = backend_prefill_rows(r, err);
+          if (width.rows < 0) return false;
+          const std::vector<PrefillPass> passes = prefill_passes(width);
           flyx_plan* temp_plan = nullptr;
           flyx_plan* use_plan = nullptr;
           if (r <= prefill_chunk_) {
@@ -4791,14 +4820,20 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           }
           flyx_gen_params g{};
           flyx_round_result rr{};
-          bool pass_ok = (api_->rewind(seq, 0, 0) >= 0 && api_->prefill(use_plan, seq, tok_buf.data(), r, &g) == 0 &&
-                          api_->read(seq, &rr) == 0);
+          auto prefill_width = [&] {  // the passes, the last choosing the first token as a prompt's last does
+            for (size_t i = 0; i < passes.size(); ++i)
+              if (api_->prefill(use_plan, seq, tok_buf.data() + passes[i].begin, passes[i].end - passes[i].begin,
+                                i + 1 == passes.size() ? &g : nullptr) != 0)
+                return false;
+            return api_->read(seq, &rr) == 0;
+          };
+          bool pass_ok = api_->rewind(seq, 0, 0) >= 0 && prefill_width();
           double samples[kPassComputeSamples + 1];
           int n_samples = 0;
           auto time_one = [&](double* out_ms) -> bool {
             if (api_->rewind(seq, 0, 0) < 0) return false;
             const double t0 = os::now_ms();
-            if (api_->prefill(use_plan, seq, tok_buf.data(), r, &g) != 0 || api_->read(seq, &rr) != 0) return false;
+            if (!prefill_width()) return false;
             *out_ms = os::now_ms() - t0;
             return true;
           };
@@ -5595,6 +5630,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const int max_auto = max_auto_prefill_rows();
     if (ok && (wide_prefill || restore) && (asked_ctx == opt_.max_ctx || priced_cut) &&
         prefill_chunk_ < std::min(opt_.max_ctx, max_auto)) {
+      const int unwidened = prefill_chunk_;
       if (!widen_prefill(attempt_tiers, keep_sessions, retry_wide_rows,
                          wide_prefill ? max_auto : std::min(passes_before_cut, max_auto), price ? &*price : nullptr)) {
         // A wider plan can replace the backend's shared scratch even when lowering fails.
@@ -5612,6 +5648,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                          std::to_string(passes_before_cut) + " (a slower prompt)");
         }
       }
+      // The backend's rows for the passes widen_prefill widened (build_and_calibrate_plans settled those it lowered).
+      if (ok && prefill_chunk_ != unwidened && !settle_prefill_rows(err)) return false;
     }
     if (ok && probe_split) {
       // The drafter loaded at a split this load's retries found, which fails the load below, unless the mapped path

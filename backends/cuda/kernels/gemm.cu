@@ -201,6 +201,14 @@ int gemm_split_columns(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? tables::kSkus[tuning].split_columns : 0;
 }
 
+int prefill_rows_rule(int tuning, int nh, int nkv, int hd, bool fp8, int weights, int most) {
+  for (const auto& r : tables::kPrefillRows)
+    if (tuning >= 0 && r.sku == tuning && r.nh == nh && r.nkv == nkv && r.hd == hd && r.fp8 == int(fp8) &&
+        r.weights == weights && most >= r.most_lo && most <= r.most_hi)
+      return r.rows;
+  return most;
+}
+
 int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* arch_cc,
                      bool (*compiled)(int tuning, int cc)) {
   if (!compiled) compiled = gemm_tuning_compiled_for;

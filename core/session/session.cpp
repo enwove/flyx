@@ -3,6 +3,7 @@
 
 #include <algorithm>
 
+#include "core/exec/prefill_passes.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/vision/media_span.h"
@@ -39,6 +40,7 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
   if (plan.sizing_epoch != e_->session_bill_epoch_ && !e_->session_plan(requested.layout, &plan, &why))
     return refused(std::move(why));
   const int rows = e_->prefill_chunk();
+  const int backend_rows = e_->prefill_rows();
   if (!e_->reserve_session(plan, &lease_, &host_lease_, &pageable_lease_, &why)) {
     if (failure) *failure = InitFailure::kBudget;
     return refused(std::move(why));
@@ -81,12 +83,17 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
   if (hk_before) e_->observe_session_alloc(plan, *hk_before);
   plan_ = plan;
   seq_rows_ = rows;
+  seq_backend_rows_ = backend_rows;
   init_error_.clear();
   return true;
 }
 
 int Session::pass_rows() const {
   return seq_rows_ > 0 ? std::min(seq_rows_, e_->prefill_chunk()) : e_->prefill_chunk();
+}
+
+int Session::backend_rows() const {
+  return seq_rows_ > 0 && seq_rows_ < e_->prefill_chunk() ? seq_backend_rows_ : e_->prefill_rows();
 }
 
 bool Session::detach(Parked* out, std::string* err, uint64_t host_room) {
@@ -375,15 +382,6 @@ bool Session::tail_serves(int from, int to, size_t n, int fresh_last) {
   // A fresh prefill's last pass, of a round's rows or fewer, computes the tail's rows as the state's own passes did
   // where it starts at the tail's start.
   return n > size_t(to) && fresh_last == from && int64_t(n) - from <= FLYX_MAX_ROWS;
-}
-
-int Session::first_long_pass(int64_t rows, int chunk) {
-  // k passes of least to chunk rows each hold k * least to k * chunk rows.  The fewest that can hold `rows`,
-  // k = ceil(rows / chunk), hold them where k * least <= rows (more passes need more rows); the first then takes all
-  // but the least the other k - 1 need, up to a chunk.
-  const int64_t least = FLYX_MAX_ROWS + 1, k = chunk > 0 ? (rows + chunk - 1) / chunk : 0;
-  if (rows < least || chunk < least || k * least > rows) return 0;
-  return static_cast<int>(std::min<int64_t>(chunk, rows - (k - 1) * least));
 }
 
 bool Session::restart_serves(int pos, size_t n, const FreshPasses& fresh) const {

@@ -59,8 +59,9 @@ extern "C" {
  * ABI 84: flyx_open_options::file_reads (flyx_file_reads: the core's unbuffered reads of the model file at load).
  * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused).
  * ABI 86: flyx_backend_api::launch_batch's rows in all up to the widest round of given drafts the backend lowers
- *         (FLYX_MAX_WIDE_ROWS at most), each sequence's round at most FLYX_MAX_ROWS rows. */
-#define FLYX_BACKEND_ABI_VERSION 86u
+ *         (FLYX_MAX_WIDE_ROWS at most), each sequence's round at most FLYX_MAX_ROWS rows.
+ * ABI 87: optional flyx_backend_api::prefill_rows (the rows of a prefill pass within the caller's most). */
+#define FLYX_BACKEND_ABI_VERSION 87u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1787,7 +1788,9 @@ typedef struct flyx_backend_api {
    * sub-passes in turn, so that only the rows a layer leaves to the next cost the pass's rows), after a prefill plan
    * was lowered on `m`; `rows` where it runs every pass as one.  `given`: the caller named `rows` (--prefill-chunk),
    * which only the backend's own choice of sub-passes (its option's auto) takes for a pass's memory.  Any pass length
-   * gives the same bits (numerics.md: K).  NULL: the backend has no such passes. */
+   * gives the same bits (numerics.md: K).  Its rows become the engine's passes, no fewer than `rows`; prefill_rows
+   * (ABI 87), within passes of at most so many, names the rows a pass runs as, never the passes themselves.  NULL: the
+   * backend has no such passes. */
   int32_t (*prefill_rows_like)(flyx_bmodel* m, int32_t rows, int32_t given);
   /* ABI 71: optional.  Where the experts are mapped over host pages, the experts off the device that `rows` rows route
    * to, were each layer to keep what set_expert_residency(n) keeps, as the placement ranks them (its routing profile,
@@ -1849,6 +1852,15 @@ typedef struct flyx_backend_api {
    * Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then always 0).  NULL: nothing
    * caps it. */
   int (*host_pinned)(uint64_t* usage, uint64_t* cap);
+  /* Rows of a prefill pass where the caller allows up to `most` (ABI 87): the backend's choice (whole waves of its
+   * kernels on this GPU), `most` or a multiple of prefill_align() from 2 * (FLYX_MAX_ROWS + prefill_align()) to `most`.
+   * The engine cuts a prompt by `most` first and then each run of passes of more than FLYX_MAX_ROWS rows by these,
+   * so that every row keeps the bits passes of `most` give it (numerics.md: K); a backend names other rows only
+   * where a row's bits are the same in passes of any length past FLYX_MAX_ROWS rows (the CUDA backend: not beside
+   * adapters).  Unlike prefill_rows_like's (ABI 70), which become the engine's passes themselves (wider ones in a plain
+   * pass's memory), these are at most `most` and move none of the caller's pass ends, checkpoints or passes of
+   * FLYX_MAX_ROWS rows or fewer.  NULL: `most`. */
+  int32_t (*prefill_rows)(flyx_bmodel* m, int32_t most);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

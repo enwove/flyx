@@ -3002,6 +3002,7 @@ struct LoanMockState {
   int current_experts = 2;
   int max_prefill_rows = 2048;
   int seq_max_rows = 0;  // seq_limits' max_rows (0: INT32_MAX), above which prefill fails as CUDA's does
+  int wide_rows = 0;     // prefill_rows within passes of more than 256 rows (0: as many as the caller allows)
   int refuse_seq_rows = 0;
   bool refuse_seq_limits = false;
   bool fail_after_temporary_lower = false;
@@ -3059,6 +3060,7 @@ struct LoanMockState {
     extra_growth = 0;
     max_prefill_rows = max_rows;
     seq_max_rows = 0;
+    wide_rows = 0;
     refuse_seq_rows = 0;
     refuse_seq_limits = false;
     fail_after_temporary_lower = false;
@@ -3414,6 +3416,11 @@ int loan_mock_launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const
   return 0;
 }
 
+int32_t loan_mock_prefill_rows(flyx_bmodel*, int32_t most) {
+  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  return g_loan_mock.wide_rows > 0 && most > 256 ? std::min<int32_t>(g_loan_mock.wide_rows, most) : most;
+}
+
 int loan_mock_keep_lent_pages(flyx_bmodel*, int32_t on) {
   std::lock_guard<std::mutex> lock(g_loan_mock.mu);
   g_loan_mock.keeping = on != 0;
@@ -3458,6 +3465,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
   g_loan_mock_api.launch_batch = loan_mock_launch_batch;
   g_loan_mock_api.seq_limits = loan_mock_seq_limits;
   g_loan_mock_api.keep_lent_pages = loan_mock_keep_lent_pages;
+  g_loan_mock_api.prefill_rows = loan_mock_prefill_rows;
   register_builtin_backend("test-prefill-loan", loan_mock_entry);
 
   auto make_opts = [](const std::string& plan_switch) {
@@ -3843,6 +3851,71 @@ void test_prefill_loans_exec(const std::string& model_path) {
     g_loan_mock.on_check_replay = nullptr;
     check(gb && prepared > 0 && checks_b == prepared && gb->result().usage.reused_tokens == int(prompt_64.size()),
           "request resumes admission with its prepared prompt and reply head");
+  }
+
+  // Subtest I: the backend's rows within a loan's width (prefill_rows) cut its passes again, as they cut the load's
+  // own.  A's 1546 rows in the loan's passes of 512 (the last 10 rows a round's, as on the 256-row passes' grid) run
+  // as passes of 320 (the last of the run 256), and a yield after the first leaves what is left of them to the
+  // session's own rows of 256, cut again as a run (cut_runs): four of 256, one of 192 and the round's 10 rows.  The
+  // session's own passes from 320 would have taken those 10 rows into a pass of 202.  Both generations give the
+  // no-loan tokens.
+  {
+    std::vector<int32_t> prompt_1546 = prompt_1536;
+    for (int i = 0; i < 10; ++i) prompt_1546.push_back(30 + 7 * i);
+    std::vector<int32_t> want_1546;
+    {
+      g_loan_mock.reset(512);
+      Engine base;
+      std::string err;
+      check(base.load(model_path, make_opts("off"), &err), "loan subtest I baseline load: " + err);
+      GenerateResult r{};
+      want_1546 = run_gen(base, prompt_1546, 8, &r);
+    }
+    g_loan_mock.reset(512);
+    g_loan_mock.wide_rows = 320;
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "loan subtest I load: " + err);
+    price_lifecycle_loan(e);
+    check(e.prefill_chunk() == 256 && e.prefill_rows() == 256, "loan subtest I: the load's own passes run whole");
+    Session sa(&e), sb(&e);
+    check(sa.init(&err) && sb.init(&err), "loan subtest I: Session::init: " + err);
+    GenerateRequest req_a, req_b;
+    req_a.prompt = prompt_1546;
+    req_a.max_new_tokens = 8;
+    req_a.ignore_eos = true;
+    req_b.prompt = prompt_64;
+    req_b.max_new_tokens = 8;
+    req_b.ignore_eos = true;
+    std::vector<int32_t> got_a, got_b;
+    auto sink_to = [](std::vector<int32_t>* out) {
+      return [out](std::string_view, const int32_t* t, int k) {
+        out->insert(out->end(), t, t + k);
+        return true;
+      };
+    };
+    g_loan_mock.prefill_calls.clear();
+    Generation ga(&sa, req_a, sink_to(&got_a));
+    while (!ga.done() && g_loan_mock.prefill_calls.empty()) ga.advance(true);
+    const bool first_cut = e.owns_prefill_loan(sa) && g_loan_mock.prefill_calls.size() == 1 &&
+                           g_loan_mock.prefill_calls[0].rows == 320 && g_loan_mock.prefill_calls[0].is_loan;
+    check(first_cut, "loan subtest I: A's first loaned pass runs the backend's 320 rows within the loan's 512");
+    Generation gb(&sb, req_b, sink_to(&got_b));
+    check(gb.advance(true) == Generation::Progress::kBusy, "loan subtest I: B waits for A's yield");
+    ga.advance(true);  // A's next pass boundary: the yield
+    check(!e.prefill_loan_active() && g_loan_mock.current_experts == 2, "loan subtest I: A yielded the loan");
+    while (!ga.done()) ga.advance(true);
+    std::string rest;
+    bool none_loaned = true;
+    for (size_t i = 1; i < g_loan_mock.prefill_calls.size(); ++i) {
+      rest += " " + std::to_string(g_loan_mock.prefill_calls[i].rows);
+      none_loaned = none_loaned && !g_loan_mock.prefill_calls[i].is_loan;
+    }
+    check(none_loaned && rest == " 256 256 256 256 192 10",
+          "loan subtest I: what the yield left runs in the session's own rows, cut again from 320:" + rest);
+    while (!gb.done()) gb.advance(true);
+    check(same_tokens(got_a, want_1546) && same_tokens(got_b, want_64),
+          "loan subtest I: both generations give the no-loan tokens");
   }
 
   // Subtest F: a return the backend refuses.  A request opened on another session in the moment before A's loan

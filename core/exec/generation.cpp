@@ -243,7 +243,7 @@ bool Generation::admit(bool wait) {
   // chooses the first token when a reply is requested. Cuts and pass ends sit on multiples of the
   // backend's prefill alignment, so every pass after the first starts where a
   // fresh prefill would reproduce it bit for bit (numerics.md: K); a
-  // checkpoint at a message boundary keeps the boundary before it.
+  // checkpoint at a message boundary keeps the boundary before it.  The passes: prefill_passes.h.
   const int align = e_->prefill_align();
   keep_ = req_.keep_checkpoint >= 0 ? req_.keep_checkpoint / align * align : -1;
   if (keep_ >= 0 && vision::inside_media_span(req_.media_spans, keep_)) keep_ = -1;
@@ -297,18 +297,46 @@ bool Generation::admit(bool wait) {
   std::sort(cuts_.begin(), cuts_.end());
   cuts_.erase(std::unique(cuts_.begin(), cuts_.end()), cuts_.end());
   if (cuts_.size() > 2) cuts_.erase(cuts_.begin(), cuts_.end() - 2);
+  passes_ = prefill_passes(pass_cuts(reused));
+  pass_ = 0;
   pos_ = reused;
   phase_ = Phase::kPrefill;
   return true;
 }
 
+PassCuts Generation::pass_cuts(int from) const {
+  PassCuts pc;
+  pc.from = from;
+  pc.n = n_;
+  pc.align = e_->prefill_align();
+  // The engine's passes, no wider than the session's sequence was made for, or its prefill loan's, and the backend's
+  // rows within them.
+  pc.chunk = e_->active_prefill_chunk(*s_);
+  pc.base = e_->prefill_base();
+  pc.rows = e_->active_backend_rows(*s_);
+  pc.snapshot = api_->prefill_snapshot != nullptr;
+  for (const int at : cuts_)
+    if (at > from) pc.cuts.push_back(at);
+  // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so do the passes from a state past
+  // its last cut: each longer than a round's rows too, the first as long as the rest allow (first_long_pass;
+  // numerics.md: K, the same bits in any pass longer than that).  From a state on the fresh prefill's grid they are
+  // its own passes; Session::prepare restarts a round tail only where they can be such passes (restart_serves).
+  pc.long_from = fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS ? fresh_.cut : -1;
+  // The backend keeps a crossed cut's state only as far back from the pass end as the session's rings hold its window
+  // (seq_limits' max_snap_lag; a wide prefill loan's pass may run further): a cut further back ends the pass there.
+  pc.snap_lag = e_->pass_limits(*s_).max_snap_lag;
+  return pc;
+}
+
 FreshPasses Generation::fresh_passes() const {
   FreshPasses fresh;
-  for (int32_t at : req_.checkpoints)  // a fresh request's last cut: its passes restart there (prefill())
+  for (int32_t at : req_.checkpoints)  // a fresh request's last cut: its passes restart there (prefill_passes.h)
     if (at > 0 && at < n_ && !vision::inside_media_span(req_.media_spans, at)) fresh.cut = std::max(fresh.cut, int(at));
-  // On the load's own grid (prefill_base): passes joined wider keep its last pass of a round's rows or fewer, so a
-  // fresh prefill ends in a long pass, or not, as at the load's size (a 2,049-token prompt in passes of 1,024 joined to
-  // 4,096: a pass of 2,048 rows and the last row's round; on the joined grid it was one pass of 2,049).
+  // Its last pass on the caller's split, on the load's own grid (prefill_base): passes joined wider keep its last pass
+  // of a round's rows or fewer, so a fresh prefill ends in a long pass, or not, as at the load's size (a 2,049-token
+  // prompt in passes of 1,024 joined to 4,096: a pass of 2,048 rows and the last row's round; on the joined grid it
+  // was one pass of 2,049); the backend's rows cut only runs of longer passes, so a last pass of a round's rows
+  // starts there in the passes run too.
   const int chunk = e_->prefill_base();
   if (e_->prefill_align() == 1 && chunk > FLYX_MAX_ROWS) fresh.last = fresh.cut + (n_ - 1 - fresh.cut) / chunk * chunk;
   return fresh;
@@ -333,36 +361,27 @@ bool Generation::prefill(bool wait) {
   }
   // Between-pass preemption return: when another request arrived while a prefill loan is active, synchronize the
   // completed pass, free the temporary wide workspace, return lent experts, and yield so the scheduler admits
-  // waiting requests immediately before remaining passes continue on the base plan.
+  // waiting requests immediately before remaining passes continue on the base plan.  They go on in the session's own
+  // rows, every row the bits the loan's passes gave it (numerics.md: K): where the backend ran the loan's passes as
+  // they are, this pass ends one of them, on the grid of the whole base passes they join or at a cut, and the passes
+  // from here are the session's own; where its rows cut them again, what is left of them is cut again by the
+  // session's rows (cut_runs; at least min_prefill_rows where a loan's are cut: Engine::begin_prefill_loan).
   if (e_->loan_yield_due(*s_)) {
+    const bool cut = e_->active_backend_rows(*s_) < e_->active_prefill_chunk(*s_);
     e_->end_prefill_loan(*s_, request_started_);
+    const std::vector<PrefillPass> rest(passes_.begin() + std::ptrdiff_t(pass_), passes_.end());
+    passes_ = cut ? cut_runs(rest, pass_cuts(pos_)) : prefill_passes(pass_cuts(pos_));
+    pass_ = 0;
     return true;
   }
   const int align = e_->prefill_align();
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
-  int end = e_->active_prefill_end(*s_, pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
   // A cut the pass crosses needs no pass of its own: the backend keeps the state there (checkpoint() gives it, the
-  // bits a pass ending there gives), and the pass goes on to its end; the last multiple of the alignment it crosses,
-  // or any one where the backend takes prefill_snapshot.  A short prompt cut at its last message boundary took two
-  // passes, each reading every weight (the 27B: 52 ms for 44 tokens against 28 in one); a 3.6K-token chat whose
-  // boundary fell 37 tokens before its end, 261 ms against 217.  A second cut in the same pass still ends it at the
-  // first (one kept state a pass).
-  // The backend keeps a crossed cut's state only as far back from the pass end as the session's rings hold its window
-  // (seq_limits' max_snap_lag; a wide prefill loan's pass may run further): a cut further back ends the pass there.
-  int crossed = -1;
-  if (cut_ < cuts_.size() && cuts_[cut_] < end) {
-    const int c = cuts_[cut_];
-    const bool alone = cut_ + 1 >= cuts_.size() || cuts_[cut_ + 1] >= end;
-    const bool kept = align > 1 && (c == end / align * align || (api_->prefill_snapshot && alone));
-    if (kept && end - c <= e_->pass_limits(*s_).max_snap_lag) crossed = c;
-    else end = c;
-  }
-  // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so do the passes from a state past
-  // its last cut: each longer than a round's rows too, the first as long as the rest allow (Session::first_long_pass;
-  // numerics.md: K, the same bits in any pass longer than that).  From a state on the fresh prefill's grid they are
-  // its own passes; Session::prepare restarts a round tail only where they can be such passes (restart_serves).
-  if (fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS && pos_ >= fresh_.cut)
-    if (const int rows = Session::first_long_pass(n_ - pos_, e_->active_prefill_chunk(*s_))) end = pos_ + rows;
+  // bits a pass ending there gives), and the pass goes on to its end.  A short prompt cut at its last message
+  // boundary took two passes, each reading every weight (the 27B: 52 ms for 44 tokens against 28 in one); a 3.6K-token
+  // chat whose boundary fell 37 tokens before its end, 261 ms against 217.
+  const PrefillPass& pass = passes_[pass_++];
+  const int end = pass.end, crossed = pass.crossed;
   // Inspect, but never split, the passes chosen above. A checkpoint just before the client's boundary is
   // usable even when the following message changes; inserting a short pass here could change the math.
   Session::Anchor anchor = Session::Anchor::None;

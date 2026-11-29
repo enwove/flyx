@@ -373,7 +373,9 @@ class Engine {
   void drop_encoded_images_for_test() const { vision_cache_.clear_embeddings(); }
   // Prefill passes reproduce a longer pass bit for bit when they start at a multiple of this.
   int prefill_align() const { return prefill_align_; }
-  // Rows per prefill pass: the option, as a multiple of prefill_align().
+  // Rows per prefill pass at most: the load's (the option or the automatic size, as a multiple of prefill_align();
+  // wider where the load widens them: widen_prefill, layer_major_passes), or the current request plan's
+  // (set_pass_rows).  A prefill loan's session takes its loan's wider passes (active_prefill_chunk).
   int prefill_chunk() const { return prefill_chunk_; }
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
@@ -382,8 +384,12 @@ class Engine {
   int backend_max_prefill_rows() const {
     return device_.max_prefill_rows > 0 ? device_.max_prefill_rows : INT32_MAX;
   }
-  // Where a pass from `pos` ends: at most `most` rows (0: prefill_chunk()), whole passes of prefill_base() joined.
+  // Where the caller's pass from `pos` of a prompt of `tokens` ends before the next cut: at most `most` rows (0:
+  // prefill_chunk()), whole passes of prefill_base() joined (prefill_passes.h caller_pass_end).
   int prefill_end(int pos, int tokens, int next_cut, int most = 0) const;
+  // The rows the backend runs a pass of within prefill_chunk() (flyx_backend_api::prefill_rows; prefill_passes.h); a
+  // session's within its own passes: Session::backend_rows.
+  int prefill_rows() const { return prefill_rows_; }
   // What `s`'s own state lets one prefill pass take (flyx_seq_limits: CUDA's pageable K/V rings bound its rows, its
   // window rings how far a pass runs past the snapshot it keeps); INT32_MAX each where the backend reports none, the
   // session's own passes (Session::pass_rows) each where it fails to.
@@ -393,8 +399,11 @@ class Engine {
   // if another request arrives.  The loan is the session's whose generation took it: only that session's passes run
   // on its wide plan, and only its generation ends it.  Other sessions see the load's plan and pass width.
   flyx_plan* active_prefill_plan(const Session& s) const;
+  // The caller's rows a pass of `s` (prefill_passes.h PassCuts::chunk): a loan's width, else Session::pass_rows; and
+  // the rows the backend runs a pass of within them (PassCuts::rows): a loan's within its width (prefill_rows, asked
+  // when the loan began), else Session::backend_rows.
   int active_prefill_chunk(const Session& s) const;
-  int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
+  int active_backend_rows(const Session& s) const;
   // Admit a prepared request, optionally taking a loan. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* loaned, std::string* note);
   // Ends `s`'s loan (nothing for any other session's): frees the wide plan and returns the lent experts.  Inside its
@@ -700,6 +709,7 @@ class Engine {
     std::atomic<bool> yield_requested{false};
     flyx_plan* wide_plan = nullptr;
     int wide_chunk = 0;
+    int wide_rows = 0;         // the backend's rows within wide_chunk (backend_prefill_rows)
     int base_experts = -1;     // the split the loan returns to
     int current_experts = -1;  // the split while lent
     uint64_t lend_bytes = 0;
@@ -842,6 +852,8 @@ class Engine {
   bool load_backend(std::string* err);
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
+  int backend_prefill_rows(int most, std::string* err) const;  // the backend's rows within passes of `most`
+  bool settle_prefill_rows(std::string* err);  // prefill_rows_ for prefill_chunk_ (engine.cpp)
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
   // The prompt the load's rounds are timed on (build_and_calibrate_plans), its last 64 tokens at most.
@@ -901,7 +913,7 @@ class Engine {
   bool roomy_ = false;
   std::unique_ptr<interfaces::Model> model_;          // the file as blocks, with the drafters in use
   flyx_bmodel* bm_ = nullptr;
-  int prefill_align_ = 1, prefill_chunk_ = 1024;
+  int prefill_align_ = 1, prefill_chunk_ = 1024, prefill_rows_ = 1024;
   int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
   bool layer_major_widened_ = false;  // layer_major_passes widened prefill_chunk_ beyond the plain-pass workspace fit
   int prefill_cap_ = 0;  // the elastic load's cap on prefill passes of an automatic size (0: none)
