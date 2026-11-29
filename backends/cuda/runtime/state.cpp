@@ -99,6 +99,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.moe_experts = std::max(n.moe_experts, e->n_experts);
       n.moe_topk = std::max(n.moe_topk, e->top_k);
       n.moe_inter = std::max(n.moe_inter, e->inter);
+      n.moe_nvfp4 |= e->gate_up.q || e->down.q || e->up.q;
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
       ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
@@ -162,6 +163,41 @@ int max_drafts(const Block& drafter) {
   return std::holds_alternative<MtpBlock>(drafter) || std::holds_alternative<Eagle4Block>(drafter) ? FLYX_MAX_ROWS - 1
                                                                                                   : 0;
 }
+
+namespace {
+// The MoE stage buffer of a set of R rows: one buffer whose views alias (q8_a with q8_d and q8_s, bf16_a, a4), as big
+// as the most any expert kernel stages at once.  Every kernel that stages takes the 256-row chunks' rows, in 8 bits or
+// bf16 (stage_elems values); a prompt pass of a model with NVFP4 experts more: the bf16 rows of the whole pass for the
+// 16-row kernel (moe_nvfp4=1, or 2 where moe_w4a4 does not run), or the FP4 input planes of the whole pass
+// (moe_nvfp4=2 on sm_120a: moe_a4_bytes of gate|up's rows and of down's pairs, in turn).  Part of the prefill scratch:
+// ensure_prefill_rows allocates (and the fit sees) what this says, for any R.
+struct MoeStage {
+  size_t elems = 0, q8_d_at = 0, q8_s_at = 0, bytes = 0;
+  bool a4 = false;
+};
+MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
+  const RowNeeds& n = m->need;
+  const size_t H = size_t(m->hidden), I = size_t(n.moe_inter), K = size_t(n.moe_topk), chunk = size_t(std::min(R, 256));
+  auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+  MoeStage st;
+  st.elems = std::max(chunk * H, chunk * K * I);
+  size_t a4_bytes = 0;
+  const int mode = m->opt.kernels.moe_nvfp4;
+  if (prefill && n.moe_nvfp4 && R > FLYX_MAX_ROWS && mode >= 1) {
+    if (mode == 2 && moe_w4a4_supported())
+      a4_bytes = std::max(moe_a4_bytes(R, int(H)), moe_a4_bytes(R * n.moe_topk, int(I)));
+    else
+      st.elems = std::max({st.elems, size_t(R) * H, size_t(R) * K * I});
+  }
+  const size_t q8_a = align256(st.elems), q8_d = align256((st.elems + 31) / 32 * sizeof(float));
+  const size_t q8_s = align256((st.elems + 15) / 16 * sizeof(float));
+  st.q8_d_at = q8_a;
+  st.q8_s_at = q8_a + q8_d;
+  st.bytes = std::max({st.elems * sizeof(bf16), q8_a + q8_d + q8_s, a4_bytes});
+  st.a4 = a4_bytes > 0;
+  return st;
+}
+}  // namespace
 
 // Row buffers for R rows; `prefill`: the prefill set (attention partials for
 // the prefill splits, GDN prefill scratch, windowed attention softmax state),
@@ -251,24 +287,25 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
     b->moe_gu = f(size_t(R) * size_t(n.moe_topk) * gu_or_down);
     b->moe_act = f(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter));
-    const int chunk = std::min(R, 256);
-    b->moe_sc.pairs = static_cast<int*>(alloc(size_t(chunk) * size_t(n.moe_topk) * sizeof(int)));
-    b->moe_sc.tasks = static_cast<MoeTask*>(alloc(size_t(chunk) * size_t(n.moe_topk) * sizeof(MoeTask)));
+    // The pairs and tasks hold all R rows' (down_buf, moe_gu, does too): a prompt pass groups whole
+    // (MoeScratch::group_rows); the kernels that stage their inputs take what moe_stage_size gives.
+    b->moe_sc.pairs = static_cast<int*>(alloc(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
+    b->moe_sc.tasks = static_cast<MoeTask*>(alloc(size_t(R) * size_t(n.moe_topk) * sizeof(MoeTask)));
     b->moe_sc.n_tasks = static_cast<int*>(alloc(sizeof(int)));
     b->moe_sc.down_buf = b->moe_gu;
-    const size_t stage_elems =
-        std::max(size_t(chunk) * size_t(H), size_t(chunk) * size_t(n.moe_topk) * size_t(n.moe_inter));
-    const size_t q8_a_bytes = (stage_elems + 255) / 256 * 256;
-    const size_t q8_d_bytes = (((stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
-    const size_t q8_s_bytes = (((stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
-    const size_t stage_bytes = std::max(stage_elems * sizeof(bf16), q8_a_bytes + q8_d_bytes + q8_s_bytes);
-    auto* stage_base = static_cast<uint8_t*>(alloc(stage_bytes));
+    const MoeStage stage = moe_stage_size(m, R, prefill);
+    auto* stage_base = static_cast<uint8_t*>(alloc(stage.bytes));
     b->moe_sc.q8_a = reinterpret_cast<int8_t*>(stage_base);
-    b->moe_sc.q8_d = reinterpret_cast<float*>(stage_base + q8_a_bytes);
-    b->moe_sc.q8_s = reinterpret_cast<float*>(stage_base + q8_a_bytes + q8_d_bytes);
+    b->moe_sc.q8_d = reinterpret_cast<float*>(stage_base + stage.q8_d_at);
+    b->moe_sc.q8_s = reinterpret_cast<float*>(stage_base + stage.q8_s_at);
     b->moe_sc.bf16_a = reinterpret_cast<bf16*>(stage_base);
-    b->moe_sc.stage_elems = stage_elems;
-    b->moe_sc.chunk_rows = chunk;
+    b->moe_sc.stage_elems = stage.elems;
+    b->moe_sc.chunk_rows = std::min(R, 256);
+    b->moe_sc.group_rows = R;
+    if (stage.a4) {
+      b->moe_sc.a4 = stage_base;
+      b->moe_sc.a4_bytes = stage.bytes;
+    }
     b->moe_sc.max_experts = n.moe_experts;
     b->moe_sc.max_top_k = n.moe_topk;
   }

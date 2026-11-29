@@ -2220,15 +2220,19 @@ void test_inkling2_moe() {
     // the rounds' (numerics.md).  Its rows against float64 (above, and the down GEMM here), the same
     // rows as passes of 17 and 20 rows, and the pass again: the same bits.  Then the rest with moe_mmq=0, whose 16-row
     // kernel keeps the rounds' bits.
+    // NVFP4 experts with bf16 inputs likewise (option moe_nvfp4=1: the 16-row kernel over the whole pass; 0, the same
+    // kernel in the scratch's chunks: the same bits, checked below).
     const KernelOptions* entry_opts = TL.opt;
     KernelOptions legacy_opts = opts(TL);
-    if (round_q8 && w_gu.packed()) {
+    const bool nvfp4_tiles = round_a16 && w_gu.q && !w_gu.packed() && !vec_nvfp4;
+    const std::string pk = w_gu.packed() ? "moe_mmq " : "moe_nvfp4 ";
+    if ((round_q8 && w_gu.packed()) || nvfp4_tiles) {
       float* d_want_in = up(want_act);
       float* act_split = dev<float>(size_t(R) * top_k * I);
       float* y_full = dev<float>(size_t(R) * H);
       float* y_split = dev<float>(size_t(R) * H);
       moe_down(d_want_in, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y_full, H, false, &msc, TL);
-      expect("moe_mmq down " + label, down(y_full, size_t(R) * H), want_out, tol);
+      expect(pk + "down " + label, down(y_full, size_t(R) * H), want_out, tol);
       moe_down(d_act_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y_full, H, false, &msc, TL);
       for (const auto& [r0, n] : {std::pair{0, 17}, std::pair{17, R - 17}}) {
         const size_t pair = size_t(r0) * top_k;
@@ -2237,10 +2241,10 @@ void test_inkling2_moe() {
         moe_down(d_act_fused + pair * I, I, w_dn, d_eidx + pair, d_ew + pair, n, top_k, H, I, y_split + size_t(r0) * H,
                  H, false, &msc, TL);
       }
-      expect_bits("moe_mmq gate|up 17 + 20 rows == 37 " + label, down(act_split, size_t(R) * top_k * I), got_act_f);
-      expect_bits("moe_mmq down 17 + 20 rows == 37 " + label, down(y_split, size_t(R) * H), down(y_full, size_t(R) * H));
+      expect_bits(pk + "gate|up 17 + 20 rows == 37 " + label, down(act_split, size_t(R) * top_k * I), got_act_f);
+      expect_bits(pk + "down 17 + 20 rows == 37 " + label, down(y_split, size_t(R) * H), down(y_full, size_t(R) * H));
       moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, act_split, I, &msc, TL);
-      expect_bits("moe_mmq gate|up again " + label, down(act_split, size_t(R) * top_k * I), got_act_f);
+      expect_bits(pk + "gate|up again " + label, down(act_split, size_t(R) * top_k * I), got_act_f);
       // A caller's split of the pass into calls of 33 and 4 rows (the CPU path's staged prompt pass): the calls name
       // the pass (Launch::pass_rows), so the call of 4 rows takes the prompt kernel too and keeps the pass's bits.
       {
@@ -2253,9 +2257,9 @@ void test_inkling2_moe() {
           moe_down(d_act_fused + pair * I, I, w_dn, d_eidx + pair, d_ew + pair, n, top_k, H, I,
                    y_split + size_t(r0) * H, H, false, &msc, split);
         }
-        expect_bits("moe_mmq gate|up 33 + 4 rows of a 37-row pass == 37 " + label,
+        expect_bits(pk + "gate|up 33 + 4 rows of a 37-row pass == 37 " + label,
                     down(act_split, size_t(R) * top_k * I), got_act_f);
-        expect_bits("moe_mmq down 33 + 4 rows of a 37-row pass == 37 " + label, down(y_split, size_t(R) * H),
+        expect_bits(pk + "down 33 + 4 rows of a 37-row pass == 37 " + label, down(y_split, size_t(R) * H),
                     down(y_full, size_t(R) * H));
       }
       // A wide round (Launch::round_rows: a lookup or tree round of 17..64 rows) keeps the rounds' bits, never the
@@ -2324,8 +2328,8 @@ void test_inkling2_moe() {
                              size_t(top_k) * I * sizeof(double)) == 0 &&
                  std::memcmp(got_ys.data() + size_t(r) * H, y37.data() + size_t(s) * H, size_t(H) * sizeof(double)) == 0;
         }
-        std::printf("  %-4s moe_mmq %d rows of the 37 in chunks of %d == their 37-row pass %s\n", same ? "ok" : "FAIL",
-                    RR, chunk, label.c_str());
+        std::printf("  %-4s %s%d rows of the 37 in chunks of %d == their 37-row pass %s\n", same ? "ok" : "FAIL",
+                    pk.c_str(), RR, chunk, label.c_str());
         if (!same) ++g_fail;
         for (void* q : {(void*)d_xs, (void*)d_ws, (void*)d_ids, (void*)big.pairs, (void*)big.tasks,
                         (void*)big.down_buf, (void*)stage, (void*)acts, (void*)ys})
@@ -2333,7 +2337,9 @@ void test_inkling2_moe() {
       }
       for (void* q : {(void*)d_want_in, (void*)act_split, (void*)y_full, (void*)y_split}) cudaFree(q);
 
+      const Vec act_prompt = got_act_f;  // the prompt kernels' (NVFP4: the 16-row kernel over the whole pass)
       legacy_opts.moe_mmq = false;
+      legacy_opts.moe_nvfp4 = 0;
       TL.opt = &legacy_opts;
       moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, d_act_fused, I, &msc, TL);
       moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, false, d_gu_raw, 2 * I, &msc, TL);
@@ -2341,9 +2347,12 @@ void test_inkling2_moe() {
       got_gu = down(d_gu_raw, size_t(R) * top_k * 2 * I);
       got_act_f = down(d_act_fused, size_t(R) * top_k * I);
       got_act_u = down(d_act_unfused, size_t(R) * top_k * I);
-      expect("moe_gate_up raw moe_mmq=0 " + label, got_gu, want_gu, tol);
-      expect("moe_gate_up moe_mmq=0 " + label, got_act_f, want_act, std::max(tol, 1.5e-4));
-      expect_bits("moe_gate_up fused==unfused moe_mmq=0 " + label, got_act_f, got_act_u);
+      const std::string off = w_gu.packed() ? "moe_mmq=0 " : "moe_nvfp4=0 ";
+      expect("moe_gate_up raw " + off + label, got_gu, want_gu, tol);
+      expect("moe_gate_up " + off + label, got_act_f, want_act, std::max(tol, 1.5e-4));
+      expect_bits("moe_gate_up fused==unfused " + off + label, got_act_f, got_act_u);
+      // NVFP4: grouping a pass whole (moe_nvfp4=1) changes no bit of the 16-row kernel's chunks (0).
+      if (nvfp4_tiles) expect_bits("moe_nvfp4=1 gate|up == moe_nvfp4=0 " + label, act_prompt, got_act_f);
     }
 
     if (round_q8 && w_gu.packed()) {
@@ -2751,6 +2760,212 @@ void test_inkling2_moe() {
       run_and_check(vec ? "nvfp4 moe_vec" : "nvfp4", w_gu, nvfp4_down, gu_f64, dn_f64, !vec, false, false, 3e-5);
     }
     set_moe_vec(false);
+    // NVFP4 inputs (option moe_nvfp4=2, sm_120a's FP4 tensor cores): moe_quant_a4 against the host's rounding
+    // (ops::round_nvfp4_terms; its first term quantize_rows_nvfp4's bits), the expert GEMMs against float64 on the
+    // inputs so rounded, and classes R and K: the same bits in passes of 17 and 20 rows, in calls
+    // of 33 and 4 rows of one 37-row pass, again, in a pass of 300 rows and in groups of 256; a round's rows keep the
+    // rounds' kernel.
+    if (moe_w4a4_supported()) {
+      KernelOptions a4_opts = opts(TL);
+      a4_opts.moe_nvfp4 = 2;
+      Launch L4 = TL;
+      L4.opt = &a4_opts;
+      auto with_a4 = [&](MoeScratch m, int rows) {
+        m.a4_bytes = std::max(moe_a4_bytes(rows, H), moe_a4_bytes(rows * top_k, I));
+        m.a4 = dev<uint8_t>(m.a4_bytes);
+        return m;
+      };
+      // The planes of x's rows, decoded on the host, against the host's rounding; the first term against
+      // quantize_rows_nvfp4.
+      {
+        MoeScratch m = with_a4(msc, R);
+        moe_quant_a4(d_x, H, R, H, m.a4, L4);
+        std::vector<uint8_t> planes(moe_a4_bytes(R, H));
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(planes.data(), m.a4, planes.size(), cudaMemcpyDeviceToHost));
+        const size_t codes = size_t(kMoeA4Terms) * R * (H / 2), scales = size_t(kMoeA4Terms) * R * (H / 16);
+        const uint8_t* ps = planes.data() + (codes + 255) / 256 * 256;
+        const float* pinv = reinterpret_cast<const float*>(ps + (scales + 255) / 256 * 256);
+        Vec got(size_t(R) * H), want(x.begin(), x.end());
+        for (int r = 0; r < R; ++r) {
+          ops::round_nvfp4_terms(want.data() + size_t(r) * H, H, kMoeA4Terms);
+          for (int k = 0; k < H; ++k) {
+            double v = 0;
+            for (int t = 0; t < kMoeA4Terms; ++t) {
+              const uint8_t byte = planes[(size_t(t) * R + r) * (H / 2) + k / 2];
+              const uint8_t code = (k & 1) ? byte >> 4 : byte & 15;
+              v += ops::e2m1_to_double(code) * ops::e4m3_to_double(ps[(size_t(t) * R + r) * (H / 16) + k / 16]);
+            }
+            got[size_t(r) * H + k] = v * double(pinv[r]);
+          }
+        }
+        expect_bits("moe_quant_a4 == round_nvfp4_terms", got, want);
+        if (gemm_w4a4_supported()) {
+          uint8_t* q1 = dev<uint8_t>(size_t(R) * (H / 2));
+          uint8_t* s1 = dev<uint8_t>(size_t(R) * (H / 16));
+          float* inv1 = dev<float>(R);
+          quantize_rows_nvfp4(d_x, H, R, H, q1, s1, inv1, TL.st);
+          std::vector<uint8_t> hq(size_t(R) * (H / 2)), hs(size_t(R) * (H / 16));
+          std::vector<float> hinv(R);
+          CK(cudaMemcpy(hq.data(), q1, hq.size(), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(hs.data(), s1, hs.size(), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(hinv.data(), inv1, hinv.size() * 4, cudaMemcpyDeviceToHost));
+          const bool same = std::memcmp(hq.data(), planes.data(), hq.size()) == 0 &&
+                            std::memcmp(hs.data(), ps, hs.size()) == 0 &&
+                            std::memcmp(hinv.data(), pinv, hinv.size() * 4) == 0;
+          std::printf("  %-4s moe_quant_a4 first term == quantize_rows_nvfp4\n", same ? "ok" : "FAIL");
+          if (!same) ++g_fail;
+          for (void* p : {(void*)q1, (void*)s1, (void*)inv1}) cudaFree(p);
+        }
+        cudaFree(m.a4);
+      }
+      // The reference: x's rows as moe_quant_a4 rounds them, gate|up, SiTU; down on that SiTU in float32 (the input
+      // the kernel is given below), rounded the same way.
+      Vec want_gu(size_t(R) * top_k * 2 * I), want_act(size_t(R) * top_k * I), want_out(size_t(R) * H, 0.0);
+      for (int r = 0; r < R; ++r) {
+        Vec xr(x.begin() + ptrdiff_t(r) * H, x.begin() + ptrdiff_t(r + 1) * H);
+        ops::round_nvfp4_terms(xr.data(), H, kMoeA4Terms);
+        for (int k = 0; k < top_k; ++k) {
+          const int e = eidx[size_t(r) * top_k + k];
+          const size_t slot = size_t(r) * top_k + k;
+          ops::linear_expert_f64(xr.data(), H, gu_f64.data(), e, 2 * I, want_gu.data() + slot * 2 * I);
+          Vec a_in(static_cast<size_t>(I));
+          for (int i = 0; i < I; ++i) {
+            want_act[slot * I + i] = ops::situ(want_gu[slot * 2 * I + i], want_gu[slot * 2 * I + I + i], beta, lb);
+            a_in[i] = double(float(want_act[slot * I + i]));
+          }
+          ops::round_nvfp4_terms(a_in.data(), I, kMoeA4Terms);
+          Vec dn(static_cast<size_t>(H));
+          ops::linear_expert_f64(a_in.data(), I, dn_f64.data(), e, H, dn.data());
+          for (int c = 0; c < H; ++c) want_out[size_t(r) * H + c] += ew[slot] * dn[c];
+        }
+      }
+      MoeScratch m = with_a4(msc, R);
+      float* act = dev<float>(size_t(R) * top_k * I);
+      float* act_u = dev<float>(size_t(R) * top_k * I);
+      float* raw = dev<float>(size_t(R) * top_k * 2 * I);
+      float* y = dev<float>(size_t(R) * H);
+      float* d_want_in = up(want_act);
+      moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, act, I, &m, L4);
+      moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, false, raw, 2 * I, &m, L4);
+      situ_rows(raw, 2 * I, I, beta, lb, act_u, I, R * top_k, TL.st);
+      const Vec got_act = down(act, size_t(R) * top_k * I);
+      expect("moe_nvfp4=2 gate|up raw vs float64", down(raw, size_t(R) * top_k * 2 * I), want_gu, 3e-5);
+      expect("moe_nvfp4=2 gate|up SiTU vs float64", got_act, want_act, 1.5e-4);
+      expect_bits("moe_nvfp4=2 gate|up fused == unfused", got_act, down(act_u, size_t(R) * top_k * I));
+      moe_down(d_want_in, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y, H, false, &m, L4);
+      expect("moe_nvfp4=2 down vs float64", down(y, size_t(R) * H), want_out, 3e-5);
+      moe_down(act, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y, H, false, &m, L4);
+      const Vec y37 = down(y, size_t(R) * H);
+      // Class K: the same rows' bits in other passes and calls.
+      float* act_s = dev<float>(size_t(R) * top_k * I);
+      float* y_s = dev<float>(size_t(R) * H);
+      auto calls = [&](std::initializer_list<std::pair<int, int>> parts, const Launch& L) {
+        for (const auto& [r0, n] : parts) {
+          const size_t pair = size_t(r0) * top_k;
+          moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair, n, top_k, I, H, beta, lb, true, act_s + pair * I,
+                      I, &m, L);
+          moe_down(act + pair * I, I, nvfp4_down, d_eidx + pair, d_ew + pair, n, top_k, H, I, y_s + size_t(r0) * H,
+                   H, false, &m, L);
+        }
+        return down(act_s, size_t(R) * top_k * I) == got_act && down(y_s, size_t(R) * H) == y37;
+      };
+      Launch split = L4;
+      split.pass_rows = R;
+      const bool k17 = calls({{0, 17}, {17, R - 17}}, L4), k33 = calls({{0, R - 4}, {R - 4, 4}}, split),
+                 again = calls({{0, R}}, L4);
+      std::printf("  %-4s moe_nvfp4=2 passes of 17 + 20 rows == 37\n", k17 ? "ok" : "FAIL");
+      std::printf("  %-4s moe_nvfp4=2 calls of 33 + 4 rows of a 37-row pass == 37\n", k33 ? "ok" : "FAIL");
+      std::printf("  %-4s moe_nvfp4=2 the 37-row pass again\n", again ? "ok" : "FAIL");
+      g_fail += !k17 + !k33 + !again;
+      // A round's 37 rows (Launch::round_rows): the 16-row kernel's bits, option moe_nvfp4=0's on the same pass.
+      {
+        Launch round = L4;
+        round.round_rows = true;
+        KernelOptions legacy = a4_opts;
+        legacy.moe_nvfp4 = 0;
+        Launch L0 = TL;
+        L0.opt = &legacy;
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, act_s, I, &m, round);
+        const Vec round_act = down(act_s, size_t(R) * top_k * I);
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, act_s, I, &m, L0);
+        expect_bits("moe_nvfp4=2 a round's 37 rows == moe_nvfp4=0", round_act, down(act_s, size_t(R) * top_k * I));
+      }
+      // The 37 rows over and over in a pass of 300, and in passes of 260 and 257 grouped 256 rows at a time.
+      for (const auto& [RR, group] : {std::pair{300, 300}, std::pair{260, 256}, std::pair{257, 256}}) {
+        Vec xs(size_t(RR) * H), ws(size_t(RR) * top_k);
+        std::vector<int> ids(size_t(RR) * top_k);
+        for (int r = 0; r < RR; ++r) {
+          std::copy_n(x.data() + size_t(r % R) * H, H, xs.data() + size_t(r) * H);
+          std::copy_n(eidx.data() + size_t(r % R) * top_k, top_k, ids.data() + size_t(r) * top_k);
+          std::copy_n(ew.data() + size_t(r % R) * top_k, top_k, ws.data() + size_t(r) * top_k);
+        }
+        float* d_xs = up(xs);
+        float* d_ws = up(ws);
+        int* d_ids = dev<int>(ids.size());
+        CK(cudaMemcpy(d_ids, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+        MoeScratch big = msc;
+        big.pairs = dev<int>(size_t(RR) * top_k);
+        big.tasks = dev<MoeTask>(size_t(RR) * top_k);
+        big.down_buf = dev<float>(size_t(RR) * top_k * H);
+        big.chunk_rows = std::min(RR, 256);
+        big.group_rows = group;
+        big.q8_a = nullptr, big.q8_d = nullptr, big.q8_s = nullptr, big.bf16_a = nullptr, big.stage_elems = 0;
+        big = with_a4(big, group);
+        float* acts = dev<float>(size_t(RR) * top_k * I);
+        float* ys = dev<float>(size_t(RR) * H);
+        moe_gate_up(d_xs, H, w_gu, d_ids, RR, top_k, I, H, beta, lb, true, acts, I, &big, L4);
+        moe_down(acts, I, nvfp4_down, d_ids, d_ws, RR, top_k, H, I, ys, H, false, &big, L4);
+        const Vec got_acts = down(acts, size_t(RR) * top_k * I), got_ys = down(ys, size_t(RR) * H);
+        bool same = true;
+        for (int r = 0; r < RR && same; ++r) {
+          const int s = r % R;
+          same = std::memcmp(got_acts.data() + size_t(r) * top_k * I, got_act.data() + size_t(s) * top_k * I,
+                             size_t(top_k) * I * sizeof(double)) == 0 &&
+                 std::memcmp(got_ys.data() + size_t(r) * H, y37.data() + size_t(s) * H, size_t(H) * sizeof(double)) == 0;
+        }
+        std::printf("  %-4s moe_nvfp4=2 %d rows of the 37 in groups of %d == their 37-row pass\n", same ? "ok" : "FAIL",
+                    RR, group);
+        if (!same) ++g_fail;
+        for (void* q : {(void*)d_xs, (void*)d_ws, (void*)d_ids, (void*)big.pairs, (void*)big.tasks,
+                        (void*)big.down_buf, (void*)big.a4, (void*)acts, (void*)ys})
+          cudaFree(q);
+      }
+      for (void* q : {(void*)m.a4, (void*)act, (void*)act_u, (void*)raw, (void*)y, (void*)d_want_in, (void*)act_s,
+                      (void*)y_s})
+        cudaFree(q);
+    } else {
+      std::printf("  skip NVFP4 inputs (moe_nvfp4=2): this device or build has no sm_120a kernels\n");
+    }
+    // A short prompt pass's pairs as rows (the CPU cold-expert path's down GEMM: 24 pairs of a 12-row pass, top_k 1,
+    // Launch::pass_rows 12): the 16-row kernel and its bits, as option moe_nvfp4=0 gives them, whichever moe_nvfp4.
+    {
+      const int pass = 12, n = pass * top_k;
+      float* d_in = up(randv(size_t(n) * I, 1.0));
+      float* ones = up(Vec(size_t(n), 1.0));
+      float* y = dev<float>(size_t(n) * H);
+      MoeScratch m = msc;
+      if (moe_w4a4_supported()) {
+        m.a4_bytes = std::max(moe_a4_bytes(n, I), moe_a4_bytes(n, H));
+        m.a4 = dev<uint8_t>(m.a4_bytes);
+      }
+      Vec want;
+      for (int mode : {0, 1, 2}) {
+        KernelOptions o = opts(TL);
+        o.moe_nvfp4 = mode;
+        Launch L = TL;
+        L.opt = &o;
+        L.pass_rows = pass;
+        moe_down(d_in, I, nvfp4_down, d_eidx, ones, n, 1, H, I, y, H, false, &m, L);
+        const Vec got = down(y, size_t(n) * H);
+        if (mode == 0) want = got;
+        else
+          expect_bits("NVFP4 down, a 12-row pass's 24 pairs as rows, moe_nvfp4=" + std::to_string(mode) +
+                          " == moe_nvfp4=0",
+                      got, want);
+      }
+      for (void* q : {(void*)d_in, (void*)ones, (void*)y, (void*)m.a4}) cudaFree(q);
+    }
     cudaFree(const_cast<uint8_t*>(w_gu.q));
     cudaFree(const_cast<uint8_t*>(w_gu.s));
     cudaFree(const_cast<float*>(w_gu.rs));

@@ -289,8 +289,9 @@ void bench_moe() {
   bench_moe_projection(FLYX_DT_GGML_Q4_K, true);
 }
 
-// Inkling-2-Mini's prefill MoE projections on GGML block experts:
-// cuda_bench moepf [TYPE|all] [ROWS] [gu|down|both] [mmq|mma16] (mma16: option moe_mmq=0, the rounds' bits).
+// Inkling-2-Mini's prefill MoE projections on GGML block experts and NVFP4 ones (GGML NVFP4's planes, random codes):
+// cuda_bench moepf [TYPE|all] [ROWS] [gu|down|both] [mmq|mma16|fp4] (mmq: the prompt passes' kernels; mma16: options
+// moe_mmq=0 and moe_nvfp4=0, the 16-row kernels with the rounds' bits; fp4: NVFP4 experts with NVFP4 inputs).
 // A bank of 128 experts, 8 a row, rows routed with a fixed skew (Zipf 0.8 over a shuffled bank, as real routers
 // favour some experts); gate|up K = 2304 with fused SiTU in float32, down K = 1152 into its slots and the weighted
 // sum.  3 warm-up and 10 timed calls, and the FNV-1a hash of the outputs (a kernel change that keeps the bits keeps
@@ -301,8 +302,8 @@ void bench_moe_prefill(int argc, char** argv) {
   const int rows = argc > 3 ? std::atoi(argv[3]) : 1024;
   const std::string which = argc > 4 ? argv[4] : "both";
   const std::string kernel = argc > 5 ? argv[5] : "mmq";
-  if (rows < 17 || rows > 4096 || (kernel != "mmq" && kernel != "mma16")) {
-    std::printf("usage: cuda_bench moepf [TYPE|all] [ROWS 17..4096] [gu|down|both] [mmq|mma16]\n");
+  if (rows < 17 || rows > 4096 || (kernel != "mmq" && kernel != "mma16" && kernel != "fp4")) {
+    std::printf("usage: cuda_bench moepf [TYPE|all] [ROWS 17..4096] [gu|down|both] [mmq|mma16|fp4]\n");
     std::exit(2);
   }
   struct Case {
@@ -314,7 +315,8 @@ void bench_moe_prefill(int argc, char** argv) {
                         {FLYX_DT_GGML_IQ1_S, "IQ1_S", false},     {FLYX_DT_GGML_IQ2_XS, "IQ2_XS", false},
                         {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS", false}, {FLYX_DT_GGML_Q4_K, "Q4_K", false},
                         {FLYX_DT_GGML_Q2_0, "Q2_0", true},        {FLYX_DT_GGML_MXFP4, "MXFP4", true},
-                        {FLYX_DT_GGML_IQ4_NL, "IQ4_NL", true},    {FLYX_DT_GGML_Q8_0, "Q8_0", true}};
+                        {FLYX_DT_GGML_IQ4_NL, "IQ4_NL", true},    {FLYX_DT_GGML_Q8_0, "Q8_0", true},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4", false},     {FLYX_DT_GGML_NVFP4, "NVFP4", true}};
   header();
   std::printf("Inkling-2-Mini prefill experts, E=%d top=%d, %d rows, Zipf 0.8 routes\n"
               "op      format    rows       us   eff_TOPS  checksum\n", E, top, rows);
@@ -360,7 +362,7 @@ void bench_moe_prefill(int argc, char** argv) {
   sc.tasks = mem.alloc<MoeTask>(pairs + E);
   sc.n_tasks = mem.alloc<int>(1);
   sc.stage_elems = pairs * std::max(H, I);
-  sc.q8_a = mem.alloc<int8_t>(sc.stage_elems);
+  sc.q8_a = mem.alloc<int8_t>(sc.stage_elems * sizeof(bf16));
   sc.q8_d = mem.alloc<float>(sc.stage_elems / 32);
   sc.q8_s = mem.alloc<float>(sc.stage_elems / 16);
   sc.down_buf = mem.alloc<float>(pairs * H);
@@ -374,6 +376,7 @@ void bench_moe_prefill(int argc, char** argv) {
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   KernelOptions options = g_bench_opts;
   options.moe_mmq = kernel == "mmq";
+  options.moe_nvfp4 = kernel == "fp4" ? 2 : kernel == "mmq" ? 1 : 0;  // NVFP4: FP4 or bf16 inputs, or the 16-row
   const Launch launch{st, nullptr, &options};
   auto hash_of = [&](const float* p, size_t n) {
     std::vector<float> host(n);
@@ -388,15 +391,33 @@ void bench_moe_prefill(int argc, char** argv) {
     const bool down = c.down;
     if ((which == "gu" && down) || (which == "down" && !down)) continue;
     const int N = down ? H : 2 * I, K = down ? I : H;
+    const bool nvfp4 = c.dtype == FLYX_DT_GGML_NVFP4;  // the planes NVFP4 experts load into, random codes and scales
     const BlockLayout l = blocks_layout(c.dtype);
-    if (K % l.values) continue;
-    std::vector<BlockMat> packed = block_copies(c.dtype, E * N, K);
+    if (!nvfp4 && K % l.values) continue;
+    std::vector<BlockMat> packed;
     ExpertMat W{};
     W.n_experts = E;
     W.N = N;
     W.rs = rs;
-    W.blk = packed.front();
-    W.blk.q8 = true;
+    uint8_t *fp4_q = nullptr, *fp4_s = nullptr;
+    if (nvfp4) {
+      const size_t values = size_t(E) * N * K;
+      CK(cudaMalloc(&fp4_q, values / 2));
+      CK(cudaMalloc(&fp4_s, values / 16));
+      k_fill<<<1024, 256>>>(fp4_q, values / 2, 101u, 0, 0);
+      k_fill<<<1024, 256>>>(fp4_s, values / 16, 103u, 16, 32);
+      W.q = fp4_q;
+      W.s = fp4_s;
+      sc.bf16_a = reinterpret_cast<bf16*>(sc.q8_a);  // the 16-row kernel's staged rows (stage_elems * 2 bytes)
+      if (kernel == "fp4" && !sc.a4 && moe_w4a4_supported()) {  // the FP4 inputs' planes (moe_quant_a4)
+        sc.a4_bytes = std::max(moe_a4_bytes(rows, H), moe_a4_bytes(int(pairs), I));
+        sc.a4 = mem.alloc<uint8_t>(sc.a4_bytes);
+      }
+    } else {
+      packed = block_copies(c.dtype, E * N, K);
+      W.blk = packed.front();
+      W.blk.q8 = true;
+    }
     const double macs = double(pairs) * N * K;
     {
       auto call = [&] {
@@ -425,7 +446,12 @@ void bench_moe_prefill(int argc, char** argv) {
                   2 * macs / (ms * 1e9), static_cast<unsigned long long>(h));
       std::fflush(stdout);
     }
-    free_copies(packed);
+    if (nvfp4) {
+      CK(cudaFree(fp4_q));
+      CK(cudaFree(fp4_s));
+    } else {
+      free_copies(packed);
+    }
   }
   CK(cudaStreamDestroy(st));
 }

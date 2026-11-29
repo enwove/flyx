@@ -201,6 +201,41 @@ inline void round_nvfp4(double* row, int K) {
   }
 }
 
+// Round a row as NVFP4 experts hold their inputs in prompt passes with NVFP4 inputs (moe_quant_a4): round_nvfp4's
+// first term, and with terms 2 also what it leaves, x g - c s in float32, rounded under the same row scale (per 16
+// values an e4m3 scale s2 = nearest(r / 6), r their largest magnitude, and the nearest e2m1 code of value * (1 / s2)):
+// the value is then (c s + c2 s2) * (1 / g).  Every step in float32 as the kernel computes it.
+inline void round_nvfp4_terms(double* row, int K, int terms) {
+  std::vector<float> a(static_cast<size_t>(K));
+  float m = 0.f;
+  for (int k = 0; k < K; ++k) {
+    a[size_t(k)] = static_cast<float>(row[k]);
+    m = std::max(m, std::fabs(a[size_t(k)]));
+  }
+  const float g = m > 0.f ? (6.f * 448.f) / m : 1.f, inv = 1.f / g;
+  for (int b = 0; b < K / 16; ++b) {
+    float bm = 0.f;
+    for (int e = 0; e < 16; ++e) bm = std::max(bm, std::fabs(a[size_t(16 * b + e)]));
+    const float s = static_cast<float>(e4m3_to_double(e4m3_nearest((bm / 6.f) * g))), f = s > 0.f ? g / s : 0.f;
+    float t[16], rest[16], rm = 0.f;
+    for (int e = 0; e < 16; ++e) {
+      const float v = a[size_t(16 * b + e)];
+      t[e] = static_cast<float>(e2m1_to_double(e2m1_nearest(v * f))) * s;  // exact: 2 significant bits times 4
+      // float32 products and differences, each rounded once (exact in double first: no contraction into an FMA)
+      const float vg = static_cast<float>(double(v) * double(g));
+      rest[e] = static_cast<float>(double(vg) - double(t[e]));
+      rm = std::max(rm, std::fabs(rest[e]));
+    }
+    const float s2 = terms == 2 ? static_cast<float>(e4m3_to_double(e4m3_nearest((rm / 6.f) * 1.f))) : 0.f;
+    const float f2 = s2 > 0.f ? 1.f / s2 : 0.f;
+    for (int e = 0; e < 16; ++e) {
+      double v = double(t[e]);
+      if (terms == 2) v += e2m1_to_double(e2m1_nearest(rest[e] * f2)) * double(s2);
+      row[16 * b + e] = v * double(inv);
+    }
+  }
+}
+
 // Round a row to 8-bit integers with a scale per 32 values: how GGML block linears hold their inputs
 // (FLYX_ACT_Q8). From the float32 values the kernels hold (one rounding, as llama.cpp's): per 32
 // values d = m / 127 (m their largest magnitude) and p = the nearest integer of value / d (ties to even), both in

@@ -179,6 +179,10 @@ struct KernelOptions {
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
   bool moe_mmq = true;        // GGML block experts in prompt passes of more than 16 rows: 64-row tensor-core tiles, one
                               // float32 sum a K order (0: 16-row tiles with the rounds' 32-stream bits, where dense)
+  int moe_nvfp4 = 1;          // NVFP4 experts in prompt passes of more than 16 rows: 1, the 16-row kernel over the
+                              // whole pass (MoeScratch::group_rows), the rounds' bits; 0, its 256-row chunks, the same
+                              // bits; 2, NVFP4 inputs (kMoeA4Terms FP4 terms) on the block-scaled FP4 tensor cores where
+                              // they run (moe_w4a4_supported), another arithmetic contract (numerics.md), else as 1
   int warm = kWarmAll;        // rounds: L2 warming on the expert stream, a mask: the next MoE's router (1), loop
                               // controller (2), residual query and norm (4); the next attention's small weights
                               // (16).  0: none.  Same bits
@@ -1952,10 +1956,10 @@ struct MoeTask {
   int nb;      // count of pairs in this tile (1..BM)
 };
 struct MoeScratch {
-  int* pairs = nullptr;        // [chunk_rows * max_top_k]
-  MoeTask* tasks = nullptr;    // [chunk_rows * max_top_k] (compacted per-expert BM-row tiles)
+  int* pairs = nullptr;        // [max(chunk_rows, group_rows) * max_top_k]
+  MoeTask* tasks = nullptr;    // [max(chunk_rows, group_rows) * max_top_k] (compacted per-expert BM-row tiles)
   int* n_tasks = nullptr;      // [1]
-  float* down_buf = nullptr;   // [chunk_rows * max_top_k * H]
+  float* down_buf = nullptr;   // [max(chunk_rows, group_rows) * max_top_k * H]
   // Pre-staged activations (q8_* and bf16_a alias one buffer sized for stage_elems).
   int8_t* q8_a = nullptr;      // [stage_elems]
   float* q8_d = nullptr;       // [stage_elems / 32]
@@ -1965,7 +1969,34 @@ struct MoeScratch {
   int chunk_rows = 0;
   int max_experts = 0;
   int max_top_k = 0;
+  // Rows whose pairs and tasks the scratch holds at once (0: chunk_rows): pairs, tasks and down_buf are sized for
+  // group_rows * max_top_k pairs.  The prompt passes' NVFP4 kernels group that many rows at a time.
+  int group_rows = 0;
+  // The inputs of NVFP4 experts with NVFP4 inputs (moe_nvfp4=2): a group's rows as moe_quant_a4 leaves them
+  // (moe_a4_bytes of them; null: none, those passes take bf16 inputs).
+  uint8_t* a4 = nullptr;
+  size_t a4_bytes = 0;
 };
+// ---- NVFP4 experts with NVFP4 inputs in prompt passes (sm_120a block-scaled FP4 tensor cores; moe_nvfp4=2) ----
+// FP4 terms an input value takes: its NVFP4 rounding, then the rounding of what that leaves under the same row scale.
+constexpr int kMoeA4Terms = 2;
+// The rows of moe_w4a4's tasks (group_tasks over a prompt pass's routed pairs).
+constexpr int kMoeA4Rows = 64;
+// Whether this build has the kernels and the device runs them (compute capability 12.0).
+bool moe_w4a4_supported();
+// The bytes moe_quant_a4 writes for `rows` rows of K values: codes [kMoeA4Terms][rows][K/2], block scales
+// [kMoeA4Terms][rows][K/16] (each part at a 256-byte boundary), the rows' 1 / g [rows].
+size_t moe_a4_bytes(int rows, int K);
+// float32 rows x [rows][ldx] (K % 16 == 0) -> those planes: the row scale g = 6 * 448 / max|x|, per 16 values an e4m3
+// scale and e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.
+void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
+// The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
+// the experts' NVFP4 planes, over sc's tasks of up to 64 pairs: paired (stacked gate|up, I_or_H = I): SiTU (fuse) or
+// both raw columns of each output; else the raw columns [pairs][ld_out] (gate|up) or the down projection into
+// down_buf's rows (is_down).  K % 128 == 0.
+void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
+              int top_k, float situ_beta, float situ_linear_beta, bool fuse, float* out, int ld_out,
+              const MoeScratch* sc, int max_tiles, const Launch& L);
 // The rows of x in 8 bits where the expert GEMMs on packed blocks read them (sc.q8_a): a scale per 32 values and
 // the integers in place, not in round_q8_at's order; mins: also the scale times the sum of each 16 integers, which
 // a format with minima takes (moe_q8_mins).

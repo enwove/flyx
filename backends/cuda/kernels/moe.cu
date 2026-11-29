@@ -796,6 +796,50 @@ __global__ void __launch_bounds__(32 * NW)
   }
 }
 
+// ---- NVFP4 experts in prompt passes of more than 16 rows (option moe_nvfp4) --------------------------------------
+// The 16-row kernel's sums do not depend on which rows share a task, so a prompt pass may group as many rows at once as
+// the scratch holds (MoeScratch::group_rows, and stage_elems for their bf16 rows: a whole pass, state.cpp) instead of
+// 256 at a time, where every 256 rows re-read every expert (some 16 rows an expert on Inkling-2-Mini): option
+// moe_nvfp4=1, the same bits; 0 keeps the 256-row chunks.  2: NVFP4 inputs on sm_120a's FP4 tensor cores
+// (moe_w4a4.cu) where they run, else as 1.
+
+// Whether a call of `rows` rows is a prompt pass's that moe_nvfp4 1 or 2 groups: a pass (Launch::pass_rows where the
+// caller names it, as a call of a pass's pairs as rows does, else the call's rows) of more than FLYX_MAX_ROWS rows,
+// not a round's (Launch::round_rows), not moe_vec's.
+bool nvfp4_prompt(const Launch& L, int rows) {
+  const int pass = L.pass_rows > 0 ? L.pass_rows : rows;
+  return !L.round_rows && pass > FLYX_MAX_ROWS && opts(L).moe_nvfp4 >= 1 && !opts(L).moe_vec;
+}
+
+// The rows a group of the scratch takes: as many as its pairs, tasks and down_buf hold.
+int nvfp4_group_rows(const MoeScratch* sc, int top_k) {
+  const int rows = sc->group_rows > 0 ? sc->group_rows : sc->chunk_rows;
+  return std::max(1, rows * sc->max_top_k / std::max(1, top_k));
+}
+
+// Whether a group of `a_rows` input rows of K takes NVFP4 inputs (moe_w4a4): option moe_nvfp4=2 where the build and
+// device have the FP4 tensor cores, K % 128 and the scratch's room for the rows' planes; else bf16 inputs.
+bool nvfp4_a4_take(const Launch& L, int a_rows, int K, const MoeScratch* sc) {
+  return opts(L).moe_nvfp4 == 2 && K % 128 == 0 && sc->a4 && moe_a4_bytes(a_rows, K) <= sc->a4_bytes &&
+         moe_w4a4_supported();
+}
+
+// The rows a chunk of a call takes: the scratch's 256-row chunks, or in a prompt pass that moe_nvfp4 groups the
+// scratch's group, as many as the planes (NVFP4 inputs) or the staged bf16 rows (`row_values` each) hold.
+int nvfp4_chunk_rows(const Launch& L, int rows, int top_k, int K, size_t row_values, const MoeScratch* sc,
+                     bool a4_ok, bool* a4) {
+  *a4 = false;
+  const int chunk = std::max(1, sc->chunk_rows);
+  if (!nvfp4_prompt(L, rows)) return chunk;
+  const int group = std::min(rows, nvfp4_group_rows(sc, top_k));
+  if (a4_ok && nvfp4_a4_take(L, group * int(row_values / size_t(K)), K, sc)) {
+    *a4 = true;
+    return group;
+  }
+  const size_t staged = sc->bf16_a && row_values ? sc->stage_elems / row_values : 0;
+  return std::max(chunk, std::min(group, int(std::min<size_t>(staged, size_t(INT_MAX)))));
+}
+
 template <int SPAN>
 int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                     float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
@@ -805,7 +849,24 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
   const bool has_sc = sc && sc->tasks && sc->n_tasks && sc->pairs && W.n_experts <= sc->max_experts &&
                       top_k <= sc->max_top_k;
   const bool vec = opts(L).moe_vec;
-  const int capacity = has_sc ? std::max(1, sc->chunk_rows) : rows;
+  bool a4 = false;
+  const int capacity = has_sc ? nvfp4_chunk_rows(L, rows, top_k, K, size_t(K), sc, !fuse_act || W.N == 2 * I, &a4)
+                              : rows;
+  if (a4) {
+    // A prompt pass's groups on NVFP4 inputs: 64-row tasks (one group: its tiles serve the down GEMM).  Gate|up
+    // stacked and fused: SiTU of the pairs; otherwise the matrix's raw columns.
+    int grouped = 0;
+    for (int r0 = 0; r0 < rows; r0 += capacity) {
+      const int rc = std::min(capacity, rows - r0), M = rc * top_k;
+      const int mt = max_work_tiles(M, W.n_experts, kMoeA4Rows);
+      group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, kMoeA4Rows, sc, st, first);
+      grouped = rc == rows ? kMoeA4Rows : 0;
+      moe_quant_a4(x + size_t(r0) * ldx, ldx, rc, K, sc->a4, L);
+      moe_w4a4(fuse_act, false, sc->a4, rc, W, fuse_act ? I : W.N, K, top_k, situ_beta, situ_linear_beta, fuse_act,
+               out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L);
+    }
+    return grouped;
+  }
   const int chunk = vec ? std::min(capacity, FLYX_MAX_ROWS) : capacity;
   int grouped = 0;
   for (int r0 = 0; r0 < rows; r0 += chunk) {
@@ -899,7 +960,25 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
         act, ld_act, W.q, W.s, W.rs, H, K, eidx, ew, top_k, out, ld_out, int(accumulate));
     return;
   }
-  const int capacity = has_down ? std::max(1, sc->chunk_rows) : rows;
+  bool a4 = false;
+  const int capacity =
+      has_down ? (act_bf16 ? std::max(1, sc->chunk_rows)
+                           : nvfp4_chunk_rows(L, rows, top_k, K, size_t(top_k) * size_t(K), sc, true, &a4))
+               : rows;
+  if (a4) {  // a prompt pass's groups on NVFP4 inputs, as moe_gate_up's
+    for (int r0 = 0; r0 < rows; r0 += capacity) {
+      const int rc = std::min(capacity, rows - r0), M = rc * top_k;
+      const int* ec = eidx + size_t(r0) * top_k;
+      const int mt = max_work_tiles(M, W.n_experts, kMoeA4Rows);
+      if (rc != rows || !tiles_serve(grouped, kMoeA4Rows, rc)) group_tasks(ec, M, W.n_experts, kMoeA4Rows, sc, st, first);
+      moe_quant_a4(act + size_t(r0) * top_k * ld_act, ld_act, M, K, sc->a4, L);
+      moe_w4a4(false, true, sc->a4, M, W, H, K, top_k, 0.f, 0.f, false, sc->down_buf, H, sc, mt, L);
+      if (!defer_reduce)
+        launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf,
+                         ew + size_t(r0) * top_k, top_k, H, out + size_t(r0) * ld_out, ld_out, int(accumulate));
+    }
+    return;
+  }
   const int chunk = vec ? std::min(capacity, FLYX_MAX_ROWS) : capacity;
   for (int r0 = 0; r0 < rows; r0 += chunk) {
     const int rc = std::min(chunk, rows - r0);
