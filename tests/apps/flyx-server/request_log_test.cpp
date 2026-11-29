@@ -43,6 +43,25 @@ ojson record_one(const ojson& body) {
 }  // namespace
 
 int main() {
+  // 0. Documents' base64 (a data: URI of any type, OpenAI's bare file_data, Anthropic's source.data) is logged as a
+  // placeholder, like an image's.
+  {
+    const std::string data(4000, 'A');
+    ojson body = ojson::parse(R"({"messages": [{"role": "user", "content": [
+      {"type": "file", "file": {"filename": "r.pdf", "file_data": ""}},
+      {"type": "file", "file": {"filename": "s.pdf", "file_data": ""}},
+      {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": ""}}]}]})");
+    auto& parts = body["messages"][0]["content"];
+    parts[0]["file"]["file_data"] = "data:application/pdf;base64," + data;
+    parts[1]["file"]["file_data"] = data;
+    parts[2]["source"]["data"] = data;
+    const ojson logged = record_one(body)["messages"][0]["content"];
+    check(logged[0]["file"]["file_data"] == "<base64 application/pdf, 4000 chars>" &&
+              logged[1]["file"]["file_data"] == "<base64 file, 4000 chars>" &&
+              logged[2]["source"]["data"] == "<base64 application/pdf, 4000 chars>",
+          "document payloads are logged as placeholders");
+  }
+
   // 1. Disabled log and empty snapshots produce exact compact JSON.
   {
     RequestLog off(false);

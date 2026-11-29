@@ -7,7 +7,7 @@
 // a queued job can be cancelled; a prompt longer than the context is refused
 // when it starts.  With `dv`, a DV file's rounds in requests at once (dv_main).
 //
-//   scheduler_test MODEL.flyx BACKEND [dv | queue | history | raw-clients | ...]
+//   scheduler_test MODEL.flyx BACKEND [dv | queue | history | raw-clients | session-keys | ...]
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -282,6 +282,148 @@ void check_prewarmed_history(Scheduler& sched) {
   check(t.recent.size() == 3 && t.recent[0].ttft_ms >= 1000 && t.recent[0].ttft_ms <= follow->first_ms - arrived_at &&
             t.recent[1].ttft_ms < 0 && t.recent[2].ttft_ms >= t.recent[2].queue_ms,
         "TTFT includes time before submit, is absent on prewarm, and defaults to submit for a direct caller");
+}
+
+// Requests that name their session (Request::session_key): two sessions with the same system prompt and the same
+// first question stay on slots of their own, where requests without a key share the slot by prefix as before; an
+// unrelated request of a session takes the place of another key's slot rather than its own; a request continuing the
+// whole history of another key's idle slot takes it over; a session that outgrows its request-sized slot moves to a
+// larger one of its own and leaves the other session's slot as it was.
+void check_session_keys(const char* model, EngineOptions eo, SchedulerOptions so) {
+  // A template whose generation prompt is the same for every conversation: a follow-up extends the whole history.
+  eo.chat_template = "{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}"
+                     "{% if add_generation_prompt %}assistant:{% endif %}";
+  const std::string kS(32, 'a'), kT(32, 'b'), kR(32, 'c');
+  auto chat = [](const std::string& label, const std::string& key, std::vector<ChatMessage> messages, int n) {
+    Request rq;
+    rq.label = label;
+    rq.session_key = key;
+    rq.messages = std::move(messages);
+    rq.gen.max_new_tokens = n;
+    rq.gen.ignore_eos = true;
+    return rq;
+  };
+  auto ran = [](Scheduler& sched, const Request& rq, std::string* reply = nullptr) {
+    auto r = send(sched, rq);
+    r->wait();
+    if (reply) *reply = r->text;
+    const RequestRecord rec = finished_as(sched, rq.label).record;
+    check(r->done, rq.label + " ends " + r->error);
+    return std::make_pair(rec, r->reused);
+  };
+  const std::vector<ChatMessage> opening = {{"system", words("shared agent instructions", 24), std::nullopt, {}, ""},
+                                            {"user", "Start the task.", std::nullopt, {}, ""}};
+  {
+    so.max_sessions = 2;
+    Scheduler sched(model, eo, so);
+    std::string err;
+    if (!sched.ok(&err)) return check(false, err);
+    // Without keys, the same opening continues the slot that holds it (prefix matching as before).
+    std::string reply;
+    const auto [plain1, plain1_reused] = ran(sched, chat("plain 1", "", opening, 6), &reply);
+    const auto [plain2, plain2_reused] = ran(sched, chat("plain 2", "", opening, 6));
+    check(plain1.session && plain2.session == plain1.session && plain2_reused > plain1_reused &&
+              plain1.session_key.empty() && plain1.keyed == RequestRecord::Keyed::kNone,
+          "without session keys, the same opening continues the slot that holds it");
+    // With keys: T's opening, the same as S's, does not take S's slot, and each follow-up continues its own.
+    const auto [s1, rs1] = ran(sched, chat("S 1", kS, opening, 6), &reply);
+    const auto [t1, rt1] = ran(sched, chat("T 1", kT, opening, 6));
+    check(s1.session && t1.session && s1.session != t1.session && s1.session_key == kS.substr(0, 8) &&
+              t1.keyed == RequestRecord::Keyed::kOther,
+          "two sessions with the same system prompt and first question get slots of their own");
+    auto follow = opening;
+    follow.push_back({"assistant", reply, std::nullopt, {}, ""});
+    follow.push_back({"user", "Continue with the next step.", std::nullopt, {}, ""});
+    const auto [s2, rs2] = ran(sched, chat("S 2", kS, follow, 6), &reply);
+    const auto [t2, rt2] = ran(sched, chat("T 2", kT, follow, 6));
+    check(s2.session == s1.session && t2.session == t1.session && s2.keyed == RequestRecord::Keyed::kOwn &&
+              t2.keyed == RequestRecord::Keyed::kOwn && rs2 > rs1 && rt2 > rt1,
+          "each session's identical follow-up continues its own slot (" + std::to_string(rs2) + " and " +
+              std::to_string(rt2) + " tokens reused)");
+    // S's slot is now the least recently used.  S's unrelated request (a title, say) takes the place of T's slot,
+    // not of S's own: S's conversation is the one about to come back.
+    std::vector<ChatMessage> aside = {{"system", "Name the conversation in three words.", std::nullopt, {}, ""},
+                                      {"user", "A request of its own.", std::nullopt, {}, ""}};
+    const auto [title, rti] = ran(sched, chat("S title", kS, aside, 4));
+    check(title.session == t2.session && title.session != s2.session,
+          "a session's unrelated request reclaims another key's idle slot before its own");
+    follow.push_back({"assistant", reply, std::nullopt, {}, ""});
+    follow.push_back({"user", "And the last step.", std::nullopt, {}, ""});
+    const auto [s3, rs3] = ran(sched, chat("S 3", kS, follow, 6), &reply);
+    check(s3.session == s2.session && s3.keyed == RequestRecord::Keyed::kOwn && rs3 > rs2,
+          "and S's next turn continues its live slot (" + std::to_string(rs3) + " tokens reused)");
+    // A conversation resent under a new key continues the whole history of the slot that holds it (a prewarm's: its
+    // history is its prompt, which the resent conversation extends byte for byte).
+    follow.push_back({"assistant", reply, std::nullopt, {}, ""});
+    follow.push_back({"user", "Summarize.", std::nullopt, {}, ""});
+    Request warm = chat("S warm", kS, follow, 4);
+    warm.gen.prefill_only = true;
+    const auto [s4, rs4] = ran(sched, warm);
+    follow.push_back({"assistant", "Done.", std::nullopt, {}, ""});
+    follow.push_back({"user", "And then?", std::nullopt, {}, ""});
+    const auto [r1, rr1] = ran(sched, chat("R 1", kR, follow, 4));
+    check(s4.session == s3.session && r1.session == s3.session && r1.keyed == RequestRecord::Keyed::kAdopted &&
+              rr1 > rs4,
+          "a request extending another key's whole idle history continues that slot (" + std::to_string(rr1) +
+              " tokens reused)");
+    TelemetrySnapshot t;
+    flyx_device_stats device{};
+    bool device_ok = false;
+    sched.telemetry(&t, &device, &device_ok);
+    bool tagged = t.sessions.size() == 2;
+    for (const auto& slot : t.sessions) tagged = tagged && slot.session_key.size() == 8;
+    check(tagged && t.totals.keyed == 8 && t.totals.keyed_own == 4 && t.totals.keyed_adopted == 1 &&
+              t.totals.keyed_other == 3,
+          "telemetry tags each slot with its key's first digits and counts where keyed requests ran");
+  }
+  {
+    // Request-sized slots (PR #98's budgets): S outgrows its slot and moves to a larger one of its own; T's slot
+    // and its live state stay as they were.
+    eo.max_ctx = 16384;
+    eo.ctx_given = true;
+    eo.speculative = false;  // a drafter's attention windows take the full layout
+    so.max_sessions = 3;
+    Scheduler sched(model, eo, so);
+    std::string err;
+    if (!sched.ok(&err)) return check(false, err);
+    std::string reply_s, reply_t;
+    const auto [s1, rs1] = ran(sched, chat("S 1", kS, opening, 6), &reply_s);
+    const auto [t1, rt1] = ran(sched, chat("T 1", kT, opening, 6), &reply_t);
+    TelemetrySnapshot t;
+    flyx_device_stats device{};
+    bool device_ok = false;
+    sched.telemetry(&t, &device, &device_ok);
+    int small = 0;
+    for (const auto& slot : t.sessions) small = slot.id == s1.session ? slot.capacity : small;
+    auto grown = opening;
+    grown.push_back({"assistant", reply_s, std::nullopt, {}, ""});
+    grown.push_back({"user", "", std::nullopt, {}, ""});
+    Request big;
+    int needed = 0;
+    for (int n = 16; n < 65536 && needed <= small + 512; n += n / 2) {
+      grown.back().content = words("a long pasted log line", n);
+      big = chat("S grows", kS, grown, 6);
+      needed = sched.count_tokens(big, &err) + 6;
+    }
+    const auto [s2, rs2] = ran(sched, big);
+    auto again = opening;
+    again.push_back({"assistant", reply_t, std::nullopt, {}, ""});
+    again.push_back({"user", "Continue with the next step.", std::nullopt, {}, ""});
+    const auto [t2, rt2] = ran(sched, chat("T 2", kT, again, 6));
+    sched.telemetry(&t, &device, &device_ok);
+    int capacity = 0;
+    bool old_gone = true;
+    for (const auto& slot : t.sessions) {
+      capacity = slot.id == s2.session ? slot.capacity : capacity;
+      old_gone = old_gone && slot.id != s1.session;
+    }
+    check(small > 0 && needed > small && s2.session != s1.session && old_gone && capacity >= needed &&
+              s2.keyed == RequestRecord::Keyed::kOwn,
+          "a session outgrowing its slot (" + std::to_string(small) + " < " + std::to_string(needed) +
+              " tokens) moves to a larger slot of its own (" + std::to_string(capacity) + ")");
+    check(t2.session == t1.session && t2.keyed == RequestRecord::Keyed::kOwn && rt2 > rt1,
+          "while the other session's slot keeps its live state (" + std::to_string(rt2) + " tokens reused)");
+  }
 }
 
 // At 4096 tokens a full session holds eight 1 MiB layer copies and 4 MiB of exact rows.
@@ -815,6 +957,10 @@ int main(int argc, char** argv) {
   if (mode == "session-budget") {
     check_session_budget(argv[1], eo);
     return flyx::test::finish("scheduler session budget");
+  }
+  if (mode == "session-keys") {
+    check_session_keys(argv[1], eo, so);
+    return flyx::test::finish("scheduler session keys");
   }
   if (mode == "raw-clients") so.max_sessions = 1;
   if (mode == "interrupted-prewarm" || mode == "reassigned-prewarm" || mode == "repeated-prewarm") {

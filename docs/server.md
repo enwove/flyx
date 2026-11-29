@@ -301,13 +301,13 @@ Base URLs: OpenAI clients use `http://127.0.0.1:8080/v1`; Anthropic clients use 
 
 | Method & Path | API Family | Supported Request Fields & Output Contract |
 |---|---|---|
-| `POST /v1/chat/completions` | OpenAI Chat | `messages` (text or array of `text` and base64 `image_url` data URI parts), `tools` (`strict: false` allows arbitrary JSON object args), `tool_choice` (`auto`, `required`, `none`, `{"type":"function","function":{"name":...}}`), `parallel_tool_calls`, `response_format` (`json_object`, `json_schema`), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `presence_penalty`, `frequency_penalty`, `accept_min_p`, `accept_typical`, `stop`, `reasoning_effort`, `enable_thinking`, `chat_template_kwargs`. Template kwargs override the corresponding request fields. Template rendering, reply grammar, and sampling defaults share the resolved boolean `enable_thinking`. Returns `reasoning_content`, `tool_calls`, and `usage.prompt_tokens_details.cached_tokens`. |
-| `POST /v1/responses` | OpenAI Responses | `input` (string or items: messages with `input_text` / base64 `input_image`, `reasoning`, `function_call`, `function_call_output`), `instructions` (current request only; developer messages in `input` persist), `previous_response_id`, `store`, function `tools` (top-level or `namespace`), `tool_choice`, `parallel_tool_calls`, `text.format` (`json_object`, `json_schema`), `reasoning.effort` (`none` disables thinking), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stream` (`response.created` … `response.completed` / `response.incomplete`), `include: ["reasoning.encrypted_content"]`. Thinking returned as `reasoning` items (`reasoning_text`). Rejects built-in/custom tool types, `background`, `conversation`, `prompt` with HTTP 400. |
+| `POST /v1/chat/completions` | OpenAI Chat | `messages` (text or array of `text`, base64 `image_url` data URI and `file` parts; [documents](#document-input)), `tools` (`strict: false` allows arbitrary JSON object args), `tool_choice` (`auto`, `required`, `none`, `{"type":"function","function":{"name":...}}`), `parallel_tool_calls`, `response_format` (`json_object`, `json_schema`), `stream`, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `presence_penalty`, `frequency_penalty`, `accept_min_p`, `accept_typical`, `stop`, `reasoning_effort`, `enable_thinking`, `chat_template_kwargs`. Template kwargs override the corresponding request fields. Template rendering, reply grammar, and sampling defaults share the resolved boolean `enable_thinking`. Returns `reasoning_content`, `tool_calls`, and `usage.prompt_tokens_details.cached_tokens`. |
+| `POST /v1/responses` | OpenAI Responses | `input` (string or items: messages with `input_text` / base64 `input_image` / `input_file`, `reasoning`, `function_call`, `function_call_output`; [documents](#document-input)), `instructions` (current request only; developer messages in `input` persist), `previous_response_id`, `store`, function `tools` (top-level or `namespace`), `tool_choice`, `parallel_tool_calls`, `text.format` (`json_object`, `json_schema`), `reasoning.effort` (`none` disables thinking), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stream` (`response.created` … `response.completed` / `response.incomplete`), `include: ["reasoning.encrypted_content"]`. Thinking returned as `reasoning` items (`reasoning_text`). Rejects built-in/custom tool types, `background`, `conversation`, `prompt` with HTTP 400. |
 | `GET`, `DELETE /v1/responses/{id}` | OpenAI Responses | Fetch or delete a stored response. Serialized JSON store cap is `256 MiB` (FIFO eviction; responses exceeding cap are returned unstored). |
 | `GET /v1/responses/{id}/input_items` | OpenAI Responses | Paginated input items: `order=asc\|desc` (default `desc`), `limit=1..100` (default `20`), `after=LAST_ID`. |
 | `POST /v1/completions` | OpenAI Legacy | Raw string `prompt`. Omitting `max_tokens` (or `null`) defaults to `16` tokens. |
 | `GET /v1/models` | OpenAI | Lists the active model (empty list when unloaded). |
-| `POST /v1/messages` | Anthropic Messages | `system`, content blocks (`text`, base64 `image`, `tool_use`, `tool_result`, `thinking`), `tools`, `tool_choice` (`auto`, `any`, `tool`, `none`; `disable_parallel_tool_use`), `thinking` (`enabled`/`adaptive`/`disabled`; absent: no thinking, as Anthropic's API, unless the server's `--no-think` or `--chat-template-kwargs` set `enable_thinking` / `reasoning_effort`; `budget_tokens`: the reply's thinking ends at that many tokens, the format's closing marker written and the answer following), `output_config.format` (`json_schema`; incompatible with assistant prefill), `stop_sequences`, `stream`, `max_tokens`. Reused tokens reported in `usage.cache_read_input_tokens`. **Prewarm mode:** `max_tokens: 0` with `stream: false` prefills and caches the prompt (rejects enabled thinking, `output_config.format`, or required tool use with HTTP 400). |
+| `POST /v1/messages` | Anthropic Messages | `system`, content blocks (`text`, base64 `image`, `document` ([documents](#document-input)), `tool_use`, `tool_result`, `thinking`), `tools`, `tool_choice` (`auto`, `any`, `tool`, `none`; `disable_parallel_tool_use`), `thinking` (`enabled`/`adaptive`/`disabled`; absent: no thinking, as Anthropic's API, unless the server's `--no-think` or `--chat-template-kwargs` set `enable_thinking` / `reasoning_effort`; `budget_tokens`: the reply's thinking ends at that many tokens, the format's closing marker written and the answer following), `output_config.format` (`json_schema`; incompatible with assistant prefill), `stop_sequences`, `stream`, `max_tokens`. Reused tokens reported in `usage.cache_read_input_tokens`. **Prewarm mode:** `max_tokens: 0` with `stream: false` prefills and caches the prompt (rejects enabled thinking, `output_config.format`, or required tool use with HTTP 400). |
 | `POST /v1/messages/count_tokens` | Anthropic Messages | Returns prompt token count for a Messages payload without generating (including expanded vision tokens when a vision encoder is loaded). |
 
 For image input, load a `qwen35` target with its `qwen3vl_merger` projector, or an `inkling2_loop` target with its `inkling2v` projector. The Hub can fetch it automatically, or select a local companion with **Use as projector**. The dashboard accepts pasted or dropped images. In a user message, send one of these content blocks alongside a text instruction (replace `BASE64` with the encoded PNG bytes).
@@ -317,6 +317,105 @@ For image input, load a `qwen35` target with its `qwen3vl_merger` projector, or 
 | `/v1/chat/completions` | `{"type":"image_url","image_url":{"url":"data:image/png;base64,BASE64"}}` |
 | `/v1/responses` | `{"type":"input_image","image_url":"data:image/png;base64,BASE64"}` |
 | `/v1/messages` | `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"BASE64"}}` |
+
+### Document input
+
+PDF, Word (`.docx`, `.docm`), PowerPoint (`.pptx`, `.pptm`), Excel (`.xlsx`, `.xlsm`) and text files (`text/*`,
+JSON, XML, YAML, TOML, CSV, source code) can be sent in user messages and in tool results (an Anthropic `tool_result`,
+a Responses `function_call_output`, an OpenAI `tool` message). Claude Code's Read tool on a PDF works this way. The
+server reads each file in process, with no external tool or library, and the model gets its text:
+
+| Endpoint | Document content block |
+|---|---|
+| `/v1/chat/completions` | `{"type":"file","file":{"filename":"r.pdf","file_data":"data:application/pdf;base64,BASE64","pages":"1-5,8"}}` |
+| `/v1/responses` | `{"type":"input_file","filename":"r.pdf","file_data":"data:application/pdf;base64,BASE64","pages":"1-5,8"}` (or `file_url` with a data URI) |
+| `/v1/messages` | `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"BASE64"},"title":"r.pdf","context":"...","pages":"1-5,8"}` |
+
+Anthropic's `source` can also be `{"type":"text","media_type":"text/plain","data":"..."}`, or
+`{"type":"content","content":[...]}` (text and image blocks, in order). OpenAI's `file_data` can be bare base64. The
+media type comes from the block, else from the file name, else from the bytes. `pages` (an extension) selects PDF
+pages or presentation slides: numbers from 1, ranges such as `2-4`, or `3-` for the rest.
+
+A document becomes a span of the user's text, on lines of its own (a line break is put before it when the text
+before it ends without one):
+
+```text
+<document name="r.pdf" pages="12" selected="1-5,8">
+<context>Anthropic's context, when given</context>
+[page 1]
+...
+</document>
+```
+
+The tag carries `pages="N"` for a PDF, `slides="N"` for a presentation and `sheets="N"` for a workbook. Text is
+marked `[page K]`, `[slide K]` (presentation order) and `[sheet NAME]`. A Word table, a slide table or a sheet row is
+one line, with its cells separated by ` | `. A PDF page with fewer than 200 characters of text that draws a raster
+image of at least 128 pixels a side counts as scanned. When the model reads images, the page's image follows its
+marker (`[page K: scanned, as an image]`, or `[page K, with its image]` when it has some text). A JPEG goes as it is;
+Flate or raw samples in gray, RGB, CMYK or indexed color go as a BMP, at most 2048 pixels a side. An image drawn on
+several pages is decoded once and sent with each of them. At most 64 page images, of 256 MiB in all (an image counted
+each time it is sent), go with the documents of one request; the pages past that read `[page K: no text; ...]`. A
+decoded image is kept only while it is sent: the first that does not fit is released, and no page image after it is
+decoded. Without vision, a scanned page reads `[page K: no text]`. The C API
+reads documents with the loaded model's vision. `flyx bench --prompts` and `flyx template` read their messages
+before a model is loaded, so scanned pages read as having no text there.
+
+The PDF reader takes cross-reference tables and streams, object streams, and FlateDecode, LZWDecode, ASCIIHexDecode,
+ASCII85Decode and RunLengthDecode streams with PNG or TIFF predictors. For text it uses ToUnicode maps and the
+Standard, WinAnsi and MacRoman encodings with `/Differences`, and the text operators (`Tj`, `TJ`, `'`, `"`, `Td`,
+`TD`, `Tm`, `T*`) with their positions, which give line breaks and spaces. A damaged cross-reference is rebuilt by
+scanning the file. Text in annotations (form field values, comments) is not read.
+
+The document text is the user's text, never template text, so special tokens written in a document are read as plain
+text. The wrapper's markup stays the server's: `name` (cut at 1024 bytes), the context and sheet names have `&`, `<`,
+`>` and `"` written as entities, and a `</document` in a document's text, in any case, is written `&lt;/document`, so
+the text cannot close its wrapper early. Parsing is deterministic: the same bytes, `pages`, vision setting and page-image allowance give the same prompt
+text, byte for byte. A cache keeps the last 32 documents parsed (64 MiB), keyed by the file's SHA-256, its `pages`,
+the vision setting and the page images the request still allows. A conversation that sends a document on every turn
+therefore reads it once and keeps its prompt prefix and K/V reuse (`totals.documents` in `GET /v1/telemetry`).
+
+Reading a document is bounded as it happens, not afterwards: each reader stops the moment one of these runs out.
+
+| Bound | Limit | Counts |
+|---|---|---|
+| One stream or archive member | 64 MiB | its decompressed bytes |
+| Bytes taken out of one document, or kept from it | 256 MiB | every stream decoded, a raw (unfiltered) stream's copy included each time it is read, every archive member, a page's content streams together (at most 64 MiB a page), the strings and names of the PDF objects kept, a workbook's shared strings (32 bytes each and their text) |
+| Objects kept while one document is read | 1,048,576 | PDF objects, CMap entries, font widths, object stream index entries, a workbook's shared strings; an operator's operands at most 131,072 more |
+| Page content interpreted | 512 MiB | each page's content streams, and a form's each time it is drawn |
+| Steps of reading one document | 134,217,728 | tokens, operators, glyphs, dictionary lookups, page-tree visits, XML elements and text, DEFLATE blocks (a block with its own code tables 64), decoded image pixels / 64, and every 16 bytes scanned (white space, comments, strings, names, XML, filters' input and output, searches) |
+| Time reading one document | 10 s | checked every 4096 steps (64 KiB of bytes scanned) |
+| Nesting | 256 elements, 32 tables | of an Office document's XML, and of Word tables inside tables |
+| Pages, slides or sheets read | 600 | of one document; a `pages` value of at most 256 bytes |
+| Text of one document | 16 MiB | counted before it is written: each page with its marker, each paragraph, table separator, slide marker, sheet cell, row separator (one per column up to the row's last, empty ones too) and sheet marker |
+| Text of one request's documents | 16 MiB | as wrapped: the `<document>` markup, the context and the defused text |
+| Decoded bytes of one request's documents | 64 MiB | |
+
+Object stream entries that name the same offset are dropped after the first, and each object ends where the next one
+starts, so no two objects are read from the same bytes; in a file whose cross-reference was rebuilt by scanning, each
+object likewise ends where the next object found starts. At most 2 documents are read at once in the process; a
+request with another waits for its turn, and its 10 s start when it gets one.
+
+A request body over 64 MiB is refused before it is read (HTTP 413), so a base64 document can hold about 48 MiB. These
+requests get HTTP 400, with the document named in the message:
+
+- a document is over 64 MiB once decoded, or a request's documents together;
+- any bound in the table above runs out (the message names it: "expands past its limits", "holds too many objects",
+  "draws more than 512 MiB of page content", "is too complex to read", "nests its markup more than 256 levels deep",
+  "holds more than 16 MiB of text", "the request's documents hold more than 16 MiB of text"); a ZIP member over 1 MiB
+  that would expand more than 500 times its compressed size is a zip bomb, refused before it is inflated;
+- more than 600 pages, slides or sheets at once, or a malformed `pages` value, one longer than 256 bytes, or one past
+  the last page;
+- an encrypted (password-protected) or damaged PDF, a legacy binary `.doc`/`.xls`/`.ppt`, an Excel binary workbook
+  (`.xlsb`), or a ZIP that is not an Office file;
+- text that is not UTF-8 (UTF-16 with a byte order mark is read), text with NUL bytes, or more than 16 MiB of text;
+- any other media type (images go in image blocks);
+- a `file_id` (the server keeps no uploaded files), or a URL that is not a `data:` URI. Remote and local URLs are never
+  fetched or opened, as for images.
+
+An Anthropic `content` source is the client's own blocks: its text counts against the request's 16 MiB of document
+text like a file's. A document block's `citations` are not produced (the field is accepted and ignored), and a
+document block in a Messages `system` prompt is dropped, as other non-text system blocks are. A document that is
+refused is read again if it is sent again: only documents read are cached.
 
 ### Management, Telemetry, and Hub Endpoints
 
@@ -357,10 +456,11 @@ To load Inkling and discover its DSpark and vision projector companions, post `{
 |---|---|
 | Unloaded server | `503` until a model is loaded. |
 | Context length exceeded | `400` before stream starts: OpenAI `context_length_exceeded` (`"This model's maximum context length is ..."`), Anthropic `"prompt is too long: N tokens > M maximum"`. If queued > 10 s on a streamed request, delivered as an in-stream error event. |
-| Unsupported modality / tool format | `400` for remote image URLs, images sent when no vision encoder (`--mmproj`) is loaded, audio/video/document inputs, or `tools` on a model whose template has no supported tool-call format. Request fields not listed above (`logprobs`, `logit_bias`, `repetition_penalty`, `min_p`, the legacy `functions`, ...) are ignored. |
+| Unsupported modality / tool format | `400` for remote image or document URLs, images sent when no vision encoder (`--mmproj`) is loaded, audio/video inputs, documents the server cannot read ([document input](#document-input)), or `tools` on a model whose template has no supported tool-call format. Request fields not listed above (`logprobs`, `logit_bias`, `repetition_penalty`, `min_p`, the legacy `functions`, ...) are ignored. |
 | Auth failure | `401` (invalid/missing API key); `403` (remote client accessing local-only management endpoint without API key). |
 | Request superseded (same conversation retry) | Running request cancelled (`cancel_reason: "superseded"`). A legacy `/v1/completions` prompt never supersedes another request, nor is it superseded: raw text carries no conversation, so two clients sending the same or overlapping prompts each get their own reply. Anthropic queued/non-streaming returns `409` (`conflict_error`, `x-should-retry: false`); OpenAI Responses returns `status: "incomplete"` / `response.incomplete`. |
 | Client isolation headers | Claude Code session/subagent headers and Codex `thread-id` headers isolate independent threads even with identical prompt histories. |
+| Session affinity headers | A request naming its session (`x-flyx-session-id`, `x-session-id`, `x-claude-code-session-id`, `x-codex-session-id`, `x-conversation-id`, `thread-id`, then the body's `prompt_cache_key`) prefers the resident slot and checkpoints its session last used, and never takes or waits for another session's slot because their prompts match. See [Session affinity](#session-affinity). |
 | Default sampling | Each field inherits the CLI override, the model's mode-aware recommendation, verified checkpoint profile, flat file metadata, then a truncated fallback. Explicit request fields take priority. See [Sampling defaults](#sampling-defaults). |
 | Grammar enforcement | Enabled automatically when `tools` or `response_format` / `output_config.format` is set. Compiled once per tool/schema set and cached; checked after each speculative round with rollback on rejected tokens. |
 | Tools or a schema no grammar can be made from | `400` (`invalid_request_error`, the message beginning `reply grammar:`) when the request requires the grammar (`response_format`, `tool_choice` `required` or a named tool); with `tool_choice: auto` the request runs unconstrained and the server logs why. |
@@ -369,6 +469,40 @@ To load Inkling and discover its DSpark and vision projector companions, post `{
 | Server stopped serving before the request ran | `503` for a request still queued when the model is unloaded or switched, or that waited in the queue past `--queue-timeout`: send it again. |
 
 ---
+
+### Session affinity
+
+Without a session key, a request goes to the resident slot whose history its prompt continues furthest. Two agents
+that share a long system prompt and the same first question then look like one conversation: the second can take over
+or wait for the first's slot. A request that names its session keeps to that session's slots instead.
+
+The server reads the key from the first of these that holds a value: the headers `x-flyx-session-id`, `x-session-id`,
+`x-claude-code-session-id`, `x-codex-session-id`, `x-conversation-id` and `thread-id`, then the body field
+`prompt_cache_key` (OpenAI Chat Completions and Responses). `prompt_cache_key` comes last because a client may give one
+key to several conversations that share a prefix. A Claude Code subagent's `x-claude-code-agent-id` is part of the key,
+so a main agent and its subagents keep separate slots. Anthropic's `metadata.user_id` is not read: it names a user,
+who may run many conversations at once. The value is trimmed of spaces and tabs. A value longer than 512 bytes, or one
+with control characters, is ignored, and the next source is tried. The server keeps only a SHA-256 digest of the value,
+never the value itself. Logs (`-v`) and `GET /v1/telemetry` show the digest's first 8 hex digits.
+
+With a key, slot selection works as follows:
+
+1. The request continues the best slot its own key last ran, when the prompt continues that slot's history by the
+   usual test (it shares the history up to the end of the first user message, or most of the turns after the system
+   prompt).
+2. Otherwise, it can continue a slot no key ran, by the usual test. It can also continue another key's idle slot whose
+   whole history the prompt extends, such as a conversation resent under a new session id. Nothing of that
+   conversation is lost: its history is the start of this prompt.
+3. Otherwise, it takes a new slot while the slot ceiling (`--sessions`) and both byte budgets allow one.
+4. When all slots are taken, it takes the place of an idle slot. It prefers its own key's slot that shares its prefix,
+   then a keyless slot sharing the most, then the least recently used slot of other keys. Its own key's other slots go
+   last: they hold the conversation it is about to come back to. It never waits for a busy slot of another session.
+5. A conversation that outgrows its slot moves to a larger one, and the new slot stays its key's.
+
+Parked checkpoints are found by their tokens, and the snapshot cache keeps one snapshot per token prefix. A session's
+own parked checkpoint is therefore the one that holds the most of its prompt. A request without a key chooses exactly
+as before, whatever keys the slots hold. The key affects placement only. Replacing a running request for the same
+conversation still follows the conversation identity (Claude Code session and agent headers, Codex `thread-id`).
 
 ### Sampling defaults
 

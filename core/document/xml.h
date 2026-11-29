@@ -1,0 +1,44 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// A minimal XML reader for the parts of Office documents: start and end tags, attributes and text, the five
+// predefined entities and character references decoded.  A DOCTYPE is skipped and its entities never expanded (no
+// "billion laughs"), comments and processing instructions are skipped, CDATA is text.  Names are compared by their
+// local part (after the namespace prefix), as OOXML's own prefixes vary from writer to writer.
+#pragma once
+
+#include <string>
+#include <string_view>
+
+namespace flyx::document {
+
+class XmlReader {
+ public:
+  explicit XmlReader(std::string_view text) : s_(text) {}
+  enum Event { kStart, kEnd, kText, kDone, kError };
+  Event next();
+  // kStart and kEnd: the element's local name.  kStart of <x/> is followed by its kEnd at once.
+  std::string_view name() const { return name_; }
+  // kStart: an attribute's decoded value by its local name ("" when absent); prefixed: only a namespaced one (r:id,
+  // not id).
+  std::string attr(std::string_view local, bool prefixed = false) const;
+  // kText: the text, decoded.
+  const std::string& text() const { return text_; }
+  // Where reading has got to in the text (the bytes read so far).
+  size_t offset() const { return i_; }
+  // Elements open: an element's kStart counts itself, its kEnd no longer.
+  int depth() const { return depth_; }
+
+ private:
+  std::string_view s_;
+  size_t i_ = 0;
+  int depth_ = 0;
+  std::string_view name_, attrs_;
+  std::string text_;
+  bool pending_end_ = false;  // <x/>: its kEnd comes next
+};
+
+// `raw` with its entity and character references decoded (an unknown or malformed one kept as it is).
+std::string xml_unescape(std::string_view raw);
+// The local part of a qualified name ("w:t" -> "t").
+std::string_view xml_local(std::string_view qname);
+
+}  // namespace flyx::document

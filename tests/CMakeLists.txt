@@ -214,6 +214,8 @@ flyx_add_unit_test(drafter_dir_test core/modelfile/drafter_dir_test.cpp)
 flyx_add_unit_test(peft_dir_test core/modelfile/peft_dir_test.cpp)
 flyx_add_unit_test(hub_test core/hub/hub_test.cpp Threads::Threads)
 flyx_add_unit_test(chat_test core/render/chat_test.cpp)
+flyx_add_unit_test(document_test core/document/document_test.cpp)
+add_test(NAME document_reader COMMAND document_test)
 flyx_add_unit_test(tags_test models/formats/tags_test.cpp)
 flyx_add_unit_test(qwen35_format_test models/formats/qwen35_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
@@ -427,6 +429,10 @@ flyx_add_py_test(client_conversations ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-serv
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(codex_threads ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/codex_threads.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
+flyx_add_py_test(session_affinity ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/session_affinity.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
+flyx_add_py_test(server_documents ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/documents.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 120)
 flyx_add_py_test(model_timestamps ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/model_timestamps.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx ${ASSETS}/tiny_draft.flyx ${ASSETS}/tiny_dflash.flyx
                  FIXTURES assets)
@@ -578,6 +584,7 @@ add_test(NAME scheduler_interrupted_prewarm COMMAND scheduler_test ${ASSETS}/tin
 add_test(NAME scheduler_reassigned_prewarm COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref reassigned-prewarm)
 add_test(NAME scheduler_repeated_prewarm COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref repeated-prewarm)
 add_test(NAME scheduler_marked_system COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref marked-system)
+add_test(NAME scheduler_session_keys COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref session-keys)
 add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.flyx)
 # A model switch loads the new model once the old one is closed, not once nobody holds it: the last request lets go
 # of it on its own thread while the backend's close is held up there, and the backend holds one model at a time.
@@ -638,7 +645,8 @@ flyx_add_golden_test(golden_cpu_ref_qwen3_dflash ARGS cpu_ref qwen3 ${ASSETS}/ti
 set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammars request reply_text
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
-                     scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system session_host_budget generation_edges elastic_load speed_copies capi
+                     scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
+                     session_host_budget generation_edges elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
 

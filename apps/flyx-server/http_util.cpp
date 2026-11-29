@@ -18,6 +18,7 @@
 #include "apps/common/model_source.h"
 #include "apps/common/numbers.h"
 #include "apps/flyx-server/server.h"
+#include "core/hub/sha256.h"
 #include "core/os/path.h"
 #if defined(_WIN32)
 #include <winioctl.h>
@@ -275,6 +276,40 @@ void log_refused_origin(const std::string& origin) {
 }
 
 }  // namespace
+
+namespace {
+
+// A session value as a client sent it: trimmed, bounded, free of control characters; "" when it is not one.
+std::string session_value(std::string_view v) {
+  auto blank = [](char c) { return c == ' ' || c == '\t'; };
+  while (!v.empty() && blank(v.front())) v.remove_prefix(1);
+  while (!v.empty() && blank(v.back())) v.remove_suffix(1);
+  if (v.empty() || v.size() > kMaxSessionValue) return {};
+  for (const unsigned char c : v)
+    if (c < 0x20 || c == 0x7f) return {};
+  return std::string(v);
+}
+
+}  // namespace
+
+std::string session_key(const httplib::Request& req, const ojson* body) {
+  static constexpr const char* kHeaders[] = {"x-flyx-session-id",  "x-session-id",      "x-claude-code-session-id",
+                                             "x-codex-session-id", "x-conversation-id", "thread-id"};
+  std::string value;
+  for (const char* h : kHeaders)
+    if (!(value = session_value(req.get_header_value(h))).empty()) break;
+  if (value.empty() && body && body->is_object())
+    if (const auto it = body->find("prompt_cache_key"); it != body->end() && it->is_string())
+      value = session_value(it->get_ref<const std::string&>());
+  if (value.empty()) return {};
+  const std::string agent = session_value(req.get_header_value("x-claude-code-agent-id"));
+  hub::Sha256 h;
+  // Lengths first: no pair of values can make another pair's bytes.
+  const std::string framed = "flyx session " + std::to_string(value.size()) + ":" + value + " agent " +
+                             std::to_string(agent.size()) + ":" + agent;
+  h.update(framed.data(), framed.size());
+  return h.hex().substr(0, 32);
+}
 
 std::string ascii_lower(std::string_view s) {
   std::string out(s);
@@ -864,6 +899,13 @@ uint64_t query_u64(const httplib::Request& req, const char* name, uint64_t dflt)
   if (!req.has_param(name)) return dflt;
   uint64_t v = 0;
   return apps::parse_seed(req.get_param_value(name), &v) ? v : dflt;
+}
+
+document::Options document_options(Server* s) {
+  const ModelHost::Served served = s->host->served();
+  document::Options docs;
+  docs.vision = served.sched && served.sched->has_vision();
+  return docs;
 }
 
 bool serving(Server* s, httplib::Response& res, ModelHost::Served* out, bool anthropic) {

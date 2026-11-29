@@ -18,9 +18,28 @@ namespace flyx::models {
 class GgufMeta {
  public:
   static bool is(const ModelFile& file) { return is_header(file.header()); }
+  // A model file whose weights, or one of its companions' (a drafter, a projector), are stored in another basis
+  // than the one its model computes in, which no reader here undoes: PrismML's Hadamard-rotated weights
+  // (prism.hadamard.*, the Bonsai models), whose inputs are to be rotated before each matrix.  Read as plain
+  // weights they run to a fluent stream of wrong tokens.  The reason, naming the file and the key, or "".
+  static std::string rotated_basis(const nlohmann::json& header) {
+    auto rotated = [](const nlohmann::json& h) -> std::string {
+      if (is_header(h) && h["gguf"].is_object())
+        for (const auto& [key, value] : h["gguf"].items())
+          if (key.starts_with("prism.hadamard."))
+            return "GGUF weights in a Hadamard-rotated basis (" + key + ", PrismML's) are not supported";
+      return "";
+    };
+    std::string why = rotated(header);
+    const auto companions = header.is_object() ? header.find("companions") : header.end();
+    if (why.empty() && companions != header.end() && companions->is_array())
+      for (size_t i = 0; i < companions->size() && why.empty(); ++i)
+        if (why = rotated((*companions)[i]); !why.empty()) why = "companion " + std::to_string(i + 1) + ": " + why;
+    return why;
+  }
   static bool is_header(const nlohmann::json& h) {
-    return h.is_object() && h.contains("source") && h["source"].value("format", "") == "gguf" && h.contains("gguf") &&
-           h.contains("arch");
+    return h.is_object() && h.contains("source") && h["source"].is_object() &&
+           h["source"].value("format", "") == "gguf" && h.contains("gguf") && h.contains("arch");
   }
   // Keys are given without the architecture's prefix ("attention.head_count").
   explicit GgufMeta(const ModelFile& file) : meta_(file.header().at("gguf")), prefix_(file.arch() + ".") {}

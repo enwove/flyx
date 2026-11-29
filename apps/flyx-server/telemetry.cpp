@@ -24,6 +24,7 @@
 #include "apps/flyx-server/agent_launch.h"
 #include "apps/flyx-server/gpu_apps.h"
 #include "apps/flyx-server/server.h"
+#include "core/document/document.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
 
@@ -152,7 +153,8 @@ ojson snapshot_json(const Server& s, int recent) {
   ojson sessions = ojson::array();
   for (const auto& sl : t.sessions)
     sessions.push_back({{"id", sl.id}, {"tokens", sl.tokens}, {"capacity", sl.capacity},
-                        {"device_bytes", sl.device_bytes}, {"host_bytes", sl.host_bytes}});
+                        {"device_bytes", sl.device_bytes}, {"host_bytes", sl.host_bytes},
+                        {"session_key", sl.session_key.empty() ? ojson(nullptr) : ojson(sl.session_key)}});
   ojson device = served.sched ? ojson(nullptr) : s.device_probe;  // no model: what the start-up probe found
   if (!served.sched && device.is_object()) {
     const int64_t fresh = s.probe_mem_used.load(std::memory_order_relaxed);  // -1: no reading (0 is one)
@@ -200,9 +202,15 @@ ojson snapshot_json(const Server& s, int recent) {
     if (!r.response_id.empty()) j["id"] = r.response_id;
     if (!r.error.empty()) j["error"] = r.error;
     if (r.superseded) j["cancel_reason"] = "superseded";
+    if (!r.session_key.empty()) {
+      static const char* const kKeyed[] = {"", "own", "adopted", "other"};
+      j["session_key"] = r.session_key;
+      j["session_slot"] = kKeyed[int(r.keyed)];
+    }
     records.push_back(std::move(j));
   }
   const auto& tt = t.totals;
+  const document::CacheStats docs = document::cache_stats();
   ojson device_reserve = nullptr;
   if (t.loaded) {
     device_reserve = m.device_reserve;
@@ -239,7 +247,11 @@ ojson snapshot_json(const Server& s, int recent) {
           {"totals", {{"requests", tt.requests}, {"errors", tt.errors}, {"cancelled", tt.cancelled},
                       {"prompt_tokens", tt.prompt_tokens}, {"reused_tokens", tt.reused_tokens},
                       {"output_tokens", tt.output_tokens}, {"tool_calls", tt.tool_calls},
-                      {"grammar_fixes", tt.grammar_fixes}}},
+                      {"grammar_fixes", tt.grammar_fixes},
+                      {"session_keys", {{"requests", tt.keyed}, {"own", tt.keyed_own}, {"adopted", tt.keyed_adopted},
+                                        {"other", tt.keyed_other}}},
+                      {"documents", {{"read", docs.parsed}, {"cache_hits", docs.hits}, {"cached", docs.entries},
+                                     {"cached_bytes", docs.bytes}}}}},
           {"recent", records},
           {"load", s.host->status()}};
 }

@@ -59,9 +59,18 @@ const char* finish_name(int f) {
   }
 }
 
+static_assert(int(RequestRecord::Keyed::kOwn) == int(PrefixCache::Choice::Keyed::kOwn) &&
+                  int(RequestRecord::Keyed::kAdopted) == int(PrefixCache::Choice::Keyed::kAdopted) &&
+                  int(RequestRecord::Keyed::kOther) == int(PrefixCache::Choice::Keyed::kOther),
+              "a record names the slot a keyed request ran in as the prefix cache does");
+
+// What logs and telemetry show of a session key: its first 8 hex digits (the key is already a digest).
+std::string key_tag(const std::string& key) { return key.substr(0, 8); }
+
 std::vector<TelemetrySnapshot::Slot> session_slots(const PrefixCache& cache) {
   std::vector<TelemetrySnapshot::Slot> out;
-  for (const auto& s : cache.slots()) out.push_back({s.id, s.tokens, s.capacity, s.device_bytes, s.host_bytes});
+  for (const auto& s : cache.slots())
+    out.push_back({s.id, s.tokens, s.capacity, s.device_bytes, s.host_bytes, key_tag(s.key)});
   return out;
 }
 
@@ -608,7 +617,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     if (!load(&err)) return failed(*r, "loading the model: " + err), Start::kOver;
   }
   PrefixCache::Choice choice;
-  Session* history = prefix_cache_->history(job->prompt_, &choice, job->resume_assignment_);
+  Session* history = prefix_cache_->history(job->prompt_, &choice, job->resume_assignment_, in.session_key);
   if (choice.busy) return Start::kWaits;
   plan::SessionPlan plan;
   if (job->pending_) {
@@ -656,6 +665,12 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
   r->assignment = choice.assignment;
   r->rec.session = choice.id;
   r->why = std::move(choice.reason);
+  if (!in.session_key.empty()) {
+    r->rec.session_key = key_tag(in.session_key);
+    r->rec.keyed = static_cast<RequestRecord::Keyed>(choice.keyed);
+    static const char* const kKeyed[] = {"", "its own slot", "another key's whole history", "another slot"};
+    r->why += "; session key " + r->rec.session_key + ": " + kKeyed[int(choice.keyed)];
+  }
   if (!r->prepared.unconstrained.empty())
     log::warn("flyx: %s: %s; tool calls are not constrained", in.label.c_str(),
               r->prepared.unconstrained.c_str());

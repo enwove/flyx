@@ -94,7 +94,8 @@ ojson usage_json(const flyx_usage& u, int stop_token = -1) {
 bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
   bool dropped = false;
   if (!chat_from_anthropic(body, &in->messages, &in->tools, err, s->cfg.keep_billing_header, &dropped,
-                           &in->cache_points)) return false;
+                           &in->cache_points, document_options(s)))
+    return false;
   static std::atomic<bool> told{false};
   if (dropped && !told.exchange(true))
     std::fprintf(stderr,
@@ -154,6 +155,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
   if (!parse_json_object(req, res, &body, true)) return;
   Request in;
   in.label = "messages";
+  in.session_key = session_key(req, &body);
   const std::string session = req.get_header_value("x-claude-code-session-id");
   if (!session.empty()) {
     // The length separates the two opaque values even if either contains a delimiter.

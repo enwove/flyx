@@ -36,7 +36,7 @@ The quant in a GGUF filename describes the bundle. The two local Inkling files u
 | Inkling-2-Mini-UD-Q2_K_XL | 11 IQ2_S, 6 IQ1_S, 5 IQ2_XXS, 2 IQ2_XS | 12 Q2_0, 11 NVFP4, 1 MXFP4 |
 | Inkling-2-Mini-UD-IQ3_XXS | 13 IQ3_XXS, 9 IQ2_S, 1 IQ2_XXS, 1 IQ2_XS | 20 NVFP4, 4 IQ4_NL |
 
-The dense Qwen3.8-27B-UD-IQ3_XXS GGUF uses the Qwen3.5 architecture. Its 64 target layers mix gated delta net and attention blocks. The planner counts the target mixers separately from the MTP companion. The transfer unit uses the physical CUDA bytes of each projection after binding. For example, a stack of different packed types retains one typed run per group of adjacent matrices with the same type.
+The dense Qwen3.8-27B-UD-IQ3_XXS GGUF uses the Qwen3.5 architecture. Its 64 target layers mix gated delta net and attention blocks. The planner counts the target mixers separately from the MTP companion. The transfer unit uses the physical CUDA bytes of each projection after binding. For example, a stack of different packed types retains one typed run per group of adjacent matrices with the same type. A stack of several formats is held as `WeightLoader::lin_stack` holds it, in the format of most of its weights: its other members are a Q8_0 run beside packed ones, NVFP4 planes beside NVFP4, or the whole stack in BF16. The plan sizes the streamed image the same way.
 
 ## Dense layer streaming
 

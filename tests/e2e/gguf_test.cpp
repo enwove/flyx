@@ -1084,6 +1084,44 @@ void packed_lora(const std::string& dir, const std::string& backend) {
 
 }  // namespace
 
+// The 27B's GGUF quantizations other than unsloth's, on the tiny model (make_gguf.py tier_mixes): a gated delta
+// net's two gate projections in another format than its other in-projections (GSQ-RCO's BF16 beside blocks,
+// cdiamond's NVFP4 beside Q5_K, waseigo's BF16 beside NVFP4), NVFP4 and F8_E4M3 matrices whose per-tensor scales
+// (NAME.scale) hold them 64 and 512 times smaller, and PrismML's Hadamard-rotated basis, refused.
+void tier_mixes(const std::string& dir, const std::string& backend) {
+  std::ifstream f(dir + "/golden.json");
+  const json golden = json::parse(f);
+  const auto prompt = golden.at("cases")[0].at("prompt").get<std::vector<int32_t>>();
+  // The model's own tokens (its float32 weights): read without their scales the matrices are far off them.
+  const auto model = tokens_of(*engine(dir + "/tiny_gguf.gguf", "cpu_ref"), prompt, 32);
+  for (const char* name : {"tiny_gates_bf16", "tiny_gates_nvfp4", "tiny_nvfp4_gates_bf16", "tiny_fp8"}) {
+    const std::string path = dir + "/" + name + ".gguf";
+    const std::string act = fp4_inputs_here(path, backend, name);
+    auto ref = engine(path, "cpu_ref", {.activations = act});
+    const int near = forced_agreement(*ref, prompt, model);  // 27 to 29 (unscaled: 0)
+    check(near >= 24, std::string(name) + ": teacher forced, the float32 model's tokens at " + std::to_string(near) +
+                          " of 32 places");
+    // The gates quantized into their stack's format, by both backends alike (cpu_ref as lin_stack): teacher forced as
+    // the quantization cases above, where an 8-bit group's rounding may part near ties.
+    const auto want = tokens_of(*ref, prompt, 32);
+    for (int chunk : {16, 64}) {
+      const int agree =
+          forced_agreement(*engine(path, backend, {.prefill_chunk = chunk, .activations = act}), prompt, want);
+      check(agree >= 30, std::string(name) + ": teacher forced, the float64 backend's tokens at " +
+                             std::to_string(agree) + " of 32 places, prefill in passes of up to " +
+                             std::to_string(chunk) + " rows");
+    }
+  }
+  const std::string why = refusal(dir + "/tiny_hadamard.gguf", backend, {});
+  check(why.find("Hadamard-rotated basis") != std::string::npos, "PrismML's Hadamard-rotated weights refused: " + why);
+  const std::string mtp = refusal(dir + "/tiny_q8_target.gguf", backend,
+                                  {.speculative = true, .drafter_files = {dir + "/tiny_mtp_hadamard.gguf"}});
+  check(mtp.find("companion 1") != std::string::npos && mtp.find("Hadamard-rotated basis") != std::string::npos,
+        "a Hadamard-rotated MTP file beside a plain model refused, the file named: " + mtp);
+  const std::string nan = refusal(dir + "/tiny_fp8_nan_scale.gguf", backend, {});
+  check(nan.find("not a positive finite number") != std::string::npos, "a NaN NAME.scale refused: " + nan);
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 3 && argc != 4) return 2;
@@ -1097,6 +1135,7 @@ int main(int argc, char** argv) {
     split_mtp(dir, backend);
     dflash_file(dir, backend);
     dspine_file(dir, backend);
+    tier_mixes(dir, backend);
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);

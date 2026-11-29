@@ -192,6 +192,16 @@ bool decode_image_bytes(const uint8_t* data, size_t n, interfaces::RgbImage* out
   return true;
 }
 
+bool image_size(const uint8_t* data, size_t n, int* width, int* height, std::string* err) {
+  int comp = 0;
+  if (!data || n == 0 || n > size_t(INT32_MAX) || !stbi_info_from_memory(data, int(n), width, height, &comp)) {
+    if (err) *err = std::string("failed to read the image's header: ") +
+                    (stbi_failure_reason() ? stbi_failure_reason() : "unsupported format");
+    return false;
+  }
+  return true;
+}
+
 bool make_image_from_bytes(std::vector<uint8_t> bytes, std::string mime, std::string detail,
                            interfaces::ImageInput* out, std::string* err) {
   if (bytes.empty()) {

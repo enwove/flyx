@@ -50,6 +50,7 @@ inline void check_linear_payload(const flyx_weight& w) {
                     : t.dtype == FLYX_DT_F32                            ? 4
                     : t.dtype == FLYX_DT_F64                            ? 8
                     : t.dtype == FLYX_DT_BF16 || t.dtype == FLYX_DT_F16 ? 2
+                    : t.dtype == FLYX_DT_F8E4M3                         ? 1  // decoded to bf16 (#96)
                                                                         : 0;
   if (!bytes || (span && k % span) || size_mul(elements / (span ? span : 1), bytes) != t.nbytes)
     throw std::runtime_error("invalid linear row format or extent");
@@ -83,6 +84,7 @@ inline ExpertLayout expert_layout(const flyx_weight& w, bool packed) {
                     : v.dtype == FLYX_DT_F32                            ? 4
                     : v.dtype == FLYX_DT_F64                            ? 8
                     : v.dtype == FLYX_DT_BF16 || v.dtype == FLYX_DT_F16 ? 2
+                    : v.dtype == FLYX_DT_F8E4M3                         ? 1  // decoded to bf16 rows (#96)
                                                                         : 0;
   if (!width || (span && k % span) || size_mul(rows, size_mul(k / (span ? span : 1), width)) != v.nbytes)
     throw std::runtime_error("invalid expert row format or payload extent");

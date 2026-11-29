@@ -578,6 +578,42 @@ void test_remote_unc_and_device_paths() {
   fs::remove_all(tmp_root, tec);
 }
 
+// A request's session key: a digest of the first session header that holds a usable value (then the body's
+// prompt_cache_key), the Claude Code agent id part of it, never the value itself.
+void test_session_key() {
+  using flyx::ojson;
+  auto request = [](std::vector<std::pair<std::string, std::string>> headers) {
+    httplib::Request req;
+    for (auto& [k, v] : headers) req.headers.emplace(k, v);  // as parsed, unvalidated
+    return req;
+  };
+  const ojson none = ojson::object();
+  const std::string a = session_key(request({{"x-session-id", "alpha"}}), &none);
+  check(a.size() == 32 && a.find("alpha") == std::string::npos &&
+            a.find_first_not_of("0123456789abcdef") == std::string::npos,
+        "a session header becomes a 32-digit digest, not its value");
+  check(session_key(request({{"X-Session-Id", "  alpha\t"}}), &none) == a,
+        "header names are matched in any case and the value is trimmed");
+  check(session_key(request({{"x-claude-code-session-id", "alpha"}}), &none) == a,
+        "the same value names the same session whichever header carries it");
+  check(session_key(request({{"x-flyx-session-id", "beta"}, {"x-session-id", "alpha"}}), &none) != a &&
+            session_key(request({{"x-flyx-session-id", "beta"}}), &none) ==
+                session_key(request({{"x-flyx-session-id", "beta"}, {"x-session-id", "alpha"}}), &none),
+        "x-flyx-session-id comes before x-session-id");
+  check(session_key(request({{"x-session-id", "alpha"}, {"x-claude-code-agent-id", "worker"}}), &none) != a,
+        "a Claude Code subagent's id is part of the key");
+  const ojson cache_key = {{"prompt_cache_key", "alpha"}};
+  check(session_key(request({}), &cache_key) == a && session_key(request({}), &none).empty() &&
+            session_key(request({{"thread-id", "t"}}), &cache_key) != a,
+        "prompt_cache_key names a session only when no header does");
+  check(session_key(request({{"x-session-id", std::string(kMaxSessionValue + 1, 'x')}}), &cache_key) == a &&
+            session_key(request({{"x-session-id", "   "}}), &cache_key) == a,
+        "an oversized or blank header value is passed over for the next source");
+  ojson metadata = ojson::object();
+  metadata["metadata"]["user_id"] = "someone";
+  check(session_key(request({}), &metadata).empty(), "Anthropic's metadata.user_id is not a session");
+}
+
 }  // namespace
 
 int main() {
@@ -588,6 +624,7 @@ int main() {
   test_dns_rebinding_and_lan_hosts();
   test_forwarded_and_management_policy();
   test_remote_unc_and_device_paths();
+  test_session_key();
   {
     flyx::apps::SamplingOverrides request;
     flyx::apps::SamplingMode mode;

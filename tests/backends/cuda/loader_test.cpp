@@ -733,7 +733,8 @@ void layer_estimates() {
   std::vector<uint8_t> quant(h * (h / 32) * 34);
   flyx_tensor_view q8{"packed", FLYX_DT_GGML_Q8_0, 2, {h, h}, quant.data(), quant.size()};
   std::vector<flyx_weight> weights(14, flyx_weight{&view});
-  weights[0].t = &q8;   // mixed linear stack expands all rows to BF16
+  weights[0].t = &q8;   // mixed linear stack, mostly BF16: all of it in BF16
+  weights[7].t = weights[8].t = &q8;  // mostly packed: q|k as stored, v quantized into a Q8_0 run (lin_stack, #96)
   weights[10].t = &q8;  // homogeneous single projection retains its packed planes
   std::vector<flyx_block> blocks(4);
   for (int i = 0; i < 2; ++i) {

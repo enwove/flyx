@@ -169,7 +169,9 @@ int flyx_generate(flyx_session* s, const flyx_request* req, flyx_event_fn cb, vo
       std::vector<ChatMessage>& msgs = rq.messages;
       if (req->messages_json) {
         ojson j = interfaces::parse_json(req->messages_json);
-        if (j.is_discarded() || !messages_from_openai(j, &msgs, &msg)) {
+        document::Options docs;
+        docs.vision = s->engine->has_vision();  // a scanned PDF page as its image for a model that reads images
+        if (j.is_discarded() || !messages_from_openai(j, &msgs, &msg, docs)) {
           set_err(err, j.is_discarded() ? "messages_json is not valid JSON" : msg);
           return -1;
         }

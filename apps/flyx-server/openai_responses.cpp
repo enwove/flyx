@@ -202,14 +202,16 @@ ojson finished(ojson r, const Output& out, const GenerateResult& g, const Schedu
   return r;
 }
 
-// The list endpoint returns typed content parts even for the compact string forms accepted on input.
+// The list endpoint returns typed content parts even for the compact string forms accepted on input.  Images and files
+// stay as they came: a response that continues this one reads them again.
 void stored_text_parts(ojson& parts, bool output) {
   if (parts.is_null()) parts = ojson::array();
   if (parts.is_string()) parts = ojson::array({parts});
   for (auto& part : parts) {
     if (!part.is_object()) part = {{"text", part.is_string() ? part : ojson("")}};
     if (part.contains("type") && part["type"].is_string() &&
-        (part["type"] == "input_image" || part["type"] == "image_url" || part["type"] == "image"))
+        (part["type"] == "input_image" || part["type"] == "image_url" || part["type"] == "image" ||
+         part["type"] == "input_file"))
       continue;
     if (!part.contains("text") || !part["text"].is_string()) part["text"] = "";
     part["type"] = output ? "output_text" : "input_text";
@@ -288,11 +290,13 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
 
   Request in;
   in.label = "responses";
+  in.session_key = session_key(req, &body);
   const std::string thread = req.get_header_value("thread-id");
   if (!thread.empty()) in.conversation_id = "responses:" + thread;
   in.join_leading_system = true;
   ResponsesNamespaces namespaces;
-  if (!messages_from_responses(instructions, previous.empty() ? input : items, &in.messages, &err))
+  if (!messages_from_responses(instructions, previous.empty() ? input : items, &in.messages, &err,
+                               document_options(s)))
     return send_openai_error(res, 400, err);
   if (body.contains("tools") && !tools_from_responses(body["tools"], &in.tools, &err, &namespaces))
     return send_openai_error(res, 400, err);

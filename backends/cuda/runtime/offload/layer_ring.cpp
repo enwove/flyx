@@ -27,7 +27,9 @@ std::vector<char> streamed_blocks(const flyx_model_desc& d, const std::vector<ch
   return result;
 }
 
-// Size the same homogeneous runs as WeightLoader::lin_stack. A stack with a floating member expands to BF16.
+// Size the planes WeightLoader::lin_stack holds a stack in: the form of most of its weights (packed blocks, then
+// NVFP4, on a tie, then bf16), its members of that form as stored (runs of one block type) and the others quantized
+// into it (a Q8_0 run between packed runs, NVFP4 planes), or the whole stack in bf16.
 StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>& draft,
                                const BackendOptions& options) {
   StreamEstimate out;
@@ -43,7 +45,6 @@ StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>
       if (bytes) image = size_add(checkpoint_align(image), bytes);
     };
     auto stack = [&](std::initializer_list<int> weights, size_t expected_rows, size_t expected_cols) {
-      bool packed = options.packed_blocks;
       size_t nrows = 0, cols = 0;
       for (int w : weights) {
         if (w < 0 || w >= d.n_weights || !d.weights[w].t) throw std::runtime_error("invalid streamed linear weight");
@@ -55,32 +56,42 @@ StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>
         cols = size_t(t.shape[1]);
         nrows = size_add(nrows, size_t(t.shape[0]));
         if (nrows > INT_MAX) throw std::runtime_error("streamed stack exceeds row limit");
-        packed = packed && blocks_supported(t.dtype, int(cols));
       }
       if (nrows != expected_rows || cols != expected_cols || expected_rows > INT_MAX || expected_cols > INT_MAX)
         throw std::runtime_error("streamed projection does not match block");
       if (!stream[size_t(i)]) return;
-      if (!packed) {
-        const auto dtype = d.weights[*weights.begin()].t->dtype;
-        const size_t values = size_mul(nrows, cols);
-        auto fp4 = [](int type) { return type == FLYX_DT_NVFP4 || type == FLYX_DT_GGML_NVFP4; };
-        for (int w : weights)
-          if (fp4(d.weights[w].t->dtype) != fp4(dtype)) throw std::runtime_error("mixed FP4 formats in layer stack");
-        if (fp4(dtype)) {
-          plane(values / 2);
-          plane(values / 16);
-          plane(nrows * sizeof(float));
-        } else
-          plane(size_mul(values, sizeof(bf16)));
+      enum Form { kBlocks, kFp4, kDense };
+      auto form = [&](int w) {
+        const int type = d.weights[w].t->dtype;
+        return options.packed_blocks && blocks_supported(type, int(cols))      ? kBlocks
+               : type == FLYX_DT_NVFP4 || type == FLYX_DT_GGML_NVFP4 ? kFp4
+                                                                              : kDense;
+      };
+      size_t weights_of[3] = {};
+      for (int w : weights)
+        weights_of[form(w)] = size_add(weights_of[form(w)], size_mul(size_t(d.weights[w].t->shape[0]), cols));
+      const Form major = weights_of[kBlocks] >= std::max(weights_of[kFp4], weights_of[kDense]) ? kBlocks
+                         : weights_of[kFp4] >= weights_of[kDense]                               ? kFp4
+                                                                                                : kDense;
+      const size_t values = size_mul(nrows, cols);
+      if (major == kFp4) {
+        plane(values / 2);
+        plane(values / 16);
+        plane(nrows * sizeof(float));
+        return;
+      }
+      if (major == kDense) {
+        plane(size_mul(values, sizeof(bf16)));
         return;
       }
       for (auto it = weights.begin(); it != weights.end();) {
-        const int dtype = d.weights[*it].t->dtype;
+        const bool kept = form(*it) == kBlocks;
+        const int dtype = kept ? d.weights[*it].t->dtype : FLYX_DT_GGML_Q8_0;
         const auto fmt = blocks_layout(dtype);
         size_t rows = 0;
         do {
           rows = size_add(rows, size_t(d.weights[*it++].t->shape[0]));
-        } while (it != weights.end() && d.weights[*it].t->dtype == dtype);
+        } while (it != weights.end() && (kept ? d.weights[*it].t->dtype == dtype : form(*it) != kBlocks));
         const size_t blocks = size_mul(rows, cols / size_t(fmt.values));
         plane(size_mul(blocks, fmt.stride));
         plane(size_mul(blocks, fmt.scales * sizeof(uint16_t)));

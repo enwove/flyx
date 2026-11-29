@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import struct
 import sys
 
 import gguf
@@ -68,22 +69,105 @@ def nvfp4_blocks(a):
     return np.concatenate([d, qs.reshape(-1, 32)], axis=1).reshape(a.shape[0], -1)
 
 
+F8_E4M3 = 43  # GGML's FP8 E4M3 (ggml.h), which this gguf package does not know: written as I8, then retyped
+
+
+def e4m3_codes(a):
+    """The nearest FP8 E4M3 (OCP's e4m3fn: no infinities, 0x7F the NaN) byte of each value."""
+    codes = np.array([c for c in range(256) if c & 0x7F != 0x7F], np.uint8)
+    e, m = (codes >> 3) & 0xF, (codes & 7).astype(np.float64)
+    mag = np.where(e == 0, m / 8 * 2.0 ** -6, (1 + m / 8) * 2.0 ** (e.astype(np.float64) - 7))
+    values = np.where(codes & 0x80, -mag, mag)
+    order = np.argsort(values, kind="stable")
+    values, codes = values[order], codes[order]
+    x = np.asarray(a, np.float64)
+    i = np.clip(np.searchsorted(values, x), 1, len(values) - 1)
+    pick = np.where(np.abs(x - values[i - 1]) <= np.abs(values[i] - x), i - 1, i)
+    return codes[pick].reshape(a.shape)
+
+
+def _tensor_infos(data):
+    """A GGUF file's tensor infos: each tensor's name, its type field's offset and its data's offset in the file."""
+    o = 4 + 4
+    nt, nkv = struct.unpack_from("<QQ", data, o)
+    o += 16
+    def string():
+        nonlocal o
+        n = struct.unpack_from("<Q", data, o)[0]
+        o += 8 + n
+        return bytes(data[o - n:o]).decode()
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    alignment = 32
+    for _ in range(nkv):
+        key = string()
+        t = struct.unpack_from("<I", data, o)[0]
+        o += 4
+        if t == 8:
+            string()
+        elif t == 9:
+            at, n = struct.unpack_from("<IQ", data, o)
+            o += 12
+            for _ in range(n):
+                if at == 8:
+                    string()
+                else:
+                    o += sizes[at]
+        else:
+            if key == "general.alignment":
+                alignment = struct.unpack_from("<I", data, o)[0]
+            o += sizes[t]
+    infos = []
+    for _ in range(nt):
+        name = string()
+        nd = struct.unpack_from("<I", data, o)[0]
+        o += 4 + 8 * nd
+        infos.append((name, o, struct.unpack_from("<Q", data, o + 4)[0]))
+        o += 12
+    start = (o + alignment - 1) // alignment * alignment
+    return [(name, type_at, start + offset) for name, type_at, offset in infos]
+
+
+def _retype(path, names, code):
+    """Rewrites the GGML type of the named tensors in a GGUF file's header."""
+    data = bytearray(Path(path).read_bytes())
+    left = set(names)
+    for name, type_at, _ in _tensor_infos(data):
+        if name in left:
+            struct.pack_into("<I", data, type_at, code)
+            left.discard(name)
+    assert not left, left
+    Path(path).write_bytes(bytes(data))
+
+
 def export(source: Path, tokenizer_dir: Path, target: Path, *, storage="f32", pre="qwen35", nfc=True, quant=None,
-           encode=None, part=None, shards=1):
+           encode=None, part=None, shards=1, keys=()):
     """The model of a .flyx file as GGUF.  quant: per tensor name, blocks to
     store instead of its values (they are in GGUF's layout already).  encode:
-    per tensor name, the block type to quantize its values to (None: as storage says).
+    per tensor name, the block type to quantize its values to (None: as storage says), BF16, F8_E4M3, or a pair of
+    a type and a per-tensor scale g: the values / g stored, and g as NAME.scale (float32 [1]) beside them, as
+    llama.cpp's NVFP4 and F8_E4M3 files keep ModelOpt's weight_scale_2.  keys: (key, uint32) pairs added.
     part: "target" the model without its MTP layer, "mtp" a file of the MTP layer
     alone (with the embedding, head and final norm), as unsloth ships Qwen3.8-27B's.
     shards: when > 1, writes <target_stem>-00001-of-NNNNN.gguf .. NNNNN shards.
     """
     with Reader(str(source)) as r:
         _export_from_reader(r, tokenizer_dir, target, storage=storage, pre=pre, nfc=nfc, quant=quant,
-                            encode=encode, part=part, shards=shards)
+                            encode=encode, part=part, shards=shards, keys=keys)
+
+
+def _block_values(spec):
+    typ = spec[0] if isinstance(spec, tuple) else spec
+    return 1 if typ == F8_E4M3 else gguf.GGML_QUANT_SIZES[typ][0]
+
+
+def _bf16_bits(a):
+    bits = np.ascontiguousarray(a, np.float32).view(np.uint32)
+    bits = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+    return bits.view(np.uint8).reshape(a.shape[0], -1)
 
 
 def _export_from_reader(r, tokenizer_dir, target, *, storage="f32", pre="qwen35", nfc=True, quant=None,
-                        encode=None, part=None, shards=1):
+                        encode=None, part=None, shards=1, keys=()):
     h, c = r.header, r.header["config"]
     arch = h["arch"]
     mtp = h.get("mtp") is not None and part != "target"
@@ -105,6 +189,8 @@ def _export_from_reader(r, tokenizer_dir, target, *, storage="f32", pre="qwen35"
                            "ssm.time_step_rank": c["lin_nv"], "ssm.inner_size": c["lin_nv"] * c["lin_dv"]}.items():
             w.add_uint32(f"{arch}.{key}", value)
         w.add_array(f"{arch}.attention.recurrent_layers", [t == "gdn" for t in c["layer_types"]] + ([False] if mtp else []))
+    for key, value in keys:
+        w.add_uint32(key, value)
     w.add_string("tokenizer.ggml.model", "gpt2")
     w.add_string("tokenizer.ggml.pre", pre)
     w.add_bool("tokenizer.ggml.normalizer.nfc", nfc)
@@ -181,46 +267,57 @@ def _export_from_reader(r, tokenizer_dir, target, *, storage="f32", pre="qwen35"
             data, typ = quant[name]
             built.append((dest, data, typ))
         # Rows of whole blocks (not the conv kernels); encode is asked only then, as it hands out types in turn.
-        elif (encode and a.ndim == 2 and a.shape[1] % 32 == 0
-              and a.shape[1] % gguf.GGML_QUANT_SIZES[encode(name)][0] == 0):
-            typ = encode(name)
-            blocks = (nvfp4_blocks(a) if typ == gguf.GGMLQuantizationType.NVFP4
-                      else gguf.quants.quantize(np.ascontiguousarray(a), typ))
+        elif encode and a.ndim == 2 and a.shape[1] % 32 == 0 and a.shape[1] % _block_values(encode(name)) == 0:
+            typ, g = encode(name) if isinstance(encode(name), tuple) else (encode(name), None)
+            if g is not None:
+                a = a / np.float32(g)
+                built.append((dest.removesuffix(".weight") + ".scale", np.array([g], np.float32), None))
+            if typ == F8_E4M3:
+                blocks = e4m3_codes(a)
+            elif typ == gguf.GGMLQuantizationType.BF16:
+                blocks = _bf16_bits(a)
+            elif typ == gguf.GGMLQuantizationType.NVFP4:
+                blocks = nvfp4_blocks(a)
+            else:
+                blocks = gguf.quants.quantize(np.ascontiguousarray(a), typ)
             built.append((dest, blocks, typ))
         elif storage == "bf16" and a.ndim == 2:
-            bits = a.view(np.uint32)
-            bits = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
-            built.append((dest, bits.view(np.uint8).reshape(a.shape[0], -1), gguf.GGMLQuantizationType.BF16))
+            built.append((dest, _bf16_bits(a), gguf.GGMLQuantizationType.BF16))
         else:
             built.append((dest, np.ascontiguousarray(a), None))
 
-    def finish_writer(writer, items):
+    def finish_writer(writer, items, path):
+        fp8 = [dest for dest, _, raw_dtype in items if raw_dtype == F8_E4M3]
         for dest, data, raw_dtype in items:
             if raw_dtype is None:
                 writer.add_tensor(dest, data)
+            elif raw_dtype == F8_E4M3:  # one byte a value, as I8
+                writer.add_tensor(dest, data.view(np.int8), raw_dtype=gguf.GGMLQuantizationType.I8)
             else:
                 writer.add_tensor(dest, data, raw_dtype=raw_dtype)
         writer.write_header_to_file()
         writer.write_kv_data_to_file()
         writer.write_tensors_to_file()
         writer.close()
+        if fp8:
+            _retype(path, fp8, F8_E4M3)
 
     if shards == 1:
-        finish_writer(w, built)
+        finish_writer(w, built, first_path)
         return
     w.add_uint16("split.no", 0)
     w.add_uint16("split.count", shards)
     w.add_int32("split.tensors.count", len(built))
     per = max(1, len(built) // shards)
     slices = [built[i * per:(i + 1) * per if i + 1 < shards else len(built)] for i in range(shards)]
-    finish_writer(w, slices[0])
+    finish_writer(w, slices[0], first_path)
     for i in range(1, shards):
         spath = target.with_name(f"{target.stem}-{i + 1:05d}-of-{shards:05d}.gguf")
         sw = gguf.GGUFWriter(str(spath), arch)
         sw.add_uint16("split.no", i)
         sw.add_uint16("split.count", shards)
         sw.add_int32("split.tensors.count", len(built))
-        finish_writer(sw, slices[i])
+        finish_writer(sw, slices[i], spath)
 
 
 def quant_cases(out):
@@ -335,6 +432,36 @@ def quantized_tiny(out):
     # Every matrix in GGML's NVFP4, as akopytko/Qwen3.8-27B-NVFP4-GGUF has the 27B's.
     export(out / "tiny.flyx", out / "hf_target", out / "tiny_nvfp4.gguf",
            encode=lambda name: gguf.GGMLQuantizationType.NVFP4)
+
+
+def tier_mixes(out):
+    """The tiny Qwen3.5 as GGUF quantizations of the 27B other than unsloth's store it: a gated delta net's two gate
+    projections (ssm_alpha, ssm_beta) in another format than its other in-projections beside them (GSQ-RCO's BF16
+    beside its blocks, cdiamond's NVFP4 beside Q5_K, waseigo's BF16 beside NVFP4), NVFP4 and F8_E4M3 matrices with
+    their per-tensor NAME.scale (waseigo's and prithivMLmods' QAD files), and PrismML's Hadamard-rotated basis, in a
+    model and in an MTP layer's file of its own; and an F8_E4M3 file whose NAME.scale is NaN."""
+    T = gguf.GGMLQuantizationType
+    gates = lambda name: name.endswith((".gdn.a", ".gdn.b"))
+    ends = lambda name: name in {"target.embed", "target.lm_head"}  # BF16 in those files
+    eighths = lambda name: name.split(".")[-2] in {"attn", "gdn"} and not gates(name)  # QAD's 8-bit attention
+    export(out / "tiny.flyx", out / "hf_target", out / "tiny_gates_bf16.gguf",
+           encode=lambda name: T.BF16 if gates(name) else T.Q4_0)
+    export(out / "tiny.flyx", out / "hf_target", out / "tiny_gates_nvfp4.gguf",
+           encode=lambda name: T.NVFP4 if gates(name) else T.Q8_0)
+    export(out / "tiny.flyx", out / "hf_target", out / "tiny_nvfp4_gates_bf16.gguf",
+           encode=lambda name: T.BF16 if gates(name) or ends(name) else (T.NVFP4, 1 / 64))
+    export(out / "tiny.flyx", out / "hf_target", out / "tiny_fp8.gguf",
+           encode=lambda name: T.BF16 if gates(name) or ends(name)
+           else (F8_E4M3, 1 / 512) if eighths(name) else (T.NVFP4, 1 / 64))
+    export(out / "tiny.flyx", out / "hf_target", out / "tiny_hadamard.gguf", encode=lambda name: T.Q8_0,
+           keys=[("prism.hadamard.version", 1)])
+    export(out / "tiny.flyx", out / "hf_target", out / "tiny_mtp_hadamard.gguf", encode=lambda name: T.Q8_0,
+           part="mtp", keys=[("prism.hadamard.version", 1)])
+    # tiny_fp8.gguf with one NAME.scale NaN (the first layer's, which every load reads), which a load refuses.
+    data = bytearray((out / "tiny_fp8.gguf").read_bytes())
+    at = next(at for name, _, at in _tensor_infos(data) if name.startswith("blk.0.") and name.endswith(".scale"))
+    struct.pack_into("<f", data, at, float("nan"))
+    (out / "tiny_fp8_nan_scale.gguf").write_bytes(bytes(data))
 
 
 def explicit_head_dim(out):
@@ -579,6 +706,7 @@ def main(out):
     quant_cases(out)
     quant_models(out)
     quantized_tiny(out)
+    tier_mixes(out)
     explicit_head_dim(out)
     dflash2_ggufs(out)
     print("wrote GGUF model, tokenizer and independent quantization fixtures")
