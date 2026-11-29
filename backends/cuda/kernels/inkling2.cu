@@ -2669,8 +2669,8 @@ void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, 
   if (rows <= 0 || N <= 0) return;
   const int nr = loop_rows(rows), acc = accumulate ? 1 : 0;
   // Few outputs (a router's): a block's 8 warps on one, else a few blocks would read all of W one warp at a time
-  // (gpt-oss's router, 32 x 2880: 5.2 -> us a round's layer).  N alone decides, so a row's bits are the same in
-  // every row count.
+  // (gpt-oss's router, 32 x 2880: 32 blocks, where a warp an output makes 4).  N alone decides, so a row's bits are
+  // the same in every row count.
   const bool split = N <= 128;
   const dim3 grid(split ? N : ceil_div(N, kLoopLinearBlock / 32), ceil_div(rows, nr));
   auto launch = [&](const auto* w) {

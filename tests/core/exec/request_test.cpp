@@ -259,6 +259,7 @@ void special_spelling_across_modes(Engine& e) {
 
 // A reply format with no grammar (harmony's, gpt-oss's: replies unconstrained): a request that needs one (a tool
 // call required or forced, a JSON answer) is the request's fault, refused, where optional tools go unconstrained.
+// A call forced to a function not among the tools is refused for that, before the format is asked.
 void no_grammar_format(const std::string& model) {
   EngineOptions o;
   o.backend = "cpu_ref";
@@ -276,25 +277,30 @@ void no_grammar_format(const std::string& model) {
   rq.messages = {msg("user", "What is the weather in Paris?")};
   rq.tools = {ojson::parse(kWeather)};
   rq.gen.max_new_tokens = 4;
-  auto refused = [&](const Request& r, const std::string& what) {
+  auto refused = [&](const Request& r, const std::string& what, const std::string& why_expected) {
     RenderedChat rc;
     PreparedRequest p;
     std::string why;
     const bool ok = ready(e, s, r, &rc, &p, &why);
-    check(!ok && p.invalid && !why.empty(), "a harmony reply, " + what + ": refused, the request's fault (" + why + ")");
+    check(!ok && p.invalid && why == why_expected,
+          "a harmony reply, " + what + ": refused, the request's fault (" + why + ")");
   };
   Request required = rq;
   required.rules.tools = ReplyRules::kRequired;
-  refused(required, "a tool call required");
+  refused(required, "a tool call required", "this model's reply format cannot constrain a required tool call");
   Request forced = rq;
   forced.rules.tools = ReplyRules::kForced;
   forced.rules.forced = "get_weather";
-  refused(forced, "a tool call forced");
+  refused(forced, "a tool call forced", "this model's reply format cannot constrain a required tool call");
+  Request unknown = forced;
+  unknown.rules.forced = "get_time";
+  refused(unknown, "a call forced to a function not among the tools",
+          "tool_choice names the function 'get_time', which is not among the tools");
   Request json = rq;
   json.tools.clear();
   json.rules.json = true;
   json.rules.schema = ojson{{"type", "object"}};
-  refused(json, "a JSON answer");
+  refused(json, "a JSON answer", "this model's reply format cannot constrain a JSON answer");
   Request optional = rq;
   optional.rules.tools = ReplyRules::kAuto;
   RenderedChat rc;
@@ -393,6 +399,21 @@ int main(int argc, char** argv) {
   must.split_output = false;
   check(ready(e, s, must, &rc, &p, &err) && p.grammar && !p.parser,
         "tool_choice required: a grammar; output not split: no parser " + err);
+  // A call forced to a function the request does not offer, or required of a request with no tools, on a format
+  // whose grammars hold tool calls: the request's own fault, refused as that.
+  Request unknown = must;
+  unknown.rules.tools = ReplyRules::kForced;
+  unknown.rules.forced = "get_time";
+  const bool refused_unknown = !ready(e, s, unknown, &rc, &p, &err);  // before the message reads err
+  check(refused_unknown && p.invalid && !p.grammar &&
+            err == "tool_choice names the function 'get_time', which is not among the tools",
+        "a call forced to a function not among the tools: refused, the request's fault (" + err + ")");
+  Request toolless = must;
+  toolless.tools.clear();
+  const bool refused_toolless = !ready(e, s, toolless, &rc, &p, &err);
+  check(refused_toolless && p.invalid && !p.grammar &&
+            err == "tool_choice requires a tool call, but no tools are given",
+        "a call required with no tools: refused, the request's fault (" + err + ")");
 
   // The grammar compiled ahead (warm_request, the server's HTTP thread): the session's step finds it kept.  A tool
   // set not seen before compiles there.

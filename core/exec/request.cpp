@@ -5,6 +5,7 @@
 #include <memory>
 
 #include "core/os/os.h"
+#include "core/render/chat_json.h"
 
 namespace flyx {
 namespace {
@@ -315,11 +316,23 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
     gen.keep_checkpoint = gen.checkpoints.back();
   if (!rq.chat || gen.prefill_only) return true;
 
+  // A tool call required of a request with no tools, or forced to a function not among its tools: the request's own
+  // fault, whatever the format can constrain.
+  // In rules_from_openai's order: the forced function first, then whether there are tools at all.
+  const bool call = rq.rules.tools == ReplyRules::kRequired || rq.rules.tools == ReplyRules::kForced;
+  if (rq.rules.tools == ReplyRules::kForced && !has_tool(rq.tools, rq.rules.forced)) {
+    out->invalid = true;
+    return *err = "tool_choice names the function '" + rq.rules.forced + "', which is not among the tools", false;
+  }
+  if (call && rq.tools.empty()) {
+    out->invalid = true;
+    return *err = "tool_choice requires a tool call, but no tools are given", false;
+  }
   // The grammar the reply must match: tool calls in the format's syntax with
   // arguments that fit their schemas, tool_choice, a JSON answer (core/grammar).
   const std::string tag = e.chat().reply_grammar(rq.tools, reply_rules(rq), rc);
-  const bool must = rq.rules.tools == ReplyRules::kRequired || rq.rules.tools == ReplyRules::kForced || rq.rules.json;
-  if (tag.empty() && must) {  // the format has no grammar for it (harmony's replies), or the tools none to call
+  const bool must = call || rq.rules.json;
+  if (tag.empty() && must) {  // the format has no grammar for it: harmony's replies, a template without tool calls
     out->invalid = true;
     return *err = rq.rules.json ? "this model's reply format cannot constrain a JSON answer"
                                 : "this model's reply format cannot constrain a required tool call",

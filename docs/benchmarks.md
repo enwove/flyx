@@ -521,10 +521,10 @@ Against the exact path's distributions (`bench/quality/kld`, `--activations exac
 
 | `--activations` | KL | same top-1 |
 |---|---|---|
-| `q8` (the default) | 0.0086 | 95.9% |
-| `bf16` | 0.0078 | 95.6% |
-| `mxfp8` | 0.0174 | 92.5% |
-| `mxfp8/q8` | 0.0091 | 95.3% |
+| `q8` (the default) | 0.0072 | 95.3% |
+| `bf16` | 0.0080 | 96.1% |
+| `mxfp8` | 0.0199 | 92.0% |
+| `mxfp8/q8` | 0.0119 | 94.7% |
 
 With prompt lookup (`flyx bench` without `--no-spec`), `q8` decodes 2-13% faster still, every answer plain
 decoding's token for token.

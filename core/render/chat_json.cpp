@@ -383,8 +383,6 @@ bool tools_from_openai(const ojson& tools, std::vector<ojson>* out, std::string*
   return true;
 }
 
-namespace {
-
 bool has_tool(const std::vector<ojson>& tools, const std::string& name) {
   for (const auto& t : tools) {
     const ojson& f = t.contains("function") && t["function"].is_object() ? t["function"] : t;
@@ -392,6 +390,8 @@ bool has_tool(const std::vector<ojson>& tools, const std::string& name) {
   }
   return false;
 }
+
+namespace {
 
 std::string responses_function_name(const std::string& scope, const std::string& name) {
   return scope.empty() ? name : scope + "." + name;
