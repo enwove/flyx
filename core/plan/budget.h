@@ -117,6 +117,10 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
              int min_ctx, const KvTiers& tiers, ResourceLedger* ledger, Budget* out, std::string* err,
              bool longest = false);
 
+// Rebill a wider prefill plan against the loaded weights and the already chosen layout.
+bool refit_workspace(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, uint64_t sessions,
+                     uint64_t host_room, ResourceLedger* ledger, Budget* out);
+
 // What holds the GPU besides the model, in words ("other programs and the driver hold 3.77 GB of its 17.09 GB,
 // flyx's own runtime 0.54 GB"); "" when nothing does or the backend reports no memory.
 std::string held_note(const GpuHeld& h);

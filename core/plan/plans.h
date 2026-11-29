@@ -74,6 +74,9 @@ inline const std::vector<int>& draft_tree_widths() {
   return w;
 }
 
+int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
+                  flyx_plan** out);
+
 // The prefill plan and the round plans: plain decoding and, for every drafter,
 // the draft counts the model names for it (Model::draft_widths), or with
 // `fixed_width` >= 0 only that many drafts (at most a drafter's widest; 0:

@@ -274,6 +274,7 @@ class Engine {
   int prefill_align() const { return prefill_align_; }
   // Rows per prefill pass: the option, as a multiple of prefill_align().
   int prefill_chunk() const { return prefill_chunk_; }
+  int prefill_end(int pos, int tokens, int next_cut) const;
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left
   const std::vector<int32_t>& eos() const { return eos_; }
@@ -321,6 +322,7 @@ class Engine {
   // plans freed to be lowered again; false when nothing is left to give.
   bool give_back();
   bool plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx, std::string* err);
+  bool widen_mapped_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows);
   void log_memory_plan(int asked_ctx) const;
 
   EngineOptions opt_;
@@ -335,6 +337,7 @@ class Engine {
   std::unique_ptr<interfaces::Model> model_;          // the file as blocks, with the drafters in use
   flyx_bmodel* bm_ = nullptr;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
+  int unmerged_chunk_ = 0;  // Original automatic chunk when mapped passes share a larger workspace.
   int prefill_cap_ = 0;  // the elastic load's cap on prefill passes of an automatic size (0: none)
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have

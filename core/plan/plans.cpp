@@ -33,12 +33,17 @@ void Plans::free(const flyx_backend_api* api) {
   vision = nullptr;
 }
 
+int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
+                  flyx_plan** out) {
+  auto pre = model.prefill_program();
+  flyx_program pp{FLYX_PHASE_PREFILL, 0, rows, static_cast<int32_t>(pre.size()), pre.data()};
+  return api->lower(bm, &pp, out);
+}
+
 bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int prefill_chunk,
            int fixed_width, bool given, bool draft_trees, Plans* out, std::string* err, bool adaptive) {
   out->oom = false;
-  auto pre = model.prefill_program();
-  flyx_program pp{FLYX_PHASE_PREFILL, 0, prefill_chunk, static_cast<int32_t>(pre.size()), pre.data()};
-  if (const int rc = api->lower(bm, &pp, &out->prefill); rc != 0) {
+  if (const int rc = lower_prefill(api, bm, model, prefill_chunk, &out->prefill); rc != 0) {
     out->oom = rc == FLYX_ERR_OOM;
     *err = std::string("lower prefill: ") + api->last_error();
     return false;

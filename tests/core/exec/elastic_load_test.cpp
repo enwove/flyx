@@ -44,6 +44,7 @@ bool g_non_vram_error = false;
 bool g_generic_rc_with_vram_text = false;
 int g_open_calls = 0;
 bool g_expert_caps = false, g_layer_caps = false;
+bool g_mapped_experts = false;
 bool g_cpu_experts = false;  // a split of fewer than every expert takes the CPU's arithmetic (cpu_experts)
 uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
@@ -119,6 +120,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->dense_layers = g_layer_caps ? 8 : 0;
     out->weights_bytes = g_target_bytes + draft_b + uint64_t(kept) * g_expert_bytes;
     out->offload_pageable_bytes = uint64_t(8 - kept) * g_expert_bytes;
+    if (g_mapped_experts) out->offload_pinned_bytes = out->offload_pageable_bytes;
     out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
   }
   out->target_kv_bytes_per_position = g_kv_row_bytes;
@@ -286,7 +288,7 @@ void reset_hooks() {
   g_generic_rc_with_vram_text = false;
   g_open_calls = 0;
   g_expert_caps = g_layer_caps = false;
-  g_cpu_experts = false;
+  g_mapped_experts = g_cpu_experts = false;
   g_allocator_experts = -1;
   g_allocator_experts_plain = -1;
   g_refused_experts.clear();
@@ -378,6 +380,42 @@ int main(int argc, char** argv) {
     if (!plain.load(model, eo, &err)) { check(false, err); return 1; }
     ref_tokens = tokens(plain);
     check(ref_tokens.size() == 12, "plain reference generated 12 tokens");
+  }
+
+  // The ordinary load chooses the placement first. Spare room can buy a wider pass.
+  for (int trial = 0; trial < 5; ++trial) {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = true;
+    g_total_vram = 16ull << 30;
+    g_free_vram = (trial == 1 ? 11ull : 15ull) << 30;
+    g_session_bytes = 1ull << 30;
+    if (trial == 2 || trial == 4) {
+      g_refusal = Refusal::size;
+      g_size_max_rows = trial == 2 ? 1024 : 2048;
+    }
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.gpu_experts = 3;
+    eo.speculative = false;
+    eo.elastic_load = false;
+    if (trial == 3) eo.prefill_chunk = 1024;
+    Engine e;
+    if (!e.load(model, eo, &err, 1)) { check(false, err); return 1; }
+    if (trial == 0) {
+      check(e.prefill_end(0, 2897, 2897) == 2897 && e.prefill_end(0, 2065, 2065) == 2065,
+            "mapped passes combine long tails, including 17 rows");
+      check(e.prefill_end(0, 2049, 2049) == 2048 && e.prefill_end(2048, 2049, 2049) == 2049 &&
+                e.prefill_end(0, 2064, 2064) == 2048,
+            "mapped passes never absorb 1-to-16-row tails");
+      check(e.prefill_end(0, 3000, 1032) == 1024 && e.prefill_end(0, 3000, 2000) == 2048,
+            "checkpoint cuts retain their original arithmetic at either side of a chunk boundary");
+    }
+    constexpr int rows[] = {4096, 2048, 1024, 1024, 2048};
+    constexpr int opens[] = {1, 1, 3, 1, 2};
+    check(e.prefill_chunk() == rows[trial] && g_used_experts == 4 && e.options().max_ctx == 4096 &&
+              g_open_calls == opens[trial],
+          "mapped prefill fits spare workspace or restores the original pass at the same residency");
   }
 
   for (bool experts : {false, true}) {

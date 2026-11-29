@@ -254,7 +254,7 @@ bool Generation::prefill() {
   }
   const int align = e_->prefill_align();
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
-  int end = std::min(pos_ / align * align + e_->prefill_chunk(), n_);
+  int end = e_->prefill_end(pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
   // A cut the pass crosses needs no pass of its own: the backend keeps the state there (checkpoint() gives it, the
   // bits a pass ending there gives), and the pass goes on to its end; the last multiple of the alignment it crosses,
   // or any one where the backend takes prefill_snapshot.  A short prompt cut at its last message boundary took two

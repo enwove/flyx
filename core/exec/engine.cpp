@@ -474,6 +474,54 @@ int Engine::auto_prefill_chunk() const {
   return free_gb >= 16 ? 4096 : free_gb >= 8 ? 2048 : 1024;
 }
 
+// Spend only the room left after placing the experts, K/V and the sessions the load planned.
+bool Engine::widen_mapped_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows) {
+  flyx_seq_size before{};
+  if (!budget_.workspace.bytes() || api_->seq_size(bm_, &budget_.layout, &before) != 0 || !before.device) return true;
+  auto host = tiers;
+  if (host.ram == 0) host.ram = -1;  // Even an all-device K/V can have compulsory host checkpoints.
+  const uint64_t host_room = plan::host_budget(host);
+  uint64_t sessions = std::min<uint64_t>(session_limit > 0 ? session_limit : 2,
+                                         budget_.sessions_room / before.device);
+  if (before.host) sessions = std::min(sessions, host_room / before.host);
+  if (!sessions) return true;
+  const uint64_t spare = budget_.sessions_room - sessions * before.device;
+  // Use the same upper bound as the automatic pass size. Start from the observed scratch per row,
+  // then verify the actual workspace and sequence bills with the unchanged layout.
+  int rows = std::min(opt_.max_ctx, retry_rows ? retry_rows : 4096) / prefill_align_ * prefill_align_;
+  while (rows > prefill_chunk_ &&
+         double(rows - prefill_chunk_) / prefill_chunk_ > double(spare) / budget_.workspace.bytes())
+    rows = (rows / 2) / prefill_align_ * prefill_align_;
+  if (rows <= prefill_chunk_) return true;
+  retry_rows = (rows / 2) / prefill_align_ * prefill_align_;
+  flyx_plan* wide = nullptr;
+  if (plan::lower_prefill(api_, bm_, *model_, rows, &wide) != 0) return false;
+  if (!plan::refit_workspace(api_, bm_, tiers, sessions, host_room, &ledger_, &budget_)) {
+    api_->plan_free(wide);
+    return false;
+  }
+  api_->plan_free(plans_.prefill);
+  plans_.prefill = wide;
+  unmerged_chunk_ = prefill_chunk_;
+  prefill_chunk_ = rows;
+  return true;
+}
+
+int Engine::prefill_end(int pos, int tokens, int next_cut) const {
+  const int start = pos / prefill_align_ * prefill_align_;
+  const int limit = start + std::min(prefill_chunk_, tokens - start);
+  if (!unmerged_chunk_) return limit;
+  int end = start + std::min(unmerged_chunk_, tokens - start);
+  // Class K covers passes longer than a round. Preserve each original short tail, including
+  // one created by a checkpoint or a reused prefix. Only the last joined pass can contain a cut.
+  while (end - pos > FLYX_MAX_ROWS && end < limit && end < next_cut) {
+    const int next = end + std::min(unmerged_chunk_, tokens - end);
+    if (next > limit || std::min(next, next_cut) - end <= FLYX_MAX_ROWS) break;
+    end = next;
+  }
+  return end;
+}
+
 bool Engine::give_back() {
   const uint64_t freed = api_->trim ? api_->trim(bm_, 1) : 0;
   given_back_ += freed;
@@ -655,7 +703,7 @@ void Engine::log_memory_plan(int asked_ctx) const {
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
   opt_ = opt;
   load_adjustments_.clear();
-  prefill_cap_ = 0;
+  unmerged_chunk_ = prefill_cap_ = 0;
   active_draft_weights_.clear();
   apply_environment(&opt_);
   interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
@@ -1156,6 +1204,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     }
   }
   t[4] = os::now_ms();
+  int retry_wide_rows = 0;
 
   int asked_ctx = 0;
   for (;;) {
@@ -1181,6 +1230,16 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     std::string attempt_err;
     bool ok = true;
     bool oom = false;
+    bool mapped_prefill = false;
+    if (!opt_.prefill_chunk && (!prefill_cap_ || retry_wide_rows > prefill_cap_) && probe != Probe::plain &&
+        resident_experts >= 0) {
+      // Probe before open: the load estimate tests its host backing against available pinned RAM.
+      flyx_load_estimate est{};
+      uint64_t free = 0, total = 0;
+      query_vram(&free, &total);
+      mapped_prefill = query_estimate(free, total, &est) && resident_experts < est.experts_per_layer &&
+                       est.offload_pinned_bytes && !est.cpu_experts;
+    }
     bool opened = false;  // the weights fit: what ran short came after them
     if (const int rc = api_->open(&model_->desc(), &oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
@@ -1226,6 +1285,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       model_ = std::move(drafter_model);
       resident_layers = before_probe->resident_layers;
       prefill_cap_ = before_probe->prefill_cap;
+      retry_wide_rows = 0;
       ple_placement = before_probe->ple_placement;
       vdev = before_probe->vdev;
       opt_.vision_device = before_probe->vision_device;
@@ -1236,9 +1296,18 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       session_host_least = 0;  // the drafter's session, from its own first attempt
       continue;
     }
+    bool retry_prefill = false;
+    if (ok && mapped_prefill && asked_ctx == opt_.max_ctx && prefill_chunk_ < std::min(opt_.max_ctx, 4096) &&
+        !widen_mapped_prefill(attempt_tiers, session_limit, retry_wide_rows)) {
+      // A wider plan can replace the backend's shared scratch even when lowering fails.
+      // Reopen at the proven size and placement. If an intermediate pass remains, check its exact bill too.
+      prefill_cap_ = prefill_chunk_;
+      retry_prefill = true;
+      ok = false;
+    }
     if (ok) break;
 
-    if (!opt_.elastic_load || !oom) {
+    if (!retry_prefill && (!opt_.elastic_load || !oom)) {
       if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
       *err = attempt_err;
       return false;
@@ -1261,6 +1330,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     budget_ = plan::Budget{};
     ledger_.set_budget(0);
 
+    if (retry_prefill) continue;
+    retry_wide_rows = 0;
     if (ple && ple_placement == FLYX_PLE_AUTO && oo.ple_placement == FLYX_PLE_GPU) {
       ahead.stop();
       // Off the device: the backend's placement for no free VRAM where it gives one (its host room leaves the
@@ -1367,6 +1438,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     return false;
   }
   wanted_ctx_ = asked_ctx;
+  if (opt_.verbose)
+    log::info("flyx: prefill passes of %d rows, %.1f MiB shared workspace", prefill_chunk_,
+              double(budget_.workspace.bytes()) / (1 << 20));
   log_memory_plan(asked_ctx);
   if (!load_adjustments_.empty()) {
     log::warn("flyx: adjusted load for available VRAM:");

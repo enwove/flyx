@@ -428,6 +428,25 @@ std::string format_oom_error(const TierPlacer& placer, const flyx_memory_info& m
 
 }  // namespace
 
+bool refit_workspace(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, uint64_t sessions,
+                     uint64_t host_room, ResourceLedger* ledger, Budget* out) {
+  flyx_seq_size size{};
+  if (!sessions || api->seq_size(bm, &out->layout, &size) != 0 || size.host_mapped > size.host) return false;
+  if (size.host > host_room / sessions || !device_bytes(api, bm, out->layout.max_ctx, tiers, &out->whole_bytes))
+    return false;
+  flyx_memory_info mi{};
+  uint64_t reserve = 0;
+  std::string err;
+  out->weights.release();
+  out->workspace.release();
+  if (!init_device_budget(api, bm, tiers, false, false, ledger, out, &mi, &reserve, &err) || !mi.total ||
+      size.device > out->sessions_room / sessions) return false;
+  out->session_bytes = size.device;
+  out->session_host_bytes = size.host;
+  out->session_host_mapped = size.host_mapped;
+  return true;
+}
+
 SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, const SessionPlan& full, int capacity,
                               uint64_t device_room, uint64_t host_room) {
   if (capacity <= 0 || capacity >= full.layout.max_ctx) return full;
