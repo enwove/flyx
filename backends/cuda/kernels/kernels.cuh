@@ -18,6 +18,7 @@
 #include <string>
 
 #include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/kernels/hybrid_mailbox.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::cuda {
@@ -2043,6 +2044,55 @@ void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, 
                  int* copy_slot, cudaStream_t st);
 // Expert ids[p]'s planes to copy copy_slot[p] of the planes' targets, for each p with copy_slot[p] >= 0.
 void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st);
+// Bytes from one expert page to another, copied by a kernel: once the CPU's workers may read a host-located page
+// (grant_host_reads), the driver can take a cudaMemcpy that touches it for a CPU copy and fault writing device memory.
+void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st);
+
+// ---- hybrid cold experts (hybrid.cu, weight-offload.md) ----------------------------------------------------------
+// A round of up to kHybridMaxRows rows hands the gate|up of some of its host-resident experts to the CPU through a
+// sequence's mailbox: hybrid_publish picks them and rings, the GPU's gate|up GEMM runs on ids_out (their pairs -1),
+// hybrid_wait takes the CPU's answer or, past wait_us, gives up on it, and hybrid_finish writes those pairs' gate|up
+// (the CPU's sums, or its own) where the GEMM writes the others'.
+constexpr int kHybridPublishPairs = 256;  // a round's pairs a publish takes: its block's threads
+struct HybridPublish {
+  const int* slots = nullptr;   // the round's pairs' expert slots (moe_idx), rows * top_k
+  const int* ids = nullptr;     // the gate|up GEMM's expert ids for them (the slots, or gather_plan's)
+  const int* copies = nullptr;  // gather_plan's copy slots (null: no gather)
+  int rows = 0, top_k = 0, experts = 0;
+  const uint8_t* cpu_ok = nullptr;  // [experts] by slot: the CPU can read the expert's gate|up pages
+  HybridTake take;  // how many of a visit's candidates the CPU takes, by their count
+  const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
+  const float* q8_d = nullptr;
+  int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type
+  const uint8_t* payload = nullptr;   // the gate|up weights (ExpertMat::blk) and an expert's bytes and scales in them
+  const uint16_t* scales = nullptr;
+  size_t expert_payload = 0, expert_scales = 0;
+  const float* gains = nullptr;       // ExpertMat::rs
+  HybridMailbox* box = nullptr;       // the sequence's mailbox (mapped host memory)
+  uint32_t box_K = 0, box_N = 0;      // the widest layer it takes
+  HybridVisit* visit = nullptr;
+  int* ids_out = nullptr;
+  int* copies_out = nullptr;          // gather_plan's copy slots without the CPU's (with copies)
+};
+void hybrid_publish(const HybridPublish& a, cudaStream_t st);
+void hybrid_wait(const HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st);
+struct HybridFinish {
+  const HybridMailbox* box = nullptr;
+  const HybridVisit* visit = nullptr;
+  const int8_t* q8_a = nullptr;  // the round's staged inputs, for the pairs the GPU computes itself
+  const float* q8_d = nullptr;
+  const float* q8_s = nullptr;
+  const uint8_t* W = nullptr;    // the gate|up weights (ExpertMat::blk.data, .scales, .rs)
+  const uint16_t* D = nullptr;
+  const float* RS = nullptr;
+  int N = 0, I = 0, K = 0, top_k = 0;
+  float situ_beta = 0.f, situ_linear_beta = 0.f;
+  float* out = nullptr;          // as the gate|up GEMM writes: fused moe_act (or act_bf16), else the raw rows
+  int ld_out = 0;
+  bf16* act_bf16 = nullptr;
+};
+// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the CPU computes (cpu_gate_up_type).
+void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
 
 void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident, const float* weights,
                     int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st);

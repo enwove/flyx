@@ -583,6 +583,8 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   try {
     build_seq(m, layout->max_ctx, s.get());
     if (m->offload && !capture_only) m->offload->on_session_open(m, s->st);
+    if (auto* pool = m->offload && !capture_only ? m->offload->hybrid() : nullptr; pool && s->own.hybrid_box)
+      pool->add(s->own.hybrid_box);
   } catch (const OutOfDeviceMemory& e) {
     return fail_oom(std::string("seq_new: ") + e.what());
   } catch (const std::exception& e) {
@@ -1512,6 +1514,27 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
                              ? m->offload->mapped_experts().planned_rows()
                              : 0;
   alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
+  if (m->offload && m->offload->hybrid() && m->need.moe_topk > 0) {
+    // The hybrid cold experts' mailbox (mapped host memory, counted with the session's host bytes) and records.
+    auto& experts = m->offload->mapped_experts();
+    HybridMailbox layout{};
+    const size_t bytes = hybrid_mailbox_layout(experts.hybrid_K(), experts.hybrid_N(), &layout);
+    auto* box = reinterpret_cast<HybridMailbox*>(s->host_alloc<uint8_t>(bytes));
+    s->own.hybrid_visit = s->alloc<HybridVisit>(1);
+    const int pairs = FLYX_MAX_ROWS * m->need.moe_topk;
+    s->own.hybrid_ids = s->alloc<int>(size_t(pairs));
+    s->own.hybrid_copy = s->alloc<int>(size_t(pairs));
+    if (!s->dry) {
+      void* device = nullptr;
+      CK(cudaHostGetDevicePointer(&device, box, 0));
+      if (device != box) throw std::runtime_error("hybrid cold experts: mapped host memory at another device address");
+      box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+      box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
+      box->doorbell = box->ticket = 0;
+      CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));
+      s->own.hybrid_box = box;
+    }
+  }
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
   if (m->wide_rows > FLYX_MAX_ROWS) s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});

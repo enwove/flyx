@@ -5,6 +5,9 @@
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
+
+#include <thread>
 
 namespace flyx::optest {
 namespace {
@@ -106,9 +109,203 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
     if (p) CK(cudaFree(p));
 }
 
+// A round's GPU side with the CPU's workers (hybrid.cu, hybrid_pool.cpp) against the round's own gate|up GEMM: the
+// experts' pages are host memory, hybrid_publish hands the workers half the candidates, the GEMM takes the other
+// pairs, and hybrid_wait and hybrid_finish land the CPU's; the activations (fused) or the raw rows bit for bit, for
+// every way the CPU's part can end: answered in time; refused (pages not marked readable); late (no worker serves the
+// mailbox: the wait runs out and the GPU computes them); busy (a generation still unanswered: the GPU takes them all);
+// and two mailboxes on two streams the same workers serve at once.
+enum class HybridMode { in_time, refused, late, busy, two };
+
+struct HybridBox {
+  HybridMailbox* box = nullptr;
+  HybridVisit* visit = nullptr;
+  int* ids = nullptr;
+  float* out = nullptr;
+  MoeScratch sc{};  // the staged inputs shared, the grouping its own (two streams at once)
+};
+
+void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
+  constexpr int E = 8, top_k = 2, K = 512, I = 64, N = 2 * I;
+  const int M = R * top_k, ldx = K, ld = fused ? I : N, N_work = fused ? I : N;
+  const BlockType& bt = block_type(dtype);
+  seed("hybrid_round", dtype, R, int(fused), int(mode));
+  std::vector<int> ids(static_cast<size_t>(M), 0);
+  for (int r = 0; r < R; ++r) {
+    const int a = int(rng() % E), b = (a + 1 + int(rng() % (E - 1))) % E;
+    ids[size_t(r) * top_k] = a, ids[size_t(r) * top_k + 1] = b;
+  }
+  int* eidx = dev<int>(ids.size());
+  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  float* x = up(randv(size_t(R) * ldx, 0.25));
+  float* rs = up({0.75, 1.125, 0.5, 1.5, 0.625, 1.25, 0.875, 1.0});
+  ExpertMat w{};
+  w.n_experts = E;
+  w.N = N;
+  w.rs = rs;
+  w.blk = up_blocks(dtype, random_blocks(bt, size_t(E) * N * (K / 256)), E * N, true);  // host pages
+  w.blk.q8 = true;
+  MoeScratch sc{};
+  sc.chunk_rows = R;
+  sc.max_experts = E;
+  sc.max_top_k = top_k;
+  sc.pairs = dev<int>(ids.size());
+  sc.tasks = dev<MoeTask>(ids.size());
+  sc.n_tasks = dev<int>(1);
+  sc.stage_elems = size_t(M) * K;
+  sc.q8_a = dev<int8_t>(sc.stage_elems);
+  sc.q8_d = dev<float>(sc.stage_elems / 32);
+  sc.q8_s = dev<float>(sc.stage_elems / 16);
+  const float beta = 6.f, lb = 8.f;
+  float* want_d = dev<float>(size_t(M) * ld);
+  moe_stage_q8(x, ldx, K, R, sc, false, TL.st);
+  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, beta, lb, fused, want_d, ld, &sc, TL, true);
+  CK(cudaDeviceSynchronize());
+  const auto want = fetch(want_d, size_t(M) * ld);
+
+  const int stride = cpu_gate_up_stride(dtype), blocks = K / 256;
+  const size_t payload_bytes = size_t(E) * N * blocks * stride, scale_bytes = size_t(E) * N * blocks * 2;
+  HybridPool pool(2, cpu_gate_up_isa());
+  constexpr size_t kPage = 4096;
+  for (auto [base, bytes] : {std::pair{static_cast<const uint8_t*>(w.blk.data), payload_bytes},
+                             std::pair{reinterpret_cast<const uint8_t*>(w.blk.scales), scale_bytes}}) {
+    const size_t pages = (bytes + kPage - 1) / kPage;
+    pool.add_plane(base, pages, kPage);
+    for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, mode != HybridMode::refused);
+  }
+  uint8_t* cpu_ok = dev<uint8_t>(E);
+  CK(cudaMemset(cpu_ok, 1, E));
+  HybridMailbox layout{};
+  const size_t box_bytes = hybrid_mailbox_layout(K, N, &layout);
+  const int boxes = mode == HybridMode::two ? 2 : 1;
+  std::vector<HybridBox> hb(static_cast<size_t>(boxes));
+  std::vector<cudaStream_t> streams(size_t(boxes), TL.st);
+  for (int i = 0; i < boxes; ++i) {
+    void* p = nullptr;
+    CK(cudaHostAlloc(&p, box_bytes, cudaHostAllocMapped));
+    std::memset(p, 0, box_bytes);
+    auto* box = static_cast<HybridMailbox*>(p);
+    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+    box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
+    hb[size_t(i)].box = box;
+    hb[size_t(i)].visit = dev<HybridVisit>(1);
+    CK(cudaMemset(hb[size_t(i)].visit, 0, sizeof(HybridVisit)));
+    hb[size_t(i)].ids = dev<int>(ids.size());
+    hb[size_t(i)].out = dev<float>(size_t(M) * ld);
+    hb[size_t(i)].sc = sc;
+    hb[size_t(i)].sc.pairs = dev<int>(ids.size());
+    hb[size_t(i)].sc.tasks = dev<MoeTask>(ids.size());
+    hb[size_t(i)].sc.n_tasks = dev<int>(1);
+    CK(cudaMemset(hb[size_t(i)].out, 0xff, size_t(M) * ld * sizeof(float)));
+    if (mode != HybridMode::late) pool.add(box);
+    if (mode == HybridMode::busy) {
+      const uint32_t gen = 5;
+      CK(cudaMemcpy(&hb[size_t(i)].visit->gen, &gen, sizeof(gen), cudaMemcpyHostToDevice));
+    }
+    if (mode == HybridMode::two) CK(cudaStreamCreateWithFlags(&streams[size_t(i)], cudaStreamNonBlocking));
+  }
+  pool.wake();
+  const int wait_us = mode == HybridMode::late ? 300 : 200000;
+  for (int i = 0; i < boxes; ++i) {
+    const HybridBox& b = hb[size_t(i)];
+    Launch L = TL;
+    L.st = streams[size_t(i)];
+    HybridPublish a;
+    a.slots = eidx;
+    a.ids = eidx;
+    a.rows = R;
+    a.top_k = top_k;
+    a.experts = E;
+    a.cpu_ok = cpu_ok;
+    a.take = hybrid_share_take(500);
+    a.q8_a = sc.q8_a;
+    a.q8_d = sc.q8_d;
+    a.K = K;
+    a.N = N;
+    a.dtype = dtype;
+    a.payload = w.blk.data;
+    a.scales = w.blk.scales;
+    a.expert_payload = size_t(N) * blocks * stride;
+    a.expert_scales = size_t(N) * blocks;
+    a.gains = rs;
+    a.box = b.box;
+    a.box_K = layout.K_max;
+    a.box_N = layout.N_max;
+    a.visit = b.visit;
+    a.ids_out = b.ids;
+    hybrid_publish(a, L.st);
+    moe_bank_gate_up(x, ldx, w, b.ids, R, top_k, I, K, beta, lb, fused, b.out, ld, &b.sc, L, true, nullptr,
+                     R > 1 ? BankRange{0, E} : BankRange{});
+    hybrid_wait(b.box, b.visit, wait_us, L.st);
+    HybridFinish f;
+    f.box = b.box;
+    f.visit = b.visit;
+    f.q8_a = sc.q8_a;
+    f.q8_d = sc.q8_d;
+    f.q8_s = sc.q8_s;
+    f.W = w.blk.data;
+    f.D = w.blk.scales;
+    f.RS = rs;
+    f.N = N;
+    f.I = I;
+    f.K = K;
+    f.top_k = top_k;
+    f.situ_beta = beta;
+    f.situ_linear_beta = lb;
+    f.out = b.out;
+    f.ld_out = ld;
+    hybrid_finish(f, dtype, fused, M, L.st);
+  }
+  CK(cudaDeviceSynchronize());
+  const char* names[] = {"in time", "refused", "late", "busy", "two mailboxes"};
+  for (int i = 0; i < boxes; ++i) {
+    const auto got = fetch(hb[size_t(i)].out, size_t(M) * ld);
+    HybridVisit v{};
+    CK(cudaMemcpy(&v, hb[size_t(i)].visit, sizeof(v), cudaMemcpyDeviceToHost));
+    bool same = true;
+    for (int p = 0; p < M; ++p)
+      same &= std::memcmp(&got[size_t(p) * ld], &want[size_t(p) * ld], size_t(N_work) * sizeof(float)) == 0;
+    const bool handed = v.count > 0;
+    const bool state = mode == HybridMode::busy ? !handed
+                       : mode == HybridMode::in_time || mode == HybridMode::two ? handed && !v.late
+                                                                               : handed && v.late;
+    check(same && state, std::string("hybrid round ") + bt.name + " R=" + std::to_string(R) +
+                             (fused ? " fused " : " raw ") + names[int(mode)] + ": the round's bits (CPU pairs " +
+                             std::to_string(v.count) + ", late " + std::to_string(v.late) + ")");
+  }
+  for (int i = 0; i < boxes; ++i) {
+    pool.remove(hb[size_t(i)].box);
+    CK(cudaFreeHost(hb[size_t(i)].box));
+    const HybridBox& b = hb[size_t(i)];
+    for (void* p : std::initializer_list<void*>{b.visit, b.ids, b.out, b.sc.pairs, b.sc.tasks, b.sc.n_tasks})
+      CK(cudaFree(p));
+    if (mode == HybridMode::two) CK(cudaStreamDestroy(streams[size_t(i)]));
+  }
+  for (void* p : std::initializer_list<void*>{eidx, x, rs, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
+                                              want_d, cpu_ok})
+    if (p) CK(cudaFree(p));
+  CK(cudaFreeHost(const_cast<uint8_t*>(w.blk.data)));
+  CK(cudaFreeHost(const_cast<uint16_t*>(w.blk.scales)));
+}
+
 }  // namespace
 
 void test_hybrid_gate_up() {
+  // How many candidates the CPU takes: a table by their count (a share's, or as measured), at most kHybridMaxJobs; a
+  // round is recorded with the hybrid only where its table hands the CPU any.
+  {
+    const HybridTake half = hybrid_share_take(500), none = hybrid_share_take(0), all = hybrid_share_take(1000);
+    check(hybrid_take(8, half) == 4 && hybrid_take(3, hybrid_share_take(250)) == 1 && hybrid_take(64, all) == kHybridMaxJobs &&
+              hybrid_take(8, none) == 0 && hybrid_take(1000, half) == kHybridMaxJobs && hybrid_take(-1, half) == 0,
+          "hybrid_take: a share of the candidates, at most kHybridMaxJobs");
+    HybridTake measured;
+    measured.k[6] = 1;
+    measured.k[12] = 2;
+    check(hybrid_take(6, measured) == 1 && hybrid_take(7, measured) == 0 && hybrid_take(12, measured) == 2 &&
+              !hybrid_takes_any(measured, 5) && hybrid_takes_any(measured, 6) && hybrid_takes_any(measured, 200) &&
+              !hybrid_takes_any(none, 128) && hybrid_takes_any(half, 1),
+          "hybrid_take: a measured table, and whether a round can hand over any");
+  }
   for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
                     FLYX_DT_GGML_IQ3_XXS}) {
     // K=256: 8 groups, 24 lanes idle; 2304: 72 groups (a last round of 8); 4352: 136 (two rounds and 8).
@@ -117,6 +314,12 @@ void test_hybrid_gate_up() {
     hybrid_case(dtype, 2304, 35, 4, true);
     hybrid_case(dtype, 4352, 9, 16, true);
   }
+  for (int dtype : {FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ3_XXS})
+    for (int R : {1, 4})
+      for (bool fused : {true, false})
+        for (HybridMode mode : {HybridMode::in_time, HybridMode::refused, HybridMode::late, HybridMode::busy,
+                                HybridMode::two})
+          hybrid_round_case(dtype, R, fused, mode);
 }
 
 }  // namespace flyx::optest

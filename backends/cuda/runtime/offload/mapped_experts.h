@@ -4,6 +4,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/staging_ring.h"
 
 #include <array>
@@ -30,6 +31,18 @@ struct MappedExpertPair {
   const uint8_t* resident = nullptr;
   int stage_min_rows = INT_MAX;
   class ExpertAddressSpace* owner = nullptr;
+  std::pair<int, int> weights{-1, -1};  // the gate|up and down weights
+  int hidden = 0, top_k = 0;  // the block's; the hybrid's calibration routes its visits
+  // The hybrid cold experts (expert_hybrid, weight-offload.md): [n_experts] by physical slot, the CPU's workers can
+  // read every page of the expert's gate|up (ExpertAddressSpace::cpu_readable); null where this layer hands the CPU
+  // none.  How many of a visit's candidates the CPU takes, by their count: for rounds of fewer than four rows and of
+  // four or more (hybrid_take_for), measured at load or a share (option expert_hybrid_share).
+  const uint8_t* cpu_ok = nullptr;
+  HybridTake hybrid_take[2];
+  const HybridTake& hybrid_take_for(int rows) const { return hybrid_take[rows >= kHybridTakeWideRows]; }
+  // The gate|up block scales the CPU reads: the mapped plane, or a host copy of a plane small enough to sit in device
+  // memory (ExpertAddressSpace::allocate; scales never change).
+  const uint16_t* cpu_scales = nullptr;
 };
 
 class ExpertAddressSpace {
@@ -50,6 +63,13 @@ public:
   void finish_prompt(cudaStream_t stream);
   void close(const flyx_seq* seq) noexcept;
   void report(FILE* out) const;
+  // After the load's placement: the CPU's workers, the host reads of the pages they take and the share of the
+  // experts they take, where option expert_hybrid asks for them and a layer's gate|up type has the CPU kernel.
+  void start_hybrid(flyx_bmodel* model);
+  HybridPool* hybrid() { return hybrid_.get(); }
+  // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
+  int hybrid_K() const { return hybrid_K_; }
+  int hybrid_N() const { return hybrid_N_; }
 
 private:
   struct Plane {
@@ -58,6 +78,7 @@ private:
     size_t stride = 0;
     uint8_t* data = nullptr;
     std::vector<uint8_t> hot;
+    bool host_reads = false;  // its host pages readable by the CPU (start_hybrid, promote)
   };
   struct Histogram {
     explicit Histogram(size_t n) : order(n), decode(n), recorded(n), heat(n), unsaved(n) {}
@@ -70,8 +91,14 @@ private:
     std::atomic<bool> gather{false};
     int top_k = 0;
     uint8_t* resident = nullptr;  // resident() by physical slot on the device, for the round gathers
+    uint8_t* cpu_ok = nullptr;    // cpu_readable() by physical slot on the device (hybrid layers)
   };
   bool resident(std::pair<int, int> pair, size_t slot) const;
+  bool cpu_readable(const MappedExpertPair& layer, size_t slot) const;
+  // Every page of the slot's gate|up payload on the device.
+  bool device_resident(const MappedExpertPair& layer, size_t slot) const;
+  // The CPU's take on the layer for rounds of `rows` rows, measured (mapped_experts.cpp); note: what it measured.
+  HybridTake calibrate_take(flyx_bmodel* model, const MappedExpertPair& layer, int rows, std::string* note);
   void publish_residency(std::pair<int, int> pair, Histogram& h) const;
   bool record_decode(Histogram& h);
   void observe(bool between_requests = false);
@@ -97,5 +124,16 @@ private:
   std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   std::mutex mutex_;
   std::atomic<int> max_rows_{0};
+  std::unique_ptr<HybridPool> hybrid_;
+  // Host copies of small scale planes in device memory, for the CPU's workers: rank_experts moves experts between
+  // slots in them too, so promote takes them again before the workers resume.
+  struct ScaleCopy {
+    const uint8_t* device = nullptr;
+    size_t bytes = 0;
+    std::vector<uint16_t> host;
+  };
+  std::deque<ScaleCopy> scale_copies_;
+  void refresh_scale_copies() noexcept;
+  int hybrid_K_ = 0, hybrid_N_ = 0;
 };
 } // namespace flyx::cuda

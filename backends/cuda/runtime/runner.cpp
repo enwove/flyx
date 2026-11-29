@@ -1790,6 +1790,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (const int rc = validate_round(p, s, g)) return rc;
+  if (s->m->offload) s->m->offload->hybrid_wake();  // its MoE layers may ring the CPU's workers
   return submit_round(p, s, g);
 }
 

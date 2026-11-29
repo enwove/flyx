@@ -201,6 +201,10 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 | `expert_global` | `0` or `1` | 0 | Pool expert counts across physical layers with the same expert count. |
 | `expert_prefill_min` | nonnegative integer | GPU table, otherwise one routed slot per expert | Minimum prompt rows for streamed expert banks. A pass of more than 16 rows streams whatever the value, so its rows keep numerics class K. Zero keeps no packed archive and uses CPU experts for every prompt size; a prompt row's bits then depend on its pass. |
 | `expert_threads` | nonnegative integer | 0 | Maximum CPU threads for cold experts, including the submitting thread. Zero uses up to 16 logical CPUs. An explicit maximum is bounded by the reported logical CPU count. |
+| `expert_hybrid` | `0` or `1` | 0 | On the mapped path, hand part of a round's host experts' gate\|up to CPU workers. SiTU and down stay on the GPU, and the results are bit-identical to `0`. Covers IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS gate\|up. |
+| `expert_hybrid_share` | integer, -1 to 100 | -1 | Percent of a visit's host experts the CPU takes. `-1` takes what the load measured to pay: a round's visit timed with the GPU alone and with some of its host experts handed to the CPU. |
+| `expert_hybrid_threads` | nonnegative integer | 0 | CPU workers for `expert_hybrid`. Zero uses the cores but one, at most 16. |
+| `expert_hybrid_wait_us` | nonnegative integer | 2000 | How long a round waits for the CPU's answer before computing those experts itself. |
 | `gpu_experts` | nonnegative integer | all | CUDA expert residency limit, also set by `--gpu-experts`. |
 | `gpu_layers` | nonnegative integer | all | CUDA dense-layer residency limit, also set by `--gpu-layers`. |
 | `graphs` | `0` \| `1` | `1` | Capture and replay decode rounds as CUDA graphs (each session's memory budget includes room for its graphs; `0`: none counted). |

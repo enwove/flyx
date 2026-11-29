@@ -225,6 +225,7 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps)
 
   if constexpr (DIRECT_R1) {
     e = eidx[blockIdx.y];
+    if (e < 0) return;  // a pair the hybrid cold experts hand the CPU (hybrid_publish)
     nb = 1;
     if (threadIdx.x == 0) {
       s_pids[0] = int(blockIdx.y);
@@ -1275,9 +1276,58 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
   return false;
 }
 
+// ---- Hybrid cold experts: a visit's CPU pairs into the gate|up GEMM's output (hybrid.cu, weight-offload.md) ----
+// A block a pair and 8 columns (the dp4a kernel's warps).  In time: the CPU's raw sums (__ldcv: host memory the CPU
+// wrote after this kernel's last visit read it), then SiTU as moe_dp4a_tile applies it, written as it writes, fused or
+// not.  Late: the pair's columns by moe_dp4a_tile itself, one column a warp, from the expert's pages: the GPU kernel's
+// own bits, whichever way.
+template <class F, bool FUSE_ACT>
+__global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, HybridFinish a) {
+  const HybridVisit& v = *a.visit;
+  const int q = int(blockIdx.y);
+  if (q >= v.count) return;
+  const int pair = v.pair[q], slot = v.slot[q];
+  if (!v.late) {
+    const int N_work = FUSE_ACT ? a.I : a.N;
+    const int col = int(blockIdx.x) * kMoeDp4aWarps + int(threadIdx.x);
+    if (int(threadIdx.x) >= kMoeDp4aWarps || col >= N_work) return;
+    const float* raw = a.box->out() + size_t(q) * a.box->ld_out;
+    const size_t at = size_t(pair) * a.ld_out + col;
+    if constexpr (FUSE_ACT) {
+      const float value = moe_situ(__ldcv(raw + col), __ldcv(raw + col + a.I), a.situ_beta, a.situ_linear_beta);
+      if (a.act_bf16) a.act_bf16[at] = __float2bfloat16_rn(value);
+      else a.out[at] = value;
+    } else {
+      a.out[at] = __ldcv(raw + col);
+    }
+    return;
+  }
+  __shared__ typename F::Local local;
+  __shared__ int s_pid[1], s_rid[1];
+  F::tables(T, local);
+  if (threadIdx.x == 0) {
+    s_pid[0] = pair;
+    s_rid[0] = pair / a.top_k;
+  }
+  __syncthreads();
+  moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, a.W, a.D, a.RS, a.N, a.I, a.K, slot, 1, s_pid,
+                                      s_rid, a.situ_beta, a.situ_linear_beta, a.out, a.ld_out, a.act_bf16);
+}
+
+template <class F>
+void moe_blocks_hybrid_finish(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st) {
+  const Tables T = block_tables();
+  const dim3 grid(ceil_div(fuse_act ? a.I : a.N, kMoeDp4aWarps), pairs);
+  if (fuse_act) k_hybrid_finish<F, true><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
+  else k_hybrid_finish<F, false><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
+}
+
 template <class F>
 const MoeBlockOps* moe_block_ops_one() {
-  static const MoeBlockOps ops{F::kFlatRun != 0, moe_mmq_type(F::kDtype), &moe_blocks_gu<F>, &moe_blocks_down<F>};
+  void (*finish)(const HybridFinish&, bool, int, cudaStream_t) = nullptr;
+  if constexpr (moe_hybrid_type(F::kDtype)) finish = &moe_blocks_hybrid_finish<F>;
+  static const MoeBlockOps ops{F::kFlatRun != 0, moe_mmq_type(F::kDtype), &moe_blocks_gu<F>, &moe_blocks_down<F>,
+                               finish};
   return &ops;
 }
 

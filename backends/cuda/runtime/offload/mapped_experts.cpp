@@ -2,9 +2,14 @@
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/runtime/offload/cpu_gate_up.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <random>
+#include <thread>
+#include <tuple>
 
 namespace flyx::cuda {
 
@@ -157,6 +162,9 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     auto& mapped = pairs_.emplace_back();
     mapped.gate = projection(gate, block.gate_up);
     mapped.down = projection(down, block.down);
+    mapped.weights = {gate, down};
+    mapped.hidden = block.hidden;
+    mapped.top_k = block.top_k;
     mapped.owner = this;
     mapped.gather = &h.gather;
     mapped.resident = h.resident;
@@ -178,6 +186,30 @@ void ExpertAddressSpace::publish_residency(std::pair<int, int> pair, Histogram& 
   std::vector<uint8_t> resident(h.order.slot.size());
   for (size_t slot = 0; slot < resident.size(); ++slot) resident[slot] = this->resident(pair, slot) ? 1 : 0;
   CK(cudaMemcpy(h.resident, resident.data(), resident.size(), cudaMemcpyHostToDevice));
+  if (!h.cpu_ok) return;
+  for (const auto& layer : pairs_)
+    if (layer.weights == pair) {
+      for (size_t slot = 0; slot < resident.size(); ++slot) resident[slot] = cpu_readable(layer, slot) ? 1 : 0;
+      CK(cudaMemcpy(h.cpu_ok, resident.data(), resident.size(), cudaMemcpyHostToDevice));
+    }
+}
+
+// Every page of the expert's gate|up payload is host memory the CPU's workers may read, and so are its block scales
+// (their mapped pages, or the host copy of a plane in device memory).
+bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot) const {
+  const ExpertMat& g = layer.gate.mat;
+  const auto* scales = reinterpret_cast<const uint8_t*>(g.blk.scales);
+  bool payload = false, scale = layer.cpu_scales && layer.cpu_scales != g.blk.scales;
+  for (const auto& plane : planes_) {
+    if (plane.data != g.blk.data && plane.data != scales) continue;
+    if (plane.data == scales && scale) continue;  // the host copy
+    if (plane.hot.empty() || !plane.host_reads) return false;
+    const size_t first = slot * plane.stride / granule_, last = ((slot + 1) * plane.stride - 1) / granule_;
+    for (size_t p = first; p <= last; ++p)
+      if (plane.hot[p]) return false;
+    (plane.data == scales ? scale : payload) = true;
+  }
+  return payload && scale && layer.cpu_scales;
 }
 
 // plan_lowered serializes writers with the model graph mutex. A sequence freezes its row capacity
@@ -318,9 +350,9 @@ void ExpertAddressSpace::rank_experts(bool all) {
           const size_t n = std::min(granule_, plane.stride - i);
           auto* x = plane.data + size_t(a) * plane.stride + i;
           auto* y = plane.data + size_t(b) * plane.stride + i;
-          CK(cudaMemcpyAsync(scratch_, x, n, cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpyAsync(x, y, n, cudaMemcpyDeviceToDevice));
-          CK(cudaMemcpyAsync(y, scratch_, n, cudaMemcpyDeviceToDevice));
+          copy_page_bytes(scratch_, x, n, nullptr);
+          copy_page_bytes(x, y, n, nullptr);
+          copy_page_bytes(y, scratch_, n, nullptr);
         }
       }
     }, all);
@@ -332,6 +364,20 @@ void ExpertAddressSpace::rank_experts(bool all) {
 
 void ExpertAddressSpace::promote(Placement mode) {
   const auto started = std::chrono::steady_clock::now();
+  // The CPU's workers leave the pages alone while expert contents and backings move (a visit rung and not answered is
+  // refused), and take visits again once the residency, theirs included, is published.
+  struct Quiet {
+    ExpertAddressSpace* space;
+    HybridPool* pool;
+    Quiet(ExpertAddressSpace* s, HybridPool* p) : space(s), pool(p) {
+      if (pool) pool->quiesce();
+    }
+    ~Quiet() {
+      if (!pool) return;
+      space->refresh_scale_copies();
+      pool->resume();
+    }
+  } quiet(this, hybrid_.get());
   if (mode != Placement::BetweenRequests) rank_experts(mode == Placement::Load);
   struct Page {
     double frequency;
@@ -383,6 +429,12 @@ void ExpertAddressSpace::promote(Placement mode) {
     exchange_expert_backing(a.plane->memory, a.index, b.plane->memory, b.index);
     a.plane->hot[a.index] = 0;
     b.plane->hot[b.index] = 1;
+    if (hybrid_) {
+      // The page now host memory takes the CPU's reads again (a remap drops them); the one now device memory none.
+      if (a.plane->host_reads && !grant_host_reads(a.plane->memory, a.index)) a.plane->host_reads = false;
+      hybrid_->set_readable(a.plane->data, a.index, a.plane->host_reads);
+      hybrid_->set_readable(b.plane->data, b.index, false);
+    }
   }
   if (i) {
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);
@@ -543,6 +595,388 @@ void ExpertAddressSpace::load_profile() {
   CK(cudaDeviceSynchronize());
   promote(Placement::Load);
   if (verbose_) std::fprintf(stderr, "flyx-cuda: loaded local decode expert profile\n");
+}
+
+void ExpertAddressSpace::refresh_scale_copies() noexcept {
+  if (scale_copies_.empty()) return;
+  constexpr size_t kPage = 4096;
+  const bool synced = cudaDeviceSynchronize() == cudaSuccess;
+  for (auto& copy : scale_copies_) {
+    const bool ok =
+        synced && cudaMemcpy(copy.host.data(), copy.device, copy.bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    const auto* base = reinterpret_cast<const uint8_t*>(copy.host.data());
+    if (!ok)  // a copy that could not be taken again is no longer the CPU's to read
+      for (size_t p = 0; p < (copy.bytes + kPage - 1) / kPage; ++p) hybrid_->set_readable(base, p, false);
+  }
+}
+
+namespace {
+const char* hybrid_type_name(int dtype);
+}  // namespace
+
+void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
+  const auto& o = model->opt;
+  if (o.expert_hybrid <= 0 || pairs_.empty() || hybrid_) return;
+  const CpuIsa widest = cpu_gate_up_isa();
+  const CpuIsa isa =
+      o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
+  hybrid_ = std::make_unique<HybridPool>(o.expert_hybrid_threads, isa);
+  const MappedExpertPair* widest_layer = nullptr;
+  {
+    std::unique_lock pages(pages_mu_);
+    std::lock_guard lock(mutex_);
+    for (auto& layer : pairs_) {
+      const ExpertMat& g = layer.gate.mat;
+      if (!g.packed() || !g.blk.q8 || !cpu_gate_up_type(g.blk.dtype) || layer.hidden % 256) continue;
+      // Its gate|up payload and scale planes: the host reads of their host pages, and the workers' map of them.  A
+      // scale plane small enough to sit in device memory leaves the CPU a host copy; a payload plane that small
+      // keeps the layer's experts the GPU's.
+      const auto* scales = reinterpret_cast<const uint8_t*>(g.blk.scales);
+      bool payload_ok = false, scales_ok = false;
+      for (auto& plane : planes_) {
+        if (plane.data != g.blk.data && plane.data != scales) continue;
+        if (plane.hot.empty()) {
+          if (plane.data != scales) continue;
+          const size_t bytes = plane.stride * size_t(g.n_experts);
+          auto& copy = scale_copies_.emplace_back();
+          copy.device = plane.data;
+          copy.bytes = bytes;
+          copy.host.resize((bytes + 1) / 2);
+          CK(cudaDeviceSynchronize());  // the weights' uploads, on streams of their own, are done
+          CK(cudaMemcpy(copy.host.data(), plane.data, bytes, cudaMemcpyDeviceToHost));
+          constexpr size_t kPage = 4096;
+          const auto* base = reinterpret_cast<const uint8_t*>(copy.host.data());
+          const size_t pages = (bytes + kPage - 1) / kPage;
+          hybrid_->add_plane(base, pages, kPage);
+          for (size_t p = 0; p < pages; ++p) hybrid_->set_readable(base, p, true);
+          layer.cpu_scales = copy.host.data();
+          scales_ok = true;
+          continue;
+        }
+        bool granted = true;
+        for (size_t p = 0; p < plane.hot.size() && granted; ++p)
+          if (!plane.hot[p]) granted = grant_host_reads(plane.memory, p);
+        plane.host_reads = granted;
+        hybrid_->add_plane(plane.data, plane.hot.size(), granule_);
+        for (size_t p = 0; p < plane.hot.size(); ++p) hybrid_->set_readable(plane.data, p, granted && !plane.hot[p]);
+        if (plane.data == scales) {
+          scales_ok = granted;
+          if (granted) layer.cpu_scales = g.blk.scales;
+        } else {
+          payload_ok = granted;
+        }
+      }
+      if (!payload_ok || !scales_ok) continue;
+      auto& h = histograms_.at(layer.weights);
+      h.cpu_ok = model->alloc<uint8_t>(h.order.slot.size());
+      layer.cpu_ok = h.cpu_ok;
+      publish_residency(layer.weights, h);
+      hybrid_K_ = std::max(hybrid_K_, layer.hidden);
+      hybrid_N_ = std::max(hybrid_N_, g.N);
+      if (!widest_layer || g.N * layer.hidden > widest_layer->gate.mat.N * widest_layer->hidden) widest_layer = &layer;
+    }
+  }
+  if (!widest_layer) {
+    if (verbose_) std::fprintf(stderr, "flyx-cuda: hybrid cold experts: no layer the CPU computes\n");
+    hybrid_.reset();
+    return;
+  }
+  const char* isa_name = isa == CpuIsa::avx512 ? "AVX-512" : isa == CpuIsa::avx2 ? "AVX2" : "scalar";
+  if (o.expert_hybrid_share >= 0) {
+    const HybridTake share = hybrid_share_take(std::min(o.expert_hybrid_share, 100) * 10);
+    for (auto& layer : pairs_)
+      if (layer.cpu_ok) layer.hybrid_take[0] = layer.hybrid_take[1] = share;
+    if (verbose_)
+      std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s), %d%% of a visit's host experts "
+                           "(expert_hybrid_share)\n", hybrid_->threads(), isa_name, std::min(o.expert_hybrid_share, 100));
+    return;
+  }
+  // What pays, measured: for each gate|up shape the CPU takes, on one of its layers, a round's visit with the GPU alone
+  // against with some of its host experts handed over, for rounds of one row and of kHybridTakeWideRows.
+  std::map<std::tuple<int, int, int>, std::array<HybridTake, 2>> measured;
+  for (auto& layer : pairs_) {
+    if (!layer.cpu_ok) continue;
+    const ExpertMat& g = layer.gate.mat;
+    const auto shape = std::make_tuple(g.blk.dtype, g.N, layer.hidden);
+    auto it = measured.find(shape);
+    if (it == measured.end()) {
+      std::array<HybridTake, 2> takes;
+      std::string note[2];
+      for (int wide = 0; wide < 2; ++wide)
+        takes[size_t(wide)] = calibrate_take(model, layer, wide ? kHybridTakeWideRows : 1, &note[wide]);
+      it = measured.emplace(shape, takes).first;
+      if (verbose_)
+        std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %s gate|up, the CPU's take by candidates: 1 row %s; %d rows "
+                             "%s\n", hybrid_type_name(g.blk.dtype), note[0].c_str(), kHybridTakeWideRows,
+                     note[1].c_str());
+    }
+    layer.hybrid_take[0] = it->second[0];
+    layer.hybrid_take[1] = it->second[1];
+  }
+  if (verbose_)
+    std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s)\n", hybrid_->threads(), isa_name);
+}
+
+bool ExpertAddressSpace::device_resident(const MappedExpertPair& layer, size_t slot) const {
+  const ExpertMat& g = layer.gate.mat;
+  for (const auto& plane : planes_) {
+    if (plane.data != g.blk.data) continue;
+    if (plane.hot.empty()) return true;
+    const size_t first = slot * plane.stride / granule_, last = ((slot + 1) * plane.stride - 1) / granule_;
+    for (size_t p = first; p <= last; ++p)
+      if (!plane.hot[p]) return false;
+    return true;
+  }
+  return false;
+}
+
+namespace {
+const char* hybrid_type_name(int dtype) {
+  switch (dtype) {
+    case FLYX_DT_GGML_IQ1_S: return "IQ1_S";
+    case FLYX_DT_GGML_IQ2_XXS: return "IQ2_XXS";
+    case FLYX_DT_GGML_IQ2_XS: return "IQ2_XS";
+    case FLYX_DT_GGML_IQ2_S: return "IQ2_S";
+    case FLYX_DT_GGML_IQ3_XXS: return "IQ3_XXS";
+    default: return "?";
+  }
+}
+
+// The median of a captured sequence's replays, in milliseconds (two replays first to warm it); before each, `before`.
+template <class Launch, class Before>
+double replay_ms(cudaStream_t st, Launch launch, Before before, int reps, std::string* why = nullptr) {
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  cudaEvent_t e0 = nullptr, e1 = nullptr;
+  std::vector<float> ms;
+  try {
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    launch();
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&exec, graph, 0));
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    for (int i = 0; i < reps + 2; ++i) {
+      before(i);
+      CK(cudaEventRecord(e0, st));
+      CK(cudaGraphLaunch(exec, st));
+      CK(cudaEventRecord(e1, st));
+      CK(cudaEventSynchronize(e1));
+      float t = 0;
+      CK(cudaEventElapsedTime(&t, e0, e1));
+      if (i >= 2) ms.push_back(t);
+    }
+  } catch (...) {
+    ms.clear();
+    if (why) {
+      try {
+        throw;
+      } catch (const std::exception& e) {
+        *why = e.what();
+      } catch (...) {
+        *why = "an unknown error";
+      }
+    }
+    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &capturing) == cudaSuccess && capturing != cudaStreamCaptureStatusNone) {
+      cudaGraph_t aborted = nullptr;
+      cudaStreamEndCapture(st, &aborted);
+      if (aborted) cudaGraphDestroy(aborted);
+    }
+    cudaGetLastError();
+  }
+  if (e0) cudaEventDestroy(e0);
+  if (e1) cudaEventDestroy(e1);
+  if (exec) cudaGraphExecDestroy(exec);
+  if (graph) cudaGraphDestroy(graph);
+  if (ms.empty()) return -1;
+  std::nth_element(ms.begin(), ms.begin() + ms.size() / 2, ms.end());
+  return ms[ms.size() / 2];
+}
+}  // namespace
+
+// How many of a visit's candidates the CPU takes on this layer's gate|up for rounds of `rows` rows, by their count:
+// for counts n up to the round's pairs, the visit's time (graph replays: its gate|up GEMM over n of the layer's host
+// experts and as many of its resident ones as make the round's pairs) with the GPU alone, and with k of the n handed
+// to the CPU (publish, the GEMM over the rest, wait, finish), k from 1 to 4.  The best k where it saves at least 1%
+// and 3 us of the visit, else none; a count between two measured takes the lower one's.  The CPU's DDR reads, the GPU's
+// reads of the same DDR over the link and the hybrid kernels' own time are all in what it measures.  None where it
+// cannot measure.  note: the measured counts' takes.
+HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedExpertPair& layer, int rows,
+                                              std::string* note) {
+  HybridTake take;
+  const ExpertMat& g = layer.gate.mat;
+  const int K = layer.hidden, N = g.N, I = N / 2, E = g.n_experts, top_k = layer.top_k, M = rows * top_k;
+  std::vector<int> host, resident;
+  for (int slot = 0; slot < E; ++slot) {
+    if (cpu_readable(layer, size_t(slot)))
+      host.push_back(slot);
+    else if (device_resident(layer, size_t(slot)))
+      resident.push_back(slot);
+  }
+  const std::vector<int> counts = rows == 1 ? std::vector<int>{1, 2, 3, 4, 6, 8} : std::vector<int>{2, 4, 8, 12, 16, 24};
+  if (top_k <= 0 || M > kHybridPublishPairs || rows > kHybridMaxRows || N % 2) {
+    if (note) *note = "not measured (a route shape the hybrid does not take)";
+    return take;
+  }
+  const size_t blocks = size_t(K) / 256, stride = size_t(cpu_gate_up_stride(g.blk.dtype));
+  // The visit's buffers: inputs and their staging, routed slots, output, a mailbox in mapped host memory.
+  std::vector<void*> device;
+  auto dev = [&](size_t bytes) {
+    void* p = nullptr;
+    CK(cudaMalloc(&p, std::max<size_t>(bytes, 16)));
+    device.push_back(p);
+    return p;
+  };
+  HybridMailbox* box = nullptr;
+  cudaStream_t st = nullptr;
+  bool registered = false;
+  std::string measured_note;
+  try {
+    MoeScratch sc{};
+    sc.chunk_rows = rows;
+    sc.max_experts = E;
+    sc.max_top_k = top_k;
+    sc.pairs = static_cast<int*>(dev(size_t(M) * sizeof(int)));
+    sc.tasks = static_cast<MoeTask*>(dev(size_t(M) * sizeof(MoeTask)));
+    sc.n_tasks = static_cast<int*>(dev(sizeof(int)));
+    sc.stage_elems = size_t(M) * K;
+    sc.q8_a = static_cast<int8_t*>(dev(sc.stage_elems));
+    sc.q8_d = static_cast<float*>(dev(sc.stage_elems / 32 * sizeof(float)));
+    sc.q8_s = static_cast<float*>(dev(sc.stage_elems / 16 * sizeof(float)));
+    auto* x = static_cast<float*>(dev(size_t(rows) * K * sizeof(float)));
+    auto* ids = static_cast<int*>(dev(size_t(M) * sizeof(int)));
+    auto* ids_out = static_cast<int*>(dev(size_t(M) * sizeof(int)));
+    auto* gu = static_cast<float*>(dev(size_t(M) * N * sizeof(float)));
+    auto* visit = static_cast<HybridVisit*>(dev(sizeof(HybridVisit)));
+    CK(cudaMemset(visit, 0, sizeof(HybridVisit)));
+    std::vector<float> xh(size_t(rows) * K);
+    std::mt19937 rng(11);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    for (auto& v : xh) v = normal(rng);
+    CK(cudaMemcpy(x, xh.data(), xh.size() * sizeof(float), cudaMemcpyHostToDevice));
+    HybridMailbox layout{};
+    const size_t box_bytes = hybrid_mailbox_layout(K, N, &layout);
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&box), box_bytes, cudaHostAllocMapped));
+    void* mapped = nullptr;
+    CK(cudaHostGetDevicePointer(&mapped, box, 0));
+    if (mapped != box) throw std::runtime_error("hybrid calibration: mapped host memory at another device address");
+    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+    box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
+    box->doorbell = box->ticket = 0;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    Launch L{st, nullptr, &model->opt.kernels, nullptr, nullptr};
+    L.round_rows = true;
+    moe_stage_q8(x, K, K, rows, sc, false, st);
+    CK(cudaStreamSynchronize(st));
+    hybrid_->add(box);
+    registered = true;
+    auto answered = [&] {  // the CPU has answered every visit rung so far (a late one before the next replay)
+      hybrid_->wake();
+      for (int i = 0; i < 50000 && (box->ticket & ~kHybridRefused) != box->doorbell; ++i)
+        std::this_thread::sleep_for(std::chrono::microseconds(1));
+    };
+    const int wait_us = model->opt.expert_hybrid_wait_us;
+    std::vector<std::pair<int, int>> chosen;  // (count, take)
+    std::string failed;  // the first handed replay that did not run, and why
+    for (int n : counts) {
+      if (n > M || n > int(host.size()) || M - n > int(resident.size())) break;
+      // Replay i routes host experts from a window at i * n over the layer's host slots (and resident ones likewise), so
+      // no replay reads experts the one before left in a cache (the CPU's, or its L3 under the GPU's host reads): in
+      // decode the experts change from token to token.
+      auto route_for = [&](int i) {
+        std::vector<int> route(static_cast<size_t>(M)), by_row(static_cast<size_t>(M));
+        for (int p = 0; p < M; ++p)
+          route[size_t(p)] = p < n ? host[(size_t(i) * n + p) % host.size()]
+                                   : resident[(size_t(i) * (M - n) + p - n) % resident.size()];
+        // Spread the host experts over the rows as routes do: pair p of row r is route[r + p * rows]-ordered.
+        for (int p = 0; p < M; ++p) by_row[size_t((p % rows) * top_k + p / rows)] = route[size_t(p)];
+        CK(cudaMemcpy(ids, by_row.data(), size_t(M) * sizeof(int), cudaMemcpyHostToDevice));
+      };
+      route_for(0);
+      const double alone = replay_ms(
+          st, [&] { moe_gate_up(x, K, g, ids, rows, top_k, I, K, 0.f, 0.f, false, gu, N, &sc, L, true); }, route_for, 9);
+      if (alone <= 0) break;
+      int best_k = 0;
+      double best = alone;
+      std::string failure, each;  // each k's time, us
+      for (int k = 1; k <= std::min(n, 4); ++k) {
+        HybridPublish a;
+        a.slots = ids;
+        a.ids = ids;
+        a.rows = rows;
+        a.top_k = top_k;
+        a.experts = E;
+        a.cpu_ok = layer.cpu_ok;
+        for (auto& v : a.take.k) v = uint8_t(k);
+        a.q8_a = sc.q8_a;
+        a.q8_d = sc.q8_d;
+        a.K = K;
+        a.N = N;
+        a.dtype = g.blk.dtype;
+        a.payload = g.blk.data;
+        a.scales = layer.cpu_scales;
+        a.expert_payload = size_t(N) * blocks * stride;
+        a.expert_scales = size_t(N) * blocks;
+        a.gains = g.rs;
+        a.box = box;
+        a.box_K = box->K_max;
+        a.box_N = box->N_max;
+        a.visit = visit;
+        a.ids_out = ids_out;
+        HybridFinish f;
+        f.box = box;
+        f.visit = visit;
+        f.q8_a = sc.q8_a;
+        f.q8_d = sc.q8_d;
+        f.q8_s = sc.q8_s;
+        f.W = g.blk.data;
+        f.D = g.blk.scales;
+        f.RS = g.rs;
+        f.N = N;
+        f.I = I;
+        f.K = K;
+        f.top_k = top_k;
+        f.out = gu;
+        f.ld_out = N;
+        const double handed = replay_ms(
+            st,
+            [&] {
+              hybrid_publish(a, st);
+              moe_bank_gate_up(x, K, g, ids_out, rows, top_k, I, K, 0.f, 0.f, false, gu, N, &sc, L, true, nullptr,
+                               rows > 1 ? BankRange{0, E} : BankRange{});
+              hybrid_wait(box, visit, wait_us, st);
+              hybrid_finish(f, g.blk.dtype, false, std::min(M, kHybridMaxJobs * rows), st);
+            },
+            [&](int i) { answered(); route_for(i); }, 9, &failure);
+        if (handed <= 0 && failed.empty()) failed = failure;
+        if (handed > 0 && handed < best) best = handed, best_k = k;
+        each += (k > 1 ? "/" : "") + (handed > 0 ? std::to_string(int(handed * 1e3 + 0.5)) : std::string("-"));
+      }
+      const bool pays = best_k && alone - best >= std::max(0.003, 0.01 * alone);
+      chosen.emplace_back(n, pays ? best_k : 0);
+      char buf[96];
+      std::snprintf(buf, sizeof(buf), "%s%d:%d (%.0f us alone; k=1..: %s)", chosen.size() > 1 ? ", " : "", n,
+                    pays ? best_k : 0, alone * 1e3, each.c_str());
+      measured_note += buf;
+    }
+    answered();
+    if (!failed.empty()) measured_note += "; a handed visit did not run: " + failed;
+    for (size_t i = 0; i < chosen.size(); ++i) {
+      const int from = chosen[i].first, to = i + 1 < chosen.size() ? chosen[i + 1].first : kHybridTakeEntries;
+      for (int n = from; n < to && n < kHybridTakeEntries; ++n) take.k[n] = uint8_t(std::min(chosen[i].second, n));
+    }
+  } catch (const std::exception& e) {
+    take = HybridTake{};
+    measured_note = std::string("not measured: ") + e.what();
+  }
+  if (registered) hybrid_->remove(box);
+  if (st) cudaStreamDestroy(st);
+  if (box) cudaFreeHost(box);
+  for (void* p : device) cudaFree(p);
+  cudaGetLastError();
+  if (note) *note = measured_note.empty() ? "none measured" : measured_note;
+  return take;
 }
 
 void ExpertAddressSpace::report(FILE* out) const {

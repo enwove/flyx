@@ -1,0 +1,97 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The hybrid cold experts' mailbox (weight-offload.md): a sequence's mapped host memory through which a round's MoE
+// layer hands some of its host-resident experts' gate|up to the CPU's workers (runtime/offload/hybrid_pool.h).  The
+// GPU writes the jobs and the round's 8-bit inputs, then `doorbell` with the visit's generation; the CPU writes the
+// jobs' raw gate|up (the GPU kernel's bits: cpu_gate_up.h) into `out`, then `ticket` with the same generation (with
+// kHybridRefused set where it will not compute them).  Plain data for both compilers.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#if defined(__CUDACC__)
+#define FLYX_HYBRID_HD __host__ __device__
+#else
+#define FLYX_HYBRID_HD
+#endif
+
+namespace flyx::cuda {
+
+constexpr int kHybridMaxRows = 16;  // a round's rows (FLYX_MAX_ROWS)
+constexpr int kHybridMaxJobs = 8;   // experts one layer visit hands the CPU at most
+// A visit's CPU pairs: an expert takes a row at most once.
+constexpr int kHybridMaxPairs = kHybridMaxJobs * kHybridMaxRows;
+constexpr uint32_t kHybridRefused = 0x80000000u;  // ticket: the CPU did not compute this generation
+
+struct HybridJob {
+  uint64_t payload = 0, scales = 0;  // the expert's first gate|up row and its binary16 block scales (host pages)
+  float gain = 1.f;                  // the expert's gain (ExpertMat::rs), 1 without one
+  int32_t rows = 0;
+  int32_t x_rows[kHybridMaxRows]{};    // the round rows whose inputs it takes
+  int32_t out_rows[kHybridMaxRows]{};  // its rows' places in `out`: the visit's CPU pairs (HybridVisit)
+};
+
+struct HybridMailbox {
+  alignas(64) volatile uint32_t doorbell;  // the GPU's: the generation it asks for
+  alignas(64) volatile uint32_t ticket;    // the CPU's: the generation it answered
+  alignas(64) int32_t dtype, K, N, jobs;   // the visit's block type, inputs, gate|up columns and jobs
+  // Where the inputs and outputs start (bytes from the mailbox) and the outputs' row length in floats, fixed when the
+  // mailbox is made for the widest layer it serves.
+  uint32_t x_at, dx_at, out_at, ld_out, rows, K_max, N_max;
+  HybridJob job[kHybridMaxJobs];
+  // [rows][K]
+  FLYX_HYBRID_HD int8_t* x() const { return const_cast<int8_t*>(reinterpret_cast<const int8_t*>(this)) + x_at; }
+  FLYX_HYBRID_HD float* dx() const { return reinterpret_cast<float*>(x() - x_at + dx_at); }    // [rows][K / 32]
+  FLYX_HYBRID_HD float* out() const { return reinterpret_cast<float*>(x() - x_at + out_at); }  // [pairs][ld_out]
+};
+
+// How many of a visit's candidate experts the CPU takes, by their count n (at most kHybridTakeEntries - 1 counted):
+// measured at load for the layer and the round's rows (the visit times with and without handing k of them over,
+// mapped_experts.cpp), or a share of them (option expert_hybrid_share).  At most kHybridMaxJobs.
+constexpr int kHybridTakeEntries = 129;
+constexpr int kHybridTakeWideRows = 4;  // rounds of this many rows or more: a layer's second table
+struct HybridTake {
+  uint8_t k[kHybridTakeEntries] = {};
+};
+FLYX_HYBRID_HD inline int hybrid_take(int n, const HybridTake& t) {
+  const int k = t.k[n < 0 ? 0 : n < kHybridTakeEntries ? n : kHybridTakeEntries - 1];
+  return k < kHybridMaxJobs ? k : kHybridMaxJobs;
+}
+// share_milli thousandths of n, rounded.
+inline HybridTake hybrid_share_take(int share_milli) {
+  HybridTake t;
+  for (int n = 0; n < kHybridTakeEntries; ++n) {
+    const int k = (n * share_milli + 500) / 1000;
+    t.k[n] = uint8_t(k < 0 ? 0 : k > n ? n : k > 255 ? 255 : k);
+  }
+  return t;
+}
+// Whether a visit of at most n candidates can hand the CPU any.
+inline bool hybrid_takes_any(const HybridTake& t, int n) {
+  for (int i = 1; i <= n && i < kHybridTakeEntries; ++i)
+    if (t.k[i]) return true;
+  return n >= kHybridTakeEntries && t.k[kHybridTakeEntries - 1];
+}
+
+// The bytes of a mailbox for layers of up to K inputs and N gate|up columns, and its layout.
+inline size_t hybrid_mailbox_layout(int K, int N, HybridMailbox* layout) {
+  auto align = [](size_t b) { return (b + 63) / 64 * 64; };
+  const size_t x = align(sizeof(HybridMailbox)), dx = align(x + size_t(kHybridMaxRows) * K);
+  const size_t out = align(dx + size_t(kHybridMaxRows) * (K / 32) * sizeof(float));
+  layout->x_at = uint32_t(x), layout->dx_at = uint32_t(dx), layout->out_at = uint32_t(out);
+  layout->ld_out = uint32_t(N), layout->rows = kHybridMaxRows, layout->K_max = uint32_t(K), layout->N_max = uint32_t(N);
+  return align(out + size_t(kHybridMaxPairs) * N * sizeof(float));
+}
+
+// The GPU's record of a sequence's visits (device memory): the last generation it rang; this visit's CPU pairs (their
+// round pair index r * top_k + k and expert slot, in the order of `out`); and whether it computes them itself (late:
+// the CPU did not answer in time, refused, or was still busy).
+struct HybridVisit {
+  uint32_t gen = 0;
+  int32_t count = 0, late = 0;
+  uint32_t handed = 0, landed_late = 0;  // the visits that handed the CPU pairs, and those the GPU then computed
+  int32_t pair[kHybridMaxPairs]{};
+  int32_t slot[kHybridMaxPairs]{};
+};
+
+}  // namespace flyx::cuda

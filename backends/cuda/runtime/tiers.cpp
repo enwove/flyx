@@ -284,9 +284,10 @@ void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, 
   const size_t gran = vmm_granularity();
   auto* ap = reinterpret_cast<void*>(a.va + ai * gran);
   auto* bp = reinterpret_cast<void*>(b.va + bi * gran);
-  CK(cudaMemcpyAsync(scratch, ap, gran, cudaMemcpyDeviceToDevice));
-  CK(cudaMemcpyAsync(ap, bp, gran, cudaMemcpyDeviceToDevice));
-  CK(cudaMemcpyAsync(bp, scratch, gran, cudaMemcpyDeviceToDevice));
+  // A kernel's copies: the driver's for pages the CPU may read can take a CPU path (copy_page_bytes).
+  copy_page_bytes(scratch, ap, gran, nullptr);
+  copy_page_bytes(ap, bp, gran, nullptr);
+  copy_page_bytes(bp, scratch, gran, nullptr);
 }
 
 void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t bi) {
@@ -302,6 +303,16 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
   access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
   check(v.set_access(av, v.gran, &access, 1), "granting access to host expert page");
   check(v.set_access(bv, v.gran, &access, 1), "granting access to resident expert page");
+}
+
+bool grant_host_reads(const DevicePieces& pieces, size_t page) {
+  const Vmm& v = vmm();
+  CUmemAccessDesc access[2]{};
+  access[0].location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+  access[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  access[1].location = {CU_MEM_LOCATION_TYPE_HOST, 0};
+  access[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;  // read-only lets the driver fault copying into the page
+  return v.set_access(CUdeviceptr(pieces.va + page * v.gran), v.gran, access, 2) == CUDA_SUCCESS;
 }
 
 void* expert_pages(size_t bytes, size_t resident, DevicePieces* out) {

@@ -1,0 +1,155 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The hybrid cold experts' GPU side (weight-offload.md): a round's MoE layer hands some of its host-resident experts'
+// gate|up to the CPU through the sequence's mailbox (hybrid_publish), its own gate|up GEMMs leave those pairs out, and
+// before SiTU it takes the CPU's raw sums or, where they did not come in time, computes the same ones itself
+// (hybrid_wait, then the block type's hybrid finish in moe_blocks_impl.cuh).
+#include <algorithm>
+#include <stdexcept>
+
+#include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/kernels.cuh"
+
+namespace flyx::cuda {
+namespace {
+constexpr int kPublishThreads = 256;
+
+__device__ __forceinline__ unsigned long long global_ns() {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+
+// One block.  The candidates are the round's host experts whose gate|up the CPU can read (cpu_ok), each by its first
+// pair; the CPU takes as many as HybridPublish says, those with the fewest rows (ties: first in the round), at most
+// kHybridMaxJobs, and none while the mailbox's last generation is unanswered.  Its pairs leave the GPU's ids (-1) and
+// copies (-1), and take places in `out` job after job, each job's pairs in round order.
+__global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublish a) {
+  __shared__ int s_slot[kHybridPublishPairs], s_first[kHybridPublishPairs], s_rows[kHybridPublishPairs];
+  __shared__ int s_rank[kHybridPublishPairs], s_within[kHybridPublishPairs];
+  __shared__ int s_free, s_take, s_job_rows[kHybridMaxJobs], s_offset[kHybridMaxJobs + 1];
+  const int M = a.rows * a.top_k, t = int(threadIdx.x);
+  if (t == 0) s_free = (a.box->ticket & ~kHybridRefused) == a.visit->gen;
+  for (int p = t; p < M; p += blockDim.x) s_slot[p] = a.slots[p];
+  __syncthreads();
+  for (int p = t; p < M; p += blockDim.x) {
+    const int e = s_slot[p];
+    int first = p, rows = 0, within = 0;
+    for (int q = 0; q < M; ++q)
+      if (s_slot[q] == e) {
+        first = min(first, q);
+        ++rows;
+        within += q < p;
+      }
+    s_first[p] = first;
+    s_rows[p] = rows;
+    s_within[p] = within;
+  }
+  __syncthreads();
+  auto candidate = [&](int p) {
+    const int e = s_slot[p];
+    return s_first[p] == p && unsigned(e) < unsigned(a.experts) && a.cpu_ok[e];
+  };
+  const int n = __syncthreads_count(t < M && candidate(t));
+  if (t == 0) s_take = s_free ? hybrid_take(n, a.take) : 0;
+  __syncthreads();
+  const int take = s_take;
+  for (int p = t; p < M; p += blockDim.x) {
+    int rank = -1;
+    if (take && candidate(p)) {
+      rank = 0;
+      for (int q = 0; q < M; ++q)
+        if (q != p && candidate(q) && (s_rows[q] < s_rows[p] || (s_rows[q] == s_rows[p] && q < p))) ++rank;
+      if (rank >= take) rank = -1;
+    }
+    s_rank[p] = rank;
+  }
+  __syncthreads();
+  if (t < M && s_rank[t] >= 0) s_job_rows[s_rank[t]] = s_rows[t];
+  __syncthreads();
+  if (t == 0) {
+    s_offset[0] = 0;
+    for (int j = 0; j < take; ++j) s_offset[j + 1] = s_offset[j] + s_job_rows[j];
+  }
+  __syncthreads();
+  HybridMailbox* box = a.box;
+  for (int p = t; p < M; p += blockDim.x) {
+    const int job = s_rank[s_first[p]];
+    a.ids_out[p] = job >= 0 ? -1 : a.ids[p];
+    if (a.copies_out) a.copies_out[p] = job >= 0 ? -1 : a.copies[p];
+    if (job < 0) continue;
+    const int q = s_offset[job] + s_within[p];
+    a.visit->pair[q] = p;
+    a.visit->slot[q] = s_slot[p];
+    box->job[job].x_rows[s_within[p]] = p / a.top_k;
+    box->job[job].out_rows[s_within[p]] = q;
+    if (s_first[p] == p) {
+      const int e = s_slot[p];
+      box->job[job].payload = uint64_t(uintptr_t(a.payload + size_t(e) * a.expert_payload));
+      box->job[job].scales = uint64_t(uintptr_t(a.scales + size_t(e) * a.expert_scales));
+      box->job[job].gain = a.gains ? a.gains[e] : 1.f;
+      box->job[job].rows = s_rows[p];
+    }
+  }
+  if (!take) {
+    if (t == 0) a.visit->count = 0;
+    return;
+  }
+  // The round's 8-bit inputs and their groups' scales, then the visit's shape.
+  const int xv = a.rows * a.K / 16, dv = a.rows * (a.K / 32);
+  const uint4* xs = reinterpret_cast<const uint4*>(a.q8_a);
+  uint4* xd = reinterpret_cast<uint4*>(box->x());
+  for (int i = t; i < xv; i += blockDim.x) xd[i] = xs[i];
+  float* dd = box->dx();
+  for (int i = t; i < dv; i += blockDim.x) dd[i] = a.q8_d[i];
+  if (t == 0) {
+    box->dtype = a.dtype;
+    box->K = a.K;
+    box->N = a.N;
+    box->jobs = take;
+  }
+  __threadfence_system();  // every thread's writes reach the host before the doorbell
+  __syncthreads();
+  if (t == 0) {
+    const uint32_t gen = a.visit->gen + 1;
+    a.visit->gen = gen;
+    a.visit->count = s_offset[take];
+    a.visit->late = 0;
+    box->doorbell = gen;
+    __threadfence_system();
+  }
+}
+
+__global__ void k_hybrid_wait(const HybridMailbox* box, HybridVisit* visit, unsigned long long wait_ns) {
+  if (visit->count == 0) return;
+  const uint32_t gen = visit->gen;
+  const unsigned long long t0 = global_ns();
+  int late = 1;
+  for (;;) {
+    const uint32_t ticket = box->ticket;
+    if (ticket == gen) {
+      late = 0;
+      break;
+    }
+    if (ticket == (gen | kHybridRefused) || global_ns() - t0 > wait_ns) break;
+#if __CUDA_ARCH__ >= 700
+    __nanosleep(256);
+#endif
+  }
+  visit->late = late;
+  ++visit->handed;
+  visit->landed_late += late;
+}
+}  // namespace
+
+void hybrid_publish(const HybridPublish& a, cudaStream_t st) {
+  if (a.rows < 1 || a.rows > kHybridMaxRows || a.rows * a.top_k > kHybridPublishPairs || a.K % 256 ||
+      a.N > int(a.box_N) || a.K > int(a.box_K))
+    throw std::logic_error("hybrid_publish: a round the mailbox does not take");
+  k_hybrid_publish<<<1, kPublishThreads, 0, st>>>(a);
+}
+
+void hybrid_wait(const HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st) {
+  k_hybrid_wait<<<1, 1, 0, st>>>(box, visit, (unsigned long long)std::max(0, wait_us) * 1000ull);
+}
+
+}  // namespace flyx::cuda

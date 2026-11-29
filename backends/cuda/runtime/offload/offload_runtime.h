@@ -15,6 +15,7 @@ namespace flyx::cuda {
 struct LayerRing;
 struct ColdWorkspace;
 class ExpertAddressSpace;
+class HybridPool;
 
 class OffloadRuntime {
  public:
@@ -27,6 +28,9 @@ class OffloadRuntime {
   void maintain(flyx_bmodel* m);
   void finish_prompt(cudaStream_t stream);
   void request_boundary(bool begin, cudaStream_t stream);
+  // The hybrid cold experts' workers (mapped experts with option expert_hybrid): null without them.
+  HybridPool* hybrid() const;
+  void hybrid_wake() const;
   // Shared while a pass or round is enqueued (ExpertAddressSpace::reading); empty without mapped experts.
   std::shared_lock<std::shared_mutex> expert_reads();
   void report(FILE* file);

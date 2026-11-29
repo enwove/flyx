@@ -168,6 +168,10 @@ struct BackendOptions {
   bool keep_expert_archive = true;
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
+  // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
+  // off).  share: the percent of a visit's host experts the CPU takes (-1: the measured crossover); threads: its
+  // workers (0: the cores but one); wait_us: how long a round waits for them before computing those experts itself.
+  int expert_hybrid = 0, expert_hybrid_share = -1, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
   int embed = 0;                 // embed=auto (0: host memory unless the GPU has room, open_model), host (1), gpu (2)
@@ -284,6 +288,11 @@ struct RowBufs {
   uint8_t* gathered = nullptr;  // gather_bytes(pairs): the selected experts' copies, a projection at a time
   int* gather_ids = nullptr;
   int* gather_slot = nullptr;   // gather_plan's copy a pair makes
+  // The hybrid cold experts (rounds): the sequence's mailbox (mapped host memory), its visits' record, and the GPU's
+  // gate|up ids and gather copies without the CPU's pairs.
+  HybridMailbox* hybrid_box = nullptr;
+  HybridVisit* hybrid_visit = nullptr;
+  int *hybrid_ids = nullptr, *hybrid_copy = nullptr;
   float* moe_guess = nullptr;  // rounds: the experts' scores moe_prefetch guesses from (n_experts floats), then
                               // the mixed row moe_guess_scores reads (hidden floats)
   // moe_act: the activations in float32, or in bf16 where a fused round's gate|up GEMM writes the down GEMM's input
@@ -517,6 +526,9 @@ void* device_alias(size_t bytes, DevicePieces* out);
 void* expert_pages(size_t total, size_t resident, DevicePieces* out);
 void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, size_t bi, uint8_t* scratch);
 void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t bi);
+// The CPU's reads of a host-located expert page (the hybrid cold experts' workers), beside the device's access; a
+// remap drops them.  False where the driver refuses.
+bool grant_host_reads(const DevicePieces& pieces, size_t page);
 // Whether the device maps memory in pieces (VMM: its capability and the driver's functions), and the floor
 // device_room keeps below memory made of them: kPiecesFloor for pieces of kPieceBytes at most, kPagedFloor where the
 // granularity is larger or there is no VMM (one allocation instead).

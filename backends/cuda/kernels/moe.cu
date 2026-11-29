@@ -1521,6 +1521,33 @@ __global__ void k_gather_copy(GatherPlanes planes, const int* ids, const int* co
   if (slot >= 0) copy_expert_planes(planes, ids[pair], slot);
 }
 
+__global__ void k_copy_page_bytes(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t bytes, bool wide) {
+  const size_t step = size_t(gridDim.x) * blockDim.x, first = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (wide) {
+    auto* d = reinterpret_cast<uint4*>(dst);
+    const auto* s = reinterpret_cast<const uint4*>(src);
+    for (size_t i = first; i < bytes / 16; i += step) d[i] = s[i];
+  } else {
+    for (size_t i = first; i < bytes; i += step) dst[i] = src[i];
+  }
+}
+
+void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st) {
+  if (!bytes) return;
+  const bool wide = (reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src) | bytes) % 16 == 0;
+  // Enough blocks in flight to keep the link's reads full (a host page's), one 16-byte load a thread at most.
+  const unsigned blocks = unsigned(std::clamp<size_t>(bytes / (16 * 256), 1, 2048));
+  k_copy_page_bytes<<<blocks, 256, 0, st>>>(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), bytes, wide);
+
+}
+
+void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st) {
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(dtype);
+  if (!ops || !ops->hybrid_finish) throw std::logic_error("hybrid_finish: a block type the CPU does not compute");
+  if (pairs > 0) ops->hybrid_finish(a, fuse_act, pairs, st);
+}
+
 void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st) {
   if (planes.blocks) k_gather_copy<<<dim3(planes.blocks, pairs), 128, 0, st>>>(planes, ids, copy_slot);
 }

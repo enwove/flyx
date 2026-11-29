@@ -57,6 +57,7 @@ constexpr uint32_t kGgmlBF16 = 30;
 constexpr uint32_t kGgmlMXFP4 = 39;
 constexpr uint32_t kGgmlNVFP4 = 40;
 constexpr uint32_t kGgmlQ2_0 = 42;
+constexpr uint32_t kGgmlIQ2_XXS = 16;
 
 uint16_t f32_to_bf16(float f) {
   uint32_t u = 0;
@@ -262,6 +263,20 @@ std::vector<uint8_t> gen_bf16(std::mt19937& rng, size_t n, float sd) {
   return out;
 }
 
+// IQ2_XXS blocks of 256 values: a binary16 scale, then 64 bytes of grid rows, signs and sub-block scales; any bytes
+// are a valid block.
+std::vector<uint8_t> gen_iq2_xxs(std::mt19937& rng, size_t n) {
+  const size_t nb = n / 256;
+  std::vector<uint8_t> out(nb * 66);
+  for (size_t b = 0; b < nb; ++b) {
+    uint8_t* dst = out.data() + b * 66;
+    const uint16_t dh = f32_to_f16(draw_uniform(rng, 0.002f, 0.01f));
+    std::memcpy(dst, &dh, 2);
+    for (int i = 0; i < 64; ++i) dst[2 + i] = uint8_t(draw_int(rng, 0, 255));
+  }
+  return out;
+}
+
 std::vector<uint8_t> gen_q8_0(std::mt19937& rng, size_t n, float sd) {
   const size_t nb = n / 32;
   std::vector<uint8_t> out(nb * 34);
@@ -324,6 +339,7 @@ struct TinySpec {
   float eps = 1e-6f, qk_clip = 6.f, rel_clip = 4.f, log_alpha = 0.2f;
   float route_scale = 1.5f, situ_beta = 6.f, situ_linear_beta = 8.f, softcap = 30.f;
   bool packed_gate_nvfp4_down = false;
+  bool iq_gate = false;  // gate|up in IQ2_XXS beside Q8_0 down (the hybrid cold experts' CPU type)
   std::vector<bool> is_swa = {true, false, true, false, true, false};
 };
 
@@ -524,9 +540,13 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
       else if (dt == kGgmlMXFP4) data = gen_mxfp4(rng, n);
       else if (dt == kGgmlQ2_0) data = gen_q2_0(rng, n);
       else if (dt == kGgmlQ8_0) data = gen_q8_0(rng, n, 0.08f);
+      else if (dt == kGgmlIQ2_XXS) data = gen_iq2_xxs(rng, n);
       w.add_tensor(name, {uint64_t(E), uint64_t(N), uint64_t(K)}, dt, std::move(data));
     };
-    const uint32_t gate_type = c.packed_gate_nvfp4_down && exp_dt == kGgmlNVFP4 ? kGgmlQ8_0 : exp_dt;
+    if (c.iq_gate) exp_dt = kGgmlQ8_0;
+    const uint32_t gate_type = c.iq_gate                                         ? kGgmlIQ2_XXS
+                               : c.packed_gate_nvfp4_down && exp_dt == kGgmlNVFP4 ? kGgmlQ8_0
+                                                                                   : exp_dt;
     add_3d(b + "ffn_gate_up_exps.weight", c.n_experts, 2 * c.inter, c.H, gate_type);
     add_3d(b + "ffn_down_exps.weight", c.n_experts, c.H, c.inter, exp_dt);
     if (exp_dt == kGgmlNVFP4) {
@@ -1410,6 +1430,95 @@ void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base,
   std::filesystem::remove_all(profile, ec);
 }
 
+// The hybrid cold experts (expert_hybrid) end to end: a tiny model whose gate|up is IQ2_XXS in a plane of the VMM
+// granule (8 experts of 512 x 1024), split 4 of 8 on the mapped path, so every expert's gate|up stays in host pages
+// the CPU's workers read (the scale plane, small, in device memory with a host copy for them).  With the CPU taking
+// half a visit's host experts, all of them, or none in time (a wait of 0 us: the GPU computes them itself), and the
+// share measured at load: the tokens, two interleaved sessions' tokens and a lookup round's logits of the split
+// without the hybrid, bit for bit.
+void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
+  TinySpec wide = base;
+  wide.H = 512;
+  wide.inter = 1024;
+  wide.n_experts = 8;
+  wide.iq_gate = true;
+  const auto path = dir / "tiny_inkling2_hybrid.gguf";
+  write_tiny_inkling2(path, wide, false, 2005);
+  std::vector<int32_t> want_tokens, want_pair;
+  std::vector<float> want_logits;
+  for (const std::string place :
+       {std::string(""), std::string(",expert_hybrid=1,expert_hybrid_share=50"),
+        std::string(",expert_hybrid=1,expert_hybrid_share=100"),
+        std::string(",expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0"),
+        std::string(",expert_hybrid=1"), std::string(",expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1,"
+                                                     "fusion=0")}) {
+    const std::string options = "head_cert=0,expert_profile=0,gpu_experts=4" + place;
+    auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = options});
+    const auto* api = e->api();
+    const auto tokens = fresh_gen(*e, prompt, 12);
+    std::vector<int32_t> pair;
+    {
+      std::string error;
+      Session a(e.get()), b(e.get());
+      if (!a.init(&error) || !b.init(&error)) throw std::runtime_error(error);
+      GenerateRequest request;
+      request.prompt = prompt;
+      request.max_new_tokens = 12;
+      request.ignore_eos = true;
+      std::vector<int32_t> result[2];
+      auto collect = [&](int index) {
+        return [&, index](std::string_view, const int32_t* ids, int count) {
+          result[index].insert(result[index].end(), ids, ids + count);
+          return true;
+        };
+      };
+      Generation first(&a, request, collect(0)), second(&b, request, collect(1));
+      while (!first.done() || !second.done()) {
+        if (!first.done()) first.advance(true);
+        if (!second.done()) second.advance(true);
+      }
+      pair = result[0];
+      pair.insert(pair.end(), result[1].begin(), result[1].end());
+    }
+    std::vector<float> logits;
+    {
+      Session s(e.get());
+      std::string err;
+      if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+      const int vocab = e->model().desc().vocab, prefix = int(prompt.size());
+      flyx_gen_params plain{};
+      plain.top_p = 1.f;
+      flyx_round_result r{};
+      if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), prefix, &plain) || api->read(s.seq(), &r))
+        throw std::runtime_error(api->last_error());
+      auto round = [&](flyx_plan* plan, const flyx_gen_params& g, int rows) {
+        if (api->launch(plan, s.seq(), &g) || api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
+        for (int row = 0; row < rows; ++row) {
+          const size_t at = logits.size();
+          logits.resize(at + vocab);
+          if (api->logits(s.seq(), row, logits.data() + at)) throw std::runtime_error(api->last_error());
+        }
+      };
+      const int32_t drafts[] = {tokens[1], tokens[2], (tokens[3] + 1) % vocab};
+      flyx_gen_params given = plain;
+      given.drafts = drafts;
+      given.n_drafts = 3;
+      given.drafts_at = prefix + 1;
+      round(e->lookup_plan(0), given, 4);
+      round(e->round_plan(0), plain, 1);
+    }
+    if (want_tokens.empty()) {
+      want_tokens = tokens;
+      want_pair = pair;
+      want_logits = logits;
+      check(tokens.size() == 12 && pair.size() == 24, "the IQ2_XXS tiny model decodes its reference");
+      continue;
+    }
+    check(tokens == want_tokens && pair == want_pair && logits == want_logits,
+          "hybrid cold experts give the split's tokens and round logits, bit for bit (" + place + ")");
+  }
+}
+
 // Device bytes the backend's model holds (weights and the copies made of them).
 uint64_t weight_bytes(const Engine& e) {
   flyx_memory_info mi{};
@@ -1863,6 +1972,7 @@ int main(int argc, char** argv) {
       test_cpu_experts_calibration_placement(bf16_gguf);
       test_cpu_experts_short_pass(mixed_gguf, "mixed weights");
       test_mapped_experts(dir, spec, prompt);
+      test_hybrid_experts(dir, spec, prompt);
       {
         TinySpec experts = spec;
         experts.packed_gate_nvfp4_down = true;

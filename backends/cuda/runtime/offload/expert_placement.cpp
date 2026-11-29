@@ -81,6 +81,12 @@ void OffloadRuntime::finish_prompt(cudaStream_t stream) {
   if (mapped_) mapped_->finish_prompt(stream);
 }
 
+HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }
+
+void OffloadRuntime::hybrid_wake() const {
+  if (auto* pool = hybrid()) pool->wake();
+}
+
 void OffloadRuntime::request_boundary(bool begin, cudaStream_t stream) {
   if (mapped_) mapped_->request_boundary(begin, stream);
   if (cold_ && begin) {
@@ -157,7 +163,18 @@ void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
   ws.pending_counts = false;
 }
 
-void OffloadRuntime::on_session_close(flyx_bmodel*, const flyx_seq* sequence) {
+void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) {
+  if (auto* pool = hybrid(); pool && sequence && sequence->own.hybrid_box) {
+    pool->remove(sequence->own.hybrid_box);
+    HybridVisit v{};
+    const bool read =
+        m && m->verbose && cudaMemcpy(&v, sequence->own.hybrid_visit, sizeof(v), cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (read && v.handed)
+      std::fprintf(stderr,
+                   "flyx-cuda: hybrid cold experts: a session's layer visits handed the CPU %u times, %u of them "
+                   "computed by the GPU (late or refused)\n",
+                   v.handed, v.landed_late);
+  }
   if (mapped_) mapped_->close(sequence);
   if (!cold_) return;
   auto& ws = *cold_;
