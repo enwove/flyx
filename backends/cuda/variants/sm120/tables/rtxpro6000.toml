@@ -1,8 +1,9 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 # Tuning table for NVIDIA RTX PRO 6000 Blackwell Server Edition, written by `cuda_bench tune gemm 6144x4096 4096x4096
 # 24576x4096 4096x12288` (GB/s of weights streamed in brackets): Qwen3-8B's bf16 GEMMs as the engine runs them
-# (q|k|v, attention out, mlp gate|up, mlp down), and, below, its Q8_0 pass rules from gpt-oss-20b and Gemma 4 E2B's
-# and E4B's heads in W12 (`cuda_bench place`); every other shape and family the RTX 5090's.
+# (q|k|v, attention out, mlp gate|up, mlp down), and, below, Gemma 4 31B's and Qwen3.8-27B's 5376- and 5120-wide ones,
+# this GPU's Q8_0 pass rules from gpt-oss-20b and Gemma 4 E2B's and E4B's heads in W12 (`cuda_bench place`); every
+# other shape and family the RTX 5090's.
 # 2026-11-25, RTX PRO 6000 Blackwell Server Edition 96 GB, 600 W, driver 620.70.06, CUDA 13.4.
 # Verified on Qwen3-8B (BF16) with DSpine at 15 drafts (docs/benchmarks.md section 3, the same answers): GSM8K 617.6 to
 # 642.6 tok/s, HumanEval 490.8 to 505.0 against the RTX 5090's table.
@@ -26,7 +27,12 @@ nvfp4_planes_kib = 192
 # GEMMs, the worst of 8 placements of the rows: gate|up 12288x1536 at 8 rows 26.9 -> 26.0 us, down 1536x6144
 # 25.9 -> 18.4, at 16 rows 34.1 -> 31.8 and 35.7 -> 29.9; at 1 row the same; none of E2B's or E4B's 31 shapes more than
 # 1% slower at any placement.  E2B BF16 with its assistant (GSM8K, the engine's widths and prompt lookup): 726 -> 754
-# tok/s against option skinny_l1=0, the same tokens.
+# tok/s against option skinny_l1=0, the same tokens.  Most of the down GEMMs' gain is in graphs of programmatic
+# dependent launches (pdl): 1536x6144 at 8 rows 25.6 -> 18.0 us with them, 18.0 -> 17.1 without (medians).  Qwen3-8B's
+# four shapes above and Qwen3.5-4B's ten bf16 ones (`cuda_bench tune`'s) are not slower at any placement; slower, with
+# pdl or without, at 6 to 8 of the 8 placements, is nt = 1 at 5..8 rows over a long K with 512 blocks or more (3 an SM):
+# 4096x17408 +1.3 to 2.4%, 5120x17408 +6.8 to 7.9%, Gemma 4 31B's down 5376x21504 +4.0 to 5.6% (medians, three
+# containers).  Such a shape wants rules of its own (below, the 31B's and Qwen3.8-27B's).
 skinny_l1 = true
 
 [[gemm]]  # qwen3-8b attention q|k|v
@@ -67,6 +73,93 @@ rules = [
   { rows = [2, 4], nt = 2, warps = 16, unroll = 8 },  # r4 1023
   { rows = [5, 8], nt = 1, warps = 16, unroll = 16 },  # r8 1040
   { rows = [9, 16], nt = 4, warps = 16, unroll = 4 },  # r16 1008
+]
+
+# Gemma 4 31B's bf16 GEMMs 5376 wide (attention out, MLP down) and Qwen3.8-27B's and its EAGLE-4 drafter's 5120 wide
+# (the Workstation Edition's table's shapes): `cuda_bench tune gemm 5376x8192 5376x16384 5376x21504 5120x5120 5120x6144
+# 5120x15360 5120x16384 5120x17408`, 2026-11-29, under skinny_l1 (GB/s of weights streamed in brackets; with a round
+# set's planes first in its arena, plane_gap(K) apart, two more runs give them within 1% and pick the same rules, but
+# nt = 2 at 5..8 rows of 5120x15360 in both and of 5120x17408 in one).  The rules for shapes no table lists ran them on
+# nt = 1 at 5..8 rows, slower under skinny_l1 (above).  These under it against those under the driver's carveout (the
+# base), on that layout: `cuda_bench place 21504`, us a launch at the best and the worst of 8 placements, at 8 rows:
+# 5376x21504 161.3-163.0 (182.2-188.0), 5376x16384 117.1-118.1 (130.7-132.6), 5376x8192 59.3-59.9 (64.7-65.6),
+# 5120x17408 124.5-125.5 (139.3-143.5), 5120x16384 111.3-112.7 (128.0-129.7), 5120x15360 109.2-110.5 (125.6-129.0),
+# 5120x6144 45.5-46.1 (49.8-51.4), 5120x5120 37.3-37.7 (42.1-43.2); at 1, 4 and 16 rows 2.5 to 19% faster (medians);
+# every shape and row count's worst placement faster than its old best.  Gemma 4 31B BF16 with its assistant (GSM8K,
+# -n 128) against the base: width 7 112.1 -> 117.6 tok/s, the engine's widths 117.4 -> 126.1, the same tokens.
+[[gemm]]  # gemma-4 31B attention out (sliding)
+format = "bf16"
+n = 5376
+k = 8192
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1458 r4 1451
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1431 r16 1368
+]
+
+[[gemm]]  # gemma-4 31B attention out (global)
+format = "bf16"
+n = 5376
+k = 16384
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1505 r4 1482
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1459 r16 1404
+]
+
+[[gemm]]  # gemma-4 31B mlp down
+format = "bf16"
+n = 5376
+k = 21504
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1495 r4 1446
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1377 r16 1316
+]
+
+[[gemm]]  # qwen3.8-27b bf16 5120x5120
+format = "bf16"
+n = 5120
+k = 5120
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1388 r4 1388
+  { rows = [5, 8], nt = 2, warps = 16, unroll = 8 },  # r8 1330
+  { rows = [9, 16], nt = 2, warps = 16, unroll = 4 },  # r16 1240
+]
+
+[[gemm]]  # qwen3.8-27b bf16 5120x6144
+format = "bf16"
+n = 5120
+k = 6144
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1400 r4 1400
+  { rows = [5, 8], nt = 2, warps = 16, unroll = 8 },  # r8 1305
+  { rows = [9, 16], nt = 4, warps = 16, unroll = 4 },  # r16 1241
+]
+
+[[gemm]]  # qwen3.8-27b bf16 5120x15360
+format = "bf16"
+n = 5120
+k = 15360
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1484 r4 1456
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1378 r16 1316
+]
+
+[[gemm]]  # qwen3.8-27b bf16 5120x16384
+format = "bf16"
+n = 5120
+k = 16384
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1502 r4 1483
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1451 r16 1402
+]
+
+[[gemm]]  # qwen3.8-27b mlp down
+format = "bf16"
+n = 5120
+k = 17408
+rules = [
+  { rows = [1, 1], nt = 1, warps = 8, unroll = 8 },  # r1 1487
+  { rows = [2, 4], nt = 2, warps = 16, unroll = 8 },  # r4 1459
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1380 r16 1316
 ]
 
 # Gemma 4 E2B's and E4B's heads in W12 (the same bits as bf16), 2026-11-29, a round set's planes first in its arena,
