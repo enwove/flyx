@@ -2915,8 +2915,12 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
                         (!moe_q8_mins(gate) || x_staged_moe_mins) && moe_round_q8(gate, R, K, H, msc, L);
     const bool q8_in = round_q8 || pre_q8;
-    bf16* act_bf16 =
-        q8_in && moe_round_bf16_down(f.down, R, K, I, msc, L) ? reinterpret_cast<bf16*>(rv.b.moe_act) : nullptr;
+    // The activations in bf16 straight into the down GEMM: an NVFP4 round's, or a pass's on MXFP4 bf16 experts (fused,
+    // one gate|up matrix: the same bits as staging them)
+    const bool bf16_pass = fused && !f.separate_gate_up && moe_mxfp4_bf16_act_staged(f.gate_up, R, L);
+    bf16* act_bf16 = (q8_in && moe_round_bf16_down(f.down, R, K, I, msc, L)) || bf16_pass
+                         ? reinterpret_cast<bf16*>(rv.b.moe_act)
+                         : nullptr;
     // The hybrid cold experts through the mapped pages (not with the gathered copies of every expert): the gate|up
     // GEMM leaves the CPU's pairs out (a round of two or more rows filters them as a bank of every expert; one of a
     // row skips them), and its tiles do not serve the down GEMM, which takes every pair unless hybrid_down hands down
