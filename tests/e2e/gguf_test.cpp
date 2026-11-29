@@ -22,10 +22,11 @@
 //   close; what a spent budget refuses, as the tokenizer writes it, and a refusal held there in the model's reply.
 // * Gemma 4 (tests/core/modelfile/tiny_gemma4.py): dense, its experts in
 //   Q8_0, float32 and GGML's NVFP4, E2B's and E4B's layers, its assistant from
-//   its directory and from its GGUF, and the same weights through
-//   python/convert as .flyx files; two sessions decoding at once, and a
-//   session's continuation and edited prompt; a prompt's last row the same
-//   logits, bit for bit, whichever passes of more than 16 rows prefill it.
+//   its directory and from its GGUF (and the models it is refused beside), and
+//   the same weights through python/convert as .flyx files; two sessions
+//   decoding at once, and a session's continuation and edited prompt; a
+//   prompt's last row the same logits, bit for bit, whichever passes of more
+//   than 16 rows prefill it.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -830,6 +831,8 @@ void gemma4_moe_nvfp4(const std::string& dir, const std::string& backend) {
 // Gemma 4's assistant beside the tiny model (models/gemma4/assistant.h): the first round drafts what transformers'
 // assistant drafts on the same K/V (its drafts of a clear margin), and its rounds give plain decoding's tokens, greedy
 // and seeded, also in two sessions whose rounds are launched together and through golden()'s sequence in one session.
+// An assistant is refused beside a model whose K/V heads its layers do not read, or of another architecture, and a
+// second one beside a model.
 void gemma4_assistant(const std::string& dir, const std::string& backend) {
   const std::string path = dir + "/tiny_gemma4.gguf", assistant = dir + "/tiny_gemma4_assistant";
   std::ifstream f(dir + "/golden_gemma4.json");
@@ -866,6 +869,23 @@ void gemma4_assistant(const std::string& dir, const std::string& backend) {
           "tiny gemma4: its assistant's GGUF drafts as its directory does");
   }
   check(compared >= 10, "tiny gemma4: " + std::to_string(compared) + " of its assistant's drafts compared");
+  // Refused: an assistant beside a model whose K/V heads its layers do not read (the dense model's global layers and
+  // E2B's and E4B's differ, both ways), beside another architecture's model, and a second one.
+  const auto refused = [&](const char* model, const std::vector<std::string>& files) {
+    return refusal(dir + "/" + model, backend, {.speculative = true, .drafter = "mtp", .drafter_files = files});
+  };
+  std::string why = refused("tiny_gemma4_e.gguf", {assistant});
+  check(why.find("K/V heads are not its target's") != std::string::npos,
+        "tiny gemma4's assistant beside E2B's and E4B's layers: refused (" + why + ")");
+  why = refused("tiny_gemma4.gguf", {dir + "/tiny_gemma4_e_assistant"});
+  check(why.find("K/V heads are not its target's") != std::string::npos,
+        "tiny gemma4_e's assistant beside the dense model: refused (" + why + ")");
+  why = refused("tiny_qwen3_gguf.gguf", {assistant});
+  check(why.find("which a qwen3 model does not run") != std::string::npos,
+        "Gemma 4's assistant beside a Qwen3: refused (" + why + ")");
+  why = refused("tiny_gemma4.gguf", {assistant, assistant + ".gguf"});
+  check(why.find("has its MTP drafter already") != std::string::npos,
+        "the assistant twice (its directory and its GGUF): refused (" + why + ")");
 }
 
 // The tiny Gemma 4's weights from transformers' layout through python/convert (tiny_gemma4.flyx: float32, the blocks'
