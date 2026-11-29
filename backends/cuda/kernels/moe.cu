@@ -1592,7 +1592,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     if (!ops) throw std::runtime_error("moe_gate_up: unsupported GGML block dtype " + std::to_string(W.blk.dtype));
     const bool has_sc = sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
     const int chunk = has_sc ? std::max(1, sc->chunk_rows) : rows;
-    const int pass = std::max(rows, L.pass_rows);
+    const int pass = L.pass_rows ? L.pass_rows : rows;
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0);
@@ -1677,7 +1677,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
     const bool has_sc =
         sc && sc->tasks && sc->pairs && sc->down_buf && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
     const int chunk = has_sc ? std::max(1, sc->chunk_rows) : rows;
-    const int pass = std::max(rows, L.pass_rows);
+    const int pass = L.pass_rows ? L.pass_rows : rows;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0);
       const float* ac = act + size_t(r0) * top_k * ld_act;

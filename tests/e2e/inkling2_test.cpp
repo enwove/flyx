@@ -1238,6 +1238,36 @@ void test_cpu_experts_prompt_split(const std::filesystem::path& path, const std:
         model + ": experts on the CPU, a prompt in passes of 32 and 24 rows == in one pass of 56 (class K)");
 }
 
+// A prompt pass of 16 rows or fewer takes the rounds' expert kernels with experts on the CPU too.  The resident
+// experts' down projection there runs a row a routed pair (top_k 1), so it names the pass's rows (Launch::pass_rows):
+// without them a pass of 12 rows (24 pairs) took the prompt kernel (moe_mmq) on the MXFP4 and Q2_0 layers.  With
+// moe_mmq=0 no pass takes it, so the prompt's last row has the same logits either way.
+void test_cpu_experts_short_pass(const std::filesystem::path& path, const std::string& model) {
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 12; ++i) prompt.push_back(10 + (i * 11) % 240);
+  std::vector<float> logits[2];
+  for (int mmq = 0; mmq < 2; ++mmq) {
+    auto e = load_engine(path.string(), "cuda",
+                         {.prefill_chunk = 64,
+                          .backend_opts = std::string("head_cert=0,gpu_experts=2,expert_prefill_min=32,moe_mmq=") +
+                                          (mmq ? "1" : "0")});
+    const auto* api = e->api();
+    Session s(e.get());
+    std::string err;
+    if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+    flyx_gen_params plain{};
+    plain.top_p = 1.f;
+    flyx_round_result r{};
+    if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &plain) || api->read(s.seq(), &r))
+      throw std::runtime_error(api->last_error());
+    logits[mmq].resize(size_t(e->model().desc().vocab));
+    if (api->logits(s.seq(), 0, logits[mmq].data())) throw std::runtime_error(api->last_error());
+  }
+  check(std::memcmp(logits[0].data(), logits[1].data(), logits[0].size() * sizeof(float)) == 0,
+        model + ": experts on the CPU, a prompt pass of 12 rows (24 routed pairs) takes the rounds' kernels "
+                "(moe_mmq=1 == moe_mmq=0)");
+}
+
 // With experts on the CPU their placement changes bits, so only users' requests move them (request_boundary): prompt
 // passes through the raw API before any request, as the load's calibration runs, leave the placement as loaded, and a
 // prompt's logits afterwards are a fresh engine's.  That prompt has 8 rows, below the staging threshold, so its cold
@@ -1831,6 +1861,7 @@ int main(int argc, char** argv) {
       // as well): BF16 and NVFP4 experts, then packed 8-bit gate|up beside NVFP4 down.
       test_cpu_experts_prompt_split(bf16_gguf, "BF16 trunk");
       test_cpu_experts_calibration_placement(bf16_gguf);
+      test_cpu_experts_short_pass(mixed_gguf, "mixed weights");
       test_mapped_experts(dir, spec, prompt);
       {
         TinySpec experts = spec;

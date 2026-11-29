@@ -141,8 +141,11 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
           pairs.chunk_rows *= pairs.max_top_k;
           pairs.max_top_k = 1;
         }
+        // Its rows are pairs: the pass's own rows pick the kernel (a pass of 16 rows or fewer, the rounds').
+        Launch by_pass = L;
+        by_pass.pass_rows = ps.rows;
         moe_down(b.moe_act, I, f.down, ws.resident_ids, ws.ones, rows * K, 1, H, I, ws.gpu_slots, H, false,
-                 sc ? &pairs : nullptr, L);
+                 sc ? &pairs : nullptr, by_pass);
       }
       if (t) CK(cudaEventRecord(ws.timer[1], L.st));
       handoff.wait();
