@@ -3,7 +3,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <string>
 #include <thread>
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -22,16 +28,47 @@ void relax() {
   std::this_thread::yield();
 #endif
 }
-// The cores but one (two hardware threads a core where the CPU runs them), so the engine's own thread keeps a core.
-int default_threads() {
-  const unsigned logical = std::thread::hardware_concurrency();
-  const int cores = logical > 1 ? int(logical / 2) : 1;
-  return std::clamp(cores - 1, 1, 16);
+std::string read_line(const char* path) {
+  std::string s;
+  if (FILE* f = std::fopen(path, "r")) {
+    char buf[128];
+    if (std::fgets(buf, sizeof(buf), f)) s = buf;
+    std::fclose(f);
+  }
+  return s;
+}
+// The CPUs this process may run on: its affinity mask's and, on Linux, at most its cgroup's CPU quota.
+int usable_cpus() {
+  int n = int(std::thread::hardware_concurrency());
+#if defined(__linux__)
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) > 0)
+    n = n > 0 ? std::min(n, CPU_COUNT(&set)) : CPU_COUNT(&set);
+  int quota = cgroup_cpu_max_cpus(read_line("/sys/fs/cgroup/cpu.max"));
+  if (!quota)  // cgroup v1: the quota and the period in two files (-1: none)
+    quota = cgroup_cpu_max_cpus(read_line("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") + " " +
+                                read_line("/sys/fs/cgroup/cpu/cpu.cfs_period_us"));
+  if (quota > 0) n = n > 0 ? std::min(n, quota) : quota;
+#endif
+  return std::max(1, n);
 }
 }  // namespace
 
+int cgroup_cpu_max_cpus(const std::string& cpu_max) {
+  long long quota = 0, period = 0;
+  if (std::sscanf(cpu_max.c_str(), "%lld %lld", &quota, &period) != 2 || quota <= 0 || period <= 0) return 0;
+  return int(std::max(1LL, quota / period));
+}
+
+int hybrid_default_threads(int logical, int usable) {
+  const int cores = logical > 1 ? logical / 2 : 1;
+  return std::clamp(std::min(cores, usable) - 1, 1, 16);
+}
+
 HybridPool::HybridPool(int threads, CpuIsa isa) : isa_(isa) {
-  const int n = threads > 0 ? std::min(threads, 64) : default_threads();
+  const int n = threads > 0 ? std::min(threads, 64)
+                            : hybrid_default_threads(int(std::thread::hardware_concurrency()), usable_cpus());
   for (int i = 0; i < n; ++i) workers_.emplace_back([this, i] {
     while (!stop_.load(std::memory_order_relaxed)) {
       if (take_chunk()) continue;
@@ -186,6 +223,9 @@ bool HybridPool::lead() {
     if (bell == b.seen) continue;
     next_box_ = (next_box_ + i + 1) % boxes_.size();
     b.seen = bell;
+    // Awake until kAwakeMs past the last visit, not only the round's launch: a round longer than that (a narrow link's,
+    // 130 ms at width 3) would otherwise find the workers asleep for its last visits.
+    awake_until_.store(now_ns() + int64_t(kAwakeMs) * 1000000);
     std::atomic_thread_fence(std::memory_order_acquire);  // the visit's contents after its doorbell
     if (!start(b, bell)) b.box->ticket = bell | kHybridRefused;
     return true;

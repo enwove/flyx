@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -20,9 +21,18 @@
 
 namespace flyx::cuda {
 
+// The CPUs a cgroup's CPU quota gives ("quota period", as cpu.max writes it), rounded down and at least one; 0 where
+// there is none ("max period", -1, or anything else).
+int cgroup_cpu_max_cpus(const std::string& cpu_max);
+// The workers by default: the cores but one (two hardware threads a core where the CPU runs them, so the engine's own
+// thread keeps a core), within the CPUs the process may use (its affinity, a container's CPU quota), at most 16.
+// Workers past a quota are throttled together, mid-visit: on a 96-thread host with a quota of 11.5 CPUs, 16 workers
+// left 109 of a session's 1,233 handed visits to the GPU, 10 left 2.
+int hybrid_default_threads(int logical, int usable);
+
 class HybridPool {
  public:
-  // threads: workers (0: the cores but one, at most 16); isa: the widest instruction set to use.
+  // threads: workers (0: hybrid_default_threads of this machine); isa: the widest instruction set to use.
   HybridPool(int threads, CpuIsa isa);
   ~HybridPool();
   HybridPool(const HybridPool&) = delete;
@@ -36,7 +46,7 @@ class HybridPool {
   // A sequence's mailbox.  remove returns once no worker uses it.
   void add(HybridMailbox* box);
   void remove(HybridMailbox* box);
-  // A round launch: the workers watch the mailboxes until they have had nothing to do for kAwakeMs.
+  // A round launch: the workers watch the mailboxes until kAwakeMs past the last visit they started (or the launch).
   void wake();
   // Before expert pages change content or backing: no new visit is taken, the current one ends, and a visit rung and
   // not yet answered is refused; resume() lets the workers take visits again.
