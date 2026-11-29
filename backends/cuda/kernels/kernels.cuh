@@ -1458,7 +1458,8 @@ struct FlashWindow {
   bool history = false;  // Every key in the window precedes the first query.
   const float* sinks = nullptr;  // [nh]: attention()'s sinks, joining the last window's denominators
   // A sliding window (attention()'s window, binary16 caches): a query at p attends to keys (p - sliding, p], held in
-  // a ring of `ring` slots (key p at p % ring; 0: at p); k_flash_prefill alone takes it.
+  // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more); the per-head kernels take it
+  // (k_flash_prefill_pipe for heads of 64 on binary16 caches, else k_flash_prefill), the grouped ones do not.
   int sliding = 0, ring = 0;
 };
 // forms: FlashForms, on binary16 caches and heads of 64 alone (attention_takes_forms).
