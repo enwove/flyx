@@ -40,10 +40,11 @@
                          .flyx of that (its MoE rules)
     tiny_gemma4_e.gguf, golden_gemma4_e.json, tiny_gemma4_e_assistant/, hf_gemma4_e/, tiny_gemma4_e.flyx
                          the same layers as E2B and E4B lay theirs out: an input of its own for every layer (64 wide,
-                         per_layer_token_embd and per_layer_model_proj) through a stage after each MLP, v projected on
-                         the global layers too, the last two layers reading the K/V of the last of their kind before
-                         them (q and o alone) with MLPs twice as wide; its assistant's head clustered (16 clusters of
-                         32 tokens, the 4 best scored), as E4B's
+                         per_layer_token_embd and per_layer_model_proj) through a stage after each MLP; global layers
+                         of heads of 512 as every real Gemma 4's (4 query heads over the sliding layers' 2 K/V heads,
+                         rotary on 128 of the dims), v projected on them too; the last two layers reading the K/V of
+                         the last of their kind before them (q and o alone) with MLPs twice as wide; its assistant's
+                         head clustered (16 clusters of 32 tokens, the 4 best scored), as E4B's
     hf_gemma4_nvfp4/, tiny_gemma4_nvfp4.flyx
                          the same with its MLPs' linears in NVFP4 as ModelOpt writes them (its attention left in
                          float, as NVIDIA's Gemma-4-31B-IT-NVFP4 leaves it), and its .flyx
@@ -74,6 +75,7 @@ SPECIALS = ["<pad>", "<eos>", "<bos>", "<unk>", "<turn|>"]
 MIN_MARGIN, NEW_TOKENS, CASES = 0.15, 12, 8
 N_EXPERTS, TOP_K, MOE_INTER = 8, 2, 32  # the experts (stem gemma4_moe)
 PER_LAYER, N_SHARED, CENTROIDS, CENTROID_TOP = 64, 2, 16, 4  # E2B's and E4B's (stem gemma4_e)
+HD_FULL_E = 512  # its global layers' heads: every real Gemma 4's (the CUDA backend has kernels of their own)
 # a clustered head's drafts: its best clusters at least this far from the next (binary16 K/V move its scores a few
 # hundredths, as they move a token's logits)
 MIN_CLUSTER_MARGIN = 0.15
@@ -88,6 +90,13 @@ def made_from() -> str:
     here = Path(__file__).resolve().parent
     return inputs_digest(Path(__file__), ("torch", "transformers", "tokenizers", "safetensors", "gguf", "numpy"),
                          files=(here / "tiny_gpt_oss.py", here / "make_gguf.py", E2E / "make_tiny.py"), dirs=(CONVERT,))
+
+
+def qk_norm_weights(rng, hd: int):
+    """A q or k norm's weights for heads of hd: from QK_LO to QK_HI (see put below), past HD_FULL dims times
+    (HD_FULL / hd) ** (1 / 4), which keeps q.k (a sum of hd products) as far apart as HD_FULL dims put it."""
+    spread = (HD_FULL / max(hd, HD_FULL)) ** 0.25
+    return rng.uniform(QK_LO * spread, QK_HI * spread, size=(hd,)).astype(np.float32)
 
 
 def write_hf(out: Path, cfg, sd, tokens, merges, specials):
@@ -164,12 +173,13 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
 
     torch.set_num_threads(min(4, os.cpu_count() or 1))  # a tiny model's products: more threads only spin
     nkv_full = NKV_SWA if e else NKV_FULL  # E2B's and E4B's global layers: the K/V heads of the others (v its own)
+    hd_full = HD_FULL_E if e else HD_FULL
     torch.manual_seed(20261128)
     rng = np.random.default_rng(20261128)
     layers = len(SLIDING)
     cfg = Gemma4TextConfig(
         vocab_size=VOCAB, hidden_size=H, intermediate_size=INTER, num_hidden_layers=layers, num_attention_heads=NH,
-        num_key_value_heads=NKV_SWA, head_dim=HD_SWA, global_head_dim=HD_FULL, num_global_key_value_heads=NKV_FULL,
+        num_key_value_heads=NKV_SWA, head_dim=HD_SWA, global_head_dim=hd_full, num_global_key_value_heads=NKV_FULL,
         sliding_window=WINDOW, layer_types=["sliding_attention" if s else "full_attention" for s in SLIDING],
         rope_parameters={"sliding_attention": {"rope_type": "default", "rope_theta": THETA_SWA},
                          "full_attention": {"rope_type": "proportional", "partial_rotary_factor": ROTARY,
@@ -220,8 +230,8 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     # head's logits
     put("token_embd.weight", rnd((VOCAB, H), 0.25), Q8, "model.embed_tokens.weight")
     put("output_norm.weight", 3 + rnd((H,), 0.3), None, "model.norm.weight")
-    rot = int(ROTARY * HD_FULL // 2)  # the global layers' turning pairs; llama.cpp's factors keep the others still
-    tensors.append(("rope_freqs.weight", np.array([1.0] * rot + [1e30] * (HD_FULL // 2 - rot), np.float32), None))
+    rot = int(ROTARY * hd_full // 2)  # the global layers' turning pairs; llama.cpp's factors keep the others still
+    tensors.append(("rope_freqs.weight", np.array([1.0] * rot + [1e30] * (hd_full // 2 - rot), np.float32), None))
     L, P = len(SLIDING), PER_LAYER
     if e:  # every layer's input of its own: a table of the tokens' and a projection of the embedded row
         put("per_layer_token_embd.weight", rnd((VOCAB, L * P), 0.25), Q8, "model.embed_tokens_per_layer.weight")
@@ -231,7 +241,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     inters = []
     for i, sliding in enumerate(SLIDING):
         b, p = f"blk.{i}.", f"model.layers.{i}."
-        nkv, hd = (NKV_SWA, HD_SWA) if sliding else (nkv_full, HD_FULL)
+        nkv, hd = (NKV_SWA, HD_SWA) if sliding else (nkv_full, hd_full)
         shared = e and i >= L - N_SHARED  # q and o alone: the K/V of the last layer of its kind before them
         inter = INTER * (2 if shared else 1)  # use_double_wide_mlp
         inters.append(inter)
@@ -243,11 +253,9 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
             put(b + "attn_v.weight", rnd((nkv * hd, H), 1 / np.sqrt(H)), Q8, p + "self_attn.v_proj.weight")
         # q.k is unscaled over q and k normed per head: norm weights of 1 would make each head's softmax nearly an
         # argmax, where any rounding of an input may move which key it picks; these keep its logits a few apart
-        put(b + "attn_q_norm.weight", rng.uniform(QK_LO, QK_HI, size=(hd,)).astype(np.float32), None,
-            p + "self_attn.q_norm.weight")
+        put(b + "attn_q_norm.weight", qk_norm_weights(rng, hd), None, p + "self_attn.q_norm.weight")
         if not shared:
-            put(b + "attn_k_norm.weight", rng.uniform(QK_LO, QK_HI, size=(hd,)).astype(np.float32), None,
-                p + "self_attn.k_norm.weight")
+            put(b + "attn_k_norm.weight", qk_norm_weights(rng, hd), None, p + "self_attn.k_norm.weight")
         put(b + "attn_output.weight", rnd((H, NH * hd), 1 / np.sqrt(NH * hd)), Q8, p + "self_attn.o_proj.weight")
         put(b + "post_attention_norm.weight", 2 + rnd((H,), 0.2), None, p + "post_attention_layernorm.weight")
         put(b + "ffn_norm.weight", 1 + rnd((H,), 0.1), None, p + "pre_feedforward_layernorm.weight")
@@ -308,8 +316,8 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     w.add_float32(a + "rope.freq_base", THETA)
     w.add_float32(a + "rope.freq_base_swa", THETA_SWA)
     w.add_float32(a + "attention.layer_norm_rms_epsilon", EPS)
-    w.add_uint32(a + "attention.key_length", HD_FULL)
-    w.add_uint32(a + "attention.value_length", HD_FULL)
+    w.add_uint32(a + "attention.key_length", hd_full)
+    w.add_uint32(a + "attention.value_length", hd_full)
     w.add_float32(a + "final_logit_softcapping", SOFTCAP)
     w.add_uint32(a + "attention.sliding_window", WINDOW)
     w.add_uint32(a + "attention.shared_kv_layers", N_SHARED if e else 0)
@@ -317,7 +325,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     w.add_array(a + "attention.sliding_window_pattern", list(SLIDING))
     w.add_uint32(a + "attention.key_length_swa", HD_SWA)
     w.add_uint32(a + "attention.value_length_swa", HD_SWA)
-    w.add_uint32(a + "rope.dimension_count", HD_FULL)
+    w.add_uint32(a + "rope.dimension_count", hd_full)
     w.add_uint32(a + "rope.dimension_count_swa", HD_SWA)
     bt = byte_tokens()
     merged = [bt[ord("t")] + bt[ord("h")], bt[ord("h")] + bt[ord("e")]]  # two merges: a tokenizer has some
@@ -404,22 +412,24 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
                 cases.append({"prompt": prompt, "tokens": tokens, "min_margin": margin})
     assert len(cases) == CASES, f"only {len(cases)} cases with a clear margin"
     if with_assistant:
-        write_assistant(assistant_dir, model, cases, rng, clustered=e, nkv_full=nkv_full)
+        write_assistant(assistant_dir, model, cases, rng, clustered=e, nkv_full=nkv_full, hd_full=hd_full)
     (out / f"golden_{stem}.json").write_text(json.dumps({"eos": eos, "cases": cases}), encoding="utf-8")
     stamp.write_text(digest)
 
 
-def write_assistant(out: Path, target, cases, rng, clustered: bool = False, nkv_full: int = NKV_FULL):
+def write_assistant(out: Path, target, cases, rng, clustered: bool = False, nkv_full: int = NKV_FULL,
+                    hd_full: int = HD_FULL):
     """The tiny model's assistant into out, and each case's drafts from it (case["drafts"]): its steps at the position
     after the prompt, each reading the target's K/V before it (a sliding layer's from WINDOW - 1 back), as flyx's
-    drafts read them (backend_abi.h flyx_gemma4_mtp_block)."""
+    drafts read them (backend_abi.h flyx_kv_shared_mtp_block).  nkv_full, hd_full: its global layer's K/V heads and head
+    dim, the target's global layers' (it reads their K/V)."""
     import torch
     from safetensors.torch import save_file
     from transformers import Gemma4AssistantConfig, Gemma4AssistantForCausalLM, Gemma4TextConfig
 
     tcfg = Gemma4TextConfig(
         vocab_size=VOCAB, hidden_size=A_H, intermediate_size=A_INTER, num_hidden_layers=len(A_LAYERS),
-        num_attention_heads=NH, num_key_value_heads=NKV_SWA, head_dim=HD_SWA, global_head_dim=HD_FULL,
+        num_attention_heads=NH, num_key_value_heads=NKV_SWA, head_dim=HD_SWA, global_head_dim=hd_full,
         num_global_key_value_heads=nkv_full, sliding_window=WINDOW,
         layer_types=["sliding_attention" if s else "full_attention" for s in A_LAYERS],
         rope_parameters={"sliding_attention": {"rope_type": "default", "rope_theta": THETA_SWA},
@@ -447,7 +457,7 @@ def write_assistant(out: Path, target, cases, rng, clustered: bool = False, nkv_
         if k.endswith("layer_scalar"):
             v = torch.from_numpy(rng.uniform(0.5, 1.5, size=shape).astype(np.float32))
         elif k.endswith("q_norm.weight"):
-            v = torch.from_numpy(rng.uniform(QK_LO, QK_HI, size=shape).astype(np.float32))
+            v = torch.from_numpy(qk_norm_weights(rng, shape[0]))
         elif k.endswith("post_attention_layernorm.weight") or k.endswith("post_feedforward_layernorm.weight"):
             v = 2 + rnd(shape, 0.2)
         elif k == "model.norm.weight":
@@ -465,7 +475,8 @@ def write_assistant(out: Path, target, cases, rng, clustered: bool = False, nkv_
     out.mkdir(parents=True, exist_ok=True)
     save_file(sd, str(out / "model.safetensors"), metadata={"format": "pt"})
     cfg.to_json_file(str(out / "config.json"), use_diff=False)  # every field, as the checkpoints list them
-    write_assistant_gguf(out.parent / (out.name + ".gguf"), {k: v.float().numpy() for k, v in sd.items()}, nkv_full)
+    write_assistant_gguf(out.parent / (out.name + ".gguf"), {k: v.float().numpy() for k, v in sd.items()}, nkv_full,
+                         hd_full)
     full = {k: v if k.endswith("token_ordering") else v.double() for k, v in sd.items()}
     full["lm_head.weight"] = full["model.embed_tokens.weight"]
     model.load_state_dict(full)
@@ -506,7 +517,7 @@ def write_assistant(out: Path, target, cases, rng, clustered: bool = False, nkv_
             case["drafts"] = drafts
 
 
-def write_assistant_gguf(path: Path, w, nkv_full: int = NKV_FULL):
+def write_assistant_gguf(path: Path, w, nkv_full: int = NKV_FULL, hd_full: int = HD_FULL):
     """The assistant's tensors w (transformers' names, float32) as llama.cpp's Gemma4AssistantModel writes them."""
     a = "gemma4-assistant."
     g = gguf.GGUFWriter(str(path), "gemma4-assistant")
@@ -520,20 +531,20 @@ def write_assistant_gguf(path: Path, w, nkv_full: int = NKV_FULL):
     g.add_float32(a + "rope.freq_base", THETA)
     g.add_float32(a + "rope.freq_base_swa", THETA_SWA)
     g.add_float32(a + "attention.layer_norm_rms_epsilon", EPS)
-    g.add_uint32(a + "attention.key_length", HD_FULL)
-    g.add_uint32(a + "attention.value_length", HD_FULL)
+    g.add_uint32(a + "attention.key_length", hd_full)
+    g.add_uint32(a + "attention.value_length", hd_full)
     g.add_uint32(a + "attention.sliding_window", WINDOW)
     g.add_uint32(a + "attention.shared_kv_layers", len(A_LAYERS))
     g.add_uint32(a + "embedding_length_per_layer_input", 0)
     g.add_array(a + "attention.sliding_window_pattern", list(A_LAYERS))
     g.add_uint32(a + "attention.key_length_swa", HD_SWA)
     g.add_uint32(a + "attention.value_length_swa", HD_SWA)
-    g.add_uint32(a + "rope.dimension_count", HD_FULL)
+    g.add_uint32(a + "rope.dimension_count", hd_full)
     g.add_uint32(a + "rope.dimension_count_swa", HD_SWA)
     g.add_uint32(a + "embedding_length_out", H)
     g.add_uint32(a + "nextn_predict_layers", len(A_LAYERS))
-    rot = int(ROTARY * HD_FULL // 2)
-    g.add_tensor("rope_freqs.weight", np.array([1.0] * rot + [1e30] * (HD_FULL // 2 - rot), np.float32))
+    rot = int(ROTARY * hd_full // 2)
+    g.add_tensor("rope_freqs.weight", np.array([1.0] * rot + [1e30] * (hd_full // 2 - rot), np.float32))
     g.add_tensor("token_embd.weight", w["model.embed_tokens.weight"])
     names = {"input_layernorm": "attn_norm", "self_attn.q_proj": "attn_q", "self_attn.o_proj": "attn_output",
              "self_attn.q_norm": "attn_q_norm", "post_attention_layernorm": "post_attention_norm",

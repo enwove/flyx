@@ -660,10 +660,11 @@ void gpt_oss_thinking_budget(const std::string& dir, const std::string& backend)
 // tokens, greedy and seeded, and on CUDA the unfused kernels the fused ones' and, teacher forced, the float64
 // backend's next token at all but at most four of 24 places.
 // E2B's and E4B's layers (tiny_gemma4_e.gguf): an input of its own for every layer through a stage after each MLP,
-// the last layers reading the K/V of the last of their kind before them.  Transformers' tokens, prefill in passes of
-// up to 16 and 64 rows; prompt lookup's rounds and the unfused kernels give plain decoding's; its assistant, its head
-// clustered as E4B's, drafts as transformers' does after each prompt (from its directory: its GGUF, as llama.cpp's
-// converter writes one, has no clusters and scores every token) and its rounds give plain decoding's tokens.
+// global layers of heads of 512 as every real Gemma 4's, the last layers reading the K/V of the last of their kind
+// before them.  Transformers' tokens, prefill in passes of up to 16 and 64 rows; prompt lookup's rounds and the
+// unfused kernels give plain decoding's; its assistant, its head clustered as E4B's, drafts as transformers' does
+// after each prompt (from its directory: its GGUF, as llama.cpp's converter writes one, has no clusters and scores
+// every token) and its rounds give plain decoding's tokens.
 void gemma4_e(const std::string& dir, const std::string& backend) {
   const std::string path = dir + "/tiny_gemma4_e.gguf", assistant = dir + "/tiny_gemma4_e_assistant";
   std::ifstream f(dir + "/golden_gemma4_e.json");
@@ -711,6 +712,52 @@ void gemma4_e(const std::string& dir, const std::string& backend) {
     compared += k;
   }
   check(compared >= 6, "tiny gemma4_e: " + std::to_string(compared) + " of its assistant's drafts compared");
+}
+
+// CUDA at head dim 512 (tiny_gemma4_e.gguf's global layers, its assistant's): a round's rows of rows_attention_from
+// keys or more take the tensor-core kernel and the others the per-head one, both launched and joined by the combine;
+// by default the cut is at 16384 / nh keys, past these contexts.  At 16 keys, the rounds after a prompt's first four
+// tokens (and after those three times over, for lookup's drafts) have rows on both sides of it, the rounds after the
+// prompts three times over rows past it, after prefill passes of up to 64 rows (k_flash_prefill512 past 16).  The
+// assistant's and lookup's rounds give plain decoding's tokens and the unfused kernels the fused ones', with 8-bit
+// inputs and with exact ones (the attention then writes o's input itself, at head dim 512 in passes of up to 16 rows
+// alone).  attention=split leaves a pass of more than 16 rows to the rounds' kernels, 16 rows at a time: transformers'
+// tokens.
+void gemma4_e_head_dim_512(const std::string& dir, const std::string& backend) {
+  if (backend != "cuda") return;
+  const std::string path = dir + "/tiny_gemma4_e.gguf", assistant = dir + "/tiny_gemma4_e_assistant";
+  std::ifstream f(dir + "/golden_gemma4_e.json");
+  const json golden = json::parse(f);
+  const std::string cut = "rows_attention_from=16";
+  for (const std::string act : {"", "exact"}) {
+    auto plain = engine(path, backend, {.prefill_chunk = 64, .options = cut, .activations = act});
+    auto unfused = engine(path, backend, {.prefill_chunk = 64, .options = cut + ",fusion=0", .activations = act});
+    auto lookup = engine(path, backend, {.speculative = true, .prefill_chunk = 64, .drafter = "none", .options = cut,
+                                         .activations = act, .lookup = true});
+    auto mtp = engine(path, backend, {.speculative = true, .prefill_chunk = 64, .drafter = "mtp",
+                                      .drafter_files = {assistant}, .options = cut, .activations = act});
+    const std::string what = "tiny gemma4_e, " + cut + (act.empty() ? "" : ", exact inputs");
+    for (const auto& item : golden.at("cases")) {
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      const std::vector<int32_t> start(p.begin(), p.begin() + std::ptrdiff_t(std::min<size_t>(4, p.size())));
+      for (const auto& s : {start, p}) {
+        auto q = s;
+        for (size_t i = 0; i < 2 * s.size(); ++i) q.push_back(s[i % s.size()]);  // three times over: lookup drafts
+        check(tokens_of(*mtp, s, 24) == tokens_of(*plain, s, 24),
+              what + ": its assistant's rounds give plain decoding's tokens");
+        const auto want = tokens_of(*plain, q, 24);
+        check(tokens_of(*lookup, q, 24) == want, what + ": prompt lookup's rounds give plain decoding's tokens");
+        check(tokens_of(*unfused, q, 24) == want, what + ": fusion=0 gives the fused kernels' tokens");
+      }
+    }
+  }
+  auto split_long = engine(path, backend, {.prefill_chunk = 64, .options = "attention=split", .activations = "exact"});
+  for (const auto& item : golden.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto want = item.at("tokens").get<std::vector<int32_t>>();
+    check(same_tokens(tokens_of(*split_long, p, int(want.size())), want),
+          "tiny gemma4_e, attention=split: transformers' tokens, prefill in passes of up to 64 rows");
+  }
 }
 
 void gemma4(const std::string& dir, const std::string& backend) {
@@ -900,6 +947,7 @@ void gemma4(const std::string& dir, const std::string& backend) {
     }
   }
   gemma4_e(dir, backend);
+  gemma4_e_head_dim_512(dir, backend);
 }
 
 // The MTP layer in a file of its own (EngineOptions::drafter_files; unsloth ships the 27B's so): the quantized tiny
