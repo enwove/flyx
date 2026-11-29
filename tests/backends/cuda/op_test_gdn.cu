@@ -2381,9 +2381,11 @@ void test_hc() {
 // gdn_round_seqs: several sequences' rounds of one layer in one launch against gdn_round launched for each, byte for
 // byte: every output row (float32 rows; within 16 rows the split in bf16 rows and in 8 bits; past 16, a round's, the
 // bf16 rows a wide batch's GEMM reads, Launch::round_rows) and each sequence's windows, states and replay buffers in
-// every slot.  The sequences take 1 to 8 rows (the 4-row and the 8-row kernel's
-// rows in one launch), their own slots; one decodes plainly (its next window and state written), one has stopped
-// (no buffer written); and more sequences than a launch takes.
+// every slot.  The output rows are poisoned before each of the two (NaN; in 8 bits integers of -128, which no rounding
+// gives, and NaN scales and sums), every float32 row is written, and the split holds each sequence's rows where the
+// float32 rows of the same launches have them: rows_to_bf16's of those, in 8 bits blocks_stage's.  The sequences take
+// 1 to 8 rows (the 4-row and the 8-row kernel's rows in one launch), their own slots; one decodes plainly (its next
+// window and state written), one has stopped (no buffer written); and more sequences than a launch takes.
 void test_gdn_seqs(const GdnDims d) {
   std::printf("gated delta net, several sequences in one launch (dk %d, dv %d)\n", d.dk, d.dv);
   seed("gated delta net seqs", d.nk, d.nv, d.dk, d.dv);
@@ -2413,7 +2415,8 @@ void test_gdn_seqs(const GdnDims d) {
     int R = 0;
     for (int i = 0; i < n; ++i) first[size_t(i)] = R, R += specs[size_t(i)].rows;
     float* dproj = up(randv(size_t(R) * ld));
-    std::vector<Bufs> one(specs.size()), all(specs.size());
+    // one: a launch a sequence; all: gdn_round_seqs; f32: a launch a sequence into float32 rows (the split's modes)
+    std::vector<Bufs> one(specs.size()), all(specs.size()), f32(specs.size());
     std::vector<GdnSeq> seqs;
     for (int i = 0; i < n; ++i) {
       const Seq& q = specs[size_t(i)];
@@ -2421,7 +2424,7 @@ void test_gdn_seqs(const GdnDims d) {
       DevParams p{};
       p.round = q.round;
       p.stopped = q.stopped;
-      for (Bufs* x : {&one[size_t(i)], &all[size_t(i)]}) {
+      for (Bufs* x : {&one[size_t(i)], &all[size_t(i)], &f32[size_t(i)]}) {
         x->S = up(S);
         x->W = up(W);
         x->B = up(B);
@@ -2433,7 +2436,7 @@ void test_gdn_seqs(const GdnDims d) {
     }
     const bool q8 = mode == 2;
     float *y1 = dev<float>(size_t(R) * vd), *y2 = dev<float>(size_t(R) * vd);
-    CK(cudaMemset(y1, 0xff, size_t(R) * vd * 4));  // NaN: rows no launch writes stay so in both
+    CK(cudaMemset(y1, 0xff, size_t(R) * vd * 4));  // NaN until a launch writes the row
     CK(cudaMemset(y2, 0xff, size_t(R) * vd * 4));
     Launch L = TL;
     Scratch wide{};
@@ -2445,29 +2448,44 @@ void test_gdn_seqs(const GdnDims d) {
       L.scratch = &wide;
       L.round_rows = true;
     }
-    // the split as the launches each left it, then as the one launch leaves it
+    // the split as the launches each left it, then as the one launch leaves it, poisoned before each
     const Scratch& sc = *L.scratch;
-    const bf16* split = mode == 3 ? sc.abuf : mode == 1 ? sc.plane(0, R, vd, "the test") : nullptr;
+    bf16* const split = mode == 3 ? sc.abuf : mode == 1 ? sc.plane(0, R, vd, "the test") : nullptr;
+    auto poison = [&] {
+      if (mode == 1 || mode == 3) CK(cudaMemset(split, 0xff, size_t(R) * vd * sizeof(bf16)));
+      if (mode == 2) {
+        CK(cudaMemset(sc.q8, 0x80, size_t(R) * vd));
+        CK(cudaMemset(sc.q8_scale, 0xff, size_t(R) * vd / 32 * sizeof(float)));
+        CK(cudaMemset(sc.q8_sums, 0xff, size_t(R) * vd / 16 * sizeof(float)));
+      }
+    };
     std::vector<bf16> split1(size_t(R) * vd);
     Q8Rows rows1;
-    for (int i = 0; i < n; ++i) {
+    // Sequence i's own launch on buffers x: into float32 rows (y1) or into the split.  Mode 0 the first on `one`;
+    // the split's modes the second on `one` and the first on `f32`, copies of the same buffers: the rows the split's
+    // are of.
+    auto launch = [&](int i, const Bufs& x, bool into_f32) {
       const Seq& q = specs[size_t(i)];
-      const Bufs& x = one[size_t(i)];
       GdnBufs b = bf;
       b.base = x.B;
       const float* proj = dproj + size_t(first[size_t(i)]) * ld;
-      const bool ran = mode == 0 ? gdn_round(proj, ld, dcw, x.W, w_stride, x.S, s_stride, q.next, dal, ddt, dgw, 1e-6f,
-                                             b, x.P, q.rows, y1 + size_t(first[size_t(i)]) * vd, TL)
-                                 : gdn_round(proj, ld, dcw, x.W, w_stride, x.S, s_stride, q.next, dal, ddt, dgw, 1e-6f,
-                                             b, x.P, q.rows, nullptr, L, q8, R, first[size_t(i)]);
-      if (!ran) {
+      return into_f32 ? gdn_round(proj, ld, dcw, x.W, w_stride, x.S, s_stride, q.next, dal, ddt, dgw, 1e-6f, b, x.P,
+                                  q.rows, y1 + size_t(first[size_t(i)]) * vd, TL)
+                      : gdn_round(proj, ld, dcw, x.W, w_stride, x.S, s_stride, q.next, dal, ddt, dgw, 1e-6f, b, x.P,
+                                  q.rows, nullptr, L, q8, R, first[size_t(i)]);
+    };
+    poison();
+    for (int i = 0; i < n; ++i)
+      if (!launch(i, one[size_t(i)], mode == 0) || (mode != 0 && !launch(i, f32[size_t(i)], true))) {
         std::printf("  (gdn_round: not for these shapes)\n");
         return;
       }
-    }
-    CK(cudaDeviceSynchronize());
+    const Vec rows_f32 = down(y1, size_t(R) * vd);
+    expect_same(what + ": every float32 row written",
+                std::none_of(rows_f32.begin(), rows_f32.end(), [](double v) { return std::isnan(v); }));
     if (mode == 1 || mode == 3) CK(cudaMemcpy(split1.data(), split, size_t(R) * vd * 2, cudaMemcpyDeviceToHost));
     if (mode == 2) rows1 = q8_rows(R, vd);
+    poison();
     const bool ran = gdn_round_seqs(seqs.data(), n, dproj, ld, dcw, w_stride, s_stride, dal, ddt, dgw, 1e-6f, bf,
                                     mode == 0 ? y2 : nullptr, L, q8, R);
     expect_same(what + ": launched", ran);
@@ -2480,8 +2498,12 @@ void test_gdn_seqs(const GdnDims d) {
       CK(cudaDeviceSynchronize());
       CK(cudaMemcpy(split2.data(), split, size_t(R) * vd * 2, cudaMemcpyDeviceToHost));
       same = std::memcmp(split1.data(), split2.data(), split1.size() * 2) == 0;
+      expect_same(what + ": the split's rows rows_to_bf16's of the float32 rows", bf16_rows_of(split, y1, vd, R, vd));
     } else {
-      same = q8_rows(R, vd) == rows1;
+      const Q8Rows rows2 = q8_rows(R, vd);
+      same = rows2 == rows1;
+      blocks_stage(y1, vd, vd, R, TL, true);
+      expect_same(what + ": the split's rows blocks_stage's of the float32 rows", q8_rows(R, vd) == rows2);
     }
     expect_same(what + ": output rows", same);
     bool state = true, window = true, replay = true;
@@ -2493,7 +2515,7 @@ void test_gdn_seqs(const GdnDims d) {
     expect_same(what + ": every state slot", state);
     expect_same(what + ": every window slot", window);
     expect_same(what + ": every replay slot", replay);
-    for (std::vector<Bufs>* v : {&one, &all})
+    for (std::vector<Bufs>* v : {&one, &all, &f32})
       for (const Bufs& x : *v) {
         cudaFree(x.S);
         cudaFree(x.W);
