@@ -778,7 +778,7 @@ struct AssistantDesc {
                              {&matrix}, {&matrix}, {&matrix}, {&order},  {&vec},    {&vec},    {&scalar}};
   flyx_block blocks[4]{};
   flyx_model_desc desc{};
-  static constexpr uint64_t kLinears = 7, kBf16 = 3 * 128, kNvfp4 = 3 * 40;
+  static constexpr uint64_t kLinears = 7, kBf16 = 3 * 128, kNvfp4 = 3 * 40, kQ8 = 3 * 64 + 3 * 2 * 2;
   static constexpr uint64_t kFixed = 3 * 128 + 3 * 128 + 8 * 4 + 64 * 4 + 64 * 4 + 4;  // head, centroids, order, ...
 
   AssistantDesc() {
@@ -824,9 +824,21 @@ void assistant_estimates() {
   using A = AssistantDesc;
   const auto nvfp4 = std::make_pair(A::kLinears * A::kNvfp4 + A::kFixed, uint64_t(0));
   require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "the assistant's linears in NVFP4 under auto");
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) ==
-              std::make_pair(A::kLinears * A::kBf16 + A::kFixed, A::kLinears * (A::kBf16 - A::kNvfp4)),
-          "the assistant's linears as stored under exact");
+  const auto stored = std::make_pair(A::kLinears * A::kBf16 + A::kFixed, A::kLinears * (A::kBf16 - A::kNvfp4));
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) == stored, "the assistant's linears as stored under exact");
+  // Its block's request (float_weights) decides under auto, whatever its width; an explicit draft_weights decides
+  // over it.
+  flyx_gemma4_mtp_block& g = a.blocks[3].gemma4_mtp;
+  g.hidden = 256;
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "no width rule in the backend: NVFP4 under auto");
+  g.float_weights = FLYX_DRAFT_WEIGHTS_EXACT;
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == stored, "an assistant asking for its linears as stored");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_NVFP4) == nvfp4, "an explicit nvfp4 over its request");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_Q8).first == A::kLinears * A::kQ8 + A::kFixed, "an explicit q8 over it");
+  g.float_weights = FLYX_DRAFT_WEIGHTS_Q8;
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO).first == A::kLinears * A::kQ8 + A::kFixed,
+          "an assistant asking for Q8_0");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) == stored, "an explicit exact over it");
 }
 
 void expert_estimates() {

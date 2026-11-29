@@ -290,6 +290,12 @@ int build_assistant(Tables& T, const ModelFile& file, int comp, const AssistantT
   g.post_proj = T.weight(n("draft.post_proj"), {t.hidden, H});
   g.first_layer = first;
   g.layers = layers;
+  // Under draft_weights=auto an assistant 512 wide or narrower (E2B's and E4B's, 256) keeps its linears as stored:
+  // they are a few MB, which NVFP4 makes no faster to read, and NVFP4 cost them 7-10% of their tokens a round
+  // (GSM8K, RTX PRO 6000; tokens a round in NVFP4 against bf16: E2B 4.09 against 4.46, E4B 4.90 against 5.37,
+  // and 4.05 against 4.33 beside E2B's Q4_K_M).  Wider ones accept as many in NVFP4 as vLLM's bf16 does: the
+  // backend's choice.
+  g.float_weights = H <= 512 ? FLYX_DRAFT_WEIGHTS_EXACT : FLYX_DRAFT_WEIGHTS_AUTO;
   g.head = head;
   g.target_head = t.head;
   g.centroids = g.token_order = -1;

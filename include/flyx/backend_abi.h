@@ -667,7 +667,8 @@ typedef struct {
                                         * -1: every token scored */
   int32_t n_centroids, top_k;
   int32_t ring;                        /* state (width target_hidden): the target's final-normed hidden a position */
-  int32_t float_weights;               /* beside a float target: AUTO lets the backend choose, or Q8 / NVFP4 */
+  int32_t float_weights;               /* its float linears under draft_weights=auto, beside any target: AUTO lets
+                                        * the backend choose (MTP's), or request EXACT (as stored), Q8 or NVFP4 */
 } flyx_gemma4_mtp_block;
 
 /* The tree DV drafts (flyx_dv_block.tree; ops/draft/ref.h). */

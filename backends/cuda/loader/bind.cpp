@@ -1397,11 +1397,14 @@ DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeigh
                            : tq == TargetQuant::kPacked ? DraftQuant::kQ8
                                                         : DraftQuant::kNone;
   DraftQuants q{DraftQuant::kNvfp4, block, block, block, block};
-  // Gemma 4's E2B and E4B assistants (256 wide): their linears are a few MB, which NVFP4 makes no faster to read and
-  // costs acceptance (RTX PRO 6000, GSM8K, tokens a round in NVFP4 -> bf16: E2B 4.09 -> 4.46, E4B 4.90 -> 5.37,
-  // beside E2B's Q4_K_M 4.05 -> 4.33): as stored.  The wider ones' NVFP4 accepts as vLLM's bf16 does.
-  for (int i = 0; i < d.n_blocks; ++i)
-    if (d.blocks[i].kind == FLYX_BLOCK_GEMMA4_MTP && d.blocks[i].gemma4_mtp.hidden <= 512) q.mtp = DraftQuant::kNone;
+  // Gemma 4's assistant asks for its float linears' precision beside any target (its layers take MTP's): as stored,
+  // Q8_0 or NVFP4, else MTP's NVFP4.
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_GEMMA4_MTP) continue;
+    const int asked = d.blocks[i].gemma4_mtp.float_weights;
+    if (asked == FLYX_DRAFT_WEIGHTS_EXACT) q.mtp = DraftQuant::kNone;
+    else if (asked == FLYX_DRAFT_WEIGHTS_Q8) q.mtp = DraftQuant::kQ8;
+  }
   if (block == DraftQuant::kNone) {
     q.dspine = q.eagle4 = DraftQuant::kNvfp4;
     for (int i = 0; i < d.n_blocks; ++i) {
@@ -1831,6 +1834,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
                  "Gemma 4's assistant: a layer with what its draft steps do not run (o's bias, 3D rotary, an indexer, "
                  "adapters, a per-layer stage), or without its norm after o");
         }
+        expect(g.float_weights == FLYX_DRAFT_WEIGHTS_AUTO || g.float_weights == FLYX_DRAFT_WEIGHTS_EXACT ||
+                   g.float_weights == FLYX_DRAFT_WEIGHTS_Q8 || g.float_weights == FLYX_DRAFT_WEIGHTS_NVFP4,
+               "Gemma 4's assistant's float linears: the backend's own, as stored, Q8_0 or NVFP4");
         t.pre_proj = L.lin_quant(g.pre_proj, q.mtp);
         t.post_proj = L.lin_quant(g.post_proj, q.mtp);
         expect(g.ring >= 0 && g.ring < d.n_states && sm.ring[size_t(g.ring)] &&
