@@ -1300,7 +1300,11 @@ enum { FLYX_ESTIMATE_COLD_PATH_RESOLVED = 1 };
 /* Pre-flight device memory estimate before open() allocates (ABI 48).
  * Storage estimates are in bytes for the current device, model and open options. */
 typedef struct {
-  uint64_t weights_bytes;         /* total target + active drafter + resident vision weights on device */
+  /* What the open's flyx_memory_info::weights holds less its trimmable: the target's, the active drafter's and the
+   * resident vision weights on the device, and the buffers the backend keeps for the model beside them (the CUDA
+   * backend: an offload's workspace, a PLE table on the device, the batch rounds' grouped DFlash rows and a wide
+   * batch's head), as its allocator places them. */
+  uint64_t weights_bytes;
   uint64_t draft_weights_bytes;   /* portion of weights_bytes belonging to neural drafter blocks */
   uint64_t draft_compact_savings; /* device bytes saved by stepping draft_weights to NVFP4 (0 if none) */
   uint64_t min_runtime_bytes;     /* minimum non-weight device overhead (context, workspace, tiny KV/graphs) */

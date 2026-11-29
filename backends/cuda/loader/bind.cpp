@@ -1342,8 +1342,9 @@ std::vector<const Lin*> drafter_lins(const flyx_bmodel* m, int block) {
 // The load estimate's runtime: what a session at the context keeps on the device with its K/V and low-bit copies in
 // host memory, and the shared prefill buffers, sized by the session code itself (seq_size's dry build, alloc_rows) on a
 // model of the description's shapes: its states as bind_states declares them and every block with the dimensions and
-// weight kinds its binder reads from the description, no weight allocated.  A block kind sized otherwise (DV, vision)
-// or an adapter leaves the estimate to min_runtime_bytes.
+// weight kinds its binder reads from the description, no weight allocated.  A block kind sized otherwise (DV) or an
+// adapter leaves the session and the prefill buffers to min_runtime_bytes; the wide batch's head the open makes beside
+// it is sized all the same (settle_rows' rows: of such blocks it reads DV's widest round alone).
 
 // An address nothing reads: a weight the shape model has, of the kind the sizing asks about (packed GGML blocks and
 // their 8-bit inputs, NVFP4 planes, bf16 copies, a DFlash2 selector's unit gate), no bytes behind it.
@@ -1499,9 +1500,12 @@ bool has_adapters(const flyx_lora* l, int n) {
   return false;
 }
 
-// Every block of `d` by its shape alone (into m->blocks, sized to the description); false at a kind not sized so.
+// Every block of `d` by its shape alone (into m->blocks, sized to the description); false at a block it has no shape
+// for (the open refuses it too).  *sessions false beside a block no session is sized with (DV, its canvas layers, a
+// block with an adapter), shaped only as far as settle_rows reads it: DV's widest round, a linear's weight kinds (not
+// its adapter's).
 bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, const DraftQuants& dq,
-                  DraftQuant hc_dq, const std::vector<char>& is_mtp_blk) {
+                  DraftQuant hc_dq, const std::vector<char>& is_mtp_blk, bool* sessions) {
   const BackendOptions& o = m->opt;
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
@@ -1524,7 +1528,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       }
       case FLYX_BLOCK_ATTN: {
         const flyx_attn_block& x = b.attn;
-        if (has_adapters(x.lora, 4)) return false;
+        if (has_adapters(x.lora, 4)) *sessions = false;
         const DraftQuant q = is_mtp_blk[size_t(i)] ? dq.mtp : DraftQuant::kNone;
         AttnBlock a;
         a.hidden = x.hidden;
@@ -1552,7 +1556,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       }
       case FLYX_BLOCK_GDN: {
         const flyx_gdn_block& x = b.gdn;
-        if (has_adapters(x.lora, FLYX_GDN_LINS)) return false;
+        if (has_adapters(x.lora, FLYX_GDN_LINS)) *sessions = false;
         GdnBlock g;
         g.hidden = x.hidden;
         g.gd = {x.nk, x.nv, x.dk, x.dv, x.conv, x.head_order == FLYX_GDN_HEADS_TILED};
@@ -1566,7 +1570,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       }
       case FLYX_BLOCK_MLP: {
         const flyx_mlp_block& x = b.mlp;
-        if (has_adapters(x.lora, 3)) return false;
+        if (has_adapters(x.lora, 3)) *sessions = false;
         const DraftQuant q = is_mtp_blk[size_t(i)] ? dq.mtp : DraftQuant::kNone;
         MlpBlock f;
         f.hidden = x.hidden;
@@ -1806,6 +1810,15 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         put_block(m, i, std::move(e));
         break;
       }
+      case FLYX_BLOCK_DV: {  // a model that holds DV has at least the rows of DV's widest round (settle_rows)
+        DvBlock v;
+        v.tree_width = b.dv.tree_width;
+        m->dv_block = i;
+        put_block(m, i, std::move(v));
+        *sessions = false;
+        break;
+      }
+      case FLYX_BLOCK_DV_LAYER: put_block(m, i, DvLayer{}), *sessions = false; break;
       // The vision encoder's blocks keep no state in a text session and no pass buffer past the multimodal staging
       // (prefill_rows_bytes); their weights are the estimate's vision bytes.  Unsized, every model loaded with its
       // projector lost the session and pass sizing: Qwen4-35B-A3B with MTP priced at the runtime floor, its session
@@ -1822,58 +1835,69 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 }
 
 struct RuntimeShape {
+  bool sessions = false;  // the next two lines sized (session, prefill buffers, gathers): every block shaped, a context
   uint64_t session = 0, session_row = 0, prefill_fixed = 0, prefill_row = 0;
   size_t gather_pool = 0, gather_lse = 0;
+  uint64_t batch_logits = 0;  // weights: a wide batch's head (batch_logits_bytes)
 };
 
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
 // window rings and staging hold a pass's rows: alloc_state's rows_cap, the model's prefill_rows), and its prefill
-// buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows.  nullopt: not sized this
-// way.
+// buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows, where every block is shaped
+// for them and a context is given (sessions); and the weights of a wide batch's head (batch_logits_bytes), which the
+// open makes beside any block it binds, with or without options and a context.  nullopt: a model the open refuses.
 std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptions bo, const flyx_open_options* opts,
                                           int ple_placement, const DraftQuants& dq, DraftQuant hc_dq,
                                           const std::vector<char>& is_mtp_blk,
                                           std::optional<uint64_t> free_after_weights) try {
-  if (!opts || opts->max_ctx <= 0) return std::nullopt;
   std::string why;
   if (!nvfp4_inputs(d, &bo.kernels.prefill_fp4, &why)) return std::nullopt;
   bo.keep_expert_archive = bo.expert_prefill_min != 0;
   flyx_bmodel m(bo);
   m.hidden = d.hidden;
   m.vocab = d.vocab;
-  m.kv_fp8 = opts->kv_fp8 != 0;
-  m.max_ctx = opts->max_ctx;
-  m.auto_from = opts->lock_auto_from ? std::max(0, opts->auto_from) : -1;
+  m.kv_fp8 = opts && opts->kv_fp8 != 0;
+  m.max_ctx = opts ? opts->max_ctx : 0;
+  m.auto_from = opts && opts->lock_auto_from ? std::max(0, opts->auto_from) : -1;
   m.ple_placement = ple_placement;
   const StateMap sm = bind_states(&m, d);
   m.blocks.resize(size_t(d.n_blocks));
-  if (!shape_blocks(&m, d, sm, dq, hc_dq, is_mtp_blk)) return std::nullopt;
+  bool sessions = true;
+  if (!shape_blocks(&m, d, sm, dq, hc_dq, is_mtp_blk, &sessions)) return std::nullopt;
   settle_rows(&m, d, free_after_weights);
   init_qsa_stage_shape(&m);
+  RuntimeShape r;
+  r.batch_logits = batch_logits_bytes(&m);
+  if (!sessions || !opts || opts->max_ctx <= 0) return r;  // no session sized: the estimate's zeros, as without one
   // A session with its K/V and copies in host memory, read through the open's switch (lock_auto_from: --kv-method
   // auto's) or every position exactly.
-  const int ctx = opts->max_ctx;
-  const flyx_seq_layout least{ctx, 0, opts->lock_auto_from ? FLYX_KV_AUTO : FLYX_KV_READ_ALL, 0, INT32_MAX,
-                              FLYX_STRATA_INHERIT};
-  size_t gather_pool = 0, gather_lse = 0;
-  auto session_at = [&](int rows) -> std::optional<uint64_t> {
-    m.prefill_rows = rows;
-    flyx_seq_size size{};
-    if (seq_size_with_reuse(&m, &least, &size, &gather_pool, &gather_lse) != 0) return std::nullopt;
-    return size.device;
-  };
-  const auto at_narrow = session_at(256), at_wide = session_at(1024);
-  m.prefill_rows = 0;
-  if (!at_narrow || !at_wide) return std::nullopt;
-  RuntimeShape r;
-  r.session = *at_narrow;
-  r.session_row = *at_wide > *at_narrow ? (*at_wide - *at_narrow) / 768 : 0;
-  r.gather_pool = gather_pool;
-  r.gather_lse = gather_lse;
-  const uint64_t narrow = prefill_rows_bytes(&m, 256), wide = prefill_rows_bytes(&m, 1024);
-  r.prefill_row = wide > narrow ? (wide - narrow) / 768 : 0;
-  r.prefill_fixed = narrow - std::min<uint64_t>(narrow, 256 * r.prefill_row);
-  return r;
+  try {  // sizing that throws (a size past what the session code holds) sizes no session either: r, its buffers kept
+    const int ctx = opts->max_ctx;
+    const flyx_seq_layout least{ctx, 0, opts->lock_auto_from ? FLYX_KV_AUTO : FLYX_KV_READ_ALL, 0, INT32_MAX,
+                                FLYX_STRATA_INHERIT};
+    size_t gather_pool = 0, gather_lse = 0;
+    auto session_at = [&](int rows) -> std::optional<uint64_t> {
+      m.prefill_rows = rows;
+      flyx_seq_size size{};
+      if (seq_size_with_reuse(&m, &least, &size, &gather_pool, &gather_lse) != 0) return std::nullopt;
+      return size.device;
+    };
+    const auto at_narrow = session_at(256), at_wide = session_at(1024);
+    m.prefill_rows = 0;
+    if (!at_narrow || !at_wide) return r;
+    RuntimeShape s = r;
+    s.sessions = true;
+    s.session = *at_narrow;
+    s.session_row = *at_wide > *at_narrow ? (*at_wide - *at_narrow) / 768 : 0;
+    s.gather_pool = gather_pool;
+    s.gather_lse = gather_lse;
+    const uint64_t narrow = prefill_rows_bytes(&m, 256), wide = prefill_rows_bytes(&m, 1024);
+    s.prefill_row = wide > narrow ? (wide - narrow) / 768 : 0;
+    s.prefill_fixed = narrow - std::min<uint64_t>(narrow, 256 * s.prefill_row);
+    return s;
+  } catch (const std::exception&) {
+    return r;
+  }
 } catch (const std::exception&) {
   return std::nullopt;
 }
@@ -3071,8 +3095,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   std::optional<uint64_t> free_after_weights;
   if (free_vram > 0) {
     free_after_weights = free_vram - std::min(free_vram, out->weights_bytes);
-  } else if (opts && opts->max_ctx > 0) {
-    // 0 means unknown VRAM (ABI 48): mirror open_model()'s post-weight live query so wide_rows matches open().
+  } else {
+    // 0 means unknown VRAM (ABI 48): mirror open_model()'s post-weight live query so wide_rows matches open() (a
+    // context's sessions, and with or without options and a context a wide batch's head, batch_logits).
     size_t live_free = 0, live_total = 0;
     if (gpu_memory(&live_free, &live_total)) {
       free_after_weights = live_free - std::min<uint64_t>(live_free, out->weights_bytes);
@@ -3082,11 +3107,17 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   }
   if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q, hc_dq,
                                    is_mtp_blk, free_after_weights)) {
-    out->session_bytes = r->session;
-    out->session_row_bytes = r->session_row;
-    out->prefill_fixed_bytes = r->prefill_fixed;
-    out->prefill_row_bytes = r->prefill_row;
-    out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
+    if (r->sessions) {
+      out->session_bytes = r->session;
+      out->session_row_bytes = r->session_row;
+      out->prefill_fixed_bytes = r->prefill_fixed;
+      out->prefill_row_bytes = r->prefill_row;
+      out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
+    }
+    // A wide batch's head, where the open makes the batch rounds' buffers: not beside streamed layers or cold experts
+    // on the CPU (OffloadRuntime::allows_batched_rounds).
+    if (offload.stream.blocks.empty() && !offload.cold.pairs)
+      out->weights_bytes = size_add(out->weights_bytes, r->batch_logits);
   }
   out->kv_mapping_granularity = uint32_t(vmm_granularity());
   // ABI 72: the path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu including any

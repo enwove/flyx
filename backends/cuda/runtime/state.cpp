@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 namespace flyx::cuda {
 
@@ -460,13 +461,24 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (prefill) carve_scratch();
 }
 
+// head_certify's scratch (kernels.cuh), shared in shape by each sequence and by batch rounds: its pieces for `rows`
+// rows, in order, fn(field, bytes) for each.
+template <class Fn>
+void cert_scratch_pieces(const flyx_bmodel* m, CertScratch* c, int rows, Fn&& fn) {
+  const size_t R = size_t(rows), V = size_t(m->vocab);
+  fn(c->norms, 2 * R * sizeof(float));
+  fn(c->key, R * sizeof(int));
+  fn(c->cols, V * sizeof(int));
+  fn(c->count, sizeof(int));
+}
+
+// The scratch for `rows` rows: a sequence's where a head is certified (has_certified_head), a wide batch's where the
+// options ask for one (alloc_batch, before the open makes the head's copies).
 template <class Alloc>
-void alloc_cert_scratch(const flyx_bmodel* m, CertScratch* c, Alloc&& alloc) {
-  if (!m->has_certified_head) return;
-  c->norms = static_cast<float*>(alloc(2 * FLYX_MAX_ROWS * sizeof(float)));
-  c->key = static_cast<int*>(alloc(FLYX_MAX_ROWS * sizeof(int)));
-  c->cols = static_cast<int*>(alloc(size_t(m->vocab) * sizeof(int)));
-  c->count = static_cast<int*>(alloc(sizeof(int)));
+void alloc_cert_scratch(const flyx_bmodel* m, CertScratch* c, Alloc&& alloc, int rows = FLYX_MAX_ROWS) {
+  cert_scratch_pieces(m, c, rows, [&](auto*& field, size_t bytes) {
+    field = static_cast<std::remove_reference_t<decltype(field)>>(alloc(bytes));
+  });
 }
 
 RowView rows_of(flyx_seq* s, RowBufs* bufs) {
@@ -2854,7 +2866,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->ds_bias = s->alloc<float>(size_t(V));
     s->ds_prev = s->alloc<int>(1);
   }
-  alloc_cert_scratch(m, &s->cert, seq_bytes_alloc);
+  if (m->has_certified_head) alloc_cert_scratch(m, &s->cert, seq_bytes_alloc);
   // Drafts by position: the test oracle's and the given drafts of a round
   // (gen.drafts), which a model with no drafter takes too. Mapped host memory:
   // only read when a round carries given drafts or the test oracle.
@@ -3022,6 +3034,28 @@ uint64_t batch_dflash_bytes(const DFlashBlock& d) {
   return bytes;
 }
 
+uint64_t batch_logits_bytes(const flyx_bmodel* m) {
+  if (m->wide_rows <= FLYX_MAX_ROWS || m->vocab <= 0) return 0;
+  return uint64_t(m->wide_rows) * uint64_t(m->vocab) * sizeof(float);
+}
+
+// The batch rounds' head_certify scratch (alloc_batch's, of m->wide_rows rows; none where it made none).
+void release_batch_cert(flyx_bmodel* m) {
+  if (!m->batch) return;
+  cert_scratch_pieces(m, &m->batch->cert, m->wide_rows, [&](auto*& field, size_t bytes) {
+    if (field) m->release(field, bytes);
+    field = nullptr;
+  });
+}
+
+uint64_t batch_cert_bytes(const flyx_bmodel* m) {
+  if (!m->batch) return 0;
+  uint64_t n = 0;
+  CertScratch held = m->batch->cert;
+  cert_scratch_pieces(m, &held, m->wide_rows, [&](auto*& field, size_t bytes) { n += field ? bytes : 0; });
+  return n;
+}
+
 void alloc_batch(flyx_bmodel* m) {
   auto B = std::make_unique<BatchRounds>();
   auto alloc = [&](size_t bytes) {
@@ -3036,6 +3070,11 @@ void alloc_batch(flyx_bmodel* m) {
       break;
     }
   if (d) alloc_batch_dflash(*d, &B->dflash, alloc);
+  if (const uint64_t logits = batch_logits_bytes(m)) {  // a wide batch's head, all its rows at once (head_rows)
+    B->logits = static_cast<float*>(alloc(size_t(logits)));
+    // Before make_head_fp8 (open): has_certified_head is not known yet, so where the options ask for a certified head.
+    if (m->opt.kernels.head_cert && !m->opt.kernels.head_fp8) alloc_cert_scratch(m, &B->cert, alloc, m->wide_rows);
+  }
   CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);
   CK(create_event_flags(&B->done, cudaEventDisableTiming));

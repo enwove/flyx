@@ -705,6 +705,10 @@ struct BatchRounds {
   cudaStream_t st = nullptr;
   SideStream side{};  // the round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   BatchDFlash dflash{};     // allocated only when the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS
+  // Where rounds are wide (wide_rows > FLYX_MAX_ROWS): the head's logits of a batch's rows (wide_rows x vocab), all
+  // of them at once, and its certified head's scratch for as many rows (option head_cert).
+  float* logits = nullptr;
+  CertScratch cert{};
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
@@ -2246,6 +2250,13 @@ void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
 // The device bytes of the grouped DFlash rows alloc_batch makes beside DFlash block d, its model's first (BatchDFlash;
 // 0 where the block drafts a sequence at a time).
 uint64_t batch_dflash_bytes(const DFlashBlock& d);
+// The weights alloc_batch takes for a wide batch's head, its logits (wide_rows x vocab floats): the open's, and the
+// load estimate's (its shape model).  The certified head's scratch beside them is the certified head's, a copy kept for
+// speed (head_speed_bytes) that the estimate leaves out.
+uint64_t batch_logits_bytes(const flyx_bmodel* m);
+// The batch rounds' head_certify scratch given back (where the certified head goes: trim), and its bytes.
+void release_batch_cert(flyx_bmodel* m);
+uint64_t batch_cert_bytes(const flyx_bmodel* m);
 // Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times
 // the head dim, at most; 0: nh / nkv * hd), its selection `st.how` set; s->strata's log-sum-exp bytes in
 // s->strata_lse_bytes.

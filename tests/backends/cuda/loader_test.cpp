@@ -2758,6 +2758,148 @@ void estimate_load_wide_rows() {
           "free_vram == 0 mirrors live GPU free memory minus weights for wide_rows");
 }
 
+// A wide batch's head (batch_logits_bytes: wide_rows x vocab floats, alloc_batch's at open) in the estimate's weights,
+// beside a vision encoder's block (its session sized as the text model's) and beside the blocks no session is sized
+// with (an adapter, DV and its canvas layers: their sessions and prefill buffers left to min_runtime_bytes,
+// session_bytes 0): wide=1's 64 rows against wide=0's 16 (no head), DV's widest round's rows (its tree's drafts and the
+// anchor) under wide=auto with no room past the weights, the default options' without options; and the open of the
+// model with an adapter holds the head its estimate counts.
+void batch_head_estimates() {
+  constexpr int H = 128, I = 256, V = 512, kRank = 8, kTree = 31;
+  const std::vector<uint16_t> table(size_t(V) * H, 0), proj(size_t(I) * H, 0), lora_a(size_t(kRank) * I, 0),
+      lora_b(size_t(H) * kRank, 0);
+  const std::vector<float> norm(H, 1.f), merge(size_t(3) * 64, 0.f);
+  // Weights 0..8: the embedding, the MLP's norm, gate, up and down, the head, down's adapter (a, b), a vision merge.
+  std::vector<flyx_tensor_view> views;
+  auto view = [&](const char* name, int dtype, int64_t rows, int64_t cols, const void* data, size_t bytes) {
+    flyx_tensor_view v{};
+    v.name = name;
+    v.dtype = dtype;
+    v.ndim = cols ? 2 : 1;
+    v.shape[0] = rows;
+    v.shape[1] = cols;
+    v.data = data;
+    v.nbytes = bytes;
+    views.push_back(v);
+  };
+  view("embed", FLYX_DT_BF16, V, H, table.data(), table.size() * 2);
+  view("norm", FLYX_DT_F32, H, 0, norm.data(), norm.size() * 4);
+  view("gate", FLYX_DT_BF16, I, H, proj.data(), proj.size() * 2);
+  view("up", FLYX_DT_BF16, I, H, proj.data(), proj.size() * 2);
+  view("down", FLYX_DT_BF16, H, I, proj.data(), proj.size() * 2);
+  view("head", FLYX_DT_BF16, V, H, table.data(), table.size() * 2);
+  view("down.lora_a", FLYX_DT_BF16, kRank, I, lora_a.data(), lora_a.size() * 2);
+  view("down.lora_b", FLYX_DT_BF16, H, kRank, lora_b.data(), lora_b.size() * 2);
+  view("vision.merge", FLYX_DT_F32, 3, 64, merge.data(), merge.size() * 4);
+  std::vector<flyx_weight> weights(views.size());
+  for (size_t i = 0; i < views.size(); ++i) weights[i].t = &views[i];
+  // The target: its embedding, an MLP layer and its head; then the variants' blocks.
+  std::vector<flyx_block> target(3);
+  target[0].kind = FLYX_BLOCK_EMBED;
+  target[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  target[1].kind = FLYX_BLOCK_MLP;
+  target[1].mlp.hidden = H;
+  target[1].mlp.inter = I;
+  target[1].mlp.norm = {1, 0, 0.0, 1e-6};
+  target[1].mlp.gate = 2;
+  target[1].mlp.up = 3;
+  target[1].mlp.down = 4;
+  for (flyx_lora& l : target[1].mlp.lora) l = {-1, -1, 0, 0.f};
+  target[2].kind = FLYX_BLOCK_HEAD;
+  target[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+  std::vector<flyx_block> adapted = target, dv = target, vision = target;
+  adapted[1].mlp.lora[2] = {6, 7, kRank, 1.f};  // on down
+  flyx_block drafter{}, layer{};
+  drafter.kind = FLYX_BLOCK_DV;
+  drafter.dv.hidden = H;
+  drafter.dv.tree_width = kTree;
+  drafter.dv.embed = 0;
+  drafter.dv.head = 2;
+  drafter.dv.first_layer = 4;
+  drafter.dv.layers = 1;
+  drafter.dv.norm.w = drafter.dv.mask_emb = drafter.dv.res_in = drafter.dv.res_out = -1;
+  drafter.dv.sel_a = drafter.dv.sel_h = drafter.dv.sel_b = drafter.dv.sel_alpha = drafter.dv.canvas = -1;
+  layer.kind = FLYX_BLOCK_DV_LAYER;
+  layer.dv_layer.attn = layer.dv_layer.mlp = 1;
+  layer.dv_layer.norm.w = layer.dv_layer.post_norm.w = -1;
+  for (flyx_lora& l : layer.dv_layer.lora) l = {-1, -1, 0, 0.f};
+  dv.push_back(drafter);
+  dv.push_back(layer);
+  flyx_block merge_block{};
+  merge_block.kind = FLYX_BLOCK_VISION_MERGE;
+  merge_block.vision_merge.fc1 = 8;
+  merge_block.vision_merge.fc2 = merge_block.vision_merge.fc1_b = merge_block.vision_merge.fc2_b = -1;
+  merge_block.vision_merge.norm.w = merge_block.vision_merge.norm.b = -1;
+  vision.push_back(merge_block);
+  auto desc_of = [&](const std::vector<flyx_block>& blocks) {
+    flyx_model_desc d{};
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.blocks = blocks.data();
+    d.n_blocks = int32_t(blocks.size());
+    return d;
+  };
+  constexpr uint64_t kRoomy = uint64_t(80) * 1000000000;
+  auto estimate = [&](const flyx_model_desc& d, const char* options, uint64_t free, const std::string& what) {
+    flyx_open_options opts{};
+    opts.max_ctx = 256;
+    opts.options = options;
+    opts.vision_device = FLYX_VISION_DEV_GPU;
+    flyx_load_estimate e{};
+    require(estimate_load(&d, &opts, free, free, &e) == 0, ("estimate " + what).c_str());
+    return e;
+  };
+  const uint64_t wide_head = uint64_t(FLYX_MAX_WIDE_ROWS) * V * sizeof(float);
+  const struct {
+    const char* what;
+    const std::vector<flyx_block>* blocks;
+    bool sized;
+  } models[] = {{"a model whose sessions it sizes", &target, true},
+                {"an MLP layer with an adapter", &adapted, false},
+                {"DV and its canvas layer", &dv, false},
+                {"a vision encoder's block", &vision, true}};
+  for (const auto& model : models) {
+    const flyx_model_desc d = desc_of(*model.blocks);
+    const flyx_load_estimate wide = estimate(d, "wide=1", kRoomy, model.what);
+    const flyx_load_estimate narrow = estimate(d, "wide=0", kRoomy, model.what);
+    require(wide.weights_bytes == narrow.weights_bytes + wide_head,
+            (std::string(model.what) + ": the estimate's weights hold a wide batch's head, 64 rows (" +
+             std::to_string(wide.weights_bytes) + " bytes against " + std::to_string(narrow.weights_bytes) +
+             " at 16 rows)")
+                .c_str());
+    require(model.sized ? wide.session_bytes > 0 && narrow.session_bytes > 0
+                        : wide.session_bytes == 0 && wide.prefill_row_bytes == 0 && narrow.session_bytes == 0,
+            (std::string(model.what) + (model.sized ? ": a session sized" : ": no session sized beside it")).c_str());
+  }
+  // wide=auto with no room past the weights (free memory 1 byte): no wide rows, but a model that holds DV has its
+  // widest round's (its tree's 31 drafts and the anchor: 32).
+  const flyx_model_desc with_dv = desc_of(dv), plain = desc_of(target);
+  require(estimate(with_dv, "", 1, "DV, no room").weights_bytes ==
+                  estimate(with_dv, "wide=0", 1, "DV at wide=0, no room").weights_bytes +
+                      uint64_t(kTree + 1) * V * sizeof(float) &&
+              estimate(plain, "", 1, "no room").weights_bytes == estimate(plain, "wide=0", 1, "wide=0").weights_bytes,
+          "wide=auto without room: the head of DV's widest round's 32 rows, none without DV");
+  // No options: the defaults' (wide=auto: bf16 projections and room, 64 rows).
+  flyx_load_estimate none{};
+  require(estimate_load(&plain, nullptr, kRoomy, kRoomy, &none) == 0 &&
+              none.weights_bytes == estimate(plain, "", kRoomy, "the defaults").weights_bytes &&
+              none.weights_bytes == estimate(plain, "wide=0", kRoomy, "wide=0").weights_bytes + wide_head,
+          "an estimate without options holds the defaults' head");
+  // The open holds the head the estimate counts.
+  const flyx_model_desc with_adapter = desc_of(adapted);
+  flyx_open_options opts{};
+  opts.max_ctx = 256;
+  opts.options = "wide=1";
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_bmodel* m = nullptr;
+  require(api->open(&with_adapter, &opts, &m) == 0 && m, "open the model with an adapter");
+  const bool held = m->batch && m->batch->logits && batch_logits_bytes(m) == wide_head;
+  api->close(m);
+  require(held, "the open of the model with an adapter holds the batch's head of 64 rows");
+}
+
 // A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
 // page-locked host memory nothing (by their kind, or by the pointer where the kind is cudaMemcpyDefault).
 void graph_host_copies() {
@@ -7602,6 +7744,7 @@ int main(int argc, char** argv) {
     copy_ring_auto();
     graph_room_hosted();
     estimate_load_wide_rows();
+    batch_head_estimates();
     graph_host_copies();
     mapped_plane_alignment();
     single_row_bank_and_gather();

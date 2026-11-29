@@ -165,31 +165,26 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
   if (a.lora) lora_out_end(v, a.lora, FLYX_LIN_O, v.b.act, w, w, H, R, ldu, v.L);
 }
 
-// The head over all the rows; each sequence's penalties and choice on its rows.  The certified head when every
-// sequence chooses with it (it gives the token the full head gives), else the full head for all.  The logits hold a
-// round's FLYX_MAX_ROWS rows: a batch of more (a wide one) takes the head a group of whole sequences at a time, each
-// group FLYX_MAX_ROWS rows at most, as a wide round of one sequence takes it 16 rows at a time.
+// The head over all the rows at once, the weights read once; each sequence's penalties and choice on its rows.  The
+// certified head when every sequence chooses with it (it gives the token the full head gives, whatever rows run with
+// it), else the full head for all: every row the bits a round of 16 gives it.  The logits: the lead's (a round's
+// FLYX_MAX_ROWS rows), a wide batch's the batch's (BatchRounds::logits).
 void head_rows(const BatchPass& bp, const HeadBlock& h) {
-  const RowView& v = bp.v;
   flyx_seq* lead = bp.seq[0].s;
   flyx_bmodel* m = lead->m;
+  const BatchRounds& B = *m->batch;
+  const bool wide = bp.rows > FLYX_MAX_ROWS;
   const int V = h.vocab;
-  cudaStream_t st = v.L.st;
-  for (size_t i0 = 0; i0 < bp.seq.size();) {
-    size_t i1 = i0;
-    int rows = 0;
-    while (i1 < bp.seq.size() && rows + bp.seq[i1].rows <= FLYX_MAX_ROWS) rows += bp.seq[i1++].rows;
-    const int a = bp.first[i0];
-    head_logits(h, v, a, rows, bp.cert, lead->cert, m->opt.kernels);
-    for (size_t i = i0; i < i1; ++i) {
-      const Pass& ps = bp.seq[i];
-      flyx_seq* s = ps.s;
-      float* lg = v.logits + size_t(bp.first[i] - a) * V;
-      if (ps.pen) penalize_rows(lg, V, V, ps.rows, s->G, s->reply, s->drafts, st);
-      choose_rows(lg, V, V, ps.rows, s->P, 1, s->G, s->mask, s->cz, s->ci, s->argv, s->argi,
-                  v.b.choice + bp.first[i], st);
-    }
-    i0 = i1;
+  RowView v = bp.v;
+  if (wide) v.logits = B.logits;
+  head_logits(h, v, 0, bp.rows, bp.cert, wide ? B.cert : lead->cert, m->opt.kernels);
+  for (size_t i = 0; i < bp.seq.size(); ++i) {
+    const Pass& ps = bp.seq[i];
+    flyx_seq* s = ps.s;
+    float* lg = v.logits + size_t(bp.first[i]) * V;
+    if (ps.pen) penalize_rows(lg, V, V, ps.rows, s->G, s->reply, s->drafts, v.L.st);
+    choose_rows(lg, V, V, ps.rows, s->P, 1, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, v.b.choice + bp.first[i],
+                v.L.st);
   }
 }
 

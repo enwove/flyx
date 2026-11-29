@@ -213,15 +213,20 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const Cer
                const float* in) {
   const int H = h.hidden, V = h.vocab;
   const float* x = in ? in : v.b.h;
-  if (h.w8 && n <= 16 && ko.head_fp8) {  // option head_fp8: the copy's scores
+  // A round's rows, up to FLYX_MAX_WIDE_ROWS of them at once (a batch of several sequences): each the bits a round of
+  // 16 gives it
+  const bool rows16 = n <= FLYX_MAX_ROWS || (v.L.round_rows && n <= FLYX_MAX_WIDE_ROWS);
+  if (h.w8 && rows16 && ko.head_fp8) {  // option head_fp8: the copy's scores
     gemm_fp8_skinny(x, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
-  } else if (h.cert && n <= 16 && cert && !ko.row_gemms) {  // option head_cert
+  } else if (h.cert && rows16 && cert && !ko.row_gemms) {  // option head_cert
     gemm_fp8_skinny(x, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
     head_certify(x, H, h.w, h.cert, V, H, v.logits, V, n, cs.norms, cs.key, cs.cols, cs.count, v.L);
-  } else if (h.w12.hi && n <= 16 && !ko.row_gemms) {
-    gemm_w12_skinny(x, H, h.w12, V, H, v.logits, V, n, false, v.L);
-  } else if (h.wb.data) {
-    gemm_blocks(x, H, h.wb, H, v.logits, V, n, false, v.L);
+  } else if (h.w12.hi && rows16 && !ko.row_gemms) {
+    gemm_w12_rows(x, H, h.w12, V, H, v.logits, V, n, false, v.L);
+  } else if (h.wb.data) {  // blocks past 16 rows take the prefill kernels' sums: a round's 16 rows at a time
+    const int step = rows16 ? FLYX_MAX_ROWS : n;
+    for (int a = 0; a < n; a += step)
+      gemm_blocks(x + size_t(a) * H, H, h.wb, H, v.logits + size_t(a) * V, V, std::min(step, n - a), false, v.L);
   } else {
     gemm(x, H, h.w, V, H, v.logits, V, n, false, v.L);
   }

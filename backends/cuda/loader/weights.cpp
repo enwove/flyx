@@ -215,8 +215,9 @@ uint64_t trim(flyx_bmodel* m, uint64_t bytes) {
     if (w12 >= bytes) return w12;
     if (m->has_certified_head) {
       heads([&](HeadBlock& h) { release_cert(m, &h); });
-      m->has_certified_head =
-          false;  // and no session takes head_certify's scratch (rounds of several borrow a session's)
+      // No session takes head_certify's scratch from here, nor a wide batch: the batch's goes too.
+      m->has_certified_head = false;
+      release_batch_cert(m);
       if (m->verbose)
         std::fprintf(stderr, "flyx-cuda: the certified head given back (%.2f GB): the whole head chooses, the same "
                      "tokens\n", (before - m->bytes - w12) / 1e9);
@@ -250,7 +251,8 @@ uint64_t trim(flyx_bmodel* m, uint64_t bytes) {
   }
 }
 
-// trim()'s first two steps: the head's W12 copies, then the certified head's (the target's rounds alone read them).
+// trim()'s first two steps: the head's W12 copies, then the certified head's and a wide batch's scratch for it (the
+// target's rounds alone read them).
 uint64_t head_speed_bytes(const flyx_bmodel* m) {
   uint64_t n = 0;
   const auto& ko = m->opt.kernels;
@@ -259,6 +261,7 @@ uint64_t head_speed_bytes(const flyx_bmodel* m) {
       n += w12_bytes(h->w12, size_t(h->vocab), size_t(h->hidden), size_t(h->w12_escapes));
       if (ko.head_cert && !ko.head_fp8) n += cert_bytes(*h);
     }
+  if (m->has_certified_head) n += batch_cert_bytes(m);
   return n;
 }
 

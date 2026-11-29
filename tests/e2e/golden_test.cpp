@@ -5055,6 +5055,24 @@ int main(int argc, char** argv) {
       }
       if (mtp1 < W->widths().size())
         batch_rounds(W, many, std::vector<size_t>(many.size(), mtp1), "a round of twenty sequences, MTP chains of 1");
+      // Sequences of different widths past 16 rows (the head over all of them at once, each sequence's choice its
+      // own): the widest chain twice, the narrowest, plain decoding; greedy (the certified head), then each its own
+      // sampling (penalties too).
+      size_t narrow = W->widths().size();
+      for (size_t i = 0; i < W->widths().size(); ++i)
+        if (W->round_drafters()[i] == 0 && !W->round_trees()[i] && W->widths()[i] > 0 &&
+            (narrow == W->widths().size() || W->widths()[i] < W->widths()[narrow]))
+          narrow = i;
+      if (widest < W->widths().size() && narrow < W->widths().size() && plain_round < W->widths().size() &&
+          2 * (W->widths()[widest] + 1) + W->widths()[narrow] + 2 > FLYX_MAX_ROWS) {
+        const std::vector<size_t> mix = {widest, narrow, plain_round, widest};
+        const std::string rows = std::to_string(2 * (W->widths()[widest] + 1) + W->widths()[narrow] + 2);
+        batch_rounds(W, {prompt, other, twice, many[3]}, mix,
+                     "a round of four sequences of different widths, " + rows + " rows");
+        batch_rounds(W, {prompt, other, twice, many[3]}, mix,
+                     "a round of four sequences of different widths, " + rows + " rows, each its own sampling", -1,
+                     mixed_sampling(4));
+      }
     }
     if (k == 1 && backend == "cuda") {  // tree rounds (the reference backend has none)
       SamplingParams greedy, sampled, penalized;
