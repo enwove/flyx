@@ -143,6 +143,16 @@ void moe_case(int E, int top_k, int H, int I, int R, In in) {
   // a value at a step's tie in one a step off in the other (1/127 of its block's largest)
   const double tol_y = pass_in == In::mxfp8 ? 1e-4 : pass_in == In::q8 && R > FLYX_MAX_ROWS ? 3e-4 : 5e-5;
   expect("gpt-oss experts' output " + tag, down(d_y, want_y.size()), want_y, tol_y);
+  if (moe_mxfp4_bf16_act_staged(w_gu, R, TL)) {  // the activations straight to the down GEMM in bf16: the same bits
+    bf16* d_a16 = dev<bf16>(size_t(R) * top_k * I);
+    float* d_y16 = dev<float>(size_t(R) * H);
+    const int g16 = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_fused, I, &msc, TL, false, d_a16);
+    moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y16, H, false, &msc, TL, d_a16, g16, d_dnb);
+    expect("gpt-oss experts' output, activations staged by the gate|up GEMM, " + tag, down(d_y16, want_y.size()),
+           down(d_y, want_y.size()), 0.0);
+    CK(cudaFree(d_a16));
+    CK(cudaFree(d_y16));
+  }
   // The rows' bits: a round's (16 rows or fewer) each row's alone, in every mode.  A pass's (more rows): 8-bit, bf16 and
   // MXFP8 inputs take the pass kernels (one sum an output in K's order, every tile shape), so a pass's rows are those of
   // a pass of its first 17 rows (tiles of another shape where the rows an expert has differ); binary16 pairs (exact

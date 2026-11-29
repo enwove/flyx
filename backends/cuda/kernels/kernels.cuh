@@ -2093,9 +2093,14 @@ void moe_mxfp4_bf16_mma(bool fuse_act, bool is_down, int bm, const bf16* xa, con
 // The same products for a prefill pass (more than FLYX_MAX_ROWS rows): one float32 sum an output in K's order, every
 // tile shape the same bits (within float32 sums of the rounds' kernel above); the rows a task by the rows an expert
 // has (moe_mxfp4_bf16_pass_rows), the tasks grouped so.
+// out16 (gate|up with its activation alone): the activations written in bf16 as moe_mxfp4_bf16_stage lays them out
+// (the down GEMM's input, ld_out a row), in place of out.
 void moe_mxfp4_bf16_pass(bool fuse_act, bool is_down, int tok, const bf16* xa, const ExpertMat& W, int N_work,
                          int I_or_H, int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out,
-                         int ld_out, const Launch& L);
+                         int ld_out, const Launch& L, bf16* out16 = nullptr);
+// Whether a pass of `rows` on these MXFP4 experts with bf16 inputs takes its gate|up's activations in bf16 straight
+// into the down GEMM (moe_gate_up's and moe_down's act_bf16; the same bits as staging them).
+bool moe_mxfp4_bf16_act_staged(const ExpertMat& W, int rows, const Launch& L);
 // MXFP4 experts with 8-bit inputs (FLYX_ACT_Q8) in a prefill pass (moe_mxfp4_q8.cu): the rows as moe_stage_q8 stages
 // them (xa int8 [rows][K], xs a float32 scale a block of 32), the GGML values in int8 on mma.sync s8, a unit's exact
 // sum times both scales added unit after unit in K's order: every tile shape the same bits; the rows a task

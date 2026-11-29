@@ -1378,8 +1378,10 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
                 const Launch& L, bool q8_ready, bf16* act_bf16) {
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
-  if ((q8_ready || act_bf16) && !moe_round_q8(W, rows, top_k, K, sc))
-    throw std::runtime_error("moe_gate_up: pre-staged input and BF16 output require a staged Q8 round");
+  if (q8_ready && !moe_round_q8(W, rows, top_k, K, sc))
+    throw std::runtime_error("moe_gate_up: pre-staged input requires a staged Q8 round");
+  if (act_bf16 && !moe_round_q8(W, rows, top_k, K, sc) && !moe_mxfp4_bf16_act_staged(W, rows, L))
+    throw std::runtime_error("moe_gate_up: BF16 output requires a staged Q8 round or a pass on MXFP4 bf16 experts");
   if (act_bf16 && (!fuse_act || ld_out != I))
     throw std::runtime_error("moe_gate_up: BF16 output requires contiguous fused activations");
   // A prefill pass of more than FLYX_MAX_ROWS rows; a round of any width (Launch::round_rows: a wide lookup round's
@@ -1426,10 +1428,12 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
       moe_mxfp4_bf16_stage(x + size_t(r0) * ldx, ldx, K, rc, sc->bf16_a, L);
       group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, bm, sc, st);
       grouped = rc == rows ? bm : 0;
-      float* oc = out + size_t(r0) * top_k * ld_out;
+      float* oc = act_bf16 ? nullptr : out + size_t(r0) * top_k * ld_out;
+      bf16* oc16 = act_bf16 ? act_bf16 + size_t(r0) * top_k * ld_out : nullptr;  // the down GEMM's input in bf16
       const int mt = max_work_tiles(M, W.n_experts, bm);
       if (pass)
-        moe_mxfp4_bf16_pass(fuse_act, false, bm, sc->bf16_a, W, N_work, I, K, *sc, mt, top_k, mact, oc, ld_out, L);
+        moe_mxfp4_bf16_pass(fuse_act, false, bm, sc->bf16_a, W, N_work, I, K, *sc, mt, top_k, mact, oc, ld_out, L,
+                            oc16);
       else moe_mxfp4_bf16_mma(fuse_act, false, bm, sc->bf16_a, W, N_work, I, K, *sc, mt, top_k, mact, oc, ld_out, L);
     }
     return grouped;
@@ -1528,8 +1532,8 @@ void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
               const bf16* act_bf16, int grouped, const float* bias) {
   cudaStream_t st = L.st;
-  if (act_bf16 && !moe_round_bf16_down(W, rows, top_k, K, sc, L))
-    throw std::runtime_error("moe_down: pre-staged BF16 input requires an NVFP4 round");
+  if (act_bf16 && !moe_round_bf16_down(W, rows, top_k, K, sc, L) && !moe_mxfp4_bf16_act_staged(W, rows, L))
+    throw std::runtime_error("moe_down: pre-staged BF16 input requires an NVFP4 round or a pass on MXFP4 bf16 experts");
   const bool pass = rows > FLYX_MAX_ROWS && !L.round_rows;  // as moe_gate_up
   if (W.packed() && (W.blk.mxfp8 || (W.blk.mxfp8_q8 && pass))) {  // MXFP8 inputs (moe_gate_up)
     const bool has_down = sc && sc->down_buf && sc->tasks && sc->pairs && sc->q8_a && sc->q8_d &&
@@ -1566,12 +1570,13 @@ void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx,
       if (sc->stage_elems < size_t(M) * size_t(K)) throw std::runtime_error("moe_down: bf16 rows past the scratch");
       const int* ec = eidx + size_t(r0) * top_k;
       const int bm = pass ? moe_mxfp4_bf16_pass_rows(M, W.n_experts) : moe_mxfp4_bm(M, W.n_experts);
-      moe_mxfp4_bf16_stage(act + size_t(r0) * top_k * ld_act, ld_act, K, M, sc->bf16_a, L);
+      // the rows in bf16: as moe_gate_up wrote them (act_bf16), else staged here
+      const bf16* xa = act_bf16 ? act_bf16 + size_t(r0) * top_k * K : sc->bf16_a;
+      if (!act_bf16) moe_mxfp4_bf16_stage(act + size_t(r0) * top_k * ld_act, ld_act, K, M, sc->bf16_a, L);
       if (rc != rows || !tiles_serve(grouped, bm, rc)) group_tasks(ec, M, W.n_experts, bm, sc, st);
       const int mt = max_work_tiles(M, W.n_experts, bm);
-      if (pass)
-        moe_mxfp4_bf16_pass(false, true, bm, sc->bf16_a, W, H, H, K, *sc, mt, top_k, MoeAct{}, sc->down_buf, H, L);
-      else moe_mxfp4_bf16_mma(false, true, bm, sc->bf16_a, W, H, H, K, *sc, mt, top_k, MoeAct{}, sc->down_buf, H, L);
+      if (pass) moe_mxfp4_bf16_pass(false, true, bm, xa, W, H, H, K, *sc, mt, top_k, MoeAct{}, sc->down_buf, H, L);
+      else moe_mxfp4_bf16_mma(false, true, bm, xa, W, H, H, K, *sc, mt, top_k, MoeAct{}, sc->down_buf, H, L);
       k_moe_weighted_sum<<<dim3(ceil_div(H, 256), rc), 256, 0, st>>>(sc->down_buf, ew + size_t(r0) * top_k, top_k, H,
                                                                      out + size_t(r0) * ld_out, ld_out,
                                                                      int(accumulate), ec, bias);
