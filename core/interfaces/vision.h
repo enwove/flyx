@@ -16,6 +16,11 @@
 
 namespace flyx::interfaces {
 
+// Colors of alternating square tiles under transparent pixels. A zero tile size uses the first color everywhere.
+struct AlphaBackground {
+  uint8_t even = 255, odd = 255, tile_size = 0;
+};
+
 // Decoded image in RGB888 row-major order ([height, width, 3]).
 struct RgbImage {
   std::vector<uint8_t> rgb;
@@ -77,6 +82,7 @@ class VisionAdapter {
   virtual int32_t placeholder_token() const = 0;
   // Output embedding width (matches LLM hidden_size).
   virtual int32_t out_hidden() const = 0;
+  virtual AlphaBackground alpha_background() const { return {}; }
   // Preprocess one decoded RGB image into encoder input patches and expanded LLM tokens.
   // max_tokens_budget: maximum visual tokens allowed for this image (0 = model default).
   virtual bool preprocess(const RgbImage& img, int max_tokens_budget,

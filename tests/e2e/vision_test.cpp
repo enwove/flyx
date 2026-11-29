@@ -146,7 +146,8 @@ void test_image_and_cache() {
           "fully transparent pixel must composite to white");
     const auto half_tga = make_rgba_tga(4, 4, 200, 0, 0, 128);
     interfaces::RgbImage alpha50;
-    CHECK(vision::decode_image_bytes(half_tga.data(), half_tga.size(), &alpha50, &err), err);
+    const models::vision::Qwen35VisionAdapter qwen({});
+    CHECK(vision::decode_image_bytes(half_tga.data(), half_tga.size(), &alpha50, &err, qwen.alpha_background()), err);
     // (200 * 128 + 255 * 127 + 127) / 255 = 227; (0 * 128 + 255 * 127 + 127) / 255 = 127
     CHECK(std::abs(int(alpha50.rgb[0]) - 227) <= 1 && std::abs(int(alpha50.rgb[1]) - 127) <= 1 &&
               std::abs(int(alpha50.rgb[2]) - 127) <= 1,
@@ -334,6 +335,11 @@ void test_chat_json_and_media_prefix() {
     rgb.rgb.resize(188 * 47 * 3);
     CHECK(adapter.preprocess(rgb, 4, &pm, &err) && pm.grid_thw == std::vector<int32_t>({1, 2, 8}),
           "resize preserves the fourth tile at an exact floating-point boundary");
+    rgb.width = 16384;
+    rgb.height = 4;
+    rgb.rgb.resize(rgb.width * rgb.height * 3);
+    CHECK(adapter.preprocess(rgb, 256, &pm, &err) && pm.n_embeds == 256 &&
+          pm.grid_thw == std::vector<int32_t>({1, 2, 512}), "extreme panorama fits one row of 256 tiles");
   }
   // Qwen35VisionAdapter preprocessing & 3D MRoPE positions
   {
@@ -1197,7 +1203,42 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
   return res;
 }
 
+void test_invalid_vision_modes(const char* backend) {
+  EngineOptions eo;
+  eo.backend = backend;
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* api = nullptr;
+  flyx_device_info info{};
+  std::string err;
+  CHECK(open_backend(eo, &lib, &api, &info, &err), err);
+  TinyVlm vlm;
+  auto& stem = vlm.blocks[7].vision_stem;
+  auto& attn = vlm.blocks[8].vit_attn;
+  flyx_node nodes[] = {{FLYX_NODE_RUN, 7, 0, 0}, {FLYX_NODE_RUN, 8, 0, 0}};
+  flyx_program prog{FLYX_PHASE_VISION, 0, 64, 2, nodes};
+  auto rejected = [&](bool cls, int pos, int rope, const char* reason) {
+    stem.cls_token = cls ? stem.patch_b : -1;
+    stem.cls_position = -1;
+    stem.pos_mode = pos;
+    attn.rope_mode = rope;
+    flyx_open_options opts{};
+    opts.max_ctx = 256;
+    flyx_bmodel* model = nullptr;
+    flyx_plan* plan = nullptr;
+    CHECK(api->open(&vlm.desc, &opts, &model) == 0, api->last_error());
+    CHECK(api->lower(model, &prog, &plan) != 0 && std::string(api->last_error()).find(reason) != std::string::npos,
+          std::string("expected vision plan rejection: ") + reason);
+    api->close(model);
+  };
+  rejected(true, FLYX_VPOS_ADD_FIXED, FLYX_VROPE_NONE, "position mode");
+  rejected(true, FLYX_VPOS_BILINEAR_2D, FLYX_VROPE_NONE, "position mode");
+  rejected(true, FLYX_VPOS_BILINEAR_HALF_PIXEL, FLYX_VROPE_AXIAL_2D, "rotary mode");
+  rejected(false, FLYX_VPOS_BILINEAR_HALF_PIXEL + 1, FLYX_VROPE_NONE, "position mode");
+  rejected(false, FLYX_VPOS_NONE, FLYX_VROPE_PAIRWISE_WH + 1, "rotary mode");
+}
+
 void test_tiny_vlm_backends() {
+  test_invalid_vision_modes("cpu_ref");
   TinyVlm vlm;
   std::mt19937 rng(123);
   std::normal_distribution<float> dist(0.f, 0.5f);
@@ -1240,6 +1281,8 @@ void test_tiny_vlm_backends() {
     std::printf("  skip cuda tiny VLM: no CUDA backend in this build (%s)\n", perr.c_str());
     return;
   }
+
+  test_invalid_vision_modes("cuda");
 
   // Verify 0 bytes of resident vision VRAM when vision=host vs text-only model!
   TinyVlm text_only(false, false);

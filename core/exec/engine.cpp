@@ -1227,7 +1227,7 @@ bool Engine::encode_image(const interfaces::ImageInput& img, int max_tokens,
 
   const double t_enc0 = os::now_ms();
   interfaces::RgbImage rgb;
-  if (!vision::decode_image_bytes(img.bytes.data(), img.bytes.size(), &rgb, err)) {
+  if (!vision::decode_image_bytes(img.bytes.data(), img.bytes.size(), &rgb, err, model_->vision()->alpha_background())) {
     if (client_error) *client_error = true;
     return false;
   }

@@ -6,13 +6,15 @@ from pathlib import Path
 import gguf
 import numpy as np
 import torch
+from PIL import Image
 from transformers.models.inkling2.configuration_inkling2 import Inkling2VisionConfig
+from transformers.models.inkling2.image_processing_inkling2 import Inkling2ImageProcessor
 from transformers.models.inkling2.modeling_inkling2 import Inkling2VisionModel
 
 assets = Path(sys.argv[1])
 reader = gguf.GGUFReader(assets / "vision-projector.gguf")
 config = Inkling2VisionConfig(hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
-                             patch_size=2, posemb_grid_size=4, projection_hidden_dim=32, text_hidden_size=64)
+                             patch_size=2, posemb_grid_size=4, projection_hidden_dim=32, text_hidden_size=64, projector_bias=True)
 config._attn_implementation = "eager"
 model = Inkling2VisionModel(config).eval()
 names = {
@@ -22,6 +24,8 @@ names = {
     "v.class_position_embd.weight": "embeddings.cls_position_embedding",
     "v.blk.0.ls1.weight": "layers.0.lambda_1",
     "v.blk.0.ls2.weight": "layers.0.lambda_2",
+    "mm.1.bias": "merger.linear_1.bias",
+    "mm.2.bias": "merger.linear_2.bias",
     "mm.1.weight": "merger.linear_1.weight",
     "mm.2.weight": "merger.linear_2.weight",
 }
@@ -41,14 +45,13 @@ for tensor in reader.tensors:
     state[names[tensor.name]] = value
 model.load_state_dict(state, strict=True)
 
-# The two 7x3 RGB fixtures in inkling2_test, bottom/right padded with -1 before normalization.
-pixels = torch.full((2, 4, 8, 3), -1.0)
-for image, red in enumerate([0, 250]):
-    pixels[image, :3, :7, 0] = red
-    pixels[image, :3, :7, 1] = torch.arange(21).reshape(3, 7) * 11
-    pixels[image, :3, :7, 2] = 17
-tiles = ((pixels - 127.5) / 127.5).reshape(2, 4, 2, 4, 3).transpose(1, 2).reshape(4, 4, 4, 3)
+# The PNG spans two checkerboard squares on each axis and contains clear, translucent and opaque pixels.
+processor = Inkling2ImageProcessor(size={"height": 4, "width": 4})
+with Image.open(assets / "vision.ppm") as rgb, Image.open(assets / "vision.png") as rgba:
+    assert rgba.mode == "RGBA" and rgba.getchannel("A").getextrema() == (0, 255)
+    inputs = processor(images=[rgb, rgba], return_tensors="pt")
+assert inputs.image_grid_thw.tolist() == [[1, 1, 2], [1, 3, 3]]
 with torch.no_grad():
-    expected = model(tiles, torch.tensor([[1, 1, 2], [1, 1, 2]])).pooler_output
-actual = np.fromfile(assets / "vision-features.f32", dtype=np.float32).reshape(4, 64)
+    expected = model(**inputs).pooler_output
+actual = np.fromfile(assets / "vision-features.f32", dtype=np.float32).reshape(11, 64)
 np.testing.assert_allclose(actual, expected.numpy(), atol=1e-5, rtol=1e-5)

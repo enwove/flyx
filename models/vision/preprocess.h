@@ -64,6 +64,7 @@ class Inkling2VisionAdapter final : public interfaces::VisionAdapter {
  public:
   explicit Inkling2VisionAdapter(Inkling2VisionParams params) : p_(params) {}
   const char* name() const override { return "inkling2v"; }
+  interfaces::AlphaBackground alpha_background() const override { return {204, 153, 8}; }
   int32_t placeholder_token() const override { return p_.placeholder_token; }
   int32_t out_hidden() const override { return p_.out_hidden; }
   bool preprocess(const interfaces::RgbImage& img, int max_tokens_budget, interfaces::PreparedMedia* out,

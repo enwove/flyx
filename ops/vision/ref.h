@@ -49,6 +49,15 @@ inline void vision_spatial_coords(const int32_t* grid_thw, int n_grids, int merg
   }
 }
 
+inline bool vision_pos_supported(int mode, bool has_class) {
+  return mode == FLYX_VPOS_NONE || mode == FLYX_VPOS_BILINEAR_HALF_PIXEL ||
+         (!has_class && (mode == FLYX_VPOS_ADD_FIXED || mode == FLYX_VPOS_BILINEAR_2D));
+}
+
+inline bool vision_rope_supported(int mode, bool has_class) {
+  return mode == FLYX_VROPE_NONE || mode == FLYX_VROPE_PAIRWISE_WH || (!has_class && mode == FLYX_VROPE_AXIAL_2D);
+}
+
 // Encoder row boundaries including one class token per image. Input segments count only patches.
 inline std::vector<int32_t> vision_class_segments(const flyx_vision_input& in) {
   if (in.n_grids > std::numeric_limits<int32_t>::max() - in.n_patches ||

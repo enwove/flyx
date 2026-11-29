@@ -137,7 +137,8 @@ bool decode_base64(std::string_view in, std::vector<uint8_t>* out, std::string* 
   return true;
 }
 
-bool decode_image_bytes(const uint8_t* data, size_t n, interfaces::RgbImage* out, std::string* err) {
+bool decode_image_bytes(const uint8_t* data, size_t n, interfaces::RgbImage* out, std::string* err,
+                        interfaces::AlphaBackground bg) {
   if (!data || n == 0) {
     if (err) *err = "empty image data";
     return false;
@@ -156,8 +157,6 @@ bool decode_image_bytes(const uint8_t* data, size_t n, interfaces::RgbImage* out
     if (err) *err = "image dimensions too large (" + std::to_string(w) + "x" + std::to_string(h) + ")";
     return false;
   }
-  // Alpha-bearing formats (GA=2, RGBA=4) are composited onto white like PIL/transformers
-  // so dark text on transparent PNGs/GIFs does not collapse into black.
   if (comp == 2 || comp == 4) {
     int dw = 0, dh = 0, dcomp = 0;
     unsigned char* rgba = stbi_load_from_memory(data, int(n), &dw, &dh, &dcomp, 4);
@@ -169,12 +168,14 @@ bool decode_image_bytes(const uint8_t* data, size_t n, interfaces::RgbImage* out
     out->width = dw;
     out->height = dh;
     out->rgb.resize(npx * 3);
-    for (size_t i = 0; i < npx; ++i) {
-      const uint32_t a = rgba[i * 4 + 3];
-      const uint32_t inv_a = 255u - a;
-      out->rgb[i * 3 + 0] = uint8_t((uint32_t(rgba[i * 4 + 0]) * a + 255u * inv_a + 127u) / 255u);
-      out->rgb[i * 3 + 1] = uint8_t((uint32_t(rgba[i * 4 + 1]) * a + 255u * inv_a + 127u) / 255u);
-      out->rgb[i * 3 + 2] = uint8_t((uint32_t(rgba[i * 4 + 2]) * a + 255u * inv_a + 127u) / 255u);
+    for (int y = 0; y < dh; ++y) {
+      for (int x = 0; x < dw; ++x) {
+        const size_t i = size_t(y) * dw + x;
+        const uint32_t background = bg.tile_size && ((x / bg.tile_size + y / bg.tile_size) % 2) ? bg.odd : bg.even;
+        const uint32_t alpha = rgba[4 * i + 3];
+        for (int c = 0; c < 3; ++c)
+          out->rgb[3 * i + c] = uint8_t((rgba[4 * i + c] * alpha + background * (255 - alpha) + 127) / 255);
+      }
     }
     stbi_image_free(rgba);
     return true;

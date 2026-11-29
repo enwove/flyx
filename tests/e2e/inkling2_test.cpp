@@ -873,7 +873,7 @@ std::vector<int32_t> run_gen(Session& s, const std::vector<int32_t>& prompt, int
   return out;
 }
 
-void write_tiny_projector(const std::filesystem::path& path, int output) {
+void write_tiny_projector(const std::filesystem::path& path, int output, bool with_bias = false) {
   GgufWriter w;
   w.add_str("general.architecture", "clip");
   w.add_str("general.type", "mmproj");
@@ -929,6 +929,10 @@ void write_tiny_projector(const std::filesystem::path& path, int output) {
   tensor(block + "ffn_down.bias", {H});
   tensor("mm.1.weight", {I, H * M * M});
   tensor("mm.2.weight", {uint64_t(output), I});
+  if (with_bias) {
+    tensor("mm.1.bias", {I});
+    tensor("mm.2.bias", {uint64_t(output)});
+  }
   w.write(path);
 }
 
@@ -937,7 +941,7 @@ void test_images(const std::filesystem::path& dir, TinySpec spec, const std::str
   const auto draft = dir / "vision-draft.gguf";
   spec.vocab_unpadded = 274;
   write_tiny_inkling2(model, spec, false, 1001);
-  write_tiny_projector(proj, spec.H);
+  write_tiny_projector(proj, spec.H, true);
   write_tiny_dspark(draft, spec, false, 3003);
   const auto wrong_width = dir / "wrong-width-projector.gguf";
   write_tiny_projector(wrong_width, spec.H / 2);
@@ -954,20 +958,23 @@ void test_images(const std::filesystem::path& dir, TinySpec spec, const std::str
   ChatMessage msg;
   msg.role = "user";
   std::string why;
-  for (uint8_t red : {0, 250}) {
-    const std::string header = "P6\n7 3\n255\n";
-    std::vector<uint8_t> bytes(header.begin(), header.end());
-    for (int i = 0; i < 21; ++i) bytes.insert(bytes.end(), {red, uint8_t(11 * i), 17});
-    auto img = std::make_shared<interfaces::ImageInput>();
-    if (!vision::make_image_from_bytes(std::move(bytes), "image/x-portable-pixmap", "", img.get(), &why))
-      throw std::runtime_error(why);
-    msg.parts.push_back(interfaces::ContentPart::make_image(img));
-    if (red == 0) msg.parts.push_back(interfaces::ContentPart::make_text("literal <|unused_200054|>"));
-  }
+  const std::string header = "P6\n7 3\n255\n";
+  std::vector<uint8_t> bytes(header.begin(), header.end());
+  for (int i = 0; i < 21; ++i) bytes.insert(bytes.end(), {0, uint8_t(11 * i), 17});
+  auto rgb = std::make_shared<interfaces::ImageInput>();
+  if (!vision::make_image_from_bytes(std::move(bytes), "image/x-portable-pixmap", "", rgb.get(), &why))
+    throw std::runtime_error(why);
+  // 10x9 RGBA, RGB (26,175,212), repeating alpha 0,85,255 across each row. Crosses both checkerboard edges.
+  auto rgba = std::make_shared<interfaces::ImageInput>();
+  if (!vision::parse_image_data_uri("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAJCAYAAAALpr0TAAAA"
+                                    "JUlEQVR4nGOUWn+FgYGBIZSBgWEVAwMDIy42EwORgGlUIQMeAABtDQSvPfSZvwAAAABJRU5ErkJggg==",
+                                    rgba.get(), &why)) throw std::runtime_error(why);
+  msg.parts = {interfaces::ContentPart::make_image(rgb), interfaces::ContentPart::make_text("literal <|unused_200054|>"),
+               interfaces::ContentPart::make_image(rgba)};
   request.messages.push_back(msg);
   request.gen.max_new_tokens = 6;
   request.gen.ignore_eos = true;
-  std::vector<int32_t> plain;
+  std::vector<int32_t> plain[2];
   for (bool speculative : {false, true}) {
     LoadOpts options;
     options.projector = proj.string();
@@ -981,14 +988,17 @@ void test_images(const std::filesystem::path& dir, TinySpec spec, const std::str
     if (!session.init(&why) || !render_request(engine->chat(), engine->tokenizer(), request, &rendered, &why) ||
         !prepare_request(*engine, session, request, rendered, &prepared, &why))
       throw std::runtime_error("prepare image request: " + why);
-    const auto& gen = prepared.gen;
-    check(rendered.images.size() == 2 && gen.media_spans.size() == 2 && gen.prompt_embed_rows.size() == 4 &&
-          !gen.has_mrope, "two image blocks expand into four 1D positions");
-    for (const auto& span : gen.media_spans)
-      check(span.n_tokens == 2 && gen.prompt[span.token_pos - 1] == 272 && gen.prompt[span.token_pos] == 273 &&
-            gen.prompt[span.token_pos + 1] == 273 && gen.prompt[span.token_pos + 2] == 269,
+    auto& gen = prepared.gen;
+    constexpr int n_rows = 2 + 9;
+    check(rendered.images.size() == 2 && gen.media_spans.size() == 2 && gen.prompt_embed_rows.size() == n_rows &&
+          !gen.has_mrope, "two unequal grids expand into eleven 1D positions");
+    check(gen.media_spans.at(0).n_tokens == 2 && gen.media_spans.at(1).n_tokens == 9, "one token per image tile");
+    for (const auto& span : gen.media_spans) {
+      auto first = gen.prompt.begin() + span.token_pos, end = first + span.n_tokens;
+      check(first[-1] == 272 && std::all_of(first, end, [](int id) { return id == 273; }) && *end == 269,
             "projected rows replace only the image placeholders");
-    check(gen.prompt_embeds.size() == size_t(4 * spec.H) &&
+    }
+    check(gen.prompt_embeds.size() == size_t(n_rows * spec.H) &&
           std::all_of(gen.prompt_embeds.begin(), gen.prompt_embeds.end(), [](float f) { return std::isfinite(f); }) &&
           !std::equal(gen.prompt_embeds.begin(), gen.prompt_embeds.begin() + 2 * spec.H,
                       gen.prompt_embeds.begin() + 2 * spec.H), "image-specific projected embeddings");
@@ -998,10 +1008,11 @@ void test_images(const std::filesystem::path& dir, TinySpec spec, const std::str
       int patch_dim = 0;
       for (const auto& part : msg.parts) {
         if (!part.image) continue;
-        interfaces::RgbImage rgb;
+        interfaces::RgbImage decoded;
         interfaces::PreparedMedia media;
-        if (!vision::decode_image_bytes(part.image->bytes.data(), part.image->bytes.size(), &rgb, &why) ||
-            !engine->model().vision()->preprocess(rgb, 32, &media, &why)) throw std::runtime_error(why);
+        if (!vision::decode_image_bytes(part.image->bytes.data(), part.image->bytes.size(), &decoded, &why,
+                                       engine->model().vision()->alpha_background()) ||
+            !engine->model().vision()->preprocess(decoded, 32, &media, &why)) throw std::runtime_error(why);
         patch_dim = media.patch_dim;
         patches.insert(patches.end(), media.patches.begin(), media.patches.end());
         grids.insert(grids.end(), media.grid_thw.begin(), media.grid_thw.end());
@@ -1016,35 +1027,68 @@ void test_images(const std::filesystem::path& dir, TinySpec spec, const std::str
       batch.cu_seqlens = bounds.data();
       std::vector<float> joint(gen.prompt_embeds.size());
       int32_t rows = 0;
-      if (engine->api()->encode_vision(engine->vision_plan(), &batch, joint.data(), 4, &rows) != 0)
+      if (engine->api()->encode_vision(engine->vision_plan(), &batch, joint.data(), n_rows, &rows) != 0)
         throw std::runtime_error(engine->api()->last_error());
-      check(rows == 4, "two image grids produce four feature rows");
+      check(rows == n_rows, "mixed-size batch row count");
       if (backend == "cpu_ref") {
-        check(joint == gen.prompt_embeds, "batched grids match separately encoded images");
+        check(joint == gen.prompt_embeds, "mixed-size grids match separately encoded images");
+        const auto bias_free = dir / "bias-free-projector.gguf";
+        write_tiny_projector(bias_free, spec.H);
+        auto unbiased_opts = options;
+        unbiased_opts.projector = bias_free.string();
+        auto unbiased = load_engine(model.string(), backend, unbiased_opts);
+        std::shared_ptr<const vision::CachedVision> output;
+        if (!unbiased->encode_image(*rgba, 32, &output, &why)) throw std::runtime_error(why);
+        check(output->n_embeds == 9 && output->embeds.size() == size_t(9 * spec.H) &&
+              !std::equal(output->embeds.begin(), output->embeds.end(), joint.begin() + 2 * spec.H),
+              "projector also encodes without either optional bias");
+        for (const auto& [filename, img] : {std::pair{"vision.ppm", rgb}, std::pair{"vision.png", rgba}}) {
+          std::ofstream input(dir / filename, std::ios::binary);
+          input.write(reinterpret_cast<const char*>(img->bytes.data()), img->bytes.size());
+          check(input.good(), "write image for the Transformers comparison");
+        }
+        std::ofstream features(dir / "vision-features.f32", std::ios::binary);
+        features.write(reinterpret_cast<const char*>(joint.data()), joint.size() * sizeof(float));
+        check(features.good(), "write projected features for the Transformers comparison");
       } else {
-        // Keep the GEMM shapes fixed when checking attention isolation on CUDA.
-        std::copy_n(patches.begin(), patches.size() / 2, patches.begin() + patches.size() / 2);
-        std::vector<float> repeated(joint.size());
-        if (engine->api()->encode_vision(engine->vision_plan(), &batch, repeated.data(), 4, &rows) != 0)
-          throw std::runtime_error(engine->api()->last_error());
-        const auto middle = repeated.begin() + repeated.size() / 2;
-        check(rows == 4 && std::equal(repeated.begin(), middle, joint.begin()) &&
-              std::equal(repeated.begin(), middle, middle), "changing the second image leaves the first unchanged");
+        auto reference = load_engine(model.string(), "cpu_ref", options);
+        int row = 0;
+        for (const auto& img : {rgb, rgba}) {
+          std::shared_ptr<const vision::CachedVision> ref;
+          if (!reference->encode_image(*img, 32, &ref, &why)) throw std::runtime_error(why);
+          for (int i = 0; i < ref->n_embeds; ++i, ++row) {
+            for (const auto* output : {&joint, &gen.prompt_embeds}) {
+              double dot = 0, xx = 0, yy = 0, max_abs = 0;
+              for (int j = 0; j < spec.H; ++j) {
+                const double x = (*output)[row * spec.H + j], y = ref->embeds[i * spec.H + j];
+                dot += x * y;
+                xx += x * x;
+                yy += y * y;
+                max_abs = std::max(max_abs, std::abs(x - y));
+              }
+              const double cosine = dot / std::sqrt(xx * yy);
+              check(cosine > 0.9999 && max_abs < 1e-2, "exact CUDA vs cpu_ref image row " + std::to_string(row) +
+                    ", cosine " + std::to_string(cosine) + ", max abs " + std::to_string(max_abs));
+            }
+          }
+        }
+        check(row == n_rows, "reference covers every projected row");
       }
     }
-    if (backend == "cpu_ref" && !speculative) {
-      std::ofstream features(dir / "vision-features.f32", std::ios::binary);
-      features.write(reinterpret_cast<const char*>(gen.prompt_embeds.data()), gen.prompt_embeds.size() * sizeof(float));
-      check(features.good(), "write projected features for the Transformers comparison");
+    for (bool sampled : {false, true}) {
+      Session decode(engine.get());
+      if (!decode.init(&why)) throw std::runtime_error(why);
+      if (sampled) gen.sampling = {0.75f, 0.9f, 20, 42, 0.4f, 0.15f};
+      GenerateResult result;
+      std::vector<int32_t> tokens;
+      if (generate(decode, gen, [&](std::string_view, const int32_t* ids, int count) {
+            tokens.insert(tokens.end(), ids, ids + count);
+            return true;
+          }, &result, &why) != 0) throw std::runtime_error(why);
+      if (!speculative) plain[sampled] = tokens;
+      check(tokens.size() == 6 && tokens == plain[sampled],
+            sampled ? "multimodal sampled plain and DSpark agree" : "multimodal greedy plain and DSpark agree");
     }
-    GenerateResult result;
-    std::vector<int32_t> tokens;
-    if (generate(session, gen, [&](std::string_view, const int32_t* ids, int count) {
-          tokens.insert(tokens.end(), ids, ids + count);
-          return true;
-        }, &result, &why) != 0) throw std::runtime_error(why);
-    if (!speculative) plain = tokens;
-    check(tokens.size() == 6 && tokens == plain, "multimodal plain and DSpark tokens agree");
   }
   if (backend == "cuda") {
     for (const char* quant : {"exact", "q8", "nvfp4"}) {

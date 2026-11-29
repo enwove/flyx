@@ -676,7 +676,8 @@ typedef struct {
   int32_t pos_grid_h;        /* base grid height (e.g. 48) */
   int32_t pos_grid_w;        /* base grid width (e.g. 48) */
   int32_t merge_size;        /* spatial merge factor (e.g. 2) for BILINEAR_2D ordering */
-  int32_t cls_token;         /* optional [hidden] prepended per image (-1 = none) */
+  int32_t cls_token;         /* optional [hidden] prepended per image (-1 = none). With CLS, position mode is
+                              * NONE or BILINEAR_HALF_PIXEL and rotary mode is NONE or PAIRWISE_WH. */
   int32_t cls_position;      /* optional [hidden] added to cls_token (-1 = none; ABI 57) */
   flyx_vnorm pre_norm;       /* optional norm after pos_embed (w = -1: none) */
 } flyx_vision_stem_block;
@@ -1153,8 +1154,9 @@ typedef struct {
   int32_t patch_dim;
   const int32_t* grid_thw;     /* [n_grids * 3]: (T, H_patches, W_patches) per image/tile */
   int32_t n_grids;
-  int32_t n_segs;              /* number of bidirectional attention segments */
-  const int32_t* cu_seqlens;   /* [n_segs + 1]: cumulative patch offsets (0 .. n_patches) */
+  int32_t n_segs;              /* number of attention segments; with a class token, 0 or n_grids */
+  const int32_t* cu_seqlens;   /* [n_segs + 1]: cumulative patch offsets (0 .. n_patches). Class tokens use
+                                * one segment per grid, inferred for n_segs=0 or supplied at grid boundaries. */
 } flyx_vision_input;
 
 /* Special prefill_snapshot() argument (ABI 44): suppress intra-pass snapshot capture for the next pass. */

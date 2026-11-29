@@ -2059,11 +2059,20 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
   RefModel* m = as_m(bm);
   if (prog->phase == FLYX_PHASE_VISION) {
     if (prog->max_rows < 1 || prog->n_nodes < 1 || !prog->nodes) return fail("vision program: empty");
+    bool has_class = false;
     for (int i = 0; i < prog->n_nodes; ++i) {
       const flyx_node& n = prog->nodes[i];
       if (n.kind != FLYX_NODE_RUN || n.block < 0 || n.block >= int(m->blocks.size()))
         return fail("vision program: invalid node");
-      const int k = m->block(n.block).kind;
+      const auto& block = m->block(n.block);
+      const int k = block.kind;
+      if (k == FLYX_BLOCK_VISION_STEM) {
+        has_class = block.vision_stem.cls_token >= 0;
+        if (!flyx::ops::vision_pos_supported(block.vision_stem.pos_mode, has_class))
+          return fail("vision program: unsupported stem position mode");
+      }
+      if (k == FLYX_BLOCK_VIT_ATTN && !flyx::ops::vision_rope_supported(block.vit_attn.rope_mode, has_class))
+        return fail("vision program: unsupported attention rotary mode");
       if (k < FLYX_BLOCK_VISION_STEM || k > FLYX_BLOCK_VISION_MERGE)
         return fail("vision program: non-vision block kind " + std::to_string(k));
     }

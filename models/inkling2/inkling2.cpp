@@ -376,7 +376,8 @@ void Inkling2::build_vision(const ModelFile& file, const Config& c, int companio
   m.fc1_out = int(fc->shape[0]);
   m.fc1 = weight("mm.1.weight", {m.fc1_out, M * M * H});
   m.fc2 = weight("mm.2.weight", {D, m.fc1_out});
-  m.fc1_b = m.fc2_b = -1;
+  m.fc1_b = tables_.has(name("mm.1.bias")) ? weight("mm.1.bias", {m.fc1_out}) : -1;
+  m.fc2_b = tables_.has(name("mm.2.bias")) ? weight("mm.2.bias", {D}) : -1;
   run(merge);
   set_vision(std::make_unique<vision::Inkling2VisionAdapter>(params), std::move(nodes));
 }
@@ -400,7 +401,7 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
   int projector = -1;
   for (int i : unclaimed) {
     const auto& header = file.header().at("companions").at(i);
-    if (header.value("arch", "") != "clip")
+    if (!header.is_object() || header.value("arch", "") != "clip")
       return *err = "companion file " + std::to_string(i + 1) +
                     ": inkling2_loop requires a supported companion drafter or vision projector", false;
     if (projector >= 0) return *err = "duplicate vision projector for inkling2_loop", false;

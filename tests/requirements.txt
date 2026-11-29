@@ -5,8 +5,8 @@
 #
 #   python -m pip install -r tests/requirements.txt
 #
-# Every version is the one CI resolved on main before these pins (run 45775573054 at 069e8d8, Python 3.12, Ubuntu),
-# so a package's new release changes neither the tests' numbers nor which fixtures CI's cache holds.  make_tiny.py's
+# The original pins come from CI run 45775573054 at 069e8d8 (Python 3.12, Ubuntu). Pinning versions keeps new
+# package releases from changing the tests' numbers or which fixtures CI's cache holds.  make_tiny.py's
 # digest names torch, transformers, tokenizers, safetensors and jinja2 by version: changing one of those pins makes
 # every fixture again (the cache is named by that digest).  The fixtures are made on the CPU, so torch is the CPU
 # build from PyTorch's index (macOS has only the plain build there); tests/e2e/check_real_model.py, outside ctest,
@@ -23,6 +23,9 @@ jinja2==3.1.6
 
 # Used directly by the tests and the converter
 gguf==0.19.0
+pillow==13.0.0
+torchvision==0.29.2+cpu; sys_platform != "darwin"
+torchvision==0.29.2; sys_platform == "darwin"
 numpy==2.5.5
 
 # What those depend on, as resolved in the same run
