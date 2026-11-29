@@ -1067,12 +1067,12 @@ size_t attention_partial_floats(int rows, int nh, int hd, int splits) {
   return size_t(rows) * nh * splits * (hd + 2);
 }
 
-// Every attention kernel (split, grouped, flash; binary16 or FP8 caches) has an instance for each of these and no
-// other: a block with another head dim is refused at load (regions/plan.cpp), never run on the wrong strides.
+// Every attention kernel (split, grouped, flash; binary16 or FP8 caches) has an instance for each of these: a block
+// with another head dim is refused at load (regions/plan.cpp), never run on the wrong strides.
 bool attention_head_dim(int hd) { return hd == 32 || hd == 64 || hd == 128 || hd == 256; }
-// An attention block's head dims: those, and 512 (Gemma 4's global layers) on the per-head kernel alone (binary16
-// caches; a prefill pass 16 rows at a time, attention below).
-bool attention_split_head_dim(int hd) { return attention_head_dim(hd) || hd == 512; }
+// An attention block's may be 512 too (binary16 caches): the per-head kernel, attention_rows_mma and
+// k_flash_prefill512 have its instances, no grouped kernel.
+bool attention_block_head_dim(int hd) { return attention_head_dim(hd) || hd == 512; }
 
 void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, bool causal,
                int extra, float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
@@ -1161,6 +1161,11 @@ bool gqa_compiled(int hd, int g) {
 int per_head_keys_512(int nh) { return std::max(1, 16384 / std::max(nh, 1)); }
 }  // namespace
 
+int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd) {
+  if (nkv > 0 && nh % nkv == 0 && gqa_compiled(hd, nh / nkv)) return opt.rows_mma_from;
+  return hd > 256 ? std::min(opt.rows_mma_from, per_head_keys_512(nh)) : 0;
+}
+
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd) {
   if (opt.attention == kAttnPerHead || nkv <= 0 || nh % nkv != 0) return false;
   return gqa_compiled(hd, nh / nkv);
@@ -1221,9 +1226,7 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   // A canvas's rows take the float32 kernels at any length (their keys through its map; determinism, not class R).
   int from = INT_MAX;
   if (window == 0 && !on_canvas && opts(L).rows_mma && opts(L).attention != kAttnPerHead) {
-    const bool grouped = nkv > 0 && nh % nkv == 0 && gqa_compiled(hd, nh / nkv);
-    const int want = grouped ? opts(L).rows_mma_from
-                     : hd > 256 ? std::min(opts(L).rows_mma_from, per_head_keys_512(nh)) : 0;
+    const int want = attention_rows_mma_from(opts(L), nh, nkv, hd);
     if (attention_rows_mma(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, partial, splits, L, pos_add, want,
                            tree, sw))
       from = want;
@@ -1253,7 +1256,7 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
     case 128: per_head(k_attention<128, 1>, k_attention<128, 4>, k_attention<128, 4, true>); break;
     case 256: per_head(k_attention<256, 1>, k_attention<256, 4>, k_attention<256, 4, true>); break;
     case 512: per_head(k_attention<512, 1>, k_attention<512, 4>, k_attention<512, 4, true>); break;
-    default:  // the backend refuses other head dims at load (attention_split_head_dim)
+    default:  // the backend refuses other head dims at load (attention_block_head_dim)
       throw std::runtime_error("flyx-cuda: attention with head dim " + std::to_string(hd));
     }
   }

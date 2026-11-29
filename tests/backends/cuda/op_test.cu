@@ -116,7 +116,8 @@ int main(int argc, char** argv) {
   // Two query heads a KV head (Qwen3-0.6B, 1.7B): the per-head prefill kernel, a block a head, over several key tiles.
   test_attention(128, 64, 16, 8, 37, 300, true, 1e6);
   test_attention(256, 64, 8, 4, 37, 300, true, 1e7);     // ... at head dim 256
-  // Head dim 512 (Gemma 4's global layers: 32 query heads on 4 KV heads of 512, 16 on 1) on the per-head kernel
+  // Head dim 512 (Gemma 4's global layers: 32 query heads on 4 KV heads of 512, 16 on 1): a row of 16384 / nh keys or
+  // more on the tensor-core rows kernel (the 3000-key decode), the others on the per-head kernel (300 and 100 keys)
   test_attention(512, 128, 32, 4, 16, 300, true, 1e6);   // the 31B's verify rows
   test_attention(512, 128, 32, 4, 1, 3000, true, 1e6);   // the 31B's decode deep in the context
   test_attention(512, 128, 16, 1, 40, 100, true, 1e6);   // the 12B's prefill rows

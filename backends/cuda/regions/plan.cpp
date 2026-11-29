@@ -56,7 +56,7 @@ std::string node_name(const flyx_node& n, const Block* b) {
 bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   auto no = [&](const std::string& w) { return *why = w, false; };
   if (const auto* a = std::get_if<AttnBlock>(&blk)) {
-    if (!attention_split_head_dim(a->hd) || a->rot > a->hd || a->rot % 2 || a->nkv < 1 || a->nh % a->nkv)
+    if (!attention_block_head_dim(a->hd) || a->rot > a->hd || a->rot % 2 || a->nkv < 1 || a->nh % a->nkv)
       return no("attention dimensions outside what the CUDA kernels take (head dim 32, 64, 128, 256 or 512)");
     // (a block reading another's K/V preps q alone)
     if (!a->kv_shared && !a->q_norm.w != !a->k_norm.w)

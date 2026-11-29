@@ -1048,11 +1048,19 @@ __host__ __device__ inline void attn_split_range(int total, int split, int split
   *ke = total < *ks + chunk ? total : *ks + chunk;
 }
 // The head dims every attention kernel takes (split, grouped, flash; binary16 or FP8 caches): 32, 64, 128 and 256.
-// The backend refuses blocks with others at load (regions/plan.cpp).
+// The backend refuses blocks with others at load (regions/plan.cpp), an attention block's 512 excepted.
 bool attention_head_dim(int hd);
-// An attention block's (FLYX_BLOCK_ATTN): attention_head_dim's and 512, which only the per-head split kernel takes
-// (binary16 caches; prefill passes 16 rows at a time, the caches on the device).
-bool attention_split_head_dim(int hd);
+// The head dims an attention block (FLYX_BLOCK_ATTN) may have: attention_head_dim's, and 512 (Gemma 4's global
+// layers) on binary16 caches, which no float32 grouped kernel takes: a prefill pass on the tensor-core kernel
+// (attention_flash; no sliding window), a round's rows on attention_rows_mma from attention_rows_mma_from's keys and
+// on the per-head kernel below them.
+bool attention_block_head_dim(int hd);
+// The keys from which attention_split runs a row on the tensor-core rows kernel (attention_rows_mma, where the options
+// turn it on; a row with a window or on a canvas takes the float32 kernels at every length), by the row's own key
+// count: rows_mma_from on the shapes the float32 grouped kernel takes; at head dim 512, which none takes,
+// min(rows_mma_from, 16384 / nh), the per-head kernel below (where the two cross: attention.cu); 0 (every row) on the
+// others.
+int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an FP8 cache of this shape.
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 
@@ -1174,9 +1182,9 @@ void rope_register(double theta, int rot_dim);
 const double* rope_table(double theta, int rot_dim);
 // The two implementations attention() chooses from: float32 split-K over the
 // keys (any shape; decode, verification, drafting), and tensor cores for
-// causal prefill of more than 16 rows (head dims 32/64/128/256; q and the
-// probabilities rounded to binary16 like the caches, fp32 accumulation).
-// attention_flash returns false when the head dim is not supported.
+// causal prefill of more than 16 rows (head dims 32/64/128/256, and 512 on binary16 caches without a sliding window;
+// q and the probabilities rounded to binary16 like the caches, fp32 accumulation).
+// attention_flash returns false for a shape it does not take.
 // Windowed split-K attention across staging windows [k_lo, k_hi) (k_lo a multiple of kFlashWindowAlign): carries the
 // in-flight split's warp state across window boundaries (at most one split per (row, head) straddles any boundary) so
 // pageable short prefills (rows <= FLYX_MAX_ROWS) reproduce single-pass attention_split bit-for-bit.  A launch has two

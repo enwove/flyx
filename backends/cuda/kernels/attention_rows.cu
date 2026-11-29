@@ -524,7 +524,7 @@ bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int r
     break;
   case 256: launch_rows_mma<256>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree, sw);
     break;
-  case 512:  // Gemma 4's global layers: binary16 caches, every row (no float32 grouped kernel takes the short ones)
+  case 512:  // Gemma 4's global layers: binary16 caches, the rows of `from` keys or more (attention_rows_mma_from)
     if (kv.fp8()) return false;
     launch_rows_mma<512, false>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree,
                                 sw);

@@ -312,8 +312,10 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
         for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
       }
   }
-  // float32 sums over the keys; head dim 512: the tensor-core rows kernel, one binary16 part of q and p, every row
-  expect("attention " + tag, down(dout, out.size()), out, hd > 256 ? 3e-3 : ctx > 1000 ? 1e-4 : 2e-5);
+  // The rows of attention_rows_mma_from's keys or more on the tensor-core rows kernel (at head dim 512 from
+  // min(rows_mma_from, 16384 / nh) keys, one binary16 part of q and p), the others float32 sums over the keys
+  const bool tc_rows = window == 0 && ctx + rows >= attention_rows_mma_from(opts(TL), nh, nkv, hd);
+  expect("attention " + tag, down(dout, out.size()), out, rows_tolerance(tc_rows, 0, nh, nkv, hd, ctx));
   if (window > 0) {  // sliding-window ring buffer (KvRef::ring > 0): bit-identical to flat cache across ring wraps
     const int ring = window + rows + 7;
     const size_t stride = size_t(nkv) * hd;
