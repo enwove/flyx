@@ -1546,6 +1546,9 @@ struct flyx_seq {
   std::unique_ptr<TimedHybridRound[]> hybrid_timing;
   std::unique_ptr<flyx::cuda::BusBill> bus_bill;
   flyx::cuda::BusBill::OpenMaintenance open_maintenance;
+  // prefill_reads's position for the next pass, and the pass in progress's: where a later step first reads what it
+  // leaves (-1: anywhere; eagle4_context).
+  int want_reads = -1, pass_reads = -1;
   unsigned long long seq_no = 0, read_no = 0;
   struct PendingOp {
     char kind = 0;  // 'P' prefill entry, 'R' round entry
@@ -2325,6 +2328,7 @@ int checkpoint(flyx_seq* s, int32_t c);
 int prefill_snapshot(flyx_seq* s, int32_t pos);
 int seq_limits(flyx_seq* s, flyx_seq_limits* out);
 int keep_lent_pages(flyx_bmodel* m, int32_t on);
+int prefill_reads(flyx_seq* s, int32_t pos);
 int restore(flyx_seq* s, int32_t c, int32_t anchor);
 // A checkpoint in host memory and back (runtime/runner.cpp).
 int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);

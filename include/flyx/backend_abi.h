@@ -60,8 +60,10 @@ extern "C" {
  * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused).
  * ABI 86: flyx_backend_api::launch_batch's rows in all up to the widest round of given drafts the backend lowers
  *         (FLYX_MAX_WIDE_ROWS at most), each sequence's round at most FLYX_MAX_ROWS rows.
- * ABI 87: optional flyx_backend_api::prefill_rows (the rows of a prefill pass within the caller's most). */
-#define FLYX_BACKEND_ABI_VERSION 87u
+ * ABI 87: optional flyx_backend_api::prefill_rows (the rows of a prefill pass within the caller's most).
+ * ABI 88: optional flyx_backend_api::prefill_reads (where a later step first reads what the next prefill call
+ *         leaves). */
+#define FLYX_BACKEND_ABI_VERSION 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1861,6 +1863,12 @@ typedef struct flyx_backend_api {
    * pass's memory), these are at most `most` and move none of the caller's pass ends, checkpoints or passes of
    * FLYX_MAX_ROWS rows or fewer.  NULL: `most`. */
   int32_t (*prefill_rows)(flyx_bmodel* m, int32_t most);
+  /* Where a later step first reads what the next prefill call leaves (ABI 88): `pos`, the first position past the
+   * pass's start at which the engine takes a checkpoint, or the prompt's end, where drafting starts.  What only the
+   * positions before it read may be left out (the CUDA backend: an EAGLE-4 drafter's context of the positions its
+   * sliding window from there does not reach); never the output.  For the next prefill call only; without it every
+   * position's.  NULL: the backend leaves nothing out. */
+  int (*prefill_reads)(flyx_seq* s, int32_t pos);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

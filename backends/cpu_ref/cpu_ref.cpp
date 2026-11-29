@@ -3275,6 +3275,7 @@ const flyx_backend_api kApi = {
     vision_room,
     nullptr,  // host_pinned: it pins no host memory
     nullptr,  // prefill_rows: row by row, a pass of any length runs alike
+    nullptr,  // prefill_reads: every position's drafter context, as the reference computes it
 };
 
 }  // namespace

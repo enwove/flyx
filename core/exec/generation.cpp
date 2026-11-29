@@ -299,6 +299,7 @@ bool Generation::admit(bool wait) {
   if (cuts_.size() > 2) cuts_.erase(cuts_.begin(), cuts_.end() - 2);
   passes_ = prefill_passes(pass_cuts(reused));
   pass_ = 0;
+  plan_reads();
   pos_ = reused;
   phase_ = Phase::kPrefill;
   return true;
@@ -328,6 +329,19 @@ PassCuts Generation::pass_cuts(int from) const {
   return pc;
 }
 
+void Generation::plan_reads() {
+  // Where a later step reads the state the passes leave (prefill_reads): the checkpoints they take (at the cuts, at a
+  // pass's start for a cache's prefix, a prompt asked again or a round tail) and the prompt's end, where drafting
+  // starts and its own checkpoint is (at the last multiple of the alignment it reaches).
+  const int align = e_->prefill_align();
+  reads_ = cuts_;
+  for (const PrefillPass& p : passes_)
+    if (anchor_at(p) != Session::Anchor::None || before_last(p) || tail_pass(p)) reads_.push_back(p.begin);
+  reads_.push_back(n_ / align * align);
+  reads_.push_back(n_);
+  std::sort(reads_.begin(), reads_.end());
+}
+
 FreshPasses Generation::fresh_passes() const {
   FreshPasses fresh;
   for (int32_t at : req_.checkpoints)  // a fresh request's last cut: its passes restart there (prefill_passes.h)
@@ -340,6 +354,38 @@ FreshPasses Generation::fresh_passes() const {
   const int chunk = e_->prefill_base();
   if (e_->prefill_align() == 1 && chunk > FLYX_MAX_ROWS) fresh.last = fresh.cut + (n_ - 1 - fresh.cut) / chunk * chunk;
   return fresh;
+}
+
+// A checkpoint at a pass's start for a prefix a cache keeps (Session::Anchor): inspect, but never split, the passes
+// chosen.  A checkpoint just before the client's boundary is usable even when the following message changes;
+// inserting a short pass here could change the math.  Before the first pass, the reused state can come directly from
+// decode and must not become a restorable prefill checkpoint.
+Session::Anchor Generation::anchor_at(const PrefillPass& p) const {
+  if (p.begin <= result_.usage.reused_tokens) return Session::Anchor::None;
+  const auto mark = std::lower_bound(req_.cache_prefixes.begin(), req_.cache_prefixes.end(), p.begin);
+  if (p.begin <= req_.system_end && req_.system_end < p.end) return Session::Anchor::System;
+  if ((mark != req_.cache_prefixes.end() && *mark < p.end) ||
+      ((s_->disk_cache() || !req_.cache_prefixes.empty()) &&
+       (p.begin - 1) / kAnchorTokens != (p.end - 1) / kAnchorTokens))
+    return Session::Anchor::Prefix;
+  return Session::Anchor::None;
+}
+
+// Keep the preceding prefill pass boundary for prefill-only prompts and prompts whose conversation ends where they do
+// (ends_at_boundary_): with replay_head, exact repeats replay directly from the prompt-end checkpoint, while prompts
+// edited near the end (or backends without replay_head) still resume from this pass boundary instead of recomputing
+// from scratch.  Before the first pass, the reused state can come directly from decode and must not become a
+// restorable prefill checkpoint.
+bool Generation::before_last(const PrefillPass& p) const {
+  return (req_.prefill_only || ends_at_boundary_) && p.end == n_ && n_ % e_->prefill_align() == 0 &&
+         p.begin > result_.usage.reused_tokens;
+}
+
+// The last pass of a round's rows or fewer where the engine's passes (or its prefill loan's) are longer (alignment
+// 1): its start, past the reused state, may be its round tail's, which keeps a checkpoint there (prefill()).
+bool Generation::tail_pass(const PrefillPass& p) const {
+  return p.end == n_ && p.end - p.begin <= FLYX_MAX_ROWS && e_->prefill_align() == 1 &&
+         e_->active_prefill_chunk(*s_) > FLYX_MAX_ROWS && p.begin > result_.usage.reused_tokens;
 }
 
 bool Generation::prefill(bool wait) {
@@ -365,13 +411,18 @@ bool Generation::prefill(bool wait) {
   // rows, every row the bits the loan's passes gave it (numerics.md: K): where the backend ran the loan's passes as
   // they are, this pass ends one of them, on the grid of the whole base passes they join or at a cut, and the passes
   // from here are the session's own; where its rows cut them again, what is left of them is cut again by the
-  // session's rows (cut_runs; at least min_prefill_rows where a loan's are cut: Engine::begin_prefill_loan).
+  // session's rows (cut_runs; at least min_prefill_rows where a loan's are cut: Engine::begin_prefill_loan).  The
+  // passes that ran were told of the reads of the loan's passes (prefill_reads): those past here end the runs cut
+  // again (PassCuts::reads), so no checkpoint from here comes before the read the last pass was told of.
   if (e_->loan_yield_due(*s_)) {
     const bool cut = e_->active_backend_rows(*s_) < e_->active_prefill_chunk(*s_);
     e_->end_prefill_loan(*s_, request_started_);
     const std::vector<PrefillPass> rest(passes_.begin() + std::ptrdiff_t(pass_), passes_.end());
-    passes_ = cut ? cut_runs(rest, pass_cuts(pos_)) : prefill_passes(pass_cuts(pos_));
+    PassCuts pc = pass_cuts(pos_);
+    pc.reads.assign(std::upper_bound(reads_.begin(), reads_.end(), pos_), reads_.end());
+    passes_ = cut ? cut_runs(rest, pc) : prefill_passes(pc);
     pass_ = 0;
+    plan_reads();
     return true;
   }
   const int align = e_->prefill_align();
@@ -382,21 +433,7 @@ bool Generation::prefill(bool wait) {
   // chat whose boundary fell 37 tokens before its end, 261 ms against 217.
   const PrefillPass& pass = passes_[pass_++];
   const int end = pass.end, crossed = pass.crossed;
-  // Inspect, but never split, the passes chosen above. A checkpoint just before the client's boundary is
-  // usable even when the following message changes; inserting a short pass here could change the math.
-  Session::Anchor anchor = Session::Anchor::None;
-  if (pos_ > result_.usage.reused_tokens) {
-    const auto mark = std::lower_bound(req_.cache_prefixes.begin(), req_.cache_prefixes.end(), pos_);
-    if (pos_ <= req_.system_end && req_.system_end < end) anchor = Session::Anchor::System;
-    else if ((mark != req_.cache_prefixes.end() && *mark < end) ||
-             ((s_->disk_cache() || !req_.cache_prefixes.empty()) && (pos_ - 1) / kAnchorTokens != (end - 1) / kAnchorTokens))
-      anchor = Session::Anchor::Prefix;
-  }
-  // Keep the preceding prefill pass boundary for prefill-only prompts and prompts whose conversation ends where they
-  // do (ends_at_boundary_): with replay_head, exact repeats replay directly from the prompt-end checkpoint, while
-  // prompts edited near the end (or backends without replay_head) still resume from this pass boundary instead of
-  // recomputing from scratch. Before the first pass, the reused state can come directly from decode and must not
-  // become a restorable prefill checkpoint.
+  Session::Anchor anchor = anchor_at(pass);
   const bool last = end == n_;
   // A last pass of a round's rows or fewer, where the engine's passes are longer, computes as a round (numerics.md:
   // K): the state after it is not what a fresh prefill of a longer prompt reproduces, which runs these rows in a
@@ -415,9 +452,7 @@ bool Generation::prefill(bool wait) {
   if (tail_here && anchor == Session::Anchor::None && s_->disk_cache() &&
       n_ / kAnchorTokens > result_.usage.reused_tokens / kAnchorTokens)
     anchor = Session::Anchor::Prefix;  // the disk anchor the prompt's end would have been
-  const bool before_last = (((req_.prefill_only || ends_at_boundary_) && n_ % align == 0) || tail_here) && last &&
-                           pos_ > result_.usage.reused_tokens;
-  if (checkpoint_due_ || anchor != Session::Anchor::None || before_last) {
+  if (checkpoint_due_ || anchor != Session::Anchor::None || before_last(pass) || tail_here) {
     if (!vision::inside_media_span(req_.media_spans, pos_)) {
       s_->advanced(prompt, pos_, media);
       const bool share = pos_ <= req_.share_system_prefix && req_.share_system_prefix < end;
@@ -456,6 +491,10 @@ bool Generation::prefill(bool wait) {
   }
   const double submitted = epoch ? os::now_ms() : 0;
   if (!multimodal) {
+    // A text prompt's checkpoints are where reads_ says (a media span moves the backend's own snapshot).
+    const int read = *std::upper_bound(reads_.begin(), reads_.end(), pos_);
+    if (api_->prefill_reads && api_->prefill_reads(s_->seq(), read) != 0)
+      return fail(std::string("prefill_reads: ") + api_->last_error(), true);
     ++shadow_passes_;
     if (api_->prefill(e_->active_prefill_plan(*s_), s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr) !=
         0)

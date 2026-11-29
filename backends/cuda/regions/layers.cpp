@@ -639,7 +639,11 @@ void eagle4_draft_tree(flyx_seq* s, const Eagle4Block& b, int width, const Launc
 
 // After a pass: each row's h = fc([fc_norm_i(tap_i)]) into the ring, and the K/V of the positions base-1 ..
 // base+rows-2 from (h at j, token at j+1), as mtp_context.  In a round the entries past the accepted rows hold
-// rejected rows; they are rewritten (by the next draft steps or context pass) before anything attends to them.
+// rejected rows; they are rewritten (by the next draft steps or context pass) before anything attends to them.  A
+// prefill pass of text whose state a later step first reads at s->pass_reads (prefill_reads) leaves out, with a sliding
+// window, the rows before what the window of a draft from there reaches: their K/V and h, which nothing reads (a draft
+// at q attends to (q - window, q]; the first after the read is at pass_reads - 1).  It keeps more than FLYX_MAX_ROWS
+// rows where it keeps any, so the GEMMs give every row kept a pass's bits.
 void eagle4_context(const Pass& ps, const Eagle4Block& b, bool) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
@@ -651,34 +655,45 @@ void eagle4_context(const Pass& ps, const Eagle4Block& b, bool) {
   const int sel = ps.round ? kPosStart : kPosPosition;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
-  float* taps = rv.b.feats + b.feats_offset;
+  // k: the first row whose K/V (at position + k - 1) a draft reads, its h the row before's
+  int k = 0;
+  if (!ps.round && b.window > 0 && s->pass_reads >= 0 && ps.n_embeds == 0 && R > FLYX_MAX_ROWS) {
+    k = s->pass_reads - b.window - s->position + 1;
+    if (k > R) return;
+    k = std::clamp(k, 0, R - FLYX_MAX_ROWS - 1);
+  }
+  const int f = std::max(0, k - 1);  // the first row whose h it takes
+  float* taps = rv.b.feats + b.feats_offset + size_t(f) * rv.ld_feats;
   for (int t = 0; t < b.n_taps; ++t)  // each tap normed in place: nothing reads the taps after this pass's context
     rmsnorm(taps + size_t(t) * Ht, rv.ld_feats, b.fc_norm[t].w, b.fc_norm[t].offset, b.fc_norm[t].eps,
-            taps + size_t(t) * Ht, rv.ld_feats, R, Ht, st);
-  gemm(taps, rv.ld_feats, b.fc, H, b.n_taps * Ht, rv.b.mhn, H, R, false, L);
+            taps + size_t(t) * Ht, rv.ld_feats, R - f, Ht, st);
+  float* mhn = rv.b.mhn;
+  gemm(taps, rv.ld_feats, b.fc, H, b.n_taps * Ht, mhn + size_t(f) * H, H, R - f, false, L);
   if (E.blk.data) {
-    embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);  // rv.b.h is free here
+    embed_blocks(rv.b.tokens + k, E.blk, H, rv.b.h + size_t(k) * H, R - k, st);  // rv.b.h is free here
     if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
   } else if (ps.n_embeds > 0) {
     embed(rv.b.tokens, E.table, H, rv.b.h, R, st);
     embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
   }
   const bf16* table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
-  mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, table, rv.b.h, b.in_norm.w,
-             b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, R, rv.b.mcat, st);
+  mtp_gather(s->P, sel, ps.round, k > 0 ? mhn + size_t(k - 1) * H : nullptr, s->ring, mhn + size_t(k) * H, H,
+             rv.b.tokens + k, table, rv.b.h + size_t(k) * H, b.in_norm.w, b.hidden_norm.w, b.in_norm.offset,
+             b.in_norm.eps, H, R - k, rv.b.mcat + size_t(k) * 2 * H, st);
   if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
     // Capture h[pass_snap - 1] before hring_put overwrites the kHring-slot ring when end - pass_snap >= kHring.
     const int snap_row = s->pass_snap - s->position;
     const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(H)
-                                     : rv.b.mhn + size_t(snap_row - 1) * size_t(H);
+                                     : mhn + size_t(snap_row - 1) * size_t(H);
     CK(cudaMemcpyAsync(s->ring_snap, src, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
   }
-  hring_put(s->P, sel, ps.round, rv.b.mhn, H, R, s->ring, H, st);
+  hring_put(s->P, sel, ps.round, mhn, H, R, s->ring, H, st);  // the last kHring rows: those before f no step reads
   // q|k|v into act: in a prefill pass mcat and mhn sit in proj's slot (alloc_rows)
   const int n_in = a.n_in();
-  gemm(rv.b.mcat, 2 * H, a.w_in, n_in, 2 * H, rv.b.act, n_in, R, false, L);
-  attn_prep(rv.b.act, n_in, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr, 0.f, 0.f, a.theta, a.rot, nh,
-            nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr, 0, CanvasKeys{}, a.mrope());
+  gemm(rv.b.mcat + size_t(k) * 2 * H, 2 * H, a.w_in, n_in, 2 * H, rv.b.act + size_t(k) * n_in, n_in, R - k, false, L);
+  attn_prep(rv.b.act + size_t(k) * n_in, n_in, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr, 0.f, 0.f,
+            a.theta, a.rot, nh, nkv, hd, R - k, s->P, sel, ps.round, rv.b.qbuf + size_t(k) * nh * hd, kv.ref(), st,
+            k - 1, nullptr, 0, CanvasKeys{}, a.mrope());
 }
 
 // After a pass: keep the rows' normalised target hidden and write the MTP K/V

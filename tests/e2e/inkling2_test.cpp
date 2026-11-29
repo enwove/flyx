@@ -3032,6 +3032,9 @@ struct LoanMockState {
     bool is_loan = false;
   };
   std::vector<PrefillCall> prefill_calls;
+  // The read each prefill pass was told of (prefill_reads, where a subtest gives the mock one: J) and the position
+  // each checkpoint() kept, with their sequences, in order.
+  std::vector<std::pair<flyx_seq*, int>> told, kept;
   std::vector<int> decode_experts;
   std::atomic<int> route_queries{0};
   std::function<void(int rows, bool is_loan, int call_idx)> on_prefill;
@@ -3085,6 +3088,8 @@ struct LoanMockState {
     plans.clear();
     residency_history.clear();
     prefill_calls.clear();
+    told.clear();
+    kept.clear();
     decode_experts.clear();
     route_queries = 0;
     on_prefill = nullptr;
@@ -3427,6 +3432,19 @@ int loan_mock_keep_lent_pages(flyx_bmodel*, int32_t on) {
   return 0;
 }
 
+int loan_mock_prefill_reads(flyx_seq* seq, int32_t pos) {
+  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  g_loan_mock.told.push_back({seq, pos});
+  return 0;
+}
+
+int loan_mock_checkpoint(flyx_seq* seq, int32_t slot) {
+  const int at = g_loan_mock.cpu->checkpoint(seq, slot);
+  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  g_loan_mock.kept.push_back({seq, at});
+  return at;
+}
+
 const flyx_backend_api* loan_mock_entry() { return &g_loan_mock_api; }
 
 void test_prefill_loans_exec(const std::string& model_path) {
@@ -3466,6 +3484,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
   g_loan_mock_api.seq_limits = loan_mock_seq_limits;
   g_loan_mock_api.keep_lent_pages = loan_mock_keep_lent_pages;
   g_loan_mock_api.prefill_rows = loan_mock_prefill_rows;
+  g_loan_mock_api.checkpoint = loan_mock_checkpoint;
   register_builtin_backend("test-prefill-loan", loan_mock_entry);
 
   auto make_opts = [](const std::string& plan_switch) {
@@ -3916,6 +3935,95 @@ void test_prefill_loans_exec(const std::string& model_path) {
     while (!gb.done()) gb.advance(true);
     check(same_tokens(got_a, want_1546) && same_tokens(got_b, want_64),
           "loan subtest I: both generations give the no-loan tokens");
+  }
+
+  // Subtest J: the passes a yield leaves keep the reads the loan's passes were told of (prefill_reads).  As in I, A's
+  // 1546 rows run in the loan's passes of 320 within 512 and a yield after the first leaves the rest to the session's
+  // own rows of 256; a client's cache breakpoint at 1300 keeps a checkpoint at the start of the pass that holds it,
+  // 1280 in the loan's passes, the read the first pass is told of.  The runs cut again end there (256 x 3, 192, 256 and
+  // the round's 10 rows), and no checkpoint comes after a pass's start and before the read it was told of.  Cut again
+  // as one run from 320, the pass [1088, 1344) would take the breakpoint's checkpoint at 1088, though the first pass
+  // may leave out what only positions before 1280 read.  Both generations give the no-loan tokens.
+  {
+    std::vector<int32_t> prompt_1546 = prompt_1536;
+    for (int i = 0; i < 10; ++i) prompt_1546.push_back(30 + 7 * i);
+    GenerateRequest req_a, req_b;
+    req_a.prompt = prompt_1546;
+    req_a.cache_prefixes = {1300};
+    req_a.max_new_tokens = 8;
+    req_a.ignore_eos = true;
+    req_b.prompt = prompt_64;
+    req_b.max_new_tokens = 8;
+    req_b.ignore_eos = true;
+    auto sink_to = [](std::vector<int32_t>* out) {
+      return [out](std::string_view, const int32_t* t, int k) {
+        out->insert(out->end(), t, t + k);
+        return true;
+      };
+    };
+    std::vector<int32_t> want_a;
+    {
+      g_loan_mock.reset(512);
+      Engine base;
+      std::string err;
+      check(base.load(model_path, make_opts("off"), &err), "loan subtest J baseline load: " + err);
+      Session s(&base);
+      GenerateResult r{};
+      check(s.init(&err) && generate(s, req_a, sink_to(&want_a), &r, &err) == 0, "loan subtest J baseline: " + err);
+    }
+    g_loan_mock.reset(512);
+    g_loan_mock.wide_rows = 320;
+    g_loan_mock_api.prefill_reads = loan_mock_prefill_reads;
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "loan subtest J load: " + err);
+    price_lifecycle_loan(e);
+    Session sa(&e), sb(&e);
+    check(sa.init(&err) && sb.init(&err), "loan subtest J: Session::init: " + err);
+    std::vector<int32_t> got_a, got_b;
+    g_loan_mock.prefill_calls.clear();
+    g_loan_mock.told.clear();
+    g_loan_mock.kept.clear();
+    Generation ga(&sa, req_a, sink_to(&got_a));
+    while (!ga.done() && g_loan_mock.prefill_calls.empty()) ga.advance(true);
+    check(e.owns_prefill_loan(sa) && g_loan_mock.prefill_calls.size() == 1 &&
+              g_loan_mock.prefill_calls[0].rows == 320 && g_loan_mock.prefill_calls[0].is_loan,
+          "loan subtest J: A's first loaned pass runs the backend's 320 rows within the loan's 512");
+    Generation gb(&sb, req_b, sink_to(&got_b));
+    check(gb.advance(true) == Generation::Progress::kBusy, "loan subtest J: B waits for A's yield");
+    ga.advance(true);  // A's next pass boundary: the yield
+    check(!e.prefill_loan_active(), "loan subtest J: A yielded the loan");
+    while (!ga.done()) ga.advance(true);
+    // A's passes in order, each from where the one before ended, with the read it was told of; A's checkpoints.
+    bool all_a = g_loan_mock.told.size() == g_loan_mock.prefill_calls.size();
+    std::string rest, early, kept;
+    std::vector<std::pair<int, int>> passes;  // start, read
+    for (size_t i = 0, start = 0; all_a && i < g_loan_mock.prefill_calls.size(); ++i) {
+      all_a = g_loan_mock.told[i].first == sa.seq();
+      passes.push_back({int(start), g_loan_mock.told[i].second});
+      start += size_t(g_loan_mock.prefill_calls[i].rows);
+      if (i > 0) rest += " " + std::to_string(g_loan_mock.prefill_calls[i].rows);
+    }
+    bool at_read = false;
+    for (const auto& [seq, at] : g_loan_mock.kept) {
+      if (seq != sa.seq()) continue;
+      kept += " " + std::to_string(at);
+      at_read = at_read || at == 1280;
+      for (const auto& [start, read] : passes)
+        if (at > start && at < read)
+          early += " " + std::to_string(at) + " (the pass from " + std::to_string(start) + " told of " +
+                   std::to_string(read) + ")";
+    }
+    check(all_a && passes.size() == 7 && passes[0].second == 1280 && rest == " 256 256 256 192 256 10",
+          "loan subtest J: the first pass told of the breakpoint's read at 1280, what the yield left cut again in "
+          "runs ending there:" + rest);
+    check(early.empty() && at_read,
+          "loan subtest J: no checkpoint after a pass's start before the read it was told of (kept" + kept + ";" +
+              (early.empty() ? std::string(" none early") : " early" + early) + ")");
+    while (!gb.done()) gb.advance(true);
+    g_loan_mock_api.prefill_reads = g_loan_mock.cpu->prefill_reads;
+    check(same_tokens(got_a, want_a) && same_tokens(got_b, want_64),
+          "loan subtest J: both generations give the no-loan tokens");
   }
 
   // Subtest F: a return the backend refuses.  A request opened on another session in the moment before A's loan

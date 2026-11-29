@@ -221,6 +221,11 @@ class Generation {
 
   bool start();
   bool admit(bool wait);
+  // The checkpoints a pass takes at its start besides the one due from the pass before: an anchor for a prefix a
+  // cache keeps, the last pass's start for a prompt asked again, and (tail_pass: where it may be) a round tail's.
+  Session::Anchor anchor_at(const PrefillPass& p) const;
+  bool before_last(const PrefillPass& p) const;
+  bool tail_pass(const PrefillPass& p) const;
   bool prefill(bool wait);
   bool finish_prefill();
   bool checkpoint_prompt_end();
@@ -229,6 +234,8 @@ class Generation {
   FreshPasses fresh_passes() const;
   // The passes' split from `from` (prefill_passes.h): the session's passes, or its prefill loan's, at cuts_.
   PassCuts pass_cuts(int from) const;
+  // reads_ for passes_.
+  void plan_reads();
   bool round(bool wait, bool* busy);
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
   bool finish_up();
@@ -285,6 +292,7 @@ class Generation {
   size_t cut_ = 0;
   std::vector<PrefillPass> passes_;  // the prompt's passes (prefill_passes)
   size_t pass_ = 0;                // the next one
+  std::vector<int> reads_;         // where a later step reads their state (prefill_reads), ascending: n_ the last
   int pos_ = 0;                    // prompt tokens given to the device
   int keep_ = -1;                  // the cut whose checkpoint is kept
   bool ends_at_boundary_ = false;  // a requested checkpoint is the prompt's end: the last pass's start is kept for it

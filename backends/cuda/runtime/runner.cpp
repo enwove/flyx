@@ -559,6 +559,8 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     const bool wanted = s->want_snap >= s->position && s->want_snap < s->position + n && s->want_snap % align == 0;
     const int boundary = suppress ? -1 : wanted ? s->want_snap : (s->position + n) / align * align;
     s->want_snap = -1;
+    s->pass_reads = s->want_reads;
+    s->want_reads = -1;
     s->snap_pos = -1;
     s->pass_snap = align > 1 && boundary >= s->position && boundary < s->position + n &&
                            (s->position + n - boundary) <= s->ring_snap_cap
@@ -662,6 +664,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     if (!pages_flushed) s->flush_page_prefill(s->position, n);
     s->snap_pos = s->pass_snap;
     s->pass_snap = -1;
+    s->pass_reads = -1;
     if (in->pos_3d) {
       s->prev_pos3d[0] = in->pos_3d[size_t(n - 1) * 3 + 0];
       s->prev_pos3d[1] = in->pos_3d[size_t(n - 1) * 3 + 1];
@@ -2799,6 +2802,12 @@ int seq_limits(flyx_seq* s, flyx_seq_limits* out) {
   if (!out) return fail("seq_limits: null output");
   out->max_rows = s->max_pass_rows;
   out->max_snap_lag = s->ring_snap_cap;
+  return 0;
+}
+
+int prefill_reads(flyx_seq* s, int32_t pos) {
+  if (!s) return no_sequence("prefill_reads");
+  s->want_reads = pos;
   return 0;
 }
 

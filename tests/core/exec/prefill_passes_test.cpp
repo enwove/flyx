@@ -4,11 +4,13 @@
 // its checkpoint; on prompts of 1..16 rows past a multiple of the backend's rows and of the caller's (3968 and 4096),
 // from the start, from checkpoints and from a decoded position, past long_from (warm passes longer than a round's
 // rows), and in passes the load widened (base's joined).  Then the engine's passes through a stub backend (the
-// reference backend with an alignment of 32 and rows of its own): the passes the planner gives, the tokens of passes of
-// --prefill-chunk.
+// reference backend with an alignment of 32 and rows of its own): the passes the planner gives and the reads they are
+// told of (prefill_reads), the tokens of passes of --prefill-chunk.  With the CUDA backend and an EAGLE-4 drafter of a
+// sliding window: its drafts those of every position's context where it leaves out what no draft reads.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -268,13 +270,27 @@ void test_planner() {
                                                   " prompts in joined passes: every row the 1024-row passes' bits");
 }
 
+// The reads passes of [from, n) are told of where a client's cache breakpoints `marks` keep checkpoints, as
+// Generation::plan_reads finds them (anchor_at): the start of each pass past `from` that holds one, and the end.
+std::vector<int> mark_reads(const std::vector<PrefillPass>& passes, const std::vector<int>& marks, int from, int n) {
+  std::vector<int> reads = {n};
+  for (const PrefillPass& p : passes)
+    for (int m : marks)
+      if (p.begin > from && m >= p.begin && m < p.end) reads.push_back(p.begin);
+  std::sort(reads.begin(), reads.end());
+  reads.erase(std::unique(reads.begin(), reads.end()), reads.end());
+  return reads;
+}
+
 // A prefill loan's passes (Engine::begin_prefill_loan: the caller's split at the loan's width, whole base passes
 // joined, cut again by the backend's rows within it) and the passes it leaves when it yields between two of them
 // (Generation::prefill): where the backend ran the loan's passes as they are, the session's own passes from the
-// yield's position; where its rows cut them, what is left of them cut again by the session's rows (cut_runs).  Every
-// row the bits the session's own passes give it from the start, every cut kept, none of the passes after the yield
-// longer than the session's rows; and a crossed cut further back from its pass's end than the session's rings keep
-// (snap_lag) ends the pass there.
+// yield's position; where its rows cut them, what is left of them cut again by the session's rows (cut_runs), the
+// runs ending at the reads the loan's passes were told of (PassCuts::reads).  Every row the bits the session's own
+// passes give it from the start, every cut kept, none of the passes after the yield longer than the session's rows,
+// and, with cache breakpoints a third of the way in and 7 rows past twice the loan's width, no checkpoint after the
+// yield before the read its last pass was told of; and a crossed cut further back from its pass's end than the
+// session's rings keep (snap_lag) ends the pass there.
 void test_loans() {
   PassCuts lag;
   lag.n = 4096;
@@ -317,6 +333,8 @@ void test_loans() {
                   ++cases;
                   const std::vector<PrefillPass> want = caller_passes(mine), loaned = prefill_passes(loan);
                   const std::vector<uint64_t> want_bits = row_bits(want, mine);
+                  const std::vector<int> marks = {from + (n - from) / 3 + 5, from / align * align + 2 * wide + 7};
+                  const std::vector<int> told = mark_reads(loaned, marks, from, n);
                   std::vector<std::pair<int, int>> short_want;
                   for (const PrefillPass& p : want)
                     if (p.end - p.begin <= FLYX_MAX_ROWS) short_want.push_back({p.begin, p.end});
@@ -328,9 +346,13 @@ void test_loans() {
                     after.cuts.clear();
                     for (int x : mine.cuts)
                       if (x > after.from) after.cuts.push_back(x);
+                    after.reads.assign(std::upper_bound(told.begin(), told.end(), after.from), told.end());
+                    const int read = *std::upper_bound(told.begin(), told.end(), loaned[y - 1].begin);
                     std::vector<PrefillPass> ran(loaned.begin(), loaned.begin() + std::ptrdiff_t(y));
                     const std::vector<PrefillPass> left(loaned.begin() + std::ptrdiff_t(y), loaned.end());
                     const std::vector<PrefillPass> rest = recut ? cut_runs(left, after) : prefill_passes(after);
+                    const std::vector<int> now = mark_reads(rest, marks, from, n);
+                    const bool early = *std::lower_bound(now.begin(), now.end(), after.from) < read;
                     bool fits = !rest.empty() && rest.front().begin == after.from && rest.back().end == n;
                     for (size_t i = 0; i < rest.size(); ++i)
                       fits = fits && rest[i].end > rest[i].begin && rest[i].end - rest[i].begin <= own_rows &&
@@ -345,15 +367,17 @@ void test_loans() {
                       for (const PrefillPass& p : ran) k = k || p.end == x || p.crossed == x;
                       kept = kept && k;
                     }
-                    if ((!fits || short_ran != short_want || row_bits(ran, mine) != want_bits || !kept) &&
+                    if ((!fits || short_ran != short_want || row_bits(ran, mine) != want_bits || !kept || early) &&
                         bad++ < 5)
                       check(false, "a loan of " + std::to_string(wide) + " rows (" + std::to_string(wide_rows) +
-                                       " a pass) yielding at " + std::to_string(after.from) + ": " + describe(mine) +
-                                       "; loaned" + describe(loaned) + "; ran" + describe(ran));
+                                       " a pass) yielding at " + std::to_string(after.from) + " (its last pass told " +
+                                       "of a read at " + std::to_string(read) + "): " + describe(mine) + "; loaned" +
+                                       describe(loaned) + "; ran" + describe(ran));
                   }
                 }
   check(bad == 0, std::to_string(cases) + " loans, " + std::to_string(yields) + " yields between their passes: every " +
-                      "row the session's own passes' bits, every cut kept, the passes left within its rows");
+                      "row the session's own passes' bits, every cut kept, the passes left within its rows, no " +
+                      "checkpoint before the read the loan's last pass was told of");
 }
 
 // ---- the engine's passes through a stub backend ---------------------------------------------------------------
@@ -363,9 +387,18 @@ int g_rows = 0;                         // the stub's rows a pass (0: the caller
 std::vector<int> g_lengths;             // the passes' rows, as the engine runs them
 int32_t align_32(flyx_bmodel*) { return 32; }
 int32_t stub_rows(flyx_bmodel*, int32_t most) { return g_rows ? std::min(g_rows, most) : most; }
+std::vector<int> g_reads;               // the read each pass was told of (prefill_reads), as the engine gives it
 int record_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
   g_lengths.push_back(n);
   return g_cpu->prefill(p, s, t, n, g);
+}
+int record_reads(flyx_seq*, int32_t pos) {
+  g_reads.push_back(pos);
+  return 0;
+}
+bool g_replay = true;  // the stub's replay_head: the reference's, else one that holds no prompt end's head
+int stub_replay(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  return g_replay ? g_cpu->replay_head(p, s, g) : g ? 1 : 0;
 }
 
 std::unique_ptr<Engine> stub_engine(const char* model, int rows, std::string* err) {
@@ -374,6 +407,8 @@ std::unique_ptr<Engine> stub_engine(const char* model, int rows, std::string* er
   stub.prefill_align = align_32;
   stub.prefill_rows = stub_rows;
   stub.prefill = record_prefill;
+  stub.prefill_reads = record_reads;
+  stub.replay_head = stub_replay;
   flyx_test_delegate(&stub);
   g_rows = rows;
   EngineOptions eo;
@@ -419,10 +454,11 @@ void test_engine(const char* model) {
         for (int turn = 0; turn < 3; ++turn) {
           std::vector<int32_t> tokens[2];
           int reused[2] = {0, 0};
-          std::vector<int> lengths[2];
+          std::vector<int> lengths[2], reads;
           Session* sessions[2] = {&s_ours, &s_caller};
           for (int e = 0; e < 2; ++e) {
             g_lengths.clear();
+            g_reads.clear();
             GenerateRequest rq;
             rq.prompt = prompt;
             if (turn == 0) rq.checkpoints = {middle};
@@ -438,6 +474,7 @@ void test_engine(const char* model) {
             if (rc != 0) check(false, "generate: " + err);
             reused[e] = res.usage.reused_tokens;
             lengths[e] = g_lengths;
+            if (e == 0) reads = g_reads;
           }
           PassCuts pc;
           pc.from = reused[0];
@@ -446,14 +483,23 @@ void test_engine(const char* model) {
           pc.chunk = 128;
           pc.rows = 96;
           if (turn == 0 && middle > pc.from && middle < pc.n) pc.cuts = {middle};
-          std::vector<int> want;
-          for (const PrefillPass& p : prefill_passes(pc)) want.push_back(p.end - p.begin);
+          // Each pass told of the first place past its start where a later step reads: a cut it ends at or
+          // crosses, the end's checkpoint (the last multiple of the alignment) or the prompt's end.
+          std::vector<int> want, want_reads, at = pc.cuts;
+          at.push_back(pc.n / 32 * 32);
+          at.push_back(pc.n);
+          std::sort(at.begin(), at.end());
+          for (const PrefillPass& p : prefill_passes(pc)) {
+            want.push_back(p.end - p.begin);
+            want_reads.push_back(*std::upper_bound(at.begin(), at.end(), p.begin));
+          }
           ++runs;
           restored += turn == 2 && middle > 0 && reused[0] == middle;
-          if (lengths[0] != want || tokens[0] != tokens[1] || reused[0] != reused[1]) {
+          if (lengths[0] != want || reads != want_reads || tokens[0] != tokens[1] || reused[0] != reused[1]) {
             if (++mismatched <= 5)
               check(false, "a prompt of " + std::to_string(prompt.size()) + " tokens from " +
-                               std::to_string(reused[0]) + ": the planner's passes and the caller's tokens");
+                               std::to_string(reused[0]) + ": the planner's passes, their reads and the caller's "
+                               "tokens");
           }
           if (turn == 0) {  // the conversation so far and more of the base
             prompt = sessions[0]->tokens();
@@ -468,8 +514,213 @@ void test_engine(const char* model) {
       }
   check(restored == checkpointed, std::to_string(restored) + " of " + std::to_string(checkpointed) +
                                      " edited prompts restored at their checkpoint");
-  check(mismatched == 0, std::to_string(runs) + " prompts on the engine: the planner's passes, the tokens and the "
-                                                "reuse of passes of --prefill-chunk");
+  check(mismatched == 0, std::to_string(runs) + " prompts on the engine: the planner's passes and the reads they are "
+                                                "told of, the tokens and the reuse of passes of --prefill-chunk");
+
+  // A prompt only prefilled, of a multiple of the alignment: the state the last pass starts from is kept for a prompt
+  // edited near its end, so the passes before it are told of a read there.  Asked again, the prompt's end serves it
+  // (replay_head: no pass, no read); where the backend holds no prompt end's head, it starts from the last pass's
+  // start.
+  int asked = 0, told = 0, whole = 0, again = 0;
+  for (bool replay : {true, false}) {
+    g_replay = replay;
+    for (int mod : {96, 128})
+      for (int k = 1; k <= 3; ++k) {
+        Session s(ours.get());
+        if (!s.init(&err)) return check(false, "session: " + err);
+        std::vector<int32_t> prompt;
+        for (int i = 0; i < k * mod + 32; ++i) prompt.push_back(base[size_t(i) % base.size()]);
+        int last = -1;
+        for (int run = 0; run < 2; ++run) {
+          g_reads.clear();
+          GenerateRequest rq;
+          rq.prompt = prompt;
+          rq.prefill_only = true;
+          GenerateResult res;
+          if (generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) != 0)
+            check(false, "generate: " + err);
+          if (run == 1) {
+            if (replay) whole += res.usage.reused_tokens == int(prompt.size()) && g_reads.empty();
+            else again += res.usage.reused_tokens == last;
+            continue;
+          }
+          PassCuts pc;
+          pc.from = res.usage.reused_tokens;
+          pc.n = int(prompt.size());
+          pc.align = 32;
+          pc.chunk = 128;
+          pc.rows = 96;
+          const std::vector<PrefillPass> passes = prefill_passes(pc);
+          std::vector<int> at = {pc.n};
+          if (passes.back().begin > pc.from) at.insert(at.begin(), passes.back().begin);
+          std::vector<int> want_reads;
+          for (const PrefillPass& p : passes) want_reads.push_back(*std::upper_bound(at.begin(), at.end(), p.begin));
+          ++asked;
+          told += g_reads == want_reads;
+          last = passes.back().begin;
+        }
+      }
+  }
+  g_replay = true;
+  check(told == asked && whole == asked / 2 && again == asked / 2,
+        std::to_string(asked) + " prompts only prefilled: the passes told of the last one's start (" +
+            std::to_string(told) + "); asked again, the end's state replayed (" + std::to_string(whole) +
+            "), without the end's head from the last pass's start (" + std::to_string(again) + ")");
+}
+
+// ---- EAGLE-4's context left out where nothing reads it ----------------------------------------------------------
+
+const flyx_backend_api* g_cuda = nullptr;
+bool g_past_end = false;  // past_end_reads: a read past the prompt's end, wherever the engine says one is
+int32_t past_end_reads(flyx_seq* s, int32_t pos) { return g_cuda->prefill_reads(s, g_past_end ? 1 << 30 : pos); }
+
+// The CUDA backend leaves out the EAGLE-4 context no draft reads (prefill_reads): its rounds' drafts and tokens equal
+// those of the context of every position (the same backend through a stub without prefill_reads), after a fresh
+// prefill, with the session continued, and from a checkpoint the prefill kept, its drafts reading the window there
+// too; each engine's its own again.  Told of a read past the prompt's end, it leaves out the whole context: other
+// drafts, the same tokens.
+void test_drafter_reads(const char* model) {
+  std::string err;
+  static flyx_backend_api every, past_end;
+  every = *g_cuda;
+  every.prefill_reads = nullptr;
+  past_end = *g_cuda;
+  past_end.prefill_reads = past_end_reads;
+  auto engine = [&](const flyx_backend_api* through) {
+    if (through) flyx_test_delegate(through);
+    EngineOptions eo;
+    eo.backend = through ? "test-host-kv" : "cuda";
+    eo.max_ctx = 2048;
+    eo.speculative = true;
+    eo.drafter = "eagle4";
+    eo.width = 7;
+    eo.lookup = false;
+    eo.adaptive = false;
+    eo.prefill_chunk = 64;
+    auto e = std::make_unique<Engine>();
+    return e->load(model, eo, &err) ? std::move(e) : nullptr;
+  };
+  auto left_out = engine(nullptr), every_row = engine(&every), told_past_end = engine(&past_end);
+  check(left_out && every_row && told_past_end,
+        "EAGLE-4 on the CUDA backend with prefill_reads, through a stub without and one of reads past the end: " + err);
+  if (!left_out || !every_row || !told_past_end) return;
+  std::vector<int32_t> prompt;
+  while (prompt.size() < 1000) {
+    const auto ids = left_out->tokenizer().encode("In the beginning the engine was fast, and the drafter read its "
+                                                  "window of the context: one, two, three, four, five. ");
+    prompt.insert(prompt.end(), ids.begin(), ids.end());
+  }
+  prompt.resize(1000);
+  const int keep = 512;
+  // The first round of a and b that differ in its tokens or drafts (the entries a round fills), and how; "" where none
+  // does.  Not their confidence: its softmax adds the candidates up in the order a block's atomics leave them.
+  auto first_difference = [](const std::vector<flyx_round_result>& a, const std::vector<flyx_round_result>& b) {
+    if (a.size() != b.size()) return std::to_string(a.size()) + " rounds against " + std::to_string(b.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      const flyx_round_result &x = a[i], &y = b[i];
+      const char* how = x.n_tokens != y.n_tokens || x.n_accepted != y.n_accepted || x.n_drafts != y.n_drafts
+                            ? "its counts"
+                        : std::memcmp(x.tokens, y.tokens, size_t(x.n_tokens) * sizeof(int32_t)) ? "its tokens"
+                        : std::memcmp(x.drafts, y.drafts, size_t(x.n_drafts) * sizeof(int32_t)) ? "its drafts"
+                                                                                                 : nullptr;
+      if (how) {
+        std::string d = "round " + std::to_string(i) + " differs in " + how + ":";
+        for (int j = 0; j < x.n_drafts && j < y.n_drafts; ++j)
+          d += " " + std::to_string(x.drafts[j]) + "/" + std::to_string(y.drafts[j]);
+        return d;
+      }
+    }
+    return std::string();
+  };
+  auto run = [&](Session* (&sessions)[2], const std::vector<int32_t>& p, const std::vector<int32_t>& checkpoints,
+                 int at_least, const std::string& what) {
+    std::vector<flyx_round_result> trace[2];
+    int reused[2] = {0, 0}, drafts = 0;
+    for (int e = 0; e < 2; ++e) {
+      GenerateRequest rq;
+      rq.prompt = p;
+      rq.checkpoints = checkpoints;
+      rq.max_new_tokens = 48;
+      rq.ignore_eos = true;
+      GenerateResult res;
+      sessions[e]->trace = &trace[e];
+      if (generate(*sessions[e], rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) != 0)
+        check(false, "generate: " + err);
+      sessions[e]->trace = nullptr;
+      reused[e] = res.usage.reused_tokens;
+    }
+    for (const flyx_round_result& r : trace[0]) drafts += r.n_drafts;
+    const std::string differs = first_difference(trace[0], trace[1]);
+    check(differs.empty() && reused[0] == reused[1] && reused[0] >= at_least && drafts > 0,
+          what + ": " + std::to_string(trace[0].size()) + " rounds' " + std::to_string(drafts) + " drafts and tokens " +
+              "those of every position's context (" + std::to_string(reused[0]) + " and " +
+              std::to_string(reused[1]) + " tokens reused" + (differs.empty() ? "" : "; " + differs) + ")");
+  };
+  for (Engine* e : {every_row.get(), left_out.get()}) {  // each engine's rounds those of its own again
+    Session s0(e), s1(e);
+    if (!s0.init(&err) || !s1.init(&err)) return check(false, "sessions: " + err);
+    Session* sessions[2] = {&s0, &s1};
+    run(sessions, prompt, {keep}, 0, std::string(e == left_out.get() ? "with" : "without") +
+                                         " prefill_reads, twice on new sessions");
+  }
+  {
+    Session s0(left_out.get()), s1(every_row.get());
+    if (!s0.init(&err) || !s1.init(&err)) return check(false, "sessions: " + err);
+    Session* sessions[2] = {&s0, &s1};
+    run(sessions, prompt, {keep}, 0, "1,000 tokens in passes of 64, a checkpoint at 512");
+    std::vector<int32_t> more = s0.tokens();
+    more.insert(more.end(), prompt.begin(), prompt.begin() + 100);
+    run(sessions, more, {}, int(prompt.size()), "the conversation continued by 100 tokens");
+  }
+  Session s0(left_out.get()), s1(every_row.get());
+  if (!s0.init(&err) || !s1.init(&err)) return check(false, "sessions: " + err);
+  Session* sessions[2] = {&s0, &s1};
+  run(sessions, prompt, {keep}, 0, "again on new sessions");
+  std::vector<int32_t> edited = prompt;
+  edited[size_t(keep) + 1] = edited[size_t(keep) + 1] == prompt[0] ? prompt[1] : prompt[0];
+  run(sessions, edited, {}, keep, "edited past the checkpoint at 512");
+  {  // the drafts after it reading the window the checkpoint kept
+    Session t0(left_out.get()), t1(every_row.get());
+    if (!t0.init(&err) || !t1.init(&err)) return check(false, "sessions: " + err);
+    Session* near[2] = {&t0, &t1};
+    run(near, prompt, {keep}, 0, "1,000 tokens on new sessions, a checkpoint at 512");
+    run(near, std::vector<int32_t>(edited.begin(), edited.begin() + keep + 2), {}, keep,
+        "edited past the checkpoint at 512, 2 tokens on");
+  }
+
+  // Told of a read past the prompt's end, the backend leaves out every pass's context, its rings holding what another
+  // prompt of as many tokens before it wrote: the drafts are not every position's context's, the tokens are.
+  Session u0(told_past_end.get()), u1(every_row.get());
+  if (!u0.init(&err) || !u1.init(&err)) return check(false, "sessions: " + err);
+  std::vector<int32_t> other = prompt;
+  std::reverse(other.begin(), other.end());
+  std::vector<int32_t> tokens[2], drafts[2];
+  Session* told[2] = {&u0, &u1};
+  for (int e = 0; e < 2; ++e)
+    for (int turn = 0; turn < 2; ++turn) {
+      std::vector<flyx_round_result> trace;
+      GenerateRequest rq;
+      rq.prompt = turn ? prompt : other;
+      rq.max_new_tokens = 48;
+      rq.ignore_eos = true;
+      GenerateResult res;
+      g_past_end = turn == 1;
+      told[e]->trace = &trace;
+      const int rc = generate(*told[e], rq,
+                              [&](std::string_view, const int32_t* t, int nt) {
+                                if (turn) tokens[e].insert(tokens[e].end(), t, t + nt);
+                                return true;
+                              },
+                              &res, &err);
+      told[e]->trace = nullptr;
+      g_past_end = false;
+      if (rc != 0) check(false, "generate: " + err);
+      if (turn)
+        for (const flyx_round_result& r : trace) drafts[e].insert(drafts[e].end(), r.drafts, r.drafts + r.n_drafts);
+    }
+  check(!tokens[0].empty() && tokens[0] == tokens[1] && drafts[0] != drafts[1],
+        "told of a read past the prompt's end: " + std::to_string(drafts[0].size()) + " drafts, not those of every "
+        "position's context, and the same " + std::to_string(tokens[0].size()) + " tokens");
 }
 
 }  // namespace
@@ -478,17 +729,25 @@ int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   test_planner();
   test_loans();
-  if (argc == 2) {
-    EngineOptions probe;
+  std::unique_ptr<os::DynLib> cpu_lib, cuda_lib;
+  flyx_device_info device{};
+  std::string err;
+  EngineOptions probe;
+  if (argc >= 2) {
     probe.backend = "cpu_ref";
-    std::unique_ptr<os::DynLib> lib;
-    flyx_device_info device{};
-    std::string err;
-    if (!open_backend(probe, &lib, &g_cpu, &device, &err)) {
+    if (!open_backend(probe, &cpu_lib, &g_cpu, &device, &err)) {
       std::fprintf(stderr, "%s\n", err.c_str());
       return 1;
     }
     test_engine(argv[1]);
+  }
+  if (argc == 4 && std::string(argv[2]) == "cuda") {
+    probe.backend = "cuda";
+    if (!open_backend(probe, &cuda_lib, &g_cuda, &device, &err)) {
+      std::fprintf(stderr, "%s\n", err.c_str());
+      return 1;
+    }
+    test_drafter_reads(argv[3]);
   }
   return flyx::test::finish("prefill_passes_test");
 }
