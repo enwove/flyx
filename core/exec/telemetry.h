@@ -48,7 +48,7 @@ struct ModelInfo {
   std::string vision_device, vision_quant;
   int vision_max_tokens = 0;
   int width = 0;                  // widest round
-  int max_ctx = 0, max_sessions = 0;
+  int max_ctx = 0, max_sessions = 0, full_context_sessions = 0;
   uint64_t ledger_budget = 0;     // device bytes the engine may use (0 = unknown)
   uint64_t device_reserve = 0;    // effective device VRAM reserve held back outside the ledger
   double load_s = 0;
@@ -93,7 +93,8 @@ struct TelemetrySnapshot {
   uint64_t ledger_used = 0;       // device bytes leased (weights, workspace, sessions)
   uint64_t host_mapped = 0;       // host bytes the sessions' K/V hold mapped for the device only (Engine)
   struct Slot {
-    int id = 0, tokens = 0;
+    int id = 0, tokens = 0, capacity = 0;
+    uint64_t device_bytes = 0, host_bytes = 0;
   };
   std::vector<Slot> sessions;     // most recently used first
   // History.

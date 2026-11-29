@@ -47,17 +47,17 @@ GpuHeld held_of(const flyx_memory_info& mi) {
   return h;
 }
 
-namespace {
-
 // The host memory K/V may take: as asked, or what the machine can spare (its available memory less host_keep() or
 // tiers.ram_reserve, and less what the process takes besides).
 uint64_t host_budget(const KvTiers& tiers) {
   if (tiers.ram >= 0) return uint64_t(tiers.ram);
   const os::SystemMemory m = os::system_memory();
   const uint64_t base_keep = tiers.ram_reserve >= 0 ? uint64_t(tiers.ram_reserve) : host_keep(m.total);
-  const uint64_t keep = base_keep + tiers.reserved;
-  return m.available > keep ? m.available - keep : 0;
+  const uint64_t spare = m.available - std::min(m.available, base_keep);
+  return spare - std::min(spare, tiers.reserved);
 }
+
+namespace {
 
 // The layout of a session's K/V at `ctx` with as many positions on the GPU as `available` bytes hold (in steps of
 // 1024), at most tiers.gpu; false when not even its fixed state fits (*why: the backend's error, if it gave one).  When
@@ -226,6 +226,10 @@ bool init_device_budget(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
     reserve = effective_device_reserve(mi->total, tiers.gpu_paged, tiers.vram_reserve, floor);
     *reserve_out = reserve;
     out->device_reserve = reserve;
+    if (mi->weights > UINT64_MAX - mi->workspace || mi->free > UINT64_MAX - mi->weights - mi->workspace) {
+      *err = "backend memory report exceeds the addressable byte budget";
+      return false;
+    }
     const uint64_t have = mi->free + mi->weights + mi->workspace;
     // Zero is the ledger's sentinel for a backend that does not report a budget.
     if (have <= reserve) return fail_vram();
@@ -423,6 +427,22 @@ std::string format_oom_error(const TierPlacer& placer, const flyx_memory_info& m
 }
 
 }  // namespace
+
+SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, const SessionPlan& full, int capacity,
+                              uint64_t device_room, uint64_t host_room) {
+  if (capacity <= 0 || capacity >= full.layout.max_ctx) return full;
+  SessionPlan short_plan{full.layout, {}};
+  short_plan.layout.max_ctx = capacity;
+  auto& size = short_plan.size;
+  if (api->seq_size(bm, &short_plan.layout, &size) != 0) return full;
+  if (full.layout.method == FLYX_KV_AUTO &&
+      (std::min(size.strata_from, capacity) != std::min(full.size.strata_from, capacity) ||
+       (capacity > full.size.strata_from && size.copies != full.size.copies))) return full;
+  if (full.layout.method == FLYX_KV_STRATA && size.copies != full.size.copies) return full;
+  // Shorter layouts can cost more, e.g. when the backend keeps extra checkpoint ring slots.
+  if (size.device > device_room || size.host > host_room || size.host_mapped > size.host) return full;
+  return short_plan;
+}
 
 std::string held_note(const GpuHeld& h) {
   if (!h.total || !h.others) return "";

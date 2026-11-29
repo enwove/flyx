@@ -61,22 +61,18 @@ std::vector<PrefixCache::SlotInfo> PrefixCache::slots() const {
   for (const auto& s : slots_) order.push_back(&s);
   std::sort(order.begin(), order.end(), [](const Slot* a, const Slot* b) { return a->used > b->used; });
   std::vector<SlotInfo> out;
-  for (const Slot* s : order) out.push_back({s->id, static_cast<int>(s->s->resident_tokens())});
+  for (const Slot* slot : order) {
+    const Session& s = *slot->s;
+    out.push_back({slot->id, static_cast<int>(s.resident_tokens()), s.capacity(), s.bytes().device, s.bytes().host});
+  }
   return out;
 }
 
-Session* PrefixCache::acquire(const interfaces::RenderedChat& prompt, Choice* choice, std::string* err,
-                              uint64_t resume_assignment) {
+Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* choice, uint64_t resume_assignment) const {
   *choice = {};
-  // The session chosen, unless it is running another request.
-  auto hand_out = [&](int i, std::string reason) -> Session* {
-    Slot& slot = slots_[size_t(i)];
-    if (slot.s->in_use()) {
-      choice->busy = true;
-      return nullptr;
-    }
-    slot.used = ++clock_;
-    choice->assignment = slot.used;
+  auto continuation = [&](int i, std::string reason) -> Session* {
+    const Slot& slot = slots_[size_t(i)];
+    choice->busy = slot.s->in_use();
     choice->id = slot.id;
     choice->reason = std::move(reason);
     return slot.s.get();
@@ -87,7 +83,7 @@ Session* PrefixCache::acquire(const interfaces::RenderedChat& prompt, Choice* ch
   for (size_t i = 0; i < slots_.size(); ++i) {
     // A replaced prewarm may have completed passes without publishing any conversation history yet.
     if (slots_[i].used == resume_assignment)
-      return hand_out(static_cast<int>(i), "session " + std::to_string(slots_[i].id) + " (continues its prewarm)");
+      return continuation(static_cast<int>(i), "session " + std::to_string(slots_[i].id) + " (continues its prewarm)");
     const auto& history = slots_[i].s->history_text();
     const size_t c = common_rendered(prompt, history, slots_[i].s->history_images());
     if (best < 0 || c > best_len) {
@@ -115,55 +111,106 @@ Session* PrefixCache::acquire(const interfaces::RenderedChat& prompt, Choice* ch
     const size_t root = prompt.system_end;
     const bool shared_turns = best_len > root && best_len - root >= h.size() - best_len;
     if (!h.empty() && (same_start || best_len == h.size() || shared_turns))
-      return hand_out(best, "session " + std::to_string(slots_[best].id) + " (continues its history)");
+      return continuation(best, "session " + std::to_string(slots_[best].id) + " (continues its history)");
   }
-  if (static_cast<int>(slots_.size()) < max_) {
-    auto s = std::make_unique<Session>(e_);
-    std::string e;
-    if (s->init(&e)) {
-      if (best >= 0 && prompt.system_end > 0 && best_len >= prompt.system_end)
-        slots_[best].s->share_system_checkpoint();
-      s->set_store(store_);
-      slots_.push_back({std::move(s), ++clock_, next_id_++});
-      choice->id = slots_.back().id;
-      choice->assignment = slots_.back().used;
-      choice->reason = "new session " + std::to_string(choice->id);
-      return slots_.back().s.get();
+  if (best >= 0 && prompt.system_end && best_len >= prompt.system_end) choice->share = slots_[best].id;
+  if (best_len >= kSharedWorth) choice->sibling = slots_[sibling_slot].id;
+  return nullptr;
+}
+
+void PrefixCache::cache_room(uint64_t pending_host) {
+  if (!store_) return;
+  const uint64_t room = e_->host_room();
+  const uint64_t available = room - std::min(room, e_->host_in_use());
+  const uint64_t left = available - std::min(available, pending_host);
+  // On an automatic-budget reload, the old store pieces were already missing from the free-RAM reading.
+  store_->set_budget(std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left)));
+}
+
+Session* PrefixCache::acquire(const plan::SessionPlan& plan, const std::vector<int32_t>& prompt,
+                              const std::vector<interfaces::MediaSpan>& media, Choice* choice, std::string* err) {
+  auto evict = [&](auto victim) {
+    if (store_ && store_->keeps() && victim->s->resident_tokens()) {
+      // Even this slot's local checkpoints disappear. Protect the incoming request's best stored prefix
+      // while parking any of the displaced sessions in a small cache.
+      const auto* restore = prompt.empty() ? nullptr : store_->find(prompt, prompt.size() - 1, 0, &media);
+      std::string why;
+      victim->s->save_to(*store_, &why, restore);
     }
-    if (slots_.empty()) {
-      *err = e;
+    slots_.erase(victim);
+    cache_room(0);
+  };
+  auto give = [&](Slot& slot) {
+    choice->id = slot.id;
+    choice->assignment = slot.used = ++clock_;
+    return slot.s.get();
+  };
+  auto by_id = [&](int id) {
+    return std::find_if(slots_.begin(), slots_.end(), [&](const Slot& slot) { return slot.id == id; });
+  };
+  auto preferred = by_id(choice->id);
+  if (preferred != slots_.end()) {
+    if (preferred->s->capacity() >= plan.layout.max_ctx) return give(*preferred);
+    // The history has already been tokenized. A longer turn must open a fresh sequence;
+    // snapshot_read validates copy presence and ring geometry before restoring its bytes.
+    evict(preferred);
+    choice->id = 0;
+  }
+  for (;;) {
+    const bool device_room = !e_->ledger().budget() || plan.size.device <= e_->ledger().available();
+    if (size() < max_ && device_room && plan.size.host <= e_->host_room() - e_->host_in_use()) {
+      auto session = std::make_unique<Session>(e_);
+      cache_room(plan.size.host);
+      bool pressure = false;
+      if (session->init(plan, err, &pressure)) {
+        auto share = by_id(choice->share);
+        if (share != slots_.end()) share->s->share_system_checkpoint();
+        session->set_store(store_);
+        slots_.push_back({std::move(session), 0, next_id_++});
+        choice->reason = "new session " + std::to_string(slots_.back().id);
+        return give(slots_.back());
+      }
+      cache_room(0);
+      if (!pressure) return nullptr;
+    }
+    auto victim = by_id(choice->sibling);
+    if (victim != slots_.end() && victim->s->in_use()) {
+      choice->busy = true;
       return nullptr;
     }
-    // Out of memory for another session: fall through and reuse one.
-  }
-  // Every slot is taken: one conversation gives up its place.  A sibling of
-  // the request if there is one, so that unrelated conversations stay; else
-  // the least recently used, an idle one before one that is running.
-  const bool sibling = best >= 0 && best_len >= kSharedWorth;
-  int victim = sibling ? sibling_slot : -1;  // among equally close siblings, the least recently used idle one
-  for (bool idle_only : {true, false}) {
-    if (victim >= 0) break;
-    for (size_t i = 0; i < slots_.size(); ++i) {
-      if (idle_only && slots_[i].s->in_use()) continue;
-      if (victim < 0 || slots_[i].used < slots_[size_t(victim)].used) victim = static_cast<int>(i);
+    if (victim == slots_.end()) {
+      // At the slot ceiling or under byte pressure, reuse a matching tier first, else reclaim the oldest idle slot.
+      for (auto it = slots_.begin(); it != slots_.end(); ++it) {
+        if (it->s->in_use()) continue;
+        if (victim == slots_.end() ||
+            std::make_pair(it->s->capacity() != plan.layout.max_ctx, it->used) <
+            std::make_pair(victim->s->capacity() != plan.layout.max_ctx, victim->used)) victim = it;
+      }
     }
+    if (victim == slots_.end()) {
+      choice->pressure = true;
+      return nullptr;
+    }
+    if (victim->s->capacity() == plan.layout.max_ctx ||
+        (max_ == 1 && victim->s->capacity() >= plan.layout.max_ctx)) {
+      choice->reason = "session " + std::to_string(victim->id) + " reused (" +
+                       (choice->sibling ? "shares a prefix)" : "least recently used)");
+      choice->park = store_ && store_->keeps() && victim->s->resident_tokens();
+      return give(*victim);
+    }
+    evict(victim);  // seq_free and both byte leases finish before the next admission attempt
   }
-  std::string reason = "session " + std::to_string(slots_[size_t(victim)].id) + " reused (" +
-                       (sibling ? "shares a prefix" : "least recently used") + ", all " +
-                       std::to_string(slots_.size()) + " slots taken)";
-  Session* s = hand_out(victim, std::move(reason));
-  choice->park = s && store_ && store_->keeps() && s->resident_tokens() > 0;
-  return s;
 }
 
 void PrefixCache::clear() {
-  if (store_ && store_->keeps())
-    for (auto& slot : slots_)
-      if (!slot.s->in_use() && slot.s->resident_tokens() > 0) {
-        std::string kept;
-        slot.s->save_to(*store_, &kept);
-      }
+  for (auto& slot : slots_) {
+    if (store_ && store_->keeps() && !slot.s->in_use() && slot.s->resident_tokens()) {
+      std::string kept;
+      slot.s->save_to(*store_, &kept);
+    }
+  }
   slots_.clear();
+  cache_room(0);
 }
 
 }  // namespace flyx

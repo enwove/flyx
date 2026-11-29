@@ -8,7 +8,7 @@
 #include <future>
 #include <thread>
 
-#include "core/session/session.h"
+#include "core/session/prefix_cache.h"
 
 using namespace flyx;
 
@@ -26,7 +26,7 @@ int allocate(flyx_bmodel* model, const flyx_seq_layout* layout, flyx_seq** seq) 
     resume.get_future().wait();
   }
   auto requested = *layout;
-  if (fail_next) requested.method = -1;  // the CPU backend returns an allocation error
+  if (fail_next) return FLYX_ERR_OOM;
   return cpu->seq_new_in(model, &requested, seq);
 }
 }  // namespace
@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
   auto delegated = *cpu;
   delegated.seq_size = [](flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* size) {
     const int dev = std::min(layout->device_positions, layout->max_ctx);
-    *size = {8, uint64_t(layout->max_ctx - dev), dev, 0, 0};
+    *size = {8, uint64_t(layout->max_ctx - dev), dev, 0, 0, uint64_t(layout->max_ctx - dev)};
     return 0;
   };
   delegated.seq_new_in = allocate;
@@ -86,12 +86,29 @@ int main(int argc, char** argv) {
   }
   check(engine.sessions_that_fit() == 1 && engine.ledger().used() == idle_device_bytes,
         "closing the session gives both budgets back");
-  Session retry(&engine);
-  fail_next = true;
-  check(!retry.init(&err) && err.find("K/V layout") != std::string::npos &&
-            engine.sessions_that_fit() == 1 && engine.ledger().used() == idle_device_bytes,
-        "a backend allocation failure gives both budgets back");
-  fail_next = false;
-  check(retry.init(&err) && engine.sessions_that_fit() == 0, "the failed allocation can be retried");
+  {
+    Session retry(&engine);
+    fail_next = true;
+    check(!retry.init(&err) && err.find("seq_new:") != std::string::npos && engine.host_in_use() == 0 &&
+              engine.sessions_that_fit() == 1 && engine.ledger().used() == idle_device_bytes,
+          "a backend allocation failure gives both budgets back");
+    fail_next = false;
+    check(retry.init(&err) && engine.sessions_that_fit() == 0, "the failed allocation can be retried");
+  }
+  // The device is unmetered here. Only host byte pressure can cause these evictions.
+  PrefixCache cache(&engine, 2);
+  auto grant = [&](const plan::SessionPlan& p) {
+    PrefixCache::Choice c;
+    return cache.acquire(p, {}, {}, &c, &err);
+  };
+  const auto small = engine.plan_for_capacity(32);
+  check(grant(engine.full_session()) != nullptr && engine.host_in_use() == 64, "full host lease");
+  auto* half = grant(small);
+  if (half) half->set_in_use(true);
+  check(half && grant(small) && cache.size() == 2 && engine.host_mapped_in_use() == 64,
+        "host pressure alone retires a full idle slot to admit two half-sized slots");
+  if (half) half->set_in_use(false);
+  check(grant(engine.full_session()) && cache.size() == 1 && engine.host_in_use() == 64,
+        "host pressure alone retires both smaller idle sessions for one full grant");
   return failures != 0;
 }

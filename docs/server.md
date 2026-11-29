@@ -108,7 +108,7 @@ The switch saves `lan_access` in `serve.json`. It takes effect on the next launc
 | `--port` | `0..65535` | `8080` | With `--port 0`, the OS assigns a free port and the server prints the dashboard URL at startup. If omitted and 8080 is held by another program, picks the next free port automatically (if held by an existing `flyx serve`, Explorer launches open its dashboard). |
 | `--name` | string | filename / HF name | Model ID reported in `/v1/models` and responses. |
 | `--models-dir` | `DIR` (repeatable) | none | Extra local directories scanned (depth 6) for `.gguf`/`.flyx` in `/v1/hub/cached` and dashboard (never deleted by `flyx`). |
-| `--sessions` | `N` (≥ 1) | up to `8` | Concurrent GPU sessions, allocated on demand and reported as `model.max_sessions`. The planner sizes one full context first. With automatic sizing, it keeps that layout if a second session would move more of AUTO's exact prefix to host RAM before its Strata switch. Set `--sessions 2` or higher to allow those host reads for concurrency. Both memory budgets still apply. |
+| `--sessions` | `N` (≥ 1) | up to `8` | Ceiling on active and idle resident sessions (`model.max_sessions`). `model.full_context_sessions` reports how many full contexts fit at load. The planner sizes one full context first. With automatic sizing, it keeps that layout if a second session would move more of AUTO's exact prefix to host RAM before its Strata switch. Set `--sessions 2` or higher to allow those host reads for concurrency. |
 | `--host-cache` | `GB` (≥ 0) | `8` | Pinned host RAM budget for parked session checkpoints (capped by RAM remaining after `--kv-ram`). `0` disables host snapshots. |
 | `--kv-disk` | `DIR[:GB]` | off | Disk directory + GB cap (default `min(64 GB, 50% free space)`) for incremental prompt-prefix snapshots and spilled host checkpoints. Files are owned by the process and cleaned up on shutdown. |
 | `--no-batch` | flag | off | Advance concurrent sessions one round at a time instead of batching rounds across sessions. |
@@ -127,6 +127,10 @@ The switch saves `lan_access` in `serve.json`. It takes effect on the next launc
 | `--no-request-log` | flag | off | Disable in-memory ring buffer of last 50 requests (`GET /v1/requests`). |
 | `--no-system-log` | flag | off | Disable in-memory ring buffer of last 2000 stderr lines (`GET /v1/logs`). |
 | `--dashboard-dir` | `DIR` | embedded | Serve dashboard static files from `DIR` (e.g., `apps/flyx-server/dashboard`) before embedded assets. |
+
+After tokenization the server reserves one contiguous sequence through the request's effective output limit, with room for in-flight rounds and rollback. Unbounded output uses the full context. Models with a loaded drafter also retain the full layout because draft attention windows can depend on capacity. The session list in telemetry reports the token count, physical capacity, device bytes, and host bytes of each resident slot.
+
+An idle session keeps both byte leases. Under memory pressure the server saves eligible checkpoints to the configured host or disk cache and frees idle sequences. The oldest request waiting for memory has priority over younger jobs until it starts, times out, or is cancelled.
 
 > **Remembered model settings:** Starting `flyx serve` with no `MODEL` reloads the last model and its saved model-level settings (`--ctx`, drafters, KV placement, `--vram-reserve`, `--ram-reserve`, the LoRA adapter, and vision options `--mmproj`, `--no-vision`, `--vision-device`, `--vision-quant`, `--vision-max-tokens`) from `serve.json`. `serve.json` also persists `lan_access`, `remote_manage`, and a Hub mirror set via `POST /v1/hub/config` (`hub_endpoint`, applied at startup when `HF_ENDPOINT` is unset). To change saved model settings at startup, pass `MODEL` explicitly. Process flags (`--sessions`, `--kv-disk`, `--kv-method`, `--backend-opt`) must be passed on each launch.
 

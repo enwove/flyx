@@ -528,6 +528,45 @@ void test_thinking_budget(const char* model, const flyx_backend_api* cpu) {
                            " tokens against " + std::to_string(after.size()) + ")");
 }
 
+void test_capacity_parity(const char* model) {
+  EngineOptions options;
+  options.backend = "cpu_ref";
+  options.speculative = true;
+  options.drafter = "none";  // allow lookup speculation without a capacity-dependent learned drafter
+  options.max_ctx = 4096;
+  options.kv_ram = 0;
+  options.kv_method = "exact";
+  options.max_new_tokens = 48;
+  Engine e;
+  std::string err;
+  if (!e.load(model, options, &err)) return check(false, err);
+  GenerateRequest rq;
+  rq.ignore_eos = true;
+  rq.prompt.assign(820, 7);
+  for (float temperature : {0.f, 0.85f}) {
+    rq.sampling = SamplingParams{temperature, 0.9f, 16, 731};
+    auto collect = [&](Session& s) {
+      std::vector<int32_t> ids;
+      GenerateResult result;
+      const int rc = generate(s, rq, [&](std::string_view, const int32_t* t, int n) {
+        if (n) ids.insert(ids.end(), t, t + n);
+        return true;
+      }, &result, &err);
+      check(rc == 0 && ids.size() == 48, "engine reply default honored through the last output row: " + err);
+      return ids;
+    };
+    Session standalone(&e), bounded(&e);
+    const auto plan = e.plan_for_capacity(request_capacity(e, rq));
+    if (!standalone.init(&err) || !bounded.init(plan, &err)) return check(false, err);
+    check(standalone.capacity() == 4096 && bounded.capacity() == 1024 && plan.size.host == 0 &&
+              collect(standalone) == collect(bounded), "full and bounded cpu_ref generate identical token IDs");
+  }
+  rq.max_new_tokens = INT32_MAX;
+  check(request_capacity(e, rq) == options.max_ctx, "wide prompt plus limit arithmetic saturates at model context");
+  rq.prefill_only = true;
+  check(request_capacity(e, rq) == 1024, "prewarm reserves prompt reach even when output would be unbounded");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -552,5 +591,6 @@ int main(int argc, char** argv) {
   test_round_costs_learned(argv[1], cpu);
   test_default_max_new_tokens(argv[1], cpu);
   test_thinking_budget(argv[1], cpu);
+  test_capacity_parity(argv[1]);
   return flyx::test::finish("generation_test");
 }

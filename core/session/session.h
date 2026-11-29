@@ -28,7 +28,10 @@ class Session {
  public:
   explicit Session(Engine* e) : e_(e) {}
   ~Session();
-  bool init(std::string* err);
+  bool init(std::string* err) { return init(e_->full_session(), err); }
+  bool init(const plan::SessionPlan& plan, std::string* err, bool* pressure = nullptr);
+  int capacity() const { return plan_.layout.max_ctx; }
+  const flyx_seq_size& bytes() const { return plan_.size; }
   Engine* engine() const { return e_; }
   // Null where init failed (the engine had no room for the session, or seq_new failed) or was not called; a
   // generation on such a session fails with init_error() (empty: init was not called).
@@ -154,7 +157,8 @@ class Session {
   bool in_use_ = false;
   bool needs_reset_ = false;  // device rewind(0) failed after an error; retry before next prepare
   RoundChooser rounds_;  // which round next; what the session has learned about its drafts
-  Lease lease_;  // device memory of this session's state
+  plan::SessionPlan plan_;
+  Lease lease_, host_lease_;
   SnapshotStore* store_ = nullptr;
   uint64_t disk_tip_ = 0;       // latest capture on this sequence's still-unchanged execution path
   struct Ckpt {

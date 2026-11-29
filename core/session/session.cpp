@@ -10,28 +10,30 @@ namespace flyx {
 Session::~Session() {
   if (seq_) {
     e_->api()->seq_free(seq_);
-    e_->release_host_kv();
+    e_->release_mapped(plan_.size.host_mapped);
   }
 }
 
-bool Session::init(std::string* err) {
-  static std::atomic<int> next_id{1};
+bool Session::init(const plan::SessionPlan& plan, std::string* err, bool* pressure) {
+  if (pressure) *pressure = false;
+  if (seq_) return *err = "session already initialized", false;
   auto refused = [&](std::string why) {
     init_error_ = why;
     *err = std::move(why);
     return false;
   };
   std::string why;
-  lease_ = e_->ledger().reserve("session", std::to_string(next_id++), e_->session_bytes(), &why);
-  if (!lease_) return refused("not enough GPU memory for another session: " + why);
-  if (!e_->reserve_host_kv()) {
-    lease_.release();
-    return refused("not enough host memory for another session's K/V (--kv-ram)");
+  if (!e_->reserve_session(plan, &lease_, &host_lease_, &why)) {
+    if (pressure) *pressure = true;
+    return refused(std::move(why));
   }
-  if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &e_->kv_layout(), &seq_); rc != 0) {  // where its K/V go
-    const std::string seq_err = e_->api()->last_error();
-    e_->release_host_kv();
+  plan_ = plan;
+  if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
+    e_->release_mapped(plan.size.host_mapped);
+    host_lease_.release();
     lease_.release();
+    const char* detail = e_->api()->last_error();
+    const std::string seq_err = detail && *detail ? detail : "backend allocation failed";
     if (rc == FLYX_ERR_OOM) {
       return refused("seq_new: " + seq_err + ". " +
                      plan::oom_fix_advice(plan::closable(e_->budget().held), std::string_view(e_->drafter()) != "none"));
