@@ -735,7 +735,7 @@ constexpr int kStrataHostExact = 0;
 // at: the prefix's next span, the rows of the rounds in flight past it and a wide round's.
 constexpr int kCopyPrefixSpan = 4096;
 constexpr int kCopyPlanReach = kCopyPrefixSpan + 16 + (FLYX_MAX_IN_FLIGHT + 1) * FLYX_MAX_WIDE_ROWS;
-constexpr int kMaxPrefillRows = 4096;
+constexpr int kMaxPrefillRows = 16384;
 constexpr int kPrefillSplits = 8;
 
 }  // namespace flyx::cuda
