@@ -245,24 +245,10 @@ void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, boo
     gemm_skinny_cfg(pick_config(opts(L).tuning, 0, N, K, rows), nullptr, K, W, N, K, y, ldy, rows, accumulate, L);
 }
 
-namespace {
-// grid (rows, ceil(n / 256)); block 256: u[r][c] *= scale, one correctly rounded product.
-__global__ void k_scale_rows(float* u, int ldu, int n, float scale) {
-  pdl_trigger();
-  pdl_wait();
-  const int c = blockIdx.y * blockDim.x + threadIdx.x;
-  if (c < n) {
-    float* p = u + size_t(blockIdx.x) * ldu + c;
-    *p = __fmul_rn(*p, scale);
-  }
-}
-}  // namespace
-
 void lora_down(const float* x, int ldx, const bf16* a, int n, int K, float scale, float* u, int ldu, int rows,
                const Launch& L) {
   gemm(x, ldx, a, n, K, u, ldu, rows, false, L);
-  if (scale != 1.f)
-    launch_dependent(k_scale_rows, dim3(rows, ceil_div(n, 256)), dim3(256), L, u, ldu, n, scale);
+  scale_rows(u, ldu, n, scale, rows, L);  // none at scale 1
 }
 
 namespace {

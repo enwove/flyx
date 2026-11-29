@@ -428,8 +428,11 @@ __global__ void k_per_layer_gate(float* g, int ldg, const float* p, int ldp, int
     gr[i] = __fmul_rn(glu_act(act, gr[i]), pr[i]);
 }
 
+// x *= s, each value one correctly rounded product.  Launched as a dependent (scale_rows on a Launch: lora_down's
+// scale), it starts before the kernel that writes x has ended, so it waits for it first.
 __global__ void k_scale_rows(float* x, int ld, int n, float s) {
   pdl_trigger();
+  pdl_wait();
   float* r = x + size_t(blockIdx.y) * ld;
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) r[i] = __fmul_rn(r[i], s);
 }
@@ -540,6 +543,11 @@ void per_layer_gate(float* g, int ldg, const float* p, int ldp, int dim, int act
 void scale_rows(float* x, int ld, int n, float s, int rows, cudaStream_t st) {
   if (rows > 0 && n > 0 && s != 1.f)
     k_scale_rows<<<dim3(std::min(ceil_div(n, 256), 32), rows), 256, 0, st>>>(x, ld, n, s);
+}
+
+void scale_rows(float* x, int ld, int n, float s, int rows, const Launch& L) {
+  if (rows > 0 && n > 0 && s != 1.f)
+    launch_dependent(k_scale_rows, dim3(std::min(ceil_div(n, 256), 32), rows), dim3(256), L, x, ld, n, s);
 }
 
 void round_rows_bf16(float* x, int ld, int n, int rows, cudaStream_t st) {

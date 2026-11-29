@@ -1294,8 +1294,10 @@ void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cu
 // after a projection, before the residual add (Gemma's), and its layer scalar.
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
               const float* scale, int rows, int n, cudaStream_t st);
-// x *= s, n values of each of `rows` rows (an embedding's scale).
+// x *= s, n values of each of `rows` rows, each the float32 product (none at s = 1): an embedding's scale; on a Launch,
+// launched after the kernel before it (launch_dependent), an adapter's (lora_down's) on its GEMM's product.
 void scale_rows(float* x, int ld, int n, float s, int rows, cudaStream_t st);
+void scale_rows(float* x, int ld, int n, float s, int rows, const Launch& L);
 // Gemma 4's per-layer inputs (E2B, E4B, ABI 63): over each of a row's `layers` dim-wide slices, pli = (rmsnorm(y)
 // (offset + w) + pli * table_scale) * mix, y the row's projection already scaled, pli its table row (in place).
 void per_layer_inputs(const float* y, int ldy, float* pli, int ldp, int layers, int dim, const float* w, float offset,

@@ -76,7 +76,8 @@ __device__ inline void block_sum_n(float (&v)[N]) {
 }
 
 __device__ __forceinline__ float silu(float v) { return v / (1.f + __expf(-v)); }
-// GELU's tanh form (Gemma's gelu_pytorch_tanh): 0.5 v (1 + tanh(sqrt(2 / pi) (v + 0.044715 v^3))).
+// GELU's tanh form (Gemma's gelu_pytorch_tanh; a vision MLP's FLYX_VACT_GELU_TANH): 0.5 v (1 + tanh(sqrt(2 / pi)
+// (v + 0.044715 v^3))).
 __device__ __forceinline__ float gelu_tanh(float v) {
   return 0.5f * v * (1.f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
 }

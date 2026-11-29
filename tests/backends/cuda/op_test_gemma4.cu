@@ -47,7 +47,7 @@ void norm_add_case() {
   CK(cudaFree(ds));
 }
 
-// x *= s: each value the float32 product.
+// x *= s: each value the float32 product; on a Launch (lora_down's, launched after the kernel before it) the same.
 void scale_rows_case() {
   const int n = 2560, rows = 7, ld = n + 5;
   seed("gemma4_scale_rows", n, rows);
@@ -57,10 +57,13 @@ void scale_rows_case() {
   Vec want = x;
   for (int r = 0; r < rows; ++r)
     for (int c = 0; c < n; ++c) want[size_t(r) * ld + c] = double(float(x[size_t(r) * ld + c]) * s);
-  float* dx = up(x);
+  float *dx = up(x), *dx_dependent = up(x);
   scale_rows(dx, ld, n, s, rows, 0);
+  scale_rows(dx_dependent, ld, n, s, rows, TL);
   expect("scale_rows: the float32 products, the columns past n kept", down(dx, x.size()), want, 0);
+  expect("scale_rows on a Launch (a dependent launch): the same", down(dx_dependent, x.size()), want, 0);
   CK(cudaFree(dx));
+  CK(cudaFree(dx_dependent));
 }
 
 // act(gate) * up, both activations, against float64 (the float32 functions' error).
