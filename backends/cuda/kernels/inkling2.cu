@@ -3596,6 +3596,7 @@ void linear_f32_pass(const float* x, int ldx, RoundWeight W, int N, int K, float
   if (rows <= 0 || N <= 0) return;
   const int acc = accumulate ? 1 : 0;
   auto launch = [&](const auto* w) {
+    using Weight = std::remove_cv_t<std::remove_pointer_t<decltype(w)>>;
     const bool vec = (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
                      (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
     auto run = [&](auto tr, auto v) {
@@ -3604,14 +3605,17 @@ void linear_f32_pass(const float* x, int ldx, RoundWeight W, int N, int K, float
       k_linear_f32_pass<TR, decltype(v)::value><<<grid, 32 * kPassLinearWarps, 0, st>>>(x, ldx, w, N, K, y, ldy, rows,
                                                                                         acc);
     };
-    // rows a block: enough blocks for the GPU at short passes, the weights read fewer times at long ones
-    auto pick = [&](auto v) {
-      if (rows <= 512) run(std::integral_constant<int, 2>{}, v);
-      else if (rows <= 4096) run(std::integral_constant<int, 8>{}, v);
-      else run(std::integral_constant<int, 32>{}, v);
-    };
-    if (vec) pick(std::true_type{});
-    else pick(std::false_type{});
+    // rows a block: enough blocks for the GPU at short passes, the weights read fewer times at long ones (32 for
+    // float32 weights past 4,096 rows; bf16 ones stay at 8, faster there); the scalar loads (K % 8, or rows or weights
+    // off 16 bytes) 2 alone
+    if (!vec) run(std::integral_constant<int, 2>{}, std::false_type{});
+    else if (rows <= 512) run(std::integral_constant<int, 2>{}, std::true_type{});
+    else if constexpr (std::is_same_v<Weight, float>) {
+      if (rows > 4096) run(std::integral_constant<int, 32>{}, std::true_type{});
+      else run(std::integral_constant<int, 8>{}, std::true_type{});
+    } else {
+      run(std::integral_constant<int, 8>{}, std::true_type{});
+    }
   };
   if (W.b16) launch(W.b16);
   else launch(W.f32);
