@@ -420,12 +420,6 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     stamp.write_text(inputs_digest())
 
 
-if __name__ == "__main__":
-    import sys
-    write(Path(sys.argv[1]))
-    write(Path(sys.argv[1]), quant=False, stem="gemma4_f32")
-
-
 def write_assistant(out: Path, target, cases, rng, clustered: bool = False, nkv_full: int = NKV_FULL):
     """The tiny model's assistant into out, and each case's drafts from it (case["drafts"]): its steps at the position
     after the prompt, each reading the target's K/V before it (a sliding layer's from WINDOW - 1 back), as flyx's
