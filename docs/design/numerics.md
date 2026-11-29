@@ -38,9 +38,9 @@ groups in the order of K into one float32 sum; on Inkling-2-Mini's experts it ru
 quantized on their own (the same 8-bit inputs every q8 kernel stages, the rounding of llama.cpp's MMQ), K added in an
 order the shape alone fixes, no split-K or stream-K that depends on the rows, so a row's result is deterministic and
 the same in any pass of more than 16 rows whatever its other rows, length or start (R, K).  The kernel follows the
-pass, never the pieces it is computed in: the scratch's chunks of 256 rows (a last chunk of 16 rows or fewer takes the
-64-row tasks too) and a caller's calls over one pass (`Launch::pass_rows`: the CPU cold-expert path's staged prompt
-pass).  Rounds keep their kernels however many rows they have: a wide round of 17 to 64 rows (`Launch::round_rows`)
+parent pass. Eligible packed q8 projections stage and group a whole pass where the scratch fits it. A caller
+with a smaller staging buffer groups its rows in chunks. A short final chunk or a separate call over the same pass
+still takes the 64-row tasks (`Launch::pass_rows` for staged cold experts).  Rounds keep their kernels however many rows they have: a wide round of 17 to 64 rows (`Launch::round_rows`)
 takes the 16-row kernel or dp4a, never the prompt kernel.  Plain decoding and speculation share their prompt passes
 and keep their rounds' kernels, so rule 4 holds, and the inputs' rounding is unchanged, so rule 5 does.  What it gives
 up is only that a prompt row and the same row in a round agree bit for bit: they agree within tolerance, as bf16 and

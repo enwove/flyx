@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <limits>
 #include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/kernels/moe_blocks_ops.h"
 
 #include "backends/cuda/loader/exact_bf16.h"
 #include "tests/backends/cuda/op_test.cuh"
@@ -2315,10 +2316,17 @@ void test_inkling2_moe() {
         big.q8_s = reinterpret_cast<float*>(stage + a_b + d_b);
         big.bf16_a = nullptr;
         big.chunk_rows = chunk;
+        if (w_gu.packed() && moe_mmq_type(w_gu.blk.dtype) && RR == 300) {
+          big.chunk_rows = 256;
+          big.group_rows = RR;
+          big.prompt_q8_elems = big.stage_elems;
+          big.stage_elems = big.prompt_q8_elems / RR * big.chunk_rows;
+        }
         float* acts = dev<float>(size_t(RR) * top_k * I);
         float* ys = dev<float>(size_t(RR) * H);
-        moe_gate_up(d_xs, H, w_gu, d_ids, RR, top_k, I, H, beta, lb, true, acts, I, &big, TL);
-        moe_down(acts, I, w_dn, d_ids, d_ws, RR, top_k, H, I, ys, H, false, &big, TL);
+        const int grouped = moe_gate_up(d_xs, H, w_gu, d_ids, RR, top_k, I, H, beta, lb, true, acts, I, &big, TL);
+        if (big.group_rows && grouped != kMoeMmqRows) throw std::runtime_error("whole-pass MMQ grouping was split");
+        moe_down(acts, I, w_dn, d_ids, d_ws, RR, top_k, H, I, ys, H, false, &big, TL, nullptr, grouped);
         const Vec got_acts = down(acts, size_t(RR) * top_k * I), got_ys = down(ys, size_t(RR) * H);
         const Vec y37 = down(y_full, size_t(R) * H);
         bool same = true;

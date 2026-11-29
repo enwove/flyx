@@ -1184,9 +1184,24 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
 // more rows an expert on average) the 16-row kernel, the rest the low-register dp4a kernels (4-row tasks); so do a
 // round's rows (Launch::round_rows, a wide round's up to FLYX_MAX_WIDE_ROWS: numerics class R), the passes of 16 rows
 // or fewer, and every pass with option moe_mmq=0.
+bool moe_prompt_mmq(const Launch& L, int pass, bool mmq) {
+  return !L.round_rows && pass > FLYX_MAX_ROWS && opts(L).moe_mmq && mmq;
+}
+
 int moe_mma_rows(const Launch& L, int pass, int rc, int M, int n_experts, bool mmq) {
-  if (!L.round_rows && pass > FLYX_MAX_ROWS && opts(L).moe_mmq && mmq) return kMoeMmqRows;
+  if (moe_prompt_mmq(L, pass, mmq)) return kMoeMmqRows;
   return rc > FLYX_MAX_ROWS && M >= 2 * n_experts ? 16 : 0;
+}
+
+// A larger route group changes only the number of rows sharing weights. Preserve the old
+// chunk for rounds, legacy kernels and callers with only a chunk of input staging.
+int moe_packed_chunk(const MoeScratch* sc, const Launch& L, int rows, int pass, int top_k, size_t inputs, bool mmq) {
+  if (!sc) return rows;
+  const int chunk = std::max(1, sc->chunk_rows);
+  if (!sc->q8_a || !moe_prompt_mmq(L, pass, mmq) || sc->group_rows <= chunk) return chunk;
+  // The MMQ grid's y dimension holds at most one task per routed pair.
+  const int group = std::min({rows, sc->group_rows, 65535 / std::max(1, top_k)});
+  return group > chunk && sc->q8_capacity() / size_t(group) >= inputs ? group : chunk;
 }
 
 bool moe_round_scratch(const ExpertMat& W, int rows, int top_k, const MoeScratch* sc) {
@@ -1697,20 +1712,20 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
     if (!ops) throw std::runtime_error("moe_gate_up: unsupported GGML block dtype " + std::to_string(W.blk.dtype));
     const bool has_sc = sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
-    const int chunk = has_sc ? std::max(1, sc->chunk_rows) : rows;
     const int pass = L.pass_rows ? L.pass_rows : rows;
+    const bool mmq = ops->mmq && (!fuse_act || W.N == 2 * I);
+    const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, top_k, size_t(K), W.blk.q8 && mmq);
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0);
       const float* xc = x + size_t(r0) * ldx;
       const int* ec = eidx + size_t(r0) * top_k;
       float* oc = act_bf16 ? nullptr : out + size_t(r0) * top_k * ld_out;
-      const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->stage_elems >= size_t(rc) * size_t(K);
+      const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->q8_capacity() >= size_t(rc) * size_t(K);
       if (can_q8 && !q8_ready) moe_stage_q8(xc, ldx, K, rc, *sc, ops->mins, st);
       const int M = rc * top_k;
       // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
       // rows: separately stored gate and up (Qwen4Exp) take it unfused.
-      const bool mmq = ops->mmq && (!fuse_act || W.N == 2 * I);
       const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma) && has_sc) {
@@ -1782,8 +1797,9 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
     if (!ops) throw std::runtime_error("moe_down: unsupported GGML block dtype " + std::to_string(W.blk.dtype));
     const bool has_sc =
         sc && sc->tasks && sc->pairs && sc->down_buf && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
-    const int chunk = has_sc ? std::max(1, sc->chunk_rows) : rows;
     const int pass = L.pass_rows ? L.pass_rows : rows;
+    const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, top_k, size_t(top_k) * K,
+                                       W.blk.q8 && ops->mmq);
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0);
       const float* ac = act + size_t(r0) * top_k * ld_act;
@@ -1791,7 +1807,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       const float* ewc = ew + size_t(r0) * top_k;
       float* oc = out + size_t(r0) * ld_out;
       const int M = rc * top_k;
-      const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->stage_elems >= size_t(M) * size_t(K);
+      const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->q8_capacity() >= size_t(M) * size_t(K);
       if (can_q8) moe_stage_q8(ac, ld_act, K, M, *sc, ops->mins, st);
       const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
       int mt = 0;

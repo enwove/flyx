@@ -4,6 +4,7 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/backend.h"
+#include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "flyx/gemm_tables.inc"
 #include "ops/sampling/sampling.h"
@@ -100,6 +101,14 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.moe_topk = std::max(n.moe_topk, e->top_k);
       n.moe_inter = std::max(n.moe_inter, e->inter);
       n.moe_nvfp4 |= e->gate_up.q || e->down.q || e->up.q;
+      // Streamed cold banks launch one bounded tile at a time. Resident and directly mapped
+      // projections can group a whole pass when their GGML inputs use the prompt MMQ kernel.
+      if (m->opt.kernels.moe_mmq && !e->cold_gu) {
+        auto mmq = [](const ExpertMat& w) { return w.packed() && w.blk.q8 && moe_mmq_type(w.blk.dtype); };
+        if (mmq(e->gate_up) || mmq(e->up)) n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->hidden));
+        if (mmq(e->down))
+          n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_mul(size_t(e->top_k), size_t(e->inter)));
+      }
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
       ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
@@ -172,7 +181,7 @@ namespace {
 // (moe_nvfp4=2 on sm_120a: moe_a4_bytes of gate|up's rows and of down's pairs, in turn).  Part of the prefill scratch:
 // ensure_prefill_rows allocates (and the fit sees) what this says, for any R.
 struct MoeStage {
-  size_t elems = 0, q8_d_at = 0, q8_s_at = 0, bytes = 0;
+  size_t elems = 0, q8_elems = 0, q8_d_at = 0, q8_s_at = 0, bytes = 0;
   bool a4 = false;
 };
 MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
@@ -189,8 +198,10 @@ MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
     else
       st.elems = std::max({st.elems, size_t(R) * H, size_t(R) * K * I});
   }
-  const size_t q8_a = align256(st.elems), q8_d = align256((st.elems + 31) / 32 * sizeof(float));
-  const size_t q8_s = align256((st.elems + 15) / 16 * sizeof(float));
+  // Packed prompt inputs can use the whole pass without reserving a bf16 array of that size.
+  st.q8_elems = prefill ? std::max(st.elems, size_mul(size_t(R), n.moe_mmq_inputs)) : st.elems;
+  const size_t q8_a = align256(st.q8_elems), q8_d = align256((st.q8_elems + 31) / 32 * sizeof(float));
+  const size_t q8_s = align256((st.q8_elems + 15) / 16 * sizeof(float));
   st.q8_d_at = q8_a;
   st.q8_s_at = q8_a + q8_d;
   st.bytes = std::max({st.elems * sizeof(bf16), q8_a + q8_d + q8_s, a4_bytes});
@@ -300,6 +311,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->moe_sc.q8_s = reinterpret_cast<float*>(stage_base + stage.q8_s_at);
     b->moe_sc.bf16_a = reinterpret_cast<bf16*>(stage_base);
     b->moe_sc.stage_elems = stage.elems;
+    b->moe_sc.prompt_q8_elems = stage.q8_elems;
     b->moe_sc.chunk_rows = std::min(R, 256);
     b->moe_sc.group_rows = R;
     if (stage.a4) {
