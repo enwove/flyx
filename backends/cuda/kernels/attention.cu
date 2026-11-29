@@ -86,9 +86,8 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
     if (d < rot_dim) {
       const int i = d < half ? d : d - half;
       const float c = cs[i], s = cs[half + i];
-      // The roundings spelled out, one form on every architecture: left to contraction, nvcc fuses x c - y s as
-      // fma(x, c, -(y s)) for sm_100/120 and as fma(-y, s, x c) for sm_80/89/90, so a kernel that rotates the same
-      // heads takes these roundings for a row's q and K bit for bit.
+      // The roundings spelled out (nvcc contracts x c - y s either way, by architecture): k_attn_prep_pass's and
+      // FlashForms' rotations take the same, so a row's q and K are one kernel's bits whichever rotates it.
       out = d < half ? __fmaf_rn(nv, c, -__fmul_rn(sh[d + half], s)) : __fmaf_rn(nv, c, __fmul_rn(sh[d - half], s));
     }
     if (is_q) {
@@ -262,10 +261,10 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
 // k_attn_prep for a prefill pass's rows whose heads take no norm and are rotated whole (rot_dim == HD) into a
 // binary16 cache with no low-bit copy: a block a row, a warp a head at a time (lane i its pairs i + 32 j and their
 // partners i + 32 j + HD / 2), so no barrier between heads; each warp's loads of all its heads issued before the
-// row's rotary factors are ready (one barrier).  The same values: k_attn_prep's sums, its products as it compiles them
-// (fma(a, c, -(b s)) and fma(b, c, a s)), the same roundings.  rope_cs: the k heads alone, and the row's factors there
-// for the attention to rotate q itself (FlashForms::cs).  RTX PRO 6000, gpt-oss-20b's passes of 8192 rows: 229 us
-// (k_attn_prep) -> 215 us, 24 us with rope_cs.
+// row's rotary factors are ready (one barrier).  The same values: k_attn_prep's sums and rotation (fma(a, c, -(b s))
+// and fma(b, c, a s)), the same roundings.  rope_cs: the k heads alone, and the row's factors there for the attention
+// to rotate q itself (FlashForms::cs).  RTX PRO 6000, gpt-oss-20b's passes of 8192 rows: 215 us (k_attn_prep's 229),
+// 24 us with rope_cs.
 constexpr int kPrepPassWarps = 8, kPrepPassHeads = 12;  // a block's warps; the most heads (q and k) a warp takes
 template <int HD>
 __global__ void __launch_bounds__(32 * kPrepPassWarps)
