@@ -7,6 +7,7 @@
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -132,20 +133,32 @@ struct HybridBox {
   MoeScratch sc{};  // the staged inputs shared, the grouping its own (two streams at once)
 };
 
-void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
-  constexpr int E = 8, top_k = 2, K = 512, I = 64, N = 2 * I;
+// A round's visit of R rows over E experts (top_k a row, K inputs, I SiTU columns): by default a small one; the
+// Inkling-2 shape (K = 2304, I = 1152, top-8) too, whose GEMMs take the variants that shape takes.
+struct HybridRoundShape {
+  int E = 8, top_k = 2, K = 512, I = 64;
+};
+
+void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoundShape shape = {}) {
+  const int E = shape.E, top_k = shape.top_k, K = shape.K, I = shape.I, N = 2 * I;
   const int M = R * top_k, ldx = K, ld = fused ? I : N, N_work = fused ? I : N;
   const BlockType& bt = block_type(dtype);
-  seed("hybrid_round", dtype, R, int(fused), int(mode));
+  seed("hybrid_round", dtype, R, int(fused), int(mode), K);
   std::vector<int> ids(static_cast<size_t>(M), 0);
-  for (int r = 0; r < R; ++r) {
-    const int a = int(rng() % E), b = (a + 1 + int(rng() % (E - 1))) % E;
-    ids[size_t(r) * top_k] = a, ids[size_t(r) * top_k + 1] = b;
+  for (int r = 0; r < R; ++r) {  // top_k distinct experts a row
+    std::vector<int> pick;
+    while (int(pick.size()) < top_k) {
+      const int e = int(rng() % E);
+      if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
+    }
+    for (int k = 0; k < top_k; ++k) ids[size_t(r) * top_k + k] = pick[size_t(k)];
   }
   int* eidx = dev<int>(ids.size());
   CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   float* x = up(randv(size_t(R) * ldx, 0.25));
-  float* rs = up({0.75, 1.125, 0.5, 1.5, 0.625, 1.25, 0.875, 1.0});
+  Vec gains(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e) gains[size_t(e)] = 0.5 + 0.125 * (e % 9);
+  float* rs = up(gains);
   ExpertMat w{};
   w.n_experts = E;
   w.N = N;
@@ -302,7 +315,8 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode) {
                        // the wait recorded for the CPU's online take: this generation, waited for or not
                        (!handed || hb[size_t(i)].box->waited_gen == v.gen) &&
                        (!handed || v.late == (hb[size_t(i)].box->waited_ns == kHybridWaitedLate));
-    check(same && state, std::string("hybrid round ") + bt.name + " R=" + std::to_string(R) +
+    check(same && state, std::string("hybrid round ") + bt.name + " K=" + std::to_string(K) +
+                             " R=" + std::to_string(R) +
                              (fused ? " fused " : " raw ") + names[int(mode)] + ": the round's bits (CPU pairs " +
                              std::to_string(v.count) + ", late " + std::to_string(v.late) + ")");
   }
@@ -441,6 +455,14 @@ void test_hybrid_gate_up() {
         for (HybridMode mode : {HybridMode::in_time, HybridMode::refused, HybridMode::late, HybridMode::busy,
                                 HybridMode::two, HybridMode::wrap, HybridMode::wrap_refused, HybridMode::held})
           hybrid_round_case(dtype, R, fused, mode);
+  // Every gate|up type the CPU takes at Inkling-2's shape, rounds of 1 and 4 rows: the CPU's answer in time, and the
+  // GPU's own pairs where it is late, both the bits of the GEMM the round runs.
+  for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
+                    FLYX_DT_GGML_IQ3_XXS})
+    for (int R : {1, 4})
+      for (bool fused : {true, false})
+        for (HybridMode mode : {HybridMode::in_time, HybridMode::late})
+          hybrid_round_case(dtype, R, fused, mode, HybridRoundShape{16, 8, 2304, 1152});
 }
 
 }  // namespace flyx::optest
