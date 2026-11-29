@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "backends/cuda/loader/loader.h"
+#include "core/plan/budget.h"
 
 namespace flyx::cuda {
 namespace {
@@ -322,6 +323,28 @@ void kv_estimates() {
           "binary16 K/V a position: the full-attention cache's alone");
 }
 
+// The low-bit copy's layout core's switch prices (plan::copy_words, copy_position_bytes) is the one sessions
+// allocate (strata_words: K's and V's codes of each KV head, kq and vq; and a binary16 pair of each, kqs and vqs).
+void copy_layout() {
+  for (int hd : {32, 64, 128, 256})
+    for (int bits : {2, 3, 4}) {
+      const std::string at = "head dim " + std::to_string(hd) + ", " + std::to_string(bits) + " bits";
+      require(flyx::plan::copy_words(hd, bits) == strata_words(hd, bits), ("copy words, " + at).c_str());
+      flyx_state st[2]{};
+      st[0].kind = st[1].kind = FLYX_STATE_KV;
+      st[0].layers = st[1].layers = 1;
+      st[0].n_kv = st[1].n_kv = 2;
+      st[0].head_dim = st[1].head_dim = hd;
+      flyx_model_desc desc{};
+      desc.n_states = 2;
+      desc.states = st;
+      const uint64_t layer = 2 * (2 * uint64_t(strata_words(hd, bits)) * sizeof(uint32_t) + 2 * sizeof(__half2));
+      require(flyx::plan::copy_position_bytes(desc, bits) == layer &&
+                  flyx::plan::copies_position_bytes(desc, bits) == 2 * layer,
+              ("a copy's bytes a position, " + at).c_str());
+    }
+}
+
 void companion_estimates() {
   const flyx_tensor_view matrix{"matrix", FLYX_DT_BF16, 2, {3, 64}, nullptr, 3 * 128};
   const flyx_weight weights[] = {{}, {&matrix}, {&matrix}, {&matrix}};
@@ -558,6 +581,7 @@ int main() {
     vision_estimates();
     companion_estimates();
     kv_estimates();
+    copy_layout();
     expert_estimates();
     residual_query_extent();
     drafter_dimensions();

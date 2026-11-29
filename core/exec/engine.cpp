@@ -854,11 +854,20 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
           uint64_t room = device_.mem_free;
           for (uint64_t held : {base.weights_bytes, base.min_runtime_bytes, device_reserve(device_.mem_total)})
             room -= std::min(room, held);
-          const int ctx =
-              opt_.ctx_max ? (target.trained_ctx() > 0 ? target.trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
           const int bits = tiers.method_arg ? tiers.method_arg : 2;
+          int ctx = opt_.ctx_max ? (target.trained_ctx() > 0 ? target.trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
+          // A context the load may shorten (--ctx max, or none given: plan::account) to what the GPU and host memory
+          // hold: the copies of that one, not of positions no session will have.
+          if (opt_.ctx_max || !opt_.ctx_given) {
+            plan::KvTiers host = tiers;
+            host.ram = opt_.kv_ram;
+            host.reserved = opt_.host_reserved;
+            host.ram_reserve = opt_.ram_reserve;
+            ctx = plan::held_context(room, plan::host_budget(host), base.target_kv_bytes_per_position,
+                                     plan::copies_position_bytes(target.desc(), bits), ctx);
+          }
           auto_from = plan::auto_switch(room, base.target_kv_bytes_per_position,
-                                        plan::copies_position_bytes(target.desc(), bits, opt_.kv_copy_gpu), ctx);
+                                        plan::copy_layers(target.desc(), bits), ctx, opt_.kv_copy_gpu);
         }
       }
     }

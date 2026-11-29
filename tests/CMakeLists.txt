@@ -258,6 +258,7 @@ if(TARGET flyx-cuda)
   add_dependencies(vision_test flyx-cuda)
 endif()
 flyx_add_unit_test(inkling2_test e2e/inkling2_test.cpp)
+flyx_add_unit_test(strata_copy_bytes_test e2e/strata_copy_bytes_test.cpp)  # strata_copy_bytes_cuda: the GPU's tests
 add_dependencies(inkling2_test flyx-cpu_ref)
 # Each run writes the models it reads: a directory of its own, so the two can run at once (ctest -j).
 flyx_register_test(inkling2_cpu_ref inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref cpu_ref)
@@ -650,10 +651,16 @@ if(TARGET flyx-cuda)
   set_tests_properties(gpu_preflight PROPERTIES FIXTURES_SETUP gpu_preflight SKIP_RETURN_CODE 77)
   add_executable(cuda_loader_test backends/cuda/loader_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
-  target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host)
+  target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED assets)
+  # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.
+  add_dependencies(strata_copy_bytes_test flyx-cuda)
+  flyx_register_test(strata_copy_bytes_cuda strata_copy_bytes_test cuda ${ASSETS}/tiny.flyx
+                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
+                     ${qwen4exp_assets}/qwen4exp_coder.gguf)
+  set_tests_properties(strata_copy_bytes_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
 
   # Packed block weights against the float64 backend on the same files; the generic regions too.  Programmatic
   # dependent launch (each kernel starts while the one before finishes) on and off: the same tokens.  Whatever the

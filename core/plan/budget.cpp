@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -556,20 +557,42 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
   return true;
 }
 
+int copy_words(int head_dim, int bits) {
+  if (bits < 2 || bits > 4 || head_dim <= 0) return 0;
+  // StrataLayout's arithmetic (backends/cuda/kernels/kernels.cuh): K's head_dim / 8 groups of codes over 4 lanes'
+  // words, V's head_dim / 16 over 8, 16 / bits groups a word, the remainder in words that lanes share.
+  const int per = 16 / bits;
+  auto words = [per](int pairs, int lanes) {
+    const int own = pairs / per, left = pairs - own * per;
+    const int share = left ? per / left : 1;  // lanes a shared word holds
+    return lanes * own + (left ? (lanes + share - 1) / share : 0);
+  };
+  return std::max(words(head_dim / 8, 4), words(head_dim / 16, 8));
+}
+
+namespace {
+
+// A cache's copy: K's and V's codes of each KV head, and their binary16 (lo, step) pairs.
+uint64_t layer_copy_bytes(const flyx_state& st, int bits) {
+  const uint64_t words = uint64_t(copy_words(st.head_dim, bits));
+  return uint64_t(st.n_kv) * (2 * words * sizeof(uint32_t) + 2 * 2 * sizeof(uint16_t));
+}
+
+}  // namespace
+
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
   if (bits < 2 || bits > 4) return 0;
   for (int i = 0; i < model.n_states; ++i) {
     const flyx_state& st = model.states[i];
     if (st.kind != FLYX_STATE_KV || st.draft || st.layers != 1 || st.window > 0 || st.n_kv <= 0 || st.head_dim <= 0)
       continue;
-    const uint64_t words = (uint64_t(st.head_dim) * uint64_t(bits) + 31) / 32;  // of K's codes, and of V's
-    return uint64_t(st.n_kv) * (2 * words * sizeof(uint32_t) + 2 * 2 * sizeof(uint16_t));
+    return layer_copy_bytes(st, bits);
   }
   return 0;
 }
 
-uint64_t copies_position_bytes(const flyx_model_desc& model, int bits, int copy_gpu) {
-  if (bits < 2 || bits > 4 || copy_gpu == 0 || model.n_states <= 0 || !model.states) return 0;
+std::vector<uint64_t> copy_layers(const flyx_model_desc& model, int bits) {
+  if (bits < 2 || bits > 4 || model.n_states <= 0 || !model.states) return {};
   const size_t n = size_t(model.n_states);
   // The caches sparse attention reads (its indexer picks the positions: Qwen4Exp's) keep no copy.
   std::vector<char> sparse(n, 0);
@@ -587,25 +610,53 @@ uint64_t copies_position_bytes(const flyx_model_desc& model, int bits, int copy_
   std::map<uint64_t, int> rows;  // the full-attention caches of a row's size
   for (size_t i = 0; i < n; ++i)
     if (full(i)) ++rows[row(i)];
+  std::vector<uint64_t> layers;
+  for (size_t i = 0; i < n; ++i)
+    if (full(i) && rows[row(i)] >= 2)  // a cache alone of its size stays on the GPU whole, with no copy
+      layers.push_back(layer_copy_bytes(model.states[i], bits));
+  return layers;
+}
+
+uint64_t copies_position_bytes(const flyx_model_desc& model, int bits, int copy_gpu) {
+  std::vector<uint64_t> layers = copy_layers(model, bits);
+  std::sort(layers.begin(), layers.end());  // host memory takes the largest first (auto_switch)
+  if (copy_gpu >= 0 && size_t(copy_gpu) < layers.size()) layers.resize(size_t(copy_gpu));
   uint64_t bytes = 0;
-  int kept = 0;
-  for (size_t i = 0; i < n && (copy_gpu < 0 || kept < copy_gpu); ++i) {
-    if (!full(i) || rows[row(i)] < 2) continue;  // a cache alone of its size stays on the GPU whole, with no copy
-    const flyx_state& st = model.states[i];
-    const uint64_t words = (uint64_t(st.head_dim) * uint64_t(bits) + 31) / 32;  // as copy_position_bytes
-    bytes += uint64_t(st.n_kv) * (2 * words * sizeof(uint32_t) + 2 * 2 * sizeof(uint16_t));
-    ++kept;
-  }
+  for (uint64_t b : layers) bytes += b;
   return bytes;
 }
 
-int auto_switch(uint64_t room, uint64_t kv_bytes, uint64_t copy_bytes, int ctx) {
+int auto_switch(uint64_t room, uint64_t kv_bytes, const std::vector<uint64_t>& layers, int ctx, int copy_gpu) {
   if (kv_bytes == 0) return INT32_MAX;
   const uint64_t whole = room / kv_bytes;
   if (ctx <= 0 || whole >= uint64_t(ctx)) return int(std::min<uint64_t>(INT32_MAX, whole));
-  // The copies of the whole context, saturating: more than `room` leaves no position read exactly.
-  const uint64_t copies = copy_bytes > UINT64_MAX / uint64_t(ctx) ? UINT64_MAX : copy_bytes * uint64_t(ctx);
-  return int((room > copies ? room - copies : 0) / kv_bytes);  // below `whole`, itself below ctx
+  // Each copy of the whole context, saturating; the largest first, host memory's first.
+  std::vector<uint64_t> at;
+  at.reserve(layers.size());
+  for (uint64_t b : layers) at.push_back(b > UINT64_MAX / uint64_t(ctx) ? UINT64_MAX : b * uint64_t(ctx));
+  std::sort(at.begin(), at.end(), std::greater<>());
+  size_t kept = copy_gpu >= 0 ? std::min(at.size(), size_t(copy_gpu)) : at.size();
+  auto resident = [&] {
+    uint64_t sum = 0;
+    for (size_t i = at.size() - kept; i < at.size(); ++i) sum = at[i] > UINT64_MAX - sum ? UINT64_MAX : sum + at[i];
+    return sum;
+  };
+  // The GPU keeps the smallest `kept`; where they fill the room, tiered() puts the fewest in host memory that leave
+  // room for the session, and none more where --kv-copy-gpu says how many stay (the load then fits no session).
+  uint64_t on_gpu = resident();
+  while (copy_gpu < 0 && on_gpu > room && kept > 0) {
+    --kept;
+    on_gpu = resident();
+  }
+  return int((room > on_gpu ? room - on_gpu : 0) / kv_bytes);  // below `whole`, itself below ctx
+}
+
+int held_context(uint64_t device, uint64_t host, uint64_t kv_bytes, uint64_t copy_bytes, int ctx) {
+  if (ctx <= 0) return ctx;
+  const uint64_t room = device > UINT64_MAX - host ? UINT64_MAX : device + host;
+  const uint64_t per = kv_bytes > UINT64_MAX - copy_bytes ? UINT64_MAX : kv_bytes + copy_bytes;
+  if (per == 0) return ctx;
+  return int(std::min<uint64_t>(uint64_t(ctx), room / per));
 }
 
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,

@@ -936,14 +936,15 @@ int main(int argc, char** argv) {
   }
 
   // 13. Issue #103: where the context spills, AUTO's switch (auto_from) is the K/V that fits beside the low-bit copies
-  // a plain session of the context keeps on the GPU first, computed from the target alone: the same with every
-  // drafter (gate 4); --kv-copy-gpu and the copy's bits size those copies; --kv-gpu and --kv-method exact keep their
-  // own switch; more free memory never moves it earlier.
+  // a plain session of the context keeps on the GPU first (the fewest in host memory where they fill the room),
+  // computed from the target alone: the same with every drafter (gate 4); --kv-copy-gpu and the copy's bits size those
+  // copies; --kv-gpu and --kv-method exact keep their own switch; with --ctx max or none given, the copies are of the
+  // context the GPU and host memory hold.
   {
     constexpr int kCtx = 4096;
     constexpr uint64_t kRow = 384;  // a position's K/V by the estimate: 4 times its copies (96 bytes)
     auto switch_for = [&](const std::string& drafter, uint64_t room, const std::string& method = "auto",
-                          int kv_gpu = -1, int copy_gpu = -1) {
+                          int kv_gpu = -1, int copy_gpu = -1, int64_t kv_ram = -1, bool ctx_given = false) {
       reset_hooks();
       g_total_vram = 16ull << 30;
       g_target_bytes = 8ull << 30;
@@ -958,6 +959,8 @@ int main(int argc, char** argv) {
       eo.kv_method = method;
       eo.kv_gpu = kv_gpu;
       eo.kv_copy_gpu = copy_gpu;
+      eo.kv_ram = kv_ram;
+      eo.ctx_given = ctx_given;
       Engine e;
       std::string why;
       if (!e.load(model, eo, &why)) {
@@ -979,22 +982,33 @@ int main(int argc, char** argv) {
       check(switch_for(d, room) == none,
             std::string("--drafter ") + d + ": the target's switch, the same as plain decoding's (gate 4)");
     check(switch_for("none", 4096 * kRow) == 4096, "a context that fits whole keeps every position exact: no copies off");
-    check(switch_for("none", room, "auto:3") == int((room - 128 * uint64_t(kCtx)) / kRow) &&
+    check(switch_for("none", room, "auto:3") == int((room - 160 * uint64_t(kCtx)) / kRow) &&
               switch_for("none", room, "auto", -1, 1) == int((room - 48 * uint64_t(kCtx)) / kRow) &&
               switch_for("none", room, "auto", -1, 0) == 4000,
-          "3-bit copies take 128 bytes a position; --kv-copy-gpu 1 one layer's 48, --kv-copy-gpu 0 none on the GPU");
+          "3-bit copies take 160 bytes a position (4 words a head, padded as the backend packs them); --kv-copy-gpu 1 "
+          "one layer's 48, --kv-copy-gpu 0 none on the GPU");
     check(switch_for("none", room, "auto", 1000) == 1000 && switch_for("none", room, "exact") == -1,
           "--kv-gpu 1000 is the switch; --kv-method exact locks none");
+    // The copies of the context fill the room (two layers' of 196,608 bytes): the fewest go to host memory, and the
+    // positions that fit beside the others are read exactly (as plan::tiered places them), not none.
+    const std::vector<uint64_t> layers(2, g_copies / 2);
+    check(switch_for("none", 300000) == plan::auto_switch(300000, kRow, layers, kCtx) &&
+              plan::auto_switch(300000, kRow, layers, kCtx) == 269 && switch_for("none", 100000) == 260 &&
+              switch_for("none", 0) == 0,
+          "copies that fill the room: one in host memory, then both, the K/V beside the rest (269, 260 positions)");
     int last = -1;
     bool monotone = true;
-    for (uint64_t r : {uint64_t(0), uint64_t(100000), uint64_t(393216), uint64_t(500000), room, 4096 * kRow,
-                       uint64_t(1) << 30}) {
+    for (uint64_t r : {g_copies * kCtx, uint64_t(500000), room, 4096 * kRow, uint64_t(1) << 30}) {
       const int s = switch_for("none", r);
       monotone = monotone && s >= last && s >= 0;
       last = s;
     }
-    check(monotone && switch_for("none", 0) == 0,
-          "more free memory never moves the switch earlier; copies that fill the room leave it at the start");
+    check(monotone, "where every copy fits, more free memory never moves the switch earlier");
+    // No --ctx and 100,000 bytes of host memory for K/V: the GPU and host memory hold 3,408 positions with their
+    // copies (plan::held_context), which the GPU holds whole: no switch.  The context given: its copies.
+    check(switch_for("none", room, "auto", -1, -1, 100000) == 4000 &&
+              switch_for("none", room, "auto", -1, -1, 100000, true) == 2976,
+          "--ctx max or none given: the copies of the context the GPU and host memory hold, not of the one asked for");
   }
 
   return flyx::test::finish("elastic_load_test");

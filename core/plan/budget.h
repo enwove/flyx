@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "core/resources/ledger.h"
 #include "flyx/backend_abi.h"
@@ -126,29 +127,46 @@ std::string oom_fix_advice(bool has_others, bool has_drafter);
 // Why the context is no longer (b.ctx_limit) and what would give more, for the load's log; "" when nothing cut it.
 std::string ctx_limit_note(const Budget& b);
 
+// The 32-bit words of a position's low-bit codes of one KV head (K's, and as many of V's), `bits` bits a value, as the
+// CUDA backend packs them (StrataLayout, kernels.cuh): K's pairs in groups of 16 / bits a word, a remainder shared
+// across lanes, V's alike; 0 for bits outside 2 to 4.  3 bits pad: 26 words at head dim 256, 16 at 128, 4 at 32
+// (strata_copy_bytes_cuda holds the two to each other).
+int copy_words(int head_dim, int bits);
+
 // The bytes one position of one layer's low-bit copy (FLYX_KV_STRATA, FLYX_KV_AUTO; `bits` bits) takes, from the
 // target's full-attention K/V caches the copies are made of (not a drafter's, not a sliding window's): K's and V's
-// codes of each KV head in whole 32-bit words, and their binary16 (lo, step) pairs.  The CUDA backend's 2- and 4-bit
-// copies hold exactly this; its 3-bit one pads its words, so there it is a floor.  0: no such cache.
+// codes of each KV head (copy_words a head each), and their binary16 (lo, step) pairs.  The CUDA backend's copies of
+// 2, 3 and 4 bits hold exactly this.  0: no such cache.
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
 
-// The bytes one position of all the low-bit copies a session of `model` keeps on the GPU takes, copy_position_bytes'
-// formula over every cache that has one: the caches in tiers, the target's full-attention K/V of one layer that two or
-// more caches of its row's size share (as the CUDA backend tiers them: not a drafter's, a sliding window's, or sparse
-// attention's, whose indexer reads it), at most `copy_gpu` of them (--kv-copy-gpu; -1: every one).  0 for bits outside
-// 2 to 4.  A backend whose strata kernels do not take the model's attention keeps no copy, and reads every position
-// exactly whatever the switch.
+// Each low-bit copy a session of `model` keeps, its bytes a position (copy_position_bytes' layout), in the order of
+// the model's states: one for each cache in tiers, the target's full-attention K/V of one layer that two or more caches
+// of its row's size share (as the CUDA backend tiers them: not a drafter's, a sliding window's, or sparse attention's,
+// whose indexer reads it).  Empty for bits outside 2 to 4.  A backend whose strata kernels do not take the model's
+// attention keeps no copy, and reads every position exactly whatever the switch.
+std::vector<uint64_t> copy_layers(const flyx_model_desc& model, int bits);
+
+// Their bytes a position together, at most `copy_gpu` of them (--kv-copy-gpu; -1: every one): the smallest, host
+// memory taking the largest first (auto_switch).
 uint64_t copies_position_bytes(const flyx_model_desc& model, int bits, int copy_gpu = -1);
 
 // FLYX_KV_AUTO's switch under automatic placement (Engine::load's auto_from): how many positions of the plain
 // target's K/V (kv_bytes each) `room` bytes of the GPU hold, read exactly.  Where all `ctx` positions fit, as many as
-// fit, past the context: no switch.  Where they do not, the session spills, and keeps its low-bit copies of `ctx`
-// positions (copy_bytes a position, copies_position_bytes) on the GPU before any K/V position (tiered()); the positions
-// read exactly are those that fit beside them, none where the copies fill `room`.  Rows before the switch read every
-// position exactly, those in host memory over the bus every round (Qwen3.8-27B: 33 MB a round for every 1,000 of them,
-// ~1.3 ms on an RTX 5060 Ti's PCIe 5.0 x8): the switch belongs where a plain session's GPU part ends, not past it.
-// INT32_MAX at most; INT32_MAX (no switch) where a position's K/V has no size.
-int auto_switch(uint64_t room, uint64_t kv_bytes, uint64_t copy_bytes, int ctx);
+// fit, past the context: no switch.  Where they do not, the session spills and keeps the low-bit copies of `ctx`
+// positions (`layers`: copy_layers' bytes a position) on the GPU before any K/V position, as tiered() places them: every
+// copy where they fit, else the fewest in host memory that leave room (the largest first: every architecture's
+// copies are of one size), the rest of the room the K/V's; with --kv-copy-gpu N (copy_gpu), N copies on the GPU.  So
+// the switch is where such a session's GPU part ends once its fixed state is counted (which `room` leaves out), and
+// not past it: rows before the switch read every position exactly, those in host memory over the bus every round
+// (Qwen3.8-27B: 33 MB a round for every 1,000 of them, ~1.3 ms on an RTX 5060 Ti's PCIe 5.0 x8).  INT32_MAX at
+// most; INT32_MAX (no switch) where a position's K/V has no size.
+int auto_switch(uint64_t room, uint64_t kv_bytes, const std::vector<uint64_t>& layers, int ctx, int copy_gpu = -1);
+
+// The context the switch sizes the copies at where the load may fit a shorter one than `ctx` (--ctx max, or no
+// --ctx): the longest that `device` bytes of the GPU and `host` bytes of host memory hold with a K/V of kv_bytes and
+// low-bit copies of copy_bytes a position, at most `ctx`; copies of positions no session will have would move the
+// switch earlier for nothing.
+int held_context(uint64_t device, uint64_t host, uint64_t kv_bytes, uint64_t copy_bytes, int ctx);
 
 // Try to fit two sessions at the context and attention precision account() selected for one.
 // The model and workspace are already charged to the ledger.
