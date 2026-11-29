@@ -392,6 +392,22 @@ void drafters_beside_scaled_embedding() {
   }
 }
 
+// Sessions' rounds launch together only on the attention attn_rows runs: a plain block's, not one that reads
+// another block's K/V (kv_shared), whose w_in holds q alone.
+void batched_attention() {
+  AttnBlock a;
+  a.hd = 64;
+  a.scale = 0.125f;  // 1 / sqrt(hd)
+  Block blk = a;
+  flyx_plan p{};
+  p.nodes = {flyx_node{FLYX_NODE_RUN, 0, 0}};
+  p.block = {&blk};
+  require(batch_takes(&p), "a plain attention block's rounds are batched");
+  a.kv_shared = true;
+  blk = a;
+  require(!batch_takes(&p), "an attention block reading another's K/V is not batched");
+}
+
 void staging_width() {
   const size_t limit = kLoadSlotBytes / sizeof(uint16_t);
   require(quant_row_bytes(limit, "matrix") == kLoadSlotBytes, "a BF16 row fits at the limit");
@@ -1254,6 +1270,7 @@ int main() {
     clustered_assistant_head();
     fp8_cache_shapes();
     drafters_beside_scaled_embedding();
+    batched_attention();
     staging_width();
     strata_scratch_rows();
     copy_chunk_plans();
