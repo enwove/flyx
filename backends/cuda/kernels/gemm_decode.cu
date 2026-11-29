@@ -1220,7 +1220,7 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp8(Parts x, int ldk
   }
 }
 
-// The output head in FP8, 1..16 rows, as basalt's decode window product on FP8 rows (window_gemm_sliced.cuh, MIT,
+// The output head in FP8, 1..8 NT rows, as basalt's decode window product on FP8 rows (window_gemm_sliced.cuh, MIT,
 // itself after Infernix's fp8_a16_sliced_k_mma, Apache-2.0): a block owns 16 weight rows over the whole K, its 4 warps
 // each a fixed 64 values of every 256 (warp w: values 64 w .. 64 w + 63 of the group), the warps' sums added in warp
 // order.  Thread (g, c) holds weight rows g and g + 8 and row g of each 8-row tile of the input; in its 64 values it

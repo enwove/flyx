@@ -139,12 +139,13 @@ void make_head_fp8(flyx_bmodel* m) {
   CK(cudaDeviceSynchronize());
 }
 
-// The target's logits for 1..16 rows from a W12 copy of the head (SpecPilot's
-// lossless 12-bit format, gemm_decode.cu): three quarters of the bytes, the
-// same bits (every weight is decoded and compared here; a mismatch keeps the
-// bf16 path).  The bf16 stays: it is the embedding table (tied) and the head
-// of longer passes.  Option head_w12=0 leaves it out; so does a GPU without room
-// for it (device_malloc).
+// The target's logits for a round's 1..16 rows, and the 17..64 of a round of
+// several sessions at once (gemm_w12_rows), from a W12 copy of the head
+// (SpecPilot's lossless 12-bit format, gemm_decode.cu): three quarters of the
+// bytes, the same bits (every weight is decoded and compared here; a mismatch
+// keeps the bf16 path).  The bf16 stays: it is the embedding table (tied) and the
+// head of longer passes.  Option head_w12=0 leaves it out; so does a GPU without
+// room for it (device_malloc).
 void make_head_w12(flyx_bmodel* m) {
   if (!m->opt.kernels.head_w12) return;
   for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
