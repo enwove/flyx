@@ -211,13 +211,15 @@ rules = [
   { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },  # r48 1217 (51.7 us) r64 1179 (53.4 us)
 ]
 
+# The head's: GB/s of its bf16 copy on k_gemm_skinny3_mt and of its W12 copy on k_gemm_w12_mt (`cuda_bench head`), in
+# brackets in the configuration of the defaults' rule (nt 2, unroll 4).
 [[gemm]]  # qwen3.8-27b head, 17..64 rows (a batch's: its copies' three-part kernels, gemm_w12_rows, gemm_skinny3_rows)
 format = "bf16_rows"
 n = 248320
 k = 5120
 rules = [
-  { rows = [17, 32], nt = 4, chunks = 16, unroll = 4 },  # r32 1440 (1260); W12 1239 (909)
-  { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },  # r48 1375 r64 1091 (933 733); W12 955 692 (683 539)
+  { rows = [17, 32], nt = 4, chunks = 16, unroll = 4 },  # r32 1456 (1310); W12 1245 (917)
+  { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },  # r48 1368 r64 1126 (957 753); W12 966 714 (689 556)
 ]
 
 # Qwen3.8-27B's prefill attention over its binary16 cache (24 query heads over 4 KV heads, head dim 256) on
