@@ -16,8 +16,11 @@ namespace flyx::ops {
 // Route one token's router logits [n_experts] to top_k experts.
 // gating_sigmoid: 1 = sigmoid(logits), 0 = softmax(logits).
 // Optional bias shifts selection score only; weights come from unbiased probabilities.
+// Optional expert_scale [n_experts]: each routed weight times its expert's scale, after the normalization and
+// route_scale (Gemma 4's per-expert scale).
 inline void moe_route(const double* logits, const double* bias, int n_experts, int top_k, bool gating_sigmoid,
-                      bool norm_weights, double norm_eps, double route_scale, int32_t* idx_out, double* w_out) {
+                      bool norm_weights, double norm_eps, double route_scale, int32_t* idx_out, double* w_out,
+                      const double* expert_scale = nullptr) {
   std::vector<double> probs(static_cast<size_t>(n_experts));
   if (gating_sigmoid) {
     for (int e = 0; e < n_experts; ++e) probs[size_t(e)] = sigmoid(logits[e]);
@@ -43,7 +46,8 @@ inline void moe_route(const double* logits, const double* bias, int n_experts, i
     sum += w_out[k];
   }
   const double denom = norm_weights ? (sum + norm_eps) : 1.0;
-  for (int k = 0; k < top_k; ++k) w_out[k] = (w_out[k] / denom) * route_scale;
+  for (int k = 0; k < top_k; ++k)
+    w_out[k] = (w_out[k] / denom) * route_scale * (expert_scale ? expert_scale[idx_out[k]] : 1.0);
 }
 
 // Single-row linear against slice `expert` of a 3D weight [E, N, K] stored in float64,

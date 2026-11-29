@@ -931,10 +931,9 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
   std::vector<int32_t> eidx(static_cast<size_t>(K));
   Vec ew(static_cast<size_t>(K)), gu(static_cast<size_t>(2 * I)), act(static_cast<size_t>(I)),
       down_out(static_cast<size_t>(H));
+  const double* expert_scale = B.has_expert_scale ? M->vec(B.expert_scale).data() : nullptr;
   moe_route(r_logits.data(), r_bias, E, K, B.gating != 0, B.norm_weights != 0, B.norm_eps, B.route_scale, eidx.data(),
-            ew.data());
-  if (B.has_expert_scale)  // each routed weight times its expert's scale, after the normalization
-    for (int k = 0; k < K; ++k) ew[size_t(k)] *= M->vec(B.expert_scale)[size_t(eidx[size_t(k)])];
+            ew.data(), expert_scale);
   std::fill_n(dst, H, 0.0);
   for (int k = 0; k < K; ++k) {
     const int e = eidx[size_t(k)];
