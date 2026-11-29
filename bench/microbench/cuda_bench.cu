@@ -15,7 +15,7 @@
 //   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
 //   cuda_bench place KMAX [w12:]NxK...  the 1..16-row GEMMs at 8 placements of a scratch for 16 rows of KMAX values,
 //                          in graphs: bf16 in the table's configuration with the driver's carveout and with skinny_l1,
-//                          a W12 head in every configuration
+//                          a W12 head in every configuration compiled
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
 //   cuda_bench host_read the GPU reading pinned host memory in place, mapped and write-combined
 //   cuda_bench w4a4        NVFP4 prefill GEMMs: bf16 activations against NVFP4 ones (W4A4, sm_120a)
@@ -1842,7 +1842,8 @@ void bench_w12() {
 // a session's are: lay_out), at 8 placements of the scratch 256 KB apart in a 2 MB page, the rows presplit there as a
 // fused producer leaves them (Scratch::plane).  Each shape and row count in its configuration from this GPU's table,
 // timed as graphs of launches over weights past the L2: us a launch, the best, median and worst placement, with the
-// driver's carveout and with skinny_l1.  An output head in W12 (w12:NxK): every configuration, the table's marked.
+// driver's carveout and with skinny_l1.  An output head in W12 (w12:NxK): every configuration the build compiled (a
+// release build: the ones a table gives), the table's marked.
 void bench_place(int argc, char** argv) {
   header();
   const int kmax = argc > 2 ? std::atoi(argv[2]) : 0;
@@ -1889,7 +1890,8 @@ void bench_place(int argc, char** argv) {
     const std::string arg = argv[a];
     const bool w12 = arg.rfind("w12:", 0) == 0;
     int N = 0, K = 0;
-    if (std::sscanf(arg.c_str() + (w12 ? 4 : 0), "%dx%d", &N, &K) != 2 || K > kmax || K % (w12 ? 64 : 32)) {
+    if (std::sscanf(arg.c_str() + (w12 ? 4 : 0), "%dx%d", &N, &K) != 2 || N <= 0 || K <= 0 || K > kmax ||
+        K % (w12 ? 64 : 32)) {
       std::printf("%s: not a shape this scratch takes\n", arg.c_str());
       continue;
     }
@@ -1928,10 +1930,12 @@ void bench_place(int argc, char** argv) {
         const int rows = rows_of[r];
         if (w12) {
           const Launch L{st, &sc, &g_bench_opts};
-          for (int c = 0; c < kSkinnyConfigs; ++c)
+          for (int c = 0; c < kSkinnyConfigs; ++c) {
+            if (!gemm_skinny_cfg_compiled(c, rows, true)) continue;  // its launch would abort
             times[r][c].push_back(graph_us(20, [&](int) {
               gemm_w12_skinny_cfg(c, nullptr, K, head, N, K, y, N, rows, false, L);
             }));
+          }
           continue;
         }
         const int cfg = gemm_config(g_bench_opts.tuning, 0, N, K, rows);
@@ -1956,6 +1960,7 @@ void bench_place(int argc, char** argv) {
       if (w12) {
         const int picked = gemm_config(g_bench_opts.tuning, 2, N, K, rows);
         for (int c = 0; c < kSkinnyConfigs; ++c) {
+          if (times[r][c].empty()) continue;
           const Bf16Config& b = kBf16Configs[c];
           std::printf("w12 %6d x %5d r%-2d cfg%d nt%d w%2d u%2d %s %s\n", N, K, rows, c, b.nt, b.warps, b.unroll,
                       spread(times[r][c]).c_str(), c == picked ? "(the table's)" : "");
