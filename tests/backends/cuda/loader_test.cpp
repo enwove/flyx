@@ -331,6 +331,29 @@ void clustered_assistant_head() {
   require(supported(&m, g, &why), "an assistant head scored whole, of GGML blocks");
 }
 
+// An FP8 cache is refused at load where its kernels do not take the attention's shape, head dim 512 (Gemma 4's global
+// layers) among them, with the shapes an FP8 cache takes.
+void fp8_cache_shapes() {
+  flyx_bmodel m;
+  KvSpec k;
+  k.nkv = 4;
+  k.hd = 512;
+  k.fp8 = true;
+  m.states.kv = {k};
+  AttnBlock a;
+  a.hd = 512;
+  a.rot = 128;
+  a.nh = 16;
+  a.nkv = 4;
+  a.kv = 0;
+  std::string why;
+  require(!supported(&m, a, &why) && why.find("head dim 256 or less") != std::string::npos,
+          "an FP8 cache at head dim 512 is refused with the head dims FP8 caches take");
+  a.hd = m.states.kv[0].hd = 256;
+  a.rot = 64;
+  require(supported(&m, a, &why), "an FP8 cache at head dim 256, 4 query heads a KV head");
+}
+
 void staging_width() {
   const size_t limit = kLoadSlotBytes / sizeof(uint16_t);
   require(quant_row_bytes(limit, "matrix") == kLoadSlotBytes, "a BF16 row fits at the limit");
@@ -1191,6 +1214,7 @@ int main() {
     scratch_planes();
     drafter_dimensions();
     clustered_assistant_head();
+    fp8_cache_shapes();
     staging_width();
     strata_scratch_rows();
     copy_chunk_plans();
