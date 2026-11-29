@@ -139,8 +139,9 @@ struct KernelOptions {
                               // default (gemm_tuning_pdl) unless option pdl says
   bool head_cert = true;      // greedy rounds choose with the certified head
   bool gdn_round = true;      // a GDN layer's round in one kernel (up to 8 rows)
-  bool seq_batch = true;      // a round of several sessions: each session's GDN mixer, attention (where it reads its
-                              // K/V on the device) and lockstep draft steps' own kernels in one launch for all of them
+  bool seq_batch = true;      // a round of several sessions: each session's GDN mixer (where every session's rows
+                              // fit gdn_round; past 16 rows those that do), attention (where it reads its K/V on the
+                              // device) and lockstep draft steps' own kernels in one launch for all of them
                               // (gdn_round_seqs, attention_seqs, mtp_gather_seqs, ...); the same bits as a launch a
                               // session
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled

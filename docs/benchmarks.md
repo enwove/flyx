@@ -470,10 +470,11 @@ Greedy, every flyx reply is its plain decoding's, alone and eight at a time. fly
 of 4 for 10 steps, best first greedy; sampled, the candidates scored by how likely each is the target's choice, [tree
 verification](design/tree-verification.md)) and prompt-lookup rounds; eight sessions' rounds are batched up to 64 rows
 (`wide`; in batches of 16 rows, `wide=0`, 315.4 tok/s at T = 0), the chains drafted in lockstep, trees alone, a session
-past the first adding what the engine timed at load (0.11 and 0.25 ms in two loads): each session's GDN mixer and
-attention, and each lockstep draft step's own kernels, one launch for all the sessions (`seq_batch`), the head over all
-the batch's rows at once (the certified head greedy, its W12 copy sampled), the GEMMs of 17..64 rows on the bf16 rows
-their fused producers write where they have them. Its bf16 GEMMs of rounds take their inputs rounded once to bf16
+past the first adding what the engine timed at load (0.11 and 0.25 ms in two loads): each session's GDN mixer (where
+every session's rows fit `gdn_round`: 8 at most) and attention, and each lockstep draft step's own kernels, one launch
+for all the sessions (`seq_batch`), the head over all the batch's rows at once (the certified head greedy, its W12 copy
+sampled), the GEMMs of 17..64 rows on the bf16 rows their fused producers write where they have them. Its bf16 GEMMs
+of rounds take their inputs rounded once to bf16
 (against three bf16 parts: KL 0.00010, GSM8K 95.22% against 95.15%, [numerics](design/numerics.md)), its head three bf16
 parts at every row count; most of its GEMMs of 5120 columns split a column tile's chunks among four blocks at 9..16 rows
 (the mlp down from 5 rows: 1365 GB/s at 16), its GEMMs of 17..64 rows read each span of weights once for up to four
