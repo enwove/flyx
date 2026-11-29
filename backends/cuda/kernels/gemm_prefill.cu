@@ -4,6 +4,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -472,73 +477,117 @@ void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, c
 // a stage reads 128 bytes of a weight row, not 64, and a short pass streams its
 // weights at up to 1.4 TB/s there (12B's down projection at 24 rows: 155 -> 96
 // us), faster than 4-8 (tc_auto_config).
-template <bool FP4, int WN, int WM, int ST, bool GLU, int BN, int BK = kTcBK>
-void launch_tc_cfg(const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
-                   float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu, int act) {
-  constexpr int BM = 64 * WM;
-  using Smem = TcSmem<FP4, BM, BN, ST, BK>;
-  auto* const kernel = k_gemm_tc<FP4, WN, WM, ST, GLU, BN, false, BK>;
-  static const bool attr = set_dynamic_smem(kernel, sizeof(Smem), true);
-  (void)attr;
-  const dim3 grid(ceil_div(M, BM), ceil_div(N, BN));
-  kernel<<<grid, 32 * WM * WN, sizeof(Smem), st>>>(a, K, W, Q, S, RS, N, K, y, ldy, M, accumulate, glu, act, TcGroup{});
+namespace {
+// Those configurations by number (kTcConfigs), each one's kernel: WN x WM warps of 64 x (BN / WN) (a block tile of
+// 64 WM x BN), ST stages, k-tiles of BK.  k32: where k-tiles of 64 cannot be (NVFP4 weights, K % 64 != 0), the
+// configuration in k-tiles of 32 one runs as (its block tile, the same bits).
+struct TcTile {
+  int wn, wm, st, bn, bk, k32;
+};
+constexpr TcTile kTcTiles[kTcConfigs] = {
+    {4, 1, 2, 128, 32, 0}, {4, 2, 3, 128, 32, 1}, {4, 1, 2, 64, 32, 2},  {2, 1, 2, 32, 32, 3},
+    {2, 1, 6, 32, 32, 4},  {4, 1, 4, 64, 32, 5},  {4, 1, 4, 128, 32, 6}, {2, 2, 6, 32, 32, 7},
+    {4, 2, 4, 64, 32, 8},  {4, 1, 3, 64, 64, 5},  {2, 1, 4, 32, 64, 4},  {4, 1, 2, 128, 64, 6}};
+
+// f(std::integral_constant<int, c>{}) for the configuration c that configuration C runs as: C, or its k32 where its
+// k-tiles of 64 cannot be.
+template <int C, bool FP4, class F>
+void tc_run(int K, F& f) {
+  constexpr TcTile t = kTcTiles[C];
+  if constexpr (t.bk == kTcBK) {
+    f(std::integral_constant<int, C>{});
+  } else {
+    if constexpr (!FP4) {
+      if (K % t.bk == 0) return f(std::integral_constant<int, C>{});
+    }
+    f(std::integral_constant<int, t.k32>{});
+  }
+}
+// The same for the configuration numbered cfg (outside kTcConfigs: 0), the one place a number becomes a kernel's
+// template arguments.
+template <bool FP4, class F, int... C>
+void tc_dispatch(int cfg, int K, F& f, std::integer_sequence<int, C...>) {
+  if (!((cfg == C && (tc_run<C, FP4>(K, f), true)) || ...)) tc_run<0, FP4>(K, f);
+}
+template <bool FP4, class F>
+void tc_dispatch(int cfg, int K, F&& f) {
+  tc_dispatch<FP4>(cfg, K, f, std::make_integer_sequence<int, kTcConfigs>{});
 }
 
-// The experts' GEMMs of a pass on bf16 tensor cores (k_gemm_tc's tiles of 64 rows, GRP): bf16 rows a [..][lda], the
-// tasks of grp (kTcExpertRows rows each, max_tiles of them at most), y's rows the pairs'.
-template <int WN, int ST, int BN, int BK = kTcBK>
-void launch_tc_experts(const bf16* a, int lda, const bf16* W, int N, int K, float* y, int ldy, const TcGroup& grp,
-                       int max_tiles, cudaStream_t st) {
-  static_assert(kTcExpertRows == 64, "the tile's rows");
-  using Smem = TcSmem<false, 64, BN, ST, BK>;
-  auto* const kernel = k_gemm_tc<false, WN, 1, ST, false, BN, true, BK>;
+// kMoeBf16PassConfigs (kernels.cuh): every configuration whose block tile has 64 rows, a task's.
+constexpr bool moe_bf16_pass_configs_listed() {
+  int listed = 0, tiles_of_64 = 0;
+  for (const int c : kMoeBf16PassConfigs) listed += c >= 0 && c < kTcConfigs && kTcTiles[c].wm == 1;
+  for (const TcTile& t : kTcTiles) tiles_of_64 += t.wm == 1;
+  return listed == tiles_of_64 && listed == int(std::size(kMoeBf16PassConfigs));
+}
+static_assert(moe_bf16_pass_configs_listed(), "kMoeBf16PassConfigs: the configurations of 64-row block tiles");
+}  // namespace
+
+// Configuration C on bf16 rows a [M][K].
+template <bool FP4, bool GLU, int C>
+void launch_tc_cfg(const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
+                   float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu, int act) {
+  constexpr TcTile t = kTcTiles[C];
+  constexpr int BM = 64 * t.wm;
+  using Smem = TcSmem<FP4, BM, t.bn, t.st, t.bk>;
+  auto* const kernel = k_gemm_tc<FP4, t.wn, t.wm, t.st, GLU, t.bn, false, t.bk>;
   static const bool attr = set_dynamic_smem(kernel, sizeof(Smem), true);
   (void)attr;
-  kernel<<<dim3(max_tiles, ceil_div(N, BN)), 32 * WN, sizeof(Smem), st>>>(
-      a, lda, W, nullptr, nullptr, nullptr, N, K, y, ldy, kTcExpertRows, 0, nullptr, 0, grp);
+  const dim3 grid(ceil_div(M, BM), ceil_div(N, t.bn));
+  kernel<<<grid, 32 * t.wm * t.wn, sizeof(Smem), st>>>(a, K, W, Q, S, RS, N, K, y, ldy, M, accumulate, glu, act,
+                                                       TcGroup{});
+}
+
+// The experts' GEMMs of a pass on configuration C (GRP: a block a task of kMoeBf16PassRows rows, its block tile's).
+template <int C>
+void launch_moe_bf16_pass(const bf16* xa, const bf16* W, int N, int K, float* out, int ld_out, const TcGroup& grp,
+                          int max_tiles, cudaStream_t st) {
+  constexpr TcTile t = kTcTiles[C];
+  static_assert(64 * t.wm == kMoeBf16PassRows, "a task: a block tile's rows");
+  using Smem = TcSmem<false, 64 * t.wm, t.bn, t.st, t.bk>;
+  auto* const kernel = k_gemm_tc<false, t.wn, t.wm, t.st, false, t.bn, true, t.bk>;
+  static const bool attr = set_dynamic_smem(kernel, sizeof(Smem), true);
+  (void)attr;
+  kernel<<<dim3(max_tiles, ceil_div(N, t.bn)), 32 * t.wm * t.wn, sizeof(Smem), st>>>(
+      xa, K, W, nullptr, nullptr, nullptr, N, K, out, ld_out, kMoeBf16PassRows, 0, nullptr, 0, grp);
 }
 
 // A row of K values starts and ends on k_gemm_tc's 16-byte loads where K % 32 == 0, the dense prefill GEMM's rule
 // (gemm.cu's tc_fits).
-bool gemm_tc_experts_takes(int K) { return K > 0 && K % 32 == 0; }
+bool moe_bf16_pass_takes(int K) { return K > 0 && K % 32 == 0; }
 
-void gemm_tc_experts(const bf16* a, int lda, const bf16* W, int N, int K, float* y, int ldy, const MoeTask* tasks,
-                     const int* n_tasks, const int* pairs, int top_k, bool down, const float* rs, int max_tiles,
-                     cudaStream_t st, int cfg) {
-  TcGroup grp;
-  grp.tasks = tasks;
-  grp.n_tasks = n_tasks;
-  grp.pairs = pairs;
-  grp.rs = rs;
-  grp.top_k = top_k;
-  grp.down = down ? 1 : 0;
+void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int K, const MoeScratch& sc, int max_tiles,
+                   int top_k, float* out, int ld_out, const Launch& L) {
   // By default 64 x 128 in k-tiles of 64 (RTX PRO 6000, 26B-A4B's experts in passes of 100 to 4096 rows: within 2%
   // of the best configuration at every count, 35-40% under the k-tiles of 32 at 100 rows, 20-30% at 4096).
-  switch (cfg < 0 ? 4 : cfg) {
-    case 1: launch_tc_experts<4, 4, 128>(a, lda, W, N, K, y, ldy, grp, max_tiles, st); break;
-    case 2: launch_tc_experts<4, 4, 64>(a, lda, W, N, K, y, ldy, grp, max_tiles, st); break;
-    case 3: launch_tc_experts<2, 6, 32>(a, lda, W, N, K, y, ldy, grp, max_tiles, st); break;
-    case 4:  // k-tiles of 64 where K allows (else configuration 1's tiles: the same bits)
-      if (K % 64 == 0) launch_tc_experts<4, 2, 128, 64>(a, lda, W, N, K, y, ldy, grp, max_tiles, st);
-      else launch_tc_experts<4, 4, 128>(a, lda, W, N, K, y, ldy, grp, max_tiles, st);
-      break;
-    case 5:
-      if (K % 64 == 0) launch_tc_experts<4, 3, 64, 64>(a, lda, W, N, K, y, ldy, grp, max_tiles, st);
-      else launch_tc_experts<4, 4, 64>(a, lda, W, N, K, y, ldy, grp, max_tiles, st);
-      break;
-    default: launch_tc_experts<4, 2, 128>(a, lda, W, N, K, y, ldy, grp, max_tiles, st); break;
-  }
+  const int cfg = opts(L).moe_tc < 0 ? 11 : opts(L).moe_tc;
+  if (std::find(std::begin(kMoeBf16PassConfigs), std::end(kMoeBf16PassConfigs), cfg) == std::end(kMoeBf16PassConfigs))
+    throw std::invalid_argument("moe_bf16_pass: configuration " + std::to_string(cfg) +
+                                " is not one of kMoeBf16PassConfigs (64-row block tiles)");
+  TcGroup grp;
+  grp.tasks = sc.tasks;
+  grp.n_tasks = sc.n_tasks;
+  grp.pairs = sc.pairs;
+  grp.rs = W.rs;
+  grp.top_k = top_k;
+  grp.down = is_down ? 1 : 0;
+  tc_dispatch<false>(cfg, K, [&](auto c) {
+    constexpr int C = decltype(c)::value;
+    if constexpr (kTcTiles[C].wm == 1) launch_moe_bf16_pass<C>(xa, W.w, N, K, out, ld_out, grp, max_tiles, L.st);
+  });
 }
 
-// The blocks of a configuration an SM holds (its threads, registers and shared memory).
-template <bool FP4, int WN, int WM, int ST, bool GLU, int BN, int BK = kTcBK>
+// The blocks of configuration C an SM holds (its threads, registers and shared memory).
+template <bool FP4, bool GLU, int C>
 int tc_blocks_per_sm() {
   static const int n = [] {
-    using Smem = TcSmem<FP4, 64 * WM, BN, ST, BK>;
-    auto* const kernel = k_gemm_tc<FP4, WN, WM, ST, GLU, BN, false, BK>;
+    constexpr TcTile t = kTcTiles[C];
+    using Smem = TcSmem<FP4, 64 * t.wm, t.bn, t.st, t.bk>;
+    auto* const kernel = k_gemm_tc<FP4, t.wn, t.wm, t.st, GLU, t.bn, false, t.bk>;
     set_dynamic_smem(kernel, sizeof(Smem), true);
     int b = 0;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, kernel, 32 * WM * WN, sizeof(Smem));
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, kernel, 32 * t.wm * t.wn, sizeof(Smem));
     return std::max(b, 1);
   }();
   return n;
@@ -547,6 +596,11 @@ int tc_blocks_per_sm() {
 struct TcCand {
   int cfg, bm, bn, per_sm;
 };
+// Configuration C as a candidate: its block tile and the blocks of it an SM holds.
+template <bool FP4, bool GLU, int C>
+TcCand tc_cand() {
+  return {C, 64 * kTcTiles[C].wm, kTcTiles[C].bn, tc_blocks_per_sm<FP4, GLU, C>()};
+}
 // Of the candidates, the one whose tiles cover the most SMs up to `cover` blocks, then of the fewest waves, then the
 // first.
 int tc_pick(const TcCand* c, int n, int M, int N, int64_t sms, double cover) {
@@ -585,9 +639,7 @@ int tc_auto_config(int M, int N, int K) {
   const int64_t sms = device_sm_count();
   if constexpr (!FP4) {
     if (M <= 256 && K % 64 == 0) {
-      const TcCand cands[] = {{11, 64, 128, tc_blocks_per_sm<FP4, 4, 1, 2, GLU, 128, 64>()},
-                              {9, 64, 64, tc_blocks_per_sm<FP4, 4, 1, 3, GLU, 64, 64>()},
-                              {10, 64, 32, tc_blocks_per_sm<FP4, 2, 1, 4, GLU, 32, 64>()}};
+      const TcCand cands[] = {tc_cand<FP4, GLU, 11>(), tc_cand<FP4, GLU, 9>(), tc_cand<FP4, GLU, 10>()};
       return tc_pick(cands, 3, M, N, sms, 0.5);
     }
   }
@@ -602,39 +654,9 @@ int tc_auto_config(int M, int N, int K) {
 template <bool FP4, bool GLU>
 void launch_tc_glu(int cfg, const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N,
                    int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu, int act = 0) {
-  switch (cfg < 0 ? tc_auto_config<FP4, GLU>(M, N, K) : cfg) {
-    case 1: launch_tc_cfg<FP4, 4, 2, 3, GLU, 128>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act); break;
-    case 2: launch_tc_cfg<FP4, 4, 1, 2, GLU, 64>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act); break;
-    case 3: launch_tc_cfg<FP4, 2, 1, 2, GLU, 32>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act); break;
-    case 4: launch_tc_cfg<FP4, 2, 1, 6, GLU, 32>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act); break;
-    case 5: launch_tc_cfg<FP4, 4, 1, 4, GLU, 64>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act); break;
-    case 6: launch_tc_cfg<FP4, 4, 1, 4, GLU, 128>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act); break;
-    case 7: launch_tc_cfg<FP4, 2, 2, 6, GLU, 32>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act); break;
-    case 8: launch_tc_cfg<FP4, 4, 2, 4, GLU, 64>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act); break;
-    // k-tiles of 64: bf16 weights, K % 64 == 0 (else their k-tiles of 32: the same bits)
-    case 9:
-      if constexpr (!FP4) if (K % 64 == 0) {
-        launch_tc_cfg<FP4, 4, 1, 3, GLU, 64, 64>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act);
-        break;
-      }
-      launch_tc_cfg<FP4, 4, 1, 4, GLU, 64>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act);
-      break;
-    case 10:
-      if constexpr (!FP4) if (K % 64 == 0) {
-        launch_tc_cfg<FP4, 2, 1, 4, GLU, 32, 64>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act);
-        break;
-      }
-      launch_tc_cfg<FP4, 2, 1, 6, GLU, 32>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act);
-      break;
-    case 11:
-      if constexpr (!FP4) if (K % 64 == 0) {
-        launch_tc_cfg<FP4, 4, 1, 2, GLU, 128, 64>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act);
-        break;
-      }
-      launch_tc_cfg<FP4, 4, 1, 4, GLU, 128>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act);
-      break;
-    default: launch_tc_cfg<FP4, 4, 1, 2, GLU, 128>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act); break;
-  }
+  tc_dispatch<FP4>(cfg < 0 ? tc_auto_config<FP4, GLU>(M, N, K) : cfg, K, [&](auto c) {
+    launch_tc_cfg<FP4, GLU, decltype(c)::value>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act);
+  });
 }
 
 template <bool FP4>

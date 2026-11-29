@@ -2085,7 +2085,7 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
   // as a dense bf16 weight's: the rows rounded once to bf16, gate | up from them (into the down buffer, free until
   // moe_down, where the activation is fused), then the activation (RTX PRO 6000, 26B-A4B's BF16 experts, a
   // 200K-token prompt: 129 -> 23 s in all).
-  if (pass && gemm_tc_experts_takes(K) && sc->bf16_a && sc->stage_elems >= size_t(std::min(rows, chunk)) * size_t(K) &&
+  if (pass && moe_bf16_pass_takes(K) && sc->bf16_a && sc->stage_elems >= size_t(std::min(rows, chunk)) * size_t(K) &&
       (!fuse_act || sc->down_buf)) {
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
@@ -2094,10 +2094,10 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
       float* oc = out + size_t(r0) * top_k * ld_out;
       float* raw = fuse_act ? sc->down_buf : oc;
       rows_to_bf16(x + size_t(r0) * ldx, ldx, rc, K, sc->bf16_a, st);
-      group_tasks(ec, M, W.n_experts, kTcExpertRows, sc, st);
-      grouped = rc == rows ? kTcExpertRows : 0;
-      gemm_tc_experts(sc->bf16_a, K, W.w, W.N, K, raw, fuse_act ? W.N : ld_out, sc->tasks, sc->n_tasks, sc->pairs,
-                      top_k, false, W.rs, max_work_tiles(M, W.n_experts, kTcExpertRows), st, opts(L).moe_tc);
+      group_tasks(ec, M, W.n_experts, kMoeBf16PassRows, sc, st);
+      grouped = rc == rows ? kMoeBf16PassRows : 0;
+      moe_bf16_pass(false, sc->bf16_a, W, W.N, K, *sc, max_work_tiles(M, W.n_experts, kMoeBf16PassRows), top_k, raw,
+                    fuse_act ? W.N : ld_out, L);
       if (fuse_act) moe_act_rows(raw, W.N, I, mact, ec, oc, ld_out, M, st);
     }
     return grouped;
@@ -2279,15 +2279,16 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
     return false;
   }
   const int chunk = std::max(1, sc->chunk_rows);
-  if (pass && gemm_tc_experts_takes(K) && sc->bf16_a &&
+  if (pass && moe_bf16_pass_takes(K) && sc->bf16_a &&
       sc->stage_elems >= size_t(std::min(rows, chunk)) * size_t(top_k) * size_t(K)) {  // as moe_gate_up's
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
       const int* ec = eidx + size_t(r0) * top_k;
       rows_to_bf16(act + size_t(r0) * top_k * ld_act, ld_act, M, K, sc->bf16_a, st);
-      if (rc != rows || !tiles_serve(grouped, kTcExpertRows, rc)) group_tasks(ec, M, W.n_experts, kTcExpertRows, sc, st);
-      gemm_tc_experts(sc->bf16_a, K, W.w, H, K, sc->down_buf, H, sc->tasks, sc->n_tasks, sc->pairs, top_k, true, W.rs,
-                      max_work_tiles(M, W.n_experts, kTcExpertRows), st, opts(L).moe_tc);
+      if (rc != rows || !tiles_serve(grouped, kMoeBf16PassRows, rc))
+        group_tasks(ec, M, W.n_experts, kMoeBf16PassRows, sc, st);
+      moe_bf16_pass(true, sc->bf16_a, W, H, K, *sc, max_work_tiles(M, W.n_experts, kMoeBf16PassRows), top_k,
+                    sc->down_buf, H, L);
       k_moe_weighted_sum<<<dim3(ceil_div(H, 256), rc), 256, 0, st>>>(sc->down_buf, ew + size_t(r0) * top_k, top_k, H,
                                                                      out + size_t(r0) * ld_out, ld_out, int(accumulate),
                                                                      ec, bias);

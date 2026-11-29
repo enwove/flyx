@@ -1895,7 +1895,7 @@ void test_moe_dp4a_variants() {
 
 // BF16 experts whose rows do not all start on 16 bytes and whose widths end inside a load (K of 100 and 52): the
 // one-value loads sum as the 16-byte ones do; a round of 5 rows and a prefill pass of 37 (whose widths keep it off the
-// tensor cores, gemm_tc_experts_takes, though its scratch holds the bf16 rows they would take) against float64, and
+// tensor cores, moe_bf16_pass_takes, though its scratch holds the bf16 rows they would take) against float64, and
 // each row alone as in a grouped pass, bit for bit.
 void test_moe_bf16_unaligned() {
   const int P = 37, E = 4, top_k = 2, H = 100, I = 52;
@@ -2246,7 +2246,7 @@ void test_inkling2_moe() {
       // every configuration of the experts' GEMMs (tiles, stages, k-tiles of 32 or 64) gives the pass's bits
       float* d_act_c = dev<float>(size_t(R) * top_k * I);
       float* d_y_c = dev<float>(size_t(R) * H);
-      for (int c = 0; c < kTcExpertConfigs; ++c) {
+      for (const int c : kMoeBf16PassConfigs) {
         KernelOptions oc = TL.opt ? *TL.opt : KernelOptions{};
         oc.moe_tc = c;
         Launch Lc = TL;

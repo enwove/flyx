@@ -121,7 +121,8 @@ struct KernelOptions {
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
                               // (gemm_blocks_staged_runs)
   bool round_glu = true;      // a round's SwiGLU in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
-  int moe_tc = -1;            // measurement: bf16 experts' prefill GEMMs in this of kTcExpertConfigs (-1: the pass's)
+  int moe_tc = -1;            // measurement: bf16 experts' prefill GEMMs on this of kMoeBf16PassConfigs (kTcConfigs
+                              // numbers; -1: moe_bf16_pass's default, 11)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
                               // configuration (moe_dp4a_name); -1: the tables' rules (moe_gate_up_dp4a)
   bool side_stream = true;    // a round's narrow GEMMs of a stack on the launch's side stream (gemm_blocks_staged_runs)
@@ -2151,18 +2152,6 @@ struct MoeAct {
 // rows (r: a row and one of its experts, eidx[r]) of gate | up [2 I] -> act's activation [I].
 void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const int* eidx, float* out, int ld_out,
                   int rows, cudaStream_t st);
-// bf16 experts' GEMMs in a prefill pass on bf16 tensor cores (gemm_prefill.cu, k_gemm_tc's tiles): bf16 rows a
-// [..][lda] (gathered: a pair's row, or with !down its token's), bf16 W [n_experts][N][K], y [pair][ldy] (columns
-// N) times rs[expert] (null: 1), over the tasks group_tasks made of kTcExpertRows rows.
-// cfg: one of kTcExpertConfigs (64 rows by 128 columns in 2 or 4 stages, 64 in 4, 32 in 6; 128 and 64 in k-tiles of
-// 64 where K % 64 == 0: the same bits), -1 the default (4: 128 columns in k-tiles of 64).
-// gemm_tc_experts_takes: whether they take rows of K values (their 16-byte loads); other widths keep the CUDA-core
-// kernels.
-constexpr int kTcExpertRows = 64, kTcExpertConfigs = 6;
-bool gemm_tc_experts_takes(int K);
-void gemm_tc_experts(const bf16* a, int lda, const bf16* W, int N, int K, float* y, int ldy, const MoeTask* tasks,
-                     const int* n_tasks, const int* pairs, int top_k, bool down, const float* rs, int max_tiles,
-                     cudaStream_t st, int cfg = -1);
 // The staged packed expert dp4a GEMMs' configurations (variants/candidates.toml, moe_dp4a), all with the same bits:
 // output columns a warp (gate/up pairs where the activation is fused) and K/32 units a lane has in flight; columns 0
 // and units 0, the original tiles, which every block type compiles (kMoeDp4aTypes compile the others).  _name:
@@ -2266,6 +2255,18 @@ MoeTaskPlan moe_mxfp4_bf16_pass_plan(int pairs, int n_experts, int rows);
 // pairs' count, or moe_mxfp4_bf16_pass_plan's two classes' caps where those are more (MoeScratch::tasks' room).
 int moe_task_room(int pairs, int n_experts, int rows);
 int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts);
+// BF16 experts in a prefill pass (more than FLYX_MAX_ROWS rows, not a round) on bf16 tensor cores (gemm_prefill.cu,
+// k_gemm_tc's tiles): the rows xa in bf16 [..][K] (is_down: a pair's row, else its token's), W's weights
+// [n_experts][N][K], out [pair][ld_out] (N columns) times W.rs[expert] (null: 1), over the tasks sc holds (grouped
+// kMoeBf16PassRows rows a task, max_tiles of them at most).  A row's sums are the same MMAs in any pass and on every
+// configuration of kMoeBf16PassConfigs (those of kTcConfigs with block tiles of 64 rows; KernelOptions::moe_tc, by
+// default 11: 64 x 128 in k-tiles of 64).  moe_bf16_pass_takes: whether they take rows of K values (their 16-byte
+// loads); other widths keep the CUDA-core kernels.
+constexpr int kMoeBf16PassRows = 64;
+inline constexpr int kMoeBf16PassConfigs[] = {0, 2, 3, 4, 5, 6, 9, 10, 11};
+bool moe_bf16_pass_takes(int K);
+void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int K, const MoeScratch& sc, int max_tiles,
+                   int top_k, float* out, int ld_out, const Launch& L);
 // Weighted down-projection: out[r, n] (=|+=) sum_{k=0..top_k-1} ew[r, k] * (down_{eidx[r, k]}(act[r * top_k + k])[n]
 // + bias[eidx[r, k], n]) (bias [E, H], null: none).
 // act_bf16 (with moe_round_bf16_down): its input [rows*top_k, K] in bf16 already, read in place of act.

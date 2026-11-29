@@ -663,9 +663,11 @@ void bench_moe_prefill(int argc, char** argv) {
   std::printf("%s experts (E %d, top %d, H %d, I %d): gate|up %s fused, down %s\n"
               "   rows   gate|up us  TOPS     down us  TOPS\n", gptoss ? "gpt-oss-20b" : "Gemma 4 26B-A4B", E, top, H, I,
               bf ? "BF16" : block_type_name(gu_type), bf ? "BF16" : block_type_name(dn_type));
+  std::vector<int> configs = {-1};  // the default; bf16 experts: then every configuration of their GEMMs
+  if (bf) configs.insert(configs.end(), std::begin(kMoeBf16PassConfigs), std::end(kMoeBf16PassConfigs));
   for (int rows : list)
-    for (int c = bf ? -1 : -2; c < (bf ? kTcExpertConfigs : -1); ++c) {  // bf16: the default, then every configuration
-      g_bench_opts.moe_tc = std::max(c, -1);
+    for (const int c : configs) {
+      g_bench_opts.moe_tc = c;
       const double pairs = double(rows) * top;
       const double gu_ms = time_ms([&] {
         moe_gate_up(x, H, Wgu, eidx, rows, top, I, H, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, act, I, &sc, launch);

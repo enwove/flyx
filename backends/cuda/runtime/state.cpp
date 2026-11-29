@@ -314,7 +314,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     // expert is MXFP4 (gpt-oss), whose kernels give a row the same bits at any rows an expert gets
     // (moe_mxfp4_mxfp8_pass, moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass): each expert's weights read once a pass, not
     // once every 256 rows.
-    // The same for GGML blocks of other types (moe_blocks_q8_wide) and bf16 experts (gemm_tc_experts): 26B-A4B's
+    // The same for GGML blocks of other types (moe_blocks_q8_wide) and bf16 experts (moe_bf16_pass): 26B-A4B's
     // 200K-token prompt on an RTX PRO 6000, its experts 30 -> 21 s; the staged rows grow with the chunk (passes of
     // 4096 rows: 46 MB, from 3).  NVFP4 experts keep chunks of 256.
     const int chunk = n.moe_mxfp4 || n.moe_pass ? R : std::min(R, 256);
