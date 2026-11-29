@@ -574,6 +574,187 @@ void test_capacity_parity(const char* model) {
   check(request_capacity(e, rq) == 7168, "prewarm crosses the tier boundary with the engine reply default");
 }
 
+int g_replay_miss_calls = 0;
+int hook_replay_head_miss(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (!g) return g_cpu->replay_head(p, s, nullptr);
+  ++g_replay_miss_calls;
+  return 1;  // ABI 58: pre-head vector unavailable; caller must fall back to prefill
+}
+const char* hook_stale_last_error() { return "stale unrelated error"; }
+
+void test_replay_head_miss_falls_back(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  g_replay_miss_calls = 0;
+  auto delegated = *cpu;
+  delegated.replay_head = hook_replay_head_miss;
+  delegated.last_error = hook_stale_last_error;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 128;
+  eo.speculative = false;
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    check(false, "load engine for replay_head miss fallback: " + err);
+    return;
+  }
+  Session s(&engine), fresh(&engine);
+  if (!s.init(&err) || !fresh.init(&err)) {
+    check(false, "session init: " + err);
+    return;
+  }
+  const auto p = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
+  auto run = [&](Session& sess, const SamplingParams& sp, GenerateResult* out_res, std::vector<int>* passes) {
+    GenerateRequest rq;
+    rq.prompt = p;
+    rq.max_new_tokens = 8;
+    rq.ignore_eos = true;
+    rq.sampling = sp;
+    if (passes) {
+      passes->clear();
+      rq.on_prefill = [passes](int done, int) { passes->push_back(done); };
+    }
+    std::vector<int32_t> toks;
+    std::string gerr;
+    const int rc = generate(sess, rq,
+                            [&](std::string_view, const int32_t* t, int nt) {
+                              toks.insert(toks.end(), t, t + nt);
+                              return true;
+                            },
+                            out_res, &gerr);
+    check(rc == 0, "replay_head miss fallback generate: " + gerr);
+    return toks;
+  };
+  GenerateResult r1, r2, rf;
+  std::vector<int> passes;
+  run(s, SamplingParams{}, &r1, nullptr);
+  const SamplingParams sp{0.9f, 0.9f, 16, 4242};
+  const auto got = run(s, sp, &r2, &passes);
+  const auto want = run(fresh, sp, &rf, nullptr);
+  check(g_replay_miss_calls == 1 && r2.usage.reused_tokens < int(p.size()) && !passes.empty() &&
+            passes.front() == r2.usage.reused_tokens && passes.back() == int(p.size()) && got == want,
+        "replay_head returning 1 falls back cleanly to normal prefill and matches fresh (calls=" +
+            std::to_string(g_replay_miss_calls) + ", reused=" + std::to_string(r2.usage.reused_tokens) + "/" +
+            std::to_string(p.size()) + ")");
+}
+
+int g_unaligned_ck_calls = 0;
+int g_unaligned_pos = 0;
+int hook_unaligned_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  const int rc = g_cpu->prefill(p, s, t, n, g);
+  if (rc == 0) g_unaligned_pos += n;
+  return rc;
+}
+int hook_unaligned_rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
+  const int rc = g_cpu->rewind(s, pos, anchor);
+  if (rc == 1) g_unaligned_pos = pos;
+  else if (rc == 0) g_unaligned_pos = 0;
+  return rc;
+}
+int hook_unaligned_restore(flyx_seq* s, int32_t c, int32_t anchor) {
+  const int rc = g_cpu->restore(s, c, anchor);
+  if (rc >= 0) g_unaligned_pos = rc;
+  return rc;
+}
+int hook_unaligned_checkpoint(flyx_seq* s, int32_t c) {
+  ++g_unaligned_ck_calls;
+  if (g_unaligned_pos % 16 != 0) return -1;  // aligned-only backend refuses unaligned checkpoint
+  return g_cpu->checkpoint(s, c);
+}
+
+void test_unaligned_prompt_end_replay(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  g_unaligned_ck_calls = 0;
+  g_unaligned_pos = 0;
+  auto delegated = *cpu;
+  delegated.prefill_align = [](flyx_bmodel*) -> int32_t { return 16; };
+  delegated.prefill = hook_unaligned_prefill;
+  delegated.rewind = hook_unaligned_rewind;
+  delegated.restore = hook_unaligned_restore;
+  delegated.checkpoint = hook_unaligned_checkpoint;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 128;
+  eo.prefill_chunk = 16;
+  eo.speculative = false;
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    check(false, "load engine for unaligned prompt-end replay: " + err);
+    return;
+  }
+  check(engine.prefill_align() == 16, "delegated prefill_align is 16");
+  const int align = engine.prefill_align();
+  const int n_u = 2 * align + 5;               // 37: non-aligned
+  const int aligned_ck = n_u / align * align;  // 32
+  std::vector<int32_t> pu;
+  const auto seed = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
+  for (int i = 0; i < n_u; ++i) pu.push_back(seed[size_t(i) % seed.size()]);
+
+  auto run = [&](Session& sess, int max_new, const SamplingParams& sp, std::vector<int32_t> cks,
+                 GenerateResult* out_res, std::vector<int>* passes) {
+    GenerateRequest rq;
+    rq.prompt = pu;
+    rq.max_new_tokens = max_new;
+    rq.ignore_eos = true;
+    rq.sampling = sp;
+    rq.checkpoints = std::move(cks);
+    if (passes) {
+      passes->clear();
+      rq.on_prefill = [passes](int done, int) { passes->push_back(done); };
+    }
+    std::vector<int32_t> toks;
+    std::string gerr;
+    const int rc = generate(sess, rq,
+                            [&](std::string_view, const int32_t* t, int nt) {
+                              toks.insert(toks.end(), t, t + nt);
+                              return true;
+                            },
+                            out_res, &gerr);
+    check(rc == 0, "unaligned prompt-end replay generate: " + gerr);
+    return toks;
+  };
+  const SamplingParams greedy{};
+  const SamplingParams sampled{0.9f, 0.9f, 16, 2026};
+  Session sf1(&engine), sf2(&engine), s(&engine);
+  if (!sf1.init(&err) || !sf2.init(&err) || !s.init(&err)) {
+    check(false, "session init: " + err);
+    return;
+  }
+  GenerateResult rf1, rf2, r1, r2, r3, r4;
+  g_unaligned_pos = 0;
+  const auto want_g = run(sf1, 8, greedy, {}, &rf1, nullptr);
+  g_unaligned_pos = 0;
+  const auto want_s = run(sf2, 8, sampled, {}, &rf2, nullptr);
+
+  std::vector<int> passes;
+  g_unaligned_pos = 0;
+  run(s, 2, greedy, {aligned_ck}, &r1, nullptr);  // 1 round: inside FLYX_ROUND_SLOTS - 1 (= 2) rollback window
+  g_unaligned_ck_calls = 0;
+  const auto got_rw_g = run(s, 2, greedy, {}, &r2, &passes);
+  check(r2.usage.reused_tokens == n_u && passes == std::vector<int>{n_u} && g_unaligned_ck_calls == 0 &&
+            r2.reuse.find("rolled back to prompt end") != std::string::npos &&
+            got_rw_g == std::vector<int32_t>(want_g.begin(), want_g.begin() + 2),
+        "unaligned n=" + std::to_string(n_u) + " in-window greedy replay skips unaligned checkpoint (" + r2.reuse +
+            ", ck_calls=" + std::to_string(g_unaligned_ck_calls) + ")");
+  g_unaligned_ck_calls = 0;
+  const auto got_rw_s = run(s, 8, sampled, {}, &r3, &passes);
+  check(r3.usage.reused_tokens == n_u && passes == std::vector<int>{n_u} && g_unaligned_ck_calls == 0 &&
+            r3.reuse.find("rolled back to prompt end") != std::string::npos && got_rw_s == want_s,
+        "unaligned n=" + std::to_string(n_u) + " in-window sampled replay (" + r3.reuse + ")");
+
+  // Advance past rollback window: no prompt-end checkpoint exists at 37, so retry safely falls back to 32.
+  run(s, 40, greedy, {aligned_ck}, &r1, nullptr);
+  const auto got_past = run(s, 8, greedy, {}, &r4, &passes);
+  check(r4.usage.reused_tokens == aligned_ck && got_past == want_g,
+        "unaligned n=" + std::to_string(n_u) + " past-window safely falls back to aligned checkpoint " +
+            std::to_string(aligned_ck) + " (reused=" + std::to_string(r4.usage.reused_tokens) + ", " + r4.reuse + ")");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -599,5 +780,7 @@ int main(int argc, char** argv) {
   test_default_max_new_tokens(argv[1], cpu);
   test_thinking_budget(argv[1], cpu);
   test_capacity_parity(argv[1]);
+  test_replay_head_miss_falls_back(argv[1], cpu);
+  test_unaligned_prompt_end_replay(argv[1], cpu);
   return flyx::test::finish("generation_test");
 }

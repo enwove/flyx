@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 58u
+#define FLYX_BACKEND_ABI_VERSION 59u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1065,7 +1065,7 @@ typedef struct {
   int32_t lock_auto_from, auto_from;
   int32_t ple_placement;
   uint64_t ple_hot_bytes, ple_host_room;
-  /* ABI 58: an elastic placement chosen from estimate_load. Zero keeps the backend option/default.
+  /* ABI 59: an elastic placement chosen from estimate_load. Zero keeps the backend option/default.
    * A nonzero value is one plus the number of experts per layer or dense layers retained on device. */
   uint32_t gpu_experts_plus_one, gpu_layers_plus_one;
 } flyx_open_options;
@@ -1081,12 +1081,12 @@ typedef struct {
   uint64_t target_kv_bytes_per_position; /* resident exact target K/V, including scales, before placement (ABI 48) */
   int32_t vision_device;                 /* resolved flyx_vision_device for this estimate (ABI 48) */
   int32_t ple_placement;                 /* resolved table placement, AUTO when no PLE table (ABI 56) */
-  /* ABI 58: supported placement axes and additional host storage required for the requested split (a PLE table the
+  /* ABI 59: supported placement axes and additional host storage required for the requested split (a PLE table the
    * load keeps in host memory included, in the pageable bytes). Zero for both counts means that this backend/model
    * cannot offload weights. */
   int32_t experts_per_layer, dense_layers;
   uint64_t offload_pinned_bytes, offload_pageable_bytes;
-  /* ABI 58: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
+  /* ABI 59: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
    * split (CUDA without mapped expert pages); zero where every split gives the same tokens. */
   int32_t cpu_experts;
 } flyx_load_estimate;
@@ -1338,7 +1338,18 @@ typedef struct flyx_backend_api {
    * policy asked): "nvfp4", "q8" (Q8_0 blocks), "exact" (the file's own precision: bf16, or GGML blocks of another
    * type kept as stored), or "" when no neural drafter is active.  NULL: backend does not report it. */
   const char* (*draft_weights)(flyx_bmodel* m);
-  /* ABI 58: optional request lifetime notification. A successful begin is paired with an end after the
+  /* Replay the output head and token choice from the sequence's saved prompt-end pre-head hidden vector (ABI 58).
+   * `p` must be the prefill plan.
+   * sample == NULL: query mode; returns the position (> 0) for which the sequence currently holds a valid saved
+   * pre-head vector (which may be below the current sequence position after decoded rounds), 0 when none is held,
+   * or negative on error.
+   * sample != NULL: requires the saved pre-head vector to match the current sequence position (> 0); evaluates
+   * the 1-row output head, softcap, penalties, vocabulary mask, and sampling under `sample`, sets the chosen token
+   * as the next anchor, increments reply penalty counts, and emits it as a ring entry. Returns 0 on success,
+   * 1 when no valid saved pre-head vector matches the current position (leaving sequence state untouched),
+   * or negative on error. NULL when the backend does not implement head replay. */
+  int (*replay_head)(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
+  /* ABI 59: optional request lifetime notification. A successful begin is paired with an end after the
    * reply, including on cancellation or error. Concurrent requests can use different sequences. */
   int (*request_boundary)(flyx_seq* s, int32_t begin);
 } flyx_backend_api;

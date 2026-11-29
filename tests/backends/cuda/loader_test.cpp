@@ -274,6 +274,236 @@ void staging_width() {
   refuse_room = false;
 }
 
+// A session's strata scratch keeps log-sum-exps for every row it holds: rows x query heads x half the context in
+// binary16.  Inkling-2's 24 heads at 1M positions take 403 MB for FLYX_MAX_ROWS rows, 201 MB for DSpark's widest
+// round of 8, so the session holds the widest lowered round's rows (flyx_bmodel::round_rows), not FLYX_MAX_ROWS.
+void strata_scratch_rows() {
+  flyx_bmodel m;
+  auto lse = [&](int rows) {
+    flyx_seq s;
+    s.dry = true;
+    s.cap = 1 << 20;
+    s.strata.how = {16, 32, 0, 256};
+    strata_scratch(&m, &s, s.strata, rows, 24, 8, 128);
+    return s.strata_lse_bytes;
+  };
+  require(lse(16) == size_t(16) * 24 * 524288 * 2 && lse(8) * 2 == lse(16),
+          "strata log-sum-exps sized by the rows the scratch holds");
+  require(m.round_rows == 1, "a model with no round lowered holds one row");
+}
+
+// The copy ring's chunks (flyx_seq::plan_copy_chunks): each holds every key its splits read for rows at every total a
+// launch made at its anchor reaches (kCopyPlanReach), whole 32-key tiles, within the ring's buffers
+// (copy_chunk_positions); at the full context no more chunks than asked; at 1M positions a sixteenth of a copy each.
+void copy_chunk_plans() {
+  for (const int cap : {3000, 20000, 131072, 400000, 1 << 20}) {
+    for (const int splits : {64, 32}) {
+      for (const int asked : {1, 4, 16, 64}) {
+        const int positions = copy_chunk_positions(cap, splits, asked);
+        require(positions % 32 == 0 && positions <= strata_positions(cap), "a copy ring buffer of whole tiles");
+        const int last = std::max(0, cap - kCopyPlanReach) / 16 * 16;
+        for (const int anchor : {0, 16, 4096, 8000, 8064, 8192, cap / 3 / 16 * 16, last, (cap - 17) / 16 * 16}) {
+          if (anchor >= cap) continue;
+          const flyx_seq::CopyPlan p = flyx_seq::plan_copy_chunks(cap, splits, positions, anchor);
+          require(p.n >= 1 && p.n <= splits && p.split[0] == 0 && p.split[p.n] == splits && p.anchor == anchor,
+                  "a copy's chunks cover the scan's splits");
+          require(anchor != last || p.n <= std::max(1, std::min(asked, splits)), "no more chunks than asked");
+          const int t1 = int(std::min<long long>(cap, (long long)anchor + kCopyPlanReach));
+          for (int c = 0; c < p.n; ++c) {
+            require(p.lo[c] % 32 == 0 && p.hi[c] >= p.lo[c] && (p.hi[c] + 31) / 32 * 32 - p.lo[c] <= positions,
+                    "a chunk in a ring buffer");
+            for (int t = std::min(cap, anchor + 1); t <= t1; ++t)
+              for (int sp = p.split[c]; sp < p.split[c + 1]; ++sp) {
+                int ks = 0, ke = 0;
+                attn_split_range(t, sp, splits, &ks, &ke);
+                require(ks >= ke || (ks >= p.lo[c] && ke <= p.hi[c]), "a chunk holds every key its splits read");
+              }
+          }
+        }
+      }
+    }
+  }
+  require(copy_chunk_positions(1 << 20, 64, 16) * 8 < (1 << 20) && copy_chunk_positions(1 << 20, 64, 1) == 1 << 20,
+          "at 1M positions a chunk of 16 holds under an eighth of a copy");
+}
+
+// A cache in tiers of Inkling-2's shape (8 KV heads of 128, fp8: 2,112 bytes a position with its scales) with a 2-bit
+// copy (576 bytes a position: 604 MB at 1M), its first `device_positions` on the GPU, its copy in host memory or there.
+KvBuf strata_cache(int cap, int device_positions, bool hosted) {
+  KvBuf b;
+  b.cap = cap;
+  b.nkv = 8;
+  b.row = 8 * 128;
+  b.vk = b.vv = reinterpret_cast<void*>(uintptr_t(256));
+  b.ks_host = b.vs_host = reinterpret_cast<float*>(uintptr_t(256));
+  b.device_positions = device_positions;
+  b.bits = 2;
+  b.words = strata_words(128, 2);
+  b.q_group = size_t(b.nkv) * 16 * size_t(b.words) * sizeof(uint32_t);
+  b.q_bytes = size_t(strata_positions(cap)) * size_t(b.nkv) * size_t(b.words) * sizeof(uint32_t);
+  b.copy_hosted = hosted;
+  return b;
+}
+
+// A session of 8 such caches at `cap` positions, the first `device_positions` of each on the GPU, the copies of
+// `hosted` of them in host memory and the others' codes in the pool (copy_bytes), stagings of 64 MiB.
+void strata_session(flyx_seq* s, int cap, int device_positions, int hosted) {
+  s->dry = true;
+  s->cap = cap;
+  s->kv.clear();
+  s->copy_bytes = 0;
+  s->staging_bytes = size_t(64) << 20;
+  for (int i = 0; i < 8; ++i) {
+    s->kv.push_back(strata_cache(cap, device_positions, i < hosted));
+    if (i >= hosted) s->copy_bytes += 2 * s->kv.back().q_span();
+  }
+}
+
+// The copy ring a session with copies in host memory makes (copy_ring_geometry), asked for 16 chunks: at 1M positions
+// buffers of a sixteenth of a copy, four of them (two layers' worth staged ahead); where a wide round plan is lowered,
+// whole copies in two buffers, which every plan reads in one chunk (each copied once for all of a wide round's rows),
+// one with one copy in host memory; one buffer without stage_ahead.
+void copy_ring_shapes() {
+  const int cap = (1 << 20) + 64;
+  BackendOptions chunks;
+  chunks.strata_copy_chunks = 16;
+  flyx_bmodel m(chunks);
+  flyx_seq s;
+  strata_session(&s, cap, 0, 4);
+  copy_ring_geometry(&m, &s);
+  require(s.copy_chunks_cap == 16 && s.copy_ring == 4 && s.copy_chunk_positions == copy_chunk_positions(cap, 64, 16) &&
+              s.copy_chunk_positions * 8 < cap,
+          "a copy ring of chunks at 1M positions");
+  strata_session(&s, cap, 700000, 4);
+  copy_ring_geometry(&m, &s);
+  require(s.copy_chunks_cap == 16 && s.copy_ring == 4, "16 chunks asked for: chunks whatever the layout");
+  m.wide_round = true;
+  copy_ring_geometry(&m, &s);
+  require(s.copy_chunks_cap == 1 && s.copy_ring == 2 && s.copy_chunk_positions == strata_positions(cap),
+          "a model with a wide round: whole copies in the ring");
+  for (const int anchor : {0, 4096, cap / 2 / 16 * 16, (cap - 17) / 16 * 16})
+    require(flyx_seq::plan_copy_chunks(cap, 64, s.copy_chunk_positions, anchor).n == 1,
+            "a whole copy read in one chunk at every anchor");
+  strata_session(&s, cap, 0, 1);
+  copy_ring_geometry(&m, &s);
+  require(s.copy_ring == 1, "whole copies, one in host memory: one buffer");
+  BackendOptions unstaged = chunks;
+  unstaged.kernels.stage_ahead = false;
+  flyx_bmodel n(unstaged);
+  n.wide_round = true;
+  strata_session(&s, cap, 0, 4);
+  copy_ring_geometry(&n, &s);
+  require(s.copy_ring == 1, "without stage_ahead one buffer, copied by the attention's stream");
+  n.wide_round = false;
+  copy_ring_geometry(&n, &s);
+  require(s.copy_chunks_cap == 16 && s.copy_ring == 1, "chunks without stage_ahead: one buffer");
+  require(copy_chunk_positions(1 << 20, 32, 64) == copy_chunk_positions(1 << 20, 32, 32),
+          "no more chunks than the scan's splits");
+}
+
+// strata_copy_chunks=0 (the default): the ring only where it is what keeps copies on the GPU (copy_ring_buys).  At 1M
+// positions with 4 of 8 copies in host memory and 12,288 positions on the GPU (an RTX 5070 Ti's, 207 MB of them), the
+// ring's 4 buffers take 1.05 GB less than whole copies' 2 and the GPU's positions less than a copy (604 MB): chunks.
+// With 65,536 positions there (1.11 GB), the count asked for: whole copies, as many buffers as copies in host memory.
+// Whole copies where the ring takes no less (at 32K positions its buffers hold a copy's every position twice).
+void copy_ring_auto() {
+  const size_t mb = 1000 * 1000;
+  require(copy_ring_buys(207 * mb, 1050 * mb, 604 * mb) && !copy_ring_buys(604 * mb, 1050 * mb, 604 * mb) &&
+              !copy_ring_buys(500 * mb, 400 * mb, 604 * mb) && !copy_ring_buys(0, 0, 604 * mb),
+          "the ring where the GPU's positions take less than a copy and than whole copies' buffers past its own");
+  require(pool_owned(10 * mb, 64 * mb, 0, 2 << 20) == 64 * mb && pool_owned(100 * mb, 64 * mb, 0, 1) == 100 * mb &&
+              pool_owned(100 * mb, 64 * mb, 20 * mb, 1) == 80 * mb &&
+              pool_owned(100 * mb, 64 * mb, 50 * mb, 1) == 64 * mb,
+          "a pool's own bytes past its stagings and the prefill slab it overlays");
+  const int cap = (1 << 20) + 64;
+  flyx_bmodel m;
+  flyx_seq s;
+  strata_session(&s, cap, 12288, 4);
+  copy_ring_geometry(&m, &s);
+  require(s.copy_chunks_cap == kCopyChunksAuto && s.copy_ring == 4, "1M positions, 12,288 on the GPU: the ring");
+  strata_session(&s, cap, 0, 8);
+  copy_ring_geometry(&m, &s);
+  require(s.copy_chunks_cap == kCopyChunksAuto, "every copy in host memory, no position on the GPU: the ring");
+  strata_session(&s, cap, 65536, 4);
+  copy_ring_geometry(&m, &s);
+  require(s.copy_chunks_cap == 1 && s.copy_ring == 2 && s.copy_chunk_positions == strata_positions(cap),
+          "1M positions, 65,536 on the GPU: whole copies");
+  strata_session(&s, cap, 700000, 1);
+  copy_ring_geometry(&m, &s);
+  require(s.copy_chunks_cap == 1 && s.copy_ring == 1, "one copy in host memory, whole: one buffer");
+  strata_session(&s, 32768, 0, 8);
+  copy_ring_geometry(&m, &s);
+  require(s.copy_chunks_cap == 1 && s.copy_ring == 2,
+          "32K positions: the ring's 4 buffers of 16,384 take what 2 whole copies do, whole copies");
+}
+
+// The room a session's graphs keep for a copy in host memory read through the ring (graph_keep), past what the plan
+// was counted at: 2 kernels a chunk past the first and, staged ahead, 2 branches a chunk (the graph's first 128 KiB,
+// each other 6 KiB); a stage kernel a chunk more without DMA; its DMA's copies from host memory nothing.
+void graph_room_hosted() {
+  // The room for a session of 8 copies, `host` of them in host memory, on a model of `options` with one counted plan.
+  auto keep = [](BackendOptions options, int host) {
+    options.graphs = true;
+    flyx_bmodel m(options);
+    m.graph_prices = graph_prices(120);
+    flyx_plan round{};
+    plan_lowered(&m, &round);
+    plan_counted(&m, &round, size_t(1) << 20);
+    flyx_seq s;
+    s.dry = true;
+    s.m = &m;
+    s.kv_method = FLYX_KV_STRATA;
+    s.copies = 8;
+    s.copy_chunks_cap = 16;
+    s.copy_host = host;
+    const size_t bytes = graph_keep(s);
+    forget_graphs(&m, &round);
+    return bytes;
+  };
+  const BackendOptions staged;
+  const size_t resident = keep(staged, 0), kernel = graph_prices(120).kernel;
+  require(resident == (size_t(1) << 20) + (kGraphHeadNodes + kStrataNodes * 8) * kernel,
+          "copies on the GPU: the plan's count, other heads and the copies' scans");
+  const size_t forks = 2 * 8 * 16;
+  const size_t hosted = keep(staged, 8);
+  require(hosted - resident == 2 * 8 * 15 * kernel + kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
+          "8 copies in host memory, 16 chunks each: their scans and copies, and their branches");
+  BackendOptions no_dma = staged;
+  no_dma.stage_dma = false;
+  require(keep(no_dma, 8) - hosted == 8 * 16 * kernel, "without DMA a stage kernel a chunk");
+  BackendOptions unstaged = staged;
+  unstaged.stage_dma = true;
+  unstaged.kernels.stage_ahead = false;
+  require(hosted - keep(unstaged, 8) == kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
+          "nothing staged ahead: no branches");
+}
+
+// A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
+// page-locked host memory nothing (by their kind, or by the pointer where the kind is cudaMemcpyDefault).
+void graph_host_copies() {
+  constexpr size_t kBytes = 4096;
+  void *device = nullptr, *host = nullptr;
+  CK(cudaMalloc(&device, 2 * kBytes));
+  CK(cudaHostAlloc(&host, kBytes, cudaHostAllocMapped));
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  CK(cudaMemcpyAsync(device, host, kBytes, cudaMemcpyHostToDevice, st));
+  CK(cudaMemcpyAsync(host, device, kBytes, cudaMemcpyDeviceToHost, st));
+  CK(cudaMemcpyAsync(device, host, kBytes, cudaMemcpyDefault, st));
+  CK(cudaMemcpyAsync(static_cast<char*>(device) + kBytes, device, kBytes, cudaMemcpyDeviceToDevice, st));
+  cudaGraph_t g = nullptr;
+  CK(cudaStreamEndCapture(st, &g));
+  const GraphPrices price = graph_prices(120);
+  const GraphSize size = graph_size(g, price);
+  require(size.copies == 4 && size.host_copies == 3 && size.bytes == kGraphBytes + price.copy,
+          "copies to and from host memory priced at nothing, one between device buffers at its price");
+  CK(cudaGraphDestroy(g));
+  CK(cudaStreamDestroy(st));
+  CK(cudaFreeHost(host));
+  CK(cudaFree(device));
+}
+
 template <class T>
 bool on_device(const T* ptr, const std::vector<T>& expected) {
   std::vector<T> actual(expected.size());
@@ -982,6 +1212,12 @@ int main() {
     drafter_dimensions();
     staging_width();
     certified_head_capability();
+    strata_scratch_rows();
+    copy_chunk_plans();
+    copy_ring_shapes();
+    copy_ring_auto();
+    graph_room_hosted();
+    graph_host_copies();
     oom_paths();
     memory_figures();
     pieces_and_alias();

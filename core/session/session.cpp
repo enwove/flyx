@@ -202,7 +202,6 @@ void Session::publish(const std::vector<int32_t>& prompt, const std::vector<int3
 
 bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, Anchor anchor, bool share,
                               const std::vector<interfaces::MediaSpan>* media) {
-  static const std::vector<interfaces::MediaSpan> kEmptyMedia;
   const auto& pm = media ? *media : media_;
   // An empty slot, else the least recently used one; a kept checkpoint stays.
   int slot = -1;
@@ -216,7 +215,8 @@ bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool 
   }
   if (slot < 0) return false;
   // The backend may keep an earlier position (a chunk boundary a fresh prefill reproduces exactly).
-  const int at = e_->api()->checkpoint(seq_, slot);
+  const auto* api = e_->api();
+  const int at = api->checkpoint(seq_, slot);
   if (at < 0 || at > pos || vision::inside_media_span(pm, at)) {
     ck_[slot] = {};
     return false;
@@ -225,17 +225,37 @@ bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool 
     for (auto& c : ck_) c.keep = false;
   if (anchor == Anchor::System)
     for (auto& c : ck_) c.system = false;
+  const bool has_head = anchor != Anchor::Staging && api->replay_head != nullptr && at > 0 &&
+                        api->replay_head(e_->prefill_plan(), seq_, nullptr) == at;
   ck_[slot] = {true, {prompt.begin(), prompt.begin() + at}, vision::slice_media_prefix(pm, size_t(at)),
-               ++ck_clock_, keep, anchor == Anchor::System};
+               ++ck_clock_, keep, anchor == Anchor::System, has_head};
   if (anchor != Anchor::None && disk_cache() && at > 0) {
     std::string why;
-    store_->put(e_->api(), seq_, slot, ck_[slot].prefix, &why,
-                {.disk_tip = &disk_tip_, .staging_only = anchor == Anchor::Staging, .media = &ck_[slot].media});
+    store_->put(api, seq_, slot, ck_[slot].prefix, &why,
+                {.disk_tip = &disk_tip_, .staging_only = anchor == Anchor::Staging, .has_head = has_head,
+                 .media = &ck_[slot].media});
   } else if (share) {
     share_checkpoint(slot, true);
   }
   if (anchor == Anchor::Staging) ck_[slot] = {};
   return true;
+}
+
+bool Session::touch_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, bool require_head,
+                               const std::vector<interfaces::MediaSpan>* media) {
+  const auto& pm = media ? *media : media_;
+  for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
+    if (!ck_[c].valid || static_cast<int>(ck_[c].prefix.size()) != pos) continue;
+    if (require_head && !ck_[c].has_head) continue;
+    if (!vision::media_prefix_equal(ck_[c].prefix, ck_[c].media, prompt, pm)) continue;
+    ck_[c].stamp = ++ck_clock_;
+    if (keep && !ck_[c].keep) {
+      for (auto& o : ck_) o.keep = false;
+      ck_[c].keep = true;
+    }
+    return true;
+  }
+  return false;
 }
 
 namespace {
@@ -258,12 +278,13 @@ void Session::share_checkpoint(int slot, bool spare_only, const SnapshotStore::E
   const auto& prefix = ck_[slot].prefix;
   const auto& media = ck_[slot].media;
   const size_t n = prefix.size();
-  if (n < kSnapshotWorth || store_->find(prefix, n, n - 1, &media)) return;
+  const bool has_head = ck_[slot].has_head;
+  if (n < kSnapshotWorth || store_->find(prefix, n, n - 1, &media, has_head)) return;
   uint64_t bytes = 0;
   if (spare_only && (e_->api()->snapshot_bytes(seq_, slot, 0, &bytes) != 0 ||
                      !store_->fits_without_eviction(bytes))) return;
   std::string why;
-  store_->put(e_->api(), seq_, slot, prefix, &why, {.restore = restore, .media = &media});
+  store_->put(e_->api(), seq_, slot, prefix, &why, {.has_head = has_head, .restore = restore, .media = &media});
 }
 
 int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore) {
@@ -298,8 +319,8 @@ int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore
     bool on_disk = false;
     uint64_t tip = current_tip ? store.ancestor(current_tip, ck_[c].prefix.size()) : 0;
     const bool ok = store.put(e_->api(), seq_, c, ck_[c].prefix, &w,
-                              {.history = history, .on_disk = &on_disk, .disk_tip = &tip, .restore = restore,
-                               .media = &ck_[c].media});
+                              {.history = history, .on_disk = &on_disk, .disk_tip = &tip, .has_head = ck_[c].has_head,
+                               .restore = restore, .media = &ck_[c].media});
     if (ok && (c == newest || !current_tip)) current_tip = tip;
     if (ok) longest = std::max(longest, static_cast<int>(ck_[c].prefix.size()));
     *why += (why->empty() ? "" : "; ") + (ok ? "kept " + std::to_string(ck_[c].prefix.size()) + " tokens " +
@@ -314,9 +335,9 @@ int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore
 // changed the sequence, so rewind it to zero before trying a shorter snapshot or starting a fresh prefill.
 std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, int limit, int floor,
                                          const std::vector<interfaces::MediaSpan>& media, std::string* how,
-                                         std::string* err) {
+                                         std::string* err, bool require_head) {
   if (!store_ || limit <= floor) return std::nullopt;
-  const SnapshotStore::Entry* e = store_->find(prompt, size_t(limit), size_t(floor), &media);
+  const SnapshotStore::Entry* e = store_->find(prompt, size_t(limit), size_t(floor), &media, require_head);
   if (!e) return std::nullopt;
   std::string first_failure;
   int pos = 0;
@@ -326,7 +347,8 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
     pos = static_cast<int>(e->prefix.size());
     from_disk = e->disk_id || !e->file.empty();
     std::string why;
-    if (store_->load(e_->api(), seq_, *e, prompt[size_t(pos)], &why, &failed_end) == pos) break;
+    const int32_t anchor = size_t(pos) < prompt.size() ? prompt[size_t(pos)] : 0;
+    if (store_->load(e_->api(), seq_, *e, anchor, &why, &failed_end) == pos) break;
     if (why.empty()) why = "the restored position did not match its checkpoint";
     if (first_failure.empty()) first_failure = why;
     state_pos_ = 0;
@@ -340,7 +362,9 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
       return -1;
     }
     needs_reset_ = false;
-    e = failed_end ? store_->find(prompt, failed_end - 1, 0, &media) : nullptr;
+    // Any fallback shorter than prompt.size() must prefill the tail, so it does not require a saved head vector.
+    const size_t retry_limit = failed_end ? std::min(failed_end - 1, prompt.size() - 1) : 0;
+    e = retry_limit ? store_->find(prompt, retry_limit, 0, &media, false) : nullptr;
   }
   if (!e) {
     *how = "recomputed from the start after an incomplete snapshot: " + first_failure;
@@ -361,12 +385,13 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
 }
 
 std::pair<int, int> Session::checkpoint_for(const std::vector<int32_t>& prompt, int limit,
-                                            const std::vector<interfaces::MediaSpan>& media) const {
+                                            const std::vector<interfaces::MediaSpan>& media, bool require_head) const {
   int best = -1, best_pos = 0;
   for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
     const auto& ck = ck_[c];
     const int pos = static_cast<int>(ck.prefix.size());
-    if (!ck.valid || pos > limit || pos <= best_pos) continue;
+    if (!ck.valid || pos <= 0 || (require_head && !ck.has_head) || pos > limit || pos < best_pos) continue;
+    if (pos == best_pos && best >= 0 && (!ck.has_head || ck_[best].has_head)) continue;
     if (vision::media_prefix_equal(ck.prefix, ck.media, prompt, media)) {
       best = c;
       best_pos = pos;
@@ -380,18 +405,23 @@ void Session::park_for(const std::vector<int32_t>& prompt, std::string* why,
   if (!store_ || prompt.empty()) return;
   static const std::vector<interfaces::MediaSpan> kEmptyMedia;
   const auto& pm = media ? *media : kEmptyMedia;
-  const int shared = static_cast<int>(std::min(prompt.size() - 1, common_prefix(prompt, &pm)));
-  // A deep edit may be outside the backend's rewind window. Until prepare tries it, only the matching
-  // local checkpoint is guaranteed to survive; parking must leave a better stored one available.
-  const int floor = state_pos_ <= shared ? state_pos_ : checkpoint_for(prompt, shared, pm).second;
-  const auto* restore = store_->find(prompt, prompt.size() - 1, floor, &pm);
+  const SnapshotStore::Entry* restore = nullptr;
+  if (e_->api()->replay_head)
+    restore = store_->find(prompt, prompt.size(), prompt.size() - 1, &pm, /*require_head=*/true);
+  if (!restore) {
+    const int shared = static_cast<int>(std::min(prompt.size() - 1, common_prefix(prompt, &pm)));
+    // A deep edit may be outside the backend's rewind window. Until prepare tries it, only the matching
+    // local checkpoint is guaranteed to survive; parking must leave a better stored one available.
+    const int floor = state_pos_ <= shared ? state_pos_ : checkpoint_for(prompt, shared, pm).second;
+    restore = store_->find(prompt, prompt.size() - 1, floor, &pm);
+  }
   save_to(*store_, why, restore);
 }
 
 // Bring the device state to the longest usable prefix of `prompt`.  Returns
 // the number of prompt tokens already in the state, or -1.
 int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
-                     const std::vector<interfaces::MediaSpan>* media) {
+                     const std::vector<interfaces::MediaSpan>* media, bool allow_replay) {
   static const std::vector<interfaces::MediaSpan> kEmptyMedia;
   const auto& pm = media ? *media : kEmptyMedia;
   const auto* api = e_->api();
@@ -404,8 +434,80 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   }
   const int n = static_cast<int>(prompt.size());
   const int common = static_cast<int>(common_prefix(prompt, &pm));
+  const bool can_replay = allow_replay && api->replay_head != nullptr && n > 0;
+  auto head_ready = [&]() { return can_replay && api->replay_head(e_->prefill_plan(), seq_, nullptr) == n; };
+  auto rewind_failed = [&]() {
+    needs_reset_ = true;
+    state_pos_ = 0;
+    tokens_.clear();
+    media_.clear();
+    rounds_.forget();
+    cut_checkpoints(0);
+    *err = std::string("rewind: ") + (api->last_error() ? api->last_error() : "rewind failed");
+    return -1;
+  };
+  bool device_reset = false;
+
+  // Exact repeated-prompt fast path: reuse the prompt-end state at `n` and let Generation::start() replay the head
+  // under the new request's sampling/grammar settings instead of re-running the final prefill pass.
+  if (can_replay) {
+    // 1. Live state already at prompt end with matching pre-head vector (e.g., after prefill_only).
+    if (common == n && state_pos_ == n && head_ready()) {
+      tokens_.resize(size_t(n));
+      media_ = vision::slice_media_prefix(pm, size_t(n));
+      rounds_.cut(tokens_.size());
+      *how = "reused the live prompt-end state at token " + std::to_string(n);
+      return n;
+    }
+    // 2. Rollback inside the recent rounds to prompt end when the live sequence still holds its pre-head vector.
+    if (common == n && state_pos_ > n && head_ready()) {
+      const int r = api->rewind(seq_, n, 0);
+      if (r < 0) return rewind_failed();
+      if (r == 1) {
+        state_pos_ = n;
+        cut_checkpoints(n);
+        tokens_.resize(size_t(n));
+        media_ = vision::slice_media_prefix(pm, size_t(n));
+        rounds_.cut(tokens_.size());
+        if (head_ready()) {
+          *how = "rolled back to prompt end at token " + std::to_string(n);
+          return n;
+        }
+      } else {
+        state_pos_ = 0;
+        device_reset = true;
+      }
+    }
+    // 3. Local prompt-end checkpoint with saved pre-head vector (outside the rollback window, or after a restore).
+    const auto [head_slot, head_pos] = checkpoint_for(prompt, n, pm, /*require_head=*/true);
+    if (head_slot >= 0 && head_pos == n && api->restore(seq_, head_slot, 0) == n) {
+      if (head_ready()) {
+        state_pos_ = n;
+        ck_[head_slot].stamp = ++ck_clock_;
+        tokens_.assign(prompt.begin(), prompt.end());
+        media_ = vision::slice_media_prefix(pm, size_t(n));
+        cut_checkpoints(n);
+        rounds_.cut(tokens_.size());
+        *how = "restored the prompt-end checkpoint at token " + std::to_string(n);
+        return n;
+      }
+      if (api->rewind(seq_, 0, prompt.front()) != 1) return rewind_failed();
+      state_pos_ = 0;
+      device_reset = true;
+    }
+    // 4. Stored snapshot (host memory or disk) at prompt end with saved pre-head vector.
+    if (auto got = load_snapshot(prompt, n, n - 1, pm, how, err, /*require_head=*/true)) {
+      if (*got < 0) return -1;
+      if (*got == n && head_ready()) return n;
+      if (*got < n) return *got;
+      if (api->rewind(seq_, 0, prompt.front()) != 1) return rewind_failed();
+      state_pos_ = 0;
+      device_reset = true;
+    }
+  }
+
   const int L = std::min(common, n - 1);  // the last prompt token must run to produce the first output
-  if (state_pos_ <= L) {
+  if (!device_reset && state_pos_ <= L) {
     // A stored snapshot may hold more of the prompt than the live state (any of it but the last token).
     if (auto got = load_snapshot(prompt, n - 1, state_pos_, pm, how, err)) return *got;
     *how = state_pos_ == 0 ? (tokens_.empty() ? "cold start" : "nothing reusable") : "continued the live state";
@@ -415,30 +517,23 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     return state_pos_;
   }
   const std::string at = " (prompt differs from the session at token " + std::to_string(common) + ")";
-  int r = api->rewind(seq_, L, prompt[L]);
-  if (r < 0) {
-    needs_reset_ = true;
-    state_pos_ = 0;
-    tokens_.clear();
-    media_.clear();
-    rounds_.forget();
-    cut_checkpoints(0);
-    *err = std::string("rewind: ") + (api->last_error() ? api->last_error() : "rewind failed");
-    return -1;
-  }
-  if (r == 1) {
-    state_pos_ = L;
-    cut_checkpoints(L);
-    tokens_.resize(L);
-    media_ = vision::slice_media_prefix(pm, size_t(L));
-    rounds_.cut(tokens_.size());
-    // A stored snapshot may hold more of the prompt than the session shares with it (another conversation's).
-    if (auto got = load_snapshot(prompt, n - 1, L, pm, how, err)) {
-      if (*got > 0) *how += at;
-      return *got;
+  if (!device_reset) {
+    const int r = api->rewind(seq_, L, prompt[L]);
+    if (r < 0) return rewind_failed();
+    if (r == 1) {
+      state_pos_ = L;
+      cut_checkpoints(L);
+      tokens_.resize(L);
+      media_ = vision::slice_media_prefix(pm, size_t(L));
+      rounds_.cut(tokens_.size());
+      // A stored snapshot may hold more of the prompt than the session shares with it (another conversation's).
+      if (auto got = load_snapshot(prompt, n - 1, L, pm, how, err)) {
+        if (*got > 0) *how += at;
+        return *got;
+      }
+      *how = "rolled back to token " + std::to_string(L) + at;
+      return L;
     }
-    *how = "rolled back to token " + std::to_string(L) + at;
-    return L;
   }
   // Outside the rollback window: newest usable checkpoint, else from scratch.
   const auto [best, best_pos] = checkpoint_for(prompt, L, pm);

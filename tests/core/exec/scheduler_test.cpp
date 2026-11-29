@@ -458,7 +458,8 @@ void check_session_budget(const char* model, EngineOptions eo) {
   eo.kv_ram = 16 * mib;
   SchedulerOptions so;
   so.host_cache_bytes = 0;
-  auto run = [&](int room_mib, int requested, int sessions, int prefix, int declined_rows, const char* why) {
+  auto run = [&](int room_mib, int requested, int sessions, int prefix, int declined_rows, const char* why,
+                 int copy_host = 0, int declined_copies = 0) {
     eo.vram_reserve = (24 - room_mib) * mib;
     so.max_sessions = requested;
     Scheduler sched(model, eo, so);
@@ -466,14 +467,16 @@ void check_session_budget(const char* model, EngineOptions eo) {
     const auto& b = sched.engine()->budget();
     check(sched.max_sessions() == (requested ? requested : SchedulerOptions::kDefaultSessions) &&
               std::min(sched.max_sessions(), sched.engine()->sessions_that_fit()) == sessions &&
-              std::min(b.layout.device_positions, eo.max_ctx) == prefix &&
-              b.layout.copy_host == 0 && b.declined_pair_host_rows == declined_rows, why);
+              std::min(b.layout.device_positions, eo.max_ctx) == prefix && b.layout.copy_host == copy_host &&
+              b.declined_pair_host_rows == declined_rows && b.declined_pair_copies == declined_copies,
+          why);
   };
   run(20, 0, 1, 4096, 1024, "automatic sessions decline the pair that would spill 1024 exact rows");
   run(22, 0, 2, 3072, 0, "automatic sessions accept the pair that fits the exact prefix up to the switch");
   run(20, 2, 2, 2048, 0, "explicit concurrency keeps the original pair layout and all eight copies on GPU");
   run(10, 1, 1, 2048, 0, "a single session keeps all eight copies on GPU even when moving one would cover the switch");
-  run(10, 0, 1, 2048, 3072, "when one session already spills, automatic sizing preserves its 2048 resident rows");
+  run(10, 0, 1, 2048, 3072, "when one session already spills, automatic sizing preserves its 2048 resident rows", 0,
+      3);
   eo.max_ctx = 3072;
   run(4, 0, 2, 2048, 0, "at the switch the whole context is exact and automatic sizing allows host rows");
   eo.max_ctx = 4096;
@@ -482,6 +485,9 @@ void check_session_budget(const char* model, EngineOptions eo) {
   eo.kv_ram = 16 * mib;
   eo.kv_method = "strata";
   run(20, 0, 2, 2048, 0, "explicit Strata has no exact prefix to protect");
+  // 12 MiB hold one session's eight copies and every row; two sessions' 6 MiB each, with two copies in host memory.
+  run(12, 0, 1, 4096, 0, "automatic sessions decline the pair that would move two layers' copies to host memory", 0, 2);
+  run(12, 2, 2, 0, 0, "explicit concurrency takes the pair with two copies in host memory", 2, 0);
 }
 
 // Pause the fourth pass while a retry replaces the prewarm. Its next request must find all four

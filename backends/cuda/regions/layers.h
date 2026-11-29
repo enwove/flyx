@@ -36,6 +36,8 @@ void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int p
 void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
               const Launch& L, bool fused, bool add16 = false);
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
+void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
+void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko);
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
                  const KernelOptions& ko, bool x16 = false);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's

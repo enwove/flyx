@@ -12,7 +12,8 @@
 // back, and that sessions' round graphs stay inside what they lease
 // (device_memory, graph_memory below); --device-memory=graphs, =rooms, =tiers,
 // =dvgraphs: the latter alone, on any model (golden_test ASSET_DIR cuda VARIANT
-// MODEL --device-memory=graphs).
+// MODEL --device-memory=graphs).  --copy-ring: strata's copies in host memory
+// read through the copy ring at long contexts alone (copy_ring_rounds).
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -78,6 +79,7 @@ std::string first_difference(const std::vector<int32_t>& got, const std::vector<
 struct Out {
   std::vector<int32_t> tokens;
   flyx_usage usage{};
+  std::string reuse;
 };
 
 // How many of a run's drafts are the reference's (`rounds`: the reference's rounds; the run's first result is its
@@ -625,8 +627,7 @@ void prefill_only_checks(Engine* e, const std::vector<int32_t>& base) {
       auto next = rq.prompt;
       if (extend) next.insert(next.end(), base.begin(), base.begin() + std::min(size_t(5), base.size()));
       const auto after = gen(warm, next, 8);
-      const int want_reuse = extend ? n : std::max(0, n - e->prefill_chunk() - align);
-      check(after.tokens == gen(cold, next, 8).tokens && after.usage.reused_tokens >= want_reuse,
+      check(after.tokens == gen(cold, next, 8).tokens && after.usage.reused_tokens == n,
             "prefill only: " + std::string(extend ? "continued" : "identical") + " prompt at " +
                 std::to_string(n) + " reuses " + std::to_string(after.usage.reused_tokens) + " prompt tokens");
     }
@@ -1000,7 +1001,16 @@ void mid_pass_checkpoint(const std::string& model, const std::string& backend, c
     std::vector<uint8_t> a, b;
     bool same = false;
     if (!spec) {
-      same = ok && save(whole.seq(), &a) && save(cut.seq(), &b) && a == b;
+      // An intra-pass snapshot at c omits the pass-end pre-head vector (flags = 0), whereas a pass ending at c
+      // appends it (H floats, kSnapshotHasHead). Every other header field and every state byte must match bit for bit.
+      constexpr size_t kHdr = 40;  // SnapshotHeader: magic(4)+ver(4)+layout(8)+pos(4)+begin(4)+bytes(8)+delta(4)+flags(4)
+      const size_t head_bytes = size_t(e->model().desc().hidden) * sizeof(float);
+      same = ok && save(whole.seq(), &a) && save(cut.seq(), &b) && a.size() >= kHdr &&
+             ((!api->replay_head && a == b) ||
+              (api->replay_head && b.size() == a.size() + head_bytes &&
+               std::equal(a.begin(), a.begin() + 24, b.begin()) &&
+               std::equal(a.begin() + 32, a.begin() + 36, b.begin() + 32) &&
+               std::equal(a.begin() + kHdr, a.end(), b.begin() + kHdr)));
     } else {
       // With MTP, whole populated MTP KV[c - 1] from p[c] while cut did not yet; loading whole's mid-pass snapshot
       // into a fresh session and prefilling an edited aligned chunk from c rewrites MTP KV[c - 1] from
@@ -1360,19 +1370,18 @@ void wide_block(const std::string& model, const std::string& backend,
 // rounds of 31, 47 and 63 given drafts, plain decoding's own continuation so that every row is accepted, give its
 // tokens; so do drafts that go wrong part way, rejected there.  An NVFP4 model takes the 17..64-row GEMMs, a bf16 one
 // 16 rows at a time.
-void wide_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
-  auto plain = make(model, backend, false);
-  auto wide = make(model, backend, true, "none", false, "wide=1", true);  // lookup rounds only
+// `plain`: the engine whose plain decoding they are held to; `wide`: one with wide rows (wide=1) and lookup rounds.
+void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& prompt, const std::string& what) {
   std::vector<size_t> ks;
   for (size_t k = 0; k < wide->lookup_widths().size(); ++k)
     if (wide->lookup_widths()[k] > FLYX_MAX_ROWS - 1) ks.push_back(k);
-  check(ks.size() == plan::wide_given_widths().size(), "wide rounds: lookup rounds of 31, 47 and 63 drafts lowered");
+  check(ks.size() == plan::wide_given_widths().size(), what + ": lookup rounds of 31, 47 and 63 drafts lowered");
   if (ks.empty()) return;
   constexpr int kTokens = 320;
-  Session sp(plain.get());
+  Session sp(plain);
   if (!init_checked(sp)) return;
   const std::vector<int32_t> ref = gen(sp, prompt, kTokens).tokens;
-  Session s(wide.get());
+  Session s(wide);
   if (!init_checked(s)) return;
   gen(s, prompt, 1);  // the prompt and ref[0], the next round's anchor
   size_t at = 1;      // ref[at]: the token after the anchor
@@ -1395,7 +1404,7 @@ void wide_rounds(const std::string& model, const std::string& backend, const std
     g.drafts_at = static_cast<int32_t>(prompt.size() + at);
     flyx_round_result r{};
     if (wide->api()->launch(wide->lookup_plan(k), s.seq(), &g) != 0 || wide->api()->read(s.seq(), &r) != 0) {
-      check(false, "wide rounds: launch and read");
+      check(false, what + ": launch and read");
       return;
     }
     for (int t = 0; t < r.n_tokens && same; ++t)
@@ -1406,10 +1415,127 @@ void wide_rounds(const std::string& model, const std::string& backend, const std
     ++rounds;
   }
   check(same && rounds >= 4 && longest == FLYX_MAX_WIDE_ROWS - 1 && cut > 0,
-        "wide rounds: " + std::to_string(rounds) + " rounds of 31 to 63 drafts give plain decoding's tokens" +
+        what + ": " + std::to_string(rounds) + " rounds of 31 to 63 drafts give plain decoding's tokens" +
             (same ? "" : " (NOT: they differ at " + std::to_string(at) + ")") + " (" +
             std::to_string(at) + " of them; " + std::to_string(longest) + " accepted at most, " + std::to_string(cut) +
             " cut at a wrong draft)");
+}
+
+void wide_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  auto plain = make(model, backend, false);
+  auto wide = make(model, backend, true, "none", false, "wide=1", true);  // lookup rounds only
+  wide_rounds_of(plain.get(), wide.get(), prompt, "wide rounds");
+}
+
+flyx_graph_stats graph_stats(Engine* e, Session& s);
+
+// Strata's copies in host memory read through the copy ring a chunk of the scan's splits at a time
+// (runtime/tiers.cpp copy_chunks, strata_copy_chunks=16): at 21,000 to 29,600 positions in buffers of 16,384, two to
+// four chunks a copy, staged ahead by DMA (and by the stage kernel: stage_dma=0), copied on the attention's stream
+// (stage_ahead=0), the float32 scan's 32 splits (strata_scan=cores), plain decoding and each drafter's rows, and two
+// sessions' rounds batched; whole copies (strata_copy_chunks=1), and as the default chooses (here, where the ring's
+// buffers take no less than whole copies', whole).  Each session decodes, takes an edited prompt that keeps the first
+// 21,000 tokens (a rewind below the positions its round graphs were made for: they are made again), then one that
+// runs on past 29,000 (past their 4,096 positions: made again, at four chunks).  Every one gives the tokens of the
+// same engine with every copy on the GPU, whose scan reads the whole copies; the chunks' rounds hold graphs of more
+// nodes than whole copies' (their scans and copies a chunk: the chunks ran).  And wide lookup rounds (wide=1: a copy
+// staged once for all of a round's rows, flyx_bmodel::wide_round) the tokens of that engine's plain decoding.
+void copy_ring_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& seed) {
+  if (backend != "cuda") return;
+  constexpr int kCtx = 32768, kChunk = 512, kN = 40, kFirst = 24000, kKept = 21000, kLast = 29600;
+  const std::string narrow = "strata_denom=8,strata_least=1";
+  std::vector<int32_t> first;
+  for (int i = 0; int(first.size()) < kFirst; ++i)
+    for (int32_t t : seed)
+      if (int(first.size()) < kFirst) first.push_back((t + 7 * i) % 300);
+  std::vector<int32_t> edited(first.begin(), first.begin() + kKept);
+  for (int i = 0; i < 300; ++i) edited.push_back((seed[size_t(i) % seed.size()] + 3 * i + 1) % 300);
+  auto engine = [&](bool spec, const std::string& drafter, const std::string& options, int copy_gpu) {
+    return make(model, backend, spec, drafter, false, narrow + (options.empty() ? "" : "," + options), false, kCtx,
+                kReferenceWidth, false, 0, "strata", copy_gpu, kChunk);
+  };
+  struct Run {
+    std::vector<int32_t> tokens;
+    int reused = -1;
+    flyx_graph_stats graphs{};  // the session's at its end: the graphs of the last request's rounds
+  };
+  // A session's three requests: the first prompt, the edited one, the edited one and its reply run on past kLast.
+  auto three = [&](Engine* e) {
+    Run out;
+    Session s(e);
+    if (!init_checked(s)) return out;
+    const auto a = gen(s, first, kN);
+    const auto b = gen(s, edited, kN);
+    std::vector<int32_t> longer = edited;
+    longer.insert(longer.end(), b.tokens.begin(), b.tokens.end());
+    for (int i = 0; int(longer.size()) < kLast; ++i) longer.push_back(first[size_t(i) % first.size()]);
+    const auto c = gen(s, longer, kN);
+    out.tokens = a.tokens;
+    out.tokens.insert(out.tokens.end(), b.tokens.begin(), b.tokens.end());
+    out.tokens.insert(out.tokens.end(), c.tokens.begin(), c.tokens.end());
+    out.reused = b.usage.reused_tokens;
+    out.graphs = graph_stats(e, s);
+    return out;
+  };
+  auto gpu = engine(false, "", "", -1);
+  check(gpu->kv_layout().device_positions == 0 && gpu->kv_layout().copy_host == 0,
+        "copy ring: the reference's K/V in host memory, its copies on the GPU");
+  // (A model with recurrent layers takes the edited prompt from its checkpoint before position kKept, or prefills it
+  // whole: either way its rounds' prefix goes back below the one their graphs were made for.)
+  const Run want = three(gpu.get());
+  check(want.tokens.size() == size_t(3 * kN) && want.reused <= kKept,
+        "copy ring: the reference decodes, the edited prompt reusing " + std::to_string(want.reused) + " tokens");
+  // Whole copies first: the graphs the chunks' rounds hold are more than theirs.
+  const std::string chunked = "strata_copy_chunks=16";
+  auto hosted_whole = engine(false, "", "strata_copy_chunks=1", 0);
+  const Run whole = three(hosted_whole.get());
+  check(hosted_whole->kv_layout().copy_host > 0 && whole.tokens == want.tokens && whole.graphs.held > 0,
+        "copy ring, whole copies (strata_copy_chunks=1): every copy in host memory, the tokens of the copies on the "
+        "GPU");
+  hosted_whole.reset();
+  const struct {
+    const char* what;
+    bool spec;
+    std::string drafter, options;
+    bool own_scan;  // its scan's sums are not the tensor-core scan's: held to the copies on the GPU scanned the same
+    int graphs;     // against whole copies' graphs: 1 more (the chunks ran), 0 the same, -1 not compared
+  } cases[] = {
+      {"plain decoding", false, "", chunked, false, 1},
+      {"staged by the stage kernel (stage_dma=0)", false, "", chunked + ",stage_dma=0", false, 1},
+      {"copied on the attention's stream (stage_ahead=0)", false, "", chunked + ",stage_ahead=0", false, -1},
+      {"the float32 scan (strata_scan=cores)", false, "", chunked + ",strata_scan=cores", true, -1},
+      {"MTP's rows", true, "mtp", chunked, false, -1},
+      {"the block drafter's rows", true, g_block, chunked, false, -1},
+      {"as the default chooses (whole copies here)", false, "", "", false, 0},
+  };
+  for (const auto& c : cases) {
+    const Run ref = c.own_scan ? three(engine(false, "", c.options, -1).get()) : want;
+    auto hosted = engine(c.spec, c.drafter, c.options, 0);
+    const int copies = hosted->kv_layout().copy_host;
+    const Run got = three(hosted.get());
+    const bool held = c.graphs < 0 || (c.graphs > 0 ? got.graphs.held > whole.graphs.held
+                                                    : got.graphs.held == whole.graphs.held);
+    check(copies > 0 && ref.tokens.size() == size_t(3 * kN) && got.tokens == ref.tokens && held,
+          std::string("copy ring, ") + c.what + ": every copy in host memory (" + std::to_string(copies) +
+              "), the tokens of the copies on the GPU, graphs holding " + std::to_string(got.graphs.held) +
+              " bytes (whole copies' " + std::to_string(whole.graphs.held) + ")");
+  }
+  {  // two sessions' rounds batched: each chunk copied on the batch's stream
+    auto hosted = engine(false, "", chunked, 0);
+    std::vector<int32_t> other = first;
+    other[0] = (other[0] + 5) % 300;
+    std::vector<size_t> plain_round;
+    for (size_t i = 0; i < hosted->widths().size() && plain_round.empty(); ++i)
+      if (hosted->widths()[i] == 0) plain_round.push_back(i);
+    if (!plain_round.empty())
+      batch_rounds(hosted.get(), {first, other}, {plain_round[0], plain_round[0]},
+                   "copy ring: two sessions' rounds batched, every copy in host memory");
+  }
+  {  // wide lookup rounds, their copies staged once for all of a round's rows
+    auto wide = make(model, backend, true, "none", false, narrow + ",wide=1", true, kCtx, kReferenceWidth, false, 0,
+                     "strata", 0, kChunk);
+    wide_rounds_of(gpu.get(), wide.get(), first, "copy ring, wide rounds of copies in host memory");
+  }
 }
 
 // K/V caches in host memory: with every position there, the reference's tokens, plain and with each
@@ -3258,6 +3384,331 @@ void dv_rounds(const json& g, const std::string& model, const std::string& backe
   }
 }
 
+// Repeated-prompt end-checkpoint first-token replay: live state, rollback window, local checkpoint restore,
+// RAM/disk SnapshotStore restore, changed sampling/penalties/grammar/thinking mask, edited-prompt fallback,
+// and speculative drafter parity.
+void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32_t>& seed_prompt) {
+  const int align = plain->prefill_align();
+  const int target_len = std::min(256, std::max(align, (plain->options().max_ctx - 80) / align * align));
+  const int n = target_len / align * align;
+  std::vector<int32_t> p;
+  p.reserve(size_t(n));
+  for (int i = 0; i < n; ++i) p.push_back(seed_prompt[size_t(i) % seed_prompt.size()]);
+
+  auto run_req = [](Session& s, GenerateRequest rq, std::vector<int>* passes = nullptr) {
+    Out o;
+    if (passes) {
+      passes->clear();
+      rq.on_prefill = [passes](int done, int) { passes->push_back(done); };
+    }
+    GenerateResult res;
+    std::string err;
+    const int rc = generate(s, rq,
+                            [&](std::string_view, const int32_t* t, int nt) {
+                              o.tokens.insert(o.tokens.end(), t, t + nt);
+                              return true;
+                            },
+                            &res, &err);
+    check(rc == 0, "repeated_prompt_replay: generate: " + err);
+    o.usage = res.usage;
+    o.reuse = res.reuse;
+    return o;
+  };
+  auto make_req = [](const std::vector<int32_t>& prompt, int max_new, const SamplingParams& sp = {}) {
+    GenerateRequest rq;
+    rq.prompt = prompt;
+    rq.max_new_tokens = max_new;
+    rq.ignore_eos = true;
+    rq.sampling = sp;
+    return rq;
+  };
+  auto fresh = [&](Engine* e, const GenerateRequest& rq) {
+    Session sf(e);
+    init_checked(sf);
+    return run_req(sf, rq);
+  };
+
+  constexpr int kOut = 16;
+  const SamplingParams greedy{};
+  const SamplingParams samp_a{0.9f, 0.9f, 16, 12345};
+  const SamplingParams samp_b{1.1f, 0.85f, 8, 99999};
+  const SamplingParams samp_pen{0.8f, 0.95f, 16, 4242, 1.2f, 0.8f};
+
+  const Out want_greedy = fresh(plain, make_req(p, kOut, greedy));
+  const Out want_a = fresh(plain, make_req(p, kOut, samp_a));
+  const Out want_b = fresh(plain, make_req(p, kOut, samp_b));
+  const Out want_pen = fresh(plain, make_req(p, kOut, samp_pen));
+
+  // 1. Rollback window + past rollback window (checkpoint restore) + changed sampling & penalties.
+  {
+    Session s(plain);
+    init_checked(s);
+    std::vector<int> passes;
+    const Out cold = run_req(s, make_req(p, 2, greedy), &passes);
+    check(cold.usage.reused_tokens == 0 && cold.tokens == std::vector<int32_t>(want_greedy.tokens.begin(), want_greedy.tokens.begin() + 2),
+          "prompt-end replay: cold baseline matches fresh");
+
+    const Out in_window = run_req(s, make_req(p, kOut, greedy), &passes);
+    check(in_window.usage.reused_tokens == n && passes == std::vector<int>{n} &&
+              in_window.reuse.find("rolled back to prompt end") != std::string::npos &&
+              in_window.tokens == want_greedy.tokens,
+          "prompt-end replay: greedy retry inside rollback window (" + std::to_string(in_window.usage.reused_tokens) +
+              "/" + std::to_string(n) + ", " + in_window.reuse + ", " +
+              first_difference(in_window.tokens, want_greedy.tokens) + ")");
+
+    // Advance well past FLYX_ROUND_SLOTS so the next retry must restore the prompt-end checkpoint.
+    run_req(s, make_req(p, 40, greedy));
+    const Out from_ckpt = run_req(s, make_req(p, kOut, greedy), &passes);
+    check(from_ckpt.usage.reused_tokens == n && passes == std::vector<int>{n} &&
+              from_ckpt.reuse.find("restored the prompt-end checkpoint") != std::string::npos &&
+              from_ckpt.tokens == want_greedy.tokens,
+          "prompt-end replay: greedy retry past rollback window (" + std::to_string(from_ckpt.usage.reused_tokens) +
+              "/" + std::to_string(n) + ", " + from_ckpt.reuse + ", " +
+              first_difference(from_ckpt.tokens, want_greedy.tokens) + ")");
+
+    // Same prompt with fixed-seed stochastic sampling, repeated twice, then changed seed/top_k/top_p and penalties.
+    const Out ra1 = run_req(s, make_req(p, kOut, samp_a), &passes);
+    check(ra1.usage.reused_tokens == n && passes == std::vector<int>{n} && ra1.tokens == want_a.tokens,
+          "prompt-end replay: greedy -> fixed-seed sampled (" + first_difference(ra1.tokens, want_a.tokens) + ")");
+    const Out ra2 = run_req(s, make_req(p, kOut, samp_a), &passes);
+    check(ra2.usage.reused_tokens == n && passes == std::vector<int>{n} && ra2.tokens == want_a.tokens,
+          "prompt-end replay: repeated fixed-seed sampled matches fresh");
+    const Out rb = run_req(s, make_req(p, kOut, samp_b), &passes);
+    check(rb.usage.reused_tokens == n && passes == std::vector<int>{n} && rb.tokens == want_b.tokens,
+          "prompt-end replay: changed seed/temp/top_p/top_k (" + first_difference(rb.tokens, want_b.tokens) + ")");
+    const Out rpen = run_req(s, make_req(p, kOut, samp_pen), &passes);
+    check(rpen.usage.reused_tokens == n && passes == std::vector<int>{n} && rpen.tokens == want_pen.tokens,
+          "prompt-end replay: changed presence/frequency penalties (" +
+              first_difference(rpen.tokens, want_pen.tokens) + ")");
+
+    // Thinking-budget forced first-token mask (guarantees first token differs from greedy).
+    const int vocab = plain->model().desc().vocab;
+    const int32_t forced_tok = (want_greedy.tokens[0] + 1) % vocab;
+    GenerateRequest rq_think = make_req(p, kOut, greedy);
+    rq_think.thinking_budget = 0;
+    rq_think.thinking_inside = true;
+    rq_think.thinking_close = {forced_tok};
+    const Out want_think = fresh(plain, rq_think);
+    const Out got_think = run_req(s, rq_think, &passes);
+    check(got_think.usage.reused_tokens == n && passes == std::vector<int>{n} && !got_think.tokens.empty() &&
+              got_think.tokens[0] == forced_tok && got_think.tokens[0] != want_greedy.tokens[0] &&
+              got_think.tokens == want_think.tokens,
+          "prompt-end replay: forced first-token thinking mask (" +
+              first_difference(got_think.tokens, want_think.tokens) + ")");
+
+    // Grammar mask that rejects the greedy first token and accepts an alternate ASCII token.
+    std::string gram_tag;
+    const std::string g0 = plain->tokenizer().decode({want_greedy.tokens[0]});
+    for (int32_t tok = 0; tok < vocab && gram_tag.empty(); ++tok) {
+      if (tok == want_greedy.tokens[0]) continue;
+      const std::string txt = plain->tokenizer().decode({tok});
+      if (txt.empty() || txt.size() > 8) continue;
+      bool printable = true;
+      for (unsigned char ch : txt)
+        if (ch < 33 || ch > 126) printable = false;
+      if (!printable || (!g0.empty() && txt[0] == g0[0])) continue;
+      try {
+        const std::string cand =
+            json{{"type", "structural_tag"}, {"format", {{"type", "const_string"}, {"value", txt + "Z"}}}}.dump();
+        std::string gerr;
+        auto m = plain->grammar().matcher(cand, &gerr);
+        if (m && m->accept(tok) && !m->accept(want_greedy.tokens[0])) gram_tag = cand;
+      } catch (const std::exception&) {
+      }
+    }
+    if (!gram_tag.empty()) {
+      std::string gerr;
+      auto m_fresh = plain->grammar().matcher(gram_tag, &gerr);
+      auto m_rep = plain->grammar().matcher(gram_tag, &gerr);
+      if (m_fresh && m_rep) {
+        GenerateRequest rq_gf = make_req(p, 4, greedy);
+        rq_gf.grammar = m_fresh.get();
+        const Out want_g = fresh(plain, rq_gf);
+        GenerateRequest rq_gr = make_req(p, 4, greedy);
+        rq_gr.grammar = m_rep.get();
+        const Out got_g = run_req(s, rq_gr, &passes);
+        check(got_g.usage.reused_tokens == n && passes == std::vector<int>{n} && !got_g.tokens.empty() &&
+                  got_g.tokens[0] != want_greedy.tokens[0] && got_g.tokens == want_g.tokens,
+              "prompt-end replay: grammar mask rejects prior first token (" +
+                  first_difference(got_g.tokens, want_g.tokens) + ")");
+      }
+    }
+
+    // SnapshotStore RAM + disk restore of prompt-end checkpoint (when prompt >= kSnapshotWorth = 256).
+    if (n >= 256) {
+      // Refresh greedy run so the prompt-end checkpoint is current.
+      run_req(s, make_req(p, 4, greedy));
+      SnapshotStore ram_store(uint64_t(128) << 20, 65536);
+      std::string why;
+      const int saved = s.save_to(ram_store, &why);
+      check(saved == n, "prompt-end replay: saved prompt-end checkpoint to RAM SnapshotStore (" + why + ")");
+      Session s_ram(plain);
+      init_checked(s_ram);
+      s_ram.set_store(&ram_store);
+      const Out from_ram = run_req(s_ram, make_req(p, kOut, samp_b), &passes);
+      check(from_ram.usage.reused_tokens == n && passes == std::vector<int>{n} && from_ram.tokens == want_b.tokens,
+            "prompt-end replay: restored from RAM SnapshotStore with new sampling (" +
+                std::to_string(from_ram.usage.reused_tokens) + "/" + std::to_string(n) + ", " +
+                first_difference(from_ram.tokens, want_b.tokens) + ")");
+
+      const auto disk_dir =
+          std::filesystem::temp_directory_path() / ("flyx-replay-disk-" + std::to_string(os::process_id()));
+      std::error_code ec;
+      std::filesystem::remove_all(disk_dir, ec);
+      {
+        SnapshotStore disk_store(0, 65536);
+        std::string derr;
+        check(disk_store.set_disk(os::from_path(disk_dir), uint64_t(128) << 20, &derr),
+              "prompt-end replay: set_disk: " + derr);
+        const int saved_disk = s.save_to(disk_store, &why);
+        disk_store.settle();
+        check(saved_disk == n && disk_store.on_disk() >= 1,
+              "prompt-end replay: saved prompt-end checkpoint to disk SnapshotStore (" + why + ")");
+        Session s_disk(plain);
+        init_checked(s_disk);
+        s_disk.set_store(&disk_store);
+        const Out from_disk = run_req(s_disk, make_req(p, kOut, samp_a), &passes);
+        check(from_disk.usage.reused_tokens == n && passes == std::vector<int>{n} && from_disk.tokens == want_a.tokens,
+              "prompt-end replay: restored from disk SnapshotStore with new sampling (" +
+                  std::to_string(from_disk.usage.reused_tokens) + "/" + std::to_string(n) + ", " +
+                  first_difference(from_disk.tokens, want_a.tokens) + ")");
+      }
+      std::filesystem::remove_all(disk_dir, ec);
+    }
+
+    // Edited prompt fallbacks past rollback window: extended reuses full prompt-end checkpoint `n`, while
+    // diverged/shorter end-edits reuse the preceding pass boundary (`before_last`) rather than dropping to 0.
+    const int chunk = plain->prefill_chunk();
+    const int prev_pass = n > chunk ? (n - 1) / chunk * chunk : 0;
+    const int short_len = prev_pass > 0 ? std::max(prev_pass + 2, n - 5) : n - 5;
+    auto p_short = std::vector<int32_t>(p.begin(), p.begin() + std::min(n - 1, short_len));
+    auto p_flip = p;
+    p_flip.back() = (p_flip.back() + 1) % vocab;
+    auto p_ext = p;
+    p_ext.insert(p_ext.end(), {1 % vocab, 2 % vocab, 3 % vocab});
+    auto setup_edited = [&](Session& se) {
+      init_checked(se);
+      GenerateRequest rqp = make_req(p, 40, greedy);
+      rqp.checkpoints = {n};
+      run_req(se, rqp);
+      // Confirm an exact replay preserves the `before_last` checkpoint at `prev_pass`.
+      const Out rep = run_req(se, make_req(p, 40, greedy));
+      check(rep.usage.reused_tokens == n,
+            "prompt-end replay: exact replay before edited fallback (" + rep.reuse + ")");
+    };
+    struct EditCase {
+      const char* label;
+      std::vector<int32_t> prompt;
+      int want_reused;
+    };
+    for (const auto& ec : std::vector<EditCase>{
+             {"extended", p_ext, n},
+             {"diverged", p_flip, prev_pass},
+             {"shorter", p_short, prev_pass},
+         }) {
+      Session se(plain);
+      setup_edited(se);
+      const Out got_e = run_req(se, make_req(ec.prompt, 8, greedy));
+      const Out want_e = fresh(plain, make_req(ec.prompt, 8, greedy));
+      check(got_e.usage.reused_tokens == ec.want_reused && got_e.tokens == want_e.tokens,
+            std::string("prompt-end replay: edited prompt fallback (") + ec.label + ", reused " +
+                std::to_string(got_e.usage.reused_tokens) + "/" + std::to_string(ec.want_reused) + ", " + got_e.reuse +
+                "): " + first_difference(got_e.tokens, want_e.tokens));
+    }
+  }
+
+  // 1b. Non-aligned prompt length when prefill_align > 1: in-window rewind (Path 2) still replays from `n_u`,
+  // while past-window skips unaligned prompt-end checkpointing and safely falls back to the aligned checkpoint.
+  if (align > 1) {
+    const int n_u = std::min(2 * align + 5, plain->options().max_ctx - 80);
+    if (n_u > align && n_u % align != 0) {
+      std::vector<int32_t> pu;
+      pu.reserve(size_t(n_u));
+      for (int i = 0; i < n_u; ++i) pu.push_back(seed_prompt[size_t(i) % seed_prompt.size()]);
+      const int aligned_ck = n_u / align * align;
+      const Out want_ug = fresh(plain, make_req(pu, kOut, greedy));
+      const Out want_ua = fresh(plain, make_req(pu, kOut, samp_a));
+      Session su(plain);
+      init_checked(su);
+      std::vector<int> passes;
+      GenerateRequest rqc = make_req(pu, 2, greedy);
+      rqc.checkpoints = {aligned_ck};
+      run_req(su, rqc);
+      const Out u_rw_g = run_req(su, make_req(pu, 2, greedy), &passes);
+      check(u_rw_g.usage.reused_tokens == n_u && passes == std::vector<int>{n_u} &&
+                u_rw_g.reuse.find("rolled back to prompt end") != std::string::npos &&
+                u_rw_g.tokens == std::vector<int32_t>(want_ug.tokens.begin(), want_ug.tokens.begin() + 2),
+            "prompt-end replay: non-aligned in-window greedy (" + std::to_string(u_rw_g.usage.reused_tokens) + "/" +
+                std::to_string(n_u) + ", " + u_rw_g.reuse + ")");
+      const Out u_rw_a = run_req(su, make_req(pu, kOut, samp_a), &passes);
+      check(u_rw_a.usage.reused_tokens == n_u && passes == std::vector<int>{n_u} &&
+                u_rw_a.reuse.find("rolled back to prompt end") != std::string::npos && u_rw_a.tokens == want_ua.tokens,
+            "prompt-end replay: non-aligned in-window sampled (" + first_difference(u_rw_a.tokens, want_ua.tokens) +
+                ")");
+      // Advance past rollback window: unaligned prompt-end checkpoint was skipped, so fallback resumes at aligned_ck.
+      GenerateRequest rq_past = make_req(pu, 40, greedy);
+      rq_past.checkpoints = {aligned_ck};
+      run_req(su, rq_past);
+      const Out u_past = run_req(su, make_req(pu, kOut, greedy), &passes);
+      check(u_past.usage.reused_tokens == aligned_ck && u_past.tokens == want_ug.tokens,
+            "prompt-end replay: non-aligned past-window falls back to aligned checkpoint (" +
+                std::to_string(u_past.usage.reused_tokens) + "/" + std::to_string(aligned_ck) + ", " + u_past.reuse +
+                ", " + first_difference(u_past.tokens, want_ug.tokens) + ")");
+    }
+  }
+
+  // 2. Speculative decoding (drafter attached): exact parity vs plain on both Path 2 (in-window rewind)
+  // and Path 3 (past rollback window checkpoint restore), verifying drafted rounds run cleanly after replay.
+  if (spec) {
+    Session ss(spec);
+    init_checked(ss);
+    std::vector<int> passes;
+    std::vector<flyx_round_result> trace;
+    run_req(ss, make_req(p, 2, greedy));  // 1 round: inside FLYX_ROUND_SLOTS - 1 (= 2) rollback window
+    ss.trace = &trace;
+    const Out sg_rw = run_req(ss, make_req(p, 2, greedy), &passes);
+    ss.trace = nullptr;
+    int drafted_rw = 0;
+    for (size_t i = 1; i < trace.size(); ++i) drafted_rw += trace[i].n_drafts > 0;
+    check(sg_rw.usage.reused_tokens == n && passes == std::vector<int>{n} &&
+              sg_rw.reuse.find("rolled back to prompt end") != std::string::npos && drafted_rw > 0 &&
+              sg_rw.tokens == std::vector<int32_t>(want_greedy.tokens.begin(), want_greedy.tokens.begin() + 2),
+          "prompt-end replay (" + std::string(spec->drafter()) + "): greedy inside rollback window (" +
+              std::to_string(sg_rw.usage.reused_tokens) + "/" + std::to_string(n) + ", drafted=" +
+              std::to_string(drafted_rw) + ", " + sg_rw.reuse + ")");
+    trace.clear();
+    ss.trace = &trace;
+    const Out sa_rw = run_req(ss, make_req(p, kOut, samp_a), &passes);
+    ss.trace = nullptr;
+    int drafted_sa_rw = 0;
+    for (size_t i = 1; i < trace.size(); ++i) drafted_sa_rw += trace[i].n_drafts > 0;
+    check(sa_rw.usage.reused_tokens == n && passes == std::vector<int>{n} &&
+              sa_rw.reuse.find("rolled back to prompt end") != std::string::npos && drafted_sa_rw > 0 &&
+              sa_rw.tokens == want_a.tokens,
+          "prompt-end replay (" + std::string(spec->drafter()) + "): sampled inside rollback window (" +
+              std::to_string(sa_rw.usage.reused_tokens) + "/" + std::to_string(n) + ", drafted=" +
+              std::to_string(drafted_sa_rw) + ", " + sa_rw.reuse + ", " +
+              first_difference(sa_rw.tokens, want_a.tokens) + ")");
+
+    run_req(ss, make_req(p, 40, greedy));  // past rollback window
+    const Out sg = run_req(ss, make_req(p, kOut, greedy), &passes);
+    check(sg.usage.reused_tokens == n && passes == std::vector<int>{n} &&
+              sg.reuse.find("restored the prompt-end checkpoint") != std::string::npos &&
+              sg.tokens == want_greedy.tokens,
+          "prompt-end replay (" + std::string(spec->drafter()) + "): greedy past rollback (" +
+              std::to_string(sg.usage.reused_tokens) + "/" + std::to_string(n) + ", " + sg.reuse + ", " +
+              first_difference(sg.tokens, want_greedy.tokens) + ")");
+    const Out sa = run_req(ss, make_req(p, kOut, samp_a), &passes);
+    check(sa.usage.reused_tokens == n && passes == std::vector<int>{n} && sa.tokens == want_a.tokens,
+          "prompt-end replay (" + std::string(spec->drafter()) + "): fixed-seed sampled (" +
+              first_difference(sa.tokens, want_a.tokens) + ")");
+    const Out sb = run_req(ss, make_req(p, kOut, samp_b), &passes);
+    check(sb.usage.reused_tokens == n && passes == std::vector<int>{n} && sb.tokens == want_b.tokens,
+          "prompt-end replay (" + std::string(spec->drafter()) + "): changed seed (" +
+              first_difference(sb.tokens, want_b.tokens) + ")");
+  }
+}
+
 int plain_only(const json& g, const std::string& model, const std::string& backend, const std::string& required) {
   auto plain = make(model, backend, false);
   auto plain8 = make(model, backend, false, "", true);
@@ -3277,6 +3728,7 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     }
   }
   prefill_only_checks(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  repeated_prompt_replay(plain.get(), nullptr, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   refused_session(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   // Prompt passes of up to 64 rows, as a real prompt takes them (the engines above pass 16 rows at a time, which run
   // the kernels of a round's 1..16 rows): GEMMs of more rows, the prefill MLP's own epilogue (without adapters).
@@ -3988,12 +4440,23 @@ int main(int argc, char** argv) {
     memory_checks = args[i] == "--device-memory" ? "sessions" : args[i].substr(16);
     args.erase(args.begin() + ptrdiff_t(i));
   }
+  // --copy-ring, anywhere: strata's copies in host memory through the copy ring at long contexts alone
+  // (copy_ring_rounds; golden_cuda_copy_ring).
+  bool copy_ring = false;
+  for (size_t i = 1; i < args.size();) {
+    if (args[i] != "--copy-ring") {
+      ++i;
+      continue;
+    }
+    copy_ring = true;
+    args.erase(args.begin() + ptrdiff_t(i));
+  }
   const bool memory_mode = memory_checks.empty() || memory_checks == "sessions" || memory_checks == "graphs" ||
                            memory_checks == "rooms" || memory_checks == "tiers" || memory_checks == "dvgraphs";
   if (args.size() < 3 || !memory_mode) {
     std::fprintf(stderr, "usage: golden_test ASSET_DIR BACKEND [VARIANT [MODEL [LORA_DIR|- [REQUIRED_DRAFTER]]]] "
-                         "[--device-memory[=graphs|rooms|tiers|dvgraphs]]  (--device-memory: the device memory "
-                         "checks alone)\n");
+                         "[--device-memory[=graphs|rooms|tiers|dvgraphs]] [--copy-ring]  (--device-memory: the device "
+                         "memory checks alone; --copy-ring: the copy ring's at long contexts alone)\n");
     return 2;
   }
   const std::string& dir = args[1];
@@ -4018,6 +4481,10 @@ int main(int argc, char** argv) {
   g_reference_width = g.value("width", 15);
   g_block = flyx::drafter_source_kind(model);
   if (args.size() > 5 && args[5] != "-") g_lora_file = args[5];
+  if (copy_ring) {
+    copy_ring_rounds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+    return flyx::test::finish("golden_test");
+  }
   if (!memory_checks.empty()) {
     const auto prompt = g["cases"][0]["prompt"].get<std::vector<int32_t>>();
     if (memory_checks == "sessions") return device_memory(model, backend, prompt);
@@ -4032,6 +4499,7 @@ int main(int argc, char** argv) {
   auto spec = make(model, backend, true);
   auto plain = make(model, backend, false);
   prefill_only_checks(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  repeated_prompt_replay(plain.get(), spec.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   refused_session(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   // Drafts are compared with the reference's from engines that draft from
   // exact weights; the others draft from NVFP4 copies (the output must not

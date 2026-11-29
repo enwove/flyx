@@ -64,9 +64,10 @@ void SplitRound::defer_experts(const Pass& ps, const MoeBlock& block, float* out
 }
 
 bool SplitRound::capture(Pass ps, int prefix) {
-  // K/V staging can fork a transfer in one span and join it in another. Such sessions use eager submission.
+  // K/V staging can fork a transfer in one span and join it in another (a copy in host memory streams through the
+  // session's copy ring on the stage stream). Such sessions use eager submission.
   if (ps.s->dv.body || std::any_of(ps.s->kv.begin(), ps.s->kv.end(),
-                                   [](const KvBuf& k) { return k.vk || k.kq_stage; }))
+                                   [](const KvBuf& k) { return k.vk || k.copy_hosted; }))
     return false;
   ps.split = this;
   try {

@@ -344,6 +344,13 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   // A prefill's windows of keys past the stagings take the two parities in turn, a small pass past them none (0074).
   std::vector<flyx_seq::StageItem> staged;
   int parity = 0;
+  // A copy in host memory: its chunks (copy_plan, made for the round's prefix by copy_for), each to a buffer of the
+  // copy ring in turn, by DMA up to the prefix (stage_dma) or by the stage kernel.  A wide round reads the copy 16 rows
+  // at a time: a whole copy (one chunk: flyx_bmodel::wide_round) staged so once for all of them, else each 16 rows
+  // copying its chunks itself (flyx_seq::copy_chunks).
+  const int dma_end = s->m->opt.stage_dma ? copy_prefix : 0;
+  int copy_items = 0;
+  if (s->copy_ring > 0) s->copy_plan.dma_end = dma_end;
   auto stage_kv = [&](int kv_idx) {
     const KvBuf& kb = s->kv[size_t(kv_idx)];
     if (kb.vk && ps.reads_cache(kb)) {
@@ -358,8 +365,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
         staged.push_back({kv_idx, false});
       }
     }
-    if (kb.kq_stage && ps.reads_copy_only(kb))
-      staged.push_back({kv_idx, true, copy_prefix, s->copy_scan_end < copy_prefix ? s->copy_scan_end : 0});
+    if (kb.copy_hosted && ps.reads_copy_only(kb) && (ps.rows <= FLYX_MAX_ROWS || s->copy_plan.n == 1))
+      for (int c = 0; c < s->copy_plan.n; ++c)
+        staged.push_back({kv_idx, true, dma_end, 0, -1, c, copy_items++ % s->copy_ring});
   };
   for (size_t i = begin; i < end; ++i) {
     if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i]) continue;
@@ -491,8 +499,15 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         moe_layer(ps, *me);
       } else if (!n.arg0) {
         head(ps, std::get<HeadBlock>(*b), false);
-      } else if (ps.sample_last) {
-        head(ps, std::get<HeadBlock>(*b), true);
+      } else {
+        const auto& hb = std::get<HeadBlock>(*b);
+        if (ps.sample_last) {
+          head(ps, hb, true);
+          CK(cudaMemcpyAsync(s->head_h, rv.b.h, size_t(hb.hidden) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        } else {
+          head_norm(hb, rv, ps.rows - 1, 1, s->head_h, residual16(ps));
+        }
+        s->head_captured = true;
       }
       break;
     case FLYX_NODE_TAP: {
@@ -775,6 +790,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         if (const auto* f = std::get_if<MoeBlock>(p->block[i]); f && !f->cold_gu && !f->route_histogram)
           p->resident_routes += f->top_k;
   if (p->phase == FLYX_PHASE_ROUND && !(p->tree && !p->drafted_tree)) plan_lowered(m, p.get());
+  if (p->phase == FLYX_PHASE_ROUND) m->round_rows = std::max(m->round_rows, std::min(p->max_rows, FLYX_MAX_ROWS));
+  // (a wide tree reads no strata copy: validate_round)
+  if (wide && !p->tree) m->wide_round = true;
   *out = p.release();
   return 0;
 }

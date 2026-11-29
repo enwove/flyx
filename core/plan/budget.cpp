@@ -556,9 +556,39 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
   return true;
 }
 
+uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
+  if (bits < 2 || bits > 4) return 0;
+  for (int i = 0; i < model.n_states; ++i) {
+    const flyx_state& st = model.states[i];
+    if (st.kind != FLYX_STATE_KV || st.draft || st.layers != 1 || st.window > 0 || st.n_kv <= 0 || st.head_dim <= 0)
+      continue;
+    const uint64_t words = (uint64_t(st.head_dim) * uint64_t(bits) + 31) / 32;  // of K's codes, and of V's
+    return uint64_t(st.n_kv) * (2 * words * sizeof(uint32_t) + 2 * 2 * sizeof(uint16_t));
+  }
+  return 0;
+}
+
+bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
+                        uint64_t speed, uint64_t copy_round) {
+  const flyx_seq_layout& l = budget.layout;
+  if (speed == 0 || copy_round < kCopyRoundFloor || l.copy_host <= 0 || l.method == FLYX_KV_READ_ALL ||
+      tiers.gpu >= 0 || tiers.copy_gpu >= 0 || budget.sessions_room == 0)
+    return false;
+  KvTiers t = tiers;
+  t.method = l.method;
+  t.method_arg = l.method_arg;
+  const uint64_t room = budget.sessions_room > UINT64_MAX - speed ? UINT64_MAX : budget.sessions_room + speed;
+  flyx_seq_layout more{};
+  flyx_seq_size size{};
+  std::string why;
+  return tiered(api, bm, l.max_ctx, t, room, &more, &size, &why) && more.copy_host < l.copy_host &&
+         size.host <= budget.host_budget;
+}
+
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
-                        const ResourceLedger& ledger, Budget* budget, bool preserve_exact_prefix) {
+                        const ResourceLedger& ledger, Budget* budget, bool preserve_placement) {
   budget->declined_pair_host_rows = 0;
+  budget->declined_pair_copies = 0;
   const uint64_t device = ledger.budget() ? ledger.available() / 2 : UINT64_MAX;
   const uint64_t host = budget->host_budget / 2;
   if (!host || (budget->session_bytes <= device && budget->session_host_bytes <= host)) return;
@@ -584,10 +614,16 @@ void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
         size.strata_from != original.strata_from) return;
   }
   if (size.host > host) return;
-  if (preserve_exact_prefix && pair.method == FLYX_KV_AUTO && original.copies > 0 &&
-      size.device_positions < std::min(original.device_positions, original.strata_from)) {
-    budget->declined_pair_host_rows = original.strata_from - size.device_positions;
-    return;
+  if (preserve_placement) {
+    // Exact rows moved before AUTO's switch, or more layers' copies in host memory: each crosses the bus every round
+    // (a copy whole past the switch: 604 MB a layer at 1M positions for Inkling-2-Mini), the second session's room
+    // used only while two long conversations run at once.
+    if (pair.method == FLYX_KV_AUTO && original.copies > 0 &&
+        size.device_positions < std::min(original.device_positions, original.strata_from))
+      budget->declined_pair_host_rows = original.strata_from - size.device_positions;
+    if (layout.copy_host > budget->layout.copy_host)
+      budget->declined_pair_copies = layout.copy_host - budget->layout.copy_host;
+    if (budget->declined_pair_host_rows || budget->declined_pair_copies) return;
   }
   budget->layout = layout;
   budget->session_bytes = size.device;

@@ -357,7 +357,7 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
     parent = by_id(parent->parent);
   }
   if (parent && parent->prefix.size() == prefix.size() && parent->media == media &&
-      (staging_only || !parent->staging_only)) {
+      (staging_only || !parent->staging_only) && (!opts.has_head || parent->has_head)) {
     if (history) parent->history = std::move(history);
     parent->used = ++clock_;
     *disk_tip = parent->disk_id;
@@ -376,16 +376,23 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
     return *why = "keeping the incoming conversation's checkpoint", false;
   if (direct && !disk_enabled())
     return *why = "a snapshot of " + gb(bytes) + " does not fit the host cache of " + gb(budget_), false;
-  // A snapshot of the same tokens and media goes first: this one replaces it.
+  // A snapshot of the same tokens and media goes first: this one replaces it, unless the kept one already holds
+  // a prompt-end pre-head vector and this one does not.
   for (size_t i = 0; i < entries_.size(); ++i)
     if (!staging_only && entries_[i].get() != restore && !entries_[i]->disk_id &&
         entries_[i]->prefix == prefix && entries_[i]->media == media) {
+      if (entries_[i]->has_head && !opts.has_head) {
+        if (history) entries_[i]->history = std::move(history);
+        entries_[i]->used = ++clock_;
+        return true;
+      }
       drop(i);
       break;
     }
   auto e = std::make_unique<Entry>();
   e->piece = piece_;
   e->staging_only = staging_only;
+  e->has_head = opts.has_head;
   if (direct) {
     bool room = disk_room(bytes, restore, parent);
     if (!room && parent && disk_enabled()) {
@@ -591,13 +598,14 @@ void SnapshotStore::own_memory() {
 }
 
 const SnapshotStore::Entry* SnapshotStore::find(const std::vector<int32_t>& prompt, size_t limit, size_t floor,
-                                                const std::vector<interfaces::MediaSpan>* media) {
+                                                const std::vector<interfaces::MediaSpan>* media, bool require_head) {
   static const std::vector<interfaces::MediaSpan> kEmptyMedia;
   const auto& pm = media ? *media : kEmptyMedia;
   const Entry* best = nullptr;
   for (const auto& e : entries_) {
     const size_t n = e->prefix.size();
-    if (e->staging_only || n <= floor || n > limit || n > prompt.size() || (best && n < best->prefix.size())) continue;
+    if (e->staging_only || (require_head && !e->has_head) || n <= floor || n > limit || n > prompt.size()) continue;
+    if (best && (n < best->prefix.size() || (n == best->prefix.size() && best->has_head && !e->has_head))) continue;
     if (vision::media_prefix_equal(e->prefix, e->media, prompt, pm) && available(*e)) best = e.get();
   }
   discard_failed_ranges();

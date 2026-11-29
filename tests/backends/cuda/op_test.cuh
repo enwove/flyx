@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cuda_fp8.h>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -244,6 +245,77 @@ inline DevParams* params(int position, int round = 0) {
   return d;
 }
 
+// `bytes` of device memory copied to page-locked host memory the device reads in place (a copy in host memory's home).
+template <class T>
+T* host_mapped(const T* src, size_t n) {
+  void* h = nullptr;
+  CK(cudaHostAlloc(&h, n * sizeof(T), cudaHostAllocMapped));
+  CK(cudaMemcpy(h, src, n * sizeof(T), cudaMemcpyDeviceToHost));
+  return static_cast<T*>(h);
+}
+
+// A copy read in `n` chunks of the scan's `splits` (StrataChunks), as the runtime's copy ring reads a copy in host
+// memory: chunk c holds the keys its splits read for rows at positions [position, position + rows) (whole 32-key
+// tiles), a buffer of its own addressed by position, copied there from the whole copy `src` (on the device) on `st`
+// before its scan.  `cap`: the copy's positions; `words`: its 32-bit words a position and KV head.
+inline StrataChunks chunked_copy(const KvRef& src, int nkv, int cap, int words, int position, int rows, int splits,
+                                 int n, cudaStream_t st) {
+  StrataChunks ch;
+  ch.n = n;
+  const size_t group = size_t(nkv) * 16 * size_t(words) * sizeof(uint32_t), grid = size_t(nkv) * sizeof(__half2);
+  struct Chunk {
+    int lo = 0, hi = 0;
+    StrataChunks::View v;
+  };
+  auto chunks = std::make_shared<std::vector<Chunk>>(size_t(n));
+  for (int c = 0; c < n; ++c) {
+    const int s0 = c * splits / n, s1 = (c + 1) * splits / n;
+    int lo = INT_MAX, hi = 0;
+    for (int r = 0; r < rows; ++r) {
+      int a = 0, b = 0, x = 0, y = 0;
+      attn_split_range(position + r + 1, s0, splits, &a, &b);
+      attn_split_range(position + r + 1, s1 - 1, splits, &x, &y);
+      lo = std::min(lo, a);
+      hi = std::max(hi, y);
+    }
+    lo = lo / 32 * 32;
+    hi = std::max(hi, lo);
+    const int top = std::min((hi + 31) / 32 * 32, strata_positions(cap));
+    const size_t codes = size_t(std::max(32, top - lo) / 16) * group, grids = size_t(std::max(32, hi - lo)) * grid;
+    uint8_t* at = dev<uint8_t>(2 * codes + 2 * grids);
+    auto back = [](uint8_t* p, size_t off) { return reinterpret_cast<uintptr_t>(p) - off; };
+    const size_t code_off = size_t(lo / 16) * group, grid_off = size_t(lo) * grid;
+    Chunk& k = (*chunks)[size_t(c)];
+    k.lo = lo;
+    k.hi = hi;
+    k.v.kq = reinterpret_cast<uint32_t*>(back(at, code_off));
+    k.v.vq = reinterpret_cast<uint32_t*>(back(at + codes, code_off));
+    k.v.kqs = reinterpret_cast<__half2*>(back(at + 2 * codes, grid_off));
+    k.v.vqs = reinterpret_cast<__half2*>(back(at + 2 * codes + grids, grid_off));
+    ch.split[c] = s0;
+    ch.view[c] = k.v;
+    ch.lo[c] = hi > lo ? lo : INT_MAX;
+  }
+  ch.split[n] = splits;
+  ch.before = [=](int c) {
+    const Chunk& k = (*chunks)[size_t(c)];
+    if (k.hi <= k.lo) return;
+    const int top = std::min((k.hi + 31) / 32 * 32, strata_positions(cap));
+    const size_t code_off = size_t(k.lo / 16) * group, codes = size_t((top - k.lo) / 16) * group;
+    const size_t grid_off = size_t(k.lo) * grid, grids = size_t(k.hi - k.lo) * grid;
+    auto copy = [&](const void* from, void* to, size_t off, size_t bytes) {
+      CK(cudaMemcpyAsync(static_cast<uint8_t*>(to) + off, static_cast<const uint8_t*>(from) + off, bytes,
+                         cudaMemcpyDeviceToDevice, st));
+    };
+    copy(src.kq, k.v.kq, code_off, codes);
+    copy(src.vq, k.v.vq, code_off, codes);
+    copy(src.kqs, k.v.kqs, grid_off, grids);
+    copy(src.vqs, k.v.vqs, grid_off, grids);
+  };
+  ch.after = [](int) {};
+  return ch;
+}
+
 inline flyx_tensor_view view_of(const Vec& w, std::vector<uint16_t>* store, int N, int K) {
   store->resize(w.size());
   for (size_t i = 0; i < w.size(); ++i) (*store)[i] = to_bf16(w[i]);
@@ -273,6 +345,7 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
 void test_kv16_saturation();
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8);
+void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx);
 void test_pageable_kv_ops();
 void test_ring_publish();
 void test_quantize_nvfp4();

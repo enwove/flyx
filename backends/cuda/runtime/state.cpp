@@ -664,10 +664,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   return 0;
 }
 
-// Strata attention's scratch for `rows` rows of nh query heads (g_hd: query heads a KV head times the head dim, at
-// most) over nkv KV heads, its selection `st.how` set.
 void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int rows, int nh, int nkv, int hd,
-                    int g_hd = 0) {
+                    int g_hd) {
   if (!g_hd) g_hd = nh / nkv * hd;
   st.lse_stride = ((s->cap + 1) / 2 + 7) / 8 * 8;
   st.sel_stride = std::max(1, st.how.groups(s->cap));
@@ -772,6 +770,7 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
       if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
     }
   if (m->states.ring_width) add(size_mul(m->states.ring_width, sizeof(float)));
+  if (m->hidden > 0) add(size_mul(size_t(m->hidden), sizeof(float)));
   return n;
 }
 
@@ -823,12 +822,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
             return !tiered_cache(m, k) || (k.fp8 && k.nkv == rule.nkv && k.hd == rule.hd);
           })) continue;
       edge = rule.edge_host;
-      if (rule.scan_halves && m->opt.kernels.strata_mma && s->cap >= kRoundSplits * kAttnMinSplitKeys) {
-        // With all splits populated the 32-key-aligned chunk grows monotonically. At shorter lengths
-        // with fewer splits it is at most kAttnMinSplitKeys. This covers all rows of every captured round.
-        int lo;
-        attn_split_range(s->cap, kRoundSplits / 2 - 1, kRoundSplits, &lo, &s->copy_scan_end);
-      }
       break;
     }
   auto hosted = [&](int i) {
@@ -1057,8 +1050,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           b.q_bytes = qn * sizeof(uint32_t);
           b.q_group = size_t(k.nkv) * 16 * b.words * sizeof(uint32_t);
           if (hosted(i)) {
-            b.copy_slot = m->opt.kernels.stage_ahead ? copy_streamed++ % m->opt.strata_copy_slots : 0;
-            s->copy_slots = std::max(s->copy_slots, b.copy_slot + 1);
+            b.copy_hosted = true;
+            ++copy_streamed;
           } else {
             b.copy_off = s->copy_bytes;
             s->copy_bytes += 2 * b.q_span();
@@ -1067,7 +1060,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           b.kq = s->alloc<uint32_t>(qn);
           b.vq = s->alloc<uint32_t>(qn);
         }
-        if (b.copy_slot >= 0) {  // a copy in host memory keeps its grids there, staged with its codes
+        if (b.copy_hosted) {  // a copy in host memory keeps its grids there, staged with its codes
           b.kqs = s->host_alloc<__half2>(size_t(s->cap) * k.nkv);
           b.vqs = s->host_alloc<__half2>(size_t(s->cap) * k.nkv);
         } else {
@@ -1131,16 +1124,20 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     }
     s->kv.push_back(b);
   }
+  if (copy_streamed > 0) copy_ring_geometry(m, s);  // the copy ring: chunks of the scan's splits
   s->pool_finish();  // the stagings and the copy's device home
   s->forget_hot();
   s->create_stage_stream();  // the copies to those caches' stagings
-  if (strata && nh_most > 0) {  // the scratch of a round's strata attention, FLYX_MAX_ROWS rows
+  if (strata && nh_most > 0) {  // the scratch of a round's strata attention: the widest round plan's rows
     StrataScratch& st = s->strata;
     st.how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom : s->kv_bits == 2 ? 16 : 64;
     st.how.least = m->opt.kernels.strata_least;
     st.how.recent = m->opt.kernels.strata_recent;
     st.how.most = m->opt.kernels.strata_most;
-    strata_scratch(m, s, st, FLYX_MAX_ROWS, nh_most, nkv_most, hd_most, g_hd_most);
+    // Its log-sum-exps take rows x query heads x half the context in binary16 (403 MB at 1M positions for 16 rows of
+    // 24 heads): no more rows than a lowered round has (flyx_seq::check_strata_rows refuses a wider one).
+    s->strata_rows = std::clamp(m->round_rows, 1, FLYX_MAX_ROWS);
+    strata_scratch(m, s, st, s->strata_rows, nh_most, nkv_most, hd_most, g_hd_most);
   }
   if (!s->page_layers.empty()) {
     const size_t max_misses = size_t(FLYX_MAX_ROWS) * size_t(nkv_most) * size_t(s->strata.sel_stride);
@@ -1504,6 +1501,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->reply.seen = s->alloc<int>(size_t(std::min(s->cap, V)));
   s->reply.n_seen = s->alloc<int>(1);
   s->ring_dev = s->alloc<flyx_round_result>(kRing);
+  if (H > 0) s->head_h = s->alloc<float>(size_t(H));
   alloc_state(m, s);
 
   s->ld_proj = n.proj;

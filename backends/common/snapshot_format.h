@@ -17,12 +17,13 @@ struct SnapshotHeader {
   uint64_t layout;
   int32_t pos, begin;
   uint64_t bytes;
-  int32_t rope_delta, pad0;
+  int32_t rope_delta, flags;
 };
 
 constexpr uint32_t kSnapshotMagic = 0x504E5346u;  // "FSNP"
 constexpr uint32_t kSnapshotVersion = 3;
 constexpr uint32_t kDeltaVersion = 4;
+constexpr int32_t kSnapshotHasHead = 1;
 
 constexpr uint64_t kFnv1aOffset = 1469598103934665603ull;
 constexpr uint64_t kFnv1aPrime = 1099511628211ull;
@@ -80,11 +81,11 @@ inline bool validate_snapshot_header(const flyx_host_pieces* src, uint64_t bytes
   }
   HostCursor{src}.get(&h, sizeof h);
   if (h.magic != kSnapshotMagic || h.version != (h.begin ? kDeltaVersion : kSnapshotVersion) ||
-      h.layout != expected_layout) {
+      h.layout != expected_layout || (h.flags & ~kSnapshotHasHead) != 0) {
     *err = "a snapshot of another model, layout or version";
     return false;
   }
-  if (h.begin < 0 || h.pos < h.begin || h.pos > max_ctx || h.bytes != expected_size(h.begin, h.pos) ||
+  if (h.begin < 0 || h.pos < h.begin || h.pos > max_ctx || h.bytes != expected_size(h.begin, h.pos, h.flags) ||
       bytes < h.bytes) {
     *err = "a snapshot that does not fit this sequence";
     return false;

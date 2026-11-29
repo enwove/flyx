@@ -134,6 +134,7 @@ class SnapshotStore {
     uint64_t disk_id = 0, parent = 0;
     size_t children = 0;  // only leaves can be evicted
     bool staging_only = false;  // decoded rows an eligible descendant can use, never themselves a prefill checkpoint
+    bool has_head = false;      // snapshot holds the prompt-end pre-head hidden vector for replay_head
     std::shared_ptr<Spill> range_write;  // captures own their buffers until the writer finishes
     // The pieces as the backend reads and writes them.
     flyx_host_pieces view() const {
@@ -146,6 +147,7 @@ class SnapshotStore {
     bool* on_disk = nullptr;
     uint64_t* disk_tip = nullptr;
     bool staging_only = false;
+    bool has_head = false;
     const Entry* restore = nullptr;
     const std::vector<interfaces::MediaSpan>* media = nullptr;
   };
@@ -163,9 +165,9 @@ class SnapshotStore {
     return put(api, seq, slot, prefix, why, PutOptions{});
   }
   // The snapshot holding the most tokens of `prompt`: more than `floor` and at
-  // most `limit` of them.  Null: none.
+  // most `limit` of them (and holding a prompt-end pre-head vector when `require_head`).  Null: none.
   const Entry* find(const std::vector<int32_t>& prompt, size_t limit, size_t floor,
-                    const std::vector<interfaces::MediaSpan>* media = nullptr);
+                    const std::vector<interfaces::MediaSpan>* media = nullptr, bool require_head = false);
   // The stored conversation whose history `text` continues furthest (the whole
   // history's text a prefix of it).  Null: none.
   const History* continued_by(const std::string& text);

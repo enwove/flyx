@@ -56,6 +56,7 @@ struct Budget {
   bool auto_exact = false;
   std::string copy_note;
   int declined_pair_host_rows = 0;  // exact host rows before AUTO's switch in a feasible but declined pair
+  int declined_pair_copies = 0;     // low-bit copies more in host memory in a feasible but declined pair
   // True when account() returned false due to insufficient device memory (not a non-OOM backend error).
   bool oom = false;
 };
@@ -127,10 +128,28 @@ std::string oom_fix_advice(bool has_others, bool has_drafter);
 // Why the context is no longer (b.ctx_limit) and what would give more, for the load's log; "" when nothing cut it.
 std::string ctx_limit_note(const Budget& b);
 
+// The bytes one position of one layer's low-bit copy (FLYX_KV_STRATA, FLYX_KV_AUTO; `bits` bits) takes, from the
+// target's full-attention K/V caches the copies are made of (not a drafter's, not a sliding window's): K's and V's
+// codes of each KV head in whole 32-bit words, and their binary16 (lo, step) pairs.  The CUDA backend's 2- and 4-bit
+// copies hold exactly this; its 3-bit one pads its words, so there it is a floor.  0: no such cache.
+uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
+
+// A low-bit copy in host memory crosses the bus whole every round past the switch; a copy the backend keeps only for
+// speed (flyx_memory_info::speed: the head's) saves a part of a round.  Whether `speed` bytes more room would keep
+// fewer of budget.layout's copies in host memory, the layout placed again as account() placed it, and a copy's
+// bytes a round at the full context (`copy_round`) are kCopyRoundFloor or more: more than the head's copies save.
+// False where the layout hosts no copy, or the GPU's part or the copies' are the user's (tiers.gpu, tiers.copy_gpu).
+constexpr uint64_t kCopyRoundFloor = 128ull << 20;
+bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
+                        uint64_t speed, uint64_t copy_round);
+
 // Try to fit two sessions at the context and attention precision account() selected for one.
 // The model and workspace are already charged to the ledger.
-// With preserve_exact_prefix, keep the single-session layout if the pair would spill more rows read before AUTO's switch.
+// With preserve_placement (sessions the engine decides, not --sessions), keep the single-session layout if the pair
+// would spill more rows read before AUTO's switch (declined_pair_host_rows) or keep more layers' low-bit copies in host
+// memory (declined_pair_copies): each is read over the bus every round, and a second full-context session only pays
+// under two long conversations at once.
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
-                        const ResourceLedger& ledger, Budget* budget, bool preserve_exact_prefix = false);
+                        const ResourceLedger& ledger, Budget* budget, bool preserve_placement = false);
 
 }  // namespace flyx::plan

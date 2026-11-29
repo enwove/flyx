@@ -68,7 +68,7 @@ class Session {
   // holds more of it than those, else nothing.  Returns the number of prompt
   // tokens in the state, or -1 with *err; *how says which it was.
   int prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
-              const std::vector<interfaces::MediaSpan>* media = nullptr);
+              const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true);
   // Save a displaced conversation while preserving the incoming prompt's best stored checkpoint.
   void park_for(const std::vector<int32_t>& prompt, std::string* why,
                 const std::vector<interfaces::MediaSpan>* media = nullptr);
@@ -103,6 +103,10 @@ class Session {
   // Returns true when the backend captured the checkpoint.
   bool take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, Anchor anchor = Anchor::None,
                        bool share = false, const std::vector<interfaces::MediaSpan>* media = nullptr);
+  // If a local checkpoint already holds prompt[0, pos) (and a prompt-end pre-head vector when `require_head`),
+  // refresh its recency/keep state without copying device state again.
+  bool touch_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, bool require_head = false,
+                        const std::vector<interfaces::MediaSpan>* media = nullptr);
   // The state is unknown after a device error: start over next time.
   void reset_after_error();
   // The reply ended.  What the client saw of it (the first `published` of
@@ -137,10 +141,10 @@ class Session {
   void share_checkpoint(int slot, bool spare_only, const SnapshotStore::Entry* restore = nullptr);
   // Slot and position of the longest local checkpoint the prompt can resume; {-1, 0} when none matches.
   std::pair<int, int> checkpoint_for(const std::vector<int32_t>& prompt, int limit,
-                                     const std::vector<interfaces::MediaSpan>& media) const;
+                                     const std::vector<interfaces::MediaSpan>& media, bool require_head = false) const;
   std::optional<int> load_snapshot(const std::vector<int32_t>& prompt, int limit, int floor,
                                    const std::vector<interfaces::MediaSpan>& media, std::string* how,
-                                   std::string* err);
+                                   std::string* err, bool require_head = false);
   void cut_checkpoints(int pos);
 
   Engine* e_;
@@ -169,6 +173,7 @@ class Session {
     uint64_t stamp = 0;
     bool keep = false;            // not replaced until another is kept (GenerateRequest::keep_checkpoint)
     bool system = false;          // restore point shared by different branches near the start
+    bool has_head = false;        // checkpoint holds the prompt-end pre-head hidden vector for replay_head
   } ck_[FLYX_CHECKPOINTS];
   uint64_t ck_clock_ = 0;
 };
