@@ -1787,12 +1787,21 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
                "Gemma 4's assistant: its widths are not its head's and its target's");
         for (int j = 0; j < g.layers; ++j) {
           const flyx_attn_block& a = d.blocks[g.first_layer + 2 * j].attn;
-          expect(a.kv_shared && a.hidden == g.hidden && d.blocks[g.first_layer + 2 * j + 1].mlp.hidden == g.hidden,
+          const flyx_mlp_block& f = d.blocks[g.first_layer + 2 * j + 1].mlp;
+          expect(a.kv_shared && a.hidden == g.hidden && f.hidden == g.hidden,
                  "Gemma 4's assistant: a layer of another width, or one with K/V of its own");
+          // Its draft steps (regions/layers.cpp gemma4_mtp_draft) run q, its norms, rotary and window, o, the norm
+          // after o and mlp_body; kv_shared refused an output gate, q's bias, sinks and the attention's adapters.
+          expect(a.o_b < 0 && a.mrope_section[0] == 0 && a.mrope_section[1] == 0 && a.mrope_section[2] == 0 &&
+                     !a.has_indexer && !a.body_only && a.has_post_norm && !block_rank(f.lora, 3) && !f.has_per_layer,
+                 "Gemma 4's assistant: a layer with what its draft steps do not run (o's bias, 3D rotary, an indexer, "
+                 "adapters, a per-layer stage), or without its norm after o");
         }
         t.pre_proj = L.lin_quant(g.pre_proj, q.mtp);
         t.post_proj = L.lin_quant(g.post_proj, q.mtp);
-        expect(g.ring >= 0 && g.ring < d.n_states && sm.ring[size_t(g.ring)], "Gemma 4's assistant names no ring");
+        expect(g.ring >= 0 && g.ring < d.n_states && sm.ring[size_t(g.ring)] &&
+                   d.states[g.ring].width == g.target_hidden,
+               "Gemma 4's assistant names no ring of its target's width");
         expect(m->mtp_block < 0 && m->eagle4_block < 0 && m->gemma4_mtp_block < 0,
                "Gemma 4's assistant beside another drafter of its kind (MTP's, EAGLE-4's)");
         m->gemma4_mtp_block = i;

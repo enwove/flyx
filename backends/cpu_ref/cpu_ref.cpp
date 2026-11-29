@@ -155,6 +155,13 @@ void lora(const RefModel* M, const flyx_lora& l, const double* x, int rows, int 
   if (l.rank > 0) flyx::ops::linear_lora(x, rows, K, M->w(l.a), M->w(l.b), l.rank, l.scale, N, y);
 }
 
+// Whether a block has an adapter on any of its n linears.
+bool any_adapter(const flyx_lora* l, int n) {
+  for (int i = 0; i < n; ++i)
+    if (l[i].rank > 0) return true;
+  return false;
+}
+
 void norm(const RefModel* M, const flyx_norm& n, const double* x, int len, double* y) {
   if (n.w < 0) {
     if (x != y) std::copy_n(x, len, y);
@@ -1840,6 +1847,42 @@ std::vector<int32_t> token_order_ids(const flyx_tensor_view* t, int vocab) {
   return ids;
 }
 
+// The assistant at open, as the CUDA backend's bind takes it: its blocks where it names them, its layers of its own
+// width on the target's K/V, its head's width and vocabulary, a ring of its target's width, whole clusters (the token
+// order decoded once into m->token_orders).  Its draft steps (gemma4_mtp_attention, mlp) run its layers' q, norms,
+// rotary, window, o, the norm after o and the MLP: a layer with more is refused, as both backends refuse it.
+void open_gemma4_mtp(RefModel* m, const flyx_model_desc& d, const flyx_gemma4_mtp_block& g) {
+  auto is = [&](int j, int kind) { return j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind; };
+  auto refuse = [](const std::string& what) { throw std::runtime_error("gemma4_mtp: " + what); };
+  if (!is(g.embed, FLYX_BLOCK_EMBED) || !is(g.head, FLYX_BLOCK_HEAD) || !is(g.target_head, FLYX_BLOCK_HEAD))
+    refuse("no embedding or head block where it names one");
+  const flyx_head_block& head = d.blocks[g.head].head;
+  if (g.target_hidden != d.hidden || head.hidden != g.hidden || head.vocab != g.vocab)
+    refuse("its widths are not its head's and its target's");
+  if (g.layers < 1 || g.first_layer < 0 || g.first_layer + 2 * g.layers > d.n_blocks)
+    refuse("no layers, or layers past the blocks");
+  for (int j = 0; j < g.layers; ++j) {
+    const int at = g.first_layer + 2 * j;
+    if (!is(at, FLYX_BLOCK_ATTN) || !is(at + 1, FLYX_BLOCK_MLP)) refuse("a layer not an attention and an MLP block");
+    const flyx_attn_block& a = d.blocks[at].attn;
+    const flyx_mlp_block& f = d.blocks[at + 1].mlp;
+    if (!a.kv_shared || a.kv < 0 || a.kv >= d.n_states || d.states[a.kv].kind != FLYX_STATE_KV ||
+        a.hidden != g.hidden || f.hidden != g.hidden)
+      refuse("a layer of another width, or one with K/V of its own");
+    if (a.gate != FLYX_GATE_NONE || a.q_b >= 0 || a.o_b >= 0 || a.sinks >= 0 || has_mrope(a) || a.has_indexer ||
+        a.body_only || !a.has_post_norm || any_adapter(a.lora, 4) || any_adapter(f.lora, 3) || f.has_per_layer)
+      refuse("a layer with what its draft steps do not run (an output gate, biases, sinks, 3D rotary, an indexer, "
+             "adapters, a per-layer stage), or without its norm after o");
+  }
+  if (g.ring < 0 || g.ring >= d.n_states || d.states[g.ring].kind != FLYX_STATE_RING ||
+      d.states[g.ring].width != g.target_hidden)
+    refuse("no ring of its target's width");
+  if (g.centroids < 0) return;
+  if (g.n_centroids < 1 || g.vocab % g.n_centroids || g.top_k < 1 || g.top_k > g.n_centroids || g.token_order < 0)
+    refuse("clusters that do not split its vocabulary");
+  m->token_orders[g.token_order] = token_order_ids(m->w(g.token_order), g.vocab);
+}
+
 // Drafts `width` tokens from the anchor at position p, a step each (backend_abi.h): step 1 from the target's
 // final-normed hidden at p - 1, step i from the step before's h' and draft.
 void gemma4_mtp_draft(RefSeq* s, const flyx_gemma4_mtp_block& B, int width) {
@@ -2439,14 +2482,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // an MLP's activation: a flyx_moe_act without parameters (an MoE block holds SITU's and SWIGLU_OAI's)
       if (k == FLYX_BLOCK_MLP && b.mlp.act != FLYX_MOE_SWIGLU && b.mlp.act != FLYX_MOE_GELU_TANH)
         throw std::runtime_error("an MLP block's activation is not SwiGLU or GELU (tanh)");
-      if (k == FLYX_BLOCK_GEMMA4_MTP) {
-        const auto& g = b.gemma4_mtp;
-        if (g.target_hidden != desc->hidden || g.layers < 1 ||
-            (g.centroids >= 0 && (g.n_centroids < 1 || g.vocab % g.n_centroids || g.top_k < 1 ||
-                                  g.top_k > g.n_centroids || g.token_order < 0)))
-          throw std::runtime_error("gemma4_mtp: its target's width, at least one layer, whole clusters");
-        if (g.centroids >= 0) m->token_orders[g.token_order] = token_order_ids(m->w(g.token_order), g.vocab);
-      }
+      if (k == FLYX_BLOCK_GEMMA4_MTP) open_gemma4_mtp(m.get(), *desc, b.gemma4_mtp);
       // ops::per_layer_input_row's norm has a weight (a flyx_norm may be none only where a block says so)
       if (k == FLYX_BLOCK_PER_LAYER_INPUT && b.per_layer_input.norm.w < 0)
         throw std::runtime_error("a per-layer input block's norm without its weight");
