@@ -512,10 +512,10 @@ void WeightLoader::parallel_rows(size_t n, const std::function<void(size_t, size
 }
 
 void WeightLoader::finish() {
-  if (mixed_stacks_ && m_->verbose)
-    std::fprintf(stderr, "flyx-cuda: %d stacks of several weight formats held in their largest members' (the first, "
-                 "%s)\n", mixed_stacks_, first_mixed_.c_str());
-  mixed_stacks_ = 0;
+  if (!mixed_.empty() && m_->verbose)
+    std::fprintf(stderr, "flyx-cuda: %zu stacks of several weight formats held in their largest members' (the first, "
+                 "%s)\n", mixed_.size(), mixed_.begin()->second.c_str());
+  mixed_.clear();
   pool_.reset();  // join workers while the last async staging copies finish on staging_->st
   if (staging_) {
     CK(cudaStreamSynchronize(staging_->st));
@@ -728,11 +728,11 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     if (mixed && major != kDense && form(w) != major &&
         (t(w)->ndim != 2 || t(w)->shape[1] != K0 || !numbers(t(w))))
       throw std::runtime_error(std::string(t(w)->name) + ": a stack member of another width or format");
-  if (mixed && mixed_stacks_++ == 0)
-    first_mixed_ = std::string(t(ws[0])->name) +
-                   (major == kBlocks ? ": the others quantized to Q8_0"
-                    : major == kFp4  ? ": the others quantized to NVFP4"
-                                     : ": all of it decoded to bf16");
+  if (mixed)
+    mixed_.emplace(ws, std::string(t(ws[0])->name) +
+                           (major == kBlocks ? ": the others quantized to Q8_0"
+                            : major == kFp4  ? ": the others quantized to NVFP4"
+                                             : ": all of it decoded to bf16"));
   if (major == kBlocks) {
     int rows = 0;
     int first = -1;  // the first member kept as stored: how the stack's inputs round

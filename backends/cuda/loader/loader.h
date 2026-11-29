@@ -159,8 +159,7 @@ class WeightLoader {
   std::unordered_map<int, float*> vecs_;     // 1D/small float vectors uploaded once (shared across loop passes)
   std::unordered_map<int, RoundWeight> round_weights_;  // one decision and upload across all loop passes
   std::map<std::vector<int>, Lin> lins_;     // stacked/single linears uploaded once (shared across loop passes)
-  int mixed_stacks_ = 0;                     // lin_stack's stacks of several formats, for finish()'s report
-  std::string first_mixed_;
+  std::map<std::vector<int>, std::string> mixed_;  // lin_stack's stacks of several formats, for finish()'s report
   std::unordered_map<int, ExpertMat> experts_;  // 3D expert tensors uploaded once (shared across loop passes)
   std::unique_ptr<PackedQuantScratch> packed_scratch_;
   std::unique_ptr<LoadStaging> staging_;     // destroyed before packed_scratch_ (syncs st before scratch frees)
