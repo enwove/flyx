@@ -810,6 +810,7 @@ void test_inkling2_rel_attn() {
       {"swa ring f16 hd128 R=9", 8, 2, 128, 16, 16, 16, 64, 90, 9, false},
       {"global fp8 hd128 R=1", 24, 8, 128, 16, 64, 0, 0, 129, 1, true},
       {"swa ring f16 hd128 R=37", 12, 4, 128, 16, 32, 32, 96, 110, 37, false},
+      {"swa ring fp8 hd64 R=101", 4, 2, 64, 8, 48, 48, 160, 176, 101, true},
       {"global f16 hd128 R=37", 8, 2, 128, 16, 128, 0, 0, 50, 37, false},
       {"global fp8 hd128 R=37", 12, 4, 128, 16, 128, 0, 0, 50, 37, true},
       {"swa fp8 hd64 R=5", 8, 4, 64, 8, 16, 16, 64, 70, 5, true},
@@ -1044,13 +1045,25 @@ void test_inkling2_rel_attn() {
       cudaFree(d_op);
     }
 
-    // When rows > FLYX_MAX_ROWS, also verify exact float32 kAttnSplit path (GQA + per-head) and R=1 bit-identity.
     if (is_flash) {
+      // Class K: both sides of the cut use FlashAttention. Feed the same prepared Q/K/V to isolate its reduction.
+      float* d_os = dev<float>(size_t(c.rows) * q_dim);
+      constexpr int cut = FLYX_MAX_ROWS + 1;
+      if (c.rows >= 2 * cut) {
+        for (int start : {0, cut}) {
+          const int count = start == 0 ? cut : c.rows - cut;
+          rel_attention(d_qout + start * q_dim, d_rout + start * c.nh * c.d_rel, kv, d_rb, d_sink + start * c.nh,
+                        c.nh, d_gate + start * q_dim, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent, c.window, count,
+                        P, d_os + start * q_dim, q_dim, d_part, splits, TL, start);
+        }
+        expect_bits(std::string("rel_attn flash cut vs whole ") + c.name, down(d_os, got_o.size()), got_o);
+      }
+
+      // Also verify the float32 split path (GQA + per-head) and R=1 bit-identity.
       KernelOptions kopt{};
       kopt.attention = kAttnSplit;
       Launch Ls = TL;
       Ls.opt = &kopt;
-      float* d_os = dev<float>(size_t(c.rows) * q_dim);
       rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       Vec got_os = down(d_os, size_t(c.rows) * q_dim);

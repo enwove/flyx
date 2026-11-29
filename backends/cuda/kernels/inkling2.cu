@@ -1501,7 +1501,8 @@ __global__ void __launch_bounds__(128)
   const int wrow0 = r0 + warp * 16;
   const int last_row = min(rows, r0 + 64) - 1;
   const int w_first = window > 0 ? max(0, base + r0 - window + 1) : 0;
-  const int kstart = max(k_lo, w_first);
+  // Skip whole key tiles so moving a row to another query block preserves its online softmax groups.
+  const int kstart = max(k_lo, w_first & ~(KT - 1));
   const int kwin = min(base + last_row + 1, k_hi);
 
   float o[NT][4];
@@ -1526,7 +1527,7 @@ __global__ void __launch_bounds__(128)
       for (int i = tid; i < KT * HD / 8; i += 128) {
         const int r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = k0 + r;
         uint4 kb = make_uint4(0, 0, 0, 0), vb = kb;
-        if (pos < kwin) {
+        if (pos >= w_first && pos < kwin) {
           const int cell = kv.slot_of(pos);
           const size_t at = (size_t(cell) * nkv + kvh) * HD + c;
           const uint2 kq = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(kv.k) + at);
@@ -1551,7 +1552,7 @@ __global__ void __launch_bounds__(128)
       const kv16* Vc = static_cast<const kv16*>(kv.v);
       for (int i = tid; i < KT * HD / 8; i += 128) {
         const int r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = k0 + r;
-        const bool ok = pos < kwin;
+        const bool ok = pos >= w_first && pos < kwin;
         const int cell = ok ? kv.slot_of(pos) : 0;
         const size_t at = (size_t(cell) * nkv + kvh) * HD + c;
         cp_async16(&Ks[r][c], Kc + at, ok);
