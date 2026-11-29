@@ -300,6 +300,28 @@ void vision_estimates() {
 }
 
 // Three distinct floating projections: the target's MLP, DSpine's fc and a co-loaded DSpark layer's q.
+// The K/V a position the estimate counts (target_kv_bytes_per_position, which places FLYX_KV_AUTO's switch): the
+// target's full-attention caches, FP8 with their scales or binary16; not a sliding window's ring (Inkling-2's 40
+// window visits: fixed state once the context passes the window), nor a drafter's cache.
+void kv_estimates() {
+  flyx_state st[4]{};
+  st[0].kind = FLYX_STATE_KV, st[0].layers = 1, st[0].n_kv = 8, st[0].head_dim = 128;
+  st[1] = st[0], st[1].window = 1024;
+  st[2] = st[0], st[2].draft = 1;
+  st[3].kind = FLYX_STATE_SHORTCONV, st[3].conv = 4, st[3].channels = 64;
+  flyx_model_desc desc{};
+  desc.n_states = 4;
+  desc.states = st;
+  flyx_open_options opts{};
+  opts.kv_fp8 = 1;
+  flyx_load_estimate e{};
+  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.target_kv_bytes_per_position == 2 * 8 * (128 + 4),
+          "FP8 K/V a position: the full-attention cache's codes and scales, no sliding window's or drafter's");
+  opts.kv_fp8 = 0;
+  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.target_kv_bytes_per_position == 2 * 8 * 128 * 2,
+          "binary16 K/V a position: the full-attention cache's alone");
+}
+
 void companion_estimates() {
   const flyx_tensor_view matrix{"matrix", FLYX_DT_BF16, 2, {3, 64}, nullptr, 3 * 128};
   const flyx_weight weights[] = {{}, {&matrix}, {&matrix}, {&matrix}};
@@ -535,6 +557,7 @@ int main() {
   try {
     vision_estimates();
     companion_estimates();
+    kv_estimates();
     expert_estimates();
     residual_query_extent();
     drafter_dimensions();
