@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "ops/ops.h"
 
@@ -174,6 +175,15 @@ inline bool same_bytes(const void* a, const void* b, size_t bytes) {
 inline void expect_same(const std::string& what, bool same) {
   std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", what.c_str());
   if (!same) ++g_fail;
+}
+// Whether the bf16 rows `got` [rows][K] on the device are rows_to_bf16's of the float32 rows x [rows][ldx] byte for
+// byte: the rows a generic GEMM stages for itself, which a fused producer writes for the GEMM after it.
+inline bool bf16_rows_of(const bf16* got, const float* x, int ldx, int rows, int K) {
+  bf16* want = dev<bf16>(size_t(rows) * K);
+  rows_to_bf16(x, ldx, rows, K, want, 0);
+  const bool same = same_bytes(got, want, size_t(rows) * K * sizeof(bf16));
+  CK(cudaFree(want));
+  return same;
 }
 
 // Launches of the tests: the default stream, the scratch set up in main(), the default options.

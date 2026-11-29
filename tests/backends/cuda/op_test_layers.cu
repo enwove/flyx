@@ -203,7 +203,11 @@ void test_round_rows_bf16() {
 // already rounded) followed by the GEMM that reads it gives the bits of the
 // generic producer and GEMM, for decode rows (split input) and prefill rows
 // (bf16 input), with bf16 and NVFP4 weights; for a round's rows past 16
-// (Launch::round_rows: k_gemm_skinny_mt) with bf16 weights; both layouts of the planes.
+// (Launch::round_rows: k_gemm_skinny_mt) with bf16 weights; both layouts of the planes.  The generic GEMM stages its
+// own input where the producer writes it and the GEMM after it reads it (the skinny GEMMs' plane up to 16 rows, the
+// prefill GEMM's, a round's too, past them), so that input is poisoned between the two (NaN in bf16; in 8 bits
+// integers of -128, which no rounding gives, and NaN scales and sums), and the producer's own rows are held to the
+// generic producer's: in bf16 rows_to_bf16's of its float32 rows, in 8 bits blocks_stage's.
 namespace {
 void fused_producers(const std::string& layout) {
   seed("fused producers");
@@ -235,26 +239,43 @@ void fused_producers(const std::string& layout) {
     return b;
   };
   const BlockMat qg = q8_of(H), qi = q8_of(I), qv = q8_of(vd);
+  const Scratch& sc = *TL.scratch;
   for (int rows : {1, 5, 16, 40, 64}) {
     const std::string tag = " (" + std::to_string(rows) + " rows" + layout + ")";
     float *y1 = dev<float>(size_t(rows) * N), *y2 = dev<float>(size_t(rows) * N);
     auto same = [&](const std::string& what) {
       expect(what + tag, down(y2, size_t(rows) * N), down(y1, size_t(rows) * N), 0);
     };
+    // The bf16 rows of K values a producer leaves for gemm_presplit and gemm_fp4_presplit (split_out), poisoned.
+    auto presplit = [&](int K) { return rows <= 16 ? sc.plane(0, rows, K, "the test") : sc.abuf; };
+    auto poison = [&](int K) { CK(cudaMemset(presplit(K), 0xff, size_t(rows) * K * sizeof(bf16))); };
+    auto poison8 = [&](int K) {  // ... and in 8 bits (a round's with each 16's sum)
+      CK(cudaMemset(sc.q8, 0x80, size_t(rows) * K));
+      CK(cudaMemset(sc.q8_scale, 0xff, size_t(rows) * K / 32 * sizeof(float)));
+      if (rows <= 16) CK(cudaMemset(sc.q8_sums, 0xff, size_t(rows) * K / 16 * sizeof(float)));
+    };
+    // what the producer wrote there: rows_to_bf16's of the generic producer's float32 rows f [rows][K]
+    auto rows_of = [&](const float* f, int K, const std::string& what) {
+      expect_same(what + tag, bf16_rows_of(presplit(K), f, K, rows, K));
+    };
     {  // rmsnorm -> a projection
       float *x = up(randv(size_t(rows) * H)), *h = dev<float>(size_t(rows) * H);
       rmsnorm(x, H, dwn, 1.f, 1e-6f, h, H, rows, H, 0);
       gemm(h, H, bg, N, H, y1, N, rows, false, TL);
+      poison(H);
       rmsnorm_split(x, H, dwn, 1.f, 1e-6f, rows, H, TL);
+      rows_of(h, H, "rmsnorm_split's bf16 rows: rmsnorm's");
       gemm_presplit(bg, N, H, y2, N, rows, false, TL);
       same("rmsnorm, bf16 GEMM");
       gemm_fp4(h, H, fg.q, fg.s, fg.rs, N, H, y1, N, rows, false, TL);
+      poison(H);
       rmsnorm_split(x, H, dwn, 1.f, 1e-6f, rows, H, TL);
       gemm_fp4_presplit(fg.q, fg.s, fg.rs, N, H, y2, N, rows, false, TL);
       same("rmsnorm, NVFP4 GEMM");
       blocks_stage(h, H, H, rows, TL, true);
       const Q8Rows staged = q8_rows(rows, H);
       gemm_blocks_staged(qg, H, y1, N, rows, false, TL);
+      poison8(H);
       rmsnorm_split(x, H, dwn, 1.f, 1e-6f, rows, H, TL, true);
       const bool same8 = q8_rows(rows, H) == staged;
       std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL", ("rmsnorm in 8 bits: blocks_stage's rows" + tag).c_str());
@@ -266,16 +287,20 @@ void fused_producers(const std::string& layout) {
       float *gu = up(randv(size_t(rows) * 2 * I)), *act = dev<float>(size_t(rows) * I);
       swiglu(gu, 2 * I, I, act, I, rows, 0);
       gemm(act, I, bi, N, I, y1, N, rows, false, TL);
+      poison(I);
       swiglu_split(gu, 2 * I, I, rows, TL);
+      rows_of(act, I, "swiglu_split's bf16 rows: swiglu's");
       gemm_presplit(bi, N, I, y2, N, rows, false, TL);
       same("SwiGLU, bf16 GEMM");
       gemm_fp4(act, I, fi.q, fi.s, fi.rs, N, I, y1, N, rows, false, TL);
+      poison(I);
       swiglu_split(gu, 2 * I, I, rows, TL);
       gemm_fp4_presplit(fi.q, fi.s, fi.rs, N, I, y2, N, rows, false, TL);
       same("SwiGLU, NVFP4 GEMM");
       blocks_stage(act, I, I, rows, TL, true);
       const Q8Rows staged = q8_rows(rows, I);
       gemm_blocks_staged(qi, I, y1, N, rows, false, TL);
+      poison8(I);
       swiglu_split(gu, 2 * I, I, rows, TL, true);
       const bool same8 = q8_rows(rows, I) == staged;
       std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL", ("SwiGLU in 8 bits: blocks_stage's rows" + tag).c_str());
@@ -289,16 +314,20 @@ void fused_producers(const std::string& layout) {
       CK(cudaMemset(y2, 0, size_t(rows) * N * 4));
       CK(cudaMemset(y1, 0, size_t(rows) * N * 4));
       gemm(g, vd, bv, N, vd, y1, N, rows, true, TL);
+      poison(vd);
       gdn_gated_norm_split(o, z, vd, dgw, 1e-6f, rows, gd, TL);
+      rows_of(g, vd, "gdn_gated_norm_split's bf16 rows: gdn_gated_norm's");
       gemm_presplit(bv, N, vd, y2, N, rows, true, TL);
       same("gated norm, bf16 GEMM (accumulate)");
       gemm_fp4(g, vd, fv.q, fv.s, fv.rs, N, vd, y1, N, rows, false, TL);
+      poison(vd);
       gdn_gated_norm_split(o, z, vd, dgw, 1e-6f, rows, gd, TL);
       gemm_fp4_presplit(fv.q, fv.s, fv.rs, N, vd, y2, N, rows, false, TL);
       same("gated norm, NVFP4 GEMM");
       blocks_stage(g, vd, vd, rows, TL, true);
       const Q8Rows staged = q8_rows(rows, vd);
       gemm_blocks_staged(qv, vd, y1, N, rows, false, TL);
+      poison8(vd);
       gdn_gated_norm_split(o, z, vd, dgw, 1e-6f, rows, gd, TL, true);
       const bool same8 = q8_rows(rows, vd) == staged;
       std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL", ("gated norm in 8 bits: blocks_stage's rows" + tag).c_str());
@@ -312,13 +341,17 @@ void fused_producers(const std::string& layout) {
       float *x = up(randv(size_t(rows) * H)), *h = dev<float>(size_t(rows) * H);
       rmsnorm(x, H, dwn, 1.f, 1e-6f, h, H, rows, H, 0);
       gemm(h, H, bg, N, H, y1, N, rows, false, LR);
+      poison(H);
       rmsnorm_split(x, H, dwn, 1.f, 1e-6f, rows, H, LR);
+      rows_of(h, H, "a round's rmsnorm_split bf16 rows: rmsnorm's");
       gemm_presplit(bg, N, H, y2, N, rows, false, LR);
       same("a round's rmsnorm, bf16 GEMM");
       float *gu = up(randv(size_t(rows) * 2 * I)), *act = dev<float>(size_t(rows) * I);
       swiglu(gu, 2 * I, I, act, I, rows, 0);
       gemm(act, I, bi, N, I, y1, N, rows, false, LR);
+      poison(I);
       swiglu_split(gu, 2 * I, I, rows, LR);
+      rows_of(act, I, "a round's swiglu_split bf16 rows: swiglu's");
       gemm_presplit(bi, N, I, y2, N, rows, false, LR);
       same("a round's SwiGLU, bf16 GEMM");
       float *o = up(randv(size_t(rows) * vd)), *z = up(randv(size_t(rows) * vd)), *g = dev<float>(size_t(rows) * vd);
@@ -326,7 +359,9 @@ void fused_producers(const std::string& layout) {
       CK(cudaMemset(y2, 0, size_t(rows) * N * 4));
       CK(cudaMemset(y1, 0, size_t(rows) * N * 4));
       gemm(g, vd, bv, N, vd, y1, N, rows, true, LR);
+      poison(vd);
       gdn_gated_norm_split(o, z, vd, dgw, 1e-6f, rows, gd, LR);
+      rows_of(g, vd, "a round's gdn_gated_norm_split bf16 rows: gdn_gated_norm's");
       gemm_presplit(bv, N, vd, y2, N, rows, true, LR);
       same("a round's gated norm, bf16 GEMM (accumulate)");
       for (float* p : {x, h, gu, act, o, z, g}) CK(cudaFree(p));
