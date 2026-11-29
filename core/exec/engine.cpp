@@ -800,8 +800,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     oo.ple_placement = ple_placement;
     oo.ple_hot_bytes = opt_.ple_hot_bytes;
     const auto mem = os::system_memory();
-    const auto keep = opt_.ram_reserve < 0 ? plan::host_keep(mem.total) : uint64_t(opt_.ram_reserve);
-    oo.ple_host_room = mem.available > keep ? mem.available - keep : 0;
+    oo.ple_host_room =
+        plan::ResidencyFitter::ple_host_room(mem.total, mem.available, opt_.host_reserved, opt_.ram_reserve);
     oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
     oo.auto_from = auto_from;
     oo.kv_fp8 = opt_.kv == FLYX_KV_FP8 ? 1 : 0;

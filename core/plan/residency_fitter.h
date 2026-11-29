@@ -21,6 +21,11 @@ class ResidencyFitter {
     available -= std::min(available, ram_reserve >= 0 ? uint64_t(ram_reserve) : host_keep(total));
     return available - std::min(available, reserved);
   }
+  // The host room a PLE table may take: host_room()'s, less the same reserves, so the table's placement and the
+  // offloaded weights' fit agree on what the host has; none where the machine reports no memory.
+  static uint64_t ple_host_room(uint64_t total, uint64_t available, uint64_t reserved, int64_t ram_reserve = -1) {
+    return total && available ? host_room(total, available, reserved, ram_reserve) : 0;
+  }
 
   template <class Probe, class Room, class Reclaim>
   std::optional<Caps> fit_weights(Caps before, Caps limits, bool retry, Probe probe, Room room, Reclaim reclaim) {

@@ -1145,6 +1145,12 @@ int main(int argc, char** argv) {
               Fitter::host_room(32ull << 30, 10ull << 30, 1ull << 30, 0) == (9ull << 30) &&
               Fitter::host_room(32ull << 30, 10ull << 30, 0, int64_t(4ull << 30)) == (6ull << 30),
           "ram_reserve replaces host_keep in the offload host room");
+    // A host PLE table's room takes off the same reserves, the host reservation included (review r3).
+    constexpr uint64_t kTotal = 32ull << 30, kAvailable = 10ull << 30;
+    check(Fitter::ple_host_room(kTotal, kAvailable, 1ull << 30) == Fitter::host_room(kTotal, kAvailable, 1ull << 30) &&
+              Fitter::ple_host_room(kTotal, kAvailable, 3ull << 30, 0) == (7ull << 30) &&
+              Fitter::ple_host_room(16ull << 30, 0, 0) == 0 && Fitter::ple_host_room(0, 8ull << 30, 0) == 0,
+          "the PLE table's host room is the offload host room, none where memory is unreported");
     for (bool pages_reclaimed : {false, true}) {
       Fitter fitter;
       int releases = 0;
