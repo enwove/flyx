@@ -3,8 +3,12 @@
 // unfused moe_dp4a_tile of moe_blocks_impl.cuh, for the block types whose codes and factors it decodes as the GPU
 // does.  The GPU splits K into 32-weight groups, lane s takes groups s, s + 32, ... in ascending order and adds each
 // group's exact integer product of 8-bit codes and 8-bit inputs as fmaf(float(dot), dx * f, acc) (two such for
-// 16-weight sub-groups), then sums the 32 lanes by xor 1, 2, 4, 8, 16 and multiplies by the expert's gain.  This file
-// does the same operations in the same order; an instruction set changes only how the integer products are formed.
+// 16-weight sub-groups; Q8_0's f is its block's binary16 scale), then sums the 32 lanes by xor 1, 2, 4, 8, 16 and
+// multiplies by the expert's gain.  NVFP4 experts follow the rounds' vector kernel instead (k_moe_nvfp4_vec,
+// moe_vec_rounds): float32 inputs, lane s takes the 16-value groups s, s + 32, ..., each group's sum a chain of
+// fmaf(e2m1 value, input, sum) in value order, added as fmaf(sum, e4m3 scale, acc), then the same tree and gain.  This
+// file does the same operations in the same order; an instruction set changes only how the integer products are
+// formed and how many lanes or columns go at once.
 #pragma once
 
 #include <cstddef>
@@ -14,18 +18,24 @@
 
 namespace flyx::cuda {
 
-// Whether the CPU gives the GPU's gate|up bits for this block type (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS).
+// Whether the CPU gives the GPU's gate|up bits for this block type (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and Q8_0 on
+// 8-bit inputs; FLYX_DT_NVFP4, 3D NVFP4 experts, on float32 inputs).
 bool cpu_gate_up_type(int dtype);
-// Bytes of one 256-weight block's payload in the GPU's packed layout (the file's block less its binary16 scale).
+// Bytes of a 256-weight span's payload in the GPU's layout (the file's blocks less their scales; NVFP4: 128 bytes of
+// e2m1 codes), and of its scales (binary16: one for IQ, eight for Q8_0; NVFP4: sixteen e4m3 bytes).
 int cpu_gate_up_stride(int dtype);
+int cpu_gate_up_scale_bytes(int dtype);
+// Whether the type's inputs are float32 rows (NVFP4) rather than 8-bit ones.
+bool cpu_gate_up_f32(int dtype);
 
 struct CpuGateUpJob {
   int dtype = 0, K = 0;
-  const uint8_t* payload = nullptr;  // the expert's first weight row: rows of K / 256 payload blocks, as packed
-  const uint16_t* scales = nullptr;  // their binary16 block scales, K / 256 a row, rows in the same order
+  const uint8_t* payload = nullptr;  // the expert's first weight row: rows of K / 256 payload spans, as the GPU has them
+  const void* scales = nullptr;      // their scales (cpu_gate_up_scale_bytes a span), rows in the same order
   float gain = 1.f;                  // the expert's gain (ExpertMat::rs), 1 without one
   const int8_t* x = nullptr;         // 8-bit inputs, [*][K] (moe_stage_q8)
   const float* dx = nullptr;         // their groups' scales, [*][K / 32]
+  const float* xf = nullptr;         // NVFP4: float32 inputs, [*][K]
   int rows = 0;
   const int* x_rows = nullptr;       // the inputs row r takes (nullptr: row r)
   const int* out_rows = nullptr;     // where row r goes in out (nullptr: row r)
@@ -34,7 +44,7 @@ struct CpuGateUpJob {
 };
 
 // Weight rows [c0, c1) of the expert against every input row.  isa: the widest instruction set to use (scalar, AVX2,
-// or AVX-512 with VNNI); every one gives the same bits.
+// or AVX-512 with VNNI); every one gives the same bits, the scalar form's.
 void cpu_gate_up(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa);
 // The widest instruction set cpu_gate_up can use here: avx512 when the CPU and the OS have AVX-512 F, BW and VNNI.
 CpuIsa cpu_gate_up_isa();
