@@ -20,8 +20,16 @@ bool member(const Zip& zip, const std::string& name, Budget* b, std::string* out
   return zip.read(name, out, b, err);
 }
 
-// The next XML event, a step of work spent on it; kError where the budget ran out.
-XmlReader::Event next(XmlReader& x, Budget* b) { return b->step() ? x.next() : XmlReader::kError; }
+// The next XML event: a step of work, and the bytes it read; kError where the budget ran out, or where elements nest
+// past kMaxXmlDepth (the document is refused, kDepth).
+XmlReader::Event next(XmlReader& x, Budget* b) {
+  if (!b->step()) return XmlReader::kError;
+  const size_t from = x.offset();
+  const XmlReader::Event ev = x.next();
+  if (!b->scan(x.offset() - from)) return XmlReader::kError;
+  if (ev == XmlReader::kStart && x.depth() > kMaxXmlDepth) return b->too_deep(), XmlReader::kError;
+  return ev;
+}
 
 struct Rel {
   std::string id, type, target;
@@ -127,6 +135,10 @@ std::string body_text(std::string_view xml, bool word, Budget* b) {
       }
       open.push_back(n);
       if (n == "tbl") {
+        if (tables.size() == size_t(kMaxTableDepth)) {
+          b->too_deep();
+          break;
+        }
         tables.push_back({});
       } else if (n == "tr" && !tables.empty()) {
         tables.back().cells.clear();
@@ -155,19 +167,26 @@ std::string body_text(std::string_view xml, bool word, Budget* b) {
     if (n == "p") {
       emit("\n");
     } else if (n == "tc" && !tables.empty()) {
+      if (!b->scan(tables.back().cell.size())) break;
       tables.back().cells.push_back(squeeze(tables.back().cell));
       tables.back().cell.clear();
     } else if (n == "tr" && !tables.empty()) {
+      // The cells' text was spent as it was written; the separators and the line's end are spent here, and the copy
+      // into the enclosing cell (a nested table's row) is work.
       auto& t = tables.back();
       if (!b->take_text(3 * t.cells.size() + 1)) break;
       std::string line;
       for (size_t i = 0; i < t.cells.size(); ++i) line += (i ? " | " : "") + t.cells[i];
       t.cells.clear();
+      if (!b->scan(line.size())) break;
       if (tables.size() > 1) tables[tables.size() - 2].cell += line + " ";
       else out += line + "\n";
     } else if (n == "tbl" && !tables.empty()) {
       tables.pop_back();
-      if (tables.empty()) out += "\n";
+      if (tables.empty()) {
+        if (!b->take_text(1)) break;
+        out += "\n";
+      }
     }
   }
   return out;
@@ -185,21 +204,27 @@ int column_of(std::string_view ref) {
   return col;
 }
 
+// The workbook's shared strings, kept while every sheet is read: each entry a kept object (b's nodes), it and its text
+// bytes kept (b's expand), so a member of millions of empty <si/> is refused rather than held.
 std::vector<std::string> shared_strings(std::string_view xml, Budget* b) {
   std::vector<std::string> out;
   XmlReader x(xml);
   std::vector<std::string_view> open;
   int skip = 0;
-  for (auto ev = next(x, b); ev != XmlReader::kDone && ev != XmlReader::kError; ev = next(x, b)) {
+  for (auto ev = next(x, b); ev != XmlReader::kDone && ev != XmlReader::kError && b->ok(); ev = next(x, b)) {
     if (ev == XmlReader::kStart) {
       if (skip || x.name() == "rPh") {
         ++skip;
         continue;
       }
       open.push_back(x.name());
-      if (x.name() == "si") out.emplace_back();
+      if (x.name() == "si" && b->take(&b->nodes, 1, Budget::kNodes) &&
+          b->take(&b->expand, sizeof(std::string), Budget::kExpand))
+        out.emplace_back();
     } else if (ev == XmlReader::kText) {
-      if (!skip && !open.empty() && open.back() == "t" && !out.empty()) out.back() += x.text();
+      if (!skip && !open.empty() && open.back() == "t" && !out.empty() &&
+          b->take(&b->expand, x.text().size(), Budget::kExpand))
+        out.back() += x.text();
     } else if (skip) {
       --skip;
     } else if (!open.empty()) {
@@ -210,7 +235,8 @@ std::vector<std::string> shared_strings(std::string_view xml, Budget* b) {
 }
 
 // A sheet's rows: a line each, its cells from column A separated by " | " (at most kMaxColumns of them).  A cell's
-// text is spent from b before it is copied (a shared string can be repeated in millions of cells).
+// text is spent from b before it is copied (a shared string can be repeated in millions of cells), and a row's
+// separators, one for every column up to its last (empty ones too), before the row is written.
 std::string sheet_text(std::string_view xml, const std::vector<std::string>& strings, Budget* b) {
   constexpr int kMaxColumns = 1024;
   XmlReader x(xml);
@@ -269,15 +295,17 @@ std::string sheet_text(std::string_view xml, const std::vector<std::string>& str
       } else if (type == "b") {
         source = value == "1" ? &kTrue : value == "0" ? &kFalse : &value;
       }
-      if (!b->take_text(source->size() + 3)) break;
+      if (!b->take_text(source->size())) break;
       std::string text = *source;
       last_col = col;
       text = squeeze(text);
       if (!text.empty() && col <= kMaxColumns) row[col] = std::move(text);
     } else if (n == "row") {
       if (row.empty()) continue;
+      const int last = row.rbegin()->first;
+      if (!b->take_text(3 * size_t(last - 1) + 1)) break;
       std::string line;
-      for (int c = 1; c <= row.rbegin()->first; ++c) {
+      for (int c = 1; c <= last; ++c) {
         if (c > 1) line += " | ";
         if (auto it = row.find(c); it != row.end()) line += it->second;
       }
@@ -330,7 +358,10 @@ bool read_pptx(const Zip& zip, std::string_view pages, Budget* b, Body* out, std
     const std::string text = body_text(slide, false, b);
     if (!b->ok()) return *err = "slide " + std::to_string(k), false;
     const std::string tidy = tidy_text(text);
-    out->text("[slide " + std::to_string(k) + "]\n" + (tidy.empty() ? "" : tidy + "\n") + "\n");
+    // The text was spent as it was written; its marker and line ends are spent here.
+    const std::string marker = "[slide " + std::to_string(k) + "]\n";
+    if (!b->take_text(marker.size() + 2)) return *err = "slide " + std::to_string(k), false;
+    out->text(marker + (tidy.empty() ? "" : tidy + "\n") + "\n");
   }
   return true;
 }
@@ -371,7 +402,9 @@ bool read_xlsx(const Zip& zip, Budget* b, Body* out, std::string* err) {
     const std::string text = sheet_text(sheet, strings, b);
     if (!b->ok()) return *err = "sheet " + clip_utf8(name, 64), false;
     const std::string tidy = tidy_text(text);
-    // The sheet's name is the writer's: its markup characters as entities, like the wrapper's attributes.
+    // The sheet's name is the writer's: its markup characters as entities, like the wrapper's attributes.  The marker
+    // (as escaped) and the line ends are spent before the name is escaped.
+    if (!b->take_text(escaped_size(name) + 11)) return *err = "sheet " + clip_utf8(name, 64), false;
     out->text("[sheet " + escape_markup(name, true) + "]\n" + (tidy.empty() ? "" : tidy + "\n") + "\n");
   }
   return true;

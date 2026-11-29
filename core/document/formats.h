@@ -17,16 +17,24 @@ namespace flyx::document {
 
 class Zip;
 
-// What reading one document may cost, spent as it is read: what it expands to, what it keeps parsed, the steps it
-// takes and the time; and the text its request may still take.  A reader that runs out of one stops at once and
-// fails; `hit` says which ran out (the request's error names it).  Every limit is the request's (HTTP 400).
+// What reading one document may cost, spent as it is read: what it expands to and keeps, what it keeps parsed, the
+// page content it interprets, the steps it takes and the time; and the text it may give.  A reader that runs out of
+// one stops at once and fails; `hit` says which ran out (the request's error names it).  Every limit is the
+// request's (HTTP 400).
 struct Budget {
-  uint64_t expand = kMaxExpanded;  // bytes taken out of the file: streams decompressed or copied, archive members
-  uint64_t nodes = kMaxNodes;      // PDF objects parsed and kept, CMap entries, object stream index entries
-  uint64_t work = kMaxWork;        // steps: tokens, operators, glyphs, lookups, page-tree visits, DEFLATE blocks
-  size_t text = kMaxText;          // text bytes the request may still take
-  double deadline_ms = 0;          // os::now_ms() past this, the document took too long (0: no deadline)
-  enum Hit { kNone, kExpand, kNodes, kWork, kTime, kText } hit = kNone;
+  // Bytes taken out of the file or kept from it: streams decompressed or copied, archive members, the strings and
+  // names of kept PDF objects, an Excel workbook's shared strings.
+  uint64_t expand = kMaxExpanded;
+  uint64_t nodes = kMaxNodes;        // PDF objects parsed and kept, CMap entries, object stream index entries,
+                                     // shared strings
+  uint64_t content = kMaxContent;    // page content interpreted: each page's, and a form's each time it is drawn
+  // Steps: tokens, operators, glyphs, lookups, page-tree visits, XML events, DEFLATE blocks, and every
+  // kBytesPerStep bytes scanned (comments, strings, XML text, searches).
+  uint64_t work = kMaxWork;
+  size_t text = kMaxText;            // text bytes the document may still give
+  double deadline_ms = 0;            // os::now_ms() past this, the document took too long (0: no deadline)
+  enum Hit { kNone, kExpand, kNodes, kContent, kWork, kTime, kText, kDepth } hit = kNone;
+  static constexpr uint64_t kBytesPerStep = 16;
 
   bool ok() const { return hit == kNone; }
   // Takes n of *left, or records `why` and refuses.
@@ -44,9 +52,18 @@ struct Budget {
   }
   // n steps of work; now and then the clock too.
   bool step(uint64_t n = 1);
+  // n bytes scanned: a step of work for every kBytesPerStep of them.
+  bool scan(uint64_t n) {
+    bytes_ += n;
+    const uint64_t steps = bytes_ / kBytesPerStep;
+    bytes_ %= kBytesPerStep;
+    return steps ? step(steps) : ok();
+  }
+  // Markup or tables nested past what is read: the document is refused (kDepth).
+  bool too_deep() { return hit == kNone ? (hit = kDepth, false) : false; }
 
  private:
-  uint64_t since_clock_ = 0;
+  uint64_t since_clock_ = 0, bytes_ = 0;
 };
 
 // What a reader gives: attributes for the <document> tag (` pages="12"`), and its content in order.

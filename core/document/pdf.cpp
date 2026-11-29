@@ -70,7 +70,9 @@ constexpr uint64_t kMaxTransient = uint64_t(1) << 17;
 
 // PDF's tokens over bytes: objects, and the keywords (operators) between them.  Each object read is a step of b's
 // work and one of *nodes (b's kept objects, or an allowance for objects parsed and soon dropped); with `soft`, the
-// allowance running out only ends the parse (exhausted), without failing the document.
+// allowance running out only ends the parse (exhausted), without failing the document.  The bytes scanned (white
+// space, comments, strings, names, keywords) are work too, and a kept object's strings and names are bytes kept
+// (b's expand): one object of a huge string, named by many numbers, is refused rather than kept once for each.
 struct Lexer {
   const uint8_t* p = nullptr;
   size_t n = 0, i = 0;
@@ -79,6 +81,12 @@ struct Lexer {
   bool soft = false, exhausted = false;
 
   bool stopped() const { return exhausted || (b && !b->ok()); }
+  void scanned(size_t from) {
+    if (b && i > from) b->scan(i - from);
+  }
+  bool keep(const std::string& s) {
+    return !b || nodes != &b->nodes || b->take(&b->expand, s.size(), Budget::kExpand);
+  }
   bool spend() {
     if (!b) return true;
     if (!b->step()) return false;
@@ -92,6 +100,7 @@ struct Lexer {
     return true;
   }
   void skip() {
+    const size_t from = i;
     while (i < n) {
       if (ws(p[i])) {
         ++i;
@@ -101,6 +110,7 @@ struct Lexer {
         break;
       }
     }
+    scanned(from);
   }
   bool end() {
     skip();
@@ -110,6 +120,7 @@ struct Lexer {
     skip();
     const size_t s = i;
     while (i < n && regular(p[i])) ++i;
+    scanned(s);
     return {reinterpret_cast<const char*>(p) + s, i - s};
   }
   // A non-negative integer here (and nothing more of a number), or false with i unchanged.
@@ -124,6 +135,7 @@ struct Lexer {
     return true;
   }
   double number() {
+    const size_t from = i;
     bool neg = false, any = false;
     while (i < n && (p[i] == '+' || p[i] == '-')) neg = p[i++] == '-' ? !neg : neg;
     double v = 0, scale = 0;
@@ -138,14 +150,21 @@ struct Lexer {
       if (scale) scale *= 10;
     }
     while (i < n && regular(p[i])) ++i;  // the rest of a malformed number
+    scanned(from);
     if (!any) return 0;
     if (scale) v /= scale;
     return neg ? -v : v;
   }
   void literal(std::string* out) {
-    ++i;
+    const size_t from = i++;
     int depth = 1;
     while (i < n) {
+      // A run of ordinary bytes at once.
+      size_t run = i;
+      while (run < n && p[run] != '\\' && p[run] != '(' && p[run] != ')') ++run;
+      out->append(reinterpret_cast<const char*>(p) + i, run - i);
+      i = run;
+      if (i >= n) break;
       const uint8_t c = p[i++];
       if (c == '\\') {
         if (i >= n) break;
@@ -179,9 +198,10 @@ struct Lexer {
         out->push_back(char(c));
       }
     }
+    scanned(from);
   }
   void hex(std::string* out) {
-    ++i;
+    const size_t from = i++;
     int hi = -1;
     while (i < n && p[i] != '>') {
       const int d = hexval(p[i++]);
@@ -195,9 +215,10 @@ struct Lexer {
     }
     if (hi >= 0) out->push_back(char(hi * 16));
     if (i < n) ++i;
+    scanned(from);
   }
   void name(std::string* out) {
-    ++i;
+    const size_t from = i++;
     while (i < n && regular(p[i])) {
       if (p[i] == '#' && i + 2 < n && hexval(p[i + 1]) >= 0 && hexval(p[i + 2]) >= 0) {
         out->push_back(char(hexval(p[i + 1]) * 16 + hexval(p[i + 2])));
@@ -206,6 +227,7 @@ struct Lexer {
         out->push_back(char(p[i++]));
       }
     }
+    scanned(from);
   }
   // One object here.  False at a keyword (i left at it), at a stray delimiter (i past it), at the end, or where the
   // budget ran out (stopped()).
@@ -217,12 +239,12 @@ struct Lexer {
     if (c == '/') {
       out->t = Obj::kName;
       name(&out->s);
-      return true;
+      return keep(out->s);
     }
     if (c == '(') {
       out->t = Obj::kStr;
       literal(&out->s);
-      return true;
+      return keep(out->s);
     }
     if (c == '<') {
       if (i + 1 < n && p[i + 1] == '<') {
@@ -245,6 +267,7 @@ struct Lexer {
           }
           std::string key;
           name(&key);
+          if (!keep(key)) return true;
           Obj v;
           const size_t at = i;
           if (!value(&v, depth + 1)) {
@@ -261,7 +284,7 @@ struct Lexer {
       }
       out->t = Obj::kStr;
       hex(&out->s);
-      return true;
+      return keep(out->s);
     }
     if (c == '[') {
       ++i;
@@ -620,8 +643,11 @@ struct CMap {
   }
 };
 
+// A ToUnicode mapping's text: at most kMaxUnits UTF-16 units (a ligature's few letters; a longer one is cut).
+constexpr size_t kMaxUnits = 32;
 std::vector<uint16_t> utf16_units(std::string_view s) {
   std::vector<uint16_t> out;
+  s = s.substr(0, 2 * kMaxUnits);
   for (size_t i = 0; i + 1 < s.size(); i += 2) out.push_back(uint16_t(uint8_t(s[i]) << 8 | uint8_t(s[i + 1])));
   if (s.size() == 1) out.push_back(uint8_t(s[0]));
   return out;
@@ -874,6 +900,7 @@ class Doc {
         return *why = "uses the unsupported filter " + name, false;
       }
       if (next.size() > kMaxStream || !b_->take(&b_->expand, next.size(), Budget::kExpand)) return past();
+      if (!b_->scan(cur.size() + next.size())) return *why = "too complex", false;
       cur = std::move(next);
     }
     *out = std::move(cur);
@@ -912,10 +939,17 @@ class Doc {
     uint64_t a = 0;    // the offset, or the object stream's number
     uint32_t b = 0;    // the index in the object stream
   };
+  // An object stream's objects.  Each lies in data[offset, end): end is where the next object (by offset) starts, so
+  // no two objects share bytes.  An entry that repeats an offset is dropped (offset npos), the first in the stream's
+  // order kept: otherwise one object's bytes (a huge string, say) would be parsed and kept again for every number.
   struct ObjStm {
+    struct Slot {
+      int number;
+      size_t offset, end;
+    };
     std::string data;
-    std::vector<std::pair<int, size_t>> index;  // object number, offset in data, in the stream's order
-    std::unordered_map<int, size_t> where;      // object number -> offset (the first of a number)
+    std::vector<Slot> index;                // in the stream's order
+    std::unordered_map<int, size_t> where;  // object number -> its first slot that holds one
   };
 
   // An /Encrypt entry in the trailer; or, where the trailer came from scanning the file, an /Encrypt key anywhere in
@@ -998,19 +1032,29 @@ class Doc {
     const auto it = xref_.find(number);
     if (it == xref_.end() || it->second.type == 0) return false;
     if (it->second.type == 1) {
+      // Where the cross-reference came from scanning the file, an object's tokens end where the next object found
+      // starts (as the scan read them): a string left open in each of many objects is not read, and kept, to the end
+      // of the file for every one of them.
+      size_t tokens_end = SIZE_MAX;
+      if (scanned_) {
+        const auto after = std::upper_bound(starts_.begin(), starts_.end(), size_t(it->second.a));
+        tokens_end = after == starts_.end() ? n_ : *after;
+      }
       int found = 0;
-      return it->second.a < n_ && indirect(size_t(it->second.a), &found, out, &b_->nodes) && found == number;
+      return it->second.a < n_ && indirect(size_t(it->second.a), &found, out, &b_->nodes, false, tokens_end) &&
+             found == number;
     }
     ObjStm* stm = object_stream(int(it->second.a));
     if (!stm) return false;
-    size_t offset = std::string::npos;
-    if (it->second.b < stm->index.size() && stm->index[it->second.b].first == number) {
-      offset = stm->index[it->second.b].second;
+    const ObjStm::Slot* slot = nullptr;
+    if (it->second.b < stm->index.size() && stm->index[it->second.b].number == number &&
+        stm->index[it->second.b].offset != std::string::npos) {
+      slot = &stm->index[it->second.b];
     } else if (const auto w = stm->where.find(number); w != stm->where.end()) {
-      offset = w->second;
+      slot = &stm->index[w->second];
     }
-    if (offset == std::string::npos || offset >= stm->data.size()) return false;
-    Lexer L{reinterpret_cast<const uint8_t*>(stm->data.data()), stm->data.size(), offset, b_, &b_->nodes};
+    if (!slot) return false;
+    Lexer L{reinterpret_cast<const uint8_t*>(stm->data.data()), slot->end, slot->offset, b_, &b_->nodes};
     if (!L.value(out)) return false;
     if (out->t == Obj::kStream) out->t = Obj::kDict;  // object streams hold no streams
     return true;
@@ -1029,10 +1073,27 @@ class Doc {
       for (int k = 0; k < count && b_->step() && b_->take(&b_->nodes, 1, Budget::kNodes); ++k) {
         long long objnum = 0, off = 0;
         if (!L.integer(&objnum) || !L.integer(&off)) break;
-        const int num_in = int(std::min<long long>(objnum, INT32_MAX));
-        stm->index.push_back({num_in, first + size_t(off)});
-        stm->where.try_emplace(num_in, first + size_t(off));
+        stm->index.push_back({int(std::min<long long>(objnum, INT32_MAX)), first + size_t(off), 0});
       }
+      // The slots by offset (the stream's order among equal ones): the first of an offset keeps it, ending where the
+      // next offset starts.
+      std::vector<std::pair<size_t, size_t>> by_offset;  // offset, slot
+      by_offset.reserve(stm->index.size());
+      for (size_t k = 0; k < stm->index.size(); ++k) by_offset.push_back({stm->index[k].offset, k});
+      std::sort(by_offset.begin(), by_offset.end());
+      for (size_t j = 0, next = 0; j < by_offset.size(); ++j) {
+        const auto [offset, k] = by_offset[j];
+        if ((j > 0 && by_offset[j - 1].first == offset) || offset >= stm->data.size()) {
+          stm->index[k].offset = std::string::npos;
+          continue;
+        }
+        next = std::max(next, j + 1);
+        while (next < by_offset.size() && by_offset[next].first == offset) ++next;
+        stm->index[k].end = next < by_offset.size() ? std::min(by_offset[next].first, stm->data.size())
+                                                    : stm->data.size();
+      }
+      for (size_t k = 0; k < stm->index.size(); ++k)
+        if (stm->index[k].offset != std::string::npos) stm->where.try_emplace(stm->index[k].number, k);
       result = stm.get();
     }
     streams_[number] = std::move(stm);
@@ -1052,9 +1113,11 @@ class Doc {
     return it == endstreams_.end() ? n_ : *it;
   }
 
-  // "N G obj ... endobj" at `offset`, a stream's data located; its objects spent from *nodes.
-  bool indirect(size_t offset, int* number, Obj* out, uint64_t* nodes, bool soft = false) {
-    Lexer L{p_, n_, offset, b_, nodes, soft};
+  // "N G obj ... endobj" at `offset`, a stream's data located; its objects spent from *nodes.  The object's own
+  // tokens are read up to `tokens_end` (a stream's data may run past it).
+  bool indirect(size_t offset, int* number, Obj* out, uint64_t* nodes, bool soft = false,
+                size_t tokens_end = SIZE_MAX) {
+    Lexer L{p_, std::min(n_, tokens_end), offset, b_, nodes, soft};
     long long num_v = 0, gen = 0;
     if (!L.integer(&num_v) || !L.integer(&gen) || L.word() != "obj") return false;
     *number = int(std::min<long long>(num_v, INT32_MAX));
@@ -1201,7 +1264,9 @@ class Doc {
     if (scanned_) return;
     scanned_ = true;
     std::unordered_map<int, Entry> found;
+    std::vector<size_t>& starts = starts_;
     static constexpr char kObj[] = "obj";
+    if (!b_->scan(n_)) return;
     for (const uint8_t* q = p_; (q = std::search(q, p_ + n_, kObj, kObj + 3)) != p_ + n_; ++q) {
       const size_t at = size_t(q - p_);
       if (at + 3 < n_ && regular(p_[at + 3])) continue;
@@ -1221,11 +1286,15 @@ class Doc {
       if (!back_digits() || (j > 0 && regular(p_[j - 1]))) continue;
       long long number = 0;
       for (size_t k = j; k < num_end; ++k) number = std::min<long long>(number * 10 + (p_[k] - '0'), kMaxObjects);
-      if (number > 0 && number < kMaxObjects) found[int(number)] = {1, j, 0};
+      if (number > 0 && number < kMaxObjects) {
+        found[int(number)] = {1, j, 0};
+        starts.push_back(j);
+      }
       if (!b_->step()) return;
     }
     std::vector<size_t> trailers;
     static constexpr char kTrailer[] = "trailer";
+    if (!b_->scan(n_)) return;
     for (const uint8_t* q = p_; (q = std::search(q, p_ + n_, kTrailer, kTrailer + 7)) != p_ + n_; ++q)
       trailers.push_back(size_t(q - p_));
     Obj last;
@@ -1248,10 +1317,14 @@ class Doc {
     std::unordered_map<int, Entry> packed;
     for (const int number : numbers) {
       if (!b_->ok()) return;
+      // An object's tokens end where the next object found starts: a string left open in each of many objects is
+      // read to that object's end, not to the end of the file.
       Obj o;
       int got = 0;
       uint64_t allowance = kMaxTransient;
-      if (!indirect(size_t(found[number].a), &got, &o, &allowance, true) || !o.dict()) continue;
+      const size_t at = size_t(found[number].a);
+      const auto after = std::upper_bound(starts.begin(), starts.end(), at);
+      if (!indirect(at, &got, &o, &allowance, true, after == starts.end() ? n_ : *after) || !o.dict()) continue;
       const Obj* type = o.find("Type");
       if (!type || type->t != Obj::kName) continue;
       if (type->s == "Catalog" && !last.find("Root")) {
@@ -1268,7 +1341,8 @@ class Doc {
       } else if (type->s == "ObjStm") {
         if (ObjStm* stm = object_stream(number))
           for (size_t k = 0; k < stm->index.size(); ++k)
-            packed.try_emplace(stm->index[k].first, Entry{2, uint64_t(number), uint32_t(k)});
+            if (stm->index[k].offset != std::string::npos)
+              packed.try_emplace(stm->index[k].number, Entry{2, uint64_t(number), uint32_t(k)});
       }
     }
     for (const auto& [number, e] : packed) xref_.try_emplace(number, e);
@@ -1401,6 +1475,7 @@ class Doc {
   bool xref_read_ = false, scanned_ = false, adopted_ = false, endstreams_found_ = false;
   Obj trailer_, scanned_trailer_;
   std::vector<std::unique_ptr<Obj>> retired_;  // trailers replaced: what referred into them stays good
+  std::vector<size_t> starts_;                  // scanning: every "N G obj" found, in file order
   uint64_t visits_ = 0;
   std::vector<size_t> endstreams_;
   std::unordered_map<int, Entry> xref_;
@@ -1449,6 +1524,7 @@ class PageReader {
         if (!b_->ok()) return;
       }
     }
+    if (!b_->take(&b_->content, data.size(), Budget::kContent)) return;
     State st;
     interpret(data, resources ? *resources : kNull, st, 0);
   }
@@ -1536,12 +1612,14 @@ class PageReader {
       if (w.empty()) ++L.i;
     }
     if (L.i < L.n) ++L.i;
-    for (size_t j = L.i; j + 1 < L.n; ++j)
+    const size_t from = L.i;
+    L.i = L.n;
+    for (size_t j = from; j + 1 < L.n; ++j)
       if (L.p[j] == 'E' && L.p[j + 1] == 'I' && (j == 0 || ws(L.p[j - 1])) && (j + 2 >= L.n || ws(L.p[j + 2]))) {
         L.i = j + 2;
-        return;
+        break;
       }
-    L.i = L.n;
+    L.scanned(from);
   }
 
   // A content stream's operators.  Its operands are steps of work and, until their operator has run, an allowance
@@ -1633,7 +1711,7 @@ class PageReader {
           const int h = int(whole(doc_.at(x, "Height"), 0, 0, 1000000));
           if (int64_t(w) * h > int64_t(largest.w) * largest.h) largest = {&x, w, h};
         } else if (subtype.s == "Form" && depth < 8 && active_.insert(&x).second) {
-          if (const std::string* form = doc_.form(x)) {
+          if (const std::string* form = doc_.form(x); form && b_->take(&b_->content, form->size(), Budget::kContent)) {
             const std::string& data = *form;
             State inner = st;
             const Obj& fm = doc_.at(x, "Matrix");
@@ -1853,7 +1931,7 @@ bool read_pdf(const uint8_t* data, size_t n, std::string_view pages, const PdfOp
   if (!pages.empty()) out->attrs += " selected=\"" + std::string(pages) + "\"";
   int images = 0;
   size_t image_bytes = 0;
-  // A page image drawn on several pages is read once (and its bytes counted once).
+  // A page image drawn on several pages is decoded once, and sent (and counted) with each page that draws it.
   std::unordered_map<const pdf::Obj*, std::pair<std::shared_ptr<const interfaces::ImageInput>, std::string>> seen;
   for (const int k : chosen) {
     const auto& page = doc.pages[size_t(k - 1)];
@@ -1862,7 +1940,12 @@ bool read_pdf(const uint8_t* data, size_t n, std::string_view pages, const PdfOp
     const std::string number = std::to_string(k);
     if (!b->ok()) return *err = "page " + number, false;
     const std::string text = tidy_text(reader.text);
-    if (!b->take_text(text.size())) return *err = "page " + number, false;
+    // The page's text with its marker, spent from the document's text before it is written.
+    auto put = [&](const std::string& s) {
+      if (!b->take_text(s.size())) return false;
+      out->text(s);
+      return true;
+    };
     const bool scan = pdf::code_points(text) < 200 && reader.largest.obj && reader.largest.w >= 128 &&
                       reader.largest.h >= 128;
     if (scan && opt.images && images < opt.max_images) {
@@ -1870,30 +1953,33 @@ bool read_pdf(const uint8_t* data, size_t n, std::string_view pages, const PdfOp
       if (fresh) it->second.first = pdf::page_image(doc, *reader.largest.obj, &it->second.second);
       if (!b->ok()) return *err = "page " + number + "'s image", false;
       const auto& img = it->second.first;
-      const size_t more = img && fresh ? img->bytes.size() : 0;
-      if (img && image_bytes + more <= opt.max_image_bytes) {
+      if (img && image_bytes + img->bytes.size() <= opt.max_image_bytes) {
         ++images;
-        image_bytes += more;
-        out->text(text.empty() ? "[page " + number + ": scanned, as an image]\n"
-                               : "[page " + number + ", with its image]\n");
+        image_bytes += img->bytes.size();
+        if (!put(text.empty() ? "[page " + number + ": scanned, as an image]\n"
+                              : "[page " + number + ", with its image]\n"))
+          return *err = "page " + number, false;
         out->image(img);
-        out->text(text.empty() ? "\n\n" : "\n" + text + "\n\n");
+        if (!put(text.empty() ? "\n\n" : "\n" + text + "\n\n")) return *err = "page " + number, false;
         continue;
       }
       if (text.empty()) {
-        out->text("[page " + number + ": no text; " +
-                  (img ? "the request's page images already take " + std::to_string(opt.max_image_bytes >> 20) +
-                             " MiB"
-                       : it->second.second) +
-                  "]\n\n");
+        if (!put("[page " + number + ": no text; " +
+                 (img ? "the request's page images already take " + std::to_string(opt.max_image_bytes >> 20) +
+                            " MiB"
+                      : it->second.second) +
+                 "]\n\n"))
+          return *err = "page " + number, false;
         continue;
       }
     } else if (scan && opt.images && text.empty()) {
-      out->text("[page " + number + ": no text; at most " + std::to_string(opt.max_images) +
-                " pages of the request's documents are sent as images]\n\n");
+      if (!put("[page " + number + ": no text; at most " + std::to_string(opt.max_images) +
+               " pages of the request's documents are sent as images]\n\n"))
+        return *err = "page " + number, false;
       continue;
     }
-    out->text(text.empty() ? "[page " + number + ": no text]\n\n" : "[page " + number + "]\n" + text + "\n\n");
+    if (!put(text.empty() ? "[page " + number + ": no text]\n\n" : "[page " + number + "]\n" + text + "\n\n"))
+      return *err = "page " + number, false;
   }
   return true;
 }

@@ -22,10 +22,15 @@ class XmlReader {
   std::string attr(std::string_view local, bool prefixed = false) const;
   // kText: the text, decoded.
   const std::string& text() const { return text_; }
+  // Where reading has got to in the text (the bytes read so far).
+  size_t offset() const { return i_; }
+  // Elements open: an element's kStart counts itself, its kEnd no longer.
+  int depth() const { return depth_; }
 
  private:
   std::string_view s_;
   size_t i_ = 0;
+  int depth_ = 0;
   std::string_view name_, attrs_;
   std::string text_;
   bool pending_end_ = false;  // <x/>: its kEnd comes next

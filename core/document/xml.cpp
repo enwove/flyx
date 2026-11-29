@@ -25,11 +25,14 @@ std::string xml_unescape(std::string_view raw) {
       out.push_back(raw[i++]);
       continue;
     }
-    const size_t semi = raw.find(';', i + 1);
-    if (semi == std::string_view::npos || semi - i > 12) {
+    // A reference ends within 12 bytes of its '&' (only those are looked at: text of many '&' and no ';' stays
+    // linear).
+    const size_t near = raw.substr(i + 1, 12).find(';');
+    if (near == std::string_view::npos) {
       out.push_back(raw[i++]);
       continue;
     }
+    const size_t semi = i + 1 + near;
     const std::string_view ref = raw.substr(i + 1, semi - i - 1);
     uint32_t cp = 0;
     bool ok = true;
@@ -69,6 +72,7 @@ std::string xml_unescape(std::string_view raw) {
 XmlReader::Event XmlReader::next() {
   if (pending_end_) {
     pending_end_ = false;
+    if (depth_ > 0) --depth_;
     return kEnd;
   }
   while (i_ < s_.size()) {
@@ -136,8 +140,12 @@ XmlReader::Event XmlReader::next() {
     if (k == 0) return kError;
     name_ = xml_local(tag.substr(0, k));
     attrs_ = tag.substr(k);
-    if (closing) return kEnd;
+    if (closing) {
+      if (depth_ > 0) --depth_;
+      return kEnd;
+    }
     pending_end_ = empty;
+    ++depth_;
     return kStart;
   }
   return kDone;

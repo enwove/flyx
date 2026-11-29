@@ -216,8 +216,7 @@ bool parse_document_part(const ojson& part, const std::string& type, const docum
       return *err = "document content must be a string or a list of blocks", false;
     }
     if (!in.pages.empty()) return *err = "pages selects pages of a PDF, not of a content document", false;
-    document::wrap(in.name, "", in.context, std::move(parts), out);
-    return true;
+    return document::blocks_to_parts(in.name, in.context, std::move(parts), docs, out, err);
   } else if (stype == "url") {
     if (!document_url(str_or(*src, "url"), &in, err)) return false;
   } else if (stype == "file") {

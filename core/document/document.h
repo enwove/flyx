@@ -20,9 +20,12 @@
 //
 // Every limit is the request's error (HTTP 400), named in it.  One document: kMaxBytes of input, kMaxStream bytes
 // from any one stream or archive member (a member expanding past Zip::kMaxRatio times its size is a zip bomb) and
-// kMaxExpanded from all of them, raw copies included; kMaxNodes parsed objects kept, kMaxWork steps of reading and
-// kMaxSeconds of time; kMaxPages pages, slides or sheets.  One request, all its documents together: kMaxBytes of
-// input, kMaxText bytes of text, kMaxImages page images of kMaxImageBytes.  At most kMaxConcurrent documents are
+// kMaxExpanded from all of them and kept of them, raw copies, kept PDF strings and shared strings included;
+// kMaxNodes parsed objects kept, kMaxContent bytes of page content interpreted (a form each time it is drawn),
+// kMaxWork steps of reading (bytes scanned among them) and kMaxSeconds of time; XML nested kMaxXmlDepth deep and
+// tables kMaxTableDepth; kMaxPages pages, slides or sheets; kMaxText bytes of text, markers and separators included.
+// One request, all its documents together: kMaxBytes of input, kMaxText bytes of text as wrapped, kMaxImages page
+// images of kMaxImageBytes (each counted every time it is sent).  At most kMaxConcurrent documents are
 // read at once in the process (others wait their turn).  Encrypted or damaged files, text that is not UTF-8 (or
 // UTF-16 with a byte order mark), and types other than these are refused too.  Nothing is fetched: a URL must be a
 // data: URI.
@@ -42,7 +45,11 @@ inline constexpr size_t kMaxBytes = size_t(64) << 20;
 inline constexpr uint64_t kMaxStream = uint64_t(64) << 20;
 inline constexpr uint64_t kMaxExpanded = uint64_t(256) << 20;
 inline constexpr uint64_t kMaxNodes = uint64_t(1) << 20;
+inline constexpr uint64_t kMaxContent = uint64_t(512) << 20;
 inline constexpr uint64_t kMaxWork = uint64_t(1) << 27;
+inline constexpr int kMaxXmlDepth = 256;
+inline constexpr int kMaxTableDepth = 32;
+inline constexpr size_t kMaxName = 1024;
 inline constexpr int kMaxSeconds = 10;
 inline constexpr size_t kMaxText = size_t(16) << 20;
 inline constexpr int kMaxPages = 600;
@@ -76,10 +83,11 @@ struct Options {
 // Appends the document's parts to *out.  False (and *err, the document named in it) where it cannot be read.
 bool to_parts(const Input& in, const Options& opt, std::vector<interfaces::ContentPart>* out, std::string* err);
 
-// The <document> element around `body` (text and image parts, in order), appended to *out as to_parts appends it:
-// for a document whose content the client gives as blocks (Anthropic's content source).  attrs: after the name.
-void wrap(std::string_view name, std::string_view attrs, std::string_view context,
-          std::vector<interfaces::ContentPart> body, std::vector<interfaces::ContentPart>* out);
+// A document whose content the client gives as blocks (Anthropic's content source): the <document> element around
+// `body` (text and image parts, in order), appended to *out as to_parts appends a file's.  Its text is spent from
+// the request's quota like a file's.
+bool blocks_to_parts(std::string_view name, std::string_view context, std::vector<interfaces::ContentPart> body,
+                     const Options& opt, std::vector<interfaces::ContentPart>* out, std::string* err);
 
 // A data URI ("data:<type>[;params];base64,<data>", or not base64: percent-encoded) as its bytes and media type.
 bool parse_data_uri(std::string_view uri, std::vector<uint8_t>* bytes, std::string* media_type, std::string* err);

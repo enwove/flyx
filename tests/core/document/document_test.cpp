@@ -5,9 +5,12 @@
 // scanned pages as images where the model reads them), text files (UTF-8, UTF-16, refusals), the <document> wrapper
 // and its parse cache, and the three APIs' document blocks (core/render/chat_json.h).  Every file is made here.
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -20,6 +23,50 @@
 
 using namespace flyx;
 using namespace flyx::document;
+
+// The bytes this program has allocated and not freed, and the most at once: a hostile file's memory is measured as
+// well as its time (operator new and delete are this program's own, each block's size kept before it).
+namespace {
+std::atomic<size_t> g_live{0}, g_peak{0};
+constexpr size_t kHeader = 16;  // keeps every block aligned as malloc's are
+void* allocate(size_t n) {
+  void* block = std::malloc(n + kHeader);
+  if (!block) throw std::bad_alloc();
+  *static_cast<size_t*>(block) = n;
+  const size_t live = g_live += n;
+  for (size_t peak = g_peak.load(); live > peak && !g_peak.compare_exchange_weak(peak, live);) {
+  }
+  return static_cast<char*>(block) + kHeader;
+}
+void release(void* p) noexcept {
+  if (!p) return;
+  char* block = static_cast<char*>(p) - kHeader;
+  g_live -= *reinterpret_cast<size_t*>(block);
+  std::free(block);
+}
+}  // namespace
+void* operator new(size_t n) { return allocate(n); }
+void* operator new[](size_t n) { return allocate(n); }
+void* operator new(size_t n, const std::nothrow_t&) noexcept {
+  try {
+    return allocate(n);
+  } catch (...) {
+    return nullptr;
+  }
+}
+void* operator new[](size_t n, const std::nothrow_t&) noexcept {
+  try {
+    return allocate(n);
+  } catch (...) {
+    return nullptr;
+  }
+}
+void operator delete(void* p) noexcept { release(p); }
+void operator delete[](void* p) noexcept { release(p); }
+void operator delete(void* p, size_t) noexcept { release(p); }
+void operator delete[](void* p, size_t) noexcept { release(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { release(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { release(p); }
 
 namespace {
 
@@ -96,6 +143,43 @@ std::string zlib_literals(std::string_view data) {
   const uint32_t adler = b << 16 | a;
   std::string out = "\x78\x01" + deflate_literals(data);
   for (int s = 24; s >= 0; s -= 8) out.push_back(char((adler >> s) & 0xff));
+  return out;
+}
+
+// A zlib stream of n copies of byte c: one fixed-Huffman block, a literal and then length-258 matches at distance 1
+// (tens of megabytes in tens of kilobytes).
+std::string zlib_repeat(char c, size_t n) {
+  std::string out = "\x78\x01";
+  uint32_t acc = 0;
+  int bits = 0;
+  auto put = [&](uint32_t v, int count) {
+    acc |= v << bits;
+    bits += count;
+    while (bits >= 8) {
+      out.push_back(char(acc & 0xff));
+      acc >>= 8;
+      bits -= 8;
+    }
+  };
+  auto code = [&](uint32_t v, int count) {
+    for (int i = count - 1; i >= 0; --i) put((v >> i) & 1, 1);
+  };
+  auto literal = [&](uint8_t b) { b < 144 ? code(0x30 + b, 8) : code(0x190 + (b - 144), 9); };
+  put(1, 1);
+  put(1, 2);
+  literal(uint8_t(c));
+  size_t left = n - 1;
+  for (; left >= 258; left -= 258) {
+    code(0xc5, 8);  // length 258 (code 285)
+    code(0, 5);     // distance 1
+  }
+  for (; left; --left) literal(uint8_t(c));
+  code(0, 7);
+  if (bits) put(0, 8 - bits);
+  const uint64_t a = (1 + uint64_t(n) * uint8_t(c)) % 65521;
+  const uint64_t b = (n % 65521 + uint8_t(c) * ((uint64_t(n) * (n + 1) / 2) % 65521)) % 65521;
+  const uint32_t adler = uint32_t(b << 16 | a);
+  for (int sh = 24; sh >= 0; sh -= 8) out.push_back(char((adler >> sh) & 0xff));
   return out;
 }
 
@@ -693,6 +777,18 @@ void test_damaged() {
 
 // ---- hostile files: each refused (or read) within its budget, quickly ----------------------------------------------
 
+#if defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
+constexpr double kFastMs = 10000;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr double kFastMs = 10000;
+#else
+constexpr double kFastMs = 1000;
+#endif
+#else
+constexpr double kFastMs = 1000;
+#endif
+
 double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -732,7 +828,7 @@ void test_hostile() {
     const auto t0 = std::chrono::steady_clock::now();
     const Read r = read(w.finish(1), "application/pdf", "repeat.pdf");
     const double ms = ms_since(t0);
-    check(!r.ok && has(r.err, "expands past its limits") && ms < 1000,
+    check(!r.ok && has(r.err, "expands past its limits") && ms < kFastMs,
           "a raw stream named 65536 times in /Contents is refused in " + std::to_string(int(ms)) + " ms: " + r.err);
   }
   // B3: a form of 64 KB of text drawn 260 times on each of 600 pages (one page object shared): refused at the first
@@ -753,7 +849,7 @@ void test_hostile() {
     const auto t0 = std::chrono::steady_clock::now();
     const Read r = read(w.finish(1), "application/pdf", "forms.pdf");
     const double ms = ms_since(t0);
-    check(!r.ok && has(r.err, "more than 16 MiB of text") && has(r.err, "page 1") && ms < 1000,
+    check(!r.ok && has(r.err, "more than 16 MiB of text") && has(r.err, "page 1") && ms < kFastMs,
           "a form drawn into more than 16 MiB of text is refused at its page in " + std::to_string(int(ms)) +
               " ms: " + r.err);
   }
@@ -771,7 +867,7 @@ void test_hostile() {
     const auto t0 = std::chrono::steady_clock::now();
     const Read r = read(z.finish(), "", "strings.xlsx");
     const double ms = ms_since(t0);
-    check(!r.ok && has(r.err, "more than 16 MiB of text") && ms < 1000,
+    check(!r.ok && has(r.err, "more than 16 MiB of text") && ms < kFastMs,
           "a shared string repeated past 16 MiB is refused in " + std::to_string(int(ms)) + " ms: " + r.err);
   }
   // H1: an object stream holding an array of 1.3 million numbers: refused at the parsed-object budget.
@@ -790,7 +886,7 @@ void test_hostile() {
     const auto t0 = std::chrono::steady_clock::now();
     const Read r = read(raw_pdf(body), "application/pdf", "nodes.pdf");
     const double ms = ms_since(t0);
-    check(!r.ok && has(r.err, "too many objects") && ms < 1000,
+    check(!r.ok && has(r.err, "too many objects") && ms < kFastMs,
           "an object of 1.3 million parsed objects is refused in " + std::to_string(int(ms)) + " ms: " + r.err);
   }
   // H2: files that made the readers' work grow faster than their size, each answered in well under a second.
@@ -798,7 +894,7 @@ void test_hostile() {
     const auto t0 = std::chrono::steady_clock::now();
     const Read r = read(file, media, "hostile", false, pages);
     const double ms = ms_since(t0);
-    check(ms < 1000, std::string(what) + " answered in " + std::to_string(int(ms)) + " ms (" +
+    check(ms < kFastMs, std::string(what) + " answered in " + std::to_string(int(ms)) + " ms (" +
                          (r.ok ? "read" : r.err.substr(0, 120)) + ")");
   };
   {
@@ -869,8 +965,247 @@ void test_hostile() {
     pages += "1";
     const auto t0 = std::chrono::steady_clock::now();
     const Read r = read(four, "application/pdf", "spec.pdf", false, pages);
-    check(!r.ok && has(r.err, "longer than 256 bytes") && ms_since(t0) < 1000, "a 1 MiB pages string is refused: " +
+    check(!r.ok && has(r.err, "longer than 256 bytes") && ms_since(t0) < kFastMs, "a 1 MiB pages string is refused: " +
                                                                                   r.err);
+  }
+}
+
+// ---- round 2: aliased objects, uncharged text, quadratic defusing, byte-blind work, XML bookkeeping ---------------
+
+// What reading one hostile file costs: its time and the most memory it held above what was held before.
+struct Cost {
+  Read r;
+  double ms = 0;
+  size_t peak_mib = 0;
+};
+template <class F>
+Cost cost(F&& read_it) {
+  const size_t base = g_live.load();
+  g_peak = base;
+  const auto t0 = std::chrono::steady_clock::now();
+  Cost c;
+  c.r = read_it();
+  c.ms = ms_since(t0);
+  c.peak_mib = (g_peak.load() - base) >> 20;
+  return c;
+}
+std::string costs(const Cost& c) {
+  return " in " + std::to_string(int(c.ms)) + " ms, " + std::to_string(c.peak_mib) + " MiB at most (" +
+         (c.r.ok ? std::string("read") : c.r.err.substr(0, 140)) + ")";
+}
+
+void test_hostile_round2() {
+  // R2-1: an object stream whose 65536 index entries all name offset 0, an 8 MiB string, and a page naming all of
+  // them.  Only the first entry keeps the offset; the string is kept once, not 65536 times.
+  {
+    std::string header;
+    for (int k = 2; k < 65538; ++k) header += std::to_string(k) + " 0 ";
+    const std::string data = header + "(" + std::string(size_t(8) << 20, 'A') + ")";
+    std::string refs;
+    for (int k = 2; k < 65538; ++k) refs += std::to_string(k) + " 0 R ";
+    const std::string body =
+        "1 0 obj << /Type /Catalog /Pages 70000 0 R >> endobj\n"
+        "69999 0 obj << /Type /ObjStm /N 65536 /First " + std::to_string(header.size()) + " /Length " +
+        std::to_string(data.size()) + " >>\nstream\n" + data + "\nendstream endobj\n"
+        "70000 0 obj << /Type /Pages /Kids [70001 0 R] /Count 1 >> endobj\n"
+        "70001 0 obj << /Type /Page /Parent 70000 0 R /Contents [" + refs + "] >> endobj\n";
+    const Cost c = cost([&] { return read(raw_pdf(body), "application/pdf", "aliased.pdf"); });
+    check(c.ms < kFastMs && c.peak_mib < 256 && c.r.ok && has(c.r.text, "[page 1: no text]"),
+          "65536 object-stream entries aliasing one 8 MiB string are kept once" + costs(c));
+  }
+  // R2-1: entries at offsets 0, 1, 2 ... into "((((...(" and the 8 MiB string: each object ends where the next
+  // starts, so no object reads (and keeps) the bytes of those after it.
+  {
+    std::string header;
+    for (int k = 0; k < 65536; ++k) header += std::to_string(k + 2) + " " + std::to_string(k) + " ";
+    const std::string data = header + std::string(65536, '(') + std::string(size_t(8) << 20, 'A') + ")";
+    std::string refs;
+    for (int k = 2; k < 65538; ++k) refs += std::to_string(k) + " 0 R ";
+    const std::string body =
+        "1 0 obj << /Type /Catalog /Pages 70000 0 R >> endobj\n"
+        "69999 0 obj << /Type /ObjStm /N 65536 /First " + std::to_string(header.size()) + " /Length " +
+        std::to_string(data.size()) + " >>\nstream\n" + data + "\nendstream endobj\n"
+        "70000 0 obj << /Type /Pages /Kids [70001 0 R] /Count 1 >> endobj\n"
+        "70001 0 obj << /Type /Page /Parent 70000 0 R /Contents [" + refs + "] >> endobj\n";
+    const Cost c = cost([&] { return read(raw_pdf(body), "application/pdf", "overlap.pdf"); });
+    check(c.ms < kFastMs && c.peak_mib < 256 && c.r.ok,
+          "65536 object-stream entries overlapping one 8 MiB string read only their own bytes" + costs(c));
+  }
+  // R2-1 / R2-4: "k 0 obj (" 200000 times with no cross-reference, a page tree naming them all: each object found is
+  // read (scanned, and loaded) only up to the next one, not to the end of the file.
+  {
+    std::string body = "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [";
+    for (int k = 3; k < 200003; ++k) body += std::to_string(k) + " 0 R ";
+    body += "] /Count 200000 >> endobj\n";
+    for (int k = 3; k < 200003; ++k) body += std::to_string(k) + " 0 obj (";
+    const Cost c = cost([&] { return read(raw_pdf(body), "application/pdf", "strings.pdf"); });
+    check(c.ms < kFastMs && c.peak_mib < 128 && !c.r.ok && has(c.r.err, "has no pages"),
+          "200000 nested strings with no cross-reference are each read to the next object" + costs(c));
+  }
+  // R2-1: the same with a cross-reference and a 1 MiB tail: each object's string runs to the end of the file, and the
+  // strings kept are bytes kept, refused at 256 MiB rather than kept for all 300.
+  {
+    PdfWriter w;
+    w.add("<< /Type /Catalog /Pages 2 0 R >>");
+    std::string kids;
+    for (int k = 3; k < 303; ++k) kids += std::to_string(k) + " 0 R ";
+    w.add("<< /Type /Pages /Kids [" + kids + "] /Count 300 >>");
+    for (int k = 3; k < 303; ++k) w.add("(");
+    w.add("(" + std::string(size_t(1) << 20, 'A'));
+    const Cost c = cost([&] { return read(w.finish(1), "application/pdf", "kept.pdf"); });
+    check(c.ms < kFastMs && c.peak_mib < 512 && !c.r.ok && has(c.r.err, "expands past its limits"),
+          "300 objects each keeping a 1 MiB string to the end of the file are refused at the bytes kept" + costs(c));
+  }
+  // R2-2: rows whose one cell is column AMJ (1024): the " | " of the 1023 empty columns before it is spent from the
+  // text budget before each row is written.
+  {
+    ZipWriter z;
+    z.add("xl/workbook.xml",
+          "<workbook xmlns:r=\"r\"><sheets><sheet name=\"S\" r:id=\"rId1\"/></sheets></workbook>", false);
+    z.add("xl/_rels/workbook.xml.rels",
+          "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>", false);
+    std::string rows;
+    for (int k = 1; k <= 100000; ++k)
+      rows += "<row><c r=\"AMJ" + std::to_string(k) + "\"><v>" + std::to_string(k % 10) + "</v></c></row>";
+    z.add("xl/worksheets/sheet1.xml", "<worksheet><sheetData>" + rows + "</sheetData></worksheet>", false);
+    const Cost c = cost([&] { return read(z.finish(), "", "padding.xlsx"); });
+    check(c.ms < kFastMs && c.peak_mib < 256 && !c.r.ok && has(c.r.err, "more than 16 MiB of text") &&
+              has(c.r.err, "sheet S"),
+          "100000 rows padded to column 1024 are refused at the text budget" + costs(c));
+  }
+  // R2-2: sheet names of 1 MiB of '"', 6 MiB each once escaped: the markers are spent from the text budget.
+  {
+    ZipWriter z;
+    std::string sheets, rels;
+    const std::string quotes(size_t(1) << 20, '"');
+    for (int k = 1; k <= 8; ++k) {
+      sheets += "<sheet name='" + quotes + "' r:id=\"rId" + std::to_string(k) + "\"/>";
+      rels += "<Relationship Id=\"rId" + std::to_string(k) + "\" Target=\"worksheets/s" + std::to_string(k) +
+              ".xml\"/>";
+      z.add("xl/worksheets/s" + std::to_string(k) + ".xml", "<worksheet/>", false);
+    }
+    z.add("xl/workbook.xml", "<workbook xmlns:r=\"r\"><sheets>" + sheets + "</sheets></workbook>", false);
+    z.add("xl/_rels/workbook.xml.rels", "<Relationships>" + rels + "</Relationships>", false);
+    const Cost c = cost([&] { return read(z.finish(), "", "names.xlsx"); });
+    check(c.ms < kFastMs && c.peak_mib < 256 && !c.r.ok && has(c.r.err, "more than 16 MiB of text"),
+          "sheet names that escape past 16 MiB are refused at their markers" + costs(c));
+  }
+  // R2-3: "</document" (in any case) written over and over in a text file: defused in one pass.
+  {
+    std::string text;
+    while (text.size() < (size_t(12) << 20)) text += "</Document";
+    const Cost ok = cost([&] { return read(text, "text/plain", "closes.txt"); });
+    size_t defused = 0;
+    static constexpr std::string_view kDefused = "&lt;/Document";
+    for (size_t at = ok.r.text.find(kDefused); at != std::string::npos; at = ok.r.text.find(kDefused, at + 1))
+      ++defused;
+    check(ok.ms < kFastMs && ok.r.ok && defused == text.size() / 10 &&
+              ok.r.text.find("</Document") == std::string::npos,
+          "12 MiB of </Document is defused in one pass" + costs(ok));
+    std::string more;
+    while (more.size() < (size_t(15) << 20)) more += "</document";
+    const Cost refused = cost([&] { return read(more, "text/plain", "closes.txt"); });
+    check(refused.ms < kFastMs && !refused.r.ok && has(refused.r.err, "more than 16 MiB of text"),
+          "15 MiB of </document, past 16 MiB once defused, is refused" + costs(refused));
+  }
+  // R2-3: the same text as an Anthropic content source: within the request's text quota, and defused in one pass.
+  {
+    for (const size_t mib : {size_t(15), size_t(40)}) {
+      ojson req = ojson::parse(R"({"messages": [{"role": "user", "content": [{"type": "document", "title": "c",
+        "source": {"type": "content", "content": ""}}]}]})");
+      std::string content;
+      while (content.size() < (mib << 20)) content += "</document";
+      req["messages"][0]["content"][0]["source"]["content"] = content;
+      std::vector<ChatMessage> msgs;
+      std::vector<ojson> tools;
+      std::string err;
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool ok = chat_from_anthropic(req, &msgs, &tools, &err);
+      const double ms = ms_since(t0);
+      check(!ok && has(err, "more than 16 MiB of text") && ms < kFastMs,
+            "a " + std::to_string(mib) + " MiB content source of </document is refused in " + std::to_string(int(ms)) +
+                " ms: " + err);
+    }
+  }
+  // R2-4: a form of one 32 MiB comment drawn 1000 times on a page: refused once 512 MiB of content is interpreted.
+  {
+    PdfWriter w;
+    std::string draws;
+    for (int k = 0; k < 1000; ++k) draws += "/X Do ";
+    w.add("<< /Type /Catalog /Pages 2 0 R >>");
+    w.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    w.add("<< /Type /Page /Parent 2 0 R /Resources << /XObject << /X 5 0 R >> >> /Contents 4 0 R >>");
+    w.add(PdfWriter::stream("", draws));
+    w.add(PdfWriter::stream("/Type /XObject /Subtype /Form /Filter /FlateDecode",
+                            zlib_repeat('%', size_t(32) << 20)));
+    const Cost c = cost([&] { return read(w.finish(1), "application/pdf", "comment.pdf"); });
+    check(c.ms < kFastMs && c.peak_mib < 256 && !c.r.ok && has(c.r.err, "512 MiB of page content"),
+          "a 32 MiB comment drawn 1000 times is refused at the content interpreted" + costs(c));
+  }
+  // R2-4: Word tables nested 100000 deep around 1 MiB of text: refused at the 33rd.
+  {
+    std::string xml = std::string("<w:document ") + kWordNs + "><w:body>";
+    for (int k = 0; k < 100000; ++k) xml += "<w:tbl><w:tr><w:tc>";
+    xml += "<w:p><w:r><w:t>" + std::string(size_t(1) << 20, 'x') + "</w:t></w:r></w:p>";
+    for (int k = 0; k < 100000; ++k) xml += "</w:tc></w:tr></w:tbl>";
+    xml += "</w:body></w:document>";
+    ZipWriter z;
+    z.add("word/document.xml", xml, false);
+    const Cost c = cost([&] { return read(z.finish(), "", "tables.docx"); });
+    check(c.ms < kFastMs && c.peak_mib < 256 && !c.r.ok && has(c.r.err, "tables more than 32"),
+          "tables nested 100000 deep are refused" + costs(c));
+  }
+  // Every string transform is one pass: 8 MiB of '&' with no ';' in a Word paragraph reads at once.
+  {
+    ZipWriter z;
+    z.add("word/document.xml", std::string("<w:document ") + kWordNs + "><w:body><w:p><w:r><w:t>" +
+                                   std::string(size_t(8) << 20, '&') + "</w:t></w:r></w:p></w:body></w:document>",
+          false);
+    const Cost c = cost([&] { return read(z.finish(), "", "amp.docx"); });
+    check(c.ms < kFastMs && c.r.ok && has(c.r.text, "&&&&"), "8 MiB of '&' is unescaped in one pass" + costs(c));
+  }
+  // R2-L1: one 2048 x 2048 scan (a 12 MiB BMP) drawn on 30 pages is sent with each page until the request's 256 MiB
+  // of page images are taken, the pages after that marked; counted the same way by the reader and the request.
+  {
+    PdfWriter w;
+    w.add("<< /Type /Catalog /Pages 2 0 R >>");
+    std::string kids;
+    for (int k = 0; k < 30; ++k) kids += "3 0 R ";
+    w.add("<< /Type /Pages /Kids [" + kids + "] /Count 30 >>");
+    w.add("<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>");
+    w.add(PdfWriter::stream("", "q 600 0 0 780 6 6 cm /Im Do Q"));
+    w.add(PdfWriter::stream("/Type /XObject /Subtype /Image /Width 2048 /Height 2048 /ColorSpace /DeviceRGB "
+                            "/BitsPerComponent 8 /Filter /FlateDecode",
+                            zlib_repeat(char(0x80), size_t(2048) * 2048 * 3)));
+    const Cost c = cost([&] { return read(w.finish(1), "application/pdf", "scans.pdf", true); });
+    check(c.ms < kFastMs && c.r.ok && c.r.images == 21 && has(c.r.text, "[page 21: scanned, as an image]") &&
+              has(c.r.text, "[page 22: no text; the request's page images already take 256 MiB]"),
+          "a 12 MiB scan on 30 pages is sent with 21 of them" + costs(c));
+  }
+  // R2-5: 8 MiB of <a> never closed: refused at 256 elements deep, the open elements never kept past that.
+  {
+    std::string xml = std::string("<w:document ") + kWordNs + ">";
+    while (xml.size() < (size_t(8) << 20)) xml += "<a>";
+    ZipWriter z;
+    z.add("word/document.xml", xml, false);
+    const Cost c = cost([&] { return read(z.finish(), "", "open.docx"); });
+    check(c.ms < kFastMs && c.peak_mib < 256 && !c.r.ok && has(c.r.err, "more than 256 levels deep"),
+          "8 MiB of unclosed elements is refused at its depth" + costs(c));
+  }
+  // R2-5: 8 MiB of empty <si/>, 1.7 million shared strings: each an object kept, refused at 1048576.
+  {
+    ZipWriter z;
+    z.add("xl/workbook.xml",
+          "<workbook xmlns:r=\"r\"><sheets><sheet name=\"S\" r:id=\"rId1\"/></sheets></workbook>", false);
+    z.add("xl/_rels/workbook.xml.rels",
+          "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>", false);
+    std::string si = "<sst>";
+    while (si.size() < (size_t(8) << 20)) si += "<si/>";
+    z.add("xl/sharedStrings.xml", si + "</sst>", false);
+    z.add("xl/worksheets/sheet1.xml", "<worksheet/>", false);
+    const Cost c = cost([&] { return read(z.finish(), "", "empty.xlsx"); });
+    check(c.ms < kFastMs && c.peak_mib < 256 && !c.r.ok && has(c.r.err, "too many objects"),
+          "1.7 million empty shared strings are refused" + costs(c));
   }
 }
 
@@ -988,6 +1323,7 @@ int main(int argc, char** argv) {
   test_cache();
   test_damaged();
   test_hostile();
+  test_hostile_round2();
   test_chat_json();
   return flyx::test::finish("document_test");
 }

@@ -332,8 +332,8 @@ one line, with its cells separated by ` | `. A PDF page with fewer than 200 char
 image of at least 128 pixels a side counts as scanned. When the model reads images, the page's image follows its
 marker (`[page K: scanned, as an image]`, or `[page K, with its image]` when it has some text). A JPEG goes as it is;
 Flate or raw samples in gray, RGB, CMYK or indexed color go as a BMP, at most 2048 pixels a side. An image drawn on
-several pages is read once. At most 64 page images, of 256 MiB in all, are sent for the documents of one request;
-the pages past that read `[page K: no text; ...]`. Without vision, a scanned page reads `[page K: no text]`. The C API
+several pages is decoded once and sent with each of them. At most 64 page images, of 256 MiB in all (an image counted
+each time it is sent), go with the documents of one request; the pages past that read `[page K: no text; ...]`. Without vision, a scanned page reads `[page K: no text]`. The C API
 reads documents with the loaded model's vision. `flyx bench --prompts` and `flyx template` read their messages
 before a model is loaded, so scanned pages read as having no text there.
 
@@ -344,9 +344,9 @@ Standard, WinAnsi and MacRoman encodings with `/Differences`, and the text opera
 scanning the file. Text in annotations (form field values, comments) is not read.
 
 The document text is the user's text, never template text, so special tokens written in a document are read as plain
-text. The wrapper's markup stays the server's: `name`, the context and sheet names have `&`, `<`, `>` and `"` written
-as entities, and a `</document` in a document's text is written `&lt;/document`, so the text cannot close its wrapper
-early. Parsing is deterministic: the same bytes, `pages`, vision setting and page-image allowance give the same prompt
+text. The wrapper's markup stays the server's: `name` (cut at 1024 bytes), the context and sheet names have `&`, `<`,
+`>` and `"` written as entities, and a `</document` in a document's text, in any case, is written `&lt;/document`, so
+the text cannot close its wrapper early. Parsing is deterministic: the same bytes, `pages`, vision setting and page-image allowance give the same prompt
 text, byte for byte. A cache keeps the last 32 documents parsed (64 MiB), keyed by the file's SHA-256, its `pages`,
 the vision setting and the page images the request still allows. A conversation that sends a document on every turn
 therefore reads it once and keeps its prompt prefix and K/V reuse (`totals.documents` in `GET /v1/telemetry`).
@@ -356,24 +356,30 @@ Reading a document is bounded as it happens, not afterwards: each reader stops t
 | Bound | Limit | Counts |
 |---|---|---|
 | One stream or archive member | 64 MiB | its decompressed bytes |
-| Bytes taken out of one document | 256 MiB | every stream decoded, a raw (unfiltered) stream's copy included each time it is read, every archive member, a page's content streams together (at most 64 MiB a page) |
-| Objects kept while one PDF is read | 1,048,576 | parsed objects, CMap entries, font widths, object stream index entries; an operator's operands at most 131,072 more |
-| Steps of reading one document | 134,217,728 | tokens, operators, glyphs, dictionary lookups, page-tree visits, DEFLATE blocks (a block with its own code tables 64), decoded image pixels / 64 |
-| Time reading one document | 10 s | checked every 4096 steps |
+| Bytes taken out of one document, or kept from it | 256 MiB | every stream decoded, a raw (unfiltered) stream's copy included each time it is read, every archive member, a page's content streams together (at most 64 MiB a page), the strings and names of the PDF objects kept, a workbook's shared strings (32 bytes each and their text) |
+| Objects kept while one document is read | 1,048,576 | PDF objects, CMap entries, font widths, object stream index entries, a workbook's shared strings; an operator's operands at most 131,072 more |
+| Page content interpreted | 512 MiB | each page's content streams, and a form's each time it is drawn |
+| Steps of reading one document | 134,217,728 | tokens, operators, glyphs, dictionary lookups, page-tree visits, XML elements and text, DEFLATE blocks (a block with its own code tables 64), decoded image pixels / 64, and every 16 bytes scanned (white space, comments, strings, names, XML, filters' input and output, searches) |
+| Time reading one document | 10 s | checked every 4096 steps (64 KiB of bytes scanned) |
+| Nesting | 256 elements, 32 tables | of an Office document's XML, and of Word tables inside tables |
 | Pages, slides or sheets read | 600 | of one document; a `pages` value of at most 256 bytes |
-| Text of one request's documents | 16 MiB | counted as each page, slide, sheet cell and paragraph is written |
+| Text of one document | 16 MiB | counted before it is written: each page with its marker, each paragraph, table separator, slide marker, sheet cell, row separator (one per column up to the row's last, empty ones too) and sheet marker |
+| Text of one request's documents | 16 MiB | as wrapped: the `<document>` markup, the context and the defused text |
 | Decoded bytes of one request's documents | 64 MiB | |
 
-At most 2 documents are read at once in the process; a request with another waits for its turn, and its 10 s start
-when it gets one.
+Object stream entries that name the same offset are dropped after the first, and each object ends where the next one
+starts, so no two objects are read from the same bytes; in a file whose cross-reference was rebuilt by scanning, each
+object likewise ends where the next object found starts. At most 2 documents are read at once in the process; a
+request with another waits for its turn, and its 10 s start when it gets one.
 
 A request body over 64 MiB is refused before it is read (HTTP 413), so a base64 document can hold about 48 MiB. These
 requests get HTTP 400, with the document named in the message:
 
 - a document is over 64 MiB once decoded, or a request's documents together;
 - any bound in the table above runs out (the message names it: "expands past its limits", "holds too many objects",
-  "is too complex to read", "holds more than 16 MiB of text"); a ZIP member over 1 MiB that would expand more than 500
-  times its compressed size is a zip bomb, refused before it is inflated;
+  "draws more than 512 MiB of page content", "is too complex to read", "nests its markup more than 256 levels deep",
+  "holds more than 16 MiB of text", "the request's documents hold more than 16 MiB of text"); a ZIP member over 1 MiB
+  that would expand more than 500 times its compressed size is a zip bomb, refused before it is inflated;
 - more than 600 pages, slides or sheets at once, or a malformed `pages` value, one longer than 256 bytes, or one past
   the last page;
 - an encrypted (password-protected) or damaged PDF, a legacy binary `.doc`/`.xls`/`.ppt`, an Excel binary workbook
@@ -382,6 +388,11 @@ requests get HTTP 400, with the document named in the message:
 - any other media type (images go in image blocks);
 - a `file_id` (the server keeps no uploaded files), or a URL that is not a `data:` URI. Remote and local URLs are never
   fetched or opened, as for images.
+
+An Anthropic `content` source is the client's own blocks: its text counts against the request's 16 MiB of document
+text like a file's. A document block's `citations` are not produced (the field is accepted and ignored), and a
+document block in a Messages `system` prompt is dropped, as other non-text system blocks are. A document that is
+refused is read again if it is sent again: only documents read are cached.
 
 ### Management, Telemetry, and Hub Endpoints
 

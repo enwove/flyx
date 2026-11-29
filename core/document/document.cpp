@@ -264,10 +264,15 @@ std::string limit_message(const Budget& b) {
   switch (b.hit) {
     case Budget::kExpand: return "expands past its limits (64 MiB a stream or archive member, 256 MiB in all)";
     case Budget::kNodes: return "holds too many objects to read (more than 1048576)";
+    case Budget::kContent:
+      return "draws more than 512 MiB of page content (a form counted each time it is drawn)";
     case Budget::kWork: return "is too complex to read (more than 134217728 steps)";
     case Budget::kTime:
       return "is too complex to read (more than " + std::to_string(kMaxSeconds) + " seconds)";
     case Budget::kText: return "holds more than 16 MiB of text";
+    case Budget::kDepth:
+      return "nests its markup more than " + std::to_string(kMaxXmlDepth) + " levels deep, or its tables more than " +
+             std::to_string(kMaxTableDepth);
     case Budget::kNone: break;
   }
   return "could not be read";
@@ -436,29 +441,46 @@ CacheStats cache_stats() {
   return {c.parsed, c.hits, c.lru.size(), c.bytes};
 }
 
-void wrap(std::string_view name, std::string_view attrs, std::string_view context,
-          std::vector<interfaces::ContentPart> body, std::vector<interfaces::ContentPart>* out) {
+namespace {
+
+// The <document> element around `body` (its text defused), appended to *out; the request's quota spends its text
+// (the markup and context included).  The context is measured before it is escaped, so a huge one is refused, not
+// built.
+bool wrap(std::string_view name, std::string_view attrs, std::string_view context,
+          std::vector<interfaces::ContentPart> body, Quota* quota, std::vector<interfaces::ContentPart>* out,
+          std::string* err) {
+  static constexpr const char* kTooMuch = "the request's documents hold more than 16 MiB of text";
+  if (escaped_size(context) > quota->text) return *err = kTooMuch, false;
+  std::vector<interfaces::ContentPart> parts;
   std::string head = "<document";
-  if (!name.empty()) head += " name=\"" + escape_markup(name, true) + "\"";
+  if (!name.empty()) head += " name=\"" + escape_markup(clip_utf8(name, kMaxName), true) + "\"";
   head += std::string(attrs) + ">\n";
   if (!context.empty()) head += "<context>" + escape_markup(context) + "</context>\n";
-  out->push_back(interfaces::ContentPart::make_text(head));
+  parts.push_back(interfaces::ContentPart::make_text(head));
   for (auto& p : body) {
     if (p.kind == interfaces::ContentPart::kText) defuse_wrapper(&p.text);
-    if (p.kind == interfaces::ContentPart::kText && out->back().kind == interfaces::ContentPart::kText)
-      out->back().text += p.text;
+    if (p.kind == interfaces::ContentPart::kText && parts.back().kind == interfaces::ContentPart::kText)
+      parts.back().text += p.text;
     else
-      out->push_back(std::move(p));
+      parts.push_back(std::move(p));
   }
-  if (out->back().kind == interfaces::ContentPart::kText) {
-    std::string& tail = out->back().text;
+  if (parts.back().kind == interfaces::ContentPart::kText) {
+    std::string& tail = parts.back().text;
     while (tail.size() >= 2 && tail.ends_with("\n\n")) tail.pop_back();
     if (!tail.ends_with("\n")) tail += "\n";
     tail += "</document>\n";
   } else {
-    out->push_back(interfaces::ContentPart::make_text("\n</document>\n"));
+    parts.push_back(interfaces::ContentPart::make_text("\n</document>\n"));
   }
+  size_t text = 0;
+  for (const auto& p : parts) text += p.text.size();
+  if (text > quota->text) return *err = kTooMuch, false;
+  quota->text -= text;
+  for (auto& p : parts) out->push_back(std::move(p));
+  return true;
 }
+
+}  // namespace
 
 bool to_parts(const Input& in, const Options& opt, std::vector<interfaces::ContentPart>* out, std::string* err) {
   const std::string label =
@@ -519,14 +541,27 @@ bool to_parts(const Input& in, const Options& opt, std::vector<interfaces::Conte
       cache().put(key, body);
     }
   }
-  // What the request's documents take together.
+  // What the request's documents take together: their text as wrapped (the markup, the context and the defused text),
+  // and each page image sent (an image drawn on several pages, each time).
   if (body.text_bytes() > quota.text) return fail("the request's documents hold more than 16 MiB of text");
   if (body.images() > quota.images || body.image_bytes() > quota.image_bytes)
     return fail("the request's documents hold more page images than are sent");
-  quota.text -= body.text_bytes();
   quota.images -= body.images();
   quota.image_bytes -= body.image_bytes();
-  wrap(in.name, body.attrs, in.context, std::move(body.parts), out);
+  return wrap(in.name, body.attrs, in.context, std::move(body.parts), &quota, out, &why) || fail(why);
+}
+
+bool blocks_to_parts(std::string_view name, std::string_view context, std::vector<interfaces::ContentPart> body,
+                     const Options& opt, std::vector<interfaces::ContentPart>* out, std::string* err) {
+  Quota alone;
+  Quota& quota = opt.quota ? *opt.quota : alone;
+  const std::string label =
+      name.empty() ? "a document" : "document \"" + escape_markup(clip_utf8(name, 200), true) + "\"";
+  size_t text = 0;
+  for (const auto& p : body) text += p.text.size();
+  std::string why = "the request's documents hold more than 16 MiB of text";
+  if (text > quota.text || !wrap(name, "", context, std::move(body), &quota, out, &why))
+    return *err = label + ": " + why, false;
   return true;
 }
 
