@@ -57,15 +57,18 @@ all its rules, because the partition decides the bits and plain decoding must
 match verification exactly.
 
 bf16 GEMMs of 17..64 rows run on k_gemm_skinny_mt (``bf16_mt``: tile, chunks,
-unroll, input parts), with rules of their own by the rows and, per shape, as
-the formats ``bf16_rows`` (a round's: three parts and 16 chunks, each row the
-bits the 1..16-row kernel gives it, so every such configuration gives the same
-bits) and ``bf16_draft`` (a drafting pass's: one part, bf16 inputs); each
-covers rows 17..64 once.  A drafting pass's chunks change its sums, so they are
-not a table's to choose: K alone fixes them (``draft_chunks``, the same in every
-table and at every row count), so the weights one launch takes on the same rows
-(one K) each get the sums of a launch of their own, and a bf16_draft rule names
-only the tile and the unroll (``nt``, ``unroll``).
+unroll; bf16 inputs), with rules of their own by the rows and, per shape, as
+the formats ``bf16_rows`` (a round's: 16 chunks, the 1..16-row kernel's K
+partition, so each row has the bits the 1..16-row kernel gives it and every
+such configuration gives the same bits; the output head's three-part kernels
+take a rule's tile and unroll for its shape, in the same 16 chunks, its
+1..16-row kernels' partition too; a rule of other chunks is refused) and
+``bf16_draft`` (a drafting pass's); each covers rows 17..64 once.  A drafting
+pass's chunks change its sums, so they are not a table's to choose: K alone
+fixes them (``draft_chunks``, the same in every table and at every row count),
+so the weights one launch takes on the same rows (one K) each get the sums of a
+launch of their own, and a bf16_draft rule names only the tile and the unroll
+(``nt``, ``unroll``).
 
 The 1..16-row kernel of GGML block weights (``blocks_skinny``: tiles a warp,
 warps that share a window, runs of K at once) has its configurations here and
@@ -117,7 +120,7 @@ BF16_KEYS = ("nt", "warps", "unroll", "split")
 def bf16_key(d: dict) -> tuple:
     """A 1..16-row bf16 configuration: (tile, warps, unroll, blocks a tile's chunks are shared by)."""
     return key({"split": 1, **d}, BF16_KEYS)
-MT_KEYS = ("nt", "chunks", "unroll", "parts")
+MT_KEYS = ("nt", "chunks", "unroll")
 FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll")
 BLOCKS_KEYS = ("nt", "nw", "kw")
 Q8_KEYS = ("bn", "qk", "bm")
@@ -161,10 +164,12 @@ MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
 # The types every moe_dp4a configuration is compiled for, the others the original tiles alone (kernels.cuh:
 # kMoeDp4aTypes).
 MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K", "NVFP4"})
-# bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's in three parts, a drafting pass's in one.
-MT_PARTS = {"bf16_rows": 3, "bf16_draft": 1}
+# bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's and a drafting pass's.
+MT_FAMILIES = ("bf16_rows", "bf16_draft")
 MT_ROWS = (17, 64)
-DRAFT_KEYS = ("nt", "unroll")  # a bf16_draft rule's: its chunks are K's, its parts 1
+# The 1..16-row kernel's K partition (gemm_decode.cu kSkinnyChunks): a round's chunks, so every row has its bits.
+SKINNY_CHUNKS = 16
+DRAFT_KEYS = ("nt", "unroll")  # a bf16_draft rule's: its chunks are K's
 # A drafting pass's K partition: 8 chunks, 16 from K = 4096, so that a warp has 8 spans of 32 or more where K has them
 # (at 32 rows MiniCPM5-1B's down GEMM, K = 4608, takes 27% longer in 8 chunks, its GEMMs over K = 1536
 # and 2048 3 to 10% longer in 16).
@@ -197,13 +202,15 @@ class Compiled:
                 raise SystemExit(f"{where}: bf16 warps times split must divide 16 (split 1, 2, 4, 8 or 16): {c}")
         if len(set(self.bf16)) != len(self.bf16):
             raise SystemExit(f"{where}: a bf16_skinny configuration listed twice")
+        for m in cand["bf16_mt"]:
+            if set(m) != set(MT_KEYS):
+                raise SystemExit(f"{where}: a bf16_mt configuration names {', '.join(MT_KEYS)}: {m}")
         self.mt = [key(c, MT_KEYS) for c in cand["bf16_mt"]]
-        for nt, chunks, unroll, parts in self.mt:
-            if (nt not in (1, 2, 4) or parts not in (1, 3) or unroll < 1 or (parts == 3 and chunks != 16)
-                    or (parts == 1 and chunks not in DRAFT_CHUNKS)):
-                raise SystemExit(f"{where}: bf16_mt takes nt 1, 2 or 4, parts 3 with chunks 16 (the 1..16-row "
-                                 f"kernel's) or parts 1 with chunks {' or '.join(map(str, DRAFT_CHUNKS))} (a drafting "
-                                 f"pass's partitions): {(nt, chunks, unroll, parts)}")
+        for nt, chunks, unroll in self.mt:
+            if nt not in (1, 2, 4) or unroll < 1 or chunks not in {SKINNY_CHUNKS, *DRAFT_CHUNKS}:
+                raise SystemExit(f"{where}: bf16_mt takes nt 1, 2 or 4 and chunks "
+                                 f"{' or '.join(map(str, sorted({SKINNY_CHUNKS, *DRAFT_CHUNKS})))} (the 1..16-row "
+                                 f"kernel's, a drafting pass's partitions): {(nt, chunks, unroll)}")
         if len(set(self.mt)) != len(self.mt):
             raise SystemExit(f"{where}: a bf16_mt configuration listed twice")
         if len(self.mt) > 32:
@@ -271,10 +278,10 @@ def bf16_rules(rules, where, c: Compiled):
 
 
 def mt_rules(rules, where, c: Compiled, family: str, k_shape: int | None = None):
-    """bf16 GEMMs of 17..64 rows, rows 17..64 once.  bf16_rows (a round's, three parts): (lo, hi, cfg) of bf16_mt
-    configurations of three parts.  bf16_draft (a drafting pass's, one part): nt and unroll, the chunks K's
-    (draft_chunks): (lo, hi, cfg) for a shape's K, k_shape; for shapes no table lists, (lo, hi, cfg, cfg_long), the
-    configurations of both partitions."""
+    """bf16 GEMMs of 17..64 rows, rows 17..64 once.  bf16_rows (a round's): (lo, hi, cfg) of bf16_mt configurations
+    of the 1..16-row kernel's chunks (SKINNY_CHUNKS), so every row has its bits.  bf16_draft (a drafting pass's): nt
+    and unroll, the chunks K's (draft_chunks): (lo, hi, cfg) for a shape's K, k_shape; for shapes no table lists,
+    (lo, hi, cfg, cfg_long), the configurations of both partitions."""
     lo_all, hi_all = MT_ROWS
     out, covered = [], [0] * (hi_all + 1)
     for r in rules:
@@ -284,20 +291,23 @@ def mt_rules(rules, where, c: Compiled, family: str, k_shape: int | None = None)
         if family == "bf16_draft":
             if set(r) != {"rows", *DRAFT_KEYS}:
                 raise SystemExit(f"{where}: a bf16_draft rule names rows, nt and unroll alone (a drafting pass's "
-                                 f"chunks are K's, draft_chunks; its parts 1): {r}")
+                                 f"chunks are K's, draft_chunks): {r}")
             nt, unroll = key(r, DRAFT_KEYS)
             chunks = DRAFT_CHUNKS if k_shape is None else (draft_chunks(k_shape),)
-            configs = [(nt, ch, unroll, 1) for ch in chunks]
+            configs = [(nt, ch, unroll) for ch in chunks]
             if any(m not in c.mt for m in configs):
-                raise SystemExit(f"{where}: no compiled bf16_mt configuration (nt, chunks, unroll, parts) "
+                raise SystemExit(f"{where}: no compiled bf16_mt configuration (nt, chunks, unroll) "
                                  f"{' and '.join(map(str, configs))} for the bf16_draft rule {r}"
                                  + (" (shapes no table lists: both partitions)" if k_shape is None else ""))
             cfg = tuple(c.mt.index(m) for m in configs)
         else:
+            if set(r) != {"rows", *MT_KEYS}:
+                raise SystemExit(f"{where}: a bf16_rows rule names rows, {', '.join(MT_KEYS)}: {r}")
             k = key(r, MT_KEYS)
-            if k not in c.mt or k[3] != MT_PARTS[family]:
-                raise SystemExit(f"{where}: a {family} rule takes a compiled bf16_mt configuration of "
-                                 f"{MT_PARTS[family]} parts: {r}")
+            if k not in c.mt or k[1] != SKINNY_CHUNKS:
+                raise SystemExit(f"{where}: a bf16_rows rule takes a compiled bf16_mt configuration of "
+                                 f"{SKINNY_CHUNKS} chunks (the 1..16-row kernel's K partition, so a row has the "
+                                 f"bits it has alone): {r}")
             cfg = (c.mt.index(k),)
         for i in range(lo, hi + 1):
             covered[i] += 1
@@ -530,7 +540,7 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=N
             out[family] = q8_rules(d["blocks_q8"], where, c)
         elif family == "blocks_q8_runs":
             out[family] = q8_runs_rules(d["blocks_q8_runs"], where)
-        elif family in MT_PARTS:
+        elif family in MT_FAMILIES:
             out[family] = mt_rules(d[family], where, c, family)
         elif family == "moe_gate_up":
             out[family] = moe_rules(d["moe_gate_up"], where, c)
@@ -841,7 +851,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
         out.append(f"#define {macro}_COUNT {len(items)}")
 
     emit_xmacro("FLYX_BF16_SKINNY", "X(index, nt, warps, unroll, split)", c.bf16)
-    emit_xmacro("FLYX_BF16_MT", "X(index, nt, chunks, unroll, parts)", c.mt)
+    emit_xmacro("FLYX_BF16_MT", "X(index, nt, chunks, unroll)", c.mt)
     emit_xmacro("FLYX_FP4_SKINNY", "X(index, span, chunks, nt, warps, unroll)", c.fp4)
     emit_xmacro("FLYX_BLOCKS_SKINNY", "X(index, nt, nw, kw)", c.blocks)
     emit_xmacro("FLYX_BLOCKS_Q8", "X(index, bn, qk, bm)", c.q8)

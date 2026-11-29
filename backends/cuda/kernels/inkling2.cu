@@ -1806,6 +1806,18 @@ __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh
   }
 }
 
+// The blocks an SM ptxas holds an instance of k_rel_flash_prefill to (0: none, its own choice): three on sm_90 for
+// the per-head binary16 kernel with full tiles, which ptxas left to itself gives 182 registers and two blocks an SM,
+// up to 1.6 times as slow on an H100 as 168 registers and three.
+template <int HD, bool FP8, int HG, bool FT>
+constexpr int rel_flash_min_blocks() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  return HD == 128 && !FP8 && HG == 1 && FT ? 3 : 0;
+#else
+  return 0;
+#endif
+}
+
 // Prefill relative-position-bias attention on tensor cores (mma.m16n8k16 binary16 in, fp32 accumulate).
 // Supports linear and SWA ring caches (kv.slot_of), binary16 and FP8 caches, windowed prefill (RelWindow),
 // exact fp32 relative-bias dot products, virtual 0 sink (m=0, l=(t==0?1:0)), and output sigmoid gate.
@@ -1814,7 +1826,7 @@ __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh
 // arithmetic whatever HG is, so HG changes no bit.  FT: option attn_full_tiles (below), its own instances so that the
 // kernels without it keep their registers.
 template <int HD, bool FP8, int HG = 1, bool FT = false>
-__global__ void __launch_bounds__(128 * HG)
+__global__ void __launch_bounds__(128 * HG, rel_flash_min_blocks<HD, FP8, HG, FT>())
     k_rel_flash_prefill(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
                         const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink,
                         const float* __restrict__ gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
@@ -3206,8 +3218,8 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   const int k_hi = win.state ? win.k_hi : INT_MAX;
   const int first_win = win.state ? int(win.first) : 1;
   const int last_win = win.state ? int(win.last) : 1;
-  const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
-                                           : Out{nullptr, nullptr, nullptr};
+  const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr} : split_out(L, rows, nh * HD, q8))
+                                           : Out{nullptr, nullptr};
   if constexpr (HD == 128) {
     if (opts(L).attn_gqa_block && nkv > 0 && nh == 3 * nkv) {
       const size_t smem = rel_flash_gqa3_smem(d_rel);
@@ -3286,8 +3298,8 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
   const int eff_splits = std::min(std::max(1, splits), kAttnCoresSplits);
   const int k_lo = win.state ? win.k_lo : 0;
   const int k_hi = win.state ? win.k_hi : INT_MAX;
-  const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
-                                           : Out{nullptr, nullptr, nullptr};
+  const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr} : split_out(L, rows, nh * HD, q8))
+                                           : Out{nullptr, nullptr};
   if constexpr (HD == 128) {
     if (!win.state && nkv > 0 && nh == 3 * nkv && d_rel == 16 && opts(L).attention != kAttnPerHead) {
       // Fixed GPU- and row-count-independent split cap (up to 2 splits/lane in rel_round_output).
@@ -3535,17 +3547,14 @@ void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, floa
     throw std::invalid_argument("shortconv_res_mix_norm: bank depth exceeds kMaxResStates");
   Out o{};
   if (norm_mode == SublayerNorm::F32) {
-    o = Out{norm_y, nullptr, nullptr};
+    o = Out{norm_y, nullptr};
   } else if (norm_mode == SublayerNorm::MoeQ8) {
     if (!msc || H % 32 != 0) throw std::invalid_argument("shortconv_res_mix_norm: MoeQ8 needs scratch and H % 32 == 0");
-    o = Out{norm_y, nullptr, nullptr, nullptr, msc->q8_a, msc->q8_d, moe_mins ? msc->q8_s : nullptr, H};
+    o = Out{norm_y, nullptr, msc->q8_a, msc->q8_d, moe_mins ? msc->q8_s : nullptr, H};
   } else if (norm_mode == SublayerNorm::AttnQ8Split) {
     if (H % 32 != 0) throw std::invalid_argument("shortconv_res_mix_norm: AttnQ8Split needs H % 32 == 0");
     o = split_out(L, rows, H, true);
-    const Out parts = split_out(L, rows, H, false);
-    o.hi = parts.hi;
-    o.mid = parts.mid;
-    o.lo = parts.lo;
+    o.hi = split_out(L, rows, H, false).hi;
   }
   // A row over a cluster of 8 SMs (float4 rows only: the one-block row's sums); option sc_cluster=1 keeps the
   // one-block row (4: 4 blocks).  RTX 5090, Inkling-2-Mini UD-IQ4_XS plain decoding 219.1 -> 222.2 tok/s.

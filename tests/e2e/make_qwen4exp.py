@@ -1,5 +1,7 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""Tiny text checkpoints with the Hugging Face eager model as an independent logits oracle."""
+"""Tiny text checkpoints with the Hugging Face eager model as an independent logits oracle (of flyx_ref.qwen4exp on
+the inputs as they are, bf16_inputs=False), and the float64 reference the backends are held to: its linears that
+the engine runs on its bf16 GEMMs on inputs rounded to bf16 as the engine rounds them."""
 
 import json
 import sys
@@ -392,8 +394,12 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
         )
     with torch.inference_mode():
         logits = model(torch.tensor([prompt]), use_cache=False).logits[0]
-    reference = reference_logits(model, prompt, (0,) if mixed else ())
-    torch.testing.assert_close(reference, logits.double(), atol=2e-4, rtol=0)
+    q8 = (0,) if mixed else ()
+    torch.testing.assert_close(reference_logits(model, prompt, q8, bf16_inputs=False), logits.double(), atol=2e-4,
+                               rtol=0)
+    reference = reference_logits(model, prompt, q8)
+    rounding = float((reference - logits.double()).abs().max())
+    print(f"{stem}: the reference on bf16 inputs, logits at most {rounding:.3g} from transformers'")
     golden = {"prompt": prompt, "logits": logits.tolist(), "reference64": reference.tolist()}
     (out / (stem + ".json")).write_text(json.dumps(golden), encoding="utf-8")
     return len(tokens)
@@ -761,8 +767,8 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4, yar
         prompt = [(37 * i + 11) % first_special for i in range(119)] + [eos]
     with torch.inference_mode():
         logits = model(torch.tensor([prompt]), use_cache=False).logits[0]
+    torch.testing.assert_close(reference_logits(model, prompt, bf16_inputs=False), logits.double(), atol=2e-4, rtol=0)
     reference = reference_logits(model, prompt)
-    torch.testing.assert_close(reference, logits.double(), atol=2e-4, rtol=0)
     golden = {"prompt": prompt, "logits": logits.tolist(), "reference64": reference.tolist(),
               "markers": {m: tokens.index(m) for m in QWEN4_MARKERS}}
     (out / (stem + ".json")).write_text(json.dumps(golden), encoding="utf-8")
@@ -1075,11 +1081,12 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     if hc:
         with torch.inference_mode():
             logits = model(torch.tensor([prompt]), use_cache=False).logits[0]
+        torch.testing.assert_close(reference_logits(model, prompt, bf16_inputs=False), logits.double(), atol=2e-4,
+                                   rtol=0)
         reference = reference_logits(model, prompt)
-        torch.testing.assert_close(reference, logits.double(), atol=2e-4, rtol=0)
-    else:
+    else:  # the float64 reference on the inputs as they are stands in for Transformers
+        logits = plain_logits(model, prompt, norms, final, bf16_inputs=False).float()
         reference = plain_logits(model, prompt, norms, final)
-        logits = reference.float()
     golden = {"prompt": prompt, "logits": logits.tolist(), "reference64": reference.tolist(),
               "markers": {m: tokens.index(m) for m in QWEN4_MARKERS}}
     (out / (stem + ".json")).write_text(json.dumps(golden), encoding="utf-8")

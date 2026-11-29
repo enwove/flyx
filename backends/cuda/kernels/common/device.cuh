@@ -235,16 +235,15 @@ __device__ __forceinline__ int round_q8_at(int unit, int units, int half) {
 }
 
 // Where a producer writes a value bound for a GEMM: float32, or the GEMM's
-// input already rounded at element `at` of rows with stride K: three bf16
-// parts for a skinny GEMM (exactly as k_split would; up to 16 rows), or the
-// high part alone for the prefill GEMM (exactly as rows_to_bf16 would); or, for
-// GGML block weights with 8-bit inputs (q8 non-null), the rows in 8 bits
-// exactly as k_stage_q8 (a prefill pass) or k_stage_q8_round (a round:
-// q8_sums non-null) leaves them, which a warp writes a group of 32 at a time
-// (put_q8, put_q8_pairs).
+// input already rounded at element `at` of rows with stride K: bf16, to
+// nearest (exactly as rows_to_bf16 would: a skinny GEMM's up to 16 rows, a
+// prefill GEMM's more); or, for GGML block weights with 8-bit inputs (q8
+// non-null), the rows in 8 bits exactly as k_stage_q8 (a prefill pass) or
+// k_stage_q8_round (a round: q8_sums non-null) leaves them, which a warp writes
+// a group of 32 at a time (put_q8, put_q8_pairs).
 struct Out {
   float* y;
-  bf16 *hi, *mid, *lo;        // mid null: the high part only
+  bf16* hi;                   // the bf16 rows
   int8_t* q8 = nullptr;       // [rows][K] integers
   float* q8_d = nullptr;      // [rows][K / 32]: a group's scale d
   float* q8_sums = nullptr;   // a round's: d times the sum of each 16 integers, [rows][K / 16]
@@ -274,10 +273,6 @@ __host__ __device__ inline Out out_from_row(Out o, int row, int K) {
     o.f32 += off;
   } else if (o.hi) {
     o.hi += off;
-    if (o.mid) {
-      o.mid += off;
-      o.lo += off;
-    }
   }
   return o;
 }
@@ -362,14 +357,7 @@ __device__ __forceinline__ void put(const Out& o, size_t at_y, size_t at_split, 
   if (o.f32) {
     o.f32[at_split] = v;
   } else if (o.hi) {
-    const bf16 h = __float2bfloat16_rn(v);
-    o.hi[at_split] = h;
-    if (o.mid) {
-      const float r = v - __bfloat162float(h);
-      const bf16 m = __float2bfloat16_rn(r);
-      o.mid[at_split] = m;
-      o.lo[at_split] = __float2bfloat16_rn(r - __bfloat162float(m));
-    }
+    o.hi[at_split] = __float2bfloat16_rn(v);
   } else {
     o.y[at_y] = v;
   }
@@ -489,7 +477,7 @@ __device__ __forceinline__ void mma_e4m3(float* c, const uint32_t* a, const uint
 }
 
 // Two values as a bf16x2 word (rounded to nearest), and a split into high
-// parts and remainders (the 1..16-row GEMMs' activations).
+// parts and remainders (the output head's 1..16-row GEMMs' activations).
 __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
   __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
   return *reinterpret_cast<uint32_t*>(&v);
@@ -506,9 +494,9 @@ __device__ __forceinline__ void split2(float a, float b, uint32_t* hi, uint32_t*
   *hi = *reinterpret_cast<uint32_t*>(&h);
   *lo = pack_bf16(a - hf.x, b - hf.y);
 }
-// Three parts (the 1..16-row GEMMs' activations): the high parts, their
-// remainders and the remainders' remainders, 24 significant bits together (a
-// float32's); each subtraction is exact.  put() makes the same parts.
+// Three parts (the output head's 1..16-row GEMMs' activations): the high
+// parts, their remainders and the remainders' remainders, 24 significant bits
+// together (a float32's); each subtraction is exact.
 __device__ __forceinline__ void split3(float a, float b, uint32_t* hi, uint32_t* mid, uint32_t* lo) {
   __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
   const float2 hf = __bfloat1622float2(h);

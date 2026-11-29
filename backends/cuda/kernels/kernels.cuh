@@ -257,16 +257,16 @@ struct KernelOptions {
                                    // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
 };
 // Elements from one of the three bf16 planes a 1..16-row GEMM on rows of K values reads to the next, in a session's
-// round set (launch.cu: the rule and what it was measured on).
+// round set (launch.cu: the rule and what it was measured on): a GEMM on three bf16 parts (gemm_skinny3 and W12's, the
+// output head's, and Launch::parts3's) reads all three, one on bf16 inputs or NVFP4 weights the first alone.
 size_t plane_gap(int K);
 // scratch_bytes' and scratch_carve's planes_at: the 1..16-row GEMMs' three planes first, that many bytes into the
 // scratch (a multiple of 256), plane_gap(K) apart (a session's round set: 0, or its tuning table's for an NVFP4 stack,
 // gemm_tuning_nvfp4_planes_at), or, kPlanesStaged, among its round staging, one after the other (any other scratch).
 constexpr size_t kPlanesStaged = ~size_t(0);
-// Device scratch for GEMM inputs: the split activations of the 1..16-row
-// GEMMs (three bf16 planes, plane()) and the bf16 rows of the prefill GEMMs.
-// The backend owns it: each session one for its rounds, the model one for
-// prefill passes; the kernels of one stream use it in turn.
+// Device scratch for GEMM inputs: the bf16 rows of the 1..16-row GEMMs (the first of three bf16 planes, plane(), and
+// gemm_skinny3's three parts in all three) and the bf16 rows of the prefill GEMMs.  The backend owns it: each session
+// one for its rounds, the model one for prefill passes; the kernels of one stream use it in turn.
 constexpr int kQ8Tiles = 4096;  // tiles of a prefill GEMM in 8 bits whose runs of K can go side by side
 struct Scratch {
   // The 1..16-row GEMMs' three planes, from `planes`: up to planes_rows rows of up to planes_k values each,
@@ -393,6 +393,9 @@ struct Launch {
   // A pass only drafting reads (DV's canvas): a bf16 GEMM of 17..64 rows takes bf16 inputs on k_gemm_skinny_mt,
   // deterministic, not a row's bits alone.
   bool draft = false;
+  // A bf16 GEMM of 1..16 rows takes x as three bf16 parts (gemm_skinny3), and a round's of more rows 16 at a time so:
+  // DV's canvas pass and the vision encoder (the head's GEMMs take them so of their own).
+  bool parts3 = false;
 };
 // The launch's options (the defaults when it has none).
 const KernelOptions& opts(const Launch& L);
@@ -406,24 +409,40 @@ bool sm90_or_newer();
 void prepare_sublayer_clusters(int cluster);
 
 // y[r, n] (=|+=) sum_k x[r, k] * W[n, k].  K % 8 == 0.  Chooses CUDA-core or tensor-core path by rows: 1..16 the
-// skinny kernel (gemm_rows where it does not fit, or with option row_gemms); more, the prefill kernels, or a round's
-// rows (Launch::round_rows: a linear's bf16 weights, regions/linear.cpp) k_gemm_skinny_mt in three
-// parts (up to 64 rows; else the 1..16-row choice 16 rows at a time), a drafting pass's (Launch::draft)
-// k_gemm_skinny_mt in one part (up to 64 rows).
+// skinny kernel on x rounded to bf16 (under Launch::parts3 gemm_skinny3; gemm_rows where it does not fit, or with
+// option row_gemms); more, the prefill kernels, or a round's rows (Launch::round_rows: a linear's bf16 weights,
+// regions/linear.cpp) k_gemm_skinny_mt in the 1..16-row kernel's chunks (up to kMtMostRows rows; else the 1..16-row
+// choice 16 rows at a time), a drafting pass's (Launch::draft) k_gemm_skinny_mt in K's chunks (up to 64 rows).
 void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
           const Launch& L);
-// Whether gemm gives 1..16 of these rows to the skinny kernel, which reads each value as three bf16 parts (the
-// rows' and the weight's alignment, K % 32; never with option gemm=rows): a producer that writes those parts itself
-// then gives gemm_presplit gemm's bits.
+// Whether gemm gives 1..16 of these rows to the skinny kernel, which reads them as bf16 rows (the rows' and the
+// weight's alignment, K % 32; never with option gemm=rows): a producer that writes those rows itself then gives
+// gemm_presplit gemm's bits.
 bool gemm_skinny_takes(const float* x, int ldx, const bf16* W, int K, const Launch& L);
 // Explicit paths (for tests).
 void gemm_rows(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                cudaStream_t st);
 void gemm_mma(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
               cudaStream_t st);
-// rows <= 16, K % 32 == 0, x and W 16-byte aligned, ldx % 4 == 0.
+// rows <= 16, K % 32 == 0, x and W 16-byte aligned, ldx % 4 == 0: x rounded to bf16, linear_a16's products.
 void gemm_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                  const Launch& L);
+// 1..16 rows of x as three bf16 parts (24 bits: exact products, float32 sums) on bf16 weights, K in gemm_skinny's
+// chunks: the output head's (its logits without a W12 copy: option head_w12=0, or no room for it; a drafter's,
+// draft_logits: the bits of gemm_w12_skinny) and gemm's under Launch::parts3; the configuration the w12 rules give
+// the shape (gemm_skinny3_cfg: one of them, any split 1).  x == nullptr: the parts the scratch's three planes hold.
+void gemm_skinny3(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
+                  const Launch& L);
+void gemm_skinny3_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
+                      bool accumulate, const Launch& L);
+// 1..64 rows of the same, the weights read once (17..64, the head's in a round of several sessions: k_gemm_skinny3_mt
+// in the tile and unroll of the configuration this GPU's table gives the shape, bf16_rows): every row gemm_skinny3's
+// bits.
+void gemm_skinny3_rows(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
+                       bool accumulate, const Launch& L);
+// ... 17..64 rows in a bf16_mt configuration of 16 chunks (kMtConfigs: its tile and unroll), for benchmarks and tests.
+void gemm_skinny3_mt_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
+                         bool accumulate, const Launch& L);
 // Prefill GEMMs, pipelined tensor cores (bf16 activations); used by gemm() /
 // gemm_fp4() for more than 16 rows.  Explicit entry points for tests and
 // benchmarks: cfg picks one of kTcConfigs compiled configurations (all give
@@ -446,14 +465,16 @@ struct Bf16Config {
 };
 extern const Bf16Config kBf16Configs[];
 extern const int kSkinnyConfigs;
-// k_gemm_skinny_mt's rows in three parts (a round's, 64 a grid row): what gemm_skinny_mt_cfg takes at most.
+// The most rows gemm_skinny_mt_cfg takes in one launch (64 a grid row: DSpine's walk).
 constexpr int kMtMostRows = 64 * 64;
-// 17..64 rows of bf16 weights a launch (backends/cuda/variants/candidates.toml, bf16_mt; parts 3: any rows, 64 a grid
-// row): each span of weights read once for every 16-row tile.  parts 3: every row the bits the 1..16-row kernel gives
-// it (chunks 16; the kernel splits the float32 rows x itself); parts 1: bf16 inputs (in abuf), deterministic, those
-// of no other kernel, and x == nullptr the bf16 rows a producer left in abuf.
+// 17..64 rows of bf16 weights a launch (backends/cuda/variants/candidates.toml, bf16_mt), x's float32 rows as bf16
+// (stage_bf16 where the launch's scratch holds them, else rounded as the kernel loads them): each span of weights read
+// once for every 16-row tile.  In 16 chunks (the 1..16-row kernel's K partition) every row has the bits the 1..16-row
+// kernel gives it (a round's: bf16_rows; the output head's three-part kernels take such a configuration's tile and
+// unroll, gemm_w12_rows and gemm_skinny3_rows); in 8 (a drafting pass's below K = 4096, gemm_draft_chunks)
+// deterministic, those of no other kernel.
 struct MtConfig {
-  int nt, chunks, unroll, parts;
+  int nt, chunks, unroll;
 };
 extern const MtConfig kMtConfigs[];
 extern const int kMtConfigCount;
@@ -473,7 +494,7 @@ struct MtGroups {
   int n = 0;
 };
 // A drafting pass's GEMMs on bf16 rows x [rows][ldx] (1..64 rows, K % 32 == 0, ldx % 8 == 0): every weight of gs in
-// one launch, one part (a configuration whose parts are 1); deterministic.
+// one launch; deterministic.
 void gemm_draft_cfg(int cfg, const bf16* x, int ldx, int K, const MtGroups& gs, int rows, const Launch& L);
 // The same in the configuration this GPU's table gives the first weight's shape (bf16_draft): its tile and unroll, the
 // chunks K's (gemm_draft_chunks), so each weight gets the bits gemm() of a drafting pass gives it alone.
@@ -481,7 +502,8 @@ void gemm_draft(const bf16* x, int ldx, int K, const MtGroups& gs, int rows, con
 // The chunks of a drafting pass's GEMM over K (its K partition, which decides its sums): by K alone, in every table and
 // at every row count (tools/codegen/gen_gemm_tables.py, draft_chunks).
 int gemm_draft_chunks(int K);
-// float32 rows x [rows][ldx] as bf16 (to nearest) in the launch's abuf, stride K: gemm_draft's input.
+// float32 rows x [rows][ldx] as bf16 (to nearest) in the launch's abuf, stride K: gemm_draft's input (and
+// gemm_skinny_mt_cfg's).
 const bf16* stage_bf16(const float* x, int ldx, int rows, int K, const Launch& L);
 
 // W12 (lossless 12-bit bf16 weights; gemm_decode.cu): a row's weights in an
@@ -504,14 +526,14 @@ int w12_encode(const bf16* W, int N, int K, W12* w, int* esc_start_host, cudaStr
 // Fills the escape lists and decodes every weight as the GEMM does: returns
 // the number of 8-weight groups that differ from W (0: lossless; -1: a CUDA error).
 int w12_finish(const bf16* W, int N, int K, W12* w, cudaStream_t st);
-// The columns cols[0 .. *count) of gemm_skinny(x, W) for 1..64 rows (16 at a time), each with
-// gemm_skinny's bits, written to y's column cols[j] (K % 32 == 0).
+// The columns cols[0 .. *count) of gemm_skinny3(x, W) for 1..64 rows (16 at a time), each with
+// gemm_skinny3's bits, written to y's column cols[j] (K % 32 == 0).
 void gemm_skinny_cols(const float* x, int ldx, const bf16* W, int K, const int* cols, const int* count, float* y,
                       int ldy, int rows, const Launch& L);
 // The certified output head, greedy, 1..64 rows. logits holds the scores from gemm_fp8_skinny and coef
-// holds the two planes from head_cert_coef. Afterwards each surviving column holds gemm_skinny's bits
+// holds the two planes from head_cert_coef. Afterwards each surviving column holds gemm_skinny3's bits
 // in every row and the others hold -inf. Each row's largest entry (lowest index on ties) matches
-// gemm_skinny(x, W) over the whole vocabulary, whatever rows run with it. Scratch holds
+// gemm_skinny3(x, W) over the whole vocabulary, whatever rows run with it. Scratch holds
 // norms [2 * rows] (input norms then input rounding-error norms), key [rows], cols [V], count [1].
 void head_certify(const float* x, int ldx, const bf16* W, const float* coef, int V, int K, float* logits, int ldl,
                   int rows, float* norms, int* key, int* cols, int* count, const Launch& L);
@@ -520,17 +542,17 @@ void head_certify(const float* x, int ldx, const bf16* W, const float* coef, int
 // ||x|| coef[n] + ||x - bf16(x)|| coef[V + n] on the sliced path and by ||x|| coef[n] on the three-part path.
 constexpr float kHeadCertRounding = 1e-3f;
 void head_cert_coef(const bf16* W, const uint8_t* Q, const float* RS, int V, int K, float* coef, cudaStream_t st);
-// 1..16 rows of x times W12 weights: the bits of gemm_skinny on the bf16 weights.
+// 1..16 rows of x times W12 weights: the bits of gemm_skinny3 on the bf16 weights.
 void gemm_w12_skinny(const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
                      bool accumulate, const Launch& L);
 void gemm_w12_skinny_cfg(int cfg, const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
                          bool accumulate, const Launch& L);
-// 1..64 rows of x times W12 weights, the weights read once (17..64: k_gemm_skinny_mt's arithmetic on W12 in the
-// configuration this GPU's table gives the shape, bf16_rows): every row the bits of gemm_skinny on the bf16 weights.
-// x and ldx as gemm_skinny takes them.
+// 1..64 rows of x times W12 weights, the weights read once (17..64: k_gemm_w12_mt, gemm_skinny3_rows' arithmetic on
+// W12, in the tile and unroll of the configuration this GPU's table gives the shape, bf16_rows): every row the bits of
+// gemm_skinny3 on the bf16 weights.  x and ldx as gemm_skinny3 takes them.
 void gemm_w12_rows(const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                    const Launch& L);
-// ... in a bf16_mt configuration of three parts (kMtConfigs: its tile and unroll), for benchmarks and tests.
+// ... 17..64 rows in a bf16_mt configuration of 16 chunks (kMtConfigs: its tile and unroll), for benchmarks and tests.
 void gemm_w12_mt_cfg(int cfg, const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
                      bool accumulate, const Launch& L);
 
@@ -569,10 +591,11 @@ int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* a
 // table by architecture which one: "(this architecture's: sm_120)" on a device of that architecture, "(the loaded
 // code's architecture's: sm_80)" on another.
 std::string gemm_tuning_label(int tuning, int arch_cc, int device_cc);
-// The configuration index a GEMM gets (fmt 0 = bf16, 1 = nvfp4, 2 = w12; 17..64 rows on k_gemm_skinny_mt, a
-// kMtConfigs index: 3 = a round's, 4 = a drafting pass's) with a tuning table.
+// The configuration index a GEMM gets (fmt 0 = bf16, 1 = nvfp4, 2 = w12: the three-part kernels'; 17..64 rows on
+// k_gemm_skinny_mt, a kMtConfigs index: 3 = a round's, 4 = a drafting pass's) with a tuning table.
 int gemm_config(int tuning, int fmt, int N, int K, int rows);
-bool gemm_skinny_cfg_compiled(int cfg, int rows, bool w12 = false);
+// head: the kernels on three bf16 parts (W12's, gemm_skinny3's), which the w12 rules reach.
+bool gemm_skinny_cfg_compiled(int cfg, int rows, bool head = false);
 bool gemm_fp4_cfg_compiled(int cfg, int rows);
 bool gemm_mt_cfg_compiled(int cfg);  // a kMtConfigs index
 
@@ -2093,7 +2116,7 @@ void rmsnorm_split(const float* x, int ldx, const float* w, float offset, float 
 void rmsnorm_split(const bf16* x, int ldx, const float* w, float offset, float eps, int rows, int n, const Launch& L,
                    bool q8 = false);
 // A round's 1..16 rows (n % 32 == 0) for two GEMMs that read them in different forms, in one launch: in 8 bits
-// (rmsnorm_split's q8 rows) and as the skinny GEMM's three bf16 parts, which lie apart in the scratch.
+// (rmsnorm_split's q8 rows) and as the skinny GEMM's bf16 rows, which lie apart in the scratch.
 void rmsnorm_q8_split(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n,
                       const Launch& L);
 // An MLP's adapters' second products on gate and up (lora_up's, the same bits) taken by the SwiGLU as it reads them:

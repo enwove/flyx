@@ -938,7 +938,7 @@ __global__ void k_attention_combine_seqs(const __grid_constant__ AttnSeqs t, con
   const AttnSeq& s = t.s[seq_of_block(t, blockIdx.y, 1, &r)];
   attention_combine_block<false>(part + size_t(s.first) * nh * splits * (hd + 2), nh, hd, splits,
                                  gate ? gate + size_t(s.first) * ld_gate : nullptr, ld_gate,
-                                 Out{out + size_t(s.first) * ld_out, nullptr, nullptr}, ld_out, s.P, 1, 0, pos_add,
+                                 Out{out + size_t(s.first) * ld_out, nullptr}, ld_out, s.P, 1, 0, pos_add,
                                  from, nullptr, blockIdx.x, r);
 }
 
@@ -1245,7 +1245,7 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
     }
   }
   if (sw.state && !sw.last) return;
-  const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd);
+  const Out o = out ? Out{out, nullptr} : split_out(L, rows, nh * hd);
   const int used_from = from == INT_MAX ? -1 : from;
   if (tree)
     k_attention_combine<true><<<dim3(nh, rows), hd, 0, st>>>(partial, nh, hd, splits, gate, ld_gate, o, ld_out, P,

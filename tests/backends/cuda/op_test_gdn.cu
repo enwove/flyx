@@ -1870,7 +1870,9 @@ void test_hc() {
           // Gate 2: unfused blocks_stage + gemm_blocks_staged + hc_down_silu_split, and BF16 gemm for inject.
           gemm_blocks_staged(stacked_q8, wide, d_proj_u, down_n, r_rows, false, L);
           hc_down_silu_split(d_proj_u, down_n, d_act_u, d_inj_u, r_rows, rank, streams, 0);
-          gemm(d_srms, wide, d_inj_bf16, streams, wide, d_inj_bf_u, streams, r_rows, false, L);
+          Launch parts3 = L;  // the bf16 GEMMs of a pass that takes the BF16 inject: three bf16 parts
+          parts3.parts3 = true;
+          gemm(d_srms, wide, d_inj_bf16, streams, wide, d_inj_bf_u, streams, r_rows, false, parts3);
           expect(tag + " hc_down_silu_q8 act vs unfused", down(d_act_st, size_t(r_rows) * rank),
                  down(d_act_u, size_t(r_rows) * rank), 1e-5);
           expect(tag + " hc_down_silu_q8 inj_q8 vs unfused", down(d_inj_st, size_t(r_rows) * streams),
@@ -2039,7 +2041,9 @@ void test_hc() {
                   }
               expect(tag + " hc_up_mix bf16 vs float64", got_mix, mix_ref, 1e-5);
             }
-            gemm(d_sact, rank, d_upw, wide, rank, d_alpha_u, wide, r_rows, false, L);
+            Launch parts3 = L;  // the bf16 GEMMs of a pass that takes hc_up_mix: three bf16 parts
+            parts3.parts3 = true;
+            gemm(d_sact, rank, d_upw, wide, rank, d_alpha_u, wide, r_rows, false, parts3);
             hc_rows(FLYX_HC_MIX, d_mix_u, nullptr, d_srms, nullptr, d_alpha_u, r_rows, streams, hidden, 0);
             expect(tag + " hc_up_mix bf16 vs unfused", got_mix, down(d_mix_u, size_t(r_rows) * hidden), 1e-5);
             blocks_stage(d_mix, hidden, hidden, r_rows, L, true);
@@ -2375,7 +2379,7 @@ void test_hc() {
 }
 
 // gdn_round_seqs: several sequences' rounds of one layer in one launch against gdn_round launched for each, byte for
-// byte: every output row (float32 rows; within 16 rows the split in bf16 parts and in 8 bits) and each sequence's
+// byte: every output row (float32 rows; within 16 rows the split in bf16 rows and in 8 bits) and each sequence's
 // windows, states and replay buffers in every slot.  The sequences take 1 to 8 rows (the 4-row and the 8-row kernel's
 // rows in one launch), their own slots; one decodes plainly (its next window and state written), one has stopped
 // (no buffer written); and more sequences than a launch takes.
@@ -2399,7 +2403,7 @@ void test_gdn_seqs(const GdnDims d) {
     float *S, *W, *B;
     DevParams* P;
   };
-  // mode 0: float32 rows; 1: the split (bf16 parts); 2: the split in 8 bits
+  // mode 0: float32 rows; 1: the split (bf16 rows); 2: the split in 8 bits
   auto run = [&](const std::vector<Seq>& specs, int mode, const std::string& what) {
     if (mode == 2 && d.dv % 32 != 0) return;
     const int n = int(specs.size());
@@ -2431,7 +2435,7 @@ void test_gdn_seqs(const GdnDims d) {
     CK(cudaMemset(y2, 0xff, size_t(R) * vd * 4));
     // the split as the launches each left it, then as the one launch leaves it
     const Scratch& sc = *TL.scratch;
-    std::vector<bf16> parts1(3 * size_t(R) * vd);
+    std::vector<bf16> split1(size_t(R) * vd);
     Q8Rows rows1;
     for (int i = 0; i < n; ++i) {
       const Seq& q = specs[size_t(i)];
@@ -2450,9 +2454,7 @@ void test_gdn_seqs(const GdnDims d) {
     }
     CK(cudaDeviceSynchronize());
     if (mode == 1)
-      for (int k = 0; k < 3; ++k)
-        CK(cudaMemcpy(parts1.data() + size_t(k) * R * vd, sc.plane(k, R, vd, "the test"), size_t(R) * vd * 2,
-                      cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(split1.data(), sc.plane(0, R, vd, "the test"), size_t(R) * vd * 2, cudaMemcpyDeviceToHost));
     if (mode == 2) rows1 = q8_rows(R, vd);
     const bool ran = gdn_round_seqs(seqs.data(), n, dproj, ld, dcw, w_stride, s_stride, dal, ddt, dgw, 1e-6f, bf,
                                     mode == 0 ? y2 : nullptr, TL, q8, R);
@@ -2462,12 +2464,10 @@ void test_gdn_seqs(const GdnDims d) {
     if (mode == 0) {
       same = same_bytes(y1, y2, size_t(R) * vd * 4);
     } else if (mode == 1) {
-      std::vector<bf16> parts2(parts1.size());
+      std::vector<bf16> split2(split1.size());
       CK(cudaDeviceSynchronize());
-      for (int k = 0; k < 3; ++k)
-        CK(cudaMemcpy(parts2.data() + size_t(k) * R * vd, sc.plane(k, R, vd, "the test"), size_t(R) * vd * 2,
-                      cudaMemcpyDeviceToHost));
-      same = std::memcmp(parts1.data(), parts2.data(), parts1.size() * 2) == 0;
+      CK(cudaMemcpy(split2.data(), sc.plane(0, R, vd, "the test"), size_t(R) * vd * 2, cudaMemcpyDeviceToHost));
+      same = std::memcmp(split1.data(), split2.data(), split1.size() * 2) == 0;
     } else {
       same = q8_rows(R, vd) == rows1;
     }
@@ -2588,7 +2588,7 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
         g_fail += !same8;
       }
       // Into the split (y null), `also` takes the output in float32 beside it, the rows a GDN block's out adapter
-      // reads: the bits of y, whether the split holds bf16 parts or 8 bits; for a batch's slice (row_offset) at the
+      // reads: the bits of y, whether the split holds bf16 rows or 8 bits; for a batch's slice (row_offset) at the
       // slice's rows, those before it untouched.
       const int off = 3, total = rows + off;
       float* dalso = dev<float>(size_t(total) * vd);
@@ -2598,7 +2598,7 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
           CK(cudaMemset(dalso, 0xff, size_t(total) * vd * 4));  // NaN: what is not written stays so
           gdn_round(dproj, ld, dcw, dW, w_stride, dS, s_stride, -1, dal, ddt, dgw, 1e-6f, bf, P, rows, nullptr, TL, q8,
                     rows + at, at, dalso + size_t(at) * vd);
-          const std::string how = std::string(q8 ? "8 bits" : "bf16 parts") + (at ? ", a slice" : "");
+          const std::string how = std::string(q8 ? "8 bits" : "bf16 rows") + (at ? ", a slice" : "");
           expect("one kernel, also beside the split (" + how + "): the output's bits",
                  down(dalso + size_t(at) * vd, y.size()), y4, 0);
           const Vec before = down(dalso, size_t(at) * vd);

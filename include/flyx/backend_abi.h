@@ -208,8 +208,10 @@ typedef struct {
  * 0032).  models/ fills it from what the file says, so it is the same on
  * every backend and GPU; ops/ holds each rounding in float64. */
 typedef enum {
-  FLYX_ACT_FORMAT = 0,  /* the format's own: bf16 (bf16, F16, F32 and NVFP4 weights); binary16 over a row's
-                              power-of-two scale (GGML blocks) */
+  FLYX_ACT_FORMAT = 0,  /* the format's own: bf16 (NVFP4 weights; bf16, F16 and F32 ones as ops/linear/ref.h
+                              bf16_gemm_input holds them, float32 in a round where K % 32 != 0; an output head's rows
+                              of a round take float32 there, three bf16 parts); binary16 over a row's power-of-two
+                              scale (GGML blocks) */
   FLYX_ACT_Q8 = 1,      /* GGML blocks, every pass: 8-bit integers with a scale per 32 values (ops/dtype/ref.h:
                               round_q8).  ABI 18: before, rounds (up to FLYX_MAX_ROWS rows) kept FORMAT */
   FLYX_ACT_NVFP4 = 2,   /* NVFP4 weights, passes of more rows: NVFP4 as well (e2m1 values, an e4m3 scale per 16, a

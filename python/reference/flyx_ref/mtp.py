@@ -15,7 +15,8 @@ Drafting K tokens from anchor a at position p (h_{p-1} known):
 After verification the KV entries of the accepted positions are rewritten
 from the target's own hidden states (the context pass), so the layer always
 attends to (h_j, t_{j+1}) pairs of the real sequence.  All norms are
-Qwen3.5's zero-centred ones.
+Qwen3.5's zero-centred ones.  Its linears take their inputs as the engine's
+bf16 GEMMs do (a16: rounded to bf16), the head's exactly.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from .target import TargetConfig, attention, rms_norm, rope
+from .target import TargetConfig, attention, rms_norm, rope, round_bf16
 
 
 @dataclass
@@ -34,14 +35,20 @@ class MtpState:
 
 
 class Mtp:
-    def __init__(self, cfg: TargetConfig, W: dict, dtype=torch.float64):
+    def __init__(self, cfg: TargetConfig, W: dict, dtype=torch.float64, a16=()):
+        """a16: canonical names of the linears whose inputs the engine rounds to bf16 (load.a16_of)."""
         self.cfg, self.dtype = cfg, dtype
         self.W = {k: v.to(dtype) for k, v in W.items() if k.startswith("mtp.")}
+        self.a16 = set(a16)
         self.embed = W["target.embed"].to(dtype)
         self.head = W.get("target.lm_head", W["target.embed"]).to(dtype)
 
     def w(self, name):
         return self.W["mtp." + name]
+
+    def _lin(self, x, name):
+        """x times the weight's transpose, x rounded to bf16 where the engine's GEMM takes it so (a16)."""
+        return (round_bf16(x) if "mtp." + name in self.a16 else x) @ self.w(name).T
 
     def new_state(self) -> MtpState:
         return MtpState()
@@ -50,16 +57,16 @@ class Mtp:
         c = self.cfg
         e = rms_norm(self.embed[tok], self.w("norm_emb"), c.eps, 1.0)
         hh = rms_norm(h, self.w("norm_hidden"), c.eps, 1.0)
-        return torch.cat([e, hh], dim=-1) @ self.w("fc").T
+        return self._lin(torch.cat([e, hh], dim=-1), "fc")
 
     def _qkv(self, x, pos):
         c, p = self.cfg, "L0.attn."
         t = rms_norm(x, self.w("L0.in_norm"), c.eps, 1.0)
-        qg = t @ self.w(p + "q").T
+        qg = self._lin(t, p + "q")
         q = qg[: c.n_heads * c.head_dim].view(1, c.n_heads, c.head_dim)
         gate = qg[c.n_heads * c.head_dim:]
-        k = (t @ self.w(p + "k").T).view(1, c.n_kv, c.head_dim)
-        v = (t @ self.w(p + "v").T).view(1, c.n_kv, c.head_dim)
+        k = self._lin(t, p + "k").view(1, c.n_kv, c.head_dim)
+        v = self._lin(t, p + "v").view(1, c.n_kv, c.head_dim)
         q = rms_norm(q, self.w(p + "q_norm"), c.eps, 1.0)
         k = rms_norm(k, self.w(p + "k_norm"), c.eps, 1.0)
         pt = torch.tensor([pos])
@@ -81,9 +88,9 @@ class Mtp:
         V = torch.stack([st.v[j] for j in range(pos + 1)])
         o = attention(q, K, V, 1.0 / math.sqrt(c.head_dim)).reshape(-1)
         o = o * torch.sigmoid(gate)
-        x = x + o @ self.w(p + "attn.o").T
+        x = x + self._lin(o, p + "attn.o")
         t = rms_norm(x, self.w(p + "post_norm"), c.eps, 1.0)
-        x = x + (torch.nn.functional.silu(t @ self.w(p + "mlp.gate").T) * (t @ self.w(p + "mlp.up").T)) @ \
-            self.w(p + "mlp.down").T
+        x = x + self._lin(torch.nn.functional.silu(self._lin(t, p + "mlp.gate")) * self._lin(t, p + "mlp.up"),
+                          p + "mlp.down")
         g = rms_norm(x, self.w("norm"), c.eps, 1.0)
         return g @ self.head.T, g

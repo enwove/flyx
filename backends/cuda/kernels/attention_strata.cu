@@ -2539,7 +2539,7 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
   if (chunks && chunks->n > 0 && second_ready)
     throw std::logic_error("flyx-cuda: strata attention of a copy in chunks waits for each chunk, not a second half");
   const DevParams* hot_P = P_hot ? P_hot : P;
-  const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd);
+  const Out o = out ? Out{out, nullptr} : split_out(L, rows, nh * hd);
   const int g = nh / nkv;
   bool ok = false;
   const bool cores = !opts(L).strata_mma, cta2 = opts(L).strata_cta2;

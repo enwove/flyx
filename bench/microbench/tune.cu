@@ -7,12 +7,11 @@
 // and from the same timings the bf16 and nvfp4 rules for shapes no table lists; with NxK arguments, those bf16 GEMMs
 // alone, shape by shape, for a table that inherits the rest: a model's GEMMs as the engine runs them,
 // --backend-opt log_shapes), rows (bf16 GEMMs of 17..64 rows on
-// MiniCPM5-1B's layers, DV's adapters and head: bf16_rows, a round's in three parts, and bf16_draft, a drafting pass's
-// in one, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML block kernels'
-// rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full staged
-// window, and whether the binary16 24:4 prefill takes k_flash_gqa32), and moe_gate_up (MoE layers' fused gate|up
-// GEMMs on dp4a: a moe_dp4a configuration by block type and rows).
-// FILE: GGUF files; the
+// MiniCPM5-1B's layers, DV's adapters and head: bf16_rows, a round's in the 1..16-row kernel's chunks, and bf16_draft,
+// a drafting pass's in K's, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML
+// block kernels' rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full
+// staged window, and whether the binary16 24:4 prefill takes k_flash_gqa32), and moe_gate_up (MoE layers' fused
+// gate|up GEMMs on dp4a: a moe_dp4a configuration by block type and rows).  FILE: GGUF files; the
 // block families are measured on their block matrices, each type and shape once, weighed by how many the files hold,
 // and moe_gate_up on their fused gate|up expert matrices (ffn_gate_up_exps).
 // Without files: every block type on Qwen3.8-27B's and Qwen3.5-4B's layers, each as many times as those models have
@@ -1195,14 +1194,17 @@ const MtShape kMtShapes[] = {
     {"bf16_draft", 4608, 256, "DV canvas b of gate, up"},  {"bf16_draft", 1536, 4608, "DV canvas down (and a)"},
     {"bf16_draft", 130560, 1536, "DV canvas head"}};
 const int kMtBands[3][3] = {{17, 32, 32}, {33, 48, 48}, {49, 64, 64}};  // lo, hi, rows measured
+// A round's chunks: the 1..16-row kernel's K partition (gemm_decode.cu kSkinnyChunks; gen_gemm_tables.py checks the
+// rules for it).
+constexpr int kRoundMtChunks = 16;
 
-// Per shape and band of rows the fastest configuration of its family's parts (a drafting pass's: of its K's chunks);
-// returns ms[shape][configuration][band] (infinite where it may not serve).
+// Per shape and band of rows the fastest configuration in its family's chunks (a round's: the 1..16-row kernel's 16;
+// a drafting pass's: its K's); returns ms[shape][configuration][band] (infinite where it may not serve).
 std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes(const std::vector<MtShape>& shapes) {
   std::vector<std::vector<std::array<double, 3>>> all;
   for (const MtShape& s : shapes) {
-    const int parts = std::strcmp(s.family, "bf16_rows") == 0 ? 3 : 1;
-    const bool draft = parts == 1;
+    const bool draft = std::strcmp(s.family, "bf16_rows") != 0;
+    const int chunks = draft ? gemm_draft_chunks(s.K) : kRoundMtChunks;
     const size_t bytes = size_t(s.N) * s.K * 2;
     const size_t copies = std::max<size_t>(1, (512ull << 20) / bytes + 1);
     std::vector<bf16*> w(copies);
@@ -1218,7 +1220,7 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes(const std::vector
     size_t it = 0;
     for (int c = 0; c < kMtConfigCount; ++c) {
       ms[c].fill(1e30);
-      if (kMtConfigs[c].parts != parts || (draft && kMtConfigs[c].chunks != gemm_draft_chunks(s.K))) continue;
+      if (kMtConfigs[c].chunks != chunks) continue;
       for (int b = 0; b < 3; ++b) {
         std::vector<double> runs;
         for (int rep = 0; rep < 5; ++rep)
@@ -1243,8 +1245,8 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes(const std::vector
       if (draft)
         std::printf("  { rows = [%d, %d], nt = %d, unroll = %d },  #", kMtBands[b][0], kMtBands[e][1], c.nt, c.unroll);
       else
-        std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d, parts = %d },  #", kMtBands[b][0],
-                    kMtBands[e][1], c.nt, c.chunks, c.unroll, c.parts);
+        std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d },  #", kMtBands[b][0], kMtBands[e][1],
+                    c.nt, c.chunks, c.unroll);
       for (int k = b; k <= e; ++k)
         std::printf(" r%d %.0f (%.1f us)", kMtBands[k][2], bytes / 1e9 / (ms[pick[b]][k] / 1e3), ms[pick[b]][k] * 1e3);
       std::printf("\n");
@@ -1260,12 +1262,10 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes(const std::vector
   return all;
 }
 
-// The configuration of bf16_mt with this tile, chunks, unroll and parts, or -1.
-int mt_config(int nt, int chunks, int unroll, int parts) {
+// The configuration of bf16_mt with this tile, chunks and unroll, or -1.
+int mt_config(int nt, int chunks, int unroll) {
   for (int c = 0; c < kMtConfigCount; ++c)
-    if (kMtConfigs[c].nt == nt && kMtConfigs[c].chunks == chunks && kMtConfigs[c].unroll == unroll &&
-        kMtConfigs[c].parts == parts)
-      return c;
+    if (kMtConfigs[c].nt == nt && kMtConfigs[c].chunks == chunks && kMtConfigs[c].unroll == unroll) return c;
   return -1;
 }
 
@@ -1280,7 +1280,7 @@ void print_mt_rules(const std::vector<std::vector<std::array<double, 3>>>& ms) {
     // the shape's K (-1: not compiled).
     auto serves = [&](int c, size_t i) {
       const MtConfig& m = kMtConfigs[c];
-      return draft ? mt_config(m.nt, gemm_draft_chunks(kMtShapes[i].K), m.unroll, 1) : c;
+      return draft ? mt_config(m.nt, gemm_draft_chunks(kMtShapes[i].K), m.unroll) : c;
     };
     int pick[3];
     for (int b = 0; b < 3; ++b) {
@@ -1288,7 +1288,8 @@ void print_mt_rules(const std::vector<std::vector<std::array<double, 3>>>& ms) {
       pick[b] = -1;
       for (int c = 0; c < kMtConfigCount; ++c) {
         const MtConfig& m = kMtConfigs[c];
-        if (draft && (m.parts != 1 || m.chunks != partitions[0] || mt_config(m.nt, partitions[1], m.unroll, 1) < 0))
+        if (draft ? m.chunks != partitions[0] || mt_config(m.nt, partitions[1], m.unroll) < 0
+                  : m.chunks != kRoundMtChunks)
           continue;
         double s = 0;
         for (size_t i = 0; i < std::size(kMtShapes); ++i) {
@@ -1309,8 +1310,8 @@ void print_mt_rules(const std::vector<std::vector<std::array<double, 3>>>& ms) {
       if (draft)
         std::printf("  { rows = [%d, %d], nt = %d, unroll = %d },\n", kMtBands[b][0], kMtBands[e][1], c.nt, c.unroll);
       else
-        std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d, parts = %d },\n", kMtBands[b][0],
-                    kMtBands[e][1], c.nt, c.chunks, c.unroll, c.parts);
+        std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d },\n", kMtBands[b][0], kMtBands[e][1],
+                    c.nt, c.chunks, c.unroll);
       b = e + 1;
     }
     std::printf("]\n");

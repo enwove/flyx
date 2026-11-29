@@ -200,12 +200,13 @@ the plans past 16 rows widen every session, in the session size the session cap 
 ## Numerics
 
 * Verify rows: the target's own kernels in a tree round: plain decoding's bits.
-* The canvas pass: past 16 slots its GEMMs take bf16 inputs (each input rounded once, as prefill's GEMMs round theirs)
-  on `k_gemm_skinny_mt` in one part (`Launch::draft`, `gemm_draft`: float32 sums over K's chunks, 8, or 16 from
-  K = 4096, by K alone on every GPU, so each weight of a grouped launch gets the sums of a launch of its own), the
-  adapters as two more GEMMs whose products add (the `a` product rounded to bf16 as the `b` GEMM's input), the residual
-  context's two products as a round's (three parts), attention over its own key map. Deterministic, the same partition
-  on every GPU; its rounding moves which drafts are accepted, never the output.
+* The canvas pass: past 16 slots its GEMMs take bf16 inputs (each input rounded once, as a round's and prefill's
+  GEMMs round theirs) on `k_gemm_skinny_mt` (`Launch::draft`, `gemm_draft`: float32 sums over K's chunks, 8, or 16
+  from K = 4096, by K alone on every GPU, so each weight of a grouped launch gets the sums of a launch of its own), up
+  to 16 three bf16 parts (`Launch::parts3`), the adapters as two more GEMMs whose products add (the `a` product
+  rounded to bf16 as the `b` GEMM's input past 16 slots), the residual context's two products as a round's in three
+  parts, attention over its own key map. Deterministic, the same partition on every GPU; its rounding moves which
+  drafts are accepted, never the output.
 * The selector's tables `A E` and `B E` ([vocab, rank], float32) are built when a plan first drafts with them; the
   table and the trees in float32 with ties to the lower index (bifill-dv's `torch.topk` leaves them open, so its trees
   and flyx's may differ at exact ties; only aggregates are compared).

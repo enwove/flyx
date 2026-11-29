@@ -984,7 +984,7 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
                int total_rows, int row_offset, float* also) {
   if (!gdn_round_fits(bufs.d, rows, S, s_stride, L, q8)) return false;
   const cudaStream_t st = L.st;
-  Out out = y ? Out{y, nullptr, nullptr}
+  Out out = y ? Out{y, nullptr}
               : split_out_slice(L, total_rows > 0 ? total_rows : rows, row_offset, bufs.d.nv * bufs.d.dv, q8);
   if (!y) out.also = also;
   auto launch = [&](auto dk) {
@@ -1014,7 +1014,7 @@ bool gdn_round_seqs(const GdnSeq* seqs, int n, const float* proj, int ld, const 
   for (int i = 0; i < n; ++i)
     if (!gdn_round_fits(bufs.d, seqs[i].rows, seqs[i].S, s_stride, L, q8)) return false;
   if (bufs.d.dk != 16 && bufs.d.dk != 32 && bufs.d.dk != 64 && bufs.d.dk != 128) return false;
-  const Out out = y ? Out{y, nullptr, nullptr} : split_out(L, total_rows, bufs.d.nv * bufs.d.dv, q8);
+  const Out out = y ? Out{y, nullptr} : split_out(L, total_rows, bufs.d.nv * bufs.d.dv, q8);
   for (int i0 = 0; i0 < n; i0 += kGdnSeqs) {
     const int k = std::min(kGdnSeqs, n - i0);
     GdnSeqTable t{};
@@ -1204,7 +1204,7 @@ void gdn_gated_norm(const float* o, const float* z, int ld_z, const float* w, fl
                     GdnDims d, cudaStream_t st) {
   const int r_step = rows >= 64 ? 4 : 1;
   k_gdn_gated_norm<<<dim3(d.nv, ceil_div(rows, r_step)), (d.dv + 31) / 32 * 32, 0, st>>>(
-      o, z, ld_z, w, eps, Out{y, nullptr, nullptr}, d.nv, d.dv, rows, r_step, d.sigmoid_output);
+      o, z, ld_z, w, eps, Out{y, nullptr}, d.nv, d.dv, rows, r_step, d.sigmoid_output);
 }
 
 void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,

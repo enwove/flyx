@@ -213,7 +213,7 @@ if text:
 # A pruned release build compiles the kernels its tables reach (kReach*, by architecture): a rule of 17..64 rows names
 # a bf16_mt configuration (k_gemm_skinny_mt, kReachBf16Mt), never a 1..16-row kernel's.
 MT_SHAPE = ('[[gemm]]\nformat = "bf16_rows"\nn = 1536\nk = 4608\n'
-            'rules = [{ rows = [17, 64], nt = 4, chunks = 16, unroll = 2, parts = 3 }]\n')
+            'rules = [{ rows = [17, 64], nt = 4, chunks = 16, unroll = 2 }]\n')
 plain_t, _ = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n'})
 mt_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + MT_SHAPE})
 check(mt_t is not None, "a table with a rule of 17..64 rows generates", err)
@@ -224,7 +224,7 @@ if plain_t and mt_t:
           [a for a, b in zip(reach(mt_t), reach(plain_t)) if a != b])
     mt_reach = lambda t: [int(v.rstrip("u"), 16) for v in
                           re.search(r"kReachBf16Mt\[7\] = \{(.*?)\};", t).group(1).split(", ")]
-    cfg = int(re.search(r"X\((\d+), 4, 16, 2, 3\)", mt_t).group(1))
+    cfg = int(re.search(r"X\((\d+), 4, 16, 2\)", mt_t).group(1))
     defaults = mt_reach(plain_t)
     check(mt_reach(mt_t) == [d | (1 << cfg if b >= 5 else 0) for b, d in enumerate(defaults)],
           "its bf16_mt configuration is reached on its architecture (sm_120) and in a build for any",
@@ -254,23 +254,23 @@ check(text is not None, "a table with drafting rules generates", err)
 if text:
     listed = text.split("#define FLYX_BF16_MT(X)")[1].split("#define FLYX_BF16_MT_COUNT")[0]
     mt = {tuple(int(v) for v in m.groups()[1:]): int(m.group(1))
-          for m in re.finditer(r"X\((\d+), (\d+), (\d+), (\d+), (\d+)\) \\", listed)}
-    check({ch for (_, ch, _, parts) in mt if parts == 1} == set(gen.DRAFT_CHUNKS),
-          "one part compiles only a drafting pass's partitions", sorted(mt))
+          for m in re.finditer(r"X\((\d+), (\d+), (\d+), (\d+)\) \\", listed)}
+    check({ch for (_, ch, _) in mt} == {gen.SKINNY_CHUNKS, *gen.DRAFT_CHUNKS},
+          "the configurations compile the 1..16-row kernel's and a drafting pass's partitions alone", sorted(mt))
     check([gen.draft_chunks(k) for k in (96, 256, 1536, 2048, 4095, 4096, 4608, 9728)] == [8] * 5 + [16] * 3,
           "the partition by K: 8 chunks, 16 from K = 4096")
     check(f"kDraftLongK = {gen.DRAFT_LONG_K}, kDraftChunks = 8, kDraftChunksLong = 16" in text,
           "the header says the same")
     rules = entries(text, "kRules")
-    want = [f"{{0, 4, 1536, 4608, 17, 32, {mt[(1, 16, 4, 1)]}}}", f"{{0, 4, 1536, 4608, 33, 64, {mt[(2, 16, 4, 1)]}}}",
-            f"{{0, 4, 2560, 1536, 17, 64, {mt[(2, 8, 4, 1)]}}}"]
+    want = [f"{{0, 4, 1536, 4608, 17, 32, {mt[(1, 16, 4)]}}}", f"{{0, 4, 1536, 4608, 33, 64, {mt[(2, 16, 4)]}}}",
+            f"{{0, 4, 2560, 1536, 17, 64, {mt[(2, 8, 4)]}}}"]
     check(rules == want, "a shape's rules run its K's chunks (K 4608: 16, K 1536: 8)", rules)
     family = [r for r in entries(text, "kBf16DraftRules") if r.startswith("{0,")]
-    check(family == [f"{{0, 17, 48, {mt[(1, 8, 4, 1)]}, {mt[(1, 16, 4, 1)]}}}",
-                     f"{{0, 49, 64, {mt[(4, 8, 4, 1)]}, {mt[(4, 16, 4, 1)]}}}"],
+    check(family == [f"{{0, 17, 48, {mt[(1, 8, 4)]}, {mt[(1, 16, 4)]}}}",
+                     f"{{0, 49, 64, {mt[(4, 8, 4)]}, {mt[(4, 16, 4)]}}}"],
           "the shapes no table lists: each rule's tile and unroll in both partitions", family)
 with open(CANDIDATES, encoding="utf-8") as f:
-    four = f.read().replace("[[nvfp4_skinny]]", "[[bf16_mt]]\nnt = 1\nchunks = 4\nunroll = 4\nparts = 1\n\n"
+    four = f.read().replace("[[nvfp4_skinny]]", "[[bf16_mt]]\nnt = 1\nchunks = 4\nunroll = 4\n\n"
                                                 "[[nvfp4_skinny]]", 1)
 with tempfile.TemporaryDirectory() as d:
     path = os.path.join(d, "candidates.toml")
@@ -281,8 +281,8 @@ with tempfile.TemporaryDirectory() as d:
         err = None
     except SystemExit as e:
         err = str(e)
-check(err is not None and "parts 1 with chunks 8 or 16" in err,
-      "refused: a one-part configuration in a partition no K is given", err)
+check(err is not None and "and chunks 8 or 16" in err,
+      "refused: a configuration in a partition no GEMM of 17..64 rows is given", err)
 
 # MoE layers' fused gate|up GEMMs (moe_gate_up): a GPU's own rules by type and rows, the original tiles for every other
 # type; a release build compiles what they reach for that type, and the original tiles for every type everywhere.
@@ -478,12 +478,23 @@ refusals = {
     "two pass rules for one attention and overlapping rows at most": (
         ROWS + ROWS.replace("most = [3968, 4096]", "most = [4000, 8192]"), "two prefill_rows rules"),
     "a drafting rule that names its chunks": (
-        "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",
+        "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 8, unroll = 4 }]\n",
         "names rows, nt and unroll alone"),
+    "a round's rule in a drafting pass's partition: not the bits a row has alone": (
+        '[[gemm]]\nformat = "bf16_rows"\nn = 1536\nk = 4608\n'
+        'rules = [{ rows = [17, 64], nt = 1, chunks = 8, unroll = 4 }]\n',
+        "of 16 chunks (the 1..16-row kernel's K partition"),
+    "a round's rules for shapes no table lists in a drafting pass's partition": (
+        "[rules]\nbf16_rows = [{ rows = [17, 64], nt = 2, chunks = 8, unroll = 4 }]\n",
+        "of 16 chunks (the 1..16-row kernel's K partition"),
+    "a round's rule that names input parts": (
+        '[[gemm]]\nformat = "bf16_rows"\nn = 1536\nk = 4608\n'
+        'rules = [{ rows = [17, 64], nt = 4, chunks = 16, unroll = 2, parts = 3 }]\n',
+        "a bf16_rows rule names rows, nt, chunks, unroll"),
     "a drafting rule for shapes no table lists compiled in one partition only": (
-        "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 2, unroll = 8 }]\n", "both partitions"),
+        "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 2, unroll = 2 }]\n", "both partitions"),
     "a drafting rule for a shape whose K's partition is not compiled in its tile and unroll": (
-        '[[gemm]]\nformat = "bf16_draft"\nn = 1536\nk = 4608\nrules = [{ rows = [17, 64], nt = 2, unroll = 8 }]\n',
+        '[[gemm]]\nformat = "bf16_draft"\nn = 1536\nk = 4608\nrules = [{ rows = [17, 64], nt = 4, unroll = 8 }]\n',
         "no compiled bf16_mt configuration"),
     "drafting rules that leave rows uncovered": ("[rules]\nbf16_draft = [{ rows = [17, 48], nt = 1, unroll = 4 }]\n",
                                                  "cover rows 17..64 once"),

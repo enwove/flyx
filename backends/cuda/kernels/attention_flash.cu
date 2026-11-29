@@ -967,7 +967,7 @@ bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, 
                              const DevParams* P, const float* gate, int ld_gate, float* out_f, int ld_out,
                              const Launch& L, int pos_add, const FlashWindow& win) {
   if (!kv.fp8() || nh != 24 || nkv != 4 || hd != 256) return false;
-  const Out out = out_f ? Out{out_f, nullptr, nullptr} : split_out(L, rows, nh * hd);
+  const Out out = out_f ? Out{out_f, nullptr} : split_out(L, rows, nh * hd);
   // A complete historical window uses one set of scales and has no partial or causal tile.
   if ((hb == 2 || hb == 3 || hb == 6) && win.history && rows % kGqaRows == 0 && win.k_lo % kGqaKeys == 0 &&
       win.k_hi % kGqaKeys == 0 && (win.k_lo >= kv.scale_split || win.k_hi <= kv.scale_split)) {
@@ -1012,7 +1012,7 @@ bool attention_flash_gqa32(const float* q, KvRef kv, int nh, int nkv, int hd, in
                            const DevParams* P, const float* gate, int ld_gate, float* out_f, int ld_out,
                            const Launch& L, int pos_add, const FlashWindow& win, bool pieces) {
   if (kv.fp8() || hd != 256 || nh != 24 || nkv != 4) return false;
-  const Out out = out_f ? Out{out_f, nullptr, nullptr} : split_out(L, rows, nh * hd);
+  const Out out = out_f ? Out{out_f, nullptr} : split_out(L, rows, nh * hd);
   launch_flash_gqa32<256, 4, 6>(q, kv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, L.st, win, pieces);
   return true;
 }
@@ -1038,7 +1038,7 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
                                        pos_add, win);
   }
   const cudaStream_t st = L.st;
-  const Out out = out_f ? Out{out_f, nullptr, nullptr} : split_out(L, rows, nh * hd);  // null: the next GEMM's input
+  const Out out = out_f ? Out{out_f, nullptr} : split_out(L, rows, nh * hd);  // null: the next GEMM's input
 #define FLYX_FLASH(HD_)                                                                                       \
   case HD_:                                                                                                   \
     if (kv.fp8())                                                                                             \

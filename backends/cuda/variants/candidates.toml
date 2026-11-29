@@ -56,78 +56,57 @@ warps = 4
 unroll = 4
 split = 4
 
-# 17..64 rows: tile, chunks (a warp each), loop unroll, input parts (3: the 1..16-row bits, in 16 chunks; 1: a
-# drafting pass's, in the chunks K gives it, 8 or 16: gen_gemm_tables.py draft_chunks)
+# 17..64 rows (k_gemm_skinny_mt, bf16 inputs): tile, chunks (a warp each), loop unroll.  16 chunks: the 1..16-row
+# kernel's K partition, so every row has the bits it has alone (a round's: bf16_rows); 8: a drafting pass's below
+# K = 4096 (gen_gemm_tables.py draft_chunks).
 [[bf16_mt]]
 nt = 1
 chunks = 16
 unroll = 4
-parts = 3
 [[bf16_mt]]
 nt = 1
 chunks = 16
 unroll = 8
-parts = 3
+[[bf16_mt]]
+nt = 2
+chunks = 16
+unroll = 2
 [[bf16_mt]]
 nt = 2
 chunks = 16
 unroll = 4
-parts = 3
 [[bf16_mt]]
 nt = 2
 chunks = 16
 unroll = 8
-parts = 3
 [[bf16_mt]]
 nt = 4
 chunks = 16
 unroll = 2
-parts = 3
 [[bf16_mt]]
 nt = 4
 chunks = 16
 unroll = 4
-parts = 3
-[[bf16_mt]]
-nt = 1
-chunks = 16
-unroll = 4
-parts = 1
-[[bf16_mt]]
-nt = 2
-chunks = 16
-unroll = 4
-parts = 1
-[[bf16_mt]]
-nt = 4
-chunks = 16
-unroll = 4
-parts = 1
 [[bf16_mt]]
 nt = 1
 chunks = 8
 unroll = 4
-parts = 1
 [[bf16_mt]]
 nt = 2
 chunks = 8
 unroll = 4
-parts = 1
 [[bf16_mt]]
 nt = 4
 chunks = 8
 unroll = 4
-parts = 1
 [[bf16_mt]]
 nt = 2
 chunks = 8
 unroll = 8
-parts = 1
 [[bf16_mt]]
 nt = 4
 chunks = 8
 unroll = 2
-parts = 1
 
 [[nvfp4_skinny]]           # span (K values per lane group), chunks (K partition), tile, warps, unroll
 span = 128
@@ -437,15 +416,14 @@ pipe = "tma"
 
 # The rules for shapes no table lists, on every GPU whose table (or one it inherits) has no rules of that family.
 [defaults]
-# bf16: three input planes; 5..8 rows read them for every 8 columns of an nt = 1 tile (RTX 5090:
-# 17% slower than nt = 2)
+# bf16: a block reads the input rows for every 8 nt columns, so more rows take wider tiles
 bf16 = [{ rows = [1, 4], nt = 1, warps = 16, unroll = 8 }, { rows = [5, 8], nt = 2, warps = 16, unroll = 8 },
         { rows = [9, 16], nt = 4, warps = 16, unroll = 4 }]
 nvfp4_k128 = { span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4 }   # K % 128 == 0
 nvfp4_k64 = { span = 64, chunks = 4, nt = 1, warps = 4, unroll = 4 }     # otherwise (K % 64 == 0)
-# bf16, 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's in three parts (bf16_rows: each row the 1..16-row
-# kernel's bits) and a drafting pass's in one (bf16_draft: bf16 inputs, the tile and the unroll; the chunks K's).
-bf16_rows = [{ rows = [17, 64], nt = 2, chunks = 16, unroll = 4, parts = 3 }]
+# bf16, 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's (bf16_rows: in 16 chunks, each row the 1..16-row
+# kernel's bits) and a drafting pass's (bf16_draft: the tile and the unroll; the chunks K's).
+bf16_rows = [{ rows = [17, 64], nt = 2, chunks = 16, unroll = 4 }]
 bf16_draft = [{ rows = [17, 64], nt = 2, unroll = 4 }]
 # GGML block weights, by the layer's columns (n_max; the last rules for the rest) and the rows.  A narrow layer
 # runs several stretches of K at once; a wide one shares a window among many columns.  Measured on an RTX 5070 Ti;

@@ -5,15 +5,14 @@
 namespace flyx::optest {
 
 namespace {
-// Raw bits of the three planes that k_split or the RMS producer left in the skinny GEMM scratch for rows x n.
+// Raw bits of the bf16 rows that the skinny GEMM's staging or the RMS producer left in the skinny GEMM scratch for rows
+// x n (its first plane).
 std::vector<uint16_t> split_bits(int rows, int n) {
-  const Scratch& sc = *TL.scratch;
   const size_t count = size_t(rows) * n;
-  std::vector<uint16_t> parts(3 * count);
-  for (int p = 0; p < 3; ++p)
-    CK(cudaMemcpy(parts.data() + p * count, sc.plane(p, rows, n, "the test"), count * sizeof(uint16_t),
-                  cudaMemcpyDeviceToHost));
-  return parts;
+  std::vector<uint16_t> bits(count);
+  CK(cudaMemcpy(bits.data(), TL.scratch->plane(0, rows, n, "the test"), count * sizeof(uint16_t),
+                cudaMemcpyDeviceToHost));
+  return bits;
 }
 
 // f(layout) on the test scratch, whose 1..16-row GEMMs' planes lie as a session's round set holds them (first,
@@ -36,12 +35,12 @@ void both_layouts(int rows, int k_max, F&& f) {
 // What rmsnorm_q8_split wrote of rows x n, and the float32 rows of the generic layer.
 struct DualRows {
   Q8Rows q8;
-  std::vector<uint16_t> parts;
+  std::vector<uint16_t> rows16;
   Vec generic;
 };
 
 // The producer's two layouts against the generic layer's: rmsnorm a row at a time, then the staging each of the two
-// GEMMs runs on those float32 rows (blocks_stage; gemm_skinny's split), byte for byte.
+// GEMMs runs on those float32 rows (blocks_stage; gemm_skinny's rounding to bf16), byte for byte.
 DualRows dual_rows_as_staged(const Vec& x, int ldx, const Vec& w, float offset, float eps, int rows, int n,
                              const std::string& tag) {
   const int cols = 8;
@@ -52,7 +51,7 @@ DualRows dual_rows_as_staged(const Vec& x, int ldx, const Vec& w, float offset, 
   CK(cudaMemset(sc.q8, 0x80, count));
   CK(cudaMemset(sc.q8_scale, 0xff, count / 32 * sizeof(float)));
   CK(cudaMemset(sc.q8_sums, 0xff, count / 16 * sizeof(float)));
-  for (int p = 0; p < 3; ++p) CK(cudaMemset(sc.plane(p, rows, n, "the test"), 0xff, count * sizeof(bf16)));
+  CK(cudaMemset(sc.plane(0, rows, n, "the test"), 0xff, count * sizeof(bf16)));
   rmsnorm_q8_split(dx, ldx, dw, offset, eps, rows, n, TL);
   DualRows got{q8_rows(rows, n), split_bits(rows, n), {}};
 
@@ -62,12 +61,12 @@ DualRows dual_rows_as_staged(const Vec& x, int ldx, const Vec& w, float offset, 
   blocks_stage(h, n, n, rows, TL, true);
   const bool same_q8 = got.q8 == q8_rows(rows, n);
   gemm_skinny(h, n, weight, cols, n, y, cols, rows, false, TL);
-  const bool same_parts = got.parts == split_bits(rows, n);
+  const bool same_rows = got.rows16 == split_bits(rows, n);
   std::printf("  %-4s dual-layout RMSNorm: Q8 codes, scales and half sums vs blocks_stage%s\n",
               same_q8 ? "ok" : "FAIL", tag.c_str());
-  std::printf("  %-4s dual-layout RMSNorm: all three BF16 planes vs k_split%s\n", same_parts ? "ok" : "FAIL",
+  std::printf("  %-4s dual-layout RMSNorm: the bf16 rows vs the skinny GEMM's own%s\n", same_rows ? "ok" : "FAIL",
               tag.c_str());
-  g_fail += !same_q8 + !same_parts;
+  g_fail += !same_q8 + !same_rows;
   for (void* p : std::initializer_list<void*>{dx, dw, h, y, weight}) CK(cudaFree(p));
   return got;
 }
@@ -96,13 +95,10 @@ void test_rmsnorm_q8_split(const std::string& layout) {
       ops::rmsnorm(row, w.data(), n, eps, offset, want.data() + size_t(r) * n);
     }
     const DualRows got = dual_rows_as_staged(x, ldx, w, offset, eps, rows, n, tag);
-    Vec norm(count);
-    for (size_t i = 0; i < count; ++i)
-      norm[i] = from_bf16(got.parts[i]) + from_bf16(got.parts[count + i]) + from_bf16(got.parts[2 * count + i]);
-    expect("dual-layout RMSNorm against float64" + tag, norm, want, 1e-5);
-    // A different RMS sum order can land on opposite sides of a Q8 tie.  Check Q8 on the represented normalized
-    // floats in that case; the exact-inverse row checks the entire producer directly against the float64 reference.
-    const bool ref_q8 = got.q8 == reference_round_q8(rows == 1 ? want : norm, n);
+    expect("dual-layout RMSNorm against float64 (the generic layer's float32 rows)" + tag, got.generic, want, 1e-5);
+    // A different RMS sum order can land on opposite sides of a Q8 tie.  Check Q8 on the normalized floats in that
+    // case; the exact-inverse row checks the entire producer directly against the float64 reference.
+    const bool ref_q8 = got.q8 == reference_round_q8(rows == 1 ? want : got.generic, n);
     std::printf("  %-4s dual-layout RMSNorm: round_q8 reference%s\n", ref_q8 ? "ok" : "FAIL", tag.c_str());
     g_fail += !ref_q8;
   }
@@ -125,29 +121,6 @@ void test_rmsnorm_q8_split(const std::string& layout) {
     w[96 + 7] = nan;                                           // one NaN among finite values
     std::fill_n(w.begin() + 128, 32, nan);                     // nothing but NaN
     dual_rows_as_staged(x, n, w, 0.f, 3.f, rows, n, " (subnormal, infinite and NaN groups" + layout + ")");
-  }
-
-  // The product x inv (offset + w) is rounded to float32 before its three parts are taken, as the generic layer
-  // stores it before it splits it.  Here inv = 1 and the product is 1 + 3 2^-23 + 2^-45: float32 drops the last
-  // term, so the parts are 1, 3 2^-23 and +0; a first subtraction fused with the product would keep the term and
-  // leave 2^-45 in the low part.
-  {
-    const int n = 32;
-    seed("rmsnorm_q8_split rounded product");
-    Vec x(n, 0.0), w = randv(n, 0.3);
-    for (double& v : w) v = float(v);
-    x[0] = 1.0 + std::ldexp(1.0, -23);
-    w[0] = 1.0 + std::ldexp(1.0, -22);
-    const DualRows got =
-        dual_rows_as_staged(x, n, w, 0.f, 31.f / 32.f, 1, n, " (a product float32 rounds" + layout + ")");
-    const double three = 3 * std::ldexp(1.0, -23);
-    if (got.generic[0] == 1.0 + three) {
-      const bool rounded = from_bf16(got.parts[0]) == 1.0 && from_bf16(got.parts[n]) == three && got.parts[2 * n] == 0;
-      std::printf("  %-4s dual-layout RMSNorm: the parts of the rounded product\n", rounded ? "ok" : "FAIL");
-      g_fail += !rounded;
-    } else {
-      std::printf("  ok   dual-layout RMSNorm: this GPU's 1 / sqrt(1) is not 1, the product no witness\n");
-    }
   }
 }
 }  // namespace
@@ -343,8 +316,9 @@ void test_fused_producers() {
 }
 
 // A linear with a low-rank adapter (ABI 43, a V-LoRA: lora_down, then gemm on its product, accumulating): against
-// ops::linear and ops::linear_lora in float64 (1..16 rows: the inputs as three bf16 parts, float32's; a prefill pass's:
-// bf16 inputs on the tensor cores, which the reference rounds first, u included).  Scale 1 (bifill-dv's) and another.
+// ops::linear in float64 on the inputs rounded to bf16 as the GEMMs take them (1..16 rows: the skinny kernels, where
+// K % 32 == 0, else gemm_rows on float32 inputs: rank 16's u; a prefill pass's: the tensor cores), u included.  Scale
+// 1 (bifill-dv's) and another.
 void test_lora() {
   std::printf("adapters (lora_down)\n");
   const int H = 256, N = 192;
@@ -368,32 +342,23 @@ void test_lora() {
         gemm(h, H, dw, N, H, y1, N, rows, false, TL);
         lora_down(h, H, da, r, H, float(scale), u1, r, rows, TL);
         gemm(u1, r, db, N, r, y1, N, rows, true, TL);
-        // the float64 reference on the normed rows the GPU made (rounded to bf16 where the tensor cores take them)
+        // the float64 reference on the normed rows the GPU made, rounded to bf16 as the GEMMs take them
         Vec hn = down(h, size_t(rows) * H), want(size_t(rows) * N);
-        const bool tc = rows > 16;
-        if (tc) round_bf16(hn);
+        round_bf16(hn);
         ops::linear(hn.data(), rows, H, &tw, N, want.data());
         Vec u(size_t(rows) * r), d(want.size());
         ops::linear(hn.data(), rows, H, &ta, r, u.data());
         for (double& v : u) v = double(float(v)) * scale;  // u as the GPU holds it: float32, then the scale
-        if (tc) {
-          // The tensor cores take u in bf16: the reference rounds the u the GPU made, not its own.  A float32 sum
-          // in another order can sit on the other side of a bf16 tie (one product 8e-5 off on sm_80 to sm_89, where
-          // sm_90 and sm_100 summed the other way); u itself is held to float64 first.
-          const Vec gu = down(u1, u.size());
-          expect("the adapter's product u, against float64" + rt, gu, u, 2e-5);
-          u = gu;
-          round_bf16(u);
-        }
+        // A GEMM that takes u in bf16: the reference rounds the u the GPU made, not its own.  A float32 sum in
+        // another order can sit on the other side of a bf16 tie (one product 8e-5 off on sm_80 to sm_89, where sm_90
+        // and sm_100 summed the other way); u itself is held to float64 first.
+        const Vec gu = down(u1, u.size());
+        expect("the adapter's product u, against float64" + rt, gu, u, 2e-5);
+        u = gu;
+        if (rows > 16 || r % 32 == 0) round_bf16(u);
         ops::linear(u.data(), rows, r, &tb, N, d.data());
         for (size_t i = 0; i < want.size(); ++i) want[i] += d[i];
         expect("a linear and its adapter, against float64" + rt, down(y1, want.size()), want, 2e-5);
-        if (!tc) {  // the reference's own: linear_lora on the same rows
-          Vec ref(want.size());
-          ops::linear(hn.data(), rows, H, &tw, N, ref.data());
-          ops::linear_lora(hn.data(), rows, H, &ta, &tb, r, scale, N, ref.data());
-          expect("ops::linear_lora" + rt, down(y1, want.size()), ref, 2e-5);
-        }
       }
     }
 }

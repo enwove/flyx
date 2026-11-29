@@ -247,13 +247,14 @@ rows = 1024
 keys = 32832
 hb = 2
 
+# bf16_rows: the tiles and unrolls below on k_gemm_skinny_mt's bf16 inputs; their rates untimed on this GPU.
 [[gemm]]  # MiniCPM5-1B q|k|v
 format = "bf16_rows"
 n = 2560
 k = 1536
 rules = [
-  { rows = [17, 48], nt = 2, chunks = 16, unroll = 4, parts = 3 },  # r32 760 (10.3 us) r48 561 (14.0 us)
-  { rows = [49, 64], nt = 2, chunks = 16, unroll = 8, parts = 3 },  # r64 477 (16.5 us)
+  { rows = [17, 48], nt = 2, chunks = 16, unroll = 4 },
+  { rows = [49, 64], nt = 2, chunks = 16, unroll = 8 },
 ]
 
 [[gemm]]  # MiniCPM5-1B out
@@ -261,7 +262,7 @@ format = "bf16_rows"
 n = 1536
 k = 2048
 rules = [
-  { rows = [17, 64], nt = 2, chunks = 16, unroll = 4, parts = 3 },  # r32 597 (10.5 us) r48 448 (14.0 us) r64 364 (17.3 us)
+  { rows = [17, 64], nt = 2, chunks = 16, unroll = 4 },
 ]
 
 [[gemm]]  # MiniCPM5-1B gate|up
@@ -269,8 +270,8 @@ format = "bf16_rows"
 n = 9216
 k = 1536
 rules = [
-  { rows = [17, 32], nt = 4, chunks = 16, unroll = 4, parts = 3 },  # r32 988 (28.7 us)
-  { rows = [33, 64], nt = 4, chunks = 16, unroll = 2, parts = 3 },  # r48 813 (34.8 us) r64 644 (43.9 us)
+  { rows = [17, 32], nt = 4, chunks = 16, unroll = 4 },
+  { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },
 ]
 
 [[gemm]]  # MiniCPM5-1B down
@@ -278,8 +279,8 @@ format = "bf16_rows"
 n = 1536
 k = 4608
 rules = [
-  { rows = [17, 48], nt = 2, chunks = 16, unroll = 4, parts = 3 },  # r32 709 (20.0 us) r48 514 (27.5 us)
-  { rows = [49, 64], nt = 2, chunks = 16, unroll = 8, parts = 3 },  # r64 410 (34.5 us)
+  { rows = [17, 48], nt = 2, chunks = 16, unroll = 4 },
+  { rows = [49, 64], nt = 2, chunks = 16, unroll = 8 },
 ]
 
 [[gemm]]  # MiniCPM5-1B head
@@ -287,7 +288,7 @@ format = "bf16_rows"
 n = 130560
 k = 1536
 rules = [
-  { rows = [17, 64], nt = 4, chunks = 16, unroll = 2, parts = 3 },  # r32 1353 (296.4 us) r48 1055 (380.3 us) r64 794 (504.8 us)
+  { rows = [17, 64], nt = 4, chunks = 16, unroll = 2 },
 ]
 
 [[gemm]]  # DV canvas q|k|v (and a)
@@ -373,8 +374,8 @@ bf16 = [
 nvfp4_k128 = { span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 }
 nvfp4_k64 = { span = 64, chunks = 16, nt = 1, warps = 16, unroll = 4 }
 bf16_rows = [
-  { rows = [17, 48], nt = 2, chunks = 16, unroll = 4, parts = 3 },
-  { rows = [49, 64], nt = 2, chunks = 16, unroll = 8, parts = 3 },
+  { rows = [17, 48], nt = 2, chunks = 16, unroll = 4 },
+  { rows = [49, 64], nt = 2, chunks = 16, unroll = 8 },
 ]
 bf16_draft = [
   { rows = [17, 32], nt = 1, unroll = 4 },

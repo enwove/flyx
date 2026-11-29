@@ -23,9 +23,11 @@ predicted code c_{r-1}, and takes the candidate the redone row scores highest:
     x'_r  = x_r + rms_r * write sigmoid(gate c_r + pred e + gate_bias) * (prev e)   (x_r, rms_r, c_r before that write)
     draft_r = argmax_k <x'_r * norm_w, head[cand_k]>
 
-(the norm's 1 / rms(x'_r) is the same for every candidate of a row, so it changes no argmax).  Attention inside the
-block is causal and the messages only go forward, so a row's draft depends on no row after it: a block of fewer rows
-gives the same first drafts.
+(the norm's 1 / rms(x'_r) is the same for every candidate of a row, so it changes no argmax), scored as the engine
+scores it: <x_r, s_k> + rms_r m . (write^T s_k), s_k = norm_w * head[cand_k], the message m from e.  Attention inside
+the block is causal and the messages only go forward, so a row's draft depends on no row after it: a block of fewer
+rows gives the same first drafts.  The products by read, gate, pred, prev and write (and write^T) take their inputs as
+the engine's bf16 GEMMs do (rounded to bf16 where their length is a multiple of 32), as its layers' linears do (a16).
 """
 from __future__ import annotations
 
@@ -35,7 +37,7 @@ from dataclasses import dataclass
 import torch
 
 from .draft import Draft
-from .target import attention, rms_norm, rope
+from .target import attention, rms_norm, rope, round_bf16
 
 
 @dataclass
@@ -76,15 +78,24 @@ class DSpine(Draft):
         c = self.cfg
         sq = math.sqrt(c.code)
         rms = torch.sqrt((x * x).mean(-1))
-        u = (x / (rms + c.bridge_eps)[:, None]) @ self.w(f"L{j}.bridge.read").T
+        u = self._bridge(x / (rms + c.bridge_eps)[:, None], f"L{j}.bridge.read")
         code = sq * u / (torch.linalg.vector_norm(u, dim=-1) + c.bridge_eps)[:, None]
         code[0] = sq * self.w("bridge.codebook")[anchor]
-        q = code @ self.w("bridge.gate").T
-        s = code @ self.w("bridge.pred").T
-        v = code @ self.w("bridge.prev").T
+        q = self._bridge(code, "bridge.gate")
+        s = self._bridge(code, "bridge.pred")
+        v = self._bridge(code, "bridge.prev")
         m = torch.zeros_like(q)
         m[1:] = torch.sigmoid(q[1:] + s[:-1] + self.w("bridge.gate_bias")) * v[:-1]
-        return x + rms[:, None] * (m @ self.w(f"L{j}.bridge.write").T), (x, rms, q)
+        return x + rms[:, None] * self._bridge(m, f"L{j}.bridge.write"), (x, rms, q)
+
+    @staticmethod
+    def _gemm_input(x):
+        """A bridge product's input as the engine's bf16 GEMM takes it: rounded to bf16 where its length (the last
+        dimension) is a multiple of 32, else as it is."""
+        return round_bf16(x) if x.shape[-1] % 32 == 0 else x
+
+    def _bridge(self, x, name):
+        return self._gemm_input(x) @ self.w(name).T
 
     def block(self, st, anchor: int):
         """Run one block at positions ctx..ctx+B-1. Returns (drafts [B-1], debug dict)."""
@@ -102,16 +113,16 @@ class DSpine(Draft):
         for j in range(c.layers):
             p = f"L{j}."
             h = rms_norm(x, self.w(p + "in_norm"), c.eps)
-            q = rms_norm((h @ self.w(p + "attn.q").T).view(B, c.n_heads, c.head_dim), self.w(p + "attn.q_norm"), c.eps)
-            k = rms_norm((h @ self.w(p + "attn.k").T).view(B, c.n_kv, c.head_dim), self.w(p + "attn.k_norm"), c.eps)
-            v = (h @ self.w(p + "attn.v").T).view(B, c.n_kv, c.head_dim)
+            q = rms_norm(self._lin(h, p + "attn.q").view(B, c.n_heads, c.head_dim), self.w(p + "attn.q_norm"), c.eps)
+            k = rms_norm(self._lin(h, p + "attn.k").view(B, c.n_kv, c.head_dim), self.w(p + "attn.k_norm"), c.eps)
+            v = self._lin(h, p + "attn.v").view(B, c.n_kv, c.head_dim)
             q = rope(q, pos, c.rope_theta, c.head_dim)
             k = rope(k, pos, c.rope_theta, c.head_dim)
             K = torch.cat([st.k[j], k]); V = torch.cat([st.v[j], v])
-            x = x + attention(q, K, V, scale, mask).reshape(B, -1) @ self.w(p + "attn.o").T
+            x = x + self._lin(attention(q, K, V, scale, mask).reshape(B, -1), p + "attn.o")
             h = rms_norm(x, self.w(p + "post_norm"), c.eps)
-            x = x + (torch.nn.functional.silu(h @ self.w(p + "mlp.gate").T) * (h @ self.w(p + "mlp.up").T)) \
-                @ self.w(p + "mlp.down").T
+            x = x + self._lin(torch.nn.functional.silu(self._lin(h, p + "mlp.gate")) * self._lin(h, p + "mlp.up"),
+                              p + "mlp.down")
             x, last = self._bridge_write(j, x, anchor)
         hn = rms_norm(x, self.w("norm"), c.eps)[1:]                  # rows that predict tokens
         logits = hn @ self.head.T
@@ -125,10 +136,10 @@ class DSpine(Draft):
         for t in range(B - 1):
             r = t + 1
             e = sq * self.w("bridge.codebook")[prev]
-            gate = torch.sigmoid(gq[r] + e @ self.w("bridge.pred").T + self.w("bridge.gate_bias"))
-            m = gate * (e @ self.w("bridge.prev").T)
-            redone = raw[r] + rms[r] * (write @ m)
-            sc = self.head[cand[t]] @ (redone * nw)
+            gate = torch.sigmoid(gq[r] + self._bridge(e, "bridge.pred") + self.w("bridge.gate_bias"))
+            m = gate * self._bridge(e, "bridge.prev")
+            s = self.head[cand[t]] * nw                                # [topk, hidden]
+            sc = s @ raw[r] + rms[r] * (self._gemm_input(s) @ write @ m)  # write^T s: a GEMM on s
             prev = int(cand[t, int(torch.argmax(sc))])
             drafts.append(prev); scores.append(sc)
         return drafts, {"cand": cand, "unary": unary, "scores": torch.stack(scores), "hidden": hn}

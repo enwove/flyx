@@ -631,9 +631,9 @@ void dv_selector_tables(const float* A, const float* B, int rank, const bf16* E,
 void canvas_input(const DevParams* P, const DvCanvas& c, int slots, int mask, const bf16* E, const bf16* mask_emb,
                   const bf16* res_in, const bf16* res_out, int hidden, float* ug, float* x, const Launch& L) {
   const int ld = 2 * hidden;
-  // A round's GEMMs (Launch::round_rows): the 1..16-row kernels' arithmetic on every 16 rows (their inputs as three bf16
-  // parts), whose rows' bits do not depend on the others' (class R), so a slot's input is the same whatever the
-  // canvas's size.
+  // A round's GEMMs (Launch::round_rows): the 1..16-row kernels' arithmetic on every 16 rows (on three bf16 parts,
+  // the canvas pass's Launch::parts3), whose rows' bits do not depend on the others' (class R), so a slot's input is
+  // the same whatever the canvas's size.
   Launch R = L;
   R.round_rows = true;
   R.draft = false;

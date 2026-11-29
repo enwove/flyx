@@ -22,7 +22,8 @@ j + 1:
 Its draft: the candidate head's n_cands best tokens by the rank-r scores (g cand_down^T) cand_up^T (ties toward the
 lower id), and of those the one its head scores best, head[c] . g (ties toward the lower id).  The full head's logits
 over every token are what a step returns as well, for the tests: the draft is their best only when that token is
-among the candidates.
+among the candidates.  Its linears (fc, q, k, v, o, the MLP's, cand_down and cand_up) take their inputs as the engine's
+bf16 GEMMs do (a16: rounded to bf16), its head head[c] . g exactly.
 
 Drafting from anchor a at position p (the hidden at p - 1 known):
     step 1: (h_{p-1}, a)       at position p - 1 -> d_1, g_1
@@ -40,7 +41,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from .target import attention, rms_norm, rope
+from .target import attention, rms_norm, rope, round_bf16
 
 
 @dataclass
@@ -75,13 +76,19 @@ class Eagle4:
     sequential = True                       # drafts one token a step (generate.greedy_spec_eagle4)
     block_drafts = 7                        # the golden rounds' drafts (a sequential drafter's block_drafts: 7)
 
-    def __init__(self, cfg: Eagle4Config, W: dict, dtype=torch.float64):
+    def __init__(self, cfg: Eagle4Config, W: dict, dtype=torch.float64, a16=()):
+        """a16: canonical names of the linears whose inputs the engine rounds to bf16 (load.a16_of)."""
         self.cfg, self.dtype = cfg, dtype
         self.W = {k[len("draft."):]: v.to(dtype) for k, v in W.items() if k.startswith("draft.")}
+        self.a16 = set(a16)
         self.embed = W["target.embed"].to(dtype)
 
     def w(self, name):
         return self.W[name]
+
+    def _lin(self, x, name):
+        """x times the weight's transpose, x rounded to bf16 where the engine's GEMM takes it so (a16)."""
+        return (round_bf16(x) if "draft." + name in self.a16 else x) @ self.w(name).T
 
     def new_state(self) -> Eagle4State:
         return Eagle4State()
@@ -90,15 +97,15 @@ class Eagle4:
         """h of target rows: feats [R, n H], the taps side by side."""
         c, H = self.cfg, self.cfg.hidden
         parts = [rms_norm(feats[:, i * H:(i + 1) * H], self.w(f"fc_norm.{i}"), c.eps) for i in range(len(c.taps))]
-        return torch.cat(parts, dim=-1) @ self.w("fc").T
+        return self._lin(torch.cat(parts, dim=-1), "fc")
 
     def _qkv(self, h, tok: int, pos: int):
         c = self.cfg
         x = torch.cat([rms_norm(self.embed[tok], self.w("L0.in_norm"), c.eps),
                        rms_norm(h, self.w("L0.hidden_norm"), c.eps)])
-        q = (x @ self.w("L0.attn.q").T).view(1, c.n_heads, c.head_dim)
-        k = (x @ self.w("L0.attn.k").T).view(1, c.n_kv, c.head_dim)
-        v = (x @ self.w("L0.attn.v").T).view(1, c.n_kv, c.head_dim)
+        q = self._lin(x, "L0.attn.q").view(1, c.n_heads, c.head_dim)
+        k = self._lin(x, "L0.attn.k").view(1, c.n_kv, c.head_dim)
+        v = self._lin(x, "L0.attn.v").view(1, c.n_kv, c.head_dim)
         pt = torch.tensor([pos])
         return rope(q, pt, c.rope_theta, c.head_dim), rope(k, pt, c.rope_theta, c.head_dim)[0], v[0]
 
@@ -120,12 +127,12 @@ class Eagle4:
         first = max(0, pos - c.window + 1) if c.window else 0
         K = torch.stack([st.k[j] for j in range(first, pos + 1)])
         V = torch.stack([st.v[j] for j in range(first, pos + 1)])
-        r = h + attention(q, K, V, 1.0 / math.sqrt(c.head_dim)).reshape(-1) @ self.w("L0.attn.o").T
+        r = h + self._lin(attention(q, K, V, 1.0 / math.sqrt(c.head_dim)).reshape(-1), "L0.attn.o")
         t = rms_norm(r, self.w("L0.post_norm"), c.eps)
-        r = r + (torch.nn.functional.silu(t @ self.w("L0.mlp.gate").T) * (t @ self.w("L0.mlp.up").T)) @ \
-            self.w("L0.mlp.down").T
+        r = r + self._lin(torch.nn.functional.silu(self._lin(t, "L0.mlp.gate")) * self._lin(t, "L0.mlp.up"),
+                          "L0.mlp.down")
         g = rms_norm(r, self.w("norm"), c.eps)
-        rough = (g @ self.w("cand_down").T) @ self.w("cand_up").T
+        rough = self._lin(self._lin(g, "cand_down"), "cand_up")
         cand = rough.argsort(descending=True, stable=True)[:c.n_cands]      # ties toward the lower id
         cand = cand.sort().values                                           # ... and the exact best's ties too
         logits = g @ self.w("head").T

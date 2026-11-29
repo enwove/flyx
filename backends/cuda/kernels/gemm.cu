@@ -97,8 +97,9 @@ namespace {
 // inherits) for the shape, else the rules for shapes no table lists (this
 // GPU's, else the defaults).  Never depends on anything but the table, the
 // format, the shape and the row count.
-// k_gemm_skinny_mt's formats (17..64 rows, a bf16_mt configuration): a round's in three parts, a drafting pass's in
-// one, its chunks K's (tables::draft_chunks) whatever the table.
+// k_gemm_skinny_mt's formats (17..64 rows, a bf16_mt configuration): a round's in the 1..16-row kernel's 16 chunks
+// (the head's three-part kernels take its tile and unroll too), a drafting pass's in K's (tables::draft_chunks)
+// whatever the table.
 constexpr int kFmtBf16Rows = 3, kFmtBf16Draft = 4;
 
 int pick_config(int sku, int fmt, int N, int K, int rows) {
@@ -253,13 +254,25 @@ void gemm_w12_skinny(const float* x, int ldx, const W12& W, int N, int K, float*
   gemm_w12_skinny_cfg(pick_config(opts(L).tuning, 2, N, K, rows), x, ldx, W, N, K, y, ldy, rows, accumulate, L);
 }
 
-// Past 16 rows the shape's rule for a round's bf16 rows (bf16_rows): a configuration of three parts, as gemm() takes
-// for the same weights in bf16.
+// Past 16 rows the shape's rule for a round's bf16 rows (bf16_rows: 16 chunks, its tile and unroll) on the head's
+// three-part kernel, every row gemm_skinny3's bits as at 1..16 rows.
 void gemm_w12_rows(const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                    const Launch& L) {
   if (rows <= 16) return gemm_w12_skinny(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
   gemm_w12_mt_cfg(pick_config(opts(L).tuning, kFmtBf16Rows, N, K, std::min(rows, 64)), x, ldx, W, N, K, y, ldy, rows,
                   accumulate, L);
+}
+
+void gemm_skinny3(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
+                  const Launch& L) {
+  gemm_skinny3_cfg(pick_config(opts(L).tuning, 2, N, K, rows), x, ldx, W, N, K, y, ldy, rows, accumulate, L);
+}
+
+void gemm_skinny3_rows(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
+                       bool accumulate, const Launch& L) {
+  if (rows <= 16) return gemm_skinny3(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
+  gemm_skinny3_mt_cfg(pick_config(opts(L).tuning, kFmtBf16Rows, N, K, std::min(rows, 64)), x, ldx, W, N, K, y, ldy,
+                      rows, accumulate, L);
 }
 
 void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
@@ -613,10 +626,9 @@ void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ld
   const bool row_path = opts(L).row_gemms, skinny = gemm_skinny_takes(x, ldx, W, K, L);
   if (rows > 16 && (L.round_rows || L.draft)) {
     // Every tile of 16 rows the 1..16-row kernel's arithmetic, the weights read once (a round's: a linear's bf16
-    // weights, regions/linear.cpp, and an adapter's; numerics.md R, C), or bf16 inputs (a drafting pass's:
-    // deterministic).
+    // weights, regions/linear.cpp; numerics.md R, C), or K's chunks (a drafting pass's: deterministic).
     // A round's of more than 64 rows (DSpine's walk) in one launch, each 64 on the configuration of 64.
-    if ((rows <= 64 || (L.round_rows && rows <= kMtMostRows)) && skinny) {
+    if ((rows <= 64 || (L.round_rows && rows <= kMtMostRows)) && skinny && !(L.round_rows && L.parts3)) {
       const int fmt = L.round_rows ? kFmtBf16Rows : kFmtBf16Draft;
       gemm_skinny_mt_cfg(pick_config(opts(L).tuning, fmt, N, K, std::min(rows, 64)), x, ldx, W, N, K, y, ldy, rows,
                          accumulate, L);
@@ -628,7 +640,8 @@ void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ld
       return;
     }
   }
-  if (rows <= 16 && skinny) gemm_skinny(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
+  if (rows <= 16 && skinny && L.parts3) gemm_skinny3(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
+  else if (rows <= 16 && skinny) gemm_skinny(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
   else if (rows <= 16 || row_path || (ldx % 4) != 0 || (reinterpret_cast<uintptr_t>(x) % 16) != 0)
     gemm_rows(x, ldx, W, N, K, y, ldy, rows, accumulate, L.st);
   else if (tc_fits(x, ldx, K)) gemm_tc(x, ldx, W, N, K, y, ldy, rows, accumulate, L);

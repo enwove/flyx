@@ -166,10 +166,10 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
   }
 }
 
-// Whether a fused producer may stage 1..16 rows directly into L.scratch (q8 or the three planes, Scratch::plane) for
-// gemm_presplit: safe in both short prefill passes and 1..FLYX_MAX_ROWS rounds (L.round_rows only alters >16-row wide
-// rounds in linear.cpp; L.scratch->q8 and the planes are dedicated per-launch staging buffers never overwritten by
-// MoE/GDN/attention).
+// Whether a fused producer may stage 1..16 rows directly into L.scratch (8-bit rows, or Out::hi's bf16 ones in the
+// first plane, Scratch::plane) for gemm_presplit: safe in both short prefill passes and 1..FLYX_MAX_ROWS rounds
+// (L.round_rows only alters >16-row wide rounds in linear.cpp; L.scratch->q8 and the planes are dedicated per-launch
+// staging buffers never overwritten by MoE/GDN/attention).
 static bool can_stage_lin(const Lin& w, int K, int R, const Launch& L) {
   if (!L.scratch || R <= 0 || R > FLYX_MAX_ROWS) return false;
   if (w.round.f32 || w.round.b16) return false;
@@ -227,6 +227,8 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const Cer
     const int step = rows16 ? FLYX_MAX_ROWS : n;
     for (int a = 0; a < n; a += step)
       gemm_blocks(x + size_t(a) * H, H, h.wb, H, v.logits + size_t(a) * V, V, std::min(step, n - a), false, v.L);
+  } else if (rows16 && gemm_skinny_takes(x, H, h.w, H, v.L)) {  // the bf16 copy: the W12 head's bits
+    gemm_skinny3_rows(x, H, h.w, V, H, v.logits, V, n, false, v.L);
   } else {
     gemm(x, H, h.w, V, H, v.logits, V, n, false, v.L);
   }
@@ -333,9 +335,11 @@ void dspine_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L,
   }
   rmsnorm(s->dx + H, H, b.norm.w, b.norm.offset, b.norm.eps, s->dh, H, nr, H, st);
   draft_head_pick(head, s->dh, nr, K, s->cand, s->unary, s, L, s->draft_prob, s->draft_margin);
-  // The walk's GEMMs, up to (block - 1) topk rows: a round's kernel, every 64 rows at once in one launch, each row's
-  // inputs as three bf16 parts (float32's precision: the scores' differences are a message's against another's; bf16
-  // inputs moved them by 5e-4 of a score, more than a near tie).
+  // The walk's GEMMs, up to (block - 1) topk rows: a round's kernel, every 64 rows at once in one launch (each row's
+  // bits whatever the rows: drafts only, but the same ones however many rows the walk has), on bf16 inputs as every
+  // bf16 GEMM's: a near tie among a row's candidates may turn on them.  Qwen3-8B's DSpine at 15 drafts accepts within
+  // 1.6% either way of what it accepts with every GEMM on float32 inputs (three bf16 parts) on docs/benchmarks.md
+  // section 6's six sets (GSM8K 9.82 against 9.92 tokens a round, MATH-500 8.77 against 8.63).
   Launch walk = L;
   walk.round_rows = true;
   walk.draft = false;
@@ -748,8 +752,9 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
     const bool up_q8 = hc_attn.up.packed() && hc_attn.up.blk.size() == 1 &&
                        hc_attn.up.blk[0].dtype == FLYX_DT_GGML_Q8_0 && hc_attn.up.blk[0].q8 && hc_attn.rank > 0 &&
                        hc_attn.rank % 32 == 0;
+    // bf16 up weights: hc_up_mix's products of the float32 rows, a GEMM's on three bf16 parts (Launch::parts3)
     const bool use_up_mix = fused && (R <= FLYX_MAX_ROWS || L.round_rows) && rv.b.mx != rv.b.act &&
-                            (up_bf16 || up_q8) && hc_attn.rank <= 1024;
+                            ((up_bf16 && L.parts3) || up_q8) && hc_attn.rank <= 1024;
     if (fused) {
       hc_rmsnorm(rv.b.hc_norm, W, hc_attn.norm.w, hc_attn.norm.offset, hc_attn.norm.eps, rv.b.hc_wide, W, R, C, H, st);
     } else {
@@ -1809,7 +1814,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
 
   // The norm of x for two projections that read it in different forms, w in 8 bits and its companion (a sink or
-  // dynamic-tap projection) as three bf16 parts: one launch writes both, which lie apart in the scratch.
+  // dynamic-tap projection) as bf16 rows: one launch writes both, which lie apart in the scratch.
   auto project_pair = [&](const float* x, const Norm& n, const Lin& w, int cols, float* out, int ld_out,
                           const Lin& companion, int companion_cols, float* companion_out) {
     const bool dual = round_q8 && w.q8_inputs() && gemm_reads_split(rv.b.h, H, companion, H, L);
@@ -2314,7 +2319,9 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
         const bool inj_q8 = hc.inject.packed() && hc.inject.blk.size() == 1 &&
                             hc.inject.blk[0].dtype == FLYX_DT_GGML_Q8_0 && hc.inject.blk[0].q8 &&
                             (reinterpret_cast<uintptr_t>(hc.inject.blk[0].data) & 15u) == 0;
-        const bool inj_bf16 = !hc.inject.packed() && !hc.inject.q && hc.inject.w != nullptr &&
+        // bf16 inject weights: hc_down_silu_q8's products of the float32 rows, a GEMM's on three bf16 parts
+        // (Launch::parts3), as hc_up_mix's below
+        const bool inj_bf16 = L.parts3 && !hc.inject.packed() && !hc.inject.q && hc.inject.w != nullptr &&
                               (reinterpret_cast<uintptr_t>(hc.inject.w) & 15u) == 0 &&
                               (reinterpret_cast<uintptr_t>(b.hc_norm) & 15u) == 0;
         if (inj_q8) {
@@ -2350,7 +2357,9 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     const bool up_q8 = hc.up.packed() && hc.up.blk.size() == 1 && hc.up.blk[0].dtype == FLYX_DT_GGML_Q8_0 &&
                        hc.up.blk[0].q8 && hc.rank > 0 && hc.rank % 32 == 0 &&
                        (reinterpret_cast<uintptr_t>(hc.up.blk[0].data) & 15u) == 0;
-    const bool use_up_mix = (R <= FLYX_MAX_ROWS || L.round_rows) && (up_bf16 || up_q8) && hc.rank <= 1024;
+    // bf16 up weights: hc_up_mix's products of the float32 rows, a GEMM's on three bf16 parts (Launch::parts3)
+    const bool use_up_mix =
+        (R <= FLYX_MAX_ROWS || L.round_rows) && ((up_bf16 && L.parts3) || up_q8) && hc.rank <= 1024;
     if (use_up_mix) {
       bool stage_lin = false, stage_q8 = false;
       const MoeScratch* stage_moe_sc = nullptr;
@@ -3283,12 +3292,13 @@ void dv_draft(flyx_seq* s, const DvBlock& v, int width, const Launch& L) {
 // pass reads them); read in place, every canvas row fetched each of the text's keys over the bus (MiniCPM5-1B, 4273
 // tokens in host memory: a round of 221 ms, 35 staged).  Then fnormc, the head's weight over the slots in float32,
 // what they leave, and the slide.
-// The pass's GEMMs past 16 rows take bf16 inputs (Launch::draft): only drafting reads the canvas, which must be
-// deterministic, not row-count invariant (numerics.md).  Past 16 slots and up to 64, on bf16 weights, each input is
-// rounded to bf16 once (by its producer: rmsnorm_split, swiglu_split, the adapters' a; the attention's output by
-// stage_bf16) and a layer's GEMMs on the same rows go in one launch each (gemm_draft): a base weight with its adapter's
-// a, the adapters' b side by side.  A fused region as the others are: the arithmetic of each GEMM on its own (one part,
-// the chunks K gives it, whatever the table), so option fusion=0 runs them one by one for the same canvas.
+// The pass's GEMMs past 16 rows take bf16 inputs (Launch::draft), up to 16 three bf16 parts (Launch::parts3): only
+// drafting reads the canvas, which must be deterministic, not row-count invariant (numerics.md).  Past 16 slots and up
+// to 64, on bf16 weights, each input is rounded to bf16 once (by its producer: rmsnorm_split, swiglu_split, the
+// adapters' a; the attention's output by stage_bf16) and a layer's GEMMs on the same rows go in one launch each
+// (gemm_draft): a base weight with its adapter's a, the adapters' b side by side.  A fused region as the others are:
+// the arithmetic of each GEMM on its own (one part, the chunks K gives it, whatever the table), so option fusion=0 runs
+// them one by one for the same canvas.
 namespace {
 MtOut draft_out(const Lin& W, int N, float* y, int ldy, bool accumulate, int x_col = 0) {
   return MtOut{W.w, y, nullptr, N, ldy, x_col, int(accumulate), 0};
@@ -3325,6 +3335,7 @@ void dv_context(const Pass& ps, const DvBlock& v) {
   const int N = v.slots, H = v.hidden, ldp = m->need.proj, lda = m->need.act, ldl = d.ld_lora;
   Launch L{ps.v.L.st, &d.scratch, ps.v.L.opt, nullptr, ps.v.L.side};
   L.draft = true;
+  L.parts3 = true;  // its GEMMs of 1..16 rows on three bf16 parts
   cudaStream_t st = L.st;
   const CanvasKeys keys{d.s0};
   const bool grouped = drafts_grouped(m, v);

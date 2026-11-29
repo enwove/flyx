@@ -55,7 +55,8 @@ struct RefModel {
   std::unordered_map<int, double> packed_scale;
   std::vector<std::unique_ptr<std::vector<double>>> owned;
   std::vector<std::unique_ptr<flyx_tensor_view>> owned_views;
-  std::unordered_set<const flyx_tensor_view*> a16;   // inputs rounded to bf16 (NVFP4 weights)
+  std::unordered_set<const flyx_tensor_view*> a16;   // inputs rounded to bf16 (NVFP4 weights; float linears, as
+                                                         // the engine's bf16 GEMMs take them)
   std::unordered_set<const flyx_tensor_view*> a16h;  // ... and held as binary16 over a row's scale (GGML blocks)
   std::unordered_set<const flyx_tensor_view*> q8;    // ... or, in every pass, as 8-bit integers with a scale per
                                                          // 32 values (FLYX_ACT_Q8)
@@ -113,11 +114,11 @@ double residual_add(const RefModel* M, int rows, double x, double y) {
   return rows > FLYX_MAX_ROWS && M->res16 ? flyx::ops::round_bf16(x + y) : x + y;
 }
 
-// A linear layer as the engine runs it: NVFP4 weights see bf16-rounded inputs, GGML block weights those inputs
-// as binary16 over a row's scale, or 8-bit inputs in every pass when the weight says so; NVFP4 weights NVFP4
-// inputs when the weight says so and the engine's GEMM takes more than FLYX_MAX_ROWS rows at once.  This
-// reference computes some layers a row at a time: `rows` are the rows of this call, `gemm_rows` those the engine's
-// GEMM takes together (the pass's, for a layer it runs over the whole pass).
+// A linear layer as the engine runs it: NVFP4 weights and float linears of K % 32 == 0 (the target's, the drafters')
+// see bf16-rounded inputs, GGML block weights those inputs as binary16 over a row's scale, or 8-bit inputs in every
+// pass when the weight says so; NVFP4 weights NVFP4 inputs when the weight says so and the engine's GEMM takes more
+// than FLYX_MAX_ROWS rows at once.  This reference computes some layers a row at a time: `rows` are the rows of this
+// call, `gemm_rows` those the engine's GEMM takes together (the pass's, for a layer it runs over the whole pass).
 void lin(const RefModel* M, int wi, const double* x, int rows, int K, int N, double* y, int gemm_rows) {
   const flyx_tensor_view* w = M->w(wi);
   if (M->q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);
@@ -2025,6 +2026,63 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     std::unordered_set<int> lookup_tables;
     for (const auto& b : m->blocks)
       if (b.kind == FLYX_BLOCK_PLE) lookup_tables.insert(b.ple.table);
+    // The linears on float weights (bf16, F16, F32, F64 and F8_E4M3 files', and a stack's members held in bf16) of
+    // K % 32 == 0 that the engine runs on its bf16 GEMMs, whose inputs it rounds to bf16 in every pass, as the Python
+    // references round them (python/reference/flyx_ref/load.py a16_of, qwen4exp.py; gemm_rows takes those of other K
+    // in float32 at 1..16 rows): the target's and its drafters' (DSpine's bridge: ops/dspine/ref.h).  Not an output
+    // head's (a round's rows of it take float32, three bf16 parts: heads are read through linear() here), not the
+    // matrices the engine runs in float32 (control projections whose file keeps them in float32, binary16 or float64,
+    // loader/bind.cpp lin_f32; a shared expert's router, a vector; the vision stem, gemm_f32), not the vision
+    // encoder's (its 1..16 rows on three bf16 parts, Launch::parts3).
+    std::unordered_set<int> bf16_gemm;
+    auto f32_file = [&](int w) {
+      const flyx_tensor_view* t = w < desc->n_weights ? desc->weights[w].t : nullptr;
+      return t && (t->dtype == FLYX_DT_F32 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F64);
+    };
+    for (const flyx_block& b : m->blocks) {
+      std::vector<int> ws;
+      if (b.kind == FLYX_BLOCK_GDN) ws = {b.gdn.qkv, b.gdn.z, b.gdn.b, b.gdn.a, b.gdn.out};
+      else if (b.kind == FLYX_BLOCK_ATTN)
+        ws = {b.attn.q, b.attn.k, b.attn.v, b.attn.o, b.attn.has_indexer ? b.attn.index_q : -1,
+              b.attn.has_indexer ? b.attn.index_k : -1};
+      else if (b.kind == FLYX_BLOCK_MLP) ws = {b.mlp.gate, b.mlp.up, b.mlp.down};
+      else if (b.kind == FLYX_BLOCK_REL_ATTN) {
+        const flyx_rel_attn_block& r = b.rel_attn;
+        ws = {r.q, r.k, r.v, r.o, r.gate, r.rel};
+        for (int w : {r.sink_proj, r.k_conv_proj, r.v_conv_proj})
+          if (w >= 0 && !f32_file(w)) ws.push_back(w);
+      } else if (b.kind == FLYX_BLOCK_MOE) {
+        if (b.moe.router >= 0 && !f32_file(b.moe.router)) ws = {b.moe.router};
+        if (b.moe.has_shared) ws.insert(ws.end(), {b.moe.shared_gate, b.moe.shared_up, b.moe.shared_down});
+      } else if (b.kind == FLYX_BLOCK_HC) {
+        if (b.hc.phase == FLYX_HC_MIX || b.hc.phase == FLYX_HC_COLLAPSE)
+          ws = {b.hc.down, b.hc.up, b.hc.phase == FLYX_HC_MIX ? b.hc.inject : -1};
+      } else if (b.kind == FLYX_BLOCK_PLE) {
+        ws = {b.ple.key, b.ple.value};  // on the table's rows, decoded (its table a lookup's)
+      } else if (b.kind == FLYX_BLOCK_MTP) {
+        ws = {b.mtp.fc};  // its attention and MLP blocks are ATTN and MLP blocks
+      } else if (b.kind == FLYX_BLOCK_DFLASH2) {
+        ws = {b.dflash2.fc, b.dflash2.sel_hid};
+      } else if (b.kind == FLYX_BLOCK_DFLASH2_LAYER) {
+        const flyx_dflash2_layer_block& l = b.dflash2_layer;
+        ws = {l.q, l.k, l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj};
+      } else if (b.kind == FLYX_BLOCK_DSPINE) {
+        ws = {b.dspine.fc};
+      } else if (b.kind == FLYX_BLOCK_DSPINE_LAYER) {
+        const flyx_dspine_layer_block& l = b.dspine_layer;
+        ws = {l.q, l.k, l.v, l.o, l.gate, l.up, l.down};
+      } else if (b.kind == FLYX_BLOCK_DSPARK) {
+        ws = {b.dspark.joint_proj};  // its Markov head (markov_w2) a head: candidates scored on float32 rows
+      } else if (b.kind == FLYX_BLOCK_DSPARK_LAYER) {
+        const flyx_dspark_layer_block& l = b.dspark_layer;
+        ws = {l.q, l.k, l.v, l.o, l.gate, l.up, l.down, l.k_ctx, l.v_ctx};
+      } else if (b.kind == FLYX_BLOCK_EAGLE4) {
+        const flyx_eagle4_block& e = b.eagle4;
+        ws = {e.fc, e.q, e.k, e.v, e.o, e.gate, e.up, e.down, e.cand_down, e.cand_up};
+      }
+      for (int w : ws)
+        if (w >= 0) bf16_gemm.insert(w);
+    }
     for (int i = 0; i < desc->n_weights; ++i) {
       const flyx_weight& w = desc->weights[i];
       if (!w.t) throw std::runtime_error("weight " + std::to_string(i) + " has no tensor");
@@ -2144,11 +2202,13 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         const HeldAs& h = stacked->second;
         if (h.as == Held::kQ8) m->a16h.insert(v.get());
         if (h.as == Held::kQ8 && h.q8) m->q8.insert(v.get());
-        if (h.as == Held::kNvfp4) m->a16.insert(v.get());
+        if (h.as == Held::kNvfp4 || (h.as == Held::kBf16 && w.t->shape[1] % 32 == 0 && bf16_gemm.count(i)))
+          m->a16.insert(v.get());
         if (h.as == Held::kNvfp4 && h.a4) m->a4.insert(v.get());
       } else {
         if (blocks) m->a16h.insert(v.get());
-        if (nvfp4 || q_fp4) m->a16.insert(v.get());
+        if (nvfp4 || q_fp4 || (floats && !q_q8 && w.t->ndim == 2 && w.t->shape[1] % 32 == 0 && bf16_gemm.count(i)))
+          m->a16.insert(v.get());
         if ((blocks && w.activations == FLYX_ACT_Q8) || q_q8) m->q8.insert(v.get());
         if (nvfp4 && w.activations == FLYX_ACT_NVFP4) m->a4.insert(v.get());
       }

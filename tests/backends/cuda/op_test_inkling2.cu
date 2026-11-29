@@ -266,10 +266,11 @@ void test_inkling2_loop_ctrl() {
   float* d_gf = dev<float>(size_t(R) * 2 * H);
   float* d_out = dev<float>(size_t(R) * H);
 
+  // The controller's products on float32 rows (the row path): the kernels around them against float64.
   loop_ctrl_prep(d_cur, d_msg, R, H, d_cat, 0);
-  gemm(d_cat, 2 * H, d_wd, rank, 2 * H, d_gate, rank, R, false, TL);
-  gemm(d_gate, rank, d_wg, H, rank, d_gf, 2 * H, R, false, TL);
-  gemm(d_gate, rank, d_wf, H, rank, d_gf + H, 2 * H, R, false, TL);
+  gemm_rows(d_cat, 2 * H, d_wd, rank, 2 * H, d_gate, rank, R, false, 0);
+  gemm_rows(d_gate, rank, d_wg, H, rank, d_gf, 2 * H, R, false, 0);
+  gemm_rows(d_gate, rank, d_wf, H, rank, d_gf + H, 2 * H, R, false, 0);
   loop_ctrl_apply(d_cur, d_msg, d_gf, 2 * H, d_gf + H, 2 * H, R, H, d_out, 0);
   Vec got = down(d_out, size_t(R) * H);
   expect("loop_ctrl_prep + apply", got, want, 2e-5);
@@ -5088,9 +5089,7 @@ void test_inkling2_sublayer_fusion() {
             check("Q8 sums", scratch.q8_sums, TL.scratch->q8_sums, count / 16);
         }
         if (tc.norm == Norm::AttnQ8Split)
-          for (int i = 0; i < 3; ++i)
-            check("BF16 part " + std::to_string(i), scratch.plane(i, rows, H, "the test"),
-                  TL.scratch->plane(i, rows, H, "the test"), count);
+          check("bf16 rows", scratch.plane(0, rows, H, "the test"), TL.scratch->plane(0, rows, H, "the test"), count);
       }
       if (ok) std::printf("  ok   %-48s bit-identical (clusters of 8, 4, 1)\n", tag.c_str());
       g_fail += !ok;

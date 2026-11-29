@@ -79,14 +79,9 @@ __device__ __forceinline__ float rms_inv_spread(const float* xr, int n, float ep
   return rsqrtf(block512_sum(ss) / n + eps);
 }
 
-// RoundProduct: the product rounded to float32 whatever the kernel takes from it next.  One that goes on to split the
-// value into bf16 parts could otherwise fuse this product with the first part's subtraction, and the generic layer
-// splits the float32 value it stored (numerics.md, rule 2).
-template <bool RoundProduct = false>
 __device__ __forceinline__ float rms_value(float x, float inv, float offset, float w) {
   const float unit = x * inv, gain = offset + w;
-  if constexpr (RoundProduct) return __fmul_rn(unit, gain);
-  else return unit * gain;
+  return unit * gain;
 }
 
 template <class TIn = float>
@@ -122,9 +117,9 @@ __global__ void __launch_bounds__(512, 2) k_rmsnorm(const TIn* x, int ldx, const
 // spread over the GPU (one block a row ran the 27B's 160 groups one after another: 5.4 us against 2.3).  A prefill
 // pass's rows fill the GPU anyway, and there every block would read its row again: k_rmsnorm writes them.
 // ALSO: what the same launch writes of the same values for a second reader of the row, which a kernel of its own
-// staged from a float32 row before.  Split: the three bf16 parts a bf16 GEMM reads (an attention block's sink or
-// dynamic-tap projection beside its packed ones).  Float: the float32 row itself (y, ldy: a sparse MoE's router), the
-// 8-bit row then laid out as the expert GEMMs read theirs.
+// staged from a float32 row before.  Split: the bf16 row a bf16 GEMM reads (an attention block's sink or dynamic-tap
+// projection beside its packed ones).  Float: the float32 row itself (y, ldy: a sparse MoE's router), the 8-bit row
+// then laid out as the expert GEMMs read theirs.
 enum class Q8Also { None, Split, Float };
 template <Q8Also ALSO>
 __global__ void __launch_bounds__(512) k_rmsnorm_q8(const float* x, int ldx, const float* w, float offset, float eps,
@@ -137,7 +132,7 @@ __global__ void __launch_bounds__(512) k_rmsnorm_q8(const float* x, int ldx, con
   float xi = 0.f;
   const float inv = rms_inv_spread(xr, n, eps, int(blockIdx.y), i, &xi);
   if (i < n) {
-    const float v = rms_value<ALSO == Q8Also::Split>(xi, inv, offset, wi);
+    const float v = rms_value(xi, inv, offset, wi);
     if constexpr (ALSO == Q8Also::Float) o.y[size_t(blockIdx.x) * ldy + i] = v;
     put_q8<ALSO == Q8Also::Float, true>(o, blockIdx.x, grp, v);
     if constexpr (ALSO == Q8Also::Split) {
@@ -147,7 +142,7 @@ __global__ void __launch_bounds__(512) k_rmsnorm_q8(const float* x, int ldx, con
   }
 }
 
-// The same spread for a round's few rows in any other form (float32, or bf16 parts for the skinny GEMMs): grid (rows,
+// The same spread for a round's few rows in any other form (float32, or bf16 rows for the skinny GEMMs): grid (rows,
 // ceil(n / 512)), every block the row's 1 / rms as k_rmsnorm does, then a value a thread: the bits of k_rmsnorm,
 // which ran a round's one row on one SM.
 __global__ void __launch_bounds__(512) k_rmsnorm_spread(const float* x, int ldx, const float* w, float offset,
@@ -270,12 +265,6 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
   }
   if (o.q8) {  // 8-bit rows (I % 64 == 0): a warp holds 64 consecutive values, two groups
     put_q8_pairs<true>(o, row, i >> 6, a, b);
-  } else if (o.mid) {  // the three parts of the skinny GEMMs' input, as put() makes them
-    uint32_t h, m, l;
-    split3(a, b, &h, &m, &l);
-    *reinterpret_cast<uint32_t*>(o.hi + size_t(row) * I + i) = h;
-    *reinterpret_cast<uint32_t*>(o.mid + size_t(row) * I + i) = m;
-    *reinterpret_cast<uint32_t*>(o.lo + size_t(row) * I + i) = l;
   } else if (o.f32) {
     *reinterpret_cast<float2*>(o.f32 + size_t(row) * I + i) = make_float2(a, b);
   } else if (o.hi) {
@@ -315,9 +304,9 @@ void rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, f
   // The block size sets the order of the sum: rmsnorm_split uses the same, so both give the same bits.  In place a
   // row's blocks of the spread would read what another of them wrote: one block a row reads it whole first.
   if (rows <= 16 && x != y)
-    k_rmsnorm_spread<<<dim3(rows, ceil_div(n, 512)), 512, 0, st>>>(x, ldx, w, offset, eps, Out{y, nullptr, nullptr},
+    k_rmsnorm_spread<<<dim3(rows, ceil_div(n, 512)), 512, 0, st>>>(x, ldx, w, offset, eps, Out{y, nullptr},
                                                                    ldy, n);
-  else k_rmsnorm<<<rows, 512, 0, st>>>(x, ldx, w, offset, eps, Out{y, nullptr, nullptr}, ldy, n);
+  else k_rmsnorm<<<rows, 512, 0, st>>>(x, ldx, w, offset, eps, Out{y, nullptr}, ldy, n);
 }
 
 void rmsnorm_split(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n,
@@ -336,16 +325,13 @@ void rmsnorm_q8_split(const float* x, int ldx, const float* w, float offset, flo
   if (rows < 1 || rows > 16 || n <= 0 || n % 32)
     throw std::runtime_error("rmsnorm_q8_split: expected 1..16 rows of complete Q8 groups");
   Out o = split_out(L, rows, n, true);
-  const Out parts = split_out(L, rows, n);
-  o.hi = parts.hi;
-  o.mid = parts.mid;
-  o.lo = parts.lo;
+  o.hi = split_out(L, rows, n).hi;
   k_rmsnorm_q8<Q8Also::Split><<<dim3(rows, ceil_div(n, 512)), 512, 0, L.st>>>(x, ldx, w, offset, eps, o, n, n);
 }
 
 void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
                     int n, const MoeScratch& sc, bool mins, cudaStream_t st) {
-  Out o{y, nullptr, nullptr, nullptr, sc.q8_a, sc.q8_d, mins ? sc.q8_s : nullptr, n};
+  Out o{y, nullptr, sc.q8_a, sc.q8_d, mins ? sc.q8_s : nullptr, n};
   k_rmsnorm_q8<Q8Also::Float><<<dim3(rows, ceil_div(n, 512)), 512, 0, st>>>(x, ldx, w, offset, eps, o, ldy, n);
 }
 
@@ -359,7 +345,7 @@ void embed(const int* tokens, const bf16* E, int H, bf16* x, int rows, cudaStrea
 
 void rmsnorm(const bf16* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows, int n,
              cudaStream_t st) {
-  k_rmsnorm<bf16><<<rows, 512, 0, st>>>(x, ldx, w, offset, eps, Out{y, nullptr, nullptr}, ldy, n);
+  k_rmsnorm<bf16><<<rows, 512, 0, st>>>(x, ldx, w, offset, eps, Out{y, nullptr}, ldy, n);
 }
 
 void rmsnorm_split(const bf16* x, int ldx, const float* w, float offset, float eps, int rows, int n, const Launch& L,
@@ -373,7 +359,7 @@ void build_rows(const DevParams* P, const int* drafts, int fill, int* tokens, in
 }
 
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st) {
-  k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, st>>>(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows);
+  k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, st>>>(gu, ld, I, Out{out, nullptr}, ld_out, rows);
 }
 
 void round_rows_bf16(float* x, int ld, int n, int rows, cudaStream_t st) {

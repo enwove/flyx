@@ -1,8 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Kernel tests: DSpine (dspine.cu) as regions/layers.cpp's dspine_block runs it, its GEMMs between the kernels, against
-// ops/dspine/ref.h in float64 on the same bf16 weights: the bridge's write (the rows after it, their rms, their gate
-// projections, the rows before it), and the walk (each candidate's base score and its head row through the last
-// write, every sender's pick, the chain; the test's oracle tokens in its place).
+// ops/dspine/ref.h in float64 on the same bf16 weights: the bridge's write (the normalized rows, their rms, the codes,
+// the gate projections and messages, the rows after it, the rows before it), and the walk (each candidate's scaled head
+// row and base score, the senders' codes, the heads through the last write and the codes' pred | prev, every sender's
+// pick, the chain; the test's oracle tokens in its place).  Each GEMM, on bf16 inputs as every round's, is held to the
+// reference on the rows the kernel before it left, which the reference rounds as the GEMM does (ops::dspine_mv): a
+// value float32 and float64 round to neighbouring bf16 values would move a product by a bf16 step, not an order of
+// sums.
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
@@ -54,38 +58,76 @@ DevParams* anchored(int anchor, int position = 5, int oracle_len = 0) {
   return d;
 }
 
-// The write over `rows` rows, as dspine_block runs it (a layer's GEMMs on 1..16 rows).
+// The write over `rows` rows, as dspine_block runs it (a layer's GEMMs on 1..16 rows), a kernel at a time.
 void test_dspine_write(int H, int C, int R, int rows) {
   std::printf("dspine write, hidden %d, code %d, rank %d, %d rows\n", H, C, R, rows);
   seed("dspine write", H, C, R, rows);
   const int V = 300, anchor = 17;
   const Bridge b = random_bridge(H, C, R, V);
+  const ops::DSpineBridge br = b.ref();
   Vec x = randv(size_t(rows) * H, 2.0);
   for (auto& v : x) v = double(float(v));  // the rows as the device holds them
-  Vec want = x, rms(rows), g(size_t(rows) * R), before(x.size());
-  ops::dspine_write(b.ref(), b.read.data(), b.write.data(), anchor, rows, want.data(), rms.data(), g.data(),
-                    before.data());
+  Vec packed(b.gate);  // gate | pred | prev [3 R, C], as the device holds them
+  packed.insert(packed.end(), b.pred.begin(), b.pred.end());
+  packed.insert(packed.end(), b.prev.begin(), b.prev.end());
   float *dx = up(x), *dxn = dev<float>(x.size()), *drms = dev<float>(rows), *dcodes = dev<float>(size_t(rows) * C);
-  float *dgates = dev<float>(size_t(rows) * 3 * R), *dmsg = dev<float>(size_t(rows) * R), *dg = dev<float>(g.size());
-  float *dd = dev<float>(x.size()), *dbefore = dev<float>(x.size());
+  float *dgates = dev<float>(size_t(rows) * 3 * R), *dmsg = dev<float>(size_t(rows) * R);
+  float *dg = dev<float>(size_t(rows) * R), *dd = dev<float>(x.size()), *dbefore = dev<float>(x.size());
   DevParams* P = anchored(anchor);
+  Vec rms(rows), xn(x.size());
+  for (int r = 0; r < rows; ++r) {
+    rms[size_t(r)] = ops::dspine_rms(&x[size_t(r) * H], H);
+    for (int h = 0; h < H; ++h) xn[size_t(r) * H + h] = x[size_t(r) * H + h] / (rms[size_t(r)] + br.eps);
+  }
   dspine_normalize(dx, H, 1e-6f, rows, dxn, drms, 0);
-  gemm(dxn, H, b.d_read, C, H, dcodes, C, rows, false, TL);
-  dspine_codes(dcodes, C, b.d_codebook, P, 1e-6f, rows, 0);
-  gemm(dcodes, C, b.d_packed, 3 * R, C, dgates, 3 * R, rows, false, TL);
-  dspine_message(dgates, R, b.d_bias, rows, dmsg, dg, 0);
-  gemm(dmsg, R, b.d_write, H, R, dd, H, rows, false, TL);
-  dspine_apply(dx, dd, drms, H, rows, dbefore, 0);
-  expect("the rows after the write", down(dx, x.size()), want, 2e-5);
   expect("their rms", down(drms, rms.size()), rms, 1e-6);
-  expect("their gate projections", down(dg, g.size()), g, 2e-5);
-  expect("the rows before it", down(dbefore, x.size()), before, 0);
+  expect("the normalized rows", down(dxn, xn.size()), xn, 1e-6);
+  const Vec gxn = down(dxn, xn.size()), grms = down(drms, rms.size());
+  gemm(dxn, H, b.d_read, C, H, dcodes, C, rows, false, TL);
+  Vec u(size_t(rows) * C);
+  for (int r = 0; r < rows; ++r) ops::dspine_mv(b.read.data(), C, H, &gxn[size_t(r) * H], &u[size_t(r) * C]);
+  expect("read on the normalized rows (bf16 inputs)", down(dcodes, u.size()), u, 2e-5);
+  Vec code = down(dcodes, u.size());
+  dspine_codes(dcodes, C, b.d_codebook, P, 1e-6f, rows, 0);
+  ops::dspine_token_code(br, anchor, code.data());
+  for (int r = 1; r < rows; ++r) ops::dspine_code_of(br, &code[size_t(r) * C]);
+  expect("the codes (the anchor's its token's)", down(dcodes, code.size()), code, 1e-6);
+  const Vec gcode = down(dcodes, code.size());
+  gemm(dcodes, C, b.d_packed, 3 * R, C, dgates, 3 * R, rows, false, TL);
+  Vec gates(size_t(rows) * 3 * R);
+  for (int r = 0; r < rows; ++r)
+    ops::dspine_mv(packed.data(), 3 * R, C, &gcode[size_t(r) * C], &gates[size_t(r) * 3 * R]);
+  expect("gate | pred | prev on the codes (bf16 inputs)", down(dgates, gates.size()), gates, 2e-5);
+  const Vec ggates = down(dgates, gates.size());
+  dspine_message(dgates, R, b.d_bias, rows, dmsg, dg, 0);
+  Vec g(size_t(rows) * R), m(size_t(rows) * R, 0.0);
+  for (int r = 0; r < rows; ++r) {
+    const double* q = &ggates[size_t(r) * 3 * R];
+    std::copy(q, q + R, g.begin() + std::ptrdiff_t(size_t(r) * R));
+    if (r > 0) ops::dspine_message_of(br, q, q - 2 * R, q - R, &m[size_t(r) * R]);  // the sender's pred and prev
+  }
+  expect("their gate projections", down(dg, g.size()), g, 0);
+  expect("the messages", down(dmsg, m.size()), m, 2e-6);
+  const Vec gm = down(dmsg, m.size());
+  gemm(dmsg, R, b.d_write, H, R, dd, H, rows, false, TL);
+  Vec d(x.size());
+  for (int r = 0; r < rows; ++r) ops::dspine_mv(b.write.data(), H, R, &gm[size_t(r) * R], &d[size_t(r) * H]);
+  expect("write on the messages (bf16 inputs where the rank is a multiple of 32)", down(dd, d.size()), d, 2e-5);
+  const Vec gd = down(dd, d.size());
+  dspine_apply(dx, dd, drms, H, rows, dbefore, 0);
+  Vec want = x;
+  for (int r = 1; r < rows; ++r)
+    for (int h = 0; h < H; ++h) want[size_t(r) * H + h] += grms[size_t(r)] * gd[size_t(r) * H + h];
+  expect("the rows after the write", down(dx, x.size()), want, 1e-6);
+  expect("the rows before it", down(dbefore, x.size()), x, 0);
+  for (float* p : {dx, dxn, drms, dcodes, dgates, dmsg, dg, dd, dbefore}) CK(cudaFree(p));
 }
 
-// The walk over the n rows after the anchor (k candidates a row), as dspine_block runs it: the candidates' heads and
-// base scores, their heads through the last write and the senders' pred | prev on the round GEMMs (three-part
-// inputs), every sender's pick, the chain.  The picks are held to the float64 scores of the same senders: the best,
-// or within float32's rounding of it (a near tie may go either way).
+// The walk over the n rows after the anchor (k candidates a row), as dspine_block runs it: the candidates' heads as the
+// norm scales them and their base scores, the senders' codes, the heads through the last write and the codes' pred |
+// prev on the round GEMMs (bf16 inputs), every sender's pick, the chain.  The picks are held to the float64 scores of
+// the same senders on the rows those GEMMs took: the best, or within float32's sums of it; the chain to the float64
+// walk's drafts (its scores from its own codes and heads) where every pick is that walk's best too.
 void test_dspine_walk(int H, int C, int R, int k, int n) {
   std::printf("dspine walk, hidden %d, code %d, rank %d, %d candidates, %d rows\n", H, C, R, k, n);
   seed("dspine walk", H, C, R, k, n);
@@ -111,16 +153,17 @@ void test_dspine_walk(int H, int C, int R, int k, int n) {
     }
   const ops::DSpineBridge br = b.ref();
   auto head_row = [&](int32_t t) { return &W[size_t(t) * H]; };
-  // float64: each sender's scores of the row after it
   const int senders = 1 + (n - 1) * k;
-  std::vector<double> ref_scores(size_t(senders) * k);
-  Vec e(static_cast<size_t>(C));
+  auto row_of = [k](int i) { return i == 0 ? 0 : 1 + (i - 1) / k; };  // the row after sender i, less one
+  // float64 on its own codes and heads: each sender's scores of the row after it, and the walk's drafts
+  std::vector<double> own_scores(size_t(senders) * k);
+  Vec e(size_t(senders) * C);
   for (int i = 0; i < senders; ++i) {
-    const int t = i == 0 ? 0 : 1 + (i - 1) / k;
-    ops::dspine_token_code(br, i == 0 ? anchor : cand[size_t(i) - 1], e.data());
+    const int t = row_of(i);
+    ops::dspine_token_code(br, i == 0 ? anchor : cand[size_t(i) - 1], &e[size_t(i) * C]);
     for (int c = 0; c < k; ++c)
-      ref_scores[size_t(i) * k + c] = ops::dspine_score(br, b.write.data(), nw.data(), &before[size_t(t + 1) * H],
-                                                        rms[size_t(t + 1)], &g[size_t(t + 1) * R], e.data(),
+      own_scores[size_t(i) * k + c] = ops::dspine_score(br, b.write.data(), nw.data(), &before[size_t(t + 1) * H],
+                                                        rms[size_t(t + 1)], &g[size_t(t + 1) * R], &e[size_t(i) * C],
                                                         head_row(cand[size_t(t) * k + c]));
   }
   std::vector<int32_t> want(static_cast<size_t>(n));
@@ -160,25 +203,54 @@ void test_dspine_walk(int H, int C, int R, int k, int n) {
   gemm(dcodes, C, b.d_packed + size_t(R) * C, 2 * R, C, dsv, 2 * R, senders, false, walk);
   dspine_scores(dg, dsv, b.d_bias, dtg, dbase, drms, R, k, senders, dpick, 0);
   dspine_walk(P, dcand, dpick, k, n, nullptr, ddrafts, 0);
-  // base scores: <before_{t+1}, head * nw>
-  Vec base(size_t(n) * k);
+  // the heads as the norm scales them, head * nw, and the base scores <before_{t+1}, head * nw>
+  Vec heads(size_t(n) * k * H), base(size_t(n) * k);
   for (int i = 0; i < n * k; ++i) {
     double s = 0;
-    for (int h = 0; h < H; ++h)
-      s += before[size_t(i / k + 1) * H + h] * W[size_t(cand[size_t(i)]) * H + h] * float(nw[size_t(h)]);
+    for (int h = 0; h < H; ++h) {
+      const double v = W[size_t(cand[size_t(i)]) * H + h] * nw[size_t(h)];
+      heads[size_t(i) * H + h] = v;
+      s += before[size_t(i / k + 1) * H + h] * v;
+    }
     base[size_t(i)] = s;
   }
+  expect("the candidates' heads, scaled", down(dheads, heads.size()), heads, 1e-6);
   expect("the candidates' base scores", down(dbase, base.size()), base, 2e-5);
-  // the picks: each the float64 best, or within rounding of it
+  expect("the senders' codes", down(dcodes, e.size()), e, 1e-6);
+  // the two GEMMs on the rows the kernels before them left: write^T of each head, pred | prev of each code
+  const Vec gheads = down(dheads, heads.size()), gcodes = down(dcodes, e.size());
+  Vec tg(size_t(n) * k * R), sv(size_t(senders) * 2 * R);
+  for (int i = 0; i < n * k; ++i)
+    ops::dspine_through_write(br, b.write.data(), &gheads[size_t(i) * H], &tg[size_t(i) * R]);
+  for (int i = 0; i < senders; ++i) {
+    ops::dspine_mv(b.pred.data(), R, C, &gcodes[size_t(i) * C], &sv[size_t(i) * 2 * R]);
+    ops::dspine_mv(b.prev.data(), R, C, &gcodes[size_t(i) * C], &sv[size_t(i) * 2 * R + R]);
+  }
+  expect("the heads through write^T (bf16 inputs)", down(dtg, tg.size()), tg, 2e-5);
+  expect("the codes' pred | prev (bf16 inputs)", down(dsv, sv.size()), sv, 2e-5);
+  // the picks: each the best of the float64 scores on those rows, or within float32's sums of it
+  std::vector<double> ref_scores(size_t(senders) * k);
+  Vec m(static_cast<size_t>(R));
+  for (int i = 0; i < senders; ++i) {
+    const int t = row_of(i);
+    ops::dspine_message_of(br, &g[size_t(t + 1) * R], &sv[size_t(i) * 2 * R], &sv[size_t(i) * 2 * R + R], m.data());
+    for (int c = 0; c < k; ++c) {
+      const size_t at = size_t(t) * k + c;
+      ref_scores[size_t(i) * k + c] = ops::dspine_score_of(br, &before[size_t(t + 1) * H], rms[size_t(t + 1)],
+                                                           m.data(), &gheads[at * H], &tg[at * R]);
+    }
+  }
   const std::vector<int> pick = down_i(dpick, size_t(senders)), drafts = down_i(ddrafts, size_t(n));
   double worst = 0, scale = 1e-30;
-  int exact = 0;
+  int exact = 0, own = 0;
   for (int i = 0; i < senders; ++i) {
     const double* sc = &ref_scores[size_t(i) * k];
+    const double* so = &own_scores[size_t(i) * k];
     const double best = *std::max_element(sc, sc + k);
     for (int c = 0; c < k; ++c) scale = std::max(scale, std::fabs(sc[c]));
     worst = std::max(worst, best - sc[pick[size_t(i)]]);
     exact += sc[pick[size_t(i)]] == best;
+    own += so[pick[size_t(i)]] == *std::max_element(so, so + k);
   }
   const bool picks_ok = worst <= 1e-5 * scale;
   std::printf("  %-4s %-48s %d / %d the float64 best, the others %.1e below (scale %.1e)\n", picks_ok ? "ok" : "FAIL",
@@ -193,7 +265,7 @@ void test_dspine_walk(int H, int C, int R, int k, int n) {
     chain_ok = chain_ok && drafts[size_t(t)] == cand[size_t(t) * k + j];
   }
   const bool same = std::equal(drafts.begin(), drafts.end(), want.begin());
-  const bool walk_ok = chain_ok && (same || exact < senders);
+  const bool walk_ok = chain_ok && (same || own < senders);
   std::printf("  %-4s %-48s %s\n", walk_ok ? "ok" : "FAIL", "the chain through the picks",
               same ? "the float64 walk's drafts" : "(a near tie went the other way)");
   if (!walk_ok) ++g_fail;

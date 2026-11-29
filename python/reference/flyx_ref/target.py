@@ -92,14 +92,15 @@ class TargetState:
 
 
 def round_bf16(x):
-    """Round to bfloat16 (nearest even), as the engine does with the inputs of NVFP4 linears."""
+    """Round to bfloat16 (nearest even), as the engine does with the inputs of its NVFP4 and bf16 linears."""
     return x.to(torch.float32).to(torch.bfloat16).to(x.dtype)
 
 
 class Target:
     def __init__(self, cfg: TargetConfig, W: dict, dtype=torch.float64, a16=(), lora_scale=1.0):
-        """a16: canonical names of linears whose inputs the engine rounds to bf16 (NVFP4 weights).  lora_scale: what
-        the products of the linears' own adapters are multiplied by (the header's lora section)."""
+        """a16: canonical names of linears whose inputs the engine rounds to bf16 (NVFP4 weights, and float ones its
+        bf16 GEMMs hold).  lora_scale: what the products of the linears' own adapters are multiplied by (the header's
+        lora section)."""
         self.cfg, self.dtype = cfg, dtype
         self.W = {k: v.to(dtype) for k, v in W.items() if k.startswith("target.")}
         self.a16 = set(a16)

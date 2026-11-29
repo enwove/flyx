@@ -16,10 +16,10 @@ void check_bits(const std::string& what, bool ok) {
   std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
   if (!ok) ++g_fail;
 }
-// gemm_skinny over 1..64 rows, 16 at a time: every row the 1..16-row kernel's bits.
+// gemm_skinny3 over 1..64 rows, 16 at a time: every row the head's 1..16-row bits.
 void skinny_16s(const float* x, int K, const bf16* W, int N, float* y, int rows) {
   for (int r0 = 0; r0 < rows; r0 += 16)
-    gemm_skinny(x + size_t(r0) * K, K, W, N, K, y + size_t(r0) * N, N, std::min(16, rows - r0), false, TL);
+    gemm_skinny3(x + size_t(r0) * K, K, W, N, K, y + size_t(r0) * N, N, std::min(16, rows - r0), false, TL);
 }
 }  // namespace
 
@@ -27,8 +27,8 @@ void skinny_16s(const float* x, int K, const bf16* W, int N, float* y, int rows)
 // product against float64 of the rounded weights, the same bits for a row
 // whatever rows run with it (1..64, every configuration).
 // The certified head: after gemm_fp8_skinny and head_certify,
-// every finite entry holds gemm_skinny's bits and each row's largest entry
-// (lowest index on ties) is gemm_skinny's over the whole vocabulary, for 1 to
+// every finite entry holds gemm_skinny3's bits and each row's largest entry
+// (lowest index on ties) is gemm_skinny3's over the whole vocabulary, for 1 to
 // 64 rows (a batch's: the survivors of all of them).  The
 // weights hold exact duplicate rows (ties) and rows one bf16 step apart
 // (near ties), and some activation rows point at them. On these inputs the
@@ -85,8 +85,8 @@ void test_head_cert(int V, int K) {
     }
     const std::string tag = std::to_string(rows) + " rows, " + std::to_string(survivors) + " survivors";
     std::printf("  %-4s %-48s\n", bound ? "ok" : "FAIL", ("the bound holds at every entry, " + tag).c_str());
-    std::printf("  %-4s %-48s\n", bits ? "ok" : "FAIL", "survivors: gemm_skinny's bits, the others -inf");
-    std::printf("  %-4s %-48s\n", choice ? "ok" : "FAIL", "every row's choice is gemm_skinny's");
+    std::printf("  %-4s %-48s\n", bits ? "ok" : "FAIL", "survivors: gemm_skinny3's bits, the others -inf");
+    std::printf("  %-4s %-48s\n", choice ? "ok" : "FAIL", "every row's choice is gemm_skinny3's");
     g_fail += !bound + !bits + !choice;
   }
 }
@@ -120,7 +120,7 @@ void test_head_cert_input_rounding() {
     return down(logits + row * V, V);
   };
   auto check_alone = [&](const float* row, const char* name, double token0_score) {
-    gemm_skinny(row, K, dw, V, K, full, V, 1, false, TL);
+    gemm_skinny3(row, K, dw, V, K, full, V, 1, false, TL);
     const Vec f = down(full, V), c = certified_scores(row, 1, 0);
     expect(std::string(name) + " full-head scores", f, {token0_score, 0.}, 0);
     const int full_choice = ops::argmax(f.data(), V), choice = ops::argmax(c.data(), V);
@@ -220,7 +220,7 @@ void test_gemm_fp8(int N, int K) {
 // W12 (the head's lossless 12-bit copy): every weight decodes to its bf16
 // bits, escapes included (zeros, denormals, exponents outside the row's
 // window, in-window weights whose code is the marker), and the GEMM gives the
-// bits of the bf16 skinny GEMM for every row count and configuration.
+// bits of the head's bf16 GEMM (gemm_skinny3) for every row count and configuration.
 void test_gemm_w12(int N, int K) {
   std::printf("W12 head GEMM (%d x %d)\n", N, K);
   seed("w12 head", N, K);
@@ -277,31 +277,38 @@ void test_gemm_w12(int N, int K) {
   for (int cfg = 0; cfg < kSkinnyConfigs; ++cfg)
     for (int rows : {1, 3, 9, 16}) {
       // a split configuration serves bf16 weights alone (W12's rules never name one)
-      if (kBf16Configs[cfg].split > 1 || !gemm_skinny_cfg_compiled(cfg, rows, false) ||
-          !gemm_skinny_cfg_compiled(cfg, rows, true))
-        continue;
+      if (kBf16Configs[cfg].split > 1 || !gemm_skinny_cfg_compiled(cfg, rows, true)) continue;
       const Vec x = randv(size_t(rows) * K);
       float *dx = up(x), *dy = dev<float>(size_t(rows) * N), *dz = dev<float>(size_t(rows) * N);
-      gemm_skinny_cfg(cfg, dx, K, dw, N, K, dy, N, rows, false, TL);
+      gemm_skinny3_cfg(cfg, dx, K, dw, N, K, dy, N, rows, false, TL);
       gemm_w12_skinny_cfg(cfg, dx, K, c, N, K, dz, N, rows, false, TL);
-      expect("configuration " + std::to_string(cfg) + ", rows " + std::to_string(rows) + ": the bf16 GEMM's bits",
+      expect("configuration " + std::to_string(cfg) + ", rows " + std::to_string(rows) +
+                 ": the bits of the head's bf16 GEMM",
              down(dz, size_t(rows) * N), down(dy, size_t(rows) * N), 0);
     }
-  // 17..64 rows (a batch's head): the weights read once, every row the bf16 kernel's bits 16 rows at a time, in
-  // every compiled configuration of three parts and in the table's (gemm_w12_rows)
+  // 17..64 rows (a batch's head): the weights read once, every row the bits of the head's bf16 GEMM 16 rows at a
+  // time, on W12 and on the bf16 weights, in every compiled configuration of 16 chunks (the 1..16-row kernels' K
+  // partition) and in the table's (gemm_w12_rows, gemm_skinny3_rows)
   for (int rows : {17, 33, 48, 64}) {
     const Vec x = randv(size_t(rows) * K);
     const std::string tag = "rows " + std::to_string(rows);
     float *dx = up(x), *dy = dev<float>(size_t(rows) * N), *dz = dev<float>(size_t(rows) * N);
     skinny_16s(dx, K, dw, N, dy, rows);
     gemm_w12_rows(dx, K, c, N, K, dz, N, rows, false, TL);
-    check_bits(tag + ": gemm_w12_rows, the bf16 GEMM's bits 16 rows at a time", same_bits(dz, dy, size_t(rows) * N));
+    check_bits(tag + ": gemm_w12_rows, the bits of gemm_skinny3 16 rows at a time",
+               same_bits(dz, dy, size_t(rows) * N));
+    CK(cudaMemset(dz, 0xff, size_t(rows) * N * 4));
+    gemm_skinny3_rows(dx, K, dw, N, K, dz, N, rows, false, TL);
+    check_bits(tag + ": gemm_skinny3_rows, the same bits", same_bits(dz, dy, size_t(rows) * N));
     for (int cfg = 0; cfg < kMtConfigCount; ++cfg) {
-      if (kMtConfigs[cfg].parts != 3 || !gemm_mt_cfg_compiled(cfg)) continue;
+      if (kMtConfigs[cfg].chunks != 16 || !gemm_mt_cfg_compiled(cfg)) continue;
+      const std::string what = tag + ", bf16_mt configuration " + std::to_string(cfg);
       CK(cudaMemset(dz, 0xff, size_t(rows) * N * 4));
       gemm_w12_mt_cfg(cfg, dx, K, c, N, K, dz, N, rows, false, TL);
-      check_bits(tag + ", bf16_mt configuration " + std::to_string(cfg) + ": the same bits",
-                 same_bits(dz, dy, size_t(rows) * N));
+      check_bits(what + ", W12: the same bits", same_bits(dz, dy, size_t(rows) * N));
+      CK(cudaMemset(dz, 0xff, size_t(rows) * N * 4));
+      gemm_skinny3_mt_cfg(cfg, dx, K, dw, N, K, dz, N, rows, false, TL);
+      check_bits(what + ", bf16: the same bits", same_bits(dz, dy, size_t(rows) * N));
     }
     for (float* p : {dx, dy, dz}) CK(cudaFree(p));
   }

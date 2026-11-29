@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The certified output head. gemm_fp8_skinny scores the vocabulary with an e4m3 copy of the head.
 // A column survives if its score interval can contain any activation row's largest exact score.
-// gemm_skinny_cols scores those columns with gemm_skinny's bits and the rest become -inf.
+// gemm_skinny_cols scores those columns with gemm_skinny3's bits and the rest become -inf.
 //
 // For a weight row w_n and its scaled e4m3 copy q_n, let xs = bf16(x) on the sliced path and
 // xs = x on the three-part path. In exact arithmetic x.w_n - xs.q_n = x.(w_n - q_n) + (x - xs).q_n.
 // Cauchy-Schwarz on each term, with an allowance for the two GEMMs' arithmetic, gives
-//   |gemm_skinny(x, w_n) - gemm_fp8_skinny(x, q_n)|
+//   |gemm_skinny3(x, w_n) - gemm_fp8_skinny(x, q_n)|
 //     <= ||x|| (||w_n - q_n|| + kHeadCertRounding (||w_n|| + ||q_n||)) + ||x - xs|| ||q_n||.
 // The 1e-3 allowance covers split and float32 GEMM arithmetic at head widths (K * 2^-23 is
 // about 6.1e-4 at K = 5120, even before partitioning K). On the sliced path accumulation uses

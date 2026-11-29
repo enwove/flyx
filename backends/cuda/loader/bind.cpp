@@ -403,8 +403,8 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   AdapterOrder order;
   if (a.gate) order.b_rows = {gate_rows(b.lora_gate)};
   a.lora = block_lora(L, b.lora, 4, in, out, carve, order);
-  // An adapter's GEMM reads its input as the linear's bf16 or NVFP4 GEMM does (three bf16 parts, or prefill's bf16
-  // rows); beside GGML block weights, whose kernels stage theirs in 8 bits or binary16 pairs, the generic producers'
+  // An adapter's GEMM reads its input as the linear's bf16 or NVFP4 GEMM does (bf16 rows); beside GGML block
+  // weights, whose kernels stage theirs in 8 bits or binary16 pairs, the generic producers'
   // float32 rows (regions/layers.cpp attn_layer).  Its q adapter covers the gate's rows too, uploaded as the weight's.
   return a;
 }

@@ -36,20 +36,21 @@ constexpr uintptr_t kScratchAlign = 256;
 
 }  // namespace
 
-// The 1..16-row GEMMs' three planes in a session's round set (lay_out: first in its scratch, which starts its
-// arena): from one plane's start to the next's, for rows of K values, 16 rows of K values rounded up to 256 KiB and
-// at least 512 KiB (512 up to K = 16384, 768 up to 24576, 1024 up to 32768).  Every block of the skinny GEMMs
-// (k_gemm_skinny and its kin) reads all three planes, so where in a 2 MiB page they lie changes the GEMM's speed.
-// `cuda_bench planes N K ROWS K_MAX 8 KIB,...` times the GEMM with its planes from the start of each of 8 pages,
-// plane_gap and each spacing listed apart, against random offsets of those pages with the planes one after the other
-// (where a scratch carved anywhere in a page has them).  On the bf16 shapes of Qwen3-8B, Qwen3.8-27B (with EAGLE-4's
-// and a 5-tap DFlash2's GEMMs), gpt-oss-20b, Gemma-4-E2B, 32B and 70B dense models at 8 and 16 rows, 37 in all, with
-// each GPU's table's configurations, plane_gap's spacing (the mean of the 8 pages) against the random offsets' mean:
-// RTX PRO 6000 Server -6.9% to +1.1% (the random offsets' slowest up to +22.5%; with the Workstation table's
-// configurations -7.0% to +0.4%), A100 -8.0% to +0.5%, L40S -11.9% to 0.0%, H100 -3.5% to +3.0% (+0.8% at most up
-// to K = 16384; there one placement's time also varies from page to page, by 6.8% or more for a tenth of them, 1.6%
-// on the RTX PRO 6000).  At K = 17408 (the 27B's MLP down projection) 768 KiB beats 640 at 16 rows by 0.3% (H100)
-// to 1.1% (L40S), at 8 rows by 1.2% (RTX PRO 6000) and 4.0% (A100), and is within 0.2% of it at 8 rows on the
+// The 1..16-row GEMMs' three planes in a session's round set (lay_out: first in its scratch, which starts its arena):
+// from one plane's start to the next's, for rows of K values, 16 rows of K values rounded up to 256 KiB and at least
+// 512 KiB (512 up to K = 16384, 768 up to 24576, 1024 up to 32768).  Every block of a skinny GEMM on three bf16 parts
+// (gemm_skinny3's and W12's: the output head's, and those under Launch::parts3) reads all three planes, so where in
+// a 2 MiB page they lie changes the GEMM's speed; one on bf16 inputs, as an NVFP4 one, reads the first alone.
+// `cuda_bench planes N K ROWS K_MAX 8 KIB,...` times the three-part GEMM with its planes from the start of each of 8
+// pages, plane_gap and each spacing listed apart, against random offsets of those pages with the planes one after the
+// other (where a scratch carved anywhere in a page has them).  On the bf16 shapes of Qwen3-8B, Qwen3.8-27B (with
+// EAGLE-4's and a 5-tap DFlash2's GEMMs), gpt-oss-20b, Gemma-4-E2B, 32B and 70B dense models at 8 and 16 rows, 37 in
+// all, with each GPU's table's configurations, plane_gap's spacing (the mean of the 8 pages) against the random
+// offsets' mean: RTX PRO 6000 Server -6.9% to +1.1% (the random offsets' slowest up to +22.5%; with the Workstation
+// table's configurations -7.0% to +0.4%), A100 -8.0% to +0.5%, L40S -11.9% to 0.0%, H100 -3.5% to +3.0% (+0.8% at
+// most up to K = 16384; there one placement's time also varies from page to page, by 6.8% or more for a tenth of
+// them, 1.6% on the RTX PRO 6000).  At K = 17408 (the 27B's MLP down projection) 768 KiB beats 640 at 16 rows by 0.3%
+// (H100) to 1.1% (L40S), at 8 rows by 1.2% (RTX PRO 6000) and 4.0% (A100), and is within 0.2% of it at 8 rows on the
 // others, though 16 rows of its third plane then run 32 KiB into the next page.
 size_t plane_gap(int K) {
   constexpr size_t kLeast = size_t(512) << 10, kStep = size_t(256) << 10;
@@ -245,9 +246,9 @@ void check_fits(size_t n, size_t cap, const char* what) {
 }
 
 // Where a fused producer leaves `rows` rows of K values for gemm_presplit /
-// gemm_fp4_presplit: split for the skinny GEMMs (up to 16 rows), else rounded
-// to bf16 in the prefill GEMM's input buffer, or in float32 where the scratch
-// has room for them (NVFP4 inputs: the W4A4 kernels round once);
+// gemm_fp4_presplit: rounded to bf16 in the skinny GEMMs' input plane (up to
+// 16 rows) or in the prefill GEMM's input buffer, or in float32 where the
+// scratch has room for them (NVFP4 inputs: the W4A4 kernels round once);
 // q8 (GGML block weights with 8-bit inputs): in 8 bits where the block
 // kernels read them, a round's layout with its sums up to 16 rows, a prefill
 // pass's beyond.
@@ -255,7 +256,7 @@ Out split_out(const Launch& L, int rows, int K, bool q8) {
   const Scratch& sc = scratch(L);
   if (q8) {
     check_fits(size_t(rows) * K, rows <= 16 ? sc.q8_round_cap : sc.abuf_cap, "a fused producer in 8 bits");
-    Out o{nullptr, nullptr, nullptr, nullptr};
+    Out o{nullptr, nullptr};
     o.q8 = sc.q8;
     o.q8_d = sc.q8_scale;
     o.q8_sums = rows <= 16 ? sc.q8_sums : nullptr;
@@ -263,16 +264,15 @@ Out split_out(const Launch& L, int rows, int K, bool q8) {
     return o;
   }
   if (rows <= 16) {
-    constexpr const char* what = "a fused producer";
-    return Out{nullptr, sc.plane(0, rows, K, what), sc.plane(1, rows, K, what), sc.plane(2, rows, K, what)};
+    return Out{nullptr, sc.plane(0, rows, K, "a fused producer")};
   }
   check_fits(size_t(rows) * K, sc.abuf_cap, "a fused producer");
   if (sc.af32) {
-    Out o{nullptr, nullptr, nullptr, nullptr};
+    Out o{nullptr, nullptr};
     o.f32 = sc.af32;
     return o;
   }
-  return Out{nullptr, sc.abuf, nullptr, nullptr};
+  return Out{nullptr, sc.abuf};
 }
 
 Out split_out_slice(const Launch& L, int total_rows, int row_offset, int K, bool q8) {

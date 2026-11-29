@@ -1198,6 +1198,7 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     };
 
     Launch L{sg.st, &sc, &m->opt.kernels, nullptr, nullptr};
+    L.parts3 = true;  // the encoder's GEMMs of 1..16 rows on three bf16 parts
 
     // Upload patches and metadata to device.
     CK(cudaMemcpyAsync(b1, in->patches, size_t(patches) * size_t(in->patch_dim) * sizeof(float), cudaMemcpyHostToDevice,

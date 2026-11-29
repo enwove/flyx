@@ -25,6 +25,10 @@ inline void linear(const double* x, int rows, int K, const flyx_tensor_view* W, 
   }
 }
 
+// An input of a GEMM on bf16 weights, as backend_abi.h's FLYX_ACT_FORMAT holds it: rounded to bf16 where K % 32 == 0
+// (the tensor-core kernels), as it is where K is not (a round's 1..16 rows on float32 inputs).
+inline double bf16_gemm_input(double v, int K) { return K % 32 == 0 ? round_bf16(v) : v; }
+
 // linear() of bf16-rounded inputs.
 inline void linear_a16(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
   std::vector<double> xr(x, x + size_t(rows) * K);

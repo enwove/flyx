@@ -245,8 +245,10 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     if (backend == "cpu_ref") {
       check(max_double_error < 5e-6, "float64 reference logits");
     }
-    // CUDA stores attention K/V in binary16 and wide prefill GEMMs round their inputs.
-    check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "eager Transformers logits");
+    // transformers' logits are those of exact inputs: both backends round their bf16 GEMMs' inputs (cpu_ref as the
+    // float64 reference above does, which make_qwen4exp.py holds to transformers on exact inputs), and CUDA stores
+    // attention K/V in binary16.
+    check(maximum < 0.04, "eager Transformers logits");
     if (baseline.empty())
       baseline = trace;
     else
@@ -1816,7 +1818,7 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
   for (int j = 0; j < vocab; ++j)
     maximum = std::max(maximum, std::abs(double(fresh_last[size_t(j)]) - wanted[size_t(j)]));
   std::printf("qwen4_wide last logits max absolute error %.8g\n", maximum);
-  check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "qwen4_wide against Transformers");
+  check(maximum < 0.04, "qwen4_wide against Transformers");  // both backends round their bf16 GEMMs' inputs
   check(fresh_generate(engine, make_text_req(prompt, 12, false)) ==
             fresh_generate(plain, make_text_req(prompt, 12, false)),
         "qwen4_wide MTP greedy == plain (Gate 4)");

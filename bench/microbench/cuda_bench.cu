@@ -45,10 +45,11 @@
 //                          (by default MiniCPM5-1B's layers, DV's adapters and head): the prefill kernel, the 1..16-row
 //                          kernel a tile of 16 rows at a time, and every k_gemm_skinny_mt configuration (bf16_mt), us
 //                          and GB/s of weights
-//   cuda_bench planes N K ROWS K_MAX [PAGES [KIB,...]]  the 1..16-row bf16 GEMM (this GPU's table's configuration)
-//                          on the planes a producer leaves it from the start of each of PAGES 2 MiB pages (8),
-//                          plane_gap(K) apart (a session's round set: lay_out) and each spacing listed apart (KiB),
-//                          against planes 16 rows of K_MAX values apart from random 256-byte offsets of the pages
+//   cuda_bench planes N K ROWS K_MAX [PAGES [KIB,...]]  the 1..16-row bf16 GEMM on three bf16 parts (gemm_skinny3,
+//                          the output head's; this GPU's table's w12 configuration) on its planes from the start of
+//                          each of PAGES 2 MiB pages (8), plane_gap(K) apart (a session's round set: lay_out) and each
+//                          spacing listed apart (KiB), against planes 16 rows of K_MAX values apart from random
+//                          256-byte offsets of the pages
 //   cuda_bench planes4 N K ROWS K_MAX [PAGES [KIB,...]]  the same for the NVFP4 GEMM, which reads the high plane
 //                          alone: that plane where an NVFP4 stack's round set has it (lay_out: the GPU's table's
 //                          nvfp4_planes_kib into a page) and at each offset listed from each page's start
@@ -2078,7 +2079,7 @@ void bench_w12() {
     if (!bench_skinny_cfg_fits(cfg, N, true)) continue;
     std::printf("cfg%d nt%d w%2d u%2d", cfg, b.nt, b.warps, b.unroll);
     for (int rows : {1, 4, 8, 16}) {
-      const double a = time_ms([&] { gemm_skinny_cfg(cfg, x, K, w, N, K, y, N, rows, false, BL(0)); }, 20);
+      const double a = time_ms([&] { gemm_skinny3_cfg(cfg, x, K, w, N, K, y, N, rows, false, BL(0)); }, 20);
       const double d = time_ms([&] { gemm_w12_skinny_cfg(cfg, x, K, c, N, K, y, N, rows, false, BL(0)); }, 20);
       std::printf(" | r%-2d %6.0f %6.0f (%4.0f %4.0f)", rows, a * 1e3, d * 1e3, size_t(N) * K * 2 / (a * 1e6),
                   w12_plane_bytes(N, K) / (d * 1e6));
@@ -2101,9 +2102,10 @@ __global__ void k_plant_leaders(float* x, int K, const bf16* w, int N) {
 // The output head as rounds take it, by default Qwen3.8-27B's (248320 x 5120; `cuda_bench head [NxK]`): us for 1 to 64
 // rows over all of them at once and over groups of 16 (a batch's head a group of whole sequences of at most 16 rows
 // at a time): the FP8 copy's scores (gemm_fp8_skinny_cfg: every configuration), the certified head (those scores and
-// head_certify; each row with a planted leader, the survivors over all the rows), W12 (gemm_w12_rows, and past 16
-// rows every bf16_mt configuration of three parts) and bf16 (gemm on a round's rows).  The weights are read from
-// DRAM: each copy of the head is larger than L2.
+// head_certify; each row with a planted leader, the survivors over all the rows), W12 (gemm_w12_rows) and bf16
+// (gemm_skinny3_rows), past 16 rows each also in every bf16_mt configuration of 16 chunks (the head's three-part
+// kernels, k_gemm_w12_mt and k_gemm_skinny3_mt, in its tile and unroll: what a bf16_rows rule for the head's shape
+// chooses).  The weights are read from DRAM: each copy of the head is larger than L2.
 void bench_head(int argc, char** argv) {
   header();
   int N = 248320, K = 5120;
@@ -2143,7 +2145,7 @@ void bench_head(int argc, char** argv) {
   CK(cudaMalloc(&cols, size_t(N) * 4));
   CK(cudaMalloc(&count, 4));
   Launch L = BL(0);
-  L.round_rows = true;  // a round's rows: gemm takes bf16 rows past 16 on k_gemm_skinny_mt in three parts
+  L.round_rows = true;  // a round's rows, as head_logits takes them
   std::printf("head %d x %d (bf16 %.2f GB, FP8 %.2f GB, W12 %.2f GB: %d escapes, %d bad groups); us, and in brackets "
               "GB/s of the copy's bytes\n", N, K, double(N) * K * 2 / 1e9, double(N) * K / 1e9,
               w12_plane_bytes(N, K) / 1e9, esc, bad);
@@ -2187,18 +2189,24 @@ void bench_head(int argc, char** argv) {
         gemm_w12_skinny(x + size_t(r0) * K, K, c, N, K, y + size_t(r0) * N, N, rr, false, L);
       });
     }, 10), gb_w12);
-    if (rows > 16)
-      for (int m = 0; m < kMtConfigCount; ++m)
-        if (kMtConfigs[m].parts == 3) {
-          char what[8];
-          std::snprintf(what, sizeof(what), "mt%d", m);
-          cell(what, time_ms([&] { gemm_w12_mt_cfg(m, x, K, c, N, K, y, N, rows, false, L); }, 10), gb_w12);
-        }
+    auto configs = [&](auto&& f, double gb) {  // past 16 rows every configuration of 16 chunks
+      if (rows > 16)
+        for (int m = 0; m < kMtConfigCount; ++m)
+          if (kMtConfigs[m].chunks == 16 && gemm_mt_cfg_compiled(m)) {
+            char what[8];
+            std::snprintf(what, sizeof(what), "mt%d", m);
+            cell(what, time_ms([&] { f(m); }, 10), gb);
+          }
+    };
+    configs([&](int m) { gemm_w12_mt_cfg(m, x, K, c, N, K, y, N, rows, false, L); }, gb_w12);
     std::printf("\n    bf16");
-    cell("rows", time_ms([&] { gemm(x, K, w, N, K, y, N, rows, false, L); }, 10), gb_bf16);
+    cell("rows", time_ms([&] { gemm_skinny3_rows(x, K, w, N, K, y, N, rows, false, L); }, 10), gb_bf16);
     cell("16s", time_ms([&] {
-      groups([&](int r0, int rr) { gemm(x + size_t(r0) * K, K, w, N, K, y + size_t(r0) * N, N, rr, false, L); });
+      groups([&](int r0, int rr) {
+        gemm_skinny3(x + size_t(r0) * K, K, w, N, K, y + size_t(r0) * N, N, rr, false, L);
+      });
     }, 10), gb_bf16);
+    configs([&](int m) { gemm_skinny3_mt_cfg(m, x, K, w, N, K, y, N, rows, false, L); }, gb_bf16);
     std::printf("\n");
     std::fflush(stdout);
   }
@@ -3245,10 +3253,10 @@ void bench_mt(int argc, char** argv) {
   if (rows_list.empty()) rows_list = {17, 32, 48, 64};
   if (shapes.empty()) shapes.assign(std::begin(kRowsShapes), std::end(kRowsShapes));
   std::printf("us (GB/s of weights) per GEMM: prefill = gemm_tc, tiles = the 1..16-row kernel 16 rows at a time; "
-              "mt c = bf16_mt configuration c (nt, chunks, unroll, parts)\n");
+              "mt c = bf16_mt configuration c (nt, chunks, unroll) on the rows staged in bf16 (gemm_skinny_mt_cfg)\n");
   for (int c = 0; c < kMtConfigCount; ++c)
-    std::printf("  mt %2d: nt %d, chunks %2d, unroll %d, parts %d\n", c, kMtConfigs[c].nt, kMtConfigs[c].chunks,
-                kMtConfigs[c].unroll, kMtConfigs[c].parts);
+    std::printf("  mt %2d: nt %d, chunks %2d, unroll %d\n", c, kMtConfigs[c].nt, kMtConfigs[c].chunks,
+                kMtConfigs[c].unroll);
   for (const auto& s : shapes) {
     Weights W(s, true);
     float *x, *y;
@@ -3282,13 +3290,13 @@ void bench_mt(int argc, char** argv) {
 }
 
 // The planes' place (lay_out: a session's round set's 1..16-row GEMMs' planes first in its arena, plane_gap(K) apart):
-// the GEMM on inputs a producer left (gemm_presplit) with its planes from the start of each of PAGES 2 MiB pages
-// (physical pages of their own), plane_gap(K) apart and every spacing of the list apart (KiB), against the same planes
-// 16 rows of K_MAX values apart from 24 random 256-byte offsets of each page (a scratch anywhere in a page, its planes
-// one after the other); every placement in a shuffled order, three times, the median of each.  fp4 (planes4): the
-// NVFP4 GEMM (gemm_fp4_presplit), which reads the high plane alone: that plane where an NVFP4 stack's round set has it
-// in a scratch at each page's start (gemm_tuning_nvfp4_planes_at on), and at every offset of the list (KiB) from each
-// page's start.
+// the GEMM on three bf16 parts (gemm_skinny3, the output head's: every block reads the three planes) on the planes as
+// they lie, from the start of each of PAGES 2 MiB pages (physical pages of their own), plane_gap(K) apart and every
+// spacing of the list apart (KiB), against the same planes 16 rows of K_MAX values apart from 24 random 256-byte
+// offsets of each page (a scratch anywhere in a page, its planes one after the other); every placement in a shuffled
+// order, three times, the median of each.  fp4 (planes4): the NVFP4 GEMM (gemm_fp4_presplit), which reads the high
+// plane alone: that plane where an NVFP4 stack's round set has it in a scratch at each page's start
+// (gemm_tuning_nvfp4_planes_at on), and at every offset of the list (KiB) from each page's start.
 void bench_planes(int argc, char** argv, bool fp4) {
   const int N = argc > 2 ? std::atoi(argv[2]) : 0, K = argc > 3 ? std::atoi(argv[3]) : 0;
   const int rows = argc > 4 ? std::atoi(argv[4]) : 0, k_max = argc > 5 ? std::atoi(argv[5]) : 0;
@@ -3375,7 +3383,7 @@ void bench_planes(int argc, char** argv, bool fp4) {
           const size_t c = next++ % copies;
           gemm_fp4_presplit(Q[c], S[c], rs, N, K, y, N, rows, false, L);
         } else {
-          gemm_presplit(W->next(), N, K, y, N, rows, false, L);
+          gemm_skinny3(nullptr, K, W->next(), N, K, y, N, rows, false, L);
         }
       }, 48));
     }
@@ -3392,7 +3400,7 @@ void bench_planes(int argc, char** argv, bool fp4) {
   const double mean = std::accumulate(random.begin(), random.end(), 0.0) / double(random.size());
   auto pct = [&](double t) { return 100.0 * (t / mean - 1.0); };
   const char* table = gemm_tuning_name(g_bench_opts.tuning);
-  const int c = gemm_config(g_bench_opts.tuning, fp4 ? 1 : 0, N, K, rows);
+  const int c = gemm_config(g_bench_opts.tuning, fp4 ? 1 : 2, N, K, rows);  // the w12 rules': gemm_skinny3's
   if (fp4)
     std::printf("%d x %d, %d rows, NVFP4 (table %s: configuration %d): us a launch, the median of 3, on %d pages\n", N,
                 K, rows, table ? table : "defaults", c, pages);

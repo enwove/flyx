@@ -99,8 +99,9 @@ def check_reference(assets):
 
 
 def check_candidates(assets):
-    """The draft is the head's best of the candidates: the full head's best when it is among them, else not."""
-    target, draft, _, _ = load(str(assets / "tiny_eagle4.flyx"))
+    """The draft is the head's best of the candidates: the full head's best when it is among them, else not (the
+    target's linears on their inputs as they are: the steps where the best is not among them)."""
+    target, draft, _, _ = load(str(assets / "tiny_eagle4.flyx"), bf16_inputs=False)
     st = draft.new_state()
     pr = [5, 17, 33, 9, 300, 301, 302, 303]
     _, tapped, _ = target.forward(pr, target.new_state(), taps=draft.cfg.taps)
