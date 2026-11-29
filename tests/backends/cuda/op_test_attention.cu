@@ -960,7 +960,8 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
     verdict(same, "strata, a row alone: the same bits " + tag, same ? 0.0 : 2.0);
   }
   {  // a copy in host memory read in chunks of the scan's splits (the copy ring, StrataChunks), its pairs' codes
-     // refined from the home in page-locked host memory: the partials, pair scores and output of the copy whole
+     // refined from the last chunk's buffer where it holds them (a copy in one chunk: all of them) and from the home in
+     // page-locked host memory before it: the partials, pair scores and output of the copy whole
     KvRef home = kv;
     home.kq = host_mapped(dkq, ncode);
     home.vq = host_mapped(dvq, ncode);
@@ -1265,10 +1266,10 @@ void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8)
   if (hd == 256 && bits == 3) test_strata_layout(hd, nh, nkv, rows, ctx, bits, fp8, true);
 }
 
-// A 2-bit copy's scan of every row count a round has (1 to 16), on the CTA-packed kernel (strata_cta2: two warps'
-// columns or more, 2 to 4 warps, a CTA along x or more) and a warp each: the same partials, pair scores and output
-// bits.
-// test_strata holds both against float64 at some of these shapes; here every row count, at a context that ends inside
+// A 2-bit copy's scan of the row counts rounds have (1 to 16), on the CTA-packed kernel (strata_cta2: two warps'
+// columns or more, 2 to 4 warps, a CTA along x or more: 10 and 12 rows of 3 query heads a KV head take CTAs of 4
+// warps, 12 two of them) and a warp each: the same partials, pair scores and output bits.
+// test_strata holds both against float64 at some of these shapes; here each row count, at a context that ends inside
 // a tile.
 void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx) {
   seed("strata_cta2_rows", hd, nh, nkv, ctx);
@@ -1307,7 +1308,7 @@ void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx) {
   DevParams* P = params(ctx);
   bool same = true;
   std::string rows_seen;
-  for (const int rows : {1, 2, 3, 4, 6, 8, 16}) {
+  for (const int rows : {1, 2, 3, 4, 6, 8, 10, 12, 16}) {
     const size_t outs = size_t(rows) * nh * hd, scores = size_t(rows) * nh * sc.lse_stride;
     auto run = [&](bool cta2) {
       KernelOptions options;

@@ -1173,10 +1173,12 @@ struct RelStrata {
 };
 // A low-bit copy read a chunk of the scan's key splits at a time from device buffers (a copy in host memory: the
 // session's copy ring, runtime/tiers.cpp): chunk c is splits [split[c], split[c + 1]) of the scan's
-// strata_scan_splits(slots, ...), its codes and grids `view[c]` addressed by absolute position (only the positions
-// those splits read are there).  before(c) runs on the attention's stream before the chunk's scan is launched (the
-// chunk's copy there), after(c) after it (its buffer free for another).  The scan's splits, their keys and their
-// order are the copy whole's, so are its bits (rule 4); the rest of the attention (the pairs refined) reads `kv`.
+// strata_scan_splits(slots, ...), its codes and grids `view[c]` addressed by absolute position: positions from lo[c]
+// (a multiple of 32; INT_MAX: none) to its splits' last key are there.  before(c) runs on the attention's stream
+// before the chunk's scan is launched (the chunk's copy there), after(c) after it (its buffer free for another), and
+// for the last chunk after the pairs refined: they read the codes and grids of positions from lo[n - 1] on in its view
+// (a copy whole in one chunk: every pair's), the others' from `kv` (the home).  The scan's splits, their keys and
+// their order are the copy whole's, and a pair's codes are the same wherever they are read, so are its bits (rule 4).
 constexpr int kStrataMaxChunks = 64;
 struct StrataChunks {
   struct View {
@@ -1185,6 +1187,7 @@ struct StrataChunks {
   };
   int n = 0;
   int split[kStrataMaxChunks + 1] = {};
+  int lo[kStrataMaxChunks] = {};
   View view[kStrataMaxChunks] = {};
   std::function<void(int)> before, after;
 };

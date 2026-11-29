@@ -1070,6 +1070,7 @@ void flyx_seq::copy_chunks(const KvBuf& kb, const DevParams* Pr, int rows, cudaS
       slot = x.slot;
     }
     out->view[c] = copy_view(kb, slot, cp.lo[c]);
+    out->lo[c] = cp.hi[c] > cp.lo[c] ? cp.lo[c] : INT_MAX;  // an empty chunk holds nothing a pair could read
   }
   out->before = [this, &kb, Pr, rows, st, staged, out](int c) {
     const int lo = copy_plan.lo[c], hi = copy_plan.hi[c];

@@ -294,6 +294,7 @@ inline StrataChunks chunked_copy(const KvRef& src, int nkv, int cap, int words, 
     k.v.vqs = reinterpret_cast<__half2*>(back(at + 2 * codes + grids, grid_off));
     ch.split[c] = s0;
     ch.view[c] = k.v;
+    ch.lo[c] = hi > lo ? lo : INT_MAX;
   }
   ch.split[n] = splits;
   ch.before = [=](int c) {
