@@ -459,6 +459,20 @@ __device__ __forceinline__ uint32_t mxfp4_s8(uint32_t x) {
   return (mag & ~neg) | (__vsub4(0u, mag) & neg);
 }
 
+// The int8 values of all eight codes of x: lo its low nibbles' and hi its high ones' (mxfp4_s8(x) and mxfp4_s8(x >> 4)),
+// in 13 instructions against their 30.  Each half-word's four codes (low and high nibbles alternating) select from the
+// magnitudes and from their negations (pick: a code's bit 3 cleared, every selector nibble 0..7), the bit picks between
+// the two a byte, and two permutations put the halves' bytes in order.
+__device__ __forceinline__ void mxfp4_s8_pair(uint32_t x, uint32_t& lo, uint32_t& hi) {
+  const uint32_t m = x & 0x77777777u, mh = m >> 16;
+  const uint32_t s = ((x >> 1) & 0x44444444u) | 0x32103210u;  // byte j from the magnitudes (j) or the negations (4 + j)
+  const uint32_t p0 = pick(0x03020100u, 0x0C080604u, m), n0 = pick(0xFDFEFF00u, 0xF4F8FAFCu, m);
+  const uint32_t p1 = pick(0x03020100u, 0x0C080604u, mh), n1 = pick(0xFDFEFF00u, 0xF4F8FAFCu, mh);
+  const uint32_t t0 = pick(p0, n0, s), t1 = pick(p1, n1, s >> 16);  // bytes 0, 1 and 2, 3: low, high
+  lo = __byte_perm(t0, t1, 0x6420u);
+  hi = __byte_perm(t0, t1, 0x7531u);
+}
+
 // MXFP4 (32 weights): E8M0 scale stored as exact bfloat16 in the scales plane (blocks_pack),
 // 16 bytes of E2M1 nibble pairs (kvalues_mxfp4 = 2 * e2m1, scale = 0.5 * 2^(e - 127)).
 struct FMXFP4 {

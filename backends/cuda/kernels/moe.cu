@@ -1645,7 +1645,7 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
       if (sc->stage_elems < size_t(rc) * size_t(K))
         throw std::runtime_error("moe_gate_up: 8-bit rows past the scratch");
       moe_stage_q8(x + size_t(r0) * ldx, ldx, K, rc, *sc, false, st);
-      const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts);
+      const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts, !act8);
       group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, bm, sc, st);
       grouped = rc == rows ? bm : 0;
       float* oc = act8 ? nullptr : out + size_t(r0) * top_k * ld_out;
@@ -1815,7 +1815,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       const float* xs =
           act8 ? reinterpret_cast<const float*>(act8 + act8_scales(rows, r0, top_k, K, sizeof(float))) : sc->q8_d;
       if (!act8) moe_stage_q8(act + size_t(r0) * top_k * ld_act, ld_act, K, M, *sc, false, st);
-      const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts);
+      const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts, false);
       if (rc != rows || !tiles_serve(grouped, bm, rc)) group_tasks(ec, M, W.n_experts, bm, sc, st);
       moe_mxfp4_q8_pass(false, true, bm, xa, xs, W, H, H, K, *sc, max_work_tiles(M, W.n_experts, bm), top_k,
                         MoeAct{}, sc->down_buf, H, L);
