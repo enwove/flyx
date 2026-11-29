@@ -16,7 +16,6 @@
 // same 64-byte swizzle (TMA's SWIZZLE_64B is tc_swz), values past M, N and K zeros (a box wholly past the weight
 // rows not copied: its stage rows feed only outputs never stored), and k_gemm_tc's epilogue; the units only decide
 // which block computes an output.
-#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -298,6 +297,23 @@ bool runs_here() {
   return true;
 }
 
+// p's walk (m_full .. total) of a GEMM of M rows and N columns, and the blocks it launches: one an SM; the last
+// partial wave in halves where twice its units fit one wave; every unit in halves where twice them fit the SMs.
+int walk(int M, int N, Params& p) {
+  const int halves = ceil_div(M, kBoxA), sms = device_sm_count();
+  p.m_full = halves / 2, p.tail = halves % 2, p.n_tiles = ceil_div(N, kBN), p.group = p.tail + 2 * p.m_full;
+  const int units = p.n_tiles / 2 * p.group + p.n_tiles % 2 * (p.tail + p.m_full);
+  p.split_from = p.total = units;
+  if (units >= sms) {
+    const int rem = units % sms;
+    if (rem && 2 * rem <= sms) p.split_from = units - rem, p.total = units + rem;
+    return sms;
+  }
+  if (2 * units > sms) return units;
+  p.split_from = 0, p.total = 2 * units;
+  return 2 * units;
+}
+
 }  // namespace
 
 bool gemm_tma_supported() {
@@ -319,6 +335,11 @@ bool gemm_tma_supported() {
   return ok;
 }
 
+int gemm_tma_blocks(int M, int N) {
+  Params p{};
+  return walk(M, N, p);
+}
+
 void gemm_tma(const bf16* a, const bf16* W, int N, int K, float* y, int ldy, int M, bool accumulate, bf16* glu,
               cudaStream_t st) {
   Params p{};
@@ -332,18 +353,7 @@ void gemm_tma(const bf16* a, const bf16* W, int N, int K, float* y, int ldy, int
     std::abort();
   }
   p.y = y, p.glu = glu, p.M = M, p.N = N, p.K = K, p.I = N / 2, p.ldy = ldy, p.accumulate = accumulate ? 1 : 0;
-  const int halves = ceil_div(M, kBoxA), sms = device_sm_count();
-  p.m_full = halves / 2, p.tail = halves % 2, p.n_tiles = ceil_div(N, kBN), p.group = p.tail + 2 * p.m_full;
-  const int units = p.n_tiles / 2 * p.group + p.n_tiles % 2 * (p.tail + p.m_full);
-  // The last partial wave in halves where twice its units fit one wave; every unit, where twice them fit the SMs.
-  int grid = std::min(units, sms);
-  p.split_from = p.total = units;
-  if (units >= sms) {
-    const int rem = units % sms;
-    if (rem && 2 * rem <= sms) p.split_from = units - rem, p.total = units + rem;
-  } else if (2 * units <= sms) {
-    p.split_from = 0, p.total = grid = 2 * units;
-  }
+  const int grid = walk(M, N, p);
   if (glu) k_gemm_tma<true><<<grid, kThreads, kSmem, st>>>(p);
   else k_gemm_tma<false><<<grid, kThreads, kSmem, st>>>(p);
 }

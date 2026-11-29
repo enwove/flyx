@@ -429,6 +429,11 @@ constexpr bool kTcTma[] = {
     FLYX_PREFILL_TC(FLYX_TC_TMA)
 #undef FLYX_TC_TMA
 };
+constexpr int kTcTile[][2] = {
+#define FLYX_TC_TILE(i, bm, bn, wn, stages, tma) {bm, bn},
+    FLYX_PREFILL_TC(FLYX_TC_TILE)
+#undef FLYX_TC_TILE
+};
 
 template <bool FP4, int WN, int WM, int ST, bool GLU, int BN, bool TMA>
 void launch_tc_cfg(const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
@@ -450,15 +455,22 @@ void launch_tc_cfg(const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t
   }
 }
 
+// The blocks configuration cfg (one that runs here) launches for M rows and N columns: the TMA one's walk, a cp.async
+// one's tiles.
+static int tc_blocks(int cfg, int M, int N) {
+  return kTcTma[cfg] ? gemm_tma_blocks(M, N) : ceil_div(M, kTcTile[cfg][0]) * ceil_div(N, kTcTile[cfg][1]);
+}
+
 // The configuration a prefill GEMM gets: the first prefill_tc rule of the GPU's table (or the one it inherits,
-// else the defaults) for the weights' format, M rows and the GEMM's 64 x 128 tiles per SM whose configuration runs
-// here (the TMA one: bf16 weights on sm_120a).
+// else the defaults) for the weights' format, M rows, the GEMM's 64 x 128 tiles per SM and the blocks per SM its
+// configuration launches, of a configuration that runs here (the TMA one: bf16 weights on sm_120a).
 static int tc_config(int tuning, bool fp4, int M, int N) {
   const int s = tables::rules_sku(tuning, tables::kFamilyPrefillTc);
   const double tiles = double(ceil_div(M, 64)) * ceil_div(N, 128), sms = double(device_sm_count());
   for (const auto& r : tables::kPrefillTc)
     if (r.sku == s && (r.fmt < 0 || r.fmt == int(fp4)) && M >= r.lo && M <= r.hi &&
-        (r.tiles_below <= 0 || tiles < r.tiles_below * sms) && gemm_tc_cfg_runs(r.cfg, fp4))
+        (r.tiles_below <= 0 || tiles < r.tiles_below * sms) && gemm_tc_cfg_runs(r.cfg, fp4) &&
+        (r.blocks_from <= 0 || tc_blocks(r.cfg, M, N) >= r.blocks_from * sms))
       return r.cfg;
   std::abort();  // the generator checks that each format ends at a rule for the rest, on a cp.async configuration
 }

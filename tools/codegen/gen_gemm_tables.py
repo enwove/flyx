@@ -74,11 +74,13 @@ bits too.
 Prefill GEMMs on the bf16 tensor cores (``prefill_tc``: block tile rows and
 columns, warps along the columns, pipeline stages, and the pipeline: cp.async,
 or ``pipe = "tma"``, gemm_tma.cu's 256 x 128 tiles on sm_120a, for bf16
-weights alone) have rules by the weights' format, the pass's rows and the
-GEMM's 64 x 128 tiles per SM; every one gives the same bits.  A rule naming the
-TMA configuration takes bf16 weights in a table of sm_120, and the backend
-passes over it where the configuration does not run (gemm_tc_cfg_runs), so each
-format's rule for the rest names a cp.async one.
+weights alone) have rules by the weights' format, the pass's rows, the GEMM's
+64 x 128 tiles per SM (below ``sm_tiles_below``) and the blocks per SM the
+rule's configuration launches (from ``sm_blocks_from``: a cp.async one's tiles,
+the TMA one's walk, a block an SM at most); every one gives the same bits.  A
+rule naming the TMA configuration takes bf16 weights in a table of sm_120, and
+the backend passes over it where the configuration does not run
+(gemm_tc_cfg_runs), so each format's rule for the rest names a cp.async one.
 
 MoE layers' packed expert GEMMs on dp4a (``moe_dp4a``: output columns a warp,
 units a lane has in flight; 0 and 0, the original tiles) have rules for their
@@ -465,31 +467,32 @@ def moe_rules(rules, where, c: Compiled):
 
 
 def tc_rules(rules, where, c: Compiled, arch: int):
-    """Prefill GEMMs: the first rule that matches the weights' format (bf16 or nvfp4; none: both), the pass's rows
-    and the GEMM's 64 x 128 tiles per SM (below sm_tiles_below; none: any), of a configuration that runs there.
-    Each format ends at a rule for the rest, a cp.async configuration; the TMA one serves bf16 weights in a table of
-    sm_120 (arch: the table's compute capability, 0 for the defaults).  (fmt: -1 both, 0 bf16, 1 nvfp4; lo, hi,
-    tiles_below, cfg)."""
+    """Prefill GEMMs: the first rule that matches the weights' format (bf16 or nvfp4; none: both), the pass's rows,
+    the GEMM's 64 x 128 tiles per SM (below sm_tiles_below; none: any) and the blocks per SM its configuration
+    launches (from sm_blocks_from; none: any), of a configuration that runs there.  Each format ends at a rule for the
+    rest, a cp.async configuration; the TMA one serves bf16 weights in a table of sm_120 (arch: the table's compute
+    capability, 0 for the defaults).  (fmt: -1 both, 0 bf16, 1 nvfp4; lo, hi, tiles_below, blocks_from, cfg)."""
     out, ends = [], set()
     for r in rules:
         fmt = {None: -1, "bf16": 0, "nvfp4": 1}.get(r.get("format"), -2)
         lo, hi = r.get("rows", [1, INF])
-        below = float(r.get("sm_tiles_below", 0))
+        below, frm = float(r.get("sm_tiles_below", 0)), float(r.get("sm_blocks_from", 0))
         k = tc_key(r, where) if set(TC_KEYS) <= set(r) else None
-        if (fmt == -2 or not 1 <= lo <= hi or ("sm_tiles_below" in r and below <= 0) or k not in c.tc
-                or set(r) - {"format", "rows", "sm_tiles_below", "pipe", *TC_KEYS}):
+        if (fmt == -2 or not 1 <= lo <= hi or ("sm_tiles_below" in r and below <= 0)
+                or ("sm_blocks_from" in r and frm <= 0) or k not in c.tc
+                or set(r) - {"format", "rows", "sm_tiles_below", "sm_blocks_from", "pipe", *TC_KEYS}):
             raise SystemExit(f"{where}: a prefill_tc rule takes a format (bf16 or nvfp4), rows from 1, "
-                             f"sm_tiles_below > 0 and a compiled configuration: {r}")
+                             f"sm_tiles_below > 0, sm_blocks_from > 0 and a compiled configuration: {r}")
         fmts = {0, 1} if fmt < 0 else {fmt}
         if fmts <= ends:
             raise SystemExit(f"{where}: a prefill_tc rule after the rules for the rest of its formats: {r}")
-        rest = (lo, hi) == (1, INF) and "sm_tiles_below" not in r
+        rest = (lo, hi) == (1, INF) and not {"sm_tiles_below", "sm_blocks_from"} & set(r)
         if k[4] and (fmt != 0 or arch != TC_TMA_ARCH or rest):
             raise SystemExit(f"{where}: a prefill_tc rule naming the TMA configuration takes format = \"bf16\" in a "
                              f"table of sm_{TC_TMA_ARCH} and leaves the rest to a cp.async one: {r}")
         if rest:
             ends |= fmts
-        out.append((fmt, lo, hi, below, c.tc.index(k)))
+        out.append((fmt, lo, hi, below, frm, c.tc.index(k)))
     if ends != {0, 1}:
         raise SystemExit(f"{where}: the prefill_tc rules end, for bf16 and for nvfp4, with a rule for the rest")
     return out
@@ -926,11 +929,13 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("};")
     out.append("// Prefill GEMMs on the bf16 tensor cores: weights' format (-1 both, 0 bf16, 1 nvfp4), "
                "passes of lo..hi")
-    out.append("// rows, fewer 64 x 128 tiles per SM than tiles_below (0: any); the first rule that matches.")
-    out.append("struct PrefillTcRule { int sku, fmt, lo, hi; double tiles_below; int cfg; };")
+    out.append("// rows, fewer 64 x 128 tiles per SM than tiles_below (0: any), at least blocks_from blocks per SM of "
+               "the rule's")
+    out.append("// configuration (0: any); the first rule that matches.")
+    out.append("struct PrefillTcRule { int sku, fmt, lo, hi; double tiles_below, blocks_from; int cfg; };")
     out.append("inline constexpr PrefillTcRule kPrefillTc[] = {")
-    out += [f"    {{{sku}, {fmt}, {lo}, {hi}, {below!r}, {cfg}}},"
-            for sku, (fmt, lo, hi, below, cfg) in rows_of("prefill_tc")]
+    out += [f"    {{{sku}, {fmt}, {lo}, {hi}, {below!r}, {frm!r}, {cfg}}},"
+            for sku, (fmt, lo, hi, below, frm, cfg) in rows_of("prefill_tc")]
     out.append("};")
     if sku_archs is None:
         sku_archs = [0] * len(skus)

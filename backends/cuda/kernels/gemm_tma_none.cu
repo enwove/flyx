@@ -7,6 +7,7 @@
 namespace flyx::cuda {
 
 bool gemm_tma_supported() { return false; }
+int gemm_tma_blocks(int, int) { std::abort(); }
 void gemm_tma(const bf16*, const bf16*, int, int, float*, int, int, bool, bf16*, cudaStream_t) { std::abort(); }
 
 }  // namespace flyx::cuda

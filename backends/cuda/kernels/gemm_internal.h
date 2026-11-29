@@ -15,10 +15,12 @@ void gemm_tc_staged(const bf16* W, const uint8_t* Q, const uint8_t* S, const flo
                     int M, bool accumulate, const Launch& L);
 
 // The bf16 prefill GEMM's TMA configuration (gemm_tma.cu; prefill_tc pipe = "tma"): whether it runs here (an sm_120
-// device of a build with sm_120a; such a device it cannot run on, a broken build or driver, stops the program), and
-// the GEMM on bf16 rows a [M][K] and bf16 weights W [N][K] (16-byte aligned, K % 8 == 0) into y [M][ldy] (=|+=), or
-// with glu the gate|up GEMM's SwiGLU rows [M][N / 2] (W's columns as glu_row): k_gemm_tc's bits.
+// device of a build with sm_120a; such a device it cannot run on, a broken build or driver, stops the program), the
+// blocks it launches for M rows and N columns (where it runs), and the GEMM on bf16 rows a [M][K] and bf16 weights
+// W [N][K] (16-byte aligned, K % 8 == 0) into y [M][ldy] (=|+=), or with glu the gate|up GEMM's SwiGLU rows
+// [M][N / 2] (W's columns as glu_row): k_gemm_tc's bits.
 bool gemm_tma_supported();
+int gemm_tma_blocks(int M, int N);
 void gemm_tma(const bf16* a, const bf16* W, int N, int K, float* y, int ldy, int M, bool accumulate, bf16* glu,
               cudaStream_t st);
 

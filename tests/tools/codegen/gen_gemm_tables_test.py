@@ -369,9 +369,9 @@ if text:
     cfg = {tuple(map(int, m.groups()[1:])): int(m.group(1))
            for m in re.finditer(r"X\((\d+), (\d+), (\d+), (\d+), (\d+), ([01])\)", text)}
     own = [r for r in tc if r[0] == "0"]
-    check(own == [["0", "0", "1", "128", "0.0", str(cfg[(64, 32, 2, 6, 0)])],
-                  ["0", "1", "1", str(INF), "0.5", str(cfg[(64, 32, 2, 2, 0)])],
-                  ["0", "-1", "1", str(INF), "0.0", str(cfg[(64, 128, 4, 2, 0)])]],
+    check(own == [["0", "0", "1", "128", "0.0", "0.0", str(cfg[(64, 32, 2, 6, 0)])],
+                  ["0", "1", "1", str(INF), "0.5", "0.0", str(cfg[(64, 32, 2, 2, 0)])],
+                  ["0", "-1", "1", str(INF), "0.0", "0.0", str(cfg[(64, 128, 4, 2, 0)])]],
           "the GPU's prefill rules in order, by format, rows and tiles per SM", own)
     check(any(r[0] == "-1" for r in tc), "the default prefill rules follow", tc)
     check((256, 128, 2, 4, 1) in cfg, "the TMA configuration is compiled", sorted(cfg))
@@ -382,8 +382,22 @@ check(text is not None, "a table of sm_120 names the TMA configuration for bf16 
 if text:
     tma = [m.group(1) for m in re.finditer(r"X\((\d+), 256, 128, 2, 4, 1\)", text)]
     own = [e for e in entries(text, "kPrefillTc") if e.startswith("{0,")]
-    check(len(tma) == 1 and own == [f"{{0, 0, 385, {INF}, 0.0, {tma[0]}}}", f"{{0, -1, 1, {INF}, 0.0, 0}}"],
+    check(len(tma) == 1 and own == [f"{{0, 0, 385, {INF}, 0.0, 0.0, {tma[0]}}}", f"{{0, -1, 1, {INF}, 0.0, 0.0, 0}}"],
           "its rule, then the cp.async rule for the rest", own)
+# By the blocks per SM a rule's configuration launches: the TMA one from 17 rows where its walk fills half the SMs,
+# a cp.async one with no rows (not the rule for the rest).
+TC_FILL = TC_TMA.replace("[385, ", "[17, ").replace('pipe = "tma"', 'pipe = "tma", sm_blocks_from = 0.5')
+TC_FROM = '{ format = "bf16", sm_blocks_from = 2, bm = 64, bn = 64, wn = 4, stages = 4 }'
+text, err = generate({"a": f'sku = "a"\narchitectures = ["12.0"]\n[rules]\nprefill_tc = [{TC_FILL}, {TC_FROM}, '
+                           f'{TC_REST}]\n'})
+check(text is not None, "prefill rules by the blocks per SM of their configuration generate", err)
+if text:
+    cfg = {tuple(map(int, m.groups()[1:])): int(m.group(1))
+           for m in re.finditer(r"X\((\d+), (\d+), (\d+), (\d+), (\d+), ([01])\)", text)}
+    own = [e for e in entries(text, "kPrefillTc") if e.startswith("{0,")]
+    check(own == [f"{{0, 0, 17, {INF}, 0.0, 0.5, {cfg[(256, 128, 2, 4, 1)]}}}",
+                  f"{{0, 0, 1, {INF}, 0.0, 2.0, {cfg[(64, 64, 4, 4, 0)]}}}", f"{{0, -1, 1, {INF}, 0.0, 0.0, 0}}"],
+          "their blocks per SM, and the rule for the rest after them", own)
 TC_TMA_ANY = TC_TMA.replace('format = "bf16", ', "")
 refusals = {
     "a MoE rule for every type in a configuration the other types do not compile": (
@@ -472,6 +486,12 @@ refusals = {
     "the TMA configuration as the rule for the rest": (
         'architectures = ["12.0"]\n[rules]\nprefill_tc = [{ format = "bf16", pipe = "tma", bm = 256, bn = 128, '
         f'wn = 2, stages = 4 }}, {TC_REST}]\n', "leaves the rest to a cp.async one"),
+    "prefill rules whose blocks per SM are not positive": (
+        f'[rules]\nprefill_tc = [{{ format = "bf16", sm_blocks_from = 0, bm = 64, bn = 32, wn = 2, stages = 6 }}, '
+        f'{TC_REST}]\n', "sm_blocks_from > 0"),
+    "prefill rules for bf16 whose last rule takes blocks per SM": (
+        '[rules]\nprefill_tc = [{ format = "nvfp4", bm = 64, bn = 32, wn = 2, stages = 2 }, '
+        '{ sm_blocks_from = 0.5, bm = 64, bn = 128, wn = 4, stages = 2 }]\n', "with a rule for the rest"),
     "a TMA tile that is not compiled": (
         f'architectures = ["12.0"]\n[rules]\nprefill_tc = [{TC_TMA.replace("stages = 4", "stages = 3")}, '
         f'{TC_REST}]\n', "compiled configuration"),
