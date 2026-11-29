@@ -472,7 +472,9 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
   f.w_gu = L.lin_stack_quant({b.gate, b.up}, dq, &rows);
   expect(rows == 2 * f.inter, "MLP gate|up rows do not match its dimensions");
   f.w_down = L.lin_quant(b.down, dq);
-  expect(b.act == FLYX_MLP_SILU || b.act == FLYX_MLP_GELU_TANH, "an MLP block's activation is not known");
+  // an MLP's activation: a flyx_moe_act without parameters (an MoE block holds SITU's and SWIGLU_OAI's)
+  expect(b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_GELU_TANH,
+         "an MLP block's activation is not SwiGLU or GELU (tanh)");
   f.act = b.act;
   if (b.has_post_norm) f.post_norm = norm(L, b.post_norm);
   if (b.has_out_scale) {

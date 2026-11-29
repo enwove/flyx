@@ -700,11 +700,6 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
 void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R, const Vec* pli = nullptr) {
   const int H = B.hidden, I = B.inter;
   Vec h(H), g(I), u(I), y(H);
-  auto act = [&](double v) {
-    if (B.act == FLYX_MLP_GELU_TANH) return flyx::ops::gelu_tanh(v);
-    if (B.act == FLYX_MLP_SILU) return silu(v);
-    throw std::runtime_error("unknown MLP activation");
-  };
   int P = 0, W = 0;
   if (B.has_per_layer) {
     const auto& q = M->block(B.per_layer_input).per_layer_input;
@@ -721,7 +716,7 @@ void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R, const Vec
     lin(M, B.up, h.data(), 1, H, I, u.data(), R);
     lora(M, B.lora[0], h.data(), 1, H, I, g.data());
     lora(M, B.lora[1], h.data(), 1, H, I, u.data());
-    for (int i = 0; i < I; ++i) g[i] = act(g[i]) * u[i];
+    for (int i = 0; i < I; ++i) g[i] = flyx::ops::glu_act(B.act, g[i]) * u[i];
     // NVFP4 inputs in a pass: the engine's gate|up GEMM leaves its SwiGLU rows in bf16 (as vLLM's and SGLang's)
     if (R > FLYX_MAX_ROWS && M->a4.count(M->w(B.down)))
       for (int i = 0; i < I; ++i) g[i] = flyx::ops::round_bf16(g[i]);
@@ -732,7 +727,7 @@ void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R, const Vec
     if (B.has_per_layer) {
       const double* pr = &(*pli)[size_t(r) * size_t(W) + size_t(B.per_layer_index) * size_t(P)];
       lin(M, B.per_layer_gate, xr, 1, H, P, pg.data(), R);
-      for (int k = 0; k < P; ++k) pg[size_t(k)] = act(pg[size_t(k)]) * pr[k];
+      for (int k = 0; k < P; ++k) pg[size_t(k)] = flyx::ops::glu_act(B.act, pg[size_t(k)]) * pr[k];
       lin(M, B.per_layer_proj, pg.data(), 1, P, H, y.data(), R);
       norm(M, B.per_layer_norm, y.data(), H, y.data());
       for (int c = 0; c < H; ++c) xr[c] = residual_add(M, R, xr[c], y[c]);
@@ -1007,17 +1002,15 @@ void moe_ffn(RefSeq* s, const flyx_moe_block& B, bool verify) {
     for (int r = 0; r < R; ++r) norm(M, B.post_norm, &moe_out[size_t(r) * H], H, &moe_out[size_t(r) * H]);
   if (B.has_mlp) {  // the MLP beside the experts, on the same rows: its own norms, its output added to theirs
     const flyx_mlp_block& F = M->block(B.mlp).mlp;
-    if (F.hidden != H || F.act != FLYX_MLP_GELU_TANH && F.act != FLYX_MLP_SILU)
-      throw std::runtime_error("an MoE block's MLP beside its experts of another width or activation");
+    if (M->block(B.mlp).kind != FLYX_BLOCK_MLP || F.hidden != H)
+      throw std::runtime_error("an MoE block's MLP beside its experts: not an MLP block of its width");
     const int Is = F.inter;
     Vec hs(H), g(Is), u(Is), y(H);
     for (int r = 0; r < R; ++r) {
       norm(M, F.norm, cur.data() + size_t(r) * size_t(H), H, hs.data());
       lin(M, F.gate, hs.data(), 1, H, Is, g.data(), R);
       lin(M, F.up, hs.data(), 1, H, Is, u.data(), R);
-      for (int i = 0; i < Is; ++i)
-        g[size_t(i)] = (F.act == FLYX_MLP_GELU_TANH ? flyx::ops::gelu_tanh(g[size_t(i)]) : silu(g[size_t(i)])) *
-                       u[size_t(i)];
+      for (int i = 0; i < Is; ++i) g[size_t(i)] = flyx::ops::glu_act(F.act, g[size_t(i)]) * u[size_t(i)];
       lin(M, F.down, g.data(), 1, Is, H, y.data(), R);
       if (F.has_post_norm) norm(M, F.post_norm, y.data(), H, y.data());
       for (int c = 0; c < H; ++c) moe_out[size_t(r) * H + c] += y[size_t(c)];
@@ -2456,6 +2449,9 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         throw std::runtime_error("block kind " + std::to_string(k) + ": not implemented by cpu_ref");
       if (k == FLYX_BLOCK_ATTN && b.attn.kv_shared && (b.attn.k >= 0 || b.attn.v >= 0 || b.attn.v_from_k))
         throw std::runtime_error("an attention block reading another's K/V with a k or v projection of its own");
+      // an MLP's activation: a flyx_moe_act without parameters (an MoE block holds SITU's and SWIGLU_OAI's)
+      if (k == FLYX_BLOCK_MLP && b.mlp.act != FLYX_MOE_SWIGLU && b.mlp.act != FLYX_MOE_GELU_TANH)
+        throw std::runtime_error("an MLP block's activation is not SwiGLU or GELU (tanh)");
       if (k == FLYX_BLOCK_GEMMA4_MTP) {
         const auto& g = b.gemma4_mtp;
         if (g.target_hidden != desc->hidden || g.layers < 1 ||

@@ -391,8 +391,8 @@ void test_gemm_glu(int M, int I, int K) {
   float *dy = dev<float>(size_t(M) * N), *dz1 = dev<float>(size_t(M) * H), *dz2 = dev<float>(size_t(M) * H);
   const size_t n = size_t(M) * I;
   auto run = [&](const char* what0, bool fp4, int cfg, const Launch& L0) {
-    for (int act : {0, 1}) {  // SiLU, GELU's tanh form (Gemma's): Launch::glu_act
-      const std::string what = std::string(what0) + (act ? ", GELU" : "");
+    for (const int act : {FLYX_MOE_SWIGLU, FLYX_MOE_GELU_TANH}) {
+      const std::string what = std::string(what0) + (act == FLYX_MOE_GELU_TANH ? ", GELU" : "");
       Launch L = L0;
       L.glu_act = act;
       stage();

@@ -70,15 +70,16 @@ void glu_act_case() {
   const Vec gu = randv(size_t(rows) * ld, 3.0);
   float* dgu = up(gu);
   float* dout = dev<float>(size_t(rows) * I);
-  for (const int act : {0, 1}) {
+  for (const int act : {FLYX_MOE_SWIGLU, FLYX_MOE_GELU_TANH}) {
     Vec want(size_t(rows) * I);
     for (int r = 0; r < rows; ++r)
       for (int i = 0; i < I; ++i) {
         const double g = float(gu[size_t(r) * ld + i]), u = float(gu[size_t(r) * ld + I + i]);
-        want[size_t(r) * I + i] = (act ? ops::gelu_tanh(g) : ops::silu(g)) * u;
+        want[size_t(r) * I + i] = ops::glu_act(act, g) * u;
       }
     swiglu(dgu, ld, I, dout, I, rows, 0, act);
-    expect(act ? "GELU (tanh) gated rows" : "SiLU gated rows", down(dout, want.size()), want, 2e-6);
+    expect(act == FLYX_MOE_GELU_TANH ? "GELU (tanh) gated rows" : "SiLU gated rows", down(dout, want.size()), want,
+           2e-6);
   }
   CK(cudaFree(dgu));
   CK(cudaFree(dout));
@@ -232,17 +233,18 @@ void per_layer_gate_case() {
   const int rows = 6, dim = 256, ldg = 300, ldp = 1024;
   seed("gemma4_per_layer_gate", rows, dim);
   const Vec g = randv(size_t(rows) * ldg, 4.0), p = randv(size_t(rows) * ldp, 2.0);
-  for (const int act : {FLYX_MLP_GELU_TANH, FLYX_MLP_SILU}) {
+  for (const int act : {FLYX_MOE_GELU_TANH, FLYX_MOE_SWIGLU}) {
     Vec want(g.size());
     for (size_t i = 0; i < g.size(); ++i) want[i] = float(g[i]);
     for (int r = 0; r < rows; ++r)
       for (int k = 0; k < dim; ++k) {
         const double v = float(g[size_t(r) * ldg + k]);
-        want[size_t(r) * ldg + k] = (act ? ops::gelu_tanh(v) : ops::silu(v)) * float(p[size_t(r) * ldp + k]);
+        want[size_t(r) * ldg + k] = ops::glu_act(act, v) * float(p[size_t(r) * ldp + k]);
       }
     float *dg = up(g), *dp = up(p);
     per_layer_gate(dg, ldg, dp, ldp, dim, act, rows, 0);
-    expect(std::string("per_layer_gate ") + (act ? "GELU (tanh)" : "SiLU") + ", the columns past dim kept",
+    expect(std::string("per_layer_gate ") + (act == FLYX_MOE_GELU_TANH ? "GELU (tanh)" : "SiLU") +
+               ", the columns past dim kept",
            down(dg, want.size()), want, 1e-5);
     CK(cudaFree(dg));
     CK(cudaFree(dp));

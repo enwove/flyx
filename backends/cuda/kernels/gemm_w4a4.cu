@@ -326,7 +326,7 @@ struct Params {
   float* amax;  // GLU: each row's largest |stored value|, raised atomically (zeroed by the caller)
   bf16* y16;    // non-null: the product rounded to bf16 there [M][ldy] instead of y (no accumulation)
   int ldy, M, N, I, K, tok_tiles, accumulate;
-  int act;      // GLU: the gate's activation (flyx_mlp_act)
+  int act;      // GLU: the gate's activation (gemm_w4a4's glu_act)
 };
 
 struct alignas(128) Shared {

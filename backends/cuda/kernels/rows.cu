@@ -363,7 +363,8 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
 // grid (ceil(rows / RT), pairs / 256): RT rows a block (an adapter's b rows read once for them, from L1 after), one
 // pair of values a thread a row.
 template <int G = 0, int RT = 1>
-__global__ void k_swiglu(const float* gu, int ld, int I, Out o, int ld_out, int rows, LoraGlu lg = {}, int act = 0) {
+__global__ void k_swiglu(const float* gu, int ld, int I, Out o, int ld_out, int rows, LoraGlu lg = {},
+                         int act = FLYX_MOE_SWIGLU) {
   pdl_trigger();
   const int i = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
   if (i >= I) return;
@@ -418,7 +419,7 @@ __global__ void __launch_bounds__(512, 2) k_per_layer_inputs(const float* y, int
   for (int i = threadIdx.x + kNormCache * 512; i < dim; i += 512) put(i, rms_value<true>(yr[i], inv, offset, w[i]));
 }
 
-// g = act(g) * p, dim values a row (Gemma 4's per-layer gate; act flyx_mlp_act)
+// g = act(g) * p, dim values a row (Gemma 4's per-layer gate; act as swiglu's)
 __global__ void k_per_layer_gate(float* g, int ldg, const float* p, int ldp, int dim, int act) {
   pdl_trigger();
   float* gr = g + size_t(blockIdx.y) * ldg;
@@ -559,7 +560,8 @@ void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, boo
     k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, L.st>>>(gu, ld, I, o, I, rows, LoraGlu{}, act);
     return;
   }
-  if (act) throw std::logic_error("swiglu_split: an adapter's products beside another activation than SiLU");
+  if (act != FLYX_MOE_SWIGLU)
+    throw std::logic_error("swiglu_split: an adapter's products beside another activation than SiLU");
   if (lora.rank % 8 || lora.ldu % 4 || reinterpret_cast<uintptr_t>(lora.u) % 16)
     throw std::logic_error("swiglu_split: an adapter's rank no multiple of 8, or u rows not on 16 bytes");
   // a round's rows a block each; a prefill pass's 16 a block (b's rows reused from L1)

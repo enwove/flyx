@@ -468,19 +468,16 @@ typedef struct {
   int32_t body_only, out_gate_act;     /* output gate: 0 SiLU, 1 sigmoid. The convolution always uses SiLU. */
 } flyx_gdn_block;
 
-/* The activation of an MLP block's gate rows (ABI 63).  SILU: silu(gate) * up.  GELU_TANH: gelu(gate) * up, GELU's
- * tanh approximation (Gemma's gelu_pytorch_tanh).  ops/activation/ref.h. */
-typedef enum { FLYX_MLP_SILU = 0, FLYX_MLP_GELU_TANH = 1 } flyx_mlp_act;
-
 /* x += down(act(gate(h)) * up(h)), h = norm(x). */
 typedef struct {
   int32_t hidden, inter;
   flyx_norm norm;
   int32_t gate, up, down;
   flyx_lora lora[3];                   /* ABI 43: on gate, up and down, as an attention block's */
-  /* ABI 63 (Gemma 4): act (flyx_mlp_act); has_post_norm 1: x += post_norm(down(...)) instead of x += down(...);
-   * has_out_scale 1: then x *= out_scale ([1], Gemma's layer_scalar: the whole residual, after the add).  Zero, as a
-   * block built zeroed has: SiLU, neither. */
+  /* ABI 63 (Gemma 4): act, a flyx_moe_act: FLYX_MOE_SWIGLU (silu(gate) * up) or FLYX_MOE_GELU_TANH (gelu_tanh(gate)
+   * * up, Gemma's gelu_pytorch_tanh); the backends refuse the others here, whose parameters an MoE block holds;
+   * has_post_norm 1: x += post_norm(down(...)) instead of x += down(...); has_out_scale 1: then x *= out_scale ([1],
+   * Gemma's layer_scalar: the whole residual, after the add).  Zero, as a block built zeroed has: SwiGLU, neither. */
   int32_t act;
   int32_t has_post_norm;
   flyx_norm post_norm;
@@ -854,10 +851,10 @@ typedef struct {
   int32_t kv, sconv;                   /* state indices: FLYX_STATE_KV and FLYX_STATE_SHORTCONV */
 } flyx_rel_attn_block;
 
-/* An expert's activation on its gate and up rows (ABI 61).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's
- * (situ_beta, situ_linear_beta).  SWIGLU_OAI (gpt-oss): g = min(gate, act_limit), u = clamp(up, -act_limit,
- * act_limit), (u + 1) * g * sigmoid(act_alpha * g).  GELU_TANH (ABI 63, Gemma 4): gelu_tanh(gate) * up.
- * ops/activation/ref.h. */
+/* An expert's activation on its gate and up rows (ABI 61), and an MLP block's (ABI 63: SWIGLU or GELU_TANH,
+ * flyx_mlp_block.act).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's (situ_beta, situ_linear_beta).  SWIGLU_OAI
+ * (gpt-oss): g = min(gate, act_limit), u = clamp(up, -act_limit, act_limit), (u + 1) * g * sigmoid(act_alpha * g).
+ * GELU_TANH (ABI 63, Gemma 4): gelu_tanh(gate) * up.  ops/activation/ref.h. */
 typedef enum { FLYX_MOE_SWIGLU = 0, FLYX_MOE_SITU = 1, FLYX_MOE_SWIGLU_OAI = 2, FLYX_MOE_GELU_TANH = 3 } flyx_moe_act;
 
 /* Sparse Mixture-of-Experts block (ABI 45): optional depth-residual mix and cross-pass FFN controller,

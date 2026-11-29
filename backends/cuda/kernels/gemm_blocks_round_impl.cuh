@@ -212,7 +212,7 @@ struct RoundGluArgs {
   const float* gu = nullptr;  // null: no SwiGLU
   int ld = 0, I = 0, col0 = 0;
   Out o{nullptr, nullptr, nullptr, nullptr};
-  int act = 0;  // the gate's activation (flyx_mlp_act)
+  int act = FLYX_MOE_SWIGLU;  // the gate's activation (RoundGlu::act)
 };
 
 // The launch's column of a SwiGLU's group g whose j-th column (0..63: 32 of gate, then 32 of up; the up run alone:
@@ -380,8 +380,9 @@ __device__ __forceinline__ void round_windows(const Tables& T, const typename F:
 // The columns of a round's gate|up GEMM that also writes its SwiGLU (k_round_blocks_q8, GLU): block b takes the groups of
 // 32 outputs b, b + gridDim.x, ..., a group's 64 columns (32 of gate, then 32 of up; the up run alone: its 32) NW C a
 // pass, each warp C of them as ever (the same sums, into y), and their sums also in shared memory; once the block's
-// warps are done with a group (a barrier), one warp (the group's turn) writes silu(gate) * up in 8 bits, the gate's
-// from shared memory or, the up run alone, from y.  No warp waits on another block: a group's columns are one block's.
+// warps are done with a group (a barrier), one warp (the group's turn) writes act(gate) * up (RoundGluArgs::act) in
+// 8 bits, the gate's from shared memory or, the up run alone, from y.  No warp waits on another block: a group's
+// columns are one block's.
 template <class F, int R, int C, int U, int NW>
 __device__ __forceinline__ void round_glu(const Tables& T, const typename F::Local& local, const int8_t* a,
                                           const float* da, const float* sa, int K, int units, int rows,

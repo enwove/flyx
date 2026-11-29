@@ -170,9 +170,10 @@ struct MlpBlock {
   Norm norm;
   Lin w_gu, w_down;
   Adapters lora;               // its own adapters on gate, up and down
-  // Gemma 4 (ABI 63): the activation (flyx_mlp_act), post_norm (w null: none) on down's output before the add, and
-  // out_scale ([1] on the device, null: none) multiplying the residual after it.
-  int act = 0;
+  // Gemma 4 (ABI 63): the activation (a flyx_moe_act: FLYX_MOE_SWIGLU or FLYX_MOE_GELU_TANH), post_norm (w null:
+  // none) on down's output before the add, and out_scale ([1] on the device, null: none) multiplying the residual
+  // after it.
+  int act = FLYX_MOE_SWIGLU;
   Norm post_norm;
   const float* out_scale = nullptr;
   // Gemma 4's E2B / E4B (ABI 63): after the residual add, x += pl_norm(w_pl_proj(act(w_pl_gate(x)) * pli)), pli
@@ -180,7 +181,9 @@ struct MlpBlock {
   int per_layer = -1, per_layer_dim = 0;
   Lin w_pl_gate, w_pl_proj;
   Norm pl_norm;
-  bool plain() const { return act == 0 && !post_norm.w && !out_scale && per_layer < 0; }  // SwiGLU added as it is
+  bool plain() const {  // SwiGLU added as it is
+    return act == FLYX_MOE_SWIGLU && !post_norm.w && !out_scale && per_layer < 0;
+  }
 };
 
 // Every layer's input of its own (ABI 63, Gemma 4's E2B / E4B), into RowBufs::pli: its table's rows (as an

@@ -821,7 +821,7 @@ void test_blocks_round_glu() {
     const std::string tag = std::string(bg.name) + (n == 1 ? " gate|up: " : std::string(" gate, ") + bu.name + " up: ");
     bool same = true;
     int ran = 0, engine = 0;
-    for (int act : {0, 1})  // SiLU, GELU's tanh form (Gemma's)
+    for (const int act : {FLYX_MOE_SWIGLU, FLYX_MOE_GELU_TANH})
     for (int rows : {1, 2, 3, 4}) {
       start(rows);
       gemm_blocks_staged_runs(W, n, K, dy, ld, rows, false, TL);

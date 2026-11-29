@@ -366,7 +366,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     layers_.push_back(attn_of[i]);
     const int mlp = T.mlp_block(p, H, l.inter, 0.0, c.eps, n);
     flyx_mlp_block& f = T.blocks[size_t(mlp)].mlp;
-    f.act = FLYX_MLP_GELU_TANH;
+    f.act = FLYX_MOE_GELU_TANH;
     f.has_post_norm = 1;
     if (P) {  // Hugging Face's per_layer_input_gate, per_layer_projection and post_per_layer_input_norm
       f.has_per_layer = 1;

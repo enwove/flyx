@@ -230,7 +230,7 @@ struct TcSmem {
 // of 64 x 32) is used; WN = 2 (64 x 64) measured the same and needs 166
 // registers instead of 122, which would cost the second block per SM.
 // GLU: W is a gate|up weight and the N = 2 I columns follow glu_row (device.cuh);
-// the epilogue writes glu [M][I] = bf16(act(g) u) instead of y (act: glu_act, flyx_mlp_act).
+// the epilogue writes glu [M][I] = bf16(act(g) u) instead of y (act: Launch::glu_act, device.cuh glu_act).
 // GRP: experts' GEMMs (bf16 weights [n_experts][N][K]), a block a task of grp (blockIdx.x; up to BM of one expert's
 // pairs): its rows of A gathered (a pair's row: the pair, or the pair's token for the gate|up input), its outputs
 // scattered to the pairs' rows of y, times the expert's scale.  A row's sums are the same MMAs as ungrouped.
@@ -649,7 +649,7 @@ int tc_auto_config(int M, int N, int K) {
   return 0;
 }
 
-// glu non-null: the gate|up GEMM with SwiGLU in its epilogue (N = 2 I columns, glu [M][I]).
+// glu non-null: the gate|up GEMM with the gate's activation act in its epilogue (N = 2 I columns, glu [M][I]).
 // cfg: one of kTcConfigs, -1 = tc_auto_config.
 template <bool FP4, bool GLU>
 void launch_tc_glu(int cfg, const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N,

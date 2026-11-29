@@ -265,7 +265,7 @@ int build_assistant(Tables& T, const ModelFile& file, int comp, const AssistantT
     if (T.attn_block(p, a, n) != first + 2 * i) throw std::logic_error("Gemma 4 assistant: its blocks not in turn");
     const int mlp = T.mlp_block(p, H, c.inter, 0.0, c.eps, n);
     flyx_mlp_block& f = T.blocks[size_t(mlp)].mlp;
-    f.act = FLYX_MLP_GELU_TANH;
+    f.act = FLYX_MOE_GELU_TANH;
     f.has_post_norm = 1;
     f.post_norm = T.norm(n(p + "mlp.post_norm"), H, 0.0, c.eps);
     f.has_out_scale = 1;

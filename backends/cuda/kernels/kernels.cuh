@@ -281,11 +281,11 @@ Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_part
 Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
                    size_t planes_at = kPlanesStaged);
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
-// silu(gate) * up in 8 bits in its scratch (Scratch::q8_glu), the bits swiglu_split(..., q8) gives.
+// act(gate) * up in 8 bits in its scratch (Scratch::q8_glu), the bits swiglu_split(..., q8) gives with that act.
 struct RoundGlu {
   const float* gu;
   int ld, I;
-  int act = 0;  // the gate's activation (flyx_mlp_act: 0 SiLU, 1 GELU's tanh form)
+  int act = FLYX_MOE_SWIGLU;  // the gate's activation, as swiglu's
 };
 // A second stream a launch may fork work onto and join back from (a round's narrow GEMMs of a stack beside its wide
 // one, gemm_blocks_staged_runs; a captured round's graph runs them as parallel branches), with its two events.
@@ -305,7 +305,7 @@ struct Launch {
   const KernelOptions* opt = nullptr;
   const RoundGlu* glu = nullptr;
   const SideStream* side = nullptr;
-  int glu_act = 0;  // a gate|up GEMM's epilogue activation (gemm_glu_staged; flyx_mlp_act)
+  int glu_act = FLYX_MOE_SWIGLU;  // a gate|up GEMM's epilogue activation (gemm_glu_staged), as swiglu's
   // A round's rows (a sequence's own buffers): every row the bits of the 1..16-row kernels however many rows there
   // are (a wide lookup round's up to FLYX_MAX_WIDE_ROWS), never the prefill kernels'.
   bool round_rows = false;
@@ -1286,8 +1286,10 @@ void strata_probe_fill(void* dst, size_t count, ProbeValues type, uint32_t seed,
 // the work queued behind it runs back to back once the host has queued all of it.
 void strata_probe_gate(const int* open, cudaStream_t st);
 
-// out = act(a) * b, a and b are column blocks of the same rows (act: flyx_mlp_act, 0 SiLU, 1 GELU's tanh form).
-void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st, int act = 0);
+// out = act(a) * b, a and b are column blocks of the same rows (act: an MLP block's, flyx_moe_act FLYX_MOE_SWIGLU
+// for SiLU or FLYX_MOE_GELU_TANH for GELU's tanh form; device.cuh glu_act).
+void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st,
+            int act = FLYX_MOE_SWIGLU);
 // x = (x + rmsnorm(y) (offset + w)) * scale (scale null: 1; on the device), n values of each of `rows` rows: a norm
 // after a projection, before the residual add (Gemma's), and its layer scalar.
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
@@ -1304,7 +1306,7 @@ void per_layer_inputs(const float* y, int ldy, float* pli, int ldp, int layers, 
 void cluster_candidates(const int* clusters, int top_k, const int* order, int per, int* cand, cudaStream_t st);
 void gather_logits(const bf16* W, int H, const int* rows, int n, const float* x, float* out, cudaStream_t st);
 void map_ids(const int* pos, const int* ids, int n, int* out, cudaStream_t st);
-// g = act(g) * p, dim values a row (act flyx_mlp_act): an MLP's per-layer gate over its layer's input.
+// g = act(g) * p, dim values a row (act as swiglu's): an MLP's per-layer gate over its layer's input.
 void per_layer_gate(float* g, int ldg, const float* p, int ldp, int dim, int act, int rows, cudaStream_t st);
 // Each of n values of `rows` rows x [rows][ld] rounded to bf16 in place (the generic regions' rows where a fused
 // producer keeps bf16 ones: prefill_rows_bf16, layers.cpp); add_rows_bf16: x + y first, the float32 sum rounded
@@ -1755,7 +1757,7 @@ struct LoraGlu {
   float scale = 1.f;
 };
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8 = false, float* also = nullptr,
-                  const LoraGlu& lora = {}, int act = 0);  // act: flyx_mlp_act (as swiglu)
+                  const LoraGlu& lora = {}, int act = FLYX_MOE_SWIGLU);  // act: as swiglu's
 void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8 = false);
 void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
@@ -1807,9 +1809,9 @@ void lora_up_rows(const float* u, int ldu, int rank, float scale, const LoraUp& 
                   const Launch& L);
 void gemm_fp4_presplit(const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y, int ldy, int rows,
                        bool accumulate, const Launch& L);
-// A prefill MLP's gate|up GEMM with SwiGLU in its epilogue (rows > 16, I % 8 == 0): the
+// A prefill MLP's gate|up GEMM with the gate's activation in its epilogue (rows > 16, I % 8 == 0): the
 // bf16 rows a fused producer left in the scratch times W [2 I, K] (gate rows, then up;
-// bf16 W, or NVFP4 Q/S/RS) -> scratch glu [rows][I] = bf16(silu(g) u).  Same bits as the
+// bf16 W, or NVFP4 Q/S/RS) -> scratch glu [rows][I] = bf16(act(g) u), act Launch::glu_act.  Same bits as the
 // GEMM into float32 followed by swiglu_split; W4A4 under KernelOptions::prefill_fp4 as
 // gemm_fp4_presplit.  cfg: a k_gemm_tc configuration (tests), -1 the default.  Then
 // gemm_on_glu: the next GEMM (the down projection) on those rows, NVFP4 inputs rounded from them where its own
@@ -1836,15 +1838,15 @@ void quantize_rows_nvfp4_bf16(const bf16* x, int ldx, int M, int K, const float*
 // cfg: a tile configuration (0: 128 x 128, 4 stages; 1: 128 x 256, 3; 2: 128 x 128, 2; 3: 128 x 128, 2 stages of 256
 // values of K, where K % 256 == 0, else 2; 4: 256 x 128 on a warp-specialized TMA pipeline, where K % 256 == 0, else
 // 3's rule), all the same bits; -1: 4 where K % 256 == 0, else 2.
-// glu non-null: W is a gate|up weight [N = 2 I, K], glu [M][I] = bf16(silu(g) u) and glu_amax [M] each row's
-// largest |stored value| (gemm_glu_staged; quantize_rows_nvfp4_bf16 rounds them for the down projection, as vLLM's
-// and SGLang's bf16 SwiGLU rows are rounded), y unused.  y16 non-null (a plain product): the product, or with
+// glu non-null: W is a gate|up weight [N = 2 I, K], glu [M][I] = bf16(act(g) u), act glu_act, and glu_amax [M] each
+// row's largest |stored value| (gemm_glu_staged; quantize_rows_nvfp4_bf16 rounds them for the down projection, as
+// vLLM's and SGLang's bf16 SwiGLU rows are rounded), y unused.  y16 non-null (a plain product): the product, or with
 // accumulate the float32 sum of y16's value and the product, rounded once to bf16 into y16 [M][ldy] instead of y
 // (prefill rows vLLM and SGLang hold in bf16: projections, the residual).
 void gemm_w4a4(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint8_t* Q, const uint8_t* S,
                const float* RS, int N, int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st,
                int cfg = -1, bf16* glu = nullptr, float* glu_amax = nullptr, bf16* y16 = nullptr,
-               int glu_act = 0);  // glu_act: the gate's activation (flyx_mlp_act)
+               int glu_act = FLYX_MOE_SWIGLU);  // glu_act: the gate's activation, as swiglu's
 
 // ---- Device-side intra-round confidence stopping (CUDA conditional graphs) ----
 struct DevStopState {
