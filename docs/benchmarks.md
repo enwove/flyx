@@ -446,47 +446,53 @@ the end-to-end throughput (every new token over the wall time, time to the first
 
 | concurrency 1 | flyx T = 0 | SGLang T = 0 | flyx T = 0.7 | SGLang T = 0.7 | flyx T = 1 | SGLang T = 1 |
 |---|---:|---:|---:|---:|---:|---:|
-| chat (24) | **93.0** | 89.6 | **84.1** | 83.3 | **79.7** | 78.6 |
-| GSM8K | **155.7** | 148.1 | **151.4** | 141.9 | **142.1** | 133.6 |
-| HumanEval | **267.0** | 206.4 | **253.6** | 204.0 | **242.4** | 183.3 |
-| MATH-500 | **145.4** | 136.4 | **142.8** | 130.5 | **130.1** | 123.6 |
-| MBPP | **157.0** | 147.9 | **142.7** | 139.0 | **136.2** | 133.4 |
-| MT-Bench | **85.4** | 79.9 | **80.0** | 76.4 | 74.0 | **74.4** |
-| all 174 | **128.2** | 119.6 | **121.3** | 113.9 | **113.3** | 108.7 |
-| throughput | **124.4** | 116.4 | **117.9** | 111.0 | **110.3** | 106.1 |
+| chat (24) | **95.4** | 89.6 | **87.1** | 83.3 | **81.6** | 78.6 |
+| GSM8K | **160.4** | 148.1 | **155.1** | 141.9 | **147.9** | 133.6 |
+| HumanEval | **281.3** | 206.4 | **265.7** | 204.0 | **254.2** | 183.3 |
+| MATH-500 | **150.5** | 136.4 | **145.9** | 130.5 | **133.4** | 123.6 |
+| MBPP | **161.3** | 147.9 | **146.8** | 139.0 | **139.8** | 133.4 |
+| MT-Bench | **88.0** | 79.9 | **82.0** | 76.4 | **75.7** | 74.4 |
+| all 174 | **132.3** | 119.6 | **124.8** | 113.9 | **116.5** | 108.7 |
+| throughput | **128.8** | 116.4 | **121.6** | 111.0 | **113.7** | 106.1 |
 
 Eight requests at a time (`--sessions 8`; SGLang's measured recipe, its quickstart one 543.5, 516.4 and 493.8):
 throughput, every new token over the wall time of the 174 requests.
 
 | concurrency 8 | flyx | SGLang |
 |---|---:|---:|
-| T = 0 | 443.6 | **594.2** |
-| T = 0.7 | 411.3 | **559.7** |
-| T = 1 | 375.5 | **543.3** |
+| T = 0 | 551.8 | **594.2** |
+| T = 0.7 | 509.4 | **559.7** |
+| T = 1 | 455.0 | **543.3** |
 
 Greedy, every flyx reply is its plain decoding's, alone and eight at a time. flyx's drafts are NVFP4
 (`draft_weights=auto` beside a BF16 target; `exact`, its bf16 weights, 9% slower one at a time on chat and MT-Bench,
-`q8` 3%), its rounds chosen by cost and acceptance among the drafter's chains of 1 to 15, its trees of 15 drafts (a
-beam of 4 for 10 steps, best first greedy; sampled, the candidates scored by how likely each is the target's choice,
-[tree verification](design/tree-verification.md)) and prompt-lookup rounds; eight sessions' rounds are batched up to 64
-rows (`wide`), the chains drafted in lockstep, trees alone, a session past the first adding what the engine timed at
-load (0.67 ms). Its 9..16-row GEMMs over K of 15360 and more split a column tile's chunks among four blocks (the mlp
-down at 16 rows 1346 GB/s against 1206), its GEMMs of 17..64 rows take 32 columns a block (the gate|up at 64 rows 1009
-GB/s against 696 with the RTX 5090's rules), and its prefill GEMMs of up to 160 rows take a 6-stage pipeline (a chat
-prompt's prefill about 50 ms).
+`q8` 3%), its rounds chosen by cost and acceptance among the drafter's chains of 1 to 15, its trees of 15 drafts (a beam
+of 4 for 10 steps, best first greedy; sampled, the candidates scored by how likely each is the target's choice, [tree
+verification](design/tree-verification.md)) and prompt-lookup rounds; eight sessions' rounds are batched up to 64 rows
+(`wide`; in batches of 16 rows, `wide=0`, 315.4 tok/s at T = 0), the chains drafted in lockstep, trees alone, a session
+past the first adding what the engine timed at load (0.11 and 0.25 ms in two loads): each session's GDN mixer and
+attention, and each lockstep draft step's own kernels, one launch for all the sessions (`seq_batch`), the head over all
+the batch's rows at once (the certified head greedy, its W12 copy sampled), the GEMMs of 17..64 rows on the bf16 rows
+their fused producers write where they have them. Its bf16 GEMMs of rounds take their inputs rounded once to bf16
+(against three bf16 parts: KL 0.00010, GSM8K 95.22% against 95.15%, [numerics](design/numerics.md)), its head three bf16
+parts at every row count; most of its GEMMs of 5120 columns split a column tile's chunks among four blocks at 9..16 rows
+(the mlp down from 5 rows: 1365 GB/s at 16), its GEMMs of 17..64 rows read each span of weights once for up to four
+tiles of 16 rows (the gate|up at 64 rows 1316 GB/s), and its prefill GEMMs on bf16 weights a TMA pipeline of 256 x 128
+tiles (`k_gemm_tma`, `sm_120a`) where its blocks fill the SMs, else cp.async tiles of 64 rows (a chat prompt's first
+token after about 47 ms).
 
 #### 200,000-token prompts
 
 Four chat prompts of up to 200,000 tokens with the chat template (`bench/prompts/make_long_chat_prompts.py --rev
 86360f0`, MD5 `9bae93700eb1cec1a8629333ab30ed9a`, 199,985 to 199,998 tokens: flyx's C++ and CUDA sources with a
 passphrase at half depth and an ISO 8601 parser to write, its backend's sources with four codes and the files to
-explain, its Python sources with a passphrase and a file to repeat with docstrings, War and Peace with a phrase at
-three quarters and a summary chapter by chapter), one at a time, up to 512 new tokens, the first prompt once untimed
-first. Every timed question starts `[run c1 tT] ` and the untimed one `[warm c1 tT] ` (`--tag`), so neither engine's
-prefix cache serves a timed prompt. flyx runs one session, its K/V binary16 on the GPU (SGLang's: bf16), in passes of
-4096 rows; SGLang one request (`--max-running-requests 1 --max-mamba-cache-size 6 --skip-server-warmup`, the measured
-recipe with `--cuda-graph-max-bs-decode 1 --mem-fraction-static 0.86`, the quickstart's with
-`--mem-fraction-static 0.9`).
+explain, its Python sources with a passphrase and a file to repeat with docstrings, War and Peace with a phrase at three
+quarters and a summary chapter by chapter), one at a time, up to 512 new tokens, the first prompt once untimed first.
+Every timed question starts `[run c1 tT] ` and the untimed one `[warm c1 tT] ` (`--tag`), so neither engine's prefix
+cache serves a timed prompt. flyx runs one session, its K/V binary16 on the GPU (SGLang's: bf16), in passes of 3968 rows
+(`--prefill-chunk 4096` and the table's `[[prefill_rows]]` rule, every row the bits passes of 4096 give it); SGLang one
+request (`--max-running-requests 1 --max-mamba-cache-size 6 --skip-server-warmup`, the measured recipe with
+`--cuda-graph-max-bs-decode 1 --mem-fraction-static 0.86`, the quickstart's with `--mem-fraction-static 0.9`).
 
 ```sh
 flyx serve q38-e4.flyx --port 8080 --no-browser --ctx 204800 --presence-penalty 0 --drafter eagle4 --sessions 1 \
@@ -497,24 +503,26 @@ python -I bench/ab/chat_bench.py --url URL --temp T --max-new 512 --warm-first 1
   long200k.jsonl
 ```
 
-Decode `tok/s` per request as above; the time to the first token, the mean of the four; the throughput, every new
-token (2048) over the wall time. SGLang's better recipe a row: the quickstart's at T = 1 (the measured one's 61.9 and
-7.96), the measured one's otherwise (the quickstart's 56.1 s, 69.1 and 66.3 tok/s, 8.07 and 8.02).
+Decode `tok/s` per request as above; the time to the first token, the mean of the twelve (four a temperature); the
+throughput, every new token (2048) over the wall time. SGLang's better recipe a row: the quickstart's at T = 1 (the
+measured one's 61.9 and 7.96), the measured one's otherwise (the quickstart's 56.1 s, 69.1 and 66.3 tok/s, 8.07 and
+8.02).
 
 | 200k, one at a time | flyx | SGLang |
 |---|---:|---:|
-| time to the first token | 70.5 s | **56.0 s** |
-| decode, T = 0 | **85.5** | 71.9 |
-| decode, T = 0.7 | **80.4** | 71.6 |
-| decode, T = 1 | **75.9** | 66.2 |
-| throughput, T = 0 | 6.68 | **8.11** |
-| throughput, T = 0.7 | 6.67 | **8.11** |
-| throughput, T = 1 | 6.65 | **8.02** |
+| time to the first token | **51.1 s** | 56.0 s |
+| decode, T = 0 | **89.0** | 71.9 |
+| decode, T = 0.7 | **81.4** | 71.6 |
+| decode, T = 1 | **75.1** | 66.2 |
+| throughput, T = 0 | **9.01** | 8.11 |
+| throughput, T = 0.7 | **8.93** | 8.11 |
+| throughput, T = 1 | **8.85** | 8.02 |
 
-Every flyx reply at T = 0, 0.7 and 1 is its plain decoding's (22.7 tok/s, the first token after 68.4 s) and gives
-its needles, 7 of 7 (SGLang's quickstart recipe missed one at T = 0.7). flyx's prefill of such a prompt (nsys, plain
-decoding) runs 69.6 s of kernels: its attention 37.4 s (`k_flash_gqa`, about 210 TFLOPS of the 7.9 PFLOP), its GEMMs
-29.7 s (`k_gemm_tc`, about 330 TFLOPS), its gated delta nets 2.5 s.
+Every flyx reply at T = 0, 0.7 and 1 is its plain decoding's (23.0 tok/s at T = 0, the first token after 50.9 s) and
+gives its needles, 7 of 7 (SGLang's quickstart recipe missed one at T = 0.7). flyx's prefill of such a prompt (nsys,
+plain decoding) runs 49.8 s of kernels: its attention 23.4 s (`k_flash_gqa32`, which this GPU's table gives the 27B's
+shape: about 340 TFLOPS of the 7.9 PFLOP), its GEMMs 24.0 s (`k_gemm_tma`, about 405 TFLOPS of the 9.7 PFLOP), its gated
+delta nets 2.0 s, the rest 0.5 s.
 
 ---
 
