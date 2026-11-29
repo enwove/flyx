@@ -29,8 +29,9 @@
 // aside), so a table changes speed only.  The output's comments give the files' GEMMs' time with these rules, with
 // the defaults (candidates.toml) and with the best candidate for each matrix. At one and four rows, the round tuner
 // also reports the active and best configuration for each measured type and output width, weighted over its Ks.
-// Separately, tune strata_placement FILE selects from full decode timings for one host-copy workload. See
-// for the input and emitted table.
+// Separately, tune strata_placement FILE selects from full decode timings for one host-copy workload: a `shape` line
+// (copies, hosted, bits, KV heads, head dim, session capacity), then `run EDGES MS...` lines, EDGES 0 the baseline;
+// it emits the table's [[strata_placement]] entry for the fastest edges.
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1056,7 +1057,7 @@ const char* const kFamilies[] = {"gemm",           "rows",         "blocks",    
 int tune_strata_placement(const char* file) {
   std::ifstream input(file);
   std::array<int, 6> shape{};  // copies, hosted, bits, KV heads, head dim, tested session capacity
-  std::map<std::pair<int, int>, std::vector<double>> runs;  // resident placement's host edges, scan batches
+  std::map<int, std::vector<double>> runs;  // by the resident placement's host edges
   auto invalid = [&](const char* reason) {
     std::fprintf(stderr, "cuda_bench tune strata_placement: %s: %s\n", file, reason);
     return 2;
@@ -1073,12 +1074,11 @@ int tune_strata_placement(const char* file) {
         if (!(row >> dim) || dim <= 0) return invalid("expected six positive shape fields");
       if (row >> kind || shape[1] >= shape[0]) return invalid("invalid host-copy shape");
     } else if (kind == "run") {
-      int edges = 0, batches = 0;
-      if (!shape[0] || !(row >> edges >> batches) || edges < 0 || edges > shape[1] / 2 ||
-          (batches != 1 && batches != 2) || (!edges && batches != 1))
-        return invalid("expected host edges and scan batches after the shape");
+      int edges = 0;
+      if (!shape[0] || !(row >> edges) || edges < 0 || edges > shape[1] / 2)
+        return invalid("expected host edges after the shape");
       double ms = 0;
-      auto& times = runs[{edges, batches}];
+      auto& times = runs[edges];
       const auto before = times.size();
       while (row >> std::ws && !row.eof()) {
         if (!(row >> ms) || !(ms > 0 && std::isfinite(ms))) return invalid("expected a positive decode time");
@@ -1089,23 +1089,22 @@ int tune_strata_placement(const char* file) {
       return invalid("expected shape or run");
     }
   }
-  if (!input.eof() || !runs.count({0, 1}) || runs.size() < 2) return invalid("expected a baseline and candidate");
+  if (!input.eof() || !runs.count(0) || runs.size() < 2) return invalid("expected a baseline and candidate");
   double best = kInfiniteCost;
-  std::pair<int, int> pick{};
-  for (auto& [schedule, ms] : runs) {
+  int pick = 0;
+  for (auto& [edges, ms] : runs) {
     std::sort(ms.begin(), ms.end());
     const double median = (ms[(ms.size() - 1) / 2] + ms[ms.size() / 2]) / 2;
-    std::printf("# edge_host=%d scan_batches=%d samples=%zu median_decode_ms=%.3f\n",
-                schedule.first, schedule.second, ms.size(), median);
+    std::printf("# edge_host=%d samples=%zu median_decode_ms=%.3f\n", edges, ms.size(), median);
     if (median < best) {
       best = median;
-      pick = schedule;
+      pick = edges;
     }
   }
-  if (pick.first) {
+  if (pick) {
     std::printf("[[strata_placement]]\ncopies = %d\nhost = %d\nbits = %d\nnkv = %d\nhd = %d\n"
-                "min_capacity = %d\nedge_host = %d\nscan_halves = %s\n",
-                shape[0], shape[1], shape[2], shape[3], shape[4], shape[5], pick.first, pick.second == 2 ? "true" : "false");
+                "min_capacity = %d\nedge_host = %d\n",
+                shape[0], shape[1], shape[2], shape[3], shape[4], shape[5], pick);
   }
   return 0;
 }

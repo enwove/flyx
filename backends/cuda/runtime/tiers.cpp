@@ -1013,6 +1013,19 @@ flyx_seq::CopyPlan flyx_seq::plan_copy_chunks(int cap, int splits, int positions
                          " positions, anchor " + std::to_string(anchor) + ")");
 }
 
+void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
+  const int splits = strata_scan_splits(kRoundSplits, m->opt.kernels.strata_mma);
+  // A wide round reads the copy 16 rows at a time: of one chunk, it is copied once for all of them (layers.cpp
+  // wide_strip); of more, every 16 rows would copy every chunk again, its whole copy over the bus each time.
+  const int chunks = m->wide_round ? 1 : std::clamp(m->opt.strata_copy_chunks, 1, splits);
+  s->copy_chunk_positions = copy_chunk_positions(s->cap, splits, chunks);
+  const bool whole = s->copy_chunk_positions >= strata_positions(s->cap);
+  s->copy_chunks_cap = whole ? 1 : chunks;
+  // Two layers' copies a turn as with whole copies (stage_ahead: one a layer staged while the other is read), or
+  // twice as many chunks of a layer; without stage_ahead the attention's stream copies each chunk itself.
+  s->copy_ring = m->opt.kernels.stage_ahead ? (whole ? 1 : 2) * m->opt.strata_copy_slots : 1;
+}
+
 void flyx_seq::plan_copies(int anchor) {
   if (copy_ring <= 0) return;
   copy_plan = plan_copy_chunks(cap, strata_scan_splits(flyx::cuda::kRoundSplits, m->opt.kernels.strata_mma),

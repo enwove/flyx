@@ -343,7 +343,8 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   int parity = 0;
   // A copy in host memory: its chunks (copy_plan, made for the round's prefix by copy_for), each to a buffer of the
   // copy ring in turn, by DMA up to the prefix (stage_dma) or by the stage kernel.  A wide round reads the copy 16 rows
-  // at a time, each copying its chunks itself (flyx_seq::copy_chunks).
+  // at a time: a whole copy (one chunk: flyx_bmodel::wide_round) staged so once for all of them, else each 16 rows
+  // copying its chunks itself (flyx_seq::copy_chunks).
   const int dma_end = s->m->opt.stage_dma ? copy_prefix : 0;
   int copy_items = 0;
   if (s->copy_ring > 0) s->copy_plan.dma_end = dma_end;
@@ -361,7 +362,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
         staged.push_back({kv_idx, false});
       }
     }
-    if (kb.copy_hosted && ps.reads_copy_only(kb) && ps.rows <= FLYX_MAX_ROWS)
+    if (kb.copy_hosted && ps.reads_copy_only(kb) && (ps.rows <= FLYX_MAX_ROWS || s->copy_plan.n == 1))
       for (int c = 0; c < s->copy_plan.n; ++c)
         staged.push_back({kv_idx, true, dma_end, 0, -1, c, copy_items++ % s->copy_ring});
   };
@@ -755,6 +756,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   // engine lowers and never runs (tests and tree_bench do: a session keeps those in the room the others leave).
   if (p->phase == FLYX_PHASE_ROUND && !(p->tree && !p->drafted_tree)) plan_lowered(m, p.get());
   if (p->phase == FLYX_PHASE_ROUND) m->round_rows = std::max(m->round_rows, std::min(p->max_rows, FLYX_MAX_ROWS));
+  // (a wide tree reads no strata copy: validate_round)
+  if (wide && !p->tree) m->wide_round = true;
   *out = p.release();
   return 0;
 }

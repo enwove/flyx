@@ -1577,6 +1577,11 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   // read every position exactly.
   if (rows > FLYX_MAX_ROWS && p->tree && s->strata_phase(rows) != kStrataNone)
     return fail("a tree round of more than " + std::to_string(FLYX_MAX_ROWS) + " rows reads no strata copy");
+  // Its strata attention's rows in the session's scratch (flyx_seq::check_strata_rows): refused here, before any graph
+  // is captured for it, as a capture that failed would leave the session's later rounds without graphs.
+  if (s->copies > 0 && s->strata_phase(rows) != kStrataNone && std::min(rows, FLYX_MAX_ROWS) > s->strata_rows)
+    return fail("a round of " + std::to_string(rows) + " rows past its session's strata scratch (" +
+                std::to_string(s->strata_rows) + " rows)");
   if (g->drafts && g->n_drafts > 0) {
     const int n = std::min(g->n_drafts, s->m->wide_rows - 1);
     if (g->drafts_at < 0 || g->drafts_at > s->oracle_cap - n) return fail("drafts outside the context");

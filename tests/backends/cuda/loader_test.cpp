@@ -267,6 +267,91 @@ void copy_chunk_plans() {
           "at 1M positions a chunk of 16 holds under an eighth of a copy");
 }
 
+// The copy ring a session with copies in host memory makes (copy_ring_geometry): at 1M positions buffers of a
+// sixteenth of a copy, four of them (two layers' worth staged ahead); where a wide round plan is lowered, whole copies
+// in two buffers, which every plan reads in one chunk (each copied once for all of a wide round's rows); one buffer
+// without stage_ahead.
+void copy_ring_shapes() {
+  const int cap = (1 << 20) + 64;
+  flyx_bmodel m;
+  flyx_seq s;
+  s.dry = true;
+  s.cap = cap;
+  copy_ring_geometry(&m, &s);
+  require(s.copy_chunks_cap == 16 && s.copy_ring == 4 && s.copy_chunk_positions == copy_chunk_positions(cap, 64, 16) &&
+              s.copy_chunk_positions * 8 < cap,
+          "a copy ring of chunks at 1M positions");
+  m.wide_round = true;
+  copy_ring_geometry(&m, &s);
+  require(s.copy_chunks_cap == 1 && s.copy_ring == 2 && s.copy_chunk_positions == strata_positions(cap),
+          "a model with a wide round: whole copies in the ring");
+  for (const int anchor : {0, 4096, cap / 2 / 16 * 16, (cap - 17) / 16 * 16})
+    require(flyx_seq::plan_copy_chunks(cap, 64, s.copy_chunk_positions, anchor).n == 1,
+            "a whole copy read in one chunk at every anchor");
+  m.opt.kernels.stage_ahead = false;
+  copy_ring_geometry(&m, &s);
+  require(s.copy_ring == 1, "without stage_ahead one buffer, copied by the attention's stream");
+}
+
+// The room a session's graphs keep for a copy in host memory read through the ring (graph_keep), past what the plan
+// was counted at: 2 kernels a chunk past the first and, staged ahead, 2 branches a chunk (the graph's first 128 KiB,
+// each other 6 KiB); a stage kernel a chunk more without DMA; its DMA's copies from host memory nothing.
+void graph_room_hosted() {
+  flyx_bmodel m;
+  m.opt.graphs = true;
+  m.graph_prices = graph_prices(120);
+  flyx_plan round{};
+  plan_lowered(&m, &round);
+  plan_counted(&m, &round, size_t(1) << 20);
+  flyx_seq s;
+  s.dry = true;
+  s.m = &m;
+  s.kv_method = FLYX_KV_STRATA;
+  s.copies = 8;
+  s.copy_chunks_cap = 16;
+  const size_t resident = graph_keep(s);
+  require(resident == (size_t(1) << 20) + (kGraphHeadNodes + kStrataNodes * 8) * m.graph_prices.kernel,
+          "copies on the GPU: the plan's count, other heads and the copies' scans");
+  s.copy_host = 8;
+  const size_t forks = 2 * 8 * 16, kernel = m.graph_prices.kernel;
+  const size_t hosted = graph_keep(s);
+  require(hosted - resident == 2 * 8 * 15 * kernel + kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
+          "8 copies in host memory, 16 chunks each: their scans and copies, and their branches");
+  m.opt.stage_dma = false;
+  require(graph_keep(s) - hosted == 8 * 16 * kernel, "without DMA a stage kernel a chunk");
+  m.opt.stage_dma = true;
+  m.opt.kernels.stage_ahead = false;
+  require(hosted - graph_keep(s) == kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
+          "nothing staged ahead: no branches");
+  forget_graphs(&m, &round);
+}
+
+// A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
+// page-locked host memory nothing (by their kind, or by the pointer where the kind is cudaMemcpyDefault).
+void graph_host_copies() {
+  constexpr size_t kBytes = 4096;
+  void *device = nullptr, *host = nullptr;
+  CK(cudaMalloc(&device, 2 * kBytes));
+  CK(cudaHostAlloc(&host, kBytes, cudaHostAllocMapped));
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  CK(cudaMemcpyAsync(device, host, kBytes, cudaMemcpyHostToDevice, st));
+  CK(cudaMemcpyAsync(host, device, kBytes, cudaMemcpyDeviceToHost, st));
+  CK(cudaMemcpyAsync(device, host, kBytes, cudaMemcpyDefault, st));
+  CK(cudaMemcpyAsync(static_cast<char*>(device) + kBytes, device, kBytes, cudaMemcpyDeviceToDevice, st));
+  cudaGraph_t g = nullptr;
+  CK(cudaStreamEndCapture(st, &g));
+  const GraphPrices price = graph_prices(120);
+  const GraphSize size = graph_size(g, price);
+  require(size.copies == 4 && size.host_copies == 3 && size.bytes == kGraphBytes + price.copy,
+          "copies to and from host memory priced at nothing, one between device buffers at its price");
+  CK(cudaGraphDestroy(g));
+  CK(cudaStreamDestroy(st));
+  CK(cudaFreeHost(host));
+  CK(cudaFree(device));
+}
+
 template <class T>
 bool on_device(const T* ptr, const std::vector<T>& expected) {
   std::vector<T> actual(expected.size());
@@ -594,6 +679,9 @@ int main() {
     staging_width();
     strata_scratch_rows();
     copy_chunk_plans();
+    copy_ring_shapes();
+    graph_room_hosted();
+    graph_host_copies();
     oom_paths();
     memory_figures();
     pieces_and_alias();

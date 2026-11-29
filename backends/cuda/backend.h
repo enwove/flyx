@@ -313,15 +313,16 @@ struct LoadTimes {
 // what it holds (`cuda_bench graphs` measures each kind of node; RTX 5060 Ti, driver 610.88; a node's figure there has
 // the graph's own 96 KiB in it): a kernel node GraphPrices::kernel (chains of 100, 400 and 1000: 3.5, 3.3 and 2.7 KiB a
 // node; launched with programmatic dependent launch the same) while its parameters take kGraphParamBytes at most, and
-// kGraphParamCost times each byte past them (4 KB of parameters: 11.5 KiB a node); a copy node GraphPrices::copy (100
-// between device buffers: 5.8 KiB a node; 100 to or from pinned or host-mapped memory take no more than the graph's
-// own 96 KiB, as do 100 memsets); a memset node kGraphSetBytes; any other kGraphOtherBytes, and the graphs it holds
-// (a conditional node's bodies: DV's canvas pass, regions/layers.cpp; a child graph) each a graph of its own, its nodes
-// priced the same way (a conditional node with a body of 1, 100 and 400 kernels: 192, 256 and 1440 KiB a graph, 96 and
-// 128 KiB more than a chain of 1 and 400); the graph itself kGraphBytes (96 KiB for a graph of one node); and its
-// branches past a node's first (a side stream's forks), the first kGraphForkBytes and each other kGraphForkMoreBytes
-// (chains of 200 and 400 kernels with 1, 10 and 50 forks to a second stream of one kernel each: 102, 113 to 164 and
-// 154 to 256 KiB a graph past its kernels; RTX 5090, driver 615).
+// kGraphParamCost times each byte past them (4 KB of parameters: 11.5 KiB a node); a copy node between device buffers
+// GraphPrices::copy (100 of them: 5.8 KiB a node), one to or from host memory nothing (100 to or from pinned or
+// host-mapped memory take no more than the graph's own 96 KiB, as do 100 memsets); a memset node kGraphSetBytes; any
+// other kGraphOtherBytes, and the graphs it holds (a conditional node's bodies: DV's canvas pass, regions/layers.cpp;
+// a child graph) each a graph of its own, its nodes priced the same way (a conditional node with a body of 1, 100 and
+// 400 kernels: 192, 256 and 1440 KiB a graph, 96 and 128 KiB more than a chain of 1 and 400); the graph itself
+// kGraphBytes (96 KiB for a graph of one node); and its branches past a node's first (a side stream's forks), the
+// first kGraphForkBytes and each other kGraphForkMoreBytes (chains of 200 and 400 kernels with 1, 10 and 50 forks to
+// a second stream of one kernel each: 102, 113 to 164 and 154 to 256 KiB a graph past its kernels; RTX 5090, driver
+// 615).
 constexpr size_t kGraphParamBytes = 1024, kGraphParamCost = 3;
 constexpr size_t kGraphSetBytes = 1 << 10, kGraphOtherBytes = 16 << 10;
 constexpr size_t kGraphBytes = 128 << 10, kGraphForkBytes = 128 << 10, kGraphForkMoreBytes = 6 << 10;
@@ -349,6 +350,7 @@ constexpr GraphPrices graph_prices(int cc) {  // cc: the device's compute capabi
 // at most (graph_size).
 struct GraphSize {
   size_t kernels = 0, copies = 0, sets = 0, others = 0, params_most = 0, bytes = 0;
+  size_t host_copies = 0;     // of its copies, those to or from host memory (priced at nothing)
   size_t forks = 0;           // branches past a node's first (a side stream's: regions' SideStream)
   size_t params_unknown = 0;  // kernels whose parameters the driver did not say (priced at kGraphParamBytes)
   size_t bodies = 0;          // graphs its nodes hold (a conditional node's bodies), each priced as a graph
@@ -363,15 +365,19 @@ struct GraphSize {
 //   kMtpWindowNodes      an MTP draft step where the context holds more than 8 MTP windows (the window's gather: +3);
 //   kTierNodes           a cache in tiers (its stagings: +2);
 //   kStrataNodes         a low-bit copy the session's rounds read (+3; +6 with the copies in host memory or about
-//                        auto's switch; +10 with both: 12, a fifth more), kStrataCopyNodes more copy nodes a copy in
-//                        host memory (its stagings: +4).
+//                        auto's switch; +10 with both: 12, a fifth more); a copy in host memory read a chunk at a time
+//                        through the copy ring, past its first chunk 2 kernels a chunk (another scan, another copy of
+//                        the positions written since its DMA), a stage kernel a chunk without DMA (stage_dma=0), and,
+//                        staged ahead, 2 branches a chunk between the stage stream and the attention's (the graph's
+//                        first kGraphForkBytes, each other kGraphForkMoreBytes); its DMA's copies, from host memory,
+//                        nothing (graph_size prices no copy to or from host memory).
 // And a share of a batch graph (graph_keep: what the session's graphs may hold), and a kGraphPoolPart-th of that more,
 // which they may not hold, for the driver's pool (graph_room: what seq_bytes counts): it keeps what the graphs a
 // session gave up held and gives that to later graphs only where they fit.  In the memory tests, where sessions give up
 // graphs for others again and again, the device lost 0.72-0.77 (K/V on the GPU) to 0.96-0.99 (K/V and copies in host
 // memory) of what their graphs held at these prices: the part leaves room for a driver that takes a quarter more.
 constexpr int kGraphCountCtx = 64;
-constexpr size_t kGraphHeadNodes = 8, kMtpWindowNodes = 3, kTierNodes = 2, kStrataNodes = 12, kStrataCopyNodes = 4;
+constexpr size_t kGraphHeadNodes = 8, kMtpWindowNodes = 3, kTierNodes = 2, kStrataNodes = 12;
 constexpr size_t kGraphPoolPart = 4;
 struct PlanGraph {
   size_t bytes = 0;       // its counted graph's (graph_size); 0 where its round's capture failed
@@ -543,6 +549,10 @@ struct flyx_bmodel {
   // The rows of the widest round plan lowered, FLYX_MAX_ROWS at most (a wider one reads strata attention 16 rows at a
   // time): a session's strata scratch holds this many rows, whose log-sum-exps grow with its context.
   int round_rows = 1;
+  // A chain round plan past FLYX_MAX_ROWS lowered (a wide lookup round): its strata attention reads the copy 16 rows
+  // at a time, so a session's copy ring then holds whole copies, each staged once for all of a round's rows
+  // (copy_ring_geometry), rather than chunks every 16 rows would copy again.
+  bool wide_round = false;
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
@@ -1376,6 +1386,10 @@ void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
 // s->strata_lse_bytes.
 void strata_scratch(const flyx_bmodel* m, flyx_seq* s, flyx::cuda::StrataScratch& st, int rows, int nh, int nkv,
                     int hd, int g_hd = 0);
+// runtime/tiers.cpp: the copy ring of a session with copies in host memory, by its cap: s->copy_chunk_positions,
+// copy_chunks_cap and copy_ring (strata_copy_chunks a copy at the full context; whole copies where a wide round plan
+// is lowered, flyx_bmodel::wide_round, or where a chunk would hold no less).
+void copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s);
 
 // runtime/graphs.cpp: a captured graph's nodes by kind and what it takes at most once instantiated; a
 // round plan lowered, its first graph's size (counted once: the first capture's), freed; the room for a session's

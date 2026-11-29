@@ -753,6 +753,10 @@ if(TARGET flyx-cuda)
   flyx_add_golden_test(golden_cuda_qwen3_rows_mma ARGS cuda qwen3 ENV FLYX_BACKEND_OPTIONS=rows_attention_from=0)
   # greedy choices from the whole head, not the certified head
   flyx_add_golden_test(golden_cuda_full_head ARGS cuda nvfp4 ENV FLYX_BACKEND_OPTIONS=head_cert=0)
+  # Strata's copies in host memory through the copy ring at 21,000 to 29,600 positions, two to four chunks a copy:
+  # staged by DMA and by the stage kernel, copied inline, both scans, whole copies, each drafter's rows, two sessions
+  # batched and wide lookup rounds, across rewinds and past 4,096 positions: the tokens of the copies on the GPU.
+  flyx_add_golden_test(golden_cuda_copy_ring ARGS cuda --copy-ring)
   # Sessions and engines give their device memory back, measured as the device's free memory: that is the whole
   # GPU's, so these run alone (RUN_SERIAL).  Every other GPU test runs beside the others and the CPU tests (ctest
   # -j, as the presets ask): their outputs do not depend on what else runs.

@@ -805,7 +805,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       if (!std::all_of(m->states.kv.begin(), m->states.kv.end(), [&](const KvSpec& k) {
             return !tiered_cache(m, k) || (k.fp8 && k.nkv == rule.nkv && k.hd == rule.hd);
           })) continue;
-      // (A rule's scan_halves started a copy's scan at half its splits; its chunks now start where each lands.)
       edge = rule.edge_host;
       break;
     }
@@ -1109,16 +1108,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     }
     s->kv.push_back(b);
   }
-  if (copy_streamed > 0) {  // the copy ring: chunks of the scan's splits (copy_chunk_positions)
-    const int splits = strata_scan_splits(kRoundSplits, m->opt.kernels.strata_mma);
-    const int chunks = std::clamp(m->opt.strata_copy_chunks, 1, splits);
-    s->copy_chunk_positions = copy_chunk_positions(s->cap, splits, chunks);
-    const bool whole = s->copy_chunk_positions >= strata_positions(s->cap);
-    s->copy_chunks_cap = whole ? 1 : chunks;
-    // Two layers' copies a turn as with whole copies (stage_ahead: one a layer staged while the other is read), or
-    // twice as many chunks of a layer; without stage_ahead the attention's stream copies each chunk itself.
-    s->copy_ring = m->opt.kernels.stage_ahead ? (whole ? 1 : 2) * m->opt.strata_copy_slots : 1;
-  }
+  if (copy_streamed > 0) copy_ring_geometry(m, s);  // the copy ring: chunks of the scan's splits
   s->pool_finish();  // the stagings and the copy's device home
   s->forget_hot();
   s->create_stage_stream();  // the copies to those caches' stagings

@@ -121,10 +121,9 @@ nkv = 4
 hd = 256
 min_capacity = 311296
 edge_host = 2
-scan_halves = true
 """
 text, err = generate({"a": OWN + PLACEMENT, "b": INHERITS})
-check(text and entries(text, "kStrataPlacement") == ["{0, 16, 12, 2, 4, 256, 311296, 2, 1}"],
+check(text and entries(text, "kStrataPlacement") == ["{0, 16, 12, 2, 4, 256, 311296, 2}"],
       "a host-copy placement names exactly the measured SKU and layout", err)
 
 # A configuration with the rows staged in shared memory (and its warps) is named like any other.
@@ -346,7 +345,7 @@ refusals = {
         "[rules]\nmoe_gate_up = [{ columns = 0, units = 0, n_max = 64 }]\n", "maybe rows, and columns and units"),
     "host-copy edges wider than the host copies": (PLACEMENT.replace("edge_host = 2", "edge_host = 7"), "invalid strata_placement"),
     "two placements for one strata layout": (PLACEMENT + PLACEMENT, "duplicate strata_placement"),
-    "nonboolean half scan": (PLACEMENT.replace("scan_halves = true", "scan_halves = 2"), "scan_halves takes"),
+    "a placement key it does not take": (PLACEMENT + "scan_halves = true\n", "strata_placement takes"),
     "round defaults before an exception": (f"[rules]\nblocks_round = [{{ defaults = true }}, {override}]\n", "must end"),
     "a false default marker": ("[rules]\nblocks_round = [{ defaults = false }]\n", "must end"),
     "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),

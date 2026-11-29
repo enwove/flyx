@@ -500,18 +500,15 @@ def strata_placement_rules(path, table, sid):
     fields = ("copies", "host", "bits", "nkv", "hd", "min_capacity", "edge_host")
     rules = []
     for rule in table.get("strata_placement", []):
-        if set(rule) - {"scan_halves"} != set(fields) or any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in fields):
+        if set(rule) != set(fields) or any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in fields):
             raise SystemExit(f"{path}: strata_placement takes positive integers for {', '.join(fields)}")
         copies, host, bits, nkv, hd, capacity, edge = (rule[f] for f in fields)
-        halves = rule.get("scan_halves", False)
-        if type(halves) is not bool:
-            raise SystemExit(f"{path}: scan_halves takes true or false")
         if host >= copies or 2 * edge > host or bits not in (2, 3, 4):
             raise SystemExit(f"{path}: invalid strata_placement host count, edges or bit width")
         shape = sid, copies, host, bits, nkv, hd
         if any(r[:len(shape)] == shape for r in rules):
             raise SystemExit(f"{path}: duplicate strata_placement for {shape[1:]}")
-        rules.append((*shape, capacity, edge, int(halves)))
+        rules.append((*shape, capacity, edge))
     return rules
 
 
@@ -747,11 +744,11 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     if not flash_gqa:
         out.append("    {-1, 0, 0, 0, 0, 0, 0},")
     out.append("};")
-    out.append("struct StrataPlacement { int sku, copies, host, bits, nkv, hd, min_capacity, edge_host, scan_halves; };")
+    out.append("struct StrataPlacement { int sku, copies, host, bits, nkv, hd, min_capacity, edge_host; };")
     out.append("inline constexpr StrataPlacement kStrataPlacement[] = {")
     out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in strata_placement]
     if not strata_placement:
-        out.append("    {-1, 0, 0, 0, 0, 0, 0, 0, 0},")
+        out.append("    {-1, 0, 0, 0, 0, 0, 0, 0},")
     out.append("};")
 
     def rows_of(family):
