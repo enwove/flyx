@@ -115,6 +115,7 @@ std::string oom_fix_advice(bool has_others, bool has_drafter);
 std::string ctx_limit_note(const Budget& b);
 
 // Try to fit two sessions at the context and attention precision account() selected for one.
+// The model and workspace are already charged to the ledger.
 // With preserve_exact_prefix, keep the single-session layout if the pair would spill more rows read before AUTO's switch.
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
                         const ResourceLedger& ledger, Budget* budget, bool preserve_exact_prefix = false);

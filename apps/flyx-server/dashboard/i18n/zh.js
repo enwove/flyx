@@ -252,7 +252,7 @@ export default {
     "This page": "本页面", "This page, to any client": "本页面（任何客户端）", "Request fields worth knowing": "值得了解的请求字段", "Field": "字段",
     "Effect": "作用", "Sessions and prompt reuse": "会话和 prompt 复用", "Server": "服务器", "Sessions and memory": "会话和内存", "Key": "键",
     "Contents": "内容", "Thinking on": "开启思考", "Thinking off": "关闭思考",
-    "Maximum GPU sessions, subject to available memory (default 8).": "同时驻留的 GPU 会话数上限，默认 8 个，实际数量取决于可用内存。",
+    "Maximum GPU sessions that fit. The default allows up to 8 while keeping AUTO's resident exact KV prefix on GPU before its Strata switch.": "GPU 显存能容纳的最大会话数。默认最多 8 个，并确保 AUTO 在切换到 Strata 前已驻留 GPU 的精确 KV 前缀继续留在 GPU 上。",
     "RAM budget for saved checkpoints, including system prompts shared across sessions (default 8 GB, limited by memory left after live KV). Set to 0 to disable this RAM cache.": "用于保存检查点的 RAM，包括会话间共享的系统提示。默认 8 GB，上限取决于为活跃 KV 缓存分配内存后还剩多少。设为 0 可关闭这项 RAM 缓存。",
     "Enable incremental checkpoints and spill older RAM checkpoints to this directory. Omitting GB uses up to 64 GB, capped at half the available space.": "启用增量磁盘检查点，较久未用的内存检查点也会转存到此目录。省略 GB 时最多使用 64 GB，且不超过可用磁盘空间的一半。",
     // speculative decoding panel

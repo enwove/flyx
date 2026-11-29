@@ -311,7 +311,7 @@ export function Integration({ active }) {
         </tbody></table>
         <h3>${t("Sessions and memory")}</h3>
         <table><tbody>
-          <tr><td><code>--sessions N</code></td><td>${t("Maximum GPU sessions, subject to available memory (default 8).")}</td></tr>
+          <tr><td><code>--sessions N</code></td><td>${t("Maximum GPU sessions that fit. The default allows up to 8 while keeping AUTO's resident exact KV prefix on GPU before its Strata switch.")}</td></tr>
           <tr><td><code>--host-cache GB</code></td><td>${t("RAM budget for saved checkpoints, including system prompts shared across sessions (default 8 GB, limited by memory left after live KV). Set to 0 to disable this RAM cache.")}</td></tr>
           <tr><td><code>--kv-disk DIR[:GB]</code></td><td>${t("Enable incremental checkpoints and spill older RAM checkpoints to this directory. Omitting GB uses up to 64 GB, capped at half the available space.")}</td></tr>
           <tr><td><code>--queue N</code>, <code>--queue-timeout S</code></td>${Td(String.raw`requests allowed to wait (16); the longest wait (600 s)`)}</tr>

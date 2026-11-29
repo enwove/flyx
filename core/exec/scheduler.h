@@ -108,7 +108,8 @@ class Job {
 };
 
 struct SchedulerOptions {
-  // Sessions kept on the GPU at most; 0 uses kDefaultSessions (never more than fit in memory).
+  // Cap on GPU sessions. With 0, try up to kDefaultSessions while keeping the resident part of AUTO's
+  // exact prefix on GPU before its Strata switch.
   static constexpr int kDefaultSessions = 8;
   int max_sessions = 0;
   // Host memory for the checkpoints of conversations that gave their session to another (0: none).
