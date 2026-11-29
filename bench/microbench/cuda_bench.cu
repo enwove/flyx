@@ -1259,6 +1259,8 @@ void bench_fp4rows(int argc, char** argv) {
 // launch is the one a profiler takes).  Long contexts (to 200K) on 2 layers' caches.
 void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
   header();
+  // FLYX_BENCH_ROWS_MMA=0: rounds' rows on the float32 kernels (head dim 512: the per-head one) at every length
+  if (const char* e = std::getenv("FLYX_BENCH_ROWS_MMA")) g_bench_opts.rows_mma = std::string(e) != "0";
   const int layers = 8;
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
@@ -1336,7 +1338,7 @@ void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
   float* part4;
   CK(cudaMalloc(&part4, attention_partial_floats(4, nh, hd, splits) * 4));
   std::printf("short contexts, cache from DRAM: us per layer, rows 1 | rows 4\n");
-  for (int ctx : {64, 128, 256, 512, 1024, 2048}) {
+  for (int ctx : {64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384}) {
     if (only_ctx) ctx = only_ctx;
     const size_t n = size_t(ctx) * nkv * hd;
     std::vector<kv16*> K(layers), V(layers);
