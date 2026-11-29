@@ -37,6 +37,9 @@ constexpr int kBK = 32, kBM = 256, kBN = 128, kStages = 4;
 constexpr int kConsumerWarps = 8;
 constexpr int kThreads = kConsumerWarps * 32 + 128;  // the producer warpgroup after the consumers
 constexpr int kProducerRegs = 40, kConsumerRegs = 232;
+constexpr int kLaunchRegs = (128 * kProducerRegs + 32 * kConsumerWarps * kConsumerRegs) / kThreads;
+static_assert(kLaunchRegs * kThreads == 128 * kProducerRegs + 32 * kConsumerWarps * kConsumerRegs,
+              "setmaxnreg moves the launch's registers");
 constexpr int kStageBytes = (kBM + kBN) * kBK * 2;  // a unit's A rows, then its B rows, 64 bytes each
 constexpr int kBoxA = kBM / 2, kBoxB = kBN / 2;     // rows of a copy
 
@@ -272,17 +275,27 @@ __global__ void __launch_bounds__(kThreads, 1) k_gemm_tma(const __grid_constant_
   }
 }
 
-// The launch's registers must hold the producer warpgroup's and the consumers' after setmaxnreg, or the consumers'
-// setmaxnreg.inc waits forever: ptxas gives the kernel at most 168 a thread (its launch bounds), and must give 168.
+// Whether the kernel runs on this sm_120 device, else why not on stderr.  The launch's registers must hold the
+// producer warpgroup's and the consumers' after setmaxnreg, or the consumers' setmaxnreg.inc waits forever: ptxas gives
+// the kernel at most 168 a thread (its launch bounds), and must give 168.
 template <bool GLU>
-bool prepare_one() {
+bool runs_here() {
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, k_gemm_tma<GLU>) != cudaSuccess) {
     cudaGetLastError();
+    std::fprintf(stderr, "flyx-cuda: no sm_120a image of k_gemm_tma\n");
     return false;
   }
-  return long(kThreads) * a.numRegs >= 128L * kProducerRegs + 32L * kConsumerWarps * kConsumerRegs &&
-         set_dynamic_smem(k_gemm_tma<GLU>, kSmem);
+  if (a.numRegs < kLaunchRegs) {
+    std::fprintf(stderr, "flyx-cuda: k_gemm_tma has %d registers a thread (ptxas), setmaxnreg moves %d\n", a.numRegs,
+                 kLaunchRegs);
+    return false;
+  }
+  if (!set_dynamic_smem(k_gemm_tma<GLU>, kSmem)) {
+    std::fprintf(stderr, "flyx-cuda: k_gemm_tma takes no %zu bytes of shared memory\n", kSmem);
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -293,8 +306,15 @@ bool gemm_tma_supported() {
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    // setmaxnreg: the cubin is sm_120a's (strictly sm_120)
-    return major == 12 && minor == 0 && encode_fn() && prepare_one<false>() && prepare_one<true>();
+    if (major != 12 || minor != 0) return false;  // setmaxnreg: the cubin is sm_120a's (strictly sm_120)
+    // An sm_120 device runs this library's cubin: what keeps the kernel from it is a broken build or driver.
+    const bool encodes = encode_fn() != nullptr;
+    if (!encodes) std::fprintf(stderr, "flyx-cuda: the driver has no cuTensorMapEncodeTiled\n");
+    if (!encodes || !runs_here<false>() || !runs_here<true>()) {
+      std::fprintf(stderr, "flyx-cuda: the TMA prefill GEMM does not run on this sm_120 device\n");
+      std::abort();
+    }
+    return true;
   }();
   return ok;
 }

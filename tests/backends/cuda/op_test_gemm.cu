@@ -532,13 +532,14 @@ size_t words_differ(const void* a, const void* b, size_t bytes, unsigned long lo
 }  // namespace
 
 // The prefill GEMM's configurations on a pass's shapes (numerics.md gemm_tc: C, K): every configuration that runs
-// here gives, at each pass's rows, the bits of configuration 0's first rows at the most rows (memcmp on the device,
-// the output poisoned before each launch): Qwen3.8-27B's five GEMMs at 4096, 3968, 3392 and 1600 rows (a 200,000
-// token prompt's passes; on the TMA configuration a last m-tile of 128 rows or fewer, 64 or 128 of them, paired across
-// column tiles, and the last partial wave in halves), plain, accumulating and with SwiGLU; and odd shapes at 17..4096
-// rows: weight boxes past N (300, 130 and 64 columns, 2 I = 2000), an odd count of column tiles (333, 16480), N odd,
-// K = 64, 96 and 136 (not a multiple of 32), y at an odd float offset.  Configuration 0 against float64 on sampled
-// outputs (1e-4; with SwiGLU 1e-2, its bf16 rounding).
+// here (on an sm_120 device of a build with sm_120a, where the W4A4 GEMM runs, all of them: the TMA one too) gives,
+// at each pass's rows, the bits of configuration 0's first rows at the most rows (memcmp on the device, the output
+// poisoned before each launch): Qwen3.8-27B's five GEMMs at 4096, 3968, 3392 and 1600 rows (a 200,000 token prompt's
+// passes; on the TMA configuration a last m-tile of 128 rows or fewer, 64 or 128 of them, paired across column tiles,
+// and the last partial wave in halves), plain, accumulating and with SwiGLU; and odd shapes at 17..4096 rows: weight
+// boxes past N (300, 130 and 64 columns, 2 I = 2000), an odd count of column tiles (333, 16480), N odd, K = 64, 96
+// and 136 (not a multiple of 32), y at an odd float offset.  Configuration 0 against float64 on sampled outputs
+// (1e-4; with SwiGLU 1e-2, its bf16 rounding).
 void test_gemm_tc_units() {
   std::printf("the prefill GEMM's configurations on a pass's shapes\n");
   struct S {
@@ -566,6 +567,12 @@ void test_gemm_tc_units() {
   std::vector<int> runs;
   for (int c = 0; c < kTcConfigs; ++c)
     if (gemm_tc_cfg_runs(c, false)) runs.push_back(c);
+  if (gemm_w4a4_supported()) {
+    const bool all = int(runs.size()) == kTcConfigs;
+    std::printf("  %-4s an sm_120 device of a build with sm_120a: %zu of the %d configurations run\n",
+                all ? "ok" : "FAIL", runs.size(), kTcConfigs);
+    g_fail += !all;
+  }
   for (const S& s : shapes) {
     seed("gemm tc units", s.N, s.K);
     const int M0 = s.rows.front(), I = s.N / 2;
