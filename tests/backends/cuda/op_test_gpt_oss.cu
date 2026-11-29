@@ -377,6 +377,44 @@ void yarn_case() {
     CK(cudaFree(p));
 }
 
+// More (row, expert) pairs than gridDim.y's 65,535 (8200 rows of 8 experts): moe_act_rows after the unfused gate | up
+// GEMM gives the activations the fused GEMM does, bit for bit.
+void act_rows_pairs_case() {
+  const int E = 16, top_k = 8, H = 64, I = 96, R = 8200;
+  seed("gpt_oss_act_rows_pairs", E, top_k, H, I, R);
+  const BlockType& bt = block_type(FLYX_DT_GGML_MXFP4);
+  ExpertMat w_gu{};
+  w_gu.n_experts = E;
+  w_gu.N = 2 * I;
+  w_gu.blk = up_blocks(FLYX_DT_GGML_MXFP4, random_blocks(bt, size_t(E) * 2 * I * (H / 32)), E * 2 * I);
+  w_gu.blk.q8 = true;
+  const Vec x = randv(size_t(R) * H, 0.02), gu_b = randv(size_t(E) * 2 * I, 1.0), logits = randv(size_t(R) * E, 1.0);
+  std::vector<int> eidx(size_t(R) * top_k);
+  Vec ew(size_t(R) * top_k);
+  for (int r = 0; r < R; ++r)
+    ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, false, true, 0.0, 1.0, &eidx[size_t(r) * top_k],
+                   &ew[size_t(r) * top_k]);
+  float* d_x = up(x);
+  float* d_gub = up(gu_b);
+  int* d_eidx = dev<int>(eidx.size());
+  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  const size_t pairs = size_t(R) * top_k;
+  float* d_gu = dev<float>(pairs * 2 * I);
+  float* d_act = dev<float>(pairs * I);
+  float* d_fused = dev<float>(pairs * I);
+  MoeScratch msc = moe_scratch(R, top_k, E, H, I);
+  const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, d_gub};
+  moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, false, d_gu, 2 * I, &msc, TL);
+  moe_act_rows(d_gu, 2 * I, I, act, d_eidx, d_act, I, int(pairs), 0);
+  moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_fused, I, &msc, TL);
+  CK(cudaDeviceSynchronize());
+  expect("gpt-oss experts' activation, 65,600 (row, expert) pairs: moe_act_rows as fused in the GEMM",
+         down(d_act, pairs * I), down(d_fused, pairs * I), 0.0);
+  for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_gub), static_cast<void*>(d_eidx),
+                  static_cast<void*>(d_gu), static_cast<void*>(d_act), static_cast<void*>(d_fused)})
+    CK(cudaFree(p));
+}
+
 }  // namespace
 
 void test_gpt_oss() {
@@ -392,6 +430,7 @@ void test_gpt_oss() {
     moe_case(4, 2, 64, 96, 300, in);  // more than 128 rows an expert: the pass kernels' widest tiles
     for (int R : {1, 3, 40}) moe_case(32, 4, 2880, 2880, R, in);  // gpt-oss-20b's experts
   }
+  act_rows_pairs_case();
   // Rounds and prefills, with and without sinks, the grouped kernel's 8 heads of 64 a KV head, and a sliding window of
   // 128 over a ring of 128 + a round's slots.
   for (bool sinks : {false, true}) {

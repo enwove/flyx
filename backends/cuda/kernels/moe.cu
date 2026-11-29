@@ -121,12 +121,14 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
   }
 }
 
-// rows of gate | up -> mact's activation, pair r's expert eidx[r] (its biases, where mact has them).
+// rows of gate | up -> mact's activation, pair r's expert eidx[r] (its biases, where mact has them).  The pairs in
+// gridDim.x, the columns in y: a pass's pairs (its rows times the experts a row takes) pass gridDim.y's 65,535 (8192
+// rows of 8 experts).
 __global__ void k_moe_act_rows(const float* __restrict__ gu, int ld_gu, int I, MoeAct mact,
                                const int* __restrict__ eidx, float* __restrict__ out, int ld_out) {
   pdl_trigger();
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  const int r = blockIdx.y;
+  const int i = blockIdx.y * blockDim.x + threadIdx.x;
+  const int r = blockIdx.x;
   if (i >= I) return;
   const float* row = gu + size_t(r) * ld_gu;
   out[size_t(r) * ld_out + i] = moe_act_val(mact, row[i], row[I + i], mact.bias ? eidx[r] : 0, i, I);
@@ -1352,7 +1354,7 @@ void moe_route(const float* logits, const float* bias, int rows, int n_experts, 
 void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const int* eidx, float* out, int ld_out,
                   int rows, cudaStream_t st) {
   if (rows <= 0 || I <= 0) return;
-  k_moe_act_rows<<<dim3(ceil_div(I, 256), rows), 256, 0, st>>>(gu, ld_gu, I, act, eidx, out, ld_out);
+  k_moe_act_rows<<<dim3(rows, ceil_div(I, 256)), 256, 0, st>>>(gu, ld_gu, I, act, eidx, out, ld_out);
 }
 
 bool moe_q8_mins(const ExpertMat& W) {
