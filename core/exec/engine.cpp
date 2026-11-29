@@ -964,6 +964,21 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // as a round (numerics.md: K).  So not beside a drafter the caller named: plain decoding, fitting with longer
   // passes, would give such a prompt other tokens, and a drafter never changes them (AGENTS.md rule 4); that load
   // fails with the reason, as one that cannot keep the drafter does.
+  // Once plain decoding's split has failed beside a named drafter, the load still fails, but first finds the splits to
+  // name: the one plain decoding loads at (the target alone, through the usual retries: Probe::plain) and then, from
+  // there, the drafter's own (Probe::drafter), which both fit (--gpu-experts N).
+  enum class Probe { none, plain, drafter };
+  Probe probe = Probe::none;
+  bool probe_split = false;  // probe == Probe::drafter: fit_weights may leave plain decoding's split
+  int plain_loaded = -1;     // the split plain decoding loaded at (-1: every expert)
+  std::unique_ptr<interfaces::Model> drafter_model;  // the model with its drafter, while the target loads alone
+  struct ProbeState {
+    int resident_layers, prefill_cap, ple_placement;
+    interfaces::VisionDeviceMode vdev;
+    std::string vision_device;
+    std::vector<LoadAdjustment> adjustments;
+  };
+  std::optional<ProbeState> before_probe;
   bool kept_for_drafter = false;
   auto smaller_prefill = [&] {
     if (opt_.prefill_chunk > 0) return false;
@@ -972,7 +987,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     const int cap = std::max(kElasticMinPrefill, prefill_chunk_ / 2);
     const int next = std::max(prefill_align_, cap / prefill_align_ * prefill_align_);
     if (next >= prefill_chunk_) return false;
-    if (drafter_named) return kept_for_drafter = true, false;
+    if (drafter_named && probe != Probe::plain) return kept_for_drafter = true, false;  // as plain decoding's load
     std::string from = std::to_string(prefill_chunk_);
     for (const LoadAdjustment& a : load_adjustments_)
       if (a.kind == "prefill_chunk") from = a.from;
@@ -992,6 +1007,20 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // down its own ladder, and a load that names it fails, as one that cannot keep a named drafter does.
   std::optional<int> plain_experts;
   bool kept_split_for_drafter = false;
+  // fits: the split the drafter loaded at, its own (-1: none found).
+  auto split_for_drafter = [&](int fits) {
+    const auto experts = [](int n) { return n < 0 ? std::string("every") : std::to_string(n); };
+    std::string s = " Beside --drafter " + opt_.drafter + ", the target keeps the split plain decoding loads at";
+    s += probe != Probe::none && before_probe ? ", " + experts(plain_loaded) + " resident experts per layer here"
+                                              : " (" + experts(plain_experts.value_or(-1)) +
+                                                    " resident experts per layer by the load's estimate)";
+    s += ": another split would leave other experts to the CPU, whose arithmetic makes the tokens depend on it.";
+    if (fits >= 0)
+      s += " --gpu-experts " + std::to_string(fits) + " fits both and gives both the same tokens.";
+    else
+      s += " --gpu-experts N gives both one split.";
+    return s;
+  };
   auto fit_weights = [&](const flyx_load_estimate& current, uint64_t free, uint64_t total, bool retry,
                          uint64_t shortfall) {
     auto host_room = [&] {
@@ -1019,7 +1048,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
         return std::nullopt;
       return est;
     };
-    const bool beside_drafter = fit_experts && model_->drafters() > 0;
+    const bool beside_drafter = fit_experts && model_->drafters() > 0 && !probe_split;
     if (beside_drafter && !plain_experts) {
       // Plain decoding's fit: the same model and options without a drafter, from the same free memory.
       plain_experts = before[0];
@@ -1148,9 +1177,32 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
       oom = !ok && budget_.oom;
     }
+    if (ok && probe == Probe::plain) {
+      // Plain decoding's split: given back, and the drafter's own fit next, from there.
+      plain_loaded = resident_experts;
+      plans_.free(api_);
+      if (bm_) {
+        api_->close(bm_);
+        bm_ = nullptr;
+      }
+      budget_ = plan::Budget{};
+      ledger_.set_budget(0);
+      model_ = std::move(drafter_model);
+      resident_layers = before_probe->resident_layers;
+      prefill_cap_ = before_probe->prefill_cap;
+      ple_placement = before_probe->ple_placement;
+      vdev = before_probe->vdev;
+      opt_.vision_device = before_probe->vision_device;
+      load_adjustments_ = before_probe->adjustments;
+      probe = Probe::drafter;
+      probe_split = true;
+      fitter = plan::ResidencyFitter{};
+      continue;
+    }
     if (ok) break;
 
     if (!opt_.elastic_load || !oom) {
+      if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
       *err = attempt_err;
       return false;
     }
@@ -1174,22 +1226,53 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     query_vram(&free_vram, &total_vram);
     flyx_load_estimate est{};
     const bool have_est = query_estimate(free_vram, total_vram, &est);
-    if (!step_down(/*comfort_only=*/false, have_est ? &est : nullptr, free_vram, total_vram) &&
-        !(opened && smaller_prefill()) &&
-        !(have_est && total_vram && fit_weights(est, free_vram, total_vram, true, shortfall))) {
+    const auto fits = [&] { return have_est && total_vram && fit_weights(est, free_vram, total_vram, true, shortfall); };
+    bool fitted = step_down(/*comfort_only=*/false, have_est ? &est : nullptr, free_vram, total_vram) ||
+                  (opened && smaller_prefill()) || fits();
+    if (!fitted && kept_split_for_drafter && probe == Probe::none) {
+      // Plain decoding's own load first: the target alone, from the split it was held to.
+      interfaces::ModelOptions base = mo;
+      base.drafter = "none";
+      base.speculative = false;
+      std::string why;
+      if (auto plain = interfaces::open_model(file_, base, &why)) {
+        before_probe = ProbeState{resident_layers, prefill_cap_, ple_placement, vdev, opt_.vision_device,
+                                  load_adjustments_};
+        drafter_model = std::move(model_);
+        model_ = std::move(plain);
+        probe = Probe::plain;
+        fitter = plan::ResidencyFitter{};  // retries as plain decoding's own load takes them
+        fitted = true;
+      }
+    }
+    if (!fitted) {
+      if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
       *err = attempt_err;
       if (kept_for_drafter)
         *err += " Beside --drafter " + opt_.drafter + ", prefill passes stay " + std::to_string(prefill_chunk_) +
                 " rows: shorter ones could make its tokens differ from plain decoding's.";
       if (kept_split_for_drafter && plain_experts)
-        *err += " Beside --drafter " + opt_.drafter + ", the target keeps plain decoding's split by the load's "
-                "estimate, " + std::to_string(*plain_experts) + " resident experts per layer: another would leave "
-                "other experts to the CPU, whose arithmetic makes the tokens depend on the split. --gpu-experts N "
-                "chooses one split for both.";
+        *err += split_for_drafter(-1);
       return false;
     }
     log::warn("flyx: tight VRAM during load (%s); retrying with: %s", attempt_err.c_str(),
-              load_adjustments_.back().detail.c_str());
+              probe == Probe::plain && !load_adjustments_.size()     ? "the target alone, for plain decoding's split"
+              : load_adjustments_.empty()                            ? "the same split"
+                                                                     : load_adjustments_.back().detail.c_str());
+  }
+
+  if (probe_split) {
+    // The drafter loaded at its own split, not plain decoding's: it names the split, and the load fails.
+    *err = "Not enough VRAM for the target's experts at plain decoding's split beside the drafter." +
+           split_for_drafter(resident_experts);
+    plans_.free(api_);
+    if (bm_) {
+      api_->close(bm_);
+      bm_ = nullptr;
+    }
+    budget_ = plan::Budget{};
+    ledger_.set_budget(0);
+    return false;
   }
 
   // Record effective active drafter weight precision directly from the backend (ABI 48).

@@ -47,6 +47,7 @@ bool g_cpu_experts = false;  // a split of fewer than every expert takes the CPU
 uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
 int g_allocator_experts = -1;
+int g_allocator_experts_plain = -1;  // without a drafter, when set: the device takes more experts
 std::vector<int32_t> g_seen_dw;
 std::string g_active_dw;
 std::string g_opaque_options;
@@ -148,8 +149,10 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
     g_err = "Not enough VRAM (simulated non-OOM status -1)";
     return -1;
   }
+  const bool drafted = has_block(desc, FLYX_BLOCK_DFLASH2) || has_block(desc, FLYX_BLOCK_MTP);
+  const int allowed = !drafted && g_allocator_experts_plain >= 0 ? g_allocator_experts_plain : g_allocator_experts;
   if (g_oom_always || (g_oom_eagle4 && has_block(desc, FLYX_BLOCK_EAGLE4)) ||
-      (g_allocator_experts >= 0 && (!g_used_experts || int(g_used_experts - 1) > g_allocator_experts))) {
+      (allowed >= 0 && (!g_used_experts || int(g_used_experts - 1) > allowed))) {
     g_err = "Not enough VRAM while loading weights (16.00 GB GPU). Use a smaller quantization.";
     return FLYX_ERR_OOM;
   }
@@ -279,6 +282,7 @@ void reset_hooks() {
   g_expert_caps = g_layer_caps = false;
   g_cpu_experts = false;
   g_allocator_experts = -1;
+  g_allocator_experts_plain = -1;
   g_session_bytes = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
@@ -422,9 +426,10 @@ int main(int argc, char** argv) {
 
   // Where a split leaves cold experts to the CPU's arithmetic (cpu_experts) the tokens depend on the split, so beside
   // a named drafter the target keeps the split plain decoding fits.  Plain decoding keeps all eight experts here:
-  // the 300 MiB MTP drafter fits only with three, so its load fails and says why, where mapped experts (every split
-  // the same tokens) still give it their room; an explicit --gpu-experts chooses one split for both.  A 30 MiB
-  // drafter fits beside plain decoding's seven of eight and keeps them.
+  // the device takes six of them for the target alone and three beside the 300 MiB MTP drafter, so the drafter's load
+  // fails, after finding both, and names them;
+  // mapped experts (every split the same tokens) still give it their room; an explicit --gpu-experts chooses one
+  // split for both.  A 30 MiB drafter fits beside plain decoding's seven of eight and keeps them.
   for (int scenario = 0; scenario < 4; ++scenario) {
     reset_hooks();
     g_expert_caps = true;
@@ -433,6 +438,7 @@ int main(int argc, char** argv) {
     const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
     if (scenario == 3) g_mtp_bytes = 30ull << 20;
     else g_allocator_experts = 3;  // the device refuses more beside the drafter
+    if (scenario == 0) g_allocator_experts_plain = 6;  // and takes six without it
     g_free_vram = g_target_bytes + (512ull << 20) + reserve + (scenario == 3 ? 7 * (64ull << 20) + (40ull << 20)
                                                                             : 8 * (64ull << 20));
     EngineOptions eo;
@@ -445,9 +451,32 @@ int main(int argc, char** argv) {
     err.clear();
     const bool loaded = e.load(model, eo, &err);
     if (scenario == 0)
-      check(!loaded && err.find("plain decoding's split") != std::string::npos &&
-                err.find("--gpu-experts") != std::string::npos,
-            "beside a named drafter, CPU experts keep plain decoding's split and the load says why: " + err);
+    {
+      // The two splits it names: plain decoding's own load settles at the first, and at the second both load and
+      // decode the same tokens.
+      const auto at = [&](const char* before) {
+        const size_t i = err.find(before);
+        return i == std::string::npos ? -1 : std::atoi(err.c_str() + i + std::strlen(before));
+      };
+      const int plain_split = at("plain decoding loads at, "), both = at("--gpu-experts ");
+      check(!loaded && plain_split > 0 && both > 0 && both < plain_split &&
+                err.find("fits both") != std::string::npos,
+            "beside a named drafter, CPU experts keep plain decoding's split; the load fails naming the split plain "
+            "decoding loads at and one the drafter fits: " + err);
+      EngineOptions plain_eo = eo;
+      plain_eo.drafter = "none";
+      plain_eo.speculative = false;
+      Engine plain;
+      check(plain.load(model, plain_eo, &err) && int(g_used_experts) - 1 == plain_split,
+            "plain decoding's own load settles at the split the message names: " + err);
+      plain_eo.gpu_experts = both;
+      Engine plain_at, drafted_at;
+      EngineOptions drafted_eo = eo;
+      drafted_eo.gpu_experts = both;
+      check(plain_at.load(model, plain_eo, &err) && drafted_at.load(model, drafted_eo, &err) &&
+                tokens(plain_at) == tokens(drafted_at),
+            "at the split it names both load and decode the same tokens: " + err);
+    }
     else if (scenario == 1)
       check(loaded && g_used_experts == 4 && std::string(e.drafter()) == "mtp",
             "mapped experts give a named drafter room from the experts: " + err);
