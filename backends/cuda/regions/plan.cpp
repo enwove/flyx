@@ -120,6 +120,10 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* g = std::get_if<Gemma4MtpBlock>(&blk)) {
     if (m->states.ring_width != g->target_hidden || g->target_hidden != m->hidden)
       return no("the Gemma 4 assistant's ring keeps its target's hidden vector a position");
+    if (g->n_centroids) {  // cluster_head_pick scores its candidates on the head's bf16 rows, their logits uncapped
+      const auto& h = block<HeadBlock>(m, g->head);
+      if (!h.w || h.softcap > 0.f) return no("the Gemma 4 assistant's clustered head: bf16 rows without a softcap");
+    }
     for (int j = 0; j < g->layers; ++j) {
       const auto& a = block<AttnBlock>(m, g->first_layer + 2 * j);
       if (!a.kv_shared || a.hidden != g->hidden || a.gate || a.lora || !a.post_norm.w || a.sinks || a.qkv_b ||

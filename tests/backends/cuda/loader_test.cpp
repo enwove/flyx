@@ -304,6 +304,33 @@ void drafter_dimensions() {
   require(!kernel_limits(desc, &why), "DSpine tap padding would overflow");
 }
 
+// A clustered assistant head is refused at load unless cluster_head_pick can score it: its bf16 rows, no softcap.
+void clustered_assistant_head() {
+  flyx_bmodel m;
+  m.hidden = m.states.ring_width = 64;
+  HeadBlock h;
+  h.hidden = 32;
+  h.vocab = 512;
+  h.w = reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
+  Gemma4MtpBlock g;
+  g.target_hidden = 64;
+  g.head = 0;
+  g.n_centroids = 16;
+  m.blocks = {h, g};
+  std::string why;
+  require(supported(&m, g, &why), "a clustered assistant head of bf16 rows");
+  h.softcap = 30.f;
+  m.blocks[0] = h;
+  require(!supported(&m, g, &why), "a clustered assistant head with a softcap is refused");
+  h.softcap = 0.f;
+  h.w = nullptr;
+  h.wb.data = reinterpret_cast<const uint8_t*>(uintptr_t(16));
+  m.blocks[0] = h;
+  require(!supported(&m, g, &why), "a clustered assistant head of GGML blocks is refused");
+  g.n_centroids = 0;
+  require(supported(&m, g, &why), "an assistant head scored whole, of GGML blocks");
+}
+
 void staging_width() {
   const size_t limit = kLoadSlotBytes / sizeof(uint16_t);
   require(quant_row_bytes(limit, "matrix") == kLoadSlotBytes, "a BF16 row fits at the limit");
@@ -1163,6 +1190,7 @@ int main() {
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();
+    clustered_assistant_head();
     staging_width();
     strata_scratch_rows();
     copy_chunk_plans();

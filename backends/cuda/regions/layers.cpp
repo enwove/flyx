@@ -29,6 +29,7 @@ void draft_head_pick(const HeadBlock& head, const float* x, int nr, int k, int* 
 // scored by its bf16 head, their best k (ids and logits; prob and margin over those candidates), in the pick's room.
 void cluster_head_pick(const Gemma4MtpBlock& b, const HeadBlock& head, const float* x, int k, int* idx, float* val,
                        const DraftPickScratch& sc, const Launch& L, float* prob, float* margin) {
+  // supported() refuses such a head at load
   if (!head.w || head.softcap > 0.f) throw std::logic_error("cuda: a clustered assistant head not in bf16, or capped");
   const int H = head.hidden, per = head.vocab / b.n_centroids, C = b.top_k * per;
   float* cscore = sc.logits;              // [n_centroids]
