@@ -884,7 +884,7 @@ double replay_ms(cudaStream_t st, Launch launch, Before before, int reps, std::s
 // How many of a visit's candidates the CPU takes on this layer's gate|up for rounds of `rows` rows, by their count:
 // for counts n up to the round's pairs, the visit's time (graph replays: its gate|up GEMM over n of the layer's host
 // experts and as many of its resident ones as make the round's pairs) with the GPU alone, and with k of the n handed
-// to the CPU (publish, the GEMM over the rest, wait, finish), k from 1 to 4.  The best k where it saves at least 1%
+// to the CPU (publish, the GEMM over the rest, wait, finish), k from 1 to kHybridMaxJobs.  The best k where it saves at least 1%
 // and 3 us of the visit, else none; a count between two measured takes the lower one's.  The CPU's DDR reads, the GPU's
 // reads of the same DDR over the link and the hybrid kernels' own time are all in what it measures.  None where it
 // cannot measure.  note: the measured counts' takes.
@@ -986,7 +986,7 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
       int best_k = 0;
       double best = alone;
       std::string failure, each;  // each k's time, us
-      for (int k = 1; k <= std::min(n, 4); ++k) {
+      for (int k = 1; k <= std::min(n, kHybridMaxJobs); ++k) {
         HybridPublish a;
         a.slots = ids;
         a.ids = ids;

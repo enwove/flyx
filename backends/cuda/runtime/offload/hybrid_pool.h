@@ -23,9 +23,11 @@ namespace flyx::cuda {
 
 // The online take's controller (HybridPool::tune), a bias a slot (a layer and row class): pure, the times given, so
 // the tests drive it.  A late or refused answer takes 2 from its slot's bias, an answer the GPU waited more than
-// kSlowNs for takes 1, and kEarlyVisits answers in a row there before the GPU looked add 1: the CPU takes as much as it
-// finishes in time.  A bias below 0 that leaves its slot no answer to measure for a while (kProbeMinMs, doubling up to
-// kProbeMaxMs while it stays late) is tried 1 higher.  Biases stay within -kHybridMaxJobs and kHybridMaxJobs.
+// kSlowNs for takes 1, and kEarlyVisits answers in a row there before the GPU looked give 1 back, up to the table's
+// take and never past it: the table, measured with the CPU's reads beside the GPU's, says what pays (on a fast link
+// an early answer does not: handing more lost 1.2 to 2% on PCIe 5.0 x16), the bias how much less a busy CPU can do.
+// A bias below 0 that leaves its slot no answer to measure for a while (kProbeMinMs, doubling up to
+// kProbeMaxMs while it stays late) is tried 1 higher.  Biases stay within -kHybridMaxJobs and 0.
 class HybridTuner {
  public:
   struct Stats {

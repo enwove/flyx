@@ -255,12 +255,12 @@ bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out) 
     bias -= 1;
     t.early = 0;
     ++stats_.slow;
-  } else if (++t.early >= kEarlyVisits) {  // the answers keep coming before the GPU looks: one more
+  } else if (bias < 0 && ++t.early >= kEarlyVisits) {  // answers before the GPU looked again: one back
     bias += 1;
     t.early = 0;
     t.probe_ms = kProbeMinMs;
   }
-  bias = std::clamp(bias, -kHybridMaxJobs, kHybridMaxJobs);
+  bias = std::clamp(bias, -kHybridMaxJobs, 0);  // never past the table's take: the publish reads no bias there
   if (bias == t.bias) return false;
   (bias > t.bias ? stats_.raised : stats_.lowered) += 1;
   t.bias = *out = bias;

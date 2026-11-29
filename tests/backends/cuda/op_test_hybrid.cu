@@ -376,26 +376,29 @@ void hybrid_awake_case() {
 }  // namespace
 
 void test_hybrid_gate_up() {
-  // The online take's controller: kEarlyVisits answers in time raise a slot's bias, a slow one lowers it by 1, a late
-  // one by 2 (and doubles its probe interval); a bias below 0 with no answer for its interval is tried 1 higher; the
-  // bias stays within kHybridMaxJobs either way; other slots are untouched.
+  // The online take's controller: a slow answer lowers a slot's bias by 1, a late one by 2 (and doubles its probe
+  // interval); kEarlyVisits answers in time give 1 back, up to the table's take and never past it; a bias below 0 with
+  // no answer for its interval is tried 1 higher; the bias stays within -kHybridMaxJobs and 0; other slots untouched.
   {
     HybridTuner t;
     constexpr int64_t ms = 1000000;
     int bias = 0, raised = 0;
     for (int i = 0; i < HybridTuner::kEarlyVisits; ++i) raised += t.measured(5, 0, i * ms, &bias);
-    const bool up = raised == 1 && t.bias(5) == 1 && bias == 1;
-    const bool slow = t.measured(5, HybridTuner::kSlowNs + 1, 10 * ms, &bias) && t.bias(5) == 0;
-    const bool late = t.measured(5, kHybridWaitedLate, 11 * ms, &bias) && t.bias(5) == -2;
-    // The late answer doubled the probe interval to 100 ms: nothing at 60 ms on, one higher at 111 ms.
-    const bool wait = t.probe(71 * ms).empty();
-    const auto probed = t.probe(111 * ms);
+    const bool capped = raised == 0 && t.bias(5) == 0;  // early answers at the table's take: no more
+    const bool slow = t.measured(5, HybridTuner::kSlowNs + 1, 10 * ms, &bias) && t.bias(5) == -1;
+    const bool late = t.measured(5, kHybridWaitedLate, 11 * ms, &bias) && t.bias(5) == -3;
+    for (int i = 0; i < HybridTuner::kEarlyVisits; ++i) raised += t.measured(5, 0, (12 + i) * ms, &bias);
+    const bool back = raised == 1 && t.bias(5) == -2;  // answers in time again: one back, the probe interval 50 ms
+    const bool wait = t.probe(60 * ms).empty();
+    const auto probed = t.probe(69 * ms);
     const bool probe = probed.size() == 1 && probed[0] == std::pair{5, -1} && t.bias(5) == -1 && t.bias(4) == 0;
     for (int i = 0; i < 12; ++i) t.measured(6, kHybridWaitedLate, (200 + i) * ms, &bias);
     for (int i = 0; i < 12 * HybridTuner::kEarlyVisits; ++i) t.measured(7, 0, (300 + i) * ms, &bias);
-    const bool bounded = t.bias(6) == -kHybridMaxJobs && t.bias(7) == kHybridMaxJobs;
-    check(up && slow && late && wait && probe && bounded && t.stats().late == 13 && t.stats().slow == 1,
-          "HybridTuner: answers in time raise the take, slow and late ones lower it, an idle low bias is probed");
+    const bool bounded = t.bias(6) == -kHybridMaxJobs && t.bias(7) == 0;
+    check(capped && slow && late && back && wait && probe && bounded && t.stats().late == 13 && t.stats().slow == 1 &&
+              t.stats().high == 0,
+          "HybridTuner: slow and late answers lower the take, answers in time give it back up to the table's, an idle "
+          "low bias is probed");
   }
   // A visit's generation: 31 bits from 1, wrapping past 0x7fffffff to 1; its refusal never equals it.
   {
