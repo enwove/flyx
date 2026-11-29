@@ -70,6 +70,10 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   w->cpu_slots = m->host_pinned<float>(shape.outputs, can_map && m->opt.expert_mapped_output ? &w->mapped_output : nullptr);
   w->ticket = m->host_pinned<uint32_t>(1, can_map && m->opt.expert_ticket ? &w->mapped_ticket : nullptr);
   *w->ticket = 0;
+  if (can_map && m->opt.expert_ticket && m->opt.expert_mapped_output && m->opt.expert_cpu_handoff) {
+    w->published = m->host_pinned<uint32_t>(1, &w->mapped_published);
+    *w->published = 0;
+  }
   w->gpu_slots = m->alloc<float>(shape.outputs);
   w->ones = m->alloc<float>(shape.pairs);
   std::vector<float> ones(shape.pairs, 1.f);

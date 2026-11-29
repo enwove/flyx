@@ -188,6 +188,9 @@ struct BackendOptions {
   // cores within the affinity and a CPU quota).  Off keeps RowPool.
   bool expert_cpu_pool = false;
   int expert_cpu_spin_us = 2000;
+  // The CPU cold-expert path queues a visit's weighted sum before the CPU computes, the sum waiting on the GPU for the
+  // host's word that the CPU's rows are written, so no launch stands between the CPU's end and the sum.
+  bool expert_cpu_handoff = false;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
   // off).  share: the percent of a visit's host experts the CPU takes (-1: the measured crossover); threads: its
   // workers (0: the cores but one); wait_us: how long a round waits for them before computing those experts itself.

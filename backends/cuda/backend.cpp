@@ -287,6 +287,7 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("expert_cpu_profile", &BackendOptions::expert_cpu_profile),
       flag_opt("expert_cpu_pool", &BackendOptions::expert_cpu_pool),
       whole_opt("expert_cpu_spin_us", &BackendOptions::expert_cpu_spin_us),
+      flag_opt("expert_cpu_handoff", &BackendOptions::expert_cpu_handoff),
       flag_opt("expert_adapt", &BackendOptions::expert_adapt),
       flag_opt("expert_global", &BackendOptions::expert_global),
       flag_opt("profile", &BackendOptions::profile),

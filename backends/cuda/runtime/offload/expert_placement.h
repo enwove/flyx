@@ -35,6 +35,7 @@ struct ColdWorkspace {
   int *ids = nullptr, *resident_ids = nullptr, *mapped_ids = nullptr;
   float *mapped_input = nullptr, *mapped_output = nullptr;
   uint32_t *ticket = nullptr, *mapped_ticket = nullptr;
+  uint32_t *published = nullptr, *mapped_published = nullptr;  // expert_cpu_handoff: the CPU's rows are written
   uint32_t next_ticket = 0;
   float *input = nullptr, *cpu_slots = nullptr, *gpu_slots = nullptr, *ones = nullptr;
   std::vector<float> act;

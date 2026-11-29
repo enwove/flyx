@@ -1529,17 +1529,28 @@ void moe_resident_ids(const int* ids, int* safe, int pairs, int hot, cudaStream_
   k_moe_resident_ids<<<ceil_div(pairs, 128), 128, 0, st>>>(ids, safe, pairs, hot);
 }
 
-// Cold output is published by the host before launch. Each slot retains its original FMA position.
+// Cold output is published by the host before launch, or (published) before the host's word holds `generation`: then
+// each block waits for it, and reads the host's rows uncached. Each slot retains its original FMA position.
 __global__ void k_moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident,
-                                 const float* weights, int top_k, int hidden, float* out, bool accumulate) {
+                                 const float* weights, int top_k, int hidden, float* out, bool accumulate,
+                                 const uint32_t* published, uint32_t generation) {
+  if (published) {
+    if (threadIdx.x == 0) {
+      ::cuda::atomic_ref<uint32_t, ::cuda::thread_scope_system> word(*const_cast<uint32_t*>(published));
+      while (word.load(::cuda::memory_order_acquire) != generation) __nanosleep(64);
+    }
+    __syncthreads();
+  }
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n >= hidden) return;
   const size_t row = blockIdx.y;
   float total = 0.f;
   for (int k = 0; k < top_k; ++k) {
     const size_t pair = row * top_k + k;
-    const float* source = ids[pair] >= resident ? cold : slots;
-    total = __fmaf_rn(weights[pair], source[pair * hidden + n], total);
+    const bool host = ids[pair] >= resident;
+    const float* source = host ? cold : slots;
+    const float v = host && published ? __ldcv(source + pair * hidden + n) : source[pair * hidden + n];
+    total = __fmaf_rn(weights[pair], v, total);
   }
   float& result = out[row * hidden + n];
   result = accumulate ? result + total : total;
@@ -1647,13 +1658,14 @@ void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int 
 }
 
 void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident, const float* weights,
-                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st) {
+                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st,
+                    const uint32_t* published, uint32_t generation) {
   for (int at = 0; at < rows;) {
     const int count = std::min(rows-at, kMaxGridY);
     const size_t first = size_t(at)*top_k;
     k_moe_sum_mapped<<<dim3(ceil_div(hidden, 256), count), 256, 0, st>>>(
         slots + first*hidden, cold + first*hidden, ids + first, resident, weights + first, top_k, hidden,
-        out + size_t(at)*hidden, accumulate);
+        out + size_t(at)*hidden, accumulate, published, generation);
     at += count;
   }
 }

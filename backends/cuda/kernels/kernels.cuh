@@ -2160,8 +2160,11 @@ struct HybridFinish {
 // pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the CPU computes (cpu_gate_up_type).
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
 
+// published (mapped host memory, or null): the kernel first waits until it holds `generation`, the host's word that
+// `cold` is written (expert_cpu_handoff: the sum is queued before the CPU computes), then reads `cold` uncached.
 void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident, const float* weights,
-                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st);
+                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st,
+                    const uint32_t* published = nullptr, uint32_t generation = 0);
 void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st,
                    ResidentRoutes resident = {});
 void moe_resident_ids(const int* ids, int* safe, int pairs, int hot, cudaStream_t st);
