@@ -463,14 +463,15 @@ void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, c
 // narrow shapes and within 6% on the wide ones.  2: 64 x 64 and 3: 64 x 32
 // (two warps along N), for a short pass whose 64 x 128 tiles leave SMs idle:
 // a 2560-column weight is 20 such tiles per 64 rows.  4: 64 x 32 in 6 stages,
-// 5: 64 x 64 in 4, 6: 64 x 128 in 4, 7: 128 x 32 in 6, 8: 128 x 64 in 4: a
-// short pass's, whose few k-tiles in flight a block leave it waiting on memory
-// (a long K most: 12B's MLP down projection, K 15360, in 64 x 32 tiles of 2
-// stages streams its weights at 400 GB/s of the RTX PRO 6000's 1.8 TB/s).
-// 9: 64 x 64 in 3 stages, 10: 64 x 32 in 4, 11: 64 x 128 in 2, in k-tiles of
-// 64 (bf16 weights, K % 64 == 0): a stage reads 128 bytes of a weight row, not
-// 64, and a short pass streams its weights at up to 1.4 TB/s there (12B's down
-// projection at 24 rows: 155 -> 96 us).
+// 5: 64 x 64 in 4, 6: 64 x 128 in 4, 7: 128 x 32 in 6, 8: 128 x 64 in 4:
+// deeper pipelines for a short pass, whose few k-tiles in flight a block leave
+// it waiting on memory (a long K most: 12B's MLP down projection, K 15360, in
+// 64 x 32 tiles of 2 stages streams its weights at 400 GB/s of the RTX PRO
+// 6000's 1.8 TB/s).  9: 64 x 64 in 3 stages, 10: 64 x 32 in 4, 11: 64 x 128 in
+// 2, in k-tiles of 64 (bf16 weights, K % 64 == 0; else 5's, 4's and 6's tiles):
+// a stage reads 128 bytes of a weight row, not 64, and a short pass streams its
+// weights at up to 1.4 TB/s there (12B's down projection at 24 rows: 155 -> 96
+// us), faster than 4-8 (tc_auto_config).
 template <bool FP4, int WN, int WM, int ST, bool GLU, int BN, int BK = kTcBK>
 void launch_tc_cfg(const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
                    float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu, int act) {
@@ -565,17 +566,14 @@ int tc_pick(const TcCand* c, int n, int M, int N, int64_t sms, double cover) {
   return c[best].cfg;
 }
 
-// The configuration a prefill GEMM gets.  bf16 weights in a pass of up to 256
-// rows (a short prompt's), whose weights a wave or two of blocks read once: with
-// K % 64 == 0 the k-tiles of 64, of 64 x 128, 64 x 64 and 64 x 32 tiles the one
-// whose blocks reach the most SMs (up to half the slots, one block an SM here),
-// then of the fewest waves, then the widest: RTX PRO 6000 (cuda_bench tcg,
-// Gemma 4's dense shapes at 24-256 rows) 1.7% over the best configuration of
-// each shape and row count, where the rule below is 32% over.  Otherwise the
-// deeper pipelines in k-tiles of 32: 64 x 32 for one row tile of a wide weight
-// (more than 2.5 of those tiles an SM), else of 64 x 64, 128 x 64 and 64 x 128
-// the one of the fewest waves, then of no SM idle, then in that order (2.2%
-// over the best of those).
+// The configuration a prefill GEMM gets.  bf16 weights with K % 64 == 0 in a
+// pass of up to 256 rows (a short prompt's), whose weights a wave or two of
+// blocks read once: the k-tiles of 64, of 64 x 128, 64 x 64 and 64 x 32 tiles
+// the one whose blocks reach the most SMs (up to half the slots, one block an
+// SM here), then of the fewest waves, then the widest: RTX PRO 6000
+// (cuda_bench tcg, Gemma 4's dense shapes at 24-256 rows) 1.7% over the best
+// configuration of each shape and row count, against 32% for the deeper
+// pipelines in k-tiles of 32 (configurations 4-8) alone.
 // Otherwise by its 64 x 128 tiles per SM (b):
 // 64 x 32 below b = 0.5, 64 x 64 below 6 (NVFP4) or 2.5 (bf16 weights), else
 // 64 x 128.  From cuda_bench tc on the RTX 5070 Ti (Qwen3.5-4B shapes, 32-2048
@@ -591,29 +589,6 @@ int tc_auto_config(int M, int N, int K) {
                               {9, 64, 64, tc_blocks_per_sm<FP4, 4, 1, 3, GLU, 64, 64>()},
                               {10, 64, 32, tc_blocks_per_sm<FP4, 2, 1, 4, GLU, 32, 64>()}};
       return tc_pick(cands, 3, M, N, sms, 0.5);
-    }
-    if (M <= 256) {
-      if (M <= 64 && 2 * int64_t(ceil_div(N, 32)) >= 5 * sms) return 4;
-      struct Cand {
-        int cfg, bm, bn, per_sm;
-      };
-      const Cand cands[] = {{5, 64, 64, tc_blocks_per_sm<FP4, 4, 1, 4, GLU, 64>()},
-                            {8, 128, 64, tc_blocks_per_sm<FP4, 4, 2, 4, GLU, 64>()},
-                            {6, 64, 128, tc_blocks_per_sm<FP4, 4, 1, 4, GLU, 128>()}};
-      int best = 0;
-      int64_t best_waves = 0;
-      bool best_idle = true;
-      for (int i = 0; i < 3; ++i) {
-        const int64_t t = int64_t(ceil_div(M, cands[i].bm)) * ceil_div(N, cands[i].bn), slots = cands[i].per_sm * sms;
-        const int64_t waves = (t + slots - 1) / slots;
-        const bool idle = t < sms;
-        if (i == 0 || waves < best_waves || (waves == best_waves && best_idle && !idle)) {
-          best = i;
-          best_waves = waves;
-          best_idle = idle;
-        }
-      }
-      return cands[best].cfg;
     }
   }
   const int64_t tiles = int64_t(ceil_div(M, 64)) * ceil_div(N, 128);
