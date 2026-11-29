@@ -1568,7 +1568,7 @@ void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base,
   const auto cache = dir / "hybrid_takes";
   std::error_code ec;
   std::filesystem::remove_all(cache, ec);
-  const std::string measured = ",expert_hybrid=1,expert_hybrid_cache=" + cache.generic_string();
+  const std::string measured = ",expert_hybrid=1,expert_hybrid_share=-1,expert_hybrid_cache=" + cache.generic_string();
   std::vector<int32_t> want_tokens, want_pair;
   std::vector<float> want_logits;
   for (const std::string place :

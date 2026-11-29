@@ -37,7 +37,7 @@ struct MappedExpertPair {
   // The hybrid cold experts (expert_hybrid, weight-offload.md): [n_experts] by physical slot, the CPU's workers can
   // read every page of the expert's gate|up (ExpertAddressSpace::cpu_readable); null where this layer hands the CPU
   // none.  How many of a visit's candidates the CPU takes, by their count: for rounds of fewer than four rows and of
-  // four or more (hybrid_take_for), measured at load or a share (option expert_hybrid_share).
+  // four or more (hybrid_take_for): a share (option expert_hybrid_share, 50% by default) or measured at load (-1).
   const uint8_t* cpu_ok = nullptr;
   HybridTake hybrid_take[2];
   const HybridTake& hybrid_take_for(int rows) const { return hybrid_take[rows >= kHybridTakeWideRows]; }
@@ -118,6 +118,8 @@ private:
   // The CPU's take on the layer for rounds of `rows` rows, measured (mapped_experts.cpp); note: what it measured.
   HybridTake calibrate_take(flyx_bmodel* model, const MappedExpertPair& layer, int rows, HybridValue* value,
                             std::string* note);
+  // expert_hybrid_share=-1: every hybrid layer's tables measured, or this machine's from the cache (start_hybrid).
+  void measured_takes(flyx_bmodel* model, CpuIsa isa);
   void publish_residency(std::pair<int, int> pair, Histogram& h) const;
   bool record_decode(Histogram& h);
   void observe(bool between_requests = false);

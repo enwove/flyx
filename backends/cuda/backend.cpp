@@ -233,7 +233,7 @@ OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
           }};
 }
 
-// expert_hybrid_share: a percent of a visit's host candidates, or -1 (the default) for the take the load measured.
+// expert_hybrid_share: a percent of a visit's host candidates (50 the default), or -1 for the take the load measures.
 OptionSpec share_opt(const char* name, int BackendOptions::*field) {
   OptionSpec spec = whole_opt(name, field);
   spec.parse = [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {

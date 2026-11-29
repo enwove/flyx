@@ -917,7 +917,7 @@ void env_aliases() {
   const KernelOptions given = resolved("sc_cluster=1,warm=0,side_companion=0", empty).kernels;
   require(given.sc_cluster == 1 && given.warm == 0 && !given.side_companion, "options beside empty variables");
 
-  // expert_hybrid_share as docs/server.md has it: -1 (the measured take, the default) or a percent from 0 to 100.
+  // expert_hybrid_share as docs/server.md has it: -1 (the measured take) or a percent from 0 to 100 (50 the default).
   for (const auto& [text, want] : {std::pair{"expert_hybrid_share=-1", -1}, std::pair{"expert_hybrid_share=0", 0},
                                    std::pair{"expert_hybrid_share=100", 100}}) {
     BackendOptions o;
