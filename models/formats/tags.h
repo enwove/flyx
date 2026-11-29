@@ -19,7 +19,8 @@ struct TagSyntax {
   bool thinking = true;        // <think> blocks exist
   CallReader calls = nullptr;  // null: no tool calls, <tool_call> is text
   const CallSyntax* written = nullptr;  // how calls are written (grammars); with `calls`
-  // A thinking block's marks in a reply grammar, and what follows its end (Gemma 4: <|channel>, <channel|>, nothing)
+  // A thinking block's marks (the block a generation prompt leaves open, a thinking budget's markers, reply grammars)
+  // and what follows its end in a reply grammar (Gemma 4: <|channel>, <channel|>, nothing)
   const char* think_open = "<think>";
   const char* think_close = "</think>";
   const char* think_after = "\n\n";

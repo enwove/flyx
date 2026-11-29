@@ -475,7 +475,8 @@ add_test(NAME drafter_speeds COMMAND drafter_speeds_test)
 add_test(NAME hub_search COMMAND hub_search_test)
 add_test(NAME chat_replies COMMAND tags_test)
 add_test(NAME chat_harmony COMMAND harmony_format_test)
-add_test(NAME chat_gemma4 COMMAND gemma4_format_test)
+# Gemma 4's replies read back, and the chat of its own template: its thinking marks, its reply grammar.
+add_test(NAME chat_gemma4 COMMAND gemma4_format_test ${CMAKE_SOURCE_DIR}/tests/core/render/templates/gemma4.jinja)
 # Qwen3.5's own renderer against the Jinja engine on generated conversations, and its calls read back.
 add_test(NAME chat_qwen35 COMMAND qwen35_format_test ${ASSETS}/tiny.flyx
                                   ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja)

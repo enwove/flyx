@@ -23,10 +23,8 @@ bool is_gemma4_template(std::string_view source);
 std::unique_ptr<interfaces::OutputParser> make_gemma4_parser(bool in_reasoning,
                                                              const std::vector<interfaces::ojson>* tools);
 
-// Whether the generation prompt leaves a thought open (its last <|channel> not closed).
-bool gemma4_opens_reasoning(std::string_view gen);
-
-// Gemma 4's tag syntax for reply grammars: thinking between <|channel> and <channel|>, calls as above.
+// Gemma 4's tag syntax: thinking between <|channel> and <channel|> (a generation prompt's open thought, a thinking
+// budget's markers, reply grammars), calls as above (reply grammars; make_gemma4_parser reads them).
 extern const TagSyntax kGemma4Syntax;
 
 // A Gemma value (the arguments of a call, ARGS above) as JSON; null where it is not one.

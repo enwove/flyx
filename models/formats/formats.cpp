@@ -63,6 +63,7 @@ class Chat : public interfaces::Chat {
     if (is_gemma4_template(source_)) {  // Gemma 4: <|channel>thought..<channel|>, <|tool_call>call:NAME{..}<tool_call|>
       format_ = "gemma4";
       gemma4_ = true;
+      syntax_ = kGemma4Syntax;
       return;
     }
     // Tool calls written as XML: Qwen3.5, Qwen3-Coder (llama.cpp's test, chat.cpp "Qwen3-Coder").
@@ -86,11 +87,10 @@ class Chat : public interfaces::Chat {
   }
 
   bool opens_reasoning(std::string_view gen) const override {
-    if (gemma4_) return gemma4_opens_reasoning(gen);
     if (harmony_) return harmony_opens_reasoning(gen);
     if (inkling2_ || !syntax_.thinking) return false;
-    size_t open = gen.rfind("<think>");
-    return open != std::string_view::npos && gen.find("</think>", open) == std::string_view::npos;
+    size_t open = gen.rfind(syntax_.think_open);
+    return open != std::string_view::npos && gen.find(syntax_.think_close, open) == std::string_view::npos;
   }
 
   std::unique_ptr<interfaces::OutputParser> parser(bool in_reasoning, const std::vector<ojson>* tools) const override {
@@ -107,7 +107,6 @@ class Chat : public interfaces::Chat {
                             bool in_reasoning) const override {
     if (inkling2_) return inkling2_reply_grammar(inkling2_tools_ ? tools : std::vector<ojson>{}, rules);
     if (harmony_) return {};  // no reply grammar for harmony's channels yet: replies unconstrained
-    if (gemma4_) return formats::reply_grammar(kGemma4Syntax, tools, rules, in_reasoning);
     return formats::reply_grammar(syntax_, tools, rules, in_reasoning);
   }
 
@@ -119,7 +118,7 @@ class Chat : public interfaces::Chat {
     if (inkling2_) return *open = "<|content_thinking|>", *close = "<|end_message|>", true;
     if (harmony_) return harmony_thinking_markers(open, close), true;
     if (!syntax_.thinking) return false;
-    return *open = "<think>", *close = "</think>", true;
+    return *open = syntax_.think_open, *close = syntax_.think_close, true;
   }
 
   const interfaces::SpentBudget* spent_budget(bool calls) const override {

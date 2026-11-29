@@ -284,11 +284,6 @@ bool is_gemma4_template(std::string_view source) {
   return has(source, "<|tool_call>call:") && has(source, "<|turn>") && has(source, kChannelOpen);
 }
 
-bool gemma4_opens_reasoning(std::string_view gen) {
-  const size_t open = gen.rfind(kChannelOpen);
-  return open != std::string_view::npos && gen.find(kChannelClose, open) == std::string_view::npos;
-}
-
 std::unique_ptr<interfaces::OutputParser> make_gemma4_parser(bool in_reasoning, const std::vector<ojson>* tools) {
   return std::make_unique<Gemma4Parser>(in_reasoning, tools);
 }

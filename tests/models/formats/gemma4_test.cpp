@@ -2,11 +2,17 @@
 // Reading Gemma 4's replies back (models/formats/gemma4.h): the thought channel as thinking, its label and the format's
 // newlines left out; tool calls in Gemma's values as JSON arguments; an unclosed thought a call opens, empty, doubled
 // and stray channel marks; a malformed call as its text; the same whether the reply arrives at once or byte by byte.
-// The template recognised by its marks, a generation prompt's open thought, and the reply grammar's marks.
+// The template recognised by its marks; the chat of Gemma 4's own template with its thinking marks wherever the
+// engine looks for them: a generation prompt's open thought, a thinking budget's markers, the reply grammar.
+//
+//   gemma4_format_test GEMMA4.jinja
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
+#include "core/modelfile/modelfile.h"
 #include "models/formats/gemma4.h"
 #include "tests/common/check.h"
 
@@ -62,7 +68,11 @@ interfaces::ToolCall call(const std::string& name, const std::string& args) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    std::fprintf(stderr, "usage: gemma4_format_test GEMMA4.jinja\n");
+    return 2;
+  }
   flyx::test::print_passes = true;
   same_at_every_step("a thought, then the answer", "<|channel>thought\nThe user greets me.\n<channel|>Hello!",
                      {"The user greets me.", "Hello!", {}});
@@ -101,10 +111,6 @@ int main() {
         "Gemma values: a malformed one is none");
   check(is_gemma4_template("{{ '<|turn>' }}<|channel>x<|tool_call>call:{{ name }}"), "the template by its marks");
   check(!is_gemma4_template("<|im_start|><tool_call>"), "another template is not Gemma 4's");
-  check(gemma4_opens_reasoning("<|turn>model\n<|channel>thought\n") &&
-            !gemma4_opens_reasoning("<|turn>model\n<|channel>thought\n<channel|>") &&
-            !gemma4_opens_reasoning("<|turn>model\n"),
-        "a generation prompt's open thought");
   const std::vector<ojson> tools = kTools;
   interfaces::ReplyRules rules;
   rules.tools = interfaces::ReplyRules::kRequired;
@@ -112,5 +118,26 @@ int main() {
   check(g.find("<|tool_call>call:get_weather") != std::string::npos && g.find("<tool_call|>") != std::string::npos &&
             g.find("\"gemma\"") != std::string::npos && g.find("<think>") == std::string::npos,
         "the reply grammar: Gemma's call marks and argument style, no <think>");
+
+  std::ifstream in(argv[1], std::ios::binary);
+  std::string err;
+  const auto chat = interfaces::open_chat(ModelFile(), std::string(std::istreambuf_iterator<char>(in), {}), &err);
+  if (!chat || std::string(chat->format()) != "gemma4") {
+    check(false, std::string(argv[1]) + ": not Gemma 4's chat format (" + (chat ? chat->format() : err) + ")");
+    return flyx::test::finish("gemma4_format_test");
+  }
+  check(chat->opens_reasoning("<|turn>model\n<|channel>thought\n") &&
+            !chat->opens_reasoning("<|turn>model\n<|channel>thought\n<channel|>") &&
+            !chat->opens_reasoning("<|turn>model\n"),
+        "the template's chat: a generation prompt's open thought");
+  std::string open, close;
+  const bool markers = chat->thinking_markers(&open, &close);
+  check(markers && open == "<|channel>" && close == "<channel|>" && !chat->spent_budget(false) &&
+            !chat->spent_budget(true),
+        "the template's chat: a thinking budget's markers are the channel's, \"" + open + "\" and \"" + close +
+            "\", nothing refused once it is spent");
+  for (bool in_reasoning : {false, true})
+    check(chat->reply_grammar(tools, rules, in_reasoning) == reply_grammar(kGemma4Syntax, tools, rules, in_reasoning),
+          std::string("the template's chat: the reply grammar in Gemma's syntax") + (in_reasoning ? ", thought open" : ""));
   return flyx::test::finish("gemma4_format_test");
 }
