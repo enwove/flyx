@@ -55,6 +55,7 @@ struct Budget {
   bool auto_exact = false;
   std::string copy_note;
   int declined_pair_host_rows = 0;  // exact host rows before AUTO's switch in a feasible but declined pair
+  int declined_pair_copies = 0;     // low-bit copies more in host memory in a feasible but declined pair
   // True when account() returned false due to insufficient device memory (not a non-OOM backend error).
   bool oom = false;
 };
@@ -143,8 +144,11 @@ bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
 
 // Try to fit two sessions at the context and attention precision account() selected for one.
 // The model and workspace are already charged to the ledger.
-// With preserve_exact_prefix, keep the single-session layout if the pair would spill more rows read before AUTO's switch.
+// With preserve_placement (sessions the engine decides, not --sessions), keep the single-session layout if the pair
+// would spill more rows read before AUTO's switch (declined_pair_host_rows) or keep more layers' low-bit copies in host
+// memory (declined_pair_copies): each is read over the bus every round, and a second full-context session only pays
+// under two long conversations at once.
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
-                        const ResourceLedger& ledger, Budget* budget, bool preserve_exact_prefix = false);
+                        const ResourceLedger& ledger, Budget* budget, bool preserve_placement = false);
 
 }  // namespace flyx::plan

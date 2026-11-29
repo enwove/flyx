@@ -242,9 +242,33 @@ int main() {
     std::string err;
     check(plan::account(&automatic, nullptr, false, false, &ctx, 0, tiers, &ledger, &b, &err), "AUTO copy budget: " + err);
     const int dev = b.layout.device_positions;
+    // Sessions the engine decides (preserve_placement): the pair would read thirteen copies over the bus every round
+    // where one session reads none, so one session keeps its layout.
+    const uint64_t solo_bytes = b.session_bytes;
+    plan::fit_second_session(&automatic, nullptr, tiers, ledger, &b, true);
+    check(b.layout.copy_host == 0 && b.layout.device_positions == dev && b.session_bytes == solo_bytes &&
+              b.declined_pair_copies == 13 && b.declined_pair_host_rows == 0,
+          "automatic sessions decline a pair that keeps thirteen more copies in host memory");
     plan::fit_second_session(&automatic, nullptr, tiers, ledger, &b);
-    check(dev == 1024 && b.layout.device_positions == dev && b.layout.copy_host == 13 && b.session_bytes <= left / 2,
-          "two sessions keep AUTO's switch and bits with thirteen host copies");
+    check(dev == 1024 && b.layout.device_positions == dev && b.layout.copy_host == 13 && b.session_bytes <= left / 2 &&
+              b.declined_pair_copies == 0,
+          "two sessions asked for keep AUTO's switch and bits with thirteen host copies");
+  }
+  {  // A pair that keeps as many copies in host memory as one session: automatic sessions take it.
+    auto copies = fake();
+    copies.seq_size = seq_size_copy;
+    ResourceLedger ledger;
+    plan::Budget b;
+    plan::KvTiers tiers{-1, int64_t(64 * kGiB)};
+    tiers.method = FLYX_KV_STRATA;
+    tiers.copy_gpu = 0;  // every copy in host memory, one session or two
+    int ctx = 65536;
+    std::string err;
+    check(plan::account(&copies, nullptr, false, false, &ctx, 0, tiers, &ledger, &b, &err) && b.layout.copy_host == 16,
+          "every copy in host memory: " + err);
+    plan::fit_second_session(&copies, nullptr, tiers, ledger, &b, true);
+    check(b.layout.copy_host == 16 && b.declined_pair_copies == 0 && b.session_bytes <= left / 2,
+          "automatic sessions take a pair that keeps no more copies in host memory");
   }
   {
     ResourceLedger ledger;
