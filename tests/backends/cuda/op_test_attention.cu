@@ -29,6 +29,31 @@ __global__ void k_check_e4m3_sw(uint16_t* sw_bits, uint16_t* ref_bits, float* sw
     ref_f[base + i] = __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3)));
   }
 }
+
+// numerics.md K for attention_flash: the rows as two passes, split at each of the rows 1..16, give one pass's bits.
+// The splits put each row in each of the 16 rows of a warp's tile (either half of its fragments: two copies of the
+// kernel's code), and before and past every key tile's barrier.
+void expect_flash_splits(const std::string& what, const float* dq, const KvRef& kv, int nh, int nkv, int hd, int rows,
+                         const DevParams* P, const float* gate, int ld, const Vec& whole) {
+  const float sc = float(1.0 / std::sqrt(hd));
+  float* d = dev<float>(whole.size());
+  const int last = std::min(rows - 1, 16);
+  double worst = 0;
+  int worst_at = 0;
+  for (int s = 1; s <= last; ++s) {
+    attention_flash(dq, kv, nh, nkv, hd, s, sc, P, gate, ld, d, nh * hd, TL);
+    attention_flash(dq + size_t(s) * nh * hd, kv, nh, nkv, hd, rows - s, sc, P, gate + size_t(s) * ld, ld,
+                    d + size_t(s) * nh * hd, nh * hd, TL, s);
+    const double err = relative_error(down(d, whole.size()), whole);
+    if (err > worst) worst = err, worst_at = s;
+  }
+  CK(cudaFree(d));
+  const std::string name = what + ", passes split at rows 1.." + std::to_string(last) + ": same bits";
+  std::printf("  %-4s %-48s rel err %.2e (tol 0e+00)", worst == 0 ? "ok" : "FAIL", name.c_str(), worst);
+  if (worst != 0) std::printf(", the worst split at row %d", worst_at);
+  std::printf("\n");
+  if (worst != 0) ++g_fail;
+}
 }  // namespace
 
 // attn_prep + attention against the reference, causal (target) and block (drafter) masks; window > 0: each row
@@ -354,17 +379,9 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
                                 nh * hd, TL)) {
     expect("attention, tensor cores (binary16 q and p) " + tag, down(dout, out.size()), out, 3e-3);
     // key tiles sit on absolute positions: a row's bits do not depend on where its pass starts
-    const int s = rows / 3;
-    if (s > 0) {
-      const Vec whole = down(dout, out.size());
-      float* dsplit = dev<float>(out.size());
-      const float sc = float(1.0 / std::sqrt(hd));
-      attention_flash(dq, dK, dV, nh, nkv, hd, s, sc, P, dqkv + nh * hd, ld, dsplit, nh * hd, TL);
-      attention_flash(dq + size_t(s) * nh * hd, dK, dV, nh, nkv, hd, rows - s, sc, P, dqkv + size_t(s) * ld + nh * hd,
-                      ld, dsplit + size_t(s) * nh * hd, nh * hd, TL, s);
-      expect("attention, tensor cores, pass split at row " + std::to_string(s) + ": same bits " + tag,
-             down(dsplit, out.size()), whole, 0);
-    }
+    if (rows > 1)
+      expect_flash_splits("attention, tensor cores " + tag, dq, KvRef{dK, dV, nullptr, nullptr}, nh, nkv, hd, rows, P,
+                          dqkv + nh * hd, ld, down(dout, out.size()));
     expect_windows<kv16>("attention, tensor cores " + tag, dq, dK, dV, nullptr, nullptr, nh, nkv, hd, rows, ctx + rows,
                          P, dqkv + nh * hd, ld, down(dout, out.size()));
   }
@@ -565,17 +582,10 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
   }
   if (attention_flash(dq, kv, nh, nkv, hd, rows, float(1.0 / std::sqrt(hd)), P, dqkv + nh * hd, ld, dout, nh * hd, TL)) {
     expect("attention, fp8 cache, tensor cores " + tag, down(dout, out.size()), out, 3e-3);
-    const int s = rows / 3;
-    if (s > 0) {
-      const Vec whole = down(dout, out.size());
-      const float sc = float(1.0 / std::sqrt(hd));
-      attention_flash(dq, kv, nh, nkv, hd, s, sc, P, dqkv + nh * hd, ld, dout1, nh * hd, TL);
-      attention_flash(dq + size_t(s) * nh * hd, kv, nh, nkv, hd, rows - s, sc, P, dqkv + size_t(s) * ld + nh * hd, ld,
-                      dout1 + size_t(s) * nh * hd, nh * hd, TL, s);
-      expect("attention, fp8 cache, tensor cores, pass split at row " + std::to_string(s) + ": same bits " + tag,
-             down(dout1, out.size()), whole, 0);
-    }
     const Vec whole = down(dout, out.size());
+    if (rows > 1)
+      expect_flash_splits("attention, fp8 cache, tensor cores " + tag, dq, kv, nh, nkv, hd, rows, P, dqkv + nh * hd,
+                          ld, whole);
     expect_windows<uint8_t>("attention, fp8 cache, tensor cores " + tag, dq, dK, dV, dKs, dVs, nh, nkv, hd, rows,
                             ctx + rows, P, dqkv + nh * hd, ld, whole);
     if (hd == 256 && nh == 24 && nkv == 4 && rows >= 16) {

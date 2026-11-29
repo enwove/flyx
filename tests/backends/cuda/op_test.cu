@@ -109,6 +109,9 @@ int main(int argc, char** argv) {
   test_attention(128, 64, 48, 8, 9, 700, true, 1e6);     // G = 6 at head dim 128, rows not a multiple of two
   test_attention(128, 64, 64, 8, 16, 300, true, 1e6);    // G = 8
   test_attention(256, 64, 32, 4, 3, 300, true, 1e6);     // G = 8 at head dim 256
+  // Two query heads a KV head (Qwen3-0.6B, 1.7B): the per-head prefill kernel, a block a head, over several key tiles.
+  test_attention(128, 64, 16, 8, 37, 300, true, 1e6);
+  test_attention(256, 64, 8, 4, 37, 300, true, 1e7);     // ... at head dim 256
   // No q/k norms (Llama) in MiniCPM5-1B's layer: 16 query heads on 2 KV heads of 128, the whole head
   // rotated.  100 rows give a block three heads, which the barrier standing in for the norm's sum keeps apart.
   test_attention(128, 128, 16, 2, 16, 300, true, 5e6, 0, false);   // verify rows

@@ -167,7 +167,9 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
         mma_f16(s[j], a, b);
       }
     }
-    // scale, mask, online softmax (rows g and g+8 of the warp's 16)
+    // scale, mask, online softmax (rows g and g+8 of the warp's 16).  The products and the sum with explicit
+    // roundings (numerics.md rule 2): the two halves are two copies of this code, which contraction may fuse apart
+    // (l * alpha with a p in one of them), and a row is either half as its pass's start puts it (numerics.md K).
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       const int row = wrow0 + g + 8 * half, qpos = base + row;
@@ -178,7 +180,8 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
         for (int e = 0; e < 2; ++e) {
           const int key = k0 + j * 8 + 2 * t + e;
           float& v = s[j][2 * half + e];
-          v = (row < rows && key <= qpos && (!win.sliding || key > qpos - win.sliding)) ? v * sl2 : -INFINITY;
+          v = (row < rows && key <= qpos && (!win.sliding || key > qpos - win.sliding)) ? __fmul_rn(v, sl2)
+                                                                                         : -INFINITY;
           mx = fmaxf(mx, v);
         }
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
@@ -186,7 +189,7 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
       const float mnew = fmaxf(m[half], mx);
       const float alpha = mnew == -INFINITY ? 1.f : exp2f(m[half] - mnew);
       m[half] = mnew;
-      l[half] *= alpha;
+      l[half] = __fmul_rn(l[half], alpha);
 #pragma unroll
       for (int n = 0; n < NT; ++n) {
         o[n][2 * half] *= alpha;
@@ -198,7 +201,7 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
         for (int e = 0; e < 2; ++e) {
           float& v = s[j][2 * half + e];
           v = mnew == -INFINITY ? 0.f : exp2f(v - mnew);
-          l[half] += v;
+          l[half] = __fadd_rn(l[half], v);
         }
     }
 #pragma unroll
@@ -225,8 +228,8 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
     sum += __shfl_xor_sync(0xffffffffu, sum, 2);
     const int row = wrow0 + g + 8 * half;
     if (row >= rows) continue;
-    // a sink joins the denominator, in the scores' log2 units (exp2 of its excess over the row's maximum)
-    if (win.sinks) sum += exp2f(fminf(win.sinks[h] * 1.4426950408889634f - m[half], 126.f));
+    // a sink joins the denominator, in the scores' log2 units (exp2 of its excess over the row's maximum, one rounding)
+    if (win.sinks) sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
     const float inv = sum > 0.f ? 1.f / sum : 0.f;
 #pragma unroll
     for (int n = 0; n < NT; ++n)
@@ -522,7 +525,7 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
     const int row = wrow0 + g + 8 * half;
     const bool live = row < rows;
     if (!out.q8 && !live) continue;
-    if (live && win.sinks) sum += exp2f(fminf(win.sinks[h] * 1.4426950408889634f - m[half], 126.f));
+    if (live && win.sinks) sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
     const float inv = sum > 0.f ? 1.f / sum : 0.f;
     float v[NT][2];
 #pragma unroll
@@ -929,7 +932,8 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
     sum += __shfl_xor_sync(0xffffffffu, sum, 2);
     const int row = wrow0 + g + 8 * half;
     if (row >= rows) continue;
-    if (win.sinks) sum += exp2f(fminf(win.sinks[h] * 1.4426950408889634f - m[half], 126.f));  // as k_flash_prefill
+    if (win.sinks)  // as k_flash_prefill
+      sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
     const int ve = ve_get(ve_pack, half);
     const float vback = FP8 && ve != kGqaVeUnset ? pow2_f32(ve - kGqaPTop) : 1.f;
     const float inv = (sum > 0.f ? 1.f / sum : 0.f) * vback;
