@@ -36,6 +36,9 @@ struct Plans {
   std::string refused;
   // That drafter when the backend lowered none of its widths (the rounds are then the ones without it); else -1.
   int refused_drafter = -1;
+  // The rows a round of several sequences may hold (launch_batch): as many as the widest round of given drafts the
+  // backend lowers, lookup rounds or not (its wide rounds), FLYX_MAX_ROWS at least.
+  int batch_rows = FLYX_MAX_ROWS;
   // True when build() failed due to device memory exhaustion (FLYX_ERR_OOM).
   bool oom = false;
 
@@ -83,8 +86,9 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
 // the draft counts the model names for it (Model::draft_widths), or with
 // `fixed_width` >= 0 only that many drafts (at most a drafter's widest; 0:
 // plain decoding alone); with `draft_trees` (and no fixed width), every drafter's trees of draft_tree_widths() the
-// backend lowers (a drafter that drafts no trees has none); with `given`, also the rounds of given_widths(); and the
-// tree rounds of tree_widths() where the backend has them (a backend that refuses them gets none).  A drafter that
+// backend lowers (a drafter that drafts no trees has none); with `given`, also the rounds of given_widths() (and the
+// wide ones it lowers); and the tree rounds of tree_widths() where the backend has them (a backend that refuses them
+// gets none); with `given` or not, `batch_rows` by the widest round of given drafts it lowers.  A drafter that
 // drafts nothing but trees (Model::drafts_trees: DV) has the widths the backend lowers, marked trees, and when its
 // state follows its own rounds only (Model::restarts) its warm-up (round_program(0, d)); with `fixed_width`, the
 // widest of them, at most that many drafts, the backend lowers, alone (no plain or lookup round beside it: DV's

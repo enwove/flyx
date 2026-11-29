@@ -5129,6 +5129,17 @@ int main(int argc, char** argv) {
         batch_rounds(W, seven, plan_of, "chains of 1, 3, 5 and 7 drafts and a plain round, 31 rows, each its own "
                      "sampling (one Qwen3.5's without thinking), a mask, a stop", -1, own);
       }
+      // Without lookup rounds (--no-lookup) the same rows: the backend's wide rounds say them, not the lookup rounds
+      // lowered (Plans::batch_rows); three sequences' widest chains past 16 rows again.
+      auto bare = make(model, backend, true, "all", false, "wide=1", false, 512, -1);
+      Engine* B = bare.get();
+      check(B->lookup_widths().empty() && B->batch_rows() == W->batch_rows() && B->widths() == W->widths() &&
+                B->round_drafters() == W->round_drafters(),
+            "wide=1 without lookup: rounds of several sequences of " + std::to_string(B->batch_rows()) + " rows");
+      if (widest < B->widths().size() && 3 * (B->widths()[widest] + 1) > FLYX_MAX_ROWS)
+        batch_rounds(B, {prompt, other, twice}, {widest, widest, widest},
+                     "a round of three sequences of " + std::to_string(3 * (B->widths()[widest] + 1)) +
+                         " rows without lookup rounds");
     }
     if (k == 1 && backend == "cuda") {  // tree rounds (the reference backend has none)
       SamplingParams greedy, sampled, penalized;

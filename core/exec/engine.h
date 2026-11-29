@@ -3,7 +3,6 @@
 // and device memory account).  Sessions are core/session/session.h.
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
 #include <atomic>
 #include <deque>
@@ -330,13 +329,10 @@ class Engine {
   flyx_plan* round_plan(size_t i) const { return plans_.rounds[i]; }
   // Rounds whose drafts the engine gives (EngineOptions::lookup): no drafter runs.
   const std::vector<int>& lookup_widths() const { return plans_.given_widths; }
-  // The rows a round of several sessions may hold: FLYX_MAX_ROWS, or where the backend lowered wide rounds of given
+  // The rows a round of several sessions may hold: FLYX_MAX_ROWS, or where the backend lowers wide rounds of given
   // drafts (plans' wide_given_widths: its rounds of up to FLYX_MAX_WIDE_ROWS rows, every row its 1..16-row bits) as
-  // many as the widest of them.
-  int batch_rows() const {
-    const int widest = plans_.given_widths.empty() ? 0 : plans_.given_widths.back() + 1;
-    return std::clamp(widest, FLYX_MAX_ROWS, FLYX_MAX_WIDE_ROWS);
-  }
+  // many as the widest of them, lookup rounds or not (Plans::batch_rows).
+  int batch_rows() const { return plans_.batch_rows; }
   const std::vector<double>& lookup_ms() const { return lookup_ms_; }
   // What each session past the first adds to a round of several (ms; its own mixers, attention, accept and commit):
   // rounds of a few scratch sessions together (lookup rounds of 7 drafts where such rounds run past FLYX_MAX_ROWS

@@ -28,6 +28,7 @@ void Plans::free(const flyx_backend_api* api) {
   adaptive_checkpoints.clear();
   refused.clear();
   refused_drafter = -1;
+  batch_rows = FLYX_MAX_ROWS;
   oom = false;
   prefill = nullptr;
   vision = nullptr;
@@ -211,8 +212,29 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
         add(k, d);
         out->drafter_trees.back() = true;
       }
+  // The rows of a round of several sequences: the lookup rounds' widest, or without them the widest of
+  // wide_given_widths() the backend lowers (lowered to find out, then freed).
+  auto find_batch_rows = [&] {
+    out->batch_rows = FLYX_MAX_ROWS;
+    if (!out->given_widths.empty()) {
+      out->batch_rows = std::max(FLYX_MAX_ROWS, out->given_widths.back() + 1);
+      return true;
+    }
+    const std::vector<int>& wide = wide_given_widths();
+    for (auto k = wide.rbegin(); k != wide.rend(); ++k) {
+      std::vector<flyx_plan*> probe;
+      if (auto why = probe_round(*k, -1, true, &probe, false)) {
+        if (why->oom) return out->oom = true, *err = why->msg, false;
+        continue;
+      }
+      for (auto* p : probe) api->plan_free(p);
+      out->batch_rows = *k + 1;
+      break;
+    }
+    return true;
+  };
   if (pinned >= 0) {  // a drafter's rounds alone, pinned: no lookup rounds beside them
-    return lower_given_trees();
+    return find_batch_rows() && lower_given_trees();
   }
   if (given) {
     for (int k : given_widths()) {
@@ -227,7 +249,7 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
       out->given_widths.push_back(k);
     }
   }
-  if (!lower_given_trees()) return false;
+  if (!find_batch_rows() || !lower_given_trees()) return false;
   if (adaptive && fixed_width < 0 && model.drafters() > 0) {
     out->adaptive.assign(size_t(model.drafters()), nullptr);
     out->adaptive_checkpoints.resize(size_t(model.drafters()));

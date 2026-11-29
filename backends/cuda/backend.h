@@ -1072,6 +1072,10 @@ struct flyx_bmodel : ModelAllocations {
   // at a time, so a session's copy ring then holds whole copies, each staged once for all of a round's rows
   // (copy_ring_geometry), rather than chunks every 16 rows would copy again.
   bool wide_round = false;
+  // The round plans lowered and not freed, each's rows (at most FLYX_MAX_ROWS) and whether it is a wide chain:
+  // round_rows and wide_round are theirs (plan.cpp round_needs), so a plan lowered and freed again (the engine's probe
+  // of the widest given drafts, plan::build) leaves neither.
+  std::map<const flyx_plan*, std::pair<int, bool>> round_plans;
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
   // The prefill buffers' layer-major layout (option prefill_layer_major): sub_rows 0 where passes run as one.
   flyx::cuda::LayerMajor layer_major;

@@ -964,6 +964,17 @@ void layer_major_depths(const flyx_plan& p, LayerMajor* lm) {
 }
 }  // namespace
 
+// What the round plans lowered and not freed need of a session (flyx_bmodel::round_plans): the widest's rows and
+// whether one is a wide chain.
+static void round_needs(flyx_bmodel* m) {
+  m->round_rows = 1;
+  m->wide_round = false;
+  for (const auto& [plan, need] : m->round_plans) {
+    m->round_rows = std::max(m->round_rows, need.first);
+    m->wide_round = m->wide_round || need.second;
+  }
+}
+
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   if (prog->phase == FLYX_PHASE_VISION) {
     if (prog->max_rows < 1 || prog->n_nodes < 1) return fail("lower: bad vision program");
@@ -1171,15 +1182,21 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         if (const auto* f = std::get_if<MoeBlock>(p->block[i]); f && !f->cold_gu && !f->route_histogram)
           p->resident_routes += f->top_k;
   if (p->phase == FLYX_PHASE_ROUND && !(p->tree && !p->drafted_tree)) plan_lowered(m, p.get());
-  if (p->phase == FLYX_PHASE_ROUND) m->round_rows = std::max(m->round_rows, std::min(p->max_rows, FLYX_MAX_ROWS));
   // (a wide tree reads no strata copy: validate_round)
-  if (wide && !p->tree) m->wide_round = true;
+  if (p->phase == FLYX_PHASE_ROUND) {
+    m->round_plans[p.get()] = {std::min(p->max_rows, FLYX_MAX_ROWS), wide && !p->tree};
+    round_needs(m);
+  }
   *out = p.release();
   return 0;
 }
 
 void plan_free(flyx_plan* p) {
-  if (p && p->phase == FLYX_PHASE_ROUND) forget_graphs(p->m, p);
+  if (p && p->phase == FLYX_PHASE_ROUND) {
+    forget_graphs(p->m, p);
+    p->m->round_plans.erase(p);
+    round_needs(p->m);
+  }
   if (p && p->loan_alloc) {
     free_loan_prefill(p->m, p);
   } else if (p && p->phase == FLYX_PHASE_PREFILL && p->m) {  // the buffers keep its rows until a narrower plan is lowered

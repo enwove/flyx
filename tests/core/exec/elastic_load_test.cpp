@@ -2399,8 +2399,11 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
       return hook_open(d, o, m);
     };
     delegated.lower = [](flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
-      // Plain loads also attempt given-tree plans. Charge the gather workspace only to lookup's chain plans.
-      for (int i = 0; i < p->n_nodes; ++i)
+      // Plain loads also attempt given-tree plans, and given chains past FLYX_MAX_ROWS rows to find the rows of a
+      // round of several sessions (plan::build's batch_rows, freed at once). Charge the gather workspace only to
+      // lookup's chain plans of up to FLYX_MAX_ROWS rows, the rounds the CUDA backend sizes the mapped experts' gather
+      // by (ExpertAddressSpace::note_rows).
+      for (int i = 0; i < p->n_nodes && p->max_rows <= FLYX_MAX_ROWS; ++i)
         if (p->nodes[i].kind == FLYX_NODE_GIVEN && p->nodes[i].arg1 != FLYX_GIVEN_TREE) wide_round = true;
       return hook_lower(m, p, out);
     };
