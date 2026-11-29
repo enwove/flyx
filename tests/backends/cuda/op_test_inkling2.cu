@@ -2250,6 +2250,29 @@ void test_inkling2_moe() {
       }
       cudaFree(d_act_c);
       cudaFree(d_y_c);
+      // A wide round (Launch::round_rows, 17..64 rows: lookup's `wide` rounds) takes a round's kernels and float32
+      // inputs, not a pass's tensor cores: its rows are each row's alone (R = 1).
+      Launch wide = TL;
+      wide.round_rows = true;
+      float* d_wa = dev<float>(size_t(R) * top_k * I);
+      float* d_wy = dev<float>(size_t(R) * H);
+      const int gw = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_wa, I,
+                                 &msc, wide);
+      moe_down(d_wa, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_wy, H, false, &msc, wide, nullptr, gw);
+      Vec act1(size_t(R) * top_k * I), y1(size_t(R) * H);
+      for (int r = 0; r < R; ++r) {
+        moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, 1, top_k, I, H,
+                    MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_1, I, &msc, wide);
+        moe_down(d_act_1, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, 1, top_k, H, I, d_y_1, H,
+                 false, &msc, wide);
+        const Vec a1 = down(d_act_1, size_t(top_k) * I), o1 = down(d_y_1, size_t(H));
+        std::copy(a1.begin(), a1.end(), act1.begin() + ptrdiff_t(r) * top_k * I);
+        std::copy(o1.begin(), o1.end(), y1.begin() + ptrdiff_t(r) * H);
+      }
+      expect_bits("moe_gate_up in a wide round of 37 rows, as each row alone " + label, down(d_wa, act1.size()), act1);
+      expect_bits("moe_down in a wide round of 37 rows, as each row alone " + label, down(d_wy, y1.size()), y1);
+      cudaFree(d_wa);
+      cudaFree(d_wy);
     }
 
     moe_gate_up(d_x + size_t(rr) * H, H, w_gu, d_eidx + size_t(rr) * top_k, 1, top_k, I, H, MoeAct{FLYX_MOE_SITU,

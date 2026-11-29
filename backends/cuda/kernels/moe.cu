@@ -2081,10 +2081,11 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
     return 0;
   }
   const int chunk = std::max(1, sc->chunk_rows);
-  // A prefill pass (more than FLYX_MAX_ROWS rows) on bf16 tensor cores, as a dense bf16 weight's: the rows rounded once
-  // to bf16, gate | up from them (into the down buffer, free until moe_down, where the activation is fused), then
-  // the activation (RTX PRO 6000, 26B-A4B's BF16 experts, a 200K-token prompt: 129 -> 23 s in all).
-  if (rows > FLYX_MAX_ROWS && sc->bf16_a && sc->stage_elems >= size_t(std::min(rows, chunk)) * size_t(K) &&
+  // A prefill pass (not a round: a wide round's rows keep a round's kernels and float32 inputs) on bf16 tensor cores,
+  // as a dense bf16 weight's: the rows rounded once to bf16, gate | up from them (into the down buffer, free until
+  // moe_down, where the activation is fused), then the activation (RTX PRO 6000, 26B-A4B's BF16 experts, a
+  // 200K-token prompt: 129 -> 23 s in all).
+  if (pass && sc->bf16_a && sc->stage_elems >= size_t(std::min(rows, chunk)) * size_t(K) &&
       (!fuse_act || sc->down_buf)) {
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
@@ -2278,7 +2279,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
     return false;
   }
   const int chunk = std::max(1, sc->chunk_rows);
-  if (rows > FLYX_MAX_ROWS && sc->bf16_a &&
+  if (pass && sc->bf16_a &&
       sc->stage_elems >= size_t(std::min(rows, chunk)) * size_t(top_k) * size_t(K)) {  // as moe_gate_up's
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
