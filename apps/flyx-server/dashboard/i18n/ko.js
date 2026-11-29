@@ -440,7 +440,7 @@ export default {
     "Behaviour": "동작",
     "Repository": "저장소",
     "OpenAI SDKs and compatible tools": "OpenAI SDK 및 호환 도구",
-    "Maximum GPU sessions, subject to available memory (default 8).": "GPU에 유지할 최대 세션 수입니다. 기본값은 8이며 사용 가능한 메모리에 따라 달라집니다.",
+    "Maximum GPU sessions that fit. The default allows up to 8 while keeping AUTO's resident exact KV prefix on GPU before its Strata switch.": "GPU 메모리에 들어가는 최대 세션 수입니다. 기본값은 최대 8개이며, AUTO가 Strata로 전환하기 전까지 정확한 KV 접두부 중 GPU에 상주하는 부분을 유지합니다.",
     "RAM budget for saved checkpoints, including system prompts shared across sessions (default 8 GB, limited by memory left after live KV). Set to 0 to disable this RAM cache.": "세션 간에 공유하는 시스템 프롬프트를 포함해 체크포인트에 사용할 RAM 용량입니다. 기본값은 8 GB이며 활성 KV 캐시를 할당한 뒤 남은 메모리가 상한입니다. 0으로 설정하면 이 RAM 캐시를 끕니다.",
     "Enable incremental checkpoints and spill older RAM checkpoints to this directory. Omitting GB uses up to 64 GB, capped at half the available space.": "증분 체크포인트를 사용하고 오래된 RAM 체크포인트를 이 디렉터리로 옮깁니다. 용량을 생략하면 최대 64 GB를 사용하며, 사용 가능한 공간의 절반을 넘지 않습니다.",
     "Anthropic SDKs, Claude Code": "Anthropic SDK, Claude Code",

@@ -50,10 +50,11 @@ Lease ResourceLedger::reserve(const std::string& category, const std::string& ow
                               std::string* why) {
   Lease l;
   const std::string key = category + ": " + owner;
+  l.key_ = key;  // finish allocating the lease handle before charging bytes
   {
     std::lock_guard<std::mutex> lock(mu_);
     const uint64_t u = used_locked();
-    if (budget_ && (bytes > budget_ || u > budget_ - bytes)) {
+    if (bytes > UINT64_MAX - u || (budget_ && (bytes > budget_ || u > budget_ - bytes))) {
       if (why) {
         *why = key + " needs " + gb(bytes) + ", " + gb(budget_ > u ? budget_ - u : 0) + " left of " + gb(budget_) +
                " (in use:";
@@ -65,7 +66,6 @@ Lease ResourceLedger::reserve(const std::string& category, const std::string& ow
     held_[key] += bytes;
   }
   l.ledger_ = this;
-  l.key_ = key;
   l.bytes_ = bytes;
   return l;
 }

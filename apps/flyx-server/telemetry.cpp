@@ -109,6 +109,7 @@ ojson snapshot_json(const Server& s, int recent) {
       if (m.vision_max_tokens > 0) model["vision_max_tokens"] = m.vision_max_tokens;
     }
     model["max_sessions"] = m.max_sessions;
+    model["full_context_sessions"] = m.full_context_sessions;
     model["memory"] = m.memory;
     model["load_s"] = m.load_s;
     model["loaded_at"] = t.loaded_at;  // the figures of "the last request" are of requests since
@@ -149,7 +150,9 @@ ojson snapshot_json(const Server& s, int recent) {
     state["elapsed_s"] = t.elapsed_ms / 1000;
   }
   ojson sessions = ojson::array();
-  for (const auto& sl : t.sessions) sessions.push_back({{"id", sl.id}, {"tokens", sl.tokens}});
+  for (const auto& sl : t.sessions)
+    sessions.push_back({{"id", sl.id}, {"tokens", sl.tokens}, {"capacity", sl.capacity},
+                        {"device_bytes", sl.device_bytes}, {"host_bytes", sl.host_bytes}});
   ojson device = served.sched ? ojson(nullptr) : s.device_probe;  // no model: what the start-up probe found
   if (!served.sched && device.is_object()) {
     const int64_t fresh = s.probe_mem_used.load(std::memory_order_relaxed);  // -1: no reading (0 is one)

@@ -61,7 +61,7 @@ const char* finish_name(int f) {
 
 std::vector<TelemetrySnapshot::Slot> session_slots(const PrefixCache& cache) {
   std::vector<TelemetrySnapshot::Slot> out;
-  for (const auto& s : cache.slots()) out.push_back({s.id, s.tokens});
+  for (const auto& s : cache.slots()) out.push_back({s.id, s.tokens, s.capacity, s.device_bytes, s.host_bytes});
   return out;
 }
 
@@ -184,13 +184,19 @@ bool Scheduler::load(std::string* err) {
   telemetry_->loading();
   auto e = std::make_unique<Engine>();
   const int wanted = opt_.max_sessions > 0 ? opt_.max_sessions : SchedulerOptions::kDefaultSessions;
-  if (!e->load(model_, eo_, err, wanted)) {
+  EngineOptions load_options = eo_;
+  if (store_.disk_enabled()) {
+    // Disk-only caching still uses a pinned header and a bounded set of bounce buffers.
+    const uint64_t staging = (SnapshotStore::kBounce + 1) * SnapshotStore::kPieceBytes;
+    load_options.host_reserved += std::min(staging, UINT64_MAX - load_options.host_reserved);
+  }
+  if (!e->load(model_, load_options, err, opt_.max_sessions)) {
     telemetry_->unloaded();
     return false;
   }
   {
     std::unique_lock<std::shared_mutex> lock(engine_mu_);
-    max_sessions_ = std::max(1, std::min(wanted, e->sessions_that_fit()));
+    max_sessions_ = wanted;
     const bool has_v = e->has_vision();
     has_vision_.store(has_v);
     vision_adapter_ = has_v ? e->model().vision_shared() : nullptr;
@@ -198,26 +204,14 @@ bool Scheduler::load(std::string* err) {
   }
   batch_cost_.build(engine_->widths(), engine_->round_drafters(), engine_->round_ms(), engine_->lookup_widths(),
                     engine_->lookup_ms());
-  if (max_sessions_ < wanted)
-    log::info("flyx: %d sessions %s, %d fit in memory (%s of the GPU's each): using %d", wanted,
-              opt_.max_sessions > 0 ? "requested" : "by default", max_sessions_, gb(engine_->session_bytes()).c_str(),
-              max_sessions_);
-
-  // Live K/V takes priority over parked checkpoints. An automatic host budget counts memory currently free,
-  // so the pieces already held by the store do not need a second reservation after an idle reload.
-  uint64_t cache = opt_.host_cache_bytes;
-  const uint64_t kv = engine_->session_host_bytes() * uint64_t(max_sessions_);
-  if (kv > 0) {
-    const uint64_t spare = engine_->host_budget();
-    const uint64_t left = spare > kv ? spare - kv : 0;
-    cache = std::min(cache, left + (eo_.kv_ram < 0 ? store_.reserved() : 0));
-    if (cache < opt_.host_cache_bytes)
-      log::info("flyx: host cache %s instead of %s: the K/V of %d session%s of %d tokens take %s of host memory",
-                gb(cache).c_str(), gb(opt_.host_cache_bytes).c_str(), max_sessions_, max_sessions_ > 1 ? "s" : "",
-                engine_->options().max_ctx, gb(kv).c_str());
-  }
-  store_.set_budget(cache);
-  prefix_cache_ = std::make_unique<PrefixCache>(engine_.get(), max_sessions_, &store_);
+  if (const int rows = engine_->budget().declined_pair_host_rows)
+    log::info("flyx: preserving the full-context GPU prefix: a second full session would move %d exact rows "
+              "before the Strata switch to host memory; --sessions 2 allows that trade", rows);
+  log::info("flyx: up to %d resident sessions, %d at full context", wanted,
+            std::min(wanted, engine_->sessions_that_fit()));
+  const uint64_t credit = eo_.kv_ram < 0 ? store_.reserved() : 0;
+  store_.set_budget(opt_.host_cache_bytes);
+  prefix_cache_ = std::make_unique<PrefixCache>(engine_.get(), max_sessions_, &store_, credit);
   ctx_ = engine_->options().max_ctx;
   load_s_ = (os::now_ms() - t0) / 1000;
   last_active_ = os::now_ms();
@@ -246,6 +240,7 @@ void Scheduler::publish_model() {
   m.width = engine_->width();
   m.max_ctx = max_ctx();
   m.max_sessions = max_sessions_;
+  m.full_context_sessions = std::min(max_sessions_, engine_->sessions_that_fit());
   m.ledger_budget = engine_->ledger().budget();
   m.device_reserve = engine_->budget().device_reserve;
   m.load_s = load_s_;
@@ -526,6 +521,7 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
   // In queue order.  A job whose session is running another request stays
   // where it is and does not hold up the ones behind it.  Only this thread
   // takes jobs out of the queue, so an index stays good while mu_ is released.
+  bool waiting_for_bytes = false;
   for (size_t i = 0; i < queue_.size();) {
     std::shared_ptr<Job> job = queue_[i];
     const bool cancelled = job->cancelled_.load();
@@ -550,7 +546,7 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
       job->push(std::move(refused));
       continue;
     }
-    if (static_cast<int>(running_.size()) >= max_sessions_) {
+    if (waiting_for_bytes || static_cast<int>(running_.size()) >= max_sessions_) {
       ++i;  // no slot to start this job, but later cancellations do not need one
       continue;
     }
@@ -558,7 +554,10 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     std::unique_ptr<Running> r;
     const Start how = start(job, &r);
     lock.lock();
-    if (how == Start::kWaits) {
+    if (how == Start::kWaits || how == Start::kPressure) {
+      // A busy history blocks only its continuations. Once a request needs memory,
+      // younger jobs cannot claim the bytes it is waiting for. Still service cancellation and expiry.
+      waiting_for_bytes = how == Start::kPressure && !job->in_.gen.prefill_only;
       if (stop_) return;
       ++i;
       continue;
@@ -609,32 +608,57 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     if (!load(&err)) return failed(*r, "loading the model: " + err), Start::kOver;
   }
   PrefixCache::Choice choice;
-  Session* s = prefix_cache_->acquire(job->prompt_, &choice, &err, job->resume_assignment_);
-  if (!s && choice.busy) return Start::kWaits;
-  if (!s) return failed(*r, "no session: " + err), Start::kOver;
-  r->session = s;
-  r->assignment = choice.assignment;
-  r->rec.session = choice.id;
-  r->why = std::move(choice.reason);
-  if (!prepare_request(*engine_, *s, in, job->prompt_, &r->prepared, &err)) {
-    JobEvent ev{JobEvent::kError, err, {}, {}, 0};
-    ev.invalid_request = r->prepared.invalid;
-    return failed(*r, std::move(ev)), Start::kOver;
+  Session* history = prefix_cache_->history(job->prompt_, &choice, job->resume_assignment_);
+  if (choice.busy) return Start::kWaits;
+  plan::SessionPlan plan;
+  if (job->pending_) {
+    r->prepared = std::move(job->pending_->request);
+    plan = job->pending_->placement;
+    job->pending_.reset();
+  } else {
+    Session empty(engine_.get());
+    empty.set_store(&store_);
+    if (!prepare_request(*engine_, history ? *history : empty, in, job->prompt_, &r->prepared, &err)) {
+      JobEvent ev{JobEvent::kError, err, {}, {}, 0};
+      ev.invalid_request = r->prepared.invalid;
+      return failed(*r, std::move(ev)), Start::kOver;
+    }
   }
-  if (!r->prepared.unconstrained.empty())
-    log::warn("flyx: %s: %s; tool calls are not constrained", in.label.c_str(),
-              r->prepared.unconstrained.c_str());
   GenerateRequest& gen = r->prepared.gen;
   // A prompt the context cannot take is the request's error, told before anything runs (the generation would find the
   // same), with the numbers a client needs to shorten it.
-  const int max_ctx = engine_->options().max_ctx, n = static_cast<int>(gen.prompt.size());
-  if (!flyx_room(n, max_ctx)) {
-    JobEvent ev{JobEvent::kError, prompt_too_long(n, max_ctx), {}, {}, 0};
-    ev.prompt_tokens = n;
+  const int max_ctx = engine_->options().max_ctx;
+  if (gen.prompt.size() > size_t(std::max(0, prompt_limit(max_ctx)))) {
+    JobEvent ev{JobEvent::kError, prompt_too_long(gen.prompt.size(), max_ctx), {}, {}, 0};
+    ev.prompt_tokens = int(std::min<size_t>(gen.prompt.size(), INT32_MAX));
     ev.prompt_limit = prompt_limit(max_ctx);
     log::warn("flyx: %s refused: %s", in.label.c_str(), ev.text.c_str());
     return failed(*r, std::move(ev)), Start::kOver;
   }
+  if (!plan.layout.max_ctx) {
+    int needed = request_capacity(*engine_, gen);
+    if (history && needed > history->capacity()) {
+      const int growth = int(std::min<int64_t>(max_ctx, int64_t(history->capacity()) * 2));
+      needed = std::max(needed, growth);
+    }
+    plan = max_sessions_ == 1 ? engine_->full_session() : engine_->plan_for_capacity(needed);
+  }
+  Session* s = prefix_cache_->acquire(plan, gen.prompt, gen.media_spans, &choice, &err);
+  if (!s) {
+    telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
+    if (choice.busy || choice.pressure) {
+      job->pending_ = std::make_unique<Job::Pending>(Job::Pending{std::move(r->prepared), plan});
+      return choice.pressure ? Start::kPressure : Start::kWaits;
+    }
+    return failed(*r, "no session: " + err), Start::kOver;
+  }
+  r->session = s;
+  r->assignment = choice.assignment;
+  r->rec.session = choice.id;
+  r->why = std::move(choice.reason);
+  if (!r->prepared.unconstrained.empty())
+    log::warn("flyx: %s: %s; tool calls are not constrained", in.label.c_str(),
+              r->prepared.unconstrained.c_str());
   gen.park_previous = choice.park;
   if (max_sessions_ > 1) {
     const auto after = std::upper_bound(gen.cache_prefixes.begin(), gen.cache_prefixes.end(), gen.system_end);

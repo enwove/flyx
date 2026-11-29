@@ -179,6 +179,7 @@ bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info
 class Engine {
  public:
   ~Engine();
+  // A zero limit lets the server try a second session while preserving AUTO's exact GPU prefix.
   bool load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit = 1);
 
   const Tokenizer& tokenizer() const { return tok_; }
@@ -282,8 +283,7 @@ class Engine {
   // The model's vocabulary as grammars see it (core/grammar), built on first use.
   Grammar& grammar();
 
-  // Device memory: weights and workspace are leased at load; every session
-  // leases session_bytes() when it is created.
+  // The model leases weights and workspace once. session_bytes() is the full-context sequence bill.
   ResourceLedger& ledger() { return ledger_; }
   uint64_t session_bytes() const { return budget_.session_bytes; }
   // Host memory a session's K/V take (0: none), and what the K/V may take in all.
@@ -291,7 +291,7 @@ class Engine {
   uint64_t host_budget() const { return budget_.host_budget; }
   // Host memory the sessions' K/V hold mapped for the device only, which no process memory figure counts
   // (flyx_seq_size.host_mapped): monitors add it to the process's own.
-  uint64_t host_mapped_in_use() const { return host_sessions_.load() * budget_.session_host_mapped; }
+  uint64_t host_mapped_in_use() const { return host_mapped_.load(); }
   // The load's memory plan: what holds the GPU besides the model, and, where memory cut the context under the one
   // wanted (--ctx max: the model's own; no --ctx: the default), which memory did.
   const plan::Budget& budget() const { return budget_; }
@@ -301,9 +301,12 @@ class Engine {
   // memory.
   const flyx_seq_layout& kv_layout() const { return budget_.layout; }
   int sessions_that_fit() const;  // more sessions the budget allows now (large number if unknown)
-  // Charge a session's host K/V before the backend starts allocating it.
-  bool reserve_host_kv();
-  void release_host_kv() { if (budget_.session_host_bytes) --host_sessions_; }
+  const plan::SessionPlan& full_session() const { return full_session_; }
+  plan::SessionPlan plan_for_capacity(int capacity) const;
+  bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err);
+  void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
+  uint64_t host_room() const { return host_ledger_.budget(); }
+  uint64_t host_in_use() const { return host_ledger_.used(); }
   std::string memory_report() const;
 
  private:
@@ -357,7 +360,10 @@ class Engine {
   ResourceLedger ledger_;
   plan::Budget budget_;                     // leases from ledger_
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
-  std::atomic<uint64_t> host_sessions_{0};  // includes allocations in progress
+  plan::SessionPlan full_session_;
+  ResourceLedger host_ledger_;
+  std::mutex session_mu_;
+  std::atomic<uint64_t> host_mapped_{0};
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).

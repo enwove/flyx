@@ -29,26 +29,28 @@ namespace flyx {
 
 class PrefixCache {
  public:
-  PrefixCache(Engine* e, int max_sessions, SnapshotStore* store = nullptr)
-      : e_(e), max_(max_sessions < 1 ? 1 : max_sessions), store_(store) {}
+  PrefixCache(Engine* e, int max_sessions, SnapshotStore* store = nullptr, uint64_t cache_credit = 0)
+      : e_(e), max_(max_sessions < 1 ? 1 : max_sessions), store_(store),
+        cache_limit_(store ? store->budget() : 0), cache_credit_(cache_credit) {}
 
   struct Choice {
     std::string reason;
     int id = 0;
     uint64_t assignment = 0;  // identifies this use of the slot until it goes to another request
+    int sibling = 0, share = 0;  // related resident slots, when this conversation has no continuation
     bool busy = false;
+    bool pressure = false;
     bool park = false;  // save the displaced conversation once the incoming prompt is known
   };
-  // The session whose history the rendered prompt continues. The system and the first user
-  // boundaries distinguish a continuation from a conversation sharing only instructions. Null with busy set when that
-  // session is running another request (nothing changes: ask again when a
-  // request has ended); null with *err when no session can be made.
-  Session* acquire(const interfaces::RenderedChat& prompt, Choice* choice, std::string* err,
-                   uint64_t resume_assignment = 0);
+  // Find the history to tokenize against without allocating or changing the assignment of a sequence.
+  Session* history(const interfaces::RenderedChat& prompt, Choice* choice, uint64_t resume_assignment = 0) const;
+  Session* acquire(const plan::SessionPlan& plan, const std::vector<int32_t>& prompt,
+                   const std::vector<interfaces::MediaSpan>& media, Choice* choice, std::string* err);
   int size() const { return static_cast<int>(slots_.size()); }
   // The resident sessions (id, tokens in the state), most recently used first.
   struct SlotInfo {
-    int id = 0, tokens = 0;
+    int id = 0, tokens = 0, capacity = 0;
+    uint64_t device_bytes = 0, host_bytes = 0;
   };
   std::vector<SlotInfo> slots() const;
   // Frees every session (idle unload), its checkpoints kept in the store first.
@@ -60,9 +62,11 @@ class PrefixCache {
     uint64_t used = 0;
     int id = 0;
   };
+  void cache_room(uint64_t pending_host, const SnapshotStore::Entry* restore = nullptr);
   Engine* e_;
   int max_;
   SnapshotStore* store_ = nullptr;
+  uint64_t cache_limit_, cache_credit_;
   std::vector<Slot> slots_;
   uint64_t clock_ = 0;
   int next_id_ = 1;

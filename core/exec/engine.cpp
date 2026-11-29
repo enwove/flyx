@@ -563,7 +563,7 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
       const uint64_t f = current_floor();
       if (f > tiers->min_vram_reserve) device_.reserve_floor = tiers->min_vram_reserve = f;
     }
-    if (session_limit > 1) plan::fit_second_session(api_, bm_, *tiers, ledger_, &budget_);
+    if (session_limit != 1) plan::fit_second_session(api_, bm_, *tiers, ledger_, &budget_, session_limit == 0);
     const uint64_t f = current_floor();
     if (f <= tiers->min_vram_reserve) break;
     // Backend's reserve floor grew lazily (e.g., CUDA VMM fell back to paged allocation); replan with the new floor,
@@ -1289,6 +1289,29 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   }
 
   if (opt_.verbose && has_vision()) log::info("flyx: vision encoder loaded");
+  full_session_.layout = budget_.layout;
+  if (api_->seq_size(bm_, &full_session_.layout, &full_session_.size) != 0) {
+    *err = api_->last_error();
+    return false;
+  }
+  budget_.session_bytes = full_session_.size.device;
+  budget_.session_host_bytes = full_session_.size.host;
+  budget_.session_host_mapped = full_session_.size.host_mapped;
+  // --kv-ram 0 disables KV offload. All-device layouts can still have mandatory host checkpoint slabs.
+  plan::KvTiers host = tiers;
+  host.ram = opt_.kv_ram == 0 ? -1 : opt_.kv_ram;
+  host.reserved = opt_.host_reserved;
+  host.ram_reserve = opt_.ram_reserve;
+  host_ledger_.set_budget(opt_.kv_ram == 0 ? plan::host_budget(host) : budget_.host_budget);
+  if (full_session_.size.host_mapped > full_session_.size.host ||
+      (ledger_.budget() && full_session_.size.device > budget_.sessions_room)) {
+    *err = "backend session bill exceeds the planned device or mapped-host budget";
+    return false;
+  }
+  if (full_session_.size.host > host_room()) {
+    *err = "not enough host memory for the session's K/V and checkpoints";
+    return false;
+  }
   wanted_ctx_ = asked_ctx;
   log_memory_plan(asked_ctx);
   if (!load_adjustments_.empty()) {
@@ -1315,23 +1338,38 @@ std::string Engine::round_name(size_t i) const {
   return d < 0 ? width : std::string(model_->drafter_name(d)) + (plans_.drafter_trees[i] ? " tree " : " ") + width;
 }
 
-bool Engine::reserve_host_kv() {
-  if (!budget_.session_host_bytes) return true;
-  const uint64_t limit = budget_.host_budget / budget_.session_host_bytes;
-  auto used = host_sessions_.load();
-  while (used < limit) {
-    if (host_sessions_.compare_exchange_weak(used, used + 1)) return true;
+plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
+  // ABI 56 permits draft windows and their rollback policy to depend on the sequence capacity.
+  if (model_->drafters() > 0) return full_session_;
+  return plan::plan_for_capacity(api_, bm_, full_session_, capacity,
+                                 ledger_.budget() ? budget_.sessions_room : UINT64_MAX, host_room());
+}
+
+bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err) {
+  static std::atomic<uint64_t> next_id{1};
+  const auto owner = std::to_string(next_id++);
+  std::lock_guard<std::mutex> lock(session_mu_);
+  // A zero host budget means no host bytes (the device ledger also supports an unknown budget).
+  if (plan.size.host > host_ledger_.available()) {
+    *err = "not enough host memory for another session's K/V and checkpoints (--kv-ram)";
+    return false;
   }
-  return false;
+  Lease device = ledger_.reserve("session", owner, plan.size.device, err);
+  if (!device) {
+    *err = "not enough GPU memory for another session: " + *err;
+    return false;
+  }
+  *host = host_ledger_.reserve("session", owner, plan.size.host, err);
+  if (!*host) return false;
+  *gpu = std::move(device);
+  host_mapped_.fetch_add(plan.size.host_mapped);
+  return true;
 }
 
 int Engine::sessions_that_fit() const {
   uint64_t n = ledger_.budget() && budget_.session_bytes ? ledger_.available() / budget_.session_bytes : 1 << 20;
-  if (budget_.session_host_bytes) {
-    const uint64_t limit = budget_.host_budget / budget_.session_host_bytes;
-    const uint64_t used = host_sessions_.load();
-    n = std::min(n, limit > used ? limit - used : 0);
-  }
+  if (budget_.session_host_bytes)
+    n = std::min(n, host_ledger_.available() / budget_.session_host_bytes);
   return static_cast<int>(std::min<uint64_t>(n, std::numeric_limits<int>::max()));
 }
 

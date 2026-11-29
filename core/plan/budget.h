@@ -26,6 +26,17 @@ struct GpuHeld {
 // the GPU or the host memory K/V may take.
 enum class CtxLimit { kNone, kGpu, kHost };
 
+// One immutable layout and its complete sequence bill, including future checkpoints and round graphs.
+struct SessionPlan {
+  flyx_seq_layout layout{};
+  flyx_seq_size size{};
+};
+
+// Project the loaded placement onto a shorter capacity; the device boundary, copy policy, precision and
+// logical AUTO switch are fixed by the load. Fall back to the verified full layout if the projection differs.
+SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, const SessionPlan& full, int capacity,
+                              uint64_t device_room, uint64_t host_room);
+
 struct Budget {
   Lease weights, workspace;
   uint64_t session_bytes = 0;  // one session's device memory at the engine's context
@@ -44,6 +55,7 @@ struct Budget {
   // FLYX_KV_AUTO placed with every position exact: its copy did not fit beside the K/V (why: copy_note).
   bool auto_exact = false;
   std::string copy_note;
+  int declined_pair_host_rows = 0;  // exact host rows before AUTO's switch in a feasible but declined pair
   // True when account() returned false due to insufficient device memory (not a non-OOM backend error).
   bool oom = false;
 };
@@ -70,6 +82,7 @@ struct KvTiers {
 // sixteenth of it, at least 2 GiB (32 GB: 2 GiB; 64 GB: 4; 128 GB: 8).  The K/V's host memory is page-locked, so
 // nothing else can have it back while the model is served.
 uint64_t host_keep(uint64_t total_ram);
+uint64_t host_budget(const KvTiers& tiers);
 
 // Device VRAM held back for the CUDA context, fragmentation, and desktop stability: max(384 MiB, total / 40), at least
 // 832 MiB where Windows pages the GPU's memory out of the backend's sight (WSL2).
@@ -115,8 +128,9 @@ std::string oom_fix_advice(bool has_others, bool has_drafter);
 std::string ctx_limit_note(const Budget& b);
 
 // Try to fit two sessions at the context and attention precision account() selected for one.
-// The model and workspace are already charged to the ledger. Keep the original layout if both cannot fit.
+// The model and workspace are already charged to the ledger.
+// With preserve_exact_prefix, keep the single-session layout if the pair would spill more rows read before AUTO's switch.
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
-                        const ResourceLedger& ledger, Budget* budget);
+                        const ResourceLedger& ledger, Budget* budget, bool preserve_exact_prefix = false);
 
 }  // namespace flyx::plan

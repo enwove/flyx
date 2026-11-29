@@ -94,6 +94,11 @@ class Job {
   std::weak_ptr<CancelGate> gate_;
   Request in_;
   RenderedChat prompt_;              // rendered at submit; its text also recognises the same conversation
+  struct Pending {
+    PreparedRequest request;
+    plan::SessionPlan placement;
+  };
+  std::unique_ptr<Pending> pending_;  // tokenization and sizing survive a wait for bytes
   double arrived_at_ = 0, queued_at_ = 0;
   double ttft_ms_ = -1;              // set by the scheduler when it emits its first output
   mutable std::mutex mu_;
@@ -108,7 +113,8 @@ class Job {
 };
 
 struct SchedulerOptions {
-  // Sessions kept on the GPU at most; 0 uses kDefaultSessions (never more than fit in memory).
+  // Cap on GPU sessions. With 0, try up to kDefaultSessions while keeping the resident part of AUTO's
+  // exact prefix on GPU before its Strata switch.
   static constexpr int kDefaultSessions = 8;
   int max_sessions = 0;
   // Host memory for the checkpoints of conversations that gave their session to another (0: none).
@@ -178,7 +184,7 @@ class Scheduler {
   friend class Job;
   // A request on the GPU thread, from the session it was given to its last event.
   struct Running;
-  enum class Start { kRunning, kWaits, kOver };
+  enum class Start { kRunning, kWaits, kPressure, kOver };
   void loop();
   // Starts the queued requests that can start (mu_ held; released while one is made ready).
   void admit(std::unique_lock<std::mutex>& lock);
@@ -203,7 +209,7 @@ class Scheduler {
   std::string model_;
   EngineOptions eo_;
   SchedulerOptions opt_;
-  int max_sessions_ = 1;  // the configured limit capped by the current load's device and host budgets
+  int max_sessions_ = 1;  // configured active and resident ceiling; admission also leases both byte budgets
   // Set and reset by the scheduler thread (or the constructor) under unique engine_mu_; other threads hold a shared
   // lock while asking the engine for device figures or compiling a request's grammar so readers never block each other.
   std::unique_ptr<Engine> engine_;

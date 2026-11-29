@@ -28,7 +28,11 @@ class Session {
  public:
   explicit Session(Engine* e) : e_(e) {}
   ~Session();
-  bool init(std::string* err);
+  bool init(std::string* err) { return init(e_->full_session(), err); }
+  enum class InitFailure { kError, kBudget, kBackendOom };
+  bool init(const plan::SessionPlan& plan, std::string* err, InitFailure* failure = nullptr);
+  int capacity() const { return plan_.layout.max_ctx; }
+  const flyx_seq_size& bytes() const { return plan_.size; }
   Engine* engine() const { return e_; }
   // Null where init failed (the engine had no room for the session, or seq_new failed) or was not called; a
   // generation on such a session fails with init_error() (empty: init was not called).
@@ -81,7 +85,7 @@ class Session {
   int save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore = nullptr);
   // A new conversation shares these instructions. Offer its canonical system checkpoint
   // to the other slot through the configured cache, leaving this conversation resident.
-  void share_system_checkpoint();
+  void share_system_checkpoint(const SnapshotStore::Entry* restore);
   // Prefill brought the state to prompt[0, pos).
   void advanced(const std::vector<int32_t>& prompt, int pos,
                 const std::vector<interfaces::MediaSpan>* media = nullptr);
@@ -130,7 +134,7 @@ class Session {
   std::vector<int>* trace_rounds = nullptr;
 
  private:
-  void share_checkpoint(int slot, bool spare_only);
+  void share_checkpoint(int slot, bool spare_only, const SnapshotStore::Entry* restore = nullptr);
   // Slot and position of the longest local checkpoint the prompt can resume; {-1, 0} when none matches.
   std::pair<int, int> checkpoint_for(const std::vector<int32_t>& prompt, int limit,
                                      const std::vector<interfaces::MediaSpan>& media) const;
@@ -154,7 +158,8 @@ class Session {
   bool in_use_ = false;
   bool needs_reset_ = false;  // device rewind(0) failed after an error; retry before next prepare
   RoundChooser rounds_;  // which round next; what the session has learned about its drafts
-  Lease lease_;  // device memory of this session's state
+  plan::SessionPlan plan_;
+  Lease lease_, host_lease_;
   SnapshotStore* store_ = nullptr;
   uint64_t disk_tip_ = 0;       // latest capture on this sequence's still-unchanged execution path
   struct Ckpt {

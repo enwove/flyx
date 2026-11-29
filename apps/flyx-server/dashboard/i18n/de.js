@@ -441,7 +441,7 @@ export default {
     "Behaviour": "Verhalten",
     "Repository": "Repository",
     "OpenAI SDKs and compatible tools": "OpenAI-SDKs und kompatible Tools",
-    "Maximum GPU sessions, subject to available memory (default 8).": "Maximale Anzahl der GPU-Sitzungen, abhängig vom verfügbaren Speicher (Standard: 8).",
+    "Maximum GPU sessions that fit. The default allows up to 8 while keeping AUTO's resident exact KV prefix on GPU before its Strata switch.": "Maximale Anzahl von Sitzungen, die in den GPU-Speicher passen. Standardmäßig sind bis zu 8 möglich, solange der GPU-residente Teil des exakten KV-Präfixes von AUTO bis zum Wechsel auf Strata auf der GPU bleibt.",
     "RAM budget for saved checkpoints, including system prompts shared across sessions (default 8 GB, limited by memory left after live KV). Set to 0 to disable this RAM cache.": "RAM-Budget für Prüfpunkte, auch für gemeinsame System-Prompts mehrerer Sitzungen. Standard sind 8 GB, soweit der aktive KV-Cache genügend Speicher übrig lässt. Mit 0 wird dieser RAM-Cache deaktiviert.",
     "Enable incremental checkpoints and spill older RAM checkpoints to this directory. Omitting GB uses up to 64 GB, capped at half the available space.": "Aktiviert inkrementelle Prüfpunkte und lagert ältere Prüfpunkte aus dem RAM in dieses Verzeichnis aus. Ohne Größenangabe werden bis zu 64 GB genutzt, höchstens die Hälfte des freien Speicherplatzes.",
     "Anthropic SDKs, Claude Code": "Anthropic-SDKs, Claude Code",
