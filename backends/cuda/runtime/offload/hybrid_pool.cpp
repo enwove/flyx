@@ -197,6 +197,7 @@ void HybridPool::run_chunk(Visit& v, int chunk) {
   job.gain = hj.gain;
   job.x = v.box->x();
   job.dx = v.box->dx();
+  if (cpu_gate_up_f32(v.dtype)) job.xf = reinterpret_cast<const float*>(v.box->x());
   job.rows = hj.rows;
   job.x_rows = hj.x_rows;
   job.out_rows = hj.out_rows;
@@ -410,7 +411,8 @@ bool HybridPool::start(Box& b, uint32_t bell) {
       uint32_t(N) > m.ld_out || jobs <= 0 || jobs > kHybridMaxJobs)
     return false;
   Visit& v = visits_[(visit_id_ + 1) & 1];
-  const size_t blocks = size_t(K) / 256, stride = size_t(cpu_gate_up_stride(dtype));
+  const size_t blocks = size_t(K) / 256, stride = size_t(cpu_gate_up_stride(dtype)),
+               scale = size_t(cpu_gate_up_scale_bytes(dtype));
   for (int j = 0; j < jobs; ++j) {
     v.job[j] = m.job[j];
     const HybridJob& job = v.job[j];
@@ -418,7 +420,7 @@ bool HybridPool::start(Box& b, uint32_t bell) {
     for (int r = 0; r < job.rows; ++r)
       if (uint32_t(job.x_rows[r]) >= m.rows || uint32_t(job.out_rows[r]) >= uint32_t(kHybridMaxPairs)) return false;
     if (!readable(reinterpret_cast<const void*>(uintptr_t(job.payload)), size_t(N) * blocks * stride) ||
-        !readable(reinterpret_cast<const void*>(uintptr_t(job.scales)), size_t(N) * blocks * sizeof(uint16_t)))
+        !readable(reinterpret_cast<const void*>(uintptr_t(job.scales)), size_t(N) * blocks * scale))
       return false;
   }
   v.box = b.box;

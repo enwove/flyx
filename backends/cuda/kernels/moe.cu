@@ -627,6 +627,7 @@ __global__ void __launch_bounds__(32 * kVecWarps)
   if constexpr (BMAX == 1) {
     pid[0] = int(blockIdx.y);
     e = eidx[pid[0]];
+    if (e < 0) return;  // a pair the hybrid cold experts hand the CPU (hybrid_publish)
     nb = 1;
   } else {
     if (int(blockIdx.y) >= *n_tasks) return;
@@ -658,6 +659,47 @@ __global__ void __launch_bounds__(32 * kVecWarps)
       else
         orow[col] = acc[b][c];
     }
+  }
+}
+
+// The hybrid cold experts' NVFP4 pairs (hybrid.cu, weight-offload.md): a block a pair and kVecWarps warps of columns,
+// as k_moe_nvfp4_vec takes them.  In time: the CPU's raw sums (cpu_gate_up's, this kernel's order; __ldcv: host memory
+// the CPU wrote after this kernel's last visit read it), through SiTU as the fused vector kernel applies it.  Late:
+// the pair's columns by the vector kernel's own products from the expert's pages.  Either way the round's bits.
+template <bool FUSE_ACT>
+__global__ void __launch_bounds__(32 * kVecWarps) k_hybrid_finish_nvfp4(HybridFinish a) {
+  const HybridVisit& v = *a.visit;
+  const int q = int(blockIdx.y);
+  if (q >= v.count) return;
+  const int pair = v.pair[q], slot = v.slot[q];
+  constexpr int COLS = FUSE_ACT ? kVecRows / 2 : kVecRows;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int N_work = FUSE_ACT ? a.I : a.N;
+  const int c0 = (int(blockIdx.x) * kVecWarps + warp) * COLS;
+  if (c0 >= N_work) return;
+  float* orow = a.out + size_t(pair) * a.ld_out;
+  if (!v.late) {
+    const int col = c0 + lane;
+    if (lane >= COLS || col >= N_work) return;
+    const float* raw = a.box->out() + size_t(q) * a.box->ld_out;
+    if constexpr (FUSE_ACT)
+      orow[col] = situ_val(__ldcv(raw + col), __ldcv(raw + col + a.I), a.situ_beta, a.situ_linear_beta);
+    else
+      orow[col] = __ldcv(raw + col);
+    return;
+  }
+  const int pid[1] = {pair};
+  float acc[1][kVecRows];
+  nvfp4_vec_products<FUSE_ACT, false, 1>(a.xf, a.K, a.W, a.S, a.RS, a.N, a.I, a.K, a.top_k, slot, pid, 1, c0, acc);
+  if (lane != 0) return;
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    const int col = c0 + c;
+    if (col >= N_work) break;
+    if constexpr (FUSE_ACT)
+      orow[col] = situ_val(acc[0][2 * c], acc[0][2 * c + 1], a.situ_beta, a.situ_linear_beta);
+    else
+      orow[col] = acc[0][c];
   }
 }
 
@@ -1651,6 +1693,14 @@ void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st) 
 }
 
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st) {
+  if (dtype == FLYX_DT_NVFP4) {
+    if (a.act_bf16 || !a.xf || !a.W || !a.S) throw std::logic_error("hybrid_finish: NVFP4 takes float32 rows");
+    if (pairs <= 0) return;
+    const dim3 grid(ceil_div(fuse_act ? a.I : a.N, kVecWarps * (fuse_act ? kVecRows / 2 : kVecRows)), pairs);
+    if (fuse_act) k_hybrid_finish_nvfp4<true><<<grid, 32 * kVecWarps, 0, st>>>(a);
+    else k_hybrid_finish_nvfp4<false><<<grid, 32 * kVecWarps, 0, st>>>(a);
+    return;
+  }
   blocks_init();
   const MoeBlockOps* ops = moe_block_ops(dtype);
   if (!ops || !ops->hybrid_finish) throw std::logic_error("hybrid_finish: a block type the CPU does not compute");

@@ -2137,9 +2137,11 @@ struct HybridPublish {
   int slot = 0;
   const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
   const float* q8_d = nullptr;
-  int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type
-  const uint8_t* payload = nullptr;   // the gate|up weights (ExpertMat::blk) and an expert's bytes and scales in them
-  const uint16_t* scales = nullptr;
+  const float* xf = nullptr;        // NVFP4 (cpu_gate_up_f32): the round's float32 inputs [rows][K] instead
+  int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type (FLYX_DT_NVFP4: 3D NVFP4 experts)
+  // The gate|up weights (ExpertMat::blk.data and .scales; NVFP4: ::q and ::s) and an expert's bytes of each in them.
+  const uint8_t* payload = nullptr;
+  const void* scales = nullptr;
   size_t expert_payload = 0, expert_scales = 0;
   const float* gains = nullptr;       // ExpertMat::rs
   HybridMailbox* box = nullptr;       // the sequence's mailbox (mapped host memory)
@@ -2156,8 +2158,10 @@ struct HybridFinish {
   const int8_t* q8_a = nullptr;  // the round's staged inputs, for the pairs the GPU computes itself
   const float* q8_d = nullptr;
   const float* q8_s = nullptr;
-  const uint8_t* W = nullptr;    // the gate|up weights (ExpertMat::blk.data, .scales, .rs)
+  const float* xf = nullptr;     // NVFP4: the round's float32 inputs [rows][K]
+  const uint8_t* W = nullptr;    // the gate|up weights (ExpertMat::blk.data, .scales, .rs; NVFP4: ::q, ::s, ::rs)
   const uint16_t* D = nullptr;
+  const uint8_t* S = nullptr;    // NVFP4: the e4m3 scales
   const float* RS = nullptr;
   int N = 0, I = 0, K = 0, top_k = 0;
   float situ_beta = 0.f, situ_linear_beta = 0.f;
@@ -2165,7 +2169,8 @@ struct HybridFinish {
   int ld_out = 0;
   bf16* act_bf16 = nullptr;
 };
-// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the CPU computes (cpu_gate_up_type).
+// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the CPU computes (cpu_gate_up_type); NVFP4
+// takes the vector kernel's products (k_moe_nvfp4_vec), whose rounds the CPU reproduces.
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
 
 // published (mapped host memory, or null): the kernel first waits until it holds `generation`, the host's word that
