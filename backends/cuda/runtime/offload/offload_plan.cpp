@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <span>
 #include <tuple>
 
 #include "backends/cuda/runtime/offload/expert_profile.h"
@@ -22,14 +23,19 @@ void OffloadPlan::fit_pinned(uint64_t budget) {
 
 // expert_cpu_profile on the CPU path: the routes the local decode profile holds for the offloaded layers.  The file
 // and its fingerprint are the mapped path's (ExpertAddressSpace::attach: each offloaded layer's router, router bias,
-// gate|up and down, in block order, a layer once), so a profile the mapped path recorded at this split is read.  With
+// gate|up and down, in block order, a layer once), so a profile the mapped path recorded at this split is read.  Where
+// every offloaded layer's router has the shipped default profile (default_expert_scores, by the router and its bias),
+// its scores join the local routes as the mapped path's load blends them (kPriorWeight pseudo-routes a trained one),
+// and stand alone where there is no local profile.  With
 // 2, the layers' resident counts follow it too: the budget of the uniform split, in bytes, goes to the experts with
 // the most routes a byte across all layers (as the mapped path's warm placement ranks them), so a layer a program
 // visits three times keeps more.
+constexpr uint64_t kPriorWeight = 2;  // ExpertAddressSpace's (mapped_experts.cpp)
+
 static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o, const std::vector<char>& separate,
                              std::map<int, int>& partner, OffloadPlan& plan) {
+  if (o.expert_profile == "0") return;
   const auto folder = expert_profile_folder(o.expert_profile);
-  if (folder.empty()) return;
   uint64_t print = kFingerprintSeed;
   std::map<std::pair<int, int>, const flyx_moe_block*> layers;
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -44,12 +50,27 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o, 
   }
   if (layers.empty()) return;
   std::vector<ProfileLayer> profile;
-  for (const auto& [weights, f] : layers) profile.push_back({weights, std::vector<uint64_t>(size_t(f->n_experts))});
-  if (!load_expert_profile(expert_profile_file(folder, print), print, &profile)) return;
-  if (std::none_of(profile.begin(), profile.end(), [](const ProfileLayer& l) {
-        return std::any_of(l.scores.begin(), l.scores.end(), [](uint64_t n) { return n != 0; });
-      }))
-    return;
+  bool has_prior = true;
+  std::vector<std::span<const uint16_t>> priors;
+  for (const auto& [weights, f] : layers) {
+    profile.push_back({weights, std::vector<uint64_t>(size_t(f->n_experts))});
+    const uint64_t router =
+        fingerprint_tensor(fingerprint_tensor(kFingerprintSeed, d.weights[f->router].t, true),
+                           f->router_bias >= 0 ? d.weights[f->router_bias].t : nullptr, true);
+    priors.push_back(default_expert_scores(router, size_t(f->n_experts)));
+    has_prior &= !priors.back().empty();
+  }
+  bool local = !folder.empty() && load_expert_profile(expert_profile_file(folder, print), print, &profile) &&
+               std::any_of(profile.begin(), profile.end(), [](const ProfileLayer& l) {
+                 return std::any_of(l.scores.begin(), l.scores.end(), [](uint64_t n) { return n != 0; });
+               });
+  if (!local && !has_prior) return;
+  for (size_t l = 0; l < profile.size(); ++l)
+    for (size_t e = 0; e < profile[l].scores.size(); ++e) {
+      uint64_t& n = profile[l].scores[e];
+      if (!local) n = 0;
+      if (has_prior) n += std::min<uint64_t>(UINT64_MAX - n, uint64_t(priors[l][e]) * kPriorWeight);
+    }
   for (const auto& layer : profile) plan.cpu_profile[layer.weights] = layer.scores;
   if (o.expert_cpu_profile < 2) return;
   std::vector<size_t> bytes;
