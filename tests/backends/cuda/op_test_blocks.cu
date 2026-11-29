@@ -80,6 +80,69 @@ BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool h
   return {dp, ds, dtype, rows};
 }
 
+// Q8_0 passes of many rows with 8-bit inputs take gemm_q8_0_pass (gemm_q8_0_pass_takes): k_gemm_blocks_q8's bits from
+// every compiled configuration, onto y or not, the float64 reference within its tolerance, and a pass's rows the
+// rows of a shorter pass that k_gemm_blocks_q8 runs (a row's bits on either side of kQ8_0PassRows: numerics.md K).
+void test_q8_0_pass() {
+  std::printf("Q8_0 passes of many rows (gemm_q8_0_pass)\n");
+  seed("q8_0_pass");
+  const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+  const int N = 1280 + 40, K = 2880, R = 600;  // a last tile of columns and of rows part full
+  const auto file = random_blocks(bt, size_t(N) * K / 32);
+  flyx_tensor_view view{};
+  view.dtype = bt.dtype;
+  view.ndim = 2;
+  view.shape[0] = N;
+  view.shape[1] = K;
+  view.data = file.data();
+  view.nbytes = file.size();
+  BlockMat W = up_blocks(bt.dtype, file, N);
+  W.q8 = true;
+  const Vec x = randv(size_t(R) * K);
+  Vec want(size_t(R) * N);
+  ops::linear_a8(x.data(), R, K, &view, N, want.data());
+  float* dx = up(x);
+  float* dy = dev<float>(want.size());
+  const bool takes = gemm_q8_0_pass_takes(W, K, R) && !gemm_q8_0_pass_takes(W, K, kQ8_0PassRows - 1);
+  std::printf("  %-4s %d rows take it, %d do not\n", takes ? "ok" : "FAIL", R, kQ8_0PassRows - 1);
+  g_fail += !takes;
+  CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+  gemm_blocks(dx, K, W, K, dy, N, R, false, TL);
+  CK(cudaGetLastError());
+  const Vec got = down(dy, want.size());
+  expect("Q8_0 600 rows, inputs in 8 bits", got, want, 2e-5);
+  const Vec y0 = randv(want.size());
+  CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
+                cudaMemcpyHostToDevice));
+  gemm_blocks(dx, K, W, K, dy, N, R, true, TL);
+  const Vec got_acc = down(dy, want.size());
+  bool same = true, same_acc = true;
+  for (int cfg = 0; cfg < kBlocksQ8ConfigCount; ++cfg) {  // the rows staged by the pass above (blocks_stage)
+    if (!gemm_blocks_q8_cfg_compiled(W.dtype, cfg)) continue;
+    CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+    gemm_blocks_q8_cfg(cfg, W, K, dy, N, R, false, TL, 0, 0);
+    same = same && down(dy, want.size()) == got;
+    CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
+                  cudaMemcpyHostToDevice));
+    gemm_blocks_q8_cfg(cfg, W, K, dy, N, R, true, TL, 0, 0);
+    same_acc = same_acc && down(dy, want.size()) == got_acc;
+  }
+  CK(cudaGetLastError());
+  std::printf("  %-4s Q8_0 600 rows: k_gemm_blocks_q8's bits from every configuration\n", same ? "ok" : "FAIL");
+  std::printf("  %-4s Q8_0 600 rows onto y: k_gemm_blocks_q8's bits from every configuration\n",
+              same_acc ? "ok" : "FAIL");
+  g_fail += !same + !same_acc;
+  const int short_rows = kQ8_0PassRows - 1;  // k_gemm_blocks_q8's pass
+  CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+  gemm_blocks(dx, K, W, K, dy, N, short_rows, false, TL);
+  expect("Q8_0 " + std::to_string(short_rows) + " rows of it: the bits of 600", down(dy, size_t(short_rows) * N),
+         Vec(got.begin(), got.begin() + size_t(short_rows) * N), 0);
+  CK(cudaFree(dx));
+  CK(cudaFree(dy));
+  CK(cudaFree(const_cast<uint8_t*>(W.data)));
+  CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+}
+
 // Every type: the weights the kernels decode are the reference's, bit for bit;
 // the GEMMs against the float64 reference on activations rounded as the
 // kernels hold them (linear_a16h); a row's result whatever rows run with it

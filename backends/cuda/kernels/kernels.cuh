@@ -658,6 +658,13 @@ bool gemm_blocks_cfg_compiled(int cfg);
 // adds a layer of N columns up in (fixed per shape), and the configuration a pass of `rows` rows runs by default on a
 // layer of block type `dtype`.
 int gemm_blocks_q8_runs(int tuning, int N, int K);
+// Prefill passes of kQ8_0PassRows rows or more on Q8_0 weights with 8-bit inputs (gemm_q8_0_pass.cu; gemm_blocks_staged
+// leaves to option q8_tma's kernel those it runs): k_gemm_blocks_q8's sums bit for bit (each block of 32 values of K an exact integer sum, fmaf'd in K's order, the shape's runs of K
+// added onto y in order) on tiles of 128 x 128 that keep the tensor cores busier; the rows as blocks_stage(..., true)
+// leaves them in the scratch.
+constexpr int kQ8_0PassRows = 256;
+bool gemm_q8_0_pass_takes(const BlockMat& W, int K, int rows);
+void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
 int gemm_blocks_q8_default(int tuning, int dtype, int N, int rows);
 // Rounds (1..16 rows) with inputs in 8 bits on rows staged by blocks_stage(..., true): kernel 0 dp4a, 1 the integer
 // tensor cores with the rows in the MMA's first operand, 2 with the columns there (8 rows; more: kernel 1), 3 and 4
