@@ -6,9 +6,15 @@
 // k_gemm_blocks_q8 adds, in its order, whatever its tile, so a row's bits are the same whichever of the two kernels a
 // pass takes (numerics.md C and K).
 //
-// A block: BM rows x BN columns, WM x WN warps of 16 MI rows x 8 NI columns; spans of SU blocks of K, the rows (int8
-// [M][K]) and the weights' codes (int8 [N][K]) staged by cp.async in NS stages, 16-byte chunks of a row swizzled by its
-// row (chunk c at c ^ (r & 7)) so ldmatrix reads them without bank conflicts; their scales beside.
+// A block: BM rows x BN columns, WM x WN warps of 16 MI rows x 8 NI columns; spans of SU blocks of K in NS stages:
+// the rows (int8 [M][K]) and the weights' codes (int8 [N][K]) by cp.async, 16-byte chunks of a row swizzled by its
+// row (chunk c at c ^ (r & 7)) so ldmatrix reads them without bank conflicts; the row scales by cp.async and the
+// weight scales loaded, converted to float32 and stored, both in the order a thread reads its own (one vector load a
+// block).  A span's copies go in three parts, each before one of blocks 0..2 of the span before it (all at once after
+// the barrier, they filled the load queues and held back the fragments' loads).  At 8192 rows the pass reads L2 at
+// about 80% of its throughput, so the tile is the most the registers hold (512 threads, 124 registers; 256 x 128
+// spills).
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -23,75 +29,176 @@ namespace {
 
 constexpr int kQ8Window = 256;  // k_gemm_blocks_q8's window: runs start at multiples of it
 
+// Stages hand over by mbarriers from sm_90 on (mbarrier.try_wait): a thread waits for a stage's copies to land and
+// for its readers to be done with it, not for every warp at a barrier a span (5 to 12% faster at 4096..16384 rows,
+// RTX PRO 6000).  Below sm_90, a barrier a span.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+constexpr bool kMbar = false;
+#else
+constexpr bool kMbar = true;
+#endif
+
 template <int BM, int BN, int NS, int SU>
 struct Q8PassSmem {
   struct Stage {
-    alignas(16) int8_t a[BM][SU * 32];
+    alignas(16) int8_t a[BM][SU * 32];  // chunk c of row r at c ^ (r & 7)
     alignas(16) int8_t b[BN][SU * 32];
-    float da[BM][SU];
-    uint16_t db[BN][SU];
+    alignas(16) float da[SU][BM];  // row r at row_slot(r)
+    alignas(16) float fw[SU][BN];  // column c at col_slot(c)
   };
   Stage st[NS];
+  uint64_t full[NS], empty[NS];  // mbarriers: a stage's data landed; its readers done
 };
 
-// chunk c (16 bytes) of row r, swizzled within the row's SU * 2 chunks (SU * 2 >= 8)
-template <int SU>
-__device__ __forceinline__ int sw(int r, int c) {
-  return 16 * (c ^ (r & 7));
+// A warp's 16 MI rows in the order of their scales' reads: lane group g's rows (g, g + 8 of each 16) together.
+template <int MI>
+__device__ __forceinline__ int row_slot(int r) {
+  const int o = r % (16 * MI);
+  return r - o + (o & 7) * 2 * MI + (o >> 3);
+}
+// A warp's 8 NI columns likewise: lane t's (2 t, 2 t + 1 of each 8) together.
+template <int NI>
+__device__ __forceinline__ int col_slot(int c) {
+  const int o = c % (8 * NI);
+  return c - o + ((o & 7) >> 1) * 2 * NI + (o >> 3) * 2 + (o & 1);
+}
+
+__device__ __forceinline__ void ldsm_x4(uint32_t* r, uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+// mbarriers in shared memory: init, arrive (release), the thread's cp.async copies' completion as an arrival, wait for
+// a phase (acquire; sm_90 on).
+__device__ __forceinline__ void mbar_init(uint32_t bar, int count) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(count) : "memory");
+}
+__device__ __forceinline__ void mbar_arrive(uint32_t bar) {
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(bar) : "memory");
+}
+__device__ __forceinline__ void mbar_arrive_copies(uint32_t bar) {
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(bar) : "memory");
+}
+__device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile(
+      "{\n .reg .pred p;\n W%=:\n mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W%=;\n}\n" ::"r"(bar),
+      "r"(parity)
+      : "memory");
+#endif
+}
+// n floats at p (16-byte aligned when n % 4 == 0) into v.
+template <int n>
+__device__ __forceinline__ void lds_floats(const float* p, float* v) {
+  if constexpr (n % 4 == 0) {
+#pragma unroll
+    for (int i = 0; i < n; i += 4) {
+      const float4 q = *reinterpret_cast<const float4*>(p + i);
+      v[i] = q.x, v[i + 1] = q.y, v[i + 2] = q.z, v[i + 3] = q.w;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < n; i += 2) {
+      const float2 q = *reinterpret_cast<const float2*>(p + i);
+      v[i] = q.x, v[i + 1] = q.y;
+    }
+  }
 }
 
 template <int BM, int BN, int WM, int WN, int NS, int SU>
 __global__ void __launch_bounds__(32 * WM * WN)
     k_gemm_q8_0_pass(const int8_t* A, const float* d_a, const int8_t* __restrict__ W, const uint16_t* __restrict__ D,
                      int N, int K, float* y, int ldy, int M, int accumulate, int runs) {
-  constexpr int NTH = 32 * WM * WN, MI = BM / (16 * WM), NI = BN / (8 * WN), CH = SU * 2;
-  static_assert(CH >= 8 && MI >= 1 && NI >= 2 && NI % 2 == 0, "the tile");
+  constexpr int NTH = 32 * WM * WN, MI = BM / (16 * WM), NI = BN / (8 * WN), CH = SU * 2, ROW = SU * 32;
+  static_assert(MI >= 1 && NI >= 2 && NI % 2 == 0, "the tile");
+  static_assert(CH % 8 == 0, "a row's chunks in groups of 8 (the swizzle)");
+  static_assert(SU >= 3 && kQ8Window / 32 % SU == 0, "three parts of staging; runs end with a span");
   using S_t = Q8PassSmem<BM, BN, NS, SU>;
+  using Stage = typename S_t::Stage;
   pdl_trigger();
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp / WN, wn = warp % WN;
   const int g = lane >> 2, t = lane & 3;
-  const int m0 = int(blockIdx.x) * BM, n0 = int(blockIdx.y) * BN;
+  const int m0 = int(blockIdx.y) * BM, n0 = int(blockIdx.x) * BN;  // the column tiles fastest
   const int units = K >> 5, spans = (units + SU - 1) / SU;
   float acc[MI][NI][4];
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi)
 #pragma unroll
     for (int ni = 0; ni < NI; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
-  auto stage = [&](int j) {
-    if (j >= spans) {
-      cp_async_commit();
-      return;
-    }
-    auto& S = sm.st[j % NS];
+
+  // This thread's share of a span: chunks tid + i NTH of the rows' BM x CH chunks and of the codes' BN x CH, a row
+  // scale, a weight scale.  A chunk's place in the stage; its index (CH: zero, past M or N; 2 CH: not this thread's).
+  constexpr int RA = (BM * CH + NTH - 1) / NTH, RB = (BN * CH + NTH - 1) / NTH, PA = (BM * SU + NTH - 1) / NTH,
+                PB = (BN * SU + NTH - 1) / NTH;
+  const int8_t* a_src[RA];
+  const int8_t* b_src[RB];
+  int a_dst[RA], b_dst[RB], a_c[RA], b_c[RB];
+#pragma unroll
+  for (int i = 0; i < RA; ++i) {
+    const int x = tid + i * NTH, r = x / CH, c = x % CH;
+    const bool in = x < BM * CH && m0 + r < M;
+    a_c[i] = x < BM * CH ? (in ? c : CH) : 2 * CH;
+    a_dst[i] = r * ROW + 16 * (c ^ (r & 7));
+    a_src[i] = A + size_t(in ? m0 + r : 0) * K + 16 * c;
+  }
+#pragma unroll
+  for (int i = 0; i < RB; ++i) {
+    const int x = tid + i * NTH, r = x / CH, c = x % CH;
+    const bool in = x < BN * CH && n0 + r < N;
+    b_c[i] = x < BN * CH ? (in ? c : CH) : 2 * CH;
+    b_dst[i] = r * ROW + 16 * (c ^ (r & 7));
+    b_src[i] = W + size_t(in ? n0 + r : 0) * K + 16 * c;
+  }
+  uint16_t fw_next[PB];  // the weight scales of the span being staged
+  // Part p of span j's staging: 0 the scales (the weights' into fw_next), 1 the rows, 2 the codes; zero past M, N and
+  // the span.
+  auto stage_part = [&](int j, int part) {
+    Stage& S = sm.st[j % NS];
     const int n_s = min(SU, units - SU * j);
-    for (int i = tid; i < BM * CH; i += NTH) {  // the rows: zero past M and past the span
-      const int r = i / CH, c = i % CH;
-      const bool ok = m0 + r < M && c < 2 * n_s;
-      cp_async16(&S.a[r][sw<SU>(r, c)], A + (ok ? size_t(m0 + r) * K + size_t(SU) * 32 * j + 16 * c : 0), ok);
+    if (part == 0) {
+#pragma unroll
+      for (int i = 0; i < PB; ++i) {
+        const int x = tid + i * NTH, r = x / SU, u = x % SU;
+        fw_next[i] = 0;
+        if ((BN * SU % NTH == 0 || x < BN * SU) && n0 + r < N && u < n_s)
+          fw_next[i] = D[size_t(n0 + r) * units + size_t(SU) * j + u];
+      }
+#pragma unroll
+      for (int i = 0; i < PA; ++i) {
+        const int x = tid + i * NTH, r = x / SU, u = x % SU;
+        if (BM * SU % NTH == 0 || x < BM * SU) {
+          const bool ok = m0 + r < M && u < n_s;
+          cp_async4(&S.da[u][row_slot<MI>(r)], d_a + (ok ? size_t(m0 + r) * units + size_t(SU) * j + u : 0), ok);
+        }
+      }
+    } else if (part == 1) {
+#pragma unroll
+      for (int i = 0; i < RA; ++i)
+        if (BM * CH % NTH == 0 || a_c[i] < 2 * CH)
+          cp_async16(&S.a[0][0] + a_dst[i], a_src[i] + size_t(ROW) * j, a_c[i] < 2 * n_s);
+    } else {
+#pragma unroll
+      for (int i = 0; i < RB; ++i)
+        if (BN * CH % NTH == 0 || b_c[i] < 2 * CH)
+          cp_async16(&S.b[0][0] + b_dst[i], b_src[i] + size_t(ROW) * j, b_c[i] < 2 * n_s);
     }
-    for (int i = tid; i < BN * CH; i += NTH) {  // the codes: zero past N and past the span
-      const int r = i / CH, c = i % CH;
-      const bool ok = n0 + r < N && c < 2 * n_s;
-      cp_async16(&S.b[r][sw<SU>(r, c)], W + (ok ? size_t(n0 + r) * K + size_t(SU) * 32 * j + 16 * c : 0), ok);
-    }
-    for (int i = tid; i < BM * SU; i += NTH) {
-      const int r = i / SU, u = i % SU;
-      const bool ok = m0 + r < M && u < n_s;
-      cp_async4(&S.da[r][u], d_a + (ok ? size_t(m0 + r) * units + size_t(SU) * j + u : 0), ok);
-    }
-    for (int i = tid; i < BN * (SU / 2); i += NTH) {  // two scales a copy (units even: 4-byte aligned)
-      const int r = i / (SU / 2), u = 2 * (i % (SU / 2));
-      const bool ok = n0 + r < N && u < n_s;
-      cp_async4(&S.db[r][u], D + (ok ? size_t(n0 + r) * units + size_t(SU) * j + u : 0), ok);
-    }
-    cp_async_commit();
   };
-  // run boundaries in units: k_gemm_blocks_q8's run_start / 32
+  auto store_fw = [&](int j) {  // the weight scales part 0 loaded, as float32
+    Stage& S = sm.st[j % NS];
+#pragma unroll
+    for (int i = 0; i < PB; ++i) {
+      const int x = tid + i * NTH, r = x / SU, u = x % SU;
+      if (BN * SU % NTH == 0 || x < BN * SU) S.fw[u][col_slot<NI>(r)] = __half2float(__ushort_as_half(fw_next[i]));
+    }
+  };
+  // run boundaries in units: k_gemm_blocks_q8's run_start / 32 (multiples of 8 but the last: a span's end)
   const int windows = (K + kQ8Window - 1) / kQ8Window;
   auto run_end_unit = [&](int i) { return min(i * windows / runs * kQ8Window, K) >> 5; };
   int run = 0, run_end = run_end_unit(1);
+  // two columns a store where y's rows keep pairs 8-byte aligned and N is even
+  const bool pairs = !(ldy & 1) && !(N & 1) && !(reinterpret_cast<uintptr_t>(y) & 7);
   auto fold = [&] {  // a run's sums onto y, then from zero again
 #pragma unroll
     for (int mi = 0; mi < MI; ++mi)
@@ -99,54 +206,98 @@ __global__ void __launch_bounds__(32 * WM * WN)
       for (int e = 0; e < 4; e += 2) {
         const int r = m0 + wm * 16 * MI + mi * 16 + g + (e >> 1) * 8;
 #pragma unroll
-        for (int ni = 0; ni < NI; ++ni)
-#pragma unroll
-          for (int j = 0; j < 2; ++j) {
-            const int c = n0 + wn * 8 * NI + ni * 8 + 2 * t + j;
-            float& v = acc[mi][ni][e + j];
+        for (int ni = 0; ni < NI; ++ni) {
+          const int c = n0 + wn * 8 * NI + ni * 8 + 2 * t;
+          float* dst = y + size_t(r) * ldy + c;
+          float& v0 = acc[mi][ni][e];
+          float& v1 = acc[mi][ni][e + 1];
+          if (pairs) {
             if (r < M && c < N) {
-              float* dst = y + size_t(r) * ldy + c;
-              *dst = run == 0 && !accumulate ? v : *dst + v;
+              float2 o = make_float2(v0, v1);
+              if (run != 0 || accumulate) {
+                const float2 p = *reinterpret_cast<const float2*>(dst);
+                o.x = p.x + v0, o.y = p.y + v1;
+              }
+              *reinterpret_cast<float2*>(dst) = o;
             }
-            v = 0.f;
+          } else {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+              const float v = acc[mi][ni][e + j];
+              if (r < M && c + j < N) dst[j] = run == 0 && !accumulate ? v : dst[j] + v;
+            }
           }
+          v0 = v1 = 0.f;
+        }
       }
   };
+  // ldmatrix addresses in stage 0: A rows wm 16 MI + mi 16 + (lane & 15), chunk 2 s + (lane >> 4); codes of columns
+  // wn 8 NI + ni 8 + (lane & 7) + 8 (lane >> 4), chunk 2 s + ((lane >> 3) & 1) (two n8 tiles a load); each row & 7 is
+  // lane & 7, so block s's chunk is 16 ((2 s + h) ^ (lane & 7)).
+  const uint32_t smem0 = static_cast<uint32_t>(__cvta_generic_to_shared(smem_raw));
+  uint32_t a_ld[MI], b_ld[NI / 2];
+#pragma unroll
+  for (int mi = 0; mi < MI; ++mi)
+    a_ld[mi] = smem0 + uint32_t(offsetof(Stage, a)) + (wm * 16 * MI + mi * 16 + (lane & 15)) * ROW;
+#pragma unroll
+  for (int p = 0; p < NI / 2; ++p)
+    b_ld[p] = smem0 + uint32_t(offsetof(Stage, b)) + (wn * 8 * NI + p * 16 + (lane & 7) + ((lane >> 4) << 3)) * ROW;
+  const int ha = lane >> 4, hb = (lane >> 3) & 1, x7 = lane & 7;
+  const int da_at = wm * 16 * MI + g * 2 * MI, fw_at = wn * 8 * NI + t * 2 * NI;
+  const uint32_t full0 = smem0 + uint32_t(offsetof(S_t, full)), empty0 = smem0 + uint32_t(offsetof(S_t, empty));
+
+  if constexpr (kMbar) {  // full: each thread's copies and its weight scales (2 NTH arrivals); empty: NTH readers
+    if (tid == 0) {
+#pragma unroll
+      for (int k = 0; k < NS; ++k) mbar_init(full0 + 8 * k, 2 * NTH), mbar_init(empty0 + 8 * k, NTH);
+      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+  }
   pdl_wait();  // the rows come from the kernel before
 #pragma unroll
-  for (int p = 0; p < NS - 1; ++p) stage(p);
+  for (int p = 0; p < NS - 1; ++p) {
+    if (p < spans) {
+#pragma unroll
+      for (int part = 0; part < 3; ++part) stage_part(p, part);
+    }
+    if constexpr (kMbar) {
+      if (p < spans) {
+        mbar_arrive_copies(full0 + 8 * p);
+        store_fw(p);
+        mbar_arrive(full0 + 8 * p);
+      }
+    } else {
+      cp_async_commit();
+      if (p < spans) store_fw(p);
+    }
+  }
   for (int j = 0; j < spans; ++j) {
-    cp_async_wait<NS - 2>();
-    __syncthreads();
-    stage(j + NS - 1);
-    const auto& S = sm.st[j % NS];
+    if constexpr (kMbar) {
+      mbar_wait(full0 + 8 * (j % NS), (j / NS) & 1);
+    } else {
+      cp_async_wait<NS - 2>();
+      __syncthreads();
+    }
+    const Stage& S = sm.st[j % NS];
+    const uint32_t so = uint32_t(j % NS) * uint32_t(sizeof(Stage));
     const int n_s = min(SU, units - SU * j);
+    const int jn = j + NS - 1, kn = jn % NS;  // the span staged meanwhile, its stage
+    uint32_t af[MI][4], bf[NI][2];
+    float da[2 * MI], fw[2 * NI];  // da[2 mi + h]: row g + 8 h of tile mi; fw[2 ni + jj]: column 2 t + jj of tile ni
+    auto load = [&](int s) {  // block s's fragments and scales
 #pragma unroll
-    for (int s = 0; s < SU; ++s) {
-      if (s >= n_s) break;
-      uint32_t af[MI][4], bf[NI][2];
+      for (int mi = 0; mi < MI; ++mi) ldsm_x4(af[mi], a_ld[mi] + so + 16 * ((2 * s + ha) ^ x7));
 #pragma unroll
-      for (int mi = 0; mi < MI; ++mi) {
-        const int r = wm * 16 * MI + mi * 16 + (lane & 15);
-        ldmatrix_x4(af[mi], &S.a[r][sw<SU>(r, 2 * s + (lane >> 4))]);
-      }
-#pragma unroll
-      for (int ni = 0; ni < NI; ni += 2) {  // two n8 tiles a load: rows c and c + 8, chunks 2 s and 2 s + 1
-        const int c = wn * 8 * NI + ni * 8 + (lane & 7) + ((lane >> 4) << 3);
+      for (int p = 0; p < NI / 2; ++p) {
         uint32_t q[4];
-        ldmatrix_x4(q, &S.b[c][sw<SU>(c, 2 * s + ((lane >> 3) & 1))]);
-        bf[ni][0] = q[0], bf[ni][1] = q[1], bf[ni + 1][0] = q[2], bf[ni + 1][1] = q[3];
+        ldsm_x4(q, b_ld[p] + so + 16 * ((2 * s + hb) ^ x7));
+        bf[2 * p][0] = q[0], bf[2 * p][1] = q[1], bf[2 * p + 1][0] = q[2], bf[2 * p + 1][1] = q[3];
       }
-      float da[MI][2], fw[NI][2];
-#pragma unroll
-      for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) da[mi][h] = S.da[wm * 16 * MI + mi * 16 + g + 8 * h][s];
-#pragma unroll
-      for (int ni = 0; ni < NI; ++ni)
-#pragma unroll
-        for (int jj = 0; jj < 2; ++jj)
-          fw[ni][jj] = __half2float(__ushort_as_half(S.db[wn * 8 * NI + ni * 8 + 2 * t + jj][s]));
+      lds_floats<2 * MI>(&S.da[s][da_at], da);
+      lds_floats<2 * NI>(&S.fw[s][fw_at], fw);
+    };
+    auto compute = [&] {
 #pragma unroll
       for (int mi = 0; mi < MI; ++mi) {
         int C[NI][4];
@@ -155,13 +306,38 @@ __global__ void __launch_bounds__(32 * WM * WN)
 #pragma unroll
         for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
-          for (int e = 0; e < 4; ++e)
-            acc[mi][ni][e] = fmaf(__int2float_rn(C[ni][e]), da[mi][e >> 1] * fw[ni][e & 1], acc[mi][ni][e]);
+          for (int e = 0; e < 4; ++e) {
+            const float d = da[2 * mi + (e >> 1)] * fw[2 * ni + (e & 1)];
+            acc[mi][ni][e] = fmaf(__int2float_rn(C[ni][e]), d, acc[mi][ni][e]);
+          }
       }
-      if (SU * j + s + 1 == run_end) {  // a run ends with this block of K
-        fold();
-        run_end = run_end_unit(++run + 1);
+    };
+#pragma unroll
+    for (int s = 0; s < SU; ++s) {
+      if (s < n_s) load(s);
+      if constexpr (kMbar) {
+        if (s == SU - 1) mbar_arrive(empty0 + 8 * (j % NS));  // this span's stage read
+        if (s == 0 && jn < spans && jn >= NS) mbar_wait(empty0 + 8 * kn, (jn / NS - 1) & 1);  // kn's readers done
       }
+      if (s < 3 && jn < spans) stage_part(jn, s);
+      if constexpr (kMbar) {
+        if (s == 2 && jn < spans) mbar_arrive_copies(full0 + 8 * kn);
+      }
+      if (s < n_s) compute();
+      if constexpr (kMbar) {
+        if (s == 2 && jn < spans) {
+          store_fw(jn);
+          mbar_arrive(full0 + 8 * kn);
+        }
+      }
+    }
+    if constexpr (!kMbar) {
+      cp_async_commit();
+      if (jn < spans) store_fw(jn);
+    }
+    if (SU * j + n_s == run_end) {  // a run ends with this span
+      fold();
+      run_end = run_end_unit(++run + 1);
     }
   }
 }
@@ -173,7 +349,7 @@ void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accu
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
   if (!ready) throw std::runtime_error("gemm_q8_0_pass: the device refused its shared memory");
   const Scratch& sc = scratch(L);
-  launch_dependent_smem(kernel, dim3(ceil_div(rows, BM), ceil_div(W.rows, BN)), dim3(32 * WM * WN), sizeof(S_t), L,
+  launch_dependent_smem(kernel, dim3(ceil_div(W.rows, BN), ceil_div(rows, BM)), dim3(32 * WM * WN), sizeof(S_t), L,
                         static_cast<const int8_t*>(sc.q8), static_cast<const float*>(sc.q8_scale),
                         reinterpret_cast<const int8_t*>(W.data), W.scales, W.rows, K, y, ldy, rows, int(accumulate),
                         runs);
