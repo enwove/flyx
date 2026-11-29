@@ -20,6 +20,10 @@
 //   (--activations nvfp4/bf16) in a file that says bf16 inputs, the same tokens.
 // * gpt-oss's thinking budget through the request path: its analysis closed, the model's own tokens after the
 //   close; what a spent budget refuses, as the tokenizer writes it, and a refusal held there in the model's reply.
+// * Gemma 4 (tests/core/modelfile/tiny_gemma4.py): dense, its experts in
+//   Q8_0, float32 and GGML's NVFP4, E2B's and E4B's layers, its assistant from
+//   its directory and from its GGUF, and the same weights through
+//   python/convert as .flyx files.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -659,9 +663,211 @@ void gpt_oss_thinking_budget(const std::string& dir, const std::string& backend)
 // of up to 16 and 64 rows.  The file with its default 8-bit inputs: prompt lookup's rounds give plain decoding's
 // tokens, greedy and seeded, and on CUDA the unfused kernels the fused ones' and, teacher forced, the float64
 // backend's next token at all but at most four of 24 places.
-// E2B's and E4B's layers (tiny_gemma4_e.gguf): an input of its own for every layer through a stage after each MLP,
-// global layers of heads of 512 as every real Gemma 4's, the last layers reading the K/V of the last of their kind
-// before them.  Transformers' tokens, prefill in passes of up to 16 and 64 rows; prompt lookup's rounds and the
+void gemma4_dense(const std::string& dir, const std::string& backend) {
+  for (const std::string stem : {"gemma4", "gemma4_f32"}) {
+    std::ifstream f(dir + "/golden_" + stem + ".json");
+    const json golden = json::parse(f);
+    const std::string path = dir + "/tiny_" + stem + ".gguf";
+    auto exact = engine(path, backend, {.activations = "exact"});
+    auto exact_long = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+    for (const auto& item : golden.at("cases")) {
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      const auto want = item.at("tokens").get<std::vector<int32_t>>();
+      check(same_tokens(tokens_of(*exact, p, int(want.size())), want), "tiny " + stem + ": transformers' tokens");
+      check(same_tokens(tokens_of(*exact_long, p, int(want.size())), want),
+            "tiny " + stem + ": transformers' tokens, prefill in passes of up to 64 rows");
+    }
+  }
+  const std::string path = dir + "/tiny_gemma4.gguf";
+  std::ifstream f(dir + "/golden_gemma4.json");
+  const json golden = json::parse(f);
+  auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
+                                                                      .lookup = true});
+  std::unique_ptr<Engine> unfused, ref;
+  if (backend != "cpu_ref") {
+    unfused = engine(path, backend, {.options = "fusion=0"});
+    ref = engine(path, "cpu_ref");
+  }
+  for (const auto& item : golden.at("cases")) {
+    auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const size_t n = p.size();
+    for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);  // the prompt three times over: lookup drafts
+    const auto want = tokens_of(*plain, p, 24);
+    check(tokens_of(*lookup, p, 24) == want, "tiny gemma4: prompt lookup's rounds give plain decoding's tokens");
+    check(tokens_of(*lookup, p, 24, true) == tokens_of(*plain, p, 24, true),
+          "tiny gemma4: prompt lookup preserves seeded sampling");
+    if (unfused) {
+      check(tokens_of(*unfused, p, 24) == want, "tiny gemma4: fusion=0 gives the fused kernels' tokens");
+      const int agree = forced_agreement(*plain, p, tokens_of(*ref, p, 24));
+      check(agree >= 20, "tiny gemma4: teacher forced, the float64 backend's tokens at " + std::to_string(agree) +
+                             " of 24 places (8-bit inputs)");
+    }
+  }
+}
+
+// Gemma 4 with experts beside every MLP (26B-A4B's layers, tiny_gemma4_moe.gguf): transformers' tokens on float32
+// weights, from the GGUF file and from transformers' layout through python/convert (tiny_gemma4_moe_f32.flyx: its MoE
+// rules, models/gemma4's .flyx names of the experts), and its tokens teacher forced in passes of 64 rows (bf16 tensor
+// cores) and on Q8_0 weights (half-precision inputs).  A row's experts are the router's two best of eight: of the
+// hundreds of choices a case makes some nearly tie, and the rounding of an input moves an expert there, which can move
+// a token.  Prompt lookup's rounds and the unfused kernels give plain decoding's tokens; the float64 backend's,
+// teacher forced, at 8-bit inputs.
+void gemma4_moe(const std::string& dir, const std::string& backend) {
+  const std::string moe = dir + "/tiny_gemma4_moe.gguf", moe32 = dir + "/tiny_gemma4_moe_f32.gguf";
+  std::ifstream fm(dir + "/golden_gemma4_moe.json"), fm32(dir + "/golden_gemma4_moe_f32.json");
+  const json gm = json::parse(fm), gm32 = json::parse(fm32);
+  auto f32_exact = engine(moe32, backend, {.activations = "exact"});
+  auto f32_long = engine(moe32, backend, {.prefill_chunk = 64, .activations = "exact"});
+  auto flyx32_exact = engine(dir + "/tiny_gemma4_moe_f32.flyx", backend, {.activations = "exact"});
+  auto q8_exact = engine(moe, backend, {.activations = "exact"});
+  const std::pair<Engine*, std::string> f32_files[] = {
+      {f32_exact.get(), "tiny gemma4_moe_f32"}, {flyx32_exact.get(), "tiny gemma4_moe_f32 .flyx (python/convert)"}};
+  for (const auto& item : gm32.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto want = item.at("tokens").get<std::vector<int32_t>>();
+    for (const auto& [e, what] : f32_files) {
+      if (backend == "cpu_ref") {
+        check(same_tokens(tokens_of(*e, p, int(want.size())), want), what + ": transformers' tokens");
+      } else {  // a pass's 1..16-row GEMMs read float32 inputs as two bf16 halves: a closer routing tie moves
+        const int short_agree = forced_agreement(*e, p, want);
+        check(short_agree + 1 >= int(want.size()), what + ": transformers' tokens teacher forced, at " +
+                                                       std::to_string(short_agree) + " of " +
+                                                       std::to_string(want.size()));
+      }
+    }
+    const int agree = forced_agreement(*f32_long, p, want);
+    check(agree + 1 >= int(want.size()), "tiny gemma4_moe_f32: transformers' tokens teacher forced in passes of up "
+                                         "to 64 rows, at " + std::to_string(agree) + " of " +
+                                         std::to_string(want.size()));
+  }
+  for (const auto& item : gm.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto want = item.at("tokens").get<std::vector<int32_t>>();
+    const int agree = forced_agreement(*q8_exact, p, want);
+    check(agree + 2 >= int(want.size()), "tiny gemma4_moe: transformers' tokens teacher forced, at " +
+                                         std::to_string(agree) + " of " + std::to_string(want.size()));
+  }
+  auto m_plain = engine(moe, backend);
+  auto m_lookup = engine(moe, backend, {.speculative = true, .drafter = "none", .lookup = true});
+  std::unique_ptr<Engine> m_unfused, m_ref;
+  if (backend != "cpu_ref") {
+    m_unfused = engine(moe, backend, {.options = "fusion=0"});
+    m_ref = engine(moe, "cpu_ref");
+  }
+  for (const auto& item : gm.at("cases")) {
+    auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const size_t n = p.size();
+    for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);
+    const auto want = tokens_of(*m_plain, p, 24);
+    check(tokens_of(*m_lookup, p, 24) == want, "tiny gemma4 MoE: prompt lookup's rounds give plain decoding's");
+    if (m_unfused) {
+      check(tokens_of(*m_unfused, p, 24) == want, "tiny gemma4 MoE: fusion=0 gives the fused kernels' tokens");
+      const int agree = forced_agreement(*m_plain, p, tokens_of(*m_ref, p, 24));
+      check(agree >= 18, "tiny gemma4 MoE: teacher forced, the float64 backend's tokens at " +
+                             std::to_string(agree) + " of 24 places (8-bit inputs)");
+    }
+  }
+}
+
+// Gemma 4's experts in GGML's NVFP4 (tiny_gemma4_moe_nvfp4.gguf) as llama.cpp writes NVIDIA's 26B-A4B: gate and up
+// apart, each over scales of its own (CUDA stacks them under gate's and takes up's ratio to it into the expert's
+// weight).  Transformers' tokens on the values they hold: on the float64 backend, and teacher forced where the experts
+// take bf16 inputs.
+void gemma4_moe_nvfp4(const std::string& dir, const std::string& backend) {
+  std::ifstream fn(dir + "/golden_gemma4_moe_nvfp4.json");
+  const json gn = json::parse(fn);
+  auto nv = engine(dir + "/tiny_gemma4_moe_nvfp4.gguf", backend, {.activations = "exact"});
+  for (const auto& item : gn.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto want = item.at("tokens").get<std::vector<int32_t>>();
+    if (backend == "cpu_ref") {
+      check(same_tokens(tokens_of(*nv, p, int(want.size())), want), "tiny gemma4_moe_nvfp4: transformers' tokens");
+      continue;
+    }
+    const int agree = forced_agreement(*nv, p, want);
+    check(agree + 1 >= int(want.size()), "tiny gemma4_moe_nvfp4: transformers' tokens teacher forced, at " +
+                                         std::to_string(agree) + " of " + std::to_string(want.size()));
+  }
+}
+
+// Gemma 4's assistant beside the tiny model (models/gemma4/assistant.h): the first round drafts what transformers'
+// assistant drafts on the same K/V (its drafts of a clear margin), and its rounds give plain decoding's tokens, greedy
+// and seeded.
+void gemma4_assistant(const std::string& dir, const std::string& backend) {
+  const std::string path = dir + "/tiny_gemma4.gguf", assistant = dir + "/tiny_gemma4_assistant";
+  std::ifstream f(dir + "/golden_gemma4.json");
+  const json golden = json::parse(f);
+  auto plain = engine(path, backend);
+  auto mtp = engine(path, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant}});
+  auto mtp_exact = engine(path, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
+                                          .options = "draft_weights=exact", .activations = "exact"});
+  // the same assistant as llama.cpp's GGUF of it (unsloth's MTP/mtp-*.gguf)
+  auto mtp_gguf = engine(path, backend, {.speculative = true, .drafter = "mtp",
+                                         .drafter_files = {assistant + ".gguf"}, .options = "draft_weights=exact",
+                                         .activations = "exact"});
+  size_t compared = 0;
+  for (const auto& item : golden.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto drafts = item.at("drafts").get<std::vector<int32_t>>();
+    const auto want = tokens_of(*plain, p, 24);
+    std::vector<int32_t> got;
+    check(tokens_of(*mtp, p, 24) == want, "tiny gemma4: its assistant's rounds give plain decoding's tokens");
+    check(tokens_of(*mtp, p, 24, true) == tokens_of(*plain, p, 24, true),
+          "tiny gemma4: its assistant's rounds preserve seeded sampling");
+    const auto trace = traced(*mtp_exact, p, 24, &got);  // its inputs as transformers' float64 model reads them
+    const flyx_round_result* first = trace.size() > 1 ? &trace[1] : nullptr;
+    const size_t n = first ? std::min(size_t(first->n_drafts), drafts.size()) : 0;
+    check(first && first->n_drafts > 0 && std::equal(drafts.begin(), drafts.begin() + std::ptrdiff_t(n), first->drafts),
+          "tiny gemma4: its assistant's first drafts are transformers'");
+    compared += n;
+    std::vector<int32_t> got_gguf;
+    const auto trace_gguf = traced(*mtp_gguf, p, 24, &got_gguf);
+    check(got_gguf == got && trace_gguf.size() > 1 && trace_gguf[1].n_drafts == first->n_drafts &&
+              std::equal(first->drafts, first->drafts + first->n_drafts, trace_gguf[1].drafts),
+          "tiny gemma4: its assistant's GGUF drafts as its directory does");
+  }
+  check(compared >= 10, "tiny gemma4: " + std::to_string(compared) + " of its assistant's drafts compared");
+}
+
+// The tiny Gemma 4's weights from transformers' layout through python/convert (tiny_gemma4.flyx: float32, the blocks'
+// values) give transformers' tokens; its MLPs in NVFP4 as NVIDIA's checkpoints (tiny_gemma4_nvfp4.flyx) decode as
+// their own plain decoding under prompt lookup and the assistant, and the float64 backend's tokens teacher forced.
+void gemma4_flyx(const std::string& dir, const std::string& backend) {
+  std::ifstream f(dir + "/golden_gemma4.json");
+  const json golden = json::parse(f);
+  auto flyx_exact = engine(dir + "/tiny_gemma4.flyx", backend, {.activations = "exact"});
+  for (const auto& item : golden.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto want = item.at("tokens").get<std::vector<int32_t>>();
+    check(same_tokens(tokens_of(*flyx_exact, p, int(want.size())), want),
+          "tiny gemma4 .flyx (python/convert): transformers' tokens");
+  }
+  // bf16 inputs: its K of 64 is under the W4A4 kernels' tile of 128 (tiny_w4a4.flyx tests NVFP4 inputs)
+  const std::string fp4 = dir + "/tiny_gemma4_nvfp4.flyx", assistant = dir + "/tiny_gemma4_assistant";
+  auto fp4_plain = engine(fp4, backend, {.activations = "exact"});
+  auto fp4_lookup = engine(fp4, backend, {.speculative = true, .drafter = "none", .activations = "exact",
+                                          .lookup = true});
+  auto fp4_mtp = engine(fp4, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
+                                       .activations = "exact"});
+  std::unique_ptr<Engine> fp4_ref = backend != "cpu_ref" ? engine(fp4, "cpu_ref") : nullptr;
+  for (const auto& item : golden.at("cases")) {
+    auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const size_t n = p.size();
+    for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);
+    const auto want = tokens_of(*fp4_plain, p, 24);
+    check(tokens_of(*fp4_lookup, p, 24) == want, "tiny gemma4 NVFP4: prompt lookup's rounds give plain decoding's");
+    check(tokens_of(*fp4_mtp, p, 24) == want, "tiny gemma4 NVFP4: its assistant's rounds give plain decoding's");
+    if (fp4_ref) {
+      const int agree = forced_agreement(*fp4_plain, p, tokens_of(*fp4_ref, p, 24));
+      check(agree >= 20, "tiny gemma4 NVFP4: teacher forced, the float64 backend's tokens at " +
+                             std::to_string(agree) + " of 24 places");
+    }
+  }
+}
+
+// Gemma 4's E2B and E4B layers (tiny_gemma4_e.gguf): an input of its own for every layer through a stage after each
+// MLP, global layers of heads of 512 as every real Gemma 4's, the last layers reading the K/V of the last of their
+// kind before them.  Transformers' tokens, prefill in passes of up to 16 and 64 rows; prompt lookup's rounds and the
 // unfused kernels give plain decoding's; its assistant, its head clustered as E4B's, drafts as transformers' does
 // after each prompt (from its directory: its GGUF, as llama.cpp's converter writes one, has no clusters and scores
 // every token) and its rounds give plain decoding's tokens.
@@ -758,196 +964,6 @@ void gemma4_e_head_dim_512(const std::string& dir, const std::string& backend) {
     check(same_tokens(tokens_of(*split_long, p, int(want.size())), want),
           "tiny gemma4_e, attention=split: transformers' tokens, prefill in passes of up to 64 rows");
   }
-}
-
-void gemma4(const std::string& dir, const std::string& backend) {
-  for (const std::string stem : {"gemma4", "gemma4_f32"}) {
-    std::ifstream f(dir + "/golden_" + stem + ".json");
-    const json golden = json::parse(f);
-    const std::string path = dir + "/tiny_" + stem + ".gguf";
-    auto exact = engine(path, backend, {.activations = "exact"});
-    auto exact_long = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
-    for (const auto& item : golden.at("cases")) {
-      const auto p = item.at("prompt").get<std::vector<int32_t>>();
-      const auto want = item.at("tokens").get<std::vector<int32_t>>();
-      check(same_tokens(tokens_of(*exact, p, int(want.size())), want), "tiny " + stem + ": transformers' tokens");
-      check(same_tokens(tokens_of(*exact_long, p, int(want.size())), want),
-            "tiny " + stem + ": transformers' tokens, prefill in passes of up to 64 rows");
-    }
-  }
-  const std::string path = dir + "/tiny_gemma4.gguf";
-  std::ifstream f(dir + "/golden_gemma4.json");
-  const json golden = json::parse(f);
-  auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
-                                                                      .lookup = true});
-  std::unique_ptr<Engine> unfused, ref;
-  if (backend != "cpu_ref") {
-    unfused = engine(path, backend, {.options = "fusion=0"});
-    ref = engine(path, "cpu_ref");
-  }
-  for (const auto& item : golden.at("cases")) {
-    auto p = item.at("prompt").get<std::vector<int32_t>>();
-    const size_t n = p.size();
-    for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);  // the prompt three times over: lookup drafts
-    const auto want = tokens_of(*plain, p, 24);
-    check(tokens_of(*lookup, p, 24) == want, "tiny gemma4: prompt lookup's rounds give plain decoding's tokens");
-    check(tokens_of(*lookup, p, 24, true) == tokens_of(*plain, p, 24, true),
-          "tiny gemma4: prompt lookup preserves seeded sampling");
-    if (unfused) {
-      check(tokens_of(*unfused, p, 24) == want, "tiny gemma4: fusion=0 gives the fused kernels' tokens");
-      const int agree = forced_agreement(*plain, p, tokens_of(*ref, p, 24));
-      check(agree >= 20, "tiny gemma4: teacher forced, the float64 backend's tokens at " + std::to_string(agree) +
-                             " of 24 places (8-bit inputs)");
-    }
-  }
-  // With experts beside every MLP (26B-A4B's layers): transformers' tokens on float32 weights, from the GGUF file and
-  // from transformers' layout through python/convert (tiny_gemma4_moe_f32.flyx: its MoE rules, models/gemma4's .flyx
-  // names of the experts), and its tokens teacher forced in passes of 64 rows (bf16 tensor cores) and on Q8_0 weights
-  // (half-precision inputs).  A row's experts are the router's two best of eight: of the hundreds of choices a case
-  // makes some nearly tie, and the rounding of an input moves an expert there, which can move a token.  Prompt
-  // lookup's rounds and the unfused kernels give plain decoding's tokens; the float64 backend's, teacher forced, at
-  // 8-bit inputs.
-  {
-    const std::string moe = dir + "/tiny_gemma4_moe.gguf", moe32 = dir + "/tiny_gemma4_moe_f32.gguf";
-    std::ifstream fm(dir + "/golden_gemma4_moe.json"), fm32(dir + "/golden_gemma4_moe_f32.json");
-    const json gm = json::parse(fm), gm32 = json::parse(fm32);
-    auto f32_exact = engine(moe32, backend, {.activations = "exact"});
-    auto f32_long = engine(moe32, backend, {.prefill_chunk = 64, .activations = "exact"});
-    auto flyx32_exact = engine(dir + "/tiny_gemma4_moe_f32.flyx", backend, {.activations = "exact"});
-    auto q8_exact = engine(moe, backend, {.activations = "exact"});
-    const std::pair<Engine*, std::string> f32_files[] = {
-        {f32_exact.get(), "tiny gemma4_moe_f32"}, {flyx32_exact.get(), "tiny gemma4_moe_f32 .flyx (python/convert)"}};
-    for (const auto& item : gm32.at("cases")) {
-      const auto p = item.at("prompt").get<std::vector<int32_t>>();
-      const auto want = item.at("tokens").get<std::vector<int32_t>>();
-      for (const auto& [e, what] : f32_files) {
-        if (backend == "cpu_ref") {
-          check(same_tokens(tokens_of(*e, p, int(want.size())), want), what + ": transformers' tokens");
-        } else {  // a pass's 1..16-row GEMMs read float32 inputs as two bf16 halves: a closer routing tie moves
-          const int short_agree = forced_agreement(*e, p, want);
-          check(short_agree + 1 >= int(want.size()), what + ": transformers' tokens teacher forced, at " +
-                                                         std::to_string(short_agree) + " of " +
-                                                         std::to_string(want.size()));
-        }
-      }
-      const int agree = forced_agreement(*f32_long, p, want);
-      check(agree + 1 >= int(want.size()), "tiny gemma4_moe_f32: transformers' tokens teacher forced in passes of up "
-                                           "to 64 rows, at " + std::to_string(agree) + " of " +
-                                           std::to_string(want.size()));
-    }
-    for (const auto& item : gm.at("cases")) {
-      const auto p = item.at("prompt").get<std::vector<int32_t>>();
-      const auto want = item.at("tokens").get<std::vector<int32_t>>();
-      const int agree = forced_agreement(*q8_exact, p, want);
-      check(agree + 2 >= int(want.size()), "tiny gemma4_moe: transformers' tokens teacher forced, at " +
-                                           std::to_string(agree) + " of " + std::to_string(want.size()));
-    }
-    auto m_plain = engine(moe, backend);
-    auto m_lookup = engine(moe, backend, {.speculative = true, .drafter = "none", .lookup = true});
-    std::unique_ptr<Engine> m_unfused, m_ref;
-    if (backend != "cpu_ref") {
-      m_unfused = engine(moe, backend, {.options = "fusion=0"});
-      m_ref = engine(moe, "cpu_ref");
-    }
-    for (const auto& item : gm.at("cases")) {
-      auto p = item.at("prompt").get<std::vector<int32_t>>();
-      const size_t n = p.size();
-      for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);
-      const auto want = tokens_of(*m_plain, p, 24);
-      check(tokens_of(*m_lookup, p, 24) == want, "tiny gemma4 MoE: prompt lookup's rounds give plain decoding's");
-      if (m_unfused) {
-        check(tokens_of(*m_unfused, p, 24) == want, "tiny gemma4 MoE: fusion=0 gives the fused kernels' tokens");
-        const int agree = forced_agreement(*m_plain, p, tokens_of(*m_ref, p, 24));
-        check(agree >= 18, "tiny gemma4 MoE: teacher forced, the float64 backend's tokens at " +
-                               std::to_string(agree) + " of 24 places (8-bit inputs)");
-      }
-    }
-  }
-  // Its experts in GGML's NVFP4 as llama.cpp writes NVIDIA's 26B-A4B: gate and up apart, each over scales of its own
-  // (CUDA stacks them under gate's and takes up's ratio to it into the expert's weight).  Transformers' tokens on the
-  // values they hold: on the float64 backend, and teacher forced where the experts take bf16 inputs.
-  {
-    std::ifstream fn(dir + "/golden_gemma4_moe_nvfp4.json");
-    const json gn = json::parse(fn);
-    auto nv = engine(dir + "/tiny_gemma4_moe_nvfp4.gguf", backend, {.activations = "exact"});
-    for (const auto& item : gn.at("cases")) {
-      const auto p = item.at("prompt").get<std::vector<int32_t>>();
-      const auto want = item.at("tokens").get<std::vector<int32_t>>();
-      if (backend == "cpu_ref") {
-        check(same_tokens(tokens_of(*nv, p, int(want.size())), want), "tiny gemma4_moe_nvfp4: transformers' tokens");
-        continue;
-      }
-      const int agree = forced_agreement(*nv, p, want);
-      check(agree + 1 >= int(want.size()), "tiny gemma4_moe_nvfp4: transformers' tokens teacher forced, at " +
-                                           std::to_string(agree) + " of " + std::to_string(want.size()));
-    }
-  }
-  // Its assistant beside it (models/gemma4/assistant.h): the first round drafts what transformers' assistant drafts
-  // on the same K/V (its drafts of a clear margin), and its rounds give plain decoding's tokens, greedy and seeded.
-  const std::string assistant = dir + "/tiny_gemma4_assistant";
-  auto mtp = engine(path, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant}});
-  auto mtp_exact = engine(path, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
-                                          .options = "draft_weights=exact", .activations = "exact"});
-  // the same assistant as llama.cpp's GGUF of it (unsloth's MTP/mtp-*.gguf)
-  auto mtp_gguf = engine(path, backend, {.speculative = true, .drafter = "mtp",
-                                         .drafter_files = {assistant + ".gguf"}, .options = "draft_weights=exact",
-                                         .activations = "exact"});
-  size_t compared = 0;
-  for (const auto& item : golden.at("cases")) {
-    const auto p = item.at("prompt").get<std::vector<int32_t>>();
-    const auto drafts = item.at("drafts").get<std::vector<int32_t>>();
-    const auto want = tokens_of(*plain, p, 24);
-    std::vector<int32_t> got;
-    check(tokens_of(*mtp, p, 24) == want, "tiny gemma4: its assistant's rounds give plain decoding's tokens");
-    check(tokens_of(*mtp, p, 24, true) == tokens_of(*plain, p, 24, true),
-          "tiny gemma4: its assistant's rounds preserve seeded sampling");
-    const auto trace = traced(*mtp_exact, p, 24, &got);  // its inputs as transformers' float64 model reads them
-    const flyx_round_result* first = trace.size() > 1 ? &trace[1] : nullptr;
-    const size_t n = first ? std::min(size_t(first->n_drafts), drafts.size()) : 0;
-    check(first && first->n_drafts > 0 && std::equal(drafts.begin(), drafts.begin() + std::ptrdiff_t(n), first->drafts),
-          "tiny gemma4: its assistant's first drafts are transformers'");
-    compared += n;
-    std::vector<int32_t> got_gguf;
-    const auto trace_gguf = traced(*mtp_gguf, p, 24, &got_gguf);
-    check(got_gguf == got && trace_gguf.size() > 1 && trace_gguf[1].n_drafts == first->n_drafts &&
-              std::equal(first->drafts, first->drafts + first->n_drafts, trace_gguf[1].drafts),
-          "tiny gemma4: its assistant's GGUF drafts as its directory does");
-  }
-  check(compared >= 10, "tiny gemma4: " + std::to_string(compared) + " of its assistant's drafts compared");
-
-  // The same weights from transformers' layout through python/convert (tiny_gemma4.flyx: float32, the blocks' values)
-  // give transformers' tokens; its MLPs in NVFP4 as NVIDIA's checkpoints (tiny_gemma4_nvfp4.flyx) decode as their
-  // own plain decoding under prompt lookup and the assistant, and the float64 backend's tokens teacher forced.
-  auto flyx_exact = engine(dir + "/tiny_gemma4.flyx", backend, {.activations = "exact"});
-  for (const auto& item : golden.at("cases")) {
-    const auto p = item.at("prompt").get<std::vector<int32_t>>();
-    const auto want = item.at("tokens").get<std::vector<int32_t>>();
-    check(same_tokens(tokens_of(*flyx_exact, p, int(want.size())), want),
-          "tiny gemma4 .flyx (python/convert): transformers' tokens");
-  }
-  // bf16 inputs: its K of 64 is under the W4A4 kernels' tile of 128 (tiny_w4a4.flyx tests NVFP4 inputs)
-  const std::string fp4 = dir + "/tiny_gemma4_nvfp4.flyx";
-  auto fp4_plain = engine(fp4, backend, {.activations = "exact"});
-  auto fp4_lookup = engine(fp4, backend, {.speculative = true, .drafter = "none", .activations = "exact",
-                                          .lookup = true});
-  auto fp4_mtp = engine(fp4, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
-                                       .activations = "exact"});
-  std::unique_ptr<Engine> fp4_ref = backend != "cpu_ref" ? engine(fp4, "cpu_ref") : nullptr;
-  for (const auto& item : golden.at("cases")) {
-    auto p = item.at("prompt").get<std::vector<int32_t>>();
-    const size_t n = p.size();
-    for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);
-    const auto want = tokens_of(*fp4_plain, p, 24);
-    check(tokens_of(*fp4_lookup, p, 24) == want, "tiny gemma4 NVFP4: prompt lookup's rounds give plain decoding's");
-    check(tokens_of(*fp4_mtp, p, 24) == want, "tiny gemma4 NVFP4: its assistant's rounds give plain decoding's");
-    if (fp4_ref) {
-      const int agree = forced_agreement(*fp4_plain, p, tokens_of(*fp4_ref, p, 24));
-      check(agree >= 20, "tiny gemma4 NVFP4: teacher forced, the float64 backend's tokens at " +
-                             std::to_string(agree) + " of 24 places");
-    }
-  }
-  gemma4_e(dir, backend);
-  gemma4_e_head_dim_512(dir, backend);
 }
 
 // The MTP layer in a file of its own (EngineOptions::drafter_files; unsloth ships the 27B's so): the quantized tiny
@@ -1952,7 +1968,13 @@ int main(int argc, char** argv) {
     gpt_oss(dir, backend);
     gpt_oss_passes(dir, backend);
     gpt_oss_thinking_budget(dir, backend);
-    gemma4(dir, backend);
+    gemma4_dense(dir, backend);
+    gemma4_moe(dir, backend);
+    gemma4_moe_nvfp4(dir, backend);
+    gemma4_assistant(dir, backend);
+    gemma4_flyx(dir, backend);
+    gemma4_e(dir, backend);
+    gemma4_e_head_dim_512(dir, backend);
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);
