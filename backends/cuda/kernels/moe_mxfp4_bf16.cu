@@ -123,7 +123,7 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
       const int r = i / (4 * kSpan), c = i % (4 * kSpan);
       const bool ok = r < nb && c < 4 * n_s;
       const size_t src = ok ? (size_t(sm.rids[r]) * K + size_t(j) * (kSpan * 32) + 8 * c) : 0;
-      cp_async16(&S.rows[r][8 * c], xa + src, ok);
+      cp_async16(&S.rows[opaque(r)][8 * c], xa + src, ok);
     }
     for (int i = tid; i < NC * kSpan; i += NT) {  // a unit's 16 bytes a thread
       const int c = i / kSpan, u = i % kSpan;
@@ -307,7 +307,7 @@ __global__ void __launch_bounds__(32 * WMW * WT)
       const int r = i / (SU * 4), c = i % (SU * 4);
       const bool ok = r < nb && c < 4 * n_s;
       const size_t src = ok ? (size_t(sm.rids[r]) * K + size_t(j) * (SU * 32) + 8 * c) : 0;
-      cp_async16(&S.x[r][8 * c], xa + src, ok);
+      cp_async16(&S.x[opaque(r)][8 * c], xa + src, ok);
     }
     for (int i = tid; i < WROWS * SU; i += NTH) {  // a unit's 16 bytes a thread
       const int s = i / SU, u = i % SU;

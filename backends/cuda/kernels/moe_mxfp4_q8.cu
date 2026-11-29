@@ -93,12 +93,12 @@ __global__ void __launch_bounds__(32 * WMW * WT)
       const int r = i / (SU * 2), c = i % (SU * 2);
       const bool ok = r < nb && c < 2 * n_s;
       const size_t src = ok ? (size_t(sm.rids[r]) * K + size_t(j) * (SU * 32) + 16 * c) : 0;
-      cp_async16(&S.x[r][16 * c], xa + src, ok);
+      cp_async16(&S.x[opaque(r)][16 * c], xa + src, ok);
     }
     for (int i = tid; i < rows_st * SU; i += NTH) {  // past the task's rows or the span: zero
       const int r = i / SU, u = i % SU;
       const bool ok = r < nb && u < n_s;
-      cp_async4(&S.xs[r][u], xsc + (ok ? size_t(sm.rids[r]) * units + size_t(SU) * j + u : 0), ok);
+      cp_async4(&S.xs[opaque(r)][u], xsc + (ok ? size_t(sm.rids[r]) * units + size_t(SU) * j + u : 0), ok);
     }
     for (int i = tid; i < WROWS * SU; i += NTH) {  // a unit's 16 bytes a thread
       const int s = i / SU, u = i % SU;
