@@ -47,7 +47,7 @@ bool g_cpu_experts = false;  // a split of fewer than every expert takes the CPU
 uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
 int g_allocator_experts = -1;
-int g_allocator_experts_plain = -1;  // without a drafter, when set: the device takes more experts
+int g_allocator_experts_plain = -1;  // without a drafter, when set: the device takes more experts (-2: every one)
 std::vector<int32_t> g_seen_dw;
 std::string g_active_dw;
 std::string g_opaque_options;
@@ -150,7 +150,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
     return -1;
   }
   const bool drafted = has_block(desc, FLYX_BLOCK_DFLASH2) || has_block(desc, FLYX_BLOCK_MTP);
-  const int allowed = !drafted && g_allocator_experts_plain >= 0 ? g_allocator_experts_plain : g_allocator_experts;
+  const int allowed = !drafted && g_allocator_experts_plain != -1 ? g_allocator_experts_plain : g_allocator_experts;
   if (g_oom_always || (g_oom_eagle4 && has_block(desc, FLYX_BLOCK_EAGLE4)) ||
       (allowed >= 0 && (!g_used_experts || int(g_used_experts - 1) > allowed))) {
     g_err = "Not enough VRAM while loading weights (16.00 GB GPU). Use a smaller quantization.";
@@ -429,8 +429,9 @@ int main(int argc, char** argv) {
   // the device takes six of them for the target alone and three beside the 300 MiB MTP drafter, so the drafter's load
   // fails, after finding both, and names them;
   // mapped experts (every split the same tokens) still give it their room; an explicit --gpu-experts chooses one
-  // split for both.  A 30 MiB drafter fits beside plain decoding's seven of eight and keeps them.
-  for (int scenario = 0; scenario < 4; ++scenario) {
+  // split for both.  A 30 MiB drafter fits beside plain decoding's seven of eight and keeps them.  Scenario 4: as 0,
+  // but plain decoding keeps every expert resident, and the message says so.
+  for (int scenario = 0; scenario < 5; ++scenario) {
     reset_hooks();
     g_expert_caps = true;
     g_cpu_experts = scenario != 1;
@@ -439,8 +440,10 @@ int main(int argc, char** argv) {
     if (scenario == 3) g_mtp_bytes = 30ull << 20;
     else g_allocator_experts = 3;  // the device refuses more beside the drafter
     if (scenario == 0) g_allocator_experts_plain = 6;  // and takes six without it
+    if (scenario == 4) g_allocator_experts_plain = -2;  // or every one
     g_free_vram = g_target_bytes + (512ull << 20) + reserve + (scenario == 3 ? 7 * (64ull << 20) + (40ull << 20)
-                                                                            : 8 * (64ull << 20));
+                                                                            : 8 * (64ull << 20)) +
+                  (scenario == 4 ? 6 * (64ull << 20) : 0);  // room for every expert beside plain decoding's session
     EngineOptions eo;
     eo.prefill_chunk = 128;
     eo.backend = "test-host-kv";
@@ -483,7 +486,21 @@ int main(int argc, char** argv) {
     else if (scenario == 2)
       check(loaded && g_used_experts == 4 && std::string(e.drafter()) == "mtp",
             "an explicit --gpu-experts keeps a named drafter beside CPU experts: " + err);
-    else {
+    else if (scenario == 4) {
+      const size_t at = err.find("--gpu-experts ");
+      const int both = at == std::string::npos ? -1 : std::atoi(err.c_str() + at + std::strlen("--gpu-experts "));
+      check(!loaded && err.find("plain decoding loads at, every expert resident here:") != std::string::npos &&
+                both >= 0 && both < 8,
+            "where plain decoding keeps every expert resident, the message says so and names a split both fit: " + err);
+      EngineOptions plain_eo = eo, drafted_eo = eo;
+      plain_eo.drafter = "none";
+      plain_eo.speculative = false;
+      plain_eo.gpu_experts = drafted_eo.gpu_experts = both;
+      Engine plain_at, drafted_at;  // plain decoding loads last: the threshold checks below take its file bytes
+      check(drafted_at.load(model, drafted_eo, &err) && plain_at.load(model, plain_eo, &err) &&
+                tokens(plain_at) == tokens(drafted_at),
+            "at that split both load and decode the same tokens: " + err);
+    } else {
       check(loaded && g_used_experts == 8 && std::string(e.drafter()) == "mtp",
             "a drafter that fits beside plain decoding's split of seven keeps it: " + err);
       eo.drafter = "none";

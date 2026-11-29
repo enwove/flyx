@@ -1009,11 +1009,12 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   bool kept_split_for_drafter = false;
   // fits: the split the drafter loaded at, its own (-1: none found).
   auto split_for_drafter = [&](int fits) {
-    const auto experts = [](int n) { return n < 0 ? std::string("every") : std::to_string(n); };
+    const auto split = [](int n) {
+      return n < 0 ? std::string("every expert resident") : std::to_string(n) + " resident experts per layer";
+    };
     std::string s = " Beside --drafter " + opt_.drafter + ", the target keeps the split plain decoding loads at";
-    s += probe != Probe::none && before_probe ? ", " + experts(plain_loaded) + " resident experts per layer here"
-                                              : " (" + experts(plain_experts.value_or(-1)) +
-                                                    " resident experts per layer by the load's estimate)";
+    s += probe != Probe::none && before_probe ? ", " + split(plain_loaded) + " here"
+                                              : " (" + split(plain_experts.value_or(-1)) + " by the load's estimate)";
     s += ": another split would leave other experts to the CPU, whose arithmetic makes the tokens depend on it.";
     if (fits >= 0)
       s += " --gpu-experts " + std::to_string(fits) + " fits both and gives both the same tokens.";
