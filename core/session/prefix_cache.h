@@ -62,7 +62,8 @@ class PrefixCache {
     uint64_t used = 0;
     int id = 0;
   };
-  void cache_room(uint64_t pending_host);
+  uint64_t cache_budget(uint64_t available_host, uint64_t pending_host) const;
+  bool cache_room(uint64_t pending_host, const SnapshotStore::Entry* restore = nullptr);
   Engine* e_;
   int max_;
   SnapshotStore* store_ = nullptr;

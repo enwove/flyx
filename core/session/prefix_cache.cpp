@@ -118,27 +118,30 @@ Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* ch
   return nullptr;
 }
 
-void PrefixCache::cache_room(uint64_t pending_host) {
-  if (!store_) return;
-  const uint64_t room = e_->host_room();
-  const uint64_t available = room - std::min(room, e_->host_in_use());
-  const uint64_t left = available - std::min(available, pending_host);
+uint64_t PrefixCache::cache_budget(uint64_t available_host, uint64_t pending_host) const {
+  const uint64_t left = available_host - std::min(available_host, pending_host);
   // On an automatic-budget reload, the old store pieces were already missing from the free-RAM reading.
-  store_->set_budget(std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left)));
+  return std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left));
 }
 
-Session* PrefixCache::acquire(const plan::SessionPlan& plan, const std::vector<int32_t>& prompt,
+bool PrefixCache::cache_room(uint64_t pending_host, const SnapshotStore::Entry* restore) {
+  const uint64_t room = e_->host_room();
+  return !store_ || store_->set_budget(cache_budget(room - std::min(room, e_->host_in_use()), pending_host), restore);
+}
+
+Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vector<int32_t>& prompt,
                               const std::vector<interfaces::MediaSpan>& media, Choice* choice, std::string* err) {
+  const auto& plan = max_ == 1 ? e_->full_session() : requested;
+  auto restore = [&]() {
+    return store_ && !prompt.empty() ? store_->find(prompt, prompt.size() - 1, 0, &media) : nullptr;
+  };
   auto evict = [&](auto victim) {
     if (store_ && store_->keeps() && victim->s->resident_tokens()) {
-      // Even this slot's local checkpoints disappear. Protect the incoming request's best stored prefix
-      // while parking any of the displaced sessions in a small cache.
-      const auto* restore = prompt.empty() ? nullptr : store_->find(prompt, prompt.size() - 1, 0, &media);
       std::string why;
-      victim->s->save_to(*store_, &why, restore);
+      victim->s->save_to(*store_, &why, restore());
     }
     slots_.erase(victim);
-    cache_room(0);
+    cache_room(0, restore());
   };
   auto give = [&](Slot& slot) {
     choice->id = slot.id;
@@ -148,57 +151,85 @@ Session* PrefixCache::acquire(const plan::SessionPlan& plan, const std::vector<i
   auto by_id = [&](int id) {
     return std::find_if(slots_.begin(), slots_.end(), [&](const Slot& slot) { return slot.id == id; });
   };
-  auto preferred = by_id(choice->id);
-  if (preferred != slots_.end()) {
-    if (preferred->s->capacity() >= plan.layout.max_ctx) return give(*preferred);
-    // The history has already been tokenized. A longer turn must open a fresh sequence;
-    // snapshot_read validates copy presence and ring geometry before restoring its bytes.
-    evict(preferred);
-    choice->id = 0;
-  }
+  auto wait = [&]() -> Session* {
+    choice->pressure = true;
+    return nullptr;
+  };
+  const int previous = choice->id;
+  auto preferred = by_id(previous);
+  if (preferred != slots_.end() && preferred->s->capacity() >= plan.layout.max_ctx) return give(*preferred);
+
   for (;;) {
-    const bool device_room = !e_->ledger().budget() || plan.size.device <= e_->ledger().available();
-    if (size() < max_ && device_room && plan.size.host <= e_->host_room() - e_->host_in_use()) {
-      auto session = std::make_unique<Session>(e_);
-      cache_room(plan.size.host);
-      bool pressure = false;
-      if (session->init(plan, err, &pressure)) {
-        auto share = by_id(choice->share);
-        if (share != slots_.end()) share->s->share_system_checkpoint();
-        session->set_store(store_);
-        slots_.push_back({std::move(session), 0, next_id_++});
-        choice->reason = "new session " + std::to_string(slots_.back().id);
-        return give(slots_.back());
+    const uint64_t device = e_->ledger().budget() ? e_->ledger().available() : UINT64_MAX - e_->ledger().used();
+    const uint64_t host = e_->host_room() - std::min(e_->host_room(), e_->host_in_use());
+    const bool fits = device >= plan.size.device && host >= plan.size.host;
+    bool backend_oom = false;
+    if (size() < max_ && fits) {
+      const auto* incoming = restore();
+      if (cache_room(plan.size.host, incoming)) {
+        auto session = std::make_unique<Session>(e_);
+        Session::InitFailure failure;
+        if (session->init(plan, err, &failure)) {
+          preferred = by_id(previous);
+          if (preferred != slots_.end()) evict(preferred);
+          auto share = by_id(choice->share);
+          if (share != slots_.end()) share->s->share_system_checkpoint(restore());
+          session->set_store(store_);
+          slots_.push_back({std::move(session), 0, next_id_++});
+          choice->reason = "new session " + std::to_string(slots_.back().id);
+          return give(slots_.back());
+        }
+        cache_room(0, incoming);
+        if (failure == Session::InitFailure::kError) return nullptr;
+        backend_oom = failure == Session::InitFailure::kBackendOom;
+        if (!backend_oom) return wait();  // a concurrent reservation won the race
       }
-      cache_room(0);
-      if (!pressure) return nullptr;
     }
-    auto victim = by_id(choice->sibling);
-    if (victim != slots_.end() && victim->s->in_use()) {
+
+    auto sibling = by_id(choice->sibling);
+    if (!backend_oom && sibling != slots_.end() && sibling->s->in_use()) {
       choice->busy = true;
       return nullptr;
     }
-    if (victim == slots_.end()) {
-      // At the slot ceiling or under byte pressure, reuse a matching tier first, else reclaim the oldest idle slot.
-      for (auto it = slots_.begin(); it != slots_.end(); ++it) {
-        if (it->s->in_use()) continue;
-        if (victim == slots_.end() ||
-            std::make_pair(it->s->capacity() != plan.layout.max_ctx, it->used) <
-            std::make_pair(victim->s->capacity() != plan.layout.max_ctx, victim->used)) victim = it;
-      }
+    auto reusable = [&](const Slot& slot) {
+      return slot.s->capacity() == plan.layout.max_ctx ||
+             (size() == max_ && fits && slot.s->capacity() >= plan.layout.max_ctx);
+    };
+    auto victim = slots_.end(), reuse = slots_.end();
+    uint64_t possible_device = device, possible_host = host;
+    for (auto it = slots_.begin(); it != slots_.end(); ++it) {
+      if (it->s->in_use()) continue;
+      const auto& bytes = it->s->bytes();
+      possible_device += std::min(bytes.device, UINT64_MAX - possible_device);
+      possible_host += std::min(bytes.host, UINT64_MAX - possible_host);
+      if (reusable(*it) && (sibling == slots_.end() || it == sibling) &&
+          (reuse == slots_.end() || it->used < reuse->used)) reuse = it;
+      // Release the growing conversation last. When its successor can coexist, init above commits first.
+      if (victim == slots_.end() || std::make_pair(it->id == previous, it->used) <
+                                    std::make_pair(victim->id == previous, victim->used)) victim = it;
     }
-    if (victim == slots_.end()) {
-      choice->pressure = true;
+    if (!backend_oom && reuse != slots_.end()) {
+      const int id = reuse->id;
+      preferred = by_id(previous);
+      if (preferred != slots_.end()) evict(preferred);
+      auto& slot = *by_id(id);
+      choice->reason = "session " + std::to_string(id) + " reused (" +
+                       (choice->sibling ? "shares a prefix)" : "least recently used)");
+      choice->park = store_ && store_->keeps() && slot.s->resident_tokens();
+      return give(slot);
+    }
+    if (possible_device < plan.size.device || possible_host < plan.size.host) return wait();
+    // The incoming snapshot is also a host resident. If it cannot coexist even after idle reclamation,
+    // move it to disk while every live history is still intact, or wait for busy host leases to return.
+    const auto* held = restore();
+    const uint64_t eventual_cache = cache_budget(possible_host, plan.size.host);
+    if (held && held->pieces.size() > eventual_cache / held->piece && !store_->set_budget(eventual_cache, held)) {
+      if (held->pieces.size() <= cache_budget(e_->host_room(), plan.size.host) / held->piece) return wait();
+      *err = "the session and its incoming checkpoint exceed host RAM; increase --kv-ram or enable --kv-disk";
       return nullptr;
     }
-    if (victim->s->capacity() == plan.layout.max_ctx ||
-        (max_ == 1 && victim->s->capacity() >= plan.layout.max_ctx)) {
-      choice->reason = "session " + std::to_string(victim->id) + " reused (" +
-                       (choice->sibling ? "shares a prefix)" : "least recently used)");
-      choice->park = store_ && store_->keeps() && victim->s->resident_tokens();
-      return give(*victim);
-    }
-    evict(victim);  // seq_free and both byte leases finish before the next admission attempt
+    if (victim == slots_.end()) return backend_oom ? nullptr : wait();
+    evict(victim);  // checkpoint and release both leases before retrying the allocator
   }
 }
 

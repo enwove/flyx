@@ -111,6 +111,20 @@ int main() {
     check(store.load(&api, &restored, *branch, 0, &why) < 0 && !fs::exists(branch->file),
           "failed read never recreates missing file");
   }
+  {
+    flyx::SnapshotStore store(8192, 4096);
+    source.pos = 256;
+    std::string why;
+    const std::vector<int32_t> prefix(source.rows.begin(), source.rows.begin() + source.pos);
+    if (!store.put(&api, &source, 0, prefix, &why)) return 1;
+    const auto* incoming = store.find(prefix, prefix.size(), 0);
+    check(incoming && !store.set_budget(0, incoming) && store.budget() == 8192 && store.reserved() == 4096 &&
+              store.find(prefix, prefix.size(), 0) == incoming, "a RAM-only shrink cannot discard its protected entry");
+    if (!store.set_disk(flyx::os::from_path(dir), 8192, &why)) return 1;
+    check(incoming && store.set_budget(0, incoming) && store.reserved() == 0 && store.on_disk() == 1 &&
+              store.load(&api, &restored, *incoming, 0, &why) == source.pos && restored.rows == prefix,
+          "a protected checkpoint alone can spill and restore when the host lease needs its last piece");
+  }
   auto failed_write = [&](int end, bool unlinkable) {
     flyx::SnapshotStore store(0, 4096);
     std::string why;

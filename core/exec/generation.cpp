@@ -63,10 +63,13 @@ int request_capacity(const Engine& engine, const GenerateRequest& request) {
   if (request.prompt.size() >= size_t(ctx)) return ctx;
   // The verifier can write a wide round and roll it back, with another already submitted.
   // Leave flyx_room's guard beyond every such row; neither a round nor a canonical prefill pass is cut.
-  const int64_t reach = int64_t(request.prompt.size()) + (request.prefill_only ? 0 : output_limit(engine, request)) +
+  const int64_t reach = int64_t(request.prompt.size()) + output_limit(engine, request) +
                         FLYX_MAX_IN_FLIGHT * FLYX_MAX_WIDE_ROWS + FLYX_MAX_ROWS;
-  constexpr int64_t alignment = 1024;
-  return int(std::min<int64_t>(ctx, (reach + alignment - 1) / alignment * alignment));
+  // A prewarm reserves the same reply envelope as its follow-up. Growing conversations cross
+  // at most one tier per doubling, including the final tier at the model context.
+  int64_t tier = 4096;
+  while (tier < reach && tier < ctx) tier *= 2;
+  return int(std::min<int64_t>(ctx, tier));
 }
 
 std::string prompt_too_long(size_t tokens, int max_ctx) {

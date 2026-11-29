@@ -29,7 +29,8 @@ class Session {
   explicit Session(Engine* e) : e_(e) {}
   ~Session();
   bool init(std::string* err) { return init(e_->full_session(), err); }
-  bool init(const plan::SessionPlan& plan, std::string* err, bool* pressure = nullptr);
+  enum class InitFailure { kError, kBudget, kBackendOom };
+  bool init(const plan::SessionPlan& plan, std::string* err, InitFailure* failure = nullptr);
   int capacity() const { return plan_.layout.max_ctx; }
   const flyx_seq_size& bytes() const { return plan_.size; }
   Engine* engine() const { return e_; }
@@ -84,7 +85,7 @@ class Session {
   int save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore = nullptr);
   // A new conversation shares these instructions. Offer its canonical system checkpoint
   // to the other slot through the configured cache, leaving this conversation resident.
-  void share_system_checkpoint();
+  void share_system_checkpoint(const SnapshotStore::Entry* restore);
   // Prefill brought the state to prompt[0, pos).
   void advanced(const std::vector<int32_t>& prompt, int pos,
                 const std::vector<interfaces::MediaSpan>* media = nullptr);
@@ -133,7 +134,7 @@ class Session {
   std::vector<int>* trace_rounds = nullptr;
 
  private:
-  void share_checkpoint(int slot, bool spare_only);
+  void share_checkpoint(int slot, bool spare_only, const SnapshotStore::Entry* restore = nullptr);
   // Slot and position of the longest local checkpoint the prompt can resume; {-1, 0} when none matches.
   std::pair<int, int> checkpoint_for(const std::vector<int32_t>& prompt, int limit,
                                      const std::vector<interfaces::MediaSpan>& media) const;

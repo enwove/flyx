@@ -697,16 +697,26 @@ bool SnapshotStore::reclaim_pieces(const Entry* restore) {
   return true;
 }
 
-void SnapshotStore::set_budget(uint64_t budget) {
-  budget_ = budget;
-  while (reserved_ > budget_) {
+bool SnapshotStore::set_budget(uint64_t budget, const Entry* restore) {
+  // Move the protected entry first if it cannot coexist in RAM with the pending host lease.
+  if (restore && restore->pieces.size() > budget / piece_) {
+    auto it = std::find_if(entries_.begin(), entries_.end(), [restore](const auto& e) { return e.get() == restore; });
+    if (it == entries_.end()) return false;
+    Entry* entry = it->get();
+    if (!entry->spill && !start_spill(entry, restore)) return false;
+    wait_spill(entry);
+    if (entry->file.empty()) return false;
+  }
+  while (reserved_ > budget) {
     if (spare_.empty()) {
-      if (!reclaim_pieces()) break;
+      if (!reclaim_pieces(restore)) return false;
     } else {
       reserved_ -= spare_.back().capacity();
       spare_.pop_back();
     }
   }
+  budget_ = budget;
+  return true;
 }
 
 void SnapshotStore::drop(size_t i) {

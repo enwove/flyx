@@ -14,8 +14,8 @@ Session::~Session() {
   }
 }
 
-bool Session::init(const plan::SessionPlan& plan, std::string* err, bool* pressure) {
-  if (pressure) *pressure = false;
+bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure* failure) {
+  if (failure) *failure = InitFailure::kError;
   if (seq_) return *err = "session already initialized", false;
   auto refused = [&](std::string why) {
     init_error_ = why;
@@ -24,10 +24,9 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, bool* pressu
   };
   std::string why;
   if (!e_->reserve_session(plan, &lease_, &host_lease_, &why)) {
-    if (pressure) *pressure = true;
+    if (failure) *failure = InitFailure::kBudget;
     return refused(std::move(why));
   }
-  plan_ = plan;
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
     e_->release_mapped(plan.size.host_mapped);
     host_lease_.release();
@@ -35,11 +34,13 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, bool* pressu
     const char* detail = e_->api()->last_error();
     const std::string seq_err = detail && *detail ? detail : "backend allocation failed";
     if (rc == FLYX_ERR_OOM) {
+      if (failure) *failure = InitFailure::kBackendOom;
       return refused("seq_new: " + seq_err + ". " +
                      plan::oom_fix_advice(plan::closable(e_->budget().held), std::string_view(e_->drafter()) != "none"));
     }
     return refused("seq_new: " + seq_err);
   }
+  plan_ = plan;
   init_error_.clear();
   return true;
 }
@@ -243,16 +244,16 @@ namespace {
 constexpr size_t kSnapshotWorth = 256;
 }  // namespace
 
-void Session::share_system_checkpoint() {
+void Session::share_system_checkpoint(const SnapshotStore::Entry* restore) {
   if (in_use_) return;
   for (int slot = 0; slot < FLYX_CHECKPOINTS; ++slot)
     if (ck_[slot].valid && ck_[slot].system) {
-      share_checkpoint(slot, false);
+      share_checkpoint(slot, false, restore);
       return;
     }
 }
 
-void Session::share_checkpoint(int slot, bool spare_only) {
+void Session::share_checkpoint(int slot, bool spare_only, const SnapshotStore::Entry* restore) {
   if (!store_ || !store_->budget() || disk_cache()) return;  // disk anchors were saved during prefill
   const auto& prefix = ck_[slot].prefix;
   const auto& media = ck_[slot].media;
@@ -262,7 +263,7 @@ void Session::share_checkpoint(int slot, bool spare_only) {
   if (spare_only && (e_->api()->snapshot_bytes(seq_, slot, 0, &bytes) != 0 ||
                      !store_->fits_without_eviction(bytes))) return;
   std::string why;
-  store_->put(e_->api(), seq_, slot, prefix, &why, {.media = &media});
+  store_->put(e_->api(), seq_, slot, prefix, &why, {.restore = restore, .media = &media});
 }
 
 int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore) {

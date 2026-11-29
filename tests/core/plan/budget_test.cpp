@@ -90,6 +90,13 @@ void check_request_plans() {
     return 0;
   };
   check(size(4096).layout.max_ctx == 8192, "a short layout whose host bill cannot fit uses the verified full bill");
+  api.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+    *out = {l->max_ctx == 4096 ? 9001u : 8999u, l->max_ctx == 4096 ? 7999u : 8001u, 3200, 4000, 4};
+    return 0;
+  };
+  for (int ctx : {4096, 4160})
+    check(plan::plan_for_capacity(&api, nullptr, full, ctx, 20000, 20000).layout.max_ctx == full.layout.max_ctx,
+          "a shorter layout cannot cost more on either ledger even with spare budget");
   ResourceLedger unbounded;
   std::string err;
   auto last = unbounded.reserve("session", "1", UINT64_MAX, &err);

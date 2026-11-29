@@ -360,6 +360,7 @@ int gate_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int32_t 
 constexpr int kMillion = 1 << 20, kSwitch = 130944;
 constexpr uint64_t kRoom = 12620000000ull, kWeights = 17050000000ull, kWorkspace = 1250000000ull;
 int live_sequences = 0, freed_sequences = 0, rejected_reads = 0;
+std::atomic<int> sequence_attempts{0};
 bool reject_snapshot = false;
 
 int mixed_bill(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
@@ -396,13 +397,14 @@ struct PassGate {
     cv.notify_all();
   }
 };
-PassGate eight_gate, short_gate, long_gate;
+PassGate eight_gate, short_gate, long_gate, foreground_gate;
 
 void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock) {
   mock.prefill = [](flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
     if (n && t[0] == 66) eight_gate.pass();
     if (n && t[0] == 68) short_gate.pass();
     if (n && t[0] == 69) long_gate.pass();
+    if (n && t[0] == 84) foreground_gate.pass();
     return cpu->prefill(p, s, t, n, g);
   };
   flyx_test_delegate(&mock);
@@ -411,12 +413,13 @@ void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock
   Scheduler sched(model, eo, options);
   std::string err;
   if (!sched.ok(&err)) return check(false, err);
-  auto job = [&](int token, int limit) {
+  auto job = [&](int token, int limit, bool prewarm = false) {
     Request r;
     r.label = std::to_string(token);
     r.chat = false;
     r.tokens.assign(64, token);
     r.gen.max_new_tokens = limit;
+    r.gen.prefill_only = prewarm;
     r.gen.ignore_eos = true;
     return send(sched, r);
   };
@@ -438,6 +441,18 @@ void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock
     for (auto& r : eight) r->job->cancel();
     eight_gate.allow(2);
   }
+  auto foreground = job(84, 2);
+  check(foreground_gate.wait(1), "foreground job holds a short sequence");
+  auto prewarm = job(85, kMillion, true);
+  auto interactive = job(86, 2);
+  foreground_gate.allow(1);
+  check(foreground_gate.wait(2) && !prewarm->job->has_started() && interactive->job->has_started(),
+        "a memory-blocked prewarm yields admission to younger real work");
+  prewarm->job->cancel();
+  foreground_gate.allow(2);
+  foreground->wait();
+  interactive->wait();
+  prewarm->wait();
   auto first = job(68, 2);
   check(short_gate.wait(1), "first bounded request running");
   auto older = job(69, kMillion);
@@ -445,7 +460,7 @@ void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock
   for (int i = 0; i < 8; ++i) younger.push_back(job(70 + i, 2));
   short_gate.allow(1);
   check(short_gate.wait(2) && sched.queued() == 9 && !older->job->has_started() &&
-            sched.engine()->host_in_use() == 4096, "older long request blocks eight younger grants and holds no bytes");
+            sched.engine()->host_in_use() == 8 * 4096, "older long waiter preserves all idle slots and blocks younger grants");
   short_gate.allow(2);
   check(long_gate.wait(1) && !younger.front()->job->has_started(), "the oldest long request acquires the freed budget");
   auto cancelled = job(80, kMillion);
@@ -482,7 +497,8 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   };
   mock.seq_size = mixed_bill;
   mock.seq_new_in = [](flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq** out) {
-    const int rc = cpu->seq_new(m, std::min(2048, l->max_ctx), out);
+    ++sequence_attempts;
+    const int rc = cpu->seq_new(m, std::min(8192, l->max_ctx), out);
     if (!rc) ++live_sequences;
     return rc;
   };
@@ -567,6 +583,42 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   cache.clear();
   check(live_sequences == 0 && engine.host_in_use() == 0 && engine.ledger().used() == kWeights + kWorkspace,
         "destroying the last resident gives back both leases");
+  // Two real requests with different bounds in one tier and a prewarm whose default reply crosses a tier.
+  // Disable snapshots so a claimed live hit cannot be a parked checkpoint restored behind the scenes.
+  {
+    eo.max_new_tokens = 4096;
+    SchedulerOptions options;
+    options.host_cache_bytes = 0;
+    Scheduler sched(model, eo, options);
+    if (!sched.ok(&err)) return check(false, err);
+    const std::string first_prompt = "A short conversation about two birds";
+    auto first = send(sched, raw(sched, "first", first_prompt, 2));
+    first->wait();
+    const int count = sequence_attempts;
+    auto follow = send(sched, raw(sched, "second", first_prompt + first->text + " and their nests", 2048));
+    follow->wait_started();
+    follow->job->cancel();
+    follow->wait();
+    check(first->done && follow->done && follow->reused >= sched.count_text_tokens(first_prompt) &&
+              follow->reuse == "continued the live state" && sequence_attempts == count,
+          "turn two continues live across linear 1K boundaries with zero new allocations: " + follow->reuse);
+
+    const std::string warm_prompt = "Prepare these facts for a question later";
+    auto warm = raw(sched, "warm", warm_prompt, 1);
+    warm.gen.prefill_only = true;
+    warm.gen.max_new_tokens = 0;
+    auto ready = send(sched, warm);
+    ready->wait();
+    const int after_warm = sequence_attempts;
+    auto real = send(sched, raw(sched, "real", warm_prompt + " about the facts", 4096));
+    real->wait_started();
+    real->job->cancel();
+    real->wait();
+    check(ready->done && real->done && real->reused == sched.count_text_tokens(warm_prompt) &&
+              real->reuse == "continued the live state" && sequence_attempts == after_warm,
+          "a default-bound prewarm keeps the live state for a 4K reply with zero new allocations: " + real->reuse);
+  }
+  eo.max_new_tokens = 0;
   check_byte_queue(model, eo, mock);
 }
 

@@ -557,7 +557,7 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     if (how == Start::kWaits || how == Start::kPressure) {
       // A busy history blocks only its continuations. Once a request needs memory,
       // younger jobs cannot claim the bytes it is waiting for. Still service cancellation and expiry.
-      waiting_for_bytes = how == Start::kPressure;
+      waiting_for_bytes = how == Start::kPressure && !job->in_.gen.prefill_only;
       if (stop_) return;
       ++i;
       continue;
@@ -635,7 +635,14 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     log::warn("flyx: %s refused: %s", in.label.c_str(), ev.text.c_str());
     return failed(*r, std::move(ev)), Start::kOver;
   }
-  if (!plan.layout.max_ctx) plan = engine_->plan_for_capacity(request_capacity(*engine_, gen));
+  if (!plan.layout.max_ctx) {
+    int needed = request_capacity(*engine_, gen);
+    if (history && needed > history->capacity()) {
+      const int growth = int(std::min<int64_t>(max_ctx, int64_t(history->capacity()) * 2));
+      needed = std::max(needed, growth);
+    }
+    plan = max_sessions_ == 1 ? engine_->full_session() : engine_->plan_for_capacity(needed);
+  }
   Session* s = prefix_cache_->acquire(plan, gen.prompt, gen.media_spans, &choice, &err);
   if (!s) {
     telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));

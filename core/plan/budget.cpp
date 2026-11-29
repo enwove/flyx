@@ -440,7 +440,8 @@ SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, cons
        (capacity > full.size.strata_from && size.copies != full.size.copies))) return full;
   if (full.layout.method == FLYX_KV_STRATA && size.copies != full.size.copies) return full;
   // Shorter layouts can cost more, e.g. when the backend keeps extra checkpoint ring slots.
-  if (size.device > device_room || size.host > host_room || size.host_mapped > size.host) return full;
+  if (size.device > std::min(device_room, full.size.device) || size.host > std::min(host_room, full.size.host) ||
+      size.host_mapped > size.host) return full;
   return short_plan;
 }
 
