@@ -215,6 +215,10 @@ void BusBill::charge(flyx_seq* s, flyx_bus_class kind, int represents) {
   flyx_bus_interval v{};
   add(v, phase_, stamp);
   add(bill_.observed[kind], phase_, stamp);
+  if (kind == FLYX_BUS_MAINTENANCE && owner_->verbose) {
+    const double start = std::chrono::duration<double>(phase_.time.time_since_epoch()).count();
+    std::fprintf(stderr, "flyx-cuda: bus bill maintenance_steady_s=[%.9f,%.9f]\n", start, start + v.seconds);
+  }
   ++bill_.observed_visits[kind];
   bill_.represented_visits[kind] += represents;
   bill_.classes[kind].rx_bytes += v.rx_bytes * represents;

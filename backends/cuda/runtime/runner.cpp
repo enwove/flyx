@@ -581,13 +581,13 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       const int hosted = int(std::count_if(s->kv.begin(), s->kv.end(), [](const KvBuf& b) { return b.copy_hosted; }));
       s->bus_bill = std::make_unique<BusBill>(s->m, s->m->opt.bus_bill, path, hosted);
     }
-    if (!begin && s->bus_bill) {
-      s->bus_bill->end_decode();
+    if (s->bus_bill) {
+      if (!begin) s->bus_bill->end_decode();
       s->bus_bill->mark(s);
     }
     if (s->m->offload) s->m->offload->request_boundary(begin != 0, s->st);
+    if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
     if (!begin && s->bus_bill) {
-      s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
       s->bus_bill->publish(s->m->verbose);
       s->bus_bill.reset();
     }
