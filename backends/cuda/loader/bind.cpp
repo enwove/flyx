@@ -1682,7 +1682,8 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   std::string err;
   if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return -1;
   if (!apply_weight_caps(opts, &bo)) return fail("GPU residency cap exceeds INT_MAX");
-  resolve_expert_path(*desc, &bo);  // the load's own choice (expert_path.h): the same rates, the same path
+  resolve_nvfp4_decode(*desc, &bo);  // the load's own choices (expert_path.h): the same options, rates and path
+  resolve_expert_path(*desc, &bo);
 
   if (desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))

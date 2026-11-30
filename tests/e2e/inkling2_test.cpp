@@ -1180,6 +1180,30 @@ std::vector<int32_t> fresh_gen(Engine& e, const std::vector<int32_t>& prompt, in
   return run_gen(s, prompt, n, sampled);
 }
 
+// The logits of n greedy plain rounds after the prompt, on the CUDA backend under these options.
+std::vector<float> round_logits(const std::filesystem::path& path, const std::string& opts,
+                                const std::vector<int32_t>& prompt, int n) {
+  auto e = load_engine(path.string(), "cuda", {.backend_opts = opts});
+  Session s(e.get());
+  std::string err;
+  if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+  const auto* api = e->api();
+  const int vocab = e->model().desc().vocab;
+  flyx_gen_params plain{};
+  plain.top_p = 1.f;
+  flyx_round_result r{};
+  if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &plain) || api->read(s.seq(), &r))
+    throw std::runtime_error(api->last_error());
+  std::vector<float> logits;
+  for (int i = 0; i < n; ++i) {
+    if (api->launch(e->round_plan(0), s.seq(), &plain) || api->read(s.seq(), &r))
+      throw std::runtime_error(api->last_error());
+    logits.resize(logits.size() + size_t(vocab));
+    if (api->logits(s.seq(), 0, logits.data() + logits.size() - vocab)) throw std::runtime_error(api->last_error());
+  }
+  return logits;
+}
+
 // The CPU path's ggml arithmetic against resident experts on the tiny models (8-bit inputs on NVFP4 and Q8_0): measured
 // 0.0047 on the BF16 trunk and 0.0004 on mixed weights (RTX 5070 Ti, AVX2 and AVX-512 the same bits).
 constexpr double kCpuKlBf16Trunk = 1e-2, kCpuKlMixed = 1e-3;
@@ -2206,6 +2230,24 @@ int main(int argc, char** argv) {
         write_tiny_inkling2(path, experts, false, 2004);
         test_fused_rounds(path, "NVFP4 and Q8_0 experts, GPU order", prompt, 0, 0,
                           "moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,", true);
+        // The defaults (auto, resolve_nvfp4_decode): q8x on this NVFP4 expert file, its Q8_0 experts too; the options
+        // before q8x on files of other experts beside NVFP4 (Q8_0, MXFP4 and Q2_0; Q8_0 gate|up beside NVFP4 down, as
+        // UD-Q2_K_XL's Q2_K beside its NVFP4 downs): bit for bit what those options pinned give, all experts on the GPU
+        // and two of them, and on the NVFP4 file not what the tensor cores give.
+        const std::string q8x = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,",
+                          before = "moe_nvfp4_rounds=mma,moe_situ=fast,expert_cpu_order=ggml,";
+        for (const auto& [file, pins, what] :
+             {std::tuple{path, q8x, "NVFP4 and Q8_0 experts: q8x"},
+              std::tuple{mixed_gguf, before, "mixed weights: the options before q8x"},
+              std::tuple{dir / "tiny_inkling2_mixed_experts.gguf", before,
+                         "Q8_0 gate|up beside NVFP4 down: the options before q8x"}})
+          for (const std::string place : {"", "gpu_experts=2,"}) {
+            const auto defaults = round_logits(file, "head_cert=0," + place, prompt, 4);
+            check(!defaults.empty() && defaults == round_logits(file, "head_cert=0," + place + pins, prompt, 4),
+                  std::string("inkling2 NVFP4 decode defaults, ") + what + " (" + place + "logits bit for bit)");
+          }
+        check(round_logits(path, "head_cert=0," + before, prompt, 4) != round_logits(path, "head_cert=0,", prompt, 4),
+              "inkling2 NVFP4 decode defaults: q8x's logits are not the tensor cores' on the NVFP4 expert file");
       }
       // Over the BF16 trunk (the tiny quantized trunks miss this check with every expert on the GPU too, on main
       // as well): BF16 and NVFP4 experts, then packed 8-bit gate|up beside NVFP4 down.

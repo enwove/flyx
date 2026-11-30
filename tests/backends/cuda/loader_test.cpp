@@ -1186,16 +1186,83 @@ void env_aliases() {
     require(parse_options(text, &o, &err) && o.expert_hybrid_share == want, text);
   }
 
-  // moe_nvfp4_rounds names the NVFP4 rounds' kernels (mma by default), moe_vec_rounds its older spelling (1 vec,
-  // 0 mma); the description names the choice.
-  require(KernelOptions{}.moe_nvfp4_rounds == kNvfp4RoundsMma, "NVFP4 rounds on the tensor cores by default");
+  // moe_nvfp4_rounds names the NVFP4 rounds' kernels, moe_vec_rounds its older spelling (1 vec, 0 mma); auto, the
+  // default, leaves them to the load (resolve_nvfp4_decode), the tensor cores until then.  A name given pins it, and the
+  // description says so; auto again unpins it.
+  require(KernelOptions{}.moe_nvfp4_rounds == kNvfp4RoundsMma && !BackendOptions{}.nvfp4_rounds_given &&
+              !BackendOptions{}.moe_situ_given && !BackendOptions{}.expert_cpu_order_given,
+          "NVFP4 decode options left to the load by default");
   for (const auto& [text, want, says] :
        {std::tuple{"moe_nvfp4_rounds=vec", kNvfp4RoundsVec, "moe_nvfp4_rounds=vec"},
-        std::tuple{"moe_nvfp4_rounds=mma", kNvfp4RoundsMma, "defaults"},
+        std::tuple{"moe_nvfp4_rounds=mma", kNvfp4RoundsMma, "moe_nvfp4_rounds=mma"},
         std::tuple{"moe_vec_rounds=1", kNvfp4RoundsVec, "moe_nvfp4_rounds=vec"},
-        std::tuple{"moe_nvfp4_rounds=vec,moe_vec_rounds=0", kNvfp4RoundsMma, "defaults"}}) {
+        std::tuple{"moe_nvfp4_rounds=vec,moe_vec_rounds=0", kNvfp4RoundsMma, "moe_nvfp4_rounds=mma"},
+        std::tuple{"moe_nvfp4_rounds=q8,moe_nvfp4_rounds=auto", kNvfp4RoundsMma, "defaults"},
+        std::tuple{"moe_nvfp4_rounds=auto", kNvfp4RoundsMma, "defaults"}}) {
     const BackendOptions o = resolved(text, {});
-    require(o.kernels.moe_nvfp4_rounds == want && describe(o) == says, text);
+    require(o.kernels.moe_nvfp4_rounds == want && o.nvfp4_rounds_given == (std::strcmp(says, "defaults") != 0) &&
+                describe(o) == says,
+            text);
+  }
+  for (const auto& [text, exact, gpu, says] :
+       {std::tuple{"moe_situ=exact,expert_cpu_order=gpu", true, true, "expert_cpu_order=gpu,moe_situ=exact"},
+        std::tuple{"moe_situ=fast,expert_cpu_order=ggml", false, false, "expert_cpu_order=ggml,moe_situ=fast"},
+        std::tuple{"moe_situ=exact,moe_situ=auto,expert_cpu_order=gpu,expert_cpu_order=auto", false, false,
+                   "defaults"}}) {
+    const BackendOptions o = resolved(text, {});
+    require((o.kernels.moe_situ == kSituExact) == exact && o.expert_cpu_gpu_order == gpu && describe(o) == says, text);
+  }
+
+  // The load's NVFP4 decode (resolve_nvfp4_decode): q8x on an NVFP4 expert file (GGUF NVFP4 experts, Q8_0 beside
+  // them), the defaults before it on a file of other GGML experts (UD-Q2_K_XL's Q2_K gate|up beside NVFP4 down); a
+  // given option keeps its value and the rest follow q8x where it still holds; moe_vec counts as the rounds given.
+  {
+    flyx_tensor_view views[4] = {};
+    flyx_weight weights[4] = {};
+    for (int i = 0; i < 4; ++i) weights[i].t = &views[i];
+    flyx_block blocks[2];
+    std::memset(blocks, 0, sizeof(blocks));
+    for (int i = 0; i < 2; ++i) {
+      blocks[i].kind = FLYX_BLOCK_MOE;
+      blocks[i].moe.gate_up = 2 * i, blocks[i].moe.down = 2 * i + 1, blocks[i].moe.gate = blocks[i].moe.up = -1;
+    }
+    flyx_model_desc desc{};
+    desc.n_weights = 4, desc.weights = weights, desc.n_blocks = 2, desc.blocks = blocks;
+    auto layers = [&](int gu0, int dn0, int gu1, int dn1) {
+      const int dt[4] = {gu0, dn0, gu1, dn1};
+      for (int i = 0; i < 4; ++i)
+        views[i].dtype = dt[i], views[i].nbytes = (i % 2 ? 1 : 2) * (dt[i] == FLYX_DT_GGML_NVFP4 ? 3600 : 68);
+    };
+    auto load = [&](const char* text) {
+      BackendOptions o = resolved(text, {});
+      std::string why;
+      resolve_nvfp4_decode(desc, &o, &why);
+      return std::tuple{o.kernels.moe_nvfp4_rounds, o.kernels.moe_situ == kSituExact, o.expert_cpu_gpu_order, why};
+    };
+    using Want = std::tuple<int, bool, bool>;
+    auto is = [](const auto& got, Want want) {
+      return std::get<0>(got) == std::get<0>(want) && std::get<1>(got) == std::get<1>(want) &&
+             std::get<2>(got) == std::get<2>(want);
+    };
+    const Want q8x{kNvfp4RoundsQ8, true, true}, before{kNvfp4RoundsMma, false, false};
+    layers(FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0);
+    require(is(load(""), q8x) && std::get<3>(load("")).rfind("q8x", 0) == 0,
+            "NVFP4 decode: an NVFP4 expert file (NVFP4 and Q8_0 experts) takes q8x by default");
+    require(is(load("moe_nvfp4_rounds=mma"), before) && is(load("moe_vec=1"), {kNvfp4RoundsMma, false, false}) &&
+                is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, false}) &&
+                is(load("expert_cpu_order=ggml"), {kNvfp4RoundsQ8, true, false}) &&
+                is(load("moe_nvfp4_rounds=vec"), {kNvfp4RoundsVec, false, false}),
+            "NVFP4 decode: a given option keeps its value; the rest follow q8x only where it holds");
+    for (const auto& [gu, dn, what] :
+         {std::tuple{FLYX_DT_GGML_Q2_K, FLYX_DT_GGML_NVFP4, "Q2_K gate|up beside NVFP4 down"},
+          std::tuple{FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0, "Q8_0 experts alone"},
+          std::tuple{FLYX_DT_NVFP4, FLYX_DT_NVFP4, "flyx NVFP4 planes"}}) {
+      layers(gu, dn, gu, dn);
+      require(is(load(""), before) && std::get<3>(load("")).empty() &&
+                  is(load("moe_nvfp4_rounds=q8"), {kNvfp4RoundsQ8, false, false}),
+              (std::string("NVFP4 decode: the defaults before q8x, and no exact SiTU under given q8 rounds: ") + what)
+                  .c_str());
+    }
   }
 
   // The options' own values: strict.

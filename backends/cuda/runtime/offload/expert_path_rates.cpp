@@ -243,6 +243,30 @@ void apply_expert_choice(const ExpertChoice& c, BackendOptions* o) {
   o->kernels.moe_nvfp4_rounds = std::clamp(c.rounds, 0, 2);
   o->expert_cpu_gpu_order = c.cpu_gpu_order;
   o->kernels.moe_situ = c.exact_situ ? kSituExact : kSituFast;
+  o->nvfp4_rounds_given = o->moe_situ_given = o->expert_cpu_order_given = true;  // pinned, as its options pin it
+}
+
+static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 2, "nvfp4_decode_for's rounds (expert_path.cpp)");
+
+void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why) {
+  if (why) why->clear();
+  // moe_vec (FLYX_MOE_VEC) names the vector rounds as moe_nvfp4_rounds=vec does.
+  const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
+  if (rounds_given && o->moe_situ_given && o->expert_cpu_order_given) return;
+  const bool file = nvfp4_expert_file(d);
+  const Nvfp4Decode c = nvfp4_decode_for(file, rounds_given ? nvfp4_rounds_of(o->kernels) : -1,
+                                         o->moe_situ_given ? int(o->kernels.moe_situ == kSituExact) : -1,
+                                         o->expert_cpu_order_given ? int(o->expert_cpu_gpu_order) : -1);
+  if (!o->kernels.moe_vec) o->kernels.moe_nvfp4_rounds = c.rounds;
+  o->kernels.moe_situ = c.exact_situ ? kSituExact : kSituFast;
+  o->expert_cpu_gpu_order = c.cpu_gpu_order;
+  if (!why || !file) return;
+  const char* rounds[] = {"mma", "vec", "q8"};
+  *why = std::string(c.rounds == kNvfp4RoundsQ8 && c.exact_situ && c.cpu_gpu_order ? "q8x" : "not q8x") +
+         " (auto, NVFP4 expert file): moe_nvfp4_rounds=" + rounds[std::clamp(c.rounds, 0, 2)] +
+         (rounds_given ? " (given)" : "") + ", moe_situ=" + (c.exact_situ ? "exact" : "fast") +
+         (o->moe_situ_given ? " (given)" : "") + ", expert_cpu_order=" + (c.cpu_gpu_order ? "gpu" : "ggml") +
+         (o->expert_cpu_order_given ? " (given)" : "");
 }
 
 void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why) {

@@ -80,6 +80,26 @@ void expert_path_times(const PathRates& r, double* mapped, double* hybrid, doubl
 // and down, and some experts are left past the residency cap.
 bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts);
 
+// Whether the model's routed experts are an NVFP4 expert file's: every MoE block's gate|up (or gate and up) and down
+// GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after).  Not a file of
+// other GGML blocks beside them (UD-Q2_K_XL, whose downs are NVFP4 in 11 layers), nor one of Q8_0 experts alone, nor
+// flyx's own NVFP4 planes (FLYX_DT_NVFP4, which the CPU path's GPU order does not read).
+bool nvfp4_expert_file(const flyx_model_desc& d);
+// The NVFP4 decode options a load leaves to auto (option values "auto", the default; resolve_nvfp4_decode in
+// expert_path_rates.cpp sets them): on an NVFP4 expert file q8x, the q8 rounds, the exact SiTU and the CPU path in the
+// GPU's order, under which the mapped path, the hybrid and the CPU path give the same output at every placement (the
+// file's Q8_0 experts too: they take the exact SiTU and the GPU order with the rest, or a placement would move their
+// bits); elsewhere the tensor-core rounds, the fast SiTU and ggml's order, the defaults before q8x.  An option given
+// keeps its value; one left to auto follows q8x only where q8x still holds (the exact SiTU under q8 rounds, the GPU
+// order under both).
+struct Nvfp4Decode {
+  int rounds;          // moe_nvfp4_rounds (kNvfp4Rounds*)
+  bool exact_situ;     // moe_situ=exact
+  bool cpu_gpu_order;  // expert_cpu_order=gpu
+};
+// The choice for a file (q8x or not) from the options given (-1: left to auto; rounds kNvfp4Rounds*).
+Nvfp4Decode nvfp4_decode_for(bool nvfp4_file, int rounds_given, int situ_exact_given, int gpu_order_given);
+
 // "0": none; "auto": beside the decode profiles; else that folder.
 std::filesystem::path expert_path_folder(const std::string& option);
 // The file of a machine (its identity: the caller's text) and its text: a version line, the key, the rates, a checksum.
@@ -97,6 +117,11 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source = nullp
 // expert_choice_options(c) give (expert_path_rates.cpp).
 ExpertChoice expert_choice_of(const BackendOptions& o);
 void apply_expert_choice(const ExpertChoice& c, BackendOptions* o);
+
+// o's NVFP4 decode options where left to auto (nvfp4_decode_for over nvfp4_expert_file(d)); the given ones as they
+// are.  Before resolve_expert_path, whose auto reads the CPU-side rates of the order and rounds this gives.  why: what
+// auto chose, for the verbose report ("" where nothing was left to auto).
+void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr);
 
 // o's path: expert_path, or with auto (neither expert_direct nor expert_hybrid given) the choice above where the
 // model's offload is NVFP4 expert offload over mapped pages; it sets expert_direct and expert_hybrid.  why: what was

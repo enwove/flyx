@@ -20,6 +20,7 @@
 #endif
 #include <limits>
 #include <random>
+#include <tuple>
 #include <utility>
 #include <stdexcept>
 #include "backends/cuda/runtime/row_pool.h"
@@ -106,6 +107,24 @@ int main() {
                     cuda::expert_choice_seconds_per_byte(r, mapped) == 1 / r.link &&
                     cuda::expert_choice_seconds_per_byte(r, hyb_mma) == 1 / r.link,
                 "expert choice: predicted cold time from the choice's own rates (the hybrid pairs nothing with mma)");
+
+    // The NVFP4 decode's auto (nvfp4_decode_for; options given as their values, -1 left to auto): q8x on an NVFP4
+    // expert file, the tensor cores, fast SiTU and ggml's order elsewhere; a given option keeps its value and the
+    // others follow q8x only where it holds (the exact SiTU under q8 rounds, the GPU order under both).
+    auto decode = [](bool file, int rounds, int exact, int gpu) {
+      const cuda::Nvfp4Decode c = cuda::nvfp4_decode_for(file, rounds, exact, gpu);
+      return std::tuple{c.rounds, c.exact_situ, c.cpu_gpu_order};
+    };
+    test::check(decode(true, -1, -1, -1) == std::tuple{2, true, true} &&
+                    decode(false, -1, -1, -1) == std::tuple{0, false, false} &&
+                    decode(false, 2, -1, -1) == std::tuple{2, false, false},
+                "NVFP4 decode: q8x on an NVFP4 expert file only; given q8 rounds elsewhere keep the fast SiTU");
+    test::check(decode(true, 0, -1, -1) == std::tuple{0, false, false} &&
+                    decode(true, 1, -1, -1) == std::tuple{1, false, false} &&
+                    decode(true, -1, 0, -1) == std::tuple{2, false, false} &&
+                    decode(true, -1, -1, 0) == std::tuple{2, true, false} &&
+                    decode(true, 0, 1, 1) == std::tuple{0, true, true},
+                "NVFP4 decode: a given option keeps its value, the others follow q8x only where it holds");
   }
   {
     cuda::ExpertOrder o(8);

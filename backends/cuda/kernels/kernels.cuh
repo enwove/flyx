@@ -115,7 +115,9 @@ constexpr int kStrataSelChunk = 16384, kStrataSelChunks = 128;
 inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
 // The kernels NVFP4 experts take in rounds and in prompt passes of 16 rows or fewer (KernelOptions::moe_nvfp4_rounds,
 // option moe_nvfp4_rounds): each its own arithmetic contract (numerics.md), never a tuning.
-//   kNvfp4RoundsMma: bf16 inputs on the tensor cores, the prompt passes' kernel at every width (the default);
+// The kernels' value is the one a load resolved (resolve_nvfp4_decode: q8 on an NVFP4 expert file unless given, else
+// mma, the value here):
+//   kNvfp4RoundsMma: bf16 inputs on the tensor cores, the prompt passes' kernel at every width;
 //   kNvfp4RoundsVec: float32 inputs on the column-at-a-time vector kernels (k_moe_nvfp4_vec), an order the hybrid's
 //                    CPU reproduces;
 //   kNvfp4RoundsQ8:  the GGML rounds' 8-bit inputs on their dp4a tile over the planes (moe_blocks_nvfp4.cu: an exact
@@ -124,7 +126,8 @@ inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
 inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 2;
 // The experts' activation in the 8-bit rounds' kernels (KernelOptions::moe_situ, option moe_situ): kSituFast tanhf and
 // __expf; kSituExact situ_exact.h's sequence of rounded binary32 operations, which a CPU reproduces (the CPU path's
-// GPU order, expert_cpu_order=gpu).  Another arithmetic contract, not a tuning.
+// GPU order, expert_cpu_order=gpu).  Another arithmetic contract, not a tuning.  A load resolves it with the rounds
+// (resolve_nvfp4_decode: exact on an NVFP4 expert file under the q8 rounds unless given, else fast).
 inline constexpr int kSituFast = 0, kSituExact = 1;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults

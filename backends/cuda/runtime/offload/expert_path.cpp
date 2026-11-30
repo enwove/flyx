@@ -102,6 +102,32 @@ bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts) {
   return cold && all && 2 * nvfp4 >= all;
 }
 
+bool nvfp4_expert_file(const flyx_model_desc& d) {
+  bool nvfp4 = false;
+  if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    const auto& f = d.blocks[i].moe;
+    for (int w : {f.separate_gate_up ? f.gate : f.gate_up, f.separate_gate_up ? f.up : -1, f.down}) {
+      if (w < 0) continue;
+      if (w >= d.n_weights || !d.weights[w].t) return false;
+      const auto& t = *d.weights[w].t;
+      if (t.dtype != FLYX_DT_GGML_NVFP4 && t.dtype != FLYX_DT_GGML_Q8_0) return false;
+      nvfp4 |= t.dtype == FLYX_DT_GGML_NVFP4;
+    }
+  }
+  return nvfp4;
+}
+
+Nvfp4Decode nvfp4_decode_for(bool nvfp4_file, int rounds_given, int situ_exact_given, int gpu_order_given) {
+  constexpr int kMma = 0, kQ8 = 2;  // kNvfp4RoundsMma, kNvfp4RoundsQ8 (kernels.cuh, not CUDA-free)
+  Nvfp4Decode c;
+  c.rounds = rounds_given >= 0 ? rounds_given : nvfp4_file ? kQ8 : kMma;
+  c.exact_situ = situ_exact_given >= 0 ? situ_exact_given != 0 : nvfp4_file && c.rounds == kQ8;
+  c.cpu_gpu_order = gpu_order_given >= 0 ? gpu_order_given != 0 : nvfp4_file && c.rounds == kQ8 && c.exact_situ;
+  return c;
+}
+
 std::filesystem::path expert_path_folder(const std::string& option) {
   if (option == "0") return {};
   if (option != "auto") return std::filesystem::path(std::u8string(option.begin(), option.end()));
