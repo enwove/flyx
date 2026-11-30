@@ -1040,6 +1040,35 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
         flyx_load_estimate base{};
         if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &base) == 0 &&
             base.target_kv_bytes_per_position) {
+          // An elastic load fits its weights first: where every weight resident leaves no room, the room is the one
+          // the target's own fit leaves (its split, as plain decoding's load fits it), not none: priced at every weight
+          // resident, an offloaded model's switch would be 0 and every context read through the copy.
+          const uint64_t device_room =
+              device_.mem_free - std::min(device_.mem_free, device_reserve(device_.mem_total));
+          if (opt_.elastic_load && (fit_experts || fit_layers) &&
+              (base.min_runtime_bytes > device_room || base.weights_bytes > device_room - base.min_runtime_bytes)) {
+            using Caps = plan::ResidencyFitter::Caps;
+            const Caps limits{fit_experts ? base.experts_per_layer : 0, fit_layers ? base.dense_layers : 0};
+            const Caps before{resident_experts < 0 ? base.experts_per_layer : resident_experts,
+                              resident_layers < 0 ? base.dense_layers : resident_layers};
+            auto at = [&](Caps trial) -> std::optional<flyx_load_estimate> {
+              auto opts = make_open_options();
+              if (trial[0] != before[0]) opts.gpu_experts_plus_one = flyx_encode_cap(trial[0]);
+              if (trial[1] != before[1]) opts.gpu_layers_plus_one = flyx_encode_cap(trial[1]);
+              flyx_load_estimate est{};
+              if (api_->estimate_load(&target.desc(), &opts, device_.mem_free, device_.mem_total, &est) != 0 ||
+                  est.min_runtime_bytes > device_room || est.weights_bytes > device_room - est.min_runtime_bytes)
+                return std::nullopt;
+              return est;
+            };
+            auto host_room = [&] {
+              const auto ram = os::system_memory();
+              return plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+            };
+            plan::ResidencyFitter target_fit;
+            if (const auto cap = target_fit.fit_weights(before, limits, false, at, host_room, [] {}))
+              if (const auto fitted = at(*cap)) base = *fitted;
+          }
           uint64_t room = device_.mem_free;
           for (uint64_t held : {base.weights_bytes, base.min_runtime_bytes, device_reserve(device_.mem_total)})
             room -= std::min(room, held);

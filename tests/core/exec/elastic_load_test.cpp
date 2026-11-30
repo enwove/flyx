@@ -626,6 +626,48 @@ int main(int argc, char** argv) {
     }
   }
 
+  // The open's AUTO switch on an elastic load (FLYX_KV_AUTO): the exact target K/V that fits beside the target's own
+  // fit, not beside every weight resident.  Every expert resident needs eight of 64 MiB beside the 512 MiB runtime;
+  // the device leaves room for five and 40 MiB, so the target's fit keeps five and the switch is those 40 MiB's
+  // positions of 64 KiB, 640 (priced at every expert resident it was 0: every context read through the copy).  The
+  // target's alone: beside the 300 MiB MTP drafter, which keeps fewer experts, the open's switch is the same; an
+  // explicit --gpu-experts 5 gives it too.
+  {
+    int switches[3] = {-2, -2, -2};
+    for (int run = 0; run < 3; ++run) {
+      reset_hooks();
+      g_strata = true;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_total_vram = 16ull << 30;
+      g_kv_row_bytes = 64ull << 10;
+      g_copy_bytes = 4ull << 10;
+      g_free_vram = g_target_bytes + (512ull << 20) + 5 * (64ull << 20) + (40ull << 20) +
+                    plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.prefill_chunk = 128;
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_method = "auto";
+      eo.drafter = run == 1 ? "mtp" : "none";
+      eo.speculative = run == 1;
+      if (run == 2) eo.gpu_experts = 5;
+      Engine e;
+      err.clear();
+      if (!e.load(model, eo, &err)) {
+        check(false, "elastic load with the AUTO switch: " + err);
+        continue;
+      }
+      switches[run] = g_lock;
+      if (run == 0)
+        check(g_used_experts == 6, "the target's fit keeps five experts (" + std::to_string(int(g_used_experts) - 1) + ")");
+    }
+    check(switches[0] == 640 && switches[1] == 640 && switches[2] == 640,
+          "the open's switch is the room the target's fit leaves: plain " + std::to_string(switches[0]) +
+              ", beside a drafter " + std::to_string(switches[1]) + ", --gpu-experts 5 " + std::to_string(switches[2]));
+  }
+
   // Where the named drafter's retries stop at the split plain decoding loads at, the load stands: the estimate keeps
   // all eight experts beside it, the device takes six with or without it, plain decoding settles at five and so does
   // the drafter (review r3, R3-1).  And where plain decoding's own load fails too, the error names no split for it.
