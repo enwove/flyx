@@ -30,6 +30,7 @@ class OffloadRuntime {
   void request_boundary(bool begin, cudaStream_t stream);
   // The hybrid cold experts' workers (mapped experts with option expert_hybrid): null without them.
   HybridPool* hybrid() const;
+  bool has_hybrid_down() const;
   void hybrid_wake(bool hands_off = true) const;  // HybridPool::wake
   // Shared while a pass or round is enqueued (ExpertAddressSpace::reading); empty without mapped experts.
   std::shared_lock<std::shared_mutex> expert_reads();

@@ -248,14 +248,18 @@ void ExpertAddressSpace::publish_residency(std::pair<int, int> pair, Histogram& 
   if (!h.cpu_ok) return;
   for (const auto& layer : pairs_)
     if (layer.weights == pair) {
-      for (size_t slot = 0; slot < resident.size(); ++slot) resident[slot] = cpu_readable(layer, slot) ? 1 : 0;
+      for (size_t slot = 0; slot < resident.size(); ++slot) resident[slot] = cpu_readable(layer, slot, false) ? 1 : 0;
       CK(cudaMemcpy(h.cpu_ok, resident.data(), resident.size(), cudaMemcpyHostToDevice));
+      if (h.cpu_ok_down) {
+        for (size_t slot = 0; slot < resident.size(); ++slot) resident[slot] = cpu_readable(layer, slot, true) ? 1 : 0;
+        CK(cudaMemcpy(h.cpu_ok_down, resident.data(), resident.size(), cudaMemcpyHostToDevice));
+      }
     }
 }
 
-// Every page of the expert's gate|up (and down when hybrid_down) payload is host memory the CPU's workers may read,
+// Every page of the expert's gate|up (and down when whole_pair) payload is host memory the CPU's workers may read,
 // and so are its block scales (their mapped pages, or the host copy of a plane in device memory).
-bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot) const {
+bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair) const {
   auto mat_readable = [&](const ExpertMat& mat, const void* cpu_scales) {
     const uint8_t* data = mat.packed() ? mat.blk.data : mat.q;
     const auto* scales = mat.packed() ? reinterpret_cast<const uint8_t*>(mat.blk.scales) : mat.s;
@@ -272,7 +276,7 @@ bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot
     return payload && scale && cpu_scales;
   };
   return mat_readable(layer.gate.mat, layer.cpu_scales) &&
-         (!layer.hybrid_down || mat_readable(layer.down.mat, layer.down_cpu_scales));
+         (!whole_pair || (layer.hybrid_down && mat_readable(layer.down.mat, layer.down_cpu_scales)));
 }
 
 // plan_lowered serializes writers with the model graph mutex. A sequence freezes its row capacity
@@ -819,7 +823,7 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
         return payload_ok && scales_ok;
       };
       if (!grant_mat(g, &layer.cpu_scales)) continue;
-      if (o.expert_hybrid >= 2 && o.kernels.moe_situ == kSituExact && !cpu_gate_up_f32(dtype)) {
+      if (o.expert_hybrid >= 1 && o.kernels.moe_situ == kSituExact && !cpu_gate_up_f32(dtype)) {
         const ExpertMat& d = layer.down.mat;
         const bool down_nvfp4 = !d.packed() && d.q && d.s && rounds == kNvfp4RoundsQ8;
         const int down_dtype = d.packed() ? d.blk.dtype : down_nvfp4 ? FLYX_DT_GGML_NVFP4 : 0;
@@ -828,12 +832,17 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
             (down_nvfp4 || (d.packed() && d.blk.q8)) && g.N == 2 * I && I > 0 && I % 32 == 0 &&
             grant_mat(d, &layer.down_cpu_scales)) {
           layer.hybrid_down = true;
+          hybrid_down_ = true;
           hybrid_N_ = std::max(hybrid_N_, d.N);
         }
       }
       auto& h = histograms_.at(layer.weights);
       h.cpu_ok = model->alloc<uint8_t>(h.order.slot.size());
       layer.cpu_ok = h.cpu_ok;
+      if (layer.hybrid_down) {
+        h.cpu_ok_down = model->alloc<uint8_t>(h.order.slot.size());
+        layer.cpu_ok_down = h.cpu_ok_down;
+      }
       publish_residency(layer.weights, h);
       hybrid_K_ = std::max(hybrid_K_, layer.hidden);
       hybrid_N_ = std::max(hybrid_N_, g.N);
@@ -905,7 +914,7 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       layer.hybrid_share = static_cast<const volatile uint8_t*>(device);
       layer.hybrid_index = index++;
     }
-  hybrid_->tune(hybrid_share_.host, start, ceiling, timed, spin_first);
+  hybrid_->tune(hybrid_share_.host, start, ceiling, timed, spin_first, hybrid_down_ && o.expert_hybrid >= 2);
   if (verbose_ && timed)
     std::fprintf(stderr, "flyx-cuda: hybrid time per committed token, %d workers, DDR share ceiling %d/255, initial cap %d/255\n",
                  hybrid_->threads(), ceiling, spin_first ? 0 : ceiling);

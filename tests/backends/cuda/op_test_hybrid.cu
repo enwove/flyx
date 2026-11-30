@@ -720,6 +720,282 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   free_experts(down);
 }
 
+void hybrid_pool_mode_case() {
+  volatile uint8_t shares[kHybridSlots]{};
+  HybridPool pool(2, cpu_gate_up_isa());
+  // Initially mode 1 on both row classes, plain_arm false before tune.
+  bool ok = !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows) && !HybridPool::plain_arm(pool.revision(1));
+  // tune() with per_token + spin_first sets plain_arm=true and whole_pair=false on both row classes.
+  pool.tune(shares, 128, 160, true, true, false);
+  const uint64_t n0 = pool.revision(1), w0 = pool.revision(kHybridTakeWideRows);
+  ok &= HybridPool::plain_arm(n0) && !HybridPool::down_arm(n0) && HybridPool::plain_arm(w0) && !HybridPool::down_arm(w0);
+  // Setting narrow to whole-pair bumps only narrow's revision and preserves plain_arm; wide untouched.
+  pool.set_mode(1, true);
+  const uint64_t n1 = pool.revision(1), w1 = pool.revision(kHybridTakeWideRows);
+  ok &= n1 != n0 && (n1 >> 2) == (n0 >> 2) + 1 && HybridPool::plain_arm(n1) && HybridPool::down_arm(n1) && w1 == w0;
+  // Re-applying the same mode is a no-op (no spurious revision bump).
+  pool.set_mode(1, true);
+  ok &= pool.revision(1) == n1;
+  // Setting wide independently bumps only wide's revision.
+  pool.set_mode(kHybridTakeWideRows, true);
+  const uint64_t w2 = pool.revision(kHybridTakeWideRows);
+  ok &= w2 != w1 && (w2 >> 2) == (w1 >> 2) + 1 && HybridPool::plain_arm(w2) && HybridPool::down_arm(w2) &&
+        pool.revision(1) == n1;
+  // Re-tuning with whole_pair=true, spin_first=false sets down_arm=true and plain_arm=false cleanly.
+  pool.tune(shares, 128, 255, true, false, true);
+  const uint64_t n2 = pool.revision(1), w3 = pool.revision(kHybridTakeWideRows);
+  ok &= !HybridPool::plain_arm(n2) && HybridPool::down_arm(n2) && !HybridPool::plain_arm(w3) && HybridPool::down_arm(w3);
+  // Flipping narrow back to mode 1 bumps narrow only and preserves wide=mode 2.
+  pool.set_mode(1, false);
+  const uint64_t n3 = pool.revision(1);
+  ok &= n3 != n2 && !HybridPool::plain_arm(n3) && !HybridPool::down_arm(n3) && pool.down_mode(kHybridTakeWideRows);
+  // Stale observation from pre-switch revision is ignored cleanly.
+  pool.completed(1, 1, 10000000, n2);
+  ok &= pool.revision(1) == n3;
+  check(ok, "HybridPool::set_mode: per-row-class mode in revision, atomic with plain_arm, no spurious bump");
+}
+
+void hybrid_mode_switch_case(int dtype, int R) {
+  const int E = 8, top_k = 4, K = 512, I = 256, N = 2 * I, H = 512, M = R * top_k;
+  seed("hybrid_mode_switch", dtype, R);
+  // Route half from full-cold slots [0..3] and half from granule-boundary slots [4..7] (gate|up host, down hot).
+  std::vector<int> ids(static_cast<size_t>(M));
+  for (int r = 0; r < R; ++r) {
+    ids[size_t(r) * top_k + 0] = (r + 0) % 4;
+    ids[size_t(r) * top_k + 1] = 4 + (r + 0) % 4;
+    ids[size_t(r) * top_k + 2] = (r + 1) % 4;
+    ids[size_t(r) * top_k + 3] = 4 + (r + 1) % 4;
+  }
+  int* eidx = dev<int>(ids.size());
+  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  float* x = up(randv(size_t(R) * K, 0.25));
+  float* ew = up(randv(size_t(M), 0.5));
+  Vec g_gains(static_cast<size_t>(E)), d_gains(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e) {
+    g_gains[size_t(e)] = 0.5 + 0.125 * (e % 9);
+    d_gains[size_t(e)] = 0.75 + 0.0625 * (e % 7);
+  }
+  float* rs_g = up(g_gains);
+  float* rs_d = up(d_gains);
+  const TestExperts gate = test_experts(dtype, E, N, K, rs_g, true);
+  const TestExperts down = test_experts(dtype, E, H, I, rs_d, true);
+
+  MoeScratch sc{};
+  sc.chunk_rows = R;
+  sc.max_experts = E;
+  sc.max_top_k = top_k;
+  sc.pairs = dev<int>(ids.size());
+  sc.tasks = dev<MoeTask>(ids.size());
+  sc.n_tasks = dev<int>(1);
+  sc.stage_elems = std::max(size_t(R) * K, size_t(M) * I);
+  sc.q8_a = dev<int8_t>(sc.stage_elems);
+  sc.q8_d = dev<float>(sc.stage_elems / 32);
+  sc.q8_s = dev<float>(sc.stage_elems / 16);
+  sc.down_buf = dev<float>(size_t(M) * H);
+
+  const float beta = 6.f, lb = 8.f;
+  float* act = dev<float>(size_t(M) * I);
+  float* want_out_d = dev<float>(size_t(R) * H);
+  float* got_out_d = dev<float>(size_t(R) * H);
+  KernelOptions rounds;
+  Launch paired = paired_rounds(dtype, &rounds);
+  rounds.moe_situ = kSituExact;
+  paired.round_rows = R;
+  paired.pass_rows = R;
+
+  moe_stage_q8(x, K, K, R, sc, false, TL.st);
+  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, beta, lb, true, act, I, &sc, paired, true);
+  moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
+  CK(cudaDeviceSynchronize());
+  const auto want_out = fetch(want_out_d, size_t(R) * H);
+
+  HybridPool pool(4, cpu_gate_up_isa());
+  constexpr size_t kPage = 4096;
+  // Gate|up: every slot readable. Down: only slots [0..3] readable; [4..7] mimic hot granule-boundary slots.
+  for (auto [base, bytes] : {std::pair{gate.payload, gate.payload_bytes},
+                             std::pair{static_cast<const uint8_t*>(gate.scales), gate.scale_bytes}}) {
+    const size_t pages = (bytes + kPage - 1) / kPage;
+    pool.add_plane(base, pages, kPage);
+    for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, true);
+  }
+  const size_t dp_stride = down.payload_bytes / E, ds_stride = down.scale_bytes / E;
+  for (auto [base, bytes, stride] : {std::tuple{down.payload, down.payload_bytes, dp_stride},
+                                     std::tuple{static_cast<const uint8_t*>(down.scales), down.scale_bytes, ds_stride}}) {
+    const size_t pages = (bytes + kPage - 1) / kPage;
+    const size_t half_pages = (4 * stride + kPage - 1) / kPage;
+    pool.add_plane(base, pages, kPage);
+    for (size_t p = 0; p < half_pages; ++p) pool.set_readable(base, p, true);
+  }
+  std::vector<uint8_t> h_cpu_ok(E, 1), h_cpu_ok_down(E, 0);
+  for (int e = 0; e < 4; ++e) h_cpu_ok_down[size_t(e)] = 1;
+  uint8_t* cpu_ok = dev<uint8_t>(E);
+  uint8_t* cpu_ok_down = dev<uint8_t>(E);
+  CK(cudaMemcpy(cpu_ok, h_cpu_ok.data(), E, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(cpu_ok_down, h_cpu_ok_down.data(), E, cudaMemcpyHostToDevice));
+
+  HybridMailbox layout{};
+  const size_t box_bytes = hybrid_mailbox_layout(K, std::max(N, H), &layout);
+  void* raw_box = nullptr;
+  CK(cudaHostAlloc(&raw_box, box_bytes, cudaHostAllocMapped));
+  std::memset(raw_box, 0, box_bytes);
+  auto* box = static_cast<HybridMailbox*>(raw_box);
+  *box = layout;
+  pool.add(box);
+  HybridVisit* visit = dev<HybridVisit>(1);
+  CK(cudaMemset(visit, 0, sizeof(HybridVisit)));
+  int* ids_out = dev<int>(ids.size());
+
+  bool all_ok = true;
+  bool saw_boundary_in_m1 = false, excluded_boundary_in_m2 = true;
+  const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
+  const int pairs = std::min(M, kHybridMaxJobs * R);
+  // Alternate gate|up-only (mode 1) and whole-pair (mode 2) on one HybridPool across 4 rounds.
+  for (bool whole_pair : {false, true, false, true}) {
+    pool.set_mode(R, whole_pair);
+    const bool use_down = HybridPool::down_arm(pool.revision(R));
+    all_ok &= (use_down == whole_pair);
+    pool.wake();
+    CK(cudaMemset(act, 0xff, size_t(M) * I * sizeof(float)));
+    CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
+    moe_stage_q8(x, K, K, R, sc, false, TL.st);
+    HybridPublish pub;
+    pub.slots = eidx;
+    pub.ids = eidx;
+    pub.rows = R;
+    pub.top_k = top_k;
+    pub.experts = E;
+    pub.cpu_ok = use_down ? cpu_ok_down : cpu_ok;
+    pub.take = hybrid_share_take(1000);
+    pub.q8_a = sc.q8_a;
+    pub.q8_d = sc.q8_d;
+    pub.K = K;
+    pub.N = N;
+    pub.dtype = dtype;
+    pub.payload = gate.payload;
+    pub.scales = gate.scales;
+    pub.expert_payload = gate.payload_bytes / E;
+    pub.expert_scales = gate.scale_bytes / E;
+    pub.gains = rs_g;
+    if (use_down) {
+      pub.down_dtype = dtype;
+      pub.down_N = H;
+      pub.I = I;
+      pub.situ_beta = beta;
+      pub.situ_linear_beta = lb;
+      pub.down_payload = down.payload;
+      pub.down_scales = down.scales;
+      pub.down_expert_payload = dp_stride;
+      pub.down_expert_scales = ds_stride;
+      pub.down_gains = rs_d;
+    }
+    pub.box = box;
+    pub.box_K = box->K_max;
+    pub.box_N = box->N_max;
+    pub.visit = visit;
+    pub.ids_out = ids_out;
+    hybrid_publish(pub, TL.st);
+
+    const int grouped = moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, beta, lb, true, act, I, &sc, paired,
+                                         true, nullptr, every);
+    if (!use_down) {
+      hybrid_wait(box, visit, 500000, TL.st);
+      const ExpertMat blocks = nvfp4_q8_view(gate.w);
+      HybridFinish fin;
+      fin.box = box;
+      fin.visit = visit;
+      fin.q8_a = sc.q8_a;
+      fin.q8_d = sc.q8_d;
+      fin.q8_s = sc.q8_s;
+      fin.W = blocks.blk.data;
+      fin.D = blocks.blk.scales;
+      fin.RS = rs_g;
+      fin.N = N;
+      fin.I = I;
+      fin.K = K;
+      fin.top_k = top_k;
+      fin.situ_beta = beta;
+      fin.situ_linear_beta = lb;
+      fin.exact_situ = true;
+      fin.out = act;
+      fin.ld_out = I;
+      hybrid_finish(fin, dtype, true, pairs, TL.st);
+      moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired);
+    } else {
+      moe_bank_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired, nullptr, grouped,
+                    {every, true});
+      hybrid_wait(box, visit, 500000, TL.st);
+      {
+        const ExpertMat blocks = nvfp4_q8_view(gate.w);
+        HybridFinish fin;
+        fin.box = box;
+        fin.visit = visit;
+        fin.q8_a = box->x();
+        fin.q8_d = box->dx();
+        fin.W = blocks.blk.data;
+        fin.D = blocks.blk.scales;
+        fin.RS = rs_g;
+        fin.N = N;
+        fin.I = I;
+        fin.K = K;
+        fin.top_k = top_k;
+        fin.situ_beta = beta;
+        fin.situ_linear_beta = lb;
+        fin.exact_situ = true;
+        fin.only_if_late = true;
+        fin.out = act;
+        fin.ld_out = I;
+        hybrid_finish(fin, dtype, true, pairs, TL.st);
+      }
+      hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st);
+      {
+        const ExpertMat blocks = nvfp4_q8_view(down.w);
+        HybridFinish fin;
+        fin.box = box;
+        fin.visit = visit;
+        fin.q8_a = sc.q8_a;
+        fin.q8_d = sc.q8_d;
+        fin.W = blocks.blk.data;
+        fin.D = blocks.blk.scales;
+        fin.RS = rs_d;
+        fin.N = H;
+        fin.I = H;
+        fin.K = I;
+        fin.top_k = top_k;
+        fin.out = sc.down_buf;
+        fin.ld_out = H;
+        hybrid_finish_down(fin, dtype, pairs, TL.st);
+      }
+      moe_sum_slots(sc.down_buf, ew, R, top_k, H, got_out_d, false, TL.st);
+    }
+    CK(cudaDeviceSynchronize());
+    const auto got_out = fetch(got_out_d, size_t(R) * H);
+    const auto got_visit = fetch(visit, 1)[0];
+    const auto got_ids = fetch(ids_out, ids.size());
+    size_t same = 0;
+    for (size_t i = 0; i < want_out.size(); ++i) same += std::memcmp(&want_out[i], &got_out[i], sizeof(float)) == 0;
+    all_ok &= got_visit.count > 0 && got_visit.late == 0 && same == want_out.size();
+    for (size_t p = 0; p < ids.size(); ++p) {
+      if (ids[p] >= 4) {
+        if (!use_down && got_ids[p] < 0) saw_boundary_in_m1 = true;
+        if (use_down && got_ids[p] < 0) excluded_boundary_in_m2 = false;
+      }
+    }
+  }
+  pool.remove(box);
+  check(all_ok && saw_boundary_in_m1 && excluded_boundary_in_m2,
+        std::string("hybrid mode switching + split cpu_ok/cpu_ok_down ") + type_name(dtype) + " R=" +
+            std::to_string(R) + " boundary_m1=" + std::to_string(saw_boundary_in_m1) +
+            " boundary_excluded_m2=" + std::to_string(excluded_boundary_in_m2));
+
+  CK(cudaFreeHost(raw_box));
+  for (void* p : std::initializer_list<void*>{eidx, x, ew, rs_g, rs_d, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d,
+                                              sc.q8_s, sc.down_buf, act, want_out_d, got_out_d, cpu_ok, cpu_ok_down,
+                                              visit, ids_out})
+    if (p) CK(cudaFree(p));
+  free_experts(gate);
+  free_experts(down);
+}
+
 }  // namespace
 
 void test_hybrid_gate_up() {
@@ -953,6 +1229,9 @@ void test_hybrid_gate_up() {
     for (int R : {1, 4})
       for (bool late : {false, true})
         hybrid_whole_expert_case(dtype, R, late, HybridRoundShape{16, 8, 2304, 1152});
+  hybrid_pool_mode_case();
+  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0})
+    for (int R : {1, 4}) hybrid_mode_switch_case(dtype, R);
 }
 
 }  // namespace flyx::optest
