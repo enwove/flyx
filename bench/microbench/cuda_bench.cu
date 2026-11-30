@@ -518,7 +518,7 @@ void bench_route(int argc, char** argv) {
   if (rows_list.empty()) rows_list = {17, 64, 256, 1023, 1024, 2048, 4096, 8192, 16384};
   const int most = *std::max_element(rows_list.begin(), rows_list.end());
   if (E < 1 || E > kMoeRouteMaxExperts || top < 1 || top > E || K < 8 || K % 8 || most > 16384) {
-    std::printf("usage: cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  (K % 8 == 0, rows up to 16384)\n");
+    std::printf("usage: cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  (K %% 8 == 0, rows up to 16384)\n");
     std::exit(2);
   }
   header();

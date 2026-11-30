@@ -467,7 +467,7 @@ chunk apart, 24.6 -> 30.6 tok/s on this GPU (the 27B's decode GEMMs 1.1-1.35 -> 
 
 ## 4. gpt-oss-20b against llama.cpp, vLLM and SGLang (RTX PRO 6000, RTX 5090)
 
-One RTX PRO 6000 Blackwell Server Edition on Modal (96 GB, driver `620.70.06`); flyx built with
+One RTX PRO 6000 Blackwell Server Edition in the cloud (96 GB, driver `620.70.06`); flyx built with
 `cmake --preset dev -DFLYX_CUDA_ARCHS=120-real` and CUDA 13.0; greedy, up to 1024 new tokens a prompt, each prompt alone
 and in a fresh session, section 3's prompt sets, the chat template as flyx renders it (harmony, its default reasoning),
 every engine fed the same token ids. Each flyx mode ran on the same GPU as the engine whose activations it matches,
@@ -549,9 +549,9 @@ python -I bench/ab/server_bench.py flyx_S.json --api sglang --json sglang_S.json
 
 ### RTX 5090
 
-One RTX 5090 (32 GB, driver `595.112.07`) on RunPod, the same models, prompt sets, token ids and procedure as above:
-flyx at PR #72's `2de656fa` (CUDA 13.0, `120-real`), llama.cpp `2a8bf0f5` (CUDA 12.9, `-t 12`: the pod's CPU quota),
-vLLM 0.34.0 and SGLang 0.5.23 (CUDA 12.9).
+One RTX 5090 in the cloud (32 GB, driver `595.112.07`), the same models, prompt sets, token ids and procedure as
+above: flyx at PR #72's `2de656fa` (CUDA 13.0, `120-real`), llama.cpp `2a8bf0f5` (CUDA 12.9, `-t 12`: the
+container's CPU quota), vLLM 0.34.0 and SGLang 0.5.23 (CUDA 12.9).
 
 Prefill, ms a prompt:
 
@@ -665,7 +665,7 @@ done
 | `bench/tiers/run_tiers.sh` + `bench/tiers/tiers_table.py` | One model's quantization tiers against its drafters on those workloads: decode speed, size, peak VRAM, KL against the unquantized model, every drafted text checked against plain decoding; the recommended tiers packed with their drafters (`flyx pack`) and checked to decode as their GGUFs do. A configuration file per model (`bench/tiers/models/`); the steps and checks are [`bench/tiers/README.md`](../bench/tiers/README.md). |
 | `bench/prompts/` | Fixed prefill prompt fixtures (`p512.txt`, `long.txt`, `prompt_6k.txt`), and the long chat prompts and the prompt sets DV is measured on. |
 | `bench/replay/agent_replay.py` | Multi-turn tool-using OpenAI replay measuring recomputed prompt tokens and TTFT p50/p95. |
-| `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `fp4`, `decode`, `tc`, `w4a4`, `w12`, `pick`, `gdn`, `attn`, `flash`, `mlp`, `blocks`, `q8runs`, `rounds`, `moe`, `moe_pass`, `strata`, `mma`, `host_read`, `graphs`) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]`; NxK: a model's bf16 GEMMs alone, for a table that inherits the rest). |
+| `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `planes`, `planes4`, `fp4`, `decode`, `tc`, `w4a4`, `w12`, `pick`, `gdn`, `attn`, `flash`, `mlp`, `blocks`, `q8runs`, `rounds`, `moe`, `moe_pass`, `route`, `strata`, `mma`, `host_read`, `graphs`) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]`; NxK: a model's bf16 GEMMs alone, for a table that inherits the rest). |
 | `tree_bench` | Speculative tree verification latency and acceptance: `tree_bench MODEL [--ctx-at P] [--widths 1,15,31,63] [--drafted T]` (every width timed from the same context; trees of up to 63 drafts where the backend lowers them). |
 | `flyx bench --prompts` | A prompt set (`{"question"}`, `{"messages"}` or `{"ids"}` a line), every prompt's tokens and rounds in the `--json` record: `flyx bench MODEL --prompts FILE.jsonl [--suffix S] [--limit N] --json OUT.json`; `tests/e2e/check_dv.py` scores and compares such records. |
 | `bench/ab/paired_records.sh`, `bench/ab/summarize_records.py`, `bench/ab/same_runs.py` | Two builds' `flyx bench --prompts` runs in turns (waiting for a quiet GPU), their medians, and whether two runs give the same answers and rounds. |
