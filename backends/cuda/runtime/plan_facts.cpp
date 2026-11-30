@@ -40,9 +40,10 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       out->ddr[i].gpu_read = m->ddr.points[size_t(i)].gpu_read;
       out->ddr[i].cpu_read = m->ddr.points[size_t(i)].cpu_read;
     }
-    uint64_t pairs = 0, cold = 0, bytes = 0;
+    uint64_t pairs = 0, cold = 0, bytes = 0, cpu_path_cold = 0;
     double seconds = 0, resident = 0;
-    o->decode_counts(&pairs, &cold, &bytes, &seconds, &resident);
+    o->decode_counts(&pairs, &cold, &bytes, &seconds, &resident, &cpu_path_cold);
+    out->decode_cold_cpu_path = cpu_path_cold;
     out->decode_pairs = pairs;
     out->decode_cold = cold;
     out->cpu_cold_bytes = bytes;

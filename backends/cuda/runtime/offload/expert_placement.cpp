@@ -23,12 +23,12 @@ void OffloadRuntime::count_fully_resident(size_t routes) {
   stats_.decode_slots += routes;
 }
 void OffloadRuntime::decode_counts(uint64_t* pairs, uint64_t* cold, uint64_t* cpu_bytes, double* cpu_seconds,
-                                   double* resident) const {
-  *pairs = *cold = *cpu_bytes = 0;
+                                   double* resident, uint64_t* cpu_path_cold) const {
+  *pairs = *cold = *cpu_bytes = *cpu_path_cold = 0;
   *cpu_seconds = *resident = 0;
   if (mapped_) {
     uint64_t hits = 0;
-    mapped_->decode_counts(pairs, &hits);
+    mapped_->decode_counts(pairs, &hits, cpu_path_cold);
     *cold = *pairs - std::min(*pairs, hits);
     return;
   }

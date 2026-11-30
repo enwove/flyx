@@ -87,6 +87,7 @@ struct Calibration {
   double cpu_round_ms = 0;       // the CPU path's extra GPU-side cost a round (split spans, no graphs)
   double cpu_miss = 1;           // the CPU path's cold share of routed pairs over the mapped path's, same routes
   double hybrid_eff = 1;         // achieved hybrid cold time over expert_path's prediction
+  double hybrid_rows = 0;        // ... times R^hybrid_rows: its CPU share works per row, the link's reads do not
   // G's shape: (R / R0)^gpu_rows across rows a round, and milliseconds per million positions read exactly (before
   // the switch) and through the copy (past it) at one row.
   double gpu_rows = 0, gpu_exact_ms = 0, gpu_strata_ms = 0;
@@ -109,6 +110,8 @@ struct Observed {
   double round_ms = 0;           // measured mean round
   double tokens_per_round = 1;   // committed tokens a round
   double cold_pairs = 0;         // routed cold pairs a round (0: unknown)
+  // On the mapped path or the hybrid: of the same routes, the CPU path's placement's cold pairs a round (0: unknown)
+  double cold_pairs_cpu = 0;
   double cpu_ms = 0;             // the CPU path's cold work a round (0: unknown)
   // The prompt: fresh rows, passes, the context before it, measured milliseconds (0: none).
   int prompt_rows = 0, passes = 0, prompt_start = 0;

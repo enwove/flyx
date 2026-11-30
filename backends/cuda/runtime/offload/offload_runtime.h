@@ -37,7 +37,9 @@ class OffloadRuntime {
   void count_fully_resident(size_t routes);
   // Decode rounds since load (the plan chooser, plan_facts): routed (row, expert) pairs and the cold ones; the CPU
   // path's cold bytes and seconds; resident experts a layer, mean over the offloaded layers (0: not known).
-  void decode_counts(uint64_t* pairs, uint64_t* cold, uint64_t* cpu_bytes, double* cpu_seconds, double* resident) const;
+  // cpu_path_cold: on the mapped path, of its routes the ones the CPU path's placement would have missed (0 there).
+  void decode_counts(uint64_t* pairs, uint64_t* cold, uint64_t* cpu_bytes, double* cpu_seconds, double* resident,
+                     uint64_t* cpu_path_cold) const;
   // What a switch of the cold path redoes, as this load timed it (plan_facts): the CPU path's pool start and expert
   // exchanges, the mapped path's page redistributions past the load's.
   void switch_counts(double* pool_seconds, double* exchange_seconds, uint64_t* exchanges, double* redistribute_seconds,

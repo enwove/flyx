@@ -7,6 +7,7 @@
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
 
 #include <algorithm>
+#include <numeric>
 #include <chrono>
 #include <cmath>
 #include <random>
@@ -186,6 +187,7 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
   const size_t n = block.n_experts;
   auto [it, added] = histograms_.try_emplace({gate, down}, n);
   auto& h = it->second;
+  h.planned = resident;
   if (added) {
     profiles_enabled_ = model->opt.expert_adapt && model->opt.expert_profile != "0";
     if (profiles_enabled_) {
@@ -333,11 +335,24 @@ void ExpertAddressSpace::count_resident(size_t routes) {
 // Record only the increment since the last request; a prefix-only turn can leave both counters intact.
 bool ExpertAddressSpace::record_decode(std::pair<int, int> pair, Histogram& h) {
   bool changed = false;
+  // The CPU path's residents for the same routes: the layer's planned count, first by heat (else the prior).
+  std::vector<char> cpu_hot(h.decode.size(), 0);
+  if (h.planned > 0) {
+    const bool heated = std::any_of(h.heat.begin(), h.heat.end(), [](uint64_t v) { return v != 0; });
+    std::vector<int> order(h.decode.size());
+    std::iota(order.begin(), order.end(), 0);
+    auto score = [&](int e) -> uint64_t {
+      return heated ? h.heat[size_t(e)] : size_t(e) < h.prior.size() ? uint64_t(h.prior[size_t(e)]) : 0;
+    };
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score(a) > score(b); });
+    for (int k = 0; k < std::min<int>(h.planned, int(order.size())); ++k) cpu_hot[size_t(order[size_t(k)])] = 1;
+  }
   for (size_t i = 0; i < h.decode.size(); ++i) {
     const uint32_t delta = h.decode[i] - h.recorded[i];
     // A user request's decode routes as the placement served them (decode_counts: the plan chooser's).
     decode_routes_ += delta;
     if (delta && !resident(pair, h.order.slot[i])) decode_cold_ += delta;
+    if (delta && h.planned > 0 && !cpu_hot[i]) decode_cpu_cold_ += delta;
     h.heat[i] = add_routes(h.heat[i], delta);
     h.unsaved[i] = add_routes(h.unsaved[i], delta);
     changed |= delta != 0;

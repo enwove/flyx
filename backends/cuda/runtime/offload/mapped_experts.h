@@ -85,10 +85,13 @@ public:
   void count_resident(size_t routes);
   // A user request's routed decode slots recorded so far (each window's when a boundary or a prompt end reads the
   // device's counts) and the resident ones among them, as the placement served them; the plan chooser reads them.
-  void decode_counts(uint64_t* slots, uint64_t* hits) {
+  // cpu_cold: of the same routes, those the CPU path's placement would have missed (each layer's planned residents,
+  // the experts first by the decode heat, else the shipped prior: the placement the CPU path loads with).
+  void decode_counts(uint64_t* slots, uint64_t* hits, uint64_t* cpu_cold = nullptr) {
     std::lock_guard lock(mutex_);
     *slots = decode_routes_;
     *hits = decode_routes_ - decode_cold_;
+    if (cpu_cold) *cpu_cold = decode_cpu_cold_;
   }
   // The page redistributions since load past the load's own (prompt ends, between requests): seconds and pages.
   void switch_counts(double* seconds, uint64_t* pages) {
@@ -127,6 +130,7 @@ private:
     std::vector<uint32_t> decode, recorded;
     std::vector<uint64_t> heat, unsaved;  // lifetime decode counts and the increments awaiting a cache merge
     std::span<const uint16_t> prior;
+    int planned = 0;  // the plan's resident experts of the layer (what the CPU path would keep: decode_counts)
     bool lifetime_scores = false;
     size_t desired = 0;
     std::atomic<bool> gather{false};
@@ -164,7 +168,7 @@ private:
   uint8_t* scratch_ = nullptr;
   size_t granule_ = 0, sessions_ = 0;
   uint64_t hits_ = 0, slots_ = 0, full_routes_ = 0;
-  uint64_t decode_routes_ = 0, decode_cold_ = 0;  // decode_counts
+  uint64_t decode_routes_ = 0, decode_cold_ = 0, decode_cpu_cold_ = 0;  // decode_counts
   double redistribute_seconds_ = 0;               // switch_counts
   uint64_t redistributed_ = 0;
   bool failed_ = false, pending_ = false, verbose_ = false;

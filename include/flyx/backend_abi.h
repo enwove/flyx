@@ -1056,6 +1056,9 @@ typedef struct {
    * redistributions past the load's and their seconds. */
   uint64_t graph_captures, exchanges, redistributed_pages;
   double capture_seconds, pool_start_seconds, exchange_seconds, redistribute_seconds;
+  /* On the mapped path, of its decode pairs the ones the CPU path's placement would have missed on the same routes
+   * (its planned residents first by decode heat, else the shipped prior); 0 elsewhere. */
+  uint64_t decode_cold_cpu_path;
 } flyx_plan_facts;
 
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */

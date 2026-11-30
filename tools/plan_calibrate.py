@@ -26,10 +26,11 @@ MAPPED, HYBRID, CPU = 1, 2, 3
 NAMES = {0: "none", 1: "mapped", 2: "hybrid", 3: "cpu"}
 
 SCALARS = ["mapped_eff", "scan_eff", "mapped_exposed", "cpu_exposed", "dedup", "cpu_eff", "cpu_rows", "cpu_visit_ms",
-           "cpu_round_ms", "cpu_miss", "hybrid_eff", "gpu_rows", "gpu_exact_ms", "gpu_strata_ms", "pass_fixed_ms",
+           "cpu_round_ms", "cpu_miss", "hybrid_eff", "hybrid_rows", "gpu_rows", "gpu_exact_ms", "gpu_strata_ms", "pass_fixed_ms",
            "pass_row_ms", "pass_attn_ms"]
 DEFAULTS = {"mapped_eff": 1, "scan_eff": 1, "mapped_exposed": 1, "cpu_exposed": 1, "dedup": 0, "cpu_eff": 1,
-            "cpu_rows": 0, "cpu_visit_ms": 0, "cpu_round_ms": 0, "cpu_miss": 1, "hybrid_eff": 1, "gpu_rows": 0,
+            "cpu_rows": 0, "cpu_visit_ms": 0, "cpu_round_ms": 0, "cpu_miss": 1, "hybrid_eff": 1, "hybrid_rows": 0,
+            "gpu_rows": 0,
             "gpu_exact_ms": 0, "gpu_strata_ms": 0, "pass_fixed_ms": 0, "pass_row_ms": 0, "pass_attn_ms": 0}
 
 
@@ -133,7 +134,7 @@ def round_ms(inp, c, path, rounds, gpu_order, l, length, rows, cold_pairs, gpu_m
     else:
         cold = pair_bytes * R ** (-c["dedup"]) / mapped_rate * 1e3 if mapped_rate > 0 else 0.0
         if path == HYBRID:
-            cold *= hybrid_ratio(rt, rounds) * c["hybrid_eff"]
+            cold *= hybrid_ratio(rt, rounds) * c["hybrid_eff"] * R ** c["hybrid_rows"]
         p["cold"] = cold
         p["scan"] = scan_ms * c["mapped_exposed"]
     return sum(p.values()), p
@@ -144,6 +145,8 @@ def cold_pairs_on(c, o, path, rows):
         return 0.0
     per_row = o["cold_pairs"] / o["rows"]
     miss = c["cpu_miss"] if c["cpu_miss"] > 0 else 1
+    if o["path"] in (MAPPED, HYBRID) and path == CPU and o.get("cold_pairs_cpu", 0) > 0:
+        return o["cold_pairs_cpu"] / o["rows"] * max(1, rows)
     if o["path"] in (MAPPED, HYBRID) and path == CPU:
         per_row *= miss
     if o["path"] == CPU and path in (MAPPED, HYBRID):
@@ -271,7 +274,8 @@ def runs_of(files):
             m = plan["measured"]
             o = {"path": inp["loaded"]["path"], "rows": max(1, round(m["rows"])), "length": m["length"],
                  "round_ms": m["round_ms"], "tokens_per_round": m["tokens_per_round"],
-                 "cold_pairs": m["cold_pairs"], "cpu_ms": m["cpu_ms"], "prompt_rows": m["prompt_rows"],
+                 "cold_pairs": m["cold_pairs"], "cold_pairs_cpu": m.get("cold_pairs_cpu_path", 0),
+                 "cpu_ms": m["cpu_ms"], "prompt_rows": m["prompt_rows"],
                  "passes": m["passes"], "prompt_start": m["prompt_start"], "prompt_ms": m["prefill_ms"]}
             req = {"prompt_start": m["prompt_start"], "prompt_rows": m["prompt_rows"], "outputs": m["outputs"],
                    "rows": max(1, round(m["rows"])), "tokens_per_round": m["tokens_per_round"]}
@@ -343,6 +347,8 @@ def pairs_of(runs, same_mode=True):
     for a, b in itertools.permutations(runs, 2):
         if (a["machine"], a["model"], a["ctx"]) != (b["machine"], b["model"], b["ctx"]):
             continue
+        if (a["observed"]["prompt_start"] > 0) != (b["observed"]["prompt_start"] > 0):
+            continue  # a restored prefix's placement came from other routes than a fresh prompt's
         if same_mode and a["drafter"] != b["drafter"]:
             continue
         out.append((a, b))
@@ -409,7 +415,7 @@ def loss(runs, calib):
 
 FIT_KEYS = [("mapped_eff", 0.2, 3), ("mapped_exposed", 0, 1.5), ("cpu_exposed", 0, 1.5), ("dedup", 0, 1),
             ("cpu_eff", 0.2, 5), ("cpu_rows", 0, 1), ("cpu_visit_ms", 0, 2), ("cpu_round_ms", 0, 20),
-            ("cpu_miss", 0.2, 2), ("hybrid_eff", 0.3, 3), ("gpu_rows", 0, 1.2)]
+            ("cpu_miss", 0.2, 2), ("hybrid_eff", 0.3, 3), ("hybrid_rows", -0.5, 1), ("gpu_rows", 0, 1.2)]
 
 
 def fit(runs, start=None, rounds=6):

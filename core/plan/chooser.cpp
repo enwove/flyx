@@ -92,7 +92,8 @@ bool decode_calibration(const std::string& text, Calibration* out) {
                           {"dedup", &c.dedup},                 {"cpu_eff", &c.cpu_eff},
                           {"cpu_rows", &c.cpu_rows},           {"cpu_visit_ms", &c.cpu_visit_ms},
                           {"cpu_round_ms", &c.cpu_round_ms},   {"cpu_miss", &c.cpu_miss},
-                          {"hybrid_eff", &c.hybrid_eff},       {"gpu_rows", &c.gpu_rows},
+                          {"hybrid_eff", &c.hybrid_eff},       {"hybrid_rows", &c.hybrid_rows},
+                          {"gpu_rows", &c.gpu_rows},
                           {"gpu_exact_ms", &c.gpu_exact_ms},   {"gpu_strata_ms", &c.gpu_strata_ms},
                           {"pass_fixed_ms", &c.pass_fixed_ms}, {"pass_row_ms", &c.pass_row_ms},
                           {"pass_attn_ms", &c.pass_attn_ms}};
@@ -154,6 +155,7 @@ std::string encode_calibration(const Calibration& c) {
   put("cpu_round_ms", c.cpu_round_ms);
   put("cpu_miss", c.cpu_miss);
   put("hybrid_eff", c.hybrid_eff);
+  put("hybrid_rows", c.hybrid_rows);
   put("gpu_rows", c.gpu_rows);
   put("gpu_exact_ms", c.gpu_exact_ms);
   put("gpu_strata_ms", c.gpu_strata_ms);
@@ -198,7 +200,7 @@ double round_ms(const ChooserInputs& in, int path, int rounds, bool gpu_order, c
     parts.scan_ms = scan_ms * c.cpu_exposed;
   } else {
     double cold = mapped_rate > 0 ? pair_bytes * std::pow(double(R), -c.dedup) / mapped_rate * 1e3 : 0;
-    if (path == kHybrid) cold *= hybrid_ratio(in.rates, rounds) * c.hybrid_eff;
+    if (path == kHybrid) cold *= hybrid_ratio(in.rates, rounds) * c.hybrid_eff * std::pow(double(R), c.hybrid_rows);
     parts.cold_ms = cold;
     parts.scan_ms = scan_ms * c.mapped_exposed;
   }
@@ -217,6 +219,10 @@ double cold_pairs_on(const ChooserInputs& in, const Observed& o, int path, int r
   if (!(o.cold_pairs > 0) || o.rows <= 0) return 0;
   double per_row = o.cold_pairs / o.rows;
   const double miss = in.calib.cpu_miss > 0 ? in.calib.cpu_miss : 1;
+  // From the mapped path to the CPU path: the routes the CPU path's own placement misses, counted on this request's
+  // routes where the backend counted them; else the calibration's ratio.
+  if (mapped_family(o.path) && path == kCpuPath && o.cold_pairs_cpu > 0)
+    return o.cold_pairs_cpu / o.rows * std::max(1, rows);
   if (mapped_family(o.path) && path == kCpuPath) per_row *= miss;
   if (o.path == kCpuPath && mapped_family(path)) per_row /= miss;
   return per_row * std::max(1, rows);

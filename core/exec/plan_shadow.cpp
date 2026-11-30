@@ -357,6 +357,8 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
     o.tokens_per_round = std::max(1.0, double(std::max(0, new_tokens - 1)) / rounds);
     o.length = prompt_start + prompt_rows + new_tokens / 2;
     o.cold_pairs = double(f.decode_cold - std::min(f.decode_cold, b.facts.decode_cold)) / rounds;
+    o.cold_pairs_cpu =
+        double(f.decode_cold_cpu_path - std::min(f.decode_cold_cpu_path, b.facts.decode_cold_cpu_path)) / rounds;
     const double cpu_s = f.cpu_cold_seconds - b.facts.cpu_cold_seconds;
     o.cpu_ms = f.path == plan::kCpuPath && cpu_s > 0 ? cpu_s * 1e3 / rounds : 0;
   }
@@ -372,6 +374,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
   r.round_ms = o.round_ms;
   r.length = o.length;
   r.cold_pairs = o.cold_pairs;
+  r.cold_pairs_cpu = o.cold_pairs_cpu;
   r.cpu_ms = o.cpu_ms;
   r.at_start = b.at_start;
   r.choice_at_start = b.choice_at_start;
@@ -484,6 +487,7 @@ std::string plan_record_json(const PlanRecord& r) {
                    {"prefill_ms", r.prefill_ms},     {"outputs", r.outputs},         {"decode_ms", r.decode_ms},
                    {"rows", r.rows},                 {"tokens_per_round", r.tokens_per_round},
                    {"round_ms", r.round_ms},         {"length", r.length},           {"cold_pairs", r.cold_pairs},
+                   {"cold_pairs_cpu_path", r.cold_pairs_cpu},
                    {"cpu_ms", r.cpu_ms},             {"gpu_ms", r.gpu_ms},
                    {"bus_rx_per_round", {{"cold_experts", r.bus_cold}, {"hosted_copies", r.bus_scan},
                                          {"exact_host_rows", r.bus_exact}}}};
