@@ -94,7 +94,8 @@ bool nvfp4_q8_down(const float*, int, const ExpertMat& W, const int* eidx, const
 }  // namespace
 
 const MoeBlockOps* moe_block_ops_nvfp4(int dtype) {
-  static const MoeBlockOps ops{false, false, &nvfp4_q8_gu, &nvfp4_q8_down, &moe_blocks_hybrid_finish<F>, true};
+  static const MoeBlockOps ops{false, false, &nvfp4_q8_gu, &nvfp4_q8_down, &moe_blocks_hybrid_finish<F>,
+                               &moe_blocks_hybrid_finish_down<F>, true};
   return dtype == F::kDtype ? &ops : nullptr;
 }
 

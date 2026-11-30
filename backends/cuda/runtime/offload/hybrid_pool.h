@@ -145,17 +145,26 @@ class HybridPool {
     HybridMailbox* box = nullptr;
     uint32_t gen = 0;
     int dtype = 0, K = 0, N = 0, jobs = 0, columns = 0, per_job = 0;
+    int down_dtype = 0, down_N = 0, I = 0, down_columns = 0, down_per_job = 0, gu_chunks = 0, down_chunks = 0;
+    float situ_beta = 0.f, situ_linear_beta = 0.f;
     HybridJob job[kHybridMaxJobs];
     std::atomic<int> chunks{0}, done{0};
+    std::atomic<int> job_done[kHybridMaxJobs]{};
+    std::atomic<int> jobs_ready{0};
     std::atomic<bool> failed{false};
     // Set after its ticket is written: only then does the leader start another visit, so no slot is reused while a
     // worker still reads it.
     std::atomic<bool> answered{false};
+    // Whole-expert scratch (resized in start() under lead_mu_, reused across visits).
+    std::vector<float> gu_scratch;
+    std::vector<int8_t> act_q8;
+    std::vector<float> act_dx;
   };
   bool take_chunk();
   bool lead();
   bool start(Box& box, uint32_t bell);  // under lead_mu_
   void run_chunk(Visit& v, int chunk);
+  void run_down_chunk(Visit& v, int chunk);
   bool current_done() const;            // under lead_mu_
   void wait_current();                  // under lead_mu_
 

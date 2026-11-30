@@ -1718,6 +1718,52 @@ void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, c
   if (pairs > 0) ops->hybrid_finish(a, fuse_act, pairs, st);
 }
 
+__global__ void __launch_bounds__(256)
+    k_hybrid_stage_q8_late(const HybridVisit* __restrict__ visit, const float* __restrict__ x, int ldx, int K,
+                           int8_t* __restrict__ q8_a, float* __restrict__ q8_d) {
+  const HybridVisit& v = *visit;
+  const int q = int(blockIdx.x);
+  if (!v.late || q >= v.count) return;
+  const int r = v.pair[q], warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int units = K >> 5;
+  const int sub = lane & 7, g_in_warp = lane >> 3;
+  const size_t row_at = size_t(r) * ldx;
+  const bool aligned4 = (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+  for (int base = warp * 4; base < units; base += (int(blockDim.x) >> 5) * 4) {
+    const int grp = base + g_in_warp;
+    float4 val = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (grp < units) {
+      const float* src = x + row_at + size_t(grp) * 32 + 4 * sub;
+      if (aligned4) val = *reinterpret_cast<const float4*>(src);
+      else val = make_float4(src[0], src[1], src[2], src[3]);
+    }
+    float m = fmaxf(fmaxf(fabsf(val.x), fabsf(val.y)), fmaxf(fabsf(val.z), fabsf(val.w)));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (grp < units) {
+      const float dg = m / 127.f;
+      const int p0 = q8_of(val.x, dg), p1 = q8_of(val.y, dg), p2 = q8_of(val.z, dg), p3 = q8_of(val.w, dg);
+      const uint32_t packed = uint32_t(uint8_t(int8_t(p0))) | (uint32_t(uint8_t(int8_t(p1))) << 8) |
+                              (uint32_t(uint8_t(int8_t(p2))) << 16) | (uint32_t(uint8_t(int8_t(p3))) << 24);
+      reinterpret_cast<uint32_t*>(q8_a + size_t(r) * K + size_t(grp) * 32)[sub] = packed;
+      if (sub == 0) q8_d[size_t(r) * units + grp] = dg;
+    }
+  }
+}
+
+void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act, int K, const MoeScratch& sc,
+                          int pairs, cudaStream_t st) {
+  if (pairs > 0) k_hybrid_stage_q8_late<<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d);
+}
+
+void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st) {
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(dtype);
+  if (!ops || !ops->hybrid_finish_down)
+    throw std::logic_error("hybrid_finish_down: a block type the CPU does not compute for down");
+  if (pairs > 0) ops->hybrid_finish_down(a, pairs, st);
+}
+
 void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st) {
   if (planes.blocks) k_gather_copy<<<dim3(planes.blocks, pairs), 128, 0, st>>>(planes, ids, copy_slot);
 }

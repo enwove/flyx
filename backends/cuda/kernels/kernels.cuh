@@ -2176,6 +2176,13 @@ struct HybridPublish {
   const void* scales = nullptr;
   size_t expert_payload = 0, expert_scales = 0;
   const float* gains = nullptr;       // ExpertMat::rs
+  // Whole-expert mode (down_dtype != 0): CPU computes gate|up -> exact SiTU -> q8 -> down into box->out().
+  int down_dtype = 0, down_N = 0, I = 0;
+  float situ_beta = 0.f, situ_linear_beta = 0.f;
+  const uint8_t* down_payload = nullptr;
+  const void* down_scales = nullptr;
+  size_t down_expert_payload = 0, down_expert_scales = 0;
+  const float* down_gains = nullptr;
   HybridMailbox* box = nullptr;       // the sequence's mailbox (mapped host memory)
   uint32_t box_K = 0, box_N = 0;      // the widest layer it takes
   HybridVisit* visit = nullptr;
@@ -2198,6 +2205,7 @@ struct HybridFinish {
   int N = 0, I = 0, K = 0, top_k = 0;
   float situ_beta = 0.f, situ_linear_beta = 0.f;
   bool exact_situ = false;       // the 8-bit types' activation as the round's GEMM computes it (moe_situ_exact)
+  bool only_if_late = false;     // whole-expert mode: skip when !visit->late (CPU already computed down into box->out)
   float* out = nullptr;          // as the gate|up GEMM writes: fused moe_act (or act_bf16), else the raw rows
   int ld_out = 0;
   bf16* act_bf16 = nullptr;
@@ -2205,6 +2213,11 @@ struct HybridFinish {
 // pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the CPU computes (cpu_gate_up_type); NVFP4
 // takes the vector kernel's products (k_moe_nvfp4_vec), whose rounds the CPU reproduces.
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
+// Whole-expert mode late fallback: stage moe_act[visit->pair[q]] into sc.q8_a/q8_d only when visit->late != 0.
+void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act, int K, const MoeScratch& sc,
+                          int pairs, cudaStream_t st);
+// Whole-expert mode down landing: copy box->out()[q] into down_buf[pair] when !late, else compute down from sc.q8.
+void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st);
 
 // published (mapped host memory, or null): the kernel first waits until it holds `generation`, the host's word that
 // `cold` is written (expert_cpu_handoff: the sum is queued before the CPU computes), then reads `cold` uncached.

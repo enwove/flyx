@@ -1706,6 +1706,62 @@ void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base,
         "the hybrid's measured take tables are kept and read back at the next load (" + std::to_string(files) +
             " file" + (reached ? "" : "; the backend's report did not reach the capture") + ")");
   std::filesystem::remove_all(cache, ec);
+  // Whole-expert hybrid Plan A (expert_hybrid=2): gate|up, exact SiTU, q8 staging and down in one CPU visit on GGUF
+  // NVFP4 and Q8_0 experts, with both gate|up and down payload planes past the 2 MiB VMM granule.
+  TinySpec whole = base;
+  whole.H = 512;
+  whole.inter = 1024;
+  whole.n_experts = 16;
+  whole.gguf_experts = true;
+  const auto whole_path = dir / "tiny_inkling2_hybrid_whole.gguf";
+  write_tiny_inkling2(whole_path, whole, false, 2006);
+  std::vector<int32_t> whole_want_tokens;
+  std::vector<float> whole_want_logits;
+  for (const std::string place :
+       {std::string(""), std::string(",expert_hybrid=2,expert_hybrid_share=50"),
+        std::string(",expert_hybrid=2,expert_hybrid_share=100"),
+        std::string(",expert_hybrid=2,expert_hybrid_share=100,expert_hybrid_wait_us=0"),
+        std::string(",expert_hybrid=2,expert_hybrid_share=50,expert_hybrid_threads=1,fusion=0")}) {
+    const std::string options =
+        "head_cert=0,expert_profile=0,gpu_experts=4,moe_nvfp4_rounds=q8,moe_situ=exact" + place;
+    auto e = load_engine(whole_path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = options});
+    const auto* api = e->api();
+    const auto tokens = fresh_gen(*e, prompt, 12);
+    std::vector<float> logits;
+    {
+      Session s(e.get());
+      std::string err;
+      if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+      const int vocab = e->model().desc().vocab, prefix = int(prompt.size());
+      flyx_gen_params plain{};
+      plain.top_p = 1.f;
+      flyx_round_result r{};
+      if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), prefix, &plain) || api->read(s.seq(), &r))
+        throw std::runtime_error(api->last_error());
+      const int32_t drafts[] = {tokens[1], tokens[2], (tokens[3] + 1) % vocab};
+      flyx_gen_params given = plain;
+      given.drafts = drafts;
+      given.n_drafts = 3;
+      given.drafts_at = prefix + 1;
+      for (const auto& [plan, g, rows] :
+           {std::tuple{e->lookup_plan(0), given, 4}, std::tuple{e->round_plan(0), plain, 1}}) {
+        if (api->launch(plan, s.seq(), &g) || api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
+        for (int row = 0; row < rows; ++row) {
+          const size_t at = logits.size();
+          logits.resize(at + vocab);
+          if (api->logits(s.seq(), row, logits.data() + at)) throw std::runtime_error(api->last_error());
+        }
+      }
+    }
+    if (whole_want_tokens.empty()) {
+      whole_want_tokens = tokens;
+      whole_want_logits = logits;
+      check(tokens.size() == 12, "the whole-expert hybrid tiny model decodes its reference");
+      continue;
+    }
+    check(tokens == whole_want_tokens && logits == whole_want_logits,
+          "whole-expert hybrid Plan A gives the split's tokens and round logits, bit for bit (" + place + ")");
+  }
 }
 
 // Device bytes the backend's model holds (weights and the copies made of them).

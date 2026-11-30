@@ -1365,6 +1365,7 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
   if (q >= v.count) return;
   const int pair = v.pair[q], slot = v.slot[q];
   if (!v.late) {
+    if (a.only_if_late) return;
     const int N_work = FUSE_ACT ? a.I : a.N;
     const int col = int(blockIdx.x) * kMoeDp4aWarps + int(threadIdx.x);
     if (int(threadIdx.x) >= kMoeDp4aWarps || col >= N_work) return;
@@ -1401,12 +1402,47 @@ void moe_blocks_hybrid_finish(const HybridFinish& a, bool fuse_act, int pairs, c
   else k_hybrid_finish<F, false><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
 }
 
+// Whole-expert hybrid down finish: coalesced host->device copy when in time, or dp4a down from late-staged activations.
+template <class F>
+__global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish_down(Tables T, HybridFinish a) {
+  const HybridVisit& v = *a.visit;
+  const int q = int(blockIdx.y);
+  if (q >= v.count) return;
+  const int pair = v.pair[q], slot = v.slot[q];
+  if (!v.late) {
+    const int col = int(blockIdx.x) * (32 * kMoeDp4aWarps) + int(threadIdx.x);
+    if (col >= a.N) return;
+    const float* raw = a.box->out() + size_t(q) * a.box->ld_out;
+    a.out[size_t(pair) * a.ld_out + col] = __ldcv(raw + col);
+    return;
+  }
+  __shared__ typename F::Local local;
+  __shared__ int s_pid[1], s_rid[1];
+  F::tables(T, local);
+  if (threadIdx.x == 0) {
+    s_pid[0] = pair;
+    s_rid[0] = pair;
+  }
+  __syncthreads();
+  moe_dp4a_tile<F, false, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, a.W, a.D, a.RS, a.N, a.N, a.K, slot, 1, s_pid,
+                                   s_rid, 0.f, 0.f, a.out, a.ld_out, nullptr, false);
+}
+
+template <class F>
+void moe_blocks_hybrid_finish_down(const HybridFinish& a, int pairs, cudaStream_t st) {
+  const Tables T = block_tables();
+  const dim3 grid(ceil_div(a.N, kMoeDp4aWarps), pairs);
+  k_hybrid_finish_down<F><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
+}
+
 template <class F>
 const MoeBlockOps* moe_block_ops_one() {
   void (*finish)(const HybridFinish&, bool, int, cudaStream_t) = nullptr;
+  void (*finish_down)(const HybridFinish&, int, cudaStream_t) = nullptr;
   if constexpr (moe_hybrid_type(F::kDtype)) finish = &moe_blocks_hybrid_finish<F>;
+  if constexpr (moe_hybrid_down_type(F::kDtype)) finish_down = &moe_blocks_hybrid_finish_down<F>;
   static const MoeBlockOps ops{F::kFlatRun != 0, moe_mmq_type(F::kDtype), &moe_blocks_gu<F>, &moe_blocks_down<F>,
-                               finish};
+                               finish, finish_down};
   return &ops;
 }
 

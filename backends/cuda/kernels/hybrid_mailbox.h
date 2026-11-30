@@ -33,8 +33,10 @@ FLYX_HYBRID_HD inline uint32_t hybrid_next_gen(uint32_t gen) {
 }
 
 struct HybridJob {
-  uint64_t payload = 0, scales = 0;  // the expert's first gate|up row and its binary16 block scales (host pages)
-  float gain = 1.f;                  // the expert's gain (ExpertMat::rs), 1 without one
+  uint64_t payload = 0, scales = 0;            // gate|up first row and scales (host pages)
+  uint64_t down_payload = 0, down_scales = 0;  // down first row and scales (whole-expert mode; 0: gate|up only)
+  float gain = 1.f;                            // gate|up gain (ExpertMat::rs), 1 without one
+  float down_gain = 1.f;                       // down gain (ExpertMat::rs), 1 without one
   int32_t rows = 0;
   int32_t x_rows[kHybridMaxRows]{};    // the round rows whose inputs it takes
   int32_t out_rows[kHybridMaxRows]{};  // its rows' places in `out`: the visit's CPU pairs (HybridVisit)
@@ -45,6 +47,8 @@ struct HybridMailbox {
   alignas(64) volatile uint32_t ticket;    // the CPU's: the generation it answered
   alignas(64) int32_t dtype, K, N, jobs;   // the visit's block type, inputs, gate|up columns and jobs
   int32_t slot;                            // its layer's tuning slot (HybridPublish::slot)
+  int32_t down_dtype, down_N, I;           // down_dtype == 0: gate|up only; else whole-expert -> down in `out`
+  float situ_beta, situ_linear_beta;
   // The GPU's, once it has waited for a visit: its generation and how long it waited for the CPU's answer
   // (0: the answer was there; kHybridWaitedLate: late or refused), for the CPU's online take (HybridPool::tune).
   alignas(64) volatile uint32_t waited_gen, waited_ns;

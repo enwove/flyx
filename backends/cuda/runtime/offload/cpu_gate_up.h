@@ -50,6 +50,9 @@ struct CpuGateUpJob {
 // Weight rows [c0, c1) of the expert against every input row.  isa: the widest instruction set to use (scalar, AVX2,
 // or AVX-512 with VNNI); every one gives the same bits, the scalar form's.
 void cpu_gate_up(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa);
+// Exact SiTU/SwiGLU (situ_exact::situ) on one gate|up row of length 2*I followed by k_moe_stage_q8<false> rounding into
+// I int8 values and I/32 float32 group scales (bit-identical to GPU moe_situ=exact + moe_stage_q8).
+void cpu_situ_exact_stage_q8(const float* gu, int I, float beta, float linear_beta, int8_t* x_q8, float* x_dx);
 // The widest instruction set cpu_gate_up can use here: avx512 when the CPU and the OS have AVX-512 F, BW and VNNI.
 CpuIsa cpu_gate_up_isa();
 
