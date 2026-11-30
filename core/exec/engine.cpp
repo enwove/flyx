@@ -406,6 +406,7 @@ bool Engine::round_refused(int rc, std::string* err) {
 bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err) {
   // Prefill passes run whole multiples of the backend's alignment (numerics.md: K).
   prefill_align_ = std::max(1, int(api_->prefill_align(bm_)));
+  unmerged_chunk_ = 0;  // passes widen again (widen_prefill) from this attempt's own size
   int chunk = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : auto_prefill_chunk();
   if (prefill_cap_ > 0) chunk = std::min(chunk, prefill_cap_);
   prefill_chunk_ = std::max(prefill_align_, chunk / prefill_align_ * prefill_align_);

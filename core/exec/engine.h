@@ -291,6 +291,9 @@ class Engine {
   int prefill_align() const { return prefill_align_; }
   // Rows per prefill pass: the option, as a multiple of prefill_align().
   int prefill_chunk() const { return prefill_chunk_; }
+  // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
+  // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
+  int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
   int prefill_end(int pos, int tokens, int next_cut) const;
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left

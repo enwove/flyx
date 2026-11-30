@@ -249,7 +249,10 @@ FreshPasses Generation::fresh_passes() const {
   FreshPasses fresh;
   for (int32_t at : req_.checkpoints)  // a fresh request's last cut: its passes restart there (prefill())
     if (at > 0 && at < n_ && !vision::inside_media_span(req_.media_spans, at)) fresh.cut = std::max(fresh.cut, int(at));
-  const int chunk = e_->prefill_chunk();
+  // On the load's own grid (prefill_base): passes joined wider keep its last pass of a round's rows or fewer, so a
+  // fresh prefill ends in a long pass, or not, as at the load's size (a 2,049-token prompt in passes of 1,024 joined to
+  // 4,096: a pass of 2,048 rows and the last row's round; on the joined grid it was one pass of 2,049).
+  const int chunk = e_->prefill_base();
   if (e_->prefill_align() == 1 && chunk > FLYX_MAX_ROWS) fresh.last = fresh.cut + (n_ - 1 - fresh.cut) / chunk * chunk;
   return fresh;
 }

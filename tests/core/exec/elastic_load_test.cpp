@@ -116,6 +116,7 @@ bool g_fault_under_reserve = false, g_faulted = false;
 // leaves on the device besides (a backend whose way back is not exact; a change down takes them off).
 int g_fail_seqs_on_move = 0, g_seq_failures = 0;
 uint64_t g_sticky_bytes = 0, g_weights_extra = 0;
+std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -438,6 +439,7 @@ int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, co
     g_err = "prefill: cudaGetLastError(): unknown error";
     return g_prefill_rc ? g_prefill_rc : -1;
   }
+  g_pass_rows.push_back(n);
   const int rc = g_backend->prefill(p, s, tokens, n, g);
   if (rc) g_err = g_backend->last_error();
   return rc;
@@ -503,6 +505,7 @@ void reset_hooks() {
   g_prefill_rc = 0;
   g_fail_seqs_on_move = g_seq_failures = 0;
   g_sticky_bytes = g_weights_extra = 0;
+  g_pass_rows.clear();
 }
 
 void set_vram(uint64_t total, uint64_t free, uint64_t reserve_floor = 0) {
@@ -858,6 +861,18 @@ int main(int argc, char** argv) {
             "mapped passes never absorb 1-to-16-row tails");
       check(e.prefill_end(0, 3000, 1032) == 1024 && e.prefill_end(0, 3000, 2000) == 2048,
             "checkpoint cuts retain their original arithmetic at either side of a chunk boundary");
+      // A prompt whose last 1 to 16 rows the load's 1,024-row passes leave to a round's bits keeps them so in the
+      // joined passes (Generation::fresh_passes on the load's grid): 2,049 tokens ran as one pass of 2,049 rows before.
+      for (const int n : {2049, 2064, 2065, 1030}) {
+        g_pass_rows.clear();
+        tokens(e, n);
+        const int tail = n % 1024, last = tail > 0 && tail <= FLYX_MAX_ROWS ? tail : n;
+        int sum = 0;
+        std::string passes;
+        for (int r : g_pass_rows) sum += r, passes += " " + std::to_string(r);
+        check(!g_pass_rows.empty() && g_pass_rows.back() == last && sum == n,
+              "mapped passes joined to 4,096 rows, a " + std::to_string(n) + "-token prompt: passes" + passes);
+      }
     }
     constexpr int rows[] = {4096, 2048, 1024, 1024, 2048, 3072, 3072};
     constexpr int opens[] = {1, 1, 4, 1, 3, 1, 2};
