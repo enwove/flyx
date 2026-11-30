@@ -47,6 +47,8 @@ class BusBill {
   std::vector<Visit> visits(const Pass& ps, size_t begin, size_t end) const;
   void mark(flyx_seq* s);
   void charge(flyx_seq* s, flyx_bus_class kind, int represents = 1);
+  bool decoding() const { return launches_ != 0; }
+  void finish_copy_transition(flyx_seq* s);
   void end_decode();
   void publish(bool verbose);
  private:

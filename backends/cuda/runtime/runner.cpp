@@ -1402,6 +1402,9 @@ void copy_for(flyx_seq* s, int strata, int rows, int anchor, bool allow_prefill_
         throw std::logic_error("cuda: a round would read a cache past its staging");
   const bool shared = s->uses_shared_prefill();
   const bool want_dev = copy_only && (allow_prefill_pool || !shared);
+  // A pooled copy can move once on entry to decode. Sampling ordinary layer visits misses that transfer.
+  const bool meter = s->bus_bill && s->bus_bill->decoding() && s->copy_pooled && s->copy_dev != want_dev;
+  if (meter) s->bus_bill->mark(s);
   if (shared) {
     auto* m = const_cast<flyx_bmodel*>(s->m);
     std::unique_lock<std::mutex> lock(m->prefill_mu, std::defer_lock);
@@ -1425,6 +1428,7 @@ void copy_for(flyx_seq* s, int strata, int rows, int anchor, bool allow_prefill_
   } else {
     s->copy_home(want_dev);
   }
+  if (meter) s->bus_bill->finish_copy_transition(s);
   s->copy_written(s->position);
   if (!copy_only) s->staged(int(std::min<long long>(reach, s->cap)));
 }
