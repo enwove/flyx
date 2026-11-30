@@ -62,7 +62,7 @@ BusBill::~BusBill() {
     std::lock_guard lock(mutex_);
     stop_ = true;
   }
-  cv_.notify_one();
+  cv_.notify_all();
   if (poll_.joinable()) poll_.join();
   std::lock_guard lock(requests_mu);
   --requests;
@@ -96,16 +96,60 @@ BusBill::Stamp BusBill::read_locked() {
 }
 
 BusBill::Stamp BusBill::read() {
+  const auto begin = Clock::now();
   std::lock_guard lock(mutex_);
   const bool first = last_.time == Clock::time_point{};
   const Stamp stamp = read_locked();
-  if (first && counters_.valid && (counters_.narrow[0] || counters_.narrow[1])) {
-    poll_ = std::thread([this] {
-      std::unique_lock lock(mutex_);
-      while (!cv_.wait_for(lock, std::chrono::milliseconds(4), [this] { return stop_; })) read_locked();
-    });
+  const double took = std::chrono::duration<double>(Clock::now() - begin).count();
+  ++caller_reads_;
+  caller_read_s_ += took;
+  caller_read_max_s_ = std::max(caller_read_max_s_, took);
+  if (first && counters_.valid) {
+    // 32-bit counters turn in 67 ms at PCIe 5.0 x16's top rate: read them four times as often, and not more often
+    // than needed (each read is a driver call the GPU's firmware answers, beside the decoding threads).
+    if (counters_.narrow[0] || counters_.narrow[1])
+      period_us_ = std::clamp<int64_t>(int64_t(4294967296.0 / counters_.max_bytes_s * 1e6 / 4), 1000,
+                                       int64_t(kPollMaxMs) * 1000);
+    poll_ = std::thread([this] { sample_loop(); });
   }
   return stamp;
+}
+
+void BusBill::sample_loop() {
+  std::unique_lock lock(mutex_);
+  const auto ready = [this] { return stop_ || edge_ != Edge::none; };
+  while (!stop_) {
+    if (period_us_) cv_.wait_for(lock, std::chrono::microseconds(period_us_), ready);
+    else cv_.wait(lock, ready);
+    if (stop_) break;
+    const Stamp stamp = read_locked();
+    ++sampler_reads_;
+    if (edge_ == Edge::start) {
+      reference_ = stamp;
+      window_open_ = true;
+    } else if (edge_ == Edge::end && window_open_) {
+      add(bill_.reference, reference_, stamp);
+      bill_.reference_rounds += 4;
+      window_open_ = false;
+    }
+    edge_ = Edge::none;
+  }
+}
+
+void BusBill::request(Edge edge) {
+  {
+    std::lock_guard lock(mutex_);
+    if (!poll_.joinable()) return;  // no valid counters: no reference
+    if (edge_ != Edge::none) {
+      // The sampler has not read the last edge yet (a stalled thread): this window is lost, not shortened.
+      edge_ = Edge::none;
+      window_open_ = false;
+      ++dropped_windows_;
+      return;
+    }
+    edge_ = edge;
+  }
+  cv_.notify_all();
 }
 
 bool BusBill::launch(bool fixed) {
@@ -147,11 +191,9 @@ void BusBill::committed(int position, int tokens) {
   ++bill_.rounds;
   // Sample four consecutive completion intervals, then hold four out. The estimates
   // predict the separately measured full decode window, including the held-out rounds.
-  if (bill_.rounds % 8 == 2) reference_ = read();
-  if (bill_.rounds % 8 == 6) {
-    add(bill_.reference, reference_, read());
-    bill_.reference_rounds += 4;
-  }
+  // The sampler thread reads both edges: the next round's launch never waits for the counters.
+  if (bill_.rounds % 8 == 2) request(Edge::start);
+  if (bill_.rounds % 8 == 6) request(Edge::end);
   bill_.tokens += tokens;
   if (pending_.empty()) return;
   const auto& g = *pending_.front();
@@ -201,7 +243,9 @@ std::vector<BusBill::Visit> BusBill::visits(const Pass& ps, size_t begin, size_t
   return selected;
 }
 void BusBill::mark(flyx_seq* s) {
+  const auto begin = Clock::now();
   fence(s);
+  fence_s_ += std::chrono::duration<double>(Clock::now() - begin).count();
   phase_ = read();
 }
 void BusBill::add(flyx_bus_interval& interval, const Stamp& first, const Stamp& last) {
@@ -210,7 +254,9 @@ void BusBill::add(flyx_bus_interval& interval, const Stamp& first, const Stamp& 
   interval.tx_bytes += last.bytes[1] - first.bytes[1];
 }
 void BusBill::charge(flyx_seq* s, flyx_bus_class kind, int represents) {
+  const auto begin = Clock::now();
   fence(s);
+  fence_s_ += std::chrono::duration<double>(Clock::now() - begin).count();
   const Stamp stamp = read();
   flyx_bus_interval v{};
   add(v, phase_, stamp);
@@ -266,6 +312,12 @@ void BusBill::finish_copy_transition(flyx_seq* s) {
 }
 
 void BusBill::end_decode() {
+  {
+    std::lock_guard lock(mutex_);
+    if (edge_ != Edge::none) ++dropped_windows_;  // an edge past the decode window would take maintenance in
+    edge_ = Edge::none;
+    window_open_ = false;
+  }
   if (launches_) {
     add(bill_.decode, decode_, read());
     const double end = cpu_seconds();
@@ -315,6 +367,11 @@ void BusBill::publish(bool verbose) {
   std::fprintf(stderr, "flyx-cuda: bus bill reference_rounds=%llu reference_RX=%llu reference_TX=%llu\n",
                (unsigned long long)bill_.reference_rounds, (unsigned long long)bill_.reference.rx_bytes,
                (unsigned long long)bill_.reference.tx_bytes);
+  std::fprintf(stderr, "flyx-cuda: bus bill counter reads: %llu on the decoding thread (%.3f ms, longest %.3f ms), %llu "
+                       "by the sampler (period %.1f ms), %llu reference windows dropped; fences %.3f ms\n",
+               (unsigned long long)caller_reads_, 1000 * caller_read_s_, 1000 * caller_read_max_s_,
+               (unsigned long long)sampler_reads_, period_us_ / 1000.0, (unsigned long long)dropped_windows_,
+               1000 * fence_s_);
   std::fprintf(stderr, "flyx-cuda: bus bill copy_transition_RX=%llu TX=%llu seconds=%.7f reference_transition_RX=%llu TX=%llu\n",
                (unsigned long long)bill_.copy_transitions.rx_bytes, (unsigned long long)bill_.copy_transitions.tx_bytes,
                bill_.copy_transitions.seconds, (unsigned long long)bill_.reference_transitions.rx_bytes,
