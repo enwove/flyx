@@ -463,16 +463,11 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
   }
 }
 
-// The prefill buffers all sessions share, for passes of up to `rows` rows: a
-// wider plan replaces them; sessions only borrow them during a pass.  Allocated
-// from one VMM slab when the driver supports VMM so tiered strata pools can
-// share the same physical memory during decode.
-int ensure_prefill_rows(flyx_bmodel* m, int rows) {
-  std::lock_guard<std::mutex> lock(m->prefill_mu);
-  if (!m->prefill_plans.empty()) rows = std::max(rows, *m->prefill_plans.rbegin());
-  // Wider: always.  Narrower: only over VMM, whose slab sessions map by its handles (a strata pool keeps the old one
-  // alive while it holds it); without it the buffers stay as wide as the widest plan lowered (one allocation).
-  if (rows == m->prefill_rows || (rows < m->prefill_rows && !m->prefill_slab)) return 0;
+namespace {
+
+// The shared prefill buffers made anew for `rows` rows (the old ones released first: their room is the new ones');
+// throws as the allocations do, leaving none.
+void make_prefill_rows(flyx_bmodel* m, int rows) {
   try {
     if (m->prefill_ev) CK(cudaEventSynchronize(m->prefill_ev));
     // Any session that mapped the previous VMM slab retains its own shared_ptr to the old handles.
@@ -529,17 +524,43 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
       }
     if (has_vision) reserve_prefill_inputs(m, rows, rows);
     CK(cudaDeviceSynchronize());  // zero before any session's stream uses them: those do not wait for this one
-  } catch (const std::exception& e) {
+  } catch (...) {
     prefill_vmm_free(m);
     for (void* q : m->prefill_allocs) cudaFree(q);
     m->prefill_allocs.clear();
     m->prefill_bytes = 0;
     m->prefill_bufs = {};
     m->prefill_rows = 0;
+    throw;
+  }
+  m->prefill_rows = rows;
+}
+
+}  // namespace
+
+// The prefill buffers all sessions share, for passes of up to `rows` rows: a
+// wider plan replaces them; sessions only borrow them during a pass.  Allocated
+// from one VMM slab when the driver supports VMM so tiered strata pools can
+// share the same physical memory during decode.
+int ensure_prefill_rows(flyx_bmodel* m, int rows) {
+  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  if (!m->prefill_plans.empty()) rows = std::max(rows, *m->prefill_plans.rbegin());
+  // Wider: always.  Narrower: only over VMM, whose slab sessions map by its handles (a strata pool keeps the old one
+  // alive while it holds it); without it the buffers stay as wide as the widest plan lowered (one allocation).
+  if (rows == m->prefill_rows || (rows < m->prefill_rows && !m->prefill_slab)) return 0;
+  const int had = m->prefill_rows;
+  try {
+    make_prefill_rows(m, rows);
+  } catch (const std::exception& e) {
+    // Refused: the buffers the plans alive had, made again where they were (a request plan's width refused while
+    // serving left none, and the next prefill read a null buffer); none where even those find no room now.
+    if (had > 0 && had != rows) try {
+        make_prefill_rows(m, had);
+      } catch (const std::exception&) {
+      }
     const bool oom = dynamic_cast<const OutOfDeviceMemory*>(&e) != nullptr;
     return (oom ? fail_oom : fail)(std::string("prefill buffers: ") + e.what());
   }
-  m->prefill_rows = rows;
   return 0;
 }
 
