@@ -217,6 +217,18 @@ struct KernelOptions {
   bool side_loop_msg = true;  // side stream (with side_stream): the loop messages beside the sublayer's mix
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
+  // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched):
+  bool moe_stage_once = false;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and
+                                // the stage buffer sized for a whole pass of cold 8-bit inputs
+  bool moe_q8_fast = false;     // Q8_0 experts' prompt MMQ: 64x128x64 tiles, 3-stage cp.async, swizzled ldmatrix;
+                                // the weighted sums of the down pairs in float4
+  bool moe_w4a4_fast = false;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
+                                // sm_120a e2m1x2 conversions
+  // Prompt-pass fusion and launch options, each the same bits as without it:
+  bool prefill_proj_fuse = false;  // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
+                                   // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
+  bool attn_rb_stage = false;      // relative attention's prefill: a key tile's bias rows staged in shared memory
+  bool attn_kv_prefetch = false;   // ... FP8 caches: the next key tile's rows read during this tile's compute
 };
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
 // GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the
@@ -1859,11 +1871,12 @@ void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float
 //   apply: out [rows, H] = cur - tanh(forget) * cur + tanh(gain) * msg  (out may alias cur)
 //   apply_norm: fused prefill apply + downstream rmsnorm -> y (exact k_rmsnorm 512-thread sum order)
 void loop_ctrl_prep(const float* cur, const float* msg, int rows, int H, float* cat_out, cudaStream_t st);
+void loop_ctrl_prep_bf16(const float* cur, const float* msg, int rows, int H, bf16* cat_out, cudaStream_t st);
 void loop_ctrl_apply(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,
-                     int ld_forget, int rows, int H, float* out, cudaStream_t st);
+                     int ld_forget, int rows, int H, float* out, cudaStream_t st, bool fast = false);
 void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,
                           int ld_forget, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
-                          float* y, int ldy, cudaStream_t st);
+                          float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
 // A row-major matrix for a float32 dot product. Exactly one pointer is set on a bound weight.
 // b16 holds the high words when every float32 value in the matrix has a zero low word.
 struct RoundWeight {
@@ -1905,7 +1918,8 @@ struct ShortConvLayer {
 void shortconv_pass(const float* x, int ldx, const float* w, const float* dyn, float* win, size_t win_stride,
                     int in_sel, int next_sel, int skip, float* replay, size_t replay_stride, int replay_sel,
                     int ch_off, int ch_total, int C, int conv, int n_heads, const DevParams* P, int rows, float* out,
-                    int ldo, cudaStream_t st, bool accumulate = false, const float* res_src = nullptr);
+                    int ldo, cudaStream_t st, bool accumulate = false, const float* res_src = nullptr,
+                    bool fast = false);
 void shortconv_fold(const ShortConvLayer* layers, int n, size_t win_stride, size_t replay_stride, int in_sel,
                     int out_sel, int replay_sel, int channels, int conv, const DevParams* P, int rows,
                     const int* rows_dev, bool skip_if_noop, cudaStream_t st);
@@ -2124,7 +2138,7 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
 // the ones this GEMM would group (0: group them here).
 // Reduce unweighted GPU and CPU slots in the router's original order.
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
-                   bool accumulate, cudaStream_t st);
+                   bool accumulate, cudaStream_t st, bool fast = false);
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
               const bf16* act_bf16 = nullptr, int grouped = 0);
@@ -2242,9 +2256,17 @@ void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t*
                    ResidentRoutes resident = {});
 void moe_resident_ids(const int* ids, int* safe, int pairs, int hot, cudaStream_t st);
 
+// What a MoE stage buffer (MoeScratch's aliased q8_a / bf16_a / a4 views) holds of one projection's inputs, whole:
+// nothing, the FP4 planes (moe_quant_a4), the bf16 rows, or the 8-bit rows without or with their 16-value sums.
+enum class MoeStaged : int { none = 0, a4, bf16, q8, q8_mins };
 // For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
 struct BankRange {
   int first = -1, count = 0;
+  // Option moe_stage_once: the caller's record of what the stage buffer holds of this projection's inputs, shared by
+  // the bank calls of one projection of one layer, which all read the same rows (gate|up the normed rows, down the
+  // activations).  A call that takes its rows in one chunk stages nothing when an earlier call left them whole in the
+  // form it reads; every staging updates the record.  null: each call stages its own (the same values either way).
+  MoeStaged* staged = nullptr;
 };
 struct BankDispatch {
   BankRange range;

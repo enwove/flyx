@@ -304,6 +304,65 @@ __global__ void k_moe_weighted_sum(const float* down_buf, const float* ew, int t
   *dst = accumulate ? (*dst + total) : total;
 }
 
+__global__ void __launch_bounds__(256)
+    k_moe_weighted_sum_vec4(const float* down_buf, const float* ew, int top_k, int H4, float* out, int ld_out4,
+                            int accumulate) {
+  pdl_trigger();
+  pdl_wait();
+  __shared__ float s_w[kMoeRouteMaxTopK];
+  const int r = blockIdx.y;
+  if (threadIdx.x < top_k) s_w[threadIdx.x] = ew[size_t(r) * top_k + threadIdx.x];
+  __syncthreads();
+  const int n4 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n4 >= H4) return;
+  float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
+  const float4* base = reinterpret_cast<const float4*>(down_buf) + size_t(r) * top_k * H4 + n4;
+  for (int k = 0; k < top_k; ++k) {
+    const float wk = s_w[k];
+    const float4 v = base[size_t(k) * H4];
+    total.x = __fmaf_rn(wk, v.x, total.x);
+    total.y = __fmaf_rn(wk, v.y, total.y);
+    total.z = __fmaf_rn(wk, v.z, total.z);
+    total.w = __fmaf_rn(wk, v.w, total.w);
+  }
+  float4* dst = reinterpret_cast<float4*>(out) + size_t(r) * ld_out4 + n4;
+  if (accumulate) {
+    const float4 cur = *dst;
+    total.x += cur.x;
+    total.y += cur.y;
+    total.z += cur.z;
+    total.w += cur.w;
+  }
+  *dst = total;
+}
+
+// Whether the GGML block (packed) path launches its 8-bit staging and its weighted sum as programmatic dependents
+// (launch_dependent).  It pays under an NVFP4 expert file's q8 rounds (q8x: f78df819, A5's K1).  Elsewhere the early
+// launches sit resident, waiting, beside the large dp4a gate|up kernels and take their SM slots: UD-Q2_K_XL's plain
+// decoding lost 0.9% (IQ2_S's one-row gate|up +2.6%), so those launches stay plain there.  Either way the same bits.
+inline bool packed_pdl(const Launch& L) { return nvfp4_rounds_of(opts(L)) == kNvfp4RoundsQ8; }
+
+// The weighted sum of a chunk's down pairs: k_moe_weighted_sum, or (option moe_q8_fast, prompt passes) its float4
+// form, the same FMAs in the same order four columns a thread; pdl: as a programmatic dependent (packed_pdl).
+inline void launch_weighted_sum(const float* down_buf, const float* ew, int rows, int top_k, int H, float* out,
+                                int ld_out, bool accumulate, const Launch& L, bool pdl = true) {
+  const bool vec4 = opts(L).moe_q8_fast && !L.round_rows && top_k <= kMoeRouteMaxTopK && (H & 3) == 0 &&
+                    (ld_out & 3) == 0 &&
+                    ((reinterpret_cast<uintptr_t>(down_buf) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
+  const int acc = int(accumulate);
+  if (vec4) {
+    const int H4 = H >> 2;
+    const dim3 grid(ceil_div(H4, 256), rows);
+    if (pdl)
+      launch_dependent(k_moe_weighted_sum_vec4, grid, dim3(256), L, down_buf, ew, top_k, H4, out, ld_out >> 2, acc);
+    else k_moe_weighted_sum_vec4<<<grid, 256, 0, L.st>>>(down_buf, ew, top_k, H4, out, ld_out >> 2, acc);
+  } else {
+    const dim3 grid(ceil_div(H, 256), rows);
+    if (pdl) launch_dependent(k_moe_weighted_sum, grid, dim3(256), L, down_buf, ew, top_k, H, out, ld_out, acc);
+    else k_moe_weighted_sum<<<grid, 256, 0, L.st>>>(down_buf, ew, top_k, H, out, ld_out, acc);
+  }
+}
+
 // ---- Tensor Core NVFP4 MoE (mma_bf16 m16n8k16, exact e2m1 * e4m3 in bf16) -----------------
 // Unified bit-identical math across R=1 (DIRECT_R1), R=2..16, and R=256 (compacted 16-row tasks).
 template <int SPAN, bool FUSE_ACT, bool IS_DOWN, bool DIRECT_R1, int NW, int NT>
@@ -891,10 +950,22 @@ int nvfp4_chunk_rows(const Launch& L, int rows, int top_k, int K, size_t row_val
   return std::max(chunk, std::min(group, int(std::min<size_t>(staged, size_t(INT_MAX)))));
 }
 
+// Whether a call stages its chunk of rc of its `rows` rows in form `kind`, updating the caller's record (BankRange::
+// staged, option moe_stage_once; null: always).  A call that takes its rows in one chunk skips the staging when an
+// earlier bank call of the same projection left them whole in that form.  The stage buffer's views alias, so a
+// staging in any form, or of a part of the rows, leaves the record saying only that.
+bool stage_inputs(MoeStaged* staged, MoeStaged kind, int rc, int rows) {
+  if (!staged) return true;
+  const bool whole = rc == rows;
+  if (whole && *staged == kind) return false;
+  *staged = whole ? kind : MoeStaged::none;
+  return true;
+}
+
 template <int SPAN>
 int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                     float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
-                    const MoeScratch* sc, const Launch& L, int first) {
+                    const MoeScratch* sc, const Launch& L, int first, MoeStaged* staged = nullptr) {
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
   const bool has_sc = sc && sc->tasks && sc->n_tasks && sc->pairs && W.n_experts <= sc->max_experts &&
@@ -912,7 +983,7 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       const int mt = max_work_tiles(M, W.n_experts, kMoeA4Rows);
       group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, kMoeA4Rows, sc, st, first);
       grouped = rc == rows ? kMoeA4Rows : 0;
-      moe_quant_a4(x + size_t(r0) * ldx, ldx, rc, K, sc->a4, L);
+      if (stage_inputs(staged, MoeStaged::a4, rc, rows)) moe_quant_a4(x + size_t(r0) * ldx, ldx, rc, K, sc->a4, L);
       moe_w4a4(fuse_act, false, sc->a4, rc, W, fuse_act ? I : W.N, K, top_k, situ_beta, situ_linear_beta, fuse_act,
                out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L);
     }
@@ -954,7 +1025,8 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
     }
     const bf16* bf_a = nullptr;
     if (rc > 1 && sc && sc->bf16_a && sc->stage_elems >= size_t(rc) * size_t(K)) {
-      launch_dependent(k_moe_stage_bf16, dim3(rc), dim3(256), L, xc, ldx, K, sc->bf16_a);
+      if (stage_inputs(staged, MoeStaged::bf16, rc, rows))
+        launch_dependent(k_moe_stage_bf16, dim3(rc), dim3(256), L, xc, ldx, K, sc->bf16_a);
       bf_a = sc->bf16_a;
     }
     if (rc == 1) {
@@ -1001,7 +1073,8 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
 template <int SPAN>
 void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                        int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
-                       const Launch& L, const bf16* act_bf16, int grouped, int first, bool defer_reduce) {
+                       const Launch& L, const bf16* act_bf16, int grouped, int first, bool defer_reduce,
+                       MoeStaged* staged = nullptr) {
   cudaStream_t st = L.st;
   const bool has_down = sc && sc->down_buf && sc->tasks && sc->n_tasks && sc->pairs &&
                         W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
@@ -1025,11 +1098,12 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
       const int* ec = eidx + size_t(r0) * top_k;
       const int mt = max_work_tiles(M, W.n_experts, kMoeA4Rows);
       if (rc != rows || !tiles_serve(grouped, kMoeA4Rows, rc)) group_tasks(ec, M, W.n_experts, kMoeA4Rows, sc, st, first);
-      moe_quant_a4(act + size_t(r0) * top_k * ld_act, ld_act, M, K, sc->a4, L);
+      if (stage_inputs(staged, MoeStaged::a4, rc, rows))
+        moe_quant_a4(act + size_t(r0) * top_k * ld_act, ld_act, M, K, sc->a4, L);
       moe_w4a4(false, true, sc->a4, M, W, H, K, top_k, 0.f, 0.f, false, pairs_out(r0), H, sc, mt, L);
       if (!defer_reduce)
-        launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf,
-                         ew + size_t(r0) * top_k, top_k, H, out + size_t(r0) * ld_out, ld_out, int(accumulate));
+        launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
+                            accumulate, L);
     }
     return;
   }
@@ -1058,13 +1132,14 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
                          0.f, 0.f, pairs_out(r0), H);
       }
       if (!defer_reduce)
-        launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf,
-                         ew + size_t(r0) * top_k, top_k, H, out + size_t(r0) * ld_out, ld_out, int(accumulate));
+        launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
+                            accumulate, L);
       continue;
     }
     const bf16* bf_a = act_bf16;
     if (!bf_a && rc > 1 && sc->bf16_a && sc->stage_elems >= size_t(M) * size_t(K)) {
-      launch_dependent(k_moe_stage_bf16, dim3(M), dim3(256), L, ac, ld_act, K, sc->bf16_a);
+      if (stage_inputs(staged, MoeStaged::bf16, rc, rows))
+        launch_dependent(k_moe_stage_bf16, dim3(M), dim3(256), L, ac, ld_act, K, sc->bf16_a);
       bf_a = sc->bf16_a;
     }
     if (rc == 1) {
@@ -1079,8 +1154,8 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
                        0.f, pairs_out(r0), H);
     }
     if (!defer_reduce)
-      launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf,
-                       ew + size_t(r0) * top_k, top_k, H, out + size_t(r0) * ld_out, ld_out, int(accumulate));
+      launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
+                          accumulate, L);
   }
 }
 
@@ -1478,8 +1553,10 @@ void moe_stage_q8(const float* x, int ldx, int K, int rows, const MoeScratch& sc
   else k_moe_stage_q8<false><<<rows, 256, 0, st>>>(x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
 }
 
+// The packed path's 8-bit staging: a programmatic dependent where packed_pdl says it pays, else a plain launch.
 static void stage_q8_dependent(const float* x, int ldx, int K, int rows, const MoeScratch& sc, bool mins,
                                const Launch& L) {
+  if (!packed_pdl(L)) return moe_stage_q8(x, ldx, K, rows, sc, mins, L.st);
   if (mins) launch_dependent(k_moe_stage_q8<true>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
   else launch_dependent(k_moe_stage_q8<false>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
 }
@@ -1785,12 +1862,20 @@ void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int r
 }
 
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
-                   bool accumulate, cudaStream_t st) {
+                   bool accumulate, cudaStream_t st, bool fast) {
+  const bool vec4 = fast && top_k <= kMoeRouteMaxTopK && (hidden & 3) == 0 &&
+                    ((reinterpret_cast<uintptr_t>(slots) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
   for (int at = 0; at < rows;) {
     const int count = std::min(rows - at, kMaxGridY);
     const size_t first = size_t(at) * top_k;
-    k_moe_weighted_sum<<<dim3(ceil_div(hidden, 256), count), 256, 0, st>>>(
-        slots + first * hidden, weights + first, top_k, hidden, out + size_t(at) * hidden, hidden, int(accumulate));
+    if (vec4) {
+      const int H4 = hidden >> 2;
+      k_moe_weighted_sum_vec4<<<dim3(ceil_div(H4, 256), count), 256, 0, st>>>(
+          slots + first * hidden, weights + first, top_k, H4, out + size_t(at) * hidden, H4, int(accumulate));
+    } else {
+      k_moe_weighted_sum<<<dim3(ceil_div(hidden, 256), count), 256, 0, st>>>(
+          slots + first * hidden, weights + first, top_k, hidden, out + size_t(at) * hidden, hidden, int(accumulate));
+    }
     at += count;
   }
 }
@@ -1888,7 +1973,9 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       const int* ec = eidx + size_t(r0) * top_k;
       float* oc = act_bf16 ? nullptr : out + size_t(r0) * top_k * ld_out;
       const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->q8_capacity() >= size_t(rc) * size_t(K);
-      if (can_q8 && !q8_ready) stage_q8_dependent(xc, ldx, K, rc, *sc, ops->mins, L);
+      if (can_q8 && !q8_ready &&
+          stage_inputs(bank.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rc, rows))
+        stage_q8_dependent(xc, ldx, K, rc, *sc, ops->mins, L);
       const int M = rc * top_k;
       // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
       // rows: separately stored gate and up (Qwen4Exp) take it unfused.
@@ -1908,10 +1995,10 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
   if (W.q) {
     if (K % 128 == 0)
       return launch_nvfp4_gu<128>(x, ldx, W, eidx, rows, top_k, I, K, situ_beta, situ_linear_beta, fuse_act, out,
-                                  ld_out, sc, L, first);
+                                  ld_out, sc, L, first, bank.staged);
     if (K % 64 == 0)
       return launch_nvfp4_gu<64>(x, ldx, W, eidx, rows, top_k, I, K, situ_beta, situ_linear_beta, fuse_act, out,
-                                 ld_out, sc, L, first);
+                                 ld_out, sc, L, first, bank.staged);
     throw std::runtime_error("moe_gate_up: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
   }
   const bool tiled = rows > 1 && sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts &&
@@ -1977,7 +2064,8 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       float* oc = out + size_t(r0) * ld_out;
       const int M = rc * top_k;
       const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->q8_capacity() >= size_t(M) * size_t(K);
-      if (can_q8) stage_q8_dependent(ac, ld_act, K, M, *sc, ops->mins, L);
+      if (can_q8 && stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rc, rows))
+        stage_q8_dependent(ac, ld_act, K, M, *sc, ops->mins, L);
       const int mma = can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma) && has_sc) {
@@ -1996,18 +2084,17 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt,
                                        mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), L);
       if (wrote_buf && !dispatch.defer_reduce)
-        launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf, ewc, top_k, H, oc,
-                         ld_out, int(accumulate));
+        launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L, packed_pdl(L));
     }
     return;
   }
   if (W.q) {
     if (K % 128 == 0)
       launch_nvfp4_down<128>(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, act_bf16,
-                             grouped, first, dispatch.defer_reduce);
+                             grouped, first, dispatch.defer_reduce, dispatch.range.staged);
     else if (K % 64 == 0)
       launch_nvfp4_down<64>(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, act_bf16,
-                            grouped, first, dispatch.defer_reduce);
+                            grouped, first, dispatch.defer_reduce, dispatch.range.staged);
     else
       throw std::runtime_error("moe_down: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
     return;
@@ -2030,8 +2117,8 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
         act + size_t(r0) * top_k * ld_act, ld_act, W.w, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f,
         0.f, dispatch.defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf, H);
     if (!dispatch.defer_reduce)
-      k_moe_weighted_sum<<<dim3(ceil_div(H, 256), rc), 256, 0, st>>>(
-          sc->down_buf, ew + size_t(r0) * top_k, top_k, H, out + size_t(r0) * ld_out, ld_out, int(accumulate));
+      launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
+                          accumulate, L);
   }
 }
 
