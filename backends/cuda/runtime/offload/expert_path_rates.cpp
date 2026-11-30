@@ -155,9 +155,9 @@ std::string path_machine(const BackendOptions& o) {
                 unsigned(p.pciDeviceID), driver);
   s += part;
   s += cpu_brand();
-  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d|%d", cpu_path_threads(o), hybrid_threads(o), o.expert_simd,
-                int(o.expert_cpu_kernels) + 2 * int(o.expert_cpu_gpu_order), int(hybrid_isa(o)),
-                nvfp4_rounds_of(o.kernels));
+  // Every choice's rates are measured together, so the order and the rounds pick among them and stay out of the key.
+  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", cpu_path_threads(o), hybrid_threads(o), o.expert_simd,
+                int(o.expert_cpu_kernels), int(hybrid_isa(o)));
   return s + part;
 }
 
@@ -172,11 +172,16 @@ PathRates measure_rates(const BackendOptions& o) {
     const uint64_t v = rng();
     std::memcpy(plane.data() + i, &v, 8);
   }
-  r.cpu = measure_cpu_path(plane.data(), r.cpu_threads, cpu_isa_limit(o.expert_simd), o.expert_cpu_kernels,
-                           o.expert_cpu_gpu_order);
-  // The hybrid's NVFP4 kernel is the one its rounds pair it with (q8: 8-bit inputs; else the vector rounds' order).
-  r.exact = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o),
-                          nvfp4_rounds_of(o.kernels) == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4);
+  // Every choice's CPU-side rate (a chooser compares them from one probe); cpu and exact: the options' own.
+  const CpuIsa isa = cpu_isa_limit(o.expert_simd);
+  r.cpu_ggml = measure_cpu_path(plane.data(), r.cpu_threads, isa, o.expert_cpu_kernels, false);
+  r.cpu_gpu = o.expert_cpu_kernels ? measure_cpu_path(plane.data(), r.cpu_threads, isa, true, true) : r.cpu_ggml;
+  r.exact_vec = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
+  r.exact_q8 = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
+  r.cpu = o.expert_cpu_gpu_order && o.expert_cpu_kernels ? r.cpu_gpu : r.cpu_ggml;
+  // The hybrid's NVFP4 kernel is the one its rounds pair it with (q8: 8-bit inputs; vec: the vector rounds' order).
+  const int rounds = nvfp4_rounds_of(o.kernels);
+  r.exact = rounds == kNvfp4RoundsQ8 ? r.exact_q8 : rounds == kNvfp4RoundsVec ? r.exact_vec : 0;
   return r;
 }
 }  // namespace
@@ -222,6 +227,24 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   return r;
 }
 
+ExpertChoice expert_choice_of(const BackendOptions& o) {
+  ExpertChoice c;
+  const auto path = ExpertPath(std::clamp(o.expert_path, 0, 3));
+  c.path = path != ExpertPath::automatic ? path : o.expert_direct ? (o.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped)
+                                                                  : ExpertPath::cpu;
+  c.rounds = o.kernels.moe_nvfp4_rounds;
+  c.cpu_gpu_order = o.expert_cpu_gpu_order;
+  c.exact_situ = o.kernels.moe_situ == kSituExact;
+  return c;
+}
+
+void apply_expert_choice(const ExpertChoice& c, BackendOptions* o) {
+  o->expert_path = int(c.path);
+  o->kernels.moe_nvfp4_rounds = std::clamp(c.rounds, 0, 2);
+  o->expert_cpu_gpu_order = c.cpu_gpu_order;
+  o->kernels.moe_situ = c.exact_situ ? kSituExact : kSituFast;
+}
+
 void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why) {
   auto path = ExpertPath(std::clamp(o->expert_path, 0, 3));
   char reason[256] = "the option";
@@ -235,8 +258,10 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
     }
     const char* source = "";
     PathRates r = expert_path_rates(*o, &source);
-    // NVFP4 goes to the hybrid's CPU only where its rounds take the vector kernels or 8-bit inputs (vec, q8).
-    if (nvfp4_rounds_of(o->kernels) == kNvfp4RoundsMma) r.exact = 0;
+    // The options' own CPU-side rates: the CPU path's order; the hybrid's kernel for the rounds (none under mma).
+    const int rounds = nvfp4_rounds_of(o->kernels);
+    r.cpu = o->expert_cpu_gpu_order && o->expert_cpu_kernels ? r.cpu_gpu : r.cpu_ggml;
+    r.exact = rounds == kNvfp4RoundsQ8 ? r.exact_q8 : rounds == kNvfp4RoundsVec ? r.exact_vec : 0;
     path = choose_expert_path(r);
     double mapped, hybrid, cpu;
     expert_path_times(r, &mapped, &hybrid, &cpu);

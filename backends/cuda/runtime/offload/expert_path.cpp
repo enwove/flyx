@@ -13,7 +13,8 @@
 namespace flyx::cuda {
 namespace {
 // 1: the rates' method (64 MiB of pinned copies; 256 MiB of NVFP4 rows on the CPU path's and the hybrid's threads).
-constexpr unsigned kVersion = 2;  // 2: the CPU path's NVFP4 dot in ggml's arithmetic
+// 2: the CPU path's NVFP4 dot in ggml's arithmetic.  3: every choice's CPU-side rates (ggml and GPU order; vec and q8).
+constexpr unsigned kVersion = 3;
 constexpr const char* kMagic = "flyx expert path rates";
 }  // namespace
 
@@ -37,6 +38,40 @@ void expert_path_times(const PathRates& r, double* mapped, double* hybrid, doubl
     *hybrid = std::max(a * (1 - 2 * s / 3), b * 2 * s / 3);
     if (r.cpu > 0) *hybrid = std::max(*hybrid, 1 / r.cpu);  // the GPU's and the CPU's reads share the host's memory
   }
+}
+
+std::string expert_choice_options(const ExpertChoice& c) {
+  static const char* rounds[] = {"mma", "vec", "q8"};
+  std::string s = std::string("expert_path=") + expert_path_name(c.path);
+  s += std::string(",moe_nvfp4_rounds=") + rounds[std::clamp(c.rounds, 0, 2)];
+  s += c.cpu_gpu_order ? ",expert_cpu_order=gpu" : ",expert_cpu_order=ggml";
+  s += c.exact_situ ? ",moe_situ=exact" : ",moe_situ=fast";
+  return s;
+}
+
+bool expert_choice_placement_invariant(const ExpertChoice& c) {
+  return c.path != ExpertPath::cpu || (c.cpu_gpu_order && c.rounds == 2 && c.exact_situ);
+}
+
+std::string expert_choice_caveat(const ExpertChoice& c) {
+  std::string s;
+  auto add = [&](const char* text) { s += (s.empty() ? "" : "; ") + std::string(text); };
+  if (c.path == ExpertPath::hybrid && c.rounds == 0)
+    add("the hybrid hands no NVFP4 gate|up to the CPU under the tensor-core rounds (mma)");
+  if (c.cpu_gpu_order && c.path != ExpertPath::cpu) add("expert_cpu_order acts on the CPU path only");
+  if (c.exact_situ && c.rounds != 2) add("moe_situ=exact acts on 8-bit rounds only (GGML blocks, NVFP4 under q8)");
+  if (c.path == ExpertPath::cpu && c.cpu_gpu_order && !(c.rounds == 2 && c.exact_situ))
+    add("the GPU order equals the mapped path only under moe_nvfp4_rounds=q8 and moe_situ=exact");
+  return s;
+}
+
+double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c) {
+  PathRates v = r;
+  v.cpu = c.cpu_gpu_order ? r.cpu_gpu : r.cpu_ggml;
+  v.exact = c.rounds == 2 ? r.exact_q8 : c.rounds == 1 ? r.exact_vec : 0;
+  double mapped, hybrid, cpu;
+  expert_path_times(v, &mapped, &hybrid, &cpu);
+  return c.path == ExpertPath::cpu ? cpu : c.path == ExpertPath::hybrid ? hybrid : mapped;
 }
 
 ExpertPath choose_expert_path(const PathRates& r) {
@@ -85,9 +120,10 @@ std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint
 }
 
 std::string encode_path_rates(uint64_t key, const PathRates& r) {
-  char body[256];
-  std::snprintf(body, sizeof(body), "%s %u\nkey %016llx\nrates %.4f %.4f %.4f %d %d\n", kMagic, kVersion,
-                static_cast<unsigned long long>(key), r.link, r.cpu, r.exact, r.cpu_threads, r.hybrid_threads);
+  char body[320];
+  std::snprintf(body, sizeof(body), "%s %u\nkey %016llx\nrates %.4f %.4f %.4f %d %d\nchoices %.4f %.4f %.4f %.4f\n",
+                kMagic, kVersion, static_cast<unsigned long long>(key), r.link, r.cpu, r.exact, r.cpu_threads,
+                r.hybrid_threads, r.cpu_ggml, r.cpu_gpu, r.exact_vec, r.exact_q8);
   const std::string text = body;
   char sum[40];
   std::snprintf(sum, sizeof(sum), "sum %016llx\n",
@@ -106,9 +142,11 @@ bool decode_path_rates(const std::string& text, uint64_t key, PathRates* out) {
   unsigned version = 0;
   unsigned long long file_key = 0;
   PathRates r;
-  if (std::sscanf(body.c_str(), "flyx expert path rates %u\nkey %llx\nrates %lf %lf %lf %d %d", &version, &file_key,
-                  &r.link, &r.cpu, &r.exact, &r.cpu_threads, &r.hybrid_threads) != 7 ||
-      version != kVersion || file_key != key || !(r.link >= 0) || !(r.cpu >= 0) || !(r.exact >= 0))
+  if (std::sscanf(body.c_str(), "flyx expert path rates %u\nkey %llx\nrates %lf %lf %lf %d %d\nchoices %lf %lf %lf %lf",
+                  &version, &file_key, &r.link, &r.cpu, &r.exact, &r.cpu_threads, &r.hybrid_threads, &r.cpu_ggml,
+                  &r.cpu_gpu, &r.exact_vec, &r.exact_q8) != 11 ||
+      version != kVersion || file_key != key || !(r.link >= 0) || !(r.cpu >= 0) || !(r.exact >= 0) ||
+      !(r.cpu_ggml >= 0) || !(r.cpu_gpu >= 0) || !(r.exact_vec >= 0) || !(r.exact_q8 >= 0))
     return false;
   *out = r;
   return true;

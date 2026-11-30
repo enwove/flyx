@@ -60,6 +60,7 @@ int main() {
                 "expert path: the hybrid where its predicted cold reads beat the link by its margin");
     PathRates r;
     r.link = 27.25, r.cpu = 58.5, r.exact = 41.125, r.cpu_threads = 7, r.hybrid_threads = 6;
+    r.cpu_ggml = 58.5, r.cpu_gpu = 52.75, r.exact_vec = 41.125, r.exact_q8 = 47.5;
     const uint64_t key = cuda::expert_path_key("RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6");
     const std::string text = cuda::encode_path_rates(key, r);
     PathRates back, untouched;
@@ -67,11 +68,44 @@ int main() {
     broken[broken.find("58.5")] = '9';
     test::check(cuda::decode_path_rates(text, key, &back) && back.link == r.link && back.cpu == r.cpu &&
                     back.exact == r.exact && back.cpu_threads == 7 && back.hybrid_threads == 6 &&
+                    back.cpu_ggml == r.cpu_ggml && back.cpu_gpu == r.cpu_gpu && back.exact_vec == r.exact_vec &&
+                    back.exact_q8 == r.exact_q8 &&
                     !cuda::decode_path_rates(text, key + 1, &untouched) &&
                     !cuda::decode_path_rates(broken, key, &untouched) && untouched.link == 0 &&
                     cuda::expert_path_file("f", key) != cuda::expert_path_file("f", key + 1) &&
                     cuda::expert_path_folder("0").empty(),
                 "expert path rates: the file round-trips; another key or a broken checksum is not read");
+
+    // A chooser's view (expert_path.h ExpertChoice): the options that pin a choice, which choices give the same
+    // output at every placement, what a choice leaves out, and the predicted cold time from that choice's own rates.
+    using cuda::ExpertChoice;
+    const ExpertChoice mapped{}, cpu_ggml{ExpertPath::cpu, 0, false, false},
+        cpu_gpu{ExpertPath::cpu, 2, true, true}, cpu_half{ExpertPath::cpu, 2, true, false},
+        hyb_mma{ExpertPath::hybrid, 0, false, false}, hyb_q8{ExpertPath::hybrid, 2, false, false};
+    test::check(cuda::expert_choice_options(cpu_gpu) ==
+                        "expert_path=cpu,moe_nvfp4_rounds=q8,expert_cpu_order=gpu,moe_situ=exact" &&
+                    cuda::expert_choice_options(mapped) ==
+                        "expert_path=mapped,moe_nvfp4_rounds=mma,expert_cpu_order=ggml,moe_situ=fast",
+                "expert choice: the options that pin it");
+    test::check(cuda::expert_choice_placement_invariant(mapped) && cuda::expert_choice_placement_invariant(hyb_q8) &&
+                    cuda::expert_choice_placement_invariant(cpu_gpu) &&
+                    !cuda::expert_choice_placement_invariant(cpu_ggml) &&
+                    !cuda::expert_choice_placement_invariant(cpu_half),
+                "expert choice: placement-invariant output on the mapped path, the hybrid, and the CPU path only in "
+                "the GPU's order under q8 rounds and the exact SiTU");
+    test::check(cuda::expert_choice_caveat(mapped).empty() && cuda::expert_choice_caveat(cpu_gpu).empty() &&
+                    !cuda::expert_choice_caveat(hyb_mma).empty() && !cuda::expert_choice_caveat(cpu_half).empty(),
+                "expert choice: what a choice leaves out");
+    double m, h, c;
+    PathRates own = r;
+    own.cpu = r.cpu_ggml, own.exact = r.exact_q8;  // the hybrid under q8: its q8 kernel beside the CPU's reads
+    cuda::expert_path_times(own, &m, &h, &c);
+    test::check(cuda::expert_choice_seconds_per_byte(r, cpu_gpu) == 1 / r.cpu_gpu &&
+                    cuda::expert_choice_seconds_per_byte(r, cpu_ggml) == 1 / r.cpu_ggml &&
+                    cuda::expert_choice_seconds_per_byte(r, hyb_q8) == h &&
+                    cuda::expert_choice_seconds_per_byte(r, mapped) == 1 / r.link &&
+                    cuda::expert_choice_seconds_per_byte(r, hyb_mma) == 1 / r.link,
+                "expert choice: predicted cold time from the choice's own rates (the hybrid pairs nothing with mma)");
   }
   {
     cuda::ExpertOrder o(8);

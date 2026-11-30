@@ -92,6 +92,21 @@ by one), and no tuning run moves a canvas.
 
 Elastic load fixes target KV precision and the automatic Strata cutoff from the target-only budget before trying alternative drafter storage. Where a split of the experts leaves cold ones to the CPU, whose arithmetic is its own (`flyx_load_estimate::cpu_experts`), a drafter's load also keeps the expert split plain decoding fits from the target-only budget; a drafter the caller named that fits only beside fewer resident experts fails the load, naming the split plain decoding loads at and one both fit (`--gpu-experts N`). Sliding-window DFlash2 context K/V is binary16 even for a single drafter layer beside an FP8 target. Rotary positions stay logical when storage wraps. A rewind or restore that needs an overwritten window triggers recomputation.
 
+### NVFP4 offload choices
+
+Four options set how NVFP4 expert offload computes, each its own arithmetic contract (`ExpertChoice` in
+`backends/cuda/runtime/offload/expert_path.h` names one combination, `expert_choice_options` the options that pin it).
+Within one combination speculation never changes the output (Gate 4); between two the tokens change, except mapped
+against hybrid. A chooser can compare them from one rates probe (`PathRates`: the link, the CPU path's NVFP4 dot in
+both orders, the hybrid's NVFP4 kernel under the vector and the q8 rounds).
+
+| Option | Values | Contract | Output across placements |
+|---|---|---|---|
+| `expert_path` | `mapped`, `hybrid`, `cpu` (`auto` picks one at load) | mapped: the GPU computes every expert from host or device pages; hybrid: the mapped path with part of a round's host gate and up on the CPU, the GPU's bits (NVFP4 only under `vec` or `q8` rounds); cpu: the CPU computes the cold experts in its own order (below) | mapped, hybrid: the same at every placement; cpu: depends on the placement, except in the GPU's order under `q8` and `exact` |
+| `moe_nvfp4_rounds` | `mma` (default), `vec`, `q8` | NVFP4 experts in rounds and passes of 16 rows or fewer: bf16 inputs on the tensor cores; float32 inputs on the vector kernels (an order the hybrid's CPU reproduces); the GGML rounds' 8-bit inputs on the dp4a tile (an order the CPU reproduces with integer SIMD). Longer prompt passes keep the tensor cores | each the same at every placement on the mapped path |
+| `expert_cpu_order` | `ggml` (default), `gpu` | the CPU path's NVFP4 and Q8_0 dots: llama.cpp's CPU arithmetic on ggml's Q8_0 blocks; or the q8 rounds' order on the GPU's 8-bit groups | ggml: depends on the placement, the same on every x86 instruction set; gpu: the mapped path's under `q8` and `exact` |
+| `moe_situ` | `fast` (default), `exact` | the 8-bit rounds' activation: `tanhf` and `__expf`; or `situ_exact.h`'s rounded binary32 sequence, which a CPU reproduces (within 8 ulp of float64) | either, the same at every placement on the mapped path |
+
 ## Rules that keep the bits
 
 1. **Fixed reduction order.** K partitions, split counts and block sizes

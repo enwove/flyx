@@ -23,13 +23,40 @@ struct BackendOptions;
 enum class ExpertPath { automatic = 0, mapped = 1, hybrid = 2, cpu = 3 };
 const char* expert_path_name(ExpertPath path);
 
-// A machine's rates, GB/s of expert bytes (0: not measured).
+// A machine's rates, GB/s of expert bytes (0: not measured), every choice's from one probe.
 struct PathRates {
   double link = 0;   // pinned host memory to the device
-  double cpu = 0;    // the CPU path's NVFP4 dots (its kernels, one input row) on cpu_threads over host memory
-  double exact = 0;  // the hybrid's exact NVFP4 gate|up (cpu_gate_up, one row) on hybrid_threads
+  double cpu = 0;    // the CPU path's NVFP4 dots (its kernels, one input row) on cpu_threads over host memory, in the
+                     // order the options give (cpu_ggml or cpu_gpu)
+  double exact = 0;  // the hybrid's exact NVFP4 gate|up (cpu_gate_up, one row) on hybrid_threads, for the options'
+                     // rounds (exact_vec or exact_q8; 0 under the tensor-core rounds, which it cannot pair with)
+  double cpu_ggml = 0, cpu_gpu = 0;    // the CPU path's NVFP4 dot in ggml's order, and in the GPU's q8 order
+  double exact_vec = 0, exact_q8 = 0;  // the hybrid's NVFP4 gate|up under the vector and the q8 rounds
   int cpu_threads = 0, hybrid_threads = 0;
 };
+
+// One choice of NVFP4 offload arithmetic (weight-offload.md, numerics.md), what a chooser picks per request
+// (unified-planner A3): where the cold experts compute, the NVFP4 rounds' kernels, the CPU path's order and the 8-bit
+// rounds' SiTU.  Each combination is its own arithmetic contract: spec == plain holds within one; tokens change between
+// two except mapped against hybrid (the hybrid gives the GPU's bits).  Switching rounds or SiTU rebuilds the rounds'
+// graphs; switching the path also moves the placement (the CPU path ranks residents its own way).
+struct ExpertChoice {
+  ExpertPath path = ExpertPath::mapped;  // mapped, hybrid or cpu (not automatic)
+  int rounds = 0;                        // moe_nvfp4_rounds: 0 mma (tensor cores), 1 vec, 2 q8 (kNvfp4Rounds*)
+  bool cpu_gpu_order = false;            // expert_cpu_order=gpu (the CPU path only)
+  bool exact_situ = false;               // moe_situ=exact (the 8-bit rounds' kernels only)
+};
+// The backend options that pin c (comma-separated, for --backend-opt or a /v1/load field).
+std::string expert_choice_options(const ExpertChoice& c);
+// Whether c's output is the same at every placement of the resident experts: the mapped path and the hybrid always
+// (the GPU's bits); the CPU path in the GPU's q8 order under the q8 rounds and the exact SiTU.
+bool expert_choice_placement_invariant(const ExpertChoice& c);
+// What c leaves out ("" if nothing): the hybrid hands no NVFP4 gate|up to the CPU under the tensor-core rounds; the GPU
+// order is the CPU path's; the exact SiTU acts only on 8-bit rounds (GGML blocks, NVFP4 under q8).
+std::string expert_choice_caveat(const ExpertChoice& c);
+// The predicted seconds per byte of a round's cold experts under c, from the rates (expert_path_times with c's own
+// CPU-side rates); infinity where a rate it needs is not measured.
+double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c);
 
 // The CPU path where its dots read host memory at kCpuPathRatio of the link's rate or more.  It does better than its
 // rate says: its cold dots overlap the GPU's resident work instead of stalling it, and its placement by routes leaves
@@ -65,6 +92,11 @@ bool decode_path_rates(const std::string& text, uint64_t key, PathRates* r);
 // This machine's rates: in memory after the first look this process, else the cache's file, else measured and written
 // there (expert_path_rates.cpp; needs the device).  source: "cached", "measured" or "kept" (this process's).
 PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr);
+
+// o's choice, and o set to c (expert_path, moe_nvfp4_rounds, expert_cpu_order, moe_situ): the same as the options
+// expert_choice_options(c) give (expert_path_rates.cpp).
+ExpertChoice expert_choice_of(const BackendOptions& o);
+void apply_expert_choice(const ExpertChoice& c, BackendOptions* o);
 
 // o's path: expert_path, or with auto (neither expert_direct nor expert_hybrid given) the choice above where the
 // model's offload is NVFP4 expert offload over mapped pages; it sets expert_direct and expert_hybrid.  why: what was
