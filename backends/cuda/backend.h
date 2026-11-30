@@ -1361,6 +1361,8 @@ struct flyx_seq {
   std::vector<flyx::cuda::PageDrainLayer> page_drain_host;
   void* pageable_alloc_raw(size_t bytes);
   void flush_page_prefill(int start, int n);
+  // The same for one cache (kv index `idx`), where it is pageable: a layer-major pass's attention after each sub-pass.
+  void flush_page_layer(int idx, int start, int n);
   void drain_page_host(unsigned long long seq, int pos, int n_tokens);
   void reload_page_ring(int pos);
   // True when an exact (non-strata-only) round reaches past any pageable layer's rounded device_positions:

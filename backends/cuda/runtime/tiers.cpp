@@ -1528,12 +1528,16 @@ void flyx_seq::release_prefill_pool() {
 }
 
 void flyx_seq::flush_page_prefill(int start, int n) {
-  if (page_layers.empty() || n <= 0) return;
-  for (int idx : page_layers) {
+  for (int idx : page_layers) flush_page_layer(idx, start, n);
+}
+
+void flyx_seq::flush_page_layer(int idx, int start, int n) {
+  if (n <= 0 || std::find(page_layers.begin(), page_layers.end(), idx) == page_layers.end()) return;
+  {
     const KvBuf& b = kv[size_t(idx)];
     const int lo = std::max(b.device_positions, start);
     const int hi = start + n;
-    if (lo >= hi) continue;
+    if (lo >= hi) return;
     const int base = b.page_ring_base;
     const int tail = b.page_ring - base;
     for (int p = lo; p < hi;) {

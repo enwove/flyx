@@ -485,9 +485,9 @@ class ExpertNodeHold {
 // own position (s->position and s->P moved to it), with its slot of the buffers a node leaves to the next and its own
 // AttnRes counters.  A streamed layer's weights are leased and an offloaded MoE's cold experts staged once a node.
 // The attentions' stagings are ordered node by node, a node's sub-passes in turn, each item copying ahead what was
-// written before its own sub-pass.  A session with pageable K/V, whose tail ring a pass flushes to host memory once
-// it ends, runs the sub-passes one after the other instead, each flushed after it (the passes of sub_rows rows it
-// would have run).
+// written before its own sub-pass.  A session with pageable K/V (whose GPU tail ring holds a sub-pass's rows) moves
+// each pageable cache's rows of a sub-pass to host memory right after its attention's sub-pass, and stages in turn on
+// the pass's stream (no copy ahead: the next sub-pass's staging reads host memory the flush before it wrote).
 void forward_layer_major(const Pass& ps) {
   auto* s = ps.s;
   const flyx_bmodel* m = s->m;
@@ -536,15 +536,13 @@ void forward_layer_major(const Pass& ps) {
     s->P = lm.params + j;
   };
   const size_t nodes = ps.p->nodes.size();
-  if (!s->page_layers.empty()) {
-    for (int j = 0; j < subs; ++j) {
-      at(j);
-      forward_nodes(sub[size_t(j)], 0, nodes, 0);
-      s->flush_page_prefill(s->position, sub[size_t(j)].rows);
-    }
-    if (ps.pages_flushed) *ps.pages_flushed = true;
-    return;
-  }
+  const bool pageable = !s->page_layers.empty();
+  auto kv_of = [&](size_t i) {
+    if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i]) return -1;
+    if (const auto* a = std::get_if<AttnBlock>(ps.p->block[i])) return a->kv;
+    if (const auto* r = std::get_if<RelAttnBlock>(ps.p->block[i])) return r->kv;
+    return -1;
+  };
   cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(s->st, &cs));
   const bool prof = s->profile && cs == cudaStreamCaptureStatusNone;
@@ -559,11 +557,8 @@ void forward_layer_major(const Pass& ps) {
   // stage_kv at each sub-pass's position and rows; a prefill reads no copy).
   std::vector<flyx_seq::StageItem> staged;
   int parity = 0;
-  for (size_t i = 0; i < nodes; ++i) {
-    if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i]) continue;
-    int kv_idx = -1;
-    if (const auto* a = std::get_if<AttnBlock>(ps.p->block[i])) kv_idx = a->kv;
-    else if (const auto* r = std::get_if<RelAttnBlock>(ps.p->block[i])) kv_idx = r->kv;
+  for (size_t i = 0; i < nodes && !pageable; ++i) {
+    const int kv_idx = kv_of(i);
     if (kv_idx < 0) continue;
     const KvBuf& kb = s->kv[size_t(kv_idx)];
     if (!kb.vk) continue;
@@ -599,6 +594,7 @@ void forward_layer_major(const Pass& ps) {
         (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
     // The head of the pass's last row: the last sub-pass's.
     const bool last_only = nd.kind == FLYX_NODE_RUN && blk && nd.arg0 && std::holds_alternative<HeadBlock>(*blk);
+    const int flushed_kv = pageable ? kv_of(i) : -1;
     auto run_subs = [&] {
       ExpertNodeHold hold(sub.front(), nd, blk);
       for (int j = last_only ? subs - 1 : 0; j < subs; ++j) {
@@ -606,6 +602,7 @@ void forward_layer_major(const Pass& ps) {
         Pass& cur = sub[size_t(j)];
         if (!takes_pending) flush_pending_post_conv(cur, true);
         ps.p->impl[i]->fn(cur, nd, blk);
+        if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
       }
     };
     if (s->m->offload && nd.kind == FLYX_NODE_RUN && s->m->offload->wraps_node(size_t(nd.block))) {
@@ -630,6 +627,7 @@ void forward_layer_major(const Pass& ps) {
   s->P = P0;
   if (expert_work) CK(cudaStreamWaitEvent(st, s->expert_side.join, 0));
   s->stage_end(st);
+  if (pageable && ps.pages_flushed) *ps.pages_flushed = true;
   if (!prof) return;
   CK(cudaEventSynchronize(s->prof_ev[nodes]));
   for (size_t i = 0; i < nodes; ++i) {

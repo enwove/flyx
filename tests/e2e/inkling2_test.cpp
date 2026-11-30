@@ -1701,7 +1701,8 @@ void test_cpu_experts_prompt_split(const std::filesystem::path& path, const std:
 // bits a pass of any length gives it: the prompt's last logits after one layer-major pass of 300 rows (5 sub-passes
 // of 60), and after two (200 rows, then 100), equal those after passes of 64 rows, and so do the greedy tokens, with
 // every expert on the GPU, with cold experts mapped, on the CPU path, with the K/V in host memory read through staging
-// windows (the copies ahead of a sub-pass hold what the sub-passes before it wrote), fused and generic, plain and with
+// windows (the copies ahead of a sub-pass hold what the sub-passes before it wrote) or pageable (each sub-pass's rows
+// moved to host memory after its attention), fused and generic, plain and with
 // DSpark (its taps and context a sub-pass at a time).  The pass's buffers take less than a plain pass of as many rows.
 void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& base) {
   TinySpec wide = base;  // the mapped path's planes span VMM pages (test_mapped_experts)
@@ -1718,6 +1719,7 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
     const char* what;
     std::string opts;
     bool host_kv;
+    std::string kv_method = "exact";
   };
   const Place places[] = {{"every expert on the GPU", "", false},
                           {"cold experts mapped", ",gpu_experts=4", false},
@@ -1725,7 +1727,10 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
                           // passes of 64 stage the cold experts a bank an expert, the layer-major pass them all at once
                           {"cold experts on the CPU path, banks of one expert",
                            ",expert_path=cpu,gpu_experts=4,expert_bank_experts=1", false},
-                          {"K/V in host memory, staging windows", ",gpu_experts=4,stage_window=64", true}};
+                          {"K/V in host memory, staging windows", ",gpu_experts=4,stage_window=64", true},
+                          // pageable host K/V (WDDM's overflow): each sub-pass's rows to host memory after its attention
+                          {"K/V in pageable host memory", ",gpu_experts=4,stage_window=64,pageable_kv=on,"
+                           "strata_denom=8,strata_least=1", true, "strata"}};
   for (const Place& place : places)
     for (const std::string fusion : {",fusion=0", ",fusion=1"})
       for (const bool drafted : {false, true}) {
@@ -1740,6 +1745,7 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
             o.kv_gpu = 0;
             o.kv_ram = 256ll << 20;
           }
+          o.kv_method = place.kv_method;
           if (drafted) {
             o.speculative = true;
             o.drafter = "dspark";
