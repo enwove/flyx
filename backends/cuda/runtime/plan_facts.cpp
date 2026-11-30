@@ -68,6 +68,9 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
   HybridPool* pool = o ? o->hybrid() : nullptr;
   try {
     if (plan) {
+      // Whole pairs (gate|up, the SiTU and down on the CPU from the mapped planes) need K4's down in the q8 order and a
+      // combine of the CPU's outputs: not in this build.
+      if (plan->hybrid_mode > 1) return fail("plan_apply: this build's hybrid hands the CPU gate|up only");
       if (!pool || !pool->restart(plan->hybrid_start, plan->hybrid_cap))
         return fail("plan_apply: this load has no online hybrid take to restart");
       m->plan_epoch.store(plan->epoch, std::memory_order_relaxed);
@@ -83,6 +86,8 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
       out->hybrid_high = s.high;
       out->hybrid_visits = s.visits;
       out->hybrid_plain_rounds = s.plain_rounds;
+      out->hybrid_mode = 1;
+      out->hybrid_modes = 1 << 1;
     }
     return 0;
   } catch (const std::exception& e) {

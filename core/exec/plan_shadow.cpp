@@ -346,7 +346,7 @@ void PlanShadow::apply_live(const flyx_backend_api* api, flyx_bmodel* bm, Begin*
   if (pick < 0 || pick == applied_) return;
   const plan::LiveAction a = plan::live_action(in_, candidates_[size_t(pick)]);
   if (!a.live) return;
-  const flyx_cold_plan p{a.hybrid_start, a.hybrid_cap, epoch_ + 1};
+  const flyx_cold_plan p{a.hybrid_start, a.hybrid_cap, 1, 0, epoch_ + 1};
   flyx_cold_state st{};
   if (api->plan_apply(bm, &p, &st) != 0) {
     b->live_why = std::string("plan_apply: ") + api->last_error();
@@ -524,7 +524,7 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     j["live"] = {{"applied", r.applied.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(r.applied)},
                  {"why_not", r.live_why.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(r.live_why)},
                  {"backend_epoch", r.cold.epoch},
-                 {"hybrid", {{"tuned", r.cold.tuned != 0}, {"cap", r.cold.hybrid_cap},
+                 {"hybrid", {{"tuned", r.cold.tuned != 0}, {"mode", r.cold.hybrid_mode}, {"cap", r.cold.hybrid_cap},
                              {"ceiling", r.cold.hybrid_ceiling}, {"low", r.cold.hybrid_low},
                              {"high", r.cold.hybrid_high}, {"visits", r.cold.hybrid_visits},
                              {"plain_rounds", r.cold.hybrid_plain_rounds}}}};

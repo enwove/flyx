@@ -1067,6 +1067,8 @@ typedef struct {
 typedef struct {
   int32_t hybrid_start;  /* every slot's share at the restart (0..255, of a visit's host candidates) */
   int32_t hybrid_cap;    /* the take's ceiling (0..255) */
+  int32_t hybrid_mode;   /* what a share hands the CPU: 1 gate|up, 2 whole pairs (gate|up, SiTU and down) */
+  int32_t pad0;
   uint64_t epoch;        /* the engine's plan epoch, reported back in flyx_cold_state */
 } flyx_cold_plan;
 
@@ -1078,6 +1080,8 @@ typedef struct {
   int32_t hybrid_cap, hybrid_ceiling;  /* the take's cap now and its ceiling (-1: no hybrid) */
   int32_t hybrid_low, hybrid_high;     /* the lowest and highest share a slot took since the last restart */
   uint64_t hybrid_visits, hybrid_plain_rounds;  /* since the last restart */
+  int32_t hybrid_mode;                 /* flyx_cold_plan::hybrid_mode's numbering (0: no hybrid) */
+  int32_t hybrid_modes;                /* the modes this load can take, bit m for mode m */
 } flyx_cold_state;
 
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */
