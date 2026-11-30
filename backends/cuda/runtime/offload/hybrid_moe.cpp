@@ -3,6 +3,9 @@
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/split_round.h"
 
+#include <array>
+#include <optional>
+
 namespace flyx::cuda {
 namespace {
 void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, const MoeScratch& scratch, float* out,
@@ -108,15 +111,102 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
   begin_down();
   moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st);
 }
+// The host side of one chunk of a visit once its routes and inputs are in host memory (ws.ids, ws.input): the cold
+// pairs' rows into ws.cpu_slots, and the counters.  The launching thread runs it for the visits it waits on itself, the
+// driver (cold_driver.h) for a split round's, in the same order and arithmetic.  Under ws.mutex.
+void cold_rows(ColdWorkspace& ws, const MoeBlock& f, int rows, bool vec, bool round, ExpertTimes* t) {
+  const int H = f.hidden, I = f.inter, K = f.top_k;
+  ws.cold.clear();
+  for (int slot = 0; slot < rows * K; ++slot) {
+    const int e = ws.ids[slot];
+    if (e < 0 || e >= f.n_experts) throw std::runtime_error("invalid MoE router expert ID");
+    if (e >= f.cold_gu->first) ws.cold.push_back(slot);
+  }
+  if (t) {
+    t->pairs += rows * K;
+    t->cold += ws.cold.size();
+    t->bytes += ws.cold.size() * (f.cold_gu->stride * f.cold_gu->rows + f.cold_down->stride * f.cold_down->rows);
+  }
+  // A round's routed and cold pairs, counted always: the plan chooser reads them (plan_facts).
+  if (round) {
+    ws.stats.decode_slots += rows * K;
+    ws.stats.decode_cold += ws.cold.size();
+  }
+  if (ws.stats.verbose) {
+    ++ws.stats.chunks;
+    ws.stats.slots += size_t(rows) * K;
+    ws.stats.cpu_pairs += ws.cold.size();
+  }
+  if (ws.cold.empty()) return;
+  auto start = ws.stats.verbose || t || round ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
+  int last_row = -1;
+  for (int slot : ws.cold) {
+    const int row = slot / K;
+    if (row != last_row) {
+      if (f.cold_gu->quant_dot)
+        f.cold_gu->quantize(ws.input + size_t(row) * H, ws.gu_q8.data() + size_t(row) * (H / 32));
+      else
+        f.cold_gu->prepare(ws.input + size_t(row) * H, vec);
+    }
+    last_row = row;
+  }
+  // Group identical weight reads while preserving the router's slot order in the output.
+  if (rows > 1) std::sort(ws.cold.begin(), ws.cold.end(), [&](int a, int b) { return ws.ids[a] < ws.ids[b]; });
+  std::array<int, ColdShape::chunk * kMoeRouteMaxTopK + 1> starts;
+  int groups = 0;
+  for (int i = 0; i < int(ws.cold.size()); ++i)
+    if (!i || ws.ids[ws.cold[i]] != ws.ids[ws.cold[i - 1]]) starts[groups++] = i;
+  starts[groups] = int(ws.cold.size());
+  const ColdMatrix::Groups group{ws.ids, ws.cold.data(), starts.data(), groups, K};
+  auto prepare_down = [&](int slot) {
+    float* x = ws.act.data() + size_t(slot) * I;
+    if (f.cold_down->quant_dot)
+      f.cold_down->quantize(x, ws.down_q8.data() + size_t(slot) * (I / 32));
+    else
+      f.cold_down->prepare(x, vec);
+  };
+  if (ws.cold_pool) {
+    cold_visit(*ws.cold_pool, {f.cold_gu.get(), f.cold_down.get(), group, f.situ_beta, f.situ_linear_beta, ws.input,
+                               ws.gu_q8.data(), ws.act.data(), ws.down_q8.data(), ws.cpu_slots, prepare_down});
+  } else {
+    f.cold_gu->project(ws.pool, group, true, f.situ_beta, f.situ_linear_beta, ws.input, ws.gu_q8.data(),
+                       ws.act.data());
+    for (int slot : ws.cold) prepare_down(slot);
+    f.cold_down->project(ws.pool, group, false, 0.f, 0.f, ws.act.data(), ws.down_q8.data(), ws.cpu_slots);
+  }
+  if (rows > 1) std::sort(ws.cold.begin(), ws.cold.end());
+  if (ws.stats.verbose || t || round) {  // a round's always (the plan chooser's cold milliseconds)
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    ws.stats.cpu_seconds += dt;
+    if (round) {
+      ws.stats.decode_cpu += dt;
+      ws.stats.decode_bytes +=
+          ws.cold.size() * (f.cold_gu->stride * f.cold_gu->rows + f.cold_down->stride * f.cold_down->rows);
+    }
+    if (t) t->cpu += dt * 1e6;
+  }
+}
 }  // namespace
 
-void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate, bool fused) {
+void cold_visit_host(ColdWorkspace& ws, const ColdDriver::Visit& v, double waited) {
+  std::lock_guard lock(ws.mutex);
+  ++ws.stats.visits;
+  if (ws.stats.verbose) {
+    ++ws.stats.decode_visits;
+    ws.stats.route_seconds += waited;
+    ws.stats.decode_handoff += waited;
+  }
+  cold_rows(ws, *v.block, v.rows, v.vec, true, nullptr);
+}
+
+void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate, bool fused,
+                    bool defer) {
   if (ps.split) {
     ps.split->defer_experts(ps, f, out, accumulate, fused);
     return;
   }
   auto& ws = *ps.s->m->offload->experts();
-  std::lock_guard lock(ws.mutex);
   const Launch& L = ps.v.L;
   const auto& b = ps.v.b;
   int H = f.hidden, I = f.inter, K = f.top_k;
@@ -126,6 +216,29 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
   // they are ggml's Q8_0 blocks: ColdMatrix::quantize).  The CPU computes only rounds and the passes that compute as
   // rounds; longer prompt passes stage their cold experts to the GPU.
   const bool vec = nvfp4_rounds_of(opts(L)) == kNvfp4RoundsVec;
+  // Every prompt pass of more than FLYX_MAX_ROWS rows stages its cold experts to the GPU's prompt kernels, so its
+  // rows have the bits they have in any other such pass (numerics class K: the CPU's own arithmetic would be another
+  // pass's); expert_prefill_min only chooses for the passes of fewer rows, which give no row K's bits anyway.
+  const int configured = ps.s->m->opt.expert_prefill_min;
+  const int min_rows = std::min(configured < 0 ? 1 + (f.n_experts - 1) / K : configured, FLYX_MAX_ROWS + 1);
+  const bool stage = !ps.round && ws.staging.stream() && sc && sc->chunk_rows >= 3 && ps.rows >= std::max(2, min_rows);
+  const auto placement = ws.placements.find(f.cold_gu.get());
+  const bool mapped_chunk = placement != ws.placements.end() && !stage && ps.rows <= ColdShape::chunk;
+  const bool direct = mapped_chunk && ws.mapped_ids && ws.mapped_input && ps.rows * K <= 128;
+  const bool ticketed = direct && ws.mapped_ticket;
+  // expert_cpu_handoff: the sum is queued now and waits on the GPU for the host's word (not with profile timing,
+  // whose events sit between the parts).
+  const bool handoff_sum = ticketed && ws.mapped_published && ws.mapped_output && !ws.stats.profile;
+  // A split round's visit with its sum queued: its host side goes to the driver, and the launch goes on.
+  const bool deferred = defer && ps.round && handoff_sum && ws.driver;
+  // The GPU side of visits (the owner's fence, the tickets, the shared host-mapped buffers they fill), in queue order;
+  // a visit this thread computes itself first waits for the driver's (the host buffers are one set).
+  std::unique_lock submit(ws.submit_mutex);
+  std::unique_lock<std::mutex> lock;
+  if (!deferred) {
+    if (ws.driver) ws.driver->drain();
+    lock = std::unique_lock(ws.mutex);
+  }
   // One sequence orders successive visits on its own stream. Fence the former owner when ownership changes.
   if (ws.owner_sequence != ps.s || ws.owner != L.st) {
     if (ws.owner_sequence) CK(cudaEventRecord(ws.ready, ws.owner));
@@ -135,21 +248,8 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
   }
   auto* t = ws.stats.profile ? &ws.stats.times[{&f, ps.round}] : nullptr;
   try {
-    // Every prompt pass of more than FLYX_MAX_ROWS rows stages its cold experts to the GPU's prompt kernels, so its
-    // rows have the bits they have in any other such pass (numerics class K: the CPU's own arithmetic would be another
-    // pass's); expert_prefill_min only chooses for the passes of fewer rows, which give no row K's bits anyway.
-    const int configured = ps.s->m->opt.expert_prefill_min;
-    const int min_rows = std::min(configured < 0 ? 1 + (f.n_experts - 1) / K : configured, FLYX_MAX_ROWS + 1);
-    const bool stage =
-        !ps.round && ws.staging.stream() && sc && sc->chunk_rows >= 3 && ps.rows >= std::max(2, min_rows);
-    auto placement = ws.placements.find(f.cold_gu.get());
-    const bool mapped_chunk = placement != ws.placements.end() && !stage && ps.rows <= ColdShape::chunk;
-    const bool direct = mapped_chunk && ws.mapped_ids && ws.mapped_input && ps.rows * K <= 128;
-    const bool ticketed = direct && ws.mapped_ticket;
     const auto generation = ticketed ? ++ws.next_ticket : 0;
-    // expert_cpu_handoff: the sum is queued now and waits on the GPU for the host's word (not with profile timing,
-    // whose events sit between the parts).
-    const bool queued = ticketed && ws.mapped_published && ws.mapped_output && !t;
+    const bool queued = handoff_sum;
     if (placement != ws.placements.end() || stage) {
       auto* map = placement == ws.placements.end() ? nullptr : &placement->second;
       moe_place_ids(b.moe_idx, ps.rows * K, f.n_experts, map ? map->slots : nullptr,
@@ -166,15 +266,19 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
       ++t->visits;
       t->rows += ps.rows;
     }
-    ++ws.stats.visits;
-    if (ws.stats.verbose && ps.round) ++ws.stats.decode_visits;
+    if (!deferred) {  // the driver counts its own visits
+      ++ws.stats.visits;
+      if (ws.stats.verbose && ps.round) ++ws.stats.decode_visits;
+    }
     for (int base = 0; base < ps.rows; base += ColdShape::chunk) {
       int rows = std::min(ColdShape::chunk, ps.rows - base);
       auto* ids = b.moe_idx + size_t(base) * K;
       float* input = b.h + size_t(base) * H;
       auto start = ws.stats.verbose || t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      HostHandoff handoff(L.st, ws.handoff, ids, ws.ids, size_t(rows) * K, input, ws.input, size_t(rows) * H, direct,
-                          ticketed ? ws.ticket : nullptr, generation, queued);
+      std::optional<HostHandoff> handoff;
+      if (!deferred)
+        handoff.emplace(L.st, ws.handoff, ids, ws.ids, size_t(rows) * K, input, ws.input, size_t(rows) * H, direct,
+                        ticketed ? ws.ticket : nullptr, generation, queued);
       if (t) CK(cudaEventRecord(ws.timer[0], L.st));
       if (f.gate_up.n_experts) {
         if (!mapped_chunk) moe_resident_ids(ids, ws.resident_ids, rows * K, f.gate_up.n_experts, L.st);
@@ -200,96 +304,34 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
       if (queued)
         moe_sum_mapped(ws.gpu_slots, ws.mapped_output, ids, f.cold_gu->first, b.moe_w + size_t(base) * K, rows, K, H,
                        out + size_t(base) * H, accumulate, L.st, ws.mapped_published, generation);
+      if (deferred) {
+        // The visit's GPU side is queued (a round's rows are one chunk): submit WDDM's buffered work, and hand the
+        // host side to the driver, which writes the word its sum waits for.
+        const auto status = cudaStreamQuery(L.st);
+        if (status != cudaErrorNotReady) CK(status);
+        ws.driver->post({&f, ps.s, L.st, rows, generation, vec});
+        continue;
+      }
       if (t) CK(cudaEventRecord(ws.timer[1], L.st));
-      handoff.wait();
+      handoff->wait();
       if (ws.stats.verbose || t) {
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         ws.stats.route_seconds += dt;
         if (ps.round) ws.stats.decode_handoff += dt;
         if (t) t->handoff += dt * 1e6;
       }
-      ws.cold.clear();
-      for (int slot = 0; slot < rows * K; ++slot) {
-        const int e = ws.ids[slot];
-        if (e < 0 || e >= f.n_experts) throw std::runtime_error("invalid MoE router expert ID");
-        if (e >= f.cold_gu->first) ws.cold.push_back(slot);
-      }
-      if (t) {
-        t->pairs += rows * K;
-        t->cold += ws.cold.size();
-        t->bytes += ws.cold.size() * (f.cold_gu->stride * f.cold_gu->rows + f.cold_down->stride * f.cold_down->rows);
-      }
-      // A round's routed and cold pairs, counted always: the plan chooser reads them (plan_facts).
-      if (ps.round) {
-        ws.stats.decode_slots += rows * K;
-        ws.stats.decode_cold += ws.cold.size();
-      }
-      if (ws.stats.verbose) {
-        ++ws.stats.chunks;
-        ws.stats.slots += size_t(rows) * K;
-        ws.stats.cpu_pairs += ws.cold.size();
-      }
-      if (!ws.cold.empty()) {
-        if (ws.stats.verbose || t || ps.round) start = std::chrono::steady_clock::now();
-        int last_row = -1;
-        for (int slot : ws.cold) {
-          const int row = slot / K;
-          if (row != last_row) {
-            if (f.cold_gu->quant_dot)
-              f.cold_gu->quantize(ws.input + size_t(row) * H, ws.gu_q8.data() + size_t(row) * (H / 32));
-            else
-              f.cold_gu->prepare(ws.input + size_t(row) * H, vec);
-          }
-          last_row = row;
+      cold_rows(ws, f, rows, vec, ps.round, t);
+      if (t && !ws.cold.empty()) CK(cudaEventRecord(ws.timer[2], L.st));
+      for (size_t i = 0; !ws.mapped_output && i < ws.cold.size();) {
+        int slot = ws.cold[i++];
+        size_t count = 1;
+        while (i < ws.cold.size() && size_t(ws.cold[i]) == slot + count) {
+          ++i;
+          ++count;
         }
-        // Group identical weight reads while preserving the router's slot order in the output.
-        if (rows > 1) std::sort(ws.cold.begin(), ws.cold.end(), [&](int a, int b) { return ws.ids[a] < ws.ids[b]; });
-        std::array<int, ColdShape::chunk * kMoeRouteMaxTopK + 1> starts;
-        int groups = 0;
-        for (int i = 0; i < int(ws.cold.size()); ++i)
-          if (!i || ws.ids[ws.cold[i]] != ws.ids[ws.cold[i - 1]]) starts[groups++] = i;
-        starts[groups] = int(ws.cold.size());
-        const ColdMatrix::Groups group{ws.ids, ws.cold.data(), starts.data(), groups, K};
-        auto prepare_down = [&](int slot) {
-          float* x = ws.act.data() + size_t(slot) * I;
-          if (f.cold_down->quant_dot)
-            f.cold_down->quantize(x, ws.down_q8.data() + size_t(slot) * (I / 32));
-          else
-            f.cold_down->prepare(x, vec);
-        };
-        if (ws.cold_pool) {
-          cold_visit(*ws.cold_pool, {f.cold_gu.get(), f.cold_down.get(), group, f.situ_beta, f.situ_linear_beta,
-                                     ws.input, ws.gu_q8.data(), ws.act.data(), ws.down_q8.data(), ws.cpu_slots,
-                                     prepare_down});
-        } else {
-          f.cold_gu->project(ws.pool, group, true, f.situ_beta, f.situ_linear_beta, ws.input, ws.gu_q8.data(),
-                             ws.act.data());
-          for (int slot : ws.cold) prepare_down(slot);
-          f.cold_down->project(ws.pool, group, false, 0.f, 0.f, ws.act.data(), ws.down_q8.data(), ws.cpu_slots);
-        }
-        if (rows > 1) std::sort(ws.cold.begin(), ws.cold.end());
-        if (ws.stats.verbose || t || ps.round) {  // a round's always (the plan chooser's cold milliseconds)
-          const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-          ws.stats.cpu_seconds += dt;
-          if (ps.round) {
-            ws.stats.decode_cpu += dt;
-            ws.stats.decode_bytes +=
-                ws.cold.size() * (f.cold_gu->stride * f.cold_gu->rows + f.cold_down->stride * f.cold_down->rows);
-          }
-          if (t) t->cpu += dt * 1e6;
-        }
-        if (t) CK(cudaEventRecord(ws.timer[2], L.st));
-        for (size_t i = 0; !ws.mapped_output && i < ws.cold.size();) {
-          int slot = ws.cold[i++];
-          size_t count = 1;
-          while (i < ws.cold.size() && size_t(ws.cold[i]) == slot + count) {
-            ++i;
-            ++count;
-          }
-          const size_t offset = size_t(slot) * H;
-          CK(cudaMemcpyAsync(ws.gpu_slots + offset, ws.cpu_slots + offset, count * H * sizeof(float),
-                             cudaMemcpyHostToDevice, L.st));
-        }
+        const size_t offset = size_t(slot) * H;
+        CK(cudaMemcpyAsync(ws.gpu_slots + offset, ws.cpu_slots + offset, count * H * sizeof(float),
+                           cudaMemcpyHostToDevice, L.st));
       }
       if (t) CK(cudaEventRecord(ws.timer[3], L.st));
       if (queued)
@@ -313,7 +355,9 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
       }
     }
   } catch (...) {
-    // A queued sum waits for its word: release it (its values no longer matter) before waiting for the stream.
+    // The driver's visits first (their words in order), then this visit's: a queued sum waits for its word (its
+    // values no longer matter) before the stream can be waited for.
+    if (deferred && ws.driver) ws.driver->drain();
     if (ws.published) std::atomic_ref<uint32_t>(*ws.published).store(ws.next_ticket, std::memory_order_release);
     if (ws.staging.stream()) cudaStreamSynchronize(ws.staging.stream());
     cudaStreamSynchronize(L.st);  // any queued DMA must end before a second session can own the staging buffers

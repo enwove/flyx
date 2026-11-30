@@ -28,6 +28,9 @@ class OffloadRuntime {
   void maintain(flyx_bmodel* m);
   void finish_prompt(cudaStream_t stream);
   void request_boundary(bool begin, cudaStream_t stream);
+  // A failure in the host side of sequence's round visits (expert_cpu_driver, cold_driver.h) since the last call:
+  // thrown here, once.
+  void take_cold_error(const flyx_seq* sequence);
   // The hybrid cold experts' workers (mapped experts with option expert_hybrid): null without them.
   HybridPool* hybrid() const;
   bool has_hybrid_down() const;
