@@ -846,6 +846,10 @@ bool fetch_model(const std::string& model, const std::vector<std::string>& draft
   const flyx::GgufPeek own = want_mtp ? gguf_header(out->model, allow_path) : flyx::GgufPeek{};
   const int own_mtp = own.valid ? own.mtp_layers : -1;  // -1: not a GGUF, or not asked
   if (own_mtp > 0) out->drafter_sources.push_back({"mtp", "model file", std::nullopt});
+  // A file packed with its drafters (flyx pack): they are the model's, and no drafter is looked for beside it (one
+  // found would count as named and keep the file's recommended drafter out), nor a projector when it bundles one.
+  const flyx::PackedPeek packed = flyx::packed_peek(out->model, allow_path);
+  for (const std::string& kind : packed.drafters) out->drafter_sources.push_back({kind, "model file", std::nullopt});
   const auto clean_hub = [](const std::string& s) {
     const auto u = strip_single_quotes(s);
     return u && !u->empty() ? *u : s;
@@ -879,10 +883,10 @@ bool fetch_model(const std::string& model, const std::vector<std::string>& draft
   bool has_dspark = false;  // named: none other is taken
   for (const auto& ds : out->drafter_sources) has_dspark = has_dspark || ds.kind == "dspark";
   const bool local = repo.id.empty();
-  const bool need_mmproj = !local && want_vision && out->mmproj.empty();
+  const bool need_mmproj = !local && want_vision && out->mmproj.empty() && !packed.projector;
   const bool need_mtp = !local && want_mtp && own_mtp == 0 &&
       std::none_of(out->drafter_sources.begin(), out->drafter_sources.end(), [](const auto& ds) { return ds.kind == "mtp"; });
-  const bool need_dspark = want_dspark && !has_dspark;
+  const bool need_dspark = want_dspark && !has_dspark && !packed.packed;
   std::vector<HubGguf> ggufs;
   if (need_mmproj || need_mtp || need_dspark)
     ggufs = local ? dspark_beside(out->model, allow_path) : hub_ggufs(repo, allow_path);

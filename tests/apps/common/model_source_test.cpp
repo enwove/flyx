@@ -154,6 +154,22 @@ int main(int argc, char** argv) {
         "fetch_model attaches the repository's default DSpark file" + (ok ? "" : ": " + err));
   ok = fetched(repo + ":Q4_K_M", {}, false, &f, &err);
   check(ok && f.drafters.empty(), "not when it is not wanted (" + std::string(ok ? "" : err) + ")");
+  {  // a repository of packed files (flyx pack) beside a DSpark file: a tier takes none beside it, one found would
+     // count as named and keep the file's recommended drafter out
+    const std::string commit(40, 'c');
+    const fs::path cached = tmp / "cache" / "models--acme--Ink-Tiny-flyx";
+    fs::create_directories(cached / "refs");
+    std::ofstream(cached / "refs" / "main", std::ios::binary) << commit;
+    const fs::path snap = cached / "snapshots" / commit;
+    fixture("dspark-tiny-q8.gguf", snap / "dspark-Ink-Tiny-Q8_0.gguf");
+    flyx::ModelFile gguf;
+    check(gguf.open(from_path(model), &err) &&
+              flyx::modelfile::write_packed(gguf, {}, from_path(snap / "Ink-Tiny-Q4_K_M.flyx"), &err),
+          "the model packed: " + err);
+    ok = fetched("acme/Ink-Tiny-flyx:Q4_K_M", {}, true, &f, &err);
+    check(ok && fs::path(to_path(f.model)).filename() == "Ink-Tiny-Q4_K_M.flyx" && f.drafters.empty(),
+          "a packed file: no DSpark drafter taken beside it" + (ok ? "" : ": " + err));
+  }
   const std::string plain = cached_repo("Ink-Plain-GGUF", {{"dspark-Ink-Tiny-Q8_0.gguf", 0}});
   ok = fetched(plain + ":Q4_K_M", {}, true, &f, &err);
   bool said = false;
