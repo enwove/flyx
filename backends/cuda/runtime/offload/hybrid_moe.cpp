@@ -181,17 +181,18 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
         t->cold += ws.cold.size();
         t->bytes += ws.cold.size() * (f.cold_gu->stride * f.cold_gu->rows + f.cold_down->stride * f.cold_down->rows);
       }
+      // A round's routed and cold pairs, counted always: the plan chooser reads them (plan_facts).
+      if (ps.round) {
+        ws.stats.decode_slots += rows * K;
+        ws.stats.decode_cold += ws.cold.size();
+      }
       if (ws.stats.verbose) {
-        if (ps.round) {
-          ws.stats.decode_slots += rows * K;
-          ws.stats.decode_cold += ws.cold.size();
-        }
         ++ws.stats.chunks;
         ws.stats.slots += size_t(rows) * K;
         ws.stats.cpu_pairs += ws.cold.size();
       }
       if (!ws.cold.empty()) {
-        if (ws.stats.verbose || t) start = std::chrono::steady_clock::now();
+        if (ws.stats.verbose || t || ps.round) start = std::chrono::steady_clock::now();
         int last_row = -1;
         for (int slot : ws.cold) {
           const int row = slot / K;
@@ -229,7 +230,7 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
           f.cold_down->project(ws.pool, group, false, 0.f, 0.f, ws.act.data(), ws.down_q8.data(), ws.cpu_slots);
         }
         if (rows > 1) std::sort(ws.cold.begin(), ws.cold.end());
-        if (ws.stats.verbose || t) {
+        if (ws.stats.verbose || t || ps.round) {  // a round's always (the plan chooser's cold milliseconds)
           const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
           ws.stats.cpu_seconds += dt;
           if (ps.round) {
