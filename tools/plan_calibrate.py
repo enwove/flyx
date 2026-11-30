@@ -38,6 +38,7 @@ def new_calibration():
     c = dict(DEFAULTS)
     c["machine"] = 0
     c["pass_ms"] = [0.0, 0.0, 0.0, 0.0]
+    c["pass_row_extra_ms"] = [0.0, 0.0, 0.0, 0.0]
     c["switch_ms"] = [[0.0] * 4 for _ in range(4)]
     c["measured_rounds"] = [0, 0, 0, 0]
     return c
@@ -56,6 +57,8 @@ def decode_calibration(text):
             c["machine"] = int(f[1], 16)
         elif f[0] == "pass_ms":
             c["pass_ms"] = [float(v) for v in f[1:5]]
+        elif f[0] == "pass_row_extra_ms":
+            c["pass_row_extra_ms"] = [float(v) for v in f[1:5]]
         elif f[0] == "switch_ms":
             c["switch_ms"][int(f[1])][int(f[2])] = float(f[3])
         elif f[0] == "measured_rounds":
@@ -72,6 +75,8 @@ def encode_calibration(c):
     for k in SCALARS:
         s += "%s %.6g\n" % (k, c[k])
     s += "pass_ms %s\n" % " ".join("%.6g" % v for v in c["pass_ms"])
+    if any(c.get("pass_row_extra_ms", [0, 0, 0, 0])):
+        s += "pass_row_extra_ms %s\n" % " ".join("%.6g" % v for v in c["pass_row_extra_ms"])
     for path in range(4):
         if c["measured_rounds"][path]:
             s += "measured_rounds %d %d\n" % (path, c["measured_rounds"][path])
@@ -127,8 +132,9 @@ def modelled_prompt_ms(c, path, pass_rows, start, rows):
     while at < rows:
         r = min(pass_rows, rows - at)
         mid = start + at + r / 2.0
-        ms += c["pass_fixed_ms"] + c["pass_row_ms"] * r + c["pass_attn_ms"] * r * mid / 1e6 + c["pass_ms"][
-            min(max(path, 0), 3)]
+        q = min(max(path, 0), 3)
+        ms += c["pass_fixed_ms"] + (c["pass_row_ms"] + c.get("pass_row_extra_ms", [0] * 4)[q]) * r + \
+            c["pass_attn_ms"] * r * mid / 1e6 + c["pass_ms"][q]
         at += pass_rows
     return ms
 
@@ -189,9 +195,11 @@ def prompt_ms(c, o, path, pass_rows, start, rows):
         o_pass = (o["prompt_rows"] + o["passes"] - 1) // o["passes"] if o["passes"] > 0 else pass_rows
         o_base = modelled_prompt_ms(c, 0, o_pass, o["prompt_start"], o["prompt_rows"]) if model else 0
         base = modelled_prompt_ms(c, 0, pass_rows, start, rows) if model else 0
-        own = o["prompt_ms"] - passes_of(o["prompt_rows"], o_pass) * c["pass_ms"][min(max(o["path"], 0), 3)]
+        rx = c.get("pass_row_extra_ms", [0.0] * 4)
+        oq, q = min(max(o["path"], 0), 3), min(max(path, 0), 3)
+        own = o["prompt_ms"] - passes_of(o["prompt_rows"], o_pass) * c["pass_ms"][oq] - o["prompt_rows"] * rx[oq]
         scaled = own * base / o_base if model and o_base > 0 else own * rows / o["prompt_rows"]
-        return max(0.0, scaled) + passes_of(rows, pass_rows) * c["pass_ms"][min(max(path, 0), 3)]
+        return max(0.0, scaled) + passes_of(rows, pass_rows) * c["pass_ms"][q] + rows * rx[q]
     return modelled_prompt_ms(c, path, pass_rows, start, rows) if model else 0.0
 
 

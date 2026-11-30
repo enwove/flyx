@@ -43,7 +43,8 @@ double modelled_prompt_ms(const Calibration& c, int path, int pass_rows, int sta
   for (int at = 0; at < rows; at += pass_rows) {
     const int r = std::min(pass_rows, rows - at);
     const double mid = double(start) + at + r / 2.0;
-    ms += c.pass_fixed_ms + c.pass_row_ms * r + c.pass_attn_ms * r * mid / 1e6 + c.pass_ms[std::clamp(path, 0, 3)];
+    ms += c.pass_fixed_ms + (c.pass_row_ms + c.pass_row_extra_ms[std::clamp(path, 0, 3)]) * r +
+          c.pass_attn_ms * r * mid / 1e6 + c.pass_ms[std::clamp(path, 0, 3)];
   }
   return ms;
 }
@@ -110,6 +111,11 @@ bool decode_calibration(const std::string& text, Calibration* out) {
       c.machine = std::strtoull(hex.c_str(), nullptr, 16);
       continue;
     }
+    if (key == "pass_row_extra_ms") {
+      for (double& v : c.pass_row_extra_ms) l >> v;
+      if (!l) return false;
+      continue;
+    }
     if (key == "pass_ms") {
       for (double& v : c.pass_ms) l >> v;
       if (!l) return false;
@@ -173,6 +179,13 @@ std::string encode_calibration(const Calibration& c) {
   put("pass_attn_ms", c.pass_attn_ms);
   std::snprintf(line, sizeof(line), "pass_ms %.6g %.6g %.6g %.6g\n", c.pass_ms[0], c.pass_ms[1], c.pass_ms[2],
                 c.pass_ms[3]);
+  s += line;
+  if (c.pass_row_extra_ms[0] || c.pass_row_extra_ms[1] || c.pass_row_extra_ms[2] || c.pass_row_extra_ms[3]) {
+    std::snprintf(line, sizeof(line), "pass_row_extra_ms %.6g %.6g %.6g %.6g\n", c.pass_row_extra_ms[0],
+                  c.pass_row_extra_ms[1], c.pass_row_extra_ms[2], c.pass_row_extra_ms[3]);
+  } else {
+    line[0] = 0;
+  }
   s += line;
   for (int path = 0; path < 4; ++path)
     if (c.measured_rounds[path]) {
@@ -265,9 +278,11 @@ double prompt_ms(const ChooserInputs& in, const Observed& o, int path, int pass_
     const int o_pass = o.passes > 0 ? (o.prompt_rows + o.passes - 1) / o.passes : pass_rows;
     const double o_base = model ? modelled_prompt_ms(c, kNoPath, o_pass, o.prompt_start, o.prompt_rows) : 0;
     const double base = model ? modelled_prompt_ms(c, kNoPath, pass_rows, start, rows) : 0;
-    const double own = o.prompt_ms - passes_of(o.prompt_rows, o_pass) * c.pass_ms[std::clamp(o.path, 0, 3)];
+    const double own = o.prompt_ms - passes_of(o.prompt_rows, o_pass) * c.pass_ms[std::clamp(o.path, 0, 3)] -
+                       double(o.prompt_rows) * c.pass_row_extra_ms[std::clamp(o.path, 0, 3)];
     const double scaled = model && o_base > 0 ? own * base / o_base : own * double(rows) / o.prompt_rows;
-    return std::max(0.0, scaled) + passes_of(rows, pass_rows) * c.pass_ms[std::clamp(path, 0, 3)];
+    return std::max(0.0, scaled) + passes_of(rows, pass_rows) * c.pass_ms[std::clamp(path, 0, 3)] +
+           double(rows) * c.pass_row_extra_ms[std::clamp(path, 0, 3)];
   }
   return model ? modelled_prompt_ms(c, path, pass_rows, start, rows) : 0;
 }

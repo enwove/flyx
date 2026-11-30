@@ -250,12 +250,26 @@ void calibration_text() {
   c.pass_ms[plan::kCpuPath] = 228;
   c.switch_ms[plan::kMapped][plan::kCpuPath] = 310;
   c.gpu_strata_ms = 9.5;
+  c.pass_row_extra_ms[plan::kCpuPath] = 0.0975;
   plan::Calibration d;
   check(plan::decode_calibration(plan::encode_calibration(c), &d), "a calibration reads back");
   check(d.machine == c.machine && near(d.mapped_eff, 0.745) && near(d.cpu_miss, 0.8) &&
             near(d.pass_ms[plan::kCpuPath], 228) && near(d.switch_ms[plan::kMapped][plan::kCpuPath], 310) &&
-            near(d.gpu_strata_ms, 9.5),
+            near(d.gpu_strata_ms, 9.5) && near(d.pass_row_extra_ms[plan::kCpuPath], 0.0975),
         "... with its figures");
+  // A prompt row's path extra: the model's prompt on the CPU path grows by it a row, beside its per-pass extra.
+  plan::Calibration m;
+  m.pass_fixed_ms = 90;
+  m.pass_row_ms = 0.2;
+  m.pass_ms[plan::kCpuPath] = -40;
+  m.pass_row_extra_ms[plan::kCpuPath] = 0.1;
+  plan::ChooserInputs in;
+  in.calib = m;
+  plan::Observed none;
+  const double mapped = plan::prompt_ms(in, none, plan::kMapped, 1024, 0, 4096),
+               cpu = plan::prompt_ms(in, none, plan::kCpuPath, 1024, 0, 4096);
+  check(near(mapped, 4 * 90 + 0.2 * 4096) && near(cpu, mapped + 4 * -40 + 0.1 * 4096),
+        "the prompt model adds a path's per-row extra beside its per-pass one");
   check(!plan::decode_calibration("not a calibration\n", &d), "another file is refused");
   check(!plan::decode_calibration("flyx plan calibration 1\nunknown_key 3\n", &d), "an unknown key is refused");
   check(plan::candidate_name(cand(plan::kMapped, plan::kCpuPath)) == "mapped>cpu-ggml mma 1024 w",

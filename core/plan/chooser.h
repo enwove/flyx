@@ -95,6 +95,9 @@ struct Calibration {
   double gpu_rows = 0, gpu_exact_ms = 0, gpu_strata_ms = 0;
   double gpu_rows_mpos = 0;  // the rows exponent's change per million positions of context (attention's share grows)
   double pass_ms[4] = {};        // a prompt pass's extra on a path (ColdPath index), over the shared pass model
+  // A prompt row's extra on a path over the shared model (after A5's K3 the CPU path's staging is cheap a pass, its
+  // rows dearer than the mapped path's: a per-pass extra alone fits neither pass size).
+  double pass_row_extra_ms[4] = {};
   double pass_fixed_ms = 0;      // a prompt pass's path-independent cost: fixed part ...
   double pass_row_ms = 0;        // ... per row ...
   double pass_attn_ms = 0;       // ... and per row and 1M positions of context before it
