@@ -95,7 +95,8 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
     // rows have the bits they have in any other such pass (numerics class K: the CPU's own arithmetic would be another
     // pass's); expert_prefill_min only chooses for the passes of fewer rows, which give no row K's bits anyway.
     const int configured = ps.s->m->opt.expert_prefill_min;
-    const int min_rows = std::min(configured < 0 ? 1 + (f.n_experts - 1) / K : configured, FLYX_MAX_ROWS + 1);
+    const int min_rows =
+        std::min(configured < 0 ? rows_per_expert_route(f.n_experts, K) : configured, FLYX_MAX_ROWS + 1);
     const bool stage =
         !ps.round && ws.staging.stream() && sc && sc->chunk_rows >= 3 && ps.rows >= std::max(2, min_rows);
     auto placement = ws.placements.find(f.cold_gu.get());

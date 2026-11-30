@@ -74,6 +74,24 @@ int main() {
                     few < cuda::kGatherRowShare,
                 "the share of a layer's rows with a host expert, and the gather it decides");
   }
+  // The rule the plan's prompt slots, the binding's staging and gather, and the plan's concentration of misses share:
+  // a visit is expected to route to a cold expert from top_k * cold >= experts; and the pass that reaches every expert.
+  {
+    test::check(cuda::expects_cold_route(128, 16, 8) && !cuda::expects_cold_route(128, 15, 8) &&
+                    cuda::expects_cold_route(128, 128, 8) && !cuda::expects_cold_route(128, 0, 8),
+                "a visit is expected to route to a cold expert from top_k * cold >= experts");
+    bool same = true;  // the concentration's old form: a layer takes max(cold, E - (k - 1) cold), skipped at cold
+    for (int e = 1; e <= 160; ++e)
+      for (int k = 1; k <= std::min(e, 16); ++k)
+        for (int c = 1; c <= e; ++c) {
+          const int old_take = std::max(c, e - (k - 1) * c);
+          same = same && (old_take == c) == cuda::expects_cold_route(e, c, k);
+        }
+    test::check(same, "the plan's concentration of misses stops where a visit expects a cold route");
+    test::check(cuda::rows_per_expert_route(128, 8) == 16 && cuda::rows_per_expert_route(129, 8) == 17 &&
+                    cuda::rows_per_expert_route(8, 8) == 1 && cuda::rows_per_expert_route(1, 1) == 1,
+                "ceil(experts / top_k) rows route to every expert on average");
+  }
   // The trained row binds to a physical router and expert dimension across quantizations.
   {
     constexpr uint64_t router = 0x8ea2955866f6a8f5ull;

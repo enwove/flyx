@@ -227,10 +227,11 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     mapped.resident = h.resident;
     block.mapped = &mapped;
     h.top_k = block.top_k;
-    h.gather = int64_t(block.n_experts - resident) * block.top_k >= block.n_experts;
+    h.gather = expects_cold_route(block.n_experts, block.n_experts - resident, block.top_k);
     const int configured = model->opt.expert_prefill_min;
     if (model->opt.keep_expert_archive && h.gather)
-      mapped.stage_min_rows = std::max(2, configured < 0 ? 1 + (block.n_experts - 1) / block.top_k : configured);
+      mapped.stage_min_rows =
+          std::max(2, configured < 0 ? rows_per_expert_route(block.n_experts, block.top_k) : configured);
   }
 
   block.route_histogram = h.device;

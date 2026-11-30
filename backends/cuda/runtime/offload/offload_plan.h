@@ -2,6 +2,7 @@
 #pragma once
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
+#include "backends/cuda/runtime/offload/expert_order.h"
 
 namespace flyx::cuda {
 struct OffloadPlan {

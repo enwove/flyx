@@ -88,8 +88,8 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     const int cold = experts - o.gpu_experts;
     // Below one expected cold selection per visit, consolidate misses. As the expected
     // number reaches one, preserve every layer's full opportunity for local promotion.
-    const int per_layer = std::max(cold, experts - (routed - 1) * cold);
-    if (per_layer == cold) continue;
+    if (expects_cold_route(experts, cold, routed)) continue;
+    const int per_layer = experts - (routed - 1) * cold;
     // Evict the larger projections first so the redistribution never adds resident weight bytes.
     auto bytes = [&](const flyx_moe_block* f) {
       return size_add(expert_layout(weight(f->gate_up), o.packed_blocks).bytes(),
@@ -114,7 +114,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     }
     for (int w : {f.gate_up, f.down}) {
       if (plan.direct && o.keep_expert_archive && plan.hot[w] < f.n_experts &&
-          int64_t(f.n_experts - plan.hot[w]) * f.top_k >= f.n_experts) {
+          expects_cold_route(f.n_experts, f.n_experts - plan.hot[w], f.top_k)) {
         const auto projection = expert_layout(weight(w), o.packed_blocks);
         auto& slot = plan.prefill_slots[w == f.down];
         // Each plane starts on a VMM granule so its resident pages can appear in the prompt view.
