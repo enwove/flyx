@@ -161,6 +161,10 @@ class HybridTuner {
   bool modes_ = false, whole_ = false, mode_decided_ = false;
   uint64_t mode_due_ = 1;  // the trial count from which the next mode trial may start
   int mode_gap_ = kModeGapMin;
+  // Each mode's cap where it was last the incumbent (-1: never): a mode trial runs the other mode at its own cap, at
+  // the ceiling before it has one.  The incumbent's cap balances its own mode's CPU work against the GPU's: whole
+  // pairs give the CPU more a visit, so at the cap whole pairs settled to, gate|up can tie while at its own it wins.
+  int mode_cap_[2] = {-1, -1};
 };
 
 class HybridPool {

@@ -713,7 +713,7 @@ void HybridTuner::start_trial() {
     trial_ = Trial{};
     trial_.on = true;
     trial_.mode = true;
-    trial_.candidate = cap_;
+    trial_.candidate = mode_cap_[1 - from] >= 0 ? mode_cap_[1 - from] : ceiling_;  // the other mode at its own cap
     ++stats_.trials;
     ++stats_.mode_trials;
     return;
@@ -767,8 +767,16 @@ void HybridTuner::decide() {
     stats_.mode_pairs = n;
     stats_.mode_effect = mean;
     stats_.mode_t = se > 0 ? mean / se : 0;
-    if (move) {
+    if (move) {  // the other mode, at the cap it ran at; the cap's search starts afresh from there
+      mode_cap_[whole_ ? 1 : 0] = cap_;
       whole_ = !whole_;
+      cap_ = trial_.candidate;
+      stats_.cap = cap_;
+      stats_.cap_low = std::min(stats_.cap_low, cap_);
+      spin_pairs = 0;
+      dir_ = -1;
+      step_ = kCapStep;
+      gap_ = kTrialGapMin;
       ++stats_.mode_moves;
       mode_gap_ = kModeGapMin;
       mode_due_ = stats_.trials + uint64_t(mode_gap_);

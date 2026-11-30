@@ -580,6 +580,33 @@ void hybrid_mode_tuner_case() {
               std::to_string(s.mode_moves) + " moves, last " + std::to_string(s.mode_pairs) + " pairs;";
   }
   {
+    // Each mode at its own cap: whole pairs (the CPU's larger part a visit) settle lower, where gate|up ties with them,
+    // while gate|up at the ceiling is 7% faster.  Whole pairs alone first (their cap's search), then both modes open:
+    // the mode trial runs gate|up at the ceiling (it has no cap of its own yet) and the take moves there.
+    auto ms = [](bool whole, int cap) {
+      if (cap == 0) return 12.0;
+      return whole ? (cap > 128 ? 10.0 + (cap - 128) / 127.0 : 10.0 + (128 - cap) / 64.0) : 9.5 + (255 - cap) / 127.0;
+    };
+    HybridTuner m(255, 255, true, false);
+    m.set_modes(false, true);
+    int share = 0, i = 0;
+    for (; i < 6000; ++i) {
+      m.measured(0, 0, i * 10000000LL, &share);
+      m.round(int64_t(1e6 * ms(m.whole_pair(), m.cap())), 1);
+    }
+    const int whole_cap = m.cap();
+    m.set_modes(true, true);
+    for (; i < 20000 && !m.stats().mode_moves; ++i) {
+      m.measured(0, 0, i * 10000000LL, &share);
+      m.round(int64_t(1e6 * ms(m.whole_pair(), m.cap())), 1);
+    }
+    const bool own_cap = whole_cap < 223 && m.stats().mode_moves == 1 && !m.whole_pair() && m.cap() == 255;
+    ok &= own_cap;
+    detail += " whole pairs settled at cap " + std::to_string(whole_cap) + ", then " +
+              std::to_string(m.stats().mode_trials) + " mode trials, " + std::to_string(m.stats().mode_moves) +
+              " moves, cap " + std::to_string(m.cap()) + (own_cap ? ";" : " (NOT ITS OWN CAP);");
+  }
+  {
     // A slot's take in each mode: slow whole-pair answers lower whole pairs' share alone; the gate|up arm's stays.
     HybridTuner u(160, 160, false, false);
     u.set_modes(true, false);
