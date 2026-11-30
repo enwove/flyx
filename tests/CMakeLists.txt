@@ -766,6 +766,7 @@ if(TARGET flyx-cuda)
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_driver.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp)
   if(MSVC)
@@ -778,6 +779,7 @@ if(TARGET flyx-cuda)
                                 PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
   endif()
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels)
+  target_include_directories(cuda_op_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})  # cold_driver.cpp's runtime calls
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   add_test(NAME cuda_ops COMMAND cuda_op_test)

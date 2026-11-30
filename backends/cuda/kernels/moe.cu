@@ -1016,6 +1016,9 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
       has_down ? (act_bf16 ? std::max(1, sc->chunk_rows)
                            : nvfp4_chunk_rows(L, rows, top_k, K, size_t(top_k) * size_t(K), sc, true, &a4))
                : rows;
+  // A deferred reduction (a bank of a staged pass) reads every pair of the call's rows from down_buf: each chunk's
+  // pairs at their own place.
+  auto pairs_out = [&](int r0) { return defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf; };
   if (a4) {  // a prompt pass's groups on NVFP4 inputs, as moe_gate_up's
     for (int r0 = 0; r0 < rows; r0 += capacity) {
       const int rc = std::min(capacity, rows - r0), M = rc * top_k;
@@ -1023,7 +1026,7 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
       const int mt = max_work_tiles(M, W.n_experts, kMoeA4Rows);
       if (rc != rows || !tiles_serve(grouped, kMoeA4Rows, rc)) group_tasks(ec, M, W.n_experts, kMoeA4Rows, sc, st, first);
       moe_quant_a4(act + size_t(r0) * top_k * ld_act, ld_act, M, K, sc->a4, L);
-      moe_w4a4(false, true, sc->a4, M, W, H, K, top_k, 0.f, 0.f, false, sc->down_buf, H, sc, mt, L);
+      moe_w4a4(false, true, sc->a4, M, W, H, K, top_k, 0.f, 0.f, false, pairs_out(r0), H, sc, mt, L);
       if (!defer_reduce)
         launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf,
                          ew + size_t(r0) * top_k, top_k, H, out + size_t(r0) * ld_out, ld_out, int(accumulate));
@@ -1046,13 +1049,13 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
       if (rc == 1) {
         launch_dependent(k_moe_nvfp4_vec<false, true, 1>, dim3(gx, top_k), dim3(32 * kVecWarps), L,
                          ac, ld_act, W.q, W.s, W.rs, H, H, K, ec, nullptr, nullptr, nullptr, top_k, 0.f, 0.f,
-                         sc->down_buf, H);
+                         pairs_out(r0), H);
       } else {
         const int mt = max_work_tiles(M, W.n_experts, 4);
         if (rc != rows || !tiles_serve(grouped, 4, rc)) group_tasks(ec, M, W.n_experts, 4, sc, st, first);
         launch_dependent(k_moe_nvfp4_vec<false, true, 4>, dim3(gx, mt), dim3(32 * kVecWarps), L,
                          ac, ld_act, W.q, W.s, W.rs, H, H, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k,
-                         0.f, 0.f, sc->down_buf, H);
+                         0.f, 0.f, pairs_out(r0), H);
       }
       if (!defer_reduce)
         launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf,
@@ -1067,13 +1070,13 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
     if (rc == 1) {
       launch_dependent(k_moe_nvfp4_mma<SPAN, false, true, true, 4, 1>, dim3(ceil_div(H, 32), top_k), dim3(128), L,
                        ac, ld_act, bf_a, W.q, W.s, W.rs, H, H, K, ec, nullptr, nullptr, nullptr, top_k, 0.f, 0.f,
-                       sc->down_buf, H);
+                       pairs_out(r0), H);
     } else {
       const int mt = max_work_tiles(M, W.n_experts, 16);
       if (rc != rows || !tiles_serve(grouped, 16, rc)) group_tasks(ec, M, W.n_experts, 16, sc, st, first);
       launch_dependent(k_moe_nvfp4_mma<SPAN, false, true, false, 4, 2>, dim3(ceil_div(H, 64), mt), dim3(128), L,
                        ac, ld_act, bf_a, W.q, W.s, W.rs, H, H, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f,
-                       0.f, sc->down_buf, H);
+                       0.f, pairs_out(r0), H);
     }
     if (!defer_reduce)
       launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf,
@@ -1845,11 +1848,13 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
          sc->down_buf && sc->bf16_a && sc->stage_elems >= size_t(rows) * top_k * K;
 }
 
-// Bank calls operate on one grouped tile. Direct kernels index the complete expert table.
+// Bank calls operate on grouped tiles of up to a whole pass (the pairs and tasks hold group_rows rows; a deferred
+// reduction's down_buf all of them). Direct kernels index the complete expert table.
 void check_bank(BankRange bank, const ExpertMat& weights, int rows, int k, const MoeScratch* sc, const Launch& L) {
   if (bank.first < 0 && bank.count == 0) return;
   if (bank.first < 0 || bank.count != weights.n_experts || rows < 2 || !sc || !sc->tasks || !sc->pairs ||
-      !sc->n_tasks || rows > sc->chunk_rows || k > sc->max_top_k || bank.count > sc->max_experts ||
+      !sc->n_tasks || rows > std::max(sc->chunk_rows, sc->group_rows) || k > sc->max_top_k ||
+      bank.count > sc->max_experts ||
       (weights.q && moe_nvfp4_vec(L, rows) && rows > FLYX_MAX_ROWS))
     throw std::runtime_error("MoE bank requires grouped projection scratch for the entire tile");
 }
@@ -1980,7 +1985,15 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
         mt = max_work_tiles(M, W.n_experts, bm);
         if (rc != rows || !tiles_serve(grouped, bm, rc)) group_tasks(ec, M, W.n_experts, bm, sc, st, first);
       }
-      const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, sc, mt,
+      // A deferred reduction reads every pair of the call's rows from down_buf: this chunk's at their own place.
+      MoeScratch chunk_sc;
+      const MoeScratch* csc = sc;
+      if (dispatch.defer_reduce && r0) {
+        chunk_sc = *sc;
+        chunk_sc.down_buf += size_t(r0) * top_k * H;
+        csc = &chunk_sc;
+      }
+      const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt,
                                        mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), L);
       if (wrote_buf && !dispatch.defer_reduce)
         launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf, ewc, top_k, H, oc,
@@ -2015,7 +2028,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
     const dim3 grid(ceil_div(H, kMoeWarps), mt);
     k_moe_bf16_grouped<false, true><<<grid, 32 * kMoeWarps, 0, st>>>(
         act + size_t(r0) * top_k * ld_act, ld_act, W.w, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f,
-        0.f, sc->down_buf, H);
+        0.f, dispatch.defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf, H);
     if (!dispatch.defer_reduce)
       k_moe_weighted_sum<<<dim3(ceil_div(H, 256), rc), 256, 0, st>>>(
           sc->down_buf, ew + size_t(r0) * top_k, top_k, H, out + size_t(r0) * ld_out, ld_out, int(accumulate));

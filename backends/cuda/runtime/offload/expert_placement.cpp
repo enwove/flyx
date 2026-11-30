@@ -56,6 +56,7 @@ void OffloadRuntime::switch_counts(double* pool_seconds, double* exchange_second
 }
 
 void OffloadRuntime::report(FILE* file) {
+  if (cold_ && cold_->driver) cold_->driver->drain();  // its visits' counters
   if (mapped_) mapped_->report(file);
   if (layers_) layers_->finish_samples();
   stats_.report(file, cold_ ? (cold_->cold_pool ? size_t(cold_->cold_pool->threads()) : cold_->pool.threads()) : 0);
@@ -107,6 +108,11 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   if (can_map && m->opt.expert_ticket && m->opt.expert_mapped_output && m->opt.expert_cpu_handoff) {
     w->published = m->host_pinned<uint32_t>(1, &w->mapped_published);
     *w->published = 0;
+    if (m->opt.expert_cpu_driver)
+      w->driver = std::make_unique<ColdDriver>(w->ticket, w->published, m->opt.expert_cpu_spin_us,
+                                               [ws = w.get()](const ColdDriver::Visit& v, double waited) {
+                                                 cold_visit_host(*ws, v, waited);
+                                               });
   }
   w->gpu_slots = m->alloc<float>(shape.outputs);
   w->ones = m->alloc<float>(shape.pairs);
@@ -194,6 +200,10 @@ int OffloadRuntime::set_expert_residency(flyx_bmodel* m, int experts, flyx_resid
   return mapped_ ? mapped_->set_resident(m, experts, out) : 1;
 }
 
+void OffloadRuntime::take_cold_error(const flyx_seq* sequence) {
+  if (cold_ && cold_->driver) cold_->driver->take_error(sequence);
+}
+
 std::shared_lock<std::shared_mutex> OffloadRuntime::expert_reads() {
   return mapped_ ? mapped_->reading() : std::shared_lock<std::shared_mutex>();
 }
@@ -202,6 +212,8 @@ void OffloadRuntime::on_session_open(flyx_bmodel* m, cudaStream_t stream) {
   if (mapped_) mapped_->open();
   if (!cold_) return;
   auto& ws = *cold_;
+  std::lock_guard submit(ws.submit_mutex);
+  if (ws.driver) ws.driver->drain();
   std::lock_guard lock(ws.mutex);
   if (ws.failed) throw std::runtime_error("expert exchange failed on this model");
   maintain_locked(m, ws);
@@ -211,6 +223,8 @@ void OffloadRuntime::on_session_open(flyx_bmodel* m, cudaStream_t stream) {
 
 void OffloadRuntime::maintain(flyx_bmodel* m) {
   if (!cold_) return;
+  std::lock_guard submit(cold_->submit_mutex);
+  if (cold_->driver) cold_->driver->drain();
   std::lock_guard lock(cold_->mutex);
   maintain_locked(m, *cold_);
 }
@@ -293,6 +307,8 @@ void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) 
   if (mapped_) mapped_->close(sequence);
   if (!cold_) return;
   auto& ws = *cold_;
+  std::lock_guard submit(ws.submit_mutex);
+  if (ws.driver) ws.driver->drain();  // its rounds' visits, before their stream and the owner's fence go
   std::lock_guard lock(ws.mutex);
   if (sequence && ws.owner_sequence == sequence) {
     if (cudaEventRecord(ws.ready, ws.owner) != cudaSuccess) {

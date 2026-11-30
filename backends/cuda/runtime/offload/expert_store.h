@@ -175,6 +175,8 @@ void cold_visit(ColdPool& pool, const ColdVisit& visit);
 float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int cols, CpuIsa max_isa);
 float cold_dot(int dtype, const uint8_t* row, const float* input, int cols);
 float cold_dot_scalar(int dtype, const uint8_t* row, const float* input, int cols);
+// A decode round's visit whose sum waits on the GPU for the host's word leaves its host side to the driver
+// (cold_driver.h) and returns.
 void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate, bool fused);
 
 }  // namespace flyx::cuda

@@ -4,12 +4,15 @@
 // lanes' edges (fewer groups than the warp's 32 lanes, a last round of them partly filled, odd columns).
 #include "tests/backends/cuda/op_test.cuh"
 
+#include "backends/cuda/runtime/offload/cold_driver.h"
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cuda/atomic>
+#include <mutex>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -1144,6 +1147,97 @@ void hybrid_mode_switch_case(int dtype, int R) {
 
 }  // namespace
 
+// The GPU side of the CPU cold-expert path's handed-off visits, as hybrid_experts queues them: each visit's ticket
+// (its routes in host memory), then a wait for the host's word that its cold rows are written.
+__global__ void k_driver_visits(uint32_t* ticket, const uint32_t* published, uint32_t first, int n) {
+  ::cuda::atomic_ref<uint32_t, ::cuda::thread_scope_system> t(*ticket);
+  ::cuda::atomic_ref<uint32_t, ::cuda::thread_scope_system> word(*const_cast<uint32_t*>(published));
+  for (int i = 0; i < n; ++i) {
+    const uint32_t g = first + uint32_t(i);
+    t.store(g, ::cuda::memory_order_release);
+    while (word.load(::cuda::memory_order_acquire) != g) __nanosleep(64);
+  }
+}
+
+// ColdDriver (cold_driver.h): the visits' host sides in the order queued, each visit's word written (computed or not:
+// no queued sum waits forever), a failure latched for its own sequence (its later visits released uncomputed, another
+// sequence's computed) and handed over once by take_error; drain returns once every queued visit has run.
+void cold_driver_case() {
+  uint32_t *ticket = nullptr, *published = nullptr, *d_ticket = nullptr, *d_published = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&ticket), sizeof(uint32_t), cudaHostAllocMapped));
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&published), sizeof(uint32_t), cudaHostAllocMapped));
+  *ticket = *published = 0;
+  CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_ticket), ticket, 0));
+  CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_published), published, 0));
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  const int a_tag = 0, b_tag = 0;
+  const auto* a = reinterpret_cast<const flyx_seq*>(&a_tag);
+  const auto* b = reinterpret_cast<const flyx_seq*>(&b_tag);
+  std::mutex mu;
+  std::vector<uint32_t> ran;
+  bool timed_out = false;
+  {
+    ColdDriver driver(ticket, published, 200, [&](const ColdDriver::Visit& v, double) {
+      {
+        std::lock_guard lock(mu);
+        ran.push_back(v.generation);
+      }
+      if (v.generation == 3) throw std::runtime_error("visit 3 failed");
+    });
+    // The stream's end, or the words a broken driver left unwritten (so a failure here does not hang the suite).
+    auto finish = [&] {
+      const auto t0 = std::chrono::steady_clock::now();
+      while (cudaStreamQuery(st) == cudaErrorNotReady) {
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(20)) {
+          timed_out = true;
+          *reinterpret_cast<volatile uint32_t*>(published) = *reinterpret_cast<volatile uint32_t*>(ticket);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      CK(cudaGetLastError());
+    };
+    // Visits 1-7: 3 fails (sequence a); 4, 5 and 7 are a's, released uncomputed; 6 is b's, computed.
+    const ColdDriver::Visit vs[] = {{nullptr, a, st, 1, 1}, {nullptr, b, st, 1, 2}, {nullptr, a, st, 1, 3},
+                                    {nullptr, a, st, 1, 4}, {nullptr, a, st, 1, 5}, {nullptr, b, st, 1, 6},
+                                    {nullptr, a, st, 1, 7}};
+    for (const auto& v : vs) driver.post(v);  // queued before the GPU reaches them, as a round's launch does
+    k_driver_visits<<<1, 1, 0, st>>>(d_ticket, d_published, 1, 7);
+    driver.drain();
+    const bool drained = driver.idle() && *published == 7;
+    finish();
+    check(drained && !timed_out, "cold driver: drain returns with every queued visit's word written");
+    check(ran == std::vector<uint32_t>{1, 2, 3, 6},
+          "cold driver: visits in queue order; a failed sequence's later visits released uncomputed, another's run");
+    bool b_clean = true, a_thrown = false, a_once = true;
+    try {
+      driver.take_error(b);
+    } catch (const std::exception&) {
+      b_clean = false;
+    }
+    try {
+      driver.take_error(a);
+    } catch (const std::exception& e) {
+      a_thrown = std::string(e.what()) == "visit 3 failed";
+    }
+    try {
+      driver.take_error(a);
+    } catch (const std::exception&) {
+      a_once = false;
+    }
+    check(b_clean && a_thrown && a_once, "cold driver: the failure reaches its own sequence, once");
+    // After the failure is taken, a's visits compute again.
+    driver.post({nullptr, a, st, 1, 8});
+    k_driver_visits<<<1, 1, 0, st>>>(d_ticket, d_published, 8, 1);
+    finish();
+    driver.drain();
+    check(!timed_out && ran.back() == 8 && *published == 8, "cold driver: a sequence computes again once its failure is taken");
+  }
+  CK(cudaStreamDestroy(st));
+  CK(cudaFreeHost(ticket));
+  CK(cudaFreeHost(published));
+}
+
 void test_hybrid_gate_up() {
   // The online take's controller: kEarlyVisits answers in time raise a slot's share by kStep, a slow one lowers it by
   // kStep, a late one by a quarter (and doubles its probe interval); a share with no answer for its interval is tried
@@ -1380,6 +1474,7 @@ void test_hybrid_gate_up() {
   hybrid_pool_mode_case();
   for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0})
     for (int R : {1, 4}) hybrid_mode_switch_case(dtype, R);
+  cold_driver_case();
 }
 
 }  // namespace flyx::optest

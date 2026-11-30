@@ -30,6 +30,9 @@ class OffloadRuntime {
   void request_boundary(bool begin, cudaStream_t stream);
   // set_expert_residency (ABI 61): 1 refused (a request open, or no mapped experts), 0 moved.
   int set_expert_residency(flyx_bmodel* m, int experts, flyx_residency_cost* out);
+  // A failure in the host side of sequence's round visits (expert_cpu_driver, cold_driver.h) since the last call:
+  // thrown here, once.
+  void take_cold_error(const flyx_seq* sequence);
   // The hybrid cold experts' workers (mapped experts with option expert_hybrid): null without them.
   HybridPool* hybrid() const;
   bool has_hybrid_down() const;

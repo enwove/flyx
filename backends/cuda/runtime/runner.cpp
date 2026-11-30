@@ -1736,6 +1736,7 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
+    if (s->m->offload) s->m->offload->take_cold_error(s);
     auto reads = s->m->offload ? s->m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     // Hold prefill_mu across submission when sharing the VMM prefill slab so another session cannot evict
     // prefill_owner before this round's work is queued on s->st (lock order: prefill_mu before batch->mu).
@@ -2135,6 +2136,9 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     else
       poll_event(s->ev[seq % kRing], 0);
     check_ple_io(s);
+    // The CPU cold-expert path's driver computed this round's cold experts (cold_driver.h): a failure there is this
+    // round's.
+    if (s->m->offload) s->m->offload->take_cold_error(s);
     *out = s->ring_host[seq % kRing];
     if (out->seq_no != seq) return fail("ring entry out of order (" + std::to_string(out->seq_no) + ")");
     s->read_no = seq;
@@ -2202,6 +2206,7 @@ int ready(flyx_seq* s) {
     check_ple_io(s);
     if (r == cudaErrorNotReady) return 0;
     CK(r);
+    if (s->m->offload) s->m->offload->take_cold_error(s);
     return 1;
   });
 }
