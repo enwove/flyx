@@ -801,6 +801,29 @@ void route_budget_and_ticket() {
     require(plan.prefill_slots[0] && plan.prefill_slots[1], "every layer with mapped misses stages them for prompts");
   }
 
+  // Windows lends a process a pinned (non-local) budget that does not follow the RAM free; pinned_host_mb stands in
+  // for it here.  Mapped experts whose host pages do not fit it take the CPU path, its cold experts in pageable
+  // memory and only its staging pinned, rather than fail the open; a budget that holds them keeps the mapped path.
+  options.gpu_experts = experts / 2;
+  options.pinned_host_mb = -1;
+  const auto mapped = plan_offload(desc, options);
+  options.expert_direct = false;
+  const auto cpu = plan_offload(desc, options);
+  options.expert_direct = true;
+  if (mapped.direct && cpu.pinned_bytes < mapped.pinned_bytes) {
+    options.pinned_host_mb = int((cpu.pinned_bytes + mapped.pinned_bytes) / 2 >> 20);
+    const auto tight = plan_offload(desc, options);
+    require(!tight.direct && tight.pinned_bytes <= (uint64_t(options.pinned_host_mb) << 20),
+            "mapped experts past the pinned budget take the CPU path within it");
+    options.pinned_host_mb = int((mapped.pinned_bytes >> 20) + 1);
+    require(plan_offload(desc, options).direct, "a pinned budget that holds the host pages keeps the mapped path");
+    options.pinned_host_mb = -1;
+  }
+  require(pinned_left(16ull << 30, 0) == (16ull << 30) - (1ull << 30), "pinned budget: a sixteenth reserved");
+  require(pinned_left(4ull << 30, 1ull << 30) == (3ull << 30) - (512ull << 20), "pinned budget: at least 512 MiB");
+  require(pinned_left(4ull << 30, 4ull << 30) == 0 && pinned_left(1ull << 30, UINT64_MAX) == 0,
+          "pinned budget: none past the usage, no wrap");
+
   CudaStream stream;
   CudaEvent fallback;
   stream.create();
