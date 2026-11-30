@@ -55,7 +55,7 @@ class HybridTuner {
                        kMovePermille = 5;
   static constexpr double kMoveT = 2.0;
   // Every slot's share before its first answer.
-  explicit HybridTuner(int start = 255, int ceiling = 255, bool per_token = false);
+  explicit HybridTuner(int start = 255, int ceiling = 255, bool per_token = false, bool spin_first = false);
   // An answer's wait at `now_ns` for `slot`: true where its share changed, to *share (within the cap).
   bool measured(int slot, uint32_t waited_ns, int64_t now_ns, int* share);
   // The slots a probe raises at `now_ns`, with their new shares (before the cap).
@@ -92,7 +92,7 @@ class HybridTuner {
   Trial trial_;
   Trial::Pair spin_pairs_[kTrialPairs]{};
   int spin_pairs = 0, spin_cap = -1;
-  int ceiling_ = 255;
+  int ceiling_ = 255, restart_share_ = kCapStep;
   bool per_token_ = false;
   int cap_ = 255, dir_ = -1, step_ = kCapStep;
   int64_t gap_ = kTrialGapMin, wait_ = kTrialGapMin, round_ewma_ns_ = 0;
@@ -130,7 +130,7 @@ class HybridPool {
   // The online take: `share` (kHybridSlots bytes the GPU's publish reads, HybridPublish::share), every slot `start` at
   // first, tuned by a HybridTuner from each visit's wait as the next one starts (HybridMailbox::waited_ns).  Null: the
   // take stays the table's.  Before any visit (the calibration runs without it).
-  void tune(volatile uint8_t* share, int start, int ceiling = 255, bool per_token = false);
+  void tune(volatile uint8_t* share, int start, int ceiling = 255, bool per_token = false, bool spin_first = false);
   // Tag submissions with the current arm. An older in-flight round may span a change and is discarded.
   uint64_t revision(int rows) const { return revision_[rows >= kHybridTakeWideRows].load(); }
   void completed(int rows, int tokens, int64_t elapsed_ns, uint64_t revision);

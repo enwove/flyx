@@ -532,6 +532,14 @@ void test_hybrid_gate_up() {
       timed.round(cap ? 18000000 : 10000000, cap ? 2 : 1);
     }
     const bool held = timed.stats().cap == 160;
+    HybridTuner from_spin(128, 160, true, true);
+    const bool started_at_zero = from_spin.share(0) == 0;
+    for (int i = 0; i < 512; ++i) {
+      if (from_spin.cap()) from_spin.measured(0, 0, i * 10000000LL, &share);
+      from_spin.round(10000000, from_spin.cap() ? 2 : 1);
+    }
+    check(started_at_zero && from_spin.stats().cap > 0,
+          "hybrid can restore productive work after the DDR prior selected spinning");
     HybridTuner expensive(160, 160, true);
     for (int i = 0; i < 8192; ++i) {
       expensive.measured(0, 0, i * 10000000LL, &share);

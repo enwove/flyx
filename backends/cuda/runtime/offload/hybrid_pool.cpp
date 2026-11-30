@@ -256,11 +256,11 @@ bool HybridPool::lead() {
   return false;
 }
 
-void HybridPool::tune(volatile uint8_t* share, int start, int ceiling, bool per_token) {
+void HybridPool::tune(volatile uint8_t* share, int start, int ceiling, bool per_token, bool spin_first) {
   std::lock_guard lead(lead_mu_);
   share_ = share;
-  tuner_ = HybridTuner(start, ceiling, per_token);
-  if (per_token) wide_ = std::make_unique<HybridTuner>(start, ceiling, true);
+  tuner_ = HybridTuner(start, ceiling, per_token, spin_first);
+  if (per_token) wide_ = std::make_unique<HybridTuner>(start, ceiling, true, spin_first);
   launches_seen_ = launches_.load();
   if (share_)
     for (int i = 0; i < kHybridSlots; ++i) share_[i] = uint8_t(tuner_.share(i));
@@ -312,8 +312,9 @@ void HybridPool::set_share(int slot, int share) {
   (wide_ && (slot & 1) ? wide_stats_ : stats_) = controller(slot).stats();
 }
 
-HybridTuner::HybridTuner(int start, int ceiling, bool per_token)
-    : ceiling_(std::clamp(ceiling, 0, 255)), per_token_(per_token), cap_(ceiling_) {
+HybridTuner::HybridTuner(int start, int ceiling, bool per_token, bool spin_first)
+    : ceiling_(std::clamp(ceiling, 0, 255)), restart_share_(std::clamp(start, 1, 255)),
+      per_token_(per_token), cap_(per_token && spin_first ? 0 : ceiling_) {
   stats_.cap = stats_.cap_low = cap_;
   if (per_token_) wait_ = 2;
   for (Tune& t : tune_) t.share = std::clamp(start, 0, 255);
@@ -390,7 +391,8 @@ bool HybridTuner::round(int64_t ns, int tokens) {
         decide();
       } else {
         trial_.on = false;
-        wait_ = 1;
+        // Keep a spinning incumbent between positive challenges while the evidence accumulates.
+        wait_ = cap_ ? 1 : kEarlyVisits;
       }
     } else if (trial_.pairs >= kTrialPairs || trial_.round >= 4 * kTrialPairs) decide();
   } else if (--wait_ <= 0) {
@@ -412,7 +414,7 @@ void HybridTuner::start_trial() {
     candidate = 0;
     dir_ = -1;
   } else if (restart) {
-    candidate = std::min(ceiling_, step_);
+    candidate = std::min(ceiling_, restart_share_);
     dir_ = 1;
   } else if (dir_ > 0 && cap_ < ceiling_ && std::any_of(std::begin(tune_), std::end(tune_),
                                             [&](const Tune& t) { return t.used && t.share > cap_; })) {
@@ -424,7 +426,7 @@ void HybridTuner::start_trial() {
   trial_ = Trial{};
   trial_.on = true;
   trial_.candidate = candidate;
-  trial_.spin = per_token_ && candidate == 0 && cap_ && stats_.trials % 8 == 0;
+  trial_.spin = restart || (per_token_ && candidate == 0 && cap_ && stats_.trials % 8 == 0);
   trial_.reversed = trial_.spin && (spin_pairs % 2);
   ++stats_.trials;
 }
