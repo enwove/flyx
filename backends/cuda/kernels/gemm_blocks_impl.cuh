@@ -1100,9 +1100,203 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
       int(accumulate), runs, parts, sc.q8_count);
 }
 
+// Q8_0 weights' prefill GEMM on 8-bit inputs (option q8_prefill_fast): BM x 128 tiles over 64 values of K, a
+// STAGES-deep cp.async pipeline for the rows, the weights and both scales, XOR-swizzled ldmatrix_x4 operands.  Each
+// output adds its 32-value units in ascending K as fmaf(float(sum), d_a * d_w, acc), within the runs of K that
+// k_gemm_blocks_q8<FQ8_0> takes (run_start; kWindow is a multiple of the 64-value tile), onto y in turn or folded
+// side by side (fold_runs): every configuration's bits.
+__device__ __forceinline__ int q8_fast_swz(int r, int c) { return (c ^ ((r >> 1) & 3)) << 4; }
+
+template <int BM, int BN, int STAGES>
+struct Q8FastSmem {
+  alignas(16) int8_t a[STAGES][BM][64];
+  alignas(16) int8_t b[STAGES][BN][64];
+  alignas(8) float da[STAGES][BM][2];
+  alignas(4) uint16_t db[STAGES][BN][2];
+};
+
+template <int BM, int BN, int WM, int WN, int STAGES>
+__global__ void __launch_bounds__(32 * WM * WN, 2)
+    k_gemm_q8_0_fast(const int8_t* A, const float* d_a, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
+                     int N, int K, float* __restrict__ y, int ldy, int M, int accumulate, int runs,
+                     float* __restrict__ parts, int* __restrict__ count) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int WARPS = WM * WN, THREADS = 32 * WARPS;
+  constexpr int RM = BM / WM, RN = BN / WN;
+  constexpr int MI = RM / 16, NI = RN / 8;
+  static_assert(RN == 32 && NI == 4 && (BM == 64 || BM == 128) && BN == 128, "expected 32-col warps");
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  auto& sm = *reinterpret_cast<Q8FastSmem<BM, BN, STAGES>*>(smem_raw);
+
+  const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+  const int warp_m = warp / WN, warp_n = warp % WN;
+  const int g = lane >> 2, t = lane & 3;
+  const int m0 = int(blockIdx.x) * BM, n0 = int(blockIdx.y) * BN;
+  const int units = K >> 5;
+
+  float acc[MI][NI][4];
+#pragma unroll
+  for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
+
+  auto each_out = [&](auto&& fn) {
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+      for (int e = 0; e < 4; e += 2) {
+        const int r = m0 + warp_m * RM + mi * 16 + g + (e >> 1) * 8;
+        if (r >= M) continue;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const int c = n0 + warp_n * RN + ni * 8 + 2 * t + j;
+            if (c < N) fn(r, c, acc[mi][ni][e + j]);
+          }
+      }
+  };
+
+  const int windows = (K + kWindow - 1) / kWindow;
+  auto run_start = [&](int i) { return min(i * windows / runs * kWindow, K); };
+  const bool spread = gridDim.z > 1;
+  const int kb = spread ? run_start(int(blockIdx.z)) : 0;
+  const int ke = spread ? run_start(int(blockIdx.z) + 1) : K;
+  const int kt_b = kb >> 6, kt_e = ke >> 6;
+  int run = 0, run_end_kt = run_start(1) >> 6;
+
+  auto load_stage = [&](int st, int kt) {
+    for (int idx = tid; idx < BM * 4; idx += THREADS) {
+      const int r = idx >> 2, c = idx & 3, gm = m0 + r;
+      const bool ok = gm < M;
+      cp_async16(&sm.a[st][r][q8_fast_swz(r, c)], ok ? A + size_t(gm) * K + (kt << 6) + (c << 4) : A, ok);
+    }
+    for (int idx = tid; idx < BN * 4; idx += THREADS) {
+      const int br = idx >> 2, c = idx & 3, gn = n0 + br;
+      const bool ok = gn < N;
+      cp_async16(&sm.b[st][br][q8_fast_swz(br, c)], ok ? W + size_t(gn) * K + (kt << 6) + (c << 4) : W, ok);
+    }
+    for (int idx = tid; idx < BM + BN; idx += THREADS) {
+      if (idx < BM) {
+        const int gm = m0 + idx;
+        const bool ok = gm < M;
+        cp_async8(&sm.da[st][idx][0], ok ? d_a + size_t(gm) * units + (kt << 1) : d_a, ok);
+      } else {
+        const int br = idx - BM, gn = n0 + br;
+        const bool ok = gn < N;
+        cp_async4(&sm.db[st][br][0], ok ? D + size_t(gn) * units + (kt << 1) : D, ok);
+      }
+    }
+  };
+
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) {
+    if (kt_b + s < kt_e) load_stage(s, kt_b + s);
+    cp_async_commit();
+  }
+
+  const int c_local = warp_n * RN;
+  const int r_local = warp_m * RM;
+  for (int kt = kt_b; kt < kt_e; ++kt) {
+    const int step = kt - kt_b;
+    const int st = step % STAGES;
+    cp_async_wait<STAGES - 2>();
+    __syncthreads();
+    const int nk = kt + STAGES - 1;
+    if (nk < kt_e) load_stage((step + STAGES - 1) % STAGES, nk);
+    cp_async_commit();
+
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      uint32_t bf[4][2];
+      float dw[4][2];
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const int br = c_local + p * 16 + (lane & 7) + 8 * (lane >> 4);
+        const int bc = 2 * ks + ((lane >> 3) & 1);
+        uint32_t b4[4];
+        ldmatrix_x4(b4, &sm.b[st][br][q8_fast_swz(br, bc)]);
+        bf[2 * p][0] = b4[0], bf[2 * p][1] = b4[1];
+        bf[2 * p + 1][0] = b4[2], bf[2 * p + 1][1] = b4[3];
+      }
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int br = c_local + ni * 8 + 2 * t;
+        dw[ni][0] = half_of(sm.db[st][br][ks]);
+        dw[ni][1] = half_of(sm.db[st][br + 1][ks]);
+      }
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi) {
+        uint32_t af[4];
+        const int ar = r_local + mi * 16 + (lane & 15);
+        const int ac = 2 * ks + (lane >> 4);
+        ldmatrix_x4(af, &sm.a[st][ar][q8_fast_swz(ar, ac)]);
+        const float dr[2] = {sm.da[st][r_local + mi * 16 + g][ks], sm.da[st][r_local + mi * 16 + g + 8][ks]};
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          int c0[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+          mma_s8_k32_zero(c0, af, bf[ni]);
+#else
+          c0[0] = c0[1] = c0[2] = c0[3] = kMagicBits;
+          mma_s8_k32(c0, af, bf[ni]);
+#endif
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int h = e >> 1, col_j = e & 1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+            const float sf = __int2float_rn(c0[e]);
+#else
+            const float sf = __int_as_float(c0[e]) - kMagic;
+#endif
+            acc[mi][ni][e] = fmaf(sf, dr[h] * dw[ni][col_j], acc[mi][ni][e]);
+          }
+        }
+      }
+    }
+    if (!spread && kt + 1 >= run_end_kt) {
+      each_out([&](int r, int c, float& v) {
+        float* dst = y + size_t(r) * ldy + c;
+        *dst = run == 0 && !accumulate ? v : *dst + v;
+        v = 0.f;
+      });
+      run_end_kt = run_start(++run + 1) >> 6;
+    }
+  }
+  cp_async_wait<0>();
+  if (spread) fold_runs(each_out, y, ldy, M, N, accumulate, runs, parts, count);
+}
+
+template <int BM, int BN, int WM, int WN, int STAGES>
+void launch_q8_0_fast(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
+                      int spread = -1, int want_runs = 0) {
+  constexpr size_t smem = sizeof(Q8FastSmem<BM, BN, STAGES>);
+  constexpr int threads = 32 * WM * WN;
+  static const bool attr = set_dynamic_smem(k_gemm_q8_0_fast<BM, BN, WM, WN, STAGES>, smem);
+  (void)attr;
+  const Scratch& sc = scratch(L);
+  const int runs =
+      want_runs > 0 ? std::min(want_runs, (K + kWindow - 1) / kWindow) : gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
+  const int64_t tiles = int64_t(ceil_div(rows, BM)) * ceil_div(W.rows, BN);
+  const bool fits = runs > 1 && tiles <= kQ8Tiles;
+  float* parts = size_t(runs) * rows * W.rows <= sc.q8_parts_cap ? sc.q8_parts : nullptr;
+  static const int slots = resident_blocks(k_gemm_q8_0_fast<BM, BN, WM, WN, STAGES>, threads, smem);
+  const bool side = fits && (spread == 1 || (spread < 0 && side_by_side(tiles, runs, slots)));
+  const dim3 grid(ceil_div(rows, BM), ceil_div(W.rows, BN), side ? runs : 1);
+  k_gemm_q8_0_fast<BM, BN, WM, WN, STAGES><<<grid, threads, smem, L.st>>>(
+      sc.q8, sc.q8_scale, W.data, W.scales, W.rows, K, y, ldy, rows, int(accumulate), runs, parts, sc.q8_count);
+}
+
 template <class F>
 void launch_q8_cfg(int cfg, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                    int spread = -1, int runs = 0) {
+  if constexpr (std::is_same_v<F, FQ8_0>) {
+    if (opts(L).q8_prefill_fast && rows >= 32 && (K % 64) == 0) {
+      if (rows >= 96) return launch_q8_0_fast<128, 128, 2, 4, 2>(W, K, y, ldy, rows, accumulate, L, spread, runs);
+      return launch_q8_0_fast<64, 128, 2, 4, 3>(W, K, y, ldy, rows, accumulate, L, spread, runs);
+    }
+  }
   constexpr int di = tables::ggml_type_index(F::kDtype);
   switch (cfg) {
 #define X(i, bn, qk, bm)                                                                                     \

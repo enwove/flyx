@@ -291,6 +291,31 @@ void test_inkling2_loop_ctrl() {
     Vec g_fused = down(dfused, size_t(Rn) * Hn);
     Vec g_ref = down(dref, size_t(Rn) * Hn);
     expect_bits("loop_ctrl_apply_norm == apply+rmsnorm H=" + std::to_string(Hn), g_fused, g_ref);
+    // Option prefill_proj_fuse's forms: the apply four columns a thread; the fused norm's bf16 copy of its output
+    // (the router's input) the output's bf16 rounding; the normed concat of cur and msg in bf16 (LoopCtrl's down
+    // GEMM's input) the bf16 rounding of loop_ctrl_prep's float32 rows.  The same bits.
+    {
+      float* dfast = dev<float>(size_t(Rn) * Hn);
+      loop_ctrl_apply(dc, dm, dgf, 2 * Hn, dgf + Hn, 2 * Hn, Rn, Hn, dfast, 0, true);
+      expect_bits("loop_ctrl_apply fast (float4) == generic H=" + std::to_string(Hn), down(dfast, size_t(Rn) * Hn),
+                  down(dtmp, size_t(Rn) * Hn));
+      bf16* dab = dev<bf16>(size_t(Rn) * Hn);
+      loop_ctrl_apply_norm(dc, dm, dgf, 2 * Hn, dgf + Hn, 2 * Hn, dnw, off, eps, Rn, Hn, dfast, Hn, 0, dab);
+      Vec y_also = down(dfast, size_t(Rn) * Hn), y_bf = y_also;
+      round_bf16(y_bf);
+      expect_bits("loop_ctrl_apply_norm with its bf16 copy: y H=" + std::to_string(Hn), y_also, g_ref);
+      expect_bits("loop_ctrl_apply_norm with its bf16 copy: bf16(y) H=" + std::to_string(Hn),
+                  down_bf16(dab, size_t(Rn) * Hn), y_bf);
+      float* dcat = dev<float>(size_t(Rn) * 2 * Hn);
+      bf16* dcat_bf = dev<bf16>(size_t(Rn) * 2 * Hn);
+      loop_ctrl_prep(dc, dm, Rn, Hn, dcat, 0);
+      loop_ctrl_prep_bf16(dc, dm, Rn, Hn, dcat_bf, 0);
+      Vec cat_bf = down(dcat, size_t(Rn) * 2 * Hn);
+      round_bf16(cat_bf);
+      expect_bits("loop_ctrl_prep_bf16 == bf16(loop_ctrl_prep) H=" + std::to_string(Hn),
+                  down_bf16(dcat_bf, size_t(Rn) * 2 * Hn), cat_bf);
+      for (void* p : {(void*)dfast, (void*)dab, (void*)dcat, (void*)dcat_bf}) CK(cudaFree(p));
+    }
     Vec w_f64(size_t(Rn) * Hn);
     for (int r = 0; r < Rn; ++r) {
       Vec row(Hn);
@@ -709,6 +734,31 @@ void test_inkling2_shortconv() {
     Vec want_acc(size_t(R) * C);
     for (size_t i = 0; i < want_acc.size(); ++i) want_acc[i] = base_out[i] + want_out[i];
     expect(std::string("shortconv_pass accumulate dyn=") + std::to_string(with_dyn), got_acc, want_acc, 1e-5);
+
+    // Option prefill_proj_fuse: the float4 kernel (conv 4, more than 16 rows; two tiles of 32 here, the second's
+    // history from x) assigning, accumulating onto out and adding res_src: the generic kernel's outputs and window.
+    {
+      const Vec res = randv(size_t(R) * C, 0.6);
+      float* d_res = up(res);
+      for (int mode : {0, 1, 2}) {
+        Vec outs[2], wins[2];
+        for (int fast : {0, 1}) {
+          CK(cudaMemcpy(d_win, h_st0.data(), w_stride * sizeof(float), cudaMemcpyHostToDevice));
+          float* o = up(base_out);
+          shortconv_pass(d_x, C, d_w, d_dyn, d_win, w_stride, kSlotCur, kSlotCur, kSkipNever, nullptr, 0, kSlotCur,
+                         ch_off, ch_total, C, conv, nh, P, R, o, C, 0, mode != 0, mode == 2 ? d_res : nullptr,
+                         fast != 0);
+          outs[fast] = down(o, size_t(R) * C);
+          wins[fast] = down(d_win, w_stride);
+          CK(cudaFree(o));
+        }
+        const std::string tag = std::string(mode == 0 ? "assign" : mode == 1 ? "accumulate" : "res_src") +
+                                " dyn=" + std::to_string(with_dyn);
+        expect_bits("shortconv_pass float4 == generic, " + tag, outs[1], outs[0]);
+        expect_bits("shortconv_pass float4 == generic, window, " + tag, wins[1], wins[0]);
+      }
+      CK(cudaFree(d_res));
+    }
 
     // Verify round replay + shortconv_fold matches direct prefill on accepted prefix (bit-identical, class P).
     const int R_round = 8, accepted = 5;

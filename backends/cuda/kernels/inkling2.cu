@@ -289,6 +289,8 @@ __global__ void __launch_bounds__(512) k_attn_res_mix(const float* __restrict__ 
 }
 
 // ---- loop_ctrl_prep, loop_ctrl_apply & loop_ctrl_apply_norm --------------------------------
+constexpr int kLoopNormCache = 10;
+
 __global__ void __launch_bounds__(512) k_loop_ctrl_prep(const float* __restrict__ cur, const float* __restrict__ msg,
                                                         int H, float* __restrict__ cat_out) {
   pdl_trigger();
@@ -302,6 +304,37 @@ __global__ void __launch_bounds__(512) k_loop_ctrl_prep(const float* __restrict_
   }
   const float inv = rsqrtf(block512_sum(ss) / float(H) + 1e-6f);
   for (int i = tid; i < H; i += 512) dst[i] = src[i] * inv;
+}
+
+__global__ void __launch_bounds__(512, 2)
+    k_loop_ctrl_prep_bf16(const float* __restrict__ cur, const float* __restrict__ msg, int H,
+                          bf16* __restrict__ cat_out) {
+  pdl_trigger();
+  const int r = blockIdx.x, which = blockIdx.y, tid = threadIdx.x;
+  const float* src = (which == 0 ? cur : msg) + size_t(r) * H;
+  bf16* dst = cat_out + size_t(r) * (2 * H) + (which == 0 ? 0 : H);
+  float xv[kLoopNormCache];
+  float ss = 0.f;
+#pragma unroll
+  for (int u = 0; u < kLoopNormCache; ++u) {
+    const int i = tid + u * 512;
+    if (i < H) {
+      const float v = src[i];
+      xv[u] = v;
+      ss = __fmaf_rn(v, v, ss);
+    }
+  }
+  for (int i = tid + kLoopNormCache * 512; i < H; i += 512) {
+    const float v = src[i];
+    ss = __fmaf_rn(v, v, ss);
+  }
+  const float inv = rsqrtf(block512_sum(ss) / float(H) + 1e-6f);
+#pragma unroll
+  for (int u = 0; u < kLoopNormCache; ++u) {
+    const int i = tid + u * 512;
+    if (i < H) dst[i] = __float2bfloat16_rn(__fmul_rn(xv[u], inv));
+  }
+  for (int i = tid + kLoopNormCache * 512; i < H; i += 512) dst[i] = __float2bfloat16_rn(__fmul_rn(src[i], inv));
 }
 
 __global__ void k_loop_ctrl_apply(const float* __restrict__ cur, const float* __restrict__ msg,
@@ -319,13 +352,30 @@ __global__ void k_loop_ctrl_apply(const float* __restrict__ cur, const float* __
   out[at] = __fmaf_rn(gn, m, __fmaf_rn(-fg, c, c));
 }
 
-constexpr int kLoopNormCache = 10;
+__global__ void k_loop_ctrl_apply_vec4(const float* __restrict__ cur, const float* __restrict__ msg,
+                                       const float* __restrict__ gain, int ld_gain, const float* __restrict__ forget,
+                                       int ld_forget, int H4, float* __restrict__ out) {
+  pdl_trigger();
+  const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+  const int r = blockIdx.y;
+  if (i4 >= H4) return;
+  const size_t at4 = size_t(r) * H4 + i4;
+  const float4 c = reinterpret_cast<const float4*>(cur)[at4];
+  const float4 m = reinterpret_cast<const float4*>(msg)[at4];
+  const float4 g = reinterpret_cast<const float4*>(gain)[size_t(r) * (ld_gain >> 2) + i4];
+  const float4 f = reinterpret_cast<const float4*>(forget)[size_t(r) * (ld_forget >> 2) + i4];
+  reinterpret_cast<float4*>(out)[at4] =
+      make_float4(__fmaf_rn(tanhf(g.x), m.x, __fmaf_rn(-tanhf(f.x), c.x, c.x)),
+                  __fmaf_rn(tanhf(g.y), m.y, __fmaf_rn(-tanhf(f.y), c.y, c.y)),
+                  __fmaf_rn(tanhf(g.z), m.z, __fmaf_rn(-tanhf(f.z), c.z, c.z)),
+                  __fmaf_rn(tanhf(g.w), m.w, __fmaf_rn(-tanhf(f.w), c.w, c.w)));
+}
 
 __global__ void __launch_bounds__(512, 2)
     k_loop_ctrl_apply_norm(const float* __restrict__ cur, const float* __restrict__ msg, const float* __restrict__ gain,
                            int ld_gain, const float* __restrict__ forget, int ld_forget,
                            const float* __restrict__ norm_w, float norm_offset, float norm_eps, int H,
-                           float* __restrict__ y, int ldy) {
+                           float* __restrict__ y, int ldy, bf16* __restrict__ abuf) {
   pdl_trigger();
   const int r = blockIdx.x, tid = threadIdx.x;
   const float* cr = cur + size_t(r) * H;
@@ -333,6 +383,7 @@ __global__ void __launch_bounds__(512, 2)
   const float* gr = gain + size_t(r) * ld_gain;
   const float* fr = forget + size_t(r) * ld_forget;
   float* yr = y + size_t(r) * ldy;
+  bf16* ar = abuf ? abuf + size_t(r) * H : nullptr;
   float xv[kLoopNormCache], wv[kLoopNormCache];
   float ss = 0.f;
 #pragma unroll
@@ -357,13 +408,19 @@ __global__ void __launch_bounds__(512, 2)
 #pragma unroll
   for (int u = 0; u < kLoopNormCache; ++u) {
     const int i = tid + u * 512;
-    if (i < H) yr[i] = (xv[u] * inv) * (norm_offset + wv[u]);
+    if (i < H) {
+      const float v = (xv[u] * inv) * (norm_offset + wv[u]);
+      yr[i] = v;
+      if (ar) ar[i] = __float2bfloat16_rn(v);
+    }
   }
   for (int i = tid + kLoopNormCache * 512; i < H; i += 512) {
     const float c = cr[i], m = mr[i];
     const float gn = tanhf(gr[i]), fg = tanhf(fr[i]);
     const float v = __fmaf_rn(gn, m, __fmaf_rn(-fg, c, c));
-    yr[i] = (v * inv) * (norm_offset + norm_w[i]);
+    const float out_v = (v * inv) * (norm_offset + norm_w[i]);
+    yr[i] = out_v;
+    if (ar) ar[i] = __float2bfloat16_rn(out_v);
   }
 }
 
@@ -793,6 +850,97 @@ __global__ void k_shortconv_pass(const float* __restrict__ x, int ldx, const flo
       const float v = src_r < 0 ? old_h[hist + src_r] : x[size_t(src_r) * ldx + c];
       win_out[size_t(k) * ch_total + ch_off + c] = v;
     }
+  }
+}
+
+// Prefill conv==4 ShortConv: 4 channels per thread with float4 loads/stores and a 3-row sliding register window
+// (1 load of x per row instead of 4), preserving k_shortconv_pass's exact FMA order and race-free win_out update.
+__global__ void k_shortconv_pass_conv4_vec4(const float* __restrict__ x, int ldx4, const float* __restrict__ w,
+                                            const float* __restrict__ dyn, float* __restrict__ win, size_t win_stride4,
+                                            int in_sel, int next_sel, int skip, float* __restrict__ replay,
+                                            size_t replay_stride4, int replay_sel, int ch_off4, int ch_total4, int C4,
+                                            int n_heads, int head_dim4, const DevParams* P, int rows, int tile_rows,
+                                            float* __restrict__ out, int ldo4, int accumulate,
+                                            const float* __restrict__ res_src) {
+  pdl_trigger();
+  const bool skip_state = (skip == kSkipIfStopped && P->stopped) || (skip == kSkipIfNoop && P->noop);
+  const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c4 >= C4) return;
+  const int r0 = blockIdx.y * tile_rows;
+  const int r1 = min(rows, r0 + tile_rows);
+  const float inv_scale = rsqrtf(float((dyn ? 8 : 4) + 1));
+  const int head_idx = dyn ? (c4 / head_dim4) : 0;
+
+  const float4* w4 = reinterpret_cast<const float4*>(w) + size_t(c4) * 4;
+  const float4 wt0 = w4[0], wt1 = w4[1], wt2 = w4[2], wt3 = w4[3];
+  const float4 wc0 = make_float4(wt0.x, wt1.x, wt2.x, wt3.x);
+  const float4 wc1 = make_float4(wt0.y, wt1.y, wt2.y, wt3.y);
+  const float4 wc2 = make_float4(wt0.z, wt1.z, wt2.z, wt3.z);
+  const float4 wc3 = make_float4(wt0.w, wt1.w, wt2.w, wt3.w);
+
+  const float4* x4 = reinterpret_cast<const float4*>(x);
+  float4* out4 = reinterpret_cast<float4*>(out);
+  const float4* res4 = reinterpret_cast<const float4*>(res_src);
+  float4* rep4 = replay ? (reinterpret_cast<float4*>(replay) + size_t(replay_slot_of(P, replay_sel)) * replay_stride4)
+                        : nullptr;
+
+  float4 h0, h1, h2;
+  if (blockIdx.y == 0) {
+    const float4* win_in = reinterpret_cast<const float4*>(win) + size_t(slot_of(P, in_sel)) * win_stride4 + ch_off4;
+    h0 = win_in[size_t(0) * ch_total4 + c4];
+    h1 = win_in[size_t(1) * ch_total4 + c4];
+    h2 = win_in[size_t(2) * ch_total4 + c4];
+  } else {
+    h0 = x4[size_t(r0 - 3) * ldx4 + c4];
+    h1 = x4[size_t(r0 - 2) * ldx4 + c4];
+    h2 = x4[size_t(r0 - 1) * ldx4 + c4];
+  }
+
+  for (int r = r0; r < r1; ++r) {
+    const float4 xr = x4[size_t(r) * ldx4 + c4];
+    if (!skip_state && rep4) rep4[size_t(r) * ch_total4 + ch_off4 + c4] = xr;
+    float ax = __fmaf_rn(h0.x, wc0.x, 0.f);
+    float ay = __fmaf_rn(h0.y, wc0.y, 0.f);
+    float az = __fmaf_rn(h0.z, wc0.z, 0.f);
+    float aw = __fmaf_rn(h0.w, wc0.w, 0.f);
+    ax = __fmaf_rn(h1.x, wc1.x, ax); ay = __fmaf_rn(h1.y, wc1.y, ay);
+    az = __fmaf_rn(h1.z, wc1.z, az); aw = __fmaf_rn(h1.w, wc1.w, aw);
+    ax = __fmaf_rn(h2.x, wc2.x, ax); ay = __fmaf_rn(h2.y, wc2.y, ay);
+    az = __fmaf_rn(h2.z, wc2.z, az); aw = __fmaf_rn(h2.w, wc2.w, aw);
+    ax = __fmaf_rn(xr.x, wc3.x, ax); ay = __fmaf_rn(xr.y, wc3.y, ay);
+    az = __fmaf_rn(xr.z, wc3.z, az); aw = __fmaf_rn(xr.w, wc3.w, aw);
+    if (dyn) {
+      const float4 dh = reinterpret_cast<const float4*>(dyn)[size_t(r) * n_heads + head_idx];
+      ax = __fmaf_rn(xr.x, dh.x, ax); ay = __fmaf_rn(xr.y, dh.x, ay);
+      az = __fmaf_rn(xr.z, dh.x, az); aw = __fmaf_rn(xr.w, dh.x, aw);
+      ax = __fmaf_rn(h2.x, dh.y, ax); ay = __fmaf_rn(h2.y, dh.y, ay);
+      az = __fmaf_rn(h2.z, dh.y, az); aw = __fmaf_rn(h2.w, dh.y, aw);
+      ax = __fmaf_rn(h1.x, dh.z, ax); ay = __fmaf_rn(h1.y, dh.z, ay);
+      az = __fmaf_rn(h1.z, dh.z, az); aw = __fmaf_rn(h1.w, dh.z, aw);
+      ax = __fmaf_rn(h0.x, dh.w, ax); ay = __fmaf_rn(h0.y, dh.w, ay);
+      az = __fmaf_rn(h0.z, dh.w, az); aw = __fmaf_rn(h0.w, dh.w, aw);
+    }
+    const float yx = shortconv_output(xr.x, ax, inv_scale);
+    const float yy = shortconv_output(xr.y, ay, inv_scale);
+    const float yz = shortconv_output(xr.z, az, inv_scale);
+    const float yw = shortconv_output(xr.w, aw, inv_scale);
+    const size_t dst_at = size_t(r) * ldo4 + c4;
+    if (accumulate) {
+      const float4 b = res4 ? res4[dst_at] : out4[dst_at];
+      out4[dst_at] = make_float4(b.x + yx, b.y + yy, b.z + yz, b.w + yw);
+    } else {
+      out4[dst_at] = make_float4(yx, yy, yz, yw);
+    }
+    h0 = h1;
+    h1 = h2;
+    h2 = xr;
+  }
+
+  if (!skip_state && next_sel >= 0 && blockIdx.y == 0) {
+    float4* win_out = reinterpret_cast<float4*>(win) + size_t(slot_of(P, next_sel)) * win_stride4 + ch_off4;
+    win_out[size_t(0) * ch_total4 + c4] = x4[size_t(rows - 3) * ldx4 + c4];
+    win_out[size_t(1) * ch_total4 + c4] = x4[size_t(rows - 2) * ldx4 + c4];
+    win_out[size_t(2) * ch_total4 + c4] = x4[size_t(rows - 1) * ldx4 + c4];
   }
 }
 
@@ -2519,17 +2667,33 @@ void loop_ctrl_prep(const float* cur, const float* msg, int rows, int H, float* 
   k_loop_ctrl_prep<<<dim3(rows, 2), 512, 0, st>>>(cur, msg, H, cat_out);
 }
 
+void loop_ctrl_prep_bf16(const float* cur, const float* msg, int rows, int H, bf16* cat_out, cudaStream_t st) {
+  if (rows <= 0 || H <= 0) return;
+  k_loop_ctrl_prep_bf16<<<dim3(rows, 2), 512, 0, st>>>(cur, msg, H, cat_out);
+}
+
 void loop_ctrl_apply(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,
-                     int ld_forget, int rows, int H, float* out, cudaStream_t st) {
+                     int ld_forget, int rows, int H, float* out, cudaStream_t st, bool fast) {
+  if (rows <= 0 || H <= 0) return;
+  const bool vec4 = fast && (H & 3) == 0 && (ld_gain & 3) == 0 && (ld_forget & 3) == 0 &&
+                    ((reinterpret_cast<uintptr_t>(cur) | reinterpret_cast<uintptr_t>(msg) |
+                      reinterpret_cast<uintptr_t>(gain) | reinterpret_cast<uintptr_t>(forget) |
+                      reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
+  if (vec4) {
+    const int H4 = H >> 2;
+    k_loop_ctrl_apply_vec4<<<dim3(ceil_div(H4, 256), rows), 256, 0, st>>>(cur, msg, gain, ld_gain, forget, ld_forget,
+                                                                          H4, out);
+    return;
+  }
   k_loop_ctrl_apply<<<dim3(ceil_div(H, 256), rows), 256, 0, st>>>(cur, msg, gain, ld_gain, forget, ld_forget, H, out);
 }
 
 void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,
                           int ld_forget, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
-                          float* y, int ldy, cudaStream_t st) {
+                          float* y, int ldy, cudaStream_t st, bf16* abuf) {
   if (rows <= 0 || H <= 0) return;
   k_loop_ctrl_apply_norm<<<rows, 512, 0, st>>>(cur, msg, gain, ld_gain, forget, ld_forget, norm_w, norm_offset,
-                                               norm_eps, H, y, ldy);
+                                               norm_eps, H, y, ldy, abuf);
 }
 
 void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, cudaStream_t st) {
@@ -2589,8 +2753,26 @@ void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, 
 void shortconv_pass(const float* x, int ldx, const float* w, const float* dyn, float* win, size_t win_stride,
                     int in_sel, int next_sel, int skip, float* replay, size_t replay_stride, int replay_sel,
                     int ch_off, int ch_total, int C, int conv, int n_heads, const DevParams* P, int rows, float* out,
-                    int ldo, cudaStream_t st, bool accumulate, const float* res_src) {
+                    int ldo, cudaStream_t st, bool accumulate, const float* res_src, bool fast) {
   if (conv < 2 || conv > kMaxShortConv) throw std::runtime_error("shortconv_pass: conv out of range");
+  if (rows <= 0 || C <= 0) return;
+  const bool dyn_ok = !dyn || (n_heads > 0 && (C % (n_heads * 4)) == 0 && (reinterpret_cast<uintptr_t>(dyn) & 15u) == 0);
+  const bool vec4 = fast && conv == 4 && rows > 16 && (C & 3) == 0 && (ldx & 3) == 0 && (ldo & 3) == 0 &&
+                    (ch_off & 3) == 0 && (ch_total & 3) == 0 && (win_stride & 3) == 0 &&
+                    (!replay || (replay_stride & 3) == 0) && dyn_ok &&
+                    ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
+                      reinterpret_cast<uintptr_t>(win) | reinterpret_cast<uintptr_t>(out) |
+                      reinterpret_cast<uintptr_t>(res_src) | reinterpret_cast<uintptr_t>(replay)) & 15u) == 0;
+  if (vec4) {
+    const int C4 = C >> 2;
+    const int tile_rows = C4 <= 128 ? 32 : 64;
+    const int head_dim4 = dyn ? (C4 / n_heads) : 1;
+    k_shortconv_pass_conv4_vec4<<<dim3(ceil_div(C4, 128), ceil_div(rows, tile_rows)), 128, 0, st>>>(
+        x, ldx >> 2, w, dyn, win, win_stride >> 2, in_sel, next_sel, skip, replay, replay_stride >> 2, replay_sel,
+        ch_off >> 2, ch_total >> 2, C4, n_heads, head_dim4, P, rows, tile_rows, out, ldo >> 2, int(accumulate),
+        res_src);
+    return;
+  }
   const int tile_rows = std::max(16, conv - 1);
   k_shortconv_pass<<<dim3(ceil_div(C, 256), ceil_div(rows, tile_rows)), 256, 0, st>>>(
       x, ldx, w, dyn, win, win_stride, in_sel, next_sel, skip, replay, replay_stride, replay_sel, ch_off, ch_total, C,

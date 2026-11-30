@@ -354,6 +354,33 @@ void test_blocks() {
               same_acc = same_acc && on_y == acc8;
             }
           }
+          // Option q8_prefill_fast (Q8_0 only, K a multiple of 64): its own tile, in turn or side by side, onto y or
+          // not: the configurations' bits.
+          if (W8.dtype == FLYX_DT_GGML_Q8_0) {
+            int cfg0 = 0;
+            while (cfg0 < kBlocksQ8ConfigCount && !gemm_blocks_q8_cfg_compiled(W8.dtype, cfg0)) ++cfg0;
+            KernelOptions fast_opts = opts(TL);
+            fast_opts.q8_prefill_fast = true;
+            Launch TF = TL, TF_in_order = TL_in_order;
+            TF.opt = TF_in_order.opt = &fast_opts;
+            bool fast_same = true;
+            for (int way : {0, 1, 2}) {
+              const int spread = way ? 1 : 0;
+              const Launch& L = way == 2 ? TF_in_order : TF;
+              CK(cudaMemset(dy3, 0xFF, want3.size() * sizeof(float)));
+              gemm_blocks_q8_cfg(cfg0, W8, K2, dy3, N2, R3, false, L, spread, want_runs);
+              CK(cudaGetLastError());
+              fast_same = fast_same && down(dy3, want3.size()) == base;
+              CK(cudaMemcpy(dy3, std::vector<float>(y0.begin(), y0.end()).data(), want3.size() * sizeof(float),
+                            cudaMemcpyHostToDevice));
+              gemm_blocks_q8_cfg(cfg0, W8, K2, dy3, N2, R3, true, L, spread, want_runs);
+              CK(cudaGetLastError());
+              fast_same = fast_same && down(dy3, want3.size()) == acc8;
+            }
+            std::printf("  %-4s %sq8_prefill_fast, %s: the configurations' bits, in turn or side by side, onto y or "
+                        "not\n", fast_same ? "ok" : "FAIL", tag.c_str(), in_runs.c_str());
+            g_fail += !fast_same;
+          }
           std::printf("  %-4s %sinputs in 8 bits, %s: the same bits from every configuration, in turn or side by "
                       "side\n", same8 ? "ok" : "FAIL", tag.c_str(), in_runs.c_str());
           g_fail += !same8;
