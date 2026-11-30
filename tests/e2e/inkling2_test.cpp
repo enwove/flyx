@@ -1761,6 +1761,32 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     return;
   }
   check(fresh_gen(*e, prompt, 12) == want, "4 of 8 experts resident: full residency's tokens");
+  {  // ABI 62: a decoded token's routes off the device at every split, as the placement ranks the experts: all of them
+     // at none resident, none at all 8, never more at more experts; reading them moves nothing
+    double routes[9] = {};
+    flyx_memory_info before{}, after{};
+    api->memory(e->bmodel(), &before);
+    const int n = api->expert_cold_routes ? api->expert_cold_routes(e->bmodel(), 1, routes, 9) : 0;
+    api->memory(e->bmodel(), &after);
+    bool falls = n == 9 && routes[0] > 0 && routes[8] == 0 && after.weights == before.weights;
+    std::string text;
+    for (int k = 0; k < n; ++k) {
+      falls = falls && (k == 0 || routes[k] <= routes[k - 1] + 1e-9);
+      text += " " + std::to_string(routes[k]);
+    }
+    check(falls, "expert_cold_routes: " + std::to_string(n) + " entries," + text);
+    // A prompt pass's rows route to more of them, each counted once, fewer at more experts resident.
+    double wide[9] = {};
+    bool more = api->expert_cold_routes && api->expert_cold_routes(e->bmodel(), 256, wide, 9) == 9 && wide[8] == 0;
+    for (int k = 0; k < 9; ++k) more = more && wide[k] + 1e-9 >= routes[k] && wide[k] <= wide[0] + 1e-9;
+    check(more, "expert_cold_routes, 256 rows: at least a token's at every split, none at all 8 (" +
+                    std::to_string(wide[0]) + " at none)");
+    // ABI 62: the link's measured copy rate, once a process (a second ask the same number): 1 to 1,000 GB/s.
+    double rate = 0, again = 0;
+    check(api->host_copy_rate && api->host_copy_rate(e->bmodel(), &rate) == 0 && rate > 1e6 && rate < 1e9 &&
+              api->host_copy_rate(e->bmodel(), &again) == 0 && again == rate,
+          "host_copy_rate: " + std::to_string(rate / 1e6) + " GB/s");
+  }
   for (int n : {2, 8, 4}) {
     flyx_memory_info before{}, after{};
     api->memory(e->bmodel(), &before);

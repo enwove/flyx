@@ -587,6 +587,49 @@ std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts) con
   return hot;
 }
 
+int ExpertAddressSpace::cold_routes(int rows, double* out, int n_out) {
+  std::lock_guard lock(mutex_);  // the scores are written under it (observe, promote)
+  if (histograms_.empty() || split_.empty() || n_out <= 0 || rows <= 0) return 0;
+  int most = 0;
+  for (const auto& g : split_) most = std::max(most, g.experts);
+  const int n = std::min(n_out, most + 1);
+  // Each mapped layer's experts in the placement's order (its scores, most first): tail[k], the experts past the k
+  // first that `rows` rows route to, each expert taken by a row as often as top_k times its share of the scores (no
+  // score yet: an even share).
+  struct Layer {
+    std::vector<double> tail;
+    int visits = 0;  // a token's visits of the layer (a program can visit one layer's weights twice)
+  };
+  std::map<int, Layer> layers;  // by its gate|up weight, split_at's key
+  for (const auto& mapped : pairs_) ++layers[mapped.weights.first].visits;
+  for (const auto& [pair, h] : histograms_) {
+    std::vector<uint64_t> scores(h.order.scores.begin(), h.order.scores.end());
+    std::sort(scores.begin(), scores.end(), std::greater<>());
+    const size_t e = scores.size();
+    double total = 0;
+    for (const uint64_t v : scores) total += double(v);
+    Layer& l = layers[pair.first];
+    l.tail.assign(e + 1, 0.0);
+    for (size_t k = e; k-- > 0;) {
+      const double share = total > 0 ? double(scores[k]) / total : 1.0 / double(e);
+      const double taken = std::min(1.0, double(h.top_k) * share);  // a row's chance to route to this expert
+      l.tail[k] = l.tail[k + 1] + (rows == 1 ? taken : 1.0 - std::pow(1.0 - taken, double(rows)));
+    }
+  }
+  for (int experts = 0; experts < n; ++experts) {
+    const auto hot = split_at(experts);
+    double routes = 0;
+    for (const auto& [gate, l] : layers) {
+      if (l.tail.empty()) continue;
+      const auto it = hot.find(gate);
+      const int top = int(l.tail.size()) - 1, kept = it == hot.end() ? top : std::clamp(it->second.first, 0, top);
+      routes += double(l.visits) * l.tail[size_t(kept)];
+    }
+    out[experts] = routes;
+  }
+  return n;
+}
+
 int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out) {
   const auto started = std::chrono::steady_clock::now();
   std::unique_lock pages(pages_mu_);

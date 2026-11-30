@@ -794,6 +794,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
                     " rows on a gated delta net (its tree recurrence stages 16 rows)");
   if (prog->phase == FLYX_PHASE_PREFILL) {
     if (const int rc = ensure_prefill_rows(m, prog->max_rows); rc != 0) return rc;
+    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    m->prefill_plans.insert(prog->max_rows);
   }
   if (m->verbose && !used.empty()) {
     std::fprintf(stderr, "flyx-cuda: %s plan (%d rows):", p->phase == FLYX_PHASE_ROUND ? "round" : "prefill",
@@ -818,6 +820,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
 
 void plan_free(flyx_plan* p) {
   if (p && p->phase == FLYX_PHASE_ROUND) forget_graphs(p->m, p);
+  if (p && p->phase == FLYX_PHASE_PREFILL && p->m) {  // the buffers keep its rows until a narrower plan is lowered
+    std::lock_guard<std::mutex> lock(p->m->prefill_mu);
+    if (const auto it = p->m->prefill_plans.find(p->max_rows); it != p->m->prefill_plans.end())
+      p->m->prefill_plans.erase(it);
+  }
   delete p;
 }
 

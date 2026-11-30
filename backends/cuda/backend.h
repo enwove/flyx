@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -653,7 +654,10 @@ struct flyx_bmodel : ModelAllocations {
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
 
-  int prefill_rows = 0;  // rows of the widest prefill plan lowered: the shared prefill buffers hold them
+  // The rows the shared prefill buffers hold: the widest prefill plan alive (prefill_plans).  A wider plan replaces
+  // them; with VMM (prefill_slab) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
+  int prefill_rows = 0;
+  std::multiset<int> prefill_plans;  // the rows of every prefill plan alive (lower, plan_free; under prefill_mu)
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
@@ -1519,10 +1523,16 @@ void run_batch(const BatchPass& bp);
 // runtime/state.cpp
 RowNeeds row_needs(const flyx_bmodel* m);
 int max_drafts(const Block& drafter);  // most drafts a round of this drafter can verify (0: not a drafter)
+// The shared prefill buffers for a plan of `rows` rows about to be lowered: the widest plan alive's, `rows` or wider.
+// Grown where they hold fewer; with VMM also shrunk where no plan alive is wider (their memory then the device's again,
+// beyond what a session's strata pool still maps of the old slab).  Lowering and freeing happen at quiescence: no pass
+// runs on the buffers then.
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
+int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out);
+int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 void seq_free(flyx_seq* s);
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out);

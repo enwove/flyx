@@ -88,6 +88,12 @@ public:
   // plane's page count (the bytes exactly).  1, refused, while a request is open; FLYX_ERR_OOM, the device short part
   // way (the pages moved so far stand); 0 moved, *out what it moved.
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
+  // Reads only (ABI 62, expert_cold_routes): for n = 0 .. n_out - 1, the distinct experts off the device that `rows`
+  // independent rows route to at set_resident(n)'s split (split_at), each layer's experts ranked by the scores the
+  // placement ranks by (Histogram::order.scores), a row taking expert e as often as top_k times its share of the
+  // layer's scores, summed over a token's visits of the mapped layers (rows 1: its cold routes).  Entries written (0:
+  // no mapped layer).
+  int cold_routes(int rows, double* out, int n_out);
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
   void note_rows(int rows);

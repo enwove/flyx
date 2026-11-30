@@ -123,7 +123,7 @@ set(FLYX_CUDA_HOST_SOURCES
   loader/bind.cpp loader/weights.cpp runtime/offload/layer_ring.cpp runtime/offload/split_round.cpp runtime/offload/mapped_experts.cpp runtime/offload/expert_profile.cpp runtime/offload/offload_plan.cpp runtime/offload/expert_placement.cpp runtime/offload/expert_store.cpp runtime/offload/expert_archive.cpp runtime/offload/hybrid_moe.cpp runtime/offload/cold_dot.cpp
   runtime/offload/cpu_gate_up.cpp runtime/offload/hybrid_pool.cpp runtime/offload/cpu_budget.cpp runtime/offload/hybrid_cache.cpp
   runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/device_stats.cpp runtime/tiers.cpp
-  runtime/vision_disk.cpp runtime/strata_profile.cpp runtime/strata_probe.cpp
+  runtime/vision_disk.cpp runtime/strata_profile.cpp runtime/strata_probe.cpp runtime/host_link.cpp
   regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/plan.cpp)
 # The CPU gate|up gives the GPU's bits only with its roundings as written: GCC and Clang in GNU mode would fuse a
 # multiply and an add into one rounding, even across statements (tests/CMakeLists.txt sets the same for cuda_op_test).

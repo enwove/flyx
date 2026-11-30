@@ -469,7 +469,10 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
 // share the same physical memory during decode.
 int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   std::lock_guard<std::mutex> lock(m->prefill_mu);
-  if (rows <= m->prefill_rows) return 0;
+  if (!m->prefill_plans.empty()) rows = std::max(rows, *m->prefill_plans.rbegin());
+  // Wider: always.  Narrower: only over VMM, whose slab sessions map by its handles (a strata pool keeps the old one
+  // alive while it holds it); without it the buffers stay as wide as the widest plan lowered (one allocation).
+  if (rows == m->prefill_rows || (rows < m->prefill_rows && !m->prefill_slab)) return 0;
   try {
     if (m->prefill_ev) CK(cudaEventSynchronize(m->prefill_ev));
     // Any session that mapped the previous VMM slab retains its own shared_ptr to the old handles.

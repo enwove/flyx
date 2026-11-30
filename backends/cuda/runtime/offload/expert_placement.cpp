@@ -97,6 +97,10 @@ int OffloadRuntime::set_expert_residency(flyx_bmodel* m, int experts, flyx_resid
   return mapped_ ? mapped_->set_resident(m, experts, out) : 1;
 }
 
+int OffloadRuntime::expert_cold_routes(int rows, double* out, int n_out) {
+  return mapped_ ? mapped_->cold_routes(rows, out, n_out) : 0;
+}
+
 std::shared_lock<std::shared_mutex> OffloadRuntime::expert_reads() {
   return mapped_ ? mapped_->reading() : std::shared_lock<std::shared_mutex>();
 }
