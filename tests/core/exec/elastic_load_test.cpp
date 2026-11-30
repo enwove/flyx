@@ -46,6 +46,11 @@ int g_open_calls = 0;
 bool g_expert_caps = false, g_layer_caps = false;
 bool g_mapped_experts = false;
 bool g_cpu_experts = false;  // a split of fewer than every expert takes the CPU's arithmetic (cpu_experts)
+// expert_path=auto takes the CPU path (cpu_experts as above), as x8's rates make it, unless the options name the
+// mapped path; g_cpu_path_opens counts the opens it took the CPU path at.
+bool g_auto_cpu_path = false;
+int g_cpu_path_opens = 0;
+uint64_t g_dspark_bytes = 300ull << 20;
 uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
 int g_allocator_experts = -1;
@@ -112,6 +117,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     }
   }
   if (has_mtp) draft_b += g_mtp_bytes;
+  if (has_block(desc, FLYX_BLOCK_DSPARK)) draft_b += g_dspark_bytes;
   out->weights_bytes = g_target_bytes + draft_b;
   if (g_expert_caps || g_layer_caps) {
     const uint32_t requested = g_expert_caps ? opts->gpu_experts_plus_one : opts->gpu_layers_plus_one;
@@ -122,6 +128,9 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->offload_pageable_bytes = uint64_t(8 - kept) * g_expert_bytes;
     if (g_mapped_experts) out->offload_pinned_bytes = out->offload_pageable_bytes;
     out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
+    if (g_auto_cpu_path)
+      out->cpu_experts = kept < 8 && std::string_view(opts->options ? opts->options : "").find("expert_path=mapped") ==
+                                         std::string_view::npos;
   }
   out->target_kv_bytes_per_position = g_kv_row_bytes;
   out->draft_weights_bytes = draft_b;
@@ -145,6 +154,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   const int32_t dw = opts ? opts->draft_weights : FLYX_DRAFT_WEIGHTS_AUTO;
   g_seen_dw.push_back(dw);
   g_opaque_options = opts->options;
+  g_cpu_path_opens += g_auto_cpu_path && g_opaque_options.find("expert_path=mapped") == std::string::npos;
   g_vision_device = opts->vision_device;
   g_vision_quant = opts->vision_quant;
   if (g_non_vram_error) {
@@ -155,7 +165,8 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
     g_err = "Not enough VRAM (simulated non-OOM status -1)";
     return -1;
   }
-  const bool drafted = has_block(desc, FLYX_BLOCK_DFLASH2) || has_block(desc, FLYX_BLOCK_MTP);
+  const bool drafted =
+      has_block(desc, FLYX_BLOCK_DFLASH2) || has_block(desc, FLYX_BLOCK_MTP) || has_block(desc, FLYX_BLOCK_DSPARK);
   const int allowed = !drafted && g_allocator_experts_plain != -1 ? g_allocator_experts_plain : g_allocator_experts;
   if (g_oom_always || (g_oom_eagle4 && has_block(desc, FLYX_BLOCK_EAGLE4)) ||
       (allowed >= 0 && (!g_used_experts || int(g_used_experts - 1) > allowed)) ||
@@ -288,7 +299,9 @@ void reset_hooks() {
   g_generic_rc_with_vram_text = false;
   g_open_calls = 0;
   g_expert_caps = g_layer_caps = false;
-  g_mapped_experts = g_cpu_experts = false;
+  g_mapped_experts = g_cpu_experts = g_auto_cpu_path = false;
+  g_cpu_path_opens = 0;
+  g_dspark_bytes = 300ull << 20;
   g_allocator_experts = -1;
   g_allocator_experts_plain = -1;
   g_refused_experts.clear();
@@ -555,6 +568,75 @@ int main(int argc, char** argv) {
       Engine plain;
       check(plain.load(model, eo, &err) && g_used_experts == 8, "plain decoding fits the same seven experts: " + err);
     }
+  }
+
+  // A backend whose expert_path=auto takes the CPU path (x8's rates) beside a named drafter (MTP, or DSpark beside
+  // tiny Qwen3), at several contexts: where plain decoding's split does not fit beside the drafter, which fails the
+  // load on that path (above), the load reads the cold experts over the link instead (expert_path=mapped), keeps the
+  // drafter and gives the tokens plain decoding gives there.  Scenario 0: the estimate finds no room for plain
+  // decoding's split beside the drafter (as scenario 0 above), and no upload takes the CPU path; 1: the estimate lets
+  // plain decoding's seven through beside a 30 MiB drafter, the device then takes six for plain decoding and five
+  // beside the drafter; 2: as 0 with expert_path=cpu named, which still fails, naming the splits.
+  {
+    const auto assets = std::filesystem::path(model).parent_path();
+    for (const char* drafter : {"mtp", "dspark"})
+      for (int ctx : {128, 1024, 4096})
+        for (int scenario = 0; scenario < 3; ++scenario) {
+          reset_hooks();
+          g_expert_caps = g_auto_cpu_path = true;
+          g_total_vram = 12ull << 30;
+          const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+          g_dflash_savings = 0;  // tiny DSpark's drafter is a DFlash2 block: the MTP layer's bytes for it
+          g_dflash_bytes = g_mtp_bytes;
+          if (scenario == 1) {
+            g_mtp_bytes = g_dspark_bytes = g_dflash_bytes = 30ull << 20;
+            g_allocator_experts = 5;
+            g_allocator_experts_plain = 6;
+            g_free_vram = g_target_bytes + (512ull << 20) + reserve + 7 * (64ull << 20) + (40ull << 20);
+          } else {
+            g_allocator_experts = 3;
+            g_allocator_experts_plain = 6;
+            g_free_vram = g_target_bytes + (512ull << 20) + reserve + 8 * (64ull << 20);
+          }
+          EngineOptions eo;
+          eo.prefill_chunk = 128;
+          eo.backend = "test-host-kv";
+          eo.max_ctx = ctx;
+          eo.drafter = drafter;
+          if (scenario == 2) eo.backend_options = "expert_path=cpu";
+          const bool dspark = std::string_view(drafter) == "dspark";
+          const std::string file = dspark ? (assets / "tiny_qwen3.flyx").string() : model;
+          if (dspark) eo.drafter_files = {(assets / "tiny_dspark_qwen3.flyx").string()};
+          const std::string where = std::string(drafter) + " at " + std::to_string(ctx) + ", scenario " +
+                                    std::to_string(scenario) + ": ";
+          Engine e;
+          err.clear();
+          const bool loaded = e.load(file, eo, &err);
+          if (scenario == 2) {
+            check(!loaded && err.find("plain decoding loads at") != std::string::npos &&
+                      g_opaque_options.find("expert_path=mapped") == std::string::npos,
+                  where + "a named expert_path=cpu keeps the CPU path and fails, naming the splits: " + err);
+            continue;
+          }
+          const bool adjusted = std::any_of(e.load_adjustments().begin(), e.load_adjustments().end(),
+                                            [](const LoadAdjustment& a) { return a.kind == "expert_path"; });
+          check(loaded && std::string(e.drafter()) == drafter && adjusted &&
+                    g_opaque_options.find("expert_path=mapped") != std::string::npos &&
+                    int(g_used_experts) - 1 <= g_allocator_experts &&
+                    (scenario == 0 ? g_cpu_path_opens == 0 : g_cpu_path_opens > 0),
+                where + "auto's CPU path gives way to the mapped path beside the named drafter, which loads (" +
+                    std::to_string(g_cpu_path_opens) + " opens on the CPU path): " + err);
+          if (!loaded) continue;
+          const std::vector<int32_t> drafted = tokens(e);
+          EngineOptions plain_eo = eo;
+          plain_eo.drafter = "none";
+          plain_eo.drafter_files.clear();
+          plain_eo.speculative = false;
+          plain_eo.backend_options = "expert_path=mapped";
+          Engine plain;
+          check(plain.load(file, plain_eo, &err) && drafted.size() == 12 && tokens(plain) == drafted,
+                where + "plain decoding on the mapped path gives the drafter's tokens: " + err);
+        }
   }
 
   // Where the named drafter's retries stop at the split plain decoding loads at, the load stands: the estimate keeps
