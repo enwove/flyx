@@ -22,7 +22,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 
-from fixture_stamp import ROOT, inputs_digest
+from fixture_common import ROOT, inputs_digest
 
 CONVERT = ROOT / "python" / "convert"
 SPECIALS = ["<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>"]

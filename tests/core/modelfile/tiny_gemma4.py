@@ -64,8 +64,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 
-from fixture_stamp import ROOT, inputs_digest
-from tiny_gpt_oss import byte_tokens, quantized  # the tiny gpt-oss's: the same byte tokens, the same GGML blocks
+from fixture_common import ROOT, byte_tokens, inputs_digest, quantized
 
 CONVERT, E2E = ROOT / "python" / "convert", ROOT / "tests" / "e2e"
 H, NH, INTER, WINDOW, VOCAB = 64, 4, 96, 8, 512
@@ -85,12 +84,13 @@ QK_LO, QK_HI = 0.6, 0.8  # q and k norm weights (see put below)
 
 
 def made_from() -> str:
-    """What the files are made from (their stamp): this script; tiny_gpt_oss.py (byte_tokens, quantized); make_gguf.py
-    (nvfp4_blocks, the nvfp4 writer make_gguf.main passes) and tests/e2e/make_tiny.py (quantize_nvfp4, write_nvfp4's);
-    python/convert (the .flyx files, write_hf's split); the packages that make them."""
+    """What the files are made from (their stamp): this script; fixture_common.py (byte_tokens, quantized);
+    make_gguf.py (nvfp4_blocks, the nvfp4 writer make_gguf.main passes) and tests/e2e/make_tiny.py (quantize_nvfp4,
+    write_nvfp4's); python/convert (the .flyx files, write_hf's split); the packages that make them."""
     here = Path(__file__).resolve().parent
     return inputs_digest(Path(__file__), ("torch", "transformers", "tokenizers", "safetensors", "gguf", "numpy"),
-                         files=(here / "tiny_gpt_oss.py", here / "make_gguf.py", E2E / "make_tiny.py"), dirs=(CONVERT,))
+                         files=(here / "fixture_common.py", here / "make_gguf.py", E2E / "make_tiny.py"),
+                         dirs=(CONVERT,))
 
 
 def qk_norm_weights(rng, hd: int):
