@@ -103,7 +103,7 @@ def round_key(d: dict) -> tuple:
     return key({**ROUND_DEFAULTS, **d}, ROUND_KEYS)
 # GGML block types by name: FLYX_DT_GGML_<name> in include/flyx/backend_abi.h
 GGML_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ2_XXS", "IQ2_XS",
-              "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "IQ4_NL", "IQ4_XS", "MXFP4", "Q2_0")
+              "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "IQ4_NL", "IQ4_XS", "MXFP4", "Q2_0", "NVFP4")
 # The families of rules: bit i of a sku's `families` is FAMILIES[i]; the keys each takes in [defaults] or [rules].
 FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": ("blocks",),
             "blocks_q8": ("blocks_q8",), "blocks_q8_runs": ("blocks_q8_runs",), "blocks_round": ("blocks_round",),
@@ -113,7 +113,7 @@ MOE_KEYS = ("columns", "units")
 MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
 # The types every moe_dp4a configuration is compiled for, the others the original tiles alone (kernels.cuh:
 # kMoeDp4aTypes).
-MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K"})
+MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K", "NVFP4"})
 # bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's in three parts, a drafting pass's in one.
 MT_PARTS = {"bf16_rows": 3, "bf16_draft": 1}
 MT_ROWS = (17, 64)

@@ -630,7 +630,7 @@ int main() {
     // layouts.
     for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
       const bool nv = dtype == FLYX_DT_GGML_NVFP4;
-      for (int cols : nv ? std::vector<int>{64, 256, 1152, 2304, 4352} : std::vector<int>{32, 256, 1152, 2304}) {
+      for (int cols : nv ? std::vector<int>{64, 256, 1152, 1408, 2304, 4352} : std::vector<int>{32, 256, 1152, 1408, 2304}) {
         const int per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype), blocks = cols / per;
         constexpr int kRows = 11, kInputs = 12;
         std::vector<uint8_t> data(size_t(kRows) * blocks * bytes);
@@ -673,9 +673,9 @@ int main() {
             bounded = bounded && std::fabs(double(got) - exact) <= bound;
           }
         test::check(bounded, "GPU-order cold dot vs float64 of its 8-bit inputs: " + name);
-        for (int kind = 0; kind < 3; ++kind) {  // scalar, AVX2, AVX-512 (its AVX2 kernel)
+        for (int kind = 0; kind < 4; ++kind) {  // scalar, AVX2, AVX-512 BW, AVX-512 VNNI (the widest this CPU has)
           cuda::ExpertKernel shared = nullptr;
-          const cuda::QuantDot dot = cuda::cold_gpu_q8_kernel(dtype, cols, isas[kind], &shared);
+          const cuda::QuantDot dot = cuda::cold_gpu_q8_kernel(dtype, cols, isas[std::min(kind, 2)], &shared, kind == 3);
           if (!dot || !shared) {
             test::check(false, "GPU-order cold dot for every instruction set: " + name);
             continue;

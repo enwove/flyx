@@ -80,8 +80,8 @@ TestExperts test_experts(int dtype, int E, int N, int K, float* rs, bool host) {
     t.payload = t.w.blk.data;
     t.scales = t.w.blk.scales;
   }
-  t.payload_bytes = size_t(E) * N * (K / 256) * cpu_gate_up_stride(dtype);
-  t.scale_bytes = size_t(E) * N * (K / 256) * cpu_gate_up_scale_bytes(dtype);
+  t.payload_bytes = size_t(E) * N * size_t(K) * cpu_gate_up_stride(dtype) / 256;
+  t.scale_bytes = size_t(E) * N * size_t(K) * cpu_gate_up_scale_bytes(dtype) / 256;
   return t;
 }
 void free_experts(const TestExperts& t) {
@@ -544,6 +544,208 @@ void hybrid_long_round_case() {
                                  std::to_string(ms) + " ms (awake for the rounds' length)");
 }
 
+// Whole-expert hybrid round (gate|up + exact SiTU + q8 + down) against the GPU's exact-SiTU round: bit-identical
+// down_buf and weighted sum both when the CPU answers in time and when the wait runs out and the GPU falls back.
+void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shape) {
+  const int E = shape.E, top_k = shape.top_k, K = shape.K, I = shape.I, N = 2 * I, H = K;
+  const int M = R * top_k;
+  seed("hybrid_whole_expert", dtype, R, int(late), K, I);
+  std::vector<int> ids(static_cast<size_t>(M), 0);
+  for (int r = 0; r < R; ++r) {
+    std::vector<int> pick;
+    while (int(pick.size()) < top_k) {
+      const int e = int(rng() % E);
+      if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
+    }
+    for (int k = 0; k < top_k; ++k) ids[size_t(r) * top_k + k] = pick[size_t(k)];
+  }
+  int* eidx = dev<int>(ids.size());
+  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  float* x = up(randv(size_t(R) * K, 0.25));
+  float* ew = up(randv(size_t(M), 0.5));
+  Vec g_gains(static_cast<size_t>(E)), d_gains(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e) {
+    g_gains[size_t(e)] = 0.5 + 0.125 * (e % 9);
+    d_gains[size_t(e)] = 0.75 + 0.0625 * (e % 7);
+  }
+  float* rs_g = up(g_gains);
+  float* rs_d = up(d_gains);
+  const TestExperts gate = test_experts(dtype, E, N, K, rs_g, true);
+  const TestExperts down = test_experts(dtype, E, H, I, rs_d, true);
+
+  MoeScratch sc{};
+  sc.chunk_rows = R;
+  sc.max_experts = E;
+  sc.max_top_k = top_k;
+  sc.pairs = dev<int>(ids.size());
+  sc.tasks = dev<MoeTask>(ids.size());
+  sc.n_tasks = dev<int>(1);
+  sc.stage_elems = std::max(size_t(R) * K, size_t(M) * I);
+  sc.q8_a = dev<int8_t>(sc.stage_elems);
+  sc.q8_d = dev<float>(sc.stage_elems / 32);
+  sc.q8_s = dev<float>(sc.stage_elems / 16);
+  sc.down_buf = dev<float>(size_t(M) * H);
+
+  const float beta = 6.f, lb = 8.f;
+  float* act = dev<float>(size_t(M) * I);
+  float* want_out_d = dev<float>(size_t(R) * H);
+  float* got_out_d = dev<float>(size_t(R) * H);
+  KernelOptions rounds;
+  Launch paired = paired_rounds(dtype, &rounds);
+  rounds.moe_situ = kSituExact;
+  paired.round_rows = R;
+  paired.pass_rows = R;
+
+  // Baseline GPU-only whole expert.
+  moe_stage_q8(x, K, K, R, sc, false, TL.st);
+  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, beta, lb, true, act, I, &sc, paired, true);
+  moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
+  CK(cudaDeviceSynchronize());
+  const auto want_slots = fetch(sc.down_buf, size_t(M) * H);
+  const auto want_out = fetch(want_out_d, size_t(R) * H);
+
+  // Whole-expert hybrid run.
+  HybridPool pool(4, cpu_gate_up_isa());
+  constexpr size_t kPage = 4096;
+  for (auto [base, bytes] : {std::pair{gate.payload, gate.payload_bytes},
+                             std::pair{static_cast<const uint8_t*>(gate.scales), gate.scale_bytes},
+                             std::pair{down.payload, down.payload_bytes},
+                             std::pair{static_cast<const uint8_t*>(down.scales), down.scale_bytes}}) {
+    const size_t pages = (bytes + kPage - 1) / kPage;
+    pool.add_plane(base, pages, kPage);
+    for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, true);
+  }
+  uint8_t* cpu_ok = dev<uint8_t>(E);
+  CK(cudaMemset(cpu_ok, 1, E));
+  HybridMailbox layout{};
+  const size_t box_bytes = hybrid_mailbox_layout(K, std::max(N, H), &layout);
+  void* raw_box = nullptr;
+  CK(cudaHostAlloc(&raw_box, box_bytes, cudaHostAllocMapped));
+  std::memset(raw_box, 0, box_bytes);
+  auto* box = static_cast<HybridMailbox*>(raw_box);
+  *box = layout;
+  if (!late) {
+    pool.add(box);
+    pool.wake();
+  }
+  HybridVisit* visit = dev<HybridVisit>(1);
+  CK(cudaMemset(visit, 0, sizeof(HybridVisit)));
+  int* ids_out = dev<int>(ids.size());
+  CK(cudaMemset(act, 0xff, size_t(M) * I * sizeof(float)));
+  CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
+
+  moe_stage_q8(x, K, K, R, sc, false, TL.st);
+  HybridPublish pub;
+  pub.slots = eidx;
+  pub.ids = eidx;
+  pub.rows = R;
+  pub.top_k = top_k;
+  pub.experts = E;
+  pub.cpu_ok = cpu_ok;
+  pub.take = hybrid_share_take(500);
+  pub.q8_a = sc.q8_a;
+  pub.q8_d = sc.q8_d;
+  pub.K = K;
+  pub.N = N;
+  pub.dtype = dtype;
+  pub.payload = gate.payload;
+  pub.scales = gate.scales;
+  pub.expert_payload = gate.payload_bytes / E;
+  pub.expert_scales = gate.scale_bytes / E;
+  pub.gains = rs_g;
+  pub.down_dtype = dtype;
+  pub.down_N = H;
+  pub.I = I;
+  pub.situ_beta = beta;
+  pub.situ_linear_beta = lb;
+  pub.down_payload = down.payload;
+  pub.down_scales = down.scales;
+  pub.down_expert_payload = down.payload_bytes / E;
+  pub.down_expert_scales = down.scale_bytes / E;
+  pub.down_gains = rs_d;
+  pub.box = box;
+  pub.box_K = box->K_max;
+  pub.box_N = box->N_max;
+  pub.visit = visit;
+  pub.ids_out = ids_out;
+  hybrid_publish(pub, TL.st);
+
+  const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
+  const int grouped =
+      moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, beta, lb, true, act, I, &sc, paired, true, nullptr, every);
+  moe_bank_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired, nullptr, grouped,
+                {every, true});
+  hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
+  const int pairs = std::min(M, kHybridMaxJobs * R);
+  {
+    const ExpertMat blocks = nvfp4_q8_view(gate.w);
+    HybridFinish fin;
+    fin.box = box;
+    fin.visit = visit;
+    fin.q8_a = box->x();
+    fin.q8_d = box->dx();
+    fin.W = blocks.blk.data;
+    fin.D = blocks.blk.scales;
+    fin.RS = rs_g;
+    fin.N = N;
+    fin.I = I;
+    fin.K = K;
+    fin.top_k = top_k;
+    fin.situ_beta = beta;
+    fin.situ_linear_beta = lb;
+    fin.exact_situ = true;
+    fin.only_if_late = true;
+    fin.out = act;
+    fin.ld_out = I;
+    hybrid_finish(fin, dtype, true, pairs, TL.st);
+  }
+  hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st);
+  {
+    const ExpertMat blocks = nvfp4_q8_view(down.w);
+    HybridFinish fin;
+    fin.box = box;
+    fin.visit = visit;
+    fin.q8_a = sc.q8_a;
+    fin.q8_d = sc.q8_d;
+    fin.W = blocks.blk.data;
+    fin.D = blocks.blk.scales;
+    fin.RS = rs_d;
+    fin.N = H;
+    fin.I = H;
+    fin.K = I;
+    fin.top_k = top_k;
+    fin.out = sc.down_buf;
+    fin.ld_out = H;
+    hybrid_finish_down(fin, dtype, pairs, TL.st);
+  }
+  moe_sum_slots(sc.down_buf, ew, R, top_k, H, got_out_d, false, TL.st);
+  CK(cudaDeviceSynchronize());
+
+  const auto got_slots = fetch(sc.down_buf, size_t(M) * H);
+  const auto got_out = fetch(got_out_d, size_t(R) * H);
+  const auto got_visit = fetch(visit, 1)[0];
+  if (!late) pool.remove(box);
+
+  size_t same_slots = 0, same_out = 0;
+  for (size_t i = 0; i < want_slots.size(); ++i)
+    same_slots += std::memcmp(&want_slots[i], &got_slots[i], sizeof(float)) == 0;
+  for (size_t i = 0; i < want_out.size(); ++i)
+    same_out += std::memcmp(&want_out[i], &got_out[i], sizeof(float)) == 0;
+  const bool state_ok = got_visit.count > 0 && (late ? got_visit.late != 0 : got_visit.late == 0);
+  check(state_ok && same_slots == want_slots.size() && same_out == want_out.size(),
+        std::string("hybrid whole-expert ") + type_name(dtype) + " R=" + std::to_string(R) +
+            (late ? " late" : " in time") + " count=" + std::to_string(got_visit.count) + " slots " +
+            std::to_string(same_slots) + "/" + std::to_string(want_slots.size()) + " out " +
+            std::to_string(same_out) + "/" + std::to_string(want_out.size()));
+
+  CK(cudaFreeHost(raw_box));
+  for (void* p : std::initializer_list<void*>{eidx, x, ew, rs_g, rs_d, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d,
+                                              sc.q8_s, sc.down_buf, act, want_out_d, got_out_d, cpu_ok, visit, ids_out})
+    if (p) CK(cudaFree(p));
+  free_experts(gate);
+  free_experts(down);
+}
+
 }  // namespace
 
 void test_hybrid_gate_up() {
@@ -774,6 +976,10 @@ void test_hybrid_gate_up() {
       for (bool fused : {true, false})
         for (HybridMode mode : {HybridMode::in_time, HybridMode::late})
           hybrid_round_case(dtype, R, fused, mode, HybridRoundShape{16, 8, 2304, 1152});
+  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0})
+    for (int R : {1, 4})
+      for (bool late : {false, true})
+        hybrid_whole_expert_case(dtype, R, late, HybridRoundShape{16, 8, 2304, 1152});
 }
 
 }  // namespace flyx::optest

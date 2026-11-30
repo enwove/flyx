@@ -90,9 +90,10 @@ float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int c
 // expert_cpu_order=gpu (cold_q8.cpp): GGUF NVFP4 and Q8_0 in the GPU's q8 rounds' order, on the GPU's 8-bit groups
 // (prepare_cold_q8): lane u % 32 adds unit u's exact integer sums (NVFP4: its two 16-value groups', low first) as
 // fmaf(float(sum), input d * weight factor, lane), then the warp's xor tree; the GPU's bits for the same inputs (the q8
-// rounds, moe_nvfp4_rounds=q8; Q8_0's rounds always).  The scalar function defines them; AVX2 tiles of up to eight
-// input rows give them too.  Null for another type, or a row that is not whole blocks.
-QuantDot cold_gpu_q8_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr);
+// rounds, moe_nvfp4_rounds=q8; Q8_0's rounds always).  The scalar function defines them; AVX2, AVX-512 BW and AVX-512
+// VNNI tiles of up to eight input rows give them too.  Null for another type, or a row that is not whole blocks.
+// vnni = false keeps AVX-512 CPUs with VNNI on the BW kernels (tests).
+QuantDot cold_gpu_q8_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr, bool vnni = true);
 float cold_gpu_q8_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
 // The CPU path's gate|up activation of n columns as situ_exact.h computes it (moe_situ=exact: the GPU's bits for the
 // same gate and up values); built where nothing fuses its roundings (cold_q8.cpp).

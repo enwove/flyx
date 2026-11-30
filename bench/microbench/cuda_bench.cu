@@ -246,14 +246,10 @@ void bench_moe_projection(int dtype, bool down) {
   for (int rows : {1, 2, 4, 6, 8, 16}) {
     const int distinct = make_moe_routes(indices, rows, E, top);
     const size_t bytes = distinct * expert_bytes;
-    // -1: the rules (default); then every configuration this build compiles for the type, op and row band.  NVFP4:
-    // each rounds kernel (moe_nvfp4_rounds: 0 mma, 1 vec, 2 q8), the rate each takes on this GPU.
-    for (int v = -1; v < (nvfp4 ? 3 : kMoeDp4aConfigCount); ++v) {
-      if (nvfp4 && v < 0) continue;
-      if (!nvfp4 && v >= 0 && !moe_dp4a_compiled(dtype, v, !down, rows)) continue;
-      if (nvfp4) options.moe_nvfp4_rounds = v;
-      else options.moe_dp4a = v;
-      const bool q8 = nvfp4 && v == kNvfp4RoundsQ8;
+    auto run_case = [&](int rounds_kind, int dp4a_cfg, const char* label) {
+      if (nvfp4) options.moe_nvfp4_rounds = rounds_kind;
+      options.moe_dp4a = dp4a_cfg;
+      const bool q8 = nvfp4 && rounds_kind == kNvfp4RoundsQ8;
       // q8 gate|up reads rows the norm staged (as rounds do); its down stages the activation itself.
       if (q8 && !down) moe_stage_q8(act_f32, K, K, rows, sc, false, st);
       cudaGraph_t graph;
@@ -262,8 +258,8 @@ void bench_moe_projection(int dtype, bool down) {
       for (int i = 0; i < kMoeRouteSets; ++i) {
         const int* eidx = indices + i * rows * top;
         if (nvfp4 && down)
-          moe_down(v == kNvfp4RoundsMma ? x : act_f32, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch,
-                   v == kNvfp4RoundsMma ? act : nullptr);
+          moe_down(rounds_kind == kNvfp4RoundsMma ? x : act_f32, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc,
+                   launch, rounds_kind == kNvfp4RoundsMma ? act : nullptr);
         else if (nvfp4)
           moe_gate_up(act_f32, K, W, eidx, rows, top, I, K, 6.f, 8.f, true, gu_out, I, &sc, launch, q8, nullptr);
         else if (down)
@@ -276,11 +272,23 @@ void bench_moe_projection(int dtype, bool down) {
       const double ms = time_ms([&] { CK(cudaGraphLaunch(exec, 0)); }, 5) / kMoeRouteSets;
       CK(cudaGraphExecDestroy(exec));
       CK(cudaGraphDestroy(graph));
-      std::printf("%-7s %-8s %4d %4d %4d %7d %12.3f %-8s %10.2f %9.1f\n", down ? "down" : "gate|up",
-                  nvfp4 ? "NVFP4" : block_type_name(dtype), N, K, rows, distinct, bytes / 1e6,
-                  nvfp4 ? (v == kNvfp4RoundsQ8 ? "q8" : v == kNvfp4RoundsVec ? "vec" : "mma")
-                        : moe_dp4a_name(options.moe_dp4a),
-                  ms * 1e3, bytes / (ms * 1e6));
+      std::printf("%-7s %-8s %4d %4d %4d %7d %12.3f %-11s %10.2f %9.1f\n", down ? "down" : "gate|up",
+                  nvfp4 ? "NVFP4" : block_type_name(dtype), N, K, rows, distinct, bytes / 1e6, label, ms * 1e3,
+                  bytes / (ms * 1e6));
+    };
+    if (nvfp4) {
+      run_case(kNvfp4RoundsMma, -1, "mma");
+      run_case(kNvfp4RoundsVec, -1, "vec");
+      for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
+        if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows)) continue;
+        const std::string name = c < 0 ? "q8" : (std::string("q8:") + moe_dp4a_name(c));
+        run_case(kNvfp4RoundsQ8, c, name.c_str());
+      }
+    } else {
+      for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
+        if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows)) continue;
+        run_case(kNvfp4RoundsMma, c, moe_dp4a_name(c));
+      }
     }
     std::fflush(stdout);
   }
@@ -298,9 +306,10 @@ void bench_moe() {
               "Gate|up reads pre-staged Q8 and writes fused SiTU in BF16. Down includes the weighted sum and reads "
               "staged BF16 (NVFP4) or stages Q8 (Q4_K). Each call builds its grouping when rows > 1.\n"
               "Q4_K down uses K=1280, the next whole 256-value block above 1152. NVFP4 down uses K=1152.\n"
-              "op      format      N    K rows experts  distinct_MB variant     us/call  eff_GB/s\n", driver);
+              "op      format      N    K rows experts  distinct_MB variant        us/call  eff_GB/s\n", driver);
   blocks_init();
-  for (int dtype : kMoeDp4aTypes) bench_moe_projection(dtype, false);
+  for (int dtype : kMoeDp4aTypes)
+    if (dtype != FLYX_DT_GGML_NVFP4) bench_moe_projection(dtype, false);
   bench_moe_projection(FLYX_DT_GGML_NVFP4, false);
   bench_moe_projection(FLYX_DT_GGML_NVFP4, true);
   bench_moe_projection(FLYX_DT_GGML_Q4_K, true);

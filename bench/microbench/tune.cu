@@ -222,9 +222,13 @@ void print_summary(const char* family, const char* what, const std::vector<Mat>&
               family, what, rules, defaults, 100 * (rules / defaults - 1), best_us(mats, costs, cls));
 }
 
+const char* moe_type_name(int dtype) {
+  return dtype == FLYX_DT_GGML_NVFP4 ? "NVFP4" : block_type_name(dtype);
+}
+
 std::string types_list(const std::vector<int>& types) {
   std::string s = "types = [";
-  for (size_t i = 0; i < types.size(); ++i) s += (i ? ", \"" : "\"") + std::string(block_type_name(types[i])) + "\"";
+  for (size_t i = 0; i < types.size(); ++i) s += (i ? ", \"" : "\"") + std::string(moe_type_name(types[i])) + "\"";
   return s + "], ";
 }
 
@@ -920,14 +924,27 @@ Costs time_moe(const std::vector<MoeMat>& mats) {
   const Launch L{st, nullptr, &options};
   for (size_t m = 0; m < mats.size(); ++m) {
     const MoeMat& a = mats[m];
+    const bool nvfp4 = a.dtype == FLYX_DT_GGML_NVFP4;
     const int I = a.N / 2, max_pairs = kMaxRows * a.top_k;
+    options.moe_nvfp4_rounds = nvfp4 ? kNvfp4RoundsQ8 : g_bench_opts.moe_nvfp4_rounds;
     MoeBenchBuffers mem;
-    std::vector<BlockMat> packed = block_copies(a.dtype, a.E * a.N, a.K);
+    std::vector<BlockMat> packed;
     ExpertMat W{};
     W.n_experts = a.E;
     W.N = a.N;
-    W.blk = packed.front();
-    W.blk.q8 = true;
+    if (nvfp4) {
+      const size_t values = size_t(a.E) * a.N * a.K;
+      uint8_t* q = mem.alloc<uint8_t>(values / 2);
+      uint8_t* s = mem.alloc<uint8_t>(values / 16);
+      k_fill<<<1024, 256>>>(q, values / 2, 101u, 0, 0);
+      k_fill<<<1024, 256>>>(s, values / 16, 103u, 16, 32);
+      W.q = q;
+      W.s = s;
+    } else {
+      packed = block_copies(a.dtype, a.E * a.N, a.K);
+      W.blk = packed.front();
+      W.blk.q8 = true;
+    }
     float* rs = mem.alloc<float>(a.E);
     k_fill_f<<<1, 256>>>(rs, a.E, 7u, 0.5f, 0.5f);
     W.rs = rs;
@@ -945,7 +962,8 @@ Costs time_moe(const std::vector<MoeMat>& mats) {
     float* x = mem.alloc<float>(sc.stage_elems);
     k_fill_f<<<64, 256>>>(x, sc.stage_elems, 31u, -1.f, 2.f);
     moe_stage_q8(x, a.K, a.K, kMaxRows, sc, moe_q8_mins(W), 0);
-    bf16* act = mem.alloc<bf16>(size_t(max_pairs) * I);
+    float* gu_out = nvfp4 ? mem.alloc<float>(size_t(max_pairs) * I) : nullptr;
+    bf16* act = nvfp4 ? nullptr : mem.alloc<bf16>(size_t(max_pairs) * I);
     int* indices = mem.alloc<int>(size_t(kMoeRouteSets) * max_pairs);
     std::vector<int> cands;
     for (int k = 0; k < kMoeDp4aConfigCount; ++k)
@@ -959,8 +977,8 @@ Costs time_moe(const std::vector<MoeMat>& mats) {
         cudaGraphExec_t exec;
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
         for (int i = 0; i < kMoeRouteSets; ++i)
-          moe_gate_up(x, a.K, W, indices + size_t(i) * rows * a.top_k, rows, a.top_k, I, a.K, 6.f, 8.f, true,
-                      nullptr, I, &sc, L, true, act);
+          moe_gate_up(x, a.K, W, indices + size_t(i) * rows * a.top_k, rows, a.top_k, I, a.K, 6.f, 8.f, true, gu_out,
+                      I, &sc, L, true, act);
         CK(cudaStreamEndCapture(st, &graph));
         CK(cudaGraphInstantiate(&exec, graph, 0));
         const double ms = time_ms([&] { CK(cudaGraphLaunch(exec, 0)); }, reps) / kMoeRouteSets;
@@ -979,7 +997,7 @@ Costs time_moe(const std::vector<MoeMat>& mats) {
         }
     }
     free_copies(packed);
-    std::fprintf(stderr, "moe: %s %d x %d x %d (%zu of %zu)\n", block_type_name(a.dtype), a.E, a.N, a.K, m + 1,
+    std::fprintf(stderr, "moe: %s %d x %d x %d (%zu of %zu)\n", moe_type_name(a.dtype), a.E, a.N, a.K, m + 1,
                  mats.size());
   }
   CK(cudaStreamDestroy(st));

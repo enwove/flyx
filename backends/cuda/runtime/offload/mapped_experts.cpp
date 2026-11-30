@@ -255,23 +255,26 @@ void ExpertAddressSpace::publish_residency(std::pair<int, int> pair, Histogram& 
     }
 }
 
-// Every page of the expert's gate|up payload is host memory the CPU's workers may read, and so are its block scales
-// (their mapped pages, or the host copy of a plane in device memory).
+// Every page of the expert's gate|up (and down when hybrid_down) payload is host memory the CPU's workers may read,
+// and so are its block scales (their mapped pages, or the host copy of a plane in device memory).
 bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot) const {
-  const ExpertMat& g = layer.gate.mat;
-  const uint8_t* data = g.packed() ? g.blk.data : g.q;
-  const auto* scales = g.packed() ? reinterpret_cast<const uint8_t*>(g.blk.scales) : g.s;
-  bool payload = false, scale = layer.cpu_scales && layer.cpu_scales != static_cast<const void*>(scales);
-  for (const auto& plane : planes_) {
-    if (plane.data != data && plane.data != scales) continue;
-    if (plane.data == scales && scale) continue;  // the host copy
-    if (plane.hot.empty() || !plane.host_reads) return false;
-    const size_t first = slot * plane.stride / granule_, last = ((slot + 1) * plane.stride - 1) / granule_;
-    for (size_t p = first; p <= last; ++p)
-      if (plane.hot[p]) return false;
-    (plane.data == scales ? scale : payload) = true;
-  }
-  return payload && scale && layer.cpu_scales;
+  auto mat_readable = [&](const ExpertMat& mat, const void* cpu_scales) {
+    const uint8_t* data = mat.packed() ? mat.blk.data : mat.q;
+    const auto* scales = mat.packed() ? reinterpret_cast<const uint8_t*>(mat.blk.scales) : mat.s;
+    bool payload = false, scale = cpu_scales && cpu_scales != static_cast<const void*>(scales);
+    for (const auto& plane : planes_) {
+      if (plane.data != data && plane.data != scales) continue;
+      if (plane.data == scales && scale) continue;  // the host copy
+      if (plane.hot.empty() || !plane.host_reads) return false;
+      const size_t first = slot * plane.stride / granule_, last = ((slot + 1) * plane.stride - 1) / granule_;
+      for (size_t p = first; p <= last; ++p)
+        if (plane.hot[p]) return false;
+      (plane.data == scales ? scale : payload) = true;
+    }
+    return payload && scale && cpu_scales;
+  };
+  return mat_readable(layer.gate.mat, layer.cpu_scales) &&
+         (!layer.hybrid_down || mat_readable(layer.down.mat, layer.down_cpu_scales));
 }
 
 // plan_lowered serializes writers with the model graph mutex. A sequence freezes its row capacity
@@ -795,46 +798,61 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       const bool nvfp4 = !g.packed() && g.q && g.s && rounds != kNvfp4RoundsMma;
       const int dtype = g.packed() ? g.blk.dtype : rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
       if (!(nvfp4 || (g.packed() && g.blk.q8)) || !cpu_gate_up_type(dtype) || layer.hidden % 256) continue;
-      // Its gate|up payload and scale planes: the host reads of their host pages, and the workers' map of them.  A
-      // scale plane small enough to sit in device memory leaves the CPU a host copy; a payload plane that small
-      // keeps the layer's experts the GPU's.
-      const uint8_t* payload = g.packed() ? g.blk.data : g.q;
-      const auto* scales = g.packed() ? reinterpret_cast<const uint8_t*>(g.blk.scales) : g.s;
-      bool payload_ok = false, scales_ok = false;
-      for (auto& plane : planes_) {
-        if (plane.data != payload && plane.data != scales) continue;
-        if (plane.hot.empty()) {
-          if (plane.data != scales) continue;
-          const size_t bytes = plane.stride * size_t(g.n_experts);
-          auto& copy = scale_copies_.emplace_back();
-          copy.device = plane.data;
-          copy.bytes = bytes;
-          copy.host.resize((bytes + 1) / 2);
-          CK(cudaDeviceSynchronize());  // the weights' uploads, on streams of their own, are done
-          CK(cudaMemcpy(copy.host.data(), plane.data, bytes, cudaMemcpyDeviceToHost));
-          constexpr size_t kPage = 4096;
-          const auto* base = reinterpret_cast<const uint8_t*>(copy.host.data());
-          const size_t pages = (bytes + kPage - 1) / kPage;
-          hybrid_->add_plane(base, pages, kPage);
-          for (size_t p = 0; p < pages; ++p) hybrid_->set_readable(base, p, true);
-          layer.cpu_scales = copy.host.data();
-          scales_ok = true;
-          continue;
+      // Its gate|up (and down for expert_hybrid >= 2) payload and scale planes: the host reads of their host pages, and
+      // the workers' map of them.  A scale plane small enough to sit in device memory leaves the CPU a host copy; a
+      // payload plane that small keeps the layer's experts the GPU's.
+      auto grant_mat = [&](const ExpertMat& mat, const void** cpu_scales) {
+        const uint8_t* payload = mat.packed() ? mat.blk.data : mat.q;
+        const auto* scales = mat.packed() ? reinterpret_cast<const uint8_t*>(mat.blk.scales) : mat.s;
+        bool payload_ok = false, scales_ok = false;
+        for (auto& plane : planes_) {
+          if (plane.data != payload && plane.data != scales) continue;
+          if (plane.hot.empty()) {
+            if (plane.data != scales) continue;
+            const size_t bytes = plane.stride * size_t(mat.n_experts);
+            auto& copy = scale_copies_.emplace_back();
+            copy.device = plane.data;
+            copy.bytes = bytes;
+            copy.host.resize((bytes + 1) / 2);
+            CK(cudaDeviceSynchronize());  // the weights' uploads, on streams of their own, are done
+            CK(cudaMemcpy(copy.host.data(), plane.data, bytes, cudaMemcpyDeviceToHost));
+            constexpr size_t kPage = 4096;
+            const auto* base = reinterpret_cast<const uint8_t*>(copy.host.data());
+            const size_t pages = (bytes + kPage - 1) / kPage;
+            hybrid_->add_plane(base, pages, kPage);
+            for (size_t p = 0; p < pages; ++p) hybrid_->set_readable(base, p, true);
+            *cpu_scales = copy.host.data();
+            scales_ok = true;
+            continue;
+          }
+          bool granted = true;
+          for (size_t p = 0; p < plane.hot.size() && granted; ++p)
+            if (!plane.hot[p]) granted = grant_host_reads(plane.memory, p);
+          plane.host_reads = granted;
+          hybrid_->add_plane(plane.data, plane.hot.size(), granule_);
+          for (size_t p = 0; p < plane.hot.size(); ++p) hybrid_->set_readable(plane.data, p, granted && !plane.hot[p]);
+          if (plane.data == scales) {
+            scales_ok = granted;
+            if (granted) *cpu_scales = scales;
+          } else {
+            payload_ok = granted;
+          }
         }
-        bool granted = true;
-        for (size_t p = 0; p < plane.hot.size() && granted; ++p)
-          if (!plane.hot[p]) granted = grant_host_reads(plane.memory, p);
-        plane.host_reads = granted;
-        hybrid_->add_plane(plane.data, plane.hot.size(), granule_);
-        for (size_t p = 0; p < plane.hot.size(); ++p) hybrid_->set_readable(plane.data, p, granted && !plane.hot[p]);
-        if (plane.data == scales) {
-          scales_ok = granted;
-          if (granted) layer.cpu_scales = scales;
-        } else {
-          payload_ok = granted;
+        return payload_ok && scales_ok;
+      };
+      if (!grant_mat(g, &layer.cpu_scales)) continue;
+      if (o.expert_hybrid >= 2 && o.kernels.moe_situ == kSituExact && !cpu_gate_up_f32(dtype)) {
+        const ExpertMat& d = layer.down.mat;
+        const bool down_nvfp4 = !d.packed() && d.q && d.s && rounds == kNvfp4RoundsQ8;
+        const int down_dtype = d.packed() ? d.blk.dtype : down_nvfp4 ? FLYX_DT_GGML_NVFP4 : 0;
+        const int I = g.N / 2;
+        if ((down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) &&
+            (down_nvfp4 || (d.packed() && d.blk.q8)) && g.N == 2 * I && I > 0 && I % 32 == 0 &&
+            grant_mat(d, &layer.down_cpu_scales)) {
+          layer.hybrid_down = true;
+          hybrid_N_ = std::max(hybrid_N_, d.N);
         }
       }
-      if (!payload_ok || !scales_ok) continue;
       auto& h = histograms_.at(layer.weights);
       h.cpu_ok = model->alloc<uint8_t>(h.order.slot.size());
       layer.cpu_ok = h.cpu_ok;

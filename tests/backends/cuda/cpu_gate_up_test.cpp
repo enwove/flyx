@@ -23,6 +23,17 @@ constexpr Type types[] = {{FLYX_DT_GGML_IQ1_S, "IQ1_S"},     {FLYX_DT_GGML_IQ2_X
                           {FLYX_DT_NVFP4, "NVFP4"},          {FLYX_DT_GGML_NVFP4, "NVFP4 q8"}};
 bool nvfp4_planes(int dtype) { return dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4; }
 
+size_t row_payload_bytes(int dtype, int k) {
+  if (dtype == FLYX_DT_GGML_NVFP4) return size_t(k) / 2;
+  if (dtype == FLYX_DT_GGML_Q8_0) return size_t(k);
+  return size_t(k / 256) * cpu_gate_up_stride(dtype);
+}
+size_t row_scale_bytes(int dtype, int k) {
+  if (dtype == FLYX_DT_GGML_NVFP4) return size_t(k) / 16;
+  if (dtype == FLYX_DT_GGML_Q8_0) return size_t(k / 32) * 2;
+  return size_t(k / 256) * cpu_gate_up_scale_bytes(dtype);
+}
+
 struct Fixture {
   std::vector<uint8_t> payload, scales;
   std::vector<int8_t> x;
@@ -31,8 +42,7 @@ struct Fixture {
   CpuGateUpJob job;
 
   Fixture(int dtype, int k, int n, int rows, size_t experts, uint32_t seed)
-      : bytes(size_t(k / 256) * n * cpu_gate_up_stride(dtype)),
-        scale_bytes(size_t(k / 256) * n * cpu_gate_up_scale_bytes(dtype)) {
+      : bytes(size_t(n) * row_payload_bytes(dtype, k)), scale_bytes(size_t(n) * row_scale_bytes(dtype, k)) {
     std::mt19937 rng(seed);
     payload.resize(experts * bytes);
     scales.resize(experts * scale_bytes);
@@ -128,8 +138,10 @@ bool near_float64(const Fixture& f, const std::vector<float>& got, const std::ve
 
 int check() {
   size_t compared = 0;
-  for (Type t : types)
-    for (int k : {256, 768, 1024, 1280, 2304, 4352, 32768})
+  for (Type t : types) {
+    const bool sub256 = t.dtype == FLYX_DT_GGML_NVFP4 || t.dtype == FLYX_DT_GGML_Q8_0;
+    for (int k : {96, 128, 256, 768, 1024, 1152, 1280, 1408, 2304, 4352, 32768}) {
+      if (!sub256 && (k % 256)) continue;
       for (int rows : {1, 2, 3, 4, 7, 8, 9, 16}) {
         constexpr int n = 19;
         Fixture f(t.dtype, k, n, rows, 1, uint32_t(t.dtype * 71 + k + rows));
@@ -162,6 +174,8 @@ int check() {
           compared += rows * (n - 2);
         }
       }
+    }
+  }
   std::printf("%zu SIMD results matched scalar and all output guards held (host ISA %d)\n", compared, int(cpu_gate_up_isa()));
   return 0;
 }
@@ -173,13 +187,13 @@ int number(std::string_view s) {
   return result.ec == std::errc{} && result.ptr == end ? n : 0;
 }
 
-int bench(int threads, CpuIsa isa, int passes) {
-  constexpr int k = 2304, n = 2304;
+int bench(int threads, CpuIsa isa, int passes, int k = 2304, int n = 2304) {
   constexpr size_t footprint = size_t(256) << 20;
   RowPool pool(threads, true);
   std::puts("dtype,K,N,threads,isa,rows,pass,visits,GB_per_s,us_per_visit,checksum");
   for (Type t : types) {
-    const size_t expert = size_t(n) * (k / 256) * (cpu_gate_up_stride(t.dtype) + cpu_gate_up_scale_bytes(t.dtype));
+    if ((k % 256) && t.dtype != FLYX_DT_GGML_NVFP4 && t.dtype != FLYX_DT_GGML_Q8_0) continue;
+    const size_t expert = size_t(n) * (row_payload_bytes(t.dtype, k) + row_scale_bytes(t.dtype, k));
     const size_t visits = (footprint + expert - 1) / expert;
     Fixture f(t.dtype, k, n, 8, visits, 817);
     // Activations as a round has them: the bit checks' subnormal inputs cost Intel's FMA units a microcode assist each.
@@ -213,13 +227,14 @@ int bench(int threads, CpuIsa isa, int passes) {
 
 int main(int argc, char** argv) {
   if (argc == 1) return check();
-  if (argc == 5 && std::string_view(argv[1]) == "bench") {
+  if ((argc == 5 || argc == 6) && std::string_view(argv[1]) == "bench") {
     const int threads = number(argv[2]), bits = number(argv[3]), passes = number(argv[4]);
+    const int k = argc == 6 ? number(argv[5]) : 2304;
     const auto isa = flyx::cuda::cpu_isa_limit(bits);
     if (threads > 0 && threads <= 256 && (bits == 256 || bits == 512) && isa <= flyx::cuda::cpu_gate_up_isa() &&
-        passes > 0 && passes <= 100)
-      return bench(threads, isa, passes);
+        passes > 0 && passes <= 100 && k > 0 && (k % 32) == 0)
+      return bench(threads, isa, passes, k);
   }
-  std::fprintf(stderr, "usage: cpu_gate_up_test [bench THREADS 256|512 PASSES] (requested ISA must be available)\n");
+  std::fprintf(stderr, "usage: cpu_gate_up_test [bench THREADS 256|512 PASSES [K]] (requested ISA must be available)\n");
   return 2;
 }

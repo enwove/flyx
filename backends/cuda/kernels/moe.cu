@@ -233,6 +233,7 @@ __global__ void __launch_bounds__(256)
     k_moe_stage_q8(const float* __restrict__ x, int ldx, int K, int8_t* __restrict__ q8_a, float* __restrict__ q8_d,
                    float* __restrict__ q8_s) {
   pdl_trigger();
+  pdl_wait();
   const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int units = K >> 5;
   const int sub = lane & 7, g_in_warp = lane >> 3;
@@ -1474,6 +1475,12 @@ void moe_stage_q8(const float* x, int ldx, int K, int rows, const MoeScratch& sc
   else k_moe_stage_q8<false><<<rows, 256, 0, st>>>(x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
 }
 
+static void stage_q8_dependent(const float* x, int ldx, int K, int rows, const MoeScratch& sc, bool mins,
+                               const Launch& L) {
+  if (mins) launch_dependent(k_moe_stage_q8<true>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
+  else launch_dependent(k_moe_stage_q8<false>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
+}
+
 void l2_warm(const L2Ranges& r, cudaStream_t st) {
   if (!sm90_or_newer()) return;
   size_t pieces = 0;
@@ -1711,6 +1718,52 @@ void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, c
   if (pairs > 0) ops->hybrid_finish(a, fuse_act, pairs, st);
 }
 
+__global__ void __launch_bounds__(256)
+    k_hybrid_stage_q8_late(const HybridVisit* __restrict__ visit, const float* __restrict__ x, int ldx, int K,
+                           int8_t* __restrict__ q8_a, float* __restrict__ q8_d) {
+  const HybridVisit& v = *visit;
+  const int q = int(blockIdx.x);
+  if (!v.late || q >= v.count) return;
+  const int r = v.pair[q], warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int units = K >> 5;
+  const int sub = lane & 7, g_in_warp = lane >> 3;
+  const size_t row_at = size_t(r) * ldx;
+  const bool aligned4 = (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+  for (int base = warp * 4; base < units; base += (int(blockDim.x) >> 5) * 4) {
+    const int grp = base + g_in_warp;
+    float4 val = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (grp < units) {
+      const float* src = x + row_at + size_t(grp) * 32 + 4 * sub;
+      if (aligned4) val = *reinterpret_cast<const float4*>(src);
+      else val = make_float4(src[0], src[1], src[2], src[3]);
+    }
+    float m = fmaxf(fmaxf(fabsf(val.x), fabsf(val.y)), fmaxf(fabsf(val.z), fabsf(val.w)));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (grp < units) {
+      const float dg = m / 127.f;
+      const int p0 = q8_of(val.x, dg), p1 = q8_of(val.y, dg), p2 = q8_of(val.z, dg), p3 = q8_of(val.w, dg);
+      const uint32_t packed = uint32_t(uint8_t(int8_t(p0))) | (uint32_t(uint8_t(int8_t(p1))) << 8) |
+                              (uint32_t(uint8_t(int8_t(p2))) << 16) | (uint32_t(uint8_t(int8_t(p3))) << 24);
+      reinterpret_cast<uint32_t*>(q8_a + size_t(r) * K + size_t(grp) * 32)[sub] = packed;
+      if (sub == 0) q8_d[size_t(r) * units + grp] = dg;
+    }
+  }
+}
+
+void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act, int K, const MoeScratch& sc,
+                          int pairs, cudaStream_t st) {
+  if (pairs > 0) k_hybrid_stage_q8_late<<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d);
+}
+
+void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st) {
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(dtype);
+  if (!ops || !ops->hybrid_finish_down)
+    throw std::logic_error("hybrid_finish_down: a block type the CPU does not compute for down");
+  if (pairs > 0) ops->hybrid_finish_down(a, pairs, st);
+}
+
 void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st) {
   if (planes.blocks) k_gather_copy<<<dim3(planes.blocks, pairs), 128, 0, st>>>(planes, ids, copy_slot);
 }
@@ -1830,7 +1883,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       const int* ec = eidx + size_t(r0) * top_k;
       float* oc = act_bf16 ? nullptr : out + size_t(r0) * top_k * ld_out;
       const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->q8_capacity() >= size_t(rc) * size_t(K);
-      if (can_q8 && !q8_ready) moe_stage_q8(xc, ldx, K, rc, *sc, ops->mins, st);
+      if (can_q8 && !q8_ready) stage_q8_dependent(xc, ldx, K, rc, *sc, ops->mins, L);
       const int M = rc * top_k;
       // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
       // rows: separately stored gate and up (Qwen4Exp) take it unfused.
@@ -1843,7 +1896,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
         grouped = rc == rows ? bm : 0;
       }
       ops->gu(xc, ldx, W, ec, rc, top_k, I, K, situ_beta, situ_linear_beta, fuse_act, oc, ld_out, sc, mt, mma,
-              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), st, act_bf16, moe_situ_exact(L, rows, W));
+              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), L, act_bf16, moe_situ_exact(L, rows, W));
     }
     return grouped;
   }
@@ -1919,7 +1972,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       float* oc = out + size_t(r0) * ld_out;
       const int M = rc * top_k;
       const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->q8_capacity() >= size_t(M) * size_t(K);
-      if (can_q8) moe_stage_q8(ac, ld_act, K, M, *sc, ops->mins, st);
+      if (can_q8) stage_q8_dependent(ac, ld_act, K, M, *sc, ops->mins, L);
       const int mma = can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma) && has_sc) {
@@ -1928,10 +1981,10 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
         if (rc != rows || !tiles_serve(grouped, bm, rc)) group_tasks(ec, M, W.n_experts, bm, sc, st, first);
       }
       const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, sc, mt,
-                                       mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), st);
+                                       mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), L);
       if (wrote_buf && !dispatch.defer_reduce)
-        k_moe_weighted_sum<<<dim3(ceil_div(H, 256), rc), 256, 0, st>>>(sc->down_buf, ewc, top_k, H, oc, ld_out,
-                                                                       int(accumulate));
+        launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf, ewc, top_k, H, oc,
+                         ld_out, int(accumulate));
     }
     return;
   }
