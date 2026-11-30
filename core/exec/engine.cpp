@@ -574,8 +574,11 @@ bool Engine::lower_and_time(std::string* err) {
 // q8 718/4798 ms against 728/4782, bf16 715/4776 against 727/4776; Qwen3.8-27B BF16, 30 GB left, on an A100 7858/44271
 // against 6901/41410, on an H100 4196/22828 against 4138/22651; Qwen3.8-Flash-Next (GGML experts at 80 rows: its passes
 // bound elsewhere) on an RTX PRO 6000, 4K/16K/64K 7710/44674/275226 ms against 7729/44771/276610, its buffers 3.91 GB
-// against 1.96.  The same bits at any pass length (numerics.md: K).
-int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc) {
+// against 1.96.  On a Hopper GPU (sm_90) such a model takes 8192 from 16 GB: gpt-oss-120b on an H100 80 GB, its
+// weights leaving 17.75 GB, 16K/64K/128K q8 984/5420/15044 ms with 8192 against 1100/5869/15897 with 4096, bf16
+// 773/4696/13643 against 884/5052/14330, its passes' buffers 2.21 GB against 1.10.  The same bits at any pass length
+// (numerics.md: K).
+int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int sm_major) {
   // A weight of the description stored as MXFP4 (an index past the table or without a view: not).
   auto mxfp4 = [&](int32_t w) {
     return w >= 0 && w < desc.n_weights && desc.weights[w].t && desc.weights[w].t->dtype == FLYX_DT_GGML_MXFP4;
@@ -588,13 +591,17 @@ int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc) {
                               int64_t(4096) * b.moe.top_k < int64_t(256) * b.moe.n_experts);
     }
   const double free_gb = double(free_bytes) / 1e9;
-  return free_gb >= 48 || (few_rows && free_gb >= 24) ? 8192 : free_gb >= 16 ? 4096 : free_gb >= 8 ? 2048 : 1024;
+  const double few_rows_gb = sm_major == 9 ? 16 : 24;
+  return free_gb >= 48 || (few_rows && free_gb >= few_rows_gb) ? 8192
+         : free_gb >= 16                                    ? 4096
+         : free_gb >= 8                                     ? 2048
+                                                            : 1024;
 }
 
 int Engine::auto_prefill_chunk() const {
   flyx_memory_info info{};
   if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return 1024;
-  return prefill_chunk_for(info.free, model_->desc());
+  return prefill_chunk_for(info.free, model_->desc(), device_.sm_major);
 }
 
 bool Engine::give_back() {

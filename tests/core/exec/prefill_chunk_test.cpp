@@ -2,7 +2,8 @@
 // prefill_chunk_for (core/exec/engine.h): the rows of a prefill pass of an automatic size, by the device memory the
 // weights leave and the model's sparse MoE blocks.  8192 from 48 GB, 4096 from 16 GB, 2048 from 8 GB, else 1024; a
 // model with an MoE block whose MXFP4 experts (gate|up, or gate apart, and down) get fewer than 256 rows of a 4096-row
-// pass on average (4096 top_k / n_experts: gpt-oss-120b's 128 experts, 4 a token, 128 rows) 8192 from 24 GB.  Experts
+// pass on average (4096 top_k / n_experts: gpt-oss-120b's 128 experts, 4 a token, 128 rows) 8192 from 24 GB, on a
+// Hopper GPU (sm_90) from 16 GB.  Experts
 // in other formats (Qwen3.8-Flash-Next's GGML experts, 512, 10 a token: 80 rows), models at 256 rows (Inkling-2-Mini's
 // 128 experts, 8 a token; Qwen3.8-Flash-Coder's 160, 10 a token), at more (gpt-oss-20b's 32, 4 a token), dense ones,
 // and blocks of other kinds whatever their fields read as an MoE block's keep the memory's rule; one starved MoE block
@@ -65,13 +66,13 @@ std::vector<flyx_block> model_of(const std::vector<flyx_block>& moes) {
   return blocks;
 }
 
-int rows(double free_gb, const std::vector<flyx_block>& blocks) {
+int rows(double free_gb, const std::vector<flyx_block>& blocks, int sm_major = 12) {
   flyx_model_desc d{};
   d.n_blocks = int(blocks.size());
   d.blocks = blocks.empty() ? nullptr : blocks.data();
   d.n_weights = 3;
   d.weights = weights;
-  return flyx::prefill_chunk_for(uint64_t(free_gb * 1e9), d);
+  return flyx::prefill_chunk_for(uint64_t(free_gb * 1e9), d, sm_major);
 }
 
 }  // namespace
@@ -130,6 +131,17 @@ int main() {
     check(rows(23.99, *c.blocks) == 4096 && rows(16, *c.blocks) == 4096, n + ": 4096 rows from 16 GB, under 24");
     check(rows(15.99, *c.blocks) == 2048 && rows(8, *c.blocks) == 2048, n + ": 2048 rows from 8 GB");
     check(rows(7.99, *c.blocks) == 1024 && rows(0, *c.blocks) == 1024, n + ": 1024 rows under 8 GB");
+    // A Hopper GPU (sm_90): a starved model's 8192 from 16 GB (gpt-oss-120b on an H100 80 GB: 17.75 GB left), the
+    // rest as anywhere; Ampere, Ada, Blackwell (8, 10, 12) and a CPU (0) at 24
+    const int hopper = c.few_rows ? 8192 : 4096;
+    check(rows(17.75, *c.blocks, 9) == hopper && rows(16, *c.blocks, 9) == hopper,
+          n + (c.few_rows ? ": 8192 rows from 16 GB on sm_90" : ": 4096 rows at 16 to 48 GB on sm_90"));
+    check(rows(15.99, *c.blocks, 9) == 2048 && rows(48, *c.blocks, 9) == 8192 && rows(24, *c.blocks, 9) == hopper,
+          n + ": sm_90 under 16 GB and from 24 GB as anywhere");
+    bool elsewhere = true;
+    for (int sm : {0, 8, 10, 12})
+      elsewhere = elsewhere && rows(17.75, *c.blocks, sm) == 4096 && rows(23.99, *c.blocks, sm) == 4096;
+    check(elsewhere, n + ": 4096 rows at 16 to 24 GB on sm 0, 8, 10 and 12");
   }
   return flyx::test::finish("prefill_chunk_test");
 }

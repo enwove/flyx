@@ -190,8 +190,9 @@ bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, cons
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
 // The rows of a prefill pass of an automatic size (EngineOptions::prefill_chunk 0): by the device memory the weights
-// leave, free_bytes, and the sparse MoE blocks of MXFP4 experts of the model desc describes (engine.cpp says why).
-int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc);
+// leave, free_bytes, the sparse MoE blocks of MXFP4 experts of the model desc describes and the GPU's compute
+// capability major, sm_major (engine.cpp says why).
+int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int sm_major);
 
 class Engine {
  public:
