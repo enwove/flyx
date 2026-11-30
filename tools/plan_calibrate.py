@@ -390,14 +390,109 @@ def fit(runs, start=None, rounds=6):
     return c, best
 
 
+def per_pass(runs):
+    """Each path's cost of one more prompt pass: the same fresh prompt in passes of different rows (T = A + c x
+    passes, least squares per path and prompt)."""
+    out = {}
+    groups = {}
+    for r in runs:
+        o = r["observed"]
+        if o["prompt_start"] == 0 and o["prompt_ms"] > 0 and o["passes"] > 0:
+            groups.setdefault((r["path"], r["ctx"], r["drafter"]), []).append((o["passes"], o["prompt_ms"]))
+    for (path, ctx, _), pts in groups.items():
+        if len({p for p, _ in pts}) < 2:
+            continue
+        n = len(pts)
+        mx = sum(p for p, _ in pts) / n
+        my = sum(t for _, t in pts) / n
+        sxx = sum((p - mx) ** 2 for p, _ in pts)
+        c = sum((p - mx) * (t - my) for p, t in pts) / sxx
+        out.setdefault(path, []).append((ctx, c, my - c * mx))
+    return out
+
+
+def solve(a, b):
+    """Gaussian elimination of the small normal equations a x = b."""
+    n = len(b)
+    m = [list(a[i]) + [b[i]] for i in range(n)]
+    for i in range(n):
+        k = max(range(i, n), key=lambda r: abs(m[r][i]))
+        if abs(m[k][i]) < 1e-12:
+            return None
+        m[i], m[k] = m[k], m[i]
+        for r in range(n):
+            if r != i:
+                f = m[r][i] / m[i][i]
+                m[r] = [x - f * y for x, y in zip(m[r], m[i])]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def attn_sum(start, rows, pass_rows):
+    s, at = 0.0, 0
+    while at < rows:
+        r = min(pass_rows, rows - at)
+        s += r * (start + at + r / 2.0) / 1e6
+        at += pass_rows
+    return s
+
+
+def fit_prompt(runs, c):
+    """The shared prompt model: a pass's fixed cost from the mapped path's same prompts in passes of other rows
+    (per_pass), then its rows and their positions from its fresh prompts (ms - fixed x passes = row x rows + attn x
+    the rows' positions); each other path's per-pass extra over it (fit_pass where no pass-size runs say)."""
+    c = dict(c)
+    c["pass_ms"] = list(c["pass_ms"])
+    pp = per_pass(runs)
+    if MAPPED in pp:
+        c["pass_fixed_ms"] = max(0.0, statistics.median(x[1] for x in pp[MAPPED]))
+    pts = []
+    for r in runs:
+        o = r["observed"]
+        if r["path"] == MAPPED and o["prompt_start"] == 0 and o["prompt_ms"] > 0 and o["passes"] > 0:
+            pr = (o["prompt_rows"] + o["passes"] - 1) // o["passes"]
+            pts.append(([o["prompt_rows"], attn_sum(0, o["prompt_rows"], pr)],
+                        o["prompt_ms"] - c["pass_fixed_ms"] * o["passes"]))
+    ratios = {round(x[1] / x[0], 3) for x, _ in pts if x[0]}
+    if len(ratios) >= 2:
+        ata = [[sum(x[i] * x[j] for x, _ in pts) for j in range(2)] for i in range(2)]
+        atb = [sum(x[i] * y for x, y in pts) for i in range(2)]
+        sol = solve(ata, atb)
+        if sol:
+            c["pass_row_ms"], c["pass_attn_ms"] = max(0.0, sol[0]), max(0.0, sol[1])
+    elif pts:
+        c["pass_row_ms"] = max(0.0, statistics.median(y / x[0] for x, y in pts if x[0]))
+    for q in (HYBRID, CPU):
+        if q in pp and MAPPED in pp:
+            c["pass_ms"][q] = statistics.median(x[1] for x in pp[q]) - c["pass_fixed_ms"]
+            continue
+        d = []
+        for r in runs:
+            o = r["observed"]
+            if r["path"] == q and o["prompt_start"] == 0 and o["prompt_ms"] > 0 and o["passes"] > 0:
+                pr = (o["prompt_rows"] + o["passes"] - 1) // o["passes"]
+                d.append((o["prompt_ms"] - modelled_prompt_ms(c, 0, pr, 0, o["prompt_rows"])) / o["passes"])
+        if d:
+            c["pass_ms"][q] = statistics.median(d)
+    return c
+
+
+def fit_all(runs, start=None):
+    c, v = fit(runs, start)
+    c = fit_prompt(runs, fit_pass(runs, c))
+    return c, v
+
+
 def cmd_fit(args):
     runs = runs_of(args.records)
     machines = {r["machine"] for r in runs}
     if len(machines) != 1:
         print("fit: the records come from %d machines; fit one at a time" % len(machines))
         return 1
-    c, v = fit(runs)
-    c = fit_pass(runs, c)
+    c, v = fit_all(runs)
+    pp = per_pass(runs)
+    for path, rows in sorted(pp.items()):
+        for ctx, cost, base in rows:
+            print("fit: %s at ctx %s: %.1f ms a prompt pass (rest %.0f ms)" % (NAMES[path], ctx, cost, base))
     c["machine"] = int(machines.pop(), 16)
     with open(args.output, "w", encoding="utf-8", newline="\n") as f:
         f.write(encode_calibration(c))
@@ -467,7 +562,7 @@ def cmd_validate(args):
         rows = []
         for ctx in sorted({r["ctx"] for r in runs}):
             train = [r for r in runs if r["ctx"] != ctx]
-            c, _ = fit(train, calib)
+            c, _ = fit_all(train, calib)
             test = [r for r in runs if r["ctx"] == ctx]
             rows += errors(test, c)
         summarize(rows, "holdout (each context fitted without it)")
