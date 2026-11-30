@@ -91,6 +91,7 @@ struct Calibration {
   // G's shape: (R / R0)^gpu_rows across rows a round, and milliseconds per million positions read exactly (before
   // the switch) and through the copy (past it) at one row.
   double gpu_rows = 0, gpu_exact_ms = 0, gpu_strata_ms = 0;
+  double gpu_rows_mpos = 0;  // the rows exponent's change per million positions of context (attention's share grows)
   double pass_ms[4] = {};        // a prompt pass's extra on a path (ColdPath index), over the shared pass model
   double pass_fixed_ms = 0;      // a prompt pass's path-independent cost: fixed part ...
   double pass_row_ms = 0;        // ... per row ...

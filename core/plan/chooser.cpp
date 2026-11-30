@@ -93,7 +93,7 @@ bool decode_calibration(const std::string& text, Calibration* out) {
                           {"cpu_rows", &c.cpu_rows},           {"cpu_visit_ms", &c.cpu_visit_ms},
                           {"cpu_round_ms", &c.cpu_round_ms},   {"cpu_miss", &c.cpu_miss},
                           {"hybrid_eff", &c.hybrid_eff},       {"hybrid_rows", &c.hybrid_rows},
-                          {"gpu_rows", &c.gpu_rows},
+                          {"gpu_rows", &c.gpu_rows},           {"gpu_rows_mpos", &c.gpu_rows_mpos},
                           {"gpu_exact_ms", &c.gpu_exact_ms},   {"gpu_strata_ms", &c.gpu_strata_ms},
                           {"pass_fixed_ms", &c.pass_fixed_ms}, {"pass_row_ms", &c.pass_row_ms},
                           {"pass_attn_ms", &c.pass_attn_ms}};
@@ -157,6 +157,7 @@ std::string encode_calibration(const Calibration& c) {
   put("hybrid_eff", c.hybrid_eff);
   put("hybrid_rows", c.hybrid_rows);
   put("gpu_rows", c.gpu_rows);
+  put("gpu_rows_mpos", c.gpu_rows_mpos);
   put("gpu_exact_ms", c.gpu_exact_ms);
   put("gpu_strata_ms", c.gpu_strata_ms);
   put("pass_fixed_ms", c.pass_fixed_ms);
@@ -300,7 +301,8 @@ std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o,
     const int R = c.drafter ? std::max(1, req.rows) : 1;
     const double tpr = c.drafter ? std::max(1.0, req.tokens_per_round) : 1.0;
     // G at this request's length on this candidate's layout and rows: the observed one moved by the layout's slopes.
-    const double g_rows = std::pow(double(R) / std::max(1, o.rows), in.calib.gpu_rows);
+    const double g_rows = std::pow(double(R) / std::max(1, o.rows),
+                                   in.calib.gpu_rows + in.calib.gpu_rows_mpos * double(length) / 1e6);
     const double g = std::max(0.0, g_observed * g_rows + gpu_at(in.calib, l, length, R) - g_observed_layout * g_rows);
     const double pairs = cold_pairs_on(in, o, c.decode_path, R);
     f.round_ms = round_ms(in, c.decode_path, c.rounds, c.gpu_order, l, length, R, pairs, g, &f);

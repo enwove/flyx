@@ -26,11 +26,11 @@ MAPPED, HYBRID, CPU = 1, 2, 3
 NAMES = {0: "none", 1: "mapped", 2: "hybrid", 3: "cpu"}
 
 SCALARS = ["mapped_eff", "scan_eff", "mapped_exposed", "cpu_exposed", "dedup", "cpu_eff", "cpu_rows", "cpu_visit_ms",
-           "cpu_round_ms", "cpu_miss", "hybrid_eff", "hybrid_rows", "gpu_rows", "gpu_exact_ms", "gpu_strata_ms", "pass_fixed_ms",
+           "cpu_round_ms", "cpu_miss", "hybrid_eff", "hybrid_rows", "gpu_rows", "gpu_rows_mpos", "gpu_exact_ms", "gpu_strata_ms", "pass_fixed_ms",
            "pass_row_ms", "pass_attn_ms"]
 DEFAULTS = {"mapped_eff": 1, "scan_eff": 1, "mapped_exposed": 1, "cpu_exposed": 1, "dedup": 0, "cpu_eff": 1,
             "cpu_rows": 0, "cpu_visit_ms": 0, "cpu_round_ms": 0, "cpu_miss": 1, "hybrid_eff": 1, "hybrid_rows": 0,
-            "gpu_rows": 0,
+            "gpu_rows": 0, "gpu_rows_mpos": 0,
             "gpu_exact_ms": 0, "gpu_strata_ms": 0, "pass_fixed_ms": 0, "pass_row_ms": 0, "pass_attn_ms": 0}
 
 
@@ -197,7 +197,7 @@ def forecast_one(inp, c_given, o, req, cand, layout, ran_layout):
     length = req["prompt_start"] + req["prompt_rows"] + max(0, req["outputs"]) // 2
     R = max(1, req["rows"]) if cand["drafter"] else 1
     tpr = max(1.0, req["tokens_per_round"]) if cand["drafter"] else 1.0
-    g_rows = (R / max(1, o["rows"])) ** c["gpu_rows"]
+    g_rows = (R / max(1, o["rows"])) ** (c["gpu_rows"] + c["gpu_rows_mpos"] * length / 1e6)
     g = max(0.0, g_obs * g_rows + gpu_at(c, layout, length, R) - g_obs_layout * g_rows)
     pairs = cold_pairs_on(c, o, cand["decode"], R)
     rm, parts = round_ms(inp, c, cand["decode"], cand["rounds"], cand["gpu_order"], layout, length, R, pairs, g)
