@@ -1,12 +1,12 @@
 # Choosing a model's tiers and drafters
 
 How to measure one model's quantization tiers (GGUF files from the Hub) against its speculative drafters, recommend
-which tiers flyx ships and the drafter for each, choose for every graphics card size the tier, drafter and context
-it runs, and pack the tiers into `.flyx` files. The output is a results report (one table of every tier against every
-drafter, one of every card size, and the recommendation) and one packed file per recommended tier. People
-decide what ships and what is uploaded; this procedure measures, recommends and packs.
+which tiers flyx ships and the drafters of each, choose for every graphics card size the tiers to offer, their
+drafters and context, pack the tiers into `.flyx` files, and check them on a real card. The output is a results report
+(one table of every tier against every drafter, one of every card size, and the recommendation) and one packed file
+per tier offered. People decide what ships and what is uploaded; this procedure measures, recommends and packs.
 
-The tools are in this directory: `run_tiers.sh` (phases `fetch`, `speed`, `oneoff`, `kl`, `fit`, `table`, `pack`),
+The tools are in this directory: `run_tiers.sh` (phases `fetch`, `speed`, `oneoff`, `kl`, `fit`, `table`, `pack`, `verify`),
 `tiers_table.py`, `setup_box.sh`, and one configuration file per model in `models/` (`qwen38-27b.sh` is the worked
 example). Read `run_tiers.sh`'s header before the first run.
 
@@ -82,14 +82,15 @@ keep the earlier one.
 Write `results.md` with: the flyx commit, both GPUs and drivers, the commands above; the table from `table.md`;
 what every column means; and the recommendation:
 
-- per tier, the fastest drafter whose runs all matched plain decoding, and the runner-up with its gap;
+- per tier, the fastest drafter whose runs all matched plain decoding, the runner-up with its gap, and the drafters
+  its file records (`tiers_table.py --order`, step 7);
 - which tiers to ship: typically a default (best speed for a small KL cost), a quality tier, and a small-VRAM tier,
   each with the reason in numbers (size, KL, top-1, tok/s) against the others;
 - tiers not to ship and why (worse on both quality and speed than another, or not loading correctly);
 - the caveats: texts and positions behind KL, repetitions, one GPU;
 - the card table (step 6).
 
-Ship a drafter by name (`--drafter NAME`): a packed file records that and not a per-round chooser (`auto-df2` in
+Ship drafters by name (`--drafter NAME`): a packed file records those and not a per-round chooser (`auto-df2` in
 the example configuration), which on Qwen3.8-27B was 2-6% slower than forcing DFlash2. Where a chooser measured
 fastest, recommend the fastest named drafter and give its gap to the chooser.
 
@@ -119,36 +120,74 @@ A tier's drafter is the one with the longest context on that card, then the fast
 percent in speed, while one that does not fit costs context. Plain decoding, a chooser (`auto`: a packed file records
 no chooser), a drafter whose text differed from plain decoding and one flyx dropped are no candidates; one flyx kept
 with 4-bit layers is. `MAX_KL` in the configuration leaves out tiers above it. A second table gives every load's
-context at each RAM size. A card where no tier gets `MIN_CTX` needs a smaller model.
+context at each RAM size, and `$OUT/cards.json` the tiers offered.
+
+A card where no tier gets `MIN_CTX` needs a smaller model: give it a configuration of its own (`MODEL` names it), run
+the same phases for it, and merge the models' tiers into one card table, the model to prefer first:
+
+```
+python3 bench/tiers/tiers_table.py --cards out-27b/cards.json out-9b/cards.json
+```
+
+A card's quality tier is then the first model's that offers one there, and its long-context tier the first model's
+that gets that model's own context. KL is against each model's own unquantized weights: it ranks one model's tiers,
+not one model against another, so which model a card gets past the first is the order given and `MAX_KL` (set it in
+the larger model's configuration where its smallest tiers are too far from it).
 
 It is a simulation: the speeds are the timing GPU's (a smaller card has less memory bandwidth: the order of the
-drafters mostly holds, the tok/s do not), and what other programs hold is a fixed number. A card's two tiers are
-often a tier apart, and the long-context tier of one card the quality tier of the next smaller: the files to publish
-are the distinct tiers of the table. Before publishing, load one card's pick on a real card of that size with the
-same flags and compare its context. In `results.md`, give the card table: each card's two tiers, their drafters and
-their context at each RAM size; cards that need a smaller model; and where a card's drafter is not the one its tier's
-file is packed with, the flag to pass there (`--drafter mtp`).
+drafters mostly holds, the tok/s do not), and what other programs hold is a fixed number; step 8 checks it on a real
+card. A card's two tiers are often a tier apart, and the long-context tier of one card the quality tier of the next
+smaller: the files to publish are the distinct tiers of the table. One file serves every card it is offered on, its
+drafter too: it records its drafters in order and flyx keeps the one with the longest context (step 7). In
+`results.md`, give the card table: each card's tiers, their drafters and their context at each RAM size, and the cards
+that need a smaller model.
 
 ## 7. Pack the recommended tiers
 
 On the timing machine, with the KL machine's `kl/` copied into its `$OUT` (the packed file records the KL beside the
-speeds), pack each recommended tier with its drafter:
+speeds), pack each tier of the card table:
 
 ```
-bash bench/tiers/run_tiers.sh pack bench/tiers/models/<model>.sh <tier> <drafter>
+bash bench/tiers/run_tiers.sh pack bench/tiers/models/<model>.sh <tier> [<drafter>...]
 ```
 
-It writes `$OUT/pack/<tier>.json` (the drafter and the measurements behind it, from `tiers_table.py --recommended`)
-and `$OUT/pack/<file>.flyx` (`flyx pack`: the GGUF's blocks byte for byte, its MTP layer, the drafter and that JSON as
-the header's `"recommended"`; [models](../../docs/models.md#packing-a-gguf-with-its-drafters)). Then it runs the four
-workloads three ways: the packed file with no flag, the GGUF with the drafter named, and the packed file with
-`--no-spec`. **All three texts must be equal** (the packed file decodes what the GGUF does), and the packed file's
-run with no flag must log `the model file's recommended settings: drafter <word>` and draft (drafts/round above 0):
-equal greedy texts alone do not show that it drafted. `FLYX_DRAFTER` is unset for every phase, since it would choose
+A packed file records its drafters in order (the header's `"recommended"`: `"drafter": ["dflash2", "mtp"]`): flyx
+drafts with the first while it gets the context asked, else loads the next and keeps the one with the longest
+context ([models](../../docs/models.md#packing-a-gguf-with-its-drafters)). With no drafter named, `pack` takes the
+measured order (`tiers_table.py --order`): the fastest drafter that matched plain decoding, then each slower one only
+where it held less peak VRAM than every one before it, since only that can give a card more context. So one file
+drafts with DFlash2 on a 24 GB card and with MTP on a 16 GB one, and `fit`'s choice of a tier's drafter (the longest
+context, then the fastest) is the one the file makes.
+
+It writes `$OUT/pack/<tier>.json` (the drafters and the measurements behind them, from `tiers_table.py --recommended`)
+and `$OUT/pack/<file>.flyx` (`flyx pack`: the GGUF's blocks byte for byte, its MTP layer, every drafter of the list
+and that JSON). Then it runs the four workloads three ways: the packed file with no flag, the GGUF with the first
+drafter named, and the packed file with `--no-spec`. **All three texts must be equal** (the packed file decodes what
+the GGUF does), and the packed file's run with no flag must log `the model file's recommended settings: drafter
+<first word>`, keep it (the timing GPU gives every drafter the context asked), and draft (drafts/round above 0): equal
+greedy texts alone do not show that it drafted. `FLYX_DRAFTER` is unset for every phase, since it would choose
 the drafter instead. A failure goes to `$OUT/pack/mismatches.txt` and the phase exits non-zero. Its speeds are a check
 that the packed file drafts about as fast as the GGUF with the drafter named, not a measurement: the table's numbers
 are.
 
-The drafter must be one the configuration names with `--drafter WORD` (`dflash2`, `dspine`, `mtp`, ...); a chooser
+A drafter must be one the configuration names with `--drafter WORD` (`dflash2`, `dspine`, `mtp`, ...); a chooser
 such as `auto` has nothing to record. Copy `$OUT/pack/` home before destroying the machine. Uploading the files to the
 Hub is the people's decision: say where they are and their sizes in `results.md`.
+
+## 8. Check on a real card
+
+`fit` holds back a large GPU's memory to model a smaller card; a real card's driver, its other programs and its
+memory clock are not modelled, and a margin of 0.14 GB was what decided a 16 GB card's context (2026-11-30). Before
+publishing, rent one real card of a size the table covers, as small as it offers the 27B on (a 16 GB RTX 5070 Ti or
+5080 for Qwen3.8-27B), with RAM of at least `RANK_RAM`. Copy `$OUT` without its models to it, fetch the tiers and
+drafters, pack the tiers offered on that card there (or copy their `.flyx`), then:
+
+```
+bash bench/tiers/run_tiers.sh verify bench/tiers/models/<model>.sh [<tier>...]
+```
+
+It loads each packed file as `fit` loaded the tiers (`--ctx max`, `VRAM_OTHERS` held, half of `RANK_RAM` for K/V,
+no drafter named), on the card of `VRAM_SIZES` nearest this GPU's memory, and prints `$OUT/verify/verify.md`: per tier,
+the drafter and context `fit`'s loads give the file's list there, and the ones it got here. A difference exits 1:
+report it with both logs (`$OUT/fit/<card>G.<RAM>G/` and `$OUT/verify/`), since the card table then promises what a
+user's card will not give. Give the table in `results.md` with the card, its driver and memory.total.

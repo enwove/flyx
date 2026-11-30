@@ -11,9 +11,14 @@
 #   run_tiers.sh fit    CONFIG    every tier x drafter loaded as on each card of VRAM_SIZES x RAM_SIZES (the timing
 #                                 GPU, its memory held back): whether it loads as asked, and the context it gets
 #   run_tiers.sh table  CONFIG    the results tables from $OUT (tiers_table.py), and the card table after fit
-#   run_tiers.sh pack   CONFIG TIER DRAFTER   the tier packed with that drafter (flyx pack) into $OUT/pack, then
-#                                 run as a user would: the packed file with no flag against the GGUF with the
-#                                 drafter named, and the packed file plain against plain decoding, text byte for byte
+#                                 ($OUT/cards.json: tiers_table.py --cards merges several models' into one table)
+#   run_tiers.sh pack   CONFIG TIER [DRAFTER...]   the tier packed with its drafters, in order (default: the
+#                                 measured order, tiers_table.py --order), into $OUT/pack (flyx pack), then run as a
+#                                 user would: the packed file with no flag against the GGUF with the first drafter
+#                                 named, and the packed file plain against plain decoding, text byte for byte
+#   run_tiers.sh verify CONFIG [TIER...]   on a real card: each packed file loaded as fit loaded the tiers (--ctx
+#                                 max, VRAM_OTHERS held, half of RANK_RAM for K/V), its drafter and context against
+#                                 fit's for the card of this size
 #
 # A tier is one GGUF file (a split GGUF is not one).
 #
@@ -66,6 +71,7 @@ card_mib() {
   esac
 }
 source "$CONFIG"
+MODEL=${MODEL:-$(basename "$CONFIG" .sh)}  # the name the card tables give the model
 BIN=${BIN:-$FLYX_SRC/build/bin}
 MODELS=${MODELS:-$HOME/models}
 OUT=${OUT:-$HOME/tiers-out}
@@ -218,38 +224,57 @@ tok_s() { grep -o '= [0-9.]* tok/s' "$1" | tail -1 | tr -dc '0-9.'; }
 # drafts FILE: the drafted tokens a round in a `flyx run` report
 drafts() { grep -o '[0-9.]* drafts/round' "$1" | tail -1 | tr -dc '0-9.'; }
 
+# choosers: the configurations naming no drafter (auto), which a packed file cannot record
+choosers() {
+  local d
+  for d in "${DRAFTERS[@]}"; do
+    case $(drafter_flags "$d") in --drafter\ * | --no-spec) ;; *) printf ' %s' "$d" ;; esac
+  done
+}
+
 pack() {
-  local usage="usage: run_tiers.sh pack CONFIG TIER DRAFTER"
-  local tier=${1:?$usage} drafter=${2:?$usage} t found= flags word dir=$OUT/pack wl ok=1 a b c
+  local usage="usage: run_tiers.sh pack CONFIG TIER [DRAFTER...]"
+  local tier=${1:?$usage} t found= flags first_flags= word words=() named=() files=() dir=$OUT/pack wl ok=1 a b c d
+  local drafter
+  shift
   for t in "${TIERS[@]}"; do
     split_tier "$t"
     if [ "$name" = "$tier" ]; then found=1; break; fi
   done
   [ -n "$found" ] || { echo "pack: no tier $tier in $CONFIG" >&2; return 2; }
-  flags=$(drafter_flags "$drafter") || return 2
-  # shellcheck disable=SC2086  # flags are words: --drafter WORD [--drafter-file REPO]
-  set -- $flags
-  if [ "${1:-}" != --drafter ]; then
-    echo "pack: $drafter's flags name no drafter (--drafter WORD), nothing to recommend" >&2
-    return 2
-  fi
-  word=$2
-  shift 2  # what is left, a --drafter-file, is packed beside the model
+  # shellcheck disable=SC2046  # the measured order: words
+  [ $# -gt 0 ] || set -- $(python3 "$HERE/tiers_table.py" --order "$OUT" "$tier" --choosers "$(choosers)" -- \
+                            "${DRAFTERS[@]}")
+  [ $# -gt 0 ] || { echo "pack: $tier has no drafter to recommend (none measured that matched plain)" >&2; return 2; }
+  for d in "$@"; do
+    flags=$(drafter_flags "$d") || return 2
+    # shellcheck disable=SC2086  # flags are words: --drafter WORD [--drafter-file REPO]
+    set -- $flags
+    if [ "${1:-}" != --drafter ]; then
+      echo "pack: $d's flags name no drafter (--drafter WORD), nothing to recommend" >&2
+      return 2
+    fi
+    word=$2
+    shift 2  # what is left, a --drafter-file, is packed beside the model
+    words+=("$word") named+=("$d=$word") files+=("$@")
+    [ -n "$first_flags" ] || first_flags=$flags
+  done
   mkdir -p "$dir"
   if [ -f "$dir/mismatches.txt" ]; then  # this tier's lines from an earlier pack of it go
     grep -v "^  $tier " "$dir/mismatches.txt" > "$dir/mismatches.txt.tmp"
     mv "$dir/mismatches.txt.tmp" "$dir/mismatches.txt"
   fi
   # written whole or not at all: a refused configuration leaves an earlier pack's JSON as it was
-  python3 "$HERE/tiers_table.py" --recommended "$OUT" "$tier" "$drafter" -- "${DRAFTERS[@]}" \
+  python3 "$HERE/tiers_table.py" --recommended "$OUT" "$tier" "${named[@]}" -- "${DRAFTERS[@]}" \
     > "$dir/$tier.json.tmp" && mv "$dir/$tier.json.tmp" "$dir/$tier.json" || { rm -f "$dir/$tier.json.tmp"; return 1; }
   local packed=$dir/$(basename "${file%.gguf}").flyx
-  if ! "$BIN/flyx" pack "$path" "$@" --recommended "$dir/$tier.json" -o "$packed" \
+  if ! "$BIN/flyx" pack "$path" "${files[@]}" --recommended "$dir/$tier.json" -o "$packed" \
        > "$dir/$tier.pack.out" 2> "$dir/$tier.pack.err"; then
     echo "pack: $tier failed (see $dir/$tier.pack.err)" >&2
     return 1
   fi
-  echo "$tier: $packed, $(wc -c < "$packed" | tr -d ' ') bytes"
+  echo "$tier: $packed (${words[*]}), $(wc -c < "$packed" | tr -d ' ') bytes"
+  word=${words[0]} flags=$first_flags drafter=${named[0]%%=*}
   source "$FLYX_SRC/bench/drafters_27b_common.sh"
   for wl in code cache list reason; do
     set_workload_args "$wl"
@@ -267,8 +292,10 @@ pack() {
       ok=
     fi
     # Equal texts do not show that it drafted (greedy decoding is the same with any drafter or none): the packed file
-    # must say it took its recommended drafter, and its rounds must have drafted.
-    if ! grep -qxF "flyx: the model file's recommended settings: drafter $word" "$dir/$tier.packed.$wl.err" ||
+    # must say it took its first recommended drafter (this GPU gives every drafter the context asked), and its rounds
+    # must have drafted.
+    if ! grep -qE "^flyx: the model file's recommended settings: drafter $word( |\$)" "$dir/$tier.packed.$wl.err" ||
+       grep -q "for the longest context" "$dir/$tier.packed.$wl.err" ||
        ! awk -v d="$(drafts "$dir/$tier.packed.$wl.err")" 'BEGIN { exit !(d > 0) }'; then
       echo "  $tier $wl: the packed file did not draft with its recommended drafter $word" \
         "(see $dir/$tier.packed.$wl.err)" | tee -a "$dir/mismatches.txt" >&2
@@ -278,6 +305,38 @@ pack() {
       "GGUF with $drafter $(tok_s "$dir/$tier.gguf.$wl.err") tok/s"
   done
   [ -n "$ok" ]
+}
+
+# verify: the packed files on this real card, loaded as fit loaded the tiers, against fit's card of this size
+verify() {
+  local dir=$OUT/verify t total used reserve card= v best= m kv tiers=("$@")
+  mkdir -p "$dir"
+  header | tee "$dir/header.txt"
+  total=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)  # MiB
+  for v in "${VRAM_SIZES[@]}"; do  # the card of VRAM_SIZES this one is: the nearest memory.total
+    m=$(card_mib "$v")
+    if [ -z "$best" ] || [ $(( (m - total) * (m - total) )) -lt "$best" ]; then
+      best=$(( (m - total) * (m - total) )) card=$v
+    fi
+  done
+  [ ${#tiers[@]} -gt 0 ] || for t in "${TIERS[@]}"; do tiers+=("${t%% *}"); done
+  kv=$(awk -v r="$RANK_RAM" 'BEGIN { printf "%.2f", r / 2 * 1.073741824 }')
+  echo "this GPU: $total MiB, the ${card} GB card of fit; RAM $RANK_RAM GB (--kv-ram $kv)" | tee -a "$dir/header.txt"
+  for t in "${tiers[@]}"; do
+    split_tier "$(printf '%s\n' "${TIERS[@]}" | grep "^$t ")"
+    local packed=$OUT/pack/$(basename "${file%.gguf}").flyx
+    [ -f "$packed" ] || { echo "$t: $packed missing (pack it here, or copy it)" | tee "$dir/$t.err"; continue; }
+    used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
+    reserve=$(awk -v u="$used" -v o="$VRAM_OTHERS" 'BEGIN { r = (o * 1024 - u) * 1048576 / 1e9; if (r < 0) r = 0;
+                                                           printf "%.2f", r }')
+    if "$BIN/flyx" run "$packed" -p "Hello." -n 16 --ctx max --vram-reserve "$reserve" --kv-ram "$kv" \
+         > "$dir/$t.out" 2> "$dir/$t.err"; then
+      : > "$dir/$t.ok"
+    else
+      rm -f "$dir/$t.ok"
+    fi
+  done
+  python3 "$HERE/tiers_table.py" --verify "$OUT" "$card" "$RANK_RAM" "${tiers[@]}" | tee "$dir/verify.md"
 }
 
 # fit: every tier x drafter x card x RAM size, one load each (a short prompt, --ctx max), kept in OUT/fit/
@@ -330,16 +389,13 @@ case $PHASE in
   table)
     python3 "$HERE/tiers_table.py" "$OUT" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"
     if [ -d "$OUT/fit" ]; then
-      choosers=  # the configurations naming no drafter (auto): a packed file records none of them
-      for d in "${DRAFTERS[@]}"; do
-        case $(drafter_flags "$d") in --drafter\ * | --no-spec) ;; *) choosers="$choosers $d" ;; esac
-      done
       echo
       python3 "$HERE/tiers_table.py" --fit "$OUT" --cards "${VRAM_SIZES[*]}" --ram "${RAM_SIZES[*]}" \
-        --rank-ram "$RANK_RAM" --min-ctx "$MIN_CTX" ${MAX_KL:+--max-kl "$MAX_KL"} --choosers "$choosers" \
-        "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"
+        --rank-ram "$RANK_RAM" --min-ctx "$MIN_CTX" ${MAX_KL:+--max-kl "$MAX_KL"} --choosers "$(choosers)" \
+        --model "$MODEL" --json "$OUT/cards.json" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"
     fi ;;
   fit) fit ;;
   pack) pack "$@" ;;
+  verify) verify "$@" ;;
   *) echo "unknown phase $PHASE" >&2; exit 2 ;;
 esac

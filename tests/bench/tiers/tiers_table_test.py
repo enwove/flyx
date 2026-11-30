@@ -1,7 +1,9 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """bench/tiers/tiers_table.py on an output directory made up here: the table's medians and geometric mean, a drafter
 whose text differed from plain decoding excluded from the best, a workload that timed no decode (0.0 tok/s) failed
-and not a crash, and --recommended's JSON for a measured drafter (refused for a mismatched or unmeasured one); --fit's
+and not a crash, --recommended's JSON for a list of measured drafters (refused for a mismatched or unmeasured one),
+--order's drafters (the fastest, then a slower one only on less VRAM), --cards' table of several models, --verify's
+comparison of packed files loaded on a real card with fit's loads; --fit's
 two tiers per card: the lowest KL above --min-ctx and the lowest KL that gets the model's own context (one row when
 they are one tier), a tier's drafter the longest context then the fastest, a drafter flyx kept in 4 bits a candidate
 and one it dropped, plain decoding, a chooser or a tier above --max-kl none, a card larger than the GPU not
@@ -63,7 +65,7 @@ def run(*argv):
     code = 0
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
-            tiers_table.main(list(argv))
+            code = tiers_table.main(list(argv)) or 0
         except SystemExit as e:  # sys.exit(message): the refusal, printed to stderr
             code = e.code if isinstance(e.code, int) else 1
             err.write(e.code if isinstance(e.code, str) else "")
@@ -84,9 +86,12 @@ with tempfile.TemporaryDirectory() as out:
     check("| 0.0133 | 0.105 | 95.35 | 4.127 (4.100) |" in row, "table: KL, p99, top-1, ppl", row)
     check(row.endswith("| 3.0 |"), "table: the best's peak VRAM in GB", row)
 
-    code, text, _ = run("--recommended", out, "T", "slow", "--", *drafters)
+    code, text, _ = run("--recommended", out, "T", "slow=sl", "plain=none", "--", *drafters)
     rec = json.loads(text) if code == 0 else {}
-    check(rec.get("drafter") == "slow", "--recommended: the drafter", text)
+    check(rec.get("drafter") == ["sl", "none"], "--recommended: the drafters' words, in order", text)
+    check(rec.get("measured", {}).get("configurations") == ["slow", "plain"]
+          and rec.get("measured", {}).get("peak_vram_gib") == {"slow": 3.0},
+          "--recommended: the configurations and their peak VRAM", text)
     m = rec.get("measured", {})
     check(m.get("flyx") == "abc1234" and m.get("date") == "2026-11-29", "--recommended: commit and date", m)
     check(m.get("gpu") == "NVIDIA GeForce RTX 5090, driver 610.57.04", "--recommended: the timing GPU", m)
@@ -96,9 +101,9 @@ with tempfile.TemporaryDirectory() as out:
           m.get("kl_positions") == 3072, "--recommended: KL, top-1, positions", m)
     check(m.get("kl_gpu") == "NVIDIA RTX PRO 6000, driver 615.71.09", "--recommended: the KL GPU", m)
 
-    code, _, err = run("--recommended", out, "T", "fast", "--", *drafters)
+    code, _, err = run("--recommended", out, "T", "slow=slow", "fast=fast", "--", *drafters)
     check(code != 0 and "differs from plain" in err, "--recommended: refuses a mismatched drafter", (code, err))
-    code, _, err = run("--recommended", out, "T", "zero", "--", *drafters)
+    code, _, err = run("--recommended", out, "T", "zero=zero", "--", *drafters)
     check(code != 0 and "no measurement" in err, "--recommended: refuses a configuration that failed", (code, err))
 
 
@@ -148,7 +153,8 @@ with tempfile.TemporaryDirectory() as out:
     os.makedirs(os.path.join(out, "fit", "8G.32G"))  # measured: nothing loaded
 
     def picks(*extra):
-        code, text, _ = run("--fit", out, "--cards", "8 12 16 24 32", "--ram", "16 32", "--rank-ram", "32", *extra,
+        code, text, _ = run("--fit", out, "--cards", "8 12 16 24 32", "--ram", "16 32", "--rank-ram", "32",
+                            "--model", "M", "--json", os.path.join(out, "cards.json"), *extra,
                             "--choosers", "auto", "A", "B", "--", "plain", "df", "mtp", "auto")
         rows = {}
         for line in text.splitlines():
@@ -167,6 +173,10 @@ with tempfile.TemporaryDirectory() as out:
           "(not plain decoding), a 4-bit drafter a candidate", rows.get(16))
     check(rows.get(16, [[]] * 2)[1][4:6] == ["200K", "256K (2K on the GPU) nvfp4"],
           "fit: the context at every RAM size, the ranked one's GPU part", rows.get(16))
+    cards = json.load(open(os.path.join(out, "cards.json")))
+    check(cards["model"] == "M" and [p["tier"] for p in cards["cards"]["16"]] == ["A", "B"]
+          and cards["cards"]["16"][1]["ctx"] == {"16": 204800, "32": 262144} and cards["measured"] == [8, 12, 16, 24],
+          "fit: --json, the tiers offered per card and the cards measured", cards)
     check([r[1:4] for r in rows.get(12, [])] == [["quality", "B", "mtp"], ["long context", "-", "-"]],
           "fit: a dropped drafter and a tier below --min-ctx no candidates; no tier gets 256K", rows.get(12))
     check("nothing gets 32K" in rows.get(8, [[""] * 8])[0][7], "fit: a card where nothing loads", rows.get(8))
@@ -182,5 +192,60 @@ with tempfile.TemporaryDirectory() as out:
     code, rows, _ = picks("--min-ctx", "200000")
     check([r[1:4] for r in rows.get(16, [])] == [["both", "B", "df"]], "fit: --min-ctx raises the floor",
           rows.get(16))
+
+with tempfile.TemporaryDirectory() as out:
+    # --order: of the named, matched, timed drafters, the fastest, then each slower one only on less VRAM
+    for d, v, vram in (("plain", 100, 900), ("df", 400, 4000), ("dspine", 390, 4100), ("mtp", 300, 3000),
+                       ("eagle", 350, 3500), ("bad", 500, 100), ("auto", 450, 1000), ("lean", 200, 2000)):
+        for w in WORKLOADS:
+            write(os.path.join(out, "speed", "T", f"{d}.{w}.1.err"), report(float(v)))
+        write(os.path.join(out, "speed", "T", f"{d}.vram"), f"{vram}\n")
+    write(os.path.join(out, "mismatches.txt"), "T bad code: DIFFERENT from plain\n")
+    code, text, _ = run("--order", out, "T", "--choosers", "auto", "--", "plain", "df", "dspine", "mtp", "eagle",
+                        "bad", "auto", "lean")
+    check(text.split() == ["df", "eagle", "mtp", "lean"], "--order: fastest first, a slower one only on less VRAM; "
+          "not plain decoding, a mismatched drafter or a chooser", text)
+
+    # --verify: the packed file's list, the drafter fit's loads say it keeps, against the load on the real card
+    write(os.path.join(out, "pack", "T.json"), json.dumps({"drafter": ["dflash2", "mtp"], "measured": {
+        "configurations": ["df", "mtp"]}}))
+    write(os.path.join(out, "pack", "U.json"), json.dumps({"drafter": ["dflash2", "mtp"], "measured": {
+        "configurations": ["df", "mtp"]}}))
+    fit_load(out, 16, 32, "T", "df", 91136, 2048, nvfp4=True)
+    fit_load(out, 16, 32, "T", "mtp", 262144, 2048)
+    fit_load(out, 16, 32, "U", "df", 262144, 2048)
+    fit_load(out, 16, 32, "U", "mtp", 262144, 2048)
+    vdir = os.path.join(out, "verify")
+    write(os.path.join(vdir, "T.err"), "flyx: --ctx max: context 262144 tokens, the model's own\nflyx: adjusted load "
+          "for available VRAM:\nflyx:   - Drafter mtp for the longest context (262144 tokens; dflash2 91136): the "
+          "model file's recommended drafters, in order\n")
+    write(os.path.join(vdir, "T.ok"), "")
+    write(os.path.join(vdir, "U.err"), "flyx: --ctx max: context 196608 tokens, the longest the GPU and host memory "
+          "hold (the model's own: 262144)\n")
+    write(os.path.join(vdir, "U.ok"), "")
+    code, text, _ = run("--verify", out, "16", "32", "T", "U", "V")
+    check(code != 0 and "| T | dflash2 mtp | mtp | 256K | mtp | 256K | yes |" in text
+          and "| U | dflash2 mtp | dflash2 | 256K | dflash2 | 192K | **no** |" in text and "| V |" in text
+          and "not packed" in text, "--verify: the drafter kept and its context, the same or not; a tier not packed",
+          text)
+
+    # --cards: several models' picks in one table, the first model's where it offers one
+    big = {"model": "Big", "rams": ["16", "32"], "own": 262144, "min_ctx": 32768, "measured": [8, 12, 16],
+           "cards": {"12": [{"pick": "quality", "tier": "IQ2", "drafter": "df", "tok_s": 99.0, "kl": 0.1,
+                             "ctx": {"16": 40000, "32": 65536}}],
+                     "16": [{"pick": "both", "tier": "IQ3", "drafter": "mtp", "tok_s": 180.0, "kl": 0.06,
+                             "ctx": {"16": 200000, "32": 262144}}]}}
+    small = {"model": "Small", "rams": ["16", "32"], "own": 262144, "min_ctx": 32768, "measured": [8, 12, 16],
+             "cards": {"8": [{"pick": "both", "tier": "Q4", "drafter": "df", "tok_s": 150.0, "kl": 0.02,
+                              "ctx": {"16": 262144, "32": 262144}}],
+                       "12": [{"pick": "both", "tier": "Q8", "drafter": "df", "tok_s": 140.0, "kl": 0.001,
+                               "ctx": {"16": 262144, "32": 262144}}]}}
+    for name, m in (("big.json", big), ("small.json", small)):
+        write(os.path.join(out, name), json.dumps(m))
+    code, text, _ = run("--cards", os.path.join(out, "big.json"), os.path.join(out, "small.json"))
+    check(code == 0 and "| 8 | both | Small | Q4 | df | 256K | 256K | 150.0 | 0.02 |" in text
+          and "| 12 | quality | Big | IQ2 | df | 39K | 64K | 99.0 | 0.1 |" in text
+          and "| 12 | long context | Small | Q8 | df |" in text and "| 16 | both | Big | IQ3 | mtp |" in text,
+          "--cards: the first model's tier, the next model's where the first offers none", text)
 
 sys.exit(finish("tiers_table_test"))

@@ -2,6 +2,9 @@
 #
 # run_tiers.sh's configuration for Qwen3.8-27B. Sourced by run_tiers.sh; copy it and edit it for another model.
 #
+# MODEL: the name the card tables give it (default: this file's name).
+MODEL=Qwen3.8-27B
+#
 # TIERS: one line per quantization tier, "name repo file". The file is fetched into $MODELS/<repo>/<file>. Every
 # tier is timed with every configuration in DRAFTERS and compared with the reference for KL.
 TIERS=(
