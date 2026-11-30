@@ -724,17 +724,24 @@ void HybridTuner::decide() {
     leaning = mean < 0;
   }
   if (trial_.mode) {  // a mode trial: the other mode where its rounds were surely shorter
+    mode_decided_ = true;
     if (move) {
       whole_ = !whole_;
       ++stats_.mode_moves;
       mode_gap_ = kModeGapMin;
-    } else {
+      mode_due_ = stats_.trials + uint64_t(mode_gap_);
+      wait_ = 1;
+    } else if (leaning) {
+      // Shorter but not surely: the next trial is a mode trial again, soon (a mode's gain shows from the first rounds,
+      // unlike a cap step's, so the evidence is worth the budget's spend at once rather than after a backed-off gap).
+      mode_due_ = stats_.trials;
+      wait_ = kTrialGapMin;
+    } else {  // longer: the incumbent stays, mode trials rarer
       mode_gap_ = std::min(2 * mode_gap_, kModeGapMax);
+      mode_due_ = stats_.trials + uint64_t(mode_gap_);
+      wait_ = std::max<int64_t>(1, gap_);
     }
-    mode_decided_ = true;
     stats_.whole = whole_;
-    mode_due_ = stats_.trials + uint64_t(mode_gap_);
-    wait_ = move ? 1 : std::max<int64_t>(1, gap_);
     return;
   }
   if (move) {  // the candidate's rounds were shorter: take it, and look on that way at once, a larger step

@@ -48,7 +48,8 @@ namespace flyx::cuda {
 // at the cap, one in the incumbent mode and one in the other, ABBA, and decides as a cap trial does (the same
 // threshold and t statistic, per token where the controller is, inside the same exploration budget, the other mode's
 // graph capture charged to it).  Mode trials come every kModeGapMin-th trial at first, half as often after each one
-// that keeps the mode (to every kModeGapMax-th), as often again after one that moves it.  Both modes give the same
+// that keeps the mode (to every kModeGapMax-th), as often again after one that moves it, and next, after kTrialGapMin
+// rounds, after one whose candidate was shorter but not surely so.  Both modes give the same
 // bits, so a mode trial, like a cap trial, changes no value.  A plan's prior (seed_mode) sets the mode only until the
 // first mode trial decides.
 class HybridTuner {
