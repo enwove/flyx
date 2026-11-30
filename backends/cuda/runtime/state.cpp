@@ -605,7 +605,12 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
       return q;
     };
     alloc_rows(m, R, true, &m->prefill_bufs, carve, lm.sub_rows ? &lm : nullptr);
-    if (lm.sub_rows) lm.params = static_cast<DevParams*>(carve(size_t(lm.slots) * sizeof(DevParams)));
+    if (lm.sub_rows) {
+      lm.params = static_cast<DevParams*>(carve(size_t(lm.slots) * sizeof(DevParams)));
+      // The kernel a layer-major pass starts with, run once now: its module's lazy load took 1.5 s of the first
+      // pass's host time on an RTX 5070 Ti (Linux, CUDA 13.0), the GPU idle.
+      params_at(lm.params, lm.params, 0, nullptr);
+    }
     m->layer_major = lm;
     if (m->prefill_bufs.scratch.row_scale && m->prefill_bufs.scratch.q8) {
       const uintptr_t lo = reinterpret_cast<uintptr_t>(m->prefill_bufs.scratch.row_scale);
