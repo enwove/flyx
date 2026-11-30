@@ -447,7 +447,7 @@ bool layer_major_takes(flyx_bmodel* m, std::string* why) {
     if (why) *why = reason;
     return false;
   };
-  if (m->opt.prefill_layer_major <= 0) return no("option prefill_layer_major is off");
+  if (m->opt.prefill_layer_major == 0) return no("option prefill_layer_major is off");
   // Its gain is what a pass stages (offloaded experts, streamed layers) read once instead of a sub-pass at a time; with
   // every weight resident it would only split the pass's launches.
   if (!m->offload || !(m->offload->experts() || m->offload->maps_experts() || m->offload->layers()))
@@ -459,6 +459,11 @@ bool layer_major_takes(flyx_bmodel* m, std::string* why) {
   if (n.lora || n.lora_part) return no("adapters");
   if (residual16_model(m)) return no("a bf16 residual");
   return true;
+}
+
+int layer_major_sub_rows(const flyx_bmodel* m) {
+  const int o = m->opt.prefill_layer_major;
+  return o == kLayerMajorAuto ? m->layer_major.auto_sub : std::max(o, 0);
 }
 
 RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int first_row) {
@@ -509,11 +514,11 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
 
 namespace {
 // The bytes ensure_prefill_rows allocates for passes of up to `rows` rows (before the VMM granularity), laid out
-// layer-major or not.
-size_t prefill_set_bytes(flyx_bmodel* m, int rows, bool layered) {
+// layer-major in sub-passes of `sub` rows, or as one (sub 0).
+size_t prefill_set_bytes(flyx_bmodel* m, int rows, int sub) {
   LayerMajor lm = m->layer_major;
   lm.sub_rows = lm.slots = 0;
-  if (const int sub = m->opt.prefill_layer_major; layered && sub > 0 && rows > sub) {
+  if (sub > 0 && rows > sub) {
     lm.sub_rows = sub;
     lm.slots = layer_major_subs(rows, sub);
   }
@@ -530,16 +535,30 @@ size_t prefill_set_bytes(flyx_bmodel* m, int rows, bool layered) {
 }
 }  // namespace
 
-int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows) {
+int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given) {
   try {
-    if (!m || rows <= 0 || m->opt.prefill_layer_major <= 0 || !m->layer_major.depths || !layer_major_takes(m, nullptr))
+    const int o = m ? m->opt.prefill_layer_major : 0;
+    if (!m || rows <= 0 || o == 0 || (given && o != kLayerMajorAuto) || !m->layer_major.depths ||
+        !layer_major_takes(m, nullptr))
       return rows;
-    const size_t budget = prefill_set_bytes(m, rows, false);
+    const size_t budget = prefill_set_bytes(m, rows, 0);
+    if (o == kLayerMajorAuto) {
+      // The widest sub-passes whose pass of kLayerMajorAutoSubs of them fits the plain pass's memory.
+      int lo = kMinLayerMajorSubRows - 1, hi = std::min(rows, kMaxPrefillRows);
+      while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (prefill_set_bytes(m, kLayerMajorAutoSubs * mid, mid) <= budget) lo = mid;
+        else hi = mid - 1;
+      }
+      if (lo < kMinLayerMajorSubRows || kLayerMajorAutoSubs * lo <= rows) return rows;
+      m->layer_major.auto_sub = lo;
+      return std::min(kLayerMajorAutoSubs * lo, kMaxLayerMajorRows);
+    }
     int lo = rows, hi = kMaxLayerMajorRows;
-    if (lo >= hi || prefill_set_bytes(m, lo, true) > budget) return rows;
+    if (lo >= hi || prefill_set_bytes(m, lo, o) > budget) return rows;
     while (lo < hi) {  // the bytes grow with the rows
       const int mid = lo + (hi - lo + 1) / 2;
-      if (prefill_set_bytes(m, mid, true) <= budget) lo = mid;
+      if (prefill_set_bytes(m, mid, o) <= budget) lo = mid;
       else hi = mid - 1;
     }
     return lo;
@@ -570,7 +589,7 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
     LayerMajor lm = m->layer_major;
     lm.sub_rows = lm.slots = 0;
     lm.params = nullptr;
-    if (const int sub = m->opt.prefill_layer_major; sub > 0 && rows > sub && layer_major_takes(m, nullptr)) {
+    if (const int sub = layer_major_sub_rows(m); sub > 0 && rows > sub && layer_major_takes(m, nullptr)) {
       lm.sub_rows = sub;
       lm.slots = layer_major_subs(rows, sub);
     }

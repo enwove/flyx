@@ -344,10 +344,10 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
                    &plans_, err, opt_.adaptive))
     return false;
   // Layer-major prompt passes (a backend option, prefill_rows_like): as many rows as take the buffers a plain pass of
-  // the automatic size takes, lowered again at that size (the backend counts what the plan it lowered keeps), at most
-  // an anchor interval (a disk or prompt-prefix checkpoint comes at a pass's start).  The same bits (numerics.md: K).
-  if (!opt_.prefill_chunk && api_->prefill_rows_like) {
-    int rows = std::min(int(api_->prefill_rows_like(bm_, prefill_chunk_)), kAnchorTokens);
+  // this size takes, lowered again at that size (the backend counts what the plan it lowered keeps), at most an anchor
+  // interval (a disk or prompt-prefix checkpoint comes at a pass's start).  The same bits (numerics.md: K).
+  if (api_->prefill_rows_like) {
+    int rows = std::min(int(api_->prefill_rows_like(bm_, prefill_chunk_, opt_.prefill_chunk > 0)), kAnchorTokens);
     if (prefill_cap_ > 0) rows = std::min(rows, prefill_cap_);
     rows = rows / prefill_align_ * prefill_align_;
     if (rows > prefill_chunk_) {

@@ -195,7 +195,8 @@ struct BackendOptions {
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
   // Layer-major prompt passes (LayerMajor): a pass of more rows runs each node of the plan over sub-passes of up to
-  // this many rows in turn, a layer's weights and an offloaded MoE's cold experts read once a pass; 0: off.
+  // this many rows in turn, a layer's weights and an offloaded MoE's cold experts read once a pass; 0: off;
+  // kLayerMajorAuto ("auto"): the sub-passes' rows chosen for the pass the engine sizes (prefill_rows_like).
   int prefill_layer_major = 0;
   // The CPU path's staged banks of cold experts: at most this many experts each (0: about 128 MiB of them).
   int expert_bank_experts = 0;
@@ -675,6 +676,7 @@ struct LayerMajor {
   // The AttnRes bank's, the prelude's and the loop bank's entries the prefill program keeps (layer_major_depths).
   int res_depth = 0, prelude_depth = 0, loop_depth = 0;
   bool depths = false;          // the depths were counted (a prefill plan was lowered)
+  int auto_sub = 0;             // option auto: the sub-passes' rows prefill_rows_like chose (0: none yet)
   DevParams* params = nullptr;  // a sub-pass's device parameters (P moved to its first row), `slots` of them
 };
 // The sub-passes of a layer-major pass of `rows` rows at most `sub_rows` each: as many as that takes, of nearly equal
@@ -926,6 +928,12 @@ constexpr int kPrefillSplits = 8;
 // at most; the pass's rows cost only the buffers a node leaves to the next (LayerMajor).
 constexpr int kMaxLayerMajorRows = 65536;
 constexpr int kMinLayerMajorSubRows = 64;
+constexpr int kLayerMajorAuto = -1;  // option prefill_layer_major=auto
+// prefill_layer_major=auto: a pass of this many sub-passes in a plain pass's memory.  Measured on Inkling-2-Mini (RTX
+// 5070 Ti, PCIe 4.0 x16 and 5.0 x8; report: layer-major/report.md): a sub-pass costs ~50 ms of launches beside a pass
+// and a cold read 170-340 ms, so 2 to 4 a pass were within a few percent of each other on both links, 3 the best on
+// the wider one and 4 on the narrower; 1-row-in-4 sub-passes of the plain pass lost 36% at 256K.
+constexpr int kLayerMajorAutoSubs = 3;
 
 
 }  // namespace flyx::cuda
@@ -1673,7 +1681,9 @@ bool layer_major_takes(flyx_bmodel* m, std::string* why);
 RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int first_row);
 // The ABI's prefill_rows_like (66): the rows of a layer-major pass whose buffers take no more than a plain pass of
 // `rows` rows; `rows` where passes run as one or no prefill plan was lowered yet.
-int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows);
+int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given);
+// The sub-passes' rows of a layer-major pass: the option's, or auto's choice; 0: none (passes run as one).
+int layer_major_sub_rows(const flyx_bmodel* m);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 63).

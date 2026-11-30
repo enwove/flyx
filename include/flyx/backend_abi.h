@@ -1535,9 +1535,10 @@ typedef struct flyx_backend_api {
   /* ABI 66: the rows of a prefill pass whose shared buffers take no more device memory than a pass of `rows` rows
    * does as the backend lays one out without its layer-major passes (a backend option: a pass's layers over
    * sub-passes in turn, so that only the rows a layer leaves to the next cost the pass's rows), after a prefill plan
-   * was lowered on `m`; `rows` where it runs every pass as one.  Any pass length gives the same bits (numerics.md: K).
-   * NULL: the backend has no such passes. */
-  int32_t (*prefill_rows_like)(flyx_bmodel* m, int32_t rows);
+   * was lowered on `m`; `rows` where it runs every pass as one.  `given`: the caller named `rows` (--prefill-chunk),
+   * which only the backend's own choice of sub-passes (its option's auto) takes for a pass's memory.  Any pass length
+   * gives the same bits (numerics.md: K).  NULL: the backend has no such passes. */
+  int32_t (*prefill_rows_like)(flyx_bmodel* m, int32_t rows, int32_t given);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

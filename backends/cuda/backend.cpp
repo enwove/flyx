@@ -286,7 +286,16 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("gpu_layers", &BackendOptions::gpu_layers),
       whole_opt("gpu_experts", &BackendOptions::gpu_experts),
       whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),
-      whole_opt("prefill_layer_major", &BackendOptions::prefill_layer_major),
+      {"prefill_layer_major",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == "auto") return o->prefill_layer_major = kLayerMajorAuto, true;
+         return parse_whole_val(key, val, &o->prefill_layer_major, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.prefill_layer_major == def.prefill_layer_major) return "";
+         return "prefill_layer_major=" +
+                (o.prefill_layer_major == kLayerMajorAuto ? std::string("auto") : std::to_string(o.prefill_layer_major));
+       }},
       whole_opt("expert_bank_experts", &BackendOptions::expert_bank_experts),
       whole_opt("expert_threads", &BackendOptions::expert_threads),
       whole_opt("expert_simd", &BackendOptions::expert_simd),
@@ -967,9 +976,9 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     } else {
       resolved.kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, &arch_cc);
     }
-    if (resolved.prefill_layer_major != 0 &&
+    if (resolved.prefill_layer_major != 0 && resolved.prefill_layer_major != kLayerMajorAuto &&
         (resolved.prefill_layer_major < kMinLayerMajorSubRows || resolved.prefill_layer_major > kMaxPrefillRows))
-      return fail("options: prefill_layer_major takes 0 (off) or a sub-pass's rows, " +
+      return fail("options: prefill_layer_major takes 0 (off), auto, or a sub-pass's rows, " +
                   std::to_string(kMinLayerMajorSubRows) + " to " + std::to_string(kMaxPrefillRows));
     resolved.keep_expert_archive = resolved.expert_prefill_min != 0;
     if (resolved.expert_prefill_min < 0)
