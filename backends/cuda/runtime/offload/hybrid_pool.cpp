@@ -563,6 +563,7 @@ void HybridTuner::captured(int64_t ns, bool plain_graph) {
   if (!per_token_ || ns <= 0) return;
   if (!plain_graph && trial_.on && trial_.mode) {  // the other mode's graph, captured for a mode trial
     explore_ns_ += ns;
+    trial_.captured = true;  // the capture's pair measures the capture, not the mode: not counted
     stats_.explore_ns = explore_ns_;
     return;
   }
@@ -635,7 +636,10 @@ bool HybridTuner::round(int64_t ns, int tokens, int rounds) {
     }
     bool paired = false;
     if (trial_.round & 1) {  // a pair's second round ended
-      if (trial_.at_candidate_ns > 0 && trial_.at_cap_ns > 0) {
+      if (trial_.captured) {
+        trial_.captured = false;
+        if (per_token_) explored(trial_.pending);  // its spend still counts against the budget
+      } else if (trial_.at_candidate_ns > 0 && trial_.at_cap_ns > 0) {
         const double d = double(trial_.at_candidate_ns - trial_.at_cap_ns) / double(trial_.at_cap_ns);
         trial_.sum += d;
         trial_.sum2 += d * d;
@@ -670,8 +674,12 @@ bool HybridTuner::round(int64_t ns, int tokens, int rounds) {
     } else if (trial_.pairs >= kTrialPairs || trial_.round >= 4 * kTrialPairs) {
       decide();
     } else if (per_token_ && paired && over_budget() &&
-               (trial_.mode ? trial_.sum : per_token_effect(trial_.pairs, nullptr)) >= 0) {
-      decide();  // a candidate not ahead once the trials' budget is spent: it ends here, as a longer one
+               (trial_.mode ? trial_.pairs >= kTrialPairs / 2 && trial_.sum >= 0
+                            : per_token_effect(trial_.pairs, nullptr) >= 0)) {
+      // A candidate not ahead once the trials' budget is spent: it ends here, as a longer one.  A mode trial first runs
+      // the pairs a verdict needs: its other mode's graph capture alone can spend a young load's budget, and a mode
+      // trial ended on a pair or two decides nothing yet would make the next one wait twice as long.
+      decide();
     }
   } else if (--wait_ <= 0) {
     start_trial();
@@ -748,6 +756,11 @@ void HybridTuner::decide() {
     se = std::sqrt(variance / n);
     move = mean < -kMovePermille / 1000.0 && (se == 0 || mean / se < -kMoveT);
     leaning = mean < 0;
+  }
+  if (trial_.mode && n < kTrialPairs / 2) {  // too few usable pairs (long rounds): no verdict, the next trial again
+    mode_due_ = stats_.trials;
+    wait_ = std::max<int64_t>(1, gap_);
+    return;
   }
   if (trial_.mode) {  // a mode trial: the other mode where its rounds were surely shorter
     mode_decided_ = true;

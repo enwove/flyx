@@ -555,6 +555,31 @@ void hybrid_mode_tuner_case() {
                 std::to_string(100 * spent).substr(0, 4) + "% spent;";
     }
   {
+    // The other mode's graph captured on a mode trial's first switch (5 ms, its round that much longer, the budget spent
+    // early in a load): that pair is not counted and the trial still reaches its verdict, moving at the first trial.
+    HybridTuner c(160, 160, true, false);
+    c.set_modes(true, false);
+    int share = 0;
+    bool was_whole = false, recaptured = false;
+    for (int i = 0; i < 4000 && !c.stats().mode_moves; ++i) {
+      c.measured(0, 0, i * 10000000LL, &share);
+      const bool whole = c.whole_pair();
+      int64_t ns = whole ? 9000000 : 10000000;
+      if (whole && !was_whole && !recaptured) {
+        recaptured = true;
+        c.captured(5000000, false);
+        ns += 5000000;
+      }
+      was_whole = whole;
+      c.round(ns, 1);
+    }
+    const auto& s = c.stats();
+    const bool first = recaptured && s.mode_moves == 1 && s.mode_trials == 1 && c.whole_pair();
+    ok &= first;
+    detail += std::string(" recaptured on the first switch: ") + std::to_string(s.mode_trials) + " trials, " +
+              std::to_string(s.mode_moves) + " moves, last " + std::to_string(s.mode_pairs) + " pairs;";
+  }
+  {
     // A slot's take in each mode: slow whole-pair answers lower whole pairs' share alone; the gate|up arm's stays.
     HybridTuner u(160, 160, false, false);
     u.set_modes(true, false);

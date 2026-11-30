@@ -129,6 +129,7 @@ class HybridTuner {
   };
   struct Trial {
     bool on = false, spin = false, reversed = false, mode = false;  // mode: the candidate is the other mode
+    bool captured = false;  // a mode trial's current pair spans a graph capture (the other mode's first switch)
     int candidate = 255, round = 0, pairs = 0;
     struct Pair { double ns[2]{}, tokens[2]{}; };
     Pair sample[kTrialPairs]{}, pending{};
