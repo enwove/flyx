@@ -624,9 +624,15 @@ int tc_pick(const TcCand* c, int n, int M, int N, int64_t sms, double cover) {
 // pass of up to 256 rows (a short prompt's), whose weights a wave or two of
 // blocks read once: the k-tiles of 64, of 64 x 128, 64 x 64 and 64 x 32 tiles
 // the one whose blocks reach the most SMs (up to half the slots, one block an
-// SM here), then of the fewest waves, then the widest: RTX PRO 6000
-// (cuda_bench tcg, Gemma 4's dense shapes at 24-256 rows) 1.7% over the best
-// configuration of each shape and row count.
+// SM here), then of the fewest waves, then the widest.  A default on every GPU
+// measured (cuda_bench tcg, Gemma 4's 13 dense shapes at 24-256 rows, driver
+// 620.70.06): in sum 0.55 of the time of the rule below on the RTX PRO 6000,
+// 0.55 on the H100 SXM, 0.62 on the L40S, faster on every shape and row count
+// (0.95 of the time at the most), and 2.0%, 6.1-6.9% and 2.5-2.7% over the
+// best configuration of each; flyx bench of Gemma 4 12B BF16, plain, GSM8K's
+// prompts (56-141 tokens): 0.56, 0.51 and 0.64 of the prefill time, the same
+// tokens; a 2K- and an 8K-token prompt (passes of thousands of rows but the
+// 8K one's last): 0.996-1.005 and 0.976-0.987.
 // Otherwise by its 64 x 128 tiles per SM (b):
 // 64 x 32 below b = 0.5, 64 x 64 below 6 (NVFP4) or 2.5 (bf16 weights), else
 // 64 x 128.  From cuda_bench tc on the RTX 5070 Ti (Qwen3.5-4B shapes, 32-2048
