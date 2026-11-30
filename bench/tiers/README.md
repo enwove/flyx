@@ -1,11 +1,12 @@
 # Choosing a model's tiers and drafters
 
 How to measure one model's quantization tiers (GGUF files from the Hub) against its speculative drafters, recommend
-which tiers flyx ships and the drafter for each, and pack them into `.flyx` files. The output is a results report (one
-table of every tier against every drafter, and the recommendation) and one packed file per recommended tier. People
+which tiers flyx ships and the drafter for each, choose for every graphics card size the tier, drafter and context
+it runs, and pack the tiers into `.flyx` files. The output is a results report (one table of every tier against every
+drafter, one of every card size, and the recommendation) and one packed file per recommended tier. People
 decide what ships and what is uploaded; this procedure measures, recommends and packs.
 
-The tools are in this directory: `run_tiers.sh` (phases `fetch`, `speed`, `oneoff`, `kl`, `table`, `pack`),
+The tools are in this directory: `run_tiers.sh` (phases `fetch`, `speed`, `oneoff`, `kl`, `fit`, `table`, `pack`),
 `tiers_table.py`, `setup_box.sh`, and one configuration file per model in `models/` (`qwen38-27b.sh` is the worked
 example). Read `run_tiers.sh`'s header before the first run.
 
@@ -46,6 +47,7 @@ created and destroyed.
 bash bench/tiers/run_tiers.sh fetch  bench/tiers/models/<model>.sh tiers drafters oneoff
 bash bench/tiers/run_tiers.sh oneoff bench/tiers/models/<model>.sh
 bash bench/tiers/run_tiers.sh speed  bench/tiers/models/<model>.sh
+bash bench/tiers/run_tiers.sh fit    bench/tiers/models/<model>.sh
 # KL machine
 bash bench/tiers/run_tiers.sh fetch  bench/tiers/models/<model>.sh ref tiers
 bash bench/tiers/run_tiers.sh kl     bench/tiers/models/<model>.sh
@@ -56,7 +58,7 @@ OUT=<merged> bash bench/tiers/run_tiers.sh table bench/tiers/models/<model>.sh >
 `speed` is tiers x drafters x 4 workloads x `REPS` runs of `flyx run` (Qwen3.8-27B on an RTX 5090: 38 minutes
 for six tiers and seven configurations). Start it in the background (`nohup`) and check on it rather than holding a
 terminal. Copy each machine's `$OUT` home before destroying it; keep the timing machine until the tiers to ship
-are chosen and packed (step 6), or build flyx again on a new one for that.
+are chosen and packed (step 7), or build flyx again on a new one for that.
 
 ## 4. Check before concluding
 
@@ -84,7 +86,8 @@ what every column means; and the recommendation:
 - which tiers to ship: typically a default (best speed for a small KL cost), a quality tier, and a small-VRAM tier,
   each with the reason in numbers (size, KL, top-1, tok/s) against the others;
 - tiers not to ship and why (worse on both quality and speed than another, or not loading correctly);
-- the caveats: texts and positions behind KL, repetitions, one GPU.
+- the caveats: texts and positions behind KL, repetitions, one GPU;
+- the card table (step 6).
 
 Ship a drafter by name (`--drafter NAME`): a packed file records that and not a per-round chooser (`auto-df2` in
 the example configuration), which on Qwen3.8-27B was 2-6% slower than forcing DFlash2. Where a chooser measured
@@ -92,7 +95,33 @@ fastest, recommend the fastest named drafter and give its gap to the chooser.
 
 Speed claims follow `AGENTS.md`: model, quantization, GPU, driver, workloads and exact command, every time.
 
-## 6. Pack the recommended tiers
+## 6. Fit the tiers to graphics cards
+
+People choose a model by their card, not by a quantization's name. `fit` loads every tier with every drafter as it
+would load on each card of `VRAM_SIZES` (GiB; default 8, 12, 16, 20, 24, 32) in a machine of each of `RAM_SIZES`
+(GiB; default 16, 32, 48, 64):
+
+- the card: this GPU with `--vram-reserve` holding back all but the card's size, less `VRAM_OTHERS` (2.5 GiB, what
+  Windows' desktop and other programs hold of a card);
+- the machine: half its RAM for flyx's K/V (`--kv-ram`), the other half for other programs;
+- the load: `flyx run --ctx max` with a short prompt. Its log says the context flyx gave the model, how much of it
+  is on the GPU, and whether flyx had to drop or shrink the drafter to fit ("adjusted load").
+
+Run it on the timing machine after `speed` (the GPU at least the largest card, the free RAM at least half the largest
+RAM size; set the sizes in the model's configuration). `table` then prints, per card and RAM size, the configuration
+to run: of the loads flyx did not adjust, whose drafter matched plain decoding and is a named one (a packed file
+records no chooser), the ones with the longest context; of those the fastest, a tie (within 2%) going to the lower
+KL. `MAX_KL` in the configuration leaves out tiers above it. A second table gives every load's context at each RAM
+size.
+
+It is a simulation: the speeds are the timing GPU's (a smaller card has less memory bandwidth: the order of the
+configurations mostly holds, the tok/s do not), and what other programs hold is a fixed number. Before publishing,
+load the pick of one card size on a real card of that size with the same flags and compare its context. In
+`results.md`, give the card table: card and RAM, the tier, the drafter, the context and its part on the GPU; cards
+where nothing loads, which need a smaller model; and where a card's drafter is not its tier's packed one, the flag to
+pass there (`--drafter mtp`).
+
+## 7. Pack the recommended tiers
 
 On the timing machine, with the KL machine's `kl/` copied into its `$OUT` (the packed file records the KL beside the
 speeds), pack each recommended tier with its drafter:

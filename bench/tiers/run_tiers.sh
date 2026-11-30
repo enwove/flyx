@@ -8,7 +8,9 @@
 #   run_tiers.sh speed  CONFIG    every tier x drafter on the four drafter workloads, $REPS reps (the timing GPU)
 #   run_tiers.sh oneoff CONFIG    one short greedy prompt per ONEOFF file, output kept for reading
 #   run_tiers.sh kl     CONFIG    KL / top-1 / ppl of every tier against the reference (a GPU that holds it)
-#   run_tiers.sh table  CONFIG    the results tables from $OUT (tiers_table.py)
+#   run_tiers.sh fit    CONFIG    every tier x drafter loaded as on each card of VRAM_SIZES x RAM_SIZES (the timing
+#                                 GPU, its memory held back): whether it loads as asked, and the context it gets
+#   run_tiers.sh table  CONFIG    the results tables from $OUT (tiers_table.py), and the card table after fit
 #   run_tiers.sh pack   CONFIG TIER DRAFTER   the tier packed with that drafter (flyx pack) into $OUT/pack, then
 #                                 run as a user would: the packed file with no flag against the GGUF with the
 #                                 drafter named, and the packed file plain against plain decoding, text byte for byte
@@ -25,6 +27,13 @@
 # fixed copies so that runs at different commits compare), the first --start tokens prefilled and the next
 # $KL_TOKENS teacher forced.
 #
+# Fit: a card of V GiB with VRAM_OTHERS GiB held by the system and other programs (Windows' desktop, a browser) is
+# this GPU with --vram-reserve holding back the rest; a machine of R GiB of RAM gives flyx half of it for K/V
+# (--kv-ram R/2, the other half for other programs). Each load is `flyx run --ctx max` with a short prompt: the context
+# the model gets, how much of it stays on the GPU, and whether flyx had to drop or shrink the drafter ("adjusted load")
+# are read from its log. Speed is the speed phase's: a short prompt decodes the same whatever context is reserved.
+# The GPU must be at least the largest card, the machine's free RAM at least half the largest RAM size.
+#
 # speed and kl may run on two machines (an unquantized 27B is 55 GB, more than most timing GPUs hold): copy both
 # machines' $OUT into one directory (speed/, sizes.tsv, mismatches.txt, kl/) and run the table phase there.
 #
@@ -34,12 +43,16 @@
 set -uo pipefail
 unset FLYX_DRAFTER
 HERE=$(cd "$(dirname "$0")" && pwd)
-PHASE=${1:?usage: run_tiers.sh fetch|speed|oneoff|kl|table|pack CONFIG}
+PHASE=${1:?usage: run_tiers.sh fetch|speed|oneoff|kl|fit|table|pack CONFIG}
 CONFIG=${2:?usage: run_tiers.sh PHASE CONFIG}
 shift 2
 FLYX_SRC=${FLYX_SRC:-$(cd "$HERE/../.." && pwd)}
 KL_TEXTS=("$HERE/texts/code.txt" "$HERE/texts/en.txt" "$FLYX_SRC/bench/quality/texts/zh.txt")
 ONEOFF=()
+VRAM_SIZES=(8 12 16 20 24 32)  # GiB: the cards to fit (the configuration may set its own)
+RAM_SIZES=(16 32 48 64)        # GiB of the machine's RAM
+VRAM_OTHERS=2.5                # GiB of a card the system and other programs hold
+MAX_KL=                        # the most KL a recommended tier may have (none: any)
 source "$CONFIG"
 BIN=${BIN:-$FLYX_SRC/build/bin}
 MODELS=${MODELS:-$HOME/models}
@@ -255,12 +268,65 @@ pack() {
   [ -n "$ok" ]
 }
 
+# fit: every tier x drafter x card x RAM size, one load each (a short prompt, --ctx max), kept in OUT/fit/
+fit() {
+  local dir=$OUT/fit t d v r flags reserve kv run_dir total used
+  rm -rf "$dir"  # an earlier run's loads would mix with this one's under its header
+  mkdir -p "$dir"
+  header | tee "$dir/header.txt"
+  total=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)  # MiB
+  for t in "${TIERS[@]}"; do
+    split_tier "$t"
+    tier=$name tier_path=$path
+    if [ ! -f "$tier_path" ]; then echo "$tier: $tier_path missing, skipped" | tee -a "$dir/failures.txt"; continue; fi
+    cat "$tier_path" > /dev/null
+    for d in "${DRAFTERS[@]}"; do
+      flags=$(drafter_flags "$d") || continue
+      for v in "${VRAM_SIZES[@]}"; do
+        used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)  # MiB, before the load
+        # GB (10^9 bytes, what --vram-reserve takes) of this GPU's free memory beyond what the card leaves flyx
+        reserve=$(awk -v t="$total" -v u="$used" -v v="$v" -v o="$VRAM_OTHERS" \
+          'BEGIN { r = (t - u - (v - o) * 1024) * 1048576 / 1e9; printf "%.2f", r }')
+        if awk -v r="$reserve" 'BEGIN { exit !(r < 0) }'; then
+          echo "$tier $d ${v}G: larger than this GPU's free memory, skipped" | tee -a "$dir/failures.txt"
+          continue
+        fi
+        for r in "${RAM_SIZES[@]}"; do
+          kv=$(awk -v r="$r" 'BEGIN { printf "%.2f", r / 2 * 1.073741824 }')  # half the RAM, in GB
+          run_dir=$dir/${v}G.${r}G
+          mkdir -p "$run_dir"
+          # shellcheck disable=SC2086  # flags are words
+          if "$BIN/flyx" run "$tier_path" -p "Hello." -n 16 --ctx max $flags --vram-reserve "$reserve" \
+               --kv-ram "$kv" > "$run_dir/$tier.$d.out" 2> "$run_dir/$tier.$d.err"; then
+            : > "$run_dir/$tier.$d.ok"
+            echo "$tier $d ${v}G ${r}G: $(grep -o 'context [0-9]* tokens' "$run_dir/$tier.$d.err" | tail -1)"
+          else
+            echo "$tier $d ${v}G ${r}G: did not load" >&2
+            break  # more RAM does not help: weights and a session's fixed state stay on the GPU
+          fi
+        done
+      done
+    done
+  done
+}
+
 case $PHASE in
   fetch) fetch "$@" ;;
   speed) speed ;;
   oneoff) oneoff ;;
   kl) kl ;;
-  table) python3 "$HERE/tiers_table.py" "$OUT" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}" ;;
+  table)
+    python3 "$HERE/tiers_table.py" "$OUT" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"
+    if [ -d "$OUT/fit" ]; then
+      choosers=  # the configurations naming no drafter (auto): a packed file records none of them
+      for d in "${DRAFTERS[@]}"; do
+        case $(drafter_flags "$d") in --drafter\ * | --no-spec) ;; *) choosers="$choosers $d" ;; esac
+      done
+      echo
+      python3 "$HERE/tiers_table.py" --fit "$OUT" --cards "${VRAM_SIZES[*]}" --ram "${RAM_SIZES[*]}" \
+        ${MAX_KL:+--max-kl "$MAX_KL"} --choosers "$choosers" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"
+    fi ;;
+  fit) fit ;;
   pack) pack "$@" ;;
   *) echo "unknown phase $PHASE" >&2; exit 2 ;;
 esac

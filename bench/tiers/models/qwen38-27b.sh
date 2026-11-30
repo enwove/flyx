@@ -38,6 +38,10 @@ drafter_flags() {
   esac
 }
 
+# The cards and machines fit loads every tier for: run_tiers.sh's defaults (VRAM_SIZES 8 12 16 20 24 32 GiB,
+# RAM_SIZES 16 32 48 64 GiB, VRAM_OTHERS 2.5 GiB held by Windows and other programs, no MAX_KL); set them here to
+# change them.
+
 # Load checks, not timed: "name repo file", one short greedy prompt each, the output kept for reading (PrismML's
 # Bonsai stores its weights in a Hadamard-rotated basis: read the text, not only the exit status).
 ONEOFF=(
