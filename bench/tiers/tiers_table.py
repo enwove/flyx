@@ -18,11 +18,11 @@ tok/s is the geometric mean of its four workloads' medians (tokens/round: the ar
 (--rank-ram, default the first) with their context at every RAM size: quality, the lowest KL of the tiers that get
 --min-ctx tokens or more (default 32768); long context, the lowest KL of the tiers that get the model's own context
 (one row when it is the same tier). A tier's drafter is, of its drafters, the one with the longest context, then the
-fastest (headline tok/s). A drafter counts when its drafted texts matched plain decoding (the first DRAFTER, itself
-a candidate only for a tier no drafter runs on, its file then recording none), it was timed, and flyx did not drop it to fit (keeping it with 4-bit layers is fine); --max-kl leaves
-out tiers above that KL (and tiers without one); --choosers names the configurations that choose a drafter as they
-run (auto), which a packed file cannot record and so are no candidates. Then every load: its context at each RAM
-size, or why it is not a candidate.
+fastest (headline tok/s). A drafter counts when its drafted texts matched plain decoding (the first DRAFTER, itself a
+candidate only for a tier no drafter runs on, its file then recording none), it was timed, and flyx did not drop it
+to fit (keeping it with 4-bit layers is fine); --max-kl leaves out tiers above that KL (and tiers without one);
+--choosers names the configurations that choose a drafter as they run (auto), which a packed file cannot record and
+so are no candidates. Then every load: its context at each RAM size, or why it is not a candidate.
 
 --order prints the drafters a tier's packed file recommends, in order: the fastest named drafter that matched plain
 decoding, then each slower one only where it held less peak VRAM than every one before it. --recommended prints the
