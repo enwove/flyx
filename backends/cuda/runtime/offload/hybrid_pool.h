@@ -48,12 +48,20 @@ class HybridTuner {
     uint64_t visits = 0, late = 0, slow = 0, raised = 0, lowered = 0, probes = 0, trials = 0, moves = 0;
     int low = 255, high = 0;  // the lowest and highest share any slot reached
     int cap = 255, cap_low = 255;  // the cap, and the lowest it reached
+    // Per token: rounds observed plain, probes of a positive share from zero, the plain rounds' time and what the
+    // trials spent (kExploreBudget).
+    uint64_t plain_rounds = 0, zero_probes = 0;
+    int64_t plain_ns = 0, explore_ns = 0;
   };
   static constexpr uint32_t kSlowNs = 20000;
   static constexpr int kEarlyVisits = 8, kStep = 16, kProbeMinMs = 50, kProbeMaxMs = 2000;
   static constexpr int kCapStep = 32, kCapStepMax = 128, kTrialPairs = 16, kTrialGapMin = 32, kTrialGapMax = 2048,
                        kMovePermille = 5;
   static constexpr double kMoveT = 2.0;
+  // Per token, the trials (a candidate's windows' time beyond the incumbent's for the same tokens, and from an
+  // incumbent at zero the hybrid graph's capture) may spend at most this part of the rounds' time: a trial starts only
+  // within it, and one whose candidate is not ahead ends once past it.  Trials that save earn it back.
+  static constexpr double kExploreBudget = 0.0025;
   // Every slot's share before its first answer.
   explicit HybridTuner(int start = 255, int ceiling = 255, bool per_token = false, bool spin_first = false);
   // An answer's wait at `now_ns` for `slot`: true where its share changed, to *share (within the cap).
@@ -62,11 +70,18 @@ class HybridTuner {
   std::vector<std::pair<int, int>> probe(int64_t now_ns);
   // A round launched; `round_ns` is the length of the one before it (the time between their launches; 0 where not
   // known).  True where the round starting takes another cap: every share(slot) is to be published again.
-  bool round(int64_t round_ns, int tokens = 1);
+  bool round(int64_t round_ns, int tokens = 1, int rounds = 1);  // rounds: how many launches the length spans
   // The share a slot's next visit takes, and the cap the round starting takes.
   int share(int slot) const { return slot >= 0 && slot < kHybridSlots ? std::min(tune_[slot].share, cap()) : 0; }
   bool spin_trial() const { return trial_.on && trial_.spin; }
   int cap() const { return trial_.on && candidate_round(trial_.round) ? trial_.candidate : cap_; }
+  // Per token: the round starting hands nothing and its incumbent hands nothing either, so it runs the plain mapped
+  // round, without the hand-off's kernels (another graph than the hybrid's; a spin reference against a positive
+  // incumbent keeps the hybrid's graph with zero shares).
+  bool plain() const { return per_token_ && cap_ == 0 && cap() == 0; }
+  // A round graph captured in `ns` of host time, the plain one or the hybrid's: from an incumbent at zero a probe of a
+  // positive share needs the hybrid's graph, captured once, and the plain graph's own capture predicts its cost.
+  void captured(int64_t ns, bool plain_graph);
   const Stats& stats() const { return stats_; }
 
  private:
@@ -87,6 +102,11 @@ class HybridTuner {
   bool candidate_round(int r) const { return ((r & 1) != ((r >> 1) & 1)) != trial_.reversed; }
   void start_trial();
   void decide();
+  // Per token: a trial pair's spend (kExploreBudget), the trials' state against it, and the candidate's cost per token
+  // against the incumbent's over the trial's first n pairs (with the variance of that estimate where asked).
+  void explored(const Trial::Pair& pair);
+  bool over_budget() const { return double(explore_ns_) > kExploreBudget * double(elapsed_ns_); }
+  double per_token_effect(int n, double* variance) const;
   Tune tune_[kHybridSlots];
   Stats stats_;
   Trial trial_;
@@ -96,6 +116,10 @@ class HybridTuner {
   bool per_token_ = false;
   int cap_ = 255, dir_ = -1, step_ = kCapStep;
   int64_t gap_ = kTrialGapMin, wait_ = kTrialGapMin, round_ewma_ns_ = 0;
+  // The trials' budget: the rounds' time (and the plain rounds' part of it), and what the trials spent (a capture's
+  // predicted cost until the hybrid's graph is captured; negative where the candidates' windows cost less).
+  int64_t elapsed_ns_ = 0, plain_ns_ = 0, explore_ns_ = 0, capture_predicted_ns_ = -1;
+  bool hybrid_captured_ = false;
 };
 
 class HybridPool {
@@ -117,7 +141,9 @@ class HybridPool {
   void remove(HybridMailbox* box);
   // A round launch: the workers watch the mailboxes until twice the rounds' recent length past it (the time between
   // launches, gaps of kRoundMaxMs or more not counted; at least kAwakeMs), and kAwakeMs past the last visit started.
-  void wake();
+  // A round without the hand-off's kernels (hands_off false: the per-token controller's plain rounds) only counts
+  // toward the rounds' length: the workers need not watch for it.
+  void wake(bool hands_off = true);
   // Before expert pages change content or backing: no new visit is taken, the current one ends, and a visit rung and
   // not yet answered is refused; resume() lets the workers take visits again.
   void quiesce();
@@ -131,9 +157,18 @@ class HybridPool {
   // first, tuned by a HybridTuner from each visit's wait as the next one starts (HybridMailbox::waited_ns).  Null: the
   // take stays the table's.  Before any visit (the calibration runs without it).
   void tune(volatile uint8_t* share, int start, int ceiling = 255, bool per_token = false, bool spin_first = false);
-  // Tag submissions with the current arm. An older in-flight round may span a change and is discarded.
-  uint64_t revision(int rows) const { return revision_[rows >= kHybridTakeWideRows].load(); }
+  // Tag submissions with the current arm. An older in-flight round may span a change and is discarded.  Its low bit
+  // says whether rounds of that row class run the plain round (HybridTuner::plain): one value, read once a round, so a
+  // round's graph and its timing's arm always agree.
+  uint64_t revision(int rows) const { return revision_[rows >= kHybridTakeWideRows].load(std::memory_order_acquire); }
+  static bool plain_arm(uint64_t revision) { return revision & 1; }
+  // The per-token controller (expert_hybrid_share=-3): rounds of each row class timed, and plain rounds at zero.
+  bool timed() const { return wide_ != nullptr; }
+  // The GPU completion thread's: a timed round ended.  It never waits for the lead; where no worker holds the lead's
+  // lock (they sleep while rounds are plain) it takes the observation itself.
   void completed(int rows, int tokens, int64_t elapsed_ns, uint64_t revision);
+  // A round graph for `rows` captured in `ns` of host time, with or without the hand-off's kernels.
+  void captured(int rows, int64_t ns, bool plain);
 
   HybridTuner::Stats tune_stats() const;
 
@@ -213,6 +248,7 @@ class HybridPool {
     uint64_t revision = 0;
   } observation_[2];
   void consume_observation(int wide);  // under lead_mu_, after pending visits
+  void publish_arm(int wide);          // under lead_mu_: the class's shares, then its revision and plain bit
   std::atomic<uint64_t> revision_[2]{};
   HybridTuner& controller(int slot) { return wide_ && (slot & 1) ? *wide_ : tuner_; }
   mutable std::mutex stats_mu_;

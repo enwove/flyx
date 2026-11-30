@@ -58,7 +58,12 @@ class BusBill {
     uint64_t bytes[2]{};
   };
   Stamp read_locked();
+  // A stamp now, on the calling thread (a visit's edge, a request's): its counter read is timed for the verbose log.
   Stamp read();
+  // The reference windows' edges, read by the sampler thread so that no round's completion waits for the counters.
+  enum class Edge { none, start, end };
+  void request(Edge edge);
+  void sample_loop();
   static void add(flyx_bus_interval& interval, const Stamp& first, const Stamp& last);
   flyx_bus_bill bill_{};
   struct Geometry {
@@ -74,6 +79,15 @@ class BusBill {
   Stamp decode_{}, phase_{}, last_{}, reference_{};
   PcieCounters counters_{};
   bool valid_ = true, stop_ = false;
+  // Under mutex_: the sampler's pending reference edge, whether a window is open, and its period between counter reads
+  // (narrow counters only: a quarter of the time a full turn takes at the link's top rate, at most kPollMaxMs).
+  Edge edge_ = Edge::none;
+  bool window_open_ = false;
+  int64_t period_us_ = 0;
+  static constexpr int kPollMaxMs = 20;
+  // Verbose diagnostics: counter reads the decoding thread waited for (visits and request edges) and the sampler's.
+  uint64_t caller_reads_ = 0, sampler_reads_ = 0, dropped_windows_ = 0;
+  double caller_read_s_ = 0, caller_read_max_s_ = 0, fence_s_ = 0;
   std::mutex mutex_;
   std::condition_variable cv_;
   std::thread poll_;
