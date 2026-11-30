@@ -254,7 +254,11 @@ void head_rows(const BatchPass& bp, const HeadBlock& h) {
   const int V = h.vocab;
   RowView v = bp.v;
   if (wide) v.logits = B.logits;
-  head_logits(h, v, 0, bp.rows, bp.cert, wide ? B.cert : lead->cert, m->opt.kernels);
+  std::vector<CertSeq> certified_sampled;  // the certified head's sampled rows: each sequence's own key and certificate
+  for (size_t i = 0; i < bp.seq.size(); ++i)
+    if (bp.seq[i].sampled) certified_sampled.push_back({bp.seq[i].s->G, bp.first[i], bp.seq[i].rows});
+  head_logits(h, v, 0, bp.rows, bp.cert, wide ? B.cert : lead->cert, m->opt.kernels, certified_sampled.data(),
+              int(certified_sampled.size()));
   const bool one_launch = opts(v.L).seq_batch && m->opt.fusion;  // the option: a head node has no fused override
   std::vector<SampleSeq> sampled;
   for (size_t i = 0; i < bp.seq.size(); ++i) {

@@ -266,6 +266,9 @@ int main(int argc, char** argv) {
   test_head_cert(12000, 5120);  // the 27B's K
   test_head_cert(3001, 1056);   // K % 256 != 0: the three-part screen
   test_head_cert_input_rounding();
+  test_head_cert_sampled(8192, 256);
+  test_head_cert_sampled(5003, 1056);  // a partial column group, the three-part screen
+  test_head_cert_ties();
   test_gemm_w12(1000, 2560);
   test_gemm_w12(64, 256);
   test_draft_pick(20000, 512, true);

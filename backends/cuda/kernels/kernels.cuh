@@ -137,7 +137,7 @@ struct KernelOptions {
   int attention = kAttnAuto;  // kAttnSplit: no tensor-core prefill; kAttnPerHead: no KV-head grouping (and no FP8 K/V)
   bool pdl = false;           // programmatic dependent launch (launch_dependent); the backend: the GPU table's
                               // default (gemm_tuning_pdl) unless option pdl says
-  bool head_cert = true;      // greedy rounds choose with the certified head
+  bool head_cert = true;      // greedy and top-k sampled rows choose with the certified head (runner.cpp's certified())
   bool gdn_round = true;      // a GDN layer's round in one kernel (up to 8 rows)
   bool seq_batch = true;      // a round of several sessions: each session's GDN mixer (a layer without adapters,
                               // where every session's rows fit gdn_round; past 16 rows those that do), attention
@@ -554,17 +554,55 @@ int w12_encode(const bf16* W, int N, int K, W12* w, int* esc_start_host, cudaStr
 // Fills the escape lists and decodes every weight as the GEMM does: returns
 // the number of 8-weight groups that differ from W (0: lossless; -1: a CUDA error).
 int w12_finish(const bf16* W, int N, int K, W12* w, cudaStream_t st);
-// The columns cols[0 .. *count) of gemm_skinny3(x, W) for 1..64 rows (16 at a time), each with
-// gemm_skinny3's bits, written to y's column cols[j] (K % 32 == 0).
+// The columns cols[0 .. *count) of gemm_skinny3(x, W) for 1..64 rows (cols null: the columns 0 .. *count), each with
+// gemm_skinny3's bits, written to y's column cols[j] (K % 32 == 0): 1..16 rows on k_gemm_skinny's loads, 17..64 rows
+// each listed column's weights read once for every tile of 16 rows (mt3_body, as gemm_skinny3_rows).
 void gemm_skinny_cols(const float* x, int ldx, const bf16* W, int K, const int* cols, const int* count, float* y,
                       int ldy, int rows, const Launch& L);
-// The certified output head, greedy, 1..64 rows. logits holds the scores from gemm_fp8_skinny and coef
-// holds the two planes from head_cert_coef. Afterwards each surviving column holds gemm_skinny3's bits
-// in every row and the others hold -inf. Each row's largest entry (lowest index on ties) matches
-// gemm_skinny3(x, W) over the whole vocabulary, whatever rows run with it. Scratch holds
-// norms [2 * rows] (input norms then input rounding-error norms), key [rows], cols [V], count [1].
+// ... in configuration cfg: 0 16 rows at a time on k_gemm_skinny's loads (k_gemm_skinny_cols), 1 every tile of 16 rows
+// at once (k_gemm_skinny_cols_mt); the same bits.
+void gemm_skinny_cols_cfg(int cfg, const float* x, int ldx, const bf16* W, int K, const int* cols, const int* count,
+                          float* y, int ldy, int rows, const Launch& L);
+// head_certify's scratch for up to `rows` rows of a vocabulary of V: row norms, bound keys, surviving columns and their
+// count; for sampled rows each warp's largest lower bound and its column, each row's candidates and their union, the
+// columns' marks (zero between launches) and the fallback's columns.
+struct CertScratch {
+  float* norms = nullptr;  // activation norms followed by input rounding residual norms, each [rows]
+  int *key = nullptr, *cols = nullptr, *count = nullptr;  // [rows], [V], [1]
+  float* wmax = nullptr;   // [rows][ceil(V / 32)]: each warp's (32 columns') largest lower bound in each row
+  int* widx = nullptr;     // [rows][ceil(V / 32)]: a column of the warp's holding it
+  int* cand = nullptr;     // [rows][kCertCands]: a sampled row's candidates (-1: none)
+  int *clist = nullptr, *cnum = nullptr;  // [rows * kCertCands], [1]: the candidates of every row, each once
+  int* mark = nullptr;     // [V]: the columns clist holds (cleared by the survivors' selection)
+  int* full = nullptr;     // [1]: the columns the fallback scores (0, or V where a sampled row's certificate fails)
+};
+// A certified head's rows [first, first + rows) of a sequence that samples with G (temperature > 0, top_p >= 1,
+// 0 < top_k <= kCertTopK, no mask, no penalty, no relaxed rules: runner.cpp's certified()).
+struct CertSeq {
+  const DevGen* G;
+  int first, rows;
+};
+constexpr int kCertSeqs = 16;   // the sequences a launch of the key's and the certificate's kernels takes
+constexpr int kCertTopK = 64;   // a sampled row's top_k the certified head takes, at most
+constexpr int kCertCands = 2 * kCertTopK;  // a sampled row's candidates: the leaders of its 2 top_k best warps
+struct CertSeqs {
+  CertSeq s[kCertSeqs];
+  int n;
+};
+// The certified output head, 1..64 rows. logits holds the scores from gemm_fp8_skinny and coef holds the two planes
+// from head_cert_coef. A greedy row's key is its largest lower bound. A sampled row's (sampled: n_sampled sequences,
+// their rows) is the larger of the top_k-th largest of its warps' largest lower bounds and, its candidates (the
+// columns holding its 2 top_k largest of those) scored exactly first, t_lo of their top_k-th largest exact score
+// (below): both at most the row's top_k-th largest score. A column survives where its upper bound reaches some row's
+// key. Afterwards each surviving column holds gemm_skinny3's bits in every row and the others hold -inf; then each
+// sampled row's certificate: from its survivors' scores, its max m and top_k-th largest score L_k (every column at or
+// above its key survives) and t_lo, the least logit whose z has the key of L_k's (k_sample's cut); every other column
+// is below the key, so where the key is at most t_lo none is kept, else (or a row the certificate cannot read: too
+// many scores at the top, m not finite) every column of every row is scored. Each greedy row's largest entry (lowest
+// index on ties) and each sampled row's token (its kept logits and their z, choose_rows') match gemm_skinny3(x, W)
+// over the whole vocabulary, whatever rows run with it.
 void head_certify(const float* x, int ldx, const bf16* W, const float* coef, int V, int K, float* logits, int ldl,
-                  int rows, float* norms, int* key, int* cols, int* count, const Launch& L);
+                  int rows, const CertScratch& cs, const CertSeq* sampled, int n_sampled, const Launch& L);
 // The GEMMs' arithmetic allowance. coef[n] bounds ||w_n - q_n|| + kHeadCertRounding (||w_n|| + ||q_n||),
 // and coef[V + n] bounds ||q_n|| for the e4m3 row scaled by RS[n]. The score error is bounded by
 // ||x|| coef[n] + ||x - bf16(x)|| coef[V + n] on the sliced path and by ||x|| coef[n] on the three-part path.

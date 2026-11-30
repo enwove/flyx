@@ -2,6 +2,7 @@
 // The matrices of a model file, for the tuner (tune.cu; read in tune_files.cpp).
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -22,5 +23,10 @@ struct FileExperts {
 // intermediate x hidden, as models/inkling2 reads them), the experts a token takes from <arch>.expert_used_count.
 // False and *err: the file could not be read, or it has such matrices and not that key.
 bool file_experts(const std::string& path, std::vector<FileExperts>* out, std::string* err);
+
+// A model file's 2-D bf16 tensor (a .flyx file's head: "target.lm_head"): its bits, row by row, its rows N and K.
+// False and *err: the file could not be read, or it has no such tensor in bf16.
+bool file_bf16_matrix(const std::string& path, const std::string& name, std::vector<uint16_t>* out, int* N, int* K,
+                      std::string* err);
 
 }  // namespace flyx::bench

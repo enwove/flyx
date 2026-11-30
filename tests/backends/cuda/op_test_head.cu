@@ -21,6 +21,27 @@ void skinny_16s(const float* x, int K, const bf16* W, int N, float* y, int rows)
   for (int r0 = 0; r0 < rows; r0 += 16)
     gemm_skinny3(x + size_t(r0) * K, K, W, N, K, y + size_t(r0) * N, N, std::min(16, rows - r0), false, TL);
 }
+// head_certify's scratch for up to `rows` rows of a vocabulary of V.
+CertScratch cert_scratch(int V, int rows) {
+  CertScratch cs;
+  cs.norms = dev<float>(2 * size_t(rows));
+  cs.key = dev<int>(size_t(rows));
+  cs.cols = dev<int>(size_t(V));
+  cs.count = dev<int>(1);
+  cs.wmax = dev<float>(size_t(rows) * size_t((V + 31) / 32));
+  cs.widx = dev<int>(size_t(rows) * size_t((V + 31) / 32));
+  cs.cand = dev<int>(size_t(rows) * kCertCands);
+  cs.clist = dev<int>(size_t(rows) * kCertCands);
+  cs.cnum = dev<int>(1);
+  cs.mark = dev<int>(size_t(V));  // zeroed
+  cs.full = dev<int>(1);
+  return cs;
+}
+void free_cert_scratch(const CertScratch& cs) {
+  for (void* p : {(void*)cs.norms, (void*)cs.key, (void*)cs.cols, (void*)cs.count, (void*)cs.wmax, (void*)cs.widx,
+                  (void*)cs.cand, (void*)cs.clist, (void*)cs.cnum, (void*)cs.mark, (void*)cs.full})
+    CK(cudaFree(p));
+}
 }  // namespace
 
 // The FP8 output head (option head_fp8): codes as the host rounds them, the
@@ -55,8 +76,7 @@ void test_head_cert(int V, int K) {
     Vec c = down(coef, V);
     return std::vector<float>(c.begin(), c.end());
   }();
-  float* norms = dev<float>(2 * 64);
-  int *key = dev<int>(64), *cols = dev<int>(V), *count = dev<int>(1);
+  const CertScratch cs = cert_scratch(V, 64);
   for (int rows : {1, 5, 16, 40, 64}) {
     Vec x = randv(size_t(rows) * K);
     for (int r = 0; r < rows; r += 2)  // point at a tied or nearly tied pair: their scores lead
@@ -65,9 +85,9 @@ void test_head_cert(int V, int K) {
     skinny_16s(dx, K, dw, V, full, rows);
     gemm_fp8_skinny(dx, K, dq, drs, V, K, got, V, rows, false, TL);
     const Vec approx = down(got, size_t(rows) * V);
-    head_certify(dx, K, dw, coef, V, K, got, V, rows, norms, key, cols, count, TL);
+    head_certify(dx, K, dw, coef, V, K, got, V, rows, cs, nullptr, 0, TL);
     const Vec f = down(full, size_t(rows) * V), c = down(got, size_t(rows) * V);
-    const int survivors = down_i(count, 1)[0];
+    const int survivors = down_i(cs.count, 1)[0];
     bool bound = true, bits = true, choice = true;
     for (int r = 0; r < rows; ++r) {
       double n2 = 0;
@@ -83,11 +103,18 @@ void test_head_cert(int V, int K) {
       }
       choice &= bf == bc;
     }
+    bool configs = true;  // both of gemm_skinny_cols' configurations on the survivors: the same bits
+    for (int cfg : {0, 1}) {
+      CK(cudaMemcpy(full, got, size_t(rows) * V * 4, cudaMemcpyDeviceToDevice));
+      gemm_skinny_cols_cfg(cfg, dx, K, dw, K, cs.cols, cs.count, full, V, rows, TL);
+      configs &= same_bits(full, got, size_t(rows) * V);
+    }
     const std::string tag = std::to_string(rows) + " rows, " + std::to_string(survivors) + " survivors";
     std::printf("  %-4s %-48s\n", bound ? "ok" : "FAIL", ("the bound holds at every entry, " + tag).c_str());
     std::printf("  %-4s %-48s\n", bits ? "ok" : "FAIL", "survivors: gemm_skinny3's bits, the others -inf");
     std::printf("  %-4s %-48s\n", choice ? "ok" : "FAIL", "every row's choice is gemm_skinny3's");
-    g_fail += !bound + !bits + !choice;
+    std::printf("  %-4s %-48s\n", configs ? "ok" : "FAIL", "both configurations of the survivors: the same bits");
+    g_fail += !bound + !bits + !choice + !configs;
   }
 }
 
@@ -112,11 +139,11 @@ void test_head_cert_input_rounding() {
   std::copy_n(w.begin(), K, x.begin() + K);
   std::copy_n(x.begin(), K, x.begin() + 2 * K);
   for (int k = 0; k < K; ++k) x[3 * K + k] = -x[k];
-  float *dx = up(x), *full = dev<float>(V), *logits = dev<float>(2 * V), *norms = dev<float>(2 * 2);
-  int *key = dev<int>(2), *cols = dev<int>(V), *count = dev<int>(1);
+  float *dx = up(x), *full = dev<float>(V), *logits = dev<float>(2 * V);
+  const CertScratch cs = cert_scratch(V, 2);
   auto certified_scores = [&](const float* rows_begin, int rows, int row) {
     gemm_fp8_skinny(rows_begin, K, dq, drs, V, K, logits, V, rows, false, TL);
-    head_certify(rows_begin, K, dw, coef, V, K, logits, V, rows, norms, key, cols, count, TL);
+    head_certify(rows_begin, K, dw, coef, V, K, logits, V, rows, cs, nullptr, 0, TL);
     return down(logits + row * V, V);
   };
   auto check_alone = [&](const float* row, const char* name, double token0_score) {
@@ -142,10 +169,304 @@ void test_head_cert_input_rounding() {
   }
   // For -A, token 0's screening score is too high. Its lower bound must leave token 1 eligible.
   check_alone(dx + 3 * K, "-A", -0.203125);
-  for (float* p : {dx, full, logits, norms, drs, coef}) CK(cudaFree(p));
-  for (int* p : {key, cols, count}) CK(cudaFree(p));
+  for (float* p : {dx, full, logits, drs, coef}) CK(cudaFree(p));
+  free_cert_scratch(cs);
   CK(cudaFree(dw));
   CK(cudaFree(dq));
+}
+
+// The certified head's sampled rows.  Sequences of 1 to 16 rows, each sampling with its own G (top_k 1, 20 or 64;
+// T 1e-3, 0.7, 1, 2 or 1e-40, a subnormal one; its own seed and position), a greedy one beside them, in one launch
+// (34 rows: gemm_skinny_cols past 16 rows) in either batch order, and each sequence in a launch of its own (1 to 16
+// rows, as a session's round alone): after gemm_fp8_skinny and head_certify every row's token (choose_rows) is the
+// full head's (gemm_skinny3's logits), every finite entry gemm_skinny3's bits, each launch pruning some.  Each row
+// leans on 80 weight rows at falling strengths, so its largest 64 logits sit among them, close together.
+void test_head_cert_sampled(int V, int K) {
+  std::printf("certified head, sampled rows (%d x %d)\n", V, K);
+  seed("certified head sampled", V, K);
+  Vec w = randv(size_t(V) * K, 0.05);
+  std::vector<uint16_t> wb(w.size());
+  for (size_t i = 0; i < w.size(); ++i) wb[i] = to_bf16(w[i]);
+  bf16* dw = dev<bf16>(wb.size());
+  CK(cudaMemcpy(dw, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice));
+  uint8_t* dq = dev<uint8_t>(size_t(V) * K);
+  float *drs = dev<float>(V), *coef = dev<float>(2 * V);
+  quantize_fp8_rows(dw, V, K, dq, drs, 0);
+  head_cert_coef(dw, dq, drs, V, K, coef, 0);
+  struct Seq {
+    int rows, position;
+    bool sampled;
+  };
+  const std::vector<Seq> seqs = {{5, 100, true}, {16, 2000, true}, {1, 7, true}, {3, 50, false}, {9, 333, true}};
+  int total = 0;
+  std::vector<Vec> xs;
+  for (size_t i = 0; i < seqs.size(); ++i) {
+    total += seqs[i].rows;
+    Vec x = randv(size_t(seqs[i].rows) * K, 0.3);
+    for (int r = 0; r < seqs[i].rows; ++r)
+      for (int j = 0; j < 80; ++j) {
+        const size_t t = (7919u * (i * 997 + size_t(r) * 80 + size_t(j)) + 13) % size_t(V);
+        const double a = 30.0 * std::exp(-0.03 * j);
+        for (int k = 0; k < K; ++k) x[size_t(r) * K + k] += a * from_bf16(wb[t * K + k]);
+      }
+    xs.push_back(x);
+  }
+  float *dx = dev<float>(size_t(total) * K), *full = dev<float>(size_t(total) * V);
+  float *got = dev<float>(size_t(total) * V), *cz = dev<float>(size_t(total) * V);
+  float* argv = dev<float>(size_t(total) * size_t((V + 4095) / 4096));
+  int *ci = dev<int>(size_t(total) * V), *argi = dev<int>(size_t(total) * size_t((V + 4095) / 4096));
+  int *want = dev<int>(total), *have = dev<int>(total);
+  const CertScratch cs = cert_scratch(V, 64);
+  std::vector<DevParams*> P;
+  for (const Seq& q : seqs) P.push_back(params(q.position));
+  struct Gen {
+    float T;
+    int top_k;
+  };
+  std::vector<Gen> gens;
+  for (float T : {1e-3f, 0.7f, 1.f, 2.f, 1e-40f})
+    for (int k : {1, 20, 64}) gens.push_back({T, k});
+  long differ = 0, tokens = 0, raised = 0, sampled_rows = 0;
+  long pruned[2] = {};  // in one launch, each sequence alone
+  bool bits = true, marks_clear = true, keys_below = true;
+  for (const bool reversed : {false, true}) {
+    std::vector<size_t> order(seqs.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = reversed ? order.size() - 1 - i : i;
+    std::vector<int> first(seqs.size());
+    for (size_t i = 0, at = 0; i < order.size(); ++i) {
+      first[order[i]] = int(at);
+      CK(cudaMemcpy(dx + at * K, as_f32(xs[order[i]]).data(), xs[order[i]].size() * 4, cudaMemcpyHostToDevice));
+      at += size_t(seqs[order[i]].rows);
+    }
+    skinny_16s(dx, K, dw, V, full, total);
+    const Vec f = down(full, size_t(total) * V);
+    for (size_t c = 0; c < gens.size(); ++c) {
+      std::vector<DevGen*> G;
+      for (size_t i = 0; i < seqs.size(); ++i)
+        G.push_back(seqs[i].sampled ? gen_params(gens[c].T, 1.f, gens[c].top_k, 31 + c + 7 * i)
+                                    : gen_params(0.f, 1.f, 0, 0));
+      // The screen and the certified head of `rows` rows from row r0 (sampled: its sampled sequences, their rows
+      // counted from r0), the marks cleared after it.
+      auto certify = [&](size_t r0, int rows, const std::vector<CertSeq>& sampled) {
+        gemm_fp8_skinny(dx + r0 * K, K, dq, drs, V, K, got + r0 * V, V, rows, false, TL);
+        head_certify(dx + r0 * K, K, dw, coef, V, K, got + r0 * V, V, rows, cs, sampled.data(), int(sampled.size()),
+                     TL);
+        const auto marks = down_i(cs.mark, V);
+        marks_clear &= std::all_of(marks.begin(), marks.end(), [](int m) { return m == 0; });
+      };
+      // Sequence i's sampled rows' keys (from key[key_row0]: its first row in the launch) at most their top_k-th
+      // largest scores.
+      auto keys_of = [&](size_t i, int key_row0) {
+        if (!seqs[i].sampled) return;
+        const auto keys = down_i(cs.key + key_row0, seqs[i].rows);
+        for (int j = 0; j < seqs[i].rows; ++j) {
+          const int r = first[i] + j;
+          std::vector<double> row(f.begin() + std::ptrdiff_t(size_t(r) * V),
+                                  f.begin() + std::ptrdiff_t(size_t(r + 1) * V));
+          std::nth_element(row.begin(), row.begin() + (gens[c].top_k - 1), row.end(),
+                           [](double x, double y) { return x > y; });
+          const int kb = keys[size_t(j)];
+          const int bits_of_key = kb >= 0 ? kb : kb ^ 0x7FFFFFFF;
+          float key;
+          std::memcpy(&key, &bits_of_key, 4);
+          keys_below &= double(key) <= row[size_t(gens[c].top_k - 1)];
+          raised += double(key) > row[size_t(gens[c].top_k - 1)] - 0.5;  // the second key: near L_k
+          ++sampled_rows;
+        }
+      };
+      for (const bool alone : {false, true}) {
+        if (!alone) {
+          std::vector<CertSeq> sampled;
+          for (size_t i = 0; i < seqs.size(); ++i)
+            if (seqs[i].sampled) sampled.push_back({G[i], first[i], seqs[i].rows});
+          certify(0, total, sampled);
+          for (size_t i = 0; i < seqs.size(); ++i) keys_of(i, first[i]);
+        } else {
+          for (size_t i = 0; i < seqs.size(); ++i) {
+            std::vector<CertSeq> own;
+            if (seqs[i].sampled) own.push_back({G[i], 0, seqs[i].rows});
+            certify(size_t(first[i]), seqs[i].rows, own);
+            keys_of(i, 0);
+          }
+        }
+        for (size_t i = 0; i < seqs.size(); ++i) {
+          const size_t at = size_t(first[i]);
+          choose_rows(full + at * V, V, V, seqs[i].rows, P[i], 1, G[i], nullptr, cz + at * V, ci + at * V, argv,
+                      argi, want + at, 0);
+          choose_rows(got + at * V, V, V, seqs[i].rows, P[i], 1, G[i], nullptr, cz + at * V, ci + at * V, argv,
+                      argi, have + at, 0);
+        }
+        const auto a = down_i(want, total), b = down_i(have, total);
+        for (int r = 0; r < total; ++r) differ += a[size_t(r)] != b[size_t(r)];
+        tokens += total;
+        const Vec g = down(got, size_t(total) * V);
+        for (size_t e = 0; e < g.size(); ++e) {
+          const float fv = float(f[e]), gv = float(g[e]);
+          bits &= std::isinf(gv) ? gv < 0 : std::memcmp(&fv, &gv, 4) == 0;
+          pruned[alone ? 1 : 0] += std::isinf(gv) && !std::isinf(fv);
+        }
+      }
+      for (DevGen* p : G) CK(cudaFree(p));
+    }
+  }
+  check_bits("every row's token the full head's: " + std::to_string(differ) + " of " + std::to_string(tokens) +
+                 " differ (" + std::to_string(gens.size()) +
+                 " samplings, both batch orders, in one launch and each sequence alone)",
+             differ == 0);
+  check_bits("finite entries gemm_skinny3's bits, " + std::to_string(pruned[0]) + " entries pruned in one launch, " +
+                 std::to_string(pruned[1]) + " each sequence alone",
+             bits && pruned[0] > 0 && pruned[1] > 0);
+  check_bits("each sampled row's key at most its top_k-th largest score, " + std::to_string(raised) + " of " +
+                 std::to_string(sampled_rows) + " within 0.5 of it",
+             keys_below && raised > 0);
+  check_bits("the candidates' marks cleared after every launch", marks_clear);
+  for (DevParams* p : P) CK(cudaFree(p));
+  for (float* p : {dx, full, got, cz, argv, drs, coef}) CK(cudaFree(p));
+  for (int* p : {ci, argi, want, have}) CK(cudaFree(p));
+  free_cert_scratch(cs);
+  CK(cudaFree(dw));
+  CK(cudaFree(dq));
+}
+
+// The certificate where z ties across different logits.  Every row is e_0 (a one in its first input), so a token's
+// score is its weight in column 0 exactly, and the screen is the exact scores with no radius (coef 0: the bound holds
+// exactly), so a sampled row's key is L_k itself (each of the 41 leading tokens in a warp of its own).  Token 0 scores
+// 2^20, tokens 1..40 1 + j / 128 (j = 0..39), the rest -2^20: fl(L - 2^20) rounds to sixteenths, so the 40 tie in z
+// in runs, and at T = 2^20 they are candidates near the top one (z about -1).  At a cut with run members below it
+// k_sample keeps those, which do not survive: the certificate refuses the row and every column is scored (the
+// fallback: every entry the full head's bits); at a cut no float below ties with, it certifies the row.  A subnormal
+// T (its division) on scores of subnormal steps below 0: certified.  Rows of several sequences, more than 16 and
+// fewer; every token the full head's.
+void test_head_cert_ties() {
+  std::printf("certified head, sampled rows with z tied across the cut\n");
+  constexpr int V = 4096, K = 256;
+  const float big = 1048576.f, T_big = 1048576.f;
+  std::vector<float> col0(V, -big);  // column 0 of the weights: the scores of e_0
+  col0[0] = big;
+  for (int j = 0; j < 40; ++j) col0[size_t(32 * (j + 1))] = 1.f + float(j) / 128.f;
+  std::vector<float> sub(V, -1.f);  // the subnormal T's rows: 0 and 40 scores of subnormal steps below it
+  sub[0] = 0.f;
+  for (int j = 0; j < 40; ++j) sub[size_t(32 * (j + 1))] = -float(40 - j) * std::ldexp(1.f, -133);
+  // The cuts: z of the k-th largest score (float32, as the kernels scale it) against the scores below it
+  auto zk = [&](const std::vector<float>& c, int k, float T, int* tied_below, bool* bottom) {
+    std::vector<float> top(c);
+    std::sort(top.begin(), top.end(), [](float a, float b) { return a > b; });
+    const float m = top[0], L = top[size_t(k - 1)], invT = 1.f / T;
+    auto z = [&](float l) { return std::isinf(invT) ? (l - m) / T : (l - m) * invT; };
+    *tied_below = 0;
+    for (float l : c) *tied_below += l < L && z(l) == z(L);
+    *bottom = z(std::nextafter(L, -INFINITY)) != z(L);
+  };
+  int cut_tied = 0, cut_bottom = 0;  // a cut of 20 with run members below it, a cut at the bottom of its run
+  for (int k = 2; k <= 41; ++k) {
+    int tied;
+    bool bottom;
+    zk(col0, k, T_big, &tied, &bottom);
+    if (tied > 0 && !cut_tied) cut_tied = k;
+    if (bottom && tied == 0 && !cut_bottom) cut_bottom = k;
+  }
+  int sub_tied;
+  bool sub_bottom;
+  zk(sub, 20, 1e-40f, &sub_tied, &sub_bottom);
+  const bool cuts = cut_tied > 0 && cut_bottom > 0 && sub_tied == 0 && sub_bottom;
+  std::printf("  %-4s cuts: top_k %d with run members below the cut, %d at its run's bottom\n", cuts ? "ok" : "FAIL",
+              cut_tied, cut_bottom);
+  g_fail += !cuts;
+  if (!cuts) return;
+  // The weights: column 0 the scores (bf16: these are bf16 values), the rest small; row 0 of a second copy the
+  // subnormal T's scores.
+  std::vector<uint16_t> wb(size_t(2) * V * K, 0);
+  bool exact = true;  // every score a bf16 value
+  for (int n = 0; n < V; ++n) {
+    wb[size_t(n) * K] = to_bf16(col0[size_t(n)]);
+    wb[size_t(V + n) * K] = to_bf16(sub[size_t(n)]);
+    exact &= from_bf16(wb[size_t(n) * K]) == col0[size_t(n)] && from_bf16(wb[size_t(V + n) * K]) == sub[size_t(n)];
+    for (int k = 1; k < K; ++k) wb[size_t(n) * K + k] = wb[size_t(V + n) * K + k] = to_bf16(1e-3 * (k % 7));
+  }
+  check_bits("the scores bf16 values", exact);
+  if (!exact) return;
+  bf16* dw = dev<bf16>(wb.size());
+  CK(cudaMemcpy(dw, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice));
+  float* zero = dev<float>(2 * V);
+  CK(cudaMemset(zero, 0, 2 * V * 4));
+  struct Seq {
+    int rows, top_k;
+    float T;
+    bool sub, refused;  // the subnormal T's weights; the certificate refuses it
+  };
+  const std::vector<Seq> seqs = {{8, cut_tied, T_big, false, true},
+                                 {6, cut_bottom, T_big, false, false},
+                                 {3, 0, 0.f, false, false},
+                                 {5, 20, 1e-40f, true, false}};
+  const int most = 22;
+  Vec e0(size_t(most) * K, 0.0);
+  for (int r = 0; r < most; ++r) e0[size_t(r) * K] = 1.0;
+  float* dx = up(e0);
+  float *full = dev<float>(size_t(most) * V), *got = dev<float>(size_t(most) * V), *cz = dev<float>(size_t(most) * V);
+  float* argv = dev<float>(size_t(most));
+  int *ci = dev<int>(size_t(most) * V), *argi = dev<int>(size_t(most)), *want = dev<int>(most), *have = dev<int>(most);
+  const CertScratch cs = cert_scratch(V, 64);
+  long differ = 0, tokens = 0, wrong_verdicts = 0;
+  bool bits = true;
+  // a launch of the sequences listed (their rows in that order), sampled ones of seeds `seed` on
+  auto launch = [&](const std::vector<size_t>& which, uint64_t seed) {
+    int total = 0;
+    std::vector<int> first;
+    for (size_t i : which) first.push_back(total), total += seqs[i].rows;
+    // the sequences' scores: their weights' column 0 (each sequence's rows their own copy's)
+    for (size_t q = 0; q < which.size(); ++q) {
+      const bf16* wq = dw + (seqs[which[q]].sub ? size_t(V) * K : 0);
+      gemm_skinny3(dx, K, wq, V, K, full + size_t(first[q]) * V, V, seqs[which[q]].rows, false, TL);
+    }
+    CK(cudaMemcpy(got, full, size_t(total) * V * 4, cudaMemcpyDeviceToDevice));  // the screen: the exact scores
+    std::vector<DevGen*> G;
+    std::vector<DevParams*> P;
+    std::vector<CertSeq> sampled;
+    bool refused = false;
+    for (size_t q = 0; q < which.size(); ++q) {
+      const Seq& s = seqs[which[q]];
+      G.push_back(gen_params(s.T, 1.f, s.top_k, seed + q));
+      P.push_back(params(int(100 * q + seed % 97)));
+      if (s.T > 0.f) sampled.push_back({G.back(), first[q], s.rows});
+      refused |= s.refused;
+    }
+    // one weight copy a launch: the subnormal T's sequence alone launches on its own copy
+    const bool sub = seqs[which[0]].sub;
+    head_certify(dx, K, dw + (sub ? size_t(V) * K : 0), zero, V, K, got, V, total, cs, sampled.data(),
+                 int(sampled.size()), TL);
+    const int fallback = down_i(cs.full, 1)[0];
+    wrong_verdicts += (fallback == V) != refused;
+    for (size_t q = 0; q < which.size(); ++q) {
+      const size_t at = size_t(first[q]);
+      choose_rows(full + at * V, V, V, seqs[which[q]].rows, P[q], 1, G[q], nullptr, cz + at * V, ci + at * V,
+                  argv, argi, want + at, 0);
+      choose_rows(got + at * V, V, V, seqs[which[q]].rows, P[q], 1, G[q], nullptr, cz + at * V, ci + at * V, argv,
+                  argi, have + at, 0);
+    }
+    const auto a = down_i(want, total), b = down_i(have, total);
+    for (int r = 0; r < total; ++r) differ += a[size_t(r)] != b[size_t(r)];
+    tokens += total;
+    if (fallback == V) bits &= same_bits(got, full, size_t(total) * V);
+    for (DevGen* p : G) CK(cudaFree(p));
+    for (DevParams* p : P) CK(cudaFree(p));
+  };
+  for (uint64_t seed = 1; seed <= 24; ++seed) {
+    launch({0}, seed);           // the refused row alone: 8 rows
+    launch({1}, seed);           // the certified one alone
+    launch({3}, seed);           // the subnormal T
+    launch({0, 1, 2}, seed);     // 17 rows: refused, certified and greedy rows in one launch
+    launch({2, 1, 0}, seed);     // the other order
+  }
+  check_bits("every row's token the full head's: " + std::to_string(differ) + " of " + std::to_string(tokens) +
+                 " differ",
+             differ == 0);
+  check_bits("refused exactly where a cut has ties below it: " + std::to_string(wrong_verdicts) + " wrong",
+             wrong_verdicts == 0);
+  check_bits("the fallback: every entry the full head's bits", bits);
+  for (float* p : {dx, full, got, cz, argv, zero}) CK(cudaFree(p));
+  for (int* p : {ci, argi, want, have}) CK(cudaFree(p));
+  free_cert_scratch(cs);
+  CK(cudaFree(dw));
 }
 
 void test_gemm_fp8(int N, int K) {

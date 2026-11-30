@@ -466,11 +466,18 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
 // rows, in order, fn(field, bytes) for each.
 template <class Fn>
 void cert_scratch_pieces(const flyx_bmodel* m, CertScratch* c, int rows, Fn&& fn) {
-  const size_t R = size_t(rows), V = size_t(m->vocab);
+  const size_t R = size_t(rows), V = size_t(m->vocab), warps = R * size_t((m->vocab + 31) / 32);
   fn(c->norms, 2 * R * sizeof(float));
   fn(c->key, R * sizeof(int));
   fn(c->cols, V * sizeof(int));
   fn(c->count, sizeof(int));
+  fn(c->wmax, warps * sizeof(float));
+  fn(c->widx, warps * sizeof(int));
+  fn(c->cand, R * kCertCands * sizeof(int));
+  fn(c->clist, R * kCertCands * sizeof(int));
+  fn(c->cnum, sizeof(int));
+  fn(c->mark, V * sizeof(int));  // zeroed, as both allocators give it
+  fn(c->full, sizeof(int));
 }
 
 // The scratch for `rows` rows: a sequence's where a head is certified (has_certified_head), a wide batch's where the

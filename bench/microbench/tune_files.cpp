@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The matrices of a model file the tuner weighs its rules by (tune.cu): plain C++, so the file reader's JSON stays
 // out of the CUDA compiler.
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,23 @@ bool file_experts(const std::string& path, std::vector<FileExperts>* out, std::s
     }
     out->push_back({t->dtype, n_experts, N, K, top_k});
   }
+  return true;
+}
+
+bool file_bf16_matrix(const std::string& path, const std::string& name, std::vector<uint16_t>* out, int* N, int* K,
+                      std::string* err) {
+  ModelFile file;
+  if (!file.open(path, err)) return false;
+  const flyx_tensor_view* t = file.tensor(name);
+  if (!t || t->ndim != 2 || t->dtype != FLYX_DT_BF16 || !t->data ||
+      t->nbytes != uint64_t(t->shape[0]) * uint64_t(t->shape[1]) * 2) {
+    *err = "no bf16 matrix " + name;
+    return false;
+  }
+  *N = int(t->shape[0]);
+  *K = int(t->shape[1]);
+  const auto* p = static_cast<const uint16_t*>(t->data);
+  out->assign(p, p + size_t(*N) * size_t(*K));
   return true;
 }
 

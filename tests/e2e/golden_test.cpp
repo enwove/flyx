@@ -924,6 +924,205 @@ void adaptive_stopping(const std::string& model, const std::string& backend, con
                   " drafters planned): the same tokens, greedy and sampled");
 }
 
+// The certified head's sampled rows (runner.cpp's certified(): top_k 1 to 64, top_p 1) at T 1e-3, 0.7, 1 and 2 with
+// top_k 1, 8, 20 and 64: plain decoding, speculative rounds (every drafter, lookup rounds, widths chosen every round),
+// tree rounds, and rounds of several sequences past 16 rows (wide=1: each sequence its own sampling, a greedy one
+// beside them) each give the tokens the full head gives (head_cert=0).  The tiny vocabulary (768 columns) is 24 warps
+// of 32: a row's key is the top_k-th largest of its 24 warps' largest lower bounds, so where top_k is past 24 (64) it
+// stays -inf and every column is scored; the rows of several sequences sample from at most the top 20, each sampled
+// row's key from its own scores (their union of survivors, not the whole vocabulary).
+void certified_sampling(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  struct Pair {
+    std::unique_ptr<Engine> cert, full;
+  };
+  std::vector<Pair> pairs;
+  pairs.push_back({make(model, backend, false), make(model, backend, false, g_block, false, "head_cert=0")});
+  pairs.push_back({make(model, backend, true, "all", false, "", true, 512, -1),
+                   make(model, backend, true, "all", false, "head_cert=0", true, 512, -1)});
+  pairs.push_back({make(model, backend, true, "all", false, "", false, 512, -1, true),
+                   make(model, backend, true, "all", false, "head_cert=0", false, 512, -1, true)});
+  constexpr int kTokens = 40;
+  int cases = 0, same = 0, replays = 0, replayed = 0;
+  for (const Pair& p : pairs)
+    for (float T : {1e-3f, 0.7f, 1.f, 2.f})
+      for (int k : {1, 8, 20, 64}) {
+        SamplingParams sp;
+        sp.temperature = T;
+        sp.top_k = k;
+        sp.seed = uint64_t(100 * k + cases);
+        Session a(p.cert.get()), b(p.full.get());
+        if (!init_checked(a) || !init_checked(b)) return;
+        const std::vector<int32_t> want = gen(b, prompt, kTokens, nullptr, sp).tokens;
+        same += gen(a, prompt, kTokens, nullptr, sp).tokens == want;
+        ++cases;
+        // The same prompt again in a session left at its end (a reply of one token): its first token from the head
+        // replayed there (replay_head), its own key and certificate where it samples.
+        if (&p != &pairs.front()) continue;
+        Session c(p.cert.get());
+        if (!init_checked(c)) return;
+        gen(c, prompt, 1, nullptr, sp);
+        const Out again = gen(c, prompt, kTokens, nullptr, sp);
+        replayed += again.usage.reused_tokens == int(prompt.size()) && again.tokens == want;
+        ++replays;
+      }
+  check(same == cases, "certified head, sampled (top_k 1, 8, 20, 64; T 1e-3, 0.7, 1, 2), plain, every drafter, "
+                       "trees: the full head's tokens (" + std::to_string(same) + " of " + std::to_string(cases) + ")");
+  check(replayed == replays, "certified head, sampled: the prompt again in a session left at its end, its head "
+                             "replayed there, the full head's tokens (" + std::to_string(replayed) + " of " +
+                             std::to_string(replays) + ")");
+  // Rounds of several sequences: the widest chain of each drafter of 16 rows at most (a chain: a drafter's round of
+  // one draft or more; DV's round of none, its warm-up, runs target nodes of its own and batches with no other) and
+  // plain rounds, each round's ring entries the full head's.
+  auto wc = make(model, backend, true, "all", false, "wide=1", true, 512, -1);
+  auto wf = make(model, backend, true, "all", false, "wide=1,head_cert=0", true, 512, -1);
+  size_t plain_round = wc->widths().size();
+  std::vector<size_t> plan_of;
+  for (size_t i = 0; i < wc->widths().size(); ++i)
+    if (wc->widths()[i] == 0 && wc->round_drafters()[i] < 0) plain_round = i;
+  int rows = 0;  // the batch's rows: within batch_rows, past 16
+  for (int d = 0; d < wc->model().drafters(); ++d) {
+    size_t best = wc->widths().size();
+    for (size_t i = 0; i < wc->widths().size(); ++i)
+      if (wc->round_drafters()[i] == d && !wc->round_trees()[i] && wc->widths()[i] > 0 &&
+          wc->widths()[i] + 1 <= FLYX_MAX_ROWS && (best == wc->widths().size() || wc->widths()[i] > wc->widths()[best]))
+        best = i;
+    if (best < wc->widths().size() && rows + wc->widths()[best] + 1 + 3 <= wc->batch_rows()) {
+      plan_of.push_back(best);
+      rows += wc->widths()[best] + 1;
+    }
+  }
+  if (plain_round == wc->widths().size()) {
+    check(false, "certified head, sampled: a plain round");
+    return;
+  }
+  while (plan_of.size() < 5 || (rows <= FLYX_MAX_ROWS && rows < wc->batch_rows())) {
+    plan_of.push_back(plain_round);
+    ++rows;
+  }
+  std::vector<std::vector<int32_t>> prompts;
+  for (size_t i = 0; i < plan_of.size(); ++i) {
+    auto q = prompt;
+    q[0] = (q[0] + 13 * int32_t(i)) % 300;
+    prompts.push_back(q);
+  }
+  std::vector<flyx_gen_params> own(plan_of.size());
+  for (size_t i = 0; i < own.size(); ++i) {
+    own[i].top_p = 1.f;
+    own[i].seed = 41 + i;
+    if (i % 5 == 0) own[i].temperature = 0.7f, own[i].top_k = 20;
+    if (i % 5 == 1) own[i].temperature = 1.f, own[i].top_k = 20;
+    if (i % 5 == 3) own[i].temperature = 2.f, own[i].top_k = 8;
+    if (i % 5 == 4) own[i].temperature = 1.f, own[i].top_k = 1;
+  }
+  auto ring = [&](Engine* e) {  // six rounds of all the sequences together: every round's tokens
+    std::vector<int32_t> out;
+    std::vector<std::unique_ptr<Session>> ss;
+    std::vector<flyx_plan*> plans;
+    std::vector<flyx_seq*> seqs;
+    std::vector<const flyx_gen_params*> gens;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      ss.push_back(std::make_unique<Session>(e));
+      if (!init_checked(*ss.back())) return out;
+      gen(*ss.back(), prompts[i], 1, nullptr, SamplingParams{own[i].temperature, 1.f, own[i].top_k, own[i].seed});
+      plans.push_back(e->round_plan(plan_of[i]));
+      seqs.push_back(ss.back()->seq());
+      gens.push_back(&own[i]);
+    }
+    for (int r = 0; r < 6; ++r) {
+      if (e->api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(seqs.size())) != 0) return out;
+      for (flyx_seq* q : seqs) {
+        flyx_round_result res{};
+        if (e->api()->read(q, &res) != 0) return out;
+        out.insert(out.end(), res.tokens, res.tokens + res.n_tokens);
+        out.push_back(-1);
+      }
+    }
+    return out;
+  };
+  const std::vector<int32_t> a = ring(wc.get()), b = ring(wf.get());
+  check(!a.empty() && a == b, "certified head, sampled: rounds of " + std::to_string(plan_of.size()) + " sequences (" +
+                                  std::to_string(rows) + " rows), each its own sampling: the full head's tokens");
+  batch_rounds(wc.get(), prompts, plan_of, "certified head, sampled: rounds of several sequences as alone", -1, own);
+  // Lookup rounds of 15 drafts of several sequences at once (up to 64 rows), each its own sampling, the drafts its
+  // plain decoding's continuation on the full head (head_cert=0): every row accepted, so each sequence's every row
+  // gives a token, its own key's and certificate's (batch.cpp: each sampled sequence's rows).
+  auto lk = make(model, backend, true, "none", false, "wide=1", true);  // lookup rounds only
+  size_t k15 = lk->lookup_widths().size();
+  for (size_t k = 0; k < lk->lookup_widths().size(); ++k)
+    if (lk->lookup_widths()[k] == FLYX_MAX_ROWS - 1) k15 = k;
+  if (k15 == lk->lookup_widths().size()) {
+    check(false, "certified head, sampled: a lookup round of 15 drafts");
+    return;
+  }
+  struct Own {
+    float T;
+    int top_k;
+  };
+  const Own owns[] = {{0.7f, 20}, {1.f, 20}, {2.f, 8}, {0.f, 0}};
+  const int n = std::min(4, lk->batch_rows() / FLYX_MAX_ROWS);
+  constexpr int kRounds = 6;
+  auto full = make(model, backend, false, g_block, false, "head_cert=0");
+  std::vector<std::unique_ptr<Session>> lss;
+  std::vector<std::vector<int32_t>> want, qs;
+  std::vector<SamplingParams> sps;
+  for (int i = 0; i < n; ++i) {
+    SamplingParams sp;
+    sp.temperature = owns[i].T;
+    sp.top_k = owns[i].top_k;
+    sp.seed = uint64_t(77 + i);
+    auto q = prompt;
+    q[0] = (q[0] + 29 * (i + 1)) % 300;
+    Session r(full.get());
+    if (!init_checked(r)) return;
+    want.push_back(gen(r, q, 1 + FLYX_MAX_ROWS * kRounds, nullptr, sp).tokens);
+    lss.push_back(std::make_unique<Session>(lk.get()));
+    if (!init_checked(*lss.back())) return;
+    gen(*lss.back(), q, 1, nullptr, sp);  // the prompt and want[0], the first round's anchor
+    qs.push_back(q);
+    sps.push_back(sp);
+  }
+  bool given = true, whole = true;  // every token the plain decoding's, every draft accepted
+  int rounds = 0;
+  for (int r = 0; r < kRounds && given && whole; ++r, ++rounds) {
+    const size_t at = 1 + size_t(FLYX_MAX_ROWS) * size_t(r);  // want[at]: the token after the anchor
+    const size_t ns = static_cast<size_t>(n);
+    std::vector<std::vector<int32_t>> d(ns);
+    std::vector<flyx_gen_params> g(ns);
+    std::vector<flyx_plan*> plans(ns, lk->lookup_plan(k15));
+    std::vector<flyx_seq*> seqs;
+    std::vector<const flyx_gen_params*> gens;
+    for (size_t i = 0; i < ns; ++i) {
+      d[i].assign(want[i].begin() + std::ptrdiff_t(at), want[i].begin() + std::ptrdiff_t(at) + FLYX_MAX_ROWS - 1);
+      g[i].temperature = sps[i].temperature;
+      g[i].top_p = 1.f;
+      g[i].top_k = sps[i].top_k;
+      g[i].seed = sps[i].seed;
+      g[i].drafts = d[i].data();
+      g[i].n_drafts = FLYX_MAX_ROWS - 1;
+      g[i].drafts_at = static_cast<int32_t>(qs[i].size() + at);
+      seqs.push_back(lss[i]->seq());
+      gens.push_back(&g[i]);
+    }
+    if (lk->api()->launch_batch(plans.data(), seqs.data(), gens.data(), n) != 0) {
+      check(false, std::string("certified head, sampled: lookup rounds of several sequences: ") +
+                       lk->api()->last_error());
+      return;
+    }
+    for (size_t i = 0; i < ns; ++i) {
+      flyx_round_result res{};
+      if (lk->api()->read(seqs[i], &res) != 0) {
+        check(false, "certified head, sampled: lookup rounds of several sequences: read");
+        return;
+      }
+      whole = whole && res.n_accepted == FLYX_MAX_ROWS - 1;
+      for (int t = 0; t < res.n_tokens; ++t) given = given && res.tokens[t] == want[i][at + size_t(t)];
+    }
+  }
+  check(given && whole, "certified head, sampled: " + std::to_string(rounds) + " lookup rounds of " +
+                            std::to_string(n) + " sequences of 16 rows at once, each its own sampling, every draft " +
+                            "accepted: the full head's plain decoding" + (given ? "" : " (NOT: a token differs)"));
+}
+
 // The end of the context, the same on every backend (flyx_room): plain
 // decoding of a prompt of n tokens in a sequence of max_ctx stops after
 // max_ctx - FLYX_MAX_ROWS + 2 - n tokens (the prefill's token, then a round
@@ -1481,22 +1680,24 @@ void wide_block(const std::string& model, const std::string& backend,
 // Wide lookup rounds (the backend option wide=1: up to FLYX_MAX_WIDE_ROWS rows, every row a 16-row round's bits):
 // rounds of 31, 47 and 63 given drafts, plain decoding's own continuation so that every row is accepted, give its
 // tokens; so do drafts that go wrong part way, rejected there.  An NVFP4 model takes the 17..64-row GEMMs, a bf16 one
-// 16 rows at a time.
+// 16 rows at a time.  Greedy, or sampled as `sp` asks (the certified head's sampled rows 16 at a time, each part its
+// own key and certificate).
 // `plain`: the engine whose plain decoding they are held to; `wide`: one with wide rows (wide=1) and lookup rounds.
-void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& prompt, const std::string& what) {
+void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& prompt, const std::string& what,
+                    const SamplingParams& sp = {}) {
   std::vector<size_t> ks;
   for (size_t k = 0; k < wide->lookup_widths().size(); ++k)
     if (wide->lookup_widths()[k] > FLYX_MAX_ROWS - 1) ks.push_back(k);
   check(ks.size() == plan::wide_given_widths().size(), what + ": lookup rounds of 31, 47 and 63 drafts lowered");
   if (ks.empty()) return;
   constexpr int kTokens = 320;
-  Session sp(plain);
-  if (!init_checked(sp)) return;
-  const std::vector<int32_t> ref = gen(sp, prompt, kTokens).tokens;
+  Session sp_ref(plain);
+  if (!init_checked(sp_ref)) return;
+  const std::vector<int32_t> ref = gen(sp_ref, prompt, kTokens, nullptr, sp).tokens;
   Session s(wide);
   if (!init_checked(s)) return;
-  gen(s, prompt, 1);  // the prompt and ref[0], the next round's anchor
-  size_t at = 1;      // ref[at]: the token after the anchor
+  gen(s, prompt, 1, nullptr, sp);  // the prompt and ref[0], the next round's anchor
+  size_t at = 1;                   // ref[at]: the token after the anchor
   bool same = true;
   int rounds = 0, longest = 0, cut = 0;
   for (int i = 0; same; ++i) {
@@ -1510,7 +1711,10 @@ void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& pro
       d[j] = d[j] == 1 ? 2 : 1;
     }
     flyx_gen_params g{};
-    g.top_p = 1.f;
+    g.temperature = sp.temperature;
+    g.top_p = sp.top_p;
+    g.top_k = sp.top_k;
+    g.seed = sp.seed;
     g.drafts = d.data();
     g.n_drafts = w;
     g.drafts_at = static_cast<int32_t>(prompt.size() + at);
@@ -1533,10 +1737,19 @@ void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& pro
             " cut at a wrong draft)");
 }
 
+// Greedy, and sampled from the top 20 (T 0.7, top_p 1, its own seed) against plain decoding on the full head
+// (head_cert=0).
 void wide_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
   auto plain = make(model, backend, false);
+  auto full = make(model, backend, false, g_block, false, "head_cert=0");
   auto wide = make(model, backend, true, "none", false, "wide=1", true);  // lookup rounds only
   wide_rounds_of(plain.get(), wide.get(), prompt, "wide rounds");
+  SamplingParams top_k;
+  top_k.temperature = 0.7f;
+  top_k.top_k = 20;
+  top_k.seed = 29;
+  wide_rounds_of(full.get(), wide.get(), prompt,
+                 "wide rounds, sampled from the top 20 (the full head's plain decoding)", top_k);
 }
 
 flyx_graph_stats graph_stats(Engine* e, Session& s);
@@ -4266,6 +4479,12 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
         tree_rounds(we.get(), prompt, greedy, "tree rounds of 47 and 63 drafts", {.trees = &wide.plans()});
         tree_rounds(we.get(), prompt, sampled, "tree rounds of 47 and 63 drafts, sampling",
                     {.trees = &wide.plans()});
+        // Sampled from the top 20 (top_p 1): the certified head's sampled rows, 16 at a time, each part its own keys
+        // and certificate.
+        SamplingParams top_k = sampled;
+        top_k.top_k = 20;
+        tree_rounds(we.get(), prompt, top_k, "tree rounds of 47 and 63 drafts, sampling from the top 20",
+                    {.trees = &wide.plans()});
         // A round launched while the one before it is in flight, its drafts behind that round's hidden path.
         tree_rounds(we.get(), prompt, sampled, "tree rounds of 47 and 63 drafts two in flight, sampling",
                     {.trees = &wide.plans(), .two_in_flight = true});
@@ -4288,6 +4507,7 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
   context_end(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   adaptive_stopping(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") wide_rounds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  if (backend == "cuda") certified_sampling(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   return flyx::test::finish("golden_test");
 }
 
@@ -4328,11 +4548,14 @@ int64_t device_held(Engine* e) {
   return mi.process ? int64_t(mi.process) : int64_t(mi.total) - int64_t(mi.free);
 }
 
-// Every lookup round of e on s once (launch and read, greedy), after a round of plan 0, its drafts that round's last
-// token.
-bool looked_up(Engine* e, Session& s) {
+// Every lookup round of e on s once (launch and read, greedy unless sampling is given), after a round of plan 0, its
+// drafts that round's last token.
+bool looked_up(Engine* e, Session& s, const SamplingParams& sampling = {}) {
   flyx_gen_params g{};
-  g.top_p = 1.f;
+  g.temperature = sampling.temperature;
+  g.top_p = sampling.top_p;
+  g.top_k = sampling.top_k;
+  g.seed = sampling.seed;
   flyx_round_result r{};
   if (e->api()->launch(e->round_plan(0), s.seq(), &g) != 0 || e->api()->read(s.seq(), &r) != 0) return false;
   for (size_t k = 0; k < e->lookup_widths().size(); ++k) {
@@ -4347,12 +4570,13 @@ bool looked_up(Engine* e, Session& s) {
 
 // The sessions' round graphs inside what they lease.  Sessions kept alive, each having run every kind of round its
 // engine has (every round plan in turn, drafted trees among them where the K/V are read exactly, every lookup round,
-// the rounds the engine chooses on a text that repeats; sampled, with a penalty, with relaxed acceptance: graphs
-// of other heads, for which a session gives up the ones it ran least lately; rounds of two sessions batched, past the
-// hits that capture their graph, a DV file's warm-ups among them; a DV file's rounds hold its canvas pass as the body
-// of a conditional node, counted by the body's nodes), with the K/V on the GPU and MTP's window (mtp_window=32: its
-// draft steps read the last 32 positions past 256), and with the K/V and every layer's low-bit copy in host memory,
-// across auto's switch:
+// the rounds the engine chooses on a text that repeats; sampled, with a penalty, with relaxed acceptance, and every
+// round plan and lookup round sampled from the top 20 (the certified head's key, candidates and certificate: its
+// largest head, 16 rows at a time in a wide lookup round): graphs of other heads, for which a session gives up the
+// ones it ran least lately; rounds of two sessions batched, past the hits that capture their graph, a DV file's
+// warm-ups among them; a DV file's rounds hold its canvas pass as the body of a conditional node, counted by the
+// body's nodes), with the K/V on the GPU and MTP's window (mtp_window=32: its draft steps read the last 32 positions
+// past 256), and with the K/V and every layer's low-bit copy in host memory, across auto's switch:
 //   * the room what the lease with graphs has more than the lease without (the backend's own figure), and the rounds
 //     the sessions ran without a graph few: one in kWithoutPart at most (a room too tight for the rounds a session
 //     runs, which then gives up graphs it needs again, fails here);
@@ -4383,6 +4607,8 @@ void graph_memory(const std::string& model, const std::string& backend, const st
   penalized = sampled;
   penalized.presence_penalty = 0.5f;
   relaxed.accept_min_p = 0.3f;
+  SamplingParams top_k = sampled;  // runner.cpp's certified(): the certified head's sampled rows
+  top_k.top_k = 20;
   struct Case {
     const char* what;
     int kv_gpu;
@@ -4426,6 +4652,11 @@ void graph_memory(const std::string& model, const std::string& backend, const st
         gen(s, twice, 24, nullptr, sampled);
         gen(s, twice, 24, nullptr, penalized);
         gen(s, twice, 24, nullptr, relaxed);
+        s.rounds().cycle(every);
+        gen(s, prompt, int(2 * every.size()) + 8, nullptr, top_k);
+        s.rounds().cycle({});
+        check(looked_up(e.get(), s, top_k),
+              std::string("graph memory, ") + c.what + ": every lookup round launched, sampled from the top 20");
       }
       for (size_t i = 1; i < kept.size(); i += 2)
         check(batched(e.get(), e->round_plan(0), {kept[i - 1].get(), kept[i].get()}, kBatched),
@@ -4992,6 +5223,67 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
             std::to_string(run.device) + " bytes a session of 64 tokens");
 }
 
+// A session's room (graph_stats' room: what seq_bytes counts, a kGraphPoolPart-th more than its graphs may hold, the
+// fourth part here) holds a graph of every round plan, adaptive round and lookup round in the largest head's form,
+// sampled from the top 20 (the certified head's key, candidates and certificate for each 16 rows of a round; wide=1:
+// lookup rounds of 32 to 64 rows among them), and beside them a batch graph's share as large as the largest of them
+// (graphs.cpp's graph_keep), each graph captured once and every round run from one.  The rooms count each plan's
+// greedy graph and room for other heads (kGraphHeadNodes for each 16 rows of the round): a count that left out the
+// parts of a wide round (one head's room for its four of 16 rows) fails here.
+void graph_room_heads(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  auto e = make(model, backend, true, "all", false, "wide=1", true, 512, -1);
+  if (!e->api()->graph_stats) return;
+  const auto* api = e->api();
+  Session s(e.get());
+  if (!init_checked(s)) return;
+  SamplingParams top_k;
+  top_k.temperature = 0.8f;
+  top_k.top_k = 20;
+  top_k.seed = 7;
+  gen(s, prompt, 1, nullptr, top_k);  // the prompt: no round yet
+  flyx_gen_params g{};
+  g.temperature = top_k.temperature;
+  g.top_p = 1.f;
+  g.top_k = top_k.top_k;
+  g.seed = top_k.seed;
+  flyx_graph_stats st = graph_stats(e.get(), s);
+  const uint64_t captured0 = st.captured;
+  uint64_t held = st.held, largest = 0;
+  size_t plans = 0, widest = 0;
+  bool ok = true, grew = true;  // each round's graph held beside the ones before it
+  flyx_round_result r{};
+  auto one = [&](flyx_plan* p, const flyx_gen_params& gp, size_t rows) {
+    ok = ok && api->launch(p, s.seq(), &gp) == 0 && api->read(s.seq(), &r) == 0;
+    if (!ok) return;
+    st = graph_stats(e.get(), s);
+    grew = grew && st.held > held;
+    if (st.held > held) largest = std::max(largest, st.held - held);
+    held = st.held;
+    widest = std::max(widest, rows);
+    ++plans;
+  };
+  for (size_t i = 0; i < e->widths().size(); ++i) one(e->round_plan(i), g, size_t(e->widths()[i]) + 1);
+  for (int d = 0; d < e->model().drafters(); ++d)
+    if (flyx_plan* p = e->adaptive_plan(d)) one(p, g, size_t(e->adaptive_checkpoints()[size_t(d)].back()) + 1);
+  for (size_t k = 0; k < e->lookup_widths().size(); ++k) {
+    const std::vector<int32_t> drafts(size_t(e->lookup_widths()[k]), r.n_tokens > 0 ? r.tokens[r.n_tokens - 1] : 0);
+    flyx_gen_params gl = g;
+    gl.drafts = drafts.data();
+    gl.n_drafts = int32_t(drafts.size());
+    gl.drafts_at = r.position;
+    one(e->lookup_plan(k), gl, drafts.size() + 1);
+  }
+  uint64_t keep = st.room - st.room / 5;  // room = keep + keep / 4
+  while (keep > 0 && keep + keep / 4 > st.room) --keep;
+  while (keep + keep / 4 < st.room) ++keep;
+  auto kib = [](uint64_t b) { return std::to_string(b >> 10) + " KiB"; };
+  check(ok && grew && st.captured - captured0 == plans && st.without_graph == 0 && held + largest <= keep,
+        "graph room, sampled from the top 20: a session's " + std::to_string(plans) + " round plans, adaptive " +
+            "rounds and lookup rounds (up to " + std::to_string(widest) + " rows), each captured once, " + kib(held) +
+            " and a batch share of their largest (" + kib(largest) + ") within the " + kib(keep) +
+            " its graphs may hold (" + std::to_string(int64_t(keep) - int64_t(held + largest)) + " bytes left)");
+}
+
 }  // namespace
 
 // Sessions and engines give their device memory back: what this process holds of the device (device_held: its own
@@ -5032,6 +5324,7 @@ int device_memory(const std::string& model, const std::string& backend, const st
   graph_switching(model, backend, prompt);
   graph_count_capture(model, backend, prompt, false);
   graph_count_capture(model, backend, prompt, true);
+  graph_room_heads(model, backend, prompt);
   if (g_block == "dspine") {
     flyx_memory_info with{}, without{};
     flyx_load_estimate estimate{}, plain_est{};
@@ -6088,6 +6381,7 @@ int main(int argc, char** argv) {
   context_end(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   adaptive_stopping(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") wide_rounds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  if (backend == "cuda") certified_sampling(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") mid_pass_checkpoint(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") snapshot_lag(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   rewind_prefill_rewind(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());

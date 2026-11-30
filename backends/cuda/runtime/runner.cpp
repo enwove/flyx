@@ -456,12 +456,13 @@ void set_tree(flyx_seq* s, const flyx_plan* p, const flyx_gen_params* g) {
   CK(cudaMemcpyAsync(s->tree, t, sizeof(TreeRows), cudaMemcpyHostToDevice, s->st));
 }
 
-// The certified head chooses: option head_cert, greedy, no mask (a masked
-// choice reads the full head, whose scores of the survivors are the same
-// bits) and no penalty (the screen bounds the head's scores, not the
-// penalized ones).
+// The certified head chooses: option head_cert, greedy or sampled from the top k (0 < top_k <= kCertTopK, top_p 1: the
+// kept logits are the top k's, its certificate says so), no mask (a masked choice reads the full head, whose scores of
+// the survivors are the same bits), no penalty (the screen bounds the head's scores, not the penalized ones) and no
+// relaxed rules (they read every score).
 bool certified(const flyx_seq* s, const flyx_gen_params* g) {
-  return s->cert.cols && g->temperature <= 0.f && !g->mask && !penalized(g) && !relaxed(g);  // relaxed: every score
+  const bool top_k = g->temperature <= 0.f || (g->top_p >= 1.f && g->top_k > 0 && g->top_k <= kCertTopK);
+  return s->cert.cols && top_k && !g->mask && !penalized(g) && !relaxed(g);
 }
 
 void check_ple_io(flyx_seq* s) {
@@ -572,6 +573,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       s->snap_rope_delta = in->has_snap_rope_delta ? in->snap_rope_delta : s->rope_delta;
     }
     Pass ps{p, s, n, false, sample_last != 0, sample && certified(s, sample), sample && penalized(sample)};
+    ps.sampled = sample && sample->temperature > 0.f;
     ps.v = rows_of(s, bufs);  // the prefill buffers it borrows
     // A layer-major pass (LayerMajor): each sub-pass's embedding rows counted from its first row, the embeds of
     // sub-pass j at [embed_lo[j], embed_lo[j + 1]) (rows in ascending order, as the engine gives them).
@@ -1760,7 +1762,9 @@ void shape_round(RoundPass* r, flyx_seq* s, bool prefill_locked) {
   const bool hosted = s->copy_ring > 0 && ps.strata == kStrataAll;
   r->prefix = hosted ? s->position / 16 * 16 : 0;
   copy_for(s, ps.strata, rows, r->prefix, true, prefill_locked);
-  r->key = std::make_pair(p, (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
+  // The certified head's sampled rows run its key's and certificate's kernels as well (a greedy round's graph has none)
+  r->key = std::make_pair(p, (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3) |
+                                 (ps.cert && ps.sampled ? 32 : 0));
   if (r->flat >= 0) r->key.second |= (r->flat + 1) << 10;
   if (const HybridPool* pool = s->m->offload ? s->m->offload->hybrid() : nullptr) {
     // One revision read per row class so a round's graph key, wake and timing arm always agree:
@@ -1794,6 +1798,7 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
   const flyx_stop_policy* policy = p->adaptive() ? set_stop_policy(s, p, g) : nullptr;
   RoundPass r{Pass{p, s, p->width + 1, true, false, certified(s, g), penalized(g)}, {}, 0};
   r.policy = policy;
+  r.ps.sampled = g->temperature > 0.f;  // set_gen's G->temperature > 0
   r.ps.relaxed = p->width > 0 && relaxed(g);
   r.ps.v = rows_of(s);
   if (flat && p->adaptive()) at_checkpoint(&r, p);
@@ -3281,7 +3286,8 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
     RowView rv = rows_of(s, nullptr);
     CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
     const int V = hb->vocab;
-    head_gemm(*hb, rv, 1, certified(s, sample), s->cert, s->m->opt.kernels);
+    const CertSeq own{s->G, 0, 1};  // a sampled row's own key and certificate
+    head_gemm(*hb, rv, 1, certified(s, sample), s->cert, s->m->opt.kernels, &own, sample->temperature > 0.f ? 1 : 0);
     if (hb->softcap > 0.f) softcap_rows(rv.logits, V, V, 1, hb->softcap, s->st);
     if (penalized(sample)) penalize_rows(rv.logits, V, V, 1, s->G, s->reply, nullptr, s->st, nullptr);
     choose_rows(rv.logits, V, V, 1, s->P, 0, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, rv.b.choice, s->st,

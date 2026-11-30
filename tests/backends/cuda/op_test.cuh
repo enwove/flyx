@@ -258,6 +258,9 @@ inline Q8Rows reference_round_q8(const Vec& values, int K) {
   return out;
 }
 
+// A request's sampling as the device holds it (DevGen; op_test_sampling.cu).
+DevGen* gen_params(float T, float top_p, int top_k, uint64_t seed, bool mask = false);
+
 inline DevParams* params(int position, int round = 0) {
   DevParams p{};
   p.position = position;
@@ -394,6 +397,8 @@ void test_gemm_tc_units();
 void test_gemm_w4a4(int M, int N, int K);
 void test_head_cert(int V, int K);
 void test_head_cert_input_rounding();
+void test_head_cert_sampled(int V, int K);
+void test_head_cert_ties();
 void test_gemm_fp8(int N, int K);
 void test_gemm_w12(int N, int K);
 void test_draft_pick(int V, int K, bool plant, bool pick = true);

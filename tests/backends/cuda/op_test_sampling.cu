@@ -5,8 +5,7 @@
 
 namespace flyx::optest {
 
-// A request's sampling as the device holds it (DevGen).
-DevGen* gen_params(float T, float top_p, int top_k, uint64_t seed, bool mask = false) {
+DevGen* gen_params(float T, float top_p, int top_k, uint64_t seed, bool mask) {
   DevGen g{};
   g.temperature = T;
   g.top_p = top_p;

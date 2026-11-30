@@ -37,10 +37,13 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
               const Launch& L, bool fused, bool add16 = false);
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
+// The head's logits of n rows of in (v.b.h where null; into v.logits' rows 0 .. n): the certified head where cert (its
+// scratch cs; the sequences whose rows sample, sampled: n_sampled of them), else the full head.
 void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko,
-               const float* in = nullptr);
+               const CertSeq* sampled = nullptr, int n_sampled = 0, const float* in = nullptr);
+// head_norm of n rows from r0 into v.b.h, then head_gemm (a head without a norm reads the residual's rows themselves).
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
-                 const KernelOptions& ko, bool x16 = false);
+                 const KernelOptions& ko, const CertSeq* sampled = nullptr, int n_sampled = 0, bool x16 = false);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's
 // scores with one of its sequences' choice scratch, the batch's rows sharing a launch.
 struct DraftPickScratch {

@@ -296,8 +296,9 @@ void count_round_graphs(flyx_bmodel* m) {
 size_t graph_keep(const flyx_seq& s, bool count) {
   auto* m = const_cast<flyx_bmodel*>(s.m);
   if (!m->opt.graphs) return 0;
-  // What a round takes past its plan's count: other heads, the K/V in tiers, rounds that read low-bit copies.
-  size_t kernels = kGraphHeadNodes, others = 0, forks = 0;
+  // What a round takes past its plan's count: other heads (below: for each 16 rows of the round), the K/V in tiers,
+  // rounds that read low-bit copies.
+  size_t kernels = 0, others = 0, forks = 0;
   bool window = false;
   for (const KvBuf& b : s.kv) {
     kernels += b.vk ? kTierNodes : 0;
@@ -328,22 +329,27 @@ size_t graph_keep(const flyx_seq& s, bool count) {
   for (const auto& [plan, g] : m->round_graphs) {
     if (!g.bytes) continue;  // not counted yet, or no graph of it can be made
     const size_t steps = window ? size_t(g.mtp_steps) : 0;
+    // A round of more than 16 rows takes its head 16 rows at a time (layers.cpp's head): each its own head's kernels.
+    const size_t parts = size_t(plan->width + FLYX_MAX_ROWS) / FLYX_MAX_ROWS;  // ceil((width + 1) / 16)
+    const size_t round_kernels = kernels + kGraphHeadNodes * parts;
     size_t round = 0;
     if (s.page_spill_auto) {
       // Auto mode may instantiate either all-pinned adaptive graphs or flat pageable graphs (up to s.copies layers).
       const size_t ad_branches = plan->adaptive() ? std::max<size_t>(1, plan->checkpoints.size()) : 1;
-      const size_t round_pinned = g.bytes + (ad_branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
+      const size_t round_pinned = g.bytes +
+                                  (ad_branches * round_kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
                                   ad_branches * (others * kGraphOtherBytes + fork_bytes);
       const size_t page_k = s.copies > 0 ? 1 + size_t(s.copies) : 0;
       const size_t page_o = s.copies > 0 ? size_t(s.copies) : 0;
-      const size_t round_paged = g.bytes + (kernels + page_k + kMtpWindowNodes * steps) * m->graph_prices.kernel +
+      const size_t round_paged = g.bytes +
+                                 (round_kernels + page_k + kMtpWindowNodes * steps) * m->graph_prices.kernel +
                                  (others + page_o) * kGraphOtherBytes + fork_bytes;
       round = std::max(round_pinned, round_paged);
     } else {
       const size_t branches = (plan->adaptive() && s.page_layers.empty())
                                   ? std::max<size_t>(1, plan->checkpoints.size())
                                   : 1;
-      round = g.bytes + (branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
+      round = g.bytes + (branches * round_kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
               branches * (others * kGraphOtherBytes + fork_bytes);
     }
     // Keep room for the round's plain graph (when per-token timed) and both gate|up-only and whole-pair graphs

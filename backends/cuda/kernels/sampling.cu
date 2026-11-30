@@ -8,6 +8,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/sample_order.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "ops/sampling/sampling.h"
 
@@ -128,14 +129,6 @@ __device__ int block_excl_scan(int v, int* total) {
   return sh[warp] + incl - v;
 }
 
-__device__ __forceinline__ uint32_t zkey(float z) { return ops::float_key(__float_as_uint(z)); }
-
-// Keep a precomputed reciprocal on ordinary rows. Subnormal temperatures can have an infinite reciprocal,
-// even when the centered logit is zero or just one temperature below the maximum.
-__device__ __forceinline__ float scaled_logit(float delta, float temperature, float inverse) {
-  return isinf(inverse) ? __fdiv_rn(delta, temperature) : delta * inverse;
-}
-
 // The block's best (score, index) pair: larger score, lower index on ties; every thread gets it.
 __device__ void block_best(float* best, int* bi) {
   __shared__ float sv[32];
@@ -177,38 +170,6 @@ __device__ void block_best(float* best, int* bi) {
 // scaled_logit's value as the general path stores it: never contracted into a multiply-add with the noise after it.
 __device__ __forceinline__ float scaled_logit_rn(float delta, float temperature, float inverse) {
   return isinf(inverse) ? __fdiv_rn(delta, temperature) : __fmul_rn(delta, inverse);
-}
-
-// Bitonic sort (descending) of n2 (a power of two) floats in shared memory, by the block.
-__device__ void bitonic_desc(float* a, int n2) {
-  for (int size = 2; size <= n2; size <<= 1)
-    for (int stride = size >> 1; stride > 0; stride >>= 1) {
-      __syncthreads();
-      for (int i = threadIdx.x; i < n2 / 2; i += blockDim.x) {
-        const int lo = 2 * i - (i & (stride - 1));
-        const int hi = lo + stride;
-        const bool desc = (lo & size) == 0;
-        const float x = a[lo], y = a[hi];
-        if ((x < y) == desc) {
-          a[lo] = y;
-          a[hi] = x;
-        }
-      }
-    }
-  __syncthreads();
-}
-
-// The least logit whose z has a key of at least `key` (z is monotone in the logit): bisection on the keys from -inf
-// to `hi` (whose z has such a key).
-__device__ float least_logit_at(uint32_t key, float hi, float m, float T, float invT) {
-  auto from_key = [](uint32_t k) { return __uint_as_float((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : (0u - k)); };
-  uint32_t lo = ops::float_key(__float_as_uint(-INFINITY)), up = ops::float_key(__float_as_uint(hi));
-  while (lo < up) {
-    const uint32_t mid = lo + (up - lo) / 2;
-    if (zkey(scaled_logit(from_key(mid) - m, T, invT)) >= key) up = mid;
-    else lo = mid + 1;
-  }
-  return from_key(lo);
 }
 
 constexpr int kSampleList = 2048;  // a row's largest logits a block lists: the top k's and the ones tied at their cut

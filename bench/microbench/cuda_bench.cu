@@ -20,7 +20,8 @@
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
 //   cuda_bench head [NxK]  the 27B's output head over 1..64 rows at once and 16 at a time: FP8 scores, the certified
-//                          head, W12 and bf16
+//                          head, W12 and bf16; `head MODEL ROWS [TOP_K]` a real head and rows: the columns the
+//                          certified head scores, greedy and top-k sampled, its time against W12's, its tokens
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
 //   cuda_bench host_read the GPU reading pinned host memory in place, mapped and write-combined
 //   cuda_bench w4a4        NVFP4 prefill GEMMs: bf16 activations against NVFP4 ones (W4A4, sm_120a)
@@ -80,6 +81,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "bench/microbench/bench.cuh"
 #include "bench/microbench/mlp_persistent.h"
+#include "bench/microbench/tune_files.h"
 
 using namespace flyx::cuda;
 using namespace flyx::bench;
@@ -2180,6 +2182,29 @@ void bench_w12() {
     cudaFree(p);
 }
 
+// head_certify's scratch for `rows` rows of a vocabulary of V.
+CertScratch bench_cert_scratch(int V, int rows) {
+  CertScratch cs;
+  CK(cudaMalloc(&cs.norms, 2 * size_t(rows) * 4));
+  CK(cudaMalloc(&cs.key, size_t(rows) * 4));
+  CK(cudaMalloc(&cs.cols, size_t(V) * 4));
+  CK(cudaMalloc(&cs.count, 4));
+  CK(cudaMalloc(&cs.wmax, size_t(rows) * size_t((V + 31) / 32) * 4));
+  CK(cudaMalloc(&cs.widx, size_t(rows) * size_t((V + 31) / 32) * 4));
+  CK(cudaMalloc(&cs.cand, size_t(rows) * kCertCands * 4));
+  CK(cudaMalloc(&cs.clist, size_t(rows) * kCertCands * 4));
+  CK(cudaMalloc(&cs.cnum, 4));
+  CK(cudaMalloc(&cs.mark, size_t(V) * 4));
+  CK(cudaMemset(cs.mark, 0, size_t(V) * 4));  // the selection clears what each launch marks
+  CK(cudaMalloc(&cs.full, 4));
+  return cs;
+}
+void bench_free_cert_scratch(const CertScratch& cs) {
+  for (void* p : {(void*)cs.norms, (void*)cs.key, (void*)cs.cols, (void*)cs.count, (void*)cs.wmax, (void*)cs.widx,
+                  (void*)cs.cand, (void*)cs.clist, (void*)cs.cnum, (void*)cs.mark, (void*)cs.full})
+    cudaFree(p);
+}
+
 // Row r of x plus (1 + r / 10) times weight row 997 r: each row a leader, some sharper than others.
 __global__ void k_plant_leaders(float* x, int K, const bf16* w, int N) {
   const int r = blockIdx.x;
@@ -2195,11 +2220,21 @@ __global__ void k_plant_leaders(float* x, int K, const bf16* w, int N) {
 // (gemm_skinny3_rows), past 16 rows each also in every bf16_mt configuration of 16 chunks (the head's three-part
 // kernels, k_gemm_w12_mt and k_gemm_skinny3_mt, in its tile and unroll: what a bf16_rows rule for the head's shape
 // chooses).  The weights are read from DRAM: each copy of the head is larger than L2.
+void bench_head_real(const char* model, const char* rows_path, int top_k);
 void bench_head(int argc, char** argv) {
+  if (argc > 3) {
+    const int top_k = argc > 4 ? std::atoi(argv[4]) : 20;
+    if (top_k < 1 || top_k > kCertTopK) {
+      std::printf("usage: cuda_bench head MODEL ROWS [TOP_K]  (1 <= TOP_K <= %d)\n", kCertTopK);
+      return;
+    }
+    bench_head_real(argv[2], argv[3], top_k);
+    return;
+  }
   header();
   int N = 248320, K = 5120;
   if (argc > 2 && (std::sscanf(argv[2], "%dx%d", &N, &K) != 2 || K % 256 || N < 64)) {
-    std::printf("usage: cuda_bench head [NxK]  (K %% 256 == 0)\n");
+    std::printf("usage: cuda_bench head [NxK]  (K %% 256 == 0) | head MODEL ROWS [TOP_K]\n");
     return;
   }
   bf16* w;
@@ -2223,16 +2258,12 @@ void bench_head(int argc, char** argv) {
   CK(cudaMalloc(&c.esc_v, std::max(esc, 1) * 2));
   const int bad = w12_finish(w, N, K, &c, 0);
   constexpr int kRows = 64;
-  float *x, *y, *norms;
-  int *key, *cols, *count;
+  float *x, *y;
   CK(cudaMalloc(&x, size_t(kRows) * K * 4));
   k_fill_f<<<64, 256>>>(x, size_t(kRows) * K, 7u, -1.f, 2.f);
   k_plant_leaders<<<kRows, 256>>>(x, K, w, N);
   CK(cudaMalloc(&y, size_t(kRows) * N * 4));
-  CK(cudaMalloc(&norms, 2 * kRows * 4));
-  CK(cudaMalloc(&key, kRows * 4));
-  CK(cudaMalloc(&cols, size_t(N) * 4));
-  CK(cudaMalloc(&count, 4));
+  const CertScratch cs = bench_cert_scratch(N, kRows);
   Launch L = BL(0);
   L.round_rows = true;  // a round's rows, as head_logits takes them
   std::printf("head %d x %d (bf16 %.2f GB, FP8 %.2f GB, W12 %.2f GB: %d escapes, %d bad groups); us, and in brackets "
@@ -2260,14 +2291,14 @@ void bench_head(int argc, char** argv) {
     std::printf("\n    certified");
     cell("all", time_ms([&] {
       gemm_fp8_skinny(x, K, q8, rs, N, K, y, N, rows, false, L);
-      head_certify(x, K, w, coef, N, K, y, N, rows, norms, key, cols, count, L);
+      head_certify(x, K, w, coef, N, K, y, N, rows, cs, nullptr, 0, L);
     }, 10), gb_fp8);
     int survivors = 0;
-    CK(cudaMemcpy(&survivors, count, 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&survivors, cs.count, 4, cudaMemcpyDeviceToHost));
     cell("16s", time_ms([&] {
       groups([&](int r0, int rr) {
         gemm_fp8_skinny(x + size_t(r0) * K, K, q8, rs, N, K, y + size_t(r0) * N, N, rr, false, L);
-        head_certify(x + size_t(r0) * K, K, w, coef, N, K, y + size_t(r0) * N, N, rr, norms, key, cols, count, L);
+        head_certify(x + size_t(r0) * K, K, w, coef, N, K, y + size_t(r0) * N, N, rr, cs, nullptr, 0, L);
       });
     }, 10), gb_fp8);
     std::printf(" (%d survivors over the rows)", survivors);
@@ -2300,9 +2331,188 @@ void bench_head(int argc, char** argv) {
     std::fflush(stdout);
   }
   for (void* p : {(void*)w, (void*)q8, (void*)rs, (void*)coef, (void*)c.hi, (void*)c.lo, (void*)c.e0,
-                  (void*)c.esc_start, (void*)c.esc_k, (void*)c.esc_v, (void*)x, (void*)y, (void*)norms, (void*)key,
-                  (void*)cols, (void*)count})
+                  (void*)c.esc_start, (void*)c.esc_k, (void*)c.esc_v, (void*)x, (void*)y})
     cudaFree(p);
+  bench_free_cert_scratch(cs);
+}
+
+// A request's sampling as the device holds it (DevGen): T, top_k, top_p 1, seed.
+DevGen* bench_gen(float T, int top_k, uint64_t seed) {
+  DevGen g{};
+  g.temperature = T;
+  g.top_p = 1.f;
+  g.top_k = top_k;
+  g.seed = seed;
+  DevGen* d;
+  CK(cudaMalloc(&d, sizeof(DevGen)));
+  CK(cudaMemcpy(d, &g, sizeof(g), cudaMemcpyHostToDevice));
+  return d;
+}
+
+// The certified head on a real model's head and rows, the way rounds of several sessions take it
+// (`cuda_bench head MODEL ROWS [TOP_K]`): MODEL's head (a .flyx file's bf16 target.lm_head), ROWS the head's inputs
+// (float32 rows of its K, in groups of 64: 8 sessions of 8 consecutive positions each).  For 8, 16, 48 and 64 rows (a
+// group's 1, 2, 8 and 8 sessions of 8, 8, 6 and 8 rows), each group: the columns the certified head scores exactly
+// greedy and sampled (TOP_K, default 20: each row's own and the rows' union, and the sampled rows' candidates), us of
+// the FP8 scores, the greedy and the sampled certified head (its survivors' scores alone in each configuration of
+// gemm_skinny_cols), W12 and bf16 (the median over the groups), and each sampled row's token at T 0.7 and 1 (two
+// seeds) from the certified head's logits against the full head's (choose_rows; the fallbacks counted).
+void bench_head_real(const char* model, const char* rows_path, int top_k) {
+  header();
+  std::vector<uint16_t> wh;
+  int N = 0, K = 0;
+  std::string err;
+  if (!file_bf16_matrix(model, "target.lm_head", &wh, &N, &K, &err)) {
+    std::printf("cuda_bench head: %s: %s\n", model, err.c_str());
+    return;
+  }
+  std::vector<float> xs;
+  {
+    FILE* f = std::fopen(rows_path, "rb");
+    if (!f) {
+      std::printf("cuda_bench head: cannot read %s\n", rows_path);
+      return;
+    }
+    std::fseek(f, 0, SEEK_END);
+    const long bytes = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    xs.resize(size_t(bytes) / 4);
+    const size_t got = std::fread(xs.data(), 4, xs.size(), f);
+    std::fclose(f);
+    if (got != xs.size() || xs.size() % (size_t(64) * K) != 0) {
+      std::printf("cuda_bench head: %s holds no whole groups of 64 rows of %d\n", rows_path, K);
+      return;
+    }
+  }
+  const int groups = int(xs.size() / (size_t(64) * K));
+  bf16* w;
+  CK(cudaMalloc(&w, wh.size() * 2));
+  CK(cudaMemcpy(w, wh.data(), wh.size() * 2, cudaMemcpyHostToDevice));
+  uint8_t* q8;
+  float *rs, *coef;
+  CK(cudaMalloc(&q8, size_t(N) * K));
+  CK(cudaMalloc(&rs, size_t(N) * 4));
+  CK(cudaMalloc(&coef, size_t(2) * N * 4));
+  quantize_fp8_rows(w, N, K, q8, rs, 0);
+  head_cert_coef(w, q8, rs, N, K, coef, 0);
+  W12 c;
+  CK(cudaMalloc(&c.hi, size_t(N) * K));
+  CK(cudaMalloc(&c.lo, size_t(N) * K / 2));
+  CK(cudaMalloc(&c.e0, N));
+  CK(cudaMalloc(&c.esc_start, (size_t(N) + 1) * 4));
+  std::vector<int> starts(size_t(N) + 1);
+  const int esc = w12_encode(w, N, K, &c, starts.data(), 0);
+  CK(cudaMalloc(&c.esc_k, std::max(esc, 1) * 2));
+  CK(cudaMalloc(&c.esc_v, std::max(esc, 1) * 2));
+  const int bad = w12_finish(w, N, K, &c, 0);
+  constexpr int kRows = 64;
+  float *all, *x, *y, *full_y, *cz;
+  int *ci, *tok, *argi;
+  float* argv;
+  CK(cudaMalloc(&all, xs.size() * 4));
+  CK(cudaMemcpy(all, xs.data(), xs.size() * 4, cudaMemcpyHostToDevice));
+  CK(cudaMalloc(&x, size_t(kRows) * K * 4));
+  CK(cudaMalloc(&y, size_t(kRows) * N * 4));
+  CK(cudaMalloc(&full_y, size_t(kRows) * N * 4));
+  CK(cudaMalloc(&cz, size_t(kRows) * N * 4));
+  CK(cudaMalloc(&ci, size_t(kRows) * N * 4));
+  CK(cudaMalloc(&tok, 2 * kRows * 4));
+  CK(cudaMalloc(&argv, size_t(kRows) * 64 * 4));
+  CK(cudaMalloc(&argi, size_t(kRows) * 64 * 4));
+  const CertScratch cs = bench_cert_scratch(N, kRows);
+  DevParams hp{};
+  hp.position = 1000;
+  DevParams* P;
+  CK(cudaMalloc(&P, sizeof(DevParams)));
+  CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+  Launch L = BL(0);
+  L.round_rows = true;  // a round's rows, as head_logits takes them
+  std::printf("head %d x %d of %s (W12: %d escapes, %d bad groups); %d groups of 64 rows from %s; top_k %d\n", N, K,
+              model, esc, bad, groups, rows_path, top_k);
+  auto median = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : v[v.size() / 2];
+  };
+  auto pct = [](std::vector<double> v, double q) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : v[std::min(v.size() - 1, size_t(q * double(v.size())))];
+  };
+  auto count_of = [&](const int* d) {
+    int n = 0;
+    CK(cudaMemcpy(&n, d, 4, cudaMemcpyDeviceToHost));
+    return n;
+  };
+  struct Batch {
+    int sessions, per;
+  };
+  for (const Batch sh : {Batch{1, 8}, Batch{2, 8}, Batch{8, 6}, Batch{8, 8}}) {
+    const int rows = sh.sessions * sh.per;
+    std::vector<double> t_fp8, t_greedy, t_sampled, t_w12, t_bf16, t_cols0, t_cols1, u_greedy, u_sampled, u_cands;
+    std::vector<double> own;
+    long differ = 0, tokens = 0, fallbacks = 0, runs = 0;
+    for (int g = 0; g < groups; ++g) {
+      for (int q = 0; q < sh.sessions; ++q)  // session q's first `per` positions
+        CK(cudaMemcpy(x + size_t(q) * sh.per * K, all + (size_t(g) * 64 + size_t(q) * 8) * K,
+                      size_t(sh.per) * K * 4, cudaMemcpyDeviceToDevice));
+      DevGen* G = bench_gen(1.f, top_k, 7 + uint64_t(g));
+      std::vector<CertSeq> seqs;
+      for (int q = 0; q < sh.sessions; ++q) seqs.push_back({G, q * sh.per, sh.per});
+      auto certified = [&](const CertSeq* sq, int n) {
+        gemm_fp8_skinny(x, K, q8, rs, N, K, y, N, rows, false, L);
+        head_certify(x, K, w, coef, N, K, y, N, rows, cs, sq, n, L);
+      };
+      t_fp8.push_back(1e3 * time_ms([&] { gemm_fp8_skinny(x, K, q8, rs, N, K, y, N, rows, false, L); }, 5));
+      t_greedy.push_back(1e3 * time_ms([&] { certified(nullptr, 0); }, 5));
+      u_greedy.push_back(count_of(cs.count));
+      t_sampled.push_back(1e3 * time_ms([&] { certified(seqs.data(), int(seqs.size())); }, 5));
+      u_sampled.push_back(count_of(cs.count));
+      u_cands.push_back(count_of(cs.cnum));
+      for (int cfg : {0, 1})  // the survivors' scores alone, in each configuration
+        (cfg ? t_cols1 : t_cols0).push_back(1e3 * time_ms([&] {
+          gemm_skinny_cols_cfg(cfg, x, K, w, K, cs.cols, cs.count, y, N, rows, L);
+        }, 5));
+      t_w12.push_back(1e3 * time_ms([&] { gemm_w12_rows(x, K, c, N, K, y, N, rows, false, L); }, 5));
+      t_bf16.push_back(1e3 * time_ms([&] { gemm_skinny3_rows(x, K, w, N, K, y, N, rows, false, L); }, 5));
+      for (int r = 0; r < rows; ++r) {  // each row's own survivors
+        const CertSeq one{G, 0, 1};
+        gemm_fp8_skinny(x + size_t(r) * K, K, q8, rs, N, K, y, N, 1, false, L);
+        head_certify(x + size_t(r) * K, K, w, coef, N, K, y, N, 1, cs, &one, 1, L);
+        own.push_back(count_of(cs.count));
+      }
+      CK(cudaFree(G));
+      gemm_w12_rows(x, K, c, N, K, full_y, N, rows, false, L);
+      for (float T : {0.7f, 1.f})
+        for (uint64_t seed : {11u, 12u}) {
+          DevGen* Gs = bench_gen(T, top_k, seed + uint64_t(g));
+          for (CertSeq& q : seqs) q.G = Gs;
+          certified(seqs.data(), int(seqs.size()));
+          fallbacks += count_of(cs.full) > 0;
+          ++runs;
+          choose_rows(y, N, N, rows, P, 1, Gs, nullptr, cz, ci, argv, argi, tok, 0);
+          choose_rows(full_y, N, N, rows, P, 1, Gs, nullptr, cz, ci, argv, argi, tok + kRows, 0);
+          std::vector<int> a(size_t(2) * kRows);
+          CK(cudaMemcpy(a.data(), tok, a.size() * 4, cudaMemcpyDeviceToHost));
+          for (int r = 0; r < rows; ++r) differ += a[size_t(r)] != a[size_t(kRows + r)];
+          tokens += rows;
+          CK(cudaFree(Gs));
+        }
+    }
+    std::printf("r%-2d (%d x %d): columns scored exactly, the rows' union: greedy %.0f (max %.0f), top-%d %.0f "
+                "(max %.0f; candidates %.0f); a row's own top-%d %.0f (p90 %.0f, max %.0f)\n", rows, sh.sessions,
+                sh.per, median(u_greedy), pct(u_greedy, 1.0), top_k, median(u_sampled), pct(u_sampled, 1.0),
+                median(u_cands), top_k, median(own), pct(own, 0.9), pct(own, 1.0));
+    std::printf("    us: fp8 %.0f, certified greedy %.0f, certified top-%d %.0f (its survivors alone: 16 rows at a "
+                "time %.0f, all tiles at once %.0f), w12 %.0f, bf16 %.0f; sampled tokens differing from the full "
+                "head's %ld of %ld, fallbacks %ld of %ld\n", median(t_fp8), median(t_greedy), top_k,
+                median(t_sampled), median(t_cols0), median(t_cols1), median(t_w12), median(t_bf16), differ, tokens,
+                fallbacks, runs);
+    std::fflush(stdout);
+  }
+  for (void* p : {(void*)w, (void*)q8, (void*)rs, (void*)coef, (void*)c.hi, (void*)c.lo, (void*)c.e0,
+                  (void*)c.esc_start, (void*)c.esc_k, (void*)c.esc_v, (void*)all, (void*)x, (void*)y, (void*)full_y,
+                  (void*)cz, (void*)ci, (void*)tok, (void*)argv, (void*)argi, (void*)P})
+    cudaFree(p);
+  bench_free_cert_scratch(cs);
 }
 
 // GEMMs on packed GGML block weights, per block type, on the

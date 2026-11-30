@@ -148,7 +148,8 @@ inline void destroy_side(SideStream& s) {
 //                         ~1/4 memory; fp16: half memory; fp32: exact)
 //   gemm=rows             every GEMM on the CUDA-core row path
 //   pdl=0|1 programmatic dependent launch off / on (default: the GPU's table)
-//   head_cert=0 greedy choices read the whole head, not the certified head (a softcapped head is never certified)
+//   head_cert=0 greedy and top-k sampled choices read the whole head, not the certified head (a softcapped head is
+//                         never certified)
 //   wait=spin|poll|auto   wait for the device by spinning (lowest latency, one core busy), by polling with short sleeps
 //                         (the default on Linux), or (auto, the default on Windows) spinning while the last waits for a
 //                         round's result took under 1.5 ms (a sleep ends ~0.5 ms late), polling past that (runner.cpp)
@@ -567,13 +568,6 @@ struct RowNeeds {
   bool routed = false;
 };
 
-// option head_cert: head_certify's scratch (row norms, bound keys, surviving columns and their count), shared in shape
-// by each sequence and by batch rounds.
-struct CertScratch {
-  float* norms = nullptr;  // activation norms followed by input rounding residual norms, each [rows]
-  int *key = nullptr, *cols = nullptr, *count = nullptr;
-};
-
 // Where the load's time went (open_model reports it with verbose): GGML blocks read from the file and laid out
 // on the host, and copied to the device.
 struct LoadTimes {
@@ -635,8 +629,11 @@ struct GraphSize {
 // K/V are all on the GPU and read exactly (its first graph, the load's, or one captured on a session of
 // kGraphCountCtx tokens), and what the session's other rounds of it take more, in kernel and copy nodes (measured on
 // the tiny test model's rounds, -v):
-//   kGraphHeadNodes      a plan counted at another head's graph than the one a round runs (heads differ by a few
-//                        kernels: Qwen3-0.6B's greedy round 322, sampled with a penalty 318);
+//   kGraphHeadNodes      a plan counted at another head's graph than the one a round runs, for each 16 rows of the
+//                        round (past 16 rows its head runs 16 rows at a time; heads differ by a few kernels:
+//                        Qwen3-0.6B's greedy round 322, sampled with a penalty 318; the certified head's rows sampled
+//                        from the top k take 7 more than its greedy ones, Qwen3.8-27B's EAGLE-4 round of 16 rows 969
+//                        against 962, its lookup round of 64 rows 1052 against 1024);
 //   kMtpWindowNodes      an MTP draft step where the context holds more than 8 MTP windows (the window's gather: +3);
 //   kTierNodes           a cache in tiers (its stagings: +2);
 //   kStrataNodes         a low-bit copy the session's rounds read (+3; +6 with the copies in host memory or about
@@ -1615,8 +1612,9 @@ struct flyx_seq {
   } meta[FLYX_ROUND_SLOTS];
 
   bool graphs = true;
-  // A round's graph per plan and what its head does: 1 the certified head
-  // (greedy rounds with head_cert), 2 the penalties before the choice.
+  // A round's graph per plan and what it runs (round_pass' key): 1 the certified head (runner.cpp's certified(): greedy
+  // rows or rows sampling from the top k), 2 the penalties before the choice, 4 relaxed acceptance, the strata phase
+  // << 3, 32 a certified head's sampled rows (its key's and certificate's kernels).
   struct RoundGraph {
     cudaGraphExec_t exec;
     int copy_prefix;              // positions transferred by fixed-size H2D nodes captured in this graph
@@ -2113,10 +2111,12 @@ struct Pass {
   int rows;              // target rows in this pass
   bool round;            // round (else prefill)
   bool sample_last;      // prefill: head on the last row
-  bool cert = false;     // the head chooses with the certified head (greedy, no mask, option head_cert)
+  bool cert = false;     // the head chooses with the certified head (greedy or top-k sampling, no mask, option
+                         // head_cert: runner.cpp's certified())
   bool pen = false;      // the request has a penalty: the head's logits are penalized before the choice
   bool sampled = false;  // the request samples (temperature > 0): a batch's head samples its rows (sample_seqs),
-                         // else choose_rows' greedy half alone chooses them (seq_batch, fusion)
+                         // else choose_rows' greedy half alone chooses them (seq_batch, fusion); the certified head
+                         // gives its rows a sampled row's key and certificate
   bool relaxed = false;  // the request asks for relaxed acceptance (a round with drafts)
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,

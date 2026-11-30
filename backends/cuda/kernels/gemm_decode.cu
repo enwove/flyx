@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // GEMMs for 1..16 rows (decode, verification, drafting): CUDA-core rows, bf16 and NVFP4 on tensor cores.
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -760,8 +761,11 @@ __device__ __forceinline__ void mt3_body(const float* x32, int ldk, int K, int N
   }
 }
 
+// Column j of a list of the head's columns: cols[j], or j where there is no list (every column).
+__device__ __forceinline__ int listed_col(const int* cols, int j) { return cols ? cols[j] : j; }
+
 // The columns cols[0 .. *count) of the head's bf16 GEMM (k_gemm_skinny in three
-// parts; the certified head's survivors): each with the bits it gives them,
+// parts; the certified head's survivors; cols null: 0 .. *count): each with the bits it gives them,
 // written to y's column cols[j].  A block takes groups of 8 NT listed columns in turn.
 template <int NT, bool R16, int WARPS, int UNROLL>
 __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_cols(Parts x, int ldk,
@@ -780,11 +784,11 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_cols(Parts x, int ld
     for (int i = 0; i < NT; ++i) {
       const int j = base + i * 8 + g;
       wv[i] = j < N;
-      wp[i] = W + size_t(wv[i] ? cols[j] : 0) * K + 8 * t;
+      wp[i] = W + size_t(wv[i] ? listed_col(cols, j) : 0) * K + 8 * t;
     }
     skinny_body<NT, R16, WARPS, UNROLL>(x, ldk, N, K, y, ldy, rows, 0, [&](int i, int k) {
       return wv[i] ? ldg_stream(wp[i] + k) : make_uint4(0, 0, 0, 0);
-    }, base, [&](int c) { return cols[c]; });
+    }, base, [&](int c) { return listed_col(cols, c); });
   }
 }
 
@@ -1001,6 +1005,35 @@ __global__ void __launch_bounds__(32 * kSkinnyChunks) k_gemm_skinny3_mt(const fl
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
+}
+
+// The columns cols[0 .. *count) (cols null: 0 .. *count) of the head's bf16 GEMM for 17..64 rows (the certified
+// head's survivors in a round of several sequences): mt3_body on k_gemm_skinny's loads, each listed column's weights
+// loaded once for every tile of 16 rows: every row gemm_skinny3's bits, written to y's column cols[j].  A block takes
+// groups of 8 NT listed columns in turn.  x: the float32 rows, stride ldk.
+template <int NT, int UNROLL, int MT>
+__global__ void __launch_bounds__(32 * kSkinnyChunks) k_gemm_skinny_cols_mt(const float* x, int ldk,
+                                                                          const bf16* __restrict__ W, const int* cols,
+                                                                          const int* count, int K,
+                                                                          float* __restrict__ y, int ldy, int rows) {
+  pdl_trigger();
+  pdl_wait();  // the list comes from the kernel before
+  const int N = *count;
+  const int g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
+  for (int base = blockIdx.x * 8 * NT; base < N; base += gridDim.x * 8 * NT) {
+    __syncthreads();  // the previous group's partial sums are read
+    const bf16* wp[NT];
+    bool wv[NT];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+      const int j = base + i * 8 + g;
+      wv[i] = j < N;
+      wp[i] = W + size_t(wv[i] ? listed_col(cols, j) : 0) * K + 8 * t;
+    }
+    mt3_body<NT, UNROLL, MT>(x, ldk, K, N, rows, base,
+                             [&](int i, int k) { return wv[i] ? ldg_stream(wp[i] + k) : make_uint4(0, 0, 0, 0); },
+                             [&](int r, int c, float v) { y[size_t(r) * ldy + listed_col(cols, c)] = v; });
+  }
 }
 
 // Encoding, one block per row (256 threads): the window with the most weights
@@ -1802,8 +1835,22 @@ void gemm_skinny2_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, in
   }
 }
 
-void gemm_skinny_cols(const float* x, int ldx, const bf16* W, int K, const int* cols, const int* count, float* y,
-                      int ldy, int rows, const Launch& L) {
+void gemm_skinny_cols_cfg(int cfg, const float* x, int ldx, const bf16* W, int K, const int* cols, const int* count,
+                          float* y, int ldy, int rows, const Launch& L) {
+  if (rows < 1 || rows > 64 || cfg < 0 || cfg > 1) std::abort();
+  if (cfg == 1) {  // every tile of 16 rows at once on each column's weights: 32 columns a group
+    constexpr int kNt = 4, kUnroll = 2;
+    auto kernel = rows <= 16   ? k_gemm_skinny_cols_mt<kNt, kUnroll, 1>
+                  : rows <= 32 ? k_gemm_skinny_cols_mt<kNt, kUnroll, 2>
+                  : rows <= 48 ? k_gemm_skinny_cols_mt<kNt, kUnroll, 3>
+                               : k_gemm_skinny_cols_mt<kNt, kUnroll, 4>;
+    static std::atomic<int> resident[4] = {0, 0, 0, 0};  // a grid of the blocks resident at once (the list's size is
+    std::atomic<int>& at = resident[(rows - 1) / 16];    // on the device)
+    if (!at.load(std::memory_order_relaxed)) at.store(resident_blocks(kernel, 32 * kSkinnyChunks));
+    launch_dependent(kernel, dim3(at.load(std::memory_order_relaxed)), dim3(32 * kSkinnyChunks), L, x, ldx, W, cols,
+                     count, K, y, ldy, rows);
+    return;
+  }
   for (int r0 = 0; r0 < rows; r0 += 16) {  // 16 rows at a time: each its gemm_skinny3 bits
     const int rr = std::min(16, rows - r0);
     const Parts p = split_rows(L, x + size_t(r0) * ldx, ldx, rr, K);
@@ -1816,6 +1863,11 @@ void gemm_skinny_cols(const float* x, int ldx, const bf16* W, int K, const int* 
     else
       k_gemm_skinny_cols<1, true, 16, 8><<<kBlocks, 512, 0, L.st>>>(p, K, W, cols, count, K, yr, ldy, rr);
   }
+}
+
+void gemm_skinny_cols(const float* x, int ldx, const bf16* W, int K, const int* cols, const int* count, float* y,
+                      int ldy, int rows, const Launch& L) {
+  gemm_skinny_cols_cfg(rows > 16 ? 1 : 0, x, ldx, W, K, cols, count, y, ldy, rows, L);
 }
 
 // ---- 17..64 rows: k_gemm_skinny_mt -----------------------------------------------------------

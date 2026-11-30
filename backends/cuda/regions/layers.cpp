@@ -214,7 +214,7 @@ void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, 
 }
 
 void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko,
-               const float* in) {
+               const CertSeq* sampled, int n_sampled, const float* in) {
   const int H = h.hidden, V = h.vocab;
   const float* x = in ? in : v.b.h;
   // A round's rows, up to FLYX_MAX_WIDE_ROWS of them at once (a batch of several sequences): each the bits a round of
@@ -224,7 +224,7 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const Cer
     gemm_fp8_skinny(x, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
   } else if (h.cert && rows16 && cert && !ko.row_gemms) {  // option head_cert
     gemm_fp8_skinny(x, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
-    head_certify(x, H, h.w, h.cert, V, H, v.logits, V, n, cs.norms, cs.key, cs.cols, cs.count, v.L);
+    head_certify(x, H, h.w, h.cert, V, H, v.logits, V, n, cs, sampled, n_sampled, v.L);
   } else if (h.w12.hi && rows16 && !ko.row_gemms) {
     gemm_w12_rows(x, H, h.w12, V, H, v.logits, V, n, false, v.L);
   } else if (h.wb.data) {  // blocks past 16 rows take the prefill kernels' sums: a round's 16 rows at a time
@@ -239,13 +239,13 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const Cer
 }
 
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
-                 const KernelOptions& ko, bool x16) {
+                 const KernelOptions& ko, const CertSeq* sampled, int n_sampled, bool x16) {
   if (!h.norm.w && !x16) {
-    head_gemm(h, v, n, cert, cs, ko, v.b.x + size_t(r0) * h.hidden);
+    head_gemm(h, v, n, cert, cs, ko, sampled, n_sampled, v.b.x + size_t(r0) * h.hidden);
     return;
   }
   head_norm(h, v, r0, n, v.b.h, x16);
-  head_gemm(h, v, n, cert, cs, ko);
+  head_gemm(h, v, n, cert, cs, ko, sampled, n_sampled);
 }
 
 // A block drafter's rows (tok) embedded from the target's table, then its norm where it has one: out (tmp: scratch).
@@ -3234,7 +3234,8 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
     const TreeRows* tree = tree_of(ps);
     for (int a = 0; a < n; a += FLYX_MAX_ROWS) {
       const int k = std::min(FLYX_MAX_ROWS, n - a);
-      head_logits(h, rv, a, k, ps.cert, s->cert, s->m->opt.kernels);
+      const CertSeq own{s->G, 0, k};  // the certified head's rows of the sequence
+      head_logits(h, rv, a, k, ps.cert, s->cert, s->m->opt.kernels, &own, ps.sampled ? 1 : 0);
       if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, k, h.softcap, st);
       if (ps.pen) penalize_rows(rv.logits, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
       choose_rows(rv.logits, V, V, k, s->P, a + 1, s->G, a == 0 ? s->mask : nullptr, s->cz, s->ci, s->argv, s->argi,
@@ -3246,7 +3247,8 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
     }
     return;
   }
-  head_logits(h, rv, r0, n, ps.cert, s->cert, s->m->opt.kernels, residual16(ps));
+  const CertSeq own{s->G, 0, n};  // the certified head's rows of the sequence
+  head_logits(h, rv, r0, n, ps.cert, s->cert, s->m->opt.kernels, &own, ps.sampled ? 1 : 0, residual16(ps));
   if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, n, h.softcap, st);
   // Penalties first (a request that has one): in a round, row r was given the
   // drafts before it, which count as the reply for it.
