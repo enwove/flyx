@@ -707,6 +707,9 @@ add_test(NAME scheduler_session_budget COMMAND scheduler_test ${ASSETS}/tiny.fly
 add_test(NAME scheduler_prewarmed_history COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref history)
 add_test(NAME scheduler_device_failure COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref device-failure)
 add_test(NAME scheduler_seq_refused COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref seq-refused)
+# Rounds of several sessions as each session's alone: none past a request's max_new_tokens, and a reply's opening
+# round masked where its grammar allows one token there.
+add_test(NAME scheduler_batch_limits COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref batch-limits)
 # Raw prompts of different clients (the same text, or one extending another's) each run to their own end; a shared
 # conversation id replaces.
 flyx_register_test(scheduler_raw_clients scheduler_test ${ASSETS}/tiny.flyx cpu_ref raw-clients)
@@ -718,6 +721,10 @@ add_test(NAME scheduler_session_keys COMMAND scheduler_test ${ASSETS}/tiny.flyx 
 # A request that starts while others' rounds are in flight at their limit: each of its rounds goes out in the same
 # launch_rounds pass as both of theirs, none alone or while theirs are held.
 add_test(NAME scheduler_newcomer COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref newcomer)
+# A request whose prompt's last pass is on the device while others are in their rounds: theirs go out a batch at a
+# time meanwhile (not through its passes before the last, nor through a prewarm's), and its first round in the next
+# batch once its first token is read.
+add_test(NAME scheduler_newcomer_hold COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref newcomer-hold)
 add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.flyx)
 # A model switch loads the new model once the old one is closed, not once nobody holds it: the last request lets go
 # of it on its own thread while the backend's close is held up there, and the backend holds one model at a time.
@@ -793,9 +800,10 @@ flyx_add_golden_test(golden_cpu_ref_qwen3_dflash ARGS cpu_ref qwen3 ${ASSETS}/ti
 
 set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammars request reply_text
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
+                     scheduler_batch_limits
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
-                     scheduler_device_failure scheduler_seq_refused scheduler_newcomer
+                     scheduler_device_failure scheduler_seq_refused scheduler_newcomer scheduler_newcomer_hold
                      session_host_budget generation_edges elastic_load speed_copies capi
                      prefill_passes
                      model_host

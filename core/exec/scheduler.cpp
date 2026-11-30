@@ -963,10 +963,20 @@ void Scheduler::wait_for_device() {
 // Every running generation's next round, jointly scheduled across sessions into batches of at most
 // Engine::batch_rows() rows (core/speculation/batch_schedule.h). In step: they go out when every generation in its
 // round phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds
-// rather than each keeping its own two in flight at its own times.
+// rather than each keeping its own two in flight at its own times.  While a request's prompt has its last pass on the
+// device, one batch at a time goes out: its first token read, its rounds go out in the next batch to run, not in one
+// queued behind another (a batch round of the 27B with EAGLE-4 on an RTX PRO 6000: about 45 ms; the pass runs beside
+// the batches, and in the turns between them).
 bool Scheduler::launch_rounds(bool* alone) {
-  for (auto& r : running_)
-    if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
+  bool due = false, out = false;
+  for (auto& r : running_) {
+    const Generation& g = *r->gen;
+    if (g.done()) continue;
+    if (g.in_rounds() && !g.round_ready()) return false;
+    due = due || g.first_token_due();
+    out = out || g.in_flight() > 0;
+  }
+  if (due && out) return false;
   // Whether the batch goes out onto an idle device: it has run every round in flight (at most one a generation, the
   // batch before's) and has no prompt's pass (advance_all).
   *alone = true;

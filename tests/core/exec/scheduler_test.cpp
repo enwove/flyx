@@ -7,21 +7,27 @@
 // a queued job can be cancelled; a prompt longer than the context is refused
 // when it starts.  With `dv`, a DV file's rounds in requests at once (dv_main).
 //
-//   scheduler_test MODEL.flyx BACKEND [dv | queue | history | raw-clients | session-keys | newcomer | ...]
+//   scheduler_test MODEL.flyx BACKEND [dv | queue | history | raw-clients | session-keys | newcomer | batch-limits
+//                                     | ...]
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <future>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "core/exec/generation.h"
 #include "core/exec/scheduler.h"
 #include "core/os/os.h"
+#include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -41,6 +47,7 @@ struct Reply {
   bool unavailable = false;
   int finish = 0;
   int new_tokens = 0;
+  int grammar_fixes = 0;
   double first_ms = 0, last_ms = 0;  // the first piece of text, the last event
   std::atomic<bool> started{false};  // text has arrived: the request is running
   std::thread reader;
@@ -58,6 +65,7 @@ struct Reply {
         superseded = ev.superseded;
         finish = ev.result.usage.finish_reason;
         new_tokens = ev.result.usage.new_tokens;
+        grammar_fixes = ev.result.grammar_fixes;
         reuse = ev.result.reuse;
         reused = ev.result.usage.reused_tokens;
         return;
@@ -1141,6 +1149,444 @@ void check_newcomer(const char* model, EngineOptions eo, SchedulerOptions so) {
         "and each gives what it gives alone");
 }
 
+// A request whose prompt's last pass is on the device while two others are in their rounds (the backend says the
+// pass has not run for 150 ms after it goes out): meanwhile no round of theirs goes out while one of theirs is in
+// flight (one batch at a time, where before it they keep a round to spare in flight), and when its first token is read
+// each of theirs has one round in flight at most: its first round goes out in the next batch, with both of theirs,
+// behind the one batch on the device at most.  Only there: through its passes before the last (the prompt's passes
+// are of 16 tokens), and through each pass of a prewarm (a prompt only prefilled: its last pass chooses no token) sent
+// before it, theirs keep going out with a round to spare (the backend says each of those passes has not run until a
+// batch of theirs has gone out with one of theirs in flight since it went out, kPassMs at most).  Each reply its own
+// alone.  The backend says each of their rounds has run 1 ms after it went out while the last pass is on the device,
+// but none in the last 50 ms before the pass has run (what they have in flight then is what they have as its first
+// token is read), and elsewhere once the round after it has gone out (so that they keep a round to spare in flight
+// however late the scheduler thread runs) or 50 ms after it went out (a reply's last round).  No lookup rounds (they
+// hold one round in flight of their own).
+constexpr int32_t kHoldLeadTokens[2] = {56, 57}, kHoldNewcomerToken = 58, kHoldPrewarmToken = 59;
+constexpr double kHoldMs = 150, kHoldStillMs = 50, kHoldRoundMs = 1, kHoldLastMs = 50, kPassMs = 2000;
+std::atomic<bool> hold_watching{false};
+std::atomic<flyx_seq*> hold_leads[2] = {nullptr, nullptr}, hold_newcomer{nullptr}, hold_prewarm{nullptr};
+std::atomic<double> hold_pass_at{0}, hold_first_at{0};  // the newcomer's last pass out, its first token read
+std::deque<double> hold_out[2];  // each one's rounds out and not read: when each went out (scheduler thread only)
+std::atomic<int> hold_spare{0};  // batches of theirs gone out with one of theirs in flight
+std::atomic<int> hold_batches{0}, hold_doubled{0};  // in the window: batches of theirs, with one of theirs in flight
+std::atomic<int> hold_first_batch{-1};  // the first batch after the newcomer's first token: 1 with it and both
+std::atomic<int> hold_at_first{-1};     // the most rounds in flight either of theirs had as that token was read
+// The pass watched on the device (the prewarm's, the newcomer's before its last; scheduler thread only): whose, the
+// batches with a round to spare before it went out, and when; the passes watched and those that saw such a batch, [0]
+// the prewarm's, [1] the newcomer's.
+flyx_seq* hold_watched = nullptr;
+int hold_watched_spare = 0;
+double hold_watched_at = 0;
+std::atomic<int> hold_passes[2] = {0, 0}, hold_passes_spared[2] = {0, 0};
+
+bool hold_window() { return hold_pass_at.load() > 0 && hold_first_at.load() == 0; }
+int hold_lead(flyx_seq* s) { return s == hold_leads[0].load() ? 0 : s == hold_leads[1].load() ? 1 : -1; }
+// Lead i's oldest round in flight has run (none in flight: what the backend says).
+bool hold_ran(int i) {
+  if (hold_out[i].empty()) return true;
+  const double now = os::now_ms();
+  if (hold_window())
+    return now < hold_pass_at.load() + kHoldMs - kHoldStillMs && now >= hold_out[i].front() + kHoldRoundMs;
+  return now >= hold_out[i].front() + (hold_out[i].size() > 1 ? 0 : kHoldLastMs);
+}
+// A round of lead i goes out; whether one of its rounds was in flight.
+bool hold_push(int i) {
+  const bool spare = !hold_out[i].empty();
+  hold_out[i].push_back(os::now_ms());
+  return spare;
+}
+
+int hold_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  if (hold_watching.load() && n > 0) {
+    for (int i = 0; i < 2; ++i)
+      if (t[0] == kHoldLeadTokens[i]) hold_leads[i].store(s);
+    if (t[0] == kHoldNewcomerToken) hold_newcomer.store(s);
+    if (t[0] == kHoldPrewarmToken) hold_prewarm.store(s);
+  }
+  const int rc = cpu->prefill(p, s, t, n, g);
+  const bool newcomer = s == hold_newcomer.load();
+  if (newcomer && g) {
+    hold_pass_at.store(os::now_ms());  // the pass that chooses its first token
+  } else if (newcomer || s == hold_prewarm.load()) {
+    hold_watched = s;
+    hold_watched_spare = hold_spare.load();
+    hold_watched_at = os::now_ms();
+    ++hold_passes[newcomer ? 1 : 0];
+  }
+  return rc;
+}
+int hold_ready(flyx_seq* s) {
+  if (s == hold_watched) {  // the watched pass has run once a batch of theirs has gone out with a round to spare
+    if (hold_spare.load() > hold_watched_spare) ++hold_passes_spared[s == hold_newcomer.load() ? 1 : 0];
+    else if (os::now_ms() - hold_watched_at < kPassMs) return 0;
+    hold_watched = nullptr;
+  }
+  if (s == hold_newcomer.load() && hold_window() && os::now_ms() - hold_pass_at.load() < kHoldMs) return 0;
+  if (const int i = hold_lead(s); i >= 0 && !hold_ran(i)) return 0;
+  return cpu->ready(s);
+}
+int hold_read_round(flyx_seq* s, flyx_round_result* out) {
+  if (s == hold_newcomer.load() && hold_window()) {
+    hold_at_first.store(int(std::max(hold_out[0].size(), hold_out[1].size())));
+    hold_first_at.store(os::now_ms());
+  }
+  // a round's result (a lead's first token was read before any of its rounds went out)
+  if (const int i = hold_lead(s); i >= 0 && !hold_out[i].empty()) hold_out[i].pop_front();
+  return cpu->read(s, out);
+}
+int hold_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (const int i = hold_lead(s); i >= 0 && hold_push(i) && hold_window()) ++hold_doubled;
+  return cpu->launch(p, s, g);
+}
+int hold_launch_batch(flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
+  int leads = 0;
+  bool newcomer = false, spare = false;
+  for (int32_t k = 0; k < n; ++k) {
+    if (const int i = hold_lead(s[k]); i >= 0) {
+      ++leads;
+      spare = hold_push(i) || spare;
+    }
+    newcomer = newcomer || s[k] == hold_newcomer.load();
+  }
+  if (spare) ++hold_spare;
+  if (hold_window() && leads > 0) {
+    ++hold_batches;
+    if (spare) ++hold_doubled;
+  }
+  if (hold_first_at.load() > 0 && hold_first_batch.load() < 0) hold_first_batch.store(newcomer && leads == 2 ? 1 : 0);
+  return cpu->launch_batch(p, s, g, n);
+}
+
+void check_newcomer_hold(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  auto held = *cpu;
+  held.prefill = hold_prefill;
+  held.ready = hold_ready;
+  held.read = hold_read_round;
+  held.launch = hold_launch;
+  held.launch_batch = hold_launch_batch;
+  flyx_test_delegate(&held);
+  eo.backend = "test-host-kv";
+  eo.lookup = false;
+  eo.lookup_given = true;
+  so.max_sessions = 4;
+  auto job = [](Scheduler& sched, int32_t token, int limit, bool prewarm = false) {
+    Request r;
+    r.label = std::to_string(token);
+    r.chat = false;
+    r.tokens.assign(64, token);
+    r.gen.max_new_tokens = limit;
+    r.gen.ignore_eos = true;
+    r.gen.prefill_only = prewarm;
+    return send(sched, r);
+  };
+  const int kLead = 2000, kNewcomer = 8;
+  std::string alone[3];
+  {  // each alone first, on a scheduler of its own
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    for (int i = 0; i < 3; ++i) {
+      auto r = job(sched, i < 2 ? kHoldLeadTokens[i] : kHoldNewcomerToken, i < 2 ? kLead : kNewcomer);
+      r->wait();
+      alone[i] = r->text;
+    }
+  }
+  Scheduler sched(model, eo, so);
+  if (!sched.ok(&err)) return check(false, err);
+  hold_watching.store(true);
+  auto lead0 = job(sched, kHoldLeadTokens[0], kLead), lead1 = job(sched, kHoldLeadTokens[1], kLead);
+  lead0->wait_started();
+  lead1->wait_started();
+  // The prewarm and then the newcomer once theirs keep a round to spare in flight (sent at once, a pass could go out
+  // before any did).
+  const double started_at = os::now_ms();
+  while (hold_spare.load() == 0 && os::now_ms() - started_at < 5000)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const int spare_before = hold_spare.load();
+  auto prewarm = job(sched, kHoldPrewarmToken, kNewcomer, true);
+  prewarm->wait();
+  auto newcomer = job(sched, kHoldNewcomerToken, kNewcomer);
+  newcomer->wait();
+  const bool beside = !lead0->job->finished() && !lead1->job->finished();
+  lead0->wait();
+  lead1->wait();
+  check(hold_leads[0].load() && hold_leads[1].load() && hold_prewarm.load() && hold_newcomer.load() &&
+            hold_first_at.load() > 0 && beside && hold_batches.load() > 0 && spare_before > 0,
+        "a prewarm and then a request start and end while two others are in their rounds, a round to spare in "
+        "flight before them");
+  const int passes[2] = {hold_passes[0].load(), hold_passes[1].load()};
+  const int spared[2] = {hold_passes_spared[0].load(), hold_passes_spared[1].load()};
+  check(passes[0] > 0 && spared[0] == passes[0] && passes[1] > 0 && spared[1] == passes[1],
+        "through the prewarm's passes and the request's before its last, theirs keep going out with a round to "
+        "spare (" + std::to_string(spared[0]) + " of " + std::to_string(passes[0]) + " and " +
+            std::to_string(spared[1]) + " of " + std::to_string(passes[1]) +
+            " passes saw a batch of theirs go out with one of theirs in flight)");
+  check(hold_doubled.load() == 0,
+        "while its last pass is on the device, theirs go out a batch at a time (" +
+            std::to_string(hold_batches.load()) + " batches, " + std::to_string(hold_doubled.load()) +
+            " with one of theirs in flight)");
+  check(hold_at_first.load() >= 0 && hold_at_first.load() <= 1 && hold_first_batch.load() == 1,
+        "when its first token is read each of theirs has one round in flight at most (" +
+            std::to_string(hold_at_first.load()) + "), and its first round goes out in the next batch, with theirs");
+  check(lead0->done && lead1->done && prewarm->done && prewarm->text.empty() && newcomer->done &&
+            lead0->text == alone[0] && lead1->text == alone[1] && newcomer->text == alone[2],
+        "and each gives what it gives alone");
+}
+
+// Rounds of several sessions (Scheduler::launch_rounds, launch_batch) as each session's alone: none launched past a
+// request's max_new_tokens (Generation::round_ready: the tokens it has and its rounds in flight, a token each at
+// least), and a reply's opening round masked where its grammar allows one token there (prepare_round, through
+// commit_round), the request's tokens its own alone, drafted and plain.  The backend holds a round's result (ready: not
+// yet) for kHeldMs after it goes out while the sequence has no other in flight, so that the batches run two a session
+// deep and the scheduler would launch a round a request does not need where round_ready let it.
+namespace limits {
+constexpr int32_t kTokens[3] = {81, 82, 83};  // the prompts of the requests that decode
+constexpr double kHeldMs = 20;
+struct Seq {
+  int who = -1;            // the request: the token of its prompt, kTokens' or the grammar's
+  int launched = 0;        // rounds
+  int in_flight = 0;
+  int deep = 0;            // launched in a batch of several sessions behind one of its own in flight
+  int first_n = 0;         // the sessions of the launch_batch its first round went out in (0: launch, alone)
+  bool first_masked = false;
+  double launched_at = 0;  // its last round
+};
+std::mutex mu;
+std::map<const flyx_seq*, Seq> seqs;
+std::vector<int32_t> watched;  // the prompts' tokens whose sequences are counted
+
+int prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (n > 0 && std::find(watched.begin(), watched.end(), t[0]) != watched.end()) seqs.emplace(s, Seq{t[0]});
+  }
+  return cpu->prefill(p, s, t, n, g);
+}
+void went_out(flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n, bool batch) {
+  std::lock_guard<std::mutex> lock(mu);
+  for (int32_t i = 0; i < n; ++i) {
+    const auto it = seqs.find(s[i]);
+    if (it == seqs.end()) continue;
+    Seq& q = it->second;
+    if (q.launched == 0) {
+      q.first_n = batch ? n : 0;
+      q.first_masked = g[i]->mask != nullptr;
+    }
+    if (n > 1 && q.in_flight > 0) ++q.deep;
+    ++q.launched;
+    ++q.in_flight;
+    q.launched_at = os::now_ms();
+  }
+}
+int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  const int rc = cpu->launch(p, s, g);
+  if (rc == 0) went_out(&s, &g, 1, false);
+  return rc;
+}
+int launch_batch(flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
+  const int rc = cpu->launch_batch(p, s, g, n);
+  if (rc == 0) went_out(s, g, n, true);
+  return rc;
+}
+int ready(flyx_seq* s) {
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    const auto it = seqs.find(s);
+    if (it != seqs.end() && it->second.in_flight == 1 && os::now_ms() - it->second.launched_at < kHeldMs) return 0;
+  }
+  return cpu->ready(s);
+}
+int read(flyx_seq* s, flyx_round_result* out) {
+  const int rc = cpu->read(s, out);
+  std::lock_guard<std::mutex> lock(mu);
+  const auto it = seqs.find(s);
+  if (it != seqs.end() && it->second.in_flight > 0) --it->second.in_flight;  // a round's (none: the first token's)
+  return rc;
+}
+Seq of(int32_t token) {
+  std::lock_guard<std::mutex> lock(mu);
+  for (const auto& [s, q] : seqs)
+    if (q.who == token) return q;
+  return {};
+}
+void watch(std::vector<int32_t> tokens) {
+  std::lock_guard<std::mutex> lock(mu);
+  seqs.clear();
+  watched = std::move(tokens);
+}
+}  // namespace limits
+
+void check_batch_limits(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  auto held = *cpu;
+  held.prefill = limits::prefill;
+  held.launch = limits::launch;
+  held.launch_batch = limits::launch_batch;
+  held.ready = limits::ready;
+  held.read = limits::read;
+  flyx_test_delegate(&held);
+  eo.backend = "test-host-kv";
+  eo.lookup = false;  // lookup rounds hold one round in flight of their own
+  eo.lookup_given = true;
+  eo.adaptive = false;
+  so.max_sessions = 3;
+  auto job = [](Scheduler& sched, int32_t token, int limit, GrammarMatcher* grammar = nullptr) {
+    Request r;
+    r.label = std::to_string(token);
+    r.chat = false;
+    r.tokens.assign(64, token);
+    r.gen.max_new_tokens = limit;
+    r.gen.ignore_eos = true;
+    r.gen.grammar = grammar;
+    return send(sched, r);
+  };
+
+  // Plain decoding, a token a round, three requests at once: each launches its limit less one round (its prefill
+  // chooses the first token), the two that end while another runs the last of theirs in batches two deep.
+  limits::watch({});
+  {
+    EngineOptions plain = eo;
+    plain.speculative = false;
+    const int limit[3] = {12, 24, 64};
+    std::string alone[3];
+    {
+      Scheduler sched(model, plain, so);
+      if (!sched.ok(&err)) return check(false, err);
+      for (int i = 0; i < 3; ++i) {
+        auto r = job(sched, limits::kTokens[i], limit[i]);
+        r->wait();
+        alone[i] = r->text;
+      }
+    }
+    Scheduler sched(model, plain, so);
+    if (!sched.ok(&err)) return check(false, err);
+    limits::watch(std::vector<int32_t>(limits::kTokens, limits::kTokens + 3));
+    std::unique_ptr<Reply> r[3];
+    for (int i = 0; i < 3; ++i) r[i] = job(sched, limits::kTokens[i], limit[i]);
+    for (auto& x : r) x->wait();
+    for (int i = 0; i < 3; ++i) {
+      const limits::Seq q = limits::of(limits::kTokens[i]);
+      check(r[i]->done && r[i]->new_tokens == limit[i] && r[i]->text == alone[i] && q.launched == limit[i] - 1 &&
+                (i == 2 || q.deep > 0),
+            "plain decoding, " + std::to_string(limit[i]) + " tokens beside two other requests: " +
+                std::to_string(q.launched) + " rounds launched, " + std::to_string(q.deep) +
+                " in batches behind one in flight; its text " + (r[i]->text == alone[i] ? "" : "not ") +
+                "its own alone " + r[i]->error);
+    }
+    limits::watch({});
+  }
+
+  // A reply whose grammar allows one token after its first (the first token's text and then a constant), its opening
+  // round launched beside two requests in their rounds: masked, in a batch of the three plain decoding (with MTP's
+  // drafts, in the batch the planner gives it), no token chosen again, its tokens and theirs as alone, drafted and
+  // plain.
+  const int kLong = 1200;  // their rounds go on until it is done (the float64 backend's: some 300 ms)
+  std::vector<int32_t> greedy;
+  std::string tag;
+  int32_t grammar_token = -1;
+  {
+    EngineOptions plain = eo;
+    plain.speculative = false;
+    Engine e;
+    if (!e.load(model, plain, &err)) return check(false, "load for the grammar's prompt: " + err);
+    const int vocab = e.model().desc().vocab;
+    for (int32_t token = 90; token < 120 && tag.empty(); ++token) {
+      Session s(&e);
+      if (!s.init(&err)) return check(false, "session for the grammar's prompt: " + err);
+      GenerateRequest rq;
+      rq.prompt.assign(64, token);
+      rq.max_new_tokens = 2;
+      rq.ignore_eos = true;
+      GenerateResult res;
+      greedy.clear();
+      generate(s, rq, [&](std::string_view, const int32_t* t, int nt) {
+        greedy.insert(greedy.end(), t, t + nt);
+        return true;
+      }, &res, &err);
+      if (greedy.size() < 2) continue;
+      const std::string first = e.tokenizer().decode({greedy[0]});
+      if (first.empty()) continue;
+      const std::string cand =
+          nlohmann::json{{"type", "structural_tag"},
+                         {"format", {{"type", "const_string"}, {"value", first + "QWERTY_SENTINEL_42"}}}}
+              .dump();
+      std::string gerr;
+      auto m = e.grammar().matcher(cand, &gerr);
+      if (!m || !m->accept(greedy[0])) continue;
+      std::vector<uint32_t> bits(size_t((vocab + 31) / 32), 0);
+      m->allowed(bits.data());
+      int allowed = 0, only = -1;
+      for (int32_t id = 0; id < vocab; ++id)
+        if (bits[size_t(id) / 32] >> (id % 32) & 1u) ++allowed, only = id;
+      if (allowed == 1 && only != greedy[1]) {  // unmasked, its round would choose a token the grammar refuses
+        tag = cand;
+        grammar_token = token;
+      }
+    }
+  }
+  if (tag.empty()) return check(false, "no prompt whose first token a grammar of a single next token follows");
+  std::string texts[2][3];  // plain and drafted: the grammar's request, then the two others
+  for (int drafted = 0; drafted < 2; ++drafted) {
+    EngineOptions o = eo;
+    o.speculative = drafted != 0;
+    if (drafted) {
+      o.drafter = "mtp";
+      o.width = 3;
+    }
+    std::string alone[3];
+    int alone_fixes = -1;
+    Scheduler sched(model, o, so);
+    if (!sched.ok(&err)) return check(false, err);
+    {
+      auto m = sched.engine()->grammar().matcher(tag, &err);
+      if (!m) return check(false, "the grammar: " + err);
+      auto r = job(sched, grammar_token, 2, m.get());
+      r->wait();
+      alone[0] = r->text;
+      alone_fixes = r->grammar_fixes;
+      for (int i = 0; i < 2; ++i) {
+        auto l = job(sched, limits::kTokens[i], kLong);
+        l->wait();
+        alone[i + 1] = l->text;
+      }
+    }
+    Scheduler beside(model, o, so);
+    if (!beside.ok(&err)) return check(false, err);
+    limits::watch({limits::kTokens[0], limits::kTokens[1], grammar_token});
+    auto lead0 = job(beside, limits::kTokens[0], kLong), lead1 = job(beside, limits::kTokens[1], kLong);
+    lead0->wait_started();
+    lead1->wait_started();
+    auto m = beside.engine()->grammar().matcher(tag, &err);
+    if (!m) return check(false, "the grammar: " + err);
+    auto r = job(beside, grammar_token, 2, m.get());
+    r->wait();
+    const bool between = !lead0->job->finished() && !lead1->job->finished();
+    lead0->wait();
+    lead1->wait();
+    const limits::Seq q = limits::of(grammar_token);
+    const std::string mode = drafted ? "drafted" : "plain";
+    check(between && q.first_masked && q.first_n >= (drafted ? 1 : 3) && r->done && r->grammar_fixes == 0 &&
+              alone_fixes == 0 && r->text == alone[0] && lead0->text == alone[1] && lead1->text == alone[2],
+          mode + ": the opening round under a grammar of one token launched beside two requests in their rounds " +
+              (q.first_masked ? "masked" : "unmasked") + " in a batch of " + std::to_string(q.first_n) + ", " +
+              std::to_string(r->grammar_fixes) + " tokens chosen again (alone " + std::to_string(alone_fixes) +
+              "), the texts as alone " + r->error);
+    texts[drafted][0] = r->text;
+    texts[drafted][1] = lead0->text;
+    texts[drafted][2] = lead1->text;
+    limits::watch({});
+  }
+  check(texts[1][0] == texts[0][0] && texts[1][1] == texts[0][1] && texts[1][2] == texts[0][2],
+        "drafted == plain: the grammar's request and the two beside it");
+}
+
 // A device whose context failed (FLYX_ERR_DEVICE): the backend answers it from every call from then on, memory()
 // among them.  The request it ends and every later one answer with the backend's message, as unavailable (503), and
 // the scheduler says so (device_failure, which /health reports); a request before it is untouched.
@@ -1443,6 +1889,10 @@ int main(int argc, char** argv) {
     check_newcomer(argv[1], eo, so);
     return flyx::test::finish("scheduler newcomer");
   }
+  if (mode == "batch-limits") {
+    check_batch_limits(argv[1], eo, so);
+    return flyx::test::finish("scheduler batch limits");
+  }
   if (mode == "device-failure") {
     check_device_failure(argv[1], eo, so);
     return flyx::test::finish("scheduler device failure");
@@ -1450,6 +1900,10 @@ int main(int argc, char** argv) {
   if (mode == "seq-refused") {
     check_refused_sessions(argv[1], eo, so);
     return flyx::test::finish("scheduler refused sessions");
+  }
+  if (mode == "newcomer-hold") {
+    check_newcomer_hold(argv[1], eo, so);
+    return flyx::test::finish("scheduler newcomer hold");
   }
   if (mode == "raw-clients") so.max_sessions = 1;
   if (mode == "interrupted-prewarm" || mode == "reassigned-prewarm" || mode == "repeated-prewarm") {

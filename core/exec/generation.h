@@ -205,8 +205,10 @@ class Generation {
   int in_flight() const { return in_flight_; }
   long rounds_read() const { return rounds_read_; }
   bool ran() const { return device_ready(); }
-  // Its prompt's passes go to the device (the device has one to run, or is about to).
+  // Its prompt's passes go to the device (the device has one to run, or is about to); first_token_due: the last one
+  // has gone, the reply's first token not yet read (its rounds begin once it is).
   bool prefilling() const { return phase_ == Phase::kPrefill || phase_ == Phase::kFinishPrefill; }
+  bool first_token_due() const { return phase_ == Phase::kFinishPrefill && !req_.prefill_only; }
   // False: no round to launch now (not in the round phase, its reply over, or its rounds in flight at the limit).
   bool next_round(NextRound* out);
   // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
