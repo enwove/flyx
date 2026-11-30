@@ -723,7 +723,7 @@ constexpr int kRoundSplits = 64;
 // What a round's attention reads of a cache with a low-bit copy: the cache (every position), the
 // copy (strata attention), or both, the copy's output replacing the rows at the switch or past it.
 enum StrataPhase { kStrataNone, kStrataAll, kStrataBoth };
-// FLYX_KV_AUTO's switch where neither a backend option, the layout (ABI 59) nor the open sets one: this many
+// FLYX_KV_AUTO's switch where neither a backend option, the layout (ABI 60) nor the open sets one: this many
 // positions past the device's part of the K/V.  Once a session spills into host memory, switching immediately (0 host
 // overhang) avoids sizing the device staging window for a 32K exact host suffix and keeps long-context budgeting
 // compact on tight 16 GB cards.

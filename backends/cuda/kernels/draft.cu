@@ -211,6 +211,18 @@ __global__ void k_tap_copy(const TIn* x, int H, float* feats, int ld, int slot) 
     feats[size_t(blockIdx.x) * ld + size_t(slot) * H + i] = in_value(x + size_t(blockIdx.x) * H + i);
 }
 
+__global__ void k_tap_hc_mean(const float* x, int H, int streams, float* feats, int ld, int slot) {
+  pdl_trigger();
+  const float* row = x + size_t(blockIdx.x) * size_t(streams) * H;
+  float* dst = feats + size_t(blockIdx.x) * ld + size_t(slot) * H;
+  const float inv = 1.f / float(streams);
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    float s = 0.f;
+    for (int c = 0; c < streams; ++c) s += row[size_t(c) * H + i];
+    dst[i] = s * inv;
+  }
+}
+
 // grid (layers * nkv, rows); block hd.
 __global__ void k_draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int nkv, int hd,
                                const DevParams* P, int pos_sel, int skip_if_noop, kv16* dK, kv16* dV,
@@ -315,6 +327,87 @@ __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather(const DevParams* P, 
   }
 }
 
+__global__ void __launch_bounds__(kMtpThreads) k_mtp_gather_hc(const DevParams* P, int pos_sel, int skip_if_noop,
+                                                                const float* h0, const float* hring, const float* hn,
+                                                                int ldh, const int* tokens, const bf16* E,
+                                                                const float* emb, const float* we, const float* wh,
+                                                                float offset, float eps, int H, int streams,
+                                                                int row_offset, float* cat) {
+  pdl_trigger();
+  if (skip_if_noop && P->noop) return;
+  const int local_r = blockIdx.x / streams, stream_c = blockIdx.x - local_r * streams;
+  const int r = row_offset + local_r;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int base = pos_sel == kPosStart ? P->start : P->position;
+  const int W = streams * H;
+  const float* h_wide = r > 0 ? hn + size_t(r - 1) * ldh
+                      : h0    ? h0
+                              : hring + size_t(((base - 1) % kHring + kHring) % kHring) * W;
+  const float* h = h_wide + size_t(stream_c) * H;
+  const float* wh_c = wh + size_t(stream_c) * H;
+  const bf16* e = E ? E + size_t(tokens[r]) * H : nullptr;
+  const float* ef = emb + size_t(r) * H;
+  const bool cached = H <= kMtpThreads * kMtpCache;
+  float ev[kMtpCache], hv[kMtpCache], wev[kMtpCache], whv[kMtpCache];
+  float se = 0.f, sh = 0.f;
+  if (cached) {
+#pragma unroll
+    for (int i = 0; i < kMtpCache; ++i) {
+      const int c = tid + i * kMtpThreads;
+      const bool in = c < H;
+      const float ei = in ? (e ? __bfloat162float(e[c]) : ef[c]) : 0.f;
+      const float hi = in ? h[c] : 0.f;
+      ev[i] = ei;
+      hv[i] = hi;
+      wev[i] = in ? we[c] : 0.f;
+      whv[i] = in ? wh_c[c] : 0.f;
+      se += ei * ei;
+      sh += hi * hi;
+    }
+  } else {
+    for (int c = tid; c < H; c += kMtpThreads) {
+      const float ei = e ? __bfloat162float(e[c]) : ef[c], hi = h[c];
+      se += ei * ei;
+      sh += hi * hi;
+    }
+  }
+  __shared__ float s_e[kMtpThreads / 32], s_h[kMtpThreads / 32];
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    se += __shfl_xor_sync(0xffffffffu, se, o);
+    sh += __shfl_xor_sync(0xffffffffu, sh, o);
+  }
+  if (lane == 0) {
+    s_e[warp] = se;
+    s_h[warp] = sh;
+  }
+  __syncthreads();
+  float be = s_e[lane & 15], bh = s_h[lane & 15];
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1) {
+    be += __shfl_xor_sync(0xffffffffu, be, o);
+    bh += __shfl_xor_sync(0xffffffffu, bh, o);
+  }
+  const float ie = rsqrtf(be / H + eps);
+  const float ih = rsqrtf(bh / H + eps);
+  float* out = cat + size_t(blockIdx.x) * 2 * H;
+  if (cached) {
+#pragma unroll
+    for (int i = 0; i < kMtpCache; ++i) {
+      const int c = tid + i * kMtpThreads;
+      if (c < H) {
+        out[c] = ev[i] * ie * (offset + wev[i]);
+        out[H + c] = hv[i] * ih * (offset + whv[i]);
+      }
+    }
+  } else {
+    for (int c = tid; c < H; c += kMtpThreads) {
+      out[c] = (e ? __bfloat162float(e[c]) : ef[c]) * ie * (offset + we[c]);
+      out[H + c] = h[c] * ih * (offset + wh_c[c]);
+    }
+  }
+}
+
 __global__ void k_hring_put(const DevParams* P, int pos_sel, int skip_if_noop, const float* hn, int ldh, int rows,
                             float* hring, int H) {
   pdl_trigger();
@@ -374,9 +467,14 @@ __global__ void k_copy_ints(const int* src, int* dst, int n) {
 
 void mtp_gather(const DevParams* P, int pos_sel, bool skip_if_noop, const float* h0, const float* hring,
                 const float* hn, int ldh, const int* tokens, const bf16* E, const float* emb, const float* we,
-                const float* wh, float offset, float eps, int H, int rows, float* cat, cudaStream_t st) {
-  k_mtp_gather<<<rows, kMtpThreads, 0, st>>>(P, pos_sel, skip_if_noop, h0, hring, hn, ldh, tokens, E, emb, we, wh,
-                                             offset, eps, H, cat);
+                const float* wh, float offset, float eps, int H, int rows, float* cat, cudaStream_t st,
+                int streams, int row_offset) {
+  if (streams > 1 || row_offset != 0)
+    k_mtp_gather_hc<<<rows * streams, kMtpThreads, 0, st>>>(P, pos_sel, skip_if_noop, h0, hring, hn, ldh, tokens, E,
+                                                            emb, we, wh, offset, eps, H, streams, row_offset, cat);
+  else
+    k_mtp_gather<<<rows, kMtpThreads, 0, st>>>(P, pos_sel, skip_if_noop, h0, hring, hn, ldh, tokens, E, emb, we, wh,
+                                               offset, eps, H, cat);
 }
 
 void hring_put(const DevParams* P, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int rows, float* hring,
@@ -453,8 +551,9 @@ void selector_tree(const DevParams* P, const int* cand, const float* unary, int 
                                                                          softcap_mode, G);
 }
 
-void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st) {
-  k_tap_copy<<<rows, 256, 0, st>>>(x, H, feats, ld_feats, slot);
+void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams) {
+  if (streams > 1) k_tap_hc_mean<<<rows, 256, 0, st>>>(x, H, streams, feats, ld_feats, slot);
+  else k_tap_copy<<<rows, 256, 0, st>>>(x, H, feats, ld_feats, slot);
 }
 
 void tap_copy(const bf16* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st) {

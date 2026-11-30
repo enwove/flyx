@@ -24,6 +24,7 @@
 
 #include "core/exec/request.h"
 #include "core/grammar/grammar.h"
+#include "core/os/os.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
 #include "nlohmann/json.hpp"
@@ -1147,6 +1148,358 @@ std::vector<int32_t> fresh_gen(Engine& e, const std::vector<int32_t>& prompt, in
   return run_gen(s, prompt, n, sampled);
 }
 
+// The bytes snapshot_save writes for the session's checkpoint of the first `pos` tokens of `prompt` (its K/V, ring
+// slots, recurrent state and hidden row): equal bytes, equal state.
+std::vector<uint8_t> checkpoint_bytes(Session& s, const std::vector<int32_t>& prompt, int pos,
+                                      const std::vector<interfaces::MediaSpan>* media = nullptr) {
+  SnapshotStore store(64ull << 20, 64ull << 10);
+  std::string why;
+  s.save_to(store, &why);
+  const SnapshotStore::Entry* e = store.find(prompt, size_t(pos), size_t(pos - 1), media);
+  if (!e) throw std::runtime_error("no checkpoint of " + std::to_string(pos) + " tokens to save (" + why + ")");
+  std::vector<uint8_t> out;
+  for (size_t i = 0; i < e->at.size(); ++i) {
+    const uint64_t n = std::min<uint64_t>(e->piece, e->bytes - i * e->piece);
+    const auto* p = static_cast<const uint8_t*>(e->at[i]);
+    out.insert(out.end(), p, p + n);
+  }
+  return out;
+}
+
+// Gate 3: a prompt extended from a kept checkpoint decodes as a fresh prefill of the same tokens does, from the same
+// state.  A first request asks for the prompt's first `k` tokens and keeps the checkpoint a token before their end,
+// as a client sending one conversation's growing prompts does: its last pass is one row, which computes as a round
+// (numerics.md: K).  Then a reply long enough to run the sliding-window rings round several times and leave the
+// rounds' rollback far behind, one the rollback still reaches, or none (the request prefills only); the whole prompt
+// then prefills on from the state before that row, in passes cut off the chunk grid.  A fresh session asked the whole
+// prompt with a boundary at the same place (its passes cut there, no reply between) separates a cut's effect from a
+// restore's.  `drafted`: the same requests with drafted rounds (gate 4).
+void test_extended_prompt(Engine& e, Engine* drafted, const std::string& tag, int k, int n, int out) {
+  std::vector<int32_t> whole;
+  for (int i = 0; i < n; ++i) whole.push_back(11 + int((uint32_t(i) * 2654435761u) >> 8) % 250);
+  const std::vector<int32_t> head(whole.begin(), whole.begin() + k);
+  auto session = [](Engine* on) {
+    auto s = std::make_unique<Session>(on);
+    std::string err;
+    if (!s->init(&err)) throw std::runtime_error("session init: " + err);
+    return s;
+  };
+  // The first request: a reply of `reply` tokens, or -1 for none (prefill_only).
+  auto ask_head = [&](Session& s, int reply, bool sampled) {
+    if (reply >= 0) return (void)run_gen(s, head, reply, sampled, {k - 1}, k - 1);
+    GenerateRequest req;
+    req.prompt = head;
+    req.prefill_only = true;
+    req.checkpoints = {k - 1};
+    req.keep_checkpoint = k - 1;
+    GenerateResult res;
+    std::string err;
+    if (generate(s, req, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) != 0)
+      throw std::runtime_error("generate: " + err);
+  };
+  for (const bool sampled : {false, true}) {
+    const std::string what = tag + (sampled ? ", sampled" : ", greedy");
+    auto fresh = session(&e), cut = session(&e);
+    const auto want = run_gen(*fresh, whole, out, sampled, {n - 1}, n - 1);
+    const auto want_state = checkpoint_bytes(*fresh, whole, n - 1);
+    const auto got_cut = run_gen(*cut, whole, out, sampled, {k - 1, n - 1}, n - 1);
+    check(same_tokens(got_cut, want) && checkpoint_bytes(*cut, whole, n - 1) == want_state,
+          "Gate 3: a fresh prefill cut at " + std::to_string(k - 1) + " == one cut at the grid, tokens and state (" +
+              what + ")");
+    for (const int reply : {230, 2, -1}) {
+      const std::string between = reply < 0 ? "no reply" : "a " + std::to_string(reply) + "-token reply";
+      auto grown = session(&e);
+      ask_head(*grown, reply, sampled);
+      GenerateResult res;
+      const auto got = run_gen(*grown, whole, out, sampled, {n - 1}, n - 1, &res);
+      check(res.usage.reused_tokens == k - 1,
+            "the whole prompt after " + between + " prefills on from before the first request's one-row pass (" +
+                res.reuse + ", " + std::to_string(res.usage.reused_tokens) + " of " + std::to_string(k) +
+                " reused, " + what + ")");
+      check(same_tokens(got, want) && checkpoint_bytes(*grown, whole, n - 1) == want_state,
+            "Gate 3: a prompt extended after " + between + " == a fresh prefill of it, tokens and state (" + what +
+                ")");
+    }
+    {
+      // A prompt of 10 tokens prefilled only (one pass, a round's rows), then 14: a fresh prefill of those computes
+      // them in one round's pass too, so the state is continued.
+      const std::vector<int32_t> ten(whole.begin(), whole.begin() + 10), more(whole.begin(), whole.begin() + 14);
+      auto warm = session(&e), cold = session(&e);
+      GenerateRequest req;
+      req.prompt = ten;
+      req.prefill_only = true;
+      GenerateResult pre, res;
+      std::string err;
+      if (generate(*warm, req, [](std::string_view, const int32_t*, int) { return true; }, &pre, &err) != 0)
+        throw std::runtime_error("generate: " + err);
+      const auto got = run_gen(*warm, more, out, sampled, {}, -1, &res);
+      check(res.usage.reused_tokens == 10 && same_tokens(got, run_gen(*cold, more, out, sampled)),
+            "a prompt continued within a round's rows keeps the state (" + res.reuse + ", " + what + ")");
+    }
+    if (drafted) {
+      auto spec = session(drafted);
+      ask_head(*spec, 230, sampled);
+      check(same_tokens(run_gen(*spec, whole, out, sampled, {n - 1}, n - 1), want),
+            "Gate 4: the extended prompt's drafted rounds == plain decoding (" + what + ")");
+    }
+  }
+}
+
+// Round tails (Session::round_tail) through what moves a session's state, on an engine of 128-row passes; each longer
+// prompt is checked against a fresh session: where it resumes, its tokens and its checkpoint's snapshot bytes.
+//   * A 266-token prompt (its last pass [256, 266) a round), a 2-token reply, then 270 tokens that leave the reply
+//     at once (prefilled only: the rollback to 266 leaves the reply's round a rollback source there): a fresh
+//     prefill of 270 computes [256, 270) as one round too, so the state is continued, and its tail still starts at
+//     256.  Then 356 tokens resume at 256, not at 266: those 270 and 86 more, 356 that leave them at 266 (inside the
+//     tail, where the rollback source is), and, after 270 others that leave them at 266 and are continued there
+//     (the tail then [256, 266), then [256, 270) again), those and 86 more.  The same after a 230-token reply: the
+//     270 tokens restore the checkpoint at 266 (one ending a tail, through the general restore).
+//   * A boundary's checkpoint at 280, then 420 tokens leaving it at 285: the passes from 280 end in one longer than
+//     a round's rows, as a fresh prefill's do ([384, 420)).
+//   * A stored 384-token snapshot loaded into a fresh session and prefilled to 385 (one row): 385 is not stored, and
+//     480 tokens load 384 again.
+//   * A round tail [256, 266) after a 2-token reply, then 500 tokens leaving the reply, with a stored snapshot of
+//     their first 384: they load it, past the tail.
+//   * A boundary in the longer request: 394 tokens (their last pass [384, 394) a round), then 398 with a boundary at
+//     320 (a fresh prefill's last pass [320, 398), longer than a round's rows): resuming at 384 would leave 14 rows
+//     to a round, so they start over, as an identically cut fresh prefill; 398 without it continue at 394.  The
+//     same where a stored 398-token snapshot with its head fails to load beside a whole one of 384.
+//   * A last pass starting inside an image's span ([120, 132), 136 tokens: [128, 136)), where no checkpoint can be:
+//     300 tokens with the same image start over.
+//   * On `small`, an engine of 32-row passes: a round tail [276, 281) after boundaries at 256 and 276, then 309
+//     tokens (33 rows from 276 have no passes of 17 to 32 rows: they restart at 256) and 341 (65 rows from 276: 31,
+//     17 and 17).
+void test_round_tails(Engine& e, Engine* small, const std::string& tag, int out) {
+  const int hidden = e.model().desc().hidden;
+  std::vector<int32_t> whole;
+  for (int i = 0; i < 700; ++i) whole.push_back(11 + int((uint32_t(i) * 2654435761u) >> 8) % 250);
+  auto first = [&](int n) { return std::vector<int32_t>(whole.begin(), whole.begin() + n); };
+  struct Media {
+    std::vector<interfaces::MediaSpan> spans;
+    std::vector<float> embeds;
+    std::vector<int32_t> rows;
+  };
+  auto session_on = [&](Engine& on) {
+    auto s = std::make_unique<Session>(&on);
+    std::string err;
+    if (!s->init(&err)) throw std::runtime_error("session init: " + err);
+    return s;
+  };
+  auto session = [&]() { return session_on(e); };
+  // n_out < 0: prefill only.
+  auto ask = [&](Session& s, const std::vector<int32_t>& prompt, int n_out, std::vector<int32_t> ckps, int keep,
+                 const Media* m = nullptr, GenerateResult* result = nullptr, std::vector<int>* passes = nullptr) {
+    GenerateRequest req;
+    req.prompt = prompt;
+    if (passes) req.on_prefill = [passes](int done, int) { passes->push_back(done); };
+    req.prefill_only = n_out < 0;
+    req.max_new_tokens = n_out < 0 ? 1 : n_out;
+    req.ignore_eos = true;
+    req.checkpoints = ckps.empty() ? std::vector<int32_t>{int32_t(prompt.size())} : ckps;
+    req.keep_checkpoint = keep;
+    if (m) {
+      req.media_spans = m->spans;
+      req.prompt_embeds = m->embeds;
+      req.prompt_embed_rows = m->rows;
+    }
+    GenerateResult res;
+    std::string err;
+    std::vector<int32_t> tokens;
+    if (generate(s, req,
+                 [&](std::string_view, const int32_t* ids, int cnt) {
+                   tokens.insert(tokens.end(), ids, ids + cnt);
+                   return true;
+                 },
+                 &res, &err) != 0)
+      throw std::runtime_error("generate: " + err);
+    if (result) *result = res;
+    return tokens;
+  };
+  // A longer prompt `p` on `warm`: it resumes at `at`, and gives the tokens and the state (the checkpoint of
+  // `state_at` tokens) of a fresh session asked the same, under the same boundaries (`ckps`; none: one at n - 1,
+  // kept).
+  auto longer = [&](Session& warm, const std::vector<int32_t>& p, int at, const std::string& what,
+                    const Media* m = nullptr, std::vector<int32_t> ckps = {}) {
+    const int n = int(p.size());
+    const int keep = ckps.empty() ? n - 1 : -1, state_at = ckps.empty() ? n - 1 : n;
+    if (ckps.empty()) ckps = {n - 1};
+    GenerateResult res;
+    const auto got = ask(warm, p, out, ckps, keep, m, &res);
+    auto cold = session();
+    const auto want = ask(*cold, p, out, ckps, keep, m);
+    const auto* spans = m ? &m->spans : nullptr;
+    check(res.usage.reused_tokens == at && same_tokens(got, want) &&
+              checkpoint_bytes(warm, p, state_at, spans) == checkpoint_bytes(*cold, p, state_at, spans),
+          what + ": " + std::to_string(n) + " tokens resume at " + std::to_string(at) + " and give a fresh prefill's "
+              "tokens and state (" + res.reuse + ", " + std::to_string(res.usage.reused_tokens) + " reused, " + tag +
+              ")");
+    return res;
+  };
+
+  const char* const thens[] = {"270 and 86 more", "356 leaving them at 266", "270 continued at 266 and 86 more"};
+  for (const int reply : {2, 230})
+    for (int then = 0; then < 3; ++then) {
+      const std::string what = "a round tail after a " + std::to_string(reply) + "-token reply, " + thens[then];
+      auto warm = session();
+      const auto said = ask(*warm, first(266), reply, {}, -1);
+      std::vector<int32_t> b = first(266);
+      b.push_back(said.at(0) == 30 ? 31 : 30);  // leaves the reply at its first token
+      b.insert(b.end(), whole.begin() + 267, whole.begin() + 270);
+      GenerateResult res;
+      ask(*warm, b, -1, {}, -1, nullptr, &res);
+      check(res.usage.reused_tokens == 266, what + ": 270 tokens a fresh prefill computes [256, 270) of in one "
+                                                   "round's pass keep the 266 (" + res.reuse + ", " + tag + ")");
+      std::vector<int32_t> c = first(266);
+      c.push_back(b[266] == 40 ? 41 : 40);  // leaves b at 266
+      if (then == 0) {
+        c = b;
+      } else if (then == 2) {
+        c.insert(c.end(), whole.begin() + 267, whole.begin() + 270);
+        ask(*warm, c, -1, {}, -1, nullptr, &res);
+        check(res.usage.reused_tokens == 266, what + ": 270 others a fresh prefill computes [256, 270) of in one "
+                                                     "round's pass are continued at 266 (" + res.reuse + ", " + tag +
+                                                     ")");
+      }
+      c.insert(c.end(), whole.begin() + int(c.size()), whole.begin() + 356);
+      longer(*warm, c, 256, what);
+    }
+  {
+    // A boundary's checkpoint at 280, then 420 tokens leaving it at 285: a fresh prefill's last pass [384, 420) is
+    // longer than a round's rows, so the passes from 280 end with one too: [280, 403), [403, 420).
+    auto warm = session();
+    ask(*warm, first(300), -1, {280}, -1);
+    std::vector<int32_t> p = first(285);
+    p.push_back(whole[285] == 50 ? 51 : 50);
+    p.insert(p.end(), whole.begin() + 286, whole.begin() + 420);
+    std::vector<int> passes;
+    GenerateResult res;
+    const auto got = ask(*warm, p, out, {420}, -1, nullptr, &res, &passes);
+    auto cold = session();
+    const auto want = ask(*cold, p, out, {420}, -1);
+    check(res.usage.reused_tokens == 280 && passes == std::vector<int>{280, 403, 420} && same_tokens(got, want) &&
+              checkpoint_bytes(*warm, p, 420) == checkpoint_bytes(*cold, p, 420),
+          "a restart at 280 for 420 tokens ends in a pass longer than a round's rows, as a fresh prefill does, and gives "
+          "its tokens and state (" + res.reuse + ", " + tag + ")");
+  }
+  {
+    SnapshotStore stored(64ull << 20, 64ull << 10);
+    auto writer = session();
+    ask(*writer, first(384), -1, {}, -1);
+    std::string why;
+    check(writer->save_to(stored, &why) == 384, "the 384-token snapshot is stored (" + why + ", " + tag + ")");
+    auto warm = session();
+    warm->set_store(&stored);
+    GenerateResult res;
+    ask(*warm, first(385), -1, {}, -1, nullptr, &res);
+    SnapshotStore again(64ull << 20, 64ull << 10);
+    warm->save_to(again, &why);
+    check(res.usage.reused_tokens == 384 && !again.find(first(385), 385, 384),
+          "a stored snapshot then one row: the 385 is not stored (" + res.reuse + ", " + tag + ")");
+    longer(*warm, first(480), 384, "a round tail after a stored snapshot");
+  }
+  {
+    // A round tail [256, 266) after a 2-token reply, then 500 tokens that leave the reply at once, with a stored
+    // snapshot of their first 384 (a fresh prefill's last pass [384, 500)): one pass of 116 rows follows it.
+    SnapshotStore stored(64ull << 20, 64ull << 10);
+    auto warm = session();
+    const auto said = ask(*warm, first(266), 2, {}, -1);
+    std::vector<int32_t> p = first(266);
+    p.push_back(said.at(0) == 30 ? 31 : 30);
+    p.insert(p.end(), whole.begin() + 267, whole.begin() + 500);
+    auto writer = session();
+    ask(*writer, std::vector<int32_t>(p.begin(), p.begin() + 384), -1, {}, -1);
+    std::string why;
+    check(writer->save_to(stored, &why) == 384, "the 384-token snapshot is stored (" + why + ", " + tag + ")");
+    warm->set_store(&stored);
+    longer(*warm, p, 384, "a round tail [256, 266), then a stored snapshot past it", nullptr, {500});
+    warm->set_store(nullptr);
+  }
+  {
+    auto cut = session(), plain = session();
+    ask(*cut, first(394), -1, {}, -1);
+    ask(*plain, first(394), -1, {}, -1);
+    longer(*cut, first(398), 0, "a round tail [384, 394), then a boundary at 320", nullptr, {320, 398});
+    GenerateResult without;
+    const auto got = ask(*plain, first(398), out, {}, -1, nullptr, &without);
+    auto cold = session();
+    check(without.usage.reused_tokens == 394 && same_tokens(got, ask(*cold, first(398), out, {}, -1)),
+          "398 tokens without that boundary continue at 394, as a fresh prefill computes [384, 398) (" +
+              without.reuse + ", " + tag + ")");
+  }
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("flyx-inkling2-test-" + std::to_string(os::process_id()));
+  {
+    // The same with a stored snapshot of all 398 tokens and their head, whose read fails, beside a whole one of their
+    // first 384: that one would leave 14 rows to a round as well, so they start over.
+    SnapshotStore disk(0, 4096);
+    std::string err, why;
+    const auto utf8 = dir.u8string();
+    check(disk.set_disk({utf8.begin(), utf8.end()}, 64u << 20, &err), "a disk store (" + err + ", " + tag + ")");
+    auto short_writer = session(), head_writer = session();
+    ask(*short_writer, first(384), -1, {}, -1);
+    ask(*head_writer, first(398), -1, {320, 398}, -1);
+    const int kept = short_writer->save_to(disk, &why), kept_head = head_writer->save_to(disk, &why);
+    disk.settle();
+    const auto* head = disk.find(first(398), 398, 397, nullptr, /*require_head=*/true);
+    bool broken = kept == 384 && kept_head == 398 && head && !head->file.empty();
+    if (broken) {
+      std::fstream file(fs::path(std::u8string(head->file.begin(), head->file.end())),
+                        std::ios::binary | std::ios::in | std::ios::out);
+      file.put('!');
+      broken = file.good();
+    }
+    check(broken, "snapshots of 384 and of 398 tokens with their head are on disk, the second broken (" + why + ", " +
+                      tag + ")");
+    auto cut = session();
+    ask(*cut, first(394), -1, {}, -1);
+    cut->set_store(&disk);
+    const auto res = longer(*cut, first(398), 0, "a round tail [384, 394), a boundary at 320, a broken stored 398",
+                            nullptr, {320, 398});
+    check(res.reuse.find("incomplete snapshot") != std::string::npos,
+          "the broken snapshot of 398 tokens was tried first (" + res.reuse + ", " + tag + ")");
+    cut->set_store(nullptr);
+  }
+  fs::remove_all(dir);
+  if (small) {
+    // Passes of 32 rows: 281 tokens with boundaries at 256 and 276 end in a round tail [276, 281).  Then 309 tokens (a
+    // fresh prefill's last pass [288, 309)): no passes of 17 to 32 rows hold the 33 from 276, so they restart at the
+    // boundary before, in passes [256, 288), [288, 309).  And 341 ([320, 341)): from 276, passes of 31, 17 and 17.
+    for (const int n : {309, 341}) {
+      auto warm = session_on(*small), cold = session_on(*small);
+      ask(*warm, first(281), -1, {256, 276}, -1);
+      const auto p = first(n);
+      std::vector<int> passes;
+      GenerateResult res;
+      const auto got = ask(*warm, p, out, {n}, -1, nullptr, &res, &passes);
+      const auto want = ask(*cold, p, out, {n}, -1);
+      const auto expect = n == 309 ? std::vector<int>{256, 288, 309} : std::vector<int>{276, 307, 324, 341};
+      std::string ran;
+      for (const int at : passes) ran += (ran.empty() ? "" : " ") + std::to_string(at);
+      check(res.usage.reused_tokens == expect.front() && passes == expect && same_tokens(got, want) &&
+                checkpoint_bytes(*warm, p, n) == checkpoint_bytes(*cold, p, n),
+            "passes of 32 rows: a round tail [276, 281), then " + std::to_string(n) + " tokens prefilled from " +
+                std::to_string(expect.front()) + " in passes longer than a round's rows, as a fresh prefill's last "
+                "one, with its tokens and state (" + res.reuse + "; passes ending " + ran + ", " + tag + ")");
+    }
+  }
+  {
+    Media m;
+    interfaces::MediaSpan span;
+    span.token_pos = 120;
+    span.n_tokens = 12;
+    span.n_embeds = 12;
+    for (int i = 0; i < 32; ++i) span.sha256[size_t(i)] = uint8_t(i * 7 + 1);
+    m.spans = {span};
+    for (int r = 0; r < 12; ++r) {
+      m.rows.push_back(120 + r);
+      for (int d = 0; d < hidden; ++d) m.embeds.push_back(0.02f * std::sin(0.37f * float(r * hidden + d)));
+    }
+    auto warm = session();
+    ask(*warm, first(136), -1, {}, -1, &m);
+    longer(*warm, first(300), 0, "a round tail starting inside an image's span", &m);
+  }
+}
+
 // Gate 2 on every row of a round: a fused round's producers, each writing what the next GEMM reads, against the
 // generic layers.  All of a four-row round's logits, with its last draft rejected, then the next round's, and the
 // round after a rewind into the accepted ones.
@@ -1678,6 +2031,53 @@ int main(int argc, char** argv) {
             "a question's checkpoint at its prompt's end is kept through six turns (" +
                 std::to_string(asked_next.reused) + " of " + std::to_string(question.size()) + " reused, " + backend +
                 ")");
+    }
+
+    // A conversation's longer prompt from its kept checkpoint == a fresh prefill (gates 3 and 4): passes of 128 rows,
+    // the checkpoint at 199 (71 past the grid), 500 rows prefilled on.  On CUDA also FP8
+    // and 2-bit copies (read from the start, and past a switch), 8-bit and NVFP4 weights, and K/V in host memory read
+    // in windows.
+    {
+      struct Extended {
+        const char* tag;
+        const std::filesystem::path* target;
+        const std::filesystem::path* drafter;
+        int kv;
+        const char* method;
+        std::string opts;
+        int kv_gpu;
+      };
+      const std::string narrow = "strata_denom=8,strata_least=1";
+      std::vector<Extended> cases = {{"bf16", &bf16_gguf, &dspark_bf16, FLYX_KV_16, "exact", "", -1}};
+      if (backend == "cuda") {
+        cases.push_back({"bf16 fp8", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "exact", "", -1});
+        cases.push_back({"bf16 fp8 strata", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "strata", narrow, -1});
+        cases.push_back({"bf16 fp8 auto past 400", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "auto",
+                         narrow + ",strata_from=400", -1});
+        cases.push_back({"mixed fp8", &mixed_gguf, &dspark_q8, FLYX_KV_FP8, "exact", "", -1});
+        cases.push_back({"bf16 fp8 host K/V", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "exact", "stage_window=64", 0});
+      }
+      for (const Extended& c : cases) {
+        LoadOpts o;
+        o.max_ctx = 1024;
+        o.prefill_chunk = 128;
+        o.kv = c.kv;
+        o.kv_gpu = c.kv_gpu;
+        o.kv_ram = c.kv_gpu == 0 ? (256ll << 20) : 0;
+        o.kv_method = c.method;
+        o.backend_opts = c.opts;
+        auto plain = load_engine(c.target->string(), backend, o);
+        // Passes of 32 rows, where some restarts have no passes longer than a round's rows: the first case only.
+        LoadOpts small_o = o;
+        small_o.prefill_chunk = 32;
+        auto small = &c == &cases.front() ? load_engine(c.target->string(), backend, small_o) : nullptr;
+        o.speculative = true;
+        o.drafter = "dspark";
+        o.drafter_files = {c.drafter->string()};
+        auto drafted = load_engine(c.target->string(), backend, o);
+        test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24);
+        test_round_tails(*plain, small.get(), backend + " " + c.tag, 24);
+      }
     }
 
     if (backend == "cuda") {

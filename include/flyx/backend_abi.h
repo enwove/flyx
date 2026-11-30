@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 59u
+#define FLYX_BACKEND_ABI_VERSION 60u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -433,12 +433,19 @@ typedef struct {
  * target's final-normed hidden at a position and the next token,
  * x = fc([norm_emb(embed table[token]) | norm_hidden(hidden)]), the attention
  * and MLP blocks, norm, the head's logits: the token after.  Its ring keeps the
- * target's final-normed hidden per position. */
+ * target's final-normed hidden per position.
+ * ABI 59: when has_hc != 0, ring holds the target's uncollapsed wide residual
+ * (streams * hidden), norm_hidden has width streams * hidden applied per stream,
+ * fc projects each stream independently from [norm_emb(e) | norm_hidden(h_c)],
+ * hc_attn (MIX) and hc_ffn (MIX) wrap attn and mlp (which may be FLYX_BLOCK_MOE)
+ * with HC scatter, the uncollapsed wide output feeds the next draft step, and
+ * hc_head (COLLAPSE) collapses to hidden before head (norm.w == -1). */
 typedef struct {
-  int32_t embed, head, attn, mlp;      /* blocks */
+  int32_t embed, head, attn, mlp;      /* blocks (mlp may be FLYX_BLOCK_MOE when has_hc != 0) */
   flyx_norm norm_emb, norm_hidden, norm;
   int32_t fc;                          /* [hidden, 2 * hidden] */
-  int32_t ring;                        /* state (width hidden) */
+  int32_t ring;                        /* state (width hidden, or streams * hidden when has_hc != 0) */
+  int32_t has_hc, hc_attn, hc_ffn, hc_head; /* ABI 59: FLYX_BLOCK_HC blocks when has_hc != 0 */
 } flyx_mtp_block;
 
 /* Where a DFlash2 selector applies logit softcapping when softcap > 0 (ABI 46). */
@@ -859,9 +866,13 @@ typedef enum {
   FLYX_NODE_RES_MIX = 11
 } flyx_node_kind;
 
-/* FLYX_NODE_TAP's arg1: the rows are copied after the norm of the drafter's head block (the target's output norm):
- * the target's final hidden state, which a drafter made on transformers' last hidden state reads. */
+/* FLYX_NODE_TAP's arg1:
+ *   FLYX_TAP_NORMED  (1): copy after the norm of the drafter's head block (the target's output norm, or identity
+ *                         when head.norm.w == -1) — the target's final hidden state.
+ *   FLYX_TAP_HC_MEAN (2): arithmetic mean across hyper-connection streams of the wide residual (ABI 59), leaving
+ *                         the wide residual untouched. */
 #define FLYX_TAP_NORMED 1
+#define FLYX_TAP_HC_MEAN 2
 /* FLYX_NODE_GIVEN's arg1: the round verifies a tree of drafts (docs/design/tree-verification.md). */
 #define FLYX_GIVEN_TREE 1
 /* FLYX_NODE_DRAFT's arg1: the drafter proposes its arg0 drafts as a tree, best first by its own scores (each node
@@ -1056,8 +1067,8 @@ typedef struct {
   int32_t vision_device;        /* flyx_vision_device (ABI 44; 0 = disk) */
   int32_t vision_quant;         /* flyx_vision_quant (ABI 44; 0 = q8) */
   int32_t draft_weights;        /* flyx_draft_weights (ABI 48; 0 = auto) */
-  /* ABI 48: use this target-only position as AUTO's default switch on every layout (ABI 59: every layout whose
-   * strata_from is 0), and since ABI 59 as the latest switch FLYX_STRATA_ADVISE recommends. An explicit backend
+  /* ABI 48: use this target-only position as AUTO's default switch on every layout (ABI 60: every layout whose
+   * strata_from is 0), and since ABI 60 as the latest switch FLYX_STRATA_ADVISE recommends. An explicit backend
    * switch still wins. A zero-initialized direct caller retains layout-dependent AUTO. */
   int32_t lock_auto_from, auto_from;
   int32_t ple_placement;
@@ -1073,7 +1084,7 @@ typedef struct {
   uint64_t min_runtime_bytes;     /* minimum non-weight device overhead (context, workspace, tiny KV/graphs) */
   uint64_t comfort_margin_bytes;  /* headroom above weights + min_runtime to keep full auto drafter precision */
   uint64_t target_kv_bytes_per_position; /* resident exact target K/V, including scales, before placement (ABI 48) */
-  /* ABI 59: the target's sliding-window K/V a position below its windows' length, which target_kv_bytes_per_position
+  /* ABI 60: the target's sliding-window K/V a position below its windows' length, which target_kv_bytes_per_position
    * leaves out (a window's cache is a ring of fixed size past it).  FLYX_KV_AUTO's compatibility switch counts it as
    * the estimate did before. */
   uint64_t window_kv_bytes_per_position;
@@ -1113,15 +1124,15 @@ typedef struct flyx_seq flyx_seq;
 #define FLYX_KV_STRATA 1
 /* Exact where it costs nothing, the copy where exact would be slower (ABI 29): a round's row at a
  * position below the switch reads every position, as FLYX_KV_READ_ALL; at the switch or past it, as FLYX_KV_STRATA.
- * The layout's strata_from sets the switch (ABI 59), else the open's or the backend's own; a session whose every
+ * The layout's strata_from sets the switch (ABI 60), else the open's or the backend's own; a session whose every
  * position is below it keeps no copy.  The switch is a position, never a time, so drafts do not change the output.
  * method_arg: the copy's bits (0: 2). */
 #define FLYX_KV_AUTO 2
 /* copy_host (ABI 30): of the low-bit copies of the caches in host memory (FLYX_KV_STRATA, FLYX_KV_AUTO),
  * how many are in host memory too, each read through a device staging that a round fills while the layers before
  * the copy's attention run; 0: every copy on the device. */
-/* strata_from (ABI 59): FLYX_KV_AUTO's switch for this sequence, the first position a round's row reads through the
- * copy.  0: the switch the open set (flyx_open_options::auto_from) or the backend's own, as before ABI 59, so a
+/* strata_from (ABI 60): FLYX_KV_AUTO's switch for this sequence, the first position a round's row reads through the
+ * copy.  0: the switch the open set (flyx_open_options::auto_from) or the backend's own, as before ABI 60, so a
  * layout written without the field keeps its meaning; N > 0: position N (N >= max_ctx: every position exact, no
  * copy); -1: position 0, every row through the copy; -2 (FLYX_STRATA_ADVISE): the switch the backend recommends for
  * this layout, which seq_size reports in flyx_seq_size::strata_from without creating anything, for the engine to
@@ -1136,7 +1147,7 @@ typedef struct {
   int32_t method; /* FLYX_KV_READ_ALL, FLYX_KV_STRATA (ABI 28) or FLYX_KV_AUTO (ABI 29) */
   int32_t method_arg;
   int32_t copy_host;
-  int32_t strata_from; /* ABI 59 */
+  int32_t strata_from; /* ABI 60 */
 } flyx_seq_layout;
 
 /* What a sequence of a layout takes: device and host bytes (device: its round graphs among them, as seq_bytes's, ABI
@@ -1153,7 +1164,7 @@ typedef struct {
   uint64_t host_mapped;
 } flyx_seq_size;
 
-/* FLYX_KV_AUTO's measured advice (ABI 59, prepare_strata_advice): the load's rounds as the engine timed them, for a
+/* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a
  * backend that measures its attention once to recommend the switch FLYX_STRATA_ADVISE reports. */
 #define FLYX_STRATA_WIDTHS 4
 typedef struct {
@@ -1378,7 +1389,7 @@ typedef struct flyx_backend_api {
    * 1 when no valid saved pre-head vector matches the current position (leaving sequence state untouched),
    * or negative on error. NULL when the backend does not implement head replay. */
   int (*replay_head)(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
-  /* Prepare FLYX_KV_AUTO's advice for layouts like `layout` (ABI 59): measure, once for the load (or find what an
+  /* Prepare FLYX_KV_AUTO's advice for layouts like `layout` (ABI 60): measure, once for the load (or find what an
    * earlier load measured), what the backend needs to recommend a switch, given the rounds `req` describes.  It may
    * run kernels and allocate briefly; it creates no sequence and leaves the memory it found.  seq_size's
    * FLYX_STRATA_ADVISE then reports the measured switch for any layout of this context (and stays free of device

@@ -208,6 +208,9 @@ class Generation {
   bool prefill();
   bool finish_prefill();
   bool checkpoint_prompt_end();
+  // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
+  // alignment above 1 or passes of a round's rows: no round tails there).
+  FreshPasses fresh_passes() const;
   bool round(bool wait, bool* busy);
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
   bool finish_up();
@@ -260,6 +263,9 @@ class Generation {
   bool end_keep_ = false;          // the last pass crossed keep_, or keep_ is the prompt's end: the checkpoint after
                                    // the first token is the kept one
   bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
+  FreshPasses fresh_;              // fresh_passes()
+  int tail_start_ = -1;            // the last pass computed as a round: where its round tail starts, the prompt's
+                                   // restore point in place of its end (-1: none; Session::round_tail)
   // reply
   int emitted_ = 0;                // tokens counted against max_new
   int finish_ = 0;                 // flyx_finish_reason once the reply has ended

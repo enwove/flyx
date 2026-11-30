@@ -195,10 +195,23 @@ void release_sign_head(flyx_bmodel* m, SignHead* sh, int N, int K) {
 // bounds apart can round or saturate to one capped score, where the choice is the lower token id, a column the screen
 // may have cut.  Such a head chooses from the whole head (no copy for it); with no head to certify, no session takes
 // head_certify's scratch.
+namespace {
+// A full MTP companion may carry its own lm_head block beside the target's; only target heads run head_logits()
+// (head_fp8/head_cert/head_w12), while drafters read draft_head_pick().
+bool is_drafter_only_head(const flyx_bmodel* m, size_t idx) {
+  if (m->mtp_block < 0 || block<MtpBlock>(m, m->mtp_block).head != int(idx)) return false;
+  for (size_t j = 0; j < m->blocks.size(); ++j)
+    if (j != idx && std::holds_alternative<HeadBlock>(m->blocks[j])) return true;
+  return false;
+}
+}  // namespace
+
 void make_head_fp8(flyx_bmodel* m) {
   auto& ko = m->opt.kernels;
   if (!ko.head_fp8 && !ko.head_cert) return;
-  for (Block& b : m->blocks)  // the head blocks (m->head_block is only the one drafts read)
+  for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+    if (is_drafter_only_head(m, bi)) continue;
+    Block& b = m->blocks[bi];
     if (auto* h = std::get_if<HeadBlock>(&b); h && h->w && h->hidden % 32 == 0 && !h->w8) {
       if (!ko.head_fp8 && h->softcap > 0.f) {
         if (m->verbose)
@@ -226,6 +239,7 @@ void make_head_fp8(flyx_bmodel* m) {
                        double(h->vocab) * h->hidden / 1e6, h->vocab, h->hidden);
       }
     }
+  }
   if (ko.head_cert && !ko.head_fp8) {
     bool any = false;
     for (const Block& b : m->blocks)
@@ -243,7 +257,9 @@ void make_head_fp8(flyx_bmodel* m) {
 // for it (device_malloc).
 void make_head_w12(flyx_bmodel* m) {
   if (!m->opt.kernels.head_w12) return;
-  for (Block& b : m->blocks)
+  for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+    if (is_drafter_only_head(m, bi)) continue;
+    Block& b = m->blocks[bi];
     if (auto* h = std::get_if<HeadBlock>(&b); h && h->w && h->hidden % 64 == 0 && h->hidden < 65536 && !h->w12.hi) {
       const int N = h->vocab, K = h->hidden;
       W12 w;
@@ -278,6 +294,7 @@ void make_head_w12(flyx_bmodel* m) {
         std::fprintf(stderr, "flyx-cuda: head in W12: %.2f GB (bf16 %.2f GB), %d escapes\n",
                      (w12_plane_bytes(N, K) + size_t(N) * 5 + size_t(esc) * 4) / 1e9, size_t(N) * K * 2 / 1e9, esc);
     }
+  }
   CK(cudaDeviceSynchronize());
 }
 
@@ -417,40 +434,54 @@ void make_draft_weights(flyx_bmodel* m) {
       (m->mtp_block < 0 && m->dflash_block < 0 && m->dspark_block < 0))
     return;
 
-  auto& h = block<HeadBlock>(m, m->head_block);
-  const bool want_sign =
-      !m->opt.full_draft_head && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats && (h.wb.data || h.hidden <= 4096);
-  if (want_sign && (h.wb.data || h.w)) {
-    make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
-                       "draft head");
-  } else if (!h.wb.data && h.w && h.hidden % 32 == 0) {
-    const size_t VH = size_t(h.vocab) * size_t(h.hidden);
-    try {
-      h.draft.q = m->alloc<uint8_t>(VH / 2);
-      h.draft.s = m->alloc<uint8_t>(VH / 16);
-      h.draft.rs = m->alloc<float>(h.vocab);
-    } catch (const OutOfDeviceMemory& e) {
-      if (h.draft.q) m->release(h.draft.q, VH / 2);
-      if (h.draft.s) m->release(h.draft.s, VH / 16);
-      if (h.draft.rs) m->release(h.draft.rs, size_t(h.vocab) * sizeof(float));
-      h.draft = Lin{};
-      if (m->verbose)
-        std::fprintf(stderr, "flyx-cuda: no room for NVFP4 draft head (%s); reading bf16 head\n", e.what());
-      return;
+  std::vector<int> head_ids;
+  auto add_head = [&](int hid) {
+    if (hid >= 0 && std::find(head_ids.begin(), head_ids.end(), hid) == head_ids.end()) head_ids.push_back(hid);
+  };
+  if (m->mtp_block >= 0) add_head(block<MtpBlock>(m, m->mtp_block).head);
+  if (m->dflash_block >= 0) add_head(block<DFlashBlock>(m, m->dflash_block).head);
+  if (m->dspark_block >= 0) add_head(block<DSparkBlock>(m, m->dspark_block).head);
+
+  for (int hid : head_ids) {
+    auto& h = block<HeadBlock>(m, hid);
+    const bool want_sign =
+        !m->opt.full_draft_head && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats && (h.wb.data || h.hidden <= 4096);
+    if (want_sign && (h.wb.data || h.w)) {
+      make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
+                         "draft head");
+    } else if (!h.wb.data && h.w && h.hidden % 32 == 0) {
+      const size_t VH = size_t(h.vocab) * size_t(h.hidden);
+      try {
+        h.draft.q = m->alloc<uint8_t>(VH / 2);
+        h.draft.s = m->alloc<uint8_t>(VH / 16);
+        h.draft.rs = m->alloc<float>(h.vocab);
+      } catch (const OutOfDeviceMemory& e) {
+        if (h.draft.q) m->release(h.draft.q, VH / 2);
+        if (h.draft.s) m->release(h.draft.s, VH / 16);
+        if (h.draft.rs) m->release(h.draft.rs, size_t(h.vocab) * sizeof(float));
+        h.draft = Lin{};
+        if (m->verbose)
+          std::fprintf(stderr, "flyx-cuda: no room for NVFP4 draft head (%s); reading bf16 head\n", e.what());
+        continue;
+      }
+      quantize_nvfp4(h.w, h.vocab, h.hidden, h.draft.q, h.draft.s, h.draft.rs, 0);
     }
-    quantize_nvfp4(h.w, h.vocab, h.hidden, h.draft.q, h.draft.s, h.draft.rs, 0);
   }
   // DSpark's drafts add its Markov head's logits to the target head's: the candidates are picked from both heads'
   // 1-bit copies together (draft_head_pick_additive_step), so the Markov head gets a copy when the target head has
   // one.  Without it DSpark reads both heads whole, and a copy of the target head no other drafter reads goes back.
   if (m->dspark_block >= 0) {
     auto& d = block<DSparkBlock>(m, m->dspark_block);
+    auto& h = block<HeadBlock>(m, d.head);
     const BlockMat* packed = d.markov_w2.packed() && d.markov_w2.blk.size() == 1 ? &d.markov_w2.blk[0] : nullptr;
-    const bool same_rows = (d.vocab_out > 0 ? d.vocab_out : h.vocab) == h.vocab && d.head == m->head_block;
+    const bool same_rows = (d.vocab_out > 0 ? d.vocab_out : h.vocab) == h.vocab;
     const bool made = h.coarse.bits && same_rows &&
                       make_sign_head_for(m, d.markov_w2.w, packed, h.vocab, d.markov_rank, &d.markov_coarse,
                                          "DSpark Markov head");
-    if (!made && m->mtp_block < 0 && m->dflash_block < 0) release_sign_head(m, &h.coarse, h.vocab, h.hidden);
+    const bool other_uses_h =
+        (m->mtp_block >= 0 && block<MtpBlock>(m, m->mtp_block).head == d.head) ||
+        (m->dflash_block >= 0 && block<DFlashBlock>(m, m->dflash_block).head == d.head);
+    if (!made && !other_uses_h) release_sign_head(m, &h.coarse, h.vocab, h.hidden);
   }
 }
 

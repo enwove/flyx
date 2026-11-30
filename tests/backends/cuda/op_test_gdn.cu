@@ -205,6 +205,60 @@ void test_hc() {
     for (int i = 0; i < H; ++i) mixed[r * H + i] += ops::sigmoid(v) * a[r * H + i];
   }
   expect("shared expert gate", down(dx, mixed.size()), mixed, 1e-6);
+
+  // HC stream-mean tap_copy (FLYX_TAP_HC_MEAN): exact stream mean into tap slot 1 of a 2-slot buffer.
+  const int ld_feats = 2 * H, slot = 1;
+  auto* d_feats = dev<float>(size_t(R) * ld_feats);
+  CK(cudaMemset(d_feats, 0, size_t(R) * ld_feats * sizeof(float)));
+  tap_copy(dw, H, d_feats, ld_feats, slot, R, 0, C);
+  Vec tap_ref(size_t(R) * ld_feats, 0.0);
+  for (int r = 0; r < R; ++r)
+    for (int i = 0; i < H; ++i) {
+      double s = 0;
+      for (int c = 0; c < C; ++c) s += wide[(r * C + c) * H + i];
+      tap_ref[size_t(r) * ld_feats + size_t(slot) * H + i] = s / C;
+    }
+  expect("hc mean tap", down(d_feats, tap_ref.size()), tap_ref, 1e-6);
+
+  // Multi-stream HC mtp_gather with chunked row_offset (ring at r=0, hn[r-1] for r>0).
+  const int W = C * H;
+  Vec ring(size_t(kHring) * W, 0.0), emb = randv(size_t(R) * H), we = randv(H), wh = randv(W);
+  const int base_pos = 3;
+  Vec h_prev = randv(W);
+  std::copy(h_prev.begin(), h_prev.end(), ring.begin() + size_t((base_pos - 1) % kHring) * W);
+  DevParams hp{};
+  hp.position = base_pos;
+  auto* d_P = upload_values(&hp, 1);
+  auto* d_ring = up(ring);
+  auto* d_emb = up(emb);
+  auto* d_we = up(we);
+  auto* d_wh = up(wh);
+  std::vector<int> toks(R, 0);
+  auto* d_toks = upload_values(toks.data(), toks.size());
+  const double eps = 1e-6, offset = 1.0;
+  for (int chunk = 1; chunk <= R; chunk += 2) {
+    auto* d_cat = dev<float>(size_t(R) * C * 2 * H);
+    for (int r0 = 0; r0 < R; r0 += chunk) {
+      const int cnt = std::min(chunk, R - r0);
+      mtp_gather(d_P, kPosPosition, false, nullptr, d_ring, dw, W, d_toks, nullptr, d_emb, d_we, d_wh, float(offset),
+                 float(eps), H, cnt, d_cat + size_t(r0) * C * 2 * H, 0, C, r0);
+    }
+    Vec cat_ref(size_t(R) * C * 2 * H, 0.0);
+    for (int r = 0; r < R; ++r) {
+      const double* hw = r == 0 ? h_prev.data() : wide.data() + size_t(r - 1) * W;
+      Vec en(H);
+      ops::rmsnorm(&emb[size_t(r) * H], we.data(), H, eps, offset, en.data());
+      for (int c = 0; c < C; ++c) {
+        Vec hn(H);
+        ops::rmsnorm(hw + size_t(c) * H, wh.data() + size_t(c) * H, H, eps, offset, hn.data());
+        double* dst = &cat_ref[(size_t(r) * C + c) * 2 * H];
+        std::copy(en.begin(), en.end(), dst);
+        std::copy(hn.begin(), hn.end(), dst + H);
+      }
+    }
+    expect("hc mtp_gather", down(d_cat, cat_ref.size()), cat_ref, 1e-5);
+    CK(cudaFree(d_cat));
+  }
 }
 
 void test_gdn(const GdnDims d, const int rows, const double tol) {

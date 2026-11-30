@@ -1678,7 +1678,7 @@ void mtp_window_checks(const std::string& model, const std::string& backend, con
 // several sequences give each one's tokens alone.  The selection is narrowed (1 pair in 8, at least 1) so that the
 // tiny model's short contexts leave most pairs to the copy; with every pair refined it is the cache's attention.
 // A checkpoint of one --kv-method auto load restored into another load's session (the scheduler keeps its snapshots
-// across an idle unload): two loads may choose different switches for the same physical layout (ABI 59), so the
+// across an idle unload): two loads may choose different switches for the same physical layout (ABI 60), so the
 // snapshot names the rows exact attention computed (snapshot_exact_rows).  Below both switches it loads; between them
 // it is refused, under the same switch it loads, and what loads restores every checkpoint byte.
 void snapshot_across_switches(const std::string& model, const std::string& backend,

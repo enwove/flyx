@@ -408,6 +408,10 @@ void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
 }  // namespace
 
 void run_batch(const BatchPass& bp) {
+  // Multi-stream HC models are serialized in launch_batch (runtime/runner.cpp) because slice() does not offset
+  // per-sequence hc_wide/hc_norm buffers; fail loudly if that invariant is ever relaxed without updating slice().
+  if (bp.seq[0].s->m->need.hc_streams > 0)
+    throw std::runtime_error("run_batch: hyper-connection models must be serialized by launch_batch");
   // Drafting: batch sequences drafting on the same MtpBlock (lockstep) or DFlashBlock (grouped up to FLYX_MAX_ROWS)
   // so drafter weights are shared across sessions; other drafters and given-draft nodes run per sequence.
   const MtpBlock* mtp_blk = nullptr;
@@ -419,7 +423,9 @@ void run_batch(const BatchPass& bp) {
     const Pass& ps = bp.seq[idx];
     const size_t ts = target_start(ps.p);
     if (ts == 1 && ps.p->nodes[0].kind == FLYX_NODE_DRAFT && ps.p->nodes[0].arg0 > 0) {
-      if (const auto* t = std::get_if<MtpBlock>(ps.p->block[0]); t && (!mtp_blk || mtp_blk == t)) {
+      if (const auto* t = std::get_if<MtpBlock>(ps.p->block[0]);
+          t && !t->has_hc && std::holds_alternative<MlpBlock>(ps.s->m->blocks[size_t(t->mlp)]) &&
+          (!mtp_blk || mtp_blk == t)) {
         mtp_blk = t;
         mtp_members.push_back(idx);
         continue;
@@ -498,23 +504,36 @@ void run_batch(const BatchPass& bp) {
         feats_off = ds.feats_offset;
       }
       const flyx_bmodel* m = bp.seq[0].s->m;
-      if (n.arg1 == FLYX_TAP_NORMED) {
+      if (n.arg1 == FLYX_TAP_HC_MEAN) {
+        tap_copy(bp.v.b.hc_wide, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st,
+                 m->need.hc_streams);
+      } else if (n.arg1 == FLYX_TAP_NORMED) {
         const auto& hb = block<HeadBlock>(m, head_idx);
-        rmsnorm(bp.v.b.x, m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, bp.v.b.h, m->hidden, bp.rows, m->hidden,
-                bp.v.L.st);
-        tap_copy(bp.v.b.h, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st);
+        if (hb.norm.w) {
+          rmsnorm(bp.v.b.x, m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, bp.v.b.h, m->hidden, bp.rows, m->hidden,
+                  bp.v.L.st);
+          tap_copy(bp.v.b.h, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st);
+        } else {
+          tap_copy(bp.v.b.x, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st);
+        }
       } else {
         tap_copy(bp.v.b.x, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st);
       }
       continue;
     }
     // Share drafter context GEMMs across all batch rows; DV's canvas pass (a warm-up's: its trees run alone),
-    // DSpark's per-layer K/V + Markov context update and EAGLE-4's context run a sequence at a time below.
+    // DSpark's per-layer K/V + Markov context update, HC MTP, and EAGLE-4's context run a sequence at a time below.
     if (n.kind == FLYX_NODE_CONTEXT && !std::holds_alternative<DvBlock>(*b) &&
         !std::holds_alternative<DSparkBlock>(*b) && !std::holds_alternative<Eagle4Block>(*b)) {
-      if (const auto* t = std::get_if<MtpBlock>(b)) mtp_context_rows(bp, *t, fused);
-      else draft_context_rows(bp, std::get<DFlashBlock>(*b), fused);
-      continue;
+      if (const auto* t = std::get_if<MtpBlock>(b)) {
+        if (!t->has_hc) {
+          mtp_context_rows(bp, *t, fused);
+          continue;
+        }
+      } else {
+        draft_context_rows(bp, std::get<DFlashBlock>(*b), fused);
+        continue;
+      }
     }
     // Accept, commit, DV's canvas pass: each sequence's own, by its own plan's node (accept takes its width).
     for (size_t i = 0; i < bp.seq.size(); ++i) {

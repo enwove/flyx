@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// FLYX_KV_AUTO's measured switch (ABI 59, prepare_strata_advice): what a round's attention costs at a few depths, read
+// FLYX_KV_AUTO's measured switch (ABI 60, prepare_strata_advice): what a round's attention costs at a few depths, read
 // exactly and through the low-bit copy, and the depth from which the copy pays.  The probe (runtime/strata_probe.cpp)
 // measures one layer of each attention shape eagerly and fills Evidence; decide() turns it into a switch for the
 // placement it was measured on, which advise_switch (runtime/state.cpp) reports to FLYX_STRATA_ADVISE; a record in the

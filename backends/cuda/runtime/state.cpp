@@ -277,14 +277,15 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     if (!m->states.gdn.empty())
       for (const GdnDims& gd : m->states.gdn) pre_floats = std::max(pre_floats, GdnBufs::prefill(Rg, gd).floats());
 
+    const int mcat_rows = n.hc_streams ? std::max(R, n.hc_streams) : R;
     size_t slot_p = size_t(R) * n.proj;
-    if (n.mtp) slot_p = std::max(slot_p, align_f(size_t(R) * 2 * H) + size_t(R) * H);
+    if (n.mtp) slot_p = std::max(slot_p, align_f(size_t(mcat_rows) * 2 * H) + size_t(R) * H);
     if (n.feats) slot_p = std::max(slot_p, size_t(R) * n.ckv);
     float* base_p = f(slot_p);
     b->proj = base_p;
     if (n.mtp) {
       b->mcat = base_p;
-      b->mhn = base_p + align_f(size_t(R) * 2 * H);
+      b->mhn = base_p + align_f(size_t(mcat_rows) * 2 * H);
     }
     if (n.feats) b->ckv = base_p;
 
@@ -336,7 +337,8 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->ckv = f(size_t(R) * n.ckv);
     }
     if (n.mtp) {
-      b->mcat = f(size_t(R) * 2 * H);
+      const int mcat_rows = n.hc_streams ? std::max(R, n.hc_streams) : R;
+      b->mcat = f(size_t(mcat_rows) * 2 * H);
       b->mx = f(size_t(R) * H);
       b->mhn = f(size_t(R) * H);
     }
@@ -346,8 +348,10 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   // A prefill set's rows in float32 too when NVFP4 weights take NVFP4 inputs.
   const bool f32_rows = prefill && m->opt.kernels.prefill_fp4;
   const bool need_glu = prefill && n.glu;
-  const size_t scratch_size = scratch_bytes(R, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
-  b->scratch = scratch_carve(alloc(scratch_size), scratch_size, R, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
+  const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
+  const size_t scratch_size = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
+  b->scratch =
+      scratch_carve(alloc(scratch_size), scratch_size, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
 }
 
 template <class Alloc>
@@ -514,7 +518,7 @@ bool strata_takes(const flyx_bmodel* m, int bits) {
 // is slower than the copy's scan even with all of them on the device (RTX 5090, Inkling-2-Mini at 1M: plain rounds
 // 14% slower at 150k than through the copy, 29% at 300k; DSpark's rounds of up to 8 rows 50% and 71%), and where
 // it starts to lose is a measurement of the GPU, the shapes and the rounds, none of which is here yet.  Until it is,
-// the switch the open locked (flyx_bmodel::auto_from: the engine's compatibility estimate, as before ABI 59), and
+// the switch the open locked (flyx_bmodel::auto_from: the engine's compatibility estimate, as before ABI 60), and
 // none without one.  Measured per-SKU cost profiles are what replace this function.
 int resident_switch(const flyx_bmodel* m, const flyx_seq_layout*) {
   return m->auto_from >= 0 ? m->auto_from : INT32_MAX;
@@ -560,7 +564,7 @@ int advise_switch(const flyx_bmodel* m, const flyx_seq_layout* l) {
 
 // The layout's method for the sequence: exact, strata with a low-bit copy of 2 to 4 bits, or exact below a switch
 // and strata past it.  FLYX_KV_AUTO's switch, the first match of: a backend option's strata_from (the user's); the
-// layout's strata_from (ABI 59: a position, -1 for 0, FLYX_STRATA_ADVISE for advise_switch's); the switch the open
+// layout's strata_from (ABI 60: a position, -1 for 0, FLYX_STRATA_ADVISE for advise_switch's); the switch the open
 // locked; the device's part plus kStrataHostExact.  seq_size and seq_new_in both take it from here, so a session
 // built from the layout a size was asked for has the same switch, stagings and bytes.  A session whose every position
 // is exact keeps no copy, and so does one of a model whose attention strata's kernels do not take (MiniCPM5-1B's 8
@@ -1869,7 +1873,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->eprob = s->alloc<float>(size_t(kEagleBeamMax));
   }
   if (m->mtp_block >= 0 || m->eagle4_block >= 0) {
-    s->mg = s->alloc<float>(H);
+    s->mg = s->alloc<float>(std::max(H, m->states.ring_width));
     s->mtok = s->alloc<int>(FLYX_MAX_ROWS + 1);
     s->mcand = s->alloc<int>(ops::kMtpCands);
     s->mval = s->alloc<float>(ops::kMtpCands);

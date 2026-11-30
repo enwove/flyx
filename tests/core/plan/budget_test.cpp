@@ -201,7 +201,7 @@ void check_copy_bytes() {
         "sliding window's; nothing without a full-attention cache");
 }
 
-// A backend as ABI 59 has it, for the load's switch (plan::freeze_auto_switch).  A session of max_ctx positions,
+// A backend as ABI 60 has it, for the load's switch (plan::freeze_auto_switch).  A session of max_ctx positions,
 // device_positions of them on the GPU (kv bytes each); with a switch before the context, `copies` low-bit copies
 // (copy bytes a position each), copy_host of them in host memory, and a staging of a layer's rows (stage bytes a
 // position) for max(window, switch + guard - device positions) positions where some are in host memory (CUDA's
@@ -298,7 +298,7 @@ void reset_b() {
   g_b.advise = advise_part;
 }
 
-// FLYX_KV_AUTO's switch for a load (ABI 59): one literal position in the session layout, what the backend recommends
+// FLYX_KV_AUTO's switch for a load (ABI 60): one literal position in the session layout, what the backend recommends
 // for the placement that layout takes, priced at it; else the switch account() placed the session with.
 void check_frozen_switch() {
   constexpr int kCtx = 16384;
@@ -455,7 +455,7 @@ void check_frozen_switch() {
   }
 }
 
-// A backend that measures (ABI 59 prepare_strata_advice): called once, for the placement with the copy, before the
+// A backend that measures (ABI 60 prepare_strata_advice): called once, for the placement with the copy, before the
 // advice is asked; its answer then the advice for any layout.  rc: what it returns; answer: the switch it measured
 // (-1: none, the placement's rule stays).  Called without rounds (req NULL), it forgets them (forgets counts those).
 struct Measures {

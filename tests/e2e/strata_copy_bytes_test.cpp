@@ -6,7 +6,7 @@
 // 4) and the arena's rounding to the VMM granularity; so the copies are a floor of it at every width, and 4 bits less
 // 3 bits is their difference alone, which also says the 3-bit words' padding is the backend's.  The K/V a position the
 // estimate counts (target_kv_bytes_per_position) is the full-attention caches', the sliding windows' apart.  And
-// FLYX_KV_AUTO's switch as the backend resolves it for a layout (ABI 59): each strata_from, the advice, the open's
+// FLYX_KV_AUTO's switch as the backend resolves it for a layout (ABI 60): each strata_from, the advice, the open's
 // lock and a backend option above all of them.
 //   strata_copy_bytes_test BACKEND MODEL...   (tiny Qwen3.5 .flyx, tiny Inkling-2 GGUF, tiny Qwen4Exp GGUF)
 #include <cstdint>
@@ -32,7 +32,7 @@ constexpr int64_t kPad = 4ll << 20;  // two sizes' arenas, each rounded to the V
 
 int64_t abs64(int64_t v) { return v < 0 ? -v : v; }
 
-// FLYX_KV_AUTO's switch (ABI 59) as take_method resolves it, for seq_size and seq_new_in alike: a layout's
+// FLYX_KV_AUTO's switch (ABI 60) as take_method resolves it, for seq_size and seq_new_in alike: a layout's
 // strata_from (0: the open's lock, else the device's part; a position; -1: 0; FLYX_STRATA_ADVISE: the advice; below
 // -2: refused), the advice (the device's part, at least 4,096 positions where it is shorter, no switch where it holds
 // every position, no later than the lock), and a backend option above all of them.

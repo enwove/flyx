@@ -158,26 +158,43 @@ int DrafterRegistry::attach(Drafter kind, const ModelFile& file, Tables& T, cons
                             const MtpHooks* mtp, DrafterReach* reach) {
   target_layers_ = target.layers;
   explicit_post_norm_ = target.has_post_norm_tap;
+  hc_taps_ = target.hc_taps;
   if (kind == Drafter::kMtp) {
-    if (!mtp || !mtp->build_layer || !mtp->tensor_name)
+    if (!mtp || (!mtp->build_layer && !mtp->build_blocks) || !mtp->tensor_name)
       throw std::runtime_error("MTP drafter is not supported by this model architecture");
-    const auto [attn_blk, mlp_blk] = mtp->build_layer(mtp_companion_);
+    MtpLayerBlocks lb{};
+    if (mtp->build_blocks) {
+      lb = mtp->build_blocks(mtp_companion_);
+    } else {
+      const auto [attn_blk, mlp_blk] = mtp->build_layer(mtp_companion_);
+      lb.attn = attn_blk;
+      lb.mlp = mlp_blk;
+    }
+    const int streams = mtp->has_hc ? mtp->streams : 1;
+    const int ring_width = streams * target.hidden;
     flyx_block b{};
     b.kind = FLYX_BLOCK_MTP;
     auto& m = b.mtp;
-    m.embed = target.embed;
-    m.head = target.head;
-    m.attn = attn_blk;
-    m.mlp = mlp_blk;
+    m.embed = lb.embed >= 0 ? lb.embed : target.embed;
+    m.head = lb.head >= 0 ? lb.head : target.head;
+    m.attn = lb.attn;
+    m.mlp = lb.mlp;
     m.norm_emb = T.norm(mtp->tensor_name("mtp.norm_emb", mtp_companion_), target.hidden, mtp->norm_offset, mtp->eps);
     m.norm_hidden =
-        T.norm(mtp->tensor_name("mtp.norm_hidden", mtp_companion_), target.hidden, mtp->norm_offset, mtp->eps);
-    m.norm = T.norm(mtp->tensor_name("mtp.norm", mtp_companion_), target.hidden, mtp->norm_offset, mtp->eps);
+        T.norm(mtp->tensor_name("mtp.norm_hidden", mtp_companion_), ring_width, mtp->norm_offset, mtp->eps);
+    if (mtp->has_norm)
+      m.norm = T.norm(mtp->tensor_name("mtp.norm", mtp_companion_), target.hidden, mtp->norm_offset, mtp->eps);
+    else
+      m.norm = {-1, 0, 0.0, mtp->eps};
     m.fc = T.weight(mtp->tensor_name("mtp.fc", mtp_companion_), {target.hidden, 2 * target.hidden});
+    m.has_hc = mtp->has_hc ? 1 : 0;
+    m.hc_attn = mtp->has_hc ? lb.hc_attn : -1;
+    m.hc_ffn = mtp->has_hc ? lb.hc_ffn : -1;
+    m.hc_head = mtp->has_hc ? lb.hc_head : -1;
     flyx_state ring{};
     ring.kind = FLYX_STATE_RING;
     ring.draft = 1;
-    ring.width = target.hidden;
+    ring.width = ring_width;
     m.ring = T.state(ring);
     const int blk = T.block(b);
     context_blocks_.push_back(blk);
@@ -217,13 +234,13 @@ void DrafterRegistry::BlockTaps::emit(std::vector<flyx_node>* p, int position, i
 }
 
 void DrafterRegistry::emit_pre_visit_taps(std::vector<flyx_node>* p, int visit_0based) const {
-  dspark_.emit(p, visit_0based, 0);
+  dspark_.emit(p, visit_0based, hc_taps_ ? FLYX_TAP_HC_MEAN : 0);
 }
 
 void DrafterRegistry::emit_taps(std::vector<flyx_node>* p, int layer_1based) const {
   const bool is_post_norm = layer_1based == target_layers_;
   if (is_post_norm && explicit_post_norm_) return;
-  block_.emit(p, layer_1based, is_post_norm ? FLYX_TAP_NORMED : 0);
+  block_.emit(p, layer_1based, is_post_norm ? FLYX_TAP_NORMED : (hc_taps_ ? FLYX_TAP_HC_MEAN : 0));
 }
 
 void DrafterRegistry::emit_post_norm_taps(std::vector<flyx_node>* p, int n_layers) const {

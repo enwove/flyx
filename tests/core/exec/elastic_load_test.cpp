@@ -60,7 +60,7 @@ uint64_t g_mem_workspace = 0;
 uint64_t g_seq_per_ctx_bytes = 0;
 uint64_t g_oom_raise_floor = 0;
 int g_seq_new_calls = 0;
-// A strata-capable backend under the cpu_ref one (ABI 59, FLYX_KV_AUTO): its switch a backend option's
+// A strata-capable backend under the cpu_ref one (ABI 60, FLYX_KV_AUTO): its switch a backend option's
 // (strata_from=N among the options the engine passes), else the layout's (a position; -1: 0; FLYX_STRATA_ADVISE: the
 // GPU part, at least kFloor positions, no later than the open's), else the open's (g_lock); a session with a switch
 // before its context keeps copies of g_copy_bytes a position on the device.  Off: cpu_ref's own (every position
@@ -997,7 +997,7 @@ int main(int argc, char** argv) {
     check(tokens(e_high) == ref_tokens, "upfront floor-fitted engine reproduces plain greedy tokens");
   }
 
-  // 13. FLYX_KV_AUTO's switch for a load (ABI 59): the open locks the compatibility estimate (target-only, as before),
+  // 13. FLYX_KV_AUTO's switch for a load (ABI 60): the open locks the compatibility estimate (target-only, as before),
   // account() places the session with it, and the load freezes one literal position before any session: the
   // backend's advice for the placement with the copy, priced at it (plan::freeze_auto_switch).  Every session of the
   // load, short ones too, is made of that layout.  A backend option, --kv-gpu, --kv-ram 0 and --kv-method exact or
@@ -1120,7 +1120,7 @@ int main(int argc, char** argv) {
       unsetenv(env::kStrataProfileDir);
 #endif
     }
-    // The cpu_ref backend refuses a switch ABI 59 does not define.
+    // The cpu_ref backend refuses a switch ABI 60 does not define.
     reset_hooks();
     EngineOptions plain;
     plain.backend = "test-host-kv";

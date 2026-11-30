@@ -379,13 +379,61 @@ void mtp_draft(flyx_seq* s, const MtpBlock& b, int width, const Launch& L, bool 
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
   const auto& a = block<AttnBlock>(m, b.attn);
-  const auto& f = block<MlpBlock>(m, b.mlp);
   const KvBuf& kv = s->kv[size_t(a.kv)];
   const RowBufs& own = s->own;
   const int H = a.hidden, nh = a.nh, hd = a.hd;
   const bool split_o = fused && !a.w_out.q8_inputs() && (nh * hd) % 64 == 0;
+  const int K = std::min(ops::kMtpCands, head.vocab);
   cudaStream_t st = L.st;
   if (start == 0) build_rows(s->P, nullptr, 0, s->mtok, 1, st);  // mtok[0] = anchor
+  if (b.has_hc) {
+    const auto& hc_attn = block<HcBlock>(m, b.hc_attn);
+    const auto& hc_ffn = block<HcBlock>(m, b.hc_ffn);
+    const auto& hc_head = block<HcBlock>(m, b.hc_head);
+    const int C = hc_attn.streams, W = C * H;
+    Pass mp{};
+    mp.s = s;
+    mp.rows = 1;
+    mp.round = true;
+    mp.v = rows_of(s);
+    mp.v.L = L;
+    for (int i = start; i < width; ++i) {
+      if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, own.h, 1, st);
+      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, own.h,
+                 b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st, C, 0);
+      gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.hc_wide, H, C, false, L);
+      hc_layer(mp, hc_attn);
+      gemm(own.x, H, a.w_in, a.n_in(), H, own.proj, s->ld_proj, 1, false, L);
+      mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L);
+      if (split_o) gemm_presplit(a.w_out, H, nh * hd, own.x, H, 1, false, L);
+      else gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.x, H, 1, false, L);
+      hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st);
+      hc_layer(mp, hc_ffn);
+      if (const auto* f_moe = std::get_if<MoeBlock>(&m->blocks[size_t(b.mlp)])) {
+        moe_layer(mp, *f_moe, fused);
+      } else {
+        const auto& f = block<MlpBlock>(m, b.mlp);
+        gemm(own.x, H, f.w_gu, 2 * f.inter, H, own.proj, s->ld_proj, 1, false, L);
+        swiglu(own.proj, s->ld_proj, f.inter, own.act, s->ld_act, 1, st);
+        gemm(own.act, s->ld_act, f.w_down, H, f.inter, own.x, H, 1, false, L);
+      }
+      hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st);
+      // Update s->mg unconditionally: adaptive rounds invoke mtp_draft in segments and the next segment reads s->mg.
+      CK(cudaMemcpyAsync(s->mg, own.hc_wide, size_t(W) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+      hc_layer(mp, hc_head);
+      const float* head_in = own.x;
+      if (b.norm.w) {
+        rmsnorm(own.x, H, b.norm.w, b.norm.offset, b.norm.eps, own.h, H, 1, H, st);
+        head_in = own.h;
+      }
+      draft_head_pick(head, head_in, 1, K, s->mcand, s->mval, s, L, s->draft_prob + i, s->draft_margin + i);
+      mtp_choose(s->P, s->G, s->reply.count, s->mcand, s->mval, K, head.vocab, i, s->mtok, st);
+      mtp_oracle(s->P, s->oracle, i, s->mtok, st);
+    }
+    copy_ints(s->mtok + 1 + start, s->drafts + start, width - start, st);
+    return;
+  }
+  const auto& f = block<MlpBlock>(m, b.mlp);
   for (int i = start; i < width; ++i) {
     if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the layer's norm
     mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, own.h,
@@ -399,7 +447,6 @@ void mtp_draft(flyx_seq* s, const MtpBlock& b, int width, const Launch& L, bool 
     rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, s->mg, H, 1, H, st);
     // the head's best kMtpCands (at most its vocabulary), then the draft: the best, or sampling the one coupled to the
     // target's noise
-    const int K = std::min(ops::kMtpCands, head.vocab);
     draft_head_pick(head, s->mg, 1, K, s->mcand, s->mval, s, L, s->draft_prob + i, s->draft_margin + i);
     mtp_choose(s->P, s->G, s->reply.count, s->mcand, s->mval, K, head.vocab, i, s->mtok, st);
     mtp_oracle(s->P, s->oracle, i, s->mtok, st);
@@ -572,6 +619,48 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   const int sel = ps.round ? kPosStart : kPosPosition;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
+  if (b.has_hc) {
+    const auto& hc_attn = block<HcBlock>(m, b.hc_attn);
+    const int C = hc_attn.streams, W = C * H;
+    if (E.blk.data) {
+      embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);
+      if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
+    } else if (ps.n_embeds > 0) {
+      embed(rv.b.tokens, E.table, H, rv.b.h, R, st);
+      embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
+    }
+    const bf16* mtp_table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
+    const int cap = ps.round ? m->wide_rows : m->prefill_rows;
+    const int chunk = std::max(1, cap / C);
+    for (int r0 = 0; r0 < R; r0 += chunk) {
+      const int cnt = std::min(chunk, R - r0);
+      mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.hc_wide, W, rv.b.tokens, mtp_table, rv.b.h, b.norm_emb.w,
+                 b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, cnt, rv.b.mcat, st, C, r0);
+      gemm(rv.b.mcat, 2 * H, b.fc, H, 2 * H, rv.b.hc_norm + size_t(r0) * W, H, cnt * C, false, L);
+    }
+    if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
+      const int snap_row = s->pass_snap - s->position;
+      const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(W)
+                                       : rv.b.hc_wide + size_t(snap_row - 1) * size_t(W);
+      CK(cudaMemcpyAsync(s->ring_snap, src, size_t(W) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+    }
+    hring_put(s->P, sel, ps.round, rv.b.hc_wide, W, R, s->ring, W, st);
+    // Ordering invariant: mtp_context runs after all target HC blocks, tap nodes (feats), and hring_put have finished
+    // reading the target's rv.b.hc_wide, so rv.b.hc_wide is dead scratch here; mix output goes to rv.b.mx so rv.b.x
+    // stays intact for any following head node in prefill.
+    for (int c = 0; c < C; ++c)
+      rmsnorm(rv.b.hc_norm + c * H, W, hc_attn.norm.w + c * H, hc_attn.norm.offset, hc_attn.norm.eps,
+              rv.b.hc_wide + c * H, W, R, H, st);
+    gemm(rv.b.hc_wide, W, hc_attn.down, hc_attn.rank, W, rv.b.act, hc_attn.rank, R, false, L);
+    hc_down_silu(rv.b.act, int64_t(R) * hc_attn.rank, C, st);
+    gemm(rv.b.act, hc_attn.rank, hc_attn.up, W, hc_attn.rank, rv.b.proj, W, R, false, L);
+    hc_rows(FLYX_HC_COLLAPSE, rv.b.mx, nullptr, rv.b.hc_wide, nullptr, rv.b.proj, R, C, H, st);
+    gemm(rv.b.mx, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
+    attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
+              a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr,
+              0, CanvasKeys{}, a.mrope(ps.mtp_pos_3d));
+    return;
+  }
   if (residual16(ps)) rmsnorm(x16_of(rv), H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
   else rmsnorm(rv.b.x, H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
   if (E.blk.data) {
@@ -2193,6 +2282,10 @@ void compact_path(const Pass& ps) {
   // What the drafters' context reads: the rows' tokens, final hidden states and taps.
   compact_rows(rv.b.tokens, 1, 1, s->P, s->tree, st);
   compact_rows(rv.b.x, size_t(m->hidden), m->hidden, s->P, s->tree, st);
+  if (rv.b.hc_wide) {
+    const int W = m->need.hc_streams * m->hidden;
+    compact_rows(rv.b.hc_wide, size_t(W), W, s->P, s->tree, st);
+  }
   if (rv.b.feats) compact_rows(rv.b.feats, size_t(rv.ld_feats), rv.ld_feats, s->P, s->tree, st);
 }
 

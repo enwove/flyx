@@ -958,7 +958,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     if (tiers.method == FLYX_KV_AUTO) {
       tiers.allow_auto_exact = false;
       // The open's switch, every layout's until the load freezes one (plan::freeze_auto_switch): the exact target
-      // K/V that fits beside the plain weights and runtime, as the estimate before ABI 59 counted it (its sliding
+      // K/V that fits beside the plain weights and runtime, as the estimate before ABI 60 counted it (its sliding
       // windows' K/V a position too).  account() places the session with it; the backend's advice for the placement
       // it then has is no later.  An explicit GPU cap or strata_from selects its own switch.  Of the target alone,
       // never a drafter's.
