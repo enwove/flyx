@@ -1,0 +1,340 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/plan/chooser.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+
+namespace flyx::plan {
+namespace {
+constexpr const char* kCalibrationMagic = "flyx plan calibration 1";
+
+bool mapped_family(int path) { return path == kMapped || path == kHybrid; }
+
+// Positions before the switch the rounds read exactly; past it a hosted copy's scan.  Milliseconds of G that change
+// with the layout: the calibration's per-million-position slopes, below and past the switch.
+double gpu_at(const Calibration& c, const Layout& l, int length, int rows) {
+  const double s = std::max(0, std::min(length, l.strata_from));
+  const double past = std::max(0, length - l.strata_from);
+  return (c.gpu_exact_ms * s + c.gpu_strata_ms * past) / 1e6 * std::pow(std::max(1, rows), c.gpu_rows);
+}
+
+// The hybrid's cold time over the mapped path's for the same bytes (expert_path_times' split: the CPU's share s of
+// gate and up at its rate beside the rest over the link, never faster than the CPU reads memory); 0: no hybrid.
+double hybrid_ratio(const Rates& r, int rounds) {
+  const double link = r.mapped > 0 ? r.mapped : r.link, exact = r.hybrid[std::clamp(rounds, 0, 2)];
+  if (!(link > 0) || !(exact > 0)) return 0;
+  const double a = 1 / link, b = 1 / exact;
+  const double s = std::min(1.0, 3 * a / (2 * (a + b)));
+  double t = std::max(a * (1 - 2 * s / 3), b * 2 * s / 3);
+  const double cpu = std::max(r.cpu[0], r.cpu[1]);
+  if (cpu > 0) t = std::max(t, 1 / cpu);
+  return t / a;
+}
+
+int passes_of(int rows, int pass_rows) { return pass_rows > 0 && rows > 0 ? (rows + pass_rows - 1) / pass_rows : 0; }
+
+// The calibration's model of a prompt on `path`: its passes' path-independent cost plus each pass's path extra.
+double modelled_prompt_ms(const Calibration& c, int path, int pass_rows, int start, int rows) {
+  double ms = 0;
+  for (int at = 0; at < rows; at += pass_rows) {
+    const int r = std::min(pass_rows, rows - at);
+    const double mid = double(start) + at + r / 2.0;
+    ms += c.pass_fixed_ms + c.pass_row_ms * r + c.pass_attn_ms * r * mid / 1e6 + c.pass_ms[std::clamp(path, 0, 3)];
+  }
+  return ms;
+}
+}  // namespace
+
+Candidate loaded_candidate(const ChooserInputs& in) {
+  Candidate c;
+  c.prefill_path = c.decode_path = in.loaded_path;
+  c.rounds = in.loaded_rounds;
+  c.gpu_order = in.loaded_gpu_order;
+  c.pass_rows = in.loaded_pass_rows;
+  c.drafter = in.loaded_drafter;
+  return c;
+}
+
+const char* cold_path_name(int path) {
+  switch (path) {
+    case kMapped: return "mapped";
+    case kHybrid: return "hybrid";
+    case kCpuPath: return "cpu";
+    default: return "none";
+  }
+}
+
+std::string candidate_name(const Candidate& c) {
+  static const char* rounds[] = {"mma", "vec", "q8"};
+  std::string s = cold_path_name(c.prefill_path);
+  if (c.decode_path != c.prefill_path) s += std::string(">") + cold_path_name(c.decode_path);
+  if (c.decode_path == kCpuPath || c.prefill_path == kCpuPath) s += c.gpu_order ? "-gpu" : "-ggml";
+  s += std::string(" ") + rounds[std::clamp(c.rounds, 0, 2)] + " " + std::to_string(c.pass_rows) +
+       (c.lent_scratch ? "L" : "") + (c.drafter ? " w" : c.drafter_freed ? " P" : " p");
+  return s;
+}
+
+bool decode_calibration(const std::string& text, Calibration* out) {
+  std::istringstream in(text);
+  std::string line;
+  if (!std::getline(in, line) || line.rfind(kCalibrationMagic, 0) != 0) return false;
+  Calibration c;
+  struct Field {
+    const char* key;
+    double* value;
+  };
+  const Field fields[] = {{"mapped_eff", &c.mapped_eff},       {"scan_eff", &c.scan_eff},
+                          {"mapped_exposed", &c.mapped_exposed}, {"cpu_exposed", &c.cpu_exposed},
+                          {"dedup", &c.dedup},                 {"cpu_eff", &c.cpu_eff},
+                          {"cpu_rows", &c.cpu_rows},           {"cpu_visit_ms", &c.cpu_visit_ms},
+                          {"cpu_round_ms", &c.cpu_round_ms},   {"cpu_miss", &c.cpu_miss},
+                          {"hybrid_eff", &c.hybrid_eff},       {"gpu_rows", &c.gpu_rows},
+                          {"gpu_exact_ms", &c.gpu_exact_ms},   {"gpu_strata_ms", &c.gpu_strata_ms},
+                          {"pass_fixed_ms", &c.pass_fixed_ms}, {"pass_row_ms", &c.pass_row_ms},
+                          {"pass_attn_ms", &c.pass_attn_ms}};
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream l(line);
+    std::string key;
+    l >> key;
+    if (key == "machine") {
+      std::string hex;
+      l >> hex;
+      c.machine = std::strtoull(hex.c_str(), nullptr, 16);
+      continue;
+    }
+    if (key == "pass_ms") {
+      for (double& v : c.pass_ms) l >> v;
+      if (!l) return false;
+      continue;
+    }
+    if (key == "switch_ms") {  // switch_ms FROM TO MS
+      int from = 0, to = 0;
+      double ms = 0;
+      l >> from >> to >> ms;
+      if (!l || from < 0 || from > 3 || to < 0 || to > 3) return false;
+      c.switch_ms[from][to] = ms;
+      continue;
+    }
+    bool known = false;
+    for (const Field& f : fields)
+      if (key == f.key) {
+        l >> *f.value;
+        if (!l) return false;
+        known = true;
+      }
+    if (!known) return false;
+  }
+  *out = c;
+  return true;
+}
+
+std::string encode_calibration(const Calibration& c) {
+  char line[160];
+  std::string s = std::string(kCalibrationMagic) + "\n";
+  std::snprintf(line, sizeof(line), "machine %016llx\n", static_cast<unsigned long long>(c.machine));
+  s += line;
+  auto put = [&](const char* key, double v) {
+    std::snprintf(line, sizeof(line), "%s %.6g\n", key, v);
+    s += line;
+  };
+  put("mapped_eff", c.mapped_eff);
+  put("scan_eff", c.scan_eff);
+  put("mapped_exposed", c.mapped_exposed);
+  put("cpu_exposed", c.cpu_exposed);
+  put("dedup", c.dedup);
+  put("cpu_eff", c.cpu_eff);
+  put("cpu_rows", c.cpu_rows);
+  put("cpu_visit_ms", c.cpu_visit_ms);
+  put("cpu_round_ms", c.cpu_round_ms);
+  put("cpu_miss", c.cpu_miss);
+  put("hybrid_eff", c.hybrid_eff);
+  put("gpu_rows", c.gpu_rows);
+  put("gpu_exact_ms", c.gpu_exact_ms);
+  put("gpu_strata_ms", c.gpu_strata_ms);
+  put("pass_fixed_ms", c.pass_fixed_ms);
+  put("pass_row_ms", c.pass_row_ms);
+  put("pass_attn_ms", c.pass_attn_ms);
+  std::snprintf(line, sizeof(line), "pass_ms %.6g %.6g %.6g %.6g\n", c.pass_ms[0], c.pass_ms[1], c.pass_ms[2],
+                c.pass_ms[3]);
+  s += line;
+  for (int from = 0; from < 4; ++from)
+    for (int to = 0; to < 4; ++to)
+      if (c.switch_ms[from][to] > 0) {
+        std::snprintf(line, sizeof(line), "switch_ms %d %d %.6g\n", from, to, c.switch_ms[from][to]);
+        s += line;
+      }
+  return s;
+}
+
+double round_ms(const ChooserInputs& in, int path, int rounds, bool gpu_order, const Layout& layout, int length,
+                int rows, double cold_pairs, double gpu_ms, Forecast* f) {
+  const Shape& sh = in.shape;
+  const Calibration& c = in.calib;
+  const double mapped_rate = (in.rates.mapped > 0 ? in.rates.mapped : in.rates.link) * c.mapped_eff;
+  const double scan_rate = in.rates.link * c.scan_eff;
+  const int R = std::max(1, rows);
+  // A hosted copy past the switch: 576 B a position and state, a round (its rows share one scan).  Before the switch
+  // every row reads every position exactly, those past the device's part over the bus.
+  const double scan_bytes =
+      length >= layout.strata_from ? double(layout.hosted) * sh.copy_bytes * double(length) : 0.0;
+  const double exact_bytes = length < layout.strata_from
+                                 ? double(sh.states) * sh.kv_bytes * double(std::max(0, length - layout.device_positions))
+                                 : 0.0;
+  Forecast parts;
+  parts.gpu_ms = gpu_ms;
+  parts.exact_ms = mapped_rate > 0 ? exact_bytes / mapped_rate * 1e3 : 0;
+  const double scan_ms = scan_rate > 0 ? scan_bytes / scan_rate * 1e3 : 0;
+  const double pair_bytes = cold_pairs * sh.expert_bytes;
+  if (path == kCpuPath) {
+    const double cpu = in.rates.cpu[gpu_order ? 1 : 0] * c.cpu_eff;
+    parts.cold_ms = cpu > 0 ? pair_bytes / cpu * 1e3 * std::pow(double(R), -c.cpu_rows) : 0;
+    parts.fixed_ms = sh.moe_visits * c.cpu_visit_ms + c.cpu_round_ms;
+    parts.scan_ms = scan_ms * c.cpu_exposed;
+  } else {
+    double cold = mapped_rate > 0 ? pair_bytes * std::pow(double(R), -c.dedup) / mapped_rate * 1e3 : 0;
+    if (path == kHybrid) cold *= hybrid_ratio(in.rates, rounds) * c.hybrid_eff;
+    parts.cold_ms = cold;
+    parts.scan_ms = scan_ms * c.mapped_exposed;
+  }
+  const double total = parts.gpu_ms + parts.cold_ms + parts.scan_ms + parts.exact_ms + parts.fixed_ms;
+  if (f) {
+    f->gpu_ms = parts.gpu_ms;
+    f->cold_ms = parts.cold_ms;
+    f->scan_ms = parts.scan_ms;
+    f->exact_ms = parts.exact_ms;
+    f->fixed_ms = parts.fixed_ms;
+  }
+  return total;
+}
+
+double cold_pairs_on(const ChooserInputs& in, const Observed& o, int path, int rows) {
+  if (!(o.cold_pairs > 0) || o.rows <= 0) return 0;
+  double per_row = o.cold_pairs / o.rows;
+  const double miss = in.calib.cpu_miss > 0 ? in.calib.cpu_miss : 1;
+  if (mapped_family(o.path) && path == kCpuPath) per_row *= miss;
+  if (o.path == kCpuPath && mapped_family(path)) per_row /= miss;
+  return per_row * std::max(1, rows);
+}
+
+double path_ms(const ChooserInputs& in, const Observed& o, const Layout& layout) {
+  Forecast parts;
+  round_ms(in, o.path, in.loaded_rounds, in.loaded_gpu_order, layout, o.length, o.rows, o.cold_pairs, 0, &parts);
+  // The CPU path's cold work as its counters measured it, where they did (its pairs' cost is the model's least sure).
+  const double cold = o.path == kCpuPath && o.cpu_ms > 0 ? o.cpu_ms : parts.cold_ms;
+  return cold + parts.scan_ms + parts.exact_ms + parts.fixed_ms;
+}
+
+double gpu_ms_of(const ChooserInputs& in, const Observed& o, const Layout& layout) {
+  return std::max(0.0, o.round_ms - path_ms(in, o, layout));
+}
+
+double prompt_ms(const ChooserInputs& in, const Observed& o, int path, int pass_rows, int start, int rows) {
+  if (rows <= 0) return 0;
+  const Calibration& c = in.calib;
+  const bool model = c.pass_fixed_ms > 0 || c.pass_row_ms > 0 || c.pass_attn_ms > 0;
+  if (o.prompt_ms > 0 && o.prompt_rows > 0) {
+    // What this process measured, carried to this prompt by the model's shape, then each pass's path extra.
+    const int o_pass = o.passes > 0 ? (o.prompt_rows + o.passes - 1) / o.passes : pass_rows;
+    const double o_base = model ? modelled_prompt_ms(c, kNoPath, o_pass, o.prompt_start, o.prompt_rows) : 0;
+    const double base = model ? modelled_prompt_ms(c, kNoPath, pass_rows, start, rows) : 0;
+    const double own = o.prompt_ms - passes_of(o.prompt_rows, o_pass) * c.pass_ms[std::clamp(o.path, 0, 3)];
+    const double scaled = model && o_base > 0 ? own * base / o_base : own * double(rows) / o.prompt_rows;
+    return std::max(0.0, scaled) + passes_of(rows, pass_rows) * c.pass_ms[std::clamp(path, 0, 3)];
+  }
+  return model ? modelled_prompt_ms(c, path, pass_rows, start, rows) : 0;
+}
+
+std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o, const RequestShape& req,
+                               const std::vector<Candidate>& candidates, const std::vector<Layout>& layouts) {
+  std::vector<Forecast> out(candidates.size());
+  // Where the CPU path ran and its counters timed its cold work, its rate is what they measured (the calibration's
+  // row shape kept): every CPU-path forecast, either order, starts from it.
+  ChooserInputs in = in_given;
+  if (o.path == kCpuPath && o.cpu_ms > 0 && o.cold_pairs > 0) {
+    Forecast probe;
+    round_ms(in, kCpuPath, in.loaded_rounds, in.loaded_gpu_order, Layout{}, 0, o.rows, o.cold_pairs, 0, &probe);
+    if (probe.cold_ms > 0) in.calib.cpu_eff *= probe.cold_ms / o.cpu_ms;
+  }
+  // G where the plan that ran was: its round less its path's part, on its own layout (the loaded one).
+  const Layout* ran = nullptr;
+  for (size_t i = 0; i < candidates.size() && i < layouts.size(); ++i)
+    if (candidates[i] == loaded_candidate(in)) ran = &layouts[i];
+  const bool have_round = o.round_ms > 0 && ran;
+  const double g_observed = have_round ? gpu_ms_of(in, o, *ran) : 0;
+  const double g_observed_layout = have_round ? gpu_at(in.calib, *ran, o.length, o.rows) : 0;
+  const int length = req.prompt_start + req.prompt_rows + std::max(0, req.outputs) / 2;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    Forecast& f = out[i];
+    const Candidate& c = candidates[i];
+    f.plan = c;
+    if (i < layouts.size()) f.layout = layouts[i];
+    const Layout& l = f.layout;
+    if (!l.fits) {
+      f.why = "its session does not fit at this context";
+      continue;
+    }
+    if (c.decode_path == kHybrid && hybrid_ratio(in.rates, c.rounds) <= 0) {
+      f.why = "the hybrid pairs with no CPU kernel under these rounds";
+      continue;
+    }
+    if ((c.decode_path == kCpuPath || c.prefill_path == kCpuPath) && !(in.rates.cpu[c.gpu_order ? 1 : 0] > 0)) {
+      f.why = "no CPU path rate measured";
+      continue;
+    }
+    if (!have_round) {
+      f.why = "no round measured yet";
+      continue;
+    }
+    const int R = c.drafter ? std::max(1, req.rows) : 1;
+    const double tpr = c.drafter ? std::max(1.0, req.tokens_per_round) : 1.0;
+    // G at this request's length on this candidate's layout and rows: the observed one moved by the layout's slopes.
+    const double g_rows = std::pow(double(R) / std::max(1, o.rows), in.calib.gpu_rows);
+    const double g = std::max(0.0, g_observed * g_rows + gpu_at(in.calib, l, length, R) - g_observed_layout * g_rows);
+    const double pairs = cold_pairs_on(in, o, c.decode_path, R);
+    f.round_ms = round_ms(in, c.decode_path, c.rounds, c.gpu_order, l, length, R, pairs, g, &f);
+    f.ms_per_token = f.round_ms / tpr;
+    f.decode_ms = f.ms_per_token * std::max(0, req.outputs);
+    f.prefill_ms = prompt_ms(in, o, c.prefill_path, c.pass_rows, req.prompt_start, req.prompt_rows);
+    const auto& sw = in.calib.switch_ms;
+    f.switch_ms = (c.prefill_path != in.loaded_path ? sw[std::clamp(in.loaded_path, 0, 3)][c.prefill_path] : 0) +
+                  (c.decode_path != c.prefill_path ? sw[c.prefill_path][c.decode_path] : 0);
+    f.whole_ms = f.prefill_ms + f.switch_ms + f.decode_ms;
+    f.feasible = true;
+    f.why = pairs > 0 ? "" : "no cold pairs measured";
+  }
+  return out;
+}
+
+int choose(std::vector<Forecast>* forecasts, int incumbent, double slack, double min_gain) {
+  auto& fs = *forecasts;
+  const bool have_incumbent = incumbent >= 0 && size_t(incumbent) < fs.size() && fs[size_t(incumbent)].feasible;
+  int best = -1;
+  for (size_t i = 0; i < fs.size(); ++i) {
+    Forecast& f = fs[i];
+    if (!f.feasible) continue;
+    if (have_incumbent && int(i) != incumbent) {
+      const Forecast& inc = fs[size_t(incumbent)];
+      // TTFT: the prompt and the switch before its first token; inter-token: a round's time (tokens come a round at
+      // a time).  Neither may be more than `slack` worse than the incumbent's.
+      if (f.prefill_ms + f.switch_ms > (1 + slack) * inc.prefill_ms + 1e-9 ||
+          f.round_ms > (1 + slack) * inc.round_ms + 1e-9) {
+        f.why = "past the TTFT or inter-token guardrail";
+        continue;
+      }
+    }
+    if (best < 0 || f.whole_ms < fs[size_t(best)].whole_ms) best = int(i);
+  }
+  if (!have_incumbent || best < 0 || best == incumbent) return best;
+  const Forecast& inc = fs[size_t(incumbent)];
+  const Forecast& b = fs[size_t(best)];
+  const double saved = inc.whole_ms - b.whole_ms;
+  return saved >= min_gain * inc.whole_ms && saved >= 3 * b.switch_ms ? best : incumbent;
+}
+
+}  // namespace flyx::plan
