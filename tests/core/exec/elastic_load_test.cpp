@@ -47,7 +47,7 @@ bool g_expert_caps = false, g_layer_caps = false;
 bool g_mapped_experts = false;
 bool g_cpu_experts = false;  // a split of fewer than every expert takes the CPU's arithmetic (cpu_experts)
 // expert_path=auto takes the CPU path (cpu_experts as above), as x8's rates make it, unless the options name the
-// mapped path; g_cpu_path_opens counts the opens it took the CPU path at.
+// mapped path or the hybrid; g_cpu_path_opens counts the opens it took the CPU path at.
 bool g_auto_cpu_path = false;
 int g_cpu_path_opens = 0;
 uint64_t g_dspark_bytes = 300ull << 20;
@@ -128,9 +128,10 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->offload_pageable_bytes = uint64_t(8 - kept) * g_expert_bytes;
     if (g_mapped_experts) out->offload_pinned_bytes = out->offload_pageable_bytes;
     out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
-    if (g_auto_cpu_path)
-      out->cpu_experts = kept < 8 && std::string_view(opts->options ? opts->options : "").find("expert_path=mapped") ==
-                                         std::string_view::npos;
+    if (g_auto_cpu_path) {
+      const std::string_view o = opts->options ? opts->options : "";
+      out->cpu_experts = kept < 8 && o.find("expert_path=mapped") == o.npos && o.find("expert_path=hybrid") == o.npos;
+    }
   }
   out->target_kv_bytes_per_position = g_kv_row_bytes;
   out->draft_weights_bytes = draft_b;
@@ -154,7 +155,8 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   const int32_t dw = opts ? opts->draft_weights : FLYX_DRAFT_WEIGHTS_AUTO;
   g_seen_dw.push_back(dw);
   g_opaque_options = opts->options;
-  g_cpu_path_opens += g_auto_cpu_path && g_opaque_options.find("expert_path=mapped") == std::string::npos;
+  g_cpu_path_opens += g_auto_cpu_path && g_opaque_options.find("expert_path=mapped") == std::string::npos &&
+                      g_opaque_options.find("expert_path=hybrid") == std::string::npos;
   g_vision_device = opts->vision_device;
   g_vision_quant = opts->vision_quant;
   if (g_non_vram_error) {
@@ -572,16 +574,18 @@ int main(int argc, char** argv) {
 
   // A backend whose expert_path=auto takes the CPU path (x8's rates) beside a named drafter (MTP, or DSpark beside
   // tiny Qwen3), at several contexts: where plain decoding's split does not fit beside the drafter, which fails the
-  // load on that path (above), the load reads the cold experts over the link instead (expert_path=mapped), keeps the
-  // drafter and gives the tokens plain decoding gives there.  Scenario 0: the estimate finds no room for plain
-  // decoding's split beside the drafter (as scenario 0 above), and no upload takes the CPU path; 1: the estimate lets
-  // plain decoding's seven through beside a 30 MiB drafter, the device then takes six for plain decoding and five
-  // beside the drafter; 2: as 0 with expert_path=cpu named, which still fails, naming the splits.
+  // load on that path (above), the load takes the hybrid under the q8 rounds instead (the GPU's bits), keeps the
+  // drafter and gives the tokens plain decoding gives with those options.  Scenario 0: the estimate finds no room for
+  // plain decoding's split beside the drafter (as scenario 0 above), and no upload takes the CPU path; 1: the estimate
+  // lets plain decoding's seven through beside a 30 MiB drafter, the device then takes six for plain decoding and five
+  // beside the drafter; 2: as 0 with expert_path=cpu named, which still fails, naming the splits; 3: as 0 with the
+  // tensor cores' rounds named (moe_nvfp4_rounds=mma), under which the hybrid hands nothing to the CPU: the mapped
+  // path.
   {
     const auto assets = std::filesystem::path(model).parent_path();
     for (const char* drafter : {"mtp", "dspark"})
       for (int ctx : {128, 1024, 4096})
-        for (int scenario = 0; scenario < 3; ++scenario) {
+        for (int scenario = 0; scenario < 4; ++scenario) {
           reset_hooks();
           g_expert_caps = g_auto_cpu_path = true;
           g_total_vram = 12ull << 30;
@@ -604,6 +608,7 @@ int main(int argc, char** argv) {
           eo.max_ctx = ctx;
           eo.drafter = drafter;
           if (scenario == 2) eo.backend_options = "expert_path=cpu";
+          if (scenario == 3) eo.backend_options = "moe_nvfp4_rounds=mma";
           const bool dspark = std::string_view(drafter) == "dspark";
           const std::string file = dspark ? (assets / "tiny_qwen3.flyx").string() : model;
           if (dspark) eo.drafter_files = {(assets / "tiny_dspark_qwen3.flyx").string()};
@@ -618,13 +623,14 @@ int main(int argc, char** argv) {
                   where + "a named expert_path=cpu keeps the CPU path and fails, naming the splits: " + err);
             continue;
           }
+          const std::string taken = scenario == 3 ? "expert_path=mapped" : "expert_path=hybrid,moe_nvfp4_rounds=q8";
           const bool adjusted = std::any_of(e.load_adjustments().begin(), e.load_adjustments().end(),
                                             [](const LoadAdjustment& a) { return a.kind == "expert_path"; });
           check(loaded && std::string(e.drafter()) == drafter && adjusted &&
-                    g_opaque_options.find("expert_path=mapped") != std::string::npos &&
+                    g_opaque_options.find(taken) != std::string::npos &&
                     int(g_used_experts) - 1 <= g_allocator_experts &&
-                    (scenario == 0 ? g_cpu_path_opens == 0 : g_cpu_path_opens > 0),
-                where + "auto's CPU path gives way to the mapped path beside the named drafter, which loads (" +
+                    (scenario == 1 ? g_cpu_path_opens > 0 : g_cpu_path_opens == 0),
+                where + "auto's CPU path gives way to " + taken + " beside the named drafter, which loads (" +
                     std::to_string(g_cpu_path_opens) + " opens on the CPU path): " + err);
           if (!loaded) continue;
           const std::vector<int32_t> drafted = tokens(e);
@@ -632,10 +638,10 @@ int main(int argc, char** argv) {
           plain_eo.drafter = "none";
           plain_eo.drafter_files.clear();
           plain_eo.speculative = false;
-          plain_eo.backend_options = "expert_path=mapped";
+          plain_eo.backend_options = (scenario == 3 ? "moe_nvfp4_rounds=mma," : "") + taken;
           Engine plain;
           check(plain.load(file, plain_eo, &err) && drafted.size() == 12 && tokens(plain) == drafted,
-                where + "plain decoding on the mapped path gives the drafter's tokens: " + err);
+                where + "plain decoding with " + taken + " gives the drafter's tokens: " + err);
         }
   }
 
