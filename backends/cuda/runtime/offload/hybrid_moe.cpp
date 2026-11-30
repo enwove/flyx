@@ -15,9 +15,13 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
   Launch L = ps.v.L;
   L.pass_rows = ps.rows;
   const int H = f.hidden, K = f.top_k, I = f.inter;
+  // A bank takes the whole pass (up to the rows the scratch groups), as the mapped path's whole-layer calls do: the
+  // dispatcher groups and stages it in its own chunks, its down pairs each at its place for the one sum below.  In
+  // calls of chunk_rows (256) a 4,096-row pass read each routed expert's weights 16 times, its inputs staged and its
+  // routes grouped as often.
+  const int whole = std::max(scratch.chunk_rows, scratch.group_rows);
   auto launch = [&](bool down, const ExpertMat& mat, int first) {
-    const int capacity =
-        mat.q && moe_nvfp4_vec(L, ps.rows) ? std::min(scratch.chunk_rows, FLYX_MAX_ROWS) : scratch.chunk_rows;
+    const int capacity = mat.q && moe_nvfp4_vec(L, ps.rows) ? std::min(whole, FLYX_MAX_ROWS) : whole;
     for (int base = 0; base < ps.rows;) {
       int rows = std::min(ps.rows - base, capacity);
       // Filtered grouping needs at least two rows. Give the final tile two when the tail would be a singleton.
