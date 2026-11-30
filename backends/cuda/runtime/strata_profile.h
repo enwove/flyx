@@ -35,6 +35,10 @@ constexpr double kPreferExact = 1.10;
 constexpr double kTargetMs = 150, kBudgetMs = 250;
 // The deep depths one probe measures at most (the short one, at the rounds' calibration, apart).
 constexpr int kMaxDepths = 4;
+// A probe whose deep points' paired samples disagree by more than this decides its own load (the spread already makes
+// the rule conservative) but is not kept: a later, quieter load measures again.  An RTX 5090's first load after its
+// files left the page cache timed the copy 30-50% slow, its pairs 25-42% apart; its quiet loads 9% at most.
+constexpr double kMaxKeptSpread = 0.2;
 
 enum class Mode { automatic, off, nocache };  // backend option strata_profile=auto|off|nocache
 bool parse_mode(std::string_view text, Mode* out);
@@ -179,8 +183,8 @@ struct Prepared {
 // which fills the evidence or says why not, and sets `warm_ms` to the time its kernels' first launches took (their
 // modules loaded): that much of the call is not the measurement's, so outside `left_ms`.  Only evidence that is
 // complete and valid(), with the whole call (lookup, probe and checks) but the warm-up still inside `left_ms`, is
-// used, and only a probe's is stored (Mode::automatic, a directory named).  Never throws: a filesystem or allocation
-// error is a miss, or no evidence.
+// used, and only a probe's is stored (Mode::automatic, a directory named), and not where a deep point's spread passes
+// kMaxKeptSpread.  Never throws: a filesystem or allocation error is a miss, or no evidence.
 using ProbeFn = std::function<bool(double budget_ms, Evidence* out, double* warm_ms, std::string* why)>;
 Prepared prepare(Mode mode, const std::string& dir, const Key& key, const std::vector<Width>& widths,
                  const std::vector<int>& depths, double left_ms, const ProbeFn& probe) noexcept;

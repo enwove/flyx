@@ -824,7 +824,7 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     const strata_profile::Decision d = strata_profile::decide(*prepared.evidence, at, fallback);
     return finish(d.strata_from >= 0 ? (prepared.cached ? FLYX_STRATA_CACHED : FLYX_STRATA_MEASURED)
                                      : FLYX_STRATA_DEFAULT,
-                  (prepared.cached ? "profile cache: " : "measured: ") + d.why);
+                  (prepared.cached ? std::string("profile cache") : prepared.why) + ": " + d.why);
   } catch (const std::exception& e) {
     m->strata_evidence.reset();
     m->strata_evidence_geometry.clear();

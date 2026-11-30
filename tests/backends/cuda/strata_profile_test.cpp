@@ -679,6 +679,33 @@ void publishing() {
     check(!p.evidence && p.warm_ms >= 100 && files_in(dir) == 0,
           "100 ms of first launches, then 60 ms measuring against 40: no evidence, no record (" + p.why + ")");
   }
+  // A probe whose deep samples disagree widely (an RTX 5090's first load after its files left the page cache: the
+  // copy 30-50% slow, pairs 25-42% apart) decides its own load but is not kept; the next load measures again, and a
+  // quiet probe is kept.
+  {
+    std::error_code clear;
+    fs::remove_all(dir, clear);
+    int probes = 0;
+    double deep_spread = 0.35;
+    const sp::ProbeFn noisy = [&](double, sp::Evidence* out, double*, std::string*) {
+      ++probes;
+      *out = sample_evidence();
+      for (sp::Point& q : out->points)
+        if (q.depth != out->round_at) q.spread = std::max(q.spread, deep_spread);
+      out->wall_ms = 10;
+      return true;
+    };
+    p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, sp::kBudgetMs, noisy);
+    check(p.evidence && !p.cached && files_in(dir) == 0 && p.why.find("not kept") != std::string::npos,
+          "deep pairs 35% apart: used this load, not kept (" + p.why + ")");
+    p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, sp::kBudgetMs, noisy);
+    check(probes == 2 && p.evidence && !p.cached, "... so the next load measures again");
+    deep_spread = 0.09;
+    p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, sp::kBudgetMs, noisy);
+    check(probes == 3 && p.evidence && files_in(dir) == 1 && p.why == "measured",
+          "a quiet probe (pairs 9% apart): kept");
+    fs::remove_all(dir, clear);
+  }
   // A probe that throws: no evidence, nothing escapes.
   const sp::ProbeFn thrower = [](double, sp::Evidence*, double*, std::string*) -> bool {
     throw std::runtime_error("boom");

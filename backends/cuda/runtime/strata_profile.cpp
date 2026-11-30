@@ -477,13 +477,17 @@ Prepared prepare(Mode mode, const std::string& dir, const Key& key, const std::v
     // could not be written is no reason to drop evidence measured in time; one too late to commit is.
     const auto deadline = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                       std::chrono::duration<double, std::milli>(left_ms + p.warm_ms));
-    const bool stored = records && store(dir, key, e, deadline);
+    double noisiest = 0;
+    for (const Point& q : e.points)
+      if (q.depth != e.round_at) noisiest = std::max(noisiest, q.spread);
+    const bool quiet = noisiest <= kMaxKeptSpread;
+    const bool stored = records && quiet && store(dir, key, e, deadline);
     if (!stored && std::chrono::steady_clock::now() > deadline) {
       p.why = "the probe's evidence ready past the load's probe time (" + ms(measuring()) + " ms)";
       return p;
     }
     p.evidence = std::make_shared<const Evidence>(std::move(e));
-    p.why = "measured";
+    p.why = quiet ? "measured" : "measured, not kept (pairs " + std::to_string(int(noisiest * 100 + 0.5)) + "% apart)";
   } catch (const std::exception& ex) {
     p = Prepared{};
     try {

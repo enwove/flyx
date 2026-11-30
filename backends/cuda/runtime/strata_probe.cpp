@@ -198,10 +198,9 @@ struct Timing {
   volatile int* gate = nullptr;  // mapped host memory the host opens (strata_probe_gate); null: no gate
   const int* gate_dev = nullptr;
 
-  // A sample's work queued behind a gate the host opens once all of it is queued: the GPU then runs it back to back,
-  // as a round's graph does, and no host delay between its launches is timed as the GPU's.  Strata attention is about
-  // seven short launches a sample, exact attention one long one: a host slow to launch (flyx serve's load, its copy
-  // samples 30-60% slower and their spread 0.2-0.4 without the gate on an RTX 5090) slows the copy's alone.
+  // A sample's work (a graph launch: capture_sample) queued behind a gate the host opens once all of it is queued:
+  // the GPU then runs it with no host delay in the timed interval (another thread's CUDA calls, a busy CPU, the
+  // launch's own latency).
   template <class Run> double sample(Run&& run) const {
     struct Open {
       volatile int* gate;
@@ -513,17 +512,40 @@ void launch_attention(const flyx_bmodel* m, const Shape& s, const Layer& b, cons
   CK(cudaGetLastError());
 }
 
+// One attention launch sequence as a graph, as a round's graph holds it: the kernels read the position from `p`, so
+// the graph serves every depth.  Launched eagerly once first (run_sample's warm-up), so its kernels are loaded and
+// their one-time attributes set before the capture.
+cudaGraphExec_t capture_sample(const flyx_bmodel* m, const Shape& s, const Layer& b, const StrataScratch& sc,
+                               DevParams* p, cudaStream_t st, int rows, bool copy) {
+  cudaGraph_t graph = nullptr;
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  try {
+    launch_attention(m, s, b, sc, p, st, rows, copy);
+  } catch (...) {
+    cudaStreamEndCapture(st, &graph);
+    if (graph) cudaGraphDestroy(graph);
+    cudaGetLastError();
+    throw;
+  }
+  CK(cudaStreamEndCapture(st, &graph));
+  cudaGraphExec_t exec = nullptr;
+  const cudaError_t err = cudaGraphInstantiate(&exec, graph, 0);
+  cudaGraphDestroy(graph);
+  CK(err);
+  return exec;
+}
+
+// A sample (`graph`, capture_sample's, as the measurement times it), or the eager warm-up launch (`graph` null).
 double run_sample(const flyx_bmodel* m, const Shape& s, const Layer& b, const StrataScratch& sc,
-                  DevParams* p, const Timing& timing, int rows, bool copy, bool warmup = false) {
+                  DevParams* p, const Timing& timing, int rows, bool copy, cudaGraphExec_t graph) {
   if (copy && b.strata.hot_tag) {
     // Both repetitions start cold. An identical preceding query would otherwise hit on nearly every host pair.
     const size_t n = (size_t(s.nkv) << b.strata.hot_bits) * sizeof(int32_t);
     CK(cudaMemsetAsync(b.strata.hot_tag, 0xff, n, timing.stream));
     CK(cudaMemsetAsync(b.strata.hot_claim, 0x7f, n, timing.stream));
   }
-  auto launch = [&] { launch_attention(m, s, b, sc, p, timing.stream, rows, copy); };
-  if (!warmup) return timing.sample(launch);
-  launch();
+  if (graph) return timing.sample([&] { CK(cudaGraphLaunch(graph, timing.stream)); });
+  launch_attention(m, s, b, sc, p, timing.stream, rows, copy);
   CK(cudaStreamSynchronize(timing.stream));
   return 0;
 }
@@ -534,6 +556,7 @@ struct Workspace {
   std::vector<Layer> layers;
   Timing timing;
   void *allocation = nullptr, *pinned = nullptr, *gate = nullptr;
+  std::vector<cudaGraphExec_t> graphs;  // capture_sample's, one a width, shape and method
 
   // Finish all readers, including launches queued before an exception, while every buffer and the lease still live.
   cudaError_t release() noexcept {
@@ -547,6 +570,8 @@ struct Workspace {
     };
     if (timing.gate) *timing.gate = 1;  // a gate still shut holds nothing the stream is synchronized on
     if (timing.stream) first = cudaStreamSynchronize(timing.stream);
+    for (auto& g : graphs) drop(g, cudaGraphExecDestroy);
+    graphs.clear();
     drop(timing.begin, cudaEventDestroy);
     drop(timing.end, cudaEventDestroy);
     drop(allocation, cudaFree);
@@ -708,14 +733,20 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
   for (int depth : probe.depths) {
     if (depth <= 0 || depth > capacity - widest) continue;
     const bool warm = !measured;
+    // The paired passes a depth is timed in (exact, the copy, the copy, exact each).  The short depth prices the rest
+    // of every round and its launches last tens of microseconds, a GPU's clocks still waking among them: one pass
+    // discarded, then kShortPasses.  A deep depth: kDeepPasses, so that plain decoding's ratio (the copy 9-10% slower
+    // at 16K-32K on an RTX 5090, a hair from the rule's line) does not cross the line on one pair's noise.
+    constexpr int kShortPasses = 5, kDeepPasses = 3;
+    const int passes = warm ? 1 + kShortPasses : kDeepPasses;
     const int reach = depth + widest;
     const double traffic_ms = bytes_per_pos * reach / (rates.device_gbps * 1e6);
     // Use the short launch time as an intercept. Multiplying its fixed launch costs by deep/64 would rule out
     // the very first deep measurement. Subsequent depths also have an observed slope.
-    double estimate = short_ms;
-    for (const auto& w : e.widths) estimate += traffic_ms * w.rows * (2 + int(warm));
+    double estimate = short_ms * passes;
+    for (const auto& w : e.widths) estimate += traffic_ms * w.rows * (2 * passes + int(warm));
     if (previous_depth > e.round_at)
-      estimate = short_ms + std::max(0.0, previous_ms - short_ms) * reach / (previous_depth + widest);
+      estimate = short_ms * passes + std::max(0.0, previous_ms - short_ms * passes) * reach / (previous_depth + widest);
     estimate += bytes_per_pos * std::max(0, reach - initialized) / (rates.device_gbps * 1e6);
     // The incremental fill of the host suffix, and selected exact pairs read back across the link.
     const double host_bytes = std::max(0, reach - std::max(initialized, split)) * exact_bytes;
@@ -743,26 +774,29 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
       // kernel's module (CUDA's lazy loading: attention_strata's took 481-489 ms on an RTX 5090, driver 620.70.10, a
       // probe's whole budget twice over) and no part of the measurement, so outside the budget, the deadline moved by
       // as long.  A launch at the short depth: no position from host memory, so a slow link cannot stretch it.
+      // Then each sample's launches captured once as a graph, timed as a round's graph runs them: launched eagerly
+      // after lazy loading, the copy's kernels ran 25-40% slower and their pairs up to 40% apart (RTX 5090), where
+      // the same kernels after eager loading, or in a round's graph, do not.
       const auto warm_start = Clock::now();
       CK(cudaDeviceSynchronize());
       for (const auto& w : e.widths)
         for (size_t i = 0; i < shapes.size(); ++i)
-          for (bool copy : {false, true}) run_sample(m, shapes[i], work.layers[i], sc, p, timing, w.rows, copy, true);
+          for (bool copy : {false, true}) {
+            run_sample(m, shapes[i], work.layers[i], sc, p, timing, w.rows, copy, nullptr);
+            work.graphs.push_back(capture_sample(m, shapes[i], work.layers[i], sc, p, timing.stream, w.rows, copy));
+          }
       warm_ms = since(warm_start);
       deadline = deadline_after(probe.budget_ms + warm_ms);
     }
     if (!room(teardown_ms + (warm ? estimate : 0))) break;
     const auto timed_start = Clock::now();
     std::vector<strata_profile::Point> points;
-    // A deep depth: one paired pass (exact, the copy, the copy, exact).  The short depth prices the rest of every round
-    // and its launches last tens of microseconds, a GPU's clocks still waking among them: one pass discarded, then
-    // kShortPasses, each method's median of them, its spread the middle passes' range over it.
-    constexpr int kShortPasses = 5;
-    const int passes = warm ? 1 + kShortPasses : 1;
+    // Each method's median of the passes; the spread, at the short depth the middle passes' range over the median, at a
+    // deep one the median pass's pair disagreement.
     auto spread = [](double a, double b) { return std::abs(a - b) / std::min(a, b); };
-    for (const auto& w : e.widths) {
-      std::vector<double> exact, copy;
-      double paired = 0;
+    for (size_t wi = 0; wi < e.widths.size(); ++wi) {
+      const auto& w = e.widths[wi];
+      std::vector<double> exact, copy, paired;
       bool cut = false;
       for (int pass = 0; pass < passes && !cut; ++pass) {
         double sums[4]{};
@@ -773,23 +807,23 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
               break;
             }
             const bool through_copy = j == 1 || j == 2;
-            sums[j] += shapes[i].visits * run_sample(m, shapes[i], work.layers[i], sc, p, timing, w.rows, through_copy);
+            const cudaGraphExec_t graph = work.graphs[(wi * shapes.size() + i) * 2 + (through_copy ? 1 : 0)];
+            sums[j] += shapes[i].visits * run_sample(m, shapes[i], work.layers[i], sc, p, timing, w.rows, through_copy,
+                                                     graph);
           }
         if (cut || (warm && pass == 0)) continue;
         exact.push_back((sums[0] + sums[3]) / 2);
         copy.push_back((sums[1] + sums[2]) / 2);
-        paired = std::max({paired, spread(sums[0], sums[3]), spread(sums[1], sums[2])});
+        paired.push_back(std::max(spread(sums[0], sums[3]), spread(sums[1], sums[2])));
       }
       if (cut) break;
-      if (!warm) {
-        points.push_back({depth, w.rows, exact[0], copy[0], paired});
-        continue;
-      }
       std::sort(exact.begin(), exact.end());
       std::sort(copy.begin(), copy.end());
+      std::sort(paired.begin(), paired.end());
       const size_t mid = exact.size() / 2;
       const auto middle = [&](const std::vector<double>& v) { return (v[mid + 1] - v[mid - 1]) / v[mid]; };
-      points.push_back({depth, w.rows, exact[mid], copy[mid], std::max(middle(exact), middle(copy))});
+      const double noise = warm ? std::max(middle(exact), middle(copy)) : paired[mid];
+      points.push_back({depth, w.rows, exact[mid], copy[mid], noise});
     }
     if (points.size() != e.widths.size()) break;
     e.points.insert(e.points.end(), points.begin(), points.end());
