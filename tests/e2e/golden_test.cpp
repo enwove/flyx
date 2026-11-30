@@ -1433,10 +1433,11 @@ flyx_graph_stats graph_stats(Engine* e, Session& s);
 // (runtime/tiers.cpp copy_chunks, strata_copy_chunks=16): at 21,000 to 29,600 positions in buffers of 16,384, two to
 // four chunks a copy, staged ahead by DMA (and by the stage kernel: stage_dma=0), copied on the attention's stream
 // (stage_ahead=0), the float32 scan's 32 splits (strata_scan=cores), plain decoding and each drafter's rows, and two
-// sessions' rounds batched; whole copies (strata_copy_chunks=1), and as the default chooses (here, where the ring's
-// buffers take no less than whole copies', whole); and the ring's calendar (copy_calendar=1: its bytes one ring of
-// positions, the stage lane in read order), staged both ways, on the attention's stream, in 64 KiB pieces, in chunks
-// of half the ring, with each drafter's rows, whole copies and batched.  Each session decodes,
+// sessions' rounds batched, all through the ring's fixed buffers (copy_calendar=0); whole copies
+// (strata_copy_chunks=1), and as the default chooses (here, where the ring's buffers take no less than whole copies',
+// whole); and the ring's calendar (the default: its bytes one ring of positions, the stage lane in read order), staged
+// both ways, on the attention's stream, in 64 KiB pieces, in chunks of half the ring, with each drafter's rows, whole
+// copies and batched.  Each session decodes,
 // takes an edited prompt that keeps the first 21,000 tokens (a rewind below the positions its round graphs were made
 // for: they are made again), then one that runs on past 29,000 (past their 4,096 positions: made again, at four
 // chunks).  Every one gives the tokens of the same engine with every copy on the GPU, whose scan reads the whole
@@ -1488,9 +1489,10 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
   const Run want = three(gpu.get());
   check(want.tokens.size() == size_t(3 * kN) && want.reused <= kKept,
         "copy ring: the reference decodes, the edited prompt reusing " + std::to_string(want.reused) + " tokens");
-  // Whole copies first: the graphs the chunks' rounds hold are more than theirs.
-  const std::string chunked = "strata_copy_chunks=16";
-  auto hosted_whole = engine(false, "", "strata_copy_chunks=1", 0);
+  // Whole copies first: the graphs the chunks' rounds hold are more than theirs.  The ring's fixed buffers
+  // (copy_calendar=0, the switch that turns the default calendar off) and the calendar (the default) each by name.
+  const std::string chunked = "strata_copy_chunks=16,copy_calendar=0", calendar = "strata_copy_chunks=16";
+  auto hosted_whole = engine(false, "", "strata_copy_chunks=1,copy_calendar=0", 0);
   const Run whole = three(hosted_whole.get());
   check(hosted_whole->kv_layout().copy_host > 0 && whole.tokens == want.tokens && whole.graphs.held > 0,
         "copy ring, whole copies (strata_copy_chunks=1): every copy in host memory, the tokens of the copies on the "
@@ -1509,17 +1511,16 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
       {"the float32 scan (strata_scan=cores)", false, "", chunked + ",strata_scan=cores", true, -1},
       {"MTP's rows", true, "mtp", chunked, false, -1},
       {"the block drafter's rows", true, g_block, chunked, false, -1},
-      {"as the default chooses (whole copies here)", false, "", "", false, 0},
-      // copy_calendar: the ring's bytes as one ring of positions, the lane in read order (runtime/copy_calendar.h).
-      {"the calendar (copy_calendar=1)", false, "", chunked + ",copy_calendar=1", false, 1},
-      {"the calendar staged by the stage kernel", false, "", chunked + ",copy_calendar=1,stage_dma=0", false, 1},
-      {"the calendar on the attention's stream", false, "", chunked + ",copy_calendar=1,stage_ahead=0", false, -1},
-      {"the calendar in pieces of 64 KiB (copy_dma_us=1)", false, "", chunked + ",copy_calendar=1,copy_dma_us=1",
-       false, 1},
-      {"the calendar's wide chunks (copy_lead=2)", false, "", chunked + ",copy_calendar=1,copy_lead=2", false, -1},
-      {"the calendar, MTP's rows", true, "mtp", chunked + ",copy_calendar=1", false, -1},
-      {"the calendar, the block drafter's rows", true, g_block, chunked + ",copy_calendar=1", false, -1},
-      {"the calendar, whole copies", false, "", "strata_copy_chunks=1,copy_calendar=1", false, 0},
+      {"as the default chooses (whole copies here, through the calendar)", false, "", "", false, 0},
+      // The default calendar: the ring's bytes as one ring of positions, the lane in read order (copy_calendar.h).
+      {"the calendar (the default)", false, "", calendar, false, 1},
+      {"the calendar staged by the stage kernel", false, "", calendar + ",stage_dma=0", false, 1},
+      {"the calendar on the attention's stream", false, "", calendar + ",stage_ahead=0", false, -1},
+      {"the calendar in pieces of 64 KiB (copy_dma_us=1)", false, "", calendar + ",copy_dma_us=1", false, 1},
+      {"the calendar's wide chunks (copy_lead=2)", false, "", calendar + ",copy_lead=2", false, -1},
+      {"the calendar, MTP's rows", true, "mtp", calendar, false, -1},
+      {"the calendar, the block drafter's rows", true, g_block, calendar, false, -1},
+      {"the calendar, whole copies", false, "", "strata_copy_chunks=1", false, 0},
   };
   for (const auto& c : cases) {
     const Run ref = c.own_scan ? three(engine(false, "", c.options, -1).get()) : want;
@@ -1533,7 +1534,7 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
               "), the tokens of the copies on the GPU, graphs holding " + std::to_string(got.graphs.held) +
               " bytes (whole copies' " + std::to_string(whole.graphs.held) + ")");
   }
-  for (const std::string& options : {chunked, chunked + ",copy_calendar=1"}) {
+  for (const std::string& options : {chunked, calendar}) {
     // two sessions' rounds batched: each chunk copied on the batch's stream
     auto hosted = engine(false, "", options, 0);
     std::vector<int32_t> other = first;
