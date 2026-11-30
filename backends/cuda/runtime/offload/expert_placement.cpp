@@ -49,8 +49,6 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
       CK(cudaMemset(placement.counts, 0, n * sizeof(uint32_t)));
       CK(cudaMemcpy(placement.slots, placement.order.slot.data(), n * sizeof(int), cudaMemcpyHostToDevice));
       m->host_bytes += n * (2 * sizeof(int) + sizeof(uint64_t) + sizeof(uint32_t));
-      if (m->opt.expert_global && w->global_scores.try_emplace(int(n), n, 0).second)
-        m->host_bytes += n * sizeof(uint64_t);
     }
   }
   int device = 0, can_map = 0;
@@ -134,21 +132,15 @@ void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
   }
   size_t swaps = 0;
   try {
-    for (auto& [_, scores] : ws.global_scores) std::fill(scores.begin(), scores.end(), 0);
     for (auto& [_, p] : ws.placements) {
       auto& o = p.order;
       CK(cudaMemcpy(o.counts.data(), p.counts, o.counts.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
       CK(cudaMemset(p.counts, 0, o.counts.size() * sizeof(uint32_t)));
       o.observe();
-      if (m->opt.expert_global) {
-        auto& scores = ws.global_scores.at(int(o.slot.size()));
-        for (size_t e = 0; e < scores.size(); ++e) scores[e] += o.scores[e];
-      }
     }
     for (auto& [_, p] : ws.placements) {
       const int total = int(p.order.slot.size());
-      const auto& scores = m->opt.expert_global ? ws.global_scores.at(total) : p.order.scores;
-      const size_t changed = p.order.update(p.gate_up->first, scores.data(), [&](int hot, int cold) {
+      const size_t changed = p.order.update(p.gate_up->first, p.order.scores.data(), [&](int hot, int cold) {
         p.gate_up->exchange(hot, cold, total, ws.staging.bounce(0));
         p.down->exchange(hot, cold, total, ws.staging.bounce(0));
       });

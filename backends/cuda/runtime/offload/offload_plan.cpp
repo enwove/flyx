@@ -171,7 +171,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       }
     }
   }
-  std::set<int> placed, global_sizes;
+  std::set<int> placed;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
     const auto& f = d.blocks[i].moe;
@@ -183,8 +183,6 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     const size_t n = f.n_experts;
     plan.workspace_bytes = size_add(plan.workspace_bytes, n * (sizeof(int) + sizeof(uint32_t)));
     plan.pageable_bytes = size_add(plan.pageable_bytes, n * (2 * sizeof(int) + sizeof(uint64_t) + sizeof(uint32_t)));
-    if (o.expert_global && global_sizes.insert(f.n_experts).second)
-      plan.pageable_bytes = size_add(plan.pageable_bytes, n * sizeof(uint64_t));
   }
   plan.stream = estimate_stream(d, draft, o);
   plan.workspace_bytes = size_add(plan.workspace_bytes, size_add(plan.stream.ring_bytes, plan.cold.device_bytes()));

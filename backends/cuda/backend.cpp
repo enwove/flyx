@@ -284,7 +284,6 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_mapped_output", &BackendOptions::expert_mapped_output),
       flag_opt("expert_integer", &BackendOptions::expert_integer),
       flag_opt("expert_adapt", &BackendOptions::expert_adapt),
-      flag_opt("expert_global", &BackendOptions::expert_global),
       flag_opt("profile", &BackendOptions::profile),
       flag_opt("graphs", &BackendOptions::graphs),
       flag_opt("dv_conditional", &BackendOptions::dv_conditional),

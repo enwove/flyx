@@ -1235,6 +1235,13 @@ void env_aliases() {
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);
   }
+  // An ablation taken out keeps no key: the CPU path's scores pooled across layers (expert_global, 57.99% decode hits
+  // against 74.85% for each layer's own, weight-offload.md).
+  {
+    BackendOptions o;
+    std::string err;
+    require(!parse_options("expert_global=1", &o, &err) && !err.empty(), "expert_global is no longer an option");
+  }
 
   // The process environment (no lookup given: std::getenv), read again at each load.
   auto put = [](const char* name, const char* value) {
