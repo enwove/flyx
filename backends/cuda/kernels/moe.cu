@@ -336,20 +336,30 @@ __global__ void __launch_bounds__(256)
   *dst = total;
 }
 
+// Whether the GGML block (packed) path launches its 8-bit staging and its weighted sum as programmatic dependents
+// (launch_dependent).  It pays under an NVFP4 expert file's q8 rounds (q8x: f78df819, A5's K1).  Elsewhere the early
+// launches sit resident, waiting, beside the large dp4a gate|up kernels and take their SM slots: UD-Q2_K_XL's plain
+// decoding lost 0.9% (IQ2_S's one-row gate|up +2.6%), so those launches stay plain there.  Either way the same bits.
+inline bool packed_pdl(const Launch& L) { return nvfp4_rounds_of(opts(L)) == kNvfp4RoundsQ8; }
+
 // The weighted sum of a chunk's down pairs: k_moe_weighted_sum, or (option moe_q8_fast, prompt passes) its float4
-// form, the same FMAs in the same order four columns a thread.
+// form, the same FMAs in the same order four columns a thread; pdl: as a programmatic dependent (packed_pdl).
 inline void launch_weighted_sum(const float* down_buf, const float* ew, int rows, int top_k, int H, float* out,
-                                int ld_out, bool accumulate, const Launch& L) {
+                                int ld_out, bool accumulate, const Launch& L, bool pdl = true) {
   const bool vec4 = opts(L).moe_q8_fast && !L.round_rows && top_k <= kMoeRouteMaxTopK && (H & 3) == 0 &&
                     (ld_out & 3) == 0 &&
                     ((reinterpret_cast<uintptr_t>(down_buf) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
+  const int acc = int(accumulate);
   if (vec4) {
     const int H4 = H >> 2;
-    launch_dependent(k_moe_weighted_sum_vec4, dim3(ceil_div(H4, 256), rows), dim3(256), L, down_buf, ew, top_k, H4,
-                     out, ld_out >> 2, int(accumulate));
+    const dim3 grid(ceil_div(H4, 256), rows);
+    if (pdl)
+      launch_dependent(k_moe_weighted_sum_vec4, grid, dim3(256), L, down_buf, ew, top_k, H4, out, ld_out >> 2, acc);
+    else k_moe_weighted_sum_vec4<<<grid, 256, 0, L.st>>>(down_buf, ew, top_k, H4, out, ld_out >> 2, acc);
   } else {
-    launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rows), dim3(256), L, down_buf, ew, top_k, H, out,
-                     ld_out, int(accumulate));
+    const dim3 grid(ceil_div(H, 256), rows);
+    if (pdl) launch_dependent(k_moe_weighted_sum, grid, dim3(256), L, down_buf, ew, top_k, H, out, ld_out, acc);
+    else k_moe_weighted_sum<<<grid, 256, 0, L.st>>>(down_buf, ew, top_k, H, out, ld_out, acc);
   }
 }
 
@@ -1543,8 +1553,10 @@ void moe_stage_q8(const float* x, int ldx, int K, int rows, const MoeScratch& sc
   else k_moe_stage_q8<false><<<rows, 256, 0, st>>>(x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
 }
 
+// The packed path's 8-bit staging: a programmatic dependent where packed_pdl says it pays, else a plain launch.
 static void stage_q8_dependent(const float* x, int ldx, int K, int rows, const MoeScratch& sc, bool mins,
                                const Launch& L) {
+  if (!packed_pdl(L)) return moe_stage_q8(x, ldx, K, rows, sc, mins, L.st);
   if (mins) launch_dependent(k_moe_stage_q8<true>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
   else launch_dependent(k_moe_stage_q8<false>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
 }
@@ -2072,7 +2084,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt,
                                        mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), L);
       if (wrote_buf && !dispatch.defer_reduce)
-        launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L);
+        launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L, packed_pdl(L));
     }
     return;
   }
