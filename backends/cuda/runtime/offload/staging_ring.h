@@ -133,11 +133,28 @@ class StagingRing {
       pending_[index] = true;
       return slot.device;
     }
+    // A slot filled by `upload` (its device bytes, capacity and the copy stream: a projection's planes, a layer's
+    // banks), after its last reader.
+    template <class Upload>
+    uint8_t* enqueue_with(size_t index, Upload upload) {
+      auto& slot = ring_.slots_.at(index);
+      try {
+        CK(cudaStreamWaitEvent(ring_.copy_, slot.consumed));
+        upload(slot.device, slot.capacity, cudaStream_t(ring_.copy_));
+        CK(cudaEventRecord(slot.uploaded, ring_.copy_));
+      } catch (...) {
+        cudaStreamSynchronize(ring_.copy_);
+        throw;
+      }
+      pending_[index] = true;
+      return slot.device;
+    }
     void wait(size_t index) { CK(cudaStreamWaitEvent(consumer_, ring_.slots_.at(index).uploaded)); }
     void release(size_t index) {
       CK(cudaEventRecord(ring_.slots_.at(index).consumed, consumer_));
       pending_[index] = false;
     }
+    bool pending(size_t index) const { return pending_.at(index); }
 
    private:
     StagingRing& ring_;
@@ -165,6 +182,7 @@ class StagingRing {
       if (slot.consumed) cudaEventSynchronize(slot.consumed);
   }
   uint8_t* device(size_t i) const { return slots_[i].device; }
+  size_t capacity(size_t i) const { return slots_[i].capacity; }
   uint8_t* bounce(size_t i) const { return slots_[i].bounce; }
   cudaStream_t stream() const { return copy_; }
 

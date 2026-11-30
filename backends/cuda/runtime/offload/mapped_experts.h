@@ -106,6 +106,11 @@ public:
     *pages = redistributed_;
   }
   void prefill(const Pass& ps, const MoeBlock& block, const MoeScratch* sc, float* out, bool accumulate, bool fused);
+  // A layer-major pass's MoE node (plan.cpp, LayerMajor): both projections' cold pages staged to the prompt slots once
+  // for all its sub-passes, whose prefill() calls read them there; each slot is released after the last sub-pass's
+  // use (or here, at the latest).
+  void hold_prefill(const MoeBlock& block, cudaStream_t stream);
+  void release_prefill();
   void open();
   void finish_prompt(cudaStream_t stream);
   void close(const flyx_seq* seq) noexcept;
@@ -174,6 +179,11 @@ private:
   std::deque<Plane> planes_;
   std::deque<MappedExpertPair> pairs_;
   StagingRing<2> prefill_ring_;  // drains before the views or their backing are released
+  struct PrefillHold {
+    const MappedExpertPair* pair = nullptr;
+    std::unique_ptr<StagingRing<2>::Pipeline> pipe;
+    bool waited[2] = {};
+  } hold_;  // hold_prefill's
   std::map<std::pair<int, int>, Histogram> histograms_;
   uint8_t* scratch_ = nullptr;
   size_t granule_ = 0, sessions_ = 0;

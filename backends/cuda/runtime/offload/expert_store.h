@@ -24,6 +24,10 @@ struct ColdQ8 {
 struct ColdShape {
   static constexpr int chunk = FLYX_MAX_ROWS;
   size_t bank_bytes = 0, archive_bytes = 0;
+  // Option prefill_layer_major: the largest layer's cold gate|up banks (0) and down banks (1), each staged whole for
+  // all of a layer-major pass's sub-passes (hybrid_hold_prefill) in the staging ring's slot of that index.
+  size_t layer_bytes[2] = {0, 0};
+  size_t slot_bytes(int i) const { return bank_bytes ? std::max(bank_bytes, layer_bytes[i]) : 0; }
   bool bounce = false;
   size_t inputs = 0, pairs = 0, outputs = 0, activations = 0;
   void include(int hidden, int inter, int top_k) {
@@ -34,11 +38,11 @@ struct ColdShape {
     activations = std::max(activations, size_mul(count, size_t(inter)));
   }
   size_t device_bytes() const {
-    return size_add(size_mul(size_add(outputs, size_mul(2, pairs)), sizeof(float)), size_mul(2, bank_bytes));
+    return size_add(size_mul(size_add(outputs, size_mul(2, pairs)), sizeof(float)), size_add(slot_bytes(0), slot_bytes(1)));
   }
   size_t quant_bytes() const { return size_mul((inputs + 31) / 32 + (activations + 31) / 32, sizeof(ColdQ8)); }
   size_t pinned_bytes() const {
-    const size_t staging_host = bounce ? size_mul(2, bank_bytes) : archive_bytes;
+    const size_t staging_host = bounce ? size_add(slot_bytes(0), slot_bytes(1)) : archive_bytes;
     return size_add(pairs ? sizeof(uint32_t) : 0,
                     size_add(size_mul(size_add(inputs, outputs), sizeof(float)),
                              size_add(size_mul(pairs, sizeof(int)), staging_host)));
@@ -176,5 +180,11 @@ float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int co
 float cold_dot(int dtype, const uint8_t* row, const float* input, int cols);
 float cold_dot_scalar(int dtype, const uint8_t* row, const float* input, int cols);
 void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate, bool fused);
+// A layer-major pass's MoE node on the CPU path (plan.cpp, LayerMajor): the layer's cold gate|up and down banks staged
+// whole, once for all its sub-passes, whose hybrid_experts calls launch on them where they are; false where the
+// staging's slots do not hold them (then each sub-pass stages its banks).  release: after the node, the slots the last
+// sub-pass did not release.
+bool hybrid_hold_prefill(const Pass& ps, const MoeBlock& f);
+void hybrid_release_prefill(const Pass& ps, const MoeBlock& f);
 
 }  // namespace flyx::cuda

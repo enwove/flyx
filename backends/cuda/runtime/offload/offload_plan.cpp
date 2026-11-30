@@ -247,6 +247,10 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       if (o.keep_expert_archive) {
         const auto bank = ExpertBankLayout::from(layout, e, e - hot);
         plan.cold.bank_bytes = std::max(plan.cold.bank_bytes, bank.bytes(bank.count));
+        if (o.prefill_layer_major > 0) {
+          size_t& layer = plan.cold.layer_bytes[w == f.down ? 1 : 0];
+          layer = std::max(layer, bank.archive_bytes(e - hot));
+        }
         plan.cold.archive_bytes = size_add(plan.cold.archive_bytes, bank.archive_bytes(e - hot));
       }
       const size_t raw = layout.format == ExpertLayout::bf16_rows ? layout.payload_bytes() : src.t->nbytes;

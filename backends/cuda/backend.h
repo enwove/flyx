@@ -194,6 +194,9 @@ struct BackendOptions {
   bool keep_expert_archive = true;
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
+  // Layer-major prompt passes (LayerMajor): a pass of more rows runs each node of the plan over sub-passes of up to
+  // this many rows in turn, a layer's weights and an offloaded MoE's cold experts read once a pass; 0: off.
+  int prefill_layer_major = 0;
   // The CPU cold-expert path's own kernels (weight-offload.md): GGUF NVFP4 and Q8_0 on 8-bit inputs with exact integer
   // dots (cold_q8.cpp); 0 keeps the generic cold dots.  The expert_cpu_* options but expert_cpu_order are on by default:
   // they apply only where the CPU path runs.
@@ -653,6 +656,26 @@ size_t pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_
 // between them rather than only the ring's buffers' worth.
 bool copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes);
 
+// A layer-major prompt pass (option prefill_layer_major; docs/design/numerics.md, class K): a pass of more rows than
+// sub_rows runs every node of its plan over sub-passes of at most sub_rows rows in turn, each one a pass of its own
+// rows at its own positions.  A layer's weights and an offloaded MoE visit's cold experts are then read once a pass,
+// however many sub-passes it has.  A row buffer one node leaves to a later one (the residual, the AttnRes and loop
+// banks at the depths the prefill program reaches, the loop messages, the drafter's taps, the tokens) holds every row
+// of the pass, a slot of sub_rows rows a sub-pass, laid out as a pass buffer of sub_rows rows; every other row buffer
+// holds sub_rows rows, which the sub-passes share.  Every sub-pass has more than 16 rows, so every row has the bits
+// a pass of any length gives it (K).
+struct LayerMajor {
+  int sub_rows = 0;  // 0: a pass runs as one (no layer-major buffers)
+  int slots = 0;     // the sub-passes of the widest pass
+  // The AttnRes bank's, the prelude's and the loop bank's entries the prefill program keeps (layer_major_depths).
+  int res_depth = 0, prelude_depth = 0, loop_depth = 0;
+  DevParams* params = nullptr;  // a sub-pass's device parameters (P moved to its first row), `slots` of them
+};
+// The sub-passes of a layer-major pass of `rows` rows at most `sub_rows` each: as many as that takes, of nearly equal
+// rows (the first rows % subs one more), more than 16 each where rows > sub_rows >= kMinLayerMajorSubRows.
+inline int layer_major_subs(int rows, int sub_rows) { return (rows + sub_rows - 1) / sub_rows; }
+inline int layer_major_first(int rows, int subs, int j) { return int(int64_t(rows) * j / subs); }
+
 }  // namespace flyx::cuda
 
 namespace flyx::cuda { struct ColdWorkspace; struct LayerRing; }
@@ -717,6 +740,8 @@ struct flyx_bmodel : ModelAllocations {
   // (copy_ring_geometry), rather than chunks every 16 rows would copy again.
   bool wide_round = false;
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
+  // The prefill buffers' layer-major layout (option prefill_layer_major): sub_rows 0 where passes run as one.
+  flyx::cuda::LayerMajor layer_major;
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
   unsigned long long prefill_va = 0;
@@ -891,6 +916,11 @@ constexpr int kCopyPrefixSpan = 4096;
 constexpr int kCopyPlanReach = kCopyPrefixSpan + 16 + (FLYX_MAX_IN_FLIGHT + 1) * FLYX_MAX_WIDE_ROWS;
 constexpr int kMaxPrefillRows = 4096;
 constexpr int kPrefillSplits = 8;
+// A layer-major prefill pass (option prefill_layer_major): its rows at most.  Its sub-passes are kMaxPrefillRows rows
+// at most; the pass's rows cost only the buffers a node leaves to the next (LayerMajor).
+constexpr int kMaxLayerMajorRows = 65536;
+constexpr int kMinLayerMajorSubRows = 64;
+
 
 }  // namespace flyx::cuda
 
@@ -911,7 +941,9 @@ struct flyx_seq {
   std::atomic<bool> ple_failed{false};
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
-  int max_ctx = 0, cap = 0, rows_cap = 0;
+  // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the
+  // window rings; pass_cap: the rows of a prefill pass at most.
+  int max_ctx = 0, cap = 0, rows_cap = 0, pass_cap = 0;
   cudaStream_t st = nullptr;
   flyx::cuda::SideStream side{};  // a round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   // A round's expert reads ahead (moe_prefetch): a stream of its own, so they never queue before Launch::side's GEMMs.
@@ -1356,6 +1388,11 @@ struct flyx_seq {
     // (those before it the chunk before wrote, whose positions it continues in the ring); the item of the order whose
     // release its copy waits for (calendar::waits; -1: none).
     int at = -1, dma_lo = -1, wait = -1;
+    // A layer-major pass's sub-pass (LayerMajor): the position it starts at and its device parameters, which what
+    // was written before it is read up to (stage_ahead), copied ahead while an earlier sub-pass runs; -1 and null: the
+    // sequence's own (a pass of its own).
+    int pass_at = -1;
+    flyx::cuda::DevParams* pass_params = nullptr;
   };
   flyx::cuda::SideStream stage_side{};
   std::vector<cudaEvent_t> stage_ready, stage_free;  // per staging: the K/V's (k's index), then the copies'
@@ -1548,6 +1585,14 @@ struct Pass {
   // Row classes (bit 0: narrow, bit 1: wide) running whole-pair hybrid visits (gate|up + exact SiTU + down;
   // hybrid_down_round).
   uint8_t hybrid_down = 0;
+  // A layer-major pass's sub-pass (LayerMajor): its index and the pass's count; -1 and 0 for a pass of its own.
+  int sub = -1, subs = 0;
+  // A layer-major pass's multimodal rows (runner.cpp): sub-pass j's embeds are [embed_lo[j], embed_lo[j + 1]) of
+  // embeds, their rows (embed_rows) counted from the sub-pass's first row; null where the pass has none.
+  const int* embed_lo = nullptr;
+  // forward() of a layer-major pass on a session with pageable K/V ran its sub-passes one after the other and moved
+  // each one's rows to host memory itself (flush_page_prefill): the caller's flush of the pass is done.
+  bool* pages_flushed = nullptr;
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }
@@ -1610,6 +1655,13 @@ void run_batch(const BatchPass& bp);
 RowNeeds row_needs(const flyx_bmodel* m);
 int max_drafts(const Block& drafter);  // most drafts a round of this drafter can verify (0: not a drafter)
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
+// Whether the model's prefill passes may run layer-major (option prefill_layer_major, LayerMajor): no, with why, for
+// a prefill alignment above 1 (GDN's intra-pass snapshots), a bf16 residual, or blocks whose row buffers carried from
+// node to node it does not lay out (hyper-connections, PLE, MTP, EAGLE-4, DV, adapters).
+bool layer_major_takes(flyx_bmodel* m, std::string* why);
+// Sub-pass `slot` of a layer-major pass, its first row the pass's `first_row`: the prefill buffers with the ones a
+// node leaves to the next in its slot (LayerMajor).
+RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int first_row);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 63).

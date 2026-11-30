@@ -976,6 +976,21 @@ void flyx_seq::stage_begin(std::vector<StageItem> order, cudaStream_t s) {
 
 // What the item's attention reads that was written before the pass, on the stage stream.
 void flyx_seq::stage_ahead(const StageItem& x) {
+  // A layer-major pass's sub-pass reads what was written before it (the sub-passes before it included), with its own
+  // position and parameters; the copy waits for its staging's earlier reader, which comes after those sub-passes.
+  struct At {
+    flyx_seq* s;
+    int position;
+    DevParams* P;
+    ~At() {
+      s->position = position;
+      s->P = P;
+    }
+  } restore{this, position, P};
+  if (x.pass_at >= 0) {
+    position = x.pass_at;
+    P = x.pass_params;
+  }
   const KvBuf& b = kv[size_t(x.kv)];
   const int blocks = m->opt.kernels.stage_blocks;
   if (x.copy) {  // a chunk of a copy in host memory to its ring buffer (copy_calendar: its place in the ring)
