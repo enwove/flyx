@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "backends/cuda/runtime/offload/cold_driver.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/offload_plan.h"
@@ -39,7 +40,10 @@ struct ColdWorkspace {
   // A user's request has begun (request_boundary): from then on prompt passes' routes move experts.  The load's own
   // calibration passes, which differ between plain decoding and speculation, come before it and move none.
   bool user_started = false;
-  std::mutex mutex;
+  // submit_mutex: the GPU side of visits (the owner's fence, the tickets, the host-mapped buffers they fill), taken
+  // before mutex: the host side (the host buffers, placements, counters), which the driver takes for each of its
+  // visits.  A thread that computes a visit itself or touches the host buffers first drains the driver.
+  std::mutex submit_mutex, mutex;
   int *ids = nullptr, *resident_ids = nullptr, *mapped_ids = nullptr;
   float *mapped_input = nullptr, *mapped_output = nullptr;
   uint32_t *ticket = nullptr, *mapped_ticket = nullptr;
@@ -51,10 +55,16 @@ struct ColdWorkspace {
   std::vector<int> cold;
   CudaEvent ready, handoff, timer[5];
   const flyx_seq* owner_sequence = nullptr;
-  cudaStream_t owner = nullptr;  // live sequence stream, protected by mutex; cleared before sequence destruction
+  cudaStream_t owner = nullptr;  // live sequence stream, protected by submit_mutex; cleared before sequence destruction
+  // expert_cpu_driver: a split round's visits' host side on its own thread (cold_driver.h); null without the handoff.
+  std::unique_ptr<ColdDriver> driver;
   ~ColdWorkspace() {
+    driver.reset();  // every queued visit released, before the buffers it writes go
     if (ready) cudaEventSynchronize(ready);
   }
 };
+
+// The driver's visit (hybrid_moe.cpp): its cold rows, as the launching thread computes them.
+void cold_visit_host(ColdWorkspace& ws, const ColdDriver::Visit& v, double waited);
 
 }  // namespace flyx::cuda

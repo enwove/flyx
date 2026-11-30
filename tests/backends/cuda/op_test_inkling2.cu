@@ -2516,6 +2516,31 @@ void test_inkling2_moe() {
     moe_sum_slots(msc.down_buf, d_ew, R, top_k, H, d_y_direct, false, TL.st);
     expect_bits("expert bank gate/up " + label, down(d_act_unfused, size_t(R) * top_k * I), got_act_f);
     expect_bits("expert bank down " + label, down(d_y_direct, size_t(R) * H), got_y_grp);
+    // A staged prompt pass's banks (the CPU cold-expert path's streamed_prefill): each bank takes the whole pass, which
+    // the dispatcher splits into its own chunks (8 rows a chunk, room staged for 16 to 32), the deferred down pairs
+    // each at its place for the one sum.  The one GEMM's bits.  (NVFP4's vector kernels take 16 rows a call there.)
+    Launch whole_pass = TL;
+    whole_pass.pass_rows = R;
+    if (!(w_gu.q && moe_nvfp4_vec(whole_pass, R))) {
+      auto whole = msc;
+      whole.chunk_rows = 8;
+      whole.group_rows = R;
+      whole.stage_elems = size_t(16) * top_k * I;
+      CK(cudaMemset(d_act_unfused, 0, size_t(R) * top_k * I * sizeof(float)));
+      CK(cudaMemset(whole.down_buf, 0, size_t(R) * top_k * H * sizeof(float)));
+      for (int at = 0; at < E; at += 3) {
+        const int count = std::min(3, E - at);
+        moe_bank_gate_up(d_x, H, slice_bank(w_gu, at, count, H), d_eidx, R, top_k, I, H, beta, lb, true,
+                         d_act_unfused, I, &whole, whole_pass, false, nullptr, {at, count});
+        moe_bank_down(d_act_fused, I, slice_bank(w_dn, at, count, I), d_eidx, d_ew, R, top_k, H, I, d_y_direct, H,
+                      false, &whole, whole_pass, nullptr, 0, {{at, count}, true});
+      }
+      moe_sum_slots(whole.down_buf, d_ew, R, top_k, H, d_y_direct, false, TL.st);
+      expect_bits("expert banks over a whole 37-row pass, chunked by the dispatcher: gate/up " + label,
+                  down(d_act_unfused, size_t(R) * top_k * I), got_act_f);
+      expect_bits("expert banks over a whole 37-row pass, chunked by the dispatcher: down " + label,
+                  down(d_y_direct, size_t(R) * H), got_y_grp);
+    }
     const int rr = 19;
     float* d_act_1 = dev<float>(size_t(top_k) * I);
     float* d_y_1 = dev<float>(size_t(H));
