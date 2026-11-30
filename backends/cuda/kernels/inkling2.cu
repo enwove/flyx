@@ -1584,6 +1584,14 @@ constexpr size_t rel_flash_smem(int d_rel, bool rb_stage = false) {
          (rb_stage ? size_t(64 + rel_flash_kt<HD>() - 1) * kRelRbLd * sizeof(float) : 0);
 }
 
+// Option attn_kv_prefetch (FP8 caches): a key tile's FP8 rows and scales, read into registers while the tile before it
+// is computed (thread tid holds the tile's 8-value pieces tid, tid + 128, ...; zeros where the key is out of range).
+template <int PER>
+struct RelKvRegs {
+  uint2 k[PER], v[PER];
+  float ks[PER], vs[PER];
+};
+
 template <int NT>
 __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh, int h, int wrow0, int rows, int g,
                                                 int t, float (&o)[NT][4], float (&m)[2], float (&l)[2]) {
@@ -1620,7 +1628,7 @@ __global__ void __launch_bounds__(128)
                         const float* __restrict__ gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
                         int window, int rows, float scale, const DevParams* P, int pos_add, int k_lo, int k_hi,
                         int first_win, int last_win, float* __restrict__ state, Out out, int ld_out,
-                        int rb_stage) {
+                        int rb_stage, int kv_prefetch) {
   pdl_trigger();
   constexpr int KT = rel_flash_kt<HD>(), LD = HD + 8, NT = HD / 8, ST = KT / 8;
   constexpr float kLog2e = 1.4426950408889634f;
@@ -1678,9 +1686,50 @@ __global__ void __launch_bounds__(128)
   const bool stage_rb = rb_stage && rb_aligned16;
   float* RBs = Rs + size_t(64) * rs_ld;
 
+  // kv_prefetch: the FP8 tile's loads for k0 + KT go out before tile k0 is computed, and are converted and stored at
+  // the top of their own turn, as the direct loads below convert them (an out-of-range key reads as zeros either way).
+  constexpr int kPieces = KT * HD / 8, kPer = (kPieces + 127) / 128;
+  RelKvRegs<kPer> nx;
+  auto fetch_kv = [&](int kn) {
+#pragma unroll
+    for (int u = 0; u < kPer; ++u) {
+      const int i = tid + u * 128, r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = kn + r;
+      nx.k[u] = nx.v[u] = make_uint2(0, 0);
+      nx.ks[u] = nx.vs[u] = 0.f;
+      if (i < kPieces && pos >= w_first && pos < kwin) {
+        const int cell = kv.slot_of(pos);
+        const size_t at = (size_t(cell) * nkv + kvh) * HD + c;
+        nx.k[u] = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(kv.k) + at);
+        nx.v[u] = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(kv.v) + at);
+        nx.ks[u] = kv.kscales(cell)[size_t(cell) * nkv + kvh];
+        nx.vs[u] = kv.vscales(cell)[size_t(cell) * nkv + kvh];
+      }
+    }
+  };
+  if (FP8 && kv_prefetch && kstart < kwin) fetch_kv(kstart);
+
   for (int k0 = kstart; k0 < kwin; k0 += KT) {
     __syncthreads();
-    if constexpr (FP8) {
+    if (FP8 && kv_prefetch) {
+#pragma unroll
+      for (int u = 0; u < kPer; ++u) {
+        const int i = tid + u * 128, r = i / (HD / 8), c = 8 * (i % (HD / 8));
+        if (i >= kPieces) break;
+        float kf[8], vf[8];
+        e4m3x4_to_float(nx.k[u].x, kf);
+        e4m3x4_to_float(nx.k[u].y, kf + 4);
+        e4m3x4_to_float(nx.v[u].x, vf);
+        e4m3x4_to_float(nx.v[u].y, vf + 4);
+        const float ksc = nx.ks[u], vsc = nx.vs[u];
+        *reinterpret_cast<uint4*>(&Ks[r][c]) =
+            make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
+                       pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
+        *reinterpret_cast<uint4*>(&Vs[r][c]) =
+            make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
+                       pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+      }
+      if (k0 + KT < kwin) fetch_kv(k0 + KT);
+    } else if constexpr (FP8) {
       for (int i = tid; i < KT * HD / 8; i += 128) {
         const int r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = k0 + r;
         uint4 kb = make_uint4(0, 0, 0, 0), vb = kb;
@@ -2554,6 +2603,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                       const RelWindow& win) {
   if (d_rel > 64) return false;
   const bool rb_stage = opts(L).attn_rb_stage && d_rel == 16;
+  const bool kv_prefetch = FP8 && opts(L).attn_kv_prefetch;
   const size_t smem = rel_flash_smem<HD>(d_rel, rb_stage);
   static const bool ready = set_dynamic_smem(k_rel_flash_prefill<HD, FP8>, rel_flash_smem<HD>(64, true));
   (void)ready;
@@ -2565,7 +2615,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                                            : Out{nullptr, nullptr, nullptr};
   k_rel_flash_prefill<HD, FP8><<<dim3(nh, ceil_div(rows, 64)), 128, smem, L.st>>>(
       q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
-      k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(rb_stage));
+      k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(rb_stage), int(kv_prefetch));
   return true;
 }
 

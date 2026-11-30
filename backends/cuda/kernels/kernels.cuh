@@ -228,6 +228,7 @@ struct KernelOptions {
   bool prefill_proj_fuse = false;  // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
   bool attn_rb_stage = false;      // relative attention's prefill: a key tile's bias rows staged in shared memory
+  bool attn_kv_prefetch = false;   // ... FP8 caches: the next key tile's rows read during this tile's compute
 };
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
 // GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the
