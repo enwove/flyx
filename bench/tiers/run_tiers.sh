@@ -27,12 +27,14 @@
 # fixed copies so that runs at different commits compare), the first --start tokens prefilled and the next
 # $KL_TOKENS teacher forced.
 #
-# Fit: a card of V GiB with VRAM_OTHERS GiB held by the system and other programs (Windows' desktop, a browser) is
-# this GPU with --vram-reserve holding back the rest; a machine of R GiB of RAM gives flyx half of it for K/V
-# (--kv-ram R/2, the other half for other programs). Each load is `flyx run --ctx max` with a short prompt: the context
-# the model gets, how much of it stays on the GPU, and whether flyx had to drop or shrink the drafter ("adjusted load")
-# are read from its log. Speed is the speed phase's: a short prompt decodes the same whatever context is reserved.
-# The GPU must be at least the largest card, the machine's free RAM at least half the largest RAM size.
+# Fit: a card of V GB (as sold; card_mib gives the memory.total of the smallest common card of that size) with
+# VRAM_OTHERS GiB held by the system and other programs (Windows' desktop, a browser) is this GPU with --vram-reserve
+# holding back the rest; a machine of R GiB of RAM gives flyx half of it for K/V (--kv-ram R/2, the other half for
+# other programs). Each load is `flyx run --ctx max` with a short prompt: the context the model gets, how much of it
+# stays on the GPU, and whether flyx dropped the drafter or kept it with 4-bit layers to fit are read from its log.
+# Speed is the speed phase's: a short prompt decodes the same whatever context is reserved. The GPU must be at least
+# the largest card, the machine's free RAM at least half the largest RAM size. table offers two tiers per card, ranked
+# at RANK_RAM: the best KL that gets MIN_CTX tokens, and the best KL that gets the model's own context.
 #
 # speed and kl may run on two machines (an unquantized 27B is 55 GB, more than most timing GPUs hold): copy both
 # machines' $OUT into one directory (speed/, sizes.tsv, mismatches.txt, kl/) and run the table phase there.
@@ -49,10 +51,20 @@ shift 2
 FLYX_SRC=${FLYX_SRC:-$(cd "$HERE/../.." && pwd)}
 KL_TEXTS=("$HERE/texts/code.txt" "$HERE/texts/en.txt" "$FLYX_SRC/bench/quality/texts/zh.txt")
 ONEOFF=()
-VRAM_SIZES=(8 12 16 20 24 32)  # GiB: the cards to fit (the configuration may set its own)
+VRAM_SIZES=(8 12 16 20 24 32)  # GB as sold: the cards to fit (the configuration may set its own)
 RAM_SIZES=(16 32 48 64)        # GiB of the machine's RAM
+RANK_RAM=32                    # the RAM size (one of RAM_SIZES) the tiers offered for a card are ranked at
+MIN_CTX=32768                  # the fewest tokens of context a tier offered for a card gets
 VRAM_OTHERS=2.5                # GiB of a card the system and other programs hold
 MAX_KL=                        # the most KL a recommended tier may have (none: any)
+# card_mib V: nvidia-smi's memory.total of the smallest NVIDIA card of V GB (RTX 5060, 5070, 5070 Ti / 5080, RTX A4500,
+# 4090, 5090); a size not listed is V GiB.
+card_mib() {
+  case $1 in
+    8) echo 8151 ;; 12) echo 12227 ;; 16) echo 16303 ;; 20) echo 20470 ;; 24) echo 24564 ;; 32) echo 32607 ;;
+    *) echo $(($1 * 1024)) ;;
+  esac
+}
 source "$CONFIG"
 BIN=${BIN:-$FLYX_SRC/build/bin}
 MODELS=${MODELS:-$HOME/models}
@@ -285,8 +297,8 @@ fit() {
       for v in "${VRAM_SIZES[@]}"; do
         used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)  # MiB, before the load
         # GB (10^9 bytes, what --vram-reserve takes) of this GPU's free memory beyond what the card leaves flyx
-        reserve=$(awk -v t="$total" -v u="$used" -v v="$v" -v o="$VRAM_OTHERS" \
-          'BEGIN { r = (t - u - (v - o) * 1024) * 1048576 / 1e9; printf "%.2f", r }')
+        reserve=$(awk -v t="$total" -v u="$used" -v m="$(card_mib "$v")" -v o="$VRAM_OTHERS" \
+          'BEGIN { r = (t - u - (m - o * 1024)) * 1048576 / 1e9; printf "%.2f", r }')
         if awk -v r="$reserve" 'BEGIN { exit !(r < 0) }'; then
           echo "$tier $d ${v}G: larger than this GPU's free memory, skipped" | tee -a "$dir/failures.txt"
           continue
@@ -324,7 +336,8 @@ case $PHASE in
       done
       echo
       python3 "$HERE/tiers_table.py" --fit "$OUT" --cards "${VRAM_SIZES[*]}" --ram "${RAM_SIZES[*]}" \
-        ${MAX_KL:+--max-kl "$MAX_KL"} --choosers "$choosers" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"
+        --rank-ram "$RANK_RAM" --min-ctx "$MIN_CTX" ${MAX_KL:+--max-kl "$MAX_KL"} --choosers "$choosers" \
+        "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"
     fi ;;
   fit) fit ;;
   pack) pack "$@" ;;

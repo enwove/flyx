@@ -2,8 +2,10 @@
 """bench/tiers/tiers_table.py on an output directory made up here: the table's medians and geometric mean, a drafter
 whose text differed from plain decoding excluded from the best, a workload that timed no decode (0.0 tok/s) failed
 and not a crash, and --recommended's JSON for a measured drafter (refused for a mismatched or unmeasured one); --fit's
-choice per card and RAM size: the longest context first, then the fastest, a tie the lower KL's, a load flyx adjusted,
-a chooser and a tier above --max-kl no candidates, a card larger than the GPU not measured.
+two tiers per card: the lowest KL above --min-ctx and the lowest KL that gets the model's own context (one row when
+they are one tier), a tier's drafter the longest context then the fastest, a drafter flyx kept in 4 bits a candidate
+and one it dropped, plain decoding, a chooser or a tier above --max-kl none, a card larger than the GPU not
+measured.
 
     python tests/bench/tiers/tiers_table_test.py
 """
@@ -101,19 +103,24 @@ with tempfile.TemporaryDirectory() as out:
 
 
 
-def fit_load(out, card, ram, tier, drafter, ctx, gpu=None, adjusted=False):
+def fit_load(out, card, ram, tier, drafter, ctx, gpu=None, nvfp4=False, dropped=False):
     d = os.path.join(out, "fit", f"{card}G.{ram}G")
-    log = f"flyx: --ctx max: context {ctx} tokens, the longest the GPU and host memory hold (the model's own: 262144)\n"
+    log = (f"flyx: --ctx max: context {ctx} tokens, the model's own\n" if ctx == 262144 else
+           f"flyx: --ctx max: context {ctx} tokens, the longest the GPU and host memory hold "
+           "(the model's own: 262144)\n")
     if gpu is not None:
         log = (f"flyx: context {ctx} tokens: K/V of the first {gpu} on the GPU, the rest in host memory, read over the "
                "bus once a conversation passes it\n") + log
-    if adjusted:
-        log += "flyx: adjusted load for available VRAM:\nflyx:   - drafter weights q8\n"
+    if nvfp4 or dropped:
+        log += "flyx: adjusted load for available VRAM:\n"
+        log += ("flyx:   - Speculative drafter (df) skipped due to tight VRAM; running plain decoding\n" if dropped
+                else "flyx:   - DFlash2 drafter weights quantized to NVFP4 (4-bit) to save VRAM\n")
     write(os.path.join(d, f"{tier}.{drafter}.err"), log + report(1.0))
     write(os.path.join(d, f"{tier}.{drafter}.ok"), "")
 
 
 with tempfile.TemporaryDirectory() as out:
+    # A: the better tier (KL 0.01), B the smaller one (KL 0.05); auto is a chooser
     speeds = {("A", "plain"): 100, ("A", "df"): 340, ("A", "mtp"): 300, ("A", "auto"): 400,
               ("B", "plain"): 110, ("B", "df"): 345, ("B", "mtp"): 310, ("B", "auto"): 400}
     for (t, d), v in speeds.items():
@@ -122,38 +129,58 @@ with tempfile.TemporaryDirectory() as out:
     for t, kl in (("A", "0.0100"), ("B", "0.0500")):
         write(os.path.join(out, "kl", f"{t}.txt"), f"all  3072 positions  KL mean {kl}  p90 0.1  p99 0.2  same top-1"
               "  95.00%  ppl 4.1 (ref 4.1)\n")
-    long = 262144
-    for t in "AB":
-        for d in ("df", "mtp", "auto"):
-            fit_load(out, 16, 32, t, d, long, 50000, adjusted=(t, d) == ("A", "df"))
-            fit_load(out, 24, 32, t, d, long)
-    fit_load(out, 12, 32, "A", "plain", 131072)
-    fit_load(out, 12, 32, "B", "mtp", 100000)
-    fit_load(out, 12, 32, "B", "auto", 140000)
+    own = 262144
+    for t in "AB":  # 24 GB: everything gets the model's own context
+        for d in ("plain", "df", "mtp", "auto"):
+            fit_load(out, 24, 32, t, d, own)
+    # 16 GB: A's longest is plain (130K, the reference: no candidate), then MTP (120K; DFlash2 in 4 bits 91K); B gets
+    # all of it
+    fit_load(out, 16, 32, "A", "plain", 131072, 2048)
+    fit_load(out, 16, 32, "A", "df", 91136, 2048, nvfp4=True)
+    fit_load(out, 16, 32, "A", "mtp", 122880, 2048)
+    for d in ("plain", "df", "mtp"):
+        fit_load(out, 16, 32, "B", d, own, 2048, nvfp4=d == "df")
+        fit_load(out, 16, 16, "B", d, 204800, 2048, nvfp4=d == "df")
+    # 12 GB: A's DFlash2 dropped and its MTP below --min-ctx; B's MTP 100K
+    fit_load(out, 12, 32, "A", "df", own, dropped=True)
+    fit_load(out, 12, 32, "A", "mtp", 20480)
+    fit_load(out, 12, 32, "B", "mtp", 102400)
     os.makedirs(os.path.join(out, "fit", "8G.32G"))  # measured: nothing loaded
 
     def picks(*extra):
-        code, text, _ = run("--fit", out, "--cards", "8 12 16 24 32", "--ram", "32", *extra, "--choosers", "auto",
-                            "A", "B", "--", "plain", "df", "mtp", "auto")
+        code, text, _ = run("--fit", out, "--cards", "8 12 16 24 32", "--ram", "16 32", "--rank-ram", "32", *extra,
+                            "--choosers", "auto", "A", "B", "--", "plain", "df", "mtp", "auto")
         rows = {}
         for line in text.splitlines():
             f = [x.strip() for x in line.strip("|").split("|")]
-            if len(f) == 9 and f[0].isdigit():
-                rows[int(f[0])] = f
+            if len(f) == 8 and f[0].isdigit():
+                rows.setdefault(int(f[0]), []).append(f)
         return code, rows, text
 
     code, rows, text = picks()
     check(code == 0, "fit: runs", (code, text))
-    check(rows.get(16, [])[2:4] == ["B", "df"], "fit: the fastest of the longest context, not the adjusted load or "
-          "the chooser", rows.get(16))
-    check(rows.get(16, [])[4:6] == ["256K", "49K"], "fit: its context and its part on the GPU", rows.get(16))
-    check(rows.get(24, [])[2:4] == ["A", "df"], "fit: a speed within 2% a tie, the lower KL's", rows.get(24))
-    check(rows.get(12, [])[2:4] == ["A", "plain"], "fit: the longest context first, then speed", rows.get(12))
-    check(rows.get(8, [""] * 9)[8] == "nothing loads as asked", "fit: a card where nothing loads", rows.get(8))
-    check("not measured" in rows.get(32, [""] * 9)[8], "fit: a card larger than the GPU is not measured", rows.get(32))
-    check("| 16 | A | df | 256K (49K) adjusted |" in text and "| 16 | A | auto (chooser) |" in text,
-          "fit: every load, adjusted and choosers marked", text)
+    check([r[1:4] for r in rows.get(24, [])] == [["both", "A", "df"]],
+          "fit: one row when the quality tier gets the model's own context; of equal contexts the fastest drafter",
+          rows.get(24))
+    check([r[1:4] for r in rows.get(16, [])] == [["quality", "A", "mtp"], ["long context", "B", "df"]],
+          "fit: quality the lowest KL, long context the lowest KL that gets 256K; a tier's longest-context drafter "
+          "(not plain decoding), a 4-bit drafter a candidate", rows.get(16))
+    check(rows.get(16, [[]] * 2)[1][4:6] == ["200K", "256K (2K on the GPU) nvfp4"],
+          "fit: the context at every RAM size, the ranked one's GPU part", rows.get(16))
+    check([r[1:4] for r in rows.get(12, [])] == [["quality", "B", "mtp"], ["long context", "-", "-"]],
+          "fit: a dropped drafter and a tier below --min-ctx no candidates; no tier gets 256K", rows.get(12))
+    check("nothing gets 32K" in rows.get(8, [[""] * 8])[0][7], "fit: a card where nothing loads", rows.get(8))
+    check("not measured" in rows.get(32, [[""] * 8])[0][7], "fit: a card larger than the GPU is not measured",
+          rows.get(32))
+    check("| 16 | A | df | no | 89K (2K) nvfp4 |" in text and "| 12 | A | df | no | 256K (256K) dropped |" in text
+          and "| 16 | A | auto (chooser) |" in text and "| 16 | A | plain (plain decoding) |" in text,
+          "fit: every load, 4-bit and dropped drafters, plain decoding and choosers marked",
+          text)
     code, rows, _ = picks("--max-kl", "0.02")
-    check(rows.get(16, [])[2:4] == ["A", "mtp"], "fit: --max-kl leaves out the tier above it", rows.get(16))
+    check([r[1:4] for r in rows.get(16, [])] == [["quality", "A", "mtp"], ["long context", "-", "-"]],
+          "fit: --max-kl leaves out the tier above it", rows.get(16))
+    code, rows, _ = picks("--min-ctx", "200000")
+    check([r[1:4] for r in rows.get(16, [])] == [["both", "B", "df"]], "fit: --min-ctx raises the floor",
+          rows.get(16))
 
 sys.exit(finish("tiers_table_test"))

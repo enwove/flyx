@@ -1,6 +1,6 @@
 ---
 name: flyx-tiers
-description: Measure one model's quantization tiers (GGUF files from the Hub) against its speculative drafters in flyx (decode speed, size, VRAM, KL against the unquantized model, drafted text equal to plain decoding) recommend which tiers to ship and which drafter each one drafts with, choose for every graphics card size (VRAM, and the machine's RAM) the tier, drafter and context it runs, then pack those tiers into .flyx files. Use when asked to pick, compare, benchmark or re-measure a model's quantization tiers or drafters, to say what runs best on a given card, or to choose what flyx should ship for a model.
+description: Measure one model's quantization tiers (GGUF files from the Hub) against its speculative drafters in flyx (decode speed, size, VRAM, KL against the unquantized model, drafted text equal to plain decoding) recommend which tiers to ship and which drafter each one drafts with, choose for every graphics card size two tiers to offer (best quality with 32K of context, best quality with the full context), their drafters and their context at each RAM size, then pack those tiers into .flyx files. Use when asked to pick, compare, benchmark or re-measure a model's quantization tiers or drafters, to say what runs best on a given card, or to choose what flyx should ship for a model.
 ---
 
 Follow `bench/tiers/README.md`: the procedure, step by step (candidates, machines, the commands, the checks before
