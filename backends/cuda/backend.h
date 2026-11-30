@@ -116,12 +116,14 @@ inline void destroy_side(SideStream& s) {
 //                         splits at a time (1 to 64, a power of two; 1: whole copies, as many buffers as
 //                         strata_copy_slots); default 0: 16 chunks where the ring is what keeps copies on the GPU
 //                         (copy_ring_buys), whole copies elsewhere
-//   copy_calendar=1       the copy ring's bytes as one ring of positions (runtime/copy_calendar.h): a pass's chunks
-//                         placed first-in first-out in read order, as many in flight as the bytes hold, each waiting
-//                         for the last item that wrote its positions; the stage lane (copies and stage_dma's
-//                         windows) started strictly in read order; its copies in pieces of copy_dma_us=N
-//                         microseconds of the lane's measured rate (150; 0: whole); copy_lead=N: chunks of up to
-//                         a ring's Nth (0: a fixed buffer's, as without it); the same bits
+//   copy_calendar=0       the copy ring as fixed buffers, the stage lane starting each staging's first copy at
+//                         once, its copies whole (as before the calendar).  The default (1): the copy ring's bytes as
+//                         one ring of positions (runtime/copy_calendar.h): a pass's chunks placed first-in first-out
+//                         in read order, as many in flight as the bytes hold, each waiting for the last item that
+//                         wrote its positions; the stage lane (copies and stage_dma's windows) started strictly in
+//                         read order; its copies in pieces of copy_dma_us=N microseconds of the lane's measured rate
+//                         (150; 0: whole); copy_lead=N: chunks of up to a ring's Nth (0: a fixed buffer's); the same
+//                         bits either way
 //   strata_compact=1       remove the structural padding from hosted 256d three-bit Strata copies
 //   mtp_window=N          past 8 N positions of context, the MTP layer's draft steps read its last N positions
 //                         exactly (4096; 0: its whole cache on the device, every position exact) and the others
@@ -195,10 +197,10 @@ struct BackendOptions {
   int wide = 0;                  // wide=auto (0: wide lookup rounds where the GPU has room, open_model), 0 (1), 1 (2)
   int strata_copy_slots = 2;
   int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
-  // copy_calendar=1: the copy ring as one ring of positions, the stage lane in read order (runtime/tiers.cpp);
-  // copy_lead=N: a chunk of up to a ring's Nth (0: of a fixed buffer's positions); copy_dma_us=N: the lane's copies
-  // in pieces of what it moves in N microseconds (0: whole).
-  bool copy_calendar = false;
+  // copy_calendar (default on; 0: the fixed buffers): the copy ring as one ring of positions, the stage lane in read
+  // order (runtime/tiers.cpp); copy_lead=N: a chunk of up to a ring's Nth (0: of a fixed buffer's positions);
+  // copy_dma_us=N: the lane's copies in pieces of what it moves in N microseconds (0: whole).
+  bool copy_calendar = true;
   int copy_lead = 0, copy_dma_us = 150;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
   // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
