@@ -731,11 +731,11 @@ struct PageGatherCtx {
   const uint8_t* v_page = nullptr;
   const float* ks_page = nullptr;
   const float* vs_page = nullptr;
-  // Shared per-session mapped pinned staging (host and device views of the same allocation).
+  // Requests and bounce buffers have host and device views of the same mapped pinned allocation.
   PageGatherReq* req_host = nullptr;
   PageGatherReq* req_dev = nullptr;
   int32_t* miss_count_host = nullptr;
-  int32_t* miss_count_dev = nullptr;
+  int32_t* miss_count_dev = nullptr; // device counter copied to miss_count_host before the gather callback
   int32_t* miss_map = nullptr;       // device buffer [FLYX_MAX_ROWS][nkv][sel_stride]: bounce index or -1
   uint8_t* bounce_kv_host = nullptr;
   uint8_t* bounce_kv_dev = nullptr;

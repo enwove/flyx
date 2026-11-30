@@ -542,9 +542,18 @@ flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMA
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.py LABELS tools smoke)
-find_program(FLYX_POWERSHELL NAMES powershell pwsh)
-if(FLYX_POWERSHELL)
-  flyx_add_py_test(release_zip ${CMAKE_CURRENT_SOURCE_DIR}/tools/release_zip_test.py ARGS ${FLYX_POWERSHELL} LABELS tools)
+# The release ZIP, made by the first PowerShell found (Windows PowerShell, which packaging/package_windows.ps1 runs in),
+# expands with the Expand-Archive of each one installed.
+set(FLYX_POWERSHELLS)
+foreach(shell powershell pwsh)
+  find_program(FLYX_POWERSHELL_${shell} NAMES ${shell})
+  if(FLYX_POWERSHELL_${shell})
+    list(APPEND FLYX_POWERSHELLS ${FLYX_POWERSHELL_${shell}})
+  endif()
+endforeach()
+if(FLYX_POWERSHELLS)
+  flyx_add_py_test(release_zip ${CMAKE_CURRENT_SOURCE_DIR}/tools/release_zip_test.py ARGS ${FLYX_POWERSHELLS}
+                   LABELS tools)
 endif()
 flyx_add_py_test(agent_replay ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/agent_replay_test.py)
 flyx_add_py_test(trace_layer_roles ${CMAKE_CURRENT_SOURCE_DIR}/bench/trace/layer_roles_test.py)
