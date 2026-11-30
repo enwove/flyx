@@ -4099,18 +4099,23 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
   }
   int k = 0;
   std::string err;
-  {  // The K/V cache the caller does not choose: binary16 on a Llama (FP8 moves its next tokens visibly) and where the
-     // device has room for it (Engine::roomy_for_kv16), else FP8
+  {  // The K/V cache the caller does not choose: binary16 on a Llama (FP8 moves its next tokens visibly), on a gpt-oss
+     // (models/gpt_oss: until a real model's measures say FP8 costs nothing) and where the device has room for it
+     // (Engine::roomy: 32 GB left after the weights), else FP8
     EngineOptions o;
     o.backend = backend;
     o.max_ctx = 512;
     o.speculative = false;
     Engine e;
     check(e.load(model, o, &err), "default K/V cache: load: " + err);
-    const bool llama = e.model_file().arch() == "llama", roomy = e.roomy();
-    check(e.options().kv == (llama || roomy ? FLYX_KV_16 : FLYX_KV_FP8),
+    const std::string arch = e.model_file().arch();
+    const bool llama = arch == "llama", oss = arch == "gpt-oss", roomy = e.roomy();
+    check(e.options().kv == (llama || oss || roomy ? FLYX_KV_16 : FLYX_KV_FP8),
           std::string("default K/V cache: ") +
-              (llama ? "binary16 on a Llama" : roomy ? "binary16 with room" : "FP8 on a Qwen3"));
+              (llama   ? "binary16 on a Llama"
+               : oss   ? "binary16 on a gpt-oss"
+               : roomy ? "binary16 with room"
+                       : "FP8 on a Qwen3"));
   }
   // A file held to its own plain decoding is held to it after a prompt's pass of more than 16 rows too, but where its
   // golden file says its passes round apart from its rounds ("own_through_passes": false: the tiny gpt-oss, whose

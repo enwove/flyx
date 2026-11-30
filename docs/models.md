@@ -61,7 +61,7 @@ Every n-gram table placement (`--ple auto|gpu|host|disk|hybrid`) reads a table f
 | GGML blocks (GGUF `Q*`, `IQ*`, `MXFP4`) | `q8`: 8 bits with a scale per 32 (llama.cpp's `q8_1`) | `exact`: binary16 over a row's power-of-two scale |
 | `NVFP4` matrices (ModelOpt `.flyx`, GGML `NVFP4`) | `nvfp4/bf16` on GPUs with FP4 tensor cores unless the file declares bf16; else bf16 | `nvfp4/bf16` whatever the file declares; `exact`: bf16 |
 | `NVFP4` MoE experts (3D) | prefill two FP4 terms an input on sm_120 (CUDA option `moe_nvfp4`), else bf16; decode bf16, `q8` on an NVFP4 expert file (every routed expert GGUF `NVFP4` or `Q8_0`; `moe_nvfp4_rounds`) | — |
-| `MXFP4` MoE experts (gpt-oss) | `q8` (llama.cpp's) | `bf16` (vLLM's, Marlin); `mxfp8`: e4m3 with a power-of-two scale per 32 (SGLang's, FlashInfer CUTLASS; sm_120); `mxfp8/q8` |
+| `MXFP4` MoE experts (gpt-oss) | `q8` (llama.cpp's) | `bf16` (vLLM's, Marlin); `mxfp8`: e4m3 with a power-of-two scale per 32 (SGLang's, FlashInfer CUTLASS; sm_120); `mxfp8/q8` (its prefill's `mxfp8`: sm_120) |
 
 A row gets the same bits in a round of any width (so speculation never changes the output) and in a prefill pass of more than 16 rows whatever its length (so a reused prompt prefix continues as a fresh prefill does where the passes past it are longer than 16 rows; a pass of 16 rows or fewer computes as a round: [contract K](design/numerics.md#bits-that-must-agree)); prefill and rounds agree within float32 sums, or within their inputs' rounding where they differ (`nvfp4/bf16`, `mxfp8/q8`).
 
@@ -69,7 +69,7 @@ A row gets the same bits in a round of any width (so speculation never changes t
 
 Beside the linears:
 
-- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) where under 32 GB of GPU memory remain after the weights (their size in the file), binary16 above that and on Llama models.
+- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) where under 32 GB of GPU memory remain after the weights (their size in the file), binary16 above that and on Llama and gpt-oss models.
 - **Residual stream:** float32; bf16 in prefill passes of stacks whose every residual add is a W4A4 GEMM.
 - **GDN recurrence:** chunked prefill with bf16 products on sm_86, 89, 120 and 121; float32 elsewhere and in rounds.
 - **LoRA adapters:** bf16 weights, float32 inputs and sums.
@@ -80,9 +80,10 @@ By model:
 | Model | Files | Unset | `--activations` |
 |---|---|---|---|
 | Qwen3.5 / Qwen3.8, Qwen3 | GGUF; `.flyx` `BF16` or `NVFP4` | GGUF `q8`; `NVFP4` files `nvfp4/bf16` (Blackwell) | `exact`, `nvfp4/bf16` |
+| Qwen4Exp (Qwen3.8-Flash-Coder, Flash-Next, Qwen4) | GGUF | `q8`; its Hyper-Connection projections as `BF16`, `F16` above (`hc_quant=1`: `Q8_0`, `q8`); binary16 K/V | `exact`, `nvfp4/bf16` |
 | Llama (MiniCPM5-1B) | `.flyx` `BF16` or `NVFP4` | as Qwen3's `.flyx`; binary16 K/V | `exact`, `nvfp4/bf16` |
-| Inkling-2 | GGUF | `q8`; its `F32` matrices and `NVFP4` experts as above | `exact` |
-| gpt-oss | GGUF (`MXFP4` experts) | `q8` | `bf16`, `mxfp8`, `mxfp8/q8`, `exact` |
+| Inkling-2 | GGUF (GGML blocks, GGML `NVFP4`) | GGML blocks `q8`; `NVFP4` experts (3D) as above; other `NVFP4` matrices `nvfp4/bf16` (Blackwell); its `F32` matrices as above | `exact`, `nvfp4/bf16` |
+| gpt-oss | GGUF (`MXFP4` experts) | `q8`; binary16 K/V | `bf16`, `mxfp8`, `mxfp8/q8`, `exact` |
 
 ---
 

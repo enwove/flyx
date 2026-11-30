@@ -65,8 +65,8 @@ typedef struct {
   int32_t prefill_chunk;    /* prompt rows per prefill pass; 0 = by the device memory the weights leave and the
                                model's sparse MoE blocks of MXFP4 experts (1024 to 8192) */
   int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: binary16 where 32 GB of GPU memory are left after
-                               the weights or on Llama models, else FP8), FLYX_KV_FP8 (e4m3, a scale per position
-                               and head: half the memory) or FLYX_KV_16 (binary16, llama.cpp's) */
+                               the weights or on Llama and gpt-oss models, else FP8), FLYX_KV_FP8 (e4m3, a scale per
+                               position and head: half the memory) or FLYX_KV_16 (binary16, llama.cpp's) */
   const char* backend_options; /* "key=value,..." for the backend (see its documentation); NULL = none */
   const char* activations;  /* PREFILL[/DECODE], the inputs of prefill passes then of rounds (DECODE = PREFILL where
                                left out); NULL = as each weight's file has it. "q8": GGML blocks in 8 bits (their
