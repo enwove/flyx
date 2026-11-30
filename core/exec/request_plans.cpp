@@ -361,6 +361,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   }
   flyx_residency_cost cost{};
   int moved_to = before_experts;
+  bool lease_short = false;  // the weights' lease found no room for what the pages took (a move then undoes)
   auto set_residency = [&](int experts, flyx_residency_cost* c) {
     flyx_memory_info before{}, after{};
     api_->memory(bm_, &before);
@@ -369,8 +370,10 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     // The weights' lease and the sessions' room follow the pages; the K/V's host budget gives the pinned pages theirs.
     if (after.weights != before.weights) {
       std::string why;
-      if (!ledger_.resize(&budget_.weights, budget_.weights.bytes() + after.weights - before.weights, &why))
+      if (!ledger_.resize(&budget_.weights, budget_.weights.bytes() + after.weights - before.weights, &why)) {
         log::warn("flyx: the weights' lease after a residency change: %s", why.c_str());
+        lease_short = after.weights > before.weights;
+      }
       if (after.weights > before.weights) {
         const uint64_t more = after.weights - before.weights;
         budget_.sessions_room -= std::min(budget_.sessions_room, more);
@@ -392,7 +395,11 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   bool residency_ok = true;
   if (target.experts != before_experts) {
     const int rc = set_residency(target.experts, &cost);
-    residency_ok = rc == 0;
+    residency_ok = rc == 0 && !lease_short;
+    if (rc == 0 && lease_short) {
+      moved_to = target.experts;  // moved, so undone from there
+      residency_note = "; the weights' lease found no room for the pages";
+    }
     if (opt_.verbose && residency_ok) {
       flyx_memory_info m{};
       api_->memory(bm_, &m);
@@ -402,7 +409,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     if (residency_ok) {
       moved_to = target.experts;
       set_experts(moved_to);
-    } else {
+    } else if (rc != 0) {
       residency_note = rc == 1             ? "; the backend refused the residency (not quiescent)"
                        : rc == FLYX_ERR_OOM ? "; the device was short part way"
                                             : std::string("; residency: ") +
