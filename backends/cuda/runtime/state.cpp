@@ -840,11 +840,13 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
       return finish(FLYX_STRATA_DEFAULT, "the backend keeps no copy for this model");
     if (m->opt.strata_profile == strata_profile::Mode::off) return finish(FLYX_STRATA_DEFAULT, "strata_profile=off");
     const int n = std::clamp<int>(req->n_widths, 0, FLYX_STRATA_WIDTHS);
-    // A switch nothing prices is the fallback's, and the rounds past it read the copy all the same: the probe's
-    // kernels are launched once anyway, nothing measured, so their modules load here (CUDA loads a module at its first
-    // use) and not in a request's first rounds (NVFP4 Inkling-2 at 1M on a cold file cache: 128 tokens in 3.6 s
-    // against 1.4 s once loaded).
-    const auto unpriced = [&](const char* why) {
+    // Rounds past the switch read the copy whether a probe measured it or not: where none ran (the switch nothing
+    // prices, at its floor, with no depth worth measuring, or from the profile cache), the probe's kernels' modules
+    // load here all the same (load_graph_kernels: captured, nothing run) and not in a request's first rounds (CUDA
+    // loads a module at its first use: NVFP4 Inkling-2 at 1M on a cold file cache, 128 tokens in 3.6 s against 1.4 s
+    // once loaded; Q2_K_XL with its K/V in host memory and the switch at its floor 360, a first request's 128 tokens in
+    // 2.46 s against 0.95 s).
+    const auto load_copy_kernels = [&] {
       constexpr int kWarmAt = 1024;  // a short depth: no position from host memory
       std::vector<strata_profile::Width> rows{{1, 0.0}};
       for (int i = 0; i < n; ++i) {
@@ -869,6 +871,9 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
         strata_profile::Evidence unused;
         probe_strata(m, *layout, placed, plan, &unused, &warm_ms, &ignored);
       }
+    };
+    const auto unpriced = [&](const char* why) {
+      load_copy_kernels();
       return finish(FLYX_STRATA_DEFAULT, why);
     };
     // Every round the advice guards was timed at load: a width without its own time would price the switch from none.
@@ -891,9 +896,11 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     int rows = 1;
     for (const auto& w : widths) rows = std::max(rows, w.rows);
     const std::vector<int> depths = strata_profile::schedule(at, fallback, rows, req->round_at);
-    if (depths.size() < 2)
+    if (depths.size() < 2) {
+      if (fallback < layout->max_ctx) load_copy_kernels();
       return finish(FLYX_STRATA_DEFAULT, fallback <= kAutoExactFloor ? "the switch at its floor: nothing to measure"
                                                                       : "no depth worth measuring before the switch");
+    }
     const strata_profile::Key key = strata_key(m, *layout, *req, widths, placed, depths);
     const std::string dir = req->cache_dir ? req->cache_dir : "";
     // The load's probe time: what the engine says its earlier calls took (reserve-floor retries and reopens of the
@@ -912,6 +919,7 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     const strata_profile::Prepared prepared =
         strata_profile::prepare(m->opt.strata_profile, dir, key, widths, depths, left, probe);
     warm_ms = prepared.warm_ms;
+    if (!(warm_ms > 0)) load_copy_kernels();  // the profile cache's evidence, or none: no probe launched them
     if (!prepared.evidence) return finish(FLYX_STRATA_DEFAULT, prepared.why);
     m->strata_evidence = prepared.evidence;
     m->strata_evidence_geometry = placed.geometry();

@@ -1641,6 +1641,7 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
     Captured c;
     GraphSize size{};
     if (!capture_adaptive_graph(p, s, r, &c.graph, &size)) return {};
+    load_graph_kernels(c.graph);
     say_graph(s->m, "counted adaptive round", p->width + 1, r.key.second, size);
     return size;
   }
@@ -1655,6 +1656,7 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
       continue;
     }
     if (!ok) return {};
+    load_graph_kernels(c.graph);  // its kernels' modules load with the model, not in the first request's rounds
     say_graph(s->m, "counted round", p->width + 1, r.key.second, size);
     return size;
   }

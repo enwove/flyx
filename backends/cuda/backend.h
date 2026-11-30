@@ -1550,6 +1550,12 @@ void copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s);
 // throws where that cannot be made); room for a graph of `bytes` beside the session's own and its shares of batch
 // graphs, the ones it ran least lately given up (false: none, the round runs without a graph).
 GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
+// The kernels a captured graph holds (its conditional bodies' and child graphs' too) loaded into the process: CUDA
+// loads a kernel's module at its first launch or at the instantiation of a graph that holds it (lazy module loading),
+// which is a request's first rounds unless the load does it.  Asks each kernel's attributes once a process; nothing is
+// instantiated or run.  The load's warm-up of the kernels its rounds will run: the round graphs it captures to size
+// them (round_graph_size) and the copy's attention kernels (prepare_strata_advice).
+void load_graph_kernels(cudaGraph_t g);
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes);
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);

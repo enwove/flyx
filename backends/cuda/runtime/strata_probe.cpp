@@ -512,11 +512,9 @@ void launch_attention(const flyx_bmodel* m, const Shape& s, const Layer& b, cons
   CK(cudaGetLastError());
 }
 
-// One attention launch sequence as a graph, as a round's graph holds it: the kernels read the position from `p`, so
-// the graph serves every depth.  Launched eagerly once first (run_sample's warm-up), so its kernels are loaded and
-// their one-time attributes set before the capture.
-cudaGraphExec_t capture_sample(const flyx_bmodel* m, const Shape& s, const Layer& b, const StrataScratch& sc,
-                               DevParams* p, cudaStream_t st, int rows, bool copy) {
+// One attention launch sequence captured, not instantiated (the caller's to destroy).
+cudaGraph_t capture_attention(const flyx_bmodel* m, const Shape& s, const Layer& b, const StrataScratch& sc,
+                              DevParams* p, cudaStream_t st, int rows, bool copy) {
   cudaGraph_t graph = nullptr;
   CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
   try {
@@ -528,6 +526,15 @@ cudaGraphExec_t capture_sample(const flyx_bmodel* m, const Shape& s, const Layer
     throw;
   }
   CK(cudaStreamEndCapture(st, &graph));
+  return graph;
+}
+
+// One attention launch sequence as a graph, as a round's graph holds it: the kernels read the position from `p`, so
+// the graph serves every depth.  Launched eagerly once first (run_sample's warm-up), so its kernels are loaded and
+// their one-time attributes set before the capture.
+cudaGraphExec_t capture_sample(const flyx_bmodel* m, const Shape& s, const Layer& b, const StrataScratch& sc,
+                               DevParams* p, cudaStream_t st, int rows, bool copy) {
+  cudaGraph_t graph = capture_attention(m, s, b, sc, p, st, rows, copy);
   cudaGraphExec_t exec = nullptr;
   const cudaError_t err = cudaGraphInstantiate(&exec, graph, 0);
   cudaGraphDestroy(graph);
@@ -779,6 +786,18 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
       // the same kernels after eager loading, or in a round's graph, do not.
       const auto warm_start = Clock::now();
       CK(cudaDeviceSynchronize());
+      if (probe.warm_only) {
+        // Nothing to measure: each sample's launches captured, their kernels' modules loaded, nothing run.
+        for (const auto& w : e.widths)
+          for (size_t i = 0; i < shapes.size(); ++i)
+            for (bool copy : {false, true}) {
+              cudaGraph_t graph = capture_attention(m, shapes[i], work.layers[i], sc, p, timing.stream, w.rows, copy);
+              load_graph_kernels(graph);
+              cudaGraphDestroy(graph);
+            }
+        warm_ms = since(warm_start);
+        return false;
+      }
       for (const auto& w : e.widths)
         for (size_t i = 0; i < shapes.size(); ++i)
           for (bool copy : {false, true}) {
@@ -787,7 +806,6 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
           }
       warm_ms = since(warm_start);
       deadline = deadline_after(probe.budget_ms + warm_ms);
-      if (probe.warm_only) return false;  // the modules loaded: nothing to measure
     }
     if (!room(teardown_ms + (warm ? estimate : 0))) break;
     const auto timed_start = Clock::now();
