@@ -1920,8 +1920,9 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
 // row has the same bits whatever rows run with it.
 void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                 cudaStream_t st);
-// A prefill pass's float32 linear (N <= 64 outputs: routers, sinks, dynamic taps): ops::linear on W as linear_f32
-// reads it, a row's bits the same in a pass of any length (numerics.md K), not linear_f32's.
+// A prefill pass's float32 linear of any N (gemm's matrices of 64 outputs or fewer: sinks, dynamic taps; routers of up
+// to 128 experts): ops::linear on W as linear_f32 reads it, a row's bits the same in a pass of any length (numerics.md
+// K), not linear_f32's.
 void linear_f32_pass(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                      cudaStream_t st);
 
@@ -2066,13 +2067,18 @@ void l2_warm(const L2Ranges& r, cudaStream_t st);
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
                const float* logit_bias = nullptr);
-// A prefill pass's router W [n_experts, K] (exact weights: linear_f32_pass's) on rows x and moe_route after it in one
-// launch: the same experts and weights.  False (nothing launched): not a pass (rows <= FLYX_MAX_ROWS or
-// Launch::round_rows), no exact weights (W.f32 and W.b16 null), fewer than 1 or more than 32 experts, top_k outside
-// 1 .. n_experts, K % 8, or rows or weights off 16 bytes (x, ldx, the weights).
+// A prefill pass's router W [n_experts, K] (exact weights: linear_f32_pass's) on rows x and moe_route after it, in one
+// launch but where logits says: the same experts and weights.  False (nothing launched) where moe_route_pass_takes
+// says no: not a pass (rows <= FLYX_MAX_ROWS or Launch::round_rows), no exact weights (W.f32 and W.b16 null), fewer
+// than 1 or more than 128 experts, top_k outside 1 .. min(n_experts, 32), K % 8, or rows or weights off 16 bytes (x,
+// ldx, the weights).
+bool moe_route_pass_takes(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
+                          const Launch& L);
+// logits: scratch for rows x n_experts floats (a pass of up to 256 rows of more than 32 experts takes the router's
+// logits by linear_f32_pass, then moe_route).
 bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
                     const float* bias, bool gating_sigmoid, bool norm_weights, float norm_eps, float route_scale,
-                    int* idx_out, float* w_out, const Launch& L, const float* logit_bias = nullptr);
+                    int* idx_out, float* w_out, float* logits, const Launch& L, const float* logit_bias = nullptr);
 // The activation an expert's gate value g and up value u go through (kind a flyx_moe_act): SWIGLU silu(g) u; SITU
 // with a, b its betas; SWIGLU_OAI with a its alpha and b its limit.  bias (null: none): the experts' gate | up biases
 // [E, 2 I], gate's I then up's, added to g and u first.

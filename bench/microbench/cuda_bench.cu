@@ -26,6 +26,8 @@
 //   cuda_bench moe         Inkling-2-Mini's fused gate|up and weighted down projections, per dp4a variant and rows
 //   cuda_bench moe_pass MODE [E [N ...]]  gpt-oss's expert GEMMs in a prefill pass (MXFP4 experts, MODE mxfp8, bf16
 //                          or q8 inputs) on every tile of the pass kernels, N rows an expert (behind their pass_rows)
+//   cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  a prefill pass's router and its routing: moe_route_pass,
+//                          its fusion=0 launches and the bf16 GEMM with moe_route (behind moe_route_pass's shapes)
 //   cuda_bench round T LAYER ROWS [KERNEL [CFG]]  one round on one layer, 43 launches (for a profiler)
 //   cuda_bench pass T LAYER ROWS  one prefill pass's GEMM (inputs in 8 bits) on one layer (for a profiler)
 //   cuda_bench stack ROWS K T:N [T:N ...]  a stack of projections of one input, one launch per run of a block type,
@@ -476,6 +478,89 @@ void bench_moe_pass(int argc, char** argv) {
       gu *= 1e3 / kRuns, dn *= 1e3 / kRuns;
       std::printf("%11d %6d %5d %9.1f %9.1f %9.1f%s\n", n, R, tok, gu, dn, gu + dn, tok == rule ? " *" : "");
     }
+    std::fflush(stdout);
+  }
+  for (void* p : mem) CK(cudaFree(p));
+}
+
+// A prefill pass's router on exact weights and its routing, the numbers behind moe_route_pass's shapes:
+//   cuda_bench route E K TOP softmax|sigmoid [ROWS ...]
+// E experts over K, the TOP best (gpt-oss-120b: 128 2880 4 softmax, with a logit bias; Inkling-2-Mini: 128 2304 8
+// sigmoid, with a selection bias), the router's values bf16 values (read 16 bits a value, as both models' are), a
+// pass of ROWS rows: moe_route_pass, linear_f32_pass then moe_route (its fusion=0, the same experts and weights,
+// checked), and the bf16 GEMM then moe_route (a router moe_route_pass does not take), us a call, 20 runs after 3.
+void bench_route(int argc, char** argv) {
+  const int E = argc > 2 ? std::atoi(argv[2]) : 128, K = argc > 3 ? std::atoi(argv[3]) : 2880,
+            top = argc > 4 ? std::atoi(argv[4]) : 4;
+  const bool sigmoid = argc > 5 && std::string(argv[5]) == "sigmoid";
+  std::vector<int> rows_list;
+  for (int i = 6; i < argc; ++i) rows_list.push_back(std::atoi(argv[i]));
+  if (rows_list.empty()) rows_list = {17, 64, 256, 1023, 1024, 2048, 4096, 8192, 16384};
+  const int most = *std::max_element(rows_list.begin(), rows_list.end());
+  if (E < 1 || E > kMoeRouteMaxExperts || top < 1 || top > E || K < 8 || K % 8 || most > 16384) {
+    std::printf("usage: cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  (K % 8 == 0, rows up to 16384)\n");
+    std::exit(2);
+  }
+  header();
+  std::vector<void*> mem;
+  auto alloc = [&](size_t bytes) {
+    void* p = nullptr;
+    CK(cudaMalloc(&p, bytes));
+    CK(cudaMemset(p, 0, bytes));
+    mem.push_back(p);
+    return p;
+  };
+  const size_t sbytes = scratch_bytes(most, K);
+  Scratch sc = scratch_in(alloc(sbytes), sbytes, most, K);
+  Launch L = BL(0);
+  L.scratch = &sc;
+  auto* x = static_cast<float*>(alloc(size_t(most) * K * 4));
+  k_fill_f<<<256, 256>>>(x, size_t(most) * K, 11u, -2.f, 4.f);
+  auto* w16 = static_cast<bf16*>(alloc(size_t(E) * K * 2));
+  k_fill_bf16<<<256, 256>>>(w16, size_t(E) * K, 12u, -0.1f, 0.2f);
+  auto* lb = static_cast<float*>(alloc(size_t(E) * 4));
+  k_fill_f<<<4, 256>>>(lb, size_t(E), 13u, -0.5f, 1.f);
+  const float* logit_bias = sigmoid ? nullptr : lb;  // gpt-oss: the router's bias; Inkling-2: a selection bias
+  const float* sel_bias = sigmoid ? lb : nullptr;
+  const RoundWeight rw{nullptr, w16};
+  auto* logits = static_cast<float*>(alloc(size_t(most) * E * 4));
+  auto* scratch = static_cast<float*>(alloc(size_t(most) * E * 4));  // moe_route_pass's
+  auto* i1 = static_cast<int*>(alloc(size_t(most) * top * 4));
+  auto* i2 = static_cast<int*>(alloc(size_t(most) * top * 4));
+  auto* w1 = static_cast<float*>(alloc(size_t(most) * top * 4));
+  auto* w2 = static_cast<float*>(alloc(size_t(most) * top * 4));
+  CK(cudaDeviceSynchronize());
+  std::printf("router of %d experts over %d, the %d best (%s), bf16 values: us a call\n"
+              "   rows  moe_route_pass  linear_f32_pass+moe_route  bf16 GEMM+moe_route  same\n",
+              E, K, top, sigmoid ? "sigmoid" : "softmax");
+  for (int R : rows_list) {
+    auto route = [&](int* idx, float* w) {
+      moe_route(logits, sel_bias, R, E, top, sigmoid, true, 1e-20f, 1.f, idx, w, L, logit_bias);
+    };
+    const bool takes = moe_route_pass_takes(x, K, rw, R, E, K, top, L);
+    const double fused = takes ? 1e3 * time_ms([&] {
+      moe_route_pass(x, K, rw, R, E, K, top, sel_bias, sigmoid, true, 1e-20f, 1.f, i2, w2, scratch, L, logit_bias);
+    }, 20) : 0.0;
+    const double apart = 1e3 * time_ms([&] {
+      linear_f32_pass(x, K, rw, E, K, logits, E, R, false, 0);
+      route(i1, w1);
+    }, 20);
+    bool same = false;
+    if (takes) {
+      std::vector<int> a(size_t(R) * top), b(a.size());
+      std::vector<float> c(a.size()), d(a.size());
+      CK(cudaMemcpy(a.data(), i1, a.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(b.data(), i2, b.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(c.data(), w1, c.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(d.data(), w2, d.size() * 4, cudaMemcpyDeviceToHost));
+      same = a == b && std::memcmp(c.data(), d.data(), c.size() * 4) == 0;
+    }
+    const double bf16_path = 1e3 * time_ms([&] {
+      gemm(x, K, w16, E, K, logits, E, R, false, L);
+      route(i1, w1);
+    }, 20);
+    std::printf("%7d  %14.1f  %25.1f  %19.1f  %s\n", R, fused, apart, bf16_path,
+                takes ? (same ? "yes" : "NO") : "-");
     std::fflush(stdout);
   }
   for (void* p : mem) CK(cudaFree(p));
@@ -2796,6 +2881,10 @@ int main(int argc, char** argv) {
     bench_moe_pass(argc, argv);
     return 0;
   }
+  if (what == "route") {  // its own scratch, for its passes' rows
+    bench_route(argc, argv);
+    return 0;
+  }
   if (what == "paging") return bench_paging(argc, argv);  // the device's memory as it is, no scratch beside it
   {
     void* mem = nullptr;
@@ -2838,7 +2927,7 @@ int main(int argc, char** argv) {
   else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
     std::printf("usage: cuda_bench gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|q8runs|rounds|"
-                "round|moe|moe_pass|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|planes|planes4\n");
+                "round|moe|moe_pass|route|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|planes|planes4\n");
     return 2;
   }
   return 0;

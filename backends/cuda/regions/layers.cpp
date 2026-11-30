@@ -1889,11 +1889,16 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     else
       rmsnorm(cur, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
   }
-  // A pass's router on exact weights and its routing in one launch: the same experts and weights
-  if (!fused || !moe_route_pass(rv.b.h, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid,
-                                f.norm_weights, f.norm_eps, f.route_scale, rv.b.moe_idx, rv.b.moe_w, L,
-                                f.router_logit_b)) {
-    gemm(rv.b.h, H, f.router, E, H, rv.b.proj, E, R, false, L);
+  // A pass's router on exact weights where moe_route_pass takes it, its routing in the same launch but for 33 to 128
+  // experts in a pass of up to 256 rows (fusion=0 always: linear_f32_pass's logits, then moe_route, the same experts
+  // and weights); else the router's GEMM, then moe_route
+  const bool route_pass = moe_route_pass_takes(rv.b.h, H, f.router.round, R, E, H, K, L);
+  if (route_pass && fused) {
+    moe_route_pass(rv.b.h, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights, f.norm_eps,
+                   f.route_scale, rv.b.moe_idx, rv.b.moe_w, rv.b.proj, L, f.router_logit_b);
+  } else {
+    if (route_pass) linear_f32_pass(rv.b.h, H, f.router.round, E, H, rv.b.proj, E, R, false, st);
+    else gemm(rv.b.h, H, f.router, E, H, rv.b.proj, E, R, false, L);
     moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
               rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b);
   }
