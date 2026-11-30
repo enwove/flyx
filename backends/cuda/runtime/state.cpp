@@ -448,6 +448,10 @@ bool layer_major_takes(flyx_bmodel* m, std::string* why) {
     return false;
   };
   if (m->opt.prefill_layer_major <= 0) return no("option prefill_layer_major is off");
+  // Its gain is what a pass stages (offloaded experts, streamed layers) read once instead of a sub-pass at a time; with
+  // every weight resident it would only split the pass's launches.
+  if (!m->offload || !(m->offload->experts() || m->offload->maps_experts() || m->offload->layers()))
+    return no("every weight is resident: a pass stages nothing to share between sub-passes");
   if (m->prefill_align > 1 || !m->states.gdn.empty())
     return no("gated delta nets (a prefill alignment above 1: snapshots inside a pass)");
   if (n.hc_streams || n.ple_heads || n.index_proj) return no("hyper-connections, PLE or an index projection");
