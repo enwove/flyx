@@ -239,6 +239,13 @@ class Generation {
   const flyx_backend_api* api_;
   const GenerateRequest& req_;
   bool request_started_ = false;
+  // The plan chooser's shadow (Engine::plan_shadow): its counters at the request's start, the prompt's passes.
+  PlanShadow::Begin shadow_;
+  bool shadowed_ = false;
+  uint64_t shadow_epoch_ = 0;
+  int shadow_passes_ = 0;
+  void shadow_begin(int reused);
+  void shadow_end();
   ReplyText reply_;
   GenerateResult result_;
   std::string error_;

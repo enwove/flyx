@@ -1,0 +1,98 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The per-request plan chooser in shadow mode (unified planner, migration step 3): at load, every candidate plan's
+// session layout as the load's own placement would make it (core/plan/chooser.h's candidates on their own rooms);
+// at each request, the forecast of every candidate beside the plan that ran, and what that plan measured.  It moves
+// nothing: the plan that runs is the load's.  The verbose log, GET /v1/telemetry ("plan") and bench records show it.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "core/interfaces/model.h"
+#include "core/plan/budget.h"
+#include "core/plan/chooser.h"
+#include "flyx/backend_abi.h"
+
+namespace flyx {
+
+// One request's shadow record.
+struct PlanRecord {
+  bool present = false;
+  uint64_t epoch = 0;             // the plan epoch the request ran in (a switch would start a new one)
+  std::vector<std::string> path_vector;  // the cold-expert path per owner (one GPU: one)
+  std::string ran;                // the candidate that ran
+  std::string chosen;             // the chooser's pick from this request's own measurements (shadow)
+  std::string chosen_at_start;    // ... from what the request started with (the last request's basis)
+  std::string chosen_plain;       // the pick among drafter-free plans (diagnostic: how often the drafter moves it)
+  // The request and what it measured.
+  int prompt_start = 0, prompt_rows = 0, passes = 0, outputs = 0, length = 0;
+  double rows = 1, tokens_per_round = 1, round_ms = 0, prefill_ms = 0, decode_ms = 0;
+  double cold_pairs = 0, cpu_ms = 0, gpu_ms = 0;  // a round's routed cold pairs, CPU cold ms, inferred G
+  std::vector<plan::Forecast> matched;   // every candidate, predicted from this request's measurements
+  std::vector<plan::Forecast> at_start;  // ... from the basis it started with (empty for a process's first request)
+  int incumbent = -1, choice = -1, choice_at_start = -1;
+  // The model's inputs (shape, rates, the loaded choice, the calibration, the machine): what replays the forecasts.
+  plan::ChooserInputs inputs;
+  uint64_t machine = 0;
+};
+
+// The engine's chooser state, built at load.
+class PlanShadow {
+ public:
+  // The figures at load.  estimate(options, plain, out): the load's estimate_load with backend options appended (the
+  // candidate's path) and, with `plain`, on the drafter-free target.
+  using Estimate = std::function<bool(const std::string& options, bool plain, flyx_load_estimate* out)>;
+  struct LoadState {
+    const flyx_backend_api* api = nullptr;
+    flyx_bmodel* bm = nullptr;
+    const interfaces::Model* model = nullptr;
+    plan::KvTiers tiers;
+    const plan::Budget* budget = nullptr;
+    uint64_t free_vram = 0, total_vram = 0, device_reserve = 0;
+    int prefill_chunk = 1024, prefill_align = 1, max_ctx = 0, resident_experts = -1;
+    bool has_drafter = false, prefill_pinned = false;
+    Estimate estimate;
+    std::string calibration_file;  // "" none
+    int verbose = 0;
+  };
+  bool init(const LoadState& s);
+  bool active() const { return active_; }
+
+  // A request's bracket: counters at its start; the record at its end (after the backend's request boundary).
+  struct Begin {
+    flyx_plan_facts facts{};
+    bool ok = false;
+    std::vector<plan::Forecast> at_start;
+    int choice_at_start = -1;
+  };
+  Begin begin(const flyx_backend_api* api, flyx_bmodel* bm, int prompt_start, int prompt_rows, int outputs);
+  PlanRecord end(const flyx_backend_api* api, flyx_bmodel* bm, const Begin& b, int prompt_start, int prompt_rows,
+                 int passes, double prefill_ms, int rounds, int new_tokens, int rows_sum, double decode_ms);
+  PlanRecord last() const;
+  const std::vector<plan::Candidate>& candidates() const { return candidates_; }
+  const std::vector<plan::Layout>& layouts() const { return layouts_; }
+  std::string layouts_text() const;  // for the load's verbose log
+
+ private:
+  plan::RequestShape shape_of(int prompt_start, int prompt_rows, int outputs) const;
+  bool active_ = false;
+  plan::ChooserInputs in_;
+  std::vector<plan::Candidate> candidates_;
+  std::vector<plan::Layout> layouts_;
+  int incumbent_ = -1;
+  int verbose_ = 0;
+  mutable std::mutex mu_;
+  plan::Observed basis_;           // the last request's observation
+  double rows_ = 1, tokens_per_round_ = 1;
+  double outputs_ewma_ = 0;
+  PlanRecord last_;
+};
+
+// One line of a record for the verbose log; its JSON for telemetry and bench records.
+std::string plan_record_text(const PlanRecord& r);
+std::string plan_record_json(const PlanRecord& r);
+
+}  // namespace flyx

@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "core/exec/plan_shadow.h"
 #include "core/exec/telemetry.h"
 #include "core/grammar/grammar.h"
 #include "core/interfaces/model.h"
@@ -156,6 +157,9 @@ struct EngineOptions {
   // drop DFlash2 keeping MTP, drop drafters keeping prompt lookup). Never changes target output tokens.
   // Benchmarks set this to false so measurements never silently alter configuration.
   bool elastic_load = true;
+  // The per-request plan chooser in shadow mode (core/exec/plan_shadow.h): forecasts logged beside the plan that runs.
+  bool plan_shadow = true;
+  std::string plan_calibration;  // a per-machine calibration file (core/plan/chooser.h); "" none
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.
   PathAllowFn allow_path;
@@ -309,6 +313,7 @@ class Engine {
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
   std::string memory_report() const;
+  PlanShadow* plan_shadow() const { return plan_shadow_.get(); }
 
  private:
   bool load_backend(std::string* err);
@@ -367,6 +372,7 @@ class Engine {
   ResourceLedger host_ledger_;
   std::mutex session_mu_;
   std::atomic<uint64_t> host_mapped_{0};
+  std::unique_ptr<PlanShadow> plan_shadow_;
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).

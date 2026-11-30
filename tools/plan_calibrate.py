@@ -1,0 +1,467 @@
+# Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+"""The plan chooser's calibration (core/plan/chooser.h) from forced-path runs.
+
+Each `flyx bench --prompts ... --json FILE` record of a load whose plan shadow ran (FLYX_PLAN_SHADOW, the default)
+carries, per prompt, the plan that ran, what it measured, the model's inputs and every candidate's forecast on its
+own layout.  Run every cold-expert path (`--backend-opt expert_path=mapped|hybrid|cpu`), plain and with the drafter,
+at each context on one machine; then:
+
+  plan_calibrate.py check  RECORD...            the Python model reproduces each record's C++ forecasts
+  plan_calibrate.py fit    RECORD... -o FILE    fit the machine's calibration (a "flyx plan calibration 1" file)
+  plan_calibrate.py validate RECORD... [-c FILE] [--holdout]
+                                                every run's forecast of every other path in its cell against what
+                                                that path measured: errors, and whether the forecast ranks the
+                                                paths as they measured (--holdout: each context fitted without it)
+
+A cell is (machine, model, context, drafter mode); its runs are the paths.  Standard library only.
+"""
+import argparse
+import itertools
+import json
+import math
+import statistics
+import sys
+
+MAPPED, HYBRID, CPU = 1, 2, 3
+NAMES = {0: "none", 1: "mapped", 2: "hybrid", 3: "cpu"}
+
+SCALARS = ["mapped_eff", "scan_eff", "mapped_exposed", "cpu_exposed", "dedup", "cpu_eff", "cpu_rows", "cpu_visit_ms",
+           "cpu_round_ms", "cpu_miss", "hybrid_eff", "gpu_rows", "gpu_exact_ms", "gpu_strata_ms", "pass_fixed_ms",
+           "pass_row_ms", "pass_attn_ms"]
+DEFAULTS = {"mapped_eff": 1, "scan_eff": 1, "mapped_exposed": 1, "cpu_exposed": 1, "dedup": 0, "cpu_eff": 1,
+            "cpu_rows": 0, "cpu_visit_ms": 0, "cpu_round_ms": 0, "cpu_miss": 1, "hybrid_eff": 1, "gpu_rows": 0,
+            "gpu_exact_ms": 0, "gpu_strata_ms": 0, "pass_fixed_ms": 0, "pass_row_ms": 0, "pass_attn_ms": 0}
+
+
+def new_calibration():
+    c = dict(DEFAULTS)
+    c["machine"] = 0
+    c["pass_ms"] = [0.0, 0.0, 0.0, 0.0]
+    c["switch_ms"] = [[0.0] * 4 for _ in range(4)]
+    return c
+
+
+def decode_calibration(text):
+    lines = text.splitlines()
+    if not lines or not lines[0].startswith("flyx plan calibration 1"):
+        raise ValueError("not a plan calibration")
+    c = new_calibration()
+    for line in lines[1:]:
+        f = line.split()
+        if not f or f[0].startswith("#"):
+            continue
+        if f[0] == "machine":
+            c["machine"] = int(f[1], 16)
+        elif f[0] == "pass_ms":
+            c["pass_ms"] = [float(v) for v in f[1:5]]
+        elif f[0] == "switch_ms":
+            c["switch_ms"][int(f[1])][int(f[2])] = float(f[3])
+        elif f[0] in DEFAULTS:
+            c[f[0]] = float(f[1])
+        else:
+            raise ValueError("unknown key " + f[0])
+    return c
+
+
+def encode_calibration(c):
+    s = "flyx plan calibration 1\nmachine %016x\n" % c["machine"]
+    for k in SCALARS:
+        s += "%s %.6g\n" % (k, c[k])
+    s += "pass_ms %s\n" % " ".join("%.6g" % v for v in c["pass_ms"])
+    for a in range(4):
+        for b in range(4):
+            if c["switch_ms"][a][b] > 0:
+                s += "switch_ms %d %d %.6g\n" % (a, b, c["switch_ms"][a][b])
+    return s
+
+
+# ---- the model: chooser.cpp, line for line ---------------------------------------------------------------------
+
+
+def gpu_at(c, l, length, rows):
+    s = max(0, min(length, l["strata_from"]))
+    past = max(0, length - l["strata_from"])
+    return (c["gpu_exact_ms"] * s + c["gpu_strata_ms"] * past) / 1e6 * max(1, rows) ** c["gpu_rows"]
+
+
+def hybrid_ratio(r, rounds):
+    link = r["mapped"] if r["mapped"] > 0 else r["link"]
+    exact = r["hybrid"][min(max(rounds, 0), 2)]
+    if not link > 0 or not exact > 0:
+        return 0.0
+    a, b = 1 / link, 1 / exact
+    s = min(1.0, 3 * a / (2 * (a + b)))
+    t = max(a * (1 - 2 * s / 3), b * 2 * s / 3)
+    cpu = max(r["cpu"][0], r["cpu"][1])
+    if cpu > 0:
+        t = max(t, 1 / cpu)
+    return t / a
+
+
+def passes_of(rows, pass_rows):
+    return (rows + pass_rows - 1) // pass_rows if pass_rows > 0 and rows > 0 else 0
+
+
+def modelled_prompt_ms(c, path, pass_rows, start, rows):
+    ms, at = 0.0, 0
+    while at < rows:
+        r = min(pass_rows, rows - at)
+        mid = start + at + r / 2.0
+        ms += c["pass_fixed_ms"] + c["pass_row_ms"] * r + c["pass_attn_ms"] * r * mid / 1e6 + c["pass_ms"][
+            min(max(path, 0), 3)]
+        at += pass_rows
+    return ms
+
+
+def round_ms(inp, c, path, rounds, gpu_order, l, length, rows, cold_pairs, gpu_ms):
+    sh, rt = inp["shape"], inp["rates"]
+    mapped_rate = (rt["mapped"] if rt["mapped"] > 0 else rt["link"]) * c["mapped_eff"]
+    scan_rate = rt["link"] * c["scan_eff"]
+    R = max(1, rows)
+    scan_bytes = l["hosted"] * sh["copy_bytes"] * length if length >= l["strata_from"] else 0.0
+    exact_bytes = sh["states"] * sh["kv_bytes"] * max(0, length - l["device_positions"]) \
+        if length < l["strata_from"] else 0.0
+    p = {"gpu": gpu_ms, "cold": 0.0, "scan": 0.0, "exact": 0.0, "fixed": 0.0}
+    p["exact"] = exact_bytes / mapped_rate * 1e3 if mapped_rate > 0 else 0.0
+    scan_ms = scan_bytes / scan_rate * 1e3 if scan_rate > 0 else 0.0
+    pair_bytes = cold_pairs * sh["expert_bytes"]
+    if path == CPU:
+        cpu = rt["cpu"][1 if gpu_order else 0] * c["cpu_eff"]
+        p["cold"] = pair_bytes / cpu * 1e3 * R ** (-c["cpu_rows"]) if cpu > 0 else 0.0
+        p["fixed"] = sh["moe_visits"] * c["cpu_visit_ms"] + c["cpu_round_ms"]
+        p["scan"] = scan_ms * c["cpu_exposed"]
+    else:
+        cold = pair_bytes * R ** (-c["dedup"]) / mapped_rate * 1e3 if mapped_rate > 0 else 0.0
+        if path == HYBRID:
+            cold *= hybrid_ratio(rt, rounds) * c["hybrid_eff"]
+        p["cold"] = cold
+        p["scan"] = scan_ms * c["mapped_exposed"]
+    return sum(p.values()), p
+
+
+def cold_pairs_on(c, o, path, rows):
+    if not o["cold_pairs"] > 0 or o["rows"] <= 0:
+        return 0.0
+    per_row = o["cold_pairs"] / o["rows"]
+    miss = c["cpu_miss"] if c["cpu_miss"] > 0 else 1
+    if o["path"] in (MAPPED, HYBRID) and path == CPU:
+        per_row *= miss
+    if o["path"] == CPU and path in (MAPPED, HYBRID):
+        per_row /= miss
+    return per_row * max(1, rows)
+
+
+def path_ms(inp, c, o, l):
+    _, p = round_ms(inp, c, o["path"], inp["loaded"]["rounds"], inp["loaded"]["gpu_order"], l, o["length"], o["rows"],
+                    o["cold_pairs"], 0)
+    cold = o["cpu_ms"] if o["path"] == CPU and o["cpu_ms"] > 0 else p["cold"]
+    return cold + p["scan"] + p["exact"] + p["fixed"]
+
+
+def prompt_ms(c, o, path, pass_rows, start, rows):
+    if rows <= 0:
+        return 0.0
+    model = c["pass_fixed_ms"] > 0 or c["pass_row_ms"] > 0 or c["pass_attn_ms"] > 0
+    if o["prompt_ms"] > 0 and o["prompt_rows"] > 0:
+        o_pass = (o["prompt_rows"] + o["passes"] - 1) // o["passes"] if o["passes"] > 0 else pass_rows
+        o_base = modelled_prompt_ms(c, 0, o_pass, o["prompt_start"], o["prompt_rows"]) if model else 0
+        base = modelled_prompt_ms(c, 0, pass_rows, start, rows) if model else 0
+        own = o["prompt_ms"] - passes_of(o["prompt_rows"], o_pass) * c["pass_ms"][min(max(o["path"], 0), 3)]
+        scaled = own * base / o_base if model and o_base > 0 else own * rows / o["prompt_rows"]
+        return max(0.0, scaled) + passes_of(rows, pass_rows) * c["pass_ms"][min(max(path, 0), 3)]
+    return modelled_prompt_ms(c, path, pass_rows, start, rows) if model else 0.0
+
+
+def loaded_candidate(inp):
+    ld = inp["loaded"]
+    return {"prefill": ld["path"], "decode": ld["path"], "rounds": ld["rounds"], "gpu_order": ld["gpu_order"],
+            "pass_rows": ld["pass_rows"], "drafter": ld["drafter"], "drafter_freed": False, "lent_scratch": False}
+
+
+def forecast_one(inp, c_given, o, req, cand, layout, ran_layout):
+    """One candidate's forecast (chooser.cpp's forecast(), the loop's body)."""
+    c = dict(c_given)
+    if o["path"] == CPU and o["cpu_ms"] > 0 and o["cold_pairs"] > 0:
+        empty = {"strata_from": 0, "hosted": 0, "device_positions": 0}
+        _, p = round_ms(inp, c, CPU, inp["loaded"]["rounds"], inp["loaded"]["gpu_order"], empty, 0, o["rows"],
+                        o["cold_pairs"], 0)
+        if p["cold"] > 0:
+            c["cpu_eff"] = c["cpu_eff"] * p["cold"] / o["cpu_ms"]
+    if not layout["fits"] or o["round_ms"] <= 0:
+        return None
+    g_obs = max(0.0, o["round_ms"] - path_ms(inp, c, o, ran_layout))
+    g_obs_layout = gpu_at(c, ran_layout, o["length"], o["rows"])
+    length = req["prompt_start"] + req["prompt_rows"] + max(0, req["outputs"]) // 2
+    R = max(1, req["rows"]) if cand["drafter"] else 1
+    tpr = max(1.0, req["tokens_per_round"]) if cand["drafter"] else 1.0
+    g_rows = (R / max(1, o["rows"])) ** c["gpu_rows"]
+    g = max(0.0, g_obs * g_rows + gpu_at(c, layout, length, R) - g_obs_layout * g_rows)
+    pairs = cold_pairs_on(c, o, cand["decode"], R)
+    rm, parts = round_ms(inp, c, cand["decode"], cand["rounds"], cand["gpu_order"], layout, length, R, pairs, g)
+    out = {"round_ms": rm, "ms_per_token": rm / tpr, "parts": parts}
+    out["decode_ms"] = out["ms_per_token"] * max(0, req["outputs"])
+    out["prefill_ms"] = prompt_ms(c, o, cand["prefill"], cand["pass_rows"], req["prompt_start"], req["prompt_rows"])
+    sw = c["switch_ms"]
+    lp = inp["loaded"]["path"]
+    out["switch_ms"] = (sw[lp][cand["prefill"]] if cand["prefill"] != lp else 0) + \
+        (sw[cand["prefill"]][cand["decode"]] if cand["decode"] != cand["prefill"] else 0)
+    out["whole_ms"] = out["prefill_ms"] + out["switch_ms"] + out["decode_ms"]
+    return out
+
+
+# ---- records --------------------------------------------------------------------------------------------------
+
+
+def runs_of(files):
+    """Every prompt record with a plan shadow: its observation, inputs, candidates and the C++ forecasts."""
+    runs = []
+    for name in files:
+        with open(name, encoding="utf-8") as f:
+            rec = json.load(f)
+        for p in rec.get("prompts", []):
+            plan = p.get("plan")
+            if not plan:
+                continue
+            inp = plan["inputs"]
+            inp["rates"].setdefault("mapped", 0)
+            m = plan["measured"]
+            o = {"path": inp["loaded"]["path"], "rows": max(1, round(m["rows"])), "length": m["length"],
+                 "round_ms": m["round_ms"], "tokens_per_round": m["tokens_per_round"],
+                 "cold_pairs": m["cold_pairs"], "cpu_ms": m["cpu_ms"], "prompt_rows": m["prompt_rows"],
+                 "passes": m["passes"], "prompt_start": m["prompt_start"], "prompt_ms": m["prefill_ms"]}
+            req = {"prompt_start": m["prompt_start"], "prompt_rows": m["prompt_rows"], "outputs": m["outputs"],
+                   "rows": max(1, round(m["rows"])), "tokens_per_round": m["tokens_per_round"]}
+            runs.append({"file": name, "record": rec, "plan": plan, "inputs": inp, "observed": o, "request": req,
+                         "calibration": decode_calibration(inp["calibration"]), "ctx": rec.get("ctx"),
+                         "model": rec.get("model", ""), "machine": inp["machine"],
+                         "drafter": bool(inp["loaded"]["drafter"]),
+                         "path": inp["loaded"]["path"], "gpu_order": bool(inp["loaded"]["gpu_order"]),
+                         "measured_ms_per_token": m["round_ms"] / max(1.0, m["tokens_per_round"])})
+    return runs
+
+
+def layout_of(fc):
+    l = fc["layout"]
+    return {"fits": l["fits"], "device_positions": l["device_positions"], "strata_from": l["strata_from"],
+            "hosted": l["hosted_copies"], "copies": l["copies"]}
+
+
+def ran_layout(run):
+    lc = loaded_candidate(run["inputs"])
+    for fc in run["plan"]["matched"]:
+        if fc["candidate"] == lc:
+            return layout_of(fc)
+    return None
+
+
+def cmd_check(args):
+    runs = runs_of(args.records)
+    worst, n = 0.0, 0
+    for run in runs:
+        rl = ran_layout(run)
+        for fc in run["plan"]["matched"]:
+            if not fc["feasible"]:
+                continue
+            got = forecast_one(run["inputs"], run["calibration"], run["observed"], run["request"], fc["candidate"],
+                               layout_of(fc), rl)
+            for key in ("round_ms", "prefill_ms", "whole_ms"):
+                err = abs(got[key] - fc[key]) / max(1e-9, abs(fc[key])) if fc[key] else abs(got[key])
+                worst = max(worst, err)
+                n += 1
+    print("check: %d forecasts of %d runs, worst relative difference %.2e" % (n, len(runs), worst))
+    return 0 if worst < 1e-6 else 1
+
+
+# ---- validation and fit --------------------------------------------------------------------------------------
+
+
+def cell_of(run):
+    return (run["machine"], run["model"], run["ctx"], run["drafter"])
+
+
+def target_candidate(src, dst):
+    """The candidate in src's list that dst ran: dst's path and order, src's rounds and passes; dst's drafter mode,
+    on the drafter-free layout where dst loaded without the drafter src has."""
+    want = {"prefill": dst["path"], "decode": dst["path"], "rounds": src["inputs"]["loaded"]["rounds"],
+            "gpu_order": dst["gpu_order"] if dst["path"] == CPU else False,
+            "pass_rows": src["inputs"]["loaded"]["pass_rows"], "drafter": dst["drafter"],
+            "drafter_freed": src["drafter"] and not dst["drafter"], "lent_scratch": False}
+    for fc in src["plan"]["matched"]:
+        if fc["candidate"] == want:
+            return fc
+    return None
+
+
+def pairs_of(runs, same_mode=True):
+    """(src, dst) with the same machine, model and context; same drafter mode unless asked."""
+    out = []
+    for a, b in itertools.permutations(runs, 2):
+        if (a["machine"], a["model"], a["ctx"]) != (b["machine"], b["model"], b["ctx"]):
+            continue
+        if same_mode and a["drafter"] != b["drafter"]:
+            continue
+        out.append((a, b))
+    return out
+
+
+def predict(src, dst, calib):
+    fc = target_candidate(src, dst)
+    if not fc:
+        return None
+    rl = ran_layout(src)
+    if rl is None:
+        return None
+    req = dict(src["request"])
+    got = forecast_one(src["inputs"], calib, src["observed"], req, fc["candidate"], layout_of(fc), rl)
+    if got is None:
+        return None
+    got["layout"] = layout_of(fc)
+    return got
+
+
+def errors(runs, calib, same_mode=True):
+    rows = []
+    for a, b in pairs_of(runs, same_mode):
+        got = predict(a, b, calib)
+        if got is None:
+            continue
+        meas = b["observed"]["round_ms"]
+        rows.append({"src": a, "dst": b, "pred_round": got["round_ms"], "meas_round": meas,
+                     "err": got["round_ms"] / meas - 1, "pred_layout": got["layout"], "pred": got})
+    for a in runs:  # each run's own forecast: exact by construction (G is what it measured)
+        pass
+    return rows
+
+
+def loss(runs, calib):
+    e = errors(runs, calib, same_mode=False)
+    if not e:
+        return 1e9
+    return sum(math.log(max(1e-6, r["pred_round"] / r["meas_round"])) ** 2 for r in e) / len(e)
+
+
+FIT_KEYS = [("mapped_eff", 0.2, 3), ("mapped_exposed", 0, 1.5), ("cpu_exposed", 0, 1.5), ("dedup", 0, 1),
+            ("cpu_eff", 0.2, 5), ("cpu_rows", 0, 1), ("cpu_visit_ms", 0, 2), ("cpu_round_ms", 0, 20),
+            ("cpu_miss", 0.2, 2), ("hybrid_eff", 0.3, 3), ("gpu_rows", 0, 1.2)]
+
+
+def fit(runs, start=None, rounds=6):
+    c = start or new_calibration()
+    best = loss(runs, c)
+    for _ in range(rounds):
+        improved = False
+        for key, lo, hi in FIT_KEYS:
+            step = (hi - lo) / 8
+            while step > (hi - lo) / 512:
+                moved = False
+                for d in (step, -step):
+                    trial = dict(c)
+                    trial[key] = min(hi, max(lo, c[key] + d))
+                    v = loss(runs, trial)
+                    if v < best - 1e-12:
+                        c, best, moved, improved = trial, v, True, True
+                        break
+                if not moved:
+                    step /= 2
+        if not improved:
+            break
+    return c, best
+
+
+def cmd_fit(args):
+    runs = runs_of(args.records)
+    machines = {r["machine"] for r in runs}
+    if len(machines) != 1:
+        print("fit: the records come from %d machines; fit one at a time" % len(machines))
+        return 1
+    c, v = fit(runs)
+    c["machine"] = int(machines.pop(), 16)
+    with open(args.output, "w", encoding="utf-8", newline="\n") as f:
+        f.write(encode_calibration(c))
+    print("fit: %d runs, rms log error %.3f, wrote %s" % (len(runs), math.sqrt(v), args.output))
+    return 0
+
+
+def summarize(rows, title):
+    if not rows:
+        print("%s: no pairs" % title)
+        return
+    errs = [abs(r["err"]) for r in rows]
+    print("%s: %d cross-path forecasts, median |error| %.1f%%, worst %.1f%%" %
+          (title, len(errs), 100 * statistics.median(errs), 100 * max(errs)))
+    for r in sorted(rows, key=lambda r: (r["src"]["ctx"], r["src"]["drafter"], r["src"]["path"], r["dst"]["path"])):
+        a, b = r["src"], r["dst"]
+        print("  ctx %8s %s  %-6s -> %-6s  predicted %7.2f ms/round, measured %7.2f (%+5.1f%%); hosted %d/%d" % (
+            a["ctx"], "w" if b["drafter"] else "p", NAMES[a["path"]], NAMES[b["path"]], r["pred_round"],
+            r["meas_round"], 100 * r["err"], r["pred_layout"]["hosted"], ran_layout(b)["hosted"]))
+
+
+def rankings(runs, calib):
+    """Per cell and source run: whether the forecast ranks the paths (ms per committed token) as they measured."""
+    cells = {}
+    for r in runs:
+        cells.setdefault(cell_of(r), []).append(r)
+    agree = total = 0
+    for key, rs in sorted(cells.items(), key=lambda kv: (kv[0][2] or 0, kv[0][3])):
+        if len(rs) < 2:
+            continue
+        measured = sorted(rs, key=lambda r: r["measured_ms_per_token"])
+        for src in rs:
+            pred = {}
+            for dst in rs:
+                if dst is src:
+                    pred[id(dst)] = src["measured_ms_per_token"]
+                    continue
+                got = predict(src, dst, calib)
+                if got:
+                    pred[id(dst)] = got["ms_per_token"]
+            if len(pred) < len(rs):
+                continue
+            ranked = sorted(rs, key=lambda r: pred[id(r)])
+            ok = [r["path"] for r in ranked] == [r["path"] for r in measured]
+            agree += ok
+            total += 1
+            print("  ctx %8s %s from %-6s: forecast %s, measured %s %s" % (
+                key[2], "w" if key[3] else "p", NAMES[src["path"]], " < ".join(NAMES[r["path"]] for r in ranked),
+                " < ".join(NAMES[r["path"]] for r in measured), "ok" if ok else "DIFFERS"))
+    print("ranking: %d of %d forecasts rank the paths as measured" % (agree, total))
+    return agree, total
+
+
+def cmd_validate(args):
+    runs = runs_of(args.records)
+    calib = decode_calibration(open(args.calibration, encoding="utf-8").read()) if args.calibration else None
+    if args.holdout:
+        rows = []
+        for ctx in sorted({r["ctx"] for r in runs}):
+            train = [r for r in runs if r["ctx"] != ctx]
+            c, _ = fit(train, calib)
+            test = [r for r in runs if r["ctx"] == ctx]
+            rows += errors(test, c)
+        summarize(rows, "holdout (each context fitted without it)")
+        return 0
+    if calib is None:
+        calib = runs[0]["calibration"] if runs else new_calibration()
+    summarize(errors(runs, calib), "in sample")
+    rankings(runs, calib)
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("check")
+    p.add_argument("records", nargs="+")
+    p = sub.add_parser("fit")
+    p.add_argument("records", nargs="+")
+    p.add_argument("-o", "--output", required=True)
+    p = sub.add_parser("validate")
+    p.add_argument("records", nargs="+")
+    p.add_argument("-c", "--calibration")
+    p.add_argument("--holdout", action="store_true")
+    args = ap.parse_args()
+    return {"check": cmd_check, "fit": cmd_fit, "validate": cmd_validate}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

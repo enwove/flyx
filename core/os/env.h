@@ -23,6 +23,8 @@ inline constexpr const char* kLookup = "FLYX_LOOKUP";
 inline constexpr const char* kDraftTrees = "FLYX_DRAFT_TREES";
 inline constexpr const char* kAdaptive = "FLYX_ADAPTIVE";
 inline constexpr const char* kLearnCosts = "FLYX_LEARN_COSTS";
+inline constexpr const char* kPlanShadow = "FLYX_PLAN_SHADOW";
+inline constexpr const char* kPlanCalibration = "FLYX_PLAN_CALIBRATION";
 
 // Server & CLI
 inline constexpr const char* kApiKey = "FLYX_API_KEY";

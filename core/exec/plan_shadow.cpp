@@ -1,0 +1,431 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/exec/plan_shadow.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
+#include "core/os/log.h"
+#include "core/os/path.h"
+#include "nlohmann/json.hpp"
+
+namespace flyx {
+namespace {
+
+// The model's MoE visits a token (its plain round's MoE nodes: looped layers count each visit), the mean bytes of an
+// expert over them, the cold experts' bytes at `resident` experts a layer, and the full-attention states.
+plan::Shape shape_of_model(const interfaces::Model& model, double resident, uint64_t kv_bytes_per_position) {
+  plan::Shape s;
+  const flyx_model_desc& d = model.desc();
+  double experts = 0, cold = 0;
+  for (const flyx_node& n : model.round_program(0, -1, false)) {
+    if (n.block < 0 || n.block >= d.n_blocks || d.blocks[n.block].kind != FLYX_BLOCK_MOE) continue;
+    const flyx_moe_block& f = d.blocks[n.block].moe;
+    if (f.n_experts <= 0) continue;
+    double bytes = 0;
+    for (int w : {f.gate_up, f.down, f.separate_gate_up ? f.gate : -1, f.separate_gate_up ? f.up : -1})
+      if (w >= 0 && w < d.n_weights && d.weights[w].t) bytes += double(d.weights[w].t->nbytes);
+    ++s.moe_visits;
+    s.topk = f.top_k;
+    experts += bytes / f.n_experts;
+    const double hot = resident >= 0 ? std::min<double>(resident, f.n_experts) : f.n_experts;
+    cold += bytes * (f.n_experts - hot) / f.n_experts;
+  }
+  if (s.moe_visits) s.expert_bytes = experts / s.moe_visits;
+  s.cold_set_bytes = cold;
+  for (int i = 0; i < d.n_states; ++i) {
+    const flyx_state& st = d.states[i];
+    if (st.kind == FLYX_STATE_KV && !st.draft && st.window == 0) s.states += std::max(1, st.layers);
+  }
+  s.copy_bytes = double(plan::copy_position_bytes(d, 2));
+  if (s.states && kv_bytes_per_position) s.kv_bytes = double(kv_bytes_per_position) / s.states;
+  return s;
+}
+
+nlohmann::ordered_json forecast_json(const plan::Forecast& f) {
+  const plan::Candidate& c = f.plan;
+  nlohmann::ordered_json j{{"plan", plan::candidate_name(c)},
+                           {"candidate",
+                            {{"prefill", c.prefill_path}, {"decode", c.decode_path}, {"rounds", c.rounds},
+                             {"gpu_order", c.gpu_order}, {"pass_rows", c.pass_rows}, {"drafter", c.drafter},
+                             {"drafter_freed", c.drafter_freed}, {"lent_scratch", c.lent_scratch}}},
+                           {"feasible", f.feasible}};
+  if (!f.why.empty()) j["why"] = f.why;
+  j["layout"] = {{"fits", f.layout.fits},       {"device_positions", f.layout.device_positions},
+                 {"strata_from", f.layout.strata_from}, {"hosted_copies", f.layout.hosted},
+                 {"copies", f.layout.copies},   {"room_delta", f.layout.room_delta}};
+  if (!f.feasible) return j;
+  j["round_ms"] = f.round_ms;
+  j["ms_per_token"] = f.ms_per_token;
+  j["prefill_ms"] = f.prefill_ms;
+  j["switch_ms"] = f.switch_ms;
+  j["decode_ms"] = f.decode_ms;
+  j["whole_ms"] = f.whole_ms;
+  j["parts_ms"] = {{"gpu", f.gpu_ms}, {"cold", f.cold_ms}, {"scan", f.scan_ms}, {"exact", f.exact_ms},
+                   {"fixed", f.fixed_ms}};
+  return j;
+}
+
+std::string read_text(const std::string& file) {
+  std::ifstream in(os::to_path(file), std::ios::binary);
+  std::stringstream s;
+  s << in.rdbuf();
+  return in ? s.str() : (in.eof() ? s.str() : std::string());
+}
+
+const char* access_path(int path) {
+  // The Multi-GPU RFC's AccessPath names per owner: the mapped path and the hybrid read the GPU's bits over the link
+  // (the hybrid an attribute of it); the CPU path computes them.
+  return path == plan::kCpuPath ? "cpu_compute" : path == plan::kNoPath ? "resident" : "sm_mapped";
+}
+}  // namespace
+
+bool PlanShadow::init(const LoadState& s) {
+  active_ = false;
+  verbose_ = s.verbose;
+  if (!s.api || !s.api->plan_facts || !s.bm || !s.model || !s.budget || !s.estimate) return false;
+  flyx_plan_facts f{};
+  if (s.api->plan_facts(s.bm, &f) != 0 || !f.choice || f.path <= plan::kNoPath) return false;
+
+  flyx_load_estimate loaded{};
+  const std::string loaded_opt = std::string("expert_path=") + plan::cold_path_name(f.path);
+  if (!s.estimate(loaded_opt, false, &loaded)) return false;
+  const double resident = s.resident_experts >= 0 ? double(s.resident_experts) : f.resident;
+  in_.shape = shape_of_model(*s.model, resident, loaded.target_kv_bytes_per_position);
+  in_.rates.link = f.link;
+  in_.rates.mapped = f.n_ddr > 0 ? f.ddr[0].gpu_read : 0;
+  in_.rates.cpu[0] = f.cpu_dot[0];
+  in_.rates.cpu[1] = f.cpu_dot[1];
+  for (int k = 0; k < 3; ++k) in_.rates.hybrid[k] = f.hybrid_dot[k];
+  if (!s.calibration_file.empty()) {
+    plan::Calibration c;
+    if (!plan::decode_calibration(read_text(s.calibration_file), &c))
+      log::warn("flyx: plan calibration %s: not a calibration file; the chooser predicts from the rates alone",
+                s.calibration_file.c_str());
+    else if (c.machine && c.machine != f.machine)
+      log::warn("flyx: plan calibration %s was measured on another machine (%016llx, this one %016llx); not used",
+                s.calibration_file.c_str(), static_cast<unsigned long long>(c.machine),
+                static_cast<unsigned long long>(f.machine));
+    else
+      in_.calib = c;
+  }
+  in_.loaded_path = f.path;
+  in_.loaded_rounds = f.rounds;
+  in_.loaded_gpu_order = f.cpu_gpu_order != 0;
+  in_.loaded_pass_rows = s.prefill_chunk;
+  in_.loaded_drafter = s.has_drafter;
+
+  // The candidates: the three paths (the CPU path in either order where its rates say it runs), the rounds the
+  // hybrid pairs with, the drafter drafting or not (and plain decoding on the drafter-free layout), passes of the
+  // load's rows or wider, and the prompt on one path with decode on the other.
+  std::vector<int> pass_rows{s.prefill_chunk};
+  for (int r : {1024, 2048, 4096}) {
+    const int aligned = std::max(s.prefill_align, r / std::max(1, s.prefill_align) * std::max(1, s.prefill_align));
+    if (aligned <= s.max_ctx && std::find(pass_rows.begin(), pass_rows.end(), aligned) == pass_rows.end())
+      pass_rows.push_back(aligned);
+  }
+  struct Decode {
+    int path;
+    bool gpu_order;
+    int rounds;
+  };
+  std::vector<Decode> decodes{{plan::kMapped, false, f.rounds}, {plan::kCpuPath, false, f.rounds}};
+  if (f.cpu_dot[1] > 0) decodes.push_back({plan::kCpuPath, true, f.rounds});
+  for (int r = 0; r < 3; ++r) {
+    if (r != f.rounds) decodes.push_back({plan::kMapped, false, r});
+    if (f.hybrid_dot[r] > 0) decodes.push_back({plan::kHybrid, false, r});
+  }
+  std::vector<std::pair<bool, bool>> drafter_modes{{s.has_drafter, false}};  // (drafter, freed)
+  if (s.has_drafter) drafter_modes.push_back({false, false}), drafter_modes.push_back({false, true});
+  candidates_.clear();
+  auto add = [&](const plan::Candidate& c) {
+    if (std::find(candidates_.begin(), candidates_.end(), c) == candidates_.end()) candidates_.push_back(c);
+  };
+  for (const auto& d : decodes)
+    for (const auto& [drafter, freed] : drafter_modes)
+      for (int r : pass_rows)
+        for (bool lent : {false, true}) {
+          if (lent && r <= s.prefill_chunk) continue;
+          for (int prefill : {d.path, int(plan::kMapped), int(plan::kCpuPath)}) {
+            plan::Candidate c;
+            c.prefill_path = prefill == plan::kHybrid ? plan::kMapped : prefill;
+            c.decode_path = d.path;
+            c.rounds = d.rounds;
+            c.gpu_order = d.gpu_order;
+            c.pass_rows = r;
+            c.drafter = drafter;
+            c.drafter_freed = freed;
+            c.lent_scratch = lent;
+            add(c);
+          }
+        }
+  // The loaded plan first: the incumbent.
+  const plan::Candidate inc = plan::loaded_candidate(in_);
+  candidates_.erase(std::remove(candidates_.begin(), candidates_.end(), inc), candidates_.end());
+  candidates_.insert(candidates_.begin(), inc);
+  incumbent_ = 0;
+
+  // Each candidate's layout: the session account() would place on its room.  The room moves by what its path's load
+  // takes beside the loaded path's (weights and the runtime a session needs, from the load's own estimator), by the
+  // drafter's memory where it is given back, and by a wider prompt pass's workspace where the load keeps it.  A
+  // per-phase plan keeps the layout its request starts on (the prompt's path): a prompt-end switch changes only the
+  // cold-expert path, never D, S or the hosted copies (the Multi-GPU review's first guardrail).
+  const plan::Budget& b = *s.budget;
+  const uint64_t workspace = b.workspace.bytes();
+  struct Key {
+    int path;
+    bool freed;
+    int rows;
+    bool operator==(const Key&) const = default;
+  };
+  std::vector<std::pair<Key, plan::Layout>> cache;
+  flyx_load_estimate target_loaded{};
+  const bool have_target = s.estimate(loaded_opt, true, &target_loaded) && target_loaded.target_kv_bytes_per_position;
+  auto switch_of = [&](const flyx_load_estimate& e) {
+    uint64_t room = s.free_vram;
+    for (uint64_t held : {e.weights_bytes, e.min_runtime_bytes, s.device_reserve}) room -= std::min(room, held);
+    return e.target_kv_bytes_per_position ? double(room) / double(e.target_kv_bytes_per_position) : 0.0;
+  };
+  auto layout_of = [&](const Key& k) -> plan::Layout {
+    for (const auto& [key, l] : cache)
+      if (key == k) return l;
+    plan::Layout l;
+    flyx_load_estimate e{};
+    const std::string opt = std::string("expert_path=") + plan::cold_path_name(k.path);
+    if (s.estimate(opt, k.freed, &e)) {
+      const int64_t held_loaded = int64_t(loaded.weights_bytes + loaded.min_runtime_bytes);
+      const int64_t held = int64_t(e.weights_bytes + e.min_runtime_bytes);
+      int64_t ws = 0;
+      if (k.rows > s.prefill_chunk && s.prefill_chunk > 0)
+        ws = int64_t(double(workspace) * (double(k.rows) / s.prefill_chunk - 1.0));
+      else if (k.rows < s.prefill_chunk && s.prefill_chunk > 0)
+        ws = -int64_t(double(workspace) * (1.0 - double(k.rows) / s.prefill_chunk));
+      l.room_delta = held_loaded - held - ws;
+      const int64_t room = std::max<int64_t>(0, int64_t(b.sessions_room) + l.room_delta);
+      flyx_seq_layout sl{};
+      flyx_seq_size sz{};
+      if (plan::place_in_room(s.api, s.bm, s.tiers, b, uint64_t(room), &sl, &sz)) {
+        l.fits = true;
+        l.ctx = sl.max_ctx;
+        l.device_positions = std::min(sl.device_positions, sl.max_ctx);
+        l.copies = sz.copies;
+        l.hosted = sl.method == FLYX_KV_READ_ALL ? 0 : std::min(sl.copy_host, sz.copies);
+        l.strata_from = sz.strata_from;
+        // Each path's own switch (frozen per path, RFC 3.8): the target-only room per position of its load, moved
+        // from the loaded path's as the two loads' estimates differ.
+        flyx_load_estimate t{};
+        if (have_target && sz.strata_from < sl.max_ctx && s.estimate(opt, true, &t)) {
+          const double moved = switch_of(t) - switch_of(target_loaded);
+          l.strata_from = int(std::clamp(double(sz.strata_from) + moved, 0.0, double(INT32_MAX)));
+        }
+      }
+    }
+    cache.push_back({k, l});
+    return l;
+  };
+  layouts_.clear();
+  for (const plan::Candidate& c : candidates_) {
+    const int layout_path = c.prefill_path == plan::kHybrid ? plan::kMapped : c.prefill_path;
+    layouts_.push_back(layout_of({layout_path, c.drafter_freed, c.lent_scratch ? s.prefill_chunk : c.pass_rows}));
+  }
+  active_ = !candidates_.empty() && layouts_[0].fits;
+  if (active_ && s.verbose) log::info("flyx: plan chooser (shadow): %s", layouts_text().c_str());
+  return active_;
+}
+
+std::string PlanShadow::layouts_text() const {
+  std::string s;
+  std::vector<std::string> seen;
+  for (size_t i = 0; i < candidates_.size(); ++i) {
+    const plan::Candidate& c = candidates_[i];
+    if (c.prefill_path != c.decode_path || c.lent_scratch || c.rounds != in_.loaded_rounds || c.gpu_order) continue;
+    const plan::Layout& l = layouts_[i];
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "%s %d%s: %s", plan::cold_path_name(c.decode_path), c.pass_rows,
+                  c.drafter ? " w" : c.drafter_freed ? " P" : " p",
+                  l.fits ? "" : "does not fit");
+    std::string line = buf;
+    if (l.fits) {
+      std::snprintf(buf, sizeof(buf), "%d of %d copies hosted, D %d, S %d, room %+.2f GB", l.hosted, l.copies,
+                    l.device_positions, l.strata_from, double(l.room_delta) / 1e9);
+      line += buf;
+    }
+    if (std::find(seen.begin(), seen.end(), line) != seen.end()) continue;
+    seen.push_back(line);
+    s += (s.empty() ? "" : "; ") + line;
+  }
+  return s;
+}
+
+plan::RequestShape PlanShadow::shape_of(int prompt_start, int prompt_rows, int outputs) const {
+  plan::RequestShape r;
+  r.prompt_start = prompt_start;
+  r.prompt_rows = prompt_rows;
+  r.outputs = outputs;
+  r.rows = std::max(1, int(std::lround(rows_)));
+  r.tokens_per_round = tokens_per_round_;
+  return r;
+}
+
+PlanShadow::Begin PlanShadow::begin(const flyx_backend_api* api, flyx_bmodel* bm, int prompt_start, int prompt_rows,
+                                    int outputs) {
+  Begin b;
+  if (!active_) return b;
+  b.ok = api->plan_facts(bm, &b.facts) == 0;
+  std::lock_guard lock(mu_);
+  if (basis_.round_ms > 0) {
+    // The forecast this request starts with: the last request's basis, this request's prompt and outputs (the
+    // outputs as asked, else as the last requests had them).
+    const int expected = outputs > 0 ? outputs : int(std::lround(outputs_ewma_));
+    b.at_start = plan::forecast(in_, basis_, shape_of(prompt_start, prompt_rows, expected), candidates_, layouts_);
+    b.choice_at_start = plan::choose(&b.at_start, incumbent_);
+  }
+  return b;
+}
+
+PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const Begin& b, int prompt_start,
+                           int prompt_rows, int passes, double prefill_ms, int rounds, int new_tokens, int rows_sum,
+                           double decode_ms) {
+  PlanRecord r;
+  if (!active_ || !b.ok) return r;
+  flyx_plan_facts f{};
+  if (api->plan_facts(bm, &f) != 0) return r;
+  r.present = true;
+  r.epoch = 0;
+  r.path_vector = {access_path(f.path)};
+  r.incumbent = incumbent_;
+  r.inputs = in_;
+  r.machine = f.machine;
+  r.ran = plan::candidate_name(candidates_[size_t(incumbent_)]);
+  r.prompt_start = prompt_start;
+  r.prompt_rows = prompt_rows;
+  r.passes = passes;
+  r.prefill_ms = prefill_ms;
+  r.outputs = new_tokens;
+  r.decode_ms = decode_ms;
+  // Decode: rounds after the first token (the prompt's last pass chose it).
+  plan::Observed o;
+  o.path = f.path;
+  o.prompt_rows = prompt_rows;
+  o.passes = passes;
+  o.prompt_start = prompt_start;
+  o.prompt_ms = prefill_ms;
+  if (rounds > 0 && decode_ms > 0) {
+    o.rows = std::max(1, int(std::lround(double(rows_sum) / rounds)));
+    o.round_ms = decode_ms / rounds;
+    o.tokens_per_round = std::max(1.0, double(std::max(0, new_tokens - 1)) / rounds);
+    o.length = prompt_start + prompt_rows + new_tokens / 2;
+    o.cold_pairs = double(f.decode_cold - std::min(f.decode_cold, b.facts.decode_cold)) / rounds;
+    const double cpu_s = f.cpu_cold_seconds - b.facts.cpu_cold_seconds;
+    o.cpu_ms = f.path == plan::kCpuPath && cpu_s > 0 ? cpu_s * 1e3 / rounds : 0;
+  }
+  r.rows = rounds ? double(rows_sum) / rounds : 1;
+  r.tokens_per_round = o.tokens_per_round;
+  r.round_ms = o.round_ms;
+  r.length = o.length;
+  r.cold_pairs = o.cold_pairs;
+  r.cpu_ms = o.cpu_ms;
+  r.at_start = b.at_start;
+  r.choice_at_start = b.choice_at_start;
+  if (b.choice_at_start >= 0) r.chosen_at_start = plan::candidate_name(b.at_start[size_t(b.choice_at_start)].plan);
+  std::lock_guard lock(mu_);
+  if (o.round_ms > 0) {
+    basis_ = o;
+    rows_ = r.rows;
+    tokens_per_round_ = o.tokens_per_round;
+    r.gpu_ms = plan::gpu_ms_of(in_, o, layouts_[size_t(incumbent_)]);
+    // The matched forecast: this request's own prompt and outputs, every candidate from what this request measured.
+    r.matched = plan::forecast(in_, o, shape_of(prompt_start, prompt_rows, new_tokens), candidates_, layouts_);
+    r.choice = plan::choose(&r.matched, incumbent_);
+    if (r.choice >= 0) r.chosen = plan::candidate_name(r.matched[size_t(r.choice)].plan);
+    // The drafter-free decision, as a diagnostic.
+    std::vector<plan::Forecast> plain;
+    int plain_incumbent = -1;
+    for (const plan::Forecast& fc : r.matched)
+      if (!fc.plan.drafter) {
+        if (fc.plan.decode_path == in_.loaded_path && fc.plan.prefill_path == in_.loaded_path &&
+            fc.plan.pass_rows == in_.loaded_pass_rows && !fc.plan.drafter_freed && !fc.plan.lent_scratch &&
+            fc.plan.rounds == in_.loaded_rounds)
+          plain_incumbent = int(plain.size());
+        plain.push_back(fc);
+      }
+    const int pc = plan::choose(&plain, plain_incumbent);
+    if (pc >= 0) r.chosen_plain = plan::candidate_name(plain[size_t(pc)].plan);
+  }
+  outputs_ewma_ = outputs_ewma_ > 0 ? 0.8 * outputs_ewma_ + 0.2 * new_tokens : new_tokens;
+  last_ = r;
+  if (verbose_) log::info("flyx: %s", plan_record_text(r).c_str());
+  return r;
+}
+
+PlanRecord PlanShadow::last() const {
+  std::lock_guard lock(mu_);
+  return last_;
+}
+
+std::string plan_record_text(const PlanRecord& r) {
+  if (!r.present) return "plan: none";
+  char buf[512];
+  std::snprintf(buf, sizeof(buf),
+                "plan (shadow, epoch %llu): ran %s, %.2f ms/round, %.3f tokens/round, %.2f cold pairs/round, "
+                "G %.2f ms; prompt %d rows in %d passes %.0f ms; chooser: %s",
+                static_cast<unsigned long long>(r.epoch), r.ran.c_str(), r.round_ms, r.tokens_per_round, r.cold_pairs,
+                r.gpu_ms, r.prompt_rows, r.passes, r.prefill_ms, r.chosen.empty() ? "-" : r.chosen.c_str());
+  std::string s = buf;
+  // The incumbent's forecast beside the best of each decode path.
+  auto row = [&](const plan::Forecast& f) {
+    std::snprintf(buf, sizeof(buf), " | %s: %.2f ms/round %.2f ms/token, prompt %.0f, whole %.0f ms (hosted %d)",
+                  plan::candidate_name(f.plan).c_str(), f.round_ms, f.ms_per_token, f.prefill_ms, f.whole_ms,
+                  f.layout.hosted);
+    s += buf;
+  };
+  for (int path : {int(plan::kMapped), int(plan::kHybrid), int(plan::kCpuPath)}) {
+    const plan::Forecast* best = nullptr;
+    for (const plan::Forecast& f : r.matched)
+      if (f.feasible && f.plan.decode_path == path && (!best || f.whole_ms < best->whole_ms)) best = &f;
+    if (best) row(*best);
+  }
+  return s;
+}
+
+std::string plan_record_json(const PlanRecord& r) {
+  nlohmann::ordered_json j;
+  if (!r.present) return "null";
+  j["epoch"] = r.epoch;
+  j["path_vector"] = r.path_vector;
+  j["ran"] = r.ran;
+  j["chosen"] = r.chosen.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(r.chosen);
+  j["chosen_at_start"] =
+      r.chosen_at_start.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(r.chosen_at_start);
+  j["chosen_plain"] = r.chosen_plain.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(r.chosen_plain);
+  j["measured"] = {{"prompt_start", r.prompt_start}, {"prompt_rows", r.prompt_rows}, {"passes", r.passes},
+                   {"prefill_ms", r.prefill_ms},     {"outputs", r.outputs},         {"decode_ms", r.decode_ms},
+                   {"rows", r.rows},                 {"tokens_per_round", r.tokens_per_round},
+                   {"round_ms", r.round_ms},         {"length", r.length},           {"cold_pairs", r.cold_pairs},
+                   {"cpu_ms", r.cpu_ms},             {"gpu_ms", r.gpu_ms}};
+  auto list = [](const std::vector<plan::Forecast>& fs) {
+    nlohmann::ordered_json a = nlohmann::ordered_json::array();
+    for (const auto& f : fs) a.push_back(forecast_json(f));
+    return a;
+  };
+  const plan::ChooserInputs& in = r.inputs;
+  char machine[24];
+  std::snprintf(machine, sizeof(machine), "%016llx", static_cast<unsigned long long>(r.machine));
+  j["inputs"] = {{"machine", machine},
+                 {"shape", {{"moe_visits", in.shape.moe_visits}, {"topk", in.shape.topk}, {"states", in.shape.states},
+                            {"expert_bytes", in.shape.expert_bytes}, {"cold_set_bytes", in.shape.cold_set_bytes},
+                            {"copy_bytes", in.shape.copy_bytes}, {"kv_bytes", in.shape.kv_bytes}}},
+                 {"rates", {{"link", in.rates.link}, {"mapped", in.rates.mapped},
+                            {"cpu", {in.rates.cpu[0], in.rates.cpu[1]}},
+                            {"hybrid", {in.rates.hybrid[0], in.rates.hybrid[1], in.rates.hybrid[2]}}}},
+                 {"loaded", {{"path", in.loaded_path}, {"rounds", in.loaded_rounds}, {"pass_rows", in.loaded_pass_rows},
+                             {"gpu_order", in.loaded_gpu_order}, {"drafter", in.loaded_drafter}}},
+                 {"calibration", plan::encode_calibration(in.calib)}};
+  j["matched"] = list(r.matched);
+  if (!r.at_start.empty()) j["at_start"] = list(r.at_start);
+  return j.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
+}
+
+}  // namespace flyx

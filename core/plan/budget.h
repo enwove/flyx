@@ -147,6 +147,12 @@ constexpr uint64_t kCopyRoundFloor = 128ull << 20;
 bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
                         uint64_t speed, uint64_t copy_round);
 
+// Where account() would place budget.layout's session had the sessions `room` device bytes (the plan chooser's
+// candidates: another cold-expert path's weights, the drafter's memory given back, a wider prompt pass's workspace),
+// with the same context, method and tiers; false where it does not fit there or in the host budget.
+bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
+                   uint64_t room, flyx_seq_layout* layout, flyx_seq_size* size);
+
 // Try to fit two sessions at the context and attention precision account() selected for one.
 // The model and workspace are already charged to the ledger.
 // With preserve_placement (sessions the engine decides, not --sessions), keep the single-session layout if the pair

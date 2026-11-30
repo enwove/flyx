@@ -159,6 +159,8 @@ void apply_environment(EngineOptions* o) {
     if (const auto v = os::env_bool(env::kAdaptive)) o->adaptive = *v;
   if (!o->learn_costs_given)
     if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
+  if (const auto v = os::env_bool(env::kPlanShadow)) o->plan_shadow = *v;
+  if (o->plan_calibration.empty()) o->plan_calibration = os::getenv_str(env::kPlanCalibration);
 }
 
 namespace {
@@ -1448,6 +1450,48 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     const std::string dw_tag = active_draft_weights_.empty() ? "" : (" (" + active_draft_weights_ + ")");
     log::warn("flyx: active config: drafter=%s%s, vision=%s, context=%d", drafter_.c_str(), dw_tag.c_str(),
               has_vision() ? opt_.vision_device.c_str() : "off", opt_.max_ctx);
+  }
+  if (opt_.plan_shadow && api_->plan_facts && api_->estimate_load) {
+    // The chooser's candidates and their layouts (shadow mode: it logs, the load's plan runs).
+    std::unique_ptr<interfaces::Model> plain_target;
+    PlanShadow::LoadState ps;
+    ps.api = api_;
+    ps.bm = bm_;
+    ps.model = model_.get();
+    ps.tiers = tiers;
+    ps.budget = &budget_;
+    ps.free_vram = device_.mem_free;
+    ps.total_vram = device_.mem_total;
+    ps.device_reserve = device_reserve(device_.mem_total);
+    ps.prefill_chunk = prefill_chunk_;
+    ps.prefill_align = prefill_align_;
+    ps.max_ctx = opt_.max_ctx;
+    ps.resident_experts = resident_experts;
+    ps.has_drafter = model_->drafters() > 0 && opt_.speculative;
+    ps.calibration_file = opt_.plan_calibration;
+    ps.verbose = opt_.verbose;
+    ps.estimate = [&](const std::string& extra, bool plain, flyx_load_estimate* out) {
+      const interfaces::Model* m = model_.get();
+      if (plain && (model_->drafters() > 0 || model_->vision())) {
+        if (!plain_target) {
+          interfaces::ModelOptions base = mo;
+          base.drafter = "none";
+          base.speculative = false;
+          base.vision = false;
+          std::string why;
+          plain_target = interfaces::open_model(file_, base, &why);
+        }
+        if (!plain_target) return false;
+        m = plain_target.get();
+      }
+      flyx_open_options oo = make_open_options();
+      const std::string opts = clean_backend_opts.empty() ? extra : clean_backend_opts + "," + extra;
+      oo.options = opts.c_str();
+      *out = {};
+      return api_->estimate_load(&m->desc(), &oo, device_.mem_free, device_.mem_total, out) == 0;
+    };
+    plan_shadow_ = std::make_unique<PlanShadow>();
+    if (!plan_shadow_->init(ps)) plan_shadow_.reset();
   }
   t[6] = os::now_ms();
   if (opt_.verbose)

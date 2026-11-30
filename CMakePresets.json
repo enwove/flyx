@@ -138,6 +138,8 @@
         "FLYX_DRAFT_TREES": "",
         "FLYX_ADAPTIVE": "",
         "FLYX_LEARN_COSTS": "",
+        "FLYX_PLAN_SHADOW": "",
+        "FLYX_PLAN_CALIBRATION": "",
         "FLYX_API_KEY": "",
         "FLYX_KEY": "",
         "FLYX_MODELS_DIR": "",

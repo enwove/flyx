@@ -198,6 +198,7 @@ add_library(flyx_core STATIC
   core/exec/thinking_budget.cpp
   core/exec/scheduler.cpp
   core/exec/telemetry.cpp
+  core/exec/plan_shadow.cpp
   core/resources/ledger.cpp
   core/speculation/controller.cpp
   core/speculation/round_costs.cpp
