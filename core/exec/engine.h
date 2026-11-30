@@ -251,9 +251,9 @@ bool mxfp4_experts(const flyx_model_desc& desc);
 // it has MXFP4 experts, else kAutoMaxPrefillRows.
 int auto_max_prefill_rows(const flyx_model_desc& desc);
 // The rows of a prefill pass of an automatic size (EngineOptions::prefill_chunk 0): by the device memory the weights
-// leave, free_bytes, and the sparse MoE blocks of MXFP4 experts of the model desc describes (engine.cpp says why), at
-// most max_rows where positive.
-int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int max_rows = 0);
+// leave, free_bytes, the sparse MoE blocks of MXFP4 experts of the model desc describes and the GPU's compute
+// capability major, sm_major (engine.cpp says why), at most max_rows where positive.
+int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int sm_major, int max_rows = 0);
 
 class Engine {
  public:

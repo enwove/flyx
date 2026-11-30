@@ -1086,18 +1086,21 @@ bool mxfp4_experts(const flyx_model_desc& desc) {
 // experts, 4 a token: 128 rows) on an RTX PRO 6000 (driver 620.70.06), where its weights leave 30 to 38 GB, one prompt
 // of 16K/64K/128K tokens each (no prefix cache, the mean of two): bf16 681/4093/11947 ms with 8192 against
 // 841/4669/13065 with 4096, q8 691/4093/11863 against 738/4264/12195, mxfp8 527/3452/10604 against 600/3707/11086,
-// mxfp8/q8 525/3440/10572 against 600/3694/11044; its passes' buffers 2.21 GB against 1.10, a session's 5.22 GB
-// against 5.07 at 131072 tokens.  At 24 to 48 GB other models gain nothing or lose: gpt-oss-20b (MXFP4 experts at 512
-// rows) on an L40S, 34 GB left, 16K/64K q8 718/4798 ms against 728/4782, bf16 715/4776 against 727/4776; Qwen3.8-27B
-// BF16, 30 GB left, on an A100 7858/44271 against 6901/41410, on an H100 4196/22828 against 4138/22651;
-// Qwen3.8-Flash-Next (GGML experts at 80 rows: its passes bound elsewhere) on an RTX PRO 6000, 4K/16K/64K
-// 7710/44674/275226 ms against 7729/44771/276610, its buffers 3.91 GB against 1.96.  The same bits at any pass length
-// (numerics.md: K).
+// mxfp8/q8 525/3440/10572 against 600/3694/11044; its passes' buffers 2.15 GB against 1.07 (bf16 inputs: 2.21 against
+// 1.10), a session's 5.22 GB against 5.07 at 131072 tokens.  At 24 to 48 GB other models gain nothing or lose:
+// gpt-oss-20b (MXFP4 experts at 512 rows) on an L40S, 34 GB left, 16K/64K q8 718/4798 ms against 728/4782, bf16
+// 715/4776 against 727/4776; Qwen3.8-27B BF16, 30 GB left, on an A100 7858/44271 against 6901/41410, on an H100
+// 4196/22828 against 4138/22651; Qwen3.8-Flash-Next (GGML experts at 80 rows: its passes bound elsewhere) on an
+// RTX PRO 6000, 4K/16K/64K 7710/44674/275226 ms against 7729/44771/276610, its buffers 3.91 GB against 1.96.  On a
+// Hopper GPU (sm_90) such a model takes 8192 from 16 GB: gpt-oss-120b on an H100 80 GB, its weights leaving 17.75 GB,
+// 16K/64K/128K q8 984/5420/15044 ms with 8192 against 1100/5869/15897 with 4096, bf16 773/4696/13643 against
+// 884/5052/14330, its passes' buffers 2.15 GB against 1.07 (bf16 inputs: 2.21 against 1.10).  The same bits at any pass
+// length (numerics.md: K).
 int auto_max_prefill_rows(const flyx_model_desc& desc) {
   return mxfp4_experts(desc) ? kAutoMaxMxfp4PrefillRows : kAutoMaxPrefillRows;
 }
 
-int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int max_rows) {
+int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int sm_major, int max_rows) {
   bool few_rows = false;  // an MoE block's MXFP4 experts under 256 rows a 4096-row pass on average
   for (int i = 0; i < desc.n_blocks; ++i)
     if (const flyx_block& b = desc.blocks[i]; mxfp4_moe(desc, b))
@@ -1105,10 +1108,11 @@ int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int max_
   const int most = auto_max_prefill_rows(desc);
   const int cap = max_rows > 0 ? std::min(most, max_rows) : most;
   const double free_gb = double(free_bytes) / 1e9;
-  const int rows = free_gb >= 48 || (few_rows && free_gb >= 24) ? most
-                   : free_gb >= 16                               ? kAutoMaxPrefillRows
-                   : free_gb >= 8                                ? 2048
-                                                                 : 1024;
+  const double few_rows_gb = sm_major == 9 ? 16 : 24;
+  const int rows = free_gb >= 48 || (few_rows && free_gb >= few_rows_gb) ? most
+                   : free_gb >= 16                                       ? kAutoMaxPrefillRows
+                   : free_gb >= 8                                        ? 2048
+                                                                         : 1024;
   return std::min(rows, cap);
 }
 
@@ -1121,7 +1125,7 @@ int Engine::auto_prefill_chunk() const {
   const int cap = max_auto_prefill_rows();
   flyx_memory_info info{};
   if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return std::min(1024, cap);
-  return prefill_chunk_for(info.free, model_->desc(), cap);
+  return prefill_chunk_for(info.free, model_->desc(), device_.sm_major, cap);
 }
 
 // Spend only the room left after placing the experts, K/V and `keep_sessions` full-context sessions, on passes of at
@@ -2497,7 +2501,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         const int max_rows = max_auto_prefill_rows();
         const int min_pf = std::min(kElasticMinPrefill, max_rows);
         const int t_wide = prefill_chunk_for(device_.mem_free - std::min(device_.mem_free, t.weights_bytes),
-                                             target.desc(), max_rows);
+                                             target.desc(), device_.sm_major, max_rows);
         if (min_pf < std::min(t_wide, joint_ctx)) {
           auto target_rt = [&](int rows) -> uint64_t {
             const int64_t sess =
@@ -2585,7 +2589,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.prefill_chunk > 0) return opt_.prefill_chunk;
     const int max_rows = max_auto_prefill_rows();
     return drafter_named && !target_resident_auto
-               ? prefill_chunk_for(free - std::min(free, e.weights_bytes), model_->desc(), max_rows)
+               ? prefill_chunk_for(free - std::min(free, e.weights_bytes), model_->desc(), device_.sm_major, max_rows)
                : std::min(kElasticMinPrefill, max_rows);
   };
   // What a session takes past the estimate's, measured on an open of this load (the round graphs' room, which only
@@ -4138,7 +4142,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           // price: their passes' cost is not link bytes), nor on a split the caller gave.
           const int least = fit_rows(est, free_vram),
                     wide = prefill_chunk_for(free_vram - std::min(free_vram, est.weights_bytes), model_->desc(),
-                                             max_auto_prefill_rows());
+                                             device_.sm_major, max_auto_prefill_rows());
           const bool link_prices_experts = est.cold_path != plan::kCpuPath && !est.cpu_experts;
           const bool fit_off_gpu =
               link_prices_experts &&
