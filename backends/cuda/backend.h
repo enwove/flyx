@@ -36,6 +36,7 @@
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/runtime/draft_ring.h"
 #include "backends/cuda/runtime/checked_size.h"
+#include "backends/cuda/runtime/copy_calendar.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
@@ -115,6 +116,13 @@ inline void destroy_side(SideStream& s) {
 //                         splits at a time (1 to 64, a power of two; 1: whole copies, as many buffers as
 //                         strata_copy_slots); default 0: 16 chunks where the ring is what keeps copies on the GPU
 //                         (copy_ring_buys), whole copies elsewhere
+//   copy_calendar=1       the copy ring's bytes as one ring of positions (runtime/copy_calendar.h): a pass's chunks
+//                         placed first-in first-out in read order, as many in flight as the bytes hold, each waiting
+//                         for the last item that wrote its positions; the stage lane (copies and stage_dma's
+//                         windows) started strictly in read order; its copies in pieces of copy_dma_us=N
+//                         microseconds of the lane's measured rate (150; 0: whole); copy_lead=N: chunks of up to
+//                         a ring's Nth (0: a fixed buffer's, as without it); copy_group=1: a copy's chunks that land
+//                         before its attention read by one scan (calendar::groups); the same bits
 //   strata_compact=1       remove the structural padding from hosted 256d three-bit Strata copies
 //   mtp_window=N          past 8 N positions of context, the MTP layer's draft steps read its last N positions
 //                         exactly (4096; 0: its whole cache on the device, every position exact) and the others
@@ -188,6 +196,12 @@ struct BackendOptions {
   int wide = 0;                  // wide=auto (0: wide lookup rounds where the GPU has room, open_model), 0 (1), 1 (2)
   int strata_copy_slots = 2;
   int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
+  // copy_calendar=1: the copy ring as one ring of positions, the stage lane in read order (runtime/tiers.cpp);
+  // copy_lead=N: a chunk of up to a ring's Nth (0: of a fixed buffer's positions); copy_dma_us=N: the lane's copies
+  // in pieces of what it moves in N microseconds (0: whole); copy_group=1: a copy's chunks that land before its
+  // attention (their copies wait for no chunk of its own) read by one scan.
+  bool copy_calendar = false, copy_group = false;
+  int copy_lead = 0, copy_dma_us = 150;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
   // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
   //   auto: keep low-bit copies and as many K/V layers as fit in WDDM pinned budget, spill remaining K/V layers to
@@ -662,6 +676,9 @@ struct flyx_bmodel : ModelAllocations {
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
   std::mutex graph_mu;
+  // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
+  // bytes a second, 0 until one did.
+  std::atomic<double> lane_rate{0};
   flyx::cuda::GraphPrices graph_prices;  // the device's (graph_prices of its compute capability), set at open
   std::map<const flyx_plan*, flyx::cuda::PlanGraph> round_graphs;
 
@@ -1252,12 +1269,29 @@ struct flyx_seq {
     int from = 0;  // first position the staging kernel copies; for a copy's chunk, DMA handles those before it
     int to = 0, parity = -1;  // prefill window [from, to) at parity
     int chunk = -1, slot = -1;
+    // copy_calendar: a copy's chunk at ring position `at` (calendar::place), its own copy from position `dma_lo` on
+    // (those before it the chunk before wrote, `joins`: it continues that chunk in the ring); the item of the order
+    // whose release its copy waits for (calendar::waits; -1: none).
+    int at = -1, dma_lo = -1, wait = -1;
+    bool joins = false;
   };
   flyx::cuda::SideStream stage_side{};
   std::vector<cudaEvent_t> stage_ready, stage_free;  // per staging: the K/V's (k's index), then the copies'
   std::vector<StageItem> stage_order;
   size_t stage_next = 0;
   bool stage_on = false;
+  // copy_calendar: the ring of positions in the copy ring's bytes (from copy_stage_off), the lane's copies' pieces
+  // (0: whole), the order's items started on the lane so far; stage_ready and stage_free an item of the order each.
+  bool calendar = false;
+  flyx::cuda::calendar::Layout ring_layout{};
+  size_t lane_piece = 0;
+  size_t stage_started = 0;
+  std::vector<int> stage_waits;  // calendar::waits of the order: StageItem::wait
+  // A copy of the lane in lane_piece pieces; the order's items from stage_started on, in order, whose waits are
+  // among the first `released` items (calendar::startable), started on the lane.
+  void lane_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t st) const;
+  void lane_start(size_t released);
+  flyx::cuda::StrataChunks::View ring_view(const flyx::cuda::KvBuf& kb, int at, int first) const;
   size_t stage_event(const StageItem& x) const {
     const flyx::cuda::KvBuf& b = kv[size_t(x.kv)];
     return x.copy ? staging.size() + size_t(x.slot) : size_t(x.parity >= 0 ? b.wslot[x.parity] : b.slot);
@@ -1284,6 +1318,9 @@ struct flyx_seq {
   void stage_begin(std::vector<StageItem> order, cudaStream_t st);
   void stage_ahead(const StageItem& x);
   void stage_wait(const flyx::cuda::KvBuf& kb, bool copy, cudaStream_t st);
+  // copy_calendar: before a group of a copy's chunks read by one scan, the copy of the order's item `ahead` past
+  // stage_next (a chunk of kb's copy) done.
+  void stage_wait_ahead(const flyx::cuda::KvBuf& kb, size_t ahead, cudaStream_t st);
   void stage_before(const flyx::cuda::KvBuf& kb, int pos_add, int span, cudaStream_t st);
   void stage_after(const flyx::cuda::KvBuf& kb, cudaStream_t st);
   void stage_end(cudaStream_t st);
