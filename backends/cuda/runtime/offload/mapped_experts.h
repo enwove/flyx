@@ -83,12 +83,12 @@ public:
   int planned_rows() const { return max_rows_.load(std::memory_order_relaxed); }
   void init_prefill(flyx_bmodel* model, const std::array<size_t, 2>& slots);
   void count_resident(size_t routes);
-  // Routed decode slots counted at the observations so far (request boundaries, prompt ends) and the resident ones
-  // among them (the hit rate's figures; the plan chooser reads them).
+  // A user request's routed decode slots recorded so far (each window's when a boundary or a prompt end reads the
+  // device's counts) and the resident ones among them, as the placement served them; the plan chooser reads them.
   void decode_counts(uint64_t* slots, uint64_t* hits) {
     std::lock_guard lock(mutex_);
-    *slots = slots_;
-    *hits = hits_;
+    *slots = decode_routes_;
+    *hits = decode_routes_ - decode_cold_;
   }
   void prefill(const Pass& ps, const MoeBlock& block, const MoeScratch* sc, float* out, bool accumulate, bool fused);
   void open();
@@ -142,7 +142,7 @@ private:
   // expert_hybrid_share=-2: every hybrid layer's tables measured, or this machine's from the cache (start_hybrid).
   void measured_takes(flyx_bmodel* model, CpuIsa isa);
   void publish_residency(std::pair<int, int> pair, Histogram& h) const;
-  bool record_decode(Histogram& h);
+  bool record_decode(std::pair<int, int> pair, Histogram& h);
   void observe(bool between_requests = false);
   std::vector<ProfileLayer> profile_layers() const;
   void save_profile(std::vector<ProfileLayer> taken);
@@ -158,6 +158,7 @@ private:
   uint8_t* scratch_ = nullptr;
   size_t granule_ = 0, sessions_ = 0;
   uint64_t hits_ = 0, slots_ = 0, full_routes_ = 0;
+  uint64_t decode_routes_ = 0, decode_cold_ = 0;  // decode_counts
   bool failed_ = false, pending_ = false, verbose_ = false;
   double observed_rows_ = 0, observed_remote_rows_ = 0;
   std::filesystem::path profile_;

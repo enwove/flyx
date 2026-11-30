@@ -331,10 +331,13 @@ void ExpertAddressSpace::count_resident(size_t routes) {
 }
 // Base placement keeps the device counters until its next observation.
 // Record only the increment since the last request; a prefix-only turn can leave both counters intact.
-bool ExpertAddressSpace::record_decode(Histogram& h) {
+bool ExpertAddressSpace::record_decode(std::pair<int, int> pair, Histogram& h) {
   bool changed = false;
   for (size_t i = 0; i < h.decode.size(); ++i) {
     const uint32_t delta = h.decode[i] - h.recorded[i];
+    // A user request's decode routes as the placement served them (decode_counts: the plan chooser's).
+    decode_routes_ += delta;
+    if (delta && !resident(pair, h.order.slot[i])) decode_cold_ += delta;
     h.heat[i] = add_routes(h.heat[i], delta);
     h.unsaved[i] = add_routes(h.unsaved[i], delta);
     changed |= delta != 0;
@@ -352,7 +355,7 @@ void ExpertAddressSpace::observe(bool between_requests) {
     CK(cudaMemcpy(h.order.counts.data(), h.device, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(h.decode.data(), h.device + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
     CK(cudaMemset(h.device, 0, 2 * n * sizeof(uint32_t)));
-    if (user_started_) record_decode(h);
+    if (user_started_) record_decode(pair, h);
     std::fill(h.recorded.begin(), h.recorded.end(), 0);
     const bool prompt_prior = has_prior_ && sole_requests_ == 2 && !between_requests;
     if (between_requests) h.lifetime_scores = has_prior_;
@@ -633,10 +636,10 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
         if (sessions_ == 1) CK(cudaStreamSynchronize(stream));
         else CK(cudaDeviceSynchronize());
         bool changed = false;
-        for (auto& [_, h] : histograms_) {
+        for (auto& [pair, h] : histograms_) {
           const size_t n = h.decode.size();
           CK(cudaMemcpy(h.decode.data(), h.device + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-          changed |= record_decode(h);
+          changed |= record_decode(pair, h);
         }
         if (changed) taken = profile_layers();
         if (verbose_)
