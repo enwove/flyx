@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/speculation/round_costs.h"
+
 namespace flyx {
 
 void RoundChooser::configure(const std::vector<int>* widths, const std::vector<int>* drafters,
@@ -18,7 +20,18 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   lookup_cost_ = lookup_cost_ms;
   lookup_costs_ = lookup_costs;
   lookup_accept_ = 0.75;
-  spec_.reset(widths, drafters, cost_ms, trunks, cost_per_token, cost_at, shared, costs);
+  int n_drafters = 0;
+  for (size_t i = 0; i < widths->size(); ++i) n_drafters = std::max(n_drafters, (*drafters)[i] + 1);
+  priced_.engine = costs;
+  priced_.load = cost_ms;
+  priced_.per_token = cost_per_token;
+  priced_.at = cost_at;
+  priced_.drafters = drafters;
+  priced_.trunks = trunks;
+  priced_.scale.assign(size_t(n_drafters), 1.0);
+  ratio_sum_.assign(size_t(n_drafters), 0.0);
+  ratio_n_.assign(size_t(n_drafters), 0.0);
+  spec_.reset(widths, drafters, cost_ms, trunks, cost_per_token, cost_at, shared, &priced_);
   stoppers_.clear();
   if (adaptive_checkpoints && !adaptive_checkpoints->empty()) {
     double plain_ms = 1.0;
@@ -82,6 +95,18 @@ double RoundChooser::lookup_cost(size_t k) const {
     return std::max(SpecController::kLeastMs, lookup_costs_->cost(k, context_));
   if (lookup_cost_ && k < lookup_cost_->size()) return std::max(SpecController::kLeastMs, (*lookup_cost_)[k]);
   return 1.0 + 0.02 * (*lookup_widths_)[k];  // before any timing: a row costs little beside the weights
+}
+
+double RoundChooser::Priced::unscaled(size_t round, int context) const {
+  if (engine) return engine->cost(round, context);
+  const double more = per_token ? (*per_token)[round] * std::max(0, context - at) : 0.0;
+  return (*load)[round] + more;
+}
+
+double RoundChooser::Priced::cost(size_t round, int context) const {
+  const int d = (*drafters)[round];
+  const bool chain = d >= 0 && !(trunks && (*trunks)[round] != 0);
+  return unscaled(round, context) * (chain && size_t(d) < scale.size() ? scale[size_t(d)] : 1.0);
 }
 
 bool RoundChooser::looks_up(size_t context) const {
@@ -218,7 +243,7 @@ RoundChoice RoundChooser::next_drafted(int context) {
 
 void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, const std::vector<int32_t>& tokens,
                           int in_flight, bool learn, int trunk_accepted, int actual_width, const float* draft_prob,
-                          const float* draft_margin) {
+                          const float* draft_margin, double ms) {
   if (emitted) {
     if (round.lookup) {
       if (round.width > 0) {  // the drafts put to the test: the accepted ones and the first rejected
@@ -266,6 +291,18 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
           }
       }
       spec_.observe(obs_index, accepted, trunk_accepted);  // the drafter's acceptance only
+      if (round.adaptive && ms > 0 && round.drafter >= 0 && size_t(round.drafter) < priced_.scale.size()) {
+        // What the clock measured against the price of the plan of the drafts it verified, where it ran (Priced).
+        const int ran_at = std::max(0, static_cast<int>(tokens.size()) - (accepted + 1));
+        const size_t d = size_t(round.drafter);
+        const double was = priced_.scale[d], price = priced_.unscaled(obs_index, ran_at);
+        if (price > 0) {
+          const double ratio = std::clamp(ms / price, was / RoundCosts::kClip, was * RoundCosts::kClip);
+          ratio_sum_[d] = SpecController::kAcceptKeep * ratio_sum_[d] + ratio;
+          ratio_n_[d] = SpecController::kAcceptKeep * ratio_n_[d] + 1;
+          priced_.scale[d] = (SpecController::kPrior + ratio_sum_[d]) / (SpecController::kPrior + ratio_n_[d]);
+        }
+      }
       // A fixed round's tokens are credited at its own plan's cost, at the context it ran at (tokens holds its own
       // already): its width may lie past the stopper's checkpoints.  The load's cost, as the checkpoints' are.
       if (!spec_.is_tree(round.index) && round.drafter >= 0 && size_t(round.drafter) < stoppers_.size() &&

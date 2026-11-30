@@ -1,0 +1,195 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/plan/request_plan.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+namespace flyx::plan {
+
+namespace {
+
+// The distinct cold experts `rows` rows touch in one visit, uniform routing (RFC 3.4's P = 1 - (1 - s)^R), by their
+// bytes over every visit.
+double cold_bytes(const JointShape& shape, int rows, int experts) {
+  if (shape.experts <= 0) return 0;
+  const double touch = 1.0 - std::pow(1.0 - double(shape.topk) / shape.experts, double(std::max(1, rows)));
+  return double(shape.moe_visits) * double(std::max(0, shape.experts - experts)) * touch * shape.expert_bytes;
+}
+
+// The exact positions before `at` past the device's part that a read of [0, at) takes over the link (AUTO: those
+// below the switch alone, past it the copy stands in).
+double exact_host_bytes(const JointShape& shape, const PlanPoint& p, int at, bool through_copy) {
+  const int end = through_copy ? std::min(at, p.strata_from) : at;
+  return end > p.device_positions ? double(end - p.device_positions) * double(shape.kv_bytes) : 0.0;
+}
+
+}  // namespace
+
+double round_cold_bytes(const JointShape& shape, int rows, int experts) { return cold_bytes(shape, rows, experts); }
+
+double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost,
+                        double other_cost) {
+  const double scan = at >= p.strata_from ? double(p.hosted) * double(shape.copy_bytes) * double(at) : 0.0;
+  return cold_cost * cold_bytes(shape, rows, p.experts) + other_cost * (scan + exact_host_bytes(shape, p, at, true));
+}
+
+namespace {
+
+// Solves the n x n system a x = b (n <= 3) by elimination with partial pivoting; false where it is singular.
+bool solve(int n, double a[3][3], double b[3], double x[3]) {
+  for (int i = 0; i < n; ++i) {
+    int pivot = i;
+    for (int r = i + 1; r < n; ++r)
+      if (std::fabs(a[r][i]) > std::fabs(a[pivot][i])) pivot = r;
+    if (std::fabs(a[pivot][i]) < 1e-12) return false;
+    std::swap(a[i], a[pivot]);
+    std::swap(b[i], b[pivot]);
+    for (int r = i + 1; r < n; ++r) {
+      const double f = a[r][i] / a[i][i];
+      for (int c = i; c < n; ++c) a[r][c] -= f * a[i][c];
+      b[r] -= f * b[i];
+    }
+  }
+  for (int i = n - 1; i >= 0; --i) {
+    double v = b[i];
+    for (int c = i + 1; c < n; ++c) v -= a[i][c] * x[c];
+    x[i] = v / a[i][i];
+  }
+  return true;
+}
+
+}  // namespace
+
+RoundFit fit_rounds(const RoundSample* s, int n) {
+  RoundFit fit;
+  std::vector<RoundSample> rows;
+  double cold2 = 0, other2 = 0;
+  for (int i = 0; i < n; ++i)
+    if (s[i].round_ms > 0 && (s[i].cold_ms > 0 || s[i].other_ms > 0)) {
+      rows.push_back(s[i]);
+      cold2 += s[i].cold_ms * s[i].cold_ms, other2 += s[i].other_ms * s[i].other_ms;
+    }
+  if (rows.empty()) return fit;
+  // A ridge towards the prices (cold 1, other 1) of one weight for both, 0.3 of a sample at the larger part's size: a
+  // residual goes mostly to the part that dominates the rounds, a part they barely hold stays near its price.  A
+  // compute towards 0 at 0.3 of a sample.
+  const double ridge = 0.3 * std::max(cold2, other2) / double(rows.size()), ridge_compute = 0.3;
+  auto fit_with = [&](bool compute, RoundFit* out) {
+    const int k = compute ? 3 : 2;  // unknowns: cold, other[, compute]
+    double a[3][3] = {}, b[3] = {}, x[3] = {};
+    for (const RoundSample& r : rows) {
+      const double v[3] = {r.cold_ms, r.other_ms, 1.0};
+      for (int i = 0; i < k; ++i) {
+        for (int j = 0; j < k; ++j) a[i][j] += v[i] * v[j];
+        b[i] += v[i] * r.round_ms;
+      }
+    }
+    a[0][0] += ridge, b[0] += ridge;
+    a[1][1] += ridge, b[1] += ridge;
+    if (compute) a[2][2] += ridge_compute;
+    if (!solve(k, a, b, x)) return false;
+    out->cold = x[0], out->other = x[1], out->compute_ms = compute ? x[2] : 0;
+    return true;
+  };
+  RoundFit got;
+  if (!fit_with(true, &got) || got.compute_ms < 0) {
+    got = {};
+    if (!fit_with(false, &got)) return fit;
+  }
+  got.cold = std::clamp(got.cold, kColdLeast, kColdMost);
+  got.other = std::clamp(got.other, kOtherLeast, kOtherMost);
+  got.compute_ms = std::max(0.0, got.compute_ms);
+  return got;
+}
+
+double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p, int from, int to) {
+  if (to <= from) return 0;
+  const int c = std::max(1, chunk);
+  double bytes = 0;
+  // Each pass reads its cold experts and every exact position before its end that is in host memory: prompt passes
+  // read the cache, never the copy.
+  for (int at = from; at < to;) {
+    const int end = std::min(to, at + c);
+    bytes += cold_bytes(shape, end - at, p.experts) + exact_host_bytes(shape, p, end, false);
+    at = end;
+  }
+  return bytes;
+}
+
+RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const RequestSpan& span, const LinkModel& link) {
+  const double rate = link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
+  RequestCost c;
+  c.prefill_ms = prefill_link_bytes(shape, span.chunk, p, span.reused, span.begin) / rate;
+  // Decode: the rounds' bytes averaged over eight stretches of [begin, end] (their ends, each half weighed: the
+  // trapezoid rule on bytes that grow in pieces linear in the position).
+  const int begin = std::max(0, span.begin), end = std::max(begin, span.end);
+  const double rounds = double(std::max(1, end - begin)) / std::max(1.0, span.tokens_per_round);
+  constexpr int kStretches = 8;
+  double mean = 0;
+  for (int i = 0; i <= kStretches; ++i) {
+    const int at = begin + int((int64_t(end - begin) * i) / kStretches);
+    mean += round_link_bytes(shape, span.rows, p, at, link.cold_cost, link.other_cost) *
+            (i == 0 || i == kStretches ? 0.5 : 1.0);
+  }
+  mean /= kStretches;
+  c.decode_ms = rounds * mean / rate;
+  return c;
+}
+
+double switch_ms(uint64_t bytes, const LinkModel& link) {
+  const double rate = link.switch_bytes_per_ms > 0 ? link.switch_bytes_per_ms
+                      : link.bytes_per_ms > 0      ? link.bytes_per_ms
+                                                   : kDefaultLinkBytesPerMs;
+  return link.switch_fixed_ms + double(bytes) / rate;
+}
+
+double expected_gain(const JointShape& shape, const PlanPoint& now, const PlanPoint& next, const RequestSpan* recent,
+                     int n, const LinkModel& link, double ewma, double back_ms) {
+  double sum = 0, weights = 0, w = 1;
+  for (int i = 0; i < n; ++i, w *= 1.0 - std::clamp(ewma, 0.0, 1.0)) {
+    const double gain =
+        request_cost(shape, now, recent[i], link).total() - request_cost(shape, next, recent[i], link).total();
+    sum += w * std::max(gain, -std::max(0.0, back_ms));
+    weights += w;
+  }
+  return weights > 0 ? sum / weights : 0.0;
+}
+
+SwitchVerdict judge_switch(const JointShape& shape, const PlanPoint& now, const PlanPoint& next,
+                           const RequestSpan& span, uint64_t switch_bytes, double later_ms, const LinkModel& link,
+                           const SwitchPolicy& policy, bool reverses) {
+  SwitchVerdict v;
+  const RequestCost a = request_cost(shape, now, span, link), b = request_cost(shape, next, span, link);
+  v.request_ms = a.total();
+  v.gain_ms = a.total() - b.total();
+  v.later_ms = later_ms;
+  v.cost_ms = switch_ms(switch_bytes, link);
+  const double margin = (reverses ? 2.0 : 1.0) * policy.cost_factor;
+  const int later = std::max(1, policy.horizon) - 1;
+  const double over_horizon = v.gain_ms + double(later) * later_ms;
+  char why[320];
+  if (v.gain_ms <= 0 || v.gain_ms < policy.min_gain * v.request_ms) {
+    std::snprintf(why, sizeof why, "gain %.0f ms of %.0f ms, under %.0f%%", v.gain_ms, v.request_ms,
+                  policy.min_gain * 100);
+  } else if (over_horizon < margin * v.cost_ms) {
+    std::snprintf(why, sizeof why,
+                  "gain %.0f ms and %.0f ms each for %d requests like the recent ones, under %.1fx the switch's %.0f ms",
+                  v.gain_ms, later_ms, later, margin, v.cost_ms);
+  } else if (policy.ttft_guard > 0 && v.cost_ms > policy.ttft_guard * a.prefill_ms) {
+    std::snprintf(why, sizeof why, "the switch's %.0f ms over %.0f%% of the prefill's %.0f ms", v.cost_ms,
+                  policy.ttft_guard * 100, a.prefill_ms);
+  } else {
+    v.go = true;
+    std::snprintf(why, sizeof why,
+                  "gain %.0f ms of %.0f ms (prefill %+.0f, decode %+.0f) and %.0f ms each for %d requests like the "
+                  "recent ones, for a %.0f ms switch",
+                  v.gain_ms, v.request_ms, a.prefill_ms - b.prefill_ms, a.decode_ms - b.decode_ms, later_ms, later,
+                  v.cost_ms);
+  }
+  v.why = why;
+  return v;
+}
+
+}  // namespace flyx::plan

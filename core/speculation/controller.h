@@ -161,6 +161,8 @@ class SpecController {
   static constexpr int kPayBack = 8, kProbeRounds = 2, kProbeMax = 8;
   static constexpr double kTreePrior = 8.0, kGuessRounds = 8.0, kLevelForget = 0.0, kProbeShare = 0.005;
   static constexpr double kCreditCap = 1.25;
+  // The moving average of a drafter's acceptance by position: over roughly the last ten rounds.
+  static constexpr double kAcceptKeep = 0.9;
 
   // Round i verifies widths[i] drafts of drafter drafters[i] (-1: none) and costs cost_ms[i] at a context of cost_at
   // tokens, cost_per_token[i] ms more for every token of context past it (null: none); trunks (null: no trees):

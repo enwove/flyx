@@ -596,6 +596,13 @@ int request_boundary(flyx_seq* s, int32_t begin) {
   });
 }
 
+int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out) {
+  if (!m || !out || experts_per_layer < 0) return fail("set_expert_residency: a null model or result, or a negative count");
+  *out = {};
+  if (!m->offload) return 1;
+  return guarded([&] { return m->offload->set_expert_residency(m, experts_per_layer, out); });
+}
+
 int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample) {
   flyx_prefill_input in{};
   in.tokens = tokens;

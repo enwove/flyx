@@ -802,8 +802,9 @@ strata_profile::Key strata_key(const flyx_bmodel* m, const flyx_seq_layout& l, c
 // evidence on the model for advise_switch, and says what FLYX_STRATA_ADVISE now reports for `layout` and why.  Every
 // call first forgets what an earlier one kept; `req` NULL only forgets.  Nothing measured where the switch is set or
 // the probe would not be faithful: a backend option's strata_from, no copy for the model, strata_profile=off, a round
-// not timed at load (the rest of a round is priced from it), K/V in pageable memory (its refinements gather on the
-// host, which the probe does not run), a switch at its floor or no depth worth measuring.
+// not timed at load (the rest of a round is priced from it; the probe's kernels are still launched once there, their
+// modules loaded with the model), K/V in pageable memory (its refinements gather on the host, which the probe does not
+// run), a switch at its floor or no depth worth measuring.
 int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
                           flyx_strata_report* out) {
   if (!m || !layout || !out) return fail("prepare_strata_advice: a null argument");
@@ -838,17 +839,47 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     if (!strata_takes(m, layout->method_arg ? layout->method_arg : 2))
       return finish(FLYX_STRATA_DEFAULT, "the backend keeps no copy for this model");
     if (m->opt.strata_profile == strata_profile::Mode::off) return finish(FLYX_STRATA_DEFAULT, "strata_profile=off");
+    const int n = std::clamp<int>(req->n_widths, 0, FLYX_STRATA_WIDTHS);
+    // A switch nothing prices is the fallback's, and the rounds past it read the copy all the same: the probe's
+    // kernels are launched once anyway, nothing measured, so their modules load here (CUDA loads a module at its first
+    // use) and not in a request's first rounds (NVFP4 Inkling-2 at 1M on a cold file cache: 128 tokens in 3.6 s
+    // against 1.4 s once loaded).
+    const auto unpriced = [&](const char* why) {
+      constexpr int kWarmAt = 1024;  // a short depth: no position from host memory
+      std::vector<strata_profile::Width> rows{{1, 0.0}};
+      for (int i = 0; i < n; ++i) {
+        const int r = req->rows[i];
+        if (r > 1 && r <= std::min(FLYX_MAX_ROWS, m->round_rows) &&
+            std::none_of(rows.begin(), rows.end(), [r](const strata_profile::Width& w) { return w.rows == r; }))
+          rows.push_back({r, 0.0});
+      }
+      const int at = std::min(kWarmAt, layout->max_ctx - FLYX_MAX_ROWS);
+      const double spent = std::isfinite(req->spent_ms) ? std::max(0.0, req->spent_ms) : strata_profile::kBudgetMs;
+      const double left = strata_profile::kBudgetMs - spent - took();
+      ResolvedPlacement placed;
+      std::string ignored;
+      if (at > 0 && left > 0 && resolve_placement(m, *layout, &placed, &ignored) && !placed.caches.empty() &&
+          !placed.pageable()) {
+        StrataProbe plan;
+        plan.widths = rows;
+        plan.depths = {at};
+        plan.round_at = at;
+        plan.budget_ms = plan.target_ms = left;
+        plan.warm_only = true;
+        strata_profile::Evidence unused;
+        probe_strata(m, *layout, placed, plan, &unused, &warm_ms, &ignored);
+      }
+      return finish(FLYX_STRATA_DEFAULT, why);
+    };
     // Every round the advice guards was timed at load: a width without its own time would price the switch from none.
     std::vector<strata_profile::Width> widths;
-    const int n = std::clamp<int>(req->n_widths, 0, FLYX_STRATA_WIDTHS);
     for (int i = 0; i < n; ++i) {
       if (req->rows[i] < 1 || req->rows[i] > std::min(FLYX_MAX_ROWS, m->round_rows) ||
           (i == 0) != (req->rows[i] == 1) || !(req->round_ms[i] > 0) || !std::isfinite(req->round_ms[i]))
-        return finish(FLYX_STRATA_DEFAULT, "a round not timed at load (or of rows the rounds do not take)");
+        return unpriced("a round not timed at load (or of rows the rounds do not take)");
       widths.push_back({req->rows[i], req->round_ms[i]});
     }
-    if (widths.empty() || req->round_at <= 0)
-      return finish(FLYX_STRATA_DEFAULT, "no round timed at load to price the switch against");
+    if (widths.empty() || req->round_at <= 0) return unpriced("no round timed at load to price the switch against");
     ResolvedPlacement placed;
     std::string why;
     if (!resolve_placement(m, *layout, &placed, &why)) return finish(FLYX_STRATA_DEFAULT, "the placement: " + why);

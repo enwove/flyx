@@ -45,6 +45,42 @@ class Session {
   // generation on such a session fails with init_error() (empty: init was not called).
   flyx_seq* seq() { return seq_; }
   const std::string& init_error() const { return init_error_; }
+  const plan::SessionPlan& plan() const { return plan_; }
+
+  // ---- the same state in another layout (a request's plan, Engine::relayout_plan) ----------
+  struct Relayout {
+    bool moved = false;   // the session is on the new layout (false: still on its old one, or on none)
+    uint64_t bytes = 0;   // the state's snapshot: these bytes went to host memory and came back
+    double ms = 0;        // the whole move, the sequences' release and creation among it
+    int from = 0, at = 0; // the state's position before, and after (the latest a fresh prefill reproduces)
+  };
+  // Moves this session's state to a sequence of layout `to`: a checkpoint of the state saved to host memory, the
+  // sequence and its leases released, one of `to` created, the snapshot loaded into it.  Where positions and copies
+  // are placed never changes their bits (snapshots load across placements, `to` keeping the caches' formats and the
+  // AUTO switch), so what follows is the same as without the move.  The session's other checkpoints go (their slots
+  // were the old sequence's).  Only between rounds with nothing in flight on the sequence.  next: the prompt about
+  // to run, whose token at the state's end is the snapshot's next input.  false with *err: `to` was refused (the
+  // session back on its old layout, its state there: out->moved false, seq() set) or the state was lost (at 0); seq()
+  // null where neither layout could be created again.
+  bool relayout(const plan::SessionPlan& to, const std::vector<int32_t>& next, Relayout* out, std::string* err);
+  // relayout in two halves, for a caller that changes what the device holds in between (Engine's request plans):
+  // detach saves the state to host memory and releases the sequence and its leases (false: nothing changed, the
+  // session where it was); attach creates the sequence of `to` and loads the state (false with seq() set: the state
+  // lost, at 0).  Between them the session has no sequence.  attach refused (false, seq() null) leaves the state
+  // parked and the session's history as it was, for another layout; abandon gives them up where none can be made.
+  struct Parked {
+    static constexpr uint64_t kPiece = SnapshotStore::kPieceBytes;
+    std::vector<HostBuffer> pieces;
+    std::vector<void*> at_piece;
+    uint64_t bytes = 0;     // the state's snapshot (0: nothing to keep)
+    int from = 0, at = 0;   // the state's position, and the checkpoint's
+    plan::SessionPlan plan; // the plan it left
+    double t0 = 0;
+  };
+  bool detach(Parked* out, std::string* err);
+  bool attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
+              std::string* err);
+  void abandon(Parked& parked);
 
   // ---- what a new prompt can keep of this session ----------------------------------------
   // Tokens for `text` (a whole rendered conversation).  Where the text
@@ -169,6 +205,9 @@ class Session {
   std::vector<int>* trace_rounds = nullptr;
 
  private:
+  // The slot a new checkpoint takes: an empty one, else the least recently used one neither kept nor the system's;
+  // -1 where all are.
+  int checkpoint_slot() const;
   void share_checkpoint(int slot, bool spare_only, const SnapshotStore::Entry* restore = nullptr);
   // Slot and position of the longest local checkpoint the prompt can resume; {-1, 0} when none matches.
   // `restart`: only checkpoints a restart serves (restart_serves), as a stored snapshot load_snapshot gives.
@@ -181,6 +220,8 @@ class Session {
                                    std::string* err, bool require_head = false,
                                    const FreshPasses* restart = nullptr);
   void cut_checkpoints(int pos);
+  // The state, its tokens and checkpoints gone: the session as new (a fresh prefill).
+  void forget_state();
   // Whether the state at `to`, a round tail from `from` (-1: none), serves a prompt of n tokens whose fresh prefill
   // starts its last pass at fresh_last (round_tail).
   static bool tail_serves(int from, int to, size_t n, int fresh_last);

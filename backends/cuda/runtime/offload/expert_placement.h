@@ -25,7 +25,6 @@ struct ColdWorkspace {
   StagingRing<2> staging;
   size_t next_slot = 0;
   std::map<const ColdMatrix*, ExpertResidency> placements;
-  std::map<int, std::vector<uint64_t>> global_scores;
   size_t sessions = 0;
   bool pending_counts = false, failed = false;
   // A user's request has begun (request_boundary): from then on prompt passes' routes move experts.  The load's own

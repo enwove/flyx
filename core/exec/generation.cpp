@@ -146,11 +146,6 @@ bool Generation::start() {
   if (!prompt_runs(*e_, prompt, &why)) return fail(why, false);
   if (s_->capacity() < request_capacity(*e_, req_)) return fail("request exceeds the allocated sequence capacity", false);
 
-  if (api_->request_boundary) {
-    if (api_->request_boundary(s_->seq(), 1) != 0) return fail(api_->last_error(), false);
-    request_started_ = true;
-  }
-
   auto finite = [](float v, float fallback = 0.f) { return std::isfinite(v) ? v : fallback; };
   g_ = {};
   const float temp = finite(req_.sampling.temperature);
@@ -195,6 +190,19 @@ bool Generation::start() {
   fresh_ = fresh_passes();
   int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
   if (reused < 0) return fail(err, true);
+  // The request's plan (Engine::plan_boundary), its prefix reuse known: before its request boundary opens, as the
+  // backend moves expert residency at quiescence alone.  Its time counts in the request's, the first token's too.
+  if (e_->plan_boundary(*s_, req_, reused, &result_.plan_note)) {
+    if (!s_->seq()) return fail("the request's plan left the session no sequence (" + s_->init_error() + ")", false);
+    reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
+    if (reused < 0) return fail(err, true);
+  }
+  result_.plan = e_->plan_facts(s_->plan());
+  // From here prompt passes' routes move experts (request_boundary).
+  if (api_->request_boundary) {
+    if (api_->request_boundary(s_->seq(), 1) != 0) return fail(api_->last_error(), false);
+    request_started_ = true;
+  }
   // Penalties count the reply's tokens, and a reply starts here with none.
   if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
     return fail(std::string("set_reply: ") + api_->last_error(), true);
@@ -266,7 +274,10 @@ FreshPasses Generation::fresh_passes() const {
   FreshPasses fresh;
   for (int32_t at : req_.checkpoints)  // a fresh request's last cut: its passes restart there (prefill())
     if (at > 0 && at < n_ && !vision::inside_media_span(req_.media_spans, at)) fresh.cut = std::max(fresh.cut, int(at));
-  const int chunk = e_->prefill_chunk();
+  // On the load's own grid (prefill_base): passes joined wider keep its last pass of a round's rows or fewer, so a
+  // fresh prefill ends in a long pass, or not, as at the load's size (a 2,049-token prompt in passes of 1,024 joined to
+  // 4,096: a pass of 2,048 rows and the last row's round; on the joined grid it was one pass of 2,049).
+  const int chunk = e_->prefill_base();
   if (e_->prefill_align() == 1 && chunk > FLYX_MAX_ROWS) fresh.last = fresh.cut + (n_ - 1 - fresh.cut) / chunk * chunk;
   return fresh;
 }
@@ -727,9 +738,12 @@ bool Generation::round(bool wait, bool* busy) {
   const bool unshared = e_->generations() == 1 && e_->generation_epoch() == epoch_at_launch;
   --in_flight_;
   const long ran = was.lookup ? long(was.index) : ran_as(was, r);
-  if (timed && unshared && r.n_tokens > 0 && ran >= 0 && was.measures_fixed_cost(e_->model()))
+  // The clock's time for the round (0: it tells none): the fixed rounds' costs learn it, and the chooser holds a
+  // drafter's adaptive rounds to plain decoding by it (RoundChooser::result).
+  const double took = timed && unshared && r.n_tokens > 0 ? read_at - (behind ? read_ms_ : launched_at) : 0.0;
+  if (took > 0 && ran >= 0 && was.measures_fixed_cost(e_->model()))
     if (RoundCosts* costs = was.lookup ? e_->lookup_costs() : e_->round_costs())
-      costs->observe(size_t(ran), ran_at, read_at - (behind ? read_ms_ : launched_at));
+      costs->observe(size_t(ran), ran_at, took);
   read_ms_ = read_at;
   if (r.n_tokens > 0) {
     s_->record(r, was.lookup ? -1 : static_cast<int>(was.index));
@@ -763,7 +777,7 @@ bool Generation::round(bool wait, bool* busy) {
            r.drafts[trunk_accepted] == r.tokens[trunk_accepted])
       ++trunk_accepted;
   rounds.result(was, r.n_tokens > 0, r.n_accepted, s_->tokens(), in_flight_, !finish_, trunk_accepted,
-                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin);
+                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin, took);
   if (finish_) return true;  // the reply has ended: the rounds still in flight are read, nothing more is shown
   const int bad = rejected(r);
   if (bad >= 0) return choose_again(r, bad);
@@ -810,6 +824,7 @@ bool Generation::finish_up() {
   u.decode_ms = os::now_ms() - decoding_ms_;
   u.new_tokens = emitted_;
   u.finish_reason = finish_;
+  e_->plan_observe(result_.plan, u.reused_tokens, n_, result_.output_tokens(), u);
   s_->publish(req_.prompt, reply_.tokens(), reply_.published(), result_.stop_token,
               req_.media_spans.empty() ? nullptr : &req_.media_spans,
               req_.rendered_text.empty() ? nullptr : &req_.rendered_text,

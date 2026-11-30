@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include <cuda.h>
+
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_placement.h"
@@ -28,6 +30,28 @@ cudaError_t allocation_error = cudaSuccess;
 
 void require(bool ok, const char* what) {
   if (!ok) throw std::runtime_error(std::string(what) + ": " + g_error);
+}
+
+// A refused expert page names the memory that is short: a host page's refusal is the machine's memory (the elastic load
+// must not keep fewer experts on the GPU for it, which would ask more of it), a device page's the GPU's.
+void expert_page_refusals() {
+  const auto thrown = [](int result, bool host) {
+    try {
+      expert_page_check(result, host, 64ull << 20, "allocating expert page");
+    } catch (const OutOfHostMemory& e) {
+      return std::string("host: ") + e.what();
+    } catch (const OutOfDeviceMemory&) {
+      return std::string("device");
+    } catch (const std::exception&) {
+      return std::string("other");
+    }
+    return std::string("none");
+  };
+  const std::string host = thrown(CUDA_ERROR_OUT_OF_MEMORY, true);
+  require(host.rfind("host: out of host memory: 64 MiB", 0) == 0, "a refused host page: OutOfHostMemory");
+  require(thrown(CUDA_ERROR_OUT_OF_MEMORY, false) == "device", "a refused device page: OutOfDeviceMemory");
+  require(thrown(CUDA_ERROR_INVALID_VALUE, true) == "other", "another error on a host page: neither");
+  require(thrown(CUDA_SUCCESS, true) == "none", "a page made: nothing thrown");
 }
 
 void certified_head_capability() {
@@ -755,6 +779,86 @@ void route_budget_and_ticket() {
   if (concentrated.direct)
     require(concentrated.prefill_slots[0] && concentrated.prefill_slots[1],
             "stage the concentrated layer when its expected host routes reach one per row");
+  // Mapped experts: the misses spread evenly over as many layers as can each still stage their host experts for a
+  // prompt pass (experts / top_k = 8 cold a layer here), never fewer than that in a layer that has any (the old rule
+  // put 16 in one layer at 28 of 32, and 128 - 7 * 8 = 72 of Inkling-2's 128 at 120).
+  for (int cap : {experts - 2, experts - 4, experts - 6, experts - 7}) {
+    options.gpu_experts = cap;
+    const auto plan = plan_offload(desc, options);
+    if (!plan.direct) continue;
+    const int total = layers * (experts - cap), stage = experts / 4;
+    int sum = 0, used = 0, least = experts, most = 0;
+    for (const auto& blk : blocks) {
+      const int cold = experts - plan.hot[blk.moe.gate_up];
+      require(plan.hot[blk.moe.down] == plan.hot[blk.moe.gate_up], "both projections share a mapped layer's split");
+      sum += cold;
+      if (!cold) continue;
+      ++used;
+      least = std::min(least, cold);
+      most = std::max(most, cold);
+    }
+    require(sum == total, "spreading mapped misses conserves the requested expert count");
+    require(used == std::max(1, total / stage) && least >= stage && most - least <= 1,
+            "mapped misses spread evenly over as many layers as stage their host experts");
+    require(plan.prefill_slots[0] && plan.prefill_slots[1], "every layer with mapped misses stages them for prompts");
+    // The groups a residency change splits by (set_resident): every mapped layer in one, the same split again.
+    size_t grouped = 0;
+    for (const auto& g : plan.groups) {
+      const auto split = mapped_cold_split(g.experts, g.routed, g.layers.size(), cap);
+      for (size_t i = 0; i < g.layers.size(); ++i)
+        require(plan.hot[g.layers[i].first] == g.experts - split[i] && plan.hot[g.layers[i].second] == g.experts - split[i],
+                "a residency change's split is the load's");
+      grouped += g.layers.size();
+    }
+    require(grouped == blocks.size(), "every mapped layer in a group a residency change splits");
+  }
+
+  // Windows lends a process a pinned (non-local) budget that does not follow the RAM free; pinned_host_mb stands in
+  // for it here.  Mapped experts whose host pages do not fit it take the CPU path, its cold experts in pageable
+  // memory and only its staging pinned, rather than fail the open; a budget that holds them keeps the mapped path.
+  options.gpu_experts = experts / 2;
+  options.pinned_host_mb = -1;
+  const auto mapped = plan_offload(desc, options);
+  options.expert_direct = false;
+  const auto cpu = plan_offload(desc, options);
+  options.expert_direct = true;
+  if (mapped.direct && cpu.pinned_bytes < mapped.pinned_bytes) {
+    options.pinned_host_mb = int((cpu.pinned_bytes + mapped.pinned_bytes) / 2 >> 20);
+    const auto tight = plan_offload(desc, options);
+    require(!tight.direct && tight.pinned_bytes <= (uint64_t(options.pinned_host_mb) << 20),
+            "mapped experts past the pinned budget take the CPU path within it");
+    require(tight.cpu_why.find("pinned host memory budget") != std::string::npos,
+            ("the CPU path past the pinned budget says so: " + tight.cpu_why).c_str());
+    options.pinned_host_mb = int((mapped.pinned_bytes >> 20) + 1);
+    require(plan_offload(desc, options).direct, "a pinned budget that holds the host pages keeps the mapped path");
+    options.pinned_host_mb = -1;
+  }
+  // No expert resident stays mapped: every page in host memory, read by the GPU's kernels (every split the same
+  // tokens).  The CPU path, whose arithmetic makes the tokens depend on the split, is expert_direct=0's, or where the
+  // driver maps no pages (VMM off for the process), and the plan says why.
+  options.gpu_experts = 0;
+  if (expert_pages_supported()) {
+    const auto none = plan_offload(desc, options);
+    require(none.direct && !none.cold.pairs && none.cpu_why.empty() && !none.resident_expert_bytes,
+            "no expert resident stays on mapped pages");
+    vmm_fallback_for_test(true);
+    const auto no_vmm = plan_offload(desc, options);
+    vmm_fallback_for_test(false);
+    require(!no_vmm.direct && no_vmm.cold.pairs && no_vmm.cpu_why.find("virtual memory management is off") !=
+                                                      std::string::npos,
+            ("where VMM is off the CPU path takes them, saying why: " + no_vmm.cpu_why).c_str());
+    require(expert_pages_supported(), "VMM back for the rest of the tests");
+  }
+  options.expert_direct = false;
+  const auto asked = plan_offload(desc, options);
+  require(!asked.direct && asked.cold.pairs && asked.cpu_why == "expert_direct=0 asks for it",
+          ("expert_direct=0 takes the CPU path: " + asked.cpu_why).c_str());
+  options.expert_direct = true;
+  options.gpu_experts = experts / 2;
+  require(pinned_left(16ull << 30, 0) == (16ull << 30) - (1ull << 30), "pinned budget: a sixteenth reserved");
+  require(pinned_left(4ull << 30, 1ull << 30) == (3ull << 30) - (512ull << 20), "pinned budget: at least 512 MiB");
+  require(pinned_left(4ull << 30, 4ull << 30) == 0 && pinned_left(1ull << 30, UINT64_MAX) == 0,
+          "pinned budget: none past the usage, no wrap");
 
   CudaStream stream;
   CudaEvent fallback;
@@ -1415,6 +1519,13 @@ void env_aliases() {
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);
   }
+  // An ablation taken out keeps no key: the CPU path's scores pooled across layers (expert_global, 57.99% decode hits
+  // against 74.85% for each layer's own, weight-offload.md).
+  {
+    BackendOptions o;
+    std::string err;
+    require(!parse_options("expert_global=1", &o, &err) && !err.empty(), "expert_global is no longer an option");
+  }
 
   // The process environment (no lookup given: std::getenv), read again at each load.
   auto put = [](const char* name, const char* value) {
@@ -1450,6 +1561,7 @@ cudaError_t test_cuda_malloc(void** ptr, size_t bytes) {
 int main() {
   using namespace flyx::cuda;
   try {
+    expert_page_refusals();
     vision_estimates();
     companion_estimates();
     route_budget_and_ticket();

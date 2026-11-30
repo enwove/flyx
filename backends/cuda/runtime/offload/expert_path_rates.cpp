@@ -300,6 +300,7 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
     r.cpu = o->expert_cpu_gpu_order && o->expert_cpu_kernels ? r.cpu_gpu : r.cpu_ggml;
     r.exact = rounds == kNvfp4RoundsQ8 ? r.exact_q8 : rounds == kNvfp4RoundsVec ? r.exact_vec : 0;
     path = choose_expert_path(r);
+    o->expert_path_chosen = true;
     double mapped, hybrid, cpu;
     expert_path_times(r, &mapped, &hybrid, &cpu);
     std::snprintf(reason, sizeof(reason),

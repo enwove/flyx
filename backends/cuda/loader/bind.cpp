@@ -14,7 +14,9 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <set>
 
@@ -27,6 +29,27 @@ Norm head_norm(WeightLoader& L, const flyx_norm& n) { return n.w < 0 ? Norm{} : 
 
 void expect(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error(what);
+}
+
+// Whether cold experts on the CPU make the tokens depend on the split: not under q8x on an NVFP4 expert file
+// (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the GPU's order give the GPU's bits at every
+// placement), unless expert_split_strict asks for the report before q8x.
+bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo) {
+  const bool q8x = nvfp4_expert_file(d) && nvfp4_rounds_of(bo.kernels) == kNvfp4RoundsQ8 &&
+                   bo.kernels.moe_situ == kSituExact && bo.expert_cpu_gpu_order;
+  return bo.expert_split_strict || !q8x;
+}
+
+// Cold experts on the CPU compute with its own arithmetic, so the tokens depend on the split (mapped experts give
+// every split the same): the load says so whatever -v, once a process for each reason (an elastic load opens again).
+// Under q8x they give the GPU's bits, so there is nothing to say.
+void say_cpu_path(const std::string& why) {
+  static std::mutex mu;
+  static std::set<std::string> said;
+  std::lock_guard<std::mutex> lock(mu);
+  if (!said.insert(why).second) return;
+  std::fprintf(stderr, "flyx-cuda: cold experts on the CPU path, its arithmetic: the tokens depend on the split (%s)\n",
+               why.empty() ? "mapped expert pages unavailable" : why.c_str());
 }
 
 // The state indices of the description -> this backend's tables.
@@ -1279,6 +1302,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     is_draft[size_t(i)] = is_mtp[size_t(i)] || is_dflash[size_t(i)] || is_dspark[size_t(i)];
 
   auto offload = plan_offload(d, m->opt);
+  if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt)) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
   std::unique_ptr<WeightLoader> streaming;
@@ -1618,6 +1642,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   if (offload.cold.pairs) m->offload->init_experts(m, offload);
   if (offload.prefill_slots[0]) m->offload->mapped_experts().init_prefill(m, offload.prefill_slots);
   if (m->offload && m->offload->maps_experts()) {
+    m->offload->mapped_experts().set_split(std::move(offload.groups));
     m->offload->mapped_experts().load_profile();
     m->offload->mapped_experts().start_hybrid(m);
   }
@@ -2060,9 +2085,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   // ColdShape::include: a layer's cold experts on the CPU, whose own arithmetic makes the tokens depend on the split;
   // not under q8x on an NVFP4 expert file (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the
   // GPU's order give the GPU's bits at every placement), unless expert_split_strict asks for the report before q8x.
-  const bool q8x = nvfp4_expert_file(*desc) && nvfp4_rounds_of(bo.kernels) == kNvfp4RoundsQ8 &&
-                   bo.kernels.moe_situ == kSituExact && bo.expert_cpu_gpu_order;
-  out->cpu_experts = offload.cold.pairs != 0 && (bo.expert_split_strict || !q8x);
+  out->cpu_experts = offload.cold.pairs != 0 && cpu_path_moves_tokens(*desc, bo);
   out->weights_bytes =
       size_add(size_add(target_bytes, vision_gpu_bytes),
                size_add(out->draft_weights_bytes, size_add(offload.resident_expert_bytes, offload.workspace_bytes)));

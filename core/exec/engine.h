@@ -5,8 +5,11 @@
 
 #include <cstdint>
 #include <atomic>
+#include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,7 +19,9 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
+#include "core/plan/joint_fit.h"
 #include "core/plan/plans.h"
+#include "core/plan/request_plan.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
 #include "core/speculation/controller.h"
@@ -28,6 +33,9 @@
 #include "flyx/flyx.h"
 
 namespace flyx {
+
+class Session;
+struct GenerateRequest;
 
 // The shortest context a context the caller did not ask for shrinks to when its session does not fit (llama.cpp's
 // --fit stops at the same); shorter, the load fails and says what would fit.
@@ -176,9 +184,15 @@ struct EngineOptions {
 // FLYX_CHAT_NATIVE=0 turns chat_native off, FLYX_LOOKUP=0 lookup, FLYX_DRAFT_TREES=1 / 0 turns draft_trees on / off.
 // The only place the engine reads the environment.
 void apply_environment(EngineOptions* o);
+// The drafters a model file's "recommended"."drafter" names, in order: a --drafter word, or a non-empty list of named
+// drafters (no "", all or none), each once.  False, *out empty, for anything else (flyx pack refuses it, a load
+// ignores it).
+bool recommended_drafters(const nlohmann::json& drafter, std::vector<std::string>* out);
 // The settings a model file's header recommends ("recommended": flyx pack --recommended), applied by load() after
-// apply_environment: "drafter" when o->drafter is still empty and o names no drafter file (and o->speculative).
-void apply_recommended(const nlohmann::json& header, EngineOptions* o);
+// apply_environment: "drafter" when o->drafter is still empty and o names no drafter file (and o->speculative).  A
+// list of drafters sets the first; the rest, in order, go to *later (load() tries them for a longer context).  True
+// when it set the drafter.
+bool apply_recommended(const nlohmann::json& header, EngineOptions* o, std::vector<std::string>* later = nullptr);
 
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
 // stay loaded while *api is used.
@@ -286,6 +300,9 @@ class Engine {
   int prefill_align() const { return prefill_align_; }
   // Rows per prefill pass: the option, as a multiple of prefill_align().
   int prefill_chunk() const { return prefill_chunk_; }
+  // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
+  // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
+  int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
   int prefill_end(int pos, int tokens, int next_cut) const;
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left
@@ -316,6 +333,10 @@ class Engine {
   int sessions_that_fit() const;  // more sessions the budget allows now (large number if unknown)
   const plan::SessionPlan& full_session() const { return full_session_; }
   plan::SessionPlan plan_for_capacity(int capacity) const;
+  // A session of `layout` with its bill (seq_size): another placement of the same caches for Session::relayout,
+  // whose snapshots load across placements only.  So `layout` keeps the loaded sessions' method, its argument and
+  // their literal AUTO switch; false with *err where it does not or the backend refuses it.
+  bool session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const;
   bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err);
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
   uint64_t host_room() const { return host_ledger_.budget(); }
@@ -323,9 +344,128 @@ class Engine {
   std::string memory_report() const;
   PlanShadow* plan_shadow() const { return plan_shadow_.get(); }
 
+  // ---- a request's plan (core/plan/request_plan.h; core/exec/request_plans.cpp) -------------
+  // At each request's boundary the engine can move to the expert residency and session placement the request's
+  // expected length runs fastest on (the load's joint fit, per request): fewer experts and the session's low-bit
+  // copies on the GPU for a long document, the most experts for short requests.  Only on mapped experts, whose
+  // placement changes no token, with no explicit --gpu-experts or K/V tiers, and only while one generation runs.
+  // What a request ran on: the plan's epoch, resident experts a layer (-1: no expert axis) and its session's layout.
+  struct PlanFacts {
+    uint64_t epoch = 0;
+    int experts = -1;
+    flyx_seq_layout layout{};
+    int copies = 0;       // the session's caches with a low-bit copy (flyx_seq_size::copies)
+    int strata_from = 0;  // the first position its rounds read through the copy (flyx_seq_size::strata_from)
+  };
+  // One change at a request's boundary: "layout" (expert residency and the session's placement), from and to, its
+  // measured time and bytes (pages moved, the session's state out and back), the pages moved and why.
+  struct PlanChange {
+    uint64_t epoch = 0;
+    std::string type, from, to, why;
+    double seconds = 0;
+    uint64_t bytes = 0;
+    uint32_t pages = 0;
+  };
+  // The plan a request would run on, without moving anything (the planner's estimate-only interface).
+  struct PlanQuery {
+    int prompt = 0;           // the request's prompt tokens
+    int reused = 0;           // of them, already in its session's state
+    int expected_length = 0;  // its expected end position (prompt and reply); 0: the prompt and the expected reply
+    enum class Drafter { kOn, kOff, kReleased } drafter = Drafter::kOn;
+    bool cpu_path = false;    // cold experts computed on the CPU: the split changes tokens, so no switching
+  };
+  struct PlanEstimate {
+    bool ok = false;           // false: why
+    std::string why;
+    int experts = -1;          // resident experts a layer
+    int copies_gpu = 0, copies_host = 0;
+    int device_positions = 0, strata_from = 0;
+    uint64_t room_left = 0;    // device bytes the session leaves free
+    bool gate4 = false;        // every plan gives the same tokens (mapped experts), drafted or not
+    uint64_t link_bytes = 0;   // the switch's: expert pages and the session's state, out and back
+    uint64_t state_bytes = 0;  // of them, the session's state once (the host memory its snapshot takes meanwhile)
+    uint32_t expert_pages = 0; // pages whose backing moves (2 MiB each on the CUDA backend)
+    int graph_rebuilds = 0;    // the session's round graphs captured again (a new sequence)
+    double request_ms = 0;     // the request's predicted link time on it
+    double switch_ms = 0;      // the switch's predicted time
+    bool switch_pays = false;  // the rule would move there (judge_switch)
+    plan::SessionPlan session; // the session's plan there
+    plan::RequestSpan span;    // the request it priced
+  };
+  bool plan_dynamic() const { return dyn_.on; }
+  const std::string& plan_dynamic_off() const { return dyn_.off_why; }
+  uint64_t plan_epoch() const;
+  std::vector<PlanChange> plan_changes() const;  // the recent ones, oldest first
+  PlanFacts plan_facts(const plan::SessionPlan& session) const;
+  PlanEstimate plan_estimate(const PlanQuery& q, const plan::SessionPlan& session) const;
+  // At a request's boundary (Generation::start, after its prefix is reused and before its first pass, while it is the
+  // only generation): the plan for it, moved to where it pays.  True where the session's state moved (to prepare it
+  // again); *note says what was decided.
+  bool plan_boundary(Session& s, const GenerateRequest& req, int reused, std::string* note);
+  // Moves `s` and the residency to `target` (plan_estimate's) now, as plan_boundary does once it decides: only while
+  // it is the only generation and its request boundary is not open.  `next`: the prompt about to run.  True where the
+  // session's state moved (prepare it again; *out the change, recorded, with its measured time and bytes); false where
+  // nothing moved (out->why).
+  bool plan_move(Session& s, const PlanEstimate& target, const std::vector<int32_t>& next, const std::string& why,
+                 PlanChange* out);
+  // After a request: what it was and what it cost, for the next boundaries' expectations.
+  void plan_observe(const PlanFacts& ran, int reused, int prompt, int output, const flyx_usage& usage);
+  // A change made at the current request's boundary besides the layout (the planner's cold-path plan, type "cold"),
+  // recorded with the layout's: the layout first, then the rest, one epoch increment for the boundary however many
+  // change.  Returns the epoch it records under.
+  uint64_t plan_record(PlanChange change);
+
  private:
+  // The per-request plans' state (request_plans.cpp).
+  struct DynamicPlans {
+    bool on = false;
+    std::string off_why;       // why they are off (plan_dynamic_off)
+    plan::KvTiers tiers;       // the load's
+    plan::JointShape shape;    // the target's
+    int experts = -1;          // resident experts a layer now
+    int load_experts = -1;     // ... at load
+    int high = 0;              // the most a split may take (the estimate's whole fit)
+    flyx_open_options open{};  // the load's open options, for estimates at other splits
+    std::string open_text;     // their backend options
+    uint64_t estimate_free = 0, estimate_total = 0;
+    plan::LinkModel link;
+    plan::SwitchPolicy policy;
+    std::deque<plan::RequestSpan> recent;  // newest first
+    std::deque<plan::RoundSample> rounds;  // the recent requests' decode, newest first (plan::fit_rounds)
+    double output_ewma = 0;    // a reply's tokens (0: none seen)
+    double tokens_per_round = 1;
+    double rows = 1;           // a decode round's rows (1 + drafts verified)
+    uint64_t epoch = 0;
+    std::deque<PlanChange> changes;
+    int since_switch = 1 << 20;  // requests since the last switch
+    uint64_t boundary = 0, epoch_boundary = 0;  // request boundaries so far, and the one the epoch last moved at
+    int last_direction = 0;      // the last switch's: +1 towards more experts, -1 fewer
+  };
+  // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
+  std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
+  void setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
+                           const flyx_open_options& open, const std::string& open_text);
+  // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the
+  // session's plan there; false where none fits.
+  // own_held: the session's leases are still held (its own room counts as free for it).
+  bool plan_candidate(const plan::SessionPlan& session, bool own_held, int experts, plan::PlanPoint* point,
+                      plan::SessionPlan* placed, uint64_t* room_left) const;
+  plan::PlanPoint plan_point(const plan::SessionPlan& session, int experts) const;
+  std::string plan_text(const plan::PlanPoint& p) const;
+  mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread
+  mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;
+  DynamicPlans dyn_;
+
+  // load()'s body; joint_lowered_: the joint fit kept fewer experts than the weights' fit (a retry without it follows
+  // where such a load fails).
+  bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit);
+  bool joint_lowered_ = false;
   bool load_backend(std::string* err);
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
+  bool round_refused(int rc, std::string* err);
+  size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
+  // What the calibration's scratch sequence must leave the device (the memory plan's reserve), and what it lacked.
+  uint64_t scratch_keep_ = 0, scratch_short_ = 0;
   // The plans lowered and their rounds timed (build_and_calibrate_plans), again after each step of what the backend
   // keeps only to run faster (a second copy of the head: the same output, slower; e.g. an 8 GB card beside a desktop)
   // is given back, where lowering finds no room for the prefill buffers; the time over every pass in lower_ms_ and
@@ -335,7 +475,7 @@ class Engine {
   // plans freed to be lowered again; false when nothing is left to give.
   bool give_back();
   bool plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx, std::string* err);
-  bool widen_mapped_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows);
+  bool widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows);
   void log_memory_plan(int asked_ctx) const;
   // FLYX_KV_AUTO's measured switch (prepare_strata_advice): the rounds as the load timed them; `dir` keeps the
   // record directory's name alive for the call.

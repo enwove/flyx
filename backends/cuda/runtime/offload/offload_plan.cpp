@@ -2,9 +2,11 @@
 #include "backends/cuda/runtime/offload/offload_plan.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <map>
 #include <set>
 #include <span>
+#include <string>
 #include <tuple>
 
 #include "backends/cuda/runtime/offload/expert_profile.h"
@@ -111,6 +113,25 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o, 
   }
 }
 
+// Mapped experts run the GPU's own kernels wherever they live, so a layer's cold experts cost only the reads of the
+// ones a token picks; a layer's least-picked experts are picked least, so the misses are fewest spread over as many
+// layers as can still stage their host experts for a prompt pass (expects_cold_route: one expected host route a
+// visit; below it every row block of a pass reads them in place).  Consolidating further makes the few cold layers
+// give up experts they pick often (Inkling-2 Q2_K_XL at 120 of 128: 93.9% hits against 98.8% spread, 99.9 against
+// 145 tok/s).  From one expected cold route a visit every layer keeps the same number.
+std::vector<int> mapped_cold_split(int experts, int routed, size_t layers, int gpu_experts) {
+  const int cold = std::clamp(experts - gpu_experts, 0, experts);
+  std::vector<int> split(layers, cold);
+  if (!cold || !layers || expects_cold_route(experts, cold, routed)) return split;
+  // As many layers as hold rows_per_expert_route each (none past every expert), the misses spread evenly among them.
+  const size_t total = size_mul(layers, size_t(cold));
+  const size_t spread = std::clamp(total / size_t(rows_per_expert_route(experts, routed)),
+                                   (total + size_t(experts) - 1) / size_t(experts), layers);
+  for (size_t i = 0; i < layers; ++i)
+    split[i] = i < spread ? int(total / spread + (i < total % spread ? 1 : 0)) : 0;
+  return split;
+}
+
 static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights))
     throw std::runtime_error("invalid offload model tables");
@@ -178,19 +199,31 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         seen.insert(f.gate_up).second && o.gpu_experts < f.n_experts)
       groups[{f.n_experts, f.top_k}].push_back(&f);
   }
+  // Mapped experts: mapped_cold_split.  The CPU path pays a hand-off for every visit with a cold expert: below one
+  // expected cold selection a visit it consolidates them into as few layers as that allows, and keeps every layer's
+  // full opportunity for local promotion as the expected number reaches one.
+  const bool mapped = o.expert_direct && expert_pages_supported();
   for (auto& [shape, group] : groups) {
     const auto [experts, routed] = shape;
     const int cold = experts - o.gpu_experts;
-    // Below one expected cold selection per visit, consolidate misses. As the expected
-    // number reaches one, preserve every layer's full opportunity for local promotion.
-    const int per_layer = std::max(cold, experts - (routed - 1) * cold);
-    if (per_layer == cold) continue;
     // Evict the larger projections first so the redistribution never adds resident weight bytes.
     auto bytes = [&](const flyx_moe_block* f) {
       return size_add(expert_layout(weight(f->gate_up), o.packed_blocks).bytes(),
                       expert_layout(weight(f->down), o.packed_blocks).bytes());
     };
     std::stable_sort(group.begin(), group.end(), [&](auto* a, auto* b) { return bytes(a) > bytes(b); });
+    if (mapped) {
+      auto& kept = plan.groups.emplace_back();
+      kept.experts = experts;
+      kept.routed = routed;
+      for (const auto* f : group) kept.layers.emplace_back(f->gate_up, f->down);
+      const auto split = mapped_cold_split(experts, routed, group.size(), o.gpu_experts);
+      for (size_t i = 0; i < group.size(); ++i)
+        plan.hot[group[i]->gate_up] = plan.hot[group[i]->down] = experts - split[i];
+      continue;
+    }
+    if (expects_cold_route(experts, cold, routed)) continue;
+    const int per_layer = experts - (routed - 1) * cold;
     size_t remaining = size_mul(group.size(), size_t(cold));
     for (const auto* f : group) {
       const int n = int(std::min(remaining, size_t(per_layer)));
@@ -212,7 +245,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     }
     for (int w : {f.gate_up, f.down}) {
       if (plan.direct && o.keep_expert_archive && plan.hot[w] < f.n_experts &&
-          int64_t(f.n_experts - plan.hot[w]) * f.top_k >= f.n_experts) {
+          expects_cold_route(f.n_experts, f.n_experts - plan.hot[w], f.top_k)) {
         const auto projection = expert_layout(weight(w), o.packed_blocks);
         auto& slot = plan.prefill_slots[w == f.down];
         // Each plane starts on a VMM granule so its resident pages can appear in the prompt view.
@@ -269,7 +302,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       }
     }
   }
-  std::set<int> placed, global_sizes;
+  std::set<int> placed;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
     const auto& f = d.blocks[i].moe;
@@ -282,8 +315,6 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     const size_t n = f.n_experts;
     plan.workspace_bytes = size_add(plan.workspace_bytes, n * (sizeof(int) + sizeof(uint32_t)));
     plan.pageable_bytes = size_add(plan.pageable_bytes, n * (2 * sizeof(int) + sizeof(uint64_t) + sizeof(uint32_t)));
-    if (o.expert_global && global_sizes.insert(f.n_experts).second)
-      plan.pageable_bytes = size_add(plan.pageable_bytes, n * sizeof(uint64_t));
   }
   plan.stream = estimate_stream(d, draft, o);
   plan.workspace_bytes = size_add(plan.workspace_bytes, size_add(plan.stream.ring_bytes, plan.cold.device_bytes()));
@@ -296,13 +327,34 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
 }
 OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options) {
   auto plan = make_plan(desc, options);
+  // Cold experts on the CPU: expert_path=cpu (or auto's choice from the machine's rates) or expert_direct=0 asks for
+  // it, else what keeps them off mapped pages (said at load).
+  auto said = [&](OffloadPlan& p, std::string why) {
+    if (p.cold.pairs) p.cpu_why = std::move(why);
+  };
+  if (!options.expert_direct)
+    said(plan, options.expert_path == 3      ? "expert_path=cpu asks for it"
+               : options.expert_path_chosen ? "expert_path=auto chose it from this machine's measured rates"
+                                            : "expert_direct=0 asks for it");
+  else if (!plan.direct) said(plan, expert_pages_refusal());
   if (!plan.direct && !plan.pinned_bytes) return plan;
   const auto budget = query_pinned_budget(options);
-  if (plan.direct && (!plan.pinned_bytes || plan.pinned_bytes > budget || !plan.resident_expert_bytes ||
-                      plan.largest_plane < vmm_granularity())) {
+  // No expert resident (gpu_experts=0) stays mapped: every page in host memory, read by the GPU's kernels, the same
+  // tokens as any split.  The CPU path's arithmetic makes the tokens depend on the split, so only a mapping that cannot
+  // be made takes it: host pages past the pinned budget, or planes under the driver's mapping granularity.
+  if (plan.direct && (!plan.pinned_bytes || plan.pinned_bytes > budget || plan.largest_plane < vmm_granularity())) {
+    char why[192];
+    if (plan.pinned_bytes > budget)
+      std::snprintf(why, sizeof why, "the experts' host pages (%.2f GiB) exceed the pinned host memory budget (%.2f GiB)",
+                    double(plan.pinned_bytes) / (1 << 30), double(budget) / (1 << 30));
+    else
+      std::snprintf(why, sizeof why,
+                    "the experts' planes (the largest %.2f MiB) are smaller than the driver's %.0f MiB mapping granularity",
+                    double(plan.largest_plane) / (1 << 20), double(vmm_granularity()) / (1 << 20));
     auto cpu = options;
     cpu.expert_direct = false;
     plan = make_plan(desc, cpu);
+    said(plan, why);
   }
   plan.fit_pinned(budget);
   return plan;

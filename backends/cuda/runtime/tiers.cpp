@@ -326,6 +326,42 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
   check(v.set_access(bv, v.gran, &access, 1), "granting access to resident expert page");
 }
 
+void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device) {
+  const Vmm& v = vmm();
+  const CUdeviceptr at = CUdeviceptr(pieces.va + page * v.gran);
+  CUmemAllocationProp prop{};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location = to_device ? CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, v.device}
+                            : CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0};
+  if (to_device) device_room(v.gran, floor_of(v));
+  CUmemGenericAllocationHandle fresh{};
+  expert_page_check(v.create(&fresh, v.gran, &prop, 0), !to_device, v.gran, "allocating a relocated expert page");
+  CUmemAccessDesc access{};
+  access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+  access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  // The page's bytes into the new piece through a temporary address, then the page's own address onto the piece.
+  CUdeviceptr tmp = 0;
+  if (v.reserve(&tmp, v.gran, v.gran, 0, 0) != CUDA_SUCCESS || v.map(tmp, v.gran, 0, fresh, 0) != CUDA_SUCCESS) {
+    if (tmp) v.address_free(tmp, v.gran);
+    v.release(fresh);
+    throw std::runtime_error("mapping a relocated expert page");
+  }
+  check(v.set_access(tmp, v.gran, &access, 1), "granting access to a relocated expert page");
+  copy_page_bytes(reinterpret_cast<void*>(tmp), reinterpret_cast<const void*>(at), v.gran, nullptr);
+  const cudaError_t copied = cudaStreamSynchronize(nullptr);
+  v.unmap(tmp, v.gran);
+  v.address_free(tmp, v.gran);
+  if (copied != cudaSuccess) {
+    v.release(fresh);
+    throw std::runtime_error(std::string("copying a relocated expert page: ") + cudaGetErrorString(copied));
+  }
+  check(v.unmap(at, v.gran), "unmapping an expert page to relocate");
+  v.release(CUmemGenericAllocationHandle(pieces.handles[page]));
+  pieces.handles[page] = fresh;
+  check(v.map(at, v.gran, 0, fresh, 0), "remapping a relocated expert page");
+  check(v.set_access(at, v.gran, &access, 1), "granting access to a relocated expert page");
+}
+
 bool grant_host_reads(const DevicePieces& pieces, size_t page) {
   const Vmm& v = vmm();
   CUmemAccessDesc access[2]{};
@@ -336,18 +372,29 @@ bool grant_host_reads(const DevicePieces& pieces, size_t page) {
   return v.set_access(CUdeviceptr(pieces.va + page * v.gran), v.gran, access, 2) == CUDA_SUCCESS;
 }
 
+void expert_page_check(int result, bool host, size_t bytes, const char* what) {
+  if (host && result == CUDA_ERROR_OUT_OF_MEMORY)
+    throw OutOfHostMemory("out of host memory: " + std::to_string(bytes >> 20) + " MiB of experts in pinned host " +
+                          "memory, the driver refused a page of it (close other programs to free host memory, or use "
+                          "a smaller quantization)");
+  piece_check(CUresult(result), what, bytes);
+}
+
 void* expert_pages(size_t bytes, size_t resident, DevicePieces* out) {
   return map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
     out->granule_mappings = true; // each mapping occupies one granule
     out->handles.reserve(total / v.gran);
     if (resident) device_room(resident, floor_of(v));
     for (size_t offset = 0; offset < total; offset += v.gran) {
+      const bool host = offset >= resident;
       CUmemAllocationProp prop{};
       prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-      prop.location = offset < resident ? CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, v.device}
-                                        : CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0};
+      prop.location = host ? CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0}
+                           : CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, v.device};
       CUmemGenericAllocationHandle handle{};
-      piece_check(v.create(&handle, v.gran, &prop, 0), "allocating expert page", v.gran);
+      // A host page refused is the machine's memory short (the open fails saying so); a device page, the GPU's.
+      expert_page_check(v.create(&handle, v.gran, &prop, 0), host, host ? total - resident : v.gran,
+                        "allocating expert page");
       out->handles.push_back(handle);
       piece_check(v.map(va + offset, v.gran, 0, handle, 0), "mapping expert page", v.gran);
       out->mapped += v.gran;
@@ -364,6 +411,16 @@ bool expert_pages_supported() {
     return expert_pages(vmm_granularity(), 0, &probe) != nullptr;
   }();
   return supported && vmm_supported();
+}
+
+void vmm_fallback_for_test(bool on) { g_vmm_fallback.store(on, std::memory_order_relaxed); }
+
+std::string expert_pages_refusal() {
+  if (expert_pages_supported()) return {};
+  if (const Vmm& v = vmm(); !v.missing.empty()) return v.missing + " (no virtual memory management)";
+  if (g_vmm_fallback.load(std::memory_order_relaxed))
+    return "the driver refused device memory in pieces earlier in this process, so virtual memory management is off";
+  return "the driver refused a host-backed page of experts";
 }
 
 void* device_alias(size_t bytes, DevicePieces* out) {

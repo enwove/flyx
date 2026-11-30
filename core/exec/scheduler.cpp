@@ -826,6 +826,11 @@ void Scheduler::finish(Running& r) {
   rec.tool_calls = tool_calls;
   rec.grammar_fixes = res.grammar_fixes;
   rec.superseded = u.finish_reason == FLYX_FINISH_CANCEL && r.job->superseded_.load();
+  rec.plan_epoch = res.plan.epoch;
+  rec.plan_experts = res.plan.experts;
+  rec.plan_device_positions = std::min(res.plan.layout.device_positions, res.plan.layout.max_ctx);
+  rec.plan_copies_host = std::min(res.plan.layout.copy_host, res.plan.copies);
+  rec.plan_note = res.plan_note;
   telemetry_->finish(r.telemetry_id, rec);
   if (opt_.on_finished) opt_.on_finished(rec);
   telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));

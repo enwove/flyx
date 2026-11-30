@@ -108,8 +108,10 @@ void check_request_plans() {
 
 const plan::KvTiers kGpuOnly{-1, 0};
 
+// reach: the context the quote is for where host memory cannot hold `wanted` (Budget::ctx_host_cap): --ctx max then
+// places at least it.
 void check_shortfall_replay(flyx_backend_api api, plan::KvTiers tiers, const plan::Budget& before, int wanted,
-                            int min_ctx, bool longest = false) {
+                            int min_ctx, bool longest = false, int reach = 0) {
   if (!before.ctx_need_more) return;
   flyx_memory_info memory{};
   api.memory(nullptr, &memory);
@@ -132,11 +134,12 @@ void check_shortfall_replay(flyx_backend_api api, plan::KvTiers tiers, const pla
   std::string err;
   const bool ok = plan::account(&api, reinterpret_cast<flyx_bmodel*>(&memory), false, false, &ctx, min_ctx, tiers,
                                 &ledger, &after, &err, longest);
-  check(ok && ctx == wanted && after.layout.max_ctx == wanted && after.sessions_room == room &&
-            after.host_budget == uint64_t(tiers.ram) &&
+  const int want = reach > 0 ? reach : wanted;
+  check(ok && (reach > 0 ? ctx >= reach && ctx <= wanted : ctx == wanted) && after.layout.max_ctx == ctx &&
+            after.sessions_room == room && after.host_budget == uint64_t(tiers.ram) &&
             after.session_bytes <= after.sessions_room && after.session_host_bytes <= after.host_budget,
-        "adding the reported " + std::to_string(before.ctx_need_more) + " bytes holds " + std::to_string(wanted) +
-            " positions: " + err);
+        "adding the reported " + std::to_string(before.ctx_need_more) + " bytes holds " + std::to_string(want) +
+            " positions (" + std::to_string(ctx) + "): " + err);
 }
 
 // Qwen3.8-27B as the plain target's description gives it: 48 gated delta nets and 16 full-attention layers of 4 KV
@@ -209,9 +212,13 @@ void check_copy_bytes() {
 // stage_reach), so a later switch can cost device memory.
 // Its switch: a backend option (user), else the layout's (a position; -1: 0; FLYX_STRATA_ADVISE: advise's), else the
 // open's (lock).
+// `slack`: positions a session holds past max_ctx (CUDA's: a round's rows), so that a device part ending before
+// max_ctx + slack (the context itself too) is a layout in tiers, whose copies the backend pools over a workspace the
+// session does not bill (`pooled` bytes fewer on the device, as many in host memory: their homes); INT32_MAX places it
+// whole.  0: every device part from max_ctx on is whole, as the device part is priced.
 struct Strata {
-  uint64_t kv = 1000, copy = 100, stage = 50, free = 0;
-  int copies = 4, window = 256, guard = 64, user = -1, lock = INT32_MAX;
+  uint64_t kv = 1000, copy = 100, stage = 50, free = 0, pooled = 0;
+  int copies = 4, window = 256, guard = 64, user = -1, lock = INT32_MAX, slack = 0;
   bool keeps_copy = true;  // false: a model the backend keeps no copy for (every position exact, whatever the switch)
   int advice_calls = 0;
   int (*advise)(const flyx_seq_layout&) = nullptr;
@@ -242,6 +249,11 @@ int seq_size_b(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
   out->device = uint64_t(dev) * g_b.kv + uint64_t(stage) * g_b.stage +
                 (copy ? uint64_t(g_b.copies - hosted) * g_b.copy * uint64_t(ctx) : 0);
   out->host = uint64_t(ctx - dev) * g_b.kv + uint64_t(hosted) * g_b.copy * uint64_t(ctx);
+  if (copy && hosted < g_b.copies && int64_t(l->device_positions) < int64_t(ctx) + g_b.slack) {
+    const uint64_t pooled = std::min(g_b.pooled, uint64_t(g_b.copies - hosted) * g_b.copy * uint64_t(ctx));
+    out->device -= pooled;
+    out->host += pooled;
+  }
   out->host_mapped = uint64_t(ctx - dev) * g_b.kv;
   out->device_positions = dev;
   out->strata_from = copy ? from : ctx;
@@ -310,7 +322,7 @@ void check_frozen_switch() {
     Loaded l;
     load_b(20000000, kCtx, &l);
     check(l.ok && l.budget.layout.strata_from == kCtx && effective(l.budget.layout) == kCtx &&
-              l.budget.layout.device_positions >= kCtx && g_b.advice_calls == 0 && billed(l),
+              l.budget.layout.device_positions == INT32_MAX && g_b.advice_calls == 0 && billed(l),
           "a whole context read exactly: frozen exact (" + l.budget.switch_note + "), no advice asked");
   }
   {  // fits whole with the copy where the open's switch is before the context: the advice is no later than it
@@ -318,8 +330,10 @@ void check_frozen_switch() {
     g_b.lock = 8000;
     Loaded l;
     load_b(30000000, kCtx, &l);
-    check(l.ok && l.budget.layout.strata_from == 8000 && effective(l.budget.layout) == 8000 && billed(l),
-          "a whole context with the copy: the open's 8,000 kept, never later (" + l.budget.switch_note + ")");
+    check(l.ok && l.budget.layout.strata_from == 8000 && effective(l.budget.layout) == 8000 &&
+              l.budget.layout.device_positions == INT32_MAX && billed(l),
+          "a whole context with the copy: the open's 8,000 kept, never later, the session still whole (" +
+              l.budget.switch_note + ")");
   }
   {  // spilled: account() placed it with the open's 9,000 past its GPU part, read over the bus; frozen at the part
     reset_b();
@@ -451,7 +465,7 @@ void check_frozen_switch() {
     load_b(20000000, kCtx, &whole);
     plan::fit_second_session(&api, nullptr, whole.tiers, whole.ledger, &whole.budget, true);
     check(whole.ok && whole.budget.layout.strata_from == kCtx && whole.budget.declined_pair_host_rows > 0 &&
-              whole.budget.layout.device_positions >= kCtx,
+              whole.budget.layout.device_positions == INT32_MAX,
           "a wholly exact session: the pair declined (" + std::to_string(whole.budget.declined_pair_host_rows) +
               " positions)");
   }
@@ -628,7 +642,7 @@ void check_measured_switch() {
     Loaded l;
     load_m(30000000, kCtx, &l);  // room for every position and every copy on the GPU
     check(l.ok && g_m.calls == 1 && l.budget.layout.strata_from == 8000 && effective(l.budget.layout) == 8000 &&
-              l.budget.layout.device_positions >= kCtx && l.budget.layout.copy_host == 0 && billed(l),
+              l.budget.layout.device_positions == INT32_MAX && l.budget.layout.copy_host == 0 && billed(l),
           "resident: the copy measured faster from 8,000, taken with every position still on the GPU (" +
               l.budget.switch_note + ")");
     reset_m();
@@ -647,7 +661,7 @@ void check_measured_switch() {
     Loaded tight;
     load_m(20000000, kCtx, &tight);  // every position fits, not beside every copy
     check(tight.ok && g_m.calls == 0 && tight.budget.layout.strata_from == kCtx &&
-              tight.budget.layout.device_positions >= kCtx && billed(tight),
+              tight.budget.layout.device_positions == INT32_MAX && billed(tight),
           "resident: copies that would move positions to host memory: kept exact, nothing measured");
     // The second session, as fit_second_session would seat it for each layout.  Room for the sessions 40 MB (a
     // session's share 20): two exact sessions fit as placed (16.4 MB), two copied ones (22.9 MB) not.
@@ -684,7 +698,7 @@ void check_measured_switch() {
       api.prepare_strata_advice = prepare_b;
       const int forgets = g_m.forgets;
       plan::fit_second_session(&api, nullptr, decided.tiers, decided.ledger, &decided.budget, true);
-      check(decided.budget.layout.device_positions >= kCtx && decided.budget.layout.strata_from == 8000 &&
+      check(decided.budget.layout.device_positions == INT32_MAX && decided.budget.layout.strata_from == 8000 &&
                 effective(decided.budget.layout) == 8000 &&
                 decided.budget.switch_report.source == FLYX_STRATA_MEASURED && g_m.forgets == forgets + 1 &&
                 billed(decided),
@@ -750,10 +764,95 @@ void check_measured_switch() {
   }
 }
 
+// A context that fits whole with the copy and a switch before its end (v0.2.3's RTX 4090 at --ctx 262144): the load
+// freezes the session placed whole (INT32_MAX), as account() placed it and as a backend option's switch keeps it, not a
+// device part ending at the context, which a backend whose sessions hold positions past max_ctx keeps in tiers (its
+// copies pooled over a workspace and moved around every prefill: the same switch, a session 1 GB smaller and prefill
+// 4-9% slower).  That layout stays where it alone fits: the one session's, or a second session's beside it.
+void check_whole_layout() {
+  constexpr int kCtx = 16384;
+  constexpr uint64_t kPooled = 2000000;
+  const uint64_t whole = uint64_t(kCtx) * 1000 + 4 * 100 * uint64_t(kCtx);  // its K/V and every copy: 22.9 MB
+  const auto setup = [] {
+    reset_m();
+    g_b.slack = 64;
+    g_b.pooled = kPooled;
+  };
+  {  // room for it whole: whole, at the open's switch
+    setup();
+    g_b.lock = 8000;
+    Loaded l;
+    load_b(30000000, kCtx, &l);
+    check(l.ok && l.budget.layout.device_positions == INT32_MAX && l.budget.layout.copy_host == 0 &&
+              l.budget.layout.strata_from == 8000 && effective(l.budget.layout) == 8000 &&
+              l.budget.session_bytes == whole && l.budget.session_host_bytes == 0 && billed(l),
+          "a context that fits whole with the copy: frozen whole at the open's 8,000, its " +
+              std::to_string(l.budget.session_bytes) + " bytes all on the GPU (" + l.budget.switch_note + ")");
+  }
+  {  // measured: the placement prepared is the whole one too, and the measured switch frozen with it
+    setup();
+    g_m.answer = 6000;
+    Loaded l;
+    load_m(30000000, kCtx, &l);
+    check(l.ok && g_m.calls == 1 && g_m.seen.device_positions == INT32_MAX && l.budget.switch_measured &&
+              l.budget.layout.device_positions == INT32_MAX && l.budget.layout.strata_from == 6000 &&
+              l.budget.session_bytes == whole && l.budget.switch_note == "measured for this placement" && billed(l),
+          "resident, measured: prepared and frozen whole at the measured 6,000 (" + l.budget.switch_note + ")");
+  }
+  {  // room for the layout in tiers alone: that one, the load placed and billed as sized
+    setup();
+    g_b.lock = 8000;
+    Loaded l;
+    load_b(whole - 1000000, kCtx, &l);
+    check(l.ok && l.budget.layout.device_positions == kCtx && l.budget.layout.copy_host == 0 &&
+              l.budget.layout.strata_from == 8000 && effective(l.budget.layout) == 8000 &&
+              l.budget.session_bytes == whole - kPooled && l.budget.session_host_bytes == kPooled && billed(l),
+          "whole does not fit, the layout in tiers does: the GPU part ends at the context (" +
+              std::to_string(l.budget.layout.device_positions) + "), " + std::to_string(l.budget.session_bytes) +
+              " bytes on the GPU (" + l.budget.switch_note + ")");
+  }
+  {  // two sessions: one whole fits, two do not, two in tiers do: the second session's fit takes the layout in tiers
+    const flyx_backend_api api = api_b();
+    for (const bool automatic : {true, false}) {
+      setup();
+      g_b.lock = 8000;
+      Loaded l;
+      load_b(43000000, kCtx, &l);
+      const bool one_whole = l.ok && l.budget.layout.device_positions == INT32_MAX && l.budget.session_bytes == whole;
+      plan::fit_second_session(&api, nullptr, l.tiers, l.ledger, &l.budget, automatic);
+      check(one_whole && l.budget.layout.device_positions == kCtx && l.budget.layout.strata_from == 8000 &&
+                effective(l.budget.layout) == 8000 && l.budget.session_bytes == whole - kPooled &&
+                l.budget.session_bytes <= l.ledger.available() / 2 && l.budget.declined_pair_host_rows == 0 &&
+                billed(l),
+            std::string(automatic ? "automatic sessions" : "--sessions 2") +
+                ": one session whole, the pair in tiers at the same switch (" +
+                std::to_string(l.budget.session_bytes) + " bytes each)");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   flyx::test::print_passes = true;
+  {  // a lease resized (the weights' after a residency change at a request's boundary)
+    ResourceLedger ledger;
+    ledger.set_budget(10 * kGiB);
+    std::string why;
+    Lease weights = ledger.reserve("weights", "model", 6 * kGiB, &why);
+    Lease session = ledger.reserve("session", "1", 3 * kGiB, &why);
+    check(ledger.resize(&weights, 4 * kGiB, &why) && weights.bytes() == 4 * kGiB && ledger.used() == 7 * kGiB,
+          "a lease resized down gives the difference back");
+    const bool refused = !ledger.resize(&weights, 8 * kGiB, &why);
+    check(refused && weights.bytes() == 4 * kGiB && ledger.used() == 7 * kGiB && !why.empty(),
+          "up past the budget: refused, the lease as it was (" + why + ")");
+    check(ledger.resize(&weights, 7 * kGiB, &why) && ledger.available() == 0, "up to the budget's end");
+    Lease other;
+    check(!ledger.resize(&other, kGiB, &why), "a lease of no ledger: refused");
+    weights.release();
+    session.release();
+    check(ledger.used() == 0, "released after resizing: nothing held");
+  }
   {
     plan::ResidencyFitter fitter;
     using Caps = plan::ResidencyFitter::Caps;
@@ -770,6 +869,7 @@ int main() {
   check_copy_bytes();
   check_frozen_switch();
   check_measured_switch();
+  check_whole_layout();
   const flyx_backend_api api = fake();
   // The budget: 16 GiB less the reserve (16 GiB / 40) = 15.6 GiB; 5.1 GiB after weights and workspace, so a context
   // of up to (5.1 GiB - 1 GiB) / 64 KiB = 65,536 tokens' worth less a little.
@@ -1078,7 +1178,9 @@ int main() {
           "--ctx max: the longest context the GPU and host memory hold (" + std::to_string(longest) + ") " + err2);
     const std::string why = plan::ctx_limit_note(b2);
     check(b2.ctx_limit == plan::CtxLimit::kHost && b2.ctx_need_more > 0 &&
-              why.find("does not fit host memory: 4.29 GB of it can be spared") != std::string::npos &&
+              why.find("host memory limits the context to " + std::to_string(longest) +
+                       " tokens: a longer one does not fit the 4.29 GB of it that can be spared") !=
+                  std::string::npos &&
               why.find("more RAM needed for max context") != std::string::npos,
           "and says host memory cut it with max-context shortfall: " + why);
     check_shortfall_replay(api, tiers, b2, 262144, 0, true);
@@ -1307,14 +1409,24 @@ int main() {
               why.find("(closing other programs gives a longer context)") != std::string::npos,
           "--ctx max cut by the GPU (" + std::to_string(ctx) + "): " + why + " " + err);
     check_shortfall_replay(api_copy, tiers, b, 262144, 1024, true);
-    for (int host_gib : {15, 1}) {
+    {  // 15 GiB of host memory hold no 262,144 positions past the GPU: the GPU's shortfall for the longest they hold
+       // (a smaller split trades for it), where the load said nothing and kept its 1,024-token cut
       ctx = 262144;
-      tiers.ram = int64_t(host_gib * kGiB);
-      const auto limit = host_gib == 15 ? plan::CtxLimit::kGpu : plan::CtxLimit::kHost;
+      tiers.ram = int64_t(15 * kGiB);
+      const bool placed = plan::account(&api_copy, nullptr, false, false, &ctx, 1024, tiers, &ledger, &b, &err, true);
+      const std::string note = plan::ctx_limit_note(b);
+      check(placed && ctx < 262144 && b.ctx_limit == plan::CtxLimit::kGpu && b.ctx_need_more > 0 &&
+                b.ctx_host_cap > ctx && b.ctx_host_cap < 262144 && b.ctx_host_cap % 1024 == 0 &&
+                note.find(" tokens, the longest host memory holds") != std::string::npos,
+            "262144 positions with 1.25 GiB of GPU room and 15 GiB of host RAM: the GPU's shortfall for " +
+                std::to_string(b.ctx_host_cap) + " positions, the longest the host holds (" + note + ")");
+      check_shortfall_replay(api_copy, tiers, b, 262144, 1024, true, b.ctx_host_cap);
+      ctx = 262144;
+      tiers.ram = int64_t(1 * kGiB);
       check(plan::account(&api_copy, nullptr, false, false, &ctx, 1024, tiers, &ledger, &b, &err, true) &&
-                ctx < 262144 && b.ctx_limit == limit && b.ctx_need_more == 0,
-            "262144 positions with 1.25 GiB of GPU room and " + std::to_string(host_gib) +
-                " GiB of host RAM: the other side cannot hold the candidate layout");
+                ctx < 262144 && b.ctx_limit == plan::CtxLimit::kHost && b.ctx_need_more == 0 && b.ctx_host_cap == 0,
+            "262144 positions with 1.25 GiB of GPU room and 1 GiB of host RAM: the GPU cannot hold the candidate "
+            "layout");
     }
     g_others = 0, g_split = false;
   }
@@ -1364,9 +1476,13 @@ int main() {
     }
     ctx = 262144;
     tiers.ram = int64_t(15 * kGiB);
-    check(plan::account(&api_auto, nullptr, false, false, &ctx, 1024, tiers, &ledger, &b, &err, true) &&
-              ctx < 262144 && b.ctx_limit == plan::CtxLimit::kGpu && b.ctx_need_more == 0,
-          "AUTO reports no GPU shortfall when both Strata and exact candidates exceed the host budget");
+    const bool auto_placed =
+        plan::account(&api_auto, nullptr, false, false, &ctx, 1024, tiers, &ledger, &b, &err, true);
+    check(auto_placed && ctx < 262144 && b.ctx_limit == plan::CtxLimit::kGpu && b.ctx_need_more > 0 &&
+              b.ctx_host_cap > ctx && b.ctx_host_cap < 262144,
+          "AUTO, both candidates past the host budget at 262144: the GPU's shortfall for the longest the host holds (" +
+              std::to_string(b.ctx_host_cap) + ")");
+    check_shortfall_replay(api_auto, tiers, b, 262144, 1024, true, b.ctx_host_cap);
     g_others = 0, g_split = false;
   }
   // What --kv-ram auto leaves to the rest of the machine: 2 GiB up to 32 GiB of RAM (a 32 GB machine shows 31.2 GiB

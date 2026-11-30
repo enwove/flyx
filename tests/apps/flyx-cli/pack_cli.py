@@ -1,6 +1,7 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""flyx pack on the command line: the files it reads are never its output, and a GGUF is packed from the parts its
-header says it has (a single file whose name looks like a split GGUF's part is one file).
+"""flyx pack on the command line: the files it reads are never its output, a GGUF is packed from the parts its
+header says it has (a single file whose name looks like a split GGUF's part is one file), and a recommended list of
+drafters is packed when every drafter in it opens (no auto, all or none, none twice, none the file lacks).
 
     pack_cli.py FLYX_EXE ASSETS
 """
@@ -59,5 +60,18 @@ with tempfile.TemporaryDirectory(prefix="flyx-pack-cli-") as tmp:
     assert rc == 0, (rc, err)
     names = [f["name"] for f in header(tmp / "split.flyx")["packed"]["files"]]
     assert names == ["tiny_q8_split-00001-of-00002.gguf", "tiny_q8_split-00002-of-00002.gguf"], names
+    # A list of recommended drafters, fastest first: packed as given when each opens with the file's drafters.
+    draft = assets / "tiny_draft_q8.gguf"
+    rec.write_text('{"drafter": ["dflash2", "mtp"]}')
+    rc, err = pack(model, "--drafter-file", draft, "--recommended", rec, "-o", tmp / "list.flyx")
+    assert rc == 0 and header(tmp / "list.flyx")["recommended"]["drafter"] == ["dflash2", "mtp"], (rc, err)
+    for bad in ('["dflash2", ""]', '["dflash2", "all"]', '["none", "mtp"]', '["dflash2", "auto"]', '["mtp", "mtp"]',
+                '[]', '["dflash2", 3]'):
+        rec.write_text('{"drafter": %s}' % bad)
+        rc, err = pack(model, "--drafter-file", draft, "--recommended", rec, "-o", tmp / "bad.flyx")
+        assert rc != 0 and "nor a list of named ones" in err and not (tmp / "bad.flyx").exists(), (bad, rc, err)
+    rec.write_text('{"drafter": ["mtp", "dflash2"]}')  # no DFlash2 drafter bundled
+    rc, err = pack(model, "--no-auto-drafters", "--recommended", rec, "-o", tmp / "bad.flyx")
+    assert rc != 0 and "with drafter dflash2" in err and not (tmp / "bad.flyx").exists(), (rc, err)
     assert not [p.name for p in tmp.iterdir() if p.name.startswith(".flyx-pack-")], "a staging file left"
 print("pack_cli: ok")

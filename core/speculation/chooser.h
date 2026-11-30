@@ -59,6 +59,9 @@ struct RoundCandidate {
 
 class RoundChooser {
  public:
+  RoundChooser() = default;
+  RoundChooser(const RoundChooser&) = delete;  // its controller prices rounds through priced_, a member
+  RoundChooser& operator=(const RoundChooser&) = delete;
   static constexpr int kLookupWorth = 4, kLookupRest = 32;
 
   // The rounds to choose from (plan::Plans): round i verifies widths[i] drafts
@@ -120,10 +123,11 @@ class RoundChooser {
   // (a round launched past the end of the reply does not).  tokens: the
   // sequence after it; in_flight: rounds still not read.  learn: the reply
   // goes on (false for rounds read after it ended).  trunk_accepted: a tree's
-  // drafts its trunk accepted (SpecController::observe).
+  // drafts its trunk accepted (SpecController::observe).  ms: what the round took where the clock tells it (the
+  // session's rounds alone on the device: RoundCosts::observe's), else 0.
   void result(const RoundChoice& round, bool emitted, int accepted, const std::vector<int32_t>& tokens, int in_flight,
               bool learn, int trunk_accepted = 0, int actual_width = -1, const float* draft_prob = nullptr,
-              const float* draft_margin = nullptr);
+              const float* draft_margin = nullptr, double ms = 0);
 
   // The sequence was cut back to n tokens (a rollback, a new prompt): no
   // drafter's state follows a round any more.
@@ -198,6 +202,33 @@ class RoundChooser {
   double wide_run_tok_ = 0, wide_run_ms_ = 0, alt_run_tok_ = 0, alt_run_ms_ = 0;
   int run_skips_ = 0;
   bool runs_pay() const { return wide_run_ms_ <= 0 || wide_run_tok_ * alt_run_ms_ >= alt_run_tok_ * wide_run_ms_; }
+  // What a drafter's adaptive rounds cost against what the controller prices them at.  A drafter that drafts in
+  // parallel teaches no round's cost from its adaptive rounds (they pay for the whole draft block, PR #83), so the
+  // controller prices them at the load's timings, taken at 64 tokens, while plain decoding's rounds teach their cost
+  // at the context.  At a long context every verified row reads the context and, with experts in host memory, its
+  // own cold experts, so the drafted rounds' price fell further and further behind: Inkling-2 NVFP4 + DSpark on an RTX
+  // 5070 Ti at 30K tokens (88 of 128 experts a layer), adaptive rounds priced at 16.4 ms (one draft) took 29-31 ms, and
+  // were chosen at 1.68 tokens a round where plain decoding took 14.6 ms a token (53.9 against 68.7 tok/s at that
+  // placement).  So the chooser prices the controller's rounds of each drafter's chains (Priced, given to it as its
+  // cost model) at the engine's costs times that drafter's ratio: what the clock measured for its adaptive rounds over
+  // what the plan of the drafts each verified costs at the context it ran at, a moving average like the acceptance's
+  // (SpecController::kAcceptKeep), 1 counting as SpecController::kPrior rounds, a reading clipped to within
+  // RoundCosts::kClip of the ratio (a stall now and then).  Rounds the clock does not time (several sessions' rounds
+  // together, the first after a prefill) teach nothing; plain decoding's, lookup's and trees' costs are the engine's.
+  class Priced final : public RoundCostModel {
+   public:
+    double cost(size_t round, int context) const override;
+    double unscaled(size_t round, int context) const;  // the engine's (or the load's) cost
+    const RoundCostModel* engine = nullptr;           // null: the load's timings below
+    const std::vector<double>* load = nullptr;
+    const std::vector<double>* per_token = nullptr;
+    int at = 0;
+    const std::vector<int>* drafters = nullptr;
+    const std::vector<int>* trunks = nullptr;
+    std::vector<double> scale;  // per drafter
+  };
+  Priced priced_;
+  std::vector<double> ratio_sum_, ratio_n_;  // per drafter: measured / priced, its adaptive rounds', kept kAcceptKeep
   std::vector<int32_t> proposal_;
   std::vector<size_t> cycle_;    // cycle()
   size_t cycled_ = 0;

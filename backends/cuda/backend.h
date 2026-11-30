@@ -183,7 +183,7 @@ struct BackendOptions {
   int eagle4_beam = 4, eagle4_steps = 0;
   bool draft_kv16 = false;       // draft_kv=16: the MTP layer's cache in binary16 beside the target's FP8
   int gpu_layers = INT_MAX;  // dense layers retained before the streamed suffix
-  bool expert_adapt = true, expert_global = false, expert_integer = true;
+  bool expert_adapt = true, expert_integer = true;
   bool expert_gather = true;
   bool expert_overlap = true;  // gathered rounds copy only host-resident experts, beside the device-resident GEMMs
   // Local decode route cache: auto, 0 (disabled), or a directory.
@@ -236,6 +236,7 @@ struct BackendOptions {
   // between loads (auto, 0 or a folder).
   int expert_path = 0;
   std::string expert_path_cache = "auto";
+  bool expert_path_chosen = false;  // auto chose the path from the machine's rates (resolve_expert_path), not an option
   bool expert_direct_given = false, expert_hybrid_given = false;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
@@ -313,6 +314,11 @@ void memory_of(const NvmlFigures& n, size_t* free, size_t* total);
 size_t gpu_process_memory();
 // Remaining WDDM non-local (page-locked host) GPU memory budget on Windows, less a safety reserve; UINT64_MAX elsewhere.
 uint64_t host_pinned_budget();
+// That budget's arithmetic: the non-local segment's budget less the process's usage and a reserve of max(512 MiB,
+// budget / 16).  The budget is Windows' lend to the process (about half the RAM), not the RAM free: 15.92 GB on a 32 GB
+// machine with 4.16 GB available (RTX 5070 Ti, Windows 11 26300, driver 610.88), so the engine's host room
+// (os::system_memory's available memory) is what bounds what a load pins there.
+uint64_t pinned_left(uint64_t budget, uint64_t usage);
 // CUDA VMM allocation granularity (typically 2 MiB; fallback 2 MiB if VMM is unavailable).
 size_t vmm_granularity();
 // Windows: device memory device_malloc keeps free.  Past what its video memory manager keeps free, which grows with
@@ -620,6 +626,15 @@ void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePie
 void replace_expert_view_page(DevicePieces& view, size_t page, unsigned long long handle);
 void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, size_t bi, uint8_t* scratch);
 void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t bi);
+// The page's backing moved to the device (to_device) or to pinned host memory, its bytes kept: a new piece at the other
+// location, the bytes copied into it, the page's own address remapped onto it and the old piece released.  The address
+// stays, so captured graphs stay valid.  Throws OutOfDeviceMemory where the device has no room for the piece.  Only
+// at quiescence (no round reads the page).
+void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device);
+// A driver result (a CUresult) for an expert page of `bytes`: nothing where it succeeded.  A refusal for want of
+// memory is OutOfHostMemory for a page of host memory (`host`) and OutOfDeviceMemory for one of device memory; another
+// error a std::runtime_error naming `what`.
+void expert_page_check(int result, bool host, size_t bytes, const char* what);
 // The CPU's reads of a host-located expert page (the hybrid cold experts' workers), beside the device's access; a
 // remap drops them.  False where the driver refuses.
 bool grant_host_reads(const DevicePieces& pieces, size_t page);
@@ -628,6 +643,11 @@ bool grant_host_reads(const DevicePieces& pieces, size_t page);
 // granularity is larger or there is no VMM (one allocation instead).
 bool vmm_supported();
 bool expert_pages_supported();
+// Why expert pages are not supported here (empty where they are): the driver's VMM missing, turned off in this process
+// by a refusal of device pieces, or host-backed pages refused.
+std::string expert_pages_refusal();
+// Tests: VMM as a refusal of device pieces leaves it for the process (on), and back (off).
+void vmm_fallback_for_test(bool on);
 size_t pieces_floor();
 // Minimum VRAM reserve floor the backend requires for its device allocations (Windows WDDM: pieces_floor(); 0 elsewhere).
 uint64_t device_reserve_floor();
@@ -1612,6 +1632,7 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
+int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 63).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
 // The hybrid's online take restarted between requests (ABI 64).

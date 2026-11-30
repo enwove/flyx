@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1759,6 +1760,92 @@ void test_cpu_experts_calibration_placement(const std::filesystem::path& path) {
         "experts on the CPU: raw prompt passes before any request leave the loaded placement");
 }
 
+// set_expert_residency (ABI 61): the mapped path's resident experts change at quiescence, pages moving between the
+// device and pinned host memory with their addresses kept (no graph recaptured), and every count gives the fully
+// resident tokens.  test_mapped_experts' wide model loaded at 4 of 8 experts resident, then 2, 8 and 4 again: the
+// greedy tokens each time are full residency's, and memory() reports the device bytes moved.  While a request is open
+// the change is refused and nothing moves.
+void test_mapped_residency(const std::filesystem::path& dir, const std::vector<int32_t>& prompt) {
+  const auto path = dir / "tiny_inkling2_mapped.gguf";  // written by test_mapped_experts
+  const std::string options = "head_cert=0,blocks=packed,expert_profile=0";
+  std::vector<int32_t> want;
+  {
+    auto full = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = options});
+    want = fresh_gen(*full, prompt, 12);
+  }
+  {  // no expert resident stays mapped (every page in host memory, the same kernels): full residency's tokens, as at
+     // one; expert_direct=0 asks for the CPU path, whose arithmetic the estimate says the split changes.
+    for (int n : {0, 1}) {
+      const std::string split = options + ",gpu_experts=" + std::to_string(n);
+      auto none = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = split});
+      flyx_load_estimate est{};
+      flyx_open_options oo{};
+      oo.options = split.c_str();
+      const int rc = none->api()->estimate_load(&none->model().desc(), &oo, 8ull << 30, 16ull << 30, &est);
+      check(rc == 0 && est.cpu_experts == 0 && fresh_gen(*none, prompt, 12) == want,
+            std::to_string(n) + " of 8 experts resident: mapped, full residency's tokens");
+    }
+    const std::string cpu = options + ",gpu_experts=0,expert_direct=0";
+    auto none = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = cpu});
+    flyx_load_estimate est{};
+    flyx_open_options oo{};
+    oo.options = cpu.c_str();
+    const int rc = none->api()->estimate_load(&none->model().desc(), &oo, 8ull << 30, 16ull << 30, &est);
+    check(rc == 0 && est.cpu_experts != 0 && fresh_gen(*none, prompt, 12).size() == 12,
+          "expert_direct=0 at 0 resident: the CPU path, which still runs");
+  }
+  auto e = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = options + ",gpu_experts=4"});
+  const auto* api = e->api();
+  if (!api->set_expert_residency) {
+    check(false, "the CUDA backend changes mapped residency (set_expert_residency)");
+    return;
+  }
+  check(fresh_gen(*e, prompt, 12) == want, "4 of 8 experts resident: full residency's tokens");
+  for (int n : {2, 8, 4}) {
+    flyx_memory_info before{}, after{};
+    api->memory(e->bmodel(), &before);
+    flyx_residency_cost cost{};
+    const int rc = api->set_expert_residency(e->bmodel(), n, &cost);
+    api->memory(e->bmodel(), &after);
+    const int64_t moved = int64_t(after.weights) - int64_t(before.weights);
+    check(rc == 0 && cost.pages > 0 && cost.bytes > 0 && uint64_t(std::llabs(moved)) == cost.bytes &&
+              (n > 4 ? moved > 0 : n < 4 ? moved < 0 : true),
+          "to " + std::to_string(n) + " resident: rc " + std::to_string(rc) + ", " + std::to_string(cost.pages) +
+              " pages, " + std::to_string(cost.bytes) + " bytes, the model's device bytes moved by " +
+              std::to_string(moved));
+    check(fresh_gen(*e, prompt, 12) == want, std::to_string(n) + " of 8 experts resident: full residency's tokens");
+  }
+  {  // the load's split at every count: the same count moves nothing, a count and back returns the bytes exactly
+    flyx_memory_info held{};
+    api->memory(e->bmodel(), &held);
+    for (int n : {4, 5, 3, 7, 4}) {
+      flyx_residency_cost cost{};
+      const int rc = api->set_expert_residency(e->bmodel(), n, &cost);
+      flyx_memory_info now{};
+      api->memory(e->bmodel(), &now);
+      check(rc == 0 && (n != 4 || now.weights == held.weights),
+            "to " + std::to_string(n) + " and back: rc " + std::to_string(rc) + ", " + std::to_string(cost.pages) +
+                " pages, the device's weights " + std::to_string(now.weights) + " against " +
+                std::to_string(held.weights) + " at 4");
+    }
+    flyx_residency_cost cost{};
+    check(api->set_expert_residency(e->bmodel(), 4, &cost) == 0 && cost.pages == 0,
+          "the count it has again moves no page");
+    check(fresh_gen(*e, prompt, 12) == want, "after the round trip: full residency's tokens");
+  }
+  {
+    Session s(e.get());
+    std::string error;
+    if (!s.init(&error)) throw std::runtime_error(error);
+    api->request_boundary(s.seq(), 1);
+    flyx_residency_cost cost{};
+    const int rc = api->set_expert_residency(e->bmodel(), 2, &cost);
+    api->request_boundary(s.seq(), 0);
+    check(rc == 1 && cost.pages == 0, "refused while a request is open, nothing moved");
+  }
+  check(fresh_gen(*e, prompt, 12) == want, "after the refusal: full residency's tokens");
+}
+
 // The mapped expert path: experts past the split stay in host pages behind the GPU addresses the resident ones have,
 // and the same kernels read them, so every split gives the fully resident bits.  The tiny models' expert planes are
 // smaller than the VMM granule (2 MiB), which sends them to the CPU path; this one is wider (8 experts of 256 x 512:
@@ -2741,6 +2828,7 @@ int main(int argc, char** argv) {
       test_cpu_experts_calibration_placement(bf16_gguf);
       test_cpu_experts_short_pass(mixed_gguf, "mixed weights");
       test_mapped_experts(dir, spec, prompt);
+      test_mapped_residency(dir, prompt);
       test_sole_request_placement(dir, spec, prompt);
       test_hybrid_experts(dir, spec, prompt);
       {

@@ -222,6 +222,7 @@ flyx_add_unit_test(qwen35_format_test models/formats/qwen35_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
 flyx_add_unit_test(xgrammar_local_changes_test third_party/xgrammar/local_changes_test.cpp flyx_xgrammar)
 flyx_add_unit_test(telemetry_test core/exec/telemetry_test.cpp)
+flyx_add_unit_test(cgroup_memory_test core/os/cgroup_memory_test.cpp)
 flyx_add_unit_test(snapshot_store_test core/session/store_test.cpp)
 flyx_add_unit_test(parked_edit_test core/session/parked_edit_test.cpp)
 flyx_add_unit_test(request_test core/exec/request_test.cpp)
@@ -232,6 +233,8 @@ flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp)
+flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
+flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
@@ -505,6 +508,7 @@ add_test(NAME chat_qwen35 COMMAND qwen35_format_test ${ASSETS}/tiny.flyx
 add_test(NAME reply_grammars COMMAND grammar_test ${ASSETS}/tiny.flyx)
 flyx_register_test(xgrammar_local_changes xgrammar_local_changes_test)
 add_test(NAME telemetry COMMAND telemetry_test)
+add_test(NAME cgroup_memory COMMAND cgroup_memory_test)
 add_test(NAME snapshot_store COMMAND snapshot_store_test)
 add_test(NAME strata_snapshot COMMAND strata_snapshot_test)
 flyx_register_test(draft_ring draft_ring_test)
@@ -530,6 +534,12 @@ add_test(NAME thinking_budget COMMAND thinking_budget_test)
 add_test(NAME memory_budget COMMAND budget_test)
 # The per-request plan chooser's cost model: candidates' rounds and whole requests on their own layouts (no model).
 add_test(NAME plan_chooser COMMAND plan_chooser_test)
+# The load's joint fit of expert residency and the session's K/V: copies kept on the GPU where they save the rounds
+# more link bytes than the experts they displace (no model, no GPU).
+add_test(NAME joint_fit COMMAND joint_fit_test)
+# A request's plan: a request priced on two plans by its prefill passes' and decode rounds' link bytes, and the rule
+# that moves to the faster one where it pays for the move (no model, no GPU).
+add_test(NAME request_plan COMMAND request_plan_test)
 # The round plans: a drafter whose state follows its own rounds (DV) beside plain decoding's and lookup's (pinned:
 # alone) where the backend runs them, else as without it.
 add_test(NAME round_plans COMMAND plans_test)
@@ -637,6 +647,11 @@ add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.fly
 flyx_register_test(model_host model_host_test ${ASSETS}/tiny.flyx)
 add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx)
 flyx_register_test(elastic_load elastic_load_test ${ASSETS}/tiny.flyx)
+# Per-request plans on the tiny Inkling-2 MoE model (core/exec/request_plans.cpp): a long request moves to fewer experts
+# and its K/V on the GPU, a follow-up stays, the tokens are the load's plan's.
+add_test(NAME request_plans
+         COMMAND elastic_load_test --plans ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf)
+set_tests_properties(request_plans PROPERTIES FIXTURES_REQUIRED inkling2_models)
 # The K/V of the context asked for before the copies the backend keeps only for speed (flyx_memory_info::speed).
 flyx_register_test(speed_copies speed_copies_test ${ASSETS}/tiny.flyx)
 # The C API: a chat request with the file's template, and with the one the load options give.
@@ -695,6 +710,8 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      session_host_budget generation_edges elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
+# Its section 14 packs a file from the GGUF assets.
+set_tests_properties(elastic_load PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 
 # The tests that need the GPU (label gpu): the ones below, and those above that take the CUDA backend too.
 get_property(flyx_cpu_tests DIRECTORY PROPERTY TESTS)
@@ -709,7 +726,7 @@ if(TARGET flyx-cuda)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
-  set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED assets)
+  set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.
   add_dependencies(strata_copy_bytes_test flyx-cuda)
   flyx_register_test(strata_copy_bytes_cuda strata_copy_bytes_test cuda ${ASSETS}/tiny.flyx

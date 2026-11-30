@@ -2,7 +2,8 @@
 // The per-request plan chooser in shadow mode (unified planner, migration step 3): at load, every candidate plan's
 // session layout as the load's own placement would make it (core/plan/chooser.h's candidates on their own rooms);
 // at each request, the forecast of every candidate beside the plan that ran, and what that plan measured.  It moves
-// nothing: the plan that runs is the load's.  The verbose log, GET /v1/telemetry ("plan") and bench records show it.
+// nothing: the plan that runs is the load's.  The verbose log, GET /v1/telemetry ("plan_chooser") and bench records
+// ("plan") show it.
 #pragma once
 
 #include <cstdint>

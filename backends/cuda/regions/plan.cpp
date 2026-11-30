@@ -381,12 +381,11 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     if (const auto* a = std::get_if<AttnBlock>(ps.p->block[i])) stage_kv(a->kv);
     else if (const auto* r = std::get_if<RelAttnBlock>(ps.p->block[i])) stage_kv(r->kv);
   }
-  if (ps.audit) {
-    // Keep the sampled visit's transfers with the consumer. Ordinary launches retain their staged overlap.
-    s->stage_begin({}, ps.v.L.st);
-  } else {
-    s->stage_begin(std::move(staged), ps.v.L.st);
-  }
+  // A split round's spans are graphs of their own (SplitRound::capture): copies started ahead on the stage stream
+  // would cross them, so its attentions stage in their own stream (the same copies, so the same bits).  A sampled
+  // (audited) visit keeps its transfers with the consumer too; ordinary launches retain their staged overlap.
+  if (ps.split || ps.audit) staged.clear();
+  s->stage_begin(std::move(staged), ps.v.L.st);
   ResState res_state{};
   res_state.x_cur = ps.v.b.x;
   Pass cur = ps;

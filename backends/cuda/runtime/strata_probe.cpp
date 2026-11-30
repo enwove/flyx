@@ -787,6 +787,7 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
           }
       warm_ms = since(warm_start);
       deadline = deadline_after(probe.budget_ms + warm_ms);
+      if (probe.warm_only) return false;  // the modules loaded: nothing to measure
     }
     if (!room(teardown_ms + (warm ? estimate : 0))) break;
     const auto timed_start = Clock::now();

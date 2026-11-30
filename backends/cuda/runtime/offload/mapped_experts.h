@@ -6,6 +6,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "backends/cuda/runtime/offload/offload_plan.h"
 #include "backends/cuda/runtime/offload/staging_ring.h"
 
 #include <array>
@@ -83,6 +84,16 @@ public:
               const std::array<const flyx_tensor_view*, 4>& views);
   void load_profile();
   void request_boundary(bool begin, cudaStream_t stream);
+  // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
+  void set_split(std::vector<ExpertGroup> groups) { split_ = std::move(groups); }
+  // The device keeps `experts` a layer as the load would (mapped_cold_split: each layer's cold experts, and each of
+  // its planes floor(hot x stride) bytes of pages, as the load sizes them), a layer the load gave no host pages
+  // keeping all of them and its share of the cold ones spread evenly over the group's layers that have host pages.
+  // Within each plane the coldest device pages move to host memory, the hottest host pages to the device, addresses
+  // kept; planes giving pages back go first.  The same count again moves no page; a count and back restores every
+  // plane's page count (the bytes exactly).  1, refused, while a request is open; FLYX_ERR_OOM, the device short part
+  // way (the pages moved so far stand); 0 moved, *out what it moved.
+  int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
   void note_rows(int rows);
@@ -129,6 +140,9 @@ private:
     bool host_reads = false;  // its host pages readable by the CPU (start_hybrid, promote)
     std::vector<MappedExpertPair::PromptPlane*> views;
   };
+  // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
+  std::map<int, std::pair<int, int>> split_at(int experts) const;
+  std::vector<ExpertGroup> split_;
   struct Histogram {
     explicit Histogram(size_t n) : order(n), decode(n), recorded(n), heat(n), unsaved(n) {}
     ExpertOrder order;
@@ -182,7 +196,7 @@ private:
   double redistribute_seconds_ = 0;               // switch_counts
   uint64_t redistributed_ = 0;
   bool failed_ = false, pending_ = false, verbose_ = false;
-  double observed_rows_ = 0, observed_remote_rows_ = 0;
+  double observed_rows_ = 0;  // decaying decode rows observed (nonzero: the warm placement has served some)
   std::filesystem::path profile_;
   uint64_t fingerprint_ = kFingerprintSeed;
   size_t requests_ = 0;

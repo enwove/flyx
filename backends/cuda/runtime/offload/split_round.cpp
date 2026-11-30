@@ -64,10 +64,16 @@ void SplitRound::defer_experts(const Pass& ps, const MoeBlock& block, float* out
 }
 
 bool SplitRound::capture(Pass ps, int prefix) {
-  // K/V staging can fork a transfer in one span and join it in another (a copy in host memory streams through the
-  // session's copy ring on the stage stream). Such sessions use eager submission.
-  if (ps.s->dv.body || std::any_of(ps.s->kv.begin(), ps.s->kv.end(),
-                                   [](const KvBuf& k) { return k.vk || k.copy_hosted; }))
+  // Each span is a graph of its own, so no work may fork in one span and join in another: the round's attentions
+  // stage what they read in host memory (K/V past the GPU's part, a copy's chunks) in their own stream, which
+  // forward() arranges by starting no copies ahead on the stage stream for a split round.  Pageable K/V stages from
+  // pageable host memory, which a graph cannot copy from: such sessions submit eagerly.  So do the CPU path's beside
+  // K/V or a copy in host memory, as before: their rounds hand experts to the CPU between spans and, eager, keep the
+  // copies started ahead (Q2_K_XL at 71 of 128 experts on the CPU path, 256K: 38.8 tok/s eager, 37.0 as span graphs).
+  const bool cpu_experts = ps.s->m->offload && ps.s->m->offload->experts();
+  if (ps.s->dv.body || std::any_of(ps.s->kv.begin(), ps.s->kv.end(), [cpu_experts](const KvBuf& k) {
+        return k.pageable || (cpu_experts && (k.vk || k.copy_hosted));
+      }))
     return false;
   ps.split = this;
   try {

@@ -2,7 +2,8 @@
 // Elastic VRAM loading (Engine::load, ABI 48): verifies the ordered degradation ladder on FLYX_ERR_OOM and
 // backend-reported pre-flight estimates (estimate_load / draft_weights), meaningful NVFP4 savings threshold,
 // strict non-degradation when elastic_load=false (bench mode), immediate failure on non-OOM errors (even if the
-// error message mentions VRAM), and Gate 4 bit-identical greedy outputs across every degraded tier.
+// error message mentions VRAM), Gate 4 bit-identical greedy outputs across every degraded tier, and a packed file's
+// recommended drafters tried in order for the longest context.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -11,11 +12,13 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/exec/engine.h"
 #include "core/plan/residency_fitter.h"
 #include "core/exec/generation.h"
+#include "core/modelfile/readers.h"
 #include "core/os/env.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
@@ -75,6 +78,8 @@ int g_align = 0;  // the backend's prefill alignment, if given
 bool g_custom_memory = false;
 uint64_t g_mem_weights = 0;
 uint64_t g_mem_workspace = 0;
+uint64_t g_mem_dflash = 0, g_mem_mtp = 0;  // what a model opened with DFlash2 / MTP holds of the GPU besides
+bool g_opened_dflash = false, g_opened_mtp = false;
 uint64_t g_seq_per_ctx_bytes = 0;
 uint64_t g_oom_raise_floor = 0;
 int g_seq_new_calls = 0;
@@ -93,6 +98,30 @@ int g_prepare_calls = 0, g_measured = -1;
 flyx_strata_request g_request{};
 std::string g_request_dir;
 std::vector<flyx_seq_layout> g_seq_layouts;  // the layouts sessions were made of (seq_new_in)
+// Per-request plans: the model's experts a layer (the estimate's whole fit), memory() weights by the open's split
+// and the residency set since, set_expert_residency's calls and whether it refuses.
+int g_model_experts = 8;
+bool g_split_memory = false;
+int g_residency_calls = 0;
+bool g_residency_refuse = false;
+// The device as memory, for the load's retry ladder: the weights the open's split holds (g_open_weights, the estimate's
+// bytes), a prefill pass's buffers g_ws_per_row bytes a row (the rows of the pass lowered last), the sessions beside
+// them.  A prefill pass whose buffers do not fit beside the weights in the free memory less the backend's floor is
+// refused, as the CUDA backend's allocator refuses it (the engine's own reserve is larger).  0: off.
+uint64_t g_ws_per_row = 0, g_open_weights = 0;
+int g_ws_rows = 0;
+// A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
+int g_prefill_rc = 0;
+// On the device as memory: the bytes the calibration's scratch sequence (seq_new) holds while it lives, and a device
+// whose kernels fault once less than the engine's reserve is free when they run (the driver's own allocations find no
+// room), every prefill failing after, as a CUDA context does.
+uint64_t g_scratch_bytes = 0, g_scratch_live = 0;
+bool g_fault_under_reserve = false, g_faulted = false;
+// A move's failures: seq_new_in refusals after the next residency change, and the bytes a residency change back up
+// leaves on the device besides (a backend whose way back is not exact; a change down takes them off).
+int g_fail_seqs_on_move = 0, g_seq_failures = 0;
+uint64_t g_sticky_bytes = 0, g_weights_extra = 0;
+std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -139,11 +168,11 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   out->weights_bytes = g_target_bytes + draft_b;
   if (g_expert_caps || g_layer_caps) {
     const uint32_t requested = g_expert_caps ? opts->gpu_experts_plus_one : opts->gpu_layers_plus_one;
-    const int kept = requested ? int(requested - 1) : 8;
-    out->experts_per_layer = g_expert_caps ? 8 : 0;
+    const int kept = requested ? std::min(int(requested - 1), g_model_experts) : g_model_experts;
+    out->experts_per_layer = g_expert_caps ? g_model_experts : 0;
     out->dense_layers = g_layer_caps ? 8 : 0;
     out->weights_bytes = g_target_bytes + draft_b + uint64_t(kept) * g_expert_bytes;
-    out->offload_pageable_bytes = uint64_t(8 - kept) * g_expert_bytes;
+    out->offload_pageable_bytes = uint64_t(g_model_experts - kept) * g_expert_bytes;
     if (g_mapped_experts) out->offload_pinned_bytes = out->offload_pageable_bytes;
     out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
     if (g_auto_cpu_path) {
@@ -203,6 +232,8 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   }
   const bool has_df = has_block(desc, FLYX_BLOCK_DFLASH2);
   const bool has_mtp = has_block(desc, FLYX_BLOCK_MTP);
+  g_opened_dflash = has_df;
+  g_opened_mtp = has_mtp;
   if (g_oom_any_drafter && (has_df || has_mtp)) {
     g_err = "Not enough VRAM while loading weights: 4.00 / 16.00 GB used by other apps. Close other apps.";
     return refused();
@@ -226,6 +257,12 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   } else {
     g_active_dw.clear();
   }
+  if (g_ws_per_row) {
+    flyx_load_estimate est{};
+    hook_estimate_load(desc, opts, g_free_vram, g_total_vram, &est);
+    g_open_weights = est.weights_bytes;
+    g_ws_rows = 0;
+  }
   // Forward to cpu_ref without CUDA-specific backend options (cpu_ref rejects unknown keys).
   flyx_open_options clean = *opts;
   clean.options = "";
@@ -236,6 +273,14 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
 
 int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
   if (p->phase == FLYX_PHASE_PREFILL) g_prefill_rows = std::max(g_prefill_rows, int(p->max_rows));
+  if (g_ws_per_row && p->phase == FLYX_PHASE_PREFILL) {
+    if (g_open_weights + uint64_t(p->max_rows) * g_ws_per_row + g_reserve_floor > g_free_vram) {
+      g_err = "prefill buffers: out of GPU memory: " + std::to_string((uint64_t(p->max_rows) * g_ws_per_row) >> 20) +
+              " MiB asked, the driver refused it";
+      return FLYX_ERR_OOM;
+    }
+    g_ws_rows = int(p->max_rows);
+  }
   if (g_refusal == Refusal::lower && g_open_calls == 1) {
     g_err = "prefill allocation refused";
     return FLYX_ERR_OOM;
@@ -308,6 +353,26 @@ int hook_prepare(flyx_bmodel*, const flyx_seq_layout* layout, const flyx_strata_
 }
 
 int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
+  if (g_ws_per_row) {
+    *out = {};
+    out->total = g_total_vram;
+    out->weights = g_open_weights;
+    out->workspace = uint64_t(g_ws_rows) * g_ws_per_row;
+    out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace + g_scratch_live);
+    out->reserve_floor = g_reserve_floor;
+    return 0;
+  }
+  if (g_split_memory) {
+    const int kept = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
+    *out = {};
+    out->total = g_total_vram;
+    out->free = g_free_vram;
+    out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes + g_weights_extra;
+    out->workspace = 512ull << 20;
+    out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
+    out->reserve_floor = g_reserve_floor;
+    return 0;
+  }
   if (g_session_bytes) {
     const unsigned kept = g_used_experts ? g_used_experts - 1 : 8;
     *out = {};
@@ -319,9 +384,10 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
   }
   if (!g_custom_memory) return g_backend->memory(m, out);
   *out = {};
+  const uint64_t drafters = (g_opened_dflash ? g_mem_dflash : 0) + (g_opened_mtp ? g_mem_mtp : 0);
   out->total = g_total_vram;
-  out->free = g_free_vram;
-  out->weights = g_mem_weights;
+  out->free = g_free_vram - drafters;
+  out->weights = g_mem_weights + drafters;
   out->workspace = g_mem_workspace;
   out->reserve_floor = g_reserve_floor;
   return 0;
@@ -329,6 +395,11 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
 
 int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
   ++g_seq_new_calls;
+  if (g_seq_failures > 0) {
+    --g_seq_failures;
+    g_err = "simulated: no room for the session after the residency moved";
+    return FLYX_ERR_OOM;
+  }
   if (g_oom_raise_floor > 0) {
     g_reserve_floor = g_oom_raise_floor;
     g_oom_raise_floor = 0;
@@ -341,7 +412,51 @@ int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** ou
   return rc;
 }
 
+// set_expert_residency on mapped experts: the split moves (memory() follows), the pages' bytes and count reported.
+int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) {
+  ++g_residency_calls;
+  *out = {};
+  if (g_residency_refuse) return 1;
+  const int now = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
+  const int to = std::clamp(int(experts), 0, g_model_experts);
+  out->bytes = uint64_t(std::abs(to - now)) * g_expert_bytes;
+  out->pages = uint32_t(out->bytes >> 21);
+  out->ms = 1;
+  g_used_experts = uint32_t(to + 1);
+  g_weights_extra = to > now ? g_sticky_bytes : to < now ? 0 : g_weights_extra;
+  g_seq_failures += std::exchange(g_fail_seqs_on_move, 0);
+  return 0;
+}
+
 int32_t hook_align(flyx_bmodel* m) { return g_align > 0 ? g_align : g_backend->prefill_align(m); }
+
+int hook_seq_new(flyx_bmodel* m, int32_t capacity, flyx_seq** out) {
+  const int rc = g_backend->seq_new(m, capacity, out);
+  if (rc) g_err = g_backend->last_error();
+  if (!rc) g_scratch_live += g_scratch_bytes;
+  return rc;
+}
+
+void hook_seq_free(flyx_seq* s) {
+  g_backend->seq_free(s);
+  g_scratch_live -= std::min(g_scratch_live, g_scratch_bytes);
+}
+
+int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* g) {
+  if (g_fault_under_reserve && !g_faulted) {
+    flyx_memory_info mi{};
+    hook_memory(nullptr, &mi);
+    g_faulted = mi.free < plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+  }
+  if (g_prefill_rc || g_faulted) {
+    g_err = "prefill: cudaGetLastError(): unknown error";
+    return g_prefill_rc ? g_prefill_rc : -1;
+  }
+  g_pass_rows.push_back(n);
+  const int rc = g_backend->prefill(p, s, tokens, n, g);
+  if (rc) g_err = g_backend->last_error();
+  return rc;
+}
 
 const char* hook_last_error() { return g_err.c_str(); }
 
@@ -351,6 +466,7 @@ void reset_hooks() {
   g_custom_memory = false;
   g_mem_weights = 0;
   g_mem_workspace = 0;
+  g_mem_dflash = g_mem_mtp = 0;
   g_seq_per_ctx_bytes = 0;
   g_oom_raise_floor = 0;
   g_seq_new_calls = 0;
@@ -393,6 +509,18 @@ void reset_hooks() {
   g_request = {};
   g_request_dir.clear();
   g_seq_layouts.clear();
+  g_model_experts = 8;
+  g_split_memory = false;
+  g_residency_calls = 0;
+  g_residency_refuse = false;
+  g_ws_per_row = g_open_weights = 0;
+  g_scratch_bytes = g_scratch_live = 0;
+  g_fault_under_reserve = g_faulted = false;
+  g_ws_rows = 0;
+  g_prefill_rc = 0;
+  g_fail_seqs_on_move = g_seq_failures = 0;
+  g_sticky_bytes = g_weights_extra = 0;
+  g_pass_rows.clear();
 }
 
 void set_vram(uint64_t total, uint64_t free, uint64_t reserve_floor = 0) {
@@ -424,19 +552,252 @@ std::vector<int32_t> tokens(Engine& e, int prompt_length = 0, bool sampled = fal
   return out;
 }
 
+// Per-request plans (core/exec/request_plans.cpp) on a tiny MoE model (4 experts a layer of 256 MB each, mapped): the
+// four of them and the session's first 1,024 positions on the GPU at load.  A long prompt's rounds read the rest of
+// its exact K/V over the link, so it moves to fewer experts and its K/V on the GPU; a follow-up stays there; the
+// tokens are the load's plan's throughout.  Another generation under way, or the options that give the placement,
+// keep the load's plan.
+void request_plans(const std::string& model, flyx_backend_api* delegated) {
+  auto setup = [] {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = g_split_memory = true;
+    g_strata = true;  // seq_size reports the device's part of a layout (exact attention: no copy)
+    g_model_experts = 4;
+    g_target_bytes = 1ull << 30;
+    g_expert_bytes = 256ull << 20;  // two experts a layer less: 1,024 positions more on the GPU
+    // 512 KB of K/V a position: a whole session (2 GB) fits at no split, as a long context's on a real model
+    g_seq_per_ctx_bytes = 512ull << 10;
+    g_kv_row_bytes = 512ull << 10;
+    g_total_vram = 16ull << 30;
+    // the weights, the runtime and 1,024 positions of the session's K/V beside its own 64 MB
+    g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + (64ull << 20) + 1024 * g_seq_per_ctx_bytes +
+                  (16ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+  };
+  auto options = [](const std::string& backend_options) {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.speculative = false;
+    eo.backend_options = backend_options;
+    eo.verbose = std::getenv("FLYX_TEST_VERBOSE") != nullptr;
+    return eo;
+  };
+  std::string err;
+  const int32_t token = 7;
+  auto request = [&](Session& s, const std::vector<int32_t>& prompt, int n, GenerateResult* res) {
+    GenerateRequest rq;
+    rq.prompt = prompt;
+    rq.max_new_tokens = n;
+    rq.ignore_eos = true;
+    std::vector<int32_t> out;
+    TextSink sink = [&](std::string_view, const int32_t* t, int k) {
+      out.insert(out.end(), t, t + k);
+      return true;
+    };
+    *res = {};
+    if (generate(s, rq, sink, res, &err) != 0) check(false, "request plans: generate: " + err);
+    return out;
+  };
+  const std::vector<int32_t> long_prompt(3500, token), short_prompt(24, token);
+  // The load's plan throughout, for the tokens every plan must give.
+  std::vector<int32_t> want_long, want_follow, want_short, follow;
+  delegated->set_expert_residency = hook_set_residency;
+  {
+    setup();
+    Engine e;
+    if (!e.load(model, options("plan_switch=off"), &err)) {
+      check(false, "request plans: load: " + err);
+      return;
+    }
+    check(!e.plan_dynamic() && e.plan_dynamic_off() == "plan_switch=off", "plan_switch=off: the load's plan throughout");
+    Session s(&e);
+    if (!s.init(&err)) {
+      check(false, "request plans: session: " + err);
+      return;
+    }
+    GenerateResult r;
+    want_long = request(s, long_prompt, 32, &r);
+    follow = long_prompt;
+    follow.insert(follow.end(), want_long.begin(), want_long.end());
+    follow.insert(follow.end(), 20, token);
+    want_follow = request(s, follow, 16, &r);
+    want_short = request(s, short_prompt, 16, &r);
+    check(g_residency_calls == 0 && want_long.size() == 32, "plan_switch=off moves no expert");
+  }
+  setup();
+  Engine e;
+  if (!e.load(model, options(""), &err)) {
+    check(false, "request plans: load: " + err);
+    return;
+  }
+  const flyx_seq_layout at_load = e.kv_layout();
+  check(e.plan_dynamic() && e.plan_facts(e.full_session()).experts == 4 && at_load.device_positions < 4096,
+        "at load every expert on the GPU and the session's K/V partly in host memory (" +
+            std::to_string(e.plan_facts(e.full_session()).experts) + " experts, " +
+            std::to_string(at_load.device_positions) +
+            " positions)" + (e.plan_dynamic() ? "" : "; plans off: " + e.plan_dynamic_off()));
+  Session s(&e);
+  if (!s.init(&err)) {
+    check(false, "request plans: session: " + err);
+    return;
+  }
+  {  // the estimate-only interface: a long request's plan, nothing moved
+    Engine::PlanQuery q;
+    q.prompt = 3500;
+    q.expected_length = 3532;
+    const Engine::PlanEstimate est = e.plan_estimate(q, s.plan());
+    check(est.ok && est.experts < 4 && est.device_positions > at_load.device_positions && est.gate4 &&
+              est.switch_pays && est.link_bytes > 0 && est.expert_pages > 0 && g_residency_calls == 0,
+          "estimate: a long request's plan, fewer experts and more positions on the GPU, nothing moved (" +
+              std::to_string(est.experts) + " experts, " + std::to_string(est.device_positions) + " positions" +
+              (est.ok ? "" : ": " + est.why) + ")");
+    q.cpu_path = true;
+    check(!e.plan_estimate(q, s.plan()).ok, "estimate: cold experts on the CPU are not priced");
+  }
+  GenerateResult r;
+  const auto got_long = request(s, long_prompt, 32, &r);
+  check(got_long == want_long, "the long request's tokens are the load's plan's");
+  check(r.plan_note.rfind("moved", 0) == 0 && r.plan.experts < 4 && r.plan.experts + 1 == int(g_used_experts) &&
+            r.plan.layout.device_positions > at_load.device_positions && r.plan.epoch == 1 && e.plan_epoch() == 1,
+        "a long request moves to fewer experts and its K/V on the GPU, epoch 1 (" + r.plan_note + ")");
+  const auto changes = e.plan_changes();
+  check(changes.size() == 1 && changes[0].type == "layout" && changes[0].epoch == 1 && changes[0].bytes > 0 &&
+            changes[0].pages > 0 && changes[0].seconds >= 0 && !changes[0].from.empty() && !changes[0].to.empty(),
+        "one change recorded: its type, from and to, bytes, pages and time");
+  {  // the planner's cold-path change at the same boundary: the same epoch; at the next boundary's: the next
+    Engine::PlanChange cold;
+    cold.type = "cold";
+    check(e.plan_record(cold) == 1 && e.plan_changes().size() == 2 && e.plan_changes()[1].epoch == 1,
+          "a cold-path change at the layout's boundary records under its epoch");
+  }
+  const auto got_follow = request(s, follow, 16, &r);
+  check(got_follow == want_follow && e.plan_epoch() == 1 && r.plan.epoch == 1 && r.plan_note.rfind("kept", 0) == 0,
+        "the document's follow-up stays, the load's plan's tokens (" + r.plan_note + ")");
+  {
+    Engine::PlanChange cold;
+    cold.type = "cold";
+    check(e.plan_record(cold) == 2, "one at a later boundary: the next epoch");
+  }
+  const auto got_short = request(s, short_prompt, 16, &r);
+  check(got_short == want_short, "a short request after them: the load's plan's tokens (" + r.plan_note + ")");
+  {  // another generation under way (one begun on a session without a sequence counts): the plan stays
+    Session other(&e);
+    GenerateRequest rq;
+    rq.prompt = short_prompt;
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    Generation running(&other, rq, {});
+    const uint64_t before = e.plan_epoch();
+    const int calls = g_residency_calls;
+    request(s, long_prompt, 8, &r);
+    check(r.plan_note == "kept: other generations run" && e.plan_epoch() == before && g_residency_calls == calls,
+          "with another generation under way the plan stays (" + r.plan_note + ")");
+  }
+  {  // an explicit context: the elastic fit's split by default (today's switch and tokens); joint_fit=on lowers it
+    setup();
+    EngineOptions eo = options("");
+    eo.ctx_given = true;
+    Engine elastic;
+    if (!elastic.load(model, eo, &err)) {
+      check(false, "request plans: --ctx load: " + err);
+      return;
+    }
+    const int kept = elastic.plan_facts(elastic.full_session()).experts;
+    const int positions = elastic.kv_layout().device_positions;
+    setup();
+    eo.backend_options = "joint_fit=on";
+    Engine joint;
+    if (!joint.load(model, eo, &err)) {
+      check(false, "request plans: joint_fit=on load: " + err);
+      return;
+    }
+    check(kept == 4 && positions == 1024 && joint.plan_facts(joint.full_session()).experts < 4 &&
+              joint.kv_layout().device_positions > positions,
+          "--ctx N: the elastic fit's 4 experts and 1,024 positions by default; joint_fit=on: " +
+              std::to_string(joint.plan_facts(joint.full_session()).experts) + " experts, " +
+              std::to_string(joint.kv_layout().device_positions) + " positions");
+  }
+  // A move that fails after the split moved: every step undone (the split, then the layout the session left, its state
+  // loaded there) and the request served on the load's plan, its tokens the load's; the session keeps serving.
+  //   1: the session refused beside the new split;
+  //   2: that, and the way back leaves more on the device (the residency the field saw grow 283 pages for one expert
+  //      and come back with none): fewer experts until the weights are back within their bytes;
+  //   3: the layout it left refused once too: the most of it the room holds.
+  for (int failing = 1; failing <= 3; ++failing) {
+    setup();
+    Engine f;
+    if (!f.load(model, options(""), &err)) {
+      check(false, "request plans: load: " + err);
+      return;
+    }
+    Session fs(&f);
+    if (!fs.init(&err)) {
+      check(false, "request plans: session: " + err);
+      return;
+    }
+    const flyx_seq_layout loaded = fs.plan().layout;
+    flyx_memory_info held{};
+    f.api()->memory(f.bmodel(), &held);
+    g_fail_seqs_on_move = failing == 3 ? 2 : 1;
+    if (failing == 2) g_sticky_bytes = g_expert_bytes / 2;
+    const std::string what = "a move failing (" + std::to_string(failing) + ")";
+    const auto got = request(fs, long_prompt, 32, &r);
+    flyx_memory_info after{};
+    f.api()->memory(f.bmodel(), &after);
+    const int experts = f.plan_facts(fs.plan()).experts;
+    const auto changes = f.plan_changes();
+    // 1: nothing changed, none recorded; 2: the split one lower, recorded as the change it is; 3: the split back.
+    const bool noted = failing == 2 ? r.plan_note.rfind("moved", 0) == 0 && changes.size() == 1 &&
+                                          changes[0].why.find("the split undone to 3") != std::string::npos
+                       : failing == 1 ? r.plan_note.rfind("kept: undone", 0) == 0 && changes.empty()
+                                      : !r.plan_note.empty();
+    check(got == want_long && fs.seq() && noted && experts == (failing == 2 ? 3 : 4) &&
+              int(g_used_experts) - 1 == experts && after.weights <= held.weights && g_seq_failures == 0 &&
+              (failing == 3 || (fs.plan().layout.device_positions == loaded.device_positions &&
+                                fs.plan().layout.copy_host == loaded.copy_host)),
+          what + ": undone, the load's tokens, " + std::to_string(experts) + " experts, the weights " +
+              std::to_string(after.weights >> 20) + " MiB of " + std::to_string(held.weights >> 20) + ", " +
+              std::to_string(fs.plan().layout.device_positions) + " positions of the load's " +
+              std::to_string(loaded.device_positions) + " (" + r.plan_note + ")");
+    const auto again = request(fs, follow, 16, &r);
+    check(again == want_follow && fs.seq(), what + ": the session serves its follow-up (" + r.plan_note + ")");
+  }
+  {  // the options that give the placement keep it
+    setup();
+    Engine pinned;
+    EngineOptions eo = options("");
+    eo.gpu_experts = 3;
+    if (!pinned.load(model, eo, &err)) {
+      check(false, "request plans: --gpu-experts load: " + err);
+      return;
+    }
+    check(!pinned.plan_dynamic() && pinned.plan_dynamic_off() == "--gpu-experts gives the split",
+          "--gpu-experts: the load's plan throughout");
+  }
+  delegated->set_expert_residency = nullptr;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 2) {
-    std::fprintf(stderr, "usage: elastic_load_test TINY_MODEL.flyx\n");
+    std::fprintf(stderr, "usage: elastic_load_test TINY_MODEL.flyx [BACKEND] | --plans TINY_MOE_MODEL [BACKEND]\n");
     return 2;
   }
-  const std::string model = argv[1];
+  const bool plans_only = std::string_view(argv[1]) == "--plans";
+  if (plans_only && argc < 3) {
+    std::fprintf(stderr, "usage: elastic_load_test --plans TINY_MOE_MODEL [BACKEND]\n");
+    return 2;
+  }
+  const std::string model = plans_only ? argv[2] : argv[1];
+  const int backend_arg = plans_only ? 3 : 2;
 
   // Delegate execution to cpu_ref or CUDA while our hooks control VRAM, estimate_load, and FLYX_ERR_OOM.
   EngineOptions probe_eo;
-  probe_eo.backend = argc > 2 ? argv[2] : "cpu_ref";
+  probe_eo.backend = argc > backend_arg ? argv[backend_arg] : "cpu_ref";
   std::unique_ptr<os::DynLib> lib;
 
   flyx_device_info info{};
@@ -456,10 +817,18 @@ int main(int argc, char** argv) {
   delegated.seq_size = hook_size;
   delegated.seq_new_in = hook_seq_new_in;
   delegated.prefill_align = hook_align;
+  delegated.prefill = hook_prefill;
+  delegated.seq_new = hook_seq_new;
+  delegated.seq_free = hook_seq_free;
   delegated.last_error = hook_last_error;
   delegated.estimate_load = hook_estimate_load;
   delegated.draft_weights = hook_draft_weights;
+  delegated.set_expert_residency = nullptr;  // the residency scenario (request_plans) sets its own
   flyx_test_delegate(&delegated);
+  if (plans_only) {
+    request_plans(model, &delegated);
+    return flyx::test::finish("elastic_load_test --plans");
+  }
 
   // Reference greedy tokens from plain decoding (Gate 4: degradation never changes output tokens).
   std::vector<int32_t> ref_tokens;
@@ -475,16 +844,20 @@ int main(int argc, char** argv) {
     check(ref_tokens.size() == 12, "plain reference generated 12 tokens");
   }
 
-  // The ordinary load chooses the placement first. Spare room can buy a wider pass.
-  for (int trial = 0; trial < 5; ++trial) {
+  // The ordinary load chooses the placement first. Spare room can buy a wider pass, a whole number of the load's own
+  // passes: trial 5's spare room holds a little more than two passes' buffers more, so three (3,072 rows), where
+  // halving from 4,096 gave two.  A wider pass the bills refuse retries a quarter narrower (a whole pass at least):
+  // trial 6, refused past 3,072 rows, loads at 3,072 in two opens where halving from 4,096 gave 2,048 (NVFP4 at 85
+  // experts); trials 2 and 4 step down 4,096, 3,072, 2,048 (one open more than halving where 2,048 is refused too).
+  for (int trial = 0; trial < 7; ++trial) {
     reset_hooks();
     g_expert_caps = g_mapped_experts = true;
     g_total_vram = 16ull << 30;
-    g_free_vram = (trial == 1 ? 11ull : 15ull) << 30;
+    g_free_vram = trial == 1 ? 11ull << 30 : trial == 5 ? (45ull << 30) / 4 : 15ull << 30;
     g_session_bytes = 1ull << 30;
-    if (trial == 2 || trial == 4) {
+    if (trial == 2 || trial == 4 || trial == 6) {
       g_refusal = Refusal::size;
-      g_size_max_rows = trial == 2 ? 1024 : 2048;
+      g_size_max_rows = trial == 2 ? 1024 : trial == 4 ? 2048 : 3072;
     }
     EngineOptions eo;
     eo.backend = "test-host-kv";
@@ -503,12 +876,93 @@ int main(int argc, char** argv) {
             "mapped passes never absorb 1-to-16-row tails");
       check(e.prefill_end(0, 3000, 1032) == 1024 && e.prefill_end(0, 3000, 2000) == 2048,
             "checkpoint cuts retain their original arithmetic at either side of a chunk boundary");
+      // A prompt whose last 1 to 16 rows the load's 1,024-row passes leave to a round's bits keeps them so in the
+      // joined passes (Generation::fresh_passes on the load's grid): 2,049 tokens ran as one pass of 2,049 rows before.
+      for (const int n : {2049, 2064, 2065, 1030}) {
+        g_pass_rows.clear();
+        tokens(e, n);
+        const int tail = n % 1024, last = tail > 0 && tail <= FLYX_MAX_ROWS ? tail : n;
+        int sum = 0;
+        std::string passes;
+        for (int r : g_pass_rows) sum += r, passes += " " + std::to_string(r);
+        check(!g_pass_rows.empty() && g_pass_rows.back() == last && sum == n,
+              "mapped passes joined to 4,096 rows, a " + std::to_string(n) + "-token prompt: passes" + passes);
+      }
     }
-    constexpr int rows[] = {4096, 2048, 1024, 1024, 2048};
-    constexpr int opens[] = {1, 1, 3, 1, 2};
+    constexpr int rows[] = {4096, 2048, 1024, 1024, 2048, 3072, 3072};
+    constexpr int opens[] = {1, 1, 4, 1, 3, 1, 2};
     check(e.prefill_chunk() == rows[trial] && g_used_experts == 4 && e.options().max_ctx == 4096 &&
               g_open_calls == opens[trial],
           "mapped prefill fits spare workspace or restores the original pass at the same residency");
+  }
+
+  // Every weight on the device widens its passes into the same spare room by the same rule: all 8 experts (and a dense
+  // model's every layer) prefill in 4,096-row passes as 7 do, where the automatic size gave 1,024 (Q2_K_XL: 128 experts
+  // a layer prefilled 11% slower than 127).  The bits are the load's passes' (prefill_end keeps their tails), the
+  // sessions the load plans keep their room: with --sessions unset, two.  A pass size given, or a context the passes
+  // already span, keeps the automatic one.
+  for (int trial = 0; trial < 5; ++trial) {
+    reset_hooks();
+    g_expert_caps = trial != 2;
+    g_layer_caps = trial == 2;
+    g_mapped_experts = true;
+    g_total_vram = 16ull << 30;
+    g_free_vram = 15ull << 30;
+    g_session_bytes = 1ull << 30;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = trial == 4 ? 1024 : 4096;
+    eo.gpu_experts = trial == 1 ? 7 : -1;
+    eo.speculative = false;
+    eo.elastic_load = false;
+    if (trial == 3) eo.prefill_chunk = 1024;
+    Engine e;
+    if (!e.load(model, eo, &err, 0)) { check(false, err); return 1; }
+    constexpr int rows[] = {4096, 4096, 4096, 1024, 1024};
+    const char* what[] = {"every expert resident", "one expert fewer (mapped)", "every dense layer resident",
+                          "a pass size given", "a context of one pass"};
+    check(e.prefill_chunk() == rows[trial] && g_open_calls == 1 && e.sessions_that_fit() >= 2,
+          std::string(what[trial]) + ": " + std::to_string(e.prefill_chunk()) + "-row passes, " +
+              std::to_string(g_open_calls) + " open(s), " + std::to_string(e.sessions_that_fit()) +
+              " sessions fit");
+    if (trial == 0 || trial == 2) {
+      check(e.prefill_end(0, 2897, 2897) == 2897 && e.prefill_end(0, 2049, 2049) == 2048 &&
+                e.prefill_end(0, 3000, 1032) == 1024,
+            std::string(what[trial]) + ": the passes keep the automatic size's tails and cuts");
+      // The bits of the automatic size's passes: its last pass of 1 to 16 rows stays a round's.
+      for (const int n : {2049, 2064, 2065, 1030}) {
+        g_pass_rows.clear();
+        tokens(e, n);
+        const int tail = n % 1024, last = tail > 0 && tail <= FLYX_MAX_ROWS ? tail : n;
+        int sum = 0;
+        std::string passes;
+        for (int r : g_pass_rows) sum += r, passes += " " + std::to_string(r);
+        check(!g_pass_rows.empty() && g_pass_rows.back() == last && sum == n,
+              std::string(what[trial]) + ", a " + std::to_string(n) + "-token prompt: passes" + passes);
+      }
+    }
+  }
+  // The room the wider passes take is the sessions' past those the load plans: on a device whose prefill buffers grow
+  // 1 MiB a row (5.1 GB for sessions of 1 GB beside 1,024-row passes), --sessions unset keeps two and widens to 4,096
+  // rows (5 sessions fit before, 2 after), --sessions 4 keeps four and widens to 2,048.
+  for (int sessions : {0, 4}) {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = true;
+    g_total_vram = 16ull << 30;
+    g_free_vram = 15ull << 30;
+    g_session_bytes = 1ull << 30;
+    g_ws_per_row = 1ull << 20;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.speculative = false;
+    eo.elastic_load = false;
+    Engine e;
+    if (!e.load(model, eo, &err, sessions)) { check(false, err); return 1; }
+    const int want_rows = sessions ? 2048 : 4096, want_sessions = sessions ? 4 : 2;
+    check(e.prefill_chunk() == want_rows && e.sessions_that_fit() == want_sessions && g_open_calls == 1,
+          "every expert resident, --sessions " + std::to_string(sessions) + ": " + std::to_string(e.prefill_chunk()) +
+              "-row passes, " + std::to_string(e.sessions_that_fit()) + " sessions fit");
   }
 
   for (bool experts : {false, true}) {
@@ -860,6 +1314,40 @@ int main(int argc, char** argv) {
     check(plain_at.load(model, plain_eo, &err) && drafted_at.load(model, drafted_eo, &err) &&
               tokens(plain_at) == tokens(drafted_at),
           "at the split it names both load and decode the same tokens: " + err);
+    // A file's recommended drafter (#114) that stands only on such a split is passed over for the next; none left,
+    // plain decoding loads, the drafter reported skipped.  One the caller names is refused, as above.
+    {
+      const std::string packed = (std::filesystem::temp_directory_path() /
+                                  ("elastic_load_probe-" + std::to_string(os::process_id()) + ".flyx"))
+                                     .string();
+      const auto assets = std::filesystem::path(model).parent_path();
+      ModelFile one;
+      std::string werr;
+      const bool written = one.open((assets / "tiny_gguf.gguf").string(), &werr) &&
+                           one.add((assets / "tiny_draft_q8.gguf").string(), &werr, {},
+                                   ModelFile::CompanionRole::Drafter) &&
+                           modelfile::write_packed(one, {{"recommended", {{"drafter", {"mtp"}}}}}, packed, &werr);
+      check(written, "a packed file recommending MTP: " + werr);
+      setup();
+      EngineOptions rec = eo;
+      rec.drafter = "";  // the file's
+      bool ok = false, skipped = false;
+      std::string why, drafter = "-";
+      {
+        Engine e;  // closed before its file is removed (Windows keeps a mapped file)
+        ok = e.load(packed, rec, &why);
+        if (ok) {
+          drafter = e.drafter();
+          for (const LoadAdjustment& a : e.load_adjustments()) skipped |= a.kind == "drafter" && a.to == "none";
+        }
+      }
+      const std::string what =
+          "a recommended drafter standing only on a probed split: passed over, plain decoding loads (" + drafter +
+          "): " + why;
+      check(ok && drafter == "none" && skipped, what);
+      std::error_code ec;
+      std::filesystem::remove(packed, ec);
+    }
   }
 
   // Where host memory, not the GPU, stops the elastic fit (no RAM left beside --ram-reserve for the experts that would
@@ -1573,8 +2061,10 @@ int main(int argc, char** argv) {
     };
     // `room`: the sessions' share of the GPU after the reserve; a position's K/V 1 MiB (640 KiB by the estimate the
     // open's switch is made of), its copies 16 KiB.
+    // `estimate_row`: a position's K/V by the estimate the open's switch is made of.
     auto load = [&](uint64_t room, const std::string& method = "auto", int kv_gpu = -1, int64_t kv_ram = -1,
-                    const std::string& backend_opts = "", const std::string& drafter = "none") {
+                    const std::string& backend_opts = "", const std::string& drafter = "none",
+                    uint64_t estimate_row = 640ull << 10) {
       reset_hooks();
       g_strata = true;
       g_custom_memory = true;
@@ -1583,7 +2073,7 @@ int main(int argc, char** argv) {
       g_mtp_bytes = g_dflash_bytes = g_dflash_savings = 0;
       g_free_vram = room + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
       g_seq_per_ctx_bytes = 1ull << 20;
-      g_kv_row_bytes = 640ull << 10;  // the estimate's: its room (2,048 MiB) holds 3,276 positions
+      g_kv_row_bytes = estimate_row;  // the estimate's: its room (2,048 MiB) holds 3,276 positions by default
       g_copy_bytes = 16ull << 10;
       EngineOptions eo;
       eo.backend = "test-host-kv";
@@ -1632,8 +2122,17 @@ int main(int argc, char** argv) {
     }
     // The whole context on the GPU, exact (the open's switch past it): no copy, no advice.
     const Loaded whole = load(8ull << 30);
-    check(whole.ok && whole.frozen == kCtx && whole.effective == kCtx && whole.dev >= kCtx && g_advice_calls == 0,
+    check(whole.ok && whole.frozen == kCtx && whole.effective == kCtx && whole.dev == INT32_MAX && g_advice_calls == 0,
           "a whole context read exactly: frozen exact, no advice (" + whole.note + ")");
+    // The whole context fits with the copy while the open's estimate (1.25 MiB a position: its room, 4,608 MiB, holds
+    // 3,686) switches before its end: the open's switch frozen with the session still placed whole (INT32_MAX), as a
+    // backend option's switch keeps it.  A device part ending at the context is a layout in tiers to the CUDA backend
+    // (v0.2.3's RTX 4090 at --ctx 262144: a session 1 GB smaller, prefill 4-9% slower at the same switch).
+    const Loaded resident = load(5ull << 30, "auto", -1, -1, "", "none", 1280ull << 10);
+    check(resident.ok && resident.lock > 0 && resident.lock < kCtx && resident.frozen == resident.lock &&
+              resident.effective == resident.lock && resident.dev == INT32_MAX,
+          "a whole context with the copy: frozen at the open's " + std::to_string(resident.lock) +
+              ", the session placed whole (device part " + std::to_string(resident.dev) + ", " + resident.note + ")");
     // The user's.
     const Loaded pinned = load(spill, "auto", -1, -1, "strata_from=1500");
     check(pinned.ok && pinned.frozen == 1500 && pinned.effective == 1500 && pinned.note == "a backend option" &&
@@ -1696,6 +2195,261 @@ int main(int argc, char** argv) {
       l.strata_from = FLYX_STRATA_ADVISE;
       check(refused && g_backend->seq_size(e.bmodel(), &l, &size) == 0 && size.strata_from == l.max_ctx,
             "cpu_ref: strata_from -3 refused; the advice for a backend that reads every position: no switch");
+    }
+  }
+
+  // 14. A packed file recommending drafters in order (["dflash2", "mtp"], the caller naming none): the first while it
+  // gets the context asked; past it each in turn, the drafter of the longest context kept (the earlier of equal ones).
+  // 1,280 MiB for sessions of 128 KiB a position: 8,192 positions fit; DFlash2's 512 MiB shorten them.
+  {
+    const auto assets = std::filesystem::path(model).parent_path();
+    const std::string packed = (std::filesystem::temp_directory_path() /
+                                ("elastic_load_recommended-" + std::to_string(os::process_id()) + ".flyx"))
+                                   .string();
+    err.clear();
+    ModelFile two;
+    check(two.open((assets / "tiny_gguf.gguf").string(), &err) &&
+              two.add((assets / "tiny_draft_q8.gguf").string(), &err, {}, ModelFile::CompanionRole::Drafter) &&
+              modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed, &err),
+          "a packed file recommending DFlash2, then MTP: " + err);
+    struct Loaded {
+      std::string drafter;
+      int ctx = 0, opens = 0;
+      std::vector<LoadAdjustment> adjustments;
+      std::vector<int32_t> tokens;
+    };
+    auto load = [&](uint64_t dflash, uint64_t mtp, const std::string& drafter = "", int64_t kv_ram = 0,
+                    const std::string& file = "", int kv_gpu = -1) {
+      reset_hooks();
+      g_custom_memory = true;
+      g_target_bytes = 0;
+      g_mtp_bytes = g_dflash_bytes = g_dflash_savings = 0;
+      g_total_vram = 4ull << 30;
+      g_mem_weights = 2ull << 30;
+      g_free_vram = 1536ull << 20;
+      g_reserve_floor = 256ull << 20;
+      g_seq_per_ctx_bytes = 128ull << 10;
+      g_mem_dflash = dflash;
+      g_mem_mtp = mtp;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 8192;
+      eo.drafter = drafter;
+      eo.kv_ram = kv_ram;
+      eo.kv_gpu = kv_gpu;
+      eo.vram_reserve = 0;
+      Loaded r;
+      Engine e;
+      std::string why;
+      if (!e.load(file.empty() ? packed : file, eo, &why)) {
+        check(false, "the recommending file loads: " + why);
+        return r;
+      }
+      r = {e.drafter(), e.options().max_ctx, g_open_calls, e.load_adjustments(), tokens(e)};
+      return r;
+    };
+    const Loaded plain = load(0, 0, "none");
+    const Loaded roomy = load(0, 0);
+    check(roomy.drafter == "dflash2" && roomy.ctx == 8192 && roomy.opens == 1 && roomy.adjustments.empty(),
+          "the first recommended drafter when it gets the context asked: one load, no adjustment");
+    const Loaded tight = load(512ull << 20, 0);
+    const bool switched = !tight.adjustments.empty() && tight.adjustments.back().kind == "drafter" &&
+                          tight.adjustments.back().to == "mtp" &&
+                          tight.adjustments.back().detail.find("longest context") != std::string::npos &&
+                          tight.adjustments.back().detail.find("skipped due to tight VRAM") == std::string::npos;
+    check(tight.drafter == "mtp" && tight.ctx == 8192 && tight.opens == 2 && switched,
+          "DFlash2 shortening the context: MTP, which gets it all, reported as an adjustment (" + tight.drafter + ", " +
+              std::to_string(tight.ctx) + ")");
+    check(!plain.tokens.empty() && tight.tokens == plain.tokens && roomy.tokens == plain.tokens,
+          "either recommended drafter decodes plain decoding's tokens");
+    const Loaded shorter = load(512ull << 20, 768ull << 20);
+    check(shorter.drafter == "dflash2" && shorter.ctx < 8192 && shorter.opens == 3,
+          "MTP getting less than DFlash2: back to DFlash2, the longest (" + shorter.drafter + ", " +
+              std::to_string(shorter.ctx) + ", " + std::to_string(shorter.opens) + " opens)");
+    const Loaded equal = load(512ull << 20, 512ull << 20);
+    check(equal.drafter == "dflash2" && equal.ctx < 8192 && equal.opens == 3,
+          "equal contexts: the first of the list (" + equal.drafter + ")");
+    reset_hooks();
+    g_oom_any_dflash = true;
+    {
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 128;
+      Engine e;
+      std::string why;
+      check(e.load(packed, eo, &why) && std::string(e.drafter()) == "mtp" && !e.load_adjustments().empty() &&
+                e.load_adjustments().back().detail.find("dflash2 does not load") != std::string::npos,
+            "DFlash2 not loading: MTP, the next recommended: " + why);
+    }
+    const Loaded named = load(512ull << 20, 0, "dflash2");
+    check(named.drafter == "dflash2" && named.ctx < 8192 && named.opens == 1,
+          "a drafter named: no other is tried, its context shorter");
+    // --kv-gpu given, but the K/V past it placed on the GPU too (the test backend keeps it there): the GPU is what
+    // cut the context, so the next drafter is tried as without --kv-gpu.
+    const Loaded capped = load(512ull << 20, 0, "", 1ll << 30, "", 1024);
+    check(capped.drafter == "mtp" && capped.ctx == 8192 && capped.opens == 2,
+          "--kv-gpu with all the K/V on the GPU: the next drafter, the longest context (" + capped.drafter + ", " +
+              std::to_string(capped.ctx) + ", " + std::to_string(capped.opens) + " opens)");
+    reset_hooks();
+    g_oom_any_drafter = true;
+    {
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 128;
+      Engine e;
+      std::string why;
+      const bool ok = e.load(packed, eo, &why);
+      check(ok && std::string(e.drafter()) == "none" && !e.load_adjustments().empty() &&
+                e.load_adjustments().back().kind == "drafter" && e.load_adjustments().back().to == "none",
+            "no recommended drafter loading: none drafts, reported as an adjustment: " + why);
+    }
+    // ... and plain decoding then needing shorter prefill passes: the load shortens them, as for a file recommending
+    // none (none is the load's choice, not the caller's).
+    reset_hooks();
+    g_oom_any_drafter = true;
+    g_total_vram = 24ull << 30;
+    g_free_vram = 20ull << 30;
+    g_refusal = Refusal::size;
+    g_size_max_rows = kElasticMinPrefill;
+    {
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      Engine e;
+      std::string why;
+      const bool ok = e.load(packed, eo, &why);
+      check(ok && std::string(e.drafter()) == "none" && e.prefill_chunk() == kElasticMinPrefill,
+            "no recommended drafter loading, plain decoding's prefill passes shortened (" +
+                std::to_string(ok ? e.prefill_chunk() : 0) + " rows): " + why);
+    }
+    // A file packed elsewhere whose first recommended drafter it has not: passed over for the next.
+    const std::string unopened = packed + ".eagle4.flyx";
+    check(modelfile::write_packed(two, {{"recommended", {{"drafter", {"eagle4", "mtp"}}}}}, unopened, &err),
+          "a packed file recommending EAGLE-4 it has not, then MTP: " + err);
+    const Loaded passed = load(0, 0, "", 0, unopened);
+    check(passed.drafter == "mtp" && passed.ctx == 8192,
+          "a recommended drafter the file does not open with: the next (" + passed.drafter + ")");
+    std::filesystem::remove(unopened);
+    std::filesystem::remove(packed);
+  }
+
+  // A device that cannot run the load's own prompt (a fault in the prefill's kernels): the load fails saying so, once,
+  // instead of reporting a model whose every request would then fail.  Before: loaded, every request "unknown error".
+  for (const bool drafted : {false, true}) {
+    reset_hooks();
+    g_prefill_rc = -1;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 256;
+    eo.speculative = drafted;
+    eo.drafter = drafted ? "mtp" : "none";
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    check(!loaded && g_open_calls == 1 && err.find("plain decoding's round at load") != std::string::npos &&
+              err.find("unknown error") != std::string::npos,
+          std::string("a load whose prompt fails on the device fails (") + (drafted ? "mtp" : "plain") + "): " + err);
+  }
+
+  // The retry ladder on a device as memory (g_ws_per_row): 4 GiB of weights besides mapped experts of 256 MiB a
+  // layer, a prefill pass's buffers growing with its rows, sessions beside them; no K/V in host memory, so a session's
+  // shortfall is its bytes.
+  {
+    const auto device = [](uint64_t per_row, uint64_t session, uint64_t over) {
+      reset_hooks();
+      g_expert_caps = g_mapped_experts = true;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 256ull << 20;
+      g_ws_per_row = per_row;
+      g_session_bytes = session;
+      g_total_vram = 16ull << 30;
+      g_free_vram = g_target_bytes + 8 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                    over;
+    };
+    const auto options = [] {
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_ram = 0;
+      eo.speculative = false;
+      eo.drafter = "none";
+      return eo;
+    };
+    // The load's calibration, run before its memory plan, on a device its weights and 1,024-row passes leave 768 MiB
+    // short of the reserve beside the scratch sequence (512 MiB): the scratch refused as out of memory before a kernel
+    // runs, the passes halved, the load at 512 rows (one reopen).  Before: the sequence made, the prefill's kernels
+    // faulting with the reserve gone ("unknown error"), the load failing, and before 357c840c "loaded" with every
+    // request failing (NVFP4 on an empty 16 GB GPU at --ctx 4096, 105 experts a layer).
+    {
+      device(1ull << 20, 512ull << 20, 1280ull << 20);
+      g_scratch_bytes = 512ull << 20;
+      g_fault_under_reserve = true;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, options(), &err);
+      check(loaded && !g_faulted && g_open_calls == 2 && e.prefill_chunk() == 512 && g_used_experts == 0,
+            "a scratch sequence under the reserve: out of memory, the passes halved, no fault (opens " +
+                std::to_string(g_open_calls) + ", " + std::to_string(e.prefill_chunk()) + " rows, every expert " +
+                std::to_string(int(g_used_experts == 0)) + ", faulted " + std::to_string(int(g_faulted)) + "): " + err);
+    }
+    // The engine's reserve not met even at the least prefill passes (the backend's allocator, keeping only its own
+    // floor, takes them; 16 experts of 256 MiB, 3 MiB of buffers a row): the passes halved to 256 rows as before, then
+    // the deficit measured from the memory figures (the reserve and the least a session keeps on the GPU) and the split
+    // down by it at once: 13 experts, four opens.  Before: the fitter's backoff, one expert then the session's
+    // shortfall, five opens.
+    {
+      device(3ull << 20, 128ull << 20, 0);
+      g_model_experts = 16;
+      g_free_vram = g_target_bytes + 16 * g_expert_bytes + (700ull << 20);
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, options(), &err);
+      check(loaded && g_open_calls == 4 && e.prefill_chunk() == kElasticMinPrefill && int(g_used_experts) - 1 == 13,
+            "the reserve not met at the least passes: measured, the split down at once (opens " +
+                std::to_string(g_open_calls) + ", " + std::to_string(e.prefill_chunk()) + " rows, " +
+                std::to_string(int(g_used_experts) - 1) + " experts): " + err);
+    }
+    // Streamed dense layers (eight of 512 MiB, a session of 768 MiB): the ladder halves the passes to 256 rows, the
+    // session still short, then streams one layer more; the room that frees widens the passes back toward their
+    // automatic 1,024 rows, a whole 256-row pass at a time: 512.  Before: 256, as the mapped path's widening never ran
+    // past a shortened pass and the dense path had none.
+    {
+      device(1ull << 20, 768ull << 20, 400ull << 20);
+      g_expert_caps = g_mapped_experts = false;
+      g_layer_caps = true;
+      g_expert_bytes = 512ull << 20;
+      g_free_vram = g_target_bytes + 8 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                    (400ull << 20);
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, options(), &err);
+      check(loaded && int(g_used_layers) - 1 == 6 && e.prefill_chunk() == 512,
+            "passes the ladder shortened widen back after the split went down (" + std::to_string(e.prefill_chunk()) +
+                " rows, " + std::to_string(int(g_used_layers) - 1) + " layers, opens " + std::to_string(g_open_calls) +
+                "): " + err);
+    }
+    // The default context (8,192; the GPU cuts it to 5,120 beside every expert, 132 MiB short of all of it): an expert
+    // fewer and the whole context, one reload.  Before: 5,120 tokens.  --ctx max, the model's whole context gigabytes
+    // short, more than every expert holds: the shorter context stays, every expert with it.
+    for (const bool far : {false, true}) {
+      device(256ull << 10, 0, 700ull << 20);
+      g_seq_per_ctx_bytes = 64ull << 10;
+      EngineOptions eo = options();
+      eo.ctx_given = far;
+      eo.ctx_max = far;
+      eo.max_ctx = 8192;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      if (!far)
+        check(loaded && e.options().max_ctx == 8192 && int(g_used_experts) - 1 == 7 && g_open_calls == 2,
+              "a context the GPU cut short: an expert fewer holds all of it (" + std::to_string(e.options().max_ctx) +
+                  " tokens, " + std::to_string(int(g_used_experts) - 1) + " experts, opens " +
+                  std::to_string(g_open_calls) + "): " + err);
+      else
+        check(loaded && e.options().max_ctx < 8192 && g_used_experts == 0,
+              "more than every expert holds: the shorter context stays (" + std::to_string(e.options().max_ctx) +
+                  " tokens, cap " + std::to_string(g_used_experts) + "): " + err);
     }
   }
 
