@@ -191,13 +191,26 @@ int run(int argc, char** argv) {
     packed_file("projector", fetched.mmproj, fetched.mmproj_source, file.header()["companions"].back());
   }
   // As the engine opens it: a file the engine would refuse is not written.
-  interfaces::ModelOptions as_loaded;  // with the drafter it recommends, as the engine would load it (apply_recommended)
+  // With each drafter it recommends, as the engine would load it (apply_recommended): one, or a list, fastest first,
+  // of drafters the file has, each named once (a list is tried in order for a longer context: no auto, all or none).
+  std::vector<std::string> recommended_drafters{""};
   if (extra.contains("recommended") && extra["recommended"].contains("drafter")) {
     const auto& d = extra["recommended"]["drafter"];
-    interfaces::DrafterMode mode;
-    if (!d.is_string() || !interfaces::parse_drafter_mode(d.get<std::string>(), &mode))
-      bad_usage(recommended_file + ": \"drafter\" is not a drafter (" + interfaces::drafter_mode_words() + ")");
-    as_loaded.drafter = d.get<std::string>();
+    const std::string what = recommended_file + ": \"drafter\" is not a drafter (" +
+                             interfaces::drafter_mode_words() + ") nor a list of named ones";
+    recommended_drafters.clear();
+    if (d.is_string()) recommended_drafters.push_back(d.get<std::string>());
+    else if (d.is_array() && !d.empty())
+      for (const auto& w : d) recommended_drafters.push_back(w.is_string() ? w.get<std::string>() : std::string());
+    for (const std::string& w : recommended_drafters) {
+      interfaces::DrafterMode mode;
+      if (!interfaces::parse_drafter_mode(w, &mode) ||
+          (d.is_array() && (mode == interfaces::DrafterMode::kAuto || mode == interfaces::DrafterMode::kAll ||
+                            mode == interfaces::DrafterMode::kNone)) ||
+          std::count(recommended_drafters.begin(), recommended_drafters.end(), w) > 1)
+        bad_usage(what);
+    }
+    if (recommended_drafters.empty()) bad_usage(what);
   }
   if (!read_all) return 1;
   for (const auto& input : inputs) {
@@ -207,11 +220,16 @@ int run(int argc, char** argv) {
       return 1;
     }
   }
-  const auto opened = interfaces::open_model(file, as_loaded, &err);
-  if (!opened) {
-    std::fprintf(stderr, "error: %s does not open as a model%s: %s\n", model.c_str(),
-                 as_loaded.drafter.empty() ? "" : (" with drafter " + as_loaded.drafter).c_str(), err.c_str());
-    return 1;
+  std::unique_ptr<interfaces::Model> opened;
+  for (const std::string& drafter : recommended_drafters) {
+    interfaces::ModelOptions as_loaded;
+    as_loaded.drafter = drafter;
+    opened = interfaces::open_model(file, as_loaded, &err);
+    if (!opened) {
+      std::fprintf(stderr, "error: %s does not open as a model%s: %s\n", model.c_str(),
+                   drafter.empty() ? "" : (" with drafter " + drafter).c_str(), err.c_str());
+      return 1;
+    }
   }
   if (!fetched.mmproj.empty() && !opened->vision()) {  // a file given as the projector that the model does not see with
     std::fprintf(stderr, "error: %s: not a vision projector of %s\n", mmproj.c_str(), model.c_str());

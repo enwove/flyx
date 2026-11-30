@@ -131,18 +131,30 @@ std::string nvfp4_adjustment(const interfaces::Model& m) {
 // The settings measured best for a model file (its header's "recommended": flyx pack --recommended), under every other
 // word: its drafter when neither the caller nor the environment named one (nor a drafter file to draft with).  Only
 // the drafter: backend options stay the caller's and the environment's, so a downloaded file changes no rounding.
-void apply_recommended(const nlohmann::json& h, EngineOptions* o) {
+// "drafter" is a drafter word or a list of them, fastest first: the load drafts with the first, and the others are
+// tried in turn when it gets a shorter context than asked (*later; Engine::load keeps the longest).
+void apply_recommended(const nlohmann::json& h, EngineOptions* o, std::vector<std::string>* later) {
   const auto rec = h.is_object() ? h.find("recommended") : h.end();
   if (!h.is_object() || rec == h.end() || !rec->is_object()) return;
-  std::string applied;
   const auto drafter = rec->find("drafter");
+  if (!o->speculative || !o->drafter.empty() || !o->drafter_files.empty() || drafter == rec->end()) return;
+  std::vector<std::string> words;
+  if (drafter->is_string()) words.push_back(drafter->get<std::string>());
+  else if (drafter->is_array())
+    for (const auto& w : *drafter) words.push_back(w.is_string() ? w.get<std::string>() : std::string());
   interfaces::DrafterMode mode;
-  if (o->speculative && o->drafter.empty() && o->drafter_files.empty() && drafter != rec->end() && drafter->is_string() &&
-      interfaces::parse_drafter_mode(drafter->get_ref<const std::string&>(), &mode)) {
-    o->drafter = drafter->get<std::string>();
-    applied += " drafter " + o->drafter;
+  if (words.empty() || !std::all_of(words.begin(), words.end(), [&](const std::string& w) {
+        return interfaces::parse_drafter_mode(w, &mode);
+      }))
+    return;
+  o->drafter = words[0];
+  std::string applied = " drafter " + words[0];
+  for (size_t i = 1; i < words.size(); ++i) {
+    applied += (i == 1 ? " (then " : ", ") + words[i];
+    if (later) later->push_back(words[i]);
   }
-  if (!applied.empty()) log::info("flyx: the model file's recommended settings:%s", applied.c_str());
+  log::info("flyx: the model file's recommended settings:%s%s", applied.c_str(),
+            words.size() > 1 ? " for a longer context)" : "");
 }
 
 Engine::~Engine() {
@@ -768,7 +780,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // The load's steps, for its report (verbose): file, tokenizer and chat, backend, model, open, plans, rounds, memory.
   double t[7] = {os::now_ms()};
   if (!file_.open(path, err, opt_.allow_path)) return false;
-  apply_recommended(file_.header(), &opt_);
+  std::vector<std::string> later_drafters;  // the file's other recommended drafters, tried for a longer context
+  apply_recommended(file_.header(), &opt_, &later_drafters);
   for (const std::string& f : opt_.drafter_files)
     if (!file_.add(f, err, opt_.allow_path, ModelFile::CompanionRole::Drafter)) return false;
   if (!opt_.lora_file.empty() && !file_.add(opt_.lora_file, err, opt_.allow_path, ModelFile::CompanionRole::Lora))
@@ -1142,6 +1155,56 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   }
   t[4] = os::now_ms();
 
+  // The file's recommended drafters (a list, the caller naming none), the longest context first: past the first, each
+  // in turn while the context the load got is shorter than asked; the load keeps the drafter of the longest, the
+  // earlier of equal ones (the faster: the list's order).  A drafter that cannot load at all is passed over.
+  struct Drafted {
+    std::string drafter;
+    int ctx = 0;
+    interfaces::DraftWeightsMode dw = interfaces::DraftWeightsMode::kAuto;
+    std::vector<LoadAdjustment> adjustments;
+  };
+  std::vector<Drafted> drafted;  // the loads made so far, one per drafter of the list
+  size_t next_drafter = 0;
+  bool settled = later_drafters.empty();  // the drafter is the load's: no other is tried
+  const std::string first_drafter = opt_.drafter;
+  auto tear_down = [&] {
+    plans_.free(api_);
+    if (bm_) {
+      api_->close(bm_);
+      bm_ = nullptr;
+    }
+    budget_ = plan::Budget{};
+    ledger_.set_budget(0);
+  };
+  auto draft_with = [&](const std::string& drafter, interfaces::DraftWeightsMode dw,
+                        const std::vector<LoadAdjustment>& adjustments) {
+    interfaces::ModelOptions with = mo;
+    with.drafter = drafter;
+    std::string why;
+    auto next = interfaces::open_model(file_, with, &why);
+    if (!next) return false;
+    model_ = std::move(next);
+    opt_.drafter = drafter;
+    cur_dw = dw;
+    load_adjustments_ = adjustments;
+    return true;
+  };
+  // The next drafter of the list that opens, else back to the longest loaded (true: a load to make).
+  auto next_or_longest = [&]() -> bool {
+    std::vector<LoadAdjustment> kept = load_adjustments_;
+    std::erase_if(kept, [](const LoadAdjustment& a) { return a.kind == "draft_weights"; });
+    while (next_drafter < later_drafters.size())
+      if (draft_with(later_drafters[next_drafter++], req_dw, kept)) return true;
+    const Drafted* longest = nullptr;
+    for (const Drafted& d : drafted)
+      if (!longest || d.ctx > longest->ctx) longest = &d;
+    if (!longest) return false;
+    const Drafted back = *longest;
+    settled = true;  // that load is the last
+    return draft_with(back.drafter, back.dw, back.adjustments);
+  };
+
   int asked_ctx = 0;
   for (;;) {
     opt_.draft_trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
@@ -1198,6 +1261,29 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
       oom = !ok && budget_.oom;
     }
+    if (ok && !settled) {
+      int longest = 0;
+      for (const Drafted& d : drafted) longest = std::max(longest, d.ctx);
+      const bool longer = opt_.max_ctx > longest;
+      drafted.push_back({opt_.drafter, opt_.max_ctx, cur_dw, load_adjustments_});
+      const bool last = opt_.max_ctx >= asked_ctx || next_drafter == later_drafters.size();
+      if (!(last && longer)) {
+        tear_down();
+        next_or_longest();  // a later drafter, or back to the longest: this one at least
+        continue;
+      }
+      settled = true;
+    }
+    if (ok && opt_.drafter != first_drafter && !later_drafters.empty()) {
+      std::string others;
+      for (const Drafted& d : drafted)
+        if (d.drafter != opt_.drafter)
+          others += (others.empty() ? "" : ", ") + d.drafter + " " + std::to_string(d.ctx);
+      upsert_adj("drafter", first_drafter, opt_.drafter,
+                 "Drafter " + opt_.drafter + " for the longest context (" + std::to_string(opt_.max_ctx) +
+                     " tokens; " + (others.empty() ? first_drafter + " does not load" : others) +
+                     "): the model file's recommended drafters, in order");
+    }
     if (ok) break;
 
     if (!opt_.elastic_load || !oom) {
@@ -1223,7 +1309,13 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     query_vram(&free_vram, &total_vram);
     flyx_load_estimate est{};
     const bool have_est = query_estimate(free_vram, total_vram, &est);
-    if (!step_down(/*comfort_only=*/false, have_est ? &est : nullptr, free_vram, total_vram) && !(opened && smaller_prefill())) {
+    if (!step_down(/*comfort_only=*/false, have_est ? &est : nullptr, free_vram, total_vram) &&
+        !(opened && smaller_prefill())) {
+      if (!settled && next_or_longest()) {
+        log::warn("flyx: tight VRAM during load (%s); retrying with the model file's drafter %s", attempt_err.c_str(),
+                  opt_.drafter.c_str());
+        continue;
+      }
       *err = attempt_err;
       if (kept_for_drafter)
         *err += " Beside --drafter " + opt_.drafter + ", prefill passes stay " + std::to_string(prefill_chunk_) +
