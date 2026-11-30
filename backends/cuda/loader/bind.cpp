@@ -1959,6 +1959,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     m->offload->mapped_experts().set_split(std::move(offload.groups));
     m->offload->mapped_experts().load_profile();
     m->offload->mapped_experts().start_hybrid(m);
+    m->offload->mapped_experts().measure_reads(m);
   }
   if (times) {
     *times = L.times();

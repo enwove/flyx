@@ -194,6 +194,10 @@ struct BackendOptions {
   // vmm_faults=FIRST[:COUNT] (testing): after the load, page moves' driver calls FIRST to FIRST + COUNT - 1 refused
   // (vmm_fault_for_test); 0: none.
   int vmm_fault_first = 0, vmm_fault_count = 0;
+  // expert_move_pairs=N (testing): every request boundary that moves pages exchanges at least N page pairs, the best
+  // by what they save even where they save nothing, so that a test can count on a page move (vmm_faults' refusals among
+  // them) whatever the moves would repay; 0: none forced.
+  int expert_move_pairs = 0;
   bool expert_ticket = true, expert_mapped_output = true, expert_direct = true;
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
   bool keep_expert_archive = true;

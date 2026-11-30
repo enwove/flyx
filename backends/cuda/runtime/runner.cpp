@@ -570,11 +570,12 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       check_ple_io(s);
     }
     CK(cudaGetLastError());
-    // The prompt's end may move expert pages, which takes the page lock alone (ExpertAddressSpace::finish_prompt).
+    // The prompt's end ranks the experts, which takes the page lock alone (ExpertAddressSpace::finish_prompt).
     if (sample_last && m->offload) {
       lock.unlock();
       if (reads.owns_lock()) reads.unlock();
-      m->offload->finish_prompt(s->st);
+      // The tokens the request may still decode after this one: an upper bound on what a page moved now serves.
+      m->offload->finish_prompt(s->st, std::max(0, sample->limit - s->position));
     }
     return 0;
   });
@@ -1706,6 +1707,9 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
+    // A prompt end's expert moves, after its first token went out and before the rounds they pay for (no page lock
+    // held yet: they take it alone).
+    if (s->m->offload) s->m->offload->start_rounds(s->st);
     auto reads = s->m->offload ? s->m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     // Hold prefill_mu across submission when sharing the VMM prefill slab so another session cannot evict
     // prefill_owner before this round's work is queued on s->st (lock order: prefill_mu before batch->mu).

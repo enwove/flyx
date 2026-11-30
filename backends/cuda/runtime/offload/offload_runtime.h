@@ -26,7 +26,10 @@ class OffloadRuntime {
   void on_session_open(flyx_bmodel* m, cudaStream_t stream = nullptr);
   void on_session_close(flyx_bmodel* m, const flyx_seq* sequence = nullptr);
   void maintain(flyx_bmodel* m);
-  void finish_prompt(cudaStream_t stream);
+  // A prompt's last pass has run: `decode_limit` tokens at most may follow it (negative: not known).
+  void finish_prompt(cudaStream_t stream, int decode_limit);
+  // A round is about to be submitted on `stream` (ExpertAddressSpace::start_rounds).
+  void start_rounds(cudaStream_t stream);
   void request_boundary(bool begin, cudaStream_t stream);
   // set_expert_residency (ABI 62): 1 refused (a request open), 2 never for this load (no mapped experts), 0 moved
   // (experts -1: would move, nothing moved).

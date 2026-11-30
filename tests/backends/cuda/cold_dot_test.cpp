@@ -46,20 +46,80 @@ int main() {
     test::check(o.update(0, o.scores.data(), exchange) == 0 && o.update(8, o.scores.data(), exchange) == 0,
                 "empty and full resident sets have no swaps");
   }
+  // The prompt-end ranking's weight, fitted to a request's decode: decode routed as its prompt gives 1, as the prior
+  // gives 0, as a 30/70 mix of them 0.3 (the likelihood's maximum, to the counts' rounding); an expert neither gives
+  // anything says nothing of it; no routes, nothing fitted.
   {
-    cuda::ExpertOrder o(3);
-    const auto max = std::numeric_limits<uint64_t>::max();
-    const std::vector<uint64_t> heat{max, max, 0};
-    o.scores = heat;
-    const std::vector<uint32_t> decode{0, 0, 0};
-    o.observe_prompt(decode, heat, true);
-    test::check(o.scores == heat, "an empty observation preserves load placement");
-    o.counts = {0, 0, 40};
-    o.observe_prompt(decode, heat, true);
-    test::check(o.scores == std::vector<uint64_t>{5, 5, 40}, "live routing outweighs lifetime scores");
-    o.counts = {0, 0, 0};
-    o.observe_prompt(std::vector<uint32_t>{0, 40, 0}, heat, false);
-    test::check(o.scores == std::vector<uint64_t>{7, 47, 20}, "recent demand decays and verify routes contribute");
+    const std::vector<double> prompt{0.5, 0.3, 0.2, 0.0, 0.0}, prior{0.1, 0.1, 0.2, 0.4, 0.2};
+    auto routed = [&](double lambda) {
+      std::vector<uint32_t> d(prompt.size());
+      for (size_t e = 0; e < d.size(); ++e) d[e] = uint32_t(std::lround(1e6 * (lambda * prompt[e] + (1 - lambda) * prior[e])));
+      return d;
+    };
+    const double mixed = cuda::fit_mixture(prompt, prior, routed(0.3));
+    test::check(cuda::fit_mixture(prompt, prior, routed(1)) == 1 && cuda::fit_mixture(prompt, prior, routed(0)) == 0 &&
+                    std::fabs(mixed - 0.3) < 1e-4,
+                "the mixture weight the decode's routes are most likely under (1, 0, " + std::to_string(mixed) + ")");
+    const std::vector<double> none{0.5, 0.5, 0.0}, also{0.5, 0.5, 0.0};
+    test::check(cuda::fit_mixture(none, also, std::vector<uint32_t>{0, 0, 7}) == -1 &&
+                    cuda::fit_mixture(prompt, prior, std::vector<uint32_t>(5, 0)) == -1,
+                "decode only where neither distribution routes, or none at all: nothing to fit");
+    // Pooled layers: a layer whose decode followed its prompt and one whose followed the prior weigh by their routes.
+    std::vector<double> p2 = prompt, q2 = prior;
+    p2.insert(p2.end(), prompt.begin(), prompt.end());
+    q2.insert(q2.end(), prior.begin(), prior.end());
+    auto d2 = routed(1);
+    const auto d0 = routed(0);
+    d2.insert(d2.end(), d0.begin(), d0.end());
+    const double pooled = cuda::fit_mixture(p2, q2, d2);
+    test::check(pooled > 0.2 && pooled < 0.8, "two layers pooled fit between their own fits");
+  }
+  // Fits learned by prompt length: an octave takes its own, else its nearest neighbour's (the shorter on a tie), else
+  // the stand-in; a second fit in an octave halves the first's weight.
+  {
+    cuda::PromptMixture m;
+    test::check(m.at(3000, 0.25) == 0.25, "nothing fitted: the stand-in");
+    m.learn(3000, 0.6);
+    m.learn(3000, -1);  // no decode: nothing learned
+    test::check(m.at(3000, 0.25) == 0.6 && m.at(1 << 20, 0.25) == 0.6, "one octave fitted: every length takes it");
+    m.learn(524288, 0.1);
+    test::check(m.at(400000, 0.25) == 0.1 && m.at(4096, 0.25) == 0.6 && m.at(2048, 0.25) == 0.6,
+                "the nearest fitted octave");
+    m.learn(3000, 0.2);
+    test::check(std::fabs(m.at(3000, 0.25) - 0.4) < 1e-12, "a later fit halves the earlier's weight");
+    cuda::PromptMixture tie;
+    tie.learn(1 << 10, 0.7);
+    tie.learn(1 << 14, 0.3);
+    test::check(tie.at(1 << 12, 0.25) == 0.7, "equally near octaves: the shorter prompts'");
+  }
+  // The moves that pay: in the order of their gain, each saving gain ms a row over the rows expected against its cost.
+  {
+    const std::vector<double> gains{5, 3, 1, 0.5, 0.25};
+    test::check(cuda::moves_that_pay(gains, 10, 10) == 3 && cuda::moves_that_pay(gains, 0, 10) == 0 &&
+                    cuda::moves_that_pay(gains, 1e9, 10) == 5 && cuda::moves_that_pay(gains, 10, 0) == 5 &&
+                    cuda::moves_that_pay(std::vector<double>{2, 0}, 1e9, 0) == 1,
+                "moves go ahead while their gain over the expected rows covers their cost (none that gains nothing)");
+  }
+  // Swaps by the slots' host shares: the best expert in a slot of a larger share for the worst in one of a smaller,
+  // largest saving first, while it saves enough; a partly resident slot holds the next best.
+  {
+    cuda::ExpertOrder o(6);
+    o.scores = {10, 1, 5, 9, 2, 0};
+    const std::vector<double> share{0, 0, 0, 1, 1, 1};
+    std::vector<std::pair<int, int>> swaps;
+    auto exchange = [&](int out, int in) { swaps.emplace_back(out, in); };
+    test::check(o.exchange_by_share(share, o.scores.data(), exchange, 9) == 0 && swaps.empty(),
+                "a swap saving less than its least saving does not happen");
+    test::check(o.exchange_by_share(share, o.scores.data(), exchange) == 1 && swaps.front() == std::pair{1, 3} &&
+                    o.slot[3] == 1 && o.slot[1] == 3 && o.id[1] == 3 && o.id[3] == 1,
+                "the host slots' best expert comes in for the device slots' worst, once (then 5 > 2)");
+    cuda::ExpertOrder p(4);
+    p.scores = {1, 2, 3, 4};  // slots 0..3 hold experts 0..3; slot 2 half on the host
+    const std::vector<double> split{0, 0, 0.5, 1};
+    swaps.clear();
+    p.exchange_by_share(split, p.scores.data(), exchange);
+    test::check(p.slot[3] == 0 && p.slot[2] == 1 && p.slot[1] == 2 && p.slot[0] == 3,
+                "experts end in score order over the slots' shares: the half resident slot holds the third");
   }
   // A layer's rows with a host expert (top-4 routes, each on one as often as the host's share of the layer's routes),
   // and the gather they decide: an 87% hit rate still has 43% of its rows read the host, which gathers (the model-wide
