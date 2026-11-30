@@ -314,45 +314,78 @@ struct TierPlacer {
     return by;
   }
 
-  // Extra bytes on one side that would place wanted_ctx under --ctx max, or zero if no candidate does.
-  uint64_t need_more_for(int wanted_ctx, CtxLimit by, bool exact_ok) const {
+  // Extra bytes on one side that would place wanted_ctx under --ctx max, or zero if no candidate does.  On the GPU's
+  // side, where host memory cannot hold wanted_ctx's part past the GPU (every exact position there, the copies as the
+  // tiers keep them), the GPU's shortfall for the longest context it can hold instead, a multiple of 1,024 tokens
+  // longer than `above` (*host_cap; with a smaller split's room more positions stay on the GPU, so the load can place
+  // more than it): a split the GPU cut short to 1,024 tokens otherwise stayed there whenever host memory could not
+  // hold the model's whole context.
+  uint64_t need_more_for(int wanted_ctx, CtxLimit by, bool exact_ok, int above = 0, int* host_cap = nullptr) const {
+    if (host_cap) *host_cap = 0;
     if (by == CtxLimit::kNone || wanted_ctx <= 0) return 0;
     if (by == CtxLimit::kGpu && room == UINT64_MAX) return 0;
-    auto shortfall = [&](const KvTiers& t) -> uint64_t {
+    // The GPU's side's candidate layout of `ctx`: every exact position in host memory, the copies as the tiers keep
+    // them; false where the backend sizes none.
+    auto gpu_side = [&](const KvTiers& t, int ctx, flyx_seq_layout* l, flyx_seq_size* s) {
+      int copy_host = t.method == FLYX_KV_READ_ALL ? 0 : INT32_MAX;
+      if (copy_host && t.copy_gpu >= 0) {
+        flyx_seq_size all{};
+        const flyx_seq_layout la{ctx, 0, t.method, t.method_arg, INT32_MAX, t.strata_from};
+        if (api->seq_size(bm, &la, &all) != 0) return false;
+        copy_host = std::max(0, all.copies - t.copy_gpu);
+      }
+      *l = {ctx, 0, t.method, t.method_arg, copy_host, t.strata_from};
+      return api->seq_size(bm, l, s) == 0;
+    };
+    // The context the GPU's side aims at: wanted_ctx where host memory holds its candidate, else the longest it holds.
+    auto aim = [&](const KvTiers& t) {
+      flyx_seq_layout l{};
+      flyx_seq_size s{};
+      if (by != CtxLimit::kGpu || !gpu_side(t, wanted_ctx, &l, &s) || s.host <= out->host_budget) return wanted_ctx;
+      int lo = 0, hi = (wanted_ctx - 1) / 1024;  // in units of 1,024 tokens: lo holds (0: none yet), hi + 1 does not
+      while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (gpu_side(t, mid * 1024, &l, &s) && s.host <= out->host_budget) lo = mid;
+        else hi = mid - 1;
+      }
+      return lo * 1024 > above ? lo * 1024 : 0;
+    };
+    auto shortfall = [&](const KvTiers& t, int ctx) -> uint64_t {
+      if (ctx <= 0) return 0;
       uint64_t device = room;
       flyx_seq_layout l{};
       flyx_seq_size s{};
       std::string why;
       if (by == CtxLimit::kGpu) {
-        int copy_host = t.method == FLYX_KV_READ_ALL ? 0 : INT32_MAX;
-        if (copy_host && t.copy_gpu >= 0) {
-          flyx_seq_size all{};
-          const flyx_seq_layout la{wanted_ctx, 0, t.method, t.method_arg, INT32_MAX, t.strata_from};
-          if (api->seq_size(bm, &la, &all) != 0) return 0;
-          copy_host = std::max(0, all.copies - t.copy_gpu);
-        }
-        l = {wanted_ctx, 0, t.method, t.method_arg, copy_host, t.strata_from};
-        if (api->seq_size(bm, &l, &s) != 0 || s.host > out->host_budget || s.device <= room) return 0;
+        if (!gpu_side(t, ctx, &l, &s) || s.host > out->host_budget || s.device <= room) return 0;
         device = s.device;
       }
-      if (!tiered(api, bm, wanted_ctx, t, device, &l, &s, &why)) return 0;
+      if (!tiered(api, bm, ctx, t, device, &l, &s, &why)) return 0;
       if (by == CtxLimit::kGpu) return s.host <= out->host_budget ? device - room : 0;
       return s.host > out->host_budget ? s.host - out->host_budget : 0;
     };
-    const uint64_t need = shortfall(tiers);
-    if (!exact_ok || tiers.method != FLYX_KV_AUTO) return need;
-    const uint64_t exact = shortfall(exact_of(tiers));
-    if (!exact || (need && need <= exact)) return need;
+    auto quote = [&](uint64_t bytes, int ctx) {
+      if (host_cap && bytes && ctx < wanted_ctx) *host_cap = ctx;
+      return bytes;
+    };
+    const int at = aim(tiers);
+    const uint64_t need = shortfall(tiers, at);
+    if (!exact_ok || tiers.method != FLYX_KV_AUTO) return quote(need, at);
+    const KvTiers exact_tiers = exact_of(tiers);
+    const int exact_at = aim(exact_tiers);
+    const uint64_t exact = shortfall(exact_tiers, exact_at);
+    if (!exact || (need && need <= exact)) return quote(need, at);
 
-    // More memory can enable a shorter Strata context, which --ctx max prefers to exact at wanted_ctx.
+    // More memory can enable a shorter Strata context, which --ctx max prefers to exact at the one aimed at.
     Budget probe;
     probe.host_budget = out->host_budget + (by == CtxLimit::kHost ? exact : 0);
     const TierPlacer replay{api, bm, tiers, room + (by == CtxLimit::kGpu ? exact : 0), &probe};
     flyx_seq_layout l{};
     flyx_seq_size s{};
     std::string why;
-    if (!replay.place(wanted_ctx, &l, &s, &why, false) && replay.longest_placed(wanted_ctx, &l, &s, false)) return need;
-    return exact;
+    if (!replay.place(exact_at, &l, &s, &why, false) && replay.longest_placed(exact_at, &l, &s, false))
+      return quote(need, at);
+    return quote(exact, exact_at);
   }
 
   // The longest context below max_ctx, a multiple of 1024, that the GPU and host memory hold together (0: none): a
@@ -501,14 +534,19 @@ std::string oom_fix_advice(bool has_others, bool has_drafter) {
 
 std::string ctx_limit_note(const Budget& b) {
   if (b.ctx_limit == CtxLimit::kHost)
-    return "a longer context does not fit host memory: " + gb(b.host_budget) +
-           " of it can be spared for K/V (--kv-ram GB gives more)" +
+    return "host memory limits the context to " + std::to_string(b.layout.max_ctx) +
+           " tokens: a longer one does not fit the " + gb(b.host_budget) +
+           " of it that can be spared for K/V (--kv-ram GB gives more)" +
            (b.ctx_need_more ? " (" + gb(b.ctx_need_more) + " more RAM needed for max context)" : "");
   if (b.ctx_limit != CtxLimit::kGpu) return "";
   const std::string others = held_note(b.held);
+  const std::string more =
+      !b.ctx_need_more  ? ""
+      : b.ctx_host_cap ? "; " + gb(b.ctx_need_more) + " more VRAM needed for " + std::to_string(b.ctx_host_cap) +
+                             " tokens, the longest host memory holds"
+                        : "; " + gb(b.ctx_need_more) + " more VRAM needed for max context";
   return "a longer context does not fit the GPU: the sessions have " + gb(b.sessions_room) +
-         " of it after the weights" + (others.empty() ? "" : "; " + others) +
-         (b.ctx_need_more ? "; " + gb(b.ctx_need_more) + " more VRAM needed for max context" : "") +
+         " of it after the weights" + (others.empty() ? "" : "; " + others) + more +
          (closable(b.held) ? " (closing other programs gives a longer context)" : "");
 }
 
@@ -566,7 +604,7 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
         out->tier_note.clear();
         if (ctx < max_ctx) {
           out->ctx_limit = placer.limit_past(ctx, max_ctx, exact_ok);
-          out->ctx_need_more = placer.need_more_for(max_ctx, out->ctx_limit, exact_ok);
+          out->ctx_need_more = placer.need_more_for(max_ctx, out->ctx_limit, exact_ok, ctx, &out->ctx_host_cap);
         }
         return true;
       }
@@ -581,7 +619,8 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
     }
     out->oom = true;
     out->ctx_need_more =
-        tiers_on ? placer.need_more_for(max_ctx, CtxLimit::kGpu, tiers.allow_auto_exact) : sb - placer.room;
+        tiers_on ? placer.need_more_for(max_ctx, CtxLimit::kGpu, tiers.allow_auto_exact, 0, &out->ctx_host_cap)
+                 : sb - placer.room;
     *err = format_oom_error(placer, mi, reserve, max_ctx, has_drafter, mostly_bf16, tiers_on);
     if (tiers.method == FLYX_KV_AUTO && !tiers.allow_auto_exact)
       *err += " The requested context must keep the target model's AUTO attention switch.";

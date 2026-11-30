@@ -108,8 +108,10 @@ void check_request_plans() {
 
 const plan::KvTiers kGpuOnly{-1, 0};
 
+// reach: the context the quote is for where host memory cannot hold `wanted` (Budget::ctx_host_cap): --ctx max then
+// places at least it.
 void check_shortfall_replay(flyx_backend_api api, plan::KvTiers tiers, const plan::Budget& before, int wanted,
-                            int min_ctx, bool longest = false) {
+                            int min_ctx, bool longest = false, int reach = 0) {
   if (!before.ctx_need_more) return;
   flyx_memory_info memory{};
   api.memory(nullptr, &memory);
@@ -132,11 +134,12 @@ void check_shortfall_replay(flyx_backend_api api, plan::KvTiers tiers, const pla
   std::string err;
   const bool ok = plan::account(&api, reinterpret_cast<flyx_bmodel*>(&memory), false, false, &ctx, min_ctx, tiers,
                                 &ledger, &after, &err, longest);
-  check(ok && ctx == wanted && after.layout.max_ctx == wanted && after.sessions_room == room &&
-            after.host_budget == uint64_t(tiers.ram) &&
+  const int want = reach > 0 ? reach : wanted;
+  check(ok && (reach > 0 ? ctx >= reach && ctx <= wanted : ctx == wanted) && after.layout.max_ctx == ctx &&
+            after.sessions_room == room && after.host_budget == uint64_t(tiers.ram) &&
             after.session_bytes <= after.sessions_room && after.session_host_bytes <= after.host_budget,
-        "adding the reported " + std::to_string(before.ctx_need_more) + " bytes holds " + std::to_string(wanted) +
-            " positions: " + err);
+        "adding the reported " + std::to_string(before.ctx_need_more) + " bytes holds " + std::to_string(want) +
+            " positions (" + std::to_string(ctx) + "): " + err);
 }
 
 // Qwen3.8-27B as the plain target's description gives it: 48 gated delta nets and 16 full-attention layers of 4 KV
@@ -1175,7 +1178,9 @@ int main() {
           "--ctx max: the longest context the GPU and host memory hold (" + std::to_string(longest) + ") " + err2);
     const std::string why = plan::ctx_limit_note(b2);
     check(b2.ctx_limit == plan::CtxLimit::kHost && b2.ctx_need_more > 0 &&
-              why.find("does not fit host memory: 4.29 GB of it can be spared") != std::string::npos &&
+              why.find("host memory limits the context to " + std::to_string(longest) +
+                       " tokens: a longer one does not fit the 4.29 GB of it that can be spared") !=
+                  std::string::npos &&
               why.find("more RAM needed for max context") != std::string::npos,
           "and says host memory cut it with max-context shortfall: " + why);
     check_shortfall_replay(api, tiers, b2, 262144, 0, true);
@@ -1404,14 +1409,24 @@ int main() {
               why.find("(closing other programs gives a longer context)") != std::string::npos,
           "--ctx max cut by the GPU (" + std::to_string(ctx) + "): " + why + " " + err);
     check_shortfall_replay(api_copy, tiers, b, 262144, 1024, true);
-    for (int host_gib : {15, 1}) {
+    {  // 15 GiB of host memory hold no 262,144 positions past the GPU: the GPU's shortfall for the longest they hold
+       // (a smaller split trades for it), where the load said nothing and kept its 1,024-token cut
       ctx = 262144;
-      tiers.ram = int64_t(host_gib * kGiB);
-      const auto limit = host_gib == 15 ? plan::CtxLimit::kGpu : plan::CtxLimit::kHost;
+      tiers.ram = int64_t(15 * kGiB);
+      const bool placed = plan::account(&api_copy, nullptr, false, false, &ctx, 1024, tiers, &ledger, &b, &err, true);
+      const std::string note = plan::ctx_limit_note(b);
+      check(placed && ctx < 262144 && b.ctx_limit == plan::CtxLimit::kGpu && b.ctx_need_more > 0 &&
+                b.ctx_host_cap > ctx && b.ctx_host_cap < 262144 && b.ctx_host_cap % 1024 == 0 &&
+                note.find(" tokens, the longest host memory holds") != std::string::npos,
+            "262144 positions with 1.25 GiB of GPU room and 15 GiB of host RAM: the GPU's shortfall for " +
+                std::to_string(b.ctx_host_cap) + " positions, the longest the host holds (" + note + ")");
+      check_shortfall_replay(api_copy, tiers, b, 262144, 1024, true, b.ctx_host_cap);
+      ctx = 262144;
+      tiers.ram = int64_t(1 * kGiB);
       check(plan::account(&api_copy, nullptr, false, false, &ctx, 1024, tiers, &ledger, &b, &err, true) &&
-                ctx < 262144 && b.ctx_limit == limit && b.ctx_need_more == 0,
-            "262144 positions with 1.25 GiB of GPU room and " + std::to_string(host_gib) +
-                " GiB of host RAM: the other side cannot hold the candidate layout");
+                ctx < 262144 && b.ctx_limit == plan::CtxLimit::kHost && b.ctx_need_more == 0 && b.ctx_host_cap == 0,
+            "262144 positions with 1.25 GiB of GPU room and 1 GiB of host RAM: the GPU cannot hold the candidate "
+            "layout");
     }
     g_others = 0, g_split = false;
   }
@@ -1461,9 +1476,13 @@ int main() {
     }
     ctx = 262144;
     tiers.ram = int64_t(15 * kGiB);
-    check(plan::account(&api_auto, nullptr, false, false, &ctx, 1024, tiers, &ledger, &b, &err, true) &&
-              ctx < 262144 && b.ctx_limit == plan::CtxLimit::kGpu && b.ctx_need_more == 0,
-          "AUTO reports no GPU shortfall when both Strata and exact candidates exceed the host budget");
+    const bool auto_placed =
+        plan::account(&api_auto, nullptr, false, false, &ctx, 1024, tiers, &ledger, &b, &err, true);
+    check(auto_placed && ctx < 262144 && b.ctx_limit == plan::CtxLimit::kGpu && b.ctx_need_more > 0 &&
+              b.ctx_host_cap > ctx && b.ctx_host_cap < 262144,
+          "AUTO, both candidates past the host budget at 262144: the GPU's shortfall for the longest the host holds (" +
+              std::to_string(b.ctx_host_cap) + ")");
+    check_shortfall_replay(api_auto, tiers, b, 262144, 1024, true, b.ctx_host_cap);
     g_others = 0, g_split = false;
   }
   // What --kv-ram auto leaves to the rest of the machine: 2 GiB up to 32 GiB of RAM (a 32 GB machine shows 31.2 GiB

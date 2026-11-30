@@ -1919,8 +1919,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       if (query_estimate(attempt_free, attempt_total, &est) &&
           fit_weights(est, attempt_free, attempt_total, true, budget_.ctx_need_more)) {
         ++context_trades;
-        log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds all of it; %s", had, asked_ctx,
-                  gb(budget_.ctx_need_more).c_str(),
+        // Host memory short of the whole context: the shortfall is the GPU's for the longest it holds.
+        const std::string reach =
+            budget_.ctx_host_cap > 0
+                ? "at least " + std::to_string(budget_.ctx_host_cap) + " tokens, the longest host memory holds"
+                : std::string("all of it");
+        log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %s", had, asked_ctx,
+                  gb(budget_.ctx_need_more).c_str(), reach.c_str(),
                   load_adjustments_.empty() ? "a smaller split" : load_adjustments_.back().detail.c_str());
         attempt_err = "the context asked for";
         ok = false;

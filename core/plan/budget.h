@@ -47,6 +47,9 @@ struct Budget {
   GpuHeld held;
   CtxLimit ctx_limit = CtxLimit::kNone;
   uint64_t ctx_need_more = 0;  // extra bytes on ctx_limit's side needed to reach the wanted context (0: unknown/none)
+  // Where host memory cannot hold the wanted context's part past the GPU: the longest it can (ctx_need_more is then the
+  // GPU's shortfall for that one); 0: the wanted context, or none.
+  int ctx_host_cap = 0;
   // Where a session's K/V caches go, the host memory that takes, and how much may be taken.
   flyx_seq_layout layout{0, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   uint64_t session_host_bytes = 0, host_budget = 0;
