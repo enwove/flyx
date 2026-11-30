@@ -36,6 +36,7 @@ struct RequestRecord {
   // exact positions on the GPU and copies in host memory; and what its boundary decided (Engine::plan_boundary).
   uint64_t plan_epoch = 0;
   int plan_experts = -1, plan_device_positions = -1, plan_copies_host = -1;
+  int plan_prefill_rows = -1;  // the rows a prefill pass of the request took at most
   std::string plan_note;
 };
 

@@ -225,6 +225,7 @@ ojson snapshot_json(const Server& s, int recent) {
     j["plan"] = {{"epoch", r.plan_epoch},
                  {"experts", known(r.plan_experts)},
                  {"device_positions", known(r.plan_device_positions)},
+                 {"prefill_rows", known(r.plan_prefill_rows)},
                  {"copies_host", known(r.plan_copies_host)},
                  {"note", r.plan_note.empty() ? ojson(nullptr) : ojson(r.plan_note)}};
     records.push_back(std::move(j));

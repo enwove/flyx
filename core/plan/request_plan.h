@@ -28,12 +28,13 @@
 
 namespace flyx::plan {
 
-// What a request runs on: resident experts a layer and the session's placement.
+// What a request runs on: resident experts a layer, the session's placement and the rows a prefill pass takes.
 struct PlanPoint {
   int experts = 0;           // resident experts a layer
   int device_positions = 0;  // exact positions on the device
   int hosted = 0;            // low-bit copies in host memory
   int strata_from = 0;       // AUTO's switch (the context or past it: every position exact)
+  int rows = 0;              // a prefill pass's rows at most (0: the request's span.chunk)
 };
 
 // A request as expected at its boundary.
@@ -51,6 +52,9 @@ struct LinkModel {
   double bytes_per_ms = 0;         // a round's and a pass's reads over the link
   double switch_bytes_per_ms = 0;  // a switch's copies (pages moved, snapshots): measured at the last switch
   double switch_fixed_ms = 0;      // a switch's time beyond its bytes (remaps, sequences created)
+  // A prefill pass's own time beside its rows' and its link reads (its experts' GEMMs launched however few rows each
+  // takes: 6,000 a pass on Inkling-2): what fewer, wider passes save beside the cold reads.  Measured at load.
+  double pass_ms = 0;
   // A decode round's parts against their bytes at the link's rate (fit_rounds, from the measured rounds; 1: as priced).
   // cold_cost, its cold experts' (uniform routing's bytes): below 1 where the backend keeps the experts the routes
   // favour, above 1 where scattered cold reads run under the link's rate (a few experts resident: about 6).
@@ -89,7 +93,7 @@ struct SwitchPolicy {
 // its other reads' by other_cost.
 double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost = 1,
                         double other_cost = 1);
-// Of those, the cold experts' alone (uniform routing).
+// Of those, the cold experts' alone (the backend's routing profile where it reports one, else uniform routing).
 double round_cold_bytes(const JointShape& shape, int rows, int experts);
 // The link bytes of prefilling positions [from, to) in passes of `chunk` rows.
 double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p, int from, int to);
@@ -98,7 +102,8 @@ struct RequestCost {
   double prefill_ms = 0, decode_ms = 0;
   double total() const { return prefill_ms + decode_ms; }
 };
-// The request's link time on plan `p`: its prefill passes and its decode rounds.
+// The request's link time on plan `p`: its prefill passes (of p.rows, else span.chunk, rows each) and its decode
+// rounds.
 RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const RequestSpan& span, const LinkModel& link);
 
 // What a request like the recent ones gains on `next` against `now`: their gains weighed (1 - ewma)^age, `recent`

@@ -12,10 +12,36 @@ namespace {
 
 // The distinct cold experts `rows` rows touch in one visit, uniform routing (RFC 3.4's P = 1 - (1 - s)^R), by their
 // bytes over every visit.
-double cold_bytes(const JointShape& shape, int rows, int experts) {
+double uniform_cold_bytes(const JointShape& shape, int rows, int experts) {
   if (shape.experts <= 0) return 0;
   const double touch = 1.0 - std::pow(1.0 - double(shape.topk) / shape.experts, double(std::max(1, rows)));
   return double(shape.moe_visits) * double(std::max(0, shape.experts - experts)) * touch * shape.expert_bytes;
+}
+
+// The same by the backend's routing profile where it reports one (shape.cold_touched, at the counts of rows it was
+// read at, between them on a line in log rows), else uniform routing's, and never more than uniform routing's every
+// cold expert.  The placement keeps the experts the routes favour on the device: the coldest few of 128 take a
+// fraction of a percent of a token's routes, which uniform routing counts at their number's share (Q2_K_XL on an RTX
+// 5070 Ti, 115 against 105 experts: +0.4 ms a token measured, +4.3 priced uniformly at the link's rate), and a prompt
+// pass of 256 rows reads only some of the coldest.
+double cold_bytes(const JointShape& shape, int rows, int experts) {
+  const double uniform = uniform_cold_bytes(shape, rows, experts);
+  const size_t m = std::min(shape.cold_rows.size(), shape.cold_touched.size());
+  if (!m) return uniform;
+  rows = std::max(1, rows);
+  size_t hi = 0;
+  while (hi + 1 < m && shape.cold_rows[hi] < rows) ++hi;
+  auto at = [&](size_t i) {
+    const auto& t = shape.cold_touched[i];
+    return t.empty() ? 0.0 : t[size_t(std::clamp(experts, 0, int(t.size()) - 1))];
+  };
+  double touched = at(hi);
+  if (hi > 0 && shape.cold_rows[hi] > rows) {  // between two counts read: on the line in log rows
+    const double a = std::log(double(shape.cold_rows[hi - 1])), b = std::log(double(shape.cold_rows[hi]));
+    const double f = (std::log(double(rows)) - a) / (b - a);
+    touched = at(hi - 1) + f * (touched - at(hi - 1));
+  }
+  return std::min(uniform, touched * shape.expert_bytes);
 }
 
 // The exact positions before `at` past the device's part that a read of [0, at) takes over the link (AUTO: those
@@ -121,7 +147,9 @@ double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p
 RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const RequestSpan& span, const LinkModel& link) {
   const double rate = link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
   RequestCost c;
-  c.prefill_ms = prefill_link_bytes(shape, span.chunk, p, span.reused, span.begin) / rate;
+  const int rows = std::max(1, p.rows > 0 ? p.rows : span.chunk);
+  c.prefill_ms = prefill_link_bytes(shape, rows, p, span.reused, span.begin) / rate;
+  if (span.begin > span.reused) c.prefill_ms += double((span.begin - span.reused + rows - 1) / rows) * link.pass_ms;
   // Decode: the rounds' bytes averaged over eight stretches of [begin, end] (their ends, each half weighed: the
   // trapezoid rule on bytes that grow in pieces linear in the position).
   const int begin = std::max(0, span.begin), end = std::max(begin, span.end);

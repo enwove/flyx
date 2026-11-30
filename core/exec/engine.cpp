@@ -406,7 +406,8 @@ bool Engine::round_refused(int rc, std::string* err) {
 bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err) {
   // Prefill passes run whole multiples of the backend's alignment (numerics.md: K).
   prefill_align_ = std::max(1, int(api_->prefill_align(bm_)));
-  unmerged_chunk_ = 0;  // passes widen again (widen_prefill) from this attempt's own size
+  unmerged_chunk_ = 0;  // passes widen again (widen_prefill) from this attempt's own size, its workspace measured anew
+  workspace_at_.clear();
   int chunk = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : auto_prefill_chunk();
   if (prefill_cap_ > 0) chunk = std::min(chunk, prefill_cap_);
   prefill_chunk_ = std::max(prefill_align_, chunk / prefill_align_ * prefill_align_);
@@ -466,6 +467,8 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   // rounds).  Their scratch sequence leaves the device the reserve the memory plan keeps (checked after this): those
   // modules and the driver's other allocations need room.
   scratch_keep_ = scratch_short_ = 0;
+  calib_pass_ms_ = 0;
+  calib_pass_rows_ = static_cast<int>(prompt.size());
   if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total)
     scratch_keep_ = std::max<uint64_t>(plan::effective_device_reserve(mi.total, os::gpu_memory_paged(),
                                                                       opt_.vram_reserve, device_.reserve_floor),
@@ -484,7 +487,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
         {&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1, &round_timed_}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
     if (const int rc = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose,
-                                         plain_round(), scratch_keep_, &scratch_short_))
+                                         plain_round(), scratch_keep_, &scratch_short_, &calib_pass_ms_))
       return round_refused(rc, err);
     round_ms_at_ = static_cast<int>(prompt.size());
     // And after a longer context: a round's attention reads every key, the more the more rows it has (DV's 32 verify
@@ -533,7 +536,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
       round_ms_again_at_ = longer;
     }
   } else if (const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt,
-                                              plain_round(), scratch_keep_, &scratch_short_)) {
+                                              plain_round(), scratch_keep_, &scratch_short_, &calib_pass_ms_)) {
     return round_refused(rc, err);
   }
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
@@ -615,6 +618,7 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& r
   const int rows = base * std::max(1, int(std::min<double>(most, fits)));
   if (rows <= base) return true;
   retry_rows = std::max(base, rows - std::max(base, rows / 4 / base * base));
+  workspace_at_[base] = budget_.workspace.bytes();
   flyx_plan* wide = nullptr;
   if (plan::lower_prefill(api_, bm_, *model_, rows, &wide) != 0) return false;
   if (!plan::refit_workspace(api_, bm_, tiers, sessions, host_room, &ledger_, &budget_)) {
@@ -625,12 +629,13 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& r
   plans_.prefill = wide;
   unmerged_chunk_ = prefill_chunk_;
   prefill_chunk_ = rows;
+  workspace_at_[rows] = budget_.workspace.bytes();
   return true;
 }
 
-int Engine::prefill_end(int pos, int tokens, int next_cut) const {
+int Engine::prefill_end(int pos, int tokens, int next_cut, int most) const {
   const int start = pos / prefill_align_ * prefill_align_;
-  const int limit = start + std::min(prefill_chunk_, tokens - start);
+  const int limit = start + std::min(most > 0 ? std::min(most, prefill_chunk_) : prefill_chunk_, tokens - start);
   if (!unmerged_chunk_) return limit;
   int end = start + std::min(unmerged_chunk_, tokens - start);
   // Class K covers passes longer than a round. Preserve each original short tail, including
@@ -2307,18 +2312,25 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   dyn_.tiers = tiers;
   dyn_.experts = dyn_.load_experts = resident_experts >= 0 ? resident_experts : est.experts_per_layer;
   dyn_.high = std::min(dyn_.shape.experts, std::max(whole.experts_per_layer, dyn_.experts));
-  // As many full-context sessions as the load plans (--sessions N, else 2, at most what the sessions' room holds),
-  // each at the load's placement: admission sizes a new or grown session by it (full_session, plan_for_capacity).
+  dyn_.base_rows = prefill_base();
+  // As many full-context sessions as the load's widening keeps (widen_prefill: --sessions N, else 2, at most what the
+  // sessions' room holds), each at the load's placement: a candidate's own placement takes all the room it is given
+  // (more positions on the GPU), so it cannot be the measure (at --ctx 1048576 it refused every wider pass).
   dyn_.planned = session_limit > 0 ? session_limit : 2;
   if (const uint64_t one = full_session_.size.device) {
     const uint64_t kept = std::min<uint64_t>(uint64_t(dyn_.planned), budget_.sessions_room / one);
     dyn_.planned = int(kept);
     dyn_.planned_room = kept * one;
   }
+  dyn_.widths = opt_.prefill_chunk <= 0 && budget_.workspace.bytes() > 0;
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && !workspace_at_.count(prefill_chunk_))
+    workspace_at_[prefill_chunk_] = mi.workspace;
   dyn_.on = true;
+  plan_refresh_routes();
+  plan_seed_link();
   if (opt_.verbose)
     log::info("flyx: per-request plans on: %d of %d experts a layer resident, at most %d (policy: %.0f%% of a request "
-              "and %.0fx the switch over %d requests); a plan leaves %d full-context sessions %.2f GB",
+              "and %.0fx the switch over %d requests); wider prompt passes leave %d full-context sessions %.2f GB",
               dyn_.experts, dyn_.shape.experts, dyn_.high, dyn_.policy.min_gain * 100, dyn_.policy.cost_factor,
               dyn_.policy.horizon, dyn_.planned, double(dyn_.planned_room) / 1e9);
 }
