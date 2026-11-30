@@ -1636,7 +1636,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   rel_attn_prep(rv.b.proj, rv.ld_proj, rv.b.kv_conv, kv_dim, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim,
                 rv.b.proj + 2 * q_dim, rv.ld_proj, a.q_clip_w, a.rel_clip_w, a.qk_clip, a.rel_clip, a.eps,
                 a.log_scale_floor, a.log_scale_alpha, nh, nkv, hd, dr, R, s->P, kPosPosition, is_swa, rv.b.qbuf,
-                rv.b.rel_q, kv, st, 0, use_stage ? s->position : 0, fuse_kv_sc ? &kv_sc : nullptr);
+                rv.b.rel_q, kv, st, 0, use_stage ? s->position : 0, fuse_kv_sc ? &kv_sc : nullptr,
+                ko.attn_prep_warp && !ps.round);
   if (use_stage) {
     const size_t woff = strata_words_at(s->position, 0, nkv, kb.words);
     CK(cudaMemcpyAsync(kb.kq + woff, stg_kq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));

@@ -2997,6 +2997,117 @@ void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, floa
   throw std::invalid_argument("shortconv_res_mix_norm: unsupported norm and query count");
 }
 
+namespace {
+
+// Option attn_prep_warp (prompt passes; head dim 128, d_rel <= 128, no fused K/V ShortConv, no low-bit copy): a warp
+// per (row, head), four heads a block, lane l holding a head's values l, l + 32, l + 64 and l + 96, and no barrier.
+// Its sums are k_rel_attn_prep's block sums over 128 threads to the bit: each 32-value quarter by warp_sum's xor tree
+// (as each warp there), then the quarters as block_sum's second level adds them, (s0 + s2) + (s1 + s3) (its other
+// lanes add +0, and every sum here is of squares); maxima are exact in any order.
+__device__ __forceinline__ float prep_quarter_sum(const float (&x)[4]) {
+  float s[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) s[j] = warp_sum(x[j]);
+  return (s[0] + s[2]) + (s[1] + s[3]);
+}
+
+__global__ void __launch_bounds__(128)
+    k_rel_attn_prep_warp(const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk,
+                         const float* __restrict__ v_in, int ldv, const float* __restrict__ r_in, int ldr,
+                         const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
+                         float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd,
+                         int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
+                         float* __restrict__ r_out, KvRef kv, int pos_add) {
+  pdl_trigger();
+  const int lane = threadIdx.x & 31, hidx = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
+  if (hidx >= nh + nkv) return;
+  const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
+  const int pos = base + r;
+
+  if (hidx < nh) {
+    const int hh = hidx;
+    const float tau =
+        (!is_swa && log_floor > 0 && log_alpha > 0.f)
+            ? float(1.0 + double(log_alpha) * log(fmax(1.0, double(pos + 1) / double(log_floor))))
+            : 1.f;
+    float x[4], sq[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {  // Q: L2 clip with q_clip_w, then * tau
+      const int d = lane + 32 * j;
+      x[j] = d < hd ? q_in[size_t(r) * ldq + hh * hd + d] * q_clip_w[size_t(hh) * hd + d] : 0.f;
+      sq[j] = x[j] * x[j];
+    }
+    const float qfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(prep_quarter_sum(sq)) + 1e-6f))) * tau;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      if (lane + 32 * j < hd) q_out[(size_t(r) * nh + hh) * hd + lane + 32 * j] = x[j] * qfac;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {  // R: L2 clip with r_clip_w, then * tau
+      const int d = lane + 32 * j;
+      x[j] = d < d_rel ? r_in[size_t(r) * ldr + hh * d_rel + d] * r_clip_w[size_t(hh) * d_rel + d] : 0.f;
+      sq[j] = x[j] * x[j];
+    }
+    const float rfac = fminf(1.f, fmaxf(0.f, rel_clip / (sqrtf(prep_quarter_sum(sq)) + 1e-6f))) * tau;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      if (lane + 32 * j < d_rel) r_out[(size_t(r) * nh + hh) * d_rel + lane + 32 * j] = x[j] * rfac;
+    return;
+  }
+
+  // K and V of a key/value head: K L2 clip (no scale), V no-gamma RMSNorm, written to kv.slot_of(pos)
+  if (pos < 0) return;
+  const int kh = hidx - nh;
+  float kx[4], vx[4], ks[4], vs[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int d = lane + 32 * j;
+    kx[j] = d < hd ? k_in[size_t(r) * ldk + kh * hd + d] : 0.f;
+    vx[j] = d < hd ? v_in[size_t(r) * ldv + kh * hd + d] : 0.f;
+    ks[j] = kx[j] * kx[j];
+    vs[j] = vx[j] * vx[j];
+  }
+  const float kfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(prep_quarter_sum(ks)) + 1e-6f)));
+  const float vinv = rsqrtf(prep_quarter_sum(vs) / float(hd) + v_eps);
+  float ko[4], vo[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) ko[j] = kx[j] * kfac, vo[j] = vx[j] * vinv;
+  const int cell = kv.slot_of(pos);
+  const size_t at = (size_t(cell) * nkv + kh) * hd + lane;
+  if (kv.fp8()) {
+    float ka = 0.f, va = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      if (lane + 32 * j < hd) ka = fmaxf(ka, fabsf(ko[j])), va = fmaxf(va, fabsf(vo[j]));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, o));
+      va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, o));
+    }
+    const float ksc = ka / 448.f, vsc = va / 448.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (lane + 32 * j >= hd) continue;
+      static_cast<uint8_t*>(kv.k)[at + 32 * j] =
+          ksc > 0.f ? __nv_cvt_float_to_fp8(ko[j] / ksc, __NV_SATFINITE, __NV_E4M3) : 0;
+      static_cast<uint8_t*>(kv.v)[at + 32 * j] =
+          vsc > 0.f ? __nv_cvt_float_to_fp8(vo[j] / vsc, __NV_SATFINITE, __NV_E4M3) : 0;
+    }
+    if (lane == 0) {
+      kv.kscales(cell)[size_t(cell) * nkv + kh] = ksc;
+      kv.vscales(cell)[size_t(cell) * nkv + kh] = vsc;
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (lane + 32 * j >= hd) continue;
+      static_cast<kv16*>(kv.k)[at + 32 * j] = __float2half_rn(ko[j]);
+      static_cast<kv16*>(kv.v)[at + 32 * j] = __float2half_rn(vo[j]);
+    }
+  }
+}
+
+}  // namespace
+
 void shortconv_fold(const ShortConvLayer* layers, int n, size_t win_stride, size_t replay_stride, int in_sel,
                     int out_sel, int replay_sel, int channels, int conv, const DevParams* P, int rows,
                     const int* rows_dev, bool skip_if_noop, cudaStream_t st) {
@@ -3011,8 +3122,14 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
                    const float* r_in, int ldr, const float* q_clip_w, const float* r_clip_w, float qk_clip,
                    float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd, int d_rel,
                    int rows, const DevParams* P, int pos_sel, bool is_swa, float* q_out, float* r_out, KvRef kv,
-                   cudaStream_t st, int pos_add, int strata_base, const KvShortConv* kv_sc) {
+                   cudaStream_t st, int pos_add, int strata_base, const KvShortConv* kv_sc, bool warp_heads) {
   const int threads = std::max(32, ((std::max(hd, d_rel) + 31) / 32) * 32);
+  if (warp_heads && threads == 128 && !kv.kq && !(kv_sc && kv_sc->k_w && kv_sc->v_w)) {  // option attn_prep_warp
+    k_rel_attn_prep_warp<<<dim3(ceil_div(nh + nkv, 4), rows), 128, 0, st>>>(
+        q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor, log_alpha,
+        nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add);
+    return;
+  }
   const size_t smem = kv.kq ? size_t(2) * size_t(hd) * sizeof(float) : 0;
   const bool compact = kv.kq && hd == 256 && kv.bits == 3 && kv.words == 24;
   const bool has_sc = kv_sc && kv_sc->k_w && kv_sc->v_w;

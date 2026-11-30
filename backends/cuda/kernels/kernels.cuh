@@ -232,6 +232,7 @@ struct KernelOptions {
   bool attn_gqa_block = false;     // ... a block takes a key/value head's whole query group (each key tile read once)
   bool attn_full_tiles = false;    // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
+  bool attn_prep_warp = false;     // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
   bool q8_tma = false;             // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
                                    // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
 };
@@ -1982,7 +1983,8 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
                    const float* r_in, int ldr, const float* q_clip_w, const float* r_clip_w, float qk_clip,
                    float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd, int d_rel,
                    int rows, const DevParams* P, int pos_sel, bool is_swa, float* q_out, float* r_out, KvRef kv,
-                   cudaStream_t st, int pos_add = 0, int strata_base = 0, const KvShortConv* kv_sc = nullptr);
+                   cudaStream_t st, int pos_add = 0, int strata_base = 0, const KvShortConv* kv_sc = nullptr,
+                   bool warp_heads = false);
 // Precompute relative-position bias table out[r, h, dist] = dot(rel_bias[dist], r_q[r, h]) for Strata attention.
 void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, int rel_extent, int rows, float* out,
                     cudaStream_t st);
