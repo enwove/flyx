@@ -97,7 +97,10 @@ Elastic load fixes target KV precision and the automatic Strata cutoff from the 
 Four options set how NVFP4 expert offload computes, each its own arithmetic contract (`ExpertChoice` in
 `backends/cuda/runtime/offload/expert_path.h` names one combination, `expert_choice_options` the options that pin it).
 Within one combination speculation never changes the output (Gate 4); between two the tokens change, except mapped
-against hybrid. A chooser can compare them from one rates probe (`PathRates`: the link, the CPU path's NVFP4 dot in
+against hybrid under the same `moe_nvfp4_rounds`. The rounds option applies to every NVFP4 expert matrix of a model,
+also in a file of other types: UD-Q2_K_XL's downs are NVFP4 in 11 layers, so its hybrid under `vec` gives the mapped
+path's tokens under `vec` (measured, plain and DSpark w3), not those of the default `mma`. A chooser can compare them
+from one rates probe (`PathRates`: the link, the CPU path's NVFP4 dot in
 both orders, the hybrid's NVFP4 kernel under the vector and the q8 rounds).
 
 | Option | Values | Contract | Output across placements |
