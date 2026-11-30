@@ -558,12 +558,14 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(const T* x, int ldk,
 // columns and so hold sixteen chunks' sums of them at once, a block reads its rows from L2 for more columns (RTX PRO
 // 6000, Qwen3.8-27B's gate|up at 64 rows: 241 us against 268), and its row groups (blocks of the same columns, adjacent
 // in launch order: (column tile, row group) a block, row groups fastest) read the columns' weights from DRAM once,
-// the others from L2, so a GEMM of few columns still fills the SMs.  x: the bf16 rows (stride ldk), which the kernel
-// before writes (no __restrict__).
+// the others from L2, so a GEMM of few columns still fills the SMs.  The blocks of the first wave (first_wave: the
+// blocks resident at once) ask L2 for their columns' first step of weights before they wait for the kernel before
+// (weights no kernel writes), so their first loads after the wait find them there.  x: the bf16 rows (stride ldk),
+// which the kernel before writes (no __restrict__).
 template <int WARPS, int TILES, int GROUP>
 __global__ void __launch_bounds__(32 * WARPS, 1) k_gemm_skinny_fold(const bf16* x, int ldk, const bf16* __restrict__ W,
                                                                     int N, int K, float* __restrict__ y, int ldy,
-                                                                    int rows, int accumulate) {
+                                                                    int rows, int accumulate, int first_wave) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!bf16_fold_active<WARPS, TILES, GROUP>(__CUDA_ARCH__ / 10)) {
     __trap();
@@ -616,6 +618,9 @@ __global__ void __launch_bounds__(32 * WARPS, 1) k_gemm_skinny_fold(const bf16* 
       for (int p = 0; p < GROUP; ++p) acc[p][m][e] = 0.f;
     }
   uint4 wn[SPANS];
+  if (int(blockIdx.x) < first_wave)  // step 0: spans 0 .. SPANS - 1 of each of the block's columns, its first bytes
+    for (int i = threadIdx.x; i < 8 * WARPS; i += THREADS)
+      if (const int c = tile * 8 * WARPS + i; c < N) prefetch_l2(W + size_t(c) * K, uint32_t(min(spans, SPANS)) * 64);
   pdl_wait();  // the rows (and y, accumulating) come from the kernels before
   load_w(0, wn);
   stage(0);
@@ -1952,12 +1957,14 @@ void launch_skinny_fold(const bf16* xh, const bf16* W, int N, int K, float* y, i
   if constexpr (!bf16_fold_active<WARPS, TILES, GROUP>(0)) {
     std::abort();  // no table reaches it on any GPU (a release build compiles only what they reach)
   } else {
+    const auto kernel = k_gemm_skinny_fold<WARPS, TILES, GROUP>;
     constexpr size_t smem = 2 * size_t(2 * GROUP) * 16 * TILES * 64;  // two steps' rows
-    static const bool attr = set_dynamic_smem(k_gemm_skinny_fold<WARPS, TILES, GROUP>, smem);
+    static const bool attr = set_dynamic_smem(kernel, smem);
     if (!attr) std::abort();
+    static const int first_wave = resident_blocks(kernel, 32 * WARPS, smem);
     const int blocks = ceil_div(N, 8 * WARPS) * ceil_div(rows, 16 * TILES);
-    launch_dependent_smem(k_gemm_skinny_fold<WARPS, TILES, GROUP>, dim3(blocks), dim3(32 * WARPS), smem, L, xh, K, W,
-                          N, K, y, ldy, rows, int(accumulate));
+    launch_dependent_smem(kernel, dim3(blocks), dim3(32 * WARPS), smem, L, xh, K, W, N, K, y, ldy, rows,
+                          int(accumulate), first_wave);
   }
 }
 }  // namespace

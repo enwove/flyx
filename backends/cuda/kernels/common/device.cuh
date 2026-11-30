@@ -436,8 +436,10 @@ __device__ inline void block_max_n(float (&v)[N]) {
 // kernel before writes is never read through a const __restrict__ pointer
 // (or __ldg): the compiler takes such data as read-only for the whole kernel
 // and may load it ahead of the wait (seen: k_gdn_round read stale gate
-// inputs, golden_cuda_nvfp4 failed).  (Streaming
-// the next GEMM's weights into L2 during the wait was measured: 4-8% slower.)
+// inputs, golden_cuda_nvfp4 failed).  Weights no kernel writes may be asked of
+// L2 before the wait (prefetch_l2: k_gemm_skinny_fold's first wave, its first
+// step's; more steps than one were slower, and the whole of the next GEMM's
+// weights 4-8% slower).
 __device__ __forceinline__ void pdl_trigger() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.launch_dependents;" ::);
@@ -446,6 +448,15 @@ __device__ __forceinline__ void pdl_trigger() {
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+// Asks L2 for `bytes` at p (16-byte aligned, a multiple of 16) ahead of the loads that read them: a hint, nothing
+// reaches the SM (cp.async.bulk.prefetch, sm_90+; nothing below).
+__device__ __forceinline__ void prefetch_l2(const void* p, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p), "r"(bytes) : "memory");
+#else
+  (void)p, (void)bytes;
 #endif
 }
 
