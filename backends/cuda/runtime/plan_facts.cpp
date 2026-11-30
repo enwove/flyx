@@ -1,0 +1,57 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The plan chooser's figures (flyx_plan_facts, ABI 61): the loaded cold-expert choice, the machine's rates for every
+// candidate choice (one expert_path probe, cached per machine), the shared DDR envelope where the load probed it, and
+// the loaded path's decode counters.  It reads; nothing here changes what runs.
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
+#include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/offload/offload_runtime.h"
+
+namespace flyx::cuda {
+
+int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
+  if (!m || !out) return -1;
+  *out = {};
+  const OffloadRuntime* o = m->offload.get();
+  if (!o || (!o->maps_experts() && !o->experts())) return 0;  // nothing offloaded: no choice to report
+  try {
+    out->path = o->maps_experts() ? (o->hybrid() ? 2 : 1) : 3;
+    out->choice = 1;
+    out->rounds = nvfp4_rounds_of(m->opt.kernels);
+    out->cpu_gpu_order = m->opt.expert_cpu_gpu_order;
+    out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
+    const PathRates r = expert_path_rates(m->opt);
+    out->machine = expert_path_machine_key(m->opt);
+    out->link = r.link * 1e9;
+    out->cpu_dot[0] = r.cpu_ggml * 1e9;
+    out->cpu_dot[1] = r.cpu_gpu * 1e9;
+    out->hybrid_dot[kNvfp4RoundsVec] = r.exact_vec * 1e9;
+    out->hybrid_dot[kNvfp4RoundsQ8] = r.exact_q8 * 1e9;
+    out->cpu_threads = r.cpu_threads;
+    out->hybrid_threads = r.hybrid_threads;
+    out->n_ddr = int32_t(std::min<size_t>(m->ddr.points.size(), FLYX_MAX_DDR_POINTS));
+    for (int i = 0; i < out->n_ddr; ++i) {
+      out->ddr[i].cpu_threads = m->ddr.points[size_t(i)].cpu_threads;
+      out->ddr[i].gpu_read = m->ddr.points[size_t(i)].gpu_read;
+      out->ddr[i].cpu_read = m->ddr.points[size_t(i)].cpu_read;
+    }
+    uint64_t pairs = 0, cold = 0, bytes = 0;
+    double seconds = 0, resident = 0;
+    o->decode_counts(&pairs, &cold, &bytes, &seconds, &resident);
+    out->decode_pairs = pairs;
+    out->decode_cold = cold;
+    out->cpu_cold_bytes = bytes;
+    out->cpu_cold_seconds = seconds;
+    out->resident = resident;
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(std::string("plan_facts: ") + e.what());
+  }
+}
+
+}  // namespace flyx::cuda

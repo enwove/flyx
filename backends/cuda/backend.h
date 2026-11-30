@@ -1534,6 +1534,8 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
+// runtime/plan_facts.cpp: the plan chooser's figures (ABI 61).
+int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 void seq_free(flyx_seq* s);
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out);

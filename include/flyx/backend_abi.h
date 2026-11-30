@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 60u
+#define FLYX_BACKEND_ABI_VERSION 61u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1023,6 +1023,35 @@ typedef struct {
   flyx_bus_interval reference, observed[FLYX_BUS_CLASSES];
 } flyx_bus_bill;
 
+/* The per-request plan chooser's figures from the backend (ABI 61; core/plan/chooser.h): which cold-expert
+ * arithmetic the loaded model runs, the machine's rates for every candidate choice, and counters of what the loaded
+ * choice did.  Rates in bytes/s, 0 where not measured; counters accumulate from the load (the engine takes their
+ * differences over a request). */
+typedef struct {
+  int32_t cpu_threads, pad0;
+  double gpu_read, cpu_read; /* simultaneous; point 0: the GPU alone (cpu_threads 0) */
+} flyx_ddr_point;
+#define FLYX_MAX_DDR_POINTS 8
+typedef struct {
+  uint64_t machine;      /* the rates' machine identity (GPU, PCI slot, driver, CPU, threads): keys a calibration */
+  int32_t choice;        /* nonzero: routed experts are offloaded where the cold path, rounds and order apply */
+  int32_t path;          /* the loaded cold path: 1 mapped, 2 hybrid, 3 the CPU path (0: none offloaded) */
+  int32_t rounds;        /* NVFP4 rounds' kernels: 0 tensor cores (mma), 1 vector, 2 8-bit inputs (q8) */
+  int32_t cpu_gpu_order; /* the CPU path's dots in the GPU's q8 order */
+  int32_t exact_situ;
+  int32_t cpu_threads, hybrid_threads;
+  int32_t n_ddr;         /* points of the shared DDR envelope in ddr (0: not probed) */
+  double link;           /* pinned host-to-device copies */
+  double cpu_dot[2];     /* the CPU path's cold dots, one row: ggml's order, the GPU's q8 order */
+  double hybrid_dot[3];  /* the hybrid's gate and up on the CPU, one row, per rounds kernel (0 under mma) */
+  flyx_ddr_point ddr[FLYX_MAX_DDR_POINTS];
+  double resident;       /* resident experts a layer, mean over the offloaded layers */
+  /* Decode rounds since load: routed (row, expert) pairs, the cold ones among them; the CPU path's cold seconds and
+   * bytes. */
+  uint64_t decode_pairs, decode_cold, cpu_cold_bytes;
+  double cpu_cold_seconds;
+} flyx_plan_facts;
+
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */
 typedef struct {
   int32_t util;                 /* busy, percent of the driver's last sample period */
@@ -1376,6 +1405,9 @@ typedef struct flyx_backend_api {
   /* ABI 59: optional request lifetime notification. A successful begin is paired with an end after the
    * reply, including on cancellation or error. Concurrent requests can use different sequences. */
   int (*request_boundary)(flyx_seq* s, int32_t begin);
+  /* ABI 61: the plan chooser's figures (flyx_plan_facts) of a loaded model; 0 on success.  NULL: the backend has no
+   * cold-expert choice to report. */
+  int (*plan_facts)(flyx_bmodel* m, flyx_plan_facts* out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

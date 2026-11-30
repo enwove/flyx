@@ -3073,6 +3073,7 @@ const flyx_backend_api kApi = {
     nullptr,  // draft_weights: CPU reference keeps exact float64 weights
     replay_head,
     nullptr,  // request_boundary
+    nullptr,  // plan_facts: no offloaded experts
 };
 
 }  // namespace
