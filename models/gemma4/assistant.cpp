@@ -110,12 +110,25 @@ Config dir_config(const json& sc, int comp) {
       tc.value("enable_moe_block", false) || tc.value("hidden_size_per_layer_input", 0) != 0 ||
       tc.value("attention_bias", false))
     throw std::runtime_error("Gemma 4 assistant: a layer of another kind than its dense ones (GELU, one MLP)");
-  const json& rp = tc.at("rope_parameters");
-  const json& rs = rp.at("sliding_attention");
-  const json& rf = rp.at("full_attention");
-  if (rs.value("rope_type", "default") != "default" || rf.value("rope_type", "") != "proportional")
+  // Its rotary as transformers reads it (python/convert's _gemma4_rope reads a target's alike): without
+  // rope_parameters Gemma4TextConfig's, its global layers' proportional rotary on a quarter of their heads; a global
+  // rotary without partial_rotary_factor the config's own share, else the whole head (proportional rotary's 1.0).
+  static const json kTransformersRope = {
+      {"sliding_attention", {{"rope_type", "default"}, {"rope_theta", 10000.0}}},
+      {"full_attention", {{"rope_type", "proportional"}, {"partial_rotary_factor", 0.25}, {"rope_theta", 1000000.0}}}};
+  const json& rp = tc.value("rope_parameters", json()).is_null() ? kTransformersRope : tc.at("rope_parameters");
+  auto kind = [&](const char* name) -> const json& {
+    if (!rp.is_object() || !rp.contains(name) || !rp.at(name).is_object() || !rp.at(name).contains("rope_theta"))
+      throw std::runtime_error(std::string("Gemma 4 assistant: rope_parameters without ") + name + "'s rope_theta");
+    return rp.at(name);
+  };
+  const json& rs = kind("sliding_attention");
+  const json& rf = kind("full_attention");
+  if (rs.value("rope_type", "default") != "default" || rf.value("rope_type", "") != "proportional" ||
+      rf.value("factor", 1.0) != 1.0)
     throw std::runtime_error("Gemma 4 assistant: a rotary its layers do not take");
-  const double partial = rf.value("partial_rotary_factor", 1.0);
+  const json own = tc.value("partial_rotary_factor", json());  // null: none, as transformers takes it
+  const double partial = rf.value("partial_rotary_factor", own.is_null() ? 1.0 : own.get<double>());
   const auto& types = tc.at("layer_types");
   if (!types.is_array() || int(types.size()) != layers)
     throw std::runtime_error("Gemma 4 assistant layer_types: not one a layer");

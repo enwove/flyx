@@ -182,6 +182,33 @@ def canonical_dense_config(tc: dict) -> dict:
     }
 
 
+# transformers' Gemma4TextConfig without rope_parameters: its sliding layers' rotary and its global layers'
+# proportional one, on a quarter of their heads.
+_GEMMA4_ROPE = {"sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+                "full_attention": {"rope_type": "proportional", "partial_rotary_factor": 0.25, "rope_theta": 1000000.0}}
+
+
+def _gemma4_rope(tc: dict) -> tuple[dict, dict, float]:
+    """A Gemma 4 config's rotary as transformers reads it: its global layers' parameters, its sliding layers' and the
+    share of a global head the global rotary turns.  Without rope_parameters the config class's (_GEMMA4_ROPE); a
+    global rotary without partial_rotary_factor takes the config's own, else turns the whole head (proportional
+    rotary's 1.0).  Refused: a kind or a theta missing (transformers fails), a global rotary not called proportional
+    (without its rope_type transformers turns the whole head whatever the share), a scaled one, a sliding one of
+    another kind or share.  models/gemma4/assistant.cpp reads an assistant's config alike."""
+    rp = tc.get("rope_parameters")
+    rp = _GEMMA4_ROPE if rp is None else rp
+    full, swa = (rp.get("full_attention"), rp.get("sliding_attention")) if isinstance(rp, dict) else (None, None)
+    if not isinstance(full, dict) or not isinstance(swa, dict) or full.get("rope_type") != "proportional" or \
+            swa.get("rope_type", "default") != "default" or "rope_theta" not in full or "rope_theta" not in swa or \
+            full.get("factor", 1.0) != 1.0 or swa.get("partial_rotary_factor", 1.0) != 1.0:
+        raise ValueError(f"unsupported Gemma 4 rotary: {rp}")
+    own = tc.get("partial_rotary_factor")  # null: none, as transformers takes it
+    share = full.get("partial_rotary_factor", 1.0 if own is None else own)
+    if isinstance(share, bool) or not isinstance(share, (int, float)) or not 0 < share <= 1:
+        raise ValueError(f"unsupported Gemma 4 rotary: its global layers' partial_rotary_factor {share!r}")
+    return full, swa, float(share)
+
+
 def canonical_gemma4_config(tc: dict) -> dict:
     """Gemma 4's dense layers (models/gemma4): sliding and global layers, each kind its head width, K/V heads,
     rotary and theta; v from k's projection on the global ones (attention_k_eq_v); GELU (tanh) MLPs; the final logits
@@ -192,11 +219,7 @@ def canonical_gemma4_config(tc: dict) -> dict:
         raise ValueError("Gemma 4 with attention biases is not supported yet")
     if tc.get("hidden_activation", "gelu_pytorch_tanh") != "gelu_pytorch_tanh":
         raise ValueError(f"activation {tc.get('hidden_activation')!r} is not supported (gelu_pytorch_tanh)")
-    rp = tc.get("rope_parameters") or {}
-    full, swa = rp.get("full_attention") or {}, rp.get("sliding_attention") or {}
-    if full.get("rope_type", "proportional") != "proportional" or swa.get("rope_type", "default") != "default" or \
-            swa.get("partial_rotary_factor", 1.0) != 1.0 or full.get("factor", 1.0) != 1.0:
-        raise ValueError(f"unsupported Gemma 4 rotary: {rp}")
+    full, swa, share = _gemma4_rope(tc)
     lt = tc["layer_types"]
     if len(lt) != tc["num_hidden_layers"] or any(t not in ("sliding_attention", "full_attention") for t in lt):
         raise ValueError("Gemma 4 layer_types: sliding_attention or full_attention, one a layer")
@@ -215,8 +238,8 @@ def canonical_gemma4_config(tc: dict) -> dict:
         "n_kv_full": n_kv_full or tc["num_key_value_heads"], "head_dim_full": hd_full,
         "layer_types": ["sliding" if t == "sliding_attention" else "full" for t in lt],
         "window": tc["sliding_window"],
-        "rope_theta": float(full.get("rope_theta", 1000000.0)), "rope_theta_swa": float(swa.get("rope_theta", 10000.0)),
-        "rot_dim_full": 2 * int(full.get("partial_rotary_factor", 0.25) * hd_full // 2),
+        "rope_theta": float(full["rope_theta"]), "rope_theta_swa": float(swa["rope_theta"]),
+        "rot_dim_full": 2 * int(share * hd_full // 2),
         "k_eq_v": k_eq_v, "eps": tc["rms_norm_eps"], "softcap": float(tc.get("final_logit_softcapping") or 0.0),
         "tie_embed": bool(tc.get("tie_word_embeddings", True)), "max_pos": tc.get("max_position_embeddings", 131072),
         **({"experts": tc["num_experts"], "top_k": tc["top_k_experts"], "moe_inter": tc["moe_intermediate_size"]}

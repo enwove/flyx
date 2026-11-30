@@ -8,7 +8,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include "core/modelfile/modelfile.h"
 #include "core/os/os.h"
@@ -226,6 +230,70 @@ int main(int argc, char** argv) {
             "Gemma 4's assistant's directory: kind gemma4_mtp, its target's width and vocabulary: " + draft.dump());
     }
     check(flyx::drafter_source_kind(assistant) == "mtp", "and --drafter's word for it: mtp");
+  }
+  {
+    // Its rotary as transformers reads its config.json (python/convert reads a target's alike: converter), beside
+    // the tiny Gemma 4, whose global layers turn a quarter of their heads of 64 at theta 1e6, its sliding ones the
+    // whole head at 1e4: a global rotary without partial_rotary_factor turns the whole head (refused beside that
+    // target), the config's own share stands in for it, and a config without rope_parameters is Gemma4TextConfig's
+    // (the target's); what transformers fails on or turns another way is refused.
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / ("flyx-gemma4-rope-test-" + std::to_string(flyx::os::process_id()));
+    std::error_code ec;
+    auto opens = [&](const auto& edit, std::string* err) {
+      fs::remove_all(tmp, ec);
+      fs::copy(fs::path(dir) / "tiny_gemma4_assistant", tmp, fs::copy_options::recursive, ec);
+      nlohmann::json cfg;
+      {
+        std::ifstream in(tmp / "config.json");
+        cfg = nlohmann::json::parse(in);
+      }
+      edit(cfg["text_config"]);
+      {
+        std::ofstream out(tmp / "config.json", std::ios::binary | std::ios::trunc);
+        out << cfg.dump();
+      }
+      flyx::ModelFile f;
+      flyx::interfaces::ModelOptions o;
+      o.speculative = true;
+      o.drafter = "mtp";
+      err->clear();
+      return f.open(dir + "/tiny_gemma4.gguf", err) && f.add(tmp.string(), err) &&
+             flyx::interfaces::open_model(f, o, err) != nullptr;
+    };
+    using Edit = std::function<void(nlohmann::json&)>;
+    auto global = [](nlohmann::json& tc) -> nlohmann::json& { return tc["rope_parameters"]["full_attention"]; };
+    const Edit unshared = [&](nlohmann::json& tc) { global(tc).erase("partial_rotary_factor"); };
+    const std::vector<std::pair<std::string, Edit>> opened = {
+        {"as transformers wrote it", [](nlohmann::json&) {}},
+        {"with its global rotary's share left out and the config's own share of a quarter in its place",
+         [&](nlohmann::json& tc) {
+           unshared(tc);
+           tc["partial_rotary_factor"] = 0.25;
+         }},
+        {"without rope_parameters (Gemma4TextConfig's, the target's)",
+         [](nlohmann::json& tc) { tc.erase("rope_parameters"); }}};
+    std::string err;
+    for (const auto& [what, edit] : opened) {
+      const bool ok = opens(edit, &err);
+      check(ok, "Gemma 4's assistant " + what + ": opens beside the tiny Gemma 4" + (ok ? "" : " (" + err + ")"));
+    }
+    const std::vector<std::tuple<std::string, std::string, Edit>> refusals = {
+        {"its global rotary without partial_rotary_factor: the whole head, not the target's quarter",
+         "rotary is not its target's (64 dims at theta 1000000; the target's 16 dims at theta 1000000)", unshared},
+        {"its global rotary without its rope_type (transformers' default rotary: the whole head)",
+         "a rotary its layers do not take", [&](nlohmann::json& tc) { global(tc).erase("rope_type"); }},
+        {"its global rotary scaled", "a rotary its layers do not take",
+         [&](nlohmann::json& tc) { global(tc)["factor"] = 2.0; }},
+        {"its global rotary without its theta", "without full_attention's rope_theta",
+         [&](nlohmann::json& tc) { global(tc).erase("rope_theta"); }},
+        {"no sliding rotary", "without sliding_attention's rope_theta",
+         [](nlohmann::json& tc) { tc["rope_parameters"].erase("sliding_attention"); }}};
+    for (const auto& [what, because, edit] : refusals) {
+      const bool refused = !opens(edit, &err) && err.find(because) != std::string::npos;
+      check(refused, "Gemma 4's assistant, " + what + ": refused (" + err + ")");
+    }
+    fs::remove_all(tmp, ec);
   }
   return flyx::test::finish("drafter_dir_test");
 }
