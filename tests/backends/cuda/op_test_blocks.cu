@@ -319,7 +319,7 @@ void test_blocks() {
         expect(tag + "150 rows of a longer row, inputs in 8 bits", y8, want3, 2e-5);
         // Every compiled configuration, its runs of K in turn or side by side (their sums through the scratch, or with
         // no room there folded onto y in order), onto y or not: one set of bits.  For the table's runs (the bits of the
-        // pass above), and for two and a run a window (other bits, by the same rules).
+        // pass above), and for one, two and a run a window (other bits, by the same rules).
         const int windows = (K2 + 255) / 256;
         Scratch no_parts = *TL.scratch;
         no_parts.q8_parts_cap = 0;
@@ -328,7 +328,7 @@ void test_blocks() {
         const Vec y0 = randv(want3.size());
         Vec want_acc(want3.size());
         for (size_t i = 0; i < want3.size(); ++i) want_acc[i] = double(float(y0[i])) + want3[i];
-        for (int want_runs : {0, 2, windows}) {
+        for (int want_runs : {0, 1, 2, windows}) {
           const int runs =
               want_runs ? std::min(want_runs, windows) : gemm_blocks_q8_runs(TL.opt ? TL.opt->tuning : -1, N2, K2);
           const std::string in_runs = "K in " + std::to_string(runs) + (want_runs ? " runs" : " runs (the table's)");
