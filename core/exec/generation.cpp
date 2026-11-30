@@ -163,9 +163,8 @@ bool Generation::start() {
   if (req_.park_previous) s_->park_for(prompt, &result_.parked, media);
   started_ms_ = os::now_ms();
   std::string err;
-  fresh_last_ = fresh_last_pass();
-  const int fresh_last = fresh_last_;
-  int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_last);
+  fresh_ = fresh_passes();
+  int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
   if (reused < 0) return fail(err, true);
   // Penalties count the reply's tokens, and a reply starts here with none.
   if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
@@ -209,7 +208,7 @@ bool Generation::start() {
       phase_ = Phase::kFinishPrefill;
       return true;
     }
-    reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/false, fresh_last);
+    reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/false, fresh_);
     if (reused < 0) return fail(err, true);
     if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
       return fail(std::string("set_reply: ") + api_->last_error(), true);
@@ -232,13 +231,13 @@ bool Generation::start() {
   return true;
 }
 
-int Generation::fresh_last_pass() const {
+FreshPasses Generation::fresh_passes() const {
+  FreshPasses fresh;
+  for (int32_t at : req_.checkpoints)  // a fresh request's last cut: its passes restart there (prefill())
+    if (at > 0 && at < n_ && !vision::inside_media_span(req_.media_spans, at)) fresh.cut = std::max(fresh.cut, int(at));
   const int chunk = e_->prefill_chunk();
-  if (e_->prefill_align() != 1 || chunk <= FLYX_MAX_ROWS) return -1;
-  int cut = 0;  // a fresh request's last cut: its passes restart there (prefill())
-  for (int32_t at : req_.checkpoints)
-    if (at > 0 && at < n_ && !vision::inside_media_span(req_.media_spans, at)) cut = std::max(cut, int(at));
-  return cut + (n_ - 1 - cut) / chunk * chunk;
+  if (e_->prefill_align() == 1 && chunk > FLYX_MAX_ROWS) fresh.last = fresh.cut + (n_ - 1 - fresh.cut) / chunk * chunk;
+  return fresh;
 }
 
 bool Generation::prefill() {
@@ -273,14 +272,12 @@ bool Generation::prefill() {
     if (align > 1 && (c == end / align * align || (api_->prefill_snapshot && alone))) crossed = c;
     else end = c;
   }
-  // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so does this one: rows it would
-  // leave to a last pass of a round's rows or fewer go to it from the pass before, where that one stays longer too
-  // (numerics.md: K, the same bits in any pass longer than that; passes of 34 rows or more always can).  A cut never
-  // ends a pass there: a fresh prefill's last pass would then start at it.
-  if (fresh_last_ >= 0 && n_ - fresh_last_ > FLYX_MAX_ROWS && end < n_ && n_ - end <= FLYX_MAX_ROWS) {
-    if (n_ - pos_ <= e_->prefill_chunk()) end = n_;
-    else if (n_ - FLYX_MAX_ROWS - 1 - pos_ > FLYX_MAX_ROWS) end = n_ - FLYX_MAX_ROWS - 1;
-  }
+  // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so do the passes from a state past
+  // its last cut: each longer than a round's rows too, the first as long as the rest allow (Session::first_long_pass;
+  // numerics.md: K, the same bits in any pass longer than that).  From a state on the fresh prefill's grid they are
+  // its own passes; Session::prepare restarts a round tail only where they can be such passes (restart_serves).
+  if (fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS && pos_ >= fresh_.cut)
+    if (const int rows = Session::first_long_pass(n_ - pos_, e_->prefill_chunk())) end = pos_ + rows;
   // Inspect, but never split, the passes chosen above. A checkpoint just before the client's boundary is
   // usable even when the following message changes; inserting a short pass here could change the math.
   Session::Anchor anchor = Session::Anchor::None;

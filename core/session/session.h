@@ -24,6 +24,13 @@
 
 namespace flyx {
 
+// How a fresh prefill of a prompt, under its request's boundaries, ends its passes (Session::round_tail).
+struct FreshPasses {
+  int cut = 0;    // its last boundary, where its last passes start (0: none)
+  int last = -1;  // where its last pass starts (-1: no round tails, at an alignment above 1 or passes of a round's
+                  // rows)
+};
+
 class Session {
  public:
   explicit Session(Engine* e) : e_(e) {}
@@ -66,11 +73,14 @@ class Session {
   // live state, a rollback inside the last rounds, the newest checkpoint at
   // or before the common prefix, a snapshot in the store (set_store) that
   // holds more of it than those, else nothing.  Returns the number of prompt
-  // tokens in the state, or -1 with *err; *how says which it was.  fresh_last: where a fresh prefill of `prompt`
-  // under the request's own boundaries starts its last pass (round_tail; -1: not known).
+  // tokens in the state, or -1 with *err; *how says which it was.  fresh: how a fresh prefill of `prompt` under the
+  // request's own boundaries ends its passes (round_tail; none: not known).
   int prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
               const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true,
-              int fresh_last = -1);
+              FreshPasses fresh = {});
+  // The rows of the first of passes, each of more than a round's rows and at most `chunk`, that prefill `rows` rows:
+  // as many as it can take while the rest still go in such passes, 0 where no such passes can (numerics.md: K).
+  static int first_long_pass(int64_t rows, int chunk);
   // Save a displaced conversation while preserving the incoming prompt's best stored checkpoint.
   void park_for(const std::vector<int32_t>& prompt, std::string* why,
                 const std::vector<interfaces::MediaSpan>* media = nullptr);
@@ -161,20 +171,23 @@ class Session {
  private:
   void share_checkpoint(int slot, bool spare_only, const SnapshotStore::Entry* restore = nullptr);
   // Slot and position of the longest local checkpoint the prompt can resume; {-1, 0} when none matches.
+  // `restart`: only checkpoints a restart serves (restart_serves), as a stored snapshot load_snapshot gives.
   std::pair<int, int> checkpoint_for(const std::vector<int32_t>& prompt, int limit,
                                      const std::vector<interfaces::MediaSpan>& media, bool require_head = false,
-                                     int fresh_last = -1) const;
+                                     const FreshPasses& fresh = {}, bool restart = false) const;
+  // `restart` (not null): only snapshots a restart serves (restart_serves), the fallback after a failed read too.
   std::optional<int> load_snapshot(const std::vector<int32_t>& prompt, int limit, int floor,
                                    const std::vector<interfaces::MediaSpan>& media, std::string* how,
-                                   std::string* err, bool require_head = false);
+                                   std::string* err, bool require_head = false,
+                                   const FreshPasses* restart = nullptr);
   void cut_checkpoints(int pos);
   // Whether the state at `to`, a round tail from `from` (-1: none), serves a prompt of n tokens whose fresh prefill
   // starts its last pass at fresh_last (round_tail).
   static bool tail_serves(int from, int to, size_t n, int fresh_last);
-  // Whether a restart of a round tail's rows at `pos` serves a prompt of n tokens: where that prompt's fresh prefill
-  // ends in a pass longer than a round's rows, one within a round's rows of the end would prefill the rest as a
-  // round.
-  static bool restart_serves(int pos, size_t n, int fresh_last);
+  // Whether a restart of a round tail's rows at `pos`, from a state a fresh prefill reproduces, serves a prompt of n
+  // tokens: where that prompt's fresh prefill ends in a pass longer than a round's rows, the passes from `pos` must
+  // be too, each of a chunk's rows or fewer (first_long_pass; Generation::prefill()).
+  bool restart_serves(int pos, size_t n, const FreshPasses& fresh) const;
   // After a restore of checkpoint c: the state's canonical prefix and round tail are the checkpoint's.
   void restored(int c);
 

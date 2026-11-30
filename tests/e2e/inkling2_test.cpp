@@ -24,6 +24,7 @@
 
 #include "core/exec/request.h"
 #include "core/grammar/grammar.h"
+#include "core/os/os.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
 #include "nlohmann/json.hpp"
@@ -1257,12 +1258,18 @@ void test_extended_prompt(Engine& e, Engine* drafted, const std::string& tag, in
 //     a round's rows, as a fresh prefill's do ([384, 420)).
 //   * A stored 384-token snapshot loaded into a fresh session and prefilled to 385 (one row): 385 is not stored, and
 //     480 tokens load 384 again.
+//   * A round tail [256, 266) after a 2-token reply, then 500 tokens leaving the reply, with a stored snapshot of
+//     their first 384: they load it, past the tail.
 //   * A boundary in the longer request: 394 tokens (their last pass [384, 394) a round), then 398 with a boundary at
 //     320 (a fresh prefill's last pass [320, 398), longer than a round's rows): resuming at 384 would leave 14 rows
-//     to a round, so they start over, as an identically cut fresh prefill; 398 without it continue at 394.
+//     to a round, so they start over, as an identically cut fresh prefill; 398 without it continue at 394.  The
+//     same where a stored 398-token snapshot with its head fails to load beside a whole one of 384.
 //   * A last pass starting inside an image's span ([120, 132), 136 tokens: [128, 136)), where no checkpoint can be:
 //     300 tokens with the same image start over.
-void test_round_tails(Engine& e, const std::string& tag, int out) {
+//   * On `small`, an engine of 32-row passes: a round tail [276, 281) after boundaries at 256 and 276, then 309
+//     tokens (33 rows from 276 have no passes of 17 to 32 rows: they restart at 256) and 341 (65 rows from 276: 31,
+//     17 and 17).
+void test_round_tails(Engine& e, Engine* small, const std::string& tag, int out) {
   const int hidden = e.model().desc().hidden;
   std::vector<int32_t> whole;
   for (int i = 0; i < 700; ++i) whole.push_back(11 + int((uint32_t(i) * 2654435761u) >> 8) % 250);
@@ -1272,12 +1279,13 @@ void test_round_tails(Engine& e, const std::string& tag, int out) {
     std::vector<float> embeds;
     std::vector<int32_t> rows;
   };
-  auto session = [&]() {
-    auto s = std::make_unique<Session>(&e);
+  auto session_on = [&](Engine& on) {
+    auto s = std::make_unique<Session>(&on);
     std::string err;
     if (!s->init(&err)) throw std::runtime_error("session init: " + err);
     return s;
   };
+  auto session = [&]() { return session_on(e); };
   // n_out < 0: prefill only.
   auto ask = [&](Session& s, const std::vector<int32_t>& prompt, int n_out, std::vector<int32_t> ckps, int keep,
                  const Media* m = nullptr, GenerateResult* result = nullptr, std::vector<int>* passes = nullptr) {
@@ -1325,6 +1333,7 @@ void test_round_tails(Engine& e, const std::string& tag, int out) {
           what + ": " + std::to_string(n) + " tokens resume at " + std::to_string(at) + " and give a fresh prefill's "
               "tokens and state (" + res.reuse + ", " + std::to_string(res.usage.reused_tokens) + " reused, " + tag +
               ")");
+    return res;
   };
 
   const char* const thens[] = {"270 and 86 more", "356 leaving them at 266", "270 continued at 266 and 86 more"};
@@ -1389,6 +1398,23 @@ void test_round_tails(Engine& e, const std::string& tag, int out) {
     longer(*warm, first(480), 384, "a round tail after a stored snapshot");
   }
   {
+    // A round tail [256, 266) after a 2-token reply, then 500 tokens that leave the reply at once, with a stored
+    // snapshot of their first 384 (a fresh prefill's last pass [384, 500)): one pass of 116 rows follows it.
+    SnapshotStore stored(64ull << 20, 64ull << 10);
+    auto warm = session();
+    const auto said = ask(*warm, first(266), 2, {}, -1);
+    std::vector<int32_t> p = first(266);
+    p.push_back(said.at(0) == 30 ? 31 : 30);
+    p.insert(p.end(), whole.begin() + 267, whole.begin() + 500);
+    auto writer = session();
+    ask(*writer, std::vector<int32_t>(p.begin(), p.begin() + 384), -1, {}, -1);
+    std::string why;
+    check(writer->save_to(stored, &why) == 384, "the 384-token snapshot is stored (" + why + ", " + tag + ")");
+    warm->set_store(&stored);
+    longer(*warm, p, 384, "a round tail [256, 266), then a stored snapshot past it", nullptr, {500});
+    warm->set_store(nullptr);
+  }
+  {
     auto cut = session(), plain = session();
     ask(*cut, first(394), -1, {}, -1);
     ask(*plain, first(394), -1, {}, -1);
@@ -1399,6 +1425,62 @@ void test_round_tails(Engine& e, const std::string& tag, int out) {
     check(without.usage.reused_tokens == 394 && same_tokens(got, ask(*cold, first(398), out, {}, -1)),
           "398 tokens without that boundary continue at 394, as a fresh prefill computes [384, 398) (" +
               without.reuse + ", " + tag + ")");
+  }
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("flyx-inkling2-test-" + std::to_string(os::process_id()));
+  {
+    // The same with a stored snapshot of all 398 tokens and their head, whose read fails, beside a whole one of their
+    // first 384: that one would leave 14 rows to a round as well, so they start over.
+    SnapshotStore disk(0, 4096);
+    std::string err, why;
+    const auto utf8 = dir.u8string();
+    check(disk.set_disk({utf8.begin(), utf8.end()}, 64u << 20, &err), "a disk store (" + err + ", " + tag + ")");
+    auto short_writer = session(), head_writer = session();
+    ask(*short_writer, first(384), -1, {}, -1);
+    ask(*head_writer, first(398), -1, {320, 398}, -1);
+    const int kept = short_writer->save_to(disk, &why), kept_head = head_writer->save_to(disk, &why);
+    disk.settle();
+    const auto* head = disk.find(first(398), 398, 397, nullptr, /*require_head=*/true);
+    bool broken = kept == 384 && kept_head == 398 && head && !head->file.empty();
+    if (broken) {
+      std::fstream file(fs::path(std::u8string(head->file.begin(), head->file.end())),
+                        std::ios::binary | std::ios::in | std::ios::out);
+      file.put('!');
+      broken = file.good();
+    }
+    check(broken, "snapshots of 384 and of 398 tokens with their head are on disk, the second broken (" + why + ", " +
+                      tag + ")");
+    auto cut = session();
+    ask(*cut, first(394), -1, {}, -1);
+    cut->set_store(&disk);
+    const auto res = longer(*cut, first(398), 0, "a round tail [384, 394), a boundary at 320, a broken stored 398",
+                            nullptr, {320, 398});
+    check(res.reuse.find("incomplete snapshot") != std::string::npos,
+          "the broken snapshot of 398 tokens was tried first (" + res.reuse + ", " + tag + ")");
+    cut->set_store(nullptr);
+  }
+  fs::remove_all(dir);
+  if (small) {
+    // Passes of 32 rows: 281 tokens with boundaries at 256 and 276 end in a round tail [276, 281).  Then 309 tokens (a
+    // fresh prefill's last pass [288, 309)): no passes of 17 to 32 rows hold the 33 from 276, so they restart at the
+    // boundary before, in passes [256, 288), [288, 309).  And 341 ([320, 341)): from 276, passes of 31, 17 and 17.
+    for (const int n : {309, 341}) {
+      auto warm = session_on(*small), cold = session_on(*small);
+      ask(*warm, first(281), -1, {256, 276}, -1);
+      const auto p = first(n);
+      std::vector<int> passes;
+      GenerateResult res;
+      const auto got = ask(*warm, p, out, {n}, -1, nullptr, &res, &passes);
+      const auto want = ask(*cold, p, out, {n}, -1);
+      const auto expect = n == 309 ? std::vector<int>{256, 288, 309} : std::vector<int>{276, 307, 324, 341};
+      std::string ran;
+      for (const int at : passes) ran += (ran.empty() ? "" : " ") + std::to_string(at);
+      check(res.usage.reused_tokens == expect.front() && passes == expect && same_tokens(got, want) &&
+                checkpoint_bytes(*warm, p, n) == checkpoint_bytes(*cold, p, n),
+            "passes of 32 rows: a round tail [276, 281), then " + std::to_string(n) + " tokens prefilled from " +
+                std::to_string(expect.front()) + " in passes longer than a round's rows, as a fresh prefill's last "
+                "one, with its tokens and state (" + res.reuse + "; passes ending " + ran + ", " + tag + ")");
+    }
   }
   {
     Media m;
@@ -1985,12 +2067,16 @@ int main(int argc, char** argv) {
         o.kv_method = c.method;
         o.backend_opts = c.opts;
         auto plain = load_engine(c.target->string(), backend, o);
+        // Passes of 32 rows, where some restarts have no passes longer than a round's rows: the first case only.
+        LoadOpts small_o = o;
+        small_o.prefill_chunk = 32;
+        auto small = &c == &cases.front() ? load_engine(c.target->string(), backend, small_o) : nullptr;
         o.speculative = true;
         o.drafter = "dspark";
         o.drafter_files = {c.drafter->string()};
         auto drafted = load_engine(c.target->string(), backend, o);
         test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24);
-        test_round_tails(*plain, backend + " " + c.tag, 24);
+        test_round_tails(*plain, small.get(), backend + " " + c.tag, 24);
       }
     }
 

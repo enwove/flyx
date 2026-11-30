@@ -634,6 +634,35 @@ void test_round_tail_checkpoint_error(const char* model, const flyx_backend_api*
   g_fail_ck_at = -1;
 }
 
+// Session::first_long_pass against every split: for each chunk of 17 to 160 rows and up to 700 rows, it gives a first
+// pass exactly where some passes of 17 rows to a chunk each hold the rows, one that leaves rows such passes still
+// hold, and the longest such pass.
+void test_first_long_pass() {
+  const int least = FLYX_MAX_ROWS + 1, most_rows = 700;
+  int wrong = 0;
+  std::string first_wrong;
+  for (int chunk = least; chunk <= 160; ++chunk) {
+    std::vector<char> fits(size_t(most_rows) + 1, 0);  // fits[r]: r rows go in such passes (0 rows: none needed)
+    fits[0] = 1;
+    for (int r = least; r <= most_rows; ++r)
+      for (int p = least; p <= std::min(chunk, r) && !fits[size_t(r)]; ++p) fits[size_t(r)] = fits[size_t(r - p)];
+    for (int r = 0; r <= most_rows; ++r) {
+      int longest = 0;
+      for (int p = least; p <= std::min(chunk, r); ++p)
+        if (fits[size_t(r - p)]) longest = p;
+      if (Session::first_long_pass(r, chunk) != (r > 0 && fits[size_t(r)] ? longest : 0) && wrong++ == 0)
+        first_wrong = std::to_string(r) + " rows in passes of " + std::to_string(chunk) + ": " +
+                      std::to_string(Session::first_long_pass(r, chunk)) + ", not " + std::to_string(longest);
+    }
+  }
+  check(wrong == 0 && Session::first_long_pass(33, 32) == 0 && Session::first_long_pass(65, 32) == 31 &&
+            Session::first_long_pass(34, 32) == 17 && Session::first_long_pass(140, 128) == 123 &&
+            Session::first_long_pass(16, 128) == 0 && Session::first_long_pass(40, 16) == 0,
+        "the first of passes longer than a round's rows, up to a chunk, is the longest that leaves rows such passes "
+        "hold, and there is one exactly where such passes hold the rows (" + std::to_string(wrong) + " wrong" +
+            (first_wrong.empty() ? "" : ", first " + first_wrong) + ")");
+}
+
 void test_replay_head_miss_falls_back(const char* model, const flyx_backend_api* cpu) {
   g_cpu = cpu;
   g_replay_miss_calls = 0;
@@ -835,5 +864,6 @@ int main(int argc, char** argv) {
   test_replay_head_miss_falls_back(argv[1], cpu);
   test_unaligned_prompt_end_replay(argv[1], cpu);
   test_round_tail_checkpoint_error(argv[1], cpu);
+  test_first_long_pass();
   return flyx::test::finish("generation_test");
 }
