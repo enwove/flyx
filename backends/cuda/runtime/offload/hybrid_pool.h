@@ -70,7 +70,7 @@ class HybridTuner {
   std::vector<std::pair<int, int>> probe(int64_t now_ns);
   // A round launched; `round_ns` is the length of the one before it (the time between their launches; 0 where not
   // known).  True where the round starting takes another cap: every share(slot) is to be published again.
-  bool round(int64_t round_ns, int tokens = 1);
+  bool round(int64_t round_ns, int tokens = 1, int rounds = 1);  // rounds: how many launches the length spans
   // The share a slot's next visit takes, and the cap the round starting takes.
   int share(int slot) const { return slot >= 0 && slot < kHybridSlots ? std::min(tune_[slot].share, cap()) : 0; }
   bool spin_trial() const { return trial_.on && trial_.spin; }

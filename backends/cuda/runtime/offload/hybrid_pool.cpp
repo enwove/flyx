@@ -318,7 +318,7 @@ void HybridPool::consume_observation(int wide) {
   // The spin control can be much slower than the incumbent. One round per matched arm
   // suffices here because the decision pools sixteen pairs across independent trials.
   if (++w.rounds < (tuner.spin_trial() ? 1 : 2)) return;
-  if (tuner.round(w.ns, w.tokens)) publish_arm(wide);
+  if (tuner.round(w.ns, w.tokens, w.rounds)) publish_arm(wide);
   w = {};
   std::lock_guard lock(stats_mu_);
   (wide ? wide_stats_ : stats_) = tuner.stats();
@@ -446,7 +446,7 @@ double HybridTuner::per_token_effect(int n, double* variance) const {
   return mean;
 }
 
-bool HybridTuner::round(int64_t ns, int tokens) {
+bool HybridTuner::round(int64_t ns, int tokens, int rounds) {
   const int before = cap();
   const bool was_plain = plain();
   // A length of three times the recent ones or more spans something else (a prompt pass, an idle gap): not used.
@@ -456,7 +456,7 @@ bool HybridTuner::round(int64_t ns, int tokens) {
     elapsed_ns_ += ns;
     if (was_plain) {
       plain_ns_ += ns;
-      ++stats_.plain_rounds;
+      stats_.plain_rounds += uint64_t(std::max(1, rounds));
     }
   }
   if (trial_.on) {
