@@ -100,29 +100,16 @@ bool Session::detach(Parked* out, std::string* err) {
 bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
                      std::string* err) {
   *out = {};
-  out->from = parked.from;
+  out->from = out->at = parked.from;
   if (seq_) return *err = "relayout: the session already has a sequence", false;
   const auto* api = e_->api();
   std::string refused;
-  out->moved = init(to, &refused);
-  auto forget_state = [&]() {
-    state_pos_ = 0;
-    tokens_.clear();
-    media_.clear();
-    rounds_.forget();
-    for (auto& ck : ck_) ck = {};
-    tail_from_ = tail_to_ = -1;
-    canon_ = 0;
-    disk_tip_ = 0;
-  };
-  if (!out->moved) {
-    std::string back;
-    if (!init(parked.plan, &back)) {
-      forget_state();
-      out->ms = os::now_ms() - parked.t0;
-      return *err = "relayout: " + refused + "; the old layout could not be created again: " + back, false;
-    }
+  if (!init(to, &refused)) {
+    // Nothing placed: the state stays parked, and the session's history with it, for another layout.
+    out->ms = os::now_ms() - parked.t0;
+    return *err = "relayout: " + refused, false;
   }
+  out->moved = true;
   needs_reset_ = false;
   int pos = 0;
   std::string lost;
@@ -156,8 +143,24 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
   out->ms = os::now_ms() - parked.t0;
   parked = {};
   if (!lost.empty()) return *err = lost, false;
-  if (!out->moved) return *err = "relayout: " + refused + " (kept the old layout)", false;
   return true;
+}
+
+void Session::abandon(Parked& parked) {
+  if (seq_) return;
+  forget_state();
+  parked = {};
+}
+
+void Session::forget_state() {
+  state_pos_ = 0;
+  tokens_.clear();
+  media_.clear();
+  rounds_.forget();
+  for (auto& ck : ck_) ck = {};
+  tail_from_ = tail_to_ = -1;
+  canon_ = 0;
+  disk_tip_ = 0;
 }
 
 bool Session::relayout(const plan::SessionPlan& to, const std::vector<int32_t>& next, Relayout* out,
@@ -168,7 +171,22 @@ bool Session::relayout(const plan::SessionPlan& to, const std::vector<int32_t>& 
     out->from = out->at = state_pos_;
     return false;
   }
-  return attach(to, parked, next, out, err);
+  if (attach(to, parked, next, out, err)) return true;
+  if (seq_) return false;  // on `to`, the state lost
+  // `to` refused: the layout the session left, its state loaded there; else none, and the state forgotten.
+  const std::string refused = *err;
+  const plan::SessionPlan back = parked.plan;
+  std::string again;
+  Relayout r;
+  const bool kept = attach(back, parked, next, &r, &again);
+  if (!seq_) {
+    abandon(parked);
+    return *err = refused + "; the old layout could not be created again: " + again, false;
+  }
+  *out = r;
+  out->moved = false;
+  *err = refused + (kept ? " (kept the old layout)" : "; " + again);
+  return false;
 }
 
 namespace {

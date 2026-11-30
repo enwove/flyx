@@ -65,8 +65,9 @@ class Session {
   bool relayout(const plan::SessionPlan& to, const std::vector<int32_t>& next, Relayout* out, std::string* err);
   // relayout in two halves, for a caller that changes what the device holds in between (Engine's request plans):
   // detach saves the state to host memory and releases the sequence and its leases (false: nothing changed, the
-  // session where it was); attach creates the sequence of `to` (else of the plan it left) and loads the state.  Between
-  // them the session has no sequence.
+  // session where it was); attach creates the sequence of `to` and loads the state (false with seq() set: the state
+  // lost, at 0).  Between them the session has no sequence.  attach refused (false, seq() null) leaves the state
+  // parked and the session's history as it was, for another layout; abandon gives them up where none can be made.
   struct Parked {
     static constexpr uint64_t kPiece = SnapshotStore::kPieceBytes;
     std::vector<HostBuffer> pieces;
@@ -79,6 +80,7 @@ class Session {
   bool detach(Parked* out, std::string* err);
   bool attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
               std::string* err);
+  void abandon(Parked& parked);
 
   // ---- what a new prompt can keep of this session ----------------------------------------
   // Tokens for `text` (a whole rendered conversation).  Where the text
@@ -218,6 +220,8 @@ class Session {
                                    std::string* err, bool require_head = false,
                                    const FreshPasses* restart = nullptr);
   void cut_checkpoints(int pos);
+  // The state, its tokens and checkpoints gone: the session as new (a fresh prefill).
+  void forget_state();
   // Whether the state at `to`, a round tail from `from` (-1: none), serves a prompt of n tokens whose fresh prefill
   // starts its last pass at fresh_last (round_tail).
   static bool tail_serves(int from, int to, size_t n, int fresh_last);

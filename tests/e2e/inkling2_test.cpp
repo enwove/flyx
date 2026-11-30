@@ -1754,6 +1754,24 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
               std::to_string(moved));
     check(fresh_gen(*e, prompt, 12) == want, std::to_string(n) + " of 8 experts resident: full residency's tokens");
   }
+  {  // the load's split at every count: the same count moves nothing, a count and back returns the bytes exactly
+    flyx_memory_info held{};
+    api->memory(e->bmodel(), &held);
+    for (int n : {4, 5, 3, 7, 4}) {
+      flyx_residency_cost cost{};
+      const int rc = api->set_expert_residency(e->bmodel(), n, &cost);
+      flyx_memory_info now{};
+      api->memory(e->bmodel(), &now);
+      check(rc == 0 && (n != 4 || now.weights == held.weights),
+            "to " + std::to_string(n) + " and back: rc " + std::to_string(rc) + ", " + std::to_string(cost.pages) +
+                " pages, the device's weights " + std::to_string(now.weights) + " against " +
+                std::to_string(held.weights) + " at 4");
+    }
+    flyx_residency_cost cost{};
+    check(api->set_expert_residency(e->bmodel(), 4, &cost) == 0 && cost.pages == 0,
+          "the count it has again moves no page");
+    check(fresh_gen(*e, prompt, 12) == want, "after the round trip: full residency's tokens");
+  }
   {
     Session s(e.get());
     std::string error;

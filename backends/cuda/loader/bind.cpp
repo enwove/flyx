@@ -1617,6 +1617,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   if (offload.cold.pairs) m->offload->init_experts(m, offload);
   if (offload.prefill_slots[0]) m->offload->mapped_experts().init_prefill(m, offload.prefill_slots);
   if (m->offload && m->offload->maps_experts()) {
+    m->offload->mapped_experts().set_split(std::move(offload.groups));
     m->offload->mapped_experts().load_profile();
     m->offload->mapped_experts().start_hybrid(m);
   }

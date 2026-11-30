@@ -377,6 +377,7 @@ class Engine {
     double switch_ms = 0;      // the switch's predicted time
     bool switch_pays = false;  // the rule would move there (judge_switch)
     plan::SessionPlan session; // the session's plan there
+    plan::RequestSpan span;    // the request it priced
   };
   bool plan_dynamic() const { return dyn_.on; }
   const std::string& plan_dynamic_off() const { return dyn_.off_why; }

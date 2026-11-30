@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/exec/engine.h"
@@ -111,6 +112,10 @@ int g_prefill_rc = 0;
 // room), every prefill failing after, as a CUDA context does.
 uint64_t g_scratch_bytes = 0, g_scratch_live = 0;
 bool g_fault_under_reserve = false, g_faulted = false;
+// A move's failures: seq_new_in refusals after the next residency change, and the bytes a residency change back up
+// leaves on the device besides (a backend whose way back is not exact; a change down takes them off).
+int g_fail_seqs_on_move = 0, g_seq_failures = 0;
+uint64_t g_sticky_bytes = 0, g_weights_extra = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -348,7 +353,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     *out = {};
     out->total = g_total_vram;
     out->free = g_free_vram;
-    out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes;
+    out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes + g_weights_extra;
     out->workspace = 512ull << 20;
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
     out->reserve_floor = g_reserve_floor;
@@ -376,6 +381,11 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
 
 int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
   ++g_seq_new_calls;
+  if (g_seq_failures > 0) {
+    --g_seq_failures;
+    g_err = "simulated: no room for the session after the residency moved";
+    return FLYX_ERR_OOM;
+  }
   if (g_oom_raise_floor > 0) {
     g_reserve_floor = g_oom_raise_floor;
     g_oom_raise_floor = 0;
@@ -399,6 +409,8 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   out->pages = uint32_t(out->bytes >> 21);
   out->ms = 1;
   g_used_experts = uint32_t(to + 1);
+  g_weights_extra = to > now ? g_sticky_bytes : to < now ? 0 : g_weights_extra;
+  g_seq_failures += std::exchange(g_fail_seqs_on_move, 0);
   return 0;
 }
 
@@ -489,6 +501,8 @@ void reset_hooks() {
   g_fault_under_reserve = g_faulted = false;
   g_ws_rows = 0;
   g_prefill_rc = 0;
+  g_fail_seqs_on_move = g_seq_failures = 0;
+  g_sticky_bytes = g_weights_extra = 0;
 }
 
 void set_vram(uint64_t total, uint64_t free, uint64_t reserve_floor = 0) {
@@ -686,6 +700,51 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
           "--ctx N: the elastic fit's 4 experts and 1,024 positions by default; joint_fit=on: " +
               std::to_string(joint.plan_facts(joint.full_session()).experts) + " experts, " +
               std::to_string(joint.kv_layout().device_positions) + " positions");
+  }
+  // A move that fails after the split moved: every step undone (the split, then the layout the session left, its state
+  // loaded there) and the request served on the load's plan, its tokens the load's; the session keeps serving.
+  //   1: the session refused beside the new split;
+  //   2: that, and the way back leaves more on the device (the residency the field saw grow 283 pages for one expert
+  //      and come back with none): fewer experts until the weights are back within their bytes;
+  //   3: the layout it left refused once too: the most of it the room holds.
+  for (int failing = 1; failing <= 3; ++failing) {
+    setup();
+    Engine f;
+    if (!f.load(model, options(""), &err)) {
+      check(false, "request plans: load: " + err);
+      return;
+    }
+    Session fs(&f);
+    if (!fs.init(&err)) {
+      check(false, "request plans: session: " + err);
+      return;
+    }
+    const flyx_seq_layout loaded = fs.plan().layout;
+    flyx_memory_info held{};
+    f.api()->memory(f.bmodel(), &held);
+    g_fail_seqs_on_move = failing == 3 ? 2 : 1;
+    if (failing == 2) g_sticky_bytes = g_expert_bytes / 2;
+    const std::string what = "a move failing (" + std::to_string(failing) + ")";
+    const auto got = request(fs, long_prompt, 32, &r);
+    flyx_memory_info after{};
+    f.api()->memory(f.bmodel(), &after);
+    const int experts = f.plan_facts(fs.plan()).experts;
+    const auto changes = f.plan_changes();
+    // 1: nothing changed, none recorded; 2: the split one lower, recorded as the change it is; 3: the split back.
+    const bool noted = failing == 2 ? r.plan_note.rfind("moved", 0) == 0 && changes.size() == 1 &&
+                                          changes[0].why.find("the split undone to 3") != std::string::npos
+                       : failing == 1 ? r.plan_note.rfind("kept: undone", 0) == 0 && changes.empty()
+                                      : !r.plan_note.empty();
+    check(got == want_long && fs.seq() && noted && experts == (failing == 2 ? 3 : 4) &&
+              int(g_used_experts) - 1 == experts && after.weights <= held.weights && g_seq_failures == 0 &&
+              (failing == 3 || (fs.plan().layout.device_positions == loaded.device_positions &&
+                                fs.plan().layout.copy_host == loaded.copy_host)),
+          what + ": undone, the load's tokens, " + std::to_string(experts) + " experts, the weights " +
+              std::to_string(after.weights >> 20) + " MiB of " + std::to_string(held.weights >> 20) + ", " +
+              std::to_string(fs.plan().layout.device_positions) + " positions of the load's " +
+              std::to_string(loaded.device_positions) + " (" + r.plan_note + ")");
+    const auto again = request(fs, follow, 16, &r);
+    check(again == want_follow && fs.seq(), what + ": the session serves its follow-up (" + r.plan_note + ")");
   }
   {  // the options that give the placement keep it
     setup();

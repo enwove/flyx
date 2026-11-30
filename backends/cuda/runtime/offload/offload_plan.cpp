@@ -17,6 +17,25 @@ void OffloadPlan::fit_pinned(uint64_t budget) {
   if (pinned_bytes > budget) throw std::runtime_error("offload staging exceeds pinned host budget");
 }
 
+// Mapped experts run the GPU's own kernels wherever they live, so a layer's cold experts cost only the reads of the
+// ones a token picks; a layer's least-picked experts are picked least, so the misses are fewest spread over as many
+// layers as can still stage their host experts for a prompt pass (expects_cold_route: one expected host route a
+// visit; below it every row block of a pass reads them in place).  Consolidating further makes the few cold layers
+// give up experts they pick often (Inkling-2 Q2_K_XL at 120 of 128: 93.9% hits against 98.8% spread, 99.9 against
+// 145 tok/s).  From one expected cold route a visit every layer keeps the same number.
+std::vector<int> mapped_cold_split(int experts, int routed, size_t layers, int gpu_experts) {
+  const int cold = std::clamp(experts - gpu_experts, 0, experts);
+  std::vector<int> split(layers, cold);
+  if (!cold || !layers || expects_cold_route(experts, cold, routed)) return split;
+  // As many layers as hold rows_per_expert_route each (none past every expert), the misses spread evenly among them.
+  const size_t total = size_mul(layers, size_t(cold));
+  const size_t spread = std::clamp(total / size_t(rows_per_expert_route(experts, routed)),
+                                   (total + size_t(experts) - 1) / size_t(experts), layers);
+  for (size_t i = 0; i < layers; ++i)
+    split[i] = i < spread ? int(total / spread + (i < total % spread ? 1 : 0)) : 0;
+  return split;
+}
+
 static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights))
     throw std::runtime_error("invalid offload model tables");
@@ -84,38 +103,32 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         seen.insert(f.gate_up).second && o.gpu_experts < f.n_experts)
       groups[{f.n_experts, f.top_k}].push_back(&f);
   }
-  // Mapped experts run the GPU's own kernels wherever they live, so a layer's cold experts cost only the reads of the
-  // ones a token picks; a layer's least-picked experts are picked least, so the misses are fewest spread over as many
-  // layers as can still stage their host experts for a prompt pass (expects_cold_route: one expected host route a
-  // visit; below it every row block of a pass reads them in place).  Consolidating further makes the few cold layers
-  // give up experts they pick often (Inkling-2 Q2_K_XL at 120 of 128: 93.9% hits against 98.8% spread, 99.9 against
-  // 145 tok/s).  The CPU path pays a hand-off for every visit with a cold expert: below one expected cold selection a
-  // visit it consolidates them into as few layers as that allows, and keeps every layer's full opportunity for local
-  // promotion as the expected number reaches one.
+  // Mapped experts: mapped_cold_split.  The CPU path pays a hand-off for every visit with a cold expert: below one
+  // expected cold selection a visit it consolidates them into as few layers as that allows, and keeps every layer's
+  // full opportunity for local promotion as the expected number reaches one.
   const bool mapped = o.expert_direct && expert_pages_supported();
   for (auto& [shape, group] : groups) {
     const auto [experts, routed] = shape;
     const int cold = experts - o.gpu_experts;
-    if (expects_cold_route(experts, cold, routed)) continue;
-    const int per_layer = mapped ? rows_per_expert_route(experts, routed) : experts - (routed - 1) * cold;
     // Evict the larger projections first so the redistribution never adds resident weight bytes.
     auto bytes = [&](const flyx_moe_block* f) {
       return size_add(expert_layout(weight(f->gate_up), o.packed_blocks).bytes(),
                       expert_layout(weight(f->down), o.packed_blocks).bytes());
     };
     std::stable_sort(group.begin(), group.end(), [&](auto* a, auto* b) { return bytes(a) > bytes(b); });
-    size_t remaining = size_mul(group.size(), size_t(cold));
     if (mapped) {
-      // As many layers as hold per_layer each (none past every expert), the misses spread evenly among them.
-      const size_t total = remaining;
-      const size_t layers = std::clamp(total / size_t(per_layer), (total + size_t(experts) - 1) / size_t(experts),
-                                       group.size());
-      for (size_t i = 0; i < group.size(); ++i) {
-        const size_t n = i < layers ? total / layers + (i < total % layers ? 1 : 0) : 0;
-        plan.hot[group[i]->gate_up] = plan.hot[group[i]->down] = experts - int(n);
-      }
+      auto& kept = plan.groups.emplace_back();
+      kept.experts = experts;
+      kept.routed = routed;
+      for (const auto* f : group) kept.layers.emplace_back(f->gate_up, f->down);
+      const auto split = mapped_cold_split(experts, routed, group.size(), o.gpu_experts);
+      for (size_t i = 0; i < group.size(); ++i)
+        plan.hot[group[i]->gate_up] = plan.hot[group[i]->down] = experts - split[i];
       continue;
     }
+    if (expects_cold_route(experts, cold, routed)) continue;
+    const int per_layer = experts - (routed - 1) * cold;
+    size_t remaining = size_mul(group.size(), size_t(cold));
     for (const auto* f : group) {
       const int n = int(std::min(remaining, size_t(per_layer)));
       plan.hot[f->gate_up] = plan.hot[f->down] = experts - n;

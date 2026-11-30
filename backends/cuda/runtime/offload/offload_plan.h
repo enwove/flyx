@@ -5,11 +5,21 @@
 #include "backends/cuda/runtime/offload/expert_order.h"
 
 namespace flyx::cuda {
+// The mapped path's split of a group of MoE layers (equal experts and routes, in eviction order: the larger
+// projections first): each layer's cold experts at `gpu_experts` a layer.  The load sizes each layer's pages by it
+// (plan_offload), and a residency change at quiescence moves the pages to it (ExpertAddressSpace::set_resident).
+std::vector<int> mapped_cold_split(int experts, int routed, size_t layers, int gpu_experts);
+struct ExpertGroup {
+  int experts = 0, routed = 0;
+  std::vector<std::pair<int, int>> layers;  // (gate|up, down) weights, in eviction order
+};
+
 struct OffloadPlan {
   StreamEstimate stream;
   ColdShape cold;
   std::vector<char> experts;
   std::vector<int> hot; // resident slots of each physical expert projection
+  std::vector<ExpertGroup> groups;  // the mapped path's, split by mapped_cold_split
   std::vector<int> placement_blocks;
   std::array<size_t, 2> prefill_slots{};
   size_t largest_plane = 0;

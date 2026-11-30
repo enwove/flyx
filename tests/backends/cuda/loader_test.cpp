@@ -799,6 +799,16 @@ void route_budget_and_ticket() {
     require(used == std::max(1, total / stage) && least >= stage && most - least <= 1,
             "mapped misses spread evenly over as many layers as stage their host experts");
     require(plan.prefill_slots[0] && plan.prefill_slots[1], "every layer with mapped misses stages them for prompts");
+    // The groups a residency change splits by (set_resident): every mapped layer in one, the same split again.
+    size_t grouped = 0;
+    for (const auto& g : plan.groups) {
+      const auto split = mapped_cold_split(g.experts, g.routed, g.layers.size(), cap);
+      for (size_t i = 0; i < g.layers.size(); ++i)
+        require(plan.hot[g.layers[i].first] == g.experts - split[i] && plan.hot[g.layers[i].second] == g.experts - split[i],
+                "a residency change's split is the load's");
+      grouped += g.layers.size();
+    }
+    require(grouped == blocks.size(), "every mapped layer in a group a residency change splits");
   }
 
   // Windows lends a process a pinned (non-local) budget that does not follow the RAM free; pinned_host_mb stands in

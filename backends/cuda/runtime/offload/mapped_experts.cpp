@@ -555,6 +555,38 @@ void ExpertAddressSpace::promote(Placement mode) {
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
 }
 
+std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts) const {
+  std::map<int, std::pair<int, int>> hot;
+  auto paged = [&](int weight) {
+    return std::any_of(planes_.begin(), planes_.end(),
+                       [&](const Plane& p) { return p.weight == weight && !p.hot.empty(); });
+  };
+  for (const auto& g : split_) {
+    auto cold = mapped_cold_split(g.experts, g.routed, g.layers.size(), experts);
+    std::vector<size_t> with;
+    size_t spare = 0, held = 0;
+    for (size_t i = 0; i < g.layers.size(); ++i) {
+      if (paged(g.layers[i].first) || paged(g.layers[i].second)) {
+        with.push_back(i);
+        held += size_t(cold[i]);
+      } else {
+        spare += size_t(cold[i]);
+        cold[i] = 0;
+      }
+    }
+    // A layer the load gave no host pages keeps every expert; the group's cold ones then spread evenly over the layers
+    // with host pages (mapped_cold_split's rule over the layers that can take them), none past every expert.
+    if (spare && !with.empty()) {
+      const size_t total = held + spare, m = with.size();
+      for (size_t k = 0; k < m; ++k)
+        cold[with[k]] = int(std::min(size_t(g.experts), total / m + (k < total % m ? 1 : 0)));
+    }
+    for (size_t i = 0; i < g.layers.size(); ++i)
+      hot[g.layers[i].first] = hot[g.layers[i].second] = {g.experts - cold[i], g.experts};
+  }
+  return hot;
+}
+
 int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out) {
   const auto started = std::chrono::steady_clock::now();
   std::unique_lock pages(pages_mu_);
@@ -576,60 +608,73 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   } quiet(this, hybrid_.get());
   uint32_t moved = 0;
   bool short_of_room = false;
+  const auto split = split_at(experts);
+  // A plane's pages on the device at the split: floor(hot x stride), as the load sizes it; every page where the layer
+  // keeps every expert (the load's model memory), the last expert's tail among them.
+  auto target_of = [&](const Plane& plane) {
+    const auto it = split.find(plane.weight);
+    const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{experts, INT_MAX};
+    if (hot >= all) return plane.hot.size();
+    return std::min(plane.hot.size(), size_mul(size_t(std::max(hot, 0)), plane.stride) / granule_);
+  };
   try {
-    for (auto& plane : planes_) {
-      if (plane.hot.empty()) continue;  // a small plane in model memory: always resident
-      const size_t target = std::min(plane.hot.size(), size_mul(size_t(experts), plane.stride) / granule_);
-      const size_t have = size_t(std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)));
-      if (target == have) continue;
-      // A page's demand: its experts' scores by the bytes of them it holds (promote's).
-      std::vector<uint64_t> scores;
-      for (const auto& [pair, h] : histograms_)
-        if (plane.weight == pair.first || plane.weight == pair.second) {
-          scores.resize(h.order.id.size());
-          for (size_t slot = 0; slot < scores.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
+    // The planes giving pages back first: their room is the device's for the ones taking pages.
+    for (const bool giving : {true, false}) {
+      for (auto& plane : planes_) {
+        if (plane.hot.empty()) continue;  // a small plane in model memory: always resident
+        const size_t target = target_of(plane);
+        const size_t have = size_t(std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)));
+        if (target == have || (target < have) != giving) continue;
+        // A page's demand: its experts' scores by the bytes of them it holds (promote's).
+        std::vector<uint64_t> scores;
+        for (const auto& [pair, h] : histograms_)
+          if (plane.weight == pair.first || plane.weight == pair.second) {
+            scores.resize(h.order.id.size());
+            for (size_t slot = 0; slot < scores.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
+          }
+        std::vector<std::pair<double, size_t>> pages_by;  // (demand, page) of the side that moves
+        const bool shrink = target < have;
+        for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
+          if (bool(plane.hot[pg]) != shrink) continue;
+          const size_t start = pg * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
+          double demand = 0;
+          for (size_t offset = start; offset < end;) {
+            const size_t e = offset / plane.stride;
+            const size_t next = std::min(end, (e + 1) * plane.stride);
+            demand += double(scores[e]) * double(next - offset);
+            offset = next;
+          }
+          pages_by.emplace_back(demand, pg);
         }
-      std::vector<std::pair<double, size_t>> pages_by;  // (demand, page) of the side that moves
-      const bool shrink = target < have;
-      for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
-        if (bool(plane.hot[pg]) != shrink) continue;
-        const size_t start = pg * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
-        double demand = 0;
-        for (size_t offset = start; offset < end;) {
-          const size_t e = offset / plane.stride;
-          const size_t next = std::min(end, (e + 1) * plane.stride);
-          demand += double(scores[e]) * double(next - offset);
-          offset = next;
+        // Shrink: the coldest device pages leave; grow: the hottest host pages come.  Ties by page order.
+        std::sort(pages_by.begin(), pages_by.end(), [shrink](const auto& a, const auto& b) {
+          if (a.first != b.first) return shrink ? a.first < b.first : a.first > b.first;
+          return a.second < b.second;
+        });
+        const size_t n = shrink ? have - target : target - have;
+        for (size_t k = 0; k < n && k < pages_by.size(); ++k) {
+          const size_t pg = pages_by[k].second;
+          relocate_expert_page(plane.memory, pg, !shrink);
+          plane.hot[pg] = shrink ? 0 : 1;
+          if (shrink) {
+            model->bytes -= std::min(model->bytes, granule_);
+            model->pinned_bytes = size_add(model->pinned_bytes, granule_);
+          } else {
+            model->bytes = size_add(model->bytes, granule_);
+            model->pinned_bytes -= std::min(model->pinned_bytes, granule_);
+          }
+          if (hybrid_) {
+            // A page now host memory takes the CPU's reads again (a remap drops them); one now device memory none.
+            if (shrink && plane.host_reads && !grant_host_reads(plane.memory, pg)) plane.host_reads = false;
+            hybrid_->set_readable(plane.data, pg, shrink && plane.host_reads);
+          }
+          // The prompt aliases follow (promote's rule): a host page reads through the prompt slot, a device page
+          // itself.
+          for (auto* view : plane.views)
+            replace_expert_view_page(view->view, pg,
+                                     shrink ? view->slot->handles[view->first + pg] : plane.memory.handles[pg]);
+          ++moved;
         }
-        pages_by.emplace_back(demand, pg);
-      }
-      // Shrink: the coldest device pages leave; grow: the hottest host pages come.  Ties by page order.
-      std::sort(pages_by.begin(), pages_by.end(), [shrink](const auto& a, const auto& b) {
-        if (a.first != b.first) return shrink ? a.first < b.first : a.first > b.first;
-        return a.second < b.second;
-      });
-      const size_t n = shrink ? have - target : target - have;
-      for (size_t k = 0; k < n && k < pages_by.size(); ++k) {
-        const size_t pg = pages_by[k].second;
-        relocate_expert_page(plane.memory, pg, !shrink);
-        plane.hot[pg] = shrink ? 0 : 1;
-        if (shrink) {
-          model->bytes -= std::min(model->bytes, granule_);
-          model->pinned_bytes = size_add(model->pinned_bytes, granule_);
-        } else {
-          model->bytes = size_add(model->bytes, granule_);
-          model->pinned_bytes -= std::min(model->pinned_bytes, granule_);
-        }
-        if (hybrid_) {
-          // A page now host memory takes the CPU's reads again (a remap drops them); one now device memory none.
-          if (shrink && plane.host_reads && !grant_host_reads(plane.memory, pg)) plane.host_reads = false;
-          hybrid_->set_readable(plane.data, pg, shrink && plane.host_reads);
-        }
-        // The prompt aliases follow (promote's rule): a host page reads through the prompt slot, a device page itself.
-        for (auto* view : plane.views)
-          replace_expert_view_page(view->view, pg,
-                                   shrink ? view->slot->handles[view->first + pg] : plane.memory.handles[pg]);
-        ++moved;
       }
     }
   } catch (const OutOfDeviceMemory&) {
