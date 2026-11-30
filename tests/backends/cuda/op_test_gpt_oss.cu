@@ -749,8 +749,9 @@ void route_case() {
 }
 
 // moe_route_pass: a pass's router (linear_f32_pass) and moe_route in one launch, the same experts and weights.
-// gpt-oss's (32 experts over 2880, the router's logit bias, the 4 best of a softmax) with float32 and bf16 weights;
-// fewer experts with sigmoid gating and a selection bias; a single choice; a round's rows refused.
+// gpt-oss-20b's (32 experts over 2880, the router's logit bias, the 4 best of a softmax) and gpt-oss-120b's (128
+// experts) with float32 and bf16 weights; Inkling-2's (128 experts over 2304, the 8 best by sigmoid gating with a
+// selection bias); other counts of experts and choices; a round's rows refused.
 void route_pass_case(int E, int K, int R, int top_k, bool sigmoid, bool b16) {
   seed("gpt_oss_route_pass", E, K, R, top_k, int(sigmoid), int(b16));
   const Vec x = randv(size_t(R) * K, 1.0), w = randv(size_t(E) * K, 0.05), lb = randv(size_t(E), 0.5),
@@ -767,7 +768,10 @@ void route_pass_case(int E, int K, int R, int top_k, bool sigmoid, bool b16) {
   float *w1 = dev<float>(size_t(R) * top_k), *w2 = dev<float>(size_t(R) * top_k);
   linear_f32_pass(dx, K, rw, E, K, logits, E, R, false, 0);
   moe_route(logits, dsb, R, E, top_k, sigmoid, true, 1e-20f, 2.5f, i1, w1, TL, dlb);
-  const bool ran = moe_route_pass(dx, K, rw, R, E, K, top_k, dsb, sigmoid, true, 1e-20f, 2.5f, i2, w2, TL, dlb);
+  float* scratch = dev<float>(size_t(R) * E);
+  CK(cudaMemset(scratch, 0xFF, size_t(R) * E * sizeof(float)));
+  const bool ran =
+      moe_route_pass(dx, K, rw, R, E, K, top_k, dsb, sigmoid, true, 1e-20f, 2.5f, i2, w2, scratch, TL, dlb);
   const std::string tag = std::to_string(E) + "x" + std::to_string(K) + " rows " + std::to_string(R) + " top " +
                           std::to_string(top_k) + (sigmoid ? " sigmoid" : " softmax") + (b16 ? " bf16" : " f32");
   if (R <= FLYX_MAX_ROWS) {
@@ -780,7 +784,8 @@ void route_pass_case(int E, int K, int R, int top_k, bool sigmoid, bool b16) {
     expect("moe_route_pass: the weights " + tag, down(w2, size_t(R) * top_k), down(w1, size_t(R) * top_k), 0.0);
   }
   for (void* p : {static_cast<void*>(dx), static_cast<void*>(dlb), dw, static_cast<void*>(logits),
-                  static_cast<void*>(i1), static_cast<void*>(i2), static_cast<void*>(w1), static_cast<void*>(w2)})
+                  static_cast<void*>(scratch), static_cast<void*>(i1), static_cast<void*>(i2), static_cast<void*>(w1),
+                  static_cast<void*>(w2)})
     CK(cudaFree(p));
   if (dsb) CK(cudaFree(dsb));
 }
@@ -1528,6 +1533,34 @@ void test_gpt_oss() {
   route_pass_case(8, 64, 40, 2, true, false);
   route_pass_case(32, 2880, 17, 1, false, false);
   route_pass_case(32, 2880, 16, 4, false, false);
+  // 33 to 128 experts: gpt-oss-120b's router on each of the pass's shapes (up to 256 rows linear_f32_pass then
+  // moe_route; k_moe_route_pass128 of 8, 16 and 24 rows a block from 257, 1,536 and 3,072 rows), float32 weights (two
+  // stages) and bf16; Inkling-2's; in k_moe_route_pass128 33, 64 and 100 experts and last steps of K of 8 and 40
+  // values (K 200, 520, 1000) in float32 and bf16; 33 experts in a short pass; 32 choices; a round's rows refused
+  for (bool b16 : {false, true})
+    for (int R : {200, 300, 2000, 5000}) route_pass_case(128, 2880, R, 4, false, b16);
+  route_pass_case(128, 2304, 1100, 8, true, true);
+  route_pass_case(33, 200, 40, 3, false, false);
+  for (bool b16 : {false, true}) {
+    route_pass_case(33, 200, 300, 3, false, b16);
+    route_pass_case(64, 1000, 1600, 6, true, b16);
+    route_pass_case(33, 1000, 3100, 2, false, b16);
+  }
+  route_pass_case(100, 520, 1023, 6, true, false);
+  route_pass_case(128, 64, 1024, 32, false, false);
+  route_pass_case(128, 2880, 16, 4, false, true);
+  {  // more experts or more choices than it takes: the router's GEMM and moe_route instead
+    float* dx = dev<float>(size_t(64) * 64);
+    float* dw = dev<float>(size_t(129) * 64);
+    const RoundWeight rw{dw, nullptr};
+    const bool refused = !moe_route_pass_takes(dx, 64, rw, 64, 129, 64, 4, TL) &&
+                         !moe_route_pass_takes(dx, 64, rw, 64, 128, 64, 33, TL) &&
+                         moe_route_pass_takes(dx, 64, rw, 64, 128, 64, 32, TL);
+    std::printf("  %-4s %-48s\n", refused ? "ok" : "FAIL", "moe_route_pass: 128 experts and 32 choices at most");
+    g_fail += !refused;
+    CK(cudaFree(dx));
+    CK(cudaFree(dw));
+  }
   for (int base : {0, 70000}) prep_pass_case(300, base, 0);
   prep_pass_case(77, 1000, 77 + 200);
   for (int R : {2 * FLYX_MAX_ROWS + 16, FLYX_MAX_WIDE_ROWS}) tree_prep_case(R, 1000);

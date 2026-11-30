@@ -2843,11 +2843,13 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     warm_side(ps, ctrl);
     warm_side(ps, small);
   }
-  // The router's bf16 rows written by the norm where gemm would stage them: not where it takes the router's exact
-  // weights (gemm_takes_f32: 64 experts or fewer, as gpt-oss-20b's 32, in passes of any length), which read float32
-  // rows.
+  // The router's bf16 rows written by the norm where gemm would stage them: not where the router's exact weights take
+  // it, which read float32 rows (moe_route_pass: up to 128 experts, as gpt-oss's and Inkling-2's, in passes of any
+  // length; gemm_takes_f32: 64 experts or fewer).  Not a body_only block's, so its rows are rv.b.h (moe_in below).
   const bool router_presplit = !ps.round && fused && opts(L).prefill_proj_fuse && !f.body_only &&
-                               !gemm_takes_f32(f.router, E, R, L) && can_bf16_presplit(f.router, R, H, L);
+                               !gemm_takes_f32(f.router, E, R, L) &&
+                               !moe_route_pass_takes(rv.b.h, H, f.router.round, R, E, H, K, L) &&
+                               can_bf16_presplit(f.router, R, H, L);
   if (f.loop_rank > 0) {
     const float* msg = rv.b.loop_msg + size_t(3) * R * H;
     if (loop_as_round(ps)) {
@@ -2885,11 +2887,16 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   const bool staged_ok = fused && f.body_only && cur == rv.b.x && !norm_done;
   const bool router_staged = staged_ok && x_staged_lin && x_staged_lin_q8 == f.router.q8_inputs() &&
                              can_stage_lin(f.router, H, R, L);
-  // A pass's router on exact weights and its routing in one launch: the same experts and weights
-  if (!fused || !moe_route_pass(moe_in, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid,
-                                f.norm_weights, f.norm_eps, f.route_scale, rv.b.moe_idx, rv.b.moe_w, L,
-                                f.router_logit_b)) {
-    if (router_presplit || router_staged) gemm_presplit(f.router, E, H, rv.b.proj, E, R, false, L);
+  // A pass's router on exact weights where moe_route_pass takes it, its routing in the same launch but for 33 to 128
+  // experts in a pass of up to 256 rows (fusion=0 always: linear_f32_pass's logits, then moe_route, the same experts
+  // and weights); else the router's GEMM, then moe_route
+  const bool route_pass = moe_route_pass_takes(moe_in, H, f.router.round, R, E, H, K, L);
+  if (route_pass && fused) {
+    moe_route_pass(moe_in, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights, f.norm_eps,
+                   f.route_scale, rv.b.moe_idx, rv.b.moe_w, rv.b.proj, L, f.router_logit_b);
+  } else {
+    if (route_pass) linear_f32_pass(moe_in, H, f.router.round, E, H, rv.b.proj, E, R, false, st);
+    else if (router_presplit || router_staged) gemm_presplit(f.router, E, H, rv.b.proj, E, R, false, L);
     else gemm(moe_in, H, f.router, E, H, rv.b.proj, E, R, false, L);
     moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
               rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b);

@@ -421,6 +421,195 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// k_moe_route's choice for one row of 32 < E <= 128 experts, lane l holding experts l, l + 32, l + 64 and l + 96
+// (every lane of the warp calls it): its softmax's sum is block_sum's over k_moe_route's 128 threads (thread e expert
+// e: warp j's tree of experts 32 j .. 32 j + 31, then (w0 + w2) + (w1 + w3)); its choice of rank k the expert with k
+// better ones (score_better, a total order), here the best one left k times over; its weights' sum in rank order.
+__device__ __forceinline__ void route_warp4(const float (&logit)[4], int E, const float* logit_bias, const float* bias,
+                                            int top_k, int gating_sigmoid, int norm_weights, float norm_eps,
+                                            float route_scale, int* out_i, float* out_w) {
+  constexpr int kNone = 0x7fffffff;
+  const int lane = threadIdx.x & 31;
+  float prob[4], sel[4];
+  auto lg = [&](int j) { return logit[j] + (logit_bias ? logit_bias[lane + 32 * j] : 0.f); };
+  if (gating_sigmoid) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) prob[j] = lane + 32 * j < E ? sigm(lg(j)) : 0.f;
+  } else {
+    float mx = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      if (lane + 32 * j < E) mx = fmaxf(mx, lg(j));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = lane + 32 * j < E ? expf(lg(j) - mx) : 0.f;
+    const float inv_z = 1.f / ((warp_sum(v[0]) + warp_sum(v[2])) + (warp_sum(v[1]) + warp_sum(v[3])));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) prob[j] = v[j] * inv_z;
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) sel[j] = lane + 32 * j < E ? prob[j] + (bias ? bias[lane + 32 * j] : 0.f) : 0.f;
+  float sum_w = 0.f, my_w = 0.f;
+  int my_i = 0;
+  unsigned taken = 0u;  // bit j: expert lane + 32 j chosen
+  for (int k = 0; k < top_k; ++k) {
+    float bv = 0.f;
+    int bi = kNone;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int e = lane + 32 * j;
+      if (e < E && !((taken >> j) & 1u) && (bi == kNone || score_better(sel[j], e, bv, bi))) bv = sel[j], bi = e;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (oi != kNone && (bi == kNone || score_better(ov, oi, bv, bi))) bv = ov, bi = oi;
+    }
+    const int jb = bi >> 5;  // the choice of rank k: expert bi, lane bi & 31's
+    const float pk = jb == 0 ? prob[0] : jb == 1 ? prob[1] : jb == 2 ? prob[2] : prob[3];
+    const float wk = __shfl_sync(0xffffffffu, pk, bi & 31);
+    if (lane == (bi & 31)) taken |= 1u << jb;
+    sum_w += wk;
+    if (lane == k) my_i = bi, my_w = wk;
+  }
+  const float s_norm = norm_weights ? (route_scale / (sum_w + norm_eps)) : route_scale;
+  if (lane < top_k) {
+    out_i[lane] = my_i;
+    out_w[lane] = my_w * s_norm;
+  }
+}
+
+// A prefill pass's router of 33 to 128 experts (exact float32 or bf16 weights) and its routing in one launch.  The
+// logits as linear_f32_pass sums them, an expert's 8 partial sums (partial p: K's 8-element chunks p, p + 8, ..., 8
+// FMAs a chunk in K's order) then added in order (the same bits): warp p of 8 partial p, lane l experts l, l + 32,
+// l + 64, l + 96 (each weight read once a block, each row's values by the whole warp at once), for RT rows a block.
+// Steps of 64 values of K (a chunk a warp): the rows (RT x 64 floats) and the 128 experts' weights
+// (bf16 or float32 rows 16 bytes apart in banks: a quarter-warp's 8 experts in 32 banks) staged by cp.async NS - 1
+// steps ahead; four rows at a time, each value of the chunk into its 16 sums before the next.  Then the 8 warps'
+// partials through shared memory 8 rows at a time, added in order a thread an output, and a warp a row chooses as
+// k_moe_route does (route_warp4).
+template <typename Weight, int RT, int NS>
+struct RoutePass128 {
+  static constexpr int kWrow = 64 * int(sizeof(Weight)) + 16;  // a weight row of a stage, bytes
+  static constexpr int kStage = RT * 64 * 4 + 128 * kWrow;
+  static constexpr int kParts = 8 * 8 * 128 * 4;  // a round's partials: 8 warps, 8 rows
+  static constexpr int kLogits = RT * 128 * 4;
+  // the logits past the partials, within the stages where they have room
+  static constexpr int kLogitsAt =
+      NS * kStage >= kParts + kLogits ? kParts : (NS * kStage > kParts ? NS * kStage : kParts);
+  static constexpr int kSmem = kLogitsAt + kLogits > NS * kStage ? kLogitsAt + kLogits : NS * kStage;
+};
+__device__ __forceinline__ void route_w8_smem(const unsigned char* p, float (&out)[8]) {  // 8 bf16 values
+  unpack8(*reinterpret_cast<const uint4*>(p), out);
+}
+__device__ __forceinline__ void route_w8_smem_f32(const unsigned char* p, float (&out)[8]) {
+  const float4 a = *reinterpret_cast<const float4*>(p), b = *reinterpret_cast<const float4*>(p + 16);
+  out[0] = a.x, out[1] = a.y, out[2] = a.z, out[3] = a.w, out[4] = b.x, out[5] = b.y, out[6] = b.z, out[7] = b.w;
+}
+template <typename Weight, int RT, int NS>
+__global__ void __launch_bounds__(256)
+    k_moe_route_pass128(const float* x, int ldx, const Weight* __restrict__ W, int E, int K, int rows,
+                        const float* __restrict__ logit_bias, const float* __restrict__ bias, int top_k,
+                        int gating_sigmoid, int norm_weights, float norm_eps, float route_scale,
+                        int* __restrict__ idx_out, float* __restrict__ w_out) {
+  using C = RoutePass128<Weight, RT, NS>;
+  constexpr int XST = RT * 64 * 4, WPIECES = 128 * 4 * int(sizeof(Weight));  // 16-byte copies of a step's weights
+  static_assert(RT % 4 == 0, "four rows at a time");
+  pdl_trigger();
+  extern __shared__ __align__(16) unsigned char sm_route[];  // [NS] {rows [RT][64], weights [128][kWrow]}
+  float* logits = reinterpret_cast<float*>(sm_route + C::kLogitsAt);
+  const int tid = threadIdx.x, lane = tid & 31, p = tid >> 5, r0 = int(blockIdx.x) * RT;
+  const int steps = (K + 63) / 64;
+  auto stage = [&](int s) {
+    if (s < steps) {
+      unsigned char* st = sm_route + (s % NS) * C::kStage;
+      const int k0 = s * 64, n = min(64, K - k0);
+      for (int i = tid; i < RT * 16; i += 256) {  // the rows: 16 copies of 4 floats a row
+        const int r = i >> 4, c = i & 15;
+        const bool ok = 4 * c < n && r0 + r < rows;
+        cp_async16(st + opaque(r) * 256 + 16 * c, x + size_t(ok ? r0 + r : r0) * ldx + k0 + (ok ? 4 * c : 0), ok);
+      }
+      constexpr int PER = int(16 / sizeof(Weight));  // values a copy
+      for (int i = tid; i < WPIECES; i += 256) {
+        const int e = i / (64 / PER), c = i % (64 / PER);
+        const bool ok = PER * c < n && e < E;
+        cp_async16(st + XST + opaque(e) * C::kWrow + 16 * c,
+                   W + size_t(ok ? e : 0) * K + k0 + (ok ? PER * c : 0), ok);
+      }
+    }
+    cp_async_commit();
+  };
+  pdl_wait();
+#pragma unroll
+  for (int s = 0; s < NS - 1; ++s) stage(s);
+  float acc[RT][4];
+#pragma unroll
+  for (int r = 0; r < RT; ++r) acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.f;
+  for (int s = 0; s < steps; ++s) {
+    cp_async_wait<NS - 2>();
+    __syncthreads();  // step s landed; step s - 1's buffer read by every warp
+    stage(s + NS - 1);
+    const int n = min(64, K - s * 64);
+    if (8 * p >= n) continue;  // past K: this warp's chunk of the last step
+    const unsigned char* st = sm_route + (s % NS) * C::kStage;
+    float wv[4][8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const unsigned char* wp = st + XST + (lane + 32 * j) * C::kWrow + 8 * int(sizeof(Weight)) * p;
+      if constexpr (sizeof(Weight) == 2) route_w8_smem(wp, wv[j]);
+      else route_w8_smem_f32(wp, wv[j]);
+    }
+    const float* xs = reinterpret_cast<const float*>(st) + 8 * p;
+#pragma unroll
+    for (int r = 0; r < RT; r += 4) {
+      float xv[4][8];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float4 a = *reinterpret_cast<const float4*>(xs + 64 * (r + q));
+        const float4 b = *reinterpret_cast<const float4*>(xs + 64 * (r + q) + 4);
+        xv[q][0] = a.x, xv[q][1] = a.y, xv[q][2] = a.z, xv[q][3] = a.w;
+        xv[q][4] = b.x, xv[q][5] = b.y, xv[q][6] = b.z, xv[q][7] = b.w;
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+#pragma unroll
+          for (int j = 0; j < 4; ++j) acc[r + q][j] = __fmaf_rn(wv[j][i], xv[q][i], acc[r + q][j]);
+    }
+  }
+  cp_async_wait<0>();
+  // the logits, 8 rows at a time: warp p's partials over the stages, then an output's 8 in order (p = 0, 1, ..., 7)
+  float* parts = reinterpret_cast<float*>(sm_route);  // [8][8][128]
+#pragma unroll
+  for (int q = 0; q < RT; q += 8) {
+    __syncthreads();  // the stages (or the round before's partials) read
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+      if (q + r < RT)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) parts[(p * 8 + r) * 128 + lane + 32 * j] = acc[q + r][j];
+    __syncthreads();
+    for (int o = tid; o < (RT - q < 8 ? RT - q : 8) * 128; o += 256) {
+      float v = parts[o];
+#pragma unroll
+      for (int w = 1; w < 8; ++w) v += parts[w * 8 * 128 + o];
+      logits[q * 128 + o] = v;
+    }
+  }
+  __syncthreads();
+  for (int rr = p; rr < RT && r0 + rr < rows; rr += 8) {
+    const float lg[4] = {logits[rr * 128 + lane], logits[rr * 128 + lane + 32], logits[rr * 128 + lane + 64],
+                         logits[rr * 128 + lane + 96]};
+    const size_t at = size_t(r0 + rr) * top_k;
+    route_warp4(lg, E, logit_bias, bias, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out + at,
+                w_out + at);
+  }
+}
+
 __global__ void k_situ_rows(const float* __restrict__ gu, int ld_gu, int I, float beta, float linear_beta,
                             float* __restrict__ out, int ld_out, int exact) {
   pdl_trigger();
@@ -2140,24 +2329,67 @@ void moe_route(const float* logits, const float* bias, int rows, int n_experts, 
                         int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out, logit_bias);
 }
 
+bool moe_route_pass_takes(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
+                          const Launch& L) {
+  const void* w = W.b16 ? static_cast<const void*>(W.b16) : static_cast<const void*>(W.f32);
+  return rows > FLYX_MAX_ROWS && !L.round_rows && w && n_experts >= 1 && n_experts <= 128 && top_k >= 1 &&
+         top_k <= std::min(n_experts, 32) && K % 8 == 0 && ldx % 4 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0 &&
+         reinterpret_cast<uintptr_t>(w) % 16 == 0;
+}
+
 bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
                     const float* bias, bool gating_sigmoid, bool norm_weights, float norm_eps, float route_scale,
-                    int* idx_out, float* w_out, const Launch& L, const float* logit_bias) {
-  const void* w = W.b16 ? static_cast<const void*>(W.b16) : static_cast<const void*>(W.f32);
-  if (rows <= FLYX_MAX_ROWS || L.round_rows || !w || n_experts < 1 || n_experts > 32 || top_k < 1 ||
-      top_k > n_experts || K % 8 || ldx % 4 || reinterpret_cast<uintptr_t>(x) % 16 ||
-      reinterpret_cast<uintptr_t>(w) % 16)
-    return false;
-  auto run = [&](auto tr, auto ks, auto pref, const auto* w) {
-    constexpr int TR = decltype(tr)::value, KS = decltype(ks)::value;
+                    int* idx_out, float* w_out, float* logits, const Launch& L, const float* logit_bias) {
+  if (!moe_route_pass_takes(x, ldx, W, rows, n_experts, K, top_k, L)) return false;
+  if (n_experts <= 32) {
+    auto run = [&](auto tr, auto ks, auto pref, const auto* w) {
+      constexpr int TR = decltype(tr)::value, KS = decltype(ks)::value;
+      using Weight = std::remove_cv_t<std::remove_pointer_t<decltype(w)>>;
+      launch_dependent_smem(k_moe_route_pass<Weight, TR, KS, decltype(pref)::value>, dim3(ceil_div(rows, TR)),
+                            dim3(256), route_pass_smem<TR, KS>(), L, x, ldx, w, n_experts, K, rows, logit_bias, bias,
+                            top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);
+    };
+    auto pick = [&](const auto* w) {
+      if (rows >= 2048)
+        run(std::integral_constant<int, 16>{}, std::integral_constant<int, 128>{}, std::false_type{}, w);
+      else
+        run(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{}, std::true_type{}, w);
+    };
+    if (W.b16) pick(W.b16);
+    else pick(W.f32);
+    return true;
+  }
+  // 33 to 128 experts.  A pass of up to 256 rows: linear_f32_pass's blocks of 32 experts, then moe_route (the same
+  // experts and weights), their weights spread over more SMs than k_moe_route_pass128's rows can be.  RTX PRO 6000,
+  // gpt-oss-120b's router (bf16 values), us (cuda_bench route 128 2880 4 softmax), against the bf16 GEMM and moe_route
+  // after it: 17 rows 15.6 (29.0), 256 33.5 (33.0); 512 35.1 (35.1) on 8 rows a block, 1024 46.0 (40.3); 2048 57.9
+  // (51.0) on 16; 4096 79.5 (79.0), 8192 151.8 (169.9), 16384 301.2 (350.1) on 24.
+  if (rows <= 256) {
+    linear_f32_pass(x, ldx, W, n_experts, K, logits, n_experts, rows, false, L.st);
+    moe_route(logits, bias, rows, n_experts, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out, w_out,
+              L, logit_bias);
+    return true;
+  }
+  auto run = [&](auto rt, auto ns, const auto* w) {
+    constexpr int RT = decltype(rt)::value, NS = decltype(ns)::value;
     using Weight = std::remove_cv_t<std::remove_pointer_t<decltype(w)>>;
-    launch_dependent_smem(k_moe_route_pass<Weight, TR, KS, decltype(pref)::value>, dim3(ceil_div(rows, TR)),
-                          dim3(256), route_pass_smem<TR, KS>(), L, x, ldx, w, n_experts, K, rows, logit_bias, bias,
-                          top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);
+    auto* kernel = k_moe_route_pass128<Weight, RT, NS>;
+    constexpr size_t smem = RoutePass128<Weight, RT, NS>::kSmem;
+    static const bool ready = set_dynamic_smem(kernel, smem);
+    if (!ready) throw std::runtime_error("moe_route_pass: the device refused its shared memory");
+    launch_dependent_smem(kernel, dim3(ceil_div(rows, RT)), dim3(256), smem, L, x, ldx, w, n_experts, K, rows,
+                          logit_bias, bias, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale,
+                          idx_out, w_out);
   };
   auto pick = [&](const auto* w) {
-    if (rows >= 2048) run(std::integral_constant<int, 16>{}, std::integral_constant<int, 128>{}, std::false_type{}, w);
-    else run(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{}, std::true_type{}, w);
+    // float32 weights' stages twice as large: two of them
+    constexpr int NS = std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(w)>>, float> ? 2 : 0;
+    using T8 = std::integral_constant<int, 8>;
+    using T16 = std::integral_constant<int, 16>;
+    using T24 = std::integral_constant<int, 24>;
+    if (rows < 1536) run(T8{}, std::integral_constant<int, NS ? NS : 4>{}, w);
+    else if (rows < 3072) run(T16{}, std::integral_constant<int, NS ? NS : 3>{}, w);
+    else run(T24{}, std::integral_constant<int, NS ? NS : 3>{}, w);
   };
   if (W.b16) pick(W.b16);
   else pick(W.f32);
