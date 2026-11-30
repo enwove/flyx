@@ -881,6 +881,75 @@ int main(int argc, char** argv) {
           "mapped prefill fits spare workspace or restores the original pass at the same residency");
   }
 
+  // Every weight on the device widens its passes into the same spare room by the same rule: all 8 experts (and a dense
+  // model's every layer) prefill in 4,096-row passes as 7 do, where the automatic size gave 1,024 (Q2_K_XL: 128 experts
+  // a layer prefilled 11% slower than 127).  The bits are the load's passes' (prefill_end keeps their tails), the
+  // sessions the load plans keep their room: with --sessions unset, two.  A pass size given, or a context the passes
+  // already span, keeps the automatic one.
+  for (int trial = 0; trial < 5; ++trial) {
+    reset_hooks();
+    g_expert_caps = trial != 2;
+    g_layer_caps = trial == 2;
+    g_mapped_experts = true;
+    g_total_vram = 16ull << 30;
+    g_free_vram = 15ull << 30;
+    g_session_bytes = 1ull << 30;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = trial == 4 ? 1024 : 4096;
+    eo.gpu_experts = trial == 1 ? 7 : -1;
+    eo.speculative = false;
+    eo.elastic_load = false;
+    if (trial == 3) eo.prefill_chunk = 1024;
+    Engine e;
+    if (!e.load(model, eo, &err, 0)) { check(false, err); return 1; }
+    constexpr int rows[] = {4096, 4096, 4096, 1024, 1024};
+    const char* what[] = {"every expert resident", "one expert fewer (mapped)", "every dense layer resident",
+                          "a pass size given", "a context of one pass"};
+    check(e.prefill_chunk() == rows[trial] && g_open_calls == 1 && e.sessions_that_fit() >= 2,
+          std::string(what[trial]) + ": " + std::to_string(e.prefill_chunk()) + "-row passes, " +
+              std::to_string(g_open_calls) + " open(s), " + std::to_string(e.sessions_that_fit()) +
+              " sessions fit");
+    if (trial == 0 || trial == 2) {
+      check(e.prefill_end(0, 2897, 2897) == 2897 && e.prefill_end(0, 2049, 2049) == 2048 &&
+                e.prefill_end(0, 3000, 1032) == 1024,
+            std::string(what[trial]) + ": the passes keep the automatic size's tails and cuts");
+      // The bits of the automatic size's passes: its last pass of 1 to 16 rows stays a round's.
+      for (const int n : {2049, 2064, 2065, 1030}) {
+        g_pass_rows.clear();
+        tokens(e, n);
+        const int tail = n % 1024, last = tail > 0 && tail <= FLYX_MAX_ROWS ? tail : n;
+        int sum = 0;
+        std::string passes;
+        for (int r : g_pass_rows) sum += r, passes += " " + std::to_string(r);
+        check(!g_pass_rows.empty() && g_pass_rows.back() == last && sum == n,
+              std::string(what[trial]) + ", a " + std::to_string(n) + "-token prompt: passes" + passes);
+      }
+    }
+  }
+  // The room the wider passes take is the sessions' past those the load plans: on a device whose prefill buffers grow
+  // 1 MiB a row (5.1 GB for sessions of 1 GB beside 1,024-row passes), --sessions unset keeps two and widens to 4,096
+  // rows (5 sessions fit before, 2 after), --sessions 4 keeps four and widens to 2,048.
+  for (int sessions : {0, 4}) {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = true;
+    g_total_vram = 16ull << 30;
+    g_free_vram = 15ull << 30;
+    g_session_bytes = 1ull << 30;
+    g_ws_per_row = 1ull << 20;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.speculative = false;
+    eo.elastic_load = false;
+    Engine e;
+    if (!e.load(model, eo, &err, sessions)) { check(false, err); return 1; }
+    const int want_rows = sessions ? 2048 : 4096, want_sessions = sessions ? 4 : 2;
+    check(e.prefill_chunk() == want_rows && e.sessions_that_fit() == want_sessions && g_open_calls == 1,
+          "every expert resident, --sessions " + std::to_string(sessions) + ": " + std::to_string(e.prefill_chunk()) +
+              "-row passes, " + std::to_string(e.sessions_that_fit()) + " sessions fit");
+  }
+
   for (bool experts : {false, true}) {
     reset_hooks();
     g_expert_caps = experts;

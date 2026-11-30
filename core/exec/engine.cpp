@@ -1846,15 +1846,22 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     std::string attempt_err;
     bool ok = true;
     bool oom = false;
-    bool mapped_prefill = false;
-    if (!opt_.prefill_chunk && (!prefill_cap_ || retry_wide_rows > prefill_cap_) && probe != Probe::plain &&
-        resident_experts >= 0) {
+    // Passes widen into the room the load leaves (widen_prefill, below) where the split leaves mapped experts on the
+    // host (a pass reads the cold ones over the link once) and where every weight is on the device: by the same rule,
+    // so a split of all experts does not prefill in narrower passes than one expert fewer (Q2_K_XL on an RTX 5070 Ti:
+    // 127 experts 4,096-row passes, 128 the automatic 1,024, the first token 11% slower).
+    bool wide_prefill = false;
+    if (!opt_.prefill_chunk && (!prefill_cap_ || retry_wide_rows > prefill_cap_) && probe != Probe::plain) {
       // Probe before open: the load estimate tests its host backing against available pinned RAM.
       flyx_load_estimate est{};
       uint64_t free = 0, total = 0;
       query_vram(&free, &total);
-      mapped_prefill = query_estimate(free, total, &est) && resident_experts < est.experts_per_layer &&
-                       est.offload_pinned_bytes && !est.cpu_experts;
+      if (query_estimate(free, total, &est)) {
+        const bool mapped = resident_experts >= 0 && resident_experts < est.experts_per_layer &&
+                            est.offload_pinned_bytes && !est.cpu_experts;
+        const bool resident = !est.offload_pinned_bytes && !est.offload_pageable_bytes;
+        wide_prefill = mapped || resident;
+      }
     }
     uint64_t attempt_free = 0, attempt_total = 0;  // the device before this attempt's open (a fit after it opened)
     query_vram(&attempt_free, &attempt_total);
@@ -2052,9 +2059,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // Qwen3.8-27B with streamed layers kept 256-row passes and prefilled 18% slower than at the same split given.
     const bool restore = passes_before_cut > prefill_chunk_;
     bool retry_prefill = false;
-    if (ok && (mapped_prefill || restore) && asked_ctx == opt_.max_ctx &&
+    if (ok && (wide_prefill || restore) && asked_ctx == opt_.max_ctx &&
         prefill_chunk_ < std::min(opt_.max_ctx, 4096) &&
-        !widen_prefill(attempt_tiers, session_limit, retry_wide_rows, mapped_prefill ? 4096 : passes_before_cut)) {
+        !widen_prefill(attempt_tiers, session_limit, retry_wide_rows, wide_prefill ? 4096 : passes_before_cut)) {
       // A wider plan can replace the backend's shared scratch even when lowering fails.
       // Reopen at the proven size and placement. If an intermediate pass remains, check its exact bill too.
       prefill_cap_ = prefill_chunk_;
