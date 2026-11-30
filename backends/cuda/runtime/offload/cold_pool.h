@@ -1,0 +1,59 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The CPU cold-expert path's workers with expert_cpu_pool=1 (weight-offload.md).  A layer visit is one batch of small
+// tasks that the workers and the caller claim one at a time, so a worker that a CPU quota throttles or another process
+// slows takes fewer of them instead of holding the visit up with a fixed share.  Between batches the workers spin for
+// spin_us after the last one they saw, then sleep: a decode round's visits come every 100-300 us and find them awake,
+// and an idle engine costs no CPU.  Which worker computes a task never changes its result (cold_visit).
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace flyx::cuda {
+
+// "quota period" as cgroup v2's cpu.max writes it: the CPUs it gives, rounded down and at least one; 0 for "max ..."
+// or anything else.
+int cold_quota_cpus(const char* cpu_max);
+// The default number of threads (the caller included): the physical cores this process may run on (its affinity; two
+// hardware threads of one core count once), within a cgroup's CPU quota on Linux; at least one, at most 64.  Spinning
+// workers past a quota are throttled together, mid-visit, and a core's second hardware thread adds little to these
+// memory-bound dots.
+int cold_pool_default_threads();
+
+class ColdPool {
+ public:
+  ColdPool(int threads, int spin_us);
+  ~ColdPool();
+  ColdPool(const ColdPool&) = delete;
+  ColdPool& operator=(const ColdPool&) = delete;
+  int threads() const { return int(workers_.size()) + 1; }
+  // fn(task) for every task in [0, n), on the workers and the calling thread; returns once every call has returned,
+  // rethrowing the first exception one threw.
+  void run(int n, const std::function<void(int)>& fn);
+  static constexpr int kMaxBatch = 0xFFFF;  // tasks a batch claims (run splits more into batches)
+
+ private:
+  void worker();
+  void drain(uint32_t epoch);
+  void batch(int base, int n, const std::function<void(int)>& fn);
+  // One word holds the batch's epoch (bits 32..63), its task count (16..31) and its next unclaimed task (0..15), so a
+  // claim sees a count and an index of the same batch, and a claim made for an older batch fails: a worker that read
+  // a new count beside an old head would claim a task the new batch's claims then take again.
+  std::atomic<uint64_t> head_{0};
+  std::atomic<uint32_t> epoch_{0};
+  std::atomic<int> done_{0}, sleepers_{0};
+  std::atomic<bool> stop_{false};
+  int base_ = 0;
+  const std::function<void(int)>* fn_ = nullptr;
+  const int spin_us_;
+  std::mutex error_mu_;
+  std::exception_ptr error_;
+  std::vector<std::thread> workers_;
+};
+
+}  // namespace flyx::cuda

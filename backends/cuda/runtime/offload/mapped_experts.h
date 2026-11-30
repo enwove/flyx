@@ -65,9 +65,9 @@ struct MappedExpertPair {
   const volatile uint8_t* hybrid_share = nullptr;
   int hybrid_index = 0;
   int hybrid_slot(int rows) const { return 2 * hybrid_index + (rows >= kHybridTakeWideRows); }
-  // The gate|up block scales the CPU reads: the mapped plane, or a host copy of a plane small enough to sit in device
-  // memory (ExpertAddressSpace::allocate; scales never change).
-  const uint16_t* cpu_scales = nullptr;
+  // The gate|up block scales the CPU reads (binary16, NVFP4's e4m3 bytes): the mapped plane, or a host copy of a plane
+  // small enough to sit in device memory (ExpertAddressSpace::allocate; scales never change).
+  const void* cpu_scales = nullptr;
 };
 
 class ExpertAddressSpace {

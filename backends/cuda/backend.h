@@ -183,10 +183,39 @@ struct BackendOptions {
   bool keep_expert_archive = true;
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
+  // The CPU cold-expert path's own kernels (weight-offload.md): GGUF NVFP4 and Q8_0 on 8-bit inputs with exact integer
+  // dots (cold_q8.cpp); 0 keeps the generic cold dots.  The expert_cpu_* options but expert_cpu_order are on by default:
+  // they apply only where the CPU path runs.
+  bool expert_cpu_kernels = true;
+  // ... and their order (option expert_cpu_order): llama.cpp's CPU arithmetic, as Basalt's RAM experts (ggml, the
+  // default), or the GPU's q8 rounds' (gpu: the GPU's 8-bit groups, 32 lanes, the xor tree), whose output equals the
+  // mapped path's at every placement under moe_nvfp4_rounds=q8 and moe_situ=exact.  Another arithmetic contract.
+  bool expert_cpu_gpu_order = false;
+  // The CPU cold-expert path places each layer's resident experts from the local decode profile at load (expert_profile
+  // names its folder): 1 within each layer's count, 2 the layers' counts from it too (the uniform split's bytes, by
+  // routes a byte), 3 (the default) the same by routes (the fewest bytes the CPU reads); 0 keeps the path's own
+  // placement (IDs in order, then prompt routes between sessions).
+  int expert_cpu_profile = 3;
+  // The CPU cold-expert path's own workers (cold_pool.h): a visit's gate|up and down in one batch of small tasks the
+  // threads claim, spinning spin_us after a batch before they sleep; expert_threads sets their number (0: the physical
+  // cores within the affinity and a CPU quota).  0 keeps RowPool.
+  bool expert_cpu_pool = true;
+  int expert_cpu_spin_us = 2000;
+  // The CPU cold-expert path queues a visit's weighted sum before the CPU computes, the sum waiting on the GPU for the
+  // host's word that the CPU's rows are written, so no launch stands between the CPU's end and the sum.
+  bool expert_cpu_handoff = true;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
   // off).  share: the percent of a visit's host experts the CPU takes (-1: the measured crossover); threads: its
   // workers (0: the cores but one); wait_us: how long a round waits for them before computing those experts itself.
   int expert_hybrid = 0, expert_hybrid_share = -1, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
+  // NVFP4 expert offload's path (runtime/offload/expert_path.h): 0 auto (the default: chosen per machine from its
+  // measured link and CPU rates where the offloaded experts are mostly NVFP4, else as expert_direct and expert_hybrid
+  // say), 1 mapped, 2 hybrid (mapped with part of gate|up on the CPU), 3 cpu (the CPU cold-expert path).  Under auto,
+  // expert_direct or expert_hybrid given by name decide as before.  expert_path_cache: the machine's measured rates
+  // between loads (auto, 0 or a folder).
+  int expert_path = 0;
+  std::string expert_path_cache = "auto";
+  bool expert_direct_given = false, expert_hybrid_given = false;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
   int embed = 0;                 // embed=auto (0: host memory unless the GPU has room, open_model), host (1), gpu (2)

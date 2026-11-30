@@ -96,7 +96,7 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     if (s_first[p] == p) {
       const int e = s_slot[p];
       box->job[job].payload = uint64_t(uintptr_t(a.payload + size_t(e) * a.expert_payload));
-      box->job[job].scales = uint64_t(uintptr_t(a.scales + size_t(e) * a.expert_scales));
+      box->job[job].scales = uint64_t(uintptr_t(static_cast<const uint8_t*>(a.scales) + size_t(e) * a.expert_scales));
       box->job[job].gain = a.gains ? a.gains[e] : 1.f;
       box->job[job].rows = s_rows[p];
     }
@@ -105,13 +105,20 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     if (t == 0) a.visit->count = 0;
     return;
   }
-  // The round's 8-bit inputs and their groups' scales, then the visit's shape.
-  const int xv = a.rows * a.K / 16, dv = a.rows * (a.K / 32);
-  const uint4* xs = reinterpret_cast<const uint4*>(a.q8_a);
-  uint4* xd = reinterpret_cast<uint4*>(box->x());
-  for (int i = t; i < xv; i += blockDim.x) xd[i] = xs[i];
-  float* dd = box->dx();
-  for (int i = t; i < dv; i += blockDim.x) dd[i] = a.q8_d[i];
+  // The round's inputs (8-bit with their groups' scales, or float32), then the visit's shape.
+  if (a.xf) {
+    const int xv = a.rows * a.K / 4;
+    const float4* xs = reinterpret_cast<const float4*>(a.xf);
+    float4* xd = reinterpret_cast<float4*>(box->x());
+    for (int i = t; i < xv; i += blockDim.x) xd[i] = xs[i];
+  } else {
+    const int xv = a.rows * a.K / 16, dv = a.rows * (a.K / 32);
+    const uint4* xs = reinterpret_cast<const uint4*>(a.q8_a);
+    uint4* xd = reinterpret_cast<uint4*>(box->x());
+    for (int i = t; i < xv; i += blockDim.x) xd[i] = xs[i];
+    float* dd = box->dx();
+    for (int i = t; i < dv; i += blockDim.x) dd[i] = a.q8_d[i];
+  }
   if (t == 0) {
     box->dtype = a.dtype;
     box->K = a.K;

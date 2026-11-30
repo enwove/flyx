@@ -111,6 +111,19 @@ constexpr bool has_moe_dp4a_variants(int dtype) {
 constexpr int kStrataSelChunk = 16384, kStrataSelChunks = 128;
 // Every weight KernelOptions::warm can warm: its bits.
 inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
+// The kernels NVFP4 experts take in rounds and in prompt passes of 16 rows or fewer (KernelOptions::moe_nvfp4_rounds,
+// option moe_nvfp4_rounds): each its own arithmetic contract (numerics.md), never a tuning.
+//   kNvfp4RoundsMma: bf16 inputs on the tensor cores, the prompt passes' kernel at every width (the default);
+//   kNvfp4RoundsVec: float32 inputs on the column-at-a-time vector kernels (k_moe_nvfp4_vec), an order the hybrid's
+//                    CPU reproduces;
+//   kNvfp4RoundsQ8:  the GGML rounds' 8-bit inputs on their dp4a tile over the planes (moe_blocks_nvfp4.cu: an exact
+//                    integer sum a 16-value group, one fused multiply-add a group into a lane, the xor tree), the
+//                    order of llama.cpp's MMVQ on GGML's NVFP4 and one a CPU reproduces with integer SIMD.
+inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 2;
+// The experts' activation in the 8-bit rounds' kernels (KernelOptions::moe_situ, option moe_situ): kSituFast tanhf and
+// __expf; kSituExact situ_exact.h's sequence of rounded binary32 operations, which a CPU reproduces (the CPU path's
+// GPU order, expert_cpu_order=gpu).  Another arithmetic contract, not a tuning.
+inline constexpr int kSituFast = 0, kSituExact = 1;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults
   bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
@@ -177,6 +190,11 @@ struct KernelOptions {
                               // later, where the device fits it); 1: one block a row.  Same bits
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
+  int moe_situ = kSituFast;   // the experts' activation in the 8-bit rounds and passes of 16 rows or fewer
+                              // (moe_situ_exact): tanhf and __expf, or the CPU-reproducible sequence (kSituExact)
+  int moe_nvfp4_rounds = kNvfp4RoundsMma;  // NVFP4 experts in rounds and in passes of 16 rows or fewer: which kernels
+                              // (kNvfp4Rounds*: moe_nvfp4_rounds_kind); longer prompt passes keep the
+                              // tensor cores (moe_nvfp4).  Another arithmetic contract each, not a tuning
   bool moe_mmq = true;        // GGML block experts in prompt passes of more than 16 rows: 64-row tensor-core tiles, one
                               // float32 sum a K order (0: 16-row tiles with the rounds' 32-stream bits, where dense)
   int moe_nvfp4 = 1;          // NVFP4 experts in prompt passes of more than 16 rows: 1, the 16-row kernel over the
@@ -2029,8 +2047,9 @@ struct L2Ranges {
 void l2_warm(const L2Ranges& r, cudaStream_t st);
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L);
+// exact: situ_exact.h's sequence (moe_situ_exact) instead of tanhf and __expf.
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
-               cudaStream_t st);
+               cudaStream_t st, bool exact = false);
 // The staged packed expert dp4a GEMMs' configurations (variants/candidates.toml, moe_dp4a), all with the same bits:
 // output columns a warp (gate/up pairs where the activation is fused) and K/32 units a lane has in flight; columns 0
 // and units 0, the original tiles, which every block type compiles (kMoeDp4aTypes compile the others).  _name:
@@ -2053,7 +2072,26 @@ int moe_gate_up_dp4a(int tuning, int dtype, int rows);
 // (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
 // options without moe_vec) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
 bool moe_q8_mins(const ExpertMat& W);
+// The kernels the options give NVFP4 experts' rounds: moe_vec's vector kernels, else moe_nvfp4_rounds.
+inline int nvfp4_rounds_of(const KernelOptions& k) { return k.moe_vec ? kNvfp4RoundsVec : k.moe_nvfp4_rounds; }
+// The kernels NVFP4 experts take in a call of `rows` rows (kNvfp4Rounds*): option moe_vec's vector kernels at every
+// width; else KernelOptions::moe_nvfp4_rounds for a round's rows (Launch::round_rows) and a pass of 16 rows or fewer
+// (Launch::pass_rows where the caller names it, else the call's rows), so plain decoding, verification and the passes
+// that compute as rounds share one order (numerics classes R and K); a longer prompt pass the tensor cores.
+// moe_nvfp4_vec: whether that is the vector kernels, whose order a CPU can reproduce.
+int moe_nvfp4_rounds_kind(const Launch& L, int rows);
+bool moe_nvfp4_vec(const Launch& L, int rows);
+// Whether a call of `rows` rows over W computes the activation as situ_exact.h does: option moe_situ=exact, W's rounds
+// on 8-bit inputs (GGML blocks, NVFP4 under moe_nvfp4_rounds=q8), in a round (Launch::round_rows) or a pass of 16 rows
+// or fewer, the rows the CPU path computes too; situ_rows takes it for the unfused rows of such a call.
+bool moe_situ_exact(const Launch& L, int rows, const ExpertMat& W);
+// An NVFP4 ExpertMat as the packed 8-bit block type the q8 rounds take (FLYX_DT_GGML_NVFP4: its Q plane the payload,
+// its S plane the scales, two e4m3 bytes a 32-value block, its gains): what moe_bank_gate_up and moe_bank_down run
+// in a call moe_nvfp4_rounds_kind gives kNvfp4RoundsQ8.  Other mats unchanged.
+ExpertMat nvfp4_q8_view(const ExpertMat& W);
 bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc);
+// The same for the kernels a call of these options takes: NVFP4 experts too where their rounds take 8-bit inputs.
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 // gate_up over selected experts eidx [rows, top_k]: fuse_act=false writes [rows*top_k, 2*I];
 // fuse_act=true applies SiTU/SwiGLU in registers and writes [rows*top_k, I] (bit-identical to unfused + situ_rows).
@@ -2129,9 +2167,11 @@ struct HybridPublish {
   int slot = 0;
   const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
   const float* q8_d = nullptr;
-  int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type
-  const uint8_t* payload = nullptr;   // the gate|up weights (ExpertMat::blk) and an expert's bytes and scales in them
-  const uint16_t* scales = nullptr;
+  const float* xf = nullptr;        // NVFP4 (cpu_gate_up_f32): the round's float32 inputs [rows][K] instead
+  int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type (FLYX_DT_NVFP4: 3D NVFP4 experts)
+  // The gate|up weights (ExpertMat::blk.data and .scales; NVFP4: ::q and ::s) and an expert's bytes of each in them.
+  const uint8_t* payload = nullptr;
+  const void* scales = nullptr;
   size_t expert_payload = 0, expert_scales = 0;
   const float* gains = nullptr;       // ExpertMat::rs
   HybridMailbox* box = nullptr;       // the sequence's mailbox (mapped host memory)
@@ -2148,20 +2188,27 @@ struct HybridFinish {
   const int8_t* q8_a = nullptr;  // the round's staged inputs, for the pairs the GPU computes itself
   const float* q8_d = nullptr;
   const float* q8_s = nullptr;
-  const uint8_t* W = nullptr;    // the gate|up weights (ExpertMat::blk.data, .scales, .rs)
+  const float* xf = nullptr;     // NVFP4: the round's float32 inputs [rows][K]
+  const uint8_t* W = nullptr;    // the gate|up weights (ExpertMat::blk.data, .scales, .rs; NVFP4: ::q, ::s, ::rs)
   const uint16_t* D = nullptr;
+  const uint8_t* S = nullptr;    // NVFP4: the e4m3 scales
   const float* RS = nullptr;
   int N = 0, I = 0, K = 0, top_k = 0;
   float situ_beta = 0.f, situ_linear_beta = 0.f;
+  bool exact_situ = false;       // the 8-bit types' activation as the round's GEMM computes it (moe_situ_exact)
   float* out = nullptr;          // as the gate|up GEMM writes: fused moe_act (or act_bf16), else the raw rows
   int ld_out = 0;
   bf16* act_bf16 = nullptr;
 };
-// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the CPU computes (cpu_gate_up_type).
+// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the CPU computes (cpu_gate_up_type); NVFP4
+// takes the vector kernel's products (k_moe_nvfp4_vec), whose rounds the CPU reproduces.
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
 
+// published (mapped host memory, or null): the kernel first waits until it holds `generation`, the host's word that
+// `cold` is written (expert_cpu_handoff: the sum is queued before the CPU computes), then reads `cold` uncached.
 void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident, const float* weights,
-                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st);
+                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st,
+                    const uint32_t* published = nullptr, uint32_t generation = 0);
 void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st,
                    ResidentRoutes resident = {});
 void moe_resident_ids(const int* ids, int* safe, int pairs, int hot, cudaStream_t st);

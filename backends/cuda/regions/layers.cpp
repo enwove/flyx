@@ -1690,13 +1690,30 @@ void hc_layer(const Pass& ps, const HcBlock& hc) {
 // or here) before they go.  A round none of whose visits would give the CPU any (the layer's table for its rows, up to
 // a host expert for every pair), or whose visits are expected to save less than its kernels cost (the placement's
 // look at the layer's routes, hybrid_pays_for), records none of it.
+// The round's own gate|up kernel is the one the CPU reproduces: 8-bit inputs on dp4a for the GGML block types and for
+// NVFP4 under the q8 rounds (moe_nvfp4_rounds=q8: FLYX_DT_GGML_NVFP4 to the CPU), the vector kernels for NVFP4 under
+// the vector rounds (moe_nvfp4_vec: FLYX_DT_NVFP4), with the scratch's grouping for a bank.
+static int hybrid_dtype(const Pass& ps, const ExpertMat& g) {
+  if (g.packed()) return g.blk.dtype;
+  return moe_nvfp4_rounds_kind(ps.v.L, ps.rows) == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+}
+static bool hybrid_kernel(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {
+  const ExpertMat& g = f.gate_up;
+  if (g.packed() || (g.q && hybrid_dtype(ps, g) == FLYX_DT_GGML_NVFP4))
+    return moe_round_q8(g, ps.rows, f.top_k, f.hidden, msc, ps.v.L);
+  return g.q && moe_nvfp4_vec(ps.v.L, ps.rows) && msc && msc->tasks && msc->pairs && msc->n_tasks &&
+         ps.rows <= msc->chunk_rows && g.n_experts <= msc->max_experts && f.top_k <= msc->max_top_k;
+}
+// Whether the CPU takes the round's 8-bit rows (staged by the norm, or for it) rather than its float32 ones.
+static bool hybrid_q8_rows(const Pass& ps, const ExpertMat& g) { return !cpu_gate_up_f32(hybrid_dtype(ps, g)); }
+
 static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {
   const RowView& rv = ps.v;
   const auto* m = f.mapped;
   return ps.round && m && m->cpu_ok && rv.b.hybrid_box && m->hybrid_pays_for(ps.rows) &&
          hybrid_takes_any(m->hybrid_take_for(ps.rows), std::min(ps.rows * f.top_k, f.n_experts)) &&
          ps.rows <= kHybridMaxRows && ps.rows * f.top_k <= kHybridPublishPairs && rv.L.st == ps.s->st &&
-         !f.separate_gate_up && moe_round_q8(f.gate_up, ps.rows, f.top_k, f.hidden, msc);
+         !f.separate_gate_up && hybrid_kernel(ps, f, msc);
 }
 
 // Rings the CPU for this visit (ids: the gate|up GEMM's; copies: gather_plan's, or null) and returns the ids the GPU's
@@ -1705,7 +1722,8 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
                               const int* copies, const int** gate_copies) {
   const RowView& rv = ps.v;
   const ExpertMat& g = f.gate_up;
-  const size_t blocks = size_t(f.hidden) / 256, stride = size_t(cpu_gate_up_stride(g.blk.dtype));
+  const int dtype = hybrid_dtype(ps, g);
+  const size_t blocks = size_t(f.hidden) / 256, stride = size_t(cpu_gate_up_stride(dtype));
   HybridPublish a;
   a.slots = rv.b.moe_idx;
   a.ids = ids;
@@ -1717,15 +1735,19 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   a.take = f.mapped->hybrid_take_for(ps.rows);
   a.share = f.mapped->hybrid_share;
   a.slot = f.mapped->hybrid_slot(ps.rows);
-  a.q8_a = sc.q8_a;
-  a.q8_d = sc.q8_d;
+  if (cpu_gate_up_f32(dtype)) {
+    a.xf = rv.b.h;
+  } else {
+    a.q8_a = sc.q8_a;
+    a.q8_d = sc.q8_d;
+  }
   a.K = f.hidden;
   a.N = g.N;
-  a.dtype = g.blk.dtype;
-  a.payload = g.blk.data;
+  a.dtype = dtype;
+  a.payload = g.packed() ? g.blk.data : g.q;
   a.scales = f.mapped->cpu_scales;
   a.expert_payload = size_t(g.N) * blocks * stride;
-  a.expert_scales = size_t(g.N) * blocks;
+  a.expert_scales = size_t(g.N) * blocks * size_t(cpu_gate_up_scale_bytes(dtype));
   a.gains = g.rs;
   a.box = rv.b.hybrid_box;
   a.box_K = rv.b.hybrid_box->K_max;
@@ -1746,11 +1768,19 @@ static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc,
   HybridFinish a;
   a.box = rv.b.hybrid_box;
   a.visit = rv.b.hybrid_visit;
-  a.q8_a = sc.q8_a;
-  a.q8_d = sc.q8_d;
-  a.q8_s = sc.q8_s;
-  a.W = g.blk.data;
-  a.D = g.blk.scales;
+  const int dtype = hybrid_dtype(ps, g);
+  if (!cpu_gate_up_f32(dtype)) {
+    const ExpertMat blocks = nvfp4_q8_view(g);  // the planes as the q8 rounds' blocks; a packed mat as it is
+    a.q8_a = sc.q8_a;
+    a.q8_d = sc.q8_d;
+    a.q8_s = sc.q8_s;
+    a.W = blocks.blk.data;
+    a.D = blocks.blk.scales;
+  } else {
+    a.xf = rv.b.h;
+    a.W = g.q;
+    a.S = g.s;
+  }
   a.RS = g.rs;
   a.N = g.N;
   a.I = f.inter;
@@ -1758,12 +1788,13 @@ static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc,
   a.top_k = f.top_k;
   a.situ_beta = f.situ_beta;
   a.situ_linear_beta = f.situ_linear_beta;
+  a.exact_situ = moe_situ_exact(rv.L, ps.rows, g);
   a.out = act_bf16 ? nullptr : fused ? rv.b.moe_act : rv.b.moe_gu;
   a.ld_out = fused ? f.inter : 2 * f.inter;
   a.act_bf16 = act_bf16;
   // A bound on the visit's CPU pairs: an expert takes each row once.
   const int pairs = std::min(ps.rows * f.top_k, kHybridMaxJobs * ps.rows);
-  hybrid_finish(a, g.blk.dtype, fused, pairs, rv.L.st);
+  hybrid_finish(a, dtype, fused, pairs, rv.L.st);
 }
 
 // A gathered round on a sequence's own stream: only the host-resident experts are copied, on the gather stream, while
@@ -1804,9 +1835,9 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
       round_q8 && moe_round_bf16_down(f.down, R, K, I, msc, L) ? reinterpret_cast<bf16*>(rv.b.moe_act) : nullptr;
   // The hybrid cold experts: the CPU's experts leave the gate|up GEMMs and their gate|up copies (their down copies
   // stay), and the round's 8-bit inputs are staged once for both banks and the CPU.
-  const bool hybrid = hybrid_round(ps, f, msc);
-  if (hybrid && !round_q8) moe_stage_q8(rv.b.h, H, H, R, *msc, false, st);
-  const bool staged = round_q8 || hybrid;
+  const bool hybrid = hybrid_round(ps, f, msc), hybrid_q8 = hybrid && hybrid_q8_rows(ps, f.gate_up);
+  if (hybrid_q8 && !round_q8) moe_stage_q8(rv.b.h, H, H, R, *msc, false, st);
+  const bool staged = round_q8 || hybrid_q8;
   const int* gate_copy_slot = rv.b.gather_slot;
   const int* gate_ids = hybrid ? hybrid_ring(ps, f, *msc, ids, rv.b.gather_slot, &gate_copy_slot) : ids;
   const BankRange in_place{0, E}, copied{E, M};
@@ -1824,7 +1855,9 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
   gate_up(gate_copies, copied);
   copy_beside(down_planes, rv.b.gather_slot, gs.join);
   if (hybrid) hybrid_land(ps, f, *msc, fused, act_bf16);
-  if (!fused) situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, M, st);
+  if (!fused)
+    situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, M, st,
+              moe_situ_exact(L, R, f.gate_up));
   moe_bank_down(rv.b.moe_act, I, f.down, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, act_bf16, 0,
                 {in_place, true});
   CK(cudaStreamWaitEvent(st, gs.join, 0));
@@ -1844,7 +1877,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   // a launch between them: the norm the gate|up GEMM's 8-bit rows beside the router's float32 ones, and that GEMM
   // the down GEMM's bf16 rows (in moe_act: the scratch's own bf16 rows lie over the 8-bit ones it is reading).
   const MoeScratch* msc = rv.b.moe_sc.pairs ? &rv.b.moe_sc : nullptr;
-  const bool round_q8 = !f.body_only && !f.separate_gate_up && fused && ps.round && moe_round_q8(f.gate_up, R, K, H, msc);
+  const bool round_q8 =
+      !f.body_only && !f.separate_gate_up && fused && ps.round && moe_round_q8(f.gate_up, R, K, H, msc, L);
   bool norm_done = false;
   const float* cur = rv.b.x;
 
@@ -1955,17 +1989,19 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     // The hybrid cold experts through the mapped pages (not with the gathered copies of every expert): the gate|up
     // GEMM leaves the CPU's pairs out (a round of two or more rows filters them as a bank of every expert; one of a
     // row skips them), and its tiles do not serve the down GEMM, which takes every pair.
-    const bool hybrid = !gather && hybrid_round(ps, f, msc);
-    if (hybrid && !round_q8) moe_stage_q8(rv.b.h, H, H, R, *msc, false, st);
+    const bool hybrid = !gather && hybrid_round(ps, f, msc), hybrid_q8 = hybrid && hybrid_q8_rows(ps, f.gate_up);
+    if (hybrid_q8 && !round_q8) moe_stage_q8(rv.b.h, H, H, R, *msc, false, st);
     const int* gate_ids = hybrid ? hybrid_ring(ps, f, *msc, ids, nullptr, nullptr) : ids;
     const BankRange every = hybrid && R > 1 ? BankRange{0, E} : BankRange{};
     int grouped = 0;
     if (hybrid) {
       moe_bank_gate_up(rv.b.h, H, gate, gate_ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
-                       fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, true, fused ? act_bf16 : nullptr,
-                       every);
+                       fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, hybrid_q8,
+                       fused ? act_bf16 : nullptr, every);
       hybrid_land(ps, f, *msc, fused, fused ? act_bf16 : nullptr);
-      if (!fused) situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st);
+      if (!fused)
+        situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st,
+                  moe_situ_exact(L, R, f.gate_up));
     } else if (f.separate_gate_up) {
       // Each unfused projection writes I rows of its own dtype into one half of [R, K, 2I].
       moe_gate_up(rv.b.h, H, f.gate_up, rv.b.moe_idx, R, K, I, H, 0, 0, false, rv.b.moe_gu, 2 * I, msc, L);
@@ -1977,7 +2013,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     } else {
       grouped = moe_gate_up(rv.b.h, H, gate, ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, false, rv.b.moe_gu,
                             2 * I, msc, L);
-      situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st);
+      situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st,
+                moe_situ_exact(L, R, f.gate_up));
     }
     const auto& down = projection(f.down, true);
     moe_down(rv.b.moe_act, I, down, ids, rv.b.moe_w, R, K, H, I, down_out, H, !f.post_conv && !f.body_only, msc, L,

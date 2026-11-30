@@ -145,7 +145,9 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
     if (!i) {
       grouped = moe_gate_up(b.h, H, mat, b.moe_idx, R, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
                             fused ? b.moe_act : b.moe_gu, fused ? I : 2 * I, sc, launch);
-      if (!fused) situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, R * K, launch.st);
+      if (!fused)
+        situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, R * K, launch.st,
+                  moe_situ_exact(launch, R, mat));
     } else {
       moe_down(b.moe_act, I, mat, b.moe_idx, b.moe_w, R, K, H, I, out, H, accumulate, sc, launch, nullptr, grouped);
     }
@@ -255,10 +257,11 @@ void ExpertAddressSpace::publish_residency(std::pair<int, int> pair, Histogram& 
 // (their mapped pages, or the host copy of a plane in device memory).
 bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot) const {
   const ExpertMat& g = layer.gate.mat;
-  const auto* scales = reinterpret_cast<const uint8_t*>(g.blk.scales);
-  bool payload = false, scale = layer.cpu_scales && layer.cpu_scales != g.blk.scales;
+  const uint8_t* data = g.packed() ? g.blk.data : g.q;
+  const auto* scales = g.packed() ? reinterpret_cast<const uint8_t*>(g.blk.scales) : g.s;
+  bool payload = false, scale = layer.cpu_scales && layer.cpu_scales != static_cast<const void*>(scales);
   for (const auto& plane : planes_) {
-    if (plane.data != g.blk.data && plane.data != scales) continue;
+    if (plane.data != data && plane.data != scales) continue;
     if (plane.data == scales && scale) continue;  // the host copy
     if (plane.hot.empty() || !plane.host_reads) return false;
     const size_t first = slot * plane.stride / granule_, last = ((slot + 1) * plane.stride - 1) / granule_;
@@ -763,14 +766,21 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     std::lock_guard lock(mutex_);
     for (auto& layer : pairs_) {
       const ExpertMat& g = layer.gate.mat;
-      if (!g.packed() || !g.blk.q8 || !cpu_gate_up_type(g.blk.dtype) || layer.hidden % 256) continue;
+      // GGML blocks on 8-bit inputs (dp4a rounds), or NVFP4 with its rounds on the vector kernels
+      // (moe_nvfp4_rounds=vec) or on 8-bit inputs (q8: FLYX_DT_GGML_NVFP4): the GPU kernels the CPU reproduces
+      // (cpu_gate_up.h); the tensor-core rounds (mma) it cannot.
+      const int rounds = nvfp4_rounds_of(model->opt.kernels);
+      const bool nvfp4 = !g.packed() && g.q && g.s && rounds != kNvfp4RoundsMma;
+      const int dtype = g.packed() ? g.blk.dtype : rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+      if (!(nvfp4 || (g.packed() && g.blk.q8)) || !cpu_gate_up_type(dtype) || layer.hidden % 256) continue;
       // Its gate|up payload and scale planes: the host reads of their host pages, and the workers' map of them.  A
       // scale plane small enough to sit in device memory leaves the CPU a host copy; a payload plane that small
       // keeps the layer's experts the GPU's.
-      const auto* scales = reinterpret_cast<const uint8_t*>(g.blk.scales);
+      const uint8_t* payload = g.packed() ? g.blk.data : g.q;
+      const auto* scales = g.packed() ? reinterpret_cast<const uint8_t*>(g.blk.scales) : g.s;
       bool payload_ok = false, scales_ok = false;
       for (auto& plane : planes_) {
-        if (plane.data != g.blk.data && plane.data != scales) continue;
+        if (plane.data != payload && plane.data != scales) continue;
         if (plane.hot.empty()) {
           if (plane.data != scales) continue;
           const size_t bytes = plane.stride * size_t(g.n_experts);
@@ -797,7 +807,7 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
         for (size_t p = 0; p < plane.hot.size(); ++p) hybrid_->set_readable(plane.data, p, granted && !plane.hot[p]);
         if (plane.data == scales) {
           scales_ok = granted;
-          if (granted) layer.cpu_scales = g.blk.scales;
+          if (granted) layer.cpu_scales = scales;
         } else {
           payload_ok = granted;
         }
@@ -872,7 +882,8 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
     return -1;
   };
   for (auto& layer : pairs_) {
-    if (!layer.cpu_ok || shape_of(layer) >= 0) continue;
+    // The calibration replays 8-bit rounds: NVFP4 layers keep no table here (they hand the CPU none with -2).
+    if (!layer.cpu_ok || !layer.gate.mat.packed() || shape_of(layer) >= 0) continue;
     HybridTakeEntry e;
     e.dtype = layer.gate.mat.blk.dtype;
     e.N = layer.gate.mat.N;
@@ -1130,7 +1141,7 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
         a.payload = g.blk.data;
         a.scales = layer.cpu_scales;
         a.expert_payload = size_t(N) * blocks * stride;
-        a.expert_scales = size_t(N) * blocks;
+        a.expert_scales = size_t(N) * blocks * size_t(cpu_gate_up_scale_bytes(g.blk.dtype));
         a.gains = g.rs;
         a.box = box;
         a.box_K = box->K_max;

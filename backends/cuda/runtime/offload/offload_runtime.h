@@ -46,6 +46,7 @@ class OffloadRuntime {
 
  private:
   static void maintain_locked(flyx_bmodel* m, ColdWorkspace& ws);
+  void place_from_profile(flyx_bmodel* m, const struct OffloadPlan& plan);
   OffloadStats stats_;
   std::unique_ptr<ExpertAddressSpace> mapped_;
   std::unique_ptr<LayerRing> layers_;

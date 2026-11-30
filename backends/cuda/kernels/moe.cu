@@ -4,7 +4,9 @@
 // the dp4a kernel's configuration the tuning tables give (variants/candidates.toml: moe_dp4a, moe_gate_up).
 //
 // Strict Gate 4 row-count invariance (0.00e+00 across R=1, R=2..16, R=256, fused vs unfused, sc vs nullptr):
-//   * NVFP4: one fixed MMA span per K (bf16 inputs); option moe_vec=1: a fixed per-column F32 dot across all rows.
+//   * NVFP4: one fixed MMA span per K (bf16 inputs) at every width; option moe_nvfp4_rounds=vec: rounds and passes of
+//     16 rows or fewer a fixed per-column F32 dot across all rows (moe_nvfp4_vec); moe_vec=1: that dot everywhere;
+//     moe_nvfp4_rounds=q8: those rounds and passes the GGML blocks' 8-bit 32-stream dp4a tile (nvfp4_q8_view).
 //   * GGML blocks (q8): fixed 32-stream ascending K accumulation + balanced xor tree (1,2,4,8,16) shared by
 //     both k_moe_blocks_q8_dp4a and INT8 Tensor Core k_moe_blocks_q8_mma.
 //   * BF16: fixed kMoeKT=1024 per-lane FMA + balanced xor tree across decode and compacted grouped tasks.
@@ -18,6 +20,7 @@
 #include <string>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -53,7 +56,7 @@ inline int max_work_tiles(int M, int E, int bm) {
 
 const MoeBlockOps* moe_block_ops(int dtype) {
   for (const MoeBlockOps* (*grp)(int) :
-       {moe_block_ops_legacy, moe_block_ops_k, moe_block_ops_iq_low, moe_block_ops_iq_high})
+       {moe_block_ops_legacy, moe_block_ops_k, moe_block_ops_iq_low, moe_block_ops_iq_high, moe_block_ops_nvfp4})
     if (const MoeBlockOps* ops = grp(dtype)) return ops;
   return nullptr;
 }
@@ -132,13 +135,14 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
 }
 
 __global__ void k_situ_rows(const float* __restrict__ gu, int ld_gu, int I, float beta, float linear_beta,
-                            float* __restrict__ out, int ld_out) {
+                            float* __restrict__ out, int ld_out, int exact) {
   pdl_trigger();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const int r = blockIdx.y;
   if (i >= I) return;
   const float* row = gu + size_t(r) * ld_gu;
-  out[size_t(r) * ld_out + i] = situ_val(row[i], row[I + i], beta, linear_beta);
+  out[size_t(r) * ld_out + i] = exact ? situ_exact::situ(row[i], row[I + i], beta, linear_beta)
+                                      : situ_val(row[i], row[I + i], beta, linear_beta);
 }
 
 // ---- Compacted work-tile grouping & one-pass activation staging ---------------------------
@@ -320,6 +324,7 @@ __global__ void __launch_bounds__(32 * NW)
 
   if constexpr (DIRECT_R1) {
     e = eidx[blockIdx.y];
+    if (e < 0) return;  // a pair handed to the CPU (hybrid_publish): no expert of these planes
     nb = 1;
     if (threadIdx.x == 0) {
       s_pids[0] = int(blockIdx.y);
@@ -625,6 +630,7 @@ __global__ void __launch_bounds__(32 * kVecWarps)
   if constexpr (BMAX == 1) {
     pid[0] = int(blockIdx.y);
     e = eidx[pid[0]];
+    if (e < 0) return;  // a pair the hybrid cold experts hand the CPU (hybrid_publish)
     nb = 1;
   } else {
     if (int(blockIdx.y) >= *n_tasks) return;
@@ -659,6 +665,47 @@ __global__ void __launch_bounds__(32 * kVecWarps)
   }
 }
 
+// The hybrid cold experts' NVFP4 pairs (hybrid.cu, weight-offload.md): a block a pair and kVecWarps warps of columns,
+// as k_moe_nvfp4_vec takes them.  In time: the CPU's raw sums (cpu_gate_up's, this kernel's order; __ldcv: host memory
+// the CPU wrote after this kernel's last visit read it), through SiTU as the fused vector kernel applies it.  Late:
+// the pair's columns by the vector kernel's own products from the expert's pages.  Either way the round's bits.
+template <bool FUSE_ACT>
+__global__ void __launch_bounds__(32 * kVecWarps) k_hybrid_finish_nvfp4(HybridFinish a) {
+  const HybridVisit& v = *a.visit;
+  const int q = int(blockIdx.y);
+  if (q >= v.count) return;
+  const int pair = v.pair[q], slot = v.slot[q];
+  constexpr int COLS = FUSE_ACT ? kVecRows / 2 : kVecRows;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int N_work = FUSE_ACT ? a.I : a.N;
+  const int c0 = (int(blockIdx.x) * kVecWarps + warp) * COLS;
+  if (c0 >= N_work) return;
+  float* orow = a.out + size_t(pair) * a.ld_out;
+  if (!v.late) {
+    const int col = c0 + lane;
+    if (lane >= COLS || col >= N_work) return;
+    const float* raw = a.box->out() + size_t(q) * a.box->ld_out;
+    if constexpr (FUSE_ACT)
+      orow[col] = situ_val(__ldcv(raw + col), __ldcv(raw + col + a.I), a.situ_beta, a.situ_linear_beta);
+    else
+      orow[col] = __ldcv(raw + col);
+    return;
+  }
+  const int pid[1] = {pair};
+  float acc[1][kVecRows];
+  nvfp4_vec_products<FUSE_ACT, false, 1>(a.xf, a.K, a.W, a.S, a.RS, a.N, a.I, a.K, a.top_k, slot, pid, 1, c0, acc);
+  if (lane != 0) return;
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    const int col = c0 + c;
+    if (col >= N_work) break;
+    if constexpr (FUSE_ACT)
+      orow[col] = situ_val(acc[0][2 * c], acc[0][2 * c + 1], a.situ_beta, a.situ_linear_beta);
+    else
+      orow[col] = acc[0][c];
+  }
+}
+
 // With no per-expert output scratch, keep one row's weighted sum in registers.
 __global__ void k_moe_nvfp4_vec_sum(const float* act, int ld, const uint8_t* Q, const uint8_t* S, const float* RS,
                                     const int* ids, const float* weights, int top_k, int H, int K,
@@ -686,12 +733,15 @@ __global__ void k_moe_nvfp4_vec_sum(const float* act, int ld, const uint8_t* Q, 
   }
 }
 
-// One arithmetic contract for both rounds and prefill: the tensor-core path (bf16 inputs, MMA at every width) by
-// default; option moe_vec=1 (KernelOptions::moe_vec) selects the F32 column-at-a-time vector kernels instead.
-// Measured on an RTX 5070 Ti (Inkling-2-Mini UD-IQ3_XXS, --ctx 4096, exact K/V): the vector kernels gave plain
-// decoding 1% more, but DSpark's rounds of 5 and 7 rows took 9-10% longer (decode -8% to -9% against the tensor-core
-// path) and prefill, split into 16-row chunks, lost 18-25%; the tensor-core path also keeps the greedy outputs of the
-// build before these kernels bit for bit.
+// The rounds' arithmetic contracts (moe_nvfp4_rounds_kind): by default the tensor-core path (bf16 inputs, MMA) at
+// every width.  With option moe_nvfp4_rounds=vec the rounds, and the prompt passes of 16 rows or fewer that compute as
+// rounds, take the F32 column-at-a-time vector kernels, an order a CPU reproduces bit for bit (the hybrid cold experts,
+// cpu_gate_up.h); longer prompt passes keep the tensor cores.  Option moe_vec=1 takes the vector kernels everywhere.
+// Measured (RTX 5070 Ti, Inkling-2-Mini NVFP4, 71 of 128 experts resident): vector rounds give the same KL against the
+// BF16 release (0.00228 against 0.00234) and decode within -4.6..+1.7% of the tensor-core ones in plain decoding, and
+// 9-12% slower on a cached chat turn at DSpark width 3, where they accepted fewer tokens a round on that text (2.63
+// against 2.87); on UD-IQ3_XXS (NVFP4 down) DSpark's rounds of 5 and 7 rows took 9-10% longer, and prompt passes split
+// into 16-row chunks lost 18-25% (so those stay on the tensor cores).
 
 // No-scratch fallback for NVFP4 moe_down (sc == nullptr): identical mma_bf16 span order + ew FMA order.
 template <int SPAN, int NW, int NT>
@@ -848,7 +898,7 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
   const int N_work = fuse_act ? I : W.N;
   const bool has_sc = sc && sc->tasks && sc->n_tasks && sc->pairs && W.n_experts <= sc->max_experts &&
                       top_k <= sc->max_top_k;
-  const bool vec = opts(L).moe_vec;
+  const bool vec = moe_nvfp4_vec(L, rows);
   bool a4 = false;
   const int capacity = has_sc ? nvfp4_chunk_rows(L, rows, top_k, K, size_t(K), sc, !fuse_act || W.N == 2 * I, &a4)
                               : rows;
@@ -954,7 +1004,7 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
   cudaStream_t st = L.st;
   const bool has_down = sc && sc->down_buf && sc->tasks && sc->n_tasks && sc->pairs &&
                         W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
-  const bool vec = !act_bf16 && opts(L).moe_vec;
+  const bool vec = !act_bf16 && moe_nvfp4_vec(L, rows);
   if (!vec && !has_down) {
     k_moe_nvfp4_down_serial<SPAN, 4, 2><<<dim3(ceil_div(H, 64), rows), 128, 0, st>>>(
         act, ld_act, W.q, W.s, W.rs, H, K, eidx, ew, top_k, out, ld_out, int(accumulate));
@@ -1443,12 +1493,12 @@ void moe_route(const float* logits, const float* bias, int rows, int n_experts, 
 }
 
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
-               cudaStream_t st) {
+               cudaStream_t st, bool exact) {
   if (rows <= 0 || I <= 0) return;
   for (int at = 0; at < rows;) {
     const int count = std::min(rows - at, kMaxGridY);
     k_situ_rows<<<dim3(ceil_div(I, 256), count), 256, 0, st>>>(gu + size_t(at) * ld_gu, ld_gu, I, beta, linear_beta,
-                                                               out + size_t(at) * ld_out, ld_out);
+                                                               out + size_t(at) * ld_out, ld_out, int(exact));
     at += count;
   }
 }
@@ -1529,17 +1579,28 @@ void moe_resident_ids(const int* ids, int* safe, int pairs, int hot, cudaStream_
   k_moe_resident_ids<<<ceil_div(pairs, 128), 128, 0, st>>>(ids, safe, pairs, hot);
 }
 
-// Cold output is published by the host before launch. Each slot retains its original FMA position.
+// Cold output is published by the host before launch, or (published) before the host's word holds `generation`: then
+// each block waits for it, and reads the host's rows uncached. Each slot retains its original FMA position.
 __global__ void k_moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident,
-                                 const float* weights, int top_k, int hidden, float* out, bool accumulate) {
+                                 const float* weights, int top_k, int hidden, float* out, bool accumulate,
+                                 const uint32_t* published, uint32_t generation) {
+  if (published) {
+    if (threadIdx.x == 0) {
+      ::cuda::atomic_ref<uint32_t, ::cuda::thread_scope_system> word(*const_cast<uint32_t*>(published));
+      while (word.load(::cuda::memory_order_acquire) != generation) __nanosleep(64);
+    }
+    __syncthreads();
+  }
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n >= hidden) return;
   const size_t row = blockIdx.y;
   float total = 0.f;
   for (int k = 0; k < top_k; ++k) {
     const size_t pair = row * top_k + k;
-    const float* source = ids[pair] >= resident ? cold : slots;
-    total = __fmaf_rn(weights[pair], source[pair * hidden + n], total);
+    const bool host = ids[pair] >= resident;
+    const float* source = host ? cold : slots;
+    const float v = host && published ? __ldcv(source + pair * hidden + n) : source[pair * hidden + n];
+    total = __fmaf_rn(weights[pair], v, total);
   }
   float& result = out[row * hidden + n];
   result = accumulate ? result + total : total;
@@ -1636,6 +1697,14 @@ void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st) 
 }
 
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st) {
+  if (dtype == FLYX_DT_NVFP4) {
+    if (a.act_bf16 || !a.xf || !a.W || !a.S) throw std::logic_error("hybrid_finish: NVFP4 takes float32 rows");
+    if (pairs <= 0) return;
+    const dim3 grid(ceil_div(fuse_act ? a.I : a.N, kVecWarps * (fuse_act ? kVecRows / 2 : kVecRows)), pairs);
+    if (fuse_act) k_hybrid_finish_nvfp4<true><<<grid, 32 * kVecWarps, 0, st>>>(a);
+    else k_hybrid_finish_nvfp4<false><<<grid, 32 * kVecWarps, 0, st>>>(a);
+    return;
+  }
   blocks_init();
   const MoeBlockOps* ops = moe_block_ops(dtype);
   if (!ops || !ops->hybrid_finish) throw std::logic_error("hybrid_finish: a block type the CPU does not compute");
@@ -1647,13 +1716,14 @@ void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int 
 }
 
 void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident, const float* weights,
-                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st) {
+                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st,
+                    const uint32_t* published, uint32_t generation) {
   for (int at = 0; at < rows;) {
     const int count = std::min(rows-at, kMaxGridY);
     const size_t first = size_t(at)*top_k;
     k_moe_sum_mapped<<<dim3(ceil_div(hidden, 256), count), 256, 0, st>>>(
         slots + first*hidden, cold + first*hidden, ids + first, resident, weights + first, top_k, hidden,
-        out + size_t(at)*hidden, accumulate);
+        out + size_t(at)*hidden, accumulate, published, generation);
     at += count;
   }
 }
@@ -1682,8 +1752,43 @@ bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScrat
   return sums_ok && sc->q8_a && sc->q8_d && sc->stage_elems >= size_t(rows) * K;
 }
 
+ExpertMat nvfp4_q8_view(const ExpertMat& W) {
+  if (W.packed() || !W.q || !W.s) return W;
+  ExpertMat v;
+  v.n_experts = W.n_experts;
+  v.N = W.N;
+  v.rs = W.rs;
+  v.blk.data = W.q;
+  v.blk.scales = reinterpret_cast<const uint16_t*>(W.s);
+  v.blk.dtype = FLYX_DT_GGML_NVFP4;
+  v.blk.rows = W.n_experts * W.N;
+  v.blk.q8 = true;
+  return v;
+}
+
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
+  if (!W.packed() && W.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8)
+    return moe_round_q8(nvfp4_q8_view(W), rows, top_k, K, sc);
+  return moe_round_q8(W, rows, top_k, K, sc);
+}
+
+int moe_nvfp4_rounds_kind(const Launch& L, int rows) {
+  if (opts(L).moe_vec) return kNvfp4RoundsVec;
+  const int pass = L.pass_rows > 0 ? L.pass_rows : rows;
+  return L.round_rows || pass <= FLYX_MAX_ROWS ? nvfp4_rounds_of(opts(L)) : kNvfp4RoundsMma;
+}
+
+bool moe_nvfp4_vec(const Launch& L, int rows) { return moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsVec; }
+
+bool moe_situ_exact(const Launch& L, int rows, const ExpertMat& W) {
+  const int pass = L.pass_rows > 0 ? L.pass_rows : rows;
+  const bool q8 = W.packed() ? W.blk.q8 : W.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8;
+  return q8 && opts(L).moe_situ == kSituExact && (L.round_rows || pass <= FLYX_MAX_ROWS);
+}
+
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
-  return !opts(L).moe_vec && !W.packed() && W.q && K > 0 && K % 64 == 0 && moe_round_scratch(W, rows, top_k, sc) &&
+  return moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsMma && !W.packed() && W.q && K > 0 && K % 64 == 0 &&
+         moe_round_scratch(W, rows, top_k, sc) &&
          sc->down_buf && sc->bf16_a && sc->stage_elems >= size_t(rows) * top_k * K;
 }
 
@@ -1692,13 +1797,16 @@ void check_bank(BankRange bank, const ExpertMat& weights, int rows, int k, const
   if (bank.first < 0 && bank.count == 0) return;
   if (bank.first < 0 || bank.count != weights.n_experts || rows < 2 || !sc || !sc->tasks || !sc->pairs ||
       !sc->n_tasks || rows > sc->chunk_rows || k > sc->max_top_k || bank.count > sc->max_experts ||
-      (weights.q && opts(L).moe_vec && rows > FLYX_MAX_ROWS))
+      (weights.q && moe_nvfp4_vec(L, rows) && rows > FLYX_MAX_ROWS))
     throw std::runtime_error("MoE bank requires grouped projection scratch for the entire tile");
 }
 
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
                      const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank) {
+  if (!W.packed() && W.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8)
+    return moe_bank_gate_up(x, ldx, nvfp4_q8_view(W), eidx, rows, top_k, I, K, situ_beta, situ_linear_beta, fuse_act,
+                            out, ld_out, sc, L, q8_ready, act_bf16, bank);
   check_bank(bank, W, rows, top_k, sc, L);
   const int first = bank.first;
   cudaStream_t st = L.st;
@@ -1726,7 +1834,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       const int M = rc * top_k;
       // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
       // rows: separately stored gate and up (Qwen4Exp) take it unfused.
-      const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, mmq) : 0;
+      const int mma = can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass, rc, M, W.n_experts, mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma) && has_sc) {
         const int bm = mma ? mma : 4;
@@ -1735,7 +1843,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
         grouped = rc == rows ? bm : 0;
       }
       ops->gu(xc, ldx, W, ec, rc, top_k, I, K, situ_beta, situ_linear_beta, fuse_act, oc, ld_out, sc, mt, mma,
-              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), st, act_bf16);
+              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), st, act_bf16, moe_situ_exact(L, rows, W));
     }
     return grouped;
   }
@@ -1784,6 +1892,9 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch) {
+  if (!W.packed() && W.q && !act_bf16 && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8)
+    return moe_bank_down(act, ld_act, nvfp4_q8_view(W), eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L,
+                         nullptr, grouped, dispatch);
   check_bank(dispatch.range, W, rows, top_k, sc, L);
   const int first = dispatch.range.first;
   if ((dispatch.defer_reduce || first >= 0) && (!sc || !sc->down_buf))
@@ -1809,7 +1920,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       const int M = rc * top_k;
       const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->q8_capacity() >= size_t(M) * size_t(K);
       if (can_q8) moe_stage_q8(ac, ld_act, K, M, *sc, ops->mins, st);
-      const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
+      const int mma = can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma) && has_sc) {
         const int bm = mma ? mma : 4;

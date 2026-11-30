@@ -17,7 +17,8 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     const auto& resident = down ? f.down : f.gate_up;
     const ColdMatrix& cold = down ? *f.cold_down : *f.cold_gu;
     auto launch = [&](const ExpertMat& mat, int first) {
-      const int capacity = opts(L).moe_vec && mat.q ? std::min(scratch.chunk_rows, FLYX_MAX_ROWS) : scratch.chunk_rows;
+      const int capacity =
+          mat.q && moe_nvfp4_vec(L, ps.rows) ? std::min(scratch.chunk_rows, FLYX_MAX_ROWS) : scratch.chunk_rows;
       for (int base = 0; base < ps.rows;) {
         int rows = std::min(ps.rows - base, capacity);
         // Filtered grouping needs at least two rows. Give the final tile two when the tail would be a singleton.
@@ -64,7 +65,8 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
       first += n;
     }
     if (!down && !fused)
-      situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st);
+      situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st,
+                moe_situ_exact(L, ps.rows, f.gate_up));
   }
   moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st);
 }
@@ -81,7 +83,11 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
   const auto& b = ps.v.b;
   int H = f.hidden, I = f.inter, K = f.top_k;
   if (ps.rows > INT_MAX / K) throw std::runtime_error("MoE pass exceeds routed pair index range");
-  const bool vec = opts(L).moe_vec;
+  // With expert_cpu_kernels=0, the cold NVFP4 dots' inputs rounded as the GPU's rounds round them: float32 where those
+  // take the vector kernels (moe_nvfp4_rounds=vec; moe_vec), else bf16 as the tensor cores take them (by default
+  // they are ggml's Q8_0 blocks: ColdMatrix::quantize).  The CPU computes only rounds and the passes that compute as
+  // rounds; longer prompt passes stage their cold experts to the GPU.
+  const bool vec = nvfp4_rounds_of(opts(L)) == kNvfp4RoundsVec;
   // One sequence orders successive visits on its own stream. Fence the former owner when ownership changes.
   if (ws.owner_sequence != ps.s || ws.owner != L.st) {
     if (ws.owner_sequence) CK(cudaEventRecord(ws.ready, ws.owner));
@@ -103,6 +109,9 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
     const bool direct = mapped_chunk && ws.mapped_ids && ws.mapped_input && ps.rows * K <= 128;
     const bool ticketed = direct && ws.mapped_ticket;
     const auto generation = ticketed ? ++ws.next_ticket : 0;
+    // expert_cpu_handoff: the sum is queued now and waits on the GPU for the host's word (not with profile timing,
+    // whose events sit between the parts).
+    const bool queued = ticketed && ws.mapped_published && ws.mapped_output && !t;
     if (placement != ws.placements.end() || stage) {
       auto* map = placement == ws.placements.end() ? nullptr : &placement->second;
       moe_place_ids(b.moe_idx, ps.rows * K, f.n_experts, map ? map->slots : nullptr,
@@ -127,13 +136,15 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
       float* input = b.h + size_t(base) * H;
       auto start = ws.stats.verbose || t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       HostHandoff handoff(L.st, ws.handoff, ids, ws.ids, size_t(rows) * K, input, ws.input, size_t(rows) * H, direct,
-                          ticketed ? ws.ticket : nullptr, generation);
+                          ticketed ? ws.ticket : nullptr, generation, queued);
       if (t) CK(cudaEventRecord(ws.timer[0], L.st));
       if (f.gate_up.n_experts) {
         if (!mapped_chunk) moe_resident_ids(ids, ws.resident_ids, rows * K, f.gate_up.n_experts, L.st);
         moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
                     fused ? b.moe_act : b.moe_gu, fused ? I : 2 * I, sc, L);
-        if (!fused) situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, rows * K, L.st);
+        if (!fused)
+          situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, rows * K, L.st,
+                    moe_situ_exact(L, ps.rows, f.gate_up));
         // One down projection per pair. The scratch holds chunk_rows * max_top_k pairs and all their input rows.
         MoeScratch pairs{};
         if (sc) {
@@ -147,6 +158,10 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
         moe_down(b.moe_act, I, f.down, ws.resident_ids, ws.ones, rows * K, 1, H, I, ws.gpu_slots, H, false,
                  sc ? &pairs : nullptr, by_pass);
       }
+      // With no cold pair the mapped sum reads every slot from the device: moe_sum_slots' FMAs in its order.
+      if (queued)
+        moe_sum_mapped(ws.gpu_slots, ws.mapped_output, ids, f.cold_gu->first, b.moe_w + size_t(base) * K, rows, K, H,
+                       out + size_t(base) * H, accumulate, L.st, ws.mapped_published, generation);
       if (t) CK(cudaEventRecord(ws.timer[1], L.st));
       handoff.wait();
       if (ws.stats.verbose || t) {
@@ -182,8 +197,7 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
           const int row = slot / K;
           if (row != last_row) {
             if (f.cold_gu->quant_dot)
-              prepare_cold_q8(ws.input + size_t(row) * H, ws.gu_q8.data() + size_t(row) * (H / 32), H,
-                              f.cold_gu->max_isa);
+              f.cold_gu->quantize(ws.input + size_t(row) * H, ws.gu_q8.data() + size_t(row) * (H / 32));
             else
               f.cold_gu->prepare(ws.input + size_t(row) * H, vec);
           }
@@ -197,16 +211,23 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
           if (!i || ws.ids[ws.cold[i]] != ws.ids[ws.cold[i - 1]]) starts[groups++] = i;
         starts[groups] = int(ws.cold.size());
         const ColdMatrix::Groups group{ws.ids, ws.cold.data(), starts.data(), groups, K};
-        f.cold_gu->project(ws.pool, group, true, f.situ_beta, f.situ_linear_beta, ws.input, ws.gu_q8.data(),
-                           ws.act.data());
-        for (int slot : ws.cold) {
+        auto prepare_down = [&](int slot) {
           float* x = ws.act.data() + size_t(slot) * I;
           if (f.cold_down->quant_dot)
-            prepare_cold_q8(x, ws.down_q8.data() + size_t(slot) * (I / 32), I, f.cold_down->max_isa);
+            f.cold_down->quantize(x, ws.down_q8.data() + size_t(slot) * (I / 32));
           else
             f.cold_down->prepare(x, vec);
+        };
+        if (ws.cold_pool) {
+          cold_visit(*ws.cold_pool, {f.cold_gu.get(), f.cold_down.get(), group, f.situ_beta, f.situ_linear_beta,
+                                     ws.input, ws.gu_q8.data(), ws.act.data(), ws.down_q8.data(), ws.cpu_slots,
+                                     prepare_down});
+        } else {
+          f.cold_gu->project(ws.pool, group, true, f.situ_beta, f.situ_linear_beta, ws.input, ws.gu_q8.data(),
+                             ws.act.data());
+          for (int slot : ws.cold) prepare_down(slot);
+          f.cold_down->project(ws.pool, group, false, 0.f, 0.f, ws.act.data(), ws.down_q8.data(), ws.cpu_slots);
         }
-        f.cold_down->project(ws.pool, group, false, 0.f, 0.f, ws.act.data(), ws.down_q8.data(), ws.cpu_slots);
         if (rows > 1) std::sort(ws.cold.begin(), ws.cold.end());
         if (ws.stats.verbose || t) {
           const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -232,7 +253,9 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
         }
       }
       if (t) CK(cudaEventRecord(ws.timer[3], L.st));
-      if (ws.mapped_output && !ws.cold.empty())
+      if (queued)
+        std::atomic_ref<uint32_t>(*ws.published).store(generation, std::memory_order_release);
+      else if (ws.mapped_output && !ws.cold.empty())
         moe_sum_mapped(ws.gpu_slots, ws.mapped_output, ids, f.cold_gu->first, b.moe_w + size_t(base) * K, rows, K, H,
                        out + size_t(base) * H, accumulate, L.st);
       else
@@ -251,6 +274,8 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
       }
     }
   } catch (...) {
+    // A queued sum waits for its word: release it (its values no longer matter) before waiting for the stream.
+    if (ws.published) std::atomic_ref<uint32_t>(*ws.published).store(ws.next_ticket, std::memory_order_release);
     if (ws.staging.stream()) cudaStreamSynchronize(ws.staging.stream());
     cudaStreamSynchronize(L.st);  // any queued DMA must end before a second session can own the staging buffers
     throw;

@@ -22,6 +22,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
 #include "backends/cuda/kernels/gemm_internal.h"
+#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 
 namespace flyx::cuda {
@@ -41,6 +42,10 @@ __device__ __forceinline__ float moe_situ(float g, float u, float beta, float li
     return act * lin;
   }
   return silu(g) * u;
+}
+// The rounds' activation: moe_situ, or with moe_situ=exact the sequence of rounded operations a CPU reproduces.
+__device__ __forceinline__ float moe_situ(float g, float u, float beta, float linear_beta, bool exact) {
+  return exact ? situ_exact::situ(g, u, beta, linear_beta) : moe_situ(g, u, beta, linear_beta);
 }
 
 __device__ __forceinline__ float moe_a16h_scale(float m) {
@@ -64,7 +69,8 @@ __device__ __forceinline__ void moe_dp4a_tile(
     const Tables& T, const Local& local, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
     const float* __restrict__ q8_s, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
     const float* __restrict__ RS, int N_exp, int I_or_H, int K, int e, int nb, const int* s_pids, const int* s_rids,
-    float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16) {
+    float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16,
+    bool exact_situ) {
   static constexpr int GROUPS = F::kValues / 32, SUB = F::kSub;
   static constexpr bool MINS = F::kFlatRun != 0;
   static constexpr int NC = FUSE_ACT ? 2 * C : C;
@@ -187,7 +193,7 @@ __device__ __forceinline__ void moe_dp4a_tile(
       if constexpr (FUSE_ACT) {
         const float u = warp_tree_sum(acc[b][C + c]) * rs;
         if (lane == 0 && col0 + c < N_work) {
-          const float v = moe_situ(g, u, situ_beta, situ_linear_beta);
+          const float v = moe_situ(g, u, situ_beta, situ_linear_beta, exact_situ);
           if (act_bf16) act_bf16[out_row + col0 + c] = __float2bfloat16_rn(v);
           else out[out_row + col0 + c] = v;
         }
@@ -205,7 +211,8 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps)
                          const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
                          const int* __restrict__ eidx, const MoeTask* __restrict__ tasks,
                          const int* __restrict__ n_tasks, const int* __restrict__ pairs, int top_k, float situ_beta,
-                         float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16) {
+                         float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16,
+                         int exact_situ) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!moe_dp4a_kernel_active<F, CFG, FUSE_ACT, DIRECT_R1>(__CUDA_ARCH__ / 10)) {
     __trap();
@@ -252,12 +259,14 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps)
   if constexpr (EXPLICIT_CONFIG && !DIRECT_R1) {
     if (nb == 1) {
       moe_dp4a_tile<F, FUSE_ACT, C, U, 1>(T, local, q8_a, q8_d, q8_s, W, D, RS, N_exp, I_or_H, K, e, 1,
-                                          s_pids, s_rids, situ_beta, situ_linear_beta, out, ld_out, act_bf16);
+                                          s_pids, s_rids, situ_beta, situ_linear_beta, out, ld_out, act_bf16,
+                                          exact_situ != 0);
       return;
     }
   }
   moe_dp4a_tile<F, FUSE_ACT, C, U, BT>(T, local, q8_a, q8_d, q8_s, W, D, RS, N_exp, I_or_H, K, e, nb,
-                                       s_pids, s_rids, situ_beta, situ_linear_beta, out, ld_out, act_bf16);
+                                       s_pids, s_rids, situ_beta, situ_linear_beta, out, ld_out, act_bf16,
+                                       exact_situ != 0);
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
@@ -283,7 +292,7 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
                         const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
                         const MoeTask* __restrict__ tasks, const int* __restrict__ n_tasks,
                         const int* __restrict__ pairs, int top_k, float situ_beta, float situ_linear_beta,
-                        float* __restrict__ out, int ld_out) {
+                        float* __restrict__ out, int ld_out, int exact_situ) {
   pdl_trigger();
   using S = MoeMmaSmem<F, CT>;
   static constexpr int GROUPS = F::kValues / 32, BPW = 8 / GROUPS, SUB = F::kSub;
@@ -508,7 +517,7 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
           const float vu = ((sm.tree[ct][0][lane][e4] + sm.tree[ct][1][lane][e4]) +
                             (sm.tree[ct][2][lane][e4] + sm.tree[ct][3][lane][e4])) *
                            rs;
-          out[size_t(sm.pids[r]) * ld_out + col] = moe_situ(vg[e4], vu, situ_beta, situ_linear_beta);
+          out[size_t(sm.pids[r]) * ld_out + col] = moe_situ(vg[e4], vu, situ_beta, situ_linear_beta, exact_situ != 0);
         }
       }
     }
@@ -842,7 +851,7 @@ __global__ void __launch_bounds__(128)
 
 template <class F, bool FUSE_ACT, bool IS_DOWN>
 void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, float situ_beta, float situ_linear_beta,
-                   float* out, int ld_out, const MoeScratch* sc, int max_tiles, cudaStream_t st) {
+                   float* out, int ld_out, const MoeScratch* sc, int max_tiles, cudaStream_t st, bool exact_situ = false) {
   constexpr size_t smem = sizeof(MoeMmaSmem<F, kMoeMmaCT>);
   static const bool ready = set_dynamic_smem(k_moe_blocks_q8_mma<F, FUSE_ACT, IS_DOWN, kMoeMmaCT>, smem);
   (void)ready;
@@ -850,7 +859,7 @@ void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, float situ_
   const dim3 grid(ceil_div(N_work, 8 * kMoeMmaCT), max_tiles);
   k_moe_blocks_q8_mma<F, FUSE_ACT, IS_DOWN, kMoeMmaCT><<<grid, 32 * kMoeMmaTileWarps * kMoeMmaCT, smem, st>>>(
       block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,
-      sc->n_tasks, sc->pairs, top_k, situ_beta, situ_linear_beta, out, ld_out);
+      sc->n_tasks, sc->pairs, top_k, situ_beta, situ_linear_beta, out, ld_out, int(exact_situ));
 }
 
 // ---- Prompt passes of more than 16 rows: 64-row tiles (moe_mmq) -------------------------------------------------
@@ -1139,7 +1148,7 @@ struct MoeDp4aTile {
 template <class F, bool FUSE_ACT, bool IS_DOWN>
 void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, int K, const int* eidx, int rows,
                     int top_k, float situ_beta, float situ_linear_beta, float* out, int ld_out, const MoeScratch* sc,
-                    int max_tiles, cudaStream_t st, bf16* act_bf16) {
+                    int max_tiles, cudaStream_t st, bf16* act_bf16, bool exact_situ = false) {
   const int N_exp = IS_DOWN ? I_or_H : W.N;
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
   auto run = [&](auto tile, auto direct) {
@@ -1155,7 +1164,7 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
       k_moe_blocks_q8_dp4a<F, FUSE_ACT, IS_DOWN, DIRECT_R1, CFG, C, U, EXPLICIT_CONFIG>
           <<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs,
                                                 N_exp, I_or_H, K, eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k,
-                                                situ_beta, situ_linear_beta, out, ld_out, act_bf16);
+                                                situ_beta, situ_linear_beta, out, ld_out, act_bf16, int(exact_situ));
       return true;
     } else {
       return false;
@@ -1178,7 +1187,8 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
 template <class F>
 void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                    float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
-                   const MoeScratch* sc, int max_tiles, int mma, int dp4a, cudaStream_t st, bf16* act_bf16) {
+                   const MoeScratch* sc, int max_tiles, int mma, int dp4a, cudaStream_t st, bf16* act_bf16,
+                   bool exact_situ) {
   const Tables T = block_tables();
   const int N_work = fuse_act ? I : W.N;
   const bool has_q8 = W.blk.q8 && sc && sc->q8_a && sc->q8_capacity() >= size_t(rows) * size_t(K);
@@ -1196,12 +1206,13 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
         throw std::runtime_error("moe_gate_up: no prompt kernel for this block type");
     } else if (rows > 1 && mma) {
       if (fuse_act)
-        launch_mma_q8<F, true, false>(W, I, K, top_k, situ_beta, situ_linear_beta, out, ld_out, sc, max_tiles, st);
+        launch_mma_q8<F, true, false>(W, I, K, top_k, situ_beta, situ_linear_beta, out, ld_out, sc, max_tiles, st,
+                                      exact_situ);
       else
         launch_mma_q8<F, false, false>(W, I, K, top_k, situ_beta, situ_linear_beta, out, ld_out, sc, max_tiles, st);
     } else if (fuse_act) {
       launch_dp4a_q8<F, true, false>(dp4a, T, W, I, K, eidx, rows, top_k, situ_beta, situ_linear_beta, out, ld_out,
-                                      sc, max_tiles, st, act_bf16);
+                                      sc, max_tiles, st, act_bf16, exact_situ);
     } else {
       launch_dp4a_q8<F, false, false>(dp4a, T, W, I, K, eidx, rows, top_k, situ_beta, situ_linear_beta, out, ld_out,
                                        sc, max_tiles, st, nullptr);
@@ -1294,7 +1305,8 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
     const float* raw = a.box->out() + size_t(q) * a.box->ld_out;
     const size_t at = size_t(pair) * a.ld_out + col;
     if constexpr (FUSE_ACT) {
-      const float value = moe_situ(__ldcv(raw + col), __ldcv(raw + col + a.I), a.situ_beta, a.situ_linear_beta);
+      const float value =
+          moe_situ(__ldcv(raw + col), __ldcv(raw + col + a.I), a.situ_beta, a.situ_linear_beta, a.exact_situ);
       if (a.act_bf16) a.act_bf16[at] = __float2bfloat16_rn(value);
       else a.out[at] = value;
     } else {
@@ -1311,7 +1323,8 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
   }
   __syncthreads();
   moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, a.W, a.D, a.RS, a.N, a.I, a.K, slot, 1, s_pid,
-                                      s_rid, a.situ_beta, a.situ_linear_beta, a.out, a.ld_out, a.act_bf16);
+                                      s_rid, a.situ_beta, a.situ_linear_beta, a.out, a.ld_out, a.act_bf16,
+                                      a.exact_situ);
 }
 
 template <class F>
