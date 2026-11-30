@@ -40,8 +40,9 @@
 # stays on the GPU, and whether flyx dropped the drafter or kept it with 4-bit layers to fit are read from its log.
 # Speed is the speed phase's: a short prompt decodes the same whatever context is reserved. The GPU must be at least
 # the largest card, the machine's free RAM at least half the largest RAM size; a larger GPU does not model the runtime
-# flyx takes on a smaller one, so the card table's loads are each card's own (README step 6). table offers two tiers per card, ranked
-# at RANK_RAM: the best KL that gets MIN_CTX tokens, and the best KL that gets the model's own context.
+# flyx takes on a smaller one, so the card table's loads are each card's own (README step 6). table offers two tiers
+# per card, ranked at RANK_RAM: the best KL that gets MIN_CTX tokens, and the best KL that gets the model's own
+# context.
 #
 # speed and kl may run on two machines (an unquantized 27B is 55 GB, more than most timing GPUs hold): copy both
 # machines' $OUT into one directory (speed/, sizes.tsv, mismatches.txt, kl/) and run the table phase there.
@@ -270,7 +271,8 @@ pack() {
   if [ ${#named[@]} -gt 0 ]; then
     # written whole or not at all: a refused configuration leaves an earlier pack's JSON as it was
     python3 "$HERE/tiers_table.py" --recommended "$OUT" "$tier" "${named[@]}" -- "${DRAFTERS[@]}" \
-      > "$dir/$tier.json.tmp" && mv "$dir/$tier.json.tmp" "$dir/$tier.json" || { rm -f "$dir/$tier.json.tmp"; return 1; }
+      > "$dir/$tier.json.tmp" && mv "$dir/$tier.json.tmp" "$dir/$tier.json" ||
+      { rm -f "$dir/$tier.json.tmp"; return 1; }
     rec=(--recommended "$dir/$tier.json")
   fi
   if ! "$BIN/flyx" pack "$path" "${files[@]}" "${rec[@]}" -o "$packed" \
