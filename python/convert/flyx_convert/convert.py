@@ -1,5 +1,5 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""HuggingFace Qwen3.5 (+ optional DFlash2 or DSpine drafter), Qwen3 or Llama (+ optional DV) -> one .flyx file.
+"""HuggingFace Qwen3.5 / Qwen3.8 or Qwen3 (+ optional drafter), Llama (+ optional DV) or Gemma 4 -> one .flyx file.
 
     python -m flyx_convert --model Qwen3.5-4B/ --draft Qwen3.5-4B-DFlash2/ -o qwen35-4b.flyx
     python -m flyx_convert --draft Qwen3.8-27B-DFlash2/ -o qwen38-27b-dflash2.flyx   # a drafter file
@@ -8,6 +8,7 @@
     python -m flyx_convert --model MiniCPM5-1B/ -o minicpm5-1b.flyx                     # Llama, no drafter
     python -m flyx_convert --model MiniCPM5-1B/ --dv minicpm5-dv/ -o minicpm5-1b-dv-res2.flyx  # Llama with DV
     python -m flyx_convert --model MiniCPM5-1B/ --lora minicpm5-vlora/ -o minicpm5-1b-vlora.flyx  # its V-LoRA
+    python -m flyx_convert --model gemma-4-31B-it/ -o gemma-4-31b-it.flyx               # Gemma 4, no drafter
 
 A drafter file holds a drafter (DFlash2, DSpine: dspine.py, or EAGLE-4: eagle4.py) alone: the engine takes
 it beside a model of any format, a GGUF included (--drafter-file).
@@ -22,6 +23,12 @@ Qwen3 (dense) and Llama (MiniCPM5: Llama's layers without q/k norms) convert
 the same way; Qwen3's Qwen2 pre-tokenizer split, Qwen3.5's and
 MiniCPM5's (numbers in groups of three first) are supported
 (tokenizer_export.py).
+
+Gemma 4 (dense, 26B-A4B with its experts in BF16, E2B and E4B; BF16, or
+NVIDIA's ModelOpt NVFP4 checkpoints) converts alone, its SentencePiece
+tokenizer with it: its assistant is read from its own directory beside the
+file (--drafter-file), and a drafter, DV or V-LoRA written into it is refused.
+gpt-oss runs from llama.cpp's GGUF files, which need no conversion.
 
 Weights are copied as stored (BF16 stays BF16).  Tensor names become the
 engine's canonical names; the only data change is a row reorder of the
@@ -879,10 +886,12 @@ def _check_draft(d, seen):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="flyx_convert", description=__doc__.splitlines()[0])
-    ap.add_argument("--model", help="HuggingFace Qwen3.5, Qwen3 or Llama (MiniCPM5) directory (without it: --draft "
-                                    "alone, a drafter file for --drafter-file)")
+    ap.add_argument("--model", help="HuggingFace Qwen3.5 / Qwen3.8, Qwen3, Llama (MiniCPM5) or Gemma 4 (dense, "
+                                    "26B-A4B, E2B, E4B) directory (without it: --draft alone, a drafter file for "
+                                    "--drafter-file)")
     ap.add_argument("--draft", help="drafter directory: DFlash2 (speculators' or z-lab's), DFlash, DSpark, DSpine or "
-                                    "EAGLE-4 (optional)")
+                                    "EAGLE-4 (optional; not beside Gemma 4, whose assistant goes beside the file: "
+                                    "--drafter-file)")
     ap.add_argument("--dv", help="DV drafter directory, as python/convert/export_dv.py writes it (optional; Llama), "
                                  "with the V-LoRA it holds")
     ap.add_argument("--lora", help="a V-LoRA alone: the directory export_dv.py --vlora writes (optional; Llama, Qwen3)")

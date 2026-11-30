@@ -118,7 +118,7 @@ Windowed DFlash2 layers keep FP16 context keys and values in a ring even beside 
 
 ## 4. Making `.flyx` Files
 
-GGUF files run directly without conversion. A GGUF can be packed with its drafters into one `.flyx` file ([below](#packing-a-gguf-with-its-drafters)). Convert HF Safetensors (BF16 or ModelOpt NVFP4) or standalone DFlash2 / DFlash / DSpark / DSpine checkpoints to `.flyx` using `python/convert`:
+GGUF files run directly without conversion (gpt-oss, Inkling-2 and Qwen4Exp run from GGUF alone). A GGUF can be packed with its drafters into one `.flyx` file ([below](#packing-a-gguf-with-its-drafters)). Convert HF Safetensors (BF16 or ModelOpt NVFP4) of Qwen3.5 / Qwen3.8, Qwen3, Llama or Gemma 4, or standalone DFlash2 / DFlash / DSpark / DSpine / EAGLE-4 checkpoints, to `.flyx` using `python/convert`:
 
 ```sh
 # Target + DFlash2 combined into one .flyx (BF16 or ModelOpt NVFP4)
@@ -151,6 +151,14 @@ PYTHONPATH=python/convert python -m flyx_convert \
 hf download tencent/Qwen3.8-27B-DSpine-b16 --local-dir ~/models/Qwen3.8-27B-DSpine-b16
 PYTHONPATH=python/convert python -m flyx_convert \
     --draft ~/models/Qwen3.8-27B-DSpine-b16 -o ~/models/qwen38-27b-dspine.flyx
+```
+
+```sh
+# Gemma 4 (dense, 26B-A4B with its experts in BF16, E2B, E4B; BF16 or NVIDIA's ModelOpt NVFP4): the model alone, its
+# assistant beside the file as its MTP drafter (--drafter-file), never written into it
+hf download google/gemma-4-31B-it --local-dir ~/models/gemma-4-31B-it
+PYTHONPATH=python/convert python -m flyx_convert --model ~/models/gemma-4-31B-it -o ~/models/gemma-4-31b-it.flyx
+flyx run ~/models/gemma-4-31b-it.flyx --drafter-file google/gemma-4-31B-it-assistant --chat -p "Hello"
 ```
 
 ```sh
