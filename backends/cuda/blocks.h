@@ -179,6 +179,8 @@ struct HeadBlock {
 // final-normed hidden in the ring.
 struct MtpBlock {
   int embed = -1, head = -1, attn = -1, mlp = -1;  // blocks it runs or reads
+  bool has_hc = false;
+  int hc_attn = -1, hc_ffn = -1, hc_head = -1;
   Norm norm_emb, norm_hidden, norm;
   Lin fc;                                          // [hidden, 2 * hidden]
 };

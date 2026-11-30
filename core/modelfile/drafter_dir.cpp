@@ -35,6 +35,7 @@ constexpr std::pair<std::string_view, std::string_view> kDrafterArchitectures[] 
     {"DFlash2DraftModel", "dflash2"},
     {"DFlashDraftModel", "dflash"},
     {"Qwen3DSparkModel", "dspark"},
+    {"DSparkDraftModel", "dspark"},
     {"DSpineDraftModel", "dspine"},
     {"LlamaForCausalLMEagle4", "eagle4"},
 };

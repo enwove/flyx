@@ -77,6 +77,7 @@ class DrafterRegistry {
 
   int target_layers_ = 0;
   bool explicit_post_norm_ = false;
+  bool hc_taps_ = false;
   struct BlockTaps {
     int block = -1;
     std::vector<int> taps;

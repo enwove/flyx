@@ -78,7 +78,9 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {
     if (t->norm_emb.offset != t->norm_hidden.offset || t->norm_emb.eps != t->norm_hidden.eps)
       return no("the MTP gather takes one offset and eps for its two norms");
-    if (m->states.ring_width != block<AttnBlock>(m, t->attn).hidden) return no("the MTP ring keeps one hidden vector per position");
+    const int ring_w = t->has_hc ? block<HcBlock>(m, t->hc_attn).streams * block<AttnBlock>(m, t->attn).hidden
+                                 : block<AttnBlock>(m, t->attn).hidden;
+    if (m->states.ring_width != ring_w) return no("the MTP ring keeps one hidden vector per position");
   } else if (const auto* d = std::get_if<DFlashBlock>(&blk)) {
     if (!attention_head_dim(d->hd) || d->sel_topk > kWalkMax || d->block < 2 || d->block > FLYX_MAX_ROWS ||
         (d->conv() && (d->conv_group < 1 || d->hidden % d->conv_group)) || d->nkv < 1 || d->nh % d->nkv)
@@ -210,9 +212,13 @@ const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err
              std::holds_alternative<MoeBlock>(*b) || std::holds_alternative<HcBlock>(*b) || std::holds_alternative<PleBlock>(*b);
       break;
     case FLYX_NODE_TAP: {
-      if (const auto* d = std::get_if<DFlashBlock>(b)) fits = n.arg0 >= 0 && n.arg0 < d->n_taps;
-      else if (const auto* ds = std::get_if<DSparkBlock>(b)) fits = n.arg0 >= 0 && n.arg0 < ds->n_taps;
-      else if (const auto* e = std::get_if<Eagle4Block>(b)) fits = n.arg0 >= 0 && n.arg0 < e->n_taps && !n.arg1;
+      const bool ok_flag = n.arg1 == 0 || n.arg1 == FLYX_TAP_NORMED ||
+                           (n.arg1 == FLYX_TAP_HC_MEAN && m->need.hc_streams > 0);
+      if (const auto* d = std::get_if<DFlashBlock>(b)) fits = ok_flag && n.arg0 >= 0 && n.arg0 < d->n_taps;
+      else if (const auto* ds = std::get_if<DSparkBlock>(b)) fits = ok_flag && n.arg0 >= 0 && n.arg0 < ds->n_taps;
+      else if (const auto* e = std::get_if<Eagle4Block>(b))
+        fits = (n.arg1 == 0 || (n.arg1 == FLYX_TAP_HC_MEAN && m->need.hc_streams > 0)) && n.arg0 >= 0 &&
+               n.arg0 < e->n_taps;
       break;
     }
     case FLYX_NODE_DRAFT:
@@ -244,8 +250,9 @@ bool fused_mtp_draft(const flyx_bmodel* m, const Block& blk) {
   const auto* t = std::get_if<MtpBlock>(&blk);
   if (!t) return false;
   const auto& a = block<AttnBlock>(m, t->attn);
-  const auto& f = block<MlpBlock>(m, t->mlp);
-  return a.hidden % 64 == 0 && f.hidden % 64 == 0 && f.inter % 64 == 0;
+  if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(t->mlp)]))
+    return a.hidden % 64 == 0 && f->hidden % 64 == 0 && f->inter % 64 == 0;
+  return std::holds_alternative<MoeBlock>(m->blocks[size_t(t->mlp)]) && a.hidden % 64 == 0;
 }
 bool fused_mtp_context(const flyx_bmodel* m, const Block& blk) {
   const auto* t = std::get_if<MtpBlock>(&blk);
@@ -507,15 +514,24 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         head_idx = ds.head;
         feats_off = ds.feats_offset;
       }
-      if (n.arg1 == FLYX_TAP_NORMED) {
+      if (n.arg1 == FLYX_TAP_HC_MEAN) {
+        tap_copy(rv.b.hc_wide, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st,
+                 s->m->need.hc_streams);
+      } else if (n.arg1 == FLYX_TAP_NORMED) {
         const auto& hb = block<HeadBlock>(s->m, head_idx);
-        if (residual16(ps))
-          rmsnorm(x16_of(rv), s->m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h, s->m->hidden, ps.rows,
-                  s->m->hidden, st);
-        else
-          rmsnorm(rv.b.x, s->m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h, s->m->hidden, ps.rows,
-                  s->m->hidden, st);
-        tap_copy(rv.b.h, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        if (hb.norm.w) {
+          if (residual16(ps))
+            rmsnorm(x16_of(rv), s->m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h, s->m->hidden, ps.rows,
+                    s->m->hidden, st);
+          else
+            rmsnorm(rv.b.x, s->m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h, s->m->hidden, ps.rows,
+                    s->m->hidden, st);
+          tap_copy(rv.b.h, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        } else if (residual16(ps)) {
+          tap_copy(x16_of(rv), s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        } else {
+          tap_copy(rv.b.x, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        }
       } else if (residual16(ps)) {
         tap_copy(x16_of(rv), s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
       } else {

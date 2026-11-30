@@ -24,13 +24,29 @@ struct TargetSpec {
   bool dspark_taps = false;        // architecture's programs give a DSpark drafter its taps: emit_pre_visit_taps()
                                    // before every layer and emit_post_norm_taps(); without them it drafts from
                                    // rows nothing wrote, so its file is refused
+  bool hc_taps = false;            // architecture carries multi-stream Hyper-Connection state across layers and
+                                   // taps the mean across streams (FLYX_TAP_HC_MEAN) on intermediate layers
 
   int padded_vocab() const { return vocab_padded > 0 ? vocab_padded : vocab; }
+};
+
+// Block handles returned by an architecture's MTP layer builder (MtpHooks::build_blocks).
+struct MtpLayerBlocks {
+  int attn = -1;
+  int mlp = -1;      // FLYX_BLOCK_MLP or FLYX_BLOCK_MOE
+  int embed = -1;    // -1 borrows target.embed
+  int head = -1;     // -1 borrows target.head
+  int hc_attn = -1;  // >= 0 when MtpHooks::has_hc
+  int hc_ffn = -1;   // >= 0 when MtpHooks::has_hc
+  int hc_head = -1;  // >= 0 when MtpHooks::has_hc
 };
 
 // Optional architecture callbacks for targets that can host an embedded or sidecar-GGUF MTP layer.
 struct MtpHooks {
   bool embedded = false;   // target model file itself contains an MTP layer
+  bool has_hc = false;     // MTP layer carries multi-stream HC state (streams * hidden ring width, hc_attn/ffn/head)
+  int streams = 1;         // Hyper-Connection stream count when has_hc is true
+  bool has_norm = true;    // false when hc_head replaces mtp.norm
   double norm_offset = 0.0;
   double eps = 1e-6;
   // Maps canonical MTP top-level names ("mtp.fc", "mtp.norm_emb", "mtp.norm_hidden", "mtp.norm")
@@ -38,6 +54,8 @@ struct MtpHooks {
   std::function<std::string(const std::string& canonical, int companion)> tensor_name;
   // Builds the MTP layer's attention and MLP blocks in Tables and returns {attn_block, mlp_block}.
   std::function<std::pair<int, int>(int companion)> build_layer;
+  // Generalized builder for architectures with HC / MoE / optional dedicated embed/head on MTP.
+  std::function<MtpLayerBlocks(int companion)> build_blocks;
 };
 
 }  // namespace flyx::models::drafters

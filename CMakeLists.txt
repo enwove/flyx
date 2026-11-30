@@ -219,7 +219,7 @@ add_library(flyx_models OBJECT models/model.cpp models/dv.cpp
             models/drafters/eagle4.cpp
             models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp
             models/qwen4exp/qwen4exp.cpp
-            models/vision/preprocess.cpp
+            models/vision/preprocess.cpp models/vision/qwen3vl.cpp
             models/formats/formats.cpp models/formats/pytext.cpp models/formats/calls.cpp
             models/formats/tags.cpp models/formats/grammar.cpp models/formats/qwen35.cpp models/formats/inkling2.cpp)
 target_include_directories(flyx_models PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include

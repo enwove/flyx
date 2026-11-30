@@ -1428,8 +1428,8 @@ void dspine_scores(const float* g, const float* sv, const float* bias, const flo
 constexpr int kDSpineMaxRank = (48 * 1024 / int(sizeof(float)) - FLYX_DSPINE_MAX_TOPK) / 8 * 8;
 void dspine_walk(const DevParams* P, const int* cand, const int* pick, int k, int width, const int* oracle,
                  int* drafts, cudaStream_t st);
-// Copy rows of x into feats at column block `slot` (taps).
-void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st);
+// Copy rows of x into feats at column block `slot` (taps); streams > 1 averages `streams` HC streams of x [rows, streams, H].
+void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams = 1);
 void tap_copy(const bf16* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st);
 // Draft context K/V: kv rows [rows, layers * 2 * nkv * hd] = per layer [k | v]; k -> rmsnorm -> rope -> dK[layer][slot].
 // ring > 0: slot = pos % ring (sliding-window DFlash2 context ring; rotary still uses logical pos).
@@ -1557,9 +1557,11 @@ constexpr int kHring = 64;  // target hidden kept for the last kHring positions 
 // MTP input rows: cat[r] = [rmsnorm(E[tokens[r]]) * (offset + we) | rmsnorm(h_r) * (offset + wh)] with
 // h_0 = h0 if given, else hring[base - 1]; h_r = hn[r - 1] for r > 0 (base from P, PosSel).
 // emb (E null): the rows' embeddings already looked up, [rows, H] (embed_blocks).
+// streams > 1: HC mode writing rows * streams output rows of [norm_emb(e_r) | norm_hidden_c(h_{r,c})] starting at row_offset.
 void mtp_gather(const DevParams* P, int pos_sel, bool skip_if_noop, const float* h0, const float* hring,
                 const float* hn, int ldh, const int* tokens, const bf16* E, const float* emb, const float* we,
-                const float* wh, float offset, float eps, int H, int rows, float* cat, cudaStream_t st);
+                const float* wh, float offset, float eps, int H, int rows, float* cat, cudaStream_t st,
+                int streams = 1, int row_offset = 0);
 // hring[(base + r) % kHring] = hn[r] for the last kHring of `rows` rows.
 void hring_put(const DevParams* P, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int rows, float* hring,
                int H, cudaStream_t st);

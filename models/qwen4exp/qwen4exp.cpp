@@ -4,8 +4,11 @@
 #include <algorithm>
 #include <climits>
 #include <limits>
+#include <vector>
 
+#include "models/drafters/registry.h"
 #include "models/gguf.h"
+#include "models/vision/qwen3vl.h"
 
 namespace flyx::models::qwen4exp {
 namespace {
@@ -40,54 +43,67 @@ class Decoder final : public Model {
   void build(const ModelFile& file, const ModelOptions& options);
   std::vector<flyx_node> prefill_program() const override {
     auto p = trunk_;
+    drafters_reg_.emit_contexts(&p);
     p.push_back({FLYX_NODE_RUN, head_, 1, 0});
     return p;
   }
-  std::vector<flyx_node> round_program(int width, int, bool given) const override {
-    auto p = trunk_;
-    if (width) {
-      require(given, "a round with drafts requires supplied token IDs");
-      p.insert(p.begin(), {FLYX_NODE_GIVEN, -1, width, 0});
-    }
+  std::vector<flyx_node> round_program(int width, int d, bool given) const override {
+    std::vector<flyx_node> p;
+    if (width > 0)
+      p.push_back(given ? flyx_node{FLYX_NODE_GIVEN, -1, width, 0}
+                        : flyx_node{FLYX_NODE_DRAFT, drafters_.at(size_t(d)).block, width, 0});
+    p.insert(p.end(), trunk_.begin(), trunk_.end());
     p.push_back({FLYX_NODE_RUN, head_, 0, 0});
     p.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
     p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
+    drafters_reg_.emit_contexts(&p);
     return p;
   }
 
  private:
-  void run(const flyx_block& b) { trunk_.push_back({FLYX_NODE_RUN, tables_.block(b), 0, 0}); }
-  void hc(int phase, const std::string& prefix = "");
-  void gdn(const std::string& prefix);
-  void attention(const std::string& prefix, int ratio);
-  void moe(const std::string& prefix);
-  void ple(const std::string& prefix);
+  struct LayerBlocks {
+    int ple = -1;
+    int hc_attn_mix = -1;
+    int mixer = -1;
+    int hc_attn_scatter = -1;
+    int hc_ffn_mix = -1;
+    int moe = -1;
+    int hc_ffn_scatter = -1;
+  };
+  int hc_block(int phase, const std::string& prefix, int rank, double eps);
+  int gdn_block(const std::string& prefix);
+  int attn_block(const std::string& prefix, int ratio, bool draft, const GgufMeta& m, double eps);
+  int moe_block(const std::string& prefix, const GgufMeta& m);
+  int ple_block(const std::string& prefix);
   GgufMeta meta_;
-  int h_ = 0, streams_ = 0, rank_ = 0, wide_ = 0, vocab_ = 0, head_ = -1;
+  int h_ = 0, streams_ = 0, rank_ = 0, wide_ = 0, vocab_ = 0;
+  int embed_ = -1, head_ = -1;
   bool dense_only_ = false;
   double eps_ = 0;
   std::vector<uint64_t> multipliers_, offsets_, moduli_;
   std::vector<flyx_node> trunk_;
+  drafters::DrafterRegistry drafters_reg_;
 };
 
-void Decoder::hc(int phase, const std::string& prefix) {
+int Decoder::hc_block(int phase, const std::string& prefix, int rank, double eps) {
   flyx_block b{};
   b.kind = FLYX_BLOCK_HC;
   auto& c = b.hc;
   c.phase = phase;
   c.hidden = h_;
   c.streams = streams_;
-  c.rank = rank_;
+  c.rank = rank;
+  c.norm.w = c.down = c.up = c.inject = -1;
   if (phase == FLYX_HC_MIX || phase == FLYX_HC_COLLAPSE) {
-    c.norm = tables_.norm(prefix + "norm.weight", wide_, 0, eps_);
-    c.down = tables_.weight(prefix + "down.weight", {rank_, wide_});
-    c.up = tables_.weight(prefix + "up.weight", {wide_, rank_});
+    c.norm = tables_.norm(prefix + "norm.weight", wide_, 0, eps);
+    c.down = tables_.weight(prefix + "down.weight", {rank, wide_});
+    c.up = tables_.weight(prefix + "up.weight", {wide_, rank});
     c.inject = phase == FLYX_HC_MIX ? tables_.weight(prefix + "inject.weight", {streams_, wide_}) : -1;
   }
-  run(b);
+  return tables_.block(b);
 }
 
-void Decoder::gdn(const std::string& p) {
+int Decoder::gdn_block(const std::string& p) {
   flyx_block b{};
   b.kind = FLYX_BLOCK_GDN;
   auto& g = b.gdn;
@@ -121,24 +137,24 @@ void Decoder::gdn(const std::string& p) {
   st.conv = g.conv;
   st.head_order = g.head_order;
   g.state = tables_.state(st);
-  run(b);
+  return tables_.block(b);
 }
 
-void Decoder::attention(const std::string& p, int ratio) {
+int Decoder::attn_block(const std::string& p, int ratio, bool draft, const GgufMeta& m, double eps) {
   flyx_block b{};
   b.kind = FLYX_BLOCK_ATTN;
   auto& a = b.attn;
   a.body_only = 1;
   a.norm.w = -1;
   a.hidden = h_;
-  a.n_heads = meta_.count("attention.head_count");
-  a.n_kv = meta_.count("attention.head_count_kv");
-  a.head_dim = meta_.count("attention.key_length");
-  a.rot_dim = meta_.count("rope.dimension_count");
+  a.n_heads = m.count("attention.head_count");
+  a.n_kv = m.count("attention.head_count_kv");
+  a.head_dim = m.count("attention.key_length");
+  a.rot_dim = m.count("rope.dimension_count");
   require(!(a.rot_dim % 2) && a.rot_dim <= a.head_dim && a.n_heads % a.n_kv == 0 &&
-              a.head_dim == meta_.count("attention.value_length"),
+              a.head_dim == m.count("attention.value_length"),
           "inconsistent attention dimensions");
-  const auto sections = integers(meta_, "rope.dimension_sections", 4);
+  const auto sections = integers(m, "rope.dimension_sections", 4);
   for (int i = 0; i < 3; ++i) {
     require(sections[i] <= uint64_t(a.rot_dim / 2), "invalid RoPE section");
     a.mrope_section[i] = int(sections[i]);
@@ -146,43 +162,47 @@ void Decoder::attention(const std::string& p, int ratio) {
   require(sections[0] + sections[1] + sections[2] == uint64_t(a.rot_dim / 2) && sections[3] == 0,
           "invalid RoPE sections");
   a.mrope_interleaved = 1;
-  a.theta = meta_.real_or("rope.freq_base", 10000000);
+  a.theta = m.real_or("rope.freq_base", 10000000);
   a.gate = FLYX_GATE_PER_HEAD;
   const int q = product(a.n_heads, a.head_dim), kv = product(a.n_kv, a.head_dim);
   a.q = tables_.weight(p + "attn_q.weight", {product(2, q), h_});
   a.k = tables_.weight(p + "attn_k.weight", {kv, h_});
   a.v = tables_.weight(p + "attn_v.weight", {kv, h_});
   a.o = tables_.weight(p + "attn_output.weight", {h_, q});
-  a.q_norm = tables_.norm(p + "attn_q_norm.weight", a.head_dim, 0, eps_);
-  a.k_norm = tables_.norm(p + "attn_k_norm.weight", a.head_dim, 0, eps_);
+  a.q_norm = tables_.norm(p + "attn_q_norm.weight", a.head_dim, 0, eps);
+  a.k_norm = tables_.norm(p + "attn_k_norm.weight", a.head_dim, 0, eps);
   flyx_state st{};
   st.kind = FLYX_STATE_KV;
+  st.draft = draft ? 1 : 0;
   st.layers = 1;
   st.n_kv = a.n_kv;
   st.head_dim = a.head_dim;
   a.kv = tables_.state(st);
-  a.index_heads = meta_.count("attention.indexer.head_count");
-  a.index_kv_heads = 1;
-  a.index_dim = meta_.count("attention.indexer.key_length");
-  a.token_budget = meta_.count("attention.indexer.top_k");
-  require(a.index_dim >= a.rot_dim && (!ratio || (ratio >= 2 && a.token_budget % ratio == 0)),
-          "invalid indexer dimensions");
-  a.index_q = tables_.weight(p + "indexer.q_proj.weight", {product(a.index_heads, a.index_dim), h_});
-  a.index_k = tables_.weight(p + "indexer.k_proj.weight", {a.index_dim, h_});
-  a.index_q_norm = tables_.norm(p + "indexer.q_norm.weight", a.index_dim, 0, eps_);
-  a.index_k_norm = tables_.norm(p + "indexer.k_norm.weight", a.index_dim, 0, eps_);
-  if (ratio) {
-    a.has_indexer = 1;
-    a.group_size = ratio;
-    st.kind = FLYX_STATE_INDEXER;
-    st.n_kv = 1;
-    st.head_dim = a.index_dim;
-    a.index_state = tables_.state(st);
+  a.index_q = a.index_k = a.index_q_norm.w = a.index_k_norm.w = a.index_state = -1;
+  if (!draft) {
+    a.index_heads = m.count("attention.indexer.head_count");
+    a.index_kv_heads = 1;
+    a.index_dim = m.count("attention.indexer.key_length");
+    a.token_budget = m.count("attention.indexer.top_k");
+    require(a.index_dim >= a.rot_dim && (!ratio || (ratio >= 2 && a.token_budget % ratio == 0)),
+            "invalid indexer dimensions");
+    a.index_q = tables_.weight(p + "indexer.q_proj.weight", {product(a.index_heads, a.index_dim), h_});
+    a.index_k = tables_.weight(p + "indexer.k_proj.weight", {a.index_dim, h_});
+    a.index_q_norm = tables_.norm(p + "indexer.q_norm.weight", a.index_dim, 0, eps);
+    a.index_k_norm = tables_.norm(p + "indexer.k_norm.weight", a.index_dim, 0, eps);
+    if (ratio) {
+      a.has_indexer = 1;
+      a.group_size = ratio;
+      st.kind = FLYX_STATE_INDEXER;
+      st.n_kv = 1;
+      st.head_dim = a.index_dim;
+      a.index_state = tables_.state(st);
+    }
   }
-  run(b);
+  return tables_.block(b);
 }
 
-void Decoder::moe(const std::string& p) {
+int Decoder::moe_block(const std::string& p, const GgufMeta& m) {
   flyx_block b{};
   b.kind = FLYX_BLOCK_MOE;
   auto& f = b.moe;
@@ -190,9 +210,9 @@ void Decoder::moe(const std::string& p) {
   f.body_only = f.norm_weights = 1;
   f.norm.w = f.router_bias = f.res_query = f.post_conv = f.sconv = -1;
   f.route_scale = 1;
-  f.n_experts = meta_.count("expert_count");
-  f.top_k = meta_.count("expert_used_count");
-  f.inter = meta_.count("expert_feed_forward_length");
+  f.n_experts = m.count("expert_count");
+  f.top_k = m.count("expert_used_count");
+  f.inter = m.count("expert_feed_forward_length");
   require(f.top_k <= f.n_experts, "invalid routed expert count");
   f.router = tables_.weight(p + "ffn_gate_inp.weight", {f.n_experts, h_});
   f.separate_gate_up = !tables_.has(p + "ffn_gate_up_exps.weight");
@@ -207,8 +227,8 @@ void Decoder::moe(const std::string& p) {
     f.gate_up = tables_.weight(p + "ffn_gate_up_exps.weight", {f.n_experts, product(2, f.inter), h_});
   }
   f.down = tables_.weight(p + "ffn_down_exps.weight", {f.n_experts, h_, f.inter});
-  f.shared_inter = meta_.has("expert_shared_feed_forward_length")
-                       ? meta_.count("expert_shared_feed_forward_length", 0)
+  f.shared_inter = m.has("expert_shared_feed_forward_length")
+                       ? m.count("expert_shared_feed_forward_length", 0)
                        : 0;
   if (f.shared_inter) {
     f.has_shared = 1;
@@ -220,16 +240,16 @@ void Decoder::moe(const std::string& p) {
         tables_.weight(p + "ffn_down_shexp.weight", {h_, f.shared_inter});
     f.shared_router = tables_.weight(p + "ffn_gate_inp_shexp.weight", {h_});
   } else {
-    for (const char *name :
+    for (const char* name :
          {"ffn_gate_shexp.weight", "ffn_up_shexp.weight",
           "ffn_down_shexp.weight", "ffn_gate_inp_shexp.weight"})
       require(!tables_.has(p + name),
               "shared weights require a shared intermediate dimension");
   }
-  run(b);
+  return tables_.block(b);
 }
 
-void Decoder::ple(const std::string& prefix) {
+int Decoder::ple_block(const std::string& prefix) {
   flyx_block b{};
   b.kind = FLYX_BLOCK_PLE;
   auto& p = b.ple;
@@ -275,7 +295,7 @@ void Decoder::ple(const std::string& prefix) {
   require(history < INT_MAX, "invalid PLE convolution reach");
   st.conv = history + 1;
   p.state = tables_.state(st);
-  run(b);
+  return tables_.block(b);
 }
 
 void Decoder::build(const ModelFile& file, const ModelOptions& options) {
@@ -290,15 +310,17 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   eps_ = m.real_or("attention.layer_norm_rms_epsilon", 1e-6);
   trained_ctx_ = m.count("context_length");
   kv_fp8_by_default_ = false;
-  std::string err;
-  std::vector<Drafter> requested;
-  if (!choose_drafters(options, {}, &requested, &err) ||
-      !tables_.set_activations(options.activations, declared_activations(file), options.fp4_inputs, &err))
-    throw std::runtime_error(err);
-  const int n = m.count("block_count"), interval = m.count("full_attention_interval");
+  verify_scales_with_width_ = true;
+
+  const int blocks = m.count("block_count");
+  const int nextn = m.count_or("nextn_predict_layers", 0, 0);
+  require(nextn <= 1 && nextn < blocks, "invalid nextn_predict_layers");
+  const int n = blocks - nextn;
   require(n <= kMaxLayers, "too many decoder layers");
-  const auto ratios = integers(m, "attention.compress_ratios", n);
-  dense_only_ = std::all_of(ratios.begin(), ratios.end(), [](uint64_t r) { return r == 0; });
+  const int interval = m.count("full_attention_interval");
+  const auto ratios = integers(m, "attention.compress_ratios", blocks);
+  dense_only_ = std::all_of(ratios.begin(), ratios.begin() + n, [](uint64_t r) { return r == 0; });
+
   int ple_layer = -1;
   if (m.has("ple.layers") && !m.at("ple.layers").empty()) {
     const auto layers = integers(m, "ple.layers", 1);
@@ -306,28 +328,131 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
     ple_layer = int(layers[0]);
   }
   require((ple_layer >= 0) == tables_.has(kPleTable), "incomplete PLE table metadata");
+
+  drafters::TargetSpec target{};
+  target.arch = file.arch();
+  target.hidden = h_;
+  target.vocab = vocab_;
+  target.layers = n;
+  target.gguf = true;
+  target.has_post_norm_tap = true;
+  target.dspark_taps = true;
+  target.hc_taps = true;
+
+  auto mtp_blk_prefix = [n](int comp) {
+    const std::string blk = "blk." + std::to_string(n) + ".";
+    return comp >= 0 ? ModelFile::companion_name(comp, blk) : blk;
+  };
+  drafters::MtpHooks mtp_hooks{};
+  mtp_hooks.embedded = nextn == 1;
+  mtp_hooks.has_hc = true;
+  mtp_hooks.streams = streams_;
+  mtp_hooks.has_norm = false;
+  mtp_hooks.norm_offset = 0.0;
+  mtp_hooks.eps = eps_;
+  mtp_hooks.tensor_name = [mtp_blk_prefix](const std::string& canonical, int comp) -> std::string {
+    const std::string p = mtp_blk_prefix(comp);
+    if (canonical == "mtp.fc") return p + "nextn.eh_proj.weight";
+    if (canonical == "mtp.norm_emb") return p + "nextn.enorm.weight";
+    if (canonical == "mtp.norm_hidden") return p + "nextn.hnorm.weight";
+    throw std::runtime_error("qwen4exp: unknown MTP tensor: " + canonical);
+  };
+  mtp_hooks.build_blocks = [this, &file, mtp_blk_prefix](int comp) -> drafters::MtpLayerBlocks {
+    const GgufMeta cm = comp >= 0 ? GgufMeta(file.header().at("companions").at(size_t(comp))) : meta_;
+    if (comp >= 0) {
+      require(cm.count("hyper_connection.count", 2) == streams_,
+              "MTP companion hyper_connection.count does not match target");
+    }
+    const int mtp_rank = cm.count("hyper_connection.low_rank");
+    const double mtp_eps = cm.real_or("attention.layer_norm_rms_epsilon", eps_);
+    const std::string p = mtp_blk_prefix(comp);
+    drafters::MtpLayerBlocks lb{};
+    if (comp >= 0) {
+      bool shared = false;
+      if (cm.has("nextn_shared_target_tensors")) {
+        require(cm.at("nextn_shared_target_tensors").is_boolean(),
+                "MTP companion nextn_shared_target_tensors must be a boolean");
+        shared = cm.at("nextn_shared_target_tensors").get<bool>();
+      }
+      if (!shared) {
+        const std::string emb_name = ModelFile::companion_name(comp, "token_embd.weight");
+        const std::string out_name = ModelFile::companion_name(comp, "output.weight");
+        if (tables_.has(emb_name)) {
+          flyx_block emb{};
+          emb.kind = FLYX_BLOCK_EMBED;
+          emb.embed = {h_, vocab_, tables_.weight(emb_name, {vocab_, h_})};
+          lb.embed = tables_.block(emb);
+        }
+        if (tables_.has(out_name)) {
+          flyx_block hd{};
+          hd.kind = FLYX_BLOCK_HEAD;
+          hd.head.hidden = h_;
+          hd.head.vocab = vocab_;
+          hd.head.norm.w = -1;
+          hd.head.w = tables_.weight(out_name, {vocab_, h_});
+          lb.head = tables_.block(hd);
+        }
+      }
+    }
+    lb.hc_attn = hc_block(FLYX_HC_MIX, p + "hc_attn_", mtp_rank, mtp_eps);
+    lb.attn = attn_block(p, /*ratio=*/0, /*draft=*/true, cm, mtp_eps);
+    lb.hc_ffn = hc_block(FLYX_HC_MIX, p + "hc_ffn_", mtp_rank, mtp_eps);
+    lb.mlp = moe_block(p, cm);
+    lb.hc_head = hc_block(FLYX_HC_COLLAPSE, p + "nextn.hc_head_", mtp_rank, mtp_eps);
+    return lb;
+  };
+
+  std::vector<int> unclaimed;
+  drafters_reg_.scan(file, target, &mtp_hooks, /*has_dv=*/false, &unclaimed);
+
+  vision::Qwen3VlConfig vision_cfg{};
+  for (int i : unclaimed) {
+    const nlohmann::json& ch = file.header().at("companions").at(size_t(i));
+    const std::string what = "companion file " + std::to_string(i + 1) + ": ";
+    if (vision::is_mmproj_header(ch)) {
+      if (!options.vision) continue;
+      if (vision_cfg.enabled) throw std::runtime_error(what + "the model already has a vision encoder");
+      vision::read_qwen3vl_mmproj(ch, i, h_, &vision_cfg, what);
+    } else {
+      throw std::runtime_error(what + "holds no drafter or vision encoder this model takes");
+    }
+  }
+
+  std::string err;
+  std::vector<Drafter> requested;
+  if (!choose_drafters(options, drafters_reg_.sources(), &requested, &err)) throw std::runtime_error(err);
+  drafters_reg_.validate_selected(file, requested, target);
+  draft_trees_by_default_ = std::any_of(requested.begin(), requested.end(),
+                                        [](Drafter d) { return drafts_trees_by_default(d, true); });
+  if (!tables_.set_activations(options.activations, declared_activations(file), options.fp4_inputs, &err))
+    throw std::runtime_error(err);
+
   flyx_block emb{};
   emb.kind = FLYX_BLOCK_EMBED;
   emb.embed = {h_, vocab_, tables_.weight("token_embd.weight", {vocab_, h_})};
-  run(emb);
-  hc(FLYX_HC_EXPAND);
+  embed_ = tables_.block(emb);
+
+  const int hc_expand = hc_block(FLYX_HC_EXPAND, "", rank_, eps_);
+  std::vector<LayerBlocks> layers(static_cast<size_t>(n));
   for (int i = 0; i < n; ++i) {
     const auto p = "blk." + std::to_string(i) + ".";
-    if (i == ple_layer) ple(p);
-    hc(FLYX_HC_MIX, p + "hc_attn_");
+    LayerBlocks& L = layers[size_t(i)];
+    if (i == ple_layer) L.ple = ple_block(p);
+    L.hc_attn_mix = hc_block(FLYX_HC_MIX, p + "hc_attn_", rank_, eps_);
     if ((i + 1) % interval == 0) {
-      require(ratios[i] <= INT_MAX, "invalid QSA ratio");
-      attention(p, int(ratios[i]));
+      require(ratios[size_t(i)] <= INT_MAX, "invalid QSA ratio");
+      L.mixer = attn_block(p, int(ratios[size_t(i)]), /*draft=*/false, meta_, eps_);
     } else {
-      require(ratios[i] == 0, "QSA ratio on recurrent layer");
-      gdn(p);
+      require(ratios[size_t(i)] == 0, "QSA ratio on recurrent layer");
+      L.mixer = gdn_block(p);
     }
-    hc(FLYX_HC_SCATTER);
-    hc(FLYX_HC_MIX, p + "hc_ffn_");
-    moe(p);
-    hc(FLYX_HC_SCATTER);
+    L.hc_attn_scatter = hc_block(FLYX_HC_SCATTER, "", rank_, eps_);
+    L.hc_ffn_mix = hc_block(FLYX_HC_MIX, p + "hc_ffn_", rank_, eps_);
+    L.moe = moe_block(p, meta_);
+    L.hc_ffn_scatter = hc_block(FLYX_HC_SCATTER, "", rank_, eps_);
   }
-  hc(FLYX_HC_COLLAPSE, "output_hc_");
+  const int output_hc = hc_block(FLYX_HC_COLLAPSE, "output_hc_", rank_, eps_);
+
   flyx_block head{};
   head.kind = FLYX_BLOCK_HEAD;
   head.head.hidden = h_;
@@ -335,6 +460,47 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   head.head.norm.w = -1;
   head.head.w = tables_.weight("output.weight", {vocab_, h_});
   head_ = tables_.block(head);
+
+  target.embed = embed_;
+  target.head = head_;
+  for (Drafter kind : requested) {
+    DrafterReach reach;
+    const int blk = drafters_reg_.attach(kind, file, tables_, target, &mtp_hooks, &reach);
+    add_drafter(kind, blk, reach);
+  }
+
+  trunk_.clear();
+  trunk_.push_back({FLYX_NODE_RUN, embed_, 0, 0});
+  trunk_.push_back({FLYX_NODE_RUN, hc_expand, 0, 0});
+  for (int i = 0; i < n; ++i) {
+    drafters_reg_.emit_pre_visit_taps(&trunk_, i);
+    const LayerBlocks& L = layers[size_t(i)];
+    if (L.ple >= 0) trunk_.push_back({FLYX_NODE_RUN, L.ple, 0, 0});
+    trunk_.push_back({FLYX_NODE_RUN, L.hc_attn_mix, 0, 0});
+    trunk_.push_back({FLYX_NODE_RUN, L.mixer, 0, 0});
+    trunk_.push_back({FLYX_NODE_RUN, L.hc_attn_scatter, 0, 0});
+    trunk_.push_back({FLYX_NODE_RUN, L.hc_ffn_mix, 0, 0});
+    trunk_.push_back({FLYX_NODE_RUN, L.moe, 0, 0});
+    trunk_.push_back({FLYX_NODE_RUN, L.hc_ffn_scatter, 0, 0});
+    drafters_reg_.emit_taps(&trunk_, i + 1);
+  }
+  trunk_.push_back({FLYX_NODE_RUN, output_hc, 0, 0});
+  drafters_reg_.emit_post_norm_taps(&trunk_, n);
+
+  if (vision_cfg.enabled) {
+    int32_t ple_img = -1;
+    if (m.has("ple.image_token_id")) {
+      ple_img = m.count("ple.image_token_id", 0);
+      require(ple_img < vocab_, "ple.image_token_id outside vocabulary");
+    }
+    const int32_t pad_img = find_added_token(file, "<|image_pad|>");
+    if (ple_img >= 0 && pad_img >= 0)
+      require(ple_img == pad_img, "ple.image_token_id does not match <|image_pad|>");
+    if (ple_img >= 0) vision_cfg.image_token_id = ple_img;
+    auto built = vision::build_qwen3vl_vision(file, tables_, vision_cfg, vocab_);
+    set_vision(std::move(built.adapter), std::move(built.program));
+  }
+
   finish(h_, vocab_);
 }
 

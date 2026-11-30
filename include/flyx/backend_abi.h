@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 58u
+#define FLYX_BACKEND_ABI_VERSION 59u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -433,12 +433,19 @@ typedef struct {
  * target's final-normed hidden at a position and the next token,
  * x = fc([norm_emb(embed table[token]) | norm_hidden(hidden)]), the attention
  * and MLP blocks, norm, the head's logits: the token after.  Its ring keeps the
- * target's final-normed hidden per position. */
+ * target's final-normed hidden per position.
+ * ABI 59: when has_hc != 0, ring holds the target's uncollapsed wide residual
+ * (streams * hidden), norm_hidden has width streams * hidden applied per stream,
+ * fc projects each stream independently from [norm_emb(e) | norm_hidden(h_c)],
+ * hc_attn (MIX) and hc_ffn (MIX) wrap attn and mlp (which may be FLYX_BLOCK_MOE)
+ * with HC scatter, the uncollapsed wide output feeds the next draft step, and
+ * hc_head (COLLAPSE) collapses to hidden before head (norm.w == -1). */
 typedef struct {
-  int32_t embed, head, attn, mlp;      /* blocks */
+  int32_t embed, head, attn, mlp;      /* blocks (mlp may be FLYX_BLOCK_MOE when has_hc != 0) */
   flyx_norm norm_emb, norm_hidden, norm;
   int32_t fc;                          /* [hidden, 2 * hidden] */
-  int32_t ring;                        /* state (width hidden) */
+  int32_t ring;                        /* state (width hidden, or streams * hidden when has_hc != 0) */
+  int32_t has_hc, hc_attn, hc_ffn, hc_head; /* ABI 59: FLYX_BLOCK_HC blocks when has_hc != 0 */
 } flyx_mtp_block;
 
 /* Where a DFlash2 selector applies logit softcapping when softcap > 0 (ABI 46). */
@@ -859,9 +866,13 @@ typedef enum {
   FLYX_NODE_RES_MIX = 11
 } flyx_node_kind;
 
-/* FLYX_NODE_TAP's arg1: the rows are copied after the norm of the drafter's head block (the target's output norm):
- * the target's final hidden state, which a drafter made on transformers' last hidden state reads. */
+/* FLYX_NODE_TAP's arg1:
+ *   FLYX_TAP_NORMED  (1): copy after the norm of the drafter's head block (the target's output norm, or identity
+ *                         when head.norm.w == -1) — the target's final hidden state.
+ *   FLYX_TAP_HC_MEAN (2): arithmetic mean across hyper-connection streams of the wide residual (ABI 59), leaving
+ *                         the wide residual untouched. */
 #define FLYX_TAP_NORMED 1
+#define FLYX_TAP_HC_MEAN 2
 /* FLYX_NODE_GIVEN's arg1: the round verifies a tree of drafts (docs/design/tree-verification.md). */
 #define FLYX_GIVEN_TREE 1
 /* FLYX_NODE_DRAFT's arg1: the drafter proposes its arg0 drafts as a tree, best first by its own scores (each node

@@ -1165,8 +1165,25 @@ std::vector<const Lin*> drafter_lins(const flyx_bmodel* m, int block) {
   if (block < 0) return out;
   if (const auto* t = std::get_if<MtpBlock>(&m->blocks[size_t(block)])) {
     const auto& a = std::get<AttnBlock>(m->blocks[size_t(t->attn)]);
-    const auto& f = std::get<MlpBlock>(m->blocks[size_t(t->mlp)]);
-    out = {&t->fc, &a.w_in, &a.w_out, &f.w_gu, &f.w_down};
+    out = {&t->fc, &a.w_in, &a.w_out};
+    if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(t->mlp)])) {
+      out.push_back(&f->w_gu);
+      out.push_back(&f->w_down);
+    } else if (const auto* f = std::get_if<MoeBlock>(&m->blocks[size_t(t->mlp)])) {
+      out.push_back(&f->router);
+      if (f->shared_inter > 0) {
+        out.push_back(&f->shared_gu);
+        out.push_back(&f->shared_down);
+      }
+    }
+    if (t->has_hc) {
+      for (int hb : {t->hc_attn, t->hc_ffn, t->hc_head}) {
+        const auto& hc = std::get<HcBlock>(m->blocks[size_t(hb)]);
+        out.push_back(&hc.down);
+        out.push_back(&hc.up);
+        if (hc.phase == FLYX_HC_MIX) out.push_back(&hc.inject);
+      }
+    }
   } else if (const auto* d = std::get_if<DFlashBlock>(&m->blocks[size_t(block)])) {
     out = {&d->fc, &d->ctx, &d->sel_hid};
     for (int j = 0; j < d->layers(); ++j) {
@@ -1226,7 +1243,15 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     if (b.kind == FLYX_BLOCK_MTP) {
       is_mtp[size_t(i)] = 1;
       is_mtp[size_t(ref(i, b.mtp.attn, FLYX_BLOCK_ATTN, "attention"))] = 1;
-      is_mtp[size_t(ref(i, b.mtp.mlp, FLYX_BLOCK_MLP, "MLP"))] = 1;
+      expect(b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
+                 (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
+             "block " + std::to_string(i) + " names no MLP or MoE block");
+      is_mtp[size_t(b.mtp.mlp)] = 1;
+      if (b.mtp.has_hc) {
+        is_mtp[size_t(ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn"))] = 1;
+        is_mtp[size_t(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"))] = 1;
+        is_mtp[size_t(ref(i, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head"))] = 1;
+      }
     } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPINE ||
                b.kind == FLYX_BLOCK_DSPINE_LAYER) {
       is_dflash[size_t(i)] = 1;
@@ -1406,23 +1431,56 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     switch (b.kind) {
       case FLYX_BLOCK_ATTN: put_block(m, i, attention(L, b.attn, sm, carve, q.mtp)); break;
       case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve, q.mtp)); break;
+      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm)); break;
+      case FLYX_BLOCK_HC: {
+        HcBlock hc{};
+        hc.phase = b.hc.phase;
+        hc.hidden = b.hc.hidden;
+        hc.streams = b.hc.streams;
+        hc.rank = b.hc.rank;
+        if (hc.phase == FLYX_HC_MIX || hc.phase == FLYX_HC_COLLAPSE) {
+          hc.norm = norm(L, b.hc.norm);
+          hc.down = L.lin(b.hc.down);
+          hc.up = L.lin(b.hc.up);
+          if (hc.phase == FLYX_HC_MIX) hc.inject = L.lin(b.hc.inject);
+        }
+        put_block(m, i, std::move(hc));
+        break;
+      }
       case FLYX_BLOCK_MTP: {
         MtpBlock t;
         t.embed = ref(i, b.mtp.embed, FLYX_BLOCK_EMBED, "embedding");
         t.head = ref(i, b.mtp.head, FLYX_BLOCK_HEAD, "head");
         t.attn = ref(i, b.mtp.attn, FLYX_BLOCK_ATTN, "attention");
-        t.mlp = ref(i, b.mtp.mlp, FLYX_BLOCK_MLP, "MLP");
-        expect(!block_rank(d.blocks[t.attn].attn.lora, 4) && !block_rank(d.blocks[t.mlp].mlp.lora, 3),
+        expect(b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
+                   (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
+               "block " + std::to_string(i) + " names no MLP or MoE block");
+        t.mlp = b.mtp.mlp;
+        expect(!block_rank(d.blocks[t.attn].attn.lora, 4) &&
+                   (d.blocks[t.mlp].kind != FLYX_BLOCK_MLP || !block_rank(d.blocks[t.mlp].mlp.lora, 3)),
                "an MTP layer with adapters (its draft steps run its blocks without them)");
+        if (b.mtp.has_hc) {
+          t.has_hc = true;
+          t.hc_attn = ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn");
+          t.hc_ffn = ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn");
+          t.hc_head = ref(i, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head");
+          const auto& ha = d.blocks[t.hc_attn].hc;
+          const auto& hf = d.blocks[t.hc_ffn].hc;
+          const auto& hh = d.blocks[t.hc_head].hc;
+          expect(ha.phase == FLYX_HC_MIX && hf.phase == FLYX_HC_MIX && hh.phase == FLYX_HC_COLLAPSE &&
+                     ha.streams >= 2 && ha.streams <= FLYX_MAX_ROWS && ha.streams == hf.streams &&
+                     ha.streams == hh.streams && ha.hidden == m->hidden && hf.hidden == m->hidden &&
+                     hh.hidden == m->hidden,
+                 "invalid HC blocks on MTP drafter");
+        }
         t.norm_emb = norm(L, b.mtp.norm_emb);
         t.norm_hidden = norm(L, b.mtp.norm_hidden);
-        t.norm = norm(L, b.mtp.norm);
+        t.norm = b.mtp.norm.w >= 0 ? norm(L, b.mtp.norm) : Norm{nullptr, 0.f, float(b.mtp.norm.eps)};
         t.fc = L.lin_quant(b.mtp.fc, q.mtp);
         expect(b.mtp.ring >= 0 && b.mtp.ring < d.n_states && sm.ring[size_t(b.mtp.ring)], "MTP block names no ring");
         expect(m->mtp_block < 0, "more than one MTP drafter");
-        expect(m->head_block < 0 || m->head_block == t.head, "drafters that read different heads");
         m->mtp_block = i;
-        m->head_block = t.head;
+        if (m->head_block < 0) m->head_block = t.head;
         put_block(m, i, std::move(t));
         break;
       }
@@ -1437,9 +1495,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
                std::string("the ") + (spine ? "DSpine" : "DFlash2") +
                    " drafter reads an embedding and a head of bf16 or packed GGML blocks");
         expect(m->dflash_block < 0, "more than one block drafter");
-        expect(m->head_block < 0 || m->head_block == head, "drafters that read different heads");
         m->dflash_block = i;
-        m->head_block = head;
+        if (m->head_block < 0) m->head_block = head;
         put_block(m, i, spine ? dspine(L, d, b.dspine, sm, q.dspine) : dflash(L, d, b.dflash2, sm, q.dflash));
         break;
       }
@@ -1452,9 +1509,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         expect((E.table || E.blk.data) && (Hd.w || Hd.wb.data),
                "the DSpark drafter reads an embedding and a head of bf16 or packed GGML blocks");
         expect(m->dspark_block < 0, "more than one DSpark drafter");
-        expect(m->head_block < 0 || m->head_block == head, "drafters that read different heads");
         m->dspark_block = i;
-        m->head_block = head;
+        if (m->head_block < 0) m->head_block = head;
         put_block(m, i, dspark(L, d, b.dspark, sm));
         break;
       }
@@ -1653,6 +1709,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
         is_draft_blk[size_t(b.mtp.attn)] = is_mtp_blk[size_t(b.mtp.attn)] = 1;
       if (b.mtp.mlp >= 0 && b.mtp.mlp < desc->n_blocks)
         is_draft_blk[size_t(b.mtp.mlp)] = is_mtp_blk[size_t(b.mtp.mlp)] = 1;
+      if (b.mtp.has_hc) {
+        for (int hb : {b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head})
+          if (hb >= 0 && hb < desc->n_blocks) is_draft_blk[size_t(hb)] = is_mtp_blk[size_t(hb)] = 1;
+      }
     } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPARK ||
                b.kind == FLYX_BLOCK_DSPARK_LAYER || b.kind == FLYX_BLOCK_DSPINE || b.kind == FLYX_BLOCK_DSPINE_LAYER ||
                b.kind == FLYX_BLOCK_EAGLE4) {
@@ -1710,6 +1770,11 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     } else if (b.kind == FLYX_BLOCK_MTP) {
       mark_norm(is_drafter, b.mtp.norm_emb), mark_norm(is_drafter, b.mtp.norm_hidden), mark_norm(is_drafter, b.mtp.norm);
       mark_linear(b.mtp.fc, q.mtp);
+    } else if (b.kind == FLYX_BLOCK_HC) {
+      if (is_mtp_blk[size_t(i)]) {
+        mark_norm(is_drafter, b.hc.norm);
+        for (int w : {b.hc.down, b.hc.up, b.hc.inject}) mark(is_drafter, w);
+      }
     } else if (b.kind == FLYX_BLOCK_ATTN) {
       if (is_mtp_blk[size_t(i)]) {
         mark_norm(is_drafter, b.attn.norm), mark_norm(is_drafter, b.attn.q_norm), mark_norm(is_drafter, b.attn.k_norm);
@@ -1727,6 +1792,12 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       } else
         mark(is_expert, b.moe.gate_up);
       mark(is_expert, b.moe.down);
+      if (is_mtp_blk[size_t(i)]) {
+        mark_norm(is_drafter, b.moe.norm);
+        for (int w : {b.moe.router, b.moe.router_bias, b.moe.shared_router, b.moe.shared_gate, b.moe.shared_up,
+                      b.moe.shared_down})
+          mark(is_drafter, w);
+      }
     } else if (b.kind == FLYX_BLOCK_DSPARK) {
       // Its block's norms, vectors, Markov head and joint projection stay as stored (dspark(): not quantized).
       mark_norm(is_drafter, b.dspark.tok_norm), mark_norm(is_drafter, b.dspark.norm),

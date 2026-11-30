@@ -2,11 +2,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
+#include "core/exec/generation.h"
+#include "core/exec/request.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/session/session.h"
@@ -226,6 +232,363 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
       check(same_bits(trace, baseline), "placement preserves every logit at every position");
   }
 }
+
+EngineOptions base_opts(const std::string& backend, bool fused) {
+  EngineOptions opt;
+  opt.backend = backend;
+  if (backend == "cuda") opt.backend_options = fused ? "head_cert=0" : "head_cert=0,fusion=0";
+  opt.prefill_chunk = 32;
+  opt.max_ctx = 128;
+  opt.drafter = "none";
+  return opt;
+}
+
+std::vector<int32_t> run_generate(Engine& engine, Session& session, const GenerateRequest& req,
+                                  GenerateResult* out_res = nullptr) {
+  GenerateResult local{};
+  GenerateResult* res = out_res ? out_res : &local;
+  std::vector<int32_t> tokens;
+  std::string err;
+  int rc = generate(session, req,
+                    [&](std::string_view, const int32_t* ids, int count) {
+                      tokens.insert(tokens.end(), ids, ids + count);
+                      return true;
+                    },
+                    res, &err);
+  require(rc == 0, "generate failed: " + err);
+  return tokens;
+}
+
+std::vector<int32_t> fresh_generate(Engine& engine, const GenerateRequest& req) {
+  Session s(&engine);
+  std::string err;
+  require(s.init(&err), err);
+  return run_generate(engine, s, req);
+}
+
+GenerateRequest make_text_req(const std::vector<int32_t>& prompt, int n_tokens, bool sampled) {
+  GenerateRequest req;
+  req.prompt = prompt;
+  req.max_new_tokens = n_tokens;
+  req.ignore_eos = true;
+  if (sampled) {
+    req.sampling.temperature = 0.8f;
+    req.sampling.top_p = 0.9f;
+    req.sampling.seed = 4242;
+    req.sampling.presence_penalty = 0.2f;
+  }
+  return req;
+}
+
+std::shared_ptr<interfaces::ImageInput> make_test_ppm(int w, int h, uint8_t bias = 0) {
+  const std::string hdr = "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
+  std::vector<uint8_t> bytes(hdr.begin(), hdr.end());
+  bytes.reserve(bytes.size() + size_t(w) * size_t(h) * 3);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      bytes.push_back(uint8_t((x * 7 + y * 3 + bias) & 255));
+      bytes.push_back(uint8_t((x * 5 + y * 11 + bias) & 255));
+      bytes.push_back(uint8_t((x * 13 + y * 2 + bias) & 255));
+    }
+  }
+  auto img = std::make_shared<interfaces::ImageInput>();
+  std::string err;
+  require(vision::make_image_from_bytes(std::move(bytes), "image/x-portable-pixmap", "", img.get(), &err), err);
+  return img;
+}
+
+GenerateRequest make_multimodal_req(Engine& engine, const interfaces::ImageInput& img, int n_tokens, bool sampled,
+                                    std::vector<float>* out_embeds = nullptr) {
+  require(engine.has_vision(), "expected vision encoder on engine");
+  const auto* vis = engine.model().vision();
+  require(vis != nullptr, "expected vision adapter");
+  std::shared_ptr<const vision::CachedVision> cached;
+  std::string err;
+  require(engine.encode_image(img, 4, &cached, &err), "encode_image: " + err);
+  require(cached->n_embeds == 4, "64x64 image with max_tokens=4 yields 4 vision tokens");
+  const int H = vis->out_hidden();
+  require(cached->embeds.size() == size_t(cached->n_embeds) * size_t(H), "vision embed byte size");
+  for (float v : cached->embeds) require(std::isfinite(v), "finite vision embeddings");
+  if (out_embeds) *out_embeds = cached->embeds;
+
+  const int32_t img_pad = vis->placeholder_token();
+  const int32_t vis_start = img_pad - 1;
+  const int32_t vis_end = img_pad + 1;
+  GenerateRequest req;
+  req.prompt = {10, 20, 30, vis_start};
+  const int32_t span_start = int32_t(req.prompt.size());
+  for (int i = 0; i < cached->n_embeds; ++i) req.prompt.push_back(img_pad);
+  req.prompt.push_back(vis_end);
+  req.prompt.insert(req.prompt.end(), {42, 43, 44, 57, 8, 11, 32});
+
+  interfaces::MediaSpan span{};
+  span.token_pos = span_start;
+  span.n_tokens = cached->n_embeds;
+  span.sha256 = img.sha256;
+  span.grid_thw[0] = cached->grid_thw[0];
+  span.grid_thw[1] = cached->grid_thw[1];
+  span.grid_thw[2] = cached->grid_thw[2];
+  span.n_embeds = cached->n_embeds;
+  req.media_spans.push_back(span);
+
+  req.prompt_embeds = cached->embeds;
+  for (int i = 0; i < cached->n_embeds; ++i) req.prompt_embed_rows.push_back(span_start + i);
+
+  auto pos = vis->build_positions(req.prompt, req.media_spans);
+  require(pos.is_3d, "qwen4exp vision uses 3D mRoPE positions");
+  req.has_mrope = true;
+  req.pos_3d = std::move(pos.pos_3d);
+  req.pos_rope_deltas = std::move(pos.pos_rope_deltas);
+  req.rope_delta = pos.rope_delta;
+
+  req.max_new_tokens = n_tokens;
+  req.ignore_eos = true;
+  if (sampled) {
+    req.sampling.temperature = 0.8f;
+    req.sampling.top_p = 0.9f;
+    req.sampling.seed = 4242;
+    req.sampling.presence_penalty = 0.2f;
+  }
+  return req;
+}
+
+void load_or_throw(Engine& eng, const std::string& path, const EngineOptions& opt, const std::string& ctx) {
+  std::string err;
+  if (!eng.load(path, opt, &err)) throw std::runtime_error(ctx + ": " + err);
+}
+
+void test_drafters(const std::string& dir, const std::string& backend, bool fused) {
+  const auto golden = nlohmann::json::parse(std::ifstream(dir + "/qwen4exp_parent.json"));
+  const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
+  std::vector<int32_t> extended = prompt;
+  extended.insert(extended.end(), {5, 6, 7});
+
+  // Invalid MTP companion (mismatched block_count) must be rejected cleanly.
+  {
+    Engine bad;
+    auto opt = base_opts(backend, fused);
+    opt.drafter = "mtp";
+    opt.drafter_files = {dir + "/qwen4exp_mtp_bad.gguf"};
+    std::string err;
+    check(!bad.load(dir + "/qwen4exp_parent.gguf", opt, &err),
+          "reject MTP companion with mismatched block_count");
+  }
+
+  struct DrafterCase {
+    std::string name;
+    std::string model_override;
+    std::string drafter;
+    std::vector<std::string> files;
+    bool trees = false;
+    bool parent_only = false;
+  };
+  const std::vector<DrafterCase> cases = {
+      {"mtp_full", "", "mtp", {dir + "/qwen4exp_mtp_full.gguf"}, false, false},
+      {"mtp_shared", "", "mtp", {dir + "/qwen4exp_mtp_shared.gguf"}, false, false},
+      {"mtp_embedded", dir + "/qwen4exp_embedded_mtp.gguf", "mtp", {}, false, true},
+      {"dflash2_gguf", "", "dflash2", {dir + "/qwen4exp_dflash2.gguf"}, false, false},
+      {"dflash2_hf", "", "dflash2", {dir + "/qwen4exp_dflash2_hf"}, false, false},
+      {"dspark_gguf", "", "dspark", {dir + "/qwen4exp_dspark.gguf"}, false, false},
+      {"dspark_hf", "", "dspark", {dir + "/qwen4exp_dspark_hf"}, false, false},
+      {"dspine_hf", "", "dspine", {dir + "/qwen4exp_dspine_hf"}, false, false},
+      {"eagle4_chain", "", "eagle4", {dir + "/qwen4exp_eagle4_hf"}, false, false},
+      {"eagle4_tree", "", "eagle4", {dir + "/qwen4exp_eagle4_hf"}, true, false},
+      {"coexist_mtp_full_dflash2", "", "all",
+       {dir + "/qwen4exp_mtp_full.gguf", dir + "/qwen4exp_dflash2.gguf"}, false, true},
+      {"coexist_mtp_shared_dspark", "", "all",
+       {dir + "/qwen4exp_mtp_shared.gguf", dir + "/qwen4exp_dspark_hf"}, false, true},
+      {"auto_mtp_dflash2", "", "",
+       {dir + "/qwen4exp_mtp_full.gguf", dir + "/qwen4exp_dflash2.gguf"}, false, true},
+  };
+
+  for (bool parent : {false, true}) {
+    const std::string model_path = dir + (parent ? "/qwen4exp_parent.gguf" : "/qwen4exp_coder.gguf");
+    const std::string tag = parent ? "parent" : "coder";
+
+    Engine plain;
+    load_or_throw(plain, model_path, base_opts(backend, fused), tag + "/plain load");
+    const auto want_greedy = fresh_generate(plain, make_text_req(prompt, 12, false));
+    const auto want_sampled = fresh_generate(plain, make_text_req(prompt, 12, true));
+    const auto want_ext = fresh_generate(plain, make_text_req(extended, 8, false));
+    require(want_greedy.size() == 12 && want_sampled.size() == 12 && want_ext.size() == 8, "plain token counts");
+
+    for (const auto& dc : cases) {
+      if (dc.parent_only && !parent) continue;
+      auto opt = base_opts(backend, fused);
+      opt.drafter = dc.drafter;
+      opt.drafter_files = dc.files;
+      opt.draft_trees = dc.trees;
+      Engine eng;
+      const std::string path = dc.model_override.empty() ? model_path : dc.model_override;
+      load_or_throw(eng, path, opt, tag + "/" + dc.name + " load");
+      if (dc.drafter == "all" || dc.drafter.empty())
+        check(eng.model().drafters() == 2, tag + "/" + dc.name + " loaded 2 drafters");
+
+      // Gate 4: greedy and fixed-seed sampled parity.
+      const auto got_greedy = fresh_generate(eng, make_text_req(prompt, 12, false));
+      check(got_greedy == want_greedy, tag + "/" + dc.name + " greedy == plain (Gate 4)");
+      const auto got_sampled = fresh_generate(eng, make_text_req(prompt, 12, true));
+      check(got_sampled == want_sampled, tag + "/" + dc.name + " sampled == plain (Gate 4)");
+
+      // Checkpoint / prompt-end replay + prefix extension on the same session.
+      Session sess(&eng);
+      std::string err;
+      require(sess.init(&err), err);
+      GenerateResult r0{}, r1{}, r2{};
+      const auto t0 = run_generate(eng, sess, make_text_req(prompt, 8, false), &r0);
+      check(std::equal(t0.begin(), t0.end(), want_greedy.begin()), tag + "/" + dc.name + " turn 0");
+      const auto t1 = run_generate(eng, sess, make_text_req(prompt, 12, true), &r1);
+      check(r1.usage.reused_tokens == int(prompt.size()) && t1 == want_sampled,
+            tag + "/" + dc.name + " prompt-end replay under new sampling");
+      const auto t2 = run_generate(eng, sess, make_text_req(extended, 8, false), &r2);
+      check(r2.usage.reused_tokens > 0 && t2 == want_ext,
+            tag + "/" + dc.name + " prefix-reused extension == plain");
+    }
+
+    // Verify all 4 PLE tiers produce identical drafted tokens with standalone MTP.
+    if (parent) {
+      for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+        auto opt = base_opts(backend, fused);
+        opt.drafter = "mtp";
+        opt.drafter_files = {dir + "/qwen4exp_mtp_full.gguf"};
+        opt.ple_placement = tier;
+        opt.ple_hot_bytes = 1024;
+        Engine eng;
+        load_or_throw(eng, model_path, opt, "mtp PLE tier " + std::to_string(tier));
+        check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy,
+              "mtp_full PLE tier " + std::to_string(tier) + " greedy == plain");
+      }
+    }
+  }
+}
+
+void test_vision(const std::string& dir, const std::string& backend, bool fused) {
+  const std::string mmproj = dir + "/qwen4exp_mmproj.gguf";
+  const std::string mmproj_bad = dir + "/qwen4exp_mmproj_bad.gguf";
+
+  // Mismatched mmproj projection_dim must be rejected cleanly.
+  {
+    Engine bad;
+    auto opt = base_opts(backend, fused);
+    opt.mmproj_file = mmproj_bad;
+    std::string err;
+    check(!bad.load(dir + "/qwen4exp_parent.gguf", opt, &err) && err.find("projection_dim") != std::string::npos,
+          "reject mmproj with mismatched projection_dim");
+  }
+
+  const auto img = make_test_ppm(64, 64, 0);
+  const auto img2 = make_test_ppm(64, 64, 77);
+
+  // Reference cpu_ref vision embeddings for CUDA cosine check.
+  std::vector<float> ref_embeds;
+  if (backend == "cuda") {
+    Engine cpu;
+    auto opt = base_opts("cpu_ref", true);
+    opt.mmproj_file = mmproj;
+    load_or_throw(cpu, dir + "/qwen4exp_parent.gguf", opt, "cpu_ref vision ref");
+    make_multimodal_req(cpu, *img, 6, false, &ref_embeds);
+  }
+
+  for (bool parent : {false, true}) {
+    const std::string model_path = dir + (parent ? "/qwen4exp_parent.gguf" : "/qwen4exp_coder.gguf");
+    const std::string tag = parent ? "parent" : "coder";
+    std::string err;
+
+    auto opt = base_opts(backend, fused);
+    opt.mmproj_file = mmproj;
+    Engine plain;
+    load_or_throw(plain, model_path, opt, tag + " vision load");
+    check(plain.has_vision(), tag + " has_vision");
+    check(plain.model().vision()->out_hidden() == 64, tag + " vision out_hidden");
+
+    std::vector<float> embeds;
+    const auto req_greedy = make_multimodal_req(plain, *img, 10, false, &embeds);
+    const auto req_sampled = make_multimodal_req(plain, *img, 10, true);
+    const auto req_other = make_multimodal_req(plain, *img2, 10, false);
+
+    if (!ref_embeds.empty()) {
+      double dot = 0, xx = 0, yy = 0, max_abs = 0;
+      for (size_t i = 0; i < embeds.size(); ++i) {
+        dot += double(embeds[i]) * double(ref_embeds[i]);
+        xx += double(embeds[i]) * double(embeds[i]);
+        yy += double(ref_embeds[i]) * double(ref_embeds[i]);
+        max_abs = std::max(max_abs, std::abs(double(embeds[i]) - double(ref_embeds[i])));
+      }
+      const double cos_sim = dot / std::sqrt(xx * yy);
+      check(cos_sim > 0.9999 && max_abs < 1e-2,
+            tag + " CUDA vs cpu_ref vision embeddings (cos=" + std::to_string(cos_sim) +
+                ", max_abs=" + std::to_string(max_abs) + ")");
+    }
+
+    const auto want_greedy = fresh_generate(plain, req_greedy);
+    const auto want_sampled = fresh_generate(plain, req_sampled);
+    const auto want_other = fresh_generate(plain, req_other);
+    require(want_greedy.size() == 10 && want_sampled.size() == 10 && want_other.size() == 10, "vision token counts");
+
+    // Chunk-size invariance and PLE tier invariance under multimodal prefill.
+    for (int chunk : {1, 5}) {
+      auto copt = opt;
+      copt.prefill_chunk = chunk;
+      Engine ce;
+      load_or_throw(ce, model_path, copt, tag + " vision chunk=" + std::to_string(chunk));
+      check(fresh_generate(ce, req_greedy) == want_greedy,
+            tag + " vision chunk=" + std::to_string(chunk) + " matches chunk=32");
+    }
+    if (parent) {
+      for (int tier : {FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+        auto topt = opt;
+        topt.ple_placement = tier;
+        topt.ple_hot_bytes = 1024;
+        Engine te;
+        load_or_throw(te, model_path, topt, "parent vision PLE tier " + std::to_string(tier));
+        check(fresh_generate(te, req_greedy) == want_greedy,
+              "parent vision PLE tier " + std::to_string(tier) + " matches GPU tier");
+      }
+    }
+
+    // Multimodal prefix-cache replay + image-hash invalidation.
+    {
+      Session reuse(&plain);
+      require(reuse.init(&err), err);
+      GenerateResult r0{}, r1{}, r2{};
+      check(run_generate(plain, reuse, req_greedy, &r0) == want_greedy, tag + " vision reuse turn 0");
+      const auto t1 = run_generate(plain, reuse, req_sampled, &r1);
+      check(r1.usage.reused_tokens == int(req_sampled.prompt.size()) && t1 == want_sampled,
+            tag + " multimodal prompt-end replay under new sampling");
+      const auto t2 = run_generate(plain, reuse, req_other, &r2);
+      check(r2.usage.reused_tokens < int(req_other.prompt.size()) && t2 == want_other,
+            tag + " changed image hash invalidates multimodal prefix cache");
+    }
+
+    // Multimodal prompt + ALL speculative drafter families (Gate 4).
+    struct MmDrafter {
+      std::string name;
+      std::string drafter;
+      std::string file;
+      bool trees = false;
+    };
+    const std::vector<MmDrafter> mm_drafters = {
+        {"mtp_full", "mtp", dir + "/qwen4exp_mtp_full.gguf", false},
+        {"mtp_shared", "mtp", dir + "/qwen4exp_mtp_shared.gguf", false},
+        {"dflash2_gguf", "dflash2", dir + "/qwen4exp_dflash2.gguf", false},
+        {"dspark_gguf", "dspark", dir + "/qwen4exp_dspark.gguf", false},
+        {"dspine_hf", "dspine", dir + "/qwen4exp_dspine_hf", false},
+        {"eagle4_tree", "eagle4", dir + "/qwen4exp_eagle4_hf", true},
+    };
+    for (const auto& md : mm_drafters) {
+      auto dopt = opt;
+      dopt.drafter = md.drafter;
+      dopt.drafter_files = {md.file};
+      dopt.draft_trees = md.trees;
+      Engine eng;
+      load_or_throw(eng, model_path, dopt, tag + " vision+" + md.name + " load");
+      check(fresh_generate(eng, req_greedy) == want_greedy,
+            tag + " vision+" + md.name + " greedy == plain (Gate 4)");
+      check(fresh_generate(eng, req_sampled) == want_sampled,
+            tag + " vision+" + md.name + " sampled == plain (Gate 4)");
+    }
+  }
+}
 }  // namespace
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
@@ -233,23 +596,26 @@ int main(int argc, char** argv) {
   if (argc == 4 && std::string(argv[3]) != "unfused") return 2;
   const bool fused = argc < 4;
   try {
-    fixture(std::string(argv[1]) + "/qwen4exp_coder", false, backend, fused);
-    fixture(std::string(argv[1]) + "/qwen4exp_parent", true, backend, fused);
+    const std::string dir = argv[1];
+    fixture(dir + "/qwen4exp_coder", false, backend, fused);
+    fixture(dir + "/qwen4exp_parent", true, backend, fused);
     {  // the parent packed (flyx pack): its table read through the .flyx file in every placement, disk's too
-      const std::filesystem::path dir = std::filesystem::temp_directory_path() /
-                                        ("flyx-qwen4exp-packed-" + backend + "-" + std::to_string(os::process_id()));
-      std::filesystem::create_directories(dir);
-      const std::string packed = (dir / "qwen4exp_parent.flyx").string();
+      const std::filesystem::path pdir = std::filesystem::temp_directory_path() /
+                                         ("flyx-qwen4exp-packed-" + backend + "-" + std::to_string(os::process_id()));
+      std::filesystem::create_directories(pdir);
+      const std::string packed = (pdir / "qwen4exp_parent.flyx").string();
       ModelFile gguf;
       std::string err;
-      require(gguf.open(std::string(argv[1]) + "/qwen4exp_parent.gguf", &err) &&
+      require(gguf.open(dir + "/qwen4exp_parent.gguf", &err) &&
                   modelfile::write_packed(gguf, {}, packed, &err),
               "the parent packed: " + err);
-      fixture(std::string(argv[1]) + "/qwen4exp_parent", true, backend, fused, packed);
+      fixture(dir + "/qwen4exp_parent", true, backend, fused, packed);
       std::error_code ignored;
-      std::filesystem::remove_all(dir, ignored);
+      std::filesystem::remove_all(pdir, ignored);
     }
-    fixture(std::string(argv[1]) + "/qwen4exp_mixed", true, backend, fused);
+    fixture(dir + "/qwen4exp_mixed", true, backend, fused);
+    test_drafters(dir, backend, fused);
+    test_vision(dir, backend, fused);
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "%s\n", ex.what());
     return 1;

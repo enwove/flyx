@@ -275,14 +275,15 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     if (!m->states.gdn.empty())
       for (const GdnDims& gd : m->states.gdn) pre_floats = std::max(pre_floats, GdnBufs::prefill(Rg, gd).floats());
 
+    const int mcat_rows = n.hc_streams ? std::max(R, n.hc_streams) : R;
     size_t slot_p = size_t(R) * n.proj;
-    if (n.mtp) slot_p = std::max(slot_p, align_f(size_t(R) * 2 * H) + size_t(R) * H);
+    if (n.mtp) slot_p = std::max(slot_p, align_f(size_t(mcat_rows) * 2 * H) + size_t(R) * H);
     if (n.feats) slot_p = std::max(slot_p, size_t(R) * n.ckv);
     float* base_p = f(slot_p);
     b->proj = base_p;
     if (n.mtp) {
       b->mcat = base_p;
-      b->mhn = base_p + align_f(size_t(R) * 2 * H);
+      b->mhn = base_p + align_f(size_t(mcat_rows) * 2 * H);
     }
     if (n.feats) b->ckv = base_p;
 
@@ -334,7 +335,8 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->ckv = f(size_t(R) * n.ckv);
     }
     if (n.mtp) {
-      b->mcat = f(size_t(R) * 2 * H);
+      const int mcat_rows = n.hc_streams ? std::max(R, n.hc_streams) : R;
+      b->mcat = f(size_t(mcat_rows) * 2 * H);
       b->mx = f(size_t(R) * H);
       b->mhn = f(size_t(R) * H);
     }
@@ -344,8 +346,10 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   // A prefill set's rows in float32 too when NVFP4 weights take NVFP4 inputs.
   const bool f32_rows = prefill && m->opt.kernels.prefill_fp4;
   const bool need_glu = prefill && n.glu;
-  const size_t scratch_size = scratch_bytes(R, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
-  b->scratch = scratch_carve(alloc(scratch_size), scratch_size, R, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
+  const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
+  const size_t scratch_size = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
+  b->scratch =
+      scratch_carve(alloc(scratch_size), scratch_size, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
 }
 
 template <class Alloc>
@@ -1593,7 +1597,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->eprob = s->alloc<float>(size_t(kEagleBeamMax));
   }
   if (m->mtp_block >= 0 || m->eagle4_block >= 0) {
-    s->mg = s->alloc<float>(H);
+    s->mg = s->alloc<float>(std::max(H, m->states.ring_width));
     s->mtok = s->alloc<int>(FLYX_MAX_ROWS + 1);
     s->mcand = s->alloc<int>(ops::kMtpCands);
     s->mval = s->alloc<float>(ops::kMtpCands);
