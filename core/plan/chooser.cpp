@@ -421,6 +421,7 @@ LiveAction live_action(const ChooserInputs& in, const Candidate& c) {
     a.why = "the CPU path's own archive (another representation)";
   else {
     a.live = true;
+    a.hybrid_mode = loaded.gpu_order ? 2 : 1;
     a.hybrid_start = c.decode_path == kMapped ? 0
                      : int(std::lround(255 * (c.gpu_order ? whole_pair_share(in.rates) : hybrid_share(in.rates, c.rounds))));
   }

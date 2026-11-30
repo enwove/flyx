@@ -169,6 +169,7 @@ void layout_decides() {
   hy.loaded_gpu_order = true;  // a whole-pair load
   const auto w = plan::live_action(hy, whole), m = plan::live_action(hy, mapped);
   check(w.live && w.hybrid_start == int(std::lround(255 * ws)) && m.live && m.hybrid_start == 0 &&
+            w.hybrid_mode == 2 && m.hybrid_mode == 2 && to_mapped.hybrid_mode == 1 &&
             plan::candidate_name(whole).find("-whole") != std::string::npos,
         "live: on a whole-pair load its take restarts at the whole-pair split, the mapped path's at 0");
 

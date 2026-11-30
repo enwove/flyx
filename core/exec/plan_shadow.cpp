@@ -350,7 +350,7 @@ void PlanShadow::apply_live(const flyx_backend_api* api, flyx_bmodel* bm, Begin*
     return;
   const plan::LiveAction a = plan::live_action(in_, candidates_[size_t(pick)]);
   if (!a.live) return;
-  const flyx_cold_plan p{a.hybrid_start, a.hybrid_cap, 1, 0, epoch_ + 1};
+  const flyx_cold_plan p{a.hybrid_start, a.hybrid_cap, a.hybrid_mode, 0, epoch_ + 1};
   flyx_cold_state st{};
   if (api->plan_apply(bm, &p, &st) != 0) {
     b->live_why = std::string("plan_apply: ") + api->last_error();

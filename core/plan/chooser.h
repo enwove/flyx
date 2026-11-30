@@ -197,6 +197,7 @@ double whole_pair_share(const Rates& r);
 struct LiveAction {
   bool live = false;                      // a plan_apply can give it
   int hybrid_start = -1, hybrid_cap = -1;  // flyx_cold_plan's
+  int hybrid_mode = -1;                    // ... the load's own mode (1 gate|up, 2 whole pairs): a restart keeps it
   std::string why;                        // where not live
 };
 LiveAction live_action(const ChooserInputs& in, const Candidate& c);
