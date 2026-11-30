@@ -127,7 +127,7 @@ struct KernelOptions {
                               // (gemm_blocks_staged_runs)
   bool round_glu = true;      // a round's SwiGLU in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
   int moe_tc = -1;            // measurement: bf16 experts' prefill GEMMs on this of kMoeBf16PassConfigs (kTcConfigs
-                              // numbers; -1: moe_bf16_pass's default, 11)
+                              // numbers; -1: moe_bf16_pass's default, 7)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
                               // configuration (moe_dp4a_name); -1: the tables' rules (moe_gate_up_dp4a)
   bool side_stream = true;    // a round's narrow GEMMs of a stack on the launch's side stream (gemm_blocks_staged_runs)
@@ -352,9 +352,9 @@ void gemm_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y,
 // gemm_fp4() for more than 16 rows.  Explicit entry points for tests and
 // benchmarks: cfg picks one of kTcConfigs compiled configurations (all give
 // the same bits), -1 the default.
-// block tiles 64 x 128, 128 x 128, 64 x 64, 64 x 32; 64 x 32, 64 x 64, 64 x 128 deeper; 128 x 32, 128 x 64; 64 x 64,
-// 64 x 32, 64 x 128 in k-tiles of 64 (bf16 weights, K % 64 == 0)
-constexpr int kTcConfigs = 12;
+// block tiles 64 x 128, 128 x 128, 64 x 64, 64 x 32; 64 x 128 in 4 stages; 64 x 64, 64 x 32, 64 x 128 in k-tiles of
+// 64 (bf16 weights, K % 64 == 0) (gemm_prefill.cu)
+constexpr int kTcConfigs = 8;
 void gemm_tc(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int M, bool accumulate,
              const Launch& L, int cfg = -1);
 void gemm_fp4_tc(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
@@ -2299,10 +2299,10 @@ int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts);
 // [n_experts][N][K], out [pair][ld_out] (N columns) times W.rs[expert] (null: 1), over the tasks sc holds (grouped
 // kMoeBf16PassRows rows a task, max_tiles of them at most).  A row's sums are the same MMAs in any pass and on every
 // configuration of kMoeBf16PassConfigs (those of kTcConfigs with block tiles of 64 rows; KernelOptions::moe_tc, by
-// default 11: 64 x 128 in k-tiles of 64).  moe_bf16_pass_takes: whether they take rows of K values (their 16-byte
+// default 7: 64 x 128 in k-tiles of 64).  moe_bf16_pass_takes: whether they take rows of K values (their 16-byte
 // loads); other widths keep the CUDA-core kernels.
 constexpr int kMoeBf16PassRows = 64;
-inline constexpr int kMoeBf16PassConfigs[] = {0, 2, 3, 4, 5, 6, 9, 10, 11};
+inline constexpr int kMoeBf16PassConfigs[] = {0, 2, 3, 4, 5, 6, 7};
 bool moe_bf16_pass_takes(int K);
 void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int K, const MoeScratch& sc, int max_tiles,
                    int top_k, float* out, int ld_out, const Launch& L);

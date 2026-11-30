@@ -467,16 +467,17 @@ void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, c
 // 2-24% faster than 1 with bf16 weights; with NVFP4 up to 15% faster on the
 // narrow shapes and within 6% on the wide ones.  2: 64 x 64 and 3: 64 x 32
 // (two warps along N), for a short pass whose 64 x 128 tiles leave SMs idle:
-// a 2560-column weight is 20 such tiles per 64 rows.  4: 64 x 32 in 6 stages,
-// 5: 64 x 64 in 4, 6: 64 x 128 in 4, 7: 128 x 32 in 6, 8: 128 x 64 in 4:
-// deeper pipelines for a short pass, whose few k-tiles in flight a block leave
-// it waiting on memory (a long K most: 12B's MLP down projection, K 15360, in
-// 64 x 32 tiles of 2 stages streams its weights at 400 GB/s of the RTX PRO
-// 6000's 1.8 TB/s).  9: 64 x 64 in 3 stages, 10: 64 x 32 in 4, 11: 64 x 128 in
-// 2, in k-tiles of 64 (bf16 weights, K % 64 == 0; else 5's, 4's and 6's tiles):
-// a stage reads 128 bytes of a weight row, not 64, and a short pass streams its
-// weights at up to 1.4 TB/s there (12B's down projection at 24 rows: 155 -> 96
-// us), faster than 4-8 (tc_auto_config).
+// a 2560-column weight is 20 such tiles per 64 rows.  0, 2 and 3 are
+// tc_auto_config's rule by 64 x 128 tiles an SM; 1 an explicit cfg's alone.
+// 5: 64 x 64 in 3 stages, 6: 64 x 32 in 4, 7: 64 x 128 in 2, in k-tiles of 64
+// (bf16 weights, K % 64 == 0; else 2's, 3's and 4's tiles): a stage reads 128
+// bytes of a weight row, not 64, so a short pass, whose blocks hold few
+// k-tiles in flight, streams its weights at up to 1.4 TB/s of the RTX PRO
+// 6000's 1.8 (cuda_bench tcg; 12B's MLP down projection, K 15360, at 24 rows:
+// 97 us, against 291 in 3's tiles and 179 in 4's): tc_auto_config's rule for a
+// short pass of bf16 weights, and 7 a bf16 experts' pass (moe_bf16_pass).  4:
+// 64 x 128 in 4 stages, what 7 runs as where K % 64 != 0 (an experts' pass of
+// such widths).
 namespace {
 // Those configurations by number (kTcConfigs), each one's kernel: WN x WM warps of 64 x (BN / WN) (a block tile of
 // 64 WM x BN), ST stages, k-tiles of BK.  k32: where k-tiles of 64 cannot be (NVFP4 weights, K % 64 != 0), the
@@ -485,9 +486,8 @@ struct TcTile {
   int wn, wm, st, bn, bk, k32;
 };
 constexpr TcTile kTcTiles[kTcConfigs] = {
-    {4, 1, 2, 128, 32, 0}, {4, 2, 3, 128, 32, 1}, {4, 1, 2, 64, 32, 2},  {2, 1, 2, 32, 32, 3},
-    {2, 1, 6, 32, 32, 4},  {4, 1, 4, 64, 32, 5},  {4, 1, 4, 128, 32, 6}, {2, 2, 6, 32, 32, 7},
-    {4, 2, 4, 64, 32, 8},  {4, 1, 3, 64, 64, 5},  {2, 1, 4, 32, 64, 4},  {4, 1, 2, 128, 64, 6}};
+    {4, 1, 2, 128, 32, 0}, {4, 2, 3, 128, 32, 1}, {4, 1, 2, 64, 32, 2}, {2, 1, 2, 32, 32, 3},
+    {4, 1, 4, 128, 32, 4}, {4, 1, 3, 64, 64, 2},  {2, 1, 4, 32, 64, 3}, {4, 1, 2, 128, 64, 4}};
 
 // f(std::integral_constant<int, c>{}) for the configuration c that configuration C runs as: C, or its k32 where its
 // k-tiles of 64 cannot be.
@@ -561,7 +561,7 @@ void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int 
                    int top_k, float* out, int ld_out, const Launch& L) {
   // By default 64 x 128 in k-tiles of 64 (RTX PRO 6000, 26B-A4B's experts in passes of 100 to 4096 rows: within 2%
   // of the best configuration at every count, 35-40% under the k-tiles of 32 at 100 rows, 20-30% at 4096).
-  const int cfg = opts(L).moe_tc < 0 ? 11 : opts(L).moe_tc;
+  const int cfg = opts(L).moe_tc < 0 ? 7 : opts(L).moe_tc;
   if (std::find(std::begin(kMoeBf16PassConfigs), std::end(kMoeBf16PassConfigs), cfg) == std::end(kMoeBf16PassConfigs))
     throw std::invalid_argument("moe_bf16_pass: configuration " + std::to_string(cfg) +
                                 " is not one of kMoeBf16PassConfigs (64-row block tiles)");
@@ -626,8 +626,7 @@ int tc_pick(const TcCand* c, int n, int M, int N, int64_t sms, double cover) {
 // the one whose blocks reach the most SMs (up to half the slots, one block an
 // SM here), then of the fewest waves, then the widest: RTX PRO 6000
 // (cuda_bench tcg, Gemma 4's dense shapes at 24-256 rows) 1.7% over the best
-// configuration of each shape and row count, against 32% for the deeper
-// pipelines in k-tiles of 32 (configurations 4-8) alone.
+// configuration of each shape and row count.
 // Otherwise by its 64 x 128 tiles per SM (b):
 // 64 x 32 below b = 0.5, 64 x 64 below 6 (NVFP4) or 2.5 (bf16 weights), else
 // 64 x 128.  From cuda_bench tc on the RTX 5070 Ti (Qwen3.5-4B shapes, 32-2048
@@ -639,7 +638,7 @@ int tc_auto_config(int M, int N, int K) {
   const int64_t sms = device_sm_count();
   if constexpr (!FP4) {
     if (M <= 256 && K % 64 == 0) {
-      const TcCand cands[] = {tc_cand<FP4, GLU, 11>(), tc_cand<FP4, GLU, 9>(), tc_cand<FP4, GLU, 10>()};
+      const TcCand cands[] = {tc_cand<FP4, GLU, 7>(), tc_cand<FP4, GLU, 5>(), tc_cand<FP4, GLU, 6>()};
       return tc_pick(cands, 3, M, N, sms, 0.5);
     }
   }
