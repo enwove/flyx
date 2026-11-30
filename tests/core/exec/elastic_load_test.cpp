@@ -728,12 +728,14 @@ int main(int argc, char** argv) {
     check(ref_tokens.size() == 12, "plain reference generated 12 tokens");
   }
 
-  // The ordinary load chooses the placement first. Spare room can buy a wider pass.
-  for (int trial = 0; trial < 5; ++trial) {
+  // The ordinary load chooses the placement first. Spare room can buy a wider pass, a whole number of the load's own
+  // passes: trial 5's spare room holds a little more than two passes' buffers more, so three (3,072 rows), where
+  // halving from 4,096 gave two.
+  for (int trial = 0; trial < 6; ++trial) {
     reset_hooks();
     g_expert_caps = g_mapped_experts = true;
     g_total_vram = 16ull << 30;
-    g_free_vram = (trial == 1 ? 11ull : 15ull) << 30;
+    g_free_vram = trial == 1 ? 11ull << 30 : trial == 5 ? (45ull << 30) / 4 : 15ull << 30;
     g_session_bytes = 1ull << 30;
     if (trial == 2 || trial == 4) {
       g_refusal = Refusal::size;
@@ -757,8 +759,8 @@ int main(int argc, char** argv) {
       check(e.prefill_end(0, 3000, 1032) == 1024 && e.prefill_end(0, 3000, 2000) == 2048,
             "checkpoint cuts retain their original arithmetic at either side of a chunk boundary");
     }
-    constexpr int rows[] = {4096, 2048, 1024, 1024, 2048};
-    constexpr int opens[] = {1, 1, 3, 1, 2};
+    constexpr int rows[] = {4096, 2048, 1024, 1024, 2048, 3072};
+    constexpr int opens[] = {1, 1, 3, 1, 2, 1};
     check(e.prefill_chunk() == rows[trial] && g_used_experts == 4 && e.options().max_ctx == 4096 &&
               g_open_calls == opens[trial],
           "mapped prefill fits spare workspace or restores the original pass at the same residency");

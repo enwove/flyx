@@ -570,14 +570,18 @@ bool Engine::widen_mapped_prefill(const plan::KvTiers& tiers, int session_limit,
   if (before.host) sessions = std::min(sessions, host_room / before.host);
   if (!sessions) return true;
   const uint64_t spare = budget_.sessions_room - sessions * before.device;
-  // Use the same upper bound as the automatic pass size. Start from the observed scratch per row,
-  // then verify the actual workspace and sequence bills with the unchanged layout.
-  int rows = std::min(opt_.max_ctx, retry_rows ? retry_rows : 4096) / prefill_align_ * prefill_align_;
-  while (rows > prefill_chunk_ &&
-         double(rows - prefill_chunk_) / prefill_chunk_ > double(spare) / budget_.workspace.bytes())
-    rows = (rows / 2) / prefill_align_ * prefill_align_;
-  if (rows <= prefill_chunk_) return true;
-  retry_rows = (rows / 2) / prefill_align_ * prefill_align_;
+  // Use the same upper bound as the automatic pass size, in whole passes of the load's own size: prefill_end joins
+  // them, so a prompt's passes still end where the load's do (the same bits, numerics.md: K), and the width follows
+  // the spare room a pass at a time rather than by halving (halving made the first token 10-11% slower between
+  // neighbouring splits, NVFP4 at 84 and 86 experts per layer).  The workspace is taken to grow with the rows (its
+  // fixed part too, which errs toward narrower), then the actual workspace and sequence bills are verified with the
+  // unchanged layout; a refusal (a reload) retries with half the passes, as many reloads at most as halving took.
+  const int base = prefill_chunk_;
+  const int most = std::min(opt_.max_ctx, retry_rows ? retry_rows : 4096) / base;
+  const double fits = 1.0 + double(spare) / double(budget_.workspace.bytes());
+  const int rows = base * std::max(1, int(std::min<double>(most, fits)));
+  if (rows <= base) return true;
+  retry_rows = base * std::max(1, rows / base / 2);
   flyx_plan* wide = nullptr;
   if (plan::lower_prefill(api_, bm_, *model_, rows, &wide) != 0) return false;
   if (!plan::refit_workspace(api_, bm_, tiers, sessions, host_room, &ledger_, &budget_)) {
