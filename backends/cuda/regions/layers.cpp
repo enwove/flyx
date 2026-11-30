@@ -1807,8 +1807,10 @@ static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* ms
 }
 
 static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {
-  return f.mapped && f.mapped->hybrid_down && moe_situ_exact(ps.v.L, ps.rows, f.gate_up) && msc && msc->down_buf &&
-         msc->q8_a && msc->q8_capacity() >= size_t(ps.rows) * size_t(f.top_k) * size_t(f.inter);
+  return f.mapped && f.mapped->hybrid_down && f.mapped->cpu_ok_down &&
+         ((ps.hybrid_down >> int(ps.rows >= kHybridTakeWideRows)) & 1) &&
+         moe_situ_exact(ps.v.L, ps.rows, f.gate_up) && msc && msc->down_buf && msc->q8_a &&
+         msc->q8_capacity() >= size_t(ps.rows) * size_t(f.top_k) * size_t(f.inter);
 }
 
 // Rings the CPU for this visit (ids: the gate|up GEMM's; copies: gather_plan's, or null) and returns the ids the GPU's
@@ -1826,7 +1828,7 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   a.rows = ps.rows;
   a.top_k = f.top_k;
   a.experts = f.n_experts;
-  a.cpu_ok = f.mapped->cpu_ok;
+  a.cpu_ok = with_down ? f.mapped->cpu_ok_down : f.mapped->cpu_ok;
   a.take = f.mapped->hybrid_take_for(ps.rows);
   a.share = f.mapped->hybrid_share;
   a.slot = f.mapped->hybrid_slot(ps.rows);

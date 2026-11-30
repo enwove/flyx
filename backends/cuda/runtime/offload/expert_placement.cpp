@@ -178,6 +178,8 @@ void OffloadRuntime::finish_prompt(cudaStream_t stream) {
 
 HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }
 
+bool OffloadRuntime::has_hybrid_down() const { return mapped_ && mapped_->has_hybrid_down(); }
+
 void OffloadRuntime::hybrid_wake(bool hands_off) const {
   if (auto* pool = hybrid()) pool->wake(hands_off);
 }

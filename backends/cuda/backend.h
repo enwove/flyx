@@ -1542,6 +1542,9 @@ struct Pass {
   // Row classes (bit 0: fewer than kHybridTakeWideRows rows, bit 1: more) whose rounds the per-token hybrid runs
   // plain: their MoE layers record none of the hand-off (hybrid_round).
   uint8_t hybrid_plain = 0;
+  // Row classes (bit 0: narrow, bit 1: wide) running whole-pair hybrid visits (gate|up + exact SiTU + down;
+  // hybrid_down_round).
+  uint8_t hybrid_down = 0;
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }
