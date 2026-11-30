@@ -597,7 +597,10 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
     const flyx_strata_request measure = strata_request(&strata_dir);
     const double freeze_t0 = os::now_ms();
     plan::freeze_auto_switch(api_, bm_, tiers, &budget_, &measure, &ledger_, session_limit);
-    strata_spent_ms_ += os::now_ms() - freeze_t0;  // the load's probe time, every pass and reopen of it
+    // The load's probe time, every pass and reopen of it; the kernels' first launches (warm_ms) apart, a cost the
+    // backend pays once and not measurement.
+    const double warm = budget_.switch_measured ? std::max(0.0, budget_.switch_report.warm_ms) : 0.0;
+    strata_spent_ms_ += std::max(0.0, os::now_ms() - freeze_t0 - warm);
     if (session_limit != 1) plan::fit_second_session(api_, bm_, *tiers, ledger_, &budget_, session_limit == 0);
     tiers->strata_from = budget_.layout.strata_from;  // the pair's, where fit_second_session placed one
     const uint64_t f = current_floor();
@@ -666,8 +669,12 @@ void Engine::log_memory_plan(int asked_ctx) const {
                            : r.source == FLYX_STRATA_PINNED ? "explicit"
                                                             : "placement rule";
       const std::string at = size.strata_from < opt_.max_ctx ? std::to_string(size.strata_from) : "none";
-      log::info("flyx: AUTO switch %s (%s: %d depths in %.0f ms; %s)", at.c_str(), source, r.points, r.wall_ms,
-                r.note);
+      // The kernels' first launches apart: a one-time module load is not the probe's time.
+      const double warm = std::clamp(r.warm_ms, 0.0, r.wall_ms);
+      const std::string loaded =
+          warm >= 0.5 ? ", its kernels loaded first in " + std::to_string(int(warm + 0.5)) + " ms" : "";
+      log::info("flyx: AUTO switch %s (%s: %d depths in %.0f ms%s; %s)", at.c_str(), source, r.points,
+                r.wall_ms - warm, loaded.c_str(), r.note);
     }
     if (budget_.layout.copy_host > 0 && size.copies > 0) {
       const int hosted = std::min(budget_.layout.copy_host, size.copies);

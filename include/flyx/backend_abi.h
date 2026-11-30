@@ -1176,7 +1176,8 @@ typedef struct {
   uint64_t plan_id;    /* the engine's identity of the model's files and drafters (from their names, sizes and times) */
   const char* cache_dir; /* where measured advice is kept between loads of this user; NULL or "": nowhere */
   double spent_ms;       /* the engine's clock: the time this load's earlier calls took (retries and reopens of the
-                          * model included); the backend's time for measuring is the load's, less this */
+                          * model included), their reports' warm_ms apart; the backend's time for measuring is the
+                          * load's, less this */
 } flyx_strata_request;
 
 /* Where the advice for a prepared layout comes from (flyx_strata_report::source). */
@@ -1189,6 +1190,9 @@ typedef struct {
   int32_t strata_from; /* what FLYX_STRATA_ADVISE now reports for the layout prepared (max_ctx or more: no copy) */
   int32_t points;      /* depths measured (0: none) */
   double wall_ms;      /* the host time the call took */
+  double warm_ms;      /* of wall_ms: the first launches of the kernels it measures (their modules loaded, as CUDA's
+                        * lazy loading does at first use), a cost of the load's once and no part of the time the load
+                        * gives measuring (flyx_strata_request::spent_ms counts the rest) */
   char note[160];      /* why, for the load's log (NUL-terminated) */
 } flyx_strata_report;
 
@@ -1393,10 +1397,12 @@ typedef struct flyx_backend_api {
    * earlier load measured), what the backend needs to recommend a switch, given the rounds `req` describes.  It may
    * run kernels and allocate briefly; it creates no sequence and leaves the memory it found.  seq_size's
    * FLYX_STRATA_ADVISE then reports the measured switch for any layout of this context (and stays free of device
-   * work).  Measurements answer for the placement they were made on alone (C, the device part, the hosted copies), and
-   * only move the switch earlier than the advice without them.  Every call first forgets what an earlier one
-   * prepared; `req` NULL only forgets (the engine froze another placement).  Returns 0 with `out` filled, non-zero on
-   * error (the advice then as without measurements).  NULL: the advice needs no preparation. */
+   * work).  Measurements answer for the placement they were made on alone (C, the device part as far as they read
+   * it, the hosted copies), and only move the switch earlier than the advice without them.  Every call first forgets
+   * what an earlier one prepared; `req` NULL only forgets (the engine froze another placement), its report's source
+   * FLYX_STRATA_PINNED where a backend option sets the switch (at or past the context too: no copy then, as for a
+   * model the backend keeps none for, whose report says FLYX_STRATA_DEFAULT).  Returns 0 with `out` filled, non-zero
+   * on error (the advice then as without measurements).  NULL: the advice needs no preparation. */
   int (*prepare_strata_advice)(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
                                flyx_strata_report* out);
 } flyx_backend_api;

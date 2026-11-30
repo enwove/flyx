@@ -40,10 +40,12 @@ struct Round {
 };
 
 // Of a round's `rows` rows at `depth` positions: the rest of the round (the round timed at round_at less its attention
-// there) plus this depth's attention, and the bytes its stagings and hosted copies cross the bus with.
-bool price(const Evidence& e, const Width& w, const Point& at_short, const Point& at, Round* out) {
-  const double rest = w.round_ms - at_short.exact_ms;
-  if (!(w.round_ms > 0) || !(rest >= 0)) return false;  // no calibration, or attention timed above its round
+// there, moved by `rest_shift` ms) plus this depth's attention, and the bytes its stagings and hosted copies cross the
+// bus with.
+bool price(const Evidence& e, const Width& w, const Point& at_short, const Point& at, double rest_shift, Round* out) {
+  const double timed_rest = w.round_ms - at_short.exact_ms;
+  if (!(w.round_ms > 0) || !(timed_rest >= 0)) return false;  // no calibration, or attention timed above its round
+  const double rest = std::max(0.0, timed_rest + rest_shift);
   const double reach = double(at.depth) + at.rows;      // the positions the round's rows read
   const double staged = std::max(0.0, reach - std::max(0, e.staged_from));
   double stage_ms = 0, copy_ms = 0;
@@ -75,10 +77,25 @@ std::string ms(double v) {
 
 }  // namespace
 
+int reach(const Evidence& e) {
+  long long r = 0;
+  for (const Point& q : e.points) r = std::max(r, (long long)q.depth + q.rows);
+  return int(std::min<long long>(r, INT32_MAX));
+}
+
+int reach(const std::vector<int>& depths, int rows) {
+  long long r = 0;
+  for (const int d : depths) r = std::max(r, (long long)d + std::max(1, rows));
+  return int(std::min<long long>(r, INT32_MAX));
+}
+
+int keyed_device(int device_positions, int reach) { return std::clamp(device_positions, 0, std::max(0, reach)); }
+
 Decision decide(const Evidence& e, const Placement& p, int fallback) {
   Decision d;
-  const int ctx = std::max(0, p.ctx);
-  if (e.ctx != ctx || e.device_positions != p.device_positions || e.hosted_copies != std::max(0, p.hosted_copies)) {
+  const int ctx = std::max(0, p.ctx), measured = reach(e);
+  if (e.ctx != ctx || e.hosted_copies != std::max(0, p.hosted_copies) ||
+      keyed_device(e.device_positions, measured) != keyed_device(p.device_positions, measured)) {
     d.why = "evidence of another placement";
     return d;
   }
@@ -113,12 +130,18 @@ Decision decide(const Evidence& e, const Placement& p, int fallback) {
       const Width& w = e.widths[i];
       const Point* s = find(e, e.round_at, w.rows);
       const Point* q = find(e, depth, w.rows);
-      Round r;
-      if (!s || !q || !price(e, w, *s, *q, &r)) {
+      // round_at's spread is time: its attention there (a few launches of tens of microseconds, a GPU waking from
+      // idle) prices the rest of every round, so it moves that rest by as many milliseconds at every depth, either
+      // way, never the ratio of two deep rounds by its own ratio.  The depth's own spread stays a ratio against the
+      // copy: a deep timing that is itself noisy keeps the rule conservative.
+      const double jitter = s ? std::max(0.0, s->spread) * std::max(s->exact_ms, s->strata_ms) : 0;
+      Round more, less;
+      if (!s || !q || !price(e, w, *s, *q, jitter, &more) || !price(e, w, *s, *q, -jitter, &less)) {
         d.why = "a width unmeasured or unpriced at " + std::to_string(depth);
         return d;
       }
-      const double worst = r.exact_lo / r.strata_hi / (1 + std::max({0.0, q->spread, s->spread}));
+      const double worst = std::min(more.exact_lo / more.strata_hi, less.exact_lo / less.strata_hi) /
+                           (1 + std::max(0.0, q->spread));
       any = std::min(any, worst);
       if (i >= first_primary) primary = std::min(primary, worst);
     }
@@ -144,23 +167,12 @@ std::vector<int> schedule(const Placement& p, int fallback, int rows, int round_
   const int ctx = std::max(0, p.ctx), upper = std::min(fallback, ctx);
   const int deepest = upper - std::max(1, rows);
   if (round_at <= 0 || fallback <= kExactFloor || ctx <= kExactFloor || deepest < 8192) return {};
-  std::vector<int> deep;
-  for (long long l = 8192; l < deepest; l *= 2) deep.push_back(int(l));
-  if (const int last = deepest / 1024 * 1024; last >= 8192 && (deep.empty() || last > deep.back()))
-    deep.push_back(last);
-  // Nearest the fallback first, then nearest the device part: where a measurement can move the switch.
-  const auto gap = [](int a, int b) {
-    return std::abs(std::log2(double(std::max(a, 1))) - std::log2(double(std::max(b, 1))));
-  };
-  const int dev = std::clamp(p.device_positions, 1, ctx);
-  std::stable_sort(deep.begin(), deep.end(), [&](int a, int b) {
-    const double ga = gap(a, upper), gb = gap(b, upper);
-    if (ga != gb) return ga < gb;
-    return gap(a, dev) < gap(b, dev);
-  });
-  if (deep.size() > size_t(kMaxDepths)) deep.resize(size_t(kMaxDepths));
+  // The deepest powers of two a round's rows fit before the fallback, the deepest first: nearest the switch a
+  // measurement can move, and each a depth no small move of the fallback takes away.
+  int top = 8192;
+  while (top <= deepest / 2) top *= 2;
   std::vector<int> out{round_at};
-  out.insert(out.end(), deep.begin(), deep.end());
+  for (int l = top; l >= 8192 && int(out.size()) <= kMaxDepths; l /= 2) out.push_back(l);
   return out;
 }
 
@@ -229,6 +241,17 @@ void add_options(Key* key, const Options& o) {
   key->add("kernels", list({o.attention, o.tuning, o.fusion}));
   key->add("stage", list({o.stage_ahead, o.stage_dma, o.stage_blocks, o.stage_window, o.copy_slots, o.copy_chunks,
                           o.compact, o.pageable_kv, o.pinned_host_mb}));
+}
+
+void add_schedule(Key* key, const Placement& p, const std::string& resolved, const std::vector<int>& rows,
+                  int round_at, const std::vector<int>& depths) {
+  int widest = 1;
+  std::string r, at;
+  for (const int x : rows) widest = std::max(widest, x), r += std::to_string(x) + ",";
+  for (const int d : depths) at += std::to_string(d) + ",";
+  key->add("ctx", p.ctx).add("device", keyed_device(p.device_positions, reach(depths, widest)));
+  key->add("hosted", std::max(0, p.hosted_copies)).add("placed", resolved);
+  key->add("rows", r).add("round_at", round_at).add("depths", at);
 }
 
 std::string record_path(const std::string& dir, const Key& key) {
@@ -432,12 +455,18 @@ Prepared prepare(Mode mode, const std::string& dir, const Key& key, const std::v
     }
     std::string why;
     e = Evidence{};
-    if (!probe(remaining, &e, &why)) {
+    double warm = 0;
+    const bool measured = probe(remaining, &e, &warm, &why);
+    // The probe's kernels' first launches are no part of the deadline (a value it could not have spent counts as
+    // none): every check below takes the call's time less them.
+    p.warm_ms = std::isfinite(warm) ? std::clamp(warm, 0.0, spent()) : 0.0;
+    const auto measuring = [&] { return spent() - p.warm_ms; };
+    if (!measured) {
       p.why = "nothing measured: " + why;
       return p;
     }
-    if (!e.complete || !(e.wall_ms <= remaining) || !(spent() <= left_ms)) {
-      p.why = "the probe did not finish within " + ms(remaining) + " ms (" + ms(spent()) + " ms)";
+    if (!e.complete || !(e.wall_ms <= remaining) || !(measuring() <= left_ms)) {
+      p.why = "the probe did not finish within " + ms(remaining) + " ms (" + ms(measuring()) + " ms)";
       return p;
     }
     if (!valid(e, rows, depths, &why)) {
@@ -447,10 +476,10 @@ Prepared prepare(Mode mode, const std::string& dir, const Key& key, const std::v
     // The deadline holds to the commit: the record's rename (its last step) and the evidence's use.  A record that
     // could not be written is no reason to drop evidence measured in time; one too late to commit is.
     const auto deadline = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                      std::chrono::duration<double, std::milli>(left_ms));
+                                      std::chrono::duration<double, std::milli>(left_ms + p.warm_ms));
     const bool stored = records && store(dir, key, e, deadline);
     if (!stored && std::chrono::steady_clock::now() > deadline) {
-      p.why = "the probe's evidence ready past the load's probe time (" + ms(spent()) + " ms)";
+      p.why = "the probe's evidence ready past the load's probe time (" + ms(measuring()) + " ms)";
       return p;
     }
     p.evidence = std::make_shared<const Evidence>(std::move(e));

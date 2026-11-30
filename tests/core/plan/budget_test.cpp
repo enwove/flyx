@@ -211,6 +211,7 @@ void check_copy_bytes() {
 struct Strata {
   uint64_t kv = 1000, copy = 100, stage = 50, free = 0;
   int copies = 4, window = 256, guard = 64, user = -1, lock = INT32_MAX;
+  bool keeps_copy = true;  // false: a model the backend keeps no copy for (every position exact, whatever the switch)
   int advice_calls = 0;
   int (*advise)(const flyx_seq_layout&) = nullptr;
 } g_b;
@@ -234,7 +235,7 @@ int seq_size_b(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
   *out = {};
   const int ctx = l->max_ctx, dev = std::clamp(l->device_positions, 0, ctx);
   const int from = l->method == FLYX_KV_AUTO ? switch_of(*l) : l->method == FLYX_KV_STRATA ? 0 : ctx;
-  const bool copy = from < ctx;
+  const bool copy = from < ctx && g_b.keeps_copy;
   const int hosted = copy ? std::clamp(l->copy_host, 0, g_b.copies) : 0;
   const int stage = copy && dev < ctx ? std::max(g_b.window, from + g_b.guard - dev) : 0;
   out->device = uint64_t(dev) * g_b.kv + uint64_t(stage) * g_b.stage +
@@ -457,7 +458,8 @@ void check_frozen_switch() {
 
 // A backend that measures (ABI 60 prepare_strata_advice): called once, for the placement with the copy, before the
 // advice is asked; its answer then the advice for any layout.  rc: what it returns; answer: the switch it measured
-// (-1: none, the placement's rule stays).  Called without rounds (req NULL), it forgets them (forgets counts those).
+// (-1: none, the placement's rule stays).  Called without rounds (req NULL), it forgets them (forgets counts those),
+// its report FLYX_STRATA_PINNED where a backend option (user) sets the switch, as CUDA's is.
 struct Measures {
   int calls = 0, forgets = 0, rc = 0, answer = -1;
   // The backend turning its measurements down after preparing them (as CUDA's placement check can): only the first
@@ -472,6 +474,7 @@ int prepare_b(flyx_bmodel*, const flyx_seq_layout* l, const flyx_strata_request*
     ++g_m.forgets;
     g_b.advise = advise_part;
     *out = {};
+    out->source = g_b.user >= 0 ? FLYX_STRATA_PINNED : FLYX_STRATA_DEFAULT;
     return 0;
   }
   ++g_m.calls;
@@ -721,6 +724,28 @@ void check_measured_switch() {
       load_m(10000000, kCtx, &e, true, 1, m);
       check(e.ok && g_m.calls == 0, std::string("--kv-method ") + m + ": not measured");
     }
+  }
+  {  // no copy kept: a backend option at or past the context names the switch (the log's "(the switch: a backend
+     // option)"), a model the backend keeps no copy for is the backend's; seq_size alone answers the same for both
+    for (const int user : {kCtx, 2 * kCtx}) {
+      reset_m();
+      g_b.lock = 9000;
+      g_b.user = user;
+      Loaded opt;
+      load_m(10000000, kCtx, &opt);
+      check(opt.ok && g_m.calls == 0 && effective(opt.budget.layout) == kCtx &&
+                opt.budget.switch_note == "a backend option",
+            "strata_from=" + std::to_string(user) + " (the context " + std::to_string(kCtx) + "): no copy, " +
+                "the switch a backend option's (" + opt.budget.switch_note + ")");
+    }
+    reset_m();
+    g_b.lock = 9000;
+    g_b.keeps_copy = false;
+    Loaded none;
+    load_m(10000000, kCtx, &none);
+    check(none.ok && g_m.calls == 0 && effective(none.budget.layout) == kCtx &&
+              none.budget.switch_note == "the backend keeps no copy for this model",
+          "a model the backend keeps no copy for: said so (" + none.budget.switch_note + ")");
   }
 }
 

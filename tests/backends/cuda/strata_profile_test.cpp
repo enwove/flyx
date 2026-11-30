@@ -2,11 +2,14 @@
 // FLYX_KV_AUTO's measured switch, host side (backends/cuda/runtime/strata_profile.h): the rule that turns a probe's
 // measurements into a switch (only ever earlier than the switch without them; the 10% preference for exact attention
 // on every primary width; no width more than 10% slower anywhere in the interval it switches; the stagings' and hosted
-// copies' DMA priced serial and overlapped; the spread; the floor; evidence of another placement or incomplete), the
-// depths a probe takes for a placement, the evidence a probe may give, the records a later load reads (key, round
-// trip, damaged, stale, other keys', other widths' or schedules' records as misses, writes through a file of their
-// own), and what a load publishes and keeps (a complete probe within its time alone).  Option strata_profile's
-// spellings.
+// copies' DMA priced serial and overlapped; the spread, round_at's as time and a depth's own as a ratio, an RTX 5090's
+// noisy round_at deciding as its quiet one does; the floor; evidence of another placement or incomplete, a device part
+// past the evidence's reach the same placement), the depths a probe takes for a placement (powers of two, the same for
+// a fallback and a device part that move with the free memory), the evidence a probe may give, the records a later
+// load reads (key, round trip, damaged, stale, other keys', other widths' or schedules' records as misses, writes
+// through a file of their own; one key for a fallback and a device part that move, another for a device part before
+// the reach, other hosted copies, another resolution or option), and what a load publishes and keeps (a complete
+// probe within its time alone, its kernels' first launches outside that time).  Option strata_profile's spellings.
 #include "backends/cuda/runtime/strata_profile.h"
 #include "tests/common/check.h"
 
@@ -44,16 +47,23 @@ void schedules() {
   check(sp::schedule({262144, 262144, 0}, 142359, 8, 0).empty(), "no depth without a timed round");
   check(sp::schedule({1 << 20, 2048, 13}, 4096, 4, 64).empty(), "no depth with the switch at its floor");
   check(sp::schedule({1 << 20, 8192, 0}, 8192, 8, 64).empty(), "no depth before a switch at 8,192");
-  // An RTX 5090 resident long context: the short depth first, then the deep ones before the fallback, nearest it
-  // first (the deepest the rows fit before it among them).
+  // An RTX 5090 resident long context: the short depth first, then the deepest powers of two before the fallback.
   const std::vector<int> resident = sp::schedule({262144, 262144, 0}, 142359, 8, 64);
-  check(resident == std::vector<int>({64, 142336, 131072, 65536, 32768}),
-        "resident 262,144 below 142,359: 64 then the last 1,024 before the fallback, 128K, 64K, 32K");
-  // A resident trial (the fallback the context): up to the context's end.
-  check(sp::schedule({262144, 262144, 0}, 262144, 8, 64)[1] == 261120, "a resident trial: up to the context's end");
+  check(resident == std::vector<int>({64, 131072, 65536, 32768, 16384}),
+        "resident 262,144 below 142,359: 64, then 128K, 64K, 32K and 16K");
+  // The fallback the open's lock gives moves with the free memory (an RTX 5090's loads: 140,258 to 142,430), and the
+  // device part with it: the same depths for every one of them, so one record's key.
+  for (const int fallback : {140279, 140258, 140362, 141127, 142430})
+    for (const int dev : {262144, 499712, 493568})
+      check(sp::schedule({1 << 20, dev, 0}, fallback, 8, 41) == std::vector<int>({41, 131072, 65536, 32768, 16384}),
+            "fallback " + std::to_string(fallback) + ", device part " + std::to_string(dev) + ": the same depths");
+  // A resident trial (the fallback the context): the powers of two its rows fit before the end.
+  check(sp::schedule({131072, 131072, 0}, 131072, 8, 41) == std::vector<int>({41, 65536, 32768, 16384, 8192}),
+        "a resident trial of 131,072: 64K down to 8K");
+  check(sp::schedule({262144, 262144, 0}, 262144, 8, 64)[1] == 131072, "a resident trial of 262,144: from 128K");
   // A spilled 1M context, its device part (the fallback there) at 24,576: depths before it.
   const std::vector<int> spilled = sp::schedule({1 << 20, 24576, 4}, 24576, 4, 64);
-  check(spilled == std::vector<int>({64, 23552, 16384, 8192}), "spilled 1M: the depths before D");
+  check(spilled == std::vector<int>({64, 16384, 8192}), "spilled 1M: the depths before D");
   for (const auto& s : {resident, spilled}) {
     check(int(s.size()) <= 1 + sp::kMaxDepths, "at most kMaxDepths deep depths");
     for (size_t i = 1; i < s.size(); ++i) check(s[i] >= 8192, "deep depths from 8192");
@@ -186,7 +196,12 @@ void rule() {
     u.widths[1].round_ms = 0;
     check(sp::decide(u, resident, 142359).strata_from == -1, "a primary round not timed: undecided");
     check(sp::decide(e, {kCtx / 2, kCtx / 2, 0}, 100000).strata_from == -1, "another context's evidence");
-    check(sp::decide(e, {kCtx, kCtx - 1024, 0}, 142359).strata_from == -1, "another device part's evidence");
+    // The evidence reads to 64K + 8: a device part before that is another placement's, any past it the same.
+    check(sp::reach(e) == 65536 + 8, "the evidence's reach: its deepest depth and widest rows");
+    check(sp::decide(e, {kCtx, 32768, 0}, 142359).strata_from == -1, "a device part before the reach: another's");
+    check(sp::decide(e, {kCtx, 65536 + 8, 0}, 142359).strata_from == 65536 &&
+              sp::decide(e, {kCtx, kCtx - 1024, 0}, 142359).strata_from == 65536,
+          "a device part past every position measured: the same evidence");
     check(sp::decide(e, {kCtx, kCtx, 2}, 142359).strata_from == -1, "another number of hosted copies' evidence");
     sp::Evidence missing = e;
     missing.points.erase(std::remove_if(missing.points.begin(), missing.points.end(),
@@ -207,6 +222,43 @@ void rule() {
     // 64K plain: 14 against 12.5 ms, 12% faster through the copy.
     check(sp::decide(plain, resident, 142359).strata_from == 65536, "plain decoding's own round decides alone");
   }
+}
+
+// An RTX 5090's records of one placement (Inkling-2-Mini Q4_K_XL, 262,144 positions all on the GPU, CUDA_MODULE_LOADING=
+// EAGER): their deep points within 1% of one another, but the first load after two minutes of GPU idle timed round_at
+// (41) with paired samples 30% and 132% apart, against 5% in the next load.  Taken as a ratio, that spread cut every
+// depth's: 139,264 measured instead of 65,536.  As time (a few tenths of a millisecond on a 10 ms round) it moves
+// nothing: 65,536 from both.
+sp::Evidence rtx5090(double short_plain_spread, double short_wide_spread) {
+  sp::Evidence e;
+  e.ctx = e.device_positions = e.staged_from = 262144;
+  e.visits = 8;
+  e.exact_bytes = 16896;
+  e.stage_gbps = 19.5, e.copy_gbps = 17.6;
+  e.round_at = 41;
+  e.widths = {{1, 4.6634796758492785}, {8, 10.12376300493876}};
+  e.points = {{41, 1, 0.07744, 0.26278, short_plain_spread},  {41, 8, 0.12237, 0.27802, short_wide_spread},
+              {139264, 1, 2.63450, 1.51347, 0.0857},          {139264, 8, 25.62086, 2.12634, 0.0121},
+              {131072, 1, 2.48627, 1.50298, 0.0779},          {131072, 8, 24.12275, 2.11571, 0.0021},
+              {65536, 1, 1.29510, 1.12384, 0.0885},           {65536, 8, 12.16422, 1.32198, 0.0331},
+              {32768, 1, 0.68070, 0.83034, 0.0852},           {32768, 8, 6.15027, 1.01888, 0.0285}};
+  e.complete = true;
+  return e;
+}
+
+void short_depth_jitter() {
+  const sp::Placement at{262144, 262144, 0};
+  const sp::Decision cold = sp::decide(rtx5090(0.30038, 1.31944), at, 140279);
+  const sp::Decision warm = sp::decide(rtx5090(0.05488, 0.04727), at, 140258);
+  check(cold.strata_from == 65536, "round_at's jitter 0.3 and 1.32 (a GPU waking from idle): 65,536 (" + cold.why + ")");
+  check(warm.strata_from == 65536, "round_at's jitter 0.05: 65,536, the same switch (" + warm.why + ")");
+  // A deep point that is itself noisy keeps the rule conservative: 64K's samples 90% apart, the switch later, at the
+  // next depth the copy still wins at (128K), never past the fallback.
+  sp::Evidence noisy = rtx5090(0.30038, 1.31944);
+  for (sp::Point& q : noisy.points)
+    if (q.depth == 65536) q.spread = 0.9;
+  const sp::Decision deep = sp::decide(noisy, at, 140279);
+  check(deep.strata_from == 131072, "64K's own samples 90% apart: from 128K, not 64K (" + deep.why + ")");
 }
 
 void validity() {
@@ -272,6 +324,76 @@ void keys() {
         "the selection's and the stagings' options too; the same options, the same record");
   const std::string path = sp::record_path("dir", key_of());
   check(path.size() > 7 && path.substr(path.size() - 7) == ".strata", "a record's file: <hash>.strata");
+}
+
+// The record's key across loads of one placement: an RTX 5090's 1M context loaded again and again has its fallback
+// at 140,258 to 142,430 and its device part at 493,568 to 499,712 (both follow the free memory), every depth measured
+// below 131,080 positions: one key for them all.  A device part before the depths' reach, other hosted copies,
+// another resolution of the placement (a pageable layer, another copy ring) or another option: another key.
+sp::Key schedule_key(int fallback, int dev, int hosted = 0, const std::string& resolved = "1048608,R:5t8x2,",
+                     const sp::Options& o = {}) {
+  const sp::Placement at{1 << 20, dev, hosted};
+  sp::Key k;
+  k.add("gpu", "RTX 5090").add("driver", 13050);
+  sp::add_options(&k, o);
+  sp::add_schedule(&k, at, resolved, {1, 8}, 41, sp::schedule(at, fallback, 8, 41));
+  return k;
+}
+
+// Evidence of that placement on the schedule's depths (41; 128K, 64K, 32K, 16K), the RTX 5090's own times.
+sp::Evidence rtx5090_1m(int dev) {
+  sp::Evidence e = rtx5090(0.05488, 0.04727);
+  e.ctx = 1 << 20;
+  e.device_positions = e.staged_from = dev;
+  e.points.erase(std::remove_if(e.points.begin(), e.points.end(), [](const sp::Point& q) { return q.depth == 139264; }),
+                 e.points.end());
+  e.points.push_back({16384, 1, 0.34512, 0.62104, 0.0712});
+  e.points.push_back({16384, 8, 3.08811, 0.91043, 0.0244});
+  return e;
+}
+
+fs::path scratch_dir(const std::string& name);
+
+void schedule_keys() {
+  const std::string base = schedule_key(140279, 499712).text();
+  check(base.find("fallback") == std::string::npos, "no fallback in the key");
+  for (const int fallback : {140279, 140258, 140362, 141127, 142430})
+    for (const int dev : {499712, 493568, 1 << 20})
+      check(schedule_key(fallback, dev).text() == base,
+            "fallback " + std::to_string(fallback) + ", device part " + std::to_string(dev) + ": the same key");
+  check(schedule_key(140279, 100000).text() != base && schedule_key(140279, 131072).text() != base &&
+            schedule_key(140279, 131080).text() == base,
+        "a device part before the reach (131,080): another key; at it, the same");
+  check(schedule_key(140279, 499712, 4).text() != base, "other copies in host memory: another key");
+  check(schedule_key(140279, 499712, 0, "1048608,R:5ht8x2,").text() != base &&
+            schedule_key(140279, 499712, 0, "1048608,R:5pt8x2,").text() != base,
+        "another resolution of the placement (a copy hosted, K/V pageable): another key");
+  sp::Options rows_attention;
+  rows_attention.rows_attention = true;
+  check(schedule_key(140279, 499712, 0, "1048608,R:5t8x2,", rows_attention).text() != base,
+        "rows_attention: another key");
+  check(schedule_key(70000, 499712).text() != base, "a fallback far enough to change the depths: another key");
+
+  // A load stores; the next, its fallback and device part moved, reads the record, measures nothing, and decides
+  // with it for its own placement.
+  const fs::path dir = scratch_dir("schedule-keys");
+  const std::string d = dir.string();
+  const std::vector<sp::Width> widths = {{1, 4.6634796758492785}, {8, 10.12376300493876}};
+  const std::vector<int> depths = sp::schedule({1 << 20, 499712, 0}, 140279, 8, 41);
+  check(sp::store(d, schedule_key(140279, 499712), rtx5090_1m(499712)), "the first load's record stored");
+  int probes = 0;
+  const sp::ProbeFn none = [&](double, sp::Evidence*, double*, std::string*) { return ++probes, false; };
+  const sp::Prepared next =
+      sp::prepare(sp::Mode::automatic, d, schedule_key(142430, 493568), widths, depths, sp::kBudgetMs, none);
+  check(next.evidence && next.cached && probes == 0 && next.warm_ms == 0,
+        "the next load (fallback 142,430, device part 493,568): the record, no probe and no kernel loaded (" +
+            next.why + ")");
+  if (next.evidence) {
+    const sp::Decision at = sp::decide(*next.evidence, {1 << 20, 493568, 0}, 142430);
+    check(at.strata_from == 65536, "... deciding for its own placement: 65,536 (" + at.why + ")");
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
 }
 
 const std::vector<int> kRows{1, 8}, kDepths{64, 65536, 131072};
@@ -423,7 +545,7 @@ void publishing() {
   int calls = 0;
   sp::Evidence give = sample_evidence();
   bool ok = true;
-  const sp::ProbeFn probe = [&](double budget_ms, sp::Evidence* out, std::string* why) {
+  const sp::ProbeFn probe = [&](double budget_ms, sp::Evidence* out, double*, std::string* why) {
     ++calls;
     if (!ok) return *why = "the probe failed", false;
     *out = give;
@@ -479,7 +601,7 @@ void publishing() {
   // given (the probe's own report notwithstanding) publishes nothing.
   {
     double given = -1;
-    const sp::ProbeFn slow = [&](double budget_ms, sp::Evidence* out, std::string*) {
+    const sp::ProbeFn slow = [&](double budget_ms, sp::Evidence* out, double*, std::string*) {
       given = budget_ms;
       std::this_thread::sleep_for(std::chrono::milliseconds(60));
       *out = sample_evidence();
@@ -500,7 +622,7 @@ void publishing() {
     for (int i = 0; i < 4; ++i) {
       std::error_code clear;
       fs::remove_all(dir, clear);
-      const sp::ProbeFn edge = [&](double budget_ms, sp::Evidence* out, std::string*) {
+      const sp::ProbeFn edge = [&](double budget_ms, sp::Evidence* out, double*, std::string*) {
         std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::max(0.0, budget_ms - 1.5)));
         *out = sample_evidence();
         out->wall_ms = 1;
@@ -513,8 +635,54 @@ void publishing() {
             "at the deadline's edge (" + std::to_string(took) + " ms of 30): the evidence used only with its record");
     }
   }
+  // A probe's kernels' first launches (CUDA's lazy loading of their modules: 481-489 ms on an RTX 5090, driver
+  // 620.70.10) come before its measurement and are no part of its time: 500 ms of them, then 20 ms measuring, inside
+  // the 250 ms budget, the evidence used and stored; the next load reads the record and runs no probe, so loads no
+  // kernel.  A measurement past the budget after them is still past it: no evidence, no record.
+  {
+    std::error_code clear;
+    fs::remove_all(dir, clear);
+    widths = {{1, 12.5}, {8, 22.5}};
+    double given = -1;
+    const auto warmed_probe = [&](int warm_ms, int measure_ms) {
+      return sp::ProbeFn([&given, warm_ms, measure_ms](double budget_ms, sp::Evidence* out, double* warm,
+                                                       std::string*) {
+        given = budget_ms;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(warm_ms));
+        *warm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::this_thread::sleep_for(std::chrono::milliseconds(measure_ms));
+        *out = sample_evidence();
+        out->wall_ms = measure_ms;
+        return true;
+      });
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, sp::kBudgetMs, warmed_probe(500, 20));
+    const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    check(p.evidence && !p.cached && p.warm_ms >= 500 && took >= 520 && given > 0 && given <= sp::kBudgetMs &&
+              files_in(dir) == 1,
+          "500 ms of first launches, then 20 ms measuring: used and stored, " + std::to_string(int(p.warm_ms)) +
+              " ms of the call's " + std::to_string(int(took)) + " outside the budget (" + p.why + ")");
+    if (p.evidence) {
+      // The sample's copy ring (1,152 bytes a position at 26.9 GB/s) takes 64K's win: from 128K.
+      const sp::Decision at = sp::decide(*p.evidence, {262144, 262144, 0}, 142359);
+      check(at.strata_from == 131072, "... deciding as the evidence says: 131,072 (" + at.why + ")");
+    }
+    int again = 0;
+    const sp::ProbeFn counted = [&](double, sp::Evidence*, double*, std::string*) { return ++again, false; };
+    p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, sp::kBudgetMs, counted);
+    check(p.evidence && p.cached && again == 0 && p.warm_ms == 0,
+          "the next load: the record, no probe run, nothing loaded");
+    fs::remove_all(dir, clear);
+    p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, 40, warmed_probe(100, 60));
+    check(!p.evidence && p.warm_ms >= 100 && files_in(dir) == 0,
+          "100 ms of first launches, then 60 ms measuring against 40: no evidence, no record (" + p.why + ")");
+  }
   // A probe that throws: no evidence, nothing escapes.
-  const sp::ProbeFn thrower = [](double, sp::Evidence*, std::string*) -> bool { throw std::runtime_error("boom"); };
+  const sp::ProbeFn thrower = [](double, sp::Evidence*, double*, std::string*) -> bool {
+    throw std::runtime_error("boom");
+  };
   p = sp::prepare(sp::Mode::nocache, d, k, widths, kDepths, sp::kBudgetMs, thrower);
   check(!p.evidence && p.why.find("boom") != std::string::npos, "a probe that throws: no evidence, said why");
   std::error_code ec;
@@ -527,8 +695,10 @@ int main() {
   modes();
   schedules();
   rule();
+  short_depth_jitter();
   validity();
   keys();
+  schedule_keys();
   records();
   publishing();
   return flyx::test::finish("strata_profile_test");

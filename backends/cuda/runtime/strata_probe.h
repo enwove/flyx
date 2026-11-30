@@ -45,11 +45,14 @@ struct StrataProbe {
 
 // Measures `probe`'s depths for `layout` (FLYX_KV_AUTO, a copy kept), placed as `placed` (resolve_placement's), on
 // `m`: fills `out` (the placement, the visits, their bytes a position, the host-to-device rates, a Point for each
-// depth measured and each width, complete, wall_ms).
-// Starts no depth the deadline (budget_ms from its start) would not leave room for; frees what it allocated and
-// leaves every device buffer it borrowed as it found it.  false and `why` where nothing could be measured (no attention
-// reads a copy, no memory for the short depth, a CUDA error): the advice then stays the fallback's.
+// depth measured and each width, complete, wall_ms) and `warm_ms`, the time its kernels' first launches took (their
+// modules loaded at first use), which is no part of its budget or of wall_ms.  Each sample's launches are queued
+// behind a gate the host opens once they all are, so the GPU runs them back to back as a round's graph does.
+// Starts no depth the deadline (budget_ms from its start, warm_ms later) would not leave room for; frees what it
+// allocated and leaves every device buffer it borrowed as it found it.  false and `why` where nothing could be
+// measured (no attention reads a copy, no memory for the short depth, a CUDA error): the advice then stays the
+// fallback's.
 bool probe_strata(flyx_bmodel* m, const flyx_seq_layout& layout, const ResolvedPlacement& placed,
-                  const StrataProbe& probe, strata_profile::Evidence* out, std::string* why);
+                  const StrataProbe& probe, strata_profile::Evidence* out, double* warm_ms, std::string* why);
 
 }  // namespace flyx::cuda

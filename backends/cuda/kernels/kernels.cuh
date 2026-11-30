@@ -1208,6 +1208,9 @@ int strata_words(int hd, int bits);  // 32-bit words of codes a position and hea
 enum class ProbeValues { f16, e4m3, scale, codes, grid, f32 };
 void strata_probe_fill(void* dst, size_t count, ProbeValues type, uint32_t seed, size_t first, cudaStream_t st,
                        int bits = 2);
+// The probe's timing gate: `st` waits until the host writes nonzero to *open (mapped host memory), 2 s at most, so
+// the work queued behind it runs back to back once the host has queued all of it.
+void strata_probe_gate(const int* open, cudaStream_t st);
 
 // out = silu(a) * b, a and b are column blocks of the same rows.
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st);

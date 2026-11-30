@@ -195,11 +195,29 @@ struct ProbeRates {
 struct Timing {
   cudaStream_t stream = nullptr;
   cudaEvent_t begin = nullptr, end = nullptr;
+  volatile int* gate = nullptr;  // mapped host memory the host opens (strata_probe_gate); null: no gate
+  const int* gate_dev = nullptr;
 
+  // A sample's work queued behind a gate the host opens once all of it is queued: the GPU then runs it back to back,
+  // as a round's graph does, and no host delay between its launches is timed as the GPU's.  Strata attention is about
+  // seven short launches a sample, exact attention one long one: a host slow to launch (flyx serve's load, its copy
+  // samples 30-60% slower and their spread 0.2-0.4 without the gate on an RTX 5090) slows the copy's alone.
   template <class Run> double sample(Run&& run) const {
+    struct Open {
+      volatile int* gate;
+      ~Open() {
+        if (gate) *gate = 1;  // on every way out: a gate left shut would hold the stream
+      }
+    } open{gate};
+    if (gate) {
+      *gate = 0;
+      strata_probe_gate(gate_dev, stream);
+      CK(cudaGetLastError());
+    }
     CK(cudaEventRecord(begin, stream));
     run();
     CK(cudaEventRecord(end, stream));
+    if (gate) *gate = 1;
     CK(cudaEventSynchronize(end));
     float ms = 0;
     CK(cudaEventElapsedTime(&ms, begin, end));
@@ -515,7 +533,7 @@ struct Workspace {
   std::unique_lock<std::mutex> lock;
   std::vector<Layer> layers;
   Timing timing;
-  void *allocation = nullptr, *pinned = nullptr;
+  void *allocation = nullptr, *pinned = nullptr, *gate = nullptr;
 
   // Finish all readers, including launches queued before an exception, while every buffer and the lease still live.
   cudaError_t release() noexcept {
@@ -527,11 +545,14 @@ struct Workspace {
         else if (first == cudaSuccess) first = err;
       }
     };
+    if (timing.gate) *timing.gate = 1;  // a gate still shut holds nothing the stream is synchronized on
     if (timing.stream) first = cudaStreamSynchronize(timing.stream);
     drop(timing.begin, cudaEventDestroy);
     drop(timing.end, cudaEventDestroy);
     drop(allocation, cudaFree);
     drop(pinned, cudaFreeHost);
+    timing.gate = nullptr, timing.gate_dev = nullptr;
+    drop(gate, cudaFreeHost);
     drop(timing.stream, cudaStreamDestroy);
     return first;
   }
@@ -539,7 +560,7 @@ struct Workspace {
 };
 
 bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const ResolvedPlacement& placed,
-                   const StrataProbe& probe, strata_profile::Evidence& e, Clock::time_point start) {
+                   const StrataProbe& probe, strata_profile::Evidence& e, Clock::time_point start, double& warm_ms) {
   // Bound to the layout's placement as given (FLYX_STRATA_ADVISE answers for it alone); priced at the device part
   // as placed.
   e.ctx = layout.max_ctx;
@@ -560,10 +581,17 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
   if (!widest || probe.depths.empty() || probe.depths.front() != e.round_at || e.round_at <= 0 ||
       e.round_at > e.ctx - widest || !(probe.budget_ms > 0) || !std::isfinite(probe.budget_ms))
     throw std::runtime_error("invalid Strata probe schedule");
-  const auto limit = std::chrono::duration<double, std::milli>(probe.budget_ms);
-  const auto deadline = limit >= Clock::time_point::max() - start ? Clock::time_point::max()
-                        : start + std::chrono::duration_cast<Clock::duration>(limit);
-  auto room = [&](double ms = 0) { return since(start) + ms < probe.budget_ms; };
+  // The budget is the probe's own time: since `start`, less its kernels' first launches (warm_ms, the warm-up below),
+  // which move the deadline as late as they took.
+  const auto deadline_after = [&](double ms) {
+    const auto limit = std::chrono::duration<double, std::milli>(ms);
+    return limit >= Clock::time_point::max() - start ? Clock::time_point::max()
+                                                     : start + std::chrono::duration_cast<Clock::duration>(limit);
+  };
+  warm_ms = 0;
+  auto deadline = deadline_after(probe.budget_ms);
+  auto measuring = [&] { return since(start) - warm_ms; };
+  auto room = [&](double ms = 0) { return measuring() + ms < probe.budget_ms; };
   check_deadline(deadline);
 
   Workspace work(m, shapes.size());
@@ -583,6 +611,12 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
   CK(cudaStreamCreateWithFlags(&timing.stream, cudaStreamNonBlocking));
   CK(cudaEventCreate(&timing.begin));
   CK(cudaEventCreate(&timing.end));
+  CK(cudaHostAlloc(&work.gate, sizeof(int), cudaHostAllocMapped));
+  timing.gate = static_cast<volatile int*>(work.gate);
+  *timing.gate = 1;
+  void* gate_dev = nullptr;
+  CK(cudaHostGetDevicePointer(&gate_dev, work.gate, 0));
+  timing.gate_dev = static_cast<const int*>(gate_dev);
   auto claim_slab = [&] {
     if (m->prefill_ev) CK(cudaStreamWaitEvent(timing.stream, m->prefill_ev, 0));
     m->prefill_dirty = true;  // the next prefill restores prefill_zero_ptr under the mutex
@@ -692,7 +726,7 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
         gather_bytes += (2 + int(warm)) * double(w.rows) * 2 * sc.how.groups(reach) * host_share * exact_bytes;
     }
     estimate += (host_bytes + gather_bytes) / (std::min(e.copy_gbps, e.stage_gbps) * 1e6);
-    if (!room(estimate + teardown_ms) || (measured > 1 && since(start) >= probe.target_ms)) {
+    if (!room(estimate + teardown_ms) || (measured > 1 && measuring() >= probe.target_ms)) {
       if (warm) break;
       continue;
     }
@@ -704,29 +738,62 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
     }
     initialized = std::max(initialized, depth + widest);
     CK(cudaStreamSynchronize(timing.stream));
-    if (warm)
+    if (warm) {
+      // The first launch of each kernel measured, eagerly, with nothing else of the device's in flight: it loads the
+      // kernel's module (CUDA's lazy loading: attention_strata's took 481-489 ms on an RTX 5090, driver 620.70.10, a
+      // probe's whole budget twice over) and no part of the measurement, so outside the budget, the deadline moved by
+      // as long.  A launch at the short depth: no position from host memory, so a slow link cannot stretch it.
+      const auto warm_start = Clock::now();
+      CK(cudaDeviceSynchronize());
       for (const auto& w : e.widths)
         for (size_t i = 0; i < shapes.size(); ++i)
-          for (bool copy : {false, true}) {
-            check_deadline(deadline);
-            run_sample(m, shapes[i], work.layers[i], sc, p, timing, w.rows, copy, true);
-          }
+          for (bool copy : {false, true}) run_sample(m, shapes[i], work.layers[i], sc, p, timing, w.rows, copy, true);
+      warm_ms = since(warm_start);
+      deadline = deadline_after(probe.budget_ms + warm_ms);
+    }
     if (!room(teardown_ms + (warm ? estimate : 0))) break;
     const auto timed_start = Clock::now();
     std::vector<strata_profile::Point> points;
+    // A deep depth: one paired pass (exact, the copy, the copy, exact).  The short depth prices the rest of every round
+    // and its launches last tens of microseconds, a GPU's clocks still waking among them: one pass discarded, then
+    // kShortPasses, each method's median of them, its spread the middle passes' range over it.
+    constexpr int kShortPasses = 5;
+    const int passes = warm ? 1 + kShortPasses : 1;
+    auto spread = [](double a, double b) { return std::abs(a - b) / std::min(a, b); };
     for (const auto& w : e.widths) {
-      double sums[4]{};
-      for (size_t i = 0; i < shapes.size() && room(); ++i)
-        for (int j = 0; j < 4 && room(); ++j)
-          sums[j] += shapes[i].visits * run_sample(m, shapes[i], work.layers[i], sc, p, timing, w.rows, j == 1 || j == 2);
-      if (!room()) break;
-      auto spread = [](double a, double b) { return std::abs(a - b) / std::min(a, b); };
-      points.push_back({depth, w.rows, (sums[0] + sums[3]) / 2, (sums[1] + sums[2]) / 2,
-                        std::max(spread(sums[0], sums[3]), spread(sums[1], sums[2]))});
+      std::vector<double> exact, copy;
+      double paired = 0;
+      bool cut = false;
+      for (int pass = 0; pass < passes && !cut; ++pass) {
+        double sums[4]{};
+        for (size_t i = 0; i < shapes.size() && !cut; ++i)
+          for (int j = 0; j < 4 && !cut; ++j) {
+            if (!room()) {
+              cut = true;
+              break;
+            }
+            const bool through_copy = j == 1 || j == 2;
+            sums[j] += shapes[i].visits * run_sample(m, shapes[i], work.layers[i], sc, p, timing, w.rows, through_copy);
+          }
+        if (cut || (warm && pass == 0)) continue;
+        exact.push_back((sums[0] + sums[3]) / 2);
+        copy.push_back((sums[1] + sums[2]) / 2);
+        paired = std::max({paired, spread(sums[0], sums[3]), spread(sums[1], sums[2])});
+      }
+      if (cut) break;
+      if (!warm) {
+        points.push_back({depth, w.rows, exact[0], copy[0], paired});
+        continue;
+      }
+      std::sort(exact.begin(), exact.end());
+      std::sort(copy.begin(), copy.end());
+      const size_t mid = exact.size() / 2;
+      const auto middle = [&](const std::vector<double>& v) { return (v[mid + 1] - v[mid - 1]) / v[mid]; };
+      points.push_back({depth, w.rows, exact[mid], copy[mid], std::max(middle(exact), middle(copy))});
     }
     if (points.size() != e.widths.size()) break;
     e.points.insert(e.points.end(), points.begin(), points.end());
-    if (warm) short_ms = since(timed_start);
+    if (warm) short_ms = since(timed_start) / passes;  // one pass's: a deep depth's intercept
     previous_ms = since(timed_start);
     previous_depth = depth;
     ++measured;
@@ -745,9 +812,10 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
 }  // namespace
 
 bool probe_strata(flyx_bmodel* m, const flyx_seq_layout& layout, const ResolvedPlacement& placed,
-                  const StrataProbe& probe, strata_profile::Evidence* out, std::string* why) {
+                  const StrataProbe& probe, strata_profile::Evidence* out, double* warm_ms, std::string* why) {
   const auto start = Clock::now();
   bool ok = false;
+  double warm = 0;
   auto failed = [&](const char* reason) noexcept {
     cudaGetLastError();
     if (out) {
@@ -762,13 +830,14 @@ bool probe_strata(flyx_bmodel* m, const flyx_seq_layout& layout, const ResolvedP
     if (why) why->clear();
     if (!m || !out) throw std::invalid_argument("missing model or Strata evidence");
     *out = {};
-    ok = measure_probe(m, layout, placed, probe, *out, start);
+    ok = measure_probe(m, layout, placed, probe, *out, start, warm);
   } catch (const std::exception& ex) {
     failed(ex.what());
   } catch (...) {
     failed("Strata probe failed");
   }
-  if (out) out->wall_ms = since(start);
+  if (warm_ms) *warm_ms = warm;
+  if (out) out->wall_ms = std::max(0.0, since(start) - warm);
   return ok;
 }
 

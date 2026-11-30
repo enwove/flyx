@@ -681,11 +681,13 @@ strata_profile::Options strata_options(const flyx_bmodel* m) {
 
 // What the measurements depend on beside the rounds' times: the device, its driver and link, the model's files and
 // caches, the copy's, the selection's and the stagings' settings, the placement as the backend resolved it (which
-// copies are in host memory, the device part at its granularity, the copy ring), the rows, the fallback and the
-// schedule.  A record of another key is a miss: a new driver, a renegotiated link or another option measures again.
+// copies are in host memory, which K/V pageable, the copy ring, the device part at its granularity as far as a
+// measured round reads it), the rows and the schedule.  Not the fallback, nor a device part past the schedule's reach:
+// both move with the free memory from one load to the next, and neither changes what was measured.  A record of another
+// key is a miss: a new driver, a renegotiated link or another option measures again.
 strata_profile::Key strata_key(const flyx_bmodel* m, const flyx_seq_layout& l, const flyx_strata_request& req,
                                const std::vector<strata_profile::Width>& widths, const ResolvedPlacement& placed,
-                               int fallback, const std::vector<int>& depths) {
+                               const std::vector<int>& depths) {
   strata_profile::Key k;
   cudaDeviceProp prop{};
   int dev = 0, driver = 0, runtime = 0;
@@ -715,11 +717,15 @@ strata_profile::Key strata_key(const flyx_bmodel* m, const flyx_seq_layout& l, c
   k.add("caches", caches).add("kv_fp8", m->kv_fp8 ? 1 : 0).add("hidden", m->hidden).add("round_rows", m->round_rows);
   k.add("bits", l.method_arg ? l.method_arg : 2);
   strata_profile::add_options(&k, strata_options(m));
-  k.add("ctx", l.max_ctx).add("device", l.device_positions).add("hosted", l.copy_host).add("placed", placed.text());
-  std::string rows, at;
-  for (const auto& w : widths) rows += std::to_string(w.rows) + ",";
-  for (const int d : depths) at += std::to_string(d) + ",";
-  k.add("rows", rows).add("round_at", req.round_at).add("fallback", fallback).add("depths", at);
+  std::vector<int> rows;
+  int widest = 1;
+  for (const auto& w : widths) rows.push_back(w.rows), widest = std::max(widest, w.rows);
+  // The resolved placement's own device part keyed as the layout's is; its switch's fields (the method, the switch,
+  // the stagings' reach past it) are not the placement's (geometry()).
+  ResolvedPlacement keyed = placed;
+  keyed.device_positions = strata_profile::keyed_device(placed.device_positions, strata_profile::reach(depths, widest));
+  strata_profile::add_schedule(&k, {l.max_ctx, l.device_positions, std::max(0, l.copy_host)}, keyed.geometry(), rows,
+                               req.round_at, depths);
   char plan[24];
   std::snprintf(plan, sizeof(plan), "%016llx", static_cast<unsigned long long>(req.plan_id));
   k.add("plan", plan);
@@ -744,6 +750,7 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
   *out = flyx_strata_report{};
   m->strata_evidence.reset();
   m->strata_evidence_geometry.clear();
+  double warm_ms = 0;  // of the call: the probe's kernels' first launches, outside the probe's time
   const auto finish = [&](int source, const std::string& why) {
     const bool copy = layout->method == FLYX_KV_AUTO && strata_takes(m, layout->method_arg ? layout->method_arg : 2);
     const int at = !copy ? layout->max_ctx
@@ -752,9 +759,14 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     out->source = source;
     out->strata_from = std::min(at, layout->max_ctx);
     out->wall_ms = took();
+    out->warm_ms = std::min(warm_ms, out->wall_ms);
     std::snprintf(out->note, sizeof(out->note), "%s", why.c_str());
     return 0;
   };
+  // Forgetting says whose the switch is then: a backend option's (one at or past the context included, which keeps
+  // no copy as a model strata does not take would), or the backend's own.
+  if (!req && m->opt.kernels.strata_from >= 0)
+    return finish(FLYX_STRATA_PINNED, "measurements forgotten; backend option strata_from");
   if (!req) return finish(FLYX_STRATA_DEFAULT, "measurements forgotten");
   try {
     if (layout->method != FLYX_KV_AUTO) return finish(FLYX_STRATA_DEFAULT, "not --kv-method auto");
@@ -787,23 +799,24 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     if (depths.size() < 2)
       return finish(FLYX_STRATA_DEFAULT, fallback <= kAutoExactFloor ? "the switch at its floor: nothing to measure"
                                                                       : "no depth worth measuring before the switch");
-    const strata_profile::Key key = strata_key(m, *layout, *req, widths, placed, fallback, depths);
+    const strata_profile::Key key = strata_key(m, *layout, *req, widths, placed, depths);
     const std::string dir = req->cache_dir ? req->cache_dir : "";
     // The load's probe time: what the engine says its earlier calls took (reserve-floor retries and reopens of the
     // model included), less this call's so far.
     const double spent = std::isfinite(req->spent_ms) ? std::max(0.0, req->spent_ms) : strata_profile::kBudgetMs;
     const double left = strata_profile::kBudgetMs - spent - took();
-    const auto probe = [&](double budget_ms, strata_profile::Evidence* e, std::string* reason) {
+    const auto probe = [&](double budget_ms, strata_profile::Evidence* e, double* warm, std::string* reason) {
       StrataProbe plan;
       plan.widths = widths;
       plan.depths = depths;
       plan.round_at = req->round_at;
       plan.budget_ms = budget_ms;
       plan.target_ms = std::min(strata_profile::kTargetMs, budget_ms);
-      return probe_strata(m, *layout, placed, plan, e, reason);
+      return probe_strata(m, *layout, placed, plan, e, warm, reason);
     };
     const strata_profile::Prepared prepared =
         strata_profile::prepare(m->opt.strata_profile, dir, key, widths, depths, left, probe);
+    warm_ms = prepared.warm_ms;
     if (!prepared.evidence) return finish(FLYX_STRATA_DEFAULT, prepared.why);
     m->strata_evidence = prepared.evidence;
     m->strata_evidence_geometry = placed.geometry();

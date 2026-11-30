@@ -641,10 +641,13 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
   budget->switch_measured = false;
   budget->switch_report = flyx_strata_report{};
   flyx_seq_layout& kept = budget->layout;
-  // Whatever an earlier pass prepared (a reserve-floor retry, another placement) answers for nothing frozen now.
+  // Whatever an earlier pass prepared (a reserve-floor retry, another placement) answers for nothing frozen now.  The
+  // forgetting says whether a backend option sets the switch (FLYX_STRATA_PINNED): one at or past the context keeps no
+  // copy, which seq_size alone cannot tell from a model the backend keeps none for.
+  bool pinned = false;
   if (api->prepare_strata_advice) {
     flyx_strata_report forgot{};
-    api->prepare_strata_advice(bm, &kept, nullptr, &forgot);
+    pinned = api->prepare_strata_advice(bm, &kept, nullptr, &forgot) == 0 && forgot.source == FLYX_STRATA_PINNED;
   }
   if (kept.method != FLYX_KV_AUTO) return;
   const int ctx = kept.max_ctx;
@@ -690,7 +693,8 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
   flyx_seq_layout one = kept;
   one.strata_from = 1;
   if (flyx_seq_size at_one{}; ctx > 1 && api->seq_size(bm, &one, &at_one) == 0 && at_one.strata_from != 1)
-    return freeze(kept, now, at_one.strata_from < ctx ? "a backend option" : "the backend keeps no copy for this model");
+    return freeze(kept, now,
+                  at_one.strata_from < ctx || pinned ? "a backend option" : "the backend keeps no copy for this model");
   if (tiers->gpu >= 0) return freeze(kept, now, "--kv-gpu");
   if (tiers->ram == 0 || budget->host_budget == 0) return freeze(kept, now, "no host memory for K/V");
   // A backend that measures (prepare_strata_advice) may find the copy faster even with every position on the GPU: a
