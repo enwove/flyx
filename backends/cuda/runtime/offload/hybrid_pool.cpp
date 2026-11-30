@@ -248,6 +248,10 @@ bool HybridPool::lead() {
     b.slot = b.box->slot;
     return true;
   }
+  if (wide_) {
+    consume_observation(0);
+    consume_observation(1);
+  }
   if (share_ && now_ns() >= next_probe_ns_) {
     next_probe_ns_ = now_ns() + 1000000;  // a look a millisecond
     for (auto* t : {&tuner_, wide_.get()})
@@ -267,9 +271,24 @@ void HybridPool::tune(volatile uint8_t* share, int start, int ceiling, bool per_
 }
 
 void HybridPool::completed(int rows, int tokens, int64_t ns, uint64_t revision) {
-  const int wide = rows >= kHybridTakeWideRows;
-  std::lock_guard lead(lead_mu_);
-  if (!wide_ || revision != revision_[wide].load() || tokens <= 0 || ns <= 0) return;
+  if (tokens <= 0 || ns <= 0) return;
+  auto& o = observation_[rows >= kHybridTakeWideRows];
+  int empty = 0;
+  if (!o.state.compare_exchange_strong(empty, 1, std::memory_order_acquire)) return;
+  o.tokens = tokens;
+  o.ns = ns;
+  o.revision = revision;
+  o.state.store(2, std::memory_order_release);
+}
+
+void HybridPool::consume_observation(int wide) {
+  auto& o = observation_[wide];
+  if (o.state.load(std::memory_order_acquire) != 2) return;
+  const int tokens = o.tokens;
+  const int64_t ns = o.ns;
+  const bool current = o.revision == revision_[wide].load();
+  o.state.store(0, std::memory_order_release);
+  if (!current) return;
   Window& w = window_[wide];
   w.tokens += tokens;
   w.ns += ns;
@@ -278,8 +297,8 @@ void HybridPool::completed(int rows, int tokens, int64_t ns, uint64_t revision) 
   // suffices here because the decision pools sixteen pairs across independent trials.
   if (++w.rounds < (tuner.spin_trial() ? 1 : 2)) return;
   if (tuner.round(w.ns, w.tokens)) {
-    ++revision_[wide];
     for (int slot = wide; slot < kHybridSlots; slot += 2) share_[slot] = uint8_t(tuner.share(slot));
+    ++revision_[wide];
   }
   w = {};
   std::lock_guard lock(stats_mu_);

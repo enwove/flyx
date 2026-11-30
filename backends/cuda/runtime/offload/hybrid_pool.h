@@ -204,6 +204,15 @@ class HybridPool {
   std::unique_ptr<HybridTuner> wide_;
   struct Window { int rounds = 0, tokens = 0; int64_t ns = 0; };
   Window window_[2]{};
+  // At most one pending observation per row class. The GPU polling thread must never
+  // wait for the lead to finish inspecting a host-expert mailbox.
+  struct Observation {
+    std::atomic<int> state{0};  // empty, being written, ready
+    int tokens = 0;
+    int64_t ns = 0;
+    uint64_t revision = 0;
+  } observation_[2];
+  void consume_observation(int wide);  // under lead_mu_, after pending visits
   std::atomic<uint64_t> revision_[2]{};
   HybridTuner& controller(int slot) { return wide_ && (slot & 1) ? *wide_ : tuner_; }
   mutable std::mutex stats_mu_;
