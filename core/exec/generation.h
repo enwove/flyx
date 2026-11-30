@@ -116,6 +116,10 @@ struct GenerateResult {
   // first comes with the prompt's prefill, every other from a round: decode_rate and tokens a round count those.
   int output_tokens() const { return usage.new_tokens + (stop_token >= 0 ? 1 : 0); }
   std::string reuse;                      // how the prompt prefix was reused, or why it was not
+  // The plan it ran on (Engine::plan_facts: the epoch, resident experts, the session's layout) and what its boundary
+  // decided (Engine::plan_boundary: kept, why, or moved from and to).
+  Engine::PlanFacts plan;
+  std::string plan_note;
   std::string parked;                     // checkpoints kept when this request displaced a conversation
   int grammar_fixes = 0;                  // tokens the grammar rejected and that were chosen again
   int lookup_rounds = 0;                  // rounds whose drafts were looked up in the sequence

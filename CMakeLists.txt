@@ -189,11 +189,13 @@ add_library(flyx_core STATIC
   core/plan/plans.cpp
   core/plan/budget.cpp
   core/plan/joint_fit.cpp
+  core/plan/request_plan.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp
   core/exec/engine.cpp
   core/exec/generation.cpp
+  core/exec/request_plans.cpp
   core/exec/request.cpp
   core/exec/reply_text.cpp
   core/exec/thinking_budget.cpp

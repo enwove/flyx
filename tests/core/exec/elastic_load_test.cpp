@@ -88,6 +88,12 @@ int g_prepare_calls = 0, g_measured = -1;
 flyx_strata_request g_request{};
 std::string g_request_dir;
 std::vector<flyx_seq_layout> g_seq_layouts;  // the layouts sessions were made of (seq_new_in)
+// Per-request plans: the model's experts a layer (the estimate's whole fit), memory() weights by the open's split
+// and the residency set since, set_expert_residency's calls and whether it refuses.
+int g_model_experts = 8;
+bool g_split_memory = false;
+int g_residency_calls = 0;
+bool g_residency_refuse = false;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -133,11 +139,11 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   out->weights_bytes = g_target_bytes + draft_b;
   if (g_expert_caps || g_layer_caps) {
     const uint32_t requested = g_expert_caps ? opts->gpu_experts_plus_one : opts->gpu_layers_plus_one;
-    const int kept = requested ? int(requested - 1) : 8;
-    out->experts_per_layer = g_expert_caps ? 8 : 0;
+    const int kept = requested ? std::min(int(requested - 1), g_model_experts) : g_model_experts;
+    out->experts_per_layer = g_expert_caps ? g_model_experts : 0;
     out->dense_layers = g_layer_caps ? 8 : 0;
     out->weights_bytes = g_target_bytes + draft_b + uint64_t(kept) * g_expert_bytes;
-    out->offload_pageable_bytes = uint64_t(8 - kept) * g_expert_bytes;
+    out->offload_pageable_bytes = uint64_t(g_model_experts - kept) * g_expert_bytes;
     if (g_mapped_experts) out->offload_pinned_bytes = out->offload_pageable_bytes;
     out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
   }
@@ -295,6 +301,17 @@ int hook_prepare(flyx_bmodel*, const flyx_seq_layout* layout, const flyx_strata_
 }
 
 int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
+  if (g_split_memory) {
+    const int kept = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
+    *out = {};
+    out->total = g_total_vram;
+    out->free = g_free_vram;
+    out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes;
+    out->workspace = 512ull << 20;
+    out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
+    out->reserve_floor = g_reserve_floor;
+    return 0;
+  }
   if (g_session_bytes) {
     const unsigned kept = g_used_experts ? g_used_experts - 1 : 8;
     *out = {};
@@ -326,6 +343,20 @@ int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** ou
   if (rc) g_err = g_backend->last_error();
   if (!rc) g_seq_layouts.push_back(*layout);
   return rc;
+}
+
+// set_expert_residency on mapped experts: the split moves (memory() follows), the pages' bytes and count reported.
+int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) {
+  ++g_residency_calls;
+  *out = {};
+  if (g_residency_refuse) return 1;
+  const int now = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
+  const int to = std::clamp(int(experts), 0, g_model_experts);
+  out->bytes = uint64_t(std::abs(to - now)) * g_expert_bytes;
+  out->pages = uint32_t(out->bytes >> 21);
+  out->ms = 1;
+  g_used_experts = uint32_t(to + 1);
+  return 0;
 }
 
 int32_t hook_align(flyx_bmodel* m) { return g_align > 0 ? g_align : g_backend->prefill_align(m); }
@@ -378,6 +409,10 @@ void reset_hooks() {
   g_request = {};
   g_request_dir.clear();
   g_seq_layouts.clear();
+  g_model_experts = 8;
+  g_split_memory = false;
+  g_residency_calls = 0;
+  g_residency_refuse = false;
 }
 
 void set_vram(uint64_t total, uint64_t free, uint64_t reserve_floor = 0) {
@@ -409,19 +444,207 @@ std::vector<int32_t> tokens(Engine& e, int prompt_length = 0, bool sampled = fal
   return out;
 }
 
+// Per-request plans (core/exec/request_plans.cpp) on a tiny MoE model (4 experts a layer of 256 MB each, mapped): the
+// four of them and the session's first 1,024 positions on the GPU at load.  A long prompt's rounds read the rest of
+// its exact K/V over the link, so it moves to fewer experts and its K/V on the GPU; a follow-up stays there; the
+// tokens are the load's plan's throughout.  Another generation under way, or the options that give the placement,
+// keep the load's plan.
+void request_plans(const std::string& model, flyx_backend_api* delegated) {
+  auto setup = [] {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = g_split_memory = true;
+    g_strata = true;  // seq_size reports the device's part of a layout (exact attention: no copy)
+    g_model_experts = 4;
+    g_target_bytes = 1ull << 30;
+    g_expert_bytes = 256ull << 20;  // two experts a layer less: 1,024 positions more on the GPU
+    // 512 KB of K/V a position: a whole session (2 GB) fits at no split, as a long context's on a real model
+    g_seq_per_ctx_bytes = 512ull << 10;
+    g_kv_row_bytes = 512ull << 10;
+    g_total_vram = 16ull << 30;
+    // the weights, the runtime and 1,024 positions of the session's K/V beside its own 64 MB
+    g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + (64ull << 20) + 1024 * g_seq_per_ctx_bytes +
+                  (16ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+  };
+  auto options = [](const std::string& backend_options) {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.speculative = false;
+    eo.backend_options = backend_options;
+    eo.verbose = std::getenv("FLYX_TEST_VERBOSE") != nullptr;
+    return eo;
+  };
+  std::string err;
+  const int32_t token = 7;
+  auto request = [&](Session& s, const std::vector<int32_t>& prompt, int n, GenerateResult* res) {
+    GenerateRequest rq;
+    rq.prompt = prompt;
+    rq.max_new_tokens = n;
+    rq.ignore_eos = true;
+    std::vector<int32_t> out;
+    TextSink sink = [&](std::string_view, const int32_t* t, int k) {
+      out.insert(out.end(), t, t + k);
+      return true;
+    };
+    *res = {};
+    if (generate(s, rq, sink, res, &err) != 0) check(false, "request plans: generate: " + err);
+    return out;
+  };
+  const std::vector<int32_t> long_prompt(3500, token), short_prompt(24, token);
+  // The load's plan throughout, for the tokens every plan must give.
+  std::vector<int32_t> want_long, want_follow, want_short, follow;
+  delegated->set_expert_residency = hook_set_residency;
+  {
+    setup();
+    Engine e;
+    if (!e.load(model, options("plan_switch=off"), &err)) {
+      check(false, "request plans: load: " + err);
+      return;
+    }
+    check(!e.plan_dynamic() && e.plan_dynamic_off() == "plan_switch=off", "plan_switch=off: the load's plan throughout");
+    Session s(&e);
+    if (!s.init(&err)) {
+      check(false, "request plans: session: " + err);
+      return;
+    }
+    GenerateResult r;
+    want_long = request(s, long_prompt, 32, &r);
+    follow = long_prompt;
+    follow.insert(follow.end(), want_long.begin(), want_long.end());
+    follow.insert(follow.end(), 20, token);
+    want_follow = request(s, follow, 16, &r);
+    want_short = request(s, short_prompt, 16, &r);
+    check(g_residency_calls == 0 && want_long.size() == 32, "plan_switch=off moves no expert");
+  }
+  setup();
+  Engine e;
+  if (!e.load(model, options(""), &err)) {
+    check(false, "request plans: load: " + err);
+    return;
+  }
+  const flyx_seq_layout at_load = e.kv_layout();
+  check(e.plan_dynamic() && e.plan_facts(e.full_session()).experts == 4 && at_load.device_positions < 4096,
+        "at load every expert on the GPU and the session's K/V partly in host memory (" +
+            std::to_string(e.plan_facts(e.full_session()).experts) + " experts, " +
+            std::to_string(at_load.device_positions) +
+            " positions)" + (e.plan_dynamic() ? "" : "; plans off: " + e.plan_dynamic_off()));
+  Session s(&e);
+  if (!s.init(&err)) {
+    check(false, "request plans: session: " + err);
+    return;
+  }
+  {  // the estimate-only interface: a long request's plan, nothing moved
+    Engine::PlanQuery q;
+    q.prompt = 3500;
+    q.expected_length = 3532;
+    const Engine::PlanEstimate est = e.plan_estimate(q, s.plan());
+    check(est.ok && est.experts < 4 && est.device_positions > at_load.device_positions && est.gate4 &&
+              est.switch_pays && est.link_bytes > 0 && est.expert_pages > 0 && g_residency_calls == 0,
+          "estimate: a long request's plan, fewer experts and more positions on the GPU, nothing moved (" +
+              std::to_string(est.experts) + " experts, " + std::to_string(est.device_positions) + " positions" +
+              (est.ok ? "" : ": " + est.why) + ")");
+    q.cpu_path = true;
+    check(!e.plan_estimate(q, s.plan()).ok, "estimate: cold experts on the CPU are not priced");
+  }
+  GenerateResult r;
+  const auto got_long = request(s, long_prompt, 32, &r);
+  check(got_long == want_long, "the long request's tokens are the load's plan's");
+  check(r.plan_note.rfind("moved", 0) == 0 && r.plan.experts < 4 && r.plan.experts + 1 == int(g_used_experts) &&
+            r.plan.layout.device_positions > at_load.device_positions && r.plan.epoch == 1 && e.plan_epoch() == 1,
+        "a long request moves to fewer experts and its K/V on the GPU, epoch 1 (" + r.plan_note + ")");
+  const auto changes = e.plan_changes();
+  check(changes.size() == 1 && changes[0].type == "layout" && changes[0].epoch == 1 && changes[0].bytes > 0 &&
+            changes[0].pages > 0 && changes[0].seconds >= 0 && !changes[0].from.empty() && !changes[0].to.empty(),
+        "one change recorded: its type, from and to, bytes, pages and time");
+  {  // the planner's cold-path change at the same boundary: the same epoch; at the next boundary's: the next
+    Engine::PlanChange cold;
+    cold.type = "cold";
+    check(e.plan_record(cold) == 1 && e.plan_changes().size() == 2 && e.plan_changes()[1].epoch == 1,
+          "a cold-path change at the layout's boundary records under its epoch");
+  }
+  const auto got_follow = request(s, follow, 16, &r);
+  check(got_follow == want_follow && e.plan_epoch() == 1 && r.plan.epoch == 1 && r.plan_note.rfind("kept", 0) == 0,
+        "the document's follow-up stays, the load's plan's tokens (" + r.plan_note + ")");
+  {
+    Engine::PlanChange cold;
+    cold.type = "cold";
+    check(e.plan_record(cold) == 2, "one at a later boundary: the next epoch");
+  }
+  const auto got_short = request(s, short_prompt, 16, &r);
+  check(got_short == want_short, "a short request after them: the load's plan's tokens (" + r.plan_note + ")");
+  {  // another generation under way (one begun on a session without a sequence counts): the plan stays
+    Session other(&e);
+    GenerateRequest rq;
+    rq.prompt = short_prompt;
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    Generation running(&other, rq, {});
+    const uint64_t before = e.plan_epoch();
+    const int calls = g_residency_calls;
+    request(s, long_prompt, 8, &r);
+    check(r.plan_note == "kept: other generations run" && e.plan_epoch() == before && g_residency_calls == calls,
+          "with another generation under way the plan stays (" + r.plan_note + ")");
+  }
+  {  // an explicit context: the elastic fit's split by default (today's switch and tokens); joint_fit=on lowers it
+    setup();
+    EngineOptions eo = options("");
+    eo.ctx_given = true;
+    Engine elastic;
+    if (!elastic.load(model, eo, &err)) {
+      check(false, "request plans: --ctx load: " + err);
+      return;
+    }
+    const int kept = elastic.plan_facts(elastic.full_session()).experts;
+    const int positions = elastic.kv_layout().device_positions;
+    setup();
+    eo.backend_options = "joint_fit=on";
+    Engine joint;
+    if (!joint.load(model, eo, &err)) {
+      check(false, "request plans: joint_fit=on load: " + err);
+      return;
+    }
+    check(kept == 4 && positions == 1024 && joint.plan_facts(joint.full_session()).experts < 4 &&
+              joint.kv_layout().device_positions > positions,
+          "--ctx N: the elastic fit's 4 experts and 1,024 positions by default; joint_fit=on: " +
+              std::to_string(joint.plan_facts(joint.full_session()).experts) + " experts, " +
+              std::to_string(joint.kv_layout().device_positions) + " positions");
+  }
+  {  // the options that give the placement keep it
+    setup();
+    Engine pinned;
+    EngineOptions eo = options("");
+    eo.gpu_experts = 3;
+    if (!pinned.load(model, eo, &err)) {
+      check(false, "request plans: --gpu-experts load: " + err);
+      return;
+    }
+    check(!pinned.plan_dynamic() && pinned.plan_dynamic_off() == "--gpu-experts gives the split",
+          "--gpu-experts: the load's plan throughout");
+  }
+  delegated->set_expert_residency = nullptr;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 2) {
-    std::fprintf(stderr, "usage: elastic_load_test TINY_MODEL.flyx\n");
+    std::fprintf(stderr, "usage: elastic_load_test TINY_MODEL.flyx [BACKEND] | --plans TINY_MOE_MODEL [BACKEND]\n");
     return 2;
   }
-  const std::string model = argv[1];
+  const bool plans_only = std::string_view(argv[1]) == "--plans";
+  if (plans_only && argc < 3) {
+    std::fprintf(stderr, "usage: elastic_load_test --plans TINY_MOE_MODEL [BACKEND]\n");
+    return 2;
+  }
+  const std::string model = plans_only ? argv[2] : argv[1];
+  const int backend_arg = plans_only ? 3 : 2;
 
   // Delegate execution to cpu_ref or CUDA while our hooks control VRAM, estimate_load, and FLYX_ERR_OOM.
   EngineOptions probe_eo;
-  probe_eo.backend = argc > 2 ? argv[2] : "cpu_ref";
+  probe_eo.backend = argc > backend_arg ? argv[backend_arg] : "cpu_ref";
   std::unique_ptr<os::DynLib> lib;
 
   flyx_device_info info{};
@@ -444,7 +667,12 @@ int main(int argc, char** argv) {
   delegated.last_error = hook_last_error;
   delegated.estimate_load = hook_estimate_load;
   delegated.draft_weights = hook_draft_weights;
+  delegated.set_expert_residency = nullptr;  // the residency scenario (request_plans) sets its own
   flyx_test_delegate(&delegated);
+  if (plans_only) {
+    request_plans(model, &delegated);
+    return flyx::test::finish("elastic_load_test --plans");
+  }
 
   // Reference greedy tokens from plain decoding (Gate 4: degradation never changes output tokens).
   std::vector<int32_t> ref_tokens;

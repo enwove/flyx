@@ -155,12 +155,14 @@ int copy_words(int head_dim, int bits);
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
 
 // Where account() would place budget.layout's session had the sessions `room` device bytes (the load's joint fit: a
-// split with fewer resident experts; the plan chooser's candidates), with the same context, method and tiers, AUTO's
-// switch the backend's advice for that placement; false where it does not fit there or in the host budget.
+// split with fewer resident experts; the plan chooser's candidates), with the same method and tiers, AUTO's switch
+// the backend's advice for that placement; false where it does not fit there or in the host budget.
 // `host_budget`: the host memory the session may take there (the load's, less what the split's offloaded weights take
-// more).
+// more).  max_ctx: the session's context (0: the budget's); strata_from (not FLYX_STRATA_ADVISE): this switch instead
+// of the advice, as a session moved between placements keeps the one its snapshot was taken under.
 bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
-                   uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size);
+                   uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size, int max_ctx = 0,
+                   int32_t strata_from = FLYX_STRATA_ADVISE);
 
 // A low-bit copy in host memory crosses the bus whole every round past the switch; a copy the backend keeps only for
 // speed (flyx_memory_info::speed: the head's) saves a part of a round.  Whether `speed` bytes more room would keep

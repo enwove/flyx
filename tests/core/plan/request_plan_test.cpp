@@ -1,0 +1,164 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// A request's plan (core/plan/request_plan.h) on Inkling-2-Mini NVFP4's shape (joint_fit_test's): 128 experts a layer,
+// eight a token, 48 MoE visits, 4.9 MB an expert a visit, a 2-bit copy of 576 B a position in each of 8 states,
+// 16,896 B of exact K/V a position.  The plans are an RTX 5070 Ti's at 1M: the elastic fit's (105 experts, every
+// copy in host memory, 4,096 positions, the switch at 1,022) and the joint fit's (67 experts, every copy on the GPU,
+// 6,144 positions, the switch there).
+#include <cmath>
+#include <string>
+
+#include "core/plan/joint_fit.h"
+#include "core/plan/request_plan.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using flyx::test::check;
+
+namespace {
+
+plan::JointShape nvfp4() {
+  plan::JointShape s;
+  s.moe_visits = 48;
+  s.topk = 8;
+  s.experts = 128;
+  s.expert_bytes = 4.9e6;
+  s.copy_bytes = 576;
+  s.states = 8;
+  s.kv_bytes = 16896;
+  return s;
+}
+
+constexpr plan::PlanPoint kElastic{105, 4096, 8, 1022};
+constexpr plan::PlanPoint kJoint{67, 6144, 0, 6144};
+
+plan::RequestSpan span(int prompt, int output, int reused = 0) {
+  plan::RequestSpan s;
+  s.reused = reused;
+  s.begin = prompt;
+  s.end = prompt + output;
+  s.chunk = 1024;
+  return s;
+}
+
+bool near(double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); }
+
+}  // namespace
+
+int main() {
+  flyx::test::print_passes = true;
+  const plan::JointShape shape = nvfp4();
+  const plan::LinkModel link;  // the default rate
+
+  {  // the joint fit prices its three lengths with the same rounds
+    plan::JointRequest req;
+    req.ctx = 1048576;
+    double bytes[3];
+    const double mean = plan::joint_bytes(shape, req, 67, 6144, 2, 6144, bytes);
+    int lengths[3];
+    plan::joint_lengths(req.ctx, lengths);
+    const plan::PlanPoint p{67, 6144, 2, 6144};
+    bool same = true;
+    for (int i = 0; i < 3; ++i) same &= near(bytes[i], plan::round_link_bytes(shape, 1, p, lengths[i]));
+    check(same && near(mean, (bytes[0] + bytes[1] + bytes[2]) / 3),
+          "joint_bytes is round_link_bytes at the context's three lengths");
+  }
+  {  // a round: the copies scanned past the switch alone, the exact positions past the device's part before it
+    const double below = plan::round_link_bytes(shape, 1, kElastic, 1000);
+    const double past = plan::round_link_bytes(shape, 1, kElastic, 524288);
+    const double cold = plan::round_link_bytes(shape, 1, {105, 1 << 30, 0, 1 << 30}, 524288);
+    check(near(below, cold) && near(past - cold, 8.0 * 576 * 524288),
+          "elastic at 1M: below the switch the cold experts alone; past it each hosted copy scanned whole");
+    const double exact = plan::round_link_bytes(shape, 1, {105, 4096, 0, 1 << 30}, 10000);
+    check(near(exact - cold, (10000.0 - 4096) * 16896), "exact attention reads the positions past the device's part");
+  }
+  {  // prefill: a pass's cold experts (nearly all of them at 1,024 rows) and the exact host positions before its end
+    check(plan::prefill_link_bytes(shape, 1024, kJoint, 5000, 5000) == 0, "no prompt rows: no bytes");
+    const double one = plan::prefill_link_bytes(shape, 1024, kJoint, 0, 1024);
+    const double two = plan::prefill_link_bytes(shape, 1024, kJoint, 0, 2048);
+    check(near(two, 2 * one) && one > 61 * 48 * 4.9e6 * 0.99,
+          "two passes below the device's part: twice one pass's cold experts, nearly every one of them");
+    const double small = plan::prefill_link_bytes(shape, 256, kJoint, 0, 2048);
+    check(small > 3.9 * two, "passes of 256 rows read the cold experts four times as often");
+    const double host = plan::prefill_link_bytes(shape, 1024, {67, 0, 0, 0}, 0, 2048);
+    check(near(host - two, (1024.0 + 2048.0) * 16896), "each pass reads the exact positions before its end");
+  }
+  {  // a short request (2,884 prompt tokens, 256 out) runs faster on the elastic plan; a long document's decode on the
+     // joint plan, where the elastic plan's passes read fewer cold experts
+    const auto s = span(2884, 256);
+    const auto e = plan::request_cost(shape, kElastic, s, link), j = plan::request_cost(shape, kJoint, s, link);
+    check(e.prefill_ms < j.prefill_ms && e.decode_ms < j.decode_ms,
+          "a short request: both its prefill and its decode faster on the elastic plan");
+    const auto l = span(524288, 4096);
+    const auto le = plan::request_cost(shape, kElastic, l, link), lj = plan::request_cost(shape, kJoint, l, link);
+    check(lj.decode_ms < le.decode_ms / 3, "a long document's decode: under a third of the time on the joint plan");
+    std::printf("       512K + 4,096: elastic %.0f + %.0f s, joint %.0f + %.0f s (prefill + decode, 16 GB/s)\n",
+                le.prefill_ms / 1e3, le.decode_ms / 1e3, lj.prefill_ms / 1e3, lj.decode_ms / 1e3);
+    const auto reused = span(524400, 256, 524288);
+    check(plan::request_cost(shape, kJoint, reused, link).prefill_ms < lj.prefill_ms / 400,
+          "a follow-up on a reused document prefills its new rows alone: one pass");
+    plan::LinkModel skewed = link;
+    skewed.cold_share = 0.25;
+    const auto sj = plan::request_cost(shape, kJoint, s, skewed);
+    check(sj.prefill_ms == j.prefill_ms && sj.decode_ms < j.decode_ms / 3,
+          "routes that favour the resident experts: fewer cold reads a round, the passes' alike");
+  }
+  {  // the switch rule
+    plan::SwitchPolicy policy;
+    const uint64_t pages = uint64_t(38) * 123 * 1000 * 1000;  // 38 experts a layer, 4.68 GB
+    const auto longer = plan::judge_switch(shape, kElastic, kJoint, span(524288, 4096), pages, 0, link, policy, false);
+    check(longer.go, "a long document with a long answer: to the joint plan (" + longer.why + ")");
+    // Back to the elastic plan for a short request: as the recent requests say.  After short ones it pays; after long
+    // documents (each gaining on the joint plan) it does not.
+    const plan::RequestSpan shorts[] = {span(2884, 256), span(3100, 300), span(2500, 200)};
+    const plan::RequestSpan longs[] = {span(524288, 4096), span(2884, 256), span(524288, 4096)};
+    const double after_shorts = plan::expected_gain(shape, kJoint, kElastic, shorts, 3, link, policy.ewma);
+    const double after_longs = plan::expected_gain(shape, kJoint, kElastic, longs, 3, link, policy.ewma);
+    check(after_shorts > 0 && after_longs < 0, "a request like the recent ones gains on the elastic plan after short "
+                                               "ones, loses after long documents");
+    const auto back = plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), pages, after_shorts, link, policy,
+                                         false);
+    const auto stay = plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), pages, after_longs, link, policy,
+                                         false);
+    check(back.go && !stay.go, "a short request goes back after short ones (" + back.why + "), not between long "
+                               "documents (" + stay.why + ")");
+    const auto follow_up = plan::judge_switch(shape, kJoint, kElastic, span(524400, 256, 524288), pages, after_shorts,
+                                              link, policy, false);
+    check(!follow_up.go, "a document's follow-up stays on the joint plan (" + follow_up.why + ")");
+    // A follow-up on the elastic plan after a fresh document: the document's own prefill would lose much on the joint
+    // plan, but a request like it moves back at its boundary, for a switch's time: each later one loses that at most.
+    const plan::RequestSpan doc_then_shorts[] = {span(524288, 256), span(2884, 256), span(2884, 256)};
+    const double uncapped = plan::expected_gain(shape, kElastic, kJoint, doc_then_shorts, 3, link, policy.ewma);
+    const double back_ms = plan::switch_ms(pages, link);
+    const double capped = plan::expected_gain(shape, kElastic, kJoint, doc_then_shorts, 3, link, policy.ewma, back_ms);
+    check(uncapped < -10 * back_ms && capped >= -back_ms && capped < 0,
+          "later requests' losses capped at the switch back (" + std::to_string(uncapped) + " ms uncapped, " +
+              std::to_string(capped) + " ms capped)");
+    plan::LinkModel measured = link;  // a switch's remaps as measured on the mapped path: 1.5 s besides its copies
+    measured.switch_fixed_ms = 1500;
+    const auto fewer = plan::judge_switch(shape, kJoint, kElastic, span(2884, 16), pages, 0, measured, policy, false);
+    check(!fewer.go && fewer.gain_ms > 0,
+          "a 16-token reply alone does not pay for a 1.8 s switch (" + fewer.why + ")");
+    // the margin: just above 3x the switch's time over the horizon goes, just below it does not; a reversal needs twice
+    plan::LinkModel exact = link;
+    exact.switch_fixed_ms = 0;
+    const double over = back.gain_ms + (policy.horizon - 1) * after_shorts;
+    const uint64_t at_margin = uint64_t(over / policy.cost_factor * plan::kDefaultLinkBytesPerMs);
+    auto judge = [&](uint64_t bytes, bool reverses, const plan::SwitchPolicy& p) {
+      return plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), bytes, after_shorts, exact, p, reverses);
+    };
+    check(judge(at_margin - at_margin / 100, false, policy).go && !judge(at_margin + at_margin / 100, false, policy).go,
+          "the gain over the horizon against 3x the switch's time decides");
+    check(!judge(at_margin * 2 / 3, true, policy).go && judge(at_margin * 2 / 5, true, policy).go,
+          "a switch back soon after another needs twice the margin");
+    plan::SwitchPolicy guarded = policy;
+    guarded.ttft_guard = 0.05;
+    const auto g = judge(at_margin / 4, false, guarded);
+    check(!g.go, "the TTFT guard: no switch longer than 5% of the request's prefill (" + g.why + ")");
+    check(!plan::judge_switch(shape, kElastic, kElastic, span(2884, 256), 0, 0, exact, policy, false).go,
+          "the same plan: nothing to gain");
+    const auto again = plan::judge_switch(shape, kElastic, kJoint, span(524288, 4096), pages, 0, link, policy, false);
+    check(again.go == longer.go && again.gain_ms == longer.gain_ms && again.why == longer.why,
+          "equal inputs, the same verdict");
+  }
+  return flyx::test::finish("request_plan_test");
+}

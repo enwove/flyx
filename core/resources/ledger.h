@@ -48,6 +48,9 @@ class ResourceLedger {
   // A lease for `bytes` in `category` held by `owner`; on failure *why says
   // what is in use and what is missing.
   Lease reserve(const std::string& category, const std::string& owner, uint64_t bytes, std::string* why);
+  // Moves `lease` (one of this ledger's) to `bytes`: down always, up where the budget holds the difference; false
+  // with *why (the lease as it was) otherwise.
+  bool resize(Lease* lease, uint64_t bytes, std::string* why);
   // One line per account: "weights 3.53 GB, session 1 1.21 GB, ...".
   std::string report() const;
 

@@ -123,11 +123,6 @@ bool Generation::start() {
   if (!prompt_runs(*e_, prompt, &why)) return fail(why, false);
   if (s_->capacity() < request_capacity(*e_, req_)) return fail("request exceeds the allocated sequence capacity", false);
 
-  if (api_->request_boundary) {
-    if (api_->request_boundary(s_->seq(), 1) != 0) return fail(api_->last_error(), false);
-    request_started_ = true;
-  }
-
   auto finite = [](float v, float fallback = 0.f) { return std::isfinite(v) ? v : fallback; };
   g_ = {};
   const float temp = finite(req_.sampling.temperature);
@@ -172,6 +167,19 @@ bool Generation::start() {
   fresh_ = fresh_passes();
   int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
   if (reused < 0) return fail(err, true);
+  // The request's plan (Engine::plan_boundary), its prefix reuse known: before its request boundary opens, as the
+  // backend moves expert residency at quiescence alone.  Its time counts in the request's, the first token's too.
+  if (e_->plan_boundary(*s_, req_, reused, &result_.plan_note)) {
+    if (!s_->seq()) return fail("the request's plan left the session no sequence (" + s_->init_error() + ")", false);
+    reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
+    if (reused < 0) return fail(err, true);
+  }
+  result_.plan = e_->plan_facts(s_->plan());
+  // From here prompt passes' routes move experts (request_boundary).
+  if (api_->request_boundary) {
+    if (api_->request_boundary(s_->seq(), 1) != 0) return fail(api_->last_error(), false);
+    request_started_ = true;
+  }
   // Penalties count the reply's tokens, and a reply starts here with none.
   if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
     return fail(std::string("set_reply: ") + api_->last_error(), true);
@@ -783,6 +791,7 @@ bool Generation::finish_up() {
   u.decode_ms = os::now_ms() - decoding_ms_;
   u.new_tokens = emitted_;
   u.finish_reason = finish_;
+  e_->plan_observe(result_.plan, u.reused_tokens, n_, result_.output_tokens(), u);
   s_->publish(req_.prompt, reply_.tokens(), reply_.published(), result_.stop_token,
               req_.media_spans.empty() ? nullptr : &req_.media_spans,
               req_.rendered_text.empty() ? nullptr : &req_.rendered_text,

@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/plan/request_plan.h"
+
 namespace flyx::plan {
 
 void joint_lengths(int ctx, int lengths[3]) {
@@ -43,24 +45,11 @@ JointCandidate joint_candidate(const JointShape& shape, const JointRequest& req,
 
 double joint_bytes(const JointShape& shape, const JointRequest& req, int experts, int device_positions, int hosted,
                    int strata_from, double bytes[3]) {
-  const int ctx = std::max(1, req.ctx);
-  const double touch = shape.experts > 0 ? 1.0 - std::pow(1.0 - double(shape.topk) / shape.experts,
-                                                          double(std::max(1, req.rows)))
-                                         : 0.0;
-  const double cold = double(shape.moe_visits) * double(std::max(0, shape.experts - experts)) * touch *
-                      shape.expert_bytes;
   int lengths[3];
-  joint_lengths(ctx, lengths);
+  joint_lengths(std::max(1, req.ctx), lengths);
+  const PlanPoint p{experts, device_positions, hosted, strata_from};
   double sum = 0;
-  for (int i = 0; i < 3; ++i) {
-    const int l = lengths[i];
-    const double scan = l >= strata_from ? double(hosted) * double(shape.copy_bytes) * double(l) : 0.0;
-    const int exact_end = std::min(l, strata_from);
-    const double exact = exact_end > device_positions ? double(exact_end - device_positions) * double(shape.kv_bytes)
-                                                      : 0.0;
-    bytes[i] = cold + scan + exact;
-    sum += bytes[i];
-  }
+  for (int i = 0; i < 3; ++i) sum += bytes[i] = round_link_bytes(shape, req.rows, p, lengths[i]);
   return sum / 3;
 }
 

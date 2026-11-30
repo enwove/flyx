@@ -15,11 +15,30 @@ The binder and the memory estimator use the same offload plan. The model owns th
 - **Rows:** cold experts are priced at one row a round for a drafter's rounds too. Consecutive tokens route much alike, so independent rows would overvalue the experts (RFC 1.5).
 - **Gate 4:** plain decoding's split and AUTO's switch come from the target alone. A drafter's load on the mapped path takes its own split, from its weights and the rows its rounds verify; beside CPU experts it keeps plain decoding's.
 - **Explicit options win:** an explicit `--gpu-experts` keeps its own split.
-- **When:** only with `joint_fit=on`. The default (`auto`, as `off`) loads the elastic fit's split: the AUTO switch freezes at the load's placement, so a joint-fit load reads other rows through the copy and gives other tokens than the elastic load (Inkling-2-Mini NVFP4 at 512K beside DSpark: the switch at 6,144 against 1,022).
+- **When:** only with `joint_fit=on`. The default (`auto`, as `off`) loads the elastic fit's split: the AUTO switch freezes at the load's placement, so a joint-fit load reads other rows through the copy and gives other tokens than the elastic load (Inkling-2-Mini NVFP4 at 512K beside DSpark: the switch at 6,144 against 1,022). Per-request plans move a long request at its boundary instead, the load's switch kept.
 - **The placed session:** the estimate's session leaves out what a real one holds besides its K/V (window rings, a drafter's caches, the rounds' workspace). Once the load has placed a session, the fit prices that real placement for each split with fewer experts (`plan::place_in_room`) and reopens at the one it picks, once a load, on mapped experts only.
 - **Host memory:** a split whose offloaded weights leave no host room for the session's exact K/V at the context does not fit. Where a split the joint fit lowered still fails to load, the load runs once more without the joint fit.
 
 Inkling-2-Mini NVFP4 on 16 GB, which keeps 105 resident experts at every context without the joint fit, keeps every copy on the GPU at 512K and 1M with the joint fit. Its rounds there read the K/V's copies on the device instead of scanning them over PCIe.
+
+### Per-request plans
+
+A server at a long context serves short requests too, and they run fastest on the most experts. So at each request's boundary the engine can move to the residency and session placement that request runs fastest on (`core/exec/request_plans.cpp`, `core/plan/request_plan.h`).
+
+- **When:** after the request's prefix reuse is known, before its first prefill pass and before its request boundary opens, while it is the only generation. Only on mapped experts, where every split gives the same tokens. Not with `--gpu-experts`, `--kv-gpu` or `--kv-copy-gpu`, or with `plan_switch=off`.
+- **Price:** a request's link time on a plan, in bytes over the link:
+  - its prefill passes: their cold experts (a pass of 1,024 rows touches nearly every one) and the exact positions in host memory before each pass's end;
+  - its decode rounds: as the joint fit prices them, at the request's own positions. The cold experts count at a share learned from the measured rounds, since the backend keeps the experts the routes favour.
+- **The expected length:** the request's `max_tokens`, else an EWMA of recent replies.
+- **The rule:** move where the request gains at least 2% of its time, and its gain plus three later requests' expected gain is at least three times the move's predicted time. The later requests' gain is an EWMA of the recent requests' gains on the two plans. A move that undoes one made within the last two requests needs twice that. A long document therefore moves to fewer experts and its copies on the GPU when its reply pays for its slower prefill. Its follow-ups stay. A short request goes back to the most experts only where the recent requests say short ones follow; that request waits for the pages to move.
+- **The move:**
+  1. The session's state goes to host memory as a snapshot, and its sequence and leases are released (`Session::detach`).
+  2. The residency changes (`set_expert_residency`); the weights' lease and the K/V's host budget follow the pages.
+  3. The session is placed in the room now left, with its context and AUTO switch kept, and its state loaded there (`Session::attach`). Snapshots load across placements, since `layout_hash` covers no placement.
+  4. The session's other checkpoints go, because their slots were the old sequence's.
+
+  Other sessions are never moved: growing experts takes free device memory alone, so a short request in another session never takes a long conversation's copies.
+- **Records:** each move increments the plan epoch and records its time, bytes and pages (`/v1/telemetry`'s `plan`). Every request reports the plan it ran on (`GenerateResult::plan`). `Engine::plan_estimate` prices a request's plan without moving anything.
 
 `--gpu-layers N` keeps the first N target attention or GDN layers and their MLPs resident. `--gpu-experts N` specifies an average over physical expert layers. Repeated program visits share one weight allocation. An explicit zero is valid for either limit. The elastic fitter searches both axes when one cannot cover the deficit. Beside a neural drafter it keeps the expert split plain decoding fits wherever a smaller split would put experts on the CPU, whose results depend on the split; a drafter the caller named that does not fit beside that split fails the load. The error names the split plain decoding loads at and one the drafter fits, both found by the usual retries: `--gpu-experts N` gives both that split. A drafter keeps plain decoding's split only where it fits at the split plain decoding's load starts from (the fit's estimate), which plain decoding, needing less, then also loads at. A split found only by retries does not stand: a load of plain decoding alone can settle at another where the free memory differs by a few tens of MB (Inkling-2-Mini NVFP4 at 512K: 118 alone, 109 inside a drafter's load), so such a load fails, naming `--gpu-experts N`. The public backend ABI carries the limits in version 61.
 

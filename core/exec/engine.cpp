@@ -1031,14 +1031,22 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   }
   // joint_fit=auto|on|off (taken from the backend options, as gpu_experts is): whether the load fits expert residency
   // and the session's K/V together (core/plan/joint_fit.h).  auto (the default) and off: never, the load the elastic
-  // fit's, whose placement freezes today's AUTO switch (so today's tokens).  on: the joint fit, whose placement freezes
-  // another switch.
+  // fit's, whose placement freezes today's AUTO switch (so today's tokens); per-request plans serve a long request at
+  // its boundary (core/exec/request_plans.cpp).  on: the joint fit, whose placement freezes another switch.
   bool joint_on = false;
   if (const auto mode = interfaces::backend_opt_get(clean_backend_opts, "joint_fit"); !mode.empty()) {
     if (mode == "on") joint_on = true;
     else if (mode == "off") joint_on = false;
     else if (mode != "auto") return *err = "invalid joint_fit: " + mode + " (auto, on or off)", false;
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "joint_fit");
+  }
+  // plan_switch=auto|on|off (a backend option, as joint_fit): per-request plans (core/exec/request_plans.cpp).  auto
+  // and on: where they apply (mapped experts, no --gpu-experts or K/V tiers given); off: the load's plan throughout.
+  bool plan_switch = true;
+  if (const auto mode = interfaces::backend_opt_get(clean_backend_opts, "plan_switch"); !mode.empty()) {
+    if (mode == "off") plan_switch = false;
+    else if (mode != "auto" && mode != "on") return *err = "invalid plan_switch: " + mode + " (auto, on or off)", false;
+    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "plan_switch");
   }
   const bool fit_experts = resident_experts < 0, fit_layers = resident_layers < 0;
   auto make_open_options = [&]() {
@@ -1568,6 +1576,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   t[4] = os::now_ms();
   int retry_wide_rows = 0;
   bool joint_placed = false;  // the joint fit has priced this load's real placement once (below)
+  plan::KvTiers loaded_tiers = tiers;  // the attempt that loaded
 
   int asked_ctx = 0;
   for (;;) {
@@ -1757,7 +1766,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       retry_prefill = true;
       ok = false;
     }
-    if (ok) break;
+    if (ok) {
+      loaded_tiers = attempt_tiers;
+      break;
+    }
 
     if (!retry_prefill && (!opt_.elastic_load || !oom)) {
       if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
@@ -1878,6 +1890,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     return false;
   }
   wanted_ctx_ = asked_ctx;
+  setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts);
   if (opt_.verbose)
     log::info("flyx: prefill passes of %d rows, %.1f MiB shared workspace", prefill_chunk_,
               double(budget_.workspace.bytes()) / (1 << 20));
@@ -1911,6 +1924,48 @@ plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
   if (model_->drafters() > 0) return full_session_;
   return plan::plan_for_capacity(api_, bm_, full_session_, capacity,
                                  ledger_.budget() ? budget_.sessions_room : UINT64_MAX, host_room());
+}
+
+void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
+                                 const flyx_open_options& open, const std::string& open_text) {
+  {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    dyn_ = DynamicPlans{};
+    plan_weights_.clear();
+  }
+  auto off = [&](const char* why) {
+    dyn_.off_why = why;
+    if (opt_.verbose) log::info("flyx: per-request plans off: %s", why);
+  };
+  if (!requested) return off("plan_switch=off");
+  if (!api_->set_expert_residency || !api_->estimate_load) return off("the backend moves no expert residency");
+  if (!fit_experts) return off("--gpu-experts gives the split");
+  if (opt_.kv_gpu >= 0 || opt_.kv_copy_gpu >= 0) return off("--kv-gpu or --kv-copy-gpu gives the K/V's placement");
+  if (!opt_.elastic_load) return off("the elastic load is off");
+  dyn_.open = open;
+  dyn_.open_text = open_text;
+  dyn_.estimate_free = device_.mem_free;
+  dyn_.estimate_total = device_.mem_total;
+  flyx_open_options o = open;
+  o.options = dyn_.open_text.c_str();
+  flyx_load_estimate est{}, whole{};
+  if (api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &est) != 0 ||
+      est.experts_per_layer <= 0)
+    return off("the model has no expert axis");
+  if (est.cpu_experts) return off("cold experts on the CPU: the split changes the tokens");
+  o.gpu_experts_plus_one = flyx_encode_cap(-1);
+  if (api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &whole) != 0) whole = est;
+  dyn_.shape = joint_shape(*model_, est, budget_.layout.method, budget_.layout.method_arg);
+  if (dyn_.shape.moe_visits == 0 || dyn_.shape.experts <= 0) return off("no routed experts a round reads");
+  dyn_.tiers = tiers;
+  dyn_.experts = dyn_.load_experts = resident_experts >= 0 ? resident_experts : est.experts_per_layer;
+  dyn_.high = std::min(dyn_.shape.experts, std::max(whole.experts_per_layer, dyn_.experts));
+  dyn_.on = true;
+  if (opt_.verbose)
+    log::info("flyx: per-request plans on: %d of %d experts a layer resident, at most %d (policy: %.0f%% of a request "
+              "and %.0fx the switch over %d requests)",
+              dyn_.experts, dyn_.shape.experts, dyn_.high, dyn_.policy.min_gain * 100, dyn_.policy.cost_factor,
+              dyn_.policy.horizon);
 }
 
 bool Engine::session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const {

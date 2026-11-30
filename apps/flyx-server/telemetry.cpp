@@ -15,8 +15,9 @@
 // only, resident sessions), device (load, memory, temperature, power, clocks,
 // PCIe, the process's page-locked host memory where the system counts it; null
 // without a GPU), process (CPU seconds, resident bytes, its RAM in all), system (RAM, CPUs),
-// totals, recent (finished requests, newest first), load (the model being fetched or loaded, state
-// none | fetching | loading | ready | failed, progress, error; model is null while none is served).
+// totals, recent (finished requests, newest first, each with the plan it ran on), load (the model being fetched or
+// loaded, state none | fetching | loading | ready | failed, progress, error; model is null while none is served),
+// plan (per-request plans: dynamic, why off, epoch, recent changes; null without a model).
 #include <algorithm>
 
 #include "apps/common/chat_options.h"
@@ -69,6 +70,20 @@ uint64_t process_ram(uint64_t rss, uint64_t mapped, uint64_t locked) {
   if (locked < mapped) return rss + mapped;  // none counted (0), or a figure that cannot be all of it
   const uint64_t other_locked = locked - mapped;
   return locked + (rss > other_locked ? rss - other_locked : 0);
+}
+
+// The engine's per-request plans (Engine::plan_boundary): whether they move, why not, the plan epoch and its recent
+// changes, oldest first; null without a model.
+ojson plan_json(const Engine* e) {
+  if (!e) return nullptr;
+  ojson changes = ojson::array();
+  for (const Engine::PlanChange& c : e->plan_changes())
+    changes.push_back({{"epoch", c.epoch}, {"type", c.type}, {"from", c.from}, {"to", c.to}, {"seconds", c.seconds},
+                       {"bytes", c.bytes}, {"pages", c.pages}, {"why", c.why}});
+  return {{"dynamic", e->plan_dynamic()},
+          {"off", e->plan_dynamic() ? ojson(nullptr) : ojson(e->plan_dynamic_off())},
+          {"epoch", e->plan_epoch()},
+          {"changes", changes}};
 }
 
 ojson snapshot_json(const Server& s, int recent) {
@@ -207,6 +222,11 @@ ojson snapshot_json(const Server& s, int recent) {
       j["session_key"] = r.session_key;
       j["session_slot"] = kKeyed[int(r.keyed)];
     }
+    j["plan"] = {{"epoch", r.plan_epoch},
+                 {"experts", known(r.plan_experts)},
+                 {"device_positions", known(r.plan_device_positions)},
+                 {"copies_host", known(r.plan_copies_host)},
+                 {"note", r.plan_note.empty() ? ojson(nullptr) : ojson(r.plan_note)}};
     records.push_back(std::move(j));
   }
   const auto& tt = t.totals;
@@ -226,6 +246,7 @@ ojson snapshot_json(const Server& s, int recent) {
                       {"enable_thinking", thinking_default(s.cfg.chat_defaults)},
                       {"cors", {{"loopback", s.cfg.cors_loopback}, {"any", s.cfg.cors_any}, {"origins", s.cfg.cors_origins}}}}},
           {"model", model},
+          {"plan", plan_json(served.sched ? served.sched->engine() : nullptr)},
           {"sampling_defaults", served.sampling ? ojson(served.sampling->describe()) : ojson(nullptr)},
           {"state", state},
           {"rates", {{"decode_tok_s", t.decode_tok_s},

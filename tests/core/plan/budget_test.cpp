@@ -754,6 +754,24 @@ void check_measured_switch() {
 
 int main() {
   flyx::test::print_passes = true;
+  {  // a lease resized (the weights' after a residency change at a request's boundary)
+    ResourceLedger ledger;
+    ledger.set_budget(10 * kGiB);
+    std::string why;
+    Lease weights = ledger.reserve("weights", "model", 6 * kGiB, &why);
+    Lease session = ledger.reserve("session", "1", 3 * kGiB, &why);
+    check(ledger.resize(&weights, 4 * kGiB, &why) && weights.bytes() == 4 * kGiB && ledger.used() == 7 * kGiB,
+          "a lease resized down gives the difference back");
+    const bool refused = !ledger.resize(&weights, 8 * kGiB, &why);
+    check(refused && weights.bytes() == 4 * kGiB && ledger.used() == 7 * kGiB && !why.empty(),
+          "up past the budget: refused, the lease as it was (" + why + ")");
+    check(ledger.resize(&weights, 7 * kGiB, &why) && ledger.available() == 0, "up to the budget's end");
+    Lease other;
+    check(!ledger.resize(&other, kGiB, &why), "a lease of no ledger: refused");
+    weights.release();
+    session.release();
+    check(ledger.used() == 0, "released after resizing: nothing held");
+  }
   {
     plan::ResidencyFitter fitter;
     using Caps = plan::ResidencyFitter::Caps;

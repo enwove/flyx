@@ -32,6 +32,11 @@ struct RequestRecord {
   // A request that named its session (Request::session_key): the key's first 8 hex digits, and which slot it ran in.
   std::string session_key;
   enum class Keyed { kNone, kOwn, kAdopted, kOther } keyed = Keyed::kNone;  // PrefixCache::Choice::Keyed's
+  // The plan it ran on (Engine::PlanFacts): the plan epoch, resident experts a layer (-1: none known), its session's
+  // exact positions on the GPU and copies in host memory; and what its boundary decided (Engine::plan_boundary).
+  uint64_t plan_epoch = 0;
+  int plan_experts = -1, plan_device_positions = -1, plan_copies_host = -1;
+  std::string plan_note;
 };
 
 // One automatic VRAM-saving adjustment made during Engine::load() when the requested configuration

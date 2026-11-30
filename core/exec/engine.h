@@ -5,8 +5,11 @@
 
 #include <cstdint>
 #include <atomic>
+#include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,7 +18,9 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
+#include "core/plan/joint_fit.h"
 #include "core/plan/plans.h"
+#include "core/plan/request_plan.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
 #include "core/speculation/controller.h"
@@ -27,6 +32,9 @@
 #include "flyx/flyx.h"
 
 namespace flyx {
+
+class Session;
+struct GenerateRequest;
 
 // The shortest context a context the caller did not ask for shrinks to when its session does not fit (llama.cpp's
 // --fit stops at the same); shorter, the load fails and says what would fit.
@@ -317,7 +325,116 @@ class Engine {
   uint64_t host_in_use() const { return host_ledger_.used(); }
   std::string memory_report() const;
 
+  // ---- a request's plan (core/plan/request_plan.h; core/exec/request_plans.cpp) -------------
+  // At each request's boundary the engine can move to the expert residency and session placement the request's
+  // expected length runs fastest on (the load's joint fit, per request): fewer experts and the session's low-bit
+  // copies on the GPU for a long document, the most experts for short requests.  Only on mapped experts, whose
+  // placement changes no token, with no explicit --gpu-experts or K/V tiers, and only while one generation runs.
+  // What a request ran on: the plan's epoch, resident experts a layer (-1: no expert axis) and its session's layout.
+  struct PlanFacts {
+    uint64_t epoch = 0;
+    int experts = -1;
+    flyx_seq_layout layout{};
+    int copies = 0;       // the session's caches with a low-bit copy (flyx_seq_size::copies)
+    int strata_from = 0;  // the first position its rounds read through the copy (flyx_seq_size::strata_from)
+  };
+  // One change at a request's boundary: "layout" (expert residency and the session's placement), from and to, its
+  // measured time and bytes (pages moved, the session's state out and back), the pages moved and why.
+  struct PlanChange {
+    uint64_t epoch = 0;
+    std::string type, from, to, why;
+    double seconds = 0;
+    uint64_t bytes = 0;
+    uint32_t pages = 0;
+  };
+  // The plan a request would run on, without moving anything (the planner's estimate-only interface).
+  struct PlanQuery {
+    int prompt = 0;           // the request's prompt tokens
+    int reused = 0;           // of them, already in its session's state
+    int expected_length = 0;  // its expected end position (prompt and reply); 0: the prompt and the expected reply
+    enum class Drafter { kOn, kOff, kReleased } drafter = Drafter::kOn;
+    bool cpu_path = false;    // cold experts computed on the CPU: the split changes tokens, so no switching
+  };
+  struct PlanEstimate {
+    bool ok = false;           // false: why
+    std::string why;
+    int experts = -1;          // resident experts a layer
+    int copies_gpu = 0, copies_host = 0;
+    int device_positions = 0, strata_from = 0;
+    uint64_t room_left = 0;    // device bytes the session leaves free
+    bool gate4 = false;        // every plan gives the same tokens (mapped experts), drafted or not
+    uint64_t link_bytes = 0;   // the switch's: expert pages and the session's state, out and back
+    uint64_t state_bytes = 0;  // of them, the session's state once (the host memory its snapshot takes meanwhile)
+    uint32_t expert_pages = 0; // pages whose backing moves (2 MiB each on the CUDA backend)
+    int graph_rebuilds = 0;    // the session's round graphs captured again (a new sequence)
+    double request_ms = 0;     // the request's predicted link time on it
+    double switch_ms = 0;      // the switch's predicted time
+    bool switch_pays = false;  // the rule would move there (judge_switch)
+    plan::SessionPlan session; // the session's plan there
+  };
+  bool plan_dynamic() const { return dyn_.on; }
+  const std::string& plan_dynamic_off() const { return dyn_.off_why; }
+  uint64_t plan_epoch() const;
+  std::vector<PlanChange> plan_changes() const;  // the recent ones, oldest first
+  PlanFacts plan_facts(const plan::SessionPlan& session) const;
+  PlanEstimate plan_estimate(const PlanQuery& q, const plan::SessionPlan& session) const;
+  // At a request's boundary (Generation::start, after its prefix is reused and before its first pass, while it is the
+  // only generation): the plan for it, moved to where it pays.  True where the session's state moved (to prepare it
+  // again); *note says what was decided.
+  bool plan_boundary(Session& s, const GenerateRequest& req, int reused, std::string* note);
+  // Moves `s` and the residency to `target` (plan_estimate's) now, as plan_boundary does once it decides: only while
+  // it is the only generation and its request boundary is not open.  `next`: the prompt about to run.  True where the
+  // session's state moved (prepare it again; *out the change, recorded, with its measured time and bytes); false where
+  // nothing moved (out->why).
+  bool plan_move(Session& s, const PlanEstimate& target, const std::vector<int32_t>& next, const std::string& why,
+                 PlanChange* out);
+  // After a request: what it was and what it cost, for the next boundaries' expectations.
+  void plan_observe(const PlanFacts& ran, int reused, int prompt, int output, const flyx_usage& usage);
+  // A change made at the current request's boundary besides the layout (the planner's cold-path plan, type "cold"),
+  // recorded with the layout's: the layout first, then the rest, one epoch increment for the boundary however many
+  // change.  Returns the epoch it records under.
+  uint64_t plan_record(PlanChange change);
+
  private:
+  // The per-request plans' state (request_plans.cpp).
+  struct DynamicPlans {
+    bool on = false;
+    std::string off_why;       // why they are off (plan_dynamic_off)
+    plan::KvTiers tiers;       // the load's
+    plan::JointShape shape;    // the target's
+    int experts = -1;          // resident experts a layer now
+    int load_experts = -1;     // ... at load
+    int high = 0;              // the most a split may take (the estimate's whole fit)
+    flyx_open_options open{};  // the load's open options, for estimates at other splits
+    std::string open_text;     // their backend options
+    uint64_t estimate_free = 0, estimate_total = 0;
+    plan::LinkModel link;
+    plan::SwitchPolicy policy;
+    std::deque<plan::RequestSpan> recent;  // newest first
+    double output_ewma = 0;    // a reply's tokens (0: none seen)
+    double tokens_per_round = 1;
+    double rows = 1;           // a decode round's rows (1 + drafts verified)
+    uint64_t epoch = 0;
+    std::deque<PlanChange> changes;
+    int since_switch = 1 << 20;  // requests since the last switch
+    uint64_t boundary = 0, epoch_boundary = 0;  // request boundaries so far, and the one the epoch last moved at
+    int last_direction = 0;      // the last switch's: +1 towards more experts, -1 fewer
+  };
+  // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
+  std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
+  void setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
+                           const flyx_open_options& open, const std::string& open_text);
+  // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the
+  // session's plan there; false where none fits.
+  // own_held: the session's leases are still held (its own room counts as free for it).
+  bool plan_candidate(const plan::SessionPlan& session, bool own_held, int experts, plan::PlanPoint* point,
+                      plan::SessionPlan* placed, uint64_t* room_left) const;
+  plan::PlanPoint plan_point(const plan::SessionPlan& session, int experts) const;
+  std::string plan_text(const plan::PlanPoint& p) const;
+  mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread
+  mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;
+  DynamicPlans dyn_;
+
   // load()'s body; joint_lowered_: the joint fit kept fewer experts than the weights' fit (a retry without it follows
   // where such a load fails).
   bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit);
