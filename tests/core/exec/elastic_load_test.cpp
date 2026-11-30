@@ -52,6 +52,8 @@ uint32_t g_used_experts = 0, g_used_layers = 0;
 int g_allocator_experts = -1;
 int g_allocator_experts_plain = -1;  // without a drafter, when set: the device takes more experts (-2: every one)
 std::vector<int> g_refused_experts;  // splits (resident experts per layer) whose weights the device refuses
+// Device memory a refused open leaves held (what the process keeps of a failed attempt), taken off the free memory.
+uint64_t g_oom_residue = 0;
 uint64_t g_expert_bytes = 64ull << 20;  // an expert's bytes, every layer's, on the GPU or in host memory
 uint64_t g_session_host_bytes = 0;  // host memory every session keeps (its checkpoints), whatever its layout
 std::vector<int32_t> g_seen_dw;
@@ -149,6 +151,12 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
 
 const char* hook_draft_weights(flyx_bmodel*) { return g_active_dw.c_str(); }
 
+// A refused open: what it leaves held comes off the free memory (g_oom_residue).
+int refused() {
+  g_free_vram -= std::min(g_free_vram, g_oom_residue);
+  return FLYX_ERR_OOM;
+}
+
 int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   ++g_open_calls;
   g_prefill_rows = 0;
@@ -178,21 +186,21 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
       (allowed >= 0 && (!g_used_experts || int(g_used_experts - 1) > allowed)) ||
       (g_used_experts && std::count(g_refused_experts.begin(), g_refused_experts.end(), int(g_used_experts - 1)))) {
     g_err = "Not enough VRAM while loading weights (16.00 GB GPU). Use a smaller quantization.";
-    return FLYX_ERR_OOM;
+    return refused();
   }
   const bool has_df = has_block(desc, FLYX_BLOCK_DFLASH2);
   const bool has_mtp = has_block(desc, FLYX_BLOCK_MTP);
   if (g_oom_any_drafter && (has_df || has_mtp)) {
     g_err = "Not enough VRAM while loading weights: 4.00 / 16.00 GB used by other apps. Close other apps.";
-    return FLYX_ERR_OOM;
+    return refused();
   }
   if (g_oom_any_dflash && has_df) {
     g_err = "Not enough VRAM while loading weights: 3.00 / 16.00 GB used by other apps. Close other apps.";
-    return FLYX_ERR_OOM;
+    return refused();
   }
   if (g_oom_non_nvfp4_dflash && has_df && dw != FLYX_DRAFT_WEIGHTS_NVFP4) {
     g_err = "Not enough VRAM while loading weights: 2.00 / 16.00 GB used by other apps. Close other apps.";
-    return FLYX_ERR_OOM;
+    return refused();
   }
   if (has_df) {
     g_active_dw = dw == FLYX_DRAFT_WEIGHTS_NVFP4 ? "nvfp4"
@@ -353,6 +361,7 @@ void reset_hooks() {
   g_allocator_experts = -1;
   g_allocator_experts_plain = -1;
   g_refused_experts.clear();
+  g_oom_residue = 0;
   g_expert_bytes = 64ull << 20;
   g_session_host_bytes = 0;
   g_session_bytes = 0;
@@ -605,7 +614,7 @@ int main(int argc, char** argv) {
     else if (scenario == 4) {
       const size_t at = err.find("--gpu-experts ");
       const int both = at == std::string::npos ? -1 : std::atoi(err.c_str() + at + std::strlen("--gpu-experts "));
-      check(!loaded && err.find("plain decoding loads at, every expert resident here:") != std::string::npos &&
+      check(!loaded && err.find("plain decoding loads at, every expert resident here") != std::string::npos &&
                 both >= 0 && both < 8,
             "where plain decoding keeps every expert resident, the message says so and names a split both fit: " + err);
       EngineOptions plain_eo = eo, drafted_eo = eo;
@@ -668,9 +677,11 @@ int main(int argc, char** argv) {
               ", beside a drafter " + std::to_string(switches[1]) + ", --gpu-experts 5 " + std::to_string(switches[2]));
   }
 
-  // Where the named drafter's retries stop at the split plain decoding loads at, the load stands: the estimate keeps
-  // all eight experts beside it, the device takes six with or without it, plain decoding settles at five and so does
-  // the drafter (review r3, R3-1).  And where plain decoding's own load fails too, the error names no split for it.
+  // Where the drafter fits only at a split this load found by loading the target alone (its retries), the load fails
+  // naming it rather than standing there: the estimate keeps all eight experts beside the drafter, the device takes six
+  // with or without it, the load's probe of plain decoding settles at five and so does the drafter (review r3, R3-1, where
+  // it stood).  At that split both load and give the same tokens.  And where plain decoding's own load fails too, the
+  // error names no split for it.
   for (int plain_fails = 0; plain_fails < 2; ++plain_fails) {
     reset_hooks();
     g_expert_caps = true;
@@ -695,16 +706,72 @@ int main(int argc, char** argv) {
             "where plain decoding's own load fails, the error names no split for it: " + err);
       continue;
     }
-    const int drafted_split = int(g_used_experts) - 1;
-    check(loaded && std::string(drafted.drafter()) == "mtp" && drafted_split == 5,
-          "a named drafter whose retries stop at plain decoding's split loads there: " + err);
+    const size_t at = err.find("--gpu-experts ");
+    const int both = at == std::string::npos ? -1 : std::atoi(err.c_str() + at + std::strlen("--gpu-experts "));
+    check(!loaded && both == 5 && err.find("fits both") != std::string::npos,
+          "a split found by this load's own retries does not stand: the load names it (--gpu-experts 5): " + err);
+    EngineOptions plain_eo = eo, drafted_eo = eo;
+    plain_eo.drafter = "none";
+    plain_eo.speculative = false;
+    drafted_eo.gpu_experts = 5;
+    Engine drafted_at, plain_at;
+    EngineOptions plain_at_eo = plain_eo;
+    plain_at_eo.gpu_experts = 5;
+    check(drafted_at.load(model, drafted_eo, &err) && plain_at.load(model, plain_at_eo, &err) &&
+              tokens(plain_at) == tokens(drafted_at),
+          "at the split it names both load and decode the same tokens: " + err);
+    Engine plain;  // loads last: the threshold checks below take its file bytes
+    check(plain.load(model, plain_eo, &err) && int(g_used_experts) - 1 == 5,
+          "plain decoding alone settles at five here: " + err);
+  }
+
+  // Why such a split does not stand: where the device keeps what a refused open held (16 MiB an attempt), the probe of
+  // plain decoding inside the drafter's load starts with less free memory than a load of plain decoding alone and
+  // settles at five experts, where the 30 MiB drafter fits too; plain decoding alone loads at six.  Had the drafter's
+  // load stood at five, the two would decode with other experts on the CPU.  It fails naming five, and at five both
+  // load and give the same tokens.
+  {
+    const auto setup = [&] {
+      reset_hooks();
+      g_expert_caps = true;
+      g_cpu_experts = true;
+      g_total_vram = 12ull << 30;
+      g_mtp_bytes = 30ull << 20;
+      g_allocator_experts = 5;        // beside the drafter the device takes five
+      g_allocator_experts_plain = 6;  // and six without it
+      g_oom_residue = 16ull << 20;
+      g_free_vram = g_target_bytes + (512ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                    6 * (64ull << 20) + (20ull << 20);
+    };
+    setup();
+    EngineOptions eo;
+    eo.prefill_chunk = 128;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 128;
+    eo.drafter = "mtp";
+    Engine drafted;
+    err.clear();
+    const bool loaded = drafted.load(model, eo, &err);
+    const size_t at = err.find("--gpu-experts ");
+    const int both = at == std::string::npos ? -1 : std::atoi(err.c_str() + at + std::strlen("--gpu-experts "));
+    check(!loaded && both == 5 && err.find("fits both") != std::string::npos,
+          "the drafter's load does not stand at the split its probe found (" + std::to_string(int(g_used_experts) - 1) +
+              "): " + err);
+    setup();
     EngineOptions plain_eo = eo;
     plain_eo.drafter = "none";
     plain_eo.speculative = false;
-    Engine plain;  // loads last: the threshold checks below take its file bytes
-    check(loaded && plain.load(model, plain_eo, &err) && int(g_used_experts) - 1 == drafted_split &&
-              tokens(plain) == tokens(drafted),
-          "plain decoding loads at the same split and gives the same tokens: " + err);
+    Engine plain;
+    check(plain.load(model, plain_eo, &err) && int(g_used_experts) - 1 == 6,
+          "plain decoding alone loads at six, not the five found inside the drafter's load: " + err);
+    setup();
+    plain_eo.gpu_experts = both;
+    EngineOptions drafted_eo = eo;
+    drafted_eo.gpu_experts = both;
+    Engine plain_at, drafted_at;
+    check(plain_at.load(model, plain_eo, &err) && drafted_at.load(model, drafted_eo, &err) &&
+              tokens(plain_at) == tokens(drafted_at),
+          "at the split it names both load and decode the same tokens: " + err);
   }
 
   // Where host memory, not the GPU, stops the elastic fit (no RAM left beside --ram-reserve for the experts that would
