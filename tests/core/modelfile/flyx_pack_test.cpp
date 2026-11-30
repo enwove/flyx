@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
       {"tiny_nvfp4.gguf", {}},
       {"tiny_q8_split-00001-of-00002.gguf", {}},
       {"tiny_qwen3_gguf.gguf", {}},
+      {"tiny_gpt_oss.gguf", {}},
       {"tiny_q8_target.gguf", {{"tiny_q8_mtp.gguf", drafter}}},
       {"tiny_gguf.gguf", {{"tiny_draft_q8.gguf", drafter}}},
       {"tiny_q8.gguf", {{"hf_dspine", drafter}}},
