@@ -820,7 +820,7 @@ export default {
     [/^(\d+) running or waiting request\(s\) are stopped\.$/, "$1 requêtes en cours ou en attente sont arrêtées."],
     [/^This repository keeps an MTP layer in (.+) \(([\d.]+) GB\): it comes along for a file without its own\.$/, "Ce dépôt garde une couche MTP dans $1 ($2 Go) : elle accompagne un fichier qui n'a pas la sienne."],
     [/^(.+) is a drafter \(([\d.]+) GB\), not a model: give it as the custom drafter under Speculative decoding\.$/, "$1 est un drafter ($2 Go), pas un modèle : donnez-le comme drafter personnalisé sous Décodage spéculatif."],
-    [/^No GGUF files in (.+)\.$/, "Aucun fichier GGUF dans $1."],
+    [/^No GGUF or \.flyx files in (.+)\.$/, "Aucun fichier GGUF ni .flyx dans $1."],
     [/^Asking Hugging Face about (.+) \.\.\.$/, "Demande à Hugging Face pour $1 ..."],
     [/^(.+?): not on the Hub, or gated or private: check the name; for a gated model accept its terms on huggingface\.co, then set HF_TOKEN or run `hf auth login`$/, "$1 : absent du Hub, ou en accès restreint ou privé : vérifiez le nom ; pour un modèle en accès restreint, acceptez ses conditions sur huggingface.co, puis définissez HF_TOKEN ou lancez `hf auth login`"],
     [/^(.+?): not on the Hub \(a typo, or a private repository: set HF_TOKEN\)$/, "$1 : absent du Hub (une faute de frappe, ou un dépôt privé : définissez HF_TOKEN)"],

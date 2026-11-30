@@ -131,6 +131,19 @@ def repository(repo_spec, helper_cached=False, mtp_read=True):
                 "info": {"downloads": 12, "likes": 1, "updated": "2026-11-24T02:15:52.000Z", "license": "apache-2.0",
                          "pipeline": "text-generation", "gated": False, "architecture": "dflash",
                          "context": 1048576, "parameters": 495000000}}
+    if repo == "acme/Tiny-27B-flyx":  # flyx pack's tiers, one .flyx file each and no GGUF
+        return {"repo": repo, "revision": rev or "main", "from_cache": False, "drafter": None, "drafter_repo": False,
+                "base_models": ["acme/Tiny-27B"], "runs": None, "known_drafters": [],
+                "build_architectures": ["qwen35", "qwen3"], "mtp": None, "mmproj": None, "ggufs": [], "companions": [],
+                "flyx": [{"name": repo + ":UD-IQ4_XS" + rev_sfx, "quant": "UD-IQ4_XS", "file": "Tiny-27B-UD-IQ4_XS.flyx",
+                          "size": int(15.1 * GB), "cached": False, "disk": None},
+                         {"name": repo + ":Tiny-27B-Q4_K_M.flyx" + rev_sfx, "quant": "Q4_K_M",
+                          "file": "Tiny-27B-Q4_K_M.flyx", "size": int(17.9 * GB), "cached": True, "disk": None},
+                         {"name": repo + ":Other-Q4_K_M.flyx" + rev_sfx, "quant": "Q4_K_M", "file": "Other-Q4_K_M.flyx",
+                          "size": int(17.9 * GB), "cached": False, "disk": None}],
+                "info": {"downloads": 3, "likes": 0, "updated": "2026-11-30T02:15:52.000Z", "license": "apache-2.0",
+                         "pipeline": "text-generation", "gated": False, "architecture": None, "context": None,
+                         "parameters": None}}
     if repo == "acme/Model-DFlash2":
         return {"repo": repo, "revision": rev or "main", "from_cache": False, "drafter": {"size": int(0.9 * GB), "kind": "dflash2"},
                 "drafter_repo": False, "base_models": ["acme/Tiny-27B"], "runs": None, "known_drafters": [],
@@ -930,6 +943,22 @@ def check_hub(page, server, want):
     page.locator("#hf-retry").click()
     expect(page.locator("#mf-files .mrow")).to_have_count(5)
     expect(page.locator("#mf-files .mrow.sel")).to_have_attribute("data-name", REPO + ":Q5_K_M")
+    # A repository of .flyx tiers (flyx pack's): each a model to load by its name, marked as a packed file.
+    page.locator("#hf-q").fill("acme/Tiny-27B-flyx:UD-IQ4_XS")
+    page.keyboard.press("Enter")
+    expect(page.locator("#mf-files .mrow")).to_have_count(3)
+    expect(page.locator("#mf-files .mrow.sel")).to_have_attribute("data-name", "acme/Tiny-27B-flyx:UD-IQ4_XS")
+    packed = '#mf-files .mrow[data-name="acme/Tiny-27B-flyx:Tiny-27B-Q4_K_M.flyx"]'
+    expect(page.locator(packed)).to_contain_text(".flyx")
+    expect(page.locator(packed)).to_contain_text("downloaded")
+    expect(page.locator(packed)).to_contain_text("Tiny-27B-Q4_K_M.flyx")  # two carry Q4_K_M: the file tells them apart
+    expect(page.locator("#mf-cmd")).to_contain_text("acme/Tiny-27B-flyx:UD-IQ4_XS")
+    expect(page.locator("#mf-load")).to_be_enabled()
+    # A tier named by its file name (another carries its quantization) is chosen by that name.
+    page.locator("#hf-q").fill("acme/Tiny-27B-flyx:Other-Q4_K_M.flyx")
+    page.keyboard.press("Enter")
+    expect(page.locator("#mf-files .mrow.sel")).to_have_attribute("data-name", "acme/Tiny-27B-flyx:Other-Q4_K_M.flyx")
+    expect(page.locator("#mf-load")).to_be_enabled()
     # An ordinary text search that returns 0 results clears the previously shown repository detail and target.
     page.locator("#hf-q").fill("no-such-model-xyz")
     page.keyboard.press("Enter")

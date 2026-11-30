@@ -819,7 +819,7 @@ export default {
     [/^(\d+) running or waiting request\(s\) are stopped\.$/, "実行中または待機中の $1 件のリクエストは停止します。"],
     [/^This repository keeps an MTP layer in (.+) \(([\d.]+) GB\): it comes along for a file without its own\.$/, "このリポジトリは MTP 層を $1（$2 GB）に置いています。自前の MTP を持たないファイルには一緒に取得されます。"],
     [/^(.+) is a drafter \(([\d.]+) GB\), not a model: give it as the custom drafter under Speculative decoding\.$/, "$1 はモデルではなく drafter（$2 GB）です。投機的デコードでカスタム drafter として指定してください。"],
-    [/^No GGUF files in (.+)\.$/, "$1 に GGUF ファイルはありません。"],
+    [/^No GGUF or \.flyx files in (.+)\.$/, "$1 に GGUF ファイルも .flyx ファイルもありません。"],
     [/^Asking Hugging Face about (.+) \.\.\.$/, "Hugging Face に $1 を問い合わせ中…"],
     [/^(.+?): not on the Hub, or gated or private: check the name; for a gated model accept its terms on huggingface\.co, then set HF_TOKEN or run `hf auth login`$/, "$1: Hub にないか、承認が必要か非公開です。名前を確認してください。承認が必要なモデルは huggingface.co で利用条件に同意してから、HF_TOKEN を設定するか `hf auth login` を実行してください"],
     [/^(.+?): not on the Hub \(a typo, or a private repository: set HF_TOKEN\)$/, "$1: Hub にありません（入力ミスか非公開リポジトリです。非公開なら HF_TOKEN を設定してください）"],

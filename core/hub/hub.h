@@ -182,6 +182,16 @@ std::string drafter_kind(const Repo& r);
 // The files `name` asks for: the GGUF of its quant (or the repository's only one), else a block drafter's
 // config.json and safetensors, else the repository's only .flyx file.
 bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::string* err);
+// A repository's .flyx tiers: with no GGUF model in it and no config.json with safetensors, the .flyx files at its top
+// (flyx pack's, a quantization each) whose names a name can take, in the repository's order. `selector` is what
+// select() takes after the colon for that file: its quantization when no other tier carries the same one, else its
+// file name.
+struct FlyxTier {
+  RepoFile file;
+  std::string quant;     // quant_in_name of the file, "" when its name carries none
+  std::string selector;
+};
+std::vector<FlyxTier> flyx_tiers(const Repo& r);
 // The MTP layer in a GGUF of its own beside the models (unsloth: MTP/mtp-*.gguf), or nullptr.
 const RepoFile* mtp_file(const Repo& r);
 // The multimodal vision projector in a GGUF beside the models (e.g. mmproj-BF16.gguf), or nullptr.

@@ -326,6 +326,36 @@ void choices() {
               err.find("Other-NVFP4.flyx") != std::string::npos,
           ".flyx files: a quantization two files carry is ambiguous (" + err + ")");
     check(picked("Other-NVFP4.flyx") == "Other-NVFP4.flyx", ".flyx files: then named by its file name");
+    {  // the tiers the dashboard lists, each by the name that loads it: its quantization, else its file name
+      const auto listed = flyx::hub::flyx_tiers(tiers);
+      std::string got;
+      for (const auto& t : listed) {
+        got += t.selector + " ";
+        check(picked(t.selector) == t.file.path, "flyx_tiers: " + t.selector + " loads " + t.file.path);
+      }
+      check(got == "Qwen3.8-27B-NVFP4.flyx UD-IQ3_XXS IQ4_XS NVFP4-v2 Other-NVFP4.flyx ",
+            "flyx_tiers: the top's files in order, a quantization two carry by file name (" + got + ")");
+      flyx::hub::Repo with_gguf = tiers;
+      with_gguf.files.push_back(file("Qwen3.8-27B-Q4_K_M.gguf", 16));
+      check(flyx::hub::flyx_tiers(with_gguf).empty(), "flyx_tiers: none beside a GGUF model (select reads the GGUF)");
+      flyx::hub::Repo with_checkpoint = tiers;
+      with_checkpoint.files.push_back(file("config.json", 1));
+      with_checkpoint.files.push_back(file("model.safetensors", 1));
+      check(flyx::hub::flyx_tiers(with_checkpoint).empty(),
+            "flyx_tiers: none beside config.json and safetensors (select reads those)");
+      flyx::hub::Repo odd = tiers;
+      odd.files = {file("model.flyx", 1), file("Mini-Q4_K_M.gguf.flyx", 1), file("with space-Q8_0.flyx", 1)};
+      std::string odd_got;
+      for (const auto& t : flyx::hub::flyx_tiers(odd)) {
+        odd_got += t.selector + " ";
+        check(flyx::hub::select(odd, {odd.id, t.selector}, &files, &err) && files.size() == 1 &&
+                  files[0].path == t.file.path,
+              "flyx_tiers: " + t.selector + " loads " + t.file.path + " (" + err + ")");
+      }
+      check(odd_got == "model.flyx Mini-Q4_K_M.gguf.flyx ",
+            "flyx_tiers: by file name with no quantization or one ending .gguf; none a name cannot take (" + odd_got +
+                ")");
+    }
     // Files in directories only: the one is what a name without a quantization picks, and a quantization finds none.
     tiers.files = {file("aux/Other-Q8_0.flyx", 1)};
     check(picked("F16").empty() && err.find("no .flyx file for \"F16\" at its top") != std::string::npos,

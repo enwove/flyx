@@ -819,7 +819,7 @@ export default {
     [/^(\d+) running or waiting request\(s\) are stopped\.$/, "실행 중이거나 대기 중인 요청 $1개가 중단됩니다."],
     [/^This repository keeps an MTP layer in (.+) \(([\d.]+) GB\): it comes along for a file without its own\.$/, "이 저장소는 MTP 레이어를 $1($2 GB)에 두고 있습니다. 자체 MTP가 없는 파일에는 함께 받아집니다."],
     [/^(.+) is a drafter \(([\d.]+) GB\), not a model: give it as the custom drafter under Speculative decoding\.$/, "$1은(는) 모델이 아니라 drafter($2 GB)입니다. 추측 디코딩에서 사용자 지정 drafter로 지정하세요."],
-    [/^No GGUF files in (.+)\.$/, "$1에 GGUF 파일이 없습니다."],
+    [/^No GGUF or \.flyx files in (.+)\.$/, "$1에 GGUF 파일도 .flyx 파일도 없습니다."],
     [/^Asking Hugging Face about (.+) \.\.\.$/, "Hugging Face에 $1 조회 중…"],
     [/^(.+?): not on the Hub, or gated or private: check the name; for a gated model accept its terms on huggingface\.co, then set HF_TOKEN or run `hf auth login`$/, "$1: Hub에 없거나, 승인 필요 또는 비공개 저장소입니다. 이름을 확인하세요. 승인 필요 모델은 huggingface.co에서 약관에 동의한 뒤 HF_TOKEN을 설정하거나 `hf auth login`을 실행하세요"],
     [/^(.+?): not on the Hub \(a typo, or a private repository: set HF_TOKEN\)$/, "$1: Hub에 없습니다(오타이거나 비공개 저장소입니다. 비공개라면 HF_TOKEN을 설정하세요)"],

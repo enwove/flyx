@@ -406,6 +406,8 @@ const relUnder = (mf, base, winPaths = null) => {
   return raw.slice(baseLen).replace(/^\/+/, "");
 };
 const whole = (g) => !(g.split && g.complete === false);
+// A repository's models to choose from (/v1/hub/files): its GGUFs, else its .flyx tiers (flyx pack's, one file each).
+const repoModels = (j) => [...(j.ggufs || []), ...(j.flyx || []).map((f) => ({ ...f, packed: true }))];
 const sized = (b) => b >= 1e8 ? gb(b) + " GB" : Math.max(1, Math.round(b / 1e6)) + " MB";
 // An answer of the server's newer endpoints, or why there is none: an older server does not know them (404 without JSON).
 async function ask(path, what) {
@@ -614,8 +616,12 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     if (n !== repoSeq.current) return;
     if (a.error) { dispatchHub({ type: "error", error: a.error }); return; }
     dispatchHub({ type: "ok", sel: id, rev: wantRev, j: a.j });
-    const files = (a.j.ggufs || []).filter(whole);
-    const hit = wantQuant ? files.find((g) => String(g.quant).toLowerCase() === wantQuant.toLowerCase()) : (a.j.ggufs || []).length === 1 ? files[0] : null;
+    const all = repoModels(a.j), files = all.filter(whole);
+    // The row of the name asked: its selector or file name as listed (a .flyx tier named by its file), else its quantization.
+    const wq = wantQuant.toLowerCase(), sel = (g) => String(quantOf(g.name.split("@")[0]) || "").toLowerCase();
+    const hit = !wantQuant ? (all.length === 1 ? files[0] : null)
+      : files.find((g) => sel(g) === wq || (g.file && String(g.file).toLowerCase() === wq)) ||
+        files.find((g) => g.quant && String(g.quant).toLowerCase() === wq);
     if (hit) setTarget(hit.name);
   }
   // The search box also takes a repository's whole name (org/name, org/name:QUANT[@REV], its address): shown at once.
@@ -1298,7 +1304,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     if (m.mmproj === "in-repo") tags.push(["+ Vision", "ok"]);
     if (m.current === false) tags.push(["older revision", "info"]);
     if (m.parts > 1) tags.push([m.parts + " parts"]);
-    return { name: m.name, title: d.quant || d.file || m.name, sub: d.quant ? (d.file || m.name) : "", tags, size: m.size,
+    return { name: m.name, title: d.quant || d.file || m.name, sub: d.quant && d.quant !== d.file ? (d.file || m.name) : "", tags, size: m.size,
              disk: m.path || null, del: m.source === "hub" ? m : null };
   };
   // `rows`: the ones shown, so a choice made elsewhere is not loaded from here.  `note`: what stands in the way.
@@ -1327,7 +1333,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     if (busy) label = L.state === "fetching" ? "Fetching…" : "Loading…";
     else if (same) { label = effChanged.length ? "Reload with these settings" : "Loaded"; disabled = disabled || !effChanged.length; }
     else if (loadedWant && name) label = "Switch to this model";
-    const mainOnDisk = !name ? true : (!!m || !isHub(name));
+    const mainOnDisk = !name ? true : (!!m || !isHub(name) || !!(row && row.disk));
     const extraFetch = (overrides && overrides.drafter && !overrides.drafterCached ? overrides.drafterSize : 0) +
                        (overrides && overrides.mmproj && !overrides.mmprojCached ? overrides.mmprojSize : 0);
     const extraTotal = (overrides && overrides.drafter ? overrides.drafterSize : 0) +
@@ -1396,13 +1402,17 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     const info = (j && j.info) || {};
     const spec = repoSpec(repoSel, repoRev);
     const revSuffix = repoRev ? "@" + repoRev : "";
-    const rows = j ? (j.ggufs || []).map((g) => {
+    const rows = j ? repoModels(j).map((g) => {
       const tags = [];
+      if (g.packed) tags.push([".flyx"]);
       if (g.split && g.parts > 1) tags.push([g.parts + " parts"]);
       if (!whole(g)) tags.push(["split, incomplete"]);
       if (g.cached) tags.push(["downloaded", "info"]);
-      const m = entryOf(g.name);
-      return { name: g.name, title: g.quant, sub: "", tags, size: g.size, off: !whole(g), disk: (m && m.path) || g.disk || null,
+      // The cached copy: by name, else by its file (the cache names a .flyx tier by its file, the Hub maybe by its quantization).
+      const m = entryOf(g.name) || (g.disk && catalog && catalog.models.find((c) => c.source === "hub" && c.path && eqPath(c.path, g.disk)));
+      // A .flyx tier's file under its quantization when another carries the same one, or when it has none.
+      const twin = g.packed && (!g.quant || (j.flyx || []).filter((f) => f.quant === g.quant).length > 1);
+      return { name: g.name, title: g.quant || g.file, sub: twin && g.quant ? g.file : "", tags, size: g.size, off: !whole(g), disk: (m && m.path) || g.disk || null,
                del: m && m.source === "hub" ? m : null };
     }) : [];
     const rawComps = j && Array.isArray(j.companions) ? j.companions : [
@@ -1475,7 +1485,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
           <div class="dsec">${t("Companion files")}<span>${t("pick up to one drafter and one vision projector")}</span></div>
           ${companionsView("hf-companions", comps, hubDraft, setHubDraft, hubMmproj, setHubMmproj)}` : ""}
         ${j && j.drafter ? html`<div class="banner hint" id="hf-drafter-only"><div class="grow2">${t(repoSel + " is a drafter (" + gb(j.drafter.size) + " GB), not a model: it drafts for one, and is not loaded on its own.")}</div></div>` : ""}
-        ${j && !j.drafter && !j.drafter_repo && !rows.length ? html`<p class="lead">${t("No GGUF files in " + repoSel + ".")}</p>` : ""}
+        ${j && !j.drafter && !j.drafter_repo && !rows.length ? html`<p class="lead">${t("No GGUF or .flyx files in " + repoSel + ".")}</p>` : ""}
         ${j ? (j.known_drafters || []).map((k, i) => html`
           <div class="banner hint" id=${i ? null : "hf-drafters"}><div class="grow2">${t(k.exact ? "A drafter made for this model is published:" : "A drafter for its base model is published:")}
             ${" "}<a href=${safeOrigin((j && j.endpoint) || hubEndpoint) + "/" + k.repo} target="_blank" rel="noopener noreferrer"><code>${k.repo}</code></a>
@@ -1542,9 +1552,12 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   const iconOfModel = (m) => m.kind === "mmproj" ? "image" : m.kind === "drafter" ? "bolt" : m.kind === "lora" ? "plus" : "model";
   const kindCls = (m) => m.kind === "mmproj" ? "k-mmproj" : m.kind === "drafter" ? "k-drafter" : m.kind === "lora" ? "k-lora" : "k-model";
   // A model as the list names it: a repository's by its name and quantization, a file by its own name.
+  // A cached .flyx tier by its file when another of its repository's carries the same quantization.
+  const twinFlyx = (m) => m.kind === "flyx" && m.source === "hub" && !!m.quant && !!catalog &&
+    catalog.models.filter((x) => x.kind === "flyx" && x.source === "hub" && x.repo === m.repo && x.quant === m.quant).length > 1;
   const titleOf = (m) => {
-    const d = describe(m, winPaths);
-    return m.source === "hub" && d.repo ? d.repo.split("/")[1] + (d.quant ? " \u00b7 " + d.quant : "") : d.file || baseName(m.name, winPaths);
+    const d = describe(m, winPaths), q = twinFlyx(m) ? d.file : d.quant;
+    return m.source === "hub" && d.repo ? d.repo.split("/")[1] + (q ? " \u00b7 " + q : "") : d.file || baseName(m.name, winPaths);
   };
   const pickModel = (m) => { setPicked(m.name); setTarget(standalone(m) ? m.name : ""); setMsg(""); };
   function localList() {
@@ -1759,7 +1772,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   const hubTab = tab === "hub";
   const pickedModel = picked ? places.flatMap(modelsOf).find((m) => m.name === picked) : null;
   const hubDetailMatch = hubView.detail && hubView.detail.repo === hubView.sel && hubView.detail.rev === hubView.rev ? hubView.detail.j : null;
-  const shownRows = hubTab ? (hubDetailMatch ? (hubDetailMatch.ggufs || []).filter(whole).map((g) => g.name) : [])
+  const shownRows = hubTab ? (hubDetailMatch ? repoModels(hubDetailMatch).filter(whole).map((g) => g.name) : [])
                   : pickedModel ? [pickedModel.name]
                   : atCache ? modelsOf(cacheDir).filter(standalone).map((m) => m.name)
                   : dir ? dir.models.filter(standalone).map((m) => m.name) : [];

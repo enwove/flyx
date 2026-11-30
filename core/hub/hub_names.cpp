@@ -568,6 +568,30 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
          false;
 }
 
+std::vector<FlyxTier> flyx_tiers(const Repo& r) {
+  std::vector<FlyxTier> out;
+  if (!gguf_choices(r).empty()) return out;  // select() reads the GGUFs, not these
+  bool config = false, safetensors = false;  // nor these beside a drafter's or a transformers checkpoint's files
+  for (const RepoFile& f : r.files) {
+    config = config || f.path == "config.json";
+    safetensors = safetensors || (f.path.find('/') == std::string::npos && f.path.ends_with(".safetensors"));
+  }
+  if (config && safetensors) return out;
+  std::map<std::string, int> carried;
+  for (const RepoFile& f : r.files)
+    if (f.path.find('/') == std::string::npos && detail::lower(f.path).ends_with(".flyx") &&
+        detail::valid_word(f.path))  // a file no name can take (a space, '@', over 100 bytes) is no tier
+      out.push_back({f, quant_in_name(f.path), ""}), ++carried[detail::lower(out.back().quant)];
+  // By its quantization when no other tier carries it and a name can take it as one (not a GGUF's file name, which
+  // select() reads as one), else by its file name.
+  for (FlyxTier& t : out)
+    t.selector = !t.quant.empty() && carried[detail::lower(t.quant)] == 1 && detail::valid_word(t.quant) &&
+                         !detail::lower(t.quant).ends_with(".gguf")
+                     ? t.quant
+                     : t.file.path;
+  return out;
+}
+
 bool is_drafter(const Repo& r) { return !drafter_kind(r).empty(); }
 
 std::string drafter_kind(const Repo& r) { return drafter_kind_of(r.architectures); }
