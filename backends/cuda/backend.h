@@ -669,6 +669,7 @@ struct LayerMajor {
   int slots = 0;     // the sub-passes of the widest pass
   // The AttnRes bank's, the prelude's and the loop bank's entries the prefill program keeps (layer_major_depths).
   int res_depth = 0, prelude_depth = 0, loop_depth = 0;
+  bool depths = false;          // the depths were counted (a prefill plan was lowered)
   DevParams* params = nullptr;  // a sub-pass's device parameters (P moved to its first row), `slots` of them
 };
 // The sub-passes of a layer-major pass of `rows` rows at most `sub_rows` each: as many as that takes, of nearly equal
@@ -1662,6 +1663,9 @@ bool layer_major_takes(flyx_bmodel* m, std::string* why);
 // Sub-pass `slot` of a layer-major pass, its first row the pass's `first_row`: the prefill buffers with the ones a
 // node leaves to the next in its slot (LayerMajor).
 RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int first_row);
+// The ABI's prefill_rows_like (66): the rows of a layer-major pass whose buffers take no more than a plain pass of
+// `rows` rows; `rows` where passes run as one or no prefill plan was lowered yet.
+int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 63).

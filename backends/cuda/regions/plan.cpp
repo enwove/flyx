@@ -1042,6 +1042,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         m->layer_major.loop_depth = depths.loop_depth;
         if (m->layer_major.sub_rows) m->prefill_rows = 0;  // laid out for shallower banks: ensure_prefill_rows again
       }
+      m->layer_major.depths = true;
     } else if (m->opt.prefill_layer_major > 0 && m->verbose) {
       std::string why;
       if (!layer_major_takes(m, &why))

@@ -503,6 +503,47 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
   }
 }
 
+namespace {
+// The bytes ensure_prefill_rows allocates for passes of up to `rows` rows (before the VMM granularity), laid out
+// layer-major or not.
+size_t prefill_set_bytes(flyx_bmodel* m, int rows, bool layered) {
+  LayerMajor lm = m->layer_major;
+  lm.sub_rows = lm.slots = 0;
+  if (const int sub = m->opt.prefill_layer_major; layered && sub > 0 && rows > sub) {
+    lm.sub_rows = sub;
+    lm.slots = layer_major_subs(rows, sub);
+  }
+  size_t total = 0;
+  RowBufs probe{};
+  auto count = [&](size_t bytes) {
+    const size_t off = total;
+    total += (bytes + 255) / 256 * 256;
+    return reinterpret_cast<void*>(uintptr_t(256) + off);
+  };
+  alloc_rows(m, lm.sub_rows ? lm.sub_rows : rows, true, &probe, count, lm.sub_rows ? &lm : nullptr);
+  if (lm.sub_rows) count(size_t(lm.slots) * sizeof(DevParams));
+  return total;
+}
+}  // namespace
+
+int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows) {
+  try {
+    if (!m || rows <= 0 || m->opt.prefill_layer_major <= 0 || !m->layer_major.depths || !layer_major_takes(m, nullptr))
+      return rows;
+    const size_t budget = prefill_set_bytes(m, rows, false);
+    int lo = rows, hi = kMaxLayerMajorRows;
+    if (lo >= hi || prefill_set_bytes(m, lo, true) > budget) return rows;
+    while (lo < hi) {  // the bytes grow with the rows
+      const int mid = lo + (hi - lo + 1) / 2;
+      if (prefill_set_bytes(m, mid, true) <= budget) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  } catch (const std::exception&) {
+    return rows;
+  }
+}
+
 // The prefill buffers all sessions share, for passes of up to `rows` rows: a
 // wider plan replaces them; sessions only borrow them during a pass.  Allocated
 // from one VMM slab when the driver supports VMM so tiered strata pools can

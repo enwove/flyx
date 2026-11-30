@@ -13,7 +13,6 @@
 namespace flyx {
 
 namespace {
-constexpr int kAnchorTokens = 10 * 1024;
 
 int output_limit(const Engine& engine, const GenerateRequest& request) {
   const int limit = request.max_new_tokens > 0 ? request.max_new_tokens : engine.default_max_new_tokens();

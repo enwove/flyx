@@ -41,6 +41,10 @@
 
 namespace flyx {
 
+// A conversation's disk and prompt-prefix anchors: a checkpoint at the first pass start of each run of this many
+// tokens (Generation::prefill).
+inline constexpr int kAnchorTokens = 10 * 1024;
+
 class GrammarMatcher;
 
 struct SamplingParams {

@@ -3212,6 +3212,7 @@ const flyx_backend_api kApi = {
     nullptr,  // request_boundary
     nullptr,  // plan_facts: no offloaded experts
     nullptr,  // plan_apply
+    nullptr,  // prefill_rows_like: every pass runs as one
 };
 
 }  // namespace
