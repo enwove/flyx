@@ -3902,6 +3902,16 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
       batch_rounds(streamed.get(), {prompt, other}, {0, 0},
                    std::string(cap) + " interleaves streamed rounds from two sessions");
     }
+    // A streamed layer beside K/V in host memory (none of it on the GPU): a split round's attentions stage that K/V in
+    // their own stream, so its spans capture as graphs (such a session ran every round eagerly before).
+    auto tiered = make(model, backend, false, "none", false, "gpu_layers=1", false, 512, kReferenceWidth, false, 0);
+    Session session(tiered.get());
+    init_checked(session);
+    const bool same = gen(session, prompt, 12).tokens == expected;
+    const flyx_graph_stats gs = graph_stats(tiered.get(), session);
+    check(same && gs.from_graph > 0, "gpu_layers=1 beside K/V in host memory: greedy tokens from split round graphs (" +
+                                         std::to_string(gs.from_graph) + " from a graph, " +
+                                         std::to_string(gs.without_graph) + " without)");
   }
   prefill_only_checks(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   repeated_prompt_replay(plain.get(), nullptr, g["cases"][0]["prompt"].get<std::vector<int32_t>>());

@@ -381,6 +381,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     if (const auto* a = std::get_if<AttnBlock>(ps.p->block[i])) stage_kv(a->kv);
     else if (const auto* r = std::get_if<RelAttnBlock>(ps.p->block[i])) stage_kv(r->kv);
   }
+  // A split round's spans are graphs of their own (SplitRound::capture): copies started ahead on the stage stream
+  // would cross them, so its attentions stage in their own stream (the same copies, so the same bits).
+  if (ps.split) staged.clear();
   s->stage_begin(std::move(staged), ps.v.L.st);
   ResState res_state{};
   res_state.x_cur = ps.v.b.x;
