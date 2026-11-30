@@ -39,6 +39,7 @@ def new_calibration():
     c["machine"] = 0
     c["pass_ms"] = [0.0, 0.0, 0.0, 0.0]
     c["switch_ms"] = [[0.0] * 4 for _ in range(4)]
+    c["measured_rounds"] = [0, 0, 0, 0]
     return c
 
 
@@ -57,6 +58,8 @@ def decode_calibration(text):
             c["pass_ms"] = [float(v) for v in f[1:5]]
         elif f[0] == "switch_ms":
             c["switch_ms"][int(f[1])][int(f[2])] = float(f[3])
+        elif f[0] == "measured_rounds":
+            c["measured_rounds"][int(f[1])] = int(f[2])
         elif f[0] in DEFAULTS:
             c[f[0]] = float(f[1])
         else:
@@ -69,6 +72,9 @@ def encode_calibration(c):
     for k in SCALARS:
         s += "%s %.6g\n" % (k, c[k])
     s += "pass_ms %s\n" % " ".join("%.6g" % v for v in c["pass_ms"])
+    for path in range(4):
+        if c["measured_rounds"][path]:
+            s += "measured_rounds %d %d\n" % (path, c["measured_rounds"][path])
     for a in range(4):
         for b in range(4):
             if c["switch_ms"][a][b] > 0:
@@ -209,6 +215,8 @@ def forecast_one(inp, c_given, o, req, cand, layout, ran_layout):
     out["switch_ms"] = (sw[lp][cand["prefill"]] if cand["prefill"] != lp else 0) + \
         (sw[cand["prefill"]][cand["decode"]] if cand["decode"] != cand["prefill"] else 0)
     out["whole_ms"] = out["prefill_ms"] + out["switch_ms"] + out["decode_ms"]
+    mask = c.get("measured_rounds", [0, 0, 0, 0])[min(max(cand["decode"], 0), 3)]
+    out["supported"] = not mask or bool(mask & (1 << min(max(cand["rounds"], 0), 2))) or cand == loaded_candidate(inp)
     return out
 
 
@@ -240,8 +248,9 @@ def replay(run, calib):
         if fc["candidate"] == lc:
             inc = i
         ok = fc["feasible"] or fc.get("why", "").startswith("no cold")
-        fs.append(forecast_one(run["inputs"], calib, run["observed"], run["request"], fc["candidate"], layout_of(fc),
-                               rl) if ok and fc["layout"]["fits"] else None)
+        got = forecast_one(run["inputs"], calib, run["observed"], run["request"], fc["candidate"], layout_of(fc),
+                           rl) if ok and fc["layout"]["fits"] else None
+        fs.append(got if got and got["supported"] else None)
     return cands, fs, choose(fs, inc), inc
 
 
@@ -578,8 +587,16 @@ def fit_slopes(runs, c):
     return c
 
 
+def measured_rounds(runs):
+    m = [0, 0, 0, 0]
+    for r in runs:
+        m[r["path"]] |= 1 << r["inputs"]["loaded"]["rounds"]
+    return m
+
+
 def fit_all(runs, start=None):
     c, v = fit(runs, start)
+    c["measured_rounds"] = measured_rounds(runs)
     c = fit_prompt(runs, fit_pass(runs, c))
     c = fit_slopes(runs, c)
     return c, v

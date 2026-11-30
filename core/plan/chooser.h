@@ -97,6 +97,9 @@ struct Calibration {
   double pass_row_ms = 0;        // ... per row ...
   double pass_attn_ms = 0;       // ... and per row and 1M positions of context before it
   double switch_ms[4][4] = {};   // a switch's cost between paths (from, to; 0: not measured)
+  // The rounds kernels this calibration measured on each path (bit r of measured_rounds[path]; 0: say nothing): a
+  // candidate on another one is forecast but never chosen (its terms are extrapolated).
+  int measured_rounds[4] = {};
 };
 // "flyx plan calibration 1" text: key value lines; false where the text is not one.
 bool decode_calibration(const std::string& text, Calibration* out);

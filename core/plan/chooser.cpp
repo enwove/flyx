@@ -114,6 +114,13 @@ bool decode_calibration(const std::string& text, Calibration* out) {
       if (!l) return false;
       continue;
     }
+    if (key == "measured_rounds") {  // measured_rounds PATH MASK
+      int path = 0, mask = 0;
+      l >> path >> mask;
+      if (!l || path < 0 || path > 3) return false;
+      c.measured_rounds[path] = mask;
+      continue;
+    }
     if (key == "switch_ms") {  // switch_ms FROM TO MS
       int from = 0, to = 0;
       double ms = 0;
@@ -166,6 +173,11 @@ std::string encode_calibration(const Calibration& c) {
   std::snprintf(line, sizeof(line), "pass_ms %.6g %.6g %.6g %.6g\n", c.pass_ms[0], c.pass_ms[1], c.pass_ms[2],
                 c.pass_ms[3]);
   s += line;
+  for (int path = 0; path < 4; ++path)
+    if (c.measured_rounds[path]) {
+      std::snprintf(line, sizeof(line), "measured_rounds %d %d\n", path, c.measured_rounds[path]);
+      s += line;
+    }
   for (int from = 0; from < 4; ++from)
     for (int to = 0; to < 4; ++to)
       if (c.switch_ms[from][to] > 0) {
@@ -315,6 +327,11 @@ std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o,
     f.whole_ms = f.prefill_ms + f.switch_ms + f.decode_ms;
     f.feasible = true;
     f.why = pairs > 0 ? "" : "no cold pairs measured";
+    const int mask = in.calib.measured_rounds[std::clamp(c.decode_path, 0, 3)];
+    if (mask && !(mask & (1 << std::clamp(c.rounds, 0, 2))) && !(c == loaded_candidate(in))) {
+      f.feasible = false;  // forecast, never chosen: this machine's calibration measured another rounds kernel there
+      f.why = "this rounds kernel is not calibrated on this path here";
+    }
   }
   return out;
 }
