@@ -273,8 +273,10 @@ void HybridPool::completed(int rows, int tokens, int64_t ns, uint64_t revision) 
   Window& w = window_[wide];
   w.tokens += tokens;
   w.ns += ns;
-  if (++w.rounds < 2) return;
   auto& tuner = controller(wide);
+  // The spin control can be much slower than the incumbent. One round per matched arm
+  // suffices here because the decision pools sixteen pairs across independent trials.
+  if (++w.rounds < (tuner.spin_trial() ? 1 : 2)) return;
   if (tuner.round(w.ns, w.tokens)) {
     ++revision_[wide];
     for (int slot = wide; slot < kHybridSlots; slot += 2) share_[slot] = uint8_t(tuner.share(slot));

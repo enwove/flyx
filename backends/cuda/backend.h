@@ -994,12 +994,11 @@ struct flyx_seq {
   int pass_snap = -1, snap_pos = -1, snap_slot = 0, snap_rope_delta = 0;
   int want_snap = -1;  // prefill_snapshot's position for the next pass (-1: the last multiple it crosses)
   struct TimedHybridRound {
-    cudaEvent_t begin{}, end{};
+    cudaEvent_t begin{};
     uint64_t revision = 0;
     bool pending = false;
     ~TimedHybridRound() {
       if (begin) cudaEventDestroy(begin);
-      if (end) cudaEventDestroy(end);
     }
   };
   std::unique_ptr<TimedHybridRound[]> hybrid_timing;

@@ -65,6 +65,7 @@ class HybridTuner {
   bool round(int64_t round_ns, int tokens = 1);
   // The share a slot's next visit takes, and the cap the round starting takes.
   int share(int slot) const { return slot >= 0 && slot < kHybridSlots ? std::min(tune_[slot].share, cap()) : 0; }
+  bool spin_trial() const { return trial_.on && trial_.spin; }
   int cap() const { return trial_.on && candidate_round(trial_.round) ? trial_.candidate : cap_; }
   const Stats& stats() const { return stats_; }
 

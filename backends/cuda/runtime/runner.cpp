@@ -1810,15 +1810,11 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       }
     }
     flyx_seq::TimedHybridRound* timed = nullptr;
-    if (s->m->opt.expert_hybrid_share == -3 && s->m->offload && !s->m->ddr.points.empty() && !audit) {
-      if (auto* pool = s->m->offload->hybrid()) {
-        if (!s->hybrid_timing) s->hybrid_timing = std::make_unique<flyx_seq::TimedHybridRound[]>(kRing);
-        timed = &s->hybrid_timing[(s->seq_no + 1) % kRing];
-        if (!timed->begin) CK(cudaEventCreate(&timed->begin));
-        if (!timed->end) CK(cudaEventCreate(&timed->end));
-        timed->revision = pool->revision(ps.rows);
-        CK(cudaEventRecord(timed->begin, s->st));
-      }
+    if (s->hybrid_timing && !audit) {
+      timed = &s->hybrid_timing[(s->seq_no + 1) % kRing];
+      if (!timed->begin) CK(cudaEventCreate(&timed->begin));
+      timed->revision = s->m->offload->hybrid()->revision(ps.rows);
+      CK(cudaEventRecord(timed->begin, s->st));
     }
     if (it != s->graph.end()) {
       if (it->second.split) {
@@ -1833,10 +1829,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       record();
       ++s->graph_stats.without_graph;
     }
-    if (timed) {
-      CK(cudaEventRecord(timed->end, s->st));
-      timed->pending = true;
-    }
+    if (timed) timed->pending = true;  // the ring's own completion event ends this timing interval
     ++s->seq_no;
     CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
     s->pending.push_back({'R', ps.rows});
@@ -2103,7 +2096,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
         const int actual = out->n_drafts + 1;
         if ((actual >= kHybridTakeWideRows) == (rows >= kHybridTakeWideRows)) {
           float ms = 0;
-          CK(cudaEventElapsedTime(&ms, timed.begin, timed.end));
+          CK(cudaEventElapsedTime(&ms, timed.begin, s->ev[seq % kRing]));
           s->m->offload->hybrid()->completed(rows, out->n_tokens, int64_t(double(ms) * 1e6), timed.revision);
         }
       }
