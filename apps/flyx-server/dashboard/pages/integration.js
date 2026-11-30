@@ -131,7 +131,7 @@ export function Integration({ active }) {
         <details class="ep"><summary><span class="method post">POST</span><span class="path">/v1/chat/completions</span><span class="what">${t("Chat")}</span><svg class="i"><use href="#i-chev"/></svg></summary>
           <div class="body"><ul>
             ${Li(String.raw`<code>messages</code>, <code>tools</code> (<code>strict: false</code> lets a tool's arguments be any object), <code>tool_choice</code> (<code>auto</code>, <code>required</code>, <code>none</code>, or a named function), <code>parallel_tool_calls</code>`)}
-            ${Li(String.raw`<code>response_format</code>: <code>json_object</code> or <code>json_schema</code>`)}
+            ${Li(String.raw`<code>response_format</code>: <code>json_object</code> or <code>json_schema</code>; with <code>tool_choice</code> <code>required</code> or a named function, a 400`)}
             ${Li(String.raw`<code>stream</code>, <code>stream_options.include_usage</code>`)}
             ${Li(String.raw`<code>max_tokens</code> / <code>max_completion_tokens</code>, <code>stop</code>, <code>seed</code>`)}
             ${Li(String.raw`<code>temperature</code>, <code>top_p</code>, <code>top_k</code>, <code>presence_penalty</code>, <code>frequency_penalty</code> (-2 to 2)`)}
@@ -142,7 +142,7 @@ export function Integration({ active }) {
           <div class="body"><ul>
             ${Li(String.raw`<code>input</code> (a string, or items: messages, <code>reasoning</code>, <code>function_call</code>, <code>function_call_output</code>), <code>instructions</code>`)}
             ${Li(String.raw`<code>previous_response_id</code>, <code>store</code>, function <code>tools</code> (standalone or in a <code>namespace</code>), <code>tool_choice</code>, <code>parallel_tool_calls</code>. Calls to a namespaced function carry its <code>namespace</code> and <code>name</code>.`)}
-            ${Li(String.raw`<code>text.format</code> (<code>json_object</code>, <code>json_schema</code>), <code>reasoning.effort</code> (<code>none</code>: no thinking)`)}
+            ${Li(String.raw`<code>text.format</code> (<code>json_object</code>, <code>json_schema</code>; with <code>tool_choice</code> <code>required</code> or a named function, a 400), <code>reasoning.effort</code> (<code>none</code>: no thinking)`)}
             ${Li(String.raw`<code>max_output_tokens</code>, <code>temperature</code>, <code>top_p</code>, <code>top_k</code>, <code>seed</code>, <code>stream</code>`)}
             ${Li(String.raw`A retry that replaces an active response leaves its partial output and usage under <code>status: incomplete</code>. The stream ends with <code>response.incomplete</code>.`)}
             ${Li(String.raw`Refused with a 400: built-in and custom tool types, <code>background</code>, <code>conversation</code>, <code>prompt</code>.`)}
@@ -164,7 +164,7 @@ export function Integration({ active }) {
             ${Li(String.raw`<code>system</code>, text / <code>tool_use</code> / <code>tool_result</code> / <code>thinking</code> blocks, <code>tools</code>`)}
             ${Li(String.raw`<code>tool_choice</code> (<code>auto</code>, <code>any</code>, <code>tool</code>, <code>none</code>; <code>disable_parallel_tool_use</code>), <code>thinking</code> (<code>enabled</code> / <code>adaptive</code> / <code>disabled</code>), <code>stop_sequences</code>, <code>stream</code>`)}
             ${Li(String.raw`A 400 for <code>thinking</code> <code>enabled</code> on a model whose chat template has no thinking markers this build reads, unless <code>chat_template_kwargs</code> turn thinking off; <code>adaptive</code> and <code>disabled</code> are taken there.`)}
-            ${Li(String.raw`<code>output_config.format</code> (<code>json_schema</code>), <code>output_config.effort</code> (<code>low</code>, <code>medium</code>, <code>high</code>, <code>max</code>)`)}
+            ${Li(String.raw`<code>output_config.format</code> (<code>json_schema</code>; with <code>tool_choice</code> <code>any</code> or <code>tool</code>, a 400), <code>output_config.effort</code> (<code>low</code>, <code>medium</code>, <code>high</code>, <code>max</code>)`)}
             ${Li(String.raw`<code>cache_control</code> marks stable prefixes in system blocks, tool definitions and messages. FLYX can reuse a checkpoint when its rendered tokens match the new prompt exactly.`)}
             ${Li(String.raw`<code>max_tokens: 0</code> prewarms a prompt without generating output. Send a non-streaming request. An edited prefix can reuse only an earlier matching checkpoint.`)}
             ${Li(String.raw`<code>cache_read_input_tokens</code> reports how many input tokens were actually reused.`)}
@@ -261,7 +261,7 @@ export function Integration({ active }) {
           <tr><td><code>reasoning.effort</code></td><td>responses</td>${Td(String.raw`thinking effort (<code>none</code> disables thinking)`)}</tr>
           <tr><td><code>thinking.type</code>, <code>output_config.effort</code></td><td>messages</td>${Td(String.raw`<code>enabled</code> / <code>adaptive</code> / <code>disabled</code>; effort <code>low</code>..<code>max</code>`)}</tr>
           <tr><td><code>tool_choice</code></td><td>${t("all")}</td>${Td(String.raw`calls are held to the tools' JSON schemas whenever tools are offered`)}</tr>
-          <tr><td><code>response_format</code>, <code>text.format</code>, <code>output_config.format</code></td><td>${t("all")}</td>${Td(String.raw`a JSON object, or JSON that matches a schema`)}</tr>
+          <tr><td><code>response_format</code>, <code>text.format</code>, <code>output_config.format</code></td><td>${t("all")}</td>${Td(String.raw`a JSON object, or JSON that matches a schema; with a tool call required (<code>tool_choice</code> <code>required</code>, <code>any</code>, <code>tool</code> or a named function), a 400`)}</tr>
           <tr><td><code>accept_min_p</code>, <code>accept_typical</code></td><td>chat</td>${Td(String.raw`FLYX's own, 0 to 1: relaxed acceptance of drafts. Lossy, off by default.`)}</tr>
           <tr><td><code>seed</code></td><td>${t("all")}</td>${Td(String.raw`one seed, the same tokens, with a drafter or without`)}</tr>
         </tbody></table>
