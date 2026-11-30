@@ -147,6 +147,31 @@ DdrEnvelope measure(int sms, const std::vector<int>& counts) {
   return result;
 }
 
+std::string profile_link(const cudaDeviceProp& gpu) {
+#ifdef __linux__
+  // Do not initialize NVML or query live utilization just to locate a cached envelope.
+  char bdf[32];
+  std::snprintf(bdf, sizeof(bdf), "%04x:%02x:%02x.0", gpu.pciDomainID, gpu.pciBusID, gpu.pciDeviceID);
+  std::error_code ec;
+  const auto dev = std::filesystem::canonical(std::filesystem::path("/sys/bus/pci/devices") / bdf, ec);
+  if (!ec) {
+    std::ifstream width(dev / "current_link_width"), endpoint(dev / "max_link_speed");
+    std::ifstream upstream(dev.parent_path() / "max_link_speed");
+    int lanes = 0;
+    std::string gpu_rate, upstream_rate;
+    if (width >> lanes && lanes > 0 && std::getline(endpoint, gpu_rate)) {
+      std::getline(upstream, upstream_rate);
+      return std::to_string(lanes) + "/" + gpu_rate + "/" + upstream_rate;
+    }
+  }
+#else
+  (void)gpu;
+#endif
+  flyx_device_stats stats{};
+  device_stats(&stats);
+  return std::to_string(stats.pcie_width);
+}
+
 DdrEnvelope cached(const std::filesystem::path& file, uint64_t key, const std::vector<int>& counts) {
   std::error_code ec;
   if (std::filesystem::file_size(file, ec) > 8192 || ec) return {};
@@ -204,13 +229,11 @@ DdrEnvelope machine_ddr_envelope(bool verbose) {
     const auto b = cpu_budget();
     const int n = std::max(1, std::min(b.cores ? b.cores : b.logical, b.quota >= 1 ? int(b.quota) : b.logical));
     const auto counts = thread_counts(n);
-    flyx_device_stats stats{};
-    device_stats(&stats);
     std::ostringstream machine;
     machine.imbue(std::locale::classic());
     machine.write(p.uuid.bytes, sizeof(p.uuid.bytes));
     machine << p.pciDomainID << '/' << p.pciBusID << '/' << p.pciDeviceID << '|' << driver << '|'
-            << stats.pcie_width << '|' << cpu_brand() << '|' << n << '|' << b.logical << '|' << b.quota;
+            << profile_link(p) << '|' << cpu_brand() << '|' << n << '|' << b.logical << '|' << b.quota;
     const auto id = machine.str();
     const uint64_t key = fingerprint_bytes(kFingerprintSeed, id.data(), id.size());
     const auto profiles = expert_profile_folder("auto");
