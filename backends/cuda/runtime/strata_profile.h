@@ -113,6 +113,20 @@ struct Key {
   uint64_t hash() const;     // of text(): the record's file name
 };
 
+// The options a probe's kernels and the stagings it prices depend on, as the backend has them (its KernelOptions
+// and BackendOptions): a record's key names every one, so another option's measurements are never reused.
+struct Options {
+  int strata_denom = 0, strata_least = 0, strata_recent = 0, strata_most = 0, strata_hot = 0, strata_chunk = 0;
+  int strata_grid = 0;
+  bool strata_mma = false, strata_cta2 = false;
+  bool rows_attention = false, rows_attention_q8 = false;  // exact attention's own kernels (rows_attention*)
+  int rows_attention_from = 0, rows_attention_parts = 0;
+  int attention = 0, tuning = 0;
+  bool stage_ahead = false, stage_dma = false, compact = false, fusion = false;
+  int stage_blocks = 0, stage_window = 0, copy_slots = 0, copy_chunks = 0, pageable_kv = 0, pinned_host_mb = 0;
+};
+void add_options(Key* key, const Options& o);
+
 // The record's file in `dir`: <hash>.strata (hex).
 std::string record_path(const std::string& dir, const Key& key);
 std::string serialize(const Key& key, const Evidence& e);
@@ -133,11 +147,12 @@ struct Prepared {
   bool cached = false;                       // read from a record, not measured now
   std::string why;
 };
-// Measures `depths` of rounds of `widths` (their round_ms this load's) on a miss within `left_ms` of the load's probe
-// time: `probe` is called once with what is left, and fills the evidence or says why not.  Only evidence that is
-// complete, valid() and measured within the time it was given is used, and stored (Mode::automatic, a directory
-// named); a record that is valid() is used in place of a probe (Mode::automatic), its rounds re-priced with this
-// load's.  Never throws: a filesystem or allocation error is a miss, or no evidence.
+// The evidence for `depths` of rounds of `widths` (their round_ms this load's) within `left_ms`, the load's time left
+// when it is called: a record that is valid() (Mode::automatic), its rounds re-priced with this load's; else, on a
+// miss, `probe`, called once with what is left after the lookup, which fills the evidence or says why not.  Only
+// evidence that is complete and valid(), with the whole call (lookup, probe and checks) still inside `left_ms`, is
+// used, and only a probe's is stored (Mode::automatic, a directory named).  Never throws: a filesystem or allocation
+// error is a miss, or no evidence.
 using ProbeFn = std::function<bool(double budget_ms, Evidence* out, std::string* why)>;
 Prepared prepare(Mode mode, const std::string& dir, const Key& key, const std::vector<Width>& widths,
                  const std::vector<int>& depths, double left_ms, const ProbeFn& probe) noexcept;

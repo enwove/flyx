@@ -16,6 +16,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -228,6 +229,12 @@ void validity() {
   negative.points[0].exact_ms = -1;
   check(!sp::valid(negative, rows, depths, &why), "a negative time: not valid");
   check(!sp::valid(e, {8, 8}, {64, 32768, 65536}, &why), "a width twice: not valid");
+  sp::Evidence zero = e;
+  zero.points[3].strata_ms = 0;
+  check(!sp::valid(zero, rows, depths, &why), "a zero time (no event the probe takes): not valid");
+  zero = e;
+  zero.points[0].exact_ms = 0;
+  check(!sp::valid(zero, rows, depths, &why), "a zero exact time: not valid");
 }
 
 sp::Key key_of(const std::string& gpu = "RTX 5090", long long ctx = 262144) {
@@ -244,6 +251,25 @@ void keys() {
   sp::Key odd;
   odd.add("name", "a;b=c\nd");
   check(odd.text().find("a_b_c_d") != std::string::npos, "separators in a value stay out of the key's syntax");
+  // Every option the kernels or stagings depend on names its own record: exact attention's dispatch among them.
+  const auto with = [](auto set) {
+    sp::Options o;
+    set(o);
+    sp::Key k = key_of();
+    sp::add_options(&k, o);
+    return k.text();
+  };
+  const std::string base = with([](sp::Options&) {});
+  check(with([](sp::Options& o) { o.rows_attention = true; }) != base &&
+            with([](sp::Options& o) { o.rows_attention_from = 4096; }) != base &&
+            with([](sp::Options& o) { o.rows_attention_parts = 2; }) != base &&
+            with([](sp::Options& o) { o.rows_attention_q8 = true; }) != base,
+        "rows_attention, rows_attention_from, rows_attention_parts and rows_attention_q: each its own record");
+  check(with([](sp::Options& o) { o.strata_chunk = 64; }) != base &&
+            with([](sp::Options& o) { o.stage_blocks = 8; }) != base &&
+            with([](sp::Options& o) { o.stage_window = 8192; }) != base &&
+            with([](sp::Options& o) { o.pinned_host_mb = 512; }) != base && with([](sp::Options&) {}) == base,
+        "the selection's and the stagings' options too; the same options, the same record");
   const std::string path = sp::record_path("dir", key_of());
   check(path.size() > 7 && path.substr(path.size() - 7) == ".strata", "a record's file: <hash>.strata");
 }
@@ -337,6 +363,9 @@ void records() {
   std::string partial = text;
   partial.replace(partial.find("complete 1"), 10, "complete 0");
   damaged(partial, "an incomplete probe's record");
+  std::string zero = text;
+  zero.replace(zero.find("point 64 1 1 1.5"), 16, "point 64 1 0 1.5");
+  damaged(zero, "a record with a zero time");
 
   // The files: written through a file of its own, read back, replaced, and damaged or absent ones as misses.
   const fs::path dir = scratch_dir("records");
@@ -435,6 +464,26 @@ void publishing() {
   widths = {{1, 12.5}, {4, 16.0}};
   p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, sp::kBudgetMs, probe);
   check(calls == 9 && !p.evidence, "a record of other widths: a miss (then the probe, of the widths it measures)");
+  // The load's time is one deadline: the probe gets what the lookup left, and a call that ran past the time it was
+  // given (the probe's own report notwithstanding) publishes nothing.
+  {
+    double given = -1;
+    const sp::ProbeFn slow = [&](double budget_ms, sp::Evidence* out, std::string*) {
+      given = budget_ms;
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      *out = sample_evidence();
+      out->wall_ms = 1;  // what it says it took
+      return true;
+    };
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    widths = {{1, 12.5}, {8, 22.5}};
+    p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, 40, slow);
+    check(!p.evidence && given > 0 && given <= 40 && files_in(dir) == 0,
+          "a probe that ran past the load's time left: no evidence, no record (" + p.why + ")");
+    p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, -1, slow);
+    check(!p.evidence && files_in(dir) == 0, "no time left: neither lookup nor probe used");
+  }
   // A probe that throws: no evidence, nothing escapes.
   const sp::ProbeFn thrower = [](double, sp::Evidence*, std::string*) -> bool { throw std::runtime_error("boom"); };
   p = sp::prepare(sp::Mode::nocache, d, k, widths, kDepths, sp::kBudgetMs, thrower);

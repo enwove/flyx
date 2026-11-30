@@ -52,7 +52,8 @@ bool check_switches() {
   const bool same = snapshot_exact_rows(false, 32768, 40000) == snapshot_exact_rows(false, 32768, 40000);
   const bool exact = snapshot_exact_rows(true, 0, 40000) == 40000 && snapshot_exact_rows(false, 0, 40000) == 0 &&
                      snapshot_exact_rows(false, 40000, 40000) == 40000;
-  return below && between && same && exact;
+  const bool damaged = snapshot_exact_rows(false, 32768, -5) == 0 && snapshot_exact_rows(true, 32768, -5) == 0;
+  return below && between && same && exact && damaged;
 }
 }  // namespace
 

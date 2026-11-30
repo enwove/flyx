@@ -29,6 +29,9 @@ struct ResolvedPlacement {
   std::vector<Cache> caches;  // those keeping a copy, in the model's order
   bool pageable() const;      // any of them
   std::string text() const;   // every field, for a record's key
+  // Every field but the switch's own (the method, the switch, the stagings' reach past it): what measurements of
+  // the placement depend on, compared when they are asked about a layout (advise_switch).
+  std::string geometry() const;
 };
 // runtime/state.cpp.  false and `why` where the layout does not build.
 bool resolve_placement(flyx_bmodel* m, const flyx_seq_layout& l, ResolvedPlacement* out, std::string* why);

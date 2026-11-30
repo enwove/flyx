@@ -1728,6 +1728,7 @@ void snapshot_across_switches(const std::string& model, const std::string& backe
   const int mid = save(first.get(), src, (kLow + kHigh) / 2, &between);
   check(low > 0 && low < kLow && mid > kLow && mid < kHigh, "snapshots across switches: checkpoints at " +
                                                                  std::to_string(low) + " and " + std::to_string(mid));
+  if (!(low > 0 && low < kLow && mid > kLow && mid < kHigh)) return;  // the failure above says why
   check(load(later_s, below, tokens[size_t(low)]) == low,
         "a checkpoint below both switches loads into a load of another switch");
   check(load(later_s, between, tokens[size_t(mid)]) < 0,

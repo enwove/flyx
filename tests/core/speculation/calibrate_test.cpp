@@ -2,8 +2,13 @@
 // spec::costs_plausible (core/speculation/calibrate.h): round costs timed at load at two contexts that a device can
 // take, and those another program's work on the machine made up, which the load times again.  The costs are
 // MiniCPM5-1B's DV rounds (plain decoding, DV's trees of 15 and 31, its warm-up) on an RTX 5060 Ti, at 64 and 1024
-// tokens, on a quiet machine and while every core ran other work.  No model.
+// tokens, on a quiet machine and while every core ran other work.  And spec::time_rounds against a backend whose read
+// fails at each call in turn (the warm-up's, a timed round's, the last drain of one): a round it says it timed had
+// every read of its launches succeed; the others keep the 1.0 ms stand-in and say so.  No model.
+#include <cstdint>
 #include <cstdio>
+#include <deque>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -11,6 +16,83 @@
 #include "tests/common/check.h"
 
 using flyx::spec::costs_plausible;
+
+namespace {
+
+struct Fake {
+  int reads = 0, fail_at = -1;
+  std::deque<flyx_plan*> flight;  // launches not read yet, oldest first
+  std::set<flyx_plan*> failed;    // the rounds a failed read belonged to
+} g;
+
+flyx_seq* const kSeq = reinterpret_cast<flyx_seq*>(uintptr_t(0x10));
+
+int seq_new(flyx_bmodel*, int32_t, flyx_seq** out) {
+  *out = kSeq;
+  return 0;
+}
+void seq_free(flyx_seq*) {}
+int rewind(flyx_seq*, int32_t, int32_t) { return 1; }
+int prefill(flyx_plan*, flyx_seq*, const int32_t*, int32_t, const flyx_gen_params*) { return 0; }
+int checkpoint(flyx_seq*, int32_t) { return 3; }  // the prompt's 3 tokens
+int restore(flyx_seq*, int32_t, int32_t) { return 3; }
+int launch(flyx_plan* p, flyx_seq*, const flyx_gen_params*) {
+  g.flight.push_back(p);
+  return 0;
+}
+int read(flyx_seq*, flyx_round_result* r) {
+  flyx_plan* p = g.flight.empty() ? nullptr : g.flight.front();
+  if (!g.flight.empty()) g.flight.pop_front();
+  if (++g.reads == g.fail_at) {
+    if (p) g.failed.insert(p);
+    return -1;
+  }
+  *r = {};
+  r->n_tokens = 1;
+  return 0;
+}
+const char* last_error() { return "fake"; }
+
+void timed_rounds_had_no_failed_read() {
+  flyx_backend_api api{};
+  api.seq_new = seq_new;
+  api.seq_free = seq_free;
+  api.rewind = rewind;
+  api.prefill = prefill;
+  api.checkpoint = checkpoint;
+  api.restore = restore;
+  api.launch = launch;
+  api.read = read;
+  api.last_error = last_error;
+  std::vector<flyx_plan*> rounds = {reinterpret_cast<flyx_plan*>(uintptr_t(0x100)),
+                                    reinterpret_cast<flyx_plan*>(uintptr_t(0x200))};
+  const std::vector<std::string> labels = {"plain", "mtp 3"};
+  const std::vector<int32_t> prompt = {1, 2, 3};
+  g = Fake{};
+  std::vector<double> ms;
+  std::vector<bool> timed;
+  flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt, {{&rounds, &labels, "round", &ms, 1, &timed}}, 0);
+  const int all = g.reads;
+  check(timed == std::vector<bool>({true, true}), "every read succeeding: both rounds timed");
+  int failures_in_rounds = 0;
+  for (int at = 1; at <= all; ++at) {
+    g = Fake{};
+    g.fail_at = at;
+    flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt, {{&rounds, &labels, "round", &ms, 1, &timed}}, 0);
+    bool honest = true;
+    for (size_t i = 0; i < rounds.size(); ++i) {
+      if (timed[i] && g.failed.count(rounds[i])) honest = false;
+      if (!timed[i] && ms[i] != 1.0) honest = false;  // the stand-in, said to be one
+    }
+    failures_in_rounds += !g.failed.empty();
+    check(honest, "read " + std::to_string(at) + " of " + std::to_string(all) +
+                      " failing: no round it belonged to said timed (" + std::to_string(int(timed[0])) +
+                      std::to_string(int(timed[1])) + ")");
+  }
+  check(failures_in_rounds > 0, "some failing reads were a round's own (the drains among them)");
+}
+
+}  // namespace
 
 int main() {
   flyx::test::print_passes = true;
@@ -27,5 +109,7 @@ int main() {
         "the warm-up 3% cheaper after the longer context");
   check(!costs_plausible(V{4.35, 13.13}, V{4.41}, 0) && !costs_plausible(V{4.35}, V{4.41}, 1),
         "costs that do not pair up, or no plain decoding's round among them");
+  flyx::test::print_passes = false;
+  timed_rounds_had_no_failed_read();
   return flyx::test::finish("calibrate_test");
 }

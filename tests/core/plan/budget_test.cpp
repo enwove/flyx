@@ -552,6 +552,28 @@ void check_measured_switch() {
               l.budget.switch_note == "measured for this placement" && billed(l),
           "spilled: the measured switch 3,000 frozen, priced at it (" + l.budget.switch_note + ")");
   }
+  {  // --sessions 2 after a measured switch: the pair placed otherwise takes the switch without the measurements
+    reset_m();
+    g_b.lock = 9000;
+    g_m.answer = 3000;
+    Loaded l;
+    load_m(10000000, kCtx, &l, true, 2);
+    const int one = l.budget.layout.device_positions;
+    check(l.ok && l.budget.layout.strata_from == 3000 && l.budget.switch_report.source == FLYX_STRATA_MEASURED,
+          "spilled, --sessions 2: the one session's measured 3,000");
+    flyx_backend_api api = api_b();
+    api.prepare_strata_advice = prepare_b;
+    plan::fit_second_session(&api, nullptr, l.tiers, l.ledger, &l.budget, false);
+    const int two = l.budget.layout.device_positions, fallback = std::min(g_b.lock, one);
+    flyx_seq_size pair{};
+    seq_size_b(nullptr, &l.budget.layout, &pair);
+    check(two < one && l.budget.layout.strata_from == fallback && effective(l.budget.layout) == fallback &&
+              l.budget.switch_report.source == FLYX_STRATA_DEFAULT && l.budget.switch_report.strata_from == fallback &&
+              pair.device == l.budget.session_bytes && pair.host == l.budget.session_host_bytes,
+          "the pair at " + std::to_string(two) + " positions (the session's " + std::to_string(one) +
+              "): the switch without the measurements, " + std::to_string(fallback) + ", billed as sized (" +
+              l.budget.switch_note + ")");
+  }
   {  // the preparation failing, or measuring nothing: the placement's rule
     reset_m();
     g_b.lock = 9000;
@@ -587,7 +609,7 @@ void check_measured_switch() {
     check(exact.ok && g_m.calls == 1 && exact.budget.layout.strata_from == kCtx && effective(exact.budget.layout) == kCtx &&
               exact.budget.switch_note == "every position on the GPU, read exactly" && billed(exact),
           "resident: exact measured faster to the end: kept exact, no copy");
-    check(g_m.forgets == 1 && exact.budget.switch_report.source == FLYX_STRATA_DEFAULT &&
+    check(g_m.forgets == 2 && exact.budget.switch_report.source == FLYX_STRATA_DEFAULT &&
               exact.budget.switch_report.strata_from == kCtx,
           "... the measurements forgotten, the report the frozen layout's (" +
               std::string(exact.budget.switch_report.note) + ")");
@@ -624,6 +646,22 @@ void check_measured_switch() {
     load_m(30000000, kCtx, &decided, true, 0);
     check(decided.ok && g_m.calls == 1 && decided.budget.layout.strata_from == 8000 && billed(decided),
           "resident, the engine deciding: the exact pair declined anyway, the copy taken");
+    // ... and the second session the engine then seats (Engine::plan_memory: fit_second_session after the freeze):
+    // the measured switch stays only with the placement it was measured on.  The copied pair would move to 8,192
+    // positions on the GPU; with the switch the one session's placement has without the measurements (every position
+    // exact) the pair reads positions over the bus a single session did not: declined, the measured session kept.
+    {
+      flyx_backend_api api = api_b();
+      api.prepare_strata_advice = prepare_b;
+      const int forgets = g_m.forgets;
+      plan::fit_second_session(&api, nullptr, decided.tiers, decided.ledger, &decided.budget, true);
+      check(decided.budget.layout.device_positions >= kCtx && decided.budget.layout.strata_from == 8000 &&
+                effective(decided.budget.layout) == 8000 &&
+                decided.budget.switch_report.source == FLYX_STRATA_MEASURED && g_m.forgets == forgets + 1 &&
+                billed(decided),
+            "after the second session's fit: the session placed as measured, its measured 8,000 (D " +
+                std::to_string(decided.budget.layout.device_positions) + ")");
+    }
     reset_m();
     g_m.answer = 8000;
     Loaded alone;

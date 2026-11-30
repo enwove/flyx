@@ -595,8 +595,11 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
     // One switch for the load before any second session (which places at it), short session or public session.
     std::string strata_dir;
     const flyx_strata_request measure = strata_request(&strata_dir);
+    const double freeze_t0 = os::now_ms();
     plan::freeze_auto_switch(api_, bm_, tiers, &budget_, &measure, &ledger_, session_limit);
+    strata_spent_ms_ += os::now_ms() - freeze_t0;  // the load's probe time, every pass and reopen of it
     if (session_limit != 1) plan::fit_second_session(api_, bm_, *tiers, ledger_, &budget_, session_limit == 0);
+    tiers->strata_from = budget_.layout.strata_from;  // the pair's, where fit_second_session placed one
     const uint64_t f = current_floor();
     if (f <= tiers->min_vram_reserve) break;
     // Backend's reserve floor grew lazily (e.g., CUDA VMM fell back to paged allocation); replan with the new floor,
@@ -614,6 +617,7 @@ flyx_strata_request Engine::strata_request(std::string* dir) const {
   flyx_strata_request r{};
   r.round_at = round_ms_at_;
   r.plan_id = files_id_;
+  r.spent_ms = strata_spent_ms_;
   // Plain decoding's round and a drafter's widest chain (the most rows its verify rounds take), as timed at load; none
   // timed (one plan, no lookup: nothing chooses among them) leaves the backend nothing to price the switch against.
   size_t plain = plans_.widths.size(), wide = plans_.widths.size();
@@ -740,6 +744,7 @@ void Engine::log_memory_plan(int asked_ctx) const {
 
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
   opt_ = opt;
+  strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   load_adjustments_.clear();
   prefill_cap_ = 0;
   active_draft_weights_.clear();

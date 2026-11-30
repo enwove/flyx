@@ -184,6 +184,9 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
 // switch past its GPU part, over the bus (declined_pair_host_rows), or keep more layers' low-bit copies in host
 // memory (declined_pair_copies): each crosses the bus every round, and a second full-context session only pays under
 // two long conversations at once.
+// A switch measured for the one session's placement (budget->switch_report) is kept only for a pair placed as it
+// is; a pair placed otherwise takes the backend's switch for that placement without the measurements (the backend
+// told to forget them), placed again at it, and the report says so.
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
                         const ResourceLedger& ledger, Budget* budget, bool preserve_placement = false);
 

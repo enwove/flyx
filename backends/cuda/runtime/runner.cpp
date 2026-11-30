@@ -2451,6 +2451,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
   int pos = 0;
   if (bytes >= sizeof h && flyx::backends::pieces_hold(src, bytes)) {
     HostCursor{src}.get(&h, sizeof h);
+    if (h.pos < 0 || h.pos > s->max_ctx) return fail("a snapshot that does not fit this sequence");
     pos = h.pos;
   }
   if (!flyx::backends::validate_snapshot_header(

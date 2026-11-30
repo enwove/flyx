@@ -93,7 +93,10 @@ void time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefil
             --in_flight;
           }
         }
-        while (ok && in_flight > 0 && api->read(seq, &r) == 0) --in_flight;
+        while (ok && in_flight > 0) {  // a read that fails ends the timing: ok says so
+          ok = api->read(seq, &r) == 0;
+          if (ok) --in_flight;
+        }
         clocks_warm = true;
         if (!ok) {
           if (verbose) log::warn("flyx: calibrating %s failed: %s", labels[i].c_str(), api->last_error());
@@ -111,7 +114,11 @@ void time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefil
         int in_flight = 0;
         for (int k = 0; ok && k < warm + timed; ++k) {
           if (k == warm) {
-            while (in_flight > 0 && api->read(seq, &r) == 0) --in_flight;
+            while (ok && in_flight > 0) {
+              ok = api->read(seq, &r) == 0;
+              if (ok) --in_flight;
+            }
+            if (!ok) break;
             t0 = os::now_ms();
           }
           ok = api->launch(rounds[i], seq, &g) == 0;
@@ -120,7 +127,10 @@ void time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefil
             --in_flight;
           }
         }
-        while (ok && in_flight > 0 && api->read(seq, &r) == 0) --in_flight;
+        while (ok && in_flight > 0) {
+          ok = api->read(seq, &r) == 0;
+          if (ok) --in_flight;
+        }
         const double t = (os::now_ms() - t0) / timed;
         if (ok && (rep == 0 || t < best)) best = t;
       }

@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <set>
 #include <thread>
@@ -186,8 +187,10 @@ bool valid(const Evidence& e, const std::vector<int>& rows, const std::vector<in
         std::find(rows.begin(), rows.end(), q.rows) == rows.end() || !seen.insert({q.depth, q.rows}).second)
       return no("a point of another schedule, or twice");
     if (q.depth <= 0 || q.rows <= 0 || int64_t(q.depth) + q.rows > int64_t(e.ctx)) return no("a point past the context");
-    for (const double v : {q.exact_ms, q.strata_ms, q.spread})
-      if (!std::isfinite(v) || v < 0) return no("a value not finite or negative");
+    // A timing is a device's: never zero (the probe refuses an empty event), nor negative or infinite.
+    if (!std::isfinite(q.exact_ms) || !(q.exact_ms > 0) || !std::isfinite(q.strata_ms) || !(q.strata_ms > 0))
+      return no("a time not measured");
+    if (!std::isfinite(q.spread) || q.spread < 0) return no("a value not finite or negative");
   }
   return true;
 }
@@ -211,6 +214,21 @@ uint64_t Key::hash() const {
   uint64_t h = 1469598103934665603ull;  // FNV-1a
   for (const char c : text()) h = (h ^ uint8_t(c)) * 1099511628211ull;
   return h;
+}
+
+void add_options(Key* key, const Options& o) {
+  auto list = [](std::initializer_list<long long> v) {
+    std::string t;
+    for (const long long x : v) t += std::to_string(x) + ",";
+    return t;
+  };
+  key->add("strata", list({o.strata_denom, o.strata_least, o.strata_recent, o.strata_most, o.strata_hot,
+                           o.strata_chunk, o.strata_grid, o.strata_mma, o.strata_cta2}));
+  key->add("rows_attention", list({o.rows_attention, o.rows_attention_from, o.rows_attention_parts,
+                                   o.rows_attention_q8}));
+  key->add("kernels", list({o.attention, o.tuning, o.fusion}));
+  key->add("stage", list({o.stage_ahead, o.stage_dma, o.stage_blocks, o.stage_window, o.copy_slots, o.copy_chunks,
+                          o.compact, o.pageable_kv, o.pinned_host_mb}));
 }
 
 std::string record_path(const std::string& dir, const Key& key) {
@@ -378,30 +396,44 @@ bool store(const std::string& dir, const Key& key, const Evidence& e) {
 Prepared prepare(Mode mode, const std::string& dir, const Key& key, const std::vector<Width>& widths,
                  const std::vector<int>& depths, double left_ms, const ProbeFn& probe) noexcept {
   Prepared p;
+  const auto start = std::chrono::steady_clock::now();
+  const auto spent = [&] {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  };
   try {
+    if (!(left_ms > 0)) {
+      p.why = "the load's probe time spent";
+      return p;
+    }
     std::vector<int> rows;
     for (const Width& w : widths) rows.push_back(w.rows);
     const bool records = mode == Mode::automatic && !dir.empty();
     Evidence e;
     if (records && load(dir, key, rows, depths, &e)) {
+      if (!(spent() <= left_ms)) {
+        p.why = "the record's lookup took the load's probe time";
+        return p;
+      }
       for (size_t i = 0; i < widths.size(); ++i) e.widths[i].round_ms = widths[i].round_ms;  // rows checked equal
       p.evidence = std::make_shared<const Evidence>(std::move(e));
       p.cached = true;
       p.why = "a record of an earlier load";
       return p;
     }
-    if (!(left_ms > 0)) {
-      p.why = "the load's probe time spent";
+    // What the lookup left: a slow disk takes from the probe's time, not past it.
+    const double remaining = left_ms - spent();
+    if (!(remaining > 0)) {
+      p.why = "the record's lookup took the load's probe time";
       return p;
     }
     std::string why;
     e = Evidence{};
-    if (!probe(left_ms, &e, &why)) {
+    if (!probe(remaining, &e, &why)) {
       p.why = "nothing measured: " + why;
       return p;
     }
-    if (!e.complete || !(e.wall_ms <= left_ms)) {
-      p.why = "the probe did not finish within " + ms(left_ms) + " ms (" + ms(e.wall_ms) + " ms)";
+    if (!e.complete || !(e.wall_ms <= remaining) || !(spent() <= left_ms)) {
+      p.why = "the probe did not finish within " + ms(remaining) + " ms (" + ms(spent()) + " ms)";
       return p;
     }
     if (!valid(e, rows, depths, &why)) {

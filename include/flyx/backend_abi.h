@@ -1164,6 +1164,8 @@ typedef struct {
   int32_t round_at;                       /* the context the rounds were timed at */
   uint64_t plan_id;    /* the engine's identity of the model's files and drafters (from their names, sizes and times) */
   const char* cache_dir; /* where measured advice is kept between loads of this user; NULL or "": nowhere */
+  double spent_ms;       /* the engine's clock: the time this load's earlier calls took (retries and reopens of the
+                          * model included); the backend's time for measuring is the load's, less this */
 } flyx_strata_request;
 
 /* Where the advice for a prepared layout comes from (flyx_strata_report::source). */

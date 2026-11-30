@@ -538,6 +538,17 @@ int host_switch(const flyx_seq_layout* l) {
 int advise_switch(const flyx_bmodel* m, const flyx_seq_layout* l) {
   const int fallback = std::min(resident_switch(m, l), host_switch(l));
   if (const auto& e = m->strata_evidence) {
+    // The layout placed as the backend would place it with its copy from 0 (the probe's placement): its copies'
+    // homes, pageable K/V, words, hot caches, device part at its granularity, capacity and copy ring as measured, or
+    // the measurements answer for another placement (a pin budget sampled anew can make a layer pageable).
+    flyx_seq_layout at_zero = *l;
+    at_zero.strata_from = FLYX_STRATA_AT_ZERO;
+    ResolvedPlacement now;
+    std::string why;
+    // A dry build, as seq_size's: it writes nothing of the model.
+    if (!resolve_placement(const_cast<flyx_bmodel*>(m), at_zero, &now, &why) ||
+        now.geometry() != m->strata_evidence_geometry)
+      return fallback;
     const strata_profile::Decision d =
         strata_profile::decide(*e, {l->max_ctx, l->device_positions, std::max(0, l->copy_host)}, fallback);
     if (d.strata_from >= 0) return d.strata_from;
@@ -629,6 +640,12 @@ bool ResolvedPlacement::pageable() const {
   return std::any_of(caches.begin(), caches.end(), [](const Cache& c) { return c.pageable; });
 }
 
+std::string ResolvedPlacement::geometry() const {
+  ResolvedPlacement g = *this;
+  g.kv_method = FLYX_KV_READ_ALL, g.strata_from = 0, g.stage_reach = 0;  // the switch's, not the placement's
+  return g.text();
+}
+
 std::string ResolvedPlacement::text() const {
   std::string t = std::to_string(cap) + "," + std::to_string(device_positions) + "," + std::to_string(copies) + "," +
                   std::to_string(copy_host) + "," + std::to_string(kv_method) + "," + std::to_string(copy_ring) + "," +
@@ -641,6 +658,22 @@ std::string ResolvedPlacement::text() const {
 }
 
 namespace {
+
+// The options strata_profile::Options names, as this model's launches consult them.
+strata_profile::Options strata_options(const flyx_bmodel* m) {
+  const KernelOptions& ko = m->opt.kernels;
+  strata_profile::Options o;
+  o.strata_denom = ko.strata_denom, o.strata_least = ko.strata_least, o.strata_recent = ko.strata_recent;
+  o.strata_most = ko.strata_most, o.strata_hot = ko.strata_hot, o.strata_chunk = ko.strata_chunk;
+  o.strata_grid = ko.strata_grid, o.strata_mma = ko.strata_mma, o.strata_cta2 = ko.strata_cta2;
+  o.rows_attention = ko.rows_mma, o.rows_attention_from = ko.rows_mma_from;
+  o.rows_attention_parts = ko.rows_mma_parts, o.rows_attention_q8 = ko.rows_mma_q8;
+  o.attention = ko.attention, o.tuning = ko.tuning, o.fusion = m->opt.fusion;
+  o.stage_ahead = ko.stage_ahead, o.stage_dma = m->opt.stage_dma, o.stage_blocks = ko.stage_blocks;
+  o.stage_window = ko.stage_window, o.copy_slots = m->opt.strata_copy_slots, o.copy_chunks = m->opt.strata_copy_chunks;
+  o.compact = m->opt.strata_compact, o.pageable_kv = int(m->opt.pageable_kv), o.pinned_host_mb = m->opt.pinned_host_mb;
+  return o;
+}
 
 // What the measurements depend on beside the rounds' times: the device, its driver and link, the model's files and
 // caches, the copy's, the selection's and the stagings' settings, the placement as the backend resolved it (which
@@ -676,18 +709,8 @@ strata_profile::Key strata_key(const flyx_bmodel* m, const flyx_seq_layout& l, c
     caches += std::to_string(c.layers) + "x" + std::to_string(c.nkv) + "x" + std::to_string(c.hd) + (c.fp8 ? "f" : "") +
               (c.draft ? "d" : "") + (c.window ? "w" + std::to_string(c.window) : "") + (c.sparse ? "s" : "") + ",";
   k.add("caches", caches).add("kv_fp8", m->kv_fp8 ? 1 : 0).add("hidden", m->hidden).add("round_rows", m->round_rows);
-  const KernelOptions& ko = m->opt.kernels;
-  k.add("bits", l.method_arg ? l.method_arg : 2).add("tuning", ko.tuning).add("attention", ko.attention);
-  k.add("strata", std::to_string(ko.strata_denom) + "," + std::to_string(ko.strata_least) + "," +
-                      std::to_string(ko.strata_recent) + "," + std::to_string(ko.strata_most) + "," +
-                      std::to_string(ko.strata_hot) + "," + std::to_string(int(ko.strata_mma)) + "," +
-                      std::to_string(int(ko.strata_grid)) + "," + std::to_string(int(ko.strata_cta2)) + "," +
-                      std::to_string(ko.strata_chunk));
-  k.add("stage", std::to_string(int(ko.stage_ahead)) + "," + std::to_string(ko.stage_blocks) + "," +
-                     std::to_string(ko.stage_window) + "," + std::to_string(int(m->opt.stage_dma)) + "," +
-                     std::to_string(m->opt.strata_copy_slots) + "," + std::to_string(m->opt.strata_copy_chunks) + "," +
-                     std::to_string(int(m->opt.strata_compact)) + "," + std::to_string(int(m->opt.pageable_kv)) + "," +
-                     std::to_string(m->opt.pinned_host_mb) + "," + std::to_string(int(m->opt.fusion)));
+  k.add("bits", l.method_arg ? l.method_arg : 2);
+  strata_profile::add_options(&k, strata_options(m));
   k.add("ctx", l.max_ctx).add("device", l.device_positions).add("hosted", l.copy_host).add("placed", placed.text());
   std::string rows, at;
   for (const auto& w : widths) rows += std::to_string(w.rows) + ",";
@@ -716,6 +739,7 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
   };
   *out = flyx_strata_report{};
   m->strata_evidence.reset();
+  m->strata_evidence_geometry.clear();
   const auto finish = [&](int source, const std::string& why) {
     const bool copy = layout->method == FLYX_KV_AUTO && strata_takes(m, layout->method_arg ? layout->method_arg : 2);
     const int at = !copy ? layout->max_ctx
@@ -724,7 +748,6 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     out->source = source;
     out->strata_from = std::min(at, layout->max_ctx);
     out->wall_ms = took();
-    m->strata_probe_ms += out->wall_ms;
     std::snprintf(out->note, sizeof(out->note), "%s", why.c_str());
     return 0;
   };
@@ -762,7 +785,10 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
                                                                       : "no depth worth measuring before the switch");
     const strata_profile::Key key = strata_key(m, *layout, *req, widths, placed, fallback, depths);
     const std::string dir = req->cache_dir ? req->cache_dir : "";
-    const double left = strata_profile::kBudgetMs - m->strata_probe_ms - took();
+    // The load's probe time: what the engine says its earlier calls took (reserve-floor retries and reopens of the
+    // model included), less this call's so far.
+    const double spent = std::isfinite(req->spent_ms) ? std::max(0.0, req->spent_ms) : strata_profile::kBudgetMs;
+    const double left = strata_profile::kBudgetMs - spent - took();
     const auto probe = [&](double budget_ms, strata_profile::Evidence* e, std::string* reason) {
       StrataProbe plan;
       plan.widths = widths;
@@ -776,6 +802,7 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
         strata_profile::prepare(m->opt.strata_profile, dir, key, widths, depths, left, probe);
     if (!prepared.evidence) return finish(FLYX_STRATA_DEFAULT, prepared.why);
     m->strata_evidence = prepared.evidence;
+    m->strata_evidence_geometry = placed.geometry();
     for (const auto& q : prepared.evidence->points) out->points += q.depth != req->round_at && q.rows == 1;
     const strata_profile::Decision d = strata_profile::decide(*prepared.evidence, at, fallback);
     return finish(d.strata_from >= 0 ? (prepared.cached ? FLYX_STRATA_CACHED : FLYX_STRATA_MEASURED)
@@ -783,6 +810,7 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
                   (prepared.cached ? "profile cache: " : "measured: ") + d.why);
   } catch (const std::exception& e) {
     m->strata_evidence.reset();
+    m->strata_evidence_geometry.clear();
     return finish(FLYX_STRATA_DEFAULT, std::string("no evidence: ") + e.what());
   }
 }
