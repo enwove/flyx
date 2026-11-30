@@ -66,6 +66,8 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
       return no("the attention prep takes q and k norms both or neither");
     if (!a->kv_shared && a->q_norm.w && (a->q_norm.offset != a->k_norm.offset || a->q_norm.eps != a->k_norm.eps))
       return no("the attention prep takes one offset and eps for the q and k norms");
+    // attn_layer adds the out projection's adapter to the residual (lora_out_end), past a norm after o
+    if (a->lora && a->post_norm.w) return no("adapters on an attention block with a norm after o");
     if (m->states.kv[size_t(a->kv)].fp8 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"

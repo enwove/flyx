@@ -354,6 +354,25 @@ void fp8_cache_shapes() {
   require(supported(&m, a, &why), "an FP8 cache at head dim 256, 4 query heads a KV head");
 }
 
+// An attention block with a norm after o (Gemma's) takes no adapters (its out projection's adapter adds to the
+// residual past the norm): refused at load, not at its first pass.
+void post_norm_adapters() {
+  flyx_bmodel m;
+  m.states.kv = {KvSpec{}};
+  AttnBlock a;
+  a.hidden = a.hd = 64;
+  a.nh = a.nkv = 1;
+  a.kv = 0;
+  a.lora.rank = 8;
+  std::string why;
+  require(supported(&m, a, &why), "an attention block's adapters without a norm after o");
+  a.post_norm.w = reinterpret_cast<float*>(uintptr_t(16));  // only the pointer's presence is read
+  require(!supported(&m, a, &why) && why.find("norm after o") != std::string::npos,
+          "adapters on an attention block with a norm after o are refused");
+  a.lora.rank = 0;
+  require(supported(&m, a, &why), "a norm after o without adapters");
+}
+
 // MTP's, EAGLE-4's and DV's drafts gather the target's embedding rows as stored: each is refused beside an embedding
 // with a scale (Gemma's), and opens beside one without.
 void drafters_beside_scaled_embedding() {
@@ -1269,6 +1288,7 @@ int main() {
     drafter_dimensions();
     clustered_assistant_head();
     fp8_cache_shapes();
+    post_norm_adapters();
     drafters_beside_scaled_embedding();
     batched_attention();
     staging_width();

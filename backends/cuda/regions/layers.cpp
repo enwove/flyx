@@ -1235,7 +1235,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     if (!split || !gemm_staged_bf16(a.w_out.q, a.w_out.s, a.w_out.rs, H, nh * hd, x16_of(rv), H, R, L, true))
       throw std::logic_error("cuda: a bf16 residual's out projection is a W4A4 GEMM");
   } else if (a.post_norm.w) {  // Gemma's: o's output (and bias) into h, free here, normed and added to x
-    if (a.lora) throw std::logic_error("cuda: an out projection's adapter beside a norm after it");
+    // supported() refuses adapters on such a block at load
+    if (a.lora) throw std::logic_error("cuda: adapters on an attention block with a norm after o");
     if (split) gemm_presplit(a.w_out, H, nh * hd, rv.b.h, H, R, false, L, a.o_b);
     else gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.h, H, R, false, L, a.o_b);
     norm_add(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, R, H, st);
