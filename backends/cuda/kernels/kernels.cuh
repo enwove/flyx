@@ -202,10 +202,11 @@ struct KernelOptions {
                               // tensor cores (moe_nvfp4).  Another arithmetic contract each, not a tuning
   bool moe_mmq = true;        // GGML block experts in prompt passes of more than 16 rows: 64-row tensor-core tiles, one
                               // float32 sum a K order (0: 16-row tiles with the rounds' 32-stream bits, where dense)
-  int moe_nvfp4 = 1;          // NVFP4 experts in prompt passes of more than 16 rows: 1, the 16-row kernel over the
+  int moe_nvfp4 = 2;          // NVFP4 experts in prompt passes of more than 16 rows: 1, the 16-row kernel over the
                               // whole pass (MoeScratch::group_rows), the rounds' bits; 0, its 256-row chunks, the same
-                              // bits; 2, NVFP4 inputs (kMoeA4Terms FP4 terms) on the block-scaled FP4 tensor cores where
-                              // they run (moe_w4a4_supported), another arithmetic contract (numerics.md), else as 1
+                              // bits; 2 (the default), NVFP4 inputs (kMoeA4Terms FP4 terms) on the block-scaled FP4
+                              // tensor cores where they run (moe_w4a4_supported: sm_120a), another arithmetic contract
+                              // (numerics.md), else as 1
   int warm = kWarmAll;        // rounds: L2 warming on the expert stream, a mask: the next MoE's router (1), loop
                               // controller (2), residual query and norm (4); the next attention's small weights
                               // (16).  0: none.  Same bits
