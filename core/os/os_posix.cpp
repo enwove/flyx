@@ -1,4 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/os/cgroup_memory.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
 
@@ -237,6 +238,18 @@ SystemMemory system_memory() {
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     if (pages > 0 && page > 0) m.total = uint64_t(pages) * uint64_t(page);
   }
+#if defined(__linux__)
+  // The machine's figures, bounded by the memory cgroup's (core/os/cgroup_memory.h): past its limit the kernel stops
+  // the process, however much the machine has free.
+  const auto read = [](const std::string& path) {
+    std::ifstream f(path);
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return text;
+  };
+  const CgroupMemory cg = cgroup_memory(read("/proc/self/cgroup"), read);
+  m.total = std::min(m.total, cg.limit);
+  m.available = std::min(m.available, cg.available);
+#endif
   return m;
 }
 

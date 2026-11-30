@@ -1,0 +1,107 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// cgroup_memory (core/os/cgroup_memory.h): the headroom a container's or a unit's memory cgroup leaves, from fake
+// cgroup files (v2 and v1, private namespaces, nested limits, page cache and pinned memory).
+#include <cstdint>
+#include <map>
+#include <string>
+
+#include "core/os/cgroup_memory.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+
+namespace {
+
+constexpr uint64_t GiB = 1ull << 30, MiB = 1ull << 20;
+
+struct Files {
+  std::map<std::string, std::string> f;
+  os::CgroupMemory of(const std::string& self) const {
+    return os::cgroup_memory(self, [this](const std::string& p) {
+      const auto it = f.find(p);
+      return it == f.end() ? std::string() : it->second;
+    });
+  }
+};
+
+std::string stat_v2(uint64_t active_file, uint64_t inactive_file, uint64_t shmem) {
+  return "anon 123\nfile " + std::to_string(active_file + inactive_file + shmem) + "\nshmem " + std::to_string(shmem) +
+         "\nactive_file " + std::to_string(active_file) + "\ninactive_file " + std::to_string(inactive_file) + "\n";
+}
+
+}  // namespace
+
+int main() {
+  {  // No cgroup file at all (macOS, a bare machine's root cgroup): no limit.
+    const auto m = Files{}.of("0::/\n");
+    check(m.limit == UINT64_MAX && m.available == UINT64_MAX, "no cgroup files: no limit");
+  }
+  {  // A container (private namespace, the Vast.ai case): 42.5 GiB limit, 10 GiB held, 7 GiB of it page cache.
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(45634027520ull) + "\n";
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(10 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/memory.stat"] = stat_v2(GiB, 6 * GiB, 0);
+    const auto m = fs.of("0::/\n");
+    check(m.limit == 45634027520ull, "v2 namespace root: the limit");
+    check(m.available == 45634027520ull - 3 * GiB, "v2: page cache is headroom, the rest held");
+  }
+  {  // Pinned host memory is shared memory, not file pages: it counts as held.
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(32 * GiB);
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(12 * GiB);
+    fs.f["/sys/fs/cgroup/memory.stat"] = stat_v2(0, 2 * GiB, 8 * GiB);
+    const auto m = fs.of("0::/\n");
+    check(m.available == 22 * GiB, "v2: pinned (shmem) held, inactive file pages not");
+  }
+  {  // "max": no limit at that level; a parent's limit is the tighter one (a systemd slice).
+    Files fs;
+    fs.f["/sys/fs/cgroup/system.slice/flyx.service/memory.max"] = "max\n";
+    fs.f["/sys/fs/cgroup/system.slice/flyx.service/memory.current"] = std::to_string(GiB);
+    fs.f["/sys/fs/cgroup/system.slice/memory.max"] = std::to_string(16 * GiB);
+    fs.f["/sys/fs/cgroup/system.slice/memory.current"] = std::to_string(15 * GiB);
+    fs.f["/sys/fs/cgroup/system.slice/memory.stat"] = stat_v2(0, 512 * MiB, 0);
+    const auto m = fs.of("0::/system.slice/flyx.service\n");
+    check(m.limit == 16 * GiB && m.available == GiB + 512 * MiB, "v2 nested: the parent's headroom");
+  }
+  {  // Both levels limited: the least headroom wins, not the least limit.
+    Files fs;
+    fs.f["/sys/fs/cgroup/a/b/memory.max"] = std::to_string(8 * GiB);
+    fs.f["/sys/fs/cgroup/a/b/memory.current"] = std::to_string(GiB);
+    fs.f["/sys/fs/cgroup/a/memory.max"] = std::to_string(64 * GiB);
+    fs.f["/sys/fs/cgroup/a/memory.current"] = std::to_string(60 * GiB);
+    const auto m = fs.of("0::/a/b\n");
+    check(m.limit == 8 * GiB && m.available == 4 * GiB, "v2 nested: least headroom and least limit apart");
+  }
+  {  // Held past the limit (pages the kernel has yet to reclaim): no headroom, not a wrapped number.
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(4 * GiB);
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(5 * GiB);
+    check(fs.of("0::/\n").available == 0, "v2: over the limit leaves 0");
+  }
+  {  // A container without its own namespace: its cgroup's path is not under the mount, the mount is its cgroup.
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(20 * GiB);
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(2 * GiB);
+    const auto m = fs.of("0::/docker/abc123\n");
+    check(m.limit == 20 * GiB && m.available == 18 * GiB, "v2: the mount point read as the container's own");
+  }
+  {  // cgroup v1: the memory controller's line, LONG_MAX page-rounded as "no limit", the hierarchical limit.
+    Files fs;
+    const std::string self = "12:cpu,cpuacct:/docker/x\n11:memory:/docker/x\n0::/\n";
+    fs.f["/sys/fs/cgroup/memory/docker/x/memory.limit_in_bytes"] = "9223372036854771712\n";
+    fs.f["/sys/fs/cgroup/memory/docker/x/memory.usage_in_bytes"] = std::to_string(3 * GiB);
+    fs.f["/sys/fs/cgroup/memory/docker/x/memory.stat"] =
+        "cache 1\nhierarchical_memory_limit " + std::to_string(24 * GiB) + "\ntotal_active_file " +
+        std::to_string(GiB) + "\ntotal_inactive_file " + std::to_string(GiB) + "\n";
+    const auto m = fs.of(self);
+    check(m.limit == 24 * GiB && m.available == 23 * GiB, "v1: hierarchical limit, page cache as headroom");
+  }
+  {  // v1 without any limit: none.
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory/memory.limit_in_bytes"] = "9223372036854771712\n";
+    fs.f["/sys/fs/cgroup/memory/memory.usage_in_bytes"] = std::to_string(GiB);
+    const auto m = fs.of("5:memory:/\n");
+    check(m.limit == UINT64_MAX && m.available == UINT64_MAX, "v1 unlimited: no limit");
+  }
+  return flyx::test::finish("cgroup_memory_test");
+}

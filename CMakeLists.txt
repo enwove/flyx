@@ -161,6 +161,7 @@ else()
 endif()
 add_library(flyx_core STATIC
   ${FLYX_OS_SOURCE}
+  core/os/cgroup_memory.cpp
   core/os/http.cpp
   core/os/log.cpp
   core/hub/hub_names.cpp
