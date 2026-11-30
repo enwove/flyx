@@ -21,7 +21,8 @@ void ddr_mapped_read(const void*, size_t, unsigned*, int, cudaStream_t);
 namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
-constexpr size_t kGpuBytes = 128u << 20, kCpuBytes = 256u << 20;
+// A quarter GiB revisits enough cache lines on X3D parts to overstate the CPU's DDR rate.
+constexpr size_t kGpuBytes = 128u << 20, kCpuBytes = size_t(1) << 30;
 constexpr size_t kChunk = 8192;  // 64 KiB before checking for stop and publishing progress
 
 struct GpuScan {
@@ -213,7 +214,7 @@ DdrEnvelope machine_ddr_envelope(bool verbose) {
     const auto id = machine.str();
     const uint64_t key = fingerprint_bytes(kFingerprintSeed, id.data(), id.size());
     const auto profiles = expert_profile_folder("auto");
-    const auto file = profiles.parent_path() / "expert_paths" / ("ddr-v1-" + std::to_string(key) + ".txt");
+    const auto file = profiles.parent_path() / "expert_paths" / ("ddr-v2-" + std::to_string(key) + ".txt");
     auto envelope = profiles.empty() ? DdrEnvelope{} : cached(file, key, counts);
     const bool hit = !envelope.points.empty();
     if (!hit) {
