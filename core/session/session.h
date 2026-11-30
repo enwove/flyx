@@ -171,6 +171,10 @@ class Session {
   // Whether the state at `to`, a round tail from `from` (-1: none), serves a prompt of n tokens whose fresh prefill
   // starts its last pass at fresh_last (round_tail).
   static bool tail_serves(int from, int to, size_t n, int fresh_last);
+  // Whether a restart of a round tail's rows at `pos` serves a prompt of n tokens: where that prompt's fresh prefill
+  // ends in a pass longer than a round's rows, one within a round's rows of the end would prefill the rest as a
+  // round.
+  static bool restart_serves(int pos, size_t n, int fresh_last);
   // After a restore of checkpoint c: the state's canonical prefix and round tail are the checkpoint's.
   void restored(int c);
 

@@ -163,7 +163,8 @@ bool Generation::start() {
   if (req_.park_previous) s_->park_for(prompt, &result_.parked, media);
   started_ms_ = os::now_ms();
   std::string err;
-  const int fresh_last = fresh_last_pass();
+  fresh_last_ = fresh_last_pass();
+  const int fresh_last = fresh_last_;
   int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_last);
   if (reused < 0) return fail(err, true);
   // Penalties count the reply's tokens, and a reply starts here with none.
@@ -232,11 +233,11 @@ bool Generation::start() {
 }
 
 int Generation::fresh_last_pass() const {
-  if (e_->prefill_align() != 1) return -1;
+  const int chunk = e_->prefill_chunk();
+  if (e_->prefill_align() != 1 || chunk <= FLYX_MAX_ROWS) return -1;
   int cut = 0;  // a fresh request's last cut: its passes restart there (prefill())
   for (int32_t at : req_.checkpoints)
     if (at > 0 && at < n_ && !vision::inside_media_span(req_.media_spans, at)) cut = std::max(cut, int(at));
-  const int chunk = e_->prefill_chunk();
   return cut + (n_ - 1 - cut) / chunk * chunk;
 }
 
@@ -271,6 +272,14 @@ bool Generation::prefill() {
     const bool alone = cut_ + 1 >= cuts_.size() || cuts_[cut_ + 1] >= end;
     if (align > 1 && (c == end / align * align || (api_->prefill_snapshot && alone))) crossed = c;
     else end = c;
+  }
+  // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so does this one: rows it would
+  // leave to a last pass of a round's rows or fewer go to it from the pass before, where that one stays longer too
+  // (numerics.md: K, the same bits in any pass longer than that; passes of 34 rows or more always can).  A cut never
+  // ends a pass there: a fresh prefill's last pass would then start at it.
+  if (fresh_last_ >= 0 && n_ - fresh_last_ > FLYX_MAX_ROWS && end < n_ && n_ - end <= FLYX_MAX_ROWS) {
+    if (n_ - pos_ <= e_->prefill_chunk()) end = n_;
+    else if (n_ - FLYX_MAX_ROWS - 1 - pos_ > FLYX_MAX_ROWS) end = n_ - FLYX_MAX_ROWS - 1;
   }
   // Inspect, but never split, the passes chosen above. A checkpoint just before the client's boundary is
   // usable even when the following message changes; inserting a short pass here could change the math.

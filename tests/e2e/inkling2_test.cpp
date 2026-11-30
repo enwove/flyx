@@ -1249,12 +1249,17 @@ void test_extended_prompt(Engine& e, Engine* drafted, const std::string& tag, in
 //   * A 266-token prompt (its last pass [256, 266) a round), a 2-token reply, then 270 tokens that leave the reply
 //     at once (prefilled only: the rollback to 266 leaves the reply's round a rollback source there): a fresh
 //     prefill of 270 computes [256, 270) as one round too, so the state is continued, and its tail still starts at
-//     256.  Then 356 tokens resume at 256, not at 266.  The same after a 230-token reply: the 270 tokens restore the
-//     checkpoint at 266 (one ending a tail, through the general restore), and 356 again resume at 256.
+//     256.  Then 356 tokens resume at 256, not at 266: those 270 and 86 more, 356 that leave them at 266 (inside the
+//     tail, where the rollback source is), and, after 270 others that leave them at 266 and are continued there
+//     (the tail then [256, 266), then [256, 270) again), those and 86 more.  The same after a 230-token reply: the
+//     270 tokens restore the checkpoint at 266 (one ending a tail, through the general restore).
+//   * A boundary's checkpoint at 280, then 420 tokens leaving it at 285: the passes from 280 end in one longer than
+//     a round's rows, as a fresh prefill's do ([384, 420)).
 //   * A stored 384-token snapshot loaded into a fresh session and prefilled to 385 (one row): 385 is not stored, and
 //     480 tokens load 384 again.
-//   * A boundary in the longer request: 138 tokens, then 142 with a boundary at 64 (a fresh prefill: passes of 64 and
-//     78 rows) resume at 128, where 142 without it continue at 138.
+//   * A boundary in the longer request: 394 tokens (their last pass [384, 394) a round), then 398 with a boundary at
+//     320 (a fresh prefill's last pass [320, 398), longer than a round's rows): resuming at 384 would leave 14 rows
+//     to a round, so they start over, as an identically cut fresh prefill; 398 without it continue at 394.
 //   * A last pass starting inside an image's span ([120, 132), 136 tokens: [128, 136)), where no checkpoint can be:
 //     300 tokens with the same image start over.
 void test_round_tails(Engine& e, const std::string& tag, int out) {
@@ -1275,9 +1280,10 @@ void test_round_tails(Engine& e, const std::string& tag, int out) {
   };
   // n_out < 0: prefill only.
   auto ask = [&](Session& s, const std::vector<int32_t>& prompt, int n_out, std::vector<int32_t> ckps, int keep,
-                 const Media* m = nullptr, GenerateResult* result = nullptr) {
+                 const Media* m = nullptr, GenerateResult* result = nullptr, std::vector<int>* passes = nullptr) {
     GenerateRequest req;
     req.prompt = prompt;
+    if (passes) req.on_prefill = [passes](int done, int) { passes->push_back(done); };
     req.prefill_only = n_out < 0;
     req.max_new_tokens = n_out < 0 ? 1 : n_out;
     req.ignore_eos = true;
@@ -1301,36 +1307,70 @@ void test_round_tails(Engine& e, const std::string& tag, int out) {
     if (result) *result = res;
     return tokens;
   };
-  // A longer prompt `p` on `warm`: it resumes at `at`, and gives a fresh session's tokens and state.
+  // A longer prompt `p` on `warm`: it resumes at `at`, and gives the tokens and the state (the checkpoint of
+  // `state_at` tokens) of a fresh session asked the same, under the same boundaries (`ckps`; none: one at n - 1,
+  // kept).
   auto longer = [&](Session& warm, const std::vector<int32_t>& p, int at, const std::string& what,
-                    const Media* m = nullptr) {
+                    const Media* m = nullptr, std::vector<int32_t> ckps = {}) {
     const int n = int(p.size());
+    const int keep = ckps.empty() ? n - 1 : -1, state_at = ckps.empty() ? n - 1 : n;
+    if (ckps.empty()) ckps = {n - 1};
     GenerateResult res;
-    const auto got = ask(warm, p, out, {n - 1}, n - 1, m, &res);
+    const auto got = ask(warm, p, out, ckps, keep, m, &res);
     auto cold = session();
-    const auto want = ask(*cold, p, out, {n - 1}, n - 1, m);
+    const auto want = ask(*cold, p, out, ckps, keep, m);
     const auto* spans = m ? &m->spans : nullptr;
     check(res.usage.reused_tokens == at && same_tokens(got, want) &&
-              checkpoint_bytes(warm, p, n - 1, spans) == checkpoint_bytes(*cold, p, n - 1, spans),
+              checkpoint_bytes(warm, p, state_at, spans) == checkpoint_bytes(*cold, p, state_at, spans),
           what + ": " + std::to_string(n) + " tokens resume at " + std::to_string(at) + " and give a fresh prefill's "
               "tokens and state (" + res.reuse + ", " + std::to_string(res.usage.reused_tokens) + " reused, " + tag +
               ")");
   };
 
-  for (const int reply : {2, 230}) {
-    const std::string what = "a round tail after a " + std::to_string(reply) + "-token reply";
+  const char* const thens[] = {"270 and 86 more", "356 leaving them at 266", "270 continued at 266 and 86 more"};
+  for (const int reply : {2, 230})
+    for (int then = 0; then < 3; ++then) {
+      const std::string what = "a round tail after a " + std::to_string(reply) + "-token reply, " + thens[then];
+      auto warm = session();
+      const auto said = ask(*warm, first(266), reply, {}, -1);
+      std::vector<int32_t> b = first(266);
+      b.push_back(said.at(0) == 30 ? 31 : 30);  // leaves the reply at its first token
+      b.insert(b.end(), whole.begin() + 267, whole.begin() + 270);
+      GenerateResult res;
+      ask(*warm, b, -1, {}, -1, nullptr, &res);
+      check(res.usage.reused_tokens == 266, what + ": 270 tokens a fresh prefill computes [256, 270) of in one "
+                                                   "round's pass keep the 266 (" + res.reuse + ", " + tag + ")");
+      std::vector<int32_t> c = first(266);
+      c.push_back(b[266] == 40 ? 41 : 40);  // leaves b at 266
+      if (then == 0) {
+        c = b;
+      } else if (then == 2) {
+        c.insert(c.end(), whole.begin() + 267, whole.begin() + 270);
+        ask(*warm, c, -1, {}, -1, nullptr, &res);
+        check(res.usage.reused_tokens == 266, what + ": 270 others a fresh prefill computes [256, 270) of in one "
+                                                     "round's pass are continued at 266 (" + res.reuse + ", " + tag +
+                                                     ")");
+      }
+      c.insert(c.end(), whole.begin() + int(c.size()), whole.begin() + 356);
+      longer(*warm, c, 256, what);
+    }
+  {
+    // A boundary's checkpoint at 280, then 420 tokens leaving it at 285: a fresh prefill's last pass [384, 420) is
+    // longer than a round's rows, so the passes from 280 end with one too: [280, 403), [403, 420).
     auto warm = session();
-    const auto said = ask(*warm, first(266), reply, {}, -1);
-    std::vector<int32_t> b = first(266);
-    b.push_back(said.at(0) == 30 ? 31 : 30);  // leaves the reply at its first token
-    b.insert(b.end(), whole.begin() + 267, whole.begin() + 270);
+    ask(*warm, first(300), -1, {280}, -1);
+    std::vector<int32_t> p = first(285);
+    p.push_back(whole[285] == 50 ? 51 : 50);
+    p.insert(p.end(), whole.begin() + 286, whole.begin() + 420);
+    std::vector<int> passes;
     GenerateResult res;
-    ask(*warm, b, -1, {}, -1, nullptr, &res);
-    check(res.usage.reused_tokens == 266, what + ": 270 tokens a fresh prefill computes [256, 270) of in one round's "
-                                                 "pass keep the 266 (" + res.reuse + ", " + tag + ")");
-    std::vector<int32_t> c = b;
-    c.insert(c.end(), whole.begin() + 270, whole.begin() + 356);
-    longer(*warm, c, 256, what);
+    const auto got = ask(*warm, p, out, {420}, -1, nullptr, &res, &passes);
+    auto cold = session();
+    const auto want = ask(*cold, p, out, {420}, -1);
+    check(res.usage.reused_tokens == 280 && passes == std::vector<int>{280, 403, 420} && same_tokens(got, want) &&
+              checkpoint_bytes(*warm, p, 420) == checkpoint_bytes(*cold, p, 420),
+          "a restart at 280 for 420 tokens ends in a pass longer than a round's rows, as a fresh prefill does, and gives "
+          "its tokens and state (" + res.reuse + ", " + tag + ")");
   }
   {
     SnapshotStore stored(64ull << 20, 64ull << 10);
@@ -1350,15 +1390,14 @@ void test_round_tails(Engine& e, const std::string& tag, int out) {
   }
   {
     auto cut = session(), plain = session();
-    ask(*cut, first(138), -1, {}, -1);
-    ask(*plain, first(138), -1, {}, -1);
-    GenerateResult with, without;
-    ask(*cut, first(142), out, {64, 142}, -1, nullptr, &with);
-    const auto got = ask(*plain, first(142), out, {}, -1, nullptr, &without);
+    ask(*cut, first(394), -1, {}, -1);
+    ask(*plain, first(394), -1, {}, -1);
+    longer(*cut, first(398), 0, "a round tail [384, 394), then a boundary at 320", nullptr, {320, 398});
+    GenerateResult without;
+    const auto got = ask(*plain, first(398), out, {}, -1, nullptr, &without);
     auto cold = session();
-    check(with.usage.reused_tokens == 128 && without.usage.reused_tokens == 138 &&
-              same_tokens(got, ask(*cold, first(142), out, {}, -1)),
-          "142 tokens with a boundary at 64 resume at 128, without it continue at 138 (" + with.reuse + "; " +
+    check(without.usage.reused_tokens == 394 && same_tokens(got, ask(*cold, first(398), out, {}, -1)),
+          "398 tokens without that boundary continue at 394, as a fresh prefill computes [384, 398) (" +
               without.reuse + ", " + tag + ")");
   }
   {
