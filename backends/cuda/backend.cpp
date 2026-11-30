@@ -677,6 +677,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("moe_w4a4_fast", &KernelOptions::moe_w4a4_fast),
       kernel_flag_opt("prefill_proj_fuse", &KernelOptions::prefill_proj_fuse),
       kernel_flag_opt("attn_rb_stage", &KernelOptions::attn_rb_stage),
+      kernel_flag_opt("attn_kv_prefetch", &KernelOptions::attn_kv_prefetch),
       {"warm",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->kernels.warm, err)) return false;
