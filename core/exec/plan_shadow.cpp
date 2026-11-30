@@ -61,6 +61,7 @@ nlohmann::ordered_json forecast_json(const plan::Forecast& f) {
   j["layout"] = {{"fits", f.layout.fits},       {"device_positions", f.layout.device_positions},
                  {"strata_from", f.layout.strata_from}, {"hosted_copies", f.layout.hosted},
                  {"copies", f.layout.copies},   {"room_delta", f.layout.room_delta}};
+  if (f.layout.refused) j["layout"]["refused"] = true;
   if (!f.feasible) return j;
   j["round_ms"] = f.round_ms;
   j["ms_per_token"] = f.ms_per_token;
@@ -245,6 +246,8 @@ bool PlanShadow::init(const LoadState& s) {
   for (const plan::Candidate& c : candidates_) {
     const int layout_path = c.prefill_path == plan::kHybrid ? plan::kMapped : c.prefill_path;
     layouts_.push_back(layout_of({layout_path, c.drafter_freed, c.lent_scratch ? s.prefill_chunk : c.pass_rows}));
+    layouts_.back().refused =
+        s.cpu_split_refused && c.drafter && (c.decode_path == plan::kCpuPath || c.prefill_path == plan::kCpuPath);
   }
   active_ = !candidates_.empty() && layouts_[0].fits;
   if (active_ && s.verbose) log::info("flyx: plan chooser (shadow): %s", layouts_text().c_str());

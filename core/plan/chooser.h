@@ -53,6 +53,8 @@ struct Layout {
   bool fits = false;
   int ctx = 0, device_positions = 0, strata_from = 0, copies = 0, hosted = 0;
   int64_t room_delta = 0;  // its sessions' device room less the loaded plan's (bytes)
+  // The load's own rule refuses it: beside a drafter the CPU path keeps plain decoding's split, which did not fit here.
+  bool refused = false;
 };
 
 // The model and its offload: MoE layer visits a token, experts a visit routes, the mean bytes of one expert (gate, up

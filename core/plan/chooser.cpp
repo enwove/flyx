@@ -298,6 +298,10 @@ std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o,
       f.why = "its session does not fit at this context";
       continue;
     }
+    if (l.refused) {
+      f.why = "beside the drafter the CPU path keeps plain decoding's split, which does not fit here";
+      continue;
+    }
     if (c.decode_path == kHybrid && hybrid_ratio(in.rates, c.rounds) <= 0) {
       f.why = "the hybrid pairs with no CPU kernel under these rounds";
       continue;

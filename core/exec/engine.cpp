@@ -1553,6 +1553,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     ps.max_ctx = opt_.max_ctx;
     ps.resident_experts = resident_experts;
     ps.has_drafter = model_->drafters() > 0 && opt_.speculative;
+    ps.cpu_split_refused = cold_path_mapped;
     ps.calibration_file = opt_.plan_calibration;
     ps.verbose = opt_.verbose;
     ps.estimate = [&](const std::string& extra, bool plain, flyx_load_estimate* out) {

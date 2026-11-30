@@ -196,7 +196,7 @@ def forecast_one(inp, c_given, o, req, cand, layout, ran_layout):
                         o["cold_pairs"], 0)
         if p["cold"] > 0:
             c["cpu_eff"] = c["cpu_eff"] * p["cold"] / o["cpu_ms"]
-    if not layout["fits"] or o["round_ms"] <= 0:
+    if not layout["fits"] or layout.get("refused") or o["round_ms"] <= 0:
         return None
     g_obs = max(0.0, o["round_ms"] - path_ms(inp, c, o, ran_layout))
     g_obs_layout = gpu_at(c, ran_layout, o["length"], o["rows"])
@@ -300,7 +300,7 @@ def runs_of(files):
 def layout_of(fc):
     l = fc["layout"]
     return {"fits": l["fits"], "device_positions": l["device_positions"], "strata_from": l["strata_from"],
-            "hosted": l["hosted_copies"], "copies": l["copies"]}
+            "hosted": l["hosted_copies"], "copies": l["copies"], "refused": l.get("refused", False)}
 
 
 def ran_layout(run):

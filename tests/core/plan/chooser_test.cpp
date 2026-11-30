@@ -120,6 +120,14 @@ void layout_decides() {
   const int c = plan::choose(&f, 0, 0.05, 0.0);
   check(c != 1, "the CPU path throughout fails the TTFT guardrail");
   check(f[1].why.find("guardrail") != std::string::npos, "... and says so");
+  // Where the load gave the CPU path up beside the drafter (its split rule), its candidates with the drafter are
+  // forecast as refused, never chosen.
+  std::vector<plan::Layout> refused = ls;
+  refused[1].refused = refused[2].refused = true;
+  auto r = plan::forecast(in, o, req, cs, refused);
+  check(!r[1].feasible && !r[2].feasible && r[1].why.find("plain decoding's split") != std::string::npos &&
+            plan::choose(&r, 0, 1.0, 0.0) == 0,
+        "the CPU path the load refused beside the drafter is never chosen");
 
   // At 4K nothing is hosted and the rows before the switch are on the device: mapped's cold reads are the round.
   plan::Observed s = o;

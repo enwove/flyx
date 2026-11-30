@@ -69,6 +69,7 @@ class PlanShadow {
     uint64_t free_vram = 0, total_vram = 0, device_reserve = 0;
     int prefill_chunk = 1024, prefill_align = 1, max_ctx = 0, resident_experts = -1;
     bool has_drafter = false, prefill_pinned = false;
+    bool cpu_split_refused = false;  // the load gave the CPU path up beside the drafter (plain decoding's split)
     Estimate estimate;
     std::string calibration_file;  // "" none
     int verbose = 0;
