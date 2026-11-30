@@ -240,7 +240,7 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4(const float* __restric
   }
 }
 
-// The same rounding from bf16 rows (the SwiGLU rows of the gate|up GEMM) whose largest |value| per row is given
+// The same rounding from bf16 rows (the activated rows of the gate|up GEMM) whose largest |value| per row is given
 // (one read of the row) or not (a bf16 gate|up GEMM's: found first); its codes are k_quant_rows_nvfp4's on the rows
 // as float32.
 __global__ void __launch_bounds__(128) k_quant_rows_nvfp4_bf16(const bf16* __restrict__ x, int ldx, int K,

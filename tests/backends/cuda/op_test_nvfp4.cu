@@ -147,7 +147,7 @@ void test_gemm_w4a4(int M, int N, int K) {
     std::printf("  %-4s %-48s\n", same_ref ? "ok" : "FAIL", "activations: the reference's values (round_nvfp4)");
     if (!same_ref) ++g_fail;
   }
-  {  // from bf16 rows with their largest |value| given (the SwiGLU rows): the codes the float32 path gives them
+  {  // from bf16 rows with their largest |value| given (the activated rows): the codes the float32 path gives them
     std::vector<uint16_t> xb(xf.size());
     std::vector<float> xbf(xf.size()), amax(M, 0.f);
     for (size_t i = 0; i < xf.size(); ++i) {

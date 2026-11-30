@@ -194,8 +194,8 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
   rmsnorm(x, H, n.w, n.offset, n.eps, h, H, R, H, L.st);
   gemm(h, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
   swiglu(proj, ld_proj, I, act, ld_act, R, L.st, f.act);
-  // The fused gate|up GEMM keeps the SwiGLU rows in bf16 (gemm_glu_staged); a down projection of NVFP4 inputs rounds
-  // them from those rows (gemm_on_glu), whatever the gate|up weights are.
+  // The fused gate|up GEMM keeps the activated rows (act(g) u) in bf16 (gemm_glu_staged); a down projection of NVFP4
+  // inputs rounds them from those rows (gemm_on_glu), whatever the gate|up weights are.
   if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && prefill_rows_bf16(L, f.w_down.q, I))
     round_rows_bf16(act, ld_act, I, R, L.st);
   if (add16) {  // h, H wide, is free past the gate|up GEMM

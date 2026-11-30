@@ -164,7 +164,7 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
       s->q4_inv = cfp.take<float>(size_t(rows), 256);
     }
     if (need_glu || f32_rows) {
-      // SwiGLU rows (gemm_glu_staged), I <= k_max
+      // the activated rows (gemm_glu_staged), I <= k_max
       s->glu_cap = s->abuf_cap;
       s->glu = cfp.take<bf16>(s->glu_cap, 256);
     }

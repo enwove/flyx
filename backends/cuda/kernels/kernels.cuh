@@ -260,12 +260,12 @@ struct Scratch {
   // The prefill rows in NVFP4 (gemm_w4a4): codes [rows][K/2], block scales [rows][K/16], row factors [rows].
   uint8_t *q4 = nullptr, *q4_scale = nullptr;
   float* q4_inv = nullptr;
-  // The SwiGLU output of gemm_glu_staged [rows][I], the input of gemm_on_glu (abuf holds the GEMM's input then).
+  // The activated rows of gemm_glu_staged [rows][I], the input of gemm_on_glu (abuf holds the GEMM's input then).
   bf16* glu = nullptr;
   size_t glu_cap = 0;
   // With NVFP4 inputs (scratch_*'s f32_rows; KernelOptions::prefill_fp4): a prefill pass's rows in float32, where
   // fused producers leave them (split_out), abuf_cap values, which the W4A4 kernels round once; and
-  // each SwiGLU row's largest |value| [rows], which the W4A4 gate|up GEMM leaves beside its bf16 rows in glu.
+  // each activated row's largest |value| [rows], which the W4A4 gate|up GEMM leaves beside its bf16 rows in glu.
   float* af32 = nullptr;
   float* glu_amax = nullptr;
   // Whether the last gemm_glu_staged ran W4A4 (glu_amax holds its rows' maxima; host state of the launches).
@@ -1865,12 +1865,12 @@ void gemm_on_glu(const bf16* W, const uint8_t* Q, const uint8_t* S, const float*
 // Whether this build has it and the device runs it (compute capability 12.0).
 bool gemm_w4a4_supported();
 // Whether a prefill pass's GEMM of K on NVFP4 weights Q takes NVFP4 inputs from rows a fused producer left in the
-// scratch, and so writes bf16 rows where it can (gemm_staged_bf16, gemm_glu_staged's SwiGLU rows).
+// scratch, and so writes bf16 rows where it can (gemm_staged_bf16, gemm_glu_staged's activated rows).
 bool prefill_rows_bf16(const Launch& L, const uint8_t* Q, int K);
 // float32 rows x [M][ldx] (K % 128 == 0) -> NVFP4, one rounding: q [M][K/2], block scales s [M][K/16], inv [M] =
 // 1 / g (device.cuh: kNvfp4RowRange, nvfp4_block_scale, e2m1_nearest).
 void quantize_rows_nvfp4(const float* x, int ldx, int M, int K, uint8_t* q, uint8_t* s, float* inv, cudaStream_t st);
-// The same from bf16 rows whose largest |value| per row is amax [M] (the SwiGLU rows gemm_w4a4 leaves: one read), or
+// The same from bf16 rows whose largest |value| per row is amax [M] (the activated rows gemm_w4a4 leaves: one read), or
 // found where amax is null: the codes quantize_rows_nvfp4 gives on the rows as float32.
 void quantize_rows_nvfp4_bf16(const bf16* x, int ldx, int M, int K, const float* amax, uint8_t* q, uint8_t* s,
                               float* inv, cudaStream_t st);
