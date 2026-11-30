@@ -41,6 +41,10 @@ struct DevParams {
   int last_slot;     // slot the last round started from
   int start;         // position at the start of the last round
   int noop;          // the last launched round did nothing (already stopped)
+  // The last round's fold of its gated delta nets' state and windows to its accepted rows is pending (a round of up
+  // to FLYX_MAX_ROWS rows; a wider one's commit folds them): its commit left it to what reads them next (kSlotFolded:
+  // a round's kernels of each layer; fold_pending), which folds it first.
+  int fold;
   unsigned long long seq_no;
   int rope_delta;    // scalar MRoPE offset for decode / text turns after multimodal prefill
   int oracle_len;
@@ -76,11 +80,17 @@ static_assert(kRing > FLYX_MAX_IN_FLIGHT, "a round in flight writes an entry not
 
 // Which recurrent-state slot a kernel uses.  kSlotNext: the slot the round in
 // progress commits into (only for rounds that always accept all their rows).
-enum SlotSel : int { kSlotCur = 0, kSlotLast = 1, kSlotAfterLast = 2, kSlotNext = 3 };
+// kSlotFolded: kSlotCur's, a round's gated delta net reading the state or window
+// there folding the last round's pending fold (P->fold) into it first: the
+// window that round started from (kSlotLast) and its accepted rows' inputs from
+// its replay slot, the steps the commit's (gdn_fold_layers), stored where it
+// stores them.
+enum SlotSel : int { kSlotCur = 0, kSlotLast = 1, kSlotAfterLast = 2, kSlotNext = 3, kSlotFolded = 4 };
 // When a round-path kernel does nothing: never; when P->noop (commit after a
 // stopped round); when P->stopped (the pass of a round that will be a no-op:
-// it must not write a ring slot the rewind window still holds).
-enum SkipWhen : int { kSkipNever = 0, kSkipIfNoop = 1, kSkipIfStopped = 2 };
+// it must not write a ring slot the rewind window still holds); when no fold
+// is pending (!P->fold: the last round's fold, fold_pending).
+enum SkipWhen : int { kSkipNever = 0, kSkipIfNoop = 1, kSkipIfStopped = 2, kSkipUnlessFold = 3 };
 // Where a kernel takes its base position from.
 enum PosSel : int { kPosPosition = 0, kPosStart = 1 };
 
@@ -1764,6 +1774,8 @@ struct GdnBufs {
 // copies the rows to bufs.mixed for a later fold.
 // win_out_sel >= 0: write the advanced window to that slot (win_sel itself in
 // prefill; kSlotNext in plain decoding), not if skip (a SkipWhen) says so.
+// win_sel kSlotFolded (a round's): the last round's pending fold of the window first (folds_first, k_gdn_conv_fold's
+// copy into kSlotCur), a round that is a no-op (P->stopped) too.
 // win: [4][ck-1][C].
 // snap_sel >= 0: the window before row snap_row (0 <= snap_row <= rows) also goes to that slot.
 void gdn_conv(const float* mixed, int ld_mixed, const float* conv_w, float* win, size_t win_stride, int win_sel,
@@ -1781,13 +1793,15 @@ void gdn_prep(GdnBufs bufs, int bufs_sel, const bf16* b, const bf16* a, int ld_b
               const float* dt_bias, const DevParams* P, int rows, cudaStream_t st);  // bf16 rows (gdn_conv's)
 // Recurrence over rows.  S: [4][nv][dv][dk].  Reads slot in_sel, writes slot out_sel (skip if < 0).
 // out [rows, nv*dv] may be null (fold).  rows = rows_dev ? *rows_dev + 1 : rows.
-// skip: a SkipWhen (true = kSkipIfNoop).
+// skip: a SkipWhen (true = kSkipIfNoop).  in_sel kSlotFolded (a round's): the last round's pending fold of the state
+// first (folds_first: the commit's steps over its accepted rows, the state stored in kSlotCur), whatever skip says.
 void gdn_recur(float* S, size_t s_stride, int in_sel, int out_sel, GdnBufs bufs, int bufs_sel, const DevParams* P,
                float* out, int rows, const int* rows_dev, int skip, cudaStream_t st);
 // A tree round's recurrence: row r from its parent's state, every row's arithmetic gdn_recur's (where a row's parent
-// is not the row before it, the slot's state again and the parent's path replayed); no state written.  False: shapes
-// it does not take (gdn_recur's lanes kernel's: key dims 16 to 128, an aligned state; up to 16 rows).
-bool gdn_recur_tree(const float* S, size_t s_stride, int in_sel, GdnBufs bufs, int bufs_sel, const DevParams* P,
+// is not the row before it, the slot's state again and the parent's path replayed); no state written, but for
+// in_sel kSlotFolded's pending fold (gdn_recur's).  False: shapes it does not take (gdn_recur's lanes kernel's: key
+// dims 16 to 128, an aligned state; up to 16 rows).
+bool gdn_recur_tree(float* S, size_t s_stride, int in_sel, GdnBufs bufs, int bufs_sel, const DevParams* P,
                     float* out, int rows, const TreeRows* tree, cudaStream_t st);
 // Prefill: the recurrence over `rows` rows in chunks of gdn_chunk_align()
 // positions aligned to absolute positions (pos0: the position of row 0), on
@@ -1811,22 +1825,24 @@ bool gdn_chunk_takes(const GdnDims& d);
 bool gdn_chunk_device();
 // The rows a prefill set needs at least, so that the intermediates fit for every pass (Qwen3.5 shapes).
 int gdn_chunk_rows();
-// Window after `rows` (or *rows_dev + 1) rows of bufs.mixed: slot in_sel -> slot out_sel.
+// Window after `rows` (or *rows_dev + 1) rows of bufs.mixed: slot in_sel -> slot out_sel, unless skip (a SkipWhen).
 void gdn_conv_fold(float* win, size_t win_stride, int in_sel, int out_sel, GdnBufs bufs, int bufs_sel,
-                   const DevParams* P, int rows, const int* rows_dev, bool skip_if_noop, cudaStream_t st);
-// A round's commit for every gated delta net of a sequence in two launches, not two a layer: gdn_recur (no output,
-// kSkipIfNoop) and gdn_conv_fold (skip if noop) of each, the same arithmetic, with each layer's state, window and
-// replay buffers from `layers` (device memory, n of them, alike: the same dims, slot strides and rows) and bufs' dims
-// and slot stride. False (nothing launched): key dims the lanes kernels do not take.
+                   const DevParams* P, int rows, const int* rows_dev, int skip, cudaStream_t st);
+// A round's fold of every gated delta net of a sequence in two launches, not two a layer (a wide round's commit,
+// kSkipIfNoop; fold_pending: the last round's, kSkipUnlessFold): gdn_recur (no output) and gdn_conv_fold of each, the
+// same arithmetic, with each layer's state, window and replay buffers from `layers` (device memory, n of them, alike:
+// the same dims, slot strides and rows) and bufs' dims and slot stride; skip a SkipWhen. False (nothing launched): key
+// dims the lanes kernels do not take.
 struct GdnLayer {
   float* S;
   float* win;
   float* replay;
 };
 bool gdn_fold_layers(const GdnLayer* layers, int n, size_t s_stride, size_t w_stride, GdnBufs bufs, int in_sel,
-                     int out_sel, int bufs_sel, const DevParams* P, const int* rows_dev, cudaStream_t st);
+                     int out_sel, int bufs_sel, const DevParams* P, const int* rows_dev, int skip, cudaStream_t st);
 // After a tree round's accept: its replay rows (slot kSlotLast) of the accepted path to rows 0 .. n_taken, for the
-// commit and rewinds.  layers non-null: all n of them (bufs: their dims and strides), else bufs' own.
+// fold its commit leaves pending and rewinds.  layers non-null: all n of them (bufs: their dims and strides), else
+// bufs' own.
 void gdn_compact(const GdnLayer* layers, int n, GdnBufs bufs, const DevParams* P, const TreeRows* tree,
                  cudaStream_t st);
 // y = rmsnorm(o per head, w) * silu(z)   (o: [rows, nv*dv])
@@ -1835,7 +1851,8 @@ void gdn_gated_norm(const float* o, const float* z, int ld_z, const float* w, fl
 // A round's whole mixer between the two projections in one kernel (rows <=
 // 16): gdn_conv, gdn_prep, gdn_recur with outputs and gdn_gated_norm on the
 // proj rows [mixed | z | b | a], with the same bits.  Reads window, state and
-// buffers of slot kSlotCur; next_sel >= 0 (plain decoding, one row): writes the
+// buffers of slot kSlotFolded (the last round's pending fold first, as gdn_conv's and gdn_recur's);
+// next_sel >= 0 (plain decoding, one row): writes the
 // advanced window and state to that slot unless P->stopped.  y null: the
 // output goes to the split buffer (for gemm_presplit; q8: in 8 bits, for block
 // weights that take 8-bit inputs).  false: shapes it does not take (then
@@ -1982,10 +1999,12 @@ void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, doub
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, kv16* dK, kv16* dV,
                   size_t layer_stride, cudaStream_t st, int ring = 0);
 // Compare drafts with choices, advance P, write the ring entry.  With a
-// penalty in G the tokens emitted are counted in `reply`.
+// penalty in G the tokens emitted are counted in `reply`.  P->fold: `fold`
+// (the commit leaves the gated delta nets' fold pending) where the round
+// accepts, 0 where it is a no-op.
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob = nullptr,
-            const float* draft_margin = nullptr);
+            const float* draft_margin = nullptr, bool fold = false);
 // A round's accept by ops::accept_tree: the rows of a tree (tree non-null; writes tree->taken), else a chain; with
 // the request's relaxed rules when logits and stats (row_stats) are given, else exact matching.  The same ring entry
 // and position bookkeeping as accept().  ld 0: logits holds each draft's logit in its parent's row (child_logits: a
@@ -1995,7 +2014,7 @@ void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice,
 void accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
                  flyx_round_result* ring, Reply reply, TreeRows* tree, const float* logits, int ld,
                  const float* stats, cudaStream_t st, const float* draft_prob = nullptr,
-                 const float* draft_margin = nullptr);
+                 const float* draft_margin = nullptr, bool fold = false);
 // Each row's distribution for the relaxed acceptance rules: stats[3 r ..] = {max logit, Z, entropy} (k_row_stats);
 // nothing when the request has none.
 void row_stats(const float* logits, int ld, int V, int rows, const DevGen* G, float* stats, cudaStream_t st);

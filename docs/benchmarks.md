@@ -489,14 +489,15 @@ tok/s at T = 0, a round in another container), the chains drafted in lockstep, t
 of eight sessions the engine times at load (the target's rows at the first and the last row of each tile of 16, of plain
 decoding and lookup rounds of 3 and 7 drafts, beside a chain of 5 at 16 rows; the chains of 1, 3, 5 and 7 on every
 session, a lockstep step and a session's step fitted to them); each session's GDN mixer (where every session's rows fit
-`gdn_round`: 8 at most, the layer without adapters) and attention, each lockstep draft step's own kernels and the
-sampling of the sessions that sample, one launch for all the sessions (`seq_batch`), the head over all the batch's rows
-at once (the certified head, greedy and sampled from the top k as the server's default 20 with top-p 1: an e4m3 screen
-of the vocabulary, each sampled row's key from the exact scores of the columns leading its 40 best warps of lower
-bounds, the columns that may reach some row's key scored exactly, about 3% of the vocabulary for a batch of 48 to 64
-rows, and each sampled row's certificate; a sampled row's top-k from a list of its largest logits), the GEMMs of 17..64
-rows on the bf16 rows their fused producers write where they have them. Its bf16 GEMMs of rounds take their inputs
-rounded once to bf16 (against three bf16 parts: KL 0.00010, GSM8K 95.22% against 95.15%,
+`gdn_round`: 8 at most, the layer without adapters; its blocks fold the state and window to the session's last round's
+accepted rows first, the fold that round's commit leaves pending) and attention, each lockstep draft step's own kernels
+and the sampling of the sessions that sample, one launch for all the sessions (`seq_batch`), the head over all the
+batch's rows at once (the certified head, greedy and sampled from the top k as the server's default 20 with top-p 1: an
+e4m3 screen of the vocabulary, each sampled row's key from the exact scores of the columns leading its 40 best warps of
+lower bounds, the columns that may reach some row's key scored exactly, about 3% of the vocabulary for a batch of 48 to
+64 rows, and each sampled row's certificate; a sampled row's top-k from a list of its largest logits), the GEMMs of
+17..64 rows on the bf16 rows their fused producers write where they have them. Its bf16 GEMMs of rounds take their
+inputs rounded once to bf16 (against three bf16 parts: KL 0.00010, GSM8K 95.22% against 95.15%,
 [numerics](design/numerics.md)), its head three bf16 parts at every row count; most of its GEMMs of 5120 columns split a
 column tile's chunks among four blocks at 9..16 rows (the mlp down from 5 rows: 1365 GB/s at 16), its GEMMs of 17..64
 rows read each span of weights once for every tile of 16 rows, their 16 chunks of K four at a time (the gate|up's two),

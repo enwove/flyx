@@ -85,7 +85,11 @@ extern "C" {
  * the oldest before it launches another. */
 #define FLYX_MAX_IN_FLIGHT 2
 /* Recurrent-state slots per sequence (> FLYX_MAX_IN_FLIGHT): round r starts
- * from slot flyx_round_slot(r) and its commit writes the next one, so two
+ * from slot flyx_round_slot(r) and its accepted state is in the next one
+ * before anything reads it: its commit folds it there, or leaves the fold to
+ * what reads the state next, which folds it first (the CUDA backend's gated
+ * delta nets after a round of up to FLYX_MAX_ROWS rows: the next round's
+ * kernels, a prefill pass, a checkpoint or a rewind to the position).  So two
  * rounds can stay in flight without overwriting the oldest in-flight round's
  * start state, and rewind() reaches back FLYX_ROUND_SLOTS - 1 rounds. */
 #define FLYX_ROUND_SLOTS 3
@@ -303,8 +307,9 @@ typedef enum {
 } flyx_state_kind;
 
 /* Per-sequence state.  Positional state (KV, RING) is rewritten after a
- * rollback; recurrent state (GDN, SHORTCONV) is folded to the accepted rows at
- * commit, rewound inside the last rounds and kept in checkpoints. */
+ * rollback; recurrent state (GDN, SHORTCONV) is folded to the accepted rows
+ * before anything reads it (at commit, or as FLYX_ROUND_SLOTS says), rewound
+ * inside the last rounds and kept in checkpoints. */
 typedef struct {
   int32_t kind;                        /* flyx_state_kind */
   int32_t draft;                       /* only drafting reads it, so it never changes the output */
@@ -926,7 +931,8 @@ typedef enum {
   FLYX_NODE_CONTEXT,     /* drafter `block` takes the pass's rows (a round's: the accepted ones) as context; DV's
                              * (ABI 42): its canvas pass in a round, starting its canvas over in a prefill */
   FLYX_NODE_ACCEPT,      /* compare drafts with the target's choices, advance, emit */
-  FLYX_NODE_COMMIT,      /* fold recurrent state to the accepted rows */
+  FLYX_NODE_COMMIT,      /* fold recurrent state to the accepted rows (or leave the fold to what reads the state
+                             * next, as FLYX_ROUND_SLOTS says) */
   FLYX_NODE_GIVEN,       /* the launch's drafts (gen.drafts) are the round's arg0 drafts; no drafter runs (block -1);
                              * arg1 = FLYX_GIVEN_TREE: they form a tree (gen.parents) */
   /* Depth-residual bank and looped-pass control nodes (ABI 45, pass-local scratch):

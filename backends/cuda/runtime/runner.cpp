@@ -307,6 +307,7 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
   s->snap_pos = -1;
   sync_stream(s);  // nothing in flight reads P or the staging
   s->forget_hot();  // positions from here on may be written again
+  s->fold_unread = false;  // P->fold 0: what the caller put in the round slot is the state
   DevParams& p = *s->params_host;
   p = DevParams{};
   p.position = position;
@@ -520,6 +521,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   return guarded([&] {
     check_idle(s);  // also guarantees the staging buffer is free
     if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
+    fold_pending(s);  // the pass goes on from the state at the position
     if (sample) set_gen(s, sample);
     // Borrow the model's prefill buffers (or this plan's temporary loan buffers) for this pass.
     auto* m = const_cast<flyx_bmodel*>(s->m);
@@ -2126,6 +2128,7 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true,
                         bool launch = true) {
   s->snap_pos = -1;  // rounds write the round slots
+  s->fold_unread = true;  // its commit may leave the gated delta nets' fold pending
   return guarded([&] {
     if (s->m->offload) {
       if (take_cold) s->m->offload->take_cold_error(s);
@@ -2466,6 +2469,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       const int strata = s->strata_phase(seq_rows);
       if (s->has_page_exact(strata, seq_rows)) any_page_exact = true;
       s->snap_pos = -1;  // rounds write the round slots
+      s->fold_unread = true;  // its commit may leave the gated delta nets' fold pending
       set_gen(s, gens[idx]);
       set_drafts(s, gens[idx]);
       const bool allow_shared = (strata == kStrataAll) && s->uses_shared_prefill() && !prefill_claimed;
@@ -2717,6 +2721,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
       return 1;
     }
     if (pos == s->position) {
+      fold_pending(s);  // the state at the position
       s->prev_pos3d_at = -1;
       set_params(s, pos, anchor, s->round);
       return 1;
@@ -2738,7 +2743,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
         gdn_recur(g.S, g.s_stride, kSlotExplicit + sl, kSlotExplicit + to, g.replay, kSlotExplicit + rsl, s->P, nullptr,
                   rows, nullptr, false, s->st);
         gdn_conv_fold(g.win, g.w_stride, kSlotExplicit + sl, kSlotExplicit + to, g.replay, kSlotExplicit + rsl, s->P,
-                      rows, nullptr, false, s->st);
+                      rows, nullptr, kSkipNever, s->st);
       }
       if (!s->sconv.empty()) {
         if (s->sconv_alike) {
@@ -2778,6 +2783,7 @@ int checkpoint(flyx_seq* s, int32_t c) {
   return guarded([&] {
     check_idle(s);
     ensure_checkpoint_slot(s, c);
+    fold_pending(s);  // the state at the position
     const bool snap = s->snap_pos >= 0;
     const int pos = snap ? s->snap_pos : s->position;
     const int sl = snap ? s->snap_slot : flyx_round_slot(s->round);

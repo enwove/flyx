@@ -1375,6 +1375,377 @@ void rewind_prefill_rewind(const std::string& model, const std::string& backend,
         "rewind clamps round slot rows so prefill + second rewind past the cut refuses stale GDN replay");
 }
 
+// The gated delta nets' fold a round with drafts leaves pending (numerics.md P: the CUDA backend folds it in the next
+// round's kernels, else before what reads the state outside a round), every place a fold may be taken, through the
+// backend's calls, every token plain decoding's: rounds of every kind switching round by round (the drafters' chains
+// and trees, plain rounds, lookup rounds of given drafts, past 16 rows with CUDA's wide rows), alone and in rounds of
+// two sessions, in strata sessions too; a round its limit stops with the next one in flight (a no-op round, which
+// folds it), then the next turn's prefill; a checkpoint right after a chain round, restored after more rounds; rewinds
+// right after a chain round to the position and into the round; the next turn's prefill right after a chain round; a
+// session freed with a fold pending, another made after it; the next turn's prefill, a checkpoint restored and a
+// rewind to the position right after a chain round, alone and in sessions whose every round is a round of two, byte
+// for byte a session's alike without them.
+void pending_folds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  const bool cuda = backend == "cuda";
+  auto plain = make(model, backend, false);
+  // Every drafter's chains, plain rounds and lookup rounds (CUDA's wide ones past 16 rows); the block drafter's chains
+  // and trees.
+  auto all = make(model, backend, true, "all", false, cuda ? "wide=1" : "", true, 512, -1);
+  auto trees = make(model, backend, true, g_block, false, "", false, 512, -1, true);
+  auto other = prompt;
+  other[0] = (other[0] + 7) % 300;
+  Session ref(plain.get()), ref2(plain.get());
+  if (!init_checked(ref) || !init_checked(ref2)) return;
+  const std::vector<int32_t> want = gen(ref, prompt, 240).tokens, want2 = gen(ref2, other, 240).tokens;
+  // The drafts: plain decoding's continuation, a wrong one every 7 positions (rounds accept runs of every length).
+  auto oracle_of = [](const std::vector<int32_t>& p, const std::vector<int32_t>& w) {
+    std::vector<int32_t> o = p;
+    o.insert(o.end(), w.begin(), w.end());
+    for (size_t i = p.size() + 3; i < o.size(); i += 7) o[i] = (o[i] + 1) % 300;
+    return o;
+  };
+  const std::vector<int32_t> oracle = oracle_of(prompt, want);
+  struct Plans {
+    size_t plain = SIZE_MAX, narrow = SIZE_MAX, wide = SIZE_MAX;  // plain decoding, the narrowest and widest chains
+    std::vector<size_t> trees;
+  };
+  auto plans_of = [](const Engine* e) {
+    Plans p;
+    for (size_t i = 0; i < e->widths().size(); ++i) {
+      const int w = e->widths()[i];
+      if (w == 0) p.plain = i;
+      else if (e->round_trees()[i]) p.trees.push_back(i);
+      else if (w + 1 <= FLYX_MAX_ROWS) {
+        if (p.narrow == SIZE_MAX || w < e->widths()[p.narrow]) p.narrow = i;
+        if (p.wide == SIZE_MAX || w > e->widths()[p.wide]) p.wide = i;
+      }
+    }
+    return p;
+  };
+  const Plans pa = plans_of(all.get()), pt = plans_of(trees.get());
+  if (pa.plain == SIZE_MAX || pa.narrow == SIZE_MAX || pt.narrow == SIZE_MAX) {
+    check(false, "pending folds: the engines' chain and plain rounds");
+    return;
+  }
+  flyx_gen_params greedy{};
+  greedy.top_p = 1.f;
+  // A sequence at the end of its prompt, its tokens so far (the first chosen by its prefill), which must be plain
+  // decoding's (`truth`), its drafts the oracle's.
+  struct Seq {
+    Engine* e;
+    std::unique_ptr<Session> s;
+    const std::vector<int32_t>* truth;
+    size_t prompt;
+    std::vector<int32_t> got;
+    bool ok = true;
+    int folds = 0, most = 0;  // rounds with drafts, and the most rows one accepted (the fold it leaves)
+    int pos() const { return int(prompt + got.size()) - 1; }  // tokens in the state
+    void take(const flyx_round_result& r) {
+      got.insert(got.end(), r.tokens, r.tokens + r.n_tokens);
+      ok = ok && got.size() <= truth->size() && std::equal(got.begin(), got.end(), truth->begin());
+      if (r.n_drafts > 0) ++folds, most = std::max(most, r.n_tokens);
+    }
+  };
+  auto begin = [&](Engine* e, const std::vector<int32_t>& p, const std::vector<int32_t>& truth,
+                   const std::vector<int32_t>& drafts) {
+    Seq q{e, std::make_unique<Session>(e), &truth, p.size(), {}};
+    q.ok = init_checked(*q.s);
+    if (q.ok) q.got = gen(*q.s, p, 1).tokens;  // at the end of the prompt, its first token the next input
+    q.ok = q.ok && q.got.size() == 1 && q.got[0] == truth[0] &&
+           e->api()->set_oracle(q.s->seq(), drafts.data(), int32_t(drafts.size())) == 0;
+    return q;
+  };
+  // A round of plan p, read; given drafts (a lookup plan's): plain decoding's continuation, wrong from `wrong` on.
+  auto round = [&](Seq& q, flyx_plan* p, int given = 0, int wrong = 0) {
+    flyx_gen_params g = greedy;
+    std::vector<int32_t> drafts;
+    if (given > 0) {
+      for (int i = 0; i < given; ++i) {
+        const size_t at = q.got.size() + size_t(i);
+        const int32_t t = at < q.truth->size() ? (*q.truth)[at] : 0;
+        drafts.push_back(i >= wrong ? (t + 1) % 300 : t);
+      }
+      g.drafts = drafts.data();
+      g.n_drafts = given;
+      g.drafts_at = q.pos() + 1;
+    }
+    flyx_round_result r{};
+    q.ok = q.ok && q.e->api()->launch(p, q.s->seq(), &g) == 0 && q.e->api()->read(q.s->seq(), &r) == 0 &&
+           r.n_tokens > 0;
+    if (q.ok) q.take(r);
+  };
+  // The next turn's prefill at the end of what is decoded: its anchor and the n next tokens of plain decoding, the
+  // token after them chosen.
+  auto next_turn = [&](Seq& q, int n) {
+    std::vector<int32_t> t = {q.got.back()};
+    for (int i = 0; i < n; ++i) t.push_back((*q.truth)[q.got.size() + size_t(i)]);
+    flyx_round_result r{};
+    q.ok = q.ok && q.e->api()->prefill(q.e->prefill_plan(), q.s->seq(), t.data(), int32_t(t.size()), &greedy) == 0 &&
+           q.e->api()->read(q.s->seq(), &r) == 0 && r.n_tokens == 1;
+    if (!q.ok) return;
+    q.got.insert(q.got.end(), t.begin() + 1, t.end());
+    q.take(r);
+  };
+  auto room = [&](const Seq& q) { return q.got.size() + FLYX_MAX_WIDE_ROWS < q.truth->size(); };
+
+  // Rounds of every kind on engine e (whose plain decoding gives w and w2), switching round by round: every
+  // drafter's chains, plain rounds and the lookup rounds it takes (past 16 rows with CUDA's wide rows), rounds of two
+  // sessions every few (the other on its own prompt).
+  auto switching = [&](Engine* e, const std::vector<int32_t>& w, const std::vector<int32_t>& w2,
+                       const std::string& label) {
+    const Plans pe = plans_of(e);
+    if (pe.plain == SIZE_MAX || pe.narrow == SIZE_MAX) {
+      check(false, "pending folds" + label + ": the engine's chain and plain rounds");
+      return;
+    }
+    Seq q = begin(e, prompt, w, oracle_of(prompt, w)), b = begin(e, other, w2, oracle_of(other, w2));
+    size_t wide_given = SIZE_MAX, given = SIZE_MAX;
+    for (size_t i = 0; i < e->lookup_widths().size(); ++i) {
+      if (e->lookup_widths()[i] + 1 > FLYX_MAX_ROWS) wide_given = i;
+      else given = i;
+    }
+    int batched = 0, rounds = 0;
+    for (int k = 0; k < 24 && q.ok && b.ok && room(q) && room(b); ++k) {
+      switch (k % 6) {
+        case 0: round(q, e->round_plan(pe.narrow)), ++rounds; break;
+        case 1: round(q, e->round_plan(pe.plain)), ++rounds; break;
+        case 2: round(q, e->round_plan(pe.wide)), ++rounds; break;
+        case 3:
+          if (wide_given != SIZE_MAX)
+            round(q, e->lookup_plan(wide_given), e->lookup_widths()[wide_given], e->lookup_widths()[wide_given] / 2),
+                ++rounds;
+          else if (given != SIZE_MAX)
+            round(q, e->lookup_plan(given), e->lookup_widths()[given], 3), ++rounds;
+          break;
+        case 4: {  // q's chain beside b's, then q's beside b's plain round: within the rows a round holds
+          const auto* api = e->api();
+          const bool both_wide = 2 * e->widths()[pe.wide] + 2 <= e->batch_rows();
+          for (const bool chains : {true, false}) {
+            flyx_plan* plans[2] = {e->round_plan(chains && both_wide ? pe.wide : pe.narrow),
+                                   e->round_plan(chains ? (both_wide ? pe.wide : pe.narrow) : pe.plain)};
+            flyx_seq* seqs[2] = {q.s->seq(), b.s->seq()};
+            const flyx_gen_params* gens[2] = {&greedy, &greedy};
+            flyx_round_result r{}, rb{};
+            const bool ran = api->launch_batch(plans, seqs, gens, 2) == 0 && api->read(seqs[0], &r) == 0 &&
+                             api->read(seqs[1], &rb) == 0;
+            if (!ran) std::printf("  pending folds%s, a round of two sessions: %s\n", label.c_str(), api->last_error());
+            q.ok = q.ok && ran;
+            b.ok = b.ok && ran;
+            if (ran) q.take(r), b.take(rb), ++batched, ++rounds;
+          }
+          break;
+        }
+        default:
+          if (given != SIZE_MAX) round(q, e->lookup_plan(given), e->lookup_widths()[given], 5), ++rounds;
+          break;
+      }
+    }
+    const std::string lookups = wide_given != SIZE_MAX ? "lookup rounds past 16 rows, "
+                                : given != SIZE_MAX    ? "lookup rounds, "
+                                                       : "";
+    check(q.ok && b.ok && batched > 0 && q.most > 3,
+          "pending folds" + label + ": " + std::to_string(rounds) + " rounds of every kind switching round by round (" +
+              lookups + std::to_string(batched) + " rounds of two sessions; " + std::to_string(q.folds) +
+              " folds, of up to " + std::to_string(q.most) + " rows): plain decoding's " +
+              std::to_string(q.got.size()) + " and " + std::to_string(b.got.size()) + " tokens");
+  };
+
+  // Rounds of every kind switching round by round; then the block drafter's chains and trees.
+  {
+    switching(all.get(), want, want2, "");
+    Seq t = begin(trees.get(), prompt, want, oracle);
+    int tree_rounds = 0;
+    for (int k = 0; k < 18 && t.ok && room(t); ++k) {
+      if (k % 3 == 1 && !pt.trees.empty()) {
+        round(t, trees->round_plan(pt.trees[size_t(k / 3) % pt.trees.size()]));
+        ++tree_rounds;
+      } else {
+        round(t, trees->round_plan(k % 3 == 0 ? pt.narrow : pt.plain != SIZE_MAX ? pt.plain : pt.wide));
+      }
+    }
+    // Tree rounds on CUDA (the reference backend has none), of DFlash2 and EAGLE-4 (DFlash, one candidate a row, and
+    // DSpine draft chains only).
+    const bool takes_trees = cuda && (g_block == "dflash2" || g_block == "eagle4");
+    check(t.ok && (tree_rounds > 0 || !takes_trees),
+          "pending folds: the block drafter's chains, trees and plain rounds switching round by round (" +
+              std::to_string(tree_rounds) + " tree rounds; " + std::to_string(t.folds) + " folds, of up to " +
+              std::to_string(t.most) + " rows): plain decoding's " + std::to_string(t.got.size()) + " tokens");
+  }
+
+  // Strata sessions (CUDA): their rounds' attention over the K/V's low-bit copy, the K/V and the copy in host memory;
+  // plain decoding there their truth: rounds of every kind switching round by round; a checkpoint right after a chain
+  // round, restored after more; a rewind to the end of a chain round.
+  if (cuda) {
+    const std::string narrow = "strata_denom=8,strata_least=1";
+    auto splain = make(model, backend, false, "", true, narrow, false, 512, kReferenceWidth, false, 0, "strata", 0);
+    auto sall = make(model, backend, true, "all", true, narrow, false, 512, -1, false, 0, "strata", 0);
+    Session sr(splain.get()), sr2(splain.get());
+    if (!init_checked(sr) || !init_checked(sr2)) return;
+    const std::vector<int32_t> sw = gen(sr, prompt, 240).tokens, sw2 = gen(sr2, other, 240).tokens;
+    switching(sall.get(), sw, sw2, ", strata sessions");
+    const Plans ps = plans_of(sall.get());
+    const auto* api = sall->api();
+    Seq q = begin(sall.get(), prompt, sw, oracle_of(prompt, sw));
+    round(q, sall->round_plan(ps.wide));
+    round(q, sall->round_plan(ps.wide));
+    const int at = q.pos();
+    const size_t kept = q.got.size();
+    const bool taken = q.ok && api->checkpoint(q.s->seq(), FLYX_CHECKPOINTS - 1) == at;
+    for (int k = 0; k < 3 && q.ok; ++k) round(q, sall->round_plan(k % 2 ? ps.plain : ps.narrow));
+    const bool restored = taken && api->restore(q.s->seq(), FLYX_CHECKPOINTS - 1, q.got[kept - 1]) == at;
+    q.got.resize(kept);
+    round(q, sall->round_plan(ps.wide));
+    const bool rewound = q.ok && restored && api->rewind(q.s->seq(), q.pos(), q.got.back()) == 1;
+    for (int k = 0; k < 4 && q.ok && rewound; ++k) round(q, sall->round_plan(k % 2 ? ps.narrow : ps.wide));
+    check(q.ok && taken && restored && rewound,
+          "pending folds, strata sessions: a checkpoint right after a chain round, restored after three more; a "
+          "rewind to the end of a chain round: plain decoding's " + std::to_string(q.got.size()) + " tokens");
+  }
+
+  // A round its limit stops with the next one in flight: the no-op round folds it; then the next turn's prefill
+  // from the end of the reply, and rounds on.
+  {
+    Seq q = begin(all.get(), prompt, want, oracle);
+    const auto* api = all->api();
+    flyx_gen_params lim = greedy;
+    lim.limit = int32_t(prompt.size()) + 20;
+    flyx_round_result r{};
+    bool stopped = false, noop = false;
+    q.ok = q.ok && api->launch(all->round_plan(pa.wide), q.s->seq(), &lim) == 0;
+    while (q.ok && !stopped) {
+      q.ok = api->launch(all->round_plan(pa.wide), q.s->seq(), &lim) == 0 && api->read(q.s->seq(), &r) == 0;
+      if (!q.ok) break;
+      q.take(r);
+      stopped = r.stopped;
+    }
+    q.ok = q.ok && api->read(q.s->seq(), &r) == 0;  // the round launched behind the stop
+    noop = q.ok && r.stopped && r.n_tokens == 0;
+    next_turn(q, 5);
+    for (int k = 0; k < 6 && q.ok; ++k) round(q, all->round_plan(k % 2 ? pa.narrow : pa.wide));
+    check(q.ok && noop, "pending folds: a stop with a round in flight (a no-op round), then the next turn's prefill "
+                        "and rounds: plain decoding's " + std::to_string(q.got.size()) + " tokens");
+  }
+
+  // A checkpoint right after a chain round; more rounds; that checkpoint restored and rounds on from it.
+  {
+    Seq q = begin(all.get(), prompt, want, oracle);
+    const auto* api = all->api();
+    round(q, all->round_plan(pa.wide));
+    round(q, all->round_plan(pa.wide));
+    const int at = q.pos();
+    const size_t kept = q.got.size();
+    const bool taken = q.ok && api->checkpoint(q.s->seq(), FLYX_CHECKPOINTS - 1) == at;
+    for (int k = 0; k < 4 && q.ok; ++k) round(q, all->round_plan(pa.narrow));
+    const bool restored = taken && api->restore(q.s->seq(), FLYX_CHECKPOINTS - 1, q.got[kept - 1]) == at;
+    q.got.resize(kept);
+    for (int k = 0; k < 6 && q.ok && restored; ++k) round(q, all->round_plan(k % 2 ? pa.narrow : pa.wide));
+    check(q.ok && taken && restored, "pending folds: a checkpoint right after a chain round, restored after four "
+                                     "more: plain decoding's " + std::to_string(q.got.size()) + " tokens");
+  }
+
+  // Rewinds right after a chain round: to the position, then a token back (into the round).
+  {
+    Seq q = begin(all.get(), prompt, want, oracle);
+    const auto* api = all->api();
+    round(q, all->round_plan(pa.wide));
+    bool rewound = q.ok && api->rewind(q.s->seq(), q.pos(), q.got.back()) == 1;
+    for (int k = 0; k < 3 && q.ok && rewound; ++k) round(q, all->round_plan(pa.wide));
+    if (q.ok && rewound && q.got.size() >= 2) {
+      rewound = api->rewind(q.s->seq(), q.pos() - 1, q.got[q.got.size() - 2]) == 1;
+      q.got.pop_back();
+    }
+    for (int k = 0; k < 4 && q.ok && rewound; ++k) round(q, all->round_plan(k % 2 ? pa.plain : pa.narrow));
+    check(q.ok && rewound, "pending folds: rewinds right after a chain round, to its end and into it: plain "
+                           "decoding's " + std::to_string(q.got.size()) + " tokens");
+  }
+
+  // The next turn's prefill right after a chain round, and rounds on; then the session freed with a fold pending and
+  // another made in its place.
+  {
+    Seq q = begin(all.get(), prompt, want, oracle);
+    round(q, all->round_plan(pa.wide));
+    round(q, all->round_plan(pa.narrow));
+    next_turn(q, 7);
+    for (int k = 0; k < 4 && q.ok; ++k) round(q, all->round_plan(pa.wide));
+    const bool first = q.ok;
+    q.s.reset();  // freed after a chain round, its fold pending
+    Seq again = begin(all.get(), prompt, want, oracle);
+    for (int k = 0; k < 4 && again.ok; ++k) round(again, all->round_plan(pa.wide));
+    check(first && again.ok, "pending folds: the next turn's prefill right after a chain round; a session freed with a "
+                             "fold pending and another made after it: plain decoding's tokens");
+  }
+
+  // The fold where a round left it pending, outside a round, byte for byte: a session through the next turn's
+  // prefill, a checkpoint restored, or a rewind to the position, right after a chain round, and one alike (the same
+  // prompt, drafts and rounds) without it, alone (launch) or together (launch_batch, sessions whose every round is a
+  // round of two); then a plain round (it leaves no fold pending) and both one checkpoint's bytes, its recurrent
+  // state, the K/V and the drafters' caches: the same.  First FLYX_ROUND_SLOTS + 1 chain rounds, every round slot then
+  // last written by the session's own rounds: a fold left undone would leave an older state of its own there, other
+  // bytes even where the tokens would not tell.  The alike session's prefill follows a rewind to the position (its
+  // fold taken there).
+  {
+    const auto* api = all->api();
+    const size_t chain = 2 * all->widths()[pa.wide] + 2 <= all->batch_rows() ? pa.wide : pa.narrow;
+    const int slot = FLYX_CHECKPOINTS - 1;
+    // A round of plan p for both: each its own (launch), or one round of the two (launch_batch).
+    auto both = [&](Seq& a, Seq& r, size_t p, bool together) {
+      if (!together) {
+        round(a, all->round_plan(p));
+        round(r, all->round_plan(p));
+        return;
+      }
+      flyx_plan* plans[2] = {all->round_plan(p), all->round_plan(p)};
+      flyx_seq* seqs[2] = {a.s->seq(), r.s->seq()};
+      const flyx_gen_params* gens[2] = {&greedy, &greedy};
+      flyx_round_result ra{}, rr{};
+      const bool ran = a.ok && r.ok && api->launch_batch(plans, seqs, gens, 2) == 0 && api->read(seqs[0], &ra) == 0 &&
+                       api->read(seqs[1], &rr) == 0;
+      if (a.ok && r.ok && !ran) std::printf("  pending folds, a round of two sessions: %s\n", api->last_error());
+      a.ok = a.ok && ran;
+      r.ok = r.ok && ran;
+      if (ran) a.take(ra), r.take(rr);
+    };
+    // The bytes of a checkpoint at the position (snapshot_save).
+    auto bytes_at = [&](Seq& q, std::vector<uint8_t>* out) {
+      uint64_t n = 0;
+      if (!q.ok || api->checkpoint(q.s->seq(), slot) != q.pos() || api->snapshot_bytes(q.s->seq(), slot, 0, &n) != 0)
+        return false;
+      out->resize(size_t(n));
+      void* p = out->data();
+      flyx_host_pieces pieces{&p, 1, 0, std::max<uint64_t>(4096, n)};
+      return api->snapshot_save(q.s->seq(), slot, 0, &pieces, n) == q.pos();
+    };
+    const char* ops[3] = {"the next turn's prefill", "a checkpoint restored", "a rewind to the position"};
+    for (const bool together : {false, true}) {
+      for (int op = 0; op < 3; ++op) {
+        Seq a = begin(all.get(), prompt, want, oracle), r = begin(all.get(), prompt, want, oracle);
+        for (int k = 0; k < FLYX_ROUND_SLOTS + 1; ++k) both(a, r, chain, together);
+        bool took = a.ok && r.ok;
+        if (op == 0) {
+          next_turn(a, 5);
+          took = took && api->rewind(r.s->seq(), r.pos(), r.got.back()) == 1;
+          next_turn(r, 5);
+        } else if (op == 1) {
+          const int at = a.pos();
+          took = took && api->checkpoint(a.s->seq(), slot) == at &&
+                 api->restore(a.s->seq(), slot, a.got.back()) == at;
+        } else {
+          took = took && api->rewind(a.s->seq(), a.pos(), a.got.back()) == 1;
+        }
+        for (int k = 0; k < 2; ++k) both(a, r, chain, together);
+        both(a, r, pa.plain, together);
+        std::vector<uint8_t> ba, br;
+        const bool saved = took && bytes_at(a, &ba) && bytes_at(r, &br);
+        check(a.ok && r.ok && saved && ba == br,
+              std::string("pending folds: ") + ops[op] + " right after a chain round, " +
+                  (together ? "in sessions whose every round is a round of two" : "alone") +
+                  ": plain decoding's tokens, and a session alike without it the same checkpoint bytes (" +
+                  std::to_string(ba.size()) + ")");
+      }
+    }
+  }
+}
+
 // A chat whose last message boundary falls inside a prefill pass (the golden engines' passes are 16 rows, the boundary
 // off their multiples), its checkpoint kept, then restored by the next turn, whose last message differs: plain
 // decoding's tokens, the fresh prefill's first token first, and the boundary's tokens reused.  On a file with DV the
@@ -6385,6 +6756,7 @@ int main(int argc, char** argv) {
   if (backend == "cuda") mid_pass_checkpoint(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") snapshot_lag(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   rewind_prefill_rewind(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  pending_folds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (variant.empty()) {
     dspark_checks(dir, backend);
     dspine_qwen3_checks(dir, backend);

@@ -140,10 +140,10 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
       const float* a = b + gd.nv;
       const GdnBufs& bf = sb.replay;
       float* o = v.b.gdn_o + size_t(bp.first[i]) * vd;
-      gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
-               ps.rows, st);
+      gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotFolded, next, kSkipIfStopped, bf, kSlotCur,
+               s->P, ps.rows, st);
       gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st);
-      gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, o, ps.rows, nullptr,
+      gdn_recur(sb.S, sb.s_stride, kSlotFolded, next, bf, kSlotCur, s->P, o, ps.rows, nullptr,
                 direct ? kSkipIfStopped : kSkipNever, st);
       gdn_gated_norm(o, proj + C, v.ld_proj, g.gated.w, g.gated.eps, act, ps.rows, gd, st);
     }
@@ -164,11 +164,11 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused, bool generic) 
     const bool direct = ps.p->width == 0;  // plain decoding writes the next window and state in the pass
     const int next = direct ? kSlotNext : -1;
     const GdnBufs& bf = sb.replay;
-    gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
+    gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotFolded, next, kSkipIfStopped, bf, kSlotCur, s->P,
              ps.rows, st);
     gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st);
-    gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, v.b.gdn_o + size_t(bp.first[i]) * vd, ps.rows,
-              nullptr, direct ? kSkipIfStopped : kSkipNever, st);
+    gdn_recur(sb.S, sb.s_stride, kSlotFolded, next, bf, kSlotCur, s->P, v.b.gdn_o + size_t(bp.first[i]) * vd,
+              ps.rows, nullptr, direct ? kSkipIfStopped : kSkipNever, st);
   }
   gdn_out_project(v, g, R, fused);
   if (g.lora) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);

@@ -2508,8 +2508,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     // Checkpoint host buffers are allocated lazily per slot in checkpoint (checkpoint_slot_bytes).
     s->gdn.push_back(b);
   }
-  // The commit's table of layers (layers.cpp: commit): when every gated delta net has the first's dims, strides and
-  // rows, and the lanes kernels' alignment.
+  // The gated delta nets' table of layers (layers.cpp: fold_gdn, compact_path): when every one has the first's dims,
+  // strides and rows, and the lanes kernels' alignment.
   bool alike = !s->gdn.empty();
   for (const GdnBuf& g : s->gdn) {
     const GdnBuf& f = s->gdn[0];

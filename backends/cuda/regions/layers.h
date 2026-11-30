@@ -132,7 +132,7 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused = false);  /
 void dv_draft(flyx_seq* s, const DvBlock& v, int width, const Launch& L);
 void dv_context(const Pass& ps, const DvBlock& v);
 void dv_context_unless_noop(const Pass& ps, const DvBlock& v);
-void commit(const Pass& ps);  // fold the accepted rows into the recurrent state
+void commit(const Pass& ps);  // fold the ShortConvs, and a wide round's gated delta nets, to the accepted rows
 // A tree round's tree (null: a chain round's pass).
 inline const TreeRows* tree_of(const Pass& ps) { return ps.round && ps.p->tree ? ps.s->tree : nullptr; }
 // After a tree round's accept: its accepted path to rows 0 .. n in every cache and buffer read after it.

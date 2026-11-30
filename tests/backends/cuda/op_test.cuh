@@ -391,6 +391,7 @@ void test_qsa_fetch_probe();
 void test_ple();
 void test_gdn(const GdnDims d, const int rows, const double tol);
 void test_gdn_seqs(const GdnDims d);
+void test_gdn_fold_first(const GdnDims d);
 void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const double tol);
 void test_gemm_glu(int M, int I, int K);
 void test_gemm_tc_units();

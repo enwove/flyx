@@ -869,15 +869,18 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       const float* dp = conf ? s->draft_prob : nullptr;
       const float* dm = conf ? s->draft_margin : nullptr;
       const int w = ps.width();
+      // The commit leaves the gated delta nets' fold of a round with drafts pending, a wide round's aside (commit);
+      // plain rounds wrote their next state in the pass.
+      const bool fold = ps.p->width > 0 && ps.rows <= FLYX_MAX_ROWS && !s->gdn.empty();
       if (ps.p->tree || ps.relaxed) {
         // A wide round's relaxed rules read each draft's logit as its head gathered it (child_logits; ld 0).
         const bool wide = ps.rows > FLYX_MAX_ROWS;
         accept_tree(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply,
                     ps.p->tree ? s->tree : nullptr, !ps.relaxed ? nullptr : wide ? s->child_z : rv.logits,
-                    wide ? 0 : s->m->vocab, s->accept_stats, st, dp, dm);
+                    wide ? 0 : s->m->vocab, s->accept_stats, st, dp, dm, fold);
         if (ps.p->tree) compact_path(ps);
       } else {
-        accept(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply, st, dp, dm);
+        accept(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply, st, dp, dm, fold);
       }
       break;
     }

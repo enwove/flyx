@@ -910,8 +910,8 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   const float* b = rv.b.proj + C + vd;
   const float* a = b + gd.nv;
   // Plain decoding (no drafts) always keeps its one row: the pass writes the
-  // next window and state instead of the commit folding them (same bits, one
-  // pass fewer).
+  // next window and state instead of leaving them a fold (same bits, one pass
+  // fewer).
   const bool direct = ps.round && ps.p->width == 0;
   const int next = direct ? kSlotNext : -1;
   const TreeRows* tree = tree_of(ps);
@@ -929,15 +929,15 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
       return;
     }
   }
-  if (ps.round) {
+  if (ps.round) {  // the window and state of kSlotFolded: the last round's pending fold first
     const GdnBufs& bf = sb.replay;
-    gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
-             R, st, -1, -1, tree);
+    gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotFolded, next, kSkipIfStopped, bf, kSlotCur,
+             s->P, R, st, -1, -1, tree);
     gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st);
     if (!tree) {
-      gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr,
+      gdn_recur(sb.S, sb.s_stride, kSlotFolded, next, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr,
                 direct ? kSkipIfStopped : kSkipNever, st);
-    } else if (!gdn_recur_tree(sb.S, sb.s_stride, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, tree, st)) {
+    } else if (!gdn_recur_tree(sb.S, sb.s_stride, kSlotFolded, bf, kSlotCur, s->P, rv.b.gdn_o, R, tree, st)) {
       throw std::runtime_error("tree rounds: a gated delta net of key dim " + std::to_string(gd.dk) +
                                " (16 to 128 with an aligned state are taken)");
     }
@@ -3505,7 +3505,31 @@ void compact_path(const Pass& ps) {
   if (rv.b.feats) compact_rows(rv.b.feats, size_t(rv.ld_feats), rv.ld_feats, s->P, s->tree, st);
 }
 
-// Fold every recurrent state to the round's accepted rows.
+namespace {
+
+// The gated delta nets' fold of the last round: every layer's state and window of the slot it started from
+// (kSlotLast) on through its accepted rows in its replay slot, into the slot after it, unless skip (a SkipWhen) says
+// not to; every layer in two launches when they are alike (the same arithmetic as a layer at a time).
+void fold_gdn(flyx_seq* s, int skip, cudaStream_t st) {
+  const GdnBuf& f = s->gdn[0];
+  if (s->gdn_layers && gdn_fold_layers(s->gdn_layers, int(s->gdn.size()), f.s_stride, f.w_stride, f.replay, kSlotLast,
+                                       kSlotAfterLast, kSlotLast, s->P, &s->P->last_n, skip, st))
+    return;
+  for (auto& g : s->gdn) {
+    gdn_recur(g.S, g.s_stride, kSlotLast, kSlotAfterLast, g.replay, kSlotLast, s->P, nullptr, 0, &s->P->last_n, skip,
+              st);
+    gdn_conv_fold(g.win, g.w_stride, kSlotLast, kSlotAfterLast, g.replay, kSlotLast, s->P, 0, &s->P->last_n, skip, st);
+  }
+}
+
+}  // namespace
+
+// Fold every recurrent state to the round's accepted rows: the ShortConvs' here, and the gated delta nets' of a wide
+// round (more than FLYX_MAX_ROWS rows: up to FLYX_MAX_WIDE_ROWS accepted, steps its layers take here side by side,
+// where the next round's kernels would take them a layer after another); a narrower round's is left pending (the
+// accept's P->fold) to what reads them next, which folds it first: the next round's kernels of each layer (their
+// window and state of kSlotFolded, a no-op round's too), else fold_pending (a prefill pass, a checkpoint, a rewind to
+// the position); a rewind inside the round, a restore and a snapshot load put other state in its place (set_params).
 void commit(const Pass& ps) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
@@ -3523,20 +3547,14 @@ void commit(const Pass& ps) {
       }
     }
   }
-  if (s->gdn.empty()) return;
-  // Every layer in two launches when they are alike (the same arithmetic as a layer at a time).
-  if (s->gdn_layers) {
-    const GdnBuf& g = s->gdn[0];
-    if (gdn_fold_layers(s->gdn_layers, int(s->gdn.size()), g.s_stride, g.w_stride, g.replay, kSlotLast, kSlotAfterLast,
-                        kSlotLast, s->P, &s->P->last_n, rv.L.st))
-      return;
-  }
-  for (auto& g : s->gdn) {
-    gdn_recur(g.S, g.s_stride, kSlotLast, kSlotAfterLast, g.replay, kSlotLast, s->P, nullptr, 0, &s->P->last_n,
-              kSkipIfNoop, rv.L.st);
-    gdn_conv_fold(g.win, g.w_stride, kSlotLast, kSlotAfterLast, g.replay, kSlotLast, s->P, 0, &s->P->last_n, true,
-                  rv.L.st);
-  }
+  if (ps.rows > FLYX_MAX_ROWS && !s->gdn.empty()) fold_gdn(s, kSkipIfNoop, rv.L.st);  // its accept left none pending
+}
+
+void fold_pending(flyx_seq* s) {
+  if (s->gdn.empty() || !s->fold_unread) return;
+  s->fold_unread = false;
+  fold_gdn(s, kSkipUnlessFold, s->st);
+  CK(cudaMemsetAsync(&s->P->fold, 0, sizeof(int), s->st));  // folded
 }
 
 }  // namespace flyx::cuda

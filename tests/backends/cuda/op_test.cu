@@ -247,6 +247,12 @@ int main(int argc, char** argv) {
   test_gdn_seqs(GdnDims{16, 48, 128, 128, 4});     // rounds of several sessions: Qwen3.8-27B's gated delta nets
   test_gdn_seqs(GdnDims{2, 4, 64, 48, 4});         // a partial block of state rows
   test_gdn_seqs(GdnDims{2, 4, 32, 32, 2});         // ck 2
+  test_gdn_fold_first(GdnDims{16, 48, 128, 128, 4});  // the last round's fold first: Qwen3.8-27B's gated delta nets
+  test_gdn_fold_first(GdnDims{2, 4, 16, 16, 4});      // the tiny model's
+  test_gdn_fold_first(GdnDims{2, 4, 64, 48, 4});      // a partial block of state rows
+  test_gdn_fold_first(GdnDims{2, 4, 32, 32, 2});      // ck 2
+  test_gdn_fold_first(GdnDims{2, 2, 24, 16, 3});      // the generic kernels (dk not a multiple of 16, ck 3)
+  test_gdn_fold_first(GdnDims{2, 4, 16, 16, 4, 0, true});  // a sigmoid output gate: the four kernels at every row count
   test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 300, 0, 1e-2);   // bf16 products (8 bits) into float32, as FLA's
   test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 200, 37, 1e-2);  // a pass starting inside a chunk
   test_gdn_chunk(GdnDims{2, 4, 128, 128, 4}, 1024, 0, 1e-2);  // a prefill chunk of the real size

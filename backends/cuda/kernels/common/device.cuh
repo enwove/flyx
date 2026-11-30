@@ -90,12 +90,26 @@ __device__ __forceinline__ float softplus(float v) { return v > 20.f ? v : log1p
 
 __device__ __forceinline__ int slot_of(const DevParams* P, int sel) {
   switch (sel) {
-    case kSlotCur: return flyx_round_slot(P->round);
+    case kSlotCur:
+    case kSlotFolded: return flyx_round_slot(P->round);
     case kSlotLast: return P->last_slot;
     case kSlotAfterLast: return flyx_round_slot(P->last_slot + 1);
     case kSlotNext: return flyx_round_slot(P->round + 1);
     default: return sel - kSlotExplicit;
   }
+}
+
+// Whether a kernel's SkipWhen says it does nothing this time.
+__device__ __forceinline__ bool skip_now(int skip, const DevParams* P) {
+  return (skip == kSkipIfNoop && P->noop) || (skip == kSkipIfStopped && P->stopped) ||
+         (skip == kSkipUnlessFold && !P->fold);
+}
+
+// Rows of the last round's pending fold for a state or window read at `sel` (kSlotFolded with P->fold: its accepted
+// rows, P->last_n + 1), else 0.  A pending fold follows a round that accepted (P->noop 0): the slot after the one it
+// started from (kSlotAfterLast) is the next round's (kSlotCur), and its replay slot (kSlotLast) not the next round's.
+__device__ __forceinline__ int folds_first(const DevParams* P, int sel) {
+  return sel == kSlotFolded && P->fold ? P->last_n + 1 : 0;
 }
 
 __device__ __forceinline__ int replay_slot_of(const DevParams* P, int sel) {

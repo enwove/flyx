@@ -737,16 +737,19 @@ __device__ flyx_round_result* new_entry(DevParams* P, flyx_round_result* ring) {
 }
 
 __global__ void k_accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
-                         flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin) {
+                         flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin,
+                         int fold) {
   pdl_trigger();
   flyx_round_result* e = new_entry(P, ring);
   if (P->stopped) {
     P->noop = 1;
+    P->fold = 0;  // the round's kernels folded the one before's
     e->stopped = 1;
     e->position = P->position;
     return;
   }
   P->noop = 0;
+  P->fold = fold;
   const int n = ops::accepted_drafts(drafts, choice, width, G->stop, G->n_stop);
   e->n_tokens = n + 1;
   e->n_accepted = n;
@@ -817,17 +820,19 @@ __global__ void k_child_logits(const float* logits, int ld, int from, int rows, 
 // request asks for relaxed rules (stats from k_row_stats, the logits the head chose from).
 __global__ void k_accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
                               flyx_round_result* ring, Reply reply, TreeRows* tree, const float* logits, int ld,
-                              const float* stats, const float* draft_prob, const float* draft_margin) {
+                              const float* stats, const float* draft_prob, const float* draft_margin, int fold) {
   pdl_trigger();
   flyx_round_result* e = new_entry(P, ring);
   if (tree) tree->n_taken = 0;
   if (P->stopped) {
     P->noop = 1;
+    P->fold = 0;  // the round's kernels folded the one before's
     e->stopped = 1;
     e->position = P->position;
     return;
   }
   P->noop = 0;
+  P->fold = fold;
   const bool relaxed = logits && (G->accept_min_p > 0.f || G->accept_typical > 0.f);
   const bool on = tree_on(tree);
   auto parent = [&](int c) { return on ? int(tree->path[c][tree->depth[c] - 1]) : c - 1; };
@@ -974,15 +979,15 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
 
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob,
-            const float* draft_margin) {
-  k_accept<<<1, 1, 0, st>>>(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin);
+            const float* draft_margin, bool fold) {
+  k_accept<<<1, 1, 0, st>>>(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin, int(fold));
 }
 
 void accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
                  flyx_round_result* ring, Reply reply, TreeRows* tree, const float* logits, int ld,
-                 const float* stats, cudaStream_t st, const float* draft_prob, const float* draft_margin) {
+                 const float* stats, cudaStream_t st, const float* draft_prob, const float* draft_margin, bool fold) {
   k_accept_tree<<<1, 1, 0, st>>>(P, G, drafts, choice, width, ring, reply, tree, logits, ld, stats, draft_prob,
-                                 draft_margin);
+                                 draft_margin, int(fold));
 }
 
 void prefill_done(DevParams* P, int n, const int* choice, int sample, flyx_round_result* ring, const DevGen* G,

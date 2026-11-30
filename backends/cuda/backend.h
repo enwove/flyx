@@ -632,8 +632,8 @@ struct GraphSize {
 //   kGraphHeadNodes      a plan counted at another head's graph than the one a round runs, for each 16 rows of the
 //                        round (past 16 rows its head runs 16 rows at a time; heads differ by a few kernels:
 //                        Qwen3-0.6B's greedy round 322, sampled with a penalty 318; the certified head's rows sampled
-//                        from the top k take 7 more than its greedy ones, Qwen3.8-27B's EAGLE-4 round of 16 rows 969
-//                        against 962, its lookup round of 64 rows 1052 against 1024);
+//                        from the top k take 7 more than its greedy ones, Qwen3.8-27B's EAGLE-4 round of 16 rows 967
+//                        against 960, its lookup round of 64 rows 1052 against 1024);
 //   kMtpWindowNodes      an MTP draft step where the context holds more than 8 MTP windows (the window's gather: +3);
 //   kTierNodes           a cache in tiers (its stagings: +2);
 //   kStrataNodes         a low-bit copy the session's rounds read (+3; +6 with the copies in host memory or about
@@ -707,7 +707,7 @@ struct BatchRounds {
   // ms of the thread), the kGraphHitsBehind-th time its key comes or where the batch before it went out without one
   // (eager_last: its kernels launched one by one fill CUDA's launch queue, and the next batch's launched so would hold
   // the thread until the GPU has run most of the batch before; Qwen3.8-27B with EAGLE-4 on an RTX PRO 6000, eight
-  // sessions: 930 kernels a batch, the thread held 38 ms at the median).  Onto an idle stream (the rounds before it
+  // sessions at T = 0: 896 kernels a batch at the median of their graphs).  Onto an idle stream (the rounds before it
   // read: a session drafting by lookup holds one round in flight, or rounds launched and read in turn) the batch runs
   // without a graph until its key has come kGraphWarmHits times.
   static constexpr uint32_t kGraphWarmHits = 8, kGraphHitsBehind = 2;
@@ -1432,8 +1432,9 @@ struct flyx_seq {
   float* index_scores = nullptr;
   int* index_selected = nullptr;
   void* index_select_scratch = nullptr;
-  // Every gated delta net's state, window and replay buffers on the device, for a round's commit in two launches
-  // (gdn_fold_layers); null where the layers are not alike or their states not 16-byte aligned.
+  // Every gated delta net's state, window and replay buffers on the device, for their fold in two launches
+  // (gdn_fold_layers: a wide round's commit, fold_pending) and a tree round's compaction in one (gdn_compact); null
+  // where the layers are not alike or their states not 16-byte aligned.
   flyx::cuda::GdnLayer* gdn_layers = nullptr;
   // Every ShortConv layer's window and replay buffers on the device, for a round's commit in one launch.
   flyx::cuda::ShortConvLayer* sconv_layers = nullptr;
@@ -1556,6 +1557,9 @@ struct flyx_seq {
 
   // host mirror (valid whenever nothing is in flight)
   int position = 0, round = 0;
+  // A round ran since the last fold_pending or set_params: the device's P->fold may hold the gated delta nets' fold
+  // its commit left pending, which fold_pending folds first.
+  bool fold_unread = false;
   int rope_delta = 0;                 // scalar MRoPE offset for decode / follow-up text turns
   int32_t prev_pos3d[3] = {0, 0, 0};  // last row's 3D position from previous multimodal prefill chunk (for MTP)
   int prev_pos3d_at = -1;             // sequence position that prev_pos3d corresponds to (-1: none)
@@ -2183,6 +2187,11 @@ uint64_t draft_speed_bytes(const flyx_bmodel* m);  // trim() steps 3-4: optional
 
 // regions/linear.cpp (gemm and gemm_presplit above)
 void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int rows, const Launch& L);
+
+// regions/layers.cpp: the last round's fold of the gated delta nets where a round may have left it pending
+// (flyx_seq::fold_unread; P->fold says whether one did), queued on s->st: before what reads their state outside a
+// round (a prefill pass, a checkpoint, the state at the position a rewind keeps).
+void fold_pending(flyx_seq* s);
 
 // regions/plan.cpp: which blocks the kernels take, the block a node runs, the
 // implementation lower() picks for it, and running a plan's nodes.

@@ -10,9 +10,12 @@
 //                          tune.cu; NxK: those bf16 linears alone, of 1..16 rows with gemm, of 17..64 with rows; an
 //                          output head's 17..64-row rule from `cuda_bench head NxK`)
 //   cuda_bench gdn [27b]   a GDN layer between its projections: four kernels or one (the 4B's, or the 27B's)
-//   cuda_bench seqs [CTX [ROWS...]]  a round of several sessions on Qwen3.8-27B: each session's GDN mixers and
-//                          attention a launch each, against one launch for all the sessions (gdn_round_seqs,
-//                          attn_prep_seqs and attention_seqs), ms a round
+//   cuda_bench seqs [CTX [ROWS...] [fold=F,...]]  a round of several sessions on Qwen3.8-27B: each session's GDN
+//                          mixers and attention a launch each, against one launch for all the sessions
+//                          (gdn_round_seqs, attn_prep_seqs and attention_seqs), ms a round; and the mixers with the
+//                          commit's fold of each session's last round of F accepted rows (gdn_fold_layers) against
+//                          the mixers folding it first (kSlotFolded), one session too (its gdn_round or four kernels);
+//                          F up to 64 (past 16 a wide round's, which its commit folds)
 //   cuda_bench decode      the NVFP4 decode GEMMs in graphs, against a read of their bytes
 //   cuda_bench tc          the prefill GEMM's configurations by shape and rows
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
@@ -655,8 +658,11 @@ void bench_gdn_prefill();
 // attention layers' rotary, K/V append and attention of each session (its own state, cache and rows), a launch a
 // session against one launch for them all, replayed as CUDA graphs of the whole round; ms a round.  ROWS: each
 // session's rows (default eight EAGLE-4 chains of 5 drafts: 6 rows each); CTX: the sessions' context (each a little
-// past it, so their positions differ).
-void bench_seqs(int ctx, std::vector<int> rows) {
+// past it, so their positions differ).  folds: the last round's accepted rows each session folds (the commit's
+// gdn_fold_layers after the mixers, or the mixers first: kSlotFolded), default 1, 3 and the most rows; up to
+// FLYX_MAX_WIDE_ROWS (past FLYX_MAX_ROWS a wide round's, which its commit folds: the steps of every layer side by side
+// against a layer's after another's).
+void bench_seqs(int ctx, std::vector<int> rows, std::vector<int> folds) {
   header();
   if (rows.empty()) rows.assign(8, 6);
   const int n = int(rows.size());
@@ -670,7 +676,7 @@ void bench_seqs(int ctx, std::vector<int> rows) {
   for (int r : rows) std::printf(" %d", r);
   std::printf(" rows (%d in all) at a context of about %d\n", R, ctx);
   const size_t s_stride = size_t(d.nv) * d.dv * d.dk, w_stride = size_t(d.ck - 1) * C;
-  const GdnBufs bf = GdnBufs::round(16, d);
+  const GdnBufs bf = GdnBufs::round(FLYX_MAX_WIDE_ROWS, d);  // a round's rows, or a wide round's accepted ones
   auto fill = [](float* p, size_t count, unsigned seed, float scale) {
     k_fill_f<<<256, 256>>>(p, count, seed, -scale, 2 * scale);
   };
@@ -785,6 +791,98 @@ void bench_seqs(int ctx, std::vector<int> rows) {
   });
   std::printf("ms a round: %d GDN mixers, a launch a session %.3f, one launch %.3f; %d attention layers, a launch a "
               "session %.3f, one launch %.3f\n", gdn_layers, gdn_each, gdn_one, attn_layers, attn_each, attn_one);
+
+  // The last round's fold: session i's last round started from slot i % 3 (round i), this one from slot (i + 1) % 3,
+  // where the fold goes; its replay slot i % 2, this round's (i + 1) % 2.  Pc: the commit folds (P->fold 0 for the
+  // mixers, gdn_fold_layers on Pf after them); Pf: the mixers fold it first (kSlotFolded).  The mixers: one launch
+  // for all the sessions where every session's rows fit gdn_round (one session: its gdn_round), else each one's four
+  // kernels, as a round's regions launch them.
+  for (float* p : B) fill(p, kGdnReplaySlots * bf.slot_stride, 43u, 0.1f);
+  std::vector<DevParams*> Pc(rows.size()), Pf(rows.size());
+  std::vector<GdnLayer*> fold_layers(rows.size());
+  for (int i = 0; i < n; ++i) {
+    CK(cudaMalloc(&Pc[size_t(i)], sizeof(DevParams)));
+    CK(cudaMalloc(&Pf[size_t(i)], sizeof(DevParams)));
+    std::vector<GdnLayer> host;
+    for (int l = 0; l < gdn_layers; ++l) {
+      const size_t at = size_t(i) * gdn_layers + l;
+      host.push_back({S[at], W[at], B[at]});
+    }
+    CK(cudaMalloc(&fold_layers[size_t(i)], host.size() * sizeof(GdnLayer)));
+    CK(cudaMemcpy(fold_layers[size_t(i)], host.data(), host.size() * sizeof(GdnLayer), cudaMemcpyHostToDevice));
+  }
+  bool fit = true;
+  int most = 0;
+  for (int i = 0; i < n; ++i) {
+    fit = fit && gdn_round_fits(d, rows[size_t(i)], S[size_t(i) * gdn_layers], s_stride, L);
+    most = std::max(most, rows[size_t(i)]);
+  }
+  float* o = nullptr;
+  CK(cudaMalloc(&o, size_t(R) * vd * 4));
+  auto mixers = [&](const std::vector<DevParams*>& Pv) {
+    std::vector<GdnSeq> seqs;
+    for (int l = 0; l < gdn_layers; ++l) {
+      seqs.clear();
+      for (int i = 0; i < n; ++i) {
+        GdnSeq q = gdn_seq(i, l);
+        q.P = Pv[size_t(i)];
+        q.next_sel = q.rows == 1 ? kSlotNext : -1;
+        seqs.push_back(q);
+      }
+      if (fit && n > 1) {
+        gdn_round_seqs(seqs.data(), n, proj_g, ld_g, cw, w_stride, s_stride, al, dt, gw, 1e-6f, bf, y, L);
+        continue;
+      }
+      for (const GdnSeq& q : seqs) {
+        GdnBufs b = bf;
+        b.base = q.replay;
+        const float* pr = proj_g + size_t(q.first) * ld_g;
+        if (fit) {
+          gdn_round(pr, ld_g, cw, q.win, w_stride, q.S, s_stride, q.next_sel, al, dt, gw, 1e-6f, b, q.P, q.rows,
+                    y + size_t(q.first) * vd, L);
+          continue;
+        }
+        float* oq = o + size_t(q.first) * vd;
+        gdn_conv(pr, ld_g, cw, q.win, w_stride, kSlotFolded, q.next_sel, kSkipIfStopped, b, kSlotCur, q.P, q.rows, st);
+        gdn_prep(b, kSlotCur, pr + C + vd, pr + C + vd + d.nv, ld_g, al, dt, q.P, q.rows, st);
+        gdn_recur(q.S, s_stride, kSlotFolded, q.next_sel, b, kSlotCur, q.P, oq, q.rows, nullptr,
+                  q.next_sel >= 0 ? kSkipIfStopped : kSkipNever, st);
+        gdn_gated_norm(oq, pr + C, ld_g, gw, 1e-6f, y + size_t(q.first) * vd, q.rows, d, st);
+      }
+    }
+  };
+  if (folds.empty()) folds = {1, 3, most};
+  std::printf("the last round's fold of F rows a session (%s): ms a round\n",
+              fit ? (n > 1 ? "gdn_round_seqs" : "gdn_round") : "four kernels");
+  for (const int F : folds) {
+    for (int i = 0; i < n; ++i) {
+      DevParams hp{};
+      hp.position = ctx + 7 * i;
+      hp.round = i + 1;
+      hp.last_round = i;
+      hp.last_slot = i % FLYX_ROUND_SLOTS;
+      hp.last_n = std::clamp(F, 1, FLYX_MAX_WIDE_ROWS) - 1;
+      CK(cudaMemcpy(Pc[size_t(i)], &hp, sizeof hp, cudaMemcpyHostToDevice));
+      hp.fold = 1;
+      CK(cudaMemcpy(Pf[size_t(i)], &hp, sizeof hp, cudaMemcpyHostToDevice));
+    }
+    const double alone = graph_ms([&] { mixers(Pc); });
+    const double commit = graph_ms([&] {
+      mixers(Pc);
+      for (int i = 0; i < n; ++i)
+        gdn_fold_layers(fold_layers[size_t(i)], gdn_layers, s_stride, w_stride, bf, kSlotLast, kSlotAfterLast,
+                        kSlotLast, Pf[size_t(i)], &Pf[size_t(i)]->last_n, kSkipUnlessFold, st);
+    });
+    const double first = graph_ms([&] { mixers(Pf); });
+    std::printf("  F %2d: mixers %.3f (no fold), + the commit's folds %.3f, folding first %.3f: %.3f ms a round "
+                "less\n", F, alone, commit, first, commit - first);
+  }
+  for (int i = 0; i < n; ++i) {
+    cudaFree(Pc[size_t(i)]);
+    cudaFree(Pf[size_t(i)]);
+    cudaFree(fold_layers[size_t(i)]);
+  }
+  cudaFree(o);
   for (float* p : S) cudaFree(p);
   for (float* p : W) cudaFree(p);
   for (float* p : B) cudaFree(p);
@@ -3811,9 +3909,20 @@ int main(int argc, char** argv) {
   else if (what == "tune") return tune(argc - 2, argv + 2);
   else if (what == "gdn") bench_gdn(argc > 2 && std::string(argv[2]) == "27b");
   else if (what == "seqs") {
-    std::vector<int> rows;
-    for (int i = 3; i < argc; ++i) rows.push_back(std::atoi(argv[i]));
-    bench_seqs(argc > 2 ? std::atoi(argv[2]) : 1000, rows);
+    std::vector<int> rows, folds;
+    for (int i = 3; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (a.rfind("fold=", 0) == 0) {
+        for (size_t at = 5; at < a.size();) {
+          const size_t comma = a.find(',', at);
+          folds.push_back(std::atoi(a.substr(at, comma - at).c_str()));
+          at = comma == std::string::npos ? a.size() : comma + 1;
+        }
+      } else {
+        rows.push_back(std::atoi(argv[i]));
+      }
+    }
+    bench_seqs(argc > 2 ? std::atoi(argv[2]) : 1000, rows, folds);
   }
   else if (what == "decode") bench_decode();
   else if (what == "fp4cfgs") bench_fp4cfgs(argc, argv);
