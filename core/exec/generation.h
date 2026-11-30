@@ -200,6 +200,13 @@ class Generation {
   // In the round phase with its reply going on: it will want rounds (round_ready: one now).
   bool in_rounds() const { return phase_ == Phase::kRounds && launching_; }
   bool round_ready() const;
+  // Rounds launched and not yet read, and rounds read since it began; ran: the device has run the oldest one (or, with
+  // none in flight, all it was given).
+  int in_flight() const { return in_flight_; }
+  long rounds_read() const { return rounds_read_; }
+  bool ran() const { return device_ready(); }
+  // Its prompt's passes go to the device (the device has one to run, or is about to).
+  bool prefilling() const { return phase_ == Phase::kPrefill || phase_ == Phase::kFinishPrefill; }
   // False: no round to launch now (not in the round phase, its reply over, or its rounds in flight at the limit).
   bool next_round(NextRound* out);
   // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
@@ -324,6 +331,7 @@ class Generation {
   bool stage_due_ = false;         // drain outstanding rounds before reading their state
   bool batched_ = false;           // the scheduler launches its rounds (round_candidates, commit_round)
   int in_flight_ = 0;
+  long rounds_read_ = 0;
   RoundChoice launched_[FLYX_MAX_IN_FLIGHT];  // the rounds in flight, oldest first
   // ... when each was launched (os::now_ms; kUntimed: never timed, the device not this generation's alone), the
   // context it was launched at and whether none was in flight then; when the last round was read (0: none since the

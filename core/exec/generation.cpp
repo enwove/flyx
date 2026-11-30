@@ -915,6 +915,7 @@ bool Generation::round(bool wait, bool* busy) {
   const uint64_t epoch_at_launch = launch_epoch_[0];
   flyx_round_result r{};
   if (api_->read(s_->seq(), &r) != 0) return fail(std::string("read: ") + api_->last_error(), true);
+  ++rounds_read_;
   const double read_at = os::now_ms();
   const RoundChoice was = launched_[0];
   const int ran_at = launch_at_[0];

@@ -883,6 +883,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
 
 void Scheduler::advance_all() {
   if (running_.size() == 1) {  // alone: wait for the device, as a request always did
+    batch_at_ = 0;  // the batch clock times batches of several sessions only, one after another
     running_.front()->gen->set_batched(false);
     running_.front()->gen->set_alone(true);
     running_.front()->gen->advance(true);
@@ -896,20 +897,83 @@ void Scheduler::advance_all() {
     r->gen->set_alone(false);  // the time between its reads is others' rounds' too
     r->gen->set_batched(opt_.batch_rounds);
   }
-  bool worked = opt_.batch_rounds && launch_rounds();
+  const double pass_at = os::now_ms();
+  bool alone = false;
+  bool launched = opt_.batch_rounds && launch_rounds(&alone);
+  const bool fresh = launched && alone;  // onto an idle device: it runs from now
+  if (fresh) batch_at_ = pass_at;
+  bool worked = launched;
+  long read = 0;
+  for (auto& r : running_) read -= r->gen->rounds_read();
   for (auto& r : running_)
     if (!r->gen->done() && r->gen->advance(false) != Generation::Progress::kBusy) worked = true;
-  // The device is working for every one of them: look again shortly.
-  if (!worked) os::sleep_us(100);  // on Windows a high-resolution timer, not the OS scheduler's 1 to 16 ms tick
+  for (auto& r : running_) read += r->gen->rounds_read();
+  if (read > 0) {
+    if (batch_at_ > 0 && !fresh) {  // the oldest batch has ended: how long it ran
+      batch_ms_[batch_next_] = pass_at - batch_at_;
+      batch_next_ = (batch_next_ + 1) % kBatches;
+      batches_ = std::min(batches_ + 1, kBatches);
+    }
+    batch_at_ = last_on_device() ? pass_at : 0;  // the batch behind it began about as it ended
+    const double out_at = os::now_ms();  // with the results read, the next batch goes out at once
+    if (!launched && opt_.batch_rounds && launch_rounds(&alone) && alone) batch_at_ = out_at;
+  }
+  if (!worked) wait_for_device();
+}
+
+bool Scheduler::last_on_device() const {
+  bool any = false;
+  for (auto& r : running_) {
+    const Generation& g = *r->gen;
+    if (g.done()) continue;
+    if (g.prefilling() || g.in_flight() > 1 || (g.in_flight() == 1 && g.ran())) return false;
+    any = any || g.in_flight() == 1;
+  }
+  return any;
+}
+
+void Scheduler::wait_for_device() {
+  // Every running generation waits for the device.  Where its next result leaves it with nothing to run (one batch
+  // in flight, nothing behind it, no prompt's pass: a generation drafting by lookup holds one round in flight), the
+  // device idles from that batch's end until the host has the next one out: from shortly before the batch is due
+  // (a quarter of the last kBatches batches took less, less two of this thread's sleeps) it looks again at once
+  // instead of sleeping, so that no sleep's lateness (about 1 ms under gVisor, for 100 us asked) lands in the turn.
+  // Otherwise the device has work queued, and a late look costs it nothing.
+  const double now = os::now_ms();
+  bool last = batch_at_ > 0;
+  for (auto& r : running_)
+    last = last && (r->gen->done() || (!r->gen->prefilling() && r->gen->in_flight() <= 1));
+  if (last) {
+    double times[kBatches];
+    std::copy(batch_ms_, batch_ms_ + batches_, times);
+    // a quarter of them shorter: one that began after a batch read late counts short
+    const int at = std::min(batches_ - 1, kBatches / 4);
+    if (at >= 0) std::nth_element(times, times + at, times + batches_);
+    const double due = at >= 0 ? times[at] : 0;
+    if (now >= batch_at_ + due - 2 * sleep_ms_) {
+      std::this_thread::yield();
+      return;
+    }
+  }
+  os::sleep_us(100);  // on Windows a high-resolution timer, not the OS scheduler's 1 to 16 ms tick
+  const double slept = os::now_ms() - now;
+  sleep_ms_ = sleep_ms_ > 0 ? 0.9 * sleep_ms_ + 0.1 * slept : slept;
 }
 
 // Every running generation's next round, jointly scheduled across sessions into batches of at most
 // Engine::batch_rows() rows (core/speculation/batch_schedule.h). In step: they go out when every generation in its
 // round phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds
 // rather than each keeping its own two in flight at its own times.
-bool Scheduler::launch_rounds() {
+bool Scheduler::launch_rounds(bool* alone) {
   for (auto& r : running_)
     if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
+  // Whether the batch goes out onto an idle device: it has run every round in flight (at most one a generation, the
+  // batch before's) and has no prompt's pass (advance_all).
+  *alone = true;
+  for (auto& r : running_) {
+    const Generation& g = *r->gen;
+    if (!g.done() && (g.prefilling() || g.in_flight() > 1 || (g.in_flight() == 1 && !g.ran()))) *alone = false;
+  }
   batch_ready_.clear();
   size_t idx = 0;
   for (auto& r : running_) {
