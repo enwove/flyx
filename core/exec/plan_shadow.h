@@ -31,6 +31,9 @@ struct PlanRecord {
   int prompt_start = 0, prompt_rows = 0, passes = 0, outputs = 0, length = 0;
   double rows = 1, tokens_per_round = 1, round_ms = 0, prefill_ms = 0, decode_ms = 0;
   double cold_pairs = 0, cpu_ms = 0, gpu_ms = 0;  // a round's routed cold pairs, CPU cold ms, inferred G
+  // The bus bill's bytes a round (cold experts, hosted copy scans, exact host rows) where it sampled this request;
+  // -1 where it did not (bus_bill off).
+  double bus_cold = -1, bus_scan = -1, bus_exact = -1;
   std::vector<plan::Forecast> matched;   // every candidate, predicted from this request's measurements
   std::vector<plan::Forecast> at_start;  // ... from the basis it started with (empty for a process's first request)
   int incumbent = -1, choice = -1, choice_at_start = -1;

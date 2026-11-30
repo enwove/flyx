@@ -35,12 +35,17 @@ plan::Shape shape_of_model(const interfaces::Model& model, double resident, uint
   }
   if (s.moe_visits) s.expert_bytes = experts / s.moe_visits;
   s.cold_set_bytes = cold;
+  // The estimate's exact K/V bytes a position count every visit's cache, sliding windows' too (Inkling-2-Mini: 48 at
+  // 2,112 B in FP8): a full-attention state's share is their mean.
+  int visits = 0;
   for (int i = 0; i < d.n_states; ++i) {
     const flyx_state& st = d.states[i];
-    if (st.kind == FLYX_STATE_KV && !st.draft && st.window == 0) s.states += std::max(1, st.layers);
+    if (st.kind != FLYX_STATE_KV || st.draft) continue;
+    visits += std::max(1, st.layers);
+    if (st.window == 0) s.states += std::max(1, st.layers);
   }
   s.copy_bytes = double(plan::copy_position_bytes(d, 2));
-  if (s.states && kv_bytes_per_position) s.kv_bytes = double(kv_bytes_per_position) / s.states;
+  if (visits && kv_bytes_per_position) s.kv_bytes = double(kv_bytes_per_position) / visits;
   return s;
 }
 
@@ -321,6 +326,13 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
     const double cpu_s = f.cpu_cold_seconds - b.facts.cpu_cold_seconds;
     o.cpu_ms = f.path == plan::kCpuPath && cpu_s > 0 ? cpu_s * 1e3 / rounds : 0;
   }
+  flyx_device_stats ds{};
+  if (api->device_stats && api->device_stats(&ds) == 0 && ds.bus_bill.present && ds.bus_bill.samples &&
+      ds.bus_bill.counters_valid && ds.bus_bill.rounds + 2 >= uint64_t(rounds) && ds.bus_bill.rounds <= uint64_t(rounds) + 2) {
+    r.bus_cold = ds.bus_bill.estimated_rx_per_round[FLYX_BUS_COLD_EXPERTS];
+    r.bus_scan = ds.bus_bill.estimated_rx_per_round[FLYX_BUS_HOSTED_COPIES];
+    r.bus_exact = ds.bus_bill.estimated_rx_per_round[FLYX_BUS_EXACT_HOST_ROWS];
+  }
   r.rows = rounds ? double(rows_sum) / rounds : 1;
   r.tokens_per_round = o.tokens_per_round;
   r.round_ms = o.round_ms;
@@ -404,7 +416,9 @@ std::string plan_record_json(const PlanRecord& r) {
                    {"prefill_ms", r.prefill_ms},     {"outputs", r.outputs},         {"decode_ms", r.decode_ms},
                    {"rows", r.rows},                 {"tokens_per_round", r.tokens_per_round},
                    {"round_ms", r.round_ms},         {"length", r.length},           {"cold_pairs", r.cold_pairs},
-                   {"cpu_ms", r.cpu_ms},             {"gpu_ms", r.gpu_ms}};
+                   {"cpu_ms", r.cpu_ms},             {"gpu_ms", r.gpu_ms},
+                   {"bus_rx_per_round", {{"cold_experts", r.bus_cold}, {"hosted_copies", r.bus_scan},
+                                         {"exact_host_rows", r.bus_exact}}}};
   auto list = [](const std::vector<plan::Forecast>& fs) {
     nlohmann::ordered_json a = nlohmann::ordered_json::array();
     for (const auto& f : fs) a.push_back(forecast_json(f));

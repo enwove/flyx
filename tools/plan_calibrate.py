@@ -326,11 +326,33 @@ def errors(runs, calib, same_mode=True):
         if got is None:
             continue
         meas = b["observed"]["round_ms"]
-        rows.append({"src": a, "dst": b, "pred_round": got["round_ms"], "meas_round": meas,
-                     "err": got["round_ms"] / meas - 1, "pred_layout": got["layout"], "pred": got})
-    for a in runs:  # each run's own forecast: exact by construction (G is what it measured)
-        pass
+        row = {"src": a, "dst": b, "pred_round": got["round_ms"], "meas_round": meas,
+               "err": got["round_ms"] / meas - 1, "pred_layout": got["layout"], "pred": got}
+        if fresh_pair(a, b):
+            row["pred_prefill"], row["meas_prefill"] = got["prefill_ms"], b["observed"]["prompt_ms"]
+            row["prefill_err"] = got["prefill_ms"] / b["observed"]["prompt_ms"] - 1
+        rows.append(row)
     return rows
+
+
+def fresh_pair(a, b):
+    """Both prefilled the same prompt from nothing (TTFT comparable)."""
+    oa, ob = a["observed"], b["observed"]
+    return oa["prompt_start"] == 0 and ob["prompt_start"] == 0 and oa["prompt_rows"] == ob["prompt_rows"] and         oa["prompt_ms"] > 0 and ob["prompt_ms"] > 0 and oa["passes"] > 0
+
+
+def fit_pass(runs, c):
+    """Each path's extra a prompt pass over mapped's (pass_ms), from fresh prefills of the same prompt."""
+    c = dict(c)
+    c["pass_ms"] = list(c["pass_ms"])
+    for q in (HYBRID, CPU):
+        d = []
+        for a, b in pairs_of(runs, same_mode=False):
+            if a["path"] == MAPPED and b["path"] == q and fresh_pair(a, b):
+                d.append((b["observed"]["prompt_ms"] - a["observed"]["prompt_ms"]) / a["observed"]["passes"])
+        if d:
+            c["pass_ms"][q] = statistics.median(d)
+    return c
 
 
 def loss(runs, calib):
@@ -375,6 +397,7 @@ def cmd_fit(args):
         print("fit: the records come from %d machines; fit one at a time" % len(machines))
         return 1
     c, v = fit(runs)
+    c = fit_pass(runs, c)
     c["machine"] = int(machines.pop(), 16)
     with open(args.output, "w", encoding="utf-8", newline="\n") as f:
         f.write(encode_calibration(c))
@@ -391,9 +414,18 @@ def summarize(rows, title):
           (title, len(errs), 100 * statistics.median(errs), 100 * max(errs)))
     for r in sorted(rows, key=lambda r: (r["src"]["ctx"], r["src"]["drafter"], r["src"]["path"], r["dst"]["path"])):
         a, b = r["src"], r["dst"]
-        print("  ctx %8s %s  %-6s -> %-6s  predicted %7.2f ms/round, measured %7.2f (%+5.1f%%); hosted %d/%d" % (
-            a["ctx"], "w" if b["drafter"] else "p", NAMES[a["path"]], NAMES[b["path"]], r["pred_round"],
-            r["meas_round"], 100 * r["err"], r["pred_layout"]["hosted"], ran_layout(b)["hosted"]))
+        pl, al = r["pred_layout"], ran_layout(b)
+        extra = ""
+        if "prefill_err" in r:
+            extra = "; prompt %.0f vs %.0f ms (%+.1f%%)" % (r["pred_prefill"], r["meas_prefill"], 100 * r["prefill_err"])
+        print("  ctx %8s %s>%s %-6s -> %-6s  %7.2f vs %7.2f ms/round (%+5.1f%%); layout hosted %d/%d D %d/%d S %d/%d%s" % (
+            a["ctx"], "w" if a["drafter"] else "p", "w" if b["drafter"] else "p", NAMES[a["path"]], NAMES[b["path"]],
+            r["pred_round"], r["meas_round"], 100 * r["err"], pl["hosted"], al["hosted"], pl["device_positions"],
+            al["device_positions"], pl["strata_from"], al["strata_from"], extra))
+    pre = [abs(r["prefill_err"]) for r in rows if "prefill_err" in r]
+    if pre:
+        print("%s: %d prompt forecasts, median |error| %.1f%%, worst %.1f%%" % (
+            title, len(pre), 100 * statistics.median(pre), 100 * max(pre)))
 
 
 def rankings(runs, calib):
@@ -442,7 +474,7 @@ def cmd_validate(args):
         return 0
     if calib is None:
         calib = runs[0]["calibration"] if runs else new_calibration()
-    summarize(errors(runs, calib), "in sample")
+    summarize(errors(runs, calib, same_mode=False), "in sample")
     rankings(runs, calib)
     return 0
 
