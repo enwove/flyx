@@ -224,23 +224,31 @@ OptionSpec kernel_int_choice_opt(const char* name, int KernelOptions::*ptr, std:
   };
 }
 
-// A kernel option of named values, stored as the name's index in `names`.
-OptionSpec kernel_name_choice_opt(const char* name, int KernelOptions::*ptr, std::initializer_list<const char*> names) {
+// A kernel option of named values or auto (the default: `given` false, the value the struct's own until a load
+// resolves it); a named value sets `given`, which keeps it at load and in the description.
+OptionSpec auto_name_choice_opt(const char* name, int KernelOptions::*ptr, bool BackendOptions::*given,
+                                std::initializer_list<const char*> names) {
   std::vector<const char*> choices(names);
   return {
       name,
-      [ptr, choices](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+      [ptr, given, choices](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+        if (val == "auto") {
+          o->kernels.*ptr = KernelOptions{}.*ptr;
+          o->*given = false;
+          return true;
+        }
         for (size_t i = 0; i < choices.size(); ++i)
           if (val == choices[i]) {
             o->kernels.*ptr = int(i);
+            o->*given = true;
             return true;
           }
         *err = "bad value \"" + val + "\" for " + key;
         return false;
       },
-      [name, ptr, choices](const BackendOptions& o, const BackendOptions& def) -> std::string {
+      [name, ptr, given, choices](const BackendOptions& o, const BackendOptions& def) -> std::string {
         const int v = o.kernels.*ptr;
-        if (v == def.kernels.*ptr) return "";
+        if (v == def.kernels.*ptr && !(o.*given)) return "";
         return std::string(name) + "=" + (v >= 0 && size_t(v) < choices.size() ? choices[size_t(v)] : "?");
       },
   };
@@ -314,6 +322,7 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("expert_hybrid_wait_us", &BackendOptions::expert_hybrid_wait_us),
       flag_opt("expert_gather", &BackendOptions::expert_gather),
       flag_opt("expert_overlap", &BackendOptions::expert_overlap),
+      flag_opt("expert_split_strict", &BackendOptions::expert_split_strict),
       {"expert_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
@@ -346,7 +355,19 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_mapped_output", &BackendOptions::expert_mapped_output),
       flag_opt("expert_integer", &BackendOptions::expert_integer),
       flag_opt("expert_cpu_kernels", &BackendOptions::expert_cpu_kernels),
-      bool_choice_opt("expert_cpu_order", &BackendOptions::expert_cpu_gpu_order, "gpu", "ggml"),
+      // auto (the default): resolve_nvfp4_decode's choice at load (gpu on an NVFP4 expert file under q8x, else ggml).
+      {"expert_cpu_order",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "ggml", "gpu"}, err)) return false;
+         o->expert_cpu_gpu_order = val == "gpu";
+         o->expert_cpu_order_given = val != "auto";
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_cpu_gpu_order != def.expert_cpu_gpu_order || o.expert_cpu_order_given
+                    ? std::string("expert_cpu_order=") + (o.expert_cpu_gpu_order ? "gpu" : "ggml")
+                    : "";
+       }},
       whole_opt("expert_cpu_profile", &BackendOptions::expert_cpu_profile),
       flag_opt("expert_cpu_pool", &BackendOptions::expert_cpu_pool),
       whole_opt("expert_cpu_spin_us", &BackendOptions::expert_cpu_spin_us),
@@ -621,14 +642,18 @@ const std::vector<OptionSpec>& option_specs() {
       // Inkling-2's rounds (kEnvAliases: the environment spellings they had before they were options).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
-      kernel_name_choice_opt("moe_nvfp4_rounds", &KernelOptions::moe_nvfp4_rounds, {"mma", "vec", "q8"}),
-      kernel_name_choice_opt("moe_situ", &KernelOptions::moe_situ, {"fast", "exact"}),
+      // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
+      // fast).
+      auto_name_choice_opt("moe_nvfp4_rounds", &KernelOptions::moe_nvfp4_rounds, &BackendOptions::nvfp4_rounds_given,
+                           {"mma", "vec", "q8"}),
+      auto_name_choice_opt("moe_situ", &KernelOptions::moe_situ, &BackendOptions::moe_situ_given, {"fast", "exact"}),
       // moe_nvfp4_rounds' spelling of 2026-11-29: 1 vec, 0 mma (moe_nvfp4_rounds names the choice it makes).
       {"moe_vec_rounds",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          bool vec = false;
          if (!parse_flag_val(key, val, &vec, err)) return false;
          o->kernels.moe_nvfp4_rounds = vec ? kNvfp4RoundsVec : kNvfp4RoundsMma;
+         o->nvfp4_rounds_given = true;
          return true;
        },
        [](const BackendOptions&, const BackendOptions&) -> std::string { return ""; }},
@@ -847,7 +872,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
-    std::string expert_path;
+    std::string nvfp4_decode, expert_path;
+    resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);
     resolve_expert_path(*desc, &resolved, &expert_path);
     if (!nvfp4_inputs(*desc, &resolved.kernels.prefill_fp4, &err)) return fail(err);
     if (resolved.embed == 0) {
@@ -932,6 +958,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (inputs.empty()) inputs = "exact";
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s; inputs %s\n", describe(m->opt).c_str(),
                    table.c_str(), inputs.c_str());
+      if (!nvfp4_decode.empty()) std::fprintf(stderr, "flyx-cuda: NVFP4 decode %s\n", nvfp4_decode.c_str());
       if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());
     }
   }
