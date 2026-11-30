@@ -434,6 +434,11 @@ class Engine {
     // --prefill-chunk).
     int base_rows = 0, planned = 2;
     uint64_t planned_room = 0;
+    // The most device bytes a residency change towards more experts took beyond the estimate's difference (pages are
+    // placed a plane at a time: about 54 MB for one expert a layer more on Q2_K_XL, 71 MB for sixteen), measured on
+    // the load's seed and on every move since: a plan that takes room prices it too (plan_candidate), so a move in
+    // place does not run the device short part way.
+    uint64_t overshoot = 0;
     bool widths = false;
     flyx_open_options open{};  // the load's open options, for estimates at other splits
     std::string open_text;     // their backend options

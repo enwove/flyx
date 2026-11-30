@@ -155,7 +155,8 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   // passes' shared buffers give back or take.
   uint64_t room = ledger_.budget() ? ledger_.available() + (own_held ? session.size.device : 0) : UINT64_MAX / 2;
   const uint64_t ws_now = budget_.workspace.bytes(), ws = rows == prefill_chunk_ ? ws_now : workspace_at(rows);
-  const int64_t grows = int64_t(w->first) - int64_t(now->first) + (int64_t(ws) - int64_t(ws_now));
+  const int64_t grows = int64_t(w->first) - int64_t(now->first) + (int64_t(ws) - int64_t(ws_now)) +
+                        (w->first > now->first ? int64_t(dyn_.overshoot) : 0);
   if (grows > 0) {
     if (uint64_t(grows) >= room) return false;
     room -= uint64_t(grows);
@@ -416,7 +417,15 @@ void Engine::plan_seed_link() {
     flyx_residency_cost down{}, up{};
     const double m0 = os::now_ms();
     if (api_->set_expert_residency(bm_, experts - 1, &down) == 0) {
+      flyx_memory_info at_down{}, at_up{};
+      api_->memory(bm_, &at_down);
       const int back = api_->set_expert_residency(bm_, experts, &up);
+      api_->memory(bm_, &at_up);
+      const auto lo = plan_weights_at(experts - 1), hi = plan_weights_at(experts);
+      if (back == 0 && lo && hi && at_up.weights > at_down.weights && hi->first > lo->first)
+        dyn_.overshoot = std::max<uint64_t>(dyn_.overshoot, (at_up.weights - at_down.weights) -
+                                                                std::min(at_up.weights - at_down.weights,
+                                                                         hi->first - lo->first));
       const double wall = os::now_ms() - m0;
       const uint64_t bytes = down.bytes + up.bytes;
       const double copy_ms = down.ms + up.ms;
@@ -431,10 +440,10 @@ void Engine::plan_seed_link() {
   }
   if (opt_.verbose)
     log::info("flyx: request plans' link: copies %.1f GB/s (measured in %.0f ms), a move's pages %.1f GB/s and %.0f ms "
-              "beside them (one expert a layer down and back in %.0f ms), a prompt pass %.1f ms beside its rows and "
-              "reads (%d rows timed in %.1f ms at load)",
+              "beside them (one expert a layer down and back in %.0f ms, up %.0f MB past its estimate), a prompt pass "
+              "%.1f ms beside its rows and reads (%d rows timed in %.1f ms at load)",
               dyn_.link.bytes_per_ms / 1e6, t1 - t0, dyn_.link.switch_bytes_per_ms / 1e6, dyn_.link.switch_fixed_ms,
-              os::now_ms() - t1, dyn_.link.pass_ms, calib_pass_rows_, calib_pass_ms_);
+              os::now_ms() - t1, dyn_.overshoot / 1e6, dyn_.link.pass_ms, calib_pass_rows_, calib_pass_ms_);
 }
 
 bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, std::string* note) {
@@ -593,11 +602,18 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
       moved_to = target.experts;  // moved, so undone from there
       residency_note = "; the weights' lease found no room for the pages";
     }
-    if (opt_.verbose && residency_ok) {
+    if (rc == 0) {
       flyx_memory_info m{};
       api_->memory(bm_, &m);
-      log::info("flyx: request plan move: the weights %.3f GB on the device at %d experts (%+.3f GB)", m.weights / 1e9,
-                target.experts, (double(m.weights) - double(weights_before)) / 1e9);
+      const auto from = plan_weights_at(before_experts), to = plan_weights_at(target.experts);
+      if (from && to && m.weights > weights_before && to->first > from->first) {
+        const uint64_t took = m.weights - weights_before, est = to->first - from->first;
+        std::lock_guard<std::mutex> lock(plan_mu_);
+        dyn_.overshoot = std::max<uint64_t>(dyn_.overshoot, took - std::min(took, est));
+      }
+      if (opt_.verbose)
+        log::info("flyx: request plan move: the weights %.3f GB on the device at %d experts (%+.3f GB)",
+                  m.weights / 1e9, target.experts, (double(m.weights) - double(weights_before)) / 1e9);
     }
     if (residency_ok) {
       moved_to = target.experts;
