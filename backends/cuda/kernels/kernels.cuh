@@ -227,7 +227,6 @@ struct KernelOptions {
   // Prompt-pass fusion and launch options, each the same bits as without it:
   bool prefill_proj_fuse = false;  // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
-  bool attn_heavy_first = false;   // relative attention's prefill: the blocks of the last rows (the most keys) first
 };
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
 // GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the

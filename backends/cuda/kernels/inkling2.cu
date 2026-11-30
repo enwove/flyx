@@ -1615,8 +1615,7 @@ __global__ void __launch_bounds__(128)
                         const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink,
                         const float* __restrict__ gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
                         int window, int rows, float scale, const DevParams* P, int pos_add, int k_lo, int k_hi,
-                        int first_win, int last_win, float* __restrict__ state, Out out, int ld_out,
-                        int heavy_first) {
+                        int first_win, int last_win, float* __restrict__ state, Out out, int ld_out) {
   pdl_trigger();
   constexpr int KT = rel_flash_kt<HD>(), LD = HD + 8, NT = HD / 8, ST = KT / 8;
   constexpr float kLog2e = 1.4426950408889634f;
@@ -1628,10 +1627,7 @@ __global__ void __launch_bounds__(128)
   kv16(*Vs)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw + size_t(64 + KT) * LD * sizeof(kv16));
   float* Rs = reinterpret_cast<float*>(sm_raw + size_t(64 + 2 * KT) * LD * sizeof(kv16));
 
-  // heavy_first (option attn_heavy_first): the last block of rows, which reads the most keys of a causal pass, is
-  // launched first, so the longest blocks do not end the grid alone.  Each block computes what it always did.
-  const int rblock = heavy_first ? int(gridDim.y) - 1 - int(blockIdx.y) : int(blockIdx.y);
-  const int h = blockIdx.x, r0 = rblock * 64, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int h = blockIdx.x, r0 = blockIdx.y * 64, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int g = lane >> 2, t = lane & 3;
   const int kvh = h / (nh / nkv);
   const int base = P->position + pos_add;
@@ -2542,7 +2538,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                                            : Out{nullptr, nullptr, nullptr};
   k_rel_flash_prefill<HD, FP8><<<dim3(nh, ceil_div(rows, 64)), 128, smem, L.st>>>(
       q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
-      k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(opts(L).attn_heavy_first));
+      k_lo, k_hi, first_win, last_win, win.state, dst, ld_out);
   return true;
 }
 
