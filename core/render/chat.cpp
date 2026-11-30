@@ -747,8 +747,12 @@ std::vector<std::string> ChatTemplate::reply_tokens() const {
   return impl_ ? impl_->chat->reply_tokens() : std::vector<std::string>();
 }
 
-bool ChatTemplate::thinking_markers(std::string* open, std::string* close, std::string* answer) const {
-  return impl_ && impl_->chat->thinking_markers(open, close, answer);
+bool ChatTemplate::thinking_markers(std::string* open, std::string* close) const {
+  return impl_ && impl_->chat->thinking_markers(open, close);
+}
+
+const interfaces::SpentBudget* ChatTemplate::spent_budget(bool calls) const {
+  return impl_ ? impl_->chat->spent_budget(calls) : nullptr;
 }
 
 std::unique_ptr<OutputParser> ChatTemplate::parser(const RenderedChat& r, const std::vector<ojson>* tools) const {

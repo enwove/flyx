@@ -28,9 +28,20 @@ std::unique_ptr<interfaces::OutputParser> make_harmony_parser(bool in_reasoning,
 
 // A reply's thinking as a thinking budget counts and ends it (interfaces::Chat::thinking_markers): an analysis message
 // with no recipient, from its header "<|start|>assistant<|channel|>analysis<|message|>" (the generation prompt's
-// <|start|>assistant begins the first one's) to its <|end|>; after a close of the budget's, the final channel's header
-// "<|start|>assistant<|channel|>final<|message|>", so that the reply answers next.
-void harmony_thinking_markers(std::string* open, std::string* close, std::string* answer);
+// <|start|>assistant begins the first one's) to its <|end|>.  The reply's next message is the model's.
+void harmony_thinking_markers(std::string* open, std::string* close);
+
+// What a spent budget refuses (interfaces::Chat::spent_budget), so that after it the reply is its final message or a
+// tool call, on the reply's text as the parser reads it: a header's channel word, as it is typed, only a beginning of
+// final or, where the request offers tools (calls), of commentary, and ended only as all of one; a message header may
+// end (<|message|>, or a token whose text begins to spell it) only where the parser reads it as the final channel's
+// message or as a call, a recipient functions.NAME in its role or after its channel
+// ("<|start|>assistant to=functions.NAME<|channel|>commentary json<|message|>",
+// "<|start|>assistant<|channel|>commentary to=functions.NAME <|constrain|>json<|message|>"), and nothing that would
+// leave a header unable to end so (commentary's recipient only functions.'s beginning until it is a function's); and
+// until the reply's first message since the close has begun, no end of the reply (a stop token: <|return|>, <|call|>,
+// <|endoftext|>; SpentBudget::may_stop).  A header's other text, <|end|> among it, and a message's text are free.
+const interfaces::SpentBudget* harmony_spent_budget(bool calls);
 
 // The control tokens a reply is written with, by their text (interfaces::Chat::reply_tokens).  <|return|> and
 // <|call|> end the reply (the model file's stop tokens), and are not among them.

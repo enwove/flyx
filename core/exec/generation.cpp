@@ -148,8 +148,10 @@ bool Generation::start() {
   // A request naming no limit takes the engine's (serve --max-tokens, the model's own), else the context's end.
   max_new_ = output_limit(*e_, req_);
   g_.limit = static_cast<int32_t>(std::min<long long>(static_cast<long long>(n_) + max_new_ - 1, max_ctx));
-  thinking_ = ThinkingBudget(req_.thinking_open, req_.thinking_close, req_.thinking_answer, req_.thinking_budget,
-                             req_.thinking_inside, prompt);
+  std::vector<int32_t> stops(g_.stop_ids, g_.stop_ids + g_.n_stop_ids);
+  std::sort(stops.begin(), stops.end());
+  thinking_ = ThinkingBudget(req_.thinking_open, req_.thinking_close, req_.thinking_refusals, req_.thinking_budget,
+                             req_.thinking_inside, prompt, std::move(stops));
   // A grammar: the first token is chosen under its mask (nothing to undo before it); later tokens are checked after
   // each round.  A thinking budget, at least 1, is not spent before the first token: it has no say in it.
   if (!req_.prefill_only && constrained()) {
@@ -423,6 +425,18 @@ void Generation::fill_mask(bool again) {
   const size_t words = mask_.size();
   if (req_.grammar) req_.grammar->allowed(mask_.data());
   else std::fill(mask_.begin(), mask_.end(), ~0u);
+  if (again && thinking_.refusing()) {
+    const std::vector<uint32_t> grammar = mask_;  // the grammar's mask, kept for where the budget gives way
+    thinking_.refuse(mask_.data(), words);
+    if (std::any_of(mask_.begin(), mask_.end(), [](uint32_t w) { return w != 0; })) return;
+    // The grammar takes only tokens the budget refuses here: holding to both would leave no token to choose.  The
+    // reply goes on unbudgeted.
+    log::info("flyx: the reply's grammar takes only what its thinking budget refuses here: its thinking budget is not "
+              "kept");
+    mask_ = grammar;
+    thinking_ = ThinkingBudget();
+    return;
+  }
   const int32_t f = again || thinking_.imposed() ? thinking_.forced() : -1;
   if (f < 0 || size_t(f) / 32 >= words) return;
   const uint32_t bit = 1u << (f % 32);

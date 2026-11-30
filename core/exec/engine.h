@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/exec/telemetry.h"
+#include "core/exec/thinking_budget.h"
 #include "core/grammar/grammar.h"
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
@@ -201,6 +202,12 @@ class Engine {
   const Tokenizer& tokenizer() const { return tok_; }
   // The chat template (check ok(): a file without one still runs raw prompts).
   const ChatTemplate& chat() const { return chat_; }
+  // What a spent thinking budget refuses as this model's tokenizer has it (ChatTemplate::spent_budget with each
+  // token's text, the vocabulary read once, at load), for a request whose reply may call tools (calls) or one whose
+  // reply may not; null where the format refuses nothing.
+  std::shared_ptr<const ThinkingBudget::Refusals> thinking_refusals(bool calls) const {
+    return thinking_refusals_[calls ? 1 : 0];
+  }
   const ModelFile& model_file() const { return file_; }
   const flyx_backend_api* api() const { return api_; }
   const std::string& backend_name() const { return backend_name_; }
@@ -348,6 +355,7 @@ class Engine {
   ModelFile file_;
   Tokenizer tok_;
   ChatTemplate chat_;
+  std::shared_ptr<const ThinkingBudget::Refusals> thinking_refusals_[2];  // without calls, with
   std::unique_ptr<os::DynLib> lib_;
   const flyx_backend_api* api_ = nullptr;
   std::string backend_name_;

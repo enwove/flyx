@@ -356,9 +356,10 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
   gen.grammar = out->grammar.get();
   // A thinking budget: the format's markers as the model's tokenizer writes them, special tokens read (Inkling-2's
   // and harmony's are control tokens), so that what is counted and written is the model's own, never a number fixed
-  // here.
-  std::string open, close, answer;
-  if (rq.thinking_budget >= 0 && e.chat().thinking_markers(&open, &close, &answer)) {
+  // here; and what a spent budget refuses, made at load (Engine::thinking_refusals), as the reply's parser reads it:
+  // whether the reply may call tools (the request offers some).
+  std::string open, close;
+  if (rq.thinking_budget >= 0 && e.chat().thinking_markers(&open, &close)) {
     auto tokens = [&](const std::string& text) {
       const std::vector<TextSpan> all = {{0, text.size()}};
       return e.tokenizer().encode(text, &all);
@@ -366,8 +367,8 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
     gen.thinking_budget = rq.thinking_budget;
     gen.thinking_open = tokens(open);
     gen.thinking_close = tokens(close);
-    gen.thinking_answer = tokens(answer);
     gen.thinking_inside = rc.in_reasoning;
+    gen.thinking_refusals = e.thinking_refusals(rq.rules.tools != ReplyRules::kNone && !rq.tools.empty());
   }
   if (rq.split_output)
     out->parser = e.chat().parser(rc, rq.rules.tools == ReplyRules::kNone ? nullptr : &rq.tools);
