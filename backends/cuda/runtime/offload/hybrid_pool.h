@@ -73,6 +73,9 @@ class HybridTuner {
   bool round(int64_t round_ns, int tokens = 1, int rounds = 1);  // rounds: how many launches the length spans
   // The share a slot's next visit takes, and the cap the round starting takes.
   int share(int slot) const { return slot >= 0 && slot < kHybridSlots ? std::min(tune_[slot].share, cap()) : 0; }
+  // A plan's prior (plan_apply): every slot no visit has measured yet takes `share`, at least kStep (so the take still
+  // measures it) and at most the ceiling; a measured slot keeps what it learned.
+  void seed(int share);
   bool spin_trial() const { return trial_.on && trial_.spin; }
   int cap() const { return trial_.on && candidate_round(trial_.round) ? trial_.candidate : cap_; }
   // Per token: the round starting hands nothing and its incumbent hands nothing either, so it runs the plain mapped
@@ -176,6 +179,9 @@ class HybridPool {
   // runs its plain rounds first.  Its revision moves, so an observation from before is discarded.  False where no
   // online take was set up (tune).
   bool restart(int start, int cap);
+  // The same as a prior (HybridTuner::seed, both row classes): what the take learned stays.  False without an online
+  // take.
+  bool seed(int share);
   bool tuned() const { return share_ != nullptr; }
   int ceiling() const { return load_ceiling_; }
 

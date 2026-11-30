@@ -190,8 +190,9 @@ double whole_pair_share(const Rates& r);
 // FLYX_PLAN=live: what a loaded model takes between requests without another representation.  Two of the plan's
 // axes already have online controllers that act a round at a time (the hybrid's per-token take moves its share down
 // to the plain mapped round; the speculation chooser drafts width 0), so a live plan does only what they cannot:
-// restart the hybrid's take from the share the forecast gives (the hybrid's split where the plan decodes on the
-// hybrid, 0 where it decodes mapped), on a hybrid load, where the plan differs from the loaded one in nothing else.
+// seed the hybrid's take with the share the forecast gives (the hybrid's split where the plan decodes on the hybrid,
+// low where it decodes mapped) for the slots the take has not measured, on a hybrid load, where the plan differs
+// from the loaded one in nothing else; what the take measured outranks the forecast.
 // The rest (the CPU path's own archive, another rounds kernel, wider prompt passes, the drafter's memory freed, a
 // layout move) needs a representation change or a reload, not live (`why`).
 struct LiveAction {

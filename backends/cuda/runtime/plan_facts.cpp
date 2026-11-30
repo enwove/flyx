@@ -78,8 +78,10 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
     if (plan) {
       if (plan->hybrid_mode > 0 && (!pool || plan->hybrid_mode != hybrid_mode_of(m)))
         return fail("plan_apply: the hybrid's mode is the load's (another needs another load)");
-      if (!pool || !pool->restart(plan->hybrid_start, plan->hybrid_cap))
-        return fail("plan_apply: this load has no online hybrid take to restart");
+      const bool ok = !pool                ? false
+                      : plan->hybrid_restart ? pool->restart(plan->hybrid_start, plan->hybrid_cap)
+                      : plan->hybrid_start < 0 || pool->seed(plan->hybrid_start);
+      if (!ok) return fail("plan_apply: this load has no online hybrid take to seed or restart");
       m->plan_epoch.store(plan->epoch, std::memory_order_relaxed);
     }
     out->epoch = m->plan_epoch.load(std::memory_order_relaxed);

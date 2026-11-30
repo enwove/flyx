@@ -350,7 +350,8 @@ void PlanShadow::apply_live(const flyx_backend_api* api, flyx_bmodel* bm, Begin*
     return;
   const plan::LiveAction a = plan::live_action(in_, candidates_[size_t(pick)]);
   if (!a.live) return;
-  const flyx_cold_plan p{a.hybrid_start, a.hybrid_cap, a.hybrid_mode, 0, epoch_ + 1};
+  // A prior for the take's unmeasured slots, never a restart: what the tuner measured outranks the forecast.
+  const flyx_cold_plan p{a.hybrid_start, -1, a.hybrid_mode, 0, epoch_ + 1};
   flyx_cold_state st{};
   if (api->plan_apply(bm, &p, &st) != 0) {
     b->live_why = std::string("plan_apply: ") + api->last_error();
@@ -360,7 +361,7 @@ void PlanShadow::apply_live(const flyx_backend_api* api, flyx_bmodel* bm, Begin*
   applied_ = pick;
   b->applied = plan::candidate_name(candidates_[size_t(pick)]);
   if (verbose_)
-    log::info("flyx: plan (live, epoch %llu): %s (the hybrid's take restarted at %d/255)",
+    log::info("flyx: plan (live, epoch %llu): %s (the hybrid's unmeasured slots seeded at %d/255)",
               static_cast<unsigned long long>(epoch_), b->applied.c_str(), a.hybrid_start);
 }
 

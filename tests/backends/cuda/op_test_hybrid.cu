@@ -497,8 +497,27 @@ void hybrid_restart_case() {
     ok &= pool.restart(64, 100) && all(64) && pool.tune_stats().cap == 100;
     ok &= pool.restart(-1, -1) && all(128) && pool.tune_stats().cap == 160;
   }
-  check(ok, "hybrid restart: the take restarts at the share asked within the load's ceiling, its arm's revision "
-            "moves, a per-token controller at zero runs plain rounds; none without an online take");
+  // A prior (seed): a measured slot keeps its share; an unmeasured one takes the seed, at least the probe step and at
+  // most the ceiling.
+  {
+    HybridTuner t(128, 160);
+    int share = 0;
+    t.measured(0, 0, 1000000, &share);  // slot 0 answered in time: measured
+    const int learned = t.share(0);
+    t.seed(0);
+    ok &= t.share(0) == learned && t.share(2) == HybridTuner::kStep;
+    t.seed(255);
+    ok &= t.share(0) == learned && t.share(2) == 160;
+    HybridPool pool(1, cpu_gate_up_isa());
+    std::vector<uint8_t> shares(kHybridSlots, 0);
+    ok &= !pool.seed(64);
+    pool.tune(shares.data(), 128, 160, false, false);
+    const uint64_t r0 = pool.revision(1);
+    ok &= pool.seed(64) && shares[3] == 64 && pool.revision(1) != r0;
+  }
+  check(ok, "hybrid restart and seed: a restart starts at the share asked within the load's ceiling, its arm's "
+            "revision moves, a per-token controller at zero runs plain rounds; a seed sets only unmeasured slots, at "
+            "least the probe step; neither without an online take");
 }
 
 void hybrid_long_round_case() {

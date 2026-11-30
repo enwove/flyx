@@ -392,6 +392,21 @@ void HybridPool::consume_observation(int wide) {
   (wide ? wide_stats_ : stats_) = tuner.stats();
 }
 
+bool HybridPool::seed(int share) {
+  std::lock_guard lead(lead_mu_);
+  if (!share_) return false;
+  tuner_.seed(share);
+  if (wide_) wide_->seed(share);
+  for (int wide = 0; wide < 2; ++wide) publish_arm(wide);
+  return true;
+}
+
+void HybridTuner::seed(int share) {
+  const int s = std::clamp(share, std::min(kStep, ceiling_), ceiling_);
+  for (Tune& t : tune_)
+    if (!t.used) t.share = s;
+}
+
 bool HybridPool::restart(int start, int cap) {
   std::lock_guard lead(lead_mu_);
   if (!share_) return false;

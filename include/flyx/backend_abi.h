@@ -1065,12 +1065,15 @@ typedef struct {
 } flyx_plan_facts;
 
 /* ABI 62: a cold-expert plan applied to a loaded model between requests (plan_apply), only what the loaded
- * representation computes with the same bits: the hybrid's online take restarted from a share.  -1 keeps a field. */
+ * representation computes with the same bits: the hybrid's online take seeded (or restarted) from a share.  -1 keeps
+ * a field. */
 typedef struct {
   int32_t hybrid_start;  /* every slot's share at the restart (0..255, of a visit's host candidates) */
   int32_t hybrid_cap;    /* the take's ceiling (0..255) */
   int32_t hybrid_mode;   /* what a share hands the CPU: 1 gate|up, 2 whole pairs (gate|up, SiTU and down) */
-  int32_t pad0;
+  /* 0: a prior, the share of every slot the take has not measured yet (at least its probe step); what it learned
+   * stays.  1: the take restarted from hybrid_start within hybrid_cap, what it learned forgotten (tests). */
+  int32_t hybrid_restart;
   uint64_t epoch;        /* the engine's plan epoch, reported back in flyx_cold_state */
 } flyx_cold_plan;
 
