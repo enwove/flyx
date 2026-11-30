@@ -618,7 +618,7 @@ const std::vector<OptionSpec>& option_specs() {
       // Inkling-2's rounds (kEnvAliases: the environment spellings they had before they were options).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
-      kernel_name_choice_opt("moe_nvfp4_rounds", &KernelOptions::moe_nvfp4_rounds, {"mma", "vec"}),
+      kernel_name_choice_opt("moe_nvfp4_rounds", &KernelOptions::moe_nvfp4_rounds, {"mma", "vec", "q8"}),
       // moe_nvfp4_rounds' spelling of 2026-11-29: 1 vec, 0 mma (moe_nvfp4_rounds names the choice it makes).
       {"moe_vec_rounds",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {

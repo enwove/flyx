@@ -1865,7 +1865,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   // a launch between them: the norm the gate|up GEMM's 8-bit rows beside the router's float32 ones, and that GEMM
   // the down GEMM's bf16 rows (in moe_act: the scratch's own bf16 rows lie over the 8-bit ones it is reading).
   const MoeScratch* msc = rv.b.moe_sc.pairs ? &rv.b.moe_sc : nullptr;
-  const bool round_q8 = !f.body_only && !f.separate_gate_up && fused && ps.round && moe_round_q8(f.gate_up, R, K, H, msc);
+  const bool round_q8 =
+      !f.body_only && !f.separate_gate_up && fused && ps.round && moe_round_q8(f.gate_up, R, K, H, msc, L);
   bool norm_done = false;
   const float* cur = rv.b.x;
 

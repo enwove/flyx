@@ -3,6 +3,7 @@
 // relative-position-bias attention, sparse MoE) and DSpark drafter kernels against float64 refs.
 #include <cstdlib>
 #include <limits>
+#include <tuple>
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 
@@ -2825,6 +2826,102 @@ void test_inkling2_moe() {
                        moe_round_bf16_down(nvfp4_down, 4, top_k, I, &msc, Launch{});
       std::printf("  %-4s nvfp4 default: the tensor cores at every width, bf16 down inputs\n", mma ? "ok" : "FAIL");
       if (!mma) ++g_fail;
+    }
+    // NVFP4 rounds in 8 bits (moe_nvfp4_rounds=q8: the GGML rounds' staged inputs on the dp4a tile over the planes),
+    // against float64 on those inputs (the rows and the activations rounded to 8 bits a 32-value group, as the GGML
+    // block experts' rounds take theirs): calls of 1, 8 and 16 rows and a wide round of 37, gate|up raw, SiTU and down;
+    // fused == unfused (situ_rows); every row's bits those it has alone (class R), gate|up and down; and a pass of
+    // more than 16 rows (37, and a call of 4 of its rows) the tensor cores' bits, as the other rounds' kinds keep.
+    {
+      KernelOptions q8_opts = opts(TL);
+      q8_opts.moe_vec = false;
+      q8_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+      struct Got {
+        Vec raw, act, unfused, out;
+      };
+      auto run = [&](const KernelOptions* o, int r0, int rows, int pass, bool round) {
+        Launch l = TL;
+        l.opt = o;
+        l.pass_rows = pass;
+        l.round_rows = round;
+        const size_t pair = size_t(r0) * top_k, M = size_t(rows) * top_k;
+        float* raw = dev<float>(M * 2 * I);
+        float* act = dev<float>(M * I);
+        float* unfused = dev<float>(M * I);
+        float* y = dev<float>(size_t(rows) * H);
+        moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair, rows, top_k, I, H, beta, lb, false, raw, 2 * I, &msc,
+                    l);
+        situ_rows(raw, 2 * I, I, beta, lb, unfused, I, int(M), 0);
+        moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair, rows, top_k, I, H, beta, lb, true, act, I, &msc, l);
+        moe_down(act, I, nvfp4_down, d_eidx + pair, d_ew + pair, rows, top_k, H, I, y, H, false, &msc, l);
+        Got g{down(raw, M * 2 * I), down(act, M * I), down(unfused, M * I), down(y, size_t(rows) * H)};
+        for (void* q : {(void*)raw, (void*)act, (void*)unfused, (void*)y}) cudaFree(q);
+        return g;
+      };
+      // float64 on the 8-bit inputs, rows [r0, r0 + rows).
+      auto want = [&](int r0, int rows) {
+        Got w{Vec(size_t(rows) * top_k * 2 * I), Vec(size_t(rows) * top_k * I), {}, Vec(size_t(rows) * H, 0.0)};
+        for (int r = r0; r < r0 + rows; ++r) {
+          Vec xr(x.begin() + ptrdiff_t(r) * H, x.begin() + ptrdiff_t(r + 1) * H);
+          round_q8_inplace(xr.data(), H);
+          for (int k = 0; k < top_k; ++k) {
+            const int e = eidx[size_t(r) * top_k + k];
+            const size_t at = size_t(r - r0) * top_k + k;
+            Vec gu(size_t(2 * I));
+            ops::linear_expert_f64(xr.data(), H, gu_f64.data(), e, 2 * I, gu.data());
+            std::copy(gu.begin(), gu.end(), w.raw.begin() + ptrdiff_t(at) * 2 * I);
+            Vec a(static_cast<size_t>(I));
+            for (int i = 0; i < I; ++i) a[size_t(i)] = ops::situ(gu[size_t(i)], gu[size_t(I + i)], beta, lb);
+            std::copy(a.begin(), a.end(), w.act.begin() + ptrdiff_t(at) * I);
+            round_q8_inplace(a.data(), I);
+            Vec dn(static_cast<size_t>(H));
+            ops::linear_expert_f64(a.data(), I, dn_f64.data(), e, H, dn.data());
+            for (int c = 0; c < H; ++c) w.out[size_t(r - r0) * H + c] += ew[size_t(r) * top_k + k] * dn[size_t(c)];
+          }
+        }
+        return w;
+      };
+      std::vector<Got> alone;  // each row by itself, a round of one row
+      for (int r = 0; r < R; ++r) alone.push_back(run(&q8_opts, r, 1, 0, true));
+      struct Case {
+        int r0, rows;
+        bool round;
+        const char* what;
+      };
+      for (const Case& c : {Case{19, 1, false, "1 row"}, Case{16, 8, false, "8 rows"}, Case{0, 16, false, "16 rows"},
+                            Case{0, R, true, "a wide round of 37"}}) {
+        const Got g = run(&q8_opts, c.r0, c.rows, 0, c.round), w = want(c.r0, c.rows);
+        const std::string at = std::string("nvfp4 q8 rounds ") + c.what;
+        expect(at + " gate|up raw", g.raw, w.raw, 5e-5);
+        expect(at + " gate|up SiTU", g.act, w.act, 1.5e-4);
+        expect(at + " down", g.out, w.out, 5e-5);
+        expect_bits(at + " fused == unfused", g.act, g.unfused);
+        Got each;
+        for (int r = c.r0; r < c.r0 + c.rows; ++r) {
+          const Got& a = alone[size_t(r)];
+          each.raw.insert(each.raw.end(), a.raw.begin(), a.raw.end());
+          each.act.insert(each.act.end(), a.act.begin(), a.act.end());
+          each.out.insert(each.out.end(), a.out.begin(), a.out.end());
+        }
+        expect_bits(at + " == each row alone (gate|up)", g.act, each.act);
+        expect_bits(at + " == each row alone (down)", g.out, each.out);
+      }
+      // Prompt passes of more than 16 rows keep the tensor cores' bits, a call of 4 rows of one too.
+      for (const auto& [r0, rows, pass, what] : {std::tuple{0, R, 0, "a pass of 37"},
+                                                 std::tuple{R - 4, 4, R, "4 rows of a pass of 37"}}) {
+        const Got g = run(&q8_opts, r0, rows, pass, false), m = run(&mma_opts, r0, rows, pass, false);
+        expect_bits(std::string("nvfp4 q8 rounds: ") + what + " == mma (gate|up)", g.act, m.act);
+        expect_bits(std::string("nvfp4 q8 rounds: ") + what + " == mma (down)", g.out, m.out);
+      }
+      Launch lq{};
+      lq.opt = &q8_opts;
+      const bool kinds = moe_nvfp4_rounds_kind(lq, 16) == kNvfp4RoundsQ8 &&
+                         moe_nvfp4_rounds_kind(lq, 17) == kNvfp4RoundsMma && !moe_nvfp4_vec(lq, 1) &&
+                         !moe_round_bf16_down(nvfp4_down, 4, top_k, I, &msc, lq) &&
+                         moe_round_q8(w_gu, 4, top_k, H, &msc, lq) && !moe_round_q8(w_gu, 4, top_k, H, &msc, Launch{});
+      std::printf("  %-4s nvfp4 q8 rounds: 16 rows or fewer staged in 8 bits, float32 down inputs\n",
+                  kinds ? "ok" : "FAIL");
+      if (!kinds) ++g_fail;
     }
     set_moe_vec(false);
     // NVFP4 inputs (option moe_nvfp4=2, sm_120a's FP4 tensor cores): moe_quant_a4 against the host's rounding

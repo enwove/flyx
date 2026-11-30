@@ -115,8 +115,11 @@ inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
 // option moe_nvfp4_rounds): each its own arithmetic contract (numerics.md), never a tuning.
 //   kNvfp4RoundsMma: bf16 inputs on the tensor cores, the prompt passes' kernel at every width (the default);
 //   kNvfp4RoundsVec: float32 inputs on the column-at-a-time vector kernels (k_moe_nvfp4_vec), an order the hybrid's
-//                    CPU reproduces.
-inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1;
+//                    CPU reproduces;
+//   kNvfp4RoundsQ8:  the GGML rounds' 8-bit inputs on their dp4a tile over the planes (moe_blocks_nvfp4.cu: an exact
+//                    integer sum a 16-value group, one fused multiply-add a group into a lane, the xor tree), the
+//                    order of llama.cpp's MMVQ on GGML's NVFP4 and one a CPU reproduces with integer SIMD.
+inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 2;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults
   bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
@@ -184,7 +187,7 @@ struct KernelOptions {
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
   int moe_nvfp4_rounds = kNvfp4RoundsMma;  // NVFP4 experts in rounds and in passes of 16 rows or fewer: which kernels
-                              // (kNvfp4RoundsMma, kNvfp4RoundsVec: moe_nvfp4_rounds_kind); longer prompt passes keep the
+                              // (kNvfp4Rounds*: moe_nvfp4_rounds_kind); longer prompt passes keep the
                               // tensor cores (moe_nvfp4).  Another arithmetic contract each, not a tuning
   bool moe_mmq = true;        // GGML block experts in prompt passes of more than 16 rows: 64-row tensor-core tiles, one
                               // float32 sum a K order (0: 16-row tiles with the rounds' 32-stream bits, where dense)
@@ -2071,7 +2074,13 @@ inline int nvfp4_rounds_of(const KernelOptions& k) { return k.moe_vec ? kNvfp4Ro
 // moe_nvfp4_vec: whether that is the vector kernels, whose order a CPU can reproduce.
 int moe_nvfp4_rounds_kind(const Launch& L, int rows);
 bool moe_nvfp4_vec(const Launch& L, int rows);
+// An NVFP4 ExpertMat as the packed 8-bit block type the q8 rounds take (FLYX_DT_GGML_NVFP4: its Q plane the payload,
+// its S plane the scales, two e4m3 bytes a 32-value block, its gains): what moe_bank_gate_up and moe_bank_down run
+// in a call moe_nvfp4_rounds_kind gives kNvfp4RoundsQ8.  Other mats unchanged.
+ExpertMat nvfp4_q8_view(const ExpertMat& W);
 bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc);
+// The same for the kernels a call of these options takes: NVFP4 experts too where their rounds take 8-bit inputs.
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 // gate_up over selected experts eidx [rows, top_k]: fuse_act=false writes [rows*top_k, 2*I];
 // fuse_act=true applies SiTU/SwiGLU in registers and writes [rows*top_k, I] (bit-identical to unfused + situ_rows).

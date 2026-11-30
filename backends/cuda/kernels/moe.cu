@@ -5,7 +5,8 @@
 //
 // Strict Gate 4 row-count invariance (0.00e+00 across R=1, R=2..16, R=256, fused vs unfused, sc vs nullptr):
 //   * NVFP4: one fixed MMA span per K (bf16 inputs) at every width; option moe_nvfp4_rounds=vec: rounds and passes of
-//     16 rows or fewer a fixed per-column F32 dot across all rows (moe_nvfp4_vec); moe_vec=1: that dot everywhere.
+//     16 rows or fewer a fixed per-column F32 dot across all rows (moe_nvfp4_vec); moe_vec=1: that dot everywhere;
+//     moe_nvfp4_rounds=q8: those rounds and passes the GGML blocks' 8-bit 32-stream dp4a tile (nvfp4_q8_view).
 //   * GGML blocks (q8): fixed 32-stream ascending K accumulation + balanced xor tree (1,2,4,8,16) shared by
 //     both k_moe_blocks_q8_dp4a and INT8 Tensor Core k_moe_blocks_q8_mma.
 //   * BF16: fixed kMoeKT=1024 per-lane FMA + balanced xor tree across decode and compacted grouped tasks.
@@ -54,7 +55,7 @@ inline int max_work_tiles(int M, int E, int bm) {
 
 const MoeBlockOps* moe_block_ops(int dtype) {
   for (const MoeBlockOps* (*grp)(int) :
-       {moe_block_ops_legacy, moe_block_ops_k, moe_block_ops_iq_low, moe_block_ops_iq_high})
+       {moe_block_ops_legacy, moe_block_ops_k, moe_block_ops_iq_low, moe_block_ops_iq_high, moe_block_ops_nvfp4})
     if (const MoeBlockOps* ops = grp(dtype)) return ops;
   return nullptr;
 }
@@ -1749,6 +1750,26 @@ bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScrat
   return sums_ok && sc->q8_a && sc->q8_d && sc->stage_elems >= size_t(rows) * K;
 }
 
+ExpertMat nvfp4_q8_view(const ExpertMat& W) {
+  if (W.packed() || !W.q || !W.s) return W;
+  ExpertMat v;
+  v.n_experts = W.n_experts;
+  v.N = W.N;
+  v.rs = W.rs;
+  v.blk.data = W.q;
+  v.blk.scales = reinterpret_cast<const uint16_t*>(W.s);
+  v.blk.dtype = FLYX_DT_GGML_NVFP4;
+  v.blk.rows = W.n_experts * W.N;
+  v.blk.q8 = true;
+  return v;
+}
+
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
+  if (!W.packed() && W.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8)
+    return moe_round_q8(nvfp4_q8_view(W), rows, top_k, K, sc);
+  return moe_round_q8(W, rows, top_k, K, sc);
+}
+
 int moe_nvfp4_rounds_kind(const Launch& L, int rows) {
   if (opts(L).moe_vec) return kNvfp4RoundsVec;
   const int pass = L.pass_rows > 0 ? L.pass_rows : rows;
@@ -1758,7 +1779,8 @@ int moe_nvfp4_rounds_kind(const Launch& L, int rows) {
 bool moe_nvfp4_vec(const Launch& L, int rows) { return moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsVec; }
 
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
-  return !moe_nvfp4_vec(L, rows) && !W.packed() && W.q && K > 0 && K % 64 == 0 && moe_round_scratch(W, rows, top_k, sc) &&
+  return moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsMma && !W.packed() && W.q && K > 0 && K % 64 == 0 &&
+         moe_round_scratch(W, rows, top_k, sc) &&
          sc->down_buf && sc->bf16_a && sc->stage_elems >= size_t(rows) * top_k * K;
 }
 
@@ -1774,6 +1796,9 @@ void check_bank(BankRange bank, const ExpertMat& weights, int rows, int k, const
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
                      const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank) {
+  if (!W.packed() && W.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8)
+    return moe_bank_gate_up(x, ldx, nvfp4_q8_view(W), eidx, rows, top_k, I, K, situ_beta, situ_linear_beta, fuse_act,
+                            out, ld_out, sc, L, q8_ready, act_bf16, bank);
   check_bank(bank, W, rows, top_k, sc, L);
   const int first = bank.first;
   cudaStream_t st = L.st;
@@ -1801,7 +1826,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       const int M = rc * top_k;
       // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
       // rows: separately stored gate and up (Qwen4Exp) take it unfused.
-      const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, mmq) : 0;
+      const int mma = can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass, rc, M, W.n_experts, mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma) && has_sc) {
         const int bm = mma ? mma : 4;
@@ -1859,6 +1884,9 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch) {
+  if (!W.packed() && W.q && !act_bf16 && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8)
+    return moe_bank_down(act, ld_act, nvfp4_q8_view(W), eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L,
+                         nullptr, grouped, dispatch);
   check_bank(dispatch.range, W, rows, top_k, sc, L);
   const int first = dispatch.range.first;
   if ((dispatch.defer_reduce || first >= 0) && (!sc || !sc->down_buf))
@@ -1884,7 +1912,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       const int M = rc * top_k;
       const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->q8_capacity() >= size_t(M) * size_t(K);
       if (can_q8) moe_stage_q8(ac, ld_act, K, M, *sc, ops->mins, st);
-      const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
+      const int mma = can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma) && has_sc) {
         const int bm = mma ? mma : 4;
