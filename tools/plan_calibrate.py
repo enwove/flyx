@@ -209,6 +209,50 @@ def forecast_one(inp, c_given, o, req, cand, layout, ran_layout):
     return out
 
 
+def choose(fs, incumbent, slack=0.05, min_gain=0.02):
+    """chooser.cpp's choose(): fs a list of forecasts (None: infeasible); the index chosen."""
+    inc = fs[incumbent] if 0 <= incumbent < len(fs) else None
+    best = -1
+    for i, f in enumerate(fs):
+        if f is None:
+            continue
+        if inc is not None and i != incumbent:
+            if f["prefill_ms"] + f["switch_ms"] > (1 + slack) * inc["prefill_ms"] + 1e-9 or                     f["round_ms"] > (1 + slack) * inc["round_ms"] + 1e-9:
+                continue
+        if best < 0 or f["whole_ms"] < fs[best]["whole_ms"]:
+            best = i
+    if inc is None or best < 0 or best == incumbent:
+        return best
+    saved = inc["whole_ms"] - fs[best]["whole_ms"]
+    return best if saved >= min_gain * inc["whole_ms"] and saved >= 3 * fs[best]["switch_ms"] else incumbent
+
+
+def replay(run, calib):
+    """Every candidate of a run forecast under `calib`, and the choice; per-phase and lent plans included."""
+    rl = ran_layout(run)
+    cands = run["plan"]["matched"]
+    fs, inc = [], -1
+    lc = loaded_candidate(run["inputs"])
+    for i, fc in enumerate(cands):
+        if fc["candidate"] == lc:
+            inc = i
+        ok = fc["feasible"] or fc.get("why", "").startswith("no cold")
+        fs.append(forecast_one(run["inputs"], calib, run["observed"], run["request"], fc["candidate"], layout_of(fc),
+                               rl) if ok and fc["layout"]["fits"] else None)
+    return cands, fs, choose(fs, inc), inc
+
+
+def cname(c):
+    s = NAMES[c["prefill"]]
+    if c["decode"] != c["prefill"]:
+        s += ">" + NAMES[c["decode"]]
+    if CPU in (c["prefill"], c["decode"]):
+        s += "-gpu" if c["gpu_order"] else "-ggml"
+    s += " %s %d%s %s" % (["mma", "vec", "q8"][c["rounds"]], c["pass_rows"], "L" if c["lent_scratch"] else "",
+                          "w" if c["drafter"] else ("P" if c["drafter_freed"] else "p"))
+    return s
+
+
 # ---- records --------------------------------------------------------------------------------------------------
 
 
@@ -282,13 +326,14 @@ def cell_of(run):
 def target_candidate(src, dst):
     """The candidate in src's list that dst ran: dst's path and order, src's rounds and passes; dst's drafter mode,
     on the drafter-free layout where dst loaded without the drafter src has."""
-    want = {"prefill": dst["path"], "decode": dst["path"], "rounds": src["inputs"]["loaded"]["rounds"],
-            "gpu_order": dst["gpu_order"] if dst["path"] == CPU else False,
-            "pass_rows": src["inputs"]["loaded"]["pass_rows"], "drafter": dst["drafter"],
-            "drafter_freed": src["drafter"] and not dst["drafter"], "lent_scratch": False}
-    for fc in src["plan"]["matched"]:
-        if fc["candidate"] == want:
-            return fc
+    for rounds in (dst["inputs"]["loaded"]["rounds"], src["inputs"]["loaded"]["rounds"]):
+        want = {"prefill": MAPPED if dst["path"] == HYBRID else dst["path"], "decode": dst["path"], "rounds": rounds,
+                "gpu_order": dst["gpu_order"] if dst["path"] == CPU else False,
+                "pass_rows": src["inputs"]["loaded"]["pass_rows"], "drafter": dst["drafter"],
+                "drafter_freed": src["drafter"] and not dst["drafter"], "lent_scratch": False}
+        for fc in src["plan"]["matched"]:
+            if fc["candidate"] == want:
+                return fc
     return None
 
 
@@ -555,6 +600,24 @@ def rankings(runs, calib):
     return agree, total
 
 
+def decisions(runs, calib):
+    """What the calibrated chooser picks from each run, beside the measured best path of its cell (same mode)."""
+    cells = {}
+    for r in runs:
+        cells.setdefault(cell_of(r), []).append(r)
+    for key, rs in sorted(cells.items(), key=lambda kv: (kv[0][2] or 0, kv[0][3])):
+        best = min(rs, key=lambda r: r["measured_ms_per_token"])
+        for src in sorted(rs, key=lambda r: r["path"]):
+            cands, fs, ch, inc = replay(src, calib)
+            if ch < 0:
+                continue
+            c = cands[ch]["candidate"]
+            gain = 1 - fs[ch]["whole_ms"] / fs[inc]["whole_ms"] if inc >= 0 and fs[inc] else 0
+            print("  ctx %8s %s ran %-6s: picks %-28s (whole %+.1f%%); measured best path %s (%.2f ms/token)" % (
+                key[2], "w" if key[3] else "p", NAMES[src["path"]], cname(c), -100 * gain, NAMES[best["path"]],
+                best["measured_ms_per_token"]))
+
+
 def cmd_validate(args):
     runs = runs_of(args.records)
     calib = decode_calibration(open(args.calibration, encoding="utf-8").read()) if args.calibration else None
@@ -571,6 +634,7 @@ def cmd_validate(args):
         calib = runs[0]["calibration"] if runs else new_calibration()
     summarize(errors(runs, calib, same_mode=False), "in sample")
     rankings(runs, calib)
+    decisions(runs, calib)
     return 0
 
 
