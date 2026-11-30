@@ -2756,7 +2756,8 @@ void shortconv_pass(const float* x, int ldx, const float* w, const float* dyn, f
                     int ldo, cudaStream_t st, bool accumulate, const float* res_src, bool fast) {
   if (conv < 2 || conv > kMaxShortConv) throw std::runtime_error("shortconv_pass: conv out of range");
   if (rows <= 0 || C <= 0) return;
-  const bool dyn_ok = !dyn || (n_heads > 0 && (C % (n_heads * 4)) == 0 && (reinterpret_cast<uintptr_t>(dyn) & 15u) == 0);
+  const bool dyn_ok =
+      !dyn || (n_heads > 0 && (C % (n_heads * 4)) == 0 && (reinterpret_cast<uintptr_t>(dyn) & 15u) == 0);
   const bool vec4 = fast && conv == 4 && rows > 16 && (C & 3) == 0 && (ldx & 3) == 0 && (ldo & 3) == 0 &&
                     (ch_off & 3) == 0 && (ch_total & 3) == 0 && (win_stride & 3) == 0 &&
                     (!replay || (replay_stride & 3) == 0) && dyn_ok &&

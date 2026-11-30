@@ -379,10 +379,12 @@ __global__ void __launch_bounds__(THREADS)
 
   const uint8_t sc = nvfp4_block_scale(bmax, gs);
   const float sv = e4m3_to_float(sc), f = sv > 0.f ? __fdiv_rn(gs, sv) : 0.f;
-  const uint32_t lo = f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f), __fmul_rn(v[3], f),
-                                         __fmul_rn(v[4], f), __fmul_rn(v[5], f), __fmul_rn(v[6], f), __fmul_rn(v[7], f));
-  const uint32_t hi = f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f), __fmul_rn(v[11], f),
-                                         __fmul_rn(v[12], f), __fmul_rn(v[13], f), __fmul_rn(v[14], f), __fmul_rn(v[15], f));
+  const uint32_t lo = f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
+                                         __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
+                                         __fmul_rn(v[6], f), __fmul_rn(v[7], f));
+  const uint32_t hi = f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f),
+                                         __fmul_rn(v[11], f), __fmul_rn(v[12], f), __fmul_rn(v[13], f),
+                                         __fmul_rn(v[14], f), __fmul_rn(v[15], f));
   *reinterpret_cast<uint2*>(q + size_t(r) * (K / 2) + 8 * b) = make_uint2(lo, hi);
   s[size_t(r) * (K / 16) + b] = sc;
 
