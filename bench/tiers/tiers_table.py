@@ -19,7 +19,7 @@ tok/s is the geometric mean of its four workloads' medians (tokens/round: the ar
 --min-ctx tokens or more (default 32768); long context, the lowest KL of the tiers that get the model's own context
 (one row when it is the same tier). A tier's drafter is, of its drafters, the one with the longest context, then the
 fastest (headline tok/s). A drafter counts when its drafted texts matched plain decoding (the first DRAFTER, itself
-no candidate), it was timed, and flyx did not drop it to fit (keeping it with 4-bit layers is fine); --max-kl leaves
+a candidate only for a tier no drafter runs on, its file then recording none), it was timed, and flyx did not drop it to fit (keeping it with 4-bit layers is fine); --max-kl leaves
 out tiers above that KL (and tiers without one); --choosers names the configurations that choose a drafter as they
 run (auto), which a packed file cannot record and so are no candidates. Then every load: its context at each RAM
 size, or why it is not a candidate.
@@ -150,8 +150,8 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     own = max((ld["own"] for ld in loads.values() if ld), default=None)
 
     def why_not(t, d):  # why a configuration that loads is no candidate, or None
-        if d == drafters[0]:
-            return "plain decoding"  # the reference (run_tiers.sh's DRAFTERS start with it), never the pick
+        if d == drafters[0] and any(why_not(t, x) is None for x in drafters[1:]):
+            return "plain decoding"  # the reference (DRAFTERS' first): the pick only for a tier no drafter runs
         if d in choosers:
             return "chooser"
         if (t, d) in mismatched:

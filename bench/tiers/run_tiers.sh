@@ -245,7 +245,7 @@ pack() {
   # shellcheck disable=SC2046  # the measured order: words
   [ $# -gt 0 ] || set -- $(python3 "$HERE/tiers_table.py" --order "$OUT" "$tier" --choosers "$(choosers)" -- \
                             "${DRAFTERS[@]}")
-  [ $# -gt 0 ] || { echo "pack: $tier has no drafter to recommend (none measured that matched plain)" >&2; return 2; }
+  [ $# -gt 0 ] || echo "pack: $tier: no drafter measured that matched plain decoding; packed recommending none"
   for d in "$@"; do
     flags=$(drafter_flags "$d") || return 2
     # shellcheck disable=SC2086  # flags are words: --drafter WORD [--drafter-file REPO]
@@ -264,16 +264,20 @@ pack() {
     grep -v "^  $tier " "$dir/mismatches.txt" > "$dir/mismatches.txt.tmp"
     mv "$dir/mismatches.txt.tmp" "$dir/mismatches.txt"
   fi
-  # written whole or not at all: a refused configuration leaves an earlier pack's JSON as it was
-  python3 "$HERE/tiers_table.py" --recommended "$OUT" "$tier" "${named[@]}" -- "${DRAFTERS[@]}" \
-    > "$dir/$tier.json.tmp" && mv "$dir/$tier.json.tmp" "$dir/$tier.json" || { rm -f "$dir/$tier.json.tmp"; return 1; }
-  local packed=$dir/$(basename "${file%.gguf}").flyx
-  if ! "$BIN/flyx" pack "$path" "${files[@]}" --recommended "$dir/$tier.json" -o "$packed" \
+  local packed=$dir/$(basename "${file%.gguf}").flyx rec=()
+  if [ ${#named[@]} -gt 0 ]; then
+    # written whole or not at all: a refused configuration leaves an earlier pack's JSON as it was
+    python3 "$HERE/tiers_table.py" --recommended "$OUT" "$tier" "${named[@]}" -- "${DRAFTERS[@]}" \
+      > "$dir/$tier.json.tmp" && mv "$dir/$tier.json.tmp" "$dir/$tier.json" || { rm -f "$dir/$tier.json.tmp"; return 1; }
+    rec=(--recommended "$dir/$tier.json")
+  fi
+  if ! "$BIN/flyx" pack "$path" "${files[@]}" "${rec[@]}" -o "$packed" \
        > "$dir/$tier.pack.out" 2> "$dir/$tier.pack.err"; then
     echo "pack: $tier failed (see $dir/$tier.pack.err)" >&2
     return 1
   fi
   echo "$tier: $packed (${words[*]}), $(wc -c < "$packed" | tr -d ' ') bytes"
+  [ ${#named[@]} -gt 0 ] || { echo "$tier: packed with no drafter, nothing to compare it with"; return 0; }
   word=${words[0]} flags=$first_flags drafter=${named[0]%%=*}
   source "$FLYX_SRC/bench/drafters_27b_common.sh"
   for wl in code cache list reason; do

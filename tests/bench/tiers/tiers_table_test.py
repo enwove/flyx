@@ -150,6 +150,7 @@ with tempfile.TemporaryDirectory() as out:
     fit_load(out, 12, 32, "A", "df", own, dropped=True)
     fit_load(out, 12, 32, "A", "mtp", 20480)
     fit_load(out, 12, 32, "B", "mtp", 102400)
+    fit_load(out, 12, 32, "A", "plain", 65536)
     os.makedirs(os.path.join(out, "fit", "8G.32G"))  # measured: nothing loaded
 
     def picks(*extra):
@@ -189,6 +190,10 @@ with tempfile.TemporaryDirectory() as out:
     code, rows, _ = picks("--max-kl", "0.02")
     check([r[1:4] for r in rows.get(16, [])] == [["quality", "A", "mtp"], ["long context", "-", "-"]],
           "fit: --max-kl leaves out the tier above it", rows.get(16))
+    code, text, _ = run("--fit", out, "--cards", "12", "--ram", "16 32", "--rank-ram", "32", "--choosers", "auto",
+                        "A", "--", "plain", "auto")
+    check(code == 0 and "| 12 | quality | A | plain |" in text,
+          "fit: plain decoding the pick for a tier no drafter runs on", text)
     code, rows, _ = picks("--min-ctx", "200000")
     check([r[1:4] for r in rows.get(16, [])] == [["both", "B", "df"]], "fit: --min-ctx raises the floor",
           rows.get(16))
