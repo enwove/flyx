@@ -2100,6 +2100,29 @@ int main(int argc, char** argv) {
                 std::to_string(g_open_calls) + ", " + std::to_string(e.prefill_chunk()) + " rows, " +
                 std::to_string(int(g_used_experts) - 1) + " experts): " + err);
     }
+    // The default context (8,192; the GPU cuts it to 5,120 beside every expert, 132 MiB short of all of it): an expert
+    // fewer and the whole context, one reload.  Before: 5,120 tokens.  --ctx max, the model's whole context gigabytes
+    // short, more than every expert holds: the shorter context stays, every expert with it.
+    for (const bool far : {false, true}) {
+      device(256ull << 10, 0, 700ull << 20);
+      g_seq_per_ctx_bytes = 64ull << 10;
+      EngineOptions eo = options();
+      eo.ctx_given = far;
+      eo.ctx_max = far;
+      eo.max_ctx = 8192;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      if (!far)
+        check(loaded && e.options().max_ctx == 8192 && int(g_used_experts) - 1 == 7 && g_open_calls == 2,
+              "a context the GPU cut short: an expert fewer holds all of it (" + std::to_string(e.options().max_ctx) +
+                  " tokens, " + std::to_string(int(g_used_experts) - 1) + " experts, opens " +
+                  std::to_string(g_open_calls) + "): " + err);
+      else
+        check(loaded && e.options().max_ctx < 8192 && g_used_experts == 0,
+              "more than every expert holds: the shorter context stays (" + std::to_string(e.options().max_ctx) +
+                  " tokens, cap " + std::to_string(g_used_experts) + "): " + err);
+    }
   }
 
   return flyx::test::finish("elastic_load_test");

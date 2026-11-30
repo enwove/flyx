@@ -1594,6 +1594,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     return need;
   };
+  // Whether this load's splits leave cold experts to the CPU's own arithmetic (flyx_load_estimate::cpu_experts), where
+  // the split changes the tokens: one expert fewer than every one, as the estimate prices it.
+  auto cpu_path = [&] {
+    flyx_load_estimate whole{}, fewer{};
+    auto oo = make_open_options();
+    if (api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, &whole) != 0 ||
+        whole.experts_per_layer <= 0)
+      return false;
+    oo.gpu_experts_plus_one = flyx_encode_cap(whole.experts_per_layer - 1);
+    return api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, &fewer) == 0 &&
+           fewer.cpu_experts != 0;
+  };
+  int context_trades = 0;  // reopens at a smaller split for the context asked for (below)
 
   // The fit before the first open, its drafter's (below); a later drafter of the file's list (#114) fits again from
   // the caller's caps (restart_fit).
@@ -1759,6 +1772,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     session_host_least = 0;
     retry_wide_rows = 0;
     joint_placed = false;
+    context_trades = 0;
     std::erase_if(load_adjustments_,
                   [](const LoadAdjustment& x) { return x.kind == "gpu_experts" || x.kind == "gpu_layers"; });
     fit_before_open();
@@ -1803,6 +1817,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       mapped_prefill = query_estimate(free, total, &est) && resident_experts < est.experts_per_layer &&
                        est.offload_pinned_bytes && !est.cpu_experts;
     }
+    uint64_t attempt_free = 0, attempt_total = 0;  // the device before this attempt's open (a fit after it opened)
+    query_vram(&attempt_free, &attempt_total);
     bool opened = false;  // the weights fit: what ran short came after them
     if (const int rc = api_->open(&model_->desc(), &oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
@@ -1850,6 +1866,29 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         log::info("flyx: %s at %d-row prefill passes beside this split's weights: measured on the open model, the "
                   "load lacks %s of GPU memory for them and a session",
                   lowered ? "no session fits" : "the plans do not fit", prefill_chunk_, gb(measured_shortfall).c_str());
+    }
+    // A context the GPU cut short (--ctx max, or the default context) where fewer resident experts or layers would hold
+    // the whole of it: the split goes down by the shortfall and the load opens there (twice at most).  Mapped experts
+    // only, where the split changes no token: on the CPU path plain decoding's split would then depend on the context.
+    // --ctx max on Inkling-2-Mini NVFP4 (an RTX 5070 Ti) kept 105 experts and cut the context to 1,024 tokens, 0.10 GB
+    // short of the model's 1M.
+    bool reopen = false;
+    if (ok && opt_.elastic_load && (fit_experts || fit_layers) && (opt_.ctx_max || !opt_.ctx_given) &&
+        context_trades < 2 && probe == Probe::none && opt_.max_ctx < asked_ctx &&
+        budget_.ctx_limit == plan::CtxLimit::kGpu && budget_.ctx_need_more > 0 && api_->estimate_load &&
+        !cpu_path()) {
+      flyx_load_estimate est{};
+      const int had = opt_.max_ctx;
+      if (query_estimate(attempt_free, attempt_total, &est) &&
+          fit_weights(est, attempt_free, attempt_total, true, budget_.ctx_need_more)) {
+        ++context_trades;
+        log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds all of it; %s", had, asked_ctx,
+                  gb(budget_.ctx_need_more).c_str(),
+                  load_adjustments_.empty() ? "a smaller split" : load_adjustments_.back().detail.c_str());
+        attempt_err = "the context asked for";
+        ok = false;
+        reopen = true;
+      }
     }
     // The joint fit again, on the session this load placed: the backend's own placement (plan::place_in_room) of the
     // room each split with fewer experts would leave, priced as before (core/plan/joint_fit.h), where the session it
@@ -2013,7 +2052,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       break;
     }
 
-    if (!retry_prefill && (!opt_.elastic_load || !oom)) {
+    if (!retry_prefill && !reopen && (!opt_.elastic_load || !oom)) {
       if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
       *err = attempt_err;
       return false;
@@ -2040,7 +2079,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     budget_ = plan::Budget{};
     ledger_.set_budget(0);
 
-    if (retry_prefill) continue;
+    if (retry_prefill || reopen) continue;
     retry_wide_rows = 0;
     if (ple && ple_placement == FLYX_PLE_AUTO && oo.ple_placement == FLYX_PLE_GPU) {
       ahead.stop();
