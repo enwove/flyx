@@ -25,7 +25,8 @@
 //                          configuration (columns a warp, groups ahead; the numbers behind blocks_round)
 //   cuda_bench moe         Inkling-2-Mini's fused gate|up and weighted down projections, per dp4a variant and rows
 //   cuda_bench moe_pass MODE [E [N ...]]  gpt-oss's expert GEMMs in a prefill pass (MXFP4 experts, MODE mxfp8, bf16
-//                          or q8 inputs) on every tile of the pass kernels, N rows an expert (behind their pass_rows)
+//                          or q8 inputs) on every tile of the pass kernels, N rows an expert (behind
+//                          moe_mxfp4_mxfp8_pass_rows, moe_mxfp4_bf16_pass_plan and moe_mxfp4_q8_pass_rows)
 //   cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  a prefill pass's router and its routing: moe_route_pass,
 //                          its fusion=0 launches and the bf16 GEMM with moe_route (behind moe_route_pass's shapes)
 //   cuda_bench round T LAYER ROWS [KERNEL [CFG]]  one round on one layer, 43 launches (for a profiler)
@@ -520,13 +521,14 @@ __global__ void k_fill_mxfp4_exps(uint8_t* e8, int pitch, uint16_t* scales, size
 }
 
 // gpt-oss's expert GEMMs in a prefill pass on every tile of a mode's pass kernels, the numbers behind
-// moe_mxfp4_mxfp8_pass_rows, moe_mxfp4_bf16_pass_rows and moe_mxfp4_q8_pass_rows:
+// moe_mxfp4_mxfp8_pass_rows, moe_mxfp4_bf16_pass_plan and moe_mxfp4_q8_pass_rows:
 //   cuda_bench moe_pass MODE [E [N ...]]
 // MODE mxfp8, bf16 or q8 (--activations); E experts (32: gpt-oss-20b's, 128: gpt-oss-120b's) of H = I = 2880 in the
 // planes the loader makes for MODE; N rows an expert on average (N E / 4 rows, each routed to 4 experts drawn at random,
 // the same draws every run).  The rows staged as moe_gate_up stages them, the tasks a tile each as moe_gate_up groups
-// them; then per tile the gate|up pass writing the down pass's inputs (moe_gate_up's act8 / act_bf16) and the down
-// pass, in turn, 10 times after 3: us a call of each and their sum, * the tile the rule picks.
+// them (bf16: also in the plan's classes, a launch a class); then per tile the gate|up pass writing the down pass's
+// inputs (moe_gate_up's act8 / act_bf16) and the down pass, in turn, 10 times after 3: us a call of each and their sum,
+// * the tasks the rule picks.
 void bench_moe_pass(int argc, char** argv) {
   const std::string mode = argc > 2 ? argv[2] : "";
   const int E = argc > 3 ? std::atoi(argv[3]) : 32;
@@ -582,8 +584,8 @@ void bench_moe_pass(int argc, char** argv) {
   const int R_max = most * E / top_k, M_max = R_max * top_k;
   MoeScratch sc{};
   sc.pairs = static_cast<int*>(alloc(size_t(M_max) * 4));
-  sc.tasks = static_cast<MoeTask*>(alloc(size_t(M_max) * sizeof(MoeTask)));
-  sc.n_tasks = static_cast<int*>(alloc(4));
+  sc.tasks = static_cast<MoeTask*>(alloc(size_t(moe_task_room(M_max, E, R_max)) * sizeof(MoeTask)));
+  sc.n_tasks = static_cast<int*>(alloc(kMoeTaskClasses * sizeof(int)));
   sc.down_buf = static_cast<float*>(alloc(size_t(M_max) * 2 * I * 4));
   sc.stage_elems = std::max(size_t(R_max) * H, size_t(M_max) * I);
   const size_t q8_a = (sc.stage_elems + 255) / 256 * 256, q8_d = (sc.stage_elems / 32 * 4 + 255) / 256 * 256;
@@ -621,44 +623,52 @@ void bench_moe_pass(int argc, char** argv) {
     uint8_t* a8 = q8 || mx ? staged : nullptr;
     bf16* a16 = b16 ? reinterpret_cast<bf16*>(staged) : nullptr;
     moe_gate_up(x, H, w_gu, eidx, R, top_k, I, H, act, true, nullptr, I, &sc, L, false, a16, a8);
-    const int rule = mx ? moe_mxfp4_mxfp8_pass_rows(M, E) : b16 ? moe_mxfp4_bf16_pass_rows(M, E)
-                                                               : moe_mxfp4_q8_pass_rows(M, E, false);
-    for (int tok : tiles) {
-      // tasks of tok rows in ascending expert order, an expert's pairs in row order (moe_gate_up's grouping)
+    const int rule = mx ? moe_mxfp4_mxfp8_pass_rows(M, E) : q8 ? moe_mxfp4_q8_pass_rows(M, E, false) : 0;
+    std::vector<int> cnt(static_cast<size_t>(E), 0);
+    for (int e : route) ++cnt[size_t(e)];
+    // the plan's tasks as moe_gate_up groups them (ascending experts, an expert's pairs in row order), a class's
+    // launch at a time
+    auto run_plan = [&](const MoeTaskPlan& plan, const std::string& label, bool picked) {
       std::vector<int> pairs;
-      std::vector<MoeTask> tasks;
+      std::vector<MoeTask> tasks(size_t(plan.off[plan.n - 1] + plan.cap[plan.n - 1]));
+      std::vector<int> n_tasks(static_cast<size_t>(plan.n), 0);
       for (int e = 0; e < E; ++e) {
         const int p0 = int(pairs.size());
         for (int i = 0; i < M; ++i)
           if (route[size_t(i)] == e) pairs.push_back(i);
         const int c = int(pairs.size()) - p0;
-        for (int off = 0; off < c; off += tok) tasks.push_back(MoeTask{e, p0 + off, std::min(tok, c - off)});
+        int k = 0;
+        while (k + 1 < plan.n && c > plan.hi[k]) ++k;
+        for (int off = 0; off < c; off += plan.tok[k])
+          tasks[size_t(plan.off[k] + n_tasks[size_t(k)]++)] = MoeTask{e, p0 + off, std::min(plan.tok[k], c - off)};
       }
-      const int n_tasks = int(tasks.size()), k_max = std::min(E, M), mt = k_max + (M - k_max) / tok;
       CK(cudaMemcpy(sc.pairs, pairs.data(), pairs.size() * 4, cudaMemcpyHostToDevice));
       CK(cudaMemcpy(sc.tasks, tasks.data(), tasks.size() * sizeof(MoeTask), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(sc.n_tasks, &n_tasks, 4, cudaMemcpyHostToDevice));
-      auto gate_up = [&] {
-        if (mx)
-          moe_mxfp4_mxfp8_pass(true, false, tok, reinterpret_cast<const uint8_t*>(sc.q8_a),
-                               reinterpret_cast<const uint8_t*>(sc.q8_d), w_gu, I, I, H, sc, mt, top_k, act, nullptr,
-                               I, L, staged, staged + size_t(M) * I);
-        else if (q8)
-          moe_mxfp4_q8_pass(true, false, tok, sc.q8_a, sc.q8_d, w_gu, I, I, H, sc, mt, top_k, act, nullptr, I, L,
-                            reinterpret_cast<int8_t*>(staged), reinterpret_cast<float*>(staged + size_t(M) * I));
-        else
-          moe_mxfp4_bf16_pass(true, false, tok, sc.bf16_a, w_gu, I, I, H, sc, mt, top_k, act, nullptr, I, L, a16);
-      };
-      auto down = [&] {
-        if (mx)
-          moe_mxfp4_mxfp8_pass(false, true, tok, staged, staged + size_t(M) * I, w_dn, H, H, I, sc, mt, top_k,
-                               MoeAct{}, sc.down_buf, H, L);
-        else if (q8)
-          moe_mxfp4_q8_pass(false, true, tok, reinterpret_cast<const int8_t*>(staged),
-                            reinterpret_cast<const float*>(staged + size_t(M) * I), w_dn, H, H, I, sc, mt, top_k,
-                            MoeAct{}, sc.down_buf, H, L);
-        else
-          moe_mxfp4_bf16_pass(false, true, tok, a16, w_dn, H, H, I, sc, mt, top_k, MoeAct{}, sc.down_buf, H, L);
+      CK(cudaMemcpy(sc.n_tasks, n_tasks.data(), n_tasks.size() * 4, cudaMemcpyHostToDevice));
+      auto gemms = [&](bool gu) {
+        for (int k = 0; k < plan.n; ++k) {
+          MoeScratch sk = sc;
+          sk.tasks = sc.tasks + plan.off[k];
+          sk.n_tasks = sc.n_tasks + k;
+          const int tok = plan.tok[k], mt = plan.cap[k];
+          if (gu && mx)
+            moe_mxfp4_mxfp8_pass(true, false, tok, reinterpret_cast<const uint8_t*>(sc.q8_a),
+                                 reinterpret_cast<const uint8_t*>(sc.q8_d), w_gu, I, I, H, sk, mt, top_k, act, nullptr,
+                                 I, L, staged, staged + size_t(M) * I);
+          else if (gu && q8)
+            moe_mxfp4_q8_pass(true, false, tok, sc.q8_a, sc.q8_d, w_gu, I, I, H, sk, mt, top_k, act, nullptr, I, L,
+                              reinterpret_cast<int8_t*>(staged), reinterpret_cast<float*>(staged + size_t(M) * I));
+          else if (gu)
+            moe_mxfp4_bf16_pass(true, false, tok, sc.bf16_a, w_gu, I, I, H, sk, mt, top_k, act, nullptr, I, L, a16);
+          else if (mx)
+            moe_mxfp4_mxfp8_pass(false, true, tok, staged, staged + size_t(M) * I, w_dn, H, H, I, sk, mt, top_k,
+                                 MoeAct{}, sc.down_buf, H, L);
+          else if (q8)
+            moe_mxfp4_q8_pass(false, true, tok, reinterpret_cast<const int8_t*>(staged),
+                              reinterpret_cast<const float*>(staged + size_t(M) * I), w_dn, H, H, I, sk, mt, top_k,
+                              MoeAct{}, sc.down_buf, H, L);
+          else moe_mxfp4_bf16_pass(false, true, tok, a16, w_dn, H, H, I, sk, mt, top_k, MoeAct{}, sc.down_buf, H, L);
+        }
       };
       constexpr int kWarm = 3, kRuns = 10;
       cudaEvent_t ev[3 * kRuns];
@@ -666,9 +676,9 @@ void bench_moe_pass(int argc, char** argv) {
       for (int i = 0; i < kWarm + kRuns; ++i) {
         const int t = i - kWarm;
         if (t >= 0) CK(cudaEventRecord(ev[3 * t]));
-        gate_up();
+        gemms(true);
         if (t >= 0) CK(cudaEventRecord(ev[3 * t + 1]));
-        down();
+        gemms(false);
         if (t >= 0) CK(cudaEventRecord(ev[3 * t + 2]));
       }
       CK(cudaDeviceSynchronize());
@@ -681,7 +691,17 @@ void bench_moe_pass(int argc, char** argv) {
       }
       for (cudaEvent_t& e : ev) CK(cudaEventDestroy(e));
       gu *= 1e3 / kRuns, dn *= 1e3 / kRuns;
-      std::printf("%11d %6d %5d %9.1f %9.1f %9.1f%s\n", n, R, tok, gu, dn, gu + dn, tok == rule ? " *" : "");
+      std::printf("%11d %6d %5s %9.1f %9.1f %9.1f%s\n", n, R, label.c_str(), gu, dn, gu + dn, picked ? " *" : "");
+    };
+    for (int tok : tiles) {
+      const int k_max = std::min(E, M);
+      run_plan(moe_task_plan(tok, k_max + (M - k_max) / tok), std::to_string(tok), tok == rule);
+    }
+    if (b16) {  // the experts in classes by their rows, each class's tasks of its own rows, a launch a class
+      const MoeTaskPlan plan = moe_mxfp4_bf16_pass_plan(M, E, R);
+      std::string label;
+      for (int k = 0; k < plan.n; ++k) label += (k ? "/" : "") + std::to_string(plan.tok[k]);
+      run_plan(plan, label, true);
     }
     std::fflush(stdout);
   }
