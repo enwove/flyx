@@ -1574,10 +1574,14 @@ __host__ __device__ constexpr int rel_flash_kt() {
   return HD >= 128 ? 32 : 64;
 }
 
+// Option attn_rb_stage: a key tile's relative-bias rows (d_rel 16) staged in shared memory, one row a distance the
+// tile's 64 queries and KT keys span, padded to 20 floats so a quarter warp's eight distances fall in distinct banks.
+constexpr int kRelRbLd = 20;
 template <int HD>
-constexpr size_t rel_flash_smem(int d_rel) {
+constexpr size_t rel_flash_smem(int d_rel, bool rb_stage = false) {
   const int rs_ld = d_rel > 0 ? ((d_rel + 3) / 4) * 4 : 0;
-  return size_t(64 + 2 * rel_flash_kt<HD>()) * (HD + 8) * sizeof(kv16) + size_t(64) * rs_ld * sizeof(float);
+  return size_t(64 + 2 * rel_flash_kt<HD>()) * (HD + 8) * sizeof(kv16) + size_t(64) * rs_ld * sizeof(float) +
+         (rb_stage ? size_t(64 + rel_flash_kt<HD>() - 1) * kRelRbLd * sizeof(float) : 0);
 }
 
 template <int NT>
@@ -1615,7 +1619,8 @@ __global__ void __launch_bounds__(128)
                         const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink,
                         const float* __restrict__ gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
                         int window, int rows, float scale, const DevParams* P, int pos_add, int k_lo, int k_hi,
-                        int first_win, int last_win, float* __restrict__ state, Out out, int ld_out) {
+                        int first_win, int last_win, float* __restrict__ state, Out out, int ld_out,
+                        int rb_stage) {
   pdl_trigger();
   constexpr int KT = rel_flash_kt<HD>(), LD = HD + 8, NT = HD / 8, ST = KT / 8;
   constexpr float kLog2e = 1.4426950408889634f;
@@ -1668,6 +1673,10 @@ __global__ void __launch_bounds__(128)
     sv_half[half] = row < rows ? sink[size_t(row) * ld_sink + h] : 0.f;
   }
   const bool rb_aligned16 = use_rel && d_rel == 16 && (reinterpret_cast<uintptr_t>(rel_bias) & 15u) == 0;
+  // rb_stage (option attn_rb_stage, the launcher's smem has room): each key tile's bias rows read once into RBs, the
+  // same values the global loads below read, so the same FMAs.
+  const bool stage_rb = rb_stage && rb_aligned16;
+  float* RBs = Rs + size_t(64) * rs_ld;
 
   for (int k0 = kstart; k0 < kwin; k0 += KT) {
     __syncthreads();
@@ -1708,6 +1717,17 @@ __global__ void __launch_bounds__(128)
       }
       cp_async_commit();
       cp_async_wait<0>();
+    }
+    // The tile's distances qpos - key run from d_lo (the first query, the last key) over 64 + KT - 1 values.
+    const int d_lo = base + r0 - (k0 + KT - 1);
+    if (stage_rb) {
+      for (int i = tid; i < (64 + KT - 1) * 4; i += 128) {
+        const int dd = i >> 2, c4 = i & 3, dist = d_lo + dd;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (dist >= 0 && dist < rel_extent)
+          v = __ldg(reinterpret_cast<const float4*>(rel_bias + size_t(dist) * 16) + c4);
+        *reinterpret_cast<float4*>(RBs + dd * kRelRbLd + 4 * c4) = v;
+      }
     }
     __syncthreads();
     if (wrow0 >= rows || base + wrow0 + 15 < k0 || (window > 0 && k0 + KT - 1 < base + wrow0 - window + 1)) continue;
@@ -1754,10 +1774,16 @@ __global__ void __launch_bounds__(128)
               if (dist >= 0 && dist < rel_extent) {
                 const float* br = rel_bias + size_t(dist) * d_rel;
                 if (rb_aligned16) {
-                  const float4 b0 = __ldg(reinterpret_cast<const float4*>(br));
-                  const float4 b1 = __ldg(reinterpret_cast<const float4*>(br + 4));
-                  const float4 b2 = __ldg(reinterpret_cast<const float4*>(br + 8));
-                  const float4 b3 = __ldg(reinterpret_cast<const float4*>(br + 12));
+                  float4 b0, b1, b2, b3;
+                  if (stage_rb) {
+                    const float4* s4 = reinterpret_cast<const float4*>(RBs + (dist - d_lo) * kRelRbLd);
+                    b0 = s4[0], b1 = s4[1], b2 = s4[2], b3 = s4[3];
+                  } else {
+                    b0 = __ldg(reinterpret_cast<const float4*>(br));
+                    b1 = __ldg(reinterpret_cast<const float4*>(br + 4));
+                    b2 = __ldg(reinterpret_cast<const float4*>(br + 8));
+                    b3 = __ldg(reinterpret_cast<const float4*>(br + 12));
+                  }
                   rb = __fmaf_rn(rq0.x, b0.x, __fmaf_rn(rq0.y, b0.y, __fmaf_rn(rq0.z, b0.z, __fmul_rn(rq0.w, b0.w))));
                   rb = __fmaf_rn(rq1.x, b1.x, __fmaf_rn(rq1.y, b1.y, __fmaf_rn(rq1.z, b1.z, __fmaf_rn(rq1.w, b1.w, rb))));
                   rb = __fmaf_rn(rq2.x, b2.x, __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
@@ -2527,8 +2553,9 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                       float scale, const DevParams* P, float* out, int ld_out, const Launch& L, int pos_add,
                       const RelWindow& win) {
   if (d_rel > 64) return false;
-  const size_t smem = rel_flash_smem<HD>(d_rel);
-  static const bool ready = set_dynamic_smem(k_rel_flash_prefill<HD, FP8>, rel_flash_smem<HD>(64));
+  const bool rb_stage = opts(L).attn_rb_stage && d_rel == 16;
+  const size_t smem = rel_flash_smem<HD>(d_rel, rb_stage);
+  static const bool ready = set_dynamic_smem(k_rel_flash_prefill<HD, FP8>, rel_flash_smem<HD>(64, true));
   (void)ready;
   const int k_lo = win.state ? win.k_lo : 0;
   const int k_hi = win.state ? win.k_hi : INT_MAX;
@@ -2538,7 +2565,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                                            : Out{nullptr, nullptr, nullptr};
   k_rel_flash_prefill<HD, FP8><<<dim3(nh, ceil_div(rows, 64)), 128, smem, L.st>>>(
       q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
-      k_lo, k_hi, first_win, last_win, win.state, dst, ld_out);
+      k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(rb_stage));
   return true;
 }
 

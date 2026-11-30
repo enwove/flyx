@@ -1068,6 +1068,18 @@ void test_inkling2_rel_attn() {
     Vec got_o = down(d_out, size_t(c.rows) * q_dim);
     const bool is_flash = c.rows > FLYX_MAX_ROWS;
     expect(std::string("rel_attn ") + c.name, got_o, want_o, is_flash ? (c.fp8 ? 3e-3 : 2e-3) : (c.fp8 ? 5e-4 : 3e-5));
+    if (is_flash) {  // option attn_rb_stage: each key tile's bias rows from shared memory, the same bits
+      KernelOptions staged = opts(TL);
+      staged.attn_rb_stage = true;
+      Launch Ls = TL;
+      Ls.opt = &staged;
+      float* d_os = dev<float>(size_t(c.rows) * q_dim);
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+      expect_bits(std::string("rel_attn attn_rb_stage == global loads ") + c.name, down(d_os, size_t(c.rows) * q_dim),
+                  got_o);
+      cudaFree(d_os);
+    }
 
     Q8Rows fused_q8;
     if (c.rows <= FLYX_MAX_ROWS) {
