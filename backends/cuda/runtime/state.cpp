@@ -284,8 +284,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     // once every 256 rows.
     const int chunk = n.moe_mxfp4 ? R : std::min(R, 256);
     b->moe_sc.pairs = static_cast<int*>(alloc(size_t(chunk) * size_t(n.moe_topk) * sizeof(int)));
-    b->moe_sc.tasks = static_cast<MoeTask*>(alloc(size_t(chunk) * size_t(n.moe_topk) * sizeof(MoeTask)));
-    b->moe_sc.n_tasks = static_cast<int*>(alloc(sizeof(int)));
+    b->moe_sc.tasks = static_cast<MoeTask*>(
+        alloc(size_t(moe_task_room(chunk * n.moe_topk, n.moe_experts, chunk)) * sizeof(MoeTask)));
+    b->moe_sc.n_tasks = static_cast<int*>(alloc(kMoeTaskClasses * sizeof(int)));
     b->moe_sc.down_buf = b->moe_gu;
     const size_t stage_elems =
         std::max(size_t(chunk) * size_t(H), size_t(chunk) * size_t(n.moe_topk) * size_t(n.moe_inter));

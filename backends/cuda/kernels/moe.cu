@@ -491,9 +491,9 @@ __global__ void __launch_bounds__(256)
 }
 
 // ---- Compacted work-tile grouping & one-pass activation staging ---------------------------
-// Sorts M = rc * top_k pairs into per-expert ranges in pairs[] and emits load-balanced BM-row
-// tiles into tasks[0 .. *n_tasks) so hot experts split across SMs and empty experts consume
-// zero blocks (fixed upper-bound grid, 100% CUDA Graph safe).
+// Sorts M = rc * top_k pairs into per-expert ranges in pairs[] and emits each expert's tiles of its class's tok[k]
+// rows (MoeTaskPlan) into tasks[plan.off[k] ..), the class's count in n_tasks[k], so hot experts split across SMs and
+// empty experts consume zero blocks (fixed upper-bound grids, 100% CUDA Graph safe).
 // One block of kGroupThreads: the counts in shared memory, one block-wide scan of every thread's run of experts (their
 // pairs and their tiles), then every thread writes its own experts' tiles; no thread walks all the experts
 // (a walk through global memory, one expert after another, took 20 us of a round's every MoE GEMM).  Tiles go in
@@ -502,65 +502,110 @@ __global__ void __launch_bounds__(256)
 constexpr int kGroupThreads = 256;
 
 __global__ void __launch_bounds__(kGroupThreads)
-    k_moe_group_tasks(const int* __restrict__ eidx, int M, int E, int bm, int* __restrict__ pairs,
+    k_moe_group_tasks(const int* __restrict__ eidx, int M, int E, MoeTaskPlan plan, int* __restrict__ pairs,
                       MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
   pdl_trigger();
+  constexpr int C = kMoeTaskClasses;
   extern __shared__ int s_group[];  // [E] pairs an expert has, then [E] where its next pair goes
   int* cnt = s_group;
   int* cur = s_group + E;
-  __shared__ int s_warp_pairs[kGroupThreads / 32], s_warp_tiles[kGroupThreads / 32];
+  __shared__ int s_warp_pairs[kGroupThreads / 32], s_warp_tiles[C][kGroupThreads / 32];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   for (int e = tid; e < E; e += kGroupThreads) cnt[e] = 0;
   __syncthreads();
   for (int i = tid; i < M; i += kGroupThreads) atomicAdd(&cnt[eidx[i]], 1);
   __syncthreads();
+  auto cls = [&](int c) {  // an expert of c rows: its class
+    int k = 0;
+    while (k + 1 < plan.n && c > plan.hi[k]) ++k;
+    return k;
+  };
   const int per = (E + kGroupThreads - 1) / kGroupThreads;
   const int e0 = min(E, tid * per), e1 = min(E, e0 + per);
-  int my_pairs = 0, my_tiles = 0;
+  int my_pairs = 0, my_tiles[C] = {};
   for (int e = e0; e < e1; ++e) {
-    my_pairs += cnt[e];
-    my_tiles += (cnt[e] + bm - 1) / bm;
+    const int c = cnt[e], k = cls(c);
+    my_pairs += c;
+#pragma unroll
+    for (int q = 0; q < C; ++q) my_tiles[q] += q == k ? (c + plan.tok[q] - 1) / plan.tok[q] : 0;
   }
-  int in_pairs = my_pairs, in_tiles = my_tiles;  // inclusive scans within the warp
+  int in_pairs = my_pairs, in_tiles[C];  // inclusive scans within the warp
+#pragma unroll
+  for (int q = 0; q < C; ++q) in_tiles[q] = my_tiles[q];
 #pragma unroll
   for (int o = 1; o < 32; o <<= 1) {
-    const int a = __shfl_up_sync(0xffffffffu, in_pairs, o), b = __shfl_up_sync(0xffffffffu, in_tiles, o);
+    const int a = __shfl_up_sync(0xffffffffu, in_pairs, o);
+    int b[C];
+#pragma unroll
+    for (int q = 0; q < C; ++q) b[q] = __shfl_up_sync(0xffffffffu, in_tiles[q], o);
     if (lane >= o) {
       in_pairs += a;
-      in_tiles += b;
+#pragma unroll
+      for (int q = 0; q < C; ++q) in_tiles[q] += b[q];
     }
   }
   if (lane == 31) {
     s_warp_pairs[warp] = in_pairs;
-    s_warp_tiles[warp] = in_tiles;
+#pragma unroll
+    for (int q = 0; q < C; ++q) s_warp_tiles[q][warp] = in_tiles[q];
   }
   __syncthreads();
-  int p = in_pairs - my_pairs, t = in_tiles - my_tiles;
+  int p = in_pairs - my_pairs, t[C];
+#pragma unroll
+  for (int q = 0; q < C; ++q) t[q] = in_tiles[q] - my_tiles[q];
   for (int w = 0; w < warp; ++w) {
     p += s_warp_pairs[w];
-    t += s_warp_tiles[w];
+#pragma unroll
+    for (int q = 0; q < C; ++q) t[q] += s_warp_tiles[q][w];
   }
   for (int e = e0; e < e1; ++e) {
-    const int c = cnt[e];
+    const int c = cnt[e], k = cls(c);
     cur[e] = p;
-    for (int off = 0; off < c; off += bm) tasks[t++] = MoeTask{e, p + off, min(bm, c - off)};
+#pragma unroll
+    for (int q = 0; q < C; ++q) {
+      if (q != k) continue;
+      for (int off = 0; off < c; off += plan.tok[q])
+        tasks[plan.off[q] + t[q]++] = MoeTask{e, p + off, min(plan.tok[q], c - off)};
+    }
     p += c;
   }
-  if (tid == kGroupThreads - 1) *n_tasks = t;  // its run is the last: its end is the total
+  if (tid == kGroupThreads - 1)  // its run is the last: its ends are the totals
+#pragma unroll
+    for (int q = 0; q < C; ++q)
+      if (q < plan.n) n_tasks[q] = t[q];
   __syncthreads();
   for (int i = tid; i < M; i += kGroupThreads) pairs[atomicAdd(&cur[eidx[i]], 1)] = i;
 }
 
-void group_tasks(const int* eidx, int M, int E, int bm, const MoeScratch* sc, cudaStream_t st) {
-  k_moe_group_tasks<<<1, kGroupThreads, size_t(2) * E * sizeof(int), st>>>(eidx, M, E, bm, sc->pairs, sc->tasks,
+void group_tasks(const int* eidx, int M, int E, const MoeTaskPlan& plan, const MoeScratch* sc, cudaStream_t st) {
+  k_moe_group_tasks<<<1, kGroupThreads, size_t(2) * E * sizeof(int), st>>>(eidx, M, E, plan, sc->pairs, sc->tasks,
                                                                            sc->n_tasks);
 }
+void group_tasks(const int* eidx, int M, int E, int bm, const MoeScratch* sc, cudaStream_t st) {
+  group_tasks(eidx, M, E, moe_task_plan(bm, max_work_tiles(M, E, bm)), sc, st);
+}
 
-// Whether the tiles moe_gate_up left (`grouped` rows a tile, every one of `rows` rows in one chunk) serve a kernel
-// that takes `bm` rows a tile over the same rows: they are its tiles where both hold all the rows an expert can have,
-// as a row picks an expert once.
+// Whether the tiles moe_gate_up left (`grouped` the code of its plan, moe_task_plan_code, every one of `rows` rows in
+// one chunk) serve a kernel whose plan has code `bm` over the same rows: they are its tiles where both hold all the
+// rows an expert can have, as a row picks an expert once (one task an expert, the plans' tasks the same).
 bool tiles_serve(int grouped, int bm, int rows) {
-  return grouped > 0 && (grouped == bm || (grouped >= rows && bm >= rows));
+  return grouped != 0 && (grouped == bm || (grouped > 0 && bm > 0 && grouped >= rows && bm >= rows));
+}
+
+// The tasks of MXFP4 experts with bf16 inputs: a pass's by their experts' rows (moe_mxfp4_bf16_pass_plan), a round's
+// (the K-split kernels) bm rows a task (moe_mxfp4_bm).
+MoeTaskPlan mxfp4_bf16_plan(bool pass, int M, int E, int rows) {
+  if (pass) return moe_mxfp4_bf16_pass_plan(M, E, rows);
+  const int bm = moe_mxfp4_bm(M, E);
+  return moe_task_plan(bm, max_work_tiles(M, E, bm));
+}
+
+// Class k's tasks of a plan: sc with its tasks and count.
+MoeScratch class_view(const MoeScratch& sc, const MoeTaskPlan& plan, int k) {
+  MoeScratch v = sc;
+  v.tasks = sc.tasks + plan.off[k];
+  v.n_tasks = sc.n_tasks + k;
+  return v;
 }
 
 template <bool MINS>
@@ -1854,18 +1899,23 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
       if (sc->stage_elems < size_t(rc) * size_t(K)) throw std::runtime_error("moe_gate_up: bf16 rows past the scratch");
-      // a prefill pass the pass kernels (one sum an output in K's order, any tile), a round the K-split ones
-      const int bm = pass ? moe_mxfp4_bf16_pass_rows(M, W.n_experts) : moe_mxfp4_bm(M, W.n_experts);
+      // a prefill pass the pass kernels (one sum an output in K's order, any tile), its experts' classes a launch
+      // each; a round the K-split ones
+      const MoeTaskPlan plan = mxfp4_bf16_plan(pass, M, W.n_experts, rc);
       moe_mxfp4_bf16_stage(x + size_t(r0) * ldx, ldx, K, rc, sc->bf16_a, L);
-      group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, bm, sc, st);
-      grouped = rc == rows ? bm : 0;
+      group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, plan, sc, st);
+      grouped = rc == rows ? moe_task_plan_code(plan) : 0;
       float* oc = act_bf16 ? nullptr : out + size_t(r0) * top_k * ld_out;
       bf16* oc16 = act_bf16 ? act_bf16 + size_t(r0) * top_k * ld_out : nullptr;  // the down GEMM's input in bf16
-      const int mt = max_work_tiles(M, W.n_experts, bm);
-      if (pass)
-        moe_mxfp4_bf16_pass(fuse_act, false, bm, sc->bf16_a, W, N_work, I, K, *sc, mt, top_k, mact, oc, ld_out, L,
-                            oc16);
-      else moe_mxfp4_bf16_mma(fuse_act, false, bm, sc->bf16_a, W, N_work, I, K, *sc, mt, top_k, mact, oc, ld_out, L);
+      for (int k = 0; k < plan.n; ++k) {
+        const MoeScratch sk = class_view(*sc, plan, k);
+        if (pass)
+          moe_mxfp4_bf16_pass(fuse_act, false, plan.tok[k], sc->bf16_a, W, N_work, I, K, sk, plan.cap[k], top_k, mact,
+                              oc, ld_out, L, oc16);
+        else
+          moe_mxfp4_bf16_mma(fuse_act, false, plan.tok[k], sc->bf16_a, W, N_work, I, K, sk, plan.cap[k], top_k, mact,
+                             oc, ld_out, L);
+      }
     }
     return grouped;
   }
@@ -2028,14 +2078,21 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
       if (sc->stage_elems < size_t(M) * size_t(K)) throw std::runtime_error("moe_down: bf16 rows past the scratch");
       const int* ec = eidx + size_t(r0) * top_k;
-      const int bm = pass ? moe_mxfp4_bf16_pass_rows(M, W.n_experts) : moe_mxfp4_bm(M, W.n_experts);
+      const MoeTaskPlan plan = mxfp4_bf16_plan(pass, M, W.n_experts, rc);
       // the rows in bf16: as moe_gate_up wrote them (act_bf16), else staged here
       const bf16* xa = act_bf16 ? act_bf16 + size_t(r0) * top_k * K : sc->bf16_a;
       if (!act_bf16) moe_mxfp4_bf16_stage(act + size_t(r0) * top_k * ld_act, ld_act, K, M, sc->bf16_a, L);
-      if (rc != rows || !tiles_serve(grouped, bm, rc)) group_tasks(ec, M, W.n_experts, bm, sc, st);
-      const int mt = max_work_tiles(M, W.n_experts, bm);
-      if (pass) moe_mxfp4_bf16_pass(false, true, bm, xa, W, H, H, K, *sc, mt, top_k, MoeAct{}, sc->down_buf, H, L);
-      else moe_mxfp4_bf16_mma(false, true, bm, xa, W, H, H, K, *sc, mt, top_k, MoeAct{}, sc->down_buf, H, L);
+      if (rc != rows || !tiles_serve(grouped, moe_task_plan_code(plan), rc))
+        group_tasks(ec, M, W.n_experts, plan, sc, st);
+      for (int k = 0; k < plan.n; ++k) {
+        const MoeScratch sk = class_view(*sc, plan, k);
+        if (pass)
+          moe_mxfp4_bf16_pass(false, true, plan.tok[k], xa, W, H, H, K, sk, plan.cap[k], top_k, MoeAct{},
+                              sc->down_buf, H, L);
+        else
+          moe_mxfp4_bf16_mma(false, true, plan.tok[k], xa, W, H, H, K, sk, plan.cap[k], top_k, MoeAct{}, sc->down_buf,
+                             H, L);
+      }
       weighted_sum(r0, rc, ec);
     }
     return sum_norm;

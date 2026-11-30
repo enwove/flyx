@@ -2023,10 +2023,38 @@ struct MoeTask {
   int p0;      // starting index in pairs[]
   int nb;      // count of pairs in this tile (1..BM)
 };
+// How a GEMM's (row, expert) pairs go into tasks: the experts in n classes by the rows each has, class k the experts of
+// more than hi[k - 1] rows and at most hi[k] (the last: the rest), in tasks of tok[k] rows, at off[k] of
+// MoeScratch::tasks, at most cap[k] of them (a class's launch: its grid), their count at n_tasks[k].  One class (n 1):
+// every expert's pairs in tasks of tok[0] rows.  Every task shape gives a row the same bits on the MXFP4 pass kernels.
+constexpr int kMoeTaskClasses = 3;
+struct MoeTaskPlan {
+  int n = 0;
+  int hi[kMoeTaskClasses] = {};
+  int tok[kMoeTaskClasses] = {};
+  int off[kMoeTaskClasses] = {};
+  int cap[kMoeTaskClasses] = {};
+};
+inline MoeTaskPlan moe_task_plan(int tok, int cap) {  // one class
+  MoeTaskPlan p;
+  p.n = 1;
+  p.hi[0] = INT_MAX;
+  p.tok[0] = tok;
+  p.cap[0] = cap;
+  return p;
+}
+// A plan's code, what moe_gate_up returns for moe_down to take its tasks: one class its rows a task, else a negative
+// code of its classes' rows a task (the plans come from one rule: their classes' rows decide them).
+inline int moe_task_plan_code(const MoeTaskPlan& p) {
+  if (p.n == 1) return p.tok[0];
+  int c = 0;
+  for (int k = 0; k < p.n; ++k) c = c * 256 + (p.tok[k] & 255);
+  return -1 - c;
+}
 struct MoeScratch {
   int* pairs = nullptr;        // [chunk_rows * max_top_k]
-  MoeTask* tasks = nullptr;    // [chunk_rows * max_top_k] (compacted per-expert BM-row tiles)
-  int* n_tasks = nullptr;      // [1]
+  MoeTask* tasks = nullptr;    // [moe_task_room(chunk_rows * max_top_k, max_experts, chunk_rows)] (compacted tasks)
+  int* n_tasks = nullptr;      // [kMoeTaskClasses]
   float* down_buf = nullptr;   // [chunk_rows * max_top_k * H]
   // Pre-staged activations (q8_* and bf16_a alias one buffer sized for stage_elems).
   int8_t* q8_a = nullptr;      // [stage_elems]
@@ -2161,8 +2189,8 @@ void moe_mxfp4_bf16_mma(bool fuse_act, bool is_down, int bm, const bf16* xa, con
                     int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out, int ld_out,
                     const Launch& L);
 // The same products for a prefill pass (more than FLYX_MAX_ROWS rows): one float32 sum an output in K's order, every
-// tile shape the same bits (within float32 sums of the rounds' kernel above); the rows a task by the rows an expert
-// has (moe_mxfp4_bf16_pass_rows), the tasks grouped so.
+// tile shape the same bits (within float32 sums of the rounds' kernel above); tok rows a task, the tasks grouped so
+// (moe_mxfp4_bf16_pass_plan: a launch a class of experts, sc the class's tasks).
 // out16 (gate|up with its activation alone): the activations written in bf16 as moe_mxfp4_bf16_stage lays them out
 // (the down GEMM's input, ld_out a row), in place of out.
 void moe_mxfp4_bf16_pass(bool fuse_act, bool is_down, int tok, const bf16* xa, const ExpertMat& W, int N_work,
@@ -2187,9 +2215,14 @@ void moe_mxfp4_q8_pass(bool fuse_act, bool is_down, int tok, const int8_t* xa, c
 // Whether a pass of `rows` on these MXFP4 experts with MXFP8 or 8-bit inputs takes its gate|up's activations staged
 // for the down GEMM by the gate|up pass kernel (moe_gate_up's and moe_down's act8; the same bits as staging them).
 bool moe_mxfp4_act8_staged(const ExpertMat& W, int rows, const Launch& L);
-// The rows a task of the MXFP4 pass kernels for `pairs` (row, expert) pairs over n_experts, by the rows an expert has
-// on average: moe_mxfp4_bf16_pass's (32, 64 or 128) and moe_mxfp4_mxfp8_pass's (16, 64 or 128).
-int moe_mxfp4_bf16_pass_rows(int pairs, int n_experts);
+// The tasks of the MXFP4 pass kernels for `pairs` (row, expert) pairs over n_experts in a pass of `rows` rows:
+// moe_mxfp4_bf16_pass's by the rows each expert has (passes of 1,024 rows or more whose experts average 192 rows or
+// fewer: experts of up to 112 rows in tasks of 32, the others in tasks of 128; other passes one class, 32, 64 or 128 by
+// the rows an expert averages), moe_mxfp4_mxfp8_pass's by the rows an expert averages (16, 64 or 128).
+MoeTaskPlan moe_mxfp4_bf16_pass_plan(int pairs, int n_experts, int rows);
+// The most tasks any plan above makes for up to `pairs` pairs over n_experts in passes of up to `rows` rows: the
+// pairs' count, or moe_mxfp4_bf16_pass_plan's two classes' caps where those are more (MoeScratch::tasks' room).
+int moe_task_room(int pairs, int n_experts, int rows);
 int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts);
 // Weighted down-projection: out[r, n] (=|+=) sum_{k=0..top_k-1} ew[r, k] * (down_{eidx[r, k]}(act[r * top_k + k])[n]
 // + bias[eidx[r, k], n]) (bias [E, H], null: none).

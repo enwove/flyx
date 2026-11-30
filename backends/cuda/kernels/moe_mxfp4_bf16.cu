@@ -16,6 +16,7 @@
 // i = 0..3: B's pairs of K for two MMAs as they come.  The staged inputs hold each block's values in
 // the same pairs (position 2 c and 2 c + 1: values c and c + 16), so a lane's 16 bytes of a row are A's pairs for those
 // MMAs: a dot product of the same pairs.
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <type_traits>
@@ -242,8 +243,8 @@ void launch(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H, int K, c
 // ---- Prefill passes (more than FLYX_MAX_ROWS rows): swap-AB tiles ----------------------------------------------
 // A the experts' weight rows (their codes times the stored scale, exact in bf16), B the task's rows (bf16, staged in
 // the blocks' pairs (c, c + 16)), C[weight row][row]: one float32 sum an output, MMA after MMA in K's order, so every
-// tile shape gives the same bits (numerics.md K) and the shape follows the rows an expert has
-// (moe_mxfp4_bf16_pass_rows).  Rounds take the K-split kernels above.  A block: 16 MT WM weight rows (fused gate|up:
+// tile shape gives the same bits (numerics.md K) and the shape follows the rows each expert has
+// (moe_mxfp4_bf16_pass_plan).  Rounds take the K-split kernels above.  A block: 16 MT WM weight rows (fused gate|up:
 // an m16 tile 8 columns' gate rows then their up rows) x 8 NT rows of one expert, WM warps of MT m16 x NT n8 tiles
 // (every warp all the task's rows; the n8 tiles past them skipped in chunks of NT / 4, a block-uniform choice of the
 // main loop), MINB blocks an SM; stages of SU units staged NS - 1 ahead (cp.async), a stage's units unrolled with no
@@ -530,9 +531,44 @@ bool moe_mxfp4_bf16_act_staged(const ExpertMat& W, int rows, const Launch& L) {
 // 25 rows an expert) 335.1 in all with 64 against 349.2 with 16; GSM8K's prompts end to end cut at 560 tokens (70 rows)
 // 18.9 with 64 against 20.0 with 128.  The uniform routing puts both crossovers elsewhere (at 24 rows 348 with 16
 // against 360 with 64, at 72 rows 497 with 128 against 530 with 64).  Either kernel gives every shape the same bits.
+//
+// A bf16 pass of 1,024 rows or more where the experts average 192 rows or fewer takes its tasks by the rows each expert
+// has: up to 112 in tasks of 32 rows (8 warps of 16 weight rows, stages of 8 units: the most weights in flight where
+// an expert's rows are few), more in tasks of 128, a launch each.  The routers' choices on real prompts leave most
+// experts few rows and a few many (gpt-oss-120b, lp.jsonl's 4K prompt in a pass: the median expert 44 rows, a tenth
+// past 320, the busiest 1,472).  ms of both GEMMs over a prompt's 36 or 24 layers, the passes' own routing replayed
+// (RTX PRO 6000), one size by the average against the two: gpt-oss-120b's passes of 1,024 rows 55.9 / 54.7, 2,048
+// 89.6 / 77.1, 4,096 142.7 / 116.7 (its 16K prompt's four 579.4 / 477.9), 8,192 (256 rows an expert) 414.7 / 405.7,
+// 16,384 373.9 / 378.8; gpt-oss-20b's of 1,024 24.1 / 22.1, 2,048 35.2 / 35.1, 4,096 68.2 / 68.6.  gpt-oss-20b's
+// prompts in one pass end to end (8 runs each, alternating), one size against the two: 1,024 to 1,536 tokens (128 to
+// 192 rows an expert) 0.9-6.8% faster with the two, 1,800 (225) the same, 2,000 to 2,048 (250 to 256) 0.5-1.3%
+// slower.  Shorter passes (GSM8K's prompts) one size: two take 896.0 against 892.3 on gpt-oss-120b, 249.7 against
+// 241.6 on gpt-oss-20b.  The 8-bit and MXFP8 passes keep one size: their two classes made no pass faster.
 
-int moe_mxfp4_bf16_pass_rows(int pairs, int n_experts) {
-  return pairs <= 112 * n_experts ? 32 : pairs <= 160 * n_experts ? 64 : 128;
+namespace {
+MoeTaskPlan bf16_two_classes(int M, int E) {  // experts of up to 112 rows in tasks of 32, the others in tasks of 128
+  const int k_max = std::min(E, M);
+  MoeTaskPlan p;
+  p.n = 2;
+  p.hi[0] = 112, p.tok[0] = 32, p.cap[0] = std::min(4 * k_max, M / 32 + k_max);  // at most 4 tasks an expert
+  p.hi[1] = INT_MAX, p.tok[1] = 128, p.cap[1] = M / 128 + std::min(E, M / 113);
+  p.off[1] = p.cap[0];
+  return p;
+}
+}  // namespace
+
+MoeTaskPlan moe_mxfp4_bf16_pass_plan(int pairs, int n_experts, int rows) {
+  const int M = pairs, E = n_experts, k_max = std::min(E, M);
+  auto one = [&](int tok) { return moe_task_plan(tok, k_max + (M - k_max) / tok); };
+  if (rows < 1024 || M > 192 * E) return one(M <= 112 * E ? 32 : M <= 160 * E ? 64 : 128);
+  return bf16_two_classes(M, E);
+}
+// One class's tasks number at most the pairs (k_max + (M - k_max) / tok); the two classes' caps grow with the pairs,
+// so a pass of fewer pairs or rows needs no more than those at `pairs`.
+int moe_task_room(int pairs, int n_experts, int rows) {
+  if (rows < 1024) return pairs;
+  const MoeTaskPlan p = bf16_two_classes(pairs, n_experts);
+  return std::max(pairs, p.off[1] + p.cap[1]);
 }
 int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts) {
   return pairs <= 20 * n_experts ? 16 : pairs <= 72 * n_experts ? 64 : 128;
