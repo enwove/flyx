@@ -250,6 +250,7 @@ OptionSpec share_opt(const char* name, int BackendOptions::*field) {
 
 const std::vector<OptionSpec>& option_specs() {
   static const std::vector<OptionSpec> specs = {
+      whole_opt("bus_bill", &BackendOptions::bus_bill),
       whole_opt("gpu_layers", &BackendOptions::gpu_layers),
       whole_opt("gpu_experts", &BackendOptions::gpu_experts),
       whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),

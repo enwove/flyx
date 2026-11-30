@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 59u
+#define FLYX_BACKEND_ABI_VERSION 60u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1000,6 +1000,25 @@ enum {
   FLYX_CLOCK_DISPLAY = 1u << 6       /* the display's clock setting */
 };
 
+/* PCIe counters for the last completed instrumented request. Class samples are independent
+ * measurements of fixed-width rounds. Seconds include the kernels in each class. */
+typedef enum {
+  FLYX_BUS_COLD_EXPERTS, FLYX_BUS_HOSTED_COPIES, FLYX_BUS_EXACT_HOST_ROWS,
+  FLYX_BUS_STAGING, FLYX_BUS_MAINTENANCE, FLYX_BUS_OTHER, FLYX_BUS_CLASSES
+} flyx_bus_class;
+typedef struct {
+  uint64_t rx_bytes, tx_bytes;
+  double seconds;
+} flyx_bus_interval;
+typedef struct {
+  uint64_t rounds, tokens, samples;
+  flyx_bus_interval decode, classes[FLYX_BUS_CLASSES];
+  double process_cpu_seconds;
+  int32_t hosted_copies, scanned_prefix;
+  uint32_t present, counters_valid, shared_device, path;
+  uint64_t epoch;
+} flyx_bus_bill;
+
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */
 typedef struct {
   int32_t util;                 /* busy, percent of the driver's last sample period */
@@ -1017,6 +1036,7 @@ typedef struct {
    * non-local video memory of the process (DXGI; Task Manager's "Shared GPU memory").  It need not be in the
    * process's working set, which Windows trims under pressure.  0 where the system does not tell it. */
   uint64_t process_host;
+  flyx_bus_bill bus_bill;
 } flyx_device_stats;
 
 /* Where vision encoder weights live and how they run (ABI 44). */
