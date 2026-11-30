@@ -420,8 +420,15 @@ BatchGraphs::iterator drop_batch_graph(BatchRounds& B, BatchGraphs::iterator it,
     cudaGetLastError();
     if (!quiet) ck(e, what);
   };
-  if (!*synced) check(cudaStreamSynchronize(B.st), "cudaStreamSynchronize(B.st)");  // no launch of it in flight
-  *synced = true;
+  // No launch of it in flight: its last launch has ended where one of its sequences has read the round it gave that
+  // sequence (the batch's rounds end together, on the batch stream); else the stream is waited for, once.
+  bool ended = false;
+  for (int i = 0; i < it->first.n && !ended; ++i)
+    ended = it->second.ran[i] <= reinterpret_cast<const flyx_seq*>(it->first.seqs[i].seq)->read_no;
+  if (!ended && !*synced) {
+    check(cudaStreamSynchronize(B.st), "cudaStreamSynchronize(B.st)");
+    *synced = true;
+  }
   const cudaGraphExec_t exec = it->second.exec;
   for (int i = 0; i < it->first.n; ++i)
     reinterpret_cast<flyx_seq*>(it->first.seqs[i].seq)->graph_held -= it->second.share;

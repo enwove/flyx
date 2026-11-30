@@ -706,7 +706,14 @@ struct BatchDFlash {
 // it takes in each one's graph_held.
 struct BatchRounds {
   static constexpr size_t kMaxGraphs = 64;        // LRU cap on cached batch graphs
-  static constexpr uint32_t kGraphWarmHits = 8;   // capture only once a batch combo repeats (avoids capture stalls)
+  // A batch's graph is captured behind a batch still running, whose time hides the capture and instantiation (4 to 50
+  // ms of the thread), the kGraphHitsBehind-th time its key comes or where the batch before it went out without one
+  // (eager_last: its kernels launched one by one fill CUDA's launch queue, and the next batch's launched so would hold
+  // the thread until the GPU has run most of the batch before; Qwen3.8-27B with EAGLE-4 on an RTX PRO 6000, eight
+  // sessions: 930 kernels a batch, the thread held 38 ms at the median).  Onto an idle stream (the rounds before it
+  // read: a session drafting by lookup holds one round in flight, or rounds launched and read in turn) the batch runs
+  // without a graph until its key has come kGraphWarmHits times.
+  static constexpr uint32_t kGraphWarmHits = 8, kGraphHitsBehind = 2;
   static constexpr size_t kMaxHitEntries = 256;
   struct CachedGraph {
     cudaGraphExec_t exec = nullptr;
@@ -725,6 +732,8 @@ struct BatchRounds {
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
   bool graphs_ok = true;
+  bool eager_last = false;  // the last batch went out without a graph
+  long room_after = 0;      // `launched` from which a batch behind one without a graph is captured (after no room)
   long launched = 0, captured = 0, rows = 0, sequences = 0;  // batches of two sequences and more (verbose report)
   std::mutex mu;
   ~BatchRounds() {
@@ -2318,7 +2327,8 @@ void forget_graphs(flyx_bmodel* m, const flyx_plan* p);
 size_t graph_keep(const flyx_seq& s, bool count = false);  // what the session's graphs may hold
 size_t graph_room(const flyx_seq& s, bool count = false);  // and the pool's part beside it: what seq_bytes counts
 bool make_graph_room(flyx_seq* s, size_t bytes);
-// A batch graph dropped (once the batch stream is done with it: *synced), its share given back to its sequences
+// A batch graph dropped (once its last launch has ended: read by one of its sequences, else the batch stream waited
+// for, *synced), its share given back to its sequences
 // (`quiet`: a CUDA error let go, not thrown, for seq_free); room for a share of a new one in each of `seqs` (the
 // batch's lock held; false: none, the batch runs without a graph).
 using BatchGraphs = std::map<BatchKey, BatchRounds::CachedGraph>;

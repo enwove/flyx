@@ -2495,10 +2495,14 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     };
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
     if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs()) {
-      // Only capture once a batch key repeats enough to amortize graph instantiation cost.
+      // Behind a batch still running: a key that comes again, or a batch behind one launched without a graph; onto an
+      // idle stream, a key that has come kGraphWarmHits times (BatchRounds).
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];
-      if (seen >= BatchRounds::kGraphWarmHits) {
+      const cudaError_t before = cudaEventQuery(B.done);
+      if (before != cudaSuccess && before != cudaErrorNotReady) CK(before);
+      const bool behind = before == cudaErrorNotReady, behind_eager = B.eager_last && B.launched >= B.room_after;
+      if ((behind && (seen >= BatchRounds::kGraphHitsBehind || behind_eager)) || seen >= BatchRounds::kGraphWarmHits) {
         B.hits.erase(key);
         ++B.captured;
         Captured c;
@@ -2521,10 +2525,12 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           ok = capture_graph(B.st, record, &c.graph);
           size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         }
-        // A share of what it takes in each sequence's room for graphs; no room: this batch without
-        // (it comes kGraphWarmHits times more before the next capture).
+        // A share of what it takes in each sequence's room for graphs; no room: this batch without (its key comes
+        // again before the next capture, and no batch behind one without a graph is captured for kGraphRecent
+        // batches).
         const size_t share = (size.bytes + size_t(n) - 1) / size_t(n);
         const bool room = ok && make_batch_room(B, members.data(), n, share);
+        if (ok && !room) B.room_after = B.launched + long(kGraphRecent);
         if (room && B.graphs.size() >= BatchRounds::kMaxGraphs) {  // before the new one is made: nothing to leak
           auto victim = B.graphs.begin();
           for (auto g = B.graphs.begin(); g != B.graphs.end(); ++g)
@@ -2552,6 +2558,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     } else {
       record();
     }
+    B.eager_last = it == B.graphs.end();
     for (int i = 0; i < n; ++i) {
       auto& stats = seqs[i]->graph_stats;
       ++(it != B.graphs.end() ? stats.from_graph : stats.without_graph);

@@ -4559,6 +4559,288 @@ void graph_switching(const std::string& model, const std::string& backend, const
             std::to_string(last.room >> 10) + ")");
 }
 
+// Batch graphs captured behind batches still running, as the scheduler runs several sessions' rounds (a batch launched
+// while those before it run, two rounds of a session in flight at most, each read after), and dropped once their last
+// launch has ended or after waiting for it (BatchRounds, drop_batch_graph).  Plain decoding, each session at the end
+// of a prompt of its own.  Three pairs' graphs, each captured its kGraphWarmHits-th (8th) time onto an idle stream
+// (launched and read in turn, none before), are what the batches after them queue behind:
+//   * a pair that comes behind them goes out without a graph, and the next time it comes behind them is captured
+//     (kGraphHitsBehind: 2);
+//   * a pair that comes for the first time behind one that went out without a graph (itself behind them) is captured;
+//   * a session freed once another of its graph's sessions has read the graph's last launch, and one freed while none
+//     has (the batch stream waited for): the others' shares of their graphs given back;
+//   * a ring of sessions, each in two pairs, each pair captured onto an idle stream, past BatchRounds::kMaxGraphs (64)
+//     graphs with the first pairs' two that are left: the graph launched least lately gives way (its next batch goes
+//     out without one), the ring's last still runs from its graph;
+//   * a session's pairs captured their second time behind such batches till its room holds the graphs it ran in its
+//     last kGraphRecent rounds: the rest go out without a graph, and within kGraphRecent batches of the last of them a
+//     pair coming first behind a batch without a graph is not captured (room_after), past them one is;
+//   * every session's ring entries those its rounds alone give it, round after round (numerics.md: R);
+//   * with graphs and without, the device memory the sessions took more with them within the rooms they leased
+//     (graph_memory's bound), and each session's graphs within its room.
+// A process of its own (--device-memory=behind; cuda_device_memory_behind): the driver keeps a destroyed graph's
+// memory for the next ones.
+void graph_behind(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  constexpr int kWarm = 8;                // BatchRounds::kGraphWarmHits
+  constexpr int kSeats = 10, kRing = 66;  // the ring's pairs: past kMaxGraphs (64) with the first pairs' two
+  constexpr int64_t kMiB = 1 << 20, kPiece = 2 * kMiB, kOthers = 2 * kMiB;
+  struct Taken {
+    int64_t device = 0, room = 0;
+  };
+  auto take = [&](bool graphs) {
+    Taken t;
+    auto e = make(model, backend, false, "", false, graphs ? "" : "graphs=0", false, 512, 0);
+    const auto* api = e->api();
+    if (!api->graph_stats) return t;
+    flyx_plan* plan = e->round_plan(0);
+    flyx_gen_params g{};
+    g.top_p = 1.f;
+    const std::string at = std::string("graphs behind batches") + (graphs ? "" : " (graphs off)") + ": ";
+    const int64_t held0 = device_held(e.get());
+    struct Seat {
+      std::unique_ptr<Session> s, alone;   // the session, and the seats' rounds alone (not the ring's)
+      std::vector<flyx_round_result> got;  // its batched rounds' entries, in order
+    };
+    std::vector<Seat> seat(kSeats + kRing);
+    for (int i = 0; i < kSeats + kRing; ++i) {
+      std::vector<int32_t> p = prompt;
+      std::rotate(p.begin(), p.begin() + ptrdiff_t(size_t(i) % p.size()), p.end());
+      for (auto* s : {&seat[size_t(i)].s, i < kSeats ? &seat[size_t(i)].alone : nullptr}) {
+        if (!s) continue;
+        *s = std::make_unique<Session>(e.get());
+        if (!init_checked(**s)) return t;
+        gen(**s, p, 1);  // at the end of its prompt
+        t.room += int64_t(graph_stats(e.get(), **s).room);
+      }
+    }
+    bool ok = true;
+    auto launch = [&](const std::vector<int>& who) {
+      const std::vector<flyx_plan*> plans(who.size(), plan);
+      std::vector<flyx_seq*> seqs;
+      for (int i : who) seqs.push_back(seat[size_t(i)].s->seq());
+      const std::vector<const flyx_gen_params*> gens(who.size(), &g);
+      if (ok && api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(seqs.size())) != 0) {
+        std::printf("  %slaunch_batch: %s\n", at.c_str(), api->last_error());
+        ok = false;
+      }
+    };
+    auto read = [&](int i) {
+      flyx_round_result r{};
+      if (ok && api->read(seat[size_t(i)].s->seq(), &r) != 0) {
+        std::printf("  %sread: %s\n", at.c_str(), api->last_error());
+        ok = false;
+      }
+      seat[size_t(i)].got.push_back(r);
+    };
+    auto st = [&](int i) { return graph_stats(e.get(), *seat[size_t(i)].s); };
+    auto still = [&](int i) { return api->ready(seat[size_t(i)].s->seq()) == 0; };  // its oldest round not yet run
+    const uint64_t on = graphs ? 1 : 0;
+
+    // The first pairs, launched and read in turn: each captured its kWarm-th time, none before.
+    const std::vector<int> pair[3] = {{0, 1}, {2, 3}, {4, 5}};
+    bool idle = true;
+    for (const auto& f : pair)
+      for (int k = 1; k <= kWarm; ++k) {
+        const flyx_graph_stats b = st(f[0]);
+        launch(f);
+        read(f[0]);
+        read(f[1]);
+        const flyx_graph_stats a = st(f[0]);
+        const uint64_t now = k == kWarm ? on : 0;
+        idle = idle && a.captured - b.captured == now && a.from_graph - b.from_graph == now;
+      }
+    // Their batches from their graphs, `times` each: what the next batch queues behind.
+    auto ahead = [&](int times) {
+      for (int k = 0; k < times; ++k)
+        for (const auto& f : pair) launch(f);
+    };
+    auto read_ahead = [&](int times) {
+      for (int k = 0; k < times; ++k)
+        for (const auto& f : pair) {
+          read(f[0]);
+          read(f[1]);
+        }
+    };
+    auto read_all = [&](const std::vector<int>& who) {
+      for (int i : who) read(i);
+    };
+
+    // {6, 7} behind them twice: without a graph, then captured.
+    const flyx_graph_stats k0 = st(6);
+    ahead(1);
+    launch({6, 7});
+    read_ahead(1);
+    read_all({6, 7});
+    const flyx_graph_stats k1 = st(6);
+    ahead(1);
+    const bool second_behind = still(5);  // {4, 5}'s batch, the one before it, not yet run as it goes out
+    launch({6, 7});
+    read_ahead(1);
+    read_all({6, 7});
+    const flyx_graph_stats k2 = st(6);
+    const bool second = k1.captured == k0.captured && k1.without_graph == k0.without_graph + 1 &&
+                        k2.captured == k1.captured + on && k2.from_graph == k1.from_graph + on;
+
+    // {8, 9} behind them for the first time (no graph), and {6, 8} for the first time behind it: captured.
+    const flyx_graph_stats e0 = st(9), x0 = st(6);
+    ahead(2);
+    launch({8, 9});
+    const bool first_behind = still(9);  // {8, 9}'s batch, the one before it, not yet run as it goes out
+    launch({6, 8});
+    read_ahead(2);
+    read_all({8, 9, 6, 8});
+    const flyx_graph_stats e1 = st(9), x1 = st(6);
+    const bool first = e1.captured == e0.captured && e1.without_graph == e0.without_graph + 1 &&
+                       x1.captured == x0.captured + on && x1.from_graph == x0.from_graph + on;
+
+    // {6, 8} from its graph, 8's round read, and 6 freed: its graphs ({6, 8}'s, whose last launch 8 has read, and
+    // {6, 7}'s, read by both) dropped, 8's and 7's shares of them given back.
+    launch({6, 8});
+    read(8);
+    const uint64_t held7 = st(7).held, held8 = st(8).held;
+    seat[6].s.reset();
+    const bool freed_read = (st(7).held < held7) == graphs && (st(8).held < held8) == graphs;
+    // {4, 5} from its graph behind {0, 1}'s and {2, 3}'s, and 4 freed before any of them is read: its graph dropped
+    // once the batch stream has run it, 5's share given back.
+    const uint64_t from0 = st(0).from_graph;
+    ahead(1);
+    const uint64_t held5 = st(5).held;
+    seat[4].s.reset();
+    const bool freed_unread = (st(5).held < held5) == graphs;
+    read_all({0, 1, 2, 3, 5});
+    const bool from_graphs = st(0).from_graph == from0 + on;
+
+    // The ring: pair j of seats kSeats + j and kSeats + (j + 1) % kRing, each launched and read in turn kWarm times.
+    for (int j = 0; j < kRing; ++j) {
+      const std::vector<int> ring = {kSeats + j, kSeats + (j + 1) % kRing};
+      for (int k = 0; k < kWarm; ++k) {
+        launch(ring);
+        read_all(ring);
+      }
+    }
+    // {0, 1}, launched least lately, gave way; the ring's last pair still runs from its graph.
+    const int end = kSeats + kRing - 1;
+    const flyx_graph_stats f0 = st(0), r0 = st(end);
+    launch(pair[0]);
+    read_all(pair[0]);
+    launch({end, kSeats});
+    read_all({end, kSeats});
+    const flyx_graph_stats f1 = st(0), r1 = st(end);
+    bool ring = from_graphs && f1.without_graph == f0.without_graph + 1 && r1.from_graph == r0.from_graph + on;
+    for (int j = 0; j < kRing; ++j) ring = ring && st(kSeats + j).captured == 2 * on;
+
+    // Captures that find no room: 9 in pairs with six others, each pair its first time behind three of the ring's
+    // batches from their graphs (no graph), then each its second time behind them (captured), till 9's room holds the
+    // graphs it ran in its last kGraphRecent rounds (they stay): the rest without a graph.  Within kGraphRecent batches
+    // of the last of them, a pair coming first behind one without a graph is not captured; past them one is.
+    const std::vector<int> ring_ahead[3] = {{kSeats + 10, kSeats + 11}, {kSeats + 20, kSeats + 21},
+                                            {kSeats + 30, kSeats + 31}};
+    auto behind_ring = [&](const std::vector<int>& who) {
+      for (const auto& f : ring_ahead) launch(f);
+      launch(who);
+    };
+    auto read_ring = [&](const std::vector<int>& who) {
+      for (const auto& f : ring_ahead) read_all(f);
+      read_all(who);
+    };
+    const int partner[] = {0, 1, 2, 3, 5, 7};  // none of them in a pair with 9 before
+    for (int q : partner) {
+      behind_ring({9, q});
+      read_ring({9, q});
+    }
+    const flyx_graph_stats n0 = st(9);
+    int fit = 0, short_of_room = 0;  // second times captured, and then without a graph
+    for (int q : partner) {
+      const flyx_graph_stats b = st(9);
+      behind_ring({9, q});
+      read_ring({9, q});
+      const flyx_graph_stats a = st(9);
+      fit += a.captured > b.captured && short_of_room == 0;
+      short_of_room += a.captured == b.captured && a.without_graph == b.without_graph + 1;
+    }
+    const flyx_graph_stats y0 = st(5);
+    behind_ring({7, 8});  // their first time: no graph
+    launch({5, 8});       // its first time behind one without a graph, within kGraphRecent batches
+    read_ring({7, 8});
+    read_all({5, 8});
+    const flyx_graph_stats y1 = st(5);
+    for (int k = 0; k < 3; ++k) {  // kGraphRecent batches and more
+      for (const auto& f : ring_ahead) launch(f);
+      for (const auto& f : ring_ahead) read_all(f);
+    }
+    const flyx_graph_stats z0 = st(1);
+    behind_ring({0, 2});
+    launch({1, 3});
+    read_ring({0, 2});
+    read_all({1, 3});
+    const flyx_graph_stats z1 = st(1);
+    const bool roomless = fit > 0 && short_of_room > 0 && fit + short_of_room == int(std::size(partner)) &&
+                          n0.captured + uint64_t(fit) == st(9).captured && y1.captured == y0.captured &&
+                          y1.without_graph == y0.without_graph + 1 && z1.captured == z0.captured + on &&
+                          z1.from_graph == z0.from_graph + on;
+
+    // The seats' ring entries those of their rounds alone.
+    int same = 0, total = 0;
+    for (int i = 0; i < kSeats && ok; ++i)
+      for (const flyx_round_result& y : seat[size_t(i)].got) {
+        flyx_seq* s = seat[size_t(i)].alone->seq();
+        flyx_round_result x{};
+        if (api->launch(plan, s, &g) != 0 || api->read(s, &x) != 0) {
+          std::printf("  %sa round alone: %s\n", at.c_str(), api->last_error());
+          ok = false;
+          break;
+        }
+        ++total;
+        same += x.n_tokens == y.n_tokens && x.n_accepted == y.n_accepted && x.position == y.position &&
+                x.stopped == y.stopped && x.n_drafts == y.n_drafts &&
+                std::equal(x.tokens, x.tokens + x.n_tokens, y.tokens) &&
+                std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts);
+      }
+    bool within = true;
+    int64_t held = 0;
+    for (Seat& s : seat)
+      for (Session* q : {s.s.get(), s.alone.get()})
+        if (q) {
+          const flyx_graph_stats x = graph_stats(e.get(), *q);
+          within = within && x.held <= x.room;
+          held += int64_t(x.held);
+        }
+    t.device = device_held(e.get()) - held0;
+    check(ok && total > 0 && same == total, at + "each session's ring entries those of its rounds alone (" +
+                                                std::to_string(same) + " of " + std::to_string(total) + ")");
+    if (!graphs) return t;
+    check(ok && idle, at + "three pairs launched and read in turn: each captured its 8th time, none before");
+    // Where one fails, whether the batch before it had run before it went out (the device ahead of the host, which
+    // the batches queued before it are there to keep from happening).
+    check(ok && second, at + "a pair behind their graphs' batches goes out without a graph, and the next time is "
+                             "captured" + (second || second_behind ? "" : " (the batch before it had run)"));
+    check(ok && first, at + "a pair coming first behind one without a graph (itself behind them) is captured, that "
+                            "one not" + (first || first_behind ? "" : " (the batch before it had run)"));
+    check(ok && freed_read && freed_unread,
+          at + "a session freed once another has read its graph's last launch, and one freed before any has: the "
+               "others' shares of their graphs given back");
+    check(ok && ring, at + "a ring of " + std::to_string(kRing) + " pairs, each captured, past 64 graphs: the one "
+                           "launched least lately gives way, the ring's last still runs from its graph");
+    check(ok && roomless, at + "a session's pairs captured their second time behind graphs' batches till its room "
+                               "holds those it ran lately (" + std::to_string(fit) + "), the rest without a graph (" +
+                               std::to_string(short_of_room) + "); within 8 batches of the last, a pair coming first "
+                               "behind one without a graph is not captured, past them one is");
+    check(within, at + "each session's graphs within its room (" + std::to_string(held >> 10) + " KiB held of " +
+                      std::to_string(t.room >> 10) + ")");
+    return t;
+  };
+  // Graphs off twice, and then on: the first run takes device memory the driver keeps for the runs after it (an RTX
+  // PRO 6000 Server Edition, driver 620.70: 932 MiB from before its sessions to its end, the second 840; graphs on
+  // measured against the first came out 70 MiB short of it).
+  take(false);
+  const Taken off = take(false), on = take(true);
+  const int64_t graphs = on.device - off.device;
+  check(graphs > 0 && graphs <= on.room + kPiece + kOthers,
+        "graphs behind batches: they took " + std::to_string(graphs >> 10) + " KiB of the device's memory past the "
+            "sessions' arenas (" + std::to_string(off.device >> 10) + " KiB with graphs off), within the " +
+            std::to_string(on.room >> 10) + " KiB of rooms they leased");
+}
+
 // DV's round graphs: n sessions each having run DV's rounds only (its trees and its warm-up, a graph each) on three
 // engines: graphs off, the canvas pass inline in each round's graph (backend option dv_conditional=0), and the pass the
 // body of a conditional node (the default: regions/layers.cpp dv_context_unless_noop).  Every engine's sessions are
@@ -4799,11 +5081,12 @@ int main(int argc, char** argv) {
     args.erase(args.begin() + ptrdiff_t(i));
   }
   const bool memory_mode = memory_checks.empty() || memory_checks == "sessions" || memory_checks == "graphs" ||
-                           memory_checks == "rooms" || memory_checks == "tiers" || memory_checks == "dvgraphs";
+                           memory_checks == "rooms" || memory_checks == "tiers" || memory_checks == "dvgraphs" ||
+                           memory_checks == "behind";
   if (args.size() < 3 || !memory_mode) {
     std::fprintf(stderr, "usage: golden_test ASSET_DIR BACKEND [VARIANT [MODEL [LORA_DIR|- [REQUIRED_DRAFTER]]]] "
-                         "[--device-memory[=graphs|rooms|tiers|dvgraphs]] [--copy-ring]  (--device-memory: the device "
-                         "memory checks alone; --copy-ring: the copy ring's at long contexts alone)\n");
+                         "[--device-memory[=graphs|rooms|tiers|dvgraphs|behind]] [--copy-ring]  (--device-memory: the "
+                         "device memory checks alone; --copy-ring: the copy ring's at long contexts alone)\n");
     return 2;
   }
   const std::string& dir = args[1];
@@ -4838,8 +5121,10 @@ int main(int argc, char** argv) {
     if (memory_checks == "sessions") return device_memory(model, backend, prompt);
     // The round graphs alone, on any model given, every drafter it has: the K/V on the GPU (graphs; rooms: without
     // the rooms' bound from above, for a model of smaller graphs), or the K/V and the copies in host memory across
-    // auto's switch (tiers); dvgraphs: a DV file's round graphs, its canvas pass conditional and inline.
+    // auto's switch (tiers); dvgraphs: a DV file's round graphs, its canvas pass conditional and inline; behind: batch
+    // graphs captured behind batches still running, and dropped.
     if (memory_checks == "dvgraphs") graph_dv_rounds(model, backend, prompt);
+    else if (memory_checks == "behind") graph_behind(model, backend, prompt);
     else graph_memory(model, backend, prompt, "all", memory_checks == "tiers" ? 1 : 0, memory_checks != "rooms");
     return flyx::test::finish("golden_test");
   }
