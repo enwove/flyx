@@ -65,7 +65,8 @@ with tempfile.TemporaryDirectory(prefix="flyx-pack-cli-") as tmp:
     rec.write_text('{"drafter": ["dflash2", "mtp"]}')
     rc, err = pack(model, "--drafter-file", draft, "--recommended", rec, "-o", tmp / "list.flyx")
     assert rc == 0 and header(tmp / "list.flyx")["recommended"]["drafter"] == ["dflash2", "mtp"], (rc, err)
-    for bad in ('["dflash2", "auto"]', '["mtp", "mtp"]', '[]', '["dflash2", 3]'):
+    for bad in ('["dflash2", ""]', '["dflash2", "all"]', '["none", "mtp"]', '["dflash2", "auto"]', '["mtp", "mtp"]',
+                '[]', '["dflash2", 3]'):
         rec.write_text('{"drafter": %s}' % bad)
         rc, err = pack(model, "--drafter-file", draft, "--recommended", rec, "-o", tmp / "bad.flyx")
         assert rc != 0 and "nor a list of named ones" in err and not (tmp / "bad.flyx").exists(), (bad, rc, err)

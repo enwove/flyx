@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "apps/common/model_source.h"
+#include "core/exec/engine.h"
 #include "core/hub/sha256.h"
 #include "core/interfaces/json_depth.h"
 #include "core/interfaces/model.h"
@@ -192,25 +193,13 @@ int run(int argc, char** argv) {
   }
   // As the engine opens it: a file the engine would refuse is not written.
   // With each drafter it recommends, as the engine would load it (apply_recommended): one, or a list, fastest first,
-  // of drafters the file has, each named once (a list is tried in order for a longer context: no auto, all or none).
+  // of drafters the file has, each named once (a list is tried in order for a longer context: no "", all or none).
   std::vector<std::string> recommended_drafters{""};
   if (extra.contains("recommended") && extra["recommended"].contains("drafter")) {
     const auto& d = extra["recommended"]["drafter"];
     const std::string what = recommended_file + ": \"drafter\" is not a drafter (" +
                              interfaces::drafter_mode_words() + ") nor a list of named ones";
-    recommended_drafters.clear();
-    if (d.is_string()) recommended_drafters.push_back(d.get<std::string>());
-    else if (d.is_array() && !d.empty())
-      for (const auto& w : d) recommended_drafters.push_back(w.is_string() ? w.get<std::string>() : std::string());
-    for (const std::string& w : recommended_drafters) {
-      interfaces::DrafterMode mode;
-      if (!interfaces::parse_drafter_mode(w, &mode) ||
-          (d.is_array() && (mode == interfaces::DrafterMode::kAuto || mode == interfaces::DrafterMode::kAll ||
-                            mode == interfaces::DrafterMode::kNone)) ||
-          std::count(recommended_drafters.begin(), recommended_drafters.end(), w) > 1)
-        bad_usage(what);
-    }
-    if (recommended_drafters.empty()) bad_usage(what);
+    if (!flyx::recommended_drafters(d, &recommended_drafters)) bad_usage(what);
   }
   if (!read_all) return 1;
   for (const auto& input : inputs) {

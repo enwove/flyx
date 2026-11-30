@@ -1151,7 +1151,9 @@ int main(int argc, char** argv) {
   // 1,280 MiB for sessions of 128 KiB a position: 8,192 positions fit; DFlash2's 512 MiB shorten them.
   {
     const auto assets = std::filesystem::path(model).parent_path();
-    const std::string packed = (std::filesystem::temp_directory_path() / "elastic_load_recommended.flyx").string();
+    const std::string packed = (std::filesystem::temp_directory_path() /
+                                ("elastic_load_recommended-" + std::to_string(os::process_id()) + ".flyx"))
+                                   .string();
     err.clear();
     ModelFile two;
     check(two.open((assets / "tiny_gguf.gguf").string(), &err) &&
@@ -1164,7 +1166,8 @@ int main(int argc, char** argv) {
       std::vector<LoadAdjustment> adjustments;
       std::vector<int32_t> tokens;
     };
-    auto load = [&](uint64_t dflash, uint64_t mtp, const std::string& drafter = "") {
+    auto load = [&](uint64_t dflash, uint64_t mtp, const std::string& drafter = "", int64_t kv_ram = 0,
+                    const std::string& file = "", int kv_gpu = -1) {
       reset_hooks();
       g_custom_memory = true;
       g_target_bytes = 0;
@@ -1180,12 +1183,13 @@ int main(int argc, char** argv) {
       eo.backend = "test-host-kv";
       eo.max_ctx = 8192;
       eo.drafter = drafter;
-      eo.kv_ram = 0;
+      eo.kv_ram = kv_ram;
+      eo.kv_gpu = kv_gpu;
       eo.vram_reserve = 0;
       Loaded r;
       Engine e;
       std::string why;
-      if (!e.load(packed, eo, &why)) {
+      if (!e.load(file.empty() ? packed : file, eo, &why)) {
         check(false, "the recommending file loads: " + why);
         return r;
       }
@@ -1228,6 +1232,33 @@ int main(int argc, char** argv) {
     const Loaded named = load(512ull << 20, 0, "dflash2");
     check(named.drafter == "dflash2" && named.ctx < 8192 && named.opens == 1,
           "a drafter named: no other is tried, its context shorter");
+    // --kv-gpu naming the GPU's part (the K/V past it in host memory): any drafter's context would be cut alike, so
+    // the first is kept, one load.
+    const Loaded host = load(512ull << 20, 0, "", 64ll << 20, "", 1024);
+    check(host.drafter == "dflash2" && host.opens == 1,
+          "--kv-gpu: the first drafter, one load (" + host.drafter + ", " +
+              std::to_string(host.ctx) + ", " + std::to_string(host.opens) + " opens)");
+    reset_hooks();
+    g_oom_any_drafter = true;
+    {
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 128;
+      Engine e;
+      std::string why;
+      const bool ok = e.load(packed, eo, &why);
+      check(ok && std::string(e.drafter()) == "none" && !e.load_adjustments().empty() &&
+                e.load_adjustments().back().kind == "drafter" && e.load_adjustments().back().to == "none",
+            "no recommended drafter loading: none drafts, reported as an adjustment: " + why);
+    }
+    // A file packed elsewhere whose first recommended drafter it has not: passed over for the next.
+    const std::string unopened = packed + ".eagle4.flyx";
+    check(modelfile::write_packed(two, {{"recommended", {{"drafter", {"eagle4", "mtp"}}}}}, unopened, &err),
+          "a packed file recommending EAGLE-4 it has not, then MTP: " + err);
+    const Loaded passed = load(0, 0, "", 0, unopened);
+    check(passed.drafter == "mtp" && passed.ctx == 8192,
+          "a recommended drafter the file does not open with: the next (" + passed.drafter + ")");
+    std::filesystem::remove(unopened);
     std::filesystem::remove(packed);
   }
 
