@@ -679,6 +679,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("attn_rb_stage", &KernelOptions::attn_rb_stage),
       kernel_flag_opt("attn_kv_prefetch", &KernelOptions::attn_kv_prefetch),
       kernel_flag_opt("attn_gqa_block", &KernelOptions::attn_gqa_block),
+      kernel_flag_opt("q8_tma", &KernelOptions::q8_tma),
       {"warm",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->kernels.warm, err)) return false;

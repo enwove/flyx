@@ -230,6 +230,8 @@ struct KernelOptions {
   bool attn_rb_stage = false;      // relative attention's prefill: a key tile's bias rows staged in shared memory
   bool attn_kv_prefetch = false;   // ... FP8 caches: the next key tile's rows read during this tile's compute
   bool attn_gqa_block = false;     // ... a block takes a key/value head's whole query group (each key tile read once)
+  bool q8_tma = false;             // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
+                                   // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
 };
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
 // GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the
@@ -1801,6 +1803,15 @@ void quantize_rows_nvfp4_bf16(const bf16* x, int ldx, int M, int K, const float*
 void gemm_w4a4(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint8_t* Q, const uint8_t* S,
                const float* RS, int N, int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st,
                int cfg = -1, bf16* glu = nullptr, float* glu_amax = nullptr, bf16* y16 = nullptr);
+
+// ---- Q8_0 prefill GEMM on 8-bit inputs with TMA loads (sm_120a; KernelOptions::q8_tma) ----
+// Whether this build has it and the device runs it (compute capability 12.x).
+bool gemm_q8_0_tma_supported();
+// y [M][ldy] (=|+=) A W^T: A the rows in 8 bits (codes [M][K], float32 scales [M][K/32]), W Q8_0 (codes [N][K],
+// binary16 scales [N][K/32]); K added up in `runs` runs of whole 256-value windows (gemm_blocks_q8_runs), the bits of
+// k_gemm_blocks_q8<FQ8_0> in every configuration.  false (nothing launched): the shapes or pointers do not fit it.
+bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
+                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st);
 
 // ---- Device-side intra-round confidence stopping (CUDA conditional graphs) ----
 struct DevStopState {
