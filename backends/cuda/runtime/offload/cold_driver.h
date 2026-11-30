@@ -10,6 +10,7 @@
 // order, is what the launching thread computed: the output does not change.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -39,16 +40,19 @@ class ColdDriver {
     bool vec = false;         // the NVFP4 rounds' vector inputs (moe_nvfp4_rounds=vec)
   };
   // A visit's host side once its ticket is there (waited: the seconds the wait took): its cold experts' rows written.
+  // It makes no CUDA call, nor does the driver's thread otherwise.
   using Run = std::function<void(const Visit&, double waited)>;
   // ticket: the host word the GPU writes a visit's generation to once its routes and inputs are in host memory;
-  // published: the word this thread writes it to once the visit's cold rows are.  device: the CUDA device.
-  ColdDriver(int device, const uint32_t* ticket, uint32_t* published, Run run);
+  // published: the word this thread writes it to once the visit's cold rows are.
+  ColdDriver(const uint32_t* ticket, uint32_t* published, Run run);
   ~ColdDriver();  // drains first: every queued visit's sum is released
   ColdDriver(const ColdDriver&) = delete;
   ColdDriver& operator=(const ColdDriver&) = delete;
 
   void post(const Visit& v);
-  // Returns once every posted visit's host side has run (never from this driver's own thread).
+  // Returns once every posted visit's host side has run (never from this driver's own thread).  While it waits it
+  // watches the stream the driver waits on: after a fault, which ends the GPU's work, the driver releases its visits
+  // uncomputed (the sequences' next reads report the fault).
   void drain();
   // A failure in seq's visits since the last take: throws it (std::runtime_error), once.  Until then seq's later
   // visits are released without computing, so none of its rounds waits on a word that never comes.
@@ -56,7 +60,7 @@ class ColdDriver {
   bool idle();
 
  private:
-  void loop(int device);
+  void loop();
   bool wait_ticket(const Visit& v);  // false: the GPU failed
   const uint32_t* const ticket_;
   uint32_t* const published_;
@@ -65,9 +69,10 @@ class ColdDriver {
   std::condition_variable work_, idle_;
   std::deque<Visit> queue_;
   bool busy_ = false, stop_ = false;
+  cudaStream_t waiting_ = nullptr;  // the stream of the visit the driver waits on (under mu_)
   std::mutex error_mu_;
   std::vector<std::pair<const flyx_seq*, std::string>> failures_;  // a sequence's first failure, until taken
-  bool dead_ = false;  // the device failed: no ticket comes any more
+  std::atomic<bool> dead_{false};  // the device failed: no ticket comes any more
   std::thread thread_;
 };
 

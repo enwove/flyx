@@ -1163,8 +1163,6 @@ __global__ void k_driver_visits(uint32_t* ticket, const uint32_t* published, uin
 // no queued sum waits forever), a failure latched for its own sequence (its later visits released uncomputed, another
 // sequence's computed) and handed over once by take_error; drain returns once every queued visit has run.
 void cold_driver_case() {
-  int device = 0;
-  CK(cudaGetDevice(&device));
   uint32_t *ticket = nullptr, *published = nullptr, *d_ticket = nullptr, *d_published = nullptr;
   CK(cudaHostAlloc(reinterpret_cast<void**>(&ticket), sizeof(uint32_t), cudaHostAllocMapped));
   CK(cudaHostAlloc(reinterpret_cast<void**>(&published), sizeof(uint32_t), cudaHostAllocMapped));
@@ -1180,7 +1178,7 @@ void cold_driver_case() {
   std::vector<uint32_t> ran;
   bool timed_out = false;
   {
-    ColdDriver driver(device, ticket, published, [&](const ColdDriver::Visit& v, double) {
+    ColdDriver driver(ticket, published, [&](const ColdDriver::Visit& v, double) {
       {
         std::lock_guard lock(mu);
         ran.push_back(v.generation);

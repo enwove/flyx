@@ -111,7 +111,7 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
     w->published = m->host_pinned<uint32_t>(1, &w->mapped_published);
     *w->published = 0;
     if (m->opt.expert_cpu_driver)
-      w->driver = std::make_unique<ColdDriver>(device, w->ticket, w->published,
+      w->driver = std::make_unique<ColdDriver>(w->ticket, w->published,
                                                [ws = w.get()](const ColdDriver::Visit& v, double waited) {
                                                  cold_visit_host(*ws, v, waited);
                                                });

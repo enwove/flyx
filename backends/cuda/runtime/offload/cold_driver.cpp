@@ -13,13 +13,13 @@
 
 namespace flyx::cuda {
 
-ColdDriver::ColdDriver(int device, const uint32_t* ticket, uint32_t* published, Run run)
-    : ticket_(ticket), published_(published), run_(std::move(run)), thread_([this, device] { loop(device); }) {}
+ColdDriver::ColdDriver(const uint32_t* ticket, uint32_t* published, Run run)
+    : ticket_(ticket), published_(published), run_(std::move(run)), thread_([this] { loop(); }) {}
 
 ColdDriver::~ColdDriver() {
+  drain();
   {
-    std::unique_lock lock(mu_);
-    idle_.wait(lock, [&] { return queue_.empty() && !busy_; });
+    std::lock_guard lock(mu_);
     stop_ = true;
   }
   work_.notify_all();
@@ -36,7 +36,16 @@ void ColdDriver::post(const Visit& v) {
 
 void ColdDriver::drain() {
   std::unique_lock lock(mu_);
-  idle_.wait(lock, [&] { return queue_.empty() && !busy_; });
+  while (!idle_.wait_for(lock, std::chrono::milliseconds(50), [&] { return queue_.empty() && !busy_; })) {
+    // A fault ends the GPU's work, and no ticket comes for the visit the driver waits on: the draining thread looks,
+    // never the driver itself.  A CUDA call there could wait behind the engine's own (a pageable copy, eager rounds of
+    // a session whose K/V is in host memory, may wait for the stream; the stream waits for the driver's words).
+    const cudaStream_t stream = waiting_;
+    lock.unlock();
+    const cudaError_t status = stream ? cudaStreamQuery(stream) : cudaSuccess;
+    lock.lock();
+    if (status != cudaSuccess && status != cudaErrorNotReady) dead_.store(true, std::memory_order_release);
+  }
 }
 
 bool ColdDriver::idle() {
@@ -65,31 +74,23 @@ void ColdDriver::take_error(const flyx_seq* seq) {
 }
 
 bool ColdDriver::wait_ticket(const Visit& v) {
-  if (dead_) return false;
   const std::atomic_ref<uint32_t> word(*const_cast<uint32_t*>(ticket_));
   // As HostHandoff::wait: spin first (a layer's routes come within a few hundred microseconds of the last); past that,
-  // give the core to others between looks, and watch the stream for a fault, after which no ticket comes.
+  // give the core to others between looks.  No CUDA call here (drain() watches for a fault).
   for (uint32_t spin = 0;; ++spin) {
     if (word.load(std::memory_order_acquire) == v.generation) return true;
+    if (dead_.load(std::memory_order_acquire)) return false;
     if (spin < 4096) {
 #if defined(_M_X64) || defined(__x86_64__)
       _mm_pause();
 #endif
       continue;
     }
-    if (spin % 64 == 0) {
-      const cudaError_t status = cudaStreamQuery(v.stream);  // also submits WDDM's buffered work
-      if (status != cudaSuccess && status != cudaErrorNotReady) {
-        dead_ = true;
-        return false;
-      }
-    }
     std::this_thread::yield();
   }
 }
 
-void ColdDriver::loop(int device) {
-  cudaSetDevice(device);
+void ColdDriver::loop() {
   std::unique_lock lock(mu_);
   for (;;) {
     work_.wait(lock, [&] { return stop_ || !queue_.empty(); });
@@ -97,6 +98,7 @@ void ColdDriver::loop(int device) {
     const Visit v = queue_.front();
     queue_.pop_front();
     busy_ = true;
+    waiting_ = v.stream;
     lock.unlock();
     const auto started = std::chrono::steady_clock::now();
     const bool arrived = wait_ticket(v);
