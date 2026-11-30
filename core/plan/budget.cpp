@@ -131,6 +131,19 @@ bool tiered(const flyx_backend_api* api, flyx_bmodel* bm, int ctx, const KvTiers
     placed = most(copy_host, &best_size);
   }
   if (!placed) return false;
+  // Every position asked for on the GPU and no copy in host memory: the session placed whole (INT32_MAX, as account()
+  // places one that fits) wherever that fits too.  A device part ending at the context is a layout in tiers to a
+  // backend whose sessions hold more positions than max_ctx (a round's rows past it): the CUDA backend then pools the
+  // copies over the prefill workspace, moving them to host memory and back around every prefill (an RTX 4090's
+  // prefill 4-9% slower at --ctx 262144 than with the same switch placed whole).
+  if (sized_positions >= ctx && std::min(copy_host, best_size.copies) == 0) {
+    flyx_seq_size whole{};
+    if (fits(INT32_MAX, 0, &whole)) {
+      *layout = {ctx, INT32_MAX, tiers.method, tiers.method_arg, 0, tiers.strata_from};
+      *size = whole;
+      return true;
+    }
+  }
   *layout = {ctx,          best_size.device_positions, tiers.method, tiers.method_arg, std::min(copy_host, best_size.copies),
              tiers.strata_from};
   // A backend can round different caches at different granularities. Asking every cache for the common

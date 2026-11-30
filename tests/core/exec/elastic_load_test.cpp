@@ -1012,8 +1012,10 @@ int main(int argc, char** argv) {
     };
     // `room`: the sessions' share of the GPU after the reserve; a position's K/V 1 MiB (640 KiB by the estimate the
     // open's switch is made of), its copies 16 KiB.
+    // `estimate_row`: a position's K/V by the estimate the open's switch is made of.
     auto load = [&](uint64_t room, const std::string& method = "auto", int kv_gpu = -1, int64_t kv_ram = -1,
-                    const std::string& backend_opts = "", const std::string& drafter = "none") {
+                    const std::string& backend_opts = "", const std::string& drafter = "none",
+                    uint64_t estimate_row = 640ull << 10) {
       reset_hooks();
       g_strata = true;
       g_custom_memory = true;
@@ -1022,7 +1024,7 @@ int main(int argc, char** argv) {
       g_mtp_bytes = g_dflash_bytes = g_dflash_savings = 0;
       g_free_vram = room + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
       g_seq_per_ctx_bytes = 1ull << 20;
-      g_kv_row_bytes = 640ull << 10;  // the estimate's: its room (2,048 MiB) holds 3,276 positions
+      g_kv_row_bytes = estimate_row;  // the estimate's: its room (2,048 MiB) holds 3,276 positions by default
       g_copy_bytes = 16ull << 10;
       EngineOptions eo;
       eo.backend = "test-host-kv";
@@ -1071,8 +1073,17 @@ int main(int argc, char** argv) {
     }
     // The whole context on the GPU, exact (the open's switch past it): no copy, no advice.
     const Loaded whole = load(8ull << 30);
-    check(whole.ok && whole.frozen == kCtx && whole.effective == kCtx && whole.dev >= kCtx && g_advice_calls == 0,
+    check(whole.ok && whole.frozen == kCtx && whole.effective == kCtx && whole.dev == INT32_MAX && g_advice_calls == 0,
           "a whole context read exactly: frozen exact, no advice (" + whole.note + ")");
+    // The whole context fits with the copy while the open's estimate (1.25 MiB a position: its room, 4,608 MiB, holds
+    // 3,686) switches before its end: the open's switch frozen with the session still placed whole (INT32_MAX), as a
+    // backend option's switch keeps it.  A device part ending at the context is a layout in tiers to the CUDA backend
+    // (v0.2.3's RTX 4090 at --ctx 262144: a session 1 GB smaller, prefill 4-9% slower at the same switch).
+    const Loaded resident = load(5ull << 30, "auto", -1, -1, "", "none", 1280ull << 10);
+    check(resident.ok && resident.lock > 0 && resident.lock < kCtx && resident.frozen == resident.lock &&
+              resident.effective == resident.lock && resident.dev == INT32_MAX,
+          "a whole context with the copy: frozen at the open's " + std::to_string(resident.lock) +
+              ", the session placed whole (device part " + std::to_string(resident.dev) + ", " + resident.note + ")");
     // The user's.
     const Loaded pinned = load(spill, "auto", -1, -1, "strata_from=1500");
     check(pinned.ok && pinned.frozen == 1500 && pinned.effective == 1500 && pinned.note == "a backend option" &&
