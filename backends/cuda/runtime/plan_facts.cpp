@@ -15,11 +15,8 @@
 
 namespace flyx::cuda {
 namespace {
-// The hybrid's mode on this load: whole pairs where expert_hybrid=2 runs (the exact SiTU: mapped_experts.cpp's
-// hybrid_down), else gate|up.  Per load: the round graphs are built for it.
-int hybrid_mode_of(const flyx_bmodel* m) {
-  return m->opt.expert_hybrid >= 2 && m->opt.kernels.moe_situ == kSituExact ? 2 : 1;
-}
+// The hybrid's mode now for rounds of `rows` (the online take may choose it per row class: HybridPool::down_mode).
+int hybrid_mode_of(const HybridPool* pool, int rows) { return pool ? (pool->down_mode(rows) ? 2 : 1) : 0; }
 }  // namespace
 
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
@@ -29,7 +26,8 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   if (!o || (!o->maps_experts() && !o->experts())) return 0;  // nothing offloaded: no choice to report
   try {
     out->path = o->maps_experts() ? (o->hybrid() ? 2 : 1) : 3;
-    out->hybrid_mode = out->path == 2 ? hybrid_mode_of(m) : 0;
+    out->hybrid_mode = out->path == 2 ? hybrid_mode_of(o->hybrid(), 1) : 0;
+    out->hybrid_mode_wide = out->path == 2 ? hybrid_mode_of(o->hybrid(), kHybridTakeWideRows) : 0;
     out->choice = 1;
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
     out->cpu_gpu_order = m->opt.expert_cpu_gpu_order;
@@ -76,8 +74,12 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
   HybridPool* pool = o ? o->hybrid() : nullptr;
   try {
     if (plan) {
-      if (plan->hybrid_mode > 0 && (!pool || plan->hybrid_mode != hybrid_mode_of(m)))
-        return fail("plan_apply: the hybrid's mode is the load's (another needs another load)");
+      // A mode the load takes: a prior where the online take chooses it (set_mode seeds), else it must be the load's.
+      if (plan->hybrid_mode > 0) {
+        if (!pool || !(pool->modes() & (1 << std::clamp(plan->hybrid_mode, 1, 2))))
+          return fail("plan_apply: this load does not hand visits in that hybrid mode (another needs another load)");
+        for (int rows : {1, int(kHybridTakeWideRows)}) pool->set_mode(rows, plan->hybrid_mode == 2);
+      }
       const bool ok = !pool                ? false
                       : plan->hybrid_restart ? pool->restart(plan->hybrid_start, plan->hybrid_cap)
                       : plan->hybrid_start < 0 || pool->seed(plan->hybrid_start);
@@ -95,8 +97,11 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
       out->hybrid_high = s.high;
       out->hybrid_visits = s.visits;
       out->hybrid_plain_rounds = s.plain_rounds;
-      out->hybrid_mode = hybrid_mode_of(m);
-      out->hybrid_modes = 1 << out->hybrid_mode;
+      out->hybrid_mode = hybrid_mode_of(pool, 1);
+      out->hybrid_mode_wide = hybrid_mode_of(pool, kHybridTakeWideRows);
+      out->hybrid_modes = pool->modes();
+      out->hybrid_mode_trials = s.mode_trials;
+      out->hybrid_mode_moves = s.mode_moves;
     }
     return 0;
   } catch (const std::exception& e) {

@@ -120,8 +120,14 @@ bool PlanShadow::init(const LoadState& s) {
   }
   in_.loaded_path = f.path;
   in_.loaded_rounds = f.rounds;
-  // The order a candidate names: the CPU path's, or on the hybrid its whole pairs (expert_hybrid=2); none on mapped.
-  in_.loaded_gpu_order = f.path == plan::kCpuPath ? f.cpu_gpu_order != 0 : f.path == plan::kHybrid && f.hybrid_mode == 2;
+  // The order a candidate names: the CPU path's, or on the hybrid its whole pairs (the mode of the rounds the load's
+  // plan runs: wide ones beside a drafter); none on mapped.
+  in_.loaded_gpu_order = f.path == plan::kCpuPath ? f.cpu_gpu_order != 0
+                         : f.path == plan::kHybrid && (s.has_drafter ? f.hybrid_mode_wide : f.hybrid_mode) == 2;
+  if (s.api->plan_apply) {
+    flyx_cold_state cs{};
+    if (s.api->plan_apply(s.bm, nullptr, &cs) == 0) in_.loaded_hybrid_modes = cs.hybrid_modes;
+  }
   in_.loaded_pass_rows = s.prefill_chunk;
   in_.loaded_drafter = s.has_drafter;
 
@@ -381,7 +387,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
   r.live = live_;
   r.applied = b.applied;
   r.live_why = b.live_why;
-  if (live_) api->plan_apply(bm, nullptr, &r.cold);
+  if (api->plan_apply) api->plan_apply(bm, nullptr, &r.cold);
   r.prompt_start = prompt_start;
   r.prompt_rows = prompt_rows;
   r.passes = passes;
@@ -405,7 +411,10 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
         double(f.decode_cold_cpu_path - std::min(f.decode_cold_cpu_path, b.facts.decode_cold_cpu_path)) / rounds;
     const double cpu_s = f.cpu_cold_seconds - b.facts.cpu_cold_seconds;
     o.cpu_ms = f.path == plan::kCpuPath && cpu_s > 0 ? cpu_s * 1e3 / rounds : 0;
+    // The mode the request's rounds ended in (wide rounds where it drafted).
+    if (f.path == plan::kHybrid) o.hybrid_whole = (o.rows >= 4 ? f.hybrid_mode_wide : f.hybrid_mode) == 2;
   }
+  r.hybrid_whole = o.hybrid_whole;
   flyx_device_stats ds{};
   if (api->device_stats && api->device_stats(&ds) == 0 && ds.bus_bill.present && ds.bus_bill.samples &&
       ds.bus_bill.counters_valid && ds.bus_bill.rounds + 2 >= uint64_t(rounds) && ds.bus_bill.rounds <= uint64_t(rounds) + 2) {
@@ -525,6 +534,10 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
   j["epoch"] = r.epoch;
   j["path_vector"] = r.path_vector;
   j["ran"] = r.ran;
+  if (r.cold.tuned)  // the hybrid's online take as the request ended: its modes, cap and mode trials
+    j["hybrid"] = {{"mode", r.cold.hybrid_mode},           {"mode_wide", r.cold.hybrid_mode_wide},
+                   {"modes", r.cold.hybrid_modes},         {"cap", r.cold.hybrid_cap},
+                   {"mode_trials", r.cold.hybrid_mode_trials}, {"mode_moves", r.cold.hybrid_mode_moves}};
   if (r.live)
     j["live"] = {{"applied", r.applied.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(r.applied)},
                  {"why_not", r.live_why.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(r.live_why)},
@@ -542,6 +555,7 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
                    {"rows", r.rows},                 {"tokens_per_round", r.tokens_per_round},
                    {"round_ms", r.round_ms},         {"length", r.length},           {"cold_pairs", r.cold_pairs},
                    {"cold_pairs_cpu_path", r.cold_pairs_cpu},
+                   {"hybrid_whole", r.hybrid_whole},
                    {"cpu_ms", r.cpu_ms},             {"gpu_ms", r.gpu_ms},
                    {"bus_rx_per_round", {{"cold_experts", r.bus_cold}, {"hosted_copies", r.bus_scan},
                                          {"exact_host_rows", r.bus_exact}}}};

@@ -181,8 +181,9 @@ def cold_pairs_on(c, o, path, rows):
 
 
 def path_ms(inp, c, o, l):
-    _, p = round_ms(inp, c, o["path"], inp["loaded"]["rounds"], inp["loaded"]["gpu_order"], l, o["length"], o["rows"],
-                    o["cold_pairs"], 0)
+    hw = o.get("hybrid_whole", -1)
+    order = bool(hw) if o["path"] == HYBRID and hw is not None and hw >= 0 else inp["loaded"]["gpu_order"]
+    _, p = round_ms(inp, c, o["path"], inp["loaded"]["rounds"], order, l, o["length"], o["rows"], o["cold_pairs"], 0)
     cold = o["cpu_ms"] if o["path"] == CPU and o["cpu_ms"] > 0 else p["cold"]
     return cold + p["scan"] + p["exact"] + p["fixed"]
 
@@ -308,6 +309,7 @@ def runs_of(files):
             o = {"path": inp["loaded"]["path"], "rows": max(1, round(m["rows"])), "length": m["length"],
                  "round_ms": m["round_ms"], "tokens_per_round": m["tokens_per_round"],
                  "cold_pairs": m["cold_pairs"], "cold_pairs_cpu": m.get("cold_pairs_cpu_path", 0),
+                 "hybrid_whole": m.get("hybrid_whole", -1),
                  "cpu_ms": m["cpu_ms"], "prompt_rows": m["prompt_rows"],
                  "passes": m["passes"], "prompt_start": m["prompt_start"], "prompt_ms": m["prefill_ms"]}
             req = {"prompt_start": m["prompt_start"], "prompt_rows": m["prompt_rows"], "outputs": m["outputs"],

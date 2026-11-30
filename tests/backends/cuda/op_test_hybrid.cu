@@ -520,6 +520,107 @@ void hybrid_restart_case() {
             "least the probe step; neither without an online take");
 }
 
+// K5's two modes, chosen by the take with the share (HybridTuner::set_modes), each run started by a prior in the worse
+// mode: where whole pairs make the rounds 10% shorter the controller moves to them and keeps them; where they make them
+// 10% longer it moves to gate|up and keeps it, its mode trials growing rarer.  Either way the trials stay within the exploration budget, and a prior (seed_mode) moves the
+// mode only before a mode trial has decided.  Both per token and per round (the online share).
+void hybrid_mode_tuner_case() {
+  bool ok = true;
+  std::string detail;
+  for (bool per_token : {true, false})
+    for (bool faster : {true, false}) {
+      HybridTuner t(160, 160, per_token, false);
+      t.set_modes(true, false);
+      t.seed_mode(!faster);  // a prior: the worse mode first
+      const bool seeded = t.whole_pair() == !faster;
+      int share = 0;
+      int64_t elapsed = 0, extra = 0;
+      for (int i = 0; i < 20000; ++i) {
+        t.measured(0, 0, i * 10000000LL, &share);
+        const bool whole = t.whole_pair();
+        const int64_t ns = whole ? (faster ? 9000000 : 11000000) : 10000000;
+        elapsed += ns;
+        extra += ns - (faster ? 9000000 : 10000000);  // beyond the better mode's rounds
+        t.round(ns, 1);
+      }
+      const auto& s = t.stats();
+      const bool chose = t.whole_pair() == faster && s.mode_trials >= 1 && s.mode_moves >= 1;
+      t.seed_mode(!t.whole_pair());  // a prior after a decision: ignored
+      const bool kept = t.whole_pair() == faster;
+      // The rounds spent beyond the better mode's: the trials' share (and the seeded start's, before the first trial).
+      const double spent = double(extra) / double(elapsed);
+      ok &= seeded && chose && kept && (!per_token || spent < 0.02);
+      detail += std::string(per_token ? " per token" : " per round") + (faster ? ", whole faster: " : ", whole slower: ") +
+                std::to_string(s.mode_trials) + " trials, " + std::to_string(s.mode_moves) + " moves, " +
+                std::to_string(100 * spent).substr(0, 4) + "% spent;";
+    }
+  {
+    // The other mode's graph captured on a mode trial's first switch (5 ms, its round that much longer, the budget spent
+    // early in a load): that pair is not counted and the trial still reaches its verdict, moving at the first trial.
+    HybridTuner c(160, 160, true, false);
+    c.set_modes(true, false);
+    int share = 0;
+    bool was_whole = false, recaptured = false;
+    for (int i = 0; i < 4000 && !c.stats().mode_moves; ++i) {
+      c.measured(0, 0, i * 10000000LL, &share);
+      const bool whole = c.whole_pair();
+      int64_t ns = whole ? 9000000 : 10000000;
+      if (whole && !was_whole && !recaptured) {
+        recaptured = true;
+        c.captured(5000000, false);
+        ns += 5000000;
+      }
+      was_whole = whole;
+      c.round(ns, 1);
+    }
+    const auto& s = c.stats();
+    const bool first = recaptured && s.mode_moves == 1 && s.mode_trials == 1 && c.whole_pair();
+    ok &= first;
+    detail += std::string(" recaptured on the first switch: ") + std::to_string(s.mode_trials) + " trials, " +
+              std::to_string(s.mode_moves) + " moves, last " + std::to_string(s.mode_pairs) + " pairs;";
+  }
+  {
+    // Each mode at its own cap: whole pairs (the CPU's larger part a visit) settle lower, where gate|up ties with them,
+    // while gate|up at the ceiling is 7% faster.  Whole pairs alone first (their cap's search), then both modes open:
+    // the mode trial runs gate|up at the ceiling (it has no cap of its own yet) and the take moves there.
+    auto ms = [](bool whole, int cap) {
+      if (cap == 0) return 12.0;
+      return whole ? (cap > 128 ? 10.0 + (cap - 128) / 127.0 : 10.0 + (128 - cap) / 64.0) : 9.5 + (255 - cap) / 127.0;
+    };
+    HybridTuner m(255, 255, true, false);
+    m.set_modes(false, true);
+    int share = 0, i = 0;
+    for (; i < 6000; ++i) {
+      m.measured(0, 0, i * 10000000LL, &share);
+      m.round(int64_t(1e6 * ms(m.whole_pair(), m.cap())), 1);
+    }
+    const int whole_cap = m.cap();
+    m.set_modes(true, true);
+    for (; i < 20000 && !m.stats().mode_moves; ++i) {
+      m.measured(0, 0, i * 10000000LL, &share);
+      m.round(int64_t(1e6 * ms(m.whole_pair(), m.cap())), 1);
+    }
+    const bool own_cap = whole_cap < 223 && m.stats().mode_moves == 1 && !m.whole_pair() && m.cap() == 255;
+    ok &= own_cap;
+    detail += " whole pairs settled at cap " + std::to_string(whole_cap) + ", then " +
+              std::to_string(m.stats().mode_trials) + " mode trials, " + std::to_string(m.stats().mode_moves) +
+              " moves, cap " + std::to_string(m.cap()) + (own_cap ? ";" : " (NOT ITS OWN CAP);");
+  }
+  {
+    // A slot's take in each mode: slow whole-pair answers lower whole pairs' share alone; the gate|up arm's stays.
+    HybridTuner u(160, 160, false, false);
+    u.set_modes(true, false);
+    int sh = 0;
+    for (int i = 0; i < 4; ++i) u.measured(2, HybridTuner::kSlowNs + 1, i, &sh, 1);
+    const bool gate_up_kept = u.share(2) == 160;
+    u.seed_mode(true);
+    ok &= gate_up_kept && u.share(2) == 160 - 4 * HybridTuner::kStep;
+    detail += std::string(" per-mode shares ") + (gate_up_kept && u.share(2) == 160 - 4 * HybridTuner::kStep ? "kept apart;" : "MIXED;");
+  }
+  check(ok, "hybrid mode tuner: the take moves to the mode whose rounds are shorter and keeps it, a prior moves it only "
+            "before a mode trial decides, trials within budget:" + detail);
+}
+
 void hybrid_long_round_case() {
   constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_IQ2_XXS;
   const int stride = cpu_gate_up_stride(dtype);
@@ -1231,6 +1332,7 @@ void test_hybrid_gate_up() {
   }
   hybrid_awake_case();
   hybrid_restart_case();
+  hybrid_mode_tuner_case();
   hybrid_long_round_case();
   // How many candidates the CPU takes: a table by their count (a share's, or as measured), at most kHybridMaxJobs; a
   // round is recorded with the hybrid only where its table hands the CPU any.

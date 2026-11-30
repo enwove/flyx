@@ -287,8 +287,8 @@ bool HybridPool::lead() {
     if (launches != launches_seen_) {
       const int64_t ns = launches == launches_seen_ + 1 ? round_sample_ns_.load(std::memory_order_relaxed) : 0;
       launches_seen_ = launches;
-      if (tuner_.round(ns))
-        for (int slot = 0; slot < kHybridSlots; ++slot) share_[slot] = uint8_t(tuner_.share(slot));
+      if (tuner_.round(ns))  // the shares, and the mode where the controller chooses it (the round's graph key)
+        for (int wide = 0; wide < 2; ++wide) publish_arm(wide);
       std::lock_guard lock(stats_mu_);
       stats_ = tuner_.stats();
     }
@@ -306,13 +306,17 @@ bool HybridPool::lead() {
     // The box's last visit's wait, which the GPU recorded before it rang this one.
     if (share_ && b.gen && b.box->waited_gen == b.gen) {
       auto& tuner = controller(b.slot);
-      if (int share = 0; tuner.measured(b.slot, b.box->waited_ns, now_ns(), &share)) share_[b.slot] = uint8_t(share);
+      // The visit's own mode's take; published where the arm hands visits in that mode now (else when it does).
+      if (int share = 0; tuner.measured(b.slot, b.box->waited_ns, now_ns(), &share, b.whole) &&
+                         (b.whole != 0) == tuner.whole_pair())
+        share_[b.slot] = uint8_t(share);
       std::lock_guard lock(stats_mu_);
       (wide_ && (b.slot & 1) ? wide_stats_ : stats_) = tuner.stats();
     }
     if (!start(b, bell)) b.box->ticket = bell | kHybridRefused;
     b.gen = bell;
     b.slot = b.box->slot;
+    b.whole = b.box->down_dtype != 0;
     return true;
   }
   if (wide_) {
@@ -328,13 +332,18 @@ bool HybridPool::lead() {
 }
 
 void HybridPool::tune(volatile uint8_t* share, int start, int ceiling, bool per_token, bool spin_first,
-                      bool whole_pair) {
+                      bool whole_pair, bool both_modes) {
   std::lock_guard lead(lead_mu_);
   share_ = share;
   load_start_ = std::clamp(start, 0, 255);
   load_ceiling_ = std::clamp(ceiling, 0, 255);
+  both_modes_ = both_modes;
   tuner_ = HybridTuner(start, ceiling, per_token, spin_first);
-  if (per_token) wide_ = std::make_unique<HybridTuner>(start, ceiling, true, spin_first);
+  tuner_.set_modes(both_modes, whole_pair);
+  if (per_token) {
+    wide_ = std::make_unique<HybridTuner>(start, ceiling, true, spin_first);
+    wide_->set_modes(both_modes, whole_pair);
+  }
   launches_seen_ = launches_.load();
   if (share_)
     for (int i = 0; i < kHybridSlots; ++i) share_[i] = uint8_t(controller(i).share(i));
@@ -349,6 +358,12 @@ void HybridPool::tune(volatile uint8_t* share, int start, int ceiling, bool per_
 void HybridPool::set_mode(int rows, bool whole_pair) {
   std::lock_guard lead(lead_mu_);
   const int wide = rows >= kHybridTakeWideRows;
+  if (share_ && both_modes_) {  // the controllers choose: a prior only
+    tuner_.seed_mode(whole_pair);
+    if (wide_) wide_->seed_mode(whole_pair);
+    for (int w = 0; w < 2; ++w) publish_arm(w);
+    return;
+  }
   if (down_mode_[wide] == whole_pair) return;
   down_mode_[wide] = whole_pair;
   window_[wide] = {};
@@ -384,6 +399,9 @@ void HybridPool::publish_arm(int wide) {
   if (share_) {
     auto& tuner = controller(wide);
     for (int slot = wide; slot < kHybridSlots; slot += 2) share_[slot] = uint8_t(tuner.share(slot));
+    if (both_modes_) down_mode_[wide] = tuner.whole_pair();
+    std::lock_guard lock(stats_mu_);
+    (wide_ && wide ? wide_stats_ : stats_) = tuner.stats();
   }
   const bool plain = wide_ && controller(wide).plain();
   const uint64_t prev = revision_[wide].load(std::memory_order_relaxed);
@@ -421,10 +439,23 @@ bool HybridPool::seed(int share) {
   return true;
 }
 
+void HybridTuner::set_modes(bool both, bool whole) {
+  modes_ = both;
+  whole_ = whole;
+  stats_.whole = whole;
+}
+
+void HybridTuner::seed_mode(bool whole) {
+  if (!modes_ || mode_decided_ || (trial_.on && trial_.mode)) return;
+  whole_ = whole;
+  stats_.whole = whole;
+}
+
 void HybridTuner::seed(int share) {
   const int s = std::clamp(share, std::min(kStep, ceiling_), ceiling_);
-  for (Tune& t : tune_)
-    if (!t.used) t.share = s;
+  for (auto& mode : tune_)
+    for (Tune& t : mode)
+      if (!t.used) t.share = s;
 }
 
 bool HybridPool::restart(int start, int cap) {
@@ -434,7 +465,11 @@ bool HybridPool::restart(int start, int cap) {
   start = std::clamp(start < 0 ? load_start_ : start, 0, ceiling);
   const bool per_token = wide_ != nullptr, spin_first = per_token && start == 0;
   tuner_ = HybridTuner(start, ceiling, per_token, spin_first);
-  if (per_token) wide_ = std::make_unique<HybridTuner>(start, ceiling, true, spin_first);
+  tuner_.set_modes(both_modes_, down_mode_[0]);
+  if (per_token) {
+    wide_ = std::make_unique<HybridTuner>(start, ceiling, true, spin_first);
+    wide_->set_modes(both_modes_, down_mode_[1]);
+  }
   window_[0] = window_[1] = Window{};
   for (int wide = 0; wide < 2; ++wide) publish_arm(wide);
   std::lock_guard lock(stats_mu_);
@@ -466,6 +501,13 @@ HybridTuner::Stats HybridPool::tune_stats() const {
   s.zero_probes += wide_stats_.zero_probes;
   s.plain_ns += wide_stats_.plain_ns;
   s.explore_ns += wide_stats_.explore_ns;
+  s.mode_trials += wide_stats_.mode_trials;
+  s.mode_moves += wide_stats_.mode_moves;
+  if (wide_stats_.mode_trials) {  // the last mode trial reported: the wide class's where it ran any
+    s.mode_pairs = wide_stats_.mode_pairs;
+    s.mode_effect = wide_stats_.mode_effect;
+    s.mode_t = wide_stats_.mode_t;
+  }
   return s;
 }
 
@@ -480,12 +522,14 @@ HybridTuner::HybridTuner(int start, int ceiling, bool per_token, bool spin_first
       per_token_(per_token), cap_(per_token && spin_first ? 0 : ceiling_) {
   stats_.cap = stats_.cap_low = cap_;
   if (per_token_) wait_ = 2;
-  for (Tune& t : tune_) t.share = std::clamp(start, 0, 255);
+  for (auto& mode : tune_)
+    for (Tune& t : mode) t.share = std::clamp(start, 0, 255);
 }
 
-bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out) {
+bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out, int mode) {
   if (slot < 0 || slot >= kHybridSlots) return false;
-  Tune& t = tune_[slot];
+  const int m = mode < 0 ? arm_mode() : mode ? 1 : 0;
+  Tune& t = tune_[m][slot];
   t.used = true;
   t.last_ns = now;
   int share = t.share;
@@ -510,7 +554,7 @@ bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out) 
   if (share == t.share) return false;
   (share > t.share ? stats_.raised : stats_.lowered) += 1;
   t.share = share;
-  *out = this->share(slot);
+  *out = std::min(share, cap());
   stats_.low = std::min(stats_.low, share);
   stats_.high = std::max(stats_.high, share);
   return true;
@@ -518,6 +562,12 @@ bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out) 
 
 void HybridTuner::captured(int64_t ns, bool plain_graph) {
   if (!per_token_ || ns <= 0) return;
+  if (!plain_graph && trial_.on && trial_.mode) {  // the other mode's graph, captured for a mode trial
+    explore_ns_ += ns;
+    trial_.captured = true;  // the capture's pair measures the capture, not the mode: not counted
+    stats_.explore_ns = explore_ns_;
+    return;
+  }
   if (plain_graph) {
     // Before the hybrid's graph exists, a probe from zero would capture it: the plain graph's capture, the same
     // rounds less the hand-off's kernels, prices that before it happens.
@@ -567,7 +617,7 @@ double HybridTuner::per_token_effect(int n, double* variance) const {
 
 bool HybridTuner::round(int64_t ns, int tokens, int rounds) {
   const int before = cap();
-  const bool was_plain = plain();
+  const bool was_plain = plain(), was_whole = whole_pair();
   // A length of three times the recent ones or more spans something else (a prompt pass, an idle gap): not used.
   const bool usable = ns > 0 && (!round_ewma_ns_ || ns < 3 * round_ewma_ns_);
   if (usable) round_ewma_ns_ = round_ewma_ns_ ? (3 * round_ewma_ns_ + ns) / 4 : ns;
@@ -587,7 +637,10 @@ bool HybridTuner::round(int64_t ns, int tokens, int rounds) {
     }
     bool paired = false;
     if (trial_.round & 1) {  // a pair's second round ended
-      if (trial_.at_candidate_ns > 0 && trial_.at_cap_ns > 0) {
+      if (trial_.captured) {
+        trial_.captured = false;
+        if (per_token_) explored(trial_.pending);  // its spend still counts against the budget
+      } else if (trial_.at_candidate_ns > 0 && trial_.at_cap_ns > 0) {
         const double d = double(trial_.at_candidate_ns - trial_.at_cap_ns) / double(trial_.at_cap_ns);
         trial_.sum += d;
         trial_.sum2 += d * d;
@@ -621,26 +674,49 @@ bool HybridTuner::round(int64_t ns, int tokens, int rounds) {
       }
     } else if (trial_.pairs >= kTrialPairs || trial_.round >= 4 * kTrialPairs) {
       decide();
-    } else if (per_token_ && paired && over_budget() && per_token_effect(trial_.pairs, nullptr) >= 0) {
-      decide();  // a candidate not ahead once the trials' budget is spent: it ends here, as a longer one
+    } else if (per_token_ && paired && over_budget() &&
+               (trial_.mode ? trial_.pairs >= kTrialPairs / 2 && trial_.sum >= 0
+                            : per_token_effect(trial_.pairs, nullptr) >= 0)) {
+      // A candidate not ahead once the trials' budget is spent: it ends here, as a longer one.  A mode trial first runs
+      // the pairs a verdict needs: its other mode's graph capture alone can spend a young load's budget, and a mode
+      // trial ended on a pair or two decides nothing yet would make the next one wait twice as long.
+      decide();
     }
   } else if (--wait_ <= 0) {
     start_trial();
   }
   stats_.plain_ns = plain_ns_;
   stats_.explore_ns = explore_ns_;
-  return cap() != before || plain() != was_plain;
+  return cap() != before || plain() != was_plain || whole_pair() != was_whole;
 }
 
 void HybridTuner::start_trial() {
   wait_ = gap_;
   int top = 0;  // the highest share any slot takes
-  for (const Tune& t : tune_)
+  const auto& incumbent = tune_[whole_ ? 1 : 0];  // the incumbent mode's take
+  for (const Tune& t : incumbent)
     if (t.used) top = std::max(top, std::min(t.share, cap_));
   const bool restart = per_token_ && !cap_ && ceiling_ > 0;
   if (!top && !restart) return;
   if (per_token_ && over_budget()) {
     wait_ = kEarlyVisits;  // the trials are over their budget: the incumbent goes on, a look again later
+    return;
+  }
+  // A mode trial: the other mode at the cap, where something is handed (not the spin reference's turn).
+  if (modes_ && cap_ > 0 && top > 0 && stats_.trials >= mode_due_ && !(per_token_ && stats_.trials % 8 == 0)) {
+    // The other mode's take starts where the incumbent's learned to, slot by slot (it then tunes on its own visits): an
+    // untrained take at the load's start share would make the other mode look worse than it is.
+    const int from = whole_ ? 1 : 0;
+    for (int slot = 0; slot < kHybridSlots; ++slot) {
+      Tune& t = tune_[1 - from][slot];
+      if (!t.used && tune_[from][slot].used) t.share = tune_[from][slot].share;
+    }
+    trial_ = Trial{};
+    trial_.on = true;
+    trial_.mode = true;
+    trial_.candidate = mode_cap_[1 - from] >= 0 ? mode_cap_[1 - from] : ceiling_;  // the other mode at its own cap
+    ++stats_.trials;
+    ++stats_.mode_trials;
     return;
   }
   int candidate;
@@ -651,7 +727,7 @@ void HybridTuner::start_trial() {
   } else if (restart) {
     candidate = std::min(ceiling_, restart_share_);
     dir_ = 1;
-  } else if (dir_ > 0 && cap_ < ceiling_ && std::any_of(std::begin(tune_), std::end(tune_),
+  } else if (dir_ > 0 && cap_ < ceiling_ && std::any_of(std::begin(incumbent), std::end(incumbent),
                                             [&](const Tune& t) { return t.used && t.share > cap_; })) {
     candidate = std::min(ceiling_, cap_ + step_);  // shares press against the cap: try it higher
   } else {
@@ -670,12 +746,54 @@ void HybridTuner::decide() {
   trial_.on = false;
   const int n = trial_.pairs;
   bool move = false, leaning = false;
+  double mean = 0, se = 0;
   if (n >= kTrialPairs / 2) {
-    double mean = trial_.sum / n, variance = std::max(0.0, (trial_.sum2 - n * mean * mean) / (n - 1));
-    if (per_token_) mean = per_token_effect(n, &variance);
-    const double se = std::sqrt(variance / n);
+    mean = trial_.sum / n;
+    double variance = std::max(0.0, (trial_.sum2 - n * mean * mean) / (n - 1));
+    // A mode trial compares the rounds' own lengths (the windows' relative differences): both modes give the same
+    // bits, so the same drafts and the same rows a round, and a round's length is what a mode changes; the cost per
+    // committed token adds each window's acceptance to it, noise that hid a 6% gain under DSpark (t 0.7, 16 pairs).
+    if (per_token_ && !trial_.mode) mean = per_token_effect(n, &variance);
+    se = std::sqrt(variance / n);
     move = mean < -kMovePermille / 1000.0 && (se == 0 || mean / se < -kMoveT);
     leaning = mean < 0;
+  }
+  if (trial_.mode && n < kTrialPairs / 2) {  // too few usable pairs (long rounds): no verdict, the next trial again
+    mode_due_ = stats_.trials;
+    wait_ = std::max<int64_t>(1, gap_);
+    return;
+  }
+  if (trial_.mode) {  // a mode trial: the other mode where its rounds were surely shorter
+    mode_decided_ = true;
+    stats_.mode_pairs = n;
+    stats_.mode_effect = mean;
+    stats_.mode_t = se > 0 ? mean / se : 0;
+    if (move) {  // the other mode, at the cap it ran at; the cap's search starts afresh from there
+      mode_cap_[whole_ ? 1 : 0] = cap_;
+      whole_ = !whole_;
+      cap_ = trial_.candidate;
+      stats_.cap = cap_;
+      stats_.cap_low = std::min(stats_.cap_low, cap_);
+      spin_pairs = 0;
+      dir_ = -1;
+      step_ = kCapStep;
+      gap_ = kTrialGapMin;
+      ++stats_.mode_moves;
+      mode_gap_ = kModeGapMin;
+      mode_due_ = stats_.trials + uint64_t(mode_gap_);
+      wait_ = 1;
+    } else if (leaning) {
+      // Shorter but not surely: the next trial is a mode trial again, soon (a mode's gain shows from the first rounds,
+      // unlike a cap step's, so the evidence is worth the budget's spend at once rather than after a backed-off gap).
+      mode_due_ = stats_.trials;
+      wait_ = kTrialGapMin;
+    } else {  // longer: the incumbent stays, mode trials rarer
+      mode_gap_ = std::min(2 * mode_gap_, kModeGapMax);
+      mode_due_ = stats_.trials + uint64_t(mode_gap_);
+      wait_ = std::max<int64_t>(1, gap_);
+    }
+    stats_.whole = whole_;
+    return;
   }
   if (move) {  // the candidate's rounds were shorter: take it, and look on that way at once, a larger step
     cap_ = trial_.candidate;
@@ -702,7 +820,7 @@ void HybridTuner::decide() {
 std::vector<std::pair<int, int>> HybridTuner::probe(int64_t now) {
   std::vector<std::pair<int, int>> raised;
   for (int slot = 0; slot < kHybridSlots; ++slot) {
-    Tune& t = tune_[slot];
+    Tune& t = tune_[arm_mode()][slot];  // the arm's mode: its take is the one the next visits measure
     if (!t.used || t.share >= 255 || now - t.last_ns < t.probe_ms * 1000000) continue;
     // No answer measured for a while: perhaps its share now hands none.  Try a larger one.
     t.last_ns = now;

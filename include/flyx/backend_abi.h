@@ -1071,8 +1071,9 @@ typedef struct {
   /* On the mapped path, of its decode pairs the ones the CPU path's placement would have missed on the same routes
    * (its planned residents first by decode heat, else the shipped prior); 0 elsewhere. */
   uint64_t decode_cold_cpu_path;
-  /* ABI 64: the hybrid's mode (flyx_cold_plan::hybrid_mode's numbering; 0 where the path is not the hybrid). */
-  int32_t hybrid_mode, pad1;
+  /* ABI 64: the hybrid's mode now (flyx_cold_plan::hybrid_mode's numbering; 0 where the path is not the hybrid), for
+   * rounds of fewer rows than a wide round and for wide ones (the online take may choose it per row class). */
+  int32_t hybrid_mode, hybrid_mode_wide;
 } flyx_plan_facts;
 
 /* ABI 64: a cold-expert plan applied to a loaded model between requests (plan_apply), only what the loaded
@@ -1081,7 +1082,8 @@ typedef struct {
 typedef struct {
   int32_t hybrid_start;  /* every slot's share at the restart (0..255, of a visit's host candidates) */
   int32_t hybrid_cap;    /* the take's ceiling (0..255) */
-  int32_t hybrid_mode;   /* what a share hands the CPU: 1 gate|up, 2 whole pairs (gate|up, SiTU and down) */
+  int32_t hybrid_mode;   /* what a share hands the CPU: 1 gate|up, 2 whole pairs (gate|up, SiTU and down); where the
+                            load takes both modes a prior the online take keeps until its first mode trial decides */
   /* 0: a prior, the share of every slot the take has not measured yet (at least its probe step); what it learned
    * stays.  1: the take restarted from hybrid_start within hybrid_cap, what it learned forgotten (tests). */
   int32_t hybrid_restart;
@@ -1096,8 +1098,10 @@ typedef struct {
   int32_t hybrid_cap, hybrid_ceiling;  /* the take's cap now and its ceiling (-1: no hybrid) */
   int32_t hybrid_low, hybrid_high;     /* the lowest and highest share a slot took since the last restart */
   uint64_t hybrid_visits, hybrid_plain_rounds;  /* since the last restart */
-  int32_t hybrid_mode;                 /* flyx_cold_plan::hybrid_mode's numbering (0: no hybrid) */
+  int32_t hybrid_mode;                 /* flyx_cold_plan::hybrid_mode's numbering (0: no hybrid), narrow rounds */
   int32_t hybrid_modes;                /* the modes this load can take, bit m for mode m */
+  int32_t hybrid_mode_wide, pad0;      /* ... wide rounds' */
+  uint64_t hybrid_mode_trials, hybrid_mode_moves;  /* the online take's mode trials and the moves they made */
 } flyx_cold_state;
 
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */
