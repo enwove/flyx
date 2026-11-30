@@ -1691,7 +1691,7 @@ void hc_layer(const Pass& ps, const HcBlock& hc) {
 // a host expert for every pair), or whose visits are expected to save less than its kernels cost (the placement's
 // look at the layer's routes, hybrid_pays_for), records none of it.
 // The round's own gate|up kernel is the one the CPU reproduces: 8-bit inputs on dp4a for the GGML block types, the
-// vector kernels for NVFP4 (moe_nvfp4_vec: moe_vec_rounds, the default), with the scratch's grouping for a bank.
+// vector kernels for NVFP4 (moe_nvfp4_vec: moe_nvfp4_rounds=vec), with the scratch's grouping for a bank.
 static bool hybrid_kernel(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {
   const ExpertMat& g = f.gate_up;
   if (g.packed()) return moe_round_q8(g, ps.rows, f.top_k, f.hidden, msc);

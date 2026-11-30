@@ -111,6 +111,12 @@ constexpr bool has_moe_dp4a_variants(int dtype) {
 constexpr int kStrataSelChunk = 16384, kStrataSelChunks = 128;
 // Every weight KernelOptions::warm can warm: its bits.
 inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
+// The kernels NVFP4 experts take in rounds and in prompt passes of 16 rows or fewer (KernelOptions::moe_nvfp4_rounds,
+// option moe_nvfp4_rounds): each its own arithmetic contract (numerics.md), never a tuning.
+//   kNvfp4RoundsMma: bf16 inputs on the tensor cores, the prompt passes' kernel at every width (the default);
+//   kNvfp4RoundsVec: float32 inputs on the column-at-a-time vector kernels (k_moe_nvfp4_vec), an order the hybrid's
+//                    CPU reproduces.
+inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults
   bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
@@ -177,9 +183,9 @@ struct KernelOptions {
                               // later, where the device fits it); 1: one block a row.  Same bits
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
-  bool moe_vec_rounds = true; // NVFP4 experts in rounds and in passes of 16 rows or fewer on those vector kernels
-                              // (moe_nvfp4_vec), prompt passes of more rows on the tensor cores; 0: tensor cores at
-                              // every width (bf16 inputs).  Another arithmetic contract, not a tuning
+  int moe_nvfp4_rounds = kNvfp4RoundsMma;  // NVFP4 experts in rounds and in passes of 16 rows or fewer: which kernels
+                              // (kNvfp4RoundsMma, kNvfp4RoundsVec: moe_nvfp4_rounds_kind); longer prompt passes keep the
+                              // tensor cores (moe_nvfp4).  Another arithmetic contract each, not a tuning
   bool moe_mmq = true;        // GGML block experts in prompt passes of more than 16 rows: 64-row tensor-core tiles, one
                               // float32 sum a K order (0: 16-row tiles with the rounds' 32-stream bits, where dense)
   int moe_nvfp4 = 1;          // NVFP4 experts in prompt passes of more than 16 rows: 1, the 16-row kernel over the
@@ -2056,10 +2062,14 @@ int moe_gate_up_dp4a(int tuning, int dtype, int rows);
 // (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
 // options without moe_vec) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
 bool moe_q8_mins(const ExpertMat& W);
-// Whether NVFP4 experts take the float32 vector kernels (k_moe_nvfp4_vec) in a call of `rows` rows: option moe_vec at
-// every width; with moe_vec_rounds (the default) a round's rows (Launch::round_rows) and a pass of 16 rows or fewer
+// The kernels the options give NVFP4 experts' rounds: moe_vec's vector kernels, else moe_nvfp4_rounds.
+inline int nvfp4_rounds_of(const KernelOptions& k) { return k.moe_vec ? kNvfp4RoundsVec : k.moe_nvfp4_rounds; }
+// The kernels NVFP4 experts take in a call of `rows` rows (kNvfp4Rounds*): option moe_vec's vector kernels at every
+// width; else KernelOptions::moe_nvfp4_rounds for a round's rows (Launch::round_rows) and a pass of 16 rows or fewer
 // (Launch::pass_rows where the caller names it, else the call's rows), so plain decoding, verification and the passes
-// that compute as rounds share one explicit order (numerics classes R and K) that a CPU can reproduce.
+// that compute as rounds share one order (numerics classes R and K); a longer prompt pass the tensor cores.
+// moe_nvfp4_vec: whether that is the vector kernels, whose order a CPU can reproduce.
+int moe_nvfp4_rounds_kind(const Launch& L, int rows);
 bool moe_nvfp4_vec(const Launch& L, int rows);
 bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc);
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);

@@ -224,6 +224,28 @@ OptionSpec kernel_int_choice_opt(const char* name, int KernelOptions::*ptr, std:
   };
 }
 
+// A kernel option of named values, stored as the name's index in `names`.
+OptionSpec kernel_name_choice_opt(const char* name, int KernelOptions::*ptr, std::initializer_list<const char*> names) {
+  std::vector<const char*> choices(names);
+  return {
+      name,
+      [ptr, choices](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+        for (size_t i = 0; i < choices.size(); ++i)
+          if (val == choices[i]) {
+            o->kernels.*ptr = int(i);
+            return true;
+          }
+        *err = "bad value \"" + val + "\" for " + key;
+        return false;
+      },
+      [name, ptr, choices](const BackendOptions& o, const BackendOptions& def) -> std::string {
+        const int v = o.kernels.*ptr;
+        if (v == def.kernels.*ptr) return "";
+        return std::string(name) + "=" + (v >= 0 && size_t(v) < choices.size() ? choices[size_t(v)] : "?");
+      },
+  };
+}
+
 OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
   return {name,
           [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
@@ -596,7 +618,16 @@ const std::vector<OptionSpec>& option_specs() {
       // Inkling-2's rounds (kEnvAliases: the environment spellings they had before they were options).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
-      kernel_flag_opt("moe_vec_rounds", &KernelOptions::moe_vec_rounds),
+      kernel_name_choice_opt("moe_nvfp4_rounds", &KernelOptions::moe_nvfp4_rounds, {"mma", "vec"}),
+      // moe_nvfp4_rounds' spelling of 2026-11-29: 1 vec, 0 mma (moe_nvfp4_rounds names the choice it makes).
+      {"moe_vec_rounds",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         bool vec = false;
+         if (!parse_flag_val(key, val, &vec, err)) return false;
+         o->kernels.moe_nvfp4_rounds = vec ? kNvfp4RoundsVec : kNvfp4RoundsMma;
+         return true;
+       },
+       [](const BackendOptions&, const BackendOptions&) -> std::string { return ""; }},
       kernel_flag_opt("moe_mmq", &KernelOptions::moe_mmq),
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
       {"warm",

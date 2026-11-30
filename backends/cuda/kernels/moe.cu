@@ -4,9 +4,8 @@
 // the dp4a kernel's configuration the tuning tables give (variants/candidates.toml: moe_dp4a, moe_gate_up).
 //
 // Strict Gate 4 row-count invariance (0.00e+00 across R=1, R=2..16, R=256, fused vs unfused, sc vs nullptr):
-//   * NVFP4: rounds and passes of 16 rows or fewer a fixed per-column F32 dot across all rows (moe_nvfp4_vec), longer
-//     prompt passes one fixed MMA span per K (bf16 inputs); option moe_vec=1: the F32 dot everywhere, moe_vec_rounds=0
-//     the MMA span everywhere.
+//   * NVFP4: one fixed MMA span per K (bf16 inputs) at every width; option moe_nvfp4_rounds=vec: rounds and passes of
+//     16 rows or fewer a fixed per-column F32 dot across all rows (moe_nvfp4_vec); moe_vec=1: that dot everywhere.
 //   * GGML blocks (q8): fixed 32-stream ascending K accumulation + balanced xor tree (1,2,4,8,16) shared by
 //     both k_moe_blocks_q8_dp4a and INT8 Tensor Core k_moe_blocks_q8_mma.
 //   * BF16: fixed kMoeKT=1024 per-lane FMA + balanced xor tree across decode and compacted grouped tasks.
@@ -730,14 +729,15 @@ __global__ void k_moe_nvfp4_vec_sum(const float* act, int ld, const uint8_t* Q, 
   }
 }
 
-// Two arithmetic contracts (moe_nvfp4_vec): by default the rounds, and the prompt passes of 16 rows or fewer that
-// compute as rounds, take the F32 column-at-a-time vector kernels, an order a CPU reproduces bit for bit (the hybrid
-// cold experts, cpu_gate_up.h); longer prompt passes the tensor-core path (bf16 inputs, MMA).  Option moe_vec=1 takes
-// the vector kernels everywhere, moe_vec_rounds=0 the tensor cores everywhere (the contract before 2026-11-29).
-// Measured: on Inkling-2-Mini NVFP4 (RTX 5070 Ti, 71 of 128 experts resident, mapped) the vector rounds decode within
-// +0.5..+2.8% of the tensor-core ones and give the same KL against the BF16 release (0.00228 against 0.00234); on
-// UD-IQ3_XXS (NVFP4 down) DSpark's rounds of 5 and 7 rows took 9-10% longer, and prompt passes split into 16-row chunks
-// lost 18-25% (so those stay on the tensor cores).
+// The rounds' arithmetic contracts (moe_nvfp4_rounds_kind): by default the tensor-core path (bf16 inputs, MMA) at
+// every width.  With option moe_nvfp4_rounds=vec the rounds, and the prompt passes of 16 rows or fewer that compute as
+// rounds, take the F32 column-at-a-time vector kernels, an order a CPU reproduces bit for bit (the hybrid cold experts,
+// cpu_gate_up.h); longer prompt passes keep the tensor cores.  Option moe_vec=1 takes the vector kernels everywhere.
+// Measured (RTX 5070 Ti, Inkling-2-Mini NVFP4, 71 of 128 experts resident): vector rounds give the same KL against the
+// BF16 release (0.00228 against 0.00234) and decode within -4.6..+1.7% of the tensor-core ones in plain decoding, and
+// 9-12% slower on a cached chat turn at DSpark width 3, where they accepted fewer tokens a round on that text (2.63
+// against 2.87); on UD-IQ3_XXS (NVFP4 down) DSpark's rounds of 5 and 7 rows took 9-10% longer, and prompt passes split
+// into 16-row chunks lost 18-25% (so those stay on the tensor cores).
 
 // No-scratch fallback for NVFP4 moe_down (sc == nullptr): identical mma_bf16 span order + ew FMA order.
 template <int SPAN, int NW, int NT>
@@ -1748,10 +1748,13 @@ bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScrat
   return sums_ok && sc->q8_a && sc->q8_d && sc->stage_elems >= size_t(rows) * K;
 }
 
-bool moe_nvfp4_vec(const Launch& L, int rows) {
+int moe_nvfp4_rounds_kind(const Launch& L, int rows) {
+  if (opts(L).moe_vec) return kNvfp4RoundsVec;
   const int pass = L.pass_rows > 0 ? L.pass_rows : rows;
-  return opts(L).moe_vec || (opts(L).moe_vec_rounds && (L.round_rows || pass <= FLYX_MAX_ROWS));
+  return L.round_rows || pass <= FLYX_MAX_ROWS ? nvfp4_rounds_of(opts(L)) : kNvfp4RoundsMma;
 }
+
+bool moe_nvfp4_vec(const Launch& L, int rows) { return moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsVec; }
 
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
   return !moe_nvfp4_vec(L, rows) && !W.packed() && W.q && K > 0 && K % 64 == 0 && moe_round_scratch(W, rows, top_k, sc) &&

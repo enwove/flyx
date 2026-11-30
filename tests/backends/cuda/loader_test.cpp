@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1185,10 +1186,23 @@ void env_aliases() {
     require(parse_options(text, &o, &err) && o.expert_hybrid_share == want, text);
   }
 
+  // moe_nvfp4_rounds names the NVFP4 rounds' kernels (mma by default), moe_vec_rounds its older spelling (1 vec,
+  // 0 mma); the description names the choice.
+  require(KernelOptions{}.moe_nvfp4_rounds == kNvfp4RoundsMma, "NVFP4 rounds on the tensor cores by default");
+  for (const auto& [text, want, says] :
+       {std::tuple{"moe_nvfp4_rounds=vec", kNvfp4RoundsVec, "moe_nvfp4_rounds=vec"},
+        std::tuple{"moe_nvfp4_rounds=mma", kNvfp4RoundsMma, "defaults"},
+        std::tuple{"moe_vec_rounds=1", kNvfp4RoundsVec, "moe_nvfp4_rounds=vec"},
+        std::tuple{"moe_nvfp4_rounds=vec,moe_vec_rounds=0", kNvfp4RoundsMma, "defaults"}}) {
+    const BackendOptions o = resolved(text, {});
+    require(o.kernels.moe_nvfp4_rounds == want && describe(o) == says, text);
+  }
+
   // The options' own values: strict.
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "expert_hybrid_share=101",
-                          "expert_hybrid_share=-3", "expert_hybrid_share="}) {
+                          "expert_hybrid_share=-3", "expert_hybrid_share=", "moe_nvfp4_rounds=1",
+                          "moe_nvfp4_rounds=", "moe_vec_rounds=vec"}) {
     BackendOptions o;
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);

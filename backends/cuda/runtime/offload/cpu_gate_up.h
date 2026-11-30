@@ -5,7 +5,7 @@
 // group's exact integer product of 8-bit codes and 8-bit inputs as fmaf(float(dot), dx * f, acc) (two such for
 // 16-weight sub-groups; Q8_0's f is its block's binary16 scale), then sums the 32 lanes by xor 1, 2, 4, 8, 16 and
 // multiplies by the expert's gain.  NVFP4 experts follow the rounds' vector kernel instead (k_moe_nvfp4_vec,
-// moe_vec_rounds): float32 inputs, lane s takes the 16-value groups s, s + 32, ..., each group's sum a chain of
+// moe_nvfp4_rounds=vec): float32 inputs, lane s takes the 16-value groups s, s + 32, ..., each group's sum a chain of
 // fmaf(e2m1 value, input, sum) in value order, added as fmaf(sum, e4m3 scale, acc), then the same tree and gain.  This
 // file does the same operations in the same order; an instruction set changes only how the integer products are
 // formed and how many lanes or columns go at once.

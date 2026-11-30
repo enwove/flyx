@@ -83,10 +83,10 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
   int H = f.hidden, I = f.inter, K = f.top_k;
   if (ps.rows > INT_MAX / K) throw std::runtime_error("MoE pass exceeds routed pair index range");
   // With expert_cpu_kernels=0, the cold NVFP4 dots' inputs rounded as the GPU's rounds round them: float32 where those
-  // take the vector kernels (moe_vec_rounds, the default; moe_vec), else bf16 as the tensor cores take them (by default
+  // take the vector kernels (moe_nvfp4_rounds=vec; moe_vec), else bf16 as the tensor cores take them (by default
   // they are ggml's Q8_0 blocks: ColdMatrix::quantize).  The CPU computes only rounds and the passes that compute as
   // rounds; longer prompt passes stage their cold experts to the GPU.
-  const bool vec = opts(L).moe_vec || opts(L).moe_vec_rounds;
+  const bool vec = nvfp4_rounds_of(opts(L)) == kNvfp4RoundsVec;
   // One sequence orders successive visits on its own stream. Fence the former owner when ownership changes.
   if (ws.owner_sequence != ps.s || ws.owner != L.st) {
     if (ws.owner_sequence) CK(cudaEventRecord(ws.ready, ws.owner));

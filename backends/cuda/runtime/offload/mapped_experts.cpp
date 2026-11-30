@@ -764,10 +764,9 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     std::lock_guard lock(mutex_);
     for (auto& layer : pairs_) {
       const ExpertMat& g = layer.gate.mat;
-      // GGML blocks on 8-bit inputs (dp4a rounds), or NVFP4 with its rounds on the vector kernels (moe_vec_rounds):
-      // the GPU kernels the CPU reproduces (cpu_gate_up.h).
-      const auto& k = model->opt.kernels;
-      const bool nvfp4 = !g.packed() && g.q && g.s && (k.moe_vec || k.moe_vec_rounds);
+      // GGML blocks on 8-bit inputs (dp4a rounds), or NVFP4 with its rounds on the vector kernels
+      // (moe_nvfp4_rounds=vec): the GPU kernels the CPU reproduces (cpu_gate_up.h).
+      const bool nvfp4 = !g.packed() && g.q && g.s && nvfp4_rounds_of(model->opt.kernels) == kNvfp4RoundsVec;
       const int dtype = g.packed() ? g.blk.dtype : FLYX_DT_NVFP4;
       if (!(nvfp4 || (g.packed() && g.blk.q8)) || !cpu_gate_up_type(dtype) || layer.hidden % 256) continue;
       // Its gate|up payload and scale planes: the host reads of their host pages, and the workers' map of them.  A

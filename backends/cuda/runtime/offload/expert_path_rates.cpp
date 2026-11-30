@@ -149,7 +149,7 @@ std::string path_machine(const BackendOptions& o) {
   s += part;
   s += cpu_brand();
   std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d|%d", cpu_path_threads(o), hybrid_threads(o), o.expert_simd,
-                int(o.expert_cpu_kernels), int(hybrid_isa(o)), int(o.kernels.moe_vec || o.kernels.moe_vec_rounds));
+                int(o.expert_cpu_kernels), int(hybrid_isa(o)), nvfp4_rounds_of(o.kernels));
   return s + part;
 }
 
@@ -224,8 +224,8 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
     }
     const char* source = "";
     PathRates r = expert_path_rates(*o, &source);
-    // NVFP4 goes to the hybrid's CPU only where its rounds take the vector kernels (moe_vec_rounds, the default).
-    if (!o->kernels.moe_vec && !o->kernels.moe_vec_rounds) r.exact = 0;
+    // NVFP4 goes to the hybrid's CPU only where its rounds take the vector kernels (moe_nvfp4_rounds=vec).
+    if (nvfp4_rounds_of(o->kernels) != kNvfp4RoundsVec) r.exact = 0;
     path = choose_expert_path(r);
     double mapped, hybrid, cpu;
     expert_path_times(r, &mapped, &hybrid, &cpu);
