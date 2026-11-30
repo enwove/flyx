@@ -18,14 +18,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import sys
 
 import gguf
 import numpy as np
 
-from fixture_stamp import inputs_digest
+from fixture_stamp import ROOT, inputs_digest
 
-CONVERT =Path(__file__).resolve().parents[3] / "python" / "convert"
+CONVERT = ROOT / "python" / "convert"
 SPECIALS = ["<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>"]
 VISIBLE = ["<|tool_call>", "<tool_call|>", "<|channel>", "<channel|>"]  # text in the GGUF file (llama.cpp's USER_DEFINED)
 CORPUS = [
@@ -58,7 +57,6 @@ def write(out: Path):
     if stamp.exists() and stamp.read_text() == digest and all(p.exists() for p in made):
         return
     from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
-    sys.path.insert(0, str(CONVERT))
     from flyx_convert.fileformat import Writer
     from flyx_convert.tokenizer_export import export
 
@@ -120,7 +118,3 @@ def write(out: Path):
         cases.append({"text": text, "ids": ids, "prompt_ids": tok.encode(text).ids})
     (out / "gemma4_tok.json").write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
     stamp.write_text(digest)
-
-
-if __name__ == "__main__":
-    write(Path(sys.argv[1]))
