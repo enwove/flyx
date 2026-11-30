@@ -5,8 +5,11 @@
 // taking a core from them under a quota only, never their last one, given back when it ends.
 #include "core/resources/core_ledger.h"
 
+#include <atomic>
 #include <cstdio>
+#include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -19,6 +22,26 @@ using flyx::resources::CpuBudget;
 using flyx::resources::pool_threads;
 using flyx::test::check;
 
+// On its own thread: a lease taken, `hold` waited for (it holds its core meanwhile), given back.
+struct Holder {
+  std::thread t;
+  std::atomic<bool> took{false}, go{false};
+  Holder(CoreLedger& led, bool nest = false) {
+    t = std::thread([&led, nest, this] {
+      auto l = led.lease();
+      CoreLedger::Lease inner;
+      if (nest) inner = led.lease();
+      took = true;
+      while (!go) std::this_thread::yield();
+    });
+    while (!took) std::this_thread::yield();
+  }
+  void end() {
+    go = true;
+    t.join();
+  }
+};
+
 void without_quota() {
   CoreLedger led({32, 16, 0}, "test CPU");
   check(led.usable() == 16 && led.pools() == 16 && *led.cap() == 16 && led.quota_milli() == 0 &&
@@ -26,9 +49,11 @@ void without_quota() {
         "no quota, 16 cores of 32 threads: the pools take the 16 cores (the CPU path's pool before)");
   check(led.pools() - 1 == pool_threads({32, 16, 0}, 64), "  the hybrid's workers one fewer, pool_threads' count");
   {
-    auto a = led.lease(), b = led.lease();
-    check(a.held() && b.held() && led.leases() == 2 && led.pools() == 16,
+    auto a = led.lease();
+    Holder b(led);
+    check(a.held() && led.leases() == 2 && led.pools() == 16,
           "  two document reads: no core taken from the pools without a quota");
+    b.end();
   }
   check(led.leases() == 0, "  the leases given back at their end");
   CoreLedger unknown({12, 0, 0});
@@ -41,22 +66,34 @@ void with_quota() {
         "an 11.52-CPU quota on 48 cores: the pools take 11 (the quota rounded down)");
   check(led.pools() - 1 == pool_threads({96, 48, 11.52}, 64), "  the hybrid's workers one fewer, pool_threads' count");
   auto a = led.lease();
-  check(led.pools() == 10 && *led.cap() == 10, "  a document read: the pools 10, the read's core 1: 11 busy");
-  auto b = led.lease();
-  check(led.pools() == 9, "  two reads: 9");
+  check(a.owns_core() && led.pools() == 10 && *led.cap() == 10,
+        "  a document read: the pools 10, the read's core 1: 11 busy");
+  {
+    auto nested = led.lease();
+    check(nested.held() && !nested.owns_core() && led.pools() == 10 && led.leases() == 1,
+          "  a lease inside it on the same thread (its text's tokenizing): no core more");
+  }
+  check(led.pools() == 10, "  the nested lease's end leaves the outer one's core taken");
+  Holder other(led, true);
+  check(led.pools() == 9 && led.leases() == 2, "  a read on another thread (a lease nested in it too): 9");
   CoreLedger::Lease moved = std::move(a);
   check(!a.held() && moved.held() && led.pools() == 9, "  a lease moved keeps its core");
   moved.release();
   moved.release();
   check(led.pools() == 10 && led.leases() == 1, "  given back once, however often released");
-  b = CoreLedger::Lease();
+  other.end();
+  check(led.pools() == 11 && led.leases() == 0, "  the other thread's end gives its core back");
+  auto again = led.lease();
+  check(again.owns_core() && led.pools() == 10, "  this thread's next lease takes a core again");
+  again = CoreLedger::Lease();
   check(led.pools() == 11 && led.leases() == 0, "  a lease replaced by an empty one gives its core back");
 
   CoreLedger tight({8, 4, 1.5});
-  std::vector<CoreLedger::Lease> many;
-  for (int i = 0; i < 4; ++i) many.push_back(tight.lease());
-  check(tight.usable() == 1 && tight.pools() == 1, "a quota of 1.5 CPUs: one thread, and never below one");
-  many.clear();
+  std::vector<std::unique_ptr<Holder>> many;
+  for (int i = 0; i < 4; ++i) many.push_back(std::make_unique<Holder>(tight));
+  check(tight.usable() == 1 && tight.pools() == 1 && tight.leases() == 4,
+        "a quota of 1.5 CPUs, four reads: one thread, never below one");
+  for (auto& h : many) h->end();
   check(tight.pools() == 1 && tight.leases() == 0, "  every lease given back");
   CoreLedger more({8, 4, 64});
   check(more.pools() == 4, "a quota above the cores: the cores");

@@ -8,6 +8,8 @@
 namespace flyx::resources {
 namespace {
 
+thread_local int t_depth = 0;  // this thread's leases held: only the outermost takes a core
+
 int usable_cores(const CpuBudget& b) {
   const int logical = std::max(1, b.logical);
   const int cores = b.cores > 0 ? std::min(b.cores, logical) : std::max(1, logical / 2);
@@ -43,24 +45,30 @@ void CoreLedger::update_locked() {
 }
 
 CoreLedger::Lease CoreLedger::lease() {
+  if (t_depth++ > 0) return Lease(this, false);
   std::lock_guard lock(mu_);
   ++leased_;
   update_locked();
-  return Lease(this);
+  return Lease(this, true);
 }
 
 void CoreLedger::Lease::release() {
   if (!ledger_) return;
-  std::lock_guard lock(ledger_->mu_);
-  --ledger_->leased_;
-  ledger_->update_locked();
+  --t_depth;
+  if (owns_) {
+    std::lock_guard lock(ledger_->mu_);
+    --ledger_->leased_;
+    ledger_->update_locked();
+  }
   ledger_ = nullptr;
+  owns_ = false;
 }
 
 CoreLedger::Lease& CoreLedger::Lease::operator=(Lease&& o) noexcept {
   if (this != &o) {
     release();
     ledger_ = o.ledger_;
+    owns_ = o.owns_;
     o.ledger_ = nullptr;
   }
   return *this;

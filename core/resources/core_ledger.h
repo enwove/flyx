@@ -6,7 +6,9 @@
 // the physical cores within a quota.  A client that keeps a core busy beside them (a document read) takes a lease;
 // under a quota each lease lowers the threads the pools may use by one (never below one), and the pools read that
 // number (cap()) as they start work, so the busy threads stay within the quota and CFS never throttles them
-// mid-visit.  Without a quota leases change nothing: the pools keep every core they had.
+// mid-visit.  Without a quota leases change nothing: the pools keep every core they had.  A thread holds one core at
+// most: a lease taken on a thread that already holds one (a document read inside a request the server leased for)
+// takes none.  A lease is given back on the thread that took it.
 #pragma once
 
 #include <atomic>
@@ -29,20 +31,22 @@ class CoreLedger {
   class Lease {
    public:
     Lease() = default;
-    Lease(Lease&& o) noexcept : ledger_(o.ledger_) { o.ledger_ = nullptr; }
+    Lease(Lease&& o) noexcept : ledger_(o.ledger_), owns_(o.owns_) { o.ledger_ = nullptr; }
     Lease& operator=(Lease&& o) noexcept;
     Lease(const Lease&) = delete;
     Lease& operator=(const Lease&) = delete;
     ~Lease() { release(); }
     void release();
     bool held() const { return ledger_ != nullptr; }
+    bool owns_core() const { return owns_; }  // false: nested in another lease of its thread
 
    private:
     friend class CoreLedger;
-    explicit Lease(CoreLedger* l) : ledger_(l) {}
+    Lease(CoreLedger* l, bool owns) : ledger_(l), owns_(owns) {}
     CoreLedger* ledger_ = nullptr;
+    bool owns_ = false;
   };
-  // A core for a client that runs beside the pools while the lease is held.
+  // A core for a client that runs beside the pools while the lease is held (none more where its thread holds one).
   Lease lease();
 
   const CpuBudget& budget() const { return budget_; }
