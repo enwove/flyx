@@ -160,6 +160,8 @@ struct EngineOptions {
   // The per-request plan chooser in shadow mode (core/exec/plan_shadow.h): forecasts logged beside the plan that runs.
   bool plan_shadow = true;
   std::string plan_calibration;  // a per-machine calibration file (core/plan/chooser.h); "" none
+  // Prompt passes widen into the room the load leaves for the CPU cold-expert path too, not only mapped experts.
+  bool wide_prefill_cpu = false;
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.
   PathAllowFn allow_path;

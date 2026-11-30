@@ -160,6 +160,8 @@ void apply_environment(EngineOptions* o) {
   if (!o->learn_costs_given)
     if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
   if (const auto v = os::env_bool(env::kPlanShadow)) o->plan_shadow = *v;
+  if (const std::string v = os::getenv_str(env::kWidePrefill); v == "all") o->wide_prefill_cpu = true;
+  else if (v == "mapped") o->wide_prefill_cpu = false;
   if (o->plan_calibration.empty()) o->plan_calibration = os::getenv_str(env::kPlanCalibration);
 }
 
@@ -1239,8 +1241,12 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       flyx_load_estimate est{};
       uint64_t free = 0, total = 0;
       query_vram(&free, &total);
+      // Mapped experts read a pass's cold banks over the link once a pass; the CPU path stages every cold bank for
+      // every pass (hybrid_moe.cpp: streamed_prefill), so fewer, wider passes save it more.  It widens only where
+      // asked (FLYX_WIDE_PREFILL=all): its tokens at another pass size are another plan's (pass rows are part of the
+      // per-request plan, RFC 3.8), and the plan chooser prices the trade first (plan_shadow).
       mapped_prefill = query_estimate(free, total, &est) && resident_experts < est.experts_per_layer &&
-                       est.offload_pinned_bytes && !est.cpu_experts;
+                       (est.cpu_experts ? opt_.wide_prefill_cpu : est.offload_pinned_bytes != 0);
     }
     bool opened = false;  // the weights fit: what ran short came after them
     if (const int rc = api_->open(&model_->desc(), &oo, &bm_); rc != 0) {
