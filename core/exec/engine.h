@@ -418,6 +418,7 @@ class Engine {
     plan::LinkModel link;
     plan::SwitchPolicy policy;
     std::deque<plan::RequestSpan> recent;  // newest first
+    std::deque<plan::RoundSample> rounds;  // the recent requests' decode, newest first (plan::fit_rounds)
     double output_ewma = 0;    // a reply's tokens (0: none seen)
     double tokens_per_round = 1;
     double rows = 1;           // a decode round's rows (1 + drafts verified)

@@ -51,11 +51,29 @@ struct LinkModel {
   double bytes_per_ms = 0;         // a round's and a pass's reads over the link
   double switch_bytes_per_ms = 0;  // a switch's copies (pages moved, snapshots): measured at the last switch
   double switch_fixed_ms = 0;      // a switch's time beyond its bytes (remaps, sequences created)
-  // A decode round's cold reads against uniform routing's: the backend keeps the experts the routes favour, so a
-  // round reads fewer cold experts than uniform routing touches (learned from the rounds; 1: uniform).  A prefill
-  // pass's rows touch nearly every expert either way.
-  double cold_share = 1;
+  // A decode round's parts against their bytes at the link's rate (fit_rounds, from the measured rounds; 1: as priced).
+  // cold_cost, its cold experts' (uniform routing's bytes): below 1 where the backend keeps the experts the routes
+  // favour, above 1 where scattered cold reads run under the link's rate (a few experts resident: about 6).
+  // other_cost, its hosted copies' scans and exact host reads (whole streams: the link's own rate against the default
+  // one; x8, PCIe 5.0 x8: about 0.5).  A prefill pass's rows touch nearly every expert and read at the link's rate.
+  double cold_cost = 1, other_cost = 1;
 };
+constexpr double kColdLeast = 0.02, kColdMost = 50;  // the cold cost's bounds
+constexpr double kOtherLeast = 0.1, kOtherMost = 10;  // the other reads' cost's bounds
+
+// One request's decode as measured: its mean round time, and the round's parts at the link's rate as priced: its uniform
+// cold reads and its other reads (hosted copies scanned, exact positions in host memory).
+struct RoundSample {
+  double round_ms = 0, cold_ms = 0, other_ms = 0;
+};
+// What the samples give: round_ms = compute_ms + cold x cold_ms + other x other_ms, by least squares beside a ridge
+// towards the prices themselves (cold 1, other 1) of one weight for both, so that a residual goes mostly to the part
+// that dominates the rounds: rounds at a short position teach the cold cost, rounds past the switch with copies hosted
+// the other.  A compute below 0 is refitted at 0, the costs within their bounds.
+struct RoundFit {
+  double cold = 1, other = 1, compute_ms = 0;
+};
+RoundFit fit_rounds(const RoundSample* samples, int n);
 constexpr double kDefaultLinkBytesPerMs = 16e6;  // 16 GB/s: a PCIe 4.0 x16 link's copies, or 5.0 x8
 
 struct SwitchPolicy {
@@ -67,8 +85,10 @@ struct SwitchPolicy {
   int dwell = 2;            // a switch back within this many requests of the last needs twice the margin
 };
 
-// A round's link bytes at decode position `at` (joint_bytes' terms at one length), its cold experts' by cold_share.
-double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_share = 1);
+// A round's link bytes at decode position `at` (joint_bytes' terms at one length), its cold experts' by cold_cost and
+// its other reads' by other_cost.
+double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost = 1,
+                        double other_cost = 1);
 // Of those, the cold experts' alone (uniform routing).
 double round_cold_bytes(const JointShape& shape, int rows, int experts);
 // The link bytes of prefilling positions [from, to) in passes of `chunk` rows.

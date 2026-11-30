@@ -97,10 +97,44 @@ int main() {
     check(plan::request_cost(shape, kJoint, reused, link).prefill_ms < lj.prefill_ms / 400,
           "a follow-up on a reused document prefills its new rows alone: one pass");
     plan::LinkModel skewed = link;
-    skewed.cold_share = 0.25;
+    skewed.cold_cost = 0.25;
     const auto sj = plan::request_cost(shape, kJoint, s, skewed);
     check(sj.prefill_ms == j.prefill_ms && sj.decode_ms < j.decode_ms / 3,
           "routes that favour the resident experts: fewer cold reads a round, the passes' alike");
+  }
+  {  // the rounds' costs fitted to measured rounds: x8 (PCIe 5.0 x8), NVFP4 beside DSpark, priced at 16 GB/s
+    const plan::RoundFit none = plan::fit_rounds(nullptr, 0);
+    check(none.cold == 1 && none.other == 1 && none.compute_ms == 0, "no samples: the reads as priced");
+    // 84 experts at 3K: 50 ms against 147 ms of cold reads; 54 at 524K: 95 ms against 247 + 19; 86 at 524K: 121 ms
+    // against 140 + 151 (the copies' scans).
+    const plan::RoundSample x8[] = {{50, 147, 1}, {95, 247.5, 19}, {121, 140.5, 151}};
+    const plan::RoundFit f = plan::fit_rounds(x8, 3);
+    check(f.cold > 0.15 && f.cold < 0.45 && f.other > 0.3 && f.other < 0.8,
+          "x8: the cold reads and the copies' scans both cheaper than 16 GB/s prices them (cold " +
+              std::to_string(f.cold) + ", other " + std::to_string(f.other) + ", compute " + std::to_string(f.compute_ms) +
+              " ms)");
+    // One sample past the switch: its scans' cost, the cold reads' near their price.  Never the cold cost at its floor
+    // because 16 GB/s overprices the scans (the remainder below 0 the previous fit made of it).
+    const plan::RoundSample far[] = {{118, 21, 151}};
+    const plan::RoundFit g = plan::fit_rounds(far, 1);
+    check(g.cold > 0.5 && g.other < 1, "one round past the switch: the scans cheaper, the cold reads near their price (cold " +
+                                           std::to_string(g.cold) + ", other " + std::to_string(g.other) + ")");
+    // a few experts resident, a round's scattered cold reads under the link's rate (Q2_K_XL with 8 GB free: about 6x)
+    const plan::RoundSample slow[] = {{120, 20, 0}, {240, 40, 0}, {180, 30, 0}};
+    const plan::RoundFit h = plan::fit_rounds(slow, 3);
+    check(h.cold > 4 && h.cold <= 6.01, "cold reads at a sixth of the link's rate: about 6 (" + std::to_string(h.cold) + ")");
+    const plan::RoundSample wild[] = {{1e6, 1, 0}};
+    check(plan::fit_rounds(wild, 1).cold == plan::kColdMost, "bounded above");
+    // with the cost fitted, fewer experts cost a 4K request's decode six times what the bytes alone say
+    plan::LinkModel costly = link;
+    costly.cold_cost = 6;
+    const double priced = plan::request_cost(shape, kJoint, span(3757, 512), link).decode_ms -
+                          plan::request_cost(shape, kElastic, span(3757, 512), link).decode_ms;
+    const double fitted = plan::request_cost(shape, kJoint, span(3757, 512), costly).decode_ms -
+                          plan::request_cost(shape, kElastic, span(3757, 512), costly).decode_ms;
+    check(priced > 0 && std::fabs(fitted / priced - 6) < 0.25,  // the hosted copies' scans are not cold reads
+          "a cold cost of 6: the decode 67 experts lose against 105 six times the bytes' (" +
+              std::to_string(fitted / priced) + ")");
   }
   {  // the switch rule
     plan::SwitchPolicy policy;

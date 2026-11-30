@@ -31,7 +31,8 @@ constexpr size_t kRecentRequests = 8;   // the requests a boundary expects the n
 constexpr size_t kPlanChanges = 32;     // the changes kept for the telemetry
 constexpr double kOutputGuess = 512;    // a reply's tokens before any was seen (the EWMA's start)
 constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of its figures
-constexpr int kLeastLearnRounds = 16;   // decode rounds a request needs to teach the cold share
+constexpr int kLeastLearnRounds = 16;   // decode rounds a request needs to teach the cold cost
+constexpr size_t kRoundSamples = 16;    // the requests' rounds the cold cost is fitted over
 
 std::string layout_text(int experts, const plan::PlanPoint& p) {
   char s[160];
@@ -205,7 +206,8 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   e.graph_rebuilds = moves ? 1 : 0;
   e.switch_ms = moves ? plan::switch_ms(e.link_bytes, link) : 0;
   if (moves) {
-    std::vector<plan::RequestSpan> past(recent.begin(), recent.end());
+    std::vector<plan::RequestSpan> past{span};  // requests like this one and the recent ones
+    past.insert(past.end(), recent.begin(), recent.end());
     const double later = plan::expected_gain(dyn_.shape, now, best_point, past.data(), int(past.size()), link,
                                              dyn_.policy.ewma, e.switch_ms);
     e.switch_pays = plan::judge_switch(dyn_.shape, now, best_point, span, e.link_bytes, later, link, dyn_.policy,
@@ -277,7 +279,9 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     reverses = direction != 0 && direction == -dyn_.last_direction && dyn_.since_switch < dyn_.policy.dwell;
   }
   const plan::PlanPoint next{est.experts, est.device_positions, est.copies_host, est.strata_from};
-  // A later request the new plan would slow moves back at its own boundary: it loses a switch's time at most.
+  // Requests like this one and the recent ones, this one the newest; a later request the new plan would slow moves back
+  // at its own boundary: it loses a switch's time at most.
+  past.insert(past.begin(), span);
   const double later = plan::expected_gain(dyn_.shape, now, next, past.data(), int(past.size()), link,
                                            dyn_.policy.ewma, plan::switch_ms(est.link_bytes, link));
   const plan::SwitchVerdict v =
@@ -470,20 +474,24 @@ void Engine::plan_observe(const PlanFacts& ran, int reused, int prompt, int outp
   const double rows = 1.0 + double(usage.drafted) / usage.rounds;
   dyn_.tokens_per_round = (1 - kObserved) * dyn_.tokens_per_round + kObserved * per_round;
   dyn_.rows = (1 - kObserved) * dyn_.rows + kObserved * rows;
-  // The cold share: a round's time less its copy and exact reads at the link's rate, over its uniform cold reads.
-  // The rest of a round's time (its kernels) counts as cold reads, so the share learned errs high, towards keeping
-  // more experts.
+  // The rounds' costs (plan::fit_rounds): the request's mean round against its uniform cold reads and its other reads at
+  // the link's rate, fitted over the recent requests' rounds.
   if (usage.rounds < kLeastLearnRounds || usage.decode_ms <= 0 || ran.experts < 0) return;
   const double rate = dyn_.link.bytes_per_ms > 0 ? dyn_.link.bytes_per_ms : plan::kDefaultLinkBytesPerMs;
   const plan::PlanPoint point{ran.experts, std::min(ran.layout.device_positions, ran.layout.max_ctx),
                               std::min(ran.layout.copy_host, ran.copies), ran.strata_from};
   const int at = prompt + std::max(0, output) / 2;
   const int r = std::max(1, int(std::lround(rows)));
-  const double other_ms = plan::round_link_bytes(dyn_.shape, r, point, at, 0.0) / rate;
-  const double cold_ms = plan::round_cold_bytes(dyn_.shape, r, ran.experts) / rate;
-  if (cold_ms <= 0) return;
-  const double share = std::clamp((usage.decode_ms / usage.rounds - other_ms) / cold_ms, 0.02, 1.0);
-  dyn_.link.cold_share = (1 - kObserved) * dyn_.link.cold_share + kObserved * share;
+  const plan::RoundSample sample{usage.decode_ms / usage.rounds,
+                                 plan::round_cold_bytes(dyn_.shape, r, ran.experts) / rate,
+                                 plan::round_link_bytes(dyn_.shape, r, point, at, 0.0) / rate};
+  if (sample.cold_ms <= 0 && sample.other_ms <= 0) return;  // nothing read over the link: nothing to learn
+  dyn_.rounds.push_front(sample);
+  while (dyn_.rounds.size() > kRoundSamples) dyn_.rounds.pop_back();
+  const std::vector<plan::RoundSample> samples(dyn_.rounds.begin(), dyn_.rounds.end());
+  const plan::RoundFit fit = plan::fit_rounds(samples.data(), int(samples.size()));
+  dyn_.link.cold_cost = fit.cold;
+  dyn_.link.other_cost = fit.other;
 }
 
 }  // namespace flyx

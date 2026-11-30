@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 namespace flyx::plan {
 
@@ -28,9 +29,79 @@ double exact_host_bytes(const JointShape& shape, const PlanPoint& p, int at, boo
 
 double round_cold_bytes(const JointShape& shape, int rows, int experts) { return cold_bytes(shape, rows, experts); }
 
-double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_share) {
+double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost,
+                        double other_cost) {
   const double scan = at >= p.strata_from ? double(p.hosted) * double(shape.copy_bytes) * double(at) : 0.0;
-  return cold_share * cold_bytes(shape, rows, p.experts) + scan + exact_host_bytes(shape, p, at, true);
+  return cold_cost * cold_bytes(shape, rows, p.experts) + other_cost * (scan + exact_host_bytes(shape, p, at, true));
+}
+
+namespace {
+
+// Solves the n x n system a x = b (n <= 3) by elimination with partial pivoting; false where it is singular.
+bool solve(int n, double a[3][3], double b[3], double x[3]) {
+  for (int i = 0; i < n; ++i) {
+    int pivot = i;
+    for (int r = i + 1; r < n; ++r)
+      if (std::fabs(a[r][i]) > std::fabs(a[pivot][i])) pivot = r;
+    if (std::fabs(a[pivot][i]) < 1e-12) return false;
+    std::swap(a[i], a[pivot]);
+    std::swap(b[i], b[pivot]);
+    for (int r = i + 1; r < n; ++r) {
+      const double f = a[r][i] / a[i][i];
+      for (int c = i; c < n; ++c) a[r][c] -= f * a[i][c];
+      b[r] -= f * b[i];
+    }
+  }
+  for (int i = n - 1; i >= 0; --i) {
+    double v = b[i];
+    for (int c = i + 1; c < n; ++c) v -= a[i][c] * x[c];
+    x[i] = v / a[i][i];
+  }
+  return true;
+}
+
+}  // namespace
+
+RoundFit fit_rounds(const RoundSample* s, int n) {
+  RoundFit fit;
+  std::vector<RoundSample> rows;
+  double cold2 = 0, other2 = 0;
+  for (int i = 0; i < n; ++i)
+    if (s[i].round_ms > 0 && (s[i].cold_ms > 0 || s[i].other_ms > 0)) {
+      rows.push_back(s[i]);
+      cold2 += s[i].cold_ms * s[i].cold_ms, other2 += s[i].other_ms * s[i].other_ms;
+    }
+  if (rows.empty()) return fit;
+  // A ridge towards the prices (cold 1, other 1) of one weight for both, 0.3 of a sample at the larger part's size: a
+  // residual goes mostly to the part that dominates the rounds, a part they barely hold stays near its price.  A
+  // compute towards 0 at 0.3 of a sample.
+  const double ridge = 0.3 * std::max(cold2, other2) / double(rows.size()), ridge_compute = 0.3;
+  auto fit_with = [&](bool compute, RoundFit* out) {
+    const int k = compute ? 3 : 2;  // unknowns: cold, other[, compute]
+    double a[3][3] = {}, b[3] = {}, x[3] = {};
+    for (const RoundSample& r : rows) {
+      const double v[3] = {r.cold_ms, r.other_ms, 1.0};
+      for (int i = 0; i < k; ++i) {
+        for (int j = 0; j < k; ++j) a[i][j] += v[i] * v[j];
+        b[i] += v[i] * r.round_ms;
+      }
+    }
+    a[0][0] += ridge, b[0] += ridge;
+    a[1][1] += ridge, b[1] += ridge;
+    if (compute) a[2][2] += ridge_compute;
+    if (!solve(k, a, b, x)) return false;
+    out->cold = x[0], out->other = x[1], out->compute_ms = compute ? x[2] : 0;
+    return true;
+  };
+  RoundFit got;
+  if (!fit_with(true, &got) || got.compute_ms < 0) {
+    got = {};
+    if (!fit_with(false, &got)) return fit;
+  }
+  got.cold = std::clamp(got.cold, kColdLeast, kColdMost);
+  got.other = std::clamp(got.other, kOtherLeast, kOtherMost);
+  got.compute_ms = std::max(0.0, got.compute_ms);
+  return got;
 }
 
 double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p, int from, int to) {
@@ -59,7 +130,8 @@ RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const Requ
   double mean = 0;
   for (int i = 0; i <= kStretches; ++i) {
     const int at = begin + int((int64_t(end - begin) * i) / kStretches);
-    mean += round_link_bytes(shape, span.rows, p, at, link.cold_share) * (i == 0 || i == kStretches ? 0.5 : 1.0);
+    mean += round_link_bytes(shape, span.rows, p, at, link.cold_cost, link.other_cost) *
+            (i == 0 || i == kStretches ? 0.5 : 1.0);
   }
   mean /= kStretches;
   c.decode_ms = rounds * mean / rate;
