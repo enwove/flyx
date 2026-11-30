@@ -1859,6 +1859,21 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
   const std::string narrow = "strata_denom=8,strata_least=1";
   std::string err;
   snapshot_across_switches(model, backend, prompt, narrow);
+  {
+    // A switch no timed round prices (one plan, no lookup): the fallback's, and the probe's kernels are launched once
+    // all the same, so their modules load at load and not in a request's first rounds (warm_ms: that launch's time).
+    auto e = make(model, backend, false, "", false, narrow, false, 512, kReferenceWidth, false, 0, "auto", 0);
+    flyx_seq_layout layout = e->kv_layout();
+    flyx_strata_request rq{};
+    rq.n_widths = 1;
+    rq.rows[0] = 1;  // round_ms 0: not timed
+    flyx_strata_report report{};
+    const bool advised = e->api()->prepare_strata_advice &&
+                         e->api()->prepare_strata_advice(e->bmodel(), &layout, &rq, &report) == 0;
+    check(advised && report.source == FLYX_STRATA_DEFAULT && report.warm_ms > 0,
+          "a switch no timed round prices still loads the probe's kernels at load (" +
+              std::to_string(report.warm_ms) + " ms; " + report.note + ")");
+  }
   auto tokens = [&](Engine* e) {
     Session s(e);
     if (!s.init(&err)) return std::vector<int32_t>{-1};

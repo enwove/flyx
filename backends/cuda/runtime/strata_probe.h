@@ -41,6 +41,9 @@ struct StrataProbe {
   std::vector<int> depths;                    // strata_profile::schedule's: round_at first, then the deep ones
   int round_at = 0;
   double target_ms = strata_profile::kTargetMs, budget_ms = strata_profile::kBudgetMs;
+  // The kernels' first launches alone (their modules loaded), nothing measured: for a load whose rounds read the copy
+  // although no round was timed to price the switch against.
+  bool warm_only = false;
 };
 
 // Measures `probe`'s depths for `layout` (FLYX_KV_AUTO, a copy kept), placed as `placed` (resolve_placement's), on
