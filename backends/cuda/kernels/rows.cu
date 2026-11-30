@@ -100,10 +100,17 @@ __global__ void __launch_bounds__(512, 2) k_rmsnorm(const TIn* x, int ldx, const
 #pragma unroll
     for (int u = 0; u < kNormCache; ++u) {
       const int i = threadIdx.x + u * 512;
-      if (i < n) put_q8<false, true>(o, blockIdx.x, i >> 5, rms_value(xv[u], inv, offset, wv[u]));
+      if (i < n) {
+        const float v = rms_value<true>(xv[u], inv, offset, wv[u]);
+        put_q8<false, true>(o, blockIdx.x, i >> 5, v);
+        if (o.hi) o.hi[size_t(blockIdx.x) * n + i] = __float2bfloat16_rn(v);
+      }
     }
-    for (int i = threadIdx.x + kNormCache * 512; i < n; i += 512)
-      put_q8<false, true>(o, blockIdx.x, i >> 5, rms_value(in_value(xr + i), inv, offset, w[i]));
+    for (int i = threadIdx.x + kNormCache * 512; i < n; i += 512) {
+      const float v = rms_value<true>(in_value(xr + i), inv, offset, w[i]);
+      put_q8<false, true>(o, blockIdx.x, i >> 5, v);
+      if (o.hi) o.hi[size_t(blockIdx.x) * n + i] = __float2bfloat16_rn(v);
+    }
     return;
   }
 #pragma unroll
@@ -340,6 +347,18 @@ void rmsnorm_q8_split(const float* x, int ldx, const float* w, float offset, flo
   o.mid = parts.mid;
   o.lo = parts.lo;
   k_rmsnorm_q8<Q8Also::Split><<<dim3(rows, ceil_div(n, 512)), 512, 0, L.st>>>(x, ldx, w, offset, eps, o, n, n);
+}
+
+void rmsnorm_q8_bf16(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n,
+                     const Launch& L) {
+  if (rows <= 16 || n <= 0 || n % 32)
+    throw std::runtime_error("rmsnorm_q8_bf16: expected >16 rows of complete Q8 groups");
+  const Scratch& sc = scratch(L);
+  if (sc.af32 || !sc.abuf || size_t(rows) * size_t(n) > sc.abuf_cap)
+    throw std::runtime_error("rmsnorm_q8_bf16: bf16 prefill scratch unavailable");
+  Out o = split_out(L, rows, n, true);
+  o.hi = sc.abuf;
+  k_rmsnorm<<<rows, 512, 0, L.st>>>(x, ldx, w, offset, eps, o, n, n);
 }
 
 void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,

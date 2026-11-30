@@ -220,6 +220,8 @@ struct KernelOptions {
   bool moe_prefill_group = false;  // streamed cold-expert prefill: group full pass and stage inputs once per layer (same bits)
   bool moe_q8_fast = false;        // Q8_0 MoE prompt MMQ: double-buffered cp.async + ldmatrix tile and float4 weighted sum (same bits)
   bool moe_w4a4_fast = false;      // NVFP4 moe_nvfp4=2: single-pass register-cached quant + optimized w4a4 tiles (same bits)
+  bool q8_prefill_fast = false;    // dense Q8_0 prefill GEMM: cp.async + XOR-swizzled ldmatrix_x4 tile (same bits)
+  bool prefill_proj_fuse = false;  // prefill projection/LoopCtrl/ShortConv fusions: dual q8+bf16 norm, bf16 loop prep, vec4 conv (same bits)
 };
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
 // GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the
@@ -1692,6 +1694,9 @@ void rmsnorm_split(const bf16* x, int ldx, const float* w, float offset, float e
 // (rmsnorm_split's q8 rows) and as the skinny GEMM's three bf16 parts, which lie apart in the scratch.
 void rmsnorm_q8_split(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n,
                       const Launch& L);
+// A prefill pass's >16 rows (n % 32 == 0) for two GEMMs reading Q8 and BF16 (sc.abuf) in one launch.
+void rmsnorm_q8_bf16(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n,
+                     const Launch& L);
 // An MLP's adapters' second products on gate and up (lora_up's, the same bits) taken by the SwiGLU as it reads them:
 // u [rows][ldu] (gate's at 0, up's at rank, unscaled), gate and up their b's [I, rank].  rank 0: none.
 struct LoraGlu {
@@ -1862,11 +1867,15 @@ void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float
 //   apply: out [rows, H] = cur - tanh(forget) * cur + tanh(gain) * msg  (out may alias cur)
 //   apply_norm: fused prefill apply + downstream rmsnorm -> y (exact k_rmsnorm 512-thread sum order)
 void loop_ctrl_prep(const float* cur, const float* msg, int rows, int H, float* cat_out, cudaStream_t st);
+void loop_ctrl_prep_bf16(const float* cur, const float* msg, int rows, int H, bf16* cat_out, cudaStream_t st);
 void loop_ctrl_apply(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,
-                     int ld_forget, int rows, int H, float* out, cudaStream_t st);
+                     int ld_forget, int rows, int H, float* out, cudaStream_t st, bool fast = false);
 void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,
                           int ld_forget, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
-                          float* y, int ldy, cudaStream_t st);
+                          float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
+void loop_ctrl_apply_norm_q8_bf16(const float* cur, const float* msg, const float* gain, int ld_gain,
+                                  const float* forget, int ld_forget, const float* norm_w, float norm_offset,
+                                  float norm_eps, int rows, int H, const Launch& L);
 // A row-major matrix for a float32 dot product. Exactly one pointer is set on a bound weight.
 // b16 holds the high words when every float32 value in the matrix has a zero low word.
 struct RoundWeight {
@@ -1908,7 +1917,8 @@ struct ShortConvLayer {
 void shortconv_pass(const float* x, int ldx, const float* w, const float* dyn, float* win, size_t win_stride,
                     int in_sel, int next_sel, int skip, float* replay, size_t replay_stride, int replay_sel,
                     int ch_off, int ch_total, int C, int conv, int n_heads, const DevParams* P, int rows, float* out,
-                    int ldo, cudaStream_t st, bool accumulate = false, const float* res_src = nullptr);
+                    int ldo, cudaStream_t st, bool accumulate = false, const float* res_src = nullptr,
+                    bool fast = false);
 void shortconv_fold(const ShortConvLayer* layers, int n, size_t win_stride, size_t replay_stride, int in_sel,
                     int out_sel, int replay_sel, int channels, int conv, const DevParams* P, int rows,
                     const int* rows_dev, bool skip_if_noop, cudaStream_t st);

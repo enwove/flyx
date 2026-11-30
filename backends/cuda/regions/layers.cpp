@@ -1177,33 +1177,48 @@ LoopGate loop_gate(const LoopWeights& w, const float* cur, const float* msg, flo
   return {cur, msg, w.down.round, w.gain.round, w.forget.round, out};
 }
 
-void apply_loop_ctrl(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
-                     float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* out, const Launch& L) {
+bool can_bf16_presplit(const Lin& w, int rows, int K, const Launch& L) {
+  return rows > 16 && !L.round_rows && !L.draft && !opts(L).row_gemms && (K % 32) == 0 && !w.packed() && !w.q && w.w &&
+         L.scratch && !L.scratch->af32 && L.scratch->abuf && size_t(rows) * size_t(K) <= L.scratch->abuf_cap;
+}
+
+void apply_loop_ctrl_gf(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
+                        float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, bool fused, const Launch& L) {
   cudaStream_t st = L.st;
-  loop_ctrl_prep(cur, msg, rows, H, ctrl_cat, st);
-  gemm(ctrl_cat, 2 * H, w.down, rank, 2 * H, ctrl_gate, rank, rows, false, L);
+  if (fused && opts(L).prefill_proj_fuse && can_bf16_presplit(w.down, rows, 2 * H, L)) {
+    loop_ctrl_prep_bf16(cur, msg, rows, H, L.scratch->abuf, st);
+    gemm_presplit(w.down, rank, 2 * H, ctrl_gate, rank, rows, false, L);
+  } else {
+    loop_ctrl_prep(cur, msg, rows, H, ctrl_cat, st);
+    gemm(ctrl_cat, 2 * H, w.down, rank, 2 * H, ctrl_gate, rank, rows, false, L);
+  }
   if (w.stacked) {
     gemm(ctrl_gate, rank, w.gain_forget, 2 * H, rank, ctrl_gf, 2 * H, rows, false, L);
   } else {
     gemm(ctrl_gate, rank, w.gain, H, rank, ctrl_gf, 2 * H, rows, false, L);
     gemm(ctrl_gate, rank, w.forget, H, rank, ctrl_gf + H, 2 * H, rows, false, L);
   }
-  loop_ctrl_apply(cur, msg, ctrl_gf, 2 * H, ctrl_gf + H, 2 * H, rows, H, out, st);
+}
+
+void apply_loop_ctrl(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
+                     float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* out, bool fused, const Launch& L) {
+  apply_loop_ctrl_gf(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, ctrl_gf, fused, L);
+  loop_ctrl_apply(cur, msg, ctrl_gf, 2 * H, ctrl_gf + H, 2 * H, rows, H, out, L.st,
+                  fused && opts(L).prefill_proj_fuse);
 }
 
 void apply_loop_ctrl_norm(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
                           const Norm& n, float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* y, int ldy,
-                          const Launch& L) {
-  cudaStream_t st = L.st;
-  loop_ctrl_prep(cur, msg, rows, H, ctrl_cat, st);
-  gemm(ctrl_cat, 2 * H, w.down, rank, 2 * H, ctrl_gate, rank, rows, false, L);
-  if (w.stacked) {
-    gemm(ctrl_gate, rank, w.gain_forget, 2 * H, rank, ctrl_gf, 2 * H, rows, false, L);
-  } else {
-    gemm(ctrl_gate, rank, w.gain, H, rank, ctrl_gf, 2 * H, rows, false, L);
-    gemm(ctrl_gate, rank, w.forget, H, rank, ctrl_gf + H, 2 * H, rows, false, L);
-  }
-  loop_ctrl_apply_norm(cur, msg, ctrl_gf, 2 * H, ctrl_gf + H, 2 * H, n.w, n.offset, n.eps, rows, H, y, ldy, st);
+                          const Launch& L, bf16* abuf = nullptr) {
+  apply_loop_ctrl_gf(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, ctrl_gf, true, L);
+  loop_ctrl_apply_norm(cur, msg, ctrl_gf, 2 * H, ctrl_gf + H, 2 * H, n.w, n.offset, n.eps, rows, H, y, ldy, L.st,
+                       abuf);
+}
+
+void apply_loop_ctrl_norm_q8_bf16(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
+                                  const Norm& n, float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, const Launch& L) {
+  apply_loop_ctrl_gf(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, ctrl_gf, true, L);
+  loop_ctrl_apply_norm_q8_bf16(cur, msg, ctrl_gf, 2 * H, ctrl_gf + H, 2 * H, n.w, n.offset, n.eps, rows, H, L);
 }
 
 SublayerPostConv make_sublayer_post_conv(const Pass& ps, const PendingPostConv& pend) {
@@ -1256,6 +1271,7 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x) {
   if (ps.res->pending.post_raw) {
     const PendingPostConv pend = ps.res->pending;
     const SublayerPostConv spc = make_sublayer_post_conv(ps, pend);
+    const bool fast_sc = !ps.round && s->m->opt.fusion && opts(rv.L).prefill_proj_fuse;
     float* dst = require_in_x ? rv.b.x : x_cur;
     if (pend.res_push) {
       CK(cudaMemcpyAsync(rv.b.res_bank + size_t(ps.res->res_n) * R * H, x_cur, row_bytes, cudaMemcpyDeviceToDevice,
@@ -1263,11 +1279,11 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x) {
       ++ps.res->res_n;
       shortconv_pass(spc.post_raw, H, spc.conv_w, nullptr, spc.win, spc.win_stride, spc.in_sel, spc.next_sel, spc.skip,
                      spc.replay, spc.replay_stride, spc.replay_sel, spc.ch_off, spc.ch_total, H, spc.conv, 0, s->P, R,
-                     dst, H, st, false);
+                     dst, H, st, false, nullptr, fast_sc);
     } else {
       shortconv_pass(spc.post_raw, H, spc.conv_w, nullptr, spc.win, spc.win_stride, spc.in_sel, spc.next_sel, spc.skip,
                      spc.replay, spc.replay_stride, spc.replay_sel, spc.ch_off, spc.ch_total, H, spc.conv, 0, s->P, R,
-                     dst, H, st, true, dst == x_cur ? nullptr : x_cur);
+                     dst, H, st, true, dst == x_cur ? nullptr : x_cur, fast_sc);
     }
     ps.res->pending = {};
     ps.res->x_cur = dst;
@@ -1454,32 +1470,43 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     for (int j = 0; j < 3; ++j) in_raw[j] = gates[j].out;
   } else if (a.loop_rank > 0) {
     // Reverse order so when is_swa shares in_raw[0..2] == attn_in, j=2,1 read attn_in before j=0 overwrites it.
+    const bool prefill_q_dual = !ps.round && fused && ko.prefill_proj_fuse && a.stacked_qgr && a.w_qgr.q8_inputs() &&
+                                (H % 32 == 0) && can_bf16_presplit(a.w_sink, R, H, L);
     for (int j = 2; j >= 0; --j) {
       const float* msg = rv.b.loop_msg + size_t(j) * R * H;
       if (j == 0 && fused) {
-        apply_loop_ctrl_norm(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], a.q_norm_in, rv.b.ctrl_cat,
-                             rv.b.ctrl_gate, rv.b.ctrl_gf, rv.b.h, H, L);
-        q_normed = true;
+        if (prefill_q_dual) {
+          apply_loop_ctrl_norm_q8_bf16(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], a.q_norm_in, rv.b.ctrl_cat,
+                                       rv.b.ctrl_gate, rv.b.ctrl_gf, L);
+          q_staged = true;
+        } else {
+          apply_loop_ctrl_norm(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], a.q_norm_in, rv.b.ctrl_cat,
+                               rv.b.ctrl_gate, rv.b.ctrl_gf, rv.b.h, H, L);
+          q_normed = true;
+        }
       } else {
         float* dst = rv.b.attn_in + size_t(j) * R * H;
         apply_loop_ctrl(in_raw[j], msg, R, H, a.loop_rank, a.loop_ctrl[j], rv.b.ctrl_cat, rv.b.ctrl_gate, rv.b.ctrl_gf,
-                        dst, L);
+                        dst, fused, L);
         in_raw[j] = dst;
       }
     }
   }
 
   // The norm of x for two projections that read it in different forms, w in 8 bits and its companion (a sink or
-  // dynamic-tap projection) as three bf16 parts: one launch writes both, which lie apart in the scratch.
+  // dynamic-tap projection) as three bf16 parts (rounds) or bf16 in abuf (prefill): one launch writes both.
   auto project_pair = [&](const float* x, const Norm& n, const Lin& w, int cols, float* out, int ld_out,
                           const Lin& companion, int companion_cols, float* companion_out) {
-    const bool dual = round_q8 && w.q8_inputs() && gemm_reads_split(rv.b.h, H, companion, H, L);
-    if (dual) {
-      rmsnorm_q8_split(x, H, n.w, n.offset, n.eps, R, H, L);
+    const bool round_dual = round_q8 && w.q8_inputs() && gemm_reads_split(rv.b.h, H, companion, H, L);
+    const bool prefill_dual = !ps.round && fused && ko.prefill_proj_fuse && w.q8_inputs() && (H % 32 == 0) &&
+                              can_bf16_presplit(companion, R, H, L);
+    if (round_dual || prefill_dual) {
+      if (round_dual) rmsnorm_q8_split(x, H, n.w, n.offset, n.eps, R, H, L);
+      else rmsnorm_q8_bf16(x, H, n.w, n.offset, n.eps, R, H, L);
       // The companion (the sink's 24 columns: a 3-block launch, ~3.5 us) beside the wide GEMM on the side stream: it
       // reads only the split rows, which nothing writes until the join after the wide GEMM, and writes only its
       // own output.  Option side_companion=0: in turn.  Same launches, same bits.
-      if (ko.side_companion && ps.round && L.side && L.side->st && ko.side_stream) {
+      if (round_dual && ko.side_companion && ps.round && L.side && L.side->st && ko.side_stream) {
         Launch on = L;
         on.st = L.side->st;
         on.side = nullptr;
@@ -1493,12 +1520,13 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
         gemm_presplit(w, cols, H, out, ld_out, R, false, L);
         gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, L);
       }
+      return true;
     } else {
       rmsnorm(x, H, n.w, n.offset, n.eps, rv.b.h, H, R, H, st);
       gemm(rv.b.h, H, w, cols, H, out, ld_out, R, false, L);
       gemm(rv.b.h, H, companion, companion_cols, H, companion_out, companion_cols, R, false, L);
+      return false;
     }
-    return dual;
   };
 
   // A sliding-window round's K and V projections (their own norms of their own inputs) beside the q path on the side
@@ -1562,6 +1590,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // In fused rounds (next_sel != kSlotCur), write raw K/V directly into rv.b.kv_conv and run both K & V ShortConvs
   // inside rel_attn_prep (eliminating 2 shortconv_pass launches + DRAM round-trips per layer).
   const bool fuse_kv_sc = round_q8 && a.conv <= 64;
+  const bool fast_sc = !ps.round && fused && ko.prefill_proj_fuse;
   auto project_kv = [&](const float* x, const Norm& n, const Lin& w, const Lin& taps, const float* conv, int offset,
                         float* dyn_dst) {
     float* raw_dst = fuse_kv_sc ? (rv.b.kv_conv + size_t(R) * offset) : rv.b.act;
@@ -1577,7 +1606,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     if (!fuse_kv_sc) {
       shortconv_pass(rv.b.act, kv_dim, conv, dyn, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep, rep_stride,
                      kSlotCur, offset, sc.channels, kv_dim, a.conv, nkv, s->P, R, rv.b.kv_conv + size_t(R) * offset,
-                     kv_dim, st, false);
+                     kv_dim, st, false, nullptr, fast_sc);
     }
   };
   float* k_dyn = is_swa ? nullptr : rv.b.kv_dyn;
@@ -1700,10 +1729,12 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     CK(cudaMemcpyAsync(rv.b.res_bank + size_t(ps.res->res_n) * R * H, x_cur, row_bytes, cudaMemcpyDeviceToDevice, st));
     ++ps.res->res_n;
     shortconv_pass(rv.b.post_raw, H, a.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
-                   rep_stride, kSlotCur, 2 * kv_dim, sc.channels, H, a.conv, 0, s->P, R, x_cur, H, st, false);
+                   rep_stride, kSlotCur, 2 * kv_dim, sc.channels, H, a.conv, 0, s->P, R, x_cur, H, st, false, nullptr,
+                   fast_sc);
   } else {
     shortconv_pass(rv.b.post_raw, H, a.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
-                   rep_stride, kSlotCur, 2 * kv_dim, sc.channels, H, a.conv, 0, s->P, R, x_cur, H, st, true);
+                   rep_stride, kSlotCur, 2 * kv_dim, sc.channels, H, a.conv, 0, s->P, R, x_cur, H, st, true, nullptr,
+                   fast_sc);
   }
 }
 
@@ -2101,6 +2132,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     warm_side(ps, ctrl);
     warm_side(ps, small);
   }
+  const bool router_presplit = !ps.round && fused && opts(L).prefill_proj_fuse && !f.body_only &&
+                               can_bf16_presplit(f.router, R, H, L);
   if (f.loop_rank > 0) {
     const float* msg = rv.b.loop_msg + size_t(3) * R * H;
     if (loop_as_round(ps)) {
@@ -2109,11 +2142,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       cur = rv.b.attn_in;
     } else if (fused) {
       apply_loop_ctrl_norm(cur, msg, R, H, f.loop_rank, f.loop_ctrl, f.norm, rv.b.ctrl_cat, rv.b.ctrl_gate,
-                           rv.b.ctrl_gf, rv.b.h, H, L);
+                           rv.b.ctrl_gf, rv.b.h, H, L, router_presplit ? L.scratch->abuf : nullptr);
       norm_done = true;
     } else {
       apply_loop_ctrl(cur, msg, R, H, f.loop_rank, f.loop_ctrl, rv.b.ctrl_cat, rv.b.ctrl_gate, rv.b.ctrl_gf,
-                      rv.b.attn_in, L);
+                      rv.b.attn_in, fused, L);
       cur = rv.b.attn_in;
     }
   }
@@ -2123,10 +2156,13 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   } else if (!norm_done) {
     if (round_q8)
       rmsnorm_moe_q8(cur, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, *msc, moe_q8_mins(f.gate_up), st);
+    else if (router_presplit)
+      rmsnorm_split(cur, H, f.norm.w, f.norm.offset, f.norm.eps, R, H, L, false, rv.b.h);
     else
       rmsnorm(cur, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
   }
-  gemm(rv.b.h, H, f.router, E, H, rv.b.proj, E, R, false, L);
+  if (router_presplit) gemm_presplit(f.router, E, H, rv.b.proj, E, R, false, L);
+  else gemm(rv.b.h, H, f.router, E, H, rv.b.proj, E, R, false, L);
   moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
             rv.b.moe_idx, rv.b.moe_w, L);
 
@@ -2209,8 +2245,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     float* rep = ps.round ? sc.replay : nullptr;
     const size_t rep_stride = ps.round ? sc.r_stride : 0;
     float* x_cur = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
+    const bool fast_sc = !ps.round && fused && opts(L).prefill_proj_fuse;
     shortconv_pass(rv.b.post_raw, H, f.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
-                   rep_stride, kSlotCur, f.sconv_offset, sc.channels, H, f.conv, 0, s->P, R, x_cur, H, st, true);
+                   rep_stride, kSlotCur, f.sconv_offset, sc.channels, H, f.conv, 0, s->P, R, x_cur, H, st, true,
+                   nullptr, fast_sc);
   }
   if (f.shared_inter) {
     const int I_shared = f.shared_inter;
