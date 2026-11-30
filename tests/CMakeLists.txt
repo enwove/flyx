@@ -247,11 +247,13 @@ set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_mode
 flyx_add_unit_test(cold_dot_test backends/cuda/cold_dot_test.cpp)
 target_sources(cold_dot_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_path.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
 if(NOT MSVC)
   set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
+                              ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                               PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 flyx_register_test(cold_expert_dot cold_dot_test)
@@ -708,13 +710,16 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_hybrid.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp)
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
   else()
-    # As in backends/cuda: the CPU gate|up's roundings as written.
+    # As in backends/cuda: the CPU gate|up's and the CPU path's 8-bit dots' roundings as written.
     set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
+                                ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
                                 PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
   endif()
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels)

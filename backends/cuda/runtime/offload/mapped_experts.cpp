@@ -145,7 +145,9 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
     if (!i) {
       grouped = moe_gate_up(b.h, H, mat, b.moe_idx, R, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
                             fused ? b.moe_act : b.moe_gu, fused ? I : 2 * I, sc, launch);
-      if (!fused) situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, R * K, launch.st);
+      if (!fused)
+        situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, R * K, launch.st,
+                  moe_situ_exact(launch, R, mat));
     } else {
       moe_down(b.moe_act, I, mat, b.moe_idx, b.moe_w, R, K, H, I, out, H, accumulate, sc, launch, nullptr, grouped);
     }

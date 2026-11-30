@@ -77,12 +77,15 @@ double best_pass(int threads, size_t n, Fn fn) {
 }
 
 // The CPU path's NVFP4 dot (its kernels as ColdMatrix::resolve picks them: with expert_cpu_kernels ggml's Q8_0 inputs
-// and integer dot, else the generic float kernel) over GGUF NVFP4 rows of the plane, one input row.
-double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast) {
+// and integer dot, or the GPU's q8 order with expert_cpu_order=gpu, else the generic float kernel) over GGUF NVFP4 rows
+// of the plane, one input row.
+double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast, bool gpu_order) {
   const int dt = FLYX_DT_GGML_NVFP4;
   const size_t row = size_t(kHidden) / size_t(flyx_block_values(dt)) * size_t(flyx_block_bytes(dt));
   const size_t rows = kPlaneBytes / row;
-  const QuantDot quant = fast ? cold_ggml_kernel(dt, kHidden, isa) : nullptr;
+  const QuantDot quant = !fast        ? nullptr
+                         : gpu_order ? cold_gpu_q8_kernel(dt, kHidden, isa)
+                                     : cold_ggml_kernel(dt, kHidden, isa);
   const FloatDot floats = quant ? nullptr : cold_float_kernel(dt, kHidden, isa);
   if (!quant && !floats) return 0;
   const std::vector<float> x32(kHidden, 1.f);
@@ -153,7 +156,8 @@ std::string path_machine(const BackendOptions& o) {
   s += part;
   s += cpu_brand();
   std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d|%d", cpu_path_threads(o), hybrid_threads(o), o.expert_simd,
-                int(o.expert_cpu_kernels), int(hybrid_isa(o)), nvfp4_rounds_of(o.kernels));
+                int(o.expert_cpu_kernels) + 2 * int(o.expert_cpu_gpu_order), int(hybrid_isa(o)),
+                nvfp4_rounds_of(o.kernels));
   return s + part;
 }
 
@@ -168,7 +172,8 @@ PathRates measure_rates(const BackendOptions& o) {
     const uint64_t v = rng();
     std::memcpy(plane.data() + i, &v, 8);
   }
-  r.cpu = measure_cpu_path(plane.data(), r.cpu_threads, cpu_isa_limit(o.expert_simd), o.expert_cpu_kernels);
+  r.cpu = measure_cpu_path(plane.data(), r.cpu_threads, cpu_isa_limit(o.expert_simd), o.expert_cpu_kernels,
+                           o.expert_cpu_gpu_order);
   // The hybrid's NVFP4 kernel is the one its rounds pair it with (q8: 8-bit inputs; else the vector rounds' order).
   r.exact = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o),
                           nvfp4_rounds_of(o.kernels) == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4);

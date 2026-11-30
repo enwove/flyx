@@ -1788,6 +1788,7 @@ static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc,
   a.top_k = f.top_k;
   a.situ_beta = f.situ_beta;
   a.situ_linear_beta = f.situ_linear_beta;
+  a.exact_situ = moe_situ_exact(rv.L, ps.rows, g);
   a.out = act_bf16 ? nullptr : fused ? rv.b.moe_act : rv.b.moe_gu;
   a.ld_out = fused ? f.inter : 2 * f.inter;
   a.act_bf16 = act_bf16;
@@ -1854,7 +1855,9 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
   gate_up(gate_copies, copied);
   copy_beside(down_planes, rv.b.gather_slot, gs.join);
   if (hybrid) hybrid_land(ps, f, *msc, fused, act_bf16);
-  if (!fused) situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, M, st);
+  if (!fused)
+    situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, M, st,
+              moe_situ_exact(L, R, f.gate_up));
   moe_bank_down(rv.b.moe_act, I, f.down, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, act_bf16, 0,
                 {in_place, true});
   CK(cudaStreamWaitEvent(st, gs.join, 0));
@@ -1996,7 +1999,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                        fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, hybrid_q8,
                        fused ? act_bf16 : nullptr, every);
       hybrid_land(ps, f, *msc, fused, fused ? act_bf16 : nullptr);
-      if (!fused) situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st);
+      if (!fused)
+        situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st,
+                  moe_situ_exact(L, R, f.gate_up));
     } else if (f.separate_gate_up) {
       // Each unfused projection writes I rows of its own dtype into one half of [R, K, 2I].
       moe_gate_up(rv.b.h, H, f.gate_up, rv.b.moe_idx, R, K, I, H, 0, 0, false, rv.b.moe_gu, 2 * I, msc, L);
@@ -2008,7 +2013,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     } else {
       grouped = moe_gate_up(rv.b.h, H, gate, ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, false, rv.b.moe_gu,
                             2 * I, msc, L);
-      situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st);
+      situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st,
+                moe_situ_exact(L, R, f.gate_up));
     }
     const auto& down = projection(f.down, true);
     moe_down(rv.b.moe_act, I, down, ids, rv.b.moe_w, R, K, H, I, down_out, H, !f.post_conv && !f.body_only, msc, L,

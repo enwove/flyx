@@ -20,6 +20,7 @@
 #include <string>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -134,13 +135,14 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
 }
 
 __global__ void k_situ_rows(const float* __restrict__ gu, int ld_gu, int I, float beta, float linear_beta,
-                            float* __restrict__ out, int ld_out) {
+                            float* __restrict__ out, int ld_out, int exact) {
   pdl_trigger();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const int r = blockIdx.y;
   if (i >= I) return;
   const float* row = gu + size_t(r) * ld_gu;
-  out[size_t(r) * ld_out + i] = situ_val(row[i], row[I + i], beta, linear_beta);
+  out[size_t(r) * ld_out + i] = exact ? situ_exact::situ(row[i], row[I + i], beta, linear_beta)
+                                      : situ_val(row[i], row[I + i], beta, linear_beta);
 }
 
 // ---- Compacted work-tile grouping & one-pass activation staging ---------------------------
@@ -1491,12 +1493,12 @@ void moe_route(const float* logits, const float* bias, int rows, int n_experts, 
 }
 
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
-               cudaStream_t st) {
+               cudaStream_t st, bool exact) {
   if (rows <= 0 || I <= 0) return;
   for (int at = 0; at < rows;) {
     const int count = std::min(rows - at, kMaxGridY);
     k_situ_rows<<<dim3(ceil_div(I, 256), count), 256, 0, st>>>(gu + size_t(at) * ld_gu, ld_gu, I, beta, linear_beta,
-                                                               out + size_t(at) * ld_out, ld_out);
+                                                               out + size_t(at) * ld_out, ld_out, int(exact));
     at += count;
   }
 }
@@ -1778,6 +1780,12 @@ int moe_nvfp4_rounds_kind(const Launch& L, int rows) {
 
 bool moe_nvfp4_vec(const Launch& L, int rows) { return moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsVec; }
 
+bool moe_situ_exact(const Launch& L, int rows, const ExpertMat& W) {
+  const int pass = L.pass_rows > 0 ? L.pass_rows : rows;
+  const bool q8 = W.packed() ? W.blk.q8 : W.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8;
+  return q8 && opts(L).moe_situ == kSituExact && (L.round_rows || pass <= FLYX_MAX_ROWS);
+}
+
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
   return moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsMma && !W.packed() && W.q && K > 0 && K % 64 == 0 &&
          moe_round_scratch(W, rows, top_k, sc) &&
@@ -1835,7 +1843,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
         grouped = rc == rows ? bm : 0;
       }
       ops->gu(xc, ldx, W, ec, rc, top_k, I, K, situ_beta, situ_linear_beta, fuse_act, oc, ld_out, sc, mt, mma,
-              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), st, act_bf16);
+              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), st, act_bf16, moe_situ_exact(L, rows, W));
     }
     return grouped;
   }

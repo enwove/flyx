@@ -344,6 +344,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_mapped_output", &BackendOptions::expert_mapped_output),
       flag_opt("expert_integer", &BackendOptions::expert_integer),
       flag_opt("expert_cpu_kernels", &BackendOptions::expert_cpu_kernels),
+      bool_choice_opt("expert_cpu_order", &BackendOptions::expert_cpu_gpu_order, "gpu", "ggml"),
       whole_opt("expert_cpu_profile", &BackendOptions::expert_cpu_profile),
       flag_opt("expert_cpu_pool", &BackendOptions::expert_cpu_pool),
       whole_opt("expert_cpu_spin_us", &BackendOptions::expert_cpu_spin_us),
@@ -619,6 +620,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
       kernel_name_choice_opt("moe_nvfp4_rounds", &KernelOptions::moe_nvfp4_rounds, {"mma", "vec", "q8"}),
+      kernel_name_choice_opt("moe_situ", &KernelOptions::moe_situ, {"fast", "exact"}),
       // moe_nvfp4_rounds' spelling of 2026-11-29: 1 vec, 0 mma (moe_nvfp4_rounds names the choice it makes).
       {"moe_vec_rounds",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {

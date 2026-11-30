@@ -87,6 +87,16 @@ FloatDot cold_float_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shar
 void quantize_ggml_q8_0(const float* input, ColdQ8* out, int cols, CpuIsa limit = CpuIsa::avx512);
 QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr, bool vnni = true);
 float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
+// expert_cpu_order=gpu (cold_q8.cpp): GGUF NVFP4 and Q8_0 in the GPU's q8 rounds' order, on the GPU's 8-bit groups
+// (prepare_cold_q8): lane u % 32 adds unit u's exact integer sums (NVFP4: its two 16-value groups', low first) as
+// fmaf(float(sum), input d * weight factor, lane), then the warp's xor tree; the GPU's bits for the same inputs (the q8
+// rounds, moe_nvfp4_rounds=q8; Q8_0's rounds always).  The scalar function defines them; AVX2 tiles of up to eight
+// input rows give them too.  Null for another type, or a row that is not whole blocks.
+QuantDot cold_gpu_q8_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr);
+float cold_gpu_q8_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
+// The CPU path's gate|up activation of n columns as situ_exact.h computes it (moe_situ=exact: the GPU's bits for the
+// same gate and up values); built where nothing fuses its roundings (cold_q8.cpp).
+void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out);
 
 // Pageable, model-owned copy. The ABI caller may unmap the source immediately after open.
 struct ColdMatrix {
@@ -100,8 +110,11 @@ struct ColdMatrix {
   // ggml: GGUF NVFP4, and Q8_0 on 8-bit inputs, in llama.cpp's CPU arithmetic (cold_ggml_kernel), the default with
   // expert_cpu_kernels; the inputs then go through quantize_ggml_q8_0 rather than prepare.
   bool ggml = false;
-  // fast: expert_cpu_kernels.
-  void resolve(int simd, bool integer, bool fast = false);
+  // gpu_order: those types in the GPU's q8 order instead (cold_gpu_q8_kernel; expert_cpu_order=gpu), on the GPU's
+  // 8-bit groups; exact_situ: the gate|up activation as situ_exact.h computes it (moe_situ=exact).
+  bool gpu_order = false, exact_situ = false;
+  // fast: expert_cpu_kernels; gpu: expert_cpu_order=gpu; exact: moe_situ=exact.
+  void resolve(int simd, bool integer, bool fast = false, bool gpu = false, bool exact = false);
   std::vector<uint8_t> data;
   std::vector<float> scales;
   ExpertBankLayout bank{};

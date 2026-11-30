@@ -8,6 +8,7 @@
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 
 #include "backends/cuda/loader/exact_bf16.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "flyx/gemm_tables.inc"
@@ -2922,6 +2923,100 @@ void test_inkling2_moe() {
       std::printf("  %-4s nvfp4 q8 rounds: 16 rows or fewer staged in 8 bits, float32 down inputs\n",
                   kinds ? "ok" : "FAIL");
       if (!kinds) ++g_fail;
+
+      // The CPU path in the GPU's order (expert_cpu_order=gpu) on the same rows: its quantizer gives the staged rows,
+      // its dots over the file's blocks (the planes repacked as GGUF NVFP4) times the gains the raw gate|up and each
+      // pair's down rows, and with moe_situ=exact its activation the fused kernel's and situ_rows', all bit for bit.
+      {
+        KernelOptions exact_opts = q8_opts;
+        exact_opts.moe_situ = kSituExact;
+        Launch le = TL;
+        le.opt = &exact_opts;
+        le.round_rows = true;
+        // GGUF NVFP4 blocks of an NVFP4 ExpertMat's rows: 4 scale bytes, then each group's values 0..7 in the low
+        // nibbles of its 8 bytes and 8..15 in their high nibbles.
+        auto file_rows = [&](const ExpertMat& w, int N, int K) {
+          std::vector<uint8_t> q(size_t(E) * N * (K / 2)), s(size_t(E) * N * (K / 16)), file(size_t(E) * N * (K / 64) * 36);
+          std::vector<float> rs(static_cast<size_t>(E));
+          CK(cudaMemcpy(q.data(), w.q, q.size(), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(s.data(), w.s, s.size(), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(rs.data(), w.rs, rs.size() * 4, cudaMemcpyDeviceToHost));
+          for (size_t b = 0; b < file.size() / 36; ++b) {
+            uint8_t* out = file.data() + 36 * b;
+            for (int g = 0; g < 4; ++g) {
+              out[g] = s[4 * b + g];
+              auto code = [&](int v) { return (q[32 * b + 8 * g + v / 2] >> (4 * (v & 1))) & 15; };
+              for (int j = 0; j < 8; ++j) out[4 + 8 * g + j] = uint8_t(code(j) | code(j + 8) << 4);
+            }
+          }
+          return std::pair{file, rs};
+        };
+        const auto [gu_file, gu_rs] = file_rows(w_gu, 2 * I, H);
+        const auto [dn_file, dn_rs] = file_rows(nvfp4_down, H, I);
+        const size_t gu_row = size_t(H / 64) * 36, dn_row = size_t(I / 64) * 36, M = size_t(R) * top_k;
+        // The quantizer: the GPU's staged rows of x.
+        moe_stage_q8(d_x, H, H, R, msc, false, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<int8_t> staged(size_t(R) * H);
+        std::vector<float> staged_d(size_t(R) * H / 32);
+        CK(cudaMemcpy(staged.data(), msc.q8_a, staged.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(staged_d.data(), msc.q8_d, staged_d.size() * 4, cudaMemcpyDeviceToHost));
+        std::vector<float> xf(x.begin(), x.end());
+        std::vector<ColdQ8> xq(xf.size() / 32);
+        prepare_cold_q8(xf.data(), xq.data(), int(xf.size()));
+        bool quant = true;
+        for (size_t g = 0; g < xq.size(); ++g)
+          quant = quant && std::memcmp(xq[g].q, staged.data() + 32 * g, 32) == 0 &&
+                  std::memcmp(&xq[g].d, &staged_d[g], 4) == 0;
+        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's 8-bit rows the GPU's staged ones\n", quant ? "ok" : "FAIL");
+        if (!quant) ++g_fail;
+        // Gate|up raw and SiTU (exact), and the down GEMM's rows a pair, as a wide round of all 37 rows.
+        float* raw = dev<float>(M * 2 * I);
+        float* act = dev<float>(M * I);
+        float* act_u = dev<float>(M * I);
+        float* y = dev<float>(size_t(R) * H);
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, false, raw, 2 * I, &msc, le);
+        situ_rows(raw, 2 * I, I, beta, lb, act_u, I, int(M), 0, moe_situ_exact(le, R, w_gu));
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, act, I, &msc, le);
+        moe_down(act, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y, H, false, &msc, le);
+        CK(cudaDeviceSynchronize());
+        const Vec g_raw = down(raw, M * 2 * I), g_act = down(act, M * I), g_act_u = down(act_u, M * I);
+        std::vector<float> pair_rows(M * H);
+        CK(cudaMemcpy(pair_rows.data(), msc.down_buf, pair_rows.size() * 4, cudaMemcpyDeviceToHost));
+        bool same_gu = true, same_act = true, same_dn = true;
+        std::vector<float> lo(I), hi(I), a_cpu(I);
+        std::vector<ColdQ8> aq(I / 32);
+        for (size_t p = 0; p < M; ++p) {
+          const int e = eidx[p], r = int(p / top_k);
+          for (int n = 0; n < 2 * I; ++n) {
+            const float dot = gu_rs[size_t(e)] *
+                              cold_gpu_q8_dot_scalar(FLYX_DT_GGML_NVFP4,
+                                                     gu_file.data() + (size_t(e) * 2 * I + n) * gu_row,
+                                                     xq.data() + size_t(r) * (H / 32), H);
+            same_gu = same_gu && float(g_raw[p * 2 * I + n]) == dot;
+            (n < I ? lo[n] : hi[n - I]) = dot;
+          }
+          cold_situ_exact(lo.data(), hi.data(), I, beta, lb, a_cpu.data());
+          for (int i = 0; i < I; ++i) same_act = same_act && float(g_act[p * I + i]) == a_cpu[i];
+          // The down GEMM reads the GPU's activation staged in 8 bits, as the CPU path stages its own.
+          std::vector<float> a_gpu(g_act.begin() + ptrdiff_t(p * I), g_act.begin() + ptrdiff_t((p + 1) * I));
+          prepare_cold_q8(a_gpu.data(), aq.data(), I);
+          for (int c = 0; c < H; ++c)
+            same_dn = same_dn && pair_rows[p * H + c] ==
+                                     dn_rs[size_t(e)] * cold_gpu_q8_dot_scalar(FLYX_DT_GGML_NVFP4,
+                                                                               dn_file.data() + (size_t(e) * H + c) * dn_row,
+                                                                               aq.data(), I);
+        }
+        expect_bits("nvfp4 q8 rounds, exact SiTU: fused == situ_rows", g_act, g_act_u);
+        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's GPU order gives the raw gate|up bit for bit\n",
+                    same_gu ? "ok" : "FAIL");
+        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's exact SiTU gives the kernel's activation bit for bit\n",
+                    same_act ? "ok" : "FAIL");
+        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's GPU order gives each pair's down rows bit for bit\n",
+                    same_dn ? "ok" : "FAIL");
+        g_fail += !same_gu + !same_act + !same_dn;
+        for (void* q : {(void*)raw, (void*)act, (void*)act_u, (void*)y}) cudaFree(q);
+      }
     }
     set_moe_vec(false);
     // NVFP4 inputs (option moe_nvfp4=2, sm_120a's FP4 tensor cores): moe_quant_a4 against the host's rounding

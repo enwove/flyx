@@ -43,6 +43,7 @@ int cold_dot_bench(int argc, char** argv) {
     const char* name;
     bool ggml = false;  // expert_cpu_kernels: ggml's Q8_0 inputs and integer dots (cold_ggml_kernel)
     CpuIsa isa = CpuIsa::avx512;
+    bool gpu = false;   // expert_cpu_order=gpu: the GPU's 8-bit groups and the q8 rounds' order (cold_gpu_q8_kernel)
   };
   const Type types[] = {{FLYX_DT_GGML_Q2_K, "Q2_K"},   {FLYX_DT_GGML_Q3_K, "Q3_K"},   {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS"},
                         {FLYX_DT_GGML_Q4_K, "Q4_K"},   {FLYX_DT_GGML_Q6_K, "Q6_K"},   {FLYX_DT_GGML_IQ2_S, "IQ2_S"},
@@ -51,7 +52,10 @@ int cold_dot_bench(int argc, char** argv) {
                         {FLYX_DT_GGML_Q8_0, "Q8_0_ggml", true},
                         {FLYX_DT_GGML_NVFP4, "NVFP4_ggml_avx2", true, CpuIsa::avx2},
                         {FLYX_DT_GGML_Q8_0, "Q8_0_ggml_avx2", true, CpuIsa::avx2},
-                        {FLYX_DT_GGML_NVFP4, "NVFP4_ggml_scalar", true, CpuIsa::scalar}};
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_ggml_scalar", true, CpuIsa::scalar},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_gpu", false, CpuIsa::avx512, true},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_gpu", false, CpuIsa::avx512, true},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_gpu_scalar", false, CpuIsa::scalar, true}};
   std::puts("dtype,threads,activation_rows,columns,projection_rows,compressed_GB_per_s,checksum");
   if (count == 1) {
     // Match the dot pass's expert-sized dispatches and disjoint row shards, but read unencoded words.
@@ -91,9 +95,10 @@ int cold_dot_bench(int argc, char** argv) {
     }
     for (size_t n = 1; n < banks; ++n) std::copy_n(weights.data(), expert, weights.data() + n * expert);
     ExpertKernel shared = nullptr;
-    const auto qdot = type.ggml ? cold_ggml_kernel(type.dtype, cols, type.isa, &shared)
-                                : cold_q8_kernel(type.dtype, type.isa, &shared);
-    if (type.ggml && !qdot) continue;
+    const auto qdot = type.gpu    ? cold_gpu_q8_kernel(type.dtype, cols, type.isa, &shared)
+                      : type.ggml ? cold_ggml_kernel(type.dtype, cols, type.isa, &shared)
+                                  : cold_q8_kernel(type.dtype, type.isa, &shared);
+    if ((type.ggml || type.gpu) && !qdot) continue;
     const auto fdot = type.ggml ? nullptr : cold_float_kernel(type.dtype, cols, type.isa, qdot ? nullptr : &shared);
     const ColdQ8* quant = type.ggml ? g.data() : q.data();
     ActRows x{ids, count, 1, cols, type.dtype, input.data(), quant, 1.f, fdot, qdot};

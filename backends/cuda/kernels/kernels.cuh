@@ -120,6 +120,10 @@ inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
 //                    integer sum a 16-value group, one fused multiply-add a group into a lane, the xor tree), the
 //                    order of llama.cpp's MMVQ on GGML's NVFP4 and one a CPU reproduces with integer SIMD.
 inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 2;
+// The experts' activation in the 8-bit rounds' kernels (KernelOptions::moe_situ, option moe_situ): kSituFast tanhf and
+// __expf; kSituExact situ_exact.h's sequence of rounded binary32 operations, which a CPU reproduces (the CPU path's
+// GPU order, expert_cpu_order=gpu).  Another arithmetic contract, not a tuning.
+inline constexpr int kSituFast = 0, kSituExact = 1;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults
   bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
@@ -186,6 +190,8 @@ struct KernelOptions {
                               // later, where the device fits it); 1: one block a row.  Same bits
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
+  int moe_situ = kSituFast;   // the experts' activation in the 8-bit rounds and passes of 16 rows or fewer
+                              // (moe_situ_exact): tanhf and __expf, or the CPU-reproducible sequence (kSituExact)
   int moe_nvfp4_rounds = kNvfp4RoundsMma;  // NVFP4 experts in rounds and in passes of 16 rows or fewer: which kernels
                               // (kNvfp4Rounds*: moe_nvfp4_rounds_kind); longer prompt passes keep the
                               // tensor cores (moe_nvfp4).  Another arithmetic contract each, not a tuning
@@ -2041,8 +2047,9 @@ struct L2Ranges {
 void l2_warm(const L2Ranges& r, cudaStream_t st);
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L);
+// exact: situ_exact.h's sequence (moe_situ_exact) instead of tanhf and __expf.
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
-               cudaStream_t st);
+               cudaStream_t st, bool exact = false);
 // The staged packed expert dp4a GEMMs' configurations (variants/candidates.toml, moe_dp4a), all with the same bits:
 // output columns a warp (gate/up pairs where the activation is fused) and K/32 units a lane has in flight; columns 0
 // and units 0, the original tiles, which every block type compiles (kMoeDp4aTypes compile the others).  _name:
@@ -2074,6 +2081,10 @@ inline int nvfp4_rounds_of(const KernelOptions& k) { return k.moe_vec ? kNvfp4Ro
 // moe_nvfp4_vec: whether that is the vector kernels, whose order a CPU can reproduce.
 int moe_nvfp4_rounds_kind(const Launch& L, int rows);
 bool moe_nvfp4_vec(const Launch& L, int rows);
+// Whether a call of `rows` rows over W computes the activation as situ_exact.h does: option moe_situ=exact, W's rounds
+// on 8-bit inputs (GGML blocks, NVFP4 under moe_nvfp4_rounds=q8), in a round (Launch::round_rows) or a pass of 16 rows
+// or fewer, the rows the CPU path computes too; situ_rows takes it for the unfused rows of such a call.
+bool moe_situ_exact(const Launch& L, int rows, const ExpertMat& W);
 // An NVFP4 ExpertMat as the packed 8-bit block type the q8 rounds take (FLYX_DT_GGML_NVFP4: its Q plane the payload,
 // its S plane the scales, two e4m3 bytes a 32-value block, its gains): what moe_bank_gate_up and moe_bank_down run
 // in a call moe_nvfp4_rounds_kind gives kNvfp4RoundsQ8.  Other mats unchanged.
@@ -2184,6 +2195,7 @@ struct HybridFinish {
   const float* RS = nullptr;
   int N = 0, I = 0, K = 0, top_k = 0;
   float situ_beta = 0.f, situ_linear_beta = 0.f;
+  bool exact_situ = false;       // the 8-bit types' activation as the round's GEMM computes it (moe_situ_exact)
   float* out = nullptr;          // as the gate|up GEMM writes: fused moe_act (or act_bf16), else the raw rows
   int ld_out = 0;
   bf16* act_bf16 = nullptr;

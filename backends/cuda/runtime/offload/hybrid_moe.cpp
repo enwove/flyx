@@ -65,7 +65,8 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
       first += n;
     }
     if (!down && !fused)
-      situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st);
+      situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st,
+                moe_situ_exact(L, ps.rows, f.gate_up));
   }
   moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st);
 }
@@ -141,7 +142,9 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
         if (!mapped_chunk) moe_resident_ids(ids, ws.resident_ids, rows * K, f.gate_up.n_experts, L.st);
         moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
                     fused ? b.moe_act : b.moe_gu, fused ? I : 2 * I, sc, L);
-        if (!fused) situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, rows * K, L.st);
+        if (!fused)
+          situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, rows * K, L.st,
+                    moe_situ_exact(L, ps.rows, f.gate_up));
         // One down projection per pair. The scratch holds chunk_rows * max_top_k pairs and all their input rows.
         MoeScratch pairs{};
         if (sc) {

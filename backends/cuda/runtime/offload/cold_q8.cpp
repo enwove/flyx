@@ -5,6 +5,7 @@
 // functions define the bits; the AVX2 and AVX-512 kernels compute the same operations in the same order, for any
 // number of input rows sharing a weight row's decode (docs/design/numerics.md, cold_expert_dot).
 #include "backends/cuda/runtime/offload/expert_store.h"
+#include "backends/cuda/kernels/common/situ_exact.h"
 #include "ops/dtype/ref.h"
 
 #include <algorithm>
@@ -137,6 +138,52 @@ void scalar_tile(const uint8_t* row, const ColdQ8* const* in, int cols, float* o
   for (int r = 0; r < M; ++r) out[r] = Dot(row, in[r], cols);
 }
 
+// ---- The GPU's q8 rounds' order (expert_cpu_order=gpu) ------------------------------------------------------------
+// The inputs are the GPU's 8-bit groups (prepare_cold_q8: d = m / 127, q = the nearest integer of value / d); lane u %
+// 32 of a warp's 32 adds unit u's (32 values') exact integer sums in ascending K, NVFP4 as its two 16-value groups'
+// fmaf(float(sum), d * (e4m3 / 2), lane) low group first, Q8_0 as one fmaf(float(sum), d * weight d, lane); then the
+// lanes by xor 1, 2, 4, 8, 16, each lane adding its partner to itself: moe_dp4a_tile's operations (moe_blocks_nvfp4.cu,
+// the Q8_0 block type), on the file's blocks.
+float tree32(const float* l) {
+  float v[32];
+  std::copy(l, l + 32, v);
+  for (int o = 1; o < 32; o <<= 1) {
+    float t[32];
+    for (int s = 0; s < 32; ++s) t[s] = v[s] + v[s ^ o];
+    std::copy(t, t + 32, v);
+  }
+  return v[0];
+}
+
+// Unit u of an NVFP4 row: groups 2 (u % 2) and 2 (u % 2) + 1 of block u / 2.
+void nvfp4_gpu_unit(const uint8_t* row, const ColdQ8& in, int u, float& lane) {
+  const uint8_t* block = row + size_t(u / 2) * 36;
+  for (int h = 0; h < 2; ++h) {
+    const int g = 2 * (u % 2) + h;
+    int sum = 0;
+    for (int j = 0; j < 16; ++j) sum += kvalues_mxfp4[nvfp4_code(block + 4, g, j)] * in.q[16 * h + j];
+    lane = std::fma(float(sum), in.d * kHalfE4m3[block[g]], lane);
+  }
+}
+void q8_0_gpu_unit(const uint8_t* row, const ColdQ8& in, int u, float& lane) {
+  const uint8_t* block = row + size_t(u) * 34;
+  uint16_t bits;
+  std::memcpy(&bits, block, 2);
+  const auto* w = reinterpret_cast<const int8_t*>(block + 2);
+  int sum = 0;
+  for (int i = 0; i < 32; ++i) sum += int(w[i]) * in.q[i];
+  lane = std::fma(float(sum), in.d * cold_half_values()[bits], lane);
+}
+template <bool Nv>
+float gpu_scalar(const uint8_t* row, const ColdQ8* x, int cols) {
+  float lane[32] = {};
+  for (int u = 0; u < cols / 32; ++u) {
+    if constexpr (Nv) nvfp4_gpu_unit(row, x[u], u, lane[u % 32]);
+    else q8_0_gpu_unit(row, x[u], u, lane[u % 32]);
+  }
+  return tree32(lane);
+}
+
 #ifdef FLYX_Q8_X86
 FLYX_Q8_AVX2 void quantize_avx2(const float* x, ColdQ8* out, int groups) {
   const float* half = cold_half_values();
@@ -228,6 +275,87 @@ FLYX_Q8_AVX2 void q8_0_avx2(const uint8_t* row, const ColdQ8* const* in, int col
   for (int r = 0; r < M; ++r) acc[r] = _mm256_setzero_ps();
   for (int b = 0; b < cols / 32; ++b) q8_0_block_avx2<M>(row + size_t(b) * 34, in, b, half, acc);
   for (int r = 0; r < M; ++r) out[r] = tree8_avx2(acc[r]);
+}
+
+// The GPU order on AVX2 (AVX-512 hosts too): spans of eight units, lanes 8 (span % 4) .. + 7 of the 32; a unit's codes
+// as signed bytes (NVFP4 through the pshufb table, groups in value order), |code| x (input with the code's sign) on
+// vpmaddubsw (NVFP4 at most 12 x 127, Q8_0 128 x 127 a product: no pair saturates), each group's sum by a tree of
+// horizontal adds (exact), then each lane's fused multiply-adds as the scalar form orders them; the last units past
+// whole spans by the scalar form, which ends their lanes.  M input rows share a span's decode.
+template <bool Nv, int M>
+FLYX_Q8_AVX2 void gpu_avx2(const uint8_t* row, const ColdQ8* const* in, int cols, float* out) {
+  const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4)));
+  const __m128i nibble = _mm_set1_epi8(15);
+  const __m256i ones = _mm256_set1_epi16(1);
+  const float* half = cold_half_values();
+  const int units = cols / 32, spans = units / 8;
+  __m256 acc[M][4];
+  for (int r = 0; r < M; ++r)
+    for (auto& a : acc[r]) a = _mm256_setzero_ps();
+  for (int s = 0; s < spans; ++s) {
+    __m256i w[8], mag[8];
+    alignas(32) float f0[8], f1[8];
+    for (int g = 0; g < 8; ++g) {
+      const int u = 8 * s + g;
+      if constexpr (Nv) {
+        const uint8_t* block = row + size_t(u / 2) * 36;
+        const int h = u % 2;
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 4 + 16 * h));
+        const __m128i lo = _mm_and_si128(v, nibble), hi = _mm_and_si128(_mm_srli_epi16(v, 4), nibble);
+        // Group 2h's values 0..15 (bytes 0..7, low nibbles then high), then group 2h + 1's.
+        w[g] = _mm256_shuffle_epi8(table, _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi)));
+        f0[g] = kHalfE4m3[block[2 * h]];
+        f1[g] = kHalfE4m3[block[2 * h + 1]];
+      } else {
+        const uint8_t* block = row + size_t(u) * 34;
+        uint16_t bits;
+        std::memcpy(&bits, block, 2);
+        w[g] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 2));
+        f0[g] = half[bits];
+      }
+      mag[g] = _mm256_abs_epi8(w[g]);  // Q8_0's -128 reads as 128 unsigned: exact
+    }
+    const __m256 v0 = _mm256_load_ps(f0);
+    for (int r = 0; r < M; ++r) {
+      const ColdQ8* x = in[r] + 8 * s;
+      __m256i part[8];
+      alignas(32) float d[8];
+      for (int g = 0; g < 8; ++g) {
+        const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[g].q));
+        part[g] = _mm256_madd_epi16(_mm256_maddubs_epi16(mag[g], _mm256_sign_epi8(q, w[g])), ones);
+        d[g] = x[g].d;
+      }
+      // [g0..g3 low groups | g0..g3 high groups], and g4..g7's.
+      const __m256i a = _mm256_hadd_epi32(_mm256_hadd_epi32(part[0], part[1]), _mm256_hadd_epi32(part[2], part[3]));
+      const __m256i c = _mm256_hadd_epi32(_mm256_hadd_epi32(part[4], part[5]), _mm256_hadd_epi32(part[6], part[7]));
+      const __m256i lo = _mm256_permute2x128_si256(a, c, 0x20), hi = _mm256_permute2x128_si256(a, c, 0x31);
+      const __m256 dv = _mm256_load_ps(d);
+      __m256& lane = acc[r][s % 4];
+      if constexpr (Nv) {
+        lane = _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo), _mm256_mul_ps(dv, v0), lane);
+        lane = _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi), _mm256_mul_ps(dv, _mm256_load_ps(f1)), lane);
+      } else {
+        lane = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(lo, hi)), _mm256_mul_ps(dv, v0), lane);
+      }
+    }
+  }
+  for (int r = 0; r < M; ++r) {
+    alignas(32) float lane[32];
+    for (int q = 0; q < 4; ++q) _mm256_store_ps(lane + 8 * q, acc[r][q]);
+    for (int u = 8 * spans; u < units; ++u) {
+      if constexpr (Nv) nvfp4_gpu_unit(row, in[r][u], u, lane[u % 32]);
+      else q8_0_gpu_unit(row, in[r][u], u, lane[u % 32]);
+    }
+    out[r] = tree32(lane);
+  }
+}
+template <int M>
+void nvfp4_gpu_avx2(const uint8_t* w, const ColdQ8* const* x, int k, float* o) {
+  gpu_avx2<true, M>(w, x, k, o);
+}
+template <int M>
+void q8_0_gpu_avx2(const uint8_t* w, const ColdQ8* const* x, int k, float* o) {
+  gpu_avx2<false, M>(w, x, k, o);
 }
 
 FLYX_Q8_IN512 float tree16_512(__m512 v) {
@@ -339,8 +467,16 @@ template <int M> void nvfp4_scalar_tile(const uint8_t* w, const ColdQ8* const* x
 template <int M> void q8_0_scalar_tile(const uint8_t* w, const ColdQ8* const* x, int k, float* o) {
   scalar_tile<q8_0_q8_0_scalar, M>(w, x, k, o);
 }
+template <int M> void nvfp4_gpu_scalar_tile(const uint8_t* w, const ColdQ8* const* x, int k, float* o) {
+  scalar_tile<gpu_scalar<true>, M>(w, x, k, o);
+}
+template <int M> void q8_0_gpu_scalar_tile(const uint8_t* w, const ColdQ8* const* x, int k, float* o) {
+  scalar_tile<gpu_scalar<false>, M>(w, x, k, o);
+}
 FLYX_Q8_TILES(NvfpScalarTiles, nvfp4_scalar_tile)
 FLYX_Q8_TILES(Q80ScalarTiles, q8_0_scalar_tile)
+FLYX_Q8_TILES(NvfpGpuScalarTiles, nvfp4_gpu_scalar_tile)
+FLYX_Q8_TILES(Q80GpuScalarTiles, q8_0_gpu_scalar_tile)
 #ifdef FLYX_Q8_X86
 FLYX_Q8_TILES(NvfpAvx2Tiles, nvfp4_avx2)
 FLYX_Q8_TILES(NvfpBwTiles, nvfp4_512)
@@ -348,6 +484,8 @@ FLYX_Q8_TILES(NvfpVnniTiles, nvfp4_vnni)
 FLYX_Q8_TILES(Q80Avx2Tiles, q8_0_avx2)
 FLYX_Q8_TILES(Q80BwTiles, q8_0_512)
 FLYX_Q8_TILES(Q80VnniTiles, q8_0_vnni)
+FLYX_Q8_TILES(NvfpGpuAvx2Tiles, nvfp4_gpu_avx2)
+FLYX_Q8_TILES(Q80GpuAvx2Tiles, q8_0_gpu_avx2)
 #endif
 #undef FLYX_Q8_TILES
 
@@ -378,6 +516,8 @@ void project_tiles(const uint8_t* weights, size_t stride, int begin, int end, co
 
 constexpr auto kNvfpScalar = tiles<NvfpScalarTiles>();
 constexpr auto kQ80Scalar = tiles<Q80ScalarTiles>();
+constexpr auto kNvfpGpuScalar = tiles<NvfpGpuScalarTiles>();
+constexpr auto kQ80GpuScalar = tiles<Q80GpuScalarTiles>();
 #ifdef FLYX_Q8_X86
 constexpr auto kNvfpAvx2 = tiles<NvfpAvx2Tiles>();
 constexpr auto kNvfpBw = tiles<NvfpBwTiles>();
@@ -385,6 +525,8 @@ constexpr auto kNvfpVnni = tiles<NvfpVnniTiles>();
 constexpr auto kQ80Avx2 = tiles<Q80Avx2Tiles>();
 constexpr auto kQ80Bw = tiles<Q80BwTiles>();
 constexpr auto kQ80Vnni = tiles<Q80VnniTiles>();
+constexpr auto kNvfpGpuAvx2 = tiles<NvfpGpuAvx2Tiles>();
+constexpr auto kQ80GpuAvx2 = tiles<Q80GpuAvx2Tiles>();
 #endif
 
 template <const std::array<Tile, kMaxTile>& T>
@@ -421,5 +563,24 @@ QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* share
 #endif
   (void)limit;
   return nv ? pick<kNvfpScalar>(shared) : pick<kQ80Scalar>(shared);
+}
+
+float cold_gpu_q8_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols) {
+  return dtype == FLYX_DT_GGML_NVFP4 ? gpu_scalar<true>(row, x, cols) : gpu_scalar<false>(row, x, cols);
+}
+
+QuantDot cold_gpu_q8_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared) {
+  if (shared) *shared = nullptr;
+  const bool nv = dtype == FLYX_DT_GGML_NVFP4;
+  if (!(nv && cols % 64 == 0) && !(dtype == FLYX_DT_GGML_Q8_0 && cols % 32 == 0)) return nullptr;
+#ifdef FLYX_Q8_X86
+  if (limit >= CpuIsa::avx2 && cold_cpu().avx2) return nv ? pick<kNvfpGpuAvx2>(shared) : pick<kQ80GpuAvx2>(shared);
+#endif
+  (void)limit;
+  return nv ? pick<kNvfpGpuScalar>(shared) : pick<kQ80GpuScalar>(shared);
+}
+
+void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out) {
+  for (int i = 0; i < n; ++i) out[i] = situ_exact::situ(gate[i], up[i], beta, linear_beta);
 }
 }  // namespace flyx::cuda

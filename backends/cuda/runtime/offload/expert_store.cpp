@@ -98,9 +98,18 @@ void project_rows(const uint8_t* weights, size_t stride, int begin, int end, con
 }
 }  // namespace
 
-void ColdMatrix::resolve(int simd, bool integer, bool fast) {
+void ColdMatrix::resolve(int simd, bool integer, bool fast, bool gpu, bool exact) {
   max_isa = cpu_isa_limit(simd);
   shared_kernel = nullptr;
+  exact_situ = exact;
+  // The GPU's q8 order (expert_cpu_order=gpu): GGUF NVFP4, and Q8_0 on 8-bit inputs, on the GPU's 8-bit groups.
+  gpu_order = gpu && (nvfp4 || q8) && (quant_dot = cold_gpu_q8_kernel(dtype, cols, max_isa, &shared_kernel));
+  if (gpu_order) {
+    ggml = false;
+    float_dot = nullptr;
+    kernel = project_rows<Inputs::quant>;
+    return;
+  }
   // llama.cpp's CPU arithmetic for GGUF NVFP4, and for Q8_0 where the GPU too takes 8-bit inputs (not under
   // --activations exact): Basalt's, the CPU path's own contract (placement-dependent output).
   ggml = fast && (nvfp4 || q8) && (quant_dot = cold_ggml_kernel(dtype, cols, max_isa, &shared_kernel));
@@ -144,7 +153,9 @@ void ColdMatrix::project_columns(const Groups& groups, int group, int j0, int j1
         if (gate) project_tile(w, stride, width + j, width + stop, x, hi, tile);
         for (int r = 0; r < count; ++r) {
           const size_t at = size_t(x.slots[r]) * width + j;
-          if (gate) {
+          if (gate && exact_situ) {
+            cold_situ_exact(lo + r * tile, hi + r * tile, stop - j, beta, linear_beta, output + at);
+          } else if (gate) {
             for (int c = 0; c < stop - j; ++c) {
               const float a = lo[r * tile + c], b = hi[r * tile + c];
               output[at + c] = float(beta > 0 ? ops::situ(a, b, beta, linear_beta) : ops::silu(a) * b);
