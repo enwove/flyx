@@ -61,6 +61,19 @@ int main() {
     o.observe_prompt(std::vector<uint32_t>{0, 40, 0}, heat, false);
     test::check(o.scores == std::vector<uint64_t>{7, 47, 20}, "recent demand decays and verify routes contribute");
   }
+  // A layer's rows with a host expert (top-4 routes, each on one as often as the host's share of the layer's routes),
+  // and the gather they decide: an 87% hit rate still has 43% of its rows read the host, which gathers (the model-wide
+  // test against half the rows had turned it off), and 5% of the routes on the host, 19% of the rows, does not.
+  {
+    auto same = [](double a, double b) { return std::fabs(a - b) < 1e-9; };
+    const double hits87 = cuda::host_row_share(100, 13, 4), few = cuda::host_row_share(100, 5, 4);
+    test::check(cuda::host_row_share(100, 0, 4) == 0 && cuda::host_row_share(100, 100, 4) == 1 &&
+                    cuda::host_row_share(0, 0, 4) == 0 && cuda::host_row_share(100, 150, 4) == 1 &&
+                    same(cuda::host_row_share(128, 57, 4), 1 - std::pow(71.0 / 128, 4)) &&
+                    same(hits87, 1 - std::pow(0.87, 4)) && hits87 >= cuda::kGatherRowShare && hits87 < 0.5 &&
+                    few < cuda::kGatherRowShare,
+                "the share of a layer's rows with a host expert, and the gather it decides");
+  }
   // The trained row binds to a physical router and expert dimension across quantizations.
   {
     constexpr uint64_t router = 0x8ea2955866f6a8f5ull;

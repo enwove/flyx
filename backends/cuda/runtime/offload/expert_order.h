@@ -2,12 +2,22 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <numeric>
 #include <span>
 #include <vector>
 
 namespace flyx::cuda {
+
+// The share of a layer's rows with at least one of their `top_k` routes on a host expert, each route on one as often as
+// `host_routes` of `routes`: what gathering a round's host experts pays for (ExpertAddressSpace::select_gather).
+inline double host_row_share(double routes, double host_routes, int top_k) {
+  if (routes <= 0 || top_k <= 0) return 0;
+  return 1 - std::pow(1 - std::clamp(host_routes / routes, 0.0, 1.0), top_k);
+}
+// A layer's multirow rounds gather its host experts from this share of its rows with one.
+constexpr double kGatherRowShare = 0.2;
 
 struct ExpertOrder {
   explicit ExpertOrder(size_t n) : slot(n), id(n), scores(n), counts(n) {

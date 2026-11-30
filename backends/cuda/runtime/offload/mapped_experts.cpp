@@ -304,17 +304,35 @@ void ExpertAddressSpace::select_gather() {
       }
       for (int wide = 0; wide < 2; ++wide) kept += h.hybrid[wide].load(), ++classes;
     }
-    if (observed_rows_) {
-      h.gather = 2 * observed_remote_rows_ >= observed_rows_;
-      continue;
+    // Each layer gathers from its own share of rows with a host expert (kGatherRowShare): its recent decode rows where it
+    // has some, else its routing scores.  One model-wide share against half the rows turned gathering off in every
+    // layer once a well-placed profile brought it under, though rows still read host experts 40 to 50% of the time:
+    // a server's next new session then decoded at half speed (IQ3_XXS at 71 of 128, 48.1 -> 20.1 tok/s; RTX 5070 Ti,
+    // PCIe 5.0 x16, Core Ultra 7 265F).  On multi-session servers with an empty profile (RTX 5070 Ti, PCIe 5.0 x16, Core
+    // Ultra 7 265K), against that rule, always and never: Q2_K_XL 96 141.3 tok/s (126.1, 141.8, 122.1), Q2_K_XL 112
+    // 166.3 (158.0, 150.8, 161.3: some layers gather, others not), IQ3_XXS 71 101.5 (101.5, 100.0, 55.9); from 30%
+    // of the rows IQ3_XXS fell to 97.4.
+    double share;
+    if (h.observed_rows > 0) {
+      share = h.observed_host_rows / h.observed_rows;
+    } else {
+      uint64_t total = 0, cold = 0;
+      for (size_t i = 0; i < h.order.scores.size(); ++i) {
+        total += h.order.scores[i];
+        if (!resident(pair, h.order.slot[i])) cold += h.order.scores[i];
+      }
+      if (!total) continue;
+      share = host_row_share(double(total), double(cold), h.top_k);
     }
-    uint64_t total = 0, cold = 0;
-    for (size_t i = 0; i < h.order.scores.size(); ++i) {
-      total += h.order.scores[i];
-      if (!resident(pair, h.order.slot[i])) cold += h.order.scores[i];
-    }
-    // Gather repeated reads when at least one routed expert per row is expected to use the host.
-    if (total) h.gather = double(cold) * h.top_k >= double(total);
+    h.gather = share >= kGatherRowShare;
+  }
+  if (verbose_) {
+    int on = 0;
+    for (auto& [_, h] : histograms_) on += h.gather.load();
+    if (on != gathering_)
+      std::fprintf(stderr, "flyx-cuda: verification rounds gather host experts in %d of %zu layers\n", on,
+                   histograms_.size());
+    gathering_ = on;
   }
   if (verbose_ && classes && kept != hybrid_kept_)
     std::fprintf(stderr, "flyx-cuda: hybrid cold experts: rounds with the hybrid's kernels in %d of %d layer row "
@@ -375,8 +393,13 @@ void ExpertAddressSpace::observe(bool between_requests) {
       // The histogram contains marginal slot frequencies. Estimate the chance that at least
       // one of the row's K slots is remote, using the placement that actually served the round.
       const double rows = double(count) / h.top_k;
+      const double host_rows = rows * host_row_share(double(count), double(cold), h.top_k);
       sampled_rows += rows;
-      remote_rows += rows * (1 - std::pow(double(count - cold) / count, h.top_k));
+      remote_rows += host_rows;
+      if (user_started_ || !warm_start_) {
+        h.observed_rows = 0.5 * h.observed_rows + rows;
+        h.observed_host_rows = 0.5 * h.observed_host_rows + host_rows;
+      }
     }
   }
   CK(cudaStreamSynchronize(nullptr));  // the last histogram reset precedes the next nonblocking reader stream

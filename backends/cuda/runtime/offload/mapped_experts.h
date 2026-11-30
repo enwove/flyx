@@ -118,6 +118,8 @@ private:
     size_t desired = 0;
     std::atomic<bool> gather{false};
     int top_k = 0;
+    // The layer's recent decode rows and those of them with a host expert (halved as new ones come), for its gather.
+    double observed_rows = 0, observed_host_rows = 0;
     uint8_t* resident = nullptr;  // resident() by physical slot on the device, for the round gathers
     uint8_t* cpu_ok = nullptr;    // cpu_readable() by physical slot on the device (hybrid layers)
     // The hybrid's kernels in rounds of fewer than kHybridTakeWideRows rows and of more (select_gather), and a layer of
@@ -180,5 +182,6 @@ private:
   void refresh_scale_copies() noexcept;
   int hybrid_K_ = 0, hybrid_N_ = 0;
   int hybrid_kept_ = -1;  // the row classes with the hybrid's kernels at the last placement, for the verbose report
+  int gathering_ = -1;    // the layers whose multirow rounds gather, at the last choice, for the verbose report
 };
 } // namespace flyx::cuda
