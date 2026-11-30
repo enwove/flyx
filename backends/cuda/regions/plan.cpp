@@ -376,7 +376,6 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   }
   if (ps.audit) {
     // Keep the sampled visit's transfers with the consumer. Ordinary launches retain their staged overlap.
-    ps.audit->mark(s);
     s->stage_begin({}, ps.v.L.st);
   } else {
     s->stage_begin(std::move(staged), ps.v.L.st);
@@ -385,27 +384,17 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   res_state.x_cur = ps.v.b.x;
   Pass cur = ps;
   cur.res = &res_state;
-  auto interval = FLYX_BUS_OTHER;
+  const auto visits = ps.audit ? ps.audit->visits(ps, begin, end) : std::vector<BusBill::Visit>{};
+  auto next = visits.begin();
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
-    if (ps.audit) {
-      auto kind = FLYX_BUS_OTHER;
-      if (nd.kind == FLYX_NODE_RUN && blk) {
-        const auto* a = std::get_if<AttnBlock>(blk);
-        const auto* r = std::get_if<RelAttnBlock>(blk);
-        const auto* f = std::get_if<MoeBlock>(blk);
-        if (s->m->offload && s->m->offload->wraps_node(size_t(nd.block))) kind = FLYX_BUS_STAGING;
-        else if (f && (f->mapped || f->cold_gu)) kind = FLYX_BUS_COLD_EXPERTS;
-        else if (a || r) {
-          const auto& kb = s->kv.at(size_t(a ? a->kv : r->kv));
-          if (kb.copy_hosted && ps.reads_copy(kb)) {
-            kind = FLYX_BUS_HOSTED_COPIES;
-          } else if (kb.vk && s->position > kb.device_positions) kind = FLYX_BUS_EXACT_HOST_ROWS;
-        }
+    if (ps.audit && next != visits.end()) {
+      if (i == next->end) {
+        ps.audit->charge(s, next->kind, next->represents);
+        ++next;
       }
-      if (kind != interval) ps.audit->charge(s, interval);
-      interval = kind;
+      if (next != visits.end() && i == next->begin) ps.audit->mark(s);
     }
     const bool takes_pending =
         nd.kind == FLYX_NODE_RUN && blk &&
@@ -438,7 +427,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   flush_pending_post_conv(cur, true);
   s->stage_end(ps.v.L.st);
-  if (ps.audit) ps.audit->charge(s, interval);
+  if (next != visits.end()) ps.audit->charge(s, next->kind, next->represents);
   if (!prof) return;
   CK(cudaEventSynchronize(s->prof_ev[nn]));
   const std::string phase = ps.round ? "round " + std::to_string(ps.width()) + ": " : "prefill: ";

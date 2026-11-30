@@ -191,13 +191,17 @@ ojson snapshot_json(const Server& s, int recent) {
     ojson per_round = ojson::object(), estimated = ojson::object();
     for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
       if (i == FLYX_BUS_MAINTENANCE) continue;
-      per_round[names[i]] = interval(bill.classes[i], bill.samples);
+      auto v = interval(bill.classes[i], bill.samples);
+      v["observed_visits"] = bill.observed_visits[i];
+      v["represented_visits"] = bill.represented_visits[i];
+      v["observed"] = interval(bill.observed[i], 1);
+      per_round[names[i]] = std::move(v);
       estimated[names[i]] = {{"rx_bytes", known(bill.estimated_rx_per_round[i])},
                              {"tx_bytes", known(bill.estimated_tx_per_round[i])}};
     }
     constexpr const char* paths[] = {"resident", "sm_mapped", "sm_mapped", "cpu"};
     device["bus_bill"] = {{"rounds", bill.rounds}, {"committed_tokens", bill.tokens}, {"sampled_rounds", bill.samples},
-      {"decode", interval(bill.decode, 1)}, {"per_sampled_round", per_round}, {"estimated_bytes_per_round", estimated},
+      {"decode", interval(bill.decode, 1)}, {"reference_rounds", bill.reference_rounds}, {"reference", interval(bill.reference, 1)}, {"per_sampled_round", per_round}, {"estimated_bytes_per_round", estimated},
       {"hosted_scan_payload_bytes", bill.hosted_scan_payload_bytes}, {"exact_scan_payload_bytes", bill.exact_scan_payload_bytes},
       {"maintenance", interval(bill.classes[FLYX_BUS_MAINTENANCE], 1)}, {"overlapping_requests", bool(bill.shared_device)},
       {"hosted_copy_count", bill.hosted_copies}, {"max_scanned_prefix", bill.scanned_prefix},

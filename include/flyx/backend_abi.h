@@ -1019,6 +1019,8 @@ typedef struct {
   int32_t hosted_copies, scanned_prefix;
   uint32_t present, counters_valid, shared_device, path;
   uint64_t epoch;
+  uint64_t reference_rounds, observed_visits[FLYX_BUS_CLASSES], represented_visits[FLYX_BUS_CLASSES];
+  flyx_bus_interval reference, observed[FLYX_BUS_CLASSES];
 } flyx_bus_bill;
 
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */

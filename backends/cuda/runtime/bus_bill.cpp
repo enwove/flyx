@@ -145,6 +145,13 @@ void BusBill::submitted(const Pass& ps) {
 
 void BusBill::committed(int position, int tokens) {
   ++bill_.rounds;
+  // Sample four consecutive completion intervals, then hold four out. The estimates
+  // predict the separately measured full decode window, including the held-out rounds.
+  if (bill_.rounds % 8 == 2) reference_ = read();
+  if (bill_.rounds % 8 == 6) {
+    add(bill_.reference, reference_, read());
+    bill_.reference_rounds += 4;
+  }
   bill_.tokens += tokens;
   if (pending_.empty()) return;
   const auto& g = *pending_.front();
@@ -155,6 +162,44 @@ void BusBill::committed(int position, int tokens) {
   for (auto [device_rows, row_bytes] : g.exact_rows)
     bill_.exact_scan_payload_bytes += row_bytes * std::max(0, prefix - device_rows);
 }
+std::vector<BusBill::Visit> BusBill::visits(const Pass& ps, size_t begin, size_t end) const {
+  auto classify = [&](size_t i) {
+    const auto& node = ps.p->nodes[i];
+    const auto* block = ps.p->block[i];
+    if (node.kind != FLYX_NODE_RUN || !block) return FLYX_BUS_OTHER;
+    if (ps.s->m->offload && ps.s->m->offload->wraps_node(size_t(node.block))) return FLYX_BUS_STAGING;
+    if (const auto* m = std::get_if<MoeBlock>(block); m && (m->mapped || m->cold_gu)) return FLYX_BUS_COLD_EXPERTS;
+    const auto* a = std::get_if<AttnBlock>(block);
+    const auto* r = std::get_if<RelAttnBlock>(block);
+    if (a || r) {
+      const auto& kv = ps.s->kv.at(size_t(a ? a->kv : r->kv));
+      if (kv.copy_hosted && ps.reads_copy(kv)) return FLYX_BUS_HOSTED_COPIES;
+      if (kv.vk && ps.reads_cache(kv) && ps.s->position > kv.device_positions) return FLYX_BUS_EXACT_HOST_ROWS;
+    }
+    return FLYX_BUS_OTHER;
+  };
+  std::vector<Visit> groups;
+  int counts[FLYX_BUS_CLASSES]{}, seen[FLYX_BUS_CLASSES]{};
+  for (size_t at = begin; at < end; ++at) {
+    auto kind = classify(at);
+    if (!groups.empty() && kind == groups.back().kind) groups.back().end = at + 1;
+    else {
+      groups.push_back({at, at + 1, kind, 1});
+      ++counts[kind];
+    }
+  }
+  // One visit represents each block of up to sixteen visits of its class. Rotate
+  // the representative on subsequent audits. At stride one, measure every visit.
+  const int block_size = interval_ == 1 ? 1 : 16;
+  std::vector<Visit> selected;
+  for (auto g : groups) {
+    const int ordinal = seen[g.kind]++;
+    const int first = ordinal / block_size * block_size;
+    g.represents = std::min(block_size, counts[g.kind] - first);
+    if (ordinal - first == int((g.represents / 2 + bill_.samples - 1) % g.represents)) selected.push_back(g);
+  }
+  return selected;
+}
 void BusBill::mark(flyx_seq* s) {
   fence(s);
   phase_ = read();
@@ -164,10 +209,17 @@ void BusBill::add(flyx_bus_interval& interval, const Stamp& first, const Stamp& 
   interval.rx_bytes += last.bytes[0] - first.bytes[0];
   interval.tx_bytes += last.bytes[1] - first.bytes[1];
 }
-void BusBill::charge(flyx_seq* s, flyx_bus_class kind) {
+void BusBill::charge(flyx_seq* s, flyx_bus_class kind, int represents) {
   fence(s);
   const Stamp stamp = read();
-  add(bill_.classes[kind], phase_, stamp);
+  flyx_bus_interval v{};
+  add(v, phase_, stamp);
+  add(bill_.observed[kind], phase_, stamp);
+  ++bill_.observed_visits[kind];
+  bill_.represented_visits[kind] += represents;
+  bill_.classes[kind].rx_bytes += v.rx_bytes * represents;
+  bill_.classes[kind].tx_bytes += v.tx_bytes * represents;
+  bill_.classes[kind].seconds += v.seconds * represents;
   phase_ = stamp;
 }
 void BusBill::end_decode() {
@@ -183,19 +235,19 @@ void BusBill::publish(bool verbose) {
   bill_.shared_device = generation_ != overlap;
   bill_.counters_valid = valid_;
   // A sparsely sampled round is useful for the relative contributions of its regions. Its
-  // absolute size changes with routing and width. Scale each direction independently to the
-  // total measured over every launch, keeping the raw samples available for holdout checks.
+  // absolute size changes with routing and width. Calibrate each direction on interleaved
+  // completion windows. Neither the full decode total nor its held-out half enters the estimate.
   uint64_t rx = 0, tx = 0;
   for (int i = 0; i < FLYX_BUS_CLASSES; ++i) if (i != FLYX_BUS_MAINTENANCE) {
     rx += bill_.classes[i].rx_bytes;
     tx += bill_.classes[i].tx_bytes;
   }
-  const bool qualified = bill_.counters_valid && !bill_.shared_device && bill_.rounds && bill_.samples;
+  const bool qualified = bill_.counters_valid && !bill_.shared_device && bill_.reference_rounds && bill_.samples;
   for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
     const auto& v = bill_.classes[i];
     const bool decode = i != FLYX_BUS_MAINTENANCE && qualified;
-    bill_.estimated_rx_per_round[i] = decode && rx ? double(v.rx_bytes) / rx * bill_.decode.rx_bytes / bill_.rounds : -1;
-    bill_.estimated_tx_per_round[i] = decode && tx ? double(v.tx_bytes) / tx * bill_.decode.tx_bytes / bill_.rounds : -1;
+    bill_.estimated_rx_per_round[i] = decode && rx ? double(v.rx_bytes) / rx * bill_.reference.rx_bytes / bill_.reference_rounds : -1;
+    bill_.estimated_tx_per_round[i] = decode && tx ? double(v.tx_bytes) / tx * bill_.reference.tx_bytes / bill_.reference_rounds : -1;
   }
   latest = bill_;
   latest_owner = owner_;
@@ -208,14 +260,18 @@ void BusBill::publish(bool verbose) {
                bill_.counters_valid, bill_.shared_device, bill_.tokens ? 1000 * bill_.process_cpu_seconds / bill_.tokens : 0,
                bill_.hosted_copies, bill_.scanned_prefix, (unsigned long long)bill_.hosted_scan_payload_bytes,
                (unsigned long long)bill_.exact_scan_payload_bytes, paths[bill_.path], (unsigned long long)bill_.epoch);
+  std::fprintf(stderr, "flyx-cuda: bus bill reference_rounds=%llu reference_RX=%llu reference_TX=%llu\n",
+               (unsigned long long)bill_.reference_rounds, (unsigned long long)bill_.reference.rx_bytes,
+               (unsigned long long)bill_.reference.tx_bytes);
   const double start = std::chrono::duration<double>(decode_.time.time_since_epoch()).count();
   std::fprintf(stderr, "flyx-cuda: bus bill decode_steady_s=[%.9f,%.9f]\n", start, start + bill_.decode.seconds);
   constexpr const char* names[] = {"cold_experts","hosted_copies","exact_host_rows","staging","maintenance","other"};
   for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
     const auto& c = bill_.classes[i];
-    std::fprintf(stderr, "flyx-cuda: bus bill %s RX=%llu TX=%llu seconds=%.7f estimated_RX/round=%.1f estimated_TX/round=%.1f\n", names[i],
+    std::fprintf(stderr, "flyx-cuda: bus bill %s RX=%llu TX=%llu seconds=%.7f estimated_RX/round=%.1f estimated_TX/round=%.1f observed_visits=%llu represented_visits=%llu\n", names[i],
                  (unsigned long long)c.rx_bytes, (unsigned long long)c.tx_bytes, c.seconds,
-                 bill_.estimated_rx_per_round[i], bill_.estimated_tx_per_round[i]);
+                 bill_.estimated_rx_per_round[i], bill_.estimated_tx_per_round[i], (unsigned long long)bill_.observed_visits[i],
+                 (unsigned long long)bill_.represented_visits[i]);
   }
 }
 }  // namespace flyx::cuda

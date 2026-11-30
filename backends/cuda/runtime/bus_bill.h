@@ -32,8 +32,14 @@ class BusBill {
   bool launch(bool fixed);
   void submitted(const Pass& ps);
   void committed(int position, int tokens);
+  struct Visit {
+    size_t begin, end;
+    flyx_bus_class kind;
+    int represents;
+  };
+  std::vector<Visit> visits(const Pass& ps, size_t begin, size_t end) const;
   void mark(flyx_seq* s);
-  void charge(flyx_seq* s, flyx_bus_class kind);
+  void charge(flyx_seq* s, flyx_bus_class kind, int represents = 1);
   void end_decode();
   void publish(bool verbose);
  private:
@@ -56,7 +62,7 @@ class BusBill {
   const int interval_;
   uint64_t launches_ = 0, generation_ = 0;
   double cpu_start_ = 0;
-  Stamp decode_{}, phase_{}, last_{};
+  Stamp decode_{}, phase_{}, last_{}, reference_{};
   PcieCounters counters_{};
   bool valid_ = true, stop_ = false;
   std::mutex mutex_;
