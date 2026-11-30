@@ -26,7 +26,8 @@
 //   the same weights through python/convert as .flyx files; two sessions
 //   decoding at once, and a session's continuation and edited prompt; a
 //   prompt's last row the same logits, bit for bit, whichever passes of more
-//   than 16 rows prefill it.
+//   than 16 rows prefill it; replay_head's pre-head vector after a pass that
+//   samples nothing (none where it skipped E2B's shared-K/V layers).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1239,14 +1240,40 @@ void gpt_oss_passes(const std::string& dir, const std::string& backend) {
   }
 }
 
+// The pre-head vector replay_head keeps after a prefill pass that samples nothing (its query, the backend API's): the
+// pass's end on the dense model; none on E2B's and E4B's layers, where that pass skipped the layers that read
+// another's K/V (FLYX_RUN_SAMPLED), so its last row is not the head's input and a repeat of that prompt runs its last
+// pass again.
+void gemma4_replay_after_skip(const std::string& dir, const std::string& backend) {
+  std::vector<int32_t> prompt(100);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
+  for (const auto& [stem, skips] : {std::pair{"gemma4", false}, std::pair{"gemma4_e", true}}) {
+    std::string why;
+    auto e = engine(dir + "/tiny_" + stem + ".gguf", backend, {.prefill_chunk = 1024, .max_ctx = 1024}, &why);
+    if (!e || !e->api()->replay_head) {
+      std::printf("  skip tiny %s replay_head: %s\n", stem, e ? "not in this backend" : why.c_str());
+      continue;
+    }
+    Session s(e.get());
+    std::string err;
+    const bool ok = s.init(&err) && prefill_span(*e, s, prompt, 0, prompt.size(), prompt.size());
+    const int held = ok ? e->api()->replay_head(e->prefill_plan(), s.seq(), nullptr) : -1;
+    check(held == (skips ? 0 : int(prompt.size())),
+          std::string("tiny ") + stem + ": a pass that samples nothing leaves replay_head " +
+              (skips ? "no pre-head vector, its shared-K/V layers skipped" : "its end's pre-head vector") + " (" +
+              std::to_string(held) + ")");
+  }
+}
+
 // Gemma 4's: its experts in GGML blocks (Q8_0, 8-bit inputs) and in bf16 (the float32 file's in a pass, on bf16 tensor
 // cores, beside dense GEMMs whose configuration a pass's rows choose: a short pass's at 37 rows, a long one's at the
 // others); E2B's and E4B's layers, where a pass that samples nothing (the first of two) skips the layers that read
-// another's K/V.
+// another's K/V, and keeps no pre-head vector for replay_head.
 void gemma4_passes(const std::string& dir, const std::string& backend) {
   prefill_passes(dir + "/tiny_gemma4_moe.gguf", "tiny gemma4_moe", {""}, backend);
   prefill_passes(dir + "/tiny_gemma4_moe_f32.gguf", "tiny gemma4_moe_f32", {""}, backend);
   prefill_passes(dir + "/tiny_gemma4_e.gguf", "tiny gemma4_e", {""}, backend);
+  gemma4_replay_after_skip(dir, backend);
 }
 
 // Greedy through a session, the prompt checkpointed at `checkpoints`: the tokens, every result the device gave, and
