@@ -19,9 +19,23 @@ class Scratch {
   // Room past the prompt: the rounds a calibration runs (four, of up to FLYX_MAX_WIDE_ROWS tokens each) and a round's.
   static constexpr int kRoom = 512;
   Scratch(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
-          const std::vector<int32_t>& prompt)
+          const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by)
       : api_(api), prefill_(prefill), chunk_(std::max(1, chunk)), prompt_(prompt) {
-    if ((rc_ = api_->seq_new(bm, static_cast<int32_t>(prompt.size()) + kRoom, &seq_)) != 0) seq_ = nullptr;
+    if ((rc_ = api_->seq_new(bm, static_cast<int32_t>(prompt.size()) + kRoom, &seq_)) != 0) {
+      seq_ = nullptr;
+      return;
+    }
+    // A sequence that leaves the device less than `keep_free` is refused as out of memory before any kernel runs:
+    // the driver's own allocations (a kernel's module, loaded at its first launch) then find no room and fault the
+    // context.  An NVFP4 load at 105 experts a layer whose scratch sequence fitted with a few MiB to spare stopped with
+    // "unknown error", every later call with it, where a load short of the same room otherwise retries smaller.
+    flyx_memory_info mi{};
+    if (keep_free && api_->memory && api_->memory(bm, &mi) == 0 && mi.total && mi.free < keep_free) {
+      if (short_by) *short_by = keep_free - mi.free;
+      api_->seq_free(seq_);
+      seq_ = nullptr;
+      rc_ = FLYX_ERR_OOM;
+    }
   }
   ~Scratch() {
     if (seq_) api_->seq_free(seq_);
@@ -63,12 +77,13 @@ class Scratch {
 }  // namespace
 
 int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
-                const std::vector<int32_t>& prompt, const std::vector<TimedGroup>& groups, int verbose, size_t plain) {
+                const std::vector<int32_t>& prompt, const std::vector<TimedGroup>& groups, int verbose, size_t plain,
+                uint64_t keep_free, uint64_t* short_by) {
   for (const TimedGroup& grp : groups) {
     grp.out->assign(grp.rounds->size(), 1.0);
     if (grp.timed) grp.timed->assign(grp.rounds->size(), false);
   }
-  Scratch scratch(api, bm, prefill, chunk, prompt);
+  Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by);
   flyx_seq* seq = scratch.seq();
   if (!seq) return scratch.rc() ? scratch.rc() : -1;
   flyx_gen_params g{};
@@ -187,9 +202,10 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
 }
 
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
-                const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain) {
+                const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain,
+                uint64_t keep_free, uint64_t* short_by) {
   if (rounds.empty()) return 0;
-  Scratch scratch(api, bm, prefill, chunk, prompt);
+  Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by);
   if (!scratch.seq()) return scratch.rc() ? scratch.rc() : -1;
   flyx_gen_params g{};
   g.limit = 0;

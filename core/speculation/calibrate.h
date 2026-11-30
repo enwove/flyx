@@ -32,10 +32,12 @@ struct TimedGroup {
 // idle P-states reach steady-state clocks before width 0 is measured.  A round whose timing fails keeps 1.0.
 // Verbose: printed as "<what> cost".  Returns 0, or the backend's status where the scratch sequence, the prompt's
 // prefill or the first group's round `plain` (plain decoding's: a device that cannot run it cannot serve) failed (-1
-// where the failing call gave no status); another round's failure leaves it 0, as one that never ran.
+// where the failing call gave no status); another round's failure leaves it 0, as one that never ran.  keep_free: the
+// device memory the scratch sequence must leave free (the memory plan's reserve; 0: unchecked), else FLYX_ERR_OOM
+// before any kernel runs, *short_by (where given) the bytes it lacks.
 int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<int32_t>& prompt, const std::vector<TimedGroup>& groups, int verbose,
-                size_t plain = SIZE_MAX);
+                size_t plain = SIZE_MAX, uint64_t keep_free = 0, uint64_t* short_by = nullptr);
 
 // Whether costs of the same rounds timed at two contexts (`at_short`, `at_long`: ms a round, one each) are what a
 // device takes, not what another program's work on the machine made them: plain decoding's round (`plain`: one row,
@@ -48,8 +50,9 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
 // plan's rows), untimed: a kernel's first launch loads its module (CUDA loads them as first used), which would
 // otherwise wait in a request's first rounds.  Returns 0, or the backend's status where the scratch sequence, the
 // prompt's prefill or round `plain` (plain decoding's) failed (-1 where the failing call gave no status); another
-// round's failure, 0.
+// round's failure, 0.  keep_free and short_by as time_rounds'.
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
-                const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain = SIZE_MAX);
+                const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain = SIZE_MAX,
+                uint64_t keep_free = 0, uint64_t* short_by = nullptr);
 
 }  // namespace flyx::spec

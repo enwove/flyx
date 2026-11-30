@@ -24,6 +24,8 @@ struct Fake {
   int prefill_rc = 0;                  // what every prefill returns (a device that cannot run the prompt: nonzero)
   flyx_plan* refused_launch = nullptr;  // a round whose launch fails, FLYX_ERR_OOM or -1 (launch_rc)
   int launch_rc = -1;
+  uint64_t free = 0;              // the device's free memory memory() reports once a sequence is made (0: no device)
+  int prefills = 0, freed = 0;    // prefill calls, sequences freed
   std::deque<flyx_plan*> flight;  // launches not read yet, oldest first
   std::set<flyx_plan*> failed;    // the rounds a failed read belonged to
 } g;
@@ -34,9 +36,18 @@ int seq_new(flyx_bmodel*, int32_t, flyx_seq** out) {
   *out = kSeq;
   return 0;
 }
-void seq_free(flyx_seq*) {}
+void seq_free(flyx_seq*) { ++g.freed; }
+int memory(flyx_bmodel*, flyx_memory_info* out) {
+  *out = {};
+  out->free = g.free;
+  out->total = g.free ? 16ull << 30 : 0;
+  return 0;
+}
 int rewind(flyx_seq*, int32_t, int32_t) { return 1; }
-int prefill(flyx_plan*, flyx_seq*, const int32_t*, int32_t, const flyx_gen_params*) { return g.prefill_rc; }
+int prefill(flyx_plan*, flyx_seq*, const int32_t*, int32_t, const flyx_gen_params*) {
+  ++g.prefills;
+  return g.prefill_rc;
+}
 int checkpoint(flyx_seq*, int32_t) { return 3; }  // the prompt's 3 tokens
 int restore(flyx_seq*, int32_t, int32_t) { return 3; }
 int launch(flyx_plan* p, flyx_seq*, const flyx_gen_params*) {
@@ -131,6 +142,36 @@ void timed_rounds_had_no_failed_read() {
   check(flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt, {{&rounds, &labels, "round", &ms, 1, &timed}}, 0,
                                 1) == 0,
         "a round before plain decoding's failing (plain decoding's never ran): 0");
+
+  // The scratch sequence leaving the device less than the plan's reserve: FLYX_ERR_OOM (the elastic load's retry)
+  // before any prefill runs, the sequence freed, the bytes it lacks said; leaving it or more, or no memory reading, as
+  // before.  NVFP4 at 105 experts a layer: a sequence that fitted with a few MiB to spare faulted the next kernel.
+  api.memory = memory;
+  const auto kept = [&](uint64_t keep, uint64_t* short_by) {
+    return flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt, {{&rounds, &labels, "round", &ms, 1, &timed}}, 0,
+                                   0, keep, short_by);
+  };
+  uint64_t short_by = 0;
+  g = Fake{};
+  g.free = 100ull << 20;
+  check(kept(400ull << 20, &short_by) == FLYX_ERR_OOM && short_by == (300ull << 20) && g.prefills == 0 && g.freed == 1,
+        "the scratch sequence under the reserve: FLYX_ERR_OOM, 300 MiB short, no prefill, the sequence freed");
+  g = Fake{};
+  g.free = 100ull << 20;
+  short_by = 0;
+  check(flyx::spec::warm_rounds(&api, nullptr, nullptr, 16, rounds, prompt, 0, 400ull << 20, &short_by) ==
+                FLYX_ERR_OOM &&
+            short_by == (300ull << 20) && g.prefills == 0,
+        "warm-up: the scratch sequence under the reserve, the same");
+  g = Fake{};
+  g.free = 400ull << 20;
+  short_by = 0;
+  check(kept(400ull << 20, &short_by) == 0 && short_by == 0 && g.prefills > 0, "the reserve left whole: timed");
+  g = Fake{};
+  check(kept(400ull << 20, &short_by) == 0, "no memory reading (total 0): unchecked");
+  g = Fake{};
+  g.free = 100ull << 20;
+  check(kept(0, nullptr) == 0, "no reserve asked: unchecked");
 }
 
 }  // namespace

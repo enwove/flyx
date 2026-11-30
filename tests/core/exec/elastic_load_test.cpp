@@ -106,6 +106,11 @@ uint64_t g_ws_per_row = 0, g_open_weights = 0;
 int g_ws_rows = 0;
 // A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
 int g_prefill_rc = 0;
+// On the device as memory: the bytes the calibration's scratch sequence (seq_new) holds while it lives, and a device
+// whose kernels fault once less than the engine's reserve is free when they run (the driver's own allocations find no
+// room), every prefill failing after, as a CUDA context does.
+uint64_t g_scratch_bytes = 0, g_scratch_live = 0;
+bool g_fault_under_reserve = false, g_faulted = false;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -334,7 +339,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->total = g_total_vram;
     out->weights = g_open_weights;
     out->workspace = uint64_t(g_ws_rows) * g_ws_per_row;
-    out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
+    out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace + g_scratch_live);
     out->reserve_floor = g_reserve_floor;
     return 0;
   }
@@ -399,10 +404,27 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
 
 int32_t hook_align(flyx_bmodel* m) { return g_align > 0 ? g_align : g_backend->prefill_align(m); }
 
+int hook_seq_new(flyx_bmodel* m, int32_t capacity, flyx_seq** out) {
+  const int rc = g_backend->seq_new(m, capacity, out);
+  if (rc) g_err = g_backend->last_error();
+  if (!rc) g_scratch_live += g_scratch_bytes;
+  return rc;
+}
+
+void hook_seq_free(flyx_seq* s) {
+  g_backend->seq_free(s);
+  g_scratch_live -= std::min(g_scratch_live, g_scratch_bytes);
+}
+
 int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* g) {
-  if (g_prefill_rc) {
+  if (g_fault_under_reserve && !g_faulted) {
+    flyx_memory_info mi{};
+    hook_memory(nullptr, &mi);
+    g_faulted = mi.free < plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+  }
+  if (g_prefill_rc || g_faulted) {
     g_err = "prefill: cudaGetLastError(): unknown error";
-    return g_prefill_rc;
+    return g_prefill_rc ? g_prefill_rc : -1;
   }
   const int rc = g_backend->prefill(p, s, tokens, n, g);
   if (rc) g_err = g_backend->last_error();
@@ -463,6 +485,8 @@ void reset_hooks() {
   g_residency_calls = 0;
   g_residency_refuse = false;
   g_ws_per_row = g_open_weights = 0;
+  g_scratch_bytes = g_scratch_live = 0;
+  g_fault_under_reserve = g_faulted = false;
   g_ws_rows = 0;
   g_prefill_rc = 0;
 }
@@ -717,6 +741,8 @@ int main(int argc, char** argv) {
   delegated.seq_new_in = hook_seq_new_in;
   delegated.prefill_align = hook_align;
   delegated.prefill = hook_prefill;
+  delegated.seq_new = hook_seq_new;
+  delegated.seq_free = hook_seq_free;
   delegated.last_error = hook_last_error;
   delegated.estimate_load = hook_estimate_load;
   delegated.draft_weights = hook_draft_weights;
@@ -2116,6 +2142,23 @@ int main(int argc, char** argv) {
       eo.drafter = "none";
       return eo;
     };
+    // The load's calibration, run before its memory plan, on a device its weights and 1,024-row passes leave 768 MiB
+    // short of the reserve beside the scratch sequence (512 MiB): the scratch refused as out of memory before a kernel
+    // runs, the passes halved, the load at 512 rows (one reopen).  Before: the sequence made, the prefill's kernels
+    // faulting with the reserve gone ("unknown error"), the load failing, and before 357c840c "loaded" with every
+    // request failing (NVFP4 on an empty 16 GB GPU at --ctx 4096, 105 experts a layer).
+    {
+      device(1ull << 20, 512ull << 20, 1280ull << 20);
+      g_scratch_bytes = 512ull << 20;
+      g_fault_under_reserve = true;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, options(), &err);
+      check(loaded && !g_faulted && g_open_calls == 2 && e.prefill_chunk() == 512 && g_used_experts == 0,
+            "a scratch sequence under the reserve: out of memory, the passes halved, no fault (opens " +
+                std::to_string(g_open_calls) + ", " + std::to_string(e.prefill_chunk()) + " rows, every expert " +
+                std::to_string(int(g_used_experts == 0)) + ", faulted " + std::to_string(int(g_faulted)) + "): " + err);
+    }
     // The engine's reserve not met even at the least prefill passes (the backend's allocator, keeping only its own
     // floor, takes them; 16 experts of 256 MiB, 3 MiB of buffers a row): the passes halved to 256 rows as before, then
     // the deficit measured from the memory figures (the reserve and the least a session keeps on the GPU) and the split

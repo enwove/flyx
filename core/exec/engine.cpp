@@ -396,7 +396,10 @@ size_t Engine::plain_round() const {
 bool Engine::round_refused(int rc, std::string* err) {
   plans_.oom = rc == FLYX_ERR_OOM;
   *err = std::string("running the prompt's prefill in ") + std::to_string(prefill_chunk_) +
-         "-row passes and plain decoding's round at load: " + api_->last_error();
+         "-row passes and plain decoding's round at load: " +
+         (scratch_short_ ? "its sequence leaves the device " + std::to_string((scratch_short_ + (1 << 20) - 1) >> 20) +
+                               " MiB short of the " + std::to_string(scratch_keep_ >> 20) + " MiB it keeps free"
+                         : std::string(api_->last_error()));
   return false;
 }
 
@@ -459,7 +462,13 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   for (int k : plans_.given_widths) given_labels.push_back(std::to_string(k));
   // Every round runs at load, timed where the costs choose among them: a kernel's first launch loads its module, and
   // the first request of a process waited for that (the 27B's 2-bit file, plain decoding: 200 to 350 ms of its first
-  // rounds).
+  // rounds).  Their scratch sequence leaves the device the reserve the memory plan keeps (checked after this): those
+  // modules and the driver's other allocations need room.
+  scratch_keep_ = scratch_short_ = 0;
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total)
+    scratch_keep_ = std::max<uint64_t>(plan::effective_device_reserve(mi.total, os::gpu_memory_paged(),
+                                                                      opt_.vram_reserve, device_.reserve_floor),
+                                       mi.reserve_floor);
   lookup_ms_.clear();
   if (plans_.widths.size() > 1 || !plans_.given.empty()) {
     // Where a drafter's state follows its own rounds only (DV's canvas: its warm-up among the rounds), the controller
@@ -473,8 +482,8 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     std::vector<spec::TimedGroup> groups = {
         {&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1, &round_timed_}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
-    if (const int rc =
-            spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose, plain_round()))
+    if (const int rc = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose,
+                                         plain_round(), scratch_keep_, &scratch_short_))
       return round_refused(rc, err);
     round_ms_at_ = static_cast<int>(prompt.size());
     // And after a longer context: a round's attention reads every key, the more the more rows it has (DV's 32 verify
@@ -490,7 +499,8 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
       auto time_at = [&](const std::vector<int32_t>& tokens, const std::string& label) {
         std::vector<double> ms;
         spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, tokens,
-                          {{&plans_.rounds, &labels, label.c_str(), &ms, 2, &timed_again}}, opt_.verbose);
+                          {{&plans_.rounds, &labels, label.c_str(), &ms, 2, &timed_again}}, opt_.verbose, SIZE_MAX,
+                          scratch_keep_);
         return ms;
       };
       std::vector<double> at = time_at(context, what);
@@ -521,8 +531,8 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
         round_ms_per_token_[i] = std::max(0.0, (at[i] - round_ms_[i]) / (longer - round_ms_at_));
       round_ms_again_at_ = longer;
     }
-  } else if (const int rc =
-                 spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt, plain_round())) {
+  } else if (const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt,
+                                              plain_round(), scratch_keep_, &scratch_short_)) {
     return round_refused(rc, err);
   }
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
