@@ -11,7 +11,7 @@ token for token.
 1. [Qwen3.8-27B on consumer GPUs](#1-qwen38-27b-on-consumer-gpus): decode and prefill on four cards, `flyx bench` on six, coding at 262K context, needle recall, DFlash2 ring memory.
 2. [Inkling-2-Mini with DSpark on consumer GPUs](#2-inkling-2-mini-with-dspark-on-consumer-gpus): plain against DSpark decode, prefill, Windows startup.
 3. [Speculative drafters on the RTX PRO 6000](#3-speculative-drafters-on-the-rtx-pro-6000): DSpine, DFlash2, DFlash and MTP on Qwen3.8-27B and Qwen3-8B; EAGLE-4; against Tencent's and SGLang's implementations.
-4. [gpt-oss-20b against llama.cpp, vLLM and SGLang](#4-gpt-oss-20b-against-llamacpp-vllm-and-sglang-rtx-pro-6000): prefill, decode and accuracy for each activation format.
+4. [gpt-oss-20b against llama.cpp, vLLM and SGLang](#4-gpt-oss-20b-against-llamacpp-vllm-and-sglang-rtx-pro-6000-rtx-5090): prefill, decode and accuracy for each activation format.
 5. [MiniCPM5-1B with DV](#5-minicpm5-1b-with-dv-rtx-5060-ti-8-gb): DV drafting from private drafter inputs.
 6. [Benchmarking tools in this repo](#6-benchmarking-tools-in-this-repo).
 
@@ -465,7 +465,7 @@ chunk apart, 24.6 -> 30.6 tok/s on this GPU (the 27B's decode GEMMs 1.1-1.35 -> 
 
 ---
 
-## 4. gpt-oss-20b against llama.cpp, vLLM and SGLang (RTX PRO 6000)
+## 4. gpt-oss-20b against llama.cpp, vLLM and SGLang (RTX PRO 6000, RTX 5090)
 
 One RTX PRO 6000 Blackwell Server Edition on Modal (96 GB, driver `620.70.06`); flyx built with
 `cmake --preset dev -DFLYX_CUDA_ARCHS=120-real` and CUDA 13.0; greedy, up to 1024 new tokens a prompt, each prompt alone
@@ -546,6 +546,56 @@ python -m sglang.launch_server --model-path gpt-oss-20b --context-length 8192 --
   [--disable-radix-cache]
 python -I bench/ab/server_bench.py flyx_S.json --api sglang --json sglang_S.json
 ```
+
+### RTX 5090
+
+One RTX 5090 (32 GB, driver `595.112.07`) on RunPod, the same models, prompt sets, token ids and procedure as above:
+flyx at PR #72's `2de656fa` (CUDA 13.0, `120-real`), llama.cpp `2a8bf0f5` (CUDA 12.9, `-t 12`: the pod's CPU quota),
+vLLM 0.34.0 and SGLang 0.5.23 (CUDA 12.9).
+
+Prefill, ms a prompt:
+
+| | GSM8K | MATH-500 | HumanEval | MBPP | MT-Bench | chat |
+|---|---|---|---|---|---|---|
+| llama.cpp (q8) | 37.4 | 43.5 | 44.5 | 41.5 | 40.8 | 39.6 |
+| flyx `q8` | 12.0 (+211%) | 12.5 (+249%) | 13.1 (+240%) | 12.3 (+238%) | 10.9 (+275%) | 9.9 (+299%) |
+| vLLM (bf16) | 18.5 | 21.2 | 21.4 | 20.6 | 20.1 | 18.2 |
+| flyx `bf16` | 12.4 (+50%) | 12.9 (+64%) | 13.5 (+58%) | 12.6 (+63%) | 11.1 (+81%) | 10.0 (+83%) |
+| SGLang (mxfp8) | 16.9 | 18.2 | 16.9 | 17.0 | 16.2 | 16.4 |
+| flyx `mxfp8` | 11.5 (+47%) | **11.7** (+56%) | 12.3 (+37%) | **11.7** (+46%) | 10.4 (+55%) | 9.2 (+78%) |
+| flyx `mxfp8/q8` | **11.5** | 11.7 | **12.3** | 11.7 | **10.3** | **9.2** |
+
+Decode, tok/s:
+
+| | GSM8K | MATH-500 | HumanEval | MBPP | MT-Bench | chat |
+|---|---|---|---|---|---|---|
+| llama.cpp (q8) | 329.1 | 320.6 | 324.3 | 325.7 | 325.7 | 326.6 |
+| flyx `q8` | 423.4 (+29%) | **425.3** (+33%) | **426.1** (+31%) | **426.8** (+31%) | **427.2** (+31%) | **427.3** (+31%) |
+| vLLM (bf16) | 289.3 | 288.8 | 289.0 | 288.9 | 289.0 | 289.1 |
+| flyx `bf16` | 340.5 (+18%) | 341.7 (+18%) | 341.7 (+18%) | 341.7 (+18%) | 341.9 (+18%) | 341.9 (+18%) |
+| SGLang (mxfp8) | 270.0 | 268.9 | 268.6 | 269.1 | 268.7 | 268.9 |
+| flyx `mxfp8` | 355.4 (+32%) | 356.3 (+33%) | 356.4 (+33%) | 356.3 (+32%) | 356.5 (+33%) | 356.8 (+33%) |
+| flyx `mxfp8/q8` | **424.4** | 424.5 | 425.7 | 425.4 | 426.0 | 425.9 |
+
+Long prompts (lp.jsonl's prompts of 4K to 128K tokens, one each, `--ctx 131072`, no prefix cache), time to the first
+token, ms: flyx the mean of two runs; llama.cpp and vLLM the mean of their first two passes, SGLang of the two after a
+warm-up pass:
+
+| prompt tokens | 4,096 | 16,384 | 65,536 | 131,000 |
+|---|---|---|---|---|
+| llama.cpp (q8) | 1,117 ¹ | 862 | 4,852 | 13,777 |
+| flyx `q8` | 106 ¹ | 530 (+63%) | 3,662 (+32%) | 11,444 (+20%) |
+| vLLM (bf16) | 202 | 758 | 4,771 | 14,274 |
+| flyx `bf16` | 128 (+57%) | 609 (+24%) | 3,961 (+20%) | 11,993 (+19%) |
+| SGLang (mxfp8) | 112 | 484 | 3,908 | 13,238 |
+| flyx `mxfp8` | 76 (+47%) | 412 (+17%) | **3,177** (+23%) | **10,431** (+27%) |
+| flyx `mxfp8/q8` | **76** | **412** | 3,181 | 10,462 |
+
+¹ llama.cpp's passes took 468 and 1,766 ms at 4K (a third, 242); against the fastest of them flyx `q8` is 128% faster.
+
+Every flyx mode is faster than the engine of its activations on every set and at every length: `q8` prefills 211-299%
+faster than llama.cpp and decodes 29-33% faster; `bf16` 50-83% and 18% faster than vLLM; `mxfp8` 37-78% and 32-33%
+faster than SGLang; at 128K tokens each 19-27% faster.
 
 ---
 
