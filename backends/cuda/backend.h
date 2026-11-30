@@ -38,6 +38,7 @@
 #include "backends/cuda/runtime/bus_bill.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
+#include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
 #include "flyx/backend_abi.h"
@@ -145,6 +146,7 @@ enum class WaitMode { poll, spin, automatic };  // option wait=poll|spin|auto
 enum class PageableKvMode { off, on, automatic };  // option pageable_kv=off|on|auto
 struct BackendOptions {
   KernelOptions kernels;  // the ones launches consult
+  bool ddr_probe = false;
   int bus_bill = 0;  // measure one fixed-width round per this many decode launches
   bool profile = false, graphs = true, fusion = true;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
@@ -600,6 +602,7 @@ struct flyx_bmodel : ModelAllocations {
   int ple_placement = FLYX_PLE_AUTO;
   uint64_t ple_hot_bytes = 0;
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
+  flyx::cuda::DdrEnvelope ddr;
   std::unique_ptr<flyx::cuda::OffloadRuntime> offload;
   bool allows_graphs() const { return opt.graphs && (!offload || offload->allows_graphs()); }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;

@@ -250,6 +250,7 @@ OptionSpec share_opt(const char* name, int BackendOptions::*field) {
 
 const std::vector<OptionSpec>& option_specs() {
   static const std::vector<OptionSpec> specs = {
+      flag_opt("ddr_probe", &BackendOptions::ddr_probe),
       whole_opt("bus_bill", &BackendOptions::bus_bill),
       whole_opt("gpu_layers", &BackendOptions::gpu_layers),
       whole_opt("gpu_experts", &BackendOptions::gpu_experts),
@@ -861,6 +862,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   try {
     CK(cudaSetDevice(0));
     CK(cudaFree(nullptr));  // the context, here rather than in the first upload
+    if (m->opt.ddr_probe) m->ddr = machine_ddr_envelope(m->verbose);
     t[1] = load_clock();
     bind(m.get(), *desc, &load_times);
     t[2] = load_clock();
