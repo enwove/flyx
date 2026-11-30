@@ -8,8 +8,9 @@
 #   run_tiers.sh speed  CONFIG    every tier x drafter on the four drafter workloads, $REPS reps (the timing GPU)
 #   run_tiers.sh oneoff CONFIG    one short greedy prompt per ONEOFF file, output kept for reading
 #   run_tiers.sh kl     CONFIG    KL / top-1 / ppl of every tier against the reference (a GPU that holds it)
-#   run_tiers.sh fit    CONFIG    every tier x drafter loaded as on each card of VRAM_SIZES x RAM_SIZES (the timing
-#                                 GPU, its memory held back): whether it loads as asked, and the context it gets
+#   run_tiers.sh fit    CONFIG    every tier x drafter loaded as on each card of VRAM_SIZES x RAM_SIZES (this GPU,
+#                                 its memory held back: run it on a real card of each size, README step 6): whether
+#                                 it loads as asked, and the context it gets
 #   run_tiers.sh table  CONFIG    the results tables from $OUT (tiers_table.py), and the card table after fit
 #                                 ($OUT/cards.json: tiers_table.py --cards merges several models' into one table)
 #   run_tiers.sh pack   CONFIG TIER [DRAFTER...]   the tier packed with its drafters, in order (default: the
@@ -38,7 +39,8 @@
 # other programs). Each load is `flyx run --ctx max` with a short prompt: the context the model gets, how much of it
 # stays on the GPU, and whether flyx dropped the drafter or kept it with 4-bit layers to fit are read from its log.
 # Speed is the speed phase's: a short prompt decodes the same whatever context is reserved. The GPU must be at least
-# the largest card, the machine's free RAM at least half the largest RAM size. table offers two tiers per card, ranked
+# the largest card, the machine's free RAM at least half the largest RAM size; a larger GPU does not model the runtime
+# flyx takes on a smaller one, so the card table's loads are each card's own (README step 6). table offers two tiers per card, ranked
 # at RANK_RAM: the best KL that gets MIN_CTX tokens, and the best KL that gets the model's own context.
 #
 # speed and kl may run on two machines (an unquantized 27B is 55 GB, more than most timing GPUs hold): copy both

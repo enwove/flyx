@@ -6,9 +6,9 @@ drafters and context, pack the tiers into `.flyx` files, and check them on a rea
 (one table of every tier against every drafter, one of every card size, and the recommendation) and one packed file
 per tier offered. People decide what ships and what is uploaded; this procedure measures, recommends and packs.
 
-The tools are in this directory: `run_tiers.sh` (phases `fetch`, `speed`, `oneoff`, `kl`, `fit`, `table`, `pack`, `verify`),
-`tiers_table.py`, `setup_box.sh`, and one configuration file per model in `models/` (`qwen38-27b.sh` is the worked
-example). Read `run_tiers.sh`'s header before the first run.
+The tools are in this directory: `run_tiers.sh` (phases `fetch`, `speed`, `oneoff`, `kl`, `fit`, `table`, `pack`,
+`verify`), `tiers_table.py`, `setup_box.sh`, and one configuration file per model in `models/` (`qwen38-27b.sh` is the
+worked example). Read `run_tiers.sh`'s header before the first run.
 
 ## 1. Choose the candidates
 
@@ -102,16 +102,21 @@ People choose a model by their card, not by a quantization's name. `fit` loads e
 would load on each card of `VRAM_SIZES` (GB as sold; default 8, 12, 16, 20, 24, 32) in a machine of each of
 `RAM_SIZES` (GiB; default 16, 32, 48, 64):
 
-- the card: this GPU with `--vram-reserve` holding back all but the memory of the smallest card of that size
+- the card: the GPU with `--vram-reserve` holding back all but the memory of the smallest card of that size
   (`card_mib`: an RTX 5070 Ti's 16,303 MiB for 16 GB), less `VRAM_OTHERS` (2.5 GiB, what Windows' desktop and other
-  programs hold of a card);
+  programs hold of a card). On a real card of that size it holds back `VRAM_OTHERS` alone;
 - the machine: half its RAM for flyx's K/V (`--kv-ram`), the other half for other programs;
 - the load: `flyx run --ctx max` with a short prompt. Its log says the context flyx gave the model, how much of it
   is on the GPU, and whether flyx kept the drafter with 4-bit layers or dropped it to fit.
 
-Run it on the timing machine after `speed` (the GPU at least the largest card, the free RAM at least half the largest
-RAM size; set the sizes in the model's configuration). `table` then offers two tiers per card, ranked at `RANK_RAM`
-(32 GiB), because what a larger tier costs is context, and which matters is the user's to choose:
+**Run it on a real card of each size**: a copy of the configuration with `VRAM_SIZES` that one size and its tiers
+those near the card's memory, on a machine whose free RAM is at least half the largest RAM size, then the `fit/`
+directories of every card copied into the timing machine's `$OUT`. A larger GPU holding back memory models a card's
+memory but not what flyx's own runtime takes there, which grows with the GPU: on an RTX 5090 it held 1.31 GB where an
+RTX 5070 Ti's held 0.45, and the 5090 modelling a 16 GB card gave Qwen3.8-27B UD-IQ3_XXS 20,480 tokens with MTP where
+the 5070 Ti gave 262,144 (2026-11-30). Run on the timing GPU alone, `fit` is a first pass that says which tiers to
+load on each real card. `table` then offers two tiers per card, ranked at `RANK_RAM` (32 GiB), because what a larger
+tier costs is context, and which matters is the user's to choose:
 
 - **quality:** the lowest KL of the tiers that get `MIN_CTX` tokens (32,768, below which flyx itself warns);
 - **long context:** the lowest KL of the tiers that get the model's own context (one row when it is the same tier).
@@ -134,13 +139,12 @@ that gets that model's own context. KL is against each model's own unquantized w
 not one model against another, so which model a card gets past the first is the order given and `MAX_KL` (set it in
 the larger model's configuration where its smallest tiers are too far from it).
 
-It is a simulation: the speeds are the timing GPU's (a smaller card has less memory bandwidth: the order of the
-drafters mostly holds, the tok/s do not), and what other programs hold is a fixed number; step 8 checks it on a real
-card. A card's two tiers are often a tier apart, and the long-context tier of one card the quality tier of the next
-smaller: the files to publish are the distinct tiers of the table. One file serves every card it is offered on, its
-drafter too: it records its drafters in order and flyx keeps the one with the longest context (step 7). In
-`results.md`, give the card table: each card's tiers, their drafters and their context at each RAM size, and the cards
-that need a smaller model.
+The speeds are the timing GPU's (a smaller card has less memory bandwidth: the order of the drafters mostly holds, the
+tok/s do not), and what other programs hold is a fixed number. A card's two tiers are often a tier apart, and the
+long-context tier of one card the quality tier of the next smaller: the files to publish are the distinct tiers of the
+table. One file serves every card it is offered on, its drafter too: it records its drafters in order and flyx keeps the
+one with the longest context (step 7). In `results.md`, give the card table: each card's tiers, their drafters and their
+context at each RAM size, and the cards that need a smaller model.
 
 ## 7. Pack the recommended tiers
 
@@ -176,11 +180,11 @@ Hub is the people's decision: say where they are and their sizes in `results.md`
 
 ## 8. Check on a real card
 
-`fit` holds back a large GPU's memory to model a smaller card; a real card's driver, its other programs and its
-memory clock are not modelled, and a margin of 0.14 GB was what decided a 16 GB card's context (2026-11-30). Before
-publishing, rent one real card of a size the table covers, as small as it offers the 27B on (a 16 GB RTX 5070 Ti or
-5080 for Qwen3.8-27B), with RAM of at least `RANK_RAM`. Copy `$OUT` without its models to it, fetch the tiers and
-drafters, pack the tiers offered on that card there (or copy their `.flyx`), then:
+`fit` loads the GGUFs with one drafter named; a packed file chooses its drafter as it loads (step 7). Before
+publishing, load the packed files on a real card of a size the table covers, as small as it offers the larger model
+on (a 16 GB RTX 5070 Ti or 5080 for Qwen3.8-27B), with RAM of at least `RANK_RAM`: the card `fit` ran on, or one of
+its size. Copy `$OUT` without its models to it, fetch the tiers and drafters, pack the tiers offered on that card there
+(or copy their `.flyx`), then:
 
 ```
 bash bench/tiers/run_tiers.sh verify bench/tiers/models/<model>.sh [<tier>...]
