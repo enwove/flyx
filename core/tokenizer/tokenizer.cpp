@@ -326,7 +326,7 @@ uint32_t rd32(const char* p) {
   return v;
 }
 
-// SentencePiece's normalizer (Gemma 4's): each space written U+2581.
+// SentencePiece's normalizer (Gemma 4's), the gemma4 pre-tokenizer's first step: each space written U+2581.
 std::string spaces_as_metaspace(std::string_view s) {
   std::string out;
   out.reserve(s.size() + s.size() / 4);
@@ -366,10 +366,15 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   const auto& t = h["tokenizer"];
   const std::string pre = t.contains("pretokenizer") && t["pretokenizer"].is_string() ? t["pretokenizer"].get<std::string>() : "";
   const std::string normalizer = t.contains("normalizer") && t["normalizer"].is_string() ? t["normalizer"].get<std::string>() : "";
+  // A vocabulary that names its byte tokens (byte_ids) is SentencePiece's: the gemma4 pipeline's, whose pre-tokenizer
+  // writes each space U+2581 (SentencePiece's normalizer) in NFC's place.
+  const bool byte_tokens = t.contains("byte_ids");
   if ((pre != "qwen35" && pre != "qwen2" && pre != "minicpm5" && pre != "inkling2" && pre != "gpt-4o" &&
        pre != "gemma4") ||
-      (normalizer != "nfc" && normalizer != "none") || (pre == "gemma4" && normalizer != "none")) {
-    *err = "unsupported tokenizer pipeline (pre-tokenizer '" + pre + "', normalizer '" + normalizer + "')";
+      (normalizer != "nfc" && normalizer != "none") || (pre == "gemma4" && normalizer != "none") ||
+      (pre == "gemma4") != byte_tokens) {
+    *err = "unsupported tokenizer pipeline (pre-tokenizer '" + pre + "', normalizer '" + normalizer + "', " +
+           (byte_tokens ? "" : "no ") + "byte tokens named)";
     return false;
   }
   ignore_merges_ = t.contains("ignore_merges") && t["ignore_merges"].is_boolean() && t["ignore_merges"].get<bool>();
@@ -379,7 +384,7 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
                   : pre == "gemma4"                        ? Pretokenizer::kGemma4
                                                            : Pretokenizer::kQwen35;
   normalize_nfc_ = normalizer == "nfc";
-  spaces_as_metaspace_ = symbols_by_text_ = pre == "gemma4";  // SentencePiece's BPE
+  symbols_by_text_ = byte_tokens;
   by_bytes_.clear(); merges_.clear(); added_.clear(); cache_.clear();
   const int64_t n64 = t.contains("n_tokens") && t["n_tokens"].is_number_integer() ? t["n_tokens"].get<int64_t>() : 0;
   auto vb = file.blob("tokenizer.vocab");
@@ -433,7 +438,7 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
             [](const Added& x, const Added& y) { return x.content.size() > y.content.size(); });
   by_bytes_.reserve(tokens_.size());
   if (symbols_by_text_) {  // the byte tokens <0x00>..<0xFF> by the header, the others by their text, spaces as U+2581
-    const auto& bytes = t.contains("byte_ids") ? t["byte_ids"] : nlohmann::json();
+    const auto& bytes = t.at("byte_ids");
     if (!bytes.is_array() || bytes.size() != 256) {
       *err = "tokenizer.byte_ids: not the 256 byte tokens";
       return false;
@@ -690,7 +695,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
     const bool ascii = is_ascii(raw);
     std::string norm_buf;
     std::string_view src = raw;
-    if (spaces_as_metaspace_) {
+    if (pretokenizer_ == Pretokenizer::kGemma4) {  // its spaces U+2581 first (the gemma4 pre-tokenizer's)
       norm_buf = spaces_as_metaspace(raw);
       src = norm_buf;
     } else if (normalize_nfc_ && !ascii) {

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <random>
 #include <string>
@@ -130,9 +131,11 @@ struct Vocabulary {
 
 // A vocabulary of Gemma 4's kind (SentencePiece's BPE, pipeline gemma4) as python/convert writes it: the 256 byte
 // tokens first (each one's text its byte, the header's byte_ids their ids), then `pieces` (U+2581 written a space),
-// then `added` (not special); `merges` (left, right, merged) by id, in rank order.
+// then `added` (not special); `merges` (left, right, merged) by id, in rank order; `edit` changes the header's
+// tokenizer description.
 bool write_sentencepiece(const std::string& path, const std::vector<std::string>& pieces,
-                         const std::vector<std::array<int32_t, 3>>& merges, const std::vector<std::string>& added) {
+                         const std::vector<std::array<int32_t, 3>>& merges, const std::vector<std::string>& added,
+                         const std::function<void(nlohmann::json&)>& edit = {}) {
   std::vector<std::string> tokens;
   for (int b = 0; b < 256; ++b) tokens.emplace_back(1, static_cast<char>(b));
   tokens.insert(tokens.end(), pieces.begin(), pieces.end());
@@ -152,10 +155,13 @@ bool write_sentencepiece(const std::string& path, const std::vector<std::string>
   for (const auto& m : merges)
     for (int32_t id : m) put32(&merge_blob, uint32_t(id));
   const std::string added_blob = added_list.dump();
+  nlohmann::json tokenizer = {
+      {"pretokenizer", "gemma4"}, {"normalizer", "none"}, {"byte_ids", byte_ids}, {"n_tokens", tokens.size()}};
+  if (edit) edit(tokenizer);
   const nlohmann::json header = {
       {"arch", "test"},
       {"tensors", nlohmann::json::object()},
-      {"tokenizer", {{"pretokenizer", "gemma4"}, {"normalizer", "none"}, {"byte_ids", byte_ids}, {"n_tokens", tokens.size()}}},
+      {"tokenizer", tokenizer},
       {"blobs",
        {{"tokenizer.vocab", {{"offset", 0}, {"nbytes", vocab.size()}}},
         {"tokenizer.merges", {{"offset", vocab.size()}, {"nbytes", merge_blob.size()}}},
@@ -406,6 +412,22 @@ int main(int argc, char** argv) {
     check(write_sentencepiece(path, mixed, more, {}) && mixed_file.open(path, &err) &&
               !mixed_tok.load(mixed_file, &err) && err.find("token 263 mixes a newline") != std::string::npos,
           "a piece that mixes a newline with other text: refused (" + err + ")");
+  }
+
+  // A vocabulary that names its byte tokens (byte_ids) is SentencePiece's, its symbols a piece's characters by their
+  // text, whose spaces the gemma4 pre-tokenizer alone writes U+2581 in NFC's place: the pipeline and the byte tokens
+  // come together, and that pipeline with no normalizer, or the vocabulary is refused as it loads.
+  for (const auto& [what, edit] : std::vector<std::pair<std::string, std::function<void(nlohmann::json&)>>>{
+           {"the gemma4 pipeline without its byte tokens", [](nlohmann::json& t) { t.erase("byte_ids"); }},
+           {"byte tokens beside the qwen35 pre-tokenizer", [](nlohmann::json& t) { t["pretokenizer"] = "qwen35"; }},
+           {"the gemma4 pipeline after NFC", [](nlohmann::json& t) { t["normalizer"] = "nfc"; }}}) {
+    ModelFile file;
+    Tokenizer tok;
+    err.clear();
+    const bool refused = write_sentencepiece(path, {"a", "b", "ab"}, {{256, 257, 258}}, {}, edit) &&
+                         file.open(path, &err) && !tok.load(file, &err) &&
+                         err.find("unsupported tokenizer pipeline") != std::string::npos;
+    check(refused, what + ": refused (" + err + ")");
   }
 
   std::printf("merge: %d texts against the rule\n", texts);

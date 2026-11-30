@@ -446,6 +446,7 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   const std::string pre = metaspace ? "gemma4" : meta.value("tokenizer.ggml.pre", "");
   const bool is_inkling2 = pre == "inkling2";
   const bool is_gpt4o = pre == "gpt-4o";
+  // gemma4's normalizer none: its pre-tokenizer writes the spaces U+2581 (core/tokenizer), its byte_ids below
   out->header["tokenizer"] = {{"pretokenizer", pre},
                               {"normalizer", !metaspace && meta.value("tokenizer.ggml.normalizer.nfc",
                                                                       !(is_inkling2 || is_gpt4o)) ? "nfc" : "none"},

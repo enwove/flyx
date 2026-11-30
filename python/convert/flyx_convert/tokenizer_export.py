@@ -9,8 +9,9 @@ and a small description in the header: the pre-tokenizer, the normalizer, and
 the tokens the post-processor puts before a text (prefix_ids, MiniCPM5's
 `<s>`; absent: none).  Only the pipelines we implement in C++ are accepted;
 anything else fails here, at conversion time.  Two kinds: byte-level BPE (GPT-2's
-alphabet), and SentencePiece's BPE (Gemma 4: every space written U+2581, byte
-fallback tokens <0x00>..<0xFF>, whose ids go in the header as byte_ids).
+alphabet), and SentencePiece's BPE (Gemma 4: pre-tokenizer gemma4, which writes
+every space U+2581 itself, normalizer none; byte fallback tokens <0x00>..<0xFF>,
+whose ids go in the header as byte_ids).
 """
 from __future__ import annotations
 
@@ -87,6 +88,7 @@ def _check_metaspace(tj: dict) -> dict:
     if mixed:
         raise ValueError(f"SentencePiece token {mixed[0]!r} mixes a newline with other text (the engine cuts a text "
                          "at its newlines)")
+    # Its Replace normalizer is the gemma4 pre-tokenizer's first step (core/tokenizer): no normalizer besides
     info = {"pretokenizer": "gemma4", "normalizer": "none", "ignore_merges": False,
             "byte_ids": [int(vocab[f"<0x{b:02X}>"]) for b in range(256)]}
     prefix = _prefix_ids(tj.get("post_processor"))
