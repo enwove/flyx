@@ -753,6 +753,29 @@ void route_budget_and_ticket() {
   if (concentrated.direct)
     require(concentrated.prefill_slots[0] && concentrated.prefill_slots[1],
             "stage the concentrated layer when its expected host routes reach one per row");
+  // Mapped experts: the misses spread evenly over as many layers as can each still stage their host experts for a
+  // prompt pass (experts / top_k = 8 cold a layer here), never fewer than that in a layer that has any (the old rule
+  // put 16 in one layer at 28 of 32, and 128 - 7 * 8 = 72 of Inkling-2's 128 at 120).
+  for (int cap : {experts - 2, experts - 4, experts - 6, experts - 7}) {
+    options.gpu_experts = cap;
+    const auto plan = plan_offload(desc, options);
+    if (!plan.direct) continue;
+    const int total = layers * (experts - cap), stage = experts / 4;
+    int sum = 0, used = 0, least = experts, most = 0;
+    for (const auto& blk : blocks) {
+      const int cold = experts - plan.hot[blk.moe.gate_up];
+      require(plan.hot[blk.moe.down] == plan.hot[blk.moe.gate_up], "both projections share a mapped layer's split");
+      sum += cold;
+      if (!cold) continue;
+      ++used;
+      least = std::min(least, cold);
+      most = std::max(most, cold);
+    }
+    require(sum == total, "spreading mapped misses conserves the requested expert count");
+    require(used == std::max(1, total / stage) && least >= stage && most - least <= 1,
+            "mapped misses spread evenly over as many layers as stage their host experts");
+    require(plan.prefill_slots[0] && plan.prefill_slots[1], "every layer with mapped misses stages them for prompts");
+  }
 
   CudaStream stream;
   CudaEvent fallback;

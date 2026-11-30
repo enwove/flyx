@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/offload/offload_plan.h"
 
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -83,13 +84,20 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         seen.insert(f.gate_up).second && o.gpu_experts < f.n_experts)
       groups[{f.n_experts, f.top_k}].push_back(&f);
   }
+  // Mapped experts run the GPU's own kernels wherever they live, so a layer's cold experts cost only the reads of the
+  // ones a token picks; a layer's least-picked experts are picked least, so the misses are fewest spread over as many
+  // layers as can still stage their host experts for a prompt pass (expects_cold_route: one expected host route a
+  // visit; below it every row block of a pass reads them in place).  Consolidating further makes the few cold layers
+  // give up experts they pick often (Inkling-2 Q2_K_XL at 120 of 128: 93.9% hits against 98.8% spread, 99.9 against
+  // 145 tok/s).  The CPU path pays a hand-off for every visit with a cold expert: below one expected cold selection a
+  // visit it consolidates them into as few layers as that allows, and keeps every layer's full opportunity for local
+  // promotion as the expected number reaches one.
+  const bool mapped = o.expert_direct && expert_pages_supported();
   for (auto& [shape, group] : groups) {
     const auto [experts, routed] = shape;
     const int cold = experts - o.gpu_experts;
-    // Below one expected cold selection per visit, consolidate misses. As the expected
-    // number reaches one, preserve every layer's full opportunity for local promotion.
     if (expects_cold_route(experts, cold, routed)) continue;
-    const int per_layer = experts - (routed - 1) * cold;
+    const int per_layer = mapped ? rows_per_expert_route(experts, routed) : experts - (routed - 1) * cold;
     // Evict the larger projections first so the redistribution never adds resident weight bytes.
     auto bytes = [&](const flyx_moe_block* f) {
       return size_add(expert_layout(weight(f->gate_up), o.packed_blocks).bytes(),
@@ -97,6 +105,17 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     };
     std::stable_sort(group.begin(), group.end(), [&](auto* a, auto* b) { return bytes(a) > bytes(b); });
     size_t remaining = size_mul(group.size(), size_t(cold));
+    if (mapped) {
+      // As many layers as hold per_layer each (none past every expert), the misses spread evenly among them.
+      const size_t total = remaining;
+      const size_t layers = std::clamp(total / size_t(per_layer), (total + size_t(experts) - 1) / size_t(experts),
+                                       group.size());
+      for (size_t i = 0; i < group.size(); ++i) {
+        const size_t n = i < layers ? total / layers + (i < total % layers ? 1 : 0) : 0;
+        plan.hot[group[i]->gate_up] = plan.hot[group[i]->down] = experts - int(n);
+      }
+      continue;
+    }
     for (const auto* f : group) {
       const int n = int(std::min(remaining, size_t(per_layer)));
       plan.hot[f->gate_up] = plan.hot[f->down] = experts - n;
