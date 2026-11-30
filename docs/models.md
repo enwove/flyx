@@ -45,7 +45,7 @@ A row gets the same bits in a round of any width (so speculation never changes t
 
 Beside the linears:
 
-- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) where under 32 GB of GPU memory remain after the weights (their size in the file), binary16 above that and on Llama and gpt-oss models.
+- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) where under 32 GB of GPU memory remain after the weights (their size in the file), binary16 above that and on Llama, gpt-oss and Gemma 4 models (Gemma 4: no FP8 kernels at its global layers' head dim of 512, so `--kv fp8` is refused).
 - **Residual stream:** float32; bf16 in prefill passes of stacks whose every residual add is a W4A4 GEMM.
 - **GDN recurrence:** chunked prefill with bf16 products on sm_86, 89, 120 and 121; float32 elsewhere and in rounds.
 - **LoRA adapters:** bf16 weights, float32 inputs and sums.
@@ -204,6 +204,8 @@ flyx pack unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS --drafter-file z-lab/Qwen3.8-27B-DF
 | **Tier 1: GPU VRAM** | `--kv fp8\|16`, `--kv-gpu N` | Model weights, 3 GDN round slots, prefix of KV cache up to VRAM budget, hot StrataFlux refined-pair cache (`strata_hot=2048`), StrataFlux copies (as many layers as fit) | Full GPU speed; exact reads for all GPU-resident KV |
 | **Tier 2: Pinned Host RAM** | `--kv-ram GB\|auto`, `--host-cache GB` | Overflow KV positions beyond `--kv-gpu`, overflow StrataFlux layer copies (`--kv-copy-gpu`), parked session checkpoints (`--host-cache`, restored in ~0.2 s) | Staged ahead over PCIe concurrently with preceding layers (`stage_dma=1`, `stage_ahead=1`) |
 | **Tier 3: Local Disk** | `--kv-disk DIR[:GB]` | Incremental prompt-prefix snapshots as conversations grow + spilled parked checkpoints | Prevents full re-prefill when switching sessions or handling Claude Code title/permission requests |
+
+Gemma 4's K/V caches take no tier in host memory, whatever `--kv-gpu` and `--kv-ram` say: its sliding layers keep rings of their window on the GPU, and its global layers' caches (head dim 512) stay there whole (its assistant's draft steps read them a row at a time, which a cache in tiers does not take). Its context is what GPU memory holds, every position read exactly whatever `--kv-method` says.
 
 ### KV Read Methods (`--kv-method`)
 
