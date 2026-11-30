@@ -23,10 +23,11 @@ struct PcieCounters {
 };
 PcieCounters pcie_counters(bool query_cap);
 flyx_bus_bill latest_bus_bill();
+void forget_bus_bill(const flyx_bmodel* owner);
 
 class BusBill {
  public:
-  BusBill(int interval, uint32_t path, int hosted);
+  BusBill(const flyx_bmodel* owner, int interval, uint32_t path, int hosted);
   ~BusBill();
   bool launch(bool fixed);
   void submitted(const Pass& ps);
@@ -51,6 +52,7 @@ class BusBill {
   };
   std::map<std::pair<const flyx_plan*, int>, Geometry> geometry_;
   std::deque<const Geometry*> pending_;
+  const flyx_bmodel* owner_;
   const int interval_;
   uint64_t launches_ = 0, generation_ = 0;
   double cpu_start_ = 0;

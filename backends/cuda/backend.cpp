@@ -994,6 +994,7 @@ void close_model(flyx_bmodel* m) {
                  batch->launched, double(batch->sequences) / batch->launched, double(batch->rows) / batch->launched,
                  batch->captured);
   if (m->offload) m->offload->report(stderr);
+  if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;
 }
 

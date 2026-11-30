@@ -13,6 +13,7 @@ std::mutex requests_mu;
 unsigned requests = 0;
 uint64_t overlap = 0;
 flyx_bus_bill latest{};
+const flyx_bmodel* latest_owner = nullptr;
 
 double cpu_seconds() {
 #ifdef _WIN32
@@ -38,7 +39,16 @@ flyx_bus_bill latest_bus_bill() {
   return latest;
 }
 
-BusBill::BusBill(int interval, uint32_t path, int hosted) : interval_(interval) {
+void forget_bus_bill(const flyx_bmodel* owner) {
+  std::lock_guard lock(requests_mu);
+  if (latest_owner == owner) {
+    latest = {};
+    latest_owner = nullptr;
+  }
+}
+
+BusBill::BusBill(const flyx_bmodel* owner, int interval, uint32_t path, int hosted)
+    : owner_(owner), interval_(interval) {
   bill_.path = path;
   bill_.hosted_copies = hosted;
   bill_.present = 1;
@@ -87,19 +97,21 @@ BusBill::Stamp BusBill::read_locked() {
 
 BusBill::Stamp BusBill::read() {
   std::lock_guard lock(mutex_);
-  return read_locked();
+  const bool first = last_.time == Clock::time_point{};
+  const Stamp stamp = read_locked();
+  if (first && counters_.valid && (counters_.narrow[0] || counters_.narrow[1])) {
+    poll_ = std::thread([this] {
+      std::unique_lock lock(mutex_);
+      while (!cv_.wait_for(lock, std::chrono::milliseconds(4), [this] { return stop_; })) read_locked();
+    });
+  }
+  return stamp;
 }
 
 bool BusBill::launch(bool fixed) {
   if (!launches_) {
     decode_ = read();
     cpu_start_ = cpu_seconds();
-    if (counters_.valid && (counters_.narrow[0] || counters_.narrow[1])) {
-      poll_ = std::thread([this] {
-        std::unique_lock lock(mutex_);
-        while (!cv_.wait_for(lock, std::chrono::milliseconds(4), [this] { return stop_; })) read_locked();
-      });
-    }
   }
   // The first launch after prefill often has a different width and colder caches than the bulk of decode.
   const bool due = launches_++ % unsigned(interval_) == unsigned(std::min(interval_ - 1, 7));
@@ -186,6 +198,7 @@ void BusBill::publish(bool verbose) {
     bill_.estimated_tx_per_round[i] = decode && tx ? double(v.tx_bytes) / tx * bill_.decode.tx_bytes / bill_.rounds : -1;
   }
   latest = bill_;
+  latest_owner = owner_;
   if (!verbose) return;
   constexpr const char* paths[] = {"resident", "sm_mapped", "sm_mapped+hybrid", "cpu"};
   std::fprintf(stderr, "flyx-cuda: bus bill rounds=%llu committed=%llu samples=%llu NVML_RX=%llu NVML_TX=%llu "

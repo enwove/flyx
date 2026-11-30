@@ -564,7 +564,9 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     if (sample_last && m->offload) {
       lock.unlock();
       if (reads.owns_lock()) reads.unlock();
+      if (s->bus_bill) s->bus_bill->mark(s);
       m->offload->finish_prompt(s->st);
+      if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
     }
     return 0;
   });
@@ -577,7 +579,7 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       const auto* o = s->m->offload.get();
       const uint32_t path = !o ? 0 : o->maps_experts() ? (o->hybrid() ? 2 : 1) : o->experts() ? 3 : 0;
       const int hosted = int(std::count_if(s->kv.begin(), s->kv.end(), [](const KvBuf& b) { return b.copy_hosted; }));
-      s->bus_bill = std::make_unique<BusBill>(s->m->opt.bus_bill, path, hosted);
+      s->bus_bill = std::make_unique<BusBill>(s->m, s->m->opt.bus_bill, path, hosted);
     }
     if (!begin && s->bus_bill) {
       s->bus_bill->end_decode();
