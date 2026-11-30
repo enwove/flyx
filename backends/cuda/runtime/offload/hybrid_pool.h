@@ -47,7 +47,9 @@ namespace flyx::cuda {
 // SiTU and down, A5's K5), the mode is part of the arm the same rounds' lengths tune: a mode trial runs pairs of rounds
 // at the cap, one in the incumbent mode and one in the other, ABBA, and decides as a cap trial does (the same
 // threshold and t statistic, per token where the controller is, inside the same exploration budget, the other mode's
-// graph capture charged to it).  Mode trials come every kModeGapMin-th trial at first, half as often after each one
+// graph capture charged to it).  A slot keeps a share for each mode, each tuned only by visits handed in that mode (a
+// whole pair costs the CPU more than its gate|up does, so the two balance at other shares, and a trial alternating
+// the modes must not pull one mode's share toward the other's).  Mode trials come every kModeGapMin-th trial at first, half as often after each one
 // that keeps the mode (to every kModeGapMax-th), as often again after one that moves it, and next, after kTrialGapMin
 // rounds, after one whose candidate was shorter but not surely so.  Both modes give the same
 // bits, so a mode trial, like a cap trial, changes no value.  A plan's prior (seed_mode) sets the mode only until the
@@ -78,15 +80,18 @@ class HybridTuner {
   static constexpr double kExploreBudget = 0.0025;
   // Every slot's share before its first answer.
   explicit HybridTuner(int start = 255, int ceiling = 255, bool per_token = false, bool spin_first = false);
-  // An answer's wait at `now_ns` for `slot`: true where its share changed, to *share (within the cap).
-  bool measured(int slot, uint32_t waited_ns, int64_t now_ns, int* share);
+  // An answer's wait at `now_ns` for `slot`'s visit handed in `mode` (0 gate|up, 1 whole pairs; -1: the arm's): true
+  // where that mode's share changed, to *share (within the cap).
+  bool measured(int slot, uint32_t waited_ns, int64_t now_ns, int* share, int mode = -1);
   // The slots a probe raises at `now_ns`, with their new shares (before the cap).
   std::vector<std::pair<int, int>> probe(int64_t now_ns);
   // A round launched; `round_ns` is the length of the one before it (the time between their launches; 0 where not
   // known).  True where the round starting takes another cap: every share(slot) is to be published again.
   bool round(int64_t round_ns, int tokens = 1, int rounds = 1);  // rounds: how many launches the length spans
   // The share a slot's next visit takes, and the cap the round starting takes.
-  int share(int slot) const { return slot >= 0 && slot < kHybridSlots ? std::min(tune_[slot].share, cap()) : 0; }
+  int share(int slot) const {
+    return slot >= 0 && slot < kHybridSlots ? std::min(tune_[arm_mode()][slot].share, cap()) : 0;
+  }
   // A plan's prior (plan_apply): every slot no visit has measured yet takes `share`, at least kStep (so the take still
   // measures it) and at most the ceiling; a measured slot keeps what it learned.
   void seed(int share);
@@ -98,6 +103,7 @@ class HybridTuner {
   bool modes() const { return modes_; }
   // Whether the round starting hands whole pairs (a mode trial's candidate rounds take the other mode).
   bool whole_pair() const { return trial_.on && trial_.mode && candidate_round(trial_.round) ? !whole_ : whole_; }
+  int arm_mode() const { return whole_pair() ? 1 : 0; }
   bool spin_trial() const { return trial_.on && trial_.spin; }
   int cap() const { return trial_.on && candidate_round(trial_.round) ? trial_.candidate : cap_; }
   // Per token: the round starting hands nothing and its incumbent hands nothing either, so it runs the plain mapped
@@ -132,7 +138,7 @@ class HybridTuner {
   void explored(const Trial::Pair& pair);
   bool over_budget() const { return double(explore_ns_) > kExploreBudget * double(elapsed_ns_); }
   double per_token_effect(int n, double* variance) const;
-  Tune tune_[kHybridSlots];
+  Tune tune_[2][kHybridSlots];  // a slot's take in each mode (gate|up, whole pairs)
   Stats stats_;
   Trial trial_;
   Trial::Pair spin_pairs_[kTrialPairs]{};
@@ -229,6 +235,7 @@ class HybridPool {
   struct Box {
     HybridMailbox* box = nullptr;
     uint32_t seen = 0;
+    int whole = 0;  // the last visit started from it was handed in whole pairs (its mailbox carried down)
     uint32_t gen = 0;  // the last visit started from it, and its slot: the wait the GPU records for it
     int slot = -1;
   };

@@ -305,13 +305,17 @@ bool HybridPool::lead() {
     // The box's last visit's wait, which the GPU recorded before it rang this one.
     if (share_ && b.gen && b.box->waited_gen == b.gen) {
       auto& tuner = controller(b.slot);
-      if (int share = 0; tuner.measured(b.slot, b.box->waited_ns, now_ns(), &share)) share_[b.slot] = uint8_t(share);
+      // The visit's own mode's take; published where the arm hands visits in that mode now (else when it does).
+      if (int share = 0; tuner.measured(b.slot, b.box->waited_ns, now_ns(), &share, b.whole) &&
+                         (b.whole != 0) == tuner.whole_pair())
+        share_[b.slot] = uint8_t(share);
       std::lock_guard lock(stats_mu_);
       (wide_ && (b.slot & 1) ? wide_stats_ : stats_) = tuner.stats();
     }
     if (!start(b, bell)) b.box->ticket = bell | kHybridRefused;
     b.gen = bell;
     b.slot = b.box->slot;
+    b.whole = b.box->down_dtype != 0;
     return true;
   }
   if (wide_) {
@@ -448,8 +452,9 @@ void HybridTuner::seed_mode(bool whole) {
 
 void HybridTuner::seed(int share) {
   const int s = std::clamp(share, std::min(kStep, ceiling_), ceiling_);
-  for (Tune& t : tune_)
-    if (!t.used) t.share = s;
+  for (auto& mode : tune_)
+    for (Tune& t : mode)
+      if (!t.used) t.share = s;
 }
 
 bool HybridPool::restart(int start, int cap) {
@@ -511,12 +516,14 @@ HybridTuner::HybridTuner(int start, int ceiling, bool per_token, bool spin_first
       per_token_(per_token), cap_(per_token && spin_first ? 0 : ceiling_) {
   stats_.cap = stats_.cap_low = cap_;
   if (per_token_) wait_ = 2;
-  for (Tune& t : tune_) t.share = std::clamp(start, 0, 255);
+  for (auto& mode : tune_)
+    for (Tune& t : mode) t.share = std::clamp(start, 0, 255);
 }
 
-bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out) {
+bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out, int mode) {
   if (slot < 0 || slot >= kHybridSlots) return false;
-  Tune& t = tune_[slot];
+  const int m = mode < 0 ? arm_mode() : mode ? 1 : 0;
+  Tune& t = tune_[m][slot];
   t.used = true;
   t.last_ns = now;
   int share = t.share;
@@ -541,7 +548,7 @@ bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out) 
   if (share == t.share) return false;
   (share > t.share ? stats_.raised : stats_.lowered) += 1;
   t.share = share;
-  *out = this->share(slot);
+  *out = std::min(share, cap());
   stats_.low = std::min(stats_.low, share);
   stats_.high = std::max(stats_.high, share);
   return true;
@@ -671,7 +678,8 @@ bool HybridTuner::round(int64_t ns, int tokens, int rounds) {
 void HybridTuner::start_trial() {
   wait_ = gap_;
   int top = 0;  // the highest share any slot takes
-  for (const Tune& t : tune_)
+  const auto& incumbent = tune_[whole_ ? 1 : 0];  // the incumbent mode's take
+  for (const Tune& t : incumbent)
     if (t.used) top = std::max(top, std::min(t.share, cap_));
   const bool restart = per_token_ && !cap_ && ceiling_ > 0;
   if (!top && !restart) return;
@@ -697,7 +705,7 @@ void HybridTuner::start_trial() {
   } else if (restart) {
     candidate = std::min(ceiling_, restart_share_);
     dir_ = 1;
-  } else if (dir_ > 0 && cap_ < ceiling_ && std::any_of(std::begin(tune_), std::end(tune_),
+  } else if (dir_ > 0 && cap_ < ceiling_ && std::any_of(std::begin(incumbent), std::end(incumbent),
                                             [&](const Tune& t) { return t.used && t.share > cap_; })) {
     candidate = std::min(ceiling_, cap_ + step_);  // shares press against the cap: try it higher
   } else {
@@ -769,7 +777,7 @@ void HybridTuner::decide() {
 std::vector<std::pair<int, int>> HybridTuner::probe(int64_t now) {
   std::vector<std::pair<int, int>> raised;
   for (int slot = 0; slot < kHybridSlots; ++slot) {
-    Tune& t = tune_[slot];
+    Tune& t = tune_[arm_mode()][slot];  // the arm's mode: its take is the one the next visits measure
     if (!t.used || t.share >= 255 || now - t.last_ns < t.probe_ms * 1000000) continue;
     // No answer measured for a while: perhaps its share now hands none.  Try a larger one.
     t.last_ns = now;

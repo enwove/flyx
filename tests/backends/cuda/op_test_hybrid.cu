@@ -554,6 +554,17 @@ void hybrid_mode_tuner_case() {
                 std::to_string(s.mode_trials) + " trials, " + std::to_string(s.mode_moves) + " moves, " +
                 std::to_string(100 * spent).substr(0, 4) + "% spent;";
     }
+  {
+    // A slot's take in each mode: slow whole-pair answers lower whole pairs' share alone; the gate|up arm's stays.
+    HybridTuner u(160, 160, false, false);
+    u.set_modes(true, false);
+    int sh = 0;
+    for (int i = 0; i < 4; ++i) u.measured(2, HybridTuner::kSlowNs + 1, i, &sh, 1);
+    const bool gate_up_kept = u.share(2) == 160;
+    u.seed_mode(true);
+    ok &= gate_up_kept && u.share(2) == 160 - 4 * HybridTuner::kStep;
+    detail += std::string(" per-mode shares ") + (gate_up_kept && u.share(2) == 160 - 4 * HybridTuner::kStep ? "kept apart;" : "MIXED;");
+  }
   check(ok, "hybrid mode tuner: the take moves to the mode whose rounds are shorter and keeps it, a prior moves it only "
             "before a mode trial decides, trials within budget:" + detail);
 }
