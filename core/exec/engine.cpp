@@ -1496,7 +1496,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       const int least_ctx = opt_.ctx_max     ? 1024
                             : opt_.ctx_given ? initial_max_ctx
                                              : std::min(initial_max_ctx, kMinFittedCtx);
-      const flyx_seq_layout on_gpu{least_ctx, least_ctx, attempt_tiers.method, attempt_tiers.method_arg, 0};
+      const flyx_seq_layout on_gpu{least_ctx, least_ctx, attempt_tiers.method, attempt_tiers.method_arg, 0,
+                                   FLYX_STRATA_INHERIT};
       flyx_seq_size size{};
       if (api_->seq_size(bm_, &on_gpu, &size) == 0) session_host_least = size.host;
     }
