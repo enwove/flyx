@@ -669,7 +669,8 @@ bool HybridTuner::round(int64_t ns, int tokens, int rounds) {
       }
     } else if (trial_.pairs >= kTrialPairs || trial_.round >= 4 * kTrialPairs) {
       decide();
-    } else if (per_token_ && paired && over_budget() && per_token_effect(trial_.pairs, nullptr) >= 0) {
+    } else if (per_token_ && paired && over_budget() &&
+               (trial_.mode ? trial_.sum : per_token_effect(trial_.pairs, nullptr)) >= 0) {
       decide();  // a candidate not ahead once the trials' budget is spent: it ends here, as a longer one
     }
   } else if (--wait_ <= 0) {
@@ -736,26 +737,23 @@ void HybridTuner::decide() {
   trial_.on = false;
   const int n = trial_.pairs;
   bool move = false, leaning = false;
+  double mean = 0, se = 0;
   if (n >= kTrialPairs / 2) {
-    double mean = trial_.sum / n, variance = std::max(0.0, (trial_.sum2 - n * mean * mean) / (n - 1));
-    if (per_token_) mean = per_token_effect(n, &variance);
-    const double se = std::sqrt(variance / n);
+    mean = trial_.sum / n;
+    double variance = std::max(0.0, (trial_.sum2 - n * mean * mean) / (n - 1));
+    // A mode trial compares the rounds' own lengths (the windows' relative differences): both modes give the same
+    // bits, so the same drafts and the same rows a round, and a round's length is what a mode changes; the cost per
+    // committed token adds each window's acceptance to it, noise that hid a 6% gain under DSpark (t 0.7, 16 pairs).
+    if (per_token_ && !trial_.mode) mean = per_token_effect(n, &variance);
+    se = std::sqrt(variance / n);
     move = mean < -kMovePermille / 1000.0 && (se == 0 || mean / se < -kMoveT);
     leaning = mean < 0;
   }
   if (trial_.mode) {  // a mode trial: the other mode where its rounds were surely shorter
     mode_decided_ = true;
     stats_.mode_pairs = n;
-    stats_.mode_effect = stats_.mode_t = 0;
-    if (n >= kTrialPairs / 2) {
-      double v = 0;
-      const double mean = per_token_ ? per_token_effect(n, &v)
-                                     : trial_.sum / n;
-      if (!per_token_) v = std::max(0.0, (trial_.sum2 - n * mean * mean) / (n - 1));
-      const double se = std::sqrt(v / n);
-      stats_.mode_effect = mean;
-      stats_.mode_t = se > 0 ? mean / se : 0;
-    }
+    stats_.mode_effect = mean;
+    stats_.mode_t = se > 0 ? mean / se : 0;
     if (move) {
       whole_ = !whole_;
       ++stats_.mode_moves;

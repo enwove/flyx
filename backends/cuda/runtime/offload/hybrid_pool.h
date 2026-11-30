@@ -46,8 +46,9 @@ namespace flyx::cuda {
 // Where a load can hand a visit's experts either way (set_modes: gate|up alone, or whole pairs, gate|up with the exact
 // SiTU and down, A5's K5), the mode is part of the arm the same rounds' lengths tune: a mode trial runs pairs of rounds
 // at the cap, one in the incumbent mode and one in the other, ABBA, and decides as a cap trial does (the same
-// threshold and t statistic, per token where the controller is, inside the same exploration budget, the other mode's
-// graph capture charged to it).  A slot keeps a share for each mode, each tuned only by visits handed in that mode (a
+// threshold and t statistic, inside the same exploration budget, the other mode's graph capture charged to it), but
+// on the rounds' own lengths even per token: the modes give the same bits, so the same rows a round, and the cost per
+// committed token would add each window's acceptance to the comparison.  A slot keeps a share for each mode, each tuned only by visits handed in that mode (a
 // whole pair costs the CPU more than its gate|up does, so the two balance at other shares, and a trial alternating
 // the modes must not pull one mode's share toward the other's); a mode's take not yet measured starts at the share the
 // incumbent's learned, when a mode trial first hands the slot's visits in that mode.  Mode trials come every kModeGapMin-th trial at first, half as often after each one
