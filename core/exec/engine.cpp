@@ -558,17 +558,43 @@ bool Engine::lower_and_time(std::string* err) {
   }
 }
 
-// Passes of 8192 rows where the weights leave the device 48 GB or more, 4096 from 16 GB, 2048 from 8 GB, else 1024:
-// the K/V and the passes' buffers (about 1.5 GB for the 27B at 4096 rows) still fit beside them, and a prompt's rows
-// take fewer passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000
-// (96 GB), QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 350-390 -> 295 ms with 4096 against 1024;
-// gpt-oss-20b, a 16K-token prompt: q8 544 ms with 8192 against 561 with 4096, bf16 577 against 593, mxfp8 430 against
-// 442.  The same bits at any pass length (numerics.md: K).
+// Passes of 8192 rows where the weights leave the device 48 GB or more, 4096 from 16 GB, 2048 from 8 GB, else 1024: the
+// K/V and the passes' buffers (about 1.5 GB for the 27B at 4096 rows) still fit beside them, and a prompt's rows take
+// fewer passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000 (96 GB),
+// QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 295 ms with 4096 against 350-390 with 1024; gpt-oss-20b, a
+// 16K-token prompt: q8 544 ms with 8192 against 561 with 4096, bf16 577 against 593, mxfp8 430 against 442.  A model
+// with a sparse MoE block whose MXFP4 experts get fewer than 256 rows of a 4096-row pass on average (4096 top_k /
+// n_experts) takes 8192 from 24 GB: the MXFP4 expert pass kernels are short of rows at 4096, and its passes' buffers
+// double (the shared ones, and a sliding-window layer's ring in each session).  gpt-oss-120b (128 experts, 4 a token:
+// 128 rows) on an RTX PRO 6000 (driver 620.70.06), where its weights leave 30 to 38 GB, one prompt of 16K/64K/128K
+// tokens each (no prefix cache, the mean of two): bf16 681/4093/11947 ms with 8192 against 841/4669/13065 with 4096, q8
+// 691/4093/11863 against 738/4264/12195, mxfp8 527/3452/10604 against 600/3707/11086, mxfp8/q8 525/3440/10572 against
+// 600/3694/11044; its passes' buffers 2.21 GB against 1.10, a session's 5.22 GB against 5.07 at 131072 tokens.  At 24
+// to 48 GB other models gain nothing or lose: gpt-oss-20b (MXFP4 experts at 512 rows) on an L40S, 34 GB left, 16K/64K
+// q8 718/4798 ms against 728/4782, bf16 715/4776 against 727/4776; Qwen3.8-27B BF16, 30 GB left, on an A100 7858/44271
+// against 6901/41410, on an H100 4196/22828 against 4138/22651; Qwen3.8-Flash-Next (GGML experts at 80 rows: its passes
+// bound elsewhere) on an RTX PRO 6000, 4K/16K/64K 7710/44674/275226 ms against 7729/44771/276610, its buffers 3.91 GB
+// against 1.96.  The same bits at any pass length (numerics.md: K).
+int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc) {
+  // A weight of the description stored as MXFP4 (an index past the table or without a view: not).
+  auto mxfp4 = [&](int32_t w) {
+    return w >= 0 && w < desc.n_weights && desc.weights[w].t && desc.weights[w].t->dtype == FLYX_DT_GGML_MXFP4;
+  };
+  bool few_rows = false;  // an MoE block's MXFP4 experts under 256 rows a 4096-row pass on average
+  for (int i = 0; i < desc.n_blocks; ++i)
+    if (const flyx_block& b = desc.blocks[i]; b.kind == FLYX_BLOCK_MOE) {
+      const int32_t gate_up = b.moe.gate_up >= 0 ? b.moe.gate_up : b.moe.gate;
+      few_rows = few_rows || (mxfp4(gate_up) && mxfp4(b.moe.down) &&
+                              int64_t(4096) * b.moe.top_k < int64_t(256) * b.moe.n_experts);
+    }
+  const double free_gb = double(free_bytes) / 1e9;
+  return free_gb >= 48 || (few_rows && free_gb >= 24) ? 8192 : free_gb >= 16 ? 4096 : free_gb >= 8 ? 2048 : 1024;
+}
+
 int Engine::auto_prefill_chunk() const {
   flyx_memory_info info{};
   if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return 1024;
-  const double free_gb = double(info.free) / 1e9;
-  return free_gb >= 48 ? 8192 : free_gb >= 16 ? 4096 : free_gb >= 8 ? 2048 : 1024;
+  return prefill_chunk_for(info.free, model_->desc());
 }
 
 bool Engine::give_back() {

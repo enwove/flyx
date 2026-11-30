@@ -83,9 +83,10 @@ struct EngineOptions {
   // Optional cap on merged visual tokens per image (0 = auto by context size and detail level).
   int vision_max_tokens = 0;
   int verbose = 0;
-  // Prompt rows per prefill pass.  Larger chunks keep the GEMMs busier; the
-  // buffers for one chunk are shared by all sessions.
-  // 0: by the device memory the weights leave (Engine::auto_prefill_chunk).
+  // Prompt rows per prefill pass: the buffers for one chunk are shared by all sessions, and a sliding-window
+  // layer's ring in each session holds a chunk more than its window.
+  // 0: by the device memory the weights leave and the model's sparse MoE blocks of MXFP4 experts
+  // (prefill_chunk_for).
   int prefill_chunk = 0;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and the attention reads, the
   // next-token distributions as close to binary16's as the 8-bit inputs of the weights already make them),
@@ -187,6 +188,9 @@ bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, cons
 // The device a model would run on, before one is named (flyx serve: which files fit).  The library stays loaded for
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
+// The rows of a prefill pass of an automatic size (EngineOptions::prefill_chunk 0): by the device memory the weights
+// leave, free_bytes, and the sparse MoE blocks of MXFP4 experts of the model desc describes (engine.cpp says why).
+int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc);
 
 class Engine {
  public:
@@ -287,7 +291,7 @@ class Engine {
   // Rows per prefill pass: the option, as a multiple of prefill_align().
   int prefill_chunk() const { return prefill_chunk_; }
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
-  int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left
+  int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: prefill_chunk_for the device memory left
   const std::vector<int32_t>& eos() const { return eos_; }
   // A reply's limit where its request names none (EngineOptions::max_new_tokens, else the model file's); 0: none,
   // the context's end.
