@@ -311,6 +311,20 @@ with tempfile.TemporaryDirectory() as d:
     except SystemExit as e:
         err = str(e)
 check(err is not None and "tiles 1, 2 or 4" in err, "refused: a bf16_fold configuration of 3 tiles", err)
+with open(CANDIDATES, encoding="utf-8") as f:
+    big_fold = f.read().replace("[[nvfp4_skinny]]", "[[bf16_fold]]\nwarps = 8\ntiles = 4\ngroup = 8\n\n"
+                                                    "[[nvfp4_skinny]]", 1)
+with tempfile.TemporaryDirectory() as d:
+    path = os.path.join(d, "candidates.toml")
+    open(path, "w", encoding="utf-8").write(big_fold)
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+        err = None
+    except SystemExit as e:
+        err = str(e)
+check(err is not None and "shared memory" in err,
+      "refused: a bf16_fold configuration whose rows take more shared memory than every release architecture has", err)
 
 # A drafting pass's K partition is K's alone (draft_chunks), in every table: a bf16_draft rule names the tile and the
 # unroll, and serves a shape in its K's chunks (the shapes no table lists: in either partition, by K at run time).

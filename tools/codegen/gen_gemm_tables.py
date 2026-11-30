@@ -78,9 +78,11 @@ launch of their own, and a bf16_draft rule names only the tile and the unroll
 
 A round's GEMMs of 17..64 rows on a linear's bf16 weights may run on
 k_gemm_skinny_fold instead (``bf16_fold``: warps of 8 columns a block, tiles of 16
-rows a block, chunks a group): the same 16 chunks, each chunk's sum folded into
-its row's total in chunk order, so every configuration gives the bits of the
-16-chunk bf16_mt ones.  Only a table's shapes have them (the format
+rows a block, chunks a group; its two steps' rows within the shared memory a
+block takes on every release architecture, FOLD_SMEM_MOST): the same 16 chunks,
+each chunk's sum folded into its row's total in chunk order, so every
+configuration gives the bits of the 16-chunk bf16_mt ones.  Only a table's
+shapes have them (the format
 ``bf16_fold``, rules for rows within 17..64, each at most once; no family of
 rules by the rows), and they serve that table's GPU alone, not the tables
 that inherit it (their blocks are chosen for whole waves on its SMs):
@@ -140,6 +142,9 @@ def bf16_key(d: dict) -> tuple:
 MT_KEYS = ("nt", "chunks", "unroll")
 # k_gemm_skinny_fold (bf16_fold): warps a block (8 columns each), tiles of 16 rows a block, chunks a group.
 FOLD_KEYS = ("warps", "tiles", "group")
+# The dynamic shared memory a block may take on every release architecture (sm_86, sm_89 and sm_120 the least): a
+# bf16_fold configuration's two steps' rows, 2 x (2 group) x 16 tiles x 64 bytes, within it.
+FOLD_SMEM_MOST = 99 * 1024
 FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll")
 BLOCKS_KEYS = ("nt", "nw", "kw")
 Q8_KEYS = ("bn", "qk", "bm")
@@ -242,6 +247,10 @@ class Compiled:
             if not 1 <= warps <= 16 or tiles not in (1, 2, 4) or group not in (1, 2, 4, 8, 16):
                 raise SystemExit(f"{where}: bf16_fold takes warps 1..16, tiles 1, 2 or 4 and a group of chunks that "
                                  f"divides {SKINNY_CHUNKS}: {(warps, tiles, group)}")
+            smem = 2 * (2 * group) * 16 * tiles * 64
+            if smem > FOLD_SMEM_MOST:
+                raise SystemExit(f"{where}: bf16_fold {(warps, tiles, group)} takes {smem} bytes of shared memory a "
+                                 f"block, more than every release architecture launches ({FOLD_SMEM_MOST})")
         if len(set(self.fold)) != len(self.fold) or len(self.fold) > 32:
             raise SystemExit(f"{where}: each bf16_fold configuration once, at most 32 (kReachBf16Fold holds one bit "
                              f"each)")
