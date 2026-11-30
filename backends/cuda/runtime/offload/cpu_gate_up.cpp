@@ -21,10 +21,12 @@
 #endif
 #if defined(_MSC_VER) && !defined(__clang__)
 #define FLYX_GU_INLINE __forceinline
+#define FLYX_GU_NOINLINE __declspec(noinline)
 #define FLYX_GU_AVX2
 #define FLYX_GU_VNNI
 #else
 #define FLYX_GU_INLINE __attribute__((always_inline)) inline
+#define FLYX_GU_NOINLINE
 #define FLYX_GU_AVX2 __attribute__((target("avx2,fma")))
 #define FLYX_GU_VNNI __attribute__((target("avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")))
 #endif
@@ -963,10 +965,328 @@ FLYX_GU_AVX2 void nvfp4_q8_avx2_rows(const CpuGateUpJob& job, int c0, int c1) {
     }
   }
 }
+
+// Doubled e2m1 codes shifted by +12 (unsigned 0..24) so vpdpbusd runs directly on signed int8 inputs (-128 too)
+// without per-row sign flips; each 16-value group subtracts 12 * sum(x) precomputed once for the column range.
+const std::array<uint8_t, 16>& fp4_biased() {
+  static const std::array<uint8_t, 16> table = {12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0};
+  return table;
+}
+const std::array<float, 256>& half_e4m3_values() {
+  static const auto table = [] {
+    const auto& e4m3 = e4m3_values();
+    std::array<float, 256> t{};
+    for (size_t i = 0; i < 256; ++i) t[i] = 0.5f * e4m3[i];
+    return t;
+  }();
+  return table;
+}
+
+// tree (xor 1, 2, 4, 8, 16) on two 16-lane accumulators in [0,2,4,6, 1,3,5,7, 8,10,12,14, 9,11,13,15] order.
+FLYX_GU_VNNI FLYX_GU_INLINE float tree32_512_evodd(__m512 v0, __m512 v1) {
+  const __m512 even = _mm512_shuffle_f32x4(v0, v1, 0x88);
+  const __m512 odd = _mm512_shuffle_f32x4(v0, v1, 0xDD);
+  const __m512 a = _mm512_add_ps(even, odd);
+  const __m512 b = _mm512_add_ps(a, _mm512_movehdup_ps(a));
+  const __m512 c = _mm512_add_ps(b, _mm512_permute_ps(b, 0x0E));
+  const __m256 c_lo = _mm512_castps512_ps256(c), c_hi = upper8(c);
+  const __m128 d0 = _mm_add_ss(_mm256_castps256_ps128(c_lo), _mm256_extractf128_ps(c_lo, 1));
+  const __m128 d1 = _mm_add_ss(_mm256_castps256_ps128(c_hi), _mm256_extractf128_ps(c_hi, 1));
+  return _mm_cvtss_f32(_mm_add_ss(d0, d1));
+}
+
+// Q8_0 on AVX-512 VNNI: weights shifted by +128 (w ^ 0x80, unsigned 0..255) so vpdpbusd stays exact for every byte
+// (-128 too); 128 * sum(x) per 32-value unit and the reordered input scales are precomputed once per row tile.
+template <int RT>
+FLYX_GU_NOINLINE FLYX_GU_VNNI void q8_0_avx512_tile(const CpuGateUpJob& job, int c0, int c1, int start) {
+  const int K = job.K, units = K / 32, spans16 = units / 16;
+  const bool has_tail8 = (units % 16) != 0;
+  const size_t stride_u = size_t(spans16 + (has_tail8 ? 1 : 0)) * 16;
+  const auto& halves = half_floats();
+  const auto* D = static_cast<const uint16_t*>(job.scales);
+  const __m512i sign_bit = _mm512_set1_epi8(char(0x80)), zero = _mm512_setzero_si512();
+  float* sc_buf = scratch_floats(2 * size_t(RT) * stride_u);
+  float* dx_ord = sc_buf;
+  auto* bias = reinterpret_cast<int32_t*>(sc_buf + size_t(RT) * stride_u);
+  const int8_t* x[RT];
+  float* out[RT];
+  for (int r = 0; r < RT; ++r) {
+    const int src = job.x_rows ? job.x_rows[start + r] : start + r;
+    const int dst = job.out_rows ? job.out_rows[start + r] : start + r;
+    x[r] = job.x + size_t(src) * K;
+    const float* dx = job.dx + size_t(src) * units;
+    out[r] = job.out + size_t(dst) * job.ld_out;
+    float* d_dst = dx_ord + size_t(r) * stride_u;
+    int32_t* b_dst = bias + size_t(r) * stride_u;
+    auto unit_bias = [&](int u) {
+      int sum = 0;
+      const int8_t* p = x[r] + 32 * size_t(u);
+      for (int i = 0; i < 32; ++i) sum += int(p[i]);
+      return sum * 128;
+    };
+    for (int s = 0; s < spans16; ++s) {
+      const int u0 = 16 * s;
+      for (int k = 0; k < 8; ++k) {
+        const int slot = ((k & 4) << 1) + (k & 3);
+        d_dst[u0 + slot] = dx[u0 + 2 * k];
+        d_dst[u0 + slot + 4] = dx[u0 + 2 * k + 1];
+        b_dst[u0 + slot] = unit_bias(u0 + 2 * k);
+        b_dst[u0 + slot + 4] = unit_bias(u0 + 2 * k + 1);
+      }
+    }
+    if (has_tail8) {
+      const int u0 = 16 * spans16;
+      std::fill_n(d_dst + u0, 16, 0.f);
+      std::fill_n(b_dst + u0, 16, 0);
+      for (int k = 0; k < 4; ++k) {
+        d_dst[u0 + k] = dx[u0 + 2 * k];
+        d_dst[u0 + k + 4] = dx[u0 + 2 * k + 1];
+        b_dst[u0 + k] = unit_bias(u0 + 2 * k);
+        b_dst[u0 + k + 4] = unit_bias(u0 + 2 * k + 1);
+      }
+    }
+  }
+  for (int n = c0; n < c1; ++n) {
+    const auto* w = job.payload + size_t(n) * K;
+    const uint16_t* d = D + size_t(n) * units;
+    __m512 acc[RT][2];
+    for (int r = 0; r < RT; ++r) acc[r][0] = acc[r][1] = _mm512_setzero_ps();
+    for (int s = 0; s < spans16; ++s) {
+      const int u0 = 16 * s;
+      __m512i u[8];
+      alignas(64) float f0[16];
+      for (int k = 0; k < 8; ++k) {
+        u[k] = _mm512_xor_si512(_mm512_loadu_si512(w + 32 * size_t(u0 + 2 * k)), sign_bit);
+        const int slot = ((k & 4) << 1) + (k & 3);
+        f0[slot] = halves[d[u0 + 2 * k]];
+        f0[slot + 4] = halves[d[u0 + 2 * k + 1]];
+      }
+      const __m512 v0 = _mm512_load_ps(f0);
+      for (int r = 0; r < RT; ++r) {
+        const int8_t* xr = x[r] + 32 * size_t(u0);
+        __m512i p[8];
+        for (int k = 0; k < 8; ++k) p[k] = _mm512_dpbusd_epi32(zero, u[k], _mm512_loadu_si512(xr + 64 * k));
+        const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));
+        const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));
+        const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));
+        const __m512i s45 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[4], p[5]), _mm512_unpackhi_epi32(p[4], p[5]));
+        const __m512i s67 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[6], p[7]), _mm512_unpackhi_epi32(p[6], p[7]));
+        const __m512i sB = _mm512_add_epi32(_mm512_unpacklo_epi64(s45, s67), _mm512_unpackhi_epi64(s45, s67));
+        const __m512i dots = _mm512_sub_epi32(
+            _mm512_add_epi32(_mm512_shuffle_i32x4(sA, sB, 0x88), _mm512_shuffle_i32x4(sA, sB, 0xDD)),
+            _mm512_loadu_si512(bias + size_t(r) * stride_u + u0));
+        const __m512 dv = _mm512_loadu_ps(dx_ord + size_t(r) * stride_u + u0);
+        acc[r][s & 1] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots), _mm512_mul_ps(dv, v0), acc[r][s & 1]);
+      }
+    }
+    if (has_tail8) {
+      const int u0 = 16 * spans16;
+      __m512i u[4];
+      alignas(64) float f0[16] = {};
+      for (int k = 0; k < 4; ++k) {
+        u[k] = _mm512_xor_si512(_mm512_loadu_si512(w + 32 * size_t(u0 + 2 * k)), sign_bit);
+        f0[k] = halves[d[u0 + 2 * k]];
+        f0[k + 4] = halves[d[u0 + 2 * k + 1]];
+      }
+      const __m512 v0 = _mm512_load_ps(f0);
+      constexpr __mmask16 kLow8 = 0x00FF;
+      for (int r = 0; r < RT; ++r) {
+        const int8_t* xr = x[r] + 32 * size_t(u0);
+        __m512i p[4];
+        for (int k = 0; k < 4; ++k) p[k] = _mm512_dpbusd_epi32(zero, u[k], _mm512_loadu_si512(xr + 64 * k));
+        const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));
+        const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));
+        const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));
+        const __m512i dots = _mm512_sub_epi32(
+            _mm512_add_epi32(_mm512_shuffle_i32x4(sA, sA, 0x88), _mm512_shuffle_i32x4(sA, sA, 0xDD)),
+            _mm512_loadu_si512(bias + size_t(r) * stride_u + u0));
+        const __m512 dv = _mm512_loadu_ps(dx_ord + size_t(r) * stride_u + u0);
+        acc[r][spans16 & 1] =
+            _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(dots), _mm512_mul_ps(dv, v0), acc[r][spans16 & 1], kLow8);
+      }
+    }
+    for (int r = 0; r < RT; ++r) out[r][n] = tree32_512_evodd(acc[r][0], acc[r][1]) * job.gain;
+  }
+}
+
+void q8_0_avx512_rows(const CpuGateUpJob& job, int c0, int c1) {
+  for (int start = 0; start < job.rows; start += 8) {
+    switch (std::min(8, job.rows - start)) {
+      case 1: q8_0_avx512_tile<1>(job, c0, c1, start); break;
+      case 2: q8_0_avx512_tile<2>(job, c0, c1, start); break;
+      case 3: q8_0_avx512_tile<3>(job, c0, c1, start); break;
+      case 4: q8_0_avx512_tile<4>(job, c0, c1, start); break;
+      case 5: q8_0_avx512_tile<5>(job, c0, c1, start); break;
+      case 6: q8_0_avx512_tile<6>(job, c0, c1, start); break;
+      case 7: q8_0_avx512_tile<7>(job, c0, c1, start); break;
+      default: q8_0_avx512_tile<8>(job, c0, c1, start); break;
+    }
+  }
+}
+
+// NVFP4 planes on 8-bit inputs on AVX-512 VNNI: codes mapped through fp4_biased (unsigned 0..24) into 16-unit spans
+// of vpdpbusd, subtracting precomputed 12 * sum(x) per 16-value half; up to eight input rows share one weight decode.
+template <int RT>
+FLYX_GU_NOINLINE FLYX_GU_VNNI void nvfp4_q8_avx512_tile(const CpuGateUpJob& job, int c0, int c1, int start) {
+  const int K = job.K, units = K / 32, spans16 = units / 16;
+  const bool has_tail8 = (units % 16) != 0;
+  const size_t stride_u = size_t(spans16 + (has_tail8 ? 1 : 0)) * 16;
+  const auto& half_e4m3 = half_e4m3_values();
+  const auto* S = static_cast<const uint8_t*>(job.scales);
+  const __m512i table = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(fp4_biased().data())));
+  const __m512i zero = _mm512_setzero_si512();
+  const __m256i nibble = _mm256_set1_epi8(0x0F);
+  float* sc_buf = scratch_floats(3 * size_t(RT) * stride_u);
+  float* dx_ord = sc_buf;
+  auto* bias_lo = reinterpret_cast<int32_t*>(sc_buf + size_t(RT) * stride_u);
+  auto* bias_hi = reinterpret_cast<int32_t*>(sc_buf + 2 * size_t(RT) * stride_u);
+  const int8_t* x[RT];
+  float* out[RT];
+  for (int r = 0; r < RT; ++r) {
+    const int src = job.x_rows ? job.x_rows[start + r] : start + r;
+    const int dst = job.out_rows ? job.out_rows[start + r] : start + r;
+    x[r] = job.x + size_t(src) * K;
+    const float* dx = job.dx + size_t(src) * units;
+    out[r] = job.out + size_t(dst) * job.ld_out;
+    float* d_dst = dx_ord + size_t(r) * stride_u;
+    int32_t* lo_dst = bias_lo + size_t(r) * stride_u;
+    int32_t* hi_dst = bias_hi + size_t(r) * stride_u;
+    auto half_bias = [&](int u, int h) {
+      int sum = 0;
+      const int8_t* p = x[r] + 32 * size_t(u) + 16 * h;
+      for (int i = 0; i < 16; ++i) sum += int(p[i]);
+      return sum * 12;
+    };
+    for (int s = 0; s < spans16; ++s) {
+      const int u0 = 16 * s;
+      for (int k = 0; k < 8; ++k) {
+        const int slot = ((k & 4) << 1) + (k & 3);
+        d_dst[u0 + slot] = dx[u0 + 2 * k];
+        d_dst[u0 + slot + 4] = dx[u0 + 2 * k + 1];
+        lo_dst[u0 + slot] = half_bias(u0 + 2 * k, 0);
+        hi_dst[u0 + slot] = half_bias(u0 + 2 * k, 1);
+        lo_dst[u0 + slot + 4] = half_bias(u0 + 2 * k + 1, 0);
+        hi_dst[u0 + slot + 4] = half_bias(u0 + 2 * k + 1, 1);
+      }
+    }
+    if (has_tail8) {
+      const int u0 = 16 * spans16;
+      std::fill_n(d_dst + u0, 16, 0.f);
+      std::fill_n(lo_dst + u0, 16, 0);
+      std::fill_n(hi_dst + u0, 16, 0);
+      for (int k = 0; k < 4; ++k) {
+        d_dst[u0 + k] = dx[u0 + 2 * k];
+        d_dst[u0 + k + 4] = dx[u0 + 2 * k + 1];
+        lo_dst[u0 + k] = half_bias(u0 + 2 * k, 0);
+        hi_dst[u0 + k] = half_bias(u0 + 2 * k, 1);
+        lo_dst[u0 + k + 4] = half_bias(u0 + 2 * k + 1, 0);
+        hi_dst[u0 + k + 4] = half_bias(u0 + 2 * k + 1, 1);
+      }
+    }
+  }
+  for (int n = c0; n < c1; ++n) {
+    const uint8_t* q = job.payload + size_t(n) * (K / 2);
+    const uint8_t* sc = S + size_t(n) * (K / 16);
+    __m512 acc[RT][2];
+    for (int r = 0; r < RT; ++r) acc[r][0] = acc[r][1] = _mm512_setzero_ps();
+    for (int s = 0; s < spans16; ++s) {
+      const int u0 = 16 * s;
+      __m512i u[8];
+      alignas(64) float f0[16], f1[16];
+      for (int k = 0; k < 8; ++k) {
+        const __m256i bytes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 16 * size_t(u0 + 2 * k)));
+        const __m256i lo = _mm256_and_si256(bytes, nibble);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(bytes, 4), nibble);
+        const __m256i a = _mm256_unpacklo_epi8(lo, hi), c = _mm256_unpackhi_epi8(lo, hi);
+        const __m512i ac = _mm512_inserti64x4(_mm512_castsi256_si512(a), c, 1);
+        u[k] = _mm512_shuffle_epi8(table, _mm512_shuffle_i32x4(ac, ac, 0xD8));
+        const int slot = ((k & 4) << 1) + (k & 3);
+        const uint8_t* sk = sc + 2 * size_t(u0 + 2 * k);
+        f0[slot] = half_e4m3[sk[0]];
+        f1[slot] = half_e4m3[sk[1]];
+        f0[slot + 4] = half_e4m3[sk[2]];
+        f1[slot + 4] = half_e4m3[sk[3]];
+      }
+      const __m512 v0 = _mm512_load_ps(f0), v1 = _mm512_load_ps(f1);
+      for (int r = 0; r < RT; ++r) {
+        const int8_t* xr = x[r] + 32 * size_t(u0);
+        __m512i p[8];
+        for (int k = 0; k < 8; ++k) p[k] = _mm512_dpbusd_epi32(zero, u[k], _mm512_loadu_si512(xr + 64 * k));
+        const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));
+        const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));
+        const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));
+        const __m512i s45 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[4], p[5]), _mm512_unpackhi_epi32(p[4], p[5]));
+        const __m512i s67 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[6], p[7]), _mm512_unpackhi_epi32(p[6], p[7]));
+        const __m512i sB = _mm512_add_epi32(_mm512_unpacklo_epi64(s45, s67), _mm512_unpackhi_epi64(s45, s67));
+        const __m512i lo = _mm512_sub_epi32(_mm512_shuffle_i32x4(sA, sB, 0x88),
+                                            _mm512_loadu_si512(bias_lo + size_t(r) * stride_u + u0));
+        const __m512i hi = _mm512_sub_epi32(_mm512_shuffle_i32x4(sA, sB, 0xDD),
+                                            _mm512_loadu_si512(bias_hi + size_t(r) * stride_u + u0));
+        const __m512 dv = _mm512_loadu_ps(dx_ord + size_t(r) * stride_u + u0);
+        __m512& lane = acc[r][s & 1];
+        lane = _mm512_fmadd_ps(_mm512_cvtepi32_ps(lo), _mm512_mul_ps(dv, v0), lane);
+        lane = _mm512_fmadd_ps(_mm512_cvtepi32_ps(hi), _mm512_mul_ps(dv, v1), lane);
+      }
+    }
+    if (has_tail8) {
+      const int u0 = 16 * spans16;
+      __m512i u[4];
+      alignas(64) float f0[16] = {}, f1[16] = {};
+      for (int k = 0; k < 4; ++k) {
+        const __m256i bytes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 16 * size_t(u0 + 2 * k)));
+        const __m256i lo = _mm256_and_si256(bytes, nibble);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(bytes, 4), nibble);
+        const __m256i a = _mm256_unpacklo_epi8(lo, hi), c = _mm256_unpackhi_epi8(lo, hi);
+        const __m512i ac = _mm512_inserti64x4(_mm512_castsi256_si512(a), c, 1);
+        u[k] = _mm512_shuffle_epi8(table, _mm512_shuffle_i32x4(ac, ac, 0xD8));
+        const uint8_t* sk = sc + 2 * size_t(u0 + 2 * k);
+        f0[k] = half_e4m3[sk[0]];
+        f1[k] = half_e4m3[sk[1]];
+        f0[k + 4] = half_e4m3[sk[2]];
+        f1[k + 4] = half_e4m3[sk[3]];
+      }
+      const __m512 v0 = _mm512_load_ps(f0), v1 = _mm512_load_ps(f1);
+      constexpr __mmask16 kLow8 = 0x00FF;
+      for (int r = 0; r < RT; ++r) {
+        const int8_t* xr = x[r] + 32 * size_t(u0);
+        __m512i p[4];
+        for (int k = 0; k < 4; ++k) p[k] = _mm512_dpbusd_epi32(zero, u[k], _mm512_loadu_si512(xr + 64 * k));
+        const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));
+        const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));
+        const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));
+        const __m512i lo = _mm512_sub_epi32(_mm512_shuffle_i32x4(sA, sA, 0x88),
+                                            _mm512_loadu_si512(bias_lo + size_t(r) * stride_u + u0));
+        const __m512i hi = _mm512_sub_epi32(_mm512_shuffle_i32x4(sA, sA, 0xDD),
+                                            _mm512_loadu_si512(bias_hi + size_t(r) * stride_u + u0));
+        const __m512 dv = _mm512_loadu_ps(dx_ord + size_t(r) * stride_u + u0);
+        __m512& lane = acc[r][spans16 & 1];
+        lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(lo), _mm512_mul_ps(dv, v0), lane, kLow8);
+        lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(hi), _mm512_mul_ps(dv, v1), lane, kLow8);
+      }
+    }
+    for (int r = 0; r < RT; ++r) out[r][n] = tree32_512_evodd(acc[r][0], acc[r][1]) * job.gain;
+  }
+}
+
+void nvfp4_q8_avx512_rows(const CpuGateUpJob& job, int c0, int c1) {
+  for (int start = 0; start < job.rows; start += 8) {
+    switch (std::min(8, job.rows - start)) {
+      case 1: nvfp4_q8_avx512_tile<1>(job, c0, c1, start); break;
+      case 2: nvfp4_q8_avx512_tile<2>(job, c0, c1, start); break;
+      case 3: nvfp4_q8_avx512_tile<3>(job, c0, c1, start); break;
+      case 4: nvfp4_q8_avx512_tile<4>(job, c0, c1, start); break;
+      case 5: nvfp4_q8_avx512_tile<5>(job, c0, c1, start); break;
+      case 6: nvfp4_q8_avx512_tile<6>(job, c0, c1, start); break;
+      case 7: nvfp4_q8_avx512_tile<7>(job, c0, c1, start); break;
+      default: nvfp4_q8_avx512_tile<8>(job, c0, c1, start); break;
+    }
+  }
+}
 #endif
 
 void nvfp4_q8_rows(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa) {
 #ifdef FLYX_GU_X86
+  if (isa >= CpuIsa::avx512) return nvfp4_q8_avx512_rows(job, c0, c1);
   if (isa >= CpuIsa::avx2) return nvfp4_q8_avx2_rows(job, c0, c1);
 #endif
   nvfp4_q8_scalar(job, c0, c1);
@@ -981,6 +1301,7 @@ void nvfp4_rows(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa) {
 
 void q8_0_rows(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa) {
 #ifdef FLYX_GU_X86
+  if (isa >= CpuIsa::avx512) return q8_0_avx512_rows(job, c0, c1);
   if (isa >= CpuIsa::avx2) return q8_0_avx2_rows(job, c0, c1);
 #endif
   q8_0_scalar(job, c0, c1);
