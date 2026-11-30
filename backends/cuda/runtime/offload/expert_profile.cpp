@@ -34,7 +34,8 @@ constexpr uint32_t kVersion = 2;
 constexpr size_t kEdge = 64u << 10;
 // Serializes read/add/rename across engines and processes. The OS releases the lock on exit. It never waits: a lock
 // another engine holds (or one a suspended process or a stalled network share keeps) is contention, and the caller
-// keeps its counts for a later merge.
+// keeps its counts for a later merge.  The empty `.lock` file stays beside the profile: removing it after the release
+// would let a third engine create and lock a new one while a second still holds the old, two merges at once.
 class ProfileLock {
  public:
   explicit ProfileLock(std::filesystem::path path) {
