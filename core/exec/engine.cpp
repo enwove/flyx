@@ -1913,6 +1913,20 @@ plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
                                  ledger_.budget() ? budget_.sessions_room : UINT64_MAX, host_room());
 }
 
+bool Engine::session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const {
+  const flyx_seq_layout& loaded = full_session_.layout;
+  if (layout.method != loaded.method || layout.method_arg != loaded.method_arg ||
+      layout.strata_from != loaded.strata_from)
+    return *err = "another K/V method, copy or AUTO switch than the loaded sessions'", false;
+  *out = {};
+  out->layout = layout;
+  if (api_->seq_size(bm_, &layout, &out->size) != 0) {
+    const char* detail = api_->last_error();
+    return *err = std::string("seq_size: ") + (detail && *detail ? detail : "refused"), false;
+  }
+  return true;
+}
+
 bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err) {
   static std::atomic<uint64_t> next_id{1};
   const auto owner = std::to_string(next_id++);

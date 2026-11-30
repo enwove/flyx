@@ -307,6 +307,10 @@ class Engine {
   int sessions_that_fit() const;  // more sessions the budget allows now (large number if unknown)
   const plan::SessionPlan& full_session() const { return full_session_; }
   plan::SessionPlan plan_for_capacity(int capacity) const;
+  // A session of `layout` with its bill (seq_size): another placement of the same caches for Session::relayout,
+  // whose snapshots load across placements only.  So `layout` keeps the loaded sessions' method, its argument and
+  // their literal AUTO switch; false with *err where it does not or the backend refuses it.
+  bool session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const;
   bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err);
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
   uint64_t host_room() const { return host_ledger_.budget(); }

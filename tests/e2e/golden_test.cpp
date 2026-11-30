@@ -16,6 +16,7 @@
 // read through the copy ring at long contexts alone (copy_ring_rounds).
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -1736,6 +1737,119 @@ void snapshot_across_switches(const std::string& model, const std::string& backe
   check(load(same_s, between, tokens[size_t(mid)]) == mid && save(same.get(), same_s, -1, &again) == mid &&
             again == between,
         "under the same switch it loads, every checkpoint byte restored");
+}
+
+// A session moved to another placement of its caches between turns (Session::relayout, a request's plan): the same
+// tokens, and the last round's logits, as a session that never moves; there and back again.  The CPU reference
+// places nothing, so there it checks the state's way through host memory alone.
+void relayout_turns(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt,
+                    const std::vector<int32_t>& want) {
+  const int turns = 3, n = std::max(4, static_cast<int>(want.size()) / 4);
+  // Each turn's prompt: the one before, its reply and the first of the prompt again.  first: the layout the session
+  // starts on (null: the engine's); moves[t - 1]: the plan turn t starts on (none past its end); *refused: whether a
+  // move was refused, the session staying where it was.
+  auto run = [&](Engine* e, const flyx_seq_layout* first, const std::vector<plan::SessionPlan>& moves,
+                 std::vector<float>* logits, std::string* what, bool* refused = nullptr) {
+    Session s(e);
+    std::string err;
+    plan::SessionPlan start = e->full_session();
+    if (first && !e->session_plan(*first, &start, &err)) return *what = "plan: " + err, std::vector<int32_t>{-1};
+    if (!s.init(start, &err)) return *what = "init: " + err, std::vector<int32_t>{-1};
+    std::vector<int32_t> out, p = prompt;
+    for (int t = 0; t < turns; ++t) {
+      int at = 0;
+      if (t > 0 && size_t(t) <= moves.size()) {
+        const plan::SessionPlan& to = moves[size_t(t) - 1];
+        Session::Relayout r;
+        const bool ok = s.relayout(to, p, &r, &err);
+        if (refused) *refused = !ok && !r.moved && s.seq() && r.at == r.from && r.at > 0;
+        if (!ok && !(refused && *refused))
+          return *what = "turn " + std::to_string(t) + ": " + err, std::vector<int32_t>{-1};
+        if (ok && (!r.moved || r.at != r.from || r.at <= 0 || r.bytes == 0 ||
+                   s.plan().layout.device_positions != to.layout.device_positions ||
+                   s.plan().layout.copy_host != to.layout.copy_host))
+          return *what = "turn " + std::to_string(t) + ": moved " + std::to_string(r.moved) + ", state at " +
+                         std::to_string(r.from) + " -> " + std::to_string(r.at) + ", " + std::to_string(r.bytes) +
+                         " bytes",
+                 std::vector<int32_t>{-1};
+        at = r.at;
+      }
+      const Out o = gen(s, p, n);
+      if (o.usage.reused_tokens < at)
+        return *what = "turn " + std::to_string(t) + " reused " + std::to_string(o.usage.reused_tokens) +
+                       " tokens of a state at " + std::to_string(at),
+               std::vector<int32_t>{-1};
+      out.insert(out.end(), o.tokens.begin(), o.tokens.end());
+      p.insert(p.end(), o.tokens.begin(), o.tokens.end());
+      p.insert(p.end(), prompt.begin(), prompt.begin() + std::ptrdiff_t(std::min<size_t>(prompt.size(), 24)));
+    }
+    logits->assign(size_t(e->model().desc().vocab), 0.f);
+    if (e->api()->logits(s.seq(), 0, logits->data()) != 0) logits->clear();
+    return out;
+  };
+  // "the same tokens and logits", else where they part and the logits' largest difference.
+  auto same = [&](const std::vector<int32_t>& got, const std::vector<int32_t>& want, const std::vector<float>& lg,
+                  const std::vector<float>& lw, const std::string& what) {
+    std::string note = what.empty() ? "" : " (" + what + ")";
+    if (got != want) note += ": " + first_difference(got, want);
+    if (lg.size() != lw.size() || lw.empty()) {
+      note += ": no logits";
+    } else if (lg != lw) {
+      float most = 0;
+      for (size_t i = 0; i < lw.size(); ++i) most = std::max(most, std::fabs(lg[i] - lw[i]));
+      note += ": logits differ by " + std::to_string(most) + " at most";
+    }
+    return std::pair{got.size() == size_t(turns * n) && got == want && !lw.empty() && lg == lw, note};
+  };
+  auto there_and_back = [&](Engine* e, const std::string& label) {
+    flyx_seq_layout gpu = e->kv_layout();
+    gpu.device_positions = gpu.max_ctx;
+    gpu.copy_host = 0;
+    plan::SessionPlan on_gpu;
+    std::string err;
+    if (!e->session_plan(gpu, &on_gpu, &err)) {
+      check(false, label + ": the GPU's plan: " + err);
+      return;
+    }
+    std::vector<float> still, placed, moved;
+    std::string what;
+    const auto want_tokens = run(e, nullptr, {}, &still, &what);
+    // placed on the GPU from the start, never moved: placement alone (the bits the same wherever a position is)
+    const auto from_start = run(e, &gpu, {}, &placed, &what);
+    const auto [ok0, note0] = same(from_start, want_tokens, placed, still, what);
+    check(ok0, label + ": a session on the GPU from the start, the tokens and logits of one in host memory" + note0);
+    what.clear();
+    const auto got = run(e, nullptr, {on_gpu, e->full_session()}, &moved, &what);
+    const auto [ok, note] = same(got, want_tokens, moved, still, what);
+    check(ok, label + ": moved to the GPU and back between turns, the tokens and logits of a session that stays" + note);
+  };
+  {
+    // The CUDA backend keeps a round's logits only where the head is not certified (logits()).
+    const std::string logits = backend == "cuda" ? "head_cert=0" : "";
+    auto plain = make(model, backend, false, "", false, logits, false, 512, kReferenceWidth, false, 0);
+    there_and_back(plain.get(), "relayout, K/V in host memory");
+    auto spec = make(model, backend, true, g_block, false, logits, false, 512, kReferenceWidth, false, 0);
+    there_and_back(spec.get(), "relayout, K/V in host memory, " + block_label());
+    // a plan the engine refuses (more host memory than it has): the session goes on where it was
+    plan::SessionPlan greedy = plain->full_session();
+    greedy.size.host = uint64_t(1) << 62;
+    std::vector<float> still, kept;
+    std::string what;
+    bool refused = false;
+    const auto want_tokens = run(plain.get(), nullptr, {}, &still, &what);
+    const auto got = run(plain.get(), nullptr, {greedy}, &kept, &what, &refused);
+    const auto [ok, note] = same(got, want_tokens, kept, still, what);
+    check(refused && ok, "relayout refused (more host memory than the engine has): the session stays, the same "
+                         "tokens and logits" + note);
+  }
+  if (backend != "cuda") return;
+  const std::string narrow = "strata_denom=8,strata_least=1,head_cert=0";
+  auto strata = make(model, backend, false, "", false, narrow, false, 512, kReferenceWidth, false, 0, "strata", 0);
+  check(strata->kv_layout().copy_host >= 2, "relayout, strata: the copies in host memory to start with");
+  there_and_back(strata.get(), "relayout, strata, the K/V and the copies in host memory");
+  auto aut = make(model, backend, false, "", false, narrow + ",strata_from=160", false, 512, kReferenceWidth, false, 0,
+                  "auto", 0);
+  there_and_back(aut.get(), "relayout, auto (switch at 160), the K/V and the copies in host memory");
 }
 
 void strata_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt,
@@ -4705,6 +4819,7 @@ int main(int argc, char** argv) {
       snapshot_through_host(mtp.get(), plain.get(), prompt, "snapshot, MTP", backend == "cpu_ref");
       kv_in_host_memory(model, backend, prompt, want);
       strata_rounds(model, backend, prompt, want);
+      relayout_turns(model, backend, prompt, want);
       mtp_window_checks(model, backend, prompt, want);
       rows_on_tensor_cores(model, backend, prompt, want);
     }

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 
+#include "core/os/os.h"
 #include "core/vision/media_span.h"
 
 namespace flyx {
@@ -43,6 +44,131 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure*
   plan_ = plan;
   init_error_.clear();
   return true;
+}
+
+bool Session::detach(Parked* out, std::string* err) {
+  *out = {};
+  out->from = out->at = state_pos_;
+  out->plan = plan_;
+  out->t0 = os::now_ms();
+  if (!seq_) return *err = "relayout: the session has no sequence", false;
+  const auto* api = e_->api();
+  auto backend_error = [&](const char* what) {
+    const char* detail = api->last_error();
+    return std::string("relayout: ") + what + (detail && *detail ? std::string(": ") + detail : std::string());
+  };
+  // The state as bytes, through a checkpoint of it.  Any slot will do: every checkpoint goes with the old sequence.
+  if (state_pos_ > 0 && !needs_reset_) {
+    const int slot = std::max(0, checkpoint_slot());
+    ck_[slot] = {};
+    const int at = api->checkpoint(seq_, slot);
+    if (at < 0 || at > state_pos_) return *err = backend_error("checkpoint"), false;
+    if (at > 0 && vision::inside_media_span(media_, at))
+      return *err = "relayout: the state's latest exact position is inside an image", false;
+    if (at > 0) {
+      uint64_t bytes = 0;
+      if (api->snapshot_bytes(seq_, slot, 0, &bytes) != 0) return *err = backend_error("snapshot_bytes"), false;
+      for (uint64_t off = 0; off < bytes; off += Parked::kPiece) {
+        out->pieces.emplace_back(api, std::min(Parked::kPiece, bytes - off));
+        if (!out->pieces.back().get()) {
+          *out = {};
+          return *err = "relayout: no host memory for the state's " + gb(bytes), false;
+        }
+        out->at_piece.push_back(out->pieces.back().get());
+      }
+      const flyx_host_pieces dst{out->at_piece.data(), static_cast<int32_t>(out->at_piece.size()), 0, Parked::kPiece};
+      if (api->snapshot_save(seq_, slot, 0, &dst, bytes) != at) {
+        *out = {};
+        return *err = backend_error("snapshot_save"), false;
+      }
+      out->bytes = bytes;
+    }
+    out->at = at;
+  } else {
+    out->at = 0;
+  }
+  // The sequence and its leases go: the next layout may need their room.
+  api->seq_free(seq_);
+  seq_ = nullptr;
+  e_->release_mapped(plan_.size.host_mapped);
+  host_lease_.release();
+  lease_.release();
+  init_error_ = "the session is between layouts";
+  return true;
+}
+
+bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
+                     std::string* err) {
+  *out = {};
+  out->from = parked.from;
+  if (seq_) return *err = "relayout: the session already has a sequence", false;
+  const auto* api = e_->api();
+  std::string refused;
+  out->moved = init(to, &refused);
+  auto forget_state = [&]() {
+    state_pos_ = 0;
+    tokens_.clear();
+    media_.clear();
+    rounds_.forget();
+    for (auto& ck : ck_) ck = {};
+    tail_from_ = tail_to_ = -1;
+    canon_ = 0;
+    disk_tip_ = 0;
+  };
+  if (!out->moved) {
+    std::string back;
+    if (!init(parked.plan, &back)) {
+      forget_state();
+      out->ms = os::now_ms() - parked.t0;
+      return *err = "relayout: " + refused + "; the old layout could not be created again: " + back, false;
+    }
+  }
+  needs_reset_ = false;
+  int pos = 0;
+  std::string lost;
+  if (parked.at > 0) {
+    const size_t at = size_t(parked.at);
+    const int32_t anchor = at < tokens_.size() ? tokens_[at] : at < next.size() ? next[at] : 0;
+    const flyx_host_pieces src{parked.at_piece.data(), static_cast<int32_t>(parked.at_piece.size()), 0, Parked::kPiece};
+    pos = api->snapshot_load(seq_, &src, parked.bytes, anchor);
+    if (pos != parked.at) {
+      const char* detail = api->last_error();
+      lost = pos < 0 ? std::string("relayout: snapshot_load") + (detail && *detail ? std::string(": ") + detail : "")
+                     : "relayout: the state came back at another position";
+      pos = 0;
+      needs_reset_ = api->rewind(seq_, 0, next.empty() ? 0 : next.front()) != 1;
+    }
+  }
+  // The new sequence holds the state at `pos` and no checkpoint.  Its bits are the old sequence's there, so the round
+  // tail, the canonical prefix and the disk lineage up to `pos` still hold.
+  for (auto& ck : ck_) ck = {};
+  if (pos == 0) {
+    forget_state();
+  } else {
+    cut_checkpoints(pos);
+    state_pos_ = pos;
+    if (tokens_.size() > size_t(pos) + 1) tokens_.resize(size_t(pos) + 1);
+    media_ = vision::slice_media_prefix(media_, size_t(pos));
+    rounds_.cut(tokens_.size());
+  }
+  out->bytes = parked.bytes;
+  out->at = pos;
+  out->ms = os::now_ms() - parked.t0;
+  parked = {};
+  if (!lost.empty()) return *err = lost, false;
+  if (!out->moved) return *err = "relayout: " + refused + " (kept the old layout)", false;
+  return true;
+}
+
+bool Session::relayout(const plan::SessionPlan& to, const std::vector<int32_t>& next, Relayout* out,
+                       std::string* err) {
+  Parked parked;
+  if (!detach(&parked, err)) {
+    *out = {};
+    out->from = out->at = state_pos_;
+    return false;
+  }
+  return attach(to, parked, next, out, err);
 }
 
 namespace {
@@ -239,19 +365,21 @@ void Session::publish(const std::vector<int32_t>& prompt, const std::vector<int3
   }
 }
 
+int Session::checkpoint_slot() const {
+  int slot = -1;
+  for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
+    if (ck_[c].keep || ck_[c].system) continue;
+    if (!ck_[c].valid) return c;
+    if (slot < 0 || ck_[c].stamp < ck_[slot].stamp) slot = c;
+  }
+  return slot;
+}
+
 bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, Anchor anchor, bool share,
                               const std::vector<interfaces::MediaSpan>* media) {
   const auto& pm = media ? *media : media_;
   // An empty slot, else the least recently used one; a kept checkpoint stays.
-  int slot = -1;
-  for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
-    if (ck_[c].keep || ck_[c].system) continue;
-    if (!ck_[c].valid) {
-      slot = c;
-      break;
-    }
-    if (slot < 0 || ck_[c].stamp < ck_[slot].stamp) slot = c;
-  }
+  const int slot = checkpoint_slot();
   if (slot < 0) return false;
   // The backend may keep an earlier position (a chunk boundary a fresh prefill reproduces exactly).
   const auto* api = e_->api();
