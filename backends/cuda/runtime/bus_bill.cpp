@@ -268,10 +268,12 @@ void BusBill::publish(bool verbose) {
   constexpr const char* names[] = {"cold_experts","hosted_copies","exact_host_rows","staging","maintenance","other"};
   for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
     const auto& c = bill_.classes[i];
-    std::fprintf(stderr, "flyx-cuda: bus bill %s RX=%llu TX=%llu seconds=%.7f estimated_RX/round=%.1f estimated_TX/round=%.1f observed_visits=%llu represented_visits=%llu\n", names[i],
+    const auto divisor = i == FLYX_BUS_MAINTENANCE ? bill_.rounds : bill_.samples;
+    std::fprintf(stderr, "flyx-cuda: bus bill %s RX=%llu TX=%llu seconds=%.7f estimated_RX/round=%.1f estimated_TX/round=%.1f observed_visits=%llu represented_visits=%llu seconds/round=%.7f RX/round=%.1f TX/round=%.1f\n", names[i],
                  (unsigned long long)c.rx_bytes, (unsigned long long)c.tx_bytes, c.seconds,
                  bill_.estimated_rx_per_round[i], bill_.estimated_tx_per_round[i], (unsigned long long)bill_.observed_visits[i],
-                 (unsigned long long)bill_.represented_visits[i]);
+                 (unsigned long long)bill_.represented_visits[i], divisor ? c.seconds / divisor : -1.,
+                 divisor ? double(c.rx_bytes) / divisor : -1., divisor ? double(c.tx_bytes) / divisor : -1.);
   }
 }
 }  // namespace flyx::cuda

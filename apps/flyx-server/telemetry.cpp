@@ -203,7 +203,9 @@ ojson snapshot_json(const Server& s, int recent) {
     device["bus_bill"] = {{"rounds", bill.rounds}, {"committed_tokens", bill.tokens}, {"sampled_rounds", bill.samples},
       {"decode", interval(bill.decode, 1)}, {"reference_rounds", bill.reference_rounds}, {"reference", interval(bill.reference, 1)}, {"per_sampled_round", per_round}, {"estimated_bytes_per_round", estimated},
       {"hosted_scan_payload_bytes", bill.hosted_scan_payload_bytes}, {"exact_scan_payload_bytes", bill.exact_scan_payload_bytes},
-      {"maintenance", interval(bill.classes[FLYX_BUS_MAINTENANCE], 1)}, {"overlapping_requests", bool(bill.shared_device)},
+      {"maintenance", interval(bill.classes[FLYX_BUS_MAINTENANCE], 1)},
+      {"maintenance_per_round", interval(bill.classes[FLYX_BUS_MAINTENANCE], bill.rounds)},
+      {"overlapping_requests", bool(bill.shared_device)},
       {"hosted_copy_count", bill.hosted_copies}, {"max_scanned_prefix", bill.scanned_prefix},
       {"cpu_ms_per_token", bill.tokens && bill.process_cpu_seconds >= 0 ?
          ojson(1000 * bill.process_cpu_seconds / bill.tokens) : ojson(nullptr)},
