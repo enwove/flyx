@@ -224,8 +224,7 @@ struct KernelOptions {
                                 // the weighted sums of the down pairs in float4
   bool moe_w4a4_fast = false;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
                                 // sm_120a e2m1x2 conversions
-  // Prompt-pass dense GEMM and fusion options, each the same bits as without it:
-  bool q8_prefill_fast = false;    // Q8_0 weights' prefill GEMM in 8 bits: cp.async pipeline, swizzled ldmatrix tile
+  // Prompt-pass fusion and launch options, each the same bits as without it:
   bool prefill_proj_fuse = false;  // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
   bool attn_heavy_first = false;   // relative attention's prefill: the blocks of the last rows (the most keys) first
