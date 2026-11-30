@@ -606,13 +606,14 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& r
   // the spare room a pass at a time rather than by halving (halving made the first token 10-11% slower between
   // neighbouring splits, NVFP4 at 84 and 86 experts per layer).  The workspace is taken to grow with the rows (its
   // fixed part too, which errs toward narrower), then the actual workspace and sequence bills are verified with the
-  // unchanged layout; a refusal (a reload) retries with half the passes, as many reloads at most as halving took.
+  // unchanged layout; a refusal (a reload) retries a quarter narrower, a whole pass at least: halving there left NVFP4
+  // at 85 experts with 2,048-row passes where 3,072 fit (its first token 12% slower than at 84 or 86 experts).
   const int base = prefill_chunk_;
   const int most = std::min(opt_.max_ctx, retry_rows ? retry_rows : most_rows) / base;
   const double fits = 1.0 + double(spare) / double(budget_.workspace.bytes());
   const int rows = base * std::max(1, int(std::min<double>(most, fits)));
   if (rows <= base) return true;
-  retry_rows = base * std::max(1, rows / base / 2);
+  retry_rows = std::max(base, rows - std::max(base, rows / 4 / base * base));
   flyx_plan* wide = nullptr;
   if (plan::lower_prefill(api_, bm_, *model_, rows, &wide) != 0) return false;
   if (!plan::refit_workspace(api_, bm_, tiers, sessions, host_room, &ledger_, &budget_)) {
