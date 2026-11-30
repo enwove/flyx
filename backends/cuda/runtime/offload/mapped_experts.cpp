@@ -361,7 +361,7 @@ bool ExpertAddressSpace::record_decode(Histogram& h) {
 void ExpertAddressSpace::observe(bool between_requests) {
   uint64_t visited = full_routes_, resident = full_routes_;
   full_routes_ = 0;
-  double sampled_rows = 0, remote_rows = 0;
+  double sampled_rows = 0;
   for (auto& [pair, h] : histograms_) {
     const size_t n = h.order.scores.size();
     CK(cudaMemcpy(h.order.counts.data(), h.device, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -395,7 +395,6 @@ void ExpertAddressSpace::observe(bool between_requests) {
       const double rows = double(count) / h.top_k;
       const double host_rows = rows * host_row_share(double(count), double(cold), h.top_k);
       sampled_rows += rows;
-      remote_rows += host_rows;
       if (user_started_ || !warm_start_) {
         h.observed_rows = 0.5 * h.observed_rows + rows;
         h.observed_host_rows = 0.5 * h.observed_host_rows + host_rows;
@@ -403,10 +402,7 @@ void ExpertAddressSpace::observe(bool between_requests) {
     }
   }
   CK(cudaStreamSynchronize(nullptr));  // the last histogram reset precedes the next nonblocking reader stream
-  if (sampled_rows && (user_started_ || !warm_start_)) {
-    observed_rows_ = 0.5 * observed_rows_ + sampled_rows;
-    observed_remote_rows_ = 0.5 * observed_remote_rows_ + remote_rows;
-  }
+  if (sampled_rows && (user_started_ || !warm_start_)) observed_rows_ = 0.5 * observed_rows_ + sampled_rows;
   hits_ += resident;
   slots_ += visited;
   if (verbose_ && visited)

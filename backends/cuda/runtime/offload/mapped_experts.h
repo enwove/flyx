@@ -158,7 +158,7 @@ private:
   size_t granule_ = 0, sessions_ = 0;
   uint64_t hits_ = 0, slots_ = 0, full_routes_ = 0;
   bool failed_ = false, pending_ = false, verbose_ = false;
-  double observed_rows_ = 0, observed_remote_rows_ = 0;
+  double observed_rows_ = 0;  // decaying decode rows observed (nonzero: the warm placement has served some)
   std::filesystem::path profile_;
   uint64_t fingerprint_ = kFingerprintSeed;
   size_t requests_ = 0;
