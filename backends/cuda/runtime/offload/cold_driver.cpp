@@ -13,8 +13,9 @@
 
 namespace flyx::cuda {
 
-ColdDriver::ColdDriver(const uint32_t* ticket, uint32_t* published, Run run)
-    : ticket_(ticket), published_(published), run_(std::move(run)), thread_([this] { loop(); }) {}
+ColdDriver::ColdDriver(const uint32_t* ticket, uint32_t* published, int spin_us, Run run)
+    : ticket_(ticket), published_(published), spin_us_(std::max(0, spin_us)), run_(std::move(run)),
+      thread_([this] { loop(); }) {}
 
 ColdDriver::~ColdDriver() {
   drain();
@@ -75,12 +76,19 @@ void ColdDriver::take_error(const flyx_seq* seq) {
 
 bool ColdDriver::wait_ticket(const Visit& v) {
   const std::atomic_ref<uint32_t> word(*const_cast<uint32_t*>(ticket_));
-  // As HostHandoff::wait: spin first (a layer's routes come within a few hundred microseconds of the last); past that,
-  // give the core to others between looks.  No CUDA call here (drain() watches for a fault).
+  // A layer's routes come within a few hundred microseconds of the last: spin as the pool's workers do between visits
+  // (spin_us), then give the core to others between looks.  A yield is a system call a look: spinning past 4,096
+  // pauses through yields, the visit that followed ran its CPU work 1.5-2.7% slower (plain decode -0.8% on a Ryzen 9
+  // 7950X; the engine's own wait, which it replaced, spun in the CUDA driver).  No CUDA call here (drain() watches for
+  // a fault).
+  const auto started = std::chrono::steady_clock::now();
+  bool spinning = true;
   for (uint32_t spin = 0;; ++spin) {
     if (word.load(std::memory_order_acquire) == v.generation) return true;
     if (dead_.load(std::memory_order_acquire)) return false;
-    if (spin < 4096) {
+    if (spinning) {
+      if (!(spin & 63u) && std::chrono::steady_clock::now() - started > std::chrono::microseconds(spin_us_))
+        spinning = false;
 #if defined(_M_X64) || defined(__x86_64__)
       _mm_pause();
 #endif

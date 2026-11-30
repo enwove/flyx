@@ -44,8 +44,9 @@ class ColdDriver {
   // It makes no CUDA call, nor does the driver's thread otherwise.
   using Run = std::function<void(const Visit&, double waited)>;
   // ticket: the host word the GPU writes a visit's generation to once its routes and inputs are in host memory;
-  // published: the word this thread writes it to once the visit's cold rows are.
-  ColdDriver(const uint32_t* ticket, uint32_t* published, Run run);
+  // published: the word this thread writes it to once the visit's cold rows are.  spin_us: how long a wait for a
+  // ticket spins before it yields between looks (the pool's workers' window between visits, expert_cpu_spin_us).
+  ColdDriver(const uint32_t* ticket, uint32_t* published, int spin_us, Run run);
   ~ColdDriver();  // drains first: every queued visit's sum is released
   ColdDriver(const ColdDriver&) = delete;
   ColdDriver& operator=(const ColdDriver&) = delete;
@@ -65,6 +66,7 @@ class ColdDriver {
   bool wait_ticket(const Visit& v);  // false: the GPU failed
   const uint32_t* const ticket_;
   uint32_t* const published_;
+  const int spin_us_;
   const Run run_;
   std::mutex mu_;
   std::condition_variable work_, idle_;

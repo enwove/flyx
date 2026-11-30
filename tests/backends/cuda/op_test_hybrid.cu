@@ -1178,7 +1178,7 @@ void cold_driver_case() {
   std::vector<uint32_t> ran;
   bool timed_out = false;
   {
-    ColdDriver driver(ticket, published, [&](const ColdDriver::Visit& v, double) {
+    ColdDriver driver(ticket, published, 200, [&](const ColdDriver::Visit& v, double) {
       {
         std::lock_guard lock(mu);
         ran.push_back(v.generation);
