@@ -1547,6 +1547,54 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     session_host_least = 0;
     return true;
   };
+  // What an attempt whose weights opened lacks for its plans and a session, measured on that open model.  Passes longer
+  // than the least (kept for a named drafter, or the caller's size) are lowered again at the least prefill rows
+  // (kElasticMinPrefill; no reload) and the session placed beside them, the passes' buffers at the rows that did not
+  // fit taken as the least rows' workspace scaled to them (a pass's buffers grow with its rows; scaling the workspace's
+  // fixed part too errs toward a few experts fewer, never too few bytes); passes at the least are measured as they are.
+  // Where no session is placed (not even the reserve, or its fixed state), the deficit is the reserve's and the least a
+  // session keeps on the GPU.  0: not known (the least rows do not lower).
+  auto measure_shortfall = [&](plan::KvTiers at, int sessions) -> uint64_t {
+    const int rows = prefill_chunk_, cap = prefill_cap_;
+    const bool relower = rows > kElasticMinPrefill;
+    std::string why;
+    bool lowered_least = !relower && plans_.prefill != nullptr;  // at the least rows already: the plans as they are
+    if (relower) {
+      plans_.free(api_);
+      prefill_cap_ = kElasticMinPrefill;
+      lowered_least = lower_and_time(&why);
+    }
+    uint64_t need = 0;
+    if (lowered_least) {
+      flyx_memory_info mi{};
+      const bool known = api_->memory && api_->memory(bm_, &mi) == 0 && mi.total;
+      const uint64_t least = known ? mi.workspace : 0;
+      int asked = 0;
+      const bool placed = plan_memory(&at, sessions, &asked, &why);
+      uint64_t session = placed ? 0 : budget_.ctx_need_more;
+      if (!placed && !session && known && opt_.ctx_given && !opt_.ctx_max && api_->memory(bm_, &mi) == 0) {
+        // Not even the reserve, or a session's fixed state, beside the weights and these passes (no context to cut):
+        // the room the reserve and the least a session of the context asked for keeps on the GPU (its K/V and copies
+        // in host memory) lack.  A context the load chooses (--ctx max, the default) is left to the load estimate's
+        // own session, as before: sized for a 1,024-token session, Q2_K_XL at 8 GB free went to 90 experts and then
+        // to a 1,024-token context (the plan's GPU-only fallback says no shortfall to trade for), where the
+        // estimate's 82 experts hold all 1M of it.
+        const flyx_seq_layout in_host{initial_max_ctx, 0, at.method, at.method_arg, INT32_MAX, FLYX_STRATA_INHERIT};
+        flyx_seq_size s{};
+        const uint64_t keep = std::max<uint64_t>(device_reserve(mi.total), mi.reserve_floor);
+        if (api_->seq_size(bm_, &in_host, &s) == 0 && keep + s.device > mi.free) session = keep + s.device - mi.free;
+      }
+      if (least && (placed || session))
+        need = session + (relower ? least / uint64_t(prefill_chunk_) * uint64_t(rows - prefill_chunk_) : 0);
+    }
+    if (relower) {
+      plans_.free(api_);
+      prefill_cap_ = cap;
+      prefill_chunk_ = rows;
+    }
+    return need;
+  };
+
   // The fit before the first open, its drafter's (below); a later drafter of the file's list (#114) fits again from
   // the caller's caps (restart_fit).
   const int caps_experts = resident_experts, caps_layers = resident_layers;
@@ -1783,9 +1831,25 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       ok = lower_and_time(&attempt_err);
       oom = !ok && plans_.oom;
     }
+    bool lowered = ok;
     if (ok) {
       ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
       oom = !ok && budget_.oom;
+    }
+    // What this attempt lacks where its weights opened but its plans (a prefill pass's buffers, a round's graphs) or
+    // its session did not fit beside them, the session's shortfall is not known, and the ladder's next step is the
+    // split (the passes at their least, their size the caller's, or kept for a named drafter): measured on the open
+    // model (measure_shortfall), so the split goes down once by it instead of a reload for one expert, then two, four.
+    uint64_t measured_shortfall = 0;
+    const bool passes_kept = opt_.prefill_chunk > 0 || prefill_chunk_ <= kElasticMinPrefill ||
+                             (drafter_named && probe != Probe::plain);
+    if (!ok && oom && opened && opt_.elastic_load && (fit_experts || fit_layers) && passes_kept &&
+        (!lowered || !budget_.ctx_need_more)) {
+      measured_shortfall = measure_shortfall(attempt_tiers, session_limit);
+      if (measured_shortfall)
+        log::info("flyx: %s at %d-row prefill passes beside this split's weights: measured on the open model, the "
+                  "load lacks %s of GPU memory for them and a session",
+                  lowered ? "no session fits" : "the plans do not fit", prefill_chunk_, gb(measured_shortfall).c_str());
     }
     // The joint fit again, on the session this load placed: the backend's own placement (plan::place_in_room) of the
     // room each split with fewer experts would leave, priced as before (core/plan/joint_fit.h), where the session it
@@ -1954,7 +2018,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       *err = attempt_err;
       return false;
     }
-    const uint64_t shortfall = budget_.ctx_need_more;
+    const uint64_t shortfall = measured_shortfall ? measured_shortfall : budget_.ctx_need_more;
     if (bm_ && opened && !session_host_least) {
       const int least_ctx = opt_.ctx_max     ? 1024
                             : opt_.ctx_given ? initial_max_ctx

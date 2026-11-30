@@ -98,6 +98,12 @@ int g_model_experts = 8;
 bool g_split_memory = false;
 int g_residency_calls = 0;
 bool g_residency_refuse = false;
+// The device as memory, for the load's retry ladder: the weights the open's split holds (g_open_weights, the estimate's
+// bytes), a prefill pass's buffers g_ws_per_row bytes a row (the rows of the pass lowered last), the sessions beside
+// them.  A prefill pass whose buffers do not fit beside the weights in the free memory less the backend's floor is
+// refused, as the CUDA backend's allocator refuses it (the engine's own reserve is larger).  0: off.
+uint64_t g_ws_per_row = 0, g_open_weights = 0;
+int g_ws_rows = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -225,6 +231,12 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   } else {
     g_active_dw.clear();
   }
+  if (g_ws_per_row) {
+    flyx_load_estimate est{};
+    hook_estimate_load(desc, opts, g_free_vram, g_total_vram, &est);
+    g_open_weights = est.weights_bytes;
+    g_ws_rows = 0;
+  }
   // Forward to cpu_ref without CUDA-specific backend options (cpu_ref rejects unknown keys).
   flyx_open_options clean = *opts;
   clean.options = "";
@@ -235,6 +247,14 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
 
 int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
   if (p->phase == FLYX_PHASE_PREFILL) g_prefill_rows = std::max(g_prefill_rows, int(p->max_rows));
+  if (g_ws_per_row && p->phase == FLYX_PHASE_PREFILL) {
+    if (g_open_weights + uint64_t(p->max_rows) * g_ws_per_row + g_reserve_floor > g_free_vram) {
+      g_err = "prefill buffers: out of GPU memory: " + std::to_string((uint64_t(p->max_rows) * g_ws_per_row) >> 20) +
+              " MiB asked, the driver refused it";
+      return FLYX_ERR_OOM;
+    }
+    g_ws_rows = int(p->max_rows);
+  }
   if (g_refusal == Refusal::lower && g_open_calls == 1) {
     g_err = "prefill allocation refused";
     return FLYX_ERR_OOM;
@@ -307,6 +327,15 @@ int hook_prepare(flyx_bmodel*, const flyx_seq_layout* layout, const flyx_strata_
 }
 
 int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
+  if (g_ws_per_row) {
+    *out = {};
+    out->total = g_total_vram;
+    out->weights = g_open_weights;
+    out->workspace = uint64_t(g_ws_rows) * g_ws_per_row;
+    out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
+    out->reserve_floor = g_reserve_floor;
+    return 0;
+  }
   if (g_split_memory) {
     const int kept = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
     *out = {};
@@ -368,6 +397,7 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
 
 int32_t hook_align(flyx_bmodel* m) { return g_align > 0 ? g_align : g_backend->prefill_align(m); }
 
+
 const char* hook_last_error() { return g_err.c_str(); }
 
 void reset_hooks() {
@@ -421,6 +451,8 @@ void reset_hooks() {
   g_split_memory = false;
   g_residency_calls = 0;
   g_residency_refuse = false;
+  g_ws_per_row = g_open_weights = 0;
+  g_ws_rows = 0;
 }
 
 void set_vram(uint64_t total, uint64_t free, uint64_t reserve_floor = 0) {
@@ -2024,6 +2056,50 @@ int main(int argc, char** argv) {
           "a recommended drafter the file does not open with: the next (" + passed.drafter + ")");
     std::filesystem::remove(unopened);
     std::filesystem::remove(packed);
+  }
+
+  // The retry ladder on a device as memory (g_ws_per_row): 4 GiB of weights besides mapped experts of 256 MiB a
+  // layer, a prefill pass's buffers growing with its rows, sessions beside them; no K/V in host memory, so a session's
+  // shortfall is its bytes.
+  {
+    const auto device = [](uint64_t per_row, uint64_t session, uint64_t over) {
+      reset_hooks();
+      g_expert_caps = g_mapped_experts = true;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 256ull << 20;
+      g_ws_per_row = per_row;
+      g_session_bytes = session;
+      g_total_vram = 16ull << 30;
+      g_free_vram = g_target_bytes + 8 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                    over;
+    };
+    const auto options = [] {
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_ram = 0;
+      eo.speculative = false;
+      eo.drafter = "none";
+      return eo;
+    };
+    // The engine's reserve not met even at the least prefill passes (the backend's allocator, keeping only its own
+    // floor, takes them; 16 experts of 256 MiB, 3 MiB of buffers a row): the passes halved to 256 rows as before, then
+    // the deficit measured from the memory figures (the reserve and the least a session keeps on the GPU) and the split
+    // down by it at once: 13 experts, four opens.  Before: the fitter's backoff, one expert then the session's
+    // shortfall, five opens.
+    {
+      device(3ull << 20, 128ull << 20, 0);
+      g_model_experts = 16;
+      g_free_vram = g_target_bytes + 16 * g_expert_bytes + (700ull << 20);
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, options(), &err);
+      check(loaded && g_open_calls == 4 && e.prefill_chunk() == kElasticMinPrefill && int(g_used_experts) - 1 == 13,
+            "the reserve not met at the least passes: measured, the split down at once (opens " +
+                std::to_string(g_open_calls) + ", " + std::to_string(e.prefill_chunk()) + " rows, " +
+                std::to_string(int(g_used_experts) - 1) + " experts): " + err);
+    }
   }
 
   return flyx::test::finish("elastic_load_test");
