@@ -4,11 +4,12 @@
 // Built from the process's CPU budget (cpu_budget.h).  The backend's CPU pools (the CPU cold-expert path's workers or
 // the hybrid's, the round's own thread among them) get pools() threads: as many as they took by themselves before,
 // the physical cores within a quota.  A client that keeps a core busy beside them (a document read) takes a lease;
-// under a quota each lease lowers the threads the pools may use by one (never below one), and the pools read that
-// number (cap()) as they start work, so the busy threads stay within the quota and CFS never throttles them
-// mid-visit.  Without a quota leases change nothing: the pools keep every core they had.  A thread holds one core at
-// most: a lease taken on a thread that already holds one (a document read inside a request the server leased for)
-// takes none.  A lease is given back on the thread that took it.
+// under a quota the leases count against the quota rounded down: the pools keep their threads while it has room for
+// the leases beside them (a quota above the physical cores leaves that much) and give up one for each lease past it
+// (never their last), and the pools read that number (cap()) as they start work, so the busy threads stay within the
+// quota and CFS never throttles them mid-visit.  Without a quota leases change nothing: the pools keep every core
+// they had.  A thread holds one core at most: a lease taken on a thread that already holds one (a document read
+// inside a request the server leased for) takes none.  A lease is given back on the thread that took it.
 #pragma once
 
 #include <atomic>

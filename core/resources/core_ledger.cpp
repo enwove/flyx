@@ -10,11 +10,13 @@ namespace {
 
 thread_local int t_depth = 0;  // this thread's leases held: only the outermost takes a core
 
+// The quota rounded down (at least one); 0 without one.
+int quota_cores(const CpuBudget& b) { return b.quota > 0 ? std::max(1, int(std::floor(b.quota + 1e-9))) : 0; }
+
 int usable_cores(const CpuBudget& b) {
   const int logical = std::max(1, b.logical);
   const int cores = b.cores > 0 ? std::min(b.cores, logical) : std::max(1, logical / 2);
-  if (b.quota <= 0) return cores;
-  return std::clamp(int(std::floor(b.quota + 1e-9)), 1, cores);
+  return b.quota > 0 ? std::min(quota_cores(b), cores) : cores;
 }
 
 }  // namespace
@@ -40,7 +42,8 @@ int CoreLedger::leases() const {
 }
 
 void CoreLedger::update_locked() {
-  const int pools = budget_.quota > 0 ? std::max(1, usable_ - leased_) : usable_;
+  // The pools' threads and the leases' cores within the quota: the pools keep theirs while it has room beside them.
+  const int pools = budget_.quota > 0 ? std::clamp(quota_cores(budget_) - leased_, 1, usable_) : usable_;
   cap_.store(pools, std::memory_order_release);
 }
 

@@ -2,7 +2,8 @@
 // The process's CPU core ledger (core/resources/core_ledger.h): the threads the backend's CPU pools take, as many as
 // they took by themselves before on a host without a quota (the CPU path's pool the physical cores, the hybrid's
 // workers one fewer: pool_threads), within the quota rounded down where there is one; and a lease (a document read)
-// taking a core from them under a quota only, never their last one, given back when it ends.
+// taking a core from them under a quota only, once the quota has no room left beside them, never their last one,
+// given back when it ends.
 #include "core/resources/core_ledger.h"
 
 #include <atomic>
@@ -97,6 +98,16 @@ void with_quota() {
   check(tight.pools() == 1 && tight.leases() == 0, "  every lease given back");
   CoreLedger more({8, 4, 64});
   check(more.pools() == 4, "a quota above the cores: the cores");
+  // A 6-core, 12-thread CPU under an 11.52-CPU quota: the pools' 6 threads leave the quota room for 5 leases.
+  CoreLedger roomy({12, 6, 11.52});
+  std::vector<std::unique_ptr<Holder>> reads;
+  for (int i = 0; i < 5; ++i) reads.push_back(std::make_unique<Holder>(roomy));
+  check(roomy.usable() == 6 && roomy.pools() == 6 && roomy.leases() == 5,
+        "11.52 CPUs on 6 cores, five reads: the pools keep their 6 threads (11 busy)");
+  reads.push_back(std::make_unique<Holder>(roomy));
+  check(roomy.pools() == 5 && roomy.leases() == 6, "  a sixth: the quota full, the pools 5");
+  for (auto& h : reads) h->end();
+  check(roomy.pools() == 6 && roomy.leases() == 0, "  every lease given back: 6");
 }
 
 void process_ledger() {
