@@ -364,7 +364,7 @@ bool load(const std::string& dir, const Key& key, const std::vector<int>& rows, 
   return parse(text, key, rows, depths, out);
 }
 
-bool store(const std::string& dir, const Key& key, const Evidence& e) {
+bool store(const std::string& dir, const Key& key, const Evidence& e, std::chrono::steady_clock::time_point deadline) {
   if (dir.empty()) return false;
   std::error_code ec;
   fs::create_directories(fs::path(dir), ec);
@@ -384,6 +384,10 @@ bool store(const std::string& dir, const Key& key, const Evidence& e) {
       fs::remove(tmp, ec);
       return false;
     }
+  }
+  if (std::chrono::steady_clock::now() > deadline) {  // too late to commit: the record is not written
+    fs::remove(tmp, ec);
+    return false;
   }
   fs::rename(tmp, to, ec);
   if (ec) {
@@ -440,7 +444,15 @@ Prepared prepare(Mode mode, const std::string& dir, const Key& key, const std::v
       p.why = "the probe's evidence: " + why;
       return p;
     }
-    if (records) store(dir, key, e);
+    // The deadline holds to the commit: the record's rename (its last step) and the evidence's use.  A record that
+    // could not be written is no reason to drop evidence measured in time; one too late to commit is.
+    const auto deadline = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                      std::chrono::duration<double, std::milli>(left_ms));
+    const bool stored = records && store(dir, key, e, deadline);
+    if (!stored && std::chrono::steady_clock::now() > deadline) {
+      p.why = "the probe's evidence ready past the load's probe time (" + ms(spent()) + " ms)";
+      return p;
+    }
     p.evidence = std::make_shared<const Evidence>(std::move(e));
     p.why = "measured";
   } catch (const std::exception& ex) {

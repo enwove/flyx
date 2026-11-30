@@ -7,6 +7,7 @@
 // (tests/backends/cuda/strata_profile_test.cpp).
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -138,8 +139,10 @@ bool load(const std::string& dir, const Key& key, const std::vector<int>& rows, 
           Evidence* out);
 // Writes the record through a file of its own renamed over the record (a reader sees the old one or the new one, on
 // a filesystem whose rename replaces; no promise past a crash); false where the directory or the file cannot be
-// written (the load goes on without it).
-bool store(const std::string& dir, const Key& key, const Evidence& e);
+// written (the load goes on without it), or where `deadline` has passed once the file is written: the rename, which
+// commits the record, is then not done and the file is removed.
+bool store(const std::string& dir, const Key& key, const Evidence& e,
+           std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
 
 // The evidence a load decides with, and where it came from.
 struct Prepared {

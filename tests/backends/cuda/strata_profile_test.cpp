@@ -383,6 +383,17 @@ void records() {
     check(f.path().filename().string().find(".tmp.") == std::string::npos, "no file of a write left behind");
   check(files_in(dir) == 1, "one record a key");
   check(!sp::load(d, key_of("RTX 4090"), kRows, kDepths, &got), "another key: a miss");
+  {  // A write whose commit would come past its deadline: the file written, not renamed, removed.
+    const fs::path late = dir / "late";
+    const auto past = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    check(!sp::store(late.string(), k, e, past) && files_in(late) == 0,
+          "a record committed past its deadline: not written, no file of the write left");
+    check(sp::store(late.string(), k, e, std::chrono::steady_clock::now() + std::chrono::seconds(30)) &&
+              files_in(late) == 1,
+          "... and within it, written");
+    std::error_code gone;
+    fs::remove_all(late, gone);
+  }
   {
     std::ofstream f(fs::path(sp::record_path(d, k)), std::ios::binary | std::ios::trunc);
     f << "flyx-strata-profile " << sp::kVersion << "\ngarbage\n";
@@ -483,6 +494,24 @@ void publishing() {
           "a probe that ran past the load's time left: no evidence, no record (" + p.why + ")");
     p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, -1, slow);
     check(!p.evidence && files_in(dir) == 0, "no time left: neither lookup nor probe used");
+    // A probe that returns just inside the time it was given: what follows it (the checks, the record's write and
+    // rename) is inside the deadline too, or neither the evidence is used nor the record kept; never one without
+    // the other.
+    for (int i = 0; i < 4; ++i) {
+      std::error_code clear;
+      fs::remove_all(dir, clear);
+      const sp::ProbeFn edge = [&](double budget_ms, sp::Evidence* out, std::string*) {
+        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::max(0.0, budget_ms - 1.5)));
+        *out = sample_evidence();
+        out->wall_ms = 1;
+        return true;
+      };
+      const auto t0 = std::chrono::steady_clock::now();
+      p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, 30, edge);
+      const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      check(bool(p.evidence) == (files_in(dir) == 1) && (!p.evidence || took < 30 + 5),
+            "at the deadline's edge (" + std::to_string(took) + " ms of 30): the evidence used only with its record");
+    }
   }
   // A probe that throws: no evidence, nothing escapes.
   const sp::ProbeFn thrower = [](double, sp::Evidence*, std::string*) -> bool { throw std::runtime_error("boom"); };

@@ -460,6 +460,10 @@ void check_frozen_switch() {
 // (-1: none, the placement's rule stays).  Called without rounds (req NULL), it forgets them (forgets counts those).
 struct Measures {
   int calls = 0, forgets = 0, rc = 0, answer = -1;
+  // The backend turning its measurements down after preparing them (as CUDA's placement check can): only the first
+  // advice asked after the preparation is the measured one, every later one the placement's rule.
+  bool withdraw = false;
+  int advised = 0;
   flyx_seq_layout seen{};
   flyx_strata_request req{};
 } g_m;
@@ -479,7 +483,11 @@ int prepare_b(flyx_bmodel*, const flyx_seq_layout* l, const flyx_strata_request*
   out->points = 4;
   out->wall_ms = 87;
   std::snprintf(out->note, sizeof(out->note), "fake measurements");
-  if (g_m.answer >= 0) g_b.advise = [](const flyx_seq_layout& l) { return std::min(g_m.answer, l.max_ctx); };
+  if (g_m.answer >= 0)
+    g_b.advise = [](const flyx_seq_layout& l) {
+      if (g_m.withdraw && g_m.advised++ > 0) return advise_part(l);
+      return std::min(g_m.answer, l.max_ctx);
+    };
   out->strata_from = std::min(g_b.advise(*l), l->max_ctx);
   return 0;
 }
@@ -573,6 +581,23 @@ void check_measured_switch() {
           "the pair at " + std::to_string(two) + " positions (the session's " + std::to_string(one) +
               "): the switch without the measurements, " + std::to_string(fallback) + ", billed as sized (" +
               l.budget.switch_note + ")");
+  }
+  {  // measurements prepared (3,000) and then turned down by the backend for the placement it is asked about: the
+     // switch frozen is the placement's rule (its GPU part), and the report never says measured
+    reset_m();
+    g_b.lock = 9000;
+    g_m.answer = 3000;
+    g_m.withdraw = true;
+    Loaded l;
+    load_m(10000000, kCtx, &l);
+    const int dev = l.budget.layout.device_positions;
+    check(l.ok && g_m.calls == 1 && l.budget.layout.strata_from == dev && dev != 3000 &&
+              effective(l.budget.layout) == dev && l.budget.switch_report.source == FLYX_STRATA_DEFAULT &&
+              l.budget.switch_report.strata_from == dev && l.budget.switch_note.find("not the measured") !=
+              std::string::npos && billed(l),
+          "measured 3,000 then withdrawn: frozen at the rule's " + std::to_string(dev) + ", reported " +
+              std::string(l.budget.switch_report.source == FLYX_STRATA_DEFAULT ? "as the rule's" : "MEASURED") +
+              " (" + l.budget.switch_note + ")");
   }
   {  // the preparation failing, or measuring nothing: the placement's rule
     reset_m();

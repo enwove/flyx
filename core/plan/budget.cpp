@@ -664,6 +664,15 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
     tiers->strata_from = budget->layout.strata_from;
     if (!prepared) return;
     flyx_strata_report& r = budget->switch_report;
+    // The advice accepted for the frozen placement is the measurements' only where it is the switch they gave (the
+    // backend's advice for the prepared placement): another answer is the backend's without them (its placement check
+    // turned them down), and the report says so.
+    const bool from_measurements = r.source == FLYX_STRATA_MEASURED || r.source == FLYX_STRATA_CACHED;
+    if (candidate && from_measurements && at != std::min(r.strata_from, ctx)) {
+      candidate = false;
+      why = "the backend's for this placement (not the measured one)";
+      budget->switch_note = why;
+    }
     if (!candidate) {
       flyx_strata_report forgot{};
       api->prepare_strata_advice(bm, &budget->layout, nullptr, &forgot);
