@@ -51,6 +51,8 @@ For kernel or model-path changes, also run the real-model and HTTP checks (`tool
 ## Performance Work
 
 - Base every speed claim on reproducible measurements stating model, quantization, GPU, driver, prompt set, and exact command (`flyx bench` / `cuda_bench`).
+- Choose and re-measure a model's shipped quantization tiers and drafters with `bench/tiers/` (the procedure:
+  `bench/tiers/README.md`).
 - Generate per-GPU tuning tables with `cuda_bench tune`, verify end-to-end equivalence and speedups, and commit them under `backends/cuda/variants/`.
 - Never hardcode single-GPU, single-model, or single-prompt tuning caps or dispatch rules in `core/` or `models/`, and add no rule measured on one GPU to `backends/cuda/variants/candidates.toml` `[defaults]` (the defaults there name the GPUs they were measured on; a new one needs more than one GPU). Fix adaptive scheduling or stopping weaknesses in the general online algorithm (or execution granularity), and put a rule measured on one GPU in `backends/cuda/variants/<arch>/tables/<sku>.toml`.
 

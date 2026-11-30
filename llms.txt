@@ -41,6 +41,7 @@ Start here when deploying, integrating, or modifying `flyx`. Each document below
 ## Workloads, fixtures and project workflows
 
 - [Benchmark prompt sets](bench/prompts/README.md) cover chat, code and rendered token fixtures.
+- [Choosing a model's tiers and drafters](bench/tiers/README.md) measures quantization tiers against drafters and packs the ones to ship.
 - [CI commands](tools/ci/README.md) describe the test workflows.
 - [Chat template fixtures](tests/core/render/templates/README.md) document template provenance.
 - [Bug report](.github/ISSUE_TEMPLATE/bug_report.md), [feature request](.github/ISSUE_TEMPLATE/feature_request.md) and [pull request checklist](.github/PULL_REQUEST_TEMPLATE.md) provide contribution templates.

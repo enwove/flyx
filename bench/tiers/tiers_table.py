@@ -2,12 +2,17 @@
 """Markdown tables for run_tiers.sh's output directory (run_tiers.sh table CONFIG runs it).
 
     python3 bench/tiers/tiers_table.py OUT TIER... -- DRAFTER...
+    python3 bench/tiers/tiers_table.py --recommended OUT TIER DRAFTER -- DRAFTER...   (run_tiers.sh pack runs it)
 
 OUT/speed/<tier>/<drafter>.<workload>.<rep>.err hold `flyx run`'s reports, <drafter>.vram the sampled memory.used
 (MiB); OUT/sizes.tsv the tier files' sizes; OUT/kl/<tier>.txt kld's comparison with the reference; OUT/mismatches.txt
 the drafted outputs that are not plain decoding's. Per workload the median over repetitions; a config's headline
 tok/s is the geometric mean of its four workloads' medians (tokens/round: the arithmetic mean).
+
+--recommended prints the JSON `flyx pack --recommended` puts in a tier's file: the drafter it runs with when none is
+named, and the measurements behind it (every drafter's headline tok/s, KL and top-1 when measured, the commit and GPU).
 """
+import json
 import math
 import os
 import re
@@ -55,7 +60,43 @@ def peak_vram(out, tier, drafter):
     return max(xs) / 1024 if xs else None
 
 
+def recommended(out, tier, drafter, drafters):
+    mismatched = os.path.exists(os.path.join(out, "mismatches.txt")) and any(
+        line.split()[:2] == [tier, drafter] for line in open(os.path.join(out, "mismatches.txt")))
+    if mismatched:
+        sys.exit(f"{tier} with {drafter}: a drafted text differs from plain decoding's (mismatches.txt)")
+    res = {d: config(out, tier, d) for d in drafters}
+    if not res.get(drafter):
+        sys.exit(f"{tier} with {drafter}: no measurement in {out}/speed")
+    head = open(os.path.join(out, "speed-header.txt")).read().splitlines()
+    commit = re.search(r"flyx (\S+),", head[0]) if head else None
+    gpu = head[1].split(", ")[:2] if len(head) > 1 else []
+    measured = {
+        "flyx": commit[1] if commit else "unknown",
+        "date": head[0][2:12] if head else "unknown",
+        "gpu": ", driver ".join(gpu) if gpu else "unknown",
+        "workloads": "bench/drafters_27b_common.sh: code, cache, list, reason; decode tok/s, geometric mean",
+        "decode_tok_s": {d: round(r["tok_s"], 1) for d, r in res.items() if r},
+    }
+    try:
+        kl = KL.search(open(os.path.join(out, "kl", f"{tier}.txt")).read())
+    except OSError:
+        kl = None
+    if kl:
+        measured.update({"kl_vs_reference": float(kl[2]), "top1_vs_reference_pct": float(kl[5]),
+                         "kl_positions": int(kl[1])})
+        try:  # run_tiers.sh kl's header: the GPU it ran on, often another than the timing one
+            kl_head = open(os.path.join(out, "kl", "header.txt")).read().splitlines()
+            measured["kl_gpu"] = ", driver ".join(kl_head[1].split(", ")[:2])
+        except (OSError, IndexError):
+            pass
+    print(json.dumps({"drafter": drafter, "measured": measured}, indent=1))
+
+
 def main(argv):
+    if argv[0] == "--recommended":
+        sep = argv.index("--")
+        return recommended(argv[1], argv[2], argv[3], argv[sep + 1:])
     out = argv[0]
     sep = argv.index("--")
     tiers, drafters = argv[1:sep], argv[sep + 1:]

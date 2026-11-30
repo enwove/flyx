@@ -9,6 +9,9 @@
 #   run_tiers.sh oneoff CONFIG    one short greedy prompt per ONEOFF file, output kept for reading
 #   run_tiers.sh kl     CONFIG    KL / top-1 / ppl of every tier against the reference (a GPU that holds it)
 #   run_tiers.sh table  CONFIG    the results tables from $OUT (tiers_table.py)
+#   run_tiers.sh pack   CONFIG TIER DRAFTER   the tier packed with that drafter (flyx pack) into $OUT/pack, then
+#                                 run as a user would: the packed file with no flag against the GGUF with the
+#                                 drafter named, and the packed file plain against plain decoding, text byte for byte
 #
 # Speed: bench/drafters_27b_common.sh's workloads (code, cache and list without thinking, 512 new tokens; reason
 # with thinking, 2048), each configuration run as `flyx run` ships. Rep 1 of every drafted configuration must be
@@ -25,7 +28,7 @@
 # (default $HOME/models), OUT (default $HOME/tiers-out), REPS (2), KL_TOKENS (1024), FLYX_COMMIT (recorded).
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-PHASE=${1:?usage: run_tiers.sh fetch|speed|oneoff|kl|table CONFIG}
+PHASE=${1:?usage: run_tiers.sh fetch|speed|oneoff|kl|table|pack CONFIG}
 CONFIG=${2:?usage: run_tiers.sh PHASE CONFIG}
 shift 2
 FLYX_SRC=${FLYX_SRC:-$(cd "$HERE/../.." && pwd)}
@@ -149,11 +152,63 @@ kl() {
   done
 }
 
+# tok_s FILE: the decode speed in a `flyx run` report
+tok_s() { grep -o '= [0-9.]* tok/s' "$1" | tail -1 | tr -dc '0-9.'; }
+
+pack() {
+  local usage="usage: run_tiers.sh pack CONFIG TIER DRAFTER"
+  local tier=${1:?$usage} drafter=${2:?$usage} t found= flags dir=$OUT/pack wl ok=1 a b c
+  for t in "${TIERS[@]}"; do
+    split_tier "$t"
+    if [ "$name" = "$tier" ]; then found=1; break; fi
+  done
+  [ -n "$found" ] || { echo "pack: no tier $tier in $CONFIG" >&2; return 2; }
+  flags=$(drafter_flags "$drafter") || return 2
+  # shellcheck disable=SC2086  # flags are words: --drafter WORD [--drafter-file REPO]
+  set -- $flags
+  if [ "${1:-}" != --drafter ]; then
+    echo "pack: $drafter's flags name no drafter (--drafter WORD), nothing to recommend" >&2
+    return 2
+  fi
+  shift 2  # what is left, a --drafter-file, is packed beside the model
+  mkdir -p "$dir"
+  python3 "$HERE/tiers_table.py" --recommended "$OUT" "$tier" "$drafter" -- "${DRAFTERS[@]}" \
+    > "$dir/$tier.json" || return 1
+  local packed=$dir/${file%.gguf}.flyx
+  if ! "$BIN/flyx" pack "$path" "$@" --recommended "$dir/$tier.json" -o "$packed" \
+       > "$dir/$tier.pack.out" 2> "$dir/$tier.pack.err"; then
+    echo "pack: $tier failed (see $dir/$tier.pack.err)" >&2
+    return 1
+  fi
+  echo "$tier: $packed, $(wc -c < "$packed" | tr -d ' ') bytes"
+  source "$FLYX_SRC/bench/drafters_27b_common.sh"
+  for wl in code cache list reason; do
+    set_workload_args "$wl"
+    "$BIN/flyx" run "$packed" "${workload_args[@]}" > "$dir/$tier.packed.$wl.out" 2> "$dir/$tier.packed.$wl.err"
+    a=$?
+    # shellcheck disable=SC2086  # flags are words
+    "$BIN/flyx" run "$path" "${workload_args[@]}" $flags > "$dir/$tier.gguf.$wl.out" 2> "$dir/$tier.gguf.$wl.err"
+    b=$?
+    "$BIN/flyx" run "$packed" "${workload_args[@]}" --no-spec > "$dir/$tier.plain.$wl.out" 2> "$dir/$tier.plain.$wl.err"
+    c=$?
+    if [ "$a$b$c" != 000 ] || ! cmp -s "$dir/$tier.packed.$wl.out" "$dir/$tier.gguf.$wl.out" ||
+       ! cmp -s "$dir/$tier.packed.$wl.out" "$dir/$tier.plain.$wl.out"; then
+      echo "  $tier $wl: exit $a/$b/$c, the packed file's text is not the GGUF's or plain decoding's" |
+        tee -a "$dir/mismatches.txt" >&2
+      ok=
+    fi
+    echo "$tier $wl: packed $(tok_s "$dir/$tier.packed.$wl.err") tok/s," \
+      "GGUF with $drafter $(tok_s "$dir/$tier.gguf.$wl.err") tok/s"
+  done
+  [ -n "$ok" ]
+}
+
 case $PHASE in
   fetch) fetch "$@" ;;
   speed) speed ;;
   oneoff) oneoff ;;
   kl) kl ;;
   table) python3 "$HERE/tiers_table.py" "$OUT" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}" ;;
+  pack) pack "$@" ;;
   *) echo "unknown phase $PHASE" >&2; exit 2 ;;
 esac

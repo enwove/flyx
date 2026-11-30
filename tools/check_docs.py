@@ -69,7 +69,7 @@ def _strip_code(text: str) -> str:
 
 def _public_doc_files(root: str) -> list[str]:
     files = ["llms.txt", "README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md",
-             "tools/ci/README.md", "bench/prompts/README.md"]
+             "tools/ci/README.md", "bench/prompts/README.md", "bench/tiers/README.md"]
     for sub in ("docs", ".github"):
         base = os.path.join(root, sub)
         if not os.path.isdir(base):
