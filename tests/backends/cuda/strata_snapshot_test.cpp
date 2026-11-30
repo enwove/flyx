@@ -41,9 +41,27 @@ bool check_pieces() {
   }
   return actual == expected;
 }
+
+// A checkpoint's rows computed exactly, which its layout hash carries: loads that chose different switches agree on
+// a checkpoint below both (every row exact in each), not on one between them (a row exact in one, through the copy in
+// the other); an exact session's every row.
+bool check_switches() {
+  using flyx::cuda::snapshot_exact_rows;
+  const bool below = snapshot_exact_rows(false, 32768, 10000) == snapshot_exact_rows(false, 65536, 10000);
+  const bool between = snapshot_exact_rows(false, 32768, 40000) != snapshot_exact_rows(false, 65536, 40000);
+  const bool same = snapshot_exact_rows(false, 32768, 40000) == snapshot_exact_rows(false, 32768, 40000);
+  const bool exact = snapshot_exact_rows(true, 0, 40000) == 40000 && snapshot_exact_rows(false, 0, 40000) == 0 &&
+                     snapshot_exact_rows(false, 40000, 40000) == 40000;
+  const bool damaged = snapshot_exact_rows(false, 32768, -5) == 0 && snapshot_exact_rows(true, 32768, -5) == 0;
+  return below && between && same && exact && damaged;
+}
 }  // namespace
 
 int main() {
+  if (!check_switches()) {
+    std::fputs("checkpoints under different AUTO switches: their exact rows do not tell them apart\n", stderr);
+    return 1;
+  }
   if (check_pieces<true>() && check_pieces<false>()) return 0;
   std::fputs("three-bit Strata snapshot piece changed a code or an untouched byte\n", stderr);
   return 1;

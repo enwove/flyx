@@ -19,5 +19,6 @@ set_workload_args() {
             thinking=() ;;
     *) echo "unknown drafter workload: $1" >&2; return 1 ;;
   esac
-  workload_args=(-p "$prompt" --chat "${thinking[@]}" -n "$tokens" --ctx 8192)
+  # ${a[@]+...}: an empty array expands to nothing under set -u in bash 3.2 too (macOS's)
+  workload_args=(-p "$prompt" --chat ${thinking[@]+"${thinking[@]}"} -n "$tokens" --ctx 8192)
 }

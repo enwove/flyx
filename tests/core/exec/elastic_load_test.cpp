@@ -16,6 +16,7 @@
 #include "core/exec/engine.h"
 #include "core/plan/residency_fitter.h"
 #include "core/exec/generation.h"
+#include "core/os/env.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
 
@@ -70,6 +71,21 @@ uint64_t g_mem_workspace = 0;
 uint64_t g_seq_per_ctx_bytes = 0;
 uint64_t g_oom_raise_floor = 0;
 int g_seq_new_calls = 0;
+// A strata-capable backend under the cpu_ref one (ABI 60, FLYX_KV_AUTO): its switch a backend option's
+// (strata_from=N among the options the engine passes), else the layout's (a position; -1: 0; FLYX_STRATA_ADVISE: the
+// GPU part, at least kFloor positions, no later than the open's), else the open's (g_lock); a session with a switch
+// before its context keeps copies of g_copy_bytes a position on the device.  Off: cpu_ref's own (every position
+// exact, no switch).
+bool g_strata = false;
+int g_lock = -1;
+uint64_t g_copy_bytes = 0;
+int g_advice_calls = 0;
+// Measuring (prepare_strata_advice, when the test puts hook_prepare in the table): its calls, what the engine passed
+// (the cache directory's name copied), and the switch it then advises (-1: the hook's rule above).
+int g_prepare_calls = 0, g_measured = -1;
+flyx_strata_request g_request{};
+std::string g_request_dir;
+std::vector<flyx_seq_layout> g_seq_layouts;  // the layouts sessions were made of (seq_new_in)
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -142,6 +158,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   for (int i = 0; i < desc->n_weights; ++i)
     if (auto* t = desc->weights[i].t) g_file_bytes += t->nbytes;
   g_target_options.emplace_back(opts->kv_fp8, opts->lock_auto_from ? opts->auto_from : -1);
+  g_lock = opts->lock_auto_from ? opts->auto_from : -1;
   const int32_t dw = opts ? opts->draft_weights : FLYX_DRAFT_WEIGHTS_AUTO;
   g_seen_dw.push_back(dw);
   g_opaque_options = opts->options;
@@ -223,7 +240,50 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
   if (!rc && g_session_bytes) out->device = g_session_bytes;
   if (!rc) out->host += g_session_host_bytes;
   if (!rc && g_auto_switch >= 0 && layout->method == FLYX_KV_AUTO) out->strata_from = g_auto_switch;
+  if (!rc && g_strata) {
+    constexpr int kFloor = 1024;
+    const int ctx = layout->max_ctx, dev = std::clamp(layout->device_positions, 0, ctx);
+    out->device_positions = dev;  // the part priced (cpu_ref reports every position, a host backend's)
+    out->host_mapped = uint64_t(ctx - dev) * g_seq_per_ctx_bytes;
+    int from = ctx;
+    if (layout->method == FLYX_KV_STRATA) {
+      from = 0;
+    } else if (layout->method != FLYX_KV_AUTO) {
+      from = ctx;
+    } else if (const auto at = g_opaque_options.find("strata_from="); at != std::string::npos) {
+      from = std::atoi(g_opaque_options.c_str() + at + 12);
+    } else if (layout->strata_from > 0) {
+      from = layout->strata_from;
+    } else if (layout->strata_from == FLYX_STRATA_AT_ZERO) {
+      from = 0;
+    } else if (layout->strata_from == FLYX_STRATA_ADVISE) {
+      ++g_advice_calls;
+      const int host = dev >= ctx ? ctx : dev >= kFloor ? dev : std::min(ctx, kFloor);
+      from = g_measured >= 0 ? g_measured : std::min(g_lock >= 0 ? g_lock : INT32_MAX, host);
+    } else {
+      from = g_lock >= 0 ? g_lock : dev;
+    }
+    const bool copy = from < ctx;
+    out->strata_from = copy ? from : ctx;
+    out->copies = copy ? 2 : 0;
+    if (copy) out->device += g_copy_bytes * uint64_t(ctx);
+  }
   return rc;
+}
+
+int hook_prepare(flyx_bmodel*, const flyx_seq_layout* layout, const flyx_strata_request* req, flyx_strata_report* out) {
+  *out = {};
+  if (!req) return 0;  // the engine froze another placement: nothing kept to forget here
+  ++g_prepare_calls;
+  g_request = *req;
+  g_request_dir = req->cache_dir ? req->cache_dir : "";
+  *out = {};
+  out->source = FLYX_STRATA_MEASURED;
+  out->strata_from = std::min(g_measured, layout->max_ctx);
+  out->points = 2;
+  out->wall_ms = 1;
+  std::snprintf(out->note, sizeof(out->note), "hook");
+  return 0;
 }
 
 int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
@@ -256,6 +316,7 @@ int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** ou
   }
   const int rc = g_backend->seq_new_in(m, layout, out);
   if (rc) g_err = g_backend->last_error();
+  if (!rc) g_seq_layouts.push_back(*layout);
   return rc;
 }
 
@@ -300,6 +361,14 @@ void reset_hooks() {
   g_refusal = Refusal::none;
   g_seen_dw.clear();
   g_active_dw.clear();
+  g_strata = false;
+  g_lock = -1;
+  g_copy_bytes = 0;
+  g_advice_calls = 0;
+  g_prepare_calls = 0;  // g_measured stays: the test sets it around the loads it measures in
+  g_request = {};
+  g_request_dir.clear();
+  g_seq_layouts.clear();
 }
 
 void set_vram(uint64_t total, uint64_t free, uint64_t reserve_floor = 0) {
@@ -1292,5 +1361,146 @@ int main(int argc, char** argv) {
             "joint estimate retries host room once after page release");
     }
   }
+  // 13. FLYX_KV_AUTO's switch for a load (ABI 60): the open locks the compatibility estimate (target-only, as before),
+  // account() places the session with it, and the load freezes one literal position before any session: the
+  // backend's advice for the placement with the copy, priced at it (plan::freeze_auto_switch).  Every session of the
+  // load, short ones too, is made of that layout.  A backend option, --kv-gpu, --kv-ram 0 and --kv-method exact or
+  // strata keep their own.
+  {
+    constexpr int kCtx = 4096;
+    struct Loaded {
+      bool ok = false;
+      int lock = -1, frozen = 0, dev = 0, effective = 0, short_frozen = 0;
+      std::string note;
+      std::vector<flyx_seq_layout> sessions;
+    };
+    // `room`: the sessions' share of the GPU after the reserve; a position's K/V 1 MiB (640 KiB by the estimate the
+    // open's switch is made of), its copies 16 KiB.
+    auto load = [&](uint64_t room, const std::string& method = "auto", int kv_gpu = -1, int64_t kv_ram = -1,
+                    const std::string& backend_opts = "", const std::string& drafter = "none") {
+      reset_hooks();
+      g_strata = true;
+      g_custom_memory = true;
+      g_total_vram = 16ull << 30;
+      g_target_bytes = 0;
+      g_mtp_bytes = g_dflash_bytes = g_dflash_savings = 0;
+      g_free_vram = room + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      g_seq_per_ctx_bytes = 1ull << 20;
+      g_kv_row_bytes = 640ull << 10;  // the estimate's: its room (2,048 MiB) holds 3,276 positions
+      g_copy_bytes = 16ull << 10;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = kCtx;
+      eo.ctx_given = true;
+      eo.drafter = drafter;
+      eo.kv_method = method;
+      eo.kv_gpu = kv_gpu;
+      eo.kv_ram = kv_ram;
+      eo.backend_options = backend_opts;
+      Loaded r;
+      Engine e;
+      std::string why;
+      r.ok = e.load(model, eo, &why);
+      if (!r.ok) {
+        check(false, "--kv-method " + method + " loads: " + why);
+        return r;
+      }
+      r.lock = g_lock;
+      r.frozen = e.kv_layout().strata_from;
+      r.dev = e.kv_layout().device_positions;
+      r.note = e.budget().switch_note;
+      flyx_seq_size size{};
+      flyx_seq_layout l = e.kv_layout();
+      r.effective = e.api()->seq_size(e.bmodel(), &l, &size) == 0 ? size.strata_from : -100;
+      tokens(e);
+      r.short_frozen = e.plan_for_capacity(kCtx / 2).layout.strata_from;
+      r.sessions = g_seq_layouts;
+      return r;
+    };
+    // Spilled: 2,560 MiB for the sessions, the open's switch (3,276) past the GPU part (2,048): frozen at the part.
+    const uint64_t spill = 2560ull << 20;
+    const Loaded none = load(spill);
+    bool same_layouts = !none.sessions.empty();
+    for (const flyx_seq_layout& l : none.sessions) same_layouts = same_layouts && l.strata_from == none.frozen;
+    check(none.ok && none.dev == 2048 && none.frozen == 2048 && none.effective == 2048 && none.lock > none.dev &&
+              none.note == "the backend's for this placement" && g_advice_calls >= 2 && same_layouts &&
+              none.short_frozen == none.frozen,
+          "spilled: the switch frozen at the GPU part " + std::to_string(none.frozen) + " (the open's " +
+              std::to_string(none.lock) + "), every session made of it, a short one's layout too");
+    for (const char* d : {"mtp", "dflash2", "all"}) {
+      const Loaded spec = load(spill, "auto", -1, -1, "", d);
+      check(spec.ok && spec.frozen == spec.effective && spec.lock == none.lock,
+            std::string("--drafter ") + d + ": the same open's switch, a frozen one its sessions read (" +
+                std::to_string(spec.frozen) + ")");
+    }
+    // The whole context on the GPU, exact (the open's switch past it): no copy, no advice.
+    const Loaded whole = load(8ull << 30);
+    check(whole.ok && whole.frozen == kCtx && whole.effective == kCtx && whole.dev >= kCtx && g_advice_calls == 0,
+          "a whole context read exactly: frozen exact, no advice (" + whole.note + ")");
+    // The user's.
+    const Loaded pinned = load(spill, "auto", -1, -1, "strata_from=1500");
+    check(pinned.ok && pinned.frozen == 1500 && pinned.effective == 1500 && pinned.note == "a backend option" &&
+              g_advice_calls == 0,
+          "--backend-opt strata_from=1500: 1,500, no advice");
+    const Loaded capped = load(spill, "auto", 1000);
+    check(capped.ok && capped.lock == 1000 && capped.frozen == 1000 && capped.note == "--kv-gpu",
+          "--kv-gpu 1000: its own switch");
+    const Loaded no_host = load(8ull << 30, "auto", -1, 0);
+    check(no_host.ok && no_host.note == "no host memory for K/V" && g_advice_calls == 0, "--kv-ram 0: no advice");
+    for (const char* m : {"exact", "strata"}) {
+      const Loaded other = load(spill, m);
+      check(other.ok && other.frozen == FLYX_STRATA_INHERIT && other.note.empty() && g_advice_calls == 0,
+            std::string("--kv-method ") + m + ": no switch frozen");
+    }
+    // A backend that measures (prepare_strata_advice): asked once, for the placement with the copy, with the rounds the
+    // load timed (plain decoding's and the widest drafter chain's), the files' identity and the record directory
+    // (FLYX_STRATA_PROFILE_DIR); the switch it then advises frozen.  Without a drafter, plain decoding's round alone
+    // (round_ms 0 where nothing was timed: one plan and no lookup rounds).
+    {
+      const std::string dir = (std::filesystem::temp_directory_path() / "flyx-elastic-strata-profile").string();
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+      delegated.prepare_strata_advice = hook_prepare;
+      g_measured = 1500;
+      const Loaded mtp = load(spill, "auto", -1, -1, "", "mtp");
+      check(mtp.ok && mtp.frozen == 1500 && mtp.effective == 1500 && mtp.note == "measured for this placement",
+            "a backend that measures: its 1,500 frozen (" + mtp.note + ")");
+      check(g_prepare_calls == 1 && g_request.n_widths == 2 && g_request.rows[0] == 1 && g_request.rows[1] >= 2 &&
+                g_request.round_ms[0] > 0 && g_request.round_ms[1] > 0 && g_request.round_at > 0 &&
+                g_request.plan_id != 0 && g_request_dir == dir,
+            "prepared once with plain decoding's and MTP's widest round as timed (" + std::to_string(g_request.rows[1]) +
+                " rows), the files' identity and FLYX_STRATA_PROFILE_DIR");
+      const Loaded plain_only = load(spill);
+      check(plain_only.ok && g_prepare_calls == 1 && g_request.n_widths == 1 && g_request.rows[0] == 1,
+            "no drafter: plain decoding's round alone (timed beside the lookup rounds)");
+      delegated.prepare_strata_advice = nullptr;
+      g_measured = -1;
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, "");
+#else
+      unsetenv(env::kStrataProfileDir);
+#endif
+    }
+    // The cpu_ref backend refuses a switch ABI 60 does not define.
+    reset_hooks();
+    EngineOptions plain;
+    plain.backend = "test-host-kv";
+    plain.max_ctx = 128;
+    plain.speculative = false;
+    Engine e;
+    if (e.load(model, plain, &err)) {
+      flyx_seq_layout l = e.kv_layout();
+      flyx_seq_size size{};
+      l.strata_from = -3;
+      const bool refused = g_backend->seq_size(e.bmodel(), &l, &size) != 0;
+      l.strata_from = FLYX_STRATA_ADVISE;
+      check(refused && g_backend->seq_size(e.bmodel(), &l, &size) == 0 && size.strata_from == l.max_ctx,
+            "cpu_ref: strata_from -3 refused; the advice for a backend that reads every position: no switch");
+    }
+  }
+
   return flyx::test::finish("elastic_load_test");
 }

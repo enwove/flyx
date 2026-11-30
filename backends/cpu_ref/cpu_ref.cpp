@@ -313,6 +313,29 @@ void group_norm(const RefModel* m, const flyx_norm& norm, const double* x, int s
   }
 }
 
+void hc_mix_row(const RefModel* M, const flyx_hc_block& b, const double* wide, double* out, double* inject_out,
+                int gemm_rows) {
+  const int H = b.hidden, C = b.streams, W = H * C;
+  Vec u(W), down(b.rank), gain(W);
+  group_norm(M, b.norm, wide, C, H, u.data());
+  lin(M, b.down, u.data(), 1, W, b.rank, down.data(), gemm_rows);
+  for (double& v : down) v = silu(v / C);
+  lin(M, b.up, down.data(), 1, b.rank, W, gain.data(), gemm_rows);
+  std::fill_n(out, H, 0.0);
+  for (int c = 0; c < C; ++c)
+    for (int i = 0; i < H; ++i) out[i] += sigmoid(gain[c * H + i]) * u[c * H + i];
+  for (int i = 0; i < H; ++i) out[i] /= C;
+  if (inject_out) {
+    lin(M, b.inject, u.data(), 1, W, C, inject_out, gemm_rows);
+    for (int c = 0; c < C; ++c) inject_out[c] = 2 * sigmoid(inject_out[c] / C);
+  }
+}
+
+void hc_scatter_row(double* wide, const double* x, const double* inject, int C, int H) {
+  for (int c = 0; c < C; ++c)
+    for (int i = 0; i < H; ++i) wide[size_t(c) * H + i] += inject[c] * x[i];
+}
+
 void hyper_connection(RefSeq* s, const flyx_hc_block& b) {
   const int rows = s->rows, H = b.hidden, C = b.streams, W = H * C;
   if (b.phase == FLYX_HC_EXPAND) {
@@ -324,28 +347,14 @@ void hyper_connection(RefSeq* s, const flyx_hc_block& b) {
   }
   if (b.phase == FLYX_HC_SCATTER) {
     for (int r = 0; r < rows; ++r)
-      for (int c = 0; c < C; ++c)
-        for (int i = 0; i < H; ++i)
-          s->streams[(size_t(r) * C + c) * H + i] += s->inject[size_t(r) * C + c] * s->x[size_t(r) * H + i];
+      hc_scatter_row(s->streams.data() + size_t(r) * W, s->x.data() + size_t(r) * H,
+                     s->inject.data() + size_t(r) * C, C, H);
     return;
   }
-  Vec u(W), down(b.rank), gain(W);
   if (b.phase == FLYX_HC_MIX) s->inject.resize(size_t(rows) * C);
   for (int r = 0; r < rows; ++r) {
-    group_norm(s->m, b.norm, s->streams.data() + size_t(r) * W, C, H, u.data());
-    lin(s->m, b.down, u.data(), 1, W, b.rank, down.data(), rows);
-    for (double& v : down) v = silu(v / C);
-    lin(s->m, b.up, down.data(), 1, b.rank, W, gain.data(), rows);
-    auto* out = s->x.data() + size_t(r) * H;
-    std::fill_n(out, H, 0.0);
-    for (int c = 0; c < C; ++c)
-      for (int i = 0; i < H; ++i) out[i] += sigmoid(gain[c * H + i]) * u[c * H + i];
-    for (int i = 0; i < H; ++i) out[i] /= C;
-    if (b.phase == FLYX_HC_MIX) {
-      auto* j = s->inject.data() + size_t(r) * C;
-      lin(s->m, b.inject, u.data(), 1, W, C, j, rows);
-      for (int c = 0; c < C; ++c) j[c] = 2 * sigmoid(j[c] / C);
-    }
+    hc_mix_row(s->m, b, s->streams.data() + size_t(r) * W, s->x.data() + size_t(r) * H,
+               b.phase == FLYX_HC_MIX ? s->inject.data() + size_t(r) * C : nullptr, rows);
   }
 }
 
@@ -776,9 +785,46 @@ void rel_attn_mixer(RefSeq* s, const flyx_rel_attn_block& B, bool verify) {
   }
 }
 
+void moe_row(const RefModel* M, const flyx_moe_block& B, const double* hr, double* dst, int gemm_rows) {
+  const int H = B.hidden, I = B.inter, E = B.n_experts, K = B.top_k;
+  Vec r_logits(static_cast<size_t>(E));
+  lin(M, B.router, hr, 1, H, E, r_logits.data(), gemm_rows);
+  const double* r_bias = B.router_bias >= 0 ? M->vec(B.router_bias).data() : nullptr;
+  std::vector<int32_t> eidx(static_cast<size_t>(K));
+  Vec ew(static_cast<size_t>(K)), gu(static_cast<size_t>(2 * I)), act(static_cast<size_t>(I)),
+      down_out(static_cast<size_t>(H));
+  moe_route(r_logits.data(), r_bias, E, K, B.gating != 0, B.norm_weights != 0, B.norm_eps, B.route_scale, eidx.data(),
+            ew.data());
+  std::fill_n(dst, H, 0.0);
+  for (int k = 0; k < K; ++k) {
+    if (B.separate_gate_up) {
+      lin_expert(M, B.gate, eidx[k], hr, H, I, gu.data(), gemm_rows);
+      lin_expert(M, B.up, eidx[k], hr, H, I, gu.data() + I, gemm_rows);
+    } else {
+      lin_expert(M, B.gate_up, eidx[k], hr, H, 2 * I, gu.data(), gemm_rows);
+    }
+    for (int i = 0; i < I; ++i)
+      act[size_t(i)] = B.situ_beta > 0.f ? situ(gu[size_t(i)], gu[size_t(I + i)], B.situ_beta, B.situ_linear_beta)
+                                         : silu(gu[size_t(i)]) * gu[size_t(I + i)];
+    lin_expert(M, B.down, eidx[size_t(k)], act.data(), I, H, down_out.data(), gemm_rows);
+    const double w = ew[size_t(k)];
+    for (int c = 0; c < H; ++c) dst[c] += w * down_out[size_t(c)];
+  }
+  if (B.has_shared) {
+    Vec gate(static_cast<size_t>(B.shared_inter)), up(static_cast<size_t>(B.shared_inter));
+    lin(M, B.shared_gate, hr, 1, H, B.shared_inter, gate.data(), gemm_rows);
+    lin(M, B.shared_up, hr, 1, H, B.shared_inter, up.data(), gemm_rows);
+    for (int i = 0; i < B.shared_inter; ++i) gate[i] = silu(gate[i]) * up[i];
+    lin(M, B.shared_down, gate.data(), 1, B.shared_inter, H, down_out.data(), gemm_rows);
+    const auto& router = M->vec(B.shared_router);
+    const double weight = sigmoid(std::inner_product(router.begin(), router.end(), hr, 0.0));
+    for (int c = 0; c < H; ++c) dst[c] += weight * down_out[c];
+  }
+}
+
 void moe_ffn(RefSeq* s, const flyx_moe_block& B, bool verify) {
   const auto* M = s->m;
-  const int H = B.hidden, I = B.inter, E = B.n_experts, K = B.top_k, R = s->rows;
+  const int H = B.hidden, R = s->rows;
   const Vec ffn_inp = s->x;
   Vec cur = ffn_inp;
   if (B.res_query >= 0) {
@@ -797,44 +843,10 @@ void moe_ffn(RefSeq* s, const flyx_moe_block& B, bool verify) {
   if (B.body_only) h = cur;
   else for (int r = 0; r < R; ++r)
     norm(M, B.norm, cur.data() + size_t(r) * size_t(H), H, h.data() + size_t(r) * size_t(H));
-  Vec r_logits(size_t(R) * size_t(E));
-  lin(M, B.router, h.data(), R, H, E, r_logits.data(), R);
-  const double* r_bias = B.router_bias >= 0 ? M->vec(B.router_bias).data() : nullptr;
 
   Vec moe_raw(size_t(R) * size_t(H), 0.0);
-  Vec gu(static_cast<size_t>(2 * I)), act(static_cast<size_t>(I)), down_out(static_cast<size_t>(H));
-  std::vector<int32_t> eidx(static_cast<size_t>(K));
-  Vec ew(static_cast<size_t>(K));
-  for (int r = 0; r < R; ++r) {
-    moe_route(&r_logits[size_t(r) * size_t(E)], r_bias, E, K, B.gating != 0, B.norm_weights != 0, B.norm_eps,
-              B.route_scale, eidx.data(), ew.data());
-    double* dst = &moe_raw[size_t(r) * size_t(H)];
-    const double* hr = &h[size_t(r) * size_t(H)];
-    for (int k = 0; k < K; ++k) {
-      if (B.separate_gate_up) {
-        lin_expert(M, B.gate, eidx[k], hr, H, I, gu.data(), R);
-        lin_expert(M, B.up, eidx[k], hr, H, I, gu.data() + I, R);
-      } else {
-        lin_expert(M, B.gate_up, eidx[k], hr, H, 2 * I, gu.data(), R);
-      }
-      for (int i = 0; i < I; ++i)
-        act[size_t(i)] = B.situ_beta > 0.f ? situ(gu[size_t(i)], gu[size_t(I + i)], B.situ_beta, B.situ_linear_beta)
-                                           : silu(gu[size_t(i)]) * gu[size_t(I + i)];
-      lin_expert(M, B.down, eidx[size_t(k)], act.data(), I, H, down_out.data(), R);
-      const double w = ew[size_t(k)];
-      for (int c = 0; c < H; ++c) dst[c] += w * down_out[size_t(c)];
-    }
-    if (B.has_shared) {
-      Vec gate(B.shared_inter), up(B.shared_inter);
-      lin(M, B.shared_gate, hr, 1, H, B.shared_inter, gate.data(), R);
-      lin(M, B.shared_up, hr, 1, H, B.shared_inter, up.data(), R);
-      for (int i = 0; i < B.shared_inter; ++i) gate[i] = silu(gate[i]) * up[i];
-      lin(M, B.shared_down, gate.data(), 1, B.shared_inter, H, down_out.data(), R);
-      const auto& router = M->vec(B.shared_router);
-      const double weight = sigmoid(std::inner_product(router.begin(), router.end(), hr, 0.0));
-      for (int c = 0; c < H; ++c) dst[c] += weight * down_out[c];
-    }
-  }
+  for (int r = 0; r < R; ++r)
+    moe_row(M, B, &h[size_t(r) * size_t(H)], &moe_raw[size_t(r) * size_t(H)], R);
   Vec moe_out;
   if (B.post_conv >= 0) {
     run_shortconv_slice(s, B.sconv, B.sconv_offset, H, B.conv, 0, moe_raw.data(), B.post_conv, nullptr, verify,
@@ -1291,14 +1303,27 @@ void mtp_input(RefSeq* s, const flyx_mtp_block& B, const double* h, int tok, dou
   const auto* M = s->m;
   const auto& e = M->block(B.embed).embed;
   const int H = e.hidden;
-  Vec cat(2 * size_t(H)), emb(H);
+  Vec emb(H), enorm(H);
   if (emb_override) {
     for (int c = 0; c < H; ++c) emb[c] = double(emb_override[c]);
   } else {
     const auto* E = M->w(e.table);
     for (int c = 0; c < H; ++c) emb[c] = load(E, size_t(tok) * H + c);
   }
-  norm(M, B.norm_emb, emb.data(), H, cat.data());
+  norm(M, B.norm_emb, emb.data(), H, enorm.data());
+  if (B.has_hc) {
+    const int C = M->block(B.hc_attn).hc.streams;
+    Vec hnorm(size_t(C) * H), cat(2 * size_t(H));
+    group_norm(M, B.norm_hidden, h, C, H, hnorm.data());
+    std::copy_n(enorm.data(), H, cat.data());
+    for (int c = 0; c < C; ++c) {
+      std::copy_n(hnorm.data() + size_t(c) * H, H, cat.data() + H);
+      lin(M, B.fc, cat.data(), 1, 2 * H, H, x + size_t(c) * H, gemm_rows * C);
+    }
+    return;
+  }
+  Vec cat(2 * size_t(H));
+  std::copy_n(enorm.data(), H, cat.data());
   norm(M, B.norm_hidden, h, H, cat.data() + H);
   lin(M, B.fc, cat.data(), 1, 2 * H, H, x, gemm_rows);
 }
@@ -1334,17 +1359,29 @@ void mtp_qkv(RefSeq* s, const flyx_attn_block& A, const double* x, int pos, doub
 void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
   const auto* M = s->m;
   const auto& A = M->block(B.attn).attn;
-  const auto& F = M->block(B.mlp).mlp;
+  const auto& fblk = M->block(B.mlp);
   const auto& head = M->block(B.head).head;
-  const int H = A.hidden, nh = A.n_heads, nkv = A.n_kv, hd = A.head_dim, I = F.inter, V = head.vocab;
+  const int H = A.hidden, nh = A.n_heads, nkv = A.n_kv, hd = A.head_dim, V = head.vocab;
+  const int C = B.has_hc ? M->block(B.hc_attn).hc.streams : 1, W = C * H;
   const int p = s->position;
-  Vec h(s->hidden_at.begin() + size_t(p - 1) * H, s->hidden_at.begin() + size_t(p) * H);
-  Vec x(H), q(size_t(nh) * hd), gate(size_t(nh) * hd), o(size_t(nh) * hd), y(H), tn(H), g(I), u(I), logits(V);
+  Vec h(s->hidden_at.begin() + size_t(p - 1) * W, s->hidden_at.begin() + size_t(p) * W);
+  Vec x(H), q(size_t(nh) * hd), gate(size_t(nh) * hd), o(size_t(nh) * hd), y(H), tn(H), logits(V);
+  Vec res_hc(W), inj(C), head_in(H);
+  Vec g, u;
+  if (fblk.kind == FLYX_BLOCK_MLP) {
+    g.resize(size_t(fblk.mlp.inter));
+    u.resize(size_t(fblk.mlp.inter));
+  }
   int tok = s->anchor;
   s->drafts.assign(width, 0);
   for (int i = 0; i < width; ++i) {
     const int pos = p - 1 + i;
-    mtp_input(s, B, h.data(), tok, x.data(), 1);  // a draft step: one row
+    if (B.has_hc) {
+      mtp_input(s, B, h.data(), tok, res_hc.data(), 1);
+      hc_mix_row(M, M->block(B.hc_attn).hc, res_hc.data(), x.data(), inj.data(), 1);
+    } else {
+      mtp_input(s, B, h.data(), tok, x.data(), 1);  // a draft step: one row
+    }
     mtp_qkv(s, A, x.data(), pos, q.data(), gate.data(), 1);
     const Vec& mK = s->K[size_t(A.kv)][0];
     const Vec& mV = s->V[size_t(A.kv)][0];
@@ -1354,15 +1391,36 @@ void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
     if (A.gate)
       for (int k = 0; k < nh * hd; ++k) o[k] *= sigmoid(gate[k]);
     lin(M, A.o, o.data(), 1, nh * hd, H, y.data(), 1);
-    for (int c = 0; c < H; ++c) x[c] += y[c];
-    norm(M, F.norm, x.data(), H, tn.data());
-    lin(M, F.gate, tn.data(), 1, H, I, g.data(), 1);
-    lin(M, F.up, tn.data(), 1, H, I, u.data(), 1);
-    for (int k = 0; k < I; ++k) g[k] = silu(g[k]) * u[k];
-    lin(M, F.down, g.data(), 1, I, H, y.data(), 1);
-    for (int c = 0; c < H; ++c) x[c] += y[c];
-    norm(M, B.norm, x.data(), H, h.data());
-    linear(h.data(), 1, H, M->w(head.w), V, logits.data());
+    if (B.has_hc) {
+      hc_scatter_row(res_hc.data(), y.data(), inj.data(), C, H);
+      hc_mix_row(M, M->block(B.hc_ffn).hc, res_hc.data(), x.data(), inj.data(), 1);
+    } else {
+      for (int c = 0; c < H; ++c) x[c] += y[c];
+    }
+    if (fblk.kind == FLYX_BLOCK_MOE) {
+      const auto& F = fblk.moe;
+      if (F.body_only) tn = x;
+      else norm(M, F.norm, x.data(), H, tn.data());
+      moe_row(M, F, tn.data(), y.data(), 1);
+    } else {
+      const auto& F = fblk.mlp;
+      const int I = F.inter;
+      norm(M, F.norm, x.data(), H, tn.data());
+      lin(M, F.gate, tn.data(), 1, H, I, g.data(), 1);
+      lin(M, F.up, tn.data(), 1, H, I, u.data(), 1);
+      for (int k = 0; k < I; ++k) g[k] = silu(g[k]) * u[k];
+      lin(M, F.down, g.data(), 1, I, H, y.data(), 1);
+    }
+    if (B.has_hc) {
+      hc_scatter_row(res_hc.data(), y.data(), inj.data(), C, H);
+      h = res_hc;
+      hc_mix_row(M, M->block(B.hc_head).hc, res_hc.data(), head_in.data(), nullptr, 1);
+      linear(head_in.data(), 1, H, M->w(head.w), V, logits.data());
+    } else {
+      for (int c = 0; c < H; ++c) x[c] += y[c];
+      norm(M, B.norm, x.data(), H, h.data());
+      linear(h.data(), 1, H, M->w(head.w), V, logits.data());
+    }
     // The head's best kMtpCands, the draft as ops::draft_choice takes it: the reply's penalties (its counts and this
     // round's drafts before it), the sampling and the noise at its position, as the CUDA backend's mtp_choose.
     // Its candidates: no padding row, at most the vocabulary.
@@ -1377,9 +1435,9 @@ void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
       count[c] = pen && !s->counts.empty() ? s->counts[size_t(cand[c])] : 0;
       for (int j = 0; pen && j < i; ++j) count[c] += s->drafts[size_t(j)] == cand[c];
     }
-    const flyx_gen_params& g = s->gen;
-    int d = flyx::ops::draft_choice(cand, fval, pen ? count : nullptr, k, Vc, g.temperature, g.top_p, g.top_k,
-                                    g.presence_penalty, g.frequency_penalty, g.seed, p + 1 + i);
+    const flyx_gen_params& gp = s->gen;
+    int d = flyx::ops::draft_choice(cand, fval, pen ? count : nullptr, k, Vc, gp.temperature, gp.top_p, gp.top_k,
+                                    gp.presence_penalty, gp.frequency_penalty, gp.seed, p + 1 + i);
     if (forced_drafts(s)) d = forced_draft(s, p + 1 + i);
     s->drafts[i] = d;
     tok = d;
@@ -1387,12 +1445,35 @@ void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
 }
 
 // After a pass over `rows` rows starting at position base: keep their
-// normalised hidden and write the MTP K/V entries base-1 .. base+rows-2 from
-// (hidden at j, token at j+1).
+// normalised hidden (or uncollapsed HC streams when B.has_hc) and write the MTP
+// K/V entries base-1 .. base+rows-2 from (hidden at j, token at j+1).
 void mtp_context(RefSeq* s, const flyx_mtp_block& B, int rows) {
   const auto* M = s->m;
   const auto& head = M->block(B.head).head;
   const int H = head.hidden, base = s->start;
+  if (B.has_hc) {
+    const auto& hc_attn = M->block(B.hc_attn).hc;
+    const int C = hc_attn.streams, W = C * H;
+    Vec res_hc(W), x(H);
+    for (int r = 0; r < rows; ++r) {
+      const int pos = base - 1 + r;
+      if (pos < 0) continue;
+      const double* h = r == 0 ? &s->hidden_at[size_t(pos) * W] : &s->streams[size_t(r - 1) * W];
+      auto ov = s->embed_override.find(r);
+      const float* emb = ov != s->embed_override.end() ? ov->second : nullptr;
+      const int32_t* p3 = nullptr;
+      if (s->pos_3d) {
+        if (r > 0) p3 = s->pos_3d + size_t(r - 1) * 3;
+        else if (s->prev_pos3d_at == pos) p3 = s->prev_pos3d;
+      }
+      mtp_input(s, B, h, s->tok[r], res_hc.data(), rows, emb);
+      hc_mix_row(M, hc_attn, res_hc.data(), x.data(), nullptr, rows);
+      mtp_qkv(s, M->block(B.attn).attn, x.data(), pos, nullptr, nullptr, rows, p3);
+    }
+    for (int r = 0; r < rows; ++r)
+      std::copy_n(&s->streams[size_t(r) * W], W, &s->hidden_at[size_t(base + r) * W]);
+    return;
+  }
   Vec hn(size_t(rows) * H), x(H);
   for (int r = 0; r < rows; ++r) norm(M, head.norm, &s->x[size_t(r) * H], H, &hn[size_t(r) * H]);
   for (int r = 0; r < rows; ++r) {
@@ -1722,6 +1803,20 @@ void run_nodes(RefPlan* p, RefSeq* s) {
           const auto& head = M->block(head_idx).head;
           for (int r = 0; r < s->rows; ++r)
             norm(M, head.norm, &s->x[size_t(r) * size_t(H)], H, &s->feats[size_t(r) * size_t(F) + size_t(col_off)]);
+        } else if (n.arg1 == FLYX_TAP_HC_MEAN) {
+          const int C = s->rows > 0 ? int(s->streams.size() / (size_t(s->rows) * size_t(H))) : 0;
+          if (C <= 0 || s->streams.size() != size_t(s->rows) * size_t(C) * size_t(H))
+            throw std::runtime_error("cpu_ref: FLYX_TAP_HC_MEAN without active hyper-connection streams");
+          const double inv = 1.0 / double(C);
+          for (int r = 0; r < s->rows; ++r) {
+            double* dst = &s->feats[size_t(r) * size_t(F) + size_t(col_off)];
+            std::fill_n(dst, H, 0.0);
+            for (int c = 0; c < C; ++c) {
+              const double* src = &s->streams[(size_t(r) * size_t(C) + size_t(c)) * size_t(H)];
+              for (int d = 0; d < H; ++d) dst[d] += src[d];
+            }
+            for (int d = 0; d < H; ++d) dst[d] *= inv;
+          }
         } else {
           for (int r = 0; r < s->rows; ++r)
             std::copy(&s->x[size_t(r) * H], &s->x[size_t(r) * H] + H, &s->feats[size_t(r) * F + size_t(col_off)]);
@@ -1870,7 +1965,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       };
       std::unordered_set<int> drafting;
       for (const flyx_block& b : m->blocks)
-        if (b.kind == FLYX_BLOCK_MTP) drafting.insert({b.mtp.attn, b.mtp.mlp});
+        if (b.kind == FLYX_BLOCK_MTP) {
+          drafting.insert({b.mtp.attn, b.mtp.mlp});
+          if (b.mtp.has_hc) drafting.insert({b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head});
+        }
       auto stack = [&](std::initializer_list<int> ws) {
         size_t weights_of[3] = {};
         for (int w : ws) {
@@ -2132,16 +2230,43 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       const flyx_mtp_block& t = desc->blocks[i].mtp;
       bool any = false;
       for (int j = 0; j < 4; ++j) any = any || desc->blocks[t.attn].attn.lora[j].rank;
-      for (int j = 0; j < 3; ++j) any = any || desc->blocks[t.mlp].mlp.lora[j].rank;
+      if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MLP)
+        for (int j = 0; j < 3; ++j) any = any || desc->blocks[t.mlp].mlp.lora[j].rank;
       if (any)
         throw std::runtime_error("an MTP layer with adapters");
+      if (t.has_hc) {
+        if (t.hc_attn < 0 || t.hc_attn >= desc->n_blocks || t.hc_ffn < 0 || t.hc_ffn >= desc->n_blocks ||
+            t.hc_head < 0 || t.hc_head >= desc->n_blocks ||
+            desc->blocks[t.hc_attn].kind != FLYX_BLOCK_HC || desc->blocks[t.hc_ffn].kind != FLYX_BLOCK_HC ||
+            desc->blocks[t.hc_head].kind != FLYX_BLOCK_HC)
+          throw std::runtime_error("an HC MTP layer without HC blocks");
+        const auto& ha = desc->blocks[t.hc_attn].hc;
+        const auto& hf = desc->blocks[t.hc_ffn].hc;
+        const auto& hh = desc->blocks[t.hc_head].hc;
+        if (ha.phase != FLYX_HC_MIX || hf.phase != FLYX_HC_MIX || hh.phase != FLYX_HC_COLLAPSE ||
+            ha.streams < 2 || ha.streams > FLYX_MAX_ROWS || ha.streams != hf.streams || ha.streams != hh.streams ||
+            ha.hidden != desc->hidden || hf.hidden != desc->hidden || hh.hidden != desc->hidden)
+          throw std::runtime_error("invalid HC blocks on MTP drafter");
+        if (t.ring < 0 || t.ring >= desc->n_states || desc->states[t.ring].kind != FLYX_STATE_RING ||
+            desc->states[t.ring].width != ha.streams * desc->hidden)
+          throw std::runtime_error("HC MTP ring width must equal streams * hidden");
+      } else {
+        if (t.norm.w < 0 || t.mlp < 0 || t.mlp >= desc->n_blocks || desc->blocks[t.mlp].kind != FLYX_BLOCK_MLP)
+          throw std::runtime_error("non-HC MTP block requires an MLP block and output norm");
+      }
     }
     {
       std::vector<char> drafter(size_t(desc->n_blocks), 0);  // the MTP layer's blocks add to no residual of a pass
       for (int i = 0; i < desc->n_blocks; ++i)
         if (desc->blocks[i].kind == FLYX_BLOCK_MTP) {
-          drafter[size_t(desc->blocks[i].mtp.attn)] = 1;
-          drafter[size_t(desc->blocks[i].mtp.mlp)] = 1;
+          const auto& t = desc->blocks[i].mtp;
+          drafter[size_t(t.attn)] = 1;
+          drafter[size_t(t.mlp)] = 1;
+          if (t.has_hc) {
+            drafter[size_t(t.hc_attn)] = 1;
+            drafter[size_t(t.hc_ffn)] = 1;
+            drafter[size_t(t.hc_head)] = 1;
+          }
         }
       bool ok = !m->a4.empty();
       // A block with adapters (ABI 43) adds them in float32 to float32 rows, as the CUDA backend (residual16).
@@ -2166,10 +2291,14 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         std::fprintf(stderr, "cpu_ref: prefill passes of more than 16 rows keep the residual in %s\n",
                      m->res16 ? "bf16" : "float32");
     }
+    int n_rings = 0;
     for (const auto& st : m->states) {
       if (st.kind < FLYX_STATE_KV || st.kind > FLYX_STATE_PLE)  // DV's canvas: never kept (no DV rounds here)
         throw std::runtime_error("state kind " + std::to_string(st.kind) + ": not implemented by cpu_ref");
-      if (st.kind == FLYX_STATE_RING) m->ring_width = st.width;
+      if (st.kind == FLYX_STATE_RING) {
+        if (++n_rings > 1) throw std::runtime_error("more than one hidden ring");
+        m->ring_width = st.width;
+      }
     }
   } catch (const std::exception& e) {
     return fail(e.what());
@@ -2837,14 +2966,21 @@ int seq_bytes(flyx_bmodel*, int32_t, uint64_t* out) {
 }
 
 // Host memory only: a layout places nothing; every position exact, with FLYX_KV_AUTO too (0066).
+// A layout this backend reads: every position exact, so FLYX_KV_AUTO's switch is never reached, whatever the layout's
+// strata_from asks (ABI 60), though one it does not define is refused as the CUDA backend refuses it.
+bool readable(const flyx_seq_layout* layout) {
+  return layout && (layout->method == FLYX_KV_READ_ALL || layout->method == FLYX_KV_AUTO) &&
+         layout->strata_from >= FLYX_STRATA_ADVISE;
+}
+
 int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
-  if (!layout || (layout->method != FLYX_KV_READ_ALL && layout->method != FLYX_KV_AUTO))
-    return fail("seq_new: a K/V layout this backend does not read");
+  if (!readable(layout)) return fail("seq_new: a K/V layout this backend does not read");
   return seq_new(m, layout->max_ctx, out);
 }
 
 int seq_size(flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* out) {
   *out = {};
+  if (layout && layout->strata_from < FLYX_STRATA_ADVISE) return fail("seq_size: no such FLYX_KV_AUTO switch");
   out->device_positions = layout ? layout->max_ctx : 0;
   out->strata_from = out->device_positions;
   return 0;
@@ -3072,6 +3208,7 @@ const flyx_backend_api kApi = {
     nullptr,  // estimate_load: CPU reference has no GPU VRAM budget
     nullptr,  // draft_weights: CPU reference keeps exact float64 weights
     replay_head,
+    nullptr,  // prepare_strata_advice: it reads every position exactly, nothing to measure
     nullptr,  // request_boundary
 };
 

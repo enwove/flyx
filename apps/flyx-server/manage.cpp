@@ -15,8 +15,9 @@
 //                         names (hub_search.h); without q, filtered to the architectures this build runs (optionally
 //                         narrowed to arch=A); paginated via next_cursor
 //   GET /v1/hub/files?repo=ORG/NAME   a repository's models: its GGUFs by quantization with their sizes (and which
-//                         are in the cache already), its MTP file, the drafters verified for it, what the Hub
-//                         says of it (downloads, license, its GGUFs' architecture) and whether this build runs that
+//                         are in the cache already), its .flyx tiers (flyx pack's) the same way, its MTP file, the
+//                         drafters verified for it, what the Hub says of it (downloads, license, its GGUFs'
+//                         architecture) and whether this build runs that
 //   GET /v1/hub/drafter?name=NAME   the drafter a path or a Hub name holds, as its own fields say: {"name", "kind"};
 //                         400 for neither, 404 for a Hub name the Hub does not have
 //   GET /v1/hub/dir?path=PATH   a folder of this machine: the folders in it, and the model files in it and two folders
@@ -209,7 +210,21 @@ std::vector<Listed> listing(const Server& s, const httplib::Request* req = nullp
       for (const hub::RepoFile& p : g.parts) l.files.push_back(p.path), l.on_disk.push_back(disk_of(p.path));
       out.push_back(std::move(l));
     }
-    // A drafter's config and safetensors, or a lone .flyx file: what the repository's name alone loads.
+    // .flyx tiers (flyx pack's): each by its file name, org/name:FILE.flyx, which loads it whatever else the Hub holds
+    // (the snapshot may hold only some of the repository's tiers, so its quantization alone may name several there).
+    // A drafter's .flyx is listed as the drafter it is, as in a model directory.
+    for (const hub::FlyxTier& t : hub::flyx_tiers(r)) {
+      if (!seen.insert({c.repo, t.file.path}).second) continue;
+      const std::string disk = disk_of(t.file.path);
+      std::error_code ec;
+      const auto modified = fs::last_write_time(to_path(disk), ec);
+      const std::string drafter = flyx::holds_drafter_alone(disk, allow) ? flyx::drafter_source_kind(disk, allow) : "";
+      Listed l = entry(c.repo + ":" + t.file.path, drafter.empty() ? "flyx" : "drafter", t.quant, t.file.path, disk,
+                       t.file.size, modified, -1, drafter, drafter);
+      l.files.push_back(t.file.path), l.on_disk.push_back(disk);
+      out.push_back(std::move(l));
+    }
+    // A drafter's config and safetensors, or a lone .flyx file in a directory: what the repository's name alone loads.
     std::vector<hub::RepoFile> files;
     std::string ignored;
     if (!hub::select(r, {c.repo}, &files, &ignored) || hub::model_gguf_name(files[0].path) ||
@@ -399,6 +414,21 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}) {
     if (&item == preferred_mtp || &item == preferred_mm)
       (&item == preferred_mtp ? mtp : mmproj) = {{"path", path}, {"size", c.total_size}, {"cached", item.cached}};
   }
+  // A repository of .flyx tiers (flyx pack's), each by the name that loads it; cached when its whole file is there.
+  // A cached drafter's .flyx is no tier to load (listing() names it a drafter).
+  ojson flyx_files = ojson::array();
+  const std::string snapshot = hub::snapshot_dir(r);
+  for (const hub::FlyxTier& t : hub::flyx_tiers(r)) {
+    const std::string disk = from_path((to_path(snapshot) / to_path(t.file.path)).make_preferred());
+    const bool readable = !snapshot.empty() && (!allow || allow(disk));
+    std::error_code ec;
+    const uint64_t size = readable ? fs::file_size(to_path(disk), ec) : 0;
+    const bool cached = readable && !ec && (!t.file.size || size == t.file.size);
+    if (cached && flyx::holds_drafter_alone(disk, allow)) continue;
+    flyx_files.push_back({{"name", r.id + ":" + t.selector + rev_suffix}, {"quant", or_null(t.quant)},
+                          {"file", t.file.path}, {"size", t.file.size}, {"cached", cached},
+                          {"disk", cached ? ojson(disk) : ojson(nullptr)}});
+  }
   // A block drafter's directory: config.json naming the architecture, and safetensors; no GGUF.
   uint64_t weights = 0;
   bool config = false;
@@ -411,7 +441,7 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}) {
   // What the Hub says of it; and, where it named the GGUFs' architecture, whether this build opens that one.
   const hub::RepoInfo& i = r.info;
   const std::vector<std::string> known = interfaces::model_architectures();
-  const bool dflash_gguf_repo = ggufs.empty() && has_dflash_arch;
+  const bool dflash_gguf_repo = ggufs.empty() && flyx_files.empty() && has_dflash_arch;
   const ojson runs = dflash_gguf_repo
                          ? ojson(true)
                          : i.gguf_architecture.empty()
@@ -428,6 +458,7 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}) {
           {"from_cache", r.from_cache},
           {"base_models", r.base_models},
           {"ggufs", ggufs},
+          {"flyx", flyx_files},
           {"mtp", mtp},
           {"mmproj", mmproj},
           {"companions", companions},

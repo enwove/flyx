@@ -2281,7 +2281,9 @@ using flyx::backends::kSnapshotVersion;
 using flyx::backends::pieces_hold;
 using flyx::backends::SnapshotHeader;
 
-uint64_t layout_hash(const flyx_seq* s) {
+// The layout of a snapshot at `pos`: the caches' shapes and formats, and the rows exact attention computed
+// (snapshot_exact_rows): a checkpoint taken under one switch loads only where another switch computed the same rows.
+uint64_t layout_hash(const flyx_seq* s, int pos) {
   const flyx_bmodel* m = s->m;
   uint64_t h = flyx::backends::kFnv1aOffset;  // FNV-1a over the dimensions, eight bytes each
   auto mix = [&](uint64_t v) { flyx::backends::fnv1a64_mix(&h, v); };
@@ -2318,6 +2320,7 @@ uint64_t layout_hash(const flyx_seq* s) {
   }
   for (int w : m->states.index_width) mix((uint64_t(w) << 32) | 0x515341);
   mix(uint64_t(m->states.ring_width));
+  mix(0x5357ull << 48 | uint64_t(snapshot_exact_rows(s->kv_method != FLYX_KV_STRATA, s->strata_from, pos)));
   return h;
 }
 
@@ -2490,7 +2493,7 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
   return guarded([&] {
     check_idle(s);
     const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
-    const SnapshotHeader h{kSnapshotMagic, begin ? kDeltaVersion : kSnapshotVersion, layout_hash(s), pos, begin, need,
+    const SnapshotHeader h{kSnapshotMagic, begin ? kDeltaVersion : kSnapshotVersion, layout_hash(s, pos), pos, begin, need,
                            s->ckp[c].rope_delta, flags};
     HostCursor host{dst};
     host.put(&h, sizeof h);
@@ -2505,8 +2508,15 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
   if (!s) return no_sequence("snapshot_load");
   SnapshotHeader h{};
   std::string err;
+  // The layout depends on the snapshot's position (the rows exact attention computed): its header says which.
+  int pos = 0;
+  if (bytes >= sizeof h && flyx::backends::pieces_hold(src, bytes)) {
+    HostCursor{src}.get(&h, sizeof h);
+    if (h.pos < 0 || h.pos > s->max_ctx) return fail("a snapshot that does not fit this sequence");
+    pos = h.pos;
+  }
   if (!flyx::backends::validate_snapshot_header(
-          src, bytes, layout_hash(s), s->max_ctx, s->position,
+          src, bytes, layout_hash(s, pos), s->max_ctx, s->position,
           [&](int begin, int pos, int flags) { return snapshot_size(s, begin, pos, flags); }, &h, &err))
     return fail(err);
   return guarded([&] {

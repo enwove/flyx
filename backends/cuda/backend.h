@@ -37,6 +37,7 @@
 #include "backends/cuda/runtime/draft_ring.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
+#include "backends/cuda/runtime/strata_profile.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
 #include "flyx/backend_abi.h"
@@ -127,8 +128,12 @@ inline void destroy_side(SideStream& s) {
 //                         plus the last strata_recent=N positions, and at most strata_most=N pairs (256; 0: no
 //                         bound); strata_scan=cores, strata_grid=normal: measurement; strata_cta2=0: a 2-bit
 //                         copy's scan a warp each, not on the CTA-packed kernel (same bits)
-//   strata_from=N         --kv-method auto: read the copy from position N on (overrides the engine's
-//                         target-only reference position)
+//   strata_from=N         --kv-method auto: read the copy from position N on (outranks the switch the engine
+//                         sets in each layout and the open's)
+//   strata_profile=auto|off|nocache  --kv-method auto: the switch from one layer's attention measured at load
+//                         (prepare_strata_advice, runtime/strata_probe.cpp) and kept in the user's cache for the next
+//                         load of this machine, model and placement (auto); off: the placement's switch alone (Phase
+//                         1's rule); nocache: measured at every load, nothing read from or written to the cache
 //   act_group=64|128|256  measurement: 8-bit inputs with one scale this many values (bench/quality/kld.cpp; with
 //                         fusion=0 and round_glu=0, whose producers round their own outputs per 32)
 //   act_fp4=1|2           measurement: inputs first rounded as NVFP4 (1) or MXFP8 (2) activations would be
@@ -196,6 +201,7 @@ struct BackendOptions {
   //   off:  always pin all host K/V via cuMemCreate/cudaHostAlloc.
   PageableKvMode pageable_kv = PageableKvMode::automatic;
   int pinned_host_mb = -1;  // override pinned host budget in MiB (-1: query DXGI NON_LOCAL on Windows, unlimited else)
+  strata_profile::Mode strata_profile = strata_profile::Mode::automatic;  // strata_profile=auto|off|nocache
 };
 // The core's placement trial is authoritative over a backend default.
 inline bool apply_weight_caps(const flyx_open_options* options, BackendOptions* out) {
@@ -607,6 +613,14 @@ struct flyx_bmodel : ModelAllocations {
   void* vision_disk_stage = nullptr;
   size_t vision_disk_stage_bytes = 0;
   int verbose = 0;
+  // FLYX_KV_AUTO's switch the open locked (flyx_open_options::lock_auto_from): the switch of a layout that inherits
+  // one (strata_from 0) and the latest the advice recommends (take_method).  -1: none.  A backend option's
+  // strata_from (KernelOptions) is the user's and outranks it.
+  int auto_from = -1;
+  // FLYX_KV_AUTO's measurements (prepare_strata_advice), for the context they were measured at: advise_switch decides
+  // from them (strata_profile::decide) for any layout of it.  Null: none (Phase 1's rule).
+  std::shared_ptr<const flyx::cuda::strata_profile::Evidence> strata_evidence;
+  std::string strata_evidence_geometry;  // the placement it was measured on (ResolvedPlacement::geometry)
 
   // The model as blocks (blocks.h), built by bind() at open: blocks[i] is the
   // description's block i, so program nodes name them by the same index.
@@ -789,10 +803,10 @@ constexpr int kRoundSplits = 64;
 // What a round's attention reads of a cache with a low-bit copy: the cache (every position), the
 // copy (strata attention), or both, the copy's output replacing the rows at the switch or past it.
 enum StrataPhase { kStrataNone, kStrataAll, kStrataBoth };
-// FLYX_KV_AUTO's switch (KernelOptions::strata_from): this many positions past the device's part of the K/V.
-// Exact attention stays on for every position that fits on the GPU (where it outran strata on RTX 5090 at every
-// length); once a session spills into host memory, switching immediately (0 host overhang) avoids sizing the device
-// staging window for a 32K exact host suffix and keeps long-context budgeting compact on tight 16 GB cards.
+// FLYX_KV_AUTO's switch where neither a backend option, the layout (ABI 60) nor the open sets one: this many
+// positions past the device's part of the K/V.  Once a session spills into host memory, switching immediately (0 host
+// overhang) avoids sizing the device staging window for a 32K exact host suffix and keeps long-context budgeting
+// compact on tight 16 GB cards.
 constexpr int kStrataHostExact = 0;
 // A round graph reading copies in host memory holds the committed prefix it was captured at (RoundGraph::copy_prefix,
 // a multiple of 16): rounds launch it while the session's prefix is no more than kCopyPrefixSpan past it, then it is
@@ -1562,6 +1576,8 @@ int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);
 int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes);
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);
 int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
+int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
+                          flyx_strata_report* out);
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n);
 
 }  // namespace flyx::cuda

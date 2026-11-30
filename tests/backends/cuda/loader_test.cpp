@@ -16,6 +16,7 @@
 #include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "core/plan/budget.h"
 
 namespace flyx::cuda {
 namespace {
@@ -72,7 +73,7 @@ void oom_paths() {
 
   // A session's device arena, in pieces where the driver maps memory (device_pieces) or else one allocation, and the
   // counting sequence's single piece (device_alias): each asks device_room first.
-  const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0};
+  const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   flyx_seq* seq = nullptr;
   refuse_room = true;
   allocation_error = cudaErrorMemoryAllocation;
@@ -614,6 +615,50 @@ void vision_estimates() {
 }
 
 // Three distinct floating projections: the target's MLP, DSpine's fc and a co-loaded DSpark layer's q.
+// The K/V a position the estimate counts (target_kv_bytes_per_position, which places FLYX_KV_AUTO's switch): the
+// target's full-attention caches, FP8 with their scales or binary16; not a sliding window's ring (Inkling-2's 40
+// window visits: fixed state once the context passes the window), nor a drafter's cache.
+void kv_estimates() {
+  flyx_state st[4]{};
+  st[0].kind = FLYX_STATE_KV, st[0].layers = 1, st[0].n_kv = 8, st[0].head_dim = 128;
+  st[1] = st[0], st[1].window = 1024;
+  st[2] = st[0], st[2].draft = 1;
+  st[3].kind = FLYX_STATE_SHORTCONV, st[3].conv = 4, st[3].channels = 64;
+  flyx_model_desc desc{};
+  desc.n_states = 4;
+  desc.states = st;
+  flyx_open_options opts{};
+  opts.kv_fp8 = 1;
+  flyx_load_estimate e{};
+  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.target_kv_bytes_per_position == 2 * 8 * (128 + 4) &&
+              e.window_kv_bytes_per_position == 2 * 8 * (128 + 4),
+          "FP8 K/V a position: the full-attention cache's codes and scales, the sliding window's apart, no drafter's");
+  opts.kv_fp8 = 0;
+  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.target_kv_bytes_per_position == 2 * 8 * 128 * 2 &&
+              e.window_kv_bytes_per_position == 2 * 8 * 128 * 2,
+          "binary16 K/V a position: the full-attention cache's, the sliding window's apart");
+}
+
+// The low-bit copy's layout core prices (plan::copy_words, copy_position_bytes) is the one sessions
+// allocate (strata_words: K's and V's codes of each KV head, kq and vq; and a binary16 pair of each, kqs and vqs).
+void copy_layout() {
+  for (int hd : {32, 64, 128, 256})
+    for (int bits : {2, 3, 4}) {
+      const std::string at = "head dim " + std::to_string(hd) + ", " + std::to_string(bits) + " bits";
+      require(flyx::plan::copy_words(hd, bits) == strata_words(hd, bits), ("copy words, " + at).c_str());
+      flyx_state st[2]{};
+      st[0].kind = st[1].kind = FLYX_STATE_KV;
+      st[0].layers = st[1].layers = 1;
+      st[0].n_kv = st[1].n_kv = 2;
+      st[0].head_dim = st[1].head_dim = hd;
+      flyx_model_desc desc{};
+      desc.n_states = 2;
+      desc.states = st;
+      const uint64_t layer = 2 * (2 * uint64_t(strata_words(hd, bits)) * sizeof(uint32_t) + 2 * sizeof(__half2));
+      require(flyx::plan::copy_position_bytes(desc, bits) == layer, ("a copy's bytes a position, " + at).c_str());
+    }
+}
+
 void companion_estimates() {
   const flyx_tensor_view matrix{"matrix", FLYX_DT_BF16, 2, {3, 64}, nullptr, 3 * 128};
   const flyx_weight weights[] = {{}, {&matrix}, {&matrix}, {&matrix}};
@@ -1228,6 +1273,8 @@ int main() {
     vision_estimates();
     companion_estimates();
     route_budget_and_ticket();
+    kv_estimates();
+    copy_layout();
     expert_estimates();
     ple_beside_offload();
     layer_estimates();

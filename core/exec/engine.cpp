@@ -132,6 +132,23 @@ std::string nvfp4_adjustment(const interfaces::Model& m) {
 
 }  // namespace
 
+// The settings measured best for a model file (its header's "recommended": flyx pack --recommended), under every other
+// word: its drafter when neither the caller nor the environment named one (nor a drafter file to draft with).  Only
+// the drafter: backend options stay the caller's and the environment's, so a downloaded file changes no rounding.
+void apply_recommended(const nlohmann::json& h, EngineOptions* o) {
+  const auto rec = h.is_object() ? h.find("recommended") : h.end();
+  if (!h.is_object() || rec == h.end() || !rec->is_object()) return;
+  std::string applied;
+  const auto drafter = rec->find("drafter");
+  interfaces::DrafterMode mode;
+  if (o->speculative && o->drafter.empty() && o->drafter_files.empty() && drafter != rec->end() && drafter->is_string() &&
+      interfaces::parse_drafter_mode(drafter->get_ref<const std::string&>(), &mode)) {
+    o->drafter = drafter->get<std::string>();
+    applied += " drafter " + o->drafter;
+  }
+  if (!applied.empty()) log::info("flyx: the model file's recommended settings:%s", applied.c_str());
+}
+
 Engine::~Engine() {
   if (api_) {
     plans_.free(api_);
@@ -337,6 +354,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     if (d != refused) drafter_ += (drafter_.empty() ? "" : "+") + std::string(model_->drafter_name(d));
   if (drafter_.empty()) drafter_ = "none";
   round_ms_.assign(plans_.widths.size(), 1.0);
+  round_timed_.assign(plans_.widths.size(), false);
   round_ms_per_token_.assign(plans_.widths.size(), 0.0);
   round_tokens_.resize(plans_.widths.size());
   round_ms_at_ = round_ms_again_at_ = 0;
@@ -375,7 +393,8 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     bool restarting = false;
     for (size_t i = 0; i < plans_.widths.size(); ++i)
       restarting = restarting || (plans_.drafters[i] >= 0 && plans_.widths[i] == 0);
-    std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1}};
+    std::vector<spec::TimedGroup> groups = {
+        {&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1, &round_timed_}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
     spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose);
     round_ms_at_ = static_cast<int>(prompt.size());
@@ -388,10 +407,11 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
       while (static_cast<int>(context.size()) < longer) context.insert(context.end(), prompt.begin(), prompt.end());
       context.erase(context.begin(), context.end() - longer);
       const std::string what = "round at " + std::to_string(longer) + " tokens";
+      std::vector<bool> timed_again;  // the last time_at's rounds that were timed
       auto time_at = [&](const std::vector<int32_t>& tokens, const std::string& label) {
         std::vector<double> ms;
         spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, tokens,
-                          {{&plans_.rounds, &labels, label.c_str(), &ms, 2}}, opt_.verbose);
+                          {{&plans_.rounds, &labels, label.c_str(), &ms, 2, &timed_again}}, opt_.verbose);
         return ms;
       };
       std::vector<double> at = time_at(context, what);
@@ -404,10 +424,14 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
         if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
       bool plausible = plain == plans_.widths.size() || spec::costs_plausible(round_ms_, at, plain);
       for (int again = 0; again < 2 && !plausible; ++again) {
-        const std::vector<double> near = time_at(prompt, "round (again)"), far = time_at(context, what + " (again)");
+        // A timing that failed again is no measurement (time_rounds' 1.0): the round keeps the one it has.
+        const std::vector<double> near = time_at(prompt, "round (again)");
+        const std::vector<bool> near_timed = timed_again;
+        const std::vector<double> far = time_at(context, what + " (again)");
         for (size_t i = 0; i < at.size(); ++i) {
-          round_ms_[i] = std::min(round_ms_[i], near[i]);
-          at[i] = std::min(at[i], far[i]);
+          if (near_timed[i]) round_ms_[i] = round_timed_[i] ? std::min(round_ms_[i], near[i]) : near[i];
+          round_timed_[i] = round_timed_[i] || near_timed[i];
+          if (timed_again[i]) at[i] = std::min(at[i], far[i]);
         }
         plausible = spec::costs_plausible(round_ms_, at, plain);
       }
@@ -601,6 +625,7 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   };
   for (;;) {
     for (;;) {
+      tiers->strata_from = FLYX_STRATA_INHERIT;  // placed with the open's switch; frozen once it is placed
       const bool placed = plan::account(api_, bm_, model_->drafters() > 0, 2 * bf16 > all, &opt_.max_ctx, min_ctx,
                                         *tiers, &ledger_, &budget_, err, opt_.ctx_max);
       if (placed && !speed_in_the_way()) break;
@@ -619,7 +644,17 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
       const uint64_t f = current_floor();
       if (f > tiers->min_vram_reserve) device_.reserve_floor = tiers->min_vram_reserve = f;
     }
+    // One switch for the load before any second session (which places at it), short session or public session.
+    std::string strata_dir;
+    const flyx_strata_request measure = strata_request(&strata_dir);
+    const double freeze_t0 = os::now_ms();
+    plan::freeze_auto_switch(api_, bm_, tiers, &budget_, &measure, &ledger_, session_limit);
+    // The load's probe time, every pass and reopen of it; the kernels' first launches (warm_ms) apart, a cost the
+    // backend pays once and not measurement.
+    const double warm = budget_.switch_measured ? std::max(0.0, budget_.switch_report.warm_ms) : 0.0;
+    strata_spent_ms_ += std::max(0.0, os::now_ms() - freeze_t0 - warm);
     if (session_limit != 1) plan::fit_second_session(api_, bm_, *tiers, ledger_, &budget_, session_limit == 0);
+    tiers->strata_from = budget_.layout.strata_from;  // the pair's, where fit_second_session placed one
     const uint64_t f = current_floor();
     if (f <= tiers->min_vram_reserve) break;
     // Backend's reserve floor grew lazily (e.g., CUDA VMM fell back to paged allocation); replan with the new floor,
@@ -633,16 +668,65 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   return true;
 }
 
+flyx_strata_request Engine::strata_request(std::string* dir) const {
+  flyx_strata_request r{};
+  r.round_at = round_ms_at_;
+  r.plan_id = files_id_;
+  r.spent_ms = strata_spent_ms_;
+  // Plain decoding's round and a drafter's widest chain (the most rows its verify rounds take), as timed at load; none
+  // timed (one plan, no lookup: nothing chooses among them) leaves the backend nothing to price the switch against.
+  size_t plain = plans_.widths.size(), wide = plans_.widths.size();
+  for (size_t i = 0; i < plans_.widths.size(); ++i) {
+    if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
+    else if (plans_.drafters[i] >= 0 && !plans_.drafter_trees[i] && plans_.widths[i] > 0 &&
+             plans_.widths[i] + 1 <= FLYX_MAX_ROWS && (wide == plans_.widths.size() || plans_.widths[i] > plans_.widths[wide]))
+      wide = i;
+  }
+  const auto timed = [&](size_t i) {
+    return costs_chosen_ && i < round_ms_.size() && i < round_timed_.size() && round_timed_[i] ? round_ms_[i] : 0.0;
+  };
+  if (plain < plans_.widths.size()) {
+    r.rows[r.n_widths] = 1;
+    r.round_ms[r.n_widths++] = timed(plain);
+    if (wide < plans_.widths.size()) {
+      r.rows[r.n_widths] = plans_.widths[wide] + 1;
+      r.round_ms[r.n_widths++] = timed(wide);
+    }
+  }
+  *dir = os::strata_profile_dir();
+  r.cache_dir = dir->c_str();
+  return r;
+}
+
 void Engine::log_memory_plan(int asked_ctx) const {
   if (flyx_seq_size size{};
       budget_.layout.method != FLYX_KV_READ_ALL && api_->seq_size(bm_, &budget_.layout, &size) == 0) {
+    // The load's switch, frozen (plan::freeze_auto_switch), and where it came from.
+    const std::string why = budget_.switch_note.empty() ? "" : " (the switch: " + budget_.switch_note + ")";
     if (budget_.layout.method == FLYX_KV_AUTO && size.strata_from < opt_.max_ctx) {
       const int bits = budget_.layout.method_arg ? budget_.layout.method_arg : 2;
       if (size.strata_from > 0)
         log::info("flyx: K/V read exactly up to %d tokens, then through a %d-bit copy, the positions each "
-                  "token attends to most read exactly", size.strata_from, bits);
+                  "token attends to most read exactly%s", size.strata_from, bits, why.c_str());
       else
-        log::info("flyx: K/V read through a %d-bit copy, the positions each token attends to most read exactly", bits);
+        log::info("flyx: K/V read through a %d-bit copy, the positions each token attends to most read exactly%s",
+                  bits, why.c_str());
+    } else if (budget_.layout.method == FLYX_KV_AUTO && !why.empty()) {
+      log::info("flyx: K/V read exactly at every position%s", why.c_str());
+    }
+    // The backend's preparation of its advice: what it measured or found, and the time the load spent on it.
+    if (const flyx_strata_report& r = budget_.switch_report; budget_.switch_measured) {
+      const char* source = r.source == FLYX_STRATA_MEASURED ? "measured"
+                           : r.source == FLYX_STRATA_CACHED ? "profile cache"
+                           : r.source == FLYX_STRATA_PINNED ? "explicit"
+                                                            : "placement rule";
+      const std::string at = size.strata_from < opt_.max_ctx ? std::to_string(size.strata_from) : "none";
+      // The kernels' first launches apart: a one-time module load is not the probe's time.
+      const double warm = std::clamp(r.warm_ms, 0.0, r.wall_ms);
+      const std::string loaded =
+          warm >= 0.5 ? ", its kernels loaded first in " + std::to_string(int(warm + 0.5)) + " ms" : "";
+      log::info("flyx: AUTO switch %s (%s: %d depths in %.0f ms%s; %s)", at.c_str(), source, r.points,
+                r.wall_ms - warm, loaded.c_str(), r.note);
     }
     if (budget_.layout.copy_host > 0 && size.copies > 0) {
       const int hosted = std::min(budget_.layout.copy_host, size.copies);
@@ -651,8 +735,8 @@ void Engine::log_memory_plan(int asked_ctx) const {
       const int bits = budget_.layout.method_arg ? budget_.layout.method_arg : 2;
       if (const uint64_t per = plan::copy_position_bytes(model_->desc(), bits); per > 0) {
         const uint64_t at_ctx = uint64_t(hosted) * per * uint64_t(opt_.max_ctx);
-        log::info("flyx: a round past the switch copies them to the GPU: %s%s at %d tokens, %.2f MB for every 1,000 "
-                  "tokens of the conversation", bits == 3 ? "at least " : "", gb(at_ctx).c_str(), opt_.max_ctx,
+        log::info("flyx: a round past the switch copies them to the GPU: %s at %d tokens, %.2f MB for every 1,000 "
+                  "tokens of the conversation", gb(at_ctx).c_str(), opt_.max_ctx,
                   double(uint64_t(hosted) * per) * 1000.0 / 1e6);
       }
     }
@@ -666,13 +750,30 @@ void Engine::log_memory_plan(int asked_ctx) const {
               "the bus once a conversation passes %d tokens (%s of host memory a session with its "
               "checkpoints)",
               opt_.max_ctx, dev, dev, gb(budget_.session_host_bytes).c_str());
-    // Positions read exactly past the GPU's part cross the bus every round, up to the switch (all of them without one).
+  }
+  // Positions read exactly past the GPU's part cross the bus every round, up to the switch (all of them without one).
+  if (const int dev = budget_.layout.device_positions; dev < opt_.max_ctx) {
     if (flyx_seq_size sz{}; api_->seq_size(bm_, &budget_.layout, &sz) == 0 && sz.host_mapped > 0) {
-      const int end = budget_.layout.method == FLYX_KV_READ_ALL ? opt_.max_ctx : std::min(sz.strata_from, opt_.max_ctx);
-      if (end > dev)
+      const bool exact = budget_.layout.method == FLYX_KV_READ_ALL;
+      const int end = exact ? opt_.max_ctx : std::min(sz.strata_from, opt_.max_ctx);
+      if (end > dev) {
+        const uint64_t round = sz.host_mapped / uint64_t(opt_.max_ctx - dev) * uint64_t(end - dev);
         log::info("flyx: a round reads the K/V of positions %d to %d over the bus while it reads them exactly: about "
-                  "%s a round at %d tokens", dev, end,
-                  gb(sz.host_mapped / uint64_t(opt_.max_ctx - dev) * uint64_t(end - dev)).c_str(), end);
+                  "%s a round at %d tokens", dev, end, gb(round).c_str(), end);
+        // The bus is some 16 times slower than the GPU's memory (an RTX 5060 Ti's PCIe 5.0 x8: about 26 GB/s against
+        // 448): a sixteenth of the weights over it makes a round twice as long as the weights alone make it.
+        constexpr uint64_t kBusSlower = 16;
+        if (const uint64_t weights = budget_.weights.bytes(); weights > 0 && round >= weights / kBusSlower) {
+          if (exact)
+            log::warn("flyx: that is %.0f%% of the %s of weights a round reads from the GPU: decoding past %d tokens "
+                      "runs much slower (--kv-method auto reads the K/V past the GPU's part through a low-bit copy)",
+                      100.0 * double(round) / double(weights), gb(weights).c_str(), dev);
+          else
+            log::warn("flyx: that is %.0f%% of the %s of weights a round reads from the GPU: decoding from %d to %d "
+                      "tokens runs much slower than past %d (--backend-opt strata_from=N switches at N)",
+                      100.0 * double(round) / double(weights), gb(weights).c_str(), dev, end, end);
+        }
+      }
     }
   }
   if (opt_.ctx_max && model_->trained_ctx() <= 0)
@@ -702,6 +803,7 @@ void Engine::log_memory_plan(int asked_ctx) const {
 
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
   opt_ = opt;
+  strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
   active_draft_weights_.clear();
@@ -718,12 +820,33 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // The load's steps, for its report (verbose): file, tokenizer and chat, backend, model, open, plans, rounds, memory.
   double t[7] = {os::now_ms()};
   if (!file_.open(path, err, opt_.allow_path)) return false;
+  apply_recommended(file_.header(), &opt_);
   for (const std::string& f : opt_.drafter_files)
     if (!file_.add(f, err, opt_.allow_path, ModelFile::CompanionRole::Drafter)) return false;
   if (!opt_.lora_file.empty() && !file_.add(opt_.lora_file, err, opt_.allow_path, ModelFile::CompanionRole::Lora))
     return false;
   if (opt_.vision && !opt_.mmproj_file.empty())
     if (!file_.add(opt_.mmproj_file, err, opt_.allow_path, ModelFile::CompanionRole::Projector)) return false;
+  {  // The files' identity for the backend's records of measurements: names, sizes and times, no weight read.  Every
+     // file mapped (a split GGUF's shards, a drafter directory's) and the paths given (a directory's config.json).
+    std::vector<std::string> files = file_.mapped_paths();
+    files.push_back(path);
+    files.insert(files.end(), opt_.drafter_files.begin(), opt_.drafter_files.end());
+    if (!opt_.lora_file.empty()) files.push_back(opt_.lora_file);
+    for (size_t i = 0, n = files.size(); i < n; ++i)
+      if (std::error_code ec; std::filesystem::is_directory(os::to_path(files[i]), ec))
+        files.push_back(files[i] + "/config.json");
+    std::string id;
+    for (const std::string& f : files) {
+      std::error_code ec;
+      const auto size = std::filesystem::file_size(os::to_path(f), ec);
+      const auto time = std::filesystem::last_write_time(os::to_path(f), ec);
+      id += f + "|" + std::to_string(ec ? 0 : uint64_t(size)) + "|" +
+            std::to_string(ec ? 0 : int64_t(time.time_since_epoch().count())) + ";";
+    }
+    files_id_ = 1469598103934665603ull;  // FNV-1a
+    for (const char c : id) files_id_ = (files_id_ ^ uint8_t(c)) * 1099511628211ull;
+  }
   const auto* ple = interfaces::ple_table(file_);
   ReadAhead ahead;
   if (!ple) ahead.start(file_);
@@ -907,8 +1030,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     if (target.file_drafts_trees() && tiers.method == FLYX_KV_AUTO) tiers.method = FLYX_KV_READ_ALL;
     if (tiers.method == FLYX_KV_AUTO) {
       tiers.allow_auto_exact = false;
-      // With automatic placement use the exact target K/V that fits beside the plain weights and runtime.
-      // The physical split can still move. An explicit GPU cap or strata_from selects its own switch.
+      // The open's switch, every layout's until the load freezes one (plan::freeze_auto_switch): the exact target
+      // K/V that fits beside the plain weights and runtime, as the estimate before ABI 60 counted it (its sliding
+      // windows' K/V a position too).  account() places the session with it; the backend's advice for the placement
+      // it then has is no later.  An explicit GPU cap or strata_from selects its own switch.  Of the target alone,
+      // never a drafter's.
       if (opt_.kv_gpu < 0 && opt_.kv_ram != 0 && api_->estimate_load && device_.mem_total) {
         const auto oo = make_open_options();
         flyx_load_estimate base{};
@@ -917,7 +1043,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
           uint64_t room = device_.mem_free;
           for (uint64_t held : {base.weights_bytes, base.min_runtime_bytes, device_reserve(device_.mem_total)})
             room -= std::min(room, held);
-          auto_from = int(std::min<uint64_t>(INT32_MAX, room / base.target_kv_bytes_per_position));
+          const uint64_t position = base.target_kv_bytes_per_position + base.window_kv_bytes_per_position;
+          auto_from = int(std::min<uint64_t>(INT32_MAX, room / position));
         }
       }
     }
@@ -1254,7 +1381,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       // The layout's device positions do not move the switch: the open locked it (lock_auto_from) to auto_from, the
       // target-only K/V on the GPU (or --kv-gpu), unless a backend option's strata_from replaces it; either way it is
       // the one a session of any placement this attempt gets reads, as with --drafter none.
-      const flyx_seq_layout all_on_gpu{ctx, ctx, FLYX_KV_AUTO, attempt_tiers.method_arg, 0};
+      const flyx_seq_layout all_on_gpu{ctx, ctx, FLYX_KV_AUTO, attempt_tiers.method_arg, 0, FLYX_STRATA_INHERIT};
       flyx_seq_size size{};
       opt_.draft_trees = api_->seq_size(bm_, &all_on_gpu, &size) == 0 && size.strata_from >= ctx;
       if (opt_.draft_trees) attempt_tiers.method = FLYX_KV_READ_ALL;

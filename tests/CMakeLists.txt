@@ -210,6 +210,7 @@ endfunction()
 flyx_add_unit_test(tokenizer_test core/tokenizer/tokenizer_test.cpp)
 flyx_add_unit_test(merge_test core/tokenizer/merge_test.cpp)
 flyx_add_unit_test(flyx_format_test core/modelfile/flyx_test.cpp)
+flyx_add_unit_test(flyx_pack_test core/modelfile/flyx_pack_test.cpp)
 flyx_add_unit_test(drafter_dir_test core/modelfile/drafter_dir_test.cpp)
 flyx_add_unit_test(peft_dir_test core/modelfile/peft_dir_test.cpp)
 flyx_add_unit_test(hub_test core/hub/hub_test.cpp Threads::Threads)
@@ -273,6 +274,7 @@ if(TARGET flyx-cuda)
   add_dependencies(vision_test flyx-cuda)
 endif()
 flyx_add_unit_test(inkling2_test e2e/inkling2_test.cpp)
+flyx_add_unit_test(strata_copy_bytes_test e2e/strata_copy_bytes_test.cpp)  # strata_copy_bytes_cuda: the GPU's tests
 add_dependencies(inkling2_test flyx-cpu_ref)
 # Each run writes the models it reads: a directory of its own, so the two can run at once (ctest -j).
 flyx_register_test(inkling2_cpu_ref inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref cpu_ref)
@@ -300,6 +302,9 @@ add_executable(draft_ring_test backends/cuda/draft_ring_test.cpp)
 target_include_directories(draft_ring_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 add_executable(window_ring_test backends/cuda/window_ring_test.cpp)
 target_include_directories(window_ring_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
+add_executable(strata_profile_test backends/cuda/strata_profile_test.cpp
+               ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/strata_profile.cpp)
+target_include_directories(strata_profile_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 add_executable(response_store_test apps/flyx-server/response_store_test.cpp)
 target_include_directories(response_store_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(response_store_test PRIVATE Threads::Threads)
@@ -369,6 +374,9 @@ add_test(NAME make_gguf_assets
 set_tests_properties(make_gguf_assets PROPERTIES FIXTURES_REQUIRED assets FIXTURES_SETUP gguf_assets)
 
 add_test(NAME gguf_reader COMMAND gguf_test ${ASSETS})
+# A .flyx file packed from a GGUF (flyx pack) reads as its GGUF and the files beside it: every block type, a split
+# file, the MTP layer and drafters of their own; what the writer and the reader refuse.
+add_test(NAME flyx_pack COMMAND flyx_pack_test ${ASSETS})
 add_test(NAME ggml_blocks COMMAND ggml_test ${ASSETS})
 add_test(NAME gguf_models COMMAND gguf_models_test ${ASSETS})
 # The DFlash2 drafter the architectures share (models/drafters/): its config checked before a tensor is bound, the
@@ -387,7 +395,7 @@ flyx_add_golden_test(golden_cpu_ref_qwen35_gguf_lora ARGS cpu_ref qwen35_lora ${
 # The same GGUF file with a PEFT LoRA adapter beside it (--lora), against transformers with it merged.
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf_lora ARGS cpu_ref qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
                      ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
-set_tests_properties(gguf_reader ggml_blocks gguf_models dflash2_models gguf_qwen2_nfc gguf_qwen2_none gguf_cpu_ref
+set_tests_properties(gguf_reader flyx_pack ggml_blocks gguf_models dflash2_models gguf_qwen2_nfc gguf_qwen2_none gguf_cpu_ref
                      PROPERTIES FIXTURES_REQUIRED gguf_assets)
 
 flyx_add_py_test(dspine_reference ${CMAKE_SOURCE_DIR}/tests/python/reference/dspine_test.py ARGS ${ASSETS} FIXTURES assets)
@@ -409,6 +417,8 @@ flyx_add_py_test(kv_method_flags ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/kv_me
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
 flyx_add_py_test(cli_usage ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/usage.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
+flyx_add_py_test(cli_pack ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/pack_cli.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} FIXTURES gguf_assets)
 flyx_add_py_test(server_ephemeral_port ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/ephemeral_port.py
                  ARGS $<TARGET_FILE:flyx-cli> TIMEOUT 45)
 flyx_add_py_test(remembered_model ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/remembered_model.py
@@ -484,6 +494,7 @@ add_test(NAME snapshot_store COMMAND snapshot_store_test)
 add_test(NAME strata_snapshot COMMAND strata_snapshot_test)
 flyx_register_test(draft_ring draft_ring_test)
 flyx_register_test(window_ring window_ring_test)
+flyx_register_test(strata_profile strata_profile_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
 set_tests_properties(parked_edit PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME response_store COMMAND response_store_test)
@@ -552,14 +563,26 @@ flyx_add_py_test(bench_prompts_grammar ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/b
 # Two builds' flyx bench --prompts records of one command: the same answers and rounds over the prompts both hold, and
 # what fails (bench/ab/same_runs.py; records made up, no model).
 flyx_add_py_test(same_runs ${CMAKE_SOURCE_DIR}/tests/bench/ab/same_runs_test.py)
+# bench/tiers/tiers_table.py's table and --recommended JSON on an output directory made up (no model): a mismatched
+# drafter excluded and refused, a workload timing no decode a failure.
+flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_test.py)
 flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.py LABELS tools smoke)
-find_program(FLYX_POWERSHELL NAMES powershell pwsh)
-if(FLYX_POWERSHELL)
-  flyx_add_py_test(release_zip ${CMAKE_CURRENT_SOURCE_DIR}/tools/release_zip_test.py ARGS ${FLYX_POWERSHELL} LABELS tools)
+# The release ZIP, made by the first PowerShell found (Windows PowerShell, which packaging/package_windows.ps1 runs in),
+# expands with the Expand-Archive of each one installed.
+set(FLYX_POWERSHELLS)
+foreach(shell powershell pwsh)
+  find_program(FLYX_POWERSHELL_${shell} NAMES ${shell})
+  if(FLYX_POWERSHELL_${shell})
+    list(APPEND FLYX_POWERSHELLS ${FLYX_POWERSHELL_${shell}})
+  endif()
+endforeach()
+if(FLYX_POWERSHELLS)
+  flyx_add_py_test(release_zip ${CMAKE_CURRENT_SOURCE_DIR}/tools/release_zip_test.py ARGS ${FLYX_POWERSHELLS}
+                   LABELS tools)
 endif()
 flyx_add_py_test(agent_replay ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/agent_replay_test.py)
 flyx_add_py_test(trace_layer_roles ${CMAKE_CURRENT_SOURCE_DIR}/bench/trace/layer_roles_test.py)
@@ -665,10 +688,16 @@ if(TARGET flyx-cuda)
   set_tests_properties(gpu_preflight PROPERTIES FIXTURES_SETUP gpu_preflight SKIP_RETURN_CODE 77)
   add_executable(cuda_loader_test backends/cuda/loader_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
-  target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host)
+  target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED assets)
+  # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.
+  add_dependencies(strata_copy_bytes_test flyx-cuda)
+  flyx_register_test(strata_copy_bytes_cuda strata_copy_bytes_test cuda ${ASSETS}/tiny.flyx
+                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
+                     ${qwen4exp_assets}/qwen4exp_coder.gguf)
+  set_tests_properties(strata_copy_bytes_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
 
   # Packed block weights against the float64 backend on the same files; the generic regions too.  Programmatic
   # dependent launch (each kernel starts while the one before finishes) on and off: the same tokens.  Whatever the

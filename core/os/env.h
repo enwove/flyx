@@ -23,6 +23,9 @@ inline constexpr const char* kLookup = "FLYX_LOOKUP";
 inline constexpr const char* kDraftTrees = "FLYX_DRAFT_TREES";
 inline constexpr const char* kAdaptive = "FLYX_ADAPTIVE";
 inline constexpr const char* kLearnCosts = "FLYX_LEARN_COSTS";
+// --kv-method auto's measured switches: the directory their records are kept in ("" or unset: the user's cache's
+// flyx/strata_profile_cache; "off": none kept or read).
+inline constexpr const char* kStrataProfileDir = "FLYX_STRATA_PROFILE_DIR";
 
 // Server & CLI
 inline constexpr const char* kApiKey = "FLYX_API_KEY";
@@ -42,6 +45,7 @@ inline constexpr const char* kHfHubOffline = "HF_HUB_OFFLINE";
 inline constexpr const char* kHome = "HOME";
 inline constexpr const char* kUserProfile = "USERPROFILE";
 inline constexpr const char* kAppData = "APPDATA";
+inline constexpr const char* kLocalAppData = "LOCALAPPDATA";
 inline constexpr const char* kXdgConfigHome = "XDG_CONFIG_HOME";
 inline constexpr const char* kXdgCacheHome = "XDG_CACHE_HOME";
 inline constexpr const char* kSshConnection = "SSH_CONNECTION";
@@ -92,6 +96,34 @@ inline std::string config_dir() {
   }
   return base;
 #endif
+}
+
+// The user's cache directory: %LOCALAPPDATA% on Windows, $XDG_CACHE_HOME or ~/.cache elsewhere ("" when none).
+inline std::string cache_home() {
+#if defined(_WIN32)
+  std::string base = getenv_str(env::kLocalAppData);
+  if (base.empty()) {
+    const std::string h = home_dir();
+    if (!h.empty()) base = h + "/AppData/Local";
+  }
+  return base;
+#else
+  std::string base = getenv_str(env::kXdgCacheHome);
+  if (base.empty()) {
+    const std::string h = home_dir();
+    if (!h.empty()) base = h + "/.cache";
+  }
+  return base;
+#endif
+}
+
+// Where --kv-method auto's measured switches are kept between loads (FLYX_STRATA_PROFILE_DIR; "": nowhere).
+inline std::string strata_profile_dir() {
+  const std::string given = getenv_str(env::kStrataProfileDir);
+  if (given == "off") return "";
+  if (!given.empty()) return given;
+  const std::string base = cache_home();
+  return base.empty() ? "" : base + "/flyx/strata_profile_cache";
 }
 
 }  // namespace flyx::os

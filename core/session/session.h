@@ -24,6 +24,13 @@
 
 namespace flyx {
 
+// How a fresh prefill of a prompt, under its request's boundaries, ends its passes (Session::round_tail).
+struct FreshPasses {
+  int cut = 0;    // its last boundary, where its last passes start (0: none)
+  int last = -1;  // where its last pass starts (-1: no round tails, at an alignment above 1 or passes of a round's
+                  // rows)
+};
+
 class Session {
  public:
   explicit Session(Engine* e) : e_(e) {}
@@ -66,9 +73,14 @@ class Session {
   // live state, a rollback inside the last rounds, the newest checkpoint at
   // or before the common prefix, a snapshot in the store (set_store) that
   // holds more of it than those, else nothing.  Returns the number of prompt
-  // tokens in the state, or -1 with *err; *how says which it was.
+  // tokens in the state, or -1 with *err; *how says which it was.  fresh: how a fresh prefill of `prompt` under the
+  // request's own boundaries ends its passes (round_tail; none: not known).
   int prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
-              const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true);
+              const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true,
+              FreshPasses fresh = {});
+  // The rows of the first of passes, each of more than a round's rows and at most `chunk`, that prefill `rows` rows:
+  // as many as it can take while the rest still go in such passes, 0 where no such passes can (numerics.md: K).
+  static int first_long_pass(int64_t rows, int chunk);
   // Save a displaced conversation while preserving the incoming prompt's best stored checkpoint.
   void park_for(const std::vector<int32_t>& prompt, std::string* why,
                 const std::vector<interfaces::MediaSpan>* media = nullptr);
@@ -94,6 +106,12 @@ class Session {
   void record(const flyx_round_result& r, int round = -3);
   // The device state was rewound to `pos` tokens; token `pos` is its next input.
   void rolled_back(int pos);
+  // A prefill pass brought the state from `from` to `to` tokens (Generation, after each pass).
+  void prefilled(int from, int to);
+  // The state's first canonical() tokens are what a fresh prefill gives them, as far as the passes since the prompt's
+  // start or a restore point say (numerics.md: K): a pass of a round's rows or fewer computes as a round where the
+  // engine's passes are longer, and a round's rows after a prompt are a reply's, so neither moves it on.
+  int canonical() const { return canon_; }
   // A checkpoint of the state at prompt[0, pos) (or at the last position before
   // it that a fresh prefill reproduces exactly).  keep: it stays until another is kept.
   // Staging captures only the committed KV growth from generated tokens. A later canonical prefill checkpoint
@@ -104,9 +122,22 @@ class Session {
   bool take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, Anchor anchor = Anchor::None,
                        bool share = false, const std::vector<interfaces::MediaSpan>* media = nullptr);
   // If a local checkpoint already holds prompt[0, pos) (and a prompt-end pre-head vector when `require_head`),
-  // refresh its recency/keep state without copying device state again.
+  // refresh its recency/keep state without copying device state again.  One that ends a round tail serves only a
+  // prompt of pos tokens; keeping it keeps the checkpoint at the tail's start, where there is one.
   bool touch_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, bool require_head = false,
                         const std::vector<interfaces::MediaSpan>* media = nullptr);
+  // The state's prompt ends in rows [from, to) computed as rounds (numerics.md: K), from a state at `from` a fresh
+  // prefill reproduces (canonical() == from), where a fresh prefill of a longer prompt gives them a longer pass's
+  // bits.  The state there, and a checkpoint taken there (never kept nor stored), serve only a prompt of `to` tokens,
+  // or one whose fresh prefill computes those rows as one round's pass from `from` too (its last pass, starting there:
+  // fresh_last == from, and of a round's rows or fewer).  Another, longer prompt that leaves the state at `to`
+  // resumes at `from` or before it: a checkpoint, a stored snapshot, a rollback there, or the start.
+  void round_tail(int from, int to) {
+    tail_from_ = from;
+    tail_to_ = to;
+  }
+  int tail_from() const { return tail_from_; }
+  int tail_to() const { return tail_to_; }
   // The state is unknown after a device error: start over next time.
   void reset_after_error();
   // The reply ended.  What the client saw of it (the first `published` of
@@ -140,12 +171,25 @@ class Session {
  private:
   void share_checkpoint(int slot, bool spare_only, const SnapshotStore::Entry* restore = nullptr);
   // Slot and position of the longest local checkpoint the prompt can resume; {-1, 0} when none matches.
+  // `restart`: only checkpoints a restart serves (restart_serves), as a stored snapshot load_snapshot gives.
   std::pair<int, int> checkpoint_for(const std::vector<int32_t>& prompt, int limit,
-                                     const std::vector<interfaces::MediaSpan>& media, bool require_head = false) const;
+                                     const std::vector<interfaces::MediaSpan>& media, bool require_head = false,
+                                     const FreshPasses& fresh = {}, bool restart = false) const;
+  // `restart` (not null): only snapshots a restart serves (restart_serves), the fallback after a failed read too.
   std::optional<int> load_snapshot(const std::vector<int32_t>& prompt, int limit, int floor,
                                    const std::vector<interfaces::MediaSpan>& media, std::string* how,
-                                   std::string* err, bool require_head = false);
+                                   std::string* err, bool require_head = false,
+                                   const FreshPasses* restart = nullptr);
   void cut_checkpoints(int pos);
+  // Whether the state at `to`, a round tail from `from` (-1: none), serves a prompt of n tokens whose fresh prefill
+  // starts its last pass at fresh_last (round_tail).
+  static bool tail_serves(int from, int to, size_t n, int fresh_last);
+  // Whether a restart of a round tail's rows at `pos`, from a state a fresh prefill reproduces, serves a prompt of n
+  // tokens: where that prompt's fresh prefill ends in a pass longer than a round's rows, the passes from `pos` must
+  // be too, each of a chunk's rows or fewer (first_long_pass; Generation::prefill()).
+  bool restart_serves(int pos, size_t n, const FreshPasses& fresh) const;
+  // After a restore of checkpoint c: the state's canonical prefix and round tail are the checkpoint's.
+  void restored(int c);
 
   Engine* e_;
   flyx_seq* seq_ = nullptr;
@@ -153,6 +197,8 @@ class Session {
   std::vector<int32_t> tokens_;   // every token this session's state has seen or emitted
   std::vector<interfaces::MediaSpan> media_;  // media spans within tokens_
   int state_pos_ = 0;             // tokens processed into the device state
+  int tail_from_ = -1, tail_to_ = -1;  // the state's round tail (round_tail); -1: none
+  int canon_ = 0;                 // canonical()
   std::vector<int32_t> history_;  // prompt + published output of the last generation
   std::string history_text_;      // its text (unexpanded template text + reply for multimodal)
   PromptEncoding history_encoding_;  // how its prompt was read
@@ -174,6 +220,8 @@ class Session {
     bool keep = false;            // not replaced until another is kept (GenerateRequest::keep_checkpoint)
     bool system = false;          // restore point shared by different branches near the start
     bool has_head = false;        // checkpoint holds the prompt-end pre-head hidden vector for replay_head
+    int tail_from = -1;           // >= 0: it ends a round tail [tail_from, pos) (round_tail): for a prompt of pos tokens
+    int canon = 0;                // the state's canonical() when it was taken, at most pos
   } ck_[FLYX_CHECKPOINTS];
   uint64_t ck_clock_ = 0;
 };

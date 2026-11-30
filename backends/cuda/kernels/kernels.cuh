@@ -152,8 +152,8 @@ struct KernelOptions {
   int strata_chunk = kStrataSelChunk;  // the selection's pairs a chunk (tests: small, for many chunks)
   int strata_hot = 2048;      // pairs a KV head strata attention keeps on the device of those it re-reads from host
                               // memory (a power of two; 0: none)
-  int strata_from = -1;       // FLYX_KV_AUTO: rounds read the copy from this position on (-1: kStrataHostExact
-                              // past the device's part of the K/V)
+  int strata_from = -1;       // FLYX_KV_AUTO: the user's switch (backend option strata_from), above every layout's
+                              // (-1: none given)
   int strata_grid = 0;        // the low-bit copy's grid (KvRef::grid)
   bool strata_mma = true;     // the copy's scan on tensor cores (false: the float32 kernel, for measurement)
   bool strata_cta2 = true;    // ... a 2-bit copy's of rows over two warps' columns or more on the CTA-packed kernel
@@ -744,11 +744,11 @@ struct PageGatherCtx {
   const uint8_t* v_page = nullptr;
   const float* ks_page = nullptr;
   const float* vs_page = nullptr;
-  // Shared per-session mapped pinned staging (host and device views of the same allocation).
+  // Requests and bounce buffers have host and device views of the same mapped pinned allocation.
   PageGatherReq* req_host = nullptr;
   PageGatherReq* req_dev = nullptr;
   int32_t* miss_count_host = nullptr;
-  int32_t* miss_count_dev = nullptr;
+  int32_t* miss_count_dev = nullptr; // device counter copied to miss_count_host before the gather callback
   int32_t* miss_map = nullptr;       // device buffer [FLYX_MAX_ROWS][nkv][sel_stride]: bounce index or -1
   uint8_t* bounce_kv_host = nullptr;
   uint8_t* bounce_kv_dev = nullptr;
@@ -1216,6 +1216,15 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& scratch, in
 bool strata_supported(int nh, int nkv, int hd, int bits);
 int strata_words(int hd, int bits);  // 32-bit words of codes a position and head (StrataLayout)
 
+// Synthetic inputs for the eager probe. dst starts at element first in its plane, so a separately
+// allocated host suffix can reproduce the exact device history at the same positions.
+enum class ProbeValues { f16, e4m3, scale, codes, grid, f32 };
+void strata_probe_fill(void* dst, size_t count, ProbeValues type, uint32_t seed, size_t first, cudaStream_t st,
+                       int bits = 2);
+// The probe's timing gate: `st` waits until the host writes nonzero to *open (mapped host memory), 2 s at most, so
+// the work queued behind it runs back to back once the host has queued all of it.
+void strata_probe_gate(const int* open, cudaStream_t st);
+
 // out = silu(a) * b, a and b are column blocks of the same rows.
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st);
 // Each of n values of `rows` rows x [rows][ld] rounded to bf16 in place (the generic regions' rows where a fused
@@ -1441,8 +1450,8 @@ void dspine_scores(const float* g, const float* sv, const float* bias, const flo
 constexpr int kDSpineMaxRank = (48 * 1024 / int(sizeof(float)) - FLYX_DSPINE_MAX_TOPK) / 8 * 8;
 void dspine_walk(const DevParams* P, const int* cand, const int* pick, int k, int width, const int* oracle,
                  int* drafts, cudaStream_t st);
-// Copy rows of x into feats at column block `slot` (taps).
-void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st);
+// Copy rows of x into feats at column block `slot` (taps); streams > 1 averages `streams` HC streams of x [rows, streams, H].
+void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams = 1);
 void tap_copy(const bf16* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st);
 // Draft context K/V: kv rows [rows, layers * 2 * nkv * hd] = per layer [k | v]; k -> rmsnorm -> rope -> dK[layer][slot].
 // ring > 0: slot = pos % ring (sliding-window DFlash2 context ring; rotary still uses logical pos).
@@ -1570,9 +1579,11 @@ constexpr int kHring = 64;  // target hidden kept for the last kHring positions 
 // MTP input rows: cat[r] = [rmsnorm(E[tokens[r]]) * (offset + we) | rmsnorm(h_r) * (offset + wh)] with
 // h_0 = h0 if given, else hring[base - 1]; h_r = hn[r - 1] for r > 0 (base from P, PosSel).
 // emb (E null): the rows' embeddings already looked up, [rows, H] (embed_blocks).
+// streams > 1: HC mode writing rows * streams output rows of [norm_emb(e_r) | norm_hidden_c(h_{r,c})] starting at row_offset.
 void mtp_gather(const DevParams* P, int pos_sel, bool skip_if_noop, const float* h0, const float* hring,
                 const float* hn, int ldh, const int* tokens, const bf16* E, const float* emb, const float* we,
-                const float* wh, float offset, float eps, int H, int rows, float* cat, cudaStream_t st);
+                const float* wh, float offset, float eps, int H, int rows, float* cat, cudaStream_t st,
+                int streams = 1, int row_offset = 0);
 // hring[(base + r) % kHring] = hn[r] for the last kHring of `rows` rows.
 void hring_put(const DevParams* P, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int rows, float* hring,
                int H, cudaStream_t st);

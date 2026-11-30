@@ -436,7 +436,12 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
     }
     return s;
   };
-  if (!name.quant.empty()) {
+  // A repository of .flyx files alone (flyx pack's, a quantization each) has its quantizations chosen below; a GGUF
+  // named by its file name (a projector beside them) is still found here.
+  const bool flyx_only = choices.empty() && std::any_of(r.files.begin(), r.files.end(), [](const RepoFile& f) {
+    return detail::lower(f.path).ends_with(".flyx");
+  });
+  if (!name.quant.empty() && (!flyx_only || detail::lower(name.quant).ends_with(".gguf"))) {
     const std::string want = detail::lower(name.quant);
     const GgufChoice* pick = nullptr;
     for (const GgufChoice& c : choices)
@@ -509,12 +514,82 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
                   "(DFlash2, DSpark, DSpine, EAGLE-4)",
            false;
   files->clear();
-  if (flyx.size() == 1) {
-    files->push_back(*flyx[0]);
+  // .flyx files at the top of the repository, a quantization each (flyx pack's): chosen by the quantization their
+  // names carry, as GGUFs are, one file at each step or the name is ambiguous. Files in directories are no tiers: a
+  // repository with none at its top serves its one .flyx file to a name without a quantization, and nothing else.
+  std::vector<const RepoFile*> tiers;
+  for (const RepoFile* f : flyx)
+    if (f->path.find('/') == std::string::npos) tiers.push_back(f);
+  const std::vector<const RepoFile*>& unnamed = tiers.empty() ? flyx : tiers;  // what a name without one picks from
+  auto flyx_listing = [&](const std::vector<const RepoFile*>& listed) {
+    std::string s;
+    for (const RepoFile* f : listed) {
+      const std::string q = quant_in_name(f->path);
+      s += "\n  " + r.id + ":" + (q.empty() ? detail::base_name(f->path) : q) + "  (" + detail::format_gb(f->size) + ")";
+    }
+    return s;
+  };
+  if (!name.quant.empty() && !flyx.empty()) {
+    const std::string want = detail::lower(name.quant);
+    // The files a step matches: its file name, else its quantization, else a tag its quantization ends with
+    // ("IQ3_XXS" for a lone UD-IQ3_XXS).
+    auto matching = [&](auto matches) {
+      std::vector<const RepoFile*> m;
+      for (const RepoFile* f : tiers)
+        if (matches(detail::lower(f->path), detail::lower(quant_in_name(f->path)))) m.push_back(f);
+      return m;
+    };
+    auto pick = matching([&](const std::string& path, const std::string&) { return path == want; });
+    if (pick.empty()) pick = matching([&](const std::string&, const std::string& q) { return q == want; });
+    if (pick.empty())
+      pick = matching([&](const std::string&, const std::string& q) {
+        return q.size() > want.size() && q.ends_with(want) &&
+               kSep.find(q[q.size() - want.size() - 1]) != std::string_view::npos;
+      });
+    if (pick.empty())
+      return *err = r.id + " has no .flyx file for \"" + name.quant + "\"" +
+                    (tiers.empty() ? std::string(" at its top") : "; it has:" + flyx_listing(tiers)),
+             false;
+    if (pick.size() > 1) {
+      std::string which;
+      for (const RepoFile* f : pick) which += "\n  " + r.id + ":" + f->path;
+      return *err = r.id + ":" + name.quant + " names several .flyx files: name one by its file name:" + which, false;
+    }
+    files->push_back(*pick[0]);
     return true;
   }
+  if (unnamed.size() == 1) {
+    files->push_back(*unnamed[0]);
+    return true;
+  }
+  if (unnamed.size() > 1)
+    return *err = r.id + " holds several .flyx files: name one (" + r.id + ":QUANT):" + flyx_listing(unnamed), false;
   return *err = r.id + ": no model flyx reads there (a GGUF file, a drafter's config.json and safetensors, a .flyx file)",
          false;
+}
+
+std::vector<FlyxTier> flyx_tiers(const Repo& r) {
+  std::vector<FlyxTier> out;
+  if (!gguf_choices(r).empty()) return out;  // select() reads the GGUFs, not these
+  bool config = false, safetensors = false;  // nor these beside a drafter's or a transformers checkpoint's files
+  for (const RepoFile& f : r.files) {
+    config = config || f.path == "config.json";
+    safetensors = safetensors || (f.path.find('/') == std::string::npos && f.path.ends_with(".safetensors"));
+  }
+  if (config && safetensors) return out;
+  std::map<std::string, int> carried;
+  for (const RepoFile& f : r.files)
+    if (f.path.find('/') == std::string::npos && detail::lower(f.path).ends_with(".flyx") &&
+        detail::valid_word(f.path))  // a file no name can take (a space, '@', over 100 bytes) is no tier
+      out.push_back({f, quant_in_name(f.path), ""}), ++carried[detail::lower(out.back().quant)];
+  // By its quantization when no other tier carries it and a name can take it as one (not a GGUF's file name, which
+  // select() reads as one), else by its file name.
+  for (FlyxTier& t : out)
+    t.selector = !t.quant.empty() && carried[detail::lower(t.quant)] == 1 && detail::valid_word(t.quant) &&
+                         !detail::lower(t.quant).ends_with(".gguf")
+                     ? t.quant
+                     : t.file.path;
+  return out;
 }
 
 bool is_drafter(const Repo& r) { return !drafter_kind(r).empty(); }

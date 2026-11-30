@@ -1140,7 +1140,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
         CK(cudaMemcpy(dVs_ring, vs_ring_h.data(), vs_ring_h.size() * sizeof(float), cudaMemcpyHostToDevice));
       }
       const size_t max_misses = size_t(rows) * size_t(nkv) * size_t(every.sel_stride);
-      int32_t* miss_map = dev<int32_t>(max_misses);
+      int32_t* miss_map = dev<int32_t>(max_misses + 1);
       auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
       const size_t req_off = 0;
       const size_t cnt_off = align256(max_misses * sizeof(PageGatherReq));
@@ -1159,7 +1159,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       pctx.req_host = reinterpret_cast<PageGatherReq*>(hb + req_off);
       pctx.req_dev = reinterpret_cast<PageGatherReq*>(db + req_off);
       pctx.miss_count_host = reinterpret_cast<int32_t*>(hb + cnt_off);
-      pctx.miss_count_dev = reinterpret_cast<int32_t*>(db + cnt_off);
+      pctx.miss_count_dev = miss_map + max_misses;
       pctx.miss_map = miss_map;
       pctx.bounce_kv_host = hb + bkv_off;
       pctx.bounce_kv_dev = db + bkv_off;
@@ -1214,6 +1214,10 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
         const int sl = pkv.hot_slot(q);
         winners[sl] = std::min(winners[sl], q);
       }
+      const int cold_pairs = (ring_lo - sink) / 2;
+      const int installs = nkv * int(std::count_if(winners.begin(), winners.end(), [](int q) { return q != INT_MAX; }));
+      const int warm_misses = rows * (nkv * cold_pairs - installs);
+      ok_page &= *pctx.miss_count_host == warm_misses + installs;
       for (int sl = 0; sl < slots_total; ++sl) {
         const int q = winners[sl % cols];
         ok_page &= (tags[sl] == (q == INT_MAX ? -1 : q)) && (claims[sl] == kHotFree);
@@ -1227,10 +1231,11 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       CK(cudaGraphInstantiate(&ge, g, 0));
       CK(cudaGraphDestroy(g));
       CK(cudaMemsetAsync(dout, 0, got_bits.size() * sizeof(float), pst));
+      *pctx.miss_count_host = -1;
       CK(cudaGraphLaunch(ge, pst));
       CK(cudaStreamSynchronize(pst));
       CK(cudaMemcpy(got_bits.data(), dout, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      ok_page &= (ref_bits == got_bits);
+      ok_page &= (ref_bits == got_bits) && *pctx.miss_count_host == warm_misses;
       CK(cudaGraphExecDestroy(ge));
       // 3) No hot cache (hot == nullptr): every cold pair read via miss_map + bounce.
       KvRef pkv_nohot = pkv;
@@ -1242,7 +1247,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
                        PL);
       CK(cudaStreamSynchronize(pst));
       CK(cudaMemcpy(got_bits.data(), dout, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      ok_page &= (ref_bits == got_bits);
+      ok_page &= (ref_bits == got_bits) && *pctx.miss_count_host == rows * nkv * cold_pairs;
       verdict(ok_page, "strata pageable host gather (cold, graph+warm, no-hot) " + tag, ok_page ? 0.0 : 2.0);
       // Restore dout for the float64 reference comparison below.
       CK(cudaMemcpy(dout, ref_bits.data(), ref_bits.size() * sizeof(float), cudaMemcpyHostToDevice));

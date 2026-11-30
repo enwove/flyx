@@ -204,7 +204,8 @@ DSPARK_CANDIDATES = 1024
 # The block drafters a config.json names by its architecture, and the kind each converts to (core/modelfile/
 # drafter_dir.cpp's kDrafterArchitectures).
 _DRAFTER_ARCHITECTURES = {"DFlash2DraftModel": "dflash2", "DFlashDraftModel": "dflash", "Qwen3DSparkModel": "dspark",
-                          "DSpineDraftModel": "dspine", "LlamaForCausalLMEagle4": "eagle4"}
+                          "DSparkDraftModel": "dspark", "DSpineDraftModel": "dspine",
+                          "LlamaForCausalLMEagle4": "eagle4"}
 
 
 def _drafter_config_kind(sc: dict) -> str:
@@ -216,15 +217,18 @@ def _drafter_config_kind(sc: dict) -> str:
 
 
 def canonical_dspark_config(sc: dict, target: dict | None) -> dict:
-    """A DSpark drafter's config (DeepSpec's "Qwen3DSparkModel"): DFlash2's block drafter without the convolutions
+    """A DSpark drafter's config (DeepSpec's "Qwen3DSparkModel" and SpecForge's "DSparkDraftModel", which nests
+    target_layer_ids / mask_token_id inside dflash_config): DFlash2's block drafter without the convolutions
     (conv_taps 0), every row of the block a draft (draft_from 0: row k predicts the token after the anchor's k-th
     successor), and a Markov head (markov_w1, markov_w2) in the selector's place with no hidden gate (sel_gate false).
     Its embedding and head are frozen copies of the target's (the engine uses the target's); its confidence head is
     left out (the rounds do not use it)."""
-    rank = int(sc["markov_rank"])
-    if rank <= 0 or str(sc["markov_head_type"]).lower() != "vanilla":
+    dc = sc["dflash_config"] if isinstance(sc.get("dflash_config"), dict) else sc
+    field = lambda key: dc[key] if key in dc else sc[key]  # noqa: E731
+    rank = int(field("markov_rank"))
+    if rank <= 0 or str(field("markov_head_type")).lower() != "vanilla":
         raise ValueError("DSpark: a vanilla Markov head (markov_rank > 0) is supported")
-    ids = [int(i) for i in sc["target_layer_ids"]]
+    ids = [int(i) for i in field("target_layer_ids")]
     if any(i < 0 for i in ids):
         raise ValueError("DSpark: a tap of the embedding (target layer -1) is not supported")
     taps = [i + 1 for i in ids]
@@ -238,7 +242,7 @@ def canonical_dspark_config(sc: dict, target: dict | None) -> dict:
             raise ValueError(f"drafter taps {taps} outside the target's {target['layers']} layers")
     return {
         "kind": "dspark", **layer_fields(sc),
-        "block": sc["block_size"], "mask_token": sc["mask_token_id"], "taps": taps,
+        "block": field("block_size"), "mask_token": field("mask_token_id"), "taps": taps,
         "conv_taps": 0, "conv_group": 1, "sel_rank": rank, "sel_topk": min(DSPARK_CANDIDATES, sc["vocab_size"]),
         "window": 0, "draft_from": 0, "sel_gate": False,
         "target": {"hidden": sc["hidden_size"], "vocab": sc["vocab_size"],

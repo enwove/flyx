@@ -8,6 +8,16 @@
 #include <cstring>
 
 namespace flyx::cuda {
+
+// The rows of a snapshot at `pos` that exact attention computed: all of them below the switch a sequence reads the
+// copy from (strata_from, FLYX_KV_STRATA's), none past it.  Two loads may choose different switches for the same
+// physical layout (ABI 60): their checkpoints agree only where these agree, since a row past one switch and before
+// the other was computed differently (and so was every later layer's K/V and state from it).  `exact`: the sequence
+// reads every position exactly (no switch).
+inline int64_t snapshot_exact_rows(bool exact, int64_t strata_from, int64_t pos) {
+  const int64_t rows = std::max<int64_t>(pos, 0);  // a damaged header's position: none (load refuses it first)
+  return exact ? rows : std::clamp<int64_t>(strata_from, 0, rows);
+}
 template <bool Key, bool Pack>
 inline void strata_snapshot_tile(const uint32_t* in, uint32_t* out) {
   constexpr int own = Key ? 6 : 3, panels = Key ? 2 : 4;

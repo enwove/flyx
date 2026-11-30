@@ -1677,12 +1677,74 @@ void mtp_window_checks(const std::string& model, const std::string& backend, con
 // plain decoding's tokens, with the K/V in host memory too, binary16 and FP8 caches, 2 and 3 bits; and rounds of
 // several sequences give each one's tokens alone.  The selection is narrowed (1 pair in 8, at least 1) so that the
 // tiny model's short contexts leave most pairs to the copy; with every pair refined it is the cache's attention.
+// A checkpoint of one --kv-method auto load restored into another load's session (the scheduler keeps its snapshots
+// across an idle unload): two loads may choose different switches for the same physical layout (ABI 60), so the
+// snapshot names the rows exact attention computed (snapshot_exact_rows).  Below both switches it loads; between them
+// it is refused, under the same switch it loads, and what loads restores every checkpoint byte.
+void snapshot_across_switches(const std::string& model, const std::string& backend,
+                              const std::vector<int32_t>& prompt, const std::string& narrow) {
+  constexpr int kLow = 160, kHigh = 224;  // the two loads' switches
+  auto at = [&](int from) {
+    return make(model, backend, false, "", false, narrow + ",strata_from=" + std::to_string(from), false, 512,
+                kReferenceWidth, false, -1, "auto");
+  };
+  auto first = at(kLow), same = at(kLow), later = at(kHigh);
+  std::vector<int32_t> tokens;
+  while (tokens.size() < size_t(kHigh) + 32) tokens.insert(tokens.end(), prompt.begin(), prompt.end());
+  std::string err;
+  Session src(first.get()), same_s(same.get()), later_s(later.get());
+  if (!src.init(&err) || !same_s.init(&err) || !later_s.init(&err)) {
+    check(false, "snapshots across switches: sessions: " + err);
+    return;
+  }
+  const auto* api = first->api();
+  auto fill = [&](Engine* e, Session& s, int end) {
+    if (api->rewind(s.seq(), 0, tokens[0]) < 0) return false;
+    for (int begin = 0; begin < end;) {
+      const int n = std::min(end - begin, e->prefill_chunk());
+      if (api->prefill(e->prefill_plan(), s.seq(), tokens.data() + begin, n, nullptr) != 0) return false;
+      begin += n;
+    }
+    return true;
+  };
+  auto save = [&](Engine* e, Session& s, int end, std::vector<uint8_t>* out) {  // end < 0: the state as it is
+    if (end >= 0 && !fill(e, s, end)) return -1;
+    const int pos = api->checkpoint(s.seq(), 0);
+    uint64_t bytes = 0;
+    if (pos <= 0 || api->snapshot_bytes(s.seq(), 0, 0, &bytes) != 0) return -1;
+    out->resize(size_t(bytes));
+    void* p = out->data();
+    flyx_host_pieces pieces{&p, 1, 0, std::max<uint64_t>(4096, bytes)};
+    return api->snapshot_save(s.seq(), 0, 0, &pieces, bytes) == pos ? pos : -1;
+  };
+  auto load = [&](Session& dest, std::vector<uint8_t>& data, int anchor) {
+    if (api->rewind(dest.seq(), 0, tokens[0]) < 0) return -1;
+    void* p = data.data();
+    flyx_host_pieces pieces{&p, 1, 0, std::max<size_t>(4096, data.size())};
+    return api->snapshot_load(dest.seq(), &pieces, data.size(), anchor);
+  };
+  std::vector<uint8_t> below, between, again;
+  const int low = save(first.get(), src, kLow / 2, &below);
+  const int mid = save(first.get(), src, (kLow + kHigh) / 2, &between);
+  check(low > 0 && low < kLow && mid > kLow && mid < kHigh, "snapshots across switches: checkpoints at " +
+                                                                 std::to_string(low) + " and " + std::to_string(mid));
+  if (!(low > 0 && low < kLow && mid > kLow && mid < kHigh)) return;  // the failure above says why
+  check(load(later_s, below, tokens[size_t(low)]) == low,
+        "a checkpoint below both switches loads into a load of another switch");
+  check(load(later_s, between, tokens[size_t(mid)]) < 0,
+        "a checkpoint between two loads' switches is refused (rows exact in one, through the copy in the other)");
+  check(load(same_s, between, tokens[size_t(mid)]) == mid && save(same.get(), same_s, -1, &again) == mid &&
+            again == between,
+        "under the same switch it loads, every checkpoint byte restored");
+}
+
 void strata_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt,
                    const std::vector<int32_t>& want) {
   if (backend != "cuda") return;  // the reference backend reads every position
   const int N = static_cast<int>(want.size());
   const std::string narrow = "strata_denom=8,strata_least=1";
   std::string err;
+  snapshot_across_switches(model, backend, prompt, narrow);
   auto tokens = [&](Engine* e) {
     Session s(e);
     if (!s.init(&err)) return std::vector<int32_t>{-1};
@@ -4345,7 +4407,7 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
       if (on->e->api()->lower(on->e->bmodel(), &rp, &p) == 0) on->plans.push_back(p);
     }
   const auto* api = b->api();
-  const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0};
+  const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   flyx_seq* s = nullptr;
   bool ran = on_a.plans.size() == rounds.size() && on_b.plans.size() == rounds.size() &&
              api->seq_new_in(b->bmodel(), &layout, &s) == 0;

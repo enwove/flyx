@@ -475,10 +475,13 @@ void check_session_budget(const char* model, EngineOptions eo) {
   run(22, 0, 2, 3072, 0, "automatic sessions accept the pair that fits the exact prefix up to the switch");
   run(20, 2, 2, 2048, 0, "explicit concurrency keeps the original pair layout and all eight copies on GPU");
   run(10, 1, 1, 2048, 0, "a single session keeps all eight copies on GPU even when moving one would cover the switch");
-  run(10, 0, 1, 2048, 3072, "when one session already spills, automatic sizing preserves its 2048 resident rows", 0,
+  // One session reads positions 2048 to 3072 over the bus; the pair would read 0 to 3072: 2048 more.
+  run(10, 0, 1, 2048, 2048, "when one session already spills, automatic sizing preserves its 2048 resident rows", 0,
       3);
   eo.max_ctx = 3072;
-  run(4, 0, 2, 2048, 0, "at the switch the whole context is exact and automatic sizing allows host rows");
+  // A wholly exact context too: a pair that moves 1024 of its positions to host memory reads them over the bus.
+  run(4, 0, 1, 3072, 1024, "at the switch the whole context is exact and automatic sizing keeps it on the GPU");
+  run(4, 2, 2, 2048, 0, "two sessions asked for: the pair, 1024 positions read over the bus");
   eo.max_ctx = 4096;
   eo.kv_ram = 0;
   run(20, 0, 1, 4096, 0, "with host KV disabled only one full session fits");

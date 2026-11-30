@@ -231,6 +231,40 @@ def check_listing(url, file):
     assert details["mmproj"]["path"] == "mtp-vision.gguf" and details["mtp"] is None, details
 
 
+def check_flyx_tiers(url, root, packed, drafter):
+    """A cached repository of .flyx tiers (flyx pack's) lists each one: in the cache by its file name, which loads it
+    whatever the snapshot leaves out; in /v1/hub/files by its quantization, or its file name where another tier
+    carries the same one. A drafter's .flyx among them is listed as a drafter, and is no tier."""
+    repo, commit = "acme/Mini-flyx", "c" * 40
+    rdir = root / "hub" / "models--acme--Mini-flyx"
+    (rdir / "refs").mkdir(parents=True)
+    (rdir / "refs" / "main").write_text(commit, encoding="ascii")
+    snap = rdir / "snapshots" / commit
+    snap.mkdir(parents=True)
+    tiers = ["Mini-UD-IQ4_XS.flyx", "Mini-Q4_K_M.flyx", "Other-Q4_K_M.flyx"]
+    for name in tiers:
+        shutil.copyfile(packed, snap / name)
+    shutil.copyfile(drafter, snap / "Mini-DFlash2-Q8_0.flyx")
+    with urlopen(url + "/v1/hub/cached", timeout=5) as response:
+        listed = {m["file"]: m for m in json.load(response)["models"] if m.get("repo") == repo}
+    assert {f: m["name"] for f, m in listed.items() if m["kind"] == "flyx"} == {f: repo + ":" + f for f in tiers}, listed
+    assert all(Path(m["path"]).parent == snap for m in listed.values()), listed
+    assert listed["Mini-UD-IQ4_XS.flyx"]["quant"] == "UD-IQ4_XS", listed
+    assert listed["Mini-DFlash2-Q8_0.flyx"]["kind"] == "drafter" and listed["Mini-DFlash2-Q8_0.flyx"]["drafter_kind"], listed
+    with urlopen(url + "/v1/hub/files?repo=" + repo, timeout=5) as response:
+        details = json.load(response)
+    assert details["ggufs"] == [] and not details["drafter_repo"] and {f["file"]: f["name"] for f in details["flyx"]} == {
+        "Mini-UD-IQ4_XS.flyx": repo + ":UD-IQ4_XS", "Mini-Q4_K_M.flyx": repo + ":Mini-Q4_K_M.flyx",
+        "Other-Q4_K_M.flyx": repo + ":Other-Q4_K_M.flyx"}, details
+    assert all(f["cached"] and Path(f["disk"]).parent == snap for f in details["flyx"]), details
+    # One tier of the duplicated quantization downloaded: still by its file, not by a quantization the Hub's other
+    # tier carries too.
+    (snap / "Other-Q4_K_M.flyx").unlink()
+    with urlopen(url + "/v1/hub/cached", timeout=5) as response:
+        listed = [m["name"] for m in json.load(response)["models"] if m.get("repo") == repo and m["kind"] == "flyx"]
+    assert sorted(listed) == [repo + ":Mini-Q4_K_M.flyx", repo + ":Mini-UD-IQ4_XS.flyx"], listed
+
+
 if __name__ == "__main__":
     exe, asset, drafter, with_drafter = (Path(arg).resolve() for arg in sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="flyx-model-times-") as tmp:
@@ -242,6 +276,7 @@ if __name__ == "__main__":
         def checks(url):
             check_listing(url, root / "weights.gguf")
             check_drafter_alone(url, root, drafter, with_drafter)
+            check_flyx_tiers(url, root, with_drafter, drafter)
             check_failed_switch(url, root)  # last: it leaves the server with no model
 
         serve(exe, root, env, [str(model)], checks)

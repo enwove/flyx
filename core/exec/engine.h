@@ -167,6 +167,9 @@ struct EngineOptions {
 // FLYX_CHAT_NATIVE=0 turns chat_native off, FLYX_LOOKUP=0 lookup, FLYX_DRAFT_TREES=1 / 0 turns draft_trees on / off.
 // The only place the engine reads the environment.
 void apply_environment(EngineOptions* o);
+// The settings a model file's header recommends ("recommended": flyx pack --recommended), applied by load() after
+// apply_environment: "drafter" when o->drafter is still empty and o names no drafter file (and o->speculative).
+void apply_recommended(const nlohmann::json& header, EngineOptions* o);
 
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
 // stay loaded while *api is used.
@@ -324,6 +327,9 @@ class Engine {
   bool plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx, std::string* err);
   bool widen_mapped_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows);
   void log_memory_plan(int asked_ctx) const;
+  // FLYX_KV_AUTO's measured switch (prepare_strata_advice): the rounds as the load timed them; `dir` keeps the
+  // record directory's name alive for the call.
+  flyx_strata_request strata_request(std::string* dir) const;
 
   EngineOptions opt_;
   ModelFile file_;
@@ -344,6 +350,7 @@ class Engine {
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
   std::vector<LoadAdjustment> load_adjustments_;  // automatic VRAM adjustments applied during load()
   std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
+  std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
@@ -352,6 +359,8 @@ class Engine {
   mutable std::atomic<int> generations_{0};         // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
   int round_ms_at_ = 0, round_ms_again_at_ = 0;
+  uint64_t files_id_ = 0;  // the model's files by name, size and time (flyx_strata_request::plan_id)
+  double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)
   std::vector<int> round_trunks_;

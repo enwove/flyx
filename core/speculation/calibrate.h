@@ -20,6 +20,9 @@ struct TimedGroup {
   // Each round timed this many times, the fastest kept: where a cost per token of context is the difference of two
   // timings, on a GPU other programs share, their work lands in one of them now and then.
   int repeats = 1;
+  // Where given: which rounds were timed (a round whose timing failed, or that the group's failure skipped, keeps
+  // out's 1.0, a stand-in no device measured).
+  std::vector<bool>* timed = nullptr;
 };
 
 // Milliseconds per round for each group of rounds (named by `labels`, e.g. "mtp 3") on one shared scratch sequence

@@ -613,9 +613,42 @@ def eagle4_config():
           "a width past the loader's 1 << 20: refused")
 
 
+def dspark_config():
+    """DeepSpec's Qwen3DSparkModel (flat) and SpecForge's DSparkDraftModel (dflash_config-nested target_layer_ids /
+    mask_token_id / block_size / markov_*) produce identical canonical DSpark configs."""
+    print("a DSpark drafter's config")
+    base = {
+        "hidden_size": 4096, "num_hidden_layers": 5, "num_attention_heads": 32, "num_key_value_heads": 8,
+        "head_dim": 128, "intermediate_size": 12288, "vocab_size": 248320, "rms_norm_eps": 1e-6,
+        "rope_theta": 10000000.0, "num_target_layers": 48,
+    }
+    flat = {**base, "architectures": ["Qwen3DSparkModel"], "block_size": 16, "mask_token_id": 248070,
+            "target_layer_ids": [1, 12, 23, 34, 45], "markov_rank": 64, "markov_head_type": "vanilla"}
+    nested = {**base, "architectures": ["DSparkDraftModel"], "block_size": 16,
+              "markov_rank": 64, "markov_head_type": "vanilla",
+              "dflash_config": {"target_layer_ids": [1, 12, 23, 34, 45], "mask_token_id": 248070}}
+    nested_all = {**base, "architectures": ["DSparkDraftModel"],
+                  "dflash_config": {"target_layer_ids": [1, 12, 23, 34, 45], "mask_token_id": 248070,
+                                    "block_size": 16, "markov_rank": 64, "markov_head_type": "vanilla"}}
+    target = {"hidden": 4096, "vocab": 248320, "layers": 48}
+    df = canonical_draft_config(flat, target)
+    dn = canonical_draft_config(nested, target)
+    da = canonical_draft_config(nested_all, target)
+    check(df == dn == da and df["kind"] == "dspark" and df["taps"] == [2, 13, 24, 35, 46]
+          and df["mask_token"] == 248070 and df["block"] == 16 and df["sel_rank"] == 64 and df["sel_gate"] is False,
+          f"DSparkDraftModel matches Qwen3DSparkModel: {dn}")
+    check(refused(lambda c: canonical_draft_config(c, target),
+                  dict(nested, dflash_config={"target_layer_ids": [-1, 12], "mask_token_id": 248070}),
+                  "target layer -1"), "DSparkDraftModel embedding tap (-1): refused")
+    check(refused(lambda c: canonical_draft_config(c, target),
+                  dict(nested, markov_head_type="mlp"), "vanilla Markov head"),
+          "DSparkDraftModel non-vanilla markov_head_type: refused")
+
+
 def main():
     rotary()
     draft_taps()
+    dspark_config()
     eagle4_config()
     with tempfile.TemporaryDirectory() as tmp:
         post_processor(tmp)

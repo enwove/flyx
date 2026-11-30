@@ -227,9 +227,9 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
       break;
     }
   }
-  // EAGLE-4 keeps its h per position in the one ring a sequence has, where an MTP layer keeps the target's hidden: a
-  // model drafts with one of them, EAGLE-4 when both are there (auto, all).
-  if (block && has.block == Drafter::kEagle4) mtp = false;
+  // EAGLE-4 and llama.cpp's DSpark GGUF keep per-position state in the one ring a sequence has, where an MTP layer
+  // keeps the target's hidden: a model drafts with one of them, the companion when both are there (auto, all).
+  if ((block && has.block == Drafter::kEagle4) || dspark_gguf) mtp = false;
   // DV's canvas follows its own rounds only, and the controller weighs its warm-up against plain decoding's and
   // lookup's rounds alone: no drafter beside it.
   if (dv && (mtp || block || dspark_gguf)) return *err = "DV drafts alone: not beside another drafter", false;
@@ -510,7 +510,7 @@ struct ArchEntry {
 
 constexpr ArchEntry kArchitectures[] = {
     {"qwen35", qwen35::open, true, true, nullptr},
-    {"qwen4exp", qwen4exp::open, true, false, nullptr, qwen4exp::kPleTable},
+    {"qwen4exp", qwen4exp::open, true, true, nullptr, qwen4exp::kPleTable},
     {"qwen3", llama::open, true, false, "lora"},  // Llama's layer with q/k norms; their own adapters (a V-LoRA)
     {"llama", llama::open, false, false, "lora"},
     {"inkling2_loop", inkling2::open, true, true, nullptr},

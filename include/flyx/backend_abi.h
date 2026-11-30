@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 59u
+#define FLYX_BACKEND_ABI_VERSION 61u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -437,12 +437,19 @@ typedef struct {
  * target's final-normed hidden at a position and the next token,
  * x = fc([norm_emb(embed table[token]) | norm_hidden(hidden)]), the attention
  * and MLP blocks, norm, the head's logits: the token after.  Its ring keeps the
- * target's final-normed hidden per position. */
+ * target's final-normed hidden per position.
+ * ABI 59: when has_hc != 0, ring holds the target's uncollapsed wide residual
+ * (streams * hidden), norm_hidden has width streams * hidden applied per stream,
+ * fc projects each stream independently from [norm_emb(e) | norm_hidden(h_c)],
+ * hc_attn (MIX) and hc_ffn (MIX) wrap attn and mlp (which may be FLYX_BLOCK_MOE)
+ * with HC scatter, the uncollapsed wide output feeds the next draft step, and
+ * hc_head (COLLAPSE) collapses to hidden before head (norm.w == -1). */
 typedef struct {
-  int32_t embed, head, attn, mlp;      /* blocks */
+  int32_t embed, head, attn, mlp;      /* blocks (mlp may be FLYX_BLOCK_MOE when has_hc != 0) */
   flyx_norm norm_emb, norm_hidden, norm;
   int32_t fc;                          /* [hidden, 2 * hidden] */
-  int32_t ring;                        /* state (width hidden) */
+  int32_t ring;                        /* state (width hidden, or streams * hidden when has_hc != 0) */
+  int32_t has_hc, hc_attn, hc_ffn, hc_head; /* ABI 59: FLYX_BLOCK_HC blocks when has_hc != 0 */
 } flyx_mtp_block;
 
 /* Where a DFlash2 selector applies logit softcapping when softcap > 0 (ABI 46). */
@@ -863,9 +870,13 @@ typedef enum {
   FLYX_NODE_RES_MIX = 11
 } flyx_node_kind;
 
-/* FLYX_NODE_TAP's arg1: the rows are copied after the norm of the drafter's head block (the target's output norm):
- * the target's final hidden state, which a drafter made on transformers' last hidden state reads. */
+/* FLYX_NODE_TAP's arg1:
+ *   FLYX_TAP_NORMED  (1): copy after the norm of the drafter's head block (the target's output norm, or identity
+ *                         when head.norm.w == -1) — the target's final hidden state.
+ *   FLYX_TAP_HC_MEAN (2): arithmetic mean across hyper-connection streams of the wide residual (ABI 59), leaving
+ *                         the wide residual untouched. */
 #define FLYX_TAP_NORMED 1
+#define FLYX_TAP_HC_MEAN 2
 /* FLYX_NODE_GIVEN's arg1: the round verifies a tree of drafts (docs/design/tree-verification.md). */
 #define FLYX_GIVEN_TREE 1
 /* FLYX_NODE_DRAFT's arg1: the drafter proposes its arg0 drafts as a tree, best first by its own scores (each node
@@ -1060,12 +1071,13 @@ typedef struct {
   int32_t vision_device;        /* flyx_vision_device (ABI 44; 0 = disk) */
   int32_t vision_quant;         /* flyx_vision_quant (ABI 44; 0 = q8) */
   int32_t draft_weights;        /* flyx_draft_weights (ABI 48; 0 = auto) */
-  /* ABI 48: use this target-only position as AUTO's default switch on every layout. An explicit backend
+  /* ABI 48: use this target-only position as AUTO's default switch on every layout (ABI 60: every layout whose
+   * strata_from is 0), and since ABI 60 as the latest switch FLYX_STRATA_ADVISE recommends. An explicit backend
    * switch still wins. A zero-initialized direct caller retains layout-dependent AUTO. */
   int32_t lock_auto_from, auto_from;
   int32_t ple_placement;
   uint64_t ple_hot_bytes, ple_host_room;
-  /* ABI 59: an elastic placement chosen from estimate_load. Zero keeps the backend option/default.
+  /* ABI 61: an elastic placement chosen from estimate_load. Zero keeps the backend option/default.
    * A nonzero value is one plus the number of experts per layer or dense layers retained on device. */
   uint32_t gpu_experts_plus_one, gpu_layers_plus_one;
 } flyx_open_options;
@@ -1079,14 +1091,18 @@ typedef struct {
   uint64_t min_runtime_bytes;     /* minimum non-weight device overhead (context, workspace, tiny KV/graphs) */
   uint64_t comfort_margin_bytes;  /* headroom above weights + min_runtime to keep full auto drafter precision */
   uint64_t target_kv_bytes_per_position; /* resident exact target K/V, including scales, before placement (ABI 48) */
+  /* ABI 60: the target's sliding-window K/V a position below its windows' length, which target_kv_bytes_per_position
+   * leaves out (a window's cache is a ring of fixed size past it).  FLYX_KV_AUTO's compatibility switch counts it as
+   * the estimate did before. */
+  uint64_t window_kv_bytes_per_position;
   int32_t vision_device;                 /* resolved flyx_vision_device for this estimate (ABI 48) */
   int32_t ple_placement;                 /* resolved table placement, AUTO when no PLE table (ABI 56) */
-  /* ABI 59: supported placement axes and additional host storage required for the requested split (a PLE table the
+  /* ABI 61: supported placement axes and additional host storage required for the requested split (a PLE table the
    * load keeps in host memory included, in the pageable bytes). Zero for both counts means that this backend/model
    * cannot offload weights. */
   int32_t experts_per_layer, dense_layers;
   uint64_t offload_pinned_bytes, offload_pageable_bytes;
-  /* ABI 59: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
+  /* ABI 61: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
    * split (CUDA without mapped expert pages); zero where every split gives the same tokens. */
   int32_t cpu_experts;
 } flyx_load_estimate;
@@ -1123,19 +1139,30 @@ typedef struct flyx_seq flyx_seq;
 #define FLYX_KV_STRATA 1
 /* Exact where it costs nothing, the copy where exact would be slower (ABI 29): a round's row at a
  * position below the switch reads every position, as FLYX_KV_READ_ALL; at the switch or past it, as FLYX_KV_STRATA.
- * The backend picks the switch: where its exact attention, reading the positions past the device's part over the
- * bus, would get slower than the copy's; a session whose every position is below it keeps no copy.  The switch is a
- * position, never a time, so drafts do not change the output.  method_arg: the copy's bits (0: 2). */
+ * The layout's strata_from sets the switch (ABI 60), else the open's or the backend's own; a session whose every
+ * position is below it keeps no copy.  The switch is a position, never a time, so drafts do not change the output.
+ * method_arg: the copy's bits (0: 2). */
 #define FLYX_KV_AUTO 2
 /* copy_host (ABI 30): of the low-bit copies of the caches in host memory (FLYX_KV_STRATA, FLYX_KV_AUTO),
  * how many are in host memory too, each read through a device staging that a round fills while the layers before
  * the copy's attention run; 0: every copy on the device. */
+/* strata_from (ABI 60): FLYX_KV_AUTO's switch for this sequence, the first position a round's row reads through the
+ * copy.  0: the switch the open set (flyx_open_options::auto_from) or the backend's own, as before ABI 60, so a
+ * layout written without the field keeps its meaning; N > 0: position N (N >= max_ctx: every position exact, no
+ * copy); -1: position 0, every row through the copy; -2 (FLYX_STRATA_ADVISE): the switch the backend recommends for
+ * this layout, which seq_size reports in flyx_seq_size::strata_from without creating anything, for the engine to
+ * pass back as a literal; below -2: refused.  A backend option naming the switch outranks every value here.  Other
+ * methods ignore the field. */
+#define FLYX_STRATA_INHERIT 0
+#define FLYX_STRATA_AT_ZERO (-1)
+#define FLYX_STRATA_ADVISE (-2)
 typedef struct {
   int32_t max_ctx;
   int32_t device_positions;
   int32_t method; /* FLYX_KV_READ_ALL, FLYX_KV_STRATA (ABI 28) or FLYX_KV_AUTO (ABI 29) */
   int32_t method_arg;
   int32_t copy_host;
+  int32_t strata_from; /* ABI 60 */
 } flyx_seq_layout;
 
 /* What a sequence of a layout takes: device and host bytes (device: its round graphs among them, as seq_bytes's, ABI
@@ -1151,6 +1178,38 @@ typedef struct {
    * private bytes); the rest of host is page-locked memory the process maps, which they do. */
   uint64_t host_mapped;
 } flyx_seq_size;
+
+/* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a
+ * backend that measures its attention once to recommend the switch FLYX_STRATA_ADVISE reports. */
+#define FLYX_STRATA_WIDTHS 4
+typedef struct {
+  int32_t n_widths;                       /* rounds in rows[]: rows[0] is plain decoding's (1), then the primary ones */
+  int32_t rows[FLYX_STRATA_WIDTHS];       /* a round's rows: 1 + its drafts */
+  double round_ms[FLYX_STRATA_WIDTHS];    /* the whole round timed at load at round_at positions; 0: not timed (the
+                                           * backend then measures nothing) */
+  int32_t round_at;                       /* the context the rounds were timed at */
+  uint64_t plan_id;    /* the engine's identity of the model's files and drafters (from their names, sizes and times) */
+  const char* cache_dir; /* where measured advice is kept between loads of this user; NULL or "": nowhere */
+  double spent_ms;       /* the engine's clock: the time this load's earlier calls took (retries and reopens of the
+                          * model included), their reports' warm_ms apart; the backend's time for measuring is the
+                          * load's, less this */
+} flyx_strata_request;
+
+/* Where the advice for a prepared layout comes from (flyx_strata_report::source). */
+#define FLYX_STRATA_DEFAULT 0  /* the backend's rule without measurements (nothing measured, or nothing decided) */
+#define FLYX_STRATA_MEASURED 1 /* measured by this call */
+#define FLYX_STRATA_CACHED 2   /* measured by an earlier load of the same machine, model and placement */
+#define FLYX_STRATA_PINNED 3   /* a backend option sets the switch: nothing measured */
+typedef struct {
+  int32_t source;      /* FLYX_STRATA_* above */
+  int32_t strata_from; /* what FLYX_STRATA_ADVISE now reports for the layout prepared (max_ctx or more: no copy) */
+  int32_t points;      /* depths measured (0: none) */
+  double wall_ms;      /* the host time the call took */
+  double warm_ms;      /* of wall_ms: the first launches of the kernels it measures (their modules loaded, as CUDA's
+                        * lazy loading does at first use), a cost of the load's once and no part of the time the load
+                        * gives measuring (flyx_strata_request::spent_ms counts the rest) */
+  char note[160];      /* why, for the load's log (NUL-terminated) */
+} flyx_strata_report;
 
 /* A sequence's round graphs (ABI 35; measurement and tests): the device bytes counted for the graphs it holds (its
  * own and its shares of rounds of several sequences') and for its room, which seq_bytes counts; its rounds launched
@@ -1349,7 +1408,19 @@ typedef struct flyx_backend_api {
    * 1 when no valid saved pre-head vector matches the current position (leaving sequence state untouched),
    * or negative on error. NULL when the backend does not implement head replay. */
   int (*replay_head)(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
-  /* ABI 59: optional request lifetime notification. A successful begin is paired with an end after the
+  /* Prepare FLYX_KV_AUTO's advice for layouts like `layout` (ABI 60): measure, once for the load (or find what an
+   * earlier load measured), what the backend needs to recommend a switch, given the rounds `req` describes.  It may
+   * run kernels and allocate briefly; it creates no sequence and leaves the memory it found.  seq_size's
+   * FLYX_STRATA_ADVISE then reports the measured switch for any layout of this context (and stays free of device
+   * work).  Measurements answer for the placement they were made on alone (C, the device part as far as they read
+   * it, the hosted copies), and only move the switch earlier than the advice without them.  Every call first forgets
+   * what an earlier one prepared; `req` NULL only forgets (the engine froze another placement), its report's source
+   * FLYX_STRATA_PINNED where a backend option sets the switch (at or past the context too: no copy then, as for a
+   * model the backend keeps none for, whose report says FLYX_STRATA_DEFAULT).  Returns 0 with `out` filled, non-zero
+   * on error (the advice then as without measurements).  NULL: the advice needs no preparation. */
+  int (*prepare_strata_advice)(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
+                               flyx_strata_report* out);
+  /* ABI 61: optional request lifetime notification. A successful begin is paired with an end after the
    * reply, including on cancellation or error. Concurrent requests can use different sequences. */
   int (*request_boundary)(flyx_seq* s, int32_t begin);
 } flyx_backend_api;

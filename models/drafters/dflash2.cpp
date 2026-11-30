@@ -103,14 +103,17 @@ void validate_dflash2_spec(DFlash2Spec* spec, const TargetSpec& target) {
   spec->tg2 = int(tg2);
 }
 
-// python/convert's canonical_dspark_config(config, target=None): DeepSpec's Qwen3DSparkModel.
+// python/convert's canonical_dspark_config(config, target=None): DeepSpec's Qwen3DSparkModel and SpecForge's
+// DSparkDraftModel (which nests target_layer_ids / mask_token_id inside dflash_config).
 json dspark_config(const json& sc) {
-  const int64_t rank = sc.at("markov_rank").get<int64_t>();
-  std::string head = sc.at("markov_head_type").get<std::string>();
+  const json& dc = sc.contains("dflash_config") && sc["dflash_config"].is_object() ? sc.at("dflash_config") : sc;
+  auto field = [&](const char* key) -> const json& { return dc.contains(key) ? dc.at(key) : sc.at(key); };
+  const int64_t rank = field("markov_rank").get<int64_t>();
+  std::string head = field("markov_head_type").get<std::string>();
   std::transform(head.begin(), head.end(), head.begin(), [](unsigned char c) { return char(std::tolower(c)); });
   if (rank <= 0 || head != "vanilla") throw std::runtime_error("DSpark: a vanilla Markov head (markov_rank > 0) is supported");
   std::vector<int64_t> taps;
-  for (const auto& i : sc.at("target_layer_ids")) {
+  for (const auto& i : field("target_layer_ids")) {
     if (i.get<int64_t>() < 0) throw std::runtime_error("DSpark: a tap of the embedding (target layer -1) is not supported");
     taps.push_back(i.get<int64_t>() + 1);
   }
@@ -119,8 +122,8 @@ json dspark_config(const json& sc) {
       if (t != "full_attention") throw std::runtime_error("DSpark layer types: full attention is supported");
   json d = layer_fields(sc);
   d["kind"] = "dspark";
-  d["block"] = sc.at("block_size");
-  d["mask_token"] = sc.at("mask_token_id");
+  d["block"] = field("block_size");
+  d["mask_token"] = field("mask_token_id");
   d["taps"] = taps;
   d["conv_taps"] = 0;
   d["conv_group"] = 1;

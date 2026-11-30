@@ -850,6 +850,14 @@ std::string gguf_header_path(const std::string& path) {
   return modelfile::parse_split_suffix(path, &sp) && sp.part != 1 ? modelfile::shard_path(sp, 0) : path;
 }
 
+std::vector<std::string> gguf_part_paths(const std::string& path, int parts) {
+  modelfile::SplitPath sp;
+  if (parts <= 1 || !modelfile::parse_split_suffix(path, &sp)) return {path};
+  std::vector<std::string> out;
+  for (int i = 0; i < parts; ++i) out.push_back(modelfile::shard_path(sp, i));
+  return out;
+}
+
 namespace {
 
 // "org/name" of a Hub repository's URL as llama.cpp writes it (https://huggingface.co/org/name); "" for other text.
