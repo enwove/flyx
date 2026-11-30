@@ -535,6 +535,10 @@ void ExpertAddressSpace::promote(Placement mode) {
   // Neither a cached slot frequency nor a startup calibration round describes verification of
   // a user reply. Keep the loader's gather choice until the warm placement has served real rows.
   if (mode != Placement::Load && (!warm_start_ || observed_rows_)) select_gather();
+  if (mode != Placement::Load) {  // what a switch's re-placement would take (switch_counts)
+    redistribute_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    redistributed_ += i;
+  }
   if (verbose_)
     std::fprintf(stderr, "flyx-cuda: redistributed %zu expert pages %s in %.1f ms\n", i,
                  mode == Placement::BetweenRequests ? "between requests" : "at quiescence",

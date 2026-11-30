@@ -90,6 +90,12 @@ public:
     *slots = decode_routes_;
     *hits = decode_routes_ - decode_cold_;
   }
+  // The page redistributions since load past the load's own (prompt ends, between requests): seconds and pages.
+  void switch_counts(double* seconds, uint64_t* pages) {
+    std::lock_guard lock(mutex_);
+    *seconds = redistribute_seconds_;
+    *pages = redistributed_;
+  }
   void prefill(const Pass& ps, const MoeBlock& block, const MoeScratch* sc, float* out, bool accumulate, bool fused);
   void open();
   void finish_prompt(cudaStream_t stream);
@@ -159,6 +165,8 @@ private:
   size_t granule_ = 0, sessions_ = 0;
   uint64_t hits_ = 0, slots_ = 0, full_routes_ = 0;
   uint64_t decode_routes_ = 0, decode_cold_ = 0;  // decode_counts
+  double redistribute_seconds_ = 0;               // switch_counts
+  uint64_t redistributed_ = 0;
   bool failed_ = false, pending_ = false, verbose_ = false;
   double observed_rows_ = 0, observed_remote_rows_ = 0;
   std::filesystem::path profile_;

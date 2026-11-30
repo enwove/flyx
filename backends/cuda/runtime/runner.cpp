@@ -1760,6 +1760,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       cudaGraphExec_t exec = nullptr;
       // A driver that refuses DV's conditional canvas pass (dv_context_unless_noop), in the capture or the
       // instantiation, or does not give its body to count (graph_size), gets the round with the pass inline.
+      const auto capture_started = std::chrono::steady_clock::now();
       for (bool again = true; again;) {
         again = false;
         bool failed = false;
@@ -1808,6 +1809,12 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
           if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
         }
       }
+      auto* model = const_cast<flyx_bmodel*>(s->m);
+      model->graph_captures.fetch_add(1, std::memory_order_relaxed);
+      model->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                     std::chrono::steady_clock::now() - capture_started)
+                                                     .count()),
+                                        std::memory_order_relaxed);
     }
     flyx_seq::TimedHybridRound* timed = nullptr;
     if (s->hybrid_timing && !audit) {

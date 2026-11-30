@@ -696,6 +696,8 @@ struct flyx_bmodel : ModelAllocations {
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
   std::mutex graph_mu;
+  // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
+  std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   flyx::cuda::GraphPrices graph_prices;  // the device's (graph_prices of its compute capability), set at open
   std::map<const flyx_plan*, flyx::cuda::PlanGraph> round_graphs;
 

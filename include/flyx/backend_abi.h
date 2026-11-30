@@ -1050,6 +1050,12 @@ typedef struct {
    * bytes. */
   uint64_t decode_pairs, decode_cold, cpu_cold_bytes;
   double cpu_cold_seconds;
+  /* What a switch of the cold path in this process would redo, as this load and its requests timed it (the switch's
+   * cost): round graphs captured and their seconds; the CPU path's worker pool start, its expert exchanges (placed
+   * from the decode profile at load, moved between requests) and their seconds; the mapped path's page
+   * redistributions past the load's and their seconds. */
+  uint64_t graph_captures, exchanges, redistributed_pages;
+  double capture_seconds, pool_start_seconds, exchange_seconds, redistribute_seconds;
 } flyx_plan_facts;
 
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */

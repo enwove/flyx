@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 
+#include <chrono>
 #include <set>
 
 namespace flyx::cuda {
@@ -42,6 +43,18 @@ void OffloadRuntime::decode_counts(uint64_t* pairs, uint64_t* cold, uint64_t* cp
   if (!cold_->placements.empty()) *resident = hot / double(cold_->placements.size());
 }
 
+void OffloadRuntime::switch_counts(double* pool_seconds, double* exchange_seconds, uint64_t* exchanges,
+                                   double* redistribute_seconds, uint64_t* pages) const {
+  *pool_seconds = *exchange_seconds = *redistribute_seconds = 0;
+  *exchanges = *pages = 0;
+  if (mapped_) mapped_->switch_counts(redistribute_seconds, pages);
+  if (!cold_) return;
+  std::lock_guard lock(cold_->mutex);
+  *pool_seconds = stats_.pool_start_seconds;
+  *exchange_seconds = stats_.exchange_seconds;
+  *exchanges = stats_.exchanges;
+}
+
 void OffloadRuntime::report(FILE* file) {
   if (mapped_) mapped_->report(file);
   if (layers_) layers_->finish_samples();
@@ -56,7 +69,9 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   auto w = std::make_unique<ColdWorkspace>(threads, stats_);
   if (m->opt.expert_cpu_pool) {
     const int n = m->opt.expert_threads ? m->opt.expert_threads : cold_pool_default_threads();
+    const auto started = std::chrono::steady_clock::now();
     w->cold_pool = std::make_unique<ColdPool>(n, m->opt.expert_cpu_spin_us);
+    stats_.pool_start_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     if (m->verbose)
       std::fprintf(stderr, "flyx-cuda: CPU cold experts on %d threads (expert_cpu_pool, spin %d us)\n",
                    w->cold_pool->threads(), m->opt.expert_cpu_spin_us);
@@ -120,6 +135,7 @@ void OffloadRuntime::place_from_profile(flyx_bmodel* m, const OffloadPlan& plan)
   if (plan.cpu_profile.empty()) return;
   std::lock_guard lock(ws.mutex);
   size_t swaps = 0, layers = 0;
+  const auto started = std::chrono::steady_clock::now();
   std::set<const ExpertResidency*> placed;
   try {
     for (size_t k = 0; k < plan.placement_blocks.size(); ++k) {
@@ -147,9 +163,13 @@ void OffloadRuntime::place_from_profile(flyx_bmodel* m, const OffloadPlan& plan)
     ws.failed = true;
     throw;
   }
+  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  stats_.exchange_seconds += seconds;
+  stats_.exchanges += swaps;
   if (m->verbose)
-    std::fprintf(stderr, "flyx-cuda: CPU cold experts placed from the local decode profile (%zu layers, %zu exchanges)\n",
-                 layers, swaps);
+    std::fprintf(stderr,
+                 "flyx-cuda: CPU cold experts placed from the local decode profile (%zu layers, %zu exchanges, "
+                 "%.1f ms)\n", layers, swaps, seconds * 1e3);
 }
 
 void OffloadRuntime::finish_prompt(cudaStream_t stream) {
@@ -204,6 +224,7 @@ void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
     return;
   }
   size_t swaps = 0;
+  const auto started = std::chrono::steady_clock::now();
   try {
     for (auto& [_, scores] : ws.global_scores) std::fill(scores.begin(), scores.end(), 0);
     for (auto& [_, p] : ws.placements) {
@@ -234,6 +255,8 @@ void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
     ws.failed = true;
     throw;
   }
+  ws.stats.exchange_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  ws.stats.exchanges += swaps;
   if (ws.stats.verbose) std::fprintf(stderr, "flyx-cuda: promoted %zu experts between sessions\n", swaps);
   ws.pending_counts = false;
 }

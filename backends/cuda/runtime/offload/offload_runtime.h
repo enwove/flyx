@@ -38,6 +38,10 @@ class OffloadRuntime {
   // Decode rounds since load (the plan chooser, plan_facts): routed (row, expert) pairs and the cold ones; the CPU
   // path's cold bytes and seconds; resident experts a layer, mean over the offloaded layers (0: not known).
   void decode_counts(uint64_t* pairs, uint64_t* cold, uint64_t* cpu_bytes, double* cpu_seconds, double* resident) const;
+  // What a switch of the cold path redoes, as this load timed it (plan_facts): the CPU path's pool start and expert
+  // exchanges, the mapped path's page redistributions past the load's.
+  void switch_counts(double* pool_seconds, double* exchange_seconds, uint64_t* exchanges, double* redistribute_seconds,
+                     uint64_t* pages) const;
   ExpertAddressSpace& mapped_experts();
   bool maps_experts() const { return bool(mapped_); }
   bool wraps_node(size_t block) const;

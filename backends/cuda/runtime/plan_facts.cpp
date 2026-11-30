@@ -48,6 +48,10 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->cpu_cold_bytes = bytes;
     out->cpu_cold_seconds = seconds;
     out->resident = resident;
+    o->switch_counts(&out->pool_start_seconds, &out->exchange_seconds, &out->exchanges, &out->redistribute_seconds,
+                     &out->redistributed_pages);
+    out->graph_captures = m->graph_captures.load(std::memory_order_relaxed);
+    out->capture_seconds = double(m->graph_capture_ns.load(std::memory_order_relaxed)) * 1e-9;
     return 0;
   } catch (const std::exception& e) {
     return fail(std::string("plan_facts: ") + e.what());
