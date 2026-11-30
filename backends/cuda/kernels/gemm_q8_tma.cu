@@ -6,8 +6,8 @@
 // gemm_blocks_q8_runs fixes, and the runs onto y in order ((y +) run 0 + run 1 + ...).
 //
 // The design follows Basalt's prompt Q8 GEMM (MIT, docs/prior-art.md): a producer warp streams 64 x 128 tiles of the
-// rows and of the weights with TMA (128-byte swizzle) and their scales with cp.async into a two-stage ring guarded by
-// mbarriers; four consumer warps (2 x 2, 32 rows x 32 columns each) read fragments with ldmatrix and run
+// rows and of the weights with TMA (128-byte swizzle) and their scales with cp.async (each producer lane waiting for
+// its copies before it arrives) into a two-stage ring guarded by mbarriers; four consumer warps (2 x 2, 32 rows x 32 columns each) read fragments with ldmatrix and run
 // mma.m16n8k32 s8, 35 KiB of shared memory a block, two blocks an SM.
 #include <cuda.h>
 
@@ -69,9 +69,11 @@ __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
 __device__ __forceinline__ void mb_expect_tx(unsigned long long* b, unsigned bytes) {
   asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(saddr(b)), "r"(bytes) : "memory");
 }
-// One arrival on b once this thread's earlier cp.async copies have landed.
-__device__ __forceinline__ void cp_async_arrive(unsigned long long* b) {
-  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(saddr(b)) : "memory");
+// This thread's earlier cp.async copies landed, then one (release) arrival on b: the consumers' wait on b orders
+// their reads after the copies' writes as for any shared-memory store.
+__device__ __forceinline__ void cp_async_landed_arrive(unsigned long long* b) {
+  asm volatile("cp.async.wait_all;" ::: "memory");
+  mb_arrive(b);
 }
 __device__ __forceinline__ void cp_async_n(void* dst, const void* src, int bytes, bool ok) {
   if (bytes == 16)
@@ -107,7 +109,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_gemm_q8_0_tma(const __grid_cons
   const int ktiles = p.K / kBK, units = p.K / 32;
   if (tid == 0) {
     for (int s = 0; s < kStages; ++s) {
-      mb_init(&sm.full[s], 1 + 32);    // the TMA's expect_tx arrival and the producer lanes' cp.async arrivals
+      mb_init(&sm.full[s], 1 + 32);    // the TMA's expect_tx arrival and the producer lanes' arrivals
       mb_init(&sm.empty[s], kConsumers);
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -132,7 +134,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_gemm_q8_0_tma(const __grid_cons
         cp_async_n(sm.as[s][r], p.a_scale + size_t(ta ? t0 + r : 0) * units + 4 * kt, 16, ta);
         cp_async_n(sm.ws[s][r], p.w_scale + size_t(tw ? n0 + r : 0) * units + 4 * kt, 8, tw);
       }
-      cp_async_arrive(&sm.full[s]);
+      cp_async_landed_arrive(&sm.full[s]);
     }
     return;
   }
