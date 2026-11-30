@@ -83,6 +83,13 @@ public:
   int planned_rows() const { return max_rows_.load(std::memory_order_relaxed); }
   void init_prefill(flyx_bmodel* model, const std::array<size_t, 2>& slots);
   void count_resident(size_t routes);
+  // Routed decode slots counted at the observations so far (request boundaries, prompt ends) and the resident ones
+  // among them (the hit rate's figures; the plan chooser reads them).
+  void decode_counts(uint64_t* slots, uint64_t* hits) {
+    std::lock_guard lock(mutex_);
+    *slots = slots_;
+    *hits = hits_;
+  }
   void prefill(const Pass& ps, const MoeBlock& block, const MoeScratch* sc, float* out, bool accumulate, bool fused);
   void open();
   void finish_prompt(cudaStream_t stream);

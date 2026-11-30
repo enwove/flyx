@@ -227,6 +227,8 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   return r;
 }
 
+uint64_t expert_path_machine_key(const BackendOptions& o) { return expert_path_key(path_machine(o)); }
+
 ExpertChoice expert_choice_of(const BackendOptions& o) {
   ExpertChoice c;
   const auto path = ExpertPath(std::clamp(o.expert_path, 0, 3));

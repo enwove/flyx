@@ -92,6 +92,8 @@ bool decode_path_rates(const std::string& text, uint64_t key, PathRates* r);
 // This machine's rates: in memory after the first look this process, else the cache's file, else measured and written
 // there (expert_path_rates.cpp; needs the device).  source: "cached", "measured" or "kept" (this process's).
 PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr);
+// The machine identity the rates' file is keyed by (needs the device): keys a plan chooser's calibration too.
+uint64_t expert_path_machine_key(const BackendOptions& o);
 
 // o's choice, and o set to c (expert_path, moe_nvfp4_rounds, expert_cpu_order, moe_situ): the same as the options
 // expert_choice_options(c) give (expert_path_rates.cpp).

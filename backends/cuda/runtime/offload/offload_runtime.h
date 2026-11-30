@@ -35,6 +35,9 @@ class OffloadRuntime {
   std::shared_lock<std::shared_mutex> expert_reads();
   void report(FILE* file);
   void count_fully_resident(size_t routes);
+  // Decode rounds since load (the plan chooser, plan_facts): routed (row, expert) pairs and the cold ones; the CPU
+  // path's cold bytes and seconds; resident experts a layer, mean over the offloaded layers (0: not known).
+  void decode_counts(uint64_t* pairs, uint64_t* cold, uint64_t* cpu_bytes, double* cpu_seconds, double* resident) const;
   ExpertAddressSpace& mapped_experts();
   bool maps_experts() const { return bool(mapped_); }
   bool wraps_node(size_t block) const;

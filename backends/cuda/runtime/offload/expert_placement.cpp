@@ -21,6 +21,27 @@ void OffloadRuntime::count_fully_resident(size_t routes) {
   std::lock_guard lock(cold_->mutex);
   stats_.decode_slots += routes;
 }
+void OffloadRuntime::decode_counts(uint64_t* pairs, uint64_t* cold, uint64_t* cpu_bytes, double* cpu_seconds,
+                                   double* resident) const {
+  *pairs = *cold = *cpu_bytes = 0;
+  *cpu_seconds = *resident = 0;
+  if (mapped_) {
+    uint64_t hits = 0;
+    mapped_->decode_counts(pairs, &hits);
+    *cold = *pairs - std::min(*pairs, hits);
+    return;
+  }
+  if (!cold_) return;
+  std::lock_guard lock(cold_->mutex);
+  *pairs = stats_.decode_slots;
+  *cold = stats_.decode_cold;
+  *cpu_bytes = stats_.decode_bytes;
+  *cpu_seconds = stats_.decode_cpu;
+  double hot = 0;
+  for (const auto& [_, p] : cold_->placements) hot += p.gate_up ? p.gate_up->first : 0;
+  if (!cold_->placements.empty()) *resident = hot / double(cold_->placements.size());
+}
+
 void OffloadRuntime::report(FILE* file) {
   if (mapped_) mapped_->report(file);
   if (layers_) layers_->finish_samples();
