@@ -764,6 +764,26 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     const auto again = request(fs, follow, 16, &r);
     check(again == want_follow && fs.seq(), what + ": the session serves its follow-up (" + r.plan_note + ")");
   }
+  {  // cold experts on the CPU path whose tokens no split moves (q8x: the estimate's cpu_experts 0): the backend moves
+     // mapped experts alone, so the load's plan throughout
+    setup();
+    auto* facts_before = delegated->plan_facts;
+    delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
+      *out = {};
+      out->choice = 1;
+      out->path = 3;
+      return 0;
+    };
+    Engine cpu_path;
+    EngineOptions eo = options("");
+    eo.plan_shadow = false;
+    const bool loaded = cpu_path.load(model, eo, &err);
+    delegated->plan_facts = facts_before;
+    const std::string why = loaded ? cpu_path.plan_dynamic_off() : err;
+    check(loaded && !cpu_path.plan_dynamic() &&
+              why == "cold experts on the CPU path: the backend moves mapped experts' residency alone",
+          "the CPU path loaded: the load's plan throughout (" + why + ")");
+  }
   {  // the options that give the placement keep it
     setup();
     Engine pinned;

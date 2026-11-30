@@ -2454,6 +2454,12 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
       est.experts_per_layer <= 0)
     return off("the model has no expert axis");
   if (est.cpu_experts) return off("cold experts on the CPU: the split changes the tokens");
+  // The CPU path keeps its cold experts in its own slots and host copies; the backend moves mapped experts' residency
+  // alone (set_expert_residency), so a plan there would park the session only to be refused.  Under q8x the CPU path
+  // gives the GPU's bits at every split, so the estimate's cpu_experts does not say it is loaded: the backend's facts
+  // do.
+  if (flyx_plan_facts facts{}; api_->plan_facts && api_->plan_facts(bm_, &facts) == 0 && facts.path == 3)
+    return off("cold experts on the CPU path: the backend moves mapped experts' residency alone");
   o.gpu_experts_plus_one = flyx_encode_cap(-1);
   if (api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &whole) != 0) whole = est;
   dyn_.shape = joint_shape(*model_, est, budget_.layout.method, budget_.layout.method_arg);
