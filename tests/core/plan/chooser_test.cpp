@@ -136,8 +136,10 @@ void layout_decides() {
   hy.loaded_rounds = 2;
   hy.rates.hybrid[2] = 30e9;
   plan::Candidate loaded = plan::loaded_candidate(hy);
-  plan::Candidate mapped = loaded;
-  mapped.decode_path = plan::kMapped;
+  plan::Candidate mapped = loaded;  // as the shadow names it: a hybrid load's prompt is the mapped path's
+  mapped.prefill_path = mapped.decode_path = plan::kMapped;
+  plan::Candidate hybrid = mapped;
+  hybrid.decode_path = plan::kHybrid;
   plan::Candidate cpu = loaded;
   cpu.decode_path = plan::kCpuPath;
   plan::Candidate vec = mapped;
@@ -145,7 +147,7 @@ void layout_decides() {
   plan::Candidate wide = mapped;
   wide.pass_rows = 4096;
   const double split = plan::hybrid_share(hy.rates, 2);
-  const auto to_mapped = plan::live_action(hy, mapped), back = plan::live_action(hy, loaded);
+  const auto to_mapped = plan::live_action(hy, mapped), back = plan::live_action(hy, hybrid);
   check(split > 0 && split <= 1 && to_mapped.live && to_mapped.hybrid_start == 0 && back.live &&
             back.hybrid_start == int(std::lround(255 * split)),
         "live: mapped restarts the hybrid's take at 0, the hybrid at its split's share");
@@ -153,6 +155,22 @@ void layout_decides() {
             plan::live_action(hy, cpu).why.find("archive") != std::string::npos,
         "live: the CPU path's archive, another rounds kernel and wider passes are not live");
   check(!plan::live_action(inkling_like(), mapped).live, "live: a mapped load has no hybrid take to restart");
+  check(plan::same_plan_live(hybrid, loaded) && !plan::same_plan_live(mapped, loaded),
+        "live: the hybrid named with the mapped prompt is the loaded hybrid");
+  // The hybrid's whole pairs (expert_hybrid=2, a hybrid candidate in the GPU's order): their own split of whole pairs
+  // at the CPU path's GPU-order rate; on a gate|up load they are another mode (a reload), on a whole-pair load live.
+  hy.rates.cpu[0] = hy.rates.cpu[1] = 60e9;  // a CPU whose GPU-order dots outrun the link (x8-class)
+  plan::Candidate whole = hybrid;
+  whole.gpu_order = true;
+  const double wr = plan::whole_pair_ratio(hy.rates), ws = plan::whole_pair_share(hy.rates);
+  check(wr > 0 && wr < 1 && ws > 0 && ws < 1 && !plan::live_action(hy, whole).live &&
+            plan::live_action(hy, whole).why.find("other mode") != std::string::npos,
+        "live: whole pairs are another mode on a gate|up hybrid load");
+  hy.loaded_gpu_order = true;  // a whole-pair load
+  const auto w = plan::live_action(hy, whole), m = plan::live_action(hy, mapped);
+  check(w.live && w.hybrid_start == int(std::lround(255 * ws)) && m.live && m.hybrid_start == 0 &&
+            plan::candidate_name(whole).find("-whole") != std::string::npos,
+        "live: on a whole-pair load its take restarts at the whole-pair split, the mapped path's at 0");
 
   // At 4K nothing is hosted and the rows before the switch are on the device: mapped's cold reads are the round.
   plan::Observed s = o;

@@ -14,6 +14,13 @@
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 
 namespace flyx::cuda {
+namespace {
+// The hybrid's mode on this load: whole pairs where expert_hybrid=2 runs (the exact SiTU: mapped_experts.cpp's
+// hybrid_down), else gate|up.  Per load: the round graphs are built for it.
+int hybrid_mode_of(const flyx_bmodel* m) {
+  return m->opt.expert_hybrid >= 2 && m->opt.kernels.moe_situ == kSituExact ? 2 : 1;
+}
+}  // namespace
 
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   if (!m || !out) return -1;
@@ -22,6 +29,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   if (!o || (!o->maps_experts() && !o->experts())) return 0;  // nothing offloaded: no choice to report
   try {
     out->path = o->maps_experts() ? (o->hybrid() ? 2 : 1) : 3;
+    out->hybrid_mode = out->path == 2 ? hybrid_mode_of(m) : 0;
     out->choice = 1;
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
     out->cpu_gpu_order = m->opt.expert_cpu_gpu_order;
@@ -68,9 +76,8 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
   HybridPool* pool = o ? o->hybrid() : nullptr;
   try {
     if (plan) {
-      // Whole pairs (gate|up, the SiTU and down on the CPU from the mapped planes) need K4's down in the q8 order and a
-      // combine of the CPU's outputs: not in this build.
-      if (plan->hybrid_mode > 1) return fail("plan_apply: this build's hybrid hands the CPU gate|up only");
+      if (plan->hybrid_mode > 0 && (!pool || plan->hybrid_mode != hybrid_mode_of(m)))
+        return fail("plan_apply: the hybrid's mode is the load's (another needs another load)");
       if (!pool || !pool->restart(plan->hybrid_start, plan->hybrid_cap))
         return fail("plan_apply: this load has no online hybrid take to restart");
       m->plan_epoch.store(plan->epoch, std::memory_order_relaxed);
@@ -86,8 +93,8 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
       out->hybrid_high = s.high;
       out->hybrid_visits = s.visits;
       out->hybrid_plain_rounds = s.plain_rounds;
-      out->hybrid_mode = 1;
-      out->hybrid_modes = 1 << 1;
+      out->hybrid_mode = hybrid_mode_of(m);
+      out->hybrid_modes = 1 << out->hybrid_mode;
     }
     return 0;
   } catch (const std::exception& e) {

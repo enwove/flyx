@@ -120,7 +120,8 @@ bool PlanShadow::init(const LoadState& s) {
   }
   in_.loaded_path = f.path;
   in_.loaded_rounds = f.rounds;
-  in_.loaded_gpu_order = f.cpu_gpu_order != 0;
+  // The order a candidate names: the CPU path's, or on the hybrid its whole pairs (expert_hybrid=2); none on mapped.
+  in_.loaded_gpu_order = f.path == plan::kCpuPath ? f.cpu_gpu_order != 0 : f.path == plan::kHybrid && f.hybrid_mode == 2;
   in_.loaded_pass_rows = s.prefill_chunk;
   in_.loaded_drafter = s.has_drafter;
 
@@ -144,6 +145,8 @@ bool PlanShadow::init(const LoadState& s) {
     if (r != f.rounds) decodes.push_back({plan::kMapped, false, r});
     if (f.hybrid_dot[r] > 0) decodes.push_back({plan::kHybrid, false, r});
   }
+  // The hybrid's whole pairs (expert_hybrid=2) under the q8 rounds, where the CPU's GPU order has a rate.
+  if (f.cpu_dot[1] > 0) decodes.push_back({plan::kHybrid, true, 2});
   std::vector<std::pair<bool, bool>> drafter_modes{{s.has_drafter, false}};  // (drafter, freed)
   if (s.has_drafter) drafter_modes.push_back({false, false}), drafter_modes.push_back({false, true});
   candidates_.clear();
@@ -343,7 +346,8 @@ void PlanShadow::apply_live(const flyx_backend_api* api, flyx_bmodel* bm, Begin*
     const plan::LiveAction best = plan::live_action(in_, candidates_[size_t(b->choice_at_start)]);
     if (!best.live) b->live_why = plan::candidate_name(candidates_[size_t(b->choice_at_start)]) + ": " + best.why;
   }
-  if (pick < 0 || pick == applied_) return;
+  if (pick < 0 || pick == applied_ || plan::same_plan_live(candidates_[size_t(pick)], candidates_[size_t(applied_)]))
+    return;
   const plan::LiveAction a = plan::live_action(in_, candidates_[size_t(pick)]);
   if (!a.live) return;
   const flyx_cold_plan p{a.hybrid_start, a.hybrid_cap, 1, 0, epoch_ + 1};

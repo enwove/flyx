@@ -1060,6 +1060,8 @@ typedef struct {
   /* On the mapped path, of its decode pairs the ones the CPU path's placement would have missed on the same routes
    * (its planned residents first by decode heat, else the shipped prior); 0 elsewhere. */
   uint64_t decode_cold_cpu_path;
+  /* ABI 62: the hybrid's mode (flyx_cold_plan::hybrid_mode's numbering; 0 where the path is not the hybrid). */
+  int32_t hybrid_mode, pad1;
 } flyx_plan_facts;
 
 /* ABI 62: a cold-expert plan applied to a loaded model between requests (plan_apply), only what the loaded

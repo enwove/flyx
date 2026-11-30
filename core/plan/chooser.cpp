@@ -73,6 +73,7 @@ std::string candidate_name(const Candidate& c) {
   std::string s = cold_path_name(c.prefill_path);
   if (c.decode_path != c.prefill_path) s += std::string(">") + cold_path_name(c.decode_path);
   if (c.decode_path == kCpuPath || c.prefill_path == kCpuPath) s += c.gpu_order ? "-gpu" : "-ggml";
+  else if (c.decode_path == kHybrid && c.gpu_order) s += "-whole";
   s += std::string(" ") + rounds[std::clamp(c.rounds, 0, 2)] + " " + std::to_string(c.pass_rows) +
        (c.lent_scratch ? "L" : "") + (c.drafter ? " w" : c.drafter_freed ? " P" : " p");
   return s;
@@ -213,7 +214,9 @@ double round_ms(const ChooserInputs& in, int path, int rounds, bool gpu_order, c
     parts.scan_ms = scan_ms * c.cpu_exposed;
   } else {
     double cold = mapped_rate > 0 ? pair_bytes * std::pow(double(R), -c.dedup) / mapped_rate * 1e3 : 0;
-    if (path == kHybrid) cold *= hybrid_ratio(in.rates, rounds) * c.hybrid_eff * std::pow(double(R), c.hybrid_rows);
+    if (path == kHybrid)
+      cold *= (gpu_order ? whole_pair_ratio(in.rates) : hybrid_ratio(in.rates, rounds)) * c.hybrid_eff *
+              std::pow(double(R), c.hybrid_rows);
     parts.cold_ms = cold;
     parts.scan_ms = scan_ms * c.mapped_exposed;
   }
@@ -302,8 +305,9 @@ std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o,
       f.why = "beside the drafter the CPU path keeps plain decoding's split, which does not fit here";
       continue;
     }
-    if (c.decode_path == kHybrid && hybrid_ratio(in.rates, c.rounds) <= 0) {
-      f.why = "the hybrid pairs with no CPU kernel under these rounds";
+    if (c.decode_path == kHybrid && (c.gpu_order ? whole_pair_ratio(in.rates) : hybrid_ratio(in.rates, c.rounds)) <= 0) {
+      f.why = c.gpu_order ? "no GPU-order CPU rate for the hybrid's whole pairs"
+                          : "the hybrid pairs with no CPU kernel under these rounds";
       continue;
     }
     if ((c.decode_path == kCpuPath || c.prefill_path == kCpuPath) && !(in.rates.cpu[c.gpu_order ? 1 : 0] > 0)) {
@@ -373,25 +377,52 @@ double hybrid_share(const Rates& r, int rounds) {
   return std::min(1.0, 3 * a / (2 * (a + b)));  // hybrid_ratio's s
 }
 
+double whole_pair_ratio(const Rates& r) {
+  const double link = r.mapped > 0 ? r.mapped : r.link, rate = r.cpu[1];
+  if (!(link > 0) || !(rate > 0)) return 0;
+  const double a = 1 / link, b = 1 / rate;
+  double t = a * b / (a + b);  // the share a / (a + b) of whole pairs on the CPU ends with the rest over the link
+  const double cpu = std::max(r.cpu[0], r.cpu[1]);
+  if (cpu > 0) t = std::max(t, 1 / cpu);
+  return t / a;
+}
+
+double whole_pair_share(const Rates& r) {
+  const double link = r.mapped > 0 ? r.mapped : r.link, rate = r.cpu[1];
+  if (!(link > 0) || !(rate > 0)) return 0;
+  return (1 / link) / (1 / link + 1 / rate);
+}
+
+bool same_plan_live(const Candidate& x, const Candidate& y) {
+  // A hybrid load's prompt is the mapped path's (the candidates name it so); the loaded candidate names its own path.
+  Candidate a = x, b = y;
+  if (a.prefill_path == kHybrid) a.prefill_path = kMapped;
+  if (b.prefill_path == kHybrid) b.prefill_path = kMapped;
+  return a == b;
+}
+
 LiveAction live_action(const ChooserInputs& in, const Candidate& c) {
   LiveAction a;
   const Candidate loaded = loaded_candidate(in);
   Candidate same = c;
   same.decode_path = loaded.decode_path;
+  if (c.decode_path == kMapped) same.gpu_order = loaded.gpu_order;  // the mapped path has no order of its own
   if (in.loaded_path != kHybrid)
     a.why = "the load runs no hybrid take to restart";
-  else if (!(same == loaded))
+  else if (!same_plan_live(same, loaded))
     a.why = c.decode_path == kCpuPath || c.prefill_path == kCpuPath ? "the CPU path's own archive (another representation)"
             : c.rounds != loaded.rounds                             ? "another rounds kernel (another load)"
             : c.pass_rows != loaded.pass_rows || c.lent_scratch != loaded.lent_scratch ? "other prompt passes (workspace)"
             : c.drafter_freed                                                        ? "the drafter's memory freed (a reload)"
             : c.drafter != loaded.drafter ? "the speculation chooser's width 0 drafts nothing a round at a time"
-                                          : "another plan than the load's";
+            : c.gpu_order != loaded.gpu_order ? "the hybrid's other mode (its round graphs are the load's)"
+                                              : "another plan than the load's";
   else if (c.decode_path != kMapped && c.decode_path != kHybrid)
     a.why = "the CPU path's own archive (another representation)";
   else {
     a.live = true;
-    a.hybrid_start = c.decode_path == kMapped ? 0 : int(std::lround(255 * hybrid_share(in.rates, c.rounds)));
+    a.hybrid_start = c.decode_path == kMapped ? 0
+                     : int(std::lround(255 * (c.gpu_order ? whole_pair_share(in.rates) : hybrid_share(in.rates, c.rounds))));
   }
   return a;
 }

@@ -91,6 +91,19 @@ def gpu_at(c, l, length, rows):
     return (c["gpu_exact_ms"] * s + c["gpu_strata_ms"] * past) / 1e6 * max(1, rows) ** c["gpu_rows"]
 
 
+def whole_pair_ratio(r):
+    link = r["mapped"] if r["mapped"] > 0 else r["link"]
+    rate = r["cpu"][1]
+    if not link > 0 or not rate > 0:
+        return 0.0
+    a, b = 1 / link, 1 / rate
+    t = a * b / (a + b)
+    cpu = max(r["cpu"][0], r["cpu"][1])
+    if cpu > 0:
+        t = max(t, 1 / cpu)
+    return t / a
+
+
 def hybrid_ratio(r, rounds):
     link = r["mapped"] if r["mapped"] > 0 else r["link"]
     exact = r["hybrid"][min(max(rounds, 0), 2)]
@@ -140,7 +153,8 @@ def round_ms(inp, c, path, rounds, gpu_order, l, length, rows, cold_pairs, gpu_m
     else:
         cold = pair_bytes * R ** (-c["dedup"]) / mapped_rate * 1e3 if mapped_rate > 0 else 0.0
         if path == HYBRID:
-            cold *= hybrid_ratio(rt, rounds) * c["hybrid_eff"] * R ** c["hybrid_rows"]
+            cold *= (whole_pair_ratio(rt) if gpu_order else hybrid_ratio(rt, rounds)) * c["hybrid_eff"] * \
+                R ** c["hybrid_rows"]
         p["cold"] = cold
         p["scan"] = scan_ms * c["mapped_exposed"]
     return sum(p.values()), p
@@ -260,6 +274,8 @@ def cname(c):
         s += ">" + NAMES[c["decode"]]
     if CPU in (c["prefill"], c["decode"]):
         s += "-gpu" if c["gpu_order"] else "-ggml"
+    elif c["decode"] == HYBRID and c["gpu_order"]:
+        s += "-whole"
     s += " %s %d%s %s" % (["mma", "vec", "q8"][c["rounds"]], c["pass_rows"], "L" if c["lent_scratch"] else "",
                           "w" if c["drafter"] else ("P" if c["drafter_freed"] else "p"))
     return s
@@ -341,7 +357,7 @@ def target_candidate(src, dst):
     on the drafter-free layout where dst loaded without the drafter src has."""
     for rounds in (dst["inputs"]["loaded"]["rounds"], src["inputs"]["loaded"]["rounds"]):
         want = {"prefill": MAPPED if dst["path"] == HYBRID else dst["path"], "decode": dst["path"], "rounds": rounds,
-                "gpu_order": dst["gpu_order"] if dst["path"] == CPU else False,
+                "gpu_order": dst["gpu_order"] if dst["path"] in (CPU, HYBRID) else False,
                 "pass_rows": src["inputs"]["loaded"]["pass_rows"], "drafter": dst["drafter"],
                 "drafter_freed": src["drafter"] and not dst["drafter"], "lent_scratch": False}
         for fc in src["plan"]["matched"]:

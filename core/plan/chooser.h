@@ -180,6 +180,12 @@ int choose(std::vector<Forecast>* forecasts, int incumbent, double slack = 0.05,
 
 // The CPU's share of a visit's gate and up under the hybrid's split (expert_path's s, 0..1; 0: no hybrid kernel).
 double hybrid_share(const Rates& r, int rounds);
+// The hybrid's whole pairs (expert_hybrid=2: gate|up, the SiTU and down on the CPU in the GPU's order, from the mapped
+// planes): their cold time over the mapped path's for the same bytes, a share of whole pairs at the CPU path's
+// GPU-order rate beside the rest over the link, never faster than the CPU reads memory; 0: no such rate.  A hybrid
+// candidate with gpu_order set is this mode (the CPU's arithmetic in the GPU's order), else the gate|up share.
+double whole_pair_ratio(const Rates& r);
+double whole_pair_share(const Rates& r);
 
 // FLYX_PLAN=live: what a loaded model takes between requests without another representation.  Two of the plan's
 // axes already have online controllers that act a round at a time (the hybrid's per-token take moves its share down
@@ -194,5 +200,7 @@ struct LiveAction {
   std::string why;                        // where not live
 };
 LiveAction live_action(const ChooserInputs& in, const Candidate& c);
+// Two candidates a live plan cannot tell apart (a hybrid load's prompt is the mapped path's).
+bool same_plan_live(const Candidate& x, const Candidate& y);
 
 }  // namespace flyx::plan
