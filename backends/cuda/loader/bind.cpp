@@ -1386,6 +1386,17 @@ struct DraftQuants {
   DraftQuant mtp, dflash, dspine, dspark, eagle4;
 };
 
+// Under draft_weights=auto a sequential drafter with a width of its own (a kv-shared MTP block's hidden, beside its
+// target's) keeps its float linears as stored, beside any target, where it is this wide or narrower; a wider one
+// takes MTP's NVFP4.  Gemma 4's assistants (flyx bench MODEL.gguf --prompts SET -n 256 --drafter mtp --drafter-file
+// ASSISTANT --no-lookup, as stored against --backend-opt draft_weights=nvfp4, A B B A; GSM8K, MATH-500, HumanEval,
+// MBPP, MT-Bench and chat; an RTX PRO 6000 and an H100, driver 620.70.06): the 256-wide ones (E2B's beside E2B BF16
+// and Q4_K_M, E4B's beside E4B BF16) 2-10% faster as stored on every set on both GPUs, NVFP4 costing them 8% of their
+// tokens a round; the 1024-wide ones (12B's beside 12B BF16, 31B's beside 31B Q8_0) as fast or up to 6% faster in
+// NVFP4 on GSM8K and chat, as many tokens a round within 1.5% (docs/benchmarks.md).  Not MTP's: an MTP layer has no
+// width of its own (its fc and its ring are its target's), so only a test model's is narrow, and none was measured.
+constexpr int kNarrowSequentialDrafterWidth = 512;
+
 DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeightsMode mode, TargetQuant tq) {
   using Mode = interfaces::DraftWeightsMode;
   if (mode != Mode::kAuto) {
@@ -1398,13 +1409,16 @@ DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeigh
                            : tq == TargetQuant::kPacked ? DraftQuant::kQ8
                                                         : DraftQuant::kNone;
   DraftQuants q{DraftQuant::kNvfp4, block, block, block, block};
-  // The kv-shared MTP drafter asks for its float linears' precision beside any target (its layers take MTP's): as
-  // stored, Q8_0 or NVFP4, else MTP's NVFP4.
+  // The kv-shared MTP drafter's float linears (its layers take q.mtp) beside any target: what its block asks for (as
+  // stored, Q8_0 or NVFP4), else as stored where narrow (kNarrowSequentialDrafterWidth), MTP's NVFP4 where wider.
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_KV_SHARED_MTP) continue;
-    const int asked = d.blocks[i].kv_shared_mtp.float_weights;
-    if (asked == FLYX_DRAFT_WEIGHTS_EXACT) q.mtp = DraftQuant::kNone;
-    else if (asked == FLYX_DRAFT_WEIGHTS_Q8) q.mtp = DraftQuant::kQ8;
+    const flyx_kv_shared_mtp_block& g = d.blocks[i].kv_shared_mtp;
+    if (g.float_weights == FLYX_DRAFT_WEIGHTS_EXACT ||
+        (g.float_weights == FLYX_DRAFT_WEIGHTS_AUTO && g.hidden <= kNarrowSequentialDrafterWidth))
+      q.mtp = DraftQuant::kNone;
+    else if (g.float_weights == FLYX_DRAFT_WEIGHTS_Q8)
+      q.mtp = DraftQuant::kQ8;
   }
   if (block == DraftQuant::kNone) {
     q.dspine = q.eagle4 = DraftQuant::kNvfp4;

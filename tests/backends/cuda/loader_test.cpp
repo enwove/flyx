@@ -889,7 +889,7 @@ void companion_estimates() {
 }
 
 // Gemma 4's assistant counted as the drafter bind() binds: its layers' linears and projections at MTP's precision
-// (NVFP4 under auto), its own head, clusters and token order as stored, its layers' norms beside them.
+// (NVFP4 under auto, a wide one's), its own head, clusters and token order as stored, its layers' norms beside them.
 struct AssistantDesc {
   flyx_tensor_view matrix{"matrix", FLYX_DT_BF16, 2, {3, 64}, nullptr, 3 * 128};
   flyx_tensor_view vec{"vec", FLYX_DT_F32, 1, {64}, nullptr, 64 * 4};
@@ -946,16 +946,22 @@ void assistant_estimates() {
   AssistantDesc a;
   using A = AssistantDesc;
   const auto nvfp4 = std::make_pair(A::kLinears * A::kNvfp4 + A::kFixed, uint64_t(0));
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "the assistant's linears in NVFP4 under auto");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "a wide assistant's linears in NVFP4 under auto");
   const auto stored = std::make_pair(A::kLinears * A::kBf16 + A::kFixed, A::kLinears * (A::kBf16 - A::kNvfp4));
   require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) == stored, "the assistant's linears as stored under exact");
-  // Its block's request (float_weights) decides under auto, whatever its width; an explicit draft_weights decides
-  // over it.
+  // Under auto a narrow one (512 wide or less: E2B's and E4B's, 256) keeps them as stored; its block's request
+  // (float_weights) decides over its width, an explicit draft_weights over both.
   flyx_kv_shared_mtp_block& g = a.blocks[3].kv_shared_mtp;
-  g.hidden = 256;
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "no width rule in the backend: NVFP4 under auto");
+  for (const int narrow : {256, 512}) {
+    g.hidden = narrow;
+    require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == stored, "a narrow assistant's linears as stored under auto");
+    require(a.estimate(FLYX_DRAFT_WEIGHTS_NVFP4) == nvfp4, "an explicit nvfp4 over its width");
+  }
+  g.float_weights = FLYX_DRAFT_WEIGHTS_NVFP4;
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "a narrow assistant asking for NVFP4");
+  g.hidden = 1024;
   g.float_weights = FLYX_DRAFT_WEIGHTS_EXACT;
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == stored, "an assistant asking for its linears as stored");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == stored, "a wide assistant asking for its linears as stored");
   require(a.estimate(FLYX_DRAFT_WEIGHTS_NVFP4) == nvfp4, "an explicit nvfp4 over its request");
   require(a.estimate(FLYX_DRAFT_WEIGHTS_Q8).first == A::kLinears * A::kQ8 + A::kFixed, "an explicit q8 over it");
   g.float_weights = FLYX_DRAFT_WEIGHTS_Q8;

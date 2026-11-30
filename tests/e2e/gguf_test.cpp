@@ -830,9 +830,9 @@ void gemma4_moe_nvfp4(const std::string& dir, const std::string& backend) {
 
 // Gemma 4's assistant beside the tiny model (models/gemma4/assistant.h): the first round drafts what transformers'
 // assistant drafts on the same K/V (its drafts of a clear margin), and its rounds give plain decoding's tokens, greedy
-// and seeded, also in two sessions whose rounds are launched together and through golden()'s sequence in one session.
-// An assistant is refused beside a model whose K/V heads its layers do not read, or of another architecture, and a
-// second one beside a model.
+// and seeded, also in two sessions whose rounds are launched together and through golden()'s sequence in one session;
+// under draft_weights=auto it keeps its linears as stored (it is narrow).  An assistant is refused beside a model whose
+// K/V heads its layers do not read, or of another architecture, and a second one beside a model.
 void gemma4_assistant(const std::string& dir, const std::string& backend) {
   const std::string path = dir + "/tiny_gemma4.gguf", assistant = dir + "/tiny_gemma4_assistant";
   std::ifstream f(dir + "/golden_gemma4.json");
@@ -845,6 +845,10 @@ void gemma4_assistant(const std::string& dir, const std::string& backend) {
   auto mtp_gguf = engine(path, backend, {.speculative = true, .drafter = "mtp",
                                          .drafter_files = {assistant + ".gguf"}, .options = "draft_weights=exact",
                                          .activations = "exact"});
+  // under auto a narrow assistant's (32 wide) linears as stored, as the CUDA backend holds them
+  if (backend == "cuda")
+    check(mtp->draft_weights() == "exact",
+          "tiny gemma4: its assistant, 32 wide, holds its linears as stored under auto (" + mtp->draft_weights() + ")");
   size_t compared = 0;
   for (const auto& item : golden.at("cases")) {
     const auto p = item.at("prompt").get<std::vector<int32_t>>();

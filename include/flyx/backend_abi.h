@@ -671,7 +671,7 @@ typedef struct {
   int32_t n_centroids, top_k;
   int32_t ring;                        /* state (width target_hidden): the target's final-normed hidden a position */
   int32_t float_weights;               /* its float linears under draft_weights=auto, beside any target: AUTO lets
-                                        * the backend choose (MTP's), or request EXACT (as stored), Q8 or NVFP4 */
+                                        * the backend choose, or request EXACT (as stored), Q8 or NVFP4 */
 } flyx_kv_shared_mtp_block;
 
 /* The tree DV drafts (flyx_dv_block.tree; ops/draft/ref.h). */

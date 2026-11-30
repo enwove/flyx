@@ -10,7 +10,7 @@ token for token.
 
 1. [Qwen3.8-27B on consumer GPUs](#1-qwen38-27b-on-consumer-gpus): decode and prefill on four cards, `flyx bench` on six, coding at 262K context, needle recall, DFlash2 ring memory.
 2. [Inkling-2-Mini with DSpark on consumer GPUs](#2-inkling-2-mini-with-dspark-on-consumer-gpus): plain against DSpark decode, prefill, Windows startup.
-3. [Speculative drafters on the RTX PRO 6000](#3-speculative-drafters-on-the-rtx-pro-6000): DSpine, DFlash2, DFlash and MTP on Qwen3.8-27B and Qwen3-8B; EAGLE-4; against Tencent's and SGLang's implementations.
+3. [Speculative drafters on the RTX PRO 6000](#3-speculative-drafters-on-the-rtx-pro-6000): DSpine, DFlash2, DFlash and MTP on Qwen3.8-27B and Qwen3-8B; EAGLE-4; against Tencent's and SGLang's implementations; Gemma 4's assistants as stored or in NVFP4 (and on an H100).
 4. [gpt-oss-20b against llama.cpp, vLLM and SGLang](#4-gpt-oss-20b-against-llamacpp-vllm-and-sglang-rtx-pro-6000-rtx-5090): prefill, decode and accuracy for each activation format.
 5. [MiniCPM5-1B with DV](#5-minicpm5-1b-with-dv-rtx-5060-ti-8-gb): DV drafting from private drafter inputs.
 6. [Benchmarking tools in this repo](#6-benchmarking-tools-in-this-repo).
@@ -462,6 +462,72 @@ first), chosen every round with its chains of 1 to 15 and lookup rounds by cost 
 nothing to learn the chain's acceptance from. flyx's plain decoding is SGLang's +6% from the bf16 skinny GEMMs' interleaved
 spans (`kernels/gemm_decode.cu`): a block's warps read neighbouring 32-value spans of its rows instead of 16 streams a
 chunk apart, 24.6 -> 30.6 tok/s on this GPU (the 27B's decode GEMMs 1.1-1.35 -> 1.4-1.6 TB/s of 1.65 its copies reach).
+
+### Gemma 4's assistants: linears as stored or in NVFP4 (RTX PRO 6000, H100)
+
+Under `draft_weights=auto` the CUDA backend keeps the float linears of an MTP drafter on its target's K/V as stored
+where the drafter is 512 wide or narrower, and reads a wider one's in NVFP4, as MTP's (`loader/bind.cpp`,
+`resolve_draft_quant`). Gemma 4's E2B and E4B assistants are 256 wide, the 12B's and 31B's 1024; these runs decided
+the rule. One RTX PRO 6000 Blackwell Server Edition (96 GB) and one H100 80GB HBM3, both driver `620.70.06`, flyx
+built for each (`-DFLYX_CUDA_ARCHS=120-real` and `90-real`) with CUDA 13.4's `nvcc`; greedy, up to 256 new tokens a
+prompt, each prompt in a fresh session; the six sets of the block-drafter tables above (the same md5s; 174 prompts),
+the 12B and the 31B on GSM8K and chat. On each GPU every model and set ran four times in one container, as stored,
+NVFP4, NVFP4, as stored; a mode's two runs are counted together, and the four gave the same tokens.
+
+- **Models**: `unsloth/gemma-4-E2B-it-GGUF` (`0314792d`: `gemma-4-E2B-it-BF16.gguf`, `gemma-4-E2B-it-Q4_K_M.gguf`),
+  `unsloth/gemma-4-E4B-it-GGUF` (`bfc15c38`: `gemma-4-E4B-it-BF16.gguf`), `unsloth/gemma-4-12b-it-GGUF` (`fc034cff`:
+  `gemma-4-12b-it-BF16.gguf`), `unsloth/gemma-4-31B-it-GGUF` (`c1ac76e9`: `gemma-4-31B-it-Q8_0.gguf`).
+- **Assistants**, from their directories (bf16): `google/gemma-4-E2B-it-assistant` (`2d874ef7`) and
+  `google/gemma-4-E4B-it-assistant` (`8d0031ea`), their heads clustered; `google/gemma-4-12B-it-assistant`
+  (`3b0b0a4a`) and `google/gemma-4-31B-it-assistant` (`627c5ec1`), their heads picked from a 1-bit copy.
+
+```sh
+# M: the model's GGUF file; A: its assistant's directory; S: each set.  As stored (the 256-wide assistants under
+# auto), then in NVFP4.  The 1024-wide ones' as-stored runs: a build whose assistant block asks for its linears as
+# stored (float_weights EXACT in models/gemma4/assistant.cpp), which keeps the 1-bit head copy that auto makes and
+# draft_weights=exact leaves out.
+flyx bench M --prompts S -n 256 --json R.json --drafter mtp --drafter-file A --no-lookup
+flyx bench M --prompts S -n 256 --json R.json --drafter mtp --drafter-file A --no-lookup --backend-opt draft_weights=nvfp4
+```
+
+Decode `tok/s` (tokens a round); the faster of each GPU's pair in bold.
+
+| Model | set | RTX PRO 6000, as stored | NVFP4 | H100, as stored | NVFP4 |
+|---|---|---:|---:|---:|---:|
+| E2B `BF16` | GSM8K | **759.5 (4.63)** | 701.6 (4.18) | **713.8 (4.63)** | 661.6 (4.18) |
+| E2B `BF16` | MATH-500 | **749.5 (4.56)** | 690.1 (4.03) | **693.7 (4.57)** | 651.4 (3.96) |
+| E2B `BF16` | HumanEval | **776.4 (5.00)** | 758.5 (4.78) | **724.5 (4.98)** | 705.8 (4.73) |
+| E2B `BF16` | MBPP | **725.4 (4.39)** | 661.9 (3.85) | **670.0 (4.38)** | 620.2 (3.85) |
+| E2B `BF16` | MT-Bench | **426.6 (2.17)** | 412.2 (2.08) | **417.5 (2.12)** | 399.7 (2.02) |
+| E2B `BF16` | chat | **455.9 (2.36)** | 430.4 (2.17) | **442.2 (2.29)** | 416.7 (2.18) |
+| E2B `BF16` | all 6 | **623.5 (3.55)** | 586.9 (3.26) | **591.2 (3.50)** | 558.1 (3.22) |
+| E4B `BF16` | GSM8K | **529.3 (5.39)** | 498.9 (4.91) | **546.4 (5.37)** | 517.3 (4.84) |
+| E4B `BF16` | MATH-500 | **500.4 (5.02)** | 460.3 (4.44) | **519.0 (4.90)** | 473.7 (4.38) |
+| E4B `BF16` | HumanEval | **579.7 (6.24)** | 547.3 (5.71) | **591.5 (6.22)** | 553.6 (5.67) |
+| E4B `BF16` | MBPP | **494.0 (4.95)** | 463.9 (4.54) | **501.8 (4.85)** | 481.8 (4.46) |
+| E4B `BF16` | MT-Bench | **271.6 (2.37)** | 258.9 (2.24) | **298.0 (2.31)** | 284.8 (2.17) |
+| E4B `BF16` | chat | **296.8 (2.60)** | 280.0 (2.42) | **322.3 (2.55)** | 304.8 (2.37) |
+| E4B `BF16` | all 6 | **418.7 (3.98)** | 394.1 (3.67) | **441.4 (3.92)** | 416.5 (3.60) |
+| E2B `Q4_K_M` | GSM8K | **938.2 (4.34)** | 895.9 (4.00) | **835.6 (4.17)** | 796.8 (3.81) |
+| E2B `Q4_K_M` | MATH-500 | **918.2 (4.28)** | 866.8 (3.78) | **811.3 (4.02)** | 771.2 (3.59) |
+| E2B `Q4_K_M` | HumanEval | **933.5 (4.55)** | 893.8 (4.17) | **825.9 (4.29)** | 791.2 (4.06) |
+| E2B `Q4_K_M` | MBPP | **895.7 (4.17)** | 840.6 (3.66) | **787.0 (3.85)** | 757.6 (3.48) |
+| E2B `Q4_K_M` | MT-Bench | **570.8 (2.04)** | 557.0 (1.96) | **525.9 (1.90)** | 503.0 (1.78) |
+| E2B `Q4_K_M` | chat | **607.7 (2.30)** | 572.7 (2.08) | **540.6 (1.98)** | 521.6 (1.86) |
+| E2B `Q4_K_M` | all 6 | **791.6 (3.35)** | 754.4 (3.07) | **706.2 (3.08)** | 676.3 (2.85) |
+| 12B `BF16` | GSM8K | 275.7 (6.59) | **292.5 (6.68)** | 343.5 (6.38) | **350.4 (6.37)** |
+| 12B `BF16` | chat | 167.9 (3.44) | **173.1 (3.44)** | 217.2 (3.33) | **221.7 (3.34)** |
+| 31B `Q8_0` | GSM8K | 198.0 (7.14) | **206.0 (7.18)** | 262.0 (6.07) | **265.2 (6.05)** |
+| 31B `Q8_0` | chat | 121.6 (3.71) | **124.0 (3.70)** | 180.4 (3.50) | **181.1 (3.48)** |
+
+- NVFP4 costs the 256-wide assistants 8% of their tokens a round (all six sets together: E2B's 3.26 against 3.55 on
+  the RTX PRO 6000, E4B's 3.67 against 3.98; on the H100 3.22 against 3.50 and 3.60 against 3.92), while their
+  drafter weights take 0.01 GB of the GPU in NVFP4 against 0.02 as stored (the backend's report, `-v`). As stored
+  they are 2-10% faster on every set on both GPUs.
+- The 1024-wide assistants accept as many in NVFP4 (within 1.5% a round) from a fraction of the bytes (0.09 GB
+  against 0.31 for the 12B's, 0.11 against 0.40 for the 31B's): NVFP4 is as fast or faster on both sets on both
+  GPUs, 2-6% on the RTX PRO 6000 and 1-2% on the H100, where the 31B's chat is even (180.7 and 180.1 tok/s as
+  stored, 180.9 and 181.2 in NVFP4).
 
 ---
 
