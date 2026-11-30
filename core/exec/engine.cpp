@@ -800,6 +800,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   std::vector<std::string> later_drafters;  // the file's other recommended drafters, tried for a longer context
   const bool recommended = apply_recommended(file_.header(), &opt_, &later_drafters);
   const std::string first_drafter = opt_.drafter;  // the file's first recommended drafter, when it recommends one
+  std::string listed = first_drafter;  // the list as the file gives it ("dflash2+mtp"), for the load's report
+  for (const std::string& d : later_drafters) listed += "+" + d;
+  const bool a_list = !later_drafters.empty();
   for (const std::string& f : opt_.drafter_files)
     if (!file_.add(f, err, opt_.allow_path, ModelFile::CompanionRole::Drafter)) return false;
   if (!opt_.lora_file.empty() && !file_.add(opt_.lora_file, err, opt_.allow_path, ModelFile::CompanionRole::Lora))
@@ -1049,7 +1052,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // A drafter the caller named explicitly is never skipped: a load that cannot keep it
   // fails, as one without elastic loading does.  auto and all leave the drafters to the load.
   interfaces::DrafterMode asked_drafter = interfaces::DrafterMode::kAuto;
-  const bool drafter_named = interfaces::parse_drafter_mode(opt_.drafter, &asked_drafter) &&
+  // Not once the file's recommended drafters all failed to load and the load went on without one.
+  bool drafter_named = interfaces::parse_drafter_mode(opt_.drafter, &asked_drafter) &&
                              asked_drafter != interfaces::DrafterMode::kAuto &&
                              asked_drafter != interfaces::DrafterMode::kAll &&
                              asked_drafter != interfaces::DrafterMode::kNone;
@@ -1235,10 +1239,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       if (!longest || d.ctx > longest->ctx) longest = &d;
     if (!longest) {
       if (!draft_with("none", req_dw, kept)) return false;
-      std::string all = first_drafter;
-      for (const std::string& d : later_drafters) all += "+" + d;
-      upsert_adj("drafter", all, "none",
-                 "Speculative drafter (" + all + ") skipped due to tight VRAM; " +
+      drafter_named = false;  // none, chosen by the load: it may shorten prefill passes as for any file
+      upsert_adj("drafter", listed, "none",
+                 "Speculative drafter (" + listed + ") skipped due to tight VRAM; " +
                      (opt_.lookup && opt_.speculative ? "running with prompt lookup" : "running plain decoding"));
       return true;
     }
@@ -1311,8 +1314,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       const bool longer = opt_.max_ctx > longest;
       drafted.push_back(
           {opt_.drafter, opt_.max_ctx, cur_dw, load_adjustments_, vdev, opt_.vision_device, ple_placement});
-      const bool gpu_cut =
-          opt_.max_ctx < asked_ctx && budget_.ctx_limit == plan::CtxLimit::kGpu && opt_.kv_gpu < 0;
+      // --kv-gpu caps the GPU's part only where the K/V past it went to host memory (else all of it is there).
+      const bool gpu_cut = opt_.max_ctx < asked_ctx && budget_.ctx_limit == plan::CtxLimit::kGpu &&
+                           (opt_.kv_gpu < 0 || budget_.layout.device_positions >= opt_.max_ctx);
       const bool last = !gpu_cut || next_drafter == later_drafters.size();
       if (!(last && longer)) {
         tear_down();
@@ -1321,7 +1325,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       }
       settled = true;
     }
-    if (ok && recommended && opt_.drafter != first_drafter && opt_.drafter != "none") {
+    if (ok && a_list && opt_.drafter != first_drafter && opt_.drafter != "none") {
       std::string others;
       for (const Drafted& d : drafted)
         if (d.drafter != opt_.drafter)

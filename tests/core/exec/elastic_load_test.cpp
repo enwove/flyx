@@ -1232,12 +1232,12 @@ int main(int argc, char** argv) {
     const Loaded named = load(512ull << 20, 0, "dflash2");
     check(named.drafter == "dflash2" && named.ctx < 8192 && named.opens == 1,
           "a drafter named: no other is tried, its context shorter");
-    // --kv-gpu naming the GPU's part (the K/V past it in host memory): any drafter's context would be cut alike, so
-    // the first is kept, one load.
-    const Loaded host = load(512ull << 20, 0, "", 64ll << 20, "", 1024);
-    check(host.drafter == "dflash2" && host.opens == 1,
-          "--kv-gpu: the first drafter, one load (" + host.drafter + ", " +
-              std::to_string(host.ctx) + ", " + std::to_string(host.opens) + " opens)");
+    // --kv-gpu given, but the K/V past it placed on the GPU too (the test backend keeps it there): the GPU is what
+    // cut the context, so the next drafter is tried as without --kv-gpu.
+    const Loaded capped = load(512ull << 20, 0, "", 1ll << 30, "", 1024);
+    check(capped.drafter == "mtp" && capped.ctx == 8192 && capped.opens == 2,
+          "--kv-gpu with all the K/V on the GPU: the next drafter, the longest context (" + capped.drafter + ", " +
+              std::to_string(capped.ctx) + ", " + std::to_string(capped.opens) + " opens)");
     reset_hooks();
     g_oom_any_drafter = true;
     {
@@ -1250,6 +1250,24 @@ int main(int argc, char** argv) {
       check(ok && std::string(e.drafter()) == "none" && !e.load_adjustments().empty() &&
                 e.load_adjustments().back().kind == "drafter" && e.load_adjustments().back().to == "none",
             "no recommended drafter loading: none drafts, reported as an adjustment: " + why);
+    }
+    // ... and plain decoding then needing shorter prefill passes: the load shortens them, as for a file recommending
+    // none (none is the load's choice, not the caller's).
+    reset_hooks();
+    g_oom_any_drafter = true;
+    g_total_vram = 24ull << 30;
+    g_free_vram = 20ull << 30;
+    g_refusal = Refusal::size;
+    g_size_max_rows = kElasticMinPrefill;
+    {
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      Engine e;
+      std::string why;
+      const bool ok = e.load(packed, eo, &why);
+      check(ok && std::string(e.drafter()) == "none" && e.prefill_chunk() == kElasticMinPrefill,
+            "no recommended drafter loading, plain decoding's prefill passes shortened (" +
+                std::to_string(ok ? e.prefill_chunk() : 0) + " rows): " + why);
     }
     // A file packed elsewhere whose first recommended drafter it has not: passed over for the next.
     const std::string unopened = packed + ".eagle4.flyx";
