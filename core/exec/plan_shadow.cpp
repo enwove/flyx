@@ -473,7 +473,7 @@ std::string plan_record_text(const PlanRecord& r) {
   return s;
 }
 
-std::string plan_record_json(const PlanRecord& r) {
+std::string plan_record_json(const PlanRecord& r, bool compact) {
   nlohmann::ordered_json j;
   if (!r.present) return "null";
   j["epoch"] = r.epoch;
@@ -519,8 +519,32 @@ std::string plan_record_json(const PlanRecord& r) {
     pp.push_back({{"path", plan::cold_path_name(p.path)}, {"order", p.order}, {"rows", p.rows},
                   {"prompt_ms", p.prompt_ms}, {"memory_bytes", p.memory_bytes}, {"fits", p.fits}});
   j["prompt_plans"] = pp;
-  j["matched"] = list(r.matched);
-  if (!r.at_start.empty()) j["at_start"] = list(r.at_start);
+  if (compact) {
+    // The incumbent, the pick, and each decode path's fastest feasible candidate.
+    std::vector<plan::Forecast> some;
+    auto add = [&](int i) {
+      if (i >= 0 && size_t(i) < r.matched.size() &&
+          std::find_if(some.begin(), some.end(), [&](const plan::Forecast& f) { return f.plan == r.matched[size_t(i)].plan; }) ==
+              some.end())
+        some.push_back(r.matched[size_t(i)]);
+    };
+    add(r.incumbent);
+    add(r.choice);
+    for (int path : {int(plan::kMapped), int(plan::kHybrid), int(plan::kCpuPath)}) {
+      int best = -1;
+      for (size_t i = 0; i < r.matched.size(); ++i)
+        if (r.matched[i].feasible && r.matched[i].plan.decode_path == path &&
+            (best < 0 || r.matched[i].whole_ms < r.matched[size_t(best)].whole_ms))
+          best = int(i);
+      add(best);
+    }
+    j.erase("inputs");
+    j["matched"] = list(some);
+    j["candidates"] = r.matched.size();
+  } else {
+    j["matched"] = list(r.matched);
+    if (!r.at_start.empty()) j["at_start"] = list(r.at_start);
+  }
   return j.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
 }
 

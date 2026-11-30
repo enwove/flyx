@@ -114,6 +114,8 @@ class PlanShadow {
 
 // One line of a record for the verbose log; its JSON for telemetry and bench records.
 std::string plan_record_text(const PlanRecord& r);
-std::string plan_record_json(const PlanRecord& r);
+// compact: the plan that ran, the pick and the fastest feasible candidate of each decode path (for telemetry polls),
+// instead of every candidate (bench records).
+std::string plan_record_json(const PlanRecord& r, bool compact = false);
 
 }  // namespace flyx
