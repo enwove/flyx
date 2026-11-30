@@ -179,6 +179,17 @@ bool PlanShadow::init(const LoadState& s) {
   // cold-expert path, never D, S or the hosted copies (the Multi-GPU review's first guardrail).
   const plan::Budget& b = *s.budget;
   const uint64_t workspace = b.workspace.bytes();
+  workspace_ = workspace;
+  chunk_ = s.prefill_chunk;
+  {  // a prompt row's MoE buffers for every pair: gate and up's outputs (or down's), the activations, the routes
+    const flyx_model_desc& d = s.model->desc();
+    for (int i = 0; i < d.n_blocks; ++i)
+      if (d.blocks[i].kind == FLYX_BLOCK_MOE) {
+        const flyx_moe_block& f = d.blocks[i].moe;
+        moe_row_bytes_ = std::max(moe_row_bytes_, 4.0 * f.top_k * (std::max(2.0 * f.inter, double(f.hidden)) + f.inter) +
+                                                      8.0 * f.top_k + 8.0 * f.hidden);
+      }
+  }
   struct Key {
     int path;
     bool freed;
@@ -274,6 +285,27 @@ plan::RequestShape PlanShadow::shape_of(int prompt_start, int prompt_rows, int o
   return r;
 }
 
+double PlanShadow::lendable(const plan::Layout& l, int reach) const {
+  // The device bytes this request leaves unwritten: exact positions on the device past its reach, and the device's
+  // low-bit copies past it.
+  const plan::Shape& sh = in_.shape;
+  const double exact = double(std::max(0, l.device_positions - reach)) * sh.states * sh.kv_bytes;
+  const double copies = double(std::max(0, l.copies - l.hosted)) * sh.copy_bytes * std::max(0, l.ctx - reach);
+  return exact + copies;
+}
+
+std::vector<plan::Layout> PlanShadow::request_layouts(int prompt_start, int prompt_rows, int outputs) const {
+  std::vector<plan::Layout> ls = layouts_;
+  const int reach = prompt_start + prompt_rows + std::max(0, outputs);
+  for (size_t i = 0; i < candidates_.size(); ++i) {
+    const plan::Candidate& c = candidates_[i];
+    if (!c.lent_scratch || !ls[i].fits) continue;
+    const double need = double(workspace_) * (double(c.pass_rows) / std::max(1, chunk_) - 1.0);
+    if (lendable(ls[i], reach) < need) ls[i].fits = false;
+  }
+  return ls;
+}
+
 PlanShadow::Begin PlanShadow::begin(const flyx_backend_api* api, flyx_bmodel* bm, int prompt_start, int prompt_rows,
                                     int outputs) {
   Begin b;
@@ -284,7 +316,8 @@ PlanShadow::Begin PlanShadow::begin(const flyx_backend_api* api, flyx_bmodel* bm
     // The forecast this request starts with: the last request's basis, this request's prompt and outputs (the
     // outputs as asked, else as the last requests had them).
     const int expected = outputs > 0 ? outputs : int(std::lround(outputs_ewma_));
-    b.at_start = plan::forecast(in_, basis_, shape_of(prompt_start, prompt_rows, expected), candidates_, layouts_);
+    b.at_start = plan::forecast(in_, basis_, shape_of(prompt_start, prompt_rows, expected), candidates_,
+                                request_layouts(prompt_start, prompt_rows, expected));
     b.choice_at_start = plan::choose(&b.at_start, incumbent_);
   }
   return b;
@@ -350,7 +383,41 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
     tokens_per_round_ = o.tokens_per_round;
     r.gpu_ms = plan::gpu_ms_of(in_, o, layouts_[size_t(incumbent_)]);
     // The matched forecast: this request's own prompt and outputs, every candidate from what this request measured.
-    r.matched = plan::forecast(in_, o, shape_of(prompt_start, prompt_rows, new_tokens), candidates_, layouts_);
+    r.matched = plan::forecast(in_, o, shape_of(prompt_start, prompt_rows, new_tokens), candidates_,
+                               request_layouts(prompt_start, prompt_rows, new_tokens));
+    // The prompt's other orders on each path.
+    const int reach = prompt_start + prompt_rows + new_tokens;
+    for (int path : {int(plan::kMapped), int(plan::kCpuPath)}) {
+      for (int rows : {chunk_, 2048, 4096}) {
+        if (rows < chunk_ || (rows == chunk_ && rows != in_.loaded_pass_rows)) continue;
+        PlanRecord::PromptPlan p;
+        p.path = path;
+        p.rows = rows;
+        p.order = "passes";
+        p.prompt_ms = plan::prompt_ms(in_, o, path, rows, prompt_start, prompt_rows);
+        p.memory_bytes = double(workspace_) * (double(rows) / std::max(1, chunk_) - 1.0);
+        p.fits = true;
+        r.prompt_plans.push_back(p);
+        if (rows > chunk_) {
+          p.order = "lent";
+          p.fits = lendable(layouts_[size_t(incumbent_)], reach) >= p.memory_bytes;
+          r.prompt_plans.push_back(p);
+        }
+      }
+      // Layer-major: every pass's cold-bank reads but one gone (its per-pass fixed cost and its path's extra), for
+      // the whole prompt's MoE buffers.
+      PlanRecord::PromptPlan p;
+      p.path = path;
+      p.rows = prompt_rows;
+      p.order = "layer_major";
+      const int passes_now = (prompt_rows + chunk_ - 1) / std::max(1, chunk_);
+      const double per_pass = in_.calib.pass_fixed_ms + in_.calib.pass_ms[path];
+      p.prompt_ms = std::max(0.0, plan::prompt_ms(in_, o, path, chunk_, prompt_start, prompt_rows) -
+                                      std::max(0, passes_now - 1) * per_pass);
+      p.memory_bytes = moe_row_bytes_ * prompt_rows;
+      p.fits = lendable(layouts_[size_t(incumbent_)], reach) + double(workspace_) >= p.memory_bytes;
+      r.prompt_plans.push_back(p);
+    }
     r.choice = plan::choose(&r.matched, incumbent_);
     if (r.choice >= 0) r.chosen = plan::candidate_name(r.matched[size_t(r.choice)].plan);
     // The drafter-free decision, as a diagnostic.
@@ -443,6 +510,11 @@ std::string plan_record_json(const PlanRecord& r) {
                         {"pool_start_s", f.pool_start_seconds},      {"exchanges", f.exchanges},
                         {"exchange_s", f.exchange_seconds},          {"redistributed_pages", f.redistributed_pages},
                         {"redistribute_s", f.redistribute_seconds}};
+  nlohmann::ordered_json pp = nlohmann::ordered_json::array();
+  for (const auto& p : r.prompt_plans)
+    pp.push_back({{"path", plan::cold_path_name(p.path)}, {"order", p.order}, {"rows", p.rows},
+                  {"prompt_ms", p.prompt_ms}, {"memory_bytes", p.memory_bytes}, {"fits", p.fits}});
+  j["prompt_plans"] = pp;
   j["matched"] = list(r.matched);
   if (!r.at_start.empty()) j["at_start"] = list(r.at_start);
   return j.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);

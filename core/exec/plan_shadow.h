@@ -36,6 +36,16 @@ struct PlanRecord {
   double bus_cold = -1, bus_scan = -1, bus_exact = -1;
   std::vector<plan::Forecast> matched;   // every candidate, predicted from this request's measurements
   std::vector<plan::Forecast> at_start;  // ... from the basis it started with (empty for a process's first request)
+  // The prompt's other execution orders, priced (not candidates: nothing runs them yet): passes of other rows on each
+  // path, static (the load's workspace grown) or lent (scratch from the unwritten reservation for the prompt), and
+  // layer-major MoE (attention in passes, each layer's MoE once over the whole prompt: its cold banks read once).
+  struct PromptPlan {
+    int path = 0, rows = 0;
+    std::string order;  // "passes", "lent", "layer_major"
+    double prompt_ms = 0, memory_bytes = 0;
+    bool fits = false;
+  };
+  std::vector<PromptPlan> prompt_plans;
   int incumbent = -1, choice = -1, choice_at_start = -1;
   // The model's inputs (shape, rates, the loaded choice, the calibration, the machine): what replays the forecasts.
   plan::ChooserInputs inputs;
@@ -82,6 +92,12 @@ class PlanShadow {
 
  private:
   plan::RequestShape shape_of(int prompt_start, int prompt_rows, int outputs) const;
+  // The layouts for one request: a lent wider pass fits only where its request leaves the scratch unwritten.
+  std::vector<plan::Layout> request_layouts(int prompt_start, int prompt_rows, int outputs) const;
+  double lendable(const plan::Layout& l, int reach) const;
+  uint64_t workspace_ = 0;
+  int chunk_ = 1024;
+  double moe_row_bytes_ = 0;  // a prompt row's MoE buffers (layer-major's scratch)
   bool active_ = false;
   plan::ChooserInputs in_;
   std::vector<plan::Candidate> candidates_;
