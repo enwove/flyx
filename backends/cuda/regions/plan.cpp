@@ -451,8 +451,8 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
 }
 
 // A layer-major pass's MoE node (LayerMajor): its offloaded cold experts staged once for all of its sub-passes (the
-// mapped path's prompt slots, the CPU path's layer slots) and released after the last; the sub-passes' calls read
-// them where they are.
+// mapped path's prompt slots, the CPU path's layer slots), from before the nodes ahead of it (forward_layer_major),
+// and released after the last; the sub-passes' calls read them where they are.
 class ExpertNodeHold {
  public:
   ExpertNodeHold(const Pass& first, const flyx_node& n, const Block* b) {
@@ -586,6 +586,17 @@ void forward_layer_major(const Pass& ps) {
   s->position = pos0;
   s->P = P0;
   s->stage_begin(std::move(staged), st);
+  // A MoE node's cold experts start their copies as soon as the MoE node before it let their slots go (after its last
+  // sub-pass's use of each), beside the nodes between them: the attention over every sub-pass.
+  auto moe_at = [&](size_t from) {
+    for (size_t k = from; k < nodes; ++k)
+      if (ps.p->nodes[k].kind == FLYX_NODE_RUN && ps.p->block[k] && std::holds_alternative<MoeBlock>(*ps.p->block[k]))
+        return k;
+    return nodes;
+  };
+  size_t held = moe_at(0);
+  std::unique_ptr<ExpertNodeHold> hold;
+  if (held < nodes) hold = std::make_unique<ExpertNodeHold>(sub.front(), ps.p->nodes[held], ps.p->block[held]);
   for (size_t i = 0; i < nodes; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
@@ -596,7 +607,6 @@ void forward_layer_major(const Pass& ps) {
     const bool last_only = nd.kind == FLYX_NODE_RUN && blk && nd.arg0 && std::holds_alternative<HeadBlock>(*blk);
     const int flushed_kv = pageable ? kv_of(i) : -1;
     auto run_subs = [&] {
-      ExpertNodeHold hold(sub.front(), nd, blk);
       for (int j = last_only ? subs - 1 : 0; j < subs; ++j) {
         at(j);
         Pass& cur = sub[size_t(j)];
@@ -615,6 +625,11 @@ void forward_layer_major(const Pass& ps) {
     }
     s->position = pos0;
     s->P = P0;
+    if (i == held) {
+      hold.reset();
+      held = moe_at(i + 1);
+      if (held < nodes) hold = std::make_unique<ExpertNodeHold>(sub.front(), ps.p->nodes[held], ps.p->block[held]);
+    }
     if (prof) CK(cudaEventRecord(s->prof_ev[i + 1], s->st));
   }
   bool expert_work = false;
