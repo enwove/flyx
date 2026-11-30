@@ -135,7 +135,7 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   s->pairs_cap = pairs_values(rows, k_max);
   s->pairs = ca.take<uint16_t>(s->pairs_cap, 256);
   s->q8_sums = ca.take<float>(size_t(k_max), 16);  // a round's: 16 rows, K / 16 each
-  // a round's SwiGLU in 8 bits, beside the gate|up GEMM's input (Launch::glu)
+  // a round's GLU in 8 bits, beside the gate|up GEMM's input (Launch::glu)
   s->q8_glu_scale = ca.take<float>(size_t(16) * k_max / 32, 256);
   s->q8_glu_sums = ca.take<float>(size_t(k_max), 256);
   s->q8_glu = ca.take<int8_t>(size_t(16) * k_max, 256);

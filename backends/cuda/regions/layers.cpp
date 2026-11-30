@@ -1271,7 +1271,7 @@ void per_layer_input_layer(const Pass& ps, const PerLayerInputBlock& q) {
 
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   const RowView& rv = ps.v;
-  if (residual16(ps)) {  // norm from the bf16 rows, SwiGLU in the gate|up GEMM, the down GEMM added to them
+  if (residual16(ps)) {  // norm from the bf16 rows, the GLU in the gate|up GEMM, the down GEMM added to them
     const int H = f.hidden, I = f.inter, R = ps.rows;
     if (!fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
     rmsnorm_split(x16_of(rv), H, f.norm.w, f.norm.offset, f.norm.eps, R, H, rv.L, f.w_gu.q8_inputs());
@@ -1678,7 +1678,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                          a.w_k.q8_inputs() && a.w_v.q8_inputs() &&
                          !kv_shares_q && L.side && L.side->st && ko.side_stream && !q_normed;
   if (kv_beside) {
-    // The side's 8-bit rows in the SwiGLU's buffers (Launch::glu), which no attention block uses: the q path's
+    // The side's 8-bit rows in the GLU's buffers (Launch::glu), which no attention block uses: the q path's
     // rows stay in q8 while the K and V norms write theirs.
     Scratch side_scr = side_scratch(*L.scratch);
     side_scr.q8 = side_scr.q8_glu;

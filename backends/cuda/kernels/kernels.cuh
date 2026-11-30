@@ -125,7 +125,7 @@ struct KernelOptions {
   bool gdn_round = true;      // a GDN layer's round in one kernel (up to 4 rows)
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
                               // (gemm_blocks_staged_runs)
-  bool round_glu = true;      // a round's SwiGLU in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
+  bool round_glu = true;      // a round's GLU, act(gate) up, in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
   int moe_tc = -1;            // measurement: bf16 experts' prefill GEMMs on this of kMoeBf16PassConfigs (kTcConfigs
                               // numbers; -1: moe_bf16_pass's default, the GPU table's: gemm_tuning_moe_bf16_k64)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
@@ -252,7 +252,7 @@ struct Scratch {
   size_t side_parts_cap = 0;
   int* side_count = nullptr;
   size_t side_count_cap = 0;
-  // A round's SwiGLU written by its gate|up GEMM (Launch::glu): 8-bit rows laid out as a round's q8 (q8_round_cap
+  // A round's GLU written by its gate|up GEMM (Launch::glu): 8-bit rows laid out as a round's q8 (q8_round_cap
   // values, their scales and sums), which the down GEMM reads (glu_inputs) while q8 is still the gate|up GEMM's input.
   int8_t* q8_glu = nullptr;
   float* q8_glu_scale = nullptr;
@@ -302,7 +302,7 @@ struct SideStream {
 constexpr int kSideColumns = 2048;
 // Where a launch runs and what it may use: stream, scratch (only launchers
 // that stage GEMM inputs need it), options (null: the defaults); glu: a round's
-// gate|up GEMM on block weights that also writes the SwiGLU (only where
+// gate|up GEMM on block weights that also writes the GLU (only where
 // gemm_blocks_round_glu_takes says it can); side: a stream to fork onto (none: null).
 struct Launch {
   cudaStream_t st = nullptr;
@@ -320,7 +320,7 @@ struct Launch {
 };
 // The launch's options (the defaults when it has none).
 const KernelOptions& opts(const Launch& L);
-// The scratch whose 8-bit rows are the SwiGLU a gate|up GEMM left (Launch::glu): the down GEMM's input.
+// The scratch whose 8-bit rows are the GLU a gate|up GEMM left (Launch::glu): the down GEMM's input.
 Scratch glu_inputs(const Scratch& s);
 // The scratch of a launch on the side stream: the same rows, the split kernel's sums and counters of its own.
 Scratch side_scratch(const Scratch& s);
@@ -593,9 +593,9 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
 // either way.  bias: the stack's columns' (or null), as gemm_blocks_staged adds it.
 void gemm_blocks_staged_runs(const BlockMat* W, int n, int K, float* y, int ldy, int rows, bool accumulate,
                              const Launch& L, const float* bias = nullptr);
-// Whether a round of `rows` rows on a gate|up stack (runs W[0..n-1], 2 I columns) writes its SwiGLU as well
+// Whether a round of `rows` rows on a gate|up stack (runs W[0..n-1], 2 I columns) writes its GLU as well
 // (Launch::glu): one row (decoding), 8-bit inputs, every run in a launch of its own whose rules run it on the dp4a
-// kernel in a configuration compiled with a SwiGLU (one part of the rows, at most kRoundGluRows of them, not in
+// kernel in a configuration compiled with the GLU (one part of the rows, at most kRoundGluRows of them, not in
 // windows), where a block takes a group of 32 outputs' columns at a time.  KernelOptions::round_glu.
 bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, const Launch& L);
 // Benchmarks and tests: one of the compiled 1..16-row configurations

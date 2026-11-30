@@ -764,7 +764,7 @@ void gemm_glu_staged(const bf16* W, const uint8_t* Q, const uint8_t* S, const fl
                  I, M);
     std::abort();
   }
-  check_fits(size_t(M) * I, sc.glu_cap, "a SwiGLU GEMM");
+  check_fits(size_t(M) * I, sc.glu_cap, "a GLU GEMM");
   // NVFP4 inputs: the activated rows in bf16 with each row's largest |value|, which the down projection rounds from.
   sc.glu_w4a4 = prefill_rows_bf16(L, Q, K);
   if (sc.glu_w4a4) return w4a4_rows(sc.af32, K, Q, S, RS, 2 * I, K, nullptr, 0, M, false, L, true);

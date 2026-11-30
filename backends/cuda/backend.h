@@ -82,7 +82,7 @@ inline void destroy_side(SideStream& s) {
 //   fusion=0              the generic implementation of every region, no fused overrides
 //   gdn_round=0           a GDN layer's round as four kernels, not one
 //   stacks=0              every run of one block type in a stack its own round launch (gemm_blocks_staged_runs)
-//   round_glu=0           a round's SwiGLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
+//   round_glu=0           a round's GLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
 //   lora_lanes=1|2|4|8    measurement: an adapter's second product with that many lanes an output (or the most below
 //                         it its rank divides into), not lora_lanes' choice; other bits
@@ -247,7 +247,7 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
                    const float* bias = nullptr);
 // Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
-// A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
+// A prefill MLP (rows > 16): gate|up with the GLU, act(g) u, in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L);
 void gemm_on_glu(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);

@@ -195,7 +195,7 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 | `fusion` | `0` \| `1` | `1` | Enable fused region overrides (`0` = generic ops only). |
 | `gdn_round` | `0` \| `1` | `1` | Fused 1-kernel GDN round path for ≤ 4 rows. |
 | `stacks` | `0` \| `1` | `1` | Combine adjacent mixed-type projection runs in one round launch. |
-| `round_glu` | `0` \| `1` | `1` | Fuse SwiGLU into dp4a gate\|up GEMM on GGUF rounds. |
+| `round_glu` | `0` \| `1` | `1` | Fuse the GLU, act(gate) up (SwiGLU, or Gemma 4's GELU), into the dp4a gate\|up GEMM on GGUF rounds. |
 | `side_stream` | `0` \| `1` | `1` | Run narrow stack GEMMs concurrently on a side stream. |
 | `lora_lanes` | `0` \| `1` \| `2` \| `4` \| `8` | `0` | Measurement: a LoRA adapter's second product with this many lanes an output (`0`: by its rank). Other bits than the default. |
 | `lora_glu` | `0` \| `1` | `1` | The SwiGLU takes gate's and up's LoRA products for ranks of one lane (`0`: in their own launch). |

@@ -477,7 +477,7 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
   const BlockOps& ops = ops_of(W.dtype, "a GEMM");
   const int tuning = opts(L).tuning;
   if (L.glu && (rows > 16 || !W.q8 || bias)) {  // gemm_blocks_round_glu_takes said so
-    std::fprintf(stderr, "flyx-cuda: a SwiGLU in a GEMM that is not a round's in 8 bits, or with a bias\n");
+    std::fprintf(stderr, "flyx-cuda: a GLU in a GEMM that is not a round's in 8 bits, or with a bias\n");
     std::abort();
   }
   if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(W, K, rows))

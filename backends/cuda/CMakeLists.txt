@@ -24,7 +24,7 @@ add_custom_target(flyx_gemm_tables DEPENDS ${FLYX_GEMM_TABLES})
 # block weights compile as one unit per group of block types (gemm_blocks_<group>.cu, side by side: as one they
 # took 100 s of a build's 99) and one for their staging and API (gemm_blocks.cu); so do their rounds in 8 bits
 # (gemm_blocks_round_<group>.cu: every configuration the variants compile, for every type, alone and before a run in
-# Q8_0; gemm_blocks_round.cu), and the dp4a kernel's SwiGLU variant for every type (gemm_blocks_round_glu.cu).
+# Q8_0; gemm_blocks_round.cu), and the dp4a kernel's GLU variant for every type (gemm_blocks_round_glu.cu).
 # Non-FP8 heavy kernel units (GGML block GEMMs, strata attention, GDN): they use no sm_86-only instructions, so when
 # sm_80 is built its cubin runs on sm_86 via CUDA minor-version binary compatibility.  sm_89 keeps its own: the
 # prefill GEMM in 8 bits converts its sums exactly from zero there (kMagic's note), 5% faster prefill on an L4 and an

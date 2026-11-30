@@ -761,12 +761,12 @@ void test_blocks_round_stacks() {
   CK(cudaFree(dy));
 }
 
-// A round's SwiGLU in its gate|up GEMM (Launch::glu): the 8-bit rows swiglu_split leaves, bit for bit (integers,
-// scales, sums), and the gate|up rows as without it, from every dp4a configuration compiled with a SwiGLU that holds
+// A round's GLU in its gate|up GEMM (Launch::glu): the 8-bit rows swiglu_split leaves, bit for bit (integers,
+// scales, sums), and the gate|up rows as without it, from every dp4a configuration compiled with the GLU that holds
 // the round's rows, the gate and up of one type (one run, one launch) or of two (a launch each); and as the engine
 // runs it where gemm_blocks_round_glu_takes says it can.
 void test_blocks_round_glu() {
-  std::printf("GGML block weights, a round's SwiGLU in its gate|up GEMM\n");
+  std::printf("GGML block weights, a round's GLU in its gate|up GEMM\n");
   seed("blocks round glu");
   const int K = 4 * 256, I = 2560, ld = 2 * I + 64;  // I over 2048: the up run is never stacked after the gate's
   const Scratch& sc = *TL.scratch;
