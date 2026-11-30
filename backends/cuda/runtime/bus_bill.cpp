@@ -234,21 +234,27 @@ void BusBill::publish(bool verbose) {
   std::lock_guard lock(requests_mu);
   bill_.shared_device = generation_ != overlap;
   bill_.counters_valid = valid_;
-  // A sparsely sampled round is useful for the relative contributions of its regions. Its
-  // absolute size changes with routing and width. Calibrate each direction on interleaved
-  // completion windows. Neither the full decode total nor its held-out half enters the estimate.
-  uint64_t rx = 0, tx = 0;
-  for (int i = 0; i < FLYX_BUS_CLASSES; ++i) if (i != FLYX_BUS_MAINTENANCE) {
-    rx += bill_.classes[i].rx_bytes;
-    tx += bill_.classes[i].tx_bytes;
-  }
+  // Expert route counts vary even at fixed width. Preserve the measured bytes of the scans and
+  // staged layers, then estimate routed traffic from the reference windows' remaining bytes.
+  // If there was no routed traffic, or the samples exceed the physical total, use proportions.
   const bool qualified = bill_.counters_valid && !bill_.shared_device && bill_.reference_rounds && bill_.samples;
-  for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
-    const auto& v = bill_.classes[i];
-    const bool decode = i != FLYX_BUS_MAINTENANCE && qualified;
-    bill_.estimated_rx_per_round[i] = decode && rx ? double(v.rx_bytes) / rx * bill_.reference.rx_bytes / bill_.reference_rounds : -1;
-    bill_.estimated_tx_per_round[i] = decode && tx ? double(v.tx_bytes) / tx * bill_.reference.tx_bytes / bill_.reference_rounds : -1;
-  }
+  auto estimate = [&](uint64_t flyx_bus_interval::*bytes, double* result) {
+    double sampled = 0;
+    for (int i = 0; i < FLYX_BUS_CLASSES; ++i)
+      if (i != FLYX_BUS_MAINTENANCE) sampled += double(bill_.classes[i].*bytes);
+    const double routed = double(bill_.classes[FLYX_BUS_COLD_EXPERTS].*bytes);
+    const double reference = qualified ? double(bill_.reference.*bytes) / bill_.reference_rounds : 0;
+    const double stable = bill_.samples ? (sampled - routed) / bill_.samples : 0;
+    for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
+      const double observed = double(bill_.classes[i].*bytes);
+      if (i == FLYX_BUS_MAINTENANCE || !qualified || sampled == 0) result[i] = -1;
+      else if (!routed || stable > reference) result[i] = observed / sampled * reference;
+      else if (i == FLYX_BUS_COLD_EXPERTS) result[i] = reference - stable;
+      else result[i] = observed / bill_.samples;
+    }
+  };
+  estimate(&flyx_bus_interval::rx_bytes, bill_.estimated_rx_per_round);
+  estimate(&flyx_bus_interval::tx_bytes, bill_.estimated_tx_per_round);
   latest = bill_;
   latest_owner = owner_;
   if (!verbose) return;
