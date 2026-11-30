@@ -473,7 +473,9 @@ typedef struct {
   int32_t hidden, inter;
   flyx_norm norm;
   int32_t gate, up, down;
-  flyx_lora lora[3];                   /* ABI 43: on gate, up and down, as an attention block's */
+  flyx_lora lora[3];                   /* ABI 43: on gate, up and down, as an attention block's, of a plain block alone
+                                        * (SwiGLU, none of the ABI 63 stages below: the backends refuse adapters beside
+                                        * another activation, a post norm, an out scale or a per-layer stage) */
   /* ABI 63 (Gemma 4): act, a flyx_moe_act: FLYX_MOE_SWIGLU (silu(gate) * up) or FLYX_MOE_GELU_TANH (gelu_tanh(gate)
    * * up, Gemma's gelu_pytorch_tanh); the backends refuse the others here, whose parameters an MoE block holds;
    * has_post_norm 1: x += post_norm(down(...)) instead of x += down(...); has_out_scale 1: then x *= out_scale ([1],
@@ -894,7 +896,7 @@ typedef struct {
    * it still normalizes), times router_in [H] (-1: none) and router_mul (0: 1), not the experts' normed rows;
    * has_expert_scale 1: the routed weights times expert_scale [E] after their normalization; has_mlp 1: the MLP
    * block `mlp` (FLYX_BLOCK_MLP of this block's width: its own norm before it, its post_norm after, which it must
-   * have, and neither an out_scale nor a per-layer stage, which the backends refuse there) runs beside the experts
+   * have, and no out_scale, per-layer stage or adapters, which the backends refuse there) runs beside the experts
    * on the same rows, its output added to theirs; has_post_norm 1: the experts' output normed (post_norm) before
    * that sum; has_out_norm 1: x = (x + out_norm(the sum)) * out_scale ([1], -1: 1) in place of x += it.  The CUDA
    * backend takes has_mlp, has_post_norm and has_out_norm together, on a block without a ShortConv, depth-residual

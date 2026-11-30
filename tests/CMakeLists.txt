@@ -21,6 +21,8 @@
 #   backends/cuda/       every CUDA kernel vs the float64 ops (ops/); a DFlash2 drafter's context ring (its slots,
 #                        the positions it still holds for rewinds, restores and snapshots); the rings checkpoints
 #                        copy (sliding-window layers', the MTP layer's: their slots, what they hold for rewinds)
+#   backends/cpu_ref/    the MLP blocks the float64 backend refuses at open, as the CUDA bind does; a session's
+#                        allocation failed back to its caller
 #   e2e/                 the whole engine vs the Python reference (golden; make_tiny.py builds the tiny
 #                        models and their golden outputs), and a real model vs transformers; a drafter on a
 #                        prompt set vs plain decoding and bifill-dv's references (check_dv.py: its counting and
@@ -241,6 +243,9 @@ flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
 flyx_add_unit_test(packed_rows_test backends/common/packed_rows_test.cpp)
 add_test(NAME packed_rows COMMAND packed_rows_test)
+flyx_add_unit_test(cpu_ref_open_test backends/cpu_ref/open_test.cpp)
+add_dependencies(cpu_ref_open_test flyx-cpu_ref)
+add_test(NAME cpu_ref_open COMMAND cpu_ref_open_test)
 flyx_add_unit_test(qwen4exp_e2e_test e2e/qwen4exp_test.cpp)
 add_dependencies(qwen4exp_e2e_test flyx-cpu_ref)
 set(qwen4exp_assets ${CMAKE_BINARY_DIR}/qwen4exp)

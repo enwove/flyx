@@ -163,6 +163,12 @@ bool any_adapter(const flyx_lora* l, int n) {
   return false;
 }
 
+// An MLP block's SwiGLU added as it is (the CUDA backend's MlpBlock::plain): no other activation, no norm after down,
+// no layer scalar, no per-layer stage.
+bool mlp_plain(const flyx_mlp_block& f) {
+  return f.act == FLYX_MOE_SWIGLU && !f.has_post_norm && !f.has_out_scale && !f.has_per_layer;
+}
+
 void norm(const RefModel* M, const flyx_norm& n, const double* x, int len, double* y) {
   if (n.w < 0) {
     if (x != y) std::copy_n(x, len, y);
@@ -2490,6 +2496,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // a layer scalar and a per-layer stage come with the norm after down (backend_abi.h), as in every Gemma MLP
       if (k == FLYX_BLOCK_MLP && (b.mlp.has_out_scale || b.mlp.has_per_layer) && !b.mlp.has_post_norm)
         throw std::runtime_error("an MLP block's layer scalar or per-layer stage without its norm after down");
+      // adapters on a plain MLP alone (backend_abi.h), as the CUDA bind takes them: never on Gemma's, nor on the MLP
+      // beside an MoE block's experts (normed after down)
+      if (k == FLYX_BLOCK_MLP && !mlp_plain(b.mlp) && any_adapter(b.mlp.lora, 3))
+        throw std::runtime_error("adapters on an MLP block of another activation, a post-norm or an out scale");
       // a weightless router norm (w -1) still normalizes, without an offset (backend_abi.h), as the CUDA bind takes it
       if (k == FLYX_BLOCK_MOE && b.moe.has_router_norm && b.moe.router_norm.w < 0 && b.moe.router_norm.offset != 0.0)
         throw std::runtime_error("an MoE block's weightless router norm with an offset");
@@ -2655,9 +2665,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           ok = m->a4.count(m->w(b.gdn.out)) > 0 && !any_adapter(b.gdn.lora, FLYX_GDN_LINS);
         else if (b.kind == FLYX_BLOCK_ATTN)
           ok = m->a4.count(m->w(b.attn.o)) > 0 && !any_adapter(b.attn.lora, 4) && !b.attn.has_post_norm;
-        else if (b.kind == FLYX_BLOCK_MLP)  // SwiGLU added as it is (MlpBlock::plain)
-          ok = m->a4.count(m->w(b.mlp.down)) > 0 && !any_adapter(b.mlp.lora, 3) && b.mlp.act == FLYX_MOE_SWIGLU &&
-               !b.mlp.has_post_norm && !b.mlp.has_out_scale && !b.mlp.has_per_layer;
+        else if (b.kind == FLYX_BLOCK_MLP)
+          ok = m->a4.count(m->w(b.mlp.down)) > 0 && !any_adapter(b.mlp.lora, 3) && mlp_plain(b.mlp);
         else if (b.kind == FLYX_BLOCK_REL_ATTN || b.kind == FLYX_BLOCK_MOE) ok = false;
       }
       m->res16 = ok;
