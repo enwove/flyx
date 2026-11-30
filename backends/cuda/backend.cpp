@@ -320,6 +320,7 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("expert_hybrid_wait_us", &BackendOptions::expert_hybrid_wait_us),
       flag_opt("expert_gather", &BackendOptions::expert_gather),
       flag_opt("expert_overlap", &BackendOptions::expert_overlap),
+      flag_opt("expert_split_strict", &BackendOptions::expert_split_strict),
       {"expert_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;

@@ -2248,6 +2248,35 @@ int main(int argc, char** argv) {
           }
         check(round_logits(path, "head_cert=0," + before, prompt, 4) != round_logits(path, "head_cert=0,", prompt, 4),
               "inkling2 NVFP4 decode defaults: q8x's logits are not the tensor cores' on the NVFP4 expert file");
+        // Under q8x no split moves the tokens, so the CPU path's split is free beside a drafter: the load estimate
+        // reports no split-dependent experts (cpu_experts 0; 1 with expert_split_strict=1, the report before q8x, and
+        // under the options before q8x), and DSpark at two resident experts gives plain decoding's tokens at four and
+        // with every expert on the GPU.
+        {
+          const std::string cpu = "head_cert=0,expert_path=cpu,gpu_experts=2,";
+          auto e = load_engine(path.string(), "cuda", {.backend_opts = cpu});
+          for (const auto& [opts, want] : {std::pair{cpu, 0}, std::pair{cpu + "expert_split_strict=1", 1},
+                                           std::pair{cpu + before, 1}}) {
+            flyx_open_options oo{};
+            oo.options = opts.c_str();
+            flyx_load_estimate est{};
+            check(e->api()->estimate_load(&e->model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0 &&
+                      est.cpu_experts == want,
+                  "q8x: a CPU-path split's estimate reports cpu_experts " + std::to_string(want) + " (" + opts + ")");
+          }
+          const auto draft = dir / "tiny_inkling2_gguf_experts_dspark.gguf";
+          write_tiny_dspark(draft, experts, false, 3003);
+          auto drafted = load_engine(path.string(), "cuda",
+                                     {.speculative = true, .drafter = "dspark", .drafter_files = {draft.string()},
+                                      .backend_opts = cpu});
+          const auto want = fresh_gen(*drafted, prompt, 12);
+          for (const std::string place : {"head_cert=0,expert_path=cpu,gpu_experts=4", "head_cert=0"}) {
+            auto plain = load_engine(path.string(), "cuda", {.backend_opts = place});
+            check(want.size() == 12 && fresh_gen(*plain, prompt, 12) == want,
+                  "q8x Gate 4 across splits: DSpark at two resident experts gives plain decoding's tokens (" + place +
+                      ")");
+          }
+        }
       }
       // Over the BF16 trunk (the tiny quantized trunks miss this check with every expert on the GPU too, on main
       // as well): BF16 and NVFP4 experts, then packed 8-bit gate|up beside NVFP4 down.

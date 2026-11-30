@@ -185,6 +185,9 @@ struct BackendOptions {
   // every placement under moe_nvfp4_rounds=q8 and moe_situ=exact.  Another arithmetic contract.  auto (the default)
   // leaves it to resolve_nvfp4_decode: gpu on an NVFP4 expert file under q8x, else ggml.
   bool expert_cpu_gpu_order = false;
+  // The load estimate reports every split that leaves cold experts to the CPU as moving the tokens (cpu_experts), as
+  // before q8x made them placement-invariant: the engine's refusal beside a drafter at another split, for tests.
+  bool expert_split_strict = false;
   // moe_nvfp4_rounds (or moe_vec_rounds), moe_situ and expert_cpu_order given by name: auto, the default, leaves each
   // to resolve_nvfp4_decode at load (runtime/offload/expert_path.h), which gives an NVFP4 expert file q8x.
   bool nvfp4_rounds_given = false, moe_situ_given = false, expert_cpu_order_given = false;
