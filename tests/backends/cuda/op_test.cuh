@@ -380,6 +380,7 @@ void test_blocks_round_glu();
 void test_blocks_round_side();
 void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool causal, double theta, int window = 0,
                     bool qk_norm = true);
+void test_attention_staged(int nh, int nkv, int ctx);
 void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
 void test_kv16_saturation();

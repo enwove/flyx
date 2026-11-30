@@ -1203,6 +1203,13 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
                const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
                CanvasKeys canvas = {}, const float* sinks = nullptr, FlashForms forms = {});
+// Whether attention() gives a pass's causal rows (no canvas) to the tensor-core prefill kernels: more rows than a round
+// has (no Launch::round_rows), unless the options ask for the float32 kernel, of a shape attention_flash takes
+// (attention_head_dim's head dims on binary16 or FP8 caches, a sliding window on binary16 ones that keep no first
+// positions for good; 512 on binary16 caches with no window).  Those kernels write the out projection's input where
+// split_out puts it (out null); a pass of more than 16 rows at head dim 512 that they do not take attention() runs 16
+// rows at a time, into float32 rows alone (out given).
+bool attention_flash_takes(const KvRef& kv, int hd, int rows, int window, const Launch& L);
 bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const Launch& L);
 size_t attention_partial_floats(int rows, int nh, int hd, int splits);
 // The rotary factors theta^(-2 i / rot_dim), i < rot_dim / 2, of a (theta, rot_dim) pair in device memory, made once

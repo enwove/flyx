@@ -994,9 +994,9 @@ void gemma4_e(const std::string& dir, const std::string& backend) {
 // tokens (and after those three times over, for lookup's drafts) have rows on both sides of it, the rounds after the
 // prompts three times over rows past it, after prefill passes of up to 64 rows (k_flash_prefill512 past 16).  The
 // assistant's and lookup's rounds give plain decoding's tokens and the unfused kernels the fused ones', with 8-bit
-// inputs and with exact ones (the attention then writes o's input itself, at head dim 512 in passes of up to 16 rows
-// alone).  attention=split leaves a pass of more than 16 rows to the rounds' kernels, 16 rows at a time: transformers'
-// tokens.
+// inputs and with exact ones (the attention then writes o's input itself, at head dim 512 in the passes of more than
+// 16 rows on k_flash_prefill512 too).  attention=split leaves a pass of more than 16 rows to the rounds' kernels, 16
+// rows at a time into float32 rows: transformers' tokens.
 void gemma4_e_head_dim_512(const std::string& dir, const std::string& backend) {
   if (backend != "cuda") return;
   const std::string path = dir + "/tiny_gemma4_e.gguf", assistant = dir + "/tiny_gemma4_e_assistant";

@@ -1081,16 +1081,18 @@ void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, 
             scale, P, gate, ld_gate, out, ld_out, partial, splits, L, pos_add, window);
 }
 
-namespace {
 // The rows attention() gives the tensor-core prefill kernels (with no canvas): more causal rows than a round has,
-// unless the options ask for the float32 kernel; a sliding window's on a cache with no first positions kept for good.
-bool attention_flash_takes(const KvRef& kv, int rows, int window, const Launch& L) {
-  return rows > FLYX_MAX_ROWS && !L.round_rows && opts(L).attention != kAttnSplit && (window == 0 || kv.sink == 0);
+// unless the options ask for the float32 kernel, of a shape attention_flash takes (it declines the others): a sliding
+// window's on a binary16 cache with no first positions kept for good; at head dim 512 (k_flash_prefill512) binary16
+// caches and no window.
+bool attention_flash_takes(const KvRef& kv, int hd, int rows, int window, const Launch& L) {
+  if (rows <= FLYX_MAX_ROWS || L.round_rows || opts(L).attention == kAttnSplit) return false;
+  if (hd == 512) return !kv.fp8() && window == 0;
+  return attention_head_dim(hd) && (window == 0 || (kv.sink == 0 && !kv.fp8()));
 }
-}  // namespace
 
 bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const Launch& L) {
-  return attention_flash_takes(kv, rows, window, L) && hd == 64 && !kv.fp8();
+  return attention_flash_takes(kv, hd, rows, window, L) && hd == 64 && !kv.fp8();
 }
 
 void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
@@ -1104,7 +1106,7 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
   one.sinks = sinks;
   one.sliding = window;
   one.ring = window > 0 ? kv.ring : 0;
-  if (causal && canvas.s0 < 0 && attention_flash_takes(kv, rows, window, L) &&
+  if (causal && canvas.s0 < 0 && attention_flash_takes(kv, hd, rows, window, L) &&
       attention_flash(q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out, ld_out, L, pos_add, one, forms))
     return;
   if (forms.cs || forms.q8) throw std::logic_error("attention: FlashForms on the tensor-core prefill kernel alone");
@@ -1112,7 +1114,8 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
     // A prefill pass at head dim 512 that the tensor-core kernel does not take (option attention=split; a sliding
     // window, which k_flash_prefill512 has not; FP8 caches are refused there at load): attention_split 16 rows at a
     // time, as many as the prefill partials hold where that kernel is on (alloc_rows), each row the bits it has alone
-    // at the pass's splits.  A wide round's rows take attention_split together below, as at every head dim.
+    // at the pass's splits, into float32 rows (the caller's: attention_flash_takes tells it where).  A wide round's
+    // rows take attention_split together below, as at every head dim.
     if (!out || tree || canvas.s0 >= 0)
       throw std::logic_error("flyx-cuda: a prefill pass of head dim " + std::to_string(hd) +
                              " writes float32 rows (no staged output, tree or canvas)");

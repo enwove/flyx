@@ -128,6 +128,10 @@ int main(int argc, char** argv) {
   test_attention(512, 128, 4, 2, 1, 31, true, 1e6);      // decode, on the per-head kernel
   test_attention(512, 128, 4, 2, 16, 4090, true, 1e6);   // verify rows on both sides of 16384 / nh keys
   test_attention(512, 128, 4, 2, 64, 0, true, 1e6);      // a first prefill pass, on k_flash_prefill512
+  // The out projection's input at head dim 512, written by attention() where the tensor-core prefill takes the pass
+  test_attention_staged(4, 2, 0);      // 4 query heads over 2 (the tiny model's), a first pass
+  test_attention_staged(16, 1, 300);   // 16 over 1, past keys
+  test_attention_staged(32, 4, 1000);  // 32 over 4 (the 31B's)
   // No q/k norms (Llama) in MiniCPM5-1B's layer: 16 query heads on 2 KV heads of 128, the whole head
   // rotated.  100 rows give a block three heads, which the barrier standing in for the norm's sum keeps apart.
   test_attention(128, 128, 16, 2, 16, 300, true, 5e6, 0, false);   // verify rows

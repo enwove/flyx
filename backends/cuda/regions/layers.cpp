@@ -1175,12 +1175,15 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   // The attention writes the out projection's input itself where split_out puts it: for weights that take no 8-bit
   // inputs (a round's three bf16 parts, a pass's rows in bf16 or, where the scratch keeps them for NVFP4 inputs, in
-  // float32; not for more than 16 rows at head dim 512, whose prefill pass attention() may slice 16 rows at a time on
-  // the split kernel, one the tensor-core kernel does not take: option attention=split, each slice its float32 rows),
-  // in 8 bits for those that do where it takes FlashForms; else float32 rows, which the out projection's GEMM stages.
+  // float32; at head dim 512 a pass of more than 16 rows only where the tensor-core kernel takes it, since attention()
+  // slices the others 16 rows at a time on the split kernel, option attention=split or a sliding window, each slice
+  // its float32 rows), in 8 bits for those that do where it takes FlashForms; else float32 rows, which the out
+  // projection's GEMM stages.
   forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs();
-  const bool split =
-      (fused && !a.w_out.q8_inputs() && !a.lora && (R <= FLYX_MAX_ROWS || attention_head_dim(hd))) || forms.q8;
+  const bool split = (fused && !a.w_out.q8_inputs() && !a.lora &&
+                      (R <= FLYX_MAX_ROWS || attention_head_dim(hd) ||
+                       attention_flash_takes(kb.ref(), hd, R, a.window, L))) ||
+                     forms.q8;
   if (ps.reads_cache(kb)) {
     if (const int windows = ps.round ? 0 : s->windows(kb, R)) {
       attn_windows(ps, a, kb, windows, q_rows, split ? nullptr : rv.b.act, nh * hd, forms);
