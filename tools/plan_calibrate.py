@@ -527,9 +527,61 @@ def fit_prompt(runs, c):
     return c
 
 
+def context_pairs(runs):
+    """(a, b): the same path, drafter mode and prefix provenance at two contexts: b's round forecast from a's
+    observation on b's own layout (what a start-of-request forecast does across requests)."""
+    out = []
+    for a, b in itertools.permutations(runs, 2):
+        if (a["machine"], a["model"], a["path"], a["drafter"], a["gpu_order"]) != \
+                (b["machine"], b["model"], b["path"], b["drafter"], b["gpu_order"]) or a["ctx"] == b["ctx"]:
+            continue
+        if (a["observed"]["prompt_start"] > 0) != (b["observed"]["prompt_start"] > 0):
+            continue
+        out.append((a, b))
+    return out
+
+
+def context_loss(runs, c):
+    e = []
+    for a, b in context_pairs(runs):
+        rl, lb = ran_layout(a), ran_layout(b)
+        if not rl or not lb:
+            continue
+        req = dict(b["request"])
+        req["rows"], req["tokens_per_round"] = a["request"]["rows"], a["request"]["tokens_per_round"]
+        got = forecast_one(a["inputs"], c, a["observed"], req, loaded_candidate(a["inputs"]), lb, rl)
+        if got:
+            e.append(math.log(max(1e-6, got["round_ms"] / b["observed"]["round_ms"])) ** 2)
+    return sum(e) / len(e) if e else 0.0
+
+
+def fit_slopes(runs, c):
+    """G's growth with context (milliseconds per million positions read before the switch and through the copy past
+    it) from the same plans at different contexts."""
+    if not context_pairs(runs):
+        return c
+    best = context_loss(runs, c)
+    for _ in range(4):
+        for key, lo, hi in (("gpu_exact_ms", 0, 2000), ("gpu_strata_ms", 0, 400)):
+            step = (hi - lo) / 8
+            while step > (hi - lo) / 1024:
+                moved = False
+                for d in (step, -step):
+                    trial = dict(c)
+                    trial[key] = min(hi, max(lo, c[key] + d))
+                    v = context_loss(runs, trial)
+                    if v < best - 1e-12:
+                        c, best, moved = trial, v, True
+                        break
+                if not moved:
+                    step /= 2
+    return c
+
+
 def fit_all(runs, start=None):
     c, v = fit(runs, start)
     c = fit_prompt(runs, fit_pass(runs, c))
+    c = fit_slopes(runs, c)
     return c, v
 
 
