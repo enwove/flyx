@@ -97,6 +97,8 @@ __device__ __forceinline__ void mma_s8_zero(int (&c)[4], const uint32_t (&a)[4],
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
 }
 
+// RUNS: K in more than one run (the runs' totals held beside the running sums); else one run, onto y at the end.
+template <bool RUNS>
 __global__ void __launch_bounds__(kThreads, 2) k_gemm_q8_0_tma(const __grid_constant__ Params p) {
   extern __shared__ unsigned char raw[];
   Smem& sm = *reinterpret_cast<Smem*>((reinterpret_cast<uintptr_t>(raw) + 1023) & ~uintptr_t(1023));
@@ -149,40 +151,62 @@ __global__ void __launch_bounds__(kThreads, 2) k_gemm_q8_0_tma(const __grid_cons
   auto run_end_tile = [&](int i) { return min((i + 1) * windows / p.runs * kWindowK, p.K) / kBK; };
   int run = 0, run_end = run_end_tile(0);
 
+  // sub-block u's fragments of a stage: A's two 16-row tiles, W's four 8-column tiles (two a load: (n 0-7 | 8-15) x
+  // (k 0-15 | 16-31))
+  auto load_frags = [&](int s, int u, uint32_t (&af)[2][4], uint32_t (&bf)[4][2]) {
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+      ldmatrix_x4(af[mi], sm.a[s] + swz(wm * 32 + mi * 16 + (lane & 15), u * 32 + (lane >> 4) * 16));
+#pragma unroll
+    for (int np = 0; np < 2; ++np) {
+      uint32_t b4[4];
+      const int r = wn * 32 + np * 16 + (lane & 7) + ((lane >> 4) << 3);
+      ldmatrix_x4(b4, sm.w[s] + swz(r, u * 32 + ((lane >> 3) & 1) * 16));
+      bf[2 * np][0] = b4[0], bf[2 * np][1] = b4[1], bf[2 * np + 1][0] = b4[2], bf[2 * np + 1][1] = b4[3];
+    }
+  };
+
   for (int kt = 0; kt < ktiles; ++kt) {
     const int s = kt % kStages;
     mb_wait(&sm.full[s], (kt / kStages) & 1);
+    // the stage's scales, its four blocks' at once: this thread's four rows of A and eight columns of W
+    float4 sa[2][2];
+    uint2 sw[4][2];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) sa[mi][h] = *reinterpret_cast<const float4*>(sm.as[s][wm * 32 + mi * 16 + g + 8 * h]);
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+      for (int j = 0; j < 2; ++j) sw[ni][j] = *reinterpret_cast<const uint2*>(sm.ws[s][wn * 32 + ni * 8 + 2 * t + j]);
+    uint32_t af[2][2][4], bf[2][4][2];  // sub-block u's fragments in [u % 2], u + 1's loading meanwhile
+    load_frags(s, 0, af[0], bf[0]);
 #pragma unroll
     for (int u = 0; u < 4; ++u) {  // the stage's Q8_0 blocks, in order
-      uint32_t af[2][4], bf[4][2];
-#pragma unroll
-      for (int mi = 0; mi < 2; ++mi) {
-        const int r = wm * 32 + mi * 16 + (lane & 15);
-        ldmatrix_x4(af[mi], sm.a[s] + swz(r, u * 32 + (lane >> 4) * 16));
-      }
-#pragma unroll
-      for (int np = 0; np < 2; ++np) {  // two 8-column tiles a load: (n 0-7 | 8-15) x (k 0-15 | 16-31)
-        const int r = wn * 32 + np * 16 + (lane & 7) + ((lane >> 4) << 3);
-        uint32_t b4[4];
-        ldmatrix_x4(b4, sm.w[s] + swz(r, u * 32 + ((lane >> 3) & 1) * 16));
-        bf[2 * np][0] = b4[0], bf[2 * np][1] = b4[1], bf[2 * np + 1][0] = b4[2], bf[2 * np + 1][1] = b4[3];
-      }
+      const int cur = u & 1;
+      if (u + 1 < 4) load_frags(s, u + 1, af[cur ^ 1], bf[cur ^ 1]);
       float da[2][2], dw[4][2];
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
-        for (int h = 0; h < 2; ++h) da[mi][h] = sm.as[s][wm * 32 + mi * 16 + g + 8 * h][u];
+        for (int h = 0; h < 2; ++h) {
+          const float4 v = sa[mi][h];
+          da[mi][h] = u == 0 ? v.x : u == 1 ? v.y : u == 2 ? v.z : v.w;
+        }
 #pragma unroll
       for (int ni = 0; ni < 4; ++ni)
 #pragma unroll
-        for (int j = 0; j < 2; ++j)
-          dw[ni][j] = __half2float(__ushort_as_half(sm.ws[s][wn * 32 + ni * 8 + 2 * t + j][u]));
+        for (int j = 0; j < 2; ++j) {
+          const uint32_t word = u < 2 ? sw[ni][j].x : sw[ni][j].y;
+          dw[ni][j] = __half2float(__ushort_as_half(uint16_t(u & 1 ? word >> 16 : word & 0xFFFFu)));
+        }
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
           int c[4];
-          mma_s8_zero(c, af[mi], bf[ni][0], bf[ni][1]);
+          mma_s8_zero(c, af[cur][mi], bf[cur][ni][0], bf[cur][ni][1]);
 #pragma unroll
           for (int e = 0; e < 4; ++e)
             acc[mi][ni][e] = fmaf(__int2float_rn(c[e]), da[mi][e >> 1] * dw[ni][e & 1], acc[mi][ni][e]);
@@ -192,7 +216,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_gemm_q8_0_tma(const __grid_cons
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncwarp();
     if (lane == 0) mb_arrive(&sm.empty[s]);
-    if (kt + 1 == run_end) {  // a run ends: onto the total, as the fold onto y adds it
+    if (RUNS && kt + 1 == run_end) {  // a run ends: onto the total, as the fold onto y adds it
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
@@ -211,6 +235,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_gemm_q8_0_tma(const __grid_cons
       if (run < p.runs) run_end = run_end_tile(run);
     }
   }
+  // one run: y (+)= its sums, as the fold of run 0 writes them
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
@@ -221,11 +246,17 @@ __global__ void __launch_bounds__(kThreads, 2) k_gemm_q8_0_tma(const __grid_cons
       for (int ni = 0; ni < 4; ++ni) {
         const int c = n0 + wn * 32 + ni * 8 + 2 * t;
         float* dst = p.y + size_t(r) * p.ldy + c;
+        float v0 = RUNS ? total[mi][ni][2 * h] : acc[mi][ni][2 * h];
+        float v1 = RUNS ? total[mi][ni][2 * h + 1] : acc[mi][ni][2 * h + 1];
         if (c + 1 < p.N && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
-          *reinterpret_cast<float2*>(dst) = make_float2(total[mi][ni][2 * h], total[mi][ni][2 * h + 1]);
+          if (!RUNS && p.accumulate) {
+            const float2 y0 = *reinterpret_cast<const float2*>(dst);
+            v0 = y0.x + v0, v1 = y0.y + v1;
+          }
+          *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
         } else {
-          if (c < p.N) dst[0] = total[mi][ni][2 * h];
-          if (c + 1 < p.N) dst[1] = total[mi][ni][2 * h + 1];
+          if (c < p.N) dst[0] = !RUNS && p.accumulate ? dst[0] + v0 : v0;
+          if (c + 1 < p.N) dst[1] = !RUNS && p.accumulate ? dst[1] + v1 : v1;
         }
       }
     }
@@ -270,7 +301,9 @@ bool gemm_q8_0_tma_supported() {
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev))
       return false;
     return major == 12 && encode_fn() != nullptr &&
-           cudaFuncSetAttribute(k_gemm_q8_0_tma, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem)) ==
+           cudaFuncSetAttribute(k_gemm_q8_0_tma<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem)) ==
+               cudaSuccess &&
+           cudaFuncSetAttribute(k_gemm_q8_0_tma<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem)) ==
                cudaSuccess;
   }();
   return ok;
@@ -286,7 +319,9 @@ bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, cons
   if (!map_codes(&p.a, A, K, M) || !map_codes(&p.w, W, K, N)) return false;
   p.a_scale = a_scale, p.w_scale = w_scale, p.y = y;
   p.ldy = ldy, p.M = M, p.N = N, p.K = K, p.runs = runs, p.accumulate = int(accumulate);
-  k_gemm_q8_0_tma<<<dim3((N + kBN - 1) / kBN, (M + kBT - 1) / kBT), kThreads, kSmem, st>>>(p);
+  const dim3 grid((N + kBN - 1) / kBN, (M + kBT - 1) / kBT);
+  if (runs > 1) k_gemm_q8_0_tma<true><<<grid, kThreads, kSmem, st>>>(p);
+  else k_gemm_q8_0_tma<false><<<grid, kThreads, kSmem, st>>>(p);
   return true;
 }
 
