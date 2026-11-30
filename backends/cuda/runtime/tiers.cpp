@@ -942,7 +942,6 @@ void flyx_seq::stage_begin(std::vector<StageItem> order, cudaStream_t s) {
       if (x.copy) {
         x.at = int(places[k].at);
         x.dma_lo = int(places[k].from);
-        x.joins = places[k].joins;
         uses.push_back(flyx::cuda::calendar::use_of(chunks[k], places[k]));
         ++k;
       } else {
@@ -1403,6 +1402,8 @@ void flyx_seq::copy_chunks(const KvBuf& kb, const DevParams* Pr, int rows, cudaS
   const int idx = int(&kb - kv.data());
   const bool staged = stage_on && stage_next < stage_order.size() && stage_order[stage_next].copy &&
                       stage_order[stage_next].kv == idx;
+  out->n = cp.n;
+  for (int c = 0; c <= cp.n; ++c) out->split[c] = cp.split[c];
   // copy_calendar, not staged (the attention's stream copies each chunk, in turn): first-in first-out from the
   // ring's start, the stream's order keeping a place's reader before its next writer.
   std::vector<flyx::cuda::calendar::Place> own;
@@ -1415,63 +1416,32 @@ void flyx_seq::copy_chunks(const KvBuf& kb, const DevParams* Pr, int rows, cudaS
     }
     own = flyx::cuda::calendar::place(chunks, ring_layout.positions);
   }
-  std::vector<int> place(size_t(cp.n), -1), slot(size_t(cp.n), 0);
-  std::vector<flyx::cuda::calendar::Place> staged_at(size_t(cp.n));
-  std::vector<int> waits(size_t(cp.n), -1);
   for (int c = 0; c < cp.n; ++c) {
-    slot[size_t(c)] = c % copy_ring;
-    if (calendar && !staged) place[size_t(c)] = int(own[size_t(c)].at);
+    int slot = c % copy_ring, place = calendar && !staged ? int(own[size_t(c)].at) : -1;
     if (staged) {
       const StageItem& x = stage_order.at(stage_next + size_t(c));
       if (!x.copy || x.kv != idx || x.chunk != c)
         throw std::logic_error("cuda: a copy's chunks out of the order they were staged in");
-      slot[size_t(c)] = x.slot;
-      place[size_t(c)] = x.at;
-      staged_at[size_t(c)] = {x.at, x.dma_lo, x.joins};
-      waits[size_t(c)] = x.wait - int(stage_next);  // relative to the copy's first chunk: earlier items negative
+      slot = x.slot;
+      place = x.at;
     }
+    out->view[c] = calendar ? ring_view(kb, place, cp.lo[c]) : copy_view(kb, slot, cp.lo[c]);
+    out->lo[c] = cp.hi[c] > cp.lo[c] ? cp.lo[c] : INT_MAX;  // an empty chunk holds nothing a pair could read
   }
-  // The scans: a chunk each, or (copy_group, staged) groups of the chunks that continue each other in the ring and
-  // land before the copy's attention, one view each (calendar::groups).  `first`: each group's first chunk, then n.
-  std::vector<int> first;
-  if (calendar && staged && m->opt.copy_group) first = flyx::cuda::calendar::groups(staged_at, waits, 0, cp.n);
-  else
-    for (int c = 0; c < cp.n; ++c) first.push_back(c);
-  const int groups = int(first.size());
-  first.push_back(cp.n);
-  out->n = groups;
-  for (int g = 0; g <= groups; ++g) out->split[g] = cp.split[first[size_t(g)]];
-  for (int g = 0; g < groups; ++g) {
-    const int c = first[size_t(g)];
-    out->view[g] = calendar ? ring_view(kb, place[size_t(c)], cp.lo[c]) : copy_view(kb, slot[size_t(c)], cp.lo[c]);
-    out->lo[g] = cp.hi[c] > cp.lo[c] ? cp.lo[c] : INT_MAX;  // an empty chunk holds nothing a pair could read
-  }
-  out->before = [this, &kb, Pr, rows, st, staged, out, first](int g) {
-    for (int c = first[size_t(g)]; c < first[size_t(g) + 1]; ++c) {
-      const int lo = copy_plan.lo[c], hi = copy_plan.hi[c];
-      if (staged && c == first[size_t(g)]) stage_wait(kb, true, st);
-      else if (staged) stage_wait_ahead(kb, size_t(c - first[size_t(g)]), st);
-      if (hi <= lo) continue;
-      if (!staged)
-        kb.copy_stage(out->view[g], lo, hi, Pr, rows, kStageAll, kStageBlocksAll, st);
-      else if (copy_plan.dma_end > 0)
-        kb.copy_stage(out->view[g], std::max(lo, copy_plan.dma_end), hi, Pr, rows, kStageAll, kStageBlocksAll, st);
-      else
-        kb.copy_stage(out->view[g], lo, hi, Pr, rows, kStagePass, kStageBlocksAll, st);
-    }
+  out->before = [this, &kb, Pr, rows, st, staged, out](int c) {
+    const int lo = copy_plan.lo[c], hi = copy_plan.hi[c];
+    if (staged) stage_wait(kb, true, st);
+    if (hi <= lo) return;
+    if (!staged)
+      kb.copy_stage(out->view[c], lo, hi, Pr, rows, kStageAll, kStageBlocksAll, st);
+    else if (copy_plan.dma_end > 0)
+      kb.copy_stage(out->view[c], std::max(lo, copy_plan.dma_end), hi, Pr, rows, kStageAll, kStageBlocksAll, st);
+    else
+      kb.copy_stage(out->view[c], lo, hi, Pr, rows, kStagePass, kStageBlocksAll, st);
   };
-  out->after = [this, &kb, st, staged, first](int g) {
-    if (!staged) return;
-    for (int c = first[size_t(g)]; c < first[size_t(g) + 1]; ++c) stage_after(kb, st);  // the next chunks start
+  out->after = [this, &kb, st, staged](int) {
+    if (staged) stage_after(kb, st);  // its buffer free: the next chunk staged in it starts
   };
-}
-
-void flyx_seq::stage_wait_ahead(const KvBuf& kb, size_t ahead, cudaStream_t s) {
-  const size_t j = stage_next + ahead;
-  if (!calendar || j >= stage_order.size() || &kv[size_t(stage_order[j].kv)] != &kb || !stage_order[j].copy)
-    throw std::logic_error("cuda: a group's chunk out of the order its copies were started in");
-  if (j >= stage_started) throw std::logic_error("cuda: a group's chunk read before its copy started");
-  CK(cudaStreamWaitEvent(s, stage_ready[j], 0));
 }
 
 void flyx_seq::stage_after(const KvBuf& kb, cudaStream_t s) {

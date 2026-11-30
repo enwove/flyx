@@ -501,7 +501,6 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("stage_dma", &BackendOptions::stage_dma),
       flag_opt("strata_compact", &BackendOptions::strata_compact),
       flag_opt("copy_calendar", &BackendOptions::copy_calendar),
-      flag_opt("copy_group", &BackendOptions::copy_group),
       whole_opt("copy_lead", &BackendOptions::copy_lead),
       whole_opt("copy_dma_us", &BackendOptions::copy_dma_us),
       {"strata_copy_slots",

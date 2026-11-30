@@ -8,8 +8,7 @@
 // positions [lo, hi) takes hi - lo of them in each, wherever it sits, and a view addressed by position (the home's
 // addressing, back by the chunk's first position) reads it as the scan reads the home: the same words, the same bits.
 // A copy's next chunk goes where its positions continue the chunk before it, so the positions the two share (the keys
-// the scan's splits reach over a graph's span of totals) are in the ring once and copied once, and the chunks of such
-// a run are one view.
+// the scan's splits reach over a graph's span of totals) are in the ring once and copied once.
 #pragma once
 
 #include <algorithm>
@@ -145,16 +144,6 @@ inline int startable(const std::vector<int>& waits, int from, int released) {
   int j = std::max(0, from);
   while (j < int(waits.size()) && waits[size_t(j)] < released) ++j;
   return j;
-}
-
-// A copy's chunks [begin, end) of an order's (their places and waits) read as groups of one scan each: a run of
-// chunks that join the one before, each waiting only for items before the group's first (they all land however long
-// the group's own reads take).  Each group's first chunk, in order.
-inline std::vector<int> groups(const std::vector<Place>& places, const std::vector<int>& waits, int begin, int end) {
-  std::vector<int> first;
-  for (int j = begin; j < end; ++j)
-    if (j == begin || !places[size_t(j)].joins || waits[size_t(j)] >= first.back()) first.push_back(j);
-  return first;
 }
 
 // A copy of a lane split in pieces of at most `cap` bytes (0: none), each but the last a multiple of kAlign: the

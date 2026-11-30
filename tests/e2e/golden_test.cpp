@@ -1436,7 +1436,7 @@ flyx_graph_stats graph_stats(Engine* e, Session& s);
 // sessions' rounds batched; whole copies (strata_copy_chunks=1), and as the default chooses (here, where the ring's
 // buffers take no less than whole copies', whole); and the ring's calendar (copy_calendar=1: its bytes one ring of
 // positions, the stage lane in read order), staged both ways, on the attention's stream, in 64 KiB pieces, in chunks
-// of half the ring, in groups of one scan, with each drafter's rows, whole copies and batched.  Each session decodes,
+// of half the ring, with each drafter's rows, whole copies and batched.  Each session decodes,
 // takes an edited prompt that keeps the first 21,000 tokens (a rewind below the positions its round graphs were made
 // for: they are made again), then one that runs on past 29,000 (past their 4,096 positions: made again, at four
 // chunks).  Every one gives the tokens of the same engine with every copy on the GPU, whose scan reads the whole
@@ -1517,11 +1517,6 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
       {"the calendar in pieces of 64 KiB (copy_dma_us=1)", false, "", chunked + ",copy_calendar=1,copy_dma_us=1",
        false, 1},
       {"the calendar's wide chunks (copy_lead=2)", false, "", chunked + ",copy_calendar=1,copy_lead=2", false, -1},
-      {"the calendar's groups (copy_group=1)", false, "", chunked + ",copy_calendar=1,copy_group=1", false, -1},
-      {"the calendar's groups staged by the stage kernel", false, "",
-       chunked + ",copy_calendar=1,copy_group=1,stage_dma=0", false, -1},
-      {"the calendar's groups, the block drafter's rows", true, g_block, chunked + ",copy_calendar=1,copy_group=1",
-       false, -1},
       {"the calendar, MTP's rows", true, "mtp", chunked + ",copy_calendar=1", false, -1},
       {"the calendar, the block drafter's rows", true, g_block, chunked + ",copy_calendar=1", false, -1},
       {"the calendar, whole copies", false, "", "strata_copy_chunks=1,copy_calendar=1", false, 0},

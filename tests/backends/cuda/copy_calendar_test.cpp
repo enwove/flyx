@@ -2,8 +2,7 @@
 // The copy ring's calendar (backends/cuda/runtime/copy_calendar.h, option copy_calendar): the ring's positions in the
 // bytes four fixed buffers took; chunks placed in read order, a copy's next chunk continuing its positions (those the
 // two share once in the ring), the others first-in first-out; each item of a pass's stage order waiting for the last
-// earlier one whose readers read what it writes; the lane starting items strictly in read order; groups of chunks read
-// by one scan.  Checked against a brute-force ring that tags every position with the copy and position it holds over
+// earlier one whose readers read what it writes; the lane starting items strictly in read order.  Checked against a brute-force ring that tags every position with the copy and position it holds over
 // random passes (every chunk's reader finds its own positions there, no deadlock), and on the RTX 5070 Ti's 1M layout
 // (Inkling-2-Mini, 4 of 8 copies in host memory) at 300K and 900K.
 #include "backends/cuda/runtime/copy_calendar.h"
@@ -122,12 +121,12 @@ void five070ti() {
 
 // A brute-force ring: every position tagged with the copy and position the lane last wrote there.  The lane starts
 // items strictly in read order as the calendar allows (a chunk writes [from, hi) at its place); the reader takes
-// items in order once started (a group's chunks at once, all of them started) and checks every position of each
-// chunk holds its own copy's, then gives them back.  Every item must start (no deadlock) and every read hold.
+// items in order once started and checks every position of each chunk holds its own copy's, then gives it back.
+// Every item must start (no deadlock) and every read hold.
 void random_passes() {
   std::mt19937 rng(1234);
-  bool reads_hold = true, all_started = true, in_ring = true, groups_ok = true;
-  int joined = 0, grouped = 0;
+  bool reads_hold = true, all_started = true, in_ring = true;
+  int joined = 0;
   for (int trial = 0; trial < 3000; ++trial) {
     const int64_t ring = cal::kTile * int64_t(16 + rng() % 400);
     std::vector<cal::Chunk> chunks;
@@ -163,22 +162,6 @@ void random_passes() {
         in_ring = in_ring && places[j].at >= 0 && places[j].at + chunks[j].hi - chunks[j].lo <= ring &&
                   places[j].at % cal::kTile == 0;
     }
-    // The reader's units: a staging alone; a copy's chunks in groups (cal::groups over its run of chunks).
-    std::vector<std::pair<size_t, size_t>> units;  // [first, end) of items read together
-    for (size_t j = 0; j < n;) {
-      if (staging[j] >= 0) {
-        units.push_back({j, j + 1});
-        ++j;
-        continue;
-      }
-      size_t e = j;
-      while (e < n && staging[e] < 0 && chunks[e].copy == chunks[j].copy) ++e;
-      const auto g = cal::groups(places, w, int(j), int(e));
-      for (size_t q = 0; q < g.size(); ++q)
-        units.push_back({size_t(g[q]), q + 1 < g.size() ? size_t(g[q + 1]) : e});
-      grouped += int(e - j) - int(g.size());
-      j = e;
-    }
     std::vector<std::pair<int, int64_t>> tag(size_t(ring), {INT32_MIN, -1});
     std::vector<std::pair<int, int>> slot_tag(3, {INT32_MIN, -1});
     size_t started = 0, released = 0;
@@ -195,31 +178,26 @@ void random_passes() {
       started = std::max(started, to);
     };
     start_more();
-    for (const auto& [first, end] : units) {
-      if (started < end) {
+    for (size_t j = 0; j < n; ++j) {
+      if (started <= j) {
         all_started = false;
         break;
       }
-      for (size_t j = first; j < end; ++j) {
-        if (staging[j] >= 0) {
-          reads_hold = reads_hold && slot_tag[size_t(staging[j])] == std::make_pair(chunks[j].copy, int(j));
-          continue;
-        }
+      if (staging[j] >= 0) {
+        reads_hold = reads_hold && slot_tag[size_t(staging[j])] == std::make_pair(chunks[j].copy, int(j));
+      } else {
         const cal::Chunk& c = chunks[j];
         for (int64_t x = c.lo; x < c.hi; ++x)
           reads_hold = reads_hold && tag[size_t(places[j].at + (x - c.lo))] == std::make_pair(c.copy, x);
-        if (j > first) groups_ok = groups_ok && places[j].joins;  // one view: positions continuing in the ring
       }
-      released = end;
+      released = j + 1;
       start_more();
     }
   }
   check(in_ring, "random passes: every chunk inside the ring at a whole tile");
-  check(all_started, "random passes: every item starts before its reader needs it (no deadlock), groups included");
+  check(all_started, "random passes: every item starts before its reader needs it (no deadlock)");
   check(reads_hold, "random passes: every chunk's reader finds its own copy's positions, shared ones included");
-  check(groups_ok && joined > 0 && grouped > 0,
-        "random passes: chunks joined (" + std::to_string(joined) + ") and read in groups of one view (" +
-            std::to_string(grouped) + " fewer scans)");
+  check(joined > 0, "random passes: chunks continuing the one before (" + std::to_string(joined) + ")");
 }
 
 void lane_order() {
@@ -237,8 +215,7 @@ void lane_order() {
   check(p[1].joins && p[1].at == 64 && p[1].from == 96 && !p[2].joins && p[2].at == 160,
         "a copy's next chunk continues it at ring position 64, copying from 96; another copy's after");
   const auto w2 = cal::waits(uses_of(c, p));
-  check(w2 == std::vector<int>({-1, -1, -1}) && cal::groups(p, w2, 0, 2) == std::vector<int>({0}),
-        "  nobody waits; the two read as one group");
+  check(w2 == std::vector<int>({-1, -1, -1}), "  nobody waits");
   // In a ring of 160 the third chunk wraps to 0 and waits for the first, whose readers read [0, 96).
   const auto p3 = cal::place(c, 160);
   const auto w3 = cal::waits(uses_of(c, p3));

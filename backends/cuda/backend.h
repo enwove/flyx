@@ -121,8 +121,7 @@ inline void destroy_side(SideStream& s) {
 //                         for the last item that wrote its positions; the stage lane (copies and stage_dma's
 //                         windows) started strictly in read order; its copies in pieces of copy_dma_us=N
 //                         microseconds of the lane's measured rate (150; 0: whole); copy_lead=N: chunks of up to
-//                         a ring's Nth (0: a fixed buffer's, as without it); copy_group=1: a copy's chunks that land
-//                         before its attention read by one scan (calendar::groups); the same bits
+//                         a ring's Nth (0: a fixed buffer's, as without it); the same bits
 //   strata_compact=1       remove the structural padding from hosted 256d three-bit Strata copies
 //   mtp_window=N          past 8 N positions of context, the MTP layer's draft steps read its last N positions
 //                         exactly (4096; 0: its whole cache on the device, every position exact) and the others
@@ -198,9 +197,8 @@ struct BackendOptions {
   int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
   // copy_calendar=1: the copy ring as one ring of positions, the stage lane in read order (runtime/tiers.cpp);
   // copy_lead=N: a chunk of up to a ring's Nth (0: of a fixed buffer's positions); copy_dma_us=N: the lane's copies
-  // in pieces of what it moves in N microseconds (0: whole); copy_group=1: a copy's chunks that land before its
-  // attention (their copies wait for no chunk of its own) read by one scan.
-  bool copy_calendar = false, copy_group = false;
+  // in pieces of what it moves in N microseconds (0: whole).
+  bool copy_calendar = false;
   int copy_lead = 0, copy_dma_us = 150;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
   // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
@@ -1270,10 +1268,9 @@ struct flyx_seq {
     int to = 0, parity = -1;  // prefill window [from, to) at parity
     int chunk = -1, slot = -1;
     // copy_calendar: a copy's chunk at ring position `at` (calendar::place), its own copy from position `dma_lo` on
-    // (those before it the chunk before wrote, `joins`: it continues that chunk in the ring); the item of the order
-    // whose release its copy waits for (calendar::waits; -1: none).
+    // (those before it the chunk before wrote, whose positions it continues in the ring); the item of the order whose
+    // release its copy waits for (calendar::waits; -1: none).
     int at = -1, dma_lo = -1, wait = -1;
-    bool joins = false;
   };
   flyx::cuda::SideStream stage_side{};
   std::vector<cudaEvent_t> stage_ready, stage_free;  // per staging: the K/V's (k's index), then the copies'
@@ -1318,9 +1315,6 @@ struct flyx_seq {
   void stage_begin(std::vector<StageItem> order, cudaStream_t st);
   void stage_ahead(const StageItem& x);
   void stage_wait(const flyx::cuda::KvBuf& kb, bool copy, cudaStream_t st);
-  // copy_calendar: before a group of a copy's chunks read by one scan, the copy of the order's item `ahead` past
-  // stage_next (a chunk of kb's copy) done.
-  void stage_wait_ahead(const flyx::cuda::KvBuf& kb, size_t ahead, cudaStream_t st);
   void stage_before(const flyx::cuda::KvBuf& kb, int pos_add, int span, cudaStream_t st);
   void stage_after(const flyx::cuda::KvBuf& kb, cudaStream_t st);
   void stage_end(cudaStream_t st);
