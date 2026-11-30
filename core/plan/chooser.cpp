@@ -259,7 +259,8 @@ double cold_pairs_on(const ChooserInputs& in, const Observed& o, int path, int r
 
 double path_ms(const ChooserInputs& in, const Observed& o, const Layout& layout) {
   Forecast parts;
-  round_ms(in, o.path, in.loaded_rounds, in.loaded_gpu_order, layout, o.length, o.rows, o.cold_pairs, 0, &parts);
+  const bool order = o.path == kHybrid && o.hybrid_whole >= 0 ? o.hybrid_whole != 0 : in.loaded_gpu_order;
+  round_ms(in, o.path, in.loaded_rounds, order, layout, o.length, o.rows, o.cold_pairs, 0, &parts);
   // The CPU path's cold work as its counters measured it, where they did (its pairs' cost is the model's least sure).
   const double cold = o.path == kCpuPath && o.cpu_ms > 0 ? o.cpu_ms : parts.cold_ms;
   return cold + parts.scan_ms + parts.exact_ms + parts.fixed_ms;
@@ -421,7 +422,9 @@ LiveAction live_action(const ChooserInputs& in, const Candidate& c) {
   const Candidate loaded = loaded_candidate(in);
   Candidate same = c;
   same.decode_path = loaded.decode_path;
-  if (c.decode_path == kMapped) same.gpu_order = loaded.gpu_order;  // the mapped path has no order of its own
+  // The mapped path has no order of its own; where the load takes both hybrid modes, the mode is a prior too.
+  const bool both = (in.loaded_hybrid_modes & 6) == 6;
+  if (c.decode_path == kMapped || both) same.gpu_order = loaded.gpu_order;
   if (in.loaded_path != kHybrid)
     a.why = "the load runs no hybrid take to restart";
   else if (!same_plan_live(same, loaded))
@@ -430,13 +433,13 @@ LiveAction live_action(const ChooserInputs& in, const Candidate& c) {
             : c.pass_rows != loaded.pass_rows || c.lent_scratch != loaded.lent_scratch ? "other prompt passes (workspace)"
             : c.drafter_freed                                                        ? "the drafter's memory freed (a reload)"
             : c.drafter != loaded.drafter ? "the speculation chooser's width 0 drafts nothing a round at a time"
-            : c.gpu_order != loaded.gpu_order ? "the hybrid's other mode (its round graphs are the load's)"
+            : c.gpu_order != loaded.gpu_order ? "the hybrid's other mode, which this load does not take"
                                               : "another plan than the load's";
   else if (c.decode_path != kMapped && c.decode_path != kHybrid)
     a.why = "the CPU path's own archive (another representation)";
   else {
     a.live = true;
-    a.hybrid_mode = loaded.gpu_order ? 2 : 1;
+    a.hybrid_mode = both && c.decode_path == kHybrid ? (c.gpu_order ? 2 : 1) : -1;
     a.hybrid_start = c.decode_path == kMapped ? 0
                      : int(std::lround(255 * (c.gpu_order ? whole_pair_share(in.rates) : hybrid_share(in.rates, c.rounds))));
   }

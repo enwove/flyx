@@ -318,6 +318,15 @@ const std::vector<OptionSpec>& option_specs() {
          return o.expert_path_cache != def.expert_path_cache ? "expert_path_cache=" + o.expert_path_cache : "";
        }},
       share_opt("expert_hybrid_share", &BackendOptions::expert_hybrid_share),
+      {"expert_hybrid_mode",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "fixed"}, err)) return false;
+         o->expert_hybrid_mode = val == "fixed" ? 1 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_hybrid_mode != def.expert_hybrid_mode ? "expert_hybrid_mode=fixed" : "";
+       }},
       whole_opt("expert_hybrid_threads", &BackendOptions::expert_hybrid_threads),
       whole_opt("expert_hybrid_wait_us", &BackendOptions::expert_hybrid_wait_us),
       flag_opt("expert_gather", &BackendOptions::expert_gather),

@@ -212,6 +212,9 @@ struct BackendOptions {
   // off).  share: the percent of a visit's host experts the CPU takes (-1: the measured crossover); threads: its
   // workers (0: the cores but one); wait_us: how long a round waits for them before computing those experts itself.
   int expert_hybrid = 0, expert_hybrid_share = -1, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
+  // expert_hybrid_mode: 0 auto (where the load hands visits either way, gate|up or whole pairs, the online take
+  // chooses the mode per row class, starting from expert_hybrid's), 1 fixed (expert_hybrid's mode throughout).
+  int expert_hybrid_mode = 0;
   // NVFP4 expert offload's path (runtime/offload/expert_path.h): 0 auto (the default: chosen per machine from its
   // measured link and CPU rates where the offloaded experts are mostly NVFP4, else as expert_direct and expert_hybrid
   // say), 1 mapped, 2 hybrid (mapped with part of gate|up on the CPU), 3 cpu (the CPU cold-expert path).  Under auto,

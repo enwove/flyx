@@ -520,6 +520,44 @@ void hybrid_restart_case() {
             "least the probe step; neither without an online take");
 }
 
+// K5's two modes, chosen by the take with the share (HybridTuner::set_modes), each run started by a prior in the worse
+// mode: where whole pairs make the rounds 10% shorter the controller moves to them and keeps them; where they make them
+// 10% longer it moves to gate|up and keeps it, its mode trials growing rarer.  Either way the trials stay within the exploration budget, and a prior (seed_mode) moves the
+// mode only before a mode trial has decided.  Both per token and per round (the online share).
+void hybrid_mode_tuner_case() {
+  bool ok = true;
+  std::string detail;
+  for (bool per_token : {true, false})
+    for (bool faster : {true, false}) {
+      HybridTuner t(160, 160, per_token, false);
+      t.set_modes(true, false);
+      t.seed_mode(!faster);  // a prior: the worse mode first
+      const bool seeded = t.whole_pair() == !faster;
+      int share = 0;
+      int64_t elapsed = 0, extra = 0;
+      for (int i = 0; i < 20000; ++i) {
+        t.measured(0, 0, i * 10000000LL, &share);
+        const bool whole = t.whole_pair();
+        const int64_t ns = whole ? (faster ? 9000000 : 11000000) : 10000000;
+        elapsed += ns;
+        extra += ns - (faster ? 9000000 : 10000000);  // beyond the better mode's rounds
+        t.round(ns, 1);
+      }
+      const auto& s = t.stats();
+      const bool chose = t.whole_pair() == faster && s.mode_trials >= 1 && s.mode_moves >= 1;
+      t.seed_mode(!t.whole_pair());  // a prior after a decision: ignored
+      const bool kept = t.whole_pair() == faster;
+      // The rounds spent beyond the better mode's: the trials' share (and the seeded start's, before the first trial).
+      const double spent = double(extra) / double(elapsed);
+      ok &= seeded && chose && kept && (!per_token || spent < 0.02);
+      detail += std::string(per_token ? " per token" : " per round") + (faster ? ", whole faster: " : ", whole slower: ") +
+                std::to_string(s.mode_trials) + " trials, " + std::to_string(s.mode_moves) + " moves, " +
+                std::to_string(100 * spent).substr(0, 4) + "% spent;";
+    }
+  check(ok, "hybrid mode tuner: the take moves to the mode whose rounds are shorter and keeps it, a prior moves it only "
+            "before a mode trial decides, trials within budget:" + detail);
+}
+
 void hybrid_long_round_case() {
   constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_IQ2_XXS;
   const int stride = cpu_gate_up_stride(dtype);
@@ -1231,6 +1269,7 @@ void test_hybrid_gate_up() {
   }
   hybrid_awake_case();
   hybrid_restart_case();
+  hybrid_mode_tuner_case();
   hybrid_long_round_case();
   // How many candidates the CPU takes: a table by their count (a share's, or as measured), at most kHybridMaxJobs; a
   // round is recorded with the hybrid only where its table hands the CPU any.

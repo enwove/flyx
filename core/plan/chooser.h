@@ -122,6 +122,8 @@ struct Observed {
   // On the mapped path or the hybrid: of the same routes, the CPU path's placement's cold pairs a round (0: unknown)
   double cold_pairs_cpu = 0;
   double cpu_ms = 0;             // the CPU path's cold work a round (0: unknown)
+  // On the hybrid: whether its rounds handed whole pairs (the online take may choose the mode; -1: unknown, the load's).
+  int hybrid_whole = -1;
   // The prompt: fresh rows, passes, the context before it, measured milliseconds (0: none).
   int prompt_rows = 0, passes = 0, prompt_start = 0;
   double prompt_ms = 0;
@@ -153,6 +155,9 @@ struct ChooserInputs {
   Calibration calib;
   int loaded_path = kMapped, loaded_rounds = 0, loaded_pass_rows = 1024;
   bool loaded_gpu_order = false, loaded_drafter = true;
+  // The hybrid's modes the load takes (bit 1 gate|up, bit 2 whole pairs: flyx_cold_state::hybrid_modes); with both the
+  // online take chooses the mode and a live plan only seeds it.
+  int loaded_hybrid_modes = 0;
 };
 // The plan the model runs now (the incumbent).
 Candidate loaded_candidate(const ChooserInputs& in);
@@ -201,7 +206,7 @@ double whole_pair_share(const Rates& r);
 struct LiveAction {
   bool live = false;                      // a plan_apply can give it
   int hybrid_start = -1, hybrid_cap = -1;  // flyx_cold_plan's
-  int hybrid_mode = -1;                    // ... the load's own mode (1 gate|up, 2 whole pairs): a restart keeps it
+  int hybrid_mode = -1;  // ... a prior for the mode where the load takes both (1 gate|up, 2 whole pairs); -1 keeps it
   std::string why;                        // where not live
 };
 LiveAction live_action(const ChooserInputs& in, const Candidate& c);

@@ -37,6 +37,7 @@ struct PlanRecord {
   double rows = 1, tokens_per_round = 1, round_ms = 0, prefill_ms = 0, decode_ms = 0;
   double cold_pairs = 0, cpu_ms = 0, gpu_ms = 0;  // a round's routed cold pairs, CPU cold ms, inferred G
   double cold_pairs_cpu = 0;                      // ... the CPU path's placement's on the same routes (mapped)
+  int hybrid_whole = -1;                          // on the hybrid, whether its rounds handed whole pairs
   // The bus bill's bytes a round (cold experts, hosted copy scans, exact host rows) where it sampled this request;
   // -1 where it did not (bus_bill off).
   double bus_cold = -1, bus_scan = -1, bus_exact = -1;

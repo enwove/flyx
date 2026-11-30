@@ -936,7 +936,13 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       layer.hybrid_share = static_cast<const volatile uint8_t*>(device);
       layer.hybrid_index = index++;
     }
-  hybrid_->tune(hybrid_share_.host, start, ceiling, timed, spin_first, hybrid_down_ && o.expert_hybrid >= 2);
+  // Where every layer that can hands whole pairs too (the exact SiTU: hybrid_down_), the take chooses the mode with
+  // the share unless expert_hybrid_mode=fixed; it starts in expert_hybrid's.
+  const bool both_modes = hybrid_down_ && o.expert_hybrid_mode == 0;
+  hybrid_->tune(hybrid_share_.host, start, ceiling, timed, spin_first, hybrid_down_ && o.expert_hybrid >= 2, both_modes);
+  if (verbose_ && both_modes)
+    std::fprintf(stderr, "flyx-cuda: hybrid modes: gate|up or whole pairs, chosen online (from %s)\n",
+                 o.expert_hybrid >= 2 ? "whole pairs" : "gate|up");
   if (verbose_ && timed)
     std::fprintf(stderr, "flyx-cuda: hybrid time per committed token, %d workers, DDR share ceiling %d/255, initial cap %d/255\n",
                  hybrid_->threads(), ceiling, spin_first ? 0 : ceiling);

@@ -169,9 +169,17 @@ void layout_decides() {
   hy.loaded_gpu_order = true;  // a whole-pair load
   const auto w = plan::live_action(hy, whole), m = plan::live_action(hy, mapped);
   check(w.live && w.hybrid_start == int(std::lround(255 * ws)) && m.live && m.hybrid_start == 0 &&
-            w.hybrid_mode == 2 && m.hybrid_mode == 2 && to_mapped.hybrid_mode == 1 &&
+            w.hybrid_mode == -1 && m.hybrid_mode == -1 && to_mapped.hybrid_mode == -1 &&
             plan::candidate_name(whole).find("-whole") != std::string::npos,
         "live: on a whole-pair load its take restarts at the whole-pair split, the mapped path's at 0");
+  // Where the load takes both modes (K5: the online take chooses the mode per row class), the mode is a prior too: the
+  // whole pairs and the gate|up share are live on the same load, each seeding its mode; mapped seeds the share alone.
+  hy.loaded_gpu_order = false;
+  hy.loaded_hybrid_modes = (1 << 1) | (1 << 2);
+  const auto wb = plan::live_action(hy, whole), gb = plan::live_action(hy, hybrid), mb = plan::live_action(hy, mapped);
+  check(wb.live && wb.hybrid_mode == 2 && wb.hybrid_start == int(std::lround(255 * ws)) && gb.live &&
+            gb.hybrid_mode == 1 && mb.live && mb.hybrid_mode == -1 && mb.hybrid_start == 0,
+        "live: where the load takes both hybrid modes, each mode is a prior the take may overrule");
 
   // At 4K nothing is hosted and the rows before the switch are on the device: mapped's cold reads are the round.
   plan::Observed s = o;

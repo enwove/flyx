@@ -42,6 +42,15 @@ namespace flyx::cuda {
 // the next trial twice as far that way (down to off: a step binding the few slots at the top shows little where the
 // shares are spread); longer ones send it the other way from kCapStep, after twice the rounds (kTrialGapMin to
 // kTrialGapMax).
+//
+// Where a load can hand a visit's experts either way (set_modes: gate|up alone, or whole pairs, gate|up with the exact
+// SiTU and down, A5's K5), the mode is part of the arm the same rounds' lengths tune: a mode trial runs pairs of rounds
+// at the cap, one in the incumbent mode and one in the other, ABBA, and decides as a cap trial does (the same
+// threshold and t statistic, per token where the controller is, inside the same exploration budget, the other mode's
+// graph capture charged to it).  Mode trials come every kModeGapMin-th trial at first, half as often after each one
+// that keeps the mode (to every kModeGapMax-th), as often again after one that moves it.  Both modes give the same
+// bits, so a mode trial, like a cap trial, changes no value.  A plan's prior (seed_mode) sets the mode only until the
+// first mode trial decides.
 class HybridTuner {
  public:
   struct Stats {
@@ -52,12 +61,16 @@ class HybridTuner {
     // trials spent (kExploreBudget).
     uint64_t plain_rounds = 0, zero_probes = 0;
     int64_t plain_ns = 0, explore_ns = 0;
+    // The mode (set_modes): whole pairs as the incumbent, and the mode trials and moves.
+    int whole = 0;
+    uint64_t mode_trials = 0, mode_moves = 0;
   };
   static constexpr uint32_t kSlowNs = 20000;
   static constexpr int kEarlyVisits = 8, kStep = 16, kProbeMinMs = 50, kProbeMaxMs = 2000;
   static constexpr int kCapStep = 32, kCapStepMax = 128, kTrialPairs = 16, kTrialGapMin = 32, kTrialGapMax = 2048,
                        kMovePermille = 5;
   static constexpr double kMoveT = 2.0;
+  static constexpr int kModeGapMin = 2, kModeGapMax = 32;
   // Per token, the trials (a candidate's windows' time beyond the incumbent's for the same tokens, and from an
   // incumbent at zero the hybrid graph's capture) may spend at most this part of the rounds' time: a trial starts only
   // within it, and one whose candidate is not ahead ends once past it.  Trials that save earn it back.
@@ -76,6 +89,14 @@ class HybridTuner {
   // A plan's prior (plan_apply): every slot no visit has measured yet takes `share`, at least kStep (so the take still
   // measures it) and at most the ceiling; a measured slot keeps what it learned.
   void seed(int share);
+  // The modes this load hands visits in: `both`, the tuner chooses between them, starting from `whole`; else the mode
+  // stays `whole`.
+  void set_modes(bool both, bool whole);
+  // A prior for the mode: taken only while both modes are open and no mode trial has decided.
+  void seed_mode(bool whole);
+  bool modes() const { return modes_; }
+  // Whether the round starting hands whole pairs (a mode trial's candidate rounds take the other mode).
+  bool whole_pair() const { return trial_.on && trial_.mode && candidate_round(trial_.round) ? !whole_ : whole_; }
   bool spin_trial() const { return trial_.on && trial_.spin; }
   int cap() const { return trial_.on && candidate_round(trial_.round) ? trial_.candidate : cap_; }
   // Per token: the round starting hands nothing and its incumbent hands nothing either, so it runs the plain mapped
@@ -94,7 +115,7 @@ class HybridTuner {
     int64_t last_ns = 0, probe_ms = kProbeMinMs;
   };
   struct Trial {
-    bool on = false, spin = false, reversed = false;
+    bool on = false, spin = false, reversed = false, mode = false;  // mode: the candidate is the other mode
     int candidate = 255, round = 0, pairs = 0;
     struct Pair { double ns[2]{}, tokens[2]{}; };
     Pair sample[kTrialPairs]{}, pending{};
@@ -123,6 +144,9 @@ class HybridTuner {
   // predicted cost until the hybrid's graph is captured; negative where the candidates' windows cost less).
   int64_t elapsed_ns_ = 0, plain_ns_ = 0, explore_ns_ = 0, capture_predicted_ns_ = -1;
   bool hybrid_captured_ = false;
+  bool modes_ = false, whole_ = false, mode_decided_ = false;
+  uint64_t mode_due_ = 1;  // the trial count from which the next mode trial may start
+  int mode_gap_ = kModeGapMin;
 };
 
 class HybridPool {
@@ -159,8 +183,10 @@ class HybridPool {
   // The online take: `share` (kHybridSlots bytes the GPU's publish reads, HybridPublish::share), every slot `start` at
   // first, tuned by a HybridTuner from each visit's wait as the next one starts (HybridMailbox::waited_ns).  Null: the
   // take stays the table's.  Before any visit (the calibration runs without it).
+  // whole_pair: the mode it starts in; both_modes: the load hands visits either way (every layer's planes readable for
+  // whole pairs where it can), so the tuner chooses the mode too.
   void tune(volatile uint8_t* share, int start, int ceiling = 255, bool per_token = false, bool spin_first = false,
-            bool whole_pair = false);
+            bool whole_pair = false, bool both_modes = false);
   // Tag submissions with the current arm. An older in-flight round may span a change and is discarded.  Bit 0 says
   // whether rounds of that row class run the plain round (HybridTuner::plain); bit 1 says whether they run whole-pair
   // visits (gate|up + exact SiTU + down): one value, read once a round, so a round's graph, wake and timing arm agree.
@@ -169,8 +195,12 @@ class HybridPool {
   static bool down_arm(uint64_t revision) { return (revision & 2) != 0; }
   // Per-row-class visit mode (rows < kHybridTakeWideRows: narrow; >=: wide): false = gate|up-only (mode 1),
   // true = whole-pair (mode 2).  Changes bump revision(rows) so the next round's graph and timing arm agree.
+  // Where the tuner chooses the mode (both_modes), set_mode is a prior for both row classes' controllers, taken only
+  // until their first mode trial decides (seed_mode); elsewhere it sets the class's mode.
   void set_mode(int rows, bool whole_pair);
   bool down_mode(int rows) const { return down_arm(revision(rows)); }
+  // The modes this load can hand visits in: bit 1 gate|up, bit 2 whole pairs (0: no online take).
+  int modes() const { return !share_ ? 0 : both_modes_ ? (1 << 1) | (1 << 2) : 1 << (down_mode_[0] ? 2 : 1); }
   // The per-token controller (expert_hybrid_share=-3): rounds of each row class timed, and plain rounds at zero.
   bool timed() const { return wide_ != nullptr; }
   // The GPU completion thread's: a timed round ended.  It never waits for the lead; where no worker holds the lead's
@@ -280,6 +310,7 @@ class HybridPool {
   void publish_arm(int wide);          // under lead_mu_: the class's shares, then its revision, plain and down bits
   std::atomic<uint64_t> revision_[2]{};
   bool down_mode_[2]{false, false};    // under lead_mu_: whole-pair mode per row class (narrow, wide)
+  bool both_modes_ = false;            // tune(): the controllers choose the mode
   HybridTuner& controller(int slot) { return wide_ && (slot & 1) ? *wide_ : tuner_; }
   mutable std::mutex stats_mu_;
   HybridTuner::Stats stats_, wide_stats_;  // snapshots for tune_stats
