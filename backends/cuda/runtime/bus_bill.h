@@ -29,6 +29,13 @@ class BusBill {
  public:
   BusBill(const flyx_bmodel* owner, int interval, uint32_t path, int hosted);
   ~BusBill();
+  struct OpenMaintenance {
+    flyx_bus_interval traffic{};
+    double start_s = 0;
+    bool present = false, valid = false, shared = false;
+  };
+  static OpenMaintenance open_session(flyx_bmodel* m, flyx_seq* s);
+  void take_open_maintenance(OpenMaintenance& open);
   bool launch(bool fixed);
   void submitted(const Pass& ps);
   void committed(int position, int tokens);
@@ -40,6 +47,8 @@ class BusBill {
   std::vector<Visit> visits(const Pass& ps, size_t begin, size_t end) const;
   void mark(flyx_seq* s);
   void charge(flyx_seq* s, flyx_bus_class kind, int represents = 1);
+  bool decoding() const { return launches_ != 0; }
+  void finish_copy_transition(flyx_seq* s);
   void end_decode();
   void publish(bool verbose);
  private:

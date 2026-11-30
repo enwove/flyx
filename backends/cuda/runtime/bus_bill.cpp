@@ -226,6 +226,45 @@ void BusBill::charge(flyx_seq* s, flyx_bus_class kind, int represents) {
   bill_.classes[kind].seconds += v.seconds * represents;
   phase_ = stamp;
 }
+BusBill::OpenMaintenance BusBill::open_session(flyx_bmodel* m, flyx_seq* s) {
+  // Opening the first live session can promote pages observed by the preceding session.
+  // Keep only its interval while idle, so a parked session never polls or counts as an active request.
+  BusBill meter(m, 1, 0, 0);
+  meter.mark(s);
+  m->offload->on_session_open(m, s->st);
+  fence(s);
+  const auto end = meter.read();
+  OpenMaintenance out;
+  add(out.traffic, meter.phase_, end);
+  out.start_s = std::chrono::duration<double>(meter.phase_.time.time_since_epoch()).count();
+  std::lock_guard guard(meter.mutex_);
+  std::lock_guard lock(requests_mu);
+  out.present = true;
+  out.valid = meter.valid_;
+  out.shared = meter.generation_ != overlap;
+  return out;
+}
+
+void BusBill::take_open_maintenance(OpenMaintenance& open) {
+  if (!open.present) return;
+  valid_ &= open.valid;
+  bill_.shared_device = open.shared;
+  bill_.observed[FLYX_BUS_MAINTENANCE] = bill_.classes[FLYX_BUS_MAINTENANCE] = open.traffic;
+  bill_.observed_visits[FLYX_BUS_MAINTENANCE] = bill_.represented_visits[FLYX_BUS_MAINTENANCE] = 1;
+  if (owner_->verbose)
+    std::fprintf(stderr, "flyx-cuda: bus bill maintenance_steady_s=[%.9f,%.9f]\n",
+                 open.start_s, open.start_s + open.traffic.seconds);
+  open = {};
+}
+
+void BusBill::finish_copy_transition(flyx_seq* s) {
+  fence(s);
+  const auto end = read();
+  add(bill_.copy_transitions, phase_, end);
+  const auto offset = bill_.rounds % 8;
+  if (offset >= 2 && offset < 6) add(bill_.reference_transitions, phase_, end);
+}
+
 void BusBill::end_decode() {
   if (launches_) {
     add(bill_.decode, decode_, read());
@@ -236,7 +275,7 @@ void BusBill::end_decode() {
 void BusBill::publish(bool verbose) {
   std::lock_guard guard(mutex_);
   std::lock_guard lock(requests_mu);
-  bill_.shared_device = generation_ != overlap;
+  bill_.shared_device |= generation_ != overlap;
   bill_.counters_valid = valid_;
   // Expert route counts vary even at fixed width. Preserve the measured bytes of the scans and
   // staged layers, then estimate routed traffic from the reference windows' remaining bytes.
@@ -247,7 +286,8 @@ void BusBill::publish(bool verbose) {
     for (int i = 0; i < FLYX_BUS_CLASSES; ++i)
       if (i != FLYX_BUS_MAINTENANCE) sampled += double(bill_.classes[i].*bytes);
     const double routed = double(bill_.classes[FLYX_BUS_COLD_EXPERTS].*bytes);
-    const double reference = qualified ? double(bill_.reference.*bytes) / bill_.reference_rounds : 0;
+    const double steady = std::max(0., double(bill_.reference.*bytes) - double(bill_.reference_transitions.*bytes));
+    const double reference = qualified ? steady / bill_.reference_rounds : 0;
     const double stable = bill_.samples ? (sampled - routed) / bill_.samples : 0;
     for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
       const double observed = double(bill_.classes[i].*bytes);
@@ -256,6 +296,8 @@ void BusBill::publish(bool verbose) {
       else if (i == FLYX_BUS_COLD_EXPERTS) result[i] = reference - stable;
       else result[i] = observed / bill_.samples;
     }
+    if (result[FLYX_BUS_STAGING] >= 0)
+      result[FLYX_BUS_STAGING] += double(bill_.copy_transitions.*bytes) / bill_.rounds;
   };
   estimate(&flyx_bus_interval::rx_bytes, bill_.estimated_rx_per_round);
   estimate(&flyx_bus_interval::tx_bytes, bill_.estimated_tx_per_round);
@@ -273,6 +315,10 @@ void BusBill::publish(bool verbose) {
   std::fprintf(stderr, "flyx-cuda: bus bill reference_rounds=%llu reference_RX=%llu reference_TX=%llu\n",
                (unsigned long long)bill_.reference_rounds, (unsigned long long)bill_.reference.rx_bytes,
                (unsigned long long)bill_.reference.tx_bytes);
+  std::fprintf(stderr, "flyx-cuda: bus bill copy_transition_RX=%llu TX=%llu seconds=%.7f reference_transition_RX=%llu TX=%llu\n",
+               (unsigned long long)bill_.copy_transitions.rx_bytes, (unsigned long long)bill_.copy_transitions.tx_bytes,
+               bill_.copy_transitions.seconds, (unsigned long long)bill_.reference_transitions.rx_bytes,
+               (unsigned long long)bill_.reference_transitions.tx_bytes);
   const double start = std::chrono::duration<double>(decode_.time.time_since_epoch()).count();
   std::fprintf(stderr, "flyx-cuda: bus bill decode_steady_s=[%.9f,%.9f]\n", start, start + bill_.decode.seconds);
   constexpr const char* names[] = {"cold_experts","hosted_copies","exact_host_rows","staging","maintenance","other"};

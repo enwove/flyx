@@ -1021,6 +1021,7 @@ typedef struct {
   uint64_t epoch;
   uint64_t reference_rounds, observed_visits[FLYX_BUS_CLASSES], represented_visits[FLYX_BUS_CLASSES];
   flyx_bus_interval reference, observed[FLYX_BUS_CLASSES];
+  flyx_bus_interval copy_transitions, reference_transitions; /* one-time K/V staging inside decode */
 } flyx_bus_bill;
 
 /* The per-request plan chooser's figures from the backend (ABI 61; core/plan/chooser.h): which cold-expert

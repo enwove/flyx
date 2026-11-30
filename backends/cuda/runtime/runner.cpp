@@ -580,6 +580,7 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       const uint32_t path = !o ? 0 : o->maps_experts() ? (o->hybrid() ? 2 : 1) : o->experts() ? 3 : 0;
       const int hosted = int(std::count_if(s->kv.begin(), s->kv.end(), [](const KvBuf& b) { return b.copy_hosted; }));
       s->bus_bill = std::make_unique<BusBill>(s->m, s->m->opt.bus_bill, path, hosted);
+      s->bus_bill->take_open_maintenance(s->open_maintenance);
     }
     if (s->bus_bill) {
       if (!begin) s->bus_bill->end_decode();
@@ -1401,6 +1402,9 @@ void copy_for(flyx_seq* s, int strata, int rows, int anchor, bool allow_prefill_
         throw std::logic_error("cuda: a round would read a cache past its staging");
   const bool shared = s->uses_shared_prefill();
   const bool want_dev = copy_only && (allow_prefill_pool || !shared);
+  // A pooled copy can move once on entry to decode. Sampling ordinary layer visits misses that transfer.
+  const bool meter = s->bus_bill && s->bus_bill->decoding() && s->copy_pooled && s->copy_dev != want_dev;
+  if (meter) s->bus_bill->mark(s);
   if (shared) {
     auto* m = const_cast<flyx_bmodel*>(s->m);
     std::unique_lock<std::mutex> lock(m->prefill_mu, std::defer_lock);
@@ -1424,6 +1428,7 @@ void copy_for(flyx_seq* s, int strata, int rows, int anchor, bool allow_prefill_
   } else {
     s->copy_home(want_dev);
   }
+  if (meter) s->bus_bill->finish_copy_transition(s);
   s->copy_written(s->position);
   if (!copy_only) s->staged(int(std::min<long long>(reach, s->cap)));
 }

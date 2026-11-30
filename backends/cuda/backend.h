@@ -1034,6 +1034,7 @@ struct flyx_seq {
   };
   std::unique_ptr<TimedHybridRound[]> hybrid_timing;
   std::unique_ptr<flyx::cuda::BusBill> bus_bill;
+  flyx::cuda::BusBill::OpenMaintenance open_maintenance;
   unsigned long long seq_no = 0, read_no = 0;
   struct PendingOp {
     char kind = 0;  // 'P' prefill entry, 'R' round entry
