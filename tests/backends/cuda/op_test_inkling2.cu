@@ -871,6 +871,10 @@ void test_inkling2_rel_attn() {
       {"swa fp8 hd64 R=5", 8, 4, 64, 8, 16, 16, 64, 70, 5, true},
       {"global f16 hd32 R=8", 4, 2, 32, 8, 16, 0, 0, 40, 8, false},
       {"global fp8 hd32 R=1", 4, 2, 32, 8, 32, 0, 0, 40, 1, true},
+      // Three blocks of 64 rows of a query group of three (the prompt-pass options' block shapes), a bias extent
+      // shorter than the span, a window that starts inside the tiles
+      {"global fp8 G3 hd128 R=150", 6, 2, 128, 16, 64, 0, 0, 200, 150, true},
+      {"swa ring fp8 G3 hd128 R=150", 6, 2, 128, 16, 96, 96, 256, 230, 150, true},
   };
   // Two KV heads exercise the cache/scales' head stride while keeping the long float64 checks inexpensive.
   for (bool fp8 : {false, true}) {
@@ -1084,6 +1088,19 @@ void test_inkling2_rel_attn() {
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       expect_bits(std::string("rel_attn attn_kv_prefetch == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
                   got_o);
+      // attn_gqa_block (a key/value head's query group in one block; cases with three query heads a group), alone and
+      // with the other two
+      staged.attn_kv_prefetch = false;
+      staged.attn_gqa_block = true;
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+      expect_bits(std::string("rel_attn attn_gqa_block == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
+                  got_o);
+      staged.attn_rb_stage = staged.attn_kv_prefetch = true;
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+      expect_bits(std::string("rel_attn attn_gqa_block + rb_stage + kv_prefetch == generic ") + c.name,
+                  down(d_os, size_t(c.rows) * q_dim), got_o);
       cudaFree(d_os);
     }
 
