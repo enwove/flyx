@@ -67,8 +67,12 @@ BusBill::Stamp BusBill::read_locked() {
       uint64_t delta = now.value[i] - counters_.value[i];
       if (now.narrow[i]) {
         // A preempted sampler can miss a complete turn of the counter. Exclude the interval.
-        valid_ &= std::chrono::duration<double>(t - last_.time).count() * counters_.max_bytes_s < 4294967296.;
+        const double elapsed = std::chrono::duration<double>(t - last_.time).count();
+        const double driver_elapsed = (now.sample_us[i] - counters_.sample_us[i]) * 1e-6;
+        valid_ &= driver_elapsed >= 0 && std::max(elapsed, driver_elapsed) * counters_.max_bytes_s < 4294967296.;
         delta = uint32_t(delta);
+      } else if (now.value[i] < counters_.value[i]) {
+        valid_ = false;  // driver reset
       }
       valid_ &= now.narrow[i] == counters_.narrow[i];
       last_.bytes[i] += delta;
@@ -97,7 +101,8 @@ bool BusBill::launch(bool fixed) {
       });
     }
   }
-  const bool due = launches_++ % unsigned(interval_) == 0;
+  // The first launch after prefill often has a different width and colder caches than the bulk of decode.
+  const bool due = launches_++ % unsigned(interval_) == unsigned(std::min(interval_ - 1, 7));
   if (!fixed || !due) return false;
   std::lock_guard lock(requests_mu);
   if (requests > 1 || generation_ != overlap) return false;
@@ -105,11 +110,39 @@ bool BusBill::launch(bool fixed) {
   return true;
 }
 
-void BusBill::committed(int tokens) {
+void BusBill::submitted(const Pass& ps) {
+  auto [it, inserted] = geometry_.try_emplace(std::make_pair(ps.p, ps.strata));
+  if (inserted) {
+    for (size_t i = 0; i < ps.p->nodes.size(); ++i) {
+      const auto* block = ps.p->block[i];
+      if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !block) continue;
+      const auto* a = std::get_if<AttnBlock>(block);
+      const auto* r = std::get_if<RelAttnBlock>(block);
+      if (!a && !r) continue;
+      const auto& b = ps.s->kv.at(size_t(a ? a->kv : r->kv));
+      if (b.copy_hosted && ps.reads_copy(b))
+        it->second.copy_row += 2 * (b.q_group / 16 + b.nkv * sizeof(__half2));
+      if (b.vk && ps.reads_cache(b)) {
+        const uint64_t bytes = 2 * (b.row + (b.ks_host || b.ks_page ? b.nkv * sizeof(float) : 0));
+        it->second.exact_rows.emplace_back(b.device_positions, bytes);
+      }
+    }
+  }
+  pending_.push_back(&it->second);
+}
+
+void BusBill::committed(int position, int tokens) {
   ++bill_.rounds;
   bill_.tokens += tokens;
+  if (pending_.empty()) return;
+  const auto& g = *pending_.front();
+  pending_.pop_front();
+  const int prefix = std::max(0, position - tokens);
+  bill_.hosted_scan_payload_bytes += g.copy_row * prefix;
+  if (g.copy_row) bill_.scanned_prefix = std::max(bill_.scanned_prefix, prefix);
+  for (auto [device_rows, row_bytes] : g.exact_rows)
+    bill_.exact_scan_payload_bytes += row_bytes * std::max(0, prefix - device_rows);
 }
-void BusBill::scanned(int prefix) { bill_.scanned_prefix = std::max(bill_.scanned_prefix, prefix); }
 void BusBill::mark(flyx_seq* s) {
   fence(s);
   phase_ = read();
@@ -137,19 +170,39 @@ void BusBill::publish(bool verbose) {
   std::lock_guard lock(requests_mu);
   bill_.shared_device = generation_ != overlap;
   bill_.counters_valid = valid_;
+  // A sparsely sampled round is useful for the relative contributions of its regions. Its
+  // absolute size changes with routing and width. Scale each direction independently to the
+  // total measured over every launch, keeping the raw samples available for holdout checks.
+  uint64_t rx = 0, tx = 0;
+  for (int i = 0; i < FLYX_BUS_CLASSES; ++i) if (i != FLYX_BUS_MAINTENANCE) {
+    rx += bill_.classes[i].rx_bytes;
+    tx += bill_.classes[i].tx_bytes;
+  }
+  const bool qualified = bill_.counters_valid && !bill_.shared_device && bill_.rounds && bill_.samples;
+  for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
+    const auto& v = bill_.classes[i];
+    const bool decode = i != FLYX_BUS_MAINTENANCE && qualified;
+    bill_.estimated_rx_per_round[i] = decode && rx ? double(v.rx_bytes) / rx * bill_.decode.rx_bytes / bill_.rounds : -1;
+    bill_.estimated_tx_per_round[i] = decode && tx ? double(v.tx_bytes) / tx * bill_.decode.tx_bytes / bill_.rounds : -1;
+  }
   latest = bill_;
   if (!verbose) return;
+  constexpr const char* paths[] = {"resident", "sm_mapped", "sm_mapped+hybrid", "cpu"};
   std::fprintf(stderr, "flyx-cuda: bus bill rounds=%llu committed=%llu samples=%llu NVML_RX=%llu NVML_TX=%llu "
-               "valid=%u shared=%u CPU_ms/token=%.3f hosted_copies=%d scanned_prefix=%d path=[%u] epoch=%llu\n",
+               "valid=%u shared=%u CPU_ms/token=%.3f hosted_copies=%d scanned_prefix=%d hosted_scan_payload=%llu exact_scan_payload=%llu path=[%s] epoch=%llu\n",
                (unsigned long long)bill_.rounds, (unsigned long long)bill_.tokens, (unsigned long long)bill_.samples,
                (unsigned long long)bill_.decode.rx_bytes, (unsigned long long)bill_.decode.tx_bytes,
                bill_.counters_valid, bill_.shared_device, bill_.tokens ? 1000 * bill_.process_cpu_seconds / bill_.tokens : 0,
-               bill_.hosted_copies, bill_.scanned_prefix, bill_.path, (unsigned long long)bill_.epoch);
+               bill_.hosted_copies, bill_.scanned_prefix, (unsigned long long)bill_.hosted_scan_payload_bytes,
+               (unsigned long long)bill_.exact_scan_payload_bytes, paths[bill_.path], (unsigned long long)bill_.epoch);
+  const double start = std::chrono::duration<double>(decode_.time.time_since_epoch()).count();
+  std::fprintf(stderr, "flyx-cuda: bus bill decode_steady_s=[%.9f,%.9f]\n", start, start + bill_.decode.seconds);
   constexpr const char* names[] = {"cold_experts","hosted_copies","exact_host_rows","staging","maintenance","other"};
   for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
     const auto& c = bill_.classes[i];
-    std::fprintf(stderr, "flyx-cuda: bus bill %s RX=%llu TX=%llu seconds=%.7f\n", names[i],
-                 (unsigned long long)c.rx_bytes, (unsigned long long)c.tx_bytes, c.seconds);
+    std::fprintf(stderr, "flyx-cuda: bus bill %s RX=%llu TX=%llu seconds=%.7f estimated_RX/round=%.1f estimated_TX/round=%.1f\n", names[i],
+                 (unsigned long long)c.rx_bytes, (unsigned long long)c.tx_bytes, c.seconds,
+                 bill_.estimated_rx_per_round[i], bill_.estimated_tx_per_round[i]);
   }
 }
 }  // namespace flyx::cuda

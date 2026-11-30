@@ -1013,6 +1013,8 @@ typedef struct {
 typedef struct {
   uint64_t rounds, tokens, samples;
   flyx_bus_interval decode, classes[FLYX_BUS_CLASSES];
+  uint64_t hosted_scan_payload_bytes, exact_scan_payload_bytes; /* logical history before the query rows */
+  double estimated_rx_per_round[FLYX_BUS_CLASSES], estimated_tx_per_round[FLYX_BUS_CLASSES];
   double process_cpu_seconds;
   int32_t hosted_copies, scanned_prefix;
   uint32_t present, counters_valid, shared_device, path;

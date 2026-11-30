@@ -331,6 +331,7 @@ PcieCounters pcie_counters(bool query_cap) {
   if (g_nvml.fields(dev, 2, f) != NVML_SUCCESS) return out;
   for (int i = 0; i < 2; ++i) {
     if (f[i].nvmlReturn != NVML_SUCCESS) return {};
+    out.sample_us[i] = f[i].timestamp;
     if (f[i].valueType == NVML_VALUE_TYPE_UNSIGNED_INT) {
       out.value[i] = f[i].value.uiVal;
       out.narrow[i] = true;
@@ -352,13 +353,14 @@ int device_stats(flyx_device_stats* out) {
   out->util = out->mem_util = out->temp_c = out->sm_clock_mhz = out->pcie_gen = out->pcie_width = out->fan =
       out->mem_clock_mhz = -1;
   out->power_w = out->power_limit_w = -1;
+  out->bus_bill = latest_bus_bill();
   {
     std::lock_guard<std::mutex> lock(g_nvml_mu);
     if (!g_tried && !g_bus_id.empty()) {
       g_tried = true;
       open_nvml();
     }
-    if (!g_ready) return -1;
+    if (!g_ready) return out->bus_bill.present ? 0 : -1;
   }
   const Nvml& n = g_nvml;
   unsigned int v = 0;
@@ -382,7 +384,6 @@ int device_stats(flyx_device_stats* out) {
   unsigned long long reasons = 0;
   if (n.reasons && n.reasons(n.dev, &reasons) == 0) out->clock_limits = clock_limits(reasons);
   out->process_host = process_host_memory();
-  out->bus_bill = latest_bus_bill();
   return 0;
 }
 

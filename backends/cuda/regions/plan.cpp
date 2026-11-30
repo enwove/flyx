@@ -385,9 +385,28 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   res_state.x_cur = ps.v.b.x;
   Pass cur = ps;
   cur.res = &res_state;
+  auto interval = FLYX_BUS_OTHER;
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
+    if (ps.audit) {
+      auto kind = FLYX_BUS_OTHER;
+      if (nd.kind == FLYX_NODE_RUN && blk) {
+        const auto* a = std::get_if<AttnBlock>(blk);
+        const auto* r = std::get_if<RelAttnBlock>(blk);
+        const auto* f = std::get_if<MoeBlock>(blk);
+        if (s->m->offload && s->m->offload->wraps_node(size_t(nd.block))) kind = FLYX_BUS_STAGING;
+        else if (f && (f->mapped || f->cold_gu)) kind = FLYX_BUS_COLD_EXPERTS;
+        else if (a || r) {
+          const auto& kb = s->kv.at(size_t(a ? a->kv : r->kv));
+          if (kb.copy_hosted && ps.reads_copy(kb)) {
+            kind = FLYX_BUS_HOSTED_COPIES;
+          } else if (kb.vk && s->position > kb.device_positions) kind = FLYX_BUS_EXACT_HOST_ROWS;
+        }
+      }
+      if (kind != interval) ps.audit->charge(s, interval);
+      interval = kind;
+    }
     const bool takes_pending =
         nd.kind == FLYX_NODE_RUN && blk &&
         (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
@@ -414,30 +433,12 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     } else {
       ps.p->impl[i]->fn(cur, nd, blk);
     }
-    if (ps.audit) {
-      auto kind = FLYX_BUS_OTHER;
-      if (nd.kind == FLYX_NODE_RUN && blk) {
-        const auto* a = std::get_if<AttnBlock>(blk);
-        const auto* r = std::get_if<RelAttnBlock>(blk);
-        const auto* f = std::get_if<MoeBlock>(blk);
-        if (s->m->offload && s->m->offload->wraps_node(size_t(nd.block))) kind = FLYX_BUS_STAGING;
-        else if (f && (f->mapped || f->cold_gu)) kind = FLYX_BUS_COLD_EXPERTS;
-        else if (a || r) {
-          const auto& kb = s->kv.at(size_t(a ? a->kv : r->kv));
-          if (kb.copy_hosted && ps.reads_copy(kb)) {
-            kind = FLYX_BUS_HOSTED_COPIES;
-            ps.audit->scanned(s->position);
-          } else if (kb.vk && s->position > kb.device_positions) kind = FLYX_BUS_EXACT_HOST_ROWS;
-        }
-      }
-      ps.audit->charge(s, kind);
-    }
     if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
   }
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   flush_pending_post_conv(cur, true);
   s->stage_end(ps.v.L.st);
-  if (ps.audit) ps.audit->charge(s, FLYX_BUS_OTHER);
+  if (ps.audit) ps.audit->charge(s, interval);
   if (!prof) return;
   CK(cudaEventSynchronize(s->prof_ev[nn]));
   const std::string phase = ps.round ? "round " + std::to_string(ps.width()) + ": " : "prefill: ";

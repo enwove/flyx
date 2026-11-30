@@ -1838,6 +1838,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     ++s->seq_no;
     CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
     s->pending.push_back({'R', ps.rows});
+    if (s->bus_bill) s->bus_bill->submitted(ps);
     if (p->resident_routes) s->m->offload->count_fully_resident(p->resident_routes * ps.rows);
     s->update_write_hi();
     CK(cudaGetLastError());
@@ -2062,6 +2063,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       CK(cudaEventRecord(s->ev[s->seq_no % kRing], B.st));
       const auto& phase = bp.seq[size_t(i)];
       s->pending.push_back({'R', phase.rows});
+      if (s->bus_bill) s->bus_bill->submitted(phase);
       if (phase.p->resident_routes) m->offload->count_fully_resident(phase.p->resident_routes * phase.rows);
       s->update_write_hi();
       CK(cudaStreamWaitEvent(s->st, B.done, 0));  // what the sequence does next, after this round
@@ -2104,7 +2106,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
         }
       }
     }
-    if (kind == 'R' && s->bus_bill) s->bus_bill->committed(out->n_tokens);
+    if (kind == 'R' && s->bus_bill) s->bus_bill->committed(out->position, out->n_tokens);
     if (kind == 'R' && out->n_tokens > 0) {
       s->drain_page_host(seq, out->position, out->n_tokens);
       s->meta[flyx_round_slot(s->round)] = {true, out->position - out->n_tokens, out->n_tokens, s->rope_delta};
