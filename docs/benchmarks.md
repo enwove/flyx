@@ -292,7 +292,9 @@ flyx serve "$I" --drafter dspark --drafter-file "$S" --no-lookup --ctx 4096 --ho
 ## 3. Speculative drafters on the RTX PRO 6000
 
 Drafters on one RTX PRO 6000 Blackwell each: every drafted answer checked against plain decoding's, and each drafter
-against its authors' own implementation in SGLang.
+against its authors' own implementation in SGLang. Gemma 4's assistants are measured here only as stored against
+NVFP4, on an H100 too; their answers against plain decoding's and their speed against the other engines are in
+[section 5](#5-gemma-4-against-llamacpp-vllm-and-sglang-rtx-pro-6000).
 
 ### Block drafters on Qwen3.8-27B and Qwen3-8B: DSpine, DFlash2, DFlash, MTP
 
