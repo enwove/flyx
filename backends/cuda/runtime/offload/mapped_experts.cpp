@@ -765,9 +765,11 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     for (auto& layer : pairs_) {
       const ExpertMat& g = layer.gate.mat;
       // GGML blocks on 8-bit inputs (dp4a rounds), or NVFP4 with its rounds on the vector kernels
-      // (moe_nvfp4_rounds=vec): the GPU kernels the CPU reproduces (cpu_gate_up.h).
-      const bool nvfp4 = !g.packed() && g.q && g.s && nvfp4_rounds_of(model->opt.kernels) == kNvfp4RoundsVec;
-      const int dtype = g.packed() ? g.blk.dtype : FLYX_DT_NVFP4;
+      // (moe_nvfp4_rounds=vec) or on 8-bit inputs (q8: FLYX_DT_GGML_NVFP4): the GPU kernels the CPU reproduces
+      // (cpu_gate_up.h); the tensor-core rounds (mma) it cannot.
+      const int rounds = nvfp4_rounds_of(model->opt.kernels);
+      const bool nvfp4 = !g.packed() && g.q && g.s && rounds != kNvfp4RoundsMma;
+      const int dtype = g.packed() ? g.blk.dtype : rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
       if (!(nvfp4 || (g.packed() && g.blk.q8)) || !cpu_gate_up_type(dtype) || layer.hidden % 256) continue;
       // Its gate|up payload and scale planes: the host reads of their host pages, and the workers' map of them.  A
       // scale plane small enough to sit in device memory leaves the CPU a host copy; a payload plane that small

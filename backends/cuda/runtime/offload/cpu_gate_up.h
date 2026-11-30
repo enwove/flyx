@@ -6,9 +6,12 @@
 // 16-weight sub-groups; Q8_0's f is its block's binary16 scale), then sums the 32 lanes by xor 1, 2, 4, 8, 16 and
 // multiplies by the expert's gain.  NVFP4 experts follow the rounds' vector kernel instead (k_moe_nvfp4_vec,
 // moe_nvfp4_rounds=vec): float32 inputs, lane s takes the 16-value groups s, s + 32, ..., each group's sum a chain of
-// fmaf(e2m1 value, input, sum) in value order, added as fmaf(sum, e4m3 scale, acc), then the same tree and gain.  This
-// file does the same operations in the same order; an instruction set changes only how the integer products are
-// formed and how many lanes or columns go at once.
+// fmaf(e2m1 value, input, sum) in value order, added as fmaf(sum, e4m3 scale, acc), then the same tree and gain.
+// FLYX_DT_GGML_NVFP4 is the same planes under the rounds' 8-bit inputs (moe_nvfp4_rounds=q8, moe_blocks_nvfp4.cu): the
+// dp4a tile's order, each 32-value group's two 16-value halves' exact integer sums of doubled e2m1 codes and 8-bit
+// inputs as fmaf(float(sum), dx * (e4m3 scale / 2), acc), low half first.  This file does the same operations in the
+// same order; an instruction set changes only how the integer products are formed and how many lanes or columns go
+// at once.
 #pragma once
 
 #include <cstddef>
@@ -18,8 +21,9 @@
 
 namespace flyx::cuda {
 
-// Whether the CPU gives the GPU's gate|up bits for this block type (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and Q8_0 on
-// 8-bit inputs; FLYX_DT_NVFP4, 3D NVFP4 experts, on float32 inputs).
+// Whether the CPU gives the GPU's gate|up bits for this block type (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q8_0 and
+// FLYX_DT_GGML_NVFP4, 3D NVFP4 experts under the q8 rounds, on 8-bit inputs; FLYX_DT_NVFP4, those experts under the
+// vector rounds, on float32 inputs).
 bool cpu_gate_up_type(int dtype);
 // Bytes of a 256-weight span's payload in the GPU's layout (the file's blocks less their scales; NVFP4: 128 bytes of
 // e2m1 codes), and of its scales (binary16: one for IQ, eight for Q8_0; NVFP4: sixteen e4m3 bytes).

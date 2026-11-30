@@ -613,6 +613,41 @@ void q8_0_scalar(const CpuGateUpJob& job, int c0, int c1) {
   }
 }
 
+// NVFP4 planes on 8-bit inputs (the q8 rounds' dp4a tile): a 32-value group's 16 code bytes (byte j: values 2 j and
+// 2 j + 1, low nibble first) as doubled e2m1 integers, each 16-value half's exact integer product, then
+// fmaf(float(sum), dx * (e4m3 / 2), acc) into lane u % 32, the low half before the high.
+const std::array<int8_t, 16>& fp4_doubled() {
+  static const std::array<int8_t, 16> table = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+  return table;
+}
+
+void nvfp4_q8_scalar(const CpuGateUpJob& job, int c0, int c1) {
+  const int K = job.K, units = K / 32;
+  const auto& codes = fp4_doubled();
+  const auto& e4m3 = e4m3_values();
+  const auto* S = static_cast<const uint8_t*>(job.scales);
+  for (int n = c0; n < c1; ++n) {
+    const uint8_t* q = job.payload + size_t(n) * (K / 2);
+    const uint8_t* sc = S + size_t(n) * (K / 16);
+    for (int r = 0; r < job.rows; ++r) {
+      const size_t xr = size_t(job.x_rows ? job.x_rows[r] : r);
+      const int8_t* x = job.x + xr * K;
+      const float* dx = job.dx + xr * units;
+      float acc[kLanes] = {};
+      for (int u = 0; u < units; ++u) {
+        int sum[2] = {0, 0};
+        for (int i = 0; i < 32; ++i) {
+          const uint8_t byte = q[16 * size_t(u) + size_t(i / 2)];
+          sum[i / 16] += int(codes[(i & 1) ? byte >> 4 : byte & 15u]) * int(x[32 * u + i]);
+        }
+        float& a = acc[u % kLanes];
+        for (int h = 0; h < 2; ++h) a = std::fmaf(float(sum[h]), dx[u] * (0.5f * e4m3[sc[2 * u + h]]), a);
+      }
+      job.out[size_t(job.out_rows ? job.out_rows[r] : r) * job.ld_out + n] = tree(acc) * job.gain;
+    }
+  }
+}
+
 #ifdef FLYX_GU_X86
 // A worker's scratch for transposed or widened inputs (K up to kMaxK: 128 KiB a row), its own across jobs.
 float* scratch_floats(size_t n) {
@@ -858,7 +893,84 @@ FLYX_GU_AVX2 void q8_0_avx2_rows(const CpuGateUpJob& job, int c0, int c1) {
     }
   }
 }
+
+// NVFP4 planes on 8-bit inputs on AVX2 (AVX-512 hosts too): a span of 256 values is eight groups, lanes h % 4 of the
+// warp; a group's codes through a pshufb table into signed bytes, multiplied by the inputs as |code| x (input with the
+// code's sign) (vpmaddubsw: at most 12 x 127 a product, no pair saturates), each half's sum by a tree of horizontal
+// adds (exact), then each lane's two fused multiply-adds, low half first.  Up to four input rows a weight decode.
+FLYX_GU_AVX2 void nvfp4_q8_avx2_rows(const CpuGateUpJob& job, int c0, int c1) {
+  const int K = job.K, units = K / 32, spans = K / 256;
+  const auto& e4m3 = e4m3_values();
+  const auto* S = static_cast<const uint8_t*>(job.scales);
+  const __m256i table = _mm256_broadcastsi128_si256(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(fp4_doubled().data())));
+  const __m256i nibble = _mm256_set1_epi8(0x0F), ones = _mm256_set1_epi16(1);
+  constexpr int RT = 4;
+  for (int start = 0; start < job.rows; start += RT) {
+    const int rows = std::min(RT, job.rows - start);
+    const int8_t* x[RT] = {};
+    const float* dx[RT] = {};
+    float* out[RT] = {};
+    for (int r = 0; r < rows; ++r) {
+      const int src = job.x_rows ? job.x_rows[start + r] : start + r;
+      const int dst = job.out_rows ? job.out_rows[start + r] : start + r;
+      x[r] = job.x + size_t(src) * K;
+      dx[r] = job.dx + size_t(src) * units;
+      out[r] = job.out + size_t(dst) * job.ld_out;
+    }
+    for (int n = c0; n < c1; ++n) {
+      const uint8_t* q = job.payload + size_t(n) * (K / 2);
+      const uint8_t* sc = S + size_t(n) * (K / 16);
+      __m256 acc[RT][4];
+      for (int r = 0; r < RT; ++r)
+        for (auto& a : acc[r]) a = _mm256_setzero_ps();
+      for (int b = 0; b < spans; ++b) {
+        __m256i w[8], mag[8];
+        alignas(32) float lo_f[8], hi_f[8];
+        for (int g = 0; g < 8; ++g) {
+          const int u = 8 * b + g;
+          const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 16 * size_t(u)));
+          const __m128i lo = _mm_and_si128(bytes, _mm256_castsi256_si128(nibble));
+          const __m128i hi = _mm_and_si128(_mm_srli_epi16(bytes, 4), _mm256_castsi256_si128(nibble));
+          // Values 0..15 (bytes 0..7, each low nibble then high), then 16..31.
+          const __m256i ordered = _mm256_set_m128i(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+          w[g] = _mm256_shuffle_epi8(table, ordered);
+          mag[g] = _mm256_abs_epi8(w[g]);
+          lo_f[g] = 0.5f * e4m3[sc[2 * u]];
+          hi_f[g] = 0.5f * e4m3[sc[2 * u + 1]];
+        }
+        const __m256 f_lo = _mm256_load_ps(lo_f), f_hi = _mm256_load_ps(hi_f);
+        for (int r = 0; r < rows; ++r) {
+          __m256i part[8];
+          for (int g = 0; g < 8; ++g) {
+            const __m256i xv =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[r] + 256 * size_t(b) + 32 * g));
+            // Four-value sums: lanes 0..3 the group's values 0..15, lanes 4..7 its values 16..31.
+            part[g] = _mm256_madd_epi16(_mm256_maddubs_epi16(mag[g], _mm256_sign_epi8(xv, w[g])), ones);
+          }
+          // [g0..g3 low halves | g0..g3 high halves], and the same of g4..g7.
+          const __m256i a = _mm256_hadd_epi32(_mm256_hadd_epi32(part[0], part[1]), _mm256_hadd_epi32(part[2], part[3]));
+          const __m256i c = _mm256_hadd_epi32(_mm256_hadd_epi32(part[4], part[5]), _mm256_hadd_epi32(part[6], part[7]));
+          const __m256 lo = _mm256_cvtepi32_ps(_mm256_permute2x128_si256(a, c, 0x20));
+          const __m256 hi = _mm256_cvtepi32_ps(_mm256_permute2x128_si256(a, c, 0x31));
+          const __m256 d = _mm256_loadu_ps(dx[r] + 8 * b);
+          __m256& lane = acc[r][b % 4];
+          lane = _mm256_fmadd_ps(lo, _mm256_mul_ps(d, f_lo), lane);
+          lane = _mm256_fmadd_ps(hi, _mm256_mul_ps(d, f_hi), lane);
+        }
+      }
+      for (int r = 0; r < rows; ++r) out[r][n] = warp_sum(acc[r]) * job.gain;
+    }
+  }
+}
 #endif
+
+void nvfp4_q8_rows(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa) {
+#ifdef FLYX_GU_X86
+  if (isa >= CpuIsa::avx2) return nvfp4_q8_avx2_rows(job, c0, c1);
+#endif
+  nvfp4_q8_scalar(job, c0, c1);
+}
 
 void nvfp4_rows(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa) {
 #ifdef FLYX_GU_X86
@@ -886,14 +998,15 @@ int cpu_gate_up_stride(int dtype) {
     case FLYX_DT_GGML_IQ2_S: return 80;
     case FLYX_DT_GGML_IQ3_XXS: return 96;
     case FLYX_DT_GGML_Q8_0: return 256;
-    case FLYX_DT_NVFP4: return 128;
+    case FLYX_DT_NVFP4:
+    case FLYX_DT_GGML_NVFP4: return 128;
     default: return 0;
   }
 }
 
 int cpu_gate_up_scale_bytes(int dtype) {
   if (!cpu_gate_up_type(dtype)) return 0;
-  return dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_NVFP4 ? 16 : 2;
+  return dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4 ? 16 : 2;
 }
 
 bool cpu_gate_up_f32(int dtype) { return dtype == FLYX_DT_NVFP4; }
@@ -915,6 +1028,7 @@ void cpu_gate_up(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa) {
   if (c0 == c1 || job.rows == 0) return;
   isa = std::min(isa, cpu_gate_up_isa());
   if (job.dtype == FLYX_DT_NVFP4) return nvfp4_rows(job, c0, c1, isa);
+  if (job.dtype == FLYX_DT_GGML_NVFP4) return nvfp4_q8_rows(job, c0, c1, isa);
   if (job.dtype == FLYX_DT_GGML_Q8_0) return q8_0_rows(job, c0, c1, isa);
 #ifdef FLYX_GU_X86
   if (isa >= CpuIsa::avx2) return rows_simd(job, c0, c1, stride, isa);

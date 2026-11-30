@@ -98,17 +98,21 @@ double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast
   return s > 0 ? double(rows * row) / s / 1e9 : 0;
 }
 
-// The hybrid's exact NVFP4 gate|up (cpu_gate_up) over the plane's rows (K / 2 code bytes, then the scales), one row.
-double measure_exact(const uint8_t* plane, int threads, CpuIsa isa) {
+// The hybrid's exact NVFP4 gate|up (cpu_gate_up) over the plane's rows (K / 2 code bytes, then the scales), one row:
+// the vector rounds' order on float32 inputs (FLYX_DT_NVFP4), or the q8 rounds' on 8-bit ones (FLYX_DT_GGML_NVFP4).
+double measure_exact(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
   const size_t row = kHidden / 2 + kHidden / 16, rows = kPlaneBytes / row;
-  const std::vector<float> x(kHidden, 1.f);
+  const std::vector<float> x(kHidden, 1.f), dx(kHidden / 32, 1.f / 127);
+  const std::vector<int8_t> x8(kHidden, 127);
   std::vector<float> out(rows);
   CpuGateUpJob job;
-  job.dtype = FLYX_DT_NVFP4;
+  job.dtype = dtype;
   job.K = kHidden;
   job.payload = plane;
   job.scales = plane + rows * (kHidden / 2);
   job.xf = x.data();
+  job.x = x8.data();
+  job.dx = dx.data();
   job.rows = 1;
   job.out = out.data();
   job.ld_out = rows;
@@ -165,7 +169,9 @@ PathRates measure_rates(const BackendOptions& o) {
     std::memcpy(plane.data() + i, &v, 8);
   }
   r.cpu = measure_cpu_path(plane.data(), r.cpu_threads, cpu_isa_limit(o.expert_simd), o.expert_cpu_kernels);
-  r.exact = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o));
+  // The hybrid's NVFP4 kernel is the one its rounds pair it with (q8: 8-bit inputs; else the vector rounds' order).
+  r.exact = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o),
+                          nvfp4_rounds_of(o.kernels) == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4);
   return r;
 }
 }  // namespace
@@ -224,8 +230,8 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
     }
     const char* source = "";
     PathRates r = expert_path_rates(*o, &source);
-    // NVFP4 goes to the hybrid's CPU only where its rounds take the vector kernels (moe_nvfp4_rounds=vec).
-    if (nvfp4_rounds_of(o->kernels) != kNvfp4RoundsVec) r.exact = 0;
+    // NVFP4 goes to the hybrid's CPU only where its rounds take the vector kernels or 8-bit inputs (vec, q8).
+    if (nvfp4_rounds_of(o->kernels) == kNvfp4RoundsMma) r.exact = 0;
     path = choose_expert_path(r);
     double mapped, hybrid, cpu;
     expert_path_times(r, &mapped, &hybrid, &cpu);

@@ -30,7 +30,12 @@ void check(bool ok, const std::string& what) {
   if (!ok) ++g_fail;
 }
 
-const char* type_name(int dtype) { return dtype == FLYX_DT_NVFP4 ? "NVFP4" : block_type(dtype).name; }
+// FLYX_DT_NVFP4: NVFP4 experts under the vector rounds (float32 inputs); FLYX_DT_GGML_NVFP4: the same planes under the
+// q8 rounds (8-bit inputs).
+bool nvfp4_planes(int dtype) { return dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4; }
+const char* type_name(int dtype) {
+  return dtype == FLYX_DT_NVFP4 ? "NVFP4" : dtype == FLYX_DT_GGML_NVFP4 ? "NVFP4 q8" : block_type(dtype).name;
+}
 
 // E experts of N rows of K weights the CPU takes, random (NVFP4: every e2m1 code, e4m3 scales up to 2^4), in device
 // memory or mapped host pages (the device's pointers are the host's then), gains rs; the payload and scale planes
@@ -48,7 +53,7 @@ TestExperts test_experts(int dtype, int E, int N, int K, float* rs, bool host) {
   t.w.n_experts = E;
   t.w.N = N;
   t.w.rs = rs;
-  if (dtype == FLYX_DT_NVFP4) {
+  if (nvfp4_planes(dtype)) {
     std::vector<uint8_t> q(size_t(E) * N * (K / 2)), sc(size_t(E) * N * (K / 16));
     for (auto& b : q) b = uint8_t(rng());
     for (auto& b : sc) b = uint8_t((rng() & 0x80) | (rng() % 0x58));
@@ -87,11 +92,12 @@ void free_experts(const TestExperts& t) {
 }
 
 // The rounds whose gate|up the CPU's reproduces, which the GPU's side of a test runs: NVFP4's vector kernels
-// (moe_nvfp4_rounds=vec; the default rounds take the tensor cores, whose order the CPU cannot follow), the dp4a tile
-// on 8-bit inputs for the GGML block types (any rounds).
+// (moe_nvfp4_rounds=vec; the default rounds take the tensor cores, whose order the CPU cannot follow) or its q8 rounds
+// (FLYX_DT_GGML_NVFP4), the dp4a tile on 8-bit inputs for the GGML block types (any rounds).
 Launch paired_rounds(int dtype, KernelOptions* storage) {
   *storage = opts(TL);
   if (dtype == FLYX_DT_NVFP4) storage->moe_nvfp4_rounds = kNvfp4RoundsVec;
+  if (dtype == FLYX_DT_GGML_NVFP4) storage->moe_nvfp4_rounds = kNvfp4RoundsQ8;
   Launch L = TL;
   L.opt = storage;
   return L;
@@ -359,11 +365,12 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
       f.W = w.q;
       f.S = w.s;
     } else {
+      const ExpertMat blocks = nvfp4_q8_view(w);  // NVFP4's planes as the q8 rounds' blocks; GGML ones as they are
       f.q8_a = sc.q8_a;
       f.q8_d = sc.q8_d;
       f.q8_s = sc.q8_s;
-      f.W = w.blk.data;
-      f.D = w.blk.scales;
+      f.W = blocks.blk.data;
+      f.D = blocks.blk.scales;
     }
     f.RS = rs;
     f.N = N;
@@ -621,7 +628,7 @@ void test_hybrid_gate_up() {
           "hybrid_take: a measured table, and whether a round can hand over any");
   }
   for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
-                    FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4}) {
+                    FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4}) {
     // K=256: 8 groups, 24 lanes idle; 2304: 72 groups (a last round of 8); 4352: 136 (two rounds and 8).  NVFP4's
     // 16-value groups: 16, 144 (a last round of 16) and 272.
     hybrid_case(dtype, 256, 5, 1, true);
@@ -629,7 +636,8 @@ void test_hybrid_gate_up() {
     hybrid_case(dtype, 2304, 35, 4, true);
     hybrid_case(dtype, 4352, 9, 16, true);
   }
-  for (int dtype : {FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4})
+  for (int dtype :
+       {FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4})
     for (int R : {1, 4})
       for (bool fused : {true, false})
         for (HybridMode mode : {HybridMode::in_time, HybridMode::refused, HybridMode::late, HybridMode::busy,
@@ -638,7 +646,7 @@ void test_hybrid_gate_up() {
   // Every gate|up type the CPU takes at Inkling-2's shape, rounds of 1 and 4 rows: the CPU's answer in time, and the
   // GPU's own pairs where it is late, both the bits of the GEMM the round runs.
   for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
-                    FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4})
+                    FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4})
     for (int R : {1, 4})
       for (bool fused : {true, false})
         for (HybridMode mode : {HybridMode::in_time, HybridMode::late})

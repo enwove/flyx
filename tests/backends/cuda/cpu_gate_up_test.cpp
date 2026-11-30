@@ -20,7 +20,8 @@ struct Type {
 constexpr Type types[] = {{FLYX_DT_GGML_IQ1_S, "IQ1_S"},     {FLYX_DT_GGML_IQ2_XXS, "IQ2_XXS"},
                           {FLYX_DT_GGML_IQ2_XS, "IQ2_XS"},   {FLYX_DT_GGML_IQ2_S, "IQ2_S"},
                           {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS"}, {FLYX_DT_GGML_Q8_0, "Q8_0"},
-                          {FLYX_DT_NVFP4, "NVFP4"}};
+                          {FLYX_DT_NVFP4, "NVFP4"},          {FLYX_DT_GGML_NVFP4, "NVFP4 q8"}};
+bool nvfp4_planes(int dtype) { return dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4; }
 
 struct Fixture {
   std::vector<uint8_t> payload, scales;
@@ -38,7 +39,7 @@ struct Fixture {
     x.resize(size_t(rows) * k);
     dx.resize(x.size() / 32);
     for (size_t i = 0; i < bytes; ++i) payload[i] = uint8_t(rng());
-    if (dtype == FLYX_DT_NVFP4) {
+    if (nvfp4_planes(dtype)) {
       for (size_t i = 0; i < scale_bytes; ++i) scales[i] = uint8_t(rng());  // every e4m3 byte, 0x7F read as 480
     } else {
       for (size_t i = 0; i < scale_bytes / 2; ++i) {
@@ -85,8 +86,8 @@ float half_value(uint16_t h) {
   return h & 0x8000 ? -v : v;
 }
 
-// The scalar NVFP4 and Q8_0 sums against float64 of the same values (a decoding check: the bits are the GPU's, which
-// op_test_hybrid compares): within 1e-5 of the sum of the products' magnitudes.
+// The scalar NVFP4 (on float32 or 8-bit inputs) and Q8_0 sums against float64 of the same values (a decoding check:
+// the bits are the GPU's, which op_test_hybrid compares): within 1e-5 of the sum of the products' magnitudes.
 bool near_float64(const Fixture& f, const std::vector<float>& got, const std::vector<int>& src,
                   const std::vector<int>& dst, int c0, int c1) {
   static constexpr float kFp4[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
@@ -94,7 +95,7 @@ bool near_float64(const Fixture& f, const std::vector<float>& got, const std::ve
   for (int r = 0; r < f.job.rows; ++r)
     for (int n = c0; n < c1; ++n) {
       double sum = 0, size = 0;
-      if (f.job.dtype == FLYX_DT_NVFP4) {
+      if (nvfp4_planes(f.job.dtype)) {
         const uint8_t* q = f.job.payload + size_t(n) * (K / 2);
         const auto* sc = static_cast<const uint8_t*>(f.job.scales) + size_t(n) * (K / 16);
         for (int i = 0; i < K; ++i) {
@@ -102,7 +103,10 @@ bool near_float64(const Fixture& f, const std::vector<float>& got, const std::ve
           const double w = (code & 8 ? -1 : 1) * double(kFp4[code & 7]);
           const double scale = (b & 0x80 ? -1 : 1) * ((b & 0x78) ? std::ldexp(1.0 + (b & 7) / 8.0, ((b >> 3) & 15) - 7)
                                                                  : std::ldexp(double(b & 7), -9));
-          const double p = w * scale * double(f.xf[size_t(src[r]) * K + i]);
+          const double input = f.job.dtype == FLYX_DT_NVFP4
+                                   ? double(f.xf[size_t(src[r]) * K + i])
+                                   : double(f.x[size_t(src[r]) * K + i]) * double(f.dx[size_t(src[r]) * (K / 32) + i / 32]);
+          const double p = w * scale * input;
           sum += p;
           size += std::fabs(p);
         }
@@ -141,7 +145,7 @@ int check() {
         std::vector<float> ref(size, -4321.5f), actual;
         f.job.out = ref.data();
         cpu_gate_up(f.job, 2, n, CpuIsa::scalar);
-        if ((t.dtype == FLYX_DT_NVFP4 || t.dtype == FLYX_DT_GGML_Q8_0) && !near_float64(f, ref, src, dst, 2, n)) {
+        if ((nvfp4_planes(t.dtype) || t.dtype == FLYX_DT_GGML_Q8_0) && !near_float64(f, ref, src, dst, 2, n)) {
           std::fprintf(stderr, "%s K=%d rows=%d: the scalar sums are not the float64 ones\n", t.name, k, rows);
           return 1;
         }
