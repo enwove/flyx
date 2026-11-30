@@ -831,12 +831,45 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   // The table a visit's take stays within, and the online share's start (of 255): by default every candidate within
   // reach and half of them at first; a share asked for, that share and all of it; the measured tables, all of them.
   const int share = std::min(o.expert_hybrid_share, 100);
-  int start = 255;
-  if (share >= 0 || share == -1) {
+  int start = 255, ceiling = 255;
+  bool spin_first = false;
+  const bool timed = share == -3 && !model->ddr.points.empty();
+  if (timed) {
+    // Balance cold bytes at c/(c+g). The joint GPU rate and CPU-alone rate bound the
+    // possible overlap: the CPU also reads while resident GPU work runs. Convert that
+    // upper bound to the handoff's gate|up fraction; measured rounds choose within it.
+    const auto& points = model->ddr.points;
+    const auto* point = &points.front();
+    for (const auto& p : points) if (p.cpu_threads <= hybrid_->threads()) point = &p;
+    double max_share = 0, max_gate_fraction = 0;
+    for (const auto& layer : pairs_) if (layer.cpu_ok) {
+      const double gate = double(layer.gate.payload + layer.gate.scales);
+      if (gate <= 0) continue;
+      const double fraction = gate / (gate + layer.down.payload + layer.down.scales);
+      max_gate_fraction = std::max(max_gate_fraction, fraction);
+      max_share = std::max(max_share, point->cpu_alone / (point->gpu_read + point->cpu_alone) / fraction);
+    }
+    ceiling = int(std::ceil(255 * std::min(1., max_share)));
+    // Consider the two measured pool sizes bracketing the initial share. Start spinning only
+    // when even the better GPU rate loses more traffic than the most eligible layer can
+    // displace. A gap in the measured curve then cannot prematurely suppress useful work.
+    const double initial_share = std::min(128, ceiling) / 255.;
+    const double threads = hybrid_->threads() * initial_share;
+    double gpu = points.back().gpu_read;
+    for (size_t i = 1; i < points.size(); ++i) {
+      const auto& lo = points[i - 1];
+      const auto& hi = points[i];
+      if (threads > hi.cpu_threads) continue;
+      gpu = std::max(lo.gpu_read, hi.gpu_read);
+      break;
+    }
+    spin_first = gpu < points.front().gpu_read * (1 - initial_share * max_gate_fraction);
+  }
+  if (share != -2) {
     const HybridTake take = hybrid_share_take(share >= 0 ? share * 10 : 1000);
     for (auto& layer : pairs_)
       if (layer.cpu_ok) layer.hybrid_take[0] = layer.hybrid_take[1] = take;
-    if (share == -1) start = 128;
+    if (share < 0) start = std::min(128, ceiling);
   } else {
     measured_takes(model, isa);
   }
@@ -854,8 +887,11 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       layer.hybrid_share = static_cast<const volatile uint8_t*>(device);
       layer.hybrid_index = index++;
     }
-  hybrid_->tune(hybrid_share_.host, start);
-  if (verbose_ && share == -1)
+  hybrid_->tune(hybrid_share_.host, start, ceiling, timed, spin_first);
+  if (verbose_ && timed)
+    std::fprintf(stderr, "flyx-cuda: hybrid time per committed token, %d workers, DDR share ceiling %d/255, initial cap %d/255\n",
+                 hybrid_->threads(), ceiling, spin_first ? 0 : ceiling);
+  else if (verbose_ && (share == -1 || share == -3))
     std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s), a share of a visit's host experts tuned "
                          "online from half\n", hybrid_->threads(), isa_name);
   else if (verbose_ && share >= 0)

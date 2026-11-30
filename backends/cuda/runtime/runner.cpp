@@ -17,6 +17,7 @@
 #include "backends/cuda/runtime/strata_snapshot.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/split_round.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "ops/vision/ref.h"
 
 namespace flyx::cuda {
@@ -563,16 +564,33 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     if (sample_last && m->offload) {
       lock.unlock();
       if (reads.owns_lock()) reads.unlock();
+      if (s->bus_bill) s->bus_bill->mark(s);
       m->offload->finish_prompt(s->st);
+      if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
     }
     return 0;
   });
 }
 
 int request_boundary(flyx_seq* s, int32_t begin) {
-  if (!s || !s->m->offload) return 0;
+  if (!s) return 0;
   return guarded([&] {
-    s->m->offload->request_boundary(begin != 0, s->st);
+    if (begin && s->m->opt.bus_bill) {
+      const auto* o = s->m->offload.get();
+      const uint32_t path = !o ? 0 : o->maps_experts() ? (o->hybrid() ? 2 : 1) : o->experts() ? 3 : 0;
+      const int hosted = int(std::count_if(s->kv.begin(), s->kv.end(), [](const KvBuf& b) { return b.copy_hosted; }));
+      s->bus_bill = std::make_unique<BusBill>(s->m, s->m->opt.bus_bill, path, hosted);
+    }
+    if (s->bus_bill) {
+      if (!begin) s->bus_bill->end_decode();
+      s->bus_bill->mark(s);
+    }
+    if (s->m->offload) s->m->offload->request_boundary(begin != 0, s->st);
+    if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
+    if (!begin && s->bus_bill) {
+      s->bus_bill->publish(s->m->verbose);
+      s->bus_bill.reset();
+    }
     return 0;
   });
 }
@@ -1691,13 +1709,15 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     const bool shared = s->uses_shared_prefill();
     std::unique_lock<std::mutex> prefill_lock(s->m->prefill_mu, std::defer_lock);
     if (shared) prefill_lock.lock();
-    const RoundPass r = round_pass(p, s, g, shared);
+    const bool audit = s->bus_bill && s->bus_bill->launch(!p->adaptive());
+    RoundPass r = round_pass(p, s, g, shared);
+    if (audit) r.ps.audit = s->bus_bill.get();
     const Pass& ps = r.ps;
     const auto& key = r.key;
     const int prefix = r.prefix;
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
-    const bool page_exact = s->has_page_exact(ps.strata, ps.rows);
+    const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows);
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
     // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  The old
@@ -1789,6 +1809,13 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         }
       }
     }
+    flyx_seq::TimedHybridRound* timed = nullptr;
+    if (s->hybrid_timing && !audit) {
+      timed = &s->hybrid_timing[(s->seq_no + 1) % kRing];
+      if (!timed->begin) CK(cudaEventCreate(&timed->begin));
+      timed->revision = s->m->offload->hybrid()->revision(ps.rows);
+      CK(cudaEventRecord(timed->begin, s->st));
+    }
     if (it != s->graph.end()) {
       if (it->second.split) {
         it->second.split->launch(ps);
@@ -1802,9 +1829,11 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       record();
       ++s->graph_stats.without_graph;
     }
+    if (timed) timed->pending = true;  // the ring's own completion event ends this timing interval
     ++s->seq_no;
     CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
     s->pending.push_back({'R', ps.rows});
+    if (s->bus_bill) s->bus_bill->submitted(ps);
     if (p->resident_routes) s->m->offload->count_fully_resident(p->resident_routes * ps.rows);
     s->update_write_hi();
     CK(cudaGetLastError());
@@ -1923,6 +1952,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     for (int i = 0, at = 0; i < n; ++i) {
       const int idx = ord[i];
       flyx_seq* s = seqs[idx];
+      if (s->bus_bill) s->bus_bill->launch(false);
       const int seq_rows = plans[idx]->width + 1;
       const int strata = s->strata_phase(seq_rows);
       if (s->has_page_exact(strata, seq_rows)) any_page_exact = true;
@@ -2028,6 +2058,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       CK(cudaEventRecord(s->ev[s->seq_no % kRing], B.st));
       const auto& phase = bp.seq[size_t(i)];
       s->pending.push_back({'R', phase.rows});
+      if (s->bus_bill) s->bus_bill->submitted(phase);
       if (phase.p->resident_routes) m->offload->count_fully_resident(phase.p->resident_routes * phase.rows);
       s->update_write_hi();
       CK(cudaStreamWaitEvent(s->st, B.done, 0));  // what the sequence does next, after this round
@@ -2058,6 +2089,19 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     // A round writes its rows from the position it started at (its accepted ones, then the rest), stopped or not.
     if (kind == 'R') s->ring_hi = std::max(s->ring_hi, out->position - out->n_tokens + rows);
     s->pending.pop_front();
+    if (kind == 'R' && s->hybrid_timing) {
+      auto& timed = s->hybrid_timing[seq % kRing];
+      if (timed.pending) {
+        timed.pending = false;
+        const int actual = out->n_drafts + 1;
+        if ((actual >= kHybridTakeWideRows) == (rows >= kHybridTakeWideRows)) {
+          float ms = 0;
+          CK(cudaEventElapsedTime(&ms, timed.begin, s->ev[seq % kRing]));
+          s->m->offload->hybrid()->completed(rows, out->n_tokens, int64_t(double(ms) * 1e6), timed.revision);
+        }
+      }
+    }
+    if (kind == 'R' && s->bus_bill) s->bus_bill->committed(out->position, out->n_tokens);
     if (kind == 'R' && out->n_tokens > 0) {
       s->drain_page_host(seq, out->position, out->n_tokens);
       s->meta[flyx_round_slot(s->round)] = {true, out->position - out->n_tokens, out->n_tokens, s->rope_delta};

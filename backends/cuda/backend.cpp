@@ -261,9 +261,9 @@ OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
 OptionSpec share_opt(const char* name, int BackendOptions::*field) {
   OptionSpec spec = whole_opt(name, field);
   spec.parse = [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
-    int v = value == "-2" ? -2 : -1;
-    if (value != "-1" && value != "-2" && (!parse_whole_val(key, value, &v, error) || v > 100))
-      return *error = key + " takes -1 (the online share), -2 (the measured take) or a percent from 0 to 100, not \"" +
+    int v = value == "-3" ? -3 : value == "-2" ? -2 : -1;
+    if (value != "-3" && value != "-1" && value != "-2" && (!parse_whole_val(key, value, &v, error) || v > 100))
+      return *error = key + " takes -3 (timed per token), -1 (the online share), -2 (the measured take) or a percent from 0 to 100, not \"" +
                       value + "\"", false;
     options->*field = v;
     return true;
@@ -273,6 +273,8 @@ OptionSpec share_opt(const char* name, int BackendOptions::*field) {
 
 const std::vector<OptionSpec>& option_specs() {
   static const std::vector<OptionSpec> specs = {
+      flag_opt("ddr_probe", &BackendOptions::ddr_probe),
+      whole_opt("bus_bill", &BackendOptions::bus_bill),
       whole_opt("gpu_layers", &BackendOptions::gpu_layers),
       whole_opt("gpu_experts", &BackendOptions::gpu_experts),
       whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),
@@ -940,6 +942,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   try {
     CK(cudaSetDevice(0));
     CK(cudaFree(nullptr));  // the context, here rather than in the first upload
+    if (m->opt.ddr_probe || (m->opt.expert_hybrid && m->opt.expert_hybrid_share == -3))
+      m->ddr = machine_ddr_envelope(m->verbose);
     t[1] = load_clock();
     bind(m.get(), *desc, &load_times);
     t[2] = load_clock();
@@ -1070,6 +1074,7 @@ void close_model(flyx_bmodel* m) {
                  batch->launched, double(batch->sequences) / batch->launched, double(batch->rows) / batch->launched,
                  batch->captured);
   if (m->offload) m->offload->report(stderr);
+  if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;
 }
 
