@@ -217,6 +217,13 @@ struct KernelOptions {
   bool side_loop_msg = true;  // side stream (with side_stream): the loop messages beside the sublayer's mix
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
+  // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched):
+  bool moe_stage_once = false;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and
+                                // the stage buffer sized for a whole pass of cold 8-bit inputs
+  bool moe_q8_fast = false;     // Q8_0 experts' prompt MMQ: 64x128x64 tiles, 3-stage cp.async, swizzled ldmatrix;
+                                // the weighted sums of the down pairs in float4
+  bool moe_w4a4_fast = false;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
+                                // sm_120a e2m1x2 conversions
 };
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
 // GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the
@@ -2124,7 +2131,7 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
 // the ones this GEMM would group (0: group them here).
 // Reduce unweighted GPU and CPU slots in the router's original order.
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
-                   bool accumulate, cudaStream_t st);
+                   bool accumulate, cudaStream_t st, bool fast = false);
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
               const bf16* act_bf16 = nullptr, int grouped = 0);
@@ -2242,9 +2249,17 @@ void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t*
                    ResidentRoutes resident = {});
 void moe_resident_ids(const int* ids, int* safe, int pairs, int hot, cudaStream_t st);
 
+// What a MoE stage buffer (MoeScratch's aliased q8_a / bf16_a / a4 views) holds of one projection's inputs, whole:
+// nothing, the FP4 planes (moe_quant_a4), the bf16 rows, or the 8-bit rows without or with their 16-value sums.
+enum class MoeStaged : int { none = 0, a4, bf16, q8, q8_mins };
 // For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
 struct BankRange {
   int first = -1, count = 0;
+  // Option moe_stage_once: the caller's record of what the stage buffer holds of this projection's inputs, shared by
+  // the bank calls of one projection of one layer, which all read the same rows (gate|up the normed rows, down the
+  // activations).  A call that takes its rows in one chunk stages nothing when an earlier call left them whole in the
+  // form it reads; every staging updates the record.  null: each call stages its own (the same values either way).
+  MoeStaged* staged = nullptr;
 };
 struct BankDispatch {
   BankRange range;

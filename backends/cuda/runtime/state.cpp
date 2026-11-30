@@ -102,13 +102,21 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.moe_experts = std::max(n.moe_experts, e->n_experts);
       n.moe_topk = std::max(n.moe_topk, e->top_k);
       n.moe_inter = std::max(n.moe_inter, e->inter);
-      n.moe_nvfp4 |= e->gate_up.q || e->down.q || e->up.q;
-      // Streamed cold banks launch one bounded tile at a time. Resident and directly mapped
-      // projections can group a whole pass when their GGML inputs use the prompt MMQ kernel.
-      if (m->opt.kernels.moe_mmq && !e->cold_gu) {
+      // Option moe_stage_once: a CPU path's staged pass groups and stages its cold banks over the whole pass, so the
+      // stage buffer counts their inputs too (NVFP4 banks of a layer with no resident NVFP4 expert, and 8-bit MMQ
+      // inputs, which otherwise fit the bf16 view only where moe_nvfp4=1 widens it).  Without it the cold banks'
+      // staging takes chunks of what the resident experts size, the same bits.
+      const bool stage_cold = m->opt.kernels.moe_stage_once;
+      auto cold_nvfp4 = [](const auto& c) { return c && c->nvfp4; };
+      n.moe_nvfp4 |= e->gate_up.q || e->down.q || e->up.q ||
+                     (stage_cold && (cold_nvfp4(e->cold_gu) || cold_nvfp4(e->cold_down)));
+      // Directly mapped and resident projections group a whole pass when their GGML inputs use the prompt MMQ kernel.
+      if (m->opt.kernels.moe_mmq && (!e->cold_gu || stage_cold)) {
         auto mmq = [](const ExpertMat& w) { return w.packed() && w.blk.q8 && moe_mmq_type(w.blk.dtype); };
-        if (mmq(e->gate_up) || mmq(e->up)) n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->hidden));
-        if (mmq(e->down))
+        auto cold_mmq = [&](const auto& c) { return stage_cold && c && c->q8 && moe_mmq_type(c->dtype); };
+        if (mmq(e->gate_up) || mmq(e->up) || cold_mmq(e->cold_gu))
+          n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->hidden));
+        if (mmq(e->down) || cold_mmq(e->cold_down))
           n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_mul(size_t(e->top_k), size_t(e->inter)));
       }
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);

@@ -20,6 +20,11 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
   // calls of chunk_rows (256) a 4,096-row pass read each routed expert's weights 16 times, its inputs staged and its
   // routes grouped as often.
   const int whole = std::max(scratch.chunk_rows, scratch.group_rows);
+  // Option moe_stage_once: every call of one projection (the resident experts' and each bank's) reads the same rows,
+  // so the first that stages them whole leaves them for the rest (BankRange::staged).  Only the dispatcher's staging
+  // writes the stage buffer here, and every gate|up call comes before the first down call (begin_down resets this).
+  MoeStaged staged = MoeStaged::none;
+  MoeStaged* const stage_record = opts(L).moe_stage_once ? &staged : nullptr;
   auto launch = [&](bool down, const ExpertMat& mat, int first) {
     const int capacity = mat.q && moe_nvfp4_vec(L, ps.rows) ? std::min(whole, FLYX_MAX_ROWS) : whole;
     for (int base = 0; base < ps.rows;) {
@@ -30,13 +35,16 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
       sc.down_buf += size_t(base) * K * H;
       const int* ids = b.moe_idx + size_t(base) * K;
       float* act = b.moe_act + size_t(base) * K * I;
+      // A call over part of the pass (vec kernels' 16 rows) has other rows: it neither reuses nor leaves a staging.
+      if (rows != ps.rows) staged = MoeStaged::none;
+      const BankRange bank{first, mat.n_experts, rows == ps.rows ? stage_record : nullptr};
       if (down) {
         moe_bank_down(act, I, mat, ids, b.moe_w + size_t(base) * K, rows, K, H, I, out + size_t(base) * H, H,
-                      accumulate, &sc, L, nullptr, 0, {{first, mat.n_experts}, true});
+                      accumulate, &sc, L, nullptr, 0, {bank, true});
       } else {
         float* gu = b.moe_gu + size_t(base) * K * 2 * I;
         moe_bank_gate_up(b.h + size_t(base) * H, H, mat, ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
-                         fused ? act : gu, fused ? I : 2 * I, &sc, L, false, nullptr, {first, mat.n_experts});
+                         fused ? act : gu, fused ? I : 2 * I, &sc, L, false, nullptr, bank);
       }
       base += rows;
     }
@@ -96,6 +104,7 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
   auto begin_down = [&] {
     if (started_down) return;
     started_down = true;
+    staged = MoeStaged::none;  // down reads the activations, not the normed rows
     if (!fused)
       situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st,
                 moe_situ_exact(L, ps.rows, f.gate_up));
@@ -113,7 +122,7 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     }
   }
   begin_down();
-  moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st);
+  moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast);
 }
 // The host side of one chunk of a visit once its routes and inputs are in host memory (ws.ids, ws.input): the cold
 // pairs' rows into ws.cpu_slots, and the counters.  The launching thread runs it for the visits it waits on itself, the

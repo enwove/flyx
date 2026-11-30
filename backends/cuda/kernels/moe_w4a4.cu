@@ -289,6 +289,128 @@ __global__ void __launch_bounds__(kThreads, 1)
   }
 }
 
+// Fast single-pass NVFP4 activation quantizer for K <= 2048 (K % 16 == 0): each thread reads its 16 floats once into
+// registers, computes block/row amax via warp+block reduction, and uses sm_120a hardware e2m1x2 / f16x2 conversions.
+// Canonicalizes -0 nibbles to +0 so every byte is bit-identical to k_moe_quant_a4.
+__device__ __forceinline__ uint32_t f32x8_to_e2m1x8_hw(float a0, float a1, float a2, float a3, float a4, float a5,
+                                                       float a6, float a7) {
+  uint32_t w;
+  asm("{ .reg .b8 r0, r1, r2, r3;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 r0, %2, %1;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 r1, %4, %3;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 r2, %6, %5;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 r3, %8, %7;\n"
+      "  mov.b32 %0, {r0, r1, r2, r3}; }\n"
+      : "=r"(w)
+      : "f"(a0), "f"(a1), "f"(a2), "f"(a3), "f"(a4), "f"(a5), "f"(a6), "f"(a7));
+  // e2m1_nearest maps -0.0 (code 8) to +0.0 (code 0); clear the sign bit of any zero-magnitude nibble.
+  const uint32_t nz = (w | (w >> 1) | (w >> 2)) & 0x11111111u;
+  return w & ~(0x88888888u & ~(nz << 3));
+}
+
+__device__ __forceinline__ void e2m1x8_to_f32x8_hw(uint32_t w, float out[8]) {
+  uint32_t h0, h1, h2, h3;
+  asm("{ .reg .b8 b0, b1, b2, b3;\n"
+      "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+      "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+      "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+      "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+      "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
+      : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+      : "r"(w));
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+  const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+  const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
+  out[0] = f0.x, out[1] = f0.y, out[2] = f1.x, out[3] = f1.y;
+  out[4] = f2.x, out[5] = f2.y, out[6] = f3.x, out[7] = f3.y;
+}
+
+template <int TERMS, int THREADS, int ROWS_PER_CTA>
+__global__ void __launch_bounds__(THREADS)
+    k_moe_quant_a4_fast(const float* x, int ldx, int rows, int K, uint8_t* __restrict__ q, uint8_t* __restrict__ s,
+                        float* __restrict__ inv) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int TPR = THREADS / ROWS_PER_CTA;  // threads per row (32, 64, 128, or 256)
+  constexpr int WPR = TPR / 32;                // warps per row (1, 2, 4, or 8)
+  const int tid = int(threadIdx.x);
+  const int local_r = tid / TPR;
+  const int b = tid - local_r * TPR;
+  const int r = int(blockIdx.x) * ROWS_PER_CTA + local_r;
+  const int nb = K >> 4;
+
+  float v[16];
+  float bmax = 0.f;
+  const bool active = r < rows && b < nb;
+  if (active) {
+    const float* xr = x + size_t(r) * ldx + 16 * b;
+    if ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0) {
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const float4 f = reinterpret_cast<const float4*>(xr)[c];
+        v[4 * c] = f.x, v[4 * c + 1] = f.y, v[4 * c + 2] = f.z, v[4 * c + 3] = f.w;
+        bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w))));
+      }
+    } else {
+#pragma unroll
+      for (int e = 0; e < 16; ++e) {
+        v[e] = xr[e];
+        bmax = fmaxf(bmax, fabsf(v[e]));
+      }
+    }
+  }
+  float amax = bmax;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  if constexpr (WPR > 1) {
+    __shared__ float sm_max[ROWS_PER_CTA][WPR];
+    const int w = b >> 5;
+    if ((b & 31) == 0) sm_max[local_r][w] = amax;
+    __syncthreads();
+    amax = sm_max[local_r][0];
+#pragma unroll
+    for (int i = 1; i < WPR; ++i) amax = fmaxf(amax, sm_max[local_r][i]);
+  }
+  if (!active) return;
+
+  const float gs = amax > 0.f ? __fdiv_rn(kNvfp4RowRange, amax) : 1.f;
+  if (b == 0) inv[r] = __fdiv_rn(1.f, gs);
+
+  const uint8_t sc = nvfp4_block_scale(bmax, gs);
+  const float sv = e4m3_to_float(sc), f = sv > 0.f ? __fdiv_rn(gs, sv) : 0.f;
+  const uint32_t lo = f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f), __fmul_rn(v[3], f),
+                                         __fmul_rn(v[4], f), __fmul_rn(v[5], f), __fmul_rn(v[6], f), __fmul_rn(v[7], f));
+  const uint32_t hi = f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f), __fmul_rn(v[11], f),
+                                         __fmul_rn(v[12], f), __fmul_rn(v[13], f), __fmul_rn(v[14], f), __fmul_rn(v[15], f));
+  *reinterpret_cast<uint2*>(q + size_t(r) * (K / 2) + 8 * b) = make_uint2(lo, hi);
+  s[size_t(r) * (K / 16) + b] = sc;
+
+  if constexpr (TERMS == 2) {
+    float c1_lo[8], c1_hi[8];
+    e2m1x8_to_f32x8_hw(lo, c1_lo);
+    e2m1x8_to_f32x8_hw(hi, c1_hi);
+    float rest[16], rmax = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      rest[e] = __fsub_rn(__fmul_rn(v[e], gs), __fmul_rn(c1_lo[e], sv));
+      rmax = fmaxf(rmax, fabsf(rest[e]));
+      rest[8 + e] = __fsub_rn(__fmul_rn(v[8 + e], gs), __fmul_rn(c1_hi[e], sv));
+      rmax = fmaxf(rmax, fabsf(rest[8 + e]));
+    }
+    const uint8_t sc2 = nvfp4_block_scale(rmax, 1.f);
+    const float sv2 = e4m3_to_float(sc2), f2 = sv2 > 0.f ? __fdiv_rn(1.f, sv2) : 0.f;
+    const uint32_t lo2 = f32x8_to_e2m1x8_hw(__fmul_rn(rest[0], f2), __fmul_rn(rest[1], f2), __fmul_rn(rest[2], f2),
+                                            __fmul_rn(rest[3], f2), __fmul_rn(rest[4], f2), __fmul_rn(rest[5], f2),
+                                            __fmul_rn(rest[6], f2), __fmul_rn(rest[7], f2));
+    const uint32_t hi2 = f32x8_to_e2m1x8_hw(__fmul_rn(rest[8], f2), __fmul_rn(rest[9], f2), __fmul_rn(rest[10], f2),
+                                            __fmul_rn(rest[11], f2), __fmul_rn(rest[12], f2), __fmul_rn(rest[13], f2),
+                                            __fmul_rn(rest[14], f2), __fmul_rn(rest[15], f2));
+    *reinterpret_cast<uint2*>(q + (size_t(rows) + r) * (K / 2) + 8 * b) = make_uint2(lo2, hi2);
+    s[(size_t(rows) + r) * (K / 16) + b] = sc2;
+  }
+}
+
 template <int TERMS, bool PAIRED>
 bool prepare_one() {
   cudaFuncAttributes a{};
@@ -337,6 +459,26 @@ void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, con
   const size_t codes = size_t(kMoeA4Terms) * rows * (K / 2), scales = size_t(kMoeA4Terms) * rows * (K / 16);
   uint8_t* s = planes + (codes + 255) / 256 * 256;
   float* inv = reinterpret_cast<float*>(s + (scales + 255) / 256 * 256);
+  if (opts(L).moe_w4a4_fast && K % 16 == 0 && K <= 4096) {
+    if (K <= 512) {
+      launch_dependent(k_moe_quant_a4_fast<kMoeA4Terms, 128, 4>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K,
+                       planes, s, inv);
+      return;
+    }
+    if (K <= 1024) {
+      launch_dependent(k_moe_quant_a4_fast<kMoeA4Terms, 128, 2>, dim3(ceil_div(rows, 2)), dim3(128), L, x, ldx, rows, K,
+                       planes, s, inv);
+      return;
+    }
+    if (K <= 2048) {
+      launch_dependent(k_moe_quant_a4_fast<kMoeA4Terms, 128, 1>, dim3(rows), dim3(128), L, x, ldx, rows, K, planes, s,
+                       inv);
+      return;
+    }
+    launch_dependent(k_moe_quant_a4_fast<kMoeA4Terms, 256, 1>, dim3(rows), dim3(256), L, x, ldx, rows, K, planes, s,
+                     inv);
+    return;
+  }
   launch_dependent(k_moe_quant_a4<kMoeA4Terms>, dim3(ceil_div(rows, 4)), dim3(128), L, x, ldx, rows, K, planes, s,
                    inv);
 }
