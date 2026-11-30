@@ -23,7 +23,8 @@ struct ColdQ8 {
 // Bound the pinned buffers and scratch by chunk size, independently of prompt length.
 struct ColdShape {
   static constexpr int chunk = FLYX_MAX_ROWS;
-  size_t bank_bytes = 0;
+  size_t bank_bytes = 0, archive_bytes = 0;
+  bool bounce = false;
   size_t inputs = 0, pairs = 0, outputs = 0, activations = 0;
   void include(int hidden, int inter, int top_k) {
     size_t count = size_mul(chunk, size_t(top_k));
@@ -37,12 +38,14 @@ struct ColdShape {
   }
   size_t quant_bytes() const { return size_mul((inputs + 31) / 32 + (activations + 31) / 32, sizeof(ColdQ8)); }
   size_t pinned_bytes() const {
+    const size_t staging_host = bounce ? size_mul(2, bank_bytes) : archive_bytes;
     return size_add(pairs ? sizeof(uint32_t) : 0,
                     size_add(size_mul(size_add(inputs, outputs), sizeof(float)),
-                             size_add(size_mul(pairs, sizeof(int)), size_mul(2, bank_bytes))));
+                             size_add(size_mul(pairs, sizeof(int)), staging_host)));
   }
   size_t pageable_bytes() const {
-    return size_add(quant_bytes(), size_add(size_mul(activations, sizeof(float)), size_mul(pairs, sizeof(int))));
+    return size_add(bounce ? archive_bytes : 0,
+                    size_add(quant_bytes(), size_add(size_mul(activations, sizeof(float)), size_mul(pairs, sizeof(int)))));
   }
 };
 
@@ -120,13 +123,18 @@ struct ColdMatrix {
   std::vector<float> scales;
   ExpertBankLayout bank{};
   std::vector<uint8_t> archive;
+  uint8_t* archive_pinned = nullptr;
+  size_t archive_size_ = 0;
+  uint8_t* archive_data() { return archive_pinned ? archive_pinned : archive.data(); }
+  const uint8_t* archive_data() const { return archive_pinned ? archive_pinned : archive.data(); }
+  size_t archive_bytes() const { return archive_size_; }
   struct DevicePlanes {
     void* payload = nullptr;
     void* scale = nullptr;
     float* gains = nullptr;
   } resident;
   void exchange(int hot_slot, int cold_slot, int total, uint8_t* bounce);
-  void pack_banks(const ExpertLayout& layout, size_t all);
+  void pack_banks(const ExpertLayout& layout, size_t all, uint8_t* pinned = nullptr);
   ColdMatrix(const flyx_weight& w, int hot, const ExpertLayout& layout);
   size_t bytes() const { return data.size() + scales.size() * sizeof(float) + archive.size(); }
   void prepare(float* input, bool vector_nvfp4) const;

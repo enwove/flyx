@@ -18,6 +18,12 @@ void OffloadPlan::fit_pinned(uint64_t budget) {
     pageable_bytes = size_add(pageable_bytes, stream.host_bytes);
     bounce_layers = true;
   }
+  if (pinned_bytes <= budget) return;
+  if (cold.archive_bytes > size_mul(2, cold.bank_bytes) && !cold.bounce) {
+    pinned_bytes = size_add(pinned_bytes - cold.archive_bytes, size_mul(2, cold.bank_bytes));
+    pageable_bytes = size_add(pageable_bytes, cold.archive_bytes);
+    cold.bounce = true;
+  }
   if (pinned_bytes > budget) throw std::runtime_error("offload staging exceeds pinned host budget");
 }
 
@@ -241,7 +247,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       if (o.keep_expert_archive) {
         const auto bank = ExpertBankLayout::from(layout, e, e - hot);
         plan.cold.bank_bytes = std::max(plan.cold.bank_bytes, bank.bytes(bank.count));
-        plan.pageable_bytes = size_add(plan.pageable_bytes, bank.archive_bytes(e - hot));
+        plan.cold.archive_bytes = size_add(plan.cold.archive_bytes, bank.archive_bytes(e - hot));
       }
       const size_t raw = layout.format == ExpertLayout::bf16_rows ? layout.payload_bytes() : src.t->nbytes;
       plan.pageable_bytes =

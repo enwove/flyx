@@ -803,10 +803,10 @@ void expert_estimates() {
       f.hidden = f.inter = k;
       f.n_experts = e;
       f.top_k = 2;
-      f.gate_up = loader.expert_mat(0, plan.hot[0], plan.direct, f.cold_gu);
-      f.down = loader.expert_mat(1, plan.hot[1], plan.direct, f.cold_down);
+      f.gate_up = loader.expert_mat(0, plan.hot[0], plan.direct, f.cold_gu, !plan.cold.bounce);
+      f.down = loader.expert_mat(1, plan.hot[1], plan.direct, f.cold_down, !plan.cold.bounce);
       std::shared_ptr<ColdMatrix> shared;
-      loader.expert_mat(0, plan.hot[0], plan.direct, shared);
+      loader.expert_mat(0, plan.hot[0], plan.direct, shared, !plan.cold.bounce);
       require(shared == f.cold_gu, "same weight has a single archive");
       loader.lin(2);
       loader.finish();
@@ -830,7 +830,8 @@ void expert_estimates() {
                   "prepared nonfinite Q8 groups and elements");
         }
         for (const auto& matrix : {f.cold_gu, f.cold_down}) {
-          const auto raw = matrix->data, packed = matrix->archive;
+          const auto raw = matrix->data;
+          const std::vector<uint8_t> packed(matrix->archive_data(), matrix->archive_data() + matrix->archive_bytes());
           const auto gains = matrix->scales;
           const auto& bank = matrix->bank;
           auto resident = [&] {
@@ -844,10 +845,11 @@ void expert_estimates() {
             return image;
           };
           const auto gpu = resident();
-          std::vector<uint8_t> bounce(bank.bytes(1));
-          matrix->exchange(0, 1, e, bounce.data());
-          matrix->exchange(0, 1, e, bounce.data());
-          require(raw == matrix->data && packed == matrix->archive && gains == matrix->scales && gpu == resident(),
+          matrix->exchange(0, 1, e, nullptr);
+          matrix->exchange(0, 1, e, nullptr);
+          const std::vector<uint8_t> after_packed(matrix->archive_data(),
+                                                  matrix->archive_data() + matrix->archive_bytes());
+          require(raw == matrix->data && packed == after_packed && gains == matrix->scales && gpu == resident(),
                   "exchanging the same expert twice restores the CPU rows, archive and device planes");
         }
         auto& ws = *m.offload->experts();
@@ -887,6 +889,82 @@ void expert_estimates() {
         m.offload->on_session_close(&m);
       }
     }
+  }
+}
+
+void cold_archive_bounce() {
+  constexpr int layers = 3, e = 2, k = 256;
+  std::vector<uint8_t> data(e * 2 * k * 272);
+  std::vector<flyx_tensor_view> views;
+  views.reserve(layers * 3);
+  for (int l = 0; l < layers; ++l) {
+    views.push_back({"gate_up", FLYX_DT_GGML_Q8_0, 3, {e, 2 * k, k}, data.data(), data.size()});
+    views.push_back({"down", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2});
+    views.push_back({"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2});
+  }
+  std::vector<flyx_weight> weights;
+  weights.reserve(views.size());
+  for (int l = 0; l < layers; ++l) {
+    flyx_weight gu{&views[3 * l]};
+    flyx_weight dn{&views[3 * l + 1]};
+    gu.activations = dn.activations = FLYX_ACT_Q8;
+    weights.push_back(gu);
+    weights.push_back(dn);
+    weights.push_back({&views[3 * l + 2]});
+  }
+  std::vector<flyx_block> blocks(layers);
+  for (int l = 0; l < layers; ++l) {
+    auto& b = blocks[l];
+    b.kind = FLYX_BLOCK_MOE;
+    b.moe.hidden = b.moe.inter = k;
+    b.moe.n_experts = e;
+    b.moe.top_k = 2;
+    b.moe.gate_up = 3 * l;
+    b.moe.down = 3 * l + 1;
+    b.moe.router = 3 * l + 2;
+    b.moe.router_bias = -1;
+  }
+  flyx_model_desc d{};
+  d.weights = weights.data();
+  d.n_weights = int(weights.size());
+  d.blocks = blocks.data();
+  d.n_blocks = int(blocks.size());
+  for (bool bounce : {false, true}) {
+    BackendOptions options;
+    options.packed_blocks = true;
+    options.gpu_experts = 0;
+    options.expert_direct = false;
+    options.expert_path_cache = "0";
+    flyx_bmodel m(options);
+    auto plan = plan_offload(d, m.opt);
+    require(!plan.cold.bounce && plan.cold.archive_bytes > 2 * plan.cold.bank_bytes,
+            "multi-layer cold archive starts pinned and exceeds two staging banks");
+    if (bounce) {
+      plan.fit_pinned(plan.pinned_bytes - 1);
+      require(plan.cold.bounce, "tight pinned budget falls back to pageable cold archive with bounce buffers");
+    }
+    WeightLoader loader(&m, d);
+    size_t router_bytes = 0;
+    for (int l = 0; l < layers; ++l) {
+      MoeBlock f{};
+      f.hidden = f.inter = k;
+      f.n_experts = e;
+      f.top_k = 2;
+      f.gate_up = loader.expert_mat(3 * l, plan.hot[3 * l], plan.direct, f.cold_gu, !plan.cold.bounce);
+      f.down = loader.expert_mat(3 * l + 1, plan.hot[3 * l + 1], plan.direct, f.cold_down, !plan.cold.bounce);
+      require(bool(f.cold_gu->archive_pinned) == !bounce && f.cold_gu->archive.empty() == !bounce,
+              "cold archive placement follows bounce flag");
+      const size_t before = m.bytes;
+      loader.lin(3 * l + 2);
+      router_bytes += m.bytes - before;
+      m.blocks.emplace_back(f);
+    }
+    loader.finish();
+    m.offload = std::make_unique<OffloadRuntime>();
+    m.offload->init_experts(&m, plan);
+    require(m.bytes == plan.resident_expert_bytes + plan.workspace_bytes + router_bytes &&
+                m.pinned_bytes == plan.pinned_bytes && m.host_bytes - m.pinned_bytes == plan.pageable_bytes,
+            "cold archive pinned and bounce allocation parity");
   }
 }
 
@@ -981,6 +1059,24 @@ void staging_rollover() {
     std::vector<uint8_t> actual(expected.size());
     CK(cudaMemcpy(actual.data(), output, actual.size(), cudaMemcpyDeviceToHost));
     require(actual == expected, "two staging slots preserve five images across independent sequence streams");
+
+    CK(cudaMemset(output, 0, expected.size()));
+    {
+      StagingRing<2>::Pipeline pipe(ring, readers[0]);
+      uint8_t* cur = pipe.enqueue(0, source, width);
+      for (int pass = 0; pass < passes; ++pass) {
+        uint8_t* next = pass + 1 < passes
+                            ? pipe.enqueue((pass + 1) % 2, source + size_t(pass + 1) * width, width)
+                            : nullptr;
+        pipe.wait(pass % 2);
+        CK(cudaMemcpyAsync(output + size_t(pass) * width, cur, width, cudaMemcpyDeviceToDevice, readers[0]));
+        pipe.release(pass % 2);
+        cur = next;
+      }
+    }
+    CK(cudaStreamSynchronize(readers[0]));
+    CK(cudaMemcpy(actual.data(), output, actual.size(), cudaMemcpyDeviceToHost));
+    require(actual == expected, "pipelined staging ring preserves overlapping uploads");
   }
 }
 
@@ -1246,6 +1342,7 @@ int main() {
     companion_estimates();
     route_budget_and_ticket();
     expert_estimates();
+    cold_archive_bounce();
     ple_beside_offload();
     layer_estimates();
     staging_rollover();
