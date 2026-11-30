@@ -139,6 +139,9 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
   Request in;
   in.label = "chat";
   in.session_key = session_key(req, &body);
+  // A named session is the conversation for the replacement rule too: two clients of one text are two
+  // conversations once each names its own (docs/server.md, Session affinity).
+  if (!in.session_key.empty()) in.conversation_id = "chat:" + in.session_key;
   std::string err;
   bool stream = false, include_usage = false;
   if (!body.contains("messages") ||
