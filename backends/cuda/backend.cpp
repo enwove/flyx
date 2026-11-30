@@ -861,6 +861,7 @@ int probe(flyx_device_info* out) {
   out->mem_total = tot;
   out->reserve_floor = device_reserve_floor();
   out->max_prefill_rows = kMaxPrefillRows;
+  card_of(&out->mem_card, &out->display);
   return 0;
 }
 

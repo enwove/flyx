@@ -170,6 +170,64 @@ int main(int argc, char** argv) {
     check(ok && fs::path(to_path(f.model)).filename() == "Ink-Tiny-Q4_K_M.flyx" && f.drafters.empty(),
           "a packed file: no DSpark drafter taken beside it" + (ok ? "" : ": " + err));
   }
+  {  // a repository of .flyx tiers with a flyx-tiers.json: a name without a tier takes the one it picks for the card
+    const std::string commit(40, 'c');
+    const fs::path cached = tmp / "cache" / "models--acme--Ink-Tiers-flyx";
+    fs::create_directories(cached / "refs");
+    std::ofstream(cached / "refs" / "main", std::ios::binary) << commit;
+    const fs::path snap = cached / "snapshots" / commit;
+    fs::create_directories(snap);
+    flyx::ModelFile gguf;
+    check(gguf.open(from_path(model), &err) &&
+              flyx::modelfile::write_packed(gguf, {}, from_path(snap / "Ink-Tiny-Q4_K_M.flyx"), &err) &&
+              flyx::modelfile::write_packed(gguf, {}, from_path(snap / "Ink-Tiny-Q8_0.flyx"), &err),
+          "two tiers packed: " + err);
+    const auto manifest = [&](const std::string& text) {
+      std::ofstream(snap / "flyx-tiers.json", std::ios::binary | std::ios::trunc) << text;
+    };
+    manifest(R"({"format": 1, "rams": [16, 32], "smaller": "acme/Ink-Smaller-flyx", "cards": [
+        {"vram_gb": 16, "card_mib": 16303, "headless": false,
+         "quality": {"file": "Ink-Tiny-Q8_0.flyx", "drafter": "mtp", "ctx": {"16": 4096, "32": 8192}},
+         "long_context": {"file": "Ink-Tiny-Q4_K_M.flyx", "ctx": {"16": 16384, "32": 32768}}}]})");
+    const auto tiered = [&](const std::string& name, uint64_t gpu_mib, bool prefer_quality) {
+      const flyx::apps::TierChoice tier{prefer_quality, [gpu_mib] {
+                                          return flyx::apps::Machine{gpu_mib, true, 32ull << 30};
+                                        }};
+      return flyx::apps::fetch_model(name, {}, false, {}, nullptr, &f, &err, "", false, false, "", {}, tier);
+    };
+    const auto file_of = [&] { return from_path(fs::path(to_path(f.model)).filename()); };
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
+    check(ok && file_of() == "Ink-Tiny-Q4_K_M.flyx" && !f.notes.empty() &&
+              f.notes[0] == "16 GB card (16303 MiB, a display on it), 32 GB RAM: Q4_K_M, 32768 tokens (long context; "
+                            "--prefer quality: Q8_0, 8192 tokens)",
+          "no tier named: the manifest's long-context tier, and why" + (ok ? ": " + f.notes[0] : ": " + err));
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
+    check(ok && file_of() == "Ink-Tiny-Q8_0.flyx", "--prefer quality: its quality tier" + (ok ? "" : ": " + err));
+    ok = tiered("acme/Ink-Tiers-flyx", 8151, false);
+    check(!ok && err.find("this card (8151 MiB) is smaller than the smallest this repository was measured for "
+                          "(16303 MiB); try acme/Ink-Smaller-flyx") != std::string::npos &&
+              err.find("holds several .flyx files: name one") != std::string::npos &&
+              err.find("acme/Ink-Tiers-flyx:Q8_0") != std::string::npos,
+          "a card too small: the smaller repository named, the tiers listed: " + err);
+    ok = tiered("acme/Ink-Tiers-flyx", 0, false);
+    check(!ok && err.find("holds several .flyx files: name one") != std::string::npos,
+          "no GPU: a tier is to be named, as without a manifest: " + err);
+    ok = flyx::apps::fetch_model("acme/Ink-Tiers-flyx", {}, false, {}, nullptr, &f, &err, "", false, false);
+    check(!ok && err.find("holds several .flyx files: name one") != std::string::npos,
+          "no machine to choose by (flyx tokenize): a tier is to be named: " + err);
+    manifest(R"({"format": 2, "cards": []})");
+    ok = tiered("acme/Ink-Tiers-flyx:Q8_0", 16303, false);
+    check(ok && file_of() == "Ink-Tiny-Q8_0.flyx", "a tier named: the manifest is not read" + (ok ? "" : ": " + err));
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
+    check(!ok && err.starts_with("acme/Ink-Tiers-flyx: flyx-tiers.json: format 2, and this flyx reads format 1. ") &&
+              err.find("acme/Ink-Tiers-flyx:Q4_K_M") != std::string::npos,
+          "a manifest of another format refused, the tiers listed: " + err);
+    manifest(R"({"format": 1, "rams": [16], "cards": [{"vram_gb": 16, "card_mib": 16303, "headless": false,
+        "long_context": {"file": "Ink-Tiny-Q2_K.flyx", "ctx": {"16": 16384}}}]})");
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
+    check(!ok && err.find("names Ink-Tiny-Q2_K.flyx, which is no .flyx tier") != std::string::npos,
+          "a manifest naming a file the repository does not hold refused: " + err);
+  }
   const std::string plain = cached_repo("Ink-Plain-GGUF", {{"dspark-Ink-Tiny-Q8_0.gguf", 0}});
   ok = fetched(plain + ":Q4_K_M", {}, true, &f, &err);
   bool said = false;

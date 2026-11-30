@@ -745,9 +745,10 @@ bool ModelHost::work(const Want& w, std::string* err) {
     std::lock_guard<std::mutex> lock(mu_);
     progress_ = p;
   });
+  const apps::TierChoice tier{w.eo.prefer_quality, [&w] { return apps::this_machine(w.eo); }};
   if (!apps::fetch_model(w.model, w.drafters, apps::wants_mtp(w.eo), logged, &stop_, &f, err, w.eo.mmproj_file,
                          w.eo.vision, apps::wants_dspark(w.eo, w.drafters), w.eo.lora_file, w.eo.allow_path,
-                         w.eo.shards)) {
+                         w.eo.shards, tier)) {
     std::fprintf(stderr, "flyx-server: %s: %s\n", w.model.c_str(), err->c_str());
     std::lock_guard<std::mutex> lock(mu_);
     error_ = *err, state_ = served_.sched ? "ready" : "failed";

@@ -33,8 +33,9 @@ extern "C" {
 /* ABI 65: optional flyx_backend_api::link_rate (pinned host-to-device staging transfer rate in bytes/ms).
  * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned),
  *         flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited), and
- *         flyx_memory_info::trimmable / granularity (all trim() copies and device piece granularity). */
-#define FLYX_BACKEND_ABI_VERSION 66u
+ *         flyx_memory_info::trimmable / granularity (all trim() copies and device piece granularity).
+ * ABI 67: flyx_device_info::display and mem_card (the card as a repository's flyx-tiers.json names it). */
+#define FLYX_BACKEND_ABI_VERSION 67u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1013,6 +1014,11 @@ typedef struct {
   /* Maximum rows a FLYX_PHASE_PREFILL program accepts in lower() (ABI 66; 0 = unlimited).  Filled by probe().
    * Core clamps automatic and widened prefill pass widths to min(kAutoMaxPrefillRows, max_prefill_rows) when > 0. */
   int32_t max_prefill_rows;
+  /* The card as a model repository's flyx-tiers.json names the cards it was measured on (ABI 67): whether a display
+   * is active on it (1), none is (0) or that is unknown (-1), and its whole memory as nvidia-smi's memory.total says
+   * (NVML's total, what the driver keeps for itself included; 0 unknown, as on a device without NVML). */
+  int32_t display;
+  uint64_t mem_card;
 } flyx_device_info;
 
 /* Why the clocks are below their maximum (flyx_device_stats.clock_limits). */

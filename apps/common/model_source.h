@@ -58,17 +58,53 @@ struct Fetched {
 // Authorization predicate evaluated BEFORE any target-following inspection, stat, open, or recursion (true if allowed).
 using PathAllowFn = flyx::PathAllowFn;
 
+// A machine as a repository's flyx-tiers.json chooses its .flyx tier by (docs/models.md): the GPU a load would run on
+// and the host's memory.
+struct Machine {
+  uint64_t gpu_mib = 0;         // the GPU's whole memory as nvidia-smi's memory.total says it; 0: no GPU
+  std::optional<bool> display;  // whether a display is active on it; unknown is taken as one
+  uint64_t ram_bytes = 0;       // the host's physical memory as the system reports it
+};
+// The machine a load with `eo` would run on: the device its backend probes (probe_device: the CUDA backend's card,
+// none for cpu_ref or where no backend opens) and the host's memory.
+Machine this_machine(const EngineOptions& eo);
+
+// What a name without a tier, of a repository of several .flyx tiers with a flyx-tiers.json at its top, chooses by.
+struct TierChoice {
+  bool prefer_quality = false;       // --prefer quality: the entry's quality pick before its long_context one
+  std::function<Machine()> machine;  // read only when a manifest is to choose; unset: none chosen (name one)
+};
+
+// The .flyx tier a flyx-tiers.json (format 1, docs/models.md) picks for `m`, from the repository's tiers `files`
+// (their paths), with the line the log says why in.  The entry is the largest card (vram_gb) of those this GPU holds
+// (card_mib at most gpu_mib) measured with its display state: a card with a display, or whose state is unknown, takes
+// only entries with one; a headless card those without one, else those with.  The RAM column is the largest of the
+// manifest's rams the machine has (it reports at least 90% of it: the firmware and the kernel keep some), else the
+// smallest.  The pick is the entry's long_context one (quality's with prefer_quality), else the other one; one
+// absent or not loading at that RAM (ctx 0) gives way to the other, and neither to the next smaller entry.  false
+// with *err (a sentence of its own): a manifest not format 1 throughout (a field of the wrong type, a ctx key that
+// is no ram, a file not among `files`), or no entry that fits (a card smaller than every entry's: the manifest's
+// "smaller" repository named).  true with out->file empty: no GPU (gpu_mib 0), nothing picked.
+struct TierPick {
+  std::string file;    // one of `files`
+  std::string reason;  // "16 GB card (16303 MiB, a display on it), 32 GB RAM: UD-IQ3_XXS, 262144 tokens with mtp ..."
+};
+bool pick_tier(const std::string& manifest, const std::vector<std::string>& files, const Machine& m,
+               bool prefer_quality, TierPick* out, std::string* err);
+
 // Fetches what is missing. want_mtp: take the repository's MTP file for a GGUF without the layer.
 // want_vision: take the repository's mmproj GGUF when no explicit mmproj path was given.
 // want_dspark: with no DSpark drafter among `drafters`, take the one published beside the model: its repository's
 // first compatible DSpark GGUF in preference order, or one named for a local GGUF in the same directory.
 // lora: an adapter (fetch_lora; empty: none).  shards: more files of the model (--shard: ModelFile::open), local
-// paths, which the model is read with wherever it is opened here (a DSpark drafter's check included).
+// paths, which the model is read with wherever it is opened here (a DSpark drafter's check included).  tier: how a Hub
+// name without a tier, of a repository of .flyx tiers with a flyx-tiers.json, picks one (pick_tier; the reason among
+// out->notes).
 bool fetch_model(const std::string& model, const std::vector<std::string>& drafters, bool want_mtp,
                  const hub::ProgressFn& progress, const std::atomic<bool>* stop, Fetched* out, std::string* err,
                  const std::string& mmproj = "", bool want_vision = true, bool want_dspark = false,
                  const std::string& lora = "", const PathAllowFn& allow_path = {},
-                 const std::vector<std::string>& shards = {});
+                 const std::vector<std::string>& shards = {}, const TierChoice& tier = {});
 
 // A LoRA adapter as Hugging Face PEFT saves it: a directory as it is (or one of its two files, for their directory:
 // "." for a bare file name; any other file is refused), else a Hub repository's adapter_config.json and
@@ -116,8 +152,9 @@ std::vector<KnownDrafter> known_drafters_in(const std::string& list, const std::
 hub::ProgressFn make_progress_logger(const char* prefix, double interval_ms, hub::ProgressFn hook = {});
 
 // The command line's way: the model, --drafter-file and --lora arguments made paths in place, progress on standard
-// error.
-bool fetch_named(std::string* model, EngineOptions* eo, std::string* err);
+// error.  choose_tier: a command that loads the model, whose name without a tier takes the one its repository's
+// flyx-tiers.json picks for this machine (eo->prefer_quality).
+bool fetch_named(std::string* model, EngineOptions* eo, std::string* err, bool choose_tier);
 
 // A model's name for the API from its path: the file's name without .gguf / .flyx.
 // Local paths recognize those extensions in any case; Hub model IDs keep their published spelling.

@@ -67,6 +67,9 @@ struct Nvml {
   int (*fan)(NvmlDevice*, unsigned int*);          // percent
   int (*reasons)(NvmlDevice*, unsigned long long*) = nullptr;  // clock event reasons (optional)
   int (*memory2)(NvmlDevice*, NvmlMemory2*) = nullptr;         // nvmlDeviceGetMemoryInfo_v2 (optional)
+  // nvmlDeviceGetDisplayActive and nvmlDeviceGetDisplayMode (optional): an nvmlEnableState_t, 1 enabled
+  int (*display_active)(NvmlDevice*, int*) = nullptr;
+  int (*display_mode)(NvmlDevice*, int*) = nullptr;
   NvmlDevice* dev = nullptr;
 };
 
@@ -151,6 +154,8 @@ void open_nvml() {
   if (!bind(lib, "nvmlDeviceGetCurrentClocksEventReasons", &n.reasons))
     bind(lib, "nvmlDeviceGetCurrentClocksThrottleReasons", &n.reasons);  // its name before driver 535
   bind(lib, "nvmlDeviceGetMemoryInfo_v2", &n.memory2);
+  bind(lib, "nvmlDeviceGetDisplayActive", &n.display_active);
+  bind(lib, "nvmlDeviceGetDisplayMode", &n.display_mode);
   g_ready = all && n.init() == 0 && n.by_bus_id(g_bus_id.c_str(), &n.dev) == 0;
 }
 
@@ -302,6 +307,29 @@ bool gpu_memory(size_t* free, size_t* total) {
   *free = fr;
   *total = tot;
   return true;
+}
+
+// Whether a display is active on the card: the desktop's memory on it is what a headless card of the same memory
+// has to spare, so a tier measured on one is not the other's.  Display mode (a monitor connected) where the driver
+// does not tell the active state.
+void card_of(uint64_t* mem_card, int32_t* display) {
+  *mem_card = 0;
+  *display = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_nvml_mu);
+    if (!g_tried && !g_bus_id.empty()) {
+      g_tried = true;
+      open_nvml();
+    }
+    if (!g_ready) return;
+  }
+  const Nvml& n = g_nvml;
+  NvmlMemory m{};
+  if (n.memory(n.dev, &m) == 0) *mem_card = m.total;
+  int state = 0;
+  if ((n.display_active && n.display_active(n.dev, &state) == 0) ||
+      (n.display_mode && n.display_mode(n.dev, &state) == 0))
+    *display = state != 0 ? 1 : 0;
 }
 
 int device_stats(flyx_device_stats* out) {

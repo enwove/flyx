@@ -62,7 +62,7 @@ flyx serve unsloth/Qwen3.8-27B-GGUF:UD-IQ2_S --drafter-file z-lab/Qwen3.8-27B-DF
 
 | Rule | Behavior |
 |---|---|
-| `org/repo:QUANT` | Selects the GGUF carrying `QUANT` (falls back to `UD-<QUANT>` when unique). Passing `org/repo` without `:QUANT` lists available GGUFs and sizes. A repository of `.flyx` files and no GGUF model (`flyx pack`'s, one quantization a file at its top) is chosen from the same way; a quantization two of them carry is refused, and either is then named by its file name. Files in its directories are no quantizations: one is taken only for `org/repo` without `:QUANT`, when it is the repository's only `.flyx` file and none is at its top. |
+| `org/repo:QUANT` | Selects the GGUF carrying `QUANT` (falls back to `UD-<QUANT>` when unique). Passing `org/repo` without `:QUANT` lists available GGUFs and sizes. A repository of `.flyx` files and no GGUF model (`flyx pack`'s, one quantization a file at its top) is chosen from the same way; a quantization two of them carry is refused, and either is then named by its file name. Files in its directories are no quantizations: one is taken only for `org/repo` without `:QUANT`, when it is the repository's only `.flyx` file and none is at its top. Such a repository with a `flyx-tiers.json` picks its tier for `org/repo` by the card and the host's RAM ([choosing a tier](#choosing-a-tier-by-the-card-flyx-tiersjson)). |
 | `org/repo:QUANT@REV` | Pins a branch or commit hash (also used to address older cached snapshots). |
 | Auto MTP sidecar | If a GGUF lacks an embedded MTP layer and the repo contains `MTP/*.gguf` (e.g., `unsloth/Qwen3.8-27B-GGUF`), `flyx` fetches and attaches it automatically. |
 | Auto DSpark sidecar | FLYX tries complete DSpark GGUFs in the model's Hub repository, or matching `dspark-<model name>*.gguf` files beside a local GGUF. It prefers the base quantization when several files share it, then the smaller download. For example, `dspark-Inkling-2-Mini-Q8_0.gguf` precedes `dspark-Inkling-2-Mini-Q8_0_Old.gguf`. It attaches the first candidate whose Markov header and model dimensions pass validation. Use `--drafter none` for no neural drafter. The modes `mtp` and `dflash2` also suppress DSpark, as does `--no-spec`. In auto mode, naming a drafter suppresses implicit DSpark. With `dspark` or `all`, a named drafter of another kind still allows discovery. |
@@ -174,6 +174,44 @@ flyx pack unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS --drafter-file z-lab/Qwen3.8-27B-DF
 ```
 
 `--recommended FILE` puts a JSON object in the header's `"recommended"`: `"drafter"` (a `--drafter` word) is the drafter used when neither `--drafter`, `FLYX_DRAFTER` nor a `--drafter-file` names one. It can be a list of drafters the file has, fastest first, for the cards where the fastest costs context: the load drafts with the first unless the GPU's memory is what cut its context short of the one asked (with `--ctx max` the model's own; where host memory or `--kv-gpu` cut it, any drafter's would be cut alike), else loads each next in turn and keeps the one with the longest context, the earlier of equal ones. One that does not open or load at all is passed over, and when none loads the file decodes without a drafter (prompt lookup), as one recommending none would. A drafter other than the first is reported among the load's adjustments ("Drafter mtp for the longest context (262144 tokens; dflash2 91136)"), and each drafter tried is a load of its own. Other keys (the measurements behind them) are kept for the reader, and backend options stay the command line's and the environment's. `flyx pack` opens the model with each drafter recommended before writing (a list names each drafter once, and no `""`, `all` or `none`) (a `--mmproj` file must give it vision, and a projector is no `--drafter-file`), and records every file it packed (each part of a split GGUF, as many as its header says, each file of a drafter directory) with its SHA-256 and where it came from (`"packed"`: a Hub name as given, a local file by its name alone). The file is `.flyx` format 2 requiring `"gguf"`: a build that does not read packed files refuses it. A file packed from a model already packed, a LoRA adapter (`--lora` stays a run's choice), a model not read from a GGUF and an output that is one of the files read (the model's, a drafter's, `--recommended`'s) are refused. It is written beside the output under a name of its own (`.flyx-pack-*.tmp`, created only where no file is) and renamed into place. A packed file's tensors and blobs each start at a 256-byte boundary, no two overlap, and its header is at most 64 MiB and 64 levels deep; a file that is otherwise is refused when opened.
+
+### Choosing a tier by the card (`flyx-tiers.json`)
+
+A Hub repository of packed tiers (`Enwove/Qwen3.8-27B-flyx`: one `.flyx` file a quantization at its top) can say which tier to run on which card in a `flyx-tiers.json` beside them, written by `bench/tiers` from runs on real cards. `flyx run`, `flyx chat`, `flyx bench` and `flyx serve` given the repository without a tier (`org/name`, no `:QUANT`) then take the tier it picks for this machine, and log why:
+
+```
+flyx: 16 GB card (16303 MiB, a display on it), 32 GB RAM: UD-IQ3_XXS, 262144 tokens with mtp (long context; --prefer quality: UD-IQ3_S, 54272 tokens)
+```
+
+```json
+{
+  "format": 1,
+  "model": "Qwen3.8-27B",
+  "measured": {"flyx": "<commit>", "date": "2026-11-30", "min_ctx": 32768, "vram_others_gib": 2.5},
+  "rams": [16, 32, 48, 64],
+  "smaller": "Enwove/Qwen3.5-9B-flyx",
+  "cards": [
+    {"vram_gb": 16, "card_mib": 16303, "headless": false,
+     "quality":      {"file": "Qwen3.8-27B-UD-IQ3_S.flyx",   "drafter": "mtp", "tok_s": 226.0,
+                      "ctx": {"16": 54272, "32": 54272, "48": 54272, "64": 54272}},
+     "long_context": {"file": "Qwen3.8-27B-UD-IQ3_XXS.flyx", "drafter": "mtp", "tok_s": 210.0,
+                      "ctx": {"16": 201728, "32": 262144, "48": 262144, "64": 262144}}}
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `format` | `1`. Any other number is refused: a newer manifest needs a newer flyx. |
+| `model`, `measured` | What was measured, with which flyx commit, when, and how (the context asked for at least, the GPU memory other programs held). For the reader; not used to choose. |
+| `rams` | The host RAM sizes measured, in GB (whole numbers). |
+| `smaller` | Optional: a repository of a smaller model, named when this card is smaller than every card measured. |
+| `cards[]` | One entry a card measured: `vram_gb` (its size class), `card_mib` (its whole memory as `nvidia-smi` reports `memory.total`), `headless` (no display was active on it), and up to two picks, `quality` and `long_context`. |
+| pick | `file` (a `.flyx` tier at the repository's top), `drafter` (the one it ran with), `tok_s` (its speed there), `ctx` (the context it loads, by each of `rams` as a string key; `0`: it does not load with that RAM). |
+
+The choice: of the entries whose `card_mib` is at most the GPU's memory, the largest card (`vram_gb`). A card with a display, or one whose display flyx cannot read, takes only entries measured with a display; a headless card takes the headless ones first, else those with a display. The RAM column is the largest of `rams` the machine has (a machine reporting at least 90% of it has it: the firmware and the kernel keep a few percent), else the smallest. The pick is the entry's `long_context` one, or `quality` with `--prefer quality`; where that one is missing or does not load at that RAM, the other one; where neither does, the next smaller entry. The GPU is the one the backend would run on (CUDA reads its memory and display from NVML, backend ABI 67); without NVML the runtime's total memory stands in, a little under `nvidia-smi`'s.
+
+A card smaller than every entry is refused, naming `smaller` ("this card is smaller than the smallest this repository was measured for; try Enwove/Qwen3.5-9B-flyx") and listing the tiers to name one by. So is a manifest that is not format 1 throughout (a field of the wrong type, a `ctx` key that is none of `rams`, a `file` the repository does not hold). With no GPU (`cpu_ref`) nothing is picked: the repository asks for a tier to be named, as without a manifest. A name with a tier (`org/name:UD-IQ3_S`) never reads the manifest.
 
 > **WSL2 note:** Store models on the Linux filesystem (`~/models`), not `/mnt/c`.
 
