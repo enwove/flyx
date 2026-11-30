@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include <cuda.h>
+
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
@@ -26,6 +28,28 @@ cudaError_t allocation_error = cudaSuccess;
 
 void require(bool ok, const char* what) {
   if (!ok) throw std::runtime_error(std::string(what) + ": " + g_error);
+}
+
+// A refused expert page names the memory that is short: a host page's refusal is the machine's memory (the elastic load
+// must not keep fewer experts on the GPU for it, which would ask more of it), a device page's the GPU's.
+void expert_page_refusals() {
+  const auto thrown = [](int result, bool host) {
+    try {
+      expert_page_check(result, host, 64ull << 20, "allocating expert page");
+    } catch (const OutOfHostMemory& e) {
+      return std::string("host: ") + e.what();
+    } catch (const OutOfDeviceMemory&) {
+      return std::string("device");
+    } catch (const std::exception&) {
+      return std::string("other");
+    }
+    return std::string("none");
+  };
+  const std::string host = thrown(CUDA_ERROR_OUT_OF_MEMORY, true);
+  require(host.rfind("host: out of host memory: 64 MiB", 0) == 0, "a refused host page: OutOfHostMemory");
+  require(thrown(CUDA_ERROR_OUT_OF_MEMORY, false) == "device", "a refused device page: OutOfDeviceMemory");
+  require(thrown(CUDA_ERROR_INVALID_VALUE, true) == "other", "another error on a host page: neither");
+  require(thrown(CUDA_SUCCESS, true) == "none", "a page made: nothing thrown");
 }
 
 void certified_head_capability() {
@@ -1300,6 +1324,7 @@ cudaError_t test_cuda_malloc(void** ptr, size_t bytes) {
 int main() {
   using namespace flyx::cuda;
   try {
+    expert_page_refusals();
     vision_estimates();
     companion_estimates();
     route_budget_and_ticket();

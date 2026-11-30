@@ -557,6 +557,10 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
 // stays, so captured graphs stay valid.  Throws OutOfDeviceMemory where the device has no room for the piece.  Only
 // at quiescence (no round reads the page).
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device);
+// A driver result (a CUresult) for an expert page of `bytes`: nothing where it succeeded.  A refusal for want of
+// memory is OutOfHostMemory for a page of host memory (`host`) and OutOfDeviceMemory for one of device memory; another
+// error a std::runtime_error naming `what`.
+void expert_page_check(int result, bool host, size_t bytes, const char* what);
 // The CPU's reads of a host-located expert page (the hybrid cold experts' workers), beside the device's access; a
 // remap drops them.  False where the driver refuses.
 bool grant_host_reads(const DevicePieces& pieces, size_t page);

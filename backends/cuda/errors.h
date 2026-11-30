@@ -11,5 +11,10 @@ struct CudaError : std::runtime_error {
 struct OutOfDeviceMemory : CudaError {
   using CudaError::CudaError;
 };
+// The driver refused pinned host memory (a host page of mapped experts): the machine's memory is short, not the GPU's,
+// so a load that keeps fewer experts on the GPU would only ask more of it.
+struct OutOfHostMemory : CudaError {
+  using CudaError::CudaError;
+};
 
 }  // namespace flyx::cuda

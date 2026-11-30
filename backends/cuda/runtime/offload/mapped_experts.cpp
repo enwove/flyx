@@ -634,6 +634,8 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
     }
   } catch (const OutOfDeviceMemory&) {
     short_of_room = true;  // refused before a page moved (relocate_expert_page's room check): the pages so far stand
+  } catch (const OutOfHostMemory&) {
+    short_of_room = true;  // a host page refused, before its page moved: the same
   } catch (...) {
     failed_ = true;  // a backing half moved: the placement is no longer what the tables say
     throw;
