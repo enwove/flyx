@@ -154,6 +154,14 @@ int copy_words(int head_dim, int bits);
 // 2, 3 and 4 bits hold exactly this.  0: no such cache.
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
 
+// Where account() would place budget.layout's session had the sessions `room` device bytes (the load's joint fit: a
+// split with fewer resident experts; the plan chooser's candidates), with the same context, method and tiers, AUTO's
+// switch the backend's advice for that placement; false where it does not fit there or in the host budget.
+// `host_budget`: the host memory the session may take there (the load's, less what the split's offloaded weights take
+// more).
+bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
+                   uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size);
+
 // A low-bit copy in host memory crosses the bus whole every round past the switch; a copy the backend keeps only for
 // speed (flyx_memory_info::speed: the head's) saves a part of a round.  Whether `speed` bytes more room would keep
 // fewer of budget.layout's copies in host memory, the layout placed again as account() placed it, and a copy's

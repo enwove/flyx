@@ -611,6 +611,19 @@ uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
   return 0;
 }
 
+bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
+                   uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size) {
+  KvTiers t = tiers;
+  t.method = budget.layout.method;
+  t.method_arg = budget.layout.method_arg;
+  t.strata_from = budget.layout.method == FLYX_KV_AUTO ? FLYX_STRATA_ADVISE : budget.layout.strata_from;
+  Budget b;  // the placer's notes; it reads the host budget
+  b.host_budget = host_budget;
+  const TierPlacer placer{api, bm, t, room, &b};
+  std::string note;
+  return placer.place(budget.layout.max_ctx, layout, size, &note, false);
+}
+
 bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
                         uint64_t speed, uint64_t copy_round) {
   const flyx_seq_layout& l = budget.layout;
