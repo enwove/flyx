@@ -2500,6 +2500,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       // beside an MoE block's experts (normed after down)
       if (k == FLYX_BLOCK_MLP && !mlp_plain(b.mlp) && any_adapter(b.mlp.lora, 3))
         throw std::runtime_error("adapters on an MLP block of another activation, a post-norm or an out scale");
+      // nor on an attention block with a norm after o (backend_abi.h), which the CUDA backend refuses at load
+      // (regions/plan.cpp supported()): its out projection's adapter adds to the residual past that norm there
+      if (k == FLYX_BLOCK_ATTN && b.attn.has_post_norm && any_adapter(b.attn.lora, 4))
+        throw std::runtime_error("adapters on an attention block with a norm after o");
       // a weightless router norm (w -1) still normalizes, without an offset (backend_abi.h), as the CUDA bind takes it
       if (k == FLYX_BLOCK_MOE && b.moe.has_router_norm && b.moe.router_norm.w < 0 && b.moe.router_norm.offset != 0.0)
         throw std::runtime_error("an MoE block's weightless router norm with an offset");

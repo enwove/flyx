@@ -21,8 +21,8 @@
 #   backends/cuda/       every CUDA kernel vs the float64 ops (ops/); a DFlash2 drafter's context ring (its slots,
 #                        the positions it still holds for rewinds, restores and snapshots); the rings checkpoints
 #                        copy (sliding-window layers', the MTP layer's: their slots, what they hold for rewinds)
-#   backends/cpu_ref/    the MLP blocks the float64 backend refuses at open, as the CUDA bind does; a session's
-#                        allocation failed back to its caller
+#   backends/cpu_ref/    the MLP and attention blocks the float64 backend refuses at open, as the CUDA backend does at
+#                        load; a session's allocation failed back to its caller
 #   e2e/                 the whole engine vs the Python reference (golden; make_tiny.py builds the tiny
 #                        models and their golden outputs), and a real model vs transformers; a drafter on a
 #                        prompt set vs plain decoding and bifill-dv's references (check_dv.py: its counting and

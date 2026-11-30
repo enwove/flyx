@@ -433,10 +433,10 @@ typedef struct {
   flyx_rope_scaling rope;
   /* ABI 63 (Gemma 4): scale, q.k's scale (0: 1 / sqrt(head_dim)); v_norm 1: each head's v RMS-normed without a
    * weight (k_norm's eps) before it is cached; v_from_k 1: v is k's projection (no v weight, v -1), taken before k's
-   * norm and rotary; has_post_norm 1: x += post_norm(o(...)) (Gemma's post-attention norm) instead of x += o(...);
-   * kv_shared 1: no k or v projection (k and v -1, k_norm none): its K/V state (kv) is another block's, which writes
-   * it, this one only reading it (Gemma 4's layers that share an earlier one's cache, its assistant's layers).  Zero,
-   * as a block built zeroed has: none of them. */
+   * norm and rotary; has_post_norm 1: x += post_norm(o(...)) (Gemma's post-attention norm) instead of x += o(...),
+   * and no adapters beside it; kv_shared 1: no k or v projection (k and v -1, k_norm none): its K/V state (kv) is
+   * another block's, which writes it, this one only reading it (Gemma 4's layers that share an earlier one's cache,
+   * its assistant's layers).  Zero, as a block built zeroed has: none of them. */
   float scale;
   int32_t v_norm, v_from_k;
   int32_t has_post_norm;
