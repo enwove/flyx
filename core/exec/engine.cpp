@@ -160,6 +160,10 @@ void apply_environment(EngineOptions* o) {
   if (!o->learn_costs_given)
     if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
   if (const auto v = os::env_bool(env::kPlanShadow)) o->plan_shadow = *v;
+  if (const std::string plan = os::getenv_str(env::kPlan); plan == "live")
+    o->plan_live = o->plan_shadow = true;
+  else if (plan == "off")
+    o->plan_shadow = o->plan_live = false;
   if (const std::string v = os::getenv_str(env::kWidePrefill); v == "all") o->wide_prefill_cpu = true;
   else if (v == "mapped") o->wide_prefill_cpu = false;
   if (o->plan_calibration.empty()) o->plan_calibration = os::getenv_str(env::kPlanCalibration);
@@ -1562,6 +1566,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     ps.resident_experts = resident_experts;
     ps.has_drafter = model_->drafters() > 0 && opt_.speculative;
     ps.cpu_split_refused = cold_path_mapped;
+    ps.live = opt_.plan_live;
     ps.calibration_file = opt_.plan_calibration;
     ps.verbose = opt_.verbose;
     ps.estimate = [&](const std::string& extra, bool plain, flyx_load_estimate* out) {

@@ -91,6 +91,7 @@ const char* access_path(int path) {
 bool PlanShadow::init(const LoadState& s) {
   active_ = false;
   verbose_ = s.verbose;
+  live_ = s.live && s.api && s.api->plan_apply;
   if (!s.api || !s.api->plan_facts || !s.bm || !s.model || !s.budget || !s.estimate) return false;
   flyx_plan_facts f{};
   if (s.api->plan_facts(s.bm, &f) != 0 || !f.choice || f.path <= plan::kNoPath) return false;
@@ -171,7 +172,7 @@ bool PlanShadow::init(const LoadState& s) {
   const plan::Candidate inc = plan::loaded_candidate(in_);
   candidates_.erase(std::remove(candidates_.begin(), candidates_.end(), inc), candidates_.end());
   candidates_.insert(candidates_.begin(), inc);
-  incumbent_ = 0;
+  incumbent_ = applied_ = 0;
 
   // Each candidate's layout: the session account() would place on its room.  The room moves by what its path's load
   // takes beside the loaded path's (weights and the runtime a session needs, from the load's own estimator), by the
@@ -326,6 +327,39 @@ PlanShadow::Begin PlanShadow::begin(const flyx_backend_api* api, flyx_bmodel* bm
   return b;
 }
 
+void PlanShadow::apply_live(const flyx_backend_api* api, flyx_bmodel* bm, Begin* b) {
+  if (!active_ || !live_ || !b->ok) return;
+  std::lock_guard lock(mu_);
+  if (b->at_start.empty()) return;  // a process's first request: no basis yet
+  // Only the plans the loaded representation takes compete with what runs.
+  std::vector<plan::Forecast> fs = b->at_start;
+  for (size_t i = 0; i < fs.size() && i < candidates_.size(); ++i)
+    if (int(i) != applied_ && fs[i].feasible) {
+      const plan::LiveAction a = plan::live_action(in_, candidates_[i]);
+      if (!a.live) fs[i].feasible = false, fs[i].why = "not live: " + a.why;
+    }
+  const int pick = plan::choose(&fs, applied_);
+  if (b->choice_at_start >= 0 && b->choice_at_start != pick) {
+    const plan::LiveAction best = plan::live_action(in_, candidates_[size_t(b->choice_at_start)]);
+    if (!best.live) b->live_why = plan::candidate_name(candidates_[size_t(b->choice_at_start)]) + ": " + best.why;
+  }
+  if (pick < 0 || pick == applied_) return;
+  const plan::LiveAction a = plan::live_action(in_, candidates_[size_t(pick)]);
+  if (!a.live) return;
+  const flyx_cold_plan p{a.hybrid_start, a.hybrid_cap, epoch_ + 1};
+  flyx_cold_state st{};
+  if (api->plan_apply(bm, &p, &st) != 0) {
+    b->live_why = std::string("plan_apply: ") + api->last_error();
+    return;
+  }
+  ++epoch_;
+  applied_ = pick;
+  b->applied = plan::candidate_name(candidates_[size_t(pick)]);
+  if (verbose_)
+    log::info("flyx: plan (live, epoch %llu): %s (the hybrid's take restarted at %d/255)",
+              static_cast<unsigned long long>(epoch_), b->applied.c_str(), a.hybrid_start);
+}
+
 PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const Begin& b, int prompt_start,
                            int prompt_rows, int passes, double prefill_ms, int rounds, int new_tokens, int rows_sum,
                            double decode_ms) {
@@ -334,13 +368,15 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
   flyx_plan_facts f{};
   if (api->plan_facts(bm, &f) != 0) return r;
   r.present = true;
-  r.epoch = 0;
   r.path_vector = {access_path(f.path)};
   r.incumbent = incumbent_;
   r.inputs = in_;
   r.machine = f.machine;
   r.facts = f;
-  r.ran = plan::candidate_name(candidates_[size_t(incumbent_)]);
+  r.live = live_;
+  r.applied = b.applied;
+  r.live_why = b.live_why;
+  if (live_) api->plan_apply(bm, nullptr, &r.cold);
   r.prompt_start = prompt_start;
   r.prompt_rows = prompt_rows;
   r.passes = passes;
@@ -383,6 +419,8 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
   r.choice_at_start = b.choice_at_start;
   if (b.choice_at_start >= 0) r.chosen_at_start = plan::candidate_name(b.at_start[size_t(b.choice_at_start)].plan);
   std::lock_guard lock(mu_);
+  r.epoch = epoch_;
+  r.ran = plan::candidate_name(candidates_[size_t(applied_ >= 0 ? applied_ : incumbent_)]);
   if (o.round_ms > 0) {
     basis_ = o;
     rows_ = r.rows;
@@ -455,9 +493,9 @@ std::string plan_record_text(const PlanRecord& r) {
   if (!r.present) return "plan: none";
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "plan (shadow, epoch %llu): ran %s, %.2f ms/round, %.3f tokens/round, %.2f cold pairs/round, "
+                "plan (%s, epoch %llu): ran %s, %.2f ms/round, %.3f tokens/round, %.2f cold pairs/round, "
                 "G %.2f ms; prompt %d rows in %d passes %.0f ms; chooser: %s",
-                static_cast<unsigned long long>(r.epoch), r.ran.c_str(), r.round_ms, r.tokens_per_round, r.cold_pairs,
+                r.live ? "live" : "shadow", static_cast<unsigned long long>(r.epoch), r.ran.c_str(), r.round_ms, r.tokens_per_round, r.cold_pairs,
                 r.gpu_ms, r.prompt_rows, r.passes, r.prefill_ms, r.chosen.empty() ? "-" : r.chosen.c_str());
   std::string s = buf;
   // The incumbent's forecast beside the best of each decode path.
@@ -482,6 +520,14 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
   j["epoch"] = r.epoch;
   j["path_vector"] = r.path_vector;
   j["ran"] = r.ran;
+  if (r.live)
+    j["live"] = {{"applied", r.applied.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(r.applied)},
+                 {"why_not", r.live_why.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(r.live_why)},
+                 {"backend_epoch", r.cold.epoch},
+                 {"hybrid", {{"tuned", r.cold.tuned != 0}, {"cap", r.cold.hybrid_cap},
+                             {"ceiling", r.cold.hybrid_ceiling}, {"low", r.cold.hybrid_low},
+                             {"high", r.cold.hybrid_high}, {"visits", r.cold.hybrid_visits},
+                             {"plain_rounds", r.cold.hybrid_plain_rounds}}}};
   j["chosen"] = r.chosen.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(r.chosen);
   j["chosen_at_start"] =
       r.chosen_at_start.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(r.chosen_at_start);

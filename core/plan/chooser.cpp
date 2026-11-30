@@ -366,4 +366,34 @@ int choose(std::vector<Forecast>* forecasts, int incumbent, double slack, double
   return saved >= min_gain * inc.whole_ms && saved >= 3 * b.switch_ms ? best : incumbent;
 }
 
+double hybrid_share(const Rates& r, int rounds) {
+  const double link = r.mapped > 0 ? r.mapped : r.link, exact = r.hybrid[std::clamp(rounds, 0, 2)];
+  if (!(link > 0) || !(exact > 0)) return 0;
+  const double a = 1 / link, b = 1 / exact;
+  return std::min(1.0, 3 * a / (2 * (a + b)));  // hybrid_ratio's s
+}
+
+LiveAction live_action(const ChooserInputs& in, const Candidate& c) {
+  LiveAction a;
+  const Candidate loaded = loaded_candidate(in);
+  Candidate same = c;
+  same.decode_path = loaded.decode_path;
+  if (in.loaded_path != kHybrid)
+    a.why = "the load runs no hybrid take to restart";
+  else if (!(same == loaded))
+    a.why = c.decode_path == kCpuPath || c.prefill_path == kCpuPath ? "the CPU path's own archive (another representation)"
+            : c.rounds != loaded.rounds                             ? "another rounds kernel (another load)"
+            : c.pass_rows != loaded.pass_rows || c.lent_scratch != loaded.lent_scratch ? "other prompt passes (workspace)"
+            : c.drafter_freed                                                        ? "the drafter's memory freed (a reload)"
+            : c.drafter != loaded.drafter ? "the speculation chooser's width 0 drafts nothing a round at a time"
+                                          : "another plan than the load's";
+  else if (c.decode_path != kMapped && c.decode_path != kHybrid)
+    a.why = "the CPU path's own archive (another representation)";
+  else {
+    a.live = true;
+    a.hybrid_start = c.decode_path == kMapped ? 0 : int(std::lround(255 * hybrid_share(in.rates, c.rounds)));
+  }
+  return a;
+}
+
 }  // namespace flyx::plan

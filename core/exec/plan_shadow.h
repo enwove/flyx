@@ -21,9 +21,14 @@ namespace flyx {
 // One request's shadow record.
 struct PlanRecord {
   bool present = false;
-  uint64_t epoch = 0;             // the plan epoch the request ran in (a switch would start a new one)
+  uint64_t epoch = 0;             // the plan epoch the request ran in (each plan applied live starts one)
   std::vector<std::string> path_vector;  // the cold-expert path per owner (one GPU: one)
-  std::string ran;                // the candidate that ran
+  std::string ran;                // the candidate that ran (the load's, or the one applied live)
+  // FLYX_PLAN=live: whether it was on, the plan applied at this request's start ("" none), why the pick there was
+  // not applied, and what runs (the backend's report at the request's end).
+  bool live = false;
+  std::string applied, live_why;
+  flyx_cold_state cold{};
   std::string chosen;             // the chooser's pick from this request's own measurements (shadow)
   std::string chosen_at_start;    // ... from what the request started with (the last request's basis)
   std::string chosen_plain;       // the pick among drafter-free plans (diagnostic: how often the drafter moves it)
@@ -69,6 +74,7 @@ class PlanShadow {
     uint64_t free_vram = 0, total_vram = 0, device_reserve = 0;
     int prefill_chunk = 1024, prefill_align = 1, max_ctx = 0, resident_experts = -1;
     bool has_drafter = false, prefill_pinned = false;
+    bool live = false;  // FLYX_PLAN=live: apply what the loaded representation takes between requests
     bool cpu_split_refused = false;  // the load gave the CPU path up beside the drafter (plain decoding's split)
     Estimate estimate;
     std::string calibration_file;  // "" none
@@ -83,8 +89,13 @@ class PlanShadow {
     bool ok = false;
     std::vector<plan::Forecast> at_start;
     int choice_at_start = -1;
+    std::string applied, live_why;  // apply_live's
   };
   Begin begin(const flyx_backend_api* api, flyx_bmodel* bm, int prompt_start, int prompt_rows, int outputs);
+  // FLYX_PLAN=live, at a request's start with no other request on the model (the caller's quiescence): the best
+  // forecast among the plans the loaded representation takes (plan::live_action), against what runs, applied through
+  // plan_apply where it differs; each plan applied starts a new epoch.
+  void apply_live(const flyx_backend_api* api, flyx_bmodel* bm, Begin* b);
   PlanRecord end(const flyx_backend_api* api, flyx_bmodel* bm, const Begin& b, int prompt_start, int prompt_rows,
                  int passes, double prefill_ms, int rounds, int new_tokens, int rows_sum, double decode_ms);
   PlanRecord last() const;
@@ -105,6 +116,9 @@ class PlanShadow {
   std::vector<plan::Candidate> candidates_;
   std::vector<plan::Layout> layouts_;
   int incumbent_ = -1;
+  bool live_ = false;
+  int applied_ = -1;      // the candidate running: the load's until a plan is applied live
+  uint64_t epoch_ = 0;    // plans applied live
   int verbose_ = 0;
   mutable std::mutex mu_;
   plan::Observed basis_;           // the last request's observation

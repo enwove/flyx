@@ -129,6 +129,31 @@ void layout_decides() {
             plan::choose(&r, 0, 1.0, 0.0) == 0,
         "the CPU path the load refused beside the drafter is never chosen");
 
+  // FLYX_PLAN=live: on a hybrid load a plan differing only in the decode path between mapped and the hybrid restarts
+  // the hybrid's take (0 for mapped, the hybrid's split for the hybrid); everything else needs a reload.
+  auto hy = inkling_like();
+  hy.loaded_path = plan::kHybrid;
+  hy.loaded_rounds = 2;
+  hy.rates.hybrid[2] = 30e9;
+  plan::Candidate loaded = plan::loaded_candidate(hy);
+  plan::Candidate mapped = loaded;
+  mapped.decode_path = plan::kMapped;
+  plan::Candidate cpu = loaded;
+  cpu.decode_path = plan::kCpuPath;
+  plan::Candidate vec = mapped;
+  vec.rounds = 1;
+  plan::Candidate wide = mapped;
+  wide.pass_rows = 4096;
+  const double split = plan::hybrid_share(hy.rates, 2);
+  const auto to_mapped = plan::live_action(hy, mapped), back = plan::live_action(hy, loaded);
+  check(split > 0 && split <= 1 && to_mapped.live && to_mapped.hybrid_start == 0 && back.live &&
+            back.hybrid_start == int(std::lround(255 * split)),
+        "live: mapped restarts the hybrid's take at 0, the hybrid at its split's share");
+  check(!plan::live_action(hy, cpu).live && !plan::live_action(hy, vec).live && !plan::live_action(hy, wide).live &&
+            plan::live_action(hy, cpu).why.find("archive") != std::string::npos,
+        "live: the CPU path's archive, another rounds kernel and wider passes are not live");
+  check(!plan::live_action(inkling_like(), mapped).live, "live: a mapped load has no hybrid take to restart");
+
   // At 4K nothing is hosted and the rows before the switch are on the device: mapped's cold reads are the round.
   plan::Observed s = o;
   s.length = 4096;

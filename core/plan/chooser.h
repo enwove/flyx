@@ -178,4 +178,21 @@ std::vector<Forecast> forecast(const ChooserInputs& in, const Observed& o, const
 // switch.  -1: none feasible.
 int choose(std::vector<Forecast>* forecasts, int incumbent, double slack = 0.05, double min_gain = 0.02);
 
+// The CPU's share of a visit's gate and up under the hybrid's split (expert_path's s, 0..1; 0: no hybrid kernel).
+double hybrid_share(const Rates& r, int rounds);
+
+// FLYX_PLAN=live: what a loaded model takes between requests without another representation.  Two of the plan's
+// axes already have online controllers that act a round at a time (the hybrid's per-token take moves its share down
+// to the plain mapped round; the speculation chooser drafts width 0), so a live plan does only what they cannot:
+// restart the hybrid's take from the share the forecast gives (the hybrid's split where the plan decodes on the
+// hybrid, 0 where it decodes mapped), on a hybrid load, where the plan differs from the loaded one in nothing else.
+// The rest (the CPU path's own archive, another rounds kernel, wider prompt passes, the drafter's memory freed, a
+// layout move) needs a representation change or a reload, not live (`why`).
+struct LiveAction {
+  bool live = false;                      // a plan_apply can give it
+  int hybrid_start = -1, hybrid_cap = -1;  // flyx_cold_plan's
+  std::string why;                        // where not live
+};
+LiveAction live_action(const ChooserInputs& in, const Candidate& c);
+
 }  // namespace flyx::plan

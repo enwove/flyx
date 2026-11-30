@@ -159,6 +159,9 @@ struct EngineOptions {
   bool elastic_load = true;
   // The per-request plan chooser in shadow mode (core/exec/plan_shadow.h): forecasts logged beside the plan that runs.
   bool plan_shadow = true;
+  // FLYX_PLAN=live: between requests, apply what the loaded representation takes of the chooser's pick (PlanShadow::
+  // apply_live: the hybrid's online take restarted from the forecast's share).  Off by default.
+  bool plan_live = false;
   std::string plan_calibration;  // a per-machine calibration file (core/plan/chooser.h); "" none
   // Prompt passes widen into the room the load leaves for the CPU cold-expert path too, not only mapped experts.
   bool wide_prefill_cpu = false;

@@ -24,6 +24,7 @@ inline constexpr const char* kDraftTrees = "FLYX_DRAFT_TREES";
 inline constexpr const char* kAdaptive = "FLYX_ADAPTIVE";
 inline constexpr const char* kLearnCosts = "FLYX_LEARN_COSTS";
 inline constexpr const char* kPlanShadow = "FLYX_PLAN_SHADOW";
+inline constexpr const char* kPlan = "FLYX_PLAN";
 inline constexpr const char* kPlanCalibration = "FLYX_PLAN_CALIBRATION";
 inline constexpr const char* kWidePrefill = "FLYX_WIDE_PREFILL";
 
