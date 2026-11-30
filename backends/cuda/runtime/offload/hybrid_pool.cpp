@@ -689,6 +689,13 @@ void HybridTuner::start_trial() {
   }
   // A mode trial: the other mode at the cap, where something is handed (not the spin reference's turn).
   if (modes_ && cap_ > 0 && top > 0 && stats_.trials >= mode_due_ && !(per_token_ && stats_.trials % 8 == 0)) {
+    // The other mode's take starts where the incumbent's learned to, slot by slot (it then tunes on its own visits): an
+    // untrained take at the load's start share would make the other mode look worse than it is.
+    const int from = whole_ ? 1 : 0;
+    for (int slot = 0; slot < kHybridSlots; ++slot) {
+      Tune& t = tune_[1 - from][slot];
+      if (!t.used && tune_[from][slot].used) t.share = tune_[from][slot].share;
+    }
     trial_ = Trial{};
     trial_.on = true;
     trial_.mode = true;

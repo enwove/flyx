@@ -49,7 +49,8 @@ namespace flyx::cuda {
 // threshold and t statistic, per token where the controller is, inside the same exploration budget, the other mode's
 // graph capture charged to it).  A slot keeps a share for each mode, each tuned only by visits handed in that mode (a
 // whole pair costs the CPU more than its gate|up does, so the two balance at other shares, and a trial alternating
-// the modes must not pull one mode's share toward the other's).  Mode trials come every kModeGapMin-th trial at first, half as often after each one
+// the modes must not pull one mode's share toward the other's); a mode's take not yet measured starts at the share the
+// incumbent's learned, when a mode trial first hands the slot's visits in that mode.  Mode trials come every kModeGapMin-th trial at first, half as often after each one
 // that keeps the mode (to every kModeGapMax-th), as often again after one that moves it, and next, after kTrialGapMin
 // rounds, after one whose candidate was shorter but not surely so.  Both modes give the same
 // bits, so a mode trial, like a cap trial, changes no value.  A plan's prior (seed_mode) sets the mode only until the
