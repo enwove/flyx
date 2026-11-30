@@ -9,7 +9,7 @@ System architecture, repository layout, execution pipeline, memory hierarchy, an
 Directory boundaries are architecture boundaries enforced by `tools/check_layering.py` (ctest `layering`). Dependencies point strictly inward: `core/` depends only on itself and `include/`; `ops/` only on `core/interfaces/` and `include/`; `models/` on `core/interfaces/` and `core/modelfile/`; `backends/` on `core/interfaces/`, `ops/`, and `include/`; `apps/` wire layers together.
 
 ```text
-include/flyx/         Public C API (flyx.h, version 3) and engine <-> backend ABI (backend_abi.h, version 55)
+include/flyx/         Public C API (flyx.h, version 3) and engine <-> backend ABI (backend_abi.h, version 60)
 core/                 Plain C++20 engine, zero CUDA headers
   interfaces/         Shared headers: model.h (open_model), chat.h (open_chat), options.h, vision.h
   modelfile/          Format-agnostic mmap container: .flyx (flyx_format.cpp) & GGUF container (gguf_format.cpp)
@@ -29,13 +29,16 @@ core/                 Plain C++20 engine, zero CUDA headers
   os/                 OS abstraction (mmap, dynamic libraries, time, process/system stats, env.h, utf8.manifest)
 ops/<op>/ref.h        Float64 reference per op; ops/sampling/sampling.h (host/device token choice);
                       ops/dtype/ggml.h (GGML block float64 semantics)
-models/               Architecture descriptions (blocks, weights, state) and Programs: qwen35/, llama/ (Qwen3 and
-                      Llama), vision/ (VisionAdapter preprocessing, smart-resize, 3D MRoPE positions), gguf.h
+models/               Architecture descriptions (blocks, weights, state) and Programs: qwen35/, qwen4exp/, llama/
+                      (Qwen3 and Llama), inkling2/ (Inkling-2's looped core and its inkling2v projector), vision/
+                      (VisionAdapter preprocessing, smart-resize, 3D MRoPE positions; qwen3vl.cpp, the ViT and
+                      merger Qwen3.5 and Qwen4Exp share), gguf.h
   drafters/           Drafters the architectures share: DFlash2's block (dflash2.cpp: DFlash2 from a .flyx file, its
                       authors' directory or a dflash GGUF; DFlash and DSpark, its block without convolutions, from a
                       .flyx file or their authors' directory), DSpark from a Markov-context dflash GGUF (dspark.cpp),
-                      DSpine from a .flyx file or its authors' directory (dspine.cpp), their shared Qwen3 layers and
-                      context K/V (qwen3_layer.h), claimed, attached and given their program nodes by registry.cpp
+                      DSpine from a .flyx file or its authors' directory (dspine.cpp), EAGLE-4 (eagle4.cpp), their
+                      shared Qwen3 layers and context K/V (qwen3_layer.h), claimed, attached and given their program
+                      nodes by registry.cpp
   formats/            Bidirectional chat formats: detection, reply parsing (tags/calls), XGrammar structural tags,
                       and byte-identical native renderers (qwen35.cpp)
 backends/cpu_ref/     Independent float64 reference backend (shared library)

@@ -32,7 +32,7 @@
   <a href="../../llms.txt">llms.txt</a>
 </p>
 
-**FLYX**는 의존성 제로 로컬 LLM 추론 엔진으로, Windows에서는 약 58 MB 단일 `.exe` 하나에 담깁니다. 빠른 추측 디코딩, 네이티브 롱 컨텍스트, GPU별 자동 튜닝을 제공하며 별도의 설정이 필요하지 않습니다. 지원하는 GGUF 모델을 변환 없이 그대로 실행하고 OpenAI 및 Anthropic 호환 API를 통해 브라우저, 스크립트, 코딩 에이전트에 바로 연결할 수 있습니다.
+**FLYX**는 의존성 제로 로컬 LLM 추론 엔진으로, Windows에서는 약 60 MB 단일 `.exe` 하나에 담깁니다. 빠른 추측 디코딩, 네이티브 롱 컨텍스트, GPU별 자동 튜닝을 제공하며 별도의 설정이 필요하지 않습니다. 지원하는 GGUF 모델을 변환 없이 그대로 실행하고 OpenAI 및 Anthropic 호환 API를 통해 브라우저, 스크립트, 코딩 에이전트에 바로 연결할 수 있습니다.
 
 <p align="center">
   <img src="../media/dashboard-light.png" width="900" alt="실시간 처리량, 롱 컨텍스트 세션, VRAM/RAM 사용량 및 최근 에이전트 요청을 표시하는 FLYX 내장 웹 대시보드">
@@ -44,13 +44,24 @@
 - **최대 6× 빠른 생성** — 추측 디코딩(MTP, DFlash2, DSpark, 프롬프트 룩업)을 내장했습니다. RTX 5090에서 Qwen3.8-27B는 **565.5 tok/s**, Inkling-2-Mini는 **438.9 tok/s**에 이릅니다([성능](#성능)).
 - **소비자용 PC에서 최대 1M 네이티브 컨텍스트** — 16 GB VRAM + 32 GB RAM에서 Inkling-2-Mini를 1M 컨텍스트로 실행합니다.
 - **GPU별 사전 튜닝, 수동 플래그 불필요** — 16종의 NVIDIA GPU에 대한 실측 커널 튜닝 테이블을 내장하고 있으며, 가용 메모리를 기준으로 컨텍스트 길이, K/V 정밀도, GPU/RAM 배치를 자동 결정합니다. 오프로드 레이어 수, 배치 크기, 캐시 타입을 직접 맞출 필요가 없습니다.
-- **설치 불필요, 의존성 제로, 약 58 MB** — CUDA 및 C++ 런타임이 정적으로 링크되어 있어 NVIDIA 드라이버(≥ 580)만 있으면 됩니다. CUDA Toolkit, Python, Docker가 필요 없습니다. Windows에서는 약 58 MB 단일 `.exe`(더블 클릭 실행), Linux에서는 tar.gz 압축 파일로 제공됩니다.
+- **설치 불필요, 의존성 제로, 약 60 MB** — CUDA 및 C++ 런타임이 정적으로 링크되어 있어 NVIDIA 드라이버(≥ 580)만 있으면 됩니다. CUDA Toolkit, Python, Docker가 필요 없습니다. Windows에서는 약 60 MB 단일 `.exe`(더블 클릭 실행), Linux에서는 tar.gz 압축 파일로 제공됩니다.
 - **내장 웹 대시보드 및 터미널 모니터** — 실행 즉시 7개 언어를 지원하는 브라우저 UI가 열리며, 단계별 안내와 함께 Hugging Face 또는 로컬 모델 검색·다운로드, 채팅(텍스트 및 이미지), 현지화된 API 문서 확인, 실시간 처리량·VRAM/RAM 분할·세션·요청·로그 모니터링을 제공합니다([모니터 가이드](../monitor.md)).
 - **원클릭 코딩 에이전트 연동** — 도구 호출과 멀티턴 프롬프트 재사용을 지원하는 OpenAI(Chat Completions, Responses) 및 Anthropic Messages API를 제공합니다. **연동(Integration)** 탭에서 프로젝트 폴더를 선택해 **Claude Code** 또는 **Codex CLI**를 바로 실행할 수 있으며(Windows), **DeepSeek Harness, OpenCode, Pi**용 실행 명령도 원클릭 복사할 수 있습니다.
 - **검증된 정확도** — 모든 GPU 커널을 `float64` 레퍼런스 구현과 대조 테스트합니다. 기본 FP8 K/V는 27B 모델에서 16-bit 대비 **KL 0.0009–0.0016** 이내를 유지하며, 추측 디코딩의 출력은 기본 디코딩과 **토큰 단위로 완전히 동일**합니다([수치 규격](../design/numerics.md)).
 
 ## 업데이트
 
+- **`v0.2.3`** — **더 빠른 롱 컨텍스트, `.flyx` 패키지, Qwen4Exp, 문서 입력**:
+  - **롱 컨텍스트** — RTX 5090에서 Inkling-2-Mini의 200K 컨텍스트 기본 디코딩이 **145.3 tok/s**입니다(v0.2.2의 70.2 대비 **2.07×**). `--kv-method auto`는 세션의 실제 GPU 배치에 따라 2-bit 복사본으로 전환할 위치를 정하며, 드래프터를 쓸 때는 로드 시 측정합니다.
+  - **`flyx pack`** — GGUF와 드래프터, 비전 프로젝터, 측정된 권장 설정을 하나의 `.flyx` 파일로 묶습니다(블록은 바이트 그대로). 대시보드는 저장소의 `.flyx` 티어를 나열합니다.
+  - **새 모델** — Qwen4Exp(텍스트와 비전, 모든 드래프터 계열 지원)와 Inkling-2-Mini 이미지 입력.
+  - **문서** — OpenAI 및 Anthropic API에서 PDF, Word, PowerPoint, Excel, 텍스트 파일을 프로세스 안에서 읽습니다.
+  - **여전히 의존성 제로** — Windows 단일 `.exe`, 약 60 MB.
+- **`v0.2.2`** — **EAGLE-4·DSpine·DFlash 드래프터, LoRA 어댑터, 더 적은 VRAM**:
+  - **더 많은 드래프터** — MTP, DFlash2, DSpark에 EAGLE-4(EAGLE-2 드래프트 트리 포함), DSpine, DFlash, DeepSpec의 DSpark가 추가되었습니다. Qwen3.8-27B + DFlash2의 코드 생성 속도는 RTX 5090에서 **546.6 tok/s**입니다(기본 디코딩의 **5.84×**).
+  - **LoRA** — `--lora` 또는 대시보드의 **LoRA** 탭으로 PEFT 어댑터를 불러와 융합 CUDA 경로에서 병합 없이 실행합니다.
+  - **더 적은 VRAM** — Windows에서 로드에 필요한 여유 VRAM이 약 440 MiB 줄었습니다. Linux 패키지는 Ubuntu 22.04+를 지원하며 다운로드 크기는 약 절반입니다.
+  - **대시보드** — 다크 테마, 원클릭 LAN 접속, `--chat-template-kwargs`.
 - **`v0.2.1`** — **GPU 4종에서 검증한 속도, Inkling-2-Mini와 DSpark, 이미지 입력**:
   - **Qwen3.8-27B + DFlash2**의 코드 생성 속도는 RTX 5090에서 **565.5 tok/s**(기본 디코딩의 **6.03×**), RTX 4090에서 **305.7**, 16 GB RTX 5070 Ti에서 **332.8**, RTX 3090에서 **234.1**입니다. 5090의 `NVFP4` W4A4 프리필은 **15,496 tok/s**입니다.
   - **Inkling-2-Mini + DSpark** — 새로 지원하는 희소 MoE 모델이며 DSpark가 자동으로 연결됩니다. 코드 생성은 5090에서 **438.9 tok/s**(기본 디코딩의 **1.92×**), 4090에서 **322.4**, 5070 Ti에서 **276.2**, 3090에서 **222.0**입니다.
@@ -90,7 +101,7 @@ GPU 4종에서 검증한 v0.2.1 디코딩 속도(토큰/초, greedy)입니다. *
 
 [GitHub Releases](https://github.com/enwove/flyx/releases)에서 최신 버전을 다운로드하세요. NVIDIA 드라이버(≥ 580)만 있으면 됩니다:
 
-- **Windows:** `flyx-0.2.2-windows-x86_64-cuda13.exe`를 더블 클릭(또는 PowerShell에서 `.\flyx-0.2.2-windows-x86_64-cuda13.exe serve` 실행)하면 서버가 시작되고 대시보드가 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택).
+- **Windows:** `flyx-0.2.3-windows-x86_64-cuda13.exe`를 더블 클릭(또는 PowerShell에서 `.\flyx-0.2.3-windows-x86_64-cuda13.exe serve` 실행)하면 서버가 시작되고 대시보드가 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택).
 - **Linux / WSL2:** 압축을 풀고 다음을 실행합니다:
 
 ```sh
@@ -158,9 +169,9 @@ print(reply["content"])
 
 | 항목 | 지원 범위 | 참고 |
 |---|---|---|
-| 아키텍처 | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, 희소 MoE), Llama (MiniCPM5-1B) | Llama는 `.flyx`만 지원 |
-| 추측 드래프터 | MTP, DFlash2, DSpark, 프롬프트 룩업 | MTP와 DSpark는 자동으로 연결됩니다. DFlash2는 별도 파일입니다(`--drafter-file` 또는 대시보드의 **Draft with it**). DSpark는 Inkling-2-Mini 전용입니다 |
-| 비전 | `mmproj` 프로젝터를 통한 이미지 입력(모델의 Hub 저장소에서 자동으로 가져옴) | Qwen3.5 / Qwen3.8 / Inkling-2-Mini |
+| 아키텍처 | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, 텍스트와 비전), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, 희소 MoE), Llama (MiniCPM5-1B) | Llama는 `.flyx`만 지원 |
+| 추측 드래프터 | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, 프롬프트 룩업 | MTP와 DSpark는 자동으로 연결됩니다. DFlash2, DFlash, DSpine, EAGLE-4는 별도 파일입니다(`--drafter-file` 또는 대시보드의 **Draft with it**) |
+| 비전 | `mmproj` 프로젝터를 통한 이미지 입력(모델의 Hub 저장소에서 자동으로 가져옴) | Qwen3.5 / Qwen3.8 / Qwen4Exp / Inkling-2-Mini |
 | 모델 형식 | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; 포맷 2는 타깃 모델의 LoRA 어댑터인 V-LoRA를 병합 없이 실행 가능하며, DV 드래프터는 `--drafter dv` 지정 시에만 사용, [설계](../design/dv.md)) | 분할 GGUF 파일은 모두 같은 폴더에 둡니다. |
 | GPU | RTX 30 / 40 / 50 시리즈, L4, L40S, A100, H100 (`sm_80`–`sm_120`; Linux 릴리스는 `sm_100` 포함) | 프로세스당 단일 GPU (`CUDA_VISIBLE_DEVICES`); 드라이버 ≥ 580 |
 | 플랫폼 | Windows (네이티브 MSVC), Linux, WSL2 | Windows는 단일 `.exe` / ZIP / wheel; Linux는 tar.gz / `manylinux` wheel |
