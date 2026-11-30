@@ -388,6 +388,12 @@ class Engine {
   std::vector<PlanChange> plan_changes() const;  // the recent ones, oldest first
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
   PlanEstimate plan_estimate(const PlanQuery& q, const plan::SessionPlan& session) const;
+  // Whether a request plan of `experts` a layer fits the device for `session` (holding its lease) beside the
+  // full-context sessions the load planned: the test a plan_estimate candidate takes.
+  bool plan_fits(const plan::SessionPlan& session, int experts) const;
+  // Whether a request plan of `experts` a layer is one a move was undone for, with the engine and `session` where
+  // they were then (plan_estimate passes it over).
+  bool plan_refused(const plan::SessionPlan& session, int experts) const;
   // At a request's boundary (Generation::start, after its prefix is reused and before its first pass, while it is the
   // only generation): the plan for it, moved to where it pays.  True where the session's state moved (to prepare it
   // again); *note says what was decided.
@@ -415,6 +421,10 @@ class Engine {
     int experts = -1;          // resident experts a layer now
     int load_experts = -1;     // ... at load
     int high = 0;              // the most a split may take (the estimate's whole fit)
+    // The full-context sessions the load planned (--sessions N, else 2, at most as many as its room held) and the
+    // device room they take at the load's placement: a plan that takes room leaves them theirs (plan_candidate).
+    int planned = 2;
+    uint64_t planned_room = 0;
     flyx_open_options open{};  // the load's open options, for estimates at other splits
     std::string open_text;     // their backend options
     uint64_t estimate_free = 0, estimate_total = 0;
@@ -430,11 +440,19 @@ class Engine {
     int since_switch = 1 << 20;  // requests since the last switch
     uint64_t boundary = 0, epoch_boundary = 0;  // request boundaries so far, and the one the epoch last moved at
     int last_direction = 0;      // the last switch's: +1 towards more experts, -1 fewer
+    // Moves undone (plan_move): the split they went for, and where the engine and the session were then (their
+    // split and placement, the device memory free).  A plan does not choose one again while those are the same
+    // (plan_estimate): it would cost the move both ways again for nothing.
+    struct Refused {
+      int experts = -1, from_experts = -1, positions = 0, hosted = 0;
+      uint64_t available = 0;
+    };
+    std::deque<Refused> refused;  // newest first, a few
   };
   // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
   std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
   void setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                           const flyx_open_options& open, const std::string& open_text);
+                           const flyx_open_options& open, const std::string& open_text, int session_limit);
   // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the
   // session's plan there; false where none fits.
   // own_held: the session's leases are still held (its own room counts as free for it).

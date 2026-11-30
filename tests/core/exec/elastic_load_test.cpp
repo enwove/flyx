@@ -20,6 +20,7 @@
 #include "core/exec/generation.h"
 #include "core/modelfile/readers.h"
 #include "core/os/env.h"
+#include "core/session/prefix_cache.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
 
@@ -447,6 +448,18 @@ int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, co
 
 const char* hook_last_error() { return g_err.c_str(); }
 
+// Sequences that take no snapshot of the state, the next this many (as a layout adding or dropping a copy takes none
+// of another's; the layout the snapshot came from takes it).
+int g_refuse_snapshots = 0;
+int hook_snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
+  if (g_refuse_snapshots > 0) {
+    --g_refuse_snapshots;
+    g_err = "a snapshot of another model, layout or version (the test's)";
+    return -1;
+  }
+  return g_backend->snapshot_load(s, src, bytes, anchor);
+}
+
 void reset_hooks() {
   g_err.clear();
   g_size_max_rows = g_prefill_rows = g_align = 0;
@@ -487,6 +500,7 @@ void reset_hooks() {
   g_seen_dw.clear();
   g_active_dw.clear();
   g_strata = false;
+  g_refuse_snapshots = 0;
   g_lock = -1;
   g_copy_bytes = 0;
   g_advice_calls = 0;
@@ -766,6 +780,101 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
 
 }  // namespace
 
+// After a request's plan moved, or a move was undone, the next request is admitted at once: admission sizes a new or
+// grown session by the load's placement (full_session, plan_for_capacity), so a plan never takes the room the load
+// planned for its full-context sessions (a 128K-token conversation on Q2_K_XL waited 600 s in the queue after its plan
+// moved to one expert a layer more than the load kept, its own session squeezed into what was left), and a move whose
+// new layout takes no snapshot of the session's state is undone with the state, not continued without it (a 40K-token
+// conversation's next turn prefilled it all again).
+void request_admission(const std::string& model, flyx_backend_api* delegated) {
+  reset_hooks();
+  delegated->set_expert_residency = hook_set_residency;
+  g_expert_caps = g_mapped_experts = g_split_memory = true;
+  g_strata = true;  // seq_size reports the device's part of a layout (exact attention: no copy)
+  g_model_experts = 4;
+  g_target_bytes = 1ull << 30;
+  g_expert_bytes = 256ull << 20;
+  g_seq_per_ctx_bytes = 512ull << 10;  // a 4,096-token session: 2 GB of K/V
+  g_kv_row_bytes = 512ull << 10;
+  g_total_vram = 16ull << 30;
+  // every expert, the prefill buffers and 1,024 positions of the session's K/V beside its own 64 MB; joint_fit=on
+  // gives experts for more positions, the rest of the K/V in host memory
+  g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + (64ull << 20) + 1024 * g_seq_per_ctx_bytes +
+                (16ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.backend_options = "joint_fit=on";
+  eo.max_ctx = 4096;
+  eo.ctx_given = true;
+  eo.prefill_chunk = 256;
+  eo.kv_method = "exact";
+  eo.kv_ram = 32ll << 30;  // the host's K/V and offloaded weights: a fixed budget, not what the machine has free now
+  eo.speculative = false;
+  eo.verbose = std::getenv("FLYX_TEST_VERBOSE") != nullptr;
+  std::string err;
+  Engine e;
+  if (!e.load(model, eo, &err)) return check(false, "admission: load: " + err);
+  if (!e.plan_dynamic()) return check(false, "admission: plans off: " + e.plan_dynamic_off());
+  const int experts = e.plan_facts(e.full_session()).experts;
+  const int positions = e.full_session().layout.device_positions;
+  PrefixCache cache(&e, 2);
+  PrefixCache::Choice first;
+  Session* s = cache.acquire(e.plan_for_capacity(1024), {}, {}, &first, &err);
+  if (!s) return check(false, "admission: a session: " + err);
+  check(experts < 4 && positions > 0 && positions < 4096 && !e.plan_fits(s->plan(), experts + 1),
+        "a split taking the room the load planned for a full-context session is not a plan (" +
+            std::to_string(experts) + " experts and " + std::to_string(positions) + " positions on the GPU at load)");
+  // The same move made anyway (forced): its session finds no room beside the new split, so it is undone, and a
+  // conversation grown to the full context is admitted at once.
+  Engine::PlanQuery q;
+  q.prompt = 800;
+  q.expected_length = 812;
+  Engine::PlanEstimate more = e.plan_estimate(q, s->plan());
+  more.experts = experts + 1;
+  more.request_ms = 1e300;
+  std::vector<int32_t> prompt(800, 7);
+  Engine::PlanChange c;
+  e.plan_move(*s, more, prompt, "test: more experts", &c);
+  PrefixCache::Choice grown;
+  grown.id = first.id;
+  Session* again = cache.acquire(e.full_session(), prompt, {}, &grown, &err);
+  check(c.epoch == 0 && e.plan_facts(e.full_session()).experts == experts && again && !grown.pressure &&
+            again->capacity() >= 4096,
+        "a move taking that room made anyway: undone, and the conversation grown to the full context admitted at "
+        "once (" + c.why + (again ? "" : "; " + err) + ")");
+  if (!again) return;
+  // A session with a state, moved to a layout whose sequence takes no snapshot of it: undone, the state back on the
+  // layout it left; not tried again from there; its next request reuses the state and is admitted at once.
+  GenerateRequest rq;
+  rq.prompt = prompt;
+  rq.max_new_tokens = 8;
+  rq.ignore_eos = true;
+  GenerateResult res;
+  if (generate(*again, rq, {}, &res, &err) != 0) return check(false, "admission: generate: " + err);
+  const int state = int(again->resident_tokens());
+  Engine::PlanEstimate other = e.plan_estimate(q, again->plan());  // the same split, the session placed again
+  other.experts = experts;
+  other.request_ms = 1e300;
+  g_refuse_snapshots = 1;
+  const bool tried = e.plan_move(*again, other, prompt, "test: no snapshot", &c);
+  g_refuse_snapshots = 0;
+  check(tried && c.epoch == 0 && again->seq() && int(again->resident_tokens()) == state && state > 0 &&
+            e.plan_refused(again->plan(), other.experts),
+        "a layout taking no snapshot of the state: the move undone, the state of " + std::to_string(state) +
+            " tokens back where it was, the move not chosen again from there (" + c.why + ")");
+  std::vector<int32_t> follow = again->tokens();  // the conversation so far, its reply among it, and a new turn
+  follow.insert(follow.end(), 40, 9);
+  PrefixCache::Choice next;
+  next.id = grown.id;
+  Session* turn = cache.acquire(e.full_session(), follow, {}, &next, &err);
+  rq.prompt = follow;
+  GenerateResult after;
+  const bool ran = turn && generate(*turn, rq, {}, &after, &err) == 0;
+  check(turn == again && !next.pressure && ran && after.usage.reused_tokens >= state - 1,
+        "its next request admitted at once and reusing the state (" + std::to_string(after.usage.reused_tokens) +
+            " tokens reused of " + std::to_string(state) + (turn ? "" : "; " + err) + ")");
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 2) {
@@ -808,10 +917,12 @@ int main(int argc, char** argv) {
   delegated.last_error = hook_last_error;
   delegated.estimate_load = hook_estimate_load;
   delegated.draft_weights = hook_draft_weights;
+  delegated.snapshot_load = hook_snapshot_load;
   delegated.set_expert_residency = nullptr;  // the residency scenario (request_plans) sets its own
   flyx_test_delegate(&delegated);
   if (plans_only) {
     request_plans(model, &delegated);
+    request_admission(model, &delegated);
     return flyx::test::finish("elastic_load_test --plans");
   }
 

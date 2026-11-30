@@ -2236,7 +2236,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     return false;
   }
   wanted_ctx_ = asked_ctx;
-  setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts);
+  setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts,
+                      session_limit);
   if (opt_.verbose)
     log::info("flyx: prefill passes of %d rows, %.1f MiB shared workspace", prefill_chunk_,
               double(budget_.workspace.bytes()) / (1 << 20));
@@ -2273,7 +2274,7 @@ plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
 }
 
 void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                                 const flyx_open_options& open, const std::string& open_text) {
+                                 const flyx_open_options& open, const std::string& open_text, int session_limit) {
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_ = DynamicPlans{};
@@ -2306,12 +2307,20 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   dyn_.tiers = tiers;
   dyn_.experts = dyn_.load_experts = resident_experts >= 0 ? resident_experts : est.experts_per_layer;
   dyn_.high = std::min(dyn_.shape.experts, std::max(whole.experts_per_layer, dyn_.experts));
+  // As many full-context sessions as the load plans (--sessions N, else 2, at most what the sessions' room holds),
+  // each at the load's placement: admission sizes a new or grown session by it (full_session, plan_for_capacity).
+  dyn_.planned = session_limit > 0 ? session_limit : 2;
+  if (const uint64_t one = full_session_.size.device) {
+    const uint64_t kept = std::min<uint64_t>(uint64_t(dyn_.planned), budget_.sessions_room / one);
+    dyn_.planned = int(kept);
+    dyn_.planned_room = kept * one;
+  }
   dyn_.on = true;
   if (opt_.verbose)
     log::info("flyx: per-request plans on: %d of %d experts a layer resident, at most %d (policy: %.0f%% of a request "
-              "and %.0fx the switch over %d requests)",
+              "and %.0fx the switch over %d requests); a plan leaves %d full-context sessions %.2f GB",
               dyn_.experts, dyn_.shape.experts, dyn_.high, dyn_.policy.min_gain * 100, dyn_.policy.cost_factor,
-              dyn_.policy.horizon);
+              dyn_.policy.horizon, dyn_.planned, double(dyn_.planned_room) / 1e9);
 }
 
 bool Engine::session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const {

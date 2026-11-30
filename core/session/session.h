@@ -59,15 +59,16 @@ class Session {
   // are placed never changes their bits (snapshots load across placements, `to` keeping the caches' formats and the
   // AUTO switch), so what follows is the same as without the move.  The session's other checkpoints go (their slots
   // were the old sequence's).  Only between rounds with nothing in flight on the sequence.  next: the prompt about
-  // to run, whose token at the state's end is the snapshot's next input.  false with *err: `to` was refused (the
-  // session back on its old layout, its state there: out->moved false, seq() set) or the state was lost (at 0); seq()
-  // null where neither layout could be created again.
+  // to run, whose token at the state's end is the snapshot's next input.  false with *err: `to` was refused, or its
+  // sequence takes no snapshot of the state (the session back on its old layout, its state there: out->moved false,
+  // seq() set); seq() null where neither layout could be created again.
   bool relayout(const plan::SessionPlan& to, const std::vector<int32_t>& next, Relayout* out, std::string* err);
   // relayout in two halves, for a caller that changes what the device holds in between (Engine's request plans):
   // detach saves the state to host memory and releases the sequence and its leases (false: nothing changed, the
-  // session where it was); attach creates the sequence of `to` and loads the state (false with seq() set: the state
-  // lost, at 0).  Between them the session has no sequence.  attach refused (false, seq() null) leaves the state
-  // parked and the session's history as it was, for another layout; abandon gives them up where none can be made.
+  // session where it was); attach creates the sequence of `to` and loads the state.  Between them the session has no
+  // sequence.  attach refused (false, seq() null: `to` could not be created, or takes no snapshot of the state) leaves
+  // the state parked and the session's history as it was, for another layout; abandon gives them up where none can
+  // be made.
   struct Parked {
     static constexpr uint64_t kPiece = SnapshotStore::kPieceBytes;
     std::vector<HostBuffer> pieces;
