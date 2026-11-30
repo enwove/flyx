@@ -229,6 +229,12 @@ struct BackendOptions {
   // in pieces of what it moves in N microseconds (0: whole).
   bool copy_calendar = false;
   int copy_lead = 0, copy_dma_us = 150;
+  // Not options: the core's CPU ledger (flyx_open_options::cpu_cap, cpu_brand, cpu_quota_milli; ABI 60,
+  // core/resources/core_ledger.h): the threads the CPU pools may keep busy now (null: no ledger, cold_pool.h's
+  // cpu_pool_threads), the CPU's brand and its quota in thousandths, for what is measured on this machine.
+  const volatile int32_t* cpu_cap = nullptr;
+  std::string cpu_brand;
+  int cpu_quota_milli = 0;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
   // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
   //   auto: keep low-bit copies and as many K/V layers as fit in WDDM pinned budget, spill remaining K/V layers to
@@ -249,6 +255,11 @@ inline bool apply_weight_caps(const flyx_open_options* options, BackendOptions* 
 }
 
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
+// The CPU pools' threads by default, from the core's ledger (BackendOptions::cpu_cap): the hybrid's workers (the
+// ledger's threads but its lead's, at most HybridPool::kDefaultMaxThreads), and a RowPool's (RowPool::default_threads,
+// within the ledger's under a quota).  runtime/offload/expert_path_rates.cpp.
+int hybrid_pool_threads(const BackendOptions& o);
+size_t row_pool_threads(const BackendOptions& o);
 // The environment as apply_env_aliases reads it (null: std::getenv; tests pass their own).
 using EnvLookup = const char* (*)(const char* name);
 // The options' legacy environment spellings (backend.cpp's kEnvAliases, docs/server.md): FLYX_SC_CLUSTER for option

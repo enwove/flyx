@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <set>
 #include <thread>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -331,10 +333,45 @@ int main() {
       test::check(all_once, "the cold pool splits more tasks than a batch claims");
     }
   }
-  test::check(cuda::cold_quota_cpus("768000 100000") == 7 && cuda::cold_quota_cpus("max 100000") == 0 &&
-                  cuda::cold_quota_cpus("50000 100000") == 1 && cuda::cold_quota_cpus("") == 0,
-              "cgroup cpu.max quota");
-  test::check(cuda::cold_pool_default_threads() >= 1, "cold pool default threads");
+  // The ledger's cap (core/resources/core_ledger.h, BackendOptions::cpu_cap): a batch started under a cap of 2 runs on
+  // two threads at most, every task once; the cap raised, on more; none of it moves a task's result.
+  {
+    volatile int32_t cap = 2;
+    cuda::ColdPool pool(6, 200, &cap);
+    std::mutex mu;
+    std::set<std::thread::id> ran;
+    auto batch = [&](int n) {
+      ran.clear();
+      std::vector<std::atomic<int>> hits(static_cast<size_t>(n));
+      pool.run(n, [&](int task) {
+        hits[size_t(task)].fetch_add(1);
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        std::lock_guard lock(mu);
+        ran.insert(std::this_thread::get_id());
+      });
+      bool once = true;
+      for (auto& h : hits) once = once && h.load() == 1;
+      return once;
+    };
+    bool capped = true;
+    for (int i = 0; i < 20; ++i) capped = capped && batch(64) && ran.size() <= 2;
+    test::check(capped, "a cold pool under a cap of 2 runs a batch on two threads at most, every task once");
+    cap = 6;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));  // the parked workers look once a millisecond
+    size_t most = 0;
+    bool once = true;
+    for (int i = 0; i < 20; ++i) once = once && batch(64), most = std::max(most, ran.size());
+    test::check(once && most > 2, "the cap raised: the workers take tasks again");
+    cap = 1;
+    bool alone = true;
+    for (int i = 0; i < 5; ++i) alone = alone && batch(32) && ran.size() == 1;
+    test::check(alone, "a cap of 1: the caller alone");
+  }
+  test::check(cuda::cpu_pool_threads(nullptr) >= 1 && [] {
+    volatile int32_t c = 3;
+    volatile int32_t z = 0;
+    return cuda::cpu_pool_threads(&c) == 3 && cuda::cpu_pool_threads(&z) == 1;
+  }(), "cpu_pool_threads: the ledger's where there is one (at least one), else the physical cores");
   {
     float values[65]{};
     values[1] = INFINITY;

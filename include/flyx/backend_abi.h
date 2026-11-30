@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 59u
+#define FLYX_BACKEND_ABI_VERSION 60u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1068,6 +1068,14 @@ typedef struct {
   /* ABI 59: an elastic placement chosen from estimate_load. Zero keeps the backend option/default.
    * A nonzero value is one plus the number of experts per layer or dense layers retained on device. */
   uint32_t gpu_experts_plus_one, gpu_layers_plus_one;
+  /* ABI 60: what this process's core ledger gives the backend's CPU pools (core/resources/core_ledger.h).  cpu_cap
+   * points at the threads they may keep busy now, their submitting thread included: the ledger lowers it while other
+   * clients run beside them, and the pools read it as they start work (NULL: no ledger; the backend sizes its pools
+   * from the hardware threads alone).  cpu_quota_milli: the process's CPU quota in thousandths of a CPU (0: none);
+   * cpu_brand: the CPU's brand, part of the key of what the backend measures on this machine (NULL: none). */
+  const volatile int32_t* cpu_cap;
+  const char* cpu_brand;
+  int32_t cpu_quota_milli, cpu_pad;
 } flyx_open_options;
 
 /* Pre-flight device memory estimate before open() allocates (ABI 48).

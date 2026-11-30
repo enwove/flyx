@@ -18,6 +18,7 @@
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/residency_fitter.h"
+#include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
 
 namespace flyx {
@@ -882,6 +883,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     oo.vision_device = to_abi_vision_device(vdev);
     oo.vision_quant = to_abi_vision_quant(vquant);
     oo.draft_weights = to_abi_draft_weights(cur_dw);
+    const resources::CoreLedger& cores = resources::CoreLedger::process();
+    oo.cpu_cap = cores.cap();
+    oo.cpu_brand = cores.brand().c_str();
+    oo.cpu_quota_milli = cores.quota_milli();
     return oo;
   };
 

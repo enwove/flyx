@@ -1,0 +1,69 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/resources/core_ledger.h"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+namespace flyx::resources {
+namespace {
+
+int usable_cores(const CpuBudget& b) {
+  const int logical = std::max(1, b.logical);
+  const int cores = b.cores > 0 ? std::min(b.cores, logical) : std::max(1, logical / 2);
+  if (b.quota <= 0) return cores;
+  return std::clamp(int(std::floor(b.quota + 1e-9)), 1, cores);
+}
+
+}  // namespace
+
+CoreLedger::CoreLedger(const CpuBudget& budget, std::string brand)
+    : budget_(budget), brand_(std::move(brand)), usable_(usable_cores(budget)) {
+  std::lock_guard lock(mu_);
+  update_locked();
+}
+
+CoreLedger& CoreLedger::process() {
+  static CoreLedger ledger(cpu_budget(), cpu_brand());
+  return ledger;
+}
+
+int32_t CoreLedger::quota_milli() const {
+  return budget_.quota > 0 ? int32_t(std::lround(budget_.quota * 1000.0)) : 0;
+}
+
+int CoreLedger::leases() const {
+  std::lock_guard lock(mu_);
+  return leased_;
+}
+
+void CoreLedger::update_locked() {
+  const int pools = budget_.quota > 0 ? std::max(1, usable_ - leased_) : usable_;
+  cap_.store(pools, std::memory_order_release);
+}
+
+CoreLedger::Lease CoreLedger::lease() {
+  std::lock_guard lock(mu_);
+  ++leased_;
+  update_locked();
+  return Lease(this);
+}
+
+void CoreLedger::Lease::release() {
+  if (!ledger_) return;
+  std::lock_guard lock(ledger_->mu_);
+  --ledger_->leased_;
+  ledger_->update_locked();
+  ledger_ = nullptr;
+}
+
+CoreLedger::Lease& CoreLedger::Lease::operator=(Lease&& o) noexcept {
+  if (this != &o) {
+    release();
+    ledger_ = o.ledger_;
+    o.ledger_ = nullptr;
+  }
+  return *this;
+}
+
+}  // namespace flyx::resources
