@@ -293,9 +293,10 @@ void nvfp4_experts(int E, int N, int K, ExpertMat* w, Vec* f64) {
 // the inputs its kernels take (bf16 experts: float32 in a round of up to 16 rows, bf16 in a prefill pass of more;
 // Q8_0: 8 bits; NVFP4: bf16): the routed weights from moe_route with the scales the bind gives it (each expert's,
 // times up's over gate's where gate and up have scales of their own); GELU (tanh) of the gate times up
-// (FLYX_MOE_GELU_TANH) in the gate|up GEMM's epilogue, moe_act_rows' bits on its raw rows; the down GEMM's weighted
-// sum, each expert's product under its own scales.  A round's rows, and a pass's where its kernels keep a round's
-// sums (not bf16 experts': moe_bf16_pass), are each row's alone, bit for bit.
+// (FLYX_MOE_GELU_TANH) in the gate|up GEMM's epilogue, moe_act_rows' bits on its raw rows (a bf16 experts' pass:
+// moe_act_rows after moe_bf16_pass, against float64 alone); the down GEMM's weighted sum, each expert's product under
+// its own scales.  A round's rows, and a pass's where its kernels keep a round's sums (not bf16 experts':
+// moe_bf16_pass), are each row's alone, bit for bit.
 void moe_case(Experts kind, int R) {
   const int E = 8, top_k = 2, H = 256, I = 192;
   seed("gemma4_moe", int(kind), R, E, top_k, H, I);
@@ -400,8 +401,12 @@ void moe_case(Experts kind, int R) {
   const Vec got_act = down(d_act, want_act.size()), got_y = down(d_y, size_t(R) * H);
   expect("experts' gate|up " + tag, down(d_gu, want_gu.size()), want_gu, tol);
   expect("experts' GELU (tanh) of gate times up " + tag, got_act, want_act, tol);
-  expect("experts' activation fused in the GEMM, as moe_act_rows' " + tag, got_act, down(d_act_u, want_act.size()),
-         0);
+  // A GEMM's epilogue against moe_act_rows on its raw rows.  A bf16 experts' pass has no such epilogue: moe_gate_up
+  // runs moe_bf16_pass into down_buf, then moe_act_rows itself, the same bits by construction (the float64 check above
+  // covers that activation).
+  if (!(pass && kind == Experts::bf16))
+    expect("experts' activation fused in the GEMM, as moe_act_rows' " + tag, got_act, down(d_act_u, want_act.size()),
+           0);
   // the down GEMM on the activations it was given, rounded as it takes its rows: each expert's product under its own
   // scales, up's over gate's put back and the expert's scale in the routed weight
   Vec want_y(size_t(R) * H, 0.0), a(static_cast<size_t>(I)), y(static_cast<size_t>(H));
