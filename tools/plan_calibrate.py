@@ -559,6 +559,26 @@ def fit_prompt(runs, c):
                 d.append((o["prompt_ms"] - modelled_prompt_ms(c, 0, pr, 0, o["prompt_rows"])) / o["passes"])
         if d:
             c["pass_ms"][q] = statistics.median(d)
+    # A path whose fresh prompts ran in passes of more than one size: its pass and row extras over the shared model
+    # together, least squares on the passes and rows of what that model leaves, each prompt's error relative to its
+    # time (the CPU path's staged passes cost less a pass and more a row than the mapped path's: pass_row_extra_ms; one
+    # extra a pass would be off both ways).
+    c["pass_row_extra_ms"] = list(c.get("pass_row_extra_ms", [0.0] * 4))
+    for q in (HYBRID, CPU):
+        pts = []
+        for r in runs:
+            o = r["observed"]
+            if r["path"] == q and o["prompt_start"] == 0 and o["prompt_ms"] > 0 and o["passes"] > 0:
+                pr = (o["prompt_rows"] + o["passes"] - 1) // o["passes"]
+                left = o["prompt_ms"] - modelled_prompt_ms(c, 0, pr, 0, o["prompt_rows"])
+                pts.append((o["passes"] / o["prompt_ms"], o["prompt_rows"] / o["prompt_ms"], left / o["prompt_ms"]))
+        if len({round(w / n) for n, w, _ in pts}) < 2:
+            continue
+        sol = solve([[sum(n * n for n, _, _ in pts), sum(n * w for n, w, _ in pts)],
+                     [sum(n * w for n, w, _ in pts), sum(w * w for _, w, _ in pts)]],
+                    [sum(n * y for n, _, y in pts), sum(w * y for _, w, y in pts)])
+        if sol:
+            c["pass_ms"][q], c["pass_row_extra_ms"][q] = sol
     return c
 
 
