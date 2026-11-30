@@ -408,6 +408,10 @@ void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
 }  // namespace
 
 void run_batch(const BatchPass& bp) {
+  // Multi-stream HC models are serialized in launch_batch (runtime/runner.cpp) because slice() does not offset
+  // per-sequence hc_wide/hc_norm buffers; fail loudly if that invariant is ever relaxed without updating slice().
+  if (bp.seq[0].s->m->need.hc_streams > 0)
+    throw std::runtime_error("run_batch: hyper-connection models must be serialized by launch_batch");
   // Drafting: batch sequences drafting on the same MtpBlock (lockstep) or DFlashBlock (grouped up to FLYX_MAX_ROWS)
   // so drafter weights are shared across sessions; other drafters and given-draft nodes run per sequence.
   const MtpBlock* mtp_blk = nullptr;

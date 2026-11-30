@@ -1473,6 +1473,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
                      hh.hidden == m->hidden,
                  "invalid HC blocks on MTP drafter");
         }
+        expect(t.has_hc || (b.mtp.norm.w >= 0 && d.blocks[t.mlp].kind == FLYX_BLOCK_MLP),
+               "non-HC MTP block requires an MLP block and output norm");
         t.norm_emb = norm(L, b.mtp.norm_emb);
         t.norm_hidden = norm(L, b.mtp.norm_hidden);
         t.norm = b.mtp.norm.w >= 0 ? norm(L, b.mtp.norm) : Norm{nullptr, 0.f, float(b.mtp.norm.eps)};

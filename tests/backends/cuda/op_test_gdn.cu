@@ -257,6 +257,7 @@ void test_hc() {
       }
     }
     expect("hc mtp_gather", down(d_cat, cat_ref.size()), cat_ref, 1e-5);
+    CK(cudaFree(d_cat));
   }
 }
 

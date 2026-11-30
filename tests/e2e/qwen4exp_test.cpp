@@ -458,6 +458,195 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
         check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy,
               "mtp_full PLE tier " + std::to_string(tier) + " greedy == plain");
       }
+
+      // M2(c): choose_drafters excludes MTP when llama.cpp DSpark GGUF is selected (single FLYX_STATE_RING).
+      for (const std::string& mtp_name : {"qwen4exp_mtp_full.gguf", "qwen4exp_mtp_shared.gguf"}) {
+        auto opt = base_opts(backend, fused);
+        opt.drafter = "all";
+        opt.drafter_files = {dir + "/" + mtp_name, dir + "/qwen4exp_dspark.gguf"};
+        Engine eng;
+        load_or_throw(eng, model_path, opt, "ring-excl all (" + mtp_name + "+dspark_gguf)");
+        check(eng.model().drafters() == 1,
+              "dspark_gguf excludes " + mtp_name + " under --drafter all (single FLYX_STATE_RING)");
+        check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy,
+              "dspark_gguf ring-excl (" + mtp_name + ") greedy == plain (Gate 4)");
+        check(fresh_generate(eng, make_text_req(prompt, 12, true)) == want_sampled,
+              "dspark_gguf ring-excl (" + mtp_name + ") sampled == plain (Gate 4)");
+      }
+
+      // H1 + M2(a): direct HC-MTP draft-level checks (width prefix consistency, segmented adaptive vs unsegmented on
+      // CUDA, and CUDA vs cpu_ref draft parity).
+      struct DraftTrace {
+        std::vector<int32_t> tokens;
+        std::vector<std::vector<int32_t>> drafts;
+      };
+      auto run_draft_rounds = [&](Engine& eng, flyx_plan* plan, int n_rounds) -> DraftTrace {
+        const auto* api = eng.api();
+        Session s(&eng);
+        std::string serr;
+        require(s.init(&serr), serr);
+        flyx_gen_params g{};
+        g.temperature = 0.f;
+        g.top_p = 1.f;
+        g.stop_policy = nullptr;  // full width across all adaptive segments
+        require(api->prefill(eng.prefill_plan(), s.seq(), prompt.data(), int32_t(prompt.size()), &g) == 0,
+                api->last_error());
+        flyx_round_result r{};
+        require(api->read(s.seq(), &r) == 0, api->last_error());
+        DraftTrace out;
+        out.tokens.insert(out.tokens.end(), r.tokens, r.tokens + r.n_tokens);
+        for (int k = 0; k < n_rounds; ++k) {
+          require(api->launch(plan, s.seq(), &g) == 0, api->last_error());
+          require(api->read(s.seq(), &r) == 0, api->last_error());
+          out.tokens.insert(out.tokens.end(), r.tokens, r.tokens + r.n_tokens);
+          out.drafts.emplace_back(r.drafts, r.drafts + r.n_drafts);
+        }
+        return out;
+      };
+      for (const auto& [mname, mfile] :
+           std::vector<std::pair<std::string, std::string>>{{"mtp_full", dir + "/qwen4exp_mtp_full.gguf"},
+                                                            {"mtp_shared", dir + "/qwen4exp_mtp_shared.gguf"}}) {
+        auto opt15 = base_opts(backend, fused);
+        opt15.drafter = "mtp";
+        opt15.drafter_files = {mfile};
+        if (backend == "cuda") opt15.backend_options += ",draft_weights=exact";
+        opt15.lookup = false;
+        opt15.lookup_given = true;
+        opt15.adaptive = false;
+        opt15.adaptive_given = true;
+        opt15.width = 15;
+        Engine e15;
+        load_or_throw(e15, model_path, opt15, mname + " fixed w=15");
+        const auto tr15 = run_draft_rounds(e15, e15.round_plan(0), 4);
+        require(tr15.drafts.size() == 4 && tr15.drafts[0].size() == 15, mname + " fixed w=15 draft count");
+
+        auto opt5 = opt15;
+        opt5.width = 5;
+        Engine e5;
+        load_or_throw(e5, model_path, opt5, mname + " fixed w=5");
+        const auto tr5 = run_draft_rounds(e5, e5.round_plan(0), 1);
+        check(tr5.drafts[0].size() == 5 &&
+                  std::equal(tr5.drafts[0].begin(), tr5.drafts[0].end(), tr15.drafts[0].begin()),
+              mname + " HC-MTP draft prefix invariance (w=5 vs w=15)");
+
+        if (backend == "cuda") {
+          auto opt_adapt = opt15;
+          opt_adapt.adaptive = true;
+          opt_adapt.width = -1;
+          Engine e_adapt;
+          load_or_throw(e_adapt, model_path, opt_adapt, mname + " adaptive");
+          flyx_plan* ap = e_adapt.adaptive_plan(0);
+          check(ap != nullptr && !e_adapt.adaptive_checkpoints().empty() &&
+                    e_adapt.adaptive_checkpoints()[0].size() >= 2,
+                mname + " CUDA builds segmented adaptive HC-MTP plan");
+          if (ap) {
+            const auto tr_adapt = run_draft_rounds(e_adapt, ap, 4);
+            check(tr_adapt.tokens == tr15.tokens && tr_adapt.drafts == tr15.drafts,
+                  mname + " segmented adaptive HC-MTP drafts == unsegmented w=15 (H1 regression)");
+          }
+          check(fresh_generate(e_adapt, make_text_req(prompt, 12, false)) == want_greedy &&
+                    fresh_generate(e_adapt, make_text_req(prompt, 12, true)) == want_sampled,
+                mname + " adaptive HC-MTP online stop_policy greedy+sampled == plain");
+
+          // Compare exact CUDA HC-MTP drafts directly against cpu_ref.
+          auto opt_cpu = opt15;
+          opt_cpu.backend = "cpu_ref";
+          opt_cpu.backend_options.clear();
+          Engine e_cpu;
+          load_or_throw(e_cpu, model_path, opt_cpu, mname + " cpu_ref w=15");
+          const auto tr_cpu = run_draft_rounds(e_cpu, e_cpu.round_plan(0), 4);
+          int same = 0, total = 0;
+          for (size_t ri = 0; ri < tr15.drafts.size() && ri < tr_cpu.drafts.size(); ++ri) {
+            for (size_t di = 0; di < tr15.drafts[ri].size() && di < tr_cpu.drafts[ri].size(); ++di) {
+              ++total;
+              if (tr15.drafts[ri][di] == tr_cpu.drafts[ri][di]) ++same;
+            }
+          }
+          check(total == 60 && same * 10 >= total * 9,
+                mname + " CUDA vs cpu_ref HC-MTP draft parity (" + std::to_string(same) + "/" + std::to_string(total) +
+                    ")");
+        }
+      }
+
+      // M2(b): set_oracle forced long-acceptance runs, wide-ring snapshot restore, and rewind after multi-token accept.
+      const auto want24 = fresh_generate(plain, make_text_req(prompt, 24, false));
+      require(want24.size() == 24, "plain 24-token reference");
+      std::vector<int32_t> oracle = prompt;
+      oracle.insert(oracle.end(), want24.begin(), want24.end());
+      for (const auto& [mname, mfile] :
+           std::vector<std::pair<std::string, std::string>>{{"mtp_full", dir + "/qwen4exp_mtp_full.gguf"},
+                                                            {"mtp_shared", dir + "/qwen4exp_mtp_shared.gguf"}}) {
+        auto opt = base_opts(backend, fused);
+        opt.drafter = "mtp";
+        opt.drafter_files = {mfile};
+        if (backend == "cuda") opt.backend_options += ",draft_weights=exact";
+        opt.lookup = false;
+        opt.lookup_given = true;
+        opt.adaptive = false;
+        opt.adaptive_given = true;
+        opt.width = 7;
+        Engine eng;
+        load_or_throw(eng, model_path, opt, mname + " oracle w=7");
+        const auto* api = eng.api();
+
+        Session so(&eng);
+        std::string serr;
+        require(so.init(&serr), serr);
+        require(api->set_oracle(so.seq(), oracle.data(), int32_t(oracle.size())) == 0, api->last_error());
+        GenerateResult r_long{};
+        const auto got24 = run_generate(eng, so, make_text_req(prompt, 24, false), &r_long);
+        check(got24 == want24 && r_long.usage.accepted_drafts >= 16 && r_long.usage.rounds <= 5,
+              mname + " set_oracle forced long acceptance (accepted=" + std::to_string(r_long.usage.accepted_drafts) +
+                  ", rounds=" + std::to_string(r_long.usage.rounds) + ")");
+
+        // Rewind inside the multi-token accepted span and continue with oracle cleared (real HC-MTP drafts).
+        require(api->set_oracle(so.seq(), nullptr, 0) == 0, api->last_error());
+        std::vector<int32_t> p_mid = prompt;
+        p_mid.insert(p_mid.end(), want24.begin(), want24.begin() + 16);
+        GenerateResult r_rew{};
+        const auto tail8 = run_generate(eng, so, make_text_req(p_mid, 8, false), &r_rew);
+        check(r_rew.usage.reused_tokens >= int(prompt.size()) &&
+                  tail8 == std::vector<int32_t>(want24.begin() + 16, want24.end()),
+              mname + " rewind after multi-token acceptance (reused=" + std::to_string(r_rew.usage.reused_tokens) +
+                  ")");
+
+        // Wide-ring snapshot save & restore after a forced 7-token accepted round: restored session must emit the
+        // exact same tokens AND identical HC-MTP drafts as an unrestored session at the same position.
+        Session s_src(&eng), s_dst(&eng);
+        require(s_src.init(&serr) && s_dst.init(&serr), serr);
+        flyx_gen_params g{};
+        g.temperature = 0.f;
+        g.top_p = 1.f;
+        require(api->set_oracle(s_src.seq(), oracle.data(), int32_t(oracle.size())) == 0, api->last_error());
+        require(api->prefill(eng.prefill_plan(), s_src.seq(), prompt.data(), int32_t(prompt.size()), &g) == 0,
+                api->last_error());
+        flyx_round_result r0{}, r1{};
+        require(api->read(s_src.seq(), &r0) == 0, api->last_error());
+        require(api->launch(eng.round_plan(0), s_src.seq(), &g) == 0, api->last_error());
+        require(api->read(s_src.seq(), &r1) == 0, api->last_error());
+        require(r1.n_accepted == 7 && r1.n_tokens == 8, mname + " oracle round accepted 7 drafts");
+        require(api->set_oracle(s_src.seq(), nullptr, 0) == 0, api->last_error());
+
+        const int snap_pos = int(prompt.size()) + r1.n_tokens;
+        require(api->checkpoint(s_src.seq(), 0) == snap_pos, api->last_error());
+        uint64_t snap_n = 0;
+        require(api->snapshot_bytes(s_src.seq(), 0, 0, &snap_n) == 0 && snap_n > 0, api->last_error());
+        const uint64_t piece_bytes = std::max<uint64_t>(snap_n, 4096);
+        std::vector<uint8_t> snap(size_t(piece_bytes), 0);
+        void* ptr = snap.data();
+        const flyx_host_pieces hp{&ptr, 1, 0, piece_bytes};
+        require(api->snapshot_save(s_src.seq(), 0, 0, &hp, snap_n) == snap_pos, api->last_error());
+        require(api->snapshot_load(s_dst.seq(), &hp, snap_n, r1.tokens[r1.n_tokens - 1]) == snap_pos, api->last_error());
+
+        flyx_round_result rs{}, rd{};
+        require(api->launch(eng.round_plan(0), s_src.seq(), &g) == 0, api->last_error());
+        require(api->read(s_src.seq(), &rs) == 0, api->last_error());
+        require(api->launch(eng.round_plan(0), s_dst.seq(), &g) == 0, api->last_error());
+        require(api->read(s_dst.seq(), &rd) == 0, api->last_error());
+        check(rs.n_tokens == rd.n_tokens && std::equal(rs.tokens, rs.tokens + rs.n_tokens, rd.tokens) &&
+                  rs.n_drafts == rd.n_drafts && std::equal(rs.drafts, rs.drafts + rs.n_drafts, rd.drafts),
+              mname + " wide-ring snapshot restore reproduces exact tokens and HC-MTP drafts");
+      }
     }
   }
 }

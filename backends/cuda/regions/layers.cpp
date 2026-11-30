@@ -418,8 +418,8 @@ void mtp_draft(flyx_seq* s, const MtpBlock& b, int width, const Launch& L, bool 
         gemm(own.act, s->ld_act, f.w_down, H, f.inter, own.x, H, 1, false, L);
       }
       hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st);
-      if (i + 1 < width)
-        CK(cudaMemcpyAsync(s->mg, own.hc_wide, size_t(W) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+      // Update s->mg unconditionally: adaptive rounds invoke mtp_draft in segments and the next segment reads s->mg.
+      CK(cudaMemcpyAsync(s->mg, own.hc_wide, size_t(W) * sizeof(float), cudaMemcpyDeviceToDevice, st));
       hc_layer(mp, hc_head);
       const float* head_in = own.x;
       if (b.norm.w) {
@@ -645,7 +645,9 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
       CK(cudaMemcpyAsync(s->ring_snap, src, size_t(W) * sizeof(float), cudaMemcpyDeviceToDevice, st));
     }
     hring_put(s->P, sel, ps.round, rv.b.hc_wide, W, R, s->ring, W, st);
-    // Run hc_attn mix into rv.b.mx so rv.b.x stays intact for a following head node in prefill.
+    // Ordering invariant: mtp_context runs after all target HC blocks, tap nodes (feats), and hring_put have finished
+    // reading the target's rv.b.hc_wide, so rv.b.hc_wide is dead scratch here; mix output goes to rv.b.mx so rv.b.x
+    // stays intact for any following head node in prefill.
     for (int c = 0; c < C; ++c)
       rmsnorm(rv.b.hc_norm + c * H, W, hc_attn.norm.w + c * H, hc_attn.norm.offset, hc_attn.norm.eps,
               rv.b.hc_wide + c * H, W, R, H, st);

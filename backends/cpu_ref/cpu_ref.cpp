@@ -2235,10 +2235,24 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (any)
         throw std::runtime_error("an MTP layer with adapters");
       if (t.has_hc) {
-        if (t.hc_attn < 0 || t.hc_ffn < 0 || t.hc_head < 0 ||
+        if (t.hc_attn < 0 || t.hc_attn >= desc->n_blocks || t.hc_ffn < 0 || t.hc_ffn >= desc->n_blocks ||
+            t.hc_head < 0 || t.hc_head >= desc->n_blocks ||
             desc->blocks[t.hc_attn].kind != FLYX_BLOCK_HC || desc->blocks[t.hc_ffn].kind != FLYX_BLOCK_HC ||
             desc->blocks[t.hc_head].kind != FLYX_BLOCK_HC)
           throw std::runtime_error("an HC MTP layer without HC blocks");
+        const auto& ha = desc->blocks[t.hc_attn].hc;
+        const auto& hf = desc->blocks[t.hc_ffn].hc;
+        const auto& hh = desc->blocks[t.hc_head].hc;
+        if (ha.phase != FLYX_HC_MIX || hf.phase != FLYX_HC_MIX || hh.phase != FLYX_HC_COLLAPSE ||
+            ha.streams < 2 || ha.streams > FLYX_MAX_ROWS || ha.streams != hf.streams || ha.streams != hh.streams ||
+            ha.hidden != desc->hidden || hf.hidden != desc->hidden || hh.hidden != desc->hidden)
+          throw std::runtime_error("invalid HC blocks on MTP drafter");
+        if (t.ring < 0 || t.ring >= desc->n_states || desc->states[t.ring].kind != FLYX_STATE_RING ||
+            desc->states[t.ring].width != ha.streams * desc->hidden)
+          throw std::runtime_error("HC MTP ring width must equal streams * hidden");
+      } else {
+        if (t.norm.w < 0 || t.mlp < 0 || t.mlp >= desc->n_blocks || desc->blocks[t.mlp].kind != FLYX_BLOCK_MLP)
+          throw std::runtime_error("non-HC MTP block requires an MLP block and output norm");
       }
     }
     {
@@ -2277,10 +2291,14 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         std::fprintf(stderr, "cpu_ref: prefill passes of more than 16 rows keep the residual in %s\n",
                      m->res16 ? "bf16" : "float32");
     }
+    int n_rings = 0;
     for (const auto& st : m->states) {
       if (st.kind < FLYX_STATE_KV || st.kind > FLYX_STATE_PLE)  // DV's canvas: never kept (no DV rounds here)
         throw std::runtime_error("state kind " + std::to_string(st.kind) + ": not implemented by cpu_ref");
-      if (st.kind == FLYX_STATE_RING) m->ring_width = st.width;
+      if (st.kind == FLYX_STATE_RING) {
+        if (++n_rings > 1) throw std::runtime_error("more than one hidden ring");
+        m->ring_width = st.width;
+      }
     }
   } catch (const std::exception& e) {
     return fail(e.what());

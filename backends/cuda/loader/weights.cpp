@@ -195,10 +195,23 @@ void release_sign_head(flyx_bmodel* m, SignHead* sh, int N, int K) {
 // bounds apart can round or saturate to one capped score, where the choice is the lower token id, a column the screen
 // may have cut.  Such a head chooses from the whole head (no copy for it); with no head to certify, no session takes
 // head_certify's scratch.
+namespace {
+// A full MTP companion may carry its own lm_head block beside the target's; only target heads run head_logits()
+// (head_fp8/head_cert/head_w12), while drafters read draft_head_pick().
+bool is_drafter_only_head(const flyx_bmodel* m, size_t idx) {
+  if (m->mtp_block < 0 || block<MtpBlock>(m, m->mtp_block).head != int(idx)) return false;
+  for (size_t j = 0; j < m->blocks.size(); ++j)
+    if (j != idx && std::holds_alternative<HeadBlock>(m->blocks[j])) return true;
+  return false;
+}
+}  // namespace
+
 void make_head_fp8(flyx_bmodel* m) {
   auto& ko = m->opt.kernels;
   if (!ko.head_fp8 && !ko.head_cert) return;
-  for (Block& b : m->blocks)  // the head blocks (m->head_block is only the one drafts read)
+  for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+    if (is_drafter_only_head(m, bi)) continue;
+    Block& b = m->blocks[bi];
     if (auto* h = std::get_if<HeadBlock>(&b); h && h->w && h->hidden % 32 == 0 && !h->w8) {
       if (!ko.head_fp8 && h->softcap > 0.f) {
         if (m->verbose)
@@ -226,6 +239,7 @@ void make_head_fp8(flyx_bmodel* m) {
                        double(h->vocab) * h->hidden / 1e6, h->vocab, h->hidden);
       }
     }
+  }
   if (ko.head_cert && !ko.head_fp8) {
     bool any = false;
     for (const Block& b : m->blocks)
@@ -243,7 +257,9 @@ void make_head_fp8(flyx_bmodel* m) {
 // for it (device_malloc).
 void make_head_w12(flyx_bmodel* m) {
   if (!m->opt.kernels.head_w12) return;
-  for (Block& b : m->blocks)
+  for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+    if (is_drafter_only_head(m, bi)) continue;
+    Block& b = m->blocks[bi];
     if (auto* h = std::get_if<HeadBlock>(&b); h && h->w && h->hidden % 64 == 0 && h->hidden < 65536 && !h->w12.hi) {
       const int N = h->vocab, K = h->hidden;
       W12 w;
@@ -278,6 +294,7 @@ void make_head_w12(flyx_bmodel* m) {
         std::fprintf(stderr, "flyx-cuda: head in W12: %.2f GB (bf16 %.2f GB), %d escapes\n",
                      (w12_plane_bytes(N, K) + size_t(N) * 5 + size_t(esc) * 4) / 1e9, size_t(N) * K * 2 / 1e9, esc);
     }
+  }
   CK(cudaDeviceSynchronize());
 }
 
