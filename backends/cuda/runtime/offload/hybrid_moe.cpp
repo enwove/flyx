@@ -12,9 +12,13 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
   Launch L = ps.v.L;
   L.pass_rows = ps.rows;
   const int H = f.hidden, K = f.top_k, I = f.inter;
+  bool gu_staged = false, down_staged = false;
   auto launch = [&](bool down, const ExpertMat& mat, int first) {
     const int capacity =
-        mat.q && moe_nvfp4_vec(L, ps.rows) ? std::min(scratch.chunk_rows, FLYX_MAX_ROWS) : scratch.chunk_rows;
+        moe_bank_capacity(mat, down, ps.rows, K, I, down ? I : H, fused, &scratch, L);
+    const bool one_tile = opts(L).moe_prefill_group && capacity >= ps.rows;
+    bool& staged = down ? down_staged : gu_staged;
+    const bool reuse_inputs = one_tile && staged;
     for (int base = 0; base < ps.rows;) {
       int rows = std::min(ps.rows - base, capacity);
       // Filtered grouping needs at least two rows. Give the final tile two when the tail would be a singleton.
@@ -25,14 +29,16 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
       float* act = b.moe_act + size_t(base) * K * I;
       if (down) {
         moe_bank_down(act, I, mat, ids, b.moe_w + size_t(base) * K, rows, K, H, I, out + size_t(base) * H, H,
-                      accumulate, &sc, L, nullptr, 0, {{first, mat.n_experts}, true});
+                      accumulate, &sc, L, nullptr, 0, {{first, mat.n_experts, reuse_inputs}, true});
       } else {
         float* gu = b.moe_gu + size_t(base) * K * 2 * I;
         moe_bank_gate_up(b.h + size_t(base) * H, H, mat, ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
-                         fused ? act : gu, fused ? I : 2 * I, &sc, L, false, nullptr, {first, mat.n_experts});
+                         fused ? act : gu, fused ? I : 2 * I, &sc, L, false, nullptr,
+                         {first, mat.n_experts, reuse_inputs});
       }
       base += rows;
     }
+    if (one_tile) staged = true;
   };
   struct BankJob {
     bool down;
@@ -106,7 +112,7 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     }
   }
   begin_down();
-  moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st);
+  moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast);
 }
 }  // namespace
 

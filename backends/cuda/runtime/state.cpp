@@ -102,13 +102,16 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.moe_experts = std::max(n.moe_experts, e->n_experts);
       n.moe_topk = std::max(n.moe_topk, e->top_k);
       n.moe_inter = std::max(n.moe_inter, e->inter);
-      n.moe_nvfp4 |= e->gate_up.q || e->down.q || e->up.q;
-      // Streamed cold banks launch one bounded tile at a time. Resident and directly mapped
-      // projections can group a whole pass when their GGML inputs use the prompt MMQ kernel.
-      if (m->opt.kernels.moe_mmq && !e->cold_gu) {
+      n.moe_nvfp4 |= e->gate_up.q || e->down.q || e->up.q ||
+                     (m->opt.kernels.moe_prefill_group &&
+                      ((e->cold_gu && e->cold_gu->nvfp4) || (e->cold_down && e->cold_down->nvfp4)));
+      // Streamed cold banks launch one bounded tile at a time unless moe_prefill_group enables whole-pass grouping.
+      if (m->opt.kernels.moe_mmq && (!e->cold_gu || m->opt.kernels.moe_prefill_group)) {
         auto mmq = [](const ExpertMat& w) { return w.packed() && w.blk.q8 && moe_mmq_type(w.blk.dtype); };
-        if (mmq(e->gate_up) || mmq(e->up)) n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->hidden));
-        if (mmq(e->down))
+        auto cold_mmq = [](const auto& c) { return c && c->q8 && moe_mmq_type(c->dtype); };
+        if (mmq(e->gate_up) || mmq(e->up) || cold_mmq(e->cold_gu))
+          n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->hidden));
+        if (mmq(e->down) || cold_mmq(e->cold_down))
           n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_mul(size_t(e->top_k), size_t(e->inter)));
       }
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);

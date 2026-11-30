@@ -217,6 +217,9 @@ struct KernelOptions {
   bool side_loop_msg = true;  // side stream (with side_stream): the loop messages beside the sublayer's mix
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
+  bool moe_prefill_group = false;  // streamed cold-expert prefill: group full pass and stage inputs once per layer (same bits)
+  bool moe_q8_fast = false;        // Q8_0 MoE prompt MMQ: double-buffered cp.async + ldmatrix tile and float4 weighted sum (same bits)
+  bool moe_w4a4_fast = false;      // NVFP4 moe_nvfp4=2: single-pass register-cached quant + optimized w4a4 tiles (same bits)
 };
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
 // GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the
@@ -2124,7 +2127,7 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
 // the ones this GEMM would group (0: group them here).
 // Reduce unweighted GPU and CPU slots in the router's original order.
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
-                   bool accumulate, cudaStream_t st);
+                   bool accumulate, cudaStream_t st, bool fast = false);
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
               const bf16* act_bf16 = nullptr, int grouped = 0);
@@ -2245,11 +2248,14 @@ void moe_resident_ids(const int* ids, int* safe, int pairs, int hot, cudaStream_
 // For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
 struct BankRange {
   int first = -1, count = 0;
+  bool inputs_staged = false;  // caller already staged this tile's inputs into sc (a4 / bf16_a / q8_a)
 };
 struct BankDispatch {
   BankRange range;
   bool defer_reduce = false;
 };
+int moe_bank_capacity(const ExpertMat& W, bool down, int rows, int top_k, int I, int K, bool fuse_act,
+                      const MoeScratch* sc, const Launch& L);
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
                      const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank);
