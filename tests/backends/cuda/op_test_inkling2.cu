@@ -1101,6 +1101,23 @@ void test_inkling2_rel_attn() {
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       expect_bits(std::string("rel_attn attn_gqa_block + rb_stage + kv_prefetch == generic ") + c.name,
                   down(d_os, size_t(c.rows) * q_dim), got_o);
+      // attn_full_tiles (a warp's key tiles with every pair in range and all or none biased, without a branch a pair;
+      // head dim 128): with the others, on one-head blocks, and alone (no staged bias: only its unbiased tiles)
+      staged.attn_full_tiles = true;
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+      expect_bits(std::string("rel_attn attn_full_tiles + gqa_block + rb_stage + kv_prefetch == generic ") + c.name,
+                  down(d_os, size_t(c.rows) * q_dim), got_o);
+      staged.attn_gqa_block = false;
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+      expect_bits(std::string("rel_attn attn_full_tiles + rb_stage + kv_prefetch == generic ") + c.name,
+                  down(d_os, size_t(c.rows) * q_dim), got_o);
+      staged.attn_rb_stage = staged.attn_kv_prefetch = false;
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+      expect_bits(std::string("rel_attn attn_full_tiles == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
+                  got_o);
       cudaFree(d_os);
     }
 

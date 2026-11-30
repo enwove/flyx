@@ -230,6 +230,8 @@ struct KernelOptions {
   bool attn_rb_stage = false;      // relative attention's prefill: a key tile's bias rows staged in shared memory
   bool attn_kv_prefetch = false;   // ... FP8 caches: the next key tile's rows read during this tile's compute
   bool attn_gqa_block = false;     // ... a block takes a key/value head's whole query group (each key tile read once)
+  bool attn_full_tiles = false;    // ... a warp's key tiles whose pairs are all in range and all or none biased: the
+                                   // logits without a branch a pair
   bool q8_tma = false;             // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
                                    // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
 };

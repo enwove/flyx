@@ -1594,6 +1594,16 @@ struct RelKvRegs {
   float ks[PER], vs[PER];
 };
 
+// A row's relative bias at one distance, d_rel 16: its r_q (rq0..rq3) dotted with the distance's bias row (b0..b3) in
+// this one order of roundings (every prefill path of k_rel_flash_prefill takes it).
+__device__ __forceinline__ float rel_bias_dot16(float4 rq0, float4 rq1, float4 rq2, float4 rq3, float4 b0, float4 b1,
+                                                float4 b2, float4 b3) {
+  float rb = __fmaf_rn(rq0.x, b0.x, __fmaf_rn(rq0.y, b0.y, __fmaf_rn(rq0.z, b0.z, __fmul_rn(rq0.w, b0.w))));
+  rb = __fmaf_rn(rq1.x, b1.x, __fmaf_rn(rq1.y, b1.y, __fmaf_rn(rq1.z, b1.z, __fmaf_rn(rq1.w, b1.w, rb))));
+  rb = __fmaf_rn(rq2.x, b2.x, __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
+  return __fmaf_rn(rq3.x, b3.x, __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
+}
+
 template <int NT>
 __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh, int h, int wrow0, int rows, int g,
                                                 int t, float (&o)[NT][4], float (&m)[2], float (&l)[2]) {
@@ -1625,8 +1635,9 @@ __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh
 // exact fp32 relative-bias dot products, virtual 0 sink (m=0, l=(t==0?1:0)), and output sigmoid gate.
 // A block takes 64 positions of HG query heads (HG = 1, or a key/value head's whole group with option attn_gqa_block),
 // four warps a head, warp w the head's 16 rows (w % 4); every warp's rows go through the same key tiles and the same
-// arithmetic whatever HG is, so HG changes no bit.
-template <int HD, bool FP8, int HG = 1>
+// arithmetic whatever HG is, so HG changes no bit.  FT: option attn_full_tiles (below), its own instances so that the
+// kernels without it keep their registers.
+template <int HD, bool FP8, int HG = 1, bool FT = false>
 __global__ void __launch_bounds__(128 * HG)
     k_rel_flash_prefill(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
                         const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink,
@@ -1789,6 +1800,15 @@ __global__ void __launch_bounds__(128 * HG)
     __syncthreads();
     if (wrow0 >= rows || base + wrow0 + 15 < k0 || (window > 0 && k0 + KT - 1 < base + wrow0 - window + 1)) continue;
 
+    // FT (option attn_full_tiles): where every (row, key) pair of this warp's tile is in range and the bias applies to
+    // all of them (from the staged rows) or to none, the logits below are computed without a branch per pair: the same
+    // operations on the same values, so the same bits, but the pairs' bias chains can interleave.
+    const int q_lo = base + wrow0, q_hi = q_lo + 15;
+    const bool full = FT && wrow0 + 15 < rows && k0 + KT - 1 <= q_lo && k0 + KT - 1 < kwin &&
+                      (window <= 0 || k0 >= q_hi - window + 1);
+    const bool full_bias = full && use_rel && stage_rb && q_hi - k0 < rel_extent;
+    const bool full_plain = full && (!use_rel || q_lo - (k0 + KT - 1) >= rel_extent);
+
     float s[ST][4];
 #pragma unroll
     for (int j = 0; j < ST; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
@@ -1818,44 +1838,72 @@ __global__ void __launch_bounds__(128 * HG)
         rq3 = *reinterpret_cast<const float4*>(rq_ptr + 12);
       }
       float mx = -INFINITY;
+      if (full_bias) {
+        // the staged bias row of distance qpos - key is RBs row qpos - key - d_lo
+        const float* rb_row = RBs + (qpos - d_lo - k0) * kRelRbLd;
 #pragma unroll
-      for (int j = 0; j < ST; ++j)
+        for (int j = 0; j < ST; ++j)
 #pragma unroll
-        for (int e = 0; e < 2; ++e) {
-          const int key = k0 + j * 8 + 2 * t + e;
-          float& v = s[j][2 * half + e];
-          if (row < rows && key >= row_first && key <= qpos && key < kwin) {
-            float rb = 0.f;
-            if (use_rel) {
-              const int dist = qpos - key;
-              if (dist >= 0 && dist < rel_extent) {
-                const float* br = rel_bias + size_t(dist) * d_rel;
-                if (rb_aligned16) {
-                  float4 b0, b1, b2, b3;
-                  if (stage_rb) {
-                    const float4* s4 = reinterpret_cast<const float4*>(RBs + (dist - d_lo) * kRelRbLd);
-                    b0 = s4[0], b1 = s4[1], b2 = s4[2], b3 = s4[3];
+          for (int e = 0; e < 2; ++e) {
+            const float4* s4 = reinterpret_cast<const float4*>(rb_row - (j * 8 + 2 * t + e) * kRelRbLd);
+            const float4 b0 = s4[0], b1 = s4[1], b2 = s4[2], b3 = s4[3];
+            const float rb = rel_bias_dot16(rq0, rq1, rq2, rq3, b0, b1, b2, b3);
+            float& v = s[j][2 * half + e];
+            v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+            mx = fmaxf(mx, v);
+          }
+      } else if (full_plain) {
+#pragma unroll
+        for (int j = 0; j < ST; ++j)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            float& v = s[j][2 * half + e];
+            v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
+            mx = fmaxf(mx, v);
+          }
+      } else {
+#pragma unroll
+        for (int j = 0; j < ST; ++j)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            const int key = k0 + j * 8 + 2 * t + e;
+            float& v = s[j][2 * half + e];
+            if (row < rows && key >= row_first && key <= qpos && key < kwin) {
+              float rb = 0.f;
+              if (use_rel) {
+                const int dist = qpos - key;
+                if (dist >= 0 && dist < rel_extent) {
+                  const float* br = rel_bias + size_t(dist) * d_rel;
+                  if (rb_aligned16) {
+                    float4 b0, b1, b2, b3;
+                    if (stage_rb) {
+                      const float4* s4 = reinterpret_cast<const float4*>(RBs + (dist - d_lo) * kRelRbLd);
+                      b0 = s4[0], b1 = s4[1], b2 = s4[2], b3 = s4[3];
+                    } else {
+                      b0 = __ldg(reinterpret_cast<const float4*>(br));
+                      b1 = __ldg(reinterpret_cast<const float4*>(br + 4));
+                      b2 = __ldg(reinterpret_cast<const float4*>(br + 8));
+                      b3 = __ldg(reinterpret_cast<const float4*>(br + 12));
+                    }
+                    rb = __fmaf_rn(rq0.x, b0.x, __fmaf_rn(rq0.y, b0.y, __fmaf_rn(rq0.z, b0.z, __fmul_rn(rq0.w, b0.w))));
+                    rb = __fmaf_rn(rq1.x, b1.x,
+                                   __fmaf_rn(rq1.y, b1.y, __fmaf_rn(rq1.z, b1.z, __fmaf_rn(rq1.w, b1.w, rb))));
+                    rb = __fmaf_rn(rq2.x, b2.x,
+                                   __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
+                    rb = __fmaf_rn(rq3.x, b3.x,
+                                   __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
                   } else {
-                    b0 = __ldg(reinterpret_cast<const float4*>(br));
-                    b1 = __ldg(reinterpret_cast<const float4*>(br + 4));
-                    b2 = __ldg(reinterpret_cast<const float4*>(br + 8));
-                    b3 = __ldg(reinterpret_cast<const float4*>(br + 12));
+                    for (int dm = 0; dm < d_rel; ++dm) rb = __fmaf_rn(rq_ptr[dm], __ldg(br + dm), rb);
                   }
-                  rb = __fmaf_rn(rq0.x, b0.x, __fmaf_rn(rq0.y, b0.y, __fmaf_rn(rq0.z, b0.z, __fmul_rn(rq0.w, b0.w))));
-                  rb = __fmaf_rn(rq1.x, b1.x, __fmaf_rn(rq1.y, b1.y, __fmaf_rn(rq1.z, b1.z, __fmaf_rn(rq1.w, b1.w, rb))));
-                  rb = __fmaf_rn(rq2.x, b2.x, __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
-                  rb = __fmaf_rn(rq3.x, b3.x, __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
-                } else {
-                  for (int dm = 0; dm < d_rel; ++dm) rb = __fmaf_rn(rq_ptr[dm], __ldg(br + dm), rb);
                 }
               }
+              v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+            } else {
+              v = -INFINITY;
             }
-            v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
-          } else {
-            v = -INFINITY;
+            mx = fmaxf(mx, v);
           }
-          mx = fmaxf(mx, v);
-        }
+      }
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
       const float mnew = fmaxf(m[half], mx);
@@ -2620,25 +2668,35 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   const int last_win = win.state ? int(win.last) : 1;
   const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, false))
                                            : Out{nullptr, nullptr, nullptr};
-  // Option attn_gqa_block (head dim 128: Inkling-2's 24 query heads over 8): a block takes a key/value head's three
-  // query heads, 12 warps, where their shared memory fits; every row's bits are the one-head block's.
+  auto run = [&](auto kernel, int blocks_x, int threads, size_t smem) {
+    kernel<<<dim3(blocks_x, ceil_div(rows, 64)), threads, smem, L.st>>>(
+        q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
+        k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(rb_stage), int(kv_prefetch));
+  };
+  // Head dim 128 (Inkling-2: 24 query heads over 8): option attn_gqa_block, a block takes a key/value head's three
+  // query heads, 12 warps, where their shared memory fits; option attn_full_tiles, FT's instances.  Every row's bits
+  // are the one-head block's.
   if constexpr (HD == 128) {
     constexpr int kGqa = 3;
     constexpr size_t kGqaSmem = rel_flash_smem<HD>(16, true, kGqa);  // up to d_rel 16 with the staged bias: 87.4 KiB
-    static const bool ready_gqa = kGqaSmem <= size_t(device_max_smem_optin()) &&
-                                  set_dynamic_smem(k_rel_flash_prefill<HD, FP8, kGqa>, kGqaSmem);
+    const bool fits_gqa = kGqaSmem <= size_t(device_max_smem_optin());
+    static const bool ready_gqa = fits_gqa && set_dynamic_smem(k_rel_flash_prefill<HD, FP8, kGqa>, kGqaSmem);
+    static const bool ready_gqa_ft = fits_gqa && set_dynamic_smem(k_rel_flash_prefill<HD, FP8, kGqa, true>, kGqaSmem);
+    static const bool ready_ft = set_dynamic_smem(k_rel_flash_prefill<HD, FP8, 1, true>, rel_flash_smem<HD>(64, true));
+    const bool ft = opts(L).attn_full_tiles;
     const size_t gqa_smem = rel_flash_smem<HD>(d_rel, rb_stage, kGqa);
-    if (opts(L).attn_gqa_block && ready_gqa && gqa_smem <= kGqaSmem && nkv > 0 && nh == kGqa * nkv) {
-      k_rel_flash_prefill<HD, FP8, kGqa><<<dim3(nkv, ceil_div(rows, 64)), 128 * kGqa, gqa_smem, L.st>>>(
-          q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
-          k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(rb_stage), int(kv_prefetch));
+    if (opts(L).attn_gqa_block && (ft ? ready_gqa_ft : ready_gqa) && gqa_smem <= kGqaSmem && nkv > 0 &&
+        nh == kGqa * nkv) {
+      if (ft) run(k_rel_flash_prefill<HD, FP8, kGqa, true>, nkv, 128 * kGqa, gqa_smem);
+      else run(k_rel_flash_prefill<HD, FP8, kGqa>, nkv, 128 * kGqa, gqa_smem);
+      return true;
+    }
+    if (ft && ready_ft) {
+      run(k_rel_flash_prefill<HD, FP8, 1, true>, nh, 128, rel_flash_smem<HD>(d_rel, rb_stage));
       return true;
     }
   }
-  const size_t smem = rel_flash_smem<HD>(d_rel, rb_stage);
-  k_rel_flash_prefill<HD, FP8><<<dim3(nh, ceil_div(rows, 64)), 128, smem, L.st>>>(
-      q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
-      k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(rb_stage), int(kv_prefetch));
+  run(k_rel_flash_prefill<HD, FP8>, nh, 128, rel_flash_smem<HD>(d_rel, rb_stage));
   return true;
 }
 
