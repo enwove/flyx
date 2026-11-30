@@ -801,6 +801,102 @@ void test_hybrid_gate_up() {
           "stays at 100% on a narrow link (" + std::to_string(narrow.below) + " rounds of 1024 tried lower), never "
           "moves without round lengths");
   }
+  {
+    // Zero share has shorter rounds but commits half as many tokens. The per-token trial
+    // must reject it, then adopt it when it has the smaller cost for the same output.
+    HybridTuner timed(160, 160, true);
+    int share = 0;
+    bool saw_spin = false, exceeded = false;
+    for (int i = 0; i < 512; ++i) {
+      timed.measured(0, 0, i * 10000000LL, &share);
+      const int cap = timed.cap();
+      exceeded |= cap > 160;
+      saw_spin |= cap == 0;
+      timed.round(cap ? 18000000 : 10000000, cap ? 2 : 1);
+    }
+    const bool held = timed.stats().cap == 160;
+    HybridTuner from_spin(128, 160, true, true);
+    const bool started_at_zero = from_spin.share(0) == 0;
+    for (int i = 0; i < 512; ++i) {
+      if (from_spin.cap()) from_spin.measured(0, 0, i * 10000000LL, &share);
+      from_spin.round(10000000, from_spin.cap() ? 2 : 1);
+    }
+    check(started_at_zero && from_spin.stats().cap > 0,
+          "hybrid can restore productive work after the DDR prior selected spinning");
+    HybridTuner expensive(160, 160, true);
+    for (int i = 0; i < 8192; ++i) {
+      expensive.measured(0, 0, i * 10000000LL, &share);
+      expensive.round(10000000 + 50000 * expensive.cap(), 1);
+    }
+    check(saw_spin && !exceeded && held && expensive.stats().cap == 0,
+          "hybrid per-token trial compares equal-output costs at the DDR ceiling and the spinning control");
+  }
+  {
+    // Per token, an incumbent at zero runs the plain round (no hand-off kernels); a spin reference against a positive
+    // incumbent keeps the hybrid's graph.  Probes of a positive share from zero spend at most kExploreBudget of the
+    // rounds' time, the hybrid graph's capture (predicted by the plain graph's) included, and still find a share that
+    // pays.
+    HybridTuner zero(128, 160, true, true), positive(160, 160, true, false), online(128);
+    int share = 0;
+    const bool states = zero.plain() && !positive.plain() && !online.plain() && zero.cap() == 0;
+    bool reference = false, reference_plain = false;
+    for (int i = 0; i < 64 && !reference; ++i) {
+      positive.measured(0, 0, i * 10000000LL, &share);
+      positive.round(10000000, 1);
+      reference = positive.spin_trial() && positive.cap() == 0;
+      reference_plain = positive.plain();
+    }
+    reference_plain = reference && !reference_plain;  // the reference's zero-share round keeps the hybrid's graph
+    // Probes lose 30% of a 10 ms round; the plain graph took 20 ms to capture, so did the hybrid one.
+    constexpr int64_t round_ns = 10000000, capture_ns = 20000000;
+    zero.captured(capture_ns, true);
+    int64_t plain_ns = 0, probe_extra_ns = capture_ns;
+    bool captured = false;
+    for (int i = 0; i < 20000; ++i) {
+      const bool plain = zero.plain();
+      if (!plain && !captured) {
+        zero.captured(capture_ns, false);
+        captured = true;
+      }
+      if (!plain) zero.measured(0, 0, i * round_ns, &share);
+      const int64_t ns = plain ? round_ns : round_ns * 13 / 10;
+      plain_ns += plain ? ns : 0;
+      probe_extra_ns += plain ? 0 : ns - round_ns;
+      zero.round(ns, 1);
+    }
+    const bool bounded = zero.stats().cap == 0 && zero.stats().zero_probes > 0 &&
+                         double(probe_extra_ns) <= 1.5 * HybridTuner::kExploreBudget * double(plain_ns) + round_ns;
+    HybridTuner pays(128, 160, true, true);
+    pays.captured(capture_ns, true);
+    for (int i = 0; i < 20000 && pays.plain(); ++i) pays.round(round_ns, 1);
+    const bool waited = pays.stats().zero_probes == 0 &&
+                        pays.stats().plain_ns >= int64_t(double(capture_ns) / HybridTuner::kExploreBudget) - round_ns;
+    for (int i = 0; i < 4096; ++i) {
+      if (pays.cap()) pays.measured(0, 0, i * round_ns, &share);
+      pays.round(round_ns, pays.cap() ? 2 : 1);
+    }
+    // At its optimum a positive incumbent's trials only lose (any lower cap 4% longer): what they cost stays within the
+    // budget of the rounds' time, one trial pair over at most, and the cap stays.
+    HybridTuner optimum(255, 255, true, false);
+    int64_t elapsed_ns = 0, trial_extra_ns = 0;
+    for (int i = 0; i < 4096; ++i) {
+      optimum.measured(0, 0, i * round_ns, &share);
+      const int64_t ns = optimum.cap() < 255 ? round_ns * 104 / 100 : round_ns;
+      elapsed_ns += ns;
+      trial_extra_ns += ns - round_ns;
+      optimum.round(ns, 1);
+    }
+    const bool positive_bounded = optimum.stats().cap == 255 && optimum.stats().trials > 1 &&
+                                  double(trial_extra_ns) <= HybridTuner::kExploreBudget * double(elapsed_ns) +
+                                                                2 * round_ns * 4 / 100;
+    check(states && reference_plain && bounded && waited && pays.stats().cap > 0 && positive_bounded,
+          "hybrid per token: plain rounds at zero, probes from zero within " +
+              std::to_string(HybridTuner::kExploreBudget * 100) + "% of the plain rounds' time (spent " +
+              std::to_string(100.0 * double(probe_extra_ns) / double(std::max<int64_t>(plain_ns, 1))) +
+              "%), trials at an optimum within it (" +
+              std::to_string(100.0 * double(trial_extra_ns) / double(std::max<int64_t>(elapsed_ns, 1))) +
+              "%), a share that pays still found");
+  }
   // A visit's generation: 31 bits from 1, wrapping past 0x7fffffff to 1; its refusal never equals it.
   {
     bool apart = true;

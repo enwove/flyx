@@ -17,6 +17,7 @@
 #include "backends/cuda/runtime/strata_snapshot.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/split_round.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "ops/vision/ref.h"
 
 namespace flyx::cuda {
@@ -563,16 +564,34 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     if (sample_last && m->offload) {
       lock.unlock();
       if (reads.owns_lock()) reads.unlock();
+      if (s->bus_bill) s->bus_bill->mark(s);
       m->offload->finish_prompt(s->st);
+      if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
     }
     return 0;
   });
 }
 
 int request_boundary(flyx_seq* s, int32_t begin) {
-  if (!s || !s->m->offload) return 0;
+  if (!s) return 0;
   return guarded([&] {
-    s->m->offload->request_boundary(begin != 0, s->st);
+    if (begin && s->m->opt.bus_bill) {
+      const auto* o = s->m->offload.get();
+      const uint32_t path = !o ? 0 : o->maps_experts() ? (o->hybrid() ? 2 : 1) : o->experts() ? 3 : 0;
+      const int hosted = int(std::count_if(s->kv.begin(), s->kv.end(), [](const KvBuf& b) { return b.copy_hosted; }));
+      s->bus_bill = std::make_unique<BusBill>(s->m, s->m->opt.bus_bill, path, hosted);
+      s->bus_bill->take_open_maintenance(s->open_maintenance);
+    }
+    if (s->bus_bill) {
+      if (!begin) s->bus_bill->end_decode();
+      s->bus_bill->mark(s);
+    }
+    if (s->m->offload) s->m->offload->request_boundary(begin != 0, s->st);
+    if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
+    if (!begin && s->bus_bill) {
+      s->bus_bill->publish(s->m->verbose);
+      s->bus_bill.reset();
+    }
     return 0;
   });
 }
@@ -1383,6 +1402,9 @@ void copy_for(flyx_seq* s, int strata, int rows, int anchor, bool allow_prefill_
         throw std::logic_error("cuda: a round would read a cache past its staging");
   const bool shared = s->uses_shared_prefill();
   const bool want_dev = copy_only && (allow_prefill_pool || !shared);
+  // A pooled copy can move once on entry to decode. Sampling ordinary layer visits misses that transfer.
+  const bool meter = s->bus_bill && s->bus_bill->decoding() && s->copy_pooled && s->copy_dev != want_dev;
+  if (meter) s->bus_bill->mark(s);
   if (shared) {
     auto* m = const_cast<flyx_bmodel*>(s->m);
     std::unique_lock<std::mutex> lock(m->prefill_mu, std::defer_lock);
@@ -1406,6 +1428,7 @@ void copy_for(flyx_seq* s, int strata, int rows, int anchor, bool allow_prefill_
   } else {
     s->copy_home(want_dev);
   }
+  if (meter) s->bus_bill->finish_copy_transition(s);
   s->copy_written(s->position);
   if (!copy_only) s->staged(int(std::min<long long>(reach, s->cap)));
 }
@@ -1418,6 +1441,7 @@ struct RoundPass {
   Pass ps;
   std::pair<const flyx_plan*, int> key;
   int prefix;
+  uint64_t hybrid_arm[2]{};  // the per-token hybrid's revision a row class (HybridPool::revision), read once
 };
 
 void set_stop_policy(flyx_seq* s, const flyx_plan* p, const flyx_gen_params* g) {
@@ -1457,6 +1481,15 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
   copy_for(s, ps.strata, rows, r.prefix, true, prefill_locked);
   r.key = std::make_pair(static_cast<const flyx_plan*>(p),
                          (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
+  if (s->hybrid_timing) {
+    // The per-token hybrid at zero runs the plain round: its own graph, without the hand-off's kernels.
+    const HybridPool* pool = s->m->offload->hybrid();
+    r.hybrid_arm[0] = pool->revision(1);
+    r.hybrid_arm[1] = pool->revision(kHybridTakeWideRows);
+    ps.hybrid_plain = uint8_t(int(HybridPool::plain_arm(r.hybrid_arm[0])) |
+                              int(HybridPool::plain_arm(r.hybrid_arm[1])) << 1);
+    r.key.second |= int(ps.hybrid_plain) << 6;
+  }
   return r;
 }
 
@@ -1624,7 +1657,8 @@ bool capture_adaptive_graph(flyx_plan* p, flyx_seq* s, const RoundPass& r, cudaG
 
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
   const flyx_gen_params greedy{};
-  const RoundPass r = round_pass(p, s, &greedy);
+  RoundPass r = round_pass(p, s, &greedy);
+  r.ps.hybrid_plain = 0;  // the hybrid's graph: the larger of the per-token hybrid's two (graph_keep)
   if (!s->m->allows_graphs()) {
     SplitRound split;
     return split.capture(r.ps, r.prefix) ? split.size() : GraphSize{};
@@ -1691,13 +1725,22 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     const bool shared = s->uses_shared_prefill();
     std::unique_lock<std::mutex> prefill_lock(s->m->prefill_mu, std::defer_lock);
     if (shared) prefill_lock.lock();
-    const RoundPass r = round_pass(p, s, g, shared);
+    const bool audit = s->bus_bill && s->bus_bill->launch(!p->adaptive());
+    RoundPass r = round_pass(p, s, g, shared);
+    if (audit) r.ps.audit = s->bus_bill.get();
     const Pass& ps = r.ps;
+    const int row_class = ps.rows >= kHybridTakeWideRows;
+    if (s->m->offload) {
+      // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
+      // take (an adaptive round's verify takes either) gives them nothing to watch for.
+      const int classes = p->adaptive() ? 3 : 1 << row_class;
+      s->m->offload->hybrid_wake((ps.hybrid_plain & classes) != classes);
+    }
     const auto& key = r.key;
     const int prefix = r.prefix;
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
-    const bool page_exact = s->has_page_exact(ps.strata, ps.rows);
+    const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows);
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
     // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  The old
@@ -1715,6 +1758,8 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       forward(ps, prefix);
       copy_ring(s);
     };
+    const bool missing = it == s->graph.end();
+    const auto capture_start = std::chrono::steady_clock::now();
     // A capture that found no room waits kGraphRecent rounds before the next: the graphs it would take
     // the place of are by then ones the session ran lately, or not.
     if (it == s->graph.end() && s->graphs && s->seq_no >= s->graph_retry && !s->m->allows_graphs() && !page_exact) {
@@ -1789,6 +1834,19 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         }
       }
     }
+    if (missing && it != s->graph.end() && s->hybrid_timing) {
+      // The per-token hybrid prices its probes from zero by what their graph costs to capture.
+      const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                            capture_start).count();
+      s->m->offload->hybrid()->captured(ps.rows, int64_t(ns), (ps.hybrid_plain >> row_class) & 1);
+    }
+    flyx_seq::TimedHybridRound* timed = nullptr;
+    if (s->hybrid_timing && !audit) {
+      timed = &s->hybrid_timing[(s->seq_no + 1) % kRing];
+      if (!timed->begin) CK(cudaEventCreate(&timed->begin));
+      timed->revision = r.hybrid_arm[row_class];
+      CK(cudaEventRecord(timed->begin, s->st));
+    }
     if (it != s->graph.end()) {
       if (it->second.split) {
         it->second.split->launch(ps);
@@ -1802,9 +1860,11 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       record();
       ++s->graph_stats.without_graph;
     }
+    if (timed) timed->pending = true;  // the ring's own completion event ends this timing interval
     ++s->seq_no;
     CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
     s->pending.push_back({'R', ps.rows});
+    if (s->bus_bill) s->bus_bill->submitted(ps);
     if (p->resident_routes) s->m->offload->count_fully_resident(p->resident_routes * ps.rows);
     s->update_write_hi();
     CK(cudaGetLastError());
@@ -1814,7 +1874,6 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (const int rc = validate_round(p, s, g)) return rc;
-  if (s->m->offload) s->m->offload->hybrid_wake();  // its MoE layers may ring the CPU's workers
   return submit_round(p, s, g);
 }
 
@@ -1923,6 +1982,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     for (int i = 0, at = 0; i < n; ++i) {
       const int idx = ord[i];
       flyx_seq* s = seqs[idx];
+      if (s->bus_bill) s->bus_bill->launch(false);
       const int seq_rows = plans[idx]->width + 1;
       const int strata = s->strata_phase(seq_rows);
       if (s->has_page_exact(strata, seq_rows)) any_page_exact = true;
@@ -2028,6 +2088,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       CK(cudaEventRecord(s->ev[s->seq_no % kRing], B.st));
       const auto& phase = bp.seq[size_t(i)];
       s->pending.push_back({'R', phase.rows});
+      if (s->bus_bill) s->bus_bill->submitted(phase);
       if (phase.p->resident_routes) m->offload->count_fully_resident(phase.p->resident_routes * phase.rows);
       s->update_write_hi();
       CK(cudaStreamWaitEvent(s->st, B.done, 0));  // what the sequence does next, after this round
@@ -2058,6 +2119,19 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     // A round writes its rows from the position it started at (its accepted ones, then the rest), stopped or not.
     if (kind == 'R') s->ring_hi = std::max(s->ring_hi, out->position - out->n_tokens + rows);
     s->pending.pop_front();
+    if (kind == 'R' && s->hybrid_timing) {
+      auto& timed = s->hybrid_timing[seq % kRing];
+      if (timed.pending) {
+        timed.pending = false;
+        const int actual = out->n_drafts + 1;
+        if ((actual >= kHybridTakeWideRows) == (rows >= kHybridTakeWideRows)) {
+          float ms = 0;
+          CK(cudaEventElapsedTime(&ms, timed.begin, s->ev[seq % kRing]));
+          s->m->offload->hybrid()->completed(rows, out->n_tokens, int64_t(double(ms) * 1e6), timed.revision);
+        }
+      }
+    }
+    if (kind == 'R' && s->bus_bill) s->bus_bill->committed(out->position, out->n_tokens);
     if (kind == 'R' && out->n_tokens > 0) {
       s->drain_page_host(seq, out->position, out->n_tokens);
       s->meta[flyx_round_slot(s->round)] = {true, out->position - out->n_tokens, out->n_tokens, s->rope_delta};
