@@ -9,6 +9,7 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 
@@ -56,6 +57,36 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     return 0;
   } catch (const std::exception& e) {
     return fail(std::string("plan_facts: ") + e.what());
+  }
+}
+
+int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out) {
+  if (!m || !out) return -1;
+  *out = {};
+  out->hybrid_cap = out->hybrid_ceiling = -1;
+  const OffloadRuntime* o = m->offload.get();
+  HybridPool* pool = o ? o->hybrid() : nullptr;
+  try {
+    if (plan) {
+      if (!pool || !pool->restart(plan->hybrid_start, plan->hybrid_cap))
+        return fail("plan_apply: this load has no online hybrid take to restart");
+      m->plan_epoch.store(plan->epoch, std::memory_order_relaxed);
+    }
+    out->epoch = m->plan_epoch.load(std::memory_order_relaxed);
+    out->path = !o || (!o->maps_experts() && !o->experts()) ? 0 : o->maps_experts() ? (pool ? 2 : 1) : 3;
+    if (pool) {
+      const HybridTuner::Stats s = pool->tune_stats();
+      out->tuned = pool->tuned();
+      out->hybrid_cap = s.cap;
+      out->hybrid_ceiling = pool->ceiling();
+      out->hybrid_low = s.low;
+      out->hybrid_high = s.high;
+      out->hybrid_visits = s.visits;
+      out->hybrid_plain_rounds = s.plain_rounds;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(std::string("plan_apply: ") + e.what());
   }
 }
 

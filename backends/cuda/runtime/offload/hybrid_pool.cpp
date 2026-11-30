@@ -264,6 +264,8 @@ bool HybridPool::lead() {
 void HybridPool::tune(volatile uint8_t* share, int start, int ceiling, bool per_token, bool spin_first) {
   std::lock_guard lead(lead_mu_);
   share_ = share;
+  load_start_ = std::clamp(start, 0, 255);
+  load_ceiling_ = std::clamp(ceiling, 0, 255);
   tuner_ = HybridTuner(start, ceiling, per_token, spin_first);
   if (per_token) wide_ = std::make_unique<HybridTuner>(start, ceiling, true, spin_first);
   launches_seen_ = launches_.load();
@@ -323,6 +325,22 @@ void HybridPool::consume_observation(int wide) {
   w = {};
   std::lock_guard lock(stats_mu_);
   (wide ? wide_stats_ : stats_) = tuner.stats();
+}
+
+bool HybridPool::restart(int start, int cap) {
+  std::lock_guard lead(lead_mu_);
+  if (!share_) return false;
+  const int ceiling = std::clamp(cap < 0 ? load_ceiling_ : cap, 0, load_ceiling_);
+  start = std::clamp(start < 0 ? load_start_ : start, 0, ceiling);
+  const bool per_token = wide_ != nullptr, spin_first = per_token && start == 0;
+  tuner_ = HybridTuner(start, ceiling, per_token, spin_first);
+  if (per_token) wide_ = std::make_unique<HybridTuner>(start, ceiling, true, spin_first);
+  window_[0] = window_[1] = Window{};
+  for (int wide = 0; wide < 2; ++wide) publish_arm(wide);
+  std::lock_guard lock(stats_mu_);
+  stats_ = tuner_.stats();
+  wide_stats_ = per_token ? wide_->stats() : HybridTuner::Stats{};
+  return true;
 }
 
 HybridTuner::Stats HybridPool::tune_stats() const {

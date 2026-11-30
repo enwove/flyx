@@ -171,6 +171,13 @@ class HybridPool {
   void captured(int rows, int64_t ns, bool plain);
 
   HybridTuner::Stats tune_stats() const;
+  // Between requests (plan_apply: no round in flight): the online take restarted, every slot at `start` within the
+  // ceiling `cap` (-1 for either: the load's; never above the load's ceiling).  A per-token controller started at 0
+  // runs its plain rounds first.  Its revision moves, so an observation from before is discarded.  False where no
+  // online take was set up (tune).
+  bool restart(int start, int cap);
+  bool tuned() const { return share_ != nullptr; }
+  int ceiling() const { return load_ceiling_; }
 
   static constexpr int kAwakeMs = 50, kRoundMaxMs = 1000;
   static constexpr int kDefaultMaxThreads = 16;
@@ -235,6 +242,7 @@ class HybridPool {
   std::condition_variable visit_cv_;
   // The online take (tune): the GPU's share array, the lead's state a slot, and their counts.
   volatile uint8_t* share_ = nullptr;
+  int load_start_ = 255, load_ceiling_ = 255;  // tune()'s, for restart
   HybridTuner tuner_;  // under lead_mu_
   std::unique_ptr<HybridTuner> wide_;
   struct Window { int rounds = 0, tokens = 0; int64_t ns = 0; };

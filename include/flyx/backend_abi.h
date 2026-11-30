@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 61u
+#define FLYX_BACKEND_ABI_VERSION 62u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1062,6 +1062,24 @@ typedef struct {
   uint64_t decode_cold_cpu_path;
 } flyx_plan_facts;
 
+/* ABI 62: a cold-expert plan applied to a loaded model between requests (plan_apply), only what the loaded
+ * representation computes with the same bits: the hybrid's online take restarted from a share.  -1 keeps a field. */
+typedef struct {
+  int32_t hybrid_start;  /* every slot's share at the restart (0..255, of a visit's host candidates) */
+  int32_t hybrid_cap;    /* the take's ceiling (0..255) */
+  uint64_t epoch;        /* the engine's plan epoch, reported back in flyx_cold_state */
+} flyx_cold_plan;
+
+/* What runs (plan_apply's report). */
+typedef struct {
+  uint64_t epoch;               /* the last plan applied (0: none) */
+  int32_t path;                 /* flyx_plan_facts::path */
+  int32_t tuned;                /* the hybrid's take is online (a plan can restart it) */
+  int32_t hybrid_cap, hybrid_ceiling;  /* the take's cap now and its ceiling (-1: no hybrid) */
+  int32_t hybrid_low, hybrid_high;     /* the lowest and highest share a slot took since the last restart */
+  uint64_t hybrid_visits, hybrid_plain_rounds;  /* since the last restart */
+} flyx_cold_state;
+
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */
 typedef struct {
   int32_t util;                 /* busy, percent of the driver's last sample period */
@@ -1418,6 +1436,10 @@ typedef struct flyx_backend_api {
   /* ABI 61: the plan chooser's figures (flyx_plan_facts) of a loaded model; 0 on success.  NULL: the backend has no
    * cold-expert choice to report. */
   int (*plan_facts)(flyx_bmodel* m, flyx_plan_facts* out);
+  /* ABI 62: apply `plan` (NULL: none, only the report) and report what runs in *state; 0 on success.  The caller
+   * applies a plan only with no request in flight on the model.  Negative where this model's representation has no
+   * such plan (nothing changed).  NULL: the backend applies no plans. */
+  int (*plan_apply)(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

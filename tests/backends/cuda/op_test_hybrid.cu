@@ -475,6 +475,32 @@ void hybrid_awake_case() {
 // Rounds longer than kAwakeMs (a narrow link's): launches 120 ms apart, then one visit 100 ms after the last launch,
 // past kAwakeMs from it and from any visit, is answered at once: the launch keeps the workers watching for twice the
 // rounds' length.  Before, the lead was asleep by then and answered only at its sleep's end, 150 ms later.
+// A live plan's restart of the online take (HybridPool::restart, plan_apply): every slot at the start share within the
+// ceiling asked (never above the load's), the arm's revision moved (an observation from before is discarded), and a
+// per-token controller restarted at zero on its plain rounds; nothing to restart without an online take.
+void hybrid_restart_case() {
+  bool ok = true;
+  {
+    HybridPool idle(1, cpu_gate_up_isa());
+    ok &= !idle.tuned() && !idle.restart(0, -1);
+  }
+  for (bool per_token : {false, true}) {
+    HybridPool pool(1, cpu_gate_up_isa());
+    std::vector<uint8_t> shares(kHybridSlots, 0);
+    pool.tune(shares.data(), 128, 160, per_token, false);
+    auto all = [&](int v) { return std::all_of(shares.begin(), shares.end(), [&](uint8_t s) { return s == v; }); };
+    const uint64_t r0 = pool.revision(1), w0 = pool.revision(64);
+    ok &= pool.tuned() && pool.ceiling() == 160 && all(128) && !HybridPool::plain_arm(r0);
+    ok &= pool.restart(0, -1) && all(0) && pool.revision(1) != r0 && pool.revision(64) != w0 &&
+          HybridPool::plain_arm(pool.revision(1)) == per_token && pool.tune_stats().cap == (per_token ? 0 : 160);
+    ok &= pool.restart(255, -1) && all(160) && !HybridPool::plain_arm(pool.revision(1));
+    ok &= pool.restart(64, 100) && all(64) && pool.tune_stats().cap == 100;
+    ok &= pool.restart(-1, -1) && all(128) && pool.tune_stats().cap == 160;
+  }
+  check(ok, "hybrid restart: the take restarts at the share asked within the load's ceiling, its arm's revision "
+            "moves, a per-token controller at zero runs plain rounds; none without an online take");
+}
+
 void hybrid_long_round_case() {
   constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_IQ2_XXS;
   const int stride = cpu_gate_up_stride(dtype);
@@ -707,6 +733,7 @@ void test_hybrid_gate_up() {
           "hybrid_next_gen: 31-bit generations from 1, past 0x7fffffff back to 1, never their own refusal");
   }
   hybrid_awake_case();
+  hybrid_restart_case();
   hybrid_long_round_case();
   // How many candidates the CPU takes: a table by their count (a share's, or as measured), at most kHybridMaxJobs; a
   // round is recorded with the hybrid only where its table hands the CPU any.

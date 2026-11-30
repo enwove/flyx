@@ -698,6 +698,7 @@ struct flyx_bmodel : ModelAllocations {
   std::mutex graph_mu;
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
+  std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 62)
   flyx::cuda::GraphPrices graph_prices;  // the device's (graph_prices of its compute capability), set at open
   std::map<const flyx_plan*, flyx::cuda::PlanGraph> round_graphs;
 
@@ -1542,6 +1543,8 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
 int request_boundary(flyx_seq* s, int32_t begin);
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 61).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
+// The hybrid's online take restarted between requests (ABI 62).
+int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 void seq_free(flyx_seq* s);
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out);
