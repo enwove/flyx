@@ -1694,6 +1694,7 @@ static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* ms
   const RowView& rv = ps.v;
   const auto* m = f.mapped;
   return ps.round && m && m->cpu_ok && rv.b.hybrid_box && m->hybrid_pays_for(ps.rows) &&
+         !((ps.hybrid_plain >> int(ps.rows >= kHybridTakeWideRows)) & 1) &&
          hybrid_takes_any(m->hybrid_take_for(ps.rows), std::min(ps.rows * f.top_k, f.n_experts)) &&
          ps.rows <= kHybridMaxRows && ps.rows * f.top_k <= kHybridPublishPairs && rv.L.st == ps.s->st &&
          !f.separate_gate_up && moe_round_q8(f.gate_up, ps.rows, f.top_k, f.hidden, msc);

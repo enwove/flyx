@@ -1441,6 +1441,7 @@ struct RoundPass {
   Pass ps;
   std::pair<const flyx_plan*, int> key;
   int prefix;
+  uint64_t hybrid_arm[2]{};  // the per-token hybrid's revision a row class (HybridPool::revision), read once
 };
 
 void set_stop_policy(flyx_seq* s, const flyx_plan* p, const flyx_gen_params* g) {
@@ -1480,6 +1481,15 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
   copy_for(s, ps.strata, rows, r.prefix, true, prefill_locked);
   r.key = std::make_pair(static_cast<const flyx_plan*>(p),
                          (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
+  if (s->hybrid_timing) {
+    // The per-token hybrid at zero runs the plain round: its own graph, without the hand-off's kernels.
+    const HybridPool* pool = s->m->offload->hybrid();
+    r.hybrid_arm[0] = pool->revision(1);
+    r.hybrid_arm[1] = pool->revision(kHybridTakeWideRows);
+    ps.hybrid_plain = uint8_t(int(HybridPool::plain_arm(r.hybrid_arm[0])) |
+                              int(HybridPool::plain_arm(r.hybrid_arm[1])) << 1);
+    r.key.second |= int(ps.hybrid_plain) << 6;
+  }
   return r;
 }
 
@@ -1647,7 +1657,8 @@ bool capture_adaptive_graph(flyx_plan* p, flyx_seq* s, const RoundPass& r, cudaG
 
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
   const flyx_gen_params greedy{};
-  const RoundPass r = round_pass(p, s, &greedy);
+  RoundPass r = round_pass(p, s, &greedy);
+  r.ps.hybrid_plain = 0;  // the hybrid's graph: the larger of the per-token hybrid's two (graph_keep)
   if (!s->m->allows_graphs()) {
     SplitRound split;
     return split.capture(r.ps, r.prefix) ? split.size() : GraphSize{};
@@ -1718,6 +1729,13 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     RoundPass r = round_pass(p, s, g, shared);
     if (audit) r.ps.audit = s->bus_bill.get();
     const Pass& ps = r.ps;
+    const int row_class = ps.rows >= kHybridTakeWideRows;
+    if (s->m->offload) {
+      // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
+      // take (an adaptive round's verify takes either) gives them nothing to watch for.
+      const int classes = p->adaptive() ? 3 : 1 << row_class;
+      s->m->offload->hybrid_wake((ps.hybrid_plain & classes) != classes);
+    }
     const auto& key = r.key;
     const int prefix = r.prefix;
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
@@ -1740,6 +1758,8 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       forward(ps, prefix);
       copy_ring(s);
     };
+    const bool missing = it == s->graph.end();
+    const auto capture_start = std::chrono::steady_clock::now();
     // A capture that found no room waits kGraphRecent rounds before the next: the graphs it would take
     // the place of are by then ones the session ran lately, or not.
     if (it == s->graph.end() && s->graphs && s->seq_no >= s->graph_retry && !s->m->allows_graphs() && !page_exact) {
@@ -1814,11 +1834,17 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         }
       }
     }
+    if (missing && it != s->graph.end() && s->hybrid_timing) {
+      // The per-token hybrid prices its probes from zero by what their graph costs to capture.
+      const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                            capture_start).count();
+      s->m->offload->hybrid()->captured(ps.rows, int64_t(ns), (ps.hybrid_plain >> row_class) & 1);
+    }
     flyx_seq::TimedHybridRound* timed = nullptr;
     if (s->hybrid_timing && !audit) {
       timed = &s->hybrid_timing[(s->seq_no + 1) % kRing];
       if (!timed->begin) CK(cudaEventCreate(&timed->begin));
-      timed->revision = s->m->offload->hybrid()->revision(ps.rows);
+      timed->revision = r.hybrid_arm[row_class];
       CK(cudaEventRecord(timed->begin, s->st));
     }
     if (it != s->graph.end()) {
@@ -1848,7 +1874,6 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (const int rc = validate_round(p, s, g)) return rc;
-  if (s->m->offload) s->m->offload->hybrid_wake();  // its MoE layers may ring the CPU's workers
   return submit_round(p, s, g);
 }
 

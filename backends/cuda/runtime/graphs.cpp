@@ -298,7 +298,8 @@ size_t graph_keep(const flyx_seq& s, bool count) {
       round = g.bytes + (branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
               branches * (others * kGraphOtherBytes + fork_bytes);
     }
-    room += round;
+    // The per-token hybrid keeps a round's plain graph beside its hybrid one (HybridTuner::plain), as large at most.
+    room += s.hybrid_timing ? 2 * round : round;
     most = std::max(most, round);
   }
   // And a share of a batch graph beside them, so that a session going from rounds alone to rounds with another and

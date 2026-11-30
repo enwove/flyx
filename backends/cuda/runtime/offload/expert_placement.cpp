@@ -83,8 +83,8 @@ void OffloadRuntime::finish_prompt(cudaStream_t stream) {
 
 HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }
 
-void OffloadRuntime::hybrid_wake() const {
-  if (auto* pool = hybrid()) pool->wake();
+void OffloadRuntime::hybrid_wake(bool hands_off) const {
+  if (auto* pool = hybrid()) pool->wake(hands_off);
 }
 
 void OffloadRuntime::request_boundary(bool begin, cudaStream_t stream) {
@@ -181,6 +181,15 @@ void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) 
                    (unsigned long long)t.probes, t.low > t.high ? 0 : (t.low * 100 + 127) / 255,
                    (t.high * 100 + 127) / 255, (t.cap * 100 + 127) / 255, (t.cap_low * 100 + 127) / 255,
                    (unsigned long long)t.trials, (unsigned long long)t.moves);
+    }
+    if (m && m->verbose && pool->timed()) {
+      const auto t = pool->tune_stats();
+      std::fprintf(stderr,
+                   "flyx-cuda: hybrid per token: %llu rounds plain (%.3f s), %llu probes from zero, %llu trials, "
+                   "%llu moved, cap %d%%; the trials spent %.3f ms of their budget\n",
+                   (unsigned long long)t.plain_rounds, t.plain_ns * 1e-9, (unsigned long long)t.zero_probes,
+                   (unsigned long long)t.trials, (unsigned long long)t.moves, (t.cap * 100 + 127) / 255,
+                   t.explore_ns * 1e-6);
     }
   }
   if (mapped_) mapped_->close(sequence);
