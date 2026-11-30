@@ -9,10 +9,13 @@ namespace flyx::cuda {
 struct ExpertBankLayout {
   size_t payload, scale, gains, count;
   static constexpr size_t kTargetTransferBytes = size_t(128) << 20;
-  static ExpertBankLayout from(const ExpertLayout& layout, size_t experts, size_t cold) {
+  // A bank's experts: about kTargetTransferBytes of them, at most `most` (option expert_bank_experts; 0: no cap).
+  static ExpertBankLayout from(const ExpertLayout& layout, size_t experts, size_t cold, size_t most = 0) {
     const size_t bytes = layout.bytes() / experts;
+    size_t count = std::min(cold, std::max<size_t>(1, kTargetTransferBytes / bytes));
+    if (most) count = std::min(count, most);
     return {layout.payload_bytes() / experts, layout.scale_bytes() / experts, layout.expert_scales ? sizeof(float) : 0,
-            std::min(cold, std::max<size_t>(1, kTargetTransferBytes / bytes))};
+            count};
   }
   size_t scale_offset(size_t n) const { return checkpoint_align(size_mul(payload, n)); }
   size_t gain_offset(size_t n) const { return checkpoint_align(size_add(scale_offset(n), size_mul(scale, n))); }

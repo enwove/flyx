@@ -245,11 +245,11 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       plan.resident_expert_bytes = size_add(plan.resident_expert_bytes, size_mul(hot, layout.bytes() / e));
       if (hot == e) continue;
       if (o.keep_expert_archive) {
-        const auto bank = ExpertBankLayout::from(layout, e, e - hot);
+        const auto bank = ExpertBankLayout::from(layout, e, e - hot, size_t(o.expert_bank_experts));
         plan.cold.bank_bytes = std::max(plan.cold.bank_bytes, bank.bytes(bank.count));
-        if (o.prefill_layer_major > 0) {
+        if (o.prefill_layer_major > 0) {  // the layer's cold experts as one bank (hybrid_hold_prefill)
           size_t& layer = plan.cold.layer_bytes[w == f.down ? 1 : 0];
-          layer = std::max(layer, bank.archive_bytes(e - hot));
+          layer = std::max(layer, bank.bytes(e - hot));
         }
         plan.cold.archive_bytes = size_add(plan.cold.archive_bytes, bank.archive_bytes(e - hot));
       }

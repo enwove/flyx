@@ -1695,7 +1695,9 @@ void test_cpu_experts_prompt_split(const std::filesystem::path& path, const std:
 
 // Layer-major prompt passes (option prefill_layer_major; numerics class K): a pass of more rows than a sub-pass runs
 // each node of the plan over its sub-passes in turn, an offloaded MoE's cold experts staged once for all of them, the
-// buffers a node leaves to the next in a slot a sub-pass.  Every sub-pass has more than 16 rows, so every row has the
+// buffers a node leaves to the next in a slot a sub-pass (on the CPU path a projection's cold experts staged as one bank
+// and launched once, which passes of their own stage and launch a bank at a time).  Every sub-pass has more than 16
+// rows, so every row has the
 // bits a pass of any length gives it: the prompt's last logits after one layer-major pass of 300 rows (5 sub-passes
 // of 60), and after two (200 rows, then 100), equal those after passes of 64 rows, and so do the greedy tokens, with
 // every expert on the GPU, with cold experts mapped, on the CPU path, with the K/V in host memory read through staging
@@ -1720,6 +1722,9 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
   const Place places[] = {{"every expert on the GPU", "", false},
                           {"cold experts mapped", ",gpu_experts=4", false},
                           {"cold experts on the CPU path", ",expert_path=cpu,gpu_experts=4", false},
+                          // passes of 64 stage the cold experts a bank an expert, the layer-major pass them all at once
+                          {"cold experts on the CPU path, banks of one expert",
+                           ",expert_path=cpu,gpu_experts=4,expert_bank_experts=1", false},
                           {"K/V in host memory, staging windows", ",gpu_experts=4,stage_window=64", true}};
   for (const Place& place : places)
     for (const std::string fusion : {",fusion=0", ",fusion=1"})
@@ -1772,8 +1777,9 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
         if (fusion == ",fusion=1" && !drafted) {
           flyx_memory_info one{}, lm{};
           auto whole = engine(320, "");
-          check(whole->api()->memory(whole->bmodel(), &one) == 0 &&
-                    layered->api()->memory(layered->bmodel(), &lm) == 0 && lm.workspace < one.workspace,
+          const bool read = whole->api()->memory(whole->bmodel(), &one) == 0 &&
+                            layered->api()->memory(layered->bmodel(), &lm) == 0;
+          check(read && lm.workspace < one.workspace,
                 "layer-major: a pass of 320 rows' buffers take less than a plain pass's (" +
                     std::to_string(lm.workspace) + " < " + std::to_string(one.workspace) + " bytes)" + what);
         }

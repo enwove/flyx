@@ -71,17 +71,17 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     if (bank.gains) mat.rs = reinterpret_cast<float*>(dev + bank.gain_offset(job.count));
     return mat;
   };
-  // A layer-major pass's sub-pass (hybrid_hold_prefill): every bank already in its slot, at its offset in the
-  // archive; the same launches in the same order as staging them a bank at a time.
+  // A layer-major pass's sub-pass (hybrid_hold_prefill): each projection's cold experts already in its slot as one
+  // bank, launched once in the order staging them a bank at a time takes.
   if (auto& hold = ws.layer_hold; hold.f == &f && hold.pipe && ps.sub >= 0) {
     const bool last = ps.sub + 1 == ps.subs;
     auto held = [&](bool down) {
       const int i = down ? 1 : 0;
       if (!hold.waited[i]) hold.pipe->wait(size_t(i));
       hold.waited[i] = true;
-      const uint8_t* base = (down ? *f.cold_down : *f.cold_gu).archive_data();
-      for (const auto& job : jobs)
-        if (job.down == down) launch(down, make_mat(job, hold.dev[i] + (job.src - base)), job.first);
+      const ColdMatrix& cold = down ? *f.cold_down : *f.cold_gu;
+      const BankJob whole{down, cold.first, f.n_experts - cold.first, nullptr, 0};
+      launch(down, make_mat(whole, hold.dev[i]), cold.first);
       if (last && hold.pipe->pending(size_t(i))) hold.pipe->release(size_t(i));
     };
     if (f.gate_up.n_experts) launch(false, f.gate_up, 0);
@@ -135,18 +135,36 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
 
 bool hybrid_hold_prefill(const Pass& ps, const MoeBlock& f) {
   auto* ws = ps.s->m->offload ? ps.s->m->offload->experts() : nullptr;
-  if (!ws || ps.round || !ws->staging.stream() || !f.cold_gu || !f.cold_down) return false;
+  if (!ws || ps.round || !ws->staging.stream() || ws->staging.bounce(0) || !f.cold_gu || !f.cold_down) return false;
   const ColdMatrix* cold[2] = {f.cold_gu.get(), f.cold_down.get()};
-  size_t bytes[2];
   for (int i = 0; i < 2; ++i) {
-    bytes[i] = cold[i]->bank.archive_bytes(size_t(f.n_experts - cold[i]->first));
-    if (!bytes[i] || bytes[i] > ws->staging.capacity(size_t(i))) return false;
+    const size_t n = size_t(f.n_experts - cold[i]->first);
+    if (!n || cold[i]->bank.bytes(n) > ws->staging.capacity(size_t(i))) return false;
   }
   hybrid_release_prefill(ps, f);
   auto& hold = ws->layer_hold;
   hold.pipe = std::make_unique<StagingRing<2>::Pipeline>(ws->staging, ps.v.L.st);
   hold.f = &f;
-  for (int i = 0; i < 2; ++i) hold.dev[i] = hold.pipe->enqueue(size_t(i), cold[i]->archive_data(), bytes[i]);
+  for (int i = 0; i < 2; ++i) {
+    // The archive's banks (ExpertBankLayout: a bank's payloads, scales and gains) as one bank of every cold expert.
+    const ColdMatrix& c = *cold[i];
+    const ExpertBankLayout& bank = c.bank;
+    const size_t n = size_t(f.n_experts - c.first);
+    hold.dev[i] = hold.pipe->enqueue_with(size_t(i), [&](uint8_t* dev, size_t, cudaStream_t copy) {
+      const uint8_t* src = c.archive_data();
+      for (size_t e = 0; e < n; e += bank.count) {
+        const size_t k = std::min(bank.count, n - e);
+        CK(cudaMemcpyAsync(dev + e * bank.payload, src, k * bank.payload, cudaMemcpyHostToDevice, copy));
+        if (bank.scale)
+          CK(cudaMemcpyAsync(dev + bank.scale_offset(n) + e * bank.scale, src + bank.scale_offset(k), k * bank.scale,
+                             cudaMemcpyHostToDevice, copy));
+        if (bank.gains)
+          CK(cudaMemcpyAsync(dev + bank.gain_offset(n) + e * bank.gains, src + bank.gain_offset(k), k * bank.gains,
+                             cudaMemcpyHostToDevice, copy));
+        src += bank.bytes(k);
+      }
+    });
+  }
   return true;
 }
 

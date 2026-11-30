@@ -287,6 +287,7 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("gpu_experts", &BackendOptions::gpu_experts),
       whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),
       whole_opt("prefill_layer_major", &BackendOptions::prefill_layer_major),
+      whole_opt("expert_bank_experts", &BackendOptions::expert_bank_experts),
       whole_opt("expert_threads", &BackendOptions::expert_threads),
       whole_opt("expert_simd", &BackendOptions::expert_simd),
       {"expert_hybrid",

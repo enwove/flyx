@@ -24,8 +24,9 @@ struct ColdQ8 {
 struct ColdShape {
   static constexpr int chunk = FLYX_MAX_ROWS;
   size_t bank_bytes = 0, archive_bytes = 0;
-  // Option prefill_layer_major: the largest layer's cold gate|up banks (0) and down banks (1), each staged whole for
-  // all of a layer-major pass's sub-passes (hybrid_hold_prefill) in the staging ring's slot of that index.
+  // Option prefill_layer_major: the largest layer's cold gate|up experts (0) and down experts (1) as one bank (its
+  // payloads, then scales, then gains), staged whole for all of a layer-major pass's sub-passes (hybrid_hold_prefill)
+  // in the staging ring's slot of that index.
   size_t layer_bytes[2] = {0, 0};
   size_t slot_bytes(int i) const { return bank_bytes ? std::max(bank_bytes, layer_bytes[i]) : 0; }
   bool bounce = false;
@@ -138,7 +139,7 @@ struct ColdMatrix {
     float* gains = nullptr;
   } resident;
   void exchange(int hot_slot, int cold_slot, int total, uint8_t* bounce);
-  void pack_banks(const ExpertLayout& layout, size_t all, uint8_t* pinned = nullptr);
+  void pack_banks(const ExpertLayout& layout, size_t all, uint8_t* pinned = nullptr, size_t most = 0);
   ColdMatrix(const flyx_weight& w, int hot, const ExpertLayout& layout);
   size_t bytes() const { return data.size() + scales.size() * sizeof(float) + archive.size(); }
   void prepare(float* input, bool vector_nvfp4) const;
@@ -180,10 +181,12 @@ float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int co
 float cold_dot(int dtype, const uint8_t* row, const float* input, int cols);
 float cold_dot_scalar(int dtype, const uint8_t* row, const float* input, int cols);
 void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate, bool fused);
-// A layer-major pass's MoE node on the CPU path (plan.cpp, LayerMajor): the layer's cold gate|up and down banks staged
-// whole, once for all its sub-passes, whose hybrid_experts calls launch on them where they are; false where the
-// staging's slots do not hold them (then each sub-pass stages its banks).  release: after the node, the slots the last
-// sub-pass did not release.
+// A layer-major pass's MoE node on the CPU path (plan.cpp, LayerMajor): the layer's cold gate|up experts and its down
+// experts each staged as one bank (every bank's payloads, then scales, then gains, from the archive), once for all
+// its sub-passes, whose hybrid_experts calls launch each projection once over them (the bits of a launch a bank: a
+// pair's sums do not depend on the experts beside it); false where the staging's slots do not hold them or stage
+// through a bounce buffer (then each sub-pass stages its banks).  release: after the node, the slots the last sub-pass
+// did not release.
 bool hybrid_hold_prefill(const Pass& ps, const MoeBlock& f);
 void hybrid_release_prefill(const Pass& ps, const MoeBlock& f);
 

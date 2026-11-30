@@ -197,6 +197,8 @@ struct BackendOptions {
   // Layer-major prompt passes (LayerMajor): a pass of more rows runs each node of the plan over sub-passes of up to
   // this many rows in turn, a layer's weights and an offloaded MoE's cold experts read once a pass; 0: off.
   int prefill_layer_major = 0;
+  // The CPU path's staged banks of cold experts: at most this many experts each (0: about 128 MiB of them).
+  int expert_bank_experts = 0;
   // The CPU cold-expert path's own kernels (weight-offload.md): GGUF NVFP4 and Q8_0 on 8-bit inputs with exact integer
   // dots (cold_q8.cpp); 0 keeps the generic cold dots.  The expert_cpu_* options but expert_cpu_order are on by default:
   // they apply only where the CPU path runs.
