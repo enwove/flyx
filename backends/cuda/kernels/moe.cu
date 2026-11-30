@@ -321,6 +321,7 @@ __global__ void __launch_bounds__(32 * NW)
 
   if constexpr (DIRECT_R1) {
     e = eidx[blockIdx.y];
+    if (e < 0) return;  // a pair handed to the CPU (hybrid_publish): no expert of these planes
     nb = 1;
     if (threadIdx.x == 0) {
       s_pids[0] = int(blockIdx.y);

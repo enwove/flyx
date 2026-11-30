@@ -86,6 +86,17 @@ void free_experts(const TestExperts& t) {
   }
 }
 
+// The rounds whose gate|up the CPU's reproduces, which the GPU's side of a test runs: NVFP4's vector kernels
+// (moe_nvfp4_rounds=vec; the default rounds take the tensor cores, whose order the CPU cannot follow), the dp4a tile
+// on 8-bit inputs for the GGML block types (any rounds).
+Launch paired_rounds(int dtype, KernelOptions* storage) {
+  *storage = opts(TL);
+  if (dtype == FLYX_DT_NVFP4) storage->moe_nvfp4_rounds = kNvfp4RoundsVec;
+  Launch L = TL;
+  L.opt = storage;
+  return L;
+}
+
 void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   constexpr int E = 5, top_k = 2;
   const int N = 2 * I, ldx = K + 7, ld = N + 3, M = R * top_k, units = K / 32;
@@ -114,7 +125,8 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   sc.q8_s = dev<float>(sc.stage_elems / 16);
   float* out = dev<float>(size_t(M) * ld);
   CK(cudaMemset(out, 0xff, size_t(M) * ld * sizeof(float)));
-  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, 6.f, 8.f, false, out, ld, &sc, TL);
+  KernelOptions rounds;
+  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, 6.f, 8.f, false, out, ld, &sc, paired_rounds(dtype, &rounds));
   CK(cudaDeviceSynchronize());
 
   const auto gpu = fetch(out, size_t(M) * ld);
@@ -231,8 +243,10 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   sc.q8_s = dev<float>(sc.stage_elems / 16);
   const float beta = 6.f, lb = 8.f;
   float* want_d = dev<float>(size_t(M) * ld);
+  KernelOptions rounds;
+  const Launch paired = paired_rounds(dtype, &rounds);
   if (!f32) moe_stage_q8(x, ldx, K, R, sc, false, TL.st);
-  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, beta, lb, fused, want_d, ld, &sc, TL, !f32);
+  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, beta, lb, fused, want_d, ld, &sc, paired, !f32);
   CK(cudaDeviceSynchronize());
   const auto want = fetch(want_d, size_t(M) * ld);
 
@@ -300,7 +314,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   const int wait_us = mode == HybridMode::late ? 300 : 200000;
   for (int i = 0; i < boxes; ++i) {
     const HybridBox& b = hb[size_t(i)];
-    Launch L = TL;
+    Launch L = paired;
     L.st = streams[size_t(i)];
     HybridPublish a;
     a.slots = eidx;
