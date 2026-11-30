@@ -993,6 +993,16 @@ struct flyx_seq {
   // in round slot snap_slot; -1: none.  Valid until the next pass or round.
   int pass_snap = -1, snap_pos = -1, snap_slot = 0, snap_rope_delta = 0;
   int want_snap = -1;  // prefill_snapshot's position for the next pass (-1: the last multiple it crosses)
+  struct TimedHybridRound {
+    cudaEvent_t begin{}, end{};
+    uint64_t revision = 0;
+    bool pending = false;
+    ~TimedHybridRound() {
+      if (begin) cudaEventDestroy(begin);
+      if (end) cudaEventDestroy(end);
+    }
+  };
+  std::unique_ptr<TimedHybridRound[]> hybrid_timing;
   std::unique_ptr<flyx::cuda::BusBill> bus_bill;
   unsigned long long seq_no = 0, read_no = 0;
   struct PendingOp {

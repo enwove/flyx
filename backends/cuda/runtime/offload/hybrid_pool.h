@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <memory>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -54,14 +55,14 @@ class HybridTuner {
                        kMovePermille = 5;
   static constexpr double kMoveT = 2.0;
   // Every slot's share before its first answer.
-  explicit HybridTuner(int start = 255);
+  explicit HybridTuner(int start = 255, int ceiling = 255, bool per_token = false);
   // An answer's wait at `now_ns` for `slot`: true where its share changed, to *share (within the cap).
   bool measured(int slot, uint32_t waited_ns, int64_t now_ns, int* share);
   // The slots a probe raises at `now_ns`, with their new shares (before the cap).
   std::vector<std::pair<int, int>> probe(int64_t now_ns);
   // A round launched; `round_ns` is the length of the one before it (the time between their launches; 0 where not
   // known).  True where the round starting takes another cap: every share(slot) is to be published again.
-  bool round(int64_t round_ns);
+  bool round(int64_t round_ns, int tokens = 1);
   // The share a slot's next visit takes, and the cap the round starting takes.
   int share(int slot) const { return slot >= 0 && slot < kHybridSlots ? std::min(tune_[slot].share, cap()) : 0; }
   int cap() const { return trial_.on && candidate_round(trial_.round) ? trial_.candidate : cap_; }
@@ -76,6 +77,8 @@ class HybridTuner {
   struct Trial {
     bool on = false;
     int candidate = 255, round = 0, pairs = 0;
+    struct Pair { double ns[2]{}, tokens[2]{}; };
+    Pair sample[kTrialPairs]{}, pending{};
     int64_t at_cap_ns = 0, at_candidate_ns = 0;  // the current pair's rounds (-1: not usable)
     double sum = 0, sum2 = 0;                     // the pairs' relative differences, candidate against cap
   };
@@ -86,6 +89,8 @@ class HybridTuner {
   Tune tune_[kHybridSlots];
   Stats stats_;
   Trial trial_;
+  int ceiling_ = 255;
+  bool per_token_ = false;
   int cap_ = 255, dir_ = -1, step_ = kCapStep;
   int64_t gap_ = kTrialGapMin, wait_ = kTrialGapMin, round_ewma_ns_ = 0;
 };
@@ -122,7 +127,11 @@ class HybridPool {
   // The online take: `share` (kHybridSlots bytes the GPU's publish reads, HybridPublish::share), every slot `start` at
   // first, tuned by a HybridTuner from each visit's wait as the next one starts (HybridMailbox::waited_ns).  Null: the
   // take stays the table's.  Before any visit (the calibration runs without it).
-  void tune(volatile uint8_t* share, int start);
+  void tune(volatile uint8_t* share, int start, int ceiling = 255, bool per_token = false);
+  // Tag submissions with the current arm. An older in-flight round may span a change and is discarded.
+  uint64_t revision(int rows) const { return revision_[rows >= kHybridTakeWideRows].load(); }
+  void completed(int rows, int tokens, int64_t elapsed_ns, uint64_t revision);
+
   HybridTuner::Stats tune_stats() const;
 
   static constexpr int kAwakeMs = 50, kRoundMaxMs = 1000;
@@ -189,6 +198,11 @@ class HybridPool {
   // The online take (tune): the GPU's share array, the lead's state a slot, and their counts.
   volatile uint8_t* share_ = nullptr;
   HybridTuner tuner_;  // under lead_mu_
+  std::unique_ptr<HybridTuner> wide_;
+  struct Window { int rounds = 0, tokens = 0; int64_t ns = 0; };
+  Window window_[2]{};
+  std::atomic<uint64_t> revision_[2]{};
+  HybridTuner& controller(int slot) { return wide_ && (slot & 1) ? *wide_ : tuner_; }
   mutable std::mutex stats_mu_;
   HybridTuner::Stats stats_;  // tuner_'s, for tune_stats
   int64_t next_probe_ns_ = 0;

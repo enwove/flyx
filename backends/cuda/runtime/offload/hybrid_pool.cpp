@@ -215,7 +215,7 @@ bool HybridPool::lead() {
   if (!lead || paused_.load() || !current_done()) return false;
   // A launch: the round before it for the cap's trials, and the shares of the round starting (HybridTuner::round).
   // A launch missed (two since the last look) gives no length.
-  if (share_) {
+  if (share_ && !wide_) {
     const uint64_t launches = launches_.load(std::memory_order_acquire);
     if (launches != launches_seen_) {
       const int64_t ns = launches == launches_seen_ + 1 ? round_sample_ns_.load(std::memory_order_relaxed) : 0;
@@ -238,7 +238,7 @@ bool HybridPool::lead() {
     std::atomic_thread_fence(std::memory_order_acquire);  // the visit's contents after its doorbell
     // The box's last visit's wait, which the GPU recorded before it rang this one.
     if (share_ && b.gen && b.box->waited_gen == b.gen) {
-      if (int share = 0; tuner_.measured(b.slot, b.box->waited_ns, now_ns(), &share)) share_[b.slot] = uint8_t(share);
+      if (int share = 0; controller(b.slot).measured(b.slot, b.box->waited_ns, now_ns(), &share)) share_[b.slot] = uint8_t(share);
       std::lock_guard lock(stats_mu_);
       stats_ = tuner_.stats();
     }
@@ -249,18 +249,36 @@ bool HybridPool::lead() {
   }
   if (share_ && now_ns() >= next_probe_ns_) {
     next_probe_ns_ = now_ns() + 1000000;  // a look a millisecond
-    for (auto [slot, raised] : tuner_.probe(now_ns())) set_share(slot, tuner_.share(slot));
+    for (auto* t : {&tuner_, wide_.get()})
+      if (t) for (auto [slot, raised] : t->probe(now_ns())) set_share(slot, t->share(slot));
   }
   return false;
 }
 
-void HybridPool::tune(volatile uint8_t* share, int start) {
+void HybridPool::tune(volatile uint8_t* share, int start, int ceiling, bool per_token) {
   std::lock_guard lead(lead_mu_);
   share_ = share;
-  tuner_ = HybridTuner(start);
+  tuner_ = HybridTuner(start, ceiling, per_token);
+  if (per_token) wide_ = std::make_unique<HybridTuner>(start, ceiling, true);
   launches_seen_ = launches_.load();
   if (share_)
-    for (int i = 0; i < kHybridSlots; ++i) share_[i] = uint8_t(std::clamp(start, 0, 255));
+    for (int i = 0; i < kHybridSlots; ++i) share_[i] = uint8_t(tuner_.share(i));
+}
+
+void HybridPool::completed(int rows, int tokens, int64_t ns, uint64_t revision) {
+  const int wide = rows >= kHybridTakeWideRows;
+  std::lock_guard lead(lead_mu_);
+  if (!wide_ || revision != revision_[wide].load() || tokens <= 0 || ns <= 0) return;
+  Window& w = window_[wide];
+  w.tokens += tokens;
+  w.ns += ns;
+  if (++w.rounds < 2) return;
+  auto& tuner = controller(wide);
+  if (tuner.round(w.ns, w.tokens)) {
+    ++revision_[wide];
+    for (int slot = wide; slot < kHybridSlots; slot += 2) share_[slot] = uint8_t(tuner.share(slot));
+  }
+  w = {};
 }
 
 HybridTuner::Stats HybridPool::tune_stats() const {
@@ -274,7 +292,10 @@ void HybridPool::set_share(int slot, int share) {
   stats_ = tuner_.stats();
 }
 
-HybridTuner::HybridTuner(int start) {
+HybridTuner::HybridTuner(int start, int ceiling, bool per_token)
+    : ceiling_(std::clamp(ceiling, 0, 255)), per_token_(per_token), cap_(ceiling_) {
+  stats_.cap = stats_.cap_low = cap_;
+  if (per_token_) wait_ = 2;
   for (Tune& t : tune_) t.share = std::clamp(start, 0, 255);
 }
 
@@ -311,18 +332,24 @@ bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out) 
   return true;
 }
 
-bool HybridTuner::round(int64_t ns) {
+bool HybridTuner::round(int64_t ns, int tokens) {
   const int before = cap();
   // A length of three times the recent ones or more spans something else (a prompt pass, an idle gap): not used.
   const bool usable = ns > 0 && (!round_ewma_ns_ || ns < 3 * round_ewma_ns_);
   if (usable) round_ewma_ns_ = round_ewma_ns_ ? (3 * round_ewma_ns_ + ns) / 4 : ns;
   if (trial_.on) {
-    (candidate_round(trial_.round) ? trial_.at_candidate_ns : trial_.at_cap_ns) = usable ? ns : -1;
+    const int arm = candidate_round(trial_.round);
+    (arm ? trial_.at_candidate_ns : trial_.at_cap_ns) = usable && tokens > 0 ? ns : -1;
+    if (per_token_) {
+      trial_.pending.ns[arm] = double(ns);
+      trial_.pending.tokens[arm] = tokens;
+    }
     if (trial_.round & 1) {  // a pair's second round ended
       if (trial_.at_candidate_ns > 0 && trial_.at_cap_ns > 0) {
         const double d = double(trial_.at_candidate_ns - trial_.at_cap_ns) / double(trial_.at_cap_ns);
         trial_.sum += d;
         trial_.sum2 += d * d;
+        if (per_token_) trial_.sample[trial_.pairs] = trial_.pending;
         ++trial_.pairs;
       }
       trial_.at_candidate_ns = trial_.at_cap_ns = 0;
@@ -340,11 +367,19 @@ void HybridTuner::start_trial() {
   int top = 0;  // the highest share any slot takes
   for (const Tune& t : tune_)
     if (t.used) top = std::max(top, std::min(t.share, cap_));
-  if (top == 0) return;  // nothing handed: nothing to compare
+  const bool restart = per_token_ && !cap_ && ceiling_ > 0;
+  if (!top && !restart) return;
   int candidate;
-  if (dir_ > 0 && cap_ < 255 && std::any_of(std::begin(tune_), std::end(tune_),
+  if (per_token_ && stats_.trials % 8 == 0 && cap_) {
+    // Spin-only reference. Both arms keep the same workers, kernels and launch wake policy.
+    candidate = 0;
+    dir_ = -1;
+  } else if (restart) {
+    candidate = std::min(ceiling_, step_);
+    dir_ = 1;
+  } else if (dir_ > 0 && cap_ < ceiling_ && std::any_of(std::begin(tune_), std::end(tune_),
                                             [&](const Tune& t) { return t.used && t.share > cap_; })) {
-    candidate = std::min(255, cap_ + step_);  // shares press against the cap: try it higher
+    candidate = std::min(ceiling_, cap_ + step_);  // shares press against the cap: try it higher
   } else {
     dir_ = -1;
     candidate = std::max(0, top - step_);
@@ -360,8 +395,26 @@ void HybridTuner::decide() {
   const int n = trial_.pairs;
   bool move = false, leaning = false;
   if (n >= kTrialPairs / 2) {
-    const double mean = trial_.sum / n, var = std::max(0.0, (trial_.sum2 - n * mean * mean) / (n - 1));
-    const double se = std::sqrt(var / n);
+    double mean = trial_.sum / n, variance = std::max(0.0, (trial_.sum2 - n * mean * mean) / (n - 1));
+    if (per_token_) {
+      Trial::Pair total{};
+      for (int i = 0; i < n; ++i)
+        for (int arm = 0; arm < 2; ++arm) {
+          total.ns[arm] += trial_.sample[i].ns[arm];
+          total.tokens[arm] += trial_.sample[i].tokens[arm];
+        }
+      const double cost[2] = {total.ns[0] / total.tokens[0], total.ns[1] / total.tokens[1]};
+      mean = cost[1] / cost[0] - 1;
+      // Paired influence of each window on the ratio of aggregate costs per token.
+      variance = 0;
+      for (int i = 0; i < n; ++i) {
+        const auto& p = trial_.sample[i];
+        const double d = (1 + mean) * n * (p.ns[1] / total.ns[1] - p.tokens[1] / total.tokens[1] -
+                                            p.ns[0] / total.ns[0] + p.tokens[0] / total.tokens[0]);
+        variance += d * d / (n - 1);
+      }
+    }
+    const double se = std::sqrt(variance / n);
     move = mean < -kMovePermille / 1000.0 && (se == 0 || mean / se < -kMoveT);
     leaning = mean < 0;
   }

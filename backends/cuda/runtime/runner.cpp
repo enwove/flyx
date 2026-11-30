@@ -17,6 +17,7 @@
 #include "backends/cuda/runtime/strata_snapshot.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/split_round.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "ops/vision/ref.h"
 
 namespace flyx::cuda {
@@ -1806,6 +1807,17 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         }
       }
     }
+    flyx_seq::TimedHybridRound* timed = nullptr;
+    if (s->m->opt.expert_hybrid_share == -3 && s->m->offload && !s->m->ddr.points.empty() && !audit) {
+      if (auto* pool = s->m->offload->hybrid()) {
+        if (!s->hybrid_timing) s->hybrid_timing = std::make_unique<flyx_seq::TimedHybridRound[]>(kRing);
+        timed = &s->hybrid_timing[(s->seq_no + 1) % kRing];
+        if (!timed->begin) CK(cudaEventCreate(&timed->begin));
+        if (!timed->end) CK(cudaEventCreate(&timed->end));
+        timed->revision = pool->revision(ps.rows);
+        CK(cudaEventRecord(timed->begin, s->st));
+      }
+    }
     if (it != s->graph.end()) {
       if (it->second.split) {
         it->second.split->launch(ps);
@@ -1818,6 +1830,10 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     } else {
       record();
       ++s->graph_stats.without_graph;
+    }
+    if (timed) {
+      CK(cudaEventRecord(timed->end, s->st));
+      timed->pending = true;
     }
     ++s->seq_no;
     CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
@@ -2076,6 +2092,18 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     // A round writes its rows from the position it started at (its accepted ones, then the rest), stopped or not.
     if (kind == 'R') s->ring_hi = std::max(s->ring_hi, out->position - out->n_tokens + rows);
     s->pending.pop_front();
+    if (kind == 'R' && s->hybrid_timing) {
+      auto& timed = s->hybrid_timing[seq % kRing];
+      if (timed.pending) {
+        timed.pending = false;
+        const int actual = out->n_drafts + 1;
+        if ((actual >= kHybridTakeWideRows) == (rows >= kHybridTakeWideRows)) {
+          float ms = 0;
+          CK(cudaEventElapsedTime(&ms, timed.begin, timed.end));
+          s->m->offload->hybrid()->completed(rows, out->n_tokens, int64_t(double(ms) * 1e6), timed.revision);
+        }
+      }
+    }
     if (kind == 'R' && s->bus_bill) s->bus_bill->committed(out->n_tokens);
     if (kind == 'R' && out->n_tokens > 0) {
       s->drain_page_host(seq, out->position, out->n_tokens);
