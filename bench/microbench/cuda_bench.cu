@@ -604,7 +604,7 @@ void bench_route(int argc, char** argv) {
 // row, H = I = 2880, MXFP4); the rows' experts random, gate|up with the model's activation fused (Gemma 4's GELU
 // (tanh), gpt-oss's clamped SwiGLU); us a call (the rows' 8-bit staging and grouping included) and TOPS.  MXFP4
 // experts' passes take the gpt-oss pass kernels (moe_mxfp4_q8_pass), the other GGML types moe_blocks_q8's, BF16
-// experts moe_bf16_pass: the default, then each configuration of kMoeBf16PassConfigs.
+// experts moe_bf16_pass: the default (the GPU table's, moe_bf16_k64), then each configuration of kMoeBf16PassConfigs.
 void bench_moe_prefill(int argc, char** argv) {
   header();
   const std::string shape = argc > 2 && !std::isdigit(static_cast<unsigned char>(argv[2][0])) ? argv[2] : "";

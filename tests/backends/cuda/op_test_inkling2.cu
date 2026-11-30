@@ -2258,6 +2258,28 @@ void test_inkling2_moe() {
         expect_bits("moe R=37 pass, experts' configuration " + std::to_string(c) + " " + label,
                     down(d_y_c, size_t(R) * H), got_y_grp);
       }
+      // the default by GPU table: k-tiles of 64 where the table says moe_bf16_k64 (the RTX PRO 6000's, inherited by
+      // the Workstation Edition's, and the L40S's), else 2 stages of 32 (the H100's, no table)
+      const bool k64_where_measured =
+          gemm_tuning_moe_bf16_k64(gemm_tuning_named("rtxpro6000")) &&
+          gemm_tuning_moe_bf16_k64(gemm_tuning_named("rtxpro6000ws")) &&
+          gemm_tuning_moe_bf16_k64(gemm_tuning_named("l40s")) &&
+          !gemm_tuning_moe_bf16_k64(gemm_tuning_named("h100sxm")) && !gemm_tuning_moe_bf16_k64(-1);
+      std::printf("  %-4s the tables that say moe_bf16_k64 %s\n", k64_where_measured ? "ok" : "FAIL", label.c_str());
+      g_fail += !k64_where_measured;
+      for (const char* table : {"rtxpro6000", "h100sxm", ""}) {
+        KernelOptions oc = TL.opt ? *TL.opt : KernelOptions{};
+        oc.moe_tc = -1;
+        oc.tuning = *table ? gemm_tuning_named(table) : -1;
+        Launch Lc = TL;
+        Lc.opt = &oc;
+        const int gc = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_c,
+                                   I, &msc, Lc);
+        moe_down(d_act_c, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y_c, H, false, &msc, Lc, nullptr, gc);
+        expect_bits(std::string("moe R=37 pass, the experts' default of table ") + (*table ? table : "none") + " " +
+                        label,
+                    down(d_y_c, size_t(R) * H), got_y_grp);
+      }
       cudaFree(d_act_c);
       cudaFree(d_y_c);
       // A wide round (Launch::round_rows, 17..64 rows: lookup's `wide` rounds) takes a round's kernels and float32

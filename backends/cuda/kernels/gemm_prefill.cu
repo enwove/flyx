@@ -475,9 +475,9 @@ void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, c
 // k-tiles in flight, streams its weights at up to 1.4 TB/s of the RTX PRO
 // 6000's 1.8 (cuda_bench tcg; 12B's MLP down projection, K 15360, at 24 rows:
 // 97 us, against 291 in 3's tiles and 179 in 4's): tc_auto_config's rule for a
-// short pass of bf16 weights, and 7 a bf16 experts' pass (moe_bf16_pass).  4:
-// 64 x 128 in 4 stages, what 7 runs as where K % 64 != 0 (an experts' pass of
-// such widths).
+// short pass of bf16 weights, and 7 a bf16 experts' pass where the GPU's table
+// says moe_bf16_k64 (moe_bf16_pass; else 0).  4: 64 x 128 in 4 stages, what 7
+// runs as where K % 64 != 0 (an experts' pass of such widths).
 namespace {
 // Those configurations by number (kTcConfigs), each one's kernel: WN x WM warps of 64 x (BN / WN) (a block tile of
 // 64 WM x BN), ST stages, k-tiles of BK.  k32: where k-tiles of 64 cannot be (NVFP4 weights, K % 64 != 0), the
@@ -559,9 +559,11 @@ bool moe_bf16_pass_takes(int K) { return K > 0 && K % 32 == 0; }
 
 void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int K, const MoeScratch& sc, int max_tiles,
                    int top_k, float* out, int ld_out, const Launch& L) {
-  // By default 64 x 128 in k-tiles of 64 (RTX PRO 6000, 26B-A4B's experts in passes of 100 to 4096 rows: within 2%
-  // of the best configuration at every count, 35-40% under the k-tiles of 32 at 100 rows, 20-30% at 4096).
-  const int cfg = opts(L).moe_tc < 0 ? 7 : opts(L).moe_tc;
+  // By default 64 x 128 tiles in k-tiles of 64 (7) where the GPU's table says moe_bf16_k64, else in 2 stages of 32
+  // (0).  26B-A4B's experts in passes of 100 to 8192 rows (cuda_bench moe_prefill bf16, gate|up and down), 7 in 0's
+  // time: 0.65-0.83 on the RTX PRO 6000 and 0.74-0.81 on the L40S, whose tables say it; on the H100 SXM 0.92-0.97 up
+  // to 1024 rows but 1.02-1.04 from 2048, so not a default.
+  const int cfg = opts(L).moe_tc >= 0 ? opts(L).moe_tc : gemm_tuning_moe_bf16_k64(opts(L).tuning) ? 7 : 0;
   if (std::find(std::begin(kMoeBf16PassConfigs), std::end(kMoeBf16PassConfigs), cfg) == std::end(kMoeBf16PassConfigs))
     throw std::invalid_argument("moe_bf16_pass: configuration " + std::to_string(cfg) +
                                 " is not one of kMoeBf16PassConfigs (64-row block tiles)");
