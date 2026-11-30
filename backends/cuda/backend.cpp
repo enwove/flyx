@@ -672,6 +672,9 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions&, const BackendOptions&) -> std::string { return ""; }},
       kernel_flag_opt("moe_mmq", &KernelOptions::moe_mmq),
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
+      kernel_flag_opt("moe_stage_once", &KernelOptions::moe_stage_once),
+      kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
+      kernel_flag_opt("moe_w4a4_fast", &KernelOptions::moe_w4a4_fast),
       {"warm",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->kernels.warm, err)) return false;

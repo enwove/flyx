@@ -37,12 +37,13 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_inkling2_sublayer_fusion;
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
+    if (std::strcmp(argv[2], "moe_prompt_fast") == 0) filtered_test = test_moe_prompt_fast;
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
   }
   if (argc != 1 && !filtered_test) {
     std::fprintf(stderr,
-                 "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
+                 "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up]\n");
     return 2;
   }
@@ -231,6 +232,7 @@ int main(int argc, char** argv) {
   test_rel_attention();
   test_inkling2_rel_strata();
   test_inkling2_moe();
+  test_moe_prompt_fast();
   test_moe_separate_gate_up();
   test_hybrid_gate_up();
   test_dspark();
