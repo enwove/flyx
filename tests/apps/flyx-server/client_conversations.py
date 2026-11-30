@@ -119,7 +119,7 @@ def check(url):
         with ThreadPoolExecutor(max_workers=2) as pool:
             for first, second, expected in (
                 (*main, 200), (*agent, 200), (main[0], agent[0], 200), (agent[0], agent[0], 409),
-                (main[0], unknown, 409), (unknown, unknown, 409),
+                (main[0], unknown, 409), (unknown, main[0], 409), (unknown, unknown, 409),
             ):
                 (first_status, _), (second_status, _), queued = queued_pair(
                     client, pool, blocker, lambda: chat(first, "Hello"), lambda: chat(second, "Hello"))
@@ -132,6 +132,8 @@ def check(url):
                     client, pool, blocker, lambda: keyed(pair[0]), lambda: keyed(pair[1]))
                 if (first_status, second_status) != (expected, 200):
                     failures.append(("prompt_cache_key", pair, first_status, second_status))
+                elif expected == 200:
+                    assert queued == 2, queued
 
         # A live Messages stream superseded by a replacement for the same conversation ends cleanly
         # with message_stop (no SSE error event, which would trigger SDK retries).

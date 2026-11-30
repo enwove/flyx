@@ -442,7 +442,7 @@ To load Inkling and discover its DSpark and vision projector companions, post `{
 | Context length exceeded | `400` before stream starts: OpenAI `context_length_exceeded` (`"This model's maximum context length is ..."`), Anthropic `"prompt is too long: N tokens > M maximum"`. If queued > 10 s on a streamed request, delivered as an in-stream error event. |
 | Unsupported modality / tool format | `400` for remote image or document URLs, images sent when no vision encoder (`--mmproj`) is loaded, audio/video inputs, documents the server cannot read ([document input](#document-input)), or `tools` on a model whose template has no supported tool-call format. Request fields not listed above (`logprobs`, `logit_bias`, `repetition_penalty`, `min_p`, the legacy `functions`, ...) are ignored. |
 | Auth failure | `401` (invalid/missing API key); `403` (remote client accessing local-only management endpoint without API key). |
-| Request superseded (same conversation retry) | Running request cancelled (`cancel_reason: "superseded"`). A legacy `/v1/completions` prompt never supersedes another request, nor is it superseded: raw text carries no conversation, so two clients sending the same or overlapping prompts each get their own reply. A request that names its session replaces a running one only when both name the same session, so clients sharing one text keep their own replies ([Session affinity](#session-affinity)). Anthropic queued/non-streaming returns `409` (`conflict_error`, `x-should-retry: false`); OpenAI Responses returns `status: "incomplete"` / `response.incomplete`. |
+| Request superseded (same conversation retry) | Running request cancelled (`cancel_reason: "superseded"`). A legacy `/v1/completions` prompt never supersedes another request, nor is it superseded: raw text carries no conversation, so two clients sending the same or overlapping prompts each get their own reply. When both requests carry a conversation id, different ids never replace each other: on `/v1/chat/completions` the id is the session key ([Session affinity](#session-affinity)), on `/v1/messages` `x-claude-code-session-id` with `x-claude-code-agent-id`, on `/v1/responses` the `thread-id` header. Equal ids, or a request without one, are compared by their messages. Anthropic queued/non-streaming returns `409` (`conflict_error`, `x-should-retry: false`); OpenAI Responses returns `status: "incomplete"` / `response.incomplete`. |
 | Client isolation headers | Claude Code session/subagent headers and Codex `thread-id` headers isolate independent threads even with identical prompt histories. |
 | Session affinity headers | A request naming its session (`x-flyx-session-id`, `x-session-id`, `x-claude-code-session-id`, `x-codex-session-id`, `x-conversation-id`, `thread-id`, then the body's `prompt_cache_key`) prefers the resident slot and checkpoints its session last used, and never takes or waits for another session's slot because their prompts match. See [Session affinity](#session-affinity). |
 | Default sampling | Each field inherits the CLI override, the model's mode-aware recommendation, verified checkpoint profile, flat file metadata, then a truncated fallback. Explicit request fields take priority. See [Sampling defaults](#sampling-defaults). |
@@ -485,10 +485,14 @@ With a key, slot selection works as follows:
 
 Parked checkpoints are found by their tokens, and the snapshot cache keeps one snapshot per token prefix. A session's
 own parked checkpoint is therefore the one that holds the most of its prompt. A request without a key chooses exactly
-as before, whatever keys the slots hold. Replacing a running request follows the conversation identity too: two
-requests are the same conversation when they name the same session (`x-flyx-session-id`, Claude Code's session and
-agent headers, Codex `thread-id`, or the body's `prompt_cache_key` when no header names one). A request that names
-nothing is matched by its messages, as before.
+as before, whatever keys the slots hold.
+
+On `/v1/chat/completions` the key is also the conversation identity a new request is compared by before it replaces a
+running one: two chat requests with different keys, from any of the sources above, never replace each other. On the
+other endpoints the key affects placement only. `/v1/messages` reads its identity from `x-claude-code-session-id` with
+`x-claude-code-agent-id`, and `/v1/responses` from the `thread-id` header, so two Messages requests that differ only in
+`x-flyx-session-id` and send the same messages still replace each other. Ids decide only when both requests carry one:
+equal ids, or a request without one, are compared by their messages.
 
 ### Sampling defaults
 
