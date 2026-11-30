@@ -589,6 +589,9 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("stage_ahead", &KernelOptions::stage_ahead),
       flag_opt("stage_dma", &BackendOptions::stage_dma),
       flag_opt("strata_compact", &BackendOptions::strata_compact),
+      flag_opt("copy_calendar", &BackendOptions::copy_calendar),
+      whole_opt("copy_lead", &BackendOptions::copy_lead),
+      whole_opt("copy_dma_us", &BackendOptions::copy_dma_us),
       {"strata_copy_slots",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->strata_copy_slots, err)) return false;
@@ -883,6 +886,11 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
+    if (opts) {  // the core's CPU ledger (ABI 65): what the CPU pools take, and the machine's CPU
+      resolved.cpu_cap = opts->cpu_cap;
+      resolved.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
+      resolved.cpu_quota_milli = opts->cpu_quota_milli;
+    }
     std::string nvfp4_decode, expert_path;
     resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);
     resolve_expert_path(*desc, &resolved, &expert_path);
@@ -982,7 +990,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     CK(cudaSetDevice(0));
     CK(cudaFree(nullptr));  // the context, here rather than in the first upload
     if (m->opt.ddr_probe || (m->opt.expert_hybrid && m->opt.expert_hybrid_share == -3))
-      m->ddr = machine_ddr_envelope(m->verbose);
+      m->ddr = machine_ddr_envelope(m->opt, m->verbose);
     t[1] = load_clock();
     bind(m.get(), *desc, &load_times);
     t[2] = load_clock();

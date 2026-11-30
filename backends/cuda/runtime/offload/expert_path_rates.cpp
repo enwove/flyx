@@ -16,7 +16,6 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
-#include "backends/cuda/runtime/offload/cpu_budget.h"
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -125,13 +124,25 @@ double measure_exact(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
   return s > 0 ? double(rows * row) / s / 1e9 : 0;
 }
 
+}  // namespace
+
+int hybrid_pool_threads(const BackendOptions& o) {
+  return std::clamp(cpu_pool_threads(o.cpu_cap) - 1, 1, HybridPool::kDefaultMaxThreads);
+}
+
+size_t row_pool_threads(const BackendOptions& o) {
+  const size_t n = RowPool::default_threads();
+  return o.cpu_cap && o.cpu_quota_milli > 0 ? std::min(n, size_t(cpu_pool_threads(o.cpu_cap))) : n;
+}
+
+namespace {
+
 int cpu_path_threads(const BackendOptions& o) {
   if (o.expert_threads) return std::max(1, o.expert_threads);
-  return o.expert_cpu_pool ? cold_pool_default_threads() : int(RowPool::default_threads());
+  return o.expert_cpu_pool ? cpu_pool_threads(o.cpu_cap) : int(row_pool_threads(o));
 }
 int hybrid_threads(const BackendOptions& o) {
-  return o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, 64)
-                                     : pool_threads(cpu_budget(), HybridPool::kDefaultMaxThreads);
+  return o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, 64) : hybrid_pool_threads(o);
 }
 CpuIsa hybrid_isa(const BackendOptions& o) {
   const CpuIsa widest = cpu_gate_up_isa();
@@ -154,7 +165,7 @@ std::string path_machine(const BackendOptions& o) {
   std::snprintf(part, sizeof(part), "|%04x:%02x:%02x|%d|", unsigned(p.pciDomainID), unsigned(p.pciBusID),
                 unsigned(p.pciDeviceID), driver);
   s += part;
-  s += cpu_brand();
+  s += o.cpu_brand;
   // Every choice's rates are measured together, so the order and the rounds pick among them and stay out of the key.
   std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", cpu_path_threads(o), hybrid_threads(o), o.expert_simd,
                 int(o.expert_cpu_kernels), int(hybrid_isa(o)));

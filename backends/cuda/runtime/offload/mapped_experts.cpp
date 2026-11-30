@@ -2,7 +2,6 @@
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 
 #include "backends/cuda/regions/layers.h"
-#include "backends/cuda/runtime/offload/cpu_budget.h"
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
 
@@ -781,7 +780,7 @@ const char* hybrid_type_name(int dtype);
 
 // What a take table measured on this machine depends on: the GPU (its UUID), the PCI slot it is in and its driver, the
 // CPU and the workers and instruction set it runs, and how long a round waits for them.
-std::string hybrid_machine(int threads, CpuIsa isa, int wait_us) {
+std::string hybrid_machine(int threads, CpuIsa isa, int wait_us, const std::string& brand) {
   int device = 0, driver = 0;
   cudaDeviceProp p{};
   if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&p, device) != cudaSuccess) return "";
@@ -795,7 +794,7 @@ std::string hybrid_machine(int threads, CpuIsa isa, int wait_us) {
   std::snprintf(part, sizeof(part), "|%04x:%02x:%02x|%d|", unsigned(p.pciDomainID), unsigned(p.pciBusID),
                 unsigned(p.pciDeviceID), driver);
   s += part;
-  s += cpu_brand();
+  s += brand;
   std::snprintf(part, sizeof(part), "|%d|%d|%d", threads, int(isa), wait_us);
   return s + part;
 }
@@ -807,7 +806,8 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   const CpuIsa widest = cpu_gate_up_isa();
   const CpuIsa isa =
       o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
-  hybrid_ = std::make_unique<HybridPool>(o.expert_hybrid_threads, isa);
+  hybrid_ = std::make_unique<HybridPool>(o.expert_hybrid_threads > 0 ? o.expert_hybrid_threads
+                                                                     : hybrid_pool_threads(o), isa);
   const MappedExpertPair* widest_layer = nullptr;
   {
     std::unique_lock pages(pages_mu_);
@@ -992,7 +992,8 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
     first_layer.push_back(&layer);
   }
   const auto folder = hybrid_cache_folder(o.expert_hybrid_cache);
-  const uint64_t key = hybrid_cache_key(hybrid_machine(hybrid_->threads(), isa, o.expert_hybrid_wait_us), shapes);
+  const uint64_t key =
+      hybrid_cache_key(hybrid_machine(hybrid_->threads(), isa, o.expert_hybrid_wait_us, o.cpu_brand), shapes);
   const auto file = folder.empty() ? folder : hybrid_cache_file(folder, key);
   std::vector<HybridTakeEntry> cached;
   bool hit = !folder.empty() && load_hybrid_takes(file, key, &cached) && cached.size() == shapes.size();

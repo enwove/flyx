@@ -65,12 +65,12 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   const auto& shape = plan.cold;
   const size_t threads = m->opt.expert_threads ? std::min<size_t>(size_t(m->opt.expert_threads),
                                                                   std::max(1u, std::thread::hardware_concurrency()))
-                                               : RowPool::default_threads();
+                                               : row_pool_threads(m->opt);
   auto w = std::make_unique<ColdWorkspace>(threads, stats_);
   if (m->opt.expert_cpu_pool) {
-    const int n = m->opt.expert_threads ? m->opt.expert_threads : cold_pool_default_threads();
+    const int n = m->opt.expert_threads ? m->opt.expert_threads : cpu_pool_threads(m->opt.cpu_cap);
     const auto started = std::chrono::steady_clock::now();
-    w->cold_pool = std::make_unique<ColdPool>(n, m->opt.expert_cpu_spin_us);
+    w->cold_pool = std::make_unique<ColdPool>(n, m->opt.expert_cpu_spin_us, m->opt.cpu_cap);
     stats_.pool_start_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     if (m->verbose)
       std::fprintf(stderr, "flyx-cuda: CPU cold experts on %d threads (expert_cpu_pool, spin %d us)\n",

@@ -7,7 +7,7 @@
 #include <iterator>
 #include <thread>
 
-#include "backends/cuda/runtime/offload/cpu_budget.h"
+#include "backends/cuda/runtime/offload/cold_pool.h"
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -29,7 +29,8 @@ void relax() {
 }  // namespace
 
 HybridPool::HybridPool(int threads, CpuIsa isa) : isa_(isa) {
-  const int n = threads > 0 ? std::min(threads, 64) : pool_threads(cpu_budget(), kDefaultMaxThreads);
+  const int n =
+      threads > 0 ? std::min(threads, 64) : std::clamp(cpu_pool_threads(nullptr) - 1, 1, kDefaultMaxThreads);
   for (int i = 0; i < n; ++i) workers_.emplace_back([this, i] {
     uint64_t seen = 0;  // a helper's: the last visit it woke for
     while (!stop_.load(std::memory_order_relaxed)) {

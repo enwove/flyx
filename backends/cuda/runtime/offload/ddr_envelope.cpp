@@ -13,7 +13,7 @@
 #include <thread>
 
 #include "backends/cuda/backend.h"
-#include "backends/cuda/runtime/offload/cpu_budget.h"
+#include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 
 namespace flyx::cuda {
@@ -218,7 +218,7 @@ void save(const std::filesystem::path& file, uint64_t key, const DdrEnvelope& en
 }
 }  // namespace
 
-DdrEnvelope machine_ddr_envelope(bool verbose) {
+DdrEnvelope machine_ddr_envelope(const BackendOptions& o, bool verbose) {
   try {
     const auto start = Clock::now();
     int device, driver;
@@ -226,14 +226,17 @@ DdrEnvelope machine_ddr_envelope(bool verbose) {
     CK(cudaGetDevice(&device));
     CK(cudaGetDeviceProperties(&p, device));
     CK(cudaDriverGetVersion(&driver));
-    const auto b = cpu_budget();
-    const int n = std::max(1, std::min(b.cores ? b.cores : b.logical, b.quota >= 1 ? int(b.quota) : b.logical));
+    // The CPU as the core's ledger gives it (BackendOptions::cpu_brand, cpu_quota_milli; core/resources): the
+    // physical cores of this process's affinity within its quota, rounded down.
+    const int cores = cpu_pool_threads(nullptr), logical = int(std::max(1u, std::thread::hardware_concurrency()));
+    const double quota = o.cpu_quota_milli > 0 ? o.cpu_quota_milli / 1000.0 : 0.0;
+    const int n = std::max(1, std::min(cores, quota >= 1 ? int(quota) : logical));
     const auto counts = thread_counts(n);
     std::ostringstream machine;
     machine.imbue(std::locale::classic());
     machine.write(p.uuid.bytes, sizeof(p.uuid.bytes));
     machine << p.pciDomainID << '/' << p.pciBusID << '/' << p.pciDeviceID << '|' << driver << '|'
-            << profile_link(p) << '|' << cpu_brand() << '|' << n << '|' << b.logical << '|' << b.quota;
+            << profile_link(p) << '|' << o.cpu_brand << '|' << n << '|' << logical << '|' << quota;
     const auto id = machine.str();
     const uint64_t key = fingerprint_bytes(kFingerprintSeed, id.data(), id.size());
     const auto profiles = expert_profile_folder("auto");

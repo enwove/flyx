@@ -45,8 +45,12 @@
 #include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/resources/core_ledger.h"
 
 namespace {
+
+// A request body this large holds a core of the ledger while it is handled (set_pre_routing_handler below).
+constexpr uint64_t kLeasedBody = uint64_t(64) << 10;
 
 volatile std::sig_atomic_t g_stop_signal = 0;
 
@@ -589,10 +593,19 @@ int run(int argc, char** argv) {
   });
   http.set_read_timeout(flyx::apps::kHttpReadTimeoutSec, 0);
   http.set_write_timeout(flyx::apps::kHttpTimeoutSec, 0);
+  // A request with a large body (a document, a long prompt: 64 KiB or more) keeps its handler's thread busy reading,
+  // parsing and tokenizing it: the thread holds a core of the process's ledger from routing to its response
+  // (core/resources/core_ledger.h), so under a CPU quota the backend's CPU pools give one up meanwhile.  A streamed
+  // reply's chunks are written after it is given back.
+  static thread_local flyx::resources::CoreLedger::Lease request_core;
   http.set_pre_routing_handler([&srv](const httplib::Request& req, httplib::Response& res) {
+    request_core.release();
+    if (req.get_header_value_u64("Content-Length") >= kLeasedBody)
+      request_core = flyx::resources::CoreLedger::process().lease();
     return admit_browser_request(srv, req, res) ? httplib::Server::HandlerResponse::Unhandled
                                                 : httplib::Server::HandlerResponse::Handled;
   });
+  http.set_post_routing_handler([](const httplib::Request&, httplib::Response&) { request_core.release(); });
   add_base_routes(http, models, args.dashboard_dir);
   add_openai_chat_routes(http, &srv);
   add_anthropic_messages_routes(http, &srv);

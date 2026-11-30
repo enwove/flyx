@@ -127,7 +127,8 @@ class HybridTuner {
 
 class HybridPool {
  public:
-  // threads: workers (0: pool_threads of this process's cpu_budget, at most kDefaultMaxThreads); isa: the widest
+  // threads: workers (0: the physical cores but one, at most kDefaultMaxThreads; the engine passes its ledger's:
+  // hybrid_pool_threads); isa: the widest
   // instruction set to use.
   HybridPool(int threads, CpuIsa isa);
   ~HybridPool();

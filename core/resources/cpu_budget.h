@@ -2,15 +2,15 @@
 // The CPUs a process may give worker threads: the hardware threads of its affinity, the physical cores among them, and
 // a quota the system sets on its CPU time (Linux: the cgroup cpu.max along the process's own cgroup and its parents,
 // systemd's CPUQuota= and a container's limit alike; Windows: a job's hard CPU rate cap).  Workers past a quota are
-// throttled together, mid-visit; workers on a core's second thread share its arithmetic.  Plain C++, no CUDA: the
-// CPU-only tests cover it on both systems.
+// throttled together, mid-visit; workers on a core's second thread share its arithmetic.  Plain C++: the core's
+// ledger (core_ledger.h) reads it and gives the backend its pools' threads; tests/core/resources/cpu_budget_test.cpp.
 #pragma once
 
 #include <string>
 #include <utility>
 #include <vector>
 
-namespace flyx::cuda {
+namespace flyx::resources {
 
 struct CpuBudget {
   int logical = 1;   // hardware threads in the process's affinity
@@ -45,4 +45,4 @@ int unique_cores(std::vector<std::pair<int, int>> package_core);
 // the system's processors) as CPUs, for a system of `processors`.
 double job_rate_cpus(unsigned rate, int processors);
 
-}  // namespace flyx::cuda
+}  // namespace flyx::resources

@@ -265,11 +265,14 @@ if(NOT MSVC)
   target_compile_options(cpu_gate_up_test PRIVATE -ffp-contract=off)
 endif()
 flyx_register_test(cpu_gate_up_bits cpu_gate_up_test)
-flyx_add_unit_test(cpu_budget_test backends/cuda/cpu_budget_test.cpp)
-target_sources(cpu_budget_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp
-                                       ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_cache.cpp
-                                       ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
+flyx_add_unit_test(cpu_budget_test core/resources/cpu_budget_test.cpp)
 flyx_register_test(cpu_budget cpu_budget_test)
+flyx_add_unit_test(core_ledger_test core/resources/core_ledger_test.cpp)
+flyx_register_test(core_ledger core_ledger_test)
+flyx_add_unit_test(hybrid_cache_test backends/cuda/hybrid_cache_test.cpp)
+target_sources(hybrid_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_cache.cpp
+                                         ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
+flyx_register_test(hybrid_cache hybrid_cache_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
@@ -315,6 +318,8 @@ target_include_directories(window_ring_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_
 add_executable(strata_profile_test backends/cuda/strata_profile_test.cpp
                ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/strata_profile.cpp)
 target_include_directories(strata_profile_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
+add_executable(copy_calendar_test backends/cuda/copy_calendar_test.cpp)
+target_include_directories(copy_calendar_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(response_store_test apps/flyx-server/response_store_test.cpp)
 target_include_directories(response_store_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(response_store_test PRIVATE Threads::Threads)
@@ -505,6 +510,7 @@ add_test(NAME strata_snapshot COMMAND strata_snapshot_test)
 flyx_register_test(draft_ring draft_ring_test)
 flyx_register_test(window_ring window_ring_test)
 flyx_register_test(strata_profile strata_profile_test)
+flyx_register_test(copy_calendar copy_calendar_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
 set_tests_properties(parked_edit PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME response_store COMMAND response_store_test)
@@ -742,7 +748,7 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_hybrid.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp)
   if(MSVC)

@@ -84,31 +84,16 @@ int physical_cores() {
 }
 }  // namespace
 
-int cold_quota_cpus(const char* cpu_max) {
-  long long quota = 0, period = 0;
-  if (!cpu_max || std::sscanf(cpu_max, "%lld %lld", &quota, &period) != 2 || quota <= 0 || period <= 0) return 0;
-  return int(std::max(1LL, quota / period));
+int cpu_pool_threads(const volatile int32_t* cap) {
+  return std::clamp(cap ? int(*cap) : physical_cores(), 1, 64);
 }
 
-int cold_pool_default_threads() {
-  int n = physical_cores();
-#if defined(__linux__)
-  int quota = cold_quota_cpus(first_line("/sys/fs/cgroup/cpu.max").c_str());
-  if (!quota) {  // cgroup v1: the quota and the period in two files (-1: none)
-    const std::string v1 = first_line("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") + " " +
-                           first_line("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
-    quota = cold_quota_cpus(v1.c_str());
-  }
-  if (quota > 0) n = std::min(n, quota);
-#endif
-  return std::clamp(n, 1, 64);
-}
-
-ColdPool::ColdPool(int threads, int spin_us) : spin_us_(std::max(0, spin_us)) {
+ColdPool::ColdPool(int threads, int spin_us, const volatile int32_t* cap)
+    : spin_us_(std::max(0, spin_us)), cap_(cap) {
   const int n = std::clamp(threads, 1, 64);
   workers_.reserve(size_t(n - 1));
   try {
-    for (int i = 1; i < n; ++i) workers_.emplace_back([this] { worker(); });
+    for (int i = 1; i < n; ++i) workers_.emplace_back([this, i] { worker(i); });
   } catch (...) {
     stop_.store(true);
     epoch_.fetch_add(1);
@@ -142,13 +127,21 @@ void ColdPool::drain(uint32_t epoch) {
   }
 }
 
-void ColdPool::worker() {
+void ColdPool::worker(int index) {
   uint32_t seen = epoch_.load(std::memory_order_acquire);
   auto awake = std::chrono::steady_clock::now();
   for (;;) {
+    // Past the ledger's threads: no claim, no spin, a look at the cap a millisecond (no batch wakes it).
+    while (parked(index)) {
+      if (stop_.load(std::memory_order_relaxed)) return;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      seen = epoch_.load(std::memory_order_acquire);
+      awake = std::chrono::steady_clock::now() - std::chrono::microseconds(spin_us_);
+    }
     uint32_t spins = 0;
     while (epoch_.load(std::memory_order_acquire) == seen) {
       if (stop_.load(std::memory_order_relaxed)) return;
+      if (parked(index)) break;
       relax();
       if ((++spins & 63u) || std::chrono::steady_clock::now() - awake < std::chrono::microseconds(spin_us_)) continue;
       // Past the spin window: sleep until the next batch.  seq_cst against run(): it sees this sleeper, or this
@@ -158,6 +151,7 @@ void ColdPool::worker() {
       sleepers_.fetch_sub(1, std::memory_order_relaxed);
     }
     if (stop_.load(std::memory_order_acquire)) return;
+    if (parked(index)) continue;
     seen = epoch_.load(std::memory_order_acquire);
     drain(seen);
     awake = std::chrono::steady_clock::now();

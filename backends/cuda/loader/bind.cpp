@@ -1740,6 +1740,11 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   std::string err;
   if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return -1;
   if (!apply_weight_caps(opts, &bo)) return fail("GPU residency cap exceeds INT_MAX");
+  if (opts) {  // the core's CPU ledger (ABI 65), as open_model takes it: the rates' machine key and threads
+    bo.cpu_cap = opts->cpu_cap;
+    bo.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
+    bo.cpu_quota_milli = opts->cpu_quota_milli;
+  }
   resolve_nvfp4_decode(*desc, &bo);  // the load's own choices (expert_path.h): the same options, rates and path
   resolve_expert_path(*desc, &bo);
 

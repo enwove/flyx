@@ -6,6 +6,7 @@
 // and an idle engine costs no CPU.  Which worker computes a task never changes its result (cold_visit).
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <exception>
@@ -16,18 +17,18 @@
 
 namespace flyx::cuda {
 
-// "quota period" as cgroup v2's cpu.max writes it: the CPUs it gives, rounded down and at least one; 0 for "max ..."
-// or anything else.
-int cold_quota_cpus(const char* cpu_max);
-// The default number of threads (the caller included): the physical cores this process may run on (its affinity; two
-// hardware threads of one core count once), within a cgroup's CPU quota on Linux; at least one, at most 64.  Spinning
-// workers past a quota are throttled together, mid-visit, and a core's second hardware thread adds little to these
-// memory-bound dots.
-int cold_pool_default_threads();
+// The threads the backend's CPU pools may keep busy (their submitting thread included), at least one and at most 64:
+// the core's ledger's (BackendOptions::cpu_cap: core/resources/core_ledger.h, the physical cores within a quota, fewer
+// while a document is read beside them) where the engine gave one; else the physical cores of this process's affinity
+// (two hardware threads of one core count once), no quota known.  Spinning workers past a quota are throttled
+// together, mid-visit, and a core's second hardware thread adds little to these memory-bound dots.
+int cpu_pool_threads(const volatile int32_t* cap);
 
 class ColdPool {
  public:
-  ColdPool(int threads, int spin_us);
+  // cap (null: none): the ledger's threads now (cpu_pool_threads); workers past it, the caller counted, take no task
+  // of a batch started while it is lower and sleep instead of spinning.
+  ColdPool(int threads, int spin_us, const volatile int32_t* cap = nullptr);
   ~ColdPool();
   ColdPool(const ColdPool&) = delete;
   ColdPool& operator=(const ColdPool&) = delete;
@@ -38,7 +39,8 @@ class ColdPool {
   static constexpr int kMaxBatch = 0xFFFF;  // tasks a batch claims (run splits more into batches)
 
  private:
-  void worker();
+  void worker(int index);
+  bool parked(int index) const { return cap_ && index >= std::clamp(int(*cap_), 1, 64); }
   void drain(uint32_t epoch);
   void batch(int base, int n, const std::function<void(int)>& fn);
   // One word holds the batch's epoch (bits 32..63), its task count (16..31) and its next unclaimed task (0..15), so a
@@ -51,6 +53,7 @@ class ColdPool {
   int base_ = 0;
   const std::function<void(int)>* fn_ = nullptr;
   const int spin_us_;
+  const volatile int32_t* const cap_;
   std::mutex error_mu_;
   std::exception_ptr error_;
   std::vector<std::thread> workers_;
