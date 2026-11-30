@@ -840,9 +840,9 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       max_share = std::max(max_share, point->cpu_alone / (point->gpu_read + point->cpu_alone) / fraction);
     }
     ceiling = int(std::ceil(255 * std::min(1., max_share)));
-    // At the initial share, estimate the GPU read rate with the corresponding fraction
-    // of the pool active. If even the most eligible layer cannot displace the lost GPU
-    // traffic, start with the spinning arm. Per-token trials can overturn this prior.
+    // Consider the two measured pool sizes bracketing the initial share. Start spinning only
+    // when even the better GPU rate loses more traffic than the most eligible layer can
+    // displace. A gap in the measured curve then cannot prematurely suppress useful work.
     const double initial_share = std::min(128, ceiling) / 255.;
     const double threads = hybrid_->threads() * initial_share;
     double gpu = points.back().gpu_read;
@@ -850,8 +850,7 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       const auto& lo = points[i - 1];
       const auto& hi = points[i];
       if (threads > hi.cpu_threads) continue;
-      const double weight = (threads - lo.cpu_threads) / (hi.cpu_threads - lo.cpu_threads);
-      gpu = lo.gpu_read + weight * (hi.gpu_read - lo.gpu_read);
+      gpu = std::max(lo.gpu_read, hi.gpu_read);
       break;
     }
     spin_first = gpu < points.front().gpu_read * (1 - initial_share * max_gate_fraction);
