@@ -309,8 +309,10 @@ canvas rows run the base linears. flyx does the same:
 * **Backends.** `cpu_ref` adds `scale b (a x)` in float64 (`ops::linear_lora`). The CUDA backend runs each block's
   adapters beside its linears on the rows they read (`lora_down`, then `gemm` on its product, after the linear's own),
   so a round's rows past 16 keep their one-row bits on `k_gemm_skinny_mt`, and a fused region gives the generic one's
-  bits (`test_lora`). Adapters on GGML block weights, on an attention with an output gate, or on an MTP layer are
-  refused.
+  bits (`test_lora`). Adapters on an MTP layer, on an MLP but a plain SwiGLU one (another activation, a norm after
+  down, a layer scalar or a per-layer stage), on an attention with a norm after o or reading another block's K/V, on
+  k and v where v is k's projection, or on an output gate whose adapter rows are laid out otherwise than after q or
+  per head are refused at load.
 * **Numerics.** float32 sums; unmerged, because a bf16 merge `bf16(W + B A)` loses about 70% of the delta.
 
 On GSM8K's 1319 questions with `lora_g_b2h`, plain decoding gives 846 correct answers (bifill-dv's own plain decoding
