@@ -1724,22 +1724,24 @@ void test_moe_gate_up_rules() {
   for (int tuning = -1; tuning < t::kSkuCount; ++tuning) {
     const int tbl_arch = tuning < 0 ? 0 : t::kSkuArch[tuning];
     const bool live = arch > 0 && gemm_tuning_compiled_for(tuning, arch);
-    for (const BlockType& bt : kBlockTypes) {
-      const int di = t::ggml_type_index(bt.dtype);
+    auto check_type = [&](int dtype, const char* name) {
+      const int di = t::ggml_type_index(dtype);
       for (int rows = 1; rows <= 64; ++rows) {
-        const int cfg = moe_gate_up_dp4a(tuning, bt.dtype, rows);
+        const int cfg = moe_gate_up_dp4a(tuning, dtype, rows);
         const int band = rows == 1 ? 0 : 1;
         for (int b = 0; b < t::kArchBucketCount; ++b) {
           if (!runs(b, tbl_arch)) continue;
           if ((di < 0 || cfg < 0 || cfg >= 32 || !(t::kReachMoeDp4a[b][band][di] & (1u << cfg))) && bad++ < 4)
             std::printf("  FAIL table %s, bucket %d, %s, %d rows: moe_dp4a configuration %d not reachable\n",
-                        tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, bt.name, rows, cfg);
+                        tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, name, rows, cfg);
         }
-        if (live && !moe_dp4a_compiled(bt.dtype, cfg, true, rows) && bad++ < 4)
+        if (live && !moe_dp4a_compiled(dtype, cfg, true, rows) && bad++ < 4)
           std::printf("  FAIL table %s, %s, %d rows: moe_dp4a configuration %d not compiled on sm_%d\n",
-                      tuning < 0 ? "defaults" : t::kSkus[tuning].name, bt.name, rows, cfg, arch);
+                      tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, cfg, arch);
       }
-    }
+    };
+    for (const BlockType& bt : kBlockTypes) check_type(bt.dtype, bt.name);
+    check_type(FLYX_DT_GGML_NVFP4, "NVFP4");
   }
   std::printf("  %-4s %-48s\n", bad ? "FAIL" : "ok", "MoE gate|up rules: compiled configurations");
   if (bad) ++g_fail;
@@ -1779,23 +1781,42 @@ void test_moe_dp4a_variants() {
 
   for (int dtype : kMoeDp4aTypes) {
     seed("inkling2_moe_dp4a_weights", dtype);
-    const BlockType& bt = block_type(dtype);
+    const bool nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
+    const char* name = nvfp4 ? "NVFP4" : block_type(dtype).name;
     auto matrix = [&](int cols) {
       ExpertMat w{};
       w.n_experts = E;
       w.N = cols;
       w.rs = scales;
-      w.blk = up_blocks(dtype, random_blocks(bt, size_t(E) * cols * (K / flyx_block_values(dtype))), E * cols);
-      w.blk.q8 = true;
+      if (nvfp4) {
+        const size_t n_q = size_t(E) * cols * (K / 2), n_s = size_t(E) * cols * (K / 16);
+        std::vector<uint8_t> hq(n_q), hs(n_s);
+        for (size_t i = 0; i < n_q; ++i) hq[i] = uint8_t(rng() & 0xFFu);
+        for (size_t i = 0; i < n_s; ++i) hs[i] = uint8_t(rng() & 0xFFu);  // exercises all 256 e4m3 bytes incl. subnormals & 0x7F/0xFF
+        uint8_t* dq = dev<uint8_t>(n_q);
+        uint8_t* ds = dev<uint8_t>(n_s);
+        CK(cudaMemcpy(dq, hq.data(), n_q, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(ds, hs.data(), n_s, cudaMemcpyHostToDevice));
+        w.q = dq;
+        w.s = ds;
+      } else {
+        const BlockType& bt = block_type(dtype);
+        w.blk = up_blocks(dtype, random_blocks(bt, size_t(E) * cols * (K / flyx_block_values(dtype))), E * cols);
+        w.blk.q8 = true;
+      }
       return w;
     };
     const ExpertMat gu = matrix(2 * I), dn = matrix(H);
+    KernelOptions base_opts{};
+    if (nvfp4) base_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+    Launch base_launch = TL;
+    base_launch.opt = &base_opts;
     auto check = [&](const char* op, bool fused_gate_up, int words_per_row, auto run) {
       float* alone = dev<float>(R * words_per_row);
       float* got = dev<float>(R * words_per_row);
       CK(cudaMemset(alone, 0xff, R * words_per_row * sizeof(float)));
-      for (int r = 0; r < R; ++r) run(r, 1, TL, alone + r * words_per_row);
-      KernelOptions options{};
+      for (int r = 0; r < R; ++r) run(r, 1, base_launch, alone + r * words_per_row);
+      KernelOptions options = base_opts;
       Launch launch = TL;
       launch.opt = &options;
       // -1: the rules; then every configuration this build compiles for the type, op and row band (a release build:
@@ -1807,7 +1828,7 @@ void test_moe_dp4a_variants() {
           const size_t words = size_t(rows) * words_per_row;
           CK(cudaMemset(got, 0xff, words * sizeof(float)));
           run(0, rows, launch, got);
-          const std::string label = std::string("MoE ") + bt.name + " " + op + " " + moe_dp4a_name(v) +
+          const std::string label = std::string("MoE ") + name + " " + op + " " + moe_dp4a_name(v) +
                                     " R=" + std::to_string(rows) + " vs default R=1";
           expect_device_bits(label, got, alone, words);
         }
@@ -1839,8 +1860,13 @@ void test_moe_dp4a_variants() {
             });
     }
     for (const ExpertMat& w : {gu, dn}) {
-      CK(cudaFree(const_cast<uint8_t*>(w.blk.data)));
-      CK(cudaFree(const_cast<uint16_t*>(w.blk.scales)));
+      if (nvfp4) {
+        CK(cudaFree(const_cast<uint8_t*>(w.q)));
+        CK(cudaFree(const_cast<uint8_t*>(w.s)));
+      } else {
+        CK(cudaFree(const_cast<uint8_t*>(w.blk.data)));
+        CK(cudaFree(const_cast<uint16_t*>(w.blk.scales)));
+      }
     }
   }
   for (void* p : std::initializer_list<void*>{eidx, weights, scales, x, down_x, sc.pairs, sc.tasks, sc.n_tasks,
