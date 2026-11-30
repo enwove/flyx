@@ -502,6 +502,11 @@ HybridTuner::Stats HybridPool::tune_stats() const {
   s.explore_ns += wide_stats_.explore_ns;
   s.mode_trials += wide_stats_.mode_trials;
   s.mode_moves += wide_stats_.mode_moves;
+  if (wide_stats_.mode_trials) {  // the last mode trial reported: the wide class's where it ran any
+    s.mode_pairs = wide_stats_.mode_pairs;
+    s.mode_effect = wide_stats_.mode_effect;
+    s.mode_t = wide_stats_.mode_t;
+  }
   return s;
 }
 
@@ -740,6 +745,17 @@ void HybridTuner::decide() {
   }
   if (trial_.mode) {  // a mode trial: the other mode where its rounds were surely shorter
     mode_decided_ = true;
+    stats_.mode_pairs = n;
+    stats_.mode_effect = stats_.mode_t = 0;
+    if (n >= kTrialPairs / 2) {
+      double v = 0;
+      const double mean = per_token_ ? per_token_effect(n, &v)
+                                     : trial_.sum / n;
+      if (!per_token_) v = std::max(0.0, (trial_.sum2 - n * mean * mean) / (n - 1));
+      const double se = std::sqrt(v / n);
+      stats_.mode_effect = mean;
+      stats_.mode_t = se > 0 ? mean / se : 0;
+    }
     if (move) {
       whole_ = !whole_;
       ++stats_.mode_moves;

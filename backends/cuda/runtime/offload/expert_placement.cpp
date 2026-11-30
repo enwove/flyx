@@ -286,10 +286,12 @@ void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) 
       const auto t = pool->tune_stats();
       std::fprintf(stderr,
                    "flyx-cuda: hybrid per token: %llu rounds plain (%.3f s), %llu probes from zero, %llu trials, "
-                   "%llu moved, cap %d%%; the trials spent %.3f ms of their budget\n",
+                   "%llu moved, cap %d%%; the trials spent %.3f ms of their budget; mode %s, %llu mode trials, "
+                   "%llu moved, the last %d pairs, the other mode %+.2f%% (t %.1f)\n",
                    (unsigned long long)t.plain_rounds, t.plain_ns * 1e-9, (unsigned long long)t.zero_probes,
                    (unsigned long long)t.trials, (unsigned long long)t.moves, (t.cap * 100 + 127) / 255,
-                   t.explore_ns * 1e-6);
+                   t.explore_ns * 1e-6, t.whole ? "whole pairs" : "gate|up", (unsigned long long)t.mode_trials,
+                   (unsigned long long)t.mode_moves, t.mode_pairs, 100 * t.mode_effect, t.mode_t);
     }
   }
   if (mapped_) mapped_->close(sequence);

@@ -68,6 +68,10 @@ class HybridTuner {
     // The mode (set_modes): whole pairs as the incumbent, and the mode trials and moves.
     int whole = 0;
     uint64_t mode_trials = 0, mode_moves = 0;
+    // The last mode trial: its usable pairs, and the other mode's cost against the incumbent's (per token where the
+    // controller is) with its t statistic (0 where it had too few pairs to judge).
+    int mode_pairs = 0;
+    double mode_effect = 0, mode_t = 0;
   };
   static constexpr uint32_t kSlowNs = 20000;
   static constexpr int kEarlyVisits = 8, kStep = 16, kProbeMinMs = 50, kProbeMaxMs = 2000;
