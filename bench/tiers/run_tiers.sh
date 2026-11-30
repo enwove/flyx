@@ -63,7 +63,9 @@ VRAM_SIZES=(8 12 16 20 24 32)  # GB as sold: the cards to fit (the configuration
 RAM_SIZES=(16 32 48 64)        # GiB of the machine's RAM
 RANK_RAM=32                    # the RAM size (one of RAM_SIZES) the tiers offered for a card are ranked at
 MIN_CTX=32768                  # the fewest tokens of context a tier offered for a card gets
-VRAM_OTHERS=2.5                # GiB of a card the system and other programs hold
+VRAM_OTHERS=2.5                # GiB of a card the system and other programs hold (a desktop: Windows', a browser)
+HEADLESS=1                     # fit also loads each card headless (nothing else holds its memory: <V>hG in fit/)
+PPL_BASIS=                     # models with the same (one tokenizer) are ranked against each other by ppl (--cards)
 MAX_KL=                        # the most KL a recommended tier may have (none: any)
 # card_mib V: nvidia-smi's memory.total of the smallest NVIDIA card of V GB (RTX 5060, 5070, 5070 Ti / 5080, RTX A4500,
 # 4090, 5090); a size not listed is V GiB.
@@ -349,7 +351,7 @@ verify() {
 
 # fit: every tier x drafter x card x RAM size, one load each (a short prompt, --ctx max), kept in OUT/fit/
 fit() {
-  local dir=$OUT/fit t d v r flags reserve kv run_dir total used
+  local dir=$OUT/fit t d v r flags reserve kv run_dir total used others
   rm -rf "$dir"  # an earlier run's loads would mix with this one's under its header
   mkdir -p "$dir"
   header | tee "$dir/header.txt"
@@ -361,10 +363,13 @@ fit() {
     cat "$tier_path" > /dev/null
     for d in "${DRAFTERS[@]}"; do
       flags=$(drafter_flags "$d") || continue
-      for v in "${VRAM_SIZES[@]}"; do
+      for v in "${VRAM_SIZES[@]}" $( [ "$HEADLESS" = 1 ] && printf '%sh ' "${VRAM_SIZES[@]}"); do
         used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)  # MiB, before the load
-        # GB (10^9 bytes, what --vram-reserve takes) of this GPU's free memory beyond what the card leaves flyx
-        reserve=$(awk -v t="$total" -v u="$used" -v m="$(card_mib "$v")" -v o="$VRAM_OTHERS" \
+        # GB (10^9 bytes, what --vram-reserve takes) of this GPU's free memory beyond what the card leaves flyx; a
+        # headless card (<V>h) holds back no desktop
+        others=$VRAM_OTHERS
+        case $v in *h) others=0 ;; esac
+        reserve=$(awk -v t="$total" -v u="$used" -v m="$(card_mib "${v%h}")" -v o="$others" \
           'BEGIN { r = (t - u - (m - o * 1024)) * 1048576 / 1e9; printf "%.2f", r }')
         if awk -v r="$reserve" 'BEGIN { exit !(r < 0) }'; then
           echo "$tier $d ${v}G: larger than this GPU's free memory, skipped" | tee -a "$dir/failures.txt"
@@ -400,7 +405,9 @@ case $PHASE in
       echo
       python3 "$HERE/tiers_table.py" --fit "$OUT" --cards "${VRAM_SIZES[*]}" --ram "${RAM_SIZES[*]}" \
         --rank-ram "$RANK_RAM" --min-ctx "$MIN_CTX" ${MAX_KL:+--max-kl "$MAX_KL"} --choosers "$(choosers)" \
-        --model "$MODEL" --json "$OUT/cards.json" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"
+        --model "$MODEL" --json "$OUT/cards.json" \
+        --ppl-basis "${PPL_BASIS:+$PPL_BASIS:$(cat "${KL_TEXTS[@]}" | sha256sum | cut -c1-12)}" \
+        "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"
     fi ;;
   fit) fit ;;
   pack) pack "$@" ;;

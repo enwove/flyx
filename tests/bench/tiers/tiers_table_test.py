@@ -152,16 +152,25 @@ with tempfile.TemporaryDirectory() as out:
     fit_load(out, 12, 32, "B", "mtp", 102400)
     fit_load(out, 12, 32, "A", "plain", 65536)
     os.makedirs(os.path.join(out, "fit", "8G.32G"))  # measured: nothing loaded
+    # 20 GB: A gets 256K only decoding plainly (MTP 100K), B (higher KL) with MTP: a no-drafter row for A
+    fit_load(out, 20, 32, "A", "plain", own, 2048)
+    fit_load(out, 20, 32, "A", "mtp", 102400, 2048)
+    fit_load(out, 20, 32, "B", "mtp", own, 2048)
+    # 12 GB headless: B's MTP gets all of it
+    fit_load(out, "12h", 32, "B", "mtp", own, 2048)
+    # the 12 GB card's own speeds (run_tiers.sh speed on it): B's MTP 150 tok/s there
+    for w in WORKLOADS:
+        write(os.path.join(out, "speed.12G", "B", f"mtp.{w}.1.err"), report(150.0))
 
     def picks(*extra):
-        code, text, _ = run("--fit", out, "--cards", "8 12 16 24 32", "--ram", "16 32", "--rank-ram", "32",
+        code, text, _ = run("--fit", out, "--cards", "8 12 16 20 24 32", "--ram", "16 32", "--rank-ram", "32",
                             "--model", "M", "--json", os.path.join(out, "cards.json"), *extra,
                             "--choosers", "auto", "A", "B", "--", "plain", "df", "mtp", "auto")
         rows = {}
         for line in text.splitlines():
             f = [x.strip() for x in line.strip("|").split("|")]
-            if len(f) == 8 and f[0].isdigit():
-                rows.setdefault(int(f[0]), []).append(f)
+            if len(f) == 9 and f[0].split()[0].isdigit():
+                rows.setdefault(int(f[0]) if f[0].isdigit() else f[0], []).append(f)
         return code, rows, text
 
     code, rows, text = picks()
@@ -175,13 +184,22 @@ with tempfile.TemporaryDirectory() as out:
     check(rows.get(16, [[]] * 2)[1][4:6] == ["200K", "256K (2K on the GPU) nvfp4"],
           "fit: the context at every RAM size, the ranked one's GPU part", rows.get(16))
     cards = json.load(open(os.path.join(out, "cards.json")))
-    check(cards["model"] == "M" and [p["tier"] for p in cards["cards"]["16"]] == ["A", "B"]
-          and cards["cards"]["16"][1]["ctx"] == {"16": 204800, "32": 262144} and cards["measured"] == [8, 12, 16, 24],
-          "fit: --json, the tiers offered per card and the cards measured", cards)
+    offered = [p for p in cards["cards"]["16"] if p["pick"] != "candidate"]
+    check(cards["model"] == "M" and [p["tier"] for p in offered] == ["A", "B"] and offered[1]["ppl"] == 4.1
+          and offered[1]["ctx"] == {"16": 204800, "32": 262144}
+          and cards["measured"] == ["8", "12", "12h", "16", "20", "24"],
+          "fit: --json, every candidate per card, the ones offered marked, and the cards measured", cards)
+    check([r[1:4] for r in rows.get(20, [])] == [["quality", "A", "mtp"], ["long context", "B", "mtp"],
+                                                  ["no drafter", "A", "plain"]],
+          "fit: a tier of lower KL that gets the model's own context only decoding plainly: a no-drafter row",
+          rows.get(20))
+    check([r[1:4] for r in rows.get("12 headless", [])] == [["both", "B", "mtp"]]
+          and rows.get(12, [[""] * 9])[0][6] == "150.0" and rows.get(24, [[""] * 9])[0][6] == "340.0*",
+          "fit: a headless card's own rows; a real card's own tok/s, else the timing GPU's marked *", text)
     check([r[1:4] for r in rows.get(12, [])] == [["quality", "B", "mtp"], ["long context", "-", "-"]],
           "fit: a dropped drafter and a tier below --min-ctx no candidates; no tier gets 256K", rows.get(12))
-    check("nothing gets 32K" in rows.get(8, [[""] * 8])[0][7], "fit: a card where nothing loads", rows.get(8))
-    check("not measured" in rows.get(32, [[""] * 8])[0][7], "fit: a card larger than the GPU is not measured",
+    check("nothing gets 32K" in rows.get(8, [[""] * 9])[0][7], "fit: a card where nothing loads", rows.get(8))
+    check("not measured" in rows.get(32, [[""] * 9])[0][7], "fit: a card larger than the GPU is not measured",
           rows.get(32))
     check("| 16 | A | df | no | 89K (2K) nvfp4 |" in text and "| 12 | A | df | no | 256K (256K) dropped |" in text
           and "| 16 | A | auto (chooser) |" in text and "| 16 | A | plain (plain decoding) |" in text,
@@ -248,9 +266,21 @@ with tempfile.TemporaryDirectory() as out:
     for name, m in (("big.json", big), ("small.json", small)):
         write(os.path.join(out, name), json.dumps(m))
     code, text, _ = run("--cards", os.path.join(out, "big.json"), os.path.join(out, "small.json"))
-    check(code == 0 and "| 8 | both | Small | Q4 | df | 256K | 256K | 150.0 | 0.02 |" in text
-          and "| 12 | quality | Big | IQ2 | df | 39K | 64K | 99.0 | 0.1 |" in text
+    check(code == 0 and "| 8 | both | Small | Q4 | df | 256K | 256K | 150.0 | 0.02 | - |" in text
+          and "| 12 | quality | Big | IQ2 | df | 39K | 64K | 99.0 | 0.1 | - |" in text
           and "| 12 | long context | Small | Q8 | df |" in text and "| 16 | both | Big | IQ3 | mtp |" in text,
           "--cards: the first model's tier, the next model's where the first offers none", text)
+    # one ppl basis: ranked across models by ppl (Small's Q8 beats Big's IQ2 on 12 GB)
+    for m, ppl in ((big, {"IQ2": 4.4, "IQ3": 4.2}), (small, {"Q4": 4.6, "Q8": 4.3})):
+        m["ppl_basis"], m["rank_ram"] = "qwen:abc", "32"
+        for ps in m["cards"].values():
+            for p in ps:
+                p["ppl"] = ppl[p["tier"]]
+    for name, m in (("big.json", big), ("small.json", small)):
+        write(os.path.join(out, name), json.dumps(m))
+    code, text, _ = run("--cards", os.path.join(out, "big.json"), os.path.join(out, "small.json"))
+    check(code == 0 and "| 12 | both | Small | Q8 | df |" in text and "| 16 | both | Big | IQ3 | mtp |" in text
+          and "Ranked across models by ppl" in text,
+          "--cards: one ppl basis ranks the models' tiers by ppl", text)
 
 sys.exit(finish("tiers_table_test"))

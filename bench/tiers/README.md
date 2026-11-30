@@ -104,7 +104,9 @@ would load on each card of `VRAM_SIZES` (GB as sold; default 8, 12, 16, 20, 24, 
 
 - the card: the GPU with `--vram-reserve` holding back all but the memory of the smallest card of that size
   (`card_mib`: an RTX 5070 Ti's 16,303 MiB for 16 GB), less `VRAM_OTHERS` (2.5 GiB, what Windows' desktop and other
-  programs hold of a card). On a real card of that size it holds back `VRAM_OTHERS` alone;
+  programs hold of a card). On a real card of that size it holds back `VRAM_OTHERS` alone. With `HEADLESS=1` (the
+  default) each card is loaded a second time holding back nothing (a Linux machine or a card no display uses: the
+  `<V>hG` directories, "headless" rows);
 - the machine: half its RAM for flyx's K/V (`--kv-ram`), the other half for other programs;
 - the load: `flyx run --ctx max` with a short prompt. Its log says the context flyx gave the model, how much of it
   is on the GPU, and whether flyx kept the drafter with 4-bit layers or dropped it to fit.
@@ -119,7 +121,10 @@ load on each real card. `table` then offers two tiers per card, ranked at `RANK_
 tier costs is context, and which matters is the user's to choose:
 
 - **quality:** the lowest KL of the tiers that get `MIN_CTX` tokens (32,768, below which flyx itself warns);
-- **long context:** the lowest KL of the tiers that get the model's own context (one row when it is the same tier).
+- **long context:** the lowest KL of the tiers that get the model's own context (one row when it is the same tier);
+- **no drafter:** a tier of lower KL than the long-context one that gets the model's own context only decoding plainly
+  (`--drafter none`), where its drafters cost context: the user trades speed (about a third of the drafters' on
+  Qwen3.8-27B) for quality at full context.
 
 A tier's drafter is the one with the longest context on that card, then the fastest: the drafters differ by a few
 percent in speed, while one that does not fit costs context. Plain decoding, a chooser (`auto`: a packed file records
@@ -127,24 +132,32 @@ no chooser), a drafter whose text differed from plain decoding and one flyx drop
 with 4-bit layers is. `MAX_KL` in the configuration leaves out tiers above it. A second table gives every load's
 context at each RAM size, and `$OUT/cards.json` the tiers offered.
 
-A card where no tier gets `MIN_CTX` needs a smaller model: give it a configuration of its own (`MODEL` names it), run
-the same phases for it, and merge the models' tiers into one card table, the model to prefer first:
+A card where no tier gets `MIN_CTX` needs a smaller model: give it a configuration of its own (`MODEL` names it;
+`models/qwen35-9b.sh` and `models/qwen35-4b.sh` serve the cards too small for Qwen3.8-27B), run the same phases for it,
+and merge the models' tiers into one card table, the model to prefer first:
 
 ```
-python3 bench/tiers/tiers_table.py --cards out-27b/cards.json out-9b/cards.json
+python3 bench/tiers/tiers_table.py --cards out-27b/cards.json out-9b/cards.json out-4b/cards.json
 ```
 
-A card's quality tier is then the first model's that offers one there, and its long-context tier the first model's
-that gets that model's own context. KL is against each model's own unquantized weights: it ranks one model's tiers,
-not one model against another, so which model a card gets past the first is the order given and `MAX_KL` (set it in
-the larger model's configuration where its smallest tiers are too far from it).
+KL is against each model's own unquantized weights: it ranks one model's tiers, not one model against another. Where the
+models share a tokenizer, `PPL_BASIS` (the same word in each configuration; run_tiers.sh adds the KL texts' hash) ranks
+them against each other by perplexity over the KL texts, which `kl` measures for every tier: a card's quality tier is
+the lowest ppl of every model's tiers that get `MIN_CTX` there, its long-context tier the lowest of those that get their
+model's own context. Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B share one vocabulary and its merges (the 27B's tokenizer
+adds audio tokens no text uses). Without one basis, a card's quality tier is the first model's that offers one, and its
+long-context tier the first model's that gets that model's own context: which model a card gets past the first is the
+order given and `MAX_KL` (set it in the larger model's configuration where its smallest tiers are too far from it).
 
-The speeds are the timing GPU's (a smaller card has less memory bandwidth: the order of the drafters mostly holds, the
-tok/s do not), and what other programs hold is a fixed number. A card's two tiers are often a tier apart, and the
-long-context tier of one card the quality tier of the next smaller: the files to publish are the distinct tiers of the
-table. One file serves every card it is offered on, its drafter too: it records its drafters in order and flyx keeps the
-one with the longest context (step 7). In `results.md`, give the card table: each card's tiers, their drafters and their
-context at each RAM size, and the cards that need a smaller model.
+The speeds are the timing GPU's unless the card's own were measured: run `speed` on the real card too (`REPS=1` is
+enough: the drafters' order is the timing GPU's), and copy its `speed/` and `mismatches.txt` into the timing machine's
+`$OUT` as `speed.<V>G/`; the table gives that card's tok/s, and marks the timing GPU's with `*`. A smaller card has less
+memory bandwidth: the order of the drafters mostly holds, the tok/s do not. What a desktop holds is a fixed number,
+`VRAM_OTHERS`; the headless rows are the other end. A card's two tiers are often a tier apart, and the long-context tier
+of one card the quality tier of the next smaller: the files to publish are the distinct tiers of the table. One file
+serves every card it is offered on, its drafter too: it records its drafters in order and flyx keeps the one with the
+longest context (step 7). In `results.md`, give the card table: each card's tiers, their drafters and their context at
+each RAM size, and the cards that need a smaller model.
 
 ## 7. Pack the recommended tiers
 
