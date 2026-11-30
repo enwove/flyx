@@ -1,10 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // prefill_chunk_for (core/exec/engine.h): the rows of a prefill pass of an automatic size, by the device memory the
 // weights leave and the model's sparse MoE blocks.  4096 from 16 GB, 2048 from 8 GB, else 1024; a model with an MoE
-// block whose experts (gate|up, or gate apart, and down) are MXFP4 8192 from 48 GB.  Experts in other formats
-// (Qwen3.8-Flash-Next's GGML experts; Inkling-2-Mini's; Qwen3.8-Flash-Coder's Q8_0), one MXFP4 weight of two, dense
-// models and blocks of other kinds whatever their fields read as an MoE block's keep the memory's rule; one MoE block
-// of MXFP4 experts among others is enough.  mxfp4_experts (the models the load's prefill warm-up runs for) on the same
+// block whose experts (gate|up, or gate apart, and down) are MXFP4 8192 from 48 GB, and where they get fewer than 256
+// rows of a 4096-row pass on average (4096 top_k / n_experts: gpt-oss-120b's 128 experts, 4 a token, 128 rows) from 24
+// GB.  Experts in other formats (Qwen3.8-Flash-Next's GGML experts, 512, 10 a token: 80 rows; Inkling-2-Mini's;
+// Qwen3.8-Flash-Coder's Q8_0), one MXFP4 weight of two, dense models and blocks of other kinds whatever their fields
+// read as an MoE block's keep the memory's rule; MXFP4 experts at 256 rows (128 experts, 8 a token; 160, 10 a token)
+// or more (gpt-oss-20b's 32, 4 a token) take 8192 from 48 GB alone; one MoE block of MXFP4 experts among others is
+// enough, and one starved one among others.  mxfp4_experts (the models the load's prefill warm-up runs for) on the same
 // descriptions.  Descriptions of blocks and weights alone (no model file, no backend).
 #include <cstdint>
 #include <string>
@@ -46,7 +49,7 @@ flyx_block moe_apart(int n_experts, int top_k, int32_t w) {
   return b;
 }
 
-// A block of another kind whose bytes read as an MXFP4 MoE block's (the fields of the union in place).
+// A block of another kind whose bytes read as a starved MXFP4 MoE block's (the fields of the union in place).
 flyx_block like_moe(int kind) {
   flyx_block b = moe(128, 4);
   b.kind = kind;
@@ -96,6 +99,8 @@ int main() {
   const auto coder = model_of({moe(160, 10, kQ8), moe(160, 10, kQ8)});
   const auto coder_mxfp4 = model_of({moe(160, 10), moe(160, 10)});
   const auto one_of_three = model_of({moe(32, 4, kQ8), moe(128, 4), moe(32, 4, kQ8)});
+  const auto one_starved = model_of({moe(32, 4), moe(128, 4), moe(32, 4)});
+  const auto just_under = model_of({moe(257, 16)});  // 4096 x 16 / 257 = 255.0 rows
   const auto apart = model_of({moe_apart(128, 4, kMxfp4)});
   const auto apart_q8 = model_of({moe_apart(128, 4, kQ8)});
   const auto down_q8 = model_of({moe(128, 4, kMxfp4, kQ8)});
@@ -108,33 +113,38 @@ int main() {
   struct Case {
     const char* name;
     const std::vector<flyx_block>* blocks;
-    bool mxfp4;  // an MoE block of MXFP4 experts
+    bool mxfp4;     // an MoE block of MXFP4 experts
+    bool few_rows;  // ... whose experts get under 256 rows a 4096-row pass
   };
-  const Case cases[] = {{"a dense model", &dense, false},
-                        {"no blocks", &nothing, false},
-                        {"gpt-oss-120b (MXFP4 experts, 128, 4 a token)", &oss120, true},
-                        {"Qwen3.8-Flash-Next (Q3_K experts, 512, 10 a token)", &next, false},
-                        {"512 MXFP4 experts, 10 a token", &next_mxfp4, true},
-                        {"gpt-oss-20b (MXFP4 experts, 32, 4 a token)", &oss20, true},
-                        {"Inkling-2-Mini's shape (Q3_K experts, 128, 8 a token)", &inkling, false},
-                        {"128 MXFP4 experts, 8 a token", &inkling_mxfp4, true},
-                        {"Qwen3.8-Flash-Coder's shape (Q8_0 experts, 160, 10 a token)", &coder, false},
-                        {"160 MXFP4 experts, 10 a token", &coder_mxfp4, true},
-                        {"one MoE block of MXFP4 experts among three", &one_of_three, true},
-                        {"MXFP4 gate and up apart", &apart, true},
-                        {"Q8_0 gate and up apart", &apart_q8, false},
-                        {"MXFP4 gate|up, Q8_0 down", &down_q8, false},
-                        {"Q8_0 gate|up, MXFP4 down", &gate_up_q8, false},
-                        {"experts past the weight table", &past_table, false},
-                        {"blocks of other kinds that read as an MXFP4 MoE", &lookalikes, false}};
+  const Case cases[] = {{"a dense model", &dense, false, false},
+                        {"no blocks", &nothing, false, false},
+                        {"gpt-oss-120b (MXFP4 experts, 128, 4 a token)", &oss120, true, true},
+                        {"Qwen3.8-Flash-Next (Q3_K experts, 512, 10 a token)", &next, false, false},
+                        {"512 MXFP4 experts, 10 a token", &next_mxfp4, true, true},
+                        {"gpt-oss-20b (MXFP4 experts, 32, 4 a token)", &oss20, true, false},
+                        {"Inkling-2-Mini's shape (Q3_K experts, 128, 8 a token)", &inkling, false, false},
+                        {"128 MXFP4 experts, 8 a token (256 rows)", &inkling_mxfp4, true, false},
+                        {"Qwen3.8-Flash-Coder's shape (Q8_0 experts, 160, 10 a token)", &coder, false, false},
+                        {"160 MXFP4 experts, 10 a token (256 rows)", &coder_mxfp4, true, false},
+                        {"one MoE block of MXFP4 experts (128 rows) among three", &one_of_three, true, true},
+                        {"one MoE block of three under 256 rows", &one_starved, true, true},
+                        {"257 MXFP4 experts, 16 a token (255 rows)", &just_under, true, true},
+                        {"MXFP4 gate and up apart", &apart, true, true},
+                        {"Q8_0 gate and up apart", &apart_q8, false, false},
+                        {"MXFP4 gate|up, Q8_0 down", &down_q8, false, false},
+                        {"Q8_0 gate|up, MXFP4 down", &gate_up_q8, false, false},
+                        {"experts past the weight table", &past_table, false, false},
+                        {"blocks of other kinds that read as a starved MXFP4 MoE", &lookalikes, false, false}};
   for (const Case& c : cases) {
     const std::string n = c.name;
     check(flyx::mxfp4_experts(desc_of(*c.blocks)) == c.mxfp4,
           n + (c.mxfp4 ? ": MXFP4 experts (the load's prefill warm-up)" : ": no MXFP4 experts (no prefill warm-up)"));
-    const int roomy = c.mxfp4 ? 8192 : 4096;
+    const int roomy = c.mxfp4 ? 8192 : 4096, starved = c.few_rows ? 8192 : 4096;
     check(rows(96, *c.blocks) == roomy && rows(48, *c.blocks) == roomy,
           n + (c.mxfp4 ? ": 8192 rows from 48 GB" : ": 4096 rows from 48 GB too"));
-    check(rows(47.99, *c.blocks) == 4096 && rows(16, *c.blocks) == 4096, n + ": 4096 rows from 16 GB, under 48");
+    check(rows(47.99, *c.blocks) == starved && rows(24, *c.blocks) == starved,
+          n + (c.few_rows ? ": 8192 rows from 24 GB" : ": 4096 rows at 24 to 48 GB"));
+    check(rows(23.99, *c.blocks) == 4096 && rows(16, *c.blocks) == 4096, n + ": 4096 rows from 16 GB, under 24");
     check(rows(15.99, *c.blocks) == 2048 && rows(8, *c.blocks) == 2048, n + ": 2048 rows from 8 GB");
     check(rows(7.99, *c.blocks) == 1024 && rows(0, *c.blocks) == 1024, n + ": 1024 rows under 8 GB");
   }

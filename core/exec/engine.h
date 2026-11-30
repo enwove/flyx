@@ -117,8 +117,8 @@ struct EngineOptions {
   // Optional cap on merged visual tokens per image (0 = auto by context size and detail level).
   int vision_max_tokens = 0;
   int verbose = 0;
-  // Prompt rows per prefill pass.  Larger chunks keep the GEMMs busier; the
-  // buffers for one chunk are shared by all sessions.
+  // Prompt rows per prefill pass: the buffers for one chunk are shared by all sessions, and a sliding-window
+  // layer's ring in each session holds a chunk more than its window.
   // 0: by the device memory the weights leave and the model's sparse MoE blocks of MXFP4 experts
   // (prefill_chunk_for).
   int prefill_chunk = 0;
