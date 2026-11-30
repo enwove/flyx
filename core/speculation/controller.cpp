@@ -332,7 +332,6 @@ void SpecController::observe(size_t round, int accepted, int trunk_accepted) {
     shared_->add(round, accepted + 1);
     return;
   }
-  constexpr double kKeep = 0.9;  // moving average over roughly the last ten rounds
   int width = (*widths_)[round];
   if (tree(round)) {  // the trunk teaches the chain; the rest is the branches'
     const double more = accepted - trunk_accepted;
@@ -349,7 +348,7 @@ void SpecController::observe(size_t round, int accepted, int trunk_accepted) {
     if (i > accepted) break;  // drafts after the first rejection say nothing
     const double hit = i < accepted ? 1.0 : 0.0;
     const size_t k = size_t(i);
-    accept_[d][k] = kKeep * accept_[d][k] + (1 - kKeep) * hit;
+    accept_[d][k] = kAcceptKeep * accept_[d][k] + (1 - kAcceptKeep) * hit;
     hits_[d][k] = kKeepCounts * hits_[d][k] + hit;
     rounds_[d][k] = kKeepCounts * rounds_[d][k] + 1;
   }

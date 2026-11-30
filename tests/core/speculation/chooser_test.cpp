@@ -1160,5 +1160,58 @@ int main() {
     }
   }
 
+  // A drafter's adaptive rounds priced by what the clock measured (RoundChooser::Priced), at the costs of Inkling-2
+  // NVFP4 + DSpark with experts in host memory at 30K tokens: plain decoding 12.7 ms a round (as learned there), the
+  // load's 16.4 ms for one draft and 22.8 for three (timed at 64 tokens).  Adaptive rounds whose stopper verifies one
+  // draft and keeps it 2 times in 3 take 29 ms by the clock: the controller, priced at the load's costs, drafted every
+  // round (1.67 tokens in 29 ms against plain decoding's 1 in 12.7); priced at what they take it decodes plain, the
+  // adaptive round coming back with the controller's probes.  Rounds that take what they are priced at, or that the
+  // clock does not time, change nothing: the adaptive round every round where it pays (4 tokens in 28 ms).
+  {
+    const std::vector<int> widths = {0, 1, 2, 3, 5, 7};
+    const std::vector<int> drafters = {-1, 0, 0, 0, 0, 0};
+    const std::vector<double> costs = {12.7, 16.4, 20.3, 22.8, 29.3, 35.3};
+    const std::vector<int> lk = {};
+    const std::vector<std::vector<int>> cps = {{1, 2, 3, 5, 7}};
+    // Rounds 0..n-1: how many adaptive, and how many of the last `late`; the adaptive rounds verify `verify` drafts,
+    // keep them in `hits` rounds of 3 (none in the others) and take `ms` by the clock (0: it tells none).
+    auto run = [&](int verify, int hits, double ms, int n, int late, int* adaptive_late) {
+      RoundChooser rc;
+      rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps);
+      rc.begin(false, true, true);
+      std::vector<int32_t> text = range(1, 30000);
+      int adaptive = 0, k = 0;
+      *adaptive_late = 0;
+      for (int i = 0; i < n; ++i) {
+        const RoundChoice r = rc.next(text, 0);
+        int accepted = 0;
+        if (r.adaptive) {
+          ++adaptive;
+          if (i >= n - late) ++*adaptive_late;
+          accepted = k++ % 3 < hits ? verify : 0;
+        }
+        for (int t = 0; t <= accepted; ++t) text.push_back(7);
+        rc.result(r, true, accepted, text, 0, true, 0, r.adaptive ? verify : -1, nullptr, nullptr,
+                  r.adaptive ? ms : r.drafter < 0 ? 12.7 : 0.0);
+      }
+      return adaptive;
+    };
+    int late = 0;
+    const int dear = run(1, 2, 29.0, 400, 300, &late);
+    check(late <= 300 / SpecController::kProbe + 2, "adaptive rounds of 1.67 tokens that take 29 ms where priced at "
+                                                    "16.4, plain decoding 12.7: plain decoding runs (" +
+                                                        std::to_string(dear) + " adaptive rounds of 400, " +
+                                                        std::to_string(late) + " of the last 300)");
+    const int untimed = run(1, 2, 0.0, 400, 300, &late);
+    check(untimed == 400, "  rounds the clock does not time: as the controller says, every round (" +
+                              std::to_string(untimed) + " adaptive rounds of 400)");
+    const int priced = run(1, 2, 16.4, 400, 300, &late);
+    check(priced == 400, "  rounds that take what they are priced at: every round (" + std::to_string(priced) +
+                             " adaptive rounds of 400)");
+    const int pays = run(3, 3, 28.0, 400, 300, &late);
+    check(pays == 400, "adaptive rounds of 4 tokens in 28 ms (priced at 22.8): the adaptive round every round (" +
+                           std::to_string(pays) + " of 400)");
+  }
+
   return flyx::test::finish("chooser_test");
 }

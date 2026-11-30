@@ -708,9 +708,12 @@ bool Generation::round(bool wait, bool* busy) {
   const bool unshared = e_->generations() == 1 && e_->generation_epoch() == epoch_at_launch;
   --in_flight_;
   const long ran = was.lookup ? long(was.index) : ran_as(was, r);
-  if (timed && unshared && r.n_tokens > 0 && ran >= 0 && was.measures_fixed_cost(e_->model()))
+  // The clock's time for the round (0: it tells none): the fixed rounds' costs learn it, and the chooser holds a
+  // drafter's adaptive rounds to plain decoding by it (RoundChooser::result).
+  const double took = timed && unshared && r.n_tokens > 0 ? read_at - (behind ? read_ms_ : launched_at) : 0.0;
+  if (took > 0 && ran >= 0 && was.measures_fixed_cost(e_->model()))
     if (RoundCosts* costs = was.lookup ? e_->lookup_costs() : e_->round_costs())
-      costs->observe(size_t(ran), ran_at, read_at - (behind ? read_ms_ : launched_at));
+      costs->observe(size_t(ran), ran_at, took);
   read_ms_ = read_at;
   if (r.n_tokens > 0) {
     s_->record(r, was.lookup ? -1 : static_cast<int>(was.index));
@@ -744,7 +747,7 @@ bool Generation::round(bool wait, bool* busy) {
            r.drafts[trunk_accepted] == r.tokens[trunk_accepted])
       ++trunk_accepted;
   rounds.result(was, r.n_tokens > 0, r.n_accepted, s_->tokens(), in_flight_, !finish_, trunk_accepted,
-                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin);
+                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin, took);
   if (finish_) return true;  // the reply has ended: the rounds still in flight are read, nothing more is shown
   const int bad = rejected(r);
   if (bad >= 0) return choose_again(r, bad);
