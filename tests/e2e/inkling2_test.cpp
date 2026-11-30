@@ -349,6 +349,7 @@ struct TinySpec {
   float route_scale = 1.5f, situ_beta = 6.f, situ_linear_beta = 8.f, softcap = 30.f;
   bool packed_gate_nvfp4_down = false;
   bool iq_gate = false;  // gate|up in IQ2_XXS beside Q8_0 down (the hybrid cold experts' CPU type)
+  bool gguf_experts = false;  // every layer's experts GGUF NVFP4 (even layers) or Q8_0 (odd): the CPU path's GPU order
   std::vector<bool> is_swa = {true, false, true, false, true, false};
 };
 
@@ -535,7 +536,9 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
     add_mat(b + "ffn_gate_inp.weight", c.n_experts, c.H, kGgmlF32, 0.2f);
     add_vec(b + "exp_probs_b.bias", {uint64_t(c.n_experts)}, 0.f, 0.1f);
     uint32_t exp_dt = kGgmlBF16;
-    if (!mixed_quant) {
+    if (c.gguf_experts) {
+      exp_dt = i % 2 ? kGgmlQ8_0 : kGgmlNVFP4;
+    } else if (!mixed_quant) {
       exp_dt = (i == 2 || i == 3) ? kGgmlNVFP4 : kGgmlBF16;
     } else {
       const uint32_t cycle[4] = {kGgmlNVFP4, kGgmlMXFP4, kGgmlQ2_0, kGgmlQ8_0};
@@ -1529,13 +1532,44 @@ void test_round_tails(Engine& e, Engine* small, const std::string& tag, int out)
     longer(*warm, first(300), 0, "a round tail starting inside an image's span", &m);
   }
 }
+// The logits of n greedy plain rounds after the prompt, on the CUDA backend under these options.
+std::vector<float> round_logits(const std::filesystem::path& path, const std::string& opts,
+                                const std::vector<int32_t>& prompt, int n) {
+  auto e = load_engine(path.string(), "cuda", {.backend_opts = opts});
+  Session s(e.get());
+  std::string err;
+  if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+  const auto* api = e->api();
+  const int vocab = e->model().desc().vocab;
+  flyx_gen_params plain{};
+  plain.top_p = 1.f;
+  flyx_round_result r{};
+  if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &plain) || api->read(s.seq(), &r))
+    throw std::runtime_error(api->last_error());
+  std::vector<float> logits;
+  for (int i = 0; i < n; ++i) {
+    if (api->launch(e->round_plan(0), s.seq(), &plain) || api->read(s.seq(), &r))
+      throw std::runtime_error(api->last_error());
+    logits.resize(logits.size() + size_t(vocab));
+    if (api->logits(s.seq(), 0, logits.data() + logits.size() - vocab)) throw std::runtime_error(api->last_error());
+  }
+  return logits;
+}
+
+// The CPU path's ggml arithmetic against resident experts on the tiny models (8-bit inputs on NVFP4 and Q8_0): measured
+// 0.0047 on the BF16 trunk and 0.0004 on mixed weights (RTX 5070 Ti, AVX2 and AVX-512 the same bits).
+constexpr double kCpuKlBf16Trunk = 1e-2, kCpuKlMixed = 1e-3;
 
 // Gate 2 on every row of a round: a fused round's producers, each writing what
 // the next GEMM reads, against the generic layers.  All of a four-row round's
 // logits, with its last draft rejected, then the next round's, and the round
 // after a rewind into the accepted ones.
+// kl_limit bounds the placements with every expert on the GPU and cpu_kl_limit those with experts on the CPU, whose
+// default arithmetic (expert_cpu_kernels: ggml's 8-bit inputs on NVFP4 and Q8_0) is its own.  extra: options before
+// each placement's; exact: every placement's logits the resident ones bit for bit instead (the CPU path in the GPU's
+// order, expert_cpu_order=gpu, under moe_nvfp4_rounds=q8 and moe_situ=exact).
 void test_fused_rounds(const std::filesystem::path& path, const std::string& model, const std::vector<int32_t>& prompt,
-                       double kl_limit) {
+                       double kl_limit, double cpu_kl_limit, const std::string& extra = "", bool exact = false) {
   std::vector<int32_t> want;
   std::vector<float> resident_logits, generic_logits;
   for (const std::string fusion :
@@ -1543,7 +1577,7 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
         "fusion=1,gpu_experts=0", "fusion=0,gpu_experts=2,expert_prefill_min=2",
         "fusion=1,gpu_experts=2,expert_prefill_min=2", "fusion=0,gpu_experts=0,expert_prefill_min=2",
         "fusion=1,gpu_experts=0,expert_prefill_min=2"}) {
-    const std::string opts = "head_cert=0,blocks=packed," + fusion;
+    const std::string opts = "head_cert=0,blocks=packed," + extra + fusion;
     auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = opts});
     if (e->lookup_widths().empty() || e->lookup_widths().front() != 3 || e->widths().front() != 0)
       throw std::runtime_error("missing plain or three-draft test plan");
@@ -1616,8 +1650,14 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
       const double kl = delta / za + std::log(zb / za);
       worst_kl = std::isfinite(kl) ? std::max(worst_kl, kl) : INFINITY;
     }
-    check(same_top1 && worst_kl <= kl_limit,
-          model + ": every row matches resident top-1, maximum KL " + std::to_string(worst_kl) + " (" + fusion + ")");
+    const double limit = fusion.find("gpu_experts") == std::string::npos ? kl_limit : cpu_kl_limit;
+    check(same_top1, model + ": every row matches resident top-1 (" + fusion + ")");
+    if (exact)
+      check(logits == resident_logits, model + ": every row's logits the resident ones bit for bit (" + extra + fusion +
+                                           ")");
+    else
+      check(worst_kl <= limit, model + ": maximum KL " + std::to_string(worst_kl) + " against resident, at most " +
+                                   std::to_string(limit) + " (" + fusion + ")");
   }
 }
 
@@ -2042,6 +2082,62 @@ void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base,
         "the hybrid's measured take tables are kept and read back at the next load (" + std::to_string(files) +
             " file" + (reached ? "" : "; the backend's report did not reach the capture") + ")");
   std::filesystem::remove_all(cache, ec);
+  // Whole-expert hybrid Plan A (expert_hybrid=2): gate|up, exact SiTU, q8 staging and down in one CPU visit on GGUF
+  // NVFP4 and Q8_0 experts, with both gate|up and down payload planes past the 2 MiB VMM granule.
+  TinySpec whole = base;
+  whole.H = 512;
+  whole.inter = 1024;
+  whole.n_experts = 16;
+  whole.gguf_experts = true;
+  const auto whole_path = dir / "tiny_inkling2_hybrid_whole.gguf";
+  write_tiny_inkling2(whole_path, whole, false, 2006);
+  std::vector<int32_t> whole_want_tokens;
+  std::vector<float> whole_want_logits;
+  for (const std::string place :
+       {std::string(""), std::string(",expert_hybrid=2,expert_hybrid_share=50"),
+        std::string(",expert_hybrid=2,expert_hybrid_share=100"),
+        std::string(",expert_hybrid=2,expert_hybrid_share=100,expert_hybrid_wait_us=0"),
+        std::string(",expert_hybrid=2,expert_hybrid_share=50,expert_hybrid_threads=1,fusion=0")}) {
+    const std::string options =
+        "head_cert=0,expert_profile=0,gpu_experts=4,moe_nvfp4_rounds=q8,moe_situ=exact" + place;
+    auto e = load_engine(whole_path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = options});
+    const auto* api = e->api();
+    const auto tokens = fresh_gen(*e, prompt, 12);
+    std::vector<float> logits;
+    {
+      Session s(e.get());
+      std::string err;
+      if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+      const int vocab = e->model().desc().vocab, prefix = int(prompt.size());
+      flyx_gen_params plain{};
+      plain.top_p = 1.f;
+      flyx_round_result r{};
+      if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), prefix, &plain) || api->read(s.seq(), &r))
+        throw std::runtime_error(api->last_error());
+      const int32_t drafts[] = {tokens[1], tokens[2], (tokens[3] + 1) % vocab};
+      flyx_gen_params given = plain;
+      given.drafts = drafts;
+      given.n_drafts = 3;
+      given.drafts_at = prefix + 1;
+      for (const auto& [plan, g, rows] :
+           {std::tuple{e->lookup_plan(0), given, 4}, std::tuple{e->round_plan(0), plain, 1}}) {
+        if (api->launch(plan, s.seq(), &g) || api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
+        for (int row = 0; row < rows; ++row) {
+          const size_t at = logits.size();
+          logits.resize(at + vocab);
+          if (api->logits(s.seq(), row, logits.data() + at)) throw std::runtime_error(api->last_error());
+        }
+      }
+    }
+    if (whole_want_tokens.empty()) {
+      whole_want_tokens = tokens;
+      whole_want_logits = logits;
+      check(tokens.size() == 12, "the whole-expert hybrid tiny model decodes its reference");
+      continue;
+    }
+    check(tokens == whole_want_tokens && logits == whole_want_logits,
+          "whole-expert hybrid Plan A gives the split's tokens and round logits, bit for bit (" + place + ")");
+  }
 }
 
 // Device bytes the backend's model holds (weights and the copies made of them).
@@ -2568,16 +2664,74 @@ int main(int argc, char** argv) {
 
     if (backend == "cuda") {
       // The attention's producers on the mixed weights; the MoE's on experts whose gate|up GEMM reads 8-bit rows
-      // and whose down GEMM is NVFP4.  Experts on the CPU add in an order of their own (0.000175 with every expert
-      // there); beside device experts in the prompt passes' kernel (moe_mmq) 0.000211, so the bound has room.
-      test_fused_rounds(bf16_gguf, "BF16 trunk", prompt, 1e-6);
-      test_fused_rounds(mixed_gguf, "mixed weights", prompt, 3e-4);
+      // and whose down GEMM is NVFP4.  Experts on the CPU take ggml's 8-bit inputs on NVFP4 and Q8_0 and add in an
+      // order of their own (kCpuKl*); beside device experts in the prompt passes' kernel (moe_mmq) 0.000211.
+      test_fused_rounds(bf16_gguf, "BF16 trunk", prompt, 1e-6, kCpuKlBf16Trunk);
+      test_fused_rounds(mixed_gguf, "mixed weights", prompt, 3e-4, kCpuKlMixed);
       {
         TinySpec experts = spec;
         experts.packed_gate_nvfp4_down = true;
         const auto path = dir / "tiny_inkling2_mixed_experts.gguf";
         write_tiny_inkling2(path, experts, true, 2002);
-        test_fused_rounds(path, "mixed experts", prompt, 3e-4);
+        test_fused_rounds(path, "mixed experts", prompt, 3e-4, kCpuKlMixed);
+      }
+      // The CPU path in the GPU's order (expert_cpu_order=gpu): with the q8 rounds and the exact SiTU on every NVFP4
+      // and Q8_0 layer, a placement's tokens and logits are the resident ones bit for bit, fused or not, the CPU's
+      // prompt passes of 2 rows or more staged or not.
+      {
+        TinySpec experts = spec;
+        experts.gguf_experts = true;
+        const auto path = dir / "tiny_inkling2_gguf_experts.gguf";
+        write_tiny_inkling2(path, experts, false, 2004);
+        test_fused_rounds(path, "NVFP4 and Q8_0 experts, GPU order", prompt, 0, 0,
+                          "moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,", true);
+        // The defaults (auto, resolve_nvfp4_decode): q8x on this NVFP4 expert file, its Q8_0 experts too; the options
+        // before q8x on files of other experts beside NVFP4 (Q8_0, MXFP4 and Q2_0; Q8_0 gate|up beside NVFP4 down, as
+        // UD-Q2_K_XL's Q2_K beside its NVFP4 downs): bit for bit what those options pinned give, all experts on the GPU
+        // and two of them, and on the NVFP4 file not what the tensor cores give.
+        const std::string q8x = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,",
+                          before = "moe_nvfp4_rounds=mma,moe_situ=fast,expert_cpu_order=ggml,";
+        for (const auto& [file, pins, what] :
+             {std::tuple{path, q8x, "NVFP4 and Q8_0 experts: q8x"},
+              std::tuple{mixed_gguf, before, "mixed weights: the options before q8x"},
+              std::tuple{dir / "tiny_inkling2_mixed_experts.gguf", before,
+                         "Q8_0 gate|up beside NVFP4 down: the options before q8x"}})
+          for (const std::string place : {"", "gpu_experts=2,"}) {
+            const auto defaults = round_logits(file, "head_cert=0," + place, prompt, 4);
+            check(!defaults.empty() && defaults == round_logits(file, "head_cert=0," + place + pins, prompt, 4),
+                  std::string("inkling2 NVFP4 decode defaults, ") + what + " (" + place + "logits bit for bit)");
+          }
+        check(round_logits(path, "head_cert=0," + before, prompt, 4) != round_logits(path, "head_cert=0,", prompt, 4),
+              "inkling2 NVFP4 decode defaults: q8x's logits are not the tensor cores' on the NVFP4 expert file");
+        // Under q8x no split moves the tokens, so the CPU path's split is free beside a drafter: the load estimate
+        // reports no split-dependent experts (cpu_experts 0; 1 with expert_split_strict=1, the report before q8x, and
+        // under the options before q8x), and DSpark at two resident experts gives plain decoding's tokens at four and
+        // with every expert on the GPU.
+        {
+          const std::string cpu = "head_cert=0,expert_path=cpu,gpu_experts=2,";
+          auto e = load_engine(path.string(), "cuda", {.backend_opts = cpu});
+          for (const auto& [opts, want] : {std::pair{cpu, 0}, std::pair{cpu + "expert_split_strict=1", 1},
+                                           std::pair{cpu + before, 1}}) {
+            flyx_open_options oo{};
+            oo.options = opts.c_str();
+            flyx_load_estimate est{};
+            check(e->api()->estimate_load(&e->model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0 &&
+                      est.cpu_experts == want,
+                  "q8x: a CPU-path split's estimate reports cpu_experts " + std::to_string(want) + " (" + opts + ")");
+          }
+          const auto draft = dir / "tiny_inkling2_gguf_experts_dspark.gguf";
+          write_tiny_dspark(draft, experts, false, 3003);
+          auto drafted = load_engine(path.string(), "cuda",
+                                     {.speculative = true, .drafter = "dspark", .drafter_files = {draft.string()},
+                                      .backend_opts = cpu});
+          const auto want = fresh_gen(*drafted, prompt, 12);
+          for (const std::string place : {"head_cert=0,expert_path=cpu,gpu_experts=4", "head_cert=0"}) {
+            auto plain = load_engine(path.string(), "cuda", {.backend_opts = place});
+            check(want.size() == 12 && fresh_gen(*plain, prompt, 12) == want,
+                  "q8x Gate 4 across splits: DSpark at two resident experts gives plain decoding's tokens (" + place +
+                      ")");
+          }
+        }
       }
       // Over the BF16 trunk (the tiny quantized trunks miss this check with every expert on the GPU too, on main
       // as well): BF16 and NVFP4 experts, then packed 8-bit gate|up beside NVFP4 down.
@@ -2665,8 +2819,11 @@ int main(int argc, char** argv) {
       check(std::string(cu_dspark->drafter()) == "dspark", "cuda loaded DSpark companion drafter");
 
       const auto cu_greedy = fresh_gen(*cu_plain, prompt, 24, false);
-      for (const auto* cap :
-           {"gpu_experts=2", "gpu_experts=0", "gpu_experts=2,fusion=0", "gpu_experts=0,expert_prefill_min=2"}) {
+      // The CPU path's machinery (routes, gathers, handoff, placement) on its generic dots, whose inputs round as the
+      // GPU's do; its default arithmetic (8-bit inputs) is bounded by test_fused_rounds instead.
+      for (const auto* cap : {"gpu_experts=2,expert_cpu_kernels=0", "gpu_experts=0,expert_cpu_kernels=0",
+                              "gpu_experts=2,fusion=0,expert_cpu_kernels=0",
+                              "gpu_experts=0,expert_prefill_min=2,expert_cpu_kernels=0"}) {
         auto hybrid = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = cap});
         check(same_tokens(fresh_gen(*hybrid, prompt, 24, false), cu_greedy),
               std::string("hybrid routed experts match resident greedy tokens: ") + cap);

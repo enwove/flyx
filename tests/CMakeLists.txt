@@ -231,6 +231,7 @@ flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
+flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
@@ -247,7 +248,16 @@ add_test(NAME qwen4exp_cpu_ref COMMAND qwen4exp_e2e_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS golden)
 flyx_add_unit_test(cold_dot_test backends/cuda/cold_dot_test.cpp)
 target_sources(cold_dot_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_path.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
+if(NOT MSVC)
+  set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
+                              ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
+                              PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
 flyx_register_test(cold_expert_dot cold_dot_test)
 flyx_add_unit_test(cpu_gate_up_test backends/cuda/cpu_gate_up_test.cpp)
 target_sources(cpu_gate_up_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp)
@@ -512,6 +522,8 @@ add_test(NAME round_costs_learned COMMAND round_costs_test)
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
+# The per-request plan chooser's cost model: candidates' rounds and whole requests on their own layouts (no model).
+add_test(NAME plan_chooser COMMAND plan_chooser_test)
 # The round plans: a drafter whose state follows its own rounds (DV) beside plain decoding's and lookup's (pinned:
 # alone) where the backend runs them, else as without it.
 add_test(NAME round_plans COMMAND plans_test)
@@ -730,13 +742,16 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_hybrid.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp)
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
   else()
-    # As in backends/cuda: the CPU gate|up's roundings as written.
+    # As in backends/cuda: the CPU gate|up's and the CPU path's 8-bit dots' roundings as written.
     set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
+                                ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
                                 PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
   endif()
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels)

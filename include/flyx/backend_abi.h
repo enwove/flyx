@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 61u
+#define FLYX_BACKEND_ABI_VERSION 64u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1011,6 +1011,95 @@ enum {
   FLYX_CLOCK_DISPLAY = 1u << 6       /* the display's clock setting */
 };
 
+/* PCIe counters for the last completed instrumented request. Class samples are independent
+ * measurements of fixed-width rounds. Seconds include the kernels in each class. */
+typedef enum {
+  FLYX_BUS_COLD_EXPERTS, FLYX_BUS_HOSTED_COPIES, FLYX_BUS_EXACT_HOST_ROWS,
+  FLYX_BUS_STAGING, FLYX_BUS_MAINTENANCE, FLYX_BUS_OTHER, FLYX_BUS_CLASSES
+} flyx_bus_class;
+typedef struct {
+  uint64_t rx_bytes, tx_bytes;
+  double seconds;
+} flyx_bus_interval;
+typedef struct {
+  uint64_t rounds, tokens, samples;
+  flyx_bus_interval decode, classes[FLYX_BUS_CLASSES];
+  uint64_t hosted_scan_payload_bytes, exact_scan_payload_bytes; /* logical history before the query rows */
+  double estimated_rx_per_round[FLYX_BUS_CLASSES], estimated_tx_per_round[FLYX_BUS_CLASSES];
+  double process_cpu_seconds;
+  int32_t hosted_copies, scanned_prefix;
+  uint32_t present, counters_valid, shared_device, path;
+  uint64_t epoch;
+  uint64_t reference_rounds, observed_visits[FLYX_BUS_CLASSES], represented_visits[FLYX_BUS_CLASSES];
+  flyx_bus_interval reference, observed[FLYX_BUS_CLASSES];
+  flyx_bus_interval copy_transitions, reference_transitions; /* one-time K/V staging inside decode */
+} flyx_bus_bill;
+
+/* The per-request plan chooser's figures from the backend (ABI 63; core/plan/chooser.h): which cold-expert
+ * arithmetic the loaded model runs, the machine's rates for every candidate choice, and counters of what the loaded
+ * choice did.  Rates in bytes/s, 0 where not measured; counters accumulate from the load (the engine takes their
+ * differences over a request). */
+typedef struct {
+  int32_t cpu_threads, pad0;
+  double gpu_read, cpu_read; /* simultaneous; point 0: the GPU alone (cpu_threads 0) */
+} flyx_ddr_point;
+#define FLYX_MAX_DDR_POINTS 8
+typedef struct {
+  uint64_t machine;      /* the rates' machine identity (GPU, PCI slot, driver, CPU, threads): keys a calibration */
+  int32_t choice;        /* nonzero: routed experts are offloaded where the cold path, rounds and order apply */
+  int32_t path;          /* the loaded cold path: 1 mapped, 2 hybrid, 3 the CPU path (0: none offloaded) */
+  int32_t rounds;        /* NVFP4 rounds' kernels: 0 tensor cores (mma), 1 vector, 2 8-bit inputs (q8) */
+  int32_t cpu_gpu_order; /* the CPU path's dots in the GPU's q8 order */
+  int32_t exact_situ;
+  int32_t cpu_threads, hybrid_threads;
+  int32_t n_ddr;         /* points of the shared DDR envelope in ddr (0: not probed) */
+  double link;           /* pinned host-to-device copies */
+  double cpu_dot[2];     /* the CPU path's cold dots, one row: ggml's order, the GPU's q8 order */
+  double hybrid_dot[3];  /* the hybrid's gate and up on the CPU, one row, per rounds kernel (0 under mma) */
+  flyx_ddr_point ddr[FLYX_MAX_DDR_POINTS];
+  double resident;       /* resident experts a layer, mean over the offloaded layers */
+  /* Decode rounds since load: routed (row, expert) pairs, the cold ones among them; the CPU path's cold seconds and
+   * bytes. */
+  uint64_t decode_pairs, decode_cold, cpu_cold_bytes;
+  double cpu_cold_seconds;
+  /* What a switch of the cold path in this process would redo, as this load and its requests timed it (the switch's
+   * cost): round graphs captured and their seconds; the CPU path's worker pool start, its expert exchanges (placed
+   * from the decode profile at load, moved between requests) and their seconds; the mapped path's page
+   * redistributions past the load's and their seconds. */
+  uint64_t graph_captures, exchanges, redistributed_pages;
+  double capture_seconds, pool_start_seconds, exchange_seconds, redistribute_seconds;
+  /* On the mapped path, of its decode pairs the ones the CPU path's placement would have missed on the same routes
+   * (its planned residents first by decode heat, else the shipped prior); 0 elsewhere. */
+  uint64_t decode_cold_cpu_path;
+  /* ABI 64: the hybrid's mode (flyx_cold_plan::hybrid_mode's numbering; 0 where the path is not the hybrid). */
+  int32_t hybrid_mode, pad1;
+} flyx_plan_facts;
+
+/* ABI 64: a cold-expert plan applied to a loaded model between requests (plan_apply), only what the loaded
+ * representation computes with the same bits: the hybrid's online take seeded (or restarted) from a share.  -1 keeps
+ * a field. */
+typedef struct {
+  int32_t hybrid_start;  /* every slot's share at the restart (0..255, of a visit's host candidates) */
+  int32_t hybrid_cap;    /* the take's ceiling (0..255) */
+  int32_t hybrid_mode;   /* what a share hands the CPU: 1 gate|up, 2 whole pairs (gate|up, SiTU and down) */
+  /* 0: a prior, the share of every slot the take has not measured yet (at least its probe step); what it learned
+   * stays.  1: the take restarted from hybrid_start within hybrid_cap, what it learned forgotten (tests). */
+  int32_t hybrid_restart;
+  uint64_t epoch;        /* the engine's plan epoch, reported back in flyx_cold_state */
+} flyx_cold_plan;
+
+/* What runs (plan_apply's report). */
+typedef struct {
+  uint64_t epoch;               /* the last plan applied (0: none) */
+  int32_t path;                 /* flyx_plan_facts::path */
+  int32_t tuned;                /* the hybrid's take is online (a plan can restart it) */
+  int32_t hybrid_cap, hybrid_ceiling;  /* the take's cap now and its ceiling (-1: no hybrid) */
+  int32_t hybrid_low, hybrid_high;     /* the lowest and highest share a slot took since the last restart */
+  uint64_t hybrid_visits, hybrid_plain_rounds;  /* since the last restart */
+  int32_t hybrid_mode;                 /* flyx_cold_plan::hybrid_mode's numbering (0: no hybrid) */
+  int32_t hybrid_modes;                /* the modes this load can take, bit m for mode m */
+} flyx_cold_state;
+
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */
 typedef struct {
   int32_t util;                 /* busy, percent of the driver's last sample period */
@@ -1028,6 +1117,7 @@ typedef struct {
    * non-local video memory of the process (DXGI; Task Manager's "Shared GPU memory").  It need not be in the
    * process's working set, which Windows trims under pressure.  0 where the system does not tell it. */
   uint64_t process_host;
+  flyx_bus_bill bus_bill;
 } flyx_device_stats;
 
 /* Where vision encoder weights live and how they run (ABI 44). */
@@ -1423,6 +1513,13 @@ typedef struct flyx_backend_api {
   /* ABI 61: optional request lifetime notification. A successful begin is paired with an end after the
    * reply, including on cancellation or error. Concurrent requests can use different sequences. */
   int (*request_boundary)(flyx_seq* s, int32_t begin);
+  /* ABI 63: the plan chooser's figures (flyx_plan_facts) of a loaded model; 0 on success.  NULL: the backend has no
+   * cold-expert choice to report. */
+  int (*plan_facts)(flyx_bmodel* m, flyx_plan_facts* out);
+  /* ABI 64: apply `plan` (NULL: none, only the report) and report what runs in *state; 0 on success.  The caller
+   * applies a plan only with no request in flight on the model.  Negative where this model's representation has no
+   * such plan (nothing changed).  NULL: the backend applies no plans. */
+  int (*plan_apply)(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

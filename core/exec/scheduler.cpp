@@ -285,6 +285,7 @@ void Scheduler::telemetry(TelemetrySnapshot* out, flyx_device_stats* device, boo
   out->queued = queued();
   std::shared_lock<std::shared_mutex> lock(engine_mu_);
   *device_ok = engine_ && engine_->device_stats(device);
+  if (engine_ && engine_->plan_shadow()) out->plan_json = plan_record_json(engine_->plan_shadow()->last(), /*compact=*/true);
 }
 
 void Scheduler::cancel_all_locked(bool closing) {

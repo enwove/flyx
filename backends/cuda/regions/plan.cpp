@@ -381,14 +381,28 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     if (const auto* a = std::get_if<AttnBlock>(ps.p->block[i])) stage_kv(a->kv);
     else if (const auto* r = std::get_if<RelAttnBlock>(ps.p->block[i])) stage_kv(r->kv);
   }
-  s->stage_begin(std::move(staged), ps.v.L.st);
+  if (ps.audit) {
+    // Keep the sampled visit's transfers with the consumer. Ordinary launches retain their staged overlap.
+    s->stage_begin({}, ps.v.L.st);
+  } else {
+    s->stage_begin(std::move(staged), ps.v.L.st);
+  }
   ResState res_state{};
   res_state.x_cur = ps.v.b.x;
   Pass cur = ps;
   cur.res = &res_state;
+  const auto visits = ps.audit ? ps.audit->visits(ps, begin, end) : std::vector<BusBill::Visit>{};
+  auto next = visits.begin();
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
+    if (ps.audit && next != visits.end()) {
+      if (i == next->end) {
+        ps.audit->charge(s, next->kind, next->represents);
+        ++next;
+      }
+      if (next != visits.end() && i == next->begin) ps.audit->mark(s);
+    }
     const bool takes_pending =
         nd.kind == FLYX_NODE_RUN && blk &&
         (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
@@ -420,6 +434,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   flush_pending_post_conv(cur, true);
   s->stage_end(ps.v.L.st);
+  if (next != visits.end()) ps.audit->charge(s, next->kind, next->represents);
   if (!prof) return;
   CK(cudaEventSynchronize(s->prof_ev[nn]));
   const std::string phase = ps.round ? "round " + std::to_string(ps.width()) + ": " : "prefill: ";

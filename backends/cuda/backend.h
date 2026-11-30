@@ -35,8 +35,10 @@
 #include "backends/cuda/errors.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/runtime/draft_ring.h"
+#include "backends/cuda/runtime/bus_bill.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
+#include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/strata_profile.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
@@ -149,6 +151,8 @@ enum class WaitMode { poll, spin, automatic };  // option wait=poll|spin|auto
 enum class PageableKvMode { off, on, automatic };  // option pageable_kv=off|on|auto
 struct BackendOptions {
   KernelOptions kernels;  // the ones launches consult
+  bool ddr_probe = false;
+  int bus_bill = 0;  // measure one fixed-width round per this many decode launches
   bool profile = false, graphs = true, fusion = true;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   bool dv_conditional = true;  // option dv_conditional=0 clears it: DV's canvas pass inline in a round's graph
@@ -181,10 +185,46 @@ struct BackendOptions {
   bool keep_expert_archive = true;
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
+  // The CPU cold-expert path's own kernels (weight-offload.md): GGUF NVFP4 and Q8_0 on 8-bit inputs with exact integer
+  // dots (cold_q8.cpp); 0 keeps the generic cold dots.  The expert_cpu_* options but expert_cpu_order are on by default:
+  // they apply only where the CPU path runs.
+  bool expert_cpu_kernels = true;
+  // ... and their order (option expert_cpu_order): llama.cpp's CPU arithmetic, as Basalt's RAM experts (ggml), or the
+  // GPU's q8 rounds' (gpu: the GPU's 8-bit groups, 32 lanes, the xor tree), whose output equals the mapped path's at
+  // every placement under moe_nvfp4_rounds=q8 and moe_situ=exact.  Another arithmetic contract.  auto (the default)
+  // leaves it to resolve_nvfp4_decode: gpu on an NVFP4 expert file under q8x, else ggml.
+  bool expert_cpu_gpu_order = false;
+  // The load estimate reports every split that leaves cold experts to the CPU as moving the tokens (cpu_experts), as
+  // before q8x made them placement-invariant: the engine's refusal beside a drafter at another split, for tests.
+  bool expert_split_strict = false;
+  // moe_nvfp4_rounds (or moe_vec_rounds), moe_situ and expert_cpu_order given by name: auto, the default, leaves each
+  // to resolve_nvfp4_decode at load (runtime/offload/expert_path.h), which gives an NVFP4 expert file q8x.
+  bool nvfp4_rounds_given = false, moe_situ_given = false, expert_cpu_order_given = false;
+  // The CPU cold-expert path places each layer's resident experts from the local decode profile at load (expert_profile
+  // names its folder): 1 within each layer's count, 2 the layers' counts from it too (the uniform split's bytes, by
+  // routes a byte), 3 (the default) the same by routes (the fewest bytes the CPU reads); 0 keeps the path's own
+  // placement (IDs in order, then prompt routes between sessions).
+  int expert_cpu_profile = 3;
+  // The CPU cold-expert path's own workers (cold_pool.h): a visit's gate|up and down in one batch of small tasks the
+  // threads claim, spinning spin_us after a batch before they sleep; expert_threads sets their number (0: the physical
+  // cores within the affinity and a CPU quota).  0 keeps RowPool.
+  bool expert_cpu_pool = true;
+  int expert_cpu_spin_us = 2000;
+  // The CPU cold-expert path queues a visit's weighted sum before the CPU computes, the sum waiting on the GPU for the
+  // host's word that the CPU's rows are written, so no launch stands between the CPU's end and the sum.
+  bool expert_cpu_handoff = true;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
   // off).  share: the percent of a visit's host experts the CPU takes (-1: the measured crossover); threads: its
   // workers (0: the cores but one); wait_us: how long a round waits for them before computing those experts itself.
   int expert_hybrid = 0, expert_hybrid_share = -1, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
+  // NVFP4 expert offload's path (runtime/offload/expert_path.h): 0 auto (the default: chosen per machine from its
+  // measured link and CPU rates where the offloaded experts are mostly NVFP4, else as expert_direct and expert_hybrid
+  // say), 1 mapped, 2 hybrid (mapped with part of gate|up on the CPU), 3 cpu (the CPU cold-expert path).  Under auto,
+  // expert_direct or expert_hybrid given by name decide as before.  expert_path_cache: the machine's measured rates
+  // between loads (auto, 0 or a folder).
+  int expert_path = 0;
+  std::string expert_path_cache = "auto";
+  bool expert_direct_given = false, expert_hybrid_given = false;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
   int embed = 0;                 // embed=auto (0: host memory unless the GPU has room, open_model), host (1), gpu (2)
@@ -604,6 +644,7 @@ struct flyx_bmodel : ModelAllocations {
   int ple_placement = FLYX_PLE_AUTO;
   uint64_t ple_hot_bytes = 0;
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
+  flyx::cuda::DdrEnvelope ddr;
   std::unique_ptr<flyx::cuda::OffloadRuntime> offload;
   bool allows_graphs() const { return opt.graphs && (!offload || offload->allows_graphs()); }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
@@ -676,6 +717,9 @@ struct flyx_bmodel : ModelAllocations {
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
   std::mutex graph_mu;
+  // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
+  std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
+  std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 64)
   flyx::cuda::GraphPrices graph_prices;  // the device's (graph_prices of its compute capability), set at open
   std::map<const flyx_plan*, flyx::cuda::PlanGraph> round_graphs;
 
@@ -1002,6 +1046,17 @@ struct flyx_seq {
   // in round slot snap_slot; -1: none.  Valid until the next pass or round.
   int pass_snap = -1, snap_pos = -1, snap_slot = 0, snap_rope_delta = 0;
   int want_snap = -1;  // prefill_snapshot's position for the next pass (-1: the last multiple it crosses)
+  struct TimedHybridRound {
+    cudaEvent_t begin{};
+    uint64_t revision = 0;
+    bool pending = false;
+    ~TimedHybridRound() {
+      if (begin) cudaEventDestroy(begin);
+    }
+  };
+  std::unique_ptr<TimedHybridRound[]> hybrid_timing;
+  std::unique_ptr<flyx::cuda::BusBill> bus_bill;
+  flyx::cuda::BusBill::OpenMaintenance open_maintenance;
   unsigned long long seq_no = 0, read_no = 0;
   struct PendingOp {
     char kind = 0;  // 'P' prefill entry, 'R' round entry
@@ -1439,6 +1494,10 @@ struct Pass {
   const MoeBlock* next_moe = nullptr;       // the MoE right after this node (forward_nodes): its L2 warm-up
   const RelAttnBlock* next_attn = nullptr;  // the attention right after this node: its L2 warm-up
   SplitRound* split = nullptr;  // records host boundaries during split capture
+  BusBill* audit = nullptr;
+  // Row classes (bit 0: fewer than kHybridTakeWideRows rows, bit 1: more) whose rounds the per-token hybrid runs
+  // plain: their MoE layers record none of the hand-off (hybrid_round).
+  uint8_t hybrid_plain = 0;
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }
@@ -1503,6 +1562,10 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
+// runtime/plan_facts.cpp: the plan chooser's figures (ABI 63).
+int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
+// The hybrid's online take restarted between requests (ABI 64).
+int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 void seq_free(flyx_seq* s);
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out);

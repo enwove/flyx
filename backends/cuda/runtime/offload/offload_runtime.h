@@ -30,11 +30,20 @@ class OffloadRuntime {
   void request_boundary(bool begin, cudaStream_t stream);
   // The hybrid cold experts' workers (mapped experts with option expert_hybrid): null without them.
   HybridPool* hybrid() const;
-  void hybrid_wake() const;
+  void hybrid_wake(bool hands_off = true) const;  // HybridPool::wake
   // Shared while a pass or round is enqueued (ExpertAddressSpace::reading); empty without mapped experts.
   std::shared_lock<std::shared_mutex> expert_reads();
   void report(FILE* file);
   void count_fully_resident(size_t routes);
+  // Decode rounds since load (the plan chooser, plan_facts): routed (row, expert) pairs and the cold ones; the CPU
+  // path's cold bytes and seconds; resident experts a layer, mean over the offloaded layers (0: not known).
+  // cpu_path_cold: on the mapped path, of its routes the ones the CPU path's placement would have missed (0 there).
+  void decode_counts(uint64_t* pairs, uint64_t* cold, uint64_t* cpu_bytes, double* cpu_seconds, double* resident,
+                     uint64_t* cpu_path_cold) const;
+  // What a switch of the cold path redoes, as this load timed it (plan_facts): the CPU path's pool start and expert
+  // exchanges, the mapped path's page redistributions past the load's.
+  void switch_counts(double* pool_seconds, double* exchange_seconds, uint64_t* exchanges, double* redistribute_seconds,
+                     uint64_t* pages) const;
   ExpertAddressSpace& mapped_experts();
   bool maps_experts() const { return bool(mapped_); }
   bool wraps_node(size_t block) const;
@@ -46,6 +55,7 @@ class OffloadRuntime {
 
  private:
   static void maintain_locked(flyx_bmodel* m, ColdWorkspace& ws);
+  void place_from_profile(flyx_bmodel* m, const struct OffloadPlan& plan);
   OffloadStats stats_;
   std::unique_ptr<ExpertAddressSpace> mapped_;
   std::unique_ptr<LayerRing> layers_;

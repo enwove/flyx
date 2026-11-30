@@ -585,6 +585,32 @@ void round_groups(const float* input, ColdQ8* bytes, float* floats, int cols, Cp
 }
 }  // namespace
 
+const ColdCpu& cold_cpu() {
+  static const ColdCpu cpu = [] {
+    ColdCpu c;
+#ifdef FLYX_AVX2
+    c.avx2 = has_avx2();
+    c.avx512 = has_avx512();
+    c.vnni = has_vnni();
+#endif
+    return c;
+  }();
+  return cpu;
+}
+
+const float* cold_half_values() {
+#ifdef FLYX_AVX2
+  return half_scales();
+#else
+  static const auto table = [] {
+    std::vector<float> values(65536);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = float(half(uint16_t(i)));
+    return values;
+  }();
+  return table.data();
+#endif
+}
+
 void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit) {
   round_groups<true>(input, out, nullptr, cols, limit);
 }

@@ -11,6 +11,7 @@
 //   committing the accepted rows and rolling back inside the last rounds are
 //   both folds of a saved state, never a recompute of the prompt.
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/regions/layers.h"
 #include "core/interfaces/memory_policy.h"
@@ -223,6 +224,36 @@ OptionSpec kernel_int_choice_opt(const char* name, int KernelOptions::*ptr, std:
   };
 }
 
+// A kernel option of named values or auto (the default: `given` false, the value the struct's own until a load
+// resolves it); a named value sets `given`, which keeps it at load and in the description.
+OptionSpec auto_name_choice_opt(const char* name, int KernelOptions::*ptr, bool BackendOptions::*given,
+                                std::initializer_list<const char*> names) {
+  std::vector<const char*> choices(names);
+  return {
+      name,
+      [ptr, given, choices](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+        if (val == "auto") {
+          o->kernels.*ptr = KernelOptions{}.*ptr;
+          o->*given = false;
+          return true;
+        }
+        for (size_t i = 0; i < choices.size(); ++i)
+          if (val == choices[i]) {
+            o->kernels.*ptr = int(i);
+            o->*given = true;
+            return true;
+          }
+        *err = "bad value \"" + val + "\" for " + key;
+        return false;
+      },
+      [name, ptr, given, choices](const BackendOptions& o, const BackendOptions& def) -> std::string {
+        const int v = o.kernels.*ptr;
+        if (v == def.kernels.*ptr && !(o.*given)) return "";
+        return std::string(name) + "=" + (v >= 0 && size_t(v) < choices.size() ? choices[size_t(v)] : "?");
+      },
+  };
+}
+
 OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
   return {name,
           [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
@@ -238,9 +269,9 @@ OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
 OptionSpec share_opt(const char* name, int BackendOptions::*field) {
   OptionSpec spec = whole_opt(name, field);
   spec.parse = [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
-    int v = value == "-2" ? -2 : -1;
-    if (value != "-1" && value != "-2" && (!parse_whole_val(key, value, &v, error) || v > 100))
-      return *error = key + " takes -1 (the online share), -2 (the measured take) or a percent from 0 to 100, not \"" +
+    int v = value == "-3" ? -3 : value == "-2" ? -2 : -1;
+    if (value != "-3" && value != "-1" && value != "-2" && (!parse_whole_val(key, value, &v, error) || v > 100))
+      return *error = key + " takes -3 (timed per token), -1 (the online share), -2 (the measured take) or a percent from 0 to 100, not \"" +
                       value + "\"", false;
     options->*field = v;
     return true;
@@ -250,17 +281,48 @@ OptionSpec share_opt(const char* name, int BackendOptions::*field) {
 
 const std::vector<OptionSpec>& option_specs() {
   static const std::vector<OptionSpec> specs = {
+      flag_opt("ddr_probe", &BackendOptions::ddr_probe),
+      whole_opt("bus_bill", &BackendOptions::bus_bill),
       whole_opt("gpu_layers", &BackendOptions::gpu_layers),
       whole_opt("gpu_experts", &BackendOptions::gpu_experts),
       whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),
       whole_opt("expert_threads", &BackendOptions::expert_threads),
       whole_opt("expert_simd", &BackendOptions::expert_simd),
-      whole_opt("expert_hybrid", &BackendOptions::expert_hybrid),
+      {"expert_hybrid",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->expert_hybrid_given = true;
+         return parse_whole_val(key, val, &o->expert_hybrid, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_hybrid != def.expert_hybrid || o.expert_hybrid_given
+                    ? "expert_hybrid=" + std::to_string(o.expert_hybrid)
+                    : "";
+       }},
+      {"expert_path",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "mapped", "hybrid", "cpu"}, err)) return false;
+         o->expert_path = val == "mapped" ? 1 : val == "hybrid" ? 2 : val == "cpu" ? 3 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         static const char* names[] = {"auto", "mapped", "hybrid", "cpu"};
+         return o.expert_path ? std::string("expert_path=") + names[o.expert_path & 3] : "";
+       }},
+      {"expert_path_cache",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
+         o->expert_path_cache = val;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_path_cache != def.expert_path_cache ? "expert_path_cache=" + o.expert_path_cache : "";
+       }},
       share_opt("expert_hybrid_share", &BackendOptions::expert_hybrid_share),
       whole_opt("expert_hybrid_threads", &BackendOptions::expert_hybrid_threads),
       whole_opt("expert_hybrid_wait_us", &BackendOptions::expert_hybrid_wait_us),
       flag_opt("expert_gather", &BackendOptions::expert_gather),
       flag_opt("expert_overlap", &BackendOptions::expert_overlap),
+      flag_opt("expert_split_strict", &BackendOptions::expert_split_strict),
       {"expert_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
@@ -279,10 +341,37 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.expert_hybrid_cache != def.expert_hybrid_cache ? "expert_hybrid_cache=" + o.expert_hybrid_cache : "";
        }},
-      flag_opt("expert_direct", &BackendOptions::expert_direct),
+      {"expert_direct",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->expert_direct_given = true;
+         return parse_flag_val(key, val, &o->expert_direct, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_direct != def.expert_direct || o.expert_direct_given
+                    ? std::string("expert_direct=") + (o.expert_direct ? "1" : "0")
+                    : "";
+       }},
       flag_opt("expert_ticket", &BackendOptions::expert_ticket),
       flag_opt("expert_mapped_output", &BackendOptions::expert_mapped_output),
       flag_opt("expert_integer", &BackendOptions::expert_integer),
+      flag_opt("expert_cpu_kernels", &BackendOptions::expert_cpu_kernels),
+      // auto (the default): resolve_nvfp4_decode's choice at load (gpu on an NVFP4 expert file under q8x, else ggml).
+      {"expert_cpu_order",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "ggml", "gpu"}, err)) return false;
+         o->expert_cpu_gpu_order = val == "gpu";
+         o->expert_cpu_order_given = val != "auto";
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_cpu_gpu_order != def.expert_cpu_gpu_order || o.expert_cpu_order_given
+                    ? std::string("expert_cpu_order=") + (o.expert_cpu_gpu_order ? "gpu" : "ggml")
+                    : "";
+       }},
+      whole_opt("expert_cpu_profile", &BackendOptions::expert_cpu_profile),
+      flag_opt("expert_cpu_pool", &BackendOptions::expert_cpu_pool),
+      whole_opt("expert_cpu_spin_us", &BackendOptions::expert_cpu_spin_us),
+      flag_opt("expert_cpu_handoff", &BackendOptions::expert_cpu_handoff),
       flag_opt("expert_adapt", &BackendOptions::expert_adapt),
       flag_opt("expert_global", &BackendOptions::expert_global),
       flag_opt("profile", &BackendOptions::profile),
@@ -553,6 +642,21 @@ const std::vector<OptionSpec>& option_specs() {
       // Inkling-2's rounds (kEnvAliases: the environment spellings they had before they were options).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
+      // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
+      // fast).
+      auto_name_choice_opt("moe_nvfp4_rounds", &KernelOptions::moe_nvfp4_rounds, &BackendOptions::nvfp4_rounds_given,
+                           {"mma", "vec", "q8"}),
+      auto_name_choice_opt("moe_situ", &KernelOptions::moe_situ, &BackendOptions::moe_situ_given, {"fast", "exact"}),
+      // moe_nvfp4_rounds' spelling of 2026-11-29: 1 vec, 0 mma (moe_nvfp4_rounds names the choice it makes).
+      {"moe_vec_rounds",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         bool vec = false;
+         if (!parse_flag_val(key, val, &vec, err)) return false;
+         o->kernels.moe_nvfp4_rounds = vec ? kNvfp4RoundsVec : kNvfp4RoundsMma;
+         o->nvfp4_rounds_given = true;
+         return true;
+       },
+       [](const BackendOptions&, const BackendOptions&) -> std::string { return ""; }},
       kernel_flag_opt("moe_mmq", &KernelOptions::moe_mmq),
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
       {"warm",
@@ -779,6 +883,9 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
+    std::string nvfp4_decode, expert_path;
+    resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);
+    resolve_expert_path(*desc, &resolved, &expert_path);
     if (!nvfp4_inputs(*desc, &resolved.kernels.prefill_fp4, &err)) return fail(err);
     if (resolved.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
@@ -863,6 +970,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (inputs.empty()) inputs = "exact";
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s; inputs %s\n", describe(m->opt).c_str(),
                    table.c_str(), inputs.c_str());
+      if (!nvfp4_decode.empty()) std::fprintf(stderr, "flyx-cuda: NVFP4 decode %s\n", nvfp4_decode.c_str());
+      if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());
     }
   }
   // The kernels' hard limits, before anything is allocated for the model.
@@ -872,6 +981,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   try {
     CK(cudaSetDevice(0));
     CK(cudaFree(nullptr));  // the context, here rather than in the first upload
+    if (m->opt.ddr_probe || (m->opt.expert_hybrid && m->opt.expert_hybrid_share == -3))
+      m->ddr = machine_ddr_envelope(m->verbose);
     t[1] = load_clock();
     bind(m.get(), *desc, &load_times);
     t[2] = load_clock();
@@ -1002,6 +1113,7 @@ void close_model(flyx_bmodel* m) {
                  batch->launched, double(batch->sequences) / batch->launched, double(batch->rows) / batch->launched,
                  batch->captured);
   if (m->offload) m->offload->report(stderr);
+  if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;
 }
 
@@ -1033,7 +1145,7 @@ const flyx_backend_api kApi = {
     prefill_align, device_stats, ready, set_reply, snapshot_bytes, snapshot_save, snapshot_load, launch_batch,
     pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size, trim, graph_stats, prefill_snapshot,
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
-    request_boundary,
+    request_boundary, plan_facts, plan_apply,
 };
 
 }  // namespace flyx::cuda

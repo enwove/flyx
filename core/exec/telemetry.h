@@ -115,6 +115,9 @@ struct TelemetrySnapshot {
     // history they continue, on any other slot (a new one, one of no key, or one reclaimed from another key).
     int64_t keyed = 0, keyed_own = 0, keyed_adopted = 0, keyed_other = 0;
   } totals;
+  // The plan chooser's shadow record of the last request that completed alone (PlanShadow, plan_record_json); ""
+  // without one.
+  std::string plan_json;
   double started_at = 0;          // unix seconds the server started
   double loaded_at = 0;           // unix seconds the served model finished loading (0: none served)
 };

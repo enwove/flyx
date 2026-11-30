@@ -176,6 +176,14 @@ void apply_environment(EngineOptions* o) {
     if (const auto v = os::env_bool(env::kAdaptive)) o->adaptive = *v;
   if (!o->learn_costs_given)
     if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
+  if (const auto v = os::env_bool(env::kPlanShadow)) o->plan_shadow = *v;
+  if (const std::string plan = os::getenv_str(env::kPlan); plan == "live")
+    o->plan_live = o->plan_shadow = true;
+  else if (plan == "off")
+    o->plan_shadow = o->plan_live = false;
+  if (const std::string v = os::getenv_str(env::kWidePrefill); v == "all") o->wide_prefill_cpu = true;
+  else if (v == "mapped") o->wide_prefill_cpu = false;
+  if (o->plan_calibration.empty()) o->plan_calibration = os::getenv_str(env::kPlanCalibration);
 }
 
 namespace {
@@ -985,6 +993,14 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
   }
   const bool fit_experts = resident_experts < 0, fit_layers = resident_layers < 0;
+  // The cold-expert path the backend picks for itself (expert_path auto, neither of the older expert_direct and
+  // expert_hybrid given): beside a named drafter its pick must load (take_mapped_path, below).
+  const bool cold_path_auto = [&] {
+    const std::string path = interfaces::backend_opt_get(clean_backend_opts, "expert_path");
+    return (path.empty() || path == "auto") && interfaces::backend_opt_get(clean_backend_opts, "expert_direct").empty() &&
+           interfaces::backend_opt_get(clean_backend_opts, "expert_hybrid").empty();
+  }();
+  bool cold_path_mapped = false;  // the load gave auto's CPU path up for the GPU's bits, beside the named drafter
   auto make_open_options = [&]() {
     flyx_open_options oo{};
     oo.gpu_experts_plus_one = flyx_encode_cap(resident_experts);
@@ -1260,6 +1276,57 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       s += " --gpu-experts N gives both one split.";
     return s;
   };
+  // Where the backend picked the CPU path itself (cold_path_auto) and a named drafter's load would fail on plain
+  // decoding's split (above), the load takes a path whose tokens no split moves (the GPU's bits): the hybrid under the
+  // q8 rounds (the owner's choice of 2026-11-30: of those the nearest to the CPU path's speed), or under the rounds the
+  // options name, and the mapped path where those are the tensor cores' (mma: the hybrid hands no gate|up to the CPU
+  // under them).  Plain decoding gives the same tokens with the same options (Gate 4 per path; the plan is
+  // drafter-aware, RFC 3.8).  It starts over from the state the first attempt had.
+  struct StartState {
+    int resident_experts, resident_layers, prefill_cap, ple_placement;
+    interfaces::VisionDeviceMode vdev;
+    std::string vision_device;
+    std::vector<LoadAdjustment> adjustments;
+    interfaces::DraftWeightsMode dw;
+  };
+  std::optional<StartState> start;
+  auto take_mapped_path = [&](const std::string& why) {
+    if (!cold_path_auto || cold_path_mapped || !drafter_named || !start) return false;
+    cold_path_mapped = true;
+    if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
+    resident_experts = start->resident_experts;
+    resident_layers = start->resident_layers;
+    prefill_cap_ = start->prefill_cap;
+    ple_placement = start->ple_placement;
+    vdev = start->vdev;
+    opt_.vision_device = start->vision_device;
+    load_adjustments_ = start->adjustments;
+    cur_dw = start->dw;
+    probe = Probe::none;
+    probe_split = kept_for_drafter = kept_split_for_drafter = false;
+    plain_loaded = -1;
+    before_probe.reset();
+    plain_experts.reset();
+    fitter = plan::ResidencyFitter{};
+    session_host_least = 0;
+    const std::string rounds = interfaces::backend_opt_get(clean_backend_opts, "moe_nvfp4_rounds"),
+                      vec = interfaces::backend_opt_get(clean_backend_opts, "moe_vec");
+    const bool mma = rounds == "mma" || (rounds.empty() && vec == "0");
+    const std::string path = mma ? "mapped" : "hybrid";
+    const std::string extra =
+        "expert_path=" + path + (mma || !rounds.empty() || !vec.empty() ? "" : ",moe_nvfp4_rounds=q8");
+    clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + extra;
+    upsert_adj("expert_path", "auto", path,
+               "Cold experts on the " + path + " path (" + extra + ", the GPU's bits) beside --drafter " +
+                   opt_.drafter + ": the CPU path would keep plain decoding's split, " + why +
+                   " (plain decoding gives these tokens with " + extra + ")");
+    log::info("flyx: %s beside --drafter %s, not auto's CPU path: plain decoding's split %s", extra.c_str(),
+              opt_.drafter.c_str(), why.c_str());
+    return true;
+  };
+  auto split_name = [](int n) {
+    return n < 0 ? std::string("every expert resident") : std::to_string(n) + " resident experts per layer";
+  };
   auto fit_weights = [&](const flyx_load_estimate& current, uint64_t free, uint64_t total, bool retry,
                          uint64_t shortfall) {
     auto host_room = [&] {
@@ -1352,6 +1419,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     session_host_least = 0;
     return true;
   };
+  start = StartState{resident_experts, resident_layers, prefill_cap_, ple_placement, vdev, opt_.vision_device,
+                     load_adjustments_, cur_dw};
   // Pre-flight backend-reported VRAM check (avoids wasting seconds uploading weights that cannot fit).
   if (opt_.elastic_load && api_->estimate_load) {
     uint64_t free_vram = 0, total_vram = 0;
@@ -1364,8 +1433,13 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
         uint64_t room = free_vram - std::min(reserve, free_vram);
         if (est.min_runtime_bytes > room || est.weights_bytes > room - est.min_runtime_bytes) {
           if (!step_down(/*comfort_only=*/false, &est, free_vram, total_vram) &&
-              !fit_weights(est, free_vram, total_vram, false, 0))
+              !fit_weights(est, free_vram, total_vram, false, 0)) {
+            // The estimate already finds no room for plain decoding's split beside the drafter: no upload tries it.
+            if (kept_split_for_drafter && plain_experts &&
+                take_mapped_path(split_name(*plain_experts) + " by the load's estimate, which leaves it no room"))
+              continue;
             break;
+          }
           continue;
         }
         room -= est.min_runtime_bytes + est.weights_bytes;
@@ -1411,8 +1485,12 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       flyx_load_estimate est{};
       uint64_t free = 0, total = 0;
       query_vram(&free, &total);
+      // Mapped experts read a pass's cold banks over the link once a pass; the CPU path stages every cold bank for
+      // every pass (hybrid_moe.cpp: streamed_prefill), so fewer, wider passes save it more.  It widens only where
+      // asked (FLYX_WIDE_PREFILL=all): its tokens at another pass size are another plan's (pass rows are part of the
+      // per-request plan, RFC 3.8), and the plan chooser prices the trade first (plan_shadow).
       mapped_prefill = query_estimate(free, total, &est) && resident_experts < est.experts_per_layer &&
-                       est.offload_pinned_bytes && !est.cpu_experts;
+                       (est.cpu_experts ? opt_.wide_prefill_cpu : est.offload_pinned_bytes != 0);
     }
     bool opened = false;  // the weights fit: what ran short came after them
     if (const int rc = api_->open(&model_->desc(), &oo, &bm_); rc != 0) {
@@ -1484,6 +1562,28 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       retry_prefill = true;
       ok = false;
     }
+    if (ok && probe_split) {
+      // The drafter loaded at a split this load's retries found, which fails the load below, unless the mapped path
+      // can take it.
+      const std::string why =
+          resident_experts != plain_loaded
+              ? split_name(plain_loaded) + ", where the drafter fits only " + split_name(resident_experts)
+              : split_name(plain_loaded) + " by this load's own attempts, where plain decoding's own load can settle "
+                                           "elsewhere";
+      if (cold_path_auto && !cold_path_mapped && drafter_named) {
+        plans_.free(api_);
+        if (bm_) {
+          api_->close(bm_);
+          bm_ = nullptr;
+        }
+        budget_ = plan::Budget{};
+        ledger_.set_budget(0);
+        if (take_mapped_path(why)) {
+          retry_wide_rows = 0;
+          continue;
+        }
+      }
+    }
     if (ok) break;
 
     if (!retry_prefill && (!opt_.elastic_load || !oom)) {
@@ -1534,6 +1634,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
                   (opened && smaller_prefill()) || fits();
     // Plain decoding's own load first: the target alone, from the split it was held to.
     if (!fitted && kept_split_for_drafter && probe == Probe::none) fitted = begin_plain_probe();
+    if (!fitted && kept_split_for_drafter && plain_experts &&
+        take_mapped_path(probe == Probe::plain ? std::string("where plain decoding does not load either")
+                                               : split_name(*plain_experts) + ", which leaves it no room"))
+      continue;
     if (!fitted) {
       if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
       *err = attempt_err;
@@ -1615,6 +1719,50 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     const std::string dw_tag = active_draft_weights_.empty() ? "" : (" (" + active_draft_weights_ + ")");
     log::warn("flyx: active config: drafter=%s%s, vision=%s, context=%d", drafter_.c_str(), dw_tag.c_str(),
               has_vision() ? opt_.vision_device.c_str() : "off", opt_.max_ctx);
+  }
+  if (opt_.plan_shadow && api_->plan_facts && api_->estimate_load) {
+    // The chooser's candidates and their layouts (shadow mode: it logs, the load's plan runs).
+    std::unique_ptr<interfaces::Model> plain_target;
+    PlanShadow::LoadState ps;
+    ps.api = api_;
+    ps.bm = bm_;
+    ps.model = model_.get();
+    ps.tiers = tiers;
+    ps.budget = &budget_;
+    ps.free_vram = device_.mem_free;
+    ps.total_vram = device_.mem_total;
+    ps.device_reserve = device_reserve(device_.mem_total);
+    ps.prefill_chunk = prefill_chunk_;
+    ps.prefill_align = prefill_align_;
+    ps.max_ctx = opt_.max_ctx;
+    ps.resident_experts = resident_experts;
+    ps.has_drafter = model_->drafters() > 0 && opt_.speculative;
+    ps.cpu_split_refused = cold_path_mapped;
+    ps.live = opt_.plan_live;
+    ps.calibration_file = opt_.plan_calibration;
+    ps.verbose = opt_.verbose;
+    ps.estimate = [&](const std::string& extra, bool plain, flyx_load_estimate* out) {
+      const interfaces::Model* m = model_.get();
+      if (plain && (model_->drafters() > 0 || model_->vision())) {
+        if (!plain_target) {
+          interfaces::ModelOptions base = mo;
+          base.drafter = "none";
+          base.speculative = false;
+          base.vision = false;
+          std::string why;
+          plain_target = interfaces::open_model(file_, base, &why);
+        }
+        if (!plain_target) return false;
+        m = plain_target.get();
+      }
+      flyx_open_options oo = make_open_options();
+      const std::string opts = clean_backend_opts.empty() ? extra : clean_backend_opts + "," + extra;
+      oo.options = opts.c_str();
+      *out = {};
+      return api_->estimate_load(&m->desc(), &oo, device_.mem_free, device_.mem_total, out) == 0;
+    };
+    plan_shadow_ = std::make_unique<PlanShadow>();
+    if (!plan_shadow_->init(ps)) plan_shadow_.reset();
   }
   t[6] = os::now_ms();
   if (opt_.verbose)

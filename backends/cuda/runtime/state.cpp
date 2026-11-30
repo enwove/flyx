@@ -927,7 +927,10 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   s->arena_host_bytes = probe.arena_host_bytes;
   try {
     build_seq(m, layout->max_ctx, s.get());
-    if (m->offload && !capture_only) m->offload->on_session_open(m, s->st);
+    if (m->offload && !capture_only) {
+      if (m->opt.bus_bill) s->open_maintenance = BusBill::open_session(m, s.get());
+      else m->offload->on_session_open(m, s->st);
+    }
     if (auto* pool = m->offload && !capture_only ? m->offload->hybrid() : nullptr; pool && s->own.hybrid_box)
       pool->add(s->own.hybrid_box);
   } catch (const OutOfDeviceMemory& e) {
@@ -1801,7 +1804,10 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     }
     if (dv) CK(cudaStreamCreateWithFlags(&s->dv.body, cudaStreamNonBlocking));
     s->dv.skip_noop = m->opt.dv_conditional;
-    for (auto& e : s->ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    const bool time_hybrid = m->opt.expert_hybrid_share == -3 && m->offload && m->offload->hybrid() &&
+                             !m->ddr.points.empty();
+    if (time_hybrid) s->hybrid_timing = std::make_unique<flyx_seq::TimedHybridRound[]>(kRing);
+    for (auto& e : s->ev) CK(cudaEventCreateWithFlags(&e, time_hybrid ? cudaEventDefault : cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&s->idle_ev, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&s->ready_ev, cudaEventDisableTiming));
     if (s->arena_dev_bytes > 0) {
