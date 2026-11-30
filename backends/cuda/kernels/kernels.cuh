@@ -509,10 +509,12 @@ void gemm_skinny_mt_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, 
 // A round's 1..64 rows of bf16 weights a launch on k_gemm_skinny_fold (candidates.toml, bf16_fold), x's float32 rows
 // staged as bf16 in the launch's scratch (x null: the bf16 rows a fused producer wrote there), which must hold them:
 // the 1..16-row kernel's 16 chunks, each chunk's sum folded into the row's total in chunk order as it ends, `group`
-// chunks at a time, a block `warps` warps of 8 columns over `tiles` tiles of 16 rows; every row the bits the
-// 1..16-row kernel gives it (those of gemm_skinny_mt_cfg's 16-chunk configurations).
+// chunks at a time, a block `warps` warps of 8 columns over `tiles` tiles of 16 rows, its weights loaded as `load`
+// says (kFoldLoadNc: not kept in L1; kFoldLoadCs: ld.global.cs, evicted first from L1 and L2: the same values); every
+// row the bits the 1..16-row kernel gives it (those of gemm_skinny_mt_cfg's 16-chunk configurations).
+constexpr int kFoldLoadNc = 0, kFoldLoadCs = 1;
 struct FoldConfig {
-  int warps, tiles, group;
+  int warps, tiles, group, load;
 };
 extern const FoldConfig kFoldConfigs[];
 extern const int kFoldConfigCount;

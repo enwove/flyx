@@ -264,26 +264,32 @@ if x2_t and x2c_t and plain_t:
           "a table of bf16 rules alone (sm_90): its bf16 ones, for two parts too", [hex(v) for v in got[3]])
 
 # A round's GEMMs of 17..64 rows on a linear's weights on k_gemm_skinny_fold (bf16_fold): a table's shapes alone, rules
-# naming compiled configurations for rows within 17..64, each at most once (the rest the shape's bf16_rows rules); a
-# pruned build compiles what they reach on their architecture (kReachBf16Fold), the defaults none.
+# naming compiled configurations for rows within 17..64, each at most once (the rest the shape's bf16_rows rules), a
+# configuration's weights loaded "nc" where it names no load, else as it names ("cs"); a pruned build compiles what
+# they reach on their architecture (kReachBf16Fold), the defaults none.
 FOLD = ('sku = "a"\narchitectures = ["12.0"]\n[[gemm]]\nformat = "bf16_fold"\nn = 5120\nk = 6144\nrules = [\n'
         '  { rows = [17, 32], warps = 8, tiles = 1, group = 4 },\n'
-        '  { rows = [33, 64], warps = 7, tiles = 2, group = 4 },\n]\n'
+        '  { rows = [33, 64], warps = 7, tiles = 2, group = 4, load = "cs" },\n]\n'
         '[[gemm]]\nformat = "bf16_fold"\nn = 14336\nk = 5120\n'
-        'rules = [{ rows = [49, 64], warps = 10, tiles = 2, group = 4 }]\n')
+        'rules = [{ rows = [49, 64], warps = 10, tiles = 2, group = 4, load = "nc" }]\n')
 fold_t, err = generate({"a": FOLD})
 check(fold_t is not None, "a table with bf16_fold rules generates", err)
 if fold_t and plain_t:
     listed = fold_t.split("#define FLYX_BF16_FOLD(X)")[1].split("#define FLYX_BF16_FOLD_COUNT")[0]
     fold = {tuple(int(v) for v in m.groups()[1:]): int(m.group(1))
-            for m in re.finditer(r"X\((\d+), (\d+), (\d+), (\d+)\) \\", listed)}
+            for m in re.finditer(r"X\((\d+), (\d+), (\d+), (\d+), (\d+)\) \\", listed)}
+    check((7, 2, 4, 0) in fold and (7, 2, 4, 1) in fold and fold[(7, 2, 4, 0)] != fold[(7, 2, 4, 1)],
+          "the candidates' configurations of one shape of blocks in either load are two (load 0 nc, 1 cs)",
+          sorted(fold))
     rules = entries(fold_t, "kRules")
-    want = [f"{{0, 5, 5120, 6144, 17, 32, {fold[(8, 1, 4)]}}}", f"{{0, 5, 5120, 6144, 33, 64, {fold[(7, 2, 4)]}}}",
-            f"{{0, 5, 14336, 5120, 49, 64, {fold[(10, 2, 4)]}}}"]
-    check(rules == want, "its rules name bf16_fold configurations (fmt 5), some rows of a shape alone", rules)
+    want = [f"{{0, 5, 5120, 6144, 17, 32, {fold[(8, 1, 4, 0)]}}}",
+            f"{{0, 5, 5120, 6144, 33, 64, {fold[(7, 2, 4, 1)]}}}",
+            f"{{0, 5, 14336, 5120, 49, 64, {fold[(10, 2, 4, 0)]}}}"]
+    check(rules == want, "its rules name bf16_fold configurations (fmt 5) in the load they name (nc where none), "
+          "some rows of a shape alone", rules)
     fold_reach = lambda t: [int(v.rstrip("u"), 16) for v in
                             re.search(r"kReachBf16Fold\[7\] = \{(.*?)\};", t).group(1).split(", ")]
-    bits = 1 << fold[(8, 1, 4)] | 1 << fold[(7, 2, 4)] | 1 << fold[(10, 2, 4)]
+    bits = 1 << fold[(8, 1, 4, 0)] | 1 << fold[(7, 2, 4, 1)] | 1 << fold[(10, 2, 4, 0)]
     check(fold_reach(fold_t) == [bits if b >= 5 else 0 for b in range(7)],
           "they are reached on their architecture (sm_120) and in a build for any",
           [hex(v) for v in fold_reach(fold_t)])
@@ -295,6 +301,9 @@ for rules, why in (("{ rows = [17, 40], warps = 8, tiles = 1, group = 4 }, { row
                     "group = 4 }", "rows twice"),
                    ("{ rows = [9, 32], warps = 8, tiles = 1, group = 4 }", "rows past 17..64"),
                    ("{ rows = [17, 64], warps = 9, tiles = 1, group = 4 }", "a configuration not compiled"),
+                   ("{ rows = [17, 64], warps = 10, tiles = 2, group = 4, load = \"cs\" }",
+                    "a load not compiled for its configuration"),
+                   ("{ rows = [17, 64], warps = 7, tiles = 2, group = 4, load = \"lu\" }", "a load of no kind"),
                    ("{ rows = [17, 64], warps = 8, tiles = 1, group = 4, nt = 2 }", "a key of another kernel")):
     _, err = generate({"a": f'sku = "a"\n[[gemm]]\nformat = "bf16_fold"\nn = 5120\nk = 6144\nrules = [{rules}]\n'})
     check(err is not None and "bf16_fold" in err, f"refused: a bf16_fold rule of {why}", err)
@@ -311,20 +320,26 @@ with tempfile.TemporaryDirectory() as d:
     except SystemExit as e:
         err = str(e)
 check(err is not None and "tiles 1, 2 or 4" in err, "refused: a bf16_fold configuration of 3 tiles", err)
-with open(CANDIDATES, encoding="utf-8") as f:
-    big_fold = f.read().replace("[[nvfp4_skinny]]", "[[bf16_fold]]\nwarps = 8\ntiles = 4\ngroup = 8\n\n"
-                                                    "[[nvfp4_skinny]]", 1)
-with tempfile.TemporaryDirectory() as d:
-    path = os.path.join(d, "candidates.toml")
-    open(path, "w", encoding="utf-8").write(big_fold)
-    try:
-        with contextlib.redirect_stderr(io.StringIO()):
-            gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
-        err = None
-    except SystemExit as e:
-        err = str(e)
-check(err is not None and "shared memory" in err,
-      "refused: a bf16_fold configuration whose rows take more shared memory than every release architecture has", err)
+for extra, what in (("", "a bf16_fold configuration"), ('load = "cs"\n', "a bf16_fold configuration loading cs"),
+                    ('load = "lu"\n', None)):
+    with open(CANDIDATES, encoding="utf-8") as f:
+        big_fold = f.read().replace("[[nvfp4_skinny]]", "[[bf16_fold]]\nwarps = 8\ntiles = 4\ngroup = 8\n" + extra +
+                                    "\n[[nvfp4_skinny]]", 1)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "candidates.toml")
+        open(path, "w", encoding="utf-8").write(big_fold)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+            err = None
+        except SystemExit as e:
+            err = str(e)
+    if what:
+        check(err is not None and "shared memory" in err, f"refused: {what} whose rows take more shared memory than "
+              "every release architecture has", err)
+    else:
+        check(err is not None and "loads its weights nc or cs" in err, "refused: a bf16_fold configuration of a load "
+              "of no kind", err)
 
 # A drafting pass's K partition is K's alone (draft_chunks), in every table: a bf16_draft rule names the tile and the
 # unroll, and serves a shape in its K's chunks (the shapes no table lists: in either partition, by K at run time).

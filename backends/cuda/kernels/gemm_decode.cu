@@ -90,7 +90,7 @@ __host__ __device__ constexpr bool bf16_mt_active(int cc) {
 #endif
 }
 
-template <int WARPS, int TILES, int GROUP>
+template <int WARPS, int TILES, int GROUP, int LOAD>
 __host__ __device__ constexpr bool bf16_fold_active(int cc) {
 #if FLYX_TUNE_CANDIDATES
   (void)cc;
@@ -98,8 +98,8 @@ __host__ __device__ constexpr bool bf16_fold_active(int cc) {
 #else
   const unsigned mask = tables::kReachBf16Fold[tables::arch_bucket(cc)];
   bool hit = false;
-#define X(i, w, t, g) \
-  if ((mask & (1u << i)) && w == WARPS && t == TILES && g == GROUP) hit = true;
+#define X(i, w, t, g, l) \
+  if ((mask & (1u << i)) && w == WARPS && t == TILES && g == GROUP && l == LOAD) hit = true;
   FLYX_BF16_FOLD(X)
 #undef X
   return hit;
@@ -548,6 +548,13 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(const T* x, int ldk,
 #endif
 }
 
+// A lane's 8 weights of a span for k_gemm_skinny_fold, as its configuration's load flavor loads them.
+template <int LOAD>
+__device__ __forceinline__ uint4 fold_load(const bf16* p) {
+  if constexpr (LOAD == kFoldLoadCs) return ldg_cs(p);
+  else return ldg_stream(p);
+}
+
 // A round's rows past 16 with its chunks folded in order: k_gemm_skinny's MMAs, chunks and sum for every row, so its
 // bits, with each chunk's sum added to the row's total (from zero, in chunk order: the 1..16-row kernel's ordered sum)
 // once the chunk is done, so that only GROUP chunks are summed at a time and a block's warps take columns, not chunks.
@@ -560,14 +567,15 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(const T* x, int ldk,
 // in launch order: (column tile, row group) a block, row groups fastest) read the columns' weights from DRAM once,
 // the others from L2, so a GEMM of few columns still fills the SMs.  The blocks of the first wave (first_wave: the
 // blocks resident at once) ask L2 for their columns' first step of weights before they wait for the kernel before
-// (weights no kernel writes), so their first loads after the wait find them there.  x: the bf16 rows (stride ldk),
+// (weights no kernel writes), so their first loads after the wait find them there.  LOAD: how the weights load
+// (kFoldLoadNc: ldg_stream; kFoldLoadCs: ldg_cs, evicted first), the same values.  x: the bf16 rows (stride ldk),
 // which the kernel before writes (no __restrict__).
-template <int WARPS, int TILES, int GROUP>
+template <int WARPS, int TILES, int GROUP, int LOAD>
 __global__ void __launch_bounds__(32 * WARPS, 1) k_gemm_skinny_fold(const bf16* x, int ldk, const bf16* __restrict__ W,
                                                                     int N, int K, float* __restrict__ y, int ldy,
                                                                     int rows, int accumulate, int first_wave) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!bf16_fold_active<WARPS, TILES, GROUP>(__CUDA_ARCH__ / 10)) {
+  if constexpr (!bf16_fold_active<WARPS, TILES, GROUP, LOAD>(__CUDA_ARCH__ / 10)) {
     __trap();
   } else {
 #endif
@@ -605,7 +613,7 @@ __global__ void __launch_bounds__(32 * WARPS, 1) k_gemm_skinny_fold(const bf16* 
 #pragma unroll
     for (int s = 0; s < SPANS; ++s) {
       const int sp = span_of(st, s);
-      w[s] = wv && sp < spans ? ldg_stream(wp + sp * 32) : make_uint4(0, 0, 0, 0);
+      w[s] = wv && sp < spans ? fold_load<LOAD>(wp + sp * 32) : make_uint4(0, 0, 0, 0);
     }
   };
   float acc[GROUP][TILES][4], tot[TILES][4];
@@ -1951,13 +1959,13 @@ void gemm_draft_cfg(int cfg, const bf16* x, int ldx, int K, const MtGroups& gs, 
 
 // ---- a round's 17..64 rows, its chunks folded in order: k_gemm_skinny_fold ------------------------------------------
 namespace {
-template <int WARPS, int TILES, int GROUP>
+template <int WARPS, int TILES, int GROUP, int LOAD>
 void launch_skinny_fold(const bf16* xh, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                         const Launch& L) {
-  if constexpr (!bf16_fold_active<WARPS, TILES, GROUP>(0)) {
+  if constexpr (!bf16_fold_active<WARPS, TILES, GROUP, LOAD>(0)) {
     std::abort();  // no table reaches it on any GPU (a release build compiles only what they reach)
   } else {
-    const auto kernel = k_gemm_skinny_fold<WARPS, TILES, GROUP>;
+    const auto kernel = k_gemm_skinny_fold<WARPS, TILES, GROUP, LOAD>;
     constexpr size_t smem = 2 * size_t(2 * GROUP) * 16 * TILES * 64;  // two steps' rows
     static const bool attr = set_dynamic_smem(kernel, smem);
     if (!attr) std::abort();
@@ -1970,7 +1978,7 @@ void launch_skinny_fold(const bf16* xh, const bf16* W, int N, int K, float* y, i
 }  // namespace
 
 const FoldConfig kFoldConfigs[] = {
-#define X(i, w, t, g) {w, t, g},
+#define X(i, w, t, g, l) {w, t, g, l},
     FLYX_BF16_FOLD(X)
 #undef X
 };
@@ -1984,8 +1992,8 @@ void gemm_skinny_fold_cfg(int cfg, const float* x, int ldx, const bf16* W, int N
   check_fits(size_t(rows) * K, sc.abuf_cap, "a round's GEMM of more than 16 rows");
   const bf16* xh = x ? stage_bf16(x, ldx, rows, K, L) : sc.abuf;
   switch (cfg) {
-#define X(i, w, t, g) \
-  case i: launch_skinny_fold<w, t, g>(xh, W, N, K, y, ldy, rows, accumulate, L); break;
+#define X(i, w, t, g, l) \
+  case i: launch_skinny_fold<w, t, g, l>(xh, W, N, K, y, ldy, rows, accumulate, L); break;
     FLYX_BF16_FOLD(X)
 #undef X
     default: std::abort();

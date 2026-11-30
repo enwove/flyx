@@ -3651,14 +3651,14 @@ void bench_mt(int argc, char** argv) {
   if (shapes.empty()) shapes.assign(std::begin(kRowsShapes), std::end(kRowsShapes));
   std::printf("us (GB/s of weights) per GEMM: prefill = gemm_tc, tiles = the 1..16-row kernel 16 rows at a time; "
               "mt c = bf16_mt configuration c (nt, chunks, unroll, gemm_skinny_mt_cfg), fold c = bf16_fold "
-              "configuration c (warps, tiles, group: gemm_skinny_fold_cfg), the kernel alone on the rows staged in "
-              "bf16 once (as a round's fused producers leave them)\n");
+              "configuration c (warps, tiles, group, load: gemm_skinny_fold_cfg), the kernel alone on the rows staged "
+              "in bf16 once (as a round's fused producers leave them)\n");
   for (int c = 0; c < kMtConfigCount; ++c)
     std::printf("  mt %2d: nt %d, chunks %2d, unroll %d\n", c, kMtConfigs[c].nt, kMtConfigs[c].chunks,
                 kMtConfigs[c].unroll);
   for (int c = 0; c < kFoldConfigCount; ++c)
-    std::printf("  fold %d: warps %2d, tiles %d, group %d\n", c, kFoldConfigs[c].warps, kFoldConfigs[c].tiles,
-                kFoldConfigs[c].group);
+    std::printf("  fold %d: warps %2d, tiles %d, group %d, load %s\n", c, kFoldConfigs[c].warps, kFoldConfigs[c].tiles,
+                kFoldConfigs[c].group, kFoldConfigs[c].load == kFoldLoadCs ? "cs" : "nc");
   for (const auto& s : shapes) {
     Weights W(s, true);
     float *x, *y;

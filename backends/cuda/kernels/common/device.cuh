@@ -541,6 +541,12 @@ __device__ __forceinline__ uint4 ldg_stream(const void* p) {
                : "l"(p));
   return v;
 }
+// ... as cache-streaming loads (ld.global.cs: the lines evicted first, in L1 and in L2).
+__device__ __forceinline__ uint4 ldg_cs(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  return v;
+}
 
 // 8 e2m1 codes (nibble i = value i) -> 4 bf16x2 (values 2p, 2p+1 in out[p]).
 __device__ __forceinline__ void fp4x8_to_bf16(uint32_t w, uint32_t out[4]) {

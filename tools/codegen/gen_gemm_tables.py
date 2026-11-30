@@ -78,10 +78,12 @@ launch of their own, and a bf16_draft rule names only the tile and the unroll
 
 A round's GEMMs of 17..64 rows on a linear's bf16 weights may run on
 k_gemm_skinny_fold instead (``bf16_fold``: warps of 8 columns a block, tiles of 16
-rows a block, chunks a group; its two steps' rows within the shared memory a
-block takes on every release architecture, FOLD_SMEM_MOST): the same 16 chunks,
-each chunk's sum folded into its row's total in chunk order, so every
-configuration gives the bits of the 16-chunk bf16_mt ones.  Only a table's
+rows a block, chunks a group, and ``load``, how the weights load: ``nc`` where a
+configuration or rule names none, ``cs`` as ld.global.cs, the same values; its
+two steps' rows within the shared memory a block takes on every release
+architecture, FOLD_SMEM_MOST): the same 16 chunks, each chunk's sum folded into
+its row's total in chunk order, so every configuration gives the bits of the
+16-chunk bf16_mt ones.  Only a table's
 shapes have them (the format
 ``bf16_fold``, rules for rows within 17..64, each at most once; no family of
 rules by the rows), and they serve that table's GPU alone, not the tables
@@ -140,8 +142,11 @@ def bf16_key(d: dict) -> tuple:
     """A 1..16-row bf16 configuration: (tile, warps, unroll, blocks a tile's chunks are shared by)."""
     return key({"split": 1, **d}, BF16_KEYS)
 MT_KEYS = ("nt", "chunks", "unroll")
-# k_gemm_skinny_fold (bf16_fold): warps a block (8 columns each), tiles of 16 rows a block, chunks a group.
-FOLD_KEYS = ("warps", "tiles", "group")
+# k_gemm_skinny_fold (bf16_fold): warps a block (8 columns each), tiles of 16 rows a block, chunks a group, and how
+# its weights load (FOLD_LOADS: "nc", where it names none, not kept in L1; "cs", ld.global.cs, evicted first from L1
+# and L2): the same values, so the same bits.
+FOLD_KEYS = ("warps", "tiles", "group", "load")
+FOLD_LOADS = ("nc", "cs")
 # The dynamic shared memory a block may take on every release architecture (sm_86, sm_89 and sm_120 the least): a
 # bf16_fold configuration's two steps' rows, 2 x (2 group) x 16 tiles x 64 bytes, within it.
 FOLD_SMEM_MOST = 99 * 1024
@@ -211,6 +216,14 @@ def key(d: dict, keys) -> tuple:
     return tuple(int(d[k]) for k in keys)
 
 
+def fold_key(d: dict, where: str) -> tuple:
+    """A bf16_fold configuration: (warps, tiles, group, its load's index in FOLD_LOADS)."""
+    load = d.get("load", FOLD_LOADS[0])
+    if load not in FOLD_LOADS:
+        raise SystemExit(f"{where}: a bf16_fold configuration loads its weights {' or '.join(FOLD_LOADS)}: {d}")
+    return (*key(d, FOLD_KEYS[:3]), FOLD_LOADS.index(load))
+
+
 class Compiled:
     """The configurations candidates.toml compiles, checked."""
 
@@ -240,10 +253,11 @@ class Compiled:
         if len(self.mt) > 32:
             raise SystemExit(f"{where}: at most 32 bf16_mt configurations (kReachBf16Mt holds one bit each)")
         for f in cand["bf16_fold"]:
-            if set(f) != set(FOLD_KEYS):
-                raise SystemExit(f"{where}: a bf16_fold configuration names {', '.join(FOLD_KEYS)}: {f}")
-        self.fold = [key(f, FOLD_KEYS) for f in cand["bf16_fold"]]
-        for warps, tiles, group in self.fold:
+            if not set(FOLD_KEYS[:3]) <= set(f) <= set(FOLD_KEYS):
+                raise SystemExit(f"{where}: a bf16_fold configuration names {', '.join(FOLD_KEYS[:3])} (and load): "
+                                 f"{f}")
+        self.fold = [fold_key(f, where) for f in cand["bf16_fold"]]
+        for warps, tiles, group, _ in self.fold:
             if not 1 <= warps <= 16 or tiles not in (1, 2, 4) or group not in (1, 2, 4, 8, 16):
                 raise SystemExit(f"{where}: bf16_fold takes warps 1..16, tiles 1, 2 or 4 and a group of chunks that "
                                  f"divides {SKINNY_CHUNKS}: {(warps, tiles, group)}")
@@ -363,10 +377,10 @@ def fold_rules(rules, where, c: Compiled):
     lo_all, hi_all = MT_ROWS
     out, covered = [], [0] * (hi_all + 1)
     for r in rules:
-        if set(r) != {"rows", *FOLD_KEYS}:
-            raise SystemExit(f"{where}: a bf16_fold rule names rows, {', '.join(FOLD_KEYS)}: {r}")
+        if not {"rows", *FOLD_KEYS[:3]} <= set(r) <= {"rows", *FOLD_KEYS}:
+            raise SystemExit(f"{where}: a bf16_fold rule names rows, {', '.join(FOLD_KEYS[:3])} (and load): {r}")
         lo, hi = r["rows"]
-        k = key(r, FOLD_KEYS)
+        k = fold_key(r, where)
         if not lo_all <= lo <= hi <= hi_all or k not in c.fold:
             raise SystemExit(f"{where}: a bf16_fold rule takes rows within {lo_all}..{hi_all} and a compiled "
                              f"bf16_fold configuration: {r}")
@@ -937,7 +951,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
 
     emit_xmacro("FLYX_BF16_SKINNY", "X(index, nt, warps, unroll, split)", c.bf16)
     emit_xmacro("FLYX_BF16_MT", "X(index, nt, chunks, unroll)", c.mt)
-    emit_xmacro("FLYX_BF16_FOLD", "X(index, warps, tiles, group)", c.fold)
+    emit_xmacro("FLYX_BF16_FOLD", "X(index, warps, tiles, group, load): load 0 nc, 1 cs", c.fold)
     emit_xmacro("FLYX_FP4_SKINNY", "X(index, span, chunks, nt, warps, unroll)", c.fp4)
     emit_xmacro("FLYX_BLOCKS_SKINNY", "X(index, nt, nw, kw)", c.blocks)
     emit_xmacro("FLYX_BLOCKS_Q8", "X(index, bn, qk, bm)", c.q8)

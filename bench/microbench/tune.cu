@@ -1281,8 +1281,8 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes(const std::vector
         while (e + 1 < 3 && fpick[e + 1] == fpick[b]) ++e;
         if (fpick[b] >= 0) {
           const FoldConfig& c = kFoldConfigs[fpick[b]];
-          std::printf("  { rows = [%d, %d], warps = %d, tiles = %d, group = %d },  #", kMtBands[b][0],
-                      kMtBands[e][1], c.warps, c.tiles, c.group);
+          std::printf("  { rows = [%d, %d], warps = %d, tiles = %d, group = %d%s },  #", kMtBands[b][0],
+                      kMtBands[e][1], c.warps, c.tiles, c.group, c.load == kFoldLoadCs ? ", load = \"cs\"" : "");
           for (int k = b; k <= e; ++k)
             std::printf(" r%d %.0f (%.1f us; %.0f)", kMtBands[k][2], bytes / 1e9 / (fold[fpick[b]][k] / 1e3),
                         fold[fpick[b]][k] * 1e3, bytes / 1e9 / (ms[pick[k]][k] / 1e3));

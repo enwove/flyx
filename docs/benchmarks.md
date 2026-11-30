@@ -500,12 +500,13 @@ lower bounds, the columns that may reach some row's key scored exactly, about 3%
 inputs rounded once to bf16 (against three bf16 parts: KL 0.00010, GSM8K 95.22% against 95.15%,
 [numerics](design/numerics.md)), its head three bf16 parts at every row count; most of its GEMMs of 5120 columns split a
 column tile's chunks among four blocks at 9..16 rows (the mlp down from 5 rows: 1365 GB/s at 16), its GEMMs of 17..64
-rows read each span of weights once for every tile of 16 rows, their 16 chunks of K four at a time (the gate|up's two),
-each chunk's sum added to its row's total in chunk order (`k_gemm_skinny_fold`, a block's warps 8 columns each, from 7
-to 11 a block as the shape's tiles fill the 188 SMs: at 64 rows the gate|up 1478 GB/s, the mlp down 1453, the GDN in
-1426, q|k|v|gate 1419, the out projections 1379, the kernel alone on the bf16 rows), and its prefill GEMMs on bf16
-weights a TMA pipeline of 256 x 128 tiles (`k_gemm_tma`, `sm_120a`) where its blocks fill the SMs, else cp.async tiles
-of 64 rows (a chat prompt's first token after about 47 ms).
+rows read each span of weights once for every tile of 16 rows, their 16 chunks of K four at a time (the gate|up's two
+past 32 rows), each chunk's sum added to its row's total in chunk order (`k_gemm_skinny_fold`, a block's warps 8 columns
+each, from 7 to 11 a block as the shape's tiles fill the 188 SMs, the mlp down's and the out projections' weights loaded
+evicted first, `ld.global.cs`: at 64 rows the gate|up 1486 GB/s, the mlp down 1519, the GDN in 1460, q|k|v|gate 1453,
+the out projections 1439, the kernel alone on the bf16 rows), and its prefill GEMMs on bf16 weights a TMA pipeline of
+256 x 128 tiles (`k_gemm_tma`, `sm_120a`) where its blocks fill the SMs, else cp.async tiles of 64 rows (a chat prompt's
+first token after about 47 ms).
 
 #### 200,000-token prompts
 

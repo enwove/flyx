@@ -112,7 +112,9 @@ unroll = 2
 # a block (8 columns each), tiles of 16 rows a block (a tile's row groups blocks of their own), chunks a group (the 16
 # chunks a group at a time, each chunk's sum added to its row's total in chunk order as it ends).  The 1..16-row
 # kernel's MMAs, chunks and sum: every configuration the bits of the 16-chunk bf16_mt ones.  Warps beyond 8 or short of
-# it give a GEMM's blocks whole waves on a GPU's SMs (RTX PRO 6000, 188 SMs: 14336 columns in 180 tiles of 80).
+# it give a GEMM's blocks whole waves on a GPU's SMs (RTX PRO 6000, 188 SMs: 14336 columns in 180 tiles of 80).  load:
+# how the weights load, "nc" where it names none (not kept in L1) or "cs" (ld.global.cs, evicted first from L1 and
+# L2), the same values.
 [[bf16_fold]]
 warps = 8
 tiles = 4
@@ -149,6 +151,21 @@ group = 4
 warps = 11
 tiles = 1
 group = 4
+[[bf16_fold]]
+warps = 8
+tiles = 2
+group = 4
+load = "cs"
+[[bf16_fold]]
+warps = 8
+tiles = 1
+group = 4
+load = "cs"
+[[bf16_fold]]
+warps = 7
+tiles = 2
+group = 4
+load = "cs"
 
 [[nvfp4_skinny]]           # span (K values per lane group), chunks (K partition), tile, warps, unroll
 span = 128

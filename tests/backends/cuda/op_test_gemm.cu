@@ -372,12 +372,13 @@ void test_gemm_round() {
   }
 }
 
-// A round's GEMM of 17..64 rows on k_gemm_skinny_fold (bf16_fold): every compiled configuration gives the bits of
-// k_gemm_skinny_mt's 16-chunk configurations (so every row the bits it has alone, test_gemm_round) at every row count
-// 1..64, plain and accumulating, on x staged by the launch and on the scratch's bf16 rows (x null: a fused producer's,
-// test_fused_producers); on K of whole 1024s (the 27B's 5120), chunks of unequal pairs (1536, 2080), an odd span count
-// (96) and columns no configuration's tile divides.  And the dispatch of each table with bf16_fold rules (gemm(), a
-// round's rows) on its smallest such shape: every row the bits it has alone.
+// A round's GEMM of 17..64 rows on k_gemm_skinny_fold (bf16_fold): every compiled configuration (either load) gives
+// the bits of k_gemm_skinny_mt's 16-chunk configurations (so every row the bits it has alone, test_gemm_round) at every
+// row count 1..64, plain and accumulating, on x staged by the launch and on the scratch's bf16 rows (x null: a fused
+// producer's, test_fused_producers); on K of whole 1024s (the 27B's 5120), chunks of unequal pairs (1536, 2080), an odd
+// span count (96) and columns no configuration's tile divides; a plain launch's output poisoned first (NaN), the
+// reference's otherwise (0x7f bytes), so a value either leaves unwritten differs.  And the dispatch of each table with
+// bf16_fold rules (gemm(), a round's rows) on its smallest such shape: every row the bits it has alone.
 void test_gemm_fold() {
   std::printf("a round's GEMM of more than 16 rows on k_gemm_skinny_fold\n");
   namespace t = tables;
@@ -410,8 +411,13 @@ void test_gemm_fold() {
         for (bool acc : {false, true})
           for (bool staged : {true, false}) {
             const size_t n = size_t(rows) * s.N;
-            CK(cudaMemcpy(dr, f0.data(), n * 4, cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(dy, f0.data(), n * 4, cudaMemcpyHostToDevice));
+            if (acc) {
+              CK(cudaMemcpy(dr, f0.data(), n * 4, cudaMemcpyHostToDevice));
+              CK(cudaMemcpy(dy, f0.data(), n * 4, cudaMemcpyHostToDevice));
+            } else {
+              CK(cudaMemset(dr, 0x7f, n * 4));
+              CK(cudaMemset(dy, 0xff, n * 4));
+            }
             gemm_skinny_mt_cfg(mt, dx, s.K, dw, s.N, s.K, dr, s.N, rows, acc, TL);  // stages x in the scratch
             gemm_skinny_fold_cfg(c, staged ? dx : nullptr, s.K, dw, s.N, s.K, dy, s.N, rows, acc, TL);
             wrong += !same_bytes(dy, dr, n * 4);
