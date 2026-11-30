@@ -204,8 +204,7 @@ void cold_visit_host(ColdWorkspace& ws, const ColdDriver::Visit& v, double waite
   cold_rows(ws, *v.block, v.rows, v.vec, true, nullptr);
 }
 
-void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate, bool fused,
-                    bool defer) {
+void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate, bool fused) {
   if (ps.split) {
     ps.split->defer_experts(ps, f, out, accumulate, fused);
     return;
@@ -233,8 +232,9 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
   // expert_cpu_handoff: the sum is queued now and waits on the GPU for the host's word (not with profile timing,
   // whose events sit between the parts).
   const bool handoff_sum = ticketed && ws.mapped_published && ws.mapped_output && !ws.stats.profile;
-  // A split round's visit with its sum queued: its host side goes to the driver, and the launch goes on.
-  const bool deferred = defer && ps.round && handoff_sum && ws.driver;
+  // A decode round's visit with its sum queued, from a split round's launch or an eager one (a session whose K/V pages
+  // in host memory: page_exact): its host side goes to the driver, and the launch goes on.
+  const bool deferred = ps.round && handoff_sum && ws.driver;
   // The GPU side of visits (the owner's fence, the tickets, the shared host-mapped buffers they fill), in queue order;
   // a visit this thread computes itself first waits for the driver's (the host buffers are one set).
   std::unique_lock submit(ws.submit_mutex);

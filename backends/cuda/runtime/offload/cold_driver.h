@@ -1,13 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The host side of the CPU cold-expert path's round visits, on a thread of its own (weight-offload.md).  With
 // expert_cpu_handoff a visit's GPU side is all queued before the CPU computes (its routes and inputs copied to host
-// memory with a ticket, the resident experts, the weighted sum that waits on the GPU for the host's word), so a round
-// can queue every layer's GPU side at once and return: this thread then takes the visits in the order they were
-// queued, waits for each one's ticket, runs its cold experts and writes the word.  The round's launch no longer holds
-// the engine's thread for the round's length, so the engine reads round k and hands its tokens out while the CPU
-// works on round k + 1, as on the mapped path (two rounds in flight); before, every round's tokens waited behind the
-// next round's CPU work, a round's length added to the time to the first token.  What the CPU computes, and in which
-// order, is what the launching thread computed: the output does not change.
+// memory with a ticket, the resident experts, the weighted sum that waits on the GPU for the host's word), so a decode
+// round (its split graphs, or eager where a session's K/V pages in host memory) can queue every layer's GPU side at
+// once and return: this thread then takes the visits in the order they were queued, waits for each one's ticket, runs
+// its cold experts and writes the word.  The round's launch no longer holds the engine's thread for the round's
+// length, so the engine reads round k and hands its tokens out while the CPU works on round k + 1, as on the mapped
+// path (two rounds in flight); before, every round's tokens waited behind the next round's CPU work, a round's length
+// added to the time to the first token.  What the CPU computes, and in which order, is what the launching thread
+// computed: the output does not change.
 #pragma once
 
 #include <atomic>

@@ -48,7 +48,7 @@ struct ColdWorkspace {
   CudaEvent ready, handoff, timer[5];
   const flyx_seq* owner_sequence = nullptr;
   cudaStream_t owner = nullptr;  // live sequence stream, protected by submit_mutex; cleared before sequence destruction
-  // expert_cpu_driver: a split round's visits' host side on its own thread (cold_driver.h); null without the handoff.
+  // expert_cpu_driver: a decode round's visits' host side on its own thread (cold_driver.h); null without the handoff.
   std::unique_ptr<ColdDriver> driver;
   ~ColdWorkspace() {
     driver.reset();  // every queued visit released, before the buffers it writes go

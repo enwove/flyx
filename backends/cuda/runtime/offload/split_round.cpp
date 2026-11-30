@@ -107,7 +107,7 @@ void SplitRound::launch(const Pass& ps) const {
     const auto& step = steps_[i];
     if (step.experts) {
       const auto& sc = ps.v.b.moe_sc;
-      hybrid_experts(ps, *step.experts, sc.pairs ? &sc : nullptr, step.output, step.accumulate, step.fused, true);
+      hybrid_experts(ps, *step.experts, sc.pairs ? &sc : nullptr, step.output, step.accumulate, step.fused);
       continue;
     }
     const bool ahead = step.layer < 0 && i + 1 < steps_.size() && steps_[i + 1].layer >= 0;

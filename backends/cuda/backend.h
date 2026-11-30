@@ -222,7 +222,7 @@ struct BackendOptions {
   // The CPU cold-expert path queues a visit's weighted sum before the CPU computes, the sum waiting on the GPU for the
   // host's word that the CPU's rows are written, so no launch stands between the CPU's end and the sum.
   bool expert_cpu_handoff = true;
-  // ... and a split round's visits leave that host side to a thread of its own (cold_driver.h), so the round's launch
+  // ... and a decode round's visits leave that host side to a thread of its own (cold_driver.h), so the round's launch
   // returns once its GPU work is queued and the engine reads the round before while the CPU computes this one.
   bool expert_cpu_driver = true;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
