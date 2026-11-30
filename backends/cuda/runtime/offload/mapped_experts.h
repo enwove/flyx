@@ -50,6 +50,9 @@ struct MappedExpertPair {
   // four or more (hybrid_take_for): every candidate (the default), a share (option expert_hybrid_share) or measured at
   // load (-2); the online share takes part of it.
   const uint8_t* cpu_ok = nullptr;
+  // Whole-expert hybrid mode (expert_hybrid>=1 with moe_situ=exact on NVFP4 q8 / Q8_0): [n_experts] by slot where
+  // both gate|up and down pages are host-readable (so granule-boundary slots can still hand off gate|up via cpu_ok).
+  const uint8_t* cpu_ok_down = nullptr;
   HybridTake hybrid_take[2];
   const HybridTake& hybrid_take_for(int rows) const { return hybrid_take[rows >= kHybridTakeWideRows]; }
   // What its tables save, measured with them, and whether a round of each class takes the hybrid's kernels at all:
@@ -68,7 +71,7 @@ struct MappedExpertPair {
   // The gate|up block scales the CPU reads (binary16, NVFP4's e4m3 bytes): the mapped plane, or a host copy of a plane
   // small enough to sit in device memory (ExpertAddressSpace::allocate; scales never change).
   const void* cpu_scales = nullptr;
-  // Whole-expert hybrid mode (expert_hybrid=2 with moe_situ=exact on NVFP4 q8 / Q8_0): down scales and flag.
+  // Whole-expert hybrid mode (expert_hybrid>=1 with moe_situ=exact on NVFP4 q8 / Q8_0): down scales and flag.
   const void* down_cpu_scales = nullptr;
   bool hybrid_down = false;
 };
@@ -111,6 +114,7 @@ public:
   // experts they take, where option expert_hybrid asks for them and a layer's gate|up type has the CPU kernel.
   void start_hybrid(flyx_bmodel* model);
   HybridPool* hybrid() { return hybrid_.get(); }
+  bool has_hybrid_down() const { return hybrid_down_; }
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
   int hybrid_N() const { return hybrid_N_; }
@@ -138,15 +142,16 @@ private:
     size_t desired = 0;
     std::atomic<bool> gather{false};
     int top_k = 0;
-    uint8_t* resident = nullptr;  // resident() by physical slot on the device, for the round gathers
-    uint8_t* cpu_ok = nullptr;    // cpu_readable() by physical slot on the device (hybrid layers)
+    uint8_t* resident = nullptr;     // resident() by physical slot on the device, for the round gathers
+    uint8_t* cpu_ok = nullptr;       // cpu_readable(layer, slot, false): gate|up host-readable (hybrid layers)
+    uint8_t* cpu_ok_down = nullptr;  // cpu_readable(layer, slot, true): gate|up and down host-readable (hybrid_down)
     // The hybrid's kernels in rounds of fewer than kHybridTakeWideRows rows and of more (select_gather), and a layer of
     // these weights, whose tables they take (start_hybrid).
     std::atomic<bool> hybrid[2] = {true, true};
     const MappedExpertPair* hybrid_layer = nullptr;
   };
   bool resident(std::pair<int, int> pair, size_t slot) const;
-  bool cpu_readable(const MappedExpertPair& layer, size_t slot) const;
+  bool cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair = false) const;
   // Every page of the slot's gate|up payload on the device.
   bool device_resident(const MappedExpertPair& layer, size_t slot) const;
   // The CPU's take on the layer for rounds of `rows` rows, measured (mapped_experts.cpp); note: what it measured.
@@ -202,6 +207,7 @@ private:
   std::deque<ScaleCopy> scale_copies_;
   void refresh_scale_copies() noexcept;
   int hybrid_K_ = 0, hybrid_N_ = 0;
+  bool hybrid_down_ = false;
   int hybrid_kept_ = -1;  // the row classes with the hybrid's kernels at the last placement, for the verbose report
 };
 } // namespace flyx::cuda

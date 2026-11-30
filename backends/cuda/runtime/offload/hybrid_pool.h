@@ -159,12 +159,18 @@ class HybridPool {
   // The online take: `share` (kHybridSlots bytes the GPU's publish reads, HybridPublish::share), every slot `start` at
   // first, tuned by a HybridTuner from each visit's wait as the next one starts (HybridMailbox::waited_ns).  Null: the
   // take stays the table's.  Before any visit (the calibration runs without it).
-  void tune(volatile uint8_t* share, int start, int ceiling = 255, bool per_token = false, bool spin_first = false);
-  // Tag submissions with the current arm. An older in-flight round may span a change and is discarded.  Its low bit
-  // says whether rounds of that row class run the plain round (HybridTuner::plain): one value, read once a round, so a
-  // round's graph and its timing's arm always agree.
+  void tune(volatile uint8_t* share, int start, int ceiling = 255, bool per_token = false, bool spin_first = false,
+            bool whole_pair = false);
+  // Tag submissions with the current arm. An older in-flight round may span a change and is discarded.  Bit 0 says
+  // whether rounds of that row class run the plain round (HybridTuner::plain); bit 1 says whether they run whole-pair
+  // visits (gate|up + exact SiTU + down): one value, read once a round, so a round's graph, wake and timing arm agree.
   uint64_t revision(int rows) const { return revision_[rows >= kHybridTakeWideRows].load(std::memory_order_acquire); }
-  static bool plain_arm(uint64_t revision) { return revision & 1; }
+  static bool plain_arm(uint64_t revision) { return (revision & 1) != 0; }
+  static bool down_arm(uint64_t revision) { return (revision & 2) != 0; }
+  // Per-row-class visit mode (rows < kHybridTakeWideRows: narrow; >=: wide): false = gate|up-only (mode 1),
+  // true = whole-pair (mode 2).  Changes bump revision(rows) so the next round's graph and timing arm agree.
+  void set_mode(int rows, bool whole_pair);
+  bool down_mode(int rows) const { return down_arm(revision(rows)); }
   // The per-token controller (expert_hybrid_share=-3): rounds of each row class timed, and plain rounds at zero.
   bool timed() const { return wide_ != nullptr; }
   // The GPU completion thread's: a timed round ended.  It never waits for the lead; where no worker holds the lead's
@@ -271,8 +277,9 @@ class HybridPool {
     uint64_t revision = 0;
   } observation_[2];
   void consume_observation(int wide);  // under lead_mu_, after pending visits
-  void publish_arm(int wide);          // under lead_mu_: the class's shares, then its revision and plain bit
+  void publish_arm(int wide);          // under lead_mu_: the class's shares, then its revision, plain and down bits
   std::atomic<uint64_t> revision_[2]{};
+  bool down_mode_[2]{false, false};    // under lead_mu_: whole-pair mode per row class (narrow, wide)
   HybridTuner& controller(int slot) { return wide_ && (slot & 1) ? *wide_ : tuner_; }
   mutable std::mutex stats_mu_;
   HybridTuner::Stats stats_, wide_stats_;  // snapshots for tune_stats

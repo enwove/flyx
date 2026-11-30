@@ -1481,14 +1481,23 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
   copy_for(s, ps.strata, rows, r.prefix, true, prefill_locked);
   r.key = std::make_pair(static_cast<const flyx_plan*>(p),
                          (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
-  if (s->hybrid_timing) {
-    // The per-token hybrid at zero runs the plain round: its own graph, without the hand-off's kernels.
-    const HybridPool* pool = s->m->offload->hybrid();
+  if (const HybridPool* pool = s->m->offload ? s->m->offload->hybrid() : nullptr) {
+    // One revision read per row class so a round's graph key, wake and timing arm always agree:
+    // bit 0 = plain (per-token hybrid at zero), bit 1 = whole-pair (gate|up + exact SiTU + down).
     r.hybrid_arm[0] = pool->revision(1);
     r.hybrid_arm[1] = pool->revision(kHybridTakeWideRows);
-    ps.hybrid_plain = uint8_t(int(HybridPool::plain_arm(r.hybrid_arm[0])) |
-                              int(HybridPool::plain_arm(r.hybrid_arm[1])) << 1);
-    r.key.second |= int(ps.hybrid_plain) << 6;
+    if (s->hybrid_timing) {
+      ps.hybrid_plain = uint8_t(int(HybridPool::plain_arm(r.hybrid_arm[0])) |
+                                int(HybridPool::plain_arm(r.hybrid_arm[1])) << 1);
+      r.key.second |= int(ps.hybrid_plain) << 6;
+    }
+    if (s->m->offload->has_hybrid_down()) {
+      const int classes = p->adaptive() ? 3 : 1 << int(rows >= kHybridTakeWideRows);
+      ps.hybrid_down = uint8_t((int(HybridPool::down_arm(r.hybrid_arm[0])) |
+                                int(HybridPool::down_arm(r.hybrid_arm[1])) << 1) &
+                               ~int(ps.hybrid_plain));
+      r.key.second |= int(ps.hybrid_down & classes) << 8;
+    }
   }
   return r;
 }
@@ -1659,6 +1668,7 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
   const flyx_gen_params greedy{};
   RoundPass r = round_pass(p, s, &greedy);
   r.ps.hybrid_plain = 0;  // the hybrid's graph: the larger of the per-token hybrid's two (graph_keep)
+  if (s->m->offload && s->m->offload->has_hybrid_down()) r.ps.hybrid_down = 3;
   if (!s->m->allows_graphs()) {
     SplitRound split;
     return split.capture(r.ps, r.prefix) ? split.size() : GraphSize{};

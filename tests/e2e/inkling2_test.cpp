@@ -1742,7 +1742,9 @@ void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base,
   std::vector<int32_t> whole_want_tokens;
   std::vector<float> whole_want_logits;
   for (const std::string place :
-       {std::string(""), std::string(",expert_hybrid=2,expert_hybrid_share=50"),
+       {std::string(""), std::string(",expert_hybrid=1,expert_hybrid_share=50"),
+        std::string(",expert_hybrid=1,expert_hybrid_share=100"),
+        std::string(",expert_hybrid=2,expert_hybrid_share=50"),
         std::string(",expert_hybrid=2,expert_hybrid_share=100"),
         std::string(",expert_hybrid=2,expert_hybrid_share=100,expert_hybrid_wait_us=0"),
         std::string(",expert_hybrid=2,expert_hybrid_share=50,expert_hybrid_threads=1,fusion=0")}) {

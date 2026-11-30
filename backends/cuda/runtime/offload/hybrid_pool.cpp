@@ -326,7 +326,8 @@ bool HybridPool::lead() {
   return false;
 }
 
-void HybridPool::tune(volatile uint8_t* share, int start, int ceiling, bool per_token, bool spin_first) {
+void HybridPool::tune(volatile uint8_t* share, int start, int ceiling, bool per_token, bool spin_first,
+                      bool whole_pair) {
   std::lock_guard lead(lead_mu_);
   share_ = share;
   load_start_ = std::clamp(start, 0, 255);
@@ -336,7 +337,21 @@ void HybridPool::tune(volatile uint8_t* share, int start, int ceiling, bool per_
   launches_seen_ = launches_.load();
   if (share_)
     for (int i = 0; i < kHybridSlots; ++i) share_[i] = uint8_t(controller(i).share(i));
-  for (int wide = 0; wide < 2; ++wide) revision_[wide].store(uint64_t(wide_ && controller(wide).plain()));
+  for (int wide = 0; wide < 2; ++wide) {
+    down_mode_[wide] = whole_pair;
+    window_[wide] = {};
+    const bool plain = wide_ && controller(wide).plain();
+    revision_[wide].store((uint64_t(whole_pair) << 1) | uint64_t(plain), std::memory_order_release);
+  }
+}
+
+void HybridPool::set_mode(int rows, bool whole_pair) {
+  std::lock_guard lead(lead_mu_);
+  const int wide = rows >= kHybridTakeWideRows;
+  if (down_mode_[wide] == whole_pair) return;
+  down_mode_[wide] = whole_pair;
+  window_[wide] = {};
+  publish_arm(wide);
 }
 
 void HybridPool::completed(int rows, int tokens, int64_t ns, uint64_t revision) {
@@ -365,9 +380,13 @@ void HybridPool::captured(int rows, int64_t ns, bool plain) {
 }
 
 void HybridPool::publish_arm(int wide) {
-  auto& tuner = controller(wide);
-  for (int slot = wide; slot < kHybridSlots; slot += 2) share_[slot] = uint8_t(tuner.share(slot));
-  const uint64_t next = (((revision_[wide].load(std::memory_order_relaxed) >> 1) + 1) << 1) | uint64_t(tuner.plain());
+  if (share_) {
+    auto& tuner = controller(wide);
+    for (int slot = wide; slot < kHybridSlots; slot += 2) share_[slot] = uint8_t(tuner.share(slot));
+  }
+  const bool plain = wide_ && controller(wide).plain();
+  const uint64_t prev = revision_[wide].load(std::memory_order_relaxed);
+  const uint64_t next = (((prev >> 2) + 1) << 2) | (uint64_t(down_mode_[wide]) << 1) | uint64_t(plain);
   revision_[wide].store(next, std::memory_order_release);
 }
 
