@@ -34,6 +34,8 @@ def report(path):
     if not m:
         return None
     _, _, new, _, tok_s, _, per_round = m[-1]
+    if float(tok_s) <= 0:  # no decode timed (a run of one token): a failed workload, not a speed
+        return None
     return {"new": int(new), "tok_s": float(tok_s), "per_round": float(per_round)}
 
 
@@ -64,7 +66,8 @@ def recommended(out, tier, drafter, drafters):
     mismatched = os.path.exists(os.path.join(out, "mismatches.txt")) and any(
         line.split()[:2] == [tier, drafter] for line in open(os.path.join(out, "mismatches.txt")))
     if mismatched:
-        sys.exit(f"{tier} with {drafter}: a drafted text differs from plain decoding's (mismatches.txt)")
+        sys.exit(f"{tier} with {drafter}: in mismatches.txt (a drafted text differs from plain decoding's, or was "
+                 "not compared)")
     res = {d: config(out, tier, d) for d in drafters}
     if not res.get(drafter):
         sys.exit(f"{tier} with {drafter}: no measurement in {out}/speed")

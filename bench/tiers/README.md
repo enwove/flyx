@@ -61,7 +61,8 @@ are chosen and packed (step 6), or build flyx again on a new one for that.
 ## 4. Check before concluding
 
 - **`mismatches.txt` must be empty.** A drafted run whose text differs from plain decoding is a flyx bug: stop,
-  report it with the tier, drafter and workload, and do not recommend that configuration.
+  report it with the tier, drafter and workload, and do not recommend that configuration. A workload where no rep of
+  plain decoding ran, or none of the drafter, is listed there too (`not compared`): its configuration is unverified.
 - **`failures.txt`, and every tier that did not load**: read the error. A tier that fails to load, or loads but
   runs much slower than another publisher's file of the same size, is usually a flyx gap, not the file's fault.
   Compare `flyx run -v`'s `weights ... GB on the GPU` with the file size: a tier held much larger than its file
@@ -69,8 +70,10 @@ are chosen and packed (step 6), or build flyx again on a new one for that.
 - **`ONEOFF` outputs**: read the text. Fluent nonsense with exit status 0 is a file flyx reads wrongly.
 - Rep-to-rep spread: a median gap below about 2% between two drafters is a tie; say so instead of ranking them.
 
-Report flyx bugs found this way as issues or fixes of their own; then measure the affected tiers again
-with the fix, since their numbers before it are not the tier's.
+Report flyx bugs found this way as issues or fixes of their own; then measure again with the fix, since the numbers
+before it are not the tier's. `speed` starts over: it removes the earlier run's `speed/`, `failures.txt` and
+`mismatches.txt` from `$OUT` (`kl/` stays), so measure every tier to report in that run, or give it a fresh `OUT` and
+keep the earlier one.
 
 ## 5. Recommend
 
@@ -83,8 +86,9 @@ what every column means; and the recommendation:
 - tiers not to ship and why (worse on both quality and speed than another, or not loading correctly);
 - the caveats: texts and positions behind KL, repetitions, one GPU.
 
-Ship a drafter by name (`--drafter NAME`) rather than relying on the per-round chooser (`auto-df2` in the example
-configuration) unless the chooser measured fastest: on Qwen3.8-27B it was 2-6% slower than forcing DFlash2.
+Ship a drafter by name (`--drafter NAME`): a packed file records that and not a per-round chooser (`auto-df2` in
+the example configuration), which on Qwen3.8-27B was 2-6% slower than forcing DFlash2. Where a chooser measured
+fastest, recommend the fastest named drafter and give its gap to the chooser.
 
 Speed claims follow `AGENTS.md`: model, quantization, GPU, driver, workloads and exact command, every time.
 
@@ -101,9 +105,12 @@ It writes `$OUT/pack/<tier>.json` (the drafter and the measurements behind it, f
 and `$OUT/pack/<file>.flyx` (`flyx pack`: the GGUF's blocks byte for byte, its MTP layer, the drafter and that JSON as
 the header's `"recommended"`; [models](../../docs/models.md#packing-a-gguf-with-its-drafters)). Then it runs the four
 workloads three ways: the packed file with no flag, the GGUF with the drafter named, and the packed file with
-`--no-spec`. **All three texts must be equal** (the packed file drafts by itself and decodes what the GGUF does); a
-difference goes to `$OUT/pack/mismatches.txt` and the phase exits non-zero. Its speeds are a check that the packed file
-drafts (about the GGUF's with the drafter named), not a measurement: the table's numbers are.
+`--no-spec`. **All three texts must be equal** (the packed file decodes what the GGUF does), and the packed file's
+run with no flag must log `the model file's recommended settings: drafter <word>` and draft (drafts/round above 0):
+equal greedy texts alone do not show that it drafted. `FLYX_DRAFTER` is unset for every phase, since it would choose
+the drafter instead. A failure goes to `$OUT/pack/mismatches.txt` and the phase exits non-zero. Its speeds are a check
+that the packed file drafts about as fast as the GGUF with the drafter named, not a measurement: the table's numbers
+are.
 
 The drafter must be one the configuration names with `--drafter WORD` (`dflash2`, `dspine`, `mtp`, ...); a chooser
 such as `auto` has nothing to record. Copy `$OUT/pack/` home before destroying the machine. Uploading the files to the

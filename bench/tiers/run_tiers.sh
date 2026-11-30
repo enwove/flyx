@@ -13,9 +13,13 @@
 #                                 run as a user would: the packed file with no flag against the GGUF with the
 #                                 drafter named, and the packed file plain against plain decoding, text byte for byte
 #
+# A tier is one GGUF file (a split GGUF is not one).
+#
 # Speed: bench/drafters_27b_common.sh's workloads (code, cache and list without thinking, 512 new tokens; reason
-# with thinking, 2048), each configuration run as `flyx run` ships. Rep 1 of every drafted configuration must be
-# plain decoding's text byte for byte (greedy); a difference goes to $OUT/mismatches.txt and is a bug to report.
+# with thinking, 2048), each configuration run as `flyx run` ships. The first rep of every drafted configuration that
+# ran must be plain decoding's first that ran, text byte for byte (greedy); a difference goes to $OUT/mismatches.txt
+# and is a bug to report, as does a workload no plain or no drafted rep ran (nothing compared). speed starts over:
+# it removes an earlier run's speed/, failures.txt and mismatches.txt from $OUT (the header names one commit for all).
 # Peak VRAM: nvidia-smi's memory.used sampled every 200 ms over a configuration's runs.
 # KL: bench/quality/kld over KL_TEXTS (the config's, or texts/code.txt, texts/en.txt and bench/quality/texts/zh.txt;
 # fixed copies so that runs at different commits compare), the first --start tokens prefilled and the next
@@ -26,7 +30,9 @@
 #
 # Environment: FLYX_SRC (the flyx checkout, default this script's), BIN (default $FLYX_SRC/build/bin), MODELS
 # (default $HOME/models), OUT (default $HOME/tiers-out), REPS (2), KL_TOKENS (1024), FLYX_COMMIT (recorded).
+# FLYX_DRAFTER is unset: it would choose the drafter of every run that names none (auto, a packed file).
 set -uo pipefail
+unset FLYX_DRAFTER
 HERE=$(cd "$(dirname "$0")" && pwd)
 PHASE=${1:?usage: run_tiers.sh fetch|speed|oneoff|kl|table|pack CONFIG}
 CONFIG=${2:?usage: run_tiers.sh PHASE CONFIG}
@@ -76,21 +82,43 @@ header() {
     --format=csv,noheader
 }
 
-# run DIR NAME WORKLOAD REP flags...: one `flyx run`, its stdout (the text) and stderr (the report) kept
+# run DIR NAME WORKLOAD REP flags...: one `flyx run`, its stdout (the text) and stderr (the report) kept, and a
+# NAME.WORKLOAD.REP.ok when it exited 0
 run() {
   local dir=$1 name=$2 wl=$3 rep=$4
   shift 4
   "$BIN/flyx" run "$tier_path" "${workload_args[@]}" "$@" > "$dir/$name.$wl.$rep.out" 2> "$dir/$name.$wl.$rep.err"
   local status=$?
-  if [ $status = 0 ]; then echo "$tier $name $wl $rep: ok"; else echo "$tier $name $wl $rep: exit $status" >&2; fi
+  if [ $status = 0 ]; then
+    : > "$dir/$name.$wl.$rep.ok"
+    echo "$tier $name $wl $rep: ok"
+  else
+    echo "$tier $name $wl $rep: exit $status" >&2
+  fi
   return $status
 }
+
+# first_ok DIR NAME WORKLOAD: the text of the first rep that exited 0, or nothing
+first_ok() {
+  local rep
+  for rep in $(seq 1 "$REPS"); do
+    if [ -e "$1/$2.$3.$rep.ok" ]; then echo "$1/$2.$3.$rep.out"; return; fi
+  done
+}
+
+# The VRAM sampler running, stopped when the script ends or is stopped (a nohup run killed).
+sampler=
+stop_sampler() { if [ -n "$sampler" ]; then kill "$sampler" 2> /dev/null; wait "$sampler" 2> /dev/null; sampler=; fi; }
+trap stop_sampler EXIT
+trap 'stop_sampler; exit 130' INT TERM
 
 speed() {
   source "$FLYX_SRC/bench/drafters_27b_common.sh"  # set_workload_args: the drafter benchmark's workloads
   header | tee "$OUT/speed-header.txt"
   : > "$OUT/sizes.tsv"
-  local t d wl rep sampler flags dir
+  # An earlier run's results would enter this one's medians and exclusions under this run's header.
+  rm -rf "$OUT/speed" "$OUT/failures.txt" "$OUT/mismatches.txt"
+  local t d wl rep flags dir plain_text text
   for t in "${TIERS[@]}"; do
     split_tier "$t"
     tier=$name tier_path=$path
@@ -109,13 +137,20 @@ speed() {
           # shellcheck disable=SC2086  # flags are words
           run "$dir" "$d" "$wl" "$rep" $flags ||
             echo "$tier $d $wl $rep: exit (see $dir/$d.$wl.$rep.err)" >> "$OUT/failures.txt"
-          if [ "$rep" = 1 ] && [ "$d" != plain ] && [ -s "$dir/$d.$wl.1.out" ] &&
-             ! cmp -s "$dir/plain.$wl.1.out" "$dir/$d.$wl.1.out"; then
-            echo "  $tier $d $wl: DIFFERENT from plain" | tee -a "$OUT/mismatches.txt" >&2
-          fi
         done
       done
-      kill "$sampler" 2> /dev/null; wait "$sampler" 2> /dev/null
+      stop_sampler
+      [ "$d" = plain ] && continue
+      for wl in code cache list reason; do
+        plain_text=$(first_ok "$dir" plain "$wl") text=$(first_ok "$dir" "$d" "$wl")
+        if [ -z "$plain_text" ]; then
+          echo "$tier $d $wl: not compared, no plain rep ran" | tee -a "$OUT/mismatches.txt" >&2
+        elif [ -z "$text" ]; then
+          echo "$tier $d $wl: not compared, no rep of it ran" | tee -a "$OUT/mismatches.txt" >&2
+        elif ! cmp -s "$plain_text" "$text"; then
+          echo "$tier $d $wl: DIFFERENT from plain" | tee -a "$OUT/mismatches.txt" >&2
+        fi
+      done
     done
   done
   header | tee -a "$OUT/speed-header.txt"
@@ -141,9 +176,10 @@ kl() {
   mkdir -p "$dir"
   for t in "${KL_TEXTS[@]}"; do texts+=(--text "$t"); done
   header | tee "$dir/header.txt"
-  if [ ! -s "$dir/ref.bin" ]; then
-    "$BIN/kld" "$MODELS/$REF_REPO/${REF_FILES[0]}" "${texts[@]}" --tokens "$KL_TOKENS" --save "$dir/ref.bin" \
-      > "$dir/ref.txt" 2> "$dir/ref.err" || { echo "reference failed (see $dir/ref.err)" >&2; return 1; }
+  if [ ! -s "$dir/ref.bin" ]; then  # written whole or not at all: a stopped run leaves no part of it to reuse
+    "$BIN/kld" "$MODELS/$REF_REPO/${REF_FILES[0]}" "${texts[@]}" --tokens "$KL_TOKENS" --save "$dir/ref.bin.tmp" \
+      > "$dir/ref.txt" 2> "$dir/ref.err" && mv "$dir/ref.bin.tmp" "$dir/ref.bin" ||
+      { echo "reference failed (see $dir/ref.err)" >&2; return 1; }
   fi
   for t in "${TIERS[@]}"; do
     split_tier "$t"
@@ -154,10 +190,12 @@ kl() {
 
 # tok_s FILE: the decode speed in a `flyx run` report
 tok_s() { grep -o '= [0-9.]* tok/s' "$1" | tail -1 | tr -dc '0-9.'; }
+# drafts FILE: the drafted tokens a round in a `flyx run` report
+drafts() { grep -o '[0-9.]* drafts/round' "$1" | tail -1 | tr -dc '0-9.'; }
 
 pack() {
   local usage="usage: run_tiers.sh pack CONFIG TIER DRAFTER"
-  local tier=${1:?$usage} drafter=${2:?$usage} t found= flags dir=$OUT/pack wl ok=1 a b c
+  local tier=${1:?$usage} drafter=${2:?$usage} t found= flags word dir=$OUT/pack wl ok=1 a b c
   for t in "${TIERS[@]}"; do
     split_tier "$t"
     if [ "$name" = "$tier" ]; then found=1; break; fi
@@ -170,11 +208,17 @@ pack() {
     echo "pack: $drafter's flags name no drafter (--drafter WORD), nothing to recommend" >&2
     return 2
   fi
+  word=$2
   shift 2  # what is left, a --drafter-file, is packed beside the model
   mkdir -p "$dir"
+  if [ -f "$dir/mismatches.txt" ]; then  # this tier's lines from an earlier pack of it go
+    grep -v "^  $tier " "$dir/mismatches.txt" > "$dir/mismatches.txt.tmp"
+    mv "$dir/mismatches.txt.tmp" "$dir/mismatches.txt"
+  fi
+  # written whole or not at all: a refused configuration leaves an earlier pack's JSON as it was
   python3 "$HERE/tiers_table.py" --recommended "$OUT" "$tier" "$drafter" -- "${DRAFTERS[@]}" \
-    > "$dir/$tier.json" || return 1
-  local packed=$dir/${file%.gguf}.flyx
+    > "$dir/$tier.json.tmp" && mv "$dir/$tier.json.tmp" "$dir/$tier.json" || { rm -f "$dir/$tier.json.tmp"; return 1; }
+  local packed=$dir/$(basename "${file%.gguf}").flyx
   if ! "$BIN/flyx" pack "$path" "$@" --recommended "$dir/$tier.json" -o "$packed" \
        > "$dir/$tier.pack.out" 2> "$dir/$tier.pack.err"; then
     echo "pack: $tier failed (see $dir/$tier.pack.err)" >&2
@@ -195,6 +239,14 @@ pack() {
        ! cmp -s "$dir/$tier.packed.$wl.out" "$dir/$tier.plain.$wl.out"; then
       echo "  $tier $wl: exit $a/$b/$c, the packed file's text is not the GGUF's or plain decoding's" |
         tee -a "$dir/mismatches.txt" >&2
+      ok=
+    fi
+    # Equal texts do not show that it drafted (greedy decoding is the same with any drafter or none): the packed file
+    # must say it took its recommended drafter, and its rounds must have drafted.
+    if ! grep -qxF "flyx: the model file's recommended settings: drafter $word" "$dir/$tier.packed.$wl.err" ||
+       ! awk -v d="$(drafts "$dir/$tier.packed.$wl.err")" 'BEGIN { exit !(d > 0) }'; then
+      echo "  $tier $wl: the packed file did not draft with its recommended drafter $word" \
+        "(see $dir/$tier.packed.$wl.err)" | tee -a "$dir/mismatches.txt" >&2
       ok=
     fi
     echo "$tier $wl: packed $(tok_s "$dir/$tier.packed.$wl.err") tok/s," \

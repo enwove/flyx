@@ -25,5 +25,7 @@ echo "pip=$?"
 cmake -S "$FLYX_SRC" -B "$FLYX_SRC/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DFLYX_TUNE_CANDIDATES=OFF \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc > "$LOGS/cfg.log" 2>&1 &&
   cmake --build "$FLYX_SRC/build" -j "$(nproc)" --target flyx-cli flyx-cuda kld > "$LOGS/build.log" 2>&1
-echo "build=$?"
+build=$?
+echo "build=$build"
 ls "$FLYX_SRC/build/bin"
+exit $build  # the build's status: an earlier build's bin/ is no success
