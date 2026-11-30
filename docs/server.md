@@ -232,8 +232,8 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 |---|---|---|---|
 | `attention` | `auto` \| `split` \| `head` | `auto` | Attention kernel selection (`split` = FP32 split prefill instead of FlashAttention; `head` = ungrouped per-head prefill and decode/verify attention, over binary16 K/V only: `--kv 16`). |
 | `rows_attention` | `mma` \| `cores` | `mma` | Decode/verify attention on tensor cores (`mma`) or FP32 CUDA cores (`cores`). |
-| `rows_attention_from` | `N` (≥ 0) | `8192` | Key count threshold for switching decode attention to tensor cores. |
-| `rows_attention_parts` | `1` \| `2` \| `3` | auto (`1` or `3`) | Binary16 split precision parts for `q` and `p` in tensor-core decode attention (`1` on GQA > 4 & HD ≥ 256, else `3`). |
+| `rows_attention_from` | `N` (≥ 0) | `8192` | Key count threshold for switching decode attention to tensor cores. At head dim 512 (Gemma 4's global layers), which no float32 grouped kernel takes, the cut is min(`N`, 16384 / query heads) (`attention_rows_mma_from`), the rows below it on the per-head float32 kernel: `N` can lower it, never raise it. |
+| `rows_attention_parts` | `1` \| `2` \| `3` | auto (`1` or `3`) | Binary16 split precision parts for `q` and `p` in tensor-core decode attention (`1` on GQA > 4 & HD ≥ 256, else `3`); always `1` at head dim 512, whatever is asked. |
 | `rows_attention_q` | `16` \| `fp8` | `16` | Over FP8 KV on `sm_89+`, quantize query `q` to e4m3 and score on FP8 MMA (`sm_90+`) or binary16 tensor cores (`sm_89`, avoiding Ada's 22-bit FP8 accumulator). |
 | `stage_ahead` | `0` \| `1` | `1` | Prefetch host KV / hosted StrataFlux copies concurrently with preceding layers. |
 | `stage_dma` | `0` \| `1` | `1` | Use async H2D DMA transfers for committed StrataFlux prefixes (single-session decode) and aligned historical FP8 prefill windows. |
