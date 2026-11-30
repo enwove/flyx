@@ -1293,7 +1293,7 @@ struct flyx_plan {
 namespace flyx::cuda {
 
 // A model with hyper-connections (HC blocks: a Qwen4Exp file's of more than one stream) keeps every pass's bf16 GEMMs
-// of 1..16 rows, and a round's of more 16 rows at a time, on three bf16 parts (Launch::parts3, rows_of): on one bf16
+// of 1..16 rows, and a round's of more rows 16 at a time, on three bf16 parts (Launch::parts3, rows_of): on one bf16
 // part their next tokens moved visibly (docs/design/numerics.md, "Against llama.cpp").
 inline bool parts3_model(const flyx_bmodel* m) { return m->need.hc_streams > 0; }
 
