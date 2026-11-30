@@ -2133,6 +2133,25 @@ int main(int argc, char** argv) {
                 std::to_string(g_open_calls) + ", " + std::to_string(e.prefill_chunk()) + " rows, " +
                 std::to_string(int(g_used_experts) - 1) + " experts): " + err);
     }
+    // Streamed dense layers (eight of 512 MiB, a session of 768 MiB): the ladder halves the passes to 256 rows, the
+    // session still short, then streams one layer more; the room that frees widens the passes back toward their
+    // automatic 1,024 rows, a whole 256-row pass at a time: 512.  Before: 256, as the mapped path's widening never ran
+    // past a shortened pass and the dense path had none.
+    {
+      device(1ull << 20, 768ull << 20, 400ull << 20);
+      g_expert_caps = g_mapped_experts = false;
+      g_layer_caps = true;
+      g_expert_bytes = 512ull << 20;
+      g_free_vram = g_target_bytes + 8 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                    (400ull << 20);
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, options(), &err);
+      check(loaded && int(g_used_layers) - 1 == 6 && e.prefill_chunk() == 512,
+            "passes the ladder shortened widen back after the split went down (" + std::to_string(e.prefill_chunk()) +
+                " rows, " + std::to_string(int(g_used_layers) - 1) + " layers, opens " + std::to_string(g_open_calls) +
+                "): " + err);
+    }
     // The default context (8,192; the GPU cuts it to 5,120 beside every expert, 132 MiB short of all of it): an expert
     // fewer and the whole context, one reload.  Before: 5,120 tokens.  --ctx max, the model's whole context gigabytes
     // short, more than every expert holds: the shorter context stays, every expert with it.

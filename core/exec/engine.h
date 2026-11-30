@@ -458,7 +458,7 @@ class Engine {
   // plans freed to be lowered again; false when nothing is left to give.
   bool give_back();
   bool plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx, std::string* err);
-  bool widen_mapped_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows);
+  bool widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows);
   void log_memory_plan(int asked_ctx) const;
   // FLYX_KV_AUTO's measured switch (prepare_strata_advice): the rounds as the load timed them; `dir` keeps the
   // record directory's name alive for the call.

@@ -578,8 +578,9 @@ int Engine::auto_prefill_chunk() const {
   return free_gb >= 16 ? 4096 : free_gb >= 8 ? 2048 : 1024;
 }
 
-// Spend only the room left after placing the experts, K/V and the sessions the load planned.
-bool Engine::widen_mapped_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows) {
+// Spend only the room left after placing the experts, K/V and the sessions the load planned, on passes of at most
+// `most_rows`.
+bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows) {
   flyx_seq_size before{};
   if (!budget_.workspace.bytes() || api_->seq_size(bm_, &budget_.layout, &before) != 0 || !before.device) return true;
   auto host = tiers;
@@ -597,7 +598,7 @@ bool Engine::widen_mapped_prefill(const plan::KvTiers& tiers, int session_limit,
   // fixed part too, which errs toward narrower), then the actual workspace and sequence bills are verified with the
   // unchanged layout; a refusal (a reload) retries with half the passes, as many reloads at most as halving took.
   const int base = prefill_chunk_;
-  const int most = std::min(opt_.max_ctx, retry_rows ? retry_rows : 4096) / base;
+  const int most = std::min(opt_.max_ctx, retry_rows ? retry_rows : most_rows) / base;
   const double fits = 1.0 + double(spare) / double(budget_.workspace.bytes());
   const int rows = base * std::max(1, int(std::min<double>(most, fits)));
   if (rows <= base) return true;
@@ -1428,6 +1429,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
   std::optional<ProbeState> before_probe;
   bool kept_for_drafter = false;
+  int passes_before_cut = 0;  // the passes' rows before the ladder first shortened them (0: not shortened)
   auto smaller_prefill = [&] {
     if (opt_.prefill_chunk > 0) return false;
     // The size a pass then takes (a whole multiple of the alignment, as build_and_calibrate_plans makes it): a
@@ -1439,6 +1441,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     std::string from = std::to_string(prefill_chunk_);
     for (const LoadAdjustment& a : load_adjustments_)
       if (a.kind == "prefill_chunk") from = a.from;
+    if (!passes_before_cut) passes_before_cut = prefill_chunk_;
     prefill_cap_ = next;
     const std::string to = std::to_string(next);
     upsert_adj("prefill_chunk", from, to,
@@ -2027,9 +2030,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       session_host_least = 0;  // the drafter's session, from its own first attempt
       continue;
     }
+    // Passes the ladder shortened before the split went down (the shortening came first, its room then freed by the
+    // split) widen back toward their automatic size into the room the load leaves, as mapped experts' do past it:
+    // Qwen3.8-27B with streamed layers kept 256-row passes and prefilled 18% slower than at the same split given.
+    const bool restore = passes_before_cut > prefill_chunk_;
     bool retry_prefill = false;
-    if (ok && mapped_prefill && asked_ctx == opt_.max_ctx && prefill_chunk_ < std::min(opt_.max_ctx, 4096) &&
-        !widen_mapped_prefill(attempt_tiers, session_limit, retry_wide_rows)) {
+    if (ok && (mapped_prefill || restore) && asked_ctx == opt_.max_ctx &&
+        prefill_chunk_ < std::min(opt_.max_ctx, 4096) &&
+        !widen_prefill(attempt_tiers, session_limit, retry_wide_rows, mapped_prefill ? 4096 : passes_before_cut)) {
       // A wider plan can replace the backend's shared scratch even when lowering fails.
       // Reopen at the proven size and placement. If an intermediate pass remains, check its exact bill too.
       prefill_cap_ = prefill_chunk_;
