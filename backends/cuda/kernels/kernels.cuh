@@ -218,18 +218,18 @@ struct KernelOptions {
   bool side_loop_msg = true;  // side stream (with side_stream): the loop messages beside the sublayer's mix
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
-  // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched):
-  bool moe_stage_once = false;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and
+  // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:
+  bool moe_stage_once = true;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and
                                 // the stage buffer sized for a whole pass of cold 8-bit inputs
-  bool moe_q8_fast = false;     // Q8_0 experts' prompt MMQ: 64x128x64 tiles, 3-stage cp.async, swizzled ldmatrix;
+  bool moe_q8_fast = true;     // Q8_0 experts' prompt MMQ: 64x128x64 tiles, 3-stage cp.async, swizzled ldmatrix;
                                 // the weighted sums of the down pairs in float4
-  bool moe_w4a4_fast = false;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
+  bool moe_w4a4_fast = true;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
                                 // sm_120a e2m1x2 conversions
-  // Prompt-pass fusion and launch options, each the same bits as without it:
-  bool prefill_proj_fuse = false;  // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
+  // Prompt-pass fusion and launch options, each the same bits as without it, on by default:
+  bool prefill_proj_fuse = true;  // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
-  bool attn_rb_stage = false;      // relative attention's prefill: a key tile's bias rows staged in shared memory
-  bool attn_kv_prefetch = false;   // ... FP8 caches: the next key tile's rows read during this tile's compute
+  bool attn_rb_stage = true;      // relative attention's prefill: a key tile's bias rows staged in shared memory
+  bool attn_kv_prefetch = true;   // ... FP8 caches: the next key tile's rows read during this tile's compute
 };
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
 // GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the

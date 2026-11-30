@@ -3724,6 +3724,7 @@ void test_moe_prompt_fast() {
   if (moe_w4a4_supported()) {
     KernelOptions base = opts(TL), fast = base;
     base.moe_nvfp4 = fast.moe_nvfp4 = 2;
+    base.moe_w4a4_fast = false;  // on by default: the generic form against it
     fast.moe_w4a4_fast = true;
     Launch LB = TL, LF = TL;
     LB.opt = &base;

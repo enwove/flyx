@@ -71,6 +71,17 @@ int main(int argc, char** argv) {
     static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !filtered_test);
     TL.scratch = &sc;
   }
+  // The tests' baseline options: the prompt-pass options that are on by default (each the same bits as its generic
+  // form) off, and NVFP4 prompt passes on the 16-row kernel (moe_nvfp4=1, the rounds' bits).  A test turns an option
+  // on, or names moe_nvfp4=2, against these.
+  static const KernelOptions generic = [] {
+    KernelOptions o;
+    o.moe_stage_once = o.moe_q8_fast = o.moe_w4a4_fast = false;
+    o.prefill_proj_fuse = o.attn_rb_stage = o.attn_kv_prefetch = false;
+    o.moe_nvfp4 = 1;
+    return o;
+  }();
+  TL.opt = &generic;
   cudaDeviceProp p{};
   cudaGetDeviceProperties(&p, 0);
   std::printf("device: %s (sm_%d%d)\n", p.name, p.major, p.minor);
