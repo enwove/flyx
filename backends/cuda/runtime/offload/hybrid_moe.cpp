@@ -12,62 +12,100 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
   Launch L = ps.v.L;
   L.pass_rows = ps.rows;
   const int H = f.hidden, K = f.top_k, I = f.inter;
-  // Produce all gate/up rows before touching down_buf. Generic gate/up and down_buf share the same allocation.
-  for (bool down : {false, true}) {
-    const auto& resident = down ? f.down : f.gate_up;
-    const ColdMatrix& cold = down ? *f.cold_down : *f.cold_gu;
-    auto launch = [&](const ExpertMat& mat, int first) {
-      const int capacity =
-          mat.q && moe_nvfp4_vec(L, ps.rows) ? std::min(scratch.chunk_rows, FLYX_MAX_ROWS) : scratch.chunk_rows;
-      for (int base = 0; base < ps.rows;) {
-        int rows = std::min(ps.rows - base, capacity);
-        // Filtered grouping needs at least two rows. Give the final tile two when the tail would be a singleton.
-        if (ps.rows - base - rows == 1) --rows;
-        auto sc = scratch;
-        sc.down_buf += size_t(base) * K * H;
-        const int* ids = b.moe_idx + size_t(base) * K;
-        float* act = b.moe_act + size_t(base) * K * I;
-        if (down) {
-          moe_bank_down(act, I, mat, ids, b.moe_w + size_t(base) * K, rows, K, H, I, out + size_t(base) * H, H,
-                        accumulate, &sc, L, nullptr, 0, {{first, mat.n_experts}, true});
-        } else {
-          float* gu = b.moe_gu + size_t(base) * K * 2 * I;
-          moe_bank_gate_up(b.h + size_t(base) * H, H, mat, ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
-                           fused ? act : gu, fused ? I : 2 * I, &sc, L, false, nullptr, {first, mat.n_experts});
-        }
-        base += rows;
+  auto launch = [&](bool down, const ExpertMat& mat, int first) {
+    const int capacity =
+        mat.q && moe_nvfp4_vec(L, ps.rows) ? std::min(scratch.chunk_rows, FLYX_MAX_ROWS) : scratch.chunk_rows;
+    for (int base = 0; base < ps.rows;) {
+      int rows = std::min(ps.rows - base, capacity);
+      // Filtered grouping needs at least two rows. Give the final tile two when the tail would be a singleton.
+      if (ps.rows - base - rows == 1) --rows;
+      auto sc = scratch;
+      sc.down_buf += size_t(base) * K * H;
+      const int* ids = b.moe_idx + size_t(base) * K;
+      float* act = b.moe_act + size_t(base) * K * I;
+      if (down) {
+        moe_bank_down(act, I, mat, ids, b.moe_w + size_t(base) * K, rows, K, H, I, out + size_t(base) * H, H,
+                      accumulate, &sc, L, nullptr, 0, {{first, mat.n_experts}, true});
+      } else {
+        float* gu = b.moe_gu + size_t(base) * K * 2 * I;
+        moe_bank_gate_up(b.h + size_t(base) * H, H, mat, ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
+                         fused ? act : gu, fused ? I : 2 * I, &sc, L, false, nullptr, {first, mat.n_experts});
       }
-    };
-    size_t offset = 0;
+      base += rows;
+    }
+  };
+  struct BankJob {
+    bool down;
+    int first, count;
+    const uint8_t* src;
+    size_t bytes;
+  };
+  std::vector<BankJob> jobs;
+  for (bool down : {false, true}) {
+    const ColdMatrix& cold = down ? *f.cold_down : *f.cold_gu;
     const auto& bank = cold.bank;
+    size_t offset = 0;
     for (int first = cold.first; first < f.n_experts;) {
       const int n = std::min<int>(int(bank.count), f.n_experts - first);
       const size_t bytes = bank.bytes(n);
-      StagingRing<2>::Lease lease(ws.staging, ws.next_slot++ % 2, cold.archive.data() + offset, bytes, L.st);
-      if (first == cold.first && resident.n_experts) launch(resident, 0);
-      ExpertMat mat{};
-      mat.N = cold.rows;
-      mat.n_experts = n;
-      auto* scales = lease.device() + bank.scale_offset(n);
-      if (cold.nvfp4) {
-        mat.q = lease.device();
-        mat.s = scales;
-      } else if (cold.q8 || cold.a16h) {
-        mat.blk = {lease.device(), reinterpret_cast<uint16_t*>(scales), cold.dtype, n * cold.rows, cold.q8};
-      } else {
-        mat.w = reinterpret_cast<bf16*>(lease.device());
-      }
-      if (bank.gains) mat.rs = reinterpret_cast<float*>(lease.device() + bank.gain_offset(n));
-      lease.wait();
-      launch(mat, first);
-      lease.release();
+      jobs.push_back({down, first, n, cold.archive_data() + offset, bytes});
       offset += bytes;
       first += n;
     }
-    if (!down && !fused)
+  }
+  auto make_mat = [&](const BankJob& job, uint8_t* dev) {
+    const ColdMatrix& cold = job.down ? *f.cold_down : *f.cold_gu;
+    const auto& bank = cold.bank;
+    ExpertMat mat{};
+    mat.N = cold.rows;
+    mat.n_experts = job.count;
+    auto* scales = dev + bank.scale_offset(job.count);
+    if (cold.nvfp4) {
+      mat.q = dev;
+      mat.s = scales;
+    } else if (cold.q8 || cold.a16h) {
+      mat.blk = {dev, reinterpret_cast<uint16_t*>(scales), cold.dtype, job.count * cold.rows, cold.q8};
+    } else {
+      mat.w = reinterpret_cast<bf16*>(dev);
+    }
+    if (bank.gains) mat.rs = reinterpret_cast<float*>(dev + bank.gain_offset(job.count));
+    return mat;
+  };
+  // Produce all gate/up rows before touching down_buf. Generic gate/up and down_buf share the same allocation.
+  StagingRing<2>::Pipeline pipe(ws.staging, L.st);
+  const bool bounce = ws.staging.bounce(0) != nullptr;
+  size_t cur_slot = 0;
+  uint8_t* cur_dev = nullptr;
+  if (!bounce && !jobs.empty()) {
+    cur_slot = ws.next_slot++ % 2;
+    cur_dev = pipe.enqueue(cur_slot, jobs[0].src, jobs[0].bytes);
+  }
+  if (f.gate_up.n_experts) launch(false, f.gate_up, 0);
+  if (bounce && !jobs.empty()) {
+    cur_slot = ws.next_slot++ % 2;
+    cur_dev = pipe.enqueue(cur_slot, jobs[0].src, jobs[0].bytes);
+  }
+  bool started_down = false;
+  auto begin_down = [&] {
+    if (started_down) return;
+    started_down = true;
+    if (!fused)
       situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st,
                 moe_situ_exact(L, ps.rows, f.gate_up));
+    if (f.down.n_experts) launch(true, f.down, 0);
+  };
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    const auto& job = jobs[i];
+    if (job.down) begin_down();
+    pipe.wait(cur_slot);
+    launch(job.down, make_mat(job, cur_dev), job.first);
+    pipe.release(cur_slot);
+    if (i + 1 < jobs.size()) {
+      cur_slot = ws.next_slot++ % 2;
+      cur_dev = pipe.enqueue(cur_slot, jobs[i + 1].src, jobs[i + 1].bytes);
+    }
   }
+  begin_down();
   moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st);
 }
 }  // namespace

@@ -8,7 +8,7 @@ namespace flyx::cuda {
 // Contiguous CUDA planes for a batch of experts. The largest single expert also fits when it exceeds the DMA target.
 struct ExpertBankLayout {
   size_t payload, scale, gains, count;
-  static constexpr size_t kTargetTransferBytes = size_t(16) << 20;
+  static constexpr size_t kTargetTransferBytes = size_t(128) << 20;
   static ExpertBankLayout from(const ExpertLayout& layout, size_t experts, size_t cold) {
     const size_t bytes = layout.bytes() / experts;
     return {layout.payload_bytes() / experts, layout.scale_bytes() / experts, layout.expert_scales ? sizeof(float) : 0,

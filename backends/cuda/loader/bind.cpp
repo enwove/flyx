@@ -810,8 +810,8 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     f.up = L.expert_mat(b.up, b.n_experts, false, up_cold);
     f.down = L.expert_mat(b.down, b.n_experts, false, down_cold);
   } else {
-    f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu);
-    f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down);
+    f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu, !plan.cold.bounce);
+    f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down, !plan.cold.bounce);
     if (plan.direct && plan.hot[b.gate_up] < b.n_experts)
       L.model()->offload->mapped_experts().attach(L.model(), f, b.gate_up, b.down, plan.hot[b.gate_up],
                                                   {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,

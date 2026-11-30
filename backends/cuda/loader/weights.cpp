@@ -708,7 +708,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   return L;
 }
 
-ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold) {
+ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive) {
   if (auto it = experts_.find(w); it != experts_.end()) {
     if (auto c = cold_experts_.find(w); c != cold_experts_.end()) cold = c->second;
     return it->second;
@@ -728,7 +728,14 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
     matrix->resolve(m_->opt.expert_simd, m_->opt.expert_integer, m_->opt.expert_cpu_kernels,
                     m_->opt.expert_cpu_kernels && m_->opt.expert_cpu_gpu_order,
                     m_->opt.kernels.moe_situ == kSituExact);
-    if (m_->opt.keep_expert_archive) matrix->pack_banks(layout, all);
+    if (m_->opt.keep_expert_archive) {
+      uint8_t* pinned = nullptr;
+      if (pinned_archive) {
+        const auto bank = ExpertBankLayout::from(layout, all, all - E);
+        pinned = m_->host_pinned<uint8_t>(bank.archive_bytes(all - E));
+      }
+      matrix->pack_banks(layout, all, pinned);
+    }
     cold = cold_experts_[w] = std::move(matrix);
     m_->host_bytes += cold->bytes();
     layout.rows = E * N;
