@@ -104,6 +104,8 @@ bool g_residency_refuse = false;
 // refused, as the CUDA backend's allocator refuses it (the engine's own reserve is larger).  0: off.
 uint64_t g_ws_per_row = 0, g_open_weights = 0;
 int g_ws_rows = 0;
+// A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
+int g_prefill_rc = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -397,6 +399,15 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
 
 int32_t hook_align(flyx_bmodel* m) { return g_align > 0 ? g_align : g_backend->prefill_align(m); }
 
+int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* g) {
+  if (g_prefill_rc) {
+    g_err = "prefill: cudaGetLastError(): unknown error";
+    return g_prefill_rc;
+  }
+  const int rc = g_backend->prefill(p, s, tokens, n, g);
+  if (rc) g_err = g_backend->last_error();
+  return rc;
+}
 
 const char* hook_last_error() { return g_err.c_str(); }
 
@@ -453,6 +464,7 @@ void reset_hooks() {
   g_residency_refuse = false;
   g_ws_per_row = g_open_weights = 0;
   g_ws_rows = 0;
+  g_prefill_rc = 0;
 }
 
 void set_vram(uint64_t total, uint64_t free, uint64_t reserve_floor = 0) {
@@ -704,6 +716,7 @@ int main(int argc, char** argv) {
   delegated.seq_size = hook_size;
   delegated.seq_new_in = hook_seq_new_in;
   delegated.prefill_align = hook_align;
+  delegated.prefill = hook_prefill;
   delegated.last_error = hook_last_error;
   delegated.estimate_load = hook_estimate_load;
   delegated.draft_weights = hook_draft_weights;
@@ -2058,6 +2071,24 @@ int main(int argc, char** argv) {
           "a recommended drafter the file does not open with: the next (" + passed.drafter + ")");
     std::filesystem::remove(unopened);
     std::filesystem::remove(packed);
+  }
+
+  // A device that cannot run the load's own prompt (a fault in the prefill's kernels): the load fails saying so, once,
+  // instead of reporting a model whose every request would then fail.  Before: loaded, every request "unknown error".
+  for (const bool drafted : {false, true}) {
+    reset_hooks();
+    g_prefill_rc = -1;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 256;
+    eo.speculative = drafted;
+    eo.drafter = drafted ? "mtp" : "none";
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    check(!loaded && g_open_calls == 1 && err.find("plain decoding's round at load") != std::string::npos &&
+              err.find("unknown error") != std::string::npos,
+          std::string("a load whose prompt fails on the device fails (") + (drafted ? "mtp" : "plain") + "): " + err);
   }
 
   // The retry ladder on a device as memory (g_ws_per_row): 4 GiB of weights besides mapped experts of 256 MiB a

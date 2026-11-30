@@ -21,6 +21,9 @@ namespace {
 
 struct Fake {
   int reads = 0, fail_at = -1;
+  int prefill_rc = 0;                  // what every prefill returns (a device that cannot run the prompt: nonzero)
+  flyx_plan* refused_launch = nullptr;  // a round whose launch fails, FLYX_ERR_OOM or -1 (launch_rc)
+  int launch_rc = -1;
   std::deque<flyx_plan*> flight;  // launches not read yet, oldest first
   std::set<flyx_plan*> failed;    // the rounds a failed read belonged to
 } g;
@@ -33,10 +36,11 @@ int seq_new(flyx_bmodel*, int32_t, flyx_seq** out) {
 }
 void seq_free(flyx_seq*) {}
 int rewind(flyx_seq*, int32_t, int32_t) { return 1; }
-int prefill(flyx_plan*, flyx_seq*, const int32_t*, int32_t, const flyx_gen_params*) { return 0; }
+int prefill(flyx_plan*, flyx_seq*, const int32_t*, int32_t, const flyx_gen_params*) { return g.prefill_rc; }
 int checkpoint(flyx_seq*, int32_t) { return 3; }  // the prompt's 3 tokens
 int restore(flyx_seq*, int32_t, int32_t) { return 3; }
 int launch(flyx_plan* p, flyx_seq*, const flyx_gen_params*) {
+  if (p == g.refused_launch) return g.launch_rc;
   g.flight.push_back(p);
   return 0;
 }
@@ -90,6 +94,43 @@ void timed_rounds_had_no_failed_read() {
                       std::to_string(int(timed[1])) + ")");
   }
   check(failures_in_rounds > 0, "some failing reads were a round's own (the drains among them)");
+
+  // What the load does with it (Engine::round_refused): the prompt's prefill or plain decoding's round failing is the
+  // status returned (the load fails: a device that cannot run them serves no request); a later round's failure keeps
+  // the 1.0 stand-in and returns 0, as before.  warm_rounds (one plan, no lookup) the same.
+  const auto time = [&] {
+    return flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt, {{&rounds, &labels, "round", &ms, 1, &timed}}, 0,
+                                   0);
+  };
+  g = Fake{};
+  check(time() == 0, "every call succeeding: 0");
+  g = Fake{};
+  g.prefill_rc = -1;
+  check(time() == -1 && timed == std::vector<bool>({false, false}), "the prompt's prefill failing: its status");
+  g = Fake{};
+  g.refused_launch = rounds[0];
+  g.launch_rc = FLYX_ERR_OOM;
+  check(time() == FLYX_ERR_OOM, "plain decoding's round refused for memory: FLYX_ERR_OOM (the elastic load's)");
+  g = Fake{};
+  g.refused_launch = rounds[1];
+  check(time() == 0 && timed == std::vector<bool>({true, false}) && ms[1] == 1.0,
+        "a drafter's round failing: 0, its stand-in kept");
+  g = Fake{};
+  g.prefill_rc = -1;
+  check(flyx::spec::warm_rounds(&api, nullptr, nullptr, 16, rounds, prompt, 0) == -1, "warm-up: the prefill failing");
+  g = Fake{};
+  g.refused_launch = rounds[1];
+  check(flyx::spec::warm_rounds(&api, nullptr, nullptr, 16, rounds, prompt, 0) == 0,
+        "warm-up: a later round failing: 0");
+  g = Fake{};
+  g.refused_launch = rounds[0];
+  check(flyx::spec::warm_rounds(&api, nullptr, nullptr, 16, rounds, prompt, 1) == 0,
+        "warm-up: a round not plain decoding's failing first (a tree a backend does not run): 0");
+  g = Fake{};
+  g.refused_launch = rounds[0];
+  check(flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt, {{&rounds, &labels, "round", &ms, 1, &timed}}, 0,
+                                1) == 0,
+        "a round before plain decoding's failing (plain decoding's never ran): 0");
 }
 
 }  // namespace

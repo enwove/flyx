@@ -383,6 +383,23 @@ Grammar& Engine::grammar() {
   return grammar_;
 }
 
+// The load's own prompt or plain decoding's round failed on the device (the calibration's first round, or its
+// warm-up's): the attempt fails, out of memory (the elastic load makes room) or with the backend's error, rather than
+// load a model whose every request would fail the same way (Inkling-2-Mini NVFP4 in 256-row prefill passes: "unknown
+// error" at load, then a 500 for every request).
+size_t Engine::plain_round() const {
+  for (size_t i = 0; i < plans_.widths.size(); ++i)
+    if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) return i;
+  return SIZE_MAX;
+}
+
+bool Engine::round_refused(int rc, std::string* err) {
+  plans_.oom = rc == FLYX_ERR_OOM;
+  *err = std::string("running the prompt's prefill in ") + std::to_string(prefill_chunk_) +
+         "-row passes and plain decoding's round at load: " + api_->last_error();
+  return false;
+}
+
 bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err) {
   // Prefill passes run whole multiples of the backend's alignment (numerics.md: K).
   prefill_align_ = std::max(1, int(api_->prefill_align(bm_)));
@@ -456,7 +473,9 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     std::vector<spec::TimedGroup> groups = {
         {&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1, &round_timed_}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
-    spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose);
+    if (const int rc =
+            spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose, plain_round()))
+      return round_refused(rc, err);
     round_ms_at_ = static_cast<int>(prompt.size());
     // And after a longer context: a round's attention reads every key, the more the more rows it has (DV's 32 verify
     // rows and 32 canvas rows a round of 31).  Its cost per token of context past the first.
@@ -502,8 +521,9 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
         round_ms_per_token_[i] = std::max(0.0, (at[i] - round_ms_[i]) / (longer - round_ms_at_));
       round_ms_again_at_ = longer;
     }
-  } else {
-    spec::warm_rounds(api_, bm_, plans_.prefill, plans_.rounds, prompt);
+  } else if (const int rc =
+                 spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt, plain_round())) {
+    return round_refused(rc, err);
   }
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
   // where they choose (one plan and no lookup: nothing timed, nothing to learn).  A drafter's wider chain costs no
