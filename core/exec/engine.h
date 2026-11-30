@@ -175,9 +175,15 @@ struct EngineOptions {
 // FLYX_CHAT_NATIVE=0 turns chat_native off, FLYX_LOOKUP=0 lookup, FLYX_DRAFT_TREES=1 / 0 turns draft_trees on / off.
 // The only place the engine reads the environment.
 void apply_environment(EngineOptions* o);
+// The drafters a model file's "recommended"."drafter" names, in order: a --drafter word, or a non-empty list of named
+// drafters (no "", all or none), each once.  False, *out empty, for anything else (flyx pack refuses it, a load
+// ignores it).
+bool recommended_drafters(const nlohmann::json& drafter, std::vector<std::string>* out);
 // The settings a model file's header recommends ("recommended": flyx pack --recommended), applied by load() after
-// apply_environment: "drafter" when o->drafter is still empty and o names no drafter file (and o->speculative).
-void apply_recommended(const nlohmann::json& header, EngineOptions* o);
+// apply_environment: "drafter" when o->drafter is still empty and o names no drafter file (and o->speculative).  A
+// list of drafters sets the first; the rest, in order, go to *later (load() tries them for a longer context).  True
+// when it set the drafter.
+bool apply_recommended(const nlohmann::json& header, EngineOptions* o, std::vector<std::string>* later = nullptr);
 
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
 // stay loaded while *api is used.

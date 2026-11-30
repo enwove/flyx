@@ -32,7 +32,7 @@
   <a href="../../llms.txt">llms.txt</a>
 </p>
 
-**FLYX** ist eine lokale LLM-Inferenz-Engine ohne Abhängigkeiten, die in eine einzelne ~58 MB große Windows-`.exe` passt — schnelles spekulatives Dekodieren, nativer Langkontext, pro GPU abgestimmt, ganz ohne Einrichtung. Führen Sie unterstützte GGUF-Modelle direkt aus und stellen Sie sie Ihrem Browser, Skripten und Coding-Agenten über OpenAI- und Anthropic-kompatible APIs bereit.
+**FLYX** ist eine lokale LLM-Inferenz-Engine ohne Abhängigkeiten, die in eine einzelne ~60 MB große Windows-`.exe` passt — schnelles spekulatives Dekodieren, nativer Langkontext, pro GPU abgestimmt, ganz ohne Einrichtung. Führen Sie unterstützte GGUF-Modelle direkt aus und stellen Sie sie Ihrem Browser, Skripten und Coding-Agenten über OpenAI- und Anthropic-kompatible APIs bereit.
 
 <p align="center">
   <img src="../media/dashboard-light.png" width="900" alt="Integriertes FLYX-Web-Dashboard mit Live-Durchsatz, Langkontext-Sitzungen, VRAM- und RAM-Auslastung sowie aktuellen Agenten-Anfragen">
@@ -44,13 +44,24 @@
 - **Bis zu 6× schnellere Generierung** — Integriertes spekulatives Dekodieren (MTP, DFlash2, DSpark und Prompt-Lookup): **565.5 tok/s** mit Qwen3.8-27B und **438.9 tok/s** mit Inkling-2-Mini auf einer RTX 5090 ([Leistung](#leistung)).
 - **Bis zu 1M nativer Kontext auf einem Consumer-PC** — Führt Inkling-2-Mini mit 1M Kontext auf 16 GB VRAM + 32 GB RAM aus.
 - **Pro GPU abgestimmt, keine manuellen Flags** — Liefert gemessene Kernel-Tuning-Tabellen für 16 NVIDIA-GPUs mit und bestimmt Kontextlänge, K/V-Präzision und GPU/RAM-Aufteilung automatisch anhand des verfügbaren Speichers. Kein Rätselraten bei Offload-Schichten, Batch-Größen oder Cache-Typen.
-- **Keine Installation, keine Abhängigkeiten, ~58 MB** — CUDA- und C++-Laufzeiten sind statisch eingebunden; nur der NVIDIA-Treiber (≥ 580) wird benötigt. Kein CUDA Toolkit, Python oder Docker. Eine einzelne ~58 MB große `.exe` unter Windows (Doppelklick genügt) oder ein Tarball unter Linux.
+- **Keine Installation, keine Abhängigkeiten, ~60 MB** — CUDA- und C++-Laufzeiten sind statisch eingebunden; nur der NVIDIA-Treiber (≥ 580) wird benötigt. Kein CUDA Toolkit, Python oder Docker. Eine einzelne ~60 MB große `.exe` unter Windows (Doppelklick genügt) oder ein Tarball unter Linux.
 - **Integriertes Web-Dashboard & Terminal-Monitor** — Startet direkt in einer Browser-Oberfläche (7 Sprachen) mit geführten Hinweisen zum Suchen/Herunterladen von Hugging-Face- oder lokalen Modellen, Chatten (Text & Bilder), lokalisierten API-Dokumenten sowie Live-Überwachung von Durchsatz, VRAM/RAM-Aufteilung, Sitzungen, Anfragen und Protokollen ([Monitor-Leitfaden](../monitor.md)).
 - **Ein-Klick-Integration für Coding-Agenten** — Spricht OpenAI (Chat Completions, Responses) und Anthropic Messages inklusive Tool-Calls und Multi-Turn-Präfix-Wiederverwendung. Starten Sie **Claude Code** oder **Codex CLI** unter **Integration** direkt in Ihrem Projektordner (Windows) oder kopieren Sie sofort ausführbare Befehle für **DeepSeek Harness, OpenCode und Pi**.
 - **Verifizierte Genauigkeit** — Jeder GPU-Kernel wird gegen eine `float64`-Referenz geprüft; standardmäßiges FP8-K/V bleibt auf 27B innerhalb von **KL 0.0009–0.0016** zu 16-Bit; spekulatives Dekodieren liefert **Token-für-Token identische** Ausgaben wie die normale Dekodierung ([Numerik](../design/numerics.md)).
 
 ## Neuigkeiten
 
+- **`v0.2.3`** — **Schnellerer Langkontext, `.flyx`-Pakete, Qwen4Exp und Dokumente**:
+  - **Langkontext** — Inkling-2-Mini dekodiert normal mit **145.3 tok/s** bei 200K Kontext auf einer RTX 5090 (**2.07×** der 70.2 von v0.2.2). `--kv-method auto` wechselt jetzt dort zur 2-Bit-Kopie, wo es die tatsächliche GPU-Platzierung der Sitzung vorgibt, beim Laden gemessen, wenn ein Drafter läuft.
+  - **`flyx pack`** — ein GGUF mit seinen Draftern, seinem Vision-Projektor und gemessenen Einstellungen in einer einzigen `.flyx`-Datei, seine Blöcke Byte für Byte; das Dashboard listet die `.flyx`-Stufen eines Repositorys auf.
+  - **Neue Modelle** — Qwen4Exp (Text und Vision, mit allen Drafter-Familien) und Bildeingabe für Inkling-2-Mini.
+  - **Dokumente** — PDF-, Word-, PowerPoint-, Excel- und Textdateien in den OpenAI- und Anthropic-APIs, im Prozess gelesen.
+  - **Weiterhin ohne Abhängigkeiten** — eine einzelne Windows-`.exe`, ~60 MB.
+- **`v0.2.2`** — **EAGLE-4-, DSpine- und DFlash-Drafter, LoRA-Adapter und weniger VRAM**:
+  - **Mehr Drafter** — EAGLE-4 (mit den Draft-Bäumen von EAGLE-2), DSpine, DFlash und DeepSpecs DSpark ergänzen MTP, DFlash2 und DSpark. Qwen3.8-27B + DFlash2 schreibt Code mit **546.6 tok/s** auf einer RTX 5090 (**5.84×** der normalen Dekodierung).
+  - **LoRA** — PEFT-Adapter über `--lora` oder den **LoRA**-Tab im Dashboard, ungemergt auf einem fusionierten CUDA-Pfad ausgeführt.
+  - **Weniger VRAM** — lädt unter Windows mit ~440 MiB weniger freiem VRAM; Linux-Pakete für Ubuntu 22.04+ mit etwa halber Downloadgröße.
+  - **Dashboard** — ein dunkles Design, LAN-Zugriff per Klick und `--chat-template-kwargs`.
 - **`v0.2.1`** — **Auf vier GPUs verifizierte Geschwindigkeiten, Inkling-2-Mini mit DSpark und Bildeingabe**:
   - **Qwen3.8-27B + DFlash2** schreibt Code mit **565.5 tok/s** auf einer RTX 5090 (**6.03×** der normalen Dekodierung), **305.7** auf einer RTX 4090, **332.8** auf einer RTX 5070 Ti mit 16 GB und **234.1** auf einer RTX 3090. Der W4A4-Prefill mit `NVFP4` erreicht auf der 5090 **15 496 tok/s**.
   - **Inkling-2-Mini + DSpark** — ein neues Sparse-MoE-Modell, DSpark wird automatisch angehängt: **438.9 tok/s** bei Code auf der 5090 (**1.92×** der normalen Dekodierung), **322.4** auf der 4090, **276.2** auf der 5070 Ti und **222.0** auf der 3090.
@@ -90,7 +101,7 @@ Dekodiergeschwindigkeit von v0.2.1 in Token/s, auf vier GPUs verifiziert (greedy
 
 Laden Sie das aktuelle Release von [GitHub Releases](https://github.com/enwove/flyx/releases) herunter — es wird lediglich ein NVIDIA-Treiber (≥ 580) benötigt:
 
-- **Windows:** Doppelklicken Sie auf `flyx-0.2.2-windows-x86_64-cuda13.exe` (oder führen Sie `.\flyx-0.2.2-windows-x86_64-cuda13.exe serve` in PowerShell aus). Der Server startet und öffnet das Dashboard automatisch (und wählt einen anderen freien Port, falls `8080` belegt ist).
+- **Windows:** Doppelklicken Sie auf `flyx-0.2.3-windows-x86_64-cuda13.exe` (oder führen Sie `.\flyx-0.2.3-windows-x86_64-cuda13.exe serve` in PowerShell aus). Der Server startet und öffnet das Dashboard automatisch (und wählt einen anderen freien Port, falls `8080` belegt ist).
 - **Linux / WSL2:** Archiv entpacken und starten:
 
 ```sh
@@ -158,9 +169,9 @@ print(reply["content"])
 
 | Bereich | Unterstützt | Hinweise |
 |---|---|---|
-| Architekturen | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, Sparse MoE), Llama (MiniCPM5-1B) | Llama nur aus `.flyx` |
-| Spekulative Drafter | MTP, DFlash2, DSpark, Prompt-Lookup | MTP und DSpark werden automatisch angehängt; DFlash2 ist eine Begleitdatei (`--drafter-file` oder **Draft with it** im Dashboard); DSpark gehört zu Inkling-2-Mini |
-| Vision | Bildeingabe mit einem `mmproj`-Projektor, automatisch aus dem Hub-Repository des Modells geladen | Qwen3.5 / Qwen3.8 / Inkling-2-Mini |
+| Architekturen | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, Text und Vision), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, Sparse MoE), Llama (MiniCPM5-1B) | Llama nur aus `.flyx` |
+| Spekulative Drafter | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, Prompt-Lookup | MTP und DSpark werden automatisch angehängt; DFlash2, DFlash, DSpine und EAGLE-4 sind Begleitdateien (`--drafter-file` oder **Draft with it** im Dashboard) |
+| Vision | Bildeingabe mit einem `mmproj`-Projektor, automatisch aus dem Hub-Repository des Modells geladen | Qwen3.5 / Qwen3.8 / Qwen4Exp / Inkling-2-Mini |
 | Modellformate | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; Format 2 mit eigenen LoRA-Adaptern des Zielmodells, V-LoRA, ungemergt ausgeführt; DV-Drafter nur bei expliziter Angabe `--drafter dv`, [Design](../design/dv.md)) | Alle Teile eines geteilten GGUF müssen im selben Ordner liegen. |
 | GPUs | RTX-30-/40-/50-Serie, L4, L40S, A100, H100 (`sm_80`–`sm_120`; `sm_100` im Linux-Release) | Eine GPU pro Prozess (`CUDA_VISIBLE_DEVICES`); Treiber ≥ 580 |
 | Plattformen | Windows (natives MSVC), Linux, WSL2 | Einzelne `.exe` / ZIP / Wheel unter Windows; Tarball / `manylinux`-Wheel unter Linux |
