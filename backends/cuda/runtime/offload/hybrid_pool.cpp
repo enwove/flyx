@@ -238,9 +238,10 @@ bool HybridPool::lead() {
     std::atomic_thread_fence(std::memory_order_acquire);  // the visit's contents after its doorbell
     // The box's last visit's wait, which the GPU recorded before it rang this one.
     if (share_ && b.gen && b.box->waited_gen == b.gen) {
-      if (int share = 0; controller(b.slot).measured(b.slot, b.box->waited_ns, now_ns(), &share)) share_[b.slot] = uint8_t(share);
+      auto& tuner = controller(b.slot);
+      if (int share = 0; tuner.measured(b.slot, b.box->waited_ns, now_ns(), &share)) share_[b.slot] = uint8_t(share);
       std::lock_guard lock(stats_mu_);
-      stats_ = tuner_.stats();
+      (wide_ && (b.slot & 1) ? wide_stats_ : stats_) = tuner.stats();
     }
     if (!start(b, bell)) b.box->ticket = bell | kHybridRefused;
     b.gen = bell;
@@ -279,17 +280,34 @@ void HybridPool::completed(int rows, int tokens, int64_t ns, uint64_t revision) 
     for (int slot = wide; slot < kHybridSlots; slot += 2) share_[slot] = uint8_t(tuner.share(slot));
   }
   w = {};
+  std::lock_guard lock(stats_mu_);
+  (wide ? wide_stats_ : stats_) = tuner.stats();
 }
 
 HybridTuner::Stats HybridPool::tune_stats() const {
   std::lock_guard lock(stats_mu_);
-  return stats_;
+  if (!wide_stats_.visits) return stats_;
+  if (!stats_.visits) return wide_stats_;
+  auto s = stats_;
+  s.visits += wide_stats_.visits;
+  s.late += wide_stats_.late;
+  s.slow += wide_stats_.slow;
+  s.probes += wide_stats_.probes;
+  s.trials += wide_stats_.trials;
+  s.moves += wide_stats_.moves;
+  s.raised += wide_stats_.raised;
+  s.lowered += wide_stats_.lowered;
+  s.low = std::min(s.low, wide_stats_.low);
+  s.high = std::max(s.high, wide_stats_.high);
+  s.cap_low = std::min(s.cap_low, wide_stats_.cap_low);
+  s.cap = std::min(s.cap, wide_stats_.cap);
+  return s;
 }
 
 void HybridPool::set_share(int slot, int share) {
   share_[slot] = uint8_t(share);
   std::lock_guard lock(stats_mu_);
-  stats_ = tuner_.stats();
+  (wide_ && (slot & 1) ? wide_stats_ : stats_) = controller(slot).stats();
 }
 
 HybridTuner::HybridTuner(int start, int ceiling, bool per_token)
@@ -355,7 +373,24 @@ bool HybridTuner::round(int64_t ns, int tokens) {
       trial_.at_candidate_ns = trial_.at_cap_ns = 0;
     }
     ++trial_.round;
-    if (trial_.pairs >= kTrialPairs || trial_.round >= 4 * kTrialPairs) decide();
+    if (trial_.spin && trial_.round >= 2) {
+      // A spinning zero-share window is expensive on a slow link. Collect its paired
+      // controls across trials at the same incumbent instead of running them back to back.
+      if (spin_cap != cap_) {
+        spin_cap = cap_;
+        spin_pairs = 0;
+      }
+      if (trial_.pairs) spin_pairs_[spin_pairs++] = trial_.sample[0];
+      if (spin_pairs == kTrialPairs) {
+        std::copy_n(spin_pairs_, spin_pairs, trial_.sample);
+        trial_.pairs = spin_pairs;
+        spin_pairs = 0;
+        decide();
+      } else {
+        trial_.on = false;
+        wait_ = 1;
+      }
+    } else if (trial_.pairs >= kTrialPairs || trial_.round >= 4 * kTrialPairs) decide();
   } else if (--wait_ <= 0) {
     start_trial();
   }
@@ -387,6 +422,8 @@ void HybridTuner::start_trial() {
   trial_ = Trial{};
   trial_.on = true;
   trial_.candidate = candidate;
+  trial_.spin = per_token_ && candidate == 0 && cap_ && stats_.trials % 8 == 0;
+  trial_.reversed = trial_.spin && (spin_pairs % 2);
   ++stats_.trials;
 }
 
@@ -420,6 +457,7 @@ void HybridTuner::decide() {
   }
   if (move) {  // the candidate's rounds were shorter: take it, and look on that way at once, a larger step
     cap_ = trial_.candidate;
+    spin_pairs = 0;
     ++stats_.moves;
     stats_.cap = cap_;
     stats_.cap_low = std::min(stats_.cap_low, cap_);

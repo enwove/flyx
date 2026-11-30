@@ -533,9 +533,9 @@ void test_hybrid_gate_up() {
     }
     const bool held = timed.stats().cap == 160;
     HybridTuner expensive(160, 160, true);
-    for (int i = 0; i < 256; ++i) {
+    for (int i = 0; i < 8192; ++i) {
       expensive.measured(0, 0, i * 10000000LL, &share);
-      expensive.round(expensive.cap() ? 18000000 : 10000000, 1);
+      expensive.round(10000000 + 50000 * expensive.cap(), 1);
     }
     check(saw_spin && !exceeded && held && expensive.stats().cap == 0,
           "hybrid per-token trial compares equal-output costs at the DDR ceiling and the spinning control");

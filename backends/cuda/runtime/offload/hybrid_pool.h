@@ -75,7 +75,7 @@ class HybridTuner {
     int64_t last_ns = 0, probe_ms = kProbeMinMs;
   };
   struct Trial {
-    bool on = false;
+    bool on = false, spin = false, reversed = false;
     int candidate = 255, round = 0, pairs = 0;
     struct Pair { double ns[2]{}, tokens[2]{}; };
     Pair sample[kTrialPairs]{}, pending{};
@@ -83,12 +83,14 @@ class HybridTuner {
     double sum = 0, sum2 = 0;                     // the pairs' relative differences, candidate against cap
   };
   // ABBA: pair k's rounds take the cap first where k is even, the candidate first where k is odd.
-  static bool candidate_round(int r) { return (r & 1) != ((r >> 1) & 1); }
+  bool candidate_round(int r) const { return ((r & 1) != ((r >> 1) & 1)) != trial_.reversed; }
   void start_trial();
   void decide();
   Tune tune_[kHybridSlots];
   Stats stats_;
   Trial trial_;
+  Trial::Pair spin_pairs_[kTrialPairs]{};
+  int spin_pairs = 0, spin_cap = -1;
   int ceiling_ = 255;
   bool per_token_ = false;
   int cap_ = 255, dir_ = -1, step_ = kCapStep;
@@ -204,7 +206,7 @@ class HybridPool {
   std::atomic<uint64_t> revision_[2]{};
   HybridTuner& controller(int slot) { return wide_ && (slot & 1) ? *wide_ : tuner_; }
   mutable std::mutex stats_mu_;
-  HybridTuner::Stats stats_;  // tuner_'s, for tune_stats
+  HybridTuner::Stats stats_, wide_stats_;  // snapshots for tune_stats
   int64_t next_probe_ns_ = 0;
 };
 
