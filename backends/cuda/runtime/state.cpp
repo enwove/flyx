@@ -631,7 +631,10 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   s->arena_host_bytes = probe.arena_host_bytes;
   try {
     build_seq(m, layout->max_ctx, s.get());
-    if (m->offload && !capture_only) m->offload->on_session_open(m, s->st);
+    if (m->offload && !capture_only) {
+      if (m->opt.bus_bill) s->open_maintenance = BusBill::open_session(m, s.get());
+      else m->offload->on_session_open(m, s->st);
+    }
     if (auto* pool = m->offload && !capture_only ? m->offload->hybrid() : nullptr; pool && s->own.hybrid_box)
       pool->add(s->own.hybrid_box);
   } catch (const OutOfDeviceMemory& e) {

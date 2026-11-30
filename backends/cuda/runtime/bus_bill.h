@@ -29,6 +29,13 @@ class BusBill {
  public:
   BusBill(const flyx_bmodel* owner, int interval, uint32_t path, int hosted);
   ~BusBill();
+  struct OpenMaintenance {
+    flyx_bus_interval traffic{};
+    double start_s = 0;
+    bool present = false, valid = false, shared = false;
+  };
+  static OpenMaintenance open_session(flyx_bmodel* m, flyx_seq* s);
+  void take_open_maintenance(OpenMaintenance& open);
   bool launch(bool fixed);
   void submitted(const Pass& ps);
   void committed(int position, int tokens);

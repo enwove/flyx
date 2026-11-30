@@ -226,6 +226,37 @@ void BusBill::charge(flyx_seq* s, flyx_bus_class kind, int represents) {
   bill_.classes[kind].seconds += v.seconds * represents;
   phase_ = stamp;
 }
+BusBill::OpenMaintenance BusBill::open_session(flyx_bmodel* m, flyx_seq* s) {
+  // Opening the first live session can promote pages observed by the preceding session.
+  // Keep only its interval while idle, so a parked session never polls or counts as an active request.
+  BusBill meter(m, 1, 0, 0);
+  meter.mark(s);
+  m->offload->on_session_open(m, s->st);
+  fence(s);
+  const auto end = meter.read();
+  OpenMaintenance out;
+  add(out.traffic, meter.phase_, end);
+  out.start_s = std::chrono::duration<double>(meter.phase_.time.time_since_epoch()).count();
+  std::lock_guard guard(meter.mutex_);
+  std::lock_guard lock(requests_mu);
+  out.present = true;
+  out.valid = meter.valid_;
+  out.shared = meter.generation_ != overlap;
+  return out;
+}
+
+void BusBill::take_open_maintenance(OpenMaintenance& open) {
+  if (!open.present) return;
+  valid_ &= open.valid;
+  bill_.shared_device = open.shared;
+  bill_.observed[FLYX_BUS_MAINTENANCE] = bill_.classes[FLYX_BUS_MAINTENANCE] = open.traffic;
+  bill_.observed_visits[FLYX_BUS_MAINTENANCE] = bill_.represented_visits[FLYX_BUS_MAINTENANCE] = 1;
+  if (owner_->verbose)
+    std::fprintf(stderr, "flyx-cuda: bus bill maintenance_steady_s=[%.9f,%.9f]\n",
+                 open.start_s, open.start_s + open.traffic.seconds);
+  open = {};
+}
+
 void BusBill::end_decode() {
   if (launches_) {
     add(bill_.decode, decode_, read());
@@ -236,7 +267,7 @@ void BusBill::end_decode() {
 void BusBill::publish(bool verbose) {
   std::lock_guard guard(mutex_);
   std::lock_guard lock(requests_mu);
-  bill_.shared_device = generation_ != overlap;
+  bill_.shared_device |= generation_ != overlap;
   bill_.counters_valid = valid_;
   // Expert route counts vary even at fixed width. Preserve the measured bytes of the scans and
   // staged layers, then estimate routed traffic from the reference windows' remaining bytes.

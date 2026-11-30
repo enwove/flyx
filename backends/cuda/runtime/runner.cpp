@@ -580,6 +580,7 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       const uint32_t path = !o ? 0 : o->maps_experts() ? (o->hybrid() ? 2 : 1) : o->experts() ? 3 : 0;
       const int hosted = int(std::count_if(s->kv.begin(), s->kv.end(), [](const KvBuf& b) { return b.copy_hosted; }));
       s->bus_bill = std::make_unique<BusBill>(s->m, s->m->opt.bus_bill, path, hosted);
+      s->bus_bill->take_open_maintenance(s->open_maintenance);
     }
     if (s->bus_bill) {
       if (!begin) s->bus_bill->end_decode();
