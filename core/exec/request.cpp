@@ -247,6 +247,13 @@ bool render_request(const ChatTemplate& chat, const Tokenizer& tok, const Reques
                     std::string* err, bool branch_points) {
   *out = {};
   if (rq.chat) {
+    // Thinking asked of a format whose replies have none: refused as tools are where the format has no tool calls
+    // (ChatTemplate::render), before anything runs.
+    std::string open, close;
+    if (rq.thinking_required && chat.ok() && !chat.thinking_markers(&open, &close))
+      return *err = std::string("thinking: this model's chat template has no thinking markers this build reads (") +
+                    chat.format() + "): thinking cannot be enabled",
+             false;
     if (chat.render(rq.messages, rq.tools, rq.chat_options, out, err, branch_points, rq.cache_points)) return true;
     if (!rq.join_leading_system || !rq.cache_points.empty() || rq.messages.size() < 2 ||
         rq.messages[0].role != "system" || rq.messages[1].role != "system") return false;
