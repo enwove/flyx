@@ -237,10 +237,12 @@ uint16_t float_to_bf16(float f);
 // first), s [N][K / 16] (an e4m3 scale per 16); its row scale is 1. order (optional): the stored row of row r.
 void ggml_nvfp4_planes(const flyx_tensor_view* v, const std::function<size_t(size_t)>& order, uint8_t* q,
                        uint8_t* s);
-// y (+)= x W^T for a weight in either format; gemm_presplit: x is in the launch's scratch already.
+// y (+)= x W^T (+ bias: N values, or null) for a weight in either format; gemm_presplit: x is in the launch's scratch
+// already.  The bias is add_bias's add onto y after the GEMM (where a kernel adds it in its epilogue, the same add).
 void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-          const Launch& L);
-void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
+          const Launch& L, const float* bias = nullptr);
+void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
+                   const float* bias = nullptr);
 // Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
 // A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the

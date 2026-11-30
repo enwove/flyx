@@ -1115,15 +1115,15 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     if (a.o_b) throw std::logic_error("cuda: a bf16 residual's out projection with a bias");
     if (!split || !gemm_staged_bf16(a.w_out.q, a.w_out.s, a.w_out.rs, H, nh * hd, x16_of(rv), H, R, L, true))
       throw std::logic_error("cuda: a bf16 residual's out projection is a W4A4 GEMM");
-  } else if (split) {
-    gemm_presplit(a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
+  } else if (split) {  // the bias onto the residual after the GEMM's sums (in a Q8_0 pass, in its epilogue)
+    gemm_presplit(a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
   } else if (residual16_pass(ps)) {  // fusion=0: as gemm_staged_bf16 adds it; h (H wide; qbuf in a pass) is free here
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.h, H, R, false, L);
     add_rows_bf16(rv.b.x, H, rv.b.h, H, H, R, st);
+    if (a.o_b) add_bias(rv.b.x, H, a.o_b, R, H, st);
   } else {
-    gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
+    gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
   }
-  if (a.o_b) add_bias(rv.b.x, H, a.o_b, R, H, st);
   if (a.lora) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, nh * hd, nh * hd, H, R, ldu, L);
 }
 

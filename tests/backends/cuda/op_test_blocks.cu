@@ -80,9 +80,61 @@ BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool h
   return {dp, ds, dtype, rows};
 }
 
-// Q8_0 passes of many rows with 8-bit inputs take gemm_q8_0_pass (gemm_q8_0_pass_takes): k_gemm_blocks_q8's bits from
-// every compiled configuration, onto y or not, the float64 reference within its tolerance, and a pass's rows the
-// rows of a shorter pass that k_gemm_blocks_q8 runs (a row's bits on either side of kQ8_0PassRows: numerics.md K).
+// A linear's bias on a Q8_0 GEMM of R rows (gemm_blocks_staged with the bias: in gemm_q8_0_pass's epilogue where that
+// kernel runs it, with either hand-over of its stages and runs of K forced to 3 as well) against the GEMM, then
+// add_bias: the same bits, written and onto y, in float pairs and one by one (an odd row stride), whatever the runs.
+void q8_0_bias_case(int N, int K, int R) {
+  seed("q8_0_bias", N, K, R);
+  const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+  BlockMat W = up_blocks(bt.dtype, random_blocks(bt, size_t(N) * K / 32), N);
+  W.q8 = true;
+  const int runs = gemm_blocks_q8_runs(TL.opt ? TL.opt->tuning : -1, N, K);
+  const bool pass = gemm_q8_0_pass_takes(W, K, R);
+  const std::string tag = std::to_string(R) + " rows " + std::to_string(N) + "x" + std::to_string(K) + ", " +
+                          std::to_string(runs) + (runs == 1 ? " run" : " runs") +
+                          (pass ? ", gemm_q8_0_pass" : ", k_gemm_blocks_q8");
+  float* dx = up(randv(size_t(R) * K));
+  float* db = up(randv(size_t(N)));
+  blocks_stage(dx, K, K, R, TL, true);
+  std::vector<int> handovers{0};
+  if (sm90_or_newer()) handovers.push_back(1);
+  for (int ldy : {N, N + 1}) {
+    const std::vector<float> y0 = [&] {
+      const Vec v = randv(size_t(R) * ldy);
+      return std::vector<float>(v.begin(), v.end());
+    }();
+    float* dy = dev<float>(y0.size());
+    float* dz = dev<float>(y0.size());
+    for (bool acc : {false, true}) {
+      auto same = [&](auto with, auto without) {
+        CK(cudaMemcpy(dy, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dz, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        with();
+        without();
+        add_bias(dz, ldy, db, R, N, 0);
+        CK(cudaGetLastError());
+        return down(dy, y0.size()) == down(dz, y0.size());
+      };
+      bool bits = same([&] { gemm_blocks_staged(W, K, dy, ldy, R, acc, TL, db); },
+                       [&] { gemm_blocks_staged(W, K, dz, ldy, R, acc, TL); });
+      if (pass)
+        for (int mbar : handovers)
+          for (int forced : {0, 3})
+            bits = bits && same([&] { gemm_q8_0_pass(W, K, dy, ldy, R, acc, TL, mbar, forced, db); },
+                                [&] { gemm_q8_0_pass(W, K, dz, ldy, R, acc, TL, mbar, forced); });
+      std::printf("  %-4s Q8_0 bias in the GEMM %s%s%s: the GEMM then add_bias's bits\n", bits ? "ok" : "FAIL",
+                  tag.c_str(), acc ? ", onto y" : "", ldy & 1 ? ", one by one" : "");
+      g_fail += !bits;
+    }
+    CK(cudaFree(dy));
+    CK(cudaFree(dz));
+  }
+  CK(cudaFree(dx));
+  CK(cudaFree(db));
+  CK(cudaFree(const_cast<uint8_t*>(W.data)));
+  CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+}
+
 // Its stages handed over either way (a barrier a span on every GPU, mbarriers from sm_90 on); runs of K forced to 3
 // and 5; K of one span and of a short one; an odd count of columns into rows of odd ldy from a y off 8 bytes (the runs
 // added a column at a time).
@@ -248,6 +300,11 @@ void test_q8_0_pass() {
   CK(cudaFree(dy));
   CK(cudaFree(const_cast<uint8_t*>(W.data)));
   CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+  // a linear's bias in the pass's epilogue: over the shape's runs of K (two here), one run (gpt-oss's out projection's
+  // K, 4096, on 5,184 columns), and the pass's rows k_gemm_blocks_q8 runs, the bias after it
+  q8_0_bias_case(N, K, R);
+  q8_0_bias_case(5184, 4096, 300);
+  q8_0_bias_case(N, K, kQ8_0PassRows - 1);
 }
 
 // Every type: the weights the kernels decode are the reference's, bit for bit;

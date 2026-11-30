@@ -553,19 +553,21 @@ void blocks_e8m0(const uint8_t* file, size_t n, uint8_t* e8);
 // input, from float32 (blocks_stage) or from the bf16 rows a fused producer
 // left in the launch's scratch (blocks_stage_presplit); then each weight
 // that shares the input runs on them (gemm_blocks_staged).  gemm_blocks is
-// blocks_stage and gemm_blocks_staged.
+// blocks_stage and gemm_blocks_staged.  bias (W.rows values, or null): added onto y after the GEMM, add_bias's add
+// (gemm_q8_0_pass's epilogue where that kernel runs it).
 void gemm_blocks(const float* x, int ldx, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                  const Launch& L);
 void blocks_stage(const float* x, int ldx, int K, int rows, const Launch& L, bool q8 = false);
 void blocks_stage_presplit(int K, int rows, const Launch& L, bool q8 = false);
-void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
+void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
+                        const float* bias = nullptr);
 // A stack's n runs on the same staged rows, their columns side by side in y: a launch a run, or in rounds two or three
 // neighbouring runs in one where their types are compiled together (gemm_blocks_ops.h) and the first run's rules run
 // it on dp4a (KernelOptions::stacks): the fewest launches.  In a round with a side stream (Launch::side,
 // KernelOptions::side_stream), launches of up to kSideColumns columns go there, beside the wider ones.  The same bits
-// either way.
+// either way.  bias: the stack's columns' (or null), as gemm_blocks_staged adds it.
 void gemm_blocks_staged_runs(const BlockMat* W, int n, int K, float* y, int ldy, int rows, bool accumulate,
-                             const Launch& L);
+                             const Launch& L, const float* bias = nullptr);
 // Whether a round of `rows` rows on a gate|up stack (runs W[0..n-1], 2 I columns) writes its SwiGLU as well
 // (Launch::glu): one row (decoding), 8-bit inputs, every run in a launch of its own whose rules run it on the dp4a
 // kernel in a configuration compiled with a SwiGLU (one part of the rows, at most kRoundGluRows of them, not in
@@ -598,11 +600,12 @@ int gemm_blocks_q8_runs(int tuning, int N, int K);
 // added onto y in order) on tiles of 128 x 128 that keep the tensor cores busier; the rows as blocks_stage(..., true)
 // leaves them in the scratch.  For the tests, as gemm_blocks_q8_cfg's: mbar 1 the stages handed over by mbarriers
 // (sm_90 on, refused below), 0 by a barrier a span, -1 the device's (mbarriers from sm_90 on); runs 0 the shape's
-// (gemm_blocks_q8_runs), more that many (at most a run a window).  The same bits either way at the same runs.
+// (gemm_blocks_q8_runs), more that many (at most a run a window).  The same bits either way at the same runs.  bias
+// (N values, or null): added onto y after the last run, add_bias's add.
 constexpr int kQ8_0PassRows = 256;
 bool gemm_q8_0_pass_takes(const BlockMat& W, int K, int rows);
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
-                    int mbar = -1, int runs = 0);
+                    int mbar = -1, int runs = 0, const float* bias = nullptr);
 int gemm_blocks_q8_default(int tuning, int dtype, int N, int rows);
 // Rounds (1..16 rows) with inputs in 8 bits on rows staged by blocks_stage(..., true): kernel 0 dp4a, 1 the integer
 // tensor cores with the rows in the MMA's first operand, 2 with the columns there (8 rows; more: kernel 1), 3 and 4

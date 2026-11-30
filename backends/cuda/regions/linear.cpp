@@ -9,9 +9,10 @@ namespace flyx::cuda {
 // A linear layer's weight [N, K]: bf16, NVFP4 or packed blocks (see kernels/kernels.cuh).
 
 // Packed blocks on the rows staged for them: each run of one block type in the stack computes its columns (two runs
-// in one launch where the kernels have that pair).
-void gemm_packed(const Lin& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
-  gemm_blocks_staged_runs(W.blk.data(), int(W.blk.size()), K, y, ldy, rows, accumulate, L);
+// in one launch where the kernels have that pair), and adds its columns' bias where there is one.
+void gemm_packed(const Lin& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
+                 const float* bias) {
+  gemm_blocks_staged_runs(W.blk.data(), int(W.blk.size()), K, y, ldy, rows, accumulate, L, bias);
 }
 
 // The GEMMs a run multiplies, each shape once (option log_shapes): what `cuda_bench tune gemm NxK...` takes.
@@ -25,13 +26,16 @@ void log_shape(const KernelOptions* opt, const char* fmt, int N, int K, int rows
 }
 
 // Skinny GEMM whose input a fused producer already wrote into the split scratch (8-bit inputs: in 8 bits).
-void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
+void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
+                   const float* bias) {
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);
   if (W.packed()) {
     if (!W.q8_inputs()) blocks_stage_presplit(K, rows, L, false);  // the producer's bf16 rows as these kernels hold them
-    gemm_packed(W, K, y, ldy, rows, accumulate, L);
-  } else if (W.q) gemm_fp4_presplit(W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
+    return gemm_packed(W, K, y, ldy, rows, accumulate, L, bias);
+  }
+  if (W.q) gemm_fp4_presplit(W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
   else flyx::cuda::gemm_presplit(W.w, N, K, y, ldy, rows, accumulate, L);
+  if (bias) add_bias(y, ldy, bias, rows, N, L.st);
 }
 
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L) {
@@ -45,7 +49,11 @@ void gemm_on_glu(const Lin& W, int N, int K, float* y, int ldy, int rows, bool a
 }
 
 void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-          const Launch& L) {
+          const Launch& L, const float* bias) {
+  // the bias onto y after the GEMM (packed blocks: in their GEMMs, gemm_blocks_staged; the same adds)
+  auto add_b = [&] {
+    if (bias) add_bias(y, ldy, bias, rows, N, L.st);
+  };
   // Control projections read exact weights and float32 inputs in rounds of any width and in prefill passes of 16
   // rows or fewer (linear_f32), and where they have 64 outputs or fewer in passes of any length too (linear_f32_pass:
   // its own order of sums, the same at every pass length).  The tensor-core GEMM's tiles of 64 rows leave the GPU all
@@ -54,26 +62,33 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
   // below.
   if ((W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows)) {
     log_shape(L.opt, "f32", N, K, rows);
-    return linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);
+    linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);
+    return add_b();
   }
   if ((W.round.f32 || W.round.b16) && N <= 64) {
     log_shape(L.opt, "f32 pass", N, K, rows);
-    return linear_f32_pass(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);
+    linear_f32_pass(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);
+    return add_b();
   }
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);
   if (L.round_rows && rows > 16) {  // a wide round: the 1..16-row bits for every row
-    if (W.q && !W.packed()) return gemm_fp4_rows(x, ldx, W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
-    // bf16: k_gemm_skinny_mt, the weights read once for every 16-row tile (gemm's round rows)
-    if (!W.packed()) return flyx::cuda::gemm(x, ldx, W.w, N, K, y, ldy, rows, accumulate, L);
-    for (int r0 = 0; r0 < rows; r0 += 16)
-      gemm(x + size_t(r0) * ldx, ldx, W, N, K, y + size_t(r0) * ldy, ldy, std::min(16, rows - r0), accumulate, L);
-    return;
+    if (W.q && !W.packed()) {
+      gemm_fp4_rows(x, ldx, W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
+    } else if (!W.packed()) {  // bf16: k_gemm_skinny_mt, the weights read once a 16-row tile (gemm's round rows)
+      flyx::cuda::gemm(x, ldx, W.w, N, K, y, ldy, rows, accumulate, L);
+    } else {
+      for (int r0 = 0; r0 < rows; r0 += 16)
+        gemm(x + size_t(r0) * ldx, ldx, W, N, K, y + size_t(r0) * ldy, ldy, std::min(16, rows - r0), accumulate, L);
+    }
+    return add_b();
   }
   if (W.packed()) {
     blocks_stage(x, ldx, K, rows, L, W.blk[0].q8);
-    gemm_packed(W, K, y, ldy, rows, accumulate, L);
-  } else if (W.q) gemm_fp4(x, ldx, W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
+    return gemm_packed(W, K, y, ldy, rows, accumulate, L, bias);
+  }
+  if (W.q) gemm_fp4(x, ldx, W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
   else flyx::cuda::gemm(x, ldx, W.w, N, K, y, ldy, rows, accumulate, L);
+  add_b();
 }
 
 // Whether gemm above reads these 1..16 rows of a round as three bf16 parts on the skinny kernel: a dense bf16 weight

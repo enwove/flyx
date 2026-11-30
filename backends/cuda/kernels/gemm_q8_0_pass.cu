@@ -4,7 +4,8 @@
 // its 32 products (mma.sync m16n8k32 s8) as fmaf(sum, row scale * weight scale, acc), from zero again at each run of
 // K (gemm_blocks_q8_runs: the shape's), each run then added onto y in order (y = [y +] run 0, + run 1, ...): what
 // k_gemm_blocks_q8 adds, in its order, whatever its tile, so a row's bits are the same whichever of the two kernels a
-// pass takes (numerics.md C and K).
+// pass takes (numerics.md C and K).  A linear's bias, where the caller gives one, is added onto y after the last run in
+// the same epilogue: y = (... + run n) + b, the float32 add add_bias makes after the GEMM.
 //
 // A block: BM rows x BN columns, WM x WN warps of 16 MI rows x 8 NI columns; spans of SU blocks of K in NS stages:
 // the rows (int8 [M][K]) and the weights' codes (int8 [N][K]) by cp.async, 16-byte chunks of a row swizzled by its
@@ -104,7 +105,8 @@ __device__ __forceinline__ void lds_floats(const float* p, float* v) {
 template <int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR>
 __global__ void __launch_bounds__(32 * WM * WN)
     k_gemm_q8_0_pass(const int8_t* A, const float* d_a, const int8_t* __restrict__ W, const uint16_t* __restrict__ D,
-                     int N, int K, float* y, int ldy, int M, int accumulate, int runs) {
+                     int N, int K, float* y, int ldy, int M, int accumulate, int runs,
+                     const float* __restrict__ bias) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   if constexpr (MBAR) {  // mbarrier.try_wait is sm_90's: the launcher takes this kernel from sm_90 on alone
     __trap();
@@ -200,7 +202,16 @@ __global__ void __launch_bounds__(32 * WM * WN)
   int run = 0, run_end = run_end_unit(1);
   // two columns a store where y's rows keep pairs 8-byte aligned and N is even
   const bool pairs = !(ldy & 1) && !(N & 1) && !(reinterpret_cast<uintptr_t>(y) & 7);
-  auto fold = [&] {  // a run's sums onto y, then from zero again
+  auto fold = [&] {  // a run's sums onto y, then from zero again; the last run's, then the bias where there is one
+    const bool with_bias = bias && run == runs - 1;
+    float b[NI][2];  // the thread's columns' biases
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int c = n0 + wn * 8 * NI + ni * 8 + 2 * t + j;
+        b[ni][j] = with_bias && c < N ? bias[c] : 0.f;
+      }
 #pragma unroll
     for (int mi = 0; mi < MI; ++mi)
 #pragma unroll
@@ -219,13 +230,17 @@ __global__ void __launch_bounds__(32 * WM * WN)
                 const float2 p = *reinterpret_cast<const float2*>(dst);
                 o.x = p.x + v0, o.y = p.y + v1;
               }
+              if (with_bias) o.x = o.x + b[ni][0], o.y = o.y + b[ni][1];
               *reinterpret_cast<float2*>(dst) = o;
             }
           } else {
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
               const float v = acc[mi][ni][e + j];
-              if (r < M && c + j < N) dst[j] = run == 0 && !accumulate ? v : dst[j] + v;
+              if (r < M && c + j < N) {
+                const float o = run == 0 && !accumulate ? v : dst[j] + v;
+                dst[j] = with_bias ? o + b[ni][j] : o;
+              }
             }
           }
           v0 = v1 = 0.f;
@@ -347,7 +362,8 @@ __global__ void __launch_bounds__(32 * WM * WN)
 }
 
 template <int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR>
-void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, int runs, const Launch& L) {
+void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, int runs, const float* bias,
+                const Launch& L) {
   using S_t = Q8PassSmem<BM, BN, NS, SU>;
   auto* kernel = k_gemm_q8_0_pass<BM, BN, WM, WN, NS, SU, MBAR>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
@@ -356,7 +372,7 @@ void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accu
   launch_dependent_smem(kernel, dim3(ceil_div(W.rows, BN), ceil_div(rows, BM)), dim3(32 * WM * WN), sizeof(S_t), L,
                         static_cast<const int8_t*>(sc.q8), static_cast<const float*>(sc.q8_scale),
                         reinterpret_cast<const int8_t*>(W.data), W.scales, W.rows, K, y, ldy, rows, int(accumulate),
-                        runs);
+                        runs, bias);
 }
 
 }  // namespace
@@ -369,13 +385,13 @@ bool gemm_q8_0_pass_takes(const BlockMat& W, int K, int rows) {
 }
 
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L, int mbar,
-                    int runs) {
+                    int runs, const float* bias) {
   const bool mb = mbar < 0 ? sm90_or_newer() : mbar != 0;
   if (mb && !sm90_or_newer()) throw std::runtime_error("gemm_q8_0_pass: stages handed over by mbarriers need sm_90");
   const int n_runs = runs > 0 ? std::min(runs, (K + kQ8Window - 1) / kQ8Window)
                               : gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
-  if (mb) launch_cfg<128, 128, 4, 4, 2, 4, true>(W, K, y, ldy, rows, accumulate, n_runs, L);
-  else launch_cfg<128, 128, 4, 4, 2, 4, false>(W, K, y, ldy, rows, accumulate, n_runs, L);
+  if (mb) launch_cfg<128, 128, 4, 4, 2, 4, true>(W, K, y, ldy, rows, accumulate, n_runs, bias, L);
+  else launch_cfg<128, 128, 4, 4, 2, 4, false>(W, K, y, ldy, rows, accumulate, n_runs, bias, L);
 }
 
 }  // namespace flyx::cuda

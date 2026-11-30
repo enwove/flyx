@@ -472,26 +472,29 @@ void blocks_stage_presplit(int K, int rows, const Launch& L, bool q8) {
   stage<false>(rows <= 16 ? sc.plane(0, rows, K, "a GEMM on block weights") : sc.abuf, K, K, rows, q8, L);
 }
 
-void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
+void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
+                        const float* bias) {
   const BlockOps& ops = ops_of(W.dtype, "a GEMM");
   const int tuning = opts(L).tuning;
-  if (L.glu && (rows > 16 || !W.q8)) {  // gemm_blocks_round_glu_takes said so
-    std::fprintf(stderr, "flyx-cuda: a SwiGLU in a GEMM that is not a round's in 8 bits\n");
+  if (L.glu && (rows > 16 || !W.q8 || bias)) {  // gemm_blocks_round_glu_takes said so
+    std::fprintf(stderr, "flyx-cuda: a SwiGLU in a GEMM that is not a round's in 8 bits, or with a bias\n");
     std::abort();
   }
-  if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(W, K, rows)) gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L);
-  else if (rows > 16 && W.q8)
+  if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(W, K, rows))
+    return gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L, -1, 0, bias);  // the bias in its epilogue
+  if (rows > 16 && W.q8)
     ops.q8(default_q8_config(tuning, W.dtype, W.rows, rows), W, K, y, ldy, rows, accumulate, L, -1, 0);
   else if (rows > 16) ops.rows(W, K, y, ldy, rows, accumulate, L);
   else if (W.q8) gemm_blocks_round_q8(W, K, y, ldy, rows, accumulate, L);
   else if (!ops.skinny(default_config(tuning, W.rows, rows), W, K, y, ldy, rows, accumulate, L)) unfit(W.rows, rows);
+  if (bias) add_bias(y, ldy, bias, rows, W.rows, L.st);
 }
 
 // The runs in launches: alone, or two or three neighbours in one where a round's launch takes them.  The fewest
 // launches; of those, the one whose narrowest launch is widest (a narrow run is the costly one alone: GDN qkv, z,
 // b|a as qkv alone, then z with b|a, rather than qkv with z, then b|a alone).
 void gemm_blocks_staged_runs(const BlockMat* W, int n, int K, float* y, int ldy, int rows, bool accumulate,
-                             const Launch& L) {
+                             const Launch& L, const float* bias) {
   struct Plan {
     int launches = 0, narrowest = 0, take = 1;  // the runs from i on; take: how many its first launch takes
   };
@@ -521,8 +524,10 @@ void gemm_blocks_staged_runs(const BlockMat* W, int n, int K, float* y, int ldy,
     go.push_back(g);
   }
   auto launch = [&](const Go& g, const Launch& on) {
-    if (g.take == 1) gemm_blocks_staged(W[g.i], K, y + g.n0, ldy, rows, accumulate, on);
-    else gemm_blocks_round_q8_stack(W + g.i, g.take, K, y + g.n0, ldy, rows, accumulate, on);
+    const float* b = bias ? bias + g.n0 : nullptr;
+    if (g.take == 1) return gemm_blocks_staged(W[g.i], K, y + g.n0, ldy, rows, accumulate, on, b);
+    gemm_blocks_round_q8_stack(W + g.i, g.take, K, y + g.n0, ldy, rows, accumulate, on);
+    if (b) add_bias(y + g.n0, ldy, b, rows, g.columns, on.st);
   };
   // A round's narrow launches beside its wide ones, on the side stream: alone after a wide launch (the split kernel
   // takes no stack) the GDN's b|a, 96 columns, added 9.3 us a layer to a 10-row round.
