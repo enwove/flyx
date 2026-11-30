@@ -169,10 +169,14 @@ bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
 // backend asked again for the placement it gave: the same answer is the switch.  Another answer is placed once more;
 // a second miss, or a placement that does not fit the budget, keeps account()'s.  A session wholly exact on the GPU
 // takes the copy only where the recommended switch is before its end, the copies cost none of its positions on the
-// GPU, and, with `pair_share` (a second session's share of the device, where one may be admitted), a pair that fit
-// exact still fits.  Only placements are tried: no lease moves.
+// GPU, and, with `ledger` and a `session_limit` that seats a second session (0: the engine decides, 2: asked for),
+// the pair fit_second_session would seat does no worse than the exact session's (seated if that one is, as many of
+// its positions on the GPU, no more of its bytes in host memory).  A placement other than the one the backend
+// prepared its advice for is frozen with the backend told to forget the measurements (budget->switch_report then
+// says the switch is not theirs).  Only placements are tried: no lease moves.
 void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget,
-                        const flyx_strata_request* measure = nullptr, uint64_t pair_share = 0);
+                        const flyx_strata_request* measure = nullptr, const ResourceLedger* ledger = nullptr,
+                        int session_limit = 1);
 
 // Try to fit two sessions at the context, attention precision and switch account() and freeze_auto_switch selected
 // for one.  The model and workspace are already charged to the ledger.  With preserve_placement (sessions the

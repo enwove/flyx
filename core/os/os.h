@@ -22,6 +22,7 @@ class MappedFile {
   bool open(const std::string& path, std::string* err);
   const uint8_t* data() const { return data_; }
   size_t size() const { return size_; }
+  const std::string& path() const { return path_; }  // as open() was given it
   // Asks the system to read bytes offset .. offset + len - 1 from disk now, in large reads, rather than a page at a
   // time when they are first touched.  It may return before they are read (Linux) or after (Windows).
   void read_ahead(size_t offset, size_t len) const;
@@ -30,6 +31,7 @@ class MappedFile {
  private:
   const uint8_t* data_ = nullptr;
   size_t size_ = 0;
+  std::string path_;
 #ifdef _WIN32
   intptr_t handle_ = -1;
 #else

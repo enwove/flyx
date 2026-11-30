@@ -557,6 +557,7 @@ struct flyx_bmodel {
   // FLYX_KV_AUTO's measurements (prepare_strata_advice), for the context they were measured at: advise_switch decides
   // from them (strata_profile::decide) for any layout of it.  Null: none (Phase 1's rule).
   std::shared_ptr<const flyx::cuda::strata_profile::Evidence> strata_evidence;
+  double strata_probe_ms = 0;  // host time prepare_strata_advice took this load, its every call's (kBudgetMs in all)
 
   // The model as blocks (blocks.h), built by bind() at open: blocks[i] is the
   // description's block i, so program nodes name them by the same index.

@@ -1,9 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // FLYX_KV_AUTO's measured switch, host side (backends/cuda/runtime/strata_profile.h): the rule that turns a probe's
-// measurements into a switch (the 10% preference for exact attention, the guard on every width, the stagings' and
-// hosted copies' DMA priced serial and overlapped, the spread, the floor, an incomplete probe), the depths a probe
-// takes for a placement, and the records a later load reads (their key, a round trip, damaged, stale or another key's
-// records as misses, the write through a file of its own).  Option strata_profile's spellings.
+// measurements into a switch (only ever earlier than the switch without them; the 10% preference for exact attention
+// on every primary width; no width more than 10% slower anywhere in the interval it switches; the stagings' and hosted
+// copies' DMA priced serial and overlapped; the spread; the floor; evidence of another placement or incomplete), the
+// depths a probe takes for a placement, the evidence a probe may give, the records a later load reads (key, round
+// trip, damaged, stale, other keys', other widths' or schedules' records as misses, writes through a file of their
+// own), and what a load publishes and keeps (a complete probe within its time alone).  Option strata_profile's
+// spellings.
 #include "backends/cuda/runtime/strata_profile.h"
 #include "tests/common/check.h"
 
@@ -11,6 +14,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -35,25 +39,24 @@ void modes() {
 }
 
 void schedules() {
-  // No calibration, a switch at its floor or a context too short: nothing to measure.
+  // No calibration, a switch at its floor or no deep depth before it: nothing to measure.
   check(sp::schedule({262144, 262144, 0}, 142359, 8, 0).empty(), "no depth without a timed round");
   check(sp::schedule({1 << 20, 2048, 13}, 4096, 4, 64).empty(), "no depth with the switch at its floor");
-  check(sp::schedule({8192, 8192, 0}, 8192, 8, 64).empty(), "no depth in a context with no deep one");
-  // An RTX 5090 resident long context: the short depth first, then the deep ones nearest the fallback, the deepest
-  // the rows fit before the context's end among them.
+  check(sp::schedule({1 << 20, 8192, 0}, 8192, 8, 64).empty(), "no depth before a switch at 8,192");
+  // An RTX 5090 resident long context: the short depth first, then the deep ones before the fallback, nearest it
+  // first (the deepest the rows fit before it among them).
   const std::vector<int> resident = sp::schedule({262144, 262144, 0}, 142359, 8, 64);
-  check(resident == std::vector<int>({64, 131072, 261120, 65536, 32768}),
-        "resident 262,144: 64 then 128K, the last 1,024 the rows fit, 64K, 32K");
-  // A spilled 1M context, its device part 24,576 (the fallback there): the depths about it.
+  check(resident == std::vector<int>({64, 142336, 131072, 65536, 32768}),
+        "resident 262,144 below 142,359: 64 then the last 1,024 before the fallback, 128K, 64K, 32K");
+  // A resident trial (the fallback the context): up to the context's end.
+  check(sp::schedule({262144, 262144, 0}, 262144, 8, 64)[1] == 261120, "a resident trial: up to the context's end");
+  // A spilled 1M context, its device part (the fallback there) at 24,576: depths before it.
   const std::vector<int> spilled = sp::schedule({1 << 20, 24576, 4}, 24576, 4, 64);
-  check(spilled == std::vector<int>({64, 32768, 16384, 65536, 8192}), "spilled 1M: 32K, 16K, 64K and 8K about D");
+  check(spilled == std::vector<int>({64, 23552, 16384, 8192}), "spilled 1M: the depths before D");
   for (const auto& s : {resident, spilled}) {
     check(int(s.size()) <= 1 + sp::kMaxDepths, "at most kMaxDepths deep depths");
     for (size_t i = 1; i < s.size(); ++i) check(s[i] >= 8192, "deep depths from 8192");
   }
-  check(sp::schedule({262144, 262144, 0}, 142359, 16, 64)[2] == 261120 &&
-            sp::schedule({300000, 300000, 0}, 290000, 8, 64)[1] == 299008,
-        "the deepest depth leaves the rows room before the context's end, in whole 1,024s");
 }
 
 // Evidence of a resident placement: plain rounds of 10 ms and 8-row rounds of 20 ms timed at 64 positions, their
@@ -65,10 +68,9 @@ struct Sample {
 sp::Evidence evidence(int ctx, int dev, const std::vector<Sample>& at, bool complete = true) {
   sp::Evidence e;
   e.ctx = ctx;
-  e.device_positions = dev;
+  e.device_positions = e.staged_from = dev;
   e.visits = 8;
   e.exact_bytes = 1e4;  // 10 KB a position over the round's visits
-  e.copy_bytes = 576;
   e.stage_gbps = e.copy_gbps = 10;
   e.round_at = 64;
   e.widths = {{1, 10.0}, {8, 20.0}};
@@ -84,31 +86,52 @@ sp::Evidence evidence(int ctx, int dev, const std::vector<Sample>& at, bool comp
 void rule() {
   constexpr int kCtx = 262144;
   const sp::Placement resident{kCtx, kCtx, 0};
-  // 32K: an 8-row round 23 against 22 ms through the copy (exact holds); 64K: 27 against 23 (the copy 17% faster),
-  // plain 14 against 12.5 (no width slower through it).
+  // 32K: an 8-row round 23 against 22 ms through the copy (safe, no win); 64K: 27 against 23 (the copy 17% faster),
+  // plain 14 against 12.5.
   const std::vector<Sample> crossing = {{32768, 2.0, 2.0, 5.0, 4.0}, {65536, 5.0, 3.5, 9.0, 5.0}};
   const sp::Evidence e = evidence(kCtx, kCtx, crossing);
   check(sp::decide(e, resident, 142359).strata_from == 65536,
-        "a fallback past the measured crossing (the 5090's 142,359) moves to the first depth the copy wins at");
-  check(sp::decide(e, resident, 40000).strata_from == 40000, "a fallback inside the bracket [32K, 64K] stays");
-  check(sp::decide(e, resident, 20000).strata_from == 32768,
-        "a fallback before the deepest depth exact holds at moves to it");
+        "the copy measured faster from 64K: the 5090's 142,359 moves there");
+  check(sp::decide(e, resident, 40000).strata_from == -1,
+        "no depth before a fallback of 40,000 where the copy wins: it stands (never later)");
+  check(sp::decide(e, resident, kCtx).strata_from == 65536, "a resident trial (fallback the context): 64K");
   // The 10% preference: 27 against 24.6 ms (9.8%) is not enough, against 24.4 (10.7%) it is.
   {
     std::vector<Sample> s = crossing;
     s[1].wide_strata = 24.6 - 18;
-    check(sp::decide(evidence(kCtx, kCtx, s), resident, 142359).strata_from != 65536,
-          "a primary round 9.8% faster through the copy does not move the switch there");
+    check(sp::decide(evidence(kCtx, kCtx, s), resident, 142359).strata_from == -1,
+          "a primary round 9.8% faster through the copy moves nothing");
     s[1].wide_strata = 24.4 - 18;
     check(sp::decide(evidence(kCtx, kCtx, s), resident, 142359).strata_from == 65536,
-          "a primary round 10.7% faster through the copy does");
+          "a primary round 10.7% faster through the copy moves the switch");
   }
-  // The guard on every width: the copy 17% faster on the primary width but plain decoding 15% slower through it.
+  // The guard at the depth: the copy 17% faster on the primary width but plain decoding 15% slower through it.
   {
     std::vector<Sample> s = crossing;
     s[1].plain_strata = (9 + 5.0) / 0.85 - 9;
     const sp::Decision d = sp::decide(evidence(kCtx, kCtx, s), resident, 142359);
     check(d.strata_from == -1, "no switch where plain decoding would lose more than 10% (" + d.why + ")");
+  }
+  // The guard through the interval switched (the audit's case): primary/plain ratios 1.20/1.00 at 32K and 1.20/0.80
+  // at 64K under a fallback of 128K.  32K wins alone, but rows from it to 128K would include 64K's plain loss.
+  {
+    const std::vector<Sample> s = {{32768, 2.0, 2.0, 9.0, 4.5}, {65536, 3.0, 6.0, 9.0, 4.5}};
+    const sp::Decision d = sp::decide(evidence(kCtx, kCtx, s), resident, 131072);
+    check(d.strata_from == -1, "a shallow win before a deeper measured regression moves nothing (" + d.why + ")");
+    // Safe again deeper (plain 1.0 at 64K): 32K's win stands.
+    const std::vector<Sample> ok = {{32768, 2.0, 2.0, 9.0, 4.5}, {65536, 3.0, 3.0, 9.0, 4.5}};
+    check(sp::decide(evidence(kCtx, kCtx, ok), resident, 131072).strata_from == 32768,
+          "a win safe through every deeper depth measured before the fallback: from it");
+  }
+  // Every primary width: rounds of 4 rows 20% faster through the copy but rounds of 8 only 5%.
+  {
+    sp::Evidence multi = evidence(kCtx, kCtx, {});
+    multi.widths = {{1, 10.0}, {4, 15.0}, {8, 20.0}};
+    multi.points = {{64, 1, 1.0, 1.5, 0}, {64, 4, 1.5, 2.0, 0}, {64, 8, 2.0, 3.0, 0},
+                    {65536, 1, 3.0, 3.0, 0}, {65536, 4, 6.0, 1.0, 0}, {65536, 8, 9.0, 7.7, 0}};
+    check(sp::decide(multi, resident, 142359).strata_from == -1, "a win on one primary width alone moves nothing");
+    multi.points.back().strata_ms = 4.0;
+    check(sp::decide(multi, resident, 142359).strata_from == 65536, "a win on every primary width moves it");
   }
   // The spread: paired samples 20% apart take the 17% gain away.
   {
@@ -117,59 +140,53 @@ void rule() {
       if (q.depth == 65536) q.spread = 0.2;
     check(sp::decide(noisy, resident, 142359).strata_from == -1, "a win inside the samples' spread decides nothing");
   }
-  // Exact holding at every depth of a complete probe: the switch at the deepest of them or the fallback's, later.
+  // Exact as fast everywhere: the fallback stands, never later.
   {
     const std::vector<Sample> flat = {{32768, 2.0, 2.0, 5.0, 4.8}, {65536, 3.0, 3.0, 6.0, 5.8}};
-    check(sp::decide(evidence(kCtx, kCtx, flat), resident, 50000).strata_from == 65536,
-          "exact measured as fast to 64K moves a fallback of 50,000 there");
-    check(sp::decide(evidence(kCtx, kCtx, flat), resident, 142359).strata_from == 142359,
-          "... and keeps a later one");
-    check(sp::decide(evidence(kCtx, kCtx, flat, false), resident, 50000).strata_from == -1,
-          "an incomplete probe (the deadline) with no win decides nothing: the fallback stands");
-    check(sp::decide(evidence(65536 + 8, 65536 + 8, flat), {65536 + 8, 65536 + 8, 0}, 65536 + 8).strata_from ==
-              65536 + 8,
-          "exact holding to the context's end: every position exact (the context)");
+    check(sp::decide(evidence(kCtx, kCtx, flat), resident, 50000).strata_from == -1,
+          "exact measured as fast: the fallback of 50,000 stands");
   }
-  // An incomplete probe that saw the copy win still decides (the depths measured bracket the crossing).
-  check(sp::decide(evidence(kCtx, kCtx, crossing, false), resident, 142359).strata_from == 65536,
-        "an incomplete probe with a win decides");
-  // The floor: the copy winning at the first deep depth, no depth exact holds at.
+  // An incomplete probe decides nothing, even with a win.
+  check(sp::decide(evidence(kCtx, kCtx, crossing, false), resident, 142359).strata_from == -1,
+        "an incomplete probe decides nothing");
+  // The floor: a win at 2,048 is no depth the rule takes; at 8,192 under a fallback of 100,000 it is.
   {
-    const std::vector<Sample> early = {{8192, 2.0, 1.0, 9.0, 5.0}};
-    check(sp::decide(evidence(kCtx, kCtx, early), resident, 4096).strata_from == sp::kExactFloor,
-          "never before kExactFloor");
+    const std::vector<Sample> early = {{2048, 2.0, 1.0, 9.0, 5.0}};
+    check(sp::decide(evidence(kCtx, kCtx, early), resident, 100000).strata_from == -1,
+          "no depth before kExactFloor");
+    const std::vector<Sample> eight = {{8192, 2.0, 1.0, 9.0, 5.0}};
+    check(sp::decide(evidence(kCtx, kCtx, eight), resident, 100000).strata_from == 8192, "8,192 past the floor");
   }
-  // The stagings: the same attention with the device part at 8,192 positions and 10 GB/s.  At 32K, 24,584 positions
-  // of 10 KB cross the bus each round (24.6 ms), overlapped at best: exact's 8-row round 24.6 ms against 22 through
-  // the copy, which wins.  At 16K the bus's 8.2 ms may be hidden or not (21 or 29.2 ms against 21): undecided, so the
-  // fallback, the device part, stays.  At 1,000 GB/s exact holds at both: the switch moves past the device part.
+  // The stagings: the device part at 8,192 positions and 10 GB/s, the fallback (artificially) past it.  At 32K,
+  // 24,584 positions of 10 KB cross the bus each round (24.6 ms), overlapped at best: exact's 8-row round 24.6 ms
+  // against 22 through the copy.  At 1,000 GB/s the bus is free and the copy saves 4.5% only.
   {
     const sp::Placement spilled{kCtx, 8192, 0};
     sp::Evidence s = evidence(kCtx, 8192, {{16384, 1.5, 1.5, 3.0, 3.0}, {32768, 2.0, 2.0, 5.0, 4.0}});
-    const sp::Decision d = sp::decide(s, spilled, 8192);
-    check(d.strata_from == 8192, "the copy wins at 32K over a 10 GB/s bus, 16K undecided: the device part (" + d.why +
-                                     ")");
+    const sp::Decision d = sp::decide(s, spilled, 65536);
+    check(d.strata_from == 32768, "exact over a 10 GB/s bus loses at 32K: from 32K (" + d.why + ")");
     s.stage_gbps = 1000;
-    check(sp::decide(s, spilled, 8192).strata_from == 32768,
-          "exact over a fast bus measured as fast to 32K: the switch past the device part");
+    check(sp::decide(s, spilled, 65536).strata_from == -1, "over a fast bus the copy saves too little");
     s.stage_gbps = 0;
-    check(sp::decide(s, spilled, 8192).strata_from == -1, "positions past the device part and no rate: undecided");
+    check(sp::decide(s, spilled, 65536).strata_from == -1, "positions past the device part and no rate: undecided");
   }
-  // Hosted copies: the copy ring's DMA at a slow rate makes the copy lose where its attention alone wins.
+  // Hosted copies: the copy ring's DMA (each hosted cache's own bytes) at a slow rate takes the copy's win away.
   {
     const sp::Placement hosted{kCtx, kCtx, 8};
     sp::Evidence h = evidence(kCtx, kCtx, crossing);
     h.hosted_copies = 8;
-    h.copy_gbps = 0.05;  // 8 copies of 64K positions x 576 B over 0.05 GB/s: 6 s a round
-    const sp::Decision d = sp::decide(h, hosted, 142359);
-    check(d.strata_from != 65536, "a slow copy ring takes the copy's win away (" + d.why + ")");
+    h.hosted_bytes = 8 * 576;  // 8 caches' codes and grids a position: 6 s a round at 64K over 0.05 GB/s
+    h.copy_gbps = 0.05;
+    check(sp::decide(h, hosted, 142359).strata_from == -1, "a slow copy ring takes the copy's win away");
   }
-  // What the evidence cannot answer.
+  // Evidence that cannot answer.
   {
     sp::Evidence u = e;
-    u.widths[0].round_ms = 0;
-    check(sp::decide(u, resident, 142359).strata_from == -1, "no calibrated plain round: undecided");
-    check(sp::decide(e, {kCtx / 2, kCtx / 2, 0}, 100000).strata_from == -1, "another context's evidence: undecided");
+    u.widths[1].round_ms = 0;
+    check(sp::decide(u, resident, 142359).strata_from == -1, "a primary round not timed: undecided");
+    check(sp::decide(e, {kCtx / 2, kCtx / 2, 0}, 100000).strata_from == -1, "another context's evidence");
+    check(sp::decide(e, {kCtx, kCtx - 1024, 0}, 142359).strata_from == -1, "another device part's evidence");
+    check(sp::decide(e, {kCtx, kCtx, 2}, 142359).strata_from == -1, "another number of hosted copies' evidence");
     sp::Evidence missing = e;
     missing.points.erase(std::remove_if(missing.points.begin(), missing.points.end(),
                                         [](const sp::Point& q) { return q.depth == 65536 && q.rows == 8; }),
@@ -191,6 +208,28 @@ void rule() {
   }
 }
 
+void validity() {
+  const std::vector<int> rows{1, 8}, depths{64, 32768, 65536};
+  const sp::Evidence e = evidence(262144, 262144, {{32768, 2.0, 2.0, 5.0, 4.0}, {65536, 5.0, 3.5, 9.0, 5.0}});
+  std::string why;
+  check(sp::valid(e, rows, depths, &why), "a complete probe's evidence is valid (" + why + ")");
+  check(!sp::valid(e, {1, 4}, depths, &why) && !sp::valid(e, {1}, depths, &why) && !sp::valid(e, {1, 8, 16}, depths, &why),
+        "other widths: not valid");
+  check(!sp::valid(e, rows, {64, 32768}, &why) && !sp::valid(e, rows, {64, 32768, 65536, 131072}, &why) &&
+            !sp::valid(e, rows, {128, 32768, 65536}, &why),
+        "another schedule: not valid");
+  sp::Evidence twice = e;
+  twice.points[3] = twice.points[2];
+  check(!sp::valid(twice, rows, depths, &why), "a point twice (another missing): not valid");
+  sp::Evidence past = e;
+  past.ctx = 65536 + 4;
+  check(!sp::valid(past, rows, depths, &why), "a point whose rows pass the context: not valid");
+  sp::Evidence negative = e;
+  negative.points[0].exact_ms = -1;
+  check(!sp::valid(negative, rows, depths, &why), "a negative time: not valid");
+  check(!sp::valid(e, {8, 8}, {64, 32768, 65536}, &why), "a width twice: not valid");
+}
+
 sp::Key key_of(const std::string& gpu = "RTX 5090", long long ctx = 262144) {
   sp::Key k;
   k.add("gpu", gpu).add("uuid", "00112233445566778899aabbccddeeff").add("driver", 13000).add("ctx", ctx);
@@ -209,21 +248,24 @@ void keys() {
   check(path.size() > 7 && path.substr(path.size() - 7) == ".strata", "a record's file: <hash>.strata");
 }
 
+const std::vector<int> kRows{1, 8}, kDepths{64, 65536, 131072};
+
 sp::Evidence sample_evidence() {
   sp::Evidence e = evidence(262144, 262144, {{65536, 5.0, 3.5, 9.0, 5.0}, {131072, 9.25, 5.125, 17.0, 7.5}});
   e.points[2].spread = 0.0625;
   e.wall_ms = 87.4;
   e.stage_gbps = 27.3;
   e.copy_gbps = 26.9;
+  e.hosted_bytes = 1152;
   return e;
 }
 
 bool same(const sp::Evidence& a, const sp::Evidence& b) {
   if (a.ctx != b.ctx || a.device_positions != b.device_positions || a.hosted_copies != b.hosted_copies ||
-      a.visits != b.visits || a.exact_bytes != b.exact_bytes || a.copy_bytes != b.copy_bytes ||
-      a.stage_gbps != b.stage_gbps || a.copy_gbps != b.copy_gbps || a.round_at != b.round_at ||
-      a.complete != b.complete || a.wall_ms != b.wall_ms || a.widths.size() != b.widths.size() ||
-      a.points.size() != b.points.size())
+      a.staged_from != b.staged_from || a.visits != b.visits || a.exact_bytes != b.exact_bytes ||
+      a.hosted_bytes != b.hosted_bytes || a.stage_gbps != b.stage_gbps || a.copy_gbps != b.copy_gbps ||
+      a.round_at != b.round_at || a.complete != b.complete || a.wall_ms != b.wall_ms ||
+      a.widths.size() != b.widths.size() || a.points.size() != b.points.size())
     return false;
   for (size_t i = 0; i < a.widths.size(); ++i)
     if (a.widths[i].rows != b.widths[i].rows || a.widths[i].round_ms != b.widths[i].round_ms) return false;
@@ -236,17 +278,33 @@ bool same(const sp::Evidence& a, const sp::Evidence& b) {
   return true;
 }
 
+fs::path scratch_dir(const std::string& name) {
+  return fs::temp_directory_path() /
+         ("flyx-strata-profile-" + name + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+}
+
+int files_in(const fs::path& dir) {
+  std::error_code ec;
+  int n = 0;
+  if (fs::exists(dir, ec))
+    for (const auto& f : fs::directory_iterator(dir, ec)) n += f.is_regular_file();
+  return n;
+}
+
 void records() {
   const sp::Key k = key_of();
   const sp::Evidence e = sample_evidence();
   const std::string text = sp::serialize(k, e);
   sp::Evidence back;
-  check(sp::parse(text, k, &back) && same(back, e), "a record reads back as written, every value's bits");
-  check(!sp::parse(text, key_of("RTX 4090"), &back), "another key's record: a miss");
+  check(sp::parse(text, k, kRows, kDepths, &back) && same(back, e), "a record reads back as written, every value's bits");
+  check(!sp::parse(text, key_of("RTX 4090"), kRows, kDepths, &back), "another key's record: a miss");
+  check(!sp::parse(text, k, {1, 4}, kDepths, &back) && !sp::parse(text, k, {1}, kDepths, &back),
+        "a record of other widths: a miss");
+  check(!sp::parse(text, k, kRows, {64, 65536}, &back), "a record of another schedule: a miss");
   const auto damaged = [&](const std::string& t, const std::string& what) {
     sp::Evidence x = sample_evidence();
     x.ctx = -7;
-    check(!sp::parse(t, k, &x) && x.ctx == -7, what + ": a miss, nothing read");
+    check(!sp::parse(t, k, kRows, kDepths, &x) && x.ctx == -7, what + ": a miss, nothing read");
   };
   damaged(text.substr(0, text.size() - 4), "a record cut before its end");
   damaged(text.substr(0, text.size() / 2), "half a record");
@@ -269,42 +327,118 @@ void records() {
   std::string lost = text;
   lost.erase(lost.find("complete"), lost.find('\n', lost.find("complete")) - lost.find("complete") + 1);
   damaged(lost, "a field missing");
+  std::string point_twice = text;
+  const size_t p0 = point_twice.find("point 64 1 ");
+  point_twice.insert(p0, point_twice.substr(p0, point_twice.find('\n', p0) - p0 + 1));
+  damaged(point_twice, "a point twice");
+  std::string big = text;
+  big.replace(big.find("point 131072 8"), 14, "point 2147483647 8");
+  damaged(big, "a point whose rows overflow past the context");
+  std::string partial = text;
+  partial.replace(partial.find("complete 1"), 10, "complete 0");
+  damaged(partial, "an incomplete probe's record");
 
   // The files: written through a file of its own, read back, replaced, and damaged or absent ones as misses.
-  const fs::path dir = fs::temp_directory_path() /
-                       ("flyx-strata-profile-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const fs::path dir = scratch_dir("records");
   const std::string d = dir.string();
   sp::Evidence got;
-  check(!sp::load(d, k, &got), "no directory: a miss");
-  check(!sp::load("", k, &got) && !sp::store("", k, e), "no directory named: nothing read or written");
+  check(!sp::load(d, k, kRows, kDepths, &got), "no directory: a miss");
+  check(!sp::load("", k, kRows, kDepths, &got) && !sp::store("", k, e), "no directory named: nothing read or written");
   check(sp::store(d, k, e) && fs::exists(sp::record_path(d, k)), "a record stored where its key names");
-  check(sp::load(d, k, &got) && same(got, e), "... and read back");
+  check(sp::load(d, k, kRows, kDepths, &got) && same(got, e), "... and read back");
   sp::Evidence later = e;
   later.points.back().strata_ms = 6.0;
-  check(sp::store(d, k, later) && sp::load(d, k, &got) && same(got, later), "a record stored again replaces it");
-  int files = 0;
-  for (const auto& f : fs::directory_iterator(dir)) {
-    ++files;
+  check(sp::store(d, k, later) && sp::load(d, k, kRows, kDepths, &got) && same(got, later),
+        "a record stored again replaces it");
+  for (const auto& f : fs::directory_iterator(dir))
     check(f.path().filename().string().find(".tmp.") == std::string::npos, "no file of a write left behind");
-  }
-  check(files == 1, "one record a key");
-  check(!sp::load(d, key_of("RTX 4090"), &got), "another key: a miss");
+  check(files_in(dir) == 1, "one record a key");
+  check(!sp::load(d, key_of("RTX 4090"), kRows, kDepths, &got), "another key: a miss");
   {
     std::ofstream f(fs::path(sp::record_path(d, k)), std::ios::binary | std::ios::trunc);
     f << "flyx-strata-profile " << sp::kVersion << "\ngarbage\n";
   }
-  check(!sp::load(d, k, &got), "a damaged record: a miss");
+  check(!sp::load(d, k, kRows, kDepths, &got), "a damaged record: a miss");
   {
     std::ofstream f(fs::path(sp::record_path(d, k)), std::ios::binary | std::ios::trunc);
     f << std::string(70000, 'x');
   }
-  check(!sp::load(d, k, &got), "a file too large to be a record: a miss");
-  check(sp::store(d, k, e) && sp::load(d, k, &got) && same(got, e), "a damaged record replaced by the next store");
+  check(!sp::load(d, k, kRows, kDepths, &got), "a file too large to be a record: a miss");
+  check(sp::store(d, k, e) && sp::load(d, k, kRows, kDepths, &got) && same(got, e),
+        "a damaged record replaced by the next store");
   {
     const fs::path blocked = dir / "a-file";
     std::ofstream(blocked) << "x";
     check(!sp::store((blocked / "sub").string(), k, e), "a directory that cannot be made: false, nothing thrown");
   }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// What a load keeps: only a complete probe within the time it was given is published and stored; a record that
+// is valid stands in for a probe; nothing else reaches the advice or the disk.
+void publishing() {
+  const sp::Key k = key_of();
+  std::vector<sp::Width> widths = {{1, 11.0}, {8, 21.0}};
+  int calls = 0;
+  sp::Evidence give = sample_evidence();
+  bool ok = true;
+  const sp::ProbeFn probe = [&](double budget_ms, sp::Evidence* out, std::string* why) {
+    ++calls;
+    if (!ok) return *why = "the probe failed", false;
+    *out = give;
+    (void)budget_ms;
+    return true;
+  };
+  const fs::path dir = scratch_dir("publish");
+  const std::string d = dir.string();
+  auto run = [&](sp::Mode mode, double left = sp::kBudgetMs) {
+    return sp::prepare(mode, d, k, widths, kDepths, left, probe);
+  };
+  // A probe that ran out of time, or did not measure every depth: nothing published, nothing stored.
+  give.complete = false;
+  sp::Prepared p = run(sp::Mode::automatic);
+  check(!p.evidence && calls == 1 && files_in(dir) == 0, "an incomplete probe: no evidence, no record (" + p.why + ")");
+  give.complete = true;
+  give.wall_ms = sp::kBudgetMs + 30;
+  p = run(sp::Mode::automatic);
+  check(!p.evidence && calls == 2 && files_in(dir) == 0, "a probe past its deadline: no evidence, no record");
+  give.wall_ms = 120;
+  p = run(sp::Mode::automatic, 100);
+  check(!p.evidence && calls == 3 && files_in(dir) == 0, "a probe past the time left this load: no evidence");
+  p = run(sp::Mode::automatic, 0);
+  check(!p.evidence && calls == 3, "no time left this load: no probe");
+  ok = false;
+  p = run(sp::Mode::automatic);
+  check(!p.evidence && calls == 4 && files_in(dir) == 0, "a probe that measured nothing: no evidence");
+  ok = true;
+  sp::Evidence short_only = sample_evidence();
+  short_only.points.resize(2);  // the short depth alone
+  std::swap(give, short_only);
+  p = run(sp::Mode::automatic);
+  check(!p.evidence && calls == 5 && files_in(dir) == 0, "a probe of the short depth alone: no evidence, no record");
+  std::swap(give, short_only);
+  // nocache: measured, used, neither read nor written.
+  p = run(sp::Mode::nocache);
+  check(p.evidence && !p.cached && calls == 6 && files_in(dir) == 0, "nocache: measured and used, no record written");
+  // auto: measured and stored; the next load reads it in place of a probe, its rounds this load's.
+  p = run(sp::Mode::automatic);
+  check(p.evidence && !p.cached && calls == 7 && files_in(dir) == 1, "auto: measured, used and stored");
+  widths = {{1, 12.5}, {8, 22.5}};
+  p = run(sp::Mode::automatic);
+  check(p.evidence && p.cached && calls == 7 && p.evidence->widths[0].round_ms == 12.5 &&
+            p.evidence->widths[1].round_ms == 22.5,
+        "a record of an earlier load: no probe, its rounds re-priced with this load's");
+  p = run(sp::Mode::nocache);
+  check(p.evidence && !p.cached && calls == 8, "nocache: the record not read");
+  // A record of other widths is a miss.
+  widths = {{1, 12.5}, {4, 16.0}};
+  p = sp::prepare(sp::Mode::automatic, d, k, widths, kDepths, sp::kBudgetMs, probe);
+  check(calls == 9 && !p.evidence, "a record of other widths: a miss (then the probe, of the widths it measures)");
+  // A probe that throws: no evidence, nothing escapes.
+  const sp::ProbeFn thrower = [](double, sp::Evidence*, std::string*) -> bool { throw std::runtime_error("boom"); };
+  p = sp::prepare(sp::Mode::nocache, d, k, widths, kDepths, sp::kBudgetMs, thrower);
+  check(!p.evidence && p.why.find("boom") != std::string::npos, "a probe that throws: no evidence, said why");
   std::error_code ec;
   fs::remove_all(dir, ec);
 }
@@ -315,7 +449,9 @@ int main() {
   modes();
   schedules();
   rule();
+  validity();
   keys();
   records();
+  publishing();
   return flyx::test::finish("strata_profile_test");
 }

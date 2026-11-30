@@ -12,6 +12,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <set>
 #include <thread>
 
 namespace flyx::cuda::strata_profile {
@@ -39,20 +40,19 @@ struct Round {
 
 // Of a round's `rows` rows at `depth` positions: the rest of the round (the round timed at round_at less its attention
 // there) plus this depth's attention, and the bytes its stagings and hosted copies cross the bus with.
-bool price(const Evidence& e, const Placement& p, const Width& w, const Point& at_short, const Point& at, Round* out) {
+bool price(const Evidence& e, const Width& w, const Point& at_short, const Point& at, Round* out) {
   const double rest = w.round_ms - at_short.exact_ms;
   if (!(w.round_ms > 0) || !(rest >= 0)) return false;  // no calibration, or attention timed above its round
   const double reach = double(at.depth) + at.rows;      // the positions the round's rows read
-  const double staged = std::max(0.0, reach - std::max(0, p.device_positions));
-  const int hosted = std::clamp(p.hosted_copies, 0, std::max(0, e.visits));
+  const double staged = std::max(0.0, reach - std::max(0, e.staged_from));
   double stage_ms = 0, copy_ms = 0;
   if (staged > 0 && e.exact_bytes > 0) {
     if (!(e.stage_gbps > 0)) return false;
     stage_ms = staged * e.exact_bytes / (e.stage_gbps * 1e6);
   }
-  if (hosted > 0 && e.copy_bytes > 0) {
+  if (e.hosted_bytes > 0) {
     if (!(e.copy_gbps > 0)) return false;
-    copy_ms = reach * e.copy_bytes * hosted / (e.copy_gbps * 1e6);
+    copy_ms = reach * e.hosted_bytes / (e.copy_gbps * 1e6);
   }
   const double exact = rest + at.exact_ms, strata = rest + at.strata_ms;
   if (!(exact > 0) || !(strata > 0)) return false;
@@ -77,90 +77,83 @@ std::string ms(double v) {
 Decision decide(const Evidence& e, const Placement& p, int fallback) {
   Decision d;
   const int ctx = std::max(0, p.ctx);
-  if (e.ctx != ctx || e.widths.empty() || e.round_at <= 0 || e.visits <= 0) {
-    d.why = "no evidence for this placement";
+  if (e.ctx != ctx || e.device_positions != p.device_positions || e.hosted_copies != std::max(0, p.hosted_copies)) {
+    d.why = "evidence of another placement";
     return d;
   }
-  const size_t primary = e.widths.size() > 1 ? 1 : 0;
+  if (e.widths.empty() || e.round_at <= 0 || e.visits <= 0 || !e.complete) {
+    d.why = "no complete evidence";
+    return d;
+  }
+  for (const Width& w : e.widths)
+    if (!(w.round_ms > 0)) {
+      d.why = "a round of " + std::to_string(w.rows) + " rows not timed at load";
+      return d;
+    }
+  // Every width past plain decoding's is primary; plain decoding alone is its own.
+  const size_t first_primary = e.widths.size() > 1 ? 1 : 0;
+  const int upper = std::min(fallback, ctx);  // the switch never moves later
+  const int floor = std::min(ctx, kExactFloor);
   std::vector<int> depths;
   for (const Point& q : e.points)
-    if (q.depth >= kExactFloor && q.depth + q.rows <= ctx) depths.push_back(q.depth);
+    if (q.depth >= kExactFloor && q.depth < upper && int64_t(q.depth) + q.rows <= ctx) depths.push_back(q.depth);
   std::sort(depths.begin(), depths.end());
   depths.erase(std::unique(depths.begin(), depths.end()), depths.end());
-  // Each depth: the copy wins, exact holds, or neither (the measurements do not tell).
-  enum class Says { copy, exact, unsure };
-  std::vector<Says> says;
+  if (depths.empty()) {
+    d.why = "no depth measured before the switch";
+    return d;
+  }
+  // Each depth: the copy wins (and is safe), or is only safe (no width more than 10% slower), or neither.
+  std::vector<bool> wins, safe;
   std::string detail;
   for (const int depth : depths) {
-    double worst_primary = 0, best_primary = 0, worst_any = std::numeric_limits<double>::infinity();
-    bool priced = true;
-    for (size_t i = 0; i < e.widths.size() && priced; ++i) {
+    double primary = std::numeric_limits<double>::infinity(), any = std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < e.widths.size(); ++i) {
       const Width& w = e.widths[i];
       const Point* s = find(e, e.round_at, w.rows);
       const Point* q = find(e, depth, w.rows);
       Round r;
-      if (!s || !q || !price(e, p, w, *s, *q, &r)) {
-        priced = false;
-        break;
+      if (!s || !q || !price(e, w, *s, *q, &r)) {
+        d.why = "a width unmeasured or unpriced at " + std::to_string(depth);
+        return d;
       }
-      const double spread = 1 + std::max({0.0, q->spread, s->spread});
-      const double worst = r.exact_lo / r.strata_hi / spread, best = r.exact_hi / r.strata_lo * spread;
-      worst_any = std::min(worst_any, worst);
-      if (i == primary) worst_primary = worst, best_primary = best;
+      const double worst = r.exact_lo / r.strata_hi / (1 + std::max({0.0, q->spread, s->spread}));
+      any = std::min(any, worst);
+      if (i >= first_primary) primary = std::min(primary, worst);
     }
-    if (!priced) {
-      d.why = "a width unmeasured at " + std::to_string(depth);
-      return d;
-    }
-    const bool copy = worst_primary > kPreferExact && worst_any >= 1 / kPreferExact;
-    says.push_back(copy ? Says::copy : best_primary <= kPreferExact ? Says::exact : Says::unsure);
-    detail += (detail.empty() ? "" : ", ") + std::to_string(depth / 1024) + "K " + ms(worst_primary) + "-" +
-              ms(best_primary) + (copy ? " copy" : says.back() == Says::exact ? " exact" : " unsure");
+    safe.push_back(any >= 1 / kPreferExact);
+    wins.push_back(safe.back() && primary > kPreferExact);
+    detail += (detail.empty() ? "" : ", ") + std::to_string(depth / 1024) + "K " + ms(primary) + "/" + ms(any) +
+              (wins.back() ? " copy" : safe.back() ? " safe" : " slower");
   }
-  if (depths.empty()) {
-    d.why = "no depth measured";
-    return d;
-  }
-  const int floor = std::min(ctx, kExactFloor);
-  // The bracket: the deepest depth exact holds at with every shallower one holding too, and the first the copy wins at.
-  int held = floor, wins = -1;
-  bool holding = true;
+  // The shallowest win from which every depth measured before the fallback is safe: rows from it on read the copy.
   for (size_t i = 0; i < depths.size(); ++i) {
-    if (says[i] == Says::copy) {
-      wins = depths[i];
-      break;
-    }
-    holding = holding && says[i] == Says::exact;
-    if (holding) held = std::max(held, depths[i]);
-  }
-  int at = std::max(fallback, floor);
-  if (wins >= 0) {
-    at = std::clamp(at, std::min(held, wins), wins);
-    d.why = "the copy measured faster from " + std::to_string(wins);
-  } else if (holding && e.complete) {
-    at = std::max(at, held);
-    d.why = "exact measured as fast to " + std::to_string(held);
-  } else {
-    d.why = "the measurements do not decide";
+    if (!wins[i]) continue;
+    if (!std::all_of(safe.begin() + std::ptrdiff_t(i), safe.end(), [](bool b) { return b; })) continue;
+    d.strata_from = std::clamp(depths[i], floor, upper);
+    d.why = "the copy measured faster from " + std::to_string(depths[i]) + ", no round slower to " +
+            std::to_string(upper) + " (" + detail + ")";
     return d;
   }
-  d.strata_from = std::max(floor, std::min(at, ctx));
-  d.why += " (" + detail + ")";
+  d.why = "the copy measured no faster before " + std::to_string(upper) + " (" + detail + ")";
   return d;
 }
 
 std::vector<int> schedule(const Placement& p, int fallback, int rows, int round_at) {
-  const int ctx = std::max(0, p.ctx), deepest = ctx - std::max(1, rows);
+  const int ctx = std::max(0, p.ctx), upper = std::min(fallback, ctx);
+  const int deepest = upper - std::max(1, rows);
   if (round_at <= 0 || fallback <= kExactFloor || ctx <= kExactFloor || deepest < 8192) return {};
   std::vector<int> deep;
   for (long long l = 8192; l < deepest; l *= 2) deep.push_back(int(l));
   if (const int last = deepest / 1024 * 1024; last >= 8192 && (deep.empty() || last > deep.back()))
     deep.push_back(last);
   // Nearest the fallback first, then nearest the device part: where a measurement can move the switch.
-  const auto gap = [](int a, int b) { return std::abs(std::log2(double(std::max(a, 1))) - std::log2(double(std::max(b, 1)))); };
+  const auto gap = [](int a, int b) {
+    return std::abs(std::log2(double(std::max(a, 1))) - std::log2(double(std::max(b, 1))));
+  };
   const int dev = std::clamp(p.device_positions, 1, ctx);
   std::stable_sort(deep.begin(), deep.end(), [&](int a, int b) {
-    const double ga = gap(a, fallback), gb = gap(b, fallback);
+    const double ga = gap(a, upper), gb = gap(b, upper);
     if (ga != gb) return ga < gb;
     return gap(a, dev) < gap(b, dev);
   });
@@ -168,6 +161,35 @@ std::vector<int> schedule(const Placement& p, int fallback, int rows, int round_
   std::vector<int> out{round_at};
   out.insert(out.end(), deep.begin(), deep.end());
   return out;
+}
+
+bool valid(const Evidence& e, const std::vector<int>& rows, const std::vector<int>& depths, std::string* why) {
+  auto no = [&](const std::string& w) {
+    if (why) *why = w;
+    return false;
+  };
+  if (e.ctx <= 0 || e.device_positions < 0 || e.hosted_copies < 0 || e.staged_from < 0 || e.visits <= 0)
+    return no("a placement out of range");
+  for (const double v : {e.exact_bytes, e.hosted_bytes, e.stage_gbps, e.copy_gbps, e.wall_ms})
+    if (!std::isfinite(v) || v < 0) return no("a value not finite or negative");
+  if (e.round_at <= 0 || depths.empty() || depths.front() != e.round_at) return no("another schedule");
+  if (e.widths.size() != rows.size()) return no("another set of widths");
+  for (size_t i = 0; i < rows.size(); ++i)
+    if (e.widths[i].rows != rows[i] || !std::isfinite(e.widths[i].round_ms) || e.widths[i].round_ms < 0)
+      return no("another set of widths");
+  if (std::set<int>(rows.begin(), rows.end()).size() != rows.size() || std::set<int>(depths.begin(), depths.end()).size() != depths.size())
+    return no("a width or depth twice");
+  if (e.points.size() != rows.size() * depths.size()) return no("points of another schedule");
+  std::set<std::pair<int, int>> seen;
+  for (const Point& q : e.points) {
+    if (std::find(depths.begin(), depths.end(), q.depth) == depths.end() ||
+        std::find(rows.begin(), rows.end(), q.rows) == rows.end() || !seen.insert({q.depth, q.rows}).second)
+      return no("a point of another schedule, or twice");
+    if (q.depth <= 0 || q.rows <= 0 || int64_t(q.depth) + q.rows > int64_t(e.ctx)) return no("a point past the context");
+    for (const double v : {q.exact_ms, q.strata_ms, q.spread})
+      if (!std::isfinite(v) || v < 0) return no("a value not finite or negative");
+  }
+  return true;
 }
 
 Key& Key::add(std::string name, std::string value) {
@@ -237,8 +259,8 @@ std::string serialize(const Key& key, const Evidence& e) {
   t += std::string(kMagic) + " " + std::to_string(kVersion) + "\n";
   t += "key " + key.text() + "\n";
   t += "placement " + std::to_string(e.ctx) + " " + std::to_string(e.device_positions) + " " +
-       std::to_string(e.hosted_copies) + " " + std::to_string(e.visits) + "\n";
-  t += "bytes " + num(e.exact_bytes) + " " + num(e.copy_bytes) + "\n";
+       std::to_string(e.hosted_copies) + " " + std::to_string(e.staged_from) + " " + std::to_string(e.visits) + "\n";
+  t += "bytes " + num(e.exact_bytes) + " " + num(e.hosted_bytes) + "\n";
   t += "gbps " + num(e.stage_gbps) + " " + num(e.copy_gbps) + "\n";
   t += "round_at " + std::to_string(e.round_at) + "\n";
   for (const Width& w : e.widths) t += "width " + std::to_string(w.rows) + " " + num(w.round_ms) + "\n";
@@ -251,7 +273,8 @@ std::string serialize(const Key& key, const Evidence& e) {
   return t;
 }
 
-bool parse(std::string_view text, const Key& key, Evidence* out) {
+bool parse(std::string_view text, const Key& key, const std::vector<int>& rows, const std::vector<int>& depths,
+           Evidence* out) {
   Evidence e;
   std::vector<std::string_view> lines;
   for (size_t i = 0; i < text.size();) {
@@ -268,28 +291,27 @@ bool parse(std::string_view text, const Key& key, Evidence* out) {
     const auto w = words(lines[i]);
     if (w.empty()) return false;
     const std::string_view tag = w[0];
-    if (tag == "placement" && w.size() == 5 && !placement) {
+    if (tag == "placement" && w.size() == 6 && !placement) {
       placement = read_int(w[1], &e.ctx) && read_int(w[2], &e.device_positions) &&
-                  read_int(w[3], &e.hosted_copies) && read_int(w[4], &e.visits);
-      if (!placement || e.ctx <= 0 || e.device_positions < 0 || e.hosted_copies < 0 || e.visits <= 0) return false;
+                  read_int(w[3], &e.hosted_copies) && read_int(w[4], &e.staged_from) && read_int(w[5], &e.visits);
+      if (!placement) return false;
     } else if (tag == "bytes" && w.size() == 3 && !bytes) {
-      bytes = read_num(w[1], &e.exact_bytes) && read_num(w[2], &e.copy_bytes);
-      if (!bytes || e.exact_bytes < 0 || e.copy_bytes < 0) return false;
+      bytes = read_num(w[1], &e.exact_bytes) && read_num(w[2], &e.hosted_bytes);
+      if (!bytes) return false;
     } else if (tag == "gbps" && w.size() == 3 && !gbps) {
       gbps = read_num(w[1], &e.stage_gbps) && read_num(w[2], &e.copy_gbps);
-      if (!gbps || e.stage_gbps < 0 || e.copy_gbps < 0) return false;
+      if (!gbps) return false;
     } else if (tag == "round_at" && w.size() == 2 && !round_at) {
       round_at = read_int(w[1], &e.round_at);
-      if (!round_at || e.round_at <= 0) return false;
+      if (!round_at) return false;
     } else if (tag == "width" && w.size() == 3) {
       Width x;
-      if (!read_int(w[1], &x.rows) || !read_num(w[2], &x.round_ms) || x.rows <= 0 || x.round_ms < 0) return false;
+      if (!read_int(w[1], &x.rows) || !read_num(w[2], &x.round_ms)) return false;
       e.widths.push_back(x);
     } else if (tag == "point" && w.size() == 6) {
       Point q;
       if (!read_int(w[1], &q.depth) || !read_int(w[2], &q.rows) || !read_num(w[3], &q.exact_ms) ||
-          !read_num(w[4], &q.strata_ms) || !read_num(w[5], &q.spread) || q.depth <= 0 || q.rows <= 0 ||
-          q.exact_ms < 0 || q.strata_ms < 0 || q.spread < 0)
+          !read_num(w[4], &q.strata_ms) || !read_num(w[5], &q.spread))
         return false;
       e.points.push_back(q);
     } else if (tag == "complete" && w.size() == 2 && !complete) {
@@ -298,19 +320,20 @@ bool parse(std::string_view text, const Key& key, Evidence* out) {
       if (!complete) return false;
       e.complete = c == 1;
     } else if (tag == "wall" && w.size() == 2 && !wall) {
-      wall = read_num(w[1], &e.wall_ms) && e.wall_ms >= 0;
+      wall = read_num(w[1], &e.wall_ms);
       if (!wall) return false;
     } else {
       return false;
     }
   }
-  if (!placement || !bytes || !gbps || !round_at || !complete || !wall || e.widths.empty() || e.points.empty())
-    return false;
+  if (!placement || !bytes || !gbps || !round_at || !complete || !wall || !e.complete) return false;
+  if (!valid(e, rows, depths, nullptr)) return false;
   *out = std::move(e);
   return true;
 }
 
-bool load(const std::string& dir, const Key& key, Evidence* out) {
+bool load(const std::string& dir, const Key& key, const std::vector<int>& rows, const std::vector<int>& depths,
+          Evidence* out) {
   if (dir.empty()) return false;
   std::ifstream f(fs::path(record_path(dir, key)), std::ios::binary);
   if (!f) return false;
@@ -320,7 +343,7 @@ bool load(const std::string& dir, const Key& key, Evidence* out) {
   const std::streamsize got = f.gcount();
   if (got <= 0 || got > kMaxBytes) return false;
   text.resize(size_t(got));
-  return parse(text, key, out);
+  return parse(text, key, rows, depths, out);
 }
 
 bool store(const std::string& dir, const Key& key, const Evidence& e) {
@@ -350,6 +373,54 @@ bool store(const std::string& dir, const Key& key, const Evidence& e) {
     return false;
   }
   return true;
+}
+
+Prepared prepare(Mode mode, const std::string& dir, const Key& key, const std::vector<Width>& widths,
+                 const std::vector<int>& depths, double left_ms, const ProbeFn& probe) noexcept {
+  Prepared p;
+  try {
+    std::vector<int> rows;
+    for (const Width& w : widths) rows.push_back(w.rows);
+    const bool records = mode == Mode::automatic && !dir.empty();
+    Evidence e;
+    if (records && load(dir, key, rows, depths, &e)) {
+      for (size_t i = 0; i < widths.size(); ++i) e.widths[i].round_ms = widths[i].round_ms;  // rows checked equal
+      p.evidence = std::make_shared<const Evidence>(std::move(e));
+      p.cached = true;
+      p.why = "a record of an earlier load";
+      return p;
+    }
+    if (!(left_ms > 0)) {
+      p.why = "the load's probe time spent";
+      return p;
+    }
+    std::string why;
+    e = Evidence{};
+    if (!probe(left_ms, &e, &why)) {
+      p.why = "nothing measured: " + why;
+      return p;
+    }
+    if (!e.complete || !(e.wall_ms <= left_ms)) {
+      p.why = "the probe did not finish within " + ms(left_ms) + " ms (" + ms(e.wall_ms) + " ms)";
+      return p;
+    }
+    if (!valid(e, rows, depths, &why)) {
+      p.why = "the probe's evidence: " + why;
+      return p;
+    }
+    if (records) store(dir, key, e);
+    p.evidence = std::make_shared<const Evidence>(std::move(e));
+    p.why = "measured";
+  } catch (const std::exception& ex) {
+    p = Prepared{};
+    try {
+      p.why = std::string("no evidence: ") + ex.what();
+    } catch (...) {
+    }
+  } catch (...) {
+    p = Prepared{};
+  }
+  return p;
 }
 
 }  // namespace flyx::cuda::strata_profile

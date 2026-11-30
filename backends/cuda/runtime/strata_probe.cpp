@@ -8,8 +8,6 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/checked_size.h"
-#include "backends/cuda/runtime/window_ring.h"
-#include "flyx/gemm_tables.inc"
 
 namespace flyx::cuda {
 namespace {
@@ -128,11 +126,11 @@ class MixedHistory {
 
 struct Shape {
   int nh = 0, nkv = 0, hd = 0, bits = 0, words = 0;
-  bool fp8 = false, gate = false;
+  bool fp8 = false, gate = false, hot = false;
   int dr = 0, extent = 0, visits = 0;
   const float* rel_bias = nullptr;
 
-  auto key() const { return std::tie(nh, nkv, hd, bits, words, fp8, gate, dr, extent); }
+  auto key() const { return std::tie(nh, nkv, hd, bits, words, fp8, gate, hot, dr, extent); }
   size_t row_bytes() const { return size_t(nkv) * hd * (fp8 ? 1 : sizeof(kv16)); }
   size_t code_bytes() const { return size_t(nkv) * words * sizeof(uint32_t); }
 };
@@ -141,153 +139,15 @@ StrataSel probe_selector(const KernelOptions& o, int bits) {
   return {o.strata_denom >= 0 ? o.strata_denom : bits == 2 ? 16 : 64, o.strata_least, o.strata_recent, o.strata_most};
 }
 
-int probe_capacity(const flyx_bmodel* m, int ctx) {
-  const int pad = std::max({2 * FLYX_MAX_ROWS, m->wide_rows, m->eagle4_block >= 0 ? kEagleSlots : 0});
-  const int64_t cap = int64_t(ctx) + pad + (m->dv_block >= 0 ? block<DvBlock>(m, m->dv_block).slots : 0);
-  if (ctx <= 0 || cap > INT32_MAX - 31) throw std::runtime_error("invalid Strata probe context");
-  return int(cap);
-}
-
-bool keeps_copy(const flyx_bmodel* m, const flyx_seq_layout& l) {
-  if (l.strata_from < FLYX_STRATA_ADVISE) return false;
-  if (l.method != FLYX_KV_AUTO) return l.method == FLYX_KV_STRATA;
-  if (m->opt.kernels.strata_from >= 0) return m->opt.kernels.strata_from < l.max_ctx;
-  if (l.strata_from > 0) return l.strata_from < l.max_ctx;
-  if (l.strata_from == FLYX_STRATA_AT_ZERO) return true;
-  const int dev = std::clamp(l.device_positions, 0, l.max_ctx);
-  if (l.strata_from == FLYX_STRATA_ADVISE)
-    return (m->auto_from >= 0 && m->auto_from < l.max_ctx) ||
-           (dev < l.max_ctx && strata_profile::kExactFloor < l.max_ctx);
-  return m->auto_from >= 0 ? m->auto_from < l.max_ctx : int64_t(dev) + kStrataHostExact < l.max_ctx;
-}
-
-size_t exact_row(const KvSpec& k) { return size_t(k.nkv) * k.hd * (k.fp8 ? 1 : sizeof(kv16)); }
-
-struct CopyLayer {
-  const KvSpec* kv = nullptr;
-  bool hosted = false;
-  int words = 0, visits = 0;
-};
-
-// The pinned budget gives checkpoints priority over pageable K/V. These are the ring lengths and plane sizes
-// checkpoint_slot_bytes uses, evaluated without making a session or reserving its arenas.
-size_t checkpoint_bytes(const flyx_bmodel* m, int cap) {
-  size_t slot = 0;
-  auto add = [&](size_t bytes, size_t planes = 1) { slot = size_add(slot, size_mul(planes, checkpoint_align(bytes))); };
-  for (const GdnDims& g : m->states.gdn) {
-    const size_t values = size_t(g.nv) * g.dv;
-    add(values * g.dk * sizeof(float));
-    add((2 * size_t(g.nk) * g.dk + values) * (g.ck - 1) * sizeof(float));
-  }
-  for (const ShortConvSpec& sc : m->states.sconv) add(size_t(sc.conv - 1) * sc.channels * sizeof(float));
-  const int prefill = std::max(m->prefill_rows > 0 ? m->prefill_rows : 256, FLYX_MAX_ROWS);
-  const auto& o = m->opt.kernels;
-  std::vector<int> windows, sinks(m->states.kv.size());
-  for (const KvSpec& k : m->states.kv) windows.push_back(k.window);
-  if (o.mtp_ring && o.mtp_window > 0 && cap > 8LL * o.mtp_window) {
-    if (m->mtp_block >= 0) {
-      const auto& a = block<AttnBlock>(m, block<MtpBlock>(m, m->mtp_block).attn);
-      windows[a.kv] = o.mtp_window;
-      if (!strata_supported(a.nh, a.nkv, a.hd, o.mtp_copy)) sinks[a.kv] = std::min(o.mtp_sink, cap - o.mtp_window);
-    }
-    if (m->dspark_block >= 0) {
-      const auto& ds = block<DSparkBlock>(m, m->dspark_block);
-      for (int j = 0; j < ds.layers(); ++j) {
-        const int id = block<DSparkLayer>(m, ds.first_layer + j).kv;
-        if (windows[id] == 0) windows[id] = o.mtp_window;
-      }
-    }
-  }
-  for (size_t i = 0; i < windows.size(); ++i) {
-    const KvSpec& k = m->states.kv[i];
-    const int ring = window_ring_slots(windows[i], sinks[i], prefill, m->wide_rows, cap);
-    add(size_t(ring) * exact_row(k), 2);
-    if (k.fp8) add(size_t(ring) * k.nkv * sizeof(float), 2);
-  }
-  add(size_t(m->states.ring_width) * sizeof(float));
-  add(size_t(m->hidden) * sizeof(float));
-  return size_mul(FLYX_CHECKPOINTS, slot);
-}
-
-// alloc_state interleaves the fewest pageable layers that let the higher-priority copy homes, checkpoints and
-// drains fit the current pin budget. Use that same layer order to weight the two staging rates by visited bytes.
-bool interleaved(int i, int n, int count) { return int64_t(i + 1) * n / count > int64_t(i) * n / count; }
-
-int pageable_layers(const flyx_bmodel* m, const std::vector<CopyLayer>& layers, const StrataSel& how, int cap, int d,
-                    int hd, int nkv) {
-  const size_t count = layers.size();
-  if (!count || d >= cap || m->opt.pageable_kv == PageableKvMode::off) return 0;
-  int elem = 1;
-  for (const auto& l : layers) elem = std::max(elem, l.kv->fp8 ? 1 : int(sizeof(kv16)));
-  const uint64_t bounce = uint64_t(FLYX_MAX_ROWS) * nkv * std::max(1, how.groups(cap)) *
-                          (4 * size_t(hd) * elem + 4 * sizeof(float) + sizeof(PageGatherReq));
-  if (bounce > (64ull << 20)) return 0;
-  if (m->opt.pageable_kv == PageableKvMode::on) return int(count);
-  const uint64_t budget = m->opt.pinned_host_mb >= 0 ? uint64_t(m->opt.pinned_host_mb) << 20 : host_pinned_budget();
-  if (budget == UINT64_MAX) return 0;
-  const size_t gran = vmm_granularity();
-  std::vector<size_t> row_sizes;
-  for (const auto& l : layers) row_sizes.push_back(exact_row(*l.kv));
-  d = tiered_device_positions(d, row_sizes.data(), int(count), gran, true);
-  uint64_t base = (32ull << 20) + checkpoint_bytes(m, cap);
-  std::vector<uint64_t> pinned, drains;
-  for (const auto& l : layers) {
-    const KvSpec& k = *l.kv;
-    const size_t row = exact_row(k), scales = k.fp8 ? size_t(k.nkv) * sizeof(float) : 0;
-    base += 2 * uint64_t(strata_positions(cap)) * k.nkv * l.words * sizeof(uint32_t);
-    if (l.hosted) base += 2 * uint64_t(cap) * k.nkv * sizeof(__half2);
-    const size_t plane = (size_t(cap) * row + gran - 1) / gran * gran - tiered_device_bytes(d, row, gran, true);
-    pinned.push_back(2 * plane + 2 * size_t(cap) * scales);
-    const size_t rows = size_t(kRing) * m->wide_rows;
-    drains.push_back(2 * (checkpoint_align(rows * row) + checkpoint_align(rows * scales)));
-  }
-  for (int n = 0; n < int(count); ++n) {
-    uint64_t need = base + (n ? bounce : 0);
-    for (int i = 0; i < int(count); ++i) need += interleaved(i, n, int(count)) ? drains[i] : pinned[i];
-    if (need <= budget) return n;
-  }
-  return int(count);
-}
-
-std::vector<Shape> probe_shapes(flyx_bmodel* m, const flyx_seq_layout& l, strata_profile::Evidence& e,
-                                double* pageable_fraction) {
-  const int bits = l.method_arg ? l.method_arg : 2;
-  *pageable_fraction = 0;
-  if (l.max_ctx <= 0 || !keeps_copy(m, l) || bits < 2 || bits > 4) return {};
-  const int cap = probe_capacity(m, l.max_ctx);
+// The attention blocks that read a cache keeping a copy, one Shape for each distinct one, its visits a target round's
+// (the narrowest lowered round's nodes); the evidence's visits and bytes a position from the same, each cache's own:
+// its exact K and V (and scales) where the stagings copy them, its codes and grids where its copy is in host memory.
+std::vector<Shape> probe_shapes(flyx_bmodel* m, const flyx_seq_layout& l, const ResolvedPlacement& placed,
+                                strata_profile::Evidence& e) {
   const auto& kv = m->states.kv;
-  std::map<size_t, int> row_counts;
-  auto eligible = [](const KvSpec& k) { return k.layers == 1 && !k.draft && !k.sparse && k.window == 0; };
-  for (const KvSpec& k : kv)
-    if (eligible(k)) ++row_counts[exact_row(k)];
-  std::vector<int> ordinal(kv.size(), -1);
-  std::vector<CopyLayer> layers;
-  for (size_t i = 0; i < kv.size(); ++i)
-    if (eligible(kv[i]) && row_counts[exact_row(kv[i])] >= 2) {
-      ordinal[i] = int(layers.size());
-      layers.push_back({&kv[i]});
-    }
-  if (layers.empty()) return {};
-  const int count = int(layers.size()), host = std::clamp(l.copy_host, 0, count);
-  const auto& o = m->opt.kernels;
-  int edge = 0;
-  if (m->mtp_block >= 0 && m->opt.stage_dma && o.stage_ahead)
-    for (const auto& r : tables::kStrataPlacement)
-      if (r.sku == o.tuning && r.copies == count && r.host == host && r.bits == bits && l.max_ctx >= r.min_capacity &&
-          std::all_of(layers.begin(), layers.end(), [&](const CopyLayer& x) {
-            return x.kv->fp8 && x.kv->nkv == r.nkv && x.kv->hd == r.hd;
-          })) {
-        edge = r.edge_host;
-        break;
-      }
-  for (int i = 0; i < count; ++i) {
-    auto& x = layers[i];
-    x.hosted = i < edge || i >= count - edge || interleaved(i - edge, host - 2 * edge, count - 2 * edge);
-    const bool compact = m->opt.strata_compact && l.device_positions < cap && x.hosted && o.strata_mma &&
-                         x.kv->hd == 256 && bits == 3;
-    x.words = compact ? 24 : strata_words(x.kv->hd, bits);
-  }
-
+  std::vector<const ResolvedPlacement::Cache*> copy_of(kv.size(), nullptr);
+  for (const auto& c : placed.caches)
+    if (c.kv >= 0 && size_t(c.kv) < kv.size()) copy_of[size_t(c.kv)] = &c;
   std::vector<int> visits(m->blocks.size());
   {
     std::lock_guard<std::mutex> lock(m->graph_mu);
@@ -301,7 +161,6 @@ std::vector<Shape> probe_shapes(flyx_bmodel* m, const flyx_seq_layout& l, strata
       if (n.kind == FLYX_NODE_RUN) ++visits[size_t(n.block)];
   }
   std::vector<Shape> shapes;
-  int max_hd = 0, max_nkv = 0;
   for (size_t i = 0; i < m->blocks.size(); ++i) {
     Shape s;
     int id = -1;
@@ -313,34 +172,19 @@ std::vector<Shape> probe_shapes(flyx_bmodel* m, const flyx_seq_layout& l, strata
       s.nh = r->nh, s.nkv = r->nkv, s.hd = r->hd, s.gate = true;
       s.dr = r->d_rel, s.extent = r->rel_extent, s.rel_bias = r->rel_bias;
     }
-    if (id < 0 || ordinal[id] < 0) continue;
-    if (!strata_supported(s.nh, s.nkv, s.hd, bits)) return {};  // AUTO drops every copy together
-    max_hd = std::max(max_hd, s.hd);
-    max_nkv = std::max(max_nkv, s.nkv);
-    if (!visits[i]) continue;
-    auto& layer = layers[ordinal[id]];
-    s.fp8 = kv[id].fp8, s.bits = bits, s.words = layer.words, s.visits = visits[i];
-    layer.visits += s.visits;
+    if (id < 0 || size_t(id) >= kv.size() || !copy_of[size_t(id)] || !visits[i]) continue;
+    const auto& c = *copy_of[size_t(id)];
+    if (!strata_supported(s.nh, s.nkv, s.hd, c.bits)) throw std::runtime_error("a shape strata attention does not take");
+    s.fp8 = kv[size_t(id)].fp8, s.bits = c.bits, s.words = c.words, s.hot = c.hot, s.visits = visits[i];
+    const double scales = s.fp8 ? double(s.nkv) * sizeof(float) : 0;
+    e.visits += s.visits;
+    e.exact_bytes += 2.0 * s.visits * (double(s.row_bytes()) + scales);
+    if (c.hosted) e.hosted_bytes += 2.0 * s.visits * double(s.nkv) * (double(s.words) * sizeof(uint32_t) + sizeof(__half2));
     auto same = std::find_if(shapes.begin(), shapes.end(), [&](const Shape& a) { return a.key() == s.key(); });
     if (same != shapes.end()) same->visits += s.visits;
     else shapes.push_back(s);
   }
-  if (shapes.empty()) return {};
-  const int paged = l.device_positions < l.max_ctx
-                        ? pageable_layers(m, layers, probe_selector(o, bits), cap, std::max(0, l.device_positions),
-                                          max_hd, max_nkv)
-                        : 0;
-  for (int i = 0; i < count; ++i) {
-    const auto& layer = layers[i];
-    const auto& k = *layer.kv;
-    const double exact = 2.0 * layer.visits * (exact_row(k) + (k.fp8 ? size_t(k.nkv) * sizeof(float) : 0));
-    e.visits += layer.visits;
-    e.exact_bytes += exact;
-    e.copy_bytes += 2.0 * layer.visits * k.nkv * (layer.words * sizeof(uint32_t) + sizeof(__half2));
-    if (interleaved(i, paged, count)) *pageable_fraction += exact;
-  }
-  *pageable_fraction /= e.exact_bytes;
-  e.copy_bytes /= e.visits;
+  (void)l;
   return shapes;
 }
 
@@ -364,18 +208,10 @@ struct Timing {
   }
 };
 
-ProbeRates probe_bandwidth(const flyx_bmodel* m, double pageable_fraction, const Shape& shape, size_t bytes,
-                           void* device, DevParams* P, const Timing& timing,
-                           strata_profile::Evidence& e, Clock::time_point deadline) {
+ProbeRates probe_bandwidth(const flyx_bmodel* m, const Shape& shape, size_t bytes, void* device, DevParams* P,
+                           const Timing& timing, strata_profile::Evidence& e, Clock::time_point deadline) {
   const cudaStream_t st = timing.stream;
   ProbeRates rates;
-  auto initialize = [&](uint8_t* host, int value) {
-    constexpr size_t chunk = 1u << 20;
-    for (size_t at = 0; at < bytes; at += chunk) {
-      check_deadline(deadline);
-      std::memset(host + at, value, std::min(chunk, bytes - at));
-    }
-  };
   auto measure = [&](uint8_t* cpu, uint8_t* mapped, bool copy) {
     // The scan stages codes a whole group of 16 positions at a time. FP8 scales and copy grids
     // travel in two further planes. Keep the source and destination laid out like one layer.
@@ -386,7 +222,7 @@ ProbeRates probe_bandwidth(const flyx_bmodel* m, double pageable_fraction, const
     const size_t plane = positions * row, scale_plane = positions * scales;
     auto* dst = static_cast<uint8_t*>(device);
     const bool ahead = m->opt.kernels.stage_ahead;
-    const bool dma = !mapped || (copy && ahead && m->opt.stage_dma);
+    const bool dma = copy && ahead && m->opt.stage_dma;
     const int blocks = ahead ? m->opt.kernels.stage_blocks : 256;  // tiers.cpp's kStageBlocksAll
     auto transfer = [&](int count) {
       if (dma) {
@@ -413,13 +249,11 @@ ProbeRates probe_bandwidth(const flyx_bmodel* m, double pageable_fraction, const
       }
     };
     check_deadline(deadline);
-    transfer(16);  // Keep lazy loading and the driver's first pageable DMA setup out of the sample.
+    transfer(16);  // Keep lazy loading and the driver's first DMA setup out of the sample.
     CK(cudaStreamSynchronize(st));
     check_deadline(deadline);
-    const auto start = Clock::now();
     const double event_ms = timing.sample([&] { transfer(positions); });
-    // Pageable memcpy may block the submitting thread while the driver pins or bounces the data.
-    return 2.0 * double(plane + scale_plane) / ((mapped ? event_ms : std::max(event_ms, since(start))) * 1e6);
+    return 2.0 * double(plane + scale_plane) / (event_ms * 1e6);
   };
 
   check_deadline(deadline);
@@ -427,37 +261,25 @@ ProbeRates probe_bandwidth(const flyx_bmodel* m, double pageable_fraction, const
   uint8_t *host = nullptr, *mapped = nullptr;
   const auto pin_start = Clock::now();
   CK(cudaHostAlloc(&host, bytes, cudaHostAllocMapped));
-  double pinned_gbps = 0;
   try {
     touch_pages(host, bytes, deadline);
     const double pin_ms = since(pin_start);
     if (!(pin_ms > 0)) throw std::runtime_error("empty pinned setup sample");
     rates.pin_gbps = double(bytes) / (pin_ms * 1e6);
-    initialize(host, 0x36);
+    constexpr size_t chunk = 1u << 20;
+    for (size_t at = 0; at < bytes; at += chunk) {
+      check_deadline(deadline);
+      std::memset(host + at, 0x36, std::min(chunk, bytes - at));
+    }
     CK(cudaHostGetDevicePointer(&mapped, host, 0));
     e.copy_gbps = measure(host, mapped, true);
-    if (pageable_fraction < 1) pinned_gbps = measure(host, mapped, false);
+    e.stage_gbps = measure(host, mapped, false);
   } catch (...) {
     cudaStreamSynchronize(st);
     cudaFreeHost(host);
     throw;
   }
   CK(cudaFreeHost(host));
-  e.stage_gbps = pinned_gbps;
-  if (pageable_fraction > 0) {
-    check_deadline(deadline);
-    std::unique_ptr<uint8_t[]> pageable(new uint8_t[bytes]);
-    initialize(pageable.get(), 0x59);
-    try {
-      const double paged_gbps = measure(pageable.get(), nullptr, false);
-      // A mixed placement's bytes travel serially on the link, each at its own path's rate.
-      e.stage_gbps = pageable_fraction == 1 ? paged_gbps
-                         : 1.0 / (pageable_fraction / paged_gbps + (1.0 - pageable_fraction) / pinned_gbps);
-    } catch (...) {
-      cudaStreamSynchronize(st);
-      throw;
-    }
-  }
   // Use an initialized source and a disjoint destination in the same allocation for the on-device estimate.
   check_deadline(deadline);
   const size_t half = bytes / 2;
@@ -571,7 +393,7 @@ void layer_buffers(Layer& b, const Shape& s, ProbeMemory& mem, int positions, in
       if (dev.base) kv.vks = kv.ks + before, kv.vvs = kv.vs + before;
     }
   }
-  if (split != INT32_MAX && s.fp8 && m->opt.kernels.strata_hot > 0) {
+  if (split != INT32_MAX && s.hot) {
     while ((1u << kv.hot_bits) < unsigned(m->opt.kernels.strata_hot)) ++kv.hot_bits;
     const size_t tags = size_t(s.nkv) << kv.hot_bits;
     kv.hot_tag = dev.take<int32_t>(tags);
@@ -716,15 +538,18 @@ struct Workspace {
   ~Workspace() { release(); }
 };
 
-bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const StrataProbe& probe,
-                   strata_profile::Evidence& e, Clock::time_point start) {
+bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const ResolvedPlacement& placed,
+                   const StrataProbe& probe, strata_profile::Evidence& e, Clock::time_point start) {
+  // Bound to the layout's placement as given (FLYX_STRATA_ADVISE answers for it alone); priced at the device part
+  // as placed.
   e.ctx = layout.max_ctx;
-  e.device_positions = std::clamp(layout.device_positions, 0, std::max(0, e.ctx));
-  e.hosted_copies = layout.copy_host;
+  e.device_positions = layout.device_positions;
+  e.hosted_copies = std::max(0, layout.copy_host);
+  e.staged_from = std::clamp(placed.device_positions, 0, std::max(0, e.ctx));
   e.round_at = probe.round_at;
   e.widths = probe.widths;
-  double pageable = 0;
-  const auto shapes = probe_shapes(m, layout, e, &pageable);
+  if (placed.pageable()) throw std::runtime_error("a pageable placement");  // its host gathers are not run here
+  const auto shapes = probe_shapes(m, layout, placed, e);
   if (shapes.empty()) throw std::runtime_error("no attention keeps a copy");
   const int rows = std::clamp(m->round_rows, 1, FLYX_MAX_ROWS);
   int widest = 0;
@@ -778,14 +603,17 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const StrataPr
   if (room_bytes < offset + (1u << 20)) throw std::runtime_error("no room for Strata bandwidth calibration");
   const size_t bandwidth_bytes = std::min<size_t>(16u << 20, room_bytes - offset) / 256 * 256;
   auto* tmp = workspace(offset + bandwidth_bytes);
-  const auto rates = probe_bandwidth(m, pageable, shapes.front(), bandwidth_bytes, tmp + offset,
+  const auto rates = probe_bandwidth(m, shapes.front(), bandwidth_bytes, tmp + offset,
                                      reinterpret_cast<DevParams*>(tmp), timing, e, deadline);
   if (work.allocation) {
     CK(cudaFree(work.allocation));
     work.allocation = nullptr;
   }
-  const int cap = probe_capacity(m, e.ctx);
-  const int split = e.device_positions < e.ctx ? e.device_positions : INT32_MAX;
+  // The capacity and the device part as the session's allocation has them: tiers wherever its device part ends
+  // before its capacity (padded past the context), as alloc_state splits them.
+  const int cap = placed.cap;
+  if (cap < e.ctx) throw std::runtime_error("a placement shorter than its context");
+  const int split = placed.device_positions < cap ? std::max(0, placed.device_positions) : INT32_MAX;
   DevParams* p = nullptr;
   StrataScratch sc;
   auto arrange = [&](ProbeMemory& mem, int positions, int held) {
@@ -916,8 +744,8 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const StrataPr
 
 }  // namespace
 
-bool probe_strata(flyx_bmodel* m, const flyx_seq_layout& layout, const StrataProbe& probe,
-                  strata_profile::Evidence* out, std::string* why) {
+bool probe_strata(flyx_bmodel* m, const flyx_seq_layout& layout, const ResolvedPlacement& placed,
+                  const StrataProbe& probe, strata_profile::Evidence* out, std::string* why) {
   const auto start = Clock::now();
   bool ok = false;
   auto failed = [&](const char* reason) noexcept {
@@ -934,7 +762,7 @@ bool probe_strata(flyx_bmodel* m, const flyx_seq_layout& layout, const StrataPro
     if (why) why->clear();
     if (!m || !out) throw std::invalid_argument("missing model or Strata evidence");
     *out = {};
-    ok = measure_probe(m, layout, probe, *out, start);
+    ok = measure_probe(m, layout, placed, probe, *out, start);
   } catch (const std::exception& ex) {
     failed(ex.what());
   } catch (...) {

@@ -350,6 +350,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     if (d != refused) drafter_ += (drafter_.empty() ? "" : "+") + std::string(model_->drafter_name(d));
   if (drafter_.empty()) drafter_ = "none";
   round_ms_.assign(plans_.widths.size(), 1.0);
+  round_timed_.assign(plans_.widths.size(), false);
   round_ms_per_token_.assign(plans_.widths.size(), 0.0);
   round_tokens_.resize(plans_.widths.size());
   round_ms_at_ = round_ms_again_at_ = 0;
@@ -388,7 +389,8 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     bool restarting = false;
     for (size_t i = 0; i < plans_.widths.size(); ++i)
       restarting = restarting || (plans_.drafters[i] >= 0 && plans_.widths[i] == 0);
-    std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1}};
+    std::vector<spec::TimedGroup> groups = {
+        {&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1, &round_timed_}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
     spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose);
     round_ms_at_ = static_cast<int>(prompt.size());
@@ -401,10 +403,11 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
       while (static_cast<int>(context.size()) < longer) context.insert(context.end(), prompt.begin(), prompt.end());
       context.erase(context.begin(), context.end() - longer);
       const std::string what = "round at " + std::to_string(longer) + " tokens";
+      std::vector<bool> timed_again;  // the last time_at's rounds that were timed
       auto time_at = [&](const std::vector<int32_t>& tokens, const std::string& label) {
         std::vector<double> ms;
         spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, tokens,
-                          {{&plans_.rounds, &labels, label.c_str(), &ms, 2}}, opt_.verbose);
+                          {{&plans_.rounds, &labels, label.c_str(), &ms, 2, &timed_again}}, opt_.verbose);
         return ms;
       };
       std::vector<double> at = time_at(context, what);
@@ -417,10 +420,14 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
         if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
       bool plausible = plain == plans_.widths.size() || spec::costs_plausible(round_ms_, at, plain);
       for (int again = 0; again < 2 && !plausible; ++again) {
-        const std::vector<double> near = time_at(prompt, "round (again)"), far = time_at(context, what + " (again)");
+        // A timing that failed again is no measurement (time_rounds' 1.0): the round keeps the one it has.
+        const std::vector<double> near = time_at(prompt, "round (again)");
+        const std::vector<bool> near_timed = timed_again;
+        const std::vector<double> far = time_at(context, what + " (again)");
         for (size_t i = 0; i < at.size(); ++i) {
-          round_ms_[i] = std::min(round_ms_[i], near[i]);
-          at[i] = std::min(at[i], far[i]);
+          if (near_timed[i]) round_ms_[i] = round_timed_[i] ? std::min(round_ms_[i], near[i]) : near[i];
+          round_timed_[i] = round_timed_[i] || near_timed[i];
+          if (timed_again[i]) at[i] = std::min(at[i], far[i]);
         }
         plausible = spec::costs_plausible(round_ms_, at, plain);
       }
@@ -588,8 +595,7 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
     // One switch for the load before any second session (which places at it), short session or public session.
     std::string strata_dir;
     const flyx_strata_request measure = strata_request(&strata_dir);
-    const uint64_t pair_share = session_limit != 1 && ledger_.budget() ? ledger_.available() / 2 : 0;
-    plan::freeze_auto_switch(api_, bm_, tiers, &budget_, &measure, pair_share);
+    plan::freeze_auto_switch(api_, bm_, tiers, &budget_, &measure, &ledger_, session_limit);
     if (session_limit != 1) plan::fit_second_session(api_, bm_, *tiers, ledger_, &budget_, session_limit == 0);
     const uint64_t f = current_floor();
     if (f <= tiers->min_vram_reserve) break;
@@ -617,7 +623,9 @@ flyx_strata_request Engine::strata_request(std::string* dir) const {
              plans_.widths[i] + 1 <= FLYX_MAX_ROWS && (wide == plans_.widths.size() || plans_.widths[i] > plans_.widths[wide]))
       wide = i;
   }
-  const auto timed = [&](size_t i) { return costs_chosen_ && i < round_ms_.size() ? round_ms_[i] : 0.0; };
+  const auto timed = [&](size_t i) {
+    return costs_chosen_ && i < round_ms_.size() && i < round_timed_.size() && round_timed_[i] ? round_ms_[i] : 0.0;
+  };
   if (plain < plans_.widths.size()) {
     r.rows[r.n_widths] = 1;
     r.round_ms[r.n_widths++] = timed(plain);
@@ -755,10 +763,15 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     return false;
   if (opt_.vision && !opt_.mmproj_file.empty())
     if (!file_.add(opt_.mmproj_file, err, opt_.allow_path, ModelFile::CompanionRole::Projector)) return false;
-  {  // The files' identity for the backend's records of measurements: names, sizes and times, no weight read.
-    std::vector<std::string> files{path};
+  {  // The files' identity for the backend's records of measurements: names, sizes and times, no weight read.  Every
+     // file mapped (a split GGUF's shards, a drafter directory's) and the paths given (a directory's config.json).
+    std::vector<std::string> files = file_.mapped_paths();
+    files.push_back(path);
     files.insert(files.end(), opt_.drafter_files.begin(), opt_.drafter_files.end());
     if (!opt_.lora_file.empty()) files.push_back(opt_.lora_file);
+    for (size_t i = 0, n = files.size(); i < n; ++i)
+      if (std::error_code ec; std::filesystem::is_directory(os::to_path(files[i]), ec))
+        files.push_back(files[i] + "/config.json");
     std::string id;
     for (const std::string& f : files) {
       std::error_code ec;

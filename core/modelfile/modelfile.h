@@ -64,6 +64,8 @@ class ModelFile {
   int max_new_tokens() const;
   // The bytes of this file and its companions.
   uint64_t bytes() const;
+  // Every file mapped for this file and its companions (a split GGUF's shards, a drafter directory's), as opened.
+  std::vector<std::string> mapped_paths() const;
   // Reads this file and then its companions from disk, front to back a piece at a time (os::MappedFile::read_ahead),
   // until done or `stop`: on a thread of its own while a backend reads the weights.
   void read_ahead(const std::atomic<bool>& stop) const;

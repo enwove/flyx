@@ -133,8 +133,13 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, const 
     const flyx_seq_layout strata{kCtx, INT32_MAX, FLYX_KV_STRATA, bits, 0, FLYX_STRATA_INHERIT};
     flyx_seq_size s{};
     const std::string at = path + ", " + std::to_string(bits) + " bits";
-    if (api->seq_size(bm, &strata, &s) != 0) {  // strata's kernels do not take this attention: auto reads it exactly
-      std::printf("skip %s: %s\n", at.c_str(), api->last_error());
+    if (api->seq_size(bm, &strata, &s) != 0) {
+      // Strata's kernels not compiled for this attention (auto then reads it exactly) is a skip; any other sizing
+      // failure is the regression this test is for.
+      const std::string why = api->last_error();
+      const bool unsupported = why.find("strata attention: not compiled for") != std::string::npos;
+      check(unsupported, at + ": sizing failed for a reason other than an unsupported shape: " + why);
+      if (unsupported) std::printf("skip %s: %s\n", at.c_str(), why.c_str());
       continue;
     }
     const uint64_t per = uint64_t(s.copies) * plan::copy_position_bytes(desc, bits);

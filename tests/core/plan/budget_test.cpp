@@ -457,13 +457,19 @@ void check_frozen_switch() {
 
 // A backend that measures (ABI 59 prepare_strata_advice): called once, for the placement with the copy, before the
 // advice is asked; its answer then the advice for any layout.  rc: what it returns; answer: the switch it measured
-// (-1: none, the placement's rule stays).
+// (-1: none, the placement's rule stays).  Called without rounds (req NULL), it forgets them (forgets counts those).
 struct Measures {
-  int calls = 0, rc = 0, answer = -1;
+  int calls = 0, forgets = 0, rc = 0, answer = -1;
   flyx_seq_layout seen{};
   flyx_strata_request req{};
 } g_m;
 int prepare_b(flyx_bmodel*, const flyx_seq_layout* l, const flyx_strata_request* r, flyx_strata_report* out) {
+  if (!r) {
+    ++g_m.forgets;
+    g_b.advise = advise_part;
+    *out = {};
+    return 0;
+  }
   ++g_m.calls;
   g_m.seen = *l;
   g_m.req = *r;
@@ -489,7 +495,8 @@ flyx_strata_request rounds() {
   return r;
 }
 // load_b with a backend that measures (or not: `measures` false leaves the entry null) and the load's rounds.
-void load_m(uint64_t room, int ctx, Loaded* l, bool measures = true, uint64_t pair_share = 0,
+// session_limit: as Engine::load's (1 one session, 0 the engine decides on a second, 2 two asked for).
+void load_m(uint64_t room, int ctx, Loaded* l, bool measures = true, int session_limit = 1,
             const char* method = "auto", int gpu = -1, int64_t ram = 64 * kGiB, bool given = true) {
   flyx_backend_api api = api_b();
   if (measures) api.prepare_strata_advice = prepare_b;
@@ -503,7 +510,8 @@ void load_m(uint64_t room, int ctx, Loaded* l, bool measures = true, uint64_t pa
   l->ok = plan::account(&api, nullptr, false, false, &l->ctx, 0, l->tiers, &l->ledger, &l->budget, &err);
   l->used_before = l->ledger.used();
   const flyx_strata_request r = rounds();
-  if (l->ok) plan::freeze_auto_switch(&api, nullptr, &l->tiers, &l->budget, given ? &r : nullptr, pair_share);
+  if (l->ok)
+    plan::freeze_auto_switch(&api, nullptr, &l->tiers, &l->budget, given ? &r : nullptr, &l->ledger, session_limit);
 }
 void reset_m() {
   reset_b();
@@ -579,6 +587,10 @@ void check_measured_switch() {
     check(exact.ok && g_m.calls == 1 && exact.budget.layout.strata_from == kCtx && effective(exact.budget.layout) == kCtx &&
               exact.budget.switch_note == "every position on the GPU, read exactly" && billed(exact),
           "resident: exact measured faster to the end: kept exact, no copy");
+    check(g_m.forgets == 1 && exact.budget.switch_report.source == FLYX_STRATA_DEFAULT &&
+              exact.budget.switch_report.strata_from == kCtx,
+          "... the measurements forgotten, the report the frozen layout's (" +
+              std::string(exact.budget.switch_report.note) + ")");
     reset_m();
     g_m.answer = 8000;
     Loaded tight;
@@ -586,16 +598,36 @@ void check_measured_switch() {
     check(tight.ok && g_m.calls == 0 && tight.budget.layout.strata_from == kCtx &&
               tight.budget.layout.device_positions >= kCtx && billed(tight),
           "resident: copies that would move positions to host memory: kept exact, nothing measured");
+    // The second session, as fit_second_session would seat it for each layout.  Room for the sessions 40 MB (a
+    // session's share 20): two exact sessions fit as placed (16.4 MB), two copied ones (22.9 MB) not.
+    for (int limit : {0, 2}) {
+      reset_m();
+      g_m.answer = 8000;
+      Loaded pair;
+      load_m(40000000, kCtx, &pair, true, limit);
+      check(pair.ok && g_m.calls == 0 && pair.budget.layout.strata_from == kCtx && billed(pair),
+            "resident, session limit " + std::to_string(limit) +
+                ": copies that would cost a second session that fits exact: kept exact, nothing measured");
+    }
+    // Room 30 MB (a share of 15): --sessions 2 re-places the exact pair with 14,336 of its positions on the GPU and the
+    // copied pair with 8,192 (the copies take 6.5 MB of each share): kept exact.  The engine deciding (limit 0)
+    // declines that exact pair anyway (positions read over the bus a single session did not): the copy taken.
     reset_m();
     g_m.answer = 8000;
-    Loaded pair;
-    load_m(30000000, kCtx, &pair, true, 17000000);  // a second session's share: 17 MB (exact 16.4, copied 22.9)
-    check(pair.ok && g_m.calls == 0 && pair.budget.layout.strata_from == kCtx && billed(pair),
-          "resident: copies that would cost a second session that fit exact: kept exact, nothing measured");
+    Loaded asked;
+    load_m(30000000, kCtx, &asked, true, 2);
+    check(asked.ok && g_m.calls == 0 && asked.budget.layout.strata_from == kCtx && billed(asked),
+          "resident, --sessions 2: a copied pair with fewer positions on the GPU than the exact pair: kept exact");
+    reset_m();
+    g_m.answer = 8000;
+    Loaded decided;
+    load_m(30000000, kCtx, &decided, true, 0);
+    check(decided.ok && g_m.calls == 1 && decided.budget.layout.strata_from == 8000 && billed(decided),
+          "resident, the engine deciding: the exact pair declined anyway, the copy taken");
     reset_m();
     g_m.answer = 8000;
     Loaded alone;
-    load_m(30000000, kCtx, &alone, true, 0, "auto", -1, 64 * kGiB, false);
+    load_m(30000000, kCtx, &alone, true, 1, "auto", -1, 64 * kGiB, false);
     check(alone.ok && g_m.calls == 0 && alone.budget.layout.strata_from == kCtx,
           "no rounds from the engine: nothing measured, a whole exact context stays exact");
   }
@@ -611,19 +643,19 @@ void check_measured_switch() {
     g_b.lock = 3072;
     g_m.answer = 3000;
     Loaded gpu;
-    load_m(10000000, kCtx, &gpu, true, 0, "auto", 3072);
+    load_m(10000000, kCtx, &gpu, true, 1, "auto", 3072);
     check(gpu.ok && g_m.calls == 0 && gpu.budget.layout.strata_from == 3072, "--kv-gpu: not measured");
     reset_m();
     g_b.lock = 9000;
     g_m.answer = 3000;
     Loaded no_host;
-    load_m(30000000, kCtx, &no_host, true, 0, "auto", -1, 0);
+    load_m(30000000, kCtx, &no_host, true, 1, "auto", -1, 0);
     check(no_host.ok && g_m.calls == 0, "--kv-ram 0: not measured");
     for (const char* m : {"exact", "strata"}) {
       reset_m();
       g_m.answer = 3000;
       Loaded e;
-      load_m(10000000, kCtx, &e, true, 0, m);
+      load_m(10000000, kCtx, &e, true, 1, m);
       check(e.ok && g_m.calls == 0, std::string("--kv-method ") + m + ": not measured");
     }
   }

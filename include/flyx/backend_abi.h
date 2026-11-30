@@ -1159,7 +1159,8 @@ typedef struct {
 typedef struct {
   int32_t n_widths;                       /* rounds in rows[]: rows[0] is plain decoding's (1), then the primary ones */
   int32_t rows[FLYX_STRATA_WIDTHS];       /* a round's rows: 1 + its drafts */
-  double round_ms[FLYX_STRATA_WIDTHS];    /* the whole round timed at load at round_at positions; 0: not timed */
+  double round_ms[FLYX_STRATA_WIDTHS];    /* the whole round timed at load at round_at positions; 0: not timed (the
+                                           * backend then measures nothing) */
   int32_t round_at;                       /* the context the rounds were timed at */
   uint64_t plan_id;    /* the engine's identity of the model's files and drafters (from their names, sizes and times) */
   const char* cache_dir; /* where measured advice is kept between loads of this user; NULL or "": nowhere */
@@ -1379,8 +1380,10 @@ typedef struct flyx_backend_api {
    * earlier load measured), what the backend needs to recommend a switch, given the rounds `req` describes.  It may
    * run kernels and allocate briefly; it creates no sequence and leaves the memory it found.  seq_size's
    * FLYX_STRATA_ADVISE then reports the measured switch for any layout of this context (and stays free of device
-   * work).  Returns 0 with `out` filled, non-zero on error (the advice then as before).  NULL: the advice needs no
-   * preparation. */
+   * work).  Measurements answer for the placement they were made on alone (C, the device part, the hosted copies), and
+   * only move the switch earlier than the advice without them.  Every call first forgets what an earlier one
+   * prepared; `req` NULL only forgets (the engine froze another placement).  Returns 0 with `out` filled, non-zero on
+   * error (the advice then as without measurements).  NULL: the advice needs no preparation. */
   int (*prepare_strata_advice)(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
                                flyx_strata_report* out);
 } flyx_backend_api;

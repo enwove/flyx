@@ -243,6 +243,8 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
 }
 
 int hook_prepare(flyx_bmodel*, const flyx_seq_layout* layout, const flyx_strata_request* req, flyx_strata_report* out) {
+  *out = {};
+  if (!req) return 0;  // the engine froze another placement: nothing kept to forget here
   ++g_prepare_calls;
   g_request = *req;
   g_request_dir = req->cache_dir ? req->cache_dir : "";

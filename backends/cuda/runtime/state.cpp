@@ -8,6 +8,7 @@
 #include "ops/sampling/sampling.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace flyx::cuda {
 
@@ -532,8 +533,8 @@ int host_switch(const flyx_seq_layout* l) {
   return dev >= kAutoExactFloor ? dev : std::min(ctx, kAutoExactFloor);
 }
 
-// Without measurements, the two bounds; with them (prepare_strata_advice, for this context), the switch they give
-// (strata_profile::decide), the bounds' where they do not decide.
+// Without measurements, the two bounds; with them (prepare_strata_advice), for the placement they were measured on,
+// the switch they give (strata_profile::decide: never later than the bounds'), the bounds' anywhere else.
 int advise_switch(const flyx_bmodel* m, const flyx_seq_layout* l) {
   const int fallback = std::min(resident_switch(m, l), host_switch(l));
   if (const auto& e = m->strata_evidence) {
@@ -592,13 +593,62 @@ uint64_t query_pinned_budget(const flyx_bmodel* m) {
   return host_pinned_budget();
 }
 
+bool resolve_placement(flyx_bmodel* m, const flyx_seq_layout& l, ResolvedPlacement* out, std::string* why) {
+  *out = ResolvedPlacement{};
+  flyx_seq s;
+  if (!take_method(m, &l, &s)) return *why = "a K/V layout this backend does not read", false;
+  s.dry = true;
+  s.pinned_budget = query_pinned_budget(m);
+  s.device_positions = std::max(0, l.device_positions);
+  s.copy_host = std::max(0, l.copy_host);
+  try {
+    build_seq(m, l.max_ctx, &s);
+  } catch (const std::exception& e) {
+    return *why = e.what(), false;
+  }
+  out->cap = s.cap;
+  out->device_positions = s.device_positions;
+  out->copies = s.copies;
+  out->copy_host = std::min(s.copy_host, s.copies);
+  out->kv_method = s.kv_method;
+  out->strata_from = s.strata_from;
+  out->copy_ring = s.copy_ring;
+  out->copy_chunk_positions = s.copy_chunk_positions;
+  out->copy_chunks_cap = s.copy_chunks_cap;
+  out->stage_window = s.stage_window;
+  out->stage_reach = s.stage_reach;
+  for (size_t i = 0; i < s.kv.size(); ++i) {
+    const KvBuf& b = s.kv[i];
+    if (b.bits <= 0) continue;  // no copy
+    out->caches.push_back({int(i), b.copy_hosted, b.pageable, b.hot_tag != nullptr, b.words, b.bits});
+  }
+  return true;
+}
+
+bool ResolvedPlacement::pageable() const {
+  return std::any_of(caches.begin(), caches.end(), [](const Cache& c) { return c.pageable; });
+}
+
+std::string ResolvedPlacement::text() const {
+  std::string t = std::to_string(cap) + "," + std::to_string(device_positions) + "," + std::to_string(copies) + "," +
+                  std::to_string(copy_host) + "," + std::to_string(kv_method) + "," + std::to_string(copy_ring) + "," +
+                  std::to_string(copy_chunk_positions) + "," + std::to_string(copy_chunks_cap) + "," +
+                  std::to_string(stage_window) + "," + std::to_string(stage_reach) + ":";
+  for (const Cache& c : caches)
+    t += std::to_string(c.kv) + (c.hosted ? "h" : "") + (c.pageable ? "p" : "") + (c.hot ? "t" : "") +
+         std::to_string(c.words) + "x" + std::to_string(c.bits) + ",";
+  return t;
+}
+
 namespace {
 
-// What the measurements depend on beside the rounds' times: the device, its driver and link, the model's caches, the
-// copy's and the stagings' settings, the placement, the rounds' rows and the engine's identity of the files.  A record
-// of another key is a miss: a new driver, a renegotiated link or another option measures again.
+// What the measurements depend on beside the rounds' times: the device, its driver and link, the model's files and
+// caches, the copy's, the selection's and the stagings' settings, the placement as the backend resolved it (which
+// copies are in host memory, the device part at its granularity, the copy ring), the rows, the fallback and the
+// schedule.  A record of another key is a miss: a new driver, a renegotiated link or another option measures again.
 strata_profile::Key strata_key(const flyx_bmodel* m, const flyx_seq_layout& l, const flyx_strata_request& req,
-                               const std::vector<strata_profile::Width>& widths) {
+                               const std::vector<strata_profile::Width>& widths, const ResolvedPlacement& placed,
+                               int fallback, const std::vector<int>& depths) {
   strata_profile::Key k;
   cudaDeviceProp prop{};
   int dev = 0, driver = 0, runtime = 0;
@@ -627,19 +677,22 @@ strata_profile::Key strata_key(const flyx_bmodel* m, const flyx_seq_layout& l, c
               (c.draft ? "d" : "") + (c.window ? "w" + std::to_string(c.window) : "") + (c.sparse ? "s" : "") + ",";
   k.add("caches", caches).add("kv_fp8", m->kv_fp8 ? 1 : 0).add("hidden", m->hidden).add("round_rows", m->round_rows);
   const KernelOptions& ko = m->opt.kernels;
-  k.add("bits", l.method_arg ? l.method_arg : 2);
+  k.add("bits", l.method_arg ? l.method_arg : 2).add("tuning", ko.tuning).add("attention", ko.attention);
   k.add("strata", std::to_string(ko.strata_denom) + "," + std::to_string(ko.strata_least) + "," +
                       std::to_string(ko.strata_recent) + "," + std::to_string(ko.strata_most) + "," +
                       std::to_string(ko.strata_hot) + "," + std::to_string(int(ko.strata_mma)) + "," +
-                      std::to_string(int(ko.strata_grid)) + "," + std::to_string(int(ko.strata_cta2)));
-  k.add("stage", std::to_string(int(ko.stage_ahead)) + "," + std::to_string(int(m->opt.stage_dma)) + "," +
+                      std::to_string(int(ko.strata_grid)) + "," + std::to_string(int(ko.strata_cta2)) + "," +
+                      std::to_string(ko.strata_chunk));
+  k.add("stage", std::to_string(int(ko.stage_ahead)) + "," + std::to_string(ko.stage_blocks) + "," +
+                     std::to_string(ko.stage_window) + "," + std::to_string(int(m->opt.stage_dma)) + "," +
                      std::to_string(m->opt.strata_copy_slots) + "," + std::to_string(m->opt.strata_copy_chunks) + "," +
                      std::to_string(int(m->opt.strata_compact)) + "," + std::to_string(int(m->opt.pageable_kv)) + "," +
                      std::to_string(m->opt.pinned_host_mb) + "," + std::to_string(int(m->opt.fusion)));
-  k.add("ctx", l.max_ctx).add("device", l.device_positions).add("hosted", l.copy_host);
-  std::string rows;
+  k.add("ctx", l.max_ctx).add("device", l.device_positions).add("hosted", l.copy_host).add("placed", placed.text());
+  std::string rows, at;
   for (const auto& w : widths) rows += std::to_string(w.rows) + ",";
-  k.add("rows", rows).add("round_at", req.round_at);
+  for (const int d : depths) at += std::to_string(d) + ",";
+  k.add("rows", rows).add("round_at", req.round_at).add("fallback", fallback).add("depths", at);
   char plan[24];
   std::snprintf(plan, sizeof(plan), "%016llx", static_cast<unsigned long long>(req.plan_id));
   k.add("plan", plan);
@@ -648,15 +701,21 @@ strata_profile::Key strata_key(const flyx_bmodel* m, const flyx_seq_layout& l, c
 
 }  // namespace
 
-// Measures once for the load (or finds what an earlier load measured), keeps the evidence on the model for
-// advise_switch, and says what FLYX_STRATA_ADVISE now reports for `layout` and why.  Nothing measured where the switch
-// is set or cannot move: a backend option's strata_from, no copy for the model, strata_profile=off, no round timed at
-// load (the rest of a round is priced from it), a switch at its floor or no depth worth measuring.
+// Measures once for the load within its share of the probe's time (or finds what an earlier load measured), keeps the
+// evidence on the model for advise_switch, and says what FLYX_STRATA_ADVISE now reports for `layout` and why.  Every
+// call first forgets what an earlier one kept; `req` NULL only forgets.  Nothing measured where the switch is set or
+// the probe would not be faithful: a backend option's strata_from, no copy for the model, strata_profile=off, a round
+// not timed at load (the rest of a round is priced from it), K/V in pageable memory (its refinements gather on the
+// host, which the probe does not run), a switch at its floor or no depth worth measuring.
 int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
                           flyx_strata_report* out) {
-  if (!m || !layout || !req || !out) return fail("prepare_strata_advice: a null argument");
+  if (!m || !layout || !out) return fail("prepare_strata_advice: a null argument");
   const auto t0 = std::chrono::steady_clock::now();
+  const auto took = [&] {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  };
   *out = flyx_strata_report{};
+  m->strata_evidence.reset();
   const auto finish = [&](int source, const std::string& why) {
     const bool copy = layout->method == FLYX_KV_AUTO && strata_takes(m, layout->method_arg ? layout->method_arg : 2);
     const int at = !copy ? layout->max_ctx
@@ -664,53 +723,68 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
                                                      : advise_switch(m, layout);
     out->source = source;
     out->strata_from = std::min(at, layout->max_ctx);
-    out->wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    out->wall_ms = took();
+    m->strata_probe_ms += out->wall_ms;
     std::snprintf(out->note, sizeof(out->note), "%s", why.c_str());
     return 0;
   };
-  if (layout->method != FLYX_KV_AUTO) return finish(FLYX_STRATA_DEFAULT, "not --kv-method auto");
-  if (m->opt.kernels.strata_from >= 0) return finish(FLYX_STRATA_PINNED, "backend option strata_from");
-  if (!strata_takes(m, layout->method_arg ? layout->method_arg : 2))
-    return finish(FLYX_STRATA_DEFAULT, "the backend keeps no copy for this model");
-  if (m->opt.strata_profile == strata_profile::Mode::off) return finish(FLYX_STRATA_DEFAULT, "strata_profile=off");
-  std::vector<strata_profile::Width> widths;
-  for (int i = 0; i < std::min<int>(req->n_widths, FLYX_STRATA_WIDTHS); ++i)
-    if (req->rows[i] >= 1 && req->rows[i] <= FLYX_MAX_ROWS)
-      widths.push_back({req->rows[i], std::max(0.0, req->round_ms[i])});
-  if (widths.empty() || widths[0].rows != 1 || !(widths[0].round_ms > 0) || req->round_at <= 0)
-    return finish(FLYX_STRATA_DEFAULT, "no round timed at load to price the switch against");
-  const strata_profile::Placement at{layout->max_ctx, std::clamp(layout->device_positions, 0, layout->max_ctx),
-                                     std::max(0, layout->copy_host)};
-  const int fallback = std::min(resident_switch(m, layout), host_switch(layout));
-  int rows = 1;
-  for (const auto& w : widths) rows = std::max(rows, w.rows);
-  StrataProbe probe;
-  probe.widths = widths;
-  probe.round_at = req->round_at;
-  probe.depths = strata_profile::schedule(at, fallback, rows, req->round_at);
-  if (probe.depths.size() < 2)
-    return finish(FLYX_STRATA_DEFAULT, fallback <= kAutoExactFloor ? "the switch at its floor: nothing to measure"
-                                                                    : "no depth worth measuring at this context");
-  const strata_profile::Key key = strata_key(m, *layout, *req, widths);
-  const std::string dir = req->cache_dir ? req->cache_dir : "";
-  const bool cached = m->opt.strata_profile == strata_profile::Mode::automatic && !dir.empty();
-  strata_profile::Evidence e;
-  int source = FLYX_STRATA_MEASURED;
-  if (cached && strata_profile::load(dir, key, &e)) {
-    source = FLYX_STRATA_CACHED;
-    // The rest of a round as this load timed it; the attention as the record measured it.
-    for (size_t i = 0; i < e.widths.size() && i < widths.size(); ++i) e.widths[i].round_ms = widths[i].round_ms;
-  } else {
+  if (!req) return finish(FLYX_STRATA_DEFAULT, "measurements forgotten");
+  try {
+    if (layout->method != FLYX_KV_AUTO) return finish(FLYX_STRATA_DEFAULT, "not --kv-method auto");
+    if (m->opt.kernels.strata_from >= 0) return finish(FLYX_STRATA_PINNED, "backend option strata_from");
+    if (!strata_takes(m, layout->method_arg ? layout->method_arg : 2))
+      return finish(FLYX_STRATA_DEFAULT, "the backend keeps no copy for this model");
+    if (m->opt.strata_profile == strata_profile::Mode::off) return finish(FLYX_STRATA_DEFAULT, "strata_profile=off");
+    // Every round the advice guards was timed at load: a width without its own time would price the switch from none.
+    std::vector<strata_profile::Width> widths;
+    const int n = std::clamp<int>(req->n_widths, 0, FLYX_STRATA_WIDTHS);
+    for (int i = 0; i < n; ++i) {
+      if (req->rows[i] < 1 || req->rows[i] > std::min(FLYX_MAX_ROWS, m->round_rows) ||
+          (i == 0) != (req->rows[i] == 1) || !(req->round_ms[i] > 0) || !std::isfinite(req->round_ms[i]))
+        return finish(FLYX_STRATA_DEFAULT, "a round not timed at load (or of rows the rounds do not take)");
+      widths.push_back({req->rows[i], req->round_ms[i]});
+    }
+    if (widths.empty() || req->round_at <= 0)
+      return finish(FLYX_STRATA_DEFAULT, "no round timed at load to price the switch against");
+    ResolvedPlacement placed;
     std::string why;
+    if (!resolve_placement(m, *layout, &placed, &why)) return finish(FLYX_STRATA_DEFAULT, "the placement: " + why);
+    if (placed.caches.empty()) return finish(FLYX_STRATA_DEFAULT, "no cache keeps a copy");
+    if (placed.pageable())
+      return finish(FLYX_STRATA_DEFAULT, "K/V in pageable memory: its host gathers are not measured");
+    const strata_profile::Placement at{layout->max_ctx, layout->device_positions, std::max(0, layout->copy_host)};
+    const int fallback = std::min(resident_switch(m, layout), host_switch(layout));
+    int rows = 1;
+    for (const auto& w : widths) rows = std::max(rows, w.rows);
+    const std::vector<int> depths = strata_profile::schedule(at, fallback, rows, req->round_at);
+    if (depths.size() < 2)
+      return finish(FLYX_STRATA_DEFAULT, fallback <= kAutoExactFloor ? "the switch at its floor: nothing to measure"
+                                                                      : "no depth worth measuring before the switch");
+    const strata_profile::Key key = strata_key(m, *layout, *req, widths, placed, fallback, depths);
+    const std::string dir = req->cache_dir ? req->cache_dir : "";
+    const double left = strata_profile::kBudgetMs - m->strata_probe_ms - took();
+    const auto probe = [&](double budget_ms, strata_profile::Evidence* e, std::string* reason) {
+      StrataProbe plan;
+      plan.widths = widths;
+      plan.depths = depths;
+      plan.round_at = req->round_at;
+      plan.budget_ms = budget_ms;
+      plan.target_ms = std::min(strata_profile::kTargetMs, budget_ms);
+      return probe_strata(m, *layout, placed, plan, e, reason);
+    };
+    const strata_profile::Prepared prepared =
+        strata_profile::prepare(m->opt.strata_profile, dir, key, widths, depths, left, probe);
+    if (!prepared.evidence) return finish(FLYX_STRATA_DEFAULT, prepared.why);
+    m->strata_evidence = prepared.evidence;
+    for (const auto& q : prepared.evidence->points) out->points += q.depth != req->round_at && q.rows == 1;
+    const strata_profile::Decision d = strata_profile::decide(*prepared.evidence, at, fallback);
+    return finish(d.strata_from >= 0 ? (prepared.cached ? FLYX_STRATA_CACHED : FLYX_STRATA_MEASURED)
+                                     : FLYX_STRATA_DEFAULT,
+                  (prepared.cached ? "profile cache: " : "measured: ") + d.why);
+  } catch (const std::exception& e) {
     m->strata_evidence.reset();
-    if (!probe_strata(m, *layout, probe, &e, &why)) return finish(FLYX_STRATA_DEFAULT, "nothing measured: " + why);
-    if (cached) strata_profile::store(dir, key, e);
+    return finish(FLYX_STRATA_DEFAULT, std::string("no evidence: ") + e.what());
   }
-  for (const auto& p : e.points) out->points += p.depth != e.round_at && p.rows == 1;
-  m->strata_evidence = std::make_shared<const strata_profile::Evidence>(e);
-  const strata_profile::Decision d = strata_profile::decide(e, at, fallback);
-  return finish(d.strata_from >= 0 ? source : FLYX_STRATA_DEFAULT,
-                d.strata_from >= 0 ? d.why : "measured, undecided: " + d.why);
 }
 
 namespace {

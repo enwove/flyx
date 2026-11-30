@@ -60,7 +60,10 @@ class Scratch {
 
 void time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                  const std::vector<int32_t>& prompt, const std::vector<TimedGroup>& groups, int verbose) {
-  for (const TimedGroup& grp : groups) grp.out->assign(grp.rounds->size(), 1.0);
+  for (const TimedGroup& grp : groups) {
+    grp.out->assign(grp.rounds->size(), 1.0);
+    if (grp.timed) grp.timed->assign(grp.rounds->size(), false);
+  }
   Scratch scratch(api, bm, prefill, chunk, prompt);
   flyx_seq* seq = scratch.seq();
   if (!seq) return;
@@ -121,7 +124,10 @@ void time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefil
         const double t = (os::now_ms() - t0) / timed;
         if (ok && (rep == 0 || t < best)) best = t;
       }
-      if (ok) ms[i] = best;
+      if (ok) {
+        ms[i] = best;
+        if (grp.timed) (*grp.timed)[i] = true;
+      }
       else if (verbose) log::warn("flyx: calibrating %s failed: %s", labels[i].c_str(), api->last_error());
     }
     if (verbose && !rounds.empty()) {

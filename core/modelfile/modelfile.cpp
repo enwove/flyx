@@ -134,6 +134,14 @@ std::string_view ModelFile::blob(const std::string& name) const {
   return it == c_.blobs.end() ? std::string_view() : it->second;
 }
 
+std::vector<std::string> ModelFile::mapped_paths() const {
+  std::vector<std::string> out;
+  for (const auto& m : maps_) out.push_back(m->path());
+  for (const auto& c : companions_)
+    for (const auto& m : c->maps) out.push_back(m->path());
+  return out;
+}
+
 uint64_t ModelFile::bytes() const {
   uint64_t n = 0;
   for (const auto& m : maps_) n += m->size();
