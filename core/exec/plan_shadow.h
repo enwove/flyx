@@ -40,6 +40,7 @@ struct PlanRecord {
   // The model's inputs (shape, rates, the loaded choice, the calibration, the machine): what replays the forecasts.
   plan::ChooserInputs inputs;
   uint64_t machine = 0;
+  flyx_plan_facts facts{};  // the backend's figures at the request's end (the switch clocks among them)
 };
 
 // The engine's chooser state, built at load.

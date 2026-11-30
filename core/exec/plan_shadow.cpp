@@ -303,6 +303,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
   r.incumbent = incumbent_;
   r.inputs = in_;
   r.machine = f.machine;
+  r.facts = f;
   r.ran = plan::candidate_name(candidates_[size_t(incumbent_)]);
   r.prompt_start = prompt_start;
   r.prompt_rows = prompt_rows;
@@ -437,6 +438,11 @@ std::string plan_record_json(const PlanRecord& r) {
                  {"loaded", {{"path", in.loaded_path}, {"rounds", in.loaded_rounds}, {"pass_rows", in.loaded_pass_rows},
                              {"gpu_order", in.loaded_gpu_order}, {"drafter", in.loaded_drafter}}},
                  {"calibration", plan::encode_calibration(in.calib)}};
+  const flyx_plan_facts& f = r.facts;
+  j["switch_clocks"] = {{"graph_captures", f.graph_captures},        {"capture_s", f.capture_seconds},
+                        {"pool_start_s", f.pool_start_seconds},      {"exchanges", f.exchanges},
+                        {"exchange_s", f.exchange_seconds},          {"redistributed_pages", f.redistributed_pages},
+                        {"redistribute_s", f.redistribute_seconds}};
   j["matched"] = list(r.matched);
   if (!r.at_start.empty()) j["at_start"] = list(r.at_start);
   return j.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
