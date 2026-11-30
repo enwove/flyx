@@ -3210,6 +3210,7 @@ const flyx_backend_api kApi = {
     replay_head,
     nullptr,  // prepare_strata_advice: it reads every position exactly, nothing to measure
     nullptr,  // request_boundary
+    nullptr,  // set_expert_residency: it maps no experts
 };
 
 }  // namespace

@@ -552,6 +552,11 @@ void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePie
 void replace_expert_view_page(DevicePieces& view, size_t page, unsigned long long handle);
 void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, size_t bi, uint8_t* scratch);
 void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t bi);
+// The page's backing moved to the device (to_device) or to pinned host memory, its bytes kept: a new piece at the other
+// location, the bytes copied into it, the page's own address remapped onto it and the old piece released.  The address
+// stays, so captured graphs stay valid.  Throws OutOfDeviceMemory where the device has no room for the piece.  Only
+// at quiescence (no round reads the page).
+void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device);
 // The CPU's reads of a host-located expert page (the hybrid cold experts' workers), beside the device's access; a
 // remap drops them.  False where the driver refuses.
 bool grant_host_reads(const DevicePieces& pieces, size_t page);
@@ -1503,6 +1508,7 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
+int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 void seq_free(flyx_seq* s);
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out);

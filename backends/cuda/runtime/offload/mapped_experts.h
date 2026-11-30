@@ -77,6 +77,10 @@ public:
               const std::array<const flyx_tensor_view*, 4>& views);
   void load_profile();
   void request_boundary(bool begin, cudaStream_t stream);
+  // The device keeps `experts` of every layer's experts, on average (each plane floor(experts x stride) bytes of
+  // pages, as the load sizes them): the coldest device pages move to host memory, the hottest host pages to the device,
+  // addresses kept.  1, refused, while a request is open; 0 moved, *out what it moved.
+  int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
   void note_rows(int rows);

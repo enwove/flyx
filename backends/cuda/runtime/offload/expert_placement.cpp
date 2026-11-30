@@ -95,6 +95,10 @@ void OffloadRuntime::request_boundary(bool begin, cudaStream_t stream) {
   }
 }
 
+int OffloadRuntime::set_expert_residency(flyx_bmodel* m, int experts, flyx_residency_cost* out) {
+  return mapped_ ? mapped_->set_resident(m, experts, out) : 1;
+}
+
 std::shared_lock<std::shared_mutex> OffloadRuntime::expert_reads() {
   return mapped_ ? mapped_->reading() : std::shared_lock<std::shared_mutex>();
 }

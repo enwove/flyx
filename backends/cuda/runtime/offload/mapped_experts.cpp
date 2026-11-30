@@ -558,6 +558,103 @@ void ExpertAddressSpace::promote(Placement mode) {
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
 }
 
+int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out) {
+  const auto started = std::chrono::steady_clock::now();
+  std::unique_lock pages(pages_mu_);
+  std::lock_guard lock(mutex_);
+  // Only at quiescence: an open request's rounds read the pages (request_boundary counts them).
+  if (requests_ != 0 || failed_ || !scratch_) return 1;
+  CK(cudaDeviceSynchronize());  // what idle sessions still have queued drains before a backing moves
+  struct Quiet {  // the CPU's workers leave the pages alone meanwhile (as promote's)
+    ExpertAddressSpace* space;
+    HybridPool* pool;
+    Quiet(ExpertAddressSpace* s, HybridPool* p) : space(s), pool(p) {
+      if (pool) pool->quiesce();
+    }
+    ~Quiet() {
+      if (!pool) return;
+      space->refresh_scale_copies();
+      pool->resume();
+    }
+  } quiet(this, hybrid_.get());
+  uint32_t moved = 0;
+  bool short_of_room = false;
+  try {
+    for (auto& plane : planes_) {
+      if (plane.hot.empty()) continue;  // a small plane in model memory: always resident
+      const size_t target = std::min(plane.hot.size(), size_mul(size_t(experts), plane.stride) / granule_);
+      const size_t have = size_t(std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)));
+      if (target == have) continue;
+      // A page's demand: its experts' scores by the bytes of them it holds (promote's).
+      std::vector<uint64_t> scores;
+      for (const auto& [pair, h] : histograms_)
+        if (plane.weight == pair.first || plane.weight == pair.second) {
+          scores.resize(h.order.id.size());
+          for (size_t slot = 0; slot < scores.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
+        }
+      std::vector<std::pair<double, size_t>> pages_by;  // (demand, page) of the side that moves
+      const bool shrink = target < have;
+      for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
+        if (bool(plane.hot[pg]) != shrink) continue;
+        const size_t start = pg * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
+        double demand = 0;
+        for (size_t offset = start; offset < end;) {
+          const size_t e = offset / plane.stride;
+          const size_t next = std::min(end, (e + 1) * plane.stride);
+          demand += double(scores[e]) * double(next - offset);
+          offset = next;
+        }
+        pages_by.emplace_back(demand, pg);
+      }
+      // Shrink: the coldest device pages leave; grow: the hottest host pages come.  Ties by page order.
+      std::sort(pages_by.begin(), pages_by.end(), [shrink](const auto& a, const auto& b) {
+        if (a.first != b.first) return shrink ? a.first < b.first : a.first > b.first;
+        return a.second < b.second;
+      });
+      const size_t n = shrink ? have - target : target - have;
+      for (size_t k = 0; k < n && k < pages_by.size(); ++k) {
+        const size_t pg = pages_by[k].second;
+        relocate_expert_page(plane.memory, pg, !shrink);
+        plane.hot[pg] = shrink ? 0 : 1;
+        if (shrink) {
+          model->bytes -= std::min(model->bytes, granule_);
+          model->pinned_bytes = size_add(model->pinned_bytes, granule_);
+        } else {
+          model->bytes = size_add(model->bytes, granule_);
+          model->pinned_bytes -= std::min(model->pinned_bytes, granule_);
+        }
+        if (hybrid_) {
+          // A page now host memory takes the CPU's reads again (a remap drops them); one now device memory none.
+          if (shrink && plane.host_reads && !grant_host_reads(plane.memory, pg)) plane.host_reads = false;
+          hybrid_->set_readable(plane.data, pg, shrink && plane.host_reads);
+        }
+        // The prompt aliases follow (promote's rule): a host page reads through the prompt slot, a device page itself.
+        for (auto* view : plane.views)
+          replace_expert_view_page(view->view, pg,
+                                   shrink ? view->slot->handles[view->first + pg] : plane.memory.handles[pg]);
+        ++moved;
+      }
+    }
+  } catch (const OutOfDeviceMemory&) {
+    short_of_room = true;  // refused before a page moved (relocate_expert_page's room check): the pages so far stand
+  } catch (...) {
+    failed_ = true;  // a backing half moved: the placement is no longer what the tables say
+    throw;
+  }
+  if (moved) {
+    for (auto& [pair, h] : histograms_) publish_residency(pair, h);
+    CK(cudaStreamSynchronize(nullptr));
+    select_gather();
+  }
+  out->pages = moved;
+  out->bytes = uint64_t(moved) * granule_;
+  out->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+  if (verbose_)
+    std::fprintf(stderr, "flyx-cuda: %u expert pages moved for %d resident experts a layer in %.1f ms\n", moved,
+                 experts, out->ms);
+  return short_of_room ? FLYX_ERR_OOM : 0;
+}
+
 std::shared_lock<std::shared_mutex> ExpertAddressSpace::reading() {
   std::shared_lock lock(pages_mu_);
   if (failed_) throw std::runtime_error("mapped expert placement failed");

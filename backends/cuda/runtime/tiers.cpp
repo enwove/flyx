@@ -326,6 +326,42 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
   check(v.set_access(bv, v.gran, &access, 1), "granting access to resident expert page");
 }
 
+void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device) {
+  const Vmm& v = vmm();
+  const CUdeviceptr at = CUdeviceptr(pieces.va + page * v.gran);
+  CUmemAllocationProp prop{};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location = to_device ? CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, v.device}
+                            : CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0};
+  if (to_device) device_room(v.gran, floor_of(v));
+  CUmemGenericAllocationHandle fresh{};
+  piece_check(v.create(&fresh, v.gran, &prop, 0), "allocating a relocated expert page", v.gran);
+  CUmemAccessDesc access{};
+  access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+  access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  // The page's bytes into the new piece through a temporary address, then the page's own address onto the piece.
+  CUdeviceptr tmp = 0;
+  if (v.reserve(&tmp, v.gran, v.gran, 0, 0) != CUDA_SUCCESS || v.map(tmp, v.gran, 0, fresh, 0) != CUDA_SUCCESS) {
+    if (tmp) v.address_free(tmp, v.gran);
+    v.release(fresh);
+    throw std::runtime_error("mapping a relocated expert page");
+  }
+  check(v.set_access(tmp, v.gran, &access, 1), "granting access to a relocated expert page");
+  copy_page_bytes(reinterpret_cast<void*>(tmp), reinterpret_cast<const void*>(at), v.gran, nullptr);
+  const cudaError_t copied = cudaStreamSynchronize(nullptr);
+  v.unmap(tmp, v.gran);
+  v.address_free(tmp, v.gran);
+  if (copied != cudaSuccess) {
+    v.release(fresh);
+    throw std::runtime_error(std::string("copying a relocated expert page: ") + cudaGetErrorString(copied));
+  }
+  check(v.unmap(at, v.gran), "unmapping an expert page to relocate");
+  v.release(CUmemGenericAllocationHandle(pieces.handles[page]));
+  pieces.handles[page] = fresh;
+  check(v.map(at, v.gran, 0, fresh, 0), "remapping a relocated expert page");
+  check(v.set_access(at, v.gran, &access, 1), "granting access to a relocated expert page");
+}
+
 bool grant_host_reads(const DevicePieces& pieces, size_t page) {
   const Vmm& v = vmm();
   CUmemAccessDesc access[2]{};

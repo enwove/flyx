@@ -1107,6 +1107,14 @@ typedef struct {
   int32_t cpu_experts;
 } flyx_load_estimate;
 
+/* ABI 61: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
+ * pages whose backing moved, and the milliseconds it took (copies, remaps and the residency's publication). */
+typedef struct {
+  uint64_t bytes;
+  uint32_t pages;
+  double ms;
+} flyx_residency_cost;
+
 /* Device memory as the backend sees it (0 = unknown, e.g. a CPU backend). */
 typedef struct {
   uint64_t weights;     /* taken by the model (weights, norms, tables) */
@@ -1423,6 +1431,12 @@ typedef struct flyx_backend_api {
   /* ABI 61: optional request lifetime notification. A successful begin is paired with an end after the
    * reply, including on cancellation or error. Concurrent requests can use different sequences. */
   int (*request_boundary)(flyx_seq* s, int32_t begin);
+  /* ABI 61: optional.  Change how many routed experts a layer keeps in device memory, on average, where the experts
+   * are mapped over host pages (the split changes no value): pages move between device and pinned host memory with
+   * their addresses kept, the coldest leaving and the hottest coming first, and memory() reports the device bytes
+   * after.  Only at quiescence: 1 (refused, nothing moved) while any request is open (request_boundary) or where the
+   * model maps no experts; 0 with *out filled; negative on error (the device's room: FLYX_ERR_OOM). */
+  int (*set_expert_residency)(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);
