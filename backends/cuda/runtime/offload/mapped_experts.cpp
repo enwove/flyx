@@ -825,8 +825,9 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   bool spin_first = false;
   const bool timed = share == -3 && !model->ddr.points.empty();
   if (timed) {
-    // CPU and GPU finish together at c/(c+g) of the cold bytes. The share controls only gate|up,
-    // so convert to a fraction of eligible bytes. Keep the least restrictive bound across layers.
+    // Balance cold bytes at c/(c+g). The joint GPU rate and CPU-alone rate bound the
+    // possible overlap: the CPU also reads while resident GPU work runs. Convert that
+    // upper bound to the handoff's gate|up fraction; measured rounds choose within it.
     const auto& points = model->ddr.points;
     const auto* point = &points.front();
     for (const auto& p : points) if (p.cpu_threads <= hybrid_->threads()) point = &p;
@@ -836,7 +837,7 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       if (gate <= 0) continue;
       const double fraction = gate / (gate + layer.down.payload + layer.down.scales);
       max_gate_fraction = std::max(max_gate_fraction, fraction);
-      max_share = std::max(max_share, point->cpu_read / (point->gpu_read + point->cpu_read) / fraction);
+      max_share = std::max(max_share, point->cpu_alone / (point->gpu_read + point->cpu_alone) / fraction);
     }
     ceiling = int(std::ceil(255 * std::min(1., max_share)));
     // At the initial share, estimate the GPU read rate with the corresponding fraction
