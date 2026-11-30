@@ -18,7 +18,8 @@
 //   float64 backend's tokens, teacher forced, with the same prefill passes
 //   (the rounding depends on a pass's rows); asked for by name
 //   (--activations nvfp4/bf16) in a file that says bf16 inputs, the same tokens.
-// * gpt-oss's thinking budget through the request path: its analysis closed and its final channel read.
+// * gpt-oss's thinking budget through the request path: its analysis closed, the model's own tokens after the
+//   close; what a spent budget refuses, as the tokenizer writes it, and a refusal held there in the model's reply.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -496,16 +497,23 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
 }
 
 // gpt-oss's thinking budget through the request path (core/exec/request.h: the prompt the template renders, the
-// budget's markers and the reply's parser from the format, harmony's), on the tiny gpt-oss with a template whose
-// generation prompt leaves an analysis message open (a random model opens none itself).  Under a budget of 6 the reply
-// is the reply without one for its first 6 tokens, then <|end|> and the final channel's header, then the model's own
-// tokens; its parser reads the 6 as thinking and what follows the header as the answer.  On the float64 backend the
-// tokens after the header are what the model writes after the prompt, the 6 and the header with no budget.  Prompt
-// lookup's rounds give plain decoding's reply under the budget.  The question is the first of a few whose reply
-// thinks past the budget without one and writes text after the header (the random model may end a message or the
-// reply anywhere).  A reply that ends its analysis itself, its own <|end|> as the budget runs out (a budget of its
-// analysis's length; sampled), is the reply with no budget, plain and looked up: the close its own, no header written
-// after it.
+// budget's markers, what a spent budget refuses and the reply's parser from the format, harmony's), on the tiny gpt-oss
+// with a template whose generation prompt leaves an analysis message open (a random model opens none itself).  Under a
+// budget of 6 the reply is the reply without one for its first 6 tokens, then <|end|>, then the model's own tokens,
+// nothing written for it; its parser reads the 6 as thinking.  On the float64 backend the tokens after <|end|> are what
+// the model writes after the prompt, the 6 and <|end|> with no budget.  Prompt lookup's rounds give plain decoding's
+// reply under the budget.  The question is the first of a few whose reply thinks past the budget without one and goes
+// on after the close, the spent budget refusing none of its tokens (the random model may end a message or the reply
+// anywhere).  What a spent budget refuses is harmony's rule, made at load, asked about the tokens a refusal may name
+// (the tiny tokenizer's: its words bytes but for two merges): the a that begins analysis and the c that begins
+// commentary (no tools offered), <|message|> and the < that would begin to spell it.  A refusal of harmony's own held
+// in the reply: replies sampled nearly uniformly, the seed the first whose reply, cut by the budget with nothing
+// refused, has a token after the cut that the rule refuses (in the header after the <|end|>, which ends only as the
+// final channel's: < and <|message|> refused until then); under the rule the reply to that token, then another token in
+// its place that the rule allows, the budget's refusal counted, prompt lookup's reply plain decoding's.  A reply that
+// ends its analysis itself, its own <|end|> as the budget runs out (a budget of its analysis's length; sampled), has
+// that close its own, nothing written for it; the budget is spent all the same, and the rule holds after the close: the
+// reply with no budget where the rule refuses none of what follows, else that reply up to the first token it refuses.
 void gpt_oss_thinking_budget(const std::string& dir, const std::string& backend) {
   constexpr int kBudget = 6, kAfter = 4, kLook = 48;
   Load harmony{.chat_template =
@@ -517,12 +525,15 @@ void gpt_oss_thinking_budget(const std::string& dir, const std::string& backend)
   auto plain = engine(path, backend, harmony), drafted = engine(path, backend, lookup);
   const Tokenizer& tok = plain->tokenizer();
   struct Reply {
-    std::vector<int32_t> prompt, tokens, close, answer;
+    std::vector<int32_t> prompt, tokens, close;
+    std::shared_ptr<const ThinkingBudget::Refusals> refusals;
     std::string reasoning, content;
+    int fixes = 0;  // tokens the budget refused
   };
-  // temperature above 0: sampled with that seed.
+  // temperature above 0: sampled with that seed; refusing false: the budget's close alone, nothing refused once it is
+  // spent.
   auto reply = [](Engine& e, const std::string& question, int budget, int n, float temperature = 0.f,
-                  uint64_t seed = 1) {
+                  uint64_t seed = 1, bool refusing = true) {
     Session s(&e);
     std::string err;
     Request rq;
@@ -539,6 +550,8 @@ void gpt_oss_thinking_budget(const std::string& dir, const std::string& backend)
         !prepare_request(e, s, rq, rc, &p, &err) || !p.parser)
       throw std::runtime_error("a chat request on the tiny gpt-oss: " + err);
     Reply r;
+    r.refusals = p.gen.thinking_refusals;
+    if (!refusing) p.gen.thinking_refusals = nullptr;
     auto take = [&](const std::vector<OutputEvent>& ev) {
       for (const auto& x : ev) {
         if (x.kind == OutputEvent::kReasoning) r.reasoning += x.text;
@@ -555,78 +568,133 @@ void gpt_oss_thinking_budget(const std::string& dir, const std::string& backend)
                  &res, &err) != 0)
       throw std::runtime_error("generate: " + err);
     take(p.parser->finish());
-    r.prompt = p.gen.prompt, r.close = p.gen.thinking_close, r.answer = p.gen.thinking_answer;
+    r.prompt = p.gen.prompt, r.close = p.gen.thinking_close, r.fixes = res.thinking_fixes;
     return r;
   };
-  const int32_t end = tok.added_id("<|end|>");
+  const int32_t end = tok.added_id("<|end|>"), message = tok.added_id("<|message|>");
   auto no_end = [&](const std::vector<int32_t>& t, size_t from, size_t to) {
     return t.size() >= to && std::find(t.begin() + std::ptrdiff_t(from), t.begin() + std::ptrdiff_t(to), end) ==
                                  t.begin() + std::ptrdiff_t(to);
   };
-  const Reply marks = reply(*plain, "Hi.", kBudget, 1);  // the markers the request takes
-  const size_t header = marks.close.size() + marks.answer.size();
-  check(marks.close == std::vector<int32_t>{end} && marks.answer.size() > 5,
-        "tiny gpt_oss: a request's budget closes with <|end|> and opens the final channel after it");
+  const Reply marks = reply(*plain, "Hi.", kBudget, 1);  // the markers and the rule the request takes
+  const std::vector<int32_t> a = tok.encode("a"), c = tok.encode("c"), less = tok.encode("<");
+  const auto& rule = marks.refusals;
+  auto asked = [&](const std::vector<int32_t>& t) {
+    return rule && t.size() == 1 && std::find(rule->asked.begin(), rule->asked.end(), t[0]) != rule->asked.end();
+  };
+  check(marks.close == std::vector<int32_t>{end} && rule && rule == plain->thinking_refusals(false) && asked(less) &&
+            asked({message}) && !asked(a) && !asked(c) && !asked(tok.encode("f")),
+        "tiny gpt_oss: a request's budget closes with <|end|>, and once spent holds the reply to harmony's rule (no "
+        "tools offered), asked one by one where it holds tokens free about <|message|> and <, as the tokenizer writes "
+        "them, not a letter");
+  if (!rule) return;
+  // Where the rule first refuses one of the reply's tokens after its close at `close` (none: npos), a stop token (the
+  // model file's) where the rule says the reply may not end there.
+  const std::vector<int32_t>& stops = plain->eos();
+  auto first_refused = [&](const std::vector<int32_t>& t, size_t close) {
+    std::string after;
+    for (size_t k = close + 1; k < t.size(); ++k) {
+      const bool stop = std::find(stops.begin(), stops.end(), t[k]) != stops.end();
+      if (stop ? !rule->rule.may_stop(after) : rule->rule.refuses(after, rule->text(t[k]))) return k;
+      rule->rule.follow(&after, rule->text(t[k]));
+    }
+    return std::string::npos;
+  };
+  const int capped_n = kBudget + 1 + kAfter;  // the thinking, <|end|>, and the model's own tokens after it
   std::string question;
   Reply unbudgeted, capped;
   for (const char* q : {"Name the third planet.", "Count to five, slowly.", "What is two and two?",
                         "Say hello in French.", "Which is larger, 7 or 9?", "Spell the word cat."}) {
     unbudgeted = reply(*plain, q, -1, kBudget + 2);
     if (!no_end(unbudgeted.tokens, 0, kBudget + 1)) continue;  // it ends its analysis (or the reply) itself in time
-    capped = reply(*plain, q, kBudget, int(kBudget + header) + kAfter);
-    if (!no_end(capped.tokens, kBudget + header, kBudget + header + 1)) continue;  // no text after the header
+    capped = reply(*plain, q, kBudget, capped_n);
+    if (capped.tokens.size() < size_t(capped_n) || capped.fixes != 1) continue;  // ends soon, or the rule refuses
     question = q;
     break;
   }
-  check(!question.empty(), "tiny gpt_oss: a question whose reply thinks past the budget and answers after the header");
+  check(!question.empty(), "tiny gpt_oss: a question whose reply thinks past the budget and goes on after the close, "
+                           "nothing refused");
   if (question.empty()) return;
   const std::vector<int32_t> thought(capped.tokens.begin(), capped.tokens.begin() + kBudget);
-  std::vector<int32_t> forced = marks.close;
-  forced.insert(forced.end(), marks.answer.begin(), marks.answer.end());
-  const std::vector<int32_t> after(capped.tokens.begin() + std::ptrdiff_t(kBudget + header), capped.tokens.end());
-  const size_t own = size_t(std::find(after.begin(), after.end(), end) - after.begin());  // the final message's
-  check(std::equal(thought.begin(), thought.end(), unbudgeted.tokens.begin()) &&
-            std::equal(forced.begin(), forced.end(), capped.tokens.begin() + kBudget),
-        "tiny gpt_oss, budget 6 (\"" + question + "\"): the unbudgeted reply's first 6 tokens, then <|end|> and the "
-        "final channel's header (" + std::to_string(header) + " tokens)");
-  check(capped.reasoning == tok.decode(thought) &&
-            capped.content == tok.decode(std::vector<int32_t>(after.begin(), after.begin() + std::ptrdiff_t(own))) &&
-            !capped.content.empty(),
-        "  its parser reads the 6 as thinking and the final channel's text as the answer (\"" + capped.content + "\")");
+  const std::vector<int32_t> after(capped.tokens.begin() + kBudget + 1, capped.tokens.end());
+  check(std::equal(thought.begin(), thought.end(), unbudgeted.tokens.begin()) && capped.tokens[kBudget] == end,
+        "tiny gpt_oss, budget 6 (\"" + question + "\"): the unbudgeted reply's first 6 tokens, then <|end|>");
+  check(capped.reasoning == tok.decode(thought), "  its parser reads the 6 as thinking (\"" + capped.reasoning + "\")");
   if (backend == "cpu_ref") {
     std::vector<int32_t> head = capped.prompt;
-    head.insert(head.end(), capped.tokens.begin(), capped.tokens.begin() + std::ptrdiff_t(kBudget + header));
+    head.insert(head.end(), capped.tokens.begin(), capped.tokens.begin() + kBudget + 1);
     check(tokens_of(*plain, head, int(after.size())) == after,
-          "  after the header, the model's own tokens: what it writes there with no budget");
+          "  after <|end|>, the model's own tokens: what it writes there with no budget, nothing written for it");
   }
-  check(reply(*drafted, question, kBudget, int(kBudget + header) + kAfter).tokens == capped.tokens,
+  check(reply(*drafted, question, kBudget, capped_n).tokens == capped.tokens,
         "  prompt lookup's rounds under the budget give plain decoding's reply");
+
+  // A refusal of harmony's own: the first seed whose sampled reply, cut at the budget with nothing refused, has after
+  // its <|end|> a token the rule refuses.
+  constexpr float kHot = 8.f;
+  uint64_t seed = 0;
+  size_t at = std::string::npos;
+  Reply free;
+  for (uint64_t s = 1; s <= 128 && at == std::string::npos; ++s) {
+    free = reply(*plain, question, kBudget, kLook, kHot, s, false);
+    if (free.tokens.size() <= size_t(kBudget) || free.tokens[kBudget] != end || !no_end(free.tokens, 0, kBudget))
+      continue;  // the model ends its analysis (or the reply) itself before the budget does
+    at = first_refused(free.tokens, kBudget), seed = s;
+  }
+  check(at != std::string::npos, "tiny gpt_oss, sampled: a seed whose reply has, after the budget's <|end|>, a token "
+                                 "harmony's rule refuses");
+  if (at != std::string::npos) {
+    const Reply held = reply(*plain, question, kBudget, kLook, kHot, seed),
+                held_looked = reply(*drafted, question, kBudget, kLook, kHot, seed);
+    std::string after_close;
+    for (size_t k = kBudget + 1; k < at; ++k) rule->rule.follow(&after_close, rule->text(held.tokens[k]));
+    check(held.tokens.size() > at &&
+              std::equal(free.tokens.begin(), free.tokens.begin() + long(at), held.tokens.begin()) &&
+              held.tokens[at] != free.tokens[at] && !rule->rule.refuses(after_close, rule->text(held.tokens[at])) &&
+              held.fixes > free.fixes,
+          "  seed " + std::to_string(seed) + ": under the rule, the reply to its token " + std::to_string(at) + " (\"" +
+              std::string(rule->text(free.tokens[at])) + "\", refused), then \"" +
+              (held.tokens.size() > at ? std::string(rule->text(held.tokens[at])) : std::string()) +
+              "\" in its place, which the rule allows (" + std::to_string(held.fixes) + " refused by the budget, " +
+              std::to_string(free.fixes) + " without the rule)");
+    check(held_looked.tokens == held.tokens, "    prompt lookup's rounds give plain decoding's reply");
+  }
 
   // The model's own <|end|> as the budget runs out, under a budget of its analysis's length: replies sampled nearly
   // uniformly (the random model's greedy ones seldom write <|end|>), the seed the first of a few dozen whose reply with
   // no budget ends its analysis itself, about once in a vocabulary of 512 tokens.  The seed, not the question, is
   // what varies: the noise is keyed on the seed, the position and the token, so that at one seed nearly uniform
   // replies to different questions are nearly one reply.
-  constexpr float kHot = 8.f;
   int analysis = -1;
-  uint64_t seed = 0;
+  seed = 0;
   for (uint64_t s = 1; s <= 128 && analysis < 0; ++s) {
     const std::vector<int32_t> t = reply(*plain, question, -1, kLook, kHot, s).tokens;
-    const auto at = std::find(t.begin(), t.end(), end);
-    if (at != t.end() && at != t.begin()) analysis = int(at - t.begin()), seed = s;
+    const auto end_at = std::find(t.begin(), t.end(), end);
+    if (end_at != t.end() && end_at != t.begin()) analysis = int(end_at - t.begin()), seed = s;
   }
   check(analysis > 0, "tiny gpt_oss, sampled: a seed whose reply ends its analysis itself within " +
                           std::to_string(kLook) + " tokens");
   if (analysis < 0) return;
-  const int n = analysis + int(header) + kAfter + 1;
+  const int n = analysis + 1 + kAfter + 1;
   const Reply natural = reply(*plain, question, -1, n, kHot, seed),
               at_end = reply(*plain, question, analysis, n, kHot, seed),
               looked = reply(*drafted, question, analysis, n, kHot, seed);
-  check(at_end.tokens == natural.tokens && at_end.reasoning == natural.reasoning && at_end.content == natural.content,
+  const size_t refused = first_refused(natural.tokens, size_t(analysis));
+  const size_t same = refused == std::string::npos ? natural.tokens.size() : refused;
+  check(at_end.tokens.size() > size_t(analysis) &&
+            std::equal(natural.tokens.begin(), natural.tokens.begin() + long(same), at_end.tokens.begin()) &&
+            (refused == std::string::npos ? at_end.tokens == natural.tokens && at_end.fixes == 0 &&
+                                                at_end.reasoning == natural.reasoning &&
+                                                at_end.content == natural.content
+                                          : at_end.tokens[refused] != natural.tokens[refused] && at_end.fixes >= 1),
         "tiny gpt_oss, sampled (seed " + std::to_string(seed) + "), budget " + std::to_string(analysis) + ": its "
-        "analysis that long, its own <|end|> the close, the reply with no budget, no header written (" +
-        std::to_string(at_end.tokens.size()) + " tokens)");
-  check(looked.tokens == natural.tokens, "  prompt lookup's rounds give it too");
+        "analysis that long, its own <|end|> the close, nothing written for it; the budget spent, " +
+            (refused == std::string::npos ? std::string("the rule refusing none of what follows: the reply with no "
+                                                        "budget")
+                                          : "the reply with no budget up to its token " + std::to_string(refused) +
+                                                ", which the rule refuses") +
+            " (" + std::to_string(at_end.tokens.size()) + " tokens)");
+  check(looked.tokens == at_end.tokens, "  prompt lookup's rounds give it too");
 }
 
 // The MTP layer in a file of its own (EngineOptions::drafter_files; unsloth ships the 27B's so): the quantized tiny

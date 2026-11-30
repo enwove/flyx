@@ -114,11 +114,15 @@ class Chat : public interfaces::Chat {
     return tags;
   }
 
-  bool thinking_markers(std::string* open, std::string* close, std::string* answer) const override {
+  bool thinking_markers(std::string* open, std::string* close) const override {
     if (inkling2_) return *open = "<|content_thinking|>", *close = "<|end_message|>", true;
-    if (harmony_) return harmony_thinking_markers(open, close, answer), true;
+    if (harmony_) return harmony_thinking_markers(open, close), true;
     if (!syntax_.thinking) return false;
     return *open = "<think>", *close = "</think>", true;
+  }
+
+  const interfaces::SpentBudget* spent_budget(bool calls) const override {
+    return harmony_ ? harmony_spent_budget(calls) : nullptr;
   }
 
   // Inkling-2's template has no enable_thinking: it writes a thinking effort, 0.9 unless told (reasoning_effort),

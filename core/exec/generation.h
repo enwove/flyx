@@ -87,12 +87,14 @@ struct GenerateRequest {
   // the checked path must reproduce exactly.
   bool grammar_reference = false;
   // The most tokens the reply thinks (Anthropic's thinking.budget_tokens; -1: no limit): its thinking sections, the
-  // format's markers as tokens (thinking_open, thinking_close: prepare_request), are closed once it is spent, the
-  // start of the answer written after where the format has one (thinking_answer) (core/exec/thinking_budget.h);
-  // thinking_inside: the prompt leaves a section open.  At least 1 (0 is refused): the first token, which the prompt's
-  // last pass chooses, is never the budget's to refuse.
+  // format's markers as tokens (thinking_open, thinking_close: prepare_request), are closed once it is spent, and from
+  // then on what thinking_refusals refuses is refused (harmony's: what would not make the reply its final message or a
+  // tool call; Engine::thinking_refusals), the stop tokens too where it says the reply may not end yet
+  // (core/exec/thinking_budget.h); thinking_inside: the prompt leaves a section open.  At least 1 (0 is refused): the
+  // first token, which the prompt's last pass chooses, is never the budget's to refuse.
   int thinking_budget = -1;
-  std::vector<int32_t> thinking_open, thinking_close, thinking_answer;
+  std::vector<int32_t> thinking_open, thinking_close;
+  std::shared_ptr<const ThinkingBudget::Refusals> thinking_refusals;
   bool thinking_inside = false;
   // A prompt position whose checkpoint is kept through later requests (-1:
   // none): the end of the latest user message.  A new question makes the
@@ -133,9 +135,10 @@ struct GenerateResult {
   std::string plan_note;
   std::string parked;                     // checkpoints kept when this request displaced a conversation
   int grammar_fixes = 0;                  // tokens the grammar rejected and that were chosen again
-  // Tokens the thinking budget refused (the model's choice where only its closing marker's next token, or the
-  // answer's start after its close, may come) and that were chosen again under its mask.  The budget's marker tokens
-  // chosen under the mask from the start are not among them.
+  // Tokens the thinking budget refused (the model's choice where only its closing marker's next token may come, or a
+  // choice it refuses once it is spent: harmony's, a header's channel other than final's or a call's, a header that
+  // would end where it begins neither, the reply's end before either) and that were chosen again under its mask.  The
+  // budget's marker tokens chosen under the mask from the start are not among them.
   int thinking_fixes = 0;
   int lookup_rounds = 0;                  // rounds whose drafts were looked up in the sequence
   int lookup_accepted = 0;                // their drafts accepted
@@ -255,7 +258,8 @@ class Generation {
   bool constrained() const { return (req_.grammar || thinking_.active()) && !grammar_over_; }
   // mask_: the tokens the grammar allows, and of them only the one the thinking budget forces where it writes that
   // token whatever the model would choose (ThinkingBudget::imposed), or where the token is chosen again (again: the
-  // model's choice refused; where the budget is just spent, the close's next token then comes in its place).
+  // model's choice refused; where the budget is just spent, the close's next token then comes in its place, and where
+  // it refuses a choice, every token but those it refuses there).
   void fill_mask(bool again);
   // Counts and shows a result's tokens up to a stop; false when the reply has ended.
   bool deliver(const flyx_round_result& r);

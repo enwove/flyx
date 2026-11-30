@@ -1865,6 +1865,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (!opt_.chat_template.empty()) return *err = chat_err, false;
     if (opt_.verbose) log::warn("flyx: no chat: %s", chat_err.c_str());
   }
+  // What a spent thinking budget refuses, as the tokenizer has it: the vocabulary read once, here, so that preparing a
+  // request (on the scheduler's thread) reads none of it.
+  for (bool calls : {false, true}) {
+    const interfaces::SpentBudget* rule = chat_.spent_budget(calls);
+    thinking_refusals_[calls ? 1 : 0] =
+        rule ? std::make_shared<const ThinkingBudget::Refusals>(
+                   *rule, tok_.n_tokens(), [&tok = tok_](int32_t id) -> std::string_view { return tok.token_bytes(id); })
+             : nullptr;
+  }
   t[2] = os::now_ms();
   // The device first: the inputs NVFP4 weights take depend on it.
   if (!load_backend(err)) return false;
