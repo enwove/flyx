@@ -13,7 +13,9 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <set>
 
@@ -26,6 +28,17 @@ Norm head_norm(WeightLoader& L, const flyx_norm& n) { return n.w < 0 ? Norm{} : 
 
 void expect(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error(what);
+}
+
+// Cold experts on the CPU compute with its own arithmetic, so the tokens depend on the split (mapped experts give
+// every split the same): the load says so whatever -v, once a process for each reason (an elastic load opens again).
+void say_cpu_path(const std::string& why) {
+  static std::mutex mu;
+  static std::set<std::string> said;
+  std::lock_guard<std::mutex> lock(mu);
+  if (!said.insert(why).second) return;
+  std::fprintf(stderr, "flyx-cuda: cold experts on the CPU path, its arithmetic: the tokens depend on the split (%s)\n",
+               why.empty() ? "mapped expert pages unavailable" : why.c_str());
 }
 
 // The state indices of the description -> this backend's tables.
@@ -1278,6 +1291,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     is_draft[size_t(i)] = is_mtp[size_t(i)] || is_dflash[size_t(i)] || is_dspark[size_t(i)];
 
   auto offload = plan_offload(d, m->opt);
+  if (offload.cold.pairs) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
   std::unique_ptr<WeightLoader> streaming;

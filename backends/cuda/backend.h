@@ -574,6 +574,11 @@ bool grant_host_reads(const DevicePieces& pieces, size_t page);
 // granularity is larger or there is no VMM (one allocation instead).
 bool vmm_supported();
 bool expert_pages_supported();
+// Why expert pages are not supported here (empty where they are): the driver's VMM missing, turned off in this process
+// by a refusal of device pieces, or host-backed pages refused.
+std::string expert_pages_refusal();
+// Tests: VMM as a refusal of device pieces leaves it for the process (on), and back (off).
+void vmm_fallback_for_test(bool on);
 size_t pieces_floor();
 // Minimum VRAM reserve floor the backend requires for its device allocations (Windows WDDM: pieces_floor(); 0 elsewhere).
 uint64_t device_reserve_floor();

@@ -825,10 +825,34 @@ void route_budget_and_ticket() {
     const auto tight = plan_offload(desc, options);
     require(!tight.direct && tight.pinned_bytes <= (uint64_t(options.pinned_host_mb) << 20),
             "mapped experts past the pinned budget take the CPU path within it");
+    require(tight.cpu_why.find("pinned host memory budget") != std::string::npos,
+            ("the CPU path past the pinned budget says so: " + tight.cpu_why).c_str());
     options.pinned_host_mb = int((mapped.pinned_bytes >> 20) + 1);
     require(plan_offload(desc, options).direct, "a pinned budget that holds the host pages keeps the mapped path");
     options.pinned_host_mb = -1;
   }
+  // No expert resident stays mapped: every page in host memory, read by the GPU's kernels (every split the same
+  // tokens).  The CPU path, whose arithmetic makes the tokens depend on the split, is expert_direct=0's, or where the
+  // driver maps no pages (VMM off for the process), and the plan says why.
+  options.gpu_experts = 0;
+  if (expert_pages_supported()) {
+    const auto none = plan_offload(desc, options);
+    require(none.direct && !none.cold.pairs && none.cpu_why.empty() && !none.resident_expert_bytes,
+            "no expert resident stays on mapped pages");
+    vmm_fallback_for_test(true);
+    const auto no_vmm = plan_offload(desc, options);
+    vmm_fallback_for_test(false);
+    require(!no_vmm.direct && no_vmm.cold.pairs && no_vmm.cpu_why.find("virtual memory management is off") !=
+                                                      std::string::npos,
+            ("where VMM is off the CPU path takes them, saying why: " + no_vmm.cpu_why).c_str());
+    require(expert_pages_supported(), "VMM back for the rest of the tests");
+  }
+  options.expert_direct = false;
+  const auto asked = plan_offload(desc, options);
+  require(!asked.direct && asked.cold.pairs && asked.cpu_why == "expert_direct=0 asks for it",
+          ("expert_direct=0 takes the CPU path: " + asked.cpu_why).c_str());
+  options.expert_direct = true;
+  options.gpu_experts = experts / 2;
   require(pinned_left(16ull << 30, 0) == (16ull << 30) - (1ull << 30), "pinned budget: a sixteenth reserved");
   require(pinned_left(4ull << 30, 1ull << 30) == (3ull << 30) - (512ull << 20), "pinned budget: at least 512 MiB");
   require(pinned_left(4ull << 30, 4ull << 30) == 0 && pinned_left(1ull << 30, UINT64_MAX) == 0,

@@ -413,6 +413,16 @@ bool expert_pages_supported() {
   return supported && vmm_supported();
 }
 
+void vmm_fallback_for_test(bool on) { g_vmm_fallback.store(on, std::memory_order_relaxed); }
+
+std::string expert_pages_refusal() {
+  if (expert_pages_supported()) return {};
+  if (const Vmm& v = vmm(); !v.missing.empty()) return v.missing + " (no virtual memory management)";
+  if (g_vmm_fallback.load(std::memory_order_relaxed))
+    return "the driver refused device memory in pieces earlier in this process, so virtual memory management is off";
+  return "the driver refused a host-backed page of experts";
+}
+
 void* device_alias(size_t bytes, DevicePieces* out) {
   const Vmm& v = vmm();
   if (!vmm_supported() || bytes == 0) return nullptr;

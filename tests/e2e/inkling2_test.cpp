@@ -1733,6 +1733,27 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     auto full = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = options});
     want = fresh_gen(*full, prompt, 12);
   }
+  {  // no expert resident stays mapped (every page in host memory, the same kernels): full residency's tokens, as at
+     // one; expert_direct=0 asks for the CPU path, whose arithmetic the estimate says the split changes.
+    for (int n : {0, 1}) {
+      const std::string split = options + ",gpu_experts=" + std::to_string(n);
+      auto none = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = split});
+      flyx_load_estimate est{};
+      flyx_open_options oo{};
+      oo.options = split.c_str();
+      const int rc = none->api()->estimate_load(&none->model().desc(), &oo, 8ull << 30, 16ull << 30, &est);
+      check(rc == 0 && est.cpu_experts == 0 && fresh_gen(*none, prompt, 12) == want,
+            std::to_string(n) + " of 8 experts resident: mapped, full residency's tokens");
+    }
+    const std::string cpu = options + ",gpu_experts=0,expert_direct=0";
+    auto none = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = cpu});
+    flyx_load_estimate est{};
+    flyx_open_options oo{};
+    oo.options = cpu.c_str();
+    const int rc = none->api()->estimate_load(&none->model().desc(), &oo, 8ull << 30, 16ull << 30, &est);
+    check(rc == 0 && est.cpu_experts != 0 && fresh_gen(*none, prompt, 12).size() == 12,
+          "expert_direct=0 at 0 resident: the CPU path, which still runs");
+  }
   auto e = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = options + ",gpu_experts=4"});
   const auto* api = e->api();
   if (!api->set_expert_residency) {

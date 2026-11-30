@@ -2,8 +2,10 @@
 #include "backends/cuda/runtime/offload/offload_plan.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <map>
 #include <set>
+#include <string>
 
 namespace flyx::cuda {
 
@@ -224,13 +226,30 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
 }
 OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options) {
   auto plan = make_plan(desc, options);
+  // Cold experts on the CPU: expert_direct=0 asks for it, else what keeps them off mapped pages (said at load).
+  auto said = [&](OffloadPlan& p, std::string why) {
+    if (p.cold.pairs) p.cpu_why = std::move(why);
+  };
+  if (!options.expert_direct) said(plan, "expert_direct=0 asks for it");
+  else if (!plan.direct) said(plan, expert_pages_refusal());
   if (!plan.direct && !plan.pinned_bytes) return plan;
   const auto budget = query_pinned_budget(options);
-  if (plan.direct && (!plan.pinned_bytes || plan.pinned_bytes > budget || !plan.resident_expert_bytes ||
-                      plan.largest_plane < vmm_granularity())) {
+  // No expert resident (gpu_experts=0) stays mapped: every page in host memory, read by the GPU's kernels, the same
+  // tokens as any split.  The CPU path's arithmetic makes the tokens depend on the split, so only a mapping that cannot
+  // be made takes it: host pages past the pinned budget, or planes under the driver's mapping granularity.
+  if (plan.direct && (!plan.pinned_bytes || plan.pinned_bytes > budget || plan.largest_plane < vmm_granularity())) {
+    char why[192];
+    if (plan.pinned_bytes > budget)
+      std::snprintf(why, sizeof why, "the experts' host pages (%.2f GiB) exceed the pinned host memory budget (%.2f GiB)",
+                    double(plan.pinned_bytes) / (1 << 30), double(budget) / (1 << 30));
+    else
+      std::snprintf(why, sizeof why,
+                    "the experts' planes (the largest %.2f MiB) are smaller than the driver's %.0f MiB mapping granularity",
+                    double(plan.largest_plane) / (1 << 20), double(vmm_granularity()) / (1 << 20));
     auto cpu = options;
     cpu.expert_direct = false;
     plan = make_plan(desc, cpu);
+    said(plan, why);
   }
   plan.fit_pinned(budget);
   return plan;
