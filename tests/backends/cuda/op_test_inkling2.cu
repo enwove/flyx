@@ -1068,6 +1068,18 @@ void test_inkling2_rel_attn() {
     Vec got_o = down(d_out, size_t(c.rows) * q_dim);
     const bool is_flash = c.rows > FLYX_MAX_ROWS;
     expect(std::string("rel_attn ") + c.name, got_o, want_o, is_flash ? (c.fp8 ? 3e-3 : 2e-3) : (c.fp8 ? 5e-4 : 3e-5));
+    if (is_flash) {  // option attn_heavy_first: the blocks of rows in the reverse order, the same bits
+      KernelOptions heavy = opts(TL);
+      heavy.attn_heavy_first = true;
+      Launch Lh = TL;
+      Lh.opt = &heavy;
+      float* d_oh = dev<float>(size_t(c.rows) * q_dim);
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_oh, q_dim, d_part, splits, Lh);
+      expect_bits(std::string("rel_attn attn_heavy_first == in order ") + c.name, down(d_oh, size_t(c.rows) * q_dim),
+                  got_o);
+      cudaFree(d_oh);
+    }
 
     Q8Rows fused_q8;
     if (c.rows <= FLYX_MAX_ROWS) {
