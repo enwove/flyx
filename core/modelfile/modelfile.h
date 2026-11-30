@@ -82,6 +82,10 @@ class ModelFile {
 
   CompanionRole companion_role(int i) const { return companions_.at(size_t(i))->role; }
   const Contents& companion(int i) const { return companions_.at(size_t(i))->c; }
+  // What the reader read of this file (flyx pack writes it out again).
+  const Contents& contents() const { return c_; }
+  // The companions the file itself holds (a .flyx file packed from a GGUF, its "bundled" files): the first ones.
+  int bundled() const { return bundled_; }
 
  private:
   std::vector<std::unique_ptr<os::MappedFile>> maps_;  // one file, or a split GGUF's shards
@@ -92,6 +96,7 @@ class ModelFile {
     Contents c;
   };
   std::vector<std::unique_ptr<Companion>> companions_;
+  int bundled_ = 0;
 };
 
 // Lightweight header metadata peeked from a GGUF file without mapping the whole file.
@@ -105,6 +110,9 @@ struct GgufPeek {
   std::vector<std::string> base_models;
 };
 std::string gguf_header_path(const std::string& path);  // shard 1 for a split GGUF
+// The files a GGUF read in `parts` parts (its header's source.shards; 1 for a single file, whatever its name says)
+// is read from, in order: as read_gguf opens them.
+std::vector<std::string> gguf_part_paths(const std::string& path, int parts);
 GgufPeek gguf_peek(const std::string& path, const PathAllowFn& allow_path = {});
 // A bounded prefix supplied by a Hub range request. An incomplete metadata table leaves valid false.
 GgufPeek gguf_peek_prefix(std::string prefix);
@@ -117,6 +125,17 @@ struct ModelOrigin {
   std::vector<std::string> base_models;
 };
 ModelOrigin model_origin(const std::string& path, const PathAllowFn& allow_path = {});
+
+// What a .flyx file packed from a GGUF holds (flyx pack), read from its header alone: its drafters ("mtp" for the
+// model's own MTP layer, then each bundled drafter's kind: "mtp", "dflash2", "dspark", "dspine", ...; "" when its
+// header does not say) and whether it bundles a projector.  `packed` false (and nothing else) for any other file,
+// and for a header of the wrong shape.
+struct PackedPeek {
+  bool packed = false;
+  std::vector<std::string> drafters;
+  bool projector = false;
+};
+PackedPeek packed_peek(const std::string& path, const PathAllowFn& allow_path = {});
 
 // The block drafter a config.json's architectures name, by one table (core/modelfile/drafter_dir.cpp): "dflash2",
 // "dflash", "dspark", "dspine"; "" for none.

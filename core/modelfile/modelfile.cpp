@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/modelfile/modelfile.h"
 
+#include <algorithm>
 #include <cstdint>
 
 #include "core/modelfile/readers.h"
@@ -10,7 +11,8 @@ namespace flyx {
 namespace {
 
 bool read(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string& path, ModelFile::Contents* c,
-          std::string* err, bool need_tokenizer, const PathAllowFn& allow_path) {
+          std::string* err, bool need_tokenizer, const PathAllowFn& allow_path,
+          std::vector<modelfile::Bundled>* bundled = nullptr) {
   if (allow_path && !allow_path(path))
     return *err = path + ": path is not allowed by remote path policy", false;
   maps->clear();
@@ -19,7 +21,7 @@ bool read(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string&
   if (!first->open(path, err)) return false;
   *c = {};
   if (modelfile::is_flyx(first->data(), first->size()))
-    return modelfile::read_flyx(first->data(), first->size(), path, c, err);
+    return modelfile::read_flyx(*first, path, c, err, bundled);
   if (modelfile::is_gguf(first->data(), first->size()))
     return modelfile::read_gguf(maps, path, c, err, need_tokenizer, allow_path);
   *err = path + ": not a model file this build reads (.flyx or .gguf)";
@@ -50,12 +52,22 @@ bool holds_drafter_alone(const std::string& path, const PathAllowFn& allow_path)
 bool ModelFile::open(const std::string& path, std::string* err, const PathAllowFn& allow_path) {
   companions_.clear();
   maps_.clear();
+  bundled_ = 0;
   if (allow_path && !allow_path(path))
     return *err = path + ": path is not allowed by remote path policy", false;
   if (holds_drafter_alone(path, allow_path))
     return *err = path + " holds a drafter alone, not a model: give it beside the model (--drafter-file)", false;
-  if (!read(&maps_, path, &c_, err, /*need_tokenizer=*/true, allow_path)) return false;
+  std::vector<modelfile::Bundled> bundled;
+  if (!read(&maps_, path, &c_, err, /*need_tokenizer=*/true, allow_path, &bundled)) return false;
   if (c_.header.is_object()) c_.header.erase("companions");  // add() lists them; what a file put there is not one
+  for (auto& b : bundled) {  // in this file's mapping: the companions own no mapping of their own
+    auto more = std::make_unique<Companion>();
+    more->role = b.role;
+    more->c = std::move(b.c);
+    c_.header["companions"].push_back(more->c.header);
+    companions_.push_back(std::move(more));
+  }
+  bundled_ = int(companions_.size());
   return true;
 }
 
@@ -81,6 +93,11 @@ bool ModelFile::add(const std::string& path, std::string* err, const PathAllowFn
   if (role == CompanionRole::Lora && !lora) return *err = path + ": not a LoRA adapter", false;
   if (lora && (role == CompanionRole::Drafter || role == CompanionRole::Projector))
     return *err = path + ": LoRA adapter requires --lora", false;
+  // A vision projector (mmproj: every architecture's is a "clip" GGUF) only as one, never as a drafter: the models find
+  // a projector by what it holds, so a file in the other's place would open and be packed under the wrong role.
+  const bool projector = more->c.header.is_object() && more->c.header.value("arch", "") == "clip";
+  if (role == CompanionRole::Drafter && projector) return *err = path + ": a vision projector, not a drafter", false;
+  if (role == CompanionRole::Projector && !projector) return *err = path + ": not a vision projector", false;
   more->role = lora ? CompanionRole::Lora : role;
   c_.header["companions"].push_back(more->c.header);
   companions_.push_back(std::move(more));
@@ -154,6 +171,63 @@ int ModelFile::max_new_tokens() const {
   if (it == g.end() || !it->is_number_integer()) return 0;
   const int64_t n = it->get<int64_t>();
   return n > 0 && n <= INT32_MAX ? static_cast<int>(n) : 0;
+}
+
+PackedPeek packed_peek(const std::string& path, const PathAllowFn& allow_path) {
+  PackedPeek out;
+  if (allow_path && !allow_path(path)) return out;
+  nlohmann::json h;
+  if (!modelfile::peek_flyx_header(path, &h) || !h.contains("gguf") || !h["gguf"].is_object()) return out;
+  // A packed file's header requires the "gguf" part (format 2, read_flyx): a "gguf" key alone makes none.
+  const auto requires_ = h.find("requires");
+  if (requires_ == h.end() || !requires_->is_array() ||
+      std::find(requires_->begin(), requires_->end(), nlohmann::json("gguf")) == requires_->end())
+    return out;
+  // A string or object field of a header object, empty when it is absent or of another type.
+  auto str = [](const nlohmann::json& o, const char* k) {
+    const auto it = o.find(k);
+    return it != o.end() && it->is_string() ? it->get<std::string>() : std::string();
+  };
+  auto obj = [](const nlohmann::json& o, const char* k) -> const nlohmann::json& {
+    static const nlohmann::json none = nlohmann::json::object();
+    const auto it = o.find(k);
+    return it != o.end() && it->is_object() ? *it : none;
+  };
+  // A GGUF header's MTP layers (<arch>.nextn_predict_layers), 0 when it says none.
+  auto mtp_layers = [&](const nlohmann::json& one) {
+    const auto& g = obj(one, "gguf");
+    const auto it = g.find(str(one, "arch") + ".nextn_predict_layers");
+    return it != g.end() && it->is_number_integer() ? it->get<int64_t>() : 0;
+  };
+  out.packed = true;
+  if (mtp_layers(h) > 0) out.drafters.push_back("mtp");
+  const auto bundled = h.find("bundled");
+  if (bundled == h.end() || !bundled->is_array()) return out;
+  for (const auto& b : *bundled) {
+    if (!b.is_object()) continue;
+    const std::string role = str(b, "role");
+    out.projector = out.projector || role == "projector";
+    if (role != "drafter") continue;
+    const auto& bh = obj(b, "header");
+    std::string kind;
+    if (str(bh, "arch") == "dflash") {  // llama.cpp's: a Markov head is DSpark's
+      const auto& g = obj(bh, "gguf");
+      const auto markov = g.find("dflash.has_markov_context");
+      kind = markov != g.end() && markov->is_boolean() && markov->get<bool>() ? "dspark" : "dflash2";
+    } else if (mtp_layers(bh) > 0) {
+      kind = "mtp";
+    } else if (!obj(bh, "draft").empty()) {
+      kind = str(obj(bh, "draft"), "kind");
+    } else if (const auto& dc = obj(b, "directory_config");
+               dc.contains("architectures") && dc["architectures"].is_array()) {
+      std::vector<std::string> names;
+      for (const auto& a : dc["architectures"])
+        if (a.is_string()) names.push_back(a.get<std::string>());
+      kind = drafter_kind_of(names);
+    }
+    out.drafters.push_back(kind);
+  }
+  return out;
 }
 
 ModelOrigin model_origin(const std::string& path, const PathAllowFn& allow_path) {

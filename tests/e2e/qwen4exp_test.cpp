@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 
+#include "core/modelfile/readers.h"
+#include "core/os/os.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
@@ -134,7 +137,9 @@ std::vector<float> reference_trace(const std::string& stem, const std::vector<in
   return trace;
 }
 
-void fixture(const std::string& stem, bool parent, const std::string& backend, bool fused) {
+// `file`: the model file run (stem.gguf when empty), stem.json the logits it gives.
+void fixture(const std::string& stem, bool parent, const std::string& backend, bool fused,
+             const std::string& file = "") {
   const auto golden = nlohmann::json::parse(std::ifstream(stem + ".json"));
   const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
   const auto wanted = golden.at("logits").get<std::vector<std::vector<float>>>();
@@ -154,7 +159,7 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     opt.ple_hot_bytes = 1024;
     Engine engine;
     std::string err;
-    require(engine.load(stem + ".gguf", opt, &err), err);
+    require(engine.load(file.empty() ? stem + ".gguf" : file, opt, &err), err);
     const auto& desc = engine.model().desc();
     const auto states_of = [&](int kind) {
       return std::count_if(desc.states, desc.states + desc.n_states, [kind](const flyx_state& s) { return s.kind == kind; });
@@ -230,6 +235,20 @@ int main(int argc, char** argv) {
   try {
     fixture(std::string(argv[1]) + "/qwen4exp_coder", false, backend, fused);
     fixture(std::string(argv[1]) + "/qwen4exp_parent", true, backend, fused);
+    {  // the parent packed (flyx pack): its table read through the .flyx file in every placement, disk's too
+      const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                        ("flyx-qwen4exp-packed-" + backend + "-" + std::to_string(os::process_id()));
+      std::filesystem::create_directories(dir);
+      const std::string packed = (dir / "qwen4exp_parent.flyx").string();
+      ModelFile gguf;
+      std::string err;
+      require(gguf.open(std::string(argv[1]) + "/qwen4exp_parent.gguf", &err) &&
+                  modelfile::write_packed(gguf, {}, packed, &err),
+              "the parent packed: " + err);
+      fixture(std::string(argv[1]) + "/qwen4exp_parent", true, backend, fused, packed);
+      std::error_code ignored;
+      std::filesystem::remove_all(dir, ignored);
+    }
     fixture(std::string(argv[1]) + "/qwen4exp_mixed", true, backend, fused);
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "%s\n", ex.what());
