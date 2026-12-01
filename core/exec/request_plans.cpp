@@ -175,7 +175,7 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   if (keep) {
     // Where it is, its bill as it is: its sequence kept, so no wider passes than it holds, and narrower ones only
     // where their buffers go (a session with copies in host memory keeps the slab it overlays).
-    if (!own_held || room < session.size.device || host < session.size.host) return false;
+    if (room < session.size.device || host < session.size.host) return false;
     if (rows < prefill_chunk_ && std::min(session.layout.copy_host, session.size.copies) > 0) return false;
     l = session.layout;
     sz = session.size;
@@ -264,7 +264,10 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   std::vector<char> priced(size_t(std::max(0, dyn_.high)) + 1, 0);
   // The session's sequence: the rows its passes hold, and whether this request continues its state.  A sequence made
   // for other rows takes no snapshot of that state (the backend sizes a sliding window's ring by them), so a continued
-  // state moves to another placement only at its own sequence's rows; at any width it can stay where it is.
+  // state moves to another placement only at its own sequence's rows; at any width it can stay where it is.  And a
+  // session placed anew changes its placement or its rows, never both: a state made after either comes back across it
+  // alone (a document's plan that took 2,048-row passes and 8,192 positions on the GPU left its conversation's turns
+  // at 94 experts a layer where the load had 114, their decode 20-25% slower).
   const int seq_rows = q.session_rows > 0 ? q.session_rows : prefill_chunk_;
   const bool continues = span.reused > 0;
   auto consider = [&](int n) {  // false: fewer experts than n cannot do better
@@ -283,7 +286,8 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
       // In place first (its sequence and state kept: within a tie it stays the choice), then placed anew.
       for (const bool keep : {true, false}) {
         if (keep ? rows > seq_rows : continues && rows != seq_rows) continue;
-        if (!plan_candidate(session, true, n, rows, &p, &placed, &room_left, keep)) {
+        const bool same_place = keep || rows != seq_rows;  // placed anew at other rows: where it is
+        if (!plan_candidate(session, true, n, rows, &p, &placed, &room_left, same_place)) {
           if (opt_.verbose)
             log::info("flyx: request plan candidate %d experts, %d-row passes%s: does not fit", n, rows,
                       keep ? ", in place" : "");
@@ -640,7 +644,9 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
       std::lock_guard<std::mutex> lock(plan_mu_);
       link = dyn_.link;
     }
-    if (!plan_candidate(parked.plan, false, moved_to, prefill_chunk_, &p, &placed, &room_left)) {
+    // Where the plan kept the session's placement (other rows, a new sequence), there again; else anew in the room.
+    const bool same_place = target.device_positions == now.device_positions && target.copies_host == now.hosted;
+    if (!plan_candidate(parked.plan, false, moved_to, prefill_chunk_, &p, &placed, &room_left, same_place)) {
       flyx_memory_info m{};
       api_->memory(bm_, &m);
       const auto est_now = plan_weights_at(moved_to), est_before = plan_weights_at(before_experts);

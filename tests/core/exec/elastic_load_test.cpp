@@ -880,6 +880,11 @@ void request_widths(const std::string& model, flyx_backend_api* delegated) {
   q.session_rows = s.seq_rows();
   Engine::PlanEstimate wide = e.plan_estimate(q, s.plan());
   if (!wide.ok) return check(false, "request widths: estimate: " + wide.why);
+  check(wide.rows == s.seq_rows() || (wide.device_positions == std::min(s.plan().layout.device_positions,
+                                                                       s.plan().layout.max_ctx) &&
+                                      wide.copies_host == std::min(s.plan().layout.copy_host, s.plan().size.copies)),
+        "a plan changes the session's placement or its rows, never both (" + std::to_string(wide.rows) + " rows, " +
+            std::to_string(wide.device_positions) + " positions on the GPU)");
   wide.experts = 2;
   wide.rows = 1024;
   wide.in_place = false;
