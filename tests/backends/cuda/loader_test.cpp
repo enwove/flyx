@@ -2653,7 +2653,8 @@ void cold_planes_drop_copy() {
     d.blocks = &b;
     d.n_blocks = 1;
 
-    auto run = [&](const char* opt_str, bool want_planes, bool want_pinned) -> flyx_load_estimate {
+    auto run = [&](const char* opt_str, bool want_planes, bool want_pinned, bool force_bounce = false)
+        -> flyx_load_estimate {
       flyx_open_options opts{};
       opts.options = opt_str;
       opts.gpu_experts_plus_one = flyx_encode_cap(1);
@@ -2663,11 +2664,16 @@ void cold_planes_drop_copy() {
       std::string err;
       require(resolve_options(opt_str, &options, &err), err.c_str());
       options.gpu_experts = 1;
+      options.keep_expert_archive = options.expert_prefill_min != 0;
       resolve_nvfp4_decode(d, &options);
       resolve_expert_path(d, &options);
       flyx_bmodel m(options);
       auto plan = plan_offload(d, m.opt);
       require(!plan.direct, "CPU path must not be direct");
+      if (force_bounce) {
+        plan.fit_pinned(0);
+        require(plan.cold.bounce, "zero pinned budget switches cold archive to bounce");
+      }
       WeightLoader loader(&m, d);
       MoeBlock f{};
       f.hidden = f.inter = k;
@@ -2682,9 +2688,14 @@ void cold_planes_drop_copy() {
         m.offload = std::make_unique<OffloadRuntime>();
         m.offload->init_experts(&m, plan);
       }
-      require(m.bytes == est.weights_bytes && m.pinned_bytes == est.offload_pinned_bytes &&
-                  m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
-              "plane-reading CPU path host/pinned estimates match loaded bytes");
+      if (!force_bounce) {
+        require(m.bytes == est.weights_bytes && m.pinned_bytes == est.offload_pinned_bytes &&
+                    m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
+                "plane-reading CPU path host/pinned estimates match loaded bytes");
+      } else {
+        require(m.pinned_bytes == plan.pinned_bytes && m.host_bytes - m.pinned_bytes == plan.pageable_bytes,
+                "plane-reading CPU path bounce host/pinned bytes match plan");
+      }
       for (const auto& mat : {f.cold_gu, f.cold_down}) {
         require(mat->uses_planes == want_planes, "uses_planes matches expected mode");
         require(mat->data.empty() == want_planes && mat->scales.empty() == (want_planes || !c.scale),
@@ -2713,7 +2724,7 @@ void cold_planes_drop_copy() {
     require(with_copy.offload_pageable_bytes - with_planes.offload_pageable_bytes == dropped &&
                 with_copy.offload_pinned_bytes == with_planes.offload_pinned_bytes,
             "expert_cpu_planes=1 drops exact ColdMatrix::data + scales from pageable estimate");
-    run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,pinned_pool_mb=0,expert_path_cache=0", true, false);
+    run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_path_cache=0", true, false, true);
     run("expert_path=cpu,expert_cpu_order=ggml,expert_cpu_planes=1,expert_path_cache=0", false, true);
     run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_prefill_min=0,expert_path_cache=0", false,
         false);
