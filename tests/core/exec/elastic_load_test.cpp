@@ -695,7 +695,13 @@ int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, co
   g_pass_rows.push_back(n);
   for (const auto& [rows, ms] : g_pass_ms) {
     if (rows == n) {
-      if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+      if (ms > 0) {
+        // Avoid Windows' 15.6 ms sleep quantum skewing mocked linear compute curves.
+        const double target = os::now_ms() + double(ms);
+        while (os::now_ms() < target) {
+          if (target - os::now_ms() > 20.0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
       if (g_pass_ms_mock) {
         g_mock_read_seq = s;
         return 0;
@@ -1143,8 +1149,9 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
               " rows, opens " + std::to_string(std::get<3>(m2_warm)) + ", timed passes " +
               std::to_string(std::get<4>(m2_warm)) + "): " + std::get<6>(m2_warm));
 
-    // Mode 1 (linear compute in rows): distinct cache key, leaves link-only 19 experts @ 512 rows on both loads.
-    const std::vector<std::pair<int, int>> linear = {{256, 20}, {512, 40}, {1024, 80}};
+    // Mode 1 (mild W4A16-like compute: ~24/44/89 ms after ~1.1 ms link subtraction, linear from 512 to 1024):
+    // distinct cache key, leaves 19 experts @ 512 rows on both loads.
+    const std::vector<std::pair<int, int>> linear = {{256, 25}, {512, 45}, {1024, 90}};
     const auto m1_cold = run_mode("moe_nvfp4=1", linear);
     check(std::get<0>(m1_cold) && std::get<1>(m1_cold) == 19 && std::get<2>(m1_cold) == 512 &&
               std::get<3>(m1_cold) == 2 && std::get<4>(m1_cold) >= 9,
@@ -1191,6 +1198,23 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
           "pass compute warm load after 40 MiB lazy module drop: matches cold load (" +
               std::to_string(std::get<1>(mod_warm)) + " experts, " + std::to_string(std::get<2>(mod_warm)) +
               " rows, opens " + std::to_string(std::get<3>(mod_warm)) + "): " + std::get<4>(mod_warm));
+
+    // strata_profile=nocache suppresses pass-compute disk cache reads/writes while still measuring fresh.
+    const std::string nocache_dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-nocache").string();
+    std::filesystem::remove_all(nocache_dir, ec);
+#if defined(_WIN32)
+    _putenv_s(env::kStrataProfileDir, nocache_dir.c_str());
+#else
+    setenv(env::kStrataProfileDir, nocache_dir.c_str(), 1);
+#endif
+    const auto nc1 = run_mode("moe_nvfp4=2,strata_profile=nocache", nonlinear);
+    const auto nc2 = run_mode("moe_nvfp4=2,strata_profile=nocache", nonlinear);
+    const bool nocache_created = std::filesystem::exists(nocache_dir, ec);
+    check(std::get<0>(nc1) && std::get<1>(nc1) == 17 && std::get<2>(nc1) == 1024 && std::get<3>(nc1) == 2 &&
+              std::get<0>(nc2) && std::get<1>(nc2) == 17 && std::get<2>(nc2) == 1024 && std::get<3>(nc2) == 2 &&
+              !nocache_created,
+          "pass compute with strata_profile=nocache: measures fresh both loads without creating cache dir");
+    std::filesystem::remove_all(nocache_dir, ec);
 
     delegated->link_rate = nullptr;
     delegated->set_expert_residency = nullptr;
