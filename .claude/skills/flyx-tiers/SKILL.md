@@ -4,5 +4,5 @@ description: Measure one model's quantization tiers (GGUF files from the Hub) ag
 ---
 
 Follow `bench/tiers/README.md`: the procedure, step by step (candidates, machines, the commands, the checks before
-concluding, the recommendation, fitting the tiers to cards, packing and the manifest, checking on a real card). Read it, and `bench/tiers/run_tiers.sh`'s
-header, before the first run.
+concluding, the recommendation, fitting the tiers to cards, packing and the manifest, checking on a real card). Read it,
+and `bench/tiers/run_tiers.sh`'s header, before the first run.

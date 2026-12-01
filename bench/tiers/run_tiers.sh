@@ -55,7 +55,7 @@
 set -uo pipefail
 unset FLYX_DRAFTER
 HERE=$(cd "$(dirname "$0")" && pwd)
-PHASE=${1:?usage: run_tiers.sh fetch|speed|oneoff|kl|fit|table|pack CONFIG}
+PHASE=${1:?usage: run_tiers.sh fetch|speed|oneoff|kl|fit|table|pack|manifest|verify CONFIG}
 CONFIG=${2:?usage: run_tiers.sh PHASE CONFIG}
 shift 2
 FLYX_SRC=${FLYX_SRC:-$(cd "$HERE/../.." && pwd)}
@@ -330,8 +330,11 @@ manifest() {
   done
   for v in "${VRAM_SIZES[@]}"; do mibs+=("$v=$(card_mib "$v")"); done
   mkdir -p "$OUT/pack"
+  # written whole or not at all: a refused manifest leaves an earlier one as it was
   python3 "$HERE/tiers_table.py" --manifest "$OUT" --mib "${mibs[*]}" --others "$VRAM_OTHERS" \
-    ${SMALLER:+--smaller "$SMALLER"} -- "${files[@]}" > "$OUT/pack/flyx-tiers.json"
+    ${SMALLER:+--smaller "$SMALLER"} -- "${files[@]}" > "$OUT/pack/flyx-tiers.json.tmp" &&
+    mv "$OUT/pack/flyx-tiers.json.tmp" "$OUT/pack/flyx-tiers.json" ||
+    { rm -f "$OUT/pack/flyx-tiers.json.tmp"; return 1; }
 }
 
 # verify: the packed files on this real card, loaded as fit loaded the tiers, against fit's card of this size
