@@ -2215,10 +2215,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         extra_measured = true;
         if (extra > int64_t(session_extra)) {  // past what the fit counted (a cached value too small: once more)
           session_extra = uint64_t(extra);
-          // Where the split maps experts, the room taken back in place: the coldest experts' pages to host memory
-          // (set_expert_residency, as a request plan moves them; the split changes no token), as many a layer as the
-          // session lacks, and the session placed again, with no reopen (Inkling-2-Mini NVFP4 at --ctx 4096 with
-          // prompt lookup: 7.5 s of a 14 s load went to the reopen for 0.11 GB).
           // Where the split maps experts, the room taken back in place: an expert a layer at a time to host memory
           // (set_expert_residency, as a request plan moves them: each plane by the split's change, the warm start's
           // placement kept; the split changes no token), until what the moves freed, as the backend reports it, covers
