@@ -348,12 +348,24 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   if (!dyn_.on || !s.seq()) return out->why = dyn_.on ? "the session has no sequence" : dyn_.off_why, false;
   if (generations() > 1) return out->why = "other generations run", false;
   const plan::PlanPoint now = plan_point(s.plan(), dyn_.experts);
+  const int before_experts = dyn_.experts;
+  // A residency change asked first where it is (no page moves): one the backend refuses now is refused before the
+  // session's state goes to host memory and back for nothing.
+  if (target.experts != before_experts) {
+    flyx_residency_cost probe{};
+    if (const int rc = api_->set_expert_residency(bm_, before_experts, &probe); rc != 0) {
+      if (rc == 2) plans_off("the backend's residency stopped moving");
+      return out->why = rc == 1   ? "the backend refused the residency (a request open)"
+                        : rc == 2 ? "the backend's residency stopped moving: per-request plans off"
+                                  : std::string("residency: ") + (api_->last_error() ? api_->last_error() : "failed"),
+             false;
+    }
+  }
   // The move.  The session's state goes first: its memory is the engine's to place again.
   const double t0 = os::now_ms();
   std::string err;
   Session::Parked parked;
   if (!s.detach(&parked, &err)) return out->why = err, false;
-  const int before_experts = dyn_.experts;
   flyx_memory_info held{};
   api_->memory(bm_, &held);
   const uint64_t weights_before = held.weights;
@@ -412,7 +424,9 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
       moved_to = target.experts;
       set_experts(moved_to);
     } else if (rc != 0) {
-      residency_note = rc == 1             ? "; the backend refused the residency (not quiescent)"
+      if (rc == 2) plans_off("the backend's residency stopped moving");
+      residency_note = rc == 1              ? "; the backend refused the residency (a request open)"
+                       : rc == 2            ? "; the backend's residency stopped moving: per-request plans off"
                        : rc == FLYX_ERR_OOM ? "; the device was short part way"
                                             : std::string("; residency: ") +
                                                   (api_->last_error() ? api_->last_error() : "failed");
@@ -540,6 +554,13 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
             static_cast<unsigned long long>(c.epoch), c.from.c_str(), c.to.c_str(), seconds, c.pages, c.bytes / 1e9,
             c.why.c_str());
   return true;
+}
+
+void Engine::plans_off(const char* why) {
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  dyn_.on = false;
+  dyn_.off_why = why;
+  log::warn("flyx: per-request plans off: %s", why);
 }
 
 void Engine::plan_observe(const PlanFacts& ran, int reused, int prompt, int output, const flyx_usage& usage) {

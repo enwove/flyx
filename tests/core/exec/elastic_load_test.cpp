@@ -102,6 +102,7 @@ int g_model_experts = 8;
 bool g_split_memory = false;
 int g_residency_calls = 0;
 bool g_residency_refuse = false;
+bool g_open_mapped = false;  // the open kept fewer experts than the model has: some mapped, the residency moves
 // The device as memory, for the load's retry ladder: the weights the open's split holds (g_open_weights, the estimate's
 // bytes), a prefill pass's buffers g_ws_per_row bytes a row (the rows of the pass lowered last), the sessions beside
 // them.  A prefill pass whose buffers do not fit beside the weights in the free memory less the backend's floor is
@@ -194,6 +195,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_prefill_rows = 0;
   g_used_experts = opts->gpu_experts_plus_one;
   g_used_layers = opts->gpu_layers_plus_one;
+  g_open_mapped = g_used_experts != 0 && int(g_used_experts) - 1 < g_model_experts;
   g_file_bytes = 0;
   for (int i = 0; i < desc->n_weights; ++i)
     if (auto* t = desc->weights[i].t) g_file_bytes += t->nbytes;
@@ -408,10 +410,12 @@ int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** ou
   return rc;
 }
 
-// set_expert_residency on mapped experts: the split moves (memory() follows), the pages' bytes and count reported.
+// set_expert_residency on mapped experts: the split moves (memory() follows), the pages' bytes and count reported.  An
+// open that kept every expert mapped none, and its residency never moves (2), as on CUDA.
 int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) {
   ++g_residency_calls;
   *out = {};
+  if (!g_open_mapped) return 2;
   if (g_residency_refuse) return 1;
   const int now = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
   const int to = std::clamp(int(experts), 0, g_model_experts);
@@ -521,6 +525,7 @@ void reset_hooks() {
   g_split_memory = false;
   g_residency_calls = 0;
   g_residency_refuse = false;
+  g_open_mapped = false;
   g_ws_per_row = g_open_weights = 0;
   g_scratch_bytes = g_scratch_live = 0;
   g_fault_under_reserve = g_faulted = false;
@@ -560,8 +565,8 @@ std::vector<int32_t> tokens(Engine& e, int prompt_length = 0, bool sampled = fal
   return out;
 }
 
-// Per-request plans (core/exec/request_plans.cpp) on a tiny MoE model (4 experts a layer of 256 MB each, mapped): the
-// four of them and the session's first 1,024 positions on the GPU at load.  A long prompt's rounds read the rest of
+// Per-request plans (core/exec/request_plans.cpp) on a tiny MoE model (4 experts a layer of 256 MB each, mapped): three
+// of them and the session's first 1,024 positions on the GPU at load.  A long prompt's rounds read the rest of
 // its exact K/V over the link, so it moves to fewer experts and its K/V on the GPU; a follow-up stays there; the
 // tokens are the load's plan's throughout.  Another generation under way, or the options that give the placement,
 // keep the load's plan.
@@ -580,6 +585,9 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     // the weights, the runtime and 1,024 positions of the session's K/V beside its own 64 MB
     g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + (64ull << 20) + 1024 * g_seq_per_ctx_bytes +
                   (16ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    // and an open that finds room for three experts a layer: one mapped to host pages, so the residency moves (a load
+    // keeping every expert maps none, as the CUDA backend's)
+    g_allocator_experts = 3;
   };
   auto options = [](const std::string& backend_options) {
     EngineOptions eo;
@@ -642,8 +650,10 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     return;
   }
   const flyx_seq_layout at_load = e.kv_layout();
-  check(e.plan_dynamic() && e.plan_facts(e.full_session()).experts == 4 && at_load.device_positions < 4096,
-        "at load every expert on the GPU and the session's K/V partly in host memory (" +
+  const int probed = g_residency_calls;  // the load asked once whether its residency moves
+  check(e.plan_dynamic() && e.plan_facts(e.full_session()).experts == 3 && at_load.device_positions < 4096 &&
+            probed == 1,
+        "at load three experts of four on the GPU and the session's K/V partly in host memory (" +
             std::to_string(e.plan_facts(e.full_session()).experts) + " experts, " +
             std::to_string(at_load.device_positions) +
             " positions)" + (e.plan_dynamic() ? "" : "; plans off: " + e.plan_dynamic_off()));
@@ -657,8 +667,8 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     q.prompt = 3500;
     q.expected_length = 3532;
     const Engine::PlanEstimate est = e.plan_estimate(q, s.plan());
-    check(est.ok && est.experts < 4 && est.device_positions > at_load.device_positions && est.gate4 &&
-              est.switch_pays && est.link_bytes > 0 && est.expert_pages > 0 && g_residency_calls == 0,
+    check(est.ok && est.experts < 3 && est.device_positions > at_load.device_positions && est.gate4 &&
+              est.switch_pays && est.link_bytes > 0 && est.expert_pages > 0 && g_residency_calls == probed,
           "estimate: a long request's plan, fewer experts and more positions on the GPU, nothing moved (" +
               std::to_string(est.experts) + " experts, " + std::to_string(est.device_positions) + " positions" +
               (est.ok ? "" : ": " + est.why) + ")");
@@ -668,7 +678,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
   GenerateResult r;
   const auto got_long = request(s, long_prompt, 32, &r);
   check(got_long == want_long, "the long request's tokens are the load's plan's");
-  check(r.plan_note.rfind("moved", 0) == 0 && r.plan.experts < 4 && r.plan.experts + 1 == int(g_used_experts) &&
+  check(r.plan_note.rfind("moved", 0) == 0 && r.plan.experts < 3 && r.plan.experts + 1 == int(g_used_experts) &&
             r.plan.layout.device_positions > at_load.device_positions && r.plan.epoch == 1 && e.plan_epoch() == 1,
         "a long request moves to fewer experts and its K/V on the GPU, epoch 1 (" + r.plan_note + ")");
   const auto changes = e.plan_changes();
@@ -722,9 +732,9 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
       check(false, "request plans: joint_fit=on load: " + err);
       return;
     }
-    check(kept == 4 && positions == 1024 && joint.plan_facts(joint.full_session()).experts < 4 &&
+    check(kept == 3 && positions == 1024 && joint.plan_facts(joint.full_session()).experts < 3 &&
               joint.kv_layout().device_positions > positions,
-          "--ctx N: the elastic fit's 4 experts and 1,024 positions by default; joint_fit=on: " +
+          "--ctx N: the elastic fit's 3 experts and 1,024 positions by default; joint_fit=on: " +
               std::to_string(joint.plan_facts(joint.full_session()).experts) + " experts, " +
               std::to_string(joint.kv_layout().device_positions) + " positions");
   }
@@ -759,10 +769,10 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     const auto changes = f.plan_changes();
     // 1: nothing changed, none recorded; 2: the split one lower, recorded as the change it is; 3: the split back.
     const bool noted = failing == 2 ? r.plan_note.rfind("moved", 0) == 0 && changes.size() == 1 &&
-                                          changes[0].why.find("the split undone to 3") != std::string::npos
+                                          changes[0].why.find("the split undone to 2") != std::string::npos
                        : failing == 1 ? r.plan_note.rfind("kept: undone", 0) == 0 && changes.empty()
                                       : !r.plan_note.empty();
-    check(got == want_long && fs.seq() && noted && experts == (failing == 2 ? 3 : 4) &&
+    check(got == want_long && fs.seq() && noted && experts == (failing == 2 ? 2 : 3) &&
               int(g_used_experts) - 1 == experts && after.weights <= held.weights && g_seq_failures == 0 &&
               (failing == 3 || (fs.plan().layout.device_positions == loaded.device_positions &&
                                 fs.plan().layout.copy_host == loaded.copy_host)),
@@ -772,6 +782,20 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(loaded.device_positions) + " (" + r.plan_note + ")");
     const auto again = request(fs, follow, 16, &r);
     check(again == want_follow && fs.seq(), what + ": the session serves its follow-up (" + r.plan_note + ")");
+  }
+  {  // a load keeping every expert maps none (the default where the model fits): its residency never moves, so plans
+     // are off, asked once at load (each move was refused after its session's state went to host memory and back)
+    setup();
+    g_allocator_experts = -1;
+    Engine whole;
+    if (!whole.load(model, options(""), &err)) {
+      check(false, "request plans: every expert: load: " + err);
+      return;
+    }
+    check(!whole.plan_dynamic() && whole.plan_dynamic_off().find("maps no expert") != std::string::npos &&
+              g_residency_calls == 1 && !g_open_mapped,
+          "every expert resident: plans off, asked once at load (" + whole.plan_dynamic_off() + ", " +
+              std::to_string(g_residency_calls) + " residency calls)");
   }
   {  // the options that give the placement keep it
     setup();

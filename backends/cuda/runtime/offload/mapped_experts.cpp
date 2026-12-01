@@ -673,8 +673,10 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   const auto started = std::chrono::steady_clock::now();
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
-  // Only at quiescence: an open request's rounds read the pages (request_boundary counts them).
-  if (requests_ != 0 || failed_ || !scratch_) return 1;
+  // Never with residency changes off (no scratch page: expert_adapt=0) or after pages failed; only at quiescence: an
+  // open request's rounds read the pages (request_boundary counts them).
+  if (failed_ || !scratch_) return 2;
+  if (requests_ != 0) return 1;
   CK(cudaDeviceSynchronize());  // what idle sessions still have queued drains before a backing moves
   struct Quiet {  // the CPU's workers leave the pages alone meanwhile (as promote's)
     ExpertAddressSpace* space;

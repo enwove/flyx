@@ -1724,14 +1724,24 @@ void test_cpu_experts_calibration_placement(const std::filesystem::path& path) {
 // device and pinned host memory with their addresses kept (no graph recaptured), and every count gives the fully
 // resident tokens.  test_mapped_experts' wide model loaded at 4 of 8 experts resident, then 2, 8 and 4 again: the
 // greedy tokens each time are full residency's, and memory() reports the device bytes moved.  While a request is open
-// the change is refused and nothing moves.
+// the change is refused and nothing moves (1); a load mapping no expert, or with residency changes off, never moves
+// (2).
 void test_mapped_residency(const std::filesystem::path& dir, const std::vector<int32_t>& prompt) {
   const auto path = dir / "tiny_inkling2_mapped.gguf";  // written by test_mapped_experts
   const std::string options = "head_cert=0,blocks=packed,expert_profile=0";
   std::vector<int32_t> want;
-  {
+  {  // every expert resident maps none, and residency changes off (expert_adapt=0) move none: never, for the load (2)
     auto full = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = options});
     want = fresh_gen(*full, prompt, 12);
+    flyx_residency_cost cost{};
+    check(full->api()->set_expert_residency && full->api()->set_expert_residency(full->bmodel(), 4, &cost) == 2 &&
+              cost.pages == 0,
+          "every expert resident: the residency never moves (2)");
+    auto fixed = load_engine(path.string(), "cuda",
+                             {.speculative = false, .backend_opts = options + ",gpu_experts=4,expert_adapt=0"});
+    check(fixed->api()->set_expert_residency(fixed->bmodel(), 2, &cost) == 2 && cost.pages == 0 &&
+              fresh_gen(*fixed, prompt, 12) == want,
+          "expert_adapt=0: the residency never moves (2), full residency's tokens");
   }
   {  // no expert resident stays mapped (every page in host memory, the same kernels): full residency's tokens, as at
      // one; expert_direct=0 asks for the CPU path, whose arithmetic the estimate says the split changes.
