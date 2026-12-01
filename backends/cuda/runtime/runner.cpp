@@ -305,6 +305,7 @@ void sync_stream(flyx_seq* s) {
 // set_oracle or set_drafts left it.
 void set_params(flyx_seq* s, int position, int anchor, int round) {
   s->snap_pos = -1;
+  s->want_snap = s->want_reads = -1;  // prefill_snapshot's and prefill_reads's, told of the state this replaces
   sync_stream(s);  // nothing in flight reads P or the staging
   s->forget_hot();  // positions from here on may be written again
   s->fold_unread = false;  // P->fold 0: what the caller put in the round slot is the state
@@ -346,7 +347,6 @@ void reset_state(flyx_seq* s, int anchor) {
   s->dring.reset();
   s->qsa_resync(0, 0, 0);  // QSA layers' K/V in host memory: no cached group, none there yet
   set_params(s, 0, anchor, 0);
-  s->want_snap = -1;
   s->ple_failed.store(false, std::memory_order_release);
   s->unread_dropped = false;
   if (s->hybrid_timing)
@@ -497,6 +497,10 @@ void check_idle(flyx_seq* s, bool recover = false) {
 
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample) {
   if (!s) return no_sequence("prefill_ex");
+  // What prefill_snapshot and prefill_reads told this call, taken whether it runs a pass or fails: the call after it
+  // is told afresh.
+  const int want_snap = s->want_snap, want_reads = s->want_reads;
+  s->want_snap = s->want_reads = -1;
   if (!in || !in->tokens) return fail("prefill_ex: missing tokens");
   const int32_t n = in->n;
   const int sample_last = sample != nullptr;
@@ -508,10 +512,9 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   // A snapshot prefill_snapshot asked for further back than the session's rings keep its window (seq_limits'
   // max_snap_lag): refused, never dropped (its checkpoint would hold the pass end's state).
   const int align = s->m->prefill_align;
-  if (align > 1 && s->want_snap >= s->position && s->want_snap < s->position + n && s->want_snap % align == 0 &&
-      s->position + n - s->want_snap > s->ring_snap_cap) {
-    const int lag = s->position + n - s->want_snap;
-    s->want_snap = -1;
+  if (align > 1 && want_snap >= s->position && want_snap < s->position + n && want_snap % align == 0 &&
+      s->position + n - want_snap > s->ring_snap_cap) {
+    const int lag = s->position + n - want_snap;
     return fail("prefill: the snapshot asked for at " + std::to_string(s->position + n - lag) + " lies " +
                 std::to_string(lag) + " rows before the pass end, past the session's " +
                 std::to_string(s->ring_snap_cap) + " (seq_limits)");
@@ -558,12 +561,10 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     // A multiple of prefill_align inside the pass (the pass then ends past it): the last one, or prefill_snapshot's;
     // its GDN state and window go to the round slot after the current one, for checkpoint() (the bits a pass ending
     // there gives: numerics.md, K).  That slot held the oldest round's start; it is no longer a rollback source.
-    const bool suppress = s->want_snap == FLYX_PREFILL_SNAP_NONE;
-    const bool wanted = s->want_snap >= s->position && s->want_snap < s->position + n && s->want_snap % align == 0;
-    const int boundary = suppress ? -1 : wanted ? s->want_snap : (s->position + n) / align * align;
-    s->want_snap = -1;
-    s->pass_reads = s->want_reads;
-    s->want_reads = -1;
+    const bool suppress = want_snap == FLYX_PREFILL_SNAP_NONE;
+    const bool wanted = want_snap >= s->position && want_snap < s->position + n && want_snap % align == 0;
+    const int boundary = suppress ? -1 : wanted ? want_snap : (s->position + n) / align * align;
+    s->pass_reads = want_reads;
     s->snap_pos = -1;
     s->pass_snap = align > 1 && boundary >= s->position && boundary < s->position + n &&
                            (s->position + n - boundary) <= s->ring_snap_cap

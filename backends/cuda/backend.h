@@ -1569,7 +1569,11 @@ struct flyx_seq {
   // last prefill pass crossed (pass_snap: where the pass in progress puts it),
   // in round slot snap_slot; -1: none.  Valid until the next pass or round.
   int pass_snap = -1, snap_pos = -1, snap_slot = 0, snap_rope_delta = 0;
-  int want_snap = -1;  // prefill_snapshot's position for the next pass (-1: the last multiple it crosses)
+  // prefill_snapshot's position for the next prefill call (-1: the last multiple its pass crosses), and prefill_reads's
+  // (-1: anywhere): that call takes them whether it runs a pass or fails, and set_params (a reset, a rewind, a restore,
+  // a snapshot load) forgets them.  pass_reads: the pass in progress's, where a later step first reads what it leaves
+  // (eagle4_context).
+  int want_snap = -1, want_reads = -1, pass_reads = -1;
   struct TimedHybridRound {
     cudaEvent_t begin{};
     uint64_t revision = 0;
@@ -1581,9 +1585,6 @@ struct flyx_seq {
   std::unique_ptr<TimedHybridRound[]> hybrid_timing;
   std::unique_ptr<flyx::cuda::BusBill> bus_bill;
   flyx::cuda::BusBill::OpenMaintenance open_maintenance;
-  // prefill_reads's position for the next pass, and the pass in progress's: where a later step first reads what it
-  // leaves (-1: anywhere; eagle4_context).
-  int want_reads = -1, pass_reads = -1;
   unsigned long long seq_no = 0;
   // The last round read: stored once its event is waited for (read_result, drain_failed_ple: release), read by
   // drop_batch_graph for a batch graph's other sequences (acquire) under BatchRounds::mu, which a read does not take.
@@ -2355,7 +2356,8 @@ void sleep_us(int64_t us);
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n);
 void sync_stream(flyx_seq* s);
-void set_params(flyx_seq* s, int position, int anchor, int round);  // and forget_canvas
+// And forget_canvas; it forgets what prefill_snapshot and prefill_reads told the next prefill call.
+void set_params(flyx_seq* s, int position, int anchor, int round);
 void reset_state(flyx_seq* s, int anchor);
 // DV's canvas follows no round (DvCanvas::next_start = -1): its next round drafts DV's first tree and its canvas pass
 // starts from MASK (a prefill's CONTEXT, a rewind, a restore, a snapshot load); queued on st.

@@ -1340,6 +1340,84 @@ void snapshot_lag(const std::string& model, const std::string& backend, const st
                              "-row pass's end is refused, one " + std::to_string(n - near) + " rows back kept");
 }
 
+// What prefill_snapshot and prefill_reads tell the next prefill call is that call's alone, whether it runs or fails,
+// and a state a rewind, a restore or a snapshot load puts in place forgets it.  Told of a state kept at c (or of none)
+// and of a read past the prompt's end, a pass after (i) a prefill call that fails, (ii) a rewind to the start, (iii) a
+// restore and (iv) a snapshot load keeps the state where a pass after the same calls untold keeps it, every byte of
+// its checkpoint's snapshot that pass's (the state it keeps and, beside an EAGLE-4 drafter's sliding window, the
+// drafter's context: prefill_reads leaves out none of it).
+void prefill_told_once(const std::string& model, const std::string& backend, const std::vector<int32_t>& base) {
+  auto e = make(model, backend, true, g_block, false, "", false, 512, 0, false, -1, "exact", -1, 256);
+  const auto* api = e->api();
+  const int align = e->prefill_align();
+  const bool snaps = align > 1 && api->prefill_snapshot;
+  if (!snaps && !api->prefill_reads) return;
+  const int c = std::max(align, 32);
+  std::vector<int32_t> p;
+  while (int(p.size()) < 3 * c + 5) p.insert(p.end(), base.begin(), base.end());
+  p.resize(size_t(3 * c + 5));
+  const int n = int(p.size());
+  flyx_plan* plan = e->prefill_plan();
+  // checkpoint `slot`'s position and snapshot (every byte), or false
+  auto save = [&](flyx_seq* seq, int slot, int* pos, std::vector<uint8_t>* out) {
+    *pos = api->checkpoint(seq, slot);
+    uint64_t bytes = 0;
+    if (*pos < 0 || api->snapshot_bytes(seq, slot, 0, &bytes) != 0) return false;
+    out->resize(size_t(std::max<uint64_t>(4096, bytes)));
+    void* q = out->data();
+    flyx_host_pieces pieces{&q, 1, 0, out->size()};
+    return api->snapshot_save(seq, slot, 0, &pieces, bytes) == *pos && (out->resize(size_t(bytes)), true);
+  };
+  auto tell = [&](flyx_seq* seq, int32_t at) {
+    bool ok = !snaps || api->prefill_snapshot(seq, at) == 0;
+    if (api->prefill_reads) ok = ok && api->prefill_reads(seq, 1 << 30) >= 0;
+    return ok;
+  };
+  // The state at c, from a pass ending there: what (iv) loads.
+  std::vector<uint8_t> at_c;
+  {
+    Session s(e.get());
+    int pos = -1;
+    if (!init_checked(s) || api->prefill(plan, s.seq(), p.data(), c, nullptr) != 0 || !save(s.seq(), 0, &pos, &at_c) ||
+        pos != c)
+      return check(false, "told once: the state at " + std::to_string(c) + " (" + api->last_error() + ")");
+  }
+  // Case `which` with (told) and without the calls telling: its checkpoint after the pass, its snapshot's bytes.
+  auto run = [&](int which, bool told, int* pos, std::vector<uint8_t>* out) {
+    Session s(e.get());
+    if (!init_checked(s)) return false;
+    flyx_seq* seq = s.seq();
+    bool ok = true;
+    int from = 0;
+    if (which == 0) {  // a prefill call that fails (no rows), then the prompt's pass
+      ok = (!told || tell(seq, c)) && api->prefill(plan, seq, p.data(), 0, nullptr) != 0;
+    } else if (which == 1) {  // a rewind to the start, then the prompt's pass
+      ok = (!told || tell(seq, c)) && api->rewind(seq, 0, 0) == 1;
+    } else if (which == 2) {  // a restore of the state at c, then the rest of the prompt
+      ok = api->prefill(plan, seq, p.data(), c, nullptr) == 0 && api->checkpoint(seq, 0) == c &&
+           (!told || tell(seq, FLYX_PREFILL_SNAP_NONE)) && api->restore(seq, 0, p[size_t(c)]) == c;
+      from = c;
+    } else {  // the state at c loaded, then the rest of the prompt
+      void* q = at_c.data();
+      flyx_host_pieces pieces{&q, 1, 0, std::max<size_t>(4096, at_c.size())};
+      ok = (!told || tell(seq, FLYX_PREFILL_SNAP_NONE)) &&
+           api->snapshot_load(seq, &pieces, at_c.size(), p[size_t(c)]) == c;
+      from = c;
+    }
+    return ok && api->prefill(plan, seq, p.data() + from, n - from, nullptr) == 0 && save(seq, 1, pos, out);
+  };
+  const char* what[4] = {"a prefill call that fails", "a rewind to the start", "a restore", "a snapshot load"};
+  for (int which = 0; which < 4; ++which) {
+    int pos[2] = {-1, -1};
+    std::vector<uint8_t> bytes[2];
+    const bool ok = run(which, false, &pos[0], &bytes[0]) && run(which, true, &pos[1], &bytes[1]);
+    check(ok && pos[1] == pos[0] && bytes[1] == bytes[0],
+          std::string("told once: told of a state kept at ") + std::to_string(c) + " (or of none) and of a read past "
+          "the end, the pass after " + what[which] + " keeps the state at " + std::to_string(pos[1]) + " as untold (" +
+          std::to_string(pos[0]) + "), every byte its own (" + (bytes[1] == bytes[0] ? "the same" : "differ") + ")");
+  }
+}
+
 // Rewinding partway into a committed round must clamp that slot's valid row count so a later prefill + rewind past the
 // cut point never replays stale pre-edit GDN rows.
 void rewind_prefill_rewind(const std::string& model, const std::string& backend, const std::vector<int32_t>& base) {
@@ -6892,6 +6970,7 @@ int main(int argc, char** argv) {
   if (backend == "cuda") certified_sampling(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") mid_pass_checkpoint(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") snapshot_lag(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  if (backend == "cuda") prefill_told_once(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   rewind_prefill_rewind(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   pending_folds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (variant.empty()) {
