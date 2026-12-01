@@ -1535,6 +1535,37 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   return std::nullopt;
 }
 
+// The expert gather buffers a session keeps where the split maps experts (alloc_rows: gather_rows, the widest round
+// the load lowers, up to FLYX_MAX_ROWS rows, times top_k pairs of the largest mapped projection's experts, as
+// ExpertAddressSpace's gather_bytes lays them out from the projection's planes, then their ids and slots), a round
+// row's share at FLYX_MAX_ROWS rows.  0 where no expert is mapped (or expert_gather=0).
+uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, const BackendOptions& bo) {
+  if (!plan.direct || !bo.expert_gather) return 0;
+  int topk = 0;
+  for (int i = 0; i < d.n_blocks; ++i)
+    if (d.blocks[i].kind == FLYX_BLOCK_MOE) topk = std::max(topk, d.blocks[i].moe.top_k);
+  const size_t pairs = size_t(FLYX_MAX_ROWS) * size_t(std::max(topk, 0));
+  size_t most = 0;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    const flyx_moe_block& f = d.blocks[i].moe;
+    const int first = f.separate_gate_up ? f.gate : f.gate_up;
+    if (first < 0 || size_t(first) >= plan.hot.size() || plan.hot[size_t(first)] >= f.n_experts) continue;
+    const std::vector<int> ws = f.separate_gate_up ? std::vector<int>{f.gate, f.up, f.down}
+                                                   : std::vector<int>{f.gate_up, f.down};
+    for (const int w : ws) {
+      if (w < 0 || w >= d.n_weights || !d.weights[w].t || d.weights[w].t->ndim != 3) continue;
+      const ExpertLayout l = expert_layout(d.weights[w], bo.packed_blocks);
+      const size_t e = size_t(d.weights[w].t->shape[0]);
+      most = std::max(most, checkpoint_align(size_mul(pairs, l.payload_bytes() / e)) +
+                                checkpoint_align(size_mul(pairs, l.scale_bytes() / e)) + pairs * sizeof(float));
+    }
+  }
+  if (!most) return 0;
+  const size_t total = checkpoint_align(most) + 2 * checkpoint_align(pairs * sizeof(int));
+  return (total + FLYX_MAX_ROWS - 1) / FLYX_MAX_ROWS;
+}
+
 }  // namespace
 
 const char* held_precision(const std::vector<const Lin*>& lins) {
@@ -2425,6 +2456,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->session_row_bytes = r->session_row;
     out->prefill_fixed_bytes = r->prefill_fixed;
     out->prefill_row_bytes = r->prefill_row;
+    out->gather_row_bytes = gather_row_bytes(*desc, offload, bo);
   }
   // Extra headroom above hard_need to keep drafter weights at full auto precision (vs compacting to NVFP4).
   out->comfort_margin_bytes =

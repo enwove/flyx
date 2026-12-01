@@ -147,6 +147,7 @@ bool g_est_runtime = false;
 std::vector<int> g_est_ctx;  // with g_est_runtime: the contexts the estimates were asked at
 bool g_est_quiet = false;    // the hooks' own estimate (hook_open's): not recorded
 uint64_t g_est_session_less = 0;  // with g_est_runtime: the estimate's session this much short of the device's
+uint64_t g_est_gather_row = 0;    // with g_est_runtime: the estimate's expert gather buffers a round row (ABI 64)
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -207,6 +208,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   if (g_est_runtime) {
     if (!g_est_quiet) g_est_ctx.push_back(opts ? opts->max_ctx : 0);
     out->session_bytes = g_session_bytes - std::min(g_session_bytes, g_est_session_less);
+    out->gather_row_bytes = g_est_gather_row;
     out->prefill_row_bytes = g_ws_per_row;
   }
   out->comfort_margin_bytes = total_vram > 0 ? (1536ull << 20) : 0;
@@ -591,6 +593,7 @@ void reset_hooks() {
   g_est_runtime = false;
   g_est_ctx.clear();
   g_est_session_less = 0;
+  g_est_gather_row = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -713,6 +716,24 @@ void pass_widths(const std::string& model) {
     if (loaded)
       check(!least_tokens.empty() && tokens(e, 300) == least_tokens,
             "pass widths: the tokens of the split at the least passes (" + std::to_string(ctx) + ")");
+  }
+  // Prompt lookup on (its widest round FLYX_MAX_ROWS rows): the device's session of 128 MiB holds 64 MiB of expert
+  // gather buffers, which the estimate gives a round row at a time (4 MiB) beside a session of 64 MiB.  The fit counts
+  // them for lookup's rounds: 19 experts at 512 rows in one open.  Before: the estimate's session alone, a split the
+  // open then found no room beside.
+  {
+    EngineOptions eo = setup(4096);
+    eo.speculative = true;
+    eo.lookup = true;
+    g_est_session_less = 64ull << 20;
+    g_est_gather_row = 4ull << 20;
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    const int experts = int(g_used_experts) - 1, rows = loaded ? e.prefill_chunk() : 0;
+    check(loaded && experts == 19 && rows == 512 && g_open_calls == 1,
+          "lookup's rounds: the estimate's gather buffers counted, one open (" + std::to_string(experts) +
+              " experts, " + std::to_string(rows) + " rows, opens " + std::to_string(g_open_calls) + "): " + err);
   }
   // The estimate's session 24 MiB short of the device's (the round graphs' room, which only the plans lowered size)
   // and 16 MiB less free (the estimate's 512-row split then 16 MiB to spare): the priced 19 experts at 512 rows open,

@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 63u
+#define FLYX_BACKEND_ABI_VERSION 64u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1116,6 +1116,10 @@ typedef struct {
    * and the prefill buffers sessions share for passes of R rows, prefill_fixed_bytes + R * prefill_row_bytes.  Zero
    * where not sized (min_runtime_bytes, a coarser figure the AUTO switch's rule keeps reading, stands in). */
   uint64_t session_bytes, session_row_bytes, prefill_fixed_bytes, prefill_row_bytes;
+  /* ABI 64: where the split maps experts, the expert gather buffers a session keeps for each row of the widest round
+   * the load lowers (its verification rounds gather the cold experts their rows route to): a session whose rounds
+   * reach R rows (R > 1) takes R * gather_row_bytes more.  Zero where no expert is mapped. */
+  uint64_t gather_row_bytes;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the

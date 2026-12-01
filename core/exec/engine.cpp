@@ -1441,11 +1441,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // What a session takes past the estimate's, measured on an open of this load (the round graphs' room, which only
   // the plans lowered size: 17-29 MB on an RTX 5070 Ti, Inkling-2-Mini NVFP4 to Qwen3.8-27B), once measured.
   uint64_t session_extra = 0;
-  auto runtime_at = [&session_extra](const flyx_load_estimate& e, int rows) -> uint64_t {
+  // The estimate's session beside passes of `rows` rows (0 where the backend sizes none): with the expert gather
+  // buffers for the widest round this load lowers (ABI 64: prompt lookup's widest and a drafter's verify FLYX_MAX_ROWS
+  // rows; plain decoding's rounds one), and what an open measured past it.
+  auto session_at = [&](const flyx_load_estimate& e, int rows) -> int64_t {
+    if (!e.session_bytes) return 0;
+    const bool wide_rounds = opt_.speculative && (opt_.lookup || model_->drafters() > 0);
+    const int64_t gather = wide_rounds ? int64_t(FLYX_MAX_ROWS) * int64_t(e.gather_row_bytes) : 0;
+    return std::max<int64_t>(0, int64_t(e.session_bytes) + int64_t(rows - 256) * int64_t(e.session_row_bytes)) +
+           gather;
+  };
+  auto runtime_at = [&](const flyx_load_estimate& e, int rows) -> uint64_t {
     if (!e.session_bytes) return e.min_runtime_bytes;
-    const int64_t session = int64_t(e.session_bytes) + int64_t(session_extra) +
-                            int64_t(rows - 256) * int64_t(e.session_row_bytes);
-    return uint64_t(std::max<int64_t>(session, 0)) + e.prefill_fixed_bytes +
+    return uint64_t(session_at(e, rows)) + session_extra + e.prefill_fixed_bytes +
            uint64_t(std::max(rows, 0)) * e.prefill_row_bytes;
   };
 
@@ -2138,8 +2146,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           api_->seq_size(bm_, &least, &open) == 0) {
         // The session's bytes past the estimate's, and the room this open left the sessions short of what the estimate
         // left them beside its weights and passes (the last piece of the weights' arena, the reserve's floor).
-        const int64_t estimated = int64_t(now.session_bytes) +
-                                  int64_t(prefill_chunk_ - 256) * int64_t(now.session_row_bytes);
+        const int64_t estimated = session_at(now, prefill_chunk_);
         const int64_t room = int64_t(attempt_free) - int64_t(device_reserve(attempt_total)) -
                              int64_t(now.weights_bytes) - int64_t(now.prefill_fixed_bytes) -
                              int64_t(prefill_chunk_) * int64_t(now.prefill_row_bytes);
