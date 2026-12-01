@@ -2101,23 +2101,22 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
         std::to_string(device_.sm_minor) + " sms " + std::to_string(device_.sm_count) + "|abi " +
         std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " + backend_build_;
+    const double t_link = os::now_ms();
     if (const auto cached = read_link_rate(room_dir, link_key)) {
       link_bytes_per_ms_ = *cached;
-      if (opt_.verbose)
-        log::info("flyx: host-to-device link rate %.1f GB/s (from cache %s)", link_bytes_per_ms_ / 1e6,
-                  room_dir.c_str());
+      log::info("flyx: host-to-device link rate %.1f GB/s (cached, %.1f ms; %s)", link_bytes_per_ms_ / 1e6,
+                os::now_ms() - t_link, room_dir.c_str());
     } else {
-      const double t_link = os::now_ms();
       double measured = 0;
       if (api_->link_rate(&measured) == 0 && std::isfinite(measured) && measured > 0) {
         link_bytes_per_ms_ = measured;
         write_link_rate(room_dir, link_key, measured);
-        if (opt_.verbose)
-          log::info("flyx: host-to-device link rate %.1f GB/s (measured in %.1f ms)", link_bytes_per_ms_ / 1e6,
-                    os::now_ms() - t_link);
-      } else if (opt_.verbose) {
-        log::info("flyx: host-to-device link rate unavailable (%s); falling back to %.1f GB/s",
-                  api_->last_error() ? api_->last_error() : "failed", plan::kDefaultLinkBytesPerMs / 1e6);
+        log::info("flyx: host-to-device link rate %.1f GB/s (measured in %.1f ms)", link_bytes_per_ms_ / 1e6,
+                  os::now_ms() - t_link);
+      } else {
+        log::info("flyx: host-to-device link rate unavailable (%s, %.1f ms); falling back to %.1f GB/s",
+                  api_->last_error() ? api_->last_error() : "failed", os::now_ms() - t_link,
+                  plan::kDefaultLinkBytesPerMs / 1e6);
       }
     }
   }

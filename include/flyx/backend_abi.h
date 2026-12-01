@@ -30,6 +30,7 @@
 extern "C" {
 #endif
 
+/* ABI 65: optional flyx_backend_api::link_rate (pinned host-to-device staging transfer rate in bytes/ms). */
 #define FLYX_BACKEND_ABI_VERSION 65u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
