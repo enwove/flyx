@@ -223,6 +223,29 @@ inline bool normalize_image_detail(std::string_view value, std::string* canonica
   return false;
 }
 
+enum class EnginePolicyMode { kAuto, kOn, kOff };
+
+inline bool parse_engine_policy(std::string_view name, std::string_view value, EnginePolicyMode* out,
+                                std::string* canonical, std::string* err) {
+  if (value.empty() || value == "auto") {
+    if (out) *out = EnginePolicyMode::kAuto;
+    if (canonical) *canonical = "auto";
+    return true;
+  }
+  if (value == "on") {
+    if (out) *out = EnginePolicyMode::kOn;
+    if (canonical) *canonical = "on";
+    return true;
+  }
+  if (value == "off") {
+    if (out) *out = EnginePolicyMode::kOff;
+    if (canonical) *canonical = "off";
+    return true;
+  }
+  if (err) *err = "invalid " + std::string(name) + " '" + std::string(value) + "' (expected auto, on, or off)";
+  return false;
+}
+
 // Helpers for comma-separated "key=value,key=value" backend option strings (last value wins).
 inline std::string backend_opt_get(std::string_view opts, std::string_view key) {
   std::string val;

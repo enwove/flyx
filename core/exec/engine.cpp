@@ -12,8 +12,9 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <thread>
+#include <tuple>
+#include <utility>
 
 #include "core/exec/generation.h"
 #include "core/interfaces/options.h"
@@ -1067,8 +1068,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // off the GPU): the load as without the joint fit, once.
   const std::string first = err ? *err : std::string();
   EngineOptions again = opt;
+  again.joint_fit = "off";
   again.backend_options = interfaces::backend_opt_strip(again.backend_options, "joint_fit");
-  again.backend_options += std::string(again.backend_options.empty() ? "" : ",") + "joint_fit=off";
   log::warn("flyx: the joint fit's split did not load (%s); loading as without it", first.c_str());
   return load_impl(path, again, err, session_limit);
 }
@@ -1276,35 +1277,40 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   int ple_placement = opt_.ple_placement;
   int auto_from = opt_.kv_gpu >= 0 && opt_.kv_ram != 0 ? opt_.kv_gpu : INT32_MAX;
   int resident_experts = opt_.gpu_experts, resident_layers = opt_.gpu_layers;
-  for (auto [key, cap] : {std::pair{"gpu_experts", &resident_experts}, {"gpu_layers", &resident_layers}}) {
+  for (auto [key, flag, cap] : {std::tuple{"gpu_experts", "--gpu-experts", &resident_experts},
+                                std::tuple{"gpu_layers", "--gpu-layers", &resident_layers}}) {
     const auto value = interfaces::backend_opt_get(clean_backend_opts, key);
     if (value.empty()) continue;
     int parsed = 0;
     const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
     if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed < 0)
       return *err = std::string("invalid GPU residency cap: ") + key, false;
+    log::warn("flyx: --backend-opt %s=%s is deprecated; use %s %s", key, value.c_str(), flag, value.c_str());
     if (*cap < 0) *cap = parsed;
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
   }
-  // joint_fit=auto|on|off (taken from the backend options, as gpu_experts is): whether the load fits expert residency
-  // and the session's K/V together (core/plan/joint_fit.h).  auto (the default) and off: never, the load the elastic
-  // fit's, whose placement freezes today's AUTO switch (so today's tokens); per-request plans serve a long request at
-  // its boundary (core/exec/request_plans.cpp).  on: the joint fit, whose placement freezes another switch.
-  bool joint_on = false;
-  if (const auto mode = interfaces::backend_opt_get(clean_backend_opts, "joint_fit"); !mode.empty()) {
-    if (mode == "on") joint_on = true;
-    else if (mode == "off") joint_on = false;
-    else if (mode != "auto") return *err = "invalid joint_fit: " + mode + " (auto, on or off)", false;
-    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "joint_fit");
-  }
-  // plan_switch=auto|on|off (a backend option, as joint_fit): per-request plans (core/exec/request_plans.cpp).  auto
-  // and on: where they apply (mapped experts, no --gpu-experts or K/V tiers given); off: the load's plan throughout.
-  bool plan_switch = true;
-  if (const auto mode = interfaces::backend_opt_get(clean_backend_opts, "plan_switch"); !mode.empty()) {
-    if (mode == "off") plan_switch = false;
-    else if (mode != "auto" && mode != "on") return *err = "invalid plan_switch: " + mode + " (auto, on or off)", false;
-    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "plan_switch");
-  }
+  // Engine policy options (--joint-fit, --plan-switch).  Deprecated --backend-opt spellings are accepted with a
+  // warning when the engine option is unset and stripped before forwarding to the backend.
+  auto resolve_policy = [&](const char* key, const char* flag, const std::string& field,
+                            interfaces::EnginePolicyMode* mode_out) -> bool {
+    interfaces::EnginePolicyMode mode = interfaces::EnginePolicyMode::kAuto;
+    if (!field.empty() && !interfaces::parse_engine_policy(flag, field, &mode, nullptr, err)) return false;
+    if (const auto legacy = interfaces::backend_opt_get(clean_backend_opts, key); !legacy.empty()) {
+      interfaces::EnginePolicyMode legacy_mode = interfaces::EnginePolicyMode::kAuto;
+      if (!interfaces::parse_engine_policy(key, legacy, &legacy_mode, nullptr, err)) return false;
+      log::warn("flyx: --backend-opt %s=%s is deprecated; use %s %s", key, legacy.c_str(), flag, legacy.c_str());
+      if (field.empty()) mode = legacy_mode;
+      clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
+    }
+    *mode_out = mode;
+    return true;
+  };
+  interfaces::EnginePolicyMode joint_mode = interfaces::EnginePolicyMode::kAuto;
+  interfaces::EnginePolicyMode switch_mode = interfaces::EnginePolicyMode::kAuto;
+  if (!resolve_policy("joint_fit", "--joint-fit", opt_.joint_fit, &joint_mode)) return false;
+  if (!resolve_policy("plan_switch", "--plan-switch", opt_.plan_switch, &switch_mode)) return false;
+  const bool joint_on = joint_mode == interfaces::EnginePolicyMode::kOn;
+  const bool plan_switch = switch_mode != interfaces::EnginePolicyMode::kOff;
   const bool fit_experts = resident_experts < 0, fit_layers = resident_layers < 0;
   auto make_open_options = [&]() {
     flyx_open_options oo{};
@@ -2887,7 +2893,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
     dyn_.off_why = why;
     if (opt_.verbose) log::info("flyx: per-request plans off: %s", why);
   };
-  if (!requested) return off("plan_switch=off");
+  if (!requested) return off("--plan-switch off");
   if (!api_->set_expert_residency || !api_->estimate_load) return off("the backend moves no expert residency");
   if (!fit_experts) return off("--gpu-experts gives the split");
   if (opt_.kv_gpu >= 0 || opt_.kv_copy_gpu >= 0) return off("--kv-gpu or --kv-copy-gpu gives the K/V's placement");

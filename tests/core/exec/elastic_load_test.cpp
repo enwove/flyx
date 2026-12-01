@@ -906,12 +906,14 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
   delegated->set_expert_residency = hook_set_residency;
   {
     setup();
+    EngineOptions eo = options("");
+    eo.plan_switch = "off";
     Engine e;
-    if (!e.load(model, options("plan_switch=off"), &err)) {
+    if (!e.load(model, eo, &err)) {
       check(false, "request plans: load: " + err);
       return;
     }
-    check(!e.plan_dynamic() && e.plan_dynamic_off() == "plan_switch=off", "plan_switch=off: the load's plan throughout");
+    check(!e.plan_dynamic() && e.plan_dynamic_off() == "--plan-switch off", "--plan-switch off: the load's plan throughout");
     Session s(&e);
     if (!s.init(&err)) {
       check(false, "request plans: session: " + err);
@@ -924,7 +926,27 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     follow.insert(follow.end(), 20, token);
     want_follow = request(s, follow, 16, &r);
     want_short = request(s, short_prompt, 16, &r);
-    check(g_residency_calls == 0 && want_long.size() == 32, "plan_switch=off moves no expert");
+    check(g_residency_calls == 0 && want_long.size() == 32, "--plan-switch off moves no expert");
+  }
+  {  // deprecated --backend-opt plan_switch=off still works (with warning); explicit --plan-switch on wins over it
+    setup();
+    Engine legacy;
+    check(legacy.load(model, options("plan_switch=off"), &err) && !legacy.plan_dynamic() &&
+              legacy.plan_dynamic_off() == "--plan-switch off",
+          "deprecated --backend-opt plan_switch=off still disables switching");
+    setup();
+    EngineOptions override_eo = options("plan_switch=off");
+    override_eo.plan_switch = "on";
+    Engine wins;
+    check(wins.load(model, override_eo, &err) && wins.plan_dynamic(),
+          "--plan-switch on takes precedence over deprecated --backend-opt plan_switch=off");
+    setup();
+    EngineOptions bad = options("");
+    bad.plan_switch = "bogus";
+    Engine rejected;
+    std::string bad_err;
+    check(!rejected.load(model, bad, &bad_err) && bad_err.find("--plan-switch") != std::string::npos,
+          "invalid EngineOptions::plan_switch fails load cleanly");
   }
   setup();
   Engine e;
@@ -998,7 +1020,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     check(r.plan_note == "kept: other generations run" && e.plan_epoch() == before && g_residency_calls == calls,
           "with another generation under way the plan stays (" + r.plan_note + ")");
   }
-  {  // an explicit context: the elastic fit's split by default (today's switch and tokens); joint_fit=on lowers it
+  {  // an explicit context: the elastic fit's split by default (today's switch and tokens); --joint-fit on lowers it
     setup();
     EngineOptions eo = options("");
     eo.ctx_given = true;
@@ -1010,17 +1032,30 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     const int kept = elastic.plan_facts(elastic.full_session()).experts;
     const int positions = elastic.kv_layout().device_positions;
     setup();
-    eo.backend_options = "joint_fit=on";
+    eo.joint_fit = "on";
     Engine joint;
     if (!joint.load(model, eo, &err)) {
-      check(false, "request plans: joint_fit=on load: " + err);
+      check(false, "request plans: --joint-fit on load: " + err);
       return;
     }
     check(kept == 3 && positions == 1024 && joint.plan_facts(joint.full_session()).experts < 3 &&
               joint.kv_layout().device_positions > positions,
-          "--ctx N: the elastic fit's 3 experts and 1,024 positions by default; joint_fit=on: " +
+          "--ctx N: the elastic fit's 3 experts and 1,024 positions by default; --joint-fit on: " +
               std::to_string(joint.plan_facts(joint.full_session()).experts) + " experts, " +
               std::to_string(joint.kv_layout().device_positions) + " positions");
+    // Deprecated --backend-opt joint_fit=on still works; explicit --joint-fit off takes precedence.
+    setup();
+    EngineOptions legacy_eo = options("joint_fit=on");
+    legacy_eo.ctx_given = true;
+    Engine legacy_joint;
+    check(legacy_joint.load(model, legacy_eo, &err) && legacy_joint.plan_facts(legacy_joint.full_session()).experts < 3,
+          "deprecated --backend-opt joint_fit=on still lowers the split");
+    setup();
+    legacy_eo.joint_fit = "off";
+    Engine explicit_off;
+    check(explicit_off.load(model, legacy_eo, &err) &&
+              explicit_off.plan_facts(explicit_off.full_session()).experts == 3,
+          "--joint-fit off takes precedence over deprecated --backend-opt joint_fit=on");
   }
   // A move that fails after the split moved: every step undone (the split, then the layout the session left, its state
   // loaded there) and the request served on the load's plan, its tokens the load's; the session keeps serving.
@@ -1638,13 +1673,13 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
   g_seq_per_ctx_bytes = 512ull << 10;  // a 4,096-token session: 2 GB of K/V
   g_kv_row_bytes = 512ull << 10;
   g_total_vram = 16ull << 30;
-  // every expert, the prefill buffers and 1,024 positions of the session's K/V beside its own 64 MB; joint_fit=on
+  // every expert, the prefill buffers and 1,024 positions of the session's K/V beside its own 64 MB; --joint-fit on
   // gives experts for more positions, the rest of the K/V in host memory
   g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + (64ull << 20) + 1024 * g_seq_per_ctx_bytes +
                 (16ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
   EngineOptions eo;
   eo.backend = "test-host-kv";
-  eo.backend_options = "joint_fit=on";
+  eo.joint_fit = "on";
   eo.max_ctx = 4096;
   eo.ctx_given = true;
   eo.prefill_chunk = 256;

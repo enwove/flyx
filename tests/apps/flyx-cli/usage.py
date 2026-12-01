@@ -37,7 +37,9 @@ for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown opti
                    (("frobnicate", model), "unknown command 'frobnicate'"),
                    (("run",), "run needs a model"),
                    (("serve", model, "--frobnicate"), "unknown option --frobnicate"),
-                   (("serve", model, "--port"), "--port needs a value")]:
+                   (("serve", model, "--port"), "--port needs a value"),
+                   (("run", model, "--joint-fit", "maybe"), "invalid --joint-fit"),
+                   (("serve", model, "--plan-switch", "maybe"), "invalid --plan-switch")]:
     rc, out, err = run(*args)
     assert rc == 2 and says in err and not out, (args, rc, out[:80], err[:300])
     assert err.count("\n") <= 2, (args, err)  # what is wrong, not the usage it would be lost in

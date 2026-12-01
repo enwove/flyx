@@ -139,6 +139,12 @@ struct EngineOptions {
   int64_t ram_reserve = -1;
   int gpu_experts = -1;  // resident routed experts per layer (-1: elastic placement)
   int gpu_layers = -1;   // resident target layers (-1: elastic placement)
+  // Whether an elastic load fits expert residency and session K/V together ("auto", "on", "off"; empty = "auto").
+  // "auto" and "off" keep the elastic fit's split (and AUTO's switch); "on" runs core/plan/joint_fit.h.
+  std::string joint_fit;
+  // Per-request expert residency and session-placement switching ("auto", "on", "off"; empty = "auto").
+  // "auto" and "on" switch at request boundaries where applicable; "off" keeps the load's plan throughout.
+  std::string plan_switch;
   // Drafts verified per round: -1 = chosen each round by the speculation
   // controller from the measured cost of each width and the acceptance seen
   // so far; >= 0 pins the width (tests, benchmarks; the drafter is still
