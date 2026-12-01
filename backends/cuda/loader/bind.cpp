@@ -1357,6 +1357,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm) 
           a.group = x.group_size;
           a.budget = x.token_budget;
           a.index_in = shape_lin(d, o, {x.index_q, x.index_k});
+          m->states.index.at(size_t(a.index_state)).group = a.group;
         }
         m->states.kv.at(size_t(a.kv)).sparse = a.index_state >= 0;
         put_block(m, i, std::move(a));
