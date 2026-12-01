@@ -121,6 +121,15 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   } else {
     room += now->first - w->first;
   }
+  // The session itself takes no more than its share either: with more than one full-context session planned, the
+  // others keep theirs of the sessions' room at the split (a long turn's session placed at twice the load's positions
+  // at the same split left the second conversation waiting for its whole generation, or evicting it).
+  if (ledger_.budget() && dyn_.planned > 1) {
+    const int64_t share = int64_t(budget_.sessions_room) - grows -
+                          int64_t(dyn_.planned - 1) * int64_t(full_session_.size.device);
+    if (share <= 0) return false;
+    room = std::min(room, uint64_t(share));
+  }
   // The host memory: the K/V's budget free and the session's own, less what the split's offloaded weights take more.
   uint64_t host = host_ledger_.available() + (own_held ? session.size.host : 0);
   if (w->second > now->second) {

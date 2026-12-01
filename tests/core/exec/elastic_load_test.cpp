@@ -797,6 +797,27 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
           "every expert resident: plans off, asked once at load (" + whole.plan_dynamic_off() + ", " +
               std::to_string(g_residency_calls) + " residency calls)");
   }
+  {  // two full-context sessions planned (--sessions 2, the room for both at the load's placement): the long request's
+     // plan leaves the second its room, admitted at once beside the moved one (it took it before)
+    setup();
+    g_free_vram += 1024 * g_seq_per_ctx_bytes + (64ull << 20);
+    Engine two;
+    if (!two.load(model, options(""), &err, 2)) {
+      check(false, "request plans: two sessions: load: " + err);
+      return;
+    }
+    Session a(&two);
+    if (!a.init(&err)) {
+      check(false, "request plans: two sessions: session: " + err);
+      return;
+    }
+    request(a, long_prompt, 32, &r);
+    check(r.plan_note.rfind("moved", 0) == 0 && two.ledger().available() >= two.full_session().size.device,
+          "two full-context sessions planned: the long request's plan leaves the second its room (" +
+              std::to_string(two.ledger().available() >> 20) + " MiB free, a session " +
+              std::to_string(two.full_session().size.device >> 20) + " MiB, the moved one " +
+              std::to_string(a.bytes().device >> 20) + " MiB; " + r.plan_note + ")");
+  }
   {  // the options that give the placement keep it
     setup();
     Engine pinned;
