@@ -75,9 +75,12 @@ struct ShortConvSpec {
 // fold and rewinds, and a copy per checkpoint.
 // Hidden ring: vectors of `ring_width` floats for the last kHring positions;
 // a checkpoint keeps the one before its position.
+struct IndexSpec {
+  int dim = 0, group = 0;
+};
 struct StateTable {
   std::vector<KvSpec> kv;
-  std::vector<int> index_width;
+  std::vector<IndexSpec> index;
   std::vector<GdnDims> gdn;
   std::vector<ShortConvSpec> sconv;
   int ring_width = 0;  // 0: none
@@ -629,6 +632,21 @@ struct ShortConvBuf {
   float *win = nullptr, *replay = nullptr;  // FLYX_ROUND_SLOTS and kGdnReplaySlots slots each
   size_t w_stride = 0, r_stride = 0;        // floats per slot
   float* ckp_win[FLYX_CHECKPOINTS]{};       // host checkpoints
+};
+// Pre-cached materialized QSA group keys + bounded raw-key ring for incomplete tail groups and speculative trees.
+struct IndexBuf {
+  void* groups = nullptr;               // [max_groups, dim] in prec (float / kv16 / uint8_t)
+  float* group_scales = nullptr;        // [max_groups] for kIndexFp8; null otherwise
+  float* raw = nullptr;                 // [raw_ring, dim + 3] raw unpooled keys + 3 MRoPE coords
+  int raw_ring = 0;                     // multiple of group
+  int max_groups = 0;
+  int dim = 0, group = 0;
+  int prec = kIndexFp32;
+  float* ckp_tail[FLYX_CHECKPOINTS]{};  // host checkpoint copy of incomplete tail group [group, dim + 3]
+  IndexCache ref() const { return {groups, group_scales, raw, raw_ring, max_groups, prec}; }
+  size_t group_bytes() const {
+    return prec == kIndexFp8 ? size_t(dim) : size_t(dim) * (prec == kIndexFp16 ? sizeof(kv16) : sizeof(float));
+  }
 };
 
 }  // namespace flyx::cuda

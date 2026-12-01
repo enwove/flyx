@@ -106,6 +106,8 @@ inline void destroy_side(SideStream& s) {
 //                         it its rank divides into), not lora_lanes' choice; other bits
 //   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (one-lane ranks)
 //   attention=split|head  prefill attention in float32 / no KV-head grouping (and no FP8 K/V)
+//   index_prec=fp32|fp16|fp8  QSA materialized group-key precision (default: fp32 exact; fp16: half memory; fp8: e4m3
+//                         with per-group float32 scale, ~1/4 memory)
 //   gemm=rows             every GEMM on the CUDA-core row path
 //   pdl=0|1 programmatic dependent launch off / on (default: the GPU's table)
 //   head_cert=0 greedy choices read the whole head, not the certified head (a softcapped head is never certified)
@@ -227,7 +229,7 @@ struct BackendOptions {
   int pinned_host_mb = -1;  // override pinned host budget in MiB (-1: query DXGI NON_LOCAL on Windows, unlimited else)
   // A QSA layer's K/V (KvBuf::qsa, qsa_cache.cu): qsa_host=auto in host memory where the layout puts positions there
   // (its device part short of the context), 1 always, 0 never.  Ablations and diagnostics: qsa_slots=N the device
-  // cache's groups (0: as the layout's device positions give, at least kIndexTile times the layer's keep);
+  // cache's groups (0: as the layout's device positions give, at least the layer's keep);
   // qsa_window=N at most N positions before a pass read in the ring (0: what it holds); qsa_protect=N tiles a group
   // read lately stays (0: the hand takes any slot the tile does not read); qsa_stats=1 prints each layer's cache
   // counts when its session ends; qsa_trace=N writes its tiles' selections.
@@ -939,9 +941,11 @@ struct flyx_seq {
   std::vector<flyx::cuda::KvBuf> kv;
   std::vector<flyx::cuda::GdnBuf> gdn;
   std::vector<flyx::cuda::ShortConvBuf> sconv;
-  std::vector<float*> index_keys;
+  std::vector<flyx::cuda::IndexBuf> index_bufs;
+  int index_tile = flyx::cuda::kIndexTile;
   float* index_scores = nullptr;
   int* index_selected = nullptr;
+  void* index_select_scratch = nullptr;
   // Every gated delta net's state, window and replay buffers on the device, for a round's commit in two launches
   // (gdn_fold_layers); null where the layers are not alike or their states not 16-byte aligned.
   flyx::cuda::GdnLayer* gdn_layers = nullptr;

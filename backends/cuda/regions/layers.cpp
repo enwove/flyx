@@ -1041,7 +1041,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                    a.index_k_norm.w,
                    a.index_q_norm.eps,
                    a.index_q_norm.offset};
-    float* keys = s->index_keys.at(a.index_state);
+    const IndexCache cache = s->index_bufs.at(a.index_state).ref();
     // A prompt pass's rows that see no more groups than the layer keeps attend to every position before them: the
     // causal attention a layer without an indexer runs in a pass of R rows, their index keys written for the rows
     // after them.  The kernel is the pass's, never by how many of its rows are such (numerics.md: K): a pass of more
@@ -1050,12 +1050,13 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     // positions), whatever they see.
     const int keep = a.budget / a.group;
     // An FP8 cache whose shape the causal kernels do not take (kv_fp8_supported: Flash-Next's 12 query heads a K/V
-    // head) runs every row of its passes as a round's, whatever the pass: still the pass's kernel, never its rows'.
+    // head) runs every row of its passes through the indexed path, whatever the pass: still the pass's kernel (the
+    // wide pass's tensor cores, a round's split-K), never its rows'.
     const bool causal = !kb.ks || kv_fp8_supported(opts(L), nh, nkv, hd);
-    const bool wide = !ps.round && !tree && R > FLYX_MAX_ROWS && causal;
-    const int dense = wide ? std::clamp((keep + 1) * a.group - 1 - s->position, 0, R) : 0;
+    const bool wide = !ps.round && !tree && R > FLYX_MAX_ROWS;
+    const int dense = wide && causal ? std::clamp((keep + 1) * a.group - 1 - s->position, 0, R) : 0;
     if (dense > 0) {
-      index_keys(ix, rv.b.index_proj, keys, dense, s->P, st);
+      index_keys(ix, rv.b.index_proj, cache, dense, s->P, st);
       const float scale = 1.f / std::sqrt(float(hd));
       const float* gate = a.gate ? rv.b.proj + nh * hd : nullptr;
       const bool tensor_cores = !L.round_rows && opts(L).attention != kAttnSplit;
@@ -1072,10 +1073,13 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         if (ix.rope.pos_3d) ix.rope.pos_3d += 3 * dense;
       }
       const size_t q_row = size_t(nh) * hd;
-      indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, keys, s->index_scores,
+      const bool prefill_tc = wide && opts(L).attention != kAttnSplit;
+      const int max_splits = prefill_tc ? 1 : kQsaDecodeSplits;
+      indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, cache, s->index_scores,
                         s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf + dense * q_row, kv, nh,
                         nkv, hd, a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
-                        rv.b.act + dense * q_row, R - dense, P, tree, st, qsa);
+                        rv.b.act + dense * q_row, R - dense, P, tree, st, s->index_tile, rv.b.part, max_splits,
+                        prefill_tc, s->index_select_scratch, qsa);
     }
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
     return;
@@ -2516,8 +2520,26 @@ void compact_path(const Pass& ps) {
       const auto& sc = s->sconv.at(p->state);
       ple_compact({sc.win, sc.replay, sc.w_stride, sc.r_stride}, sc.channels, s->P, s->tree, st);
     }
-  for (size_t i = 0; i < s->index_keys.size(); ++i)
-    compact_index(s->index_keys[i], m->states.index_width[i], s->P, s->tree, st);
+  if (!s->index_bufs.empty()) {
+    std::vector<bool> compacted(s->index_bufs.size(), false);
+    for (const auto& blk : m->blocks)
+      if (const auto* a = std::get_if<AttnBlock>(&blk);
+          a && a->index_state >= 0 && !compacted[size_t(a->index_state)]) {
+        compacted[size_t(a->index_state)] = true;
+        SparseIndex ix{a->index_dim,
+                       a->index_heads,
+                       a->group,
+                       a->budget / a->group,
+                       a->rot,
+                       a->theta,
+                       a->mrope(nullptr),
+                       a->index_q_norm.w,
+                       a->index_k_norm.w,
+                       a->index_q_norm.eps,
+                       a->index_q_norm.offset};
+        compact_index(ix, s->index_bufs.at(a->index_state).ref(), s->P, s->tree, st);
+      }
+  }
   compact_kv(s->tree_kv, s->n_tree_kv, s->tree_kv_bytes, s->P, s->tree, st);
   if (s->gdn_layers) {
     gdn_compact(s->gdn_layers, int(s->gdn.size()), s->gdn[0].replay, s->P, s->tree, st);

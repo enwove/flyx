@@ -59,7 +59,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (!a->q_norm.w != !a->k_norm.w) return no("the attention prep takes q and k norms both or neither");
     if (a->q_norm.w && (a->q_norm.offset != a->k_norm.offset || a->q_norm.eps != a->k_norm.eps))
       return no("the attention prep takes one offset and eps for the q and k norms");
-    // A QSA layer's attention reads FP8 caches of any shape (selected_attention: its prompt passes too, layers.cpp).
+    // A QSA layer reads FP8 caches of any shape (qsa_selected_attention, in prompt passes too: layers.cpp).
     if (m->states.kv[size_t(a->kv)].fp8 && a->index_state < 0 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"

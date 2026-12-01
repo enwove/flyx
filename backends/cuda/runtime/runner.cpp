@@ -127,6 +127,8 @@ void ensure_checkpoint_slot(flyx_seq* s, int c) {
     g.ckp_win[c] = take(size_mul(g.w_stride, sizeof(float)));
   }
   for (auto& sc : s->sconv) sc.ckp_win[c] = take(size_mul(sc.w_stride, sizeof(float)));
+  for (auto& ib : s->index_bufs)
+    ib.ckp_tail[c] = take(size_mul(size_mul(size_t(ib.group), size_t(ib.dim + 3)), sizeof(float)));
   for (size_t i = 0; i < s->kv.size(); ++i) {
     auto& kb = s->kv[i];
     if (!kb.swa_ring) continue;
@@ -162,6 +164,13 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
     move(g.ckp_win[c], g.win + sl * g.w_stride, g.w_stride * sizeof(float));
   }
   for (auto& sc : s->sconv) move(sc.ckp_win[c], sc.win + sl * sc.w_stride, sc.w_stride * sizeof(float));
+  for (auto& ib : s->index_bufs) {
+    const int tail = pos % ib.group;
+    if (tail <= 0) continue;
+    const int slot0 = ((pos / ib.group) * ib.group) % ib.raw_ring;
+    const size_t w = size_t(ib.dim + 3);
+    move(ib.ckp_tail[c], ib.raw + size_t(slot0) * w, size_t(tail) * w * sizeof(float));
+  }
   for (size_t i = 0; i < s->kv.size(); ++i) {
     auto& kb = s->kv[i];
     if (!kb.swa_ring) continue;
@@ -1369,6 +1378,8 @@ int flyx_seq::rewind_floor() const {
     const int64_t window = b.window > 0 ? b.window : m->states.kv[i].window;
     first = std::max(first, flyx::cuda::window_ring_floor(ring_hi, b.ring, b.sink, window));
   }
+  for (const flyx::cuda::IndexBuf& ib : index_bufs)
+    first = std::max(first, flyx::cuda::window_ring_floor(ring_hi, ib.raw_ring, 0, ib.group));
   return int(std::min<int64_t>(first, INT32_MAX));
 }
 
@@ -2343,7 +2354,8 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
       mix(uint64_t(sc.channels));
     }
   }
-  for (int w : m->states.index_width) mix((uint64_t(w) << 32) | 0x515341);
+  for (const IndexBuf& ib : s->index_bufs)
+    mix((uint64_t(ib.dim) << 32) | (uint64_t(ib.group) << 16) | (uint64_t(ib.prec) << 8) | 0x515342ull);
   mix(uint64_t(m->states.ring_width));
   mix(0x5357ull << 48 | uint64_t(snapshot_exact_rows(s->kv_method != FLYX_KV_STRATA, s->strata_from, pos)));
   return h;
@@ -2351,7 +2363,14 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
 
 uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
   uint64_t n = sizeof(SnapshotHeader);
-  for (int w : s->m->states.index_width) n += uint64_t(pos - begin) * w * sizeof(float);
+  for (const IndexBuf& ib : s->index_bufs) {
+    const int g_begin = begin / ib.group, g_end = pos / ib.group;
+    const int tail = pos % ib.group;
+    const uint64_t ng = g_end > g_begin ? uint64_t(g_end - g_begin) : 0;
+    n += ng * ib.group_bytes();
+    if (ib.prec == kIndexFp8) n += ng * sizeof(float);
+    n += uint64_t(tail) * uint64_t(ib.dim + 3) * sizeof(float);
+  }
   for (size_t i = 0; i < s->m->states.kv.size(); ++i) {
     const KvSpec& k = s->m->states.kv[i];
     const KvBuf& b = s->kv[i];
@@ -2380,9 +2399,19 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
                          len, cudaMemcpyDefault, s->st));
     });
   };
-  for (size_t i = 0; i < s->index_keys.size(); ++i) {
-    const size_t w = s->m->states.index_width[i];
-    copy(s->index_keys[i] + size_t(begin) * w, size_t(pos - begin) * w * sizeof(float));
+  for (const IndexBuf& ib : s->index_bufs) {
+    const int g_begin = begin / ib.group, g_end = pos / ib.group;
+    const int tail = pos % ib.group;
+    if (g_end > g_begin) {
+      const size_t gb = ib.group_bytes();
+      copy(static_cast<uint8_t*>(ib.groups) + size_t(g_begin) * gb, size_t(g_end - g_begin) * gb);
+      if (ib.prec == kIndexFp8) copy(ib.group_scales + size_t(g_begin), size_t(g_end - g_begin) * sizeof(float));
+    }
+    if (tail > 0) {
+      const size_t w = size_t(ib.dim + 3);
+      const int slot0 = (g_end * ib.group) % ib.raw_ring;
+      copy(save ? ib.ckp_tail[c] : (ib.raw + size_t(slot0) * w), size_t(tail) * w * sizeof(float));
+    }
   }
   bool host_synced = false;
   for (size_t i = 0; i < s->kv.size(); ++i) {

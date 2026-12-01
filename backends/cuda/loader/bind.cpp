@@ -93,8 +93,8 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
         break;
       case FLYX_STATE_INDEXER:
         expect(s.head_dim > 0 && s.head_dim <= 256, "indexer key width");
-        sm.index.back() = int(m->states.index_width.size());
-        m->states.index_width.push_back(s.head_dim + 3);
+        sm.index.back() = int(m->states.index.size());
+        m->states.index.push_back({s.head_dim, 0});
         break;
       case FLYX_STATE_GDN:
         sm.gdn.back() = int(m->states.gdn.size());
@@ -354,9 +354,12 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
                b.token_budget % b.group_size == 0 && b.index_dim >= a.rot,
            "sparse attention dimensions");
     expect(index_fits(b.index_heads, b.index_dim),
-           "sparse attention indexer wider than its kernels take (dims at most 256; heads x dims at most 1408 at "
-           "128 dims)");
+           "sparse attention indexer wider than its kernels take (dims at most 256; heads x dims at most 4096)");
     a.index_state = state_of(sm.index, b.index_state, "indexer");
+    IndexSpec& is = L.model()->states.index.at(size_t(a.index_state));
+    expect(is.dim == b.index_dim && (is.group == 0 || is.group == b.group_size),
+           "sparse attention block and its indexer state differ in shape");
+    is.group = b.group_size;
     a.index_dim = b.index_dim;
     a.index_heads = b.index_heads;
     a.group = b.group_size;
@@ -2076,9 +2079,23 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       nvfp4_draft_bytes += tensor_dev_bytes(desc->weights[w].t, true, DraftQuant::kNvfp4, true);
     }
   }
+  std::vector<int> index_group(size_t(desc->n_states), 0);
+  for (int i = 0; i < desc->n_blocks; ++i) {
+    const flyx_block& b = desc->blocks[i];
+    if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer && b.attn.index_state >= 0 &&
+        b.attn.index_state < desc->n_states)
+      index_group[size_t(b.attn.index_state)] = b.attn.group_size;
+  }
   for (int i = 0; i < desc->n_states; ++i) {
     const flyx_state& state = desc->states[i];
-    if (state.kind == FLYX_STATE_INDEXER) out->target_kv_bytes_per_position += uint64_t(state.head_dim+3) * sizeof(float);
+    if (state.kind == FLYX_STATE_INDEXER) {
+      const int g = std::max(1, index_group[size_t(i)]);
+      const uint64_t gbytes = bo.kernels.index_prec == kIndexFp8
+                                  ? uint64_t(state.head_dim) + sizeof(float)
+                                  : uint64_t(state.head_dim) *
+                                        (bo.kernels.index_prec == kIndexFp16 ? sizeof(kv16) : sizeof(float));
+      out->target_kv_bytes_per_position += (gbytes + uint64_t(g) - 1) / uint64_t(g);
+    }
     if (state.kind != FLYX_STATE_KV || state.draft) continue;
     const bool fp8 = opts && opts->kv_fp8 && state.layers == 1;
     const uint64_t head_bytes = fp8 ? state.head_dim + sizeof(float) : state.head_dim * sizeof(uint16_t);
