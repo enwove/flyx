@@ -675,6 +675,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("moe_stage_once", &KernelOptions::moe_stage_once),
       kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
       kernel_flag_opt("moe_w4a4_fast", &KernelOptions::moe_w4a4_fast),
+      kernel_flag_opt("moe_group_wide", &KernelOptions::moe_group_wide),
       kernel_flag_opt("prefill_proj_fuse", &KernelOptions::prefill_proj_fuse),
       kernel_flag_opt("attn_rb_stage", &KernelOptions::attn_rb_stage),
       kernel_flag_opt("attn_kv_prefetch", &KernelOptions::attn_kv_prefetch),

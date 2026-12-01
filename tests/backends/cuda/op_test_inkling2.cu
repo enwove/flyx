@@ -4075,6 +4075,96 @@ void test_moe_prompt_fast() {
     check_pairs16("Q8_0 moe_q8_fast", w_dn, false, FLYX_DT_GGML_Q8_0, true, act, I, d_eidx, d_ew, R, top_k, H, sc, L,
                   y);
   }
+  {  // option moe_group_wide: a 2,100-row pass of top 8 (16,800 pairs, past the 16 a thread keeps in registers), whole
+     // and in banks of 4 experts (each bank's pairs filtered from all of them, streamed_prefill's order): the bits of
+     // the 256-thread grouping
+    const int R2 = 2100, k2 = 8, M2 = R2 * k2;
+    seed("moe_group_wide", R2, E, k2, H, I);
+    Vec x2 = randv(size_t(R2) * H, 0.5), lg = randv(size_t(R2) * E, 1.0);
+    for (int r = 0; r < R2; ++r) lg[size_t(r) * E + r % 3] += 2.0;
+    std::vector<int> e2(static_cast<size_t>(M2));
+    Vec w2(static_cast<size_t>(M2));
+    for (int r = 0; r < R2; ++r)
+      ops::moe_route(&lg[size_t(r) * E], nullptr, E, k2, true, true, 1e-20, 1.0, &e2[size_t(r) * k2],
+                     &w2[size_t(r) * k2]);
+    float* d_x2 = up(x2);
+    float* d_w2 = up(w2);
+    int* d_e2 = dev<int>(e2.size());
+    CK(cudaMemcpy(d_e2, e2.data(), e2.size() * sizeof(int), cudaMemcpyHostToDevice));
+    const std::vector<uint8_t> gu_file = random_blocks(qbt, size_t(E) * 2 * I * (H / 32)),
+                               dn_file = random_blocks(qbt, size_t(E) * H * (I / 32));
+    auto experts = [&](const std::vector<uint8_t>& file, int N, int at, int count) {  // experts [at, at + count)
+      const size_t per = file.size() / E;
+      ExpertMat w{};
+      w.n_experts = count;
+      w.N = N;
+      w.blk = up_blocks(FLYX_DT_GGML_Q8_0,
+                        std::vector<uint8_t>(file.begin() + at * per, file.begin() + (at + count) * per), count * N);
+      w.blk.q8 = true;
+      w.rs = w_gu.rs + at;
+      return w;
+    };
+    MoeScratch s2 = sc;
+    s2.pairs = dev<int>(size_t(M2));
+    s2.tasks = dev<MoeTask>(size_t(M2));
+    s2.down_buf = dev<float>(size_t(M2) * H);
+    s2.stage_elems = std::max(size_t(R2) * H, size_t(M2) * I);
+    const size_t qa2 = (s2.stage_elems + 255) / 256 * 256;
+    const size_t qd2 = (((s2.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
+    const size_t qs2 = (((s2.stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
+    uint8_t* stage2 = dev<uint8_t>(std::max(s2.stage_elems * sizeof(bf16), qa2 + qd2 + qs2));
+    s2.q8_a = reinterpret_cast<int8_t*>(stage2);
+    s2.q8_d = reinterpret_cast<float*>(stage2 + qa2);
+    s2.q8_s = reinterpret_cast<float*>(stage2 + qa2 + qd2);
+    s2.bf16_a = reinterpret_cast<bf16*>(stage2);
+    s2.chunk_rows = s2.group_rows = R2;
+    s2.max_top_k = k2;
+    float* act2 = dev<float>(size_t(M2) * I);
+    float* y2 = dev<float>(size_t(R2) * H);
+    const ExpertMat gu_all = experts(gu_file, 2 * I, 0, E), dn_all = experts(dn_file, H, 0, E);
+    std::vector<ExpertMat> gu_banks, dn_banks;
+    for (int at = 0; at < E; at += 4) {
+      gu_banks.push_back(experts(gu_file, 2 * I, at, std::min(4, E - at)));
+      dn_banks.push_back(experts(dn_file, H, at, std::min(4, E - at)));
+    }
+    auto run2 = [&](bool wide) {
+      KernelOptions o = opts(TL);
+      o.moe_mmq = o.moe_q8_fast = true;
+      o.moe_group_wide = wide;
+      Launch L = TL;
+      L.opt = &o;
+      L.pass_rows = R2;
+      std::vector<Vec> got;
+      moe_gate_up(d_x2, H, gu_all, d_e2, R2, k2, I, H, 0.6f, 0.1f, true, act2, I, &s2, L);
+      got.push_back(down(act2, size_t(M2) * I));
+      moe_down(act2, I, dn_all, d_e2, d_w2, R2, k2, H, I, y2, H, false, &s2, L);
+      got.push_back(down(y2, size_t(R2) * H));
+      CK(cudaMemset(act2, 0, size_t(M2) * I * sizeof(float)));
+      for (size_t b = 0; b < gu_banks.size(); ++b)
+        moe_bank_gate_up(d_x2, H, gu_banks[b], d_e2, R2, k2, I, H, 0.6f, 0.1f, true, act2, I, &s2, L, false,
+                         nullptr, {int(b) * 4, gu_banks[b].n_experts, nullptr});
+      got.push_back(down(act2, size_t(M2) * I));
+      for (size_t b = 0; b < dn_banks.size(); ++b)
+        moe_bank_down(act2, I, dn_banks[b], d_e2, d_w2, R2, k2, H, I, y2, H, false, &s2, L, nullptr, 0,
+                      {{int(b) * 4, dn_banks[b].n_experts, nullptr}, true});
+      moe_sum_slots(s2.down_buf, d_w2, R2, k2, H, y2, false, TL.st);
+      got.push_back(down(y2, size_t(R2) * H));
+      return got;
+    };
+    const std::vector<Vec> want2 = run2(false), got2 = run2(true);
+    expect_bits("moe_group_wide Q8_0 gate|up, 2100 rows top 8", got2[0], want2[0]);
+    expect_bits("moe_group_wide Q8_0 down, 2100 rows top 8", got2[1], want2[1]);
+    expect_bits("moe_group_wide Q8_0 gate|up banks of 4", got2[2], want2[2]);
+    expect_bits("moe_group_wide Q8_0 down banks of 4", got2[3], want2[3]);
+    std::vector<const void*> frees = {d_x2, d_w2, d_e2, s2.pairs, s2.tasks, s2.down_buf, stage2, act2, y2,
+                                      gu_all.blk.data, gu_all.blk.scales, dn_all.blk.data, dn_all.blk.scales};
+    for (size_t b = 0; b < gu_banks.size(); ++b)
+      for (const ExpertMat* w : {&gu_banks[b], &dn_banks[b]}) {
+        frees.push_back(w->blk.data);
+        frees.push_back(w->blk.scales);
+      }
+    for (const void* p : frees) cudaFree(const_cast<void*>(p));
+  }
   for (void* p : {(void*)d_x, (void*)d_ew, (void*)d_eidx, (void*)w_gu.blk.data, (void*)w_gu.blk.scales,
                   (void*)w_dn.blk.data, (void*)w_dn.blk.scales, (void*)w_gu.rs, (void*)sc.pairs, (void*)sc.tasks,
                   (void*)sc.n_tasks, (void*)sc.down_buf, (void*)stage, (void*)act, (void*)raw, (void*)y})
