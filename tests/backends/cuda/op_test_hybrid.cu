@@ -138,6 +138,7 @@ struct HybridBox {
 // Inkling-2 shape (K = 2304, I = 1152, top-8) too, whose GEMMs take the variants that shape takes.
 struct HybridRoundShape {
   int E = 8, top_k = 2, K = 512, I = 64;
+  int threads = 2, rounds = 1;  // the pool's workers; the rounds run one after the other, each checked
 };
 
 void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoundShape shape = {}) {
@@ -186,7 +187,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
 
   const int stride = cpu_gate_up_stride(dtype), blocks = K / 256;
   const size_t payload_bytes = size_t(E) * N * blocks * stride, scale_bytes = size_t(E) * N * blocks * 2;
-  HybridPool pool(2, cpu_gate_up_isa());
+  HybridPool pool(shape.threads, cpu_gate_up_isa());
   uint8_t* held_host = nullptr;  // held: the online share, in mapped host memory as the pool keeps it
   const volatile uint8_t* held_share = nullptr;
   if (mode == HybridMode::held) {
@@ -244,6 +245,10 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   }
   // The setup's memsets and copies ran on the legacy stream, which two mailboxes' non-blocking streams do not wait
   // for: a busy device could otherwise clear a visit's count or its outputs after the round wrote them.
+  CK(cudaDeviceSynchronize());
+  for (int round = 0; round < shape.rounds; ++round) {
+  if (round)
+    for (int i = 0; i < boxes; ++i) CK(cudaMemset(hb[size_t(i)].out, 0xff, size_t(M) * ld * sizeof(float)));
   CK(cudaDeviceSynchronize());
   pool.wake();
   const int wait_us = mode == HybridMode::late ? 300 : 200000;
@@ -319,10 +324,17 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
                        // the wait recorded for the CPU's online take: this generation, waited for or not
                        (!handed || hb[size_t(i)].box->waited_gen == v.gen) &&
                        (!handed || v.late == (hb[size_t(i)].box->waited_ns == kHybridWaitedLate));
+    if (shape.rounds > 1 && same && state && round + 1 < shape.rounds) continue;  // one line for the rounds
     check(same && state, std::string("hybrid round ") + bt.name + " K=" + std::to_string(K) +
                              " R=" + std::to_string(R) +
-                             (fused ? " fused " : " raw ") + names[int(mode)] + ": the round's bits (CPU pairs " +
-                             std::to_string(v.count) + ", late " + std::to_string(v.late) + ")");
+                             (fused ? " fused " : " raw ") + names[int(mode)] +
+                             (shape.rounds > 1 ? ", " + std::to_string(shape.threads) + " workers, round " +
+                                                     std::to_string(round + 1) + " of " + std::to_string(shape.rounds)
+                                               : std::string()) +
+                             ": the round's bits (CPU pairs " + std::to_string(v.count) + ", late " +
+                             std::to_string(v.late) + ")");
+    if (!(same && state)) round = shape.rounds;
+  }
   }
   for (int i = 0; i < boxes; ++i) {
     pool.remove(hb[size_t(i)].box);
@@ -568,6 +580,10 @@ void test_hybrid_gate_up() {
       for (bool fused : {true, false})
         for (HybridMode mode : {HybridMode::in_time, HybridMode::late})
           hybrid_round_case(dtype, R, fused, mode, HybridRoundShape{16, 8, 2304, 1152});
+  // 64 workers, more than the machine's CPUs, and 48 rounds of two mailboxes one after the other, so visits alternate
+  // slots and workers are preempted mid-visit: one preempted as its chunk counts as done must not take the count of a
+  // later visit that reused the slot and answer that visit early (each round's bits checked).
+  hybrid_round_case(FLYX_DT_GGML_IQ2_XXS, 4, true, HybridMode::two, HybridRoundShape{8, 2, 512, 64, 64, 48});
 }
 
 }  // namespace flyx::optest

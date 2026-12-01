@@ -176,8 +176,12 @@ bool HybridPool::take_chunk() {
     if (!cursor_.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel, std::memory_order_acquire)) continue;
     run_chunk(v, next);
     // The last chunk's worker answers, after every chunk's outputs (acq_rel on done orders them before), and only then
-    // marks the visit answered: until then the visit, and so its slot, stays the current one.
-    if (v.done.fetch_add(1, std::memory_order_acq_rel) + 1 == v.chunks.load(std::memory_order_relaxed)) {
+    // marks the visit answered: until then the visit, and so its slot, stays the current one.  The chunk count is
+    // read before this worker's chunk counts as done: from then on the others can finish the visit and the lead start
+    // the next two, the second in this slot (start() writes its count), and a worker preempted after its increment
+    // would compare it with that visit's count and answer it early.
+    const int chunks = v.chunks.load(std::memory_order_acquire);
+    if (v.done.fetch_add(1, std::memory_order_acq_rel) + 1 == chunks) {
       std::atomic_thread_fence(std::memory_order_seq_cst);
       v.box->ticket = v.failed.load(std::memory_order_relaxed) ? (v.gen | kHybridRefused) : v.gen;
       v.answered.store(true, std::memory_order_release);
