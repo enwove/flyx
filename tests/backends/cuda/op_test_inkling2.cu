@@ -1850,29 +1850,39 @@ void test_inkling2_moe() {
   test_moe_gate_up_rules();
   test_moe_dp4a_variants();
   std::printf("inkling2 moe (route, situ, gate_up, down)\n");
-  // 1. moe_route: sigmoid+bias and softmax.
-  for (int sig : {1, 0}) {
-    const int R = 11, E = 64, top_k = 4;
-    seed("inkling2_moe_route", sig, R, E, top_k);
+  // 1. moe_route: sigmoid+bias and softmax; Qwen4-35B-A3B's (softmax over 256, top 8, renormalized, and with
+  // norm_topk_prob false) and Qwen3.8-Flash-Next's (512, top 10).
+  struct Route {
+    int sig, E, top_k, norm;
+    float scale;
+  };
+  for (const Route& rt : {Route{1, 64, 4, 1, 2.5f}, Route{0, 64, 4, 1, 2.5f}, Route{0, 256, 8, 1, 1.f},
+                          Route{0, 256, 8, 0, 1.f}, Route{0, 512, 10, 1, 1.f}}) {
+    const int R = 11, E = rt.E, top_k = rt.top_k, sig = rt.sig;
+    if (E == 64) seed("inkling2_moe_route", sig, R, E, top_k);
+    else seed("inkling2_moe_route", sig, R, E, top_k, rt.norm);
     Vec logits = randv(size_t(R) * E, 1.5);
     Vec bias = sig ? randv(size_t(E), 0.2) : Vec{};
     float* dl = up(logits);
     float* db = sig ? up(bias) : nullptr;
     int* di = dev<int>(size_t(R) * top_k);
     float* dw = dev<float>(size_t(R) * top_k);
-    moe_route(dl, db, R, E, top_k, sig != 0, true, 1e-20f, 2.5f, di, dw, TL);
+    moe_route(dl, db, R, E, top_k, sig != 0, rt.norm != 0, 1e-20f, rt.scale, di, dw, TL);
     auto got_i = down_i(di, size_t(R) * top_k);
     Vec got_w = down(dw, size_t(R) * top_k);
 
     std::vector<int> want_i(size_t(R) * top_k);
     Vec want_w(size_t(R) * top_k);
     for (int r = 0; r < R; ++r)
-      ops::moe_route(&logits[size_t(r) * E], sig ? bias.data() : nullptr, E, top_k, sig != 0, true, 1e-20, 2.5,
-                     &want_i[size_t(r) * top_k], &want_w[size_t(r) * top_k]);
+      ops::moe_route(&logits[size_t(r) * E], sig ? bias.data() : nullptr, E, top_k, sig != 0, rt.norm != 0, 1e-20,
+                     rt.scale, &want_i[size_t(r) * top_k], &want_w[size_t(r) * top_k]);
+    const std::string what = std::string(sig ? "moe_route sigmoid+bias" : "moe_route softmax") +
+                             (E == 64 ? "" : " E=" + std::to_string(E) + " top " + std::to_string(top_k) +
+                                                 (rt.norm ? "" : " unnormalized"));
     bool idx_ok = (got_i == want_i);
-    std::printf("  %-4s %-48s\n", idx_ok ? "ok" : "FAIL", sig ? "moe_route sigmoid+bias indices" : "moe_route softmax indices");
+    std::printf("  %-4s %-48s\n", idx_ok ? "ok" : "FAIL", (what + " indices").c_str());
     if (!idx_ok) ++g_fail;
-    expect(sig ? "moe_route sigmoid+bias weights" : "moe_route softmax weights", got_w, want_w, 1e-5);
+    expect(what + " weights", got_w, want_w, 1e-5);
     cudaFree(dl);
     if (db) cudaFree(db);
     cudaFree(di);
