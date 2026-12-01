@@ -32,7 +32,7 @@ static IndexCache make_index_cache(int max_groups, int raw_ring, int dim, int pr
 }
 
 static void upload_index_prefix(const SparseIndex& ix, const IndexCache& cache, const std::vector<float>& raw_keys,
-                                int base) {
+                                int base, const int* coords = nullptr) {
   const int chunk = std::max(ix.group, std::min(2048, cache.raw_ring / 2));
   std::vector<float> packed(size_t(chunk) * (ix.heads + 1) * ix.dim, 0.f);
   float* d_packed = dev<float>(packed.size());
@@ -44,7 +44,9 @@ static void upload_index_prefix(const SparseIndex& ix, const IndexCache& cache, 
     }
     CK(cudaMemcpy(d_packed, packed.data(), size_t(take) * (ix.heads + 1) * ix.dim * sizeof(float),
                   cudaMemcpyHostToDevice));
-    index_keys(ix, d_packed, cache, take, params(off), 0);
+    SparseIndex part = ix;
+    part.rope.pos_3d = coords ? coords + size_t(off) * 3 : nullptr;
+    index_keys(part, d_packed, cache, take, params(off), 0);
   }
   CK(cudaDeviceSynchronize());
 }
@@ -294,12 +296,23 @@ void test_sparse_index_wide(bool fp8, bool rotary) {
   }
   const Vec q = randv(R * nh * hd, 1.0), gate = randv(R * nh * hd);
   const TestKv tkv = make_test_kv(positions, nkv, hd, fp8);
+  // Give each uneven [11, 11, 10] MRoPE section a distinct coordinate in the prefix and new rows.
+  auto coord = [](int t, int a) {
+    return a == 0 ? t : (a == 1 ? (t % 37) * 3 + 5 : (t % 29) * 7 + 11);
+  };
+  const int* coords = nullptr;
   auto* ones = up(Vec(D, 1));
   MRoPE mrope{};
-  if (rotary) mrope = MRoPE{{sec[0], sec[1], sec[2]}, 1, nullptr};
+  if (rotary) {
+    std::vector<int> pos3d(size_t(positions) * 3);
+    for (int t = 0; t < positions; ++t)
+      for (int a = 0; a < 3; ++a) pos3d[size_t(t) * 3 + a] = coord(t, a);
+    coords = upload_values(pos3d.data(), pos3d.size());
+    mrope = MRoPE{{sec[0], sec[1], sec[2]}, 1, coords + size_t(base) * 3};
+  }
   SparseIndex ix{D, Q, G, keep, rot, theta, mrope, ones, ones, 1e-6f, 0.f};
   IndexCache cache = make_index_cache(groups + 2, 4096, D, kIndexFp32);
-  upload_index_prefix(ix, cache, raw_keys, base);
+  upload_index_prefix(ix, cache, raw_keys, base, coords);
   float* out = dev<float>(R * nh * hd);
   int* selected = dev<int>(kIndexTile * keep);
   float* scores = dev<float>(size_t(kIndexTile) * (groups + 1));
@@ -317,14 +330,14 @@ void test_sparse_index_wide(bool fp8, bool rotary) {
     const int visible = base + r + 1, seen = visible / G, pos_r = base + r;
     Vec rq(Q * D), pooled(D), scores_r(seen);
     for (int h = 0; h < Q; ++h)
-      ops::prep_head_3d(&query[h * D], weights.data(), D, 1e-6, 0, pos_r, pos_r, pos_r, theta, rot, sec, true,
-                        rq.data() + h * D);
+      ops::prep_head_3d(&query[h * D], weights.data(), D, 1e-6, 0, coord(pos_r, 0), coord(pos_r, 1), coord(pos_r, 2),
+                        theta, rot, sec, true, rq.data() + h * D);
     for (int g = 0; g < seen; ++g) {
       std::fill(pooled.begin(), pooled.end(), 0.0);
       for (int j = 0; j < G; ++j)
         for (int d = 0; d < D; ++d) pooled[d] += double(raw_keys[size_t(g * G + j) * D + d]) / G;
-      ops::prep_head_3d(pooled.data(), weights.data(), D, 1e-6, 0, g * G, g * G, g * G, theta, rot, sec, true,
-                        pooled.data());
+      ops::prep_head_3d(pooled.data(), weights.data(), D, 1e-6, 0, coord(g * G, 0), coord(g * G, 1), coord(g * G, 2),
+                        theta, rot, sec, true, pooled.data());
       scores_r[g] = ops::qsa_score(rq.data(), pooled.data(), Q, D);
       want_scores.push_back(scores_r[g]);
       kernel_scores.push_back(got_scores[size_t(r) * (groups + 1) + g]);

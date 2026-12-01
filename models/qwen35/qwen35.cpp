@@ -227,6 +227,12 @@ int Qwen35::attention(const std::string& p, const Config& c, bool draft) {
 int Qwen35::gdn(const std::string& p, const Config& c) {
   Tables& T = tables_;
   const int H = c.hidden, C = 2 * c.nk * c.dk + c.nv * c.dv;
+  if (gguf_) {
+    const std::string qkv = n(p + "gdn.qkv");
+    const std::string bp = qkv.substr(0, qkv.size() - std::string("attn_qkv.weight").size());
+    T.split_merged(bp, "attn_qkv_gate.weight", "attn_qkv.weight", C, "attn_gate.weight", c.nv * c.dv);
+    T.split_merged(bp, "ssm_beta_alpha.weight", "ssm_beta.weight", c.nv, "ssm_alpha.weight", c.nv);
+  }
   flyx_state st{};
   st.kind = FLYX_STATE_GDN;
   st.nk = c.nk;
@@ -261,6 +267,11 @@ int Qwen35::gdn(const std::string& p, const Config& c) {
 }
 
 int Qwen35::mlp(const std::string& p, const Config& c) {
+  if (gguf_) {
+    const std::string gate = n(p + "mlp.gate");
+    const std::string bp = gate.substr(0, gate.size() - std::string("ffn_gate.weight").size());
+    tables_.split_merged(bp, "ffn_gate_up.weight", "ffn_gate.weight", c.inter, "ffn_up.weight", c.inter);
+  }
   return tables_.mlp_block(p, c.hidden, c.inter, one(), c.eps, name_fn());
 }
 

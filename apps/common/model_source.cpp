@@ -842,7 +842,16 @@ bool fetch_model(const std::string& model, const std::vector<std::string>& draft
   *out = {};
   for (const std::string& f : shards) {  // a path as given where it is one, else with its "~" expanded
     if (allow_path && !allow_path(f)) return *err = f + ": path is not allowed by remote path policy", false;
-    out->shards.push_back(exists_on_disk(f) ? f : expand_tilde(f));
+    std::string resolved = f;
+    if (!exists_on_disk(f)) {
+      const std::string expanded = expand_tilde(f);
+      if (expanded != f) {
+        if (allow_path && !allow_path(expanded))
+          return *err = expanded + ": path is not allowed by remote path policy", false;
+        resolved = expanded;
+      }
+    }
+    out->shards.push_back(std::move(resolved));
   }
   hub::Repo repo;
   if (!one(model, progress, stop, &out->model, &repo, err, allow_path)) return false;

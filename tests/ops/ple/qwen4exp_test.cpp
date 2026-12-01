@@ -1,10 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
 #include <array>
+#include <cmath>
 #include <vector>
 
 #include "ops/ple/ref.h"
 #include "ops/qsa/ref.h"
+#include "ops/rope/ref.h"
 #include "tests/common/check.h"
 
 using flyx::test::check;
@@ -61,5 +63,27 @@ int main() {
     check(selected == wanted, "complete groups and unconditionally visible trailing tokens in KV order");
   }
   check(qsa_positions({1, 1, 1}, 12, 4, 8) == std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7}), "stable tied groups");
+  {
+    // Uneven [11, 11, 10] interleaved 3-axis MRoPE with distinct per-axis coordinates (T, H, W).
+    constexpr int rot = 64, half = rot / 2, sec[3] = {11, 11, 10}, pos[3] = {17, 53, 91};
+    constexpr double theta = 10000000.0;
+    int counts[3] = {0, 0, 0};
+    for (int i = 0; i < half; ++i) ++counts[mrope_axis(i, sec, true)];
+    check(counts[0] == 11 && counts[1] == 11 && counts[2] == 10 && mrope_axis(30, sec, true) == 0 &&
+              mrope_axis(31, sec, true) == 1 && mrope_axis(29, sec, true) == 2,
+          "uneven [11, 11, 10] interleaved MRoPE axis counts and tail boundary");
+    std::vector<double> x(rot), orig(rot);
+    for (int i = 0; i < rot; ++i) orig[i] = x[i] = std::sin(0.37 * (i + 1));
+    rope_3d(x.data(), pos[0], pos[1], pos[2], theta, rot, sec, true);
+    bool exact = true;
+    for (int i = 0; i < half; ++i) {
+      const int axis = (i % 3 == 1 && i < 33) ? 1 : ((i % 3 == 2 && i < 30) ? 2 : 0);
+      const double a = pos[axis] / std::pow(theta, (2.0 * i) / rot);
+      const double c = std::cos(a), s = std::sin(a);
+      exact = exact && std::abs(x[i] - (orig[i] * c - orig[i + half] * s)) < 1e-14 &&
+              std::abs(x[i + half] - (orig[i + half] * c + orig[i] * s)) < 1e-14;
+    }
+    check(exact, "uneven [11, 11, 10] 3-axis MRoPE rotates each pair by its distinct axis coordinate");
+  }
   return flyx::test::finish("qwen4exp");
 }

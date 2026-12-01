@@ -1006,10 +1006,12 @@ int run_command(int argc, char** argv) {
     EngineOptions files_only;
     files_only.speculative = false;
     files_only.vision = false;
+    files_only.shards = a.engine.shards;
     if (!apps::fetch_named(&a.model, engine ? &a.engine : &files_only, &err)) {
       std::fprintf(stderr, "error: %s\n", err.c_str());
       return 1;
     }
+    if (!engine) a.engine.shards = files_only.shards;
   }
   if (a.cmd == "run") return cmd_run(a);
   if (a.cmd == "chat") return cmd_chat(a);

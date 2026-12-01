@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -1098,6 +1100,8 @@ __global__ void k_split(const float* __restrict__ x, int ldx, int K, int total, 
 // ---- launchers ------------------------------------------------------------------------------
 void gemm_rows(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                cudaStream_t st) {
+  if (K <= 0 || (K % 8) != 0)
+    throw std::logic_error("CUDA gemm_rows requires K to be a positive multiple of 8, got " + std::to_string(K));
   for (int r0 = 0; r0 < rows; r0 += 16) {
     const int rr = rows - r0 < 16 ? rows - r0 : 16;
     const float* xp = x + size_t(r0) * ldx;

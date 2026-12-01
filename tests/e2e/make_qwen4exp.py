@@ -493,7 +493,7 @@ def _write_qwen4_variants(out, stem, keys, apart, merged, gdn_layers, tokenizer)
     _write_gguf(out / ("mtp-" + stem + ".gguf"), "qwen4exp", mtp_keys, [x for x in apart if x[0].startswith("blk.4.")])
 
 
-def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
+def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4):
     """Qwen4-35B-A3B's shape scaled down (Qwen/Qwen4-35B-A3B-1118, served as qwen4_exp by sgl-project/sglang#54234;
     its dimensions from the SGLang and aiter PRs): three GDN layers to one QSA layer, 16 query heads over 2 K/V heads,
     partial rotary 0.25, a hyper-connection rank other than Flash-Next's, 8 of 16 routed experts and a shared one, PLE
@@ -504,11 +504,13 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
     as the PLE-less and PLE-only files of llama.cpp's --no-ple / --ple-only (#31185), whole and as a split in three
     whose third file holds the table alone (qwen4_split/, and qwen4_split_partial/ without that file).  budget: the
     indexer's tokens; past 8, a 120-token prompt (qwen4_wide: 16 groups kept, the first 67 positions attending to every
-    one before them, a boundary past a round's 16 rows)."""
+    one before them, a boundary past a round's 16 rows).  interval: full_attention_interval (2 puts a GDN+PLE layer
+    and a second QSA layer after the first QSA layer so its outputs flow into later layers' states)."""
     torch.manual_seed(27182)
     ctx = 128 if budget <= 8 else 256
     H, C, R, D, I, E, DI = 64, 4, 32, 64, 32, 16, 32
     nk, nv, dk = 2, 4, 32
+    ple_idx = 1 if (1 + 1) % interval != 0 else 2
     tokens = sorted(ByteLevel.alphabet()) + ["aa", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
     tokens += QWEN4_MARKERS + ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
     img_tok = tokens.index("<|image_pad|>")
@@ -521,7 +523,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
         hc_lowrank=R,
         head_dim=D,
         num_hidden_layers=4,
-        full_attention_interval=4,
+        full_attention_interval=interval,
         num_attention_heads=16,
         num_key_value_heads=2,
         linear_key_head_dim=dk,
@@ -542,7 +544,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
             mrope_section=[3, 3, 2],
             mrope_interleaved=True,
         ),
-        ple_layer_ids=[2],
+        ple_layer_ids=[ple_idx + 1],
         ple_embed_dim=16 * 128,
         ngram_size=3,
         heads_per_ngram=8,
@@ -565,16 +567,18 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
                 v.normal_(0.0, 0.13)
             v.copy_(v.bfloat16().float())
         # Opposite pairs of indexer heads: a group's score is |a| + |b|, no exact zero ties for the oracle.
-        index_qk = model.model.layers[3].self_attn.indexer.index_qk_proj.weight
-        index_qk[DI : 2 * DI].copy_(-index_qk[:DI])
-        index_qk[3 * DI : 4 * DI].copy_(-index_qk[2 * DI : 3 * DI])
+        for layer in model.model.layers:
+            if layer.layer_type != "linear_attention":
+                index_qk = layer.self_attn.indexer.index_qk_proj.weight
+                index_qk[DI : 2 * DI].copy_(-index_qk[:DI])
+                index_qk[3 * DI : 4 * DI].copy_(-index_qk[2 * DI : 3 * DI])
 
     keys = [("u32", k, v) for k, v in {
         "embedding_length": H,
         "context_length": ctx,
         "block_count": 5,
         "nextn_predict_layers": 1,
-        "full_attention_interval": 4,
+        "full_attention_interval": interval,
         "hyper_connection.count": C,
         "hyper_connection.low_rank": R,
         "ssm.group_count": nk,
@@ -596,7 +600,8 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
         "expert_shared_feed_forward_length": I,
     }.items()]
     keys += [("f32", "rope.freq_base", 10000000.0), ("f32", "attention.layer_norm_rms_epsilon", 1e-6)]
-    keys += [("arr", "attention.compress_ratios", [0, 0, 0, 4, 4]), ("arr", "rope.dimension_sections", [3, 3, 2, 0])]
+    ratios = [4 if (i + 1) % interval == 0 else 0 for i in range(4)] + [4]
+    keys += [("arr", "attention.compress_ratios", ratios), ("arr", "rope.dimension_sections", [3, 3, 2, 0])]
     if gate != "sigmoid":
         keys.append(("str", "ssm.output_gate_type", gate))
 
@@ -685,7 +690,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
             for k in ("key", "query", "conv"):
                 tensor(p + "ple_norm_" + k + ".weight", 1 + getattr(b, "norm_" + k).weight)
             tensor(p + "ple_conv1d.weight", b.conv1d.weight[:, 0])
-    assert gdn_layers == [0, 1, 2] and keys and model.model.layers[1].ple is not None
+    assert gdn_layers == [i for i in range(4) if (i + 1) % interval != 0] and keys and model.model.layers[ple_idx].ple is not None
     _add_mtp_block(t, 4, H, C, R, D, I, len(tokens), np.random.default_rng(7401), heads=16, kv_heads=2, experts=E,
                    index_heads=4)
 
@@ -746,8 +751,8 @@ def _add_plain_mtp_block(t, p, H, D, I, heads, kv_heads, rng):
     _add_dense_ffn(t, p, H, I, rng)
 
 
-def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=True, ple=False, mtp=False, qsa=True,
-                     gdn=True, gdn_dim=32, variant=None, norm_topk=True, extra=()):
+def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=True, hc_rank=32, ple=False, mtp=False,
+                     qsa=True, gdn=True, gdn_dim=32, variant=None, norm_topk=True, extra=()):
     """A Qwen4 release's network scaled down, read as qwen4exp under another architecture name, against Transformers
     (Qwen4ExpForCausalLM, with dense: Qwen4ExpTextMLP in place of each layer's routed experts, as the dense Qwen4 sizes
     have; tied: lm_head the embedding's table, no output.weight) where it has hyper-connections, else against the
@@ -761,7 +766,7 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     the tokenizer's writer, for the files a load refuses."""
     torch.manual_seed(14142 + experts + dense)
     rng = np.random.default_rng(9100 + experts + dense)
-    H, C, R, D, I, DI = 64, 4, 32, 64, 32, 32
+    H, C, R, D, I, DI = 64, 4, hc_rank, 64, 32, 32
     nk, nv, dk = 2, 4, gdn_dim
     layers, interval = 4, 4 if gdn else 1
     tokens = sorted(ByteLevel.alphabet()) + ["aa", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
@@ -1032,6 +1037,8 @@ def write_qwen4_family(out):
     keys, merged, tok = write_qwen4_size(out, "qwen4_4b", "qwen4", dense=128, tied=True, ple=True)
     _write_gguf(out / "qwen4_bad_ple.gguf", "qwen4", [k for k in keys if not k[1].startswith("hyper_connection.")],
                 merged, tok)
+    _write_gguf(out / "qwen4_bad_dense_no_ffn.gguf", "qwen4",
+                [k for k in keys if k[1] != "feed_forward_length"], merged, tok)
     write_qwen4_size(out, "qwen4_27b", "qwen4dense", dense=128, mtp=True, variant="gate_up")
     keys, merged, tok = write_qwen4_size(out, "qwen4_35b", "qwen4_moe", experts=256, ple=True, mtp=True,
                                          variant="gate_up_exps")
@@ -1042,6 +1049,8 @@ def write_qwen4_family(out):
                 merged + [("blk.0.ffn_norm.weight", np.ones(64, np.float32), None)], tok)
     write_qwen4_size(out, "qwen4_attn", "qwen4", dense=128, hc=False, qsa=False, gdn=False)
     write_qwen4_size(out, "qwen4_qsa_snapshot", "qwen4_dense", dense=128, tied=True, hc=False, gdn_dim=128)
+    write_qwen4_size(out, "qwen4_plain_moe", "qwen4moe", experts=16, hc=False, qsa=False, gdn=False)
+    write_qwen4_size(out, "qwen4_bad_hc_rank", "qwen4", dense=128, hc=True, hc_rank=12)
     write_qwen4_size(out, "qwen4_unnormed", "qwen4moe", experts=16, norm_topk=False,
                      extra=[("bool", "expert_weights_norm", False), ("u32", "expert_gating_func", 1),
                             ("f32", "expert_weights_scale", 0.0)])
@@ -1583,7 +1592,7 @@ if __name__ == "__main__":
     write_fixture(target, False, wide=True, nvfp4=True)
     write_qwen4(target)
     write_qwen4(target, gate="silu", stem="qwen4_silu")
-    write_qwen4(target, stem="qwen4_wide", budget=64)
+    write_qwen4(target, stem="qwen4_wide", budget=64, interval=2)
     write_qwen4_family(target)
     write_mmproj(target, proj_dim=64, stem="qwen4exp_mmproj")
     write_mmproj(target, proj_dim=32, stem="qwen4exp_mmproj_bad")
