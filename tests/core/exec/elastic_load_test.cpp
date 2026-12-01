@@ -128,6 +128,8 @@ uint64_t g_sticky_bytes = 0, g_weights_extra = 0;
 // Residency changes up that move half the way, then find the device short (FLYX_ERR_OOM, the pages moved standing),
 // the next this many.
 int g_partial_grows = 0;
+// Residency changes up the driver refuses at their first remap for a moment (WDDM), nothing moved: the next this many.
+int g_remap_refusals = 0;
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
 
 
@@ -430,6 +432,11 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   if (experts < 0) return 0;  // asked only: nothing moves
   const int now = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
   const int to = std::clamp(int(experts), 0, g_model_experts);
+  if (g_remap_refusals > 0 && to > now) {
+    --g_remap_refusals;
+    g_err = "set_expert_residency: the driver refused a remap (the test's)";
+    return -1;
+  }
   if (g_partial_grows > 0 && to > now) {
     --g_partial_grows;
     const int part = now + (to - now) / 2;
@@ -569,6 +576,7 @@ void reset_hooks() {
   g_fail_seqs_on_move = g_seq_failures = 0;
   g_sticky_bytes = g_weights_extra = 0;
   g_partial_grows = 0;
+  g_remap_refusals = 0;
   g_pass_rows.clear();
 }
 
@@ -971,6 +979,40 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(unsaved.experts) + " experts and " + std::to_string(unsaved.device_positions) +
               " positions refused, " + std::to_string(after.experts) + " and " + std::to_string(after.device_positions) +
               " now; " + vc.why + ")");
+  }
+  {  // A move down undone, its way back refused once by the driver (a remap, for a moment): the same count again,
+     // not a step down (it walked the split down on any error)
+    setup();
+    Engine rw;
+    if (!rw.load(model, options(""), &err)) {
+      check(false, "request plans: remap refused: load: " + err);
+      return;
+    }
+    Session rs(&rw);
+    if (!rs.init(&err)) {
+      check(false, "request plans: remap refused: session: " + err);
+      return;
+    }
+    Engine::PlanQuery sq;
+    sq.prompt = 24;
+    sq.expected_length = 32;
+    Engine::PlanEstimate fewer = rw.plan_estimate(sq, rs.plan());
+    const int at = rw.plan_facts(rs.plan()).experts;
+    fewer.experts = at - 1;
+    fewer.request_ms = 1e300;
+    Engine::PlanChange rc;
+    g_fail_seqs_on_move = 1;  // the session refused beside the new split: the move undone
+    g_remap_refusals = 1;     // and the way back up refused once
+    rw.plan_move(rs, fewer, {}, "test: a remap refused on the way back", &rc);
+    g_remap_refusals = 0;
+    g_seq_failures = 0;
+    const int recorded = rw.plan_facts(rs.plan()).experts;
+    check(at > 0 && rs.seq() && rw.plan_dynamic() && recorded == at && int(g_used_experts) - 1 == at &&
+              rc.why.find("the split undone") != std::string::npos &&
+              rc.why.find("undone to") == std::string::npos,
+          "a remap refused on the way back: the same count again, back at " + std::to_string(at) + " (" +
+              std::to_string(recorded) + " recorded, " + std::to_string(int(g_used_experts) - 1) +
+              " on the device; " + rc.why + ")");
   }
   {  // the options that give the placement keep it
     setup();
