@@ -1160,6 +1160,92 @@ void bench_flash(int argc, char** argv) {
                   (void*)P})
     cudaFree(p);
 }
+// Index keys as write_index keeps them: `dim` raw values and the three rotary coordinates of the position.
+__global__ void k_fill_index_keys(float* keys, int positions, int dim, uint32_t seed) {
+  const size_t width = size_t(dim) + 3, n = size_t(positions) * width;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const size_t pos = i / width, d = i % width;
+    keys[i] = d < size_t(dim) ? float(weight_hash(i, seed) >> 8) * (2.f / 16777216.f) - 1.f : __int_as_float(int(pos));
+  }
+}
+
+// cuda_bench qsa [ROWS...]: QSA (indexed attention, kernels/indexed_attention.cu) at Qwen4-35B-A3B's shape per layer
+// (16 query heads over 2 KV heads of 256 dims, partial rotary 64 interleaved over [11, 11, 10]; the indexer's 4 heads
+// of 128 dims scoring groups of 4 keys, its 2048 tokens: 512 groups) at 8K, 32K, 128K and 256K positions: us a layer
+// for a pass of ROWS rows ending there (1: decoding; 8: a round of drafts; 1024: a prompt pass's chunk), binary16
+// K/V, and the bytes a position takes (K/V and the indexer's raw keys).
+void bench_qsa(int argc, char** argv) {
+  header();
+  const int nh = 16, nkv = 2, hd = 256, dim = 128, heads = 4, group = 4, keep = 2048 / group;
+  std::vector<int> row_counts;
+  for (int i = 2; i < argc; ++i) row_counts.push_back(std::atoi(argv[i]));
+  if (row_counts.empty()) row_counts = {1, 8, 1024};
+  cudaStream_t st = nullptr;  // time_ms's events are on the default stream
+  const int max_rows = *std::max_element(row_counts.begin(), row_counts.end());
+  float* ones;
+  CK(cudaMalloc(&ones, dim * 4));
+  k_fill_f<<<1, 128>>>(ones, dim, 1u, 1.f, 0.f);
+  SparseIndex ix{dim, heads, group, keep, 64, 10000000.0, MRoPE{{11, 11, 10}, 1, nullptr}, ones, ones, 1e-6f, 0.f};
+  float *proj, *q, *gate, *out;
+  CK(cudaMalloc(&proj, size_t(max_rows) * (heads + 1) * dim * 4));
+  CK(cudaMalloc(&q, size_t(max_rows) * nh * hd * 4));
+  CK(cudaMalloc(&gate, size_t(max_rows) * nh * hd * 4));
+  CK(cudaMalloc(&out, size_t(max_rows) * nh * hd * 4));
+  k_fill_f<<<256, 256>>>(q, size_t(max_rows) * nh * hd, 41u, -1.f, 2.f);
+  k_fill_f<<<256, 256>>>(gate, size_t(max_rows) * nh * hd, 43u, -1.f, 2.f);
+  DevParams* P;
+  CK(cudaMalloc(&P, sizeof(DevParams)));
+  const size_t kv_bytes = size_t(2) * nkv * hd * 2, index_bytes = size_t(dim + 3) * 4;
+  std::printf("QSA layer (16 x 256 heads over 2, indexer 4 x 128, groups of 4, top 2048): us a layer; a position "
+              "keeps %zu B (K/V binary16 %zu, index keys float32 %zu)\n",
+              kv_bytes + index_bytes, kv_bytes, index_bytes);
+  for (int ctx : {8192, 32768, 131072, 262144}) {
+    const size_t cells = size_t(ctx) * nkv * hd;
+    kv16 *K, *V;
+    float *keys, *scores;
+    int* selected;
+    CK(cudaMalloc(&K, cells * 2));
+    CK(cudaMalloc(&V, cells * 2));
+    CK(cudaMalloc(&keys, size_t(ctx) * (dim + 3) * 4));
+    const int stride = ctx / group + 1;
+    CK(cudaMalloc(&scores, size_t(kIndexTile) * stride * 4));
+    CK(cudaMalloc(&selected, size_t(kIndexTile) * keep * 4));
+    k_fill_kv<<<1024, 256>>>(K, cells, 31u, -1.f, 2.f);
+    k_fill_kv<<<1024, 256>>>(V, cells, 37u, -1.f, 2.f);
+    k_fill_index_keys<<<1024, 256>>>(keys, ctx, dim, 53u);
+    KvRef kv{};
+    kv.k = K;
+    kv.v = V;
+    std::printf("  ctx %6d |", ctx);
+    for (int rows : row_counts) {
+      DevParams hp{};
+      hp.position = ctx - rows;  // the pass's last row sees ctx positions
+      CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+      // write_index rewrites the pass's rows of proj (its queries rotated in place) and keys: fresh ones each call.
+      const double us = 1e3 * time_ms(
+                                  [&] {
+                                    k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
+                                    indexed_attention(ix, proj, keys, scores, stride, selected, q, kv, nh, nkv, hd, gate,
+                                                      nh * hd, out, rows, P, nullptr, st);
+                                  },
+                                  rows > 64 ? 3 : 20);
+      const double fill = 1e3 * time_ms(
+                                    [&] {
+                                      k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f,
+                                                                   2.f);
+                                    },
+                                    20);
+      std::printf(" rows %4d %10.1f us |", rows, us - fill);
+    }
+    std::printf("\n");
+    cudaFree(K);
+    cudaFree(V);
+    cudaFree(keys);
+    cudaFree(scores);
+    cudaFree(selected);
+  }
+}
+
 // A round's exact attention over an FP8 cache in page-locked host memory: `cuda_bench attnhost
 // NH NKV CTX` (by default the 27B: 24 query heads over 4 KV heads, head dim 256, 116,999 positions).  For 1 to 16
 // rows: the attention reading the cache from device memory, reading it from host memory over the bus, and the copy
@@ -2469,6 +2555,7 @@ int main(int argc, char** argv) {
   else if (what == "flash") bench_flash(argc, argv);
   else if (what == "strata") bench_strata(argc, argv);
   else if (what == "attnhost") bench_attn_host(argc, argv);
+  else if (what == "qsa") bench_qsa(argc, argv);
   else if (what == "w12") bench_w12();
   else if (what == "pick") bench_pick();
   else if (what == "dots") bench_dots();
@@ -2486,7 +2573,7 @@ int main(int argc, char** argv) {
   else if (what == "mt") bench_mt(argc, argv);
   else {
     std::printf("usage: cuda_bench gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|q8runs|rounds|"
-                "round|moe|glu|pass|stack|mma|host_read|stream|graphs|paging|mt\n");
+                "round|moe|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa\n");
     return 2;
   }
   return 0;

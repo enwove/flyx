@@ -324,6 +324,10 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     expect(b.index_kv_heads == 1 && b.index_heads > 0 && b.group_size > 0 && b.token_budget >= b.group_size &&
                b.token_budget % b.group_size == 0 && b.index_dim >= a.rot,
            "sparse attention dimensions");
+    // The scoring kernel holds a key in a warp (8 values a lane) and a tile's queries in 48 KB of shared memory.
+    expect(b.index_dim <= kMaxIndexDim && int64_t(kIndexTile * b.index_heads + 8) * b.index_dim <= 12288,
+           "sparse attention indexer wider than its kernels take (dims at most 256; heads x dims at most 1408 at "
+           "128 dims)");
     a.index_state = state_of(sm.index, b.index_state, "indexer");
     a.index_dim = b.index_dim;
     a.index_heads = b.index_heads;

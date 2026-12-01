@@ -60,6 +60,113 @@ void test_sparse_index() {
       }
 }
 
+// Qwen4's widths (indexer heads 4 x 128, attention heads of 256 over 2 K/V heads, groups of 4) at 20000 positions:
+// 5000 groups, 16 kept.  Ten groups' keys point along the queries and three nearly so (scores above zero), the rest
+// against them (ReLU: exactly zero), so the kept set is the thirteen and the three earliest of the zeros, tied: the
+// groups each row keeps (in order) and its outputs against float64.  Binary16 or FP8 K/V.
+void test_sparse_index_wide(bool fp8) {
+  constexpr int R = 3, D = 128, G = 4, Q = 4, keep = 16, nh = 4, nkv = 2, hd = 256, base = 20000;
+  constexpr int positions = base + R, groups = positions / G;
+  seed("sparse index wide", fp8);
+  const Vec query = randv(Q * D);
+  Vec nq(Q * D), toward(D, 0.0), weights(D, 1.0);
+  for (int h = 0; h < Q; ++h) ops::rmsnorm(&query[h * D], weights.data(), D, 1e-6, 0, nq.data() + h * D);
+  for (int h = 0; h < Q; ++h)
+    for (int d = 0; d < D; ++d) toward[d] += nq[h * D + d];
+  const std::vector<int> high = {3, 777, 1234, 2500, 2501, 3999, 4000, 4500, 4998, 4999}, near = {10, 2222, 4444};
+  std::vector<Vec> raw(groups);
+  for (int g = 0; g < groups; ++g) {
+    raw[g] = toward;
+    if (std::find(near.begin(), near.end(), g) != near.end()) {
+      const Vec noise = randv(D, 0.05);
+      for (int d = 0; d < D; ++d) raw[g][d] += noise[d];
+    } else if (std::find(high.begin(), high.end(), g) == high.end()) {
+      for (double& x : raw[g]) x = -x;
+    }
+  }
+  Vec keys(size_t(base) * (D + 3), 0.0), packed(size_t(R) * (Q + 1) * D);
+  for (int t = 0; t < base; ++t) {
+    for (int d = 0; d < D; ++d) keys[size_t(t) * (D + 3) + d] = float(raw[t / G][d]);
+    for (int a = 0; a < 3; ++a) keys[size_t(t) * (D + 3) + D + a] = 0;  // coordinates (no rotary here)
+  }
+  for (int r = 0; r < R; ++r) {
+    for (int i = 0; i < Q * D; ++i) packed[size_t(r) * (Q + 1) * D + i] = query[i];
+    for (int d = 0; d < D; ++d) packed[(size_t(r) * (Q + 1) + Q) * D + d] = toward[d];  // the rows' own keys
+  }
+  const Vec q = randv(R * nh * hd, 1.0), gate = randv(R * nh * hd);
+  Vec kvals = randv(size_t(positions) * nkv * hd), vvals = randv(size_t(positions) * nkv * hd);
+  KvRef kv{};
+  if (fp8) {
+    std::vector<uint8_t> kc(kvals.size()), vc(vvals.size());
+    Vec ks(size_t(positions) * nkv), vs(ks.size());
+    std::uniform_int_distribution<int> code(0, 0x7e);
+    std::uniform_real_distribution<double> scale(0.01, 0.02);
+    for (size_t i = 0; i < ks.size(); ++i) ks[i] = float(scale(rng)), vs[i] = float(scale(rng));
+    for (size_t i = 0; i < kc.size(); ++i) {
+      kc[i] = uint8_t(code(rng) | (rng() & 1 ? 0x80 : 0));
+      vc[i] = uint8_t(code(rng) | (rng() & 1 ? 0x80 : 0));
+      kvals[i] = ops::e4m3_to_double(kc[i]) * ks[i / hd];
+      vvals[i] = ops::e4m3_to_double(vc[i]) * vs[i / hd];
+    }
+    kv.k = upload_values(kc.data(), kc.size());
+    kv.v = upload_values(vc.data(), vc.size());
+    kv.ks = up(ks);
+    kv.vs = up(vs);
+  } else {
+    round_f16(kvals);
+    round_f16(vvals);
+    kv.k = up_f16(kvals);
+    kv.v = up_f16(vvals);
+  }
+  auto* ones = up(Vec(D, 1));
+  SparseIndex ix{D, Q, G, keep, 0, 10000.0, {}, ones, ones, 1e-6f, 0.f};
+  float *out = dev<float>(R * nh * hd), *key_rows = dev<float>(size_t(positions) * (D + 3));
+  CK(cudaMemcpy(key_rows, as_f32(keys).data(), keys.size() * 4, cudaMemcpyHostToDevice));
+  int* selected = dev<int>(kIndexTile * keep);
+  indexed_attention(ix, up(packed), key_rows, dev<float>(size_t(kIndexTile) * (groups + 1)), groups + 1, selected,
+                    up(q), kv, nh, nkv, hd, up(gate), nh * hd, out, R, params(base), nullptr, 0);
+  const auto got_groups = down_i(selected, R * keep);
+  Vec expected(R * nh * hd, 0.0);
+  bool same_groups = true;
+  for (int r = 0; r < R; ++r) {
+    const int visible = base + r + 1, seen = visible / G;
+    Vec scores(seen), pooled(D);
+    for (int g = 0; g < seen; ++g) {
+      std::fill(pooled.begin(), pooled.end(), 0.0);
+      for (int j = 0; j < G; ++j)
+        for (int d = 0; d < D; ++d) pooled[d] += keys[size_t(g * G + j) * (D + 3) + d] / G;
+      ops::rmsnorm(pooled.data(), weights.data(), D, 1e-6, 0, pooled.data());
+      scores[g] = ops::qsa_score(nq.data(), pooled.data(), Q, D);
+    }
+    const auto pos = ops::qsa_positions(scores, visible, G, keep * G);
+    for (int i = 0; i < keep; ++i) same_groups = same_groups && got_groups[r * keep + i] == pos[size_t(i) * G] / G;
+    for (int h = 0; h < nh; ++h) {
+      const int c = h / (nh / nkv);
+      Vec z(pos.size());
+      double top = -1e300, total = 0;
+      for (size_t i = 0; i < pos.size(); ++i) {
+        double dot = 0;
+        for (int d = 0; d < hd; ++d)
+          dot += double(float(q[(r * nh + h) * hd + d])) * kvals[(size_t(pos[i]) * nkv + c) * hd + d];
+        z[i] = dot / std::sqrt(double(hd));
+        top = std::max(top, z[i]);
+      }
+      for (size_t i = 0; i < pos.size(); ++i) total += std::exp(z[i] - top);
+      for (int d = 0; d < hd; ++d) {
+        double o = 0;
+        for (size_t i = 0; i < pos.size(); ++i) o += std::exp(z[i] - top) * vvals[(size_t(pos[i]) * nkv + c) * hd + d];
+        const double g = double(float(gate[(r * nh + h) * hd + d]));
+        expected[(r * nh + h) * hd + d] = o / total / (1 + std::exp(-g));
+      }
+    }
+  }
+  std::printf("  %-4s sparse index, 5000 groups: the groups kept, ties to the earliest (%s)\n",
+              same_groups ? "ok" : "FAIL", fp8 ? "FP8" : "binary16");
+  if (!same_groups) ++g_fail;
+  expect(std::string("sparse selected attention, Qwen4 widths, ") + (fp8 ? "FP8" : "binary16"),
+         down(out, R * nh * hd), expected, 2e-6);
+}
+
 void test_ple() {
   constexpr int R = 13, H = 32, C = 2, W = H * C, S = W + 1, N = 3;
   uint64_t m[]{3, 5, 7}, of[]{0, 23}, mod[]{23, 29};
