@@ -611,7 +611,8 @@ class Engine {
   void measure_link_rate();
   double link_bytes_per_ms_ = 0;  // measured H2D pinned staging rate (ABI 65 link_rate; 0 = fallback)
   bool link_rate_probed_ = false;
-  uint64_t measure_vram_paid_ = 0;  // persistent driver/module VRAM already charged by cold pass-compute probe
+  uint64_t refit_vram_paid_ = 0;    // total persistent VRAM charged across Attempt 1 open+lower+probe (pre-open credit)
+  uint64_t measure_vram_paid_ = 0;  // persistent VRAM charged specifically by probe prefill() calls (post-open credit)
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)

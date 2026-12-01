@@ -1199,6 +1199,35 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(std::get<1>(mod_warm)) + " experts, " + std::to_string(std::get<2>(mod_warm)) +
               " rows, opens " + std::to_string(std::get<3>(mod_warm)) + "): " + std::get<4>(mod_warm));
 
+    // Persistent VRAM charged during open()/lower_and_time() (40 MiB, paid by both Load 1 and Load 2 before
+    // plan_memory()) must only be credited pre-open, NOT in plan_memory(): otherwise cold Load 1 over-credits
+    // 40 MiB and stays at 19@512 while warm Load 2 steps down via retry_prefill to 19@256.
+    auto run_open_drop = [&](const std::string& bopt) {
+      EngineOptions eo = setup(4096);
+      eo.backend_options = bopt;
+      g_link_rate_bytes_per_ms = 16e6;
+      g_pass_ms = linear;
+      g_pass_ms_mock = true;
+      g_external_alloc_on_open = 40ull << 20;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+      return std::tuple{loaded, int(g_used_experts) - 1, loaded ? e.prefill_chunk() : 0, g_open_calls, err};
+    };
+    const auto open_cold = run_open_drop("moe_nvfp4=1,open_drop=1");
+    const auto open_warm = run_open_drop("moe_nvfp4=1,open_drop=1");
+    check(std::get<0>(open_cold) && std::get<1>(open_cold) == 19 && std::get<2>(open_cold) == 256 &&
+              std::get<3>(open_cold) == 3 && std::get<0>(open_warm) && std::get<1>(open_warm) == 19 &&
+              std::get<2>(open_warm) == 256 && std::get<3>(open_warm) == 2,
+          "pass compute open/lower persistent 40 MiB drop: cold Load 1 does not over-credit plan_memory and matches "
+          "warm Load 2 (cold " +
+              std::to_string(std::get<1>(open_cold)) + "@" + std::to_string(std::get<2>(open_cold)) + " opens=" +
+              std::to_string(std::get<3>(open_cold)) + ", warm " + std::to_string(std::get<1>(open_warm)) + "@" +
+              std::to_string(std::get<2>(open_warm)) + " opens=" + std::to_string(std::get<3>(open_warm)) + "): " +
+              std::get<4>(open_cold));
+
     // strata_profile=nocache suppresses pass-compute disk cache reads/writes while still measuring fresh.
     const std::string nocache_dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-nocache").string();
     std::filesystem::remove_all(nocache_dir, ec);

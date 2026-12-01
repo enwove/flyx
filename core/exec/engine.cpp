@@ -1300,8 +1300,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     log::info("flyx: --vram-reserve %s clamped to backend floor %s",
               gb(uint64_t(opt_.vram_reserve)).c_str(), gb(vram_floor).c_str());
   }
+  refit_vram_paid_ = 0;
   measure_vram_paid_ = 0;
   auto device_reserve = [&](uint64_t total_vram) {
+    const uint64_t base = plan::effective_device_reserve(total_vram, gpu_paged, opt_.vram_reserve, vram_floor);
+    return base > refit_vram_paid_ ? base - refit_vram_paid_ : 0;
+  };
+  auto post_open_reserve = [&](uint64_t total_vram) {
     const uint64_t base = plan::effective_device_reserve(total_vram, gpu_paged, opt_.vram_reserve, vram_floor);
     return base > measure_vram_paid_ ? base - measure_vram_paid_ : 0;
   };
@@ -2032,7 +2037,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         // estimate's 82 experts hold all 1M of it.
         const flyx_seq_layout in_host{initial_max_ctx, 0, at.method, at.method_arg, INT32_MAX, FLYX_STRATA_INHERIT};
         flyx_seq_size s{};
-        const uint64_t keep = std::max<uint64_t>(device_reserve(mi.total), mi.reserve_floor);
+        const uint64_t keep = std::max<uint64_t>(post_open_reserve(mi.total), mi.reserve_floor);
         if (api_->seq_size(bm_, &in_host, &s) == 0 && keep + s.device > mi.free) session = keep + s.device - mi.free;
       }
       if (least && (placed || session))
@@ -2731,6 +2736,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     bool host_ctx_oom = false;
     bool refit = false;
     bool compute_refit = false;
+    uint64_t probe_prefill_delta = 0;
     // Measure each candidate pass width's compute time C(rows) once per model/device/options when not yet cached,
     // subtracting the link model's transfer time at the measured pinned rate.  If measuring grew the shared workspace,
     // temporarily moved mapped experts, or price_widths ran before the open without compute timings, tear down and
@@ -2831,6 +2837,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             if (temp_plan) api_->plan_free(temp_plan);
             break;
           }
+          flyx_memory_info mi_before{}, mi_after{};
+          const bool have_before = api_->memory && api_->memory(bm_, &mi_before) == 0 && mi_before.total;
           flyx_gen_params g{};
           flyx_round_result rr{};
           bool pass_ok = (api_->rewind(seq, 0, 0) >= 0 && api_->prefill(use_plan, seq, tok_buf.data(), r, &g) == 0 &&
@@ -2848,6 +2856,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }
             best_ms = std::min(best_ms, os::now_ms() - t0);
           }
+          if (have_before && api_->memory(bm_, &mi_after) == 0 && mi_before.free > mi_after.free)
+            probe_prefill_delta += mi_before.free - mi_after.free;
           api_->seq_free(seq);
           if (temp_plan) api_->plan_free(temp_plan);
           if (!pass_ok || !(best_ms < 1e29)) break;
@@ -3424,18 +3434,27 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
     if (retry_prefill || reopen) continue;
     if (refit) {
-      // A cold pass-compute probe runs prefill kernels before the refit, lazily loading CUDA modules into the process
-      // context (~30-40 MiB that persist across api_->close()).  A warm cached load pays that same module memory out
-      // of device_reserve() on its first prompt instead of before plan_memory(); crediting the observed delta against
-      // device_reserve() (capped to half the reserve and 128 MiB) keeps the cold refit's available room identical to
-      // a warm load without weakening post-prefill headroom.
-      if (compute_refit && !measure_vram_paid_) {
+      // A cold pass-compute probe runs open()/lower_and_time() (loading decode/runtime modules X that a warm load also
+      // pays before plan_memory()) plus prefill() (lazily loading prefill modules Y that a warm load pays out of
+      // device_reserve() on its first prompt).  Across tear_down(), both X and Y persist in the CUDA context:
+      //   - fit_before_open() sees free = F0 - X - Y, vs F0 on a warm load -> credit X + Y (refit_vram_paid_).
+      //   - plan_memory() / scratch_keep_ see free = F0 - X - Y - W, vs F0 - X - W on a warm load -> credit only Y
+      //     (measure_vram_paid_, measured across the probe's prefill calls and clamped to X + Y and cap).
+      // Both stages then budget identical room and leave identical post-prefill headroom as a warm load.
+      if (compute_refit && !refit_vram_paid_ && !measure_vram_paid_) {
         uint64_t after_free = 0, after_total = 0;
         query_vram(&after_free, &after_total);
         if (attempt_free > after_free && after_total > 0) {
+          const uint64_t total_drop = attempt_free - after_free;
           const uint64_t base = plan::effective_device_reserve(after_total, gpu_paged, opt_.vram_reserve, vram_floor);
           const uint64_t cap = std::min<uint64_t>(base / 2, 128ull << 20);
-          measure_vram_paid_ = std::min(attempt_free - after_free, cap);
+          refit_vram_paid_ = std::min(total_drop, cap);
+          measure_vram_paid_ = std::min({probe_prefill_delta, total_drop, cap});
+          if (opt_.verbose) {
+            log::info("flyx: pass-compute refit VRAM credit: %.1f MiB pre-open, %.1f MiB post-open (observed %.1f / %.1f MiB)",
+                      double(refit_vram_paid_) / double(1ull << 20), double(measure_vram_paid_) / double(1ull << 20),
+                      double(total_drop) / double(1ull << 20), double(probe_prefill_delta) / double(1ull << 20));
+          }
         }
       }
       prefill_cap_ = 0;
