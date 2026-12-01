@@ -154,6 +154,9 @@ uint64_t g_est_gather_row = 0;    // with g_est_runtime: the estimate's expert g
 // With g_est_runtime and sessions sized by their positions (g_seq_per_ctx_bytes, g_session_bytes 0): the estimate's
 // session, the least one (its K/V in host memory).
 uint64_t g_est_session = 0;
+// With g_seq_per_ctx_bytes: what a session with any position in host memory keeps on the GPU besides (its stagings),
+// so that a tiered session can take more of the GPU than a short context wholly on it.
+uint64_t g_host_staging_bytes = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -343,6 +346,7 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     const int dev_pos = std::min(layout->max_ctx, layout->device_positions);
     out->device = uint64_t(std::max(dev_pos, 0)) * g_seq_per_ctx_bytes + g_seq_fixed_bytes;
     out->host = uint64_t(std::max(layout->max_ctx - std::max(dev_pos, 0), 0)) * g_seq_per_ctx_bytes;
+    if (out->host) out->device += g_host_staging_bytes;
   }
   if (!rc && g_session_bytes) out->device = g_session_bytes;
   if (!rc) out->host += g_session_host_bytes;
@@ -609,6 +613,7 @@ void reset_hooks() {
   g_est_session_less = 0;
   g_est_gather_row = 0;
   g_est_session = 0;
+  g_host_staging_bytes = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -3339,6 +3344,60 @@ int main(int argc, char** argv) {
       const auto small = dense();
       check(std::get<0>(small) && std::get<1>(small) == 5 && std::get<2>(small) == 2,
             said("a cached value too small: measured again once, 5 layers, two opens", small));
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, "");
+#else
+      unsetenv(env::kStrataProfileDir);
+#endif
+      std::filesystem::remove_all(dir, ec);
+    }
+    // A context the GPU cut short (the default 8,192 tokens, not given): a session with positions in host memory keeps
+    // 256 MiB of stagings on the GPU besides its 64 MiB of fixed state, and the estimate's 64 MiB short of it (the
+    // round graphs' room); wholly on the GPU it takes 32 KiB a position.  At 6 of 8 streamed layers it lacks 32 MiB, so
+    // the plan holds 7,168 tokens wholly on the GPU, and the load trades a layer for the whole context (two opens, 5
+    // layers).  The session's room past the estimate
+    // measured on that open goes to the cache, and the next load of the configuration opens once at 5 layers.  Before:
+    // two opens every time (the synthetic Qwen4 27B Q4_K at the default context: 47 layers, 7,168 tokens, then 46).
+    {
+      const std::string dir = (std::filesystem::temp_directory_path() / "flyx-elastic-context-room").string();
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+      const auto traded = [&] {
+        device(256ull << 10, 0, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_seq_per_ctx_bytes = g_kv_row_bytes = 32ull << 10;
+        g_seq_fixed_bytes = 64ull << 20;
+        g_host_staging_bytes = 256ull << 20;
+        g_est_runtime = true;
+        g_est_session = g_seq_fixed_bytes + g_host_staging_bytes - (64ull << 20);
+        g_free_vram = g_target_bytes + 6 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                      256 * g_ws_per_row + g_est_session + (32ull << 20);
+        EngineOptions eo = options();
+        eo.max_ctx = 8192;
+        eo.ctx_given = false;
+        eo.kv_ram = int64_t(4ull << 30);
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        return std::tuple{loaded, int(g_used_layers) - 1, g_open_calls, loaded ? e.options().max_ctx : 0, err};
+      };
+      const auto said = [](const char* what, const std::tuple<bool, int, int, int, std::string>& r) {
+        return std::string(what) + " (" + std::to_string(std::get<1>(r)) + " layers, opens " +
+               std::to_string(std::get<2>(r)) + ", " + std::to_string(std::get<3>(r)) + " tokens): " + std::get<4>(r);
+      };
+      const auto first = traded();
+      check(std::get<0>(first) && std::get<1>(first) == 5 && std::get<2>(first) == 2 && std::get<3>(first) == 8192,
+            said("the default context traded for a layer: 5 layers, two opens, the whole context", first));
+      const auto again = traded();
+      check(std::get<0>(again) && std::get<1>(again) == 5 && std::get<2>(again) == 1 && std::get<3>(again) == 8192,
+            said("the next load takes the session's room from the cache: 5 layers, one open, the whole context", again));
 #if defined(_WIN32)
       _putenv_s(env::kStrataProfileDir, "");
 #else

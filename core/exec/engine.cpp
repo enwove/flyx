@@ -1491,6 +1491,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   uint64_t session_extra = 0;
   bool extra_measured = false;  // an open of this load measured it (the fit again at most once for it)
   bool refitted = false;        // the fit ran again for it (what the cache keeps for the next load)
+  uint64_t room_kept = 0;        // measured on an open whose context was traded: kept for the next load alone
   std::string room_key;          // the cache's key for this load's session room (dense loads only), "" without one
   const std::string room_dir = os::strata_profile_dir();
   // The estimate's session beside passes of `rows` rows (0 where the backend sizes none): with the expert gather
@@ -2220,21 +2221,27 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // the passes (Inkling-2-Mini NVFP4 at --ctx 32768 on an RTX 5070 Ti: 105 experts at 512 rows 20 MB short, then 105
     // at 256 rows, its prompt 5.2 s instead of 2.9).
     bool refit = false;
+    const flyx_seq_layout least{joint_ctx, 0, attempt_tiers.method, attempt_tiers.method_arg, INT32_MAX,
+                                FLYX_STRATA_INHERIT};
+    // The session's bytes on this open past the estimate's (the least session at the load's context beside these
+    // passes), and the room this open left the sessions short of what the estimate left them beside its weights and
+    // passes (the last piece of the weights' arena, the reserve's floor).  nullopt: not measured.
+    auto measure_extra = [&](flyx_load_estimate* now, flyx_seq_size* open) -> std::optional<int64_t> {
+      if (!query_estimate(attempt_free, attempt_total, now) || !now->session_bytes || !budget_.sessions_room ||
+          api_->seq_size(bm_, &least, open) != 0)
+        return std::nullopt;
+      const int64_t estimated = session_at(*now, prefill_chunk_);
+      const int64_t room = int64_t(attempt_free) - int64_t(device_reserve(attempt_total)) -
+                           int64_t(now->weights_bytes) - int64_t(now->prefill_fixed_bytes) -
+                           int64_t(prefill_chunk_) * int64_t(now->prefill_row_bytes);
+      return int64_t(open->device) - estimated + std::max<int64_t>(0, room - int64_t(budget_.sessions_room));
+    };
     if (!ok && oom && opened && lowered && !extra_measured && opt_.elastic_load && (fit_experts || fit_layers) &&
         probe == Probe::none) {
       flyx_load_estimate now{};
-      const flyx_seq_layout least{joint_ctx, 0, attempt_tiers.method, attempt_tiers.method_arg, INT32_MAX,
-                                  FLYX_STRATA_INHERIT};
       flyx_seq_size open{};
-      if (query_estimate(attempt_free, attempt_total, &now) && now.session_bytes && budget_.sessions_room &&
-          api_->seq_size(bm_, &least, &open) == 0) {
-        // The session's bytes past the estimate's, and the room this open left the sessions short of what the estimate
-        // left them beside its weights and passes (the last piece of the weights' arena, the reserve's floor).
-        const int64_t estimated = session_at(now, prefill_chunk_);
-        const int64_t room = int64_t(attempt_free) - int64_t(device_reserve(attempt_total)) -
-                             int64_t(now.weights_bytes) - int64_t(now.prefill_fixed_bytes) -
-                             int64_t(prefill_chunk_) * int64_t(now.prefill_row_bytes);
-        const int64_t extra = int64_t(open.device) - estimated + std::max<int64_t>(0, room - int64_t(budget_.sessions_room));
+      if (const auto measured = measure_extra(&now, &open)) {
+        const int64_t extra = *measured;
         extra_measured = true;
         if (extra > int64_t(session_extra)) {  // past what the fit counted (a cached value too small: once more)
           session_extra = uint64_t(extra);
@@ -2343,6 +2350,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         !cpu_path()) {
       flyx_load_estimate est{};
       const int had = opt_.max_ctx;
+      // Where the cache keeps this configuration's session room (a dense load), what the session took past the
+      // estimate on this open is what the next load's fit counts from the start, so it opens once at the split this
+      // trade reaches (the synthetic Qwen4 27B Q4_K at the default 8,192 tokens: 47 layers, the context cut to 7,168
+      // for 0.02 GB, the trade to 46 on every load).  This load trades as before.
+      if (!room_key.empty() && !extra_measured) {
+        flyx_load_estimate now{};
+        flyx_seq_size open{};
+        if (const auto measured = measure_extra(&now, &open); measured && *measured > int64_t(room_kept))
+          room_kept = uint64_t(*measured);
+      }
       if (query_estimate(attempt_free, attempt_total, &est) &&
           fit_weights(est, attempt_free, attempt_total, true, budget_.ctx_need_more)) {
         ++context_trades;
@@ -2351,9 +2368,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             budget_.ctx_host_cap > 0
                 ? "at least " + std::to_string(budget_.ctx_host_cap) + " tokens, the longest host memory holds"
                 : std::string("all of it");
-        log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %s", had, asked_ctx,
+        const std::string kept =
+            room_kept > session_extra
+                ? " (a session takes " + gb(room_kept) + " more GPU memory than the load's estimate, measured on this "
+                  "open: kept for the next load of this configuration)"
+                : std::string();
+        log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %s%s", had, asked_ctx,
                   gb(budget_.ctx_need_more).c_str(), reach.c_str(),
-                  load_adjustments_.empty() ? "a smaller split" : load_adjustments_.back().detail.c_str());
+                  load_adjustments_.empty() ? "a smaller split" : load_adjustments_.back().detail.c_str(), kept.c_str());
         attempt_err = "the context asked for";
         ok = false;
         reopen = true;
@@ -2673,7 +2695,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
   // The room a refit measured, for the next load of this configuration (dense loads; mapped experts take theirs back in
   // place on the same open).
-  if (refitted && !room_key.empty()) write_session_room(room_dir, room_key, session_extra);
+  if ((refitted || room_kept > session_extra) && !room_key.empty())
+    write_session_room(room_dir, room_key, std::max(session_extra, room_kept));
 
   // Record effective active drafter weight precision directly from the backend (ABI 48).
   if (drafter_ != "none" && api_->draft_weights) {
