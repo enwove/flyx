@@ -27,10 +27,22 @@ namespace flyx {
 
 namespace {
 
+// Hand-picked (docs/design/weight-offload.md, "Per-request plans"): no measurement gives them.
 constexpr size_t kRecentRequests = 8;   // the requests a boundary expects the next ones from
 constexpr size_t kPlanChanges = 32;     // the changes kept for the telemetry
-constexpr double kOutputGuess = 512;    // a reply's tokens before any was seen (the EWMA's start)
 constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of its figures
+constexpr size_t kRefusedMoves = 8;     // the undone or refused moves remembered (plan_refused)
+constexpr size_t kRecentMoves = 8;      // the moves' measurements a move's price follows (their lower median)
+
+// The lower median of `samples` (none: 0): one measurement far off, a move another program slowed, does not set it;
+// as many as half of the recent ones do.
+double lower_median(const std::deque<double>& samples) {
+  if (samples.empty()) return 0;
+  std::vector<double> v(samples.begin(), samples.end());
+  const size_t at = (v.size() - 1) / 2;
+  std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(at), v.end());
+  return v[at];
+}
 constexpr int kLeastLearnRounds = 16;   // decode rounds a request needs to teach the cold cost
 constexpr size_t kRoundSamples = 16;    // the requests' rounds the cold cost is fitted over
 
@@ -88,12 +100,39 @@ Engine::PlanFacts Engine::plan_facts(const plan::SessionPlan& session) const {
   return f;
 }
 
+bool Engine::plan_follow_weights(uint64_t weights, std::string* why) {
+  // What the device holds more (or less) than at load: the lease that much more, the sessions' room that much less,
+  // and the experts' pinned pages on the host that much fewer (more), the K/V's host budget up to the load's (down).
+  const int64_t more = int64_t(weights) - int64_t(dyn_.weights_at_load);
+  const uint64_t lease = uint64_t(std::max<int64_t>(0, int64_t(dyn_.lease_at_load) + more));
+  budget_.sessions_room = uint64_t(std::max<int64_t>(0, int64_t(dyn_.room_at_load) - more));
+  host_ledger_.set_budget(uint64_t(std::clamp<int64_t>(int64_t(dyn_.host_at_load) + more, 0,
+                                                       int64_t(dyn_.host_at_load))));
+  return ledger_.resize(&budget_.weights, lease, why, /*past_budget=*/true);
+}
+
 bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int experts, plan::PlanPoint* point,
                             plan::SessionPlan* placed, uint64_t* room_left) const {
   const auto now = plan_weights_at(dyn_.experts), w = plan_weights_at(experts);
   if (!now || !w) return false;
-  // The room the session would have: what the ledger has free, its own lease, and what the split gives back or takes.
-  uint64_t room = ledger_.budget() ? ledger_.available() + (own_held ? session.size.device : 0) : UINT64_MAX / 2;
+  // What a ledger does not hold for others: its budget less their leases, the session's own counted free where it
+  // holds it (a ledger past its budget, a lease recording what the device holds, has none; one of no budget grants
+  // every lease, and the session keeps its own).
+  auto room_of = [](const ResourceLedger& l, uint64_t own) {
+    const uint64_t used = l.used(), others = used - std::min(used, own);
+    return l.budget() > others ? l.budget() - others : l.budget() ? 0 : own;
+  };
+  // The room the session would have: that, and what the split gives back or takes.
+  uint64_t room = ledger_.budget() ? room_of(ledger_, own_held ? session.size.device : 0) : UINT64_MAX / 2;
+  // A plan that takes room, or keeps the split it is at, leaves the full-context sessions the load planned
+  // (dyn_.planned) their room at the load's placement: admission sizes a new or grown session by that placement
+  // (full_session, plan_for_capacity), so a split that took the room left a conversation growing past its capacity
+  // waiting for memory nothing frees (a 128K-token one at 113 experts a layer where the load had 112 queued until its
+  // 600 s limit).  The room further sessions have, not the planned ones', goes to the experts.  At the split it is at
+  // it also holds a move whose pages took more than their estimate (plan_move then undoes it).
+  const int64_t grows = int64_t(w->first) - int64_t(now->first);
+  if (grows >= 0 && ledger_.budget() && int64_t(budget_.sessions_room) - grows < int64_t(dyn_.planned_room))
+    return false;
   if (w->first > now->first) {
     const uint64_t more = w->first - now->first;
     if (more >= room) return false;
@@ -101,8 +140,17 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   } else {
     room += now->first - w->first;
   }
-  // The host memory: the K/V's budget free and the session's own, less what the split's offloaded weights take more.
-  uint64_t host = host_ledger_.available() + (own_held ? session.size.host : 0);
+  // The session itself takes no more than its share either: with more than one full-context session planned, the
+  // others keep theirs of the sessions' room at the split (a long turn's session placed at twice the load's positions
+  // at the same split left the second conversation waiting for its whole generation, or evicting it).
+  if (ledger_.budget() && dyn_.planned > 1) {
+    const int64_t share = int64_t(budget_.sessions_room) - grows -
+                          int64_t(dyn_.planned - 1) * int64_t(full_session_.size.device);
+    if (share <= 0) return false;
+    room = std::min(room, uint64_t(share));
+  }
+  // The host memory: the K/V's budget not held for others, less what the split's offloaded weights take more.
+  uint64_t host = room_of(host_ledger_, own_held ? session.size.host : 0);
   if (w->second > now->second) {
     const uint64_t more = w->second - now->second;
     if (more >= host) return false;
@@ -120,6 +168,33 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   return true;
 }
 
+bool Engine::plan_refused(const plan::SessionPlan& session, const plan::PlanPoint& to) const {
+  const plan::PlanPoint now = plan_point(session, dyn_.experts);
+  const uint64_t available = ledger_.available();
+  // The device's free memory within what one expert a layer takes at the split: a room no other split fits in is the
+  // same room (a session's lease grown by a few positions, the pages' bytes a little past their estimate).
+  const int e = dyn_.experts;
+  const auto a = plan_weights_at(e > 0 ? e - 1 : e), b = plan_weights_at(e > 0 ? e : e + 1);
+  const uint64_t same = a && b ? (a->first > b->first ? a->first - b->first : b->first - a->first) : 0;
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  for (const DynamicPlans::Refused& r : dyn_.refused) {
+    const uint64_t apart = r.available > available ? r.available - available : available - r.available;
+    if (r.experts == to.experts && r.to_positions == to.device_positions && r.to_hosted == to.hosted &&
+        r.from_experts == dyn_.experts && r.positions == now.device_positions && r.hosted == now.hosted &&
+        apart <= same)
+      return true;
+  }
+  return false;
+}
+
+bool Engine::plan_fits(const plan::SessionPlan& session, int experts) const {
+  if (!dyn_.on) return false;
+  plan::PlanPoint p;
+  plan::SessionPlan placed;
+  uint64_t room_left = 0;
+  return plan_candidate(session, true, experts, &p, &placed, &room_left);
+}
+
 Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::SessionPlan& session) const {
   PlanEstimate e;
   if (!dyn_.on) return e.why = dyn_.off_why, e;
@@ -135,7 +210,7 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
     link = dyn_.link;
     recent = dyn_.recent;
     experts = dyn_.experts;
-    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : kOutputGuess;
+    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : double(plan::kReplyGuess);
     span.reused = std::clamp(q.reused, 0, q.prompt);
     span.begin = q.prompt;
     span.end = q.expected_length > 0 ? q.expected_length : q.prompt + int(output);
@@ -163,6 +238,13 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
     uint64_t room_left = 0;
     if (!plan_candidate(session, true, n, &p, &placed, &room_left)) {
       if (opt_.verbose) log::info("flyx: request plan candidate %d experts: does not fit", n);
+      return true;
+    }
+    // A move undone from here before (its split and placement: at the split it is at too, a placement whose new
+    // sequence took no snapshot of the state, say) is not chosen again.
+    const bool moves = n != experts || p.device_positions != now.device_positions || p.hosted != now.hosted;
+    if (moves && plan_refused(session, p)) {
+      if (opt_.verbose) log::info("flyx: request plan candidate %s: undone from here before", plan_text(p).c_str());
       return true;
     }
     const double ms = plan::request_cost(dyn_.shape, p, span, link).total();
@@ -199,19 +281,19 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   const uint64_t pages = from && to ? (from->first > to->first ? from->first - to->first : to->first - from->first) : 0;
   const bool moves = best != experts || best_point.device_positions != now.device_positions ||
                      best_point.hosted != now.hosted;
-  const uint64_t state = moves ? 2 * uint64_t(span.reused) * dyn_.shape.kv_bytes : 0;
-  e.expert_pages = uint32_t(pages >> 21);
-  e.state_bytes = state / 2;
-  e.link_bytes = pages + state;
+  const uint64_t state = moves ? uint64_t(span.reused) * dyn_.shape.kv_bytes : 0;
+  e.state_bytes = state;
+  e.link_bytes = pages + 2 * state;
   e.graph_rebuilds = moves ? 1 : 0;
-  e.switch_ms = moves ? plan::switch_ms(e.link_bytes, link) : 0;
+  // Its pages at the move's measured price, the state out and back at the state's own rate.
+  e.switch_ms = moves ? plan::switch_ms(pages, link, state) : 0;
   if (moves) {
     std::vector<plan::RequestSpan> past{span};  // requests like this one and the recent ones
     past.insert(past.end(), recent.begin(), recent.end());
     const double later = plan::expected_gain(dyn_.shape, now, best_point, past.data(), int(past.size()), link,
                                              dyn_.policy.ewma, e.switch_ms);
-    e.switch_pays = plan::judge_switch(dyn_.shape, now, best_point, span, e.link_bytes, later, link, dyn_.policy,
-                                       false)
+    e.switch_pays = plan::judge_switch(dyn_.shape, now, best_point, span, pages, later, link, dyn_.policy, false,
+                                       state)
                         .go;
   }
   return e;
@@ -252,9 +334,9 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     return *note = "kept: " + plan_text(now) + " is the fastest", false;
   // The session's state goes through host memory as a snapshot: a long conversation's may not fit there beside the
   // K/V the host already holds.
-  const auto ram = os::system_memory();
-  const uint64_t host_room = plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved,
-                                                              opt_.ram_reserve);
+  const auto ram = os::host_memory();
+  const uint64_t host_room =
+      plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
   if (est.state_bytes > host_room)
     return *note = "kept: the session's state (" + gb(est.state_bytes) + ") does not fit in the host memory free (" +
                    gb(host_room) + ")",
@@ -269,7 +351,7 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     std::lock_guard<std::mutex> lock(plan_mu_);
     link = dyn_.link;
     past.assign(dyn_.recent.begin(), dyn_.recent.end());
-    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : kOutputGuess;
+    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : double(plan::kReplyGuess);
     span.reused = reused;
     span.begin = q.prompt;
     span.end = std::min(q.expected_length > 0 ? q.expected_length : q.prompt + int(output), current.layout.max_ctx);
@@ -282,10 +364,11 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   // Requests like this one and the recent ones, this one the newest; a later request the new plan would slow moves back
   // at its own boundary: it loses a switch's time at most.
   past.insert(past.begin(), span);
+  const uint64_t pages = est.link_bytes - std::min(est.link_bytes, 2 * est.state_bytes);
   const double later = plan::expected_gain(dyn_.shape, now, next, past.data(), int(past.size()), link,
-                                           dyn_.policy.ewma, plan::switch_ms(est.link_bytes, link));
-  const plan::SwitchVerdict v =
-      plan::judge_switch(dyn_.shape, now, next, span, est.link_bytes, later, link, dyn_.policy, reverses);
+                                           dyn_.policy.ewma, plan::switch_ms(pages, link, est.state_bytes));
+  const plan::SwitchVerdict v = plan::judge_switch(dyn_.shape, now, next, span, pages, later, link, dyn_.policy,
+                                                   reverses, est.state_bytes);
   if (!v.go) return *note = "kept " + plan_text(now) + " over " + plan_text(next) + ": " + v.why, false;
   if (opt_.verbose) log::info("flyx: request plan decided in %.1f ms", os::now_ms() - decided);
 
@@ -302,36 +385,63 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   if (!dyn_.on || !s.seq()) return out->why = dyn_.on ? "the session has no sequence" : dyn_.off_why, false;
   if (generations() > 1) return out->why = "other generations run", false;
   const plan::PlanPoint now = plan_point(s.plan(), dyn_.experts);
-  // The move.  The session's state goes first: its memory is the engine's to place again.
+  const int before_experts = dyn_.experts;
+  // A residency change asked first (-1: nothing moves): one the backend refuses now is refused before the session's
+  // state goes to host memory and back for nothing.
+  if (target.experts != before_experts) {
+    flyx_residency_cost probe{};
+    if (const int rc = api_->set_expert_residency(bm_, -1, &probe); rc != 0) {
+      if (rc == 2) plans_off("the backend's residency stopped moving");
+      if (rc < 0) plan_remember_refused(target, before_experts, s.plan());  // not asked again from here
+      return out->why = rc == 1   ? "the backend refused the residency (a request open)"
+                        : rc == 2 ? "the backend's residency stopped moving: per-request plans off"
+                                  : std::string("residency: ") + (api_->last_error() ? api_->last_error() : "failed"),
+             false;
+    }
+  }
+  // The move.  The session's state goes first: its memory is the engine's to place again.  A state that cannot go
+  // (no host memory for it, its latest exact position inside an image) is the move's refusal too: each try overwrote
+  // a checkpoint and took the state's host memory and gave it back.
   const double t0 = os::now_ms();
   std::string err;
   Session::Parked parked;
-  if (!s.detach(&parked, &err)) return out->why = err, false;
-  const int before_experts = dyn_.experts;
+  const bool detached = s.detach(&parked, &err);
+  double state_ms = os::now_ms() - t0;  // the state's legs: out here, back at the attach that holds
+  if (!detached) {
+    plan_remember_refused(target, before_experts, s.plan());
+    return out->why = err, false;
+  }
   flyx_memory_info held{};
   api_->memory(bm_, &held);
   const uint64_t weights_before = held.weights;
+  double stay_ms = 0;  // the request's price where it is: a move landing short of its plan stays where this is more
+  {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    stay_ms = plan::request_cost(dyn_.shape, now, target.span, dyn_.link).total();
+  }
+  if (opt_.verbose) {
+    const auto from = plan_weights_at(before_experts), to = plan_weights_at(target.experts);
+    log::info("flyx: request plan move from %d experts to %d: the weights %.3f GB on the device, %+.3f GB estimated; "
+              "%.3f GB free, the sessions' room %.3f GB",
+              before_experts, target.experts, held.weights / 1e9,
+              from && to ? (double(to->first) - double(from->first)) / 1e9 : 0.0, ledger_.available() / 1e9,
+              budget_.sessions_room / 1e9);
+  }
   flyx_residency_cost cost{};
   int moved_to = before_experts;
+  bool lease_short = false;  // the weights' lease found no room for what the pages took (a move then undoes)
   auto set_residency = [&](int experts, flyx_residency_cost* c) {
     flyx_memory_info before{}, after{};
     api_->memory(bm_, &before);
     const int rc = api_->set_expert_residency(bm_, experts, c);
     api_->memory(bm_, &after);
-    // The weights' lease and the sessions' room follow the pages; the K/V's host budget gives the pinned pages theirs.
+    // The weights' lease, the sessions' room and the K/V's host budget follow the pages (from the load's:
+    // plan_follow_weights).  A lease past the budget records the pages anyway: the move undoes.
     if (after.weights != before.weights) {
       std::string why;
-      if (!ledger_.resize(&budget_.weights, budget_.weights.bytes() + after.weights - before.weights, &why))
+      if (!plan_follow_weights(after.weights, &why)) {
         log::warn("flyx: the weights' lease after a residency change: %s", why.c_str());
-      if (after.weights > before.weights) {
-        const uint64_t more = after.weights - before.weights;
-        budget_.sessions_room -= std::min(budget_.sessions_room, more);
-        host_ledger_.set_budget(host_ledger_.budget() + std::min(more, budget_.host_budget - std::min(
-                                                                           budget_.host_budget, host_ledger_.budget())));
-      } else {
-        const uint64_t fewer = before.weights - after.weights;
-        budget_.sessions_room += fewer;
-        host_ledger_.set_budget(host_ledger_.budget() - std::min(host_ledger_.budget(), fewer));
+        lease_short = true;
       }
     }
     return rc;
@@ -342,14 +452,27 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   };
   std::string residency_note;
   bool residency_ok = true;
+  int forward_rc = 0;  // the change towards the target: one stopped part way leaves the pages at no split
   if (target.experts != before_experts) {
-    const int rc = set_residency(target.experts, &cost);
-    residency_ok = rc == 0;
+    const int rc = forward_rc = set_residency(target.experts, &cost);
+    residency_ok = rc == 0 && !lease_short;
+    if (rc == 0 && lease_short) {
+      moved_to = target.experts;  // moved, so undone from there
+      residency_note = "; the weights' lease found no room for the pages";
+    }
+    if (opt_.verbose && residency_ok) {
+      flyx_memory_info m{};
+      api_->memory(bm_, &m);
+      log::info("flyx: request plan move: the weights %.3f GB on the device at %d experts (%+.3f GB)", m.weights / 1e9,
+                target.experts, (double(m.weights) - double(weights_before)) / 1e9);
+    }
     if (residency_ok) {
       moved_to = target.experts;
       set_experts(moved_to);
-    } else {
-      residency_note = rc == 1             ? "; the backend refused the residency (not quiescent)"
+    } else if (rc != 0) {
+      if (rc == 2) plans_off("the backend's residency stopped moving");
+      residency_note = rc == 1              ? "; the backend refused the residency (a request open)"
+                       : rc == 2            ? "; the backend's residency stopped moving: per-request plans off"
                        : rc == FLYX_ERR_OOM ? "; the device was short part way"
                                             : std::string("; residency: ") +
                                                   (api_->last_error() ? api_->last_error() : "failed");
@@ -370,14 +493,28 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
       link = dyn_.link;
     }
     if (!plan_candidate(parked.plan, false, moved_to, &p, &placed, &room_left)) {
-      err = "relayout: the session fits nowhere beside the new split";
+      char text[160];
+      std::snprintf(text, sizeof text, " (%.3f GB free for it, the sessions' room %.3f GB, the weights %+.3f GB)",
+                    ledger_.available() / 1e9, budget_.sessions_room / 1e9,
+                    (double(budget_.weights.bytes()) - double(weights_before)) / 1e9);
+      err = std::string("relayout: the session fits nowhere beside the new split") + text;
     } else if (const double ms = plan::request_cost(dyn_.shape, p, target.span, link).total();
-               ms > target.request_ms * (1.0 + plan::kJointTie)) {
-      char text[96];
-      std::snprintf(text, sizeof text, " prices %.0f ms against the plan's %.0f", ms, target.request_ms);
+               ms > target.request_ms * (1.0 + plan::kJointTie) && ms >= stay_ms) {
+      char text[128];
+      std::snprintf(text, sizeof text, " prices %.0f ms against the plan's %.0f and %.0f where it was", ms,
+                    target.request_ms, stay_ms);
       err = "relayout: the split left the session less room than planned (" + plan_text(p) + text + ")";
     } else {
+      // Short of the plan but better than where it was: kept (undone it would pay the move back as well).
+      if (ms > target.request_ms * (1.0 + plan::kJointTie)) {
+        char text[160];
+        std::snprintf(text, sizeof text, "; landed short of the plan: %.0f ms against its %.0f, %.0f where it was", ms,
+                      target.request_ms, stay_ms);
+        residency_note += text;
+      }
+      const double a0 = os::now_ms();
       ok = s.attach(placed, parked, next, &r, &err);
+      if (ok) state_ms += os::now_ms() - a0;
     }
   }
   bool undone = false;
@@ -387,20 +524,50 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     undone = true;
     const std::string refused = err;
     if (moved_to != before_experts || cost.pages) {
-      flyx_residency_cost back{};
-      set_residency(before_experts, &back);
-      moved_to = before_experts;
-      flyx_memory_info m{};
-      api_->memory(bm_, &m);
-      // A backend whose way back leaves more on the device: fewer experts until the weights are within their bytes.
-      for (int e = before_experts - 1; m.weights > weights_before && e >= 0; --e) {
-        if (set_residency(e, &back) != 0) break;
-        moved_to = e;
-        api_->memory(bm_, &m);
+      // The split it left, until a change lands whole with the weights within their bytes (a backend whose way back
+      // is not exact leaves more: then fewer experts).  Short of room part way (FLYX_ERR_OOM, a way back up), the
+      // pages stand where it stopped: none moved, the split stays the last that landed; some, at no split a count
+      // names, and the next count down lands one (it gives back what the call took).  Another failure (a remap the
+      // driver refused for a moment, WDDM) tries the same count again, a few times, then plans stop.  The split
+      // recorded is the last one that landed; none known, plans stop.
+      constexpr int kSameCountTries = 3;
+      int landed = moved_to;
+      bool known = !(forward_rc < 0 && cost.pages > 0);  // a change stopped part way: at no split a count names
+      for (int e = before_experts, tries = 0; e >= 0;) {
+        flyx_residency_cost back{};
+        const int rc = set_residency(e, &back);
+        if (rc > 0) {  // refused, nothing moved
+          if (rc == 2) plans_off("the backend's residency stopped moving");
+          break;
+        }
+        if (rc == 0) {
+          landed = e;
+          known = true;
+          flyx_memory_info m{};
+          api_->memory(bm_, &m);
+          if (m.weights <= weights_before) break;
+          --e;
+          tries = 0;
+          continue;
+        }
+        if (back.pages) known = false;
+        log::warn("flyx: a request plan's way back to %d experts a layer stopped (%u pages moved): %s", e, back.pages,
+                  api_->last_error() ? api_->last_error() : "failed");
+        if (rc == FLYX_ERR_OOM) {
+          if (known) break;
+          --e;
+          tries = 0;
+        } else if (++tries >= kSameCountTries) {
+          known = false;
+          break;
+        }
       }
+      moved_to = landed;
       set_experts(moved_to);
-      residency_note += moved_to == before_experts ? "; the split undone"
-                                                   : "; the split undone to " + std::to_string(moved_to);
+      if (!known) plans_off("a residency change's way back landed on no split: the pages' split is unknown");
+      residency_note += !known                       ? "; the way back landed on no split: per-request plans off"
+                        : moved_to == before_experts ? "; the split undone"
+                                                     : "; the split undone to " + std::to_string(moved_to);
     }
     std::string back_err;
     ok = s.attach(parked.plan, parked, next, &r, &back_err);
@@ -420,6 +587,8 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     err = refused + (back_err.empty() ? "" : "; " + back_err);
   }
   const double seconds = (os::now_ms() - t0) / 1000;
+  // Where it is now, the move it went for: not chosen again from here (plan_refused).
+  if (undone && s.seq()) plan_remember_refused(target, moved_to, s.plan());
   PlanChange& c = *out;
   c.type = "layout";
   c.from = plan_text(now);
@@ -435,24 +604,69 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     return true;
   }
   c.epoch = plan_record(c);
+  // The pages it planned (the estimates' difference; plan_weights_at takes plan_mu_ itself).
+  const auto from = plan_weights_at(before_experts), to = plan_weights_at(moved_to);
+  const uint64_t planned =
+      from && to ? (from->first > to->first ? from->first - to->first : to->first - from->first) : cost.bytes;
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_.since_switch = 0;
     dyn_.last_direction = moved_to > before_experts ? 1 : moved_to < before_experts ? -1 : dyn_.last_direction;
-    // The switch's rate, measured: its pages at their copy rate, the rest of its time fixed.
-    if (cost.bytes && cost.ms > 0) {
-      const double rate = double(cost.bytes) / cost.ms;
-      dyn_.link.switch_bytes_per_ms =
-          dyn_.link.switch_bytes_per_ms > 0 ? (1 - kObserved) * dyn_.link.switch_bytes_per_ms + kObserved * rate : rate;
+    // What the move took against its price, each part apart: the state's legs as a transfer rate (bytes each way per
+    // ms); the residency change, where it planned pages, by the backend's own time for it against those pages at the
+    // seed's rate and fixed time; the rest of the move (sequences made again, graphs captured) as relayout_ms.  All
+    // three follow the recent moves (their lower medians), not the worst one took: a move another program slowed (or
+    // the WDDM's paging) priced every later one at it for the rest of the load, and plans stopped moving.
+    // A move of the placement alone, priced against no pages at the seed's fixed time (on CUDA the residency's time
+    // covers its whole call, so that is a call's overhead), drove the scale to eight before.
+    if (ok && !undone && r.bytes && state_ms > 0) {
+      dyn_.state_rate_samples.push_back(2.0 * double(r.bytes) / state_ms);
+      while (dyn_.state_rate_samples.size() > kRecentMoves) dyn_.state_rate_samples.pop_front();
+      dyn_.link.state_bytes_per_ms = lower_median(dyn_.state_rate_samples);
     }
-    const double fixed = std::max(0.0, seconds * 1000 - cost.ms);
-    dyn_.link.switch_fixed_ms =
-        dyn_.link.switch_fixed_ms > 0 ? (1 - kObserved) * dyn_.link.switch_fixed_ms + kObserved * fixed : fixed;
+    if (ok && !undone) {
+      if (const double priced = plan::pages_ms(planned, dyn_.link); planned > 0 && cost.ms > 0 && priced > 0) {
+        dyn_.scale_samples.push_back(cost.ms / priced);
+        while (dyn_.scale_samples.size() > kRecentMoves) dyn_.scale_samples.pop_front();
+        dyn_.link.switch_scale = std::max(1.0, lower_median(dyn_.scale_samples));
+      }
+      const double rest = std::max(0.0, seconds * 1000 - cost.ms - (r.bytes ? state_ms : 0.0));
+      if (dyn_.first_relayout_ms < 0) {
+        dyn_.first_relayout_ms = rest;
+      } else {
+        dyn_.relayout_samples.push_back(rest);
+        while (dyn_.relayout_samples.size() > kRecentMoves) dyn_.relayout_samples.pop_front();
+      }
+      dyn_.link.relayout_ms =
+          dyn_.relayout_samples.empty() ? dyn_.first_relayout_ms : lower_median(dyn_.relayout_samples);
+    }
   }
   log::info("flyx: request plan %llu: %s -> %s in %.2f s (%u expert pages, %.2f GB; %s)",
             static_cast<unsigned long long>(c.epoch), c.from.c_str(), c.to.c_str(), seconds, c.pages, c.bytes / 1e9,
             c.why.c_str());
   return true;
+}
+
+void Engine::plan_remember_refused(const PlanEstimate& target, int from_experts, const plan::SessionPlan& session) {
+  const plan::PlanPoint at = plan_point(session, from_experts);
+  DynamicPlans::Refused f;
+  f.experts = target.experts;
+  f.to_positions = target.device_positions;
+  f.to_hosted = target.copies_host;
+  f.from_experts = from_experts;
+  f.positions = at.device_positions;
+  f.hosted = at.hosted;
+  f.available = ledger_.available();
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  dyn_.refused.push_front(f);
+  if (dyn_.refused.size() > kRefusedMoves) dyn_.refused.pop_back();
+}
+
+void Engine::plans_off(const char* why) {
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  dyn_.on = false;
+  dyn_.off_why = why;
+  log::warn("flyx: per-request plans off: %s", why);
 }
 
 void Engine::plan_observe(const PlanFacts& ran, int reused, int prompt, int output, const flyx_usage& usage) {

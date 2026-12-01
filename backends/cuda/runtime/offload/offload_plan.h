@@ -13,9 +13,15 @@ namespace flyx::cuda {
 // projections first): each layer's cold experts at `gpu_experts` a layer.  The load sizes each layer's pages by it
 // (plan_offload), and a residency change at quiescence moves the pages to it (ExpertAddressSpace::set_resident).
 std::vector<int> mapped_cold_split(int experts, int routed, size_t layers, int gpu_experts);
+// The prompt staging slot (0 or 1) of a mapped layer's projection (0 gate|up or gate, 1 a separately stored up, 2
+// down): stacked gate|up 0 and down 1; gate, up and down stored apart 0, 1 and 0, so each upload overlaps the GEMM
+// before it.
+inline int prompt_slot(bool separate, int projection) { return separate ? projection == 1 : projection == 2; }
 struct ExpertGroup {
   int experts = 0, routed = 0;
-  std::vector<std::pair<int, int>> layers;  // (gate|up, down) weights, in eviction order
+  // (gate|up, down) weights, in eviction order; a layer whose gate and up are stored apart names its gate, and the
+  // address space knows its up (ExpertAddressSpace::attach).
+  std::vector<std::pair<int, int>> layers;
 };
 
 struct OffloadPlan {
@@ -32,14 +38,25 @@ struct OffloadPlan {
   std::array<size_t, 2> prefill_slots{};
   size_t largest_plane = 0;
   size_t resident_expert_bytes = 0, workspace_bytes = 0;
+  // Subsets of resident_expert_bytes and workspace_bytes not carved from DeviceArena: mapped expert pages
+  // (expert_pages) and allocations made after bind_model() turns off m->packing (prefill slots, CPU cold experts,
+  // placement buffers).  estimate_load() rounds only the arena-carved remainder to weight_arena_piece().
+  size_t mapped_expert_bytes = 0, post_bind_workspace_bytes = 0;
   size_t pinned_bytes = 0, pageable_bytes = 0;
   bool bounce_layers = false, direct = false;
-  // Where cold experts take the CPU path (cold.pairs: the CPU's arithmetic, so the tokens depend on the split), why:
+  // Where cold experts take the CPU path (cold.pairs: the CPU's arithmetic, so the tokens depend on the split) or
+  // separate_resident layers stay whole, why:
   // expert_direct=0, or what keeps them off mapped pages (the driver's VMM, the pinned budget, a plane under its
   // granularity).  Empty otherwise.
   std::string cpu_why;
+  // MoE layers whose gate and up are stored apart, kept whole on the device where fewer experts were asked for: off
+  // the mapped path, the CPU path's kernels take only stacked gate|up.
+  int separate_resident = 0;
   void fit_pinned(uint64_t budget);
 };
-OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options);
+// held_pinned: pinned host bytes the models open in this process hold, where the open this plans comes after they
+// close (estimate_load's: an engine estimates its next split with its model open, then closes it, then opens), added
+// back to the pinned budget, which Windows counts their pages against (DXGI's non-local usage); 0 for an open.
+OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned = 0);
 uint64_t query_pinned_budget(const BackendOptions& options);
 }  // namespace flyx::cuda

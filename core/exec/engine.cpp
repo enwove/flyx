@@ -3,15 +3,24 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
+#include <random>
+#include <sstream>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <thread>
+#include <tuple>
+#include <utility>
 
 #include "core/exec/generation.h"
+#include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
@@ -19,6 +28,7 @@
 #include "core/os/path.h"
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
+#include "core/plan/pass_width.h"
 #include "core/plan/residency_fitter.h"
 #include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
@@ -220,6 +230,39 @@ void apply_environment(EngineOptions* o) {
 
 namespace {
 
+// A session's room past the load estimate's (the round graphs' room, which only the plans lowered size), as a load that
+// reopened for it measured it, kept between loads of a configuration in the strata profile cache's directory: a file a
+// configuration, named by its key's hash, holding the key and the bytes.  A key that is not the file's, or a file that
+// does not read, is none.
+std::string session_room_path(const std::string& dir, const std::string& key) {
+  uint64_t h = 1469598103934665603ull;  // FNV-1a
+  for (const char c : key) h = (h ^ uint8_t(c)) * 1099511628211ull;
+  char name[48];
+  std::snprintf(name, sizeof(name), "/session-room-%016llx.txt", static_cast<unsigned long long>(h));
+  return dir + name;
+}
+
+constexpr size_t kMaxCacheFileBytes = 64u << 10;  // key + one number is < 1 KiB; larger files are not cache records
+
+std::optional<uint64_t> read_session_room(const std::string& dir, const std::string& key) {
+  if (dir.empty() || key.empty()) return std::nullopt;
+  const auto text = interfaces::read_small_file(os::to_path(session_room_path(dir, key)), kMaxCacheFileBytes);
+  if (!text) return std::nullopt;
+  std::istringstream in(*text);
+  std::string stored;
+  uint64_t bytes = 0;
+  if (!std::getline(in, stored)) return std::nullopt;
+  if (!stored.empty() && stored.back() == '\r') stored.pop_back();
+  if (stored != key || !(in >> bytes)) return std::nullopt;
+  return bytes;
+}
+
+void write_session_room(const std::string& dir, const std::string& key, uint64_t bytes) {
+  if (dir.empty() || key.empty()) return;
+  interfaces::write_file_atomic(os::to_path(session_room_path(dir, key)),
+                                key + "\n" + std::to_string(bytes) + "\n");
+}
+
 // What the joint fit reads of a model (core/plan/joint_fit.h): its decode round's MoE visits (looped layers count each
 // visit), their routed experts and an expert's mean bytes over them, the low-bit copy's bytes a position and state
 // (none for exact K/V), its full-attention states and the estimate's exact K/V bytes a position.
@@ -269,7 +312,8 @@ flyx_backend_entry_fn find_builtin_backend(const std::string& name) {
 }  // namespace
 
 bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib, const flyx_backend_api** out_api,
-                  flyx_device_info* out_info, std::string* err) {
+                  flyx_device_info* out_info, std::string* err, std::string* out_path) {
+  if (out_path) out_path->clear();
   std::string dir = opt.backend_dir.empty() ? os::executable_dir() : opt.backend_dir;
   // The backend asked for; else the build's own: cuda where it ships one, cpu_ref (the float64 reference) where it
   // has none.  A cuda backend that is there but cannot run on this machine (no GPU, a GPU before sm_80, a driver too
@@ -334,6 +378,7 @@ bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib
       *out_lib = std::move(lib);
       *out_api = api;
       *out_info = info;
+      if (out_path) *out_path = path;
       return true;
     }
     tried += failures.empty() ? "\n  " + file + " not found in backend paths relative to " + dir : failures;
@@ -374,7 +419,19 @@ void register_builtin_backend(const char* name, flyx_backend_entry_fn entry) {
 
 bool Engine::load_backend(std::string* err) {
   flyx_device_info info{};
-  if (!open_backend(opt_, &lib_, &api_, &info, err)) return false;  // lib_ stays loaded for the engine's lifetime
+  std::string path;
+  if (!open_backend(opt_, &lib_, &api_, &info, err, &path)) return false;  // lib_ stays loaded for the engine's lifetime
+  // The build a measured figure was taken with (the session-room cache's key): the library's file by path, size and
+  // modification time, as files_id_ names the model's files.
+  backend_build_ = "built in";
+  if (!path.empty()) {
+    std::error_code ec;
+    const auto at = os::to_path(path);
+    const auto size = std::filesystem::file_size(at, ec);
+    const auto time = ec ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(at, ec);
+    backend_build_ = path + " " + (ec ? std::string("?") : std::to_string(size) + " " +
+                                                         std::to_string(time.time_since_epoch().count()));
+  }
   if (opt_.verbose) log::info("flyx: backend %s on %s", api_->name, info.name);
   backend_name_ = api_->name;
   device_ = info;
@@ -450,6 +507,10 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   if (!plan::build(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative, opt_.draft_trees,
                    &plans_, err, opt_.adaptive))
     return false;
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace) {
+    auto [at, fresh] = workspace_at_.emplace(prefill_chunk_, mi.workspace);
+    if (!fresh) at->second = std::min(at->second, mi.workspace);
+  }
   // A drafter whose rounds the backend runs at no width is not in use: named by the caller, the load fails (as a
   // drafter's refused round does, plans.h); chosen by default, the rounds are the ones without it.
   const int refused = plans_.refused_drafter;
@@ -519,7 +580,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
         {&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1, &round_timed_}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
     if (const int rc = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose,
-                                         plain_round(), scratch_keep_, &scratch_short_))
+                                         plain_round(), scratch_keep_, &scratch_short_, &calib_times_))
       return round_refused(rc, err);
     round_ms_at_ = static_cast<int>(prompt.size());
     // And after a longer context: a round's attention reads every key, the more the more rows it has (DV's 32 verify
@@ -568,7 +629,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
       round_ms_again_at_ = longer;
     }
   } else if (const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt,
-                                              plain_round(), scratch_keep_, &scratch_short_)) {
+                                              plain_round(), scratch_keep_, &scratch_short_, &calib_times_)) {
     return round_refused(rc, err);
   }
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
@@ -617,42 +678,122 @@ bool Engine::lower_and_time(std::string* err) {
 // passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000 (96 GB),
 // QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 350-390 -> 295 ms.  The same bits at any pass length
 // (numerics.md: K).
-int Engine::auto_prefill_chunk() const {
-  flyx_memory_info info{};
-  if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return 1024;
-  const double free_gb = double(info.free) / 1e9;
-  return free_gb >= 16 ? 4096 : free_gb >= 8 ? 2048 : 1024;
+int Engine::max_auto_prefill_rows() const {
+  return device_.max_prefill_rows > 0 ? std::min(kAutoMaxPrefillRows, int(device_.max_prefill_rows))
+                                      : kAutoMaxPrefillRows;
 }
 
-// Spend only the room left after placing the experts, K/V and the sessions the load planned, on passes of at most
-// `most_rows`.
-bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows) {
+int Engine::auto_prefill_chunk() const {
+  const int cap = max_auto_prefill_rows();
+  flyx_memory_info info{};
+  if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return std::min(1024, cap);
+  return auto_prefill_rows(info.free, cap);
+}
+
+int Engine::auto_prefill_rows(uint64_t free_after_weights, int max_rows) {
+  const int cap = max_rows > 0 ? std::min(kAutoMaxPrefillRows, max_rows) : kAutoMaxPrefillRows;
+  const double free_gb = double(free_after_weights) / 1e9;
+  const int rows = free_gb >= 16 ? kAutoMaxPrefillRows : free_gb >= 8 ? 2048 : 1024;
+  return std::min(rows, cap);
+}
+
+// Spend only the room left after placing the experts, K/V and `keep_sessions` full-context sessions, on passes of at
+// most `most_rows`.  `restore`: passes the ladder shortened before the split went down (their rows before the cut,
+// restore->rows) may also take room the sessions' placement holds, priced (below).
+bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& retry_rows, int most_rows,
+                           const PassPrice* restore) {
   flyx_seq_size before{};
   if (!budget_.workspace.bytes() || api_->seq_size(bm_, &budget_.layout, &before) != 0 || !before.device) return true;
   auto host = tiers;
   if (host.ram == 0) host.ram = -1;  // Even an all-device K/V can have compulsory host checkpoints.
   const uint64_t host_room = plan::host_budget(host);
-  uint64_t sessions = std::min<uint64_t>(session_limit > 0 ? session_limit : 2,
-                                         budget_.sessions_room / before.device);
+  uint64_t sessions = std::min<uint64_t>(std::max(1, keep_sessions), budget_.sessions_room / before.device);
   if (before.host) sessions = std::min(sessions, host_room / before.host);
   if (!sessions) return true;
   const uint64_t spare = budget_.sessions_room - sessions * before.device;
-  // Use the same upper bound as the automatic pass size, in whole passes of the load's own size: prefill_end joins
-  // them, so a prompt's passes still end where the load's do (the same bits, numerics.md: K), and the width follows
-  // the spare room a pass at a time rather than by halving (halving made the first token 10-11% slower between
-  // neighbouring splits, NVFP4 at 84 and 86 experts per layer).  The workspace is taken to grow with the rows (its
-  // fixed part too, which errs toward narrower), then the actual workspace and sequence bills are verified with the
-  // unchanged layout; a refusal (a reload) retries a quarter narrower, a whole pass at least: halving there left NVFP4
-  // at 85 experts with 2,048-row passes where 3,072 fit (its first token 12% slower than at 84 or 86 experts).
+  // Use the same upper bound as the automatic pass size (max_auto_prefill_rows()), in whole passes of the load's own
+  // size: prefill_end joins them, so a prompt's passes still end where the load's do (the same bits, numerics.md: K),
+  // and the width follows the spare room a pass at a time rather than by halving.  The workspace is taken to grow with
+  // the rows (its fixed part too, which errs toward narrower), then the actual workspace and sequence bills are verified
+  // with the unchanged layout; a refusal (a reload) retries narrower by 1 / kWidenBackoffDivisor (a whole base pass at
+  // least) so intermediate pass multiples are checked before halving.
+  const int cap = std::min(most_rows, max_auto_prefill_rows());
   const int base = prefill_chunk_;
-  const int most = std::min(opt_.max_ctx, retry_rows ? retry_rows : most_rows) / base;
+  const int most = std::min(opt_.max_ctx, retry_rows ? std::min(retry_rows, cap) : cap) / base;
   const double fits = 1.0 + double(spare) / double(budget_.workspace.bytes());
-  const int rows = base * std::max(1, int(std::min<double>(most, fits)));
+  int rows = base * std::max(1, int(std::min<double>(most, fits)));
+  // Passes the ladder shortened (restore): the split it then took down freed room the session's placement took (the
+  // placer gives one session all the room it holds: more of its K/V positions or low-bit copies on the GPU), so
+  // spare room alone never widens them (Qwen3.8-27B Q4_K_M at --ctx 4096, 58 of 64 layers: 256-row passes beside
+  // 2,048 positions on the GPU).  Up to their rows before the cut, a wider pass also takes the sessions' room, each
+  // session placed again in what the passes leave (account()'s placement, at the load's frozen switch: the same
+  // tokens), where the reference requests (plan::reference_spans: a 3,584-token fresh prompt and a 512-token reply,
+  // at a conversation's start, middle and end) cost less link time with it: their prompts in fewer passes (each
+  // streams the layers left in host memory and reads the cold experts and the K/V before it in host memory once,
+  // plan::request_cost's prefill) against their rounds reading what then stays in host memory (the K/V below the
+  // switch, the hosted copies past it); the link's rate prices both alike.  Positions past the switch cost no round (a
+  // round reads the copy there), so they go first.  The 27B's do not pay: its positions come in steps of 2,048 there, so 512-row passes would
+  // leave none, and its rounds would read the 1,377 below the switch (39.5 MB) over the link.
+  flyx_seq_layout layout = budget_.layout;  // the sessions' placement beside the passes chosen
+  if (restore && restore->rows > rows) {
+    const int ctx = layout.max_ctx;
+    auto cost = [&](int r, const flyx_seq_layout& l, const flyx_seq_size& s) {
+      const plan::PlanPoint p{restore->experts, std::min(l.device_positions, ctx), std::min(l.copy_host, s.copies),
+                              std::min(s.strata_from, ctx)};
+      return plan::reference_cost(restore->shape, p, ctx, r, restore->streamed_bytes, restore->link);
+    };
+    // A wider pass's room: its workspace as an attempt of this load saw it (else on the line through the widest one
+    // seen, else this one's scaled, its fixed part too), and as much more a session as the whole session at the
+    // context was seen to take beside it (its buffers sized by the passes': rings of sliding windows, staging).  The
+    // backend's bills, checked once the wider plan is lowered (refit_workspace), decide; a refusal reloads a quarter
+    // narrower, as for the spare room's passes.
+    const uint64_t ws = budget_.workspace.bytes();
+    const auto widest = workspace_at_.empty() ? workspace_at_.end() : std::prev(workspace_at_.end());
+    auto workspace_at = [&](int r) -> uint64_t {
+      if (const auto at = workspace_at_.find(r); at != workspace_at_.end()) return std::max(at->second, ws);
+      if (widest != workspace_at_.end() && widest->first > base && widest->second > ws)
+        return ws + (widest->second - ws) / uint64_t(widest->first - base) * uint64_t(r - base);
+      return ws / uint64_t(base) * uint64_t(r);
+    };
+    auto session_more = [&](int r) -> uint64_t {
+      const auto a = whole_session_at_.find(base), b = whole_session_at_.find(r);
+      return a != whole_session_at_.end() && b != whole_session_at_.end() ? b->second - std::min(b->second, a->second)
+                                                                          : 0;
+    };
+    double least = cost(rows, layout, before);
+    auto where = [&](const flyx_seq_layout& l, const flyx_seq_size& s) {
+      return std::to_string(std::min(l.device_positions, ctx)) + " positions on the GPU, " +
+             std::to_string(std::min(l.copy_host, s.copies)) + " of " + std::to_string(s.copies) +
+             " layers' copies in host memory";
+    };
+    std::string priced = std::to_string(rows) + " rows " + std::to_string(int(least)) + " ms (" +
+                         where(layout, before) + ")";
+    for (int r = std::min(most, restore->rows / base) * base; r > rows; r -= base) {
+      const uint64_t grow = workspace_at(r) - ws;
+      if (grow >= budget_.sessions_room) continue;
+      const uint64_t each = (budget_.sessions_room - grow) / sessions;
+      if (session_more(r) >= each) continue;
+      flyx_seq_layout l{};
+      flyx_seq_size s{};
+      if (!plan::place_in_room(api_, bm_, tiers, budget_, each - session_more(r), host_room / sessions, &l, &s, ctx,
+                               layout.strata_from))
+        continue;
+      const double c = cost(r, l, s);
+      priced += ", " + std::to_string(r) + " rows " + std::to_string(int(c)) + " ms (" + where(l, s) + ")";
+      if (c < least) least = c, rows = r, layout = l;
+    }
+    if (opt_.verbose)
+      log::info("flyx: prefill passes priced against the session's room (the reference requests' link time): %s",
+                priced.c_str());
+  }
   if (rows <= base) return true;
-  retry_rows = std::max(base, rows - std::max(base, rows / 4 / base * base));
+  retry_rows = std::max(base, rows - std::max(base, rows / kWidenBackoffDivisor / base * base));
   flyx_plan* wide = nullptr;
   if (plan::lower_prefill(api_, bm_, *model_, rows, &wide) != 0) return false;
+  const flyx_seq_layout kept = budget_.layout;
+  budget_.layout = layout;
   if (!plan::refit_workspace(api_, bm_, tiers, sessions, host_room, &ledger_, &budget_)) {
+    budget_.layout = kept;
     api_->plan_free(wide);
     return false;
   }
@@ -731,7 +872,7 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   tiers->ram_reserve = opt_.ram_reserve;
   tiers->gpu_paged = os::gpu_memory_paged();
   // --ctx max: the longest the GPU and host memory hold, or with no host memory for K/V the longest the GPU holds.
-  const int min_ctx = opt_.ctx_max ? 1024 : opt_.ctx_given ? 0 : kMinFittedCtx;
+  const int min_ctx = opt_.ctx_max ? plan::kLeastCtx : opt_.ctx_given ? 0 : kMinFittedCtx;
   // Not even one session fits (in any layout account() takes, its K/V in host memory or its context shrunk
   // included): one step of what the backend keeps for speed, and the budget again.  Only when nothing is left to give
   // is it an error.  The K/V of the context asked for comes before the copies only the target's rounds read to run
@@ -755,6 +896,14 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
     const uint64_t copy_round = plan::copy_position_bytes(model_->desc(), bits) * uint64_t(budget_.layout.max_ctx);
     return plan::speed_frees_copies(api_, bm_, *tiers, budget_, mi.speed, copy_round);
   };
+  if (!plans_.prefill) {
+    if (!lower_and_time(err)) {
+      budget_.oom = plans_.oom;
+      return false;
+    }
+    const uint64_t f = current_floor();
+    if (f > tiers->min_vram_reserve) device_.reserve_floor = tiers->min_vram_reserve = f;
+  }
   for (;;) {
     for (;;) {
       tiers->strata_from = FLYX_STRATA_INHERIT;  // placed with the open's switch; frozen once it is placed
@@ -934,24 +1083,57 @@ void Engine::log_memory_plan(int asked_ctx) const {
 }
 
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
-  if (load_impl(path, opt, err, session_limit)) return true;
+  if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/true)) return true;
   if (!joint_lowered_) return false;
   // The joint fit's split did not load (a host or device short of what the session needs beside the experts it moved
   // off the GPU): the load as without the joint fit, once.
   const std::string first = err ? *err : std::string();
   EngineOptions again = opt;
+  again.joint_fit = "off";
   again.backend_options = interfaces::backend_opt_strip(again.backend_options, "joint_fit");
-  again.backend_options += std::string(again.backend_options.empty() ? "" : ",") + "joint_fit=off";
   log::warn("flyx: the joint fit's split did not load (%s); loading as without it", first.c_str());
-  return load_impl(path, again, err, session_limit);
+  return load_impl(path, again, err, session_limit, /*warn_deprecated=*/false);
 }
 
-bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
+void Engine::measure_link_rate() {
+  if (link_rate_probed_ || !api_ || !api_->link_rate) return;
+  link_rate_probed_ = true;
+  const double t0 = os::now_ms();
+  double measured = 0;
+  if (api_->link_rate(&measured) == 0 && std::isfinite(measured) && measured > 0) {
+    link_bytes_per_ms_ = measured;
+    log::info("flyx: host-to-device link rate %.1f GB/s (measured in %.1f ms)", link_bytes_per_ms_ / 1e6,
+              os::now_ms() - t0);
+  } else {
+    log::info("flyx: host-to-device link rate unavailable (%s, %.1f ms); falling back to %.1f GB/s",
+              api_->last_error() ? api_->last_error() : "failed", os::now_ms() - t0,
+              plan::kDefaultLinkBytesPerMs / 1e6);
+  }
+}
+
+bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
+                       bool warn_deprecated) {
+  // A model a failed load left open (its exits after the open: the session's bill, host memory, its size), which
+  // load()'s retry without the joint fit comes back with: closed before this load opens another, else both would hold
+  // the device and pinned memory, and this load's fit would count what the first holds.
+  if (api_) {
+    plans_.free(api_);
+    if (bm_) {
+      api_->close(bm_);
+      bm_ = nullptr;
+    }
+    budget_ = plan::Budget{};
+    ledger_.set_budget(0);
+  }
   opt_ = opt;
   joint_lowered_ = false;
+  link_bytes_per_ms_ = 0;
+  link_rate_probed_ = false;
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
+  workspace_at_.clear();
+  whole_session_at_.clear();
   active_draft_weights_.clear();
   apply_environment(&opt_);
   interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
@@ -963,9 +1145,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   if (!opt_.vision) opt_.mmproj_file.clear();
   plan::KvTiers tiers;
   if (!set_kv_method(opt_, &tiers, err)) return false;
+  host_keep_profile_ = plan::HostKeepProfile{};
+  host_keep_measured_.store(false);
+  host_keep_session_pending_ = false;
+  host_keep_profile_.exec_working_set = plan::sample_exec_working_set(os::host_memory());
   // The load's steps, for its report (verbose): file, tokenizer and chat, backend, model, open, plans, rounds, memory.
   double t[7] = {os::now_ms()};
-  if (!file_.open(path, err, opt_.allow_path)) return false;
+  if (!file_.open(path, err, opt_.allow_path, opt_.shards)) return false;
   std::vector<std::string> later_drafters;  // the file's other recommended drafters, tried for a longer context
   const bool recommended = apply_recommended(file_.header(), &opt_, &later_drafters);
   const std::string first_drafter = opt_.drafter;  // the file's first recommended drafter, when it recommends one
@@ -1134,35 +1320,42 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   int ple_placement = opt_.ple_placement;
   int auto_from = opt_.kv_gpu >= 0 && opt_.kv_ram != 0 ? opt_.kv_gpu : INT32_MAX;
   int resident_experts = opt_.gpu_experts, resident_layers = opt_.gpu_layers;
-  for (auto [key, cap] : {std::pair{"gpu_experts", &resident_experts}, {"gpu_layers", &resident_layers}}) {
+  for (auto [key, flag, cap] : {std::tuple{"gpu_experts", "--gpu-experts", &resident_experts},
+                                std::tuple{"gpu_layers", "--gpu-layers", &resident_layers}}) {
     const auto value = interfaces::backend_opt_get(clean_backend_opts, key);
     if (value.empty()) continue;
     int parsed = 0;
     const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
     if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed < 0)
       return *err = std::string("invalid GPU residency cap: ") + key, false;
+    if (warn_deprecated)
+      log::warn("flyx: --backend-opt %s=%s is deprecated; use %s %s", key, value.c_str(), flag, value.c_str());
     if (*cap < 0) *cap = parsed;
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
   }
-  // joint_fit=auto|on|off (taken from the backend options, as gpu_experts is): whether the load fits expert residency
-  // and the session's K/V together (core/plan/joint_fit.h).  auto (the default) and off: never, the load the elastic
-  // fit's, whose placement freezes today's AUTO switch (so today's tokens); per-request plans serve a long request at
-  // its boundary (core/exec/request_plans.cpp).  on: the joint fit, whose placement freezes another switch.
-  bool joint_on = false;
-  if (const auto mode = interfaces::backend_opt_get(clean_backend_opts, "joint_fit"); !mode.empty()) {
-    if (mode == "on") joint_on = true;
-    else if (mode == "off") joint_on = false;
-    else if (mode != "auto") return *err = "invalid joint_fit: " + mode + " (auto, on or off)", false;
-    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "joint_fit");
-  }
-  // plan_switch=auto|on|off (a backend option, as joint_fit): per-request plans (core/exec/request_plans.cpp).  auto
-  // and on: where they apply (mapped experts, no --gpu-experts or K/V tiers given); off: the load's plan throughout.
-  bool plan_switch = true;
-  if (const auto mode = interfaces::backend_opt_get(clean_backend_opts, "plan_switch"); !mode.empty()) {
-    if (mode == "off") plan_switch = false;
-    else if (mode != "auto" && mode != "on") return *err = "invalid plan_switch: " + mode + " (auto, on or off)", false;
-    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "plan_switch");
-  }
+  // Engine policy options (--joint-fit, --plan-switch).  Deprecated --backend-opt spellings are accepted with a
+  // warning when the engine option is unset and stripped before forwarding to the backend.
+  auto resolve_policy = [&](const char* key, const char* flag, const std::string& field,
+                            interfaces::EnginePolicyMode* mode_out) -> bool {
+    interfaces::EnginePolicyMode mode = interfaces::EnginePolicyMode::kAuto;
+    if (!field.empty() && !interfaces::parse_engine_policy(flag, field, &mode, nullptr, err)) return false;
+    if (const auto legacy = interfaces::backend_opt_get(clean_backend_opts, key); !legacy.empty()) {
+      interfaces::EnginePolicyMode legacy_mode = interfaces::EnginePolicyMode::kAuto;
+      if (!interfaces::parse_engine_policy(key, legacy, &legacy_mode, nullptr, err)) return false;
+      if (warn_deprecated)
+        log::warn("flyx: --backend-opt %s=%s is deprecated; use %s %s", key, legacy.c_str(), flag, legacy.c_str());
+      if (field.empty()) mode = legacy_mode;
+      clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
+    }
+    *mode_out = mode;
+    return true;
+  };
+  interfaces::EnginePolicyMode joint_mode = interfaces::EnginePolicyMode::kAuto;
+  interfaces::EnginePolicyMode switch_mode = interfaces::EnginePolicyMode::kAuto;
+  if (!resolve_policy("joint_fit", "--joint-fit", opt_.joint_fit, &joint_mode)) return false;
+  if (!resolve_policy("plan_switch", "--plan-switch", opt_.plan_switch, &switch_mode)) return false;
+  const bool joint_on = joint_mode == interfaces::EnginePolicyMode::kOn;
+  const bool plan_switch = switch_mode != interfaces::EnginePolicyMode::kOff;
   const bool fit_experts = resident_experts < 0, fit_layers = resident_layers < 0;
   // The cold-expert path the backend picks for itself (expert_path auto, neither of the older expert_direct and
   // expert_hybrid given): beside a named drafter its pick must load (take_mapped_path, below).
@@ -1172,6 +1365,29 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
            interfaces::backend_opt_get(clean_backend_opts, "expert_hybrid").empty();
   }();
   bool cold_path_mapped = false;  // the load gave auto's CPU path up for the GPU's bits, beside the named drafter
+  const os::HostMemory init_host = os::host_memory();
+  host_keep_dir_ = os::strata_profile_dir();
+  host_keep_cache_on_ = plan::host_keep_cache_enabled(host_keep_dir_, clean_backend_opts);
+  host_keep_max_extra_ = init_host.host_total / 2;
+  host_keep_session_pending_ = false;
+  host_keep_cold_ = true;
+  host_keep_alloc_extra_ = host_keep_alloc_ppm_ = 0;
+  host_keep_measured_.store(false, std::memory_order_relaxed);
+  host_keep_key_ = plan::host_keep_key(os::os_release(), os::gpu_driver_version(), opt_.backend, backend_build_,
+                                       device_.name, init_host);
+  if (host_keep_cache_on_) {
+    if (const auto cached = plan::read_host_keep(host_keep_dir_, host_keep_key_, host_keep_max_extra_)) {
+      const uint64_t exec_ws = host_keep_profile_.exec_working_set;
+      host_keep_profile_ = *cached;
+      host_keep_profile_.exec_working_set = exec_ws;
+      host_keep_cold_ = false;
+      if (opt_.verbose)
+        log::info("flyx: host_keep profile loaded (%s extra, pin overhead %.2f%%, cgroup_kernel=%d)",
+                  gb(host_keep_profile_.measured_extra).c_str(),
+                  double(host_keep_profile_.pin_overhead_ppm) / 10000.0,
+                  host_keep_profile_.cgroup_kernel_accounted ? 1 : 0);
+    }
+  }
   auto make_open_options = [&]() {
     flyx_open_options oo{};
     oo.gpu_experts_plus_one = flyx_encode_cap(resident_experts);
@@ -1182,9 +1398,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     oo.verbose = opt_.verbose;
     oo.ple_placement = ple_placement;
     oo.ple_hot_bytes = opt_.ple_hot_bytes;
-    const auto mem = os::system_memory();
+    const auto mem = os::host_memory();
     oo.ple_host_room =
-        plan::ResidencyFitter::ple_host_room(mem.total, mem.available, opt_.host_reserved, opt_.ram_reserve);
+        plan::ResidencyFitter::ple_host_room(mem, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
     oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
     oo.auto_from = auto_from;
     oo.kv_fp8 = opt_.kv == FLYX_KV_FP8 ? 1 : 0;
@@ -1205,8 +1421,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   std::optional<flyx_load_estimate> joint_estimate;
   const int joint_ctx = opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
   auto joint_host_room = [&] {
-    const auto ram = os::system_memory();
-    return plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+    const auto ram = os::host_memory();
+    return plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
   };
   // Of the splits `model`'s weights fit at (resident experts a layer, the other axis as asked), the one whose rounds of
   // `rows` rows move the fewest bytes over the link at the session's context, its K/V and low-bit copies placed beside
@@ -1340,8 +1556,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               return est;
             };
             auto host_room = [&] {
-              const auto ram = os::system_memory();
-              return plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+              const auto ram = os::host_memory();
+              return plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
             };
             plan::ResidencyFitter target_fit;
             if (const auto cap = target_fit.fit_weights(before, limits, false, at, host_room, [] {}))
@@ -1357,10 +1573,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
   }
 
+  // The load's estimates, at the context the load fits its weights beside (joint_ctx; shortened under --ctx max where
+  // even minimum GPU weights do not hold joint_ctx and whole weights do not fit on the GPU).
+  int fit_ctx = joint_ctx;
+  auto estimate_options = [&] {
+    flyx_open_options oo = make_open_options();
+    oo.max_ctx = fit_ctx;
+    return oo;
+  };
   auto query_estimate = [&](uint64_t free_vram, uint64_t total_vram, flyx_load_estimate* out) -> bool {
     *out = {};
     if (!api_->estimate_load) return false;
-    const flyx_open_options oo = make_open_options();
+    const flyx_open_options oo = estimate_options();
     return api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, out) == 0;
   };
 
@@ -1387,6 +1611,125 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                              asked_drafter != interfaces::DrafterMode::kAuto &&
                              asked_drafter != interfaces::DrafterMode::kAll &&
                              asked_drafter != interfaces::DrafterMode::kNone;
+
+  // What a split's load takes beside its weights, by the load estimate: the session at the context (its buffers follow
+  // the passes' rows) and the shared prefill buffers the backend sizes on the model's shapes
+  // (flyx_load_estimate::session_bytes, ABI 63), at the rows
+  // the fit prices: the caller's passes, the automatic ones a named drafter keeps, else the least (kElasticMinPrefill:
+  // the split is priced at the least passes, which wider ones then widen from by the room left, widen_prefill); where
+  // the backend sizes none, its min_runtime_bytes.
+  auto fit_rows = [&](const flyx_load_estimate& e, uint64_t free) {
+    if (opt_.prefill_chunk > 0) return opt_.prefill_chunk;
+    const int max_rows = max_auto_prefill_rows();
+    return drafter_named ? auto_prefill_rows(free - std::min(free, e.weights_bytes), max_rows)
+                         : std::min(kElasticMinPrefill, max_rows);
+  };
+  // What a session takes past the estimate's, measured on an open of this load (the round graphs' room, which only
+  // the plans lowered size: 17-29 MB on an RTX 5070 Ti, Inkling-2-Mini NVFP4 to Qwen3.8-27B), once measured.
+  uint64_t session_extra = 0;
+  bool extra_measured = false;  // an open of this load measured it (the fit again at most once for it)
+  bool refitted = false;        // the fit ran again for it (what the cache keeps for the next load)
+  uint64_t room_kept = 0;        // measured on an open whose context was traded: kept for the next load alone
+  std::optional<uint64_t> room_cached;  // what the cache gave this load
+  std::optional<uint64_t> room_final;   // measured on the open the load kept (before widen_prefill)
+  uint64_t room_final_deadband = 0;     // backend-reported allocator granularity jitter bound (2 * mi.granularity)
+  std::string room_key;          // the cache's key for this load's session room (dense loads only), "" without one
+  std::vector<std::pair<std::string, uint64_t>> pending_room_writes;  // records measured under earlier drafters
+  const std::string strata_dir = os::strata_profile_dir();
+  const std::string room_dir =
+      interfaces::strata_cache_enabled(strata_dir, clean_backend_opts) ? strata_dir : std::string();
+  // The estimate's session beside passes of `rows` rows (0 where the backend sizes none): with the expert gather
+  // buffers for the widest round this load lowers (ABI 64: prompt lookup's widest and a drafter's verify FLYX_MAX_ROWS
+  // rows; plain decoding's rounds one), and what an open measured past it.
+  auto session_at = [&](const flyx_load_estimate& e, int rows) -> int64_t {
+    if (!e.session_bytes) return 0;
+    const bool wide_rounds = opt_.speculative && (opt_.lookup || model_->drafters() > 0);
+    const int64_t gather = wide_rounds ? int64_t(FLYX_MAX_ROWS) * int64_t(e.gather_row_bytes) : 0;
+    return std::max<int64_t>(0, int64_t(e.session_bytes) + int64_t(rows - 256) * int64_t(e.session_row_bytes)) +
+           gather;
+  };
+  auto runtime_at = [&](const flyx_load_estimate& e, int rows) -> uint64_t {
+    if (!e.session_bytes) return e.min_runtime_bytes;
+    return uint64_t(session_at(e, rows)) + session_extra + e.prefill_fixed_bytes +
+           uint64_t(std::max(rows, 0)) * e.prefill_row_bytes;
+  };
+  // The cache record value to persist for the current room_key, if any.  A refit or context trade keeps the largest
+  // measure; a cached record without refit raises immediately, and lowers whenever the drop exceeds the backend's
+  // allocator granularity deadband (2 * mi.granularity: absorbs arena/piece rounding jitter across adjacent splits
+  // without trapping stale excess values).
+  auto compute_room_write = [&]() -> std::optional<uint64_t> {
+    if (room_key.empty()) return std::nullopt;
+    const bool fitted_again = refitted || room_kept > session_extra;
+    if (fitted_again) return std::max({session_extra, room_kept, room_final.value_or(0)});
+    if (room_cached && room_final && *room_final != *room_cached) {
+      const bool raise = *room_final > *room_cached;
+      const bool lower = *room_cached > *room_final && (*room_cached - *room_final) > room_final_deadband;
+      if (raise || lower) return *room_final;
+    }
+    return std::nullopt;
+  };
+  auto save_pending_room = [&] {
+    if (const auto keep = compute_room_write()) {
+      for (auto& [k, v] : pending_room_writes) {
+        if (k == room_key) {
+          v = *keep;
+          return;
+        }
+      }
+      pending_room_writes.emplace_back(room_key, *keep);
+    }
+  };
+  // Caller residency caps kept across drafter transitions (restart_fit) and canonical room_key queries.
+  const int caps_experts = resident_experts, caps_layers = resident_layers;
+  // A dense load (no expert to move in place) takes the session's room past the estimate from the cache, where an
+  // earlier load of this configuration reopened for it; a key that does not match, or a file that does not read, leaves
+  // it to be measured as before.  Re-run whenever the active drafter changes so each drafter keeps its own record,
+  // querying estimate_load at caller caps so the key is canonical across drafter transitions.
+  auto init_room_cache = [&] {
+    session_extra = 0;
+    extra_measured = false;
+    refitted = false;
+    room_kept = 0;
+    room_cached.reset();
+    room_final.reset();
+    room_final_deadband = 0;
+    room_key.clear();
+    if (!opt_.elastic_load || !fit_layers || !api_->estimate_load || room_dir.empty()) return;
+    flyx_open_options oo = estimate_options();
+    oo.gpu_experts_plus_one = flyx_encode_cap(caps_experts);
+    oo.gpu_layers_plus_one = flyx_encode_cap(caps_layers);
+    flyx_load_estimate e{};
+    if (api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, &e) != 0 || !e.session_bytes ||
+        e.experts_per_layer != 0)
+      return;
+    room_key = "flyx session room 1|files " + std::to_string(files_id_) + "|device " + device_.name + " " +
+               std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
+               std::to_string(device_.sm_minor) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " +
+               backend_build_ + "|ctx " +
+               std::to_string(joint_ctx) + "|kv " + std::to_string(opt_.kv) + " " + std::to_string(tiers.method) +
+               ":" + std::to_string(tiers.method_arg) + "|rounds " +
+               (opt_.speculative && opt_.lookup ? "lookup " : "") + opt_.drafter + "|options " + clean_backend_opts +
+               "|estimate " + std::to_string(e.session_bytes) + " " + std::to_string(e.session_row_bytes) + " " +
+               std::to_string(e.gather_row_bytes);
+    for (const auto& [k, v] : pending_room_writes) {
+      if (k == room_key) {
+        session_extra = v;
+        room_cached = v;
+        extra_measured = true;
+        return;
+      }
+    }
+    if (const auto cached = read_session_room(room_dir, room_key)) {
+      session_extra = *cached;
+      room_cached = *cached;
+      log::info("flyx: a session takes %s more GPU memory than the load's estimate, from the cache of an earlier "
+                "load of this configuration (%s)", gb(session_extra).c_str(), room_dir.c_str());
+    }
+  };
+  auto on_drafter_changed = [&] {
+    save_pending_room();
+    init_room_cache();
+  };
 
   // Ordered VRAM degradation ladder (each step preserves identical target output tokens):
   //   1) vision_device: gpu -> disk (frees 100% vision VRAM while keeping multimodal)
@@ -1444,6 +1787,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
       upsert_adj("drafter", orig_drafters_str, opt_.drafter,
                  skipped + " drafter skipped due to tight VRAM; running with " + model_->drafter_title(0));
+      on_drafter_changed();
       return true;
     }
     if (model_->drafters() > 0) {
@@ -1460,6 +1804,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                    ") skipped due to tight VRAM; " +
                                    (lookup_active ? "running with prompt lookup" : "running plain decoding");
         upsert_adj("drafter", orig_drafters_str, "none", detail);
+        on_drafter_changed();
         return true;
       }
     }
@@ -1489,11 +1834,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   std::optional<ProbeState> before_probe;
   bool kept_for_drafter = false;
   int passes_before_cut = 0;  // the passes' rows before the ladder first shortened them (0: not shortened)
-  auto smaller_prefill = [&] {
+  // least: to kElasticMinPrefill rows at once (the split's shortfall at them measured: no width between fits).
+  auto smaller_prefill = [&](bool least = false) {
     if (opt_.prefill_chunk > 0) return false;
     // The size a pass then takes (a whole multiple of the alignment, as build_and_calibrate_plans makes it): a
     // retry only for fewer rows.
-    const int cap = std::max(kElasticMinPrefill, prefill_chunk_ / 2);
+    const int min_pf = std::min(kElasticMinPrefill, max_auto_prefill_rows());
+    const int cap = least ? min_pf : std::max(min_pf, prefill_chunk_ / 2);
     const int next = std::max(prefill_align_, cap / prefill_align_ * prefill_align_);
     if (next >= prefill_chunk_) return false;
     if (drafter_named && probe != Probe::plain) return kept_for_drafter = true, false;  // as plain decoding's load
@@ -1595,9 +1942,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto fit_weights = [&](const flyx_load_estimate& current, uint64_t free, uint64_t total, bool retry,
                          uint64_t shortfall) {
     auto host_room = [&] {
-      const auto ram = os::system_memory();
+      const auto ram = os::host_memory();
       const uint64_t r =
-          plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+          plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
       return r == UINT64_MAX ? r : r - std::min(r, session_host_least);
     };
     auto reclaim = [&] {
@@ -1611,13 +1958,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                       resident_layers < 0 ? current.dense_layers : resident_layers};
     auto estimate_at = [&](const interfaces::Model& model, Caps trial, const flyx_load_estimate& from,
                            uint64_t less) -> std::optional<flyx_load_estimate> {
-      auto opts = make_open_options();
+      auto opts = estimate_options();
       if (trial[0] != before[0]) opts.gpu_experts_plus_one = flyx_encode_cap(trial[0]);
       if (trial[1] != before[1]) opts.gpu_layers_plus_one = flyx_encode_cap(trial[1]);
       flyx_load_estimate est{};
       if (api_->estimate_load(&model.desc(), &opts, free, total, &est) != 0 ||
-          est.weights_bytes >= from.weights_bytes || from.weights_bytes - est.weights_bytes < less ||
-          est.min_runtime_bytes > room || est.weights_bytes > room - est.min_runtime_bytes)
+          est.weights_bytes >= from.weights_bytes || from.weights_bytes - est.weights_bytes < less)
+        return std::nullopt;
+      if (const uint64_t runtime = runtime_at(est, fit_rows(est, free));
+          runtime > room || est.weights_bytes > room - runtime)
         return std::nullopt;
       return est;
     };
@@ -1630,10 +1979,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       base.speculative = false;
       std::string why;
       if (auto plain = interfaces::open_model(file_, base, &why)) {
-        const auto opts = make_open_options();
+        const auto opts = estimate_options();
         flyx_load_estimate whole{};
-        if (api_->estimate_load(&plain->desc(), &opts, free, total, &whole) == 0 &&
-            (whole.min_runtime_bytes > room || whole.weights_bytes > room - whole.min_runtime_bytes)) {
+        const bool known = api_->estimate_load(&plain->desc(), &opts, free, total, &whole) == 0;
+        const uint64_t runtime = runtime_at(whole, fit_rows(whole, free));
+        if (known && (runtime > room || whole.weights_bytes > room - runtime)) {
           plan::ResidencyFitter target_only;
           const auto cap = target_only.fit_weights(
               before, limits, false, [&](Caps trial) { return estimate_at(*plain, trial, whole, 0); }, host_room,
@@ -1691,15 +2041,24 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // fixed part too errs toward a few experts fewer, never too few bytes); passes at the least are measured as they are.
   // Where no session is placed (not even the reserve, or its fixed state), the deficit is the reserve's and the least a
   // session keeps on the GPU.  0: not known (the least rows do not lower).
-  auto measure_shortfall = [&](plan::KvTiers at, int sessions) -> uint64_t {
+  // *at_least (where given): what passes of the least rows alone lack beside the session; 0 where they and a session
+  // fit at this split.  Lowering fewer rows keeps the shared buffers a wider plan of this open made, so the room the
+  // session was placed in is short by the wider buffers less the least rows' (taken as the wider ones scaled to the
+  // rows, their fixed part too: the split may come out a step large, and the next attempt measures again).  Plans
+  // lowered at the least rows whose calibration ran short count as lowered here: the session is what is measured.
+  auto measure_shortfall = [&](plan::KvTiers at, int sessions, uint64_t* at_least = nullptr) -> uint64_t {
     const int rows = prefill_chunk_, cap = prefill_cap_;
-    const bool relower = rows > kElasticMinPrefill;
+    const int min_pf = std::min(kElasticMinPrefill, max_auto_prefill_rows());
+    const bool relower = rows > min_pf;
     std::string why;
     bool lowered_least = !relower && plans_.prefill != nullptr;  // at the least rows already: the plans as they are
+    if (at_least) *at_least = 0;
+    uint64_t wide = 0;  // the shared buffers the wider plan made
+    if (flyx_memory_info mi{}; relower && api_->memory && api_->memory(bm_, &mi) == 0) wide = mi.workspace;
     if (relower) {
       plans_.free(api_);
-      prefill_cap_ = kElasticMinPrefill;
-      lowered_least = lower_and_time(&why);
+      prefill_cap_ = min_pf;
+      lowered_least = lower_and_time(&why) || (at_least && plans_.prefill != nullptr);
     }
     uint64_t need = 0;
     if (lowered_least) {
@@ -1723,6 +2082,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
       if (least && (placed || session))
         need = session + (relower ? least / uint64_t(prefill_chunk_) * uint64_t(rows - prefill_chunk_) : 0);
+      if (at_least && least && session) {
+        const uint64_t kept = wide && least >= wide ? wide - wide / uint64_t(rows) * uint64_t(prefill_chunk_) : 0;
+        *at_least = session - std::min(session, kept);
+      }
     }
     if (relower) {
       plans_.free(api_);
@@ -1745,12 +2108,125 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
   int context_trades = 0;  // reopens at a smaller split for the context asked for (below)
 
+  // A split of mapped experts fitted at the least passes (`least` rows) where the automatic ones (`wide`) do not fit
+  // beside it: each wider width up to `wide`, doubling, at the most experts that fit beside it (the estimate's session
+  // and pass buffers), priced against it on the reference requests (plan::cheapest_width, plan::reference_spans: a
+  // 3,584-token fresh prompt and a 512-token reply; their passes' cold expert reads against their rounds'), and the
+  // cheapest taken; the restore then widens the
+  // passes into what the session's placement leaves (widen_prefill).  Qwen3.8 Flash-Next UD-IQ1_S at --ctx 4096 on an
+  // RTX 5070 Ti: 168 experts and 256-row passes, its 3K prompt 17.9 s, or 163 at 512 rows, 11.0 s, decode 24.3 and
+  // 23.0 tokens/s.  Not on the CPU path (its passes' cost is not link bytes, and the split changes its tokens).
+  auto price_widths = [&](const flyx_load_estimate& est, uint64_t free_vram, uint64_t total_vram, int least,
+                          int wide) {
+    if (!fit_experts || resident_experts < 0 || resident_experts >= est.experts_per_layer ||
+        !est.offload_pinned_bytes || est.cpu_experts)
+      return;
+    const plan::JointShape shape = joint_shape(*model_, est, tiers.method, tiers.method_arg);
+    if (shape.moe_visits <= 0) return;
+    const uint64_t room = free_vram - std::min(free_vram, device_reserve(total_vram));
+    auto at = [&](int n) -> std::optional<flyx_load_estimate> {
+      auto opts = estimate_options();
+      opts.gpu_experts_plus_one = flyx_encode_cap(n);
+      flyx_load_estimate e{};
+      if (n < 0 || api_->estimate_load(&model_->desc(), &opts, free_vram, total_vram, &e) != 0) return std::nullopt;
+      return e;
+    };
+    auto fits = [&](const flyx_load_estimate& e, int rows) {
+      const uint64_t runtime = runtime_at(e, rows);
+      return runtime <= room && e.weights_bytes <= room - runtime;
+    };
+    // When one expert's plane is smaller than a VMM page (e.g. 819 KiB vs 2 MiB), dropping a single expert can
+    // leave every layer's page count unchanged (weights_bytes == est.weights_bytes). Walk downward until pages
+    // are actually freed, and price wider widths using actual freed bytes instead of returning early.
+    int drop_n = resident_experts - 1;
+    std::optional<flyx_load_estimate> fewer;
+    while (drop_n >= 0) {
+      fewer = at(drop_n);
+      if (!fewer || fewer->weights_bytes < est.weights_bytes) break;
+      --drop_n;
+    }
+    if (!fewer || drop_n < 0 || fewer->weights_bytes >= est.weights_bytes) return;
+    uint64_t freed = est.weights_bytes - fewer->weights_bytes;
+    uint64_t step = uint64_t(resident_experts - drop_n);
+    // Use the average freed bytes across [0, resident_experts] for the initial guess when available so a
+    // partial-layer page boundary at drop_n does not skew the starting split for wider passes.
+    if (drop_n > 0) {
+      if (const auto zero = at(0); zero && zero->weights_bytes < est.weights_bytes) {
+        freed = est.weights_bytes - zero->weights_bytes;
+        step = uint64_t(resident_experts);
+      }
+    }
+    std::vector<plan::PassWidth> widths{{resident_experts, least}};
+    for (int rows = least * 2; rows <= wide; rows *= 2) {
+      if (fits(est, rows)) {
+        widths.push_back({resident_experts, rows});
+        continue;
+      }
+      // From the experts the wider buffers' bytes displace (at least down to drop_n, where pages first free),
+      // search to the most experts <= drop_n that fit beside `rows`.
+      const uint64_t r_wide = runtime_at(est, rows), r_least = runtime_at(est, least);
+      const uint64_t more = r_wide > r_least ? r_wide - r_least : 0;
+      const double per_expert = double(freed) / double(step);
+      const uint64_t drop =
+          per_expert > 0 ? uint64_t(std::ceil(double(more) / per_expert)) : uint64_t(resident_experts);
+      int n = std::min(drop_n, drop < uint64_t(resident_experts) ? resident_experts - int(drop) : 0);
+      auto e = at(n);
+      while (e && !fits(*e, rows) && n > 0) e = at(--n);
+      if (!e || !fits(*e, rows)) break;
+      while (n + 1 <= drop_n)
+        if (auto up = at(n + 1); up && fits(*up, rows)) ++n;
+        else break;
+      widths.push_back({n, rows});
+    }
+    if (widths.size() < 2) return;
+    measure_link_rate();
+    std::vector<double> costs;
+    plan::LinkModel link;
+    link.bytes_per_ms = link_bytes_per_ms_;
+    const int pick = plan::cheapest_width(shape, widths, fit_ctx, &costs, link);
+    if (opt_.verbose) {
+      std::string all;
+      for (size_t i = 0; i < widths.size(); ++i)
+        all += (i ? ", " : "") + std::to_string(widths[i].experts) + " experts at " + std::to_string(widths[i].rows) +
+               " rows " + std::to_string(int(costs[i])) + " ms";
+      plan::RequestSpan spans[3];
+      plan::reference_spans(fit_ctx, least, spans);
+      const double rate_gb_s = (link.bytes_per_ms > 0 ? link.bytes_per_ms : plan::kDefaultLinkBytesPerMs) / 1e6;
+      log::info("flyx: prefill passes priced against resident experts (a %d-token fresh prompt and a %d-token reply, "
+                "uniform routing at %.1f GB/s%s): %s", spans[0].begin - spans[0].reused,
+                spans[0].end - spans[0].begin, rate_gb_s, link.bytes_per_ms > 0 ? "" : " fallback", all.c_str());
+    }
+    if (pick <= 0) return;
+    const plan::PassWidth w = widths[size_t(pick)];
+    // When keeping all resident_experts wins (a wider pass already fits in slack without dropping experts), leave
+    // prefill_cap_ at least and passes_before_cut at wide so widen_prefill widens at resident_experts while pricing
+    // against the actual session's K/V placement and keep_sessions.
+    if (w.experts == resident_experts) return;
+    resident_experts = w.experts;
+    const auto n = std::to_string(w.experts);
+    upsert_adj("gpu_experts", "all", n,
+               n + " resident experts per layer on average, remaining weights in host memory (for prefill passes of " +
+                   std::to_string(w.rows) + " rows)");
+    if (w.rows >= wide) {
+      prefill_cap_ = 0;
+      passes_before_cut = 0;
+      erase_adj("prefill_chunk");
+    } else {
+      prefill_cap_ = w.rows;
+      upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(w.rows),
+                 "Prefill passes of " + std::to_string(w.rows) + " rows instead of " + std::to_string(wide) +
+                     " (a slower prompt)");
+    }
+  };
+
   // The fit before the first open, its drafter's (below); a later drafter of the file's list (#114) fits again from
   // the caller's caps (restart_fit).
-  const int caps_experts = resident_experts, caps_layers = resident_layers;
   start = StartState{resident_experts, resident_layers, prefill_cap_, ple_placement, vdev, opt_.vision_device,
                      load_adjustments_, cur_dw};
+  std::string fast_fail_err;
   auto fit_before_open = [&] {
+    fit_ctx = joint_ctx;
+    fast_fail_err.clear();
     // Beside a drafter, where a split would leave experts to the CPU, the split plain decoding keeps is the target's joint
     // split: plain decoding's own load takes it (below), and fit_weights holds the drafter to it.
     if (joint_split && model_->drafters() > 0) plain_experts = *joint_split;
@@ -1765,21 +2241,244 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           flyx_load_estimate est{};
           if (!query_estimate(free_vram, total_vram, &est)) break;
           uint64_t room = free_vram - std::min(reserve, free_vram);
-          if (est.min_runtime_bytes > room || est.weights_bytes > room - est.min_runtime_bytes) {
-            if (!step_down(/*comfort_only=*/false, &est, free_vram, total_vram) &&
-                !fit_weights(est, free_vram, total_vram, false, 0)) {
-              // The estimate already finds no room for plain decoding's split beside the drafter: no upload tries it.
-              if (kept_split_for_drafter && plain_experts &&
-                  take_mapped_path(split_name(*plain_experts) + " by the load's estimate, which leaves it no room"))
-                continue;
-              break;
+          const uint64_t runtime = runtime_at(est, fit_rows(est, free_vram));
+          if (runtime > room || est.weights_bytes > room - runtime) {
+            if (step_down(/*comfort_only=*/false, &est, free_vram, total_vram) ||
+                fit_weights(est, free_vram, total_vram, false, 0))
+              continue;
+            // The estimate already finds no room for plain decoding's split beside the drafter: no upload tries it.
+            if (kept_split_for_drafter && plain_experts &&
+                take_mapped_path(split_name(*plain_experts) + " by the load's estimate, which leaves it no room"))
+              continue;
+            // Neither stepping down optional components nor offloading weights fits fit_ctx.  Where the backend's
+            // session estimate scales with context (e.g., GPU-resident K/V on QSA models), find the longest context
+            // that fits at the minimum host-feasible GPU weights: fail fast on an explicit --ctx N naming that max,
+            // shorten fit_ctx under --ctx max so it never trails an explicit --ctx N, and under default context
+            // shorten fit_ctx when whole weights do not fit on the GPU either.
+            const bool ple_may_move = ple && ple_placement == FLYX_PLE_AUTO && est.ple_placement == FLYX_PLE_GPU;
+            if (est.session_bytes && fit_ctx > plan::kLeastCtx && !ple_may_move &&
+                !(kept_split_for_drafter && probe == Probe::none)) {
+              auto est_for = [&](int ctx, int exp_cap, int lay_cap) -> std::optional<flyx_load_estimate> {
+                flyx_open_options oo = make_open_options();
+                oo.max_ctx = ctx;
+                if (exp_cap >= 0) oo.gpu_experts_plus_one = flyx_encode_cap(exp_cap);
+                if (lay_cap >= 0) oo.gpu_layers_plus_one = flyx_encode_cap(lay_cap);
+                flyx_load_estimate e{};
+                if (api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &e) != 0) return std::nullopt;
+                return e;
+              };
+              auto host_avail_now = [&] {
+                const auto ram = os::host_memory();
+                const uint64_t r =
+                    plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+                return r == UINT64_MAX ? r : r - std::min(r, session_host_least);
+              };
+              uint64_t hroom = host_avail_now();
+              bool reclaimed = false;
+              auto host_ok = [&](const flyx_load_estimate& e) {
+                const uint64_t off = e.offload_pinned_bytes + e.offload_pageable_bytes;
+                if (off <= hroom) return true;
+                if (!reclaimed) {
+                  reclaimed = true;
+                  ahead.stop();
+                  file_.release_pages();
+                  hroom = host_avail_now();
+                  return off <= hroom;
+                }
+                return false;
+              };
+              auto fits_est = [&](const flyx_load_estimate& e) {
+                const uint64_t rt = runtime_at(e, fit_rows(e, free_vram));
+                return rt <= room && e.weights_bytes <= room - rt && host_ok(e);
+              };
+              const bool beside_drafter = fit_experts && model_->drafters() > 0 && !probe_split;
+              int min_exp = resident_experts, min_lay = resident_layers;
+              bool host_capped = false;
+              if (fit_experts && est.experts_per_layer > 0) {
+                const int cur = resident_experts < 0 ? est.experts_per_layer : resident_experts;
+                const auto e0 = est_for(plan::kLeastCtx, 0, min_lay);
+                if (e0 && beside_drafter && e0->cpu_experts) {
+                  min_exp = plain_experts.value_or(cur);
+                } else if (e0 && host_ok(*e0)) {
+                  min_exp = 0;
+                } else {
+                  int lo = 0, hi = cur, best = cur;
+                  while (lo <= hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if (auto em = est_for(plan::kLeastCtx, mid, min_lay);
+                        em && host_ok(*em) && !(beside_drafter && em->cpu_experts && mid != plain_experts.value_or(cur))) {
+                      best = mid;
+                      hi = mid - 1;
+                    } else {
+                      lo = mid + 1;
+                    }
+                  }
+                  min_exp = best;
+                  if (min_exp > 0) host_capped = true;
+                }
+              }
+              if (fit_layers && est.dense_layers > 0) {
+                const int cur = resident_layers < 0 ? est.dense_layers : resident_layers;
+                const auto e0 = est_for(plan::kLeastCtx, min_exp, 0);
+                if (e0 && host_ok(*e0)) {
+                  min_lay = 0;
+                } else {
+                  int lo = 0, hi = cur, best = cur;
+                  while (lo <= hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if (auto em = est_for(plan::kLeastCtx, min_exp, mid); em && host_ok(*em)) {
+                      best = mid;
+                      hi = mid - 1;
+                    } else {
+                      lo = mid + 1;
+                    }
+                  }
+                  min_lay = best;
+                  if (min_lay > 0) host_capped = true;
+                }
+              }
+              const auto e_min_least = est_for(plan::kLeastCtx, min_exp, min_lay);
+              const auto e_min_full = est_for(fit_ctx, min_exp, min_lay);
+              // Distinguish true GPU-resident K/V growth (e.g. QSA) from tiny per-token non-KV metadata (such as
+              // CUDA's 4 B/token oracle array or FP8 scale vectors on host-tierable models) so host-tierable and
+              // fully resident loads never falsely fast-fail or offload before open().
+              const uint64_t sess_growth = e_min_least && e_min_full &&
+                                                   e_min_full->session_bytes > e_min_least->session_bytes
+                                               ? e_min_full->session_bytes - e_min_least->session_bytes
+                                               : 0;
+              const uint64_t per_tok = sess_growth / uint64_t(fit_ctx - plan::kLeastCtx);
+              const bool gpu_only_kv =
+                  e_min_least && e_min_full &&
+                  per_tok >= std::max<uint64_t>(128, e_min_full->target_kv_bytes_per_position / 2);
+              if (gpu_only_kv) {
+                int max_fit_ctx = 0;
+                if (fits_est(*e_min_least)) {
+                  int lo = 1, hi = (fit_ctx - 1) / plan::kLeastCtx;
+                  while (lo <= hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if (auto em = est_for(mid * plan::kLeastCtx, min_exp, min_lay); em && fits_est(*em)) {
+                      max_fit_ctx = mid * plan::kLeastCtx;
+                      lo = mid + 1;
+                    } else {
+                      hi = mid - 1;
+                    }
+                  }
+                }
+                const bool offloaded =
+                    (fit_experts && min_exp >= 0 && min_exp < e_min_full->experts_per_layer) ||
+                    (fit_layers && min_lay >= 0 && min_lay < e_min_full->dense_layers);
+                const int min_rows = (opt_.prefill_chunk > 0 || (drafter_named && probe != Probe::plain))
+                                         ? fit_rows(*e_min_full, free_vram)
+                                         : std::min(kElasticMinPrefill, max_auto_prefill_rows());
+                const uint64_t cached_slack = extra_measured ? 0 : session_extra;
+                auto format_fast_fail = [&](bool host_reason) {
+                  const uint64_t sess_need = uint64_t(session_at(*e_min_full, min_rows)) + session_extra;
+                  const uint64_t prefill_min =
+                      e_min_full->prefill_fixed_bytes + uint64_t(min_rows) * e_min_full->prefill_row_bytes;
+                  const uint64_t after_weights =
+                      room > e_min_full->weights_bytes + prefill_min ? room - e_min_full->weights_bytes - prefill_min : 0;
+                  std::string msg;
+                  if (host_reason) {
+                    const uint64_t off_need = e_min_full->offload_pinned_bytes + e_min_full->offload_pageable_bytes;
+                    msg = "Not enough host memory for " + std::to_string(fit_ctx) +
+                          "-token context (offloaded weights need " + gb(off_need) + ", " + gb(hroom) +
+                          " available).";
+                  } else {
+                    msg = "Not enough VRAM for " + std::to_string(fit_ctx) + "-token context (needs " + gb(sess_need) +
+                          ", " + gb(after_weights) + " free after weights).";
+                  }
+                  if (max_fit_ctx > 0) {
+                    msg += " Max supported context: " + std::to_string(max_fit_ctx) + " tokens";
+                    if (offloaded)
+                      msg += host_capped ? " (with weight offloading, limited by host RAM)" : " (with weight offloading)";
+                    msg += ".";
+                  } else {
+                    msg += host_capped
+                               ? " Even a " + std::to_string(plan::kLeastCtx) +
+                                     "-token context does not fit (host RAM limits further weight offloading)."
+                               : " Even a " + std::to_string(plan::kLeastCtx) +
+                                     "-token context does not fit on this GPU.";
+                  }
+                  return msg;
+                };
+                if (opt_.ctx_given && !opt_.ctx_max) {
+                  if (fits_est(*e_min_full)) continue;  // reclaimed host pages made fit_ctx feasible
+                  const uint64_t need_min = e_min_full->weights_bytes + runtime_at(*e_min_full, min_rows);
+                  const uint64_t vram_deficit = need_min > room ? need_min - room : 0;
+                  // Allow borderline deficits within estimate_load's arena rounding (<=64 MiB) + cached session_extra
+                  // to proceed to open() + give_back() + plan_memory() rather than falsely rejecting a fitting load.
+                  const uint64_t est_slack =
+                      std::min<uint64_t>(64ull << 20, e_min_full->weights_bytes / 16) + cached_slack;
+                  const bool host_fail = !host_ok(*e_min_full);
+                  if (host_fail || vram_deficit > est_slack)
+                    fast_fail_err = format_fast_fail(host_fail && vram_deficit <= est_slack);
+                  break;
+                }
+                if (opt_.ctx_max) {
+                  if (max_fit_ctx > 0) {
+                    fit_ctx = max_fit_ctx;
+                    continue;
+                  }
+                  const uint64_t need_least = e_min_least->weights_bytes + runtime_at(*e_min_least, min_rows);
+                  const uint64_t least_deficit = need_least > room ? need_least - room : 0;
+                  const uint64_t est_slack =
+                      std::min<uint64_t>(64ull << 20, e_min_least->weights_bytes / 16) + cached_slack;
+                  const bool host_fail = !host_ok(*e_min_least);
+                  if (host_fail || least_deficit > est_slack)
+                    fast_fail_err = format_fast_fail(host_fail && least_deficit <= est_slack);
+                  break;
+                }
+                // Default context (no --ctx given): keep whole weights on GPU if they fit at plan::kLeastCtx tokens
+                // (plan_memory picks the longest GPU context beside them); only when whole weights exceed VRAM do we
+                // offload at max_fit_ctx.
+                const auto e_cur_least = est_for(plan::kLeastCtx, resident_experts, resident_layers);
+                if (!e_cur_least || !fits_est(*e_cur_least)) {
+                  if (max_fit_ctx > 0) {
+                    fit_ctx = max_fit_ctx;
+                    continue;
+                  }
+                  const uint64_t need_least = e_min_least->weights_bytes + runtime_at(*e_min_least, min_rows);
+                  const uint64_t least_deficit = need_least > room ? need_least - room : 0;
+                  const uint64_t est_slack =
+                      std::min<uint64_t>(64ull << 20, e_min_least->weights_bytes / 16) + cached_slack;
+                  const bool host_fail = !host_ok(*e_min_least);
+                  if (host_fail || least_deficit > est_slack)
+                    fast_fail_err = format_fast_fail(host_fail && least_deficit <= est_slack);
+                }
+              }
             }
-            continue;
+            break;
           }
-          room -= est.min_runtime_bytes + est.weights_bytes;
+          room -= runtime + est.weights_bytes;
           if (req_dw == interfaces::DraftWeightsMode::kAuto && cur_dw == interfaces::DraftWeightsMode::kAuto &&
               meaningful_draft_savings(est) && est.comfort_margin_bytes > room) {
             if (step_down(/*comfort_only=*/true, &est, free_vram, total_vram)) continue;
+          }
+          // The split stands at the least passes; where the automatic passes do not fit beside it and a session, the
+          // first open lowers the least (the ladder's cut, made here rather than by a reload a width), and the room
+          // the session's placement leaves widens them back as priced (widen_prefill).  Where the fit took weights
+          // off the GPU (dense layers streamed, experts mapped), too: what the split leaves past the least session is
+          // less than a layer or an expert, and wider passes there take what the session's placement would hold (its
+          // K/V positions and low-bit copies on the GPU), which price_widths and the restore price; taking it unpriced
+          // wherever they happen to fit made one configuration load two ways (Qwen3.8-27B Q4_K_M at --ctx 32768, 59 of
+          // 64 layers: 1,024-row passes and 14 of 16 layers' copies in host memory, or 256-row passes with all copies
+          // and 2,048 positions on the GPU, by a few MB of free memory).  Not where cold experts run on the CPU (no
+          // price: their passes' cost is not link bytes), nor on a split the caller gave.
+          const int least = fit_rows(est, free_vram),
+                    wide = auto_prefill_rows(free_vram - std::min(free_vram, est.weights_bytes),
+                                             max_auto_prefill_rows());
+          const bool fit_off_gpu =
+              !est.cpu_experts &&
+              ((fit_layers && resident_layers >= 0 && resident_layers < est.dense_layers) ||
+               (fit_experts && resident_experts >= 0 && resident_experts < est.experts_per_layer));
+          if (est.session_bytes && !opt_.prefill_chunk && !drafter_named && least < wide && !prefill_cap_ &&
+              (runtime_at(est, wide) - runtime > room || fit_off_gpu)) {
+            prefill_cap_ = least;
+            passes_before_cut = wide;
+            upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(least),
+                       "Prefill passes of " + std::to_string(least) + " rows instead of " + std::to_string(wide) +
+                           " (a slower prompt)");
+            price_widths(est, free_vram, total_vram, least, wide);
           }
           break;
         }
@@ -1827,6 +2526,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
     }
   };
+  init_room_cache();
   fit_before_open();
   t[4] = os::now_ms();
   int retry_wide_rows = 0;
@@ -1837,7 +2537,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // while the GPU is what cut the context the load got short of the one asked (host memory, or --kv-gpu naming the
   // GPU's part, would cut any drafter's alike); the load keeps the drafter of the longest, the earlier of equal ones
   // (the faster: the list's order).  A drafter that cannot load at all is passed over; when none loads, none drafts
-  // (prompt lookup), as for a file recommending none.  flyx bench (no elastic load) takes the first as named.
+  // (prompt lookup), as for a file recommending none.  A load without the elastic fit takes the first as named.
   struct Drafted {
     std::string drafter;
     int ctx = 0;
@@ -1901,7 +2601,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // Another drafter of the file's list: the fit's state back at its start (the caller's caps, no probe, no retry, the
   // placed joint step not taken), the drafter's own fit before its open.  The splits and prefill passes the drafter
   // before found are its own: the next drafter's weights fit apart.
-  auto restart_fit = [&] {
+  auto restart_fit = [&](bool drafter_changed = false) {
     resident_experts = caps_experts;
     resident_layers = caps_layers;
     fitter = plan::ResidencyFitter{};
@@ -1919,11 +2619,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     context_trades = 0;
     std::erase_if(load_adjustments_,
                   [](const LoadAdjustment& x) { return x.kind == "gpu_experts" || x.kind == "gpu_layers"; });
+    if (drafter_changed) on_drafter_changed();
     fit_before_open();
   };
   auto advance = [&]() -> bool {
     if (!next_or_longest()) return false;
-    restart_fit();
+    restart_fit(/*drafter_changed=*/true);
     return true;
   };
   // The mapped path in place of auto's CPU path beside a named drafter (take_mapped_path): the fit's state back at its
@@ -1940,6 +2641,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
   int asked_ctx = 0;
   for (;;) {
+    if (!fast_fail_err.empty()) {
+      if (!settled && advance()) {
+        log::warn("flyx: tight VRAM during load (%s); retrying with the model file's drafter %s",
+                  fast_fail_err.c_str(), opt_.drafter.c_str());
+        continue;
+      }
+      *err = fast_fail_err;
+      return false;
+    }
     opt_.draft_trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
                                            model_->draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
     const bool trees_by_switch = opt_.draft_trees && !opt_.draft_trees_given && tiers.method == FLYX_KV_AUTO;
@@ -1963,28 +2673,49 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     bool ok = true;
     bool oom = false;
     // Passes widen into the room the load leaves (widen_prefill, below) where the split leaves mapped experts on the
-    // host (a pass reads the cold ones over the link once) and where every weight is on the device: by the same rule,
-    // so a split of all experts does not prefill in narrower passes than one expert fewer (Q2_K_XL on an RTX 5070 Ti:
-    // 127 experts 4,096-row passes, 128 the automatic 1,024, the first token 11% slower).
+    // host (a pass reads the cold ones over the link once) and where every weight is on the device (so a split of all
+    // experts does not prefill narrower than one expert fewer).  A fully resident model with --sessions unset keeps
+    // room for the default session cap (kDefaultSessions) first and widens only into what remains beyond it, so
+    // non-offloading servers keep their original default full_context_sessions.
     bool wide_prefill = false;
-    if (!opt_.prefill_chunk && (!prefill_cap_ || retry_wide_rows > prefill_cap_) && probe != Probe::plain) {
-      // Probe before open: the load estimate tests its host backing against available pinned RAM.
+    bool fully_resident = false;
+    uint64_t open_pinned = 0, open_pageable = 0;
+    {
       flyx_load_estimate est{};
       uint64_t free = 0, total = 0;
       query_vram(&free, &total);
       if (query_estimate(free, total, &est)) {
-        // Mapped experts read a pass's cold banks over the link once a pass; the CPU path stages every cold bank for
-        // every pass (hybrid_moe.cpp: streamed_prefill), so fewer, wider passes save it more.  Where the split moves the
-        // CPU path's tokens (cpu_experts) it widens only where asked (FLYX_WIDE_PREFILL=all): its tokens at another pass
-        // size are another plan's (pass rows are part of the per-request plan, RFC 3.8).
-        const bool mapped = resident_experts >= 0 && resident_experts < est.experts_per_layer &&
-                            (est.cpu_experts ? opt_.wide_prefill_cpu : est.offload_pinned_bytes != 0);
-        const bool resident = !est.offload_pinned_bytes && !est.offload_pageable_bytes;
-        wide_prefill = mapped || resident;
+        open_pinned = est.offload_pinned_bytes;
+        open_pageable = est.offload_pageable_bytes;
+        if (!opt_.prefill_chunk && (!prefill_cap_ || retry_wide_rows > prefill_cap_) && probe != Probe::plain) {
+          // Mapped experts read a pass's cold banks over the link once a pass; the CPU path stages every cold bank for
+          // every pass (hybrid_moe.cpp: streamed_prefill), so fewer, wider passes save it more.  Where the split moves
+          // the CPU path's tokens (cpu_experts) it widens only where asked (FLYX_WIDE_PREFILL=all): its tokens at
+          // another pass size are another plan's (pass rows are part of the per-request plan, RFC 3.8).
+          const bool mapped = resident_experts >= 0 && resident_experts < est.experts_per_layer &&
+                              (est.cpu_experts ? opt_.wide_prefill_cpu : est.offload_pinned_bytes != 0);
+          fully_resident = !est.offload_pinned_bytes && !est.offload_pageable_bytes;
+          wide_prefill = mapped || fully_resident;
+        }
       }
+    }
+    if (!link_rate_probed_ && api_->link_rate) {
+      bool uses_link = opt_.kv_gpu >= 0 && opt_.kv_gpu < fit_ctx && opt_.kv_ram != 0;
+      if (!uses_link && api_->estimate_load) {
+        uint64_t free = 0, total = 0;
+        query_vram(&free, &total);
+        flyx_load_estimate est{};
+        if (query_estimate(free, total, &est)) {
+          uses_link = est.offload_pinned_bytes > 0 ||
+                      (resident_experts >= 0 && est.experts_per_layer > 0 && resident_experts < est.experts_per_layer) ||
+                      (resident_layers >= 0 && est.dense_layers > 0 && resident_layers < est.dense_layers);
+        }
+      }
+      if (uses_link) measure_link_rate();
     }
     uint64_t attempt_free = 0, attempt_total = 0;  // the device before this attempt's open (a fit after it opened)
     query_vram(&attempt_free, &attempt_total);
+    const os::HostMemory before_open = os::host_memory();
     bool opened = false;  // the weights fit: what ran short came after them
     if (const int rc = api_->open(&model_->desc(), &oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
@@ -1993,6 +2724,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     t[5] = os::now_ms();
     opened = ok;
+    if (ok && plan::observe_open(&host_keep_profile_, before_open, os::host_memory(), open_pinned, open_pageable) &&
+        host_keep_cache_on_ && host_keep_profile_.has_measurement)
+      plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_, host_keep_max_extra_);
     if (ok && trees_by_switch) {
       const int ctx = opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed)
                                    : opt_.max_ctx;
@@ -2010,25 +2744,169 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (ok) {
       lower_ms_ = timed_ms_ = 0;
       given_back_ = 0;
+      const os::HostMemory before_lower = os::host_memory();
       ok = lower_and_time(&attempt_err);
+      if (ok) plan::observe_lower(&host_keep_profile_, before_lower, os::host_memory());
       oom = !ok && plans_.oom;
     }
     bool lowered = ok;
+    bool host_ctx_oom = false;
     if (ok) {
+      attempt_tiers.host_keep_profile = host_keep_profile_;
       ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
+      if (opt_.kv_ram < 0 && budget_.ctx_limit == plan::CtxLimit::kHost) {
+        const uint64_t before_host = budget_.host_budget;
+        ahead.stop();
+        file_.release_pages();
+        os::release_working_set();
+        plan::KvTiers probe_tiers = attempt_tiers;
+        probe_tiers.ram = opt_.kv_ram;
+        probe_tiers.reserved = opt_.host_reserved;
+        probe_tiers.ram_reserve = opt_.ram_reserve;
+        if (plan::host_budget(probe_tiers) > before_host) {
+          opt_.max_ctx = initial_max_ctx;
+          attempt_err.clear();
+          ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
+        }
+      }
       oom = !ok && budget_.oom;
+      host_ctx_oom = !ok && budget_.oom && budget_.ctx_limit == plan::CtxLimit::kHost;
+      if (budget_.whole_bytes) {
+        auto [at, fresh] = whole_session_at_.emplace(prefill_chunk_, budget_.whole_bytes);
+        if (!fresh) at->second = std::min(at->second, budget_.whole_bytes);
+      }
     }
     // What this attempt lacks where its weights opened but its plans (a prefill pass's buffers, a round's graphs) or
     // its session did not fit beside them, the session's shortfall is not known, and the ladder's next step is the
     // split (the passes at their least, their size the caller's, or kept for a named drafter): measured on the open
     // model (measure_shortfall), so the split goes down once by it instead of a reload for one expert, then two, four.
+    // A fit the estimate's session priced (ABI 63) whose plans lowered but whose session found no room: the session at
+    // this open's passes against the estimate's (it lacks the round graphs' room, which only the plans lowered size),
+    // and where the open's is larger, the fit and the passes' pricing again from the caller's caps with the
+    // difference counted, once, in the same load: the width priced kept for an expert fewer, where the ladder halved
+    // the passes (Inkling-2-Mini NVFP4 at --ctx 32768 on an RTX 5070 Ti: 105 experts at 512 rows 20 MB short, then 105
+    // at 256 rows, its prompt 5.2 s instead of 2.9).
+    bool refit = false;
+    const flyx_seq_layout least{fit_ctx, 0, attempt_tiers.method, attempt_tiers.method_arg, INT32_MAX,
+                                FLYX_STRATA_INHERIT};
+    // The session's bytes on this open past the estimate's (the least session at the load's context beside these
+    // passes), plus any fixed model/workspace bytes the open actually holds past what estimate_load predicted.
+    // Using backend-reported mi.weights - trimmable + mi.workspace (rather than attempt_free - mi.free) makes the
+    // measurement immune to external processes allocating or freeing VRAM during open() and excludes all optional
+    // trimmable copies (mi.trimmable: target head copies in mi.speed plus draft-head copies h.draft/h.coarse/markov).
+    // nullopt: not measured.
+    auto measure_extra = [&](flyx_load_estimate* now, flyx_seq_size* open) -> std::optional<int64_t> {
+      if (!query_estimate(attempt_free, attempt_total, now) || !now->session_bytes || !budget_.sessions_room ||
+          api_->seq_size(bm_, &least, open) != 0)
+        return std::nullopt;
+      flyx_memory_info mi{};
+      if (!api_->memory || api_->memory(bm_, &mi) != 0) return std::nullopt;
+      const uint64_t trimmable = std::min(mi.weights, std::max(mi.speed, mi.trimmable));
+      const int64_t estimated = session_at(*now, prefill_chunk_);
+      const int64_t est_fixed = int64_t(now->weights_bytes) + int64_t(now->prefill_fixed_bytes) +
+                                int64_t(prefill_chunk_) * int64_t(now->prefill_row_bytes);
+      const int64_t actual_fixed = int64_t(mi.weights - trimmable) + int64_t(mi.workspace);
+      return int64_t(open->device) - estimated + std::max<int64_t>(0, actual_fixed - est_fixed);
+    };
+    if (!ok && oom && !host_ctx_oom && opened && lowered && !extra_measured && opt_.elastic_load &&
+        (fit_experts || fit_layers) && probe == Probe::none) {
+      flyx_load_estimate now{};
+      flyx_seq_size open{};
+      if (const auto measured = measure_extra(&now, &open)) {
+        const int64_t extra = *measured;
+        extra_measured = true;
+        if (extra > int64_t(session_extra)) {  // past what the fit counted (a cached value too small: once more)
+          session_extra = uint64_t(extra);
+          // Where the split maps experts, the room taken back in place: an expert a layer at a time to host memory
+          // (set_expert_residency, as a request plan moves them: each plane by the split's change, the warm start's
+          // placement kept; the split changes no token), until what the moves freed, as the backend reports it, covers
+          // what the session lacks and it is placed (Inkling-2-Mini NVFP4 at --ctx 4096 with prompt lookup: 7.5 s of a
+          // 14 s load went to the reopen for 0.11 GB).
+          uint64_t lack = open.device > budget_.sessions_room ? open.device - budget_.sessions_room : 0;
+          flyx_memory_info held{};
+          if (fit_experts && resident_experts > 0 && api_->set_expert_residency && !now.cpu_experts && lack &&
+              api_->memory && api_->memory(bm_, &held) == 0) {
+            const int have = resident_experts;
+            const uint64_t before = held.weights;
+            uint64_t moved = 0;
+            const double t0 = os::now_ms();
+            int to = have;
+            while (!ok && to > 0) {
+              flyx_residency_cost cost{};
+              if (api_->set_expert_residency(bm_, to - 1, &cost) != 0 || api_->memory(bm_, &held) != 0) break;
+              --to;
+              moved += cost.bytes;
+              const uint64_t freed = before - std::min(before, held.weights);
+              if (freed < lack) continue;  // not yet what the session lacks
+              std::string why;
+              if ((ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &why))) break;
+              // Still no room: what the session lacks at the room this placement left; none (it is not the GPU's
+              // room that is short): the fit again.
+              flyx_seq_size again{};
+              if (api_->seq_size(bm_, &least, &again) != 0 || again.device <= budget_.sessions_room) break;
+              lack = freed + (again.device - budget_.sessions_room);
+            }
+            if (to < have) {
+              resident_experts = to;
+              const auto n = std::to_string(to);
+              upsert_adj("gpu_experts", "all", n,
+                         n + " resident experts per layer on average, remaining weights in host memory (" +
+                             std::to_string(have - to) + " fewer at load, in place, for a session's room)");
+              log::info("flyx: a session beside %d-row passes takes %s more GPU memory than the load's estimate left "
+                        "it (the round graphs' room, sized once the plans are lowered): %d resident experts a layer "
+                        "instead of %d, moved in place in %.0f ms (%.0f MB, %s freed)%s",
+                        prefill_chunk_, gb(session_extra).c_str(), to, have, os::now_ms() - t0, double(moved) / 1e6,
+                        gb(before - std::min(before, held.weights)).c_str(),
+                        ok ? "" : "; the session still finds no room: the fit again");
+            }
+            if (ok) {
+              oom = false;
+              attempt_err.clear();
+              if (budget_.whole_bytes) {
+                auto [at, fresh] = whole_session_at_.emplace(prefill_chunk_, budget_.whole_bytes);
+                if (!fresh) at->second = std::min(at->second, budget_.whole_bytes);
+              }
+            }
+          }
+          if (!ok) {
+            refit = refitted = true;
+            log::info("flyx: a session beside %d-row passes takes %s more GPU memory than the load's estimate left it, "
+                      "measured on this open (the round graphs' room, sized once the plans are lowered): the fit again "
+                      "with it%s",
+                      prefill_chunk_, gb(session_extra).c_str(),
+                      room_key.empty() ? "" : ", kept for the next load of this configuration");
+          }
+        }
+      }
+    }
     uint64_t measured_shortfall = 0;
-    const bool passes_kept = opt_.prefill_chunk > 0 || prefill_chunk_ <= kElasticMinPrefill ||
+    const bool passes_kept = opt_.prefill_chunk > 0 ||
+                             prefill_chunk_ <= std::min(kElasticMinPrefill, max_auto_prefill_rows()) ||
                              (drafter_named && probe != Probe::plain);
-    if (!ok && oom && opened && opt_.elastic_load && (fit_experts || fit_layers) && passes_kept &&
+    // Passes the ladder would shorten next: where even the least of them and a session lack room at this split, no
+    // width between fits either, so the passes go to the least at once and the split down by what they lack there: one
+    // reload where halving took one per width before the split moved (Qwen3.8-27B Q4_K_M at --ctx 4096, an RTX 5070 Ti:
+    // 61 layers at 1,024, 512 and 256 rows, then 58; qwen4exp UD-IQ1_S: 168 experts at 1,024 and 512, then 163).
+    bool to_least = false;
+    if (!refit && !ok && oom && !host_ctx_oom && opened && opt_.elastic_load && (fit_experts || fit_layers) &&
         (!lowered || !budget_.ctx_need_more)) {
-      measured_shortfall = measure_shortfall(attempt_tiers, session_limit);
-      if (measured_shortfall)
+      const int rows = prefill_chunk_;
+      uint64_t at_least = 0;
+      measured_shortfall = passes_kept ? measure_shortfall(attempt_tiers, session_limit)
+                                       : (measure_shortfall(attempt_tiers, session_limit, &at_least), at_least);
+      // Where neither the plans nor a session could be measured (the calibration's scratch sequence ran short at the
+      // least passes too), what that sequence lacked (its bytes and the reserve past the free memory, which its
+      // refusal or its room measured): the split goes down by it at once, where the fitter's backoff took one expert,
+      // then two, four, eight (Inkling-2-Mini NVFP4 beside DSpark at --ctx 32768 on an RTX 5070 Ti: 101, 100, 98, 94,
+      // then 86, where 94 was 73 MiB short and an expert is about 110 MiB).
+      if (!measured_shortfall && scratch_short_) measured_shortfall = scratch_short_;
+      to_least = !passes_kept && measured_shortfall;
+      if (to_least)
+        log::info("flyx: %s at %d-row prefill passes beside this split's weights, and at %d rows the load lacks %s of "
+                  "GPU memory for them and a session: the passes go to %d rows and the split down at once",
+                  lowered ? "no session fits" : "the plans do not fit", rows, kElasticMinPrefill,
+                  gb(measured_shortfall).c_str(), kElasticMinPrefill);
+      else if (measured_shortfall)
         log::info("flyx: %s at %d-row prefill passes beside this split's weights: measured on the open model, the "
                   "load lacks %s of GPU memory for them and a session",
                   lowered ? "no session fits" : "the plans do not fit", prefill_chunk_, gb(measured_shortfall).c_str());
@@ -2045,20 +2923,117 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         !cpu_path()) {
       flyx_load_estimate est{};
       const int had = opt_.max_ctx;
+      const int had_experts = resident_experts;
+      const int had_layers = resident_layers;
+      // Where the cache keeps this configuration's session room (a dense load), what the session took past the
+      // estimate on this open is what the next load's fit counts from the start, so it opens once at the split this
+      // trade reaches (the synthetic Qwen4 27B Q4_K at the default 8,192 tokens: 47 layers, the context cut to 7,168
+      // for 0.02 GB, the trade to 46 on every load).  This load trades as before.
+      std::optional<int64_t> trade_extra;
+      if (!room_key.empty() && !extra_measured) {
+        flyx_load_estimate now{};
+        flyx_seq_size open{};
+        trade_extra = measure_extra(&now, &open);
+      }
       if (query_estimate(attempt_free, attempt_total, &est) &&
           fit_weights(est, attempt_free, attempt_total, true, budget_.ctx_need_more)) {
+        if (trade_extra && *trade_extra > int64_t(room_kept)) room_kept = uint64_t(*trade_extra);
         ++context_trades;
+        const int target_ctx = budget_.ctx_host_cap > 0 ? budget_.ctx_host_cap : asked_ctx;
+        const uint64_t need_more = budget_.ctx_need_more;
         // Host memory short of the whole context: the shortfall is the GPU's for the longest it holds.
         const std::string reach =
             budget_.ctx_host_cap > 0
                 ? "at least " + std::to_string(budget_.ctx_host_cap) + " tokens, the longest host memory holds"
                 : std::string("all of it");
-        log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %s", had, asked_ctx,
-                  gb(budget_.ctx_need_more).c_str(), reach.c_str(),
-                  load_adjustments_.empty() ? "a smaller split" : load_adjustments_.back().detail.c_str());
-        attempt_err = "the context asked for";
-        ok = false;
-        reopen = true;
+        const std::string kept =
+            room_kept > session_extra
+                ? " (a session takes " + gb(room_kept) + " more GPU memory than the load's estimate, measured on this "
+                  "open: kept for the next load of this configuration)"
+                : std::string();
+        // Where mapped experts are already active (had_experts > 0) and fit_weights did not also lower dense layers,
+        // reclaim the needed VRAM in place via set_expert_residency and re-run plan_memory instead of tearing down and
+        // reopening the model.
+        bool in_place = false;
+        flyx_memory_info held{};
+        if (fit_experts && had_experts > 0 && resident_experts < had_experts && resident_layers == had_layers &&
+            api_->set_expert_residency && !est.cpu_experts && api_->memory && api_->memory(bm_, &held) == 0) {
+          const uint64_t before = held.weights;
+          const auto ram_start = os::host_memory();
+          const uint64_t hroom_start =
+              plan::ResidencyFitter::host_room(ram_start, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+          auto host_allows_step = [&](int from_exp, int next_exp) {
+            if (next_exp >= resident_experts) return true;  // fit_weights() already checked host_room for resident_experts
+            auto oo_from = estimate_options();
+            oo_from.gpu_experts_plus_one = flyx_encode_cap(from_exp);
+            auto oo_next = estimate_options();
+            oo_next.gpu_experts_plus_one = flyx_encode_cap(next_exp);
+            flyx_load_estimate e_from{}, e_next{};
+            if (api_->estimate_load(&model_->desc(), &oo_from, attempt_free, attempt_total, &e_from) != 0 ||
+                api_->estimate_load(&model_->desc(), &oo_next, attempt_free, attempt_total, &e_next) != 0)
+              return true;
+            const uint64_t off_from = e_from.offload_pinned_bytes + e_from.offload_pageable_bytes;
+            const uint64_t off_next = e_next.offload_pinned_bytes + e_next.offload_pageable_bytes;
+            const uint64_t added_step = off_next > off_from ? off_next - off_from : 0;
+            const uint64_t sess_host = std::max(session_host_least, budget_.session_host_bytes);
+            const auto ram_now = os::host_memory();
+            const uint64_t hroom_now =
+                plan::ResidencyFitter::host_room(ram_now, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+            const bool total_ok =
+                hroom_start == UINT64_MAX || (off_next <= hroom_start && sess_host <= hroom_start - off_next);
+            const bool step_ok =
+                hroom_now == UINT64_MAX || (added_step <= hroom_now && sess_host <= hroom_now - added_step);
+            return total_ok && step_ok;
+          };
+          uint64_t moved = 0;
+          const double t0 = os::now_ms();
+          int to = had_experts;
+          int next = resident_experts;
+          bool last_plan_ok = false;
+          while (to > 0) {
+            if (!host_allows_step(to, next)) break;
+            flyx_residency_cost cost{};
+            if (api_->set_expert_residency(bm_, next, &cost) != 0 || api_->memory(bm_, &held) != 0) break;
+            to = next;
+            moved += cost.bytes;
+            std::string why;
+            opt_.max_ctx = initial_max_ctx;
+            last_plan_ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &why);
+            if (last_plan_ok && (opt_.max_ctx >= target_ctx || budget_.ctx_limit != plan::CtxLimit::kGpu ||
+                                 budget_.ctx_need_more == 0)) {
+              in_place = true;
+              break;
+            }
+            next = to - 1;
+          }
+          // Keep valid in-place progress when further stepping stopped (e.g., hit to == 0, host RAM limit, or
+          // set_expert_residency refusal) rather than tearing down to reopen at the disproven resident_experts split.
+          if (!in_place && last_plan_ok && opt_.max_ctx >= had && plans_.prefill) in_place = true;
+          if (in_place) {
+            resident_experts = to;
+            const auto n = std::to_string(to);
+            upsert_adj("gpu_experts", "all", n,
+                       n + " resident experts per layer on average, remaining weights in host memory (" +
+                           std::to_string(had_experts - to) + " fewer at load, in place, for context)");
+            if (budget_.whole_bytes) {
+              auto [at, fresh] = whole_session_at_.emplace(prefill_chunk_, budget_.whole_bytes);
+              if (!fresh) at->second = std::min(at->second, budget_.whole_bytes);
+            }
+            log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %d resident experts a layer "
+                      "instead of %d, moved in place in %.0f ms (%.0f MB, %s freed)%s",
+                      had, asked_ctx, gb(need_more).c_str(), reach.c_str(), to, had_experts, os::now_ms() - t0,
+                      double(moved) / 1e6, gb(before - std::min(before, held.weights)).c_str(), kept.c_str());
+          }
+        }
+        if (!in_place) {
+          log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %s%s", had, asked_ctx,
+                    gb(need_more).c_str(), reach.c_str(),
+                    load_adjustments_.empty() ? "a smaller split" : load_adjustments_.back().detail.c_str(),
+                    kept.c_str());
+          attempt_err = "the context asked for";
+          ok = false;
+          reopen = true;
+        }
       }
     }
     // The joint fit again, on the session this load placed: the backend's own placement (plan::place_in_room) of the
@@ -2174,14 +3149,64 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       session_host_least = 0;  // the drafter's session, from its own first attempt
       continue;
     }
+    // Measure the kept open's session extra BEFORE widen_prefill() changes prefill_chunk_ and budget_.sessions_room:
+    // widening runs at a wider pass width whose scratch/workspace can diverge from the linear estimate at fit_rows.
+    // Skip the measurement altogether on a cold cache without refit/trade, which never writes a record.
+    std::optional<uint64_t> measured_final;
+    uint64_t measured_deadband = 0;
+    if (ok && probe == Probe::none && !room_key.empty() &&
+        (room_cached || refitted || room_kept > session_extra)) {
+      flyx_load_estimate now{};
+      flyx_seq_size open{};
+      if (const auto measured = measure_extra(&now, &open)) {
+        measured_final = uint64_t(std::max<int64_t>(0, *measured));
+        flyx_memory_info mi{};
+        if (api_->memory && api_->memory(bm_, &mi) == 0 && mi.granularity > 0)
+          measured_deadband = 2 * mi.granularity;
+      }
+    }
     // Passes the ladder shortened before the split went down (the shortening came first, its room then freed by the
     // split) widen back toward their automatic size into the room the load leaves, as mapped experts' do past it:
     // Qwen3.8-27B with streamed layers kept 256-row passes and prefilled 18% slower than at the same split given.
+    // The sessions' placement took that room, so widen_prefill prices taking it back (PassPrice); not where cold
+    // experts run on the CPU, whose passes' cost is not link bytes.
     const bool restore = passes_before_cut > prefill_chunk_;
+    std::optional<PassPrice> price;
+    if (ok && restore && api_->estimate_load) {
+      uint64_t free = 0, total = 0;
+      query_vram(&free, &total);
+      flyx_load_estimate now{};
+      if (query_estimate(free, total, &now) && !now.cpu_experts) {
+        PassPrice p;
+        p.shape = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
+        p.experts = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
+        p.rows = passes_before_cut;
+        // The layers left in host memory, streamed whole every pass: the split's offloaded bytes past every layer's.
+        if (resident_layers >= 0 && now.dense_layers > resident_layers) {
+          auto every = make_open_options();
+          every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
+          flyx_load_estimate all{};
+          if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
+            const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
+            p.streamed_bytes = double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
+          }
+        }
+        const bool price_uses_link = (now.experts_per_layer > 0 && p.experts < now.experts_per_layer) ||
+                                     p.streamed_bytes > 0 || budget_.layout.device_positions < opt_.max_ctx ||
+                                     budget_.layout.copy_host > 0;
+        if (price_uses_link) measure_link_rate();
+        p.link.bytes_per_ms = link_bytes_per_ms_;
+        price = p;
+      }
+    }
     bool retry_prefill = false;
+    const int keep_sessions =
+        session_limit > 0 ? session_limit : fully_resident ? kDefaultSessions : kOffloadDefaultSessions;
+    const int max_auto = max_auto_prefill_rows();
     if (ok && (wide_prefill || restore) && asked_ctx == opt_.max_ctx &&
-        prefill_chunk_ < std::min(opt_.max_ctx, 4096) &&
-        !widen_prefill(attempt_tiers, session_limit, retry_wide_rows, wide_prefill ? 4096 : passes_before_cut)) {
+        prefill_chunk_ < std::min(opt_.max_ctx, max_auto) &&
+        !widen_prefill(attempt_tiers, keep_sessions, retry_wide_rows,
+                       wide_prefill ? max_auto : std::min(passes_before_cut, max_auto), price ? &*price : nullptr)) {
       // A wider plan can replace the backend's shared scratch even when lowering fails.
       // Reopen at the proven size and placement. If an intermediate pass remains, check its exact bill too.
       prefill_cap_ = prefill_chunk_;
@@ -2200,6 +3225,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         tear_down();
         if (restart_mapped(why)) continue;
       }
+    }
+    if (ok && measured_final) {
+      room_final = measured_final;
+      room_final_deadband = measured_deadband;
     }
     // A drafter of the file's list that stands only on a split this load found by loading the target alone (the
     // refusal below the loop) is passed over for the next; one the caller named, or the last, is refused there.
@@ -2248,7 +3277,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     const uint64_t shortfall = measured_shortfall ? measured_shortfall : budget_.ctx_need_more;
     if (bm_ && opened && !session_host_least) {
-      const int least_ctx = opt_.ctx_max     ? 1024
+      const int least_ctx = opt_.ctx_max     ? plan::kLeastCtx
                             : opt_.ctx_given ? initial_max_ctx
                                              : std::min(initial_max_ctx, kMinFittedCtx);
       // Placed whole (INT32_MAX, as account() and #113's tiered() place a session that fits): a device part ending at
@@ -2269,8 +3298,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     ledger_.set_budget(0);
 
     if (retry_prefill || reopen) continue;
+    if (refit) {
+      prefill_cap_ = 0;
+      passes_before_cut = 0;
+      erase_adj("prefill_chunk");
+      restart_fit();
+      continue;
+    }
     retry_wide_rows = 0;
-    if (ple && ple_placement == FLYX_PLE_AUTO && oo.ple_placement == FLYX_PLE_GPU) {
+    if (!host_ctx_oom && ple && ple_placement == FLYX_PLE_AUTO && oo.ple_placement == FLYX_PLE_GPU) {
       ahead.stop();
       // Off the device: the backend's placement for no free VRAM where it gives one (its host room leaves the
       // offloaded weights theirs), else the table's room alone.
@@ -2287,9 +3323,28 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     query_vram(&free_vram, &total_vram);
     flyx_load_estimate est{};
     const bool have_est = query_estimate(free_vram, total_vram, &est);
-    const auto fits = [&] { return have_est && total_vram && fit_weights(est, free_vram, total_vram, true, shortfall); };
-    bool fitted = step_down(/*comfort_only=*/false, have_est ? &est : nullptr, free_vram, total_vram) ||
-                  (opened && smaller_prefill()) || fits();
+    // Moving weights from GPU to host RAM cannot reduce net host RAM usage when host memory capped the context.
+    const auto fits = [&] {
+      return !host_ctx_oom && have_est && total_vram && fit_weights(est, free_vram, total_vram, true, shortfall);
+    };
+    bool fitted = step_down(/*comfort_only=*/false, have_est ? &est : nullptr, free_vram, total_vram);
+    // The least passes measured short (to_least), or the session shortfall exceeds everything shrinking prefill down to
+    // kElasticMinPrefill could free: jump straight to the least passes with a smaller split instead of halving prefill
+    // across multiple opens.
+    const uint64_t max_prefill_savings =
+        have_est && prefill_chunk_ > kElasticMinPrefill && (est.session_bytes || host_ctx_oom)
+            ? uint64_t(prefill_chunk_ - kElasticMinPrefill) *
+                  (host_ctx_oom ? est.prefill_row_bytes : est.prefill_row_bytes + est.session_row_bytes)
+            : (host_ctx_oom ? 0 : UINT64_MAX);
+    const bool prefill_insufficient = opened && lowered && shortfall > max_prefill_savings;
+    if (!fitted && opened && (to_least || prefill_insufficient)) {
+      const auto adjustments = load_adjustments_;
+      const int cap = prefill_cap_, before_cut = passes_before_cut;
+      fitted = smaller_prefill(/*least=*/true) && fits();
+      if (!fitted) load_adjustments_ = adjustments, prefill_cap_ = cap, passes_before_cut = before_cut;
+    }
+    if (!fitted && host_ctx_oom && opened && !prefill_insufficient) fitted = smaller_prefill(/*least=*/true);
+    if (!fitted) fitted = (!prefill_insufficient && !host_ctx_oom && opened && smaller_prefill()) || fits();
     // Plain decoding's own load first: the target alone, from the split it was held to.
     if (!fitted && kept_split_for_drafter && probe == Probe::none) fitted = begin_plain_probe();
     if (!fitted && kept_split_for_drafter && plain_experts &&
@@ -2310,12 +3365,21 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 " rows: shorter ones could make its tokens differ from plain decoding's.";
       if ((kept_split_for_drafter && plain_experts) || probe == Probe::plain)  // plain decoding's own load failed too
         *err += split_for_drafter(-1);
-      if (fitter.host_limited())
-        *err += " Host memory limits it too: the weights that would leave the GPU need more than the " +
-                std::to_string(fitter.last_host_room() >> 20) + " MiB the available RAM leaves them (less --ram-reserve" +
+      if (fitter.host_limited()) {
+        // The split the host room stopped, named with its own bytes: the GPU's shortfall above is the load's.
+        const auto& h = fitter.host_short();
+        std::string split;
+        if (h.axes[0]) split = std::to_string(h.split[0]) + " resident experts a layer";
+        if (h.axes[1]) split += (split.empty() ? "" : " and ") + std::to_string(h.split[1]) + " resident layers";
+        if (h.cpu_path) split += ", the CPU computing the other experts";
+        *err += " Host memory limits it too: the split with the most on the GPU that fits it (" + split +
+                ") needs " + std::to_string(h.bytes >> 20) + " MiB of host memory for the weights off the GPU, more " +
+                "than the " + std::to_string(fitter.last_host_room() >> 20) +
+                " MiB the available RAM leaves them (less --ram-reserve" +
                 (session_host_least ? ", the host reservation and the " + std::to_string(session_host_least >> 20) +
                                           " MiB a session keeps there)."
                                     : " and the host reservation).");
+      }
       return false;
     }
     log::warn("flyx: tight VRAM during load (%s); retrying with: %s", attempt_err.c_str(),
@@ -2341,6 +3405,25 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     return false;
   }
 
+  // The room a refit measured, for the next load of this configuration (dense loads; mapped experts take theirs back in
+  // place on the same open).
+  // The cache's record: where this load fit again (a refit, a context traded), the most it measured; where it took a
+  // record, raise immediately or lower only when no external VRAM free occurred and the drop is at least one resident
+  // layer, so stale excess heals without oscillating across adjacent splits.  Records measured under earlier drafters
+  // of this load are persisted under their own keys as well.
+  const auto keep_final = compute_room_write();
+  for (const auto& [k, v] : pending_room_writes) {
+    if (k == room_key && keep_final) continue;
+    write_session_room(room_dir, k, v);
+  }
+  if (keep_final) {
+    const bool fitted_again = refitted || room_kept > session_extra;
+    write_session_room(room_dir, room_key, *keep_final);
+    if (room_cached && !fitted_again)
+      log::info("flyx: the session room kept for this configuration %s to %s, as measured on this open",
+                *keep_final < *room_cached ? "lowered" : "raised", gb(*keep_final).c_str());
+  }
+
   // Record effective active drafter weight precision directly from the backend (ABI 48).
   if (drafter_ != "none" && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
@@ -2360,6 +3443,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   host.ram = opt_.kv_ram == 0 ? -1 : opt_.kv_ram;
   host.reserved = opt_.host_reserved;
   host.ram_reserve = opt_.ram_reserve;
+  host.host_keep_profile = host_keep_profile_;
   host_ledger_.set_budget(opt_.kv_ram == 0 ? plan::host_budget(host) : budget_.host_budget);
   if (full_session_.size.host_mapped > full_session_.size.host ||
       (ledger_.budget() && full_session_.size.device > budget_.sessions_room)) {
@@ -2373,7 +3457,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     return false;
   }
   wanted_ctx_ = asked_ctx;
-  setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts);
+  if (budget_.layout.device_positions < opt_.max_ctx ||
+      (budget_.layout.copy_host > 0 && full_session_.size.copies > 0)) {
+    measure_link_rate();
+  }
+  setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts,
+                      session_limit);
   if (!layer_major_passes(err)) return false;
   if (opt_.verbose)
     log::info("flyx: prefill passes of %d rows, %.1f MiB shared workspace", prefill_chunk_,
@@ -2455,7 +3544,7 @@ plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
 }
 
 void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                                 const flyx_open_options& open, const std::string& open_text) {
+                                 const flyx_open_options& open, const std::string& open_text, int session_limit) {
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_ = DynamicPlans{};
@@ -2465,7 +3554,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
     dyn_.off_why = why;
     if (opt_.verbose) log::info("flyx: per-request plans off: %s", why);
   };
-  if (!requested) return off("plan_switch=off");
+  if (!requested) return off("--plan-switch off");
   if (!api_->set_expert_residency || !api_->estimate_load) return off("the backend moves no expert residency");
   if (!fit_experts) return off("--gpu-experts gives the split");
   if (opt_.kv_gpu >= 0 || opt_.kv_copy_gpu >= 0) return off("--kv-gpu or --kv-copy-gpu gives the K/V's placement");
@@ -2494,12 +3583,83 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   dyn_.tiers = tiers;
   dyn_.experts = dyn_.load_experts = resident_experts >= 0 ? resident_experts : est.experts_per_layer;
   dyn_.high = std::min(dyn_.shape.experts, std::max(whole.experts_per_layer, dyn_.experts));
+  // As many full-context sessions as the load plans (--sessions N, else kOffloadDefaultSessions, at most what the
+  // sessions' room holds), each at the load's placement: admission sizes a new or grown session by it.
+  dyn_.planned = session_limit > 0 ? session_limit : kOffloadDefaultSessions;
+  if (const uint64_t one = full_session_.size.device) {
+    const uint64_t kept = std::min<uint64_t>(uint64_t(dyn_.planned), budget_.sessions_room / one);
+    dyn_.planned = int(kept);
+    dyn_.planned_room = kept * one;
+  }
+  flyx_memory_info held{};
+  api_->memory(bm_, &held);
+  // Whether this load's residency moves at all, asked only (-1: nothing moves): a load that maps no expert (every
+  // expert resident, the default where the model fits; residency changes off) refuses every move, each one after its
+  // session's whole state went to host memory and back (plan_move).
+  flyx_residency_cost probe{};
+  if (const int rc = api_->set_expert_residency(bm_, -1, &probe); rc != 0)
+    return off(rc == 2 ? "the load maps no expert whose residency moves (every expert resident, or residency changes "
+                         "off)"
+                       : "the backend refused a residency change at load");
+  // A move's own rate and fixed time: one expert a layer down (up at none) and back now, before any session (a change
+  // and its way back return every plane's pages, a warm start's placement across layers among them; no token
+  // changes).  A page's relocation is driver work beside its copy, and a split's pages move beyond the estimates'
+  // difference: at the copy rate alone a first request's move from 104 experts a layer to 105 was priced 7 ms and
+  // took 1.90 s (766 pages).
+  // The load's figures the residency changes are set from (plan_follow_weights), taken before the seed moves anything.
+  api_->memory(bm_, &held);
+  dyn_.weights_at_load = held.weights;
+  dyn_.lease_at_load = budget_.weights.bytes();
+  dyn_.room_at_load = budget_.sessions_room;
+  dyn_.host_at_load = host_ledger_.budget();  // --kv-ram 0: the host's spare memory, not budget_.host_budget (0)
+  if (const int e = dyn_.experts, other = e > 0 ? e - 1 : e + 1; e >= 0 && other <= dyn_.high) {
+    flyx_residency_cost down{}, up{};
+    const double t0 = os::now_ms();
+    const int rd = api_->set_expert_residency(bm_, other, &down);
+    // Back at the load's split, as a plan's way back is (plan_move): after a change out that landed, or one that
+    // stopped with pages moved; a refusal for a moment (a remap, WDDM) tries the same count again, three times.
+    int rb = 0;
+    if (rd == 0 || down.pages)
+      for (int tries = 0; tries < 3 && (rb = api_->set_expert_residency(bm_, e, &up)) < 0; ++tries) {
+      }
+    const double wall = os::now_ms() - t0, copies = down.ms + up.ms;
+    if (rb != 0) {
+      // The pages at no split a count names: the weights' lease, the sessions' room and the host budget follow what
+      // the device holds (a lease short of it counted device pages as free), and plans stop.
+      flyx_memory_info now{};
+      api_->memory(bm_, &now);
+      plan_follow_weights(now.weights, nullptr);
+      log::warn("flyx: the request plans' residency seed did not come back to %d experts a layer: %s", e,
+                api_->last_error() ? api_->last_error() : "refused");
+      return off("the residency seed did not come back to the load's split");
+    }
+    if (rd == 0 && down.bytes + up.bytes > 0 && copies > 0) {
+      dyn_.link.switch_bytes_per_ms = double(down.bytes + up.bytes) / copies;
+      dyn_.link.switch_fixed_ms = std::max(0.0, wall - copies) / 2;
+    }
+    if (opt_.verbose)
+      log::info("flyx: request plans' seed: one expert a layer and back in %.0f ms (%u pages, %.2f GB in "
+                "%.0f ms of copies)",
+                wall, down.pages + up.pages, (down.bytes + up.bytes) / 1e9, copies);
+  }
+  measure_link_rate();
+  if (link_bytes_per_ms_ > 0) dyn_.link.bytes_per_ms = link_bytes_per_ms_;
+  // A session's state through host memory and back: the calibration's scratch state, timed as a move takes it.
+  if (calib_times_.state_bytes && calib_times_.state_ms > 0) {
+    dyn_.link.state_bytes_per_ms = 2.0 * double(calib_times_.state_bytes) / calib_times_.state_ms;
+    dyn_.state_rate_samples.push_back(dyn_.link.state_bytes_per_ms);
+  }
   dyn_.on = true;
-  if (opt_.verbose)
-    log::info("flyx: per-request plans on: %d of %d experts a layer resident, at most %d (policy: %.0f%% of a request "
-              "and %.0fx the switch over %d requests)",
-              dyn_.experts, dyn_.shape.experts, dyn_.high, dyn_.policy.min_gain * 100, dyn_.policy.cost_factor,
-              dyn_.policy.horizon);
+  if (opt_.verbose) {
+    const double rate_gb_s =
+        (dyn_.link.bytes_per_ms > 0 ? dyn_.link.bytes_per_ms : plan::kDefaultLinkBytesPerMs) / 1e6;
+    log::info("flyx: per-request plans on: %d of %d experts a layer resident, at most %d, link %.1f GB/s%s "
+              "(policy: %.0f%% of a request and %.0fx the switch over %d requests); a plan leaves %d full-context "
+              "sessions %.2f GB",
+              dyn_.experts, dyn_.shape.experts, dyn_.high, rate_gb_s,
+              dyn_.link.bytes_per_ms > 0 ? "" : " fallback", dyn_.policy.min_gain * 100, dyn_.policy.cost_factor,
+              dyn_.policy.horizon, dyn_.planned, double(dyn_.planned_room) / 1e9);
+  }
 }
 
 bool Engine::session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const {
@@ -2535,6 +3695,88 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   *gpu = std::move(device);
   host_mapped_.fetch_add(plan.size.host_mapped);
   return true;
+}
+
+namespace {
+
+// Real CUDA sessions always include host checkpoint bytes (FLYX_CHECKPOINTS * ckp_slot_bytes) in flyx_seq_size::host
+// even when all K/V positions and copies reside on the GPU. Only sessions with actual host K/V (device-mapped host
+// K/V, host-resident positions past device_positions, or host-resident StrataFlux copies) should drive host_keep
+// observation and sealing.
+bool session_has_host_kv(const plan::SessionPlan& plan) {
+  if (plan.size.host == 0) return false;
+  const int dev_pos = std::min(plan.layout.device_positions, plan.size.device_positions);
+  return plan.size.host_mapped > 0 || (plan.layout.max_ctx > 0 && dev_pos < plan.layout.max_ctx) ||
+         (plan.layout.copy_host > 0 && plan.size.copies > 0);
+}
+
+}  // namespace
+
+std::optional<os::HostMemory> Engine::begin_host_keep_measure(const plan::SessionPlan& plan) {
+  if (!session_has_host_kv(plan) || host_keep_measured_.load(std::memory_order_acquire)) return std::nullopt;
+  std::lock_guard<std::mutex> lock(host_keep_mu_);
+  // Measure only when this session actually places K/V or copies in host memory and is the sole live host allocation;
+  // GPU-only sessions (even with positive host checkpoint bytes) must neither seal host_keep_measured_ nor overwrite
+  // the per-machine cached profile.
+  if (host_keep_measured_.load(std::memory_order_relaxed) || host_in_use() != plan.size.host) return std::nullopt;
+  return os::host_memory();
+}
+
+void Engine::observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before) {
+  if (!session_has_host_kv(plan)) return;
+  const os::HostMemory after = os::host_memory();
+  std::lock_guard<std::mutex> lock(host_keep_mu_);
+  if (host_keep_measured_.load(std::memory_order_relaxed) || host_in_use() != plan.size.host) return;
+  plan::SessionObservation obs;
+  const bool changed = plan::observe_first_session(&host_keep_profile_, before, after, plan.size.host,
+                                                   plan.size.host_mapped, /*allow_decrease=*/false, 0, 0, &obs);
+  if (changed && host_keep_cache_on_)
+    plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_, host_keep_max_extra_);
+  if (changed && opt_.verbose)
+    log::info("flyx: host_keep session alloc (%s extra, pin overhead %.2f%%, cgroup_kernel=%d)",
+              gb(host_keep_profile_.measured_extra).c_str(),
+              double(host_keep_profile_.pin_overhead_ppm) / 10000.0,
+              host_keep_profile_.cgroup_kernel_accounted ? 1 : 0);
+  host_keep_before_alloc_ = before;
+  host_keep_alloc_extra_ = obs.extra;
+  host_keep_alloc_ppm_ = obs.pin_overhead_ppm;
+  host_keep_planned_host_ = plan.size.host;
+  host_keep_planned_mapped_ = plan.size.host_mapped;
+  host_keep_session_pending_ = true;
+}
+
+void Engine::observe_first_request(uint64_t snapshot_reserved) {
+  if (host_keep_measured_.load(std::memory_order_acquire)) return;
+  const os::HostMemory after = os::host_memory();
+  std::lock_guard<std::mutex> lock(host_keep_mu_);
+  if (!host_keep_session_pending_ || host_keep_planned_host_ == 0) return;
+  // Bound observation strictly to the first completed request so a long-lived single-session server never
+  // ratchets measured_extra upward over subsequent requests; also skip updating if another session or a parked
+  // SnapshotStore conversation modified host allocations during the first request.
+  host_keep_session_pending_ = false;
+  host_keep_measured_.store(true, std::memory_order_release);
+  if (host_in_use() != host_keep_planned_host_ || snapshot_reserved > 0) return;
+  const uint64_t prev_extra = host_keep_profile_.measured_extra;
+  const uint64_t prev_ppm = host_keep_profile_.pin_overhead_ppm;
+  const bool prev_cg = host_keep_profile_.cgroup_kernel_accounted;
+  const bool changed = plan::observe_first_session(&host_keep_profile_, host_keep_before_alloc_, after,
+                                                   host_keep_planned_host_, host_keep_planned_mapped_,
+                                                   /*allow_decrease=*/true, host_keep_alloc_extra_,
+                                                   host_keep_alloc_ppm_);
+  const bool cold_updated = host_keep_cold_ && host_keep_profile_.has_measurement &&
+                            (host_keep_profile_.measured_extra != prev_extra ||
+                             host_keep_profile_.pin_overhead_ppm != prev_ppm ||
+                             host_keep_profile_.cgroup_kernel_accounted != prev_cg);
+  host_keep_cold_ = false;
+  if (changed || cold_updated) {
+    if (host_keep_cache_on_)
+      plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_, host_keep_max_extra_);
+    if (opt_.verbose)
+      log::info("flyx: host_keep measured (%s extra, pin overhead %.2f%%, cgroup_kernel=%d)",
+                gb(host_keep_profile_.measured_extra).c_str(),
+                double(host_keep_profile_.pin_overhead_ppm) / 10000.0,
+                host_keep_profile_.cgroup_kernel_accounted ? 1 : 0);
+  }
 }
 
 int Engine::sessions_that_fit() const {

@@ -15,17 +15,29 @@ namespace flyx::plan {
 class ResidencyFitter {
  public:
   using Caps = std::array<int, 2>;
-  // ram_reserve: EngineOptions::ram_reserve, bytes kept free in place of host_keep() (-1: host_keep()).
-  static uint64_t host_room(uint64_t total, uint64_t available, uint64_t reserved, int64_t ram_reserve = -1) {
-    if (!total || !available) return UINT64_MAX;
-    available -= std::min(available, ram_reserve >= 0 ? uint64_t(ram_reserve) : host_keep(total));
-    return available - std::min(available, reserved);
+  // ram_reserve: EngineOptions::ram_reserve, bytes kept free in place of host_keep() (-1: measured host_keep()).
+  // Unknown (UINT64_MAX) only where the machine reports no memory at all: none available is no room (a memory cgroup
+  // at its limit reports 0, and offloading past it gets the process killed).
+  static uint64_t host_room(const os::HostMemory& mem, uint64_t reserved, int64_t ram_reserve = -1,
+                            const HostKeepProfile& profile = {}) {
+    if (!mem.total) return UINT64_MAX;
+    return host_room_for(mem, reserved, ram_reserve, profile, /*for_pinned=*/true);
   }
   // The host room a PLE table may take: host_room()'s, less the same reserves, so the table's placement and the
   // offloaded weights' fit agree on what the host has; none where the machine reports no memory.
-  static uint64_t ple_host_room(uint64_t total, uint64_t available, uint64_t reserved, int64_t ram_reserve = -1) {
-    return total && available ? host_room(total, available, reserved, ram_reserve) : 0;
+  static uint64_t ple_host_room(const os::HostMemory& mem, uint64_t reserved, int64_t ram_reserve = -1,
+                                const HostKeepProfile& profile = {}) {
+    return mem.total && mem.available ? host_room(mem, reserved, ram_reserve, profile) : 0;
   }
+
+  // The split with the most on the GPU among those that fit it but not the host room (fit_weights), and its host bytes
+  // (pinned and pageable); cpu_path: it leaves its cold experts to the CPU's arithmetic; axes: the fit's (limits).
+  struct HostShort {
+    Caps split{-1, -1};
+    uint64_t bytes = 0;
+    bool cpu_path = false;
+    Caps axes{0, 0};
+  };
 
   template <class Probe, class Room, class Reclaim>
   std::optional<Caps> fit_weights(Caps before, Caps limits, bool retry, Probe probe, Room room, Reclaim reclaim) {
@@ -34,6 +46,7 @@ class ResidencyFitter {
       const uint64_t available = room();
       host_room_ = available;
       bool host_limited = false;
+      HostShort host_short;
       auto cap = fit(before, limits, retry, [&](Caps trial) {
         const auto estimate = probe(trial);
         if (!estimate) return false;
@@ -41,10 +54,14 @@ class ResidencyFitter {
             estimate->offload_pageable_bytes <= available - estimate->offload_pinned_bytes)
           return true;
         host_limited = true;
+        if (trial > host_short.split)
+          host_short = {trial, estimate->offload_pinned_bytes + estimate->offload_pageable_bytes,
+                        estimate->cpu_experts != 0, limits};
         return false;
       });
       if (cap || !host_limited || pass) {
         host_limited_ = !cap && host_limited;
+        host_short_ = host_short;
         return cap;
       }
       reclaim();
@@ -81,9 +98,13 @@ class ResidencyFitter {
   // and that room.
   bool host_limited() const { return host_limited_; }
   uint64_t last_host_room() const { return host_room_; }
+  // Where host_limited(): the split the host room stopped (not the deepest one tried, whose host bytes can be another
+  // path's: the CPU's arithmetic keeps a second copy of the experts).
+  const HostShort& host_short() const { return host_short_; }
 
  private:
   bool host_limited_ = false;
+  HostShort host_short_;
   uint64_t host_room_ = 0;
   Caps backoff_{1, 1};
 };

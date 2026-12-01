@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // What each program node runs on its block: the generic implementation of every
 // region; fused=true is the override regions/plan.cpp may pick.
+#include <algorithm>
 #include <bit>
 
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
@@ -91,11 +92,13 @@ bool residual16_model(flyx_bmodel* m) {
       else if (const auto* g = std::get_if<GdnBlock>(&b))
         ok = g->w_in.q && g->w_out.q && g->hidden % 128 == 0 && g->v_width() % 128 == 0 && !g->lora;
       else if (const auto* a = std::get_if<AttnBlock>(&b))  // adapters (ABI 43) add float32 products: float32 rows
-        ok = a->w_in.q && a->w_out.q && a->hidden % 128 == 0 && a->nh * a->hd % 128 == 0 && !a->lora;
+        ok = a->w_in.q && a->w_out.q && a->hidden % 128 == 0 && a->nh * a->hd % 128 == 0 && !a->lora &&
+             a->index_state < 0;  // a QSA indexer reads the float32 rows (attn_layer)
       else if (const auto* f = std::get_if<MlpBlock>(&b))
-        ok = f->w_gu.q && f->w_down.q && f->hidden % 128 == 0 && f->inter % 128 == 0 && !f->lora;
-      else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b))
-        ok = false;
+        ok = f->w_gu.q && f->w_down.q && f->hidden % 128 == 0 && f->inter % 128 == 0 && !f->lora && !f->body_only;
+      else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b) ||
+               std::holds_alternative<HcBlock>(b) || std::holds_alternative<PleBlock>(b))
+        ok = false;  // hyper-connections keep their wide residual and their bodies' rows in float32
     }
     m->res16 = ok ? 1 : 0;
   }
@@ -113,6 +116,14 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
               const Launch& L, bool fused, bool add16) {
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
+  if (f.body_only) {  // a hyper-connection's body (ABI 61): x mixed already, x = down(silu(gate(x)) * up(x)), no add
+    gemm(x, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
+    swiglu(proj, ld_proj, I, act, ld_act, R, L.st);
+    if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && prefill_rows_bf16(L, f.w_down.q, I))
+      round_rows_bf16(act, ld_act, I, R, L.st);  // as the generic producer below: the rows cpu_ref rounds
+    gemm(act, ld_act, f.w_down, H, I, x, H, R, false, L);
+    return;
+  }
   if (fused) {
     rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
     // SwiGLU in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both sides).
@@ -977,6 +988,13 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   } else {
     norm_and_project(rv, R, a.norm, a.w_in, a.n_in(), H, fused);
   }
+  // A QSA indexer reads the input the projections read: a body's mixed rows (below), else the normed residual,
+  // projected here: h, which the generic producer normalizes into, is a prefill pass's qbuf too (state.cpp's slot B),
+  // free only until the queries are prepared.
+  if (a.index_state >= 0 && !a.body_only) {
+    const int width = (a.index_heads + 1) * a.index_dim;
+    norm_project(rv.b.x, rv.b.h, rv.b.index_proj, width, R, a.norm, a.index_in, width, H, L, fused);
+  }
   const KvBuf& kb = s->kv[size_t(a.kv)];
   KvRef kv = kb.ref();
   const TreeRows* tree = tree_of(ps);
@@ -1023,7 +1041,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   if (a.index_state >= 0) {
     const int width = (a.index_heads + 1) * a.index_dim;
-    gemm(rv.b.x, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
+    if (a.body_only) gemm(rv.b.x, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
     SparseIndex ix{a.index_dim,
                    a.index_heads,
                    a.group,
@@ -1035,9 +1053,39 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                    a.index_k_norm.w,
                    a.index_q_norm.eps,
                    a.index_q_norm.offset};
-    indexed_attention(ix, rv.b.index_proj, s->index_keys.at(a.index_state), s->index_scores,
-                      s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf, kv, nh, nkv, hd,
-                      a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, R, s->P, tree, st);
+    float* keys = s->index_keys.at(a.index_state);
+    // A prompt pass's rows that see no more groups than the layer keeps attend to every position before them: the
+    // causal attention a layer without an indexer runs in a pass of R rows, their index keys written for the rows
+    // after them.  The kernel is the pass's, never by how many of its rows are such (numerics.md: K): a pass of more
+    // than a round's rows takes the tensor cores where attention() would give it them, else attention() as for R; a
+    // pass of a round's rows or fewer computes as a round, its rows all QSA as a round's (the device keeps their
+    // positions), whatever they see.
+    const int keep = a.budget / a.group;
+    const bool wide = !ps.round && !tree && R > FLYX_MAX_ROWS;
+    const int dense = wide ? std::clamp((keep + 1) * a.group - 1 - s->position, 0, R) : 0;
+    if (dense > 0) {
+      index_keys(ix, rv.b.index_proj, keys, dense, s->P, st);
+      const float scale = 1.f / std::sqrt(float(hd));
+      const float* gate = a.gate ? rv.b.proj + nh * hd : nullptr;
+      const bool tensor_cores = !L.round_rows && opts(L).attention != kAttnSplit;
+      if (!tensor_cores || !attention_flash(rv.b.qbuf, kb.ref(), nh, nkv, hd, dense, scale, s->P, gate, rv.ld_proj,
+                                            rv.b.act, nh * hd, L))
+        attention_split(rv.b.qbuf, kb.ref(), nh, nkv, hd, dense, true, 0, scale, s->P, gate, rv.ld_proj, rv.b.act,
+                        nh * hd, rv.b.part, kPrefillSplits, L);
+    }
+    if (dense < R) {
+      const DevParams* P = s->P;
+      if (dense > 0) {
+        shift_params(s->P, s->P_shift, dense, st);
+        P = s->P_shift;
+        if (ix.rope.pos_3d) ix.rope.pos_3d += 3 * dense;
+      }
+      const size_t q_row = size_t(nh) * hd;
+      indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, keys, s->index_scores,
+                        s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf + dense * q_row, kv, nh,
+                        nkv, hd, a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
+                        rv.b.act + dense * q_row, R - dense, P, tree, st);
+    }
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
     return;
   }
@@ -2069,16 +2117,37 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
       moe_bank_gate_up(rv.b.h, H, w, gate_ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, false, rv.b.moe_gu,
                        2 * I, msc, L, staged, nullptr, bank);
   };
-  copy_beside(gate_planes, gate_copy_slot, s->gather_gate);
-  gate_up(f.gate_up, in_place);
-  CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
-  gate_up(gate_copies, copied);
-  copy_beside(down_planes, hybrid_down ? gate_copy_slot : rv.b.gather_slot, gs.join);
-  if (hybrid && !hybrid_down) hybrid_land(ps, f, *msc, fused, act_bf16);
-  if (!fused)
-    situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, M, st,
-              moe_situ_exact(L, R, f.gate_up));
   const int* down_ids = hybrid_down ? gate_ids : ids;
+  if (f.separate_gate_up) {
+    // Gate and up stored apart take the scratch in turn as gate|up does, each projection writing I raw rows of its own
+    // dtype into one half of [R, K, 2I] (moe_layer's), then SwiGLU.
+    GatherPlanes up_planes;
+    const ExpertMat up_copies = f.mapped->up.copies(rv.b.gathered, M, &up_planes);
+    auto half = [&](const ExpertMat& w, BankRange bank, int column) {
+      moe_bank_gate_up(rv.b.h, H, w, ids, R, K, I, H, 0.f, 0.f, false, rv.b.moe_gu + column, 2 * I, msc, L, false,
+                       nullptr, bank);
+    };
+    copy_beside(gate_planes, rv.b.gather_slot, s->gather_gate);
+    half(f.gate_up, in_place, 0);
+    CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
+    half(gate_copies, copied, 0);
+    copy_beside(up_planes, rv.b.gather_slot, s->gather_gate);
+    half(f.up, in_place, I);
+    CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
+    half(up_copies, copied, I);
+    copy_beside(down_planes, rv.b.gather_slot, gs.join);
+    swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, M, st);
+  } else {
+    copy_beside(gate_planes, gate_copy_slot, s->gather_gate);
+    gate_up(f.gate_up, in_place);
+    CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
+    gate_up(gate_copies, copied);
+    copy_beside(down_planes, hybrid_down ? gate_copy_slot : rv.b.gather_slot, gs.join);
+    if (hybrid && !hybrid_down) hybrid_land(ps, f, *msc, fused, act_bf16);
+    if (!fused)
+      situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, M, st,
+                moe_situ_exact(L, R, f.gate_up));
+  }
   moe_bank_down(rv.b.moe_act, I, f.down, down_ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, act_bf16, 0,
                 {in_place, true});
   CK(cudaStreamWaitEvent(st, gs.join, 0));
@@ -2220,13 +2289,15 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const bool gather = ps.round && R > 1 && R <= rv.b.gather_rows && f.mapped &&
                         f.mapped->gather->load(std::memory_order_relaxed) && R * K <= E;
     ExpertMat staged;
-    auto projection = [&](const ExpertMat& original, bool down) -> const ExpertMat& {
+    // which: 0 gate|up (or gate), 1 a separately stored up, 2 down.  Each gathers into the one scratch once the GEMM
+    // before it is done with it (stream order).
+    auto projection = [&](const ExpertMat& original, int which) -> const ExpertMat& {
       if (!gather) return original;
-      const auto& src = down ? f.mapped->down : f.mapped->gate;
+      const auto& src = which == 2 ? f.mapped->down : which == 1 ? f.mapped->up : f.mapped->gate;
       staged = src.gather(rv.b.gathered, rv.b.moe_idx, rv.b.gather_ids, R * K, st);
       return staged;
     };
-    const auto& gate = projection(f.gate_up, false);
+    const auto& gate = projection(f.gate_up, 0);
     const int* ids = gather ? rv.b.gather_ids : rv.b.moe_idx;
     bf16* act_bf16 =
         round_q8 && moe_round_bf16_down(f.down, R, K, I, msc, L) ? reinterpret_cast<bf16*>(rv.b.moe_act) : nullptr;
@@ -2250,8 +2321,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                   moe_situ_exact(L, R, f.gate_up));
     } else if (f.separate_gate_up) {
       // Each unfused projection writes I rows of its own dtype into one half of [R, K, 2I].
-      moe_gate_up(rv.b.h, H, f.gate_up, rv.b.moe_idx, R, K, I, H, 0, 0, false, rv.b.moe_gu, 2 * I, msc, L);
-      grouped = moe_gate_up(rv.b.h, H, f.up, rv.b.moe_idx, R, K, I, H, 0, 0, false, rv.b.moe_gu + I, 2 * I, msc, L);
+      moe_gate_up(rv.b.h, H, gate, ids, R, K, I, H, 0, 0, false, rv.b.moe_gu, 2 * I, msc, L);
+      grouped = moe_gate_up(rv.b.h, H, projection(f.up, 1), ids, R, K, I, H, 0, 0, false, rv.b.moe_gu + I, 2 * I, msc,
+                            L);
       swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, R * K, st);
     } else if (fused) {
       grouped = moe_gate_up(rv.b.h, H, gate, ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, true, rv.b.moe_act, I,
@@ -2262,7 +2334,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st,
                 moe_situ_exact(L, R, f.gate_up));
     }
-    const auto& down = projection(f.down, true);
+    const auto& down = projection(f.down, 2);
     if (hybrid_down) {
       moe_bank_down(rv.b.moe_act, I, down, gate_ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, nullptr,
                     grouped, {every, true});

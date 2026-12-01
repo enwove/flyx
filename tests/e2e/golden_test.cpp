@@ -3998,9 +3998,9 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     // and, made when its rounds are lowered, its token tables A E and B E, [vocab][rank] float32 each.
     flyx_memory_info with{}, without{};
     const Engine &a = *drafting[0], &b = *drafting[1];
-    if (dv_file && a.api()->memory && a.api()->memory(a.bmodel(), &with) == 0 &&
+    if (dv_file && a.api()->memory && a.api()->estimate_load && a.api()->memory(a.bmodel(), &with) == 0 &&
         b.api()->memory(b.bmodel(), &without) == 0 && with.weights > 0) {
-      uint64_t want = 0;
+      uint64_t want = 0, dv_tables = 0;
       const flyx_model_desc& desc = a.model().desc();
       for (int i = 0; i < desc.n_weights; ++i) {
         const flyx_tensor_view* t = desc.weights[i].t;
@@ -4010,11 +4010,21 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
         for (int k = 0; k < t->ndim; ++k) n *= uint64_t(t->shape[k]);
         const bool norm = t->ndim == 1 && name != "dv.mask_emb";
         want += n * (norm || t->dtype == FLYX_DT_F32 ? 4 : 2);
-        if (name == "dv.sel.A" && runs) want += 2 * uint64_t(desc.vocab) * uint64_t(t->shape[0]) * 4;
+        if (name == "dv.sel.A") dv_tables += 2 * uint64_t(desc.vocab) * uint64_t(t->shape[0]) * 4;
       }
-      check(with.weights - without.weights == want, "DV's weights on the device: " +
-                                                        std::to_string(with.weights - without.weights) + " bytes, " +
-                                                        std::to_string(want) + " as its kernels read them");
+      flyx_device_info di{};
+      flyx_open_options opts{};
+      opts.max_ctx = 512;
+      flyx_load_estimate est_with{}, est_without{};
+      const bool estimated = a.api()->probe(&di) == 0 &&
+                             a.api()->estimate_load(&a.model().desc(), &opts, di.mem_free, di.mem_total, &est_with) == 0 &&
+                             b.api()->estimate_load(&b.model().desc(), &opts, di.mem_free, di.mem_total, &est_without) == 0;
+      const uint64_t expected_with = runs ? est_with.weights_bytes : est_with.weights_bytes - dv_tables;
+      check(estimated && est_with.draft_weights_bytes == want + dv_tables && with.weights == expected_with &&
+                without.weights == est_without.weights_bytes && with.weights >= without.weights,
+            "DV's weights on the device: " + std::to_string(with.weights) + " bytes (expected " +
+                std::to_string(expected_with) + ", plain " + std::to_string(without.weights) + ", draft " +
+                std::to_string(est_with.draft_weights_bytes) + " vs " + std::to_string(want + dv_tables) + ")");
     }
   }
   int k = 0;
@@ -4626,18 +4636,23 @@ int device_memory(const std::string& model, const std::string& backend, const st
   graph_count_capture(model, backend, prompt, true);
   if (g_block == "dspine") {
     flyx_memory_info with{}, without{};
-    flyx_load_estimate estimate{};
+    flyx_load_estimate estimate{}, plain_est{};
+    flyx_device_info di{};
     flyx_open_options opts{};
     const auto* api = spec->api();
     // Preflight counts the drafter's own weights. Release optional copies of the target head from both
     // models after their last round, so only weights required for drafting remain in the difference.
     api->trim(spec->bmodel(), UINT64_MAX);
     api->trim(plain->bmodel(), UINT64_MAX);
-    const bool measured = api->estimate_load(&spec->model().desc(), &opts, 0, 0, &estimate) == 0 &&
+    const bool measured = api->probe(&di) == 0 &&
+                          api->estimate_load(&spec->model().desc(), &opts, di.mem_free, di.mem_total, &estimate) == 0 &&
+                          api->estimate_load(&plain->model().desc(), &opts, di.mem_free, di.mem_total, &plain_est) == 0 &&
                           api->memory(spec->bmodel(), &with) == 0 && api->memory(plain->bmodel(), &without) == 0;
-    check(measured && estimate.draft_weights_bytes > 0 && with.weights == without.weights + estimate.draft_weights_bytes,
-          "DSpine weights: " + std::to_string(with.weights - without.weights) + " bytes resident, " +
-              std::to_string(estimate.draft_weights_bytes) + " estimated");
+    check(measured && estimate.draft_weights_bytes > 0 && with.weights == estimate.weights_bytes &&
+              without.weights == plain_est.weights_bytes && with.weights >= without.weights,
+          "DSpine weights: " + std::to_string(with.weights) + " bytes resident (estimated " +
+              std::to_string(estimate.weights_bytes) + ", plain " + std::to_string(without.weights) + ", draft " +
+              std::to_string(estimate.draft_weights_bytes) + ")");
   }
   return flyx::test::finish("golden_test");
 }

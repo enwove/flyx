@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -219,7 +220,24 @@ uint64_t proc_kb(const char* path, const std::string& key) {
   return 0;
 }
 
+std::mutex& host_memory_override_mu() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::function<HostMemory()>& host_memory_override_fn() {
+  static std::function<HostMemory()> fn;
+  return fn;
+}
+
 }  // namespace
+
+std::function<HostMemory()> set_host_memory_for_test(std::function<HostMemory()> fn) {
+  std::lock_guard<std::mutex> lock(host_memory_override_mu());
+  std::function<HostMemory()> prev = std::move(host_memory_override_fn());
+  host_memory_override_fn() = std::move(fn);
+  return prev;
+}
 
 ProcessUsage process_usage() {
   ProcessUsage u;
@@ -230,27 +248,113 @@ ProcessUsage process_usage() {
   return u;
 }
 
-SystemMemory system_memory() {
-  SystemMemory m;
-  m.total = proc_kb("/proc/meminfo", "MemTotal:");
-  m.available = proc_kb("/proc/meminfo", "MemAvailable:");
-  if (m.total == 0) {
-    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
-    if (pages > 0 && page > 0) m.total = uint64_t(pages) * uint64_t(page);
+HostMemory host_memory() {
+  std::function<HostMemory()> override_fn;
+  {
+    std::lock_guard<std::mutex> lock(host_memory_override_mu());
+    override_fn = host_memory_override_fn();
   }
+  if (override_fn) return override_fn();
+  HostMemory m;
+  m.host_total = proc_kb("/proc/meminfo", "MemTotal:");
+  m.host_available = proc_kb("/proc/meminfo", "MemAvailable:");
+  // Unmovable pinned host allocations cannot claim MIGRATE_CMA pages even when page cache currently sits inside CMA
+  // (counted in MemAvailable) or when Linux 7.0 reports dynamic hugetlb CMA in CmaFree with CmaTotal=0.
+  m.cma_free = std::max(proc_kb("/proc/meminfo", "CmaTotal:"), proc_kb("/proc/meminfo", "CmaFree:"));
+  if (m.host_total == 0) {
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page > 0) m.host_total = uint64_t(pages) * uint64_t(page);
+  }
+  m.total = m.host_total;
+  m.available = m.host_available;
+  m.process_rss = proc_kb("/proc/self/status", "VmRSS:");
+  m.process_anon = proc_kb("/proc/self/status", "RssAnon:");
+  m.process_file = proc_kb("/proc/self/status", "RssFile:");
+  m.process_shmem = proc_kb("/proc/self/status", "RssShmem:");
 #if defined(__linux__)
-  // The machine's figures, bounded by the memory cgroup's (core/os/cgroup_memory.h): past its limit the kernel stops
-  // the process, however much the machine has free.
+  if (std::ifstream mf("/proc/sys/vm/min_free_kbytes"); mf) {
+    uint64_t kb = 0;
+    if (mf >> kb) m.min_free = kb * 1024;
+  }
   const auto read = [](const std::string& path) {
     std::ifstream f(path);
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     return text;
   };
+  const long page = sysconf(_SC_PAGESIZE);
+  const uint64_t page_size = page > 0 ? uint64_t(page) : 4096ull;
+  m.watermark_headroom = zoneinfo_watermark_headroom(read("/proc/zoneinfo"), page_size);
+  if (m.watermark_headroom == 0 && (m.min_free > 0 || m.host_total > 0)) {
+    uint64_t wsf = 10;  // Linux default /proc/sys/vm/watermark_scale_factor (0.1%)
+    if (std::ifstream sf("/proc/sys/vm/watermark_scale_factor"); sf) {
+      uint64_t v = 0;
+      if (sf >> v) wsf = v;
+    }
+    const uint64_t scaled = (m.host_total / 10000) * wsf + ((m.host_total % 10000) * wsf) / 10000;
+    m.watermark_headroom = std::max(m.min_free / 4, scaled);
+  }
+  // The machine's figures, bounded by the memory cgroup's (core/os/cgroup_memory.h): past its limit the kernel stops
+  // the process, however much the machine has free.
   const CgroupMemory cg = cgroup_memory(read("/proc/self/cgroup"), read);
+  m.cgroup_v2 = cg.v2;
+  m.cgroup_limit = cg.limit;
+  m.cgroup_available = cg.available;
+  m.cgroup_non_file_available = cg.non_file_available;
+  m.cgroup_current = cg.current;
+  m.cgroup_anon = cg.anon;
+  m.cgroup_shmem = cg.shmem;
+  m.cgroup_kernel = cg.kernel;
+  m.cgroup_file_mapped = cg.file_mapped;
+  m.cgroup_active_file = cg.active_file;
+  m.cgroup_inactive_file = cg.inactive_file;
+  m.cgroup_swap_limit = cg.swap_limit;
   m.total = std::min(m.total, cg.limit);
   m.available = std::min(m.available, cg.available);
 #endif
   return m;
+}
+
+SystemMemory system_memory() {
+  const HostMemory m = host_memory();
+  return {m.total, m.available};
+}
+
+std::string os_release() {
+  utsname u{};
+  if (uname(&u) == 0) return std::string(u.sysname) + " " + u.release;
+  return "posix";
+}
+
+std::string gpu_driver_version() {
+#if defined(__linux__)
+  auto trim = [](std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    return s.substr(i);
+  };
+  if (std::ifstream f("/sys/module/nvidia/version"); f) {
+    std::string line;
+    if (std::getline(f, line)) {
+      line = trim(std::move(line));
+      if (!line.empty()) return line;
+    }
+  }
+  if (std::ifstream f("/proc/driver/nvidia/version"); f) {
+    std::string line;
+    if (std::getline(f, line)) {
+      const size_t pos = line.find("Module");
+      if (pos != std::string::npos) {
+        size_t i = pos + 6;
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+        size_t j = i;
+        while (j < line.size() && line[j] != ' ' && line[j] != '\t' && line[j] != '\r' && line[j] != '\n') ++j;
+        if (j > i) return line.substr(i, j - i);
+      }
+    }
+  }
+#endif
+  return "";
 }
 
 double system_cpu_seconds() {

@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "backends/cuda/backend.h"
@@ -192,6 +193,45 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price) {
   GraphSize out;
   add_nodes(g, price, out);
   return out;
+}
+
+void load_graph_kernels(cudaGraph_t g) {
+  static std::mutex mu;
+  static std::unordered_set<void*> loaded;  // a module loads once a process: each kernel asked once
+  size_t n = 0;
+  if (cudaGraphGetNodes(g, nullptr, &n) != cudaSuccess || !n) {
+    cudaGetLastError();
+    return;
+  }
+  std::vector<cudaGraphNode_t> nodes(n);
+  if (cudaGraphGetNodes(g, nodes.data(), &n) != cudaSuccess) {
+    cudaGetLastError();
+    return;
+  }
+  for (cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type{};
+    if (cudaGraphNodeGetType(node, &type) != cudaSuccess) continue;
+    if (type == cudaGraphNodeTypeKernel) {
+      cudaKernelNodeParams p{};
+      if (cudaGraphKernelNodeGetParams(node, &p) != cudaSuccess || !p.func) continue;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!loaded.insert(p.func).second) continue;
+      }
+      // Its attributes come from its module: asking loads it (CUDA's lazy loading), and runs nothing.
+      cudaFuncAttributes attributes{};
+      if (cudaFuncGetAttributes(&attributes, p.func) != cudaSuccess) cudaGetLastError();
+    } else if (type == cudaGraphNodeTypeConditional) {
+      unsigned count = 0;
+      cudaGraph_t* bodies = nullptr;
+      if (conditional_bodies(node, &count, &bodies))
+        for (unsigned b = 0; b < count; ++b) load_graph_kernels(bodies[b]);
+    } else if (type == cudaGraphNodeTypeGraph) {
+      cudaGraph_t child = nullptr;
+      if (cudaGraphChildGraphNodeGetGraph(node, &child) == cudaSuccess) load_graph_kernels(child);
+    }
+  }
+  cudaGetLastError();
 }
 
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p) {

@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "core/plan/host_keep.h"
 #include "core/resources/ledger.h"
 #include "flyx/backend_abi.h"
 
@@ -22,6 +23,9 @@ struct GpuHeld {
   uint64_t others = 0, runtime = 0;
   bool runtime_known = false;
 };
+
+// Minimum context length (and binary-search step granule) for fitted context / OOM reporting.
+inline constexpr int kLeastCtx = 1024;
 
 // A context shorter than the one wanted, where account() fitted it to memory: what a longer one did not fit in,
 // the GPU or the host memory K/V may take.
@@ -90,12 +94,13 @@ struct KvTiers {
   // The switch every layout placed from these tiers takes (flyx_seq_layout::strata_from): 0 the open's, as before
   // the load freezes one; then a literal position (freeze_auto_switch), the same in every placement tried.
   int strata_from = FLYX_STRATA_INHERIT;
+  // Per-machine measured host reserve profile (core/plan/host_keep.h); used when ram < 0 and ram_reserve < 0.
+  HostKeepProfile host_keep_profile;
 };
 
-// The host memory kv_ram's auto leaves to the system and other programs, of a machine with `total_ram` bytes: a
-// sixteenth of it, at least 2 GiB (32 GB: 2 GiB; 64 GB: 4; 128 GB: 8).  The K/V's host memory is page-locked, so
-// nothing else can have it back while the model is served.
-uint64_t host_keep(uint64_t total_ram);
+// The host memory K/V may take: explicit tiers.ram, or pinnable host/cgroup availability less host_keep() (or
+// tiers.ram_reserve) and tiers.reserved, scaled for measured pinning overhead.
+uint64_t host_budget(const KvTiers& tiers, const os::HostMemory& mem);
 uint64_t host_budget(const KvTiers& tiers);
 
 // Device VRAM held back for the CUDA context, fragmentation, and desktop stability: max(384 MiB, total / 40), at least

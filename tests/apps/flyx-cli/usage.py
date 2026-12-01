@@ -37,10 +37,16 @@ for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown opti
                    (("frobnicate", model), "unknown command 'frobnicate'"),
                    (("run",), "run needs a model"),
                    (("serve", model, "--frobnicate"), "unknown option --frobnicate"),
-                   (("serve", model, "--port"), "--port needs a value")]:
+                   (("serve", model, "--port"), "--port needs a value"),
+                   (("run", model, "--joint-fit", "maybe"), "invalid --joint-fit"),
+                   (("serve", model, "--plan-switch", "maybe"), "invalid --plan-switch"),
+                   (("run", model, "-p", "hello", "--strict"), "--strict applies to bench")]:
     rc, out, err = run(*args)
     assert rc == 2 and says in err and not out, (args, rc, out[:80], err[:300])
     assert err.count("\n") <= 2, (args, err)  # what is wrong, not the usage it would be lost in
+
+rc, out, err = run("bench", "--help")
+assert rc == 0 and "--strict" in out and not err, (rc, out[:200], err[:200])
 
 for cmd in ("run", "chat", "template", "serve"):
     for value in ("", "{", "{} trailing", "[]", '"text"', "1", "null", '{"enable_thinking":"false"}'):

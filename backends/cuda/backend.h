@@ -61,17 +61,37 @@ void ck(cudaError_t e, const char* what);
 // for one allocation of `bytes`, kPiecesFloor for memory made of pieces of kPieceBytes at most).
 void device_room(size_t bytes, size_t floor);
 void* device_malloc(size_t bytes);
+// Stream and event creation wrappers: call the CUDA runtime directly in production, or the loader test's fault
+// injection hook when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags);
+cudaError_t create_stream_priority(cudaStream_t* out, unsigned flags, int priority);
+cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);
+// A call that threw: FLYX_ERR_DEVICE where the device's context failed (told by the device, not the message: past
+// the error it still fails to synchronize twice over, the second time with any error the context does not keep
+// cleared first), else FLYX_ERR_OOM for device memory, else -1; `what` before the exception's message.  The probe
+// runs only here, on a call that already failed: a call that succeeds waits for nothing more.  The failed context
+// is latched for the process (device_lost), its first error kept for every later message.
+int fail_exception(const std::exception& e, const std::string& what = {});
+// Whether the device's context failed earlier in this process (fail_exception); fail_device_lost() records the
+// message naming its first error and returns FLYX_ERR_DEVICE.
+bool device_lost();
+int fail_device_lost();
+// Testing: what fail_exception's probe answers (1 failed, 0 working), as if the device had said so; -1 the device's own.
+void device_lost_for_test(int answer);
+// The pinned host bytes the models open in this process hold (flyx_bmodel::pinned_bytes, open_model to close_model):
+// what an estimate taken with a model open adds back to the pinned budget they count against (plan_offload).
+uint64_t open_models_pinned();
 // fail() for a call given no sequence (a session whose seq_new failed or was never made): an error, not a crash.
 int no_sequence(const char* call);
 
 // A side stream and its events (Launch::side), made beside the stream it forks from and gone with it.
 inline void create_side(SideStream* s) {
-  CK(cudaStreamCreateWithFlags(&s->st, cudaStreamNonBlocking));
-  CK(cudaEventCreateWithFlags(&s->fork, cudaEventDisableTiming));
-  CK(cudaEventCreateWithFlags(&s->join, cudaEventDisableTiming));
+  CK(create_stream_flags(&s->st, cudaStreamNonBlocking));
+  CK(create_event_flags(&s->fork, cudaEventDisableTiming));
+  CK(create_event_flags(&s->join, cudaEventDisableTiming));
 }
 inline void destroy_side(SideStream& s) {
   if (s.fork) cudaEventDestroy(s.fork);
@@ -237,8 +257,9 @@ struct BackendOptions {
   // returns once its GPU work is queued and the engine reads the round before while the CPU computes this one.
   bool expert_cpu_driver = true;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
-  // off).  share: the percent of a visit's host experts the CPU takes (-1: the measured crossover); threads: its
-  // workers (0: the cores but one); wait_us: how long a round waits for them before computing those experts itself.
+  // off, 1 gate|up, 2 whole pairs).  share: the percent of a visit's host experts the CPU takes (-1: online-tuned
+  // from half; -2: the measured take); threads: its workers (0: the cores but one, at most 16; explicit values capped
+  // at 64); wait_us: how long a round waits for them before computing those experts itself.
   int expert_hybrid = 0, expert_hybrid_share = -1, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
   // expert_hybrid_mode: 0 auto (where the load hands visits either way, gate|up or whole pairs, the online take
   // chooses the mode per row class, starting from expert_hybrid's), 1 fixed (expert_hybrid's mode throughout).
@@ -342,6 +363,7 @@ uint64_t host_pinned_budget();
 uint64_t pinned_left(uint64_t budget, uint64_t usage);
 // CUDA VMM allocation granularity (typically 2 MiB; fallback 2 MiB if VMM is unavailable).
 size_t vmm_granularity();
+size_t vmm_piece_bytes();
 // Windows: device memory device_malloc keeps free.  Past what its video memory manager keeps free, which grows with
 // the allocation's size (device_stats.cpp: 70 MiB for pieces of 2 MiB, 130 for 8 MiB, 250 for 32 MiB, up to 630 MiB for
 // 256 MiB to 1 GiB), allocations land in host memory.  kPagedFloor for one allocation of any size; kPiecesFloor for
@@ -644,14 +666,47 @@ void* device_alias(size_t bytes, DevicePieces* out);
 void* expert_pages(size_t total, size_t resident, DevicePieces* out);
 // A contiguous view of existing granule handles. The mappings borrow their backing.
 void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out);
+// Device memory a model's weights are carved from while it binds them (ModelAllocations::packing): one range of
+// addresses as large as the device, reserved at the first carve and mapped in pieces as the carving reaches them, so
+// each weight takes what it asks, 256-byte aligned.  cudaMalloc gives each allocation of 2 MiB or more whole 2 MiB
+// pages: Qwen3.8-27B Q4_K_M at 58 of 64 layers took 0.47 GB past its 14.37 GB of weights that way (394 such
+// allocations; RTX 5070 Ti, driver 595.112.07), NVFP4 Inkling-2-Mini at 104 experts 0.16 GB, which neither the load's
+// estimate nor memory() counted.  Nothing carved is given back before the model closes: what a load releases or moves
+// later (streamed layers' planes, mapped expert pages, the head's copies kept for speed) is allocated apart.
+struct DeviceArena {
+  DevicePieces pieces;  // the range reserved; mapped so far: pieces.mapped
+  size_t used = 0;      // carved so far
+  bool off = false;     // no pieces here (no VMM, or the driver refused them): every weight allocated alone
+  // The next `bytes` of the range, mapping pieces as needed; null where the arena is off or the range is full (the
+  // caller allocates the weight alone).  Throws OutOfDeviceMemory where a piece finds no room (device_room).
+  void* carve(size_t bytes);  // runtime/tiers.cpp
+};
+// The page moves below remap expert pages at quiescence.  Where the driver refuses one of their remaps they throw
+// PageMoveRefused, the handles they keep as before the call (the page's mapping then maybe gone: remap_expert_page
+// puts the handle the caller's tables name back); another error (a copy's) a std::runtime_error.
 void replace_expert_view_page(DevicePieces& view, size_t page, unsigned long long handle);
 void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, size_t bi, uint8_t* scratch);
+// The two pages' backings swapped (their handles, once both are mapped again).
 void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t bi);
 // The page's backing moved to the device (to_device) or to pinned host memory, its bytes kept: a new piece at the other
 // location, the bytes copied into it, the page's own address remapped onto it and the old piece released.  The address
 // stays, so captured graphs stay valid.  Throws OutOfDeviceMemory where the device has no room for the piece.  Only
 // at quiescence (no round reads the page).
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device);
+// The page mapped at its address to `handle` again, readable and writable by the device (whatever was there unmapped
+// first; a few tries): after a refused move, the handle the caller's tables name.  False where the driver still
+// refuses.  Its own driver calls take no injected fault (vmm_fault_for_test).
+bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long handle) noexcept;
+// Testing (the moves above, as WDDM refuses a remap now and then): the driver calls of page moves, and those making the
+// host pages of expert_pages, numbered from 1 once armed, calls `first` to `first + count - 1` fail with `result` (a
+// CUresult) instead of reaching the driver; `count` 0 disarms.  Off unless a test arms it.
+void vmm_fault_for_test(int first, int count, int result);
+// Testing: the driver calls vmm_fault_for_test has counted since it was last armed.
+int vmm_fault_calls_for_test();
+// Testing: every request boundary that moves mapped expert pages exchanges at least `pairs` page pairs, the best by
+// what they save even where they save nothing, so a test can count on a page move whatever the moves would repay; 0
+// disarms.
+void expert_move_pairs_for_test(int pairs);
 // A driver result (a CUresult) for an expert page of `bytes`: nothing where it succeeded.  A refusal for want of
 // memory is OutOfHostMemory for a page of host memory (`host`) and OutOfDeviceMemory for one of device memory; another
 // error a std::runtime_error naming `what`.
@@ -663,6 +718,8 @@ bool grant_host_reads(const DevicePieces& pieces, size_t page);
 // device_room keeps below memory made of them: kPiecesFloor for pieces of kPieceBytes at most, kPagedFloor where the
 // granularity is larger or there is no VMM (one allocation instead).
 bool vmm_supported();
+// The physical piece size DeviceArena maps when VMM is active (0 when VMM is off and alloc() uses cudaMalloc).
+size_t weight_arena_piece();
 bool expert_pages_supported();
 // Why expert pages are not supported here (empty where they are): the driver's VMM missing, turned off in this process
 // by a refusal of device pieces, or host-backed pages refused.
@@ -722,7 +779,12 @@ namespace flyx::cuda { struct ColdWorkspace; struct LayerRing; }
 
 // Device and pinned allocations outlive all model-owned DMA streams and graph handles.
 struct ModelAllocations {
-  std::unordered_map<void*, size_t> allocs;
+  std::unordered_map<void*, size_t> allocs;  // each its own cudaMalloc
+  // While `packing` (bind, for the weights it keeps for the model's life), alloc() carves from `arena`; the pieces
+  // carved, by address, are freed with the arena when the model closes, never alone (release refuses them).
+  bool packing = false;
+  flyx::cuda::DeviceArena arena;
+  std::unordered_map<void*, size_t> carved;
   std::vector<void*> host_allocs;
   size_t bytes = 0, host_bytes = 0, pinned_bytes = 0;
   ~ModelAllocations() {
@@ -832,6 +894,21 @@ struct flyx_bmodel : ModelAllocations {
   template <class T>
   T* alloc(size_t n) {
     const size_t amount = flyx::cuda::size_mul(n, sizeof(T));
+    if (packing && amount) {
+      const size_t before = arena.pieces.mapped;
+      void* p = nullptr;
+      try {
+        p = arena.carve(amount);
+      } catch (...) {
+        bytes = flyx::cuda::size_add(bytes, arena.pieces.mapped - before);
+        throw;
+      }
+      bytes = flyx::cuda::size_add(bytes, arena.pieces.mapped - before);
+      if (p) {
+        carved.emplace(p, amount);
+        return static_cast<T*>(p);
+      }
+    }
     const size_t total = flyx::cuda::size_add(bytes, amount);
     void* p = flyx::cuda::device_malloc(amount);
     try {
@@ -880,8 +957,10 @@ struct flyx_bmodel : ModelAllocations {
     }
     return static_cast<T*>(p);
   }
-  // Gives back an allocation of n bytes made by alloc().
+  // Gives back an allocation of n bytes made by alloc() outside packing.  A weight carved from the arena stays until
+  // the model closes: giving one back alone would free nothing, so it is a caller's error.
   void release(void* p, size_t n) {
+    if (carved.count(p)) throw std::logic_error("a weight carved from the arena released alone");
     auto it = allocs.find(p);
     if (it == allocs.end() || it->second != n) throw std::logic_error("invalid model allocation release");
     CK(cudaFree(p));
@@ -985,6 +1064,10 @@ struct flyx_seq {
   };
   std::vector<PleStage> ple_stages;
   std::atomic<bool> ple_failed{false};
+  // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
+  // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
+  bool unread_dropped = false;
+  bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
   // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the
@@ -1067,7 +1150,8 @@ struct flyx_seq {
   // slot is free again by the time the ring comes back to it.
   static constexpr int kDraftSlots = 4;
   int* drafts_host = nullptr;
-  flyx::cuda::DevParams* P_shift = nullptr;  // a wide round's strata attention 16 rows at a time (shift_params)
+  // P shifted (shift_params): a wide round's strata attention 16 rows at a time, a prompt pass's QSA rows
+  flyx::cuda::DevParams* P_shift = nullptr;
   int drafts_slot = 0;
   int test_oracle_len = 0;             // set_oracle's length: restored after a round with gen.drafts
   bool drafts_given = false;           // the last launch set the oracle length for its drafts
@@ -1235,7 +1319,8 @@ struct flyx_seq {
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     release_prefill_pool();
     if (profile) print_profile();
-    for (auto e : prof_ev) cudaEventDestroy(e);
+    for (auto e : prof_ev)
+      if (e) cudaEventDestroy(e);
     for (auto& g : graph)
       if (g.second.exec) cudaGraphExecDestroy(g.second.exec);
     graph.clear();  // release split executions before freeing the buffers they reference
@@ -1247,8 +1332,10 @@ struct flyx_seq {
     for (void* p : host_allocs) cudaFreeHost(p);
     if (page_pinned_host) cudaFreeHost(page_pinned_host);
     release_mapped();
-    for (auto e : stage_ready) cudaEventDestroy(e);
-    for (auto e : stage_free) cudaEventDestroy(e);
+    for (auto e : stage_ready)
+      if (e) cudaEventDestroy(e);
+    for (auto e : stage_free)
+      if (e) cudaEventDestroy(e);
     flyx::cuda::destroy_side(stage_side);
     if (dv.body) cudaStreamDestroy(dv.body);
     flyx::cuda::destroy_side(side);
@@ -1552,9 +1639,8 @@ struct flyx_seq {
       dev_arena_off += aligned;
       return reinterpret_cast<T*>(p);  // zeroed once with the arena on st
     }
-    void* p = nullptr;
     allocs.reserve(allocs.size() + 1);
-    CK(cudaMalloc(&p, bytes));
+    void* p = flyx::cuda::device_malloc(bytes);
     allocs.push_back(p);
     CK(cudaMemsetAsync(p, 0, bytes, st));  // through the session's stream (runner.cpp: set_params)
     return static_cast<T*>(p);
@@ -1656,6 +1742,8 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
 // Pre-flight device memory estimate (ABI 48: flyx_backend_api::estimate_load).
 int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
                   uint64_t total_vram, flyx_load_estimate* out);
+// The estimate's memo of which float matrices keep a float32 copy (lin_f32), emptied when a model closes.
+void forget_f32_copies();
 // The DV block i's selector token tables (DvBlock::sel_ta, sel_tb: [vocab][sel_rank] float32 each, counted with the
 // weights), made once, when lowering a plan that drafts with them: past bind, where out of GPU memory is no refusal
 // of the model but a plan the engine lowers again once the backend has given back what it keeps for speed (trim).
@@ -1667,6 +1755,7 @@ void make_head_fp8(flyx_bmodel* m);
 void make_head_w12(flyx_bmodel* m);
 uint64_t trim(flyx_bmodel* m, uint64_t bytes);  // the ABI's trim: speed-only copies of the head
 uint64_t head_speed_bytes(const flyx_bmodel* m);  // flyx_memory_info::speed: what trim() gives back first
+uint64_t draft_speed_bytes(const flyx_bmodel* m);  // trim() steps 3-4: optional draft-head copies (h.draft, h.coarse, markov_coarse)
 
 // regions/linear.cpp (gemm and gemm_presplit above)
 void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int rows, const Launch& L);
@@ -1711,11 +1800,19 @@ bool layer_major_takes(flyx_bmodel* m, std::string* why);
 // Sub-pass `slot` of a layer-major pass, its first row the pass's `first_row`: the prefill buffers with the ones a
 // node leaves to the next in its slot (LayerMajor).
 RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int first_row);
-// The ABI's prefill_rows_like (66): the rows of a layer-major pass whose buffers take no more than a plain pass of
+// The ABI's prefill_rows_like (70): the rows of a layer-major pass whose buffers take no more than a plain pass of
 // `rows` rows; `rows` where passes run as one or no prefill plan was lowered yet.
 int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given);
 // The sub-passes' rows of a layer-major pass: the option's, or auto's choice; 0: none (passes run as one).
 int layer_major_sub_rows(const flyx_bmodel* m);
+// The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
+// granularity's pieces), allocating nothing.
+size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
+// A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
+                 std::optional<uint64_t> free_after_weights = std::nullopt);
+// Whether NVFP4 weights take FP4 inputs in prefill passes (*on), as the open sets the kernels' prefill_fp4.
+bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
@@ -1750,6 +1847,12 @@ void copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s);
 // throws where that cannot be made); room for a graph of `bytes` beside the session's own and its shares of batch
 // graphs, the ones it ran least lately given up (false: none, the round runs without a graph).
 GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
+// The kernels a captured graph holds (its conditional bodies' and child graphs' too) loaded into the process: CUDA
+// loads a kernel's module at its first launch or at the instantiation of a graph that holds it (lazy module loading),
+// which is a request's first rounds unless the load does it.  Asks each kernel's attributes once a process; nothing is
+// instantiated or run.  The load's warm-up of the kernels its rounds will run: the round graphs it captures to size
+// them (round_graph_size) and the copy's attention kernels (prepare_strata_advice).
+void load_graph_kernels(cudaGraph_t g);
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes);
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);

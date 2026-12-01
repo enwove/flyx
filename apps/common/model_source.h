@@ -48,6 +48,7 @@ struct Fetched {
   std::string mmproj_source;          // display label: repo/path (Hub) or local path
   std::optional<uint64_t> mmproj_size;  // bytes on disk
   std::string lora;                   // the LoRA adapter's directory (fetch_lora; empty: none)
+  std::vector<std::string> shards;    // more files of the model (--shard), as given, a leading "~" expanded
   std::string name;                   // the model's name for the API: its file's, without the extension
   std::vector<std::string> notes;     // for the log: a drafter published for this model, the MTP file taken
   std::vector<DrafterSource> drafter_sources;  // what the model drafts with: its own MTP layer, the files above
@@ -61,11 +62,13 @@ using PathAllowFn = flyx::PathAllowFn;
 // want_vision: take the repository's mmproj GGUF when no explicit mmproj path was given.
 // want_dspark: with no DSpark drafter among `drafters`, take the one published beside the model: its repository's
 // first compatible DSpark GGUF in preference order, or one named for a local GGUF in the same directory.
-// lora: an adapter (fetch_lora; empty: none).
+// lora: an adapter (fetch_lora; empty: none).  shards: more files of the model (--shard: ModelFile::open), local
+// paths, which the model is read with wherever it is opened here (a DSpark drafter's check included).
 bool fetch_model(const std::string& model, const std::vector<std::string>& drafters, bool want_mtp,
                  const hub::ProgressFn& progress, const std::atomic<bool>* stop, Fetched* out, std::string* err,
                  const std::string& mmproj = "", bool want_vision = true, bool want_dspark = false,
-                 const std::string& lora = "", const PathAllowFn& allow_path = {});
+                 const std::string& lora = "", const PathAllowFn& allow_path = {},
+                 const std::vector<std::string>& shards = {});
 
 // A LoRA adapter as Hugging Face PEFT saves it: a directory as it is (or one of its two files, for their directory:
 // "." for a bare file name; any other file is refused), else a Hub repository's adapter_config.json and

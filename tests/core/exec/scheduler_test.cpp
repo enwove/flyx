@@ -154,7 +154,7 @@ void check_queue(Scheduler& sched) {
         "a cancellation behind the queue head returns while the only slot remains busy");
   head->wait();
   busy->wait();
-  check(head->error == "timed out waiting in the queue" && busy->done,
+  check(head->error.rfind("timed out waiting in the queue", 0) == 0 && busy->done,
         "the queued request reaches its timeout while the running one completes");
   TelemetrySnapshot t;
   flyx_device_stats device{};
@@ -293,6 +293,9 @@ void check_session_keys(const char* model, EngineOptions eo, SchedulerOptions so
   // A template whose generation prompt is the same for every conversation: a follow-up extends the whole history.
   eo.chat_template = "{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}"
                      "{% if add_generation_prompt %}assistant:{% endif %}";
+  // A short reply by default, so that the session the load reserves (sized for a request with no max_tokens) is a
+  // request-sized slot like the ones this reads, not the whole context's.  Every request here names its own length.
+  eo.max_new_tokens = 64;
   const std::string kS(32, 'a'), kT(32, 'b'), kR(32, 'c');
   auto chat = [](const std::string& label, const std::string& key, std::vector<ChatMessage> messages, int n) {
     Request rq;
@@ -465,8 +468,13 @@ void check_session_budget(const char* model, EngineOptions eo) {
     Scheduler sched(model, eo, so);
     if (!sched.ok(&err)) return check(false, err);
     const auto& b = sched.engine()->budget();
+    // The load's own count of full-context sessions (published before the session reserved at load takes its lease).
+    TelemetrySnapshot t;
+    flyx_device_stats d{};
+    bool device_ok = false;
+    sched.telemetry(&t, &d, &device_ok);
     check(sched.max_sessions() == (requested ? requested : SchedulerOptions::kDefaultSessions) &&
-              std::min(sched.max_sessions(), sched.engine()->sessions_that_fit()) == sessions &&
+              t.model.full_context_sessions == sessions &&
               std::min(b.layout.device_positions, eo.max_ctx) == prefix && b.layout.copy_host == copy_host &&
               b.declined_pair_host_rows == declined_rows && b.declined_pair_copies == declined_copies,
           why);
@@ -629,11 +637,151 @@ void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock
   first->wait();
   older->wait();
   timeout->wait();
-  check(timeout->error == "timed out waiting in the queue" && timeout->unavailable && older->done,
-        "full-context wait times out without blocking the active request's cancellation");
+  check(timeout->error.rfind("timed out waiting in the queue", 0) == 0 && timeout->unavailable && older->done,
+        "full-context wait times out without blocking the active request's cancellation (" + timeout->error + ")");
   auto next = job(82, 2);
   next->wait();
   check(next->done, "new work completes after queued expiry and active cancellation");
+}
+
+// A request whose session the room cannot take while nothing runs (the room taken after the load, as a request plan's
+// residency once took it): no running request will free memory, so it is refused at once.  It waited out the queue's
+// limit before, the scheduler's thread spinning on it meanwhile (a core at 100%, the GPU idle).
+void check_no_room(const char* model, EngineOptions eo, flyx_backend_api mock) {
+  flyx_test_delegate(&mock);
+  SchedulerOptions options;
+  options.queue_timeout_ms = 20000;
+  Scheduler sched(model, eo, options);
+  std::string err;
+  if (!sched.ok(&err)) return check(false, err);
+  auto job = [&](int token, int limit) {
+    Request r;
+    r.label = std::to_string(token);
+    r.chat = false;
+    r.tokens.assign(64, token);
+    r.gen.max_new_tokens = limit;
+    r.gen.ignore_eos = true;
+    return send(sched, r);
+  };
+  ResourceLedger& ledger = sched.engine()->ledger();
+  std::string why;
+  Lease taken = ledger.reserve("test", "the room taken", ledger.available(), &why);
+  // The room taken after the load (another program's, on a desktop): a short request still runs, in a session made in
+  // the GPU memory the load held for the first request (the 1M context's session has host K/V: check_first_unbounded).
+  // Before, every request was refused until the room came back.
+  auto reserved = job(96, 2);
+  reserved->wait();
+  check(taken && reserved->done && finished_as(sched, "96").record.session == 1,
+        "the room taken after the load: the first request runs in the memory held at load " + reserved->error);
+  // What the held memory had beyond that request's session taken too; then one that needs a larger session than any
+  // it could free: refused at once.
+  Lease rest = ledger.reserve("test", "the rest taken", ledger.available(), &why);
+  const double asked = os::now_ms();
+  auto none = job(97, 32768);
+  none->wait();
+  const double took = os::now_ms() - asked;
+  check(!none->done && none->unavailable && took < options.queue_timeout_ms / 4.0 &&
+            none->error.find("no running request would free any") != std::string::npos,
+        "no room while nothing runs: refused at once (" + std::to_string(int(took)) + " ms: " + none->error + ")");
+  taken.release();
+  rest.release();
+  auto again = job(98, 2);
+  again->wait();
+  check(again->done, "the room back: the next request completes");
+}
+
+// The room taken after the load, then a chat request with no max_tokens, the first: the engine's default output limit,
+// here to the context's end, so its session is the whole context's.  It runs: at 32K in the session the load reserved
+// (every position on the GPU: made with the load, no new sequence), at 1M in a session made in the GPU memory the load
+// held (the K/V past the GPU's part is host memory, which the load does not pin: the held session has none).  Before,
+// the load reserved a session for a one-token reply, which such a request outgrew: refused at once.
+void check_first_unbounded(const char* model, EngineOptions eo, flyx_backend_api mock, int ctx) {
+  flyx_test_delegate(&mock);
+  eo.max_ctx = ctx;
+  eo.max_new_tokens = 0;
+  eo.chat_template = "{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}"
+                     "{% if add_generation_prompt %}assistant:{% endif %}";
+  SchedulerOptions options;
+  options.queue_timeout_ms = 20000;
+  Scheduler sched(model, eo, options);
+  std::string err;
+  if (!sched.ok(&err)) return check(false, err);
+  const plan::SessionPlan& full = sched.engine()->full_session();
+  const bool whole = full.size.device_positions >= full.layout.max_ctx;
+  ResourceLedger& ledger = sched.engine()->ledger();
+  const uint64_t loaded = ledger.used(), loaded_host = sched.engine()->host_in_use();
+  std::string why;
+  Lease taken = ledger.reserve("test", "the room taken", ledger.available(), &why);
+  const int made = sequence_attempts;
+  Request chat;
+  chat.label = "unbounded";
+  chat.messages = {{"user", "Tell me about two birds and their nests"}};
+  chat.gen.ignore_eos = true;  // no max_tokens
+  auto first = send(sched, chat);
+  first->wait_started();
+  first->job->cancel();
+  first->wait();
+  const std::string at = " (context " + std::to_string(ctx) + "): ";
+  check(taken && first->started && first->done && finished_as(sched, "unbounded").record.session == 1 &&
+            sequence_attempts == made + (whole ? 0 : 1),
+        std::string("the room taken after the load: a chat request with no max_tokens runs in ") +
+            (whole ? "the session reserved at load" : "a session made in the GPU memory held at load") + at +
+            first->error);
+  // mixed_bill's for a position on the GPU with its low-bit copies: the held session's positions are the fewest whose
+  // bill reaches the whole context's session's GPU part.
+  constexpr uint64_t kPositionBill = 16384 + 8 * 512;
+  const uint64_t held = loaded - kWeights - kWorkspace;
+  check(whole == (ctx == 32768) && held >= full.size.device && held < full.size.device + kPositionBill &&
+            loaded_host < kPositionBill,
+        "at 32K the context's whole session on the GPU, at 1M a host part: its GPU memory taken with the load, to a "
+        "position, and no host K/V" + at + std::to_string(held) + " of " + std::to_string(full.size.device) + " held");
+}
+
+// --idle-unload with only the GPU memory the load held (the context's session has a host part: at most 1,024 of its
+// 4,096 positions on the GPU), no session made: freed after the idle time, as sessions are (it is in no slot, and the
+// idle unload looked at the slots only: it was never freed).  A keep-alive reload holds it again.
+void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock) {
+  flyx_test_delegate(&mock);
+  eo.max_ctx = 4096;
+  eo.kv_gpu = 1024;
+  eo.max_new_tokens = 0;
+  SchedulerOptions so;
+  so.idle_unload_ms = 1000;
+  so.keep_alive_ms = 3500;
+  Scheduler sched(model, eo, so);
+  std::string err;
+  if (!sched.ok(&err)) return check(false, err);
+  auto state = [&] {
+    TelemetrySnapshot t;
+    flyx_device_stats device{};
+    bool device_ok = false;
+    sched.telemetry(&t, &device, &device_ok);
+    return t;
+  };
+  constexpr uint64_t kModel = kWeights + kWorkspace;
+  const uint64_t loaded = sched.engine()->ledger().used();
+  const bool sessionless = state().sessions.empty();
+  // The idle unload's tick is the scheduler's second; the keep-alive unload comes 2.5 s after it.
+  const double t0 = os::now_ms();
+  uint64_t idle = loaded;
+  while (os::now_ms() - t0 < 3000 && (idle = sched.engine()->ledger().used()) > kModel)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  check(sessionless && loaded > kModel && idle == kModel && sched.is_loaded(),
+        "--idle-unload frees the GPU memory held at load, no session made (" + std::to_string(loaded - kModel) +
+            " bytes held, " + std::to_string(idle - kModel) + " left)");
+  while (sched.is_loaded() && os::now_ms() - t0 < 8000) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const bool unloaded = !sched.is_loaded();
+  // A request the context cannot take reloads the model and is refused before it asks for a session.
+  Request too_long;
+  too_long.chat = false;
+  too_long.label = "too long";
+  too_long.text = words("overflow", 5000);
+  too_long.gen.max_new_tokens = 1;
+  auto r = send(sched, too_long);
+  r->wait();
+  check(unloaded && !r->done && sched.is_loaded() && sched.engine()->ledger().used() == loaded &&
+            state().sessions.empty(),
+        "a keep-alive reload holds that memory again: " + r->error);
 }
 
 void check_mixed_capacity(const char* model, EngineOptions eo) {
@@ -772,6 +920,10 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   }
   eo.max_new_tokens = 0;
   check_byte_queue(model, eo, mock);
+  check_no_room(model, eo, mock);
+  check_first_unbounded(model, eo, mock, kMillion);
+  check_first_unbounded(model, eo, mock, 32768);
+  check_idle_hold(model, eo, mock);
 }
 
 void check_interrupted_prewarm(const char* model, EngineOptions eo, const SchedulerOptions& so, const std::string& mode) {
@@ -833,6 +985,50 @@ void check_interrupted_prewarm(const char* model, EngineOptions eo, const Schedu
             session("title") && session("title") == session("retry") && session("retry") != session("other") &&
             finished(sched, 2) == std::vector<std::string>{"retry", "other"},
         "when another job takes the prewarm slot, the retry uses the freed title slot while the other job runs");
+}
+
+// A device whose context failed (FLYX_ERR_DEVICE): the backend answers it from every call from then on, memory()
+// among them.  The request it ends and every later one answer with the backend's message, as unavailable (503), and
+// the scheduler says so (device_failure, which /health reports); a request before it is untouched.
+std::atomic<bool> context_failed{false};
+constexpr const char* kContextFailed = "the GPU's CUDA context failed (test); restart flyx";
+void check_device_failure(const char* model, EngineOptions eo, const SchedulerOptions& so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  auto failing = *cpu;
+  failing.prefill = [](flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+    return context_failed ? FLYX_ERR_DEVICE : cpu->prefill(p, s, t, n, g);
+  };
+  failing.rewind = [](flyx_seq* s, int32_t pos, int32_t anchor) {
+    return context_failed ? FLYX_ERR_DEVICE : cpu->rewind(s, pos, anchor);
+  };
+  failing.memory = [](flyx_bmodel* m, flyx_memory_info* out) {
+    return context_failed ? FLYX_ERR_DEVICE : cpu->memory(m, out);
+  };
+  failing.last_error = [] { return context_failed ? kContextFailed : cpu->last_error(); };
+  flyx_test_delegate(&failing);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  Scheduler sched(model, eo, so);
+  if (!sched.ok(&err)) return check(false, err);
+  auto before = send(sched, raw(sched, "before", "Write a short line.", 8));
+  before->wait();
+  check(before->done && sched.device_failure().empty(), "a request before the failure runs " + before->error);
+  context_failed = true;
+  auto ended = send(sched, raw(sched, "ended", "Write another line.", 8));
+  ended->wait();
+  check(!ended->done && ended->unavailable && ended->error == kContextFailed,
+        "the request the failed context ends answers unavailable with the backend's message (" + ended->error + ")");
+  check(sched.device_failure() == kContextFailed, "the scheduler reports the failed context (" +
+                                                      sched.device_failure() + ")");
+  Request later = raw(sched, "later", "And one more.", 8);
+  int status = 0;
+  const auto job = sched.submit(later, &err, &status);
+  check(!job && status == 503 && err == kContextFailed,
+        "a later request is refused at once, 503, with the same message (" + std::to_string(status) + ": " + err + ")");
+  context_failed = false;
 }
 
 // A DV file's rounds in requests that run at once: every round DV's warm-up (EngineOptions::cycle),
@@ -970,6 +1166,10 @@ int main(int argc, char** argv) {
   if (mode == "session-keys") {
     check_session_keys(argv[1], eo, so);
     return flyx::test::finish("scheduler session keys");
+  }
+  if (mode == "device-failure") {
+    check_device_failure(argv[1], eo, so);
+    return flyx::test::finish("scheduler device failure");
   }
   if (mode == "raw-clients") so.max_sessions = 1;
   if (mode == "interrupted-prewarm" || mode == "reassigned-prewarm" || mode == "repeated-prewarm") {
@@ -1460,10 +1660,19 @@ int main(int argc, char** argv) {
     if (!sched_idle.ok(&err_idle)) {
       check(false, "idle-reload scheduler load failed: " + err_idle);
     } else {
+      // /v1/telemetry's plans (Scheduler::plan_state) polled all along, as the dashboard does: copied under the
+      // engine's lock, never from an engine the unload or the reload has freed.
+      std::atomic<bool> polling{true};
+      std::thread poller([&] {
+        Scheduler::PlanState p;
+        while (polling.load()) sched_idle.plan_state(&p);
+      });
       const double deadline = os::now_ms() + 6000;
       while (sched_idle.is_loaded() && os::now_ms() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
       const bool unloaded = !sched_idle.is_loaded();
+      Scheduler::PlanState plans;
+      const bool no_plans = !sched_idle.plan_state(&plans);
       Request too_long;
       too_long.chat = false;
       too_long.label = "too_long";
@@ -1475,8 +1684,21 @@ int main(int argc, char** argv) {
       // Wait past one 1s scheduler idle wakeup tick (still well below keep_alive_ms = 2200 ms).
       std::this_thread::sleep_for(std::chrono::milliseconds(1300));
       const bool stayed_loaded = sched_idle.is_loaded();
+      const bool reloaded_plans = sched_idle.plan_state(&plans);
+      // The unload freed the session reserved at load; the reload reserved one again (the refused request, turned away
+      // before it took a session, left it unused).
+      TelemetrySnapshot reload_state;
+      flyx_device_stats reload_device{};
+      bool reload_ok = false;
+      sched_idle.telemetry(&reload_state, &reload_device, &reload_ok);
+      check(reload_state.sessions.size() == 1 && reload_state.sessions[0].tokens == 0,
+            "a keep-alive reload reserves its session again (" + std::to_string(reload_state.sessions.size()) +
+                " sessions)");
+      polling = false;
+      poller.join();
       check(unloaded && !r->done && !r->error.empty() && reloaded && stayed_loaded,
             "idle reload refreshes last_active_ even when the triggering request fails in start()");
+      check(no_plans && reloaded_plans, "the telemetry's plans: none while unloaded, the reloaded engine's after");
     }
   }
 
@@ -1498,7 +1720,8 @@ int main(int argc, char** argv) {
     flyx_device_stats device{};
     bool device_ok = false;
     second.telemetry(&t, &device, &device_ok);
-    check(t.loaded && t.sessions.empty(), "the scheduler before took its sessions with it");
+    check(t.loaded && t.sessions.size() == 1 && t.sessions[0].tokens == 0,
+          "the scheduler before took its sessions with it: the new one has only the empty session it reserved");
     if (second.ok(&err_second)) send(second, raw(second, "after the switch", "four five six", 3))->wait();
     second.telemetry(&t, &device, &device_ok);
     check(err_first.empty() && err_second.empty() && t.totals.requests == 2 && t.recent.size() == 2 &&

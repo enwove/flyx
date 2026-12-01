@@ -516,7 +516,49 @@ constexpr ArchEntry kArchitectures[] = {
     {"inkling2_loop", inkling2::open, true, true, nullptr},
 };
 
+// Other names a GGUF's general.architecture gives a model one of the entries above reads, as llama.cpp names a
+// family's next release before its own loader is written: the file opens as the entry's model, its metadata read
+// under its own name (GgufMeta's prefix is the file's architecture).  Qwen4 (Qwen/Qwen4-35B-A3B-1118) is
+// Qwen3.8-Flash-Next's network, served as qwen4_exp until transformers names it (sgl-project/sglang#54234).  llama.cpp
+// names a dense release qwen<N> and its sparse MoE qwen<N>moe (qwen3, qwen3moe, qwen35, qwen35moe), but its hybrid MoE
+// families without the suffix (qwen3next, qwen4exp), so the 35B-A3B may come as either.  The dense Qwen4 releases
+// (4B, 27B) are the same network with a dense FFN for the routed experts, which qwen4exp's model reads from a file
+// without expert_count; the names other converters may give them (qwen4dense, and with Transformers' underscore) open
+// as it too.
+struct ArchAlias {
+  const char* name;
+  const char* canonical;  // an entry's name
+};
+constexpr ArchAlias kArchAliases[] = {
+    {"qwen4", "qwen4exp"},
+    {"qwen4moe", "qwen4exp"},
+    {"qwen4_moe", "qwen4exp"},
+    {"qwen4dense", "qwen4exp"},
+    {"qwen4_dense", "qwen4exp"},
+};
+
+const ArchEntry* find_architecture(std::string_view name) {
+  for (const ArchAlias& a : kArchAliases)
+    if (name == a.name) name = a.canonical;
+  for (const ArchEntry& entry : kArchitectures)
+    if (name == entry.name) return &entry;
+  return nullptr;
+}
+
+// Every name a file may carry for `entry`: its own, then its aliases.
+std::vector<std::string> names_of(const ArchEntry& entry) {
+  std::vector<std::string> names{entry.name};
+  for (const ArchAlias& a : kArchAliases)
+    if (std::string_view(a.canonical) == entry.name) names.emplace_back(a.name);
+  return names;
+}
+
 }  // namespace
+
+std::string canonical_architecture(std::string_view name) {
+  const ArchEntry* entry = find_architecture(name);
+  return entry ? entry->name : std::string(name);
+}
 
 int32_t find_added_token(const ModelFile& file, std::string_view content) {
   const std::string_view raw = file.blob("tokenizer.added");
@@ -534,22 +576,22 @@ int32_t find_added_token(const ModelFile& file, std::string_view content) {
 }
 
 std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::string* err) {
-  for (const ArchEntry& entry : kArchitectures) {
-    if (file.arch() != entry.name) continue;
+  if (const ArchEntry* entry = find_architecture(file.arch())) {
     std::vector<std::string> reads;
-    if (entry.reads) reads.emplace_back(entry.reads);
+    if (entry->reads) reads.emplace_back(entry->reads);
     if (!reads_required(file, reads, err)) return nullptr;
     try {
       if (std::string why = GgufMeta::rotated_basis(file.header()); !why.empty())
         return *err = "bad model file: " + why, nullptr;
-      return entry.open(file, o, err);
+      return entry->open(file, o, err);
     } catch (const std::exception& e) {
       *err = std::string("bad model file: ") + e.what();
       return nullptr;
     }
   }
   std::string known;
-  for (const ArchEntry& entry : kArchitectures) known += (known.empty() ? "" : ", ") + std::string(entry.name);
+  for (const ArchEntry& entry : kArchitectures)
+    for (const std::string& name : names_of(entry)) known += (known.empty() ? "" : ", ") + name;
   *err = "unsupported architecture '" + file.arch() + "' (this build knows " + known + ")";
   return nullptr;
 }
@@ -557,14 +599,16 @@ std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::s
 std::vector<std::string> architectures() {
   std::vector<std::string> names;
   for (const ArchEntry& entry : kArchitectures)
-    if (entry.gguf) names.emplace_back(entry.name);
+    if (entry.gguf)
+      for (std::string& name : names_of(entry)) names.push_back(std::move(name));
   return names;
 }
 
 std::vector<std::string> vision_architectures() {
   std::vector<std::string> names;
   for (const ArchEntry& entry : kArchitectures)
-    if (entry.vision) names.emplace_back(entry.name);
+    if (entry.vision)
+      for (std::string& name : names_of(entry)) names.push_back(std::move(name));
   return names;
 }
 
@@ -573,9 +617,8 @@ std::vector<std::string> vision_architectures() {
 namespace flyx::interfaces {
 
 const flyx_tensor_view* ple_table(const ModelFile& file) {
-  for (const auto& entry : models::kArchitectures)
-    if (entry.ple_table && file.arch() == entry.name) return file.tensor(entry.ple_table);
-  return nullptr;
+  const models::ArchEntry* entry = models::find_architecture(file.arch());
+  return entry && entry->ple_table ? file.tensor(entry->ple_table) : nullptr;
 }
 
 std::unique_ptr<Model> open_model(const ModelFile& file, const ModelOptions& o, std::string* err) {

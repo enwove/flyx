@@ -130,6 +130,8 @@ int main(int argc, char** argv) {
   test_attention(128, 64, 48, 8, 9, 700, true, 1e6);     // G = 6 at head dim 128, rows not a multiple of two
   test_attention(128, 64, 64, 8, 16, 300, true, 1e6);    // G = 8
   test_attention(256, 64, 32, 4, 3, 300, true, 1e6);     // G = 8 at head dim 256
+  // Qwen4's heads (16 over 2, 256 dims): a QSA prompt pass's dense rows on tensor cores, 1 to 16 of them
+  for (int rows : {1, 2, 3, 7, 15, 16}) test_attention(256, 64, 16, 2, rows, 2048, true, 1e7);
   // No q/k norms (Llama) in MiniCPM5-1B's layer: 16 query heads on 2 KV heads of 128, the whole head
   // rotated.  100 rows give a block three heads, which the barrier standing in for the norm's sum keeps apart.
   test_attention(128, 128, 16, 2, 16, 300, true, 5e6, 0, false);   // verify rows
@@ -148,6 +150,7 @@ int main(int argc, char** argv) {
   test_attention_fp8(128, 64, 48, 8, 9, 700, 1e6);   // G = 6 at head dim 128: the grouped kernel, 3 heads a block
   test_attention_fp8(128, 64, 16, 8, 37, 300, 1e6);  // G = 2 at head dim 128 (Qwen3-0.6B, 1.7B): a block a head
   test_attention_fp8(256, 64, 8, 4, 37, 300, 1e7);   // G = 2 at head dim 256: a block a head
+  test_attention_fp8(256, 64, 16, 2, 7, 2048, 1e7);  // Qwen4's heads, a few dense rows of a prompt pass
   test_attention_fp8(128, 128, 16, 2, 100, 50, 5e6, false);  // MiniCPM5-1B's layer, no q/k norms: a prefill chunk
   test_attention_fp8(128, 128, 16, 2, 1, 1000, 5e6, false);  // ... decode
   // A tree round of more than 16 rows: MiniCPM5-1B's layer, then about rows_attention_from (some rows on tensor
@@ -192,6 +195,10 @@ int main(int argc, char** argv) {
   test_lora_kernels();
   test_hc();
   test_sparse_index();
+  for (bool rotary : {false, true}) {
+    test_sparse_index_wide(false, rotary);
+    test_sparse_index_wide(true, rotary);
+  }
   test_ple();
   test_gdn(GdnDims{2,4,16,16,4,0,true}, 7, 1e-5);
   test_gdn(GdnDims{2, 4, 16, 16, 4}, 7, 1e-5);     // tiny model

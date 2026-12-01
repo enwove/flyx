@@ -262,6 +262,20 @@ def main(root: str) -> int:
         for var in sorted(v for v in env_rows if v.startswith("FLYX_") and v not in cleared):
             bad.append(f'CMakePresets.json: test preset test-base must clear `{var}` (docs/server.md lists it): "{var}": ""')
 
+    # Every FLYX_ERR_* return code in include/flyx/backend_abi.h documents the ABI version that introduced it.
+    abi_src = _read(os.path.join(root, "include/flyx/backend_abi.h"))
+    m_abi = re.search(r"#define\s+FLYX_BACKEND_ABI_VERSION\s+(\d+)u?\b", abi_src)
+    if not m_abi:
+        bad.append("include/flyx/backend_abi.h: failed to locate FLYX_BACKEND_ABI_VERSION")
+    else:
+        abi_ver = int(m_abi.group(1))
+        for name, code in re.findall(r"^#define\s+(FLYX_ERR_[A-Z0-9_]+)\s+\((-?\d+)\)", abi_src, re.M):
+            m_tag = re.search(rf"\b{re.escape(name)}\s*\(\s*{re.escape(code)}\s*,\s*ABI\s+(\d+)\s*\)", abi_src)
+            if not m_tag:
+                bad.append(f"include/flyx/backend_abi.h: {name} ({code}) must document its ABI version as `{name} ({code}, ABI <N>)`")
+            elif not (1 <= int(m_tag.group(1)) <= abi_ver):
+                bad.append(f"include/flyx/backend_abi.h: {name} ABI tag {m_tag.group(1)} exceeds FLYX_BACKEND_ABI_VERSION ({abi_ver})")
+
     for b in bad:
         print("FAIL", b)
     print("docs: " + ("ok" if not bad else f"{len(bad)} problems"))

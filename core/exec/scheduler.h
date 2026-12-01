@@ -99,6 +99,7 @@ class Job {
     plan::SessionPlan placement;
   };
   std::unique_ptr<Pending> pending_;  // tokenization and sizing survive a wait for bytes
+  std::string waits_for_;              // what it waits for, where it waits (start(); the scheduler's thread only)
   double arrived_at_ = 0, queued_at_ = 0;
   double ttft_ms_ = -1;              // set by the scheduler when it emits its first output
   mutable std::mutex mu_;
@@ -115,7 +116,7 @@ class Job {
 struct SchedulerOptions {
   // Cap on GPU sessions. With 0, try up to kDefaultSessions while keeping the resident part of AUTO's
   // exact prefix on GPU before its Strata switch.
-  static constexpr int kDefaultSessions = 8;
+  static constexpr int kDefaultSessions = flyx::kDefaultSessions;
   int max_sessions = 0;
   // Host memory for the checkpoints of conversations that gave their session to another (0: none).
   uint64_t host_cache_bytes = 8000000000ull;
@@ -171,11 +172,28 @@ class Scheduler {
   // What the scheduler is doing and has done, and the device's live figures
   // (*device_ok false when there are none: no model loaded, or a CPU backend).  Any thread.
   void telemetry(TelemetrySnapshot* out, flyx_device_stats* device, bool* device_ok) const;
+  // The loaded engine's per-request plans as /v1/telemetry reports them (Engine::plan_dynamic and the rest), copied
+  // under the engine's lock: the scheduler thread unloads (keep-alive) and reloads it meanwhile.  False while none is
+  // loaded.  Any thread.
+  struct PlanState {
+    bool dynamic = false;
+    std::string off;
+    uint64_t epoch = 0;
+    std::vector<Engine::PlanChange> changes;
+  };
+  bool plan_state(PlanState* out) const;
   int max_sessions() const {
     std::shared_lock<std::shared_mutex> lock(engine_mu_);
     return max_sessions_;
   }
   int queued() const;
+  // Empty while the device works.  Once a failed request found the device's context failed (Engine::device_failed),
+  // the message that request, every later one and /health answer with (503): nothing runs until flyx restarts.  Any
+  // thread.
+  std::string device_failure() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return device_failure_;
+  }
   // Ends every request, queued and running (each at its next round), and refuses new ones (503): the server is about
   // to serve another model, and this one's memory is wanted back.  Any thread.
   void close();
@@ -186,6 +204,7 @@ class Scheduler {
   struct Running;
   enum class Start { kRunning, kWaits, kPressure, kOver };
   void loop();
+  void reserve_session();  // load(): the first request's session, or its GPU memory, taken with the model
   // Starts the queued requests that can start (mu_ held; released while one is made ready).
   void admit(std::unique_lock<std::mutex>& lock);
   // Gives a job its session and makes it ready.  kWaits: that session is
@@ -242,6 +261,7 @@ class Scheduler {
   std::vector<const flyx_gen_params*> batch_gens_;
   bool admit_due_ = false;   // the queue or the sessions in use changed since admit() last looked
   bool closed_ = false;      // close(): no new requests
+  std::string device_failure_;  // device_failure(): refuses every request from then on
   double admitted_at_ = 0;
   bool stop_ = false;
   double last_active_ = 0;

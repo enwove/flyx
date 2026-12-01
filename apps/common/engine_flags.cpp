@@ -93,6 +93,13 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     const auto cap = whole_flag(a.c_str(), value(), 0, INT_MAX);
     if (a == "--gpu-experts") eo->gpu_experts = int(cap);
     else eo->gpu_layers = int(cap);
+  } else if (a == "--joint-fit" || a == "--plan-switch") {
+    const std::string v = value();
+    std::string canonical, err;
+    if (!interfaces::parse_engine_policy(a, v, nullptr, &canonical, &err))
+      std::fprintf(stderr, "error: %s\n", err.c_str()), std::exit(2);
+    if (a == "--joint-fit") eo->joint_fit = canonical;
+    else eo->plan_switch = canonical;
   } else if (a == "--backend-opt") {
     eo->backend_options += (eo->backend_options.empty() ? "" : ",") + value();
   } else if (a == "--backend") {
@@ -124,6 +131,13 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     eo->drafter = v;
   } else if (a == "--drafter-file") {
     eo->drafter_files.push_back(value());
+  } else if (a == "--shard" || a == "--ple-file") {
+    const std::string v = value();
+    for (size_t at = 0; at <= v.size();) {
+      const size_t comma = std::min(v.find(',', at), v.size());
+      if (comma > at) eo->shards.push_back(v.substr(at, comma - at));
+      at = comma + 1;
+    }
   } else if (a == "--lora") {
     eo->lora_file = value();
   } else if (a == "--mmproj") {
@@ -200,6 +214,8 @@ std::string engine_flags_help(int ctx) {
          "  --ple-hot-mb N       maximum RAM for cached n-gram rows, in MiB (default 64)\n"
          "  --gpu-layers N       keep N dense layers on GPU and stream later layers through VRAM\n"
          "  --gpu-experts N      keep up to N routed experts per layer on GPU (default: fit to VRAM)\n"
+         "  --joint-fit M        joint fit of expert residency and K/V at load: auto (default: off), on or off\n"
+         "  --plan-switch M      per-request residency and K/V placement switching: auto (default: on), on or off\n"
          "  --backend-opt K=V    a backend option (repeatable; also FLYX_BACKEND_OPTIONS=K=V,...)\n"
          "  --no-spec            plain decoding, ignore the drafter\n"
          "  --no-lookup          no rounds drafted from the text itself where it repeats\n"
@@ -218,6 +234,11 @@ std::string engine_flags_help(int ctx) {
          "                       file from python/convert --draft alone, its authors' directory, or its GGUF file),\n"
          "                       z-lab's DFlash, DeepSpec's DSpark, Tencent's DSpine or EAGLE-4 (its directory or\n"
          "                       .flyx file), for a model of either format\n"
+         "  --shard F[,F...]     more files of a GGUF model (repeatable; also --ple-file): one of its split's\n"
+         "                       files from another directory, or an extra shard such as llama.cpp's PLE-only\n"
+         "                       GGUF (--ple-only) beside its PLE-less one (--no-ple); an extra file of one tensor\n"
+         "                       replaces that tensor, a split holding only it may be absent (llama.cpp's --shard;\n"
+         "                       its --ple alias is --ple-file here: --ple is the table's placement)\n"
          "  --lora DIR|HF        a LoRA adapter as Hugging Face PEFT saves it (adapter_config.json and\n"
          "                       adapter_model.safetensors): its folder, or org/name[:FOLDER] on the Hub; run\n"
          "                       unmerged beside the model's linears\n"

@@ -47,7 +47,7 @@ class Session {
   const std::string& init_error() const { return init_error_; }
   const plan::SessionPlan& plan() const { return plan_; }
 
-  // ---- the same state in another layout (a request's plan, Engine::relayout_plan) ----------
+  // ---- the same state in another layout (a request's plan, Engine::plan_move) ----------------
   struct Relayout {
     bool moved = false;   // the session is on the new layout (false: still on its old one, or on none)
     uint64_t bytes = 0;   // the state's snapshot: these bytes went to host memory and came back
@@ -59,15 +59,16 @@ class Session {
   // are placed never changes their bits (snapshots load across placements, `to` keeping the caches' formats and the
   // AUTO switch), so what follows is the same as without the move.  The session's other checkpoints go (their slots
   // were the old sequence's).  Only between rounds with nothing in flight on the sequence.  next: the prompt about
-  // to run, whose token at the state's end is the snapshot's next input.  false with *err: `to` was refused (the
-  // session back on its old layout, its state there: out->moved false, seq() set) or the state was lost (at 0); seq()
-  // null where neither layout could be created again.
+  // to run, whose token at the state's end is the snapshot's next input.  false with *err: `to` was refused, or its
+  // sequence takes no snapshot of the state (the session back on its old layout, its state there: out->moved false,
+  // seq() set); seq() null where neither layout could be created again.
   bool relayout(const plan::SessionPlan& to, const std::vector<int32_t>& next, Relayout* out, std::string* err);
   // relayout in two halves, for a caller that changes what the device holds in between (Engine's request plans):
   // detach saves the state to host memory and releases the sequence and its leases (false: nothing changed, the
-  // session where it was); attach creates the sequence of `to` and loads the state (false with seq() set: the state
-  // lost, at 0).  Between them the session has no sequence.  attach refused (false, seq() null) leaves the state
-  // parked and the session's history as it was, for another layout; abandon gives them up where none can be made.
+  // session where it was); attach creates the sequence of `to` and loads the state.  Between them the session has no
+  // sequence.  attach refused (false, seq() null: `to` could not be created, or takes no snapshot of the state) leaves
+  // the state parked and the session's history as it was, for another layout; abandon gives them up where none can
+  // be made.
   struct Parked {
     static constexpr uint64_t kPiece = SnapshotStore::kPieceBytes;
     std::vector<HostBuffer> pieces;
@@ -126,6 +127,7 @@ class Session {
     store_ = store;
   }
   bool disk_cache() const { return store_ && store_->disk_enabled(); }
+  uint64_t snapshot_store_reserved() const { return store_ ? store_->reserved() : 0; }
   // Before the session goes to another conversation: its checkpoints worth
   // keeping, into `store` (the one kept through tool turns, and the newest),
   // those of its current tokens only.  Returns how many tokens the longest

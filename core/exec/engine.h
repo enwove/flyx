@@ -24,6 +24,7 @@
 #include "core/plan/request_plan.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
+#include "core/speculation/calibrate.h"
 #include "core/speculation/controller.h"
 #include "core/speculation/round_costs.h"
 #include "core/tokenizer/tokenizer.h"
@@ -48,6 +49,18 @@ inline constexpr int kElasticMinPrefill = 256;
 // A context memory cut to under this is called short where the load reports it (its log, the server's telemetry): a
 // coding agent's own instructions and tools take half of it or more before the first question.
 inline constexpr int kShortCtx = 32768;
+// Default server session cap when --sessions is unset (also SchedulerOptions::kDefaultSessions).  A fully resident
+// model keeps room for up to this many full-context sessions before spending remaining VRAM on wider prefill passes.
+inline constexpr int kDefaultSessions = 8;
+// Sessions kept by default when --sessions is unset on an offloaded model (before widening prefill passes or growing
+// resident experts for per-request plans): two active conversations fit while giving spare VRAM to prompt speed.
+inline constexpr int kOffloadDefaultSessions = 2;
+// Upper bound on automatic and widened prefill passes (same ceiling as auto_prefill_rows).
+inline constexpr int kAutoMaxPrefillRows = 4096;
+// Step divisor when a widened prefill pass is refused by the exact workspace/session bill: retry a quarter narrower
+// (rounded down to whole base passes, at least one base pass), so intermediate widths such as 3,072 are checked
+// before dropping to half.
+inline constexpr int kWidenBackoffDivisor = 4;
 
 struct EngineOptions {
   int max_ctx = 8192;
@@ -73,6 +86,10 @@ struct EngineOptions {
   // layer (unsloth ships Qwen3.8-27B's so: MTP/mtp-*.gguf), a block drafter's file (python/convert --draft
   // alone).  Empty: none.
   std::vector<std::string> drafter_files;
+  // More files of a GGUF model (--shard): one of its split's numbered files from another directory, or an extra shard,
+  // such as llama.cpp's PLE-only GGUF beside a PLE-less one (convert_hf_to_gguf.py --ple-only / --no-ple), whose
+  // table one file may serve to several quantizations of a model (ModelFile::open).  Empty: none.
+  std::vector<std::string> shards;
   // A LoRA adapter beside the model file, as Hugging Face PEFT saves it (a directory of adapter_config.json and
   // adapter_model.safetensors: core/modelfile/peft_dir.cpp), run unmerged on every pass.  Empty: none.
   std::string lora_file;
@@ -105,7 +122,7 @@ struct EngineOptions {
   // Where the K/V caches go: GPU memory first, then page-locked host memory the GPU reads over the
   // bus (the same bits; decoding past the GPU's part reads the rest over the bus every step).  kv_gpu: positions
   // kept on the GPU at most (-1: as many as fit).  kv_ram: bytes of host memory for the rest (-1: what the machine
-  // can spare, its available memory less plan::host_keep(): a sixteenth of all of it, at least 2 GiB; 0: none, and
+  // and its cgroup can pin less plan::host_keep(); 0: none, and
   // a context that does not fit the GPU shrinks as before).  kv_method: how attention reads the caches ("exact":
   // every position, every step; "strata[:BITS]": a low-bit copy, "auto[:BITS]": exact, then the copy).
   int kv_gpu = -1;
@@ -117,12 +134,18 @@ struct EngineOptions {
   // Host memory the process takes besides, which kv_ram's auto leaves aside.  (The server's store of parked
   // conversations, is not: it takes what the sessions' K/V leave, Scheduler.)
   uint64_t host_reserved = 0;
-  // Opt-in memory reserves in bytes (-1: automatic plan::device_reserve / plan::host_keep defaults; 0: let flyx use
-  // all free VRAM / available RAM on a dedicated machine or headless VM).
+  // Opt-in memory reserves in bytes (-1: automatic plan::device_reserve / measured plan::host_keep defaults; 0: let
+  // flyx use all free VRAM / pinnable RAM on a dedicated machine or headless VM).
   int64_t vram_reserve = -1;
   int64_t ram_reserve = -1;
   int gpu_experts = -1;  // resident routed experts per layer (-1: elastic placement)
   int gpu_layers = -1;   // resident target layers (-1: elastic placement)
+  // Whether an elastic load fits expert residency and session K/V together ("auto", "on", "off"; empty = "auto").
+  // "auto" and "off" keep the elastic fit's split (and AUTO's switch); "on" runs core/plan/joint_fit.h.
+  std::string joint_fit;
+  // Per-request expert residency and session-placement switching ("auto", "on", "off"; empty = "auto").
+  // "auto" and "on" switch at request boundaries where applicable; "off" keeps the load's plan throughout.
+  std::string plan_switch;
   // Drafts verified per round: -1 = chosen each round by the speculation
   // controller from the measured cost of each width and the acceptance seen
   // so far; >= 0 pins the width (tests, benchmarks; the drafter is still
@@ -195,9 +218,9 @@ bool recommended_drafters(const nlohmann::json& drafter, std::vector<std::string
 bool apply_recommended(const nlohmann::json& header, EngineOptions* o, std::vector<std::string>* later = nullptr);
 
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
-// stay loaded while *api is used.
+// stay loaded while *api is used.  *path (where given): the library's file ("" for a backend built in).
 bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, const flyx_backend_api** api,
-                  flyx_device_info* info, std::string* err);
+                  flyx_device_info* info, std::string* err, std::string* path = nullptr);
 // The device a model would run on, before one is named (flyx serve: which files fit).  The library stays loaded for
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
@@ -219,6 +242,16 @@ class Engine {
   // backend has none.  Any thread.
   bool device_stats(flyx_device_stats* out) const {
     return api_ && api_->device_stats && api_->device_stats(out) == 0;
+  }
+  // Whether the device's context failed (the backend answers FLYX_ERR_DEVICE from then on, memory() among its
+  // calls): nothing more runs until the process restarts; *why the backend's message, which names the first error.
+  // Asked after a request failed, never on the way of one that runs.
+  bool device_failed(std::string* why) const {
+    flyx_memory_info info{};
+    if (!api_ || !bm_ || !api_->memory || api_->memory(bm_, &info) != FLYX_ERR_DEVICE) return false;
+    const char* message = api_->last_error ? api_->last_error() : nullptr;
+    *why = message && *message ? message : "the GPU's context failed: restart flyx";
+    return true;
   }
   const interfaces::Model& model() const { return *model_; }
   // The drafters in use ("mtp+dflash2", "none"): the model's, but one whose rounds the backend runs at no width (DV on
@@ -305,7 +338,9 @@ class Engine {
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
   int prefill_end(int pos, int tokens, int next_cut) const;
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
+  int max_auto_prefill_rows() const;  // min(kAutoMaxPrefillRows, device_.max_prefill_rows) when backend caps rows
   int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left
+  static int auto_prefill_rows(uint64_t free_after_weights, int max_rows = kAutoMaxPrefillRows);  // same rule, capped
   const std::vector<int32_t>& eos() const { return eos_; }
   // A reply's limit where its request names none (EngineOptions::max_new_tokens, else the model file's); 0: none,
   // the context's end.
@@ -341,6 +376,14 @@ class Engine {
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
+  plan::HostKeepProfile host_keep_profile() const {
+    std::lock_guard<std::mutex> lock(host_keep_mu_);
+    return host_keep_profile_;
+  }
+  const std::string& host_keep_key() const { return host_keep_key_; }
+  std::optional<os::HostMemory> begin_host_keep_measure(const plan::SessionPlan& plan);
+  void observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before);
+  void observe_first_request(uint64_t snapshot_reserved = 0);
   std::string memory_report() const;
   PlanShadow* plan_shadow() const { return plan_shadow_.get(); }
 
@@ -384,7 +427,6 @@ class Engine {
     bool gate4 = false;        // every plan gives the same tokens (mapped experts), drafted or not
     uint64_t link_bytes = 0;   // the switch's: expert pages and the session's state, out and back
     uint64_t state_bytes = 0;  // of them, the session's state once (the host memory its snapshot takes meanwhile)
-    uint32_t expert_pages = 0; // pages whose backing moves (2 MiB each on the CUDA backend)
     int graph_rebuilds = 0;    // the session's round graphs captured again (a new sequence)
     double request_ms = 0;     // the request's predicted link time on it
     double switch_ms = 0;      // the switch's predicted time
@@ -394,10 +436,17 @@ class Engine {
   };
   bool plan_dynamic() const { return dyn_.on; }
   const std::string& plan_dynamic_off() const { return dyn_.off_why; }
+  double link_bytes_per_ms() const { return link_bytes_per_ms_; }
   uint64_t plan_epoch() const;
   std::vector<PlanChange> plan_changes() const;  // the recent ones, oldest first
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
   PlanEstimate plan_estimate(const PlanQuery& q, const plan::SessionPlan& session) const;
+  // Whether a request plan of `experts` a layer fits the device for `session` (holding its lease) beside the
+  // full-context sessions the load planned: the test a plan_estimate candidate takes.
+  bool plan_fits(const plan::SessionPlan& session, int experts) const;
+  // Whether a request plan of `to` (a split and the session's placement there) is one a move was undone for, with the
+  // engine and `session` where they were then (plan_estimate passes it over, at the split it is at as at any other).
+  bool plan_refused(const plan::SessionPlan& session, const plan::PlanPoint& to) const;
   // At a request's boundary (Generation::start, after its prefix is reused and before its first pass, while it is the
   // only generation): the plan for it, moved to where it pays.  True where the session's state moved (to prepare it
   // again); *note says what was decided.
@@ -425,6 +474,16 @@ class Engine {
     int experts = -1;          // resident experts a layer now
     int load_experts = -1;     // ... at load
     int high = 0;              // the most a split may take (the estimate's whole fit)
+    // The full-context sessions the load planned (--sessions N, else 2, at most as many as its room held) and the
+    // device room they take at the load's placement: a plan that takes room leaves them theirs (plan_candidate).
+    int planned = 2;
+    uint64_t planned_room = 0;
+    // At load: the weights memory() reported, the weights' lease, the sessions' room and the K/V's host budget.  A
+    // residency change sets the lease, the room and the host budget from these and the weights the device holds then
+    // (plan_follow_weights), never step by step: a step refused or undone left them apart from what the device held
+    // (an undone grow, its lease refused, left the lease the whole grow short; the host budget, raised by nothing past
+    // the load's and lowered in full, lost every undone grow for good).
+    uint64_t weights_at_load = 0, lease_at_load = 0, room_at_load = 0, host_at_load = 0;
     flyx_open_options open{};  // the load's open options, for estimates at other splits
     std::string open_text;     // their backend options
     uint64_t estimate_free = 0, estimate_total = 0;
@@ -432,6 +491,13 @@ class Engine {
     plan::SwitchPolicy policy;
     std::deque<plan::RequestSpan> recent;  // newest first
     std::deque<plan::RoundSample> rounds;  // the recent requests' decode, newest first (plan::fit_rounds)
+    // The recent moves' measurements the price follows (link.switch_scale, link.relayout_ms and
+    // link.state_bytes_per_ms, their lower medians): each page move's residency time over its pages' price (the seed's
+    // own, 1, first), each move's time beside its residency and state (the first move's apart: it may carry a first
+    // capture, counted only until another), and each move's state transfer rate (bytes each way per ms, seeded from
+    // load calibration when available).
+    std::deque<double> scale_samples{1.0}, relayout_samples, state_rate_samples;
+    double first_relayout_ms = -1;
     double output_ewma = 0;    // a reply's tokens (0: none seen)
     double tokens_per_round = 1;
     double rows = 1;           // a decode round's rows (1 + drafts verified)
@@ -440,11 +506,28 @@ class Engine {
     int since_switch = 1 << 20;  // requests since the last switch
     uint64_t boundary = 0, epoch_boundary = 0;  // request boundaries so far, and the one the epoch last moved at
     int last_direction = 0;      // the last switch's: +1 towards more experts, -1 fewer
+    // Moves undone (plan_move): the split and placement they went for (the estimate's), and where the engine and the
+    // session were then (their split and placement, the device memory free).  A plan does not choose one again while
+    // those are the same (plan_estimate): it would cost the move both ways again for nothing.
+    struct Refused {
+      int experts = -1, to_positions = 0, to_hosted = 0;
+      int from_experts = -1, positions = 0, hosted = 0;
+      uint64_t available = 0;
+    };
+    std::deque<Refused> refused;  // newest first, a few
   };
   // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
   std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
+  // The weights' lease, the sessions' room and the K/V's host budget where the device holds `weights` (memory()), from
+  // the load's: the lease records what the device holds even past the budget (false, *why: the budget did not hold
+  // it); the host budget gives the pinned pages the experts left on the host theirs, never more than the load's.
+  bool plan_follow_weights(uint64_t weights, std::string* why);
+  // Per-request plans off from now on (the backend's residency stopped moving: set_expert_residency's 2).
+  void plans_off(const char* why);
+  // `target` is not chosen again from where the engine is (`from_experts`) and `session` is (plan_refused).
+  void plan_remember_refused(const PlanEstimate& target, int from_experts, const plan::SessionPlan& session);
   void setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                           const flyx_open_options& open, const std::string& open_text);
+                           const flyx_open_options& open, const std::string& open_text, int session_limit);
   // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the
   // session's plan there; false where none fits.
   // own_held: the session's leases are still held (its own room counts as free for it).
@@ -458,7 +541,11 @@ class Engine {
 
   // load()'s body; joint_lowered_: the joint fit kept fewer experts than the weights' fit (a retry without it follows
   // where such a load fails).
-  bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit);
+  bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
+                 bool warn_deprecated = true);
+  // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
+  // plans' seed of a move's state (setup_request_plans).
+  spec::ScratchTimes calib_times_;
   bool joint_lowered_ = false;
   bool load_backend(std::string* err);
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
@@ -476,7 +563,23 @@ class Engine {
   // plans freed to be lowered again; false when nothing is left to give.
   bool give_back();
   bool plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx, std::string* err);
-  bool widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows);
+  // What widen_prefill prices passes the ladder shortened by, where they would take room the session's placement
+  // holds: the model's shape (plan::request_cost), the split's resident experts a layer, the bytes every prefill pass
+  // streams over the link whole (the dense layers left in host memory) and the rows the passes had before the cut.
+  struct PassPrice {
+    plan::JointShape shape;
+    int experts = 0;
+    double streamed_bytes = 0;
+    int rows = 0;
+    plan::LinkModel link;
+  };
+  bool widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& retry_rows, int most_rows,
+                     const PassPrice* restore = nullptr);
+  // What this load's attempts saw passes of so many rows take: the shared workspace (memory(), once their plans were
+  // lowered) and a whole session at the load's context beside them (account()'s), the least seen for each (a plan
+  // lowered after a wider one in the same open reports the wider's buffers).  widen_prefill prices wider passes by
+  // them rather than by scaling the workspace it has.
+  std::map<int, uint64_t> workspace_at_, whole_session_at_;
   void log_memory_plan(int asked_ctx) const;
   // FLYX_KV_AUTO's measured switch (prepare_strata_advice): the rounds as the load timed them; `dir` keeps the
   // record directory's name alive for the call.
@@ -511,6 +614,12 @@ class Engine {
   mutable std::atomic<uint64_t> generation_epoch_{0};
   int round_ms_at_ = 0, round_ms_again_at_ = 0;
   uint64_t files_id_ = 0;  // the model's files by name, size and time (flyx_strata_request::plan_id)
+  std::string backend_build_;  // the backend library's file by path, size and time ("built in": none)
+  // Measures H2D pinned staging rate (ABI 65 link_rate) once per load when the load actually moves weights or K/V over
+  // the host-device link; skipped on fully resident loads.
+  void measure_link_rate();
+  double link_bytes_per_ms_ = 0;  // measured H2D pinned staging rate (ABI 65 link_rate; 0 = fallback)
+  bool link_rate_probed_ = false;
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)
@@ -528,6 +637,17 @@ class Engine {
   std::mutex session_mu_;
   std::atomic<uint64_t> host_mapped_{0};
   std::unique_ptr<PlanShadow> plan_shadow_;
+  mutable std::mutex host_keep_mu_;
+  plan::HostKeepProfile host_keep_profile_;
+  std::string host_keep_dir_, host_keep_key_;
+  bool host_keep_cache_on_ = false;
+  bool host_keep_cold_ = false;
+  bool host_keep_session_pending_ = false;
+  os::HostMemory host_keep_before_alloc_;
+  uint64_t host_keep_alloc_extra_ = 0, host_keep_alloc_ppm_ = 0;
+  uint64_t host_keep_planned_host_ = 0, host_keep_planned_mapped_ = 0;
+  uint64_t host_keep_max_extra_ = 0;
+  std::atomic<bool> host_keep_measured_{false};
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).

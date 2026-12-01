@@ -9,6 +9,7 @@
 #include <exception>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include "backends/common/snapshot_format.h"
 #include "backends/cuda/backend.h"
@@ -37,12 +38,11 @@ void copy_ring(flyx_seq* s, bool drain = true) { copy_ring(s, s->st, drain); }
 
 template <class Fn>
 int guarded(Fn&& fn) {
+  if (device_lost()) return fail_device_lost();  // its context failed: nothing more runs on the device
   try {
     return fn();
-  } catch (const OutOfDeviceMemory& e) {
-    return fail_oom(e.what());
   } catch (const std::exception& e) {
-    return fail(e.what());
+    return fail_exception(e);
   }
 }
 
@@ -300,6 +300,7 @@ void reset_state(flyx_seq* s, int anchor) {
   set_params(s, 0, anchor, 0);
   s->want_snap = -1;
   s->ple_failed.store(false, std::memory_order_release);
+  s->unread_dropped = false;
 }
 
 namespace {
@@ -418,11 +419,21 @@ void check_ple_io(flyx_seq* s) {
   if (drain_failed_ple(s, sync_stream)) throw std::runtime_error("PLE packed row read failed");
 }
 
+// recover (rewind, restore, a whole snapshot's load): what a failed call left behind is dropped.  Rounds no one read
+// are waited for, so that an error of the device's that ended them is this call's error (sync_stream throws it, and
+// fail_exception tells a failed context), then dropped; the state is then unknown past the host's position
+// (state_unknown), which the caller recovers from.
 void check_idle(flyx_seq* s, bool recover = false) {
   if (recover && !s->pending.empty() && !s->ple_stages.empty())
     sync_stream(s);  // the callback may not have reported its failure yet
   if (recover) drain_failed_ple(s, sync_stream);
   else check_ple_io(s);
+  if (recover && !s->pending.empty()) {
+    sync_stream(s);
+    s->pending.clear();
+    s->read_no = s->seq_no;
+    s->unread_dropped = true;
+  }
   if (!s->pending.empty()) throw std::runtime_error("rounds still in flight");
   sync_stream(s);
   if (!recover) check_ple_io(s);
@@ -585,12 +596,17 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       check_ple_io(s);
     }
     CK(cudaGetLastError());
-    // The prompt's end may move expert pages, which takes the page lock alone (ExpertAddressSpace::finish_prompt).
+    // The prompt's end ranks the experts, which takes the page lock alone (ExpertAddressSpace::finish_prompt).
     if (sample_last && m->offload) {
       lock.unlock();
       if (reads.owns_lock()) reads.unlock();
       if (s->bus_bill) s->bus_bill->mark(s);
-      m->offload->finish_prompt(s->st);
+      // The tokens the request may still decode after this one: an upper bound on what a page moved now serves; a
+      // limit at the context's end is the one a request naming none gets (-1), while context_room still caps decode
+      // rows when the prompt already approaches max_ctx.
+      const int context_room = std::max(0, s->max_ctx - s->position);
+      const int decode_limit = sample->limit >= s->max_ctx ? -1 : std::max(0, sample->limit - s->position);
+      m->offload->finish_prompt(s->st, decode_limit, context_room);
       if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
     }
     return 0;
@@ -632,9 +648,10 @@ int request_boundary(flyx_seq* s, int32_t begin) {
 }
 
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out) {
-  if (!m || !out || experts_per_layer < 0) return fail("set_expert_residency: a null model or result, or a negative count");
+  if (!m || !out || experts_per_layer < -1)
+    return fail("set_expert_residency: a null model or result, or a count below -1 (the query)");
   *out = {};
-  if (!m->offload) return 1;
+  if (!m->offload) return 2;  // every expert resident: nothing mapped to move
   return guarded([&] { return m->offload->set_expert_residency(m, experts_per_layer, out); });
 }
 
@@ -1720,6 +1737,7 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
     Captured c;
     GraphSize size{};
     if (!capture_adaptive_graph(p, s, r, &c.graph, &size)) return {};
+    load_graph_kernels(c.graph);
     say_graph(s->m, "counted adaptive round", p->width + 1, r.key.second, size);
     return size;
   }
@@ -1734,6 +1752,7 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
       continue;
     }
     if (!ok) return {};
+    load_graph_kernels(c.graph);  // its kernels' modules load with the model, not in the first request's rounds
     say_graph(s->m, "counted round", p->width + 1, r.key.second, size);
     return size;
   }
@@ -1771,7 +1790,12 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
-    if (s->m->offload) s->m->offload->take_cold_error(s);
+    if (s->m->offload) {
+      s->m->offload->take_cold_error(s);
+      // A prompt end's expert moves, after its first token went out and before the rounds they pay for (no page lock
+      // held yet: they take it alone).
+      s->m->offload->start_rounds(s->st);
+    }
     auto reads = s->m->offload ? s->m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     // Hold prefill_mu across submission when sharing the VMM prefill slab so another session cannot evict
     // prefill_owner before this round's work is queued on s->st (lock order: prefill_mu before batch->mu).
@@ -1997,8 +2021,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
     return validate_round(plans[i], seqs[i], gens[i]);
   };
-  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies.
-  if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0)
+  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
+  // run_batch's row-by-row blocks have no QSA indexer, MoE or PLE: such models' rounds run one after the other.
+  if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
+      m->need.moe_experts > 0 || m->need.ple_embed > 0)
     return launch_serial_batch(n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i]); });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
@@ -2277,7 +2303,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
   if (!s) return no_sequence("rewind");
   return guarded([&] {
     check_idle(s, true);
-    if (s->ple_failed.load(std::memory_order_acquire)) {
+    if (s->state_unknown()) {
       for (auto& ck : s->ckp) ck.valid = false;
       reset_state(s, anchor);
       return int(pos == 0);
@@ -2379,11 +2405,11 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
   if (!s->dring.kept(c)) return fail("restore: the drafter's window of that checkpoint is no longer in its ring");
   return guarded([&] {
     check_idle(s, true);
-    const bool failed = s->ple_failed.load(std::memory_order_acquire);
+    const bool failed = s->state_unknown();
     // Older exact K/V positions survive failed appends. An unread round can wrap a drafter window
     // before its overwrite reaches host bookkeeping, so that layout requires a full snapshot or reset.
     if (failed && (s->dring.slots() || s->ckp[c].pos > s->position))
-      return fail("PLE recovery requires a full snapshot or rewind to zero");
+      return fail("restore after a failed call: a whole snapshot or a rewind to zero recovers its state");
     copy_checkpoint_state(s, c, flyx_round_slot(s->round), s->ckp[c].pos, false);
     for (auto& mt : s->meta) mt = {};
     s->rope_delta = s->ckp[c].rope_delta;
@@ -2399,6 +2425,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
       for (auto& ck : s->ckp)
         if (ck.pos > s->position) ck.valid = false;
       s->ple_failed.store(false, std::memory_order_release);
+      s->unread_dropped = false;
     }
     return s->position;
   });
@@ -2673,7 +2700,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     set_params(s, h.pos, anchor, s->round);
     s->dring.loaded(h.pos);
     sync_stream(s);  // the bytes are the caller's
-    if (s->ple_failed.exchange(false)) {
+    if (s->ple_failed.exchange(false) || std::exchange(s->unread_dropped, false)) {
       for (auto& ck : s->ckp) ck.valid = false;
     }
     return s->position;

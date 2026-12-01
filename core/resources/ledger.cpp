@@ -70,26 +70,31 @@ Lease ResourceLedger::reserve(const std::string& category, const std::string& ow
   return l;
 }
 
-bool ResourceLedger::resize(Lease* lease, uint64_t bytes, std::string* why) {
+bool ResourceLedger::resize(Lease* lease, uint64_t bytes, std::string* why, bool past_budget) {
   if (!lease || lease->ledger_ != this) {
     if (why) *why = "not a lease of this ledger";
     return false;
   }
   std::lock_guard<std::mutex> lock(mu_);
-  uint64_t& held = held_[lease->key_];
+  bool held_in_budget = true;
   if (bytes > lease->bytes_) {
     const uint64_t more = bytes - lease->bytes_, u = used_locked();
-    if (more > UINT64_MAX - u || (budget_ && (more > budget_ || u > budget_ - more))) {
-      if (why) *why = lease->key_ + " needs " + gb(more) + " more, " + gb(budget_ > u ? budget_ - u : 0) + " left";
+    if (more > UINT64_MAX - u) {
+      if (why) *why = lease->key_ + " needs " + gb(more) + " more, past any count";
       return false;
     }
-    held += more;
-  } else {
-    held -= std::min(held, lease->bytes_ - bytes);
+    if (budget_ && (more > budget_ || u > budget_ - more)) {
+      if (why) *why = lease->key_ + " needs " + gb(more) + " more, " + gb(budget_ > u ? budget_ - u : 0) + " left";
+      if (!past_budget) return false;
+      held_in_budget = false;
+    }
+    held_[lease->key_] += more;
+  } else if (const auto it = held_.find(lease->key_); it != held_.end()) {
+    it->second -= std::min(it->second, lease->bytes_ - bytes);
+    if (it->second == 0) held_.erase(it);
   }
-  if (held == 0) held_.erase(lease->key_);
   lease->bytes_ = bytes;
-  return true;
+  return held_in_budget;
 }
 
 void ResourceLedger::give_back(const std::string& key, uint64_t bytes) {

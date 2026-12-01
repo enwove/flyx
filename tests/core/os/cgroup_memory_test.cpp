@@ -72,6 +72,22 @@ int main() {
     const auto m = fs.of("0::/a/b\n");
     check(m.limit == 8 * GiB && m.available == 4 * GiB, "v2 nested: least headroom and least limit apart");
   }
+  {  // memory.high below memory.max (systemd's MemoryHigh=): the kernel throttles past it, so it is the limit; with
+     // memory.max "max", memory.high alone; "max" in memory.high: memory.max alone.
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(32 * GiB);
+    fs.f["/sys/fs/cgroup/memory.high"] = std::to_string(28 * GiB);
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(10 * GiB);
+    auto m = fs.of("0::/\n");
+    check(m.limit == 28 * GiB && m.available == 18 * GiB, "v2: memory.high under memory.max is the limit");
+    fs.f["/sys/fs/cgroup/memory.max"] = "max\n";
+    m = fs.of("0::/\n");
+    check(m.limit == 28 * GiB && m.available == 18 * GiB, "v2: memory.high alone, memory.max unlimited");
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(32 * GiB);
+    fs.f["/sys/fs/cgroup/memory.high"] = "max\n";
+    m = fs.of("0::/\n");
+    check(m.limit == 32 * GiB && m.available == 22 * GiB, "v2: memory.high max, memory.max the limit");
+  }
   {  // Held past the limit (pages the kernel has yet to reclaim): no headroom, not a wrapped number.
     Files fs;
     fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(4 * GiB);
@@ -101,7 +117,105 @@ int main() {
     fs.f["/sys/fs/cgroup/memory/memory.limit_in_bytes"] = "9223372036854771712\n";
     fs.f["/sys/fs/cgroup/memory/memory.usage_in_bytes"] = std::to_string(GiB);
     const auto m = fs.of("5:memory:/\n");
-    check(m.limit == UINT64_MAX && m.available == UINT64_MAX, "v1 unlimited: no limit");
+    check(m.limit == UINT64_MAX && m.available == UINT64_MAX && !m.v2, "v1 unlimited: no limit");
+  }
+  {  // v2 with kernel-charged pinned memory and swap disabled (Linux >= 7.0 container).
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(30 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/memory.swap.max"] = "0\n";
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(24 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/memory.stat"] =
+        "anon " + std::to_string(800 * MiB) + "\nshmem " + std::to_string(500 * MiB) + "\nkernel " +
+        std::to_string(6 * GiB) + "\nfile_mapped " + std::to_string(17 * GiB) + "\nactive_file " +
+        std::to_string(1 * GiB) + "\ninactive_file " + std::to_string(15 * GiB) + "\n";
+    const auto m = fs.of("0::/\n");
+    check(m.v2 && m.limited(), "v2 kernel-charged container detected");
+    check(m.current == 24 * GiB && m.anon == 800 * MiB && m.shmem == 500 * MiB && m.kernel == 6 * GiB &&
+              m.file_mapped == 17 * GiB && m.active_file == GiB && m.inactive_file == 15 * GiB,
+          "v2 memory.stat fields parsed");
+    check(m.held() == 8 * GiB && m.available == 22 * GiB, "v2 held() and available match");
+    check(m.swap_limit == 0, "v2 memory.swap.max=0 parsed");
+  }
+  {  // v2 unlimited: limit and available stay UINT64_MAX, while v2 counters are still readable.
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = "max\n";
+    fs.f["/sys/fs/cgroup/memory.swap.max"] = "max\n";
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(12 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/memory.stat"] =
+        "anon " + std::to_string(2 * GiB) + "\nkernel " + std::to_string(5 * GiB) + "\nactive_file " +
+        std::to_string(3 * GiB) + "\ninactive_file " + std::to_string(2 * GiB) + "\n";
+    const auto m = fs.of("0::/\n");
+    check(m.v2 && !m.limited() && m.limit == UINT64_MAX && m.available == UINT64_MAX,
+          "v2 unlimited keeps UINT64_MAX limit/available");
+    check(m.kernel == 5 * GiB && m.held() == 7 * GiB && m.swap_limit == UINT64_MAX,
+          "v2 unlimited still exposes kernel/held/swap_limit");
+  }
+  {  // Nested v2: counters come from the level with the least headroom; swap_limit is the tightest;
+     // non_file_available is computed per level (never mixing child limit with parent current).
+    Files fs;
+    fs.f["/sys/fs/cgroup/a/b/memory.max"] = std::to_string(16 * GiB);
+    fs.f["/sys/fs/cgroup/a/b/memory.swap.max"] = "max\n";
+    fs.f["/sys/fs/cgroup/a/b/memory.current"] = std::to_string(2 * GiB);
+    fs.f["/sys/fs/cgroup/a/b/memory.stat"] = "kernel " + std::to_string(1 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/a/memory.max"] = std::to_string(64 * GiB);
+    fs.f["/sys/fs/cgroup/a/memory.swap.max"] = "0\n";
+    fs.f["/sys/fs/cgroup/a/memory.current"] = std::to_string(60 * GiB);
+    fs.f["/sys/fs/cgroup/a/memory.stat"] = "kernel " + std::to_string(12 * GiB) + "\n";
+    const auto m = fs.of("0::/a/b\n");
+    check(m.v2 && m.limit == 16 * GiB && m.available == 4 * GiB && m.non_file_available == 4 * GiB &&
+              m.kernel == 12 * GiB && m.swap_limit == 0,
+          "nested v2 picks counters from tightest-headroom cgroup, tightest swap_limit, and per-level non_file_available");
+  }
+  {  // Nested v2 where anon + shmem + kernel exceeds held at a level: non_file_available reflects the tighter per-level cap.
+    Files fs;
+    fs.f["/sys/fs/cgroup/a/b/memory.max"] = std::to_string(16 * GiB);
+    fs.f["/sys/fs/cgroup/a/b/memory.current"] = std::to_string(6 * GiB);
+    fs.f["/sys/fs/cgroup/a/b/memory.stat"] =
+        "anon " + std::to_string(4 * GiB) + "\nkernel " + std::to_string(4 * GiB) + "\ninactive_file " +
+        std::to_string(2 * GiB) + "\n";  // held=4G (avail=12G), anon+kernel=8G (non_file_avail=8G)
+    fs.f["/sys/fs/cgroup/a/memory.max"] = std::to_string(64 * GiB);
+    fs.f["/sys/fs/cgroup/a/memory.current"] = std::to_string(54 * GiB);
+    fs.f["/sys/fs/cgroup/a/memory.stat"] =
+        "anon " + std::to_string(10 * GiB) + "\nkernel " + std::to_string(10 * GiB) + "\ninactive_file " +
+        std::to_string(4 * GiB) + "\n";  // held=50G (avail=14G), non_file_avail=14G
+    const auto m = fs.of("0::/a/b\n");
+    check(m.v2 && m.limit == 16 * GiB && m.available == 12 * GiB && m.non_file_available == 8 * GiB,
+          "nested v2 per-level non_file_available tightens when anon+shmem+kernel > held");
+  }
+  {  // Linux /proc/zoneinfo parser: sum_zones(high - low) * page_size, ignoring per-CPU pagesets' "high:" lines.
+    const std::string zi =
+        "Node 0, zone      DMA\n"
+        "  pages free     3976\n"
+        "        boost    0\n"
+        "        min      0\n"
+        "        low      0\n"
+        "        high     0\n"
+        "        spanned  4095\n"
+        "  pagesets\n"
+        "    cpu: 0\n"
+        "              count: 0\n"
+        "              high:  378\n"
+        "              batch: 63\n"
+        "Node 0, zone    DMA32\n"
+        "  pages free     451234\n"
+        "        min      1000\n"
+        "        low      2000\n"
+        "        high     3000\n"
+        "        spanned  1044480\n"
+        "  pagesets\n"
+        "    cpu: 0\n"
+        "              high:  99999\n"
+        "Node 0, zone   Normal\n"
+        "  pages free     2000000\n"
+        "        min      16384\n"
+        "        low      32768\n"
+        "        high     49152\n"
+        "        spanned  8388608\n";
+    const uint64_t headroom = os::zoneinfo_watermark_headroom(zi, 4096);
+    check(headroom == (1000ull + 16384ull) * 4096ull,
+          "zoneinfo_watermark_headroom sums (high - low) * page_size and ignores pagesets high:");
+    check(os::zoneinfo_watermark_headroom("", 4096) == 0 && os::zoneinfo_watermark_headroom(zi, 0) == 0,
+          "zoneinfo_watermark_headroom handles empty text and 0 page_size");
   }
   return flyx::test::finish("cgroup_memory_test");
 }

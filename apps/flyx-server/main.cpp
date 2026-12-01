@@ -324,9 +324,13 @@ bool dashboard_file(const std::string& dir, const std::string& path, std::string
 void add_base_routes(httplib::Server& http, ModelHost& models, const std::string& dashboard_dir) {
   http.Get("/health", [&models](const httplib::Request&, httplib::Response& res) {
     const ModelHost::Served m = models.served();
-    send_json(res, 200, {{"status", "ok"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
-                         {"queued", m.sched ? m.sched->queued() : 0}, {"loaded", m.sched && m.sched->is_loaded()},
-                         {"load", models.status().value("state", "none")}});
+    // A device whose context failed serves nothing more (Scheduler::device_failure): unhealthy until flyx restarts.
+    const std::string failure = m.sched ? m.sched->device_failure() : std::string();
+    ojson body{{"status", failure.empty() ? "ok" : "error"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
+               {"queued", m.sched ? m.sched->queued() : 0}, {"loaded", m.sched && m.sched->is_loaded()},
+               {"load", models.status().value("state", "none")}};
+    if (!failure.empty()) body["error"] = failure;
+    send_json(res, failure.empty() ? 200 : 503, body);
   });
   // no-cache: the browser asks again each time, so a new build (or a file edited under --dashboard-dir) is what loads.
   auto file = [dashboard_dir](const std::string& path, httplib::Response& res) {
@@ -505,6 +509,7 @@ int run(int argc, char** argv) {
   start_from.drafter_files.clear();  // the command line's model's own: a model named on the page names its drafters
   start_from.mmproj_file.clear();    // likewise: a model named on the page names its own vision projector
   start_from.lora_file.clear();     // and the command line's LoRA adapter is its model's, not another's
+  start_from.shards.clear();        // as are its files given beside it (--shard)
   Server srv{&models, cfg, start_from, os::unix_seconds(), {}};
   srv.listener = make_listen_config(bound_host, port, args.host ? std::string_view(*args.host) : std::string_view{});
   RequestLog requests(args.request_log);
@@ -525,6 +530,7 @@ int run(int argc, char** argv) {
     EngineOptions init_eo = start_from;
     init_eo.mmproj_file = eo.vision ? eo.mmproj_file : "";
     init_eo.lora_file = eo.lora_file;  // the command line's adapter is this model's
+    init_eo.shards = eo.shards;        // and its files given beside it
     std::string init_dh = flyx::interfaces::backend_opt_get(init_eo.backend_options, "draft_head");
     if (init_dh != "full") init_dh.clear();
     std::string init_dw;

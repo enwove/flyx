@@ -10,7 +10,7 @@ namespace flyx::plan {
 
 void joint_lengths(int ctx, int lengths[3]) {
   const int c = std::max(1, ctx);
-  lengths[0] = std::min(c, 4096);
+  lengths[0] = std::min(c, kJointMinContext);
   lengths[1] = std::max(lengths[0], c / 2);
   lengths[2] = c;
 }

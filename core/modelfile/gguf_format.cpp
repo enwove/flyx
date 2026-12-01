@@ -17,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -707,14 +708,201 @@ bool read_gguf(const uint8_t* data, size_t size, const std::string& path, ModelF
   }
 }
 
+namespace {
+
+// A path's file name, as the file system compares names (Windows': without case).
+std::string file_name_of(const std::string& path) {
+  const size_t slash = path.find_last_of("/\\");
+  std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+#ifdef _WIN32
+  for (char& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+#endif
+  return name;
+}
+
+// Opens `path` when the policy allows it; false with *why where it cannot be opened.
+bool map_file(const std::string& path, const PathAllowFn& allow_path, const std::string& what,
+              std::unique_ptr<os::MappedFile>* out, std::string* why) {
+  if (allow_path && !allow_path(path)) invalid(what + " is not allowed by remote path policy (" + path + ")");
+  auto m = std::make_unique<os::MappedFile>();
+  if (!m->open(path, why)) return false;
+  *out = std::move(m);
+  return true;
+}
+
+// Adds a file's tensors to the model's.  A tensor of a name the model has already is refused, but one of the first
+// `replaceable` (the numbered files') takes the place of `from`'s where `replaces` (an extra shard of one tensor, as
+// llama.cpp lets its PLE-only file replace the model's table and nothing another extra file holds).  The number of
+// tensors that were new.
+int merge_tensors(ModelFile::Contents* into, ModelFile::Contents&& from, bool replaces, size_t replaceable,
+                  const std::string& file) {
+  int added = 0;
+  for (size_t i = 0; i < from.names.size(); ++i) {
+    const auto it = into->index.find(from.names[i]);
+    if (it != into->index.end()) {
+      if (!replaces || it->second >= replaceable)
+        invalid("tensor " + from.names[i] + " is in " + file + " and in another file of the model");
+      into->tensors[it->second] = from.tensors[i];
+      continue;
+    }
+    into->index[from.names[i]] = into->tensors.size();
+    into->names.push_back(std::move(from.names[i]));
+    into->tensors.push_back(from.tensors[i]);
+    ++added;
+  }
+  return added;
+}
+
+// The model's GGUF in more than one file: a split's numbered files, and the files given beside it (readers.h).
+void read_gguf_files(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string& path,
+                     ShardHeader&& initial, int split_count, ModelFile::Contents* out, bool need_tokenizer,
+                     const PathAllowFn& allow_path, const std::vector<std::string>& shards) {
+  const int count = std::max(1, split_count);
+  const int initial_no =
+      initial.meta.contains("split.no") ? int(integer(initial.meta.at("split.no"), "split.no", 0, count - 1)) : 0;
+  // The numbered files' paths, and the files given beyond them.
+  std::vector<std::string> numbered(static_cast<size_t>(count));
+  std::vector<std::string> extra_paths;
+  SplitPath sp;
+  if (count == 1) {
+    numbered[0] = path;
+    extra_paths = shards;
+  } else if (parse_split_suffix(path, &sp)) {
+    if (sp.count != count)
+      invalid("split GGUF file name says " + std::to_string(sp.count) + " parts, header says " + std::to_string(count));
+    if (sp.part != initial_no + 1)
+      invalid("split GGUF file name says part " + std::to_string(sp.part) + ", header says " +
+              std::to_string(initial_no + 1));
+    for (int i = 0; i < count; ++i) numbered[size_t(i)] = i == initial_no ? path : shard_path(sp, i);
+    for (const std::string& s : shards) {  // one of the split's files given from another directory: it is that file
+      const auto it = std::find_if(numbered.begin(), numbered.end(),
+                                   [&](const std::string& n) { return file_name_of(n) == file_name_of(s); });
+      if (it == numbered.end()) extra_paths.push_back(s);
+      else if (it - numbered.begin() != initial_no) *it = s;
+    }
+  } else {  // not named as a split: its other files are the ones given, in order
+    if (initial_no != 0 || int(shards.size()) < count - 1)
+      invalid("split GGUF file name must end with -XXXXX-of-YYYYY.gguf, or the first file be given with its other " +
+              std::to_string(count - 1) + " in order (--shard)");
+    numbered[0] = path;
+    for (int i = 1; i < count; ++i) numbered[size_t(i)] = shards[size_t(i - 1)];
+    extra_paths.assign(shards.begin() + (count - 1), shards.end());
+  }
+
+  // The extra files first: whether one replaces a tensor (it holds one alone) decides how a missing split is read.
+  std::vector<std::unique_ptr<os::MappedFile>> extra_maps;
+  std::vector<ModelFile::Contents> extras;
+  std::set<std::string> replaced;  // the tensors of the extra files of one tensor
+  for (const std::string& p : extra_paths) {
+    std::unique_ptr<os::MappedFile> m;
+    std::string why;
+    if (!map_file(p, allow_path, "extra GGUF shard", &m, &why)) invalid("extra GGUF shard " + p + ": " + why);
+    if (!is_gguf(m->data(), m->size())) invalid("extra GGUF shard " + p + ": not a GGUF file");
+    const ShardHeader h = parse_shard_header(m->data(), m->size(), false, false);
+    if (h.meta.value("general.type", "model") != "model") invalid("extra GGUF shard " + p + ": not a model's part");
+    ModelFile::Contents c;
+    bool quantized = false;
+    append_shard_tensors(m->data(), m->size(), h, &c, &quantized, m.get());
+    if (quantized && (!h.meta.contains("general.quantization_version") ||
+                      integer(h.meta.at("general.quantization_version"), "quantization version", 0, INT_MAX) != 2))
+      invalid("extra GGUF shard " + p + ": unsupported or missing GGUF quantization version (need 2)");
+    if (c.names.size() == 1) replaced.insert(c.names[0]);
+    extra_maps.push_back(std::move(m));
+    extras.push_back(std::move(c));
+  }
+
+  std::vector<std::unique_ptr<os::MappedFile>> files(static_cast<size_t>(count));
+  files[size_t(initial_no)] = std::move((*maps)[0]);
+  int skipped = 0;
+  for (int i = 0; i < count; ++i) {
+    if (i == initial_no) continue;
+    std::string why;
+    if (map_file(numbered[size_t(i)], allow_path,
+                 "split GGUF shard " + std::to_string(i + 1) + " of " + std::to_string(count), &files[size_t(i)], &why))
+      continue;
+    // A split of a table given beside it may be absent (llama.cpp's PLE-only split, --shard ple.gguf): checked below
+    // against the tensors the split says it has.  The first holds the metadata.
+    if (i == 0 || replaced.empty())
+      invalid("missing split GGUF shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + why + ")");
+    ++skipped;
+  }
+  ShardHeader h0 = initial_no == 0 ? std::move(initial)
+                                   : parse_shard_header(files[0]->data(), files[0]->size(), true, need_tokenizer);
+  const std::string type = file_type(h0.meta, need_tokenizer);
+  int64_t expected_tensors = -1;
+  if (count > 1) {
+    if (!h0.meta.contains("split.count") || int(integer(h0.meta.at("split.count"), "split.count", 0, 99999)) != count)
+      invalid("shard 1 split.count does not match");
+    if (h0.meta.contains("split.no") && integer(h0.meta.at("split.no"), "split.no", 0, count - 1) != 0)
+      invalid("shard 1 has non-zero split.no");
+    if (h0.meta.contains("split.tensors.count"))
+      expected_tensors = integer(h0.meta.at("split.tensors.count"), "split.tensors.count", 1, INT_MAX);
+  } else if (!h0.n_tensors) {
+    invalid("invalid GGUF tensor/metadata counts");
+  }
+
+  ModelFile::Contents result;
+  bool quantized = false;
+  int found = 0;  // the numbered files' tensors read
+  for (int i = 0; i < count; ++i) {
+    if (!files[size_t(i)]) continue;
+    const os::MappedFile& f = *files[size_t(i)];
+    ShardHeader parsed;
+    const ShardHeader* h = &h0;
+    if (i > 0) {
+      parsed = i == initial_no ? std::move(initial) : parse_shard_header(f.data(), f.size(), true, false);
+      h = &parsed;
+      if (h->meta.contains("general.type") && h->meta.value("general.type", "model") != type)
+        invalid("shard " + std::to_string(i + 1) + " general.type " + h->meta.value("general.type", "model") +
+                " does not match shard 1's " + type);
+      if (!h->meta.contains("split.count") || int(integer(h->meta.at("split.count"), "split.count", 0, 99999)) != count)
+        invalid("shard " + std::to_string(i + 1) + " split.count does not match");
+      if (!h->meta.contains("split.no") || int(integer(h->meta.at("split.no"), "split.no", 0, count - 1)) != i)
+        invalid("shard " + std::to_string(i + 1) + " split.no does not match its index");
+    }
+    ModelFile::Contents part;
+    append_shard_tensors(f.data(), f.size(), *h, &part, &quantized, &f);
+    // A split holding the one tensor a file given beside it holds: the table given takes its place (#31185).
+    if (i > 0 && part.names.size() == 1 && replaced.count(part.names[0])) {
+      files[size_t(i)].reset();
+      ++skipped;
+      continue;
+    }
+    found += merge_tensors(&result, std::move(part), false, 0, numbered[size_t(i)]);
+  }
+  const size_t model_tensors = result.tensors.size();
+  int given = 0;  // tensors the extra files add
+  for (size_t e = 0; e < extras.size(); ++e)
+    given += merge_tensors(&result, std::move(extras[e]), extras[e].names.size() == 1, model_tensors, extra_paths[e]);
+  if (skipped) {
+    if (expected_tensors < 0 || skipped > int(replaced.size()) || found + given != expected_tensors)
+      invalid("incomplete split GGUF: " + std::to_string(skipped) + " of its files missing or skipped, " +
+              std::to_string(found) + " tensors in the others and " + std::to_string(given) +
+              " given beside them, of " + (expected_tensors < 0 ? std::string("?") : std::to_string(expected_tensors)));
+  } else if (extras.empty() && expected_tensors >= 0 && found != expected_tensors) {
+    invalid("split GGUF tensor count mismatch: header says " + std::to_string(expected_tensors) + ", shards hold " +
+            std::to_string(found));
+  }
+  std::vector<std::unique_ptr<os::MappedFile>> kept;
+  for (auto& f : files)
+    if (f) kept.push_back(std::move(f));
+  for (auto& f : extra_maps) kept.push_back(std::move(f));
+  finalize_contents(std::move(h0.meta), h0.tok, h0.version, int(kept.size()), quantized, need_tokenizer, &result);
+  *maps = std::move(kept);
+  *out = std::move(result);
+}
+
+}  // namespace
+
 bool read_gguf(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string& path, ModelFile::Contents* out,
-               std::string* err, bool need_tokenizer, const PathAllowFn& allow_path) {
+               std::string* err, bool need_tokenizer, const PathAllowFn& allow_path,
+               const std::vector<std::string>& shards) {
   try {
     if (!maps || maps->empty() || !(*maps)[0]) invalid("missing GGUF mapping");
     ShardHeader initial = parse_shard_header((*maps)[0]->data(), (*maps)[0]->size(), true, need_tokenizer);
     const int split_count =
         initial.meta.contains("split.count") ? int(integer(initial.meta.at("split.count"), "split.count", 0, 99999)) : 1;
-    if (split_count <= 1) {
+    if (split_count <= 1 && shards.empty()) {
       if (initial.n_tensors == 0) invalid("invalid GGUF tensor/metadata counts");
       file_type(initial.meta, need_tokenizer);
       ModelFile::Contents result;
@@ -724,70 +912,7 @@ bool read_gguf(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::st
       *out = std::move(result);
       return true;
     }
-
-    const int initial_no =
-        initial.meta.contains("split.no") ? int(integer(initial.meta.at("split.no"), "split.no", 0, split_count - 1)) : 0;
-    SplitPath sp;
-    if (!parse_split_suffix(path, &sp))
-      invalid("split GGUF file name must end with -XXXXX-of-YYYYY.gguf");
-    if (sp.count != split_count)
-      invalid("split GGUF file name says " + std::to_string(sp.count) + " parts, header says " +
-              std::to_string(split_count));
-    if (sp.part != initial_no + 1)
-      invalid("split GGUF file name says part " + std::to_string(sp.part) + ", header says " +
-              std::to_string(initial_no + 1));
-
-    std::vector<std::unique_ptr<os::MappedFile>> shards(static_cast<size_t>(split_count));
-    shards[size_t(initial_no)] = std::move((*maps)[0]);
-    for (int i = 0; i < split_count; ++i) {
-      if (i == initial_no) continue;
-      const std::string p = shard_path(sp, i);
-      if (allow_path && !allow_path(p))
-        invalid("split GGUF shard " + std::to_string(i + 1) + " of " + std::to_string(split_count) +
-                " is not allowed by remote path policy (" + p + ")");
-      auto m = std::make_unique<os::MappedFile>();
-      std::string open_err;
-      if (!m->open(p, &open_err))
-        invalid("missing split GGUF shard " + std::to_string(i + 1) + " of " + std::to_string(split_count) + " (" +
-                open_err + ")");
-      shards[size_t(i)] = std::move(m);
-    }
-
-    ShardHeader h0 = initial_no == 0 ? std::move(initial)
-                                     : parse_shard_header(shards[0]->data(), shards[0]->size(), true, need_tokenizer);
-    const std::string type = file_type(h0.meta, need_tokenizer);
-    if (!h0.meta.contains("split.count") || int(integer(h0.meta.at("split.count"), "split.count", 0, 99999)) != split_count)
-      invalid("shard 1 split.count does not match");
-    if (h0.meta.contains("split.no") && integer(h0.meta.at("split.no"), "split.no", 0, split_count - 1) != 0)
-      invalid("shard 1 has non-zero split.no");
-    const int64_t expected_tensors = h0.meta.contains("split.tensors.count")
-                                         ? integer(h0.meta.at("split.tensors.count"), "split.tensors.count", 1, INT_MAX)
-                                         : -1;
-
-    ModelFile::Contents result;
-    bool quantized = false;
-    append_shard_tensors(shards[0]->data(), shards[0]->size(), h0, &result, &quantized, shards[0].get());
-    for (int i = 1; i < split_count; ++i) {
-      ShardHeader hi =
-          i == initial_no ? std::move(initial)
-                          : parse_shard_header(shards[size_t(i)]->data(), shards[size_t(i)]->size(), true, false);
-      if (hi.meta.contains("general.type") && hi.meta.value("general.type", "model") != type)
-        invalid("shard " + std::to_string(i + 1) + " general.type " + hi.meta.value("general.type", "model") +
-                " does not match shard 1's " + type);
-      if (!hi.meta.contains("split.count") ||
-          int(integer(hi.meta.at("split.count"), "split.count", 0, 99999)) != split_count)
-        invalid("shard " + std::to_string(i + 1) + " split.count does not match");
-      if (!hi.meta.contains("split.no") ||
-          int(integer(hi.meta.at("split.no"), "split.no", 0, split_count - 1)) != i)
-        invalid("shard " + std::to_string(i + 1) + " split.no does not match its index");
-      append_shard_tensors(shards[size_t(i)]->data(), shards[size_t(i)]->size(), hi, &result, &quantized, shards[size_t(i)].get());
-    }
-    if (expected_tensors >= 0 && int64_t(result.tensors.size()) != expected_tensors)
-      invalid("split GGUF tensor count mismatch: header says " + std::to_string(expected_tensors) + ", shards hold " +
-              std::to_string(result.tensors.size()));
-    finalize_contents(std::move(h0.meta), h0.tok, h0.version, split_count, quantized, need_tokenizer, &result);
-    *maps = std::move(shards);
-    *out = std::move(result);
+    read_gguf_files(maps, path, std::move(initial), split_count, out, need_tokenizer, allow_path, shards);
     return true;
   } catch (const std::exception& e) {
     *out = {};

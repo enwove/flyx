@@ -62,6 +62,12 @@ flyx_engine* flyx_load(const char* path, const flyx_load_options* opts, flyx_err
         if (n > 0) o.drafter_files.emplace_back(p, n);
         p = end ? end + 1 : p + n;
       }
+      for (const char* p = opts->shard_file; p && *p;) {  // one path a line
+        const char* end = std::strchr(p, '\n');
+        const size_t n = end ? size_t(end - p) : std::strlen(p);
+        if (n > 0) o.shards.emplace_back(p, n);
+        p = end ? end + 1 : p + n;
+      }
       if (opts->mmproj_file && *opts->mmproj_file) o.mmproj_file = opts->mmproj_file;
       if (opts->no_vision) o.vision = false;
       if (opts->vision_device && *opts->vision_device) o.vision_device = opts->vision_device;

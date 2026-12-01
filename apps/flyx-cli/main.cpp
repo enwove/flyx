@@ -63,7 +63,7 @@ namespace {
 
 struct Args {
   std::string cmd, model, prompt, extra, rounds;
-  bool chat = false, ignore_eos = false, json = false;
+  bool chat = false, ignore_eos = false, json = false, strict = false;
   ChatOptions chat_options;
   int n = 256, verbose = 0;
   bool n_given = false;     // -n was on the command line (a prompt set's default is its own)
@@ -119,6 +119,7 @@ constexpr int kPromptSetMaxNew = 512;
                "                       round's [tokens, accepted drafts, 1 when its last token was a draft]\n"
                "  --suffix S           bench --prompts: after each question (\\n in S a newline, \\\\ a backslash)\n"
                "  --limit N            bench --prompts: the set's first N prompts\n"
+               "  --strict             bench: refuse elastic load adjustments (fail instead of adapting to VRAM)\n"
                "  --rounds FILE        run: every round the device gave, a JSON line each (position, tokens, drafts,\n"
                "                       accepted)\n"
                "  -v                   verbose\n"
@@ -181,7 +182,10 @@ Args parse(int argc, char** argv) {
     } else if (s == "--prompts") a.prompts = next();
     else if (s == "--suffix") a.suffix = next();
     else if (s == "--limit") a.limit = apps::whole_flag("--limit", next(), 0, INT_MAX);
-    else if (s == "--rounds") a.rounds = next();
+    else if (s == "--strict") {
+      if (a.cmd != "bench") bad_usage("--strict applies to bench");
+      a.strict = true;
+    } else if (s == "--rounds") a.rounds = next();
     else if (apps::engine_flag(s, next, &a.engine)) continue;
     else if (a.extra.empty() && !s.empty() && s[0] != '-') a.extra = s;
     else bad_usage(!s.empty() && s[0] == '-' ? "unknown option " + s : "unexpected argument '" + s + "'");
@@ -313,10 +317,15 @@ std::string widths_str(const Engine& e) {
   return s;
 }
 
-std::unique_ptr<Engine> load(const Args& a, bool elastic = true) {
+// Every command loads as `flyx serve` does, through the elastic fit (EngineOptions::elastic_load): what the command
+// line names (--gpu-experts, --gpu-layers, --prefill-chunk, --ctx, a --drafter) it keeps, the rest fits the device.
+// bench loads elastically by default so it benchmarks the same configuration run and serve load (any adjustments are
+// printed to stderr and listed in load_adjustments); `bench --strict` disables elastic adjustments so load fails
+// instead of silently adapting to VRAM.
+std::unique_ptr<Engine> load(const Args& a) {
   EngineOptions o = a.engine;
   o.verbose = a.verbose;
-  o.elastic_load = elastic;
+  o.elastic_load = !a.strict;
   auto e = std::make_unique<Engine>();
   std::string err;
   if (!e->load(a.model, o, &err)) {
@@ -482,6 +491,39 @@ nlohmann::json print_device(const Engine& e, const char* when) {
           {"power_limit_w", d.power_limit_w}, {"temp_c", d.temp_c}, {"clocks_limited_by", limits}};
 }
 
+// What the load changed from the command line to fit the device (the elastic fit's steps, as run and serve log them;
+// empty where it loaded as asked), for benchmark records: a measurement says the configuration it ran.
+nlohmann::json load_adjustments(const Engine& e) {
+  nlohmann::json out = nlohmann::json::array();
+  for (const LoadAdjustment& a : e.load_adjustments())
+    out.push_back({{"kind", a.kind}, {"from", a.from}, {"to", a.to}, {"detail", a.detail}});
+  return out;
+}
+
+void print_load_adjustments(const Engine& e) {
+  for (const LoadAdjustment& a : e.load_adjustments()) {
+    std::fprintf(stderr, "flyx bench: load adjusted %s (%s -> %s%s%s); pass --strict to fail instead\n",
+                 a.kind.c_str(), a.from.c_str(), a.to.c_str(), a.detail.empty() ? "" : ", ", a.detail.c_str());
+  }
+}
+
+// The per-request plans' changes since `epoch` (expert residency and the session's placement moved at a request's
+// boundary), for benchmark records: a prompt after a move runs on another split, which its timings carry.  bench
+// loads as run and serve do, with the plans on where they apply, so its record says where they moved.
+nlohmann::json plan_changes_since(const Engine& e, uint64_t epoch) {
+  nlohmann::json out = nlohmann::json::array();
+  for (const Engine::PlanChange& c : e.plan_changes())
+    if (c.epoch > epoch)
+      out.push_back({{"epoch", c.epoch}, {"type", c.type}, {"from", c.from}, {"to", c.to}, {"seconds", c.seconds},
+                     {"bytes", c.bytes}, {"pages", c.pages}, {"why", c.why}});
+  return out;
+}
+
+// Whether the per-request plans run (null), else why not.
+nlohmann::json plan_switch_off(const Engine& e) {
+  return e.plan_dynamic() ? nlohmann::json(nullptr) : nlohmann::json(e.plan_dynamic_off());
+}
+
 // --json FILE, opened (emptied) before anything runs: a path that cannot be written fails at once, not after the
 // whole run.
 bool open_record(const Args& a, std::ofstream* f) {
@@ -601,7 +643,8 @@ int cmd_bench_prompts(const Args& a) {
   std::ofstream out;
   if (!open_record(a, &out)) return 1;
 
-  auto e = load(a, /*elastic=*/false);
+  auto e = load(a);
+  print_load_adjustments(*e);
   const int max_new = a.n_given ? a.n : kPromptSetMaxNew;
   // The prompts as tokens (a fresh session's: no history to continue), each one the engine can run.  Each stays with
   // its PreparedRequest, which owns the reply grammar its GenerateRequest points to: a chat without thinking has one
@@ -649,6 +692,8 @@ int cmd_bench_prompts(const Args& a) {
                            {"widths", e->widths()},
                            {"rounds", round_names},
                            {"round_ms", e->round_ms()},
+                           {"load_adjustments", load_adjustments(*e)},
+                           {"plans_off", plan_switch_off(*e)},
                            {"device_before", print_device(*e, "before")}};
   std::vector<std::string> lines;  // a prompt's record each
   long tok = 0, rounds = 0, ended = 0;
@@ -686,6 +731,7 @@ int cmd_bench_prompts(const Args& a) {
     const GenerateRequest& gen = ran.gen;
     std::string err;
     Session s(e.get());
+    const uint64_t epoch = e->plan_epoch();
     // The reply's tokens as they are shown (no stop strings here: all of them), then the end token that ended it.
     std::vector<int32_t> ids;
     TextSink sink = [&ids](std::string_view, const int32_t* t, int n) {
@@ -754,6 +800,7 @@ int cmd_bench_prompts(const Args& a) {
                                    {"lookup_rounds", res.lookup_rounds},
                                    {"round_ms_learned", learned},
                                    {"plan", plan},
+                                   {"plan_changes", plan_changes_since(*e, epoch)},
                                    {"finish", finish_reason},
                                    {"prompt_ids", gen.prompt},
                                    {"ids", ids},
@@ -767,18 +814,22 @@ int cmd_bench(const Args& a) {
   if (!a.prompts.empty()) return cmd_bench_prompts(a);
   std::ofstream out;
   if (!open_record(a, &out)) return 1;
-  auto e = load(a, /*elastic=*/false);
+  auto e = load(a);
+  print_load_adjustments(*e);
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e->widths().size(); ++i) round_names.push_back(e->round_name(i));
   nlohmann::json record = {{"model", a.model},
                            {"backend", e->backend_name()},
                            {"device", std::string(e->device().name)},
                            {"max_new_tokens", a.n},
+                           {"ctx", e->options().max_ctx},
                            {"drafter", e->drafter()},
                            {"drafter_refused", e->refused()},
                            {"widths", e->widths()},
                            {"rounds", round_names},
                            {"round_ms", e->round_ms()},
+                           {"load_adjustments", load_adjustments(*e)},
+                           {"plans_off", plan_switch_off(*e)},
                            {"device_before", print_device(*e, "before")},
                            {"prompts", nlohmann::json::array()}};
   const char* prompts[] = {
@@ -804,6 +855,7 @@ int cmd_bench(const Args& a) {
     rq.gen.ignore_eos = true;
     rq.gen.sampling = a.sampling;
     PreparedRequest pr = prepare(*e, s, rq, false);
+    const uint64_t epoch = e->plan_epoch();
     GenerateResult res;
     if (generate(s, pr.gen, TextSink(), &res, &err) != 0)
       return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
@@ -827,7 +879,8 @@ int cmd_bench(const Args& a) {
                                  {"drafter_rounds", res.drafter_rounds},
                                  {"round_choices", res.round_choices},
                                  {"round_accepted", res.round_accepted},
-                                 {"lookup_rounds", res.lookup_rounds}});
+                                 {"lookup_rounds", res.lookup_rounds},
+                                 {"plan_changes", plan_changes_since(*e, epoch)}});
     record["device_after"] = print_device(*e, "after ");
   }
   // CPU time of the whole run (prefill and the requests' setup included), charged to the rounds.
@@ -852,7 +905,8 @@ int cmd_tokenize(const Args& a) {
   ModelFile file;
   Tokenizer tok;
   std::string err;
-  if (!file.open(a.model, &err) || !tok.load(file, &err)) return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+  if (!file.open(a.model, &err, {}, a.engine.shards) || !tok.load(file, &err))
+    return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
   auto ids = tok.encode_prompt(a.extra.empty() ? a.prompt : a.extra);  // what `flyx run` feeds for this text
   for (size_t i = 0; i < ids.size(); ++i) std::printf(i ? " %d" : "%d", ids[i]);
   std::printf("\n");
@@ -868,7 +922,8 @@ int cmd_template(const Args& a) {
   Tokenizer tok;
   ChatTemplate chat;
   std::string err;
-  if (!file.open(a.model, &err) || !tok.load(file, &err) || !chat.load(file, a.engine.chat_template, &err))
+  if (!file.open(a.model, &err, {}, a.engine.shards) || !tok.load(file, &err) ||
+      !chat.load(file, a.engine.chat_template, &err))
     return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
   std::ifstream f(os::to_path(a.extra));
   if (!f) return std::fprintf(stderr, "error: cannot read %s\n", a.extra.c_str()), 1;

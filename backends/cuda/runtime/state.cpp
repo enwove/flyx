@@ -523,7 +523,7 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
 namespace {
 // The bytes ensure_prefill_rows allocates for passes of up to `rows` rows (before the VMM granularity), laid out
 // layer-major in sub-passes of `sub` rows, or as one (sub 0).
-size_t prefill_set_bytes(flyx_bmodel* m, int rows, int sub) {
+size_t prefill_set_bytes(const flyx_bmodel* m, int rows, int sub) {
   LayerMajor lm = m->layer_major;
   lm.sub_rows = lm.slots = 0;
   if (sub > 0 && rows > sub) {
@@ -542,6 +542,11 @@ size_t prefill_set_bytes(flyx_bmodel* m, int rows, int sub) {
   return total;
 }
 }  // namespace
+
+size_t prefill_rows_bytes(const flyx_bmodel* m, int rows) {
+  const size_t gran = vmm_granularity();
+  return (prefill_set_bytes(m, rows, 0) + gran - 1) / gran * gran;
+}
 
 int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given) {
   try {
@@ -669,8 +674,7 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
     m->prefill_rows = 0;
     m->layer_major.sub_rows = m->layer_major.slots = 0;
     m->layer_major.params = nullptr;
-    const bool oom = dynamic_cast<const OutOfDeviceMemory*>(&e) != nullptr;
-    return (oom ? fail_oom : fail)(std::string("prefill buffers: ") + e.what());
+    return fail_exception(e, "prefill buffers: ");
   }
   m->prefill_rows = rows;
   return 0;
@@ -971,16 +975,16 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
   if (!req) return finish(FLYX_STRATA_DEFAULT, "measurements forgotten");
   try {
     if (layout->method != FLYX_KV_AUTO) return finish(FLYX_STRATA_DEFAULT, "not --kv-method auto");
-    if (m->opt.kernels.strata_from >= 0) return finish(FLYX_STRATA_PINNED, "backend option strata_from");
     if (!strata_takes(m, layout->method_arg ? layout->method_arg : 2))
       return finish(FLYX_STRATA_DEFAULT, "the backend keeps no copy for this model");
-    if (m->opt.strata_profile == strata_profile::Mode::off) return finish(FLYX_STRATA_DEFAULT, "strata_profile=off");
     const int n = std::clamp<int>(req->n_widths, 0, FLYX_STRATA_WIDTHS);
-    // A switch nothing prices is the fallback's, and the rounds past it read the copy all the same: the probe's
-    // kernels are launched once anyway, nothing measured, so their modules load here (CUDA loads a module at its first
-    // use) and not in a request's first rounds (NVFP4 Inkling-2 at 1M on a cold file cache: 128 tokens in 3.6 s
-    // against 1.4 s once loaded).
-    const auto unpriced = [&](const char* why) {
+    // Rounds past the switch read the copy whether a probe measured it or not: where none ran (the switch nothing
+    // prices, at its floor, with no depth worth measuring, or from the profile cache), the probe's kernels' modules
+    // load here all the same (load_graph_kernels: captured, nothing run) and not in a request's first rounds (CUDA
+    // loads a module at its first use: NVFP4 Inkling-2 at 1M on a cold file cache, 128 tokens in 3.6 s against 1.4 s
+    // once loaded; Q2_K_XL with its K/V in host memory and the switch at its floor 360, a first request's 128 tokens in
+    // 2.46 s against 0.95 s).
+    const auto load_copy_kernels = [&] {
       constexpr int kWarmAt = 1024;  // a short depth: no position from host memory
       std::vector<strata_profile::Width> rows{{1, 0.0}};
       for (int i = 0; i < n; ++i) {
@@ -1005,8 +1009,18 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
         strata_profile::Evidence unused;
         probe_strata(m, *layout, placed, plan, &unused, &warm_ms, &ignored);
       }
-      return finish(FLYX_STRATA_DEFAULT, why);
     };
+    const auto unpriced = [&](const char* why, int source = FLYX_STRATA_DEFAULT) {
+      load_copy_kernels();
+      return finish(source, why);
+    };
+    // A switch a backend option sets is measured against nothing, but rounds past it read the copy all the same: its
+    // kernels launched once here too (a pinned switch's first request otherwise loaded their modules in its rounds:
+    // Inkling-2-Mini NVFP4 at 256K, a 2.9K request 22% slower on the load that pinned it).
+    if (m->opt.kernels.strata_from >= 0)
+      return m->opt.kernels.strata_from < layout->max_ctx ? unpriced("backend option strata_from", FLYX_STRATA_PINNED)
+                                                           : finish(FLYX_STRATA_PINNED, "backend option strata_from");
+    if (m->opt.strata_profile == strata_profile::Mode::off) return finish(FLYX_STRATA_DEFAULT, "strata_profile=off");
     // Every round the advice guards was timed at load: a width without its own time would price the switch from none.
     std::vector<strata_profile::Width> widths;
     for (int i = 0; i < n; ++i) {
@@ -1031,9 +1045,10 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
       const char* why = fallback <= kAutoExactFloor ? "the switch at its floor: nothing to measure"
                                                     : "no depth worth measuring before the switch";
       // Option strata_warm: the rounds past the switch read the copy all the same, so the probe's kernels load here
-      // (unpriced's warm-up) and not in a request's first round past it (DSpark at the server's defaults, Inkling-2-Mini
+      // (load_copy_kernels) and not in a request's first round past it (DSpark at the server's defaults, Inkling-2-Mini
       // NVFP4 on an RTX 5070 Ti: 129 ms of the first round after a fresh 2.9K-token prompt, 1.4 s on a cold file cache).
-      return m->opt.strata_warm ? unpriced(why) : finish(FLYX_STRATA_DEFAULT, why);
+      if (m->opt.strata_warm && fallback < layout->max_ctx) load_copy_kernels();
+      return finish(FLYX_STRATA_DEFAULT, why);
     }
     const strata_profile::Key key = strata_key(m, *layout, *req, widths, placed, depths);
     const std::string dir = req->cache_dir ? req->cache_dir : "";
@@ -1053,6 +1068,7 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     const strata_profile::Prepared prepared =
         strata_profile::prepare(m->opt.strata_profile, dir, key, widths, depths, left, probe);
     warm_ms = prepared.warm_ms;
+    if (!(warm_ms > 0)) load_copy_kernels();  // the profile cache's evidence, or none: no probe launched them
     if (!prepared.evidence) return finish(FLYX_STRATA_DEFAULT, prepared.why);
     m->strata_evidence = prepared.evidence;
     m->strata_evidence_geometry = placed.geometry();
@@ -1070,6 +1086,8 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
 
 namespace {
 int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, flyx_seq** out) {
+  if (out) *out = nullptr;
+  if (device_lost()) return fail_device_lost();
   // Sample the WDDM pinned budget once so dry-run sizing and real allocation choose the identical hybrid split.
   const uint64_t pinned_budget = kv_pinned_budget(m->opt);
   // Dry-run first to measure the exact arena sizes so the real build performs one device and one host allocation
@@ -1082,10 +1100,8 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   probe.copy_host = std::max(0, layout->copy_host);
   try {
     build_seq(m, layout->max_ctx, &probe);
-  } catch (const OutOfDeviceMemory& e) {
-    return fail_oom(std::string("seq_new: ") + e.what());
   } catch (const std::exception& e) {
-    return fail(std::string("seq_new: ") + e.what());
+    return fail_exception(e, "seq_new: ");
   }
 
   auto s = std::make_unique<flyx_seq>();
@@ -1102,13 +1118,18 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
     if (m->offload && !capture_only) {
       if (m->opt.bus_bill) s->open_maintenance = BusBill::open_session(m, s.get());
       else m->offload->on_session_open(m, s->st);
+      try {
+        if (auto* pool = m->offload->hybrid(); pool && s->own.hybrid_box) pool->add(s->own.hybrid_box);
+      } catch (...) {
+        // The open counted the session (the placement's "sole session" rule reads the count): a session that fails
+        // here is freed without seq_free's close, so its count goes back now.
+        m->offload->on_session_close(m, s.get());
+        throw;
+      }
     }
-    if (auto* pool = m->offload && !capture_only ? m->offload->hybrid() : nullptr; pool && s->own.hybrid_box)
-      pool->add(s->own.hybrid_box);
-  } catch (const OutOfDeviceMemory& e) {
-    return fail_oom(std::string("seq_new: ") + e.what());
   } catch (const std::exception& e) {
-    return fail(std::string("seq_new: ") + e.what());
+    s.reset();
+    return fail_exception(e, "seq_new: ");
   }
   *out = s.release();
   return 0;
@@ -1141,10 +1162,8 @@ int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) 
   try {
     build_seq(m, layout->max_ctx, &s);
     room = graph_room(s, true);  // plans no session captured yet sized first (graphs.cpp)
-  } catch (const OutOfDeviceMemory& e) {
-    return fail_oom(e.what());
   } catch (const std::exception& e) {
-    return fail(e.what());
+    return fail_exception(e);
   }
   *out = {};
   // Include the VMM granularity rounding of the device arena so --vram-reserve 0 does not undercount the last piece.
@@ -1170,6 +1189,7 @@ int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out) {
 
 int memory(flyx_bmodel* m, flyx_memory_info* out) {
   *out = {};
+  if (device_lost()) return fail_device_lost();  // an engine asks after a failure (FLYX_ERR_DEVICE)
   out->weights = m->bytes;
   out->workspace = m->prefill_bytes + m->prefill_embeds_cap * sizeof(float) +
                    m->prefill_embed_rows_cap * sizeof(int32_t) +
@@ -1181,6 +1201,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->process = gpu_process_memory();
   out->reserve_floor = device_reserve_floor();
   out->speed = head_speed_bytes(m);
+  out->trimmable = out->speed + draft_speed_bytes(m);
+  out->granularity = vmm_piece_bytes();
   return 0;
 }
 
@@ -1966,25 +1988,25 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->profile = m->opt.profile;
   s->graphs = m->opt.graphs;
   if (!s->dry) {
-    CK(cudaStreamCreateWithFlags(&s->st, cudaStreamNonBlocking));
+    CK(create_stream_flags(&s->st, cudaStreamNonBlocking));
     create_side(&s->side);
     if (m->need.max_bank) prepare_sublayer_clusters(m->opt.kernels.sc_cluster);
     if (m->need.moe_experts && sm90_or_newer()) {
       create_side(&s->expert_side);
-      CK(cudaEventCreateWithFlags(&s->expert_read, cudaEventDisableTiming));
+      CK(create_event_flags(&s->expert_read, cudaEventDisableTiming));
     }
     if (m->offload && m->offload->maps_experts()) {
       create_side(&s->gather_side);
-      CK(cudaEventCreateWithFlags(&s->gather_gate, cudaEventDisableTiming));
+      CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
     }
-    if (dv) CK(cudaStreamCreateWithFlags(&s->dv.body, cudaStreamNonBlocking));
+    if (dv) CK(create_stream_flags(&s->dv.body, cudaStreamNonBlocking));
     s->dv.skip_noop = m->opt.dv_conditional;
     const bool time_hybrid = m->opt.expert_hybrid_share == -3 && m->offload && m->offload->hybrid() &&
                              !m->ddr.points.empty();
     if (time_hybrid) s->hybrid_timing = std::make_unique<flyx_seq::TimedHybridRound[]>(kRing);
-    for (auto& e : s->ev) CK(cudaEventCreateWithFlags(&e, time_hybrid ? cudaEventDefault : cudaEventDisableTiming));
-    CK(cudaEventCreateWithFlags(&s->idle_ev, cudaEventDisableTiming));
-    CK(cudaEventCreateWithFlags(&s->ready_ev, cudaEventDisableTiming));
+    for (auto& e : s->ev) CK(create_event_flags(&e, time_hybrid ? cudaEventDefault : cudaEventDisableTiming));
+    CK(create_event_flags(&s->idle_ev, cudaEventDisableTiming));
+    CK(create_event_flags(&s->ready_ev, cudaEventDisableTiming));
     if (s->arena_dev_bytes > 0) {
       // In pieces where the driver maps memory (Windows places them as allocations that small: kPiecesFloor); a
       // sequence only captured, never run, over one piece; else one allocation.
@@ -2000,6 +2022,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       s->dev_arena_cap = s->arena_dev_bytes;
     }
     if (s->arena_host_bytes > 0) {
+      s->host_allocs.reserve(s->host_allocs.size() + 1);
       void* p = nullptr;
       CK(cudaHostAlloc(&p, s->arena_host_bytes, cudaHostAllocMapped));
       std::memset(p, 0, s->arena_host_bytes);
@@ -2059,7 +2082,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     }
   }
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
-  if (m->wide_rows > FLYX_MAX_ROWS) s->P_shift = s->alloc<DevParams>(1);
+  if (m->wide_rows > FLYX_MAX_ROWS || m->need.index_group) s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
   const int logit_cols = std::max(V, (d || ds || m->mtp_block >= 0 || m->eagle4_block >= 0) ? kDraftPickFloats : 0);
   const int chunks = (V + 4095) / 4096;
@@ -2250,9 +2273,9 @@ void alloc_batch(flyx_bmodel* m) {
     B->dflash.unary = af(size_t(FLYX_MAX_ROWS) * d->sel_topk);
     B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
   }
-  CK(cudaStreamCreateWithFlags(&B->st, cudaStreamNonBlocking));
+  CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);
-  CK(cudaEventCreateWithFlags(&B->done, cudaEventDisableTiming));
+  CK(create_event_flags(&B->done, cudaEventDisableTiming));
   m->batch = std::move(B);
 }
 

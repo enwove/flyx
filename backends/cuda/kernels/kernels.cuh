@@ -1106,6 +1106,9 @@ void ple_convolve(flyx_ple_block b, PleWindow w, const float* weights, const flo
 void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* tree, cudaStream_t st);
 
 constexpr int kIndexTile = 8;
+// Whether indexed_attention's kernels take an indexer of `heads` heads of `dim` dims (a key in a warp, 8 values a
+// lane: dims at most 256; a tile's queries in 48 KB of shared memory).
+bool index_fits(int heads, int dim);
 struct SparseIndex {
   int dim, heads, group, keep, rot;
   double theta;
@@ -1116,6 +1119,9 @@ struct SparseIndex {
 void indexed_attention(SparseIndex index, float* proj, float* keys, float* scores, int score_stride,
                        int* selected, const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate,
                        int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st);
+// The raw index keys of `rows` rows of a prompt pass (no tree) and their rotated indexer queries, as indexed_attention
+// writes them, for rows that attend to every position before them.
+void index_keys(SparseIndex index, float* proj, float* keys, int rows, const DevParams* p, cudaStream_t st);
 void compact_index(float* rows, int width, const DevParams* p, const TreeRows* tree, cudaStream_t st);
 
 // Attention input prep for one projection output row block:

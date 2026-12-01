@@ -176,8 +176,12 @@ void OffloadRuntime::place_from_profile(flyx_bmodel* m, const OffloadPlan& plan)
                  "%.1f ms)\n", layers, swaps, seconds * 1e3);
 }
 
-void OffloadRuntime::finish_prompt(cudaStream_t stream) {
-  if (mapped_) mapped_->finish_prompt(stream);
+void OffloadRuntime::finish_prompt(cudaStream_t stream, int decode_limit, int context_room) {
+  if (mapped_) mapped_->finish_prompt(stream, decode_limit, context_room);
+}
+
+void OffloadRuntime::start_rounds(cudaStream_t stream) {
+  if (mapped_) mapped_->start_rounds(stream);
 }
 
 HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }
@@ -197,7 +201,7 @@ void OffloadRuntime::request_boundary(bool begin, cudaStream_t stream) {
 }
 
 int OffloadRuntime::set_expert_residency(flyx_bmodel* m, int experts, flyx_residency_cost* out) {
-  return mapped_ ? mapped_->set_resident(m, experts, out) : 1;
+  return mapped_ ? mapped_->set_resident(m, experts, out) : 2;  // cold experts on the CPU or exchanged
 }
 
 void OffloadRuntime::take_cold_error(const flyx_seq* sequence) {

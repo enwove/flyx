@@ -2,11 +2,19 @@
 #pragma once
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <numeric>
 #include <span>
+#include <sstream>
+#include <string>
 #include <vector>
+
+#include "core/interfaces/atomic_file.h"
+#include "flyx/backend_abi.h"
 
 namespace flyx::cuda {
 
@@ -28,6 +36,153 @@ inline bool expects_cold_route(int64_t experts, int64_t cold, int64_t top_k) { r
 // the least pass that stages a layer's cold experts unless option expert_prefill_min (or the GPU's table) says.
 inline int rows_per_expert_route(int experts, int top_k) { return 1 + (experts - 1) / top_k; }
 
+// How much of a request's decode its prompt's routing explains beside the prior (the load's decode profile and the
+// decode counted since): the weight lambda in [0, 1] of the mixture lambda * prompt + (1 - lambda) * prior that makes
+// the decode's routes `decode` most likely, sum_e decode_e log(lambda prompt_e + (1 - lambda) prior_e), `prompt` and
+// `prior` each a distribution over one layer's experts (several layers pooled: the spans concatenated).  The
+// likelihood is concave in lambda, so its maximum, where EM's steps lambda <- sum_e decode_e lambda prompt_e /
+// (lambda prompt_e + (1 - lambda) prior_e) / sum_e decode_e converge, is where its derivative
+// sum_e decode_e (prompt_e - prior_e) / (lambda prompt_e + (1 - lambda) prior_e) changes sign: found by bisection,
+// which reaches an end of [0, 1] exactly where EM only creeps towards it.  An expert both give 0 says nothing of lambda
+// and is left out.  -1: no route left to fit.
+inline double fit_mixture(std::span<const double> prompt, std::span<const double> prior,
+                          std::span<const uint32_t> decode) {
+  const size_t n = std::min({prompt.size(), prior.size(), decode.size()});
+  bool any = false;
+  for (size_t e = 0; e < n && !any; ++e) any = decode[e] && (prompt[e] > 0 || prior[e] > 0);
+  if (!any) return -1;
+  auto slope = [&](double lambda) {  // the derivative's sign: positive where a larger lambda explains the decode better
+    double s = 0;
+    for (size_t e = 0; e < n; ++e) {
+      if (!decode[e] || (prompt[e] <= 0 && prior[e] <= 0)) continue;
+      const double mix = lambda * prompt[e] + (1 - lambda) * prior[e];
+      if (mix <= 0) return prompt[e] > 0 ? HUGE_VAL : -HUGE_VAL;  // at an end where this expert's share is 0
+      s += decode[e] * (prompt[e] - prior[e]) / mix;
+    }
+    return s;
+  };
+  if (slope(0) <= 0) return 0;
+  if (slope(1) >= 0) return 1;
+  double lo = 0, hi = 1;
+  for (int i = 0; i < 60; ++i) {  // [0, 1] halved down to the double's resolution near the answer
+    const double mid = 0.5 * (lo + hi);
+    (slope(mid) > 0 ? lo : hi) = mid;
+  }
+  return 0.5 * (lo + hi);
+}
+
+// The prompt's weight to rank experts by at a prompt's end, learned from the requests whose decode it was fitted on
+// (fit_mixture), by the prompt's rows to the nearest power of two, as kinds of requests may differ with length (on
+// the D1 prompts they did not: 0.33 to 0.41 from 3.8K to 512K tokens; the ranking this replaces weighed the prompt's
+// counts against a fixed prior, so a long prompt's weight grew towards 1: Inkling-2 at 71 of 128 experts gained 4.5
+// points of hits at 3K and lost 15 at 512K).  Each fit halves the weight of those before it, as the placement's other
+// decaying observations do.  An octave none was fitted in takes its nearest neighbour's (the shorter on a tie), and
+// `unknown` before any fit.
+struct PromptMixture {
+  static constexpr int kOctaves = 40;
+  double lambda[kOctaves] = {};
+  bool fitted[kOctaves] = {};
+  static int octave(double rows) {
+    return rows < 1 ? 0 : std::min(kOctaves - 1, int(std::lround(std::log2(rows))));
+  }
+  void learn(double rows, double fit) {
+    if (fit < 0) return;
+    const int o = octave(rows);
+    lambda[o] = fitted[o] ? 0.5 * lambda[o] + 0.5 * fit : fit;
+    fitted[o] = true;
+  }
+  double at(double rows, double unknown) const {
+    const int o = octave(rows);
+    for (int d = 0; d < kOctaves; ++d) {
+      if (o - d >= 0 && fitted[o - d]) return lambda[o - d];
+      if (o + d < kOctaves && fitted[o + d]) return lambda[o + d];
+    }
+    return unknown;
+  }
+};
+
+// What a machine's (or a session's) requests taught the placement, kept between loads (ExpertAddressSpace's file
+// beside the decode profile): the prompt's weight by prompt length (PromptMixture) and the decode rows a request has
+// had (decaying; negative: none yet).  Text, one value a line.
+struct LearnedPlacement {
+  PromptMixture mixture;
+  double rows = -1;
+};
+inline std::string encode_learned(const LearnedPlacement& l) {
+  std::string out = "flyx-expert-learned 1\n";
+  char line[64];
+  std::snprintf(line, sizeof(line), "rows %.17g\n", l.rows);
+  out += line;
+  for (int o = 0; o < PromptMixture::kOctaves; ++o)
+    if (l.mixture.fitted[o]) {
+      std::snprintf(line, sizeof(line), "octave %d %.17g\n", o, l.mixture.lambda[o]);
+      out += line;
+    }
+  return out;
+}
+constexpr size_t kMaxLearnedBytes = 4096;
+
+inline double max_learned_rows(int max_ctx = INT_MAX) {
+  return double(std::max(0, max_ctx)) * double(FLYX_MAX_WIDE_ROWS);
+}
+
+// False (and *l untouched) for anything but encode_learned's text: another version, a value out of range.
+// `rows` must be either -1 (no reply measured yet) or in [0, max_rows].
+inline bool decode_learned(const std::string& text, LearnedPlacement* l, double max_rows = max_learned_rows()) {
+  if (!std::isfinite(max_rows) || max_rows < 0) return false;
+  std::istringstream in(text);
+  std::string word;
+  int version = 0;
+  if (!(in >> word >> version) || word != "flyx-expert-learned" || version != 1) return false;
+  LearnedPlacement got;
+  while (in >> word) {
+    if (word == "rows") {
+      if (!(in >> got.rows) || !std::isfinite(got.rows)) return false;
+      if (got.rows != -1.0 && !(got.rows >= 0.0 && got.rows <= max_rows)) return false;
+    } else if (word == "octave") {
+      int o = -1;
+      double lambda = -1;
+      if (!(in >> o >> lambda) || o < 0 || o >= PromptMixture::kOctaves || !(lambda >= 0 && lambda <= 1)) return false;
+      got.mixture.lambda[o] = lambda;
+      got.mixture.fitted[o] = true;
+    } else {
+      return false;
+    }
+  }
+  *l = got;
+  return true;
+}
+
+// Reads and decodes a learned-*.txt file, refusing files larger than kMaxLearnedBytes without buffering the tail.
+inline bool load_learned_file(const std::filesystem::path& path, LearnedPlacement* l,
+                              double max_rows = max_learned_rows()) {
+  const auto text = interfaces::read_small_file(path, kMaxLearnedBytes);
+  return text && decode_learned(*text, l, max_rows);
+}
+
+// Expected decode rows a prompt's placement serves.  `decode_limit` (< 0 when the request named no limit below
+// max_ctx) and `context_room` (max_ctx - position, < 0 when unknown) are hard upper bounds in tokens (scaled by
+// planned_rows for speculative verification rows per token); `replies` (< 0 before any reply was measured) falls back
+// to `decode_limit` when named else `prompt_rows`, still capped by `context_room`.
+inline double expected_decode_rows(double replies, double prompt_rows, int decode_limit, int context_room,
+                                   int planned_rows) {
+  const double rows_per_tok = double(std::max(1, planned_rows));
+  const double limit_cap = decode_limit >= 0 ? double(decode_limit) * rows_per_tok : HUGE_VAL;
+  const double ctx_cap = context_room >= 0 ? double(context_room) * rows_per_tok : HUGE_VAL;
+  if (replies >= 0) return std::min({replies, limit_cap, ctx_cap});
+  const double base = decode_limit >= 0 ? double(decode_limit) : std::max(0.0, prompt_rows);
+  return std::min(base, ctx_cap);
+}
+
+// How many of a placement's moves pay, taken in the order of their gain: move i saves gain_ms[i] ms a decode row over
+// the `rows` rows it is expected to serve and costs cost_ms (each move measured alike), so it goes ahead while
+// gain_ms[i] * rows >= cost_ms.  Gains must not increase.
+inline size_t moves_that_pay(std::span<const double> gain_ms, double rows, double cost_ms) {
+  size_t i = 0;
+  while (i < gain_ms.size() && gain_ms[i] > 0 && gain_ms[i] * rows >= cost_ms) ++i;
+  return i;
+}
+
 struct ExpertOrder {
   explicit ExpertOrder(size_t n) : slot(n), id(n), scores(n), counts(n) {
     std::iota(slot.begin(), slot.end(), 0);
@@ -36,21 +191,6 @@ struct ExpertOrder {
   std::vector<int> slot, id;
   std::vector<uint64_t> scores;
   std::vector<uint32_t> counts;
-
-  // At a prompt boundary, credit the long-term distribution with a quarter of the observed slots.
-  // Load and multi-session placement leave lifetime counts in scores. Start fresh when such a seed is used.
-  bool observe_prompt(std::span<const uint32_t> decode, std::span<const uint64_t> heat, bool lifetime_scores) {
-    const uint64_t live = std::accumulate(counts.begin(), counts.end(), uint64_t{0}) +
-                          std::accumulate(decode.begin(), decode.end(), uint64_t{0});
-    if (!live && lifetime_scores) return false;
-    const double total = std::accumulate(heat.begin(), heat.end(), 0.0);
-    const double scale = total ? double(live) / (4 * total) : 0.0;
-    for (size_t i = 0; i < scores.size(); ++i) {
-      const uint64_t carry = lifetime_scores ? 0 : scores[i] / 2;
-      scores[i] = carry + counts[i] + decode[i] + uint64_t(scale * heat[i]);
-    }
-    return live != 0;
-  }
 
   void observe() {
     for (size_t i = 0; i < scores.size(); ++i) scores[i] = scores[i] / 2 + counts[i];
@@ -68,6 +208,47 @@ struct ExpertOrder {
       exchange(slot[*victim], slot[*incoming]);
       std::swap(slot[*victim], slot[*incoming]);
       std::iter_swap(victim, incoming);
+    }
+    return swaps;
+  }
+
+  // Swaps by the slots' host shares (by physical slot: the part of an expert's bytes there that is host memory)
+  // in place of their order: an expert in a slot of a larger share changes places with a lower scoring one in a slot
+  // of a smaller share, the swap taking the most off sum_e score_e share_e first, (score_e - score_f) (share_e -
+  // share_f), while that is at least min_gain.  Slots keep their shares; experts move (each swap one exchange(slot
+  // of the lower scoring expert, slot of the higher)).  Each step compares the best and worst expert of every two
+  // distinct shares, which are few (wholly device, wholly host, and the slots a page boundary or a plane's split cuts).
+  template <class Exchange>
+  size_t exchange_by_share(std::span<const double> share, const uint64_t* score, Exchange exchange,
+                           double min_gain = 0) {
+    std::vector<double> tiers(share.begin(), share.end());
+    std::sort(tiers.begin(), tiers.end());
+    tiers.erase(std::unique(tiers.begin(), tiers.end()), tiers.end());
+    auto less = [&](int a, int b) { return score[a] != score[b] ? score[a] < score[b] : a > b; };
+    std::vector<int> best(tiers.size()), worst(tiers.size());
+    size_t swaps = 0;
+    for (;; ++swaps) {
+      std::fill(best.begin(), best.end(), -1);
+      std::fill(worst.begin(), worst.end(), -1);
+      for (int e = 0; e < int(id.size()); ++e) {
+        const size_t t = size_t(std::lower_bound(tiers.begin(), tiers.end(), share[size_t(slot[size_t(e)])]) -
+                                tiers.begin());
+        if (best[t] < 0 || less(best[t], e)) best[t] = e;
+        if (worst[t] < 0 || less(e, worst[t])) worst[t] = e;
+      }
+      int in = -1, out = -1;  // in: the higher scoring expert, in the slot of the larger share
+      double gain = 0;
+      for (size_t lo = 0; lo < tiers.size(); ++lo)
+        for (size_t hi = lo + 1; hi < tiers.size(); ++hi) {
+          const int e = best[hi], f = worst[lo];
+          if (e < 0 || f < 0 || score[e] <= score[f]) continue;
+          const double g = double(score[e] - score[f]) * (tiers[hi] - tiers[lo]);
+          if (g > gain) gain = g, in = e, out = f;
+        }
+      if (in < 0 || gain < min_gain) break;
+      exchange(slot[size_t(out)], slot[size_t(in)]);
+      std::swap(id[size_t(slot[size_t(out)])], id[size_t(slot[size_t(in)])]);
+      std::swap(slot[size_t(out)], slot[size_t(in)]);
     }
     return swaps;
   }

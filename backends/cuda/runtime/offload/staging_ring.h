@@ -17,7 +17,7 @@ class CudaStream {
   }
   CudaStream(CudaStream&& rhs) noexcept : handle_(std::exchange(rhs.handle_, nullptr)) {}
   CudaStream(const CudaStream&) = delete;
-  void create() { CK(cudaStreamCreateWithFlags(&handle_, cudaStreamNonBlocking)); }
+  void create() { CK(create_stream_flags(&handle_, cudaStreamNonBlocking)); }
   operator cudaStream_t() const { return handle_; }
 
  private:
@@ -32,7 +32,7 @@ class CudaEvent {
   }
   CudaEvent(CudaEvent&& rhs) noexcept : handle_(std::exchange(rhs.handle_, nullptr)) {}
   CudaEvent(const CudaEvent&) = delete;
-  void create(unsigned flags = cudaEventDisableTiming) { CK(cudaEventCreateWithFlags(&handle_, flags)); }
+  void create(unsigned flags = cudaEventDisableTiming) { CK(create_event_flags(&handle_, flags)); }
   operator cudaEvent_t() const { return handle_; }
 
  private:

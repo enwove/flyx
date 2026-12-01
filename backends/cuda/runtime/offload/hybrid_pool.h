@@ -169,11 +169,14 @@ class HybridTuner {
 
 class HybridPool {
  public:
-  // threads: workers (0: the physical cores but one, at most kDefaultMaxThreads; the engine passes its ledger's:
-  // hybrid_pool_threads); isa: the widest
-  // instruction set to use.
+  // threads: workers (0: pool_threads of this process's cpu_budget, at most kDefaultMaxThreads; the engine passes its
+  // ledger's: hybrid_pool_threads); isa: the widest instruction set to use.  A worker the system cannot start (a
+  // container's pids limit, ulimit -u) throws the std::system_error after the workers started so far are stopped and
+  // joined: the caller goes on without the pool.
   HybridPool(int threads, CpuIsa isa);
   ~HybridPool();
+  // Testing: the worker of this index fails to start, as if the system refused its thread (-1: none).
+  static inline std::atomic<int> fail_worker_for_test{-1};
   HybridPool(const HybridPool&) = delete;
   HybridPool& operator=(const HybridPool&) = delete;
 
@@ -244,6 +247,10 @@ class HybridPool {
   static constexpr int kDefaultMaxThreads = 16;
 
  private:
+  // A worker's loop (`index` 0: the lead), until stop_workers.
+  void work(int index);
+  // Stops the workers and joins them (the destructor's, and a constructor's whose worker could not start).
+  void stop_workers() noexcept;
   struct Box {
     HybridMailbox* box = nullptr;
     uint32_t seen = 0;

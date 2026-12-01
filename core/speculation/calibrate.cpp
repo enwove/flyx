@@ -6,6 +6,7 @@
 
 #include "core/os/log.h"
 #include "core/os/os.h"
+#include "core/session/store.h"
 
 namespace flyx::spec {
 
@@ -21,8 +22,17 @@ class Scratch {
   Scratch(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
           const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by)
       : api_(api), prefill_(prefill), chunk_(std::max(1, chunk)), prompt_(prompt) {
-    if ((rc_ = api_->seq_new(bm, static_cast<int32_t>(prompt.size()) + kRoom, &seq_)) != 0) {
+    const int32_t ctx = static_cast<int32_t>(prompt.size()) + kRoom;
+    if ((rc_ = api_->seq_new(bm, ctx, &seq_)) != 0) {
       seq_ = nullptr;
+      // Refused for want of memory: what it asked (seq_new's layout: every position on the device, read exactly) and
+      // the reserve, past the device's free memory, is what it lacks.
+      const flyx_seq_layout all{ctx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+      flyx_seq_size size{};
+      flyx_memory_info mi{};
+      if (rc_ == FLYX_ERR_OOM && short_by && api_->seq_size && api_->memory && api_->seq_size(bm, &all, &size) == 0 &&
+          api_->memory(bm, &mi) == 0 && mi.total && size.device + keep_free > mi.free)
+        *short_by = size.device + keep_free - mi.free;
       return;
     }
     // A sequence that leaves the device less than `keep_free` is refused as out of memory before any kernel runs:
@@ -63,6 +73,34 @@ class Scratch {
     return true;
   }
 
+  // The prompt's state to host memory and back as a relayout takes a session's (Session::detach, attach): its
+  // checkpoint's snapshot saved to pieces of the backend's host memory, allocated then, and loaded into the sequence
+  // again; timed (wall clock).  false where the backend keeps no checkpoint at the prompt's end or a call failed.
+  bool timed_state(ScratchTimes* out) {
+    const int n = static_cast<int>(prompt_.size());
+    if (!seq_ || anchor_ < 0 || !api_->snapshot_bytes || !api_->snapshot_save || !api_->snapshot_load ||
+        api_->restore(seq_, kSlot, anchor_) != n)
+      return false;
+    constexpr uint64_t kPiece = SnapshotStore::kPieceBytes;
+    uint64_t bytes = 0;
+    if (api_->checkpoint(seq_, kSlot) != n || api_->snapshot_bytes(seq_, kSlot, 0, &bytes) != 0 || bytes == 0)
+      return false;
+    const double t0 = os::now_ms();
+    std::vector<HostBuffer> pieces;
+    std::vector<void*> at;
+    for (uint64_t off = 0; off < bytes; off += kPiece) {
+      pieces.emplace_back(api_, std::min(kPiece, bytes - off));
+      if (!pieces.back().get()) return false;
+      at.push_back(pieces.back().get());
+    }
+    const flyx_host_pieces src{at.data(), static_cast<int32_t>(at.size()), 0, kPiece};
+    if (api_->snapshot_save(seq_, kSlot, 0, &src, bytes) != n || api_->snapshot_load(seq_, &src, bytes, anchor_) != n)
+      return false;
+    out->state_ms = os::now_ms() - t0;
+    out->state_bytes = bytes;
+    return true;
+  }
+
  private:
   static constexpr int32_t kSlot = 0;
   const flyx_backend_api* api_;
@@ -78,7 +116,8 @@ class Scratch {
 
 int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<int32_t>& prompt, const std::vector<TimedGroup>& groups, int verbose, size_t plain,
-                uint64_t keep_free, uint64_t* short_by) {
+                uint64_t keep_free, uint64_t* short_by, ScratchTimes* times) {
+  if (times) *times = {};
   for (const TimedGroup& grp : groups) {
     grp.out->assign(grp.rounds->size(), 1.0);
     if (grp.timed) grp.timed->assign(grp.rounds->size(), false);
@@ -188,6 +227,7 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
       log::info("%s", line.c_str());
     }
   }
+  if (times && !fatal && !scratch.timed_state(times)) *times = {};
   return fatal;
 }
 
@@ -203,7 +243,8 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
 
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain,
-                uint64_t keep_free, uint64_t* short_by) {
+                uint64_t keep_free, uint64_t* short_by, ScratchTimes* times) {
+  if (times) *times = {};
   if (rounds.empty()) return 0;
   Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by);
   if (!scratch.seq()) return scratch.rc() ? scratch.rc() : -1;
@@ -217,6 +258,7 @@ int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
     // A warm-up only, but for plain decoding's round: a request that fails the same way says so.
     if (rc != 0) return i == plain ? rc : 0;
   }
+  if (times && !scratch.timed_state(times)) *times = {};
   return 0;
 }
 

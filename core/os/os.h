@@ -2,6 +2,7 @@
 // Everything that differs between operating systems lives behind this header.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -119,6 +120,65 @@ struct SystemMemory {
   uint64_t total = 0, available = 0;
 };
 SystemMemory system_memory();
+
+// Detailed host memory snapshot: machine figures, process resident parts, OS reserve watermark, and (on Linux)
+// the memory cgroup's counters so callers can measure host growth and detect cgroup-charged pinned memory.
+struct HostMemory {
+  uint64_t total = 0, available = 0;            // effective total / available (clamped by cgroup if tighter)
+  uint64_t host_total = 0, host_available = 0;  // machine physical RAM before cgroup clamp
+  // Linux /proc/meminfo max(CmaTotal, CmaFree): unmovable pinned allocations cannot claim MIGRATE_CMA pages even when
+  // clean file cache currently occupies CMA (counted in MemAvailable) or Linux 7.0 reports dynamic hugetlb CMA in
+  // CmaFree with CmaTotal=0.
+  uint64_t cma_free = 0;
+  uint64_t min_free = 0;                        // OS reserve watermark (Linux /proc/sys/vm/min_free_kbytes; 0 unknown)
+  // Linux kswapd watermark hysteresis band: sum_zones(high - low) * page_size from /proc/zoneinfo (fallback from
+  // min_free / watermark_scale_factor when /proc/zoneinfo is unreadable; 0 elsewhere).
+  uint64_t watermark_headroom = 0;
+  uint64_t process_rss = 0;                     // process resident set (Linux VmRSS / Windows WorkingSetSize)
+  uint64_t process_anon = 0;                    // process private resident bytes (Linux RssAnon / Windows PrivateWorkingSetSize)
+  uint64_t process_file = 0;                    // process file-backed resident bytes (Linux RssFile / Windows shared file WS)
+  uint64_t process_shmem = 0;                   // process shared resident bytes (Linux RssShmem / Windows SharedCommitUsage)
+  bool cgroup_v2 = false;                       // true when a Linux cgroup v2 hierarchy was read
+  uint64_t cgroup_limit = UINT64_MAX;           // tightest cgroup limit (UINT64_MAX when unlimited)
+  uint64_t cgroup_available = UINT64_MAX;       // least cgroup headroom (UINT64_MAX when unlimited)
+  uint64_t cgroup_non_file_available = UINT64_MAX;  // v2: least per-level (limit - max(held, anon + shmem + kernel))
+  uint64_t cgroup_current = 0;                  // cgroup memory.current (of tightest-headroom level)
+  uint64_t cgroup_anon = 0;                     // cgroup memory.stat: anon
+  uint64_t cgroup_shmem = 0;                    // cgroup memory.stat: shmem
+  uint64_t cgroup_kernel = 0;                   // cgroup memory.stat: kernel
+  uint64_t cgroup_file_mapped = 0;              // cgroup memory.stat: file_mapped
+  uint64_t cgroup_active_file = 0;              // cgroup memory.stat: active_file
+  uint64_t cgroup_inactive_file = 0;            // cgroup memory.stat: inactive_file
+  uint64_t cgroup_swap_limit = UINT64_MAX;      // cgroup memory.swap.max (0 when swap disabled; UINT64_MAX unlimited)
+
+  bool cgroup_limited() const { return cgroup_limit != UINT64_MAX; }
+  uint64_t cgroup_held() const {
+    return cgroup_current - std::min(cgroup_current, cgroup_active_file + cgroup_inactive_file);
+  }
+};
+HostMemory host_memory();
+
+// Test hook: overrides host_memory() (and therefore system_memory()) so unit tests do not depend on the host
+// machine's physical RAM, CMA, cgroup limits, or /proc/zoneinfo. Returns the previous override; pass an empty
+// function to restore real OS queries.
+std::function<HostMemory()> set_host_memory_for_test(std::function<HostMemory()> fn);
+
+struct ScopedHostMemoryForTest {
+  std::function<HostMemory()> prev;
+  explicit ScopedHostMemoryForTest(std::function<HostMemory()> fn) : prev(set_host_memory_for_test(std::move(fn))) {}
+  ~ScopedHostMemoryForTest() { set_host_memory_for_test(std::move(prev)); }
+  ScopedHostMemoryForTest(const ScopedHostMemoryForTest&) = delete;
+  ScopedHostMemoryForTest& operator=(const ScopedHostMemoryForTest&) = delete;
+};
+
+// Operating system name and kernel release (e.g. "Linux 7.0.0-43-generic", "Windows 10.0.26300"): distinguishes hosts
+// whose kernel memory accounting differs when persisting per-machine measurements.
+std::string os_release();
+
+// Installed GPU driver version string (Linux /sys/module/nvidia/version, Windows nvcuda.dll file version; empty when
+// unavailable): invalidates per-machine host-memory measurements across driver updates without touching the GPU.
+std::string gpu_driver_version();
+
 // The seconds the machine's processors have been busy since it started, all of them added up (a second of 16 busy
 // processors is 16): two readings give its load between them.  0 where the system does not say.
 double system_cpu_seconds();

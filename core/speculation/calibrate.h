@@ -35,9 +35,12 @@ struct TimedGroup {
 // where the failing call gave no status); another round's failure leaves it 0, as one that never ran.  keep_free: the
 // device memory the scratch sequence must leave free (the memory plan's reserve; 0: unchecked), else FLYX_ERR_OOM
 // before any kernel runs, *short_by (where given) the bytes it lacks.
+// times (where given): what the scratch sequence times at the end for the request plans (ScratchTimes).
+struct ScratchTimes;
 int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<int32_t>& prompt, const std::vector<TimedGroup>& groups, int verbose,
-                size_t plain = SIZE_MAX, uint64_t keep_free = 0, uint64_t* short_by = nullptr);
+                size_t plain = SIZE_MAX, uint64_t keep_free = 0, uint64_t* short_by = nullptr,
+                ScratchTimes* times = nullptr);
 
 // Whether costs of the same rounds timed at two contexts (`at_short`, `at_long`: ms a round, one each) are what a
 // device takes, not what another program's work on the machine made them: plain decoding's round (`plain`: one row,
@@ -53,6 +56,12 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
 // round's failure, 0.  keep_free and short_by as time_rounds'.
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain = SIZE_MAX,
-                uint64_t keep_free = 0, uint64_t* short_by = nullptr);
+                uint64_t keep_free = 0, uint64_t* short_by = nullptr, ScratchTimes* times = nullptr);
+
+// What the scratch sequence times at the end for the request plans (Engine::setup_request_plans); 0: not timed.
+struct ScratchTimes {
+  uint64_t state_bytes = 0;  // the prompt's state, a checkpoint's snapshot ...
+  double state_ms = 0;       // ... to host memory and back (pieces allocated, saved, loaded): a relayout's state
+};
 
 }  // namespace flyx::spec

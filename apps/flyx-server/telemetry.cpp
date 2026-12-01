@@ -76,15 +76,16 @@ uint64_t process_ram(uint64_t rss, uint64_t mapped, uint64_t locked) {
 
 // The engine's per-request plans (Engine::plan_boundary): whether they move, why not, the plan epoch and its recent
 // changes, oldest first; null without a model.
-ojson plan_json(const Engine* e) {
-  if (!e) return nullptr;
+// The served model's per-request plans, copied under the scheduler's engine lock (a keep-alive unload or a reload
+// replaces the engine on the scheduler thread); null while none is loaded.
+ojson plan_json(const Scheduler* sched) {
+  Scheduler::PlanState p;
+  if (!sched || !sched->plan_state(&p)) return nullptr;
   ojson changes = ojson::array();
-  for (const Engine::PlanChange& c : e->plan_changes())
+  for (const Engine::PlanChange& c : p.changes)
     changes.push_back({{"epoch", c.epoch}, {"type", c.type}, {"from", c.from}, {"to", c.to}, {"seconds", c.seconds},
                        {"bytes", c.bytes}, {"pages", c.pages}, {"why", c.why}});
-  return {{"dynamic", e->plan_dynamic()},
-          {"off", e->plan_dynamic() ? ojson(nullptr) : ojson(e->plan_dynamic_off())},
-          {"epoch", e->plan_epoch()},
+  return {{"dynamic", p.dynamic}, {"off", p.dynamic ? ojson(nullptr) : ojson(p.off)}, {"epoch", p.epoch},
           {"changes", changes}};
 }
 
@@ -285,7 +286,7 @@ ojson snapshot_json(const Server& s, int recent) {
                       {"enable_thinking", thinking_default(s.cfg.chat_defaults)},
                       {"cors", {{"loopback", s.cfg.cors_loopback}, {"any", s.cfg.cors_any}, {"origins", s.cfg.cors_origins}}}}},
           {"model", model},
-          {"plan", plan_json(served.sched ? served.sched->engine() : nullptr)},
+          {"plan", plan_json(served.sched.get())},
           {"sampling_defaults", served.sampling ? ojson(served.sampling->describe()) : ojson(nullptr)},
           {"state", state},
           {"rates", {{"decode_tok_s", t.decode_tok_s},

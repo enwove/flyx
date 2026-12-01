@@ -16,18 +16,29 @@
 #include "backends/cuda/regions/layers.h"
 #include "core/interfaces/memory_policy.h"
 
+#include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace flyx::cuda {
 
 thread_local std::string g_error;
 
 void ck(cudaError_t e, const char* what) {
-  if (e != cudaSuccess) throw CudaError(std::string(what) + ": " + cudaGetErrorString(e));
+  if (e == cudaSuccess) return;
+  if (e == cudaErrorMemoryAllocation) {
+    (void)cudaGetLastError();  // not sticky: clear it
+    const std::string msg = std::string(what) + ": " + cudaGetErrorString(e);
+    if (what && std::strstr(what, "cudaHostAlloc")) throw OutOfHostMemory(msg);
+    throw OutOfDeviceMemory(msg);
+  }
+  throw CudaError(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 // An ask in MiB, or in KiB below one (a W12 head's last parts are a few KB), a decimal below 10: not "0 MiB".
@@ -43,7 +54,33 @@ static std::string asked(size_t bytes) {
 // Only the loader test executable supplies these. The production module always calls the driver.
 void test_device_room(size_t bytes);
 cudaError_t test_cuda_malloc(void** ptr, size_t bytes);
+cudaError_t test_cuda_stream_create(cudaStream_t* out, unsigned flags, int priority, bool with_priority);
+cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags);
 #endif
+
+cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_stream_create(out, flags, 0, false);
+#else
+  return cudaStreamCreateWithFlags(out, flags);
+#endif
+}
+
+cudaError_t create_stream_priority(cudaStream_t* out, unsigned flags, int priority) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_stream_create(out, flags, priority, true);
+#else
+  return cudaStreamCreateWithPriority(out, flags, priority);
+#endif
+}
+
+cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_event_create(out, flags);
+#else
+  return cudaEventCreateWithFlags(out, flags);
+#endif
+}
 
 void device_room(size_t bytes, size_t floor) {
 #ifdef FLYX_TEST_DEVICE_ALLOC
@@ -94,6 +131,82 @@ int fail(const std::string& m) {
 int fail_oom(const std::string& m) {
   g_error = m;
   return FLYX_ERR_OOM;
+}
+
+namespace {
+std::atomic<bool> g_device_lost{false};
+std::mutex g_device_lost_mu;
+std::string g_device_lost_why;  // under g_device_lost_mu: the message naming the first error
+std::atomic<int> g_device_lost_answer{-1};
+
+// Whether the device's context failed: a sticky error (cudaErrorIllegalAddress, cudaErrorLaunchFailure,
+// cudaErrorUnknown, ...) comes back from every call after it, so the device still fails to synchronize once an error
+// the context does not keep (cleared by cudaGetLastError) is gone.  *why: the device's error.
+bool context_failed(std::string* why) {
+  if (const int answer = g_device_lost_answer.load(std::memory_order_relaxed); answer >= 0) {
+    *why = "the device's error (test)";
+    return answer == 1;
+  }
+  (void)cudaGetLastError();
+  if (cudaDeviceSynchronize() == cudaSuccess) return false;
+  (void)cudaGetLastError();
+  const cudaError_t again = cudaDeviceSynchronize();
+  if (again == cudaSuccess) return false;
+  *why = std::string(cudaGetErrorName(again)) + ": " + cudaGetErrorString(again);
+  return true;
+}
+}  // namespace
+
+bool device_lost() { return g_device_lost.load(std::memory_order_acquire); }
+
+int fail_device_lost() {
+  std::lock_guard<std::mutex> lock(g_device_lost_mu);
+  g_error = g_device_lost_why;
+  return FLYX_ERR_DEVICE;
+}
+
+int fail_exception(const std::exception& e, const std::string& what) {
+  if (device_lost()) return fail_device_lost();
+  std::string device;
+  if (context_failed(&device)) {
+    {
+      std::lock_guard<std::mutex> lock(g_device_lost_mu);
+      if (g_device_lost_why.empty())
+        g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
+                            "); every later call on the GPU fails the same way: restart flyx";
+    }
+    g_device_lost.store(true, std::memory_order_release);
+    return fail_device_lost();
+  }
+  if (dynamic_cast<const OutOfDeviceMemory*>(&e)) return fail_oom(what + e.what());
+  return fail(what + e.what());
+}
+
+void device_lost_for_test(int answer) {
+  g_device_lost_answer.store(answer, std::memory_order_relaxed);
+  if (answer >= 0) return;
+  std::lock_guard<std::mutex> lock(g_device_lost_mu);
+  g_device_lost_why.clear();
+  g_device_lost.store(false, std::memory_order_release);
+}
+
+// The models open_model opened and close_model has not closed yet (open_models_pinned).
+namespace {
+std::mutex g_open_models_mu;
+std::vector<const flyx_bmodel*> g_open_models;
+
+void note_open_model(const flyx_bmodel* m, bool open) {
+  std::lock_guard<std::mutex> lock(g_open_models_mu);
+  if (open) g_open_models.push_back(m);
+  else g_open_models.erase(std::remove(g_open_models.begin(), g_open_models.end(), m), g_open_models.end());
+}
+}  // namespace
+
+uint64_t open_models_pinned() {
+  std::lock_guard<std::mutex> lock(g_open_models_mu);
+  uint64_t held = 0;
+  for (const flyx_bmodel* m : g_open_models) held += m->pinned_bytes;
+  return held;
 }
 
 int no_sequence(const char* call) {
@@ -893,12 +1006,64 @@ int probe(flyx_device_info* out) {
   out->mem_free = fr;
   out->mem_total = tot;
   out->reserve_floor = device_reserve_floor();
+  out->max_prefill_rows = kMaxPrefillRows;
   return 0;
 }
 
+// The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
+// estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
+// passes' alignment and the rounds' widest rows.
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_after_weights) {
+  const flyx_model_desc* desc = &d;
+  m->need = row_needs(m);
+  for (int i = 0; i < desc->n_weights; ++i) m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8;
+  // Prefill passes must start at multiples of the chunk to reproduce a longer pass (numerics.md: K).
+  bool chunked = !m->states.gdn.empty();
+  for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd);
+  m->prefill_align = chunked ? gdn_chunk_align() : 1;
+  // Wide lookup rounds (up to FLYX_MAX_WIDE_ROWS rows, every row the 1..16-row bits): wide=1, or wide=auto where
+  // every projection of the stack is NVFP4 (17..64-row GEMMs that read the weights once) and 24 GB of the GPU stay
+  // free for the sequences' wider round buffers.
+  if (m->opt.wide != 1) {
+    bool nvfp4 = true;
+    std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks run no wide round
+    for (const Block& b : m->blocks)
+      if (const auto* t = std::get_if<MtpBlock>(&b)) {
+        if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
+        if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
+      }
+    for (size_t i = 0; i < m->blocks.size(); ++i) {
+      if (mtp_parts[i]) continue;
+      const Block& b = m->blocks[i];
+      if (const auto* g = std::get_if<GdnBlock>(&b)) nvfp4 = nvfp4 && g->w_in.q && g->w_out.q;
+      else if (const auto* a = std::get_if<AttnBlock>(&b)) nvfp4 = nvfp4 && a->w_in.q && a->w_out.q;
+      else if (const auto* f = std::get_if<MlpBlock>(&b)) nvfp4 = nvfp4 && f->w_gu.q && f->w_down.q;
+      else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) nvfp4 = false;
+    }
+    size_t free_b = 0, total_b = 0;
+    const bool have_free =
+        free_after_weights ? (free_b = size_t(*free_after_weights), true) : gpu_memory(&free_b, &total_b);
+    const bool roomy = have_free && free_b >= size_t(24) * 1000000000;
+    if (m->opt.wide == 2 || (nvfp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;
+  }
+  // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
+  // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of
+  // more drafts are refused (said at load).
+  if (m->opt.wide == 0 && m->dv_block >= 0)
+    m->wide_rows = std::max(m->wide_rows,
+                            std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m, m->dv_block).tree_width + 1));
+}
+
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+  struct ForgetOnFail {
+    bool armed = true;
+    ~ForgetOnFail() {
+      if (armed) forget_f32_copies();
+    }
+  } forget_on_fail;
   if (!out) return fail("missing model output");
   *out = nullptr;
+  if (device_lost()) return fail_device_lost();
   if (!desc || desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
@@ -1045,59 +1210,29 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (!supported(m.get(), b, &why)) return fail(why);
     make_draft_weights(m.get());
     t[3] = load_clock();
-    m->need = row_needs(m.get());
-    for (int i = 0; i < desc->n_weights; ++i) m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8;
-    // Prefill passes must start at multiples of the chunk to reproduce a longer pass (numerics.md: K).
-    bool chunked = !m->states.gdn.empty();
-    for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd);
-    m->prefill_align = chunked ? gdn_chunk_align() : 1;
-    // Wide lookup rounds (up to FLYX_MAX_WIDE_ROWS rows, every row the 1..16-row bits): wide=1, or wide=auto where
-    // every projection of the stack is NVFP4 (17..64-row GEMMs that read the weights once) and 24 GB of the GPU stay
-    // free for the sequences' wider round buffers.
-    if (m->opt.wide != 1) {
-      bool nvfp4 = true;
-      std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks run no wide round
-      for (const Block& b : m->blocks)
-        if (const auto* t = std::get_if<MtpBlock>(&b)) {
-          if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
-          if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
-        }
-      for (size_t i = 0; i < m->blocks.size(); ++i) {
-        if (mtp_parts[i]) continue;
-        const Block& b = m->blocks[i];
-        if (const auto* g = std::get_if<GdnBlock>(&b)) nvfp4 = nvfp4 && g->w_in.q && g->w_out.q;
-        else if (const auto* a = std::get_if<AttnBlock>(&b)) nvfp4 = nvfp4 && a->w_in.q && a->w_out.q;
-        else if (const auto* f = std::get_if<MlpBlock>(&b)) nvfp4 = nvfp4 && f->w_gu.q && f->w_down.q;
-        else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) nvfp4 = false;
-      }
-      size_t free_b = 0, total_b = 0;
-      const bool roomy = gpu_memory(&free_b, &total_b) && free_b >= size_t(24) * 1000000000;
-      if (m->opt.wide == 2 || (nvfp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;
-    }
-    // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
-    // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of
-    // more drafts are refused (said at load).
-    if (m->opt.wide == 0 && m->dv_block >= 0)
-      m->wide_rows = std::max(m->wide_rows,
-                              std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m.get(), m->dv_block).tree_width + 1));
+    settle_rows(m.get(), *desc);
     // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
     // (device_malloc) and go without where none is.
     if (!m->offload || m->offload->allows_batched_rounds()) alloc_batch(m.get());  // rounds of several sequences
-    CK(cudaEventCreateWithFlags(&m->prefill_ev, cudaEventDisableTiming));
+    CK(create_event_flags(&m->prefill_ev, cudaEventDisableTiming));
     t[4] = load_clock();
     make_head_fp8(m.get());
     make_head_w12(m.get());
     CK(cudaDeviceSynchronize());
     t[5] = load_clock();
-  } catch (const OutOfDeviceMemory&) {
+  } catch (const OutOfDeviceMemory& e) {
     // Not the free memory at the start: on Windows that leaves out what other programs hold until the GPU runs short.
     // Past the free memory, what this process holds (the weights so far and its CUDA runtime) where the system says,
-    // else the weights so far: the rest is other programs'.
+    // else the weights so far: the rest is other programs'.  Sample before releasing partial allocations.
     size_t free = 0, total = 0;
     const bool mem_ok = gpu_memory(&free, &total) && total > 0;
     const size_t process = gpu_process_memory();
-    const bool runtime_known = process > 0 && process >= m->bytes;
-    const size_t own = runtime_known ? process : m->bytes;
+    const size_t held = m->bytes;
+    m.reset();
+    if (device_lost()) return fail_device_lost();
+    if (std::string device; context_failed(&device)) return fail_exception(e, "uploading weights: ");
+    const bool runtime_known = process > 0 && process >= held;
+    const size_t own = runtime_known ? process : held;
     const size_t others = mem_ok && total > free && total - free > own ? total - free - own : 0;
     const bool has_others =
         others >= (runtime_known ? interfaces::kClosableOthersKnownBytes : interfaces::kClosableOthersUnknownBytes);
@@ -1122,7 +1257,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
                        : "Use a smaller quantization.");
     return fail_oom(std::string(head) + " " + advice);
   } catch (const std::exception& e) {
-    return fail(std::string("uploading weights: ") + e.what());
+    m.reset();
+    return fail_exception(e, "uploading weights: ");
   }
   if (m->verbose) {
     std::fprintf(stderr, "flyx-cuda: weights %.2f GB on the GPU", m->bytes / 1e9);
@@ -1150,12 +1286,15 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
                  t[5] - t[0], t[1] - t[0], t[2] - t[1], L.file_bytes / 1e9, L.pack_s, L.copy_s, t[3] - t[2],
                  t[4] - t[3], t[5] - t[4]);
   }
+  note_open_model(m.get(), true);
   *out = m.release();
+  forget_on_fail.armed = false;
   return 0;
 }
 
 void close_model(flyx_bmodel* m) {
   if (!m) return;
+  note_open_model(m, false);
   const auto& batch = m->batch;
   if (batch && m->verbose && batch->launched)
     std::fprintf(stderr,
@@ -1166,6 +1305,7 @@ void close_model(flyx_bmodel* m) {
   if (m->offload) m->offload->report(stderr);
   if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;
+  forget_f32_copies();
 }
 
 const char* last_error() { return g_error.c_str(); }
@@ -1189,6 +1329,83 @@ void pinned_free(void* p) {
 
 const char* draft_weights_active(flyx_bmodel* m) { return m ? m->active_draft_weights.c_str() : ""; }
 
+// Measures host-to-device transfer rate along prefill's pinned staging path (portable page-locked host memory ->
+// device memory via cudaMemcpyAsync on a non-blocking stream). Tries 64 MiB first (falls back to 16 MiB if memory
+// is tight), pre-touches host pages, runs one warmup copy plus three event-timed copies, and takes the median.
+int measure_link_rate(double* bytes_per_ms) {
+  if (!bytes_per_ms) return fail("link_rate: null output");
+  *bytes_per_ms = 0;
+  if (device_lost()) return fail_device_lost();
+  if (cudaSetDevice(0) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return fail("link_rate: no CUDA device");
+  }
+  void* host = nullptr;
+  void* dev = nullptr;
+  size_t bytes = 0;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t t0 = nullptr, t1 = nullptr;
+  struct Guard {
+    void*& host;
+    void*& dev;
+    cudaStream_t& stream;
+    cudaEvent_t& t0;
+    cudaEvent_t& t1;
+    ~Guard() {
+      if (stream && !device_lost()) (void)cudaStreamSynchronize(stream);
+      if (t0) (void)cudaEventDestroy(t0);
+      if (t1) (void)cudaEventDestroy(t1);
+      if (stream) (void)cudaStreamDestroy(stream);
+      if (dev) (void)cudaFree(dev);
+      if (host) (void)cudaFreeHost(host);
+    }
+  } guard{host, dev, stream, t0, t1};
+
+  for (const size_t try_bytes : {size_t(64) << 20, size_t(16) << 20}) {
+    if (cudaHostAlloc(&host, try_bytes, cudaHostAllocPortable) != cudaSuccess) {
+      (void)cudaGetLastError();
+      host = nullptr;
+      continue;
+    }
+    try {
+      dev = device_malloc(try_bytes);
+      bytes = try_bytes;
+      break;
+    } catch (const OutOfDeviceMemory&) {
+      (void)cudaFreeHost(host);
+      host = nullptr;
+      dev = nullptr;
+    } catch (const CudaError& e) {
+      return fail_exception(e, "link_rate: ");
+    }
+  }
+  if (!bytes) return fail("link_rate: out of memory for staging probe");
+
+  std::memset(host, 0x5a, bytes);
+  try {
+    CK(create_stream_flags(&stream, cudaStreamNonBlocking));
+    CK(create_event_flags(&t0, cudaEventDefault));
+    CK(create_event_flags(&t1, cudaEventDefault));
+    // Warmup copy to settle DMA queues and page tables before timing.
+    CK(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream));
+    CK(cudaStreamSynchronize(stream));
+    float ms[3] = {0, 0, 0};
+    for (int i = 0; i < 3; ++i) {
+      CK(cudaEventRecord(t0, stream));
+      CK(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream));
+      CK(cudaEventRecord(t1, stream));
+      CK(cudaEventSynchronize(t1));
+      CK(cudaEventElapsedTime(&ms[i], t0, t1));
+    }
+    std::sort(ms, ms + 3);
+    if (!(ms[1] > 0.0f)) return fail("link_rate: zero elapsed transfer time");
+    *bytes_per_ms = double(bytes) / double(ms[1]);
+    return 0;
+  } catch (const CudaError& e) {
+    return fail_exception(e, "link_rate: ");
+  }
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -1196,7 +1413,7 @@ const flyx_backend_api kApi = {
     prefill_align, device_stats, ready, set_reply, snapshot_bytes, snapshot_save, snapshot_load, launch_batch,
     pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size, trim, graph_stats, prefill_snapshot,
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
-    request_boundary, set_expert_residency, plan_facts, plan_apply, prefill_rows_like,
+    request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
 };
 
 }  // namespace flyx::cuda

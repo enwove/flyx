@@ -28,6 +28,7 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure*
     if (failure) *failure = InitFailure::kBudget;
     return refused(std::move(why));
   }
+  const auto hk_before = e_->begin_host_keep_measure(plan);
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
     e_->release_mapped(plan.size.host_mapped);
     host_lease_.release();
@@ -41,6 +42,7 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure*
     }
     return refused("seq_new: " + seq_err);
   }
+  if (hk_before) e_->observe_session_alloc(plan, *hk_before);
   plan_ = plan;
   init_error_.clear();
   return true;
@@ -109,23 +111,33 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
     out->ms = os::now_ms() - parked.t0;
     return *err = "relayout: " + refused, false;
   }
-  out->moved = true;
   needs_reset_ = false;
   int pos = 0;
-  std::string lost;
   if (parked.at > 0) {
     const size_t at = size_t(parked.at);
     const int32_t anchor = at < tokens_.size() ? tokens_[at] : at < next.size() ? next[at] : 0;
     const flyx_host_pieces src{parked.at_piece.data(), static_cast<int32_t>(parked.at_piece.size()), 0, Parked::kPiece};
     pos = api->snapshot_load(seq_, &src, parked.bytes, anchor);
     if (pos != parked.at) {
+      // The state does not load on `to` (a snapshot binds the caches' formats and the rows exact attention computed:
+      // a layout that adds or drops a copy, or moves the switch, takes none).  `to` is given up as a refused layout
+      // is, the state kept parked for another one (the layout it left loads it): a move that lost a long state cost
+      // its whole prefill again (a 40K-token conversation's next turn, 14 s).
       const char* detail = api->last_error();
-      lost = pos < 0 ? std::string("relayout: snapshot_load") + (detail && *detail ? std::string(": ") + detail : "")
-                     : "relayout: the state came back at another position";
-      pos = 0;
-      needs_reset_ = api->rewind(seq_, 0, next.empty() ? 0 : next.front()) != 1;
+      const std::string why =
+          pos < 0 ? std::string("relayout: snapshot_load") + (detail && *detail ? std::string(": ") + detail : "")
+                  : "relayout: the state came back at another position";
+      api->seq_free(seq_);
+      seq_ = nullptr;
+      e_->release_mapped(to.size.host_mapped);
+      host_lease_.release();
+      lease_.release();
+      init_error_ = "the session is between layouts";
+      out->ms = os::now_ms() - parked.t0;
+      return *err = why + " (the state kept for another layout)", false;
     }
   }
+  out->moved = true;
   // The new sequence holds the state at `pos` and no checkpoint.  Its bits are the old sequence's there, so the round
   // tail, the canonical prefix and the disk lineage up to `pos` still hold.
   for (auto& ck : ck_) ck = {};
@@ -142,13 +154,22 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
   out->at = pos;
   out->ms = os::now_ms() - parked.t0;
   parked = {};
-  if (!lost.empty()) return *err = lost, false;
   return true;
 }
 
 void Session::abandon(Parked& parked) {
   if (seq_) return;
+  // Nothing of the conversation stays: a history kept here matched its next turn to this session, which the prefix
+  // cache handed back by its capacity to fail ("the session has no sequence"), turn after turn.  No plan either: no
+  // capacity, no bytes, no room it would free (PrefixCache::acquire releases it).
   forget_state();
+  history_.clear();
+  history_text_.clear();
+  history_encoding_ = {};
+  history_media_.clear();
+  history_images_.clear();
+  plan_ = {};
+  init_error_ = "the session's state was given up: no layout could be made for it";
   parked = {};
 }
 
@@ -172,7 +193,7 @@ bool Session::relayout(const plan::SessionPlan& to, const std::vector<int32_t>& 
     return false;
   }
   if (attach(to, parked, next, out, err)) return true;
-  if (seq_) return false;  // on `to`, the state lost
+  if (seq_) return false;
   // `to` refused: the layout the session left, its state loaded there; else none, and the state forgotten.
   const std::string refused = *err;
   const plan::SessionPlan back = parked.plan;

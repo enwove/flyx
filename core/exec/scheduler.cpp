@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <thread>
 
@@ -169,7 +170,7 @@ Scheduler::Scheduler(const std::string& model, const EngineOptions& eo, const Sc
       log::info("flyx: removed %s of snapshots in %s that ended flyx processes left behind",
                 gb(store_.stale_freed()).c_str(), opt_.disk_cache_dir.c_str());
   }
-  if (!file_.open(model, &load_error_, eo_.allow_path) || !tok_.load(file_, &load_error_)) return;
+  if (!file_.open(model, &load_error_, eo_.allow_path, eo_.shards) || !tok_.load(file_, &load_error_)) return;
   std::string chat_err;  // as Engine::load: only a template given at start-up must work
   EngineOptions env = eo_;
   apply_environment(&env);
@@ -228,10 +229,82 @@ bool Scheduler::load(std::string* err) {
   ctx_ = engine_->options().max_ctx;
   load_s_ = (os::now_ms() - t0) / 1000;
   last_active_ = os::now_ms();
-  publish_model();
+  publish_model();  // the load's plan (its full-context sessions), before the reserved session's lease
+  reserve_session();
   if (opt_.verbose || thread_.joinable())
     log::info("flyx: model loaded in %.2f s", (os::now_ms() - t0) / 1000);
   return true;
+}
+
+namespace {
+
+// The loaded sessions' method with every K/V position and copy on the GPU, at the fewest positions whose device bytes
+// reach `like`'s, or where those exceed `room`, the most that stay within it (seq_size grows with the positions:
+// bisected): `like`'s GPU memory without its host part.
+bool gpu_part_of(const Engine& engine, const plan::SessionPlan& like, uint64_t room, plan::SessionPlan* out,
+                 std::string* err) {
+  flyx_seq_layout layout = like.layout;
+  layout.device_positions = INT32_MAX;
+  layout.copy_host = 0;
+  plan::SessionPlan reaching, within;
+  for (int lo = 1, hi = like.layout.max_ctx; lo <= hi;) {
+    layout.max_ctx = lo + (hi - lo) / 2;
+    plan::SessionPlan p;
+    if (!engine.session_plan(layout, &p, err)) return false;
+    if (p.size.device >= like.size.device) {
+      reaching = p;
+      hi = layout.max_ctx - 1;
+    } else {
+      within = p;
+      lo = layout.max_ctx + 1;
+    }
+  }
+  *out = reaching.layout.max_ctx && reaching.size.device <= room ? reaching : within;
+  if (!out->layout.max_ctx || out->size.device > room) *err = "not one position on the GPU in the room left";
+  return out->layout.max_ctx && out->size.device <= room;
+}
+
+}  // namespace
+
+// The GPU memory the load counted for the first request's session, taken with the load: a program that takes the GPU's
+// memory after the load would otherwise leave that request no session.  Sized for a request with no max_tokens (the
+// engine's default output limit: --max-tokens, the model's own, else to the context's end), which a chat request
+// takes unless it names a shorter reply; a long context's host K/V is not pinned for it:
+// - where that session keeps every K/V position and copy on the GPU, it is made now (PrefixCache::reserve), and the
+//   first request runs in it, as does any request it is long enough for; one that needs more grows it;
+// - where part of it would be host memory (K/V past the GPU's part, copies kept there), only its GPU memory is held,
+//   in a session with every position on the GPU that no request runs in (PrefixCache::hold), given back as the first
+//   request asks for its session, which is then made in that memory.
+void Scheduler::reserve_session() {
+  GenerateRequest unbounded;
+  unbounded.prompt = {0};
+  const plan::SessionPlan wanted = max_sessions_ == 1 ? engine_->full_session()
+                                                      : engine_->plan_for_capacity(request_capacity(*engine_, unbounded));
+  const bool on_gpu = wanted.size.device_positions >= wanted.layout.max_ctx &&
+                      std::min(wanted.layout.copy_host, wanted.size.copies) == 0;
+  const double t0 = os::now_ms();
+  std::string err;
+  plan::SessionPlan part;
+  const uint64_t room = engine_->ledger().budget() ? engine_->ledger().available() : UINT64_MAX;
+  const Session* s = on_gpu                                           ? prefix_cache_->reserve(wanted, &err)
+                     : gpu_part_of(*engine_, wanted, room, &part, &err) ? prefix_cache_->hold(part, &err)
+                                                                        : nullptr;
+  if (!s) {
+    log::warn("flyx: no session reserved at load (%s): the first request makes its own", err.c_str());
+    return;
+  }
+  if (on_gpu) {
+    log::info("flyx: a session reserved at load for the first request: %d tokens (a request with no max_tokens fits), "
+              "%s of GPU memory and %s of host memory (%.0f ms); a request needing more grows it",
+              s->capacity(), gb(s->bytes().device).c_str(), gb(s->bytes().host).c_str(), os::now_ms() - t0);
+  } else {
+    log::info("flyx: GPU memory held at load for the first request's session: %s (and %s of host memory, %.0f ms), "
+              "the GPU part of the %d-token session a request with no max_tokens takes (%s on the GPU, %s in host "
+              "memory), made in it when the first request comes",
+              gb(s->bytes().device).c_str(), gb(s->bytes().host).c_str(), os::now_ms() - t0, wanted.layout.max_ctx,
+              gb(wanted.size.device).c_str(), gb(wanted.size.host).c_str());
+  }
+  telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
 }
 
 void Scheduler::publish_model() {
@@ -286,6 +359,16 @@ void Scheduler::telemetry(TelemetrySnapshot* out, flyx_device_stats* device, boo
   std::shared_lock<std::shared_mutex> lock(engine_mu_);
   *device_ok = engine_ && engine_->device_stats(device);
   if (engine_ && engine_->plan_shadow()) out->plan_json = plan_record_json(engine_->plan_shadow()->last(), /*compact=*/true);
+}
+
+bool Scheduler::plan_state(PlanState* out) const {
+  std::shared_lock<std::shared_mutex> lock(engine_mu_);
+  if (!engine_) return false;
+  out->dynamic = engine_->plan_dynamic();
+  out->off = engine_->plan_dynamic_off();
+  out->epoch = engine_->plan_epoch();
+  out->changes = engine_->plan_changes();
+  return true;
 }
 
 void Scheduler::cancel_all_locked(bool closing) {
@@ -416,6 +499,11 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
       *status = 503;
       return nullptr;
     }
+    if (!device_failure_.empty()) {
+      *err = device_failure_;
+      *status = 503;
+      return nullptr;
+    }
     if (static_cast<int>(queue_.size()) >= opt_.queue_limit) {
       *err = "server busy: " + std::to_string(queue_.size()) + " requests waiting";
       *status = 503;
@@ -473,11 +561,17 @@ void Scheduler::loop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (true) {
     if (running_.empty()) {
-      cv_.wait_for(lock, std::chrono::seconds(1), [&] { return stop_ || !queue_.empty(); });
+      // Nothing runs: wait for the queue or the sessions to change (admit_due_: a job added or cancelled, a session
+      // freed), else a second for the queue's time limits.  Woken by a queue that only held a job waiting, the thread
+      // spun: admit() retried it at once, a core at 100% with the GPU idle.
+      cv_.wait_for(lock, std::chrono::seconds(1), [&] { return stop_ || (admit_due_ && !queue_.empty()); });
       if (stop_) break;
       if (queue_.empty()) {
+        admit_due_ = false;  // a session freed with nothing queued: nothing to admit
         const double idle = os::now_ms() - last_active_;
-        if (opt_.idle_unload_ms > 0 && prefix_cache_ && prefix_cache_->size() > 0 && idle > opt_.idle_unload_ms) {
+        // The sessions, and the GPU memory the load held for the first request's session (in no slot).
+        if (opt_.idle_unload_ms > 0 && prefix_cache_ && (prefix_cache_->size() > 0 || prefix_cache_->holds()) &&
+            idle > opt_.idle_unload_ms) {
           const uint64_t before = engine_->ledger().used();
           prefix_cache_->clear();
           telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), {});
@@ -492,7 +586,6 @@ void Scheduler::loop() {
         }
         continue;
       }
-      admit_due_ = true;
     }
     // Queued requests start when the queue or the sessions in use changed, and
     // now and then for the ones that have waited too long.  Shutting down:
@@ -536,28 +629,38 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
   // where it is and does not hold up the ones behind it.  Only this thread
   // takes jobs out of the queue, so an index stays good while mu_ is released.
   bool waiting_for_bytes = false;
+  // A job out of the queue before it starts: its error (or cancellation) goes out, recorded as such.
+  auto refuse = [&](size_t at, const std::shared_ptr<Job>& job, const std::string& reason, bool cancelled,
+                    double waited_ms) {
+    queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(at));
+    RequestRecord rec;
+    rec.label = job->in_.label;
+    rec.response_id = job->in_.response_id;
+    rec.finished_at = os::unix_seconds();
+    rec.queue_ms = waited_ms;
+    rec.status = cancelled ? "cancelled" : "error";
+    rec.superseded = cancelled && job->superseded_.load();
+    if (!cancelled) rec.error = reason;
+    JobEvent refused{JobEvent::kError, reason, {}, {}, 0};
+    refused.superseded = rec.superseded;
+    refused.unavailable = !cancelled || job->closed_.load();
+    telemetry_->finish(0, std::move(rec));
+    job->push(std::move(refused));
+  };
   for (size_t i = 0; i < queue_.size();) {
     std::shared_ptr<Job> job = queue_[i];
     const bool cancelled = job->cancelled_.load();
     const double waited_ms = os::now_ms() - job->queued_at_;
-    if (cancelled || waited_ms > opt_.queue_timeout_ms) {
-      queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(i));
-      const bool closing = job->closed_.load();
-      const char* reason =
-          closing ? "the server is changing models" : cancelled ? "cancelled" : "timed out waiting in the queue";
-      RequestRecord rec;
-      rec.label = job->in_.label;
-      rec.response_id = job->in_.response_id;
-      rec.finished_at = os::unix_seconds();
-      rec.queue_ms = waited_ms;
-      rec.status = cancelled ? "cancelled" : "error";
-      rec.superseded = cancelled && job->superseded_.load();
-      if (!cancelled) rec.error = reason;
-      JobEvent refused{JobEvent::kError, reason, {}, {}, 0};
-      refused.superseded = rec.superseded;
-      refused.unavailable = !cancelled || closing;
-      telemetry_->finish(0, std::move(rec));
-      job->push(std::move(refused));
+    const bool device_failed = !device_failure_.empty();
+    if (cancelled || device_failed || waited_ms > opt_.queue_timeout_ms) {
+      // A time limit says what the job waited for (it waited without a thread turning: loop()).
+      const std::string reason = job->closed_.load() ? "the server is changing models"
+                                 : cancelled         ? "cancelled"
+                                 : device_failed     ? device_failure_
+                                 : job->waits_for_.empty()
+                                     ? "timed out waiting in the queue"
+                                     : "timed out waiting in the queue for " + job->waits_for_;
+      refuse(i, job, reason, cancelled, waited_ms);
       continue;
     }
     if (waiting_for_bytes || static_cast<int>(running_.size()) >= max_sessions_) {
@@ -568,6 +671,16 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     std::unique_ptr<Running> r;
     const Start how = start(job, &r);
     lock.lock();
+    if (how == Start::kPressure && running_.empty()) {
+      // No request runs, so none will free memory: the sessions at rest were counted as its room
+      // (PrefixCache::acquire) and still the device or host memory is short.  Refused now, not left to its time
+      // limit (it waited 600 s for room nothing would give).
+      refuse(i, job,
+             "not enough memory for this request's session, and no running request would free any (" + job->waits_for_ +
+                 ")",
+             false, os::now_ms() - job->queued_at_);
+      continue;
+    }
     if (how == Start::kWaits || how == Start::kPressure) {
       // A busy history blocks only its continuations. Once a request needs memory,
       // younger jobs cannot claim the bytes it is waiting for. Still service cancellation and expiry.
@@ -586,6 +699,21 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
 }
 
 void Scheduler::failed(Running& r, JobEvent ev) {
+  // A device whose context failed fails this request and every later one the same way: say so, once, and refuse the
+  // rest (submit, admit) rather than let each fail on its own.
+  std::string why;
+  if (engine_ && engine_->device_failed(&why)) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (device_failure_.empty()) {
+        device_failure_ = why;
+        admit_due_ = true;
+        log::error("flyx: %s", why.c_str());
+      }
+    }
+    ev.text = why;
+    ev.unavailable = true;
+  }
   r.rec.finished_at = os::unix_seconds();
   r.rec.ttft_ms = r.job->ttft_ms_;
   r.rec.status = "error";
@@ -623,7 +751,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
   }
   PrefixCache::Choice choice;
   Session* history = prefix_cache_->history(job->prompt_, &choice, job->resume_assignment_, in.session_key);
-  if (choice.busy) return Start::kWaits;
+  if (choice.busy) return job->waits_for_ = "its conversation's session, busy with another request", Start::kWaits;
   plan::SessionPlan plan;
   if (job->pending_) {
     r->prepared = std::move(job->pending_->request);
@@ -662,6 +790,16 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
     if (choice.busy || choice.pressure) {
       job->pending_ = std::make_unique<Job::Pending>(Job::Pending{std::move(r->prepared), plan});
+      if (choice.pressure) {
+        char text[200];
+        std::snprintf(text, sizeof text,
+                      "room for its session: it needs %.2f GB of GPU memory and %.2f GB of host memory, %.2f GB and "
+                      "%.2f GB to be had with every session at rest released",
+                      choice.need_device / 1e9, choice.need_host / 1e9, choice.room_device / 1e9, choice.room_host / 1e9);
+        job->waits_for_ = text;
+      } else {
+        job->waits_for_ = "its conversation's session, busy with another request";
+      }
       return choice.pressure ? Start::kPressure : Start::kWaits;
     }
     return failed(*r, "no session: " + err), Start::kOver;
