@@ -5,6 +5,7 @@
 // error message mentions VRAM), Gate 4 bit-identical greedy outputs across every degraded tier, and a packed file's
 // recommended drafters tried in order for the longest context.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <string_view>
@@ -24,9 +26,22 @@
 #include "core/exec/generation.h"
 #include "core/modelfile/readers.h"
 #include "core/os/env.h"
+#include "core/os/path.h"
 #include "core/session/prefix_cache.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#undef near
+#undef far
+#else
+#include <errno.h>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 
 using namespace flyx;
 
@@ -1823,19 +1838,79 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
             "), the device's weights back (" + c.why + ")");
 }
 
+int run_process(const std::string& exe, const std::vector<std::string>& args) {
+  std::fflush(stdout);
+#if defined(_WIN32)
+  auto quote = [](const std::wstring& a) {
+    std::wstring q = L"\"";
+    size_t slashes = 0;
+    for (wchar_t c : a) {
+      if (c == L'\\') {
+        ++slashes;
+        continue;
+      }
+      q.append(c == L'"' ? slashes * 2 + 1 : slashes, L'\\');
+      slashes = 0;
+      q += c;
+    }
+    q.append(slashes * 2, L'\\');
+    return q + L"\"";
+  };
+  const std::wstring program = os::to_path(exe).wstring();
+  std::wstring line = quote(program);
+  for (const std::string& a : args) line += L" " + quote(os::to_path(a).wstring());
+  STARTUPINFOW si{};
+  si.cb = sizeof si;
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(program.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return -1;
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD code = 1;
+  GetExitCodeProcess(pi.hProcess, &code);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return int(code);
+#else
+  std::vector<std::string> all = {exe};
+  all.insert(all.end(), args.begin(), args.end());
+  std::vector<char*> argv;
+  for (std::string& a : all) argv.push_back(a.data());
+  argv.push_back(nullptr);
+  pid_t pid = 0;
+  if (posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv.data(), environ) != 0) return -1;
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0)
+    if (errno != EINTR) return -1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+}
+
+void set_profile_dir(const std::string& dir) {
+#if defined(_WIN32)
+  _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+  if (dir.empty()) unsetenv(env::kStrataProfileDir);
+  else setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 2) {
     std::fprintf(stderr, "usage: elastic_load_test TINY_MODEL.flyx [BACKEND] | --plans TINY_MOE_MODEL [BACKEND]\n");
     return 2;
   }
-  const bool plans_only = std::string_view(argv[1]) == "--plans", widths_only = std::string_view(argv[1]) == "--widths";
+  const bool plans_only = std::string_view(argv[1]) == "--plans", widths_only = std::string_view(argv[1]) == "--widths",
+             room_writer = std::string_view(argv[1]) == "--room-writer";
   if ((plans_only || widths_only) && argc < 3) {
     std::fprintf(stderr, "usage: elastic_load_test --plans|--widths TINY_MOE_MODEL [BACKEND]\n");
     return 2;
   }
-  const std::string model = plans_only || widths_only ? argv[2] : argv[1];
-  const int backend_arg = plans_only || widths_only ? 3 : 2;
+  if (room_writer && argc < 6) {
+    std::fprintf(stderr, "usage: elastic_load_test --room-writer MODEL DIR ITERS EXTRA_MIB [BACKEND]\n");
+    return 2;
+  }
+  const std::string model = plans_only || widths_only || room_writer ? argv[2] : argv[1];
+  const int backend_arg = room_writer ? 6 : (plans_only || widths_only ? 3 : 2);
 
   // Delegate execution to cpu_ref or CUDA while our hooks control VRAM, estimate_load, and FLYX_ERR_OOM.
   EngineOptions probe_eo;
@@ -1871,6 +1946,42 @@ int main(int argc, char** argv) {
   delegated.snapshot_save = hook_snapshot_save;
   delegated.set_expert_residency = nullptr;  // the residency scenario (request_plans) sets its own
   flyx_test_delegate(&delegated);
+  if (room_writer) {
+    const std::string dir = argv[3];
+    const int iters = std::atoi(argv[4]);
+    const uint64_t extra_bytes = uint64_t(std::atoll(argv[5])) << 20;
+    set_profile_dir(dir);
+    for (int i = 0; i < iters; ++i) {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_target_bytes = 8ull << 30;
+      g_ws_per_row = 1ull << 20;
+      g_expert_caps = g_mapped_experts = false;
+      g_layer_caps = true;
+      g_expert_bytes = 512ull << 20;
+      g_est_runtime = true;
+      g_est_session = 704ull << 20;
+      g_session_bytes = g_est_session + extra_bytes;
+      g_free_vram = g_target_bytes + 8 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) -
+                    (32ull << 20);
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_method = "exact";
+      eo.kv_ram = int64_t(4ull << 30);
+      eo.ram_reserve = 0;
+      eo.speculative = false;
+      eo.drafter = "none";
+      Engine e;
+      std::string load_err;
+      if (!e.load(model, eo, &load_err)) {
+        std::fprintf(stderr, "room-writer load %d failed: %s\n", i, load_err.c_str());
+        return 1;
+      }
+    }
+    return 0;
+  }
   if (plans_only) {
     request_plans(model, &delegated);
     request_admission(model, &delegated);
@@ -3842,6 +3953,98 @@ int main(int argc, char** argv) {
       unsetenv(env::kStrataProfileDir);
 #endif
       clear_dir();
+    }
+    // Concurrent writes to the same session-room record from two processes must never corrupt the published file,
+    // leave temp files behind, or collide on a fixed ".part" name (a pre-existing read-only ".part" file beside the
+    // record must be left untouched while the record still updates).
+    {
+      const std::string dir = (std::filesystem::temp_directory_path() / "flyx-elastic-concurrent-room").string();
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+      const std::string exe = argv[0];
+      // Seed one record so the target path is known before both child processes hammer it concurrently.
+      check(run_process(exe, {"--room-writer", model, dir, "1", "64", probe_eo.backend}) == 0,
+            "concurrent room cache: seed writer succeeds");
+      std::filesystem::path record_path;
+      for (const auto& f : std::filesystem::directory_iterator(dir, ec))
+        if (f.is_regular_file()) record_path = f.path();
+      check(!record_path.empty(), "concurrent room cache: seed created a session-room record");
+      std::atomic<bool> done{false};
+      int corrupt_reads = 0;
+      std::string bad_sample;
+      std::atomic<int> rc1{-1}, rc2{-1};
+      std::thread t1([&] { rc1.store(run_process(exe, {"--room-writer", model, dir, "25", "64", probe_eo.backend})); });
+      std::thread t2([&] { rc2.store(run_process(exe, {"--room-writer", model, dir, "25", "640", probe_eo.backend})); });
+      while (!done.load()) {
+        std::ifstream in(record_path, std::ios::binary);
+        if (in) {
+          std::string key, val_line;
+          if (!std::getline(in, key) || !std::getline(in, val_line) || key.empty()) {
+            ++corrupt_reads;
+            if (bad_sample.empty()) bad_sample = "truncated(key='" + key + "', val='" + val_line + "')";
+          } else {
+            uint64_t bytes = 0;
+            std::istringstream iss(val_line);
+            if (!(iss >> bytes) || !iss.eof() || (bytes != (64ull << 20) && bytes != (640ull << 20))) {
+              ++corrupt_reads;
+              if (bad_sample.empty()) bad_sample = "unexpected_val('" + val_line + "')";
+            }
+          }
+        }
+        if (rc1.load() != -1 && rc2.load() != -1) done.store(true);
+      }
+      t1.join();
+      t2.join();
+      int file_count = 0;
+      for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+        (void)f;
+        ++file_count;
+      }
+      check(rc1.load() == 0 && rc2.load() == 0,
+            "concurrent room cache: both writer processes exit 0 (rc1=" + std::to_string(rc1.load()) +
+                ", rc2=" + std::to_string(rc2.load()) + ")");
+      check(corrupt_reads == 0, "concurrent room cache: no truncated or corrupt reads (" +
+                                    std::to_string(corrupt_reads) + " bad: " + bad_sample + ")");
+      check(file_count == 1, "concurrent room cache: no leftover temp files after writers exit (" +
+                                 std::to_string(file_count) + " files in dir)");
+      // A pre-existing read-only "<record>.part" file must neither block updates nor be truncated/removed.
+      const std::filesystem::path fixed_part = record_path.string() + ".part";
+      {
+        std::ofstream pf(fixed_part, std::ios::binary | std::ios::trunc);
+        pf << "sentinel";
+      }
+      std::filesystem::permissions(fixed_part, std::filesystem::perms::owner_read | std::filesystem::perms::group_read |
+                                                   std::filesystem::perms::others_read,
+                                   std::filesystem::perm_options::replace, ec);
+      // Force an update from 64 MiB -> 640 MiB (or 640 -> 64) and verify the record changed while ".part" stayed intact.
+      uint64_t before_val = 0;
+      {
+        std::ifstream in(record_path, std::ios::binary);
+        std::string key;
+        if (std::getline(in, key)) in >> before_val;
+      }
+      const uint64_t want_mib = before_val == (640ull << 20) ? 64 : 640;
+      check(run_process(exe, {"--room-writer", model, dir, "1", std::to_string(want_mib), probe_eo.backend}) == 0,
+            "concurrent room cache: writer with pre-existing read-only .part succeeds");
+      uint64_t after_val = 0;
+      {
+        std::ifstream in(record_path, std::ios::binary);
+        std::string key;
+        if (std::getline(in, key)) in >> after_val;
+      }
+      std::string part_text;
+      {
+        std::ifstream pf(fixed_part, std::ios::binary);
+        std::getline(pf, part_text);
+      }
+      check(after_val == (want_mib << 20), "concurrent room cache: record updated despite read-only .part (got " +
+                                               std::to_string(after_val >> 20) + " MiB, want " +
+                                               std::to_string(want_mib) + " MiB)");
+      check(part_text == "sentinel",
+            "concurrent room cache: pre-existing .part file left untouched (got '" + part_text + "')");
+      std::filesystem::permissions(fixed_part, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace,
+                                   ec);
+      std::filesystem::remove_all(dir, ec);
     }
     // The same streamed layers beside a session the placer gives the room the split freed: 640 MiB of fixed state (a
     // gated delta net's) and 128 MiB a 1,024 positions of K/V on the GPU, the rest in host memory; 512 KiB of pass

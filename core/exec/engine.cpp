@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -240,14 +242,50 @@ std::optional<uint64_t> read_session_room(const std::string& dir, const std::str
 
 void write_session_room(const std::string& dir, const std::string& key, uint64_t bytes) {
   if (dir.empty() || key.empty()) return;
+  const std::filesystem::path target = os::to_path(session_room_path(dir, key));
   std::error_code ec;
-  std::filesystem::create_directories(os::to_path(dir), ec);
-  const std::string path = session_room_path(dir, key), part = path + ".part";
-  {
-    std::ofstream out(os::to_path(part), std::ios::binary | std::ios::trunc);
-    if (!(out << key << '\n' << bytes << '\n')) return;
+  std::filesystem::create_directories(target.parent_path(), ec);
+  // Staged beside the record under a unique name created exclusively ("wbx", as flyx_pack.cpp stages files), so
+  // concurrent loads of the same configuration never truncate one another's temp file, and removed unless renamed
+  // into place.
+  struct Staging {
+    std::filesystem::path path;
+    std::FILE* f = nullptr;
+    bool placed = false;
+    ~Staging() {
+      if (f) std::fclose(f);
+      std::error_code ignored;
+      if (!path.empty() && !placed) std::filesystem::remove(path, ignored);
+    }
+  };
+  Staging staging;
+  std::random_device rd;
+  for (int attempt = 0; attempt < 16 && !staging.f; ++attempt) {
+    char name[48];
+    std::snprintf(name, sizeof(name), ".session-room-%08x%08x.tmp", unsigned(rd()), unsigned(rd()));
+    std::filesystem::path p = target.parent_path() / name;
+    errno = 0;
+#ifdef _WIN32
+    std::FILE* f = _wfopen(p.c_str(), L"wbx");
+#else
+    std::FILE* f = std::fopen(p.c_str(), "wbx");
+#endif
+    if (f) {
+      staging.f = f;
+      staging.path = std::move(p);
+    } else if (errno != EEXIST) {
+      return;
+    }
   }
-  std::filesystem::rename(os::to_path(part), os::to_path(path), ec);
+  if (!staging.f) return;
+  const std::string text = key + "\n" + std::to_string(bytes) + "\n";
+  std::FILE* f = staging.f;
+  const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+  staging.f = nullptr;
+  const bool closed = std::fclose(f) == 0;
+  if (!wrote || !closed) return;
+  std::filesystem::rename(staging.path, target, ec);
+  if (!ec) staging.placed = true;
 }
 
 // Host-to-device pinned staging rate (flyx_backend_api::link_rate, ABI 65), kept between loads in the strata profile
