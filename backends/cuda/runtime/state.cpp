@@ -901,16 +901,14 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
   if (!req) return finish(FLYX_STRATA_DEFAULT, "measurements forgotten");
   try {
     if (layout->method != FLYX_KV_AUTO) return finish(FLYX_STRATA_DEFAULT, "not --kv-method auto");
-    if (m->opt.kernels.strata_from >= 0) return finish(FLYX_STRATA_PINNED, "backend option strata_from");
     if (!strata_takes(m, layout->method_arg ? layout->method_arg : 2))
       return finish(FLYX_STRATA_DEFAULT, "the backend keeps no copy for this model");
-    if (m->opt.strata_profile == strata_profile::Mode::off) return finish(FLYX_STRATA_DEFAULT, "strata_profile=off");
     const int n = std::clamp<int>(req->n_widths, 0, FLYX_STRATA_WIDTHS);
     // A switch nothing prices is the fallback's, and the rounds past it read the copy all the same: the probe's
     // kernels are launched once anyway, nothing measured, so their modules load here (CUDA loads a module at its first
     // use) and not in a request's first rounds (NVFP4 Inkling-2 at 1M on a cold file cache: 128 tokens in 3.6 s
     // against 1.4 s once loaded).
-    const auto unpriced = [&](const char* why) {
+    const auto unpriced = [&](const char* why, int source = FLYX_STRATA_DEFAULT) {
       constexpr int kWarmAt = 1024;  // a short depth: no position from host memory
       std::vector<strata_profile::Width> rows{{1, 0.0}};
       for (int i = 0; i < n; ++i) {
@@ -935,8 +933,15 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
         strata_profile::Evidence unused;
         probe_strata(m, *layout, placed, plan, &unused, &warm_ms, &ignored);
       }
-      return finish(FLYX_STRATA_DEFAULT, why);
+      return finish(source, why);
     };
+    // A switch a backend option sets is measured against nothing, but rounds past it read the copy all the same: its
+    // kernels launched once here too (a pinned switch's first request otherwise loaded their modules in its rounds:
+    // Inkling-2-Mini NVFP4 at 256K, a 2.9K request 22% slower on the load that pinned it).
+    if (m->opt.kernels.strata_from >= 0)
+      return m->opt.kernels.strata_from < layout->max_ctx ? unpriced("backend option strata_from", FLYX_STRATA_PINNED)
+                                                           : finish(FLYX_STRATA_PINNED, "backend option strata_from");
+    if (m->opt.strata_profile == strata_profile::Mode::off) return finish(FLYX_STRATA_DEFAULT, "strata_profile=off");
     // Every round the advice guards was timed at load: a width without its own time would price the switch from none.
     std::vector<strata_profile::Width> widths;
     for (int i = 0; i < n; ++i) {
