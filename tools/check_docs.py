@@ -12,6 +12,8 @@ Checks:
   legacy environment spelling of a CUDA backend option has a row naming its option.
 * First-party runtime sources route FLYX_* reads through the registry (core, apps) or backend options (backends);
   only the CUDA backend's table of its options' legacy environment spellings (kEnvAliases) reads names it computes.
+* The rows public docs give the one-kernel GDN round (gdn_round) are its kernel's (kGdnRoundRows in
+  backends/cuda/kernels/gdn.cu).
 """
 from __future__ import annotations
 
@@ -293,6 +295,20 @@ def main(root: str) -> int:
                 bad.append(f"{doc}: names no backend ABI version (`{pattern}`)")
             elif int(m_doc.group(1)) != abi_ver:
                 bad.append(f"{doc}: says backend ABI {m_doc.group(1)}, include/flyx/backend_abi.h is {abi_ver}")
+
+    # 5. Anti-drift: the rows the docs give the one-kernel GDN round are its kernel's
+    gdn_rel = "backends/cuda/kernels/gdn.cu"
+    m_rows = re.search(r"\bkGdnRoundRows\s*=\s*(\d+)", _read(os.path.join(root, gdn_rel)))
+    if not m_rows:
+        bad.append(f"{gdn_rel}: failed to locate kGdnRoundRows")
+    else:
+        said = re.compile(r"1-kernel GDN rounds? (?:path )?for ≤ (\d+) rows|`?gdn_round`?(?::| \() ?(\d+) at most")
+        for rel in public_files:
+            for hit in said.finditer(_read(os.path.join(root, rel))):
+                rows = hit.group(1) or hit.group(2)
+                if rows != m_rows.group(1):
+                    bad.append(f"{rel}: gives the one-kernel GDN round {rows} rows ({hit.group(0)!r}); "
+                               f"{gdn_rel}'s kGdnRoundRows is {m_rows.group(1)}")
 
     for b in bad:
         print("FAIL", b)
