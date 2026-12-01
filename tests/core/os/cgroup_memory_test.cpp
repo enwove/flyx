@@ -72,6 +72,22 @@ int main() {
     const auto m = fs.of("0::/a/b\n");
     check(m.limit == 8 * GiB && m.available == 4 * GiB, "v2 nested: least headroom and least limit apart");
   }
+  {  // memory.high below memory.max (systemd's MemoryHigh=): the kernel throttles past it, so it is the limit; with
+     // memory.max "max", memory.high alone; "max" in memory.high: memory.max alone.
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(32 * GiB);
+    fs.f["/sys/fs/cgroup/memory.high"] = std::to_string(28 * GiB);
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(10 * GiB);
+    auto m = fs.of("0::/\n");
+    check(m.limit == 28 * GiB && m.available == 18 * GiB, "v2: memory.high under memory.max is the limit");
+    fs.f["/sys/fs/cgroup/memory.max"] = "max\n";
+    m = fs.of("0::/\n");
+    check(m.limit == 28 * GiB && m.available == 18 * GiB, "v2: memory.high alone, memory.max unlimited");
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(32 * GiB);
+    fs.f["/sys/fs/cgroup/memory.high"] = "max\n";
+    m = fs.of("0::/\n");
+    check(m.limit == 32 * GiB && m.available == 22 * GiB, "v2: memory.high max, memory.max the limit");
+  }
   {  // Held past the limit (pages the kernel has yet to reclaim): no headroom, not a wrapped number.
     Files fs;
     fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(4 * GiB);

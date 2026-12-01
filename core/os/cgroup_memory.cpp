@@ -82,8 +82,14 @@ CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
   if (v2) {
     // The mount point comes last: a private cgroup namespace (a container's) shows its own cgroup there.
     for (const std::string& dir : cgroup_dirs("/sys/fs/cgroup", unified)) {
-      uint64_t limit = 0, used = 0;
-      if (!number(read(dir + "/memory.max"), &limit) || !number(read(dir + "/memory.current"), &used)) continue;
+      // memory.high too (systemd's MemoryHigh=, Kubernetes' memory QoS, often 0.9 of the limit): past it the kernel
+      // throttles every allocation of the cgroup, and pinned pages cannot be reclaimed to get back under it, so a load
+      // sized past it stalls where one past memory.max is killed.  "max" in either: no limit there.
+      uint64_t max = 0, high = 0, used = 0;
+      if (!number(read(dir + "/memory.current"), &used)) continue;
+      const bool has_max = number(read(dir + "/memory.max"), &max), has_high = number(read(dir + "/memory.high"), &high);
+      if (!has_max && !has_high) continue;
+      const uint64_t limit = std::min(has_max ? max : UINT64_MAX, has_high ? high : UINT64_MAX);
       const std::string stat = read(dir + "/memory.stat");
       take(&m, limit, used, stat_value(stat, "active_file") + stat_value(stat, "inactive_file"));
     }
