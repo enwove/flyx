@@ -225,7 +225,7 @@ struct KernelOptions {
                                 // the weighted sums of the down pairs in float4
   bool moe_w4a4_fast = true;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
                                 // sm_120a e2m1x2 conversions
-  bool moe_group_wide = false;  // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
+  bool moe_group_wide = true;   // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
                                 // experts' ids read once in one batch (group_tasks)
   bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
                                 // (moe_down_pairs16): other bits than float32 pairs (numerics.md, moe_pairs_f16)
@@ -238,11 +238,11 @@ struct KernelOptions {
   bool attn_full_tiles = true;     // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
   bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
-  bool attn_out_q8 = false;        // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
-  bool attn_res_lean = false;      // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
+  bool attn_out_q8 = true;         // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
+  bool attn_res_lean = true;       // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
                                    // a kernel that fits two blocks an SM
-  bool loop_ctrl_up_fuse = false;  // Inkling-2 prompt passes: LoopCtrl's up projection and its apply in one kernel
-  bool proj_norm_q8 = false;       // ... its q (and global k, v) projections and their companions: the norm writes the
+  bool loop_ctrl_up_fuse = true;   // Inkling-2 prompt passes: LoopCtrl's up projection and its apply in one kernel
+  bool proj_norm_q8 = true;        // ... its q (and global k, v) projections and their companions: the norm writes the
                                    // 8-bit rows both GEMMs read, staged once
   bool q8_tma = true;              // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
                                    // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
