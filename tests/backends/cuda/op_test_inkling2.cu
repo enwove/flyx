@@ -225,7 +225,8 @@ void test_inkling2_attn_res() {
   check_attn_res_mix(2308, 64, 4, 4);         // maximum depth and one float4 after 18 complete lane strides
   check_attn_res_mix(2304, 10, 5, 8, 1);      // scalar lane order and a second query group
   check_attn_res_mix(2304, 10, 5, 8, 0, 1);   // float4 dots with a scalar output mix
-  // Option attn_res_lean (passes of more than 16 rows): the same FMA order from the kernels with smaller load batches.
+  // Option attn_res_lean (passes of more than 16 rows): the same FMA order from the four-query kernel with smaller load
+  // batches (fewer queries, and a group's last ones, keep the default kernels).
   for (int nq : {1, 2, 3, 4, 7}) check_attn_res_mix(2304, 10, nq, 17, 0, 0, false, true);
   check_attn_res_mix(260, 5, 4, 17, 0, 0, true, true);
   check_attn_res_mix(259, 17, 2, 20, 0, 0, false, true);

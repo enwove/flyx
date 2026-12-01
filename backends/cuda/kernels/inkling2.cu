@@ -141,8 +141,8 @@ __device__ __forceinline__ void attn_res_dot_batch(const T* src, const T* querie
   }
 }
 
-// Lean (option attn_res_lean): smaller load batches, so that the prompt pass's kernels fit two blocks of 512 threads
-// on an SM (three with one query).  The batch groups loads only: the same sums in the same order.
+// Lean (option attn_res_lean, four queries): one load a lane at a time, so that two blocks of 512 threads fit an SM.
+// The batch groups loads only: the same sums in the same order.
 template <bool Lean, class T, int NQ>
 __device__ __forceinline__ void attn_res_state_dots(const T* src, const T* queries, int count, int lane,
                                                     float& ss, float (&dq)[NQ]) {
@@ -297,12 +297,12 @@ __global__ void __launch_bounds__(512) k_attn_res_mix(const float* __restrict__ 
   attn_res_mix_block<NQ, false>(bank, n_blocks, cur, queries, q0, rows, H, out);
 }
 
-// Option attn_res_lean: two blocks an SM, three with one query (the defaults: one with four queries, two else).
-template <int NQ>
-__global__ void __launch_bounds__(512, NQ == 1 ? 3 : 2)
-    k_attn_res_mix_lean(const float* __restrict__ bank, int n_blocks, const float* __restrict__ cur,
-                        const float* __restrict__ queries, int q0, int rows, int H, float* __restrict__ out) {
-  attn_res_mix_block<NQ, true>(bank, n_blocks, cur, queries, q0, rows, H, out);
+// Option attn_res_lean: four queries in two blocks an SM (k_attn_res_mix<4> takes 86 registers: one block).  Measured
+// on fewer queries the same way, the one-query mix was slower at three blocks and the three-query one no faster.
+__global__ void __launch_bounds__(512, 2)
+    k_attn_res_mix_lean4(const float* __restrict__ bank, int n_blocks, const float* __restrict__ cur,
+                         const float* __restrict__ queries, int q0, int rows, int H, float* __restrict__ out) {
+  attn_res_mix_block<4, true>(bank, n_blocks, cur, queries, q0, rows, H, out);
 }
 
 // ---- loop_ctrl_prep, loop_ctrl_apply & loop_ctrl_apply_norm --------------------------------
@@ -2995,17 +2995,12 @@ void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float
     k_attn_res_mix<1><<<dim3(rows, n_queries), 512, 0, st>>>(bank, n_blocks, cur, queries, 0, rows, H, out);
     return;
   }
-  if (lean) {  // option attn_res_lean
-    for (int q0 = 0; q0 < n_queries; q0 += 4) {
-      const int nq = std::min(4, n_queries - q0);
-      auto* k = nq == 1 ? k_attn_res_mix_lean<1> : nq == 2 ? k_attn_res_mix_lean<2>
-              : nq == 3 ? k_attn_res_mix_lean<3> : k_attn_res_mix_lean<4>;
-      k<<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out);
-    }
-    return;
-  }
   for (int q0 = 0; q0 < n_queries; q0 += 4) {
     const int nq = std::min(4, n_queries - q0);
+    if (lean && nq == 4) {  // option attn_res_lean
+      k_attn_res_mix_lean4<<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out);
+      continue;
+    }
     switch (nq) {
       case 1: k_attn_res_mix<1><<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out); break;
       case 2: k_attn_res_mix<2><<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out); break;

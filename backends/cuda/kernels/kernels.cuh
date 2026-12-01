@@ -238,8 +238,8 @@ struct KernelOptions {
                                    // logits without a branch a pair
   bool attn_prep_warp = false;     // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
   bool attn_out_q8 = false;        // ... its output: the flash kernel writes the output projection's 8-bit rows
-  bool attn_res_lean = false;      // Inkling-2 prompt passes: the Block Attention Residuals mixes in kernels that
-                                   // fit more blocks an SM
+  bool attn_res_lean = false;      // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
+                                   // a kernel that fits two blocks an SM
   bool loop_ctrl_up_fuse = false;  // Inkling-2 prompt passes: LoopCtrl's up projection and its apply in one kernel
   bool proj_norm_q8 = false;       // ... its q (and global k, v) projections and their companions: the norm writes the
                                    // 8-bit rows both GEMMs read, staged once
@@ -1888,7 +1888,8 @@ void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_
 // Block Attention Residuals depth-wise mixing (ops/attnres/ref.h):
 //   bank [n_blocks, rows, H] (may be null when n_blocks == 0), cur [rows, H], queries [n_queries, H]
 //   -> out [n_queries, rows, H] (query-major so each query's output is contiguous [rows, H]).
-// lean (option attn_res_lean, passes of more than 16 rows): the same bits from kernels that fit more blocks an SM.
+// lean (option attn_res_lean, passes of more than 16 rows): groups of four queries the same bits from a kernel that
+// fits two blocks an SM.
 void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries, int rows,
                   int H, float* out, cudaStream_t st, bool lean = false);
 
