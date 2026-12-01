@@ -97,8 +97,13 @@ std::filesystem::path hybrid_cache_folder(const std::string& option) {
   return profiles.empty() ? std::filesystem::path() : profiles.parent_path() / "hybrid_takes";
 }
 
-uint64_t hybrid_cache_key(const std::string& machine, const std::vector<HybridTakeEntry>& shapes) {
+uint64_t hybrid_cache_key(const std::string& machine, const HybridCacheKernel& kernel,
+                          const std::vector<HybridTakeEntry>& shapes) {
   uint64_t h = fingerprint_bytes(kFingerprintSeed, machine.data(), machine.size());
+  const std::string tuning = kernel.tuning.empty() ? "defaults" : kernel.tuning;
+  const int64_t kwords[] = {kernel.fusion ? 1 : 0, kernel.moe_dp4a, int64_t(tuning.size())};
+  h = fingerprint_bytes(h, kwords, sizeof(kwords));
+  h = fingerprint_bytes(h, tuning.data(), tuning.size());
   for (const auto& e : shapes) {
     const int64_t words[] = {e.dtype, e.N, e.K, e.host};
     h = fingerprint_bytes(h, words, sizeof(words));

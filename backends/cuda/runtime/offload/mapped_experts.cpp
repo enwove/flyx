@@ -1535,7 +1535,9 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
     first_layer.push_back(&layer);
   }
   const auto folder = hybrid_cache_folder(o.expert_hybrid_cache);
-  const uint64_t key = hybrid_cache_key(hybrid_machine(hybrid_->threads(), isa, o.expert_hybrid_wait_us), shapes);
+  const char* tuning = gemm_tuning_name(o.kernels.tuning);
+  const HybridCacheKernel kernel{o.fusion, o.kernels.moe_dp4a, tuning ? tuning : "defaults"};
+  const uint64_t key = hybrid_cache_key(hybrid_machine(hybrid_->threads(), isa, o.expert_hybrid_wait_us), kernel, shapes);
   const auto file = folder.empty() ? folder : hybrid_cache_file(folder, key);
   std::vector<HybridTakeEntry> cached;
   bool hit = !folder.empty() && load_hybrid_takes(file, key, &cached) && cached.size() == shapes.size();
