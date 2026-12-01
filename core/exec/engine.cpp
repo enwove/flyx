@@ -424,6 +424,23 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   if (!plan::build(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative, opt_.draft_trees,
                    &plans_, err, opt_.adaptive))
     return false;
+  // Layer-major prompt passes (a backend option, prefill_rows_like): as many rows as take the buffers a plain pass of
+  // this size takes, lowered again at that size (the backend counts what the plan it lowered keeps), at most an anchor
+  // interval (a disk or prompt-prefix checkpoint comes at a pass's start).  The same bits (numerics.md: K).
+  if (api_->prefill_rows_like) {
+    int rows = std::min(int(api_->prefill_rows_like(bm_, prefill_chunk_, opt_.prefill_chunk > 0)), kAnchorTokens);
+    if (prefill_cap_ > 0) rows = std::min(rows, prefill_cap_);
+    rows = rows / prefill_align_ * prefill_align_;
+    if (rows > prefill_chunk_) {
+      flyx_plan* wide = nullptr;
+      int rc = plan::lower_prefill(api_, bm_, *model_, rows, &wide);
+      if (rc == 0) prefill_chunk_ = rows;
+      else rc = plan::lower_prefill(api_, bm_, *model_, prefill_chunk_, &wide);  // the buffers the plan had
+      if (rc != 0) return *err = std::string("prefill plan: ") + api_->last_error(), false;
+      api_->plan_free(plans_.prefill);
+      plans_.prefill = wide;
+    }
+  }
   // A drafter whose rounds the backend runs at no width is not in use: named by the caller, the load fails (as a
   // drafter's refused round does, plans.h); chosen by default, the rounds are the ones without it.
   const int refused = plans_.refused_drafter;

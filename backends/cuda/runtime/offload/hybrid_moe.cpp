@@ -86,6 +86,30 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     if (bank.gains) mat.rs = reinterpret_cast<float*>(dev + bank.gain_offset(job.count));
     return mat;
   };
+  // A layer-major pass's sub-pass (hybrid_hold_prefill): each projection's cold experts already in its slot as one
+  // bank, launched once in the order staging them a bank at a time takes.
+  if (auto& hold = ws.layer_hold; hold.f == &f && hold.pipe && ps.sub >= 0) {
+    const bool last = ps.sub + 1 == ps.subs;
+    auto held = [&](bool down) {
+      const int i = down ? 1 : 0;
+      if (!hold.waited[i]) hold.pipe->wait(size_t(i));
+      hold.waited[i] = true;
+      const ColdMatrix& cold = down ? *f.cold_down : *f.cold_gu;
+      const BankJob every{down, cold.first, f.n_experts - cold.first, nullptr, 0};
+      launch(down, make_mat(every, hold.dev[i]), cold.first);
+      if (last && hold.pipe->pending(size_t(i))) hold.pipe->release(size_t(i));
+    };
+    if (f.gate_up.n_experts) launch(false, f.gate_up, 0);
+    held(false);
+    staged = MoeStaged::none;  // down reads the activations, not the normed rows (as begin_down below)
+    if (!fused)
+      situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st,
+                moe_situ_exact(L, ps.rows, f.gate_up));
+    if (f.down.n_experts) launch(true, f.down, 0);
+    held(true);
+    moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast);
+    return;
+  }
   // Produce all gate/up rows before touching down_buf. Generic gate/up and down_buf share the same allocation.
   StagingRing<2>::Pipeline pipe(ws.staging, L.st);
   const bool bounce = ws.staging.bounce(0) != nullptr;
@@ -201,6 +225,51 @@ void cold_rows(ColdWorkspace& ws, const MoeBlock& f, int rows, bool vec, bool ro
   }
 }
 }  // namespace
+
+bool hybrid_hold_prefill(const Pass& ps, const MoeBlock& f) {
+  auto* ws = ps.s->m->offload ? ps.s->m->offload->experts() : nullptr;
+  if (!ws || ps.round || !ws->staging.stream() || ws->staging.bounce(0) || !f.cold_gu || !f.cold_down) return false;
+  const ColdMatrix* cold[2] = {f.cold_gu.get(), f.cold_down.get()};
+  for (int i = 0; i < 2; ++i) {
+    const size_t n = size_t(f.n_experts - cold[i]->first);
+    if (!n || cold[i]->bank.bytes(n) > ws->staging.capacity(size_t(i))) return false;
+  }
+  hybrid_release_prefill(ps, f);
+  auto& hold = ws->layer_hold;
+  hold.pipe = std::make_unique<StagingRing<2>::Pipeline>(ws->staging, ps.v.L.st);
+  hold.f = &f;
+  for (int i = 0; i < 2; ++i) {
+    // The archive's banks (ExpertBankLayout: a bank's payloads, scales and gains) as one bank of every cold expert.
+    const ColdMatrix& c = *cold[i];
+    const ExpertBankLayout& bank = c.bank;
+    const size_t n = size_t(f.n_experts - c.first);
+    hold.dev[i] = hold.pipe->enqueue_with(size_t(i), [&](uint8_t* dev, size_t, cudaStream_t copy) {
+      const uint8_t* src = c.archive_data();
+      for (size_t e = 0; e < n; e += bank.count) {
+        const size_t k = std::min(bank.count, n - e);
+        CK(cudaMemcpyAsync(dev + e * bank.payload, src, k * bank.payload, cudaMemcpyHostToDevice, copy));
+        if (bank.scale)
+          CK(cudaMemcpyAsync(dev + bank.scale_offset(n) + e * bank.scale, src + bank.scale_offset(k), k * bank.scale,
+                             cudaMemcpyHostToDevice, copy));
+        if (bank.gains)
+          CK(cudaMemcpyAsync(dev + bank.gain_offset(n) + e * bank.gains, src + bank.gain_offset(k), k * bank.gains,
+                             cudaMemcpyHostToDevice, copy));
+        src += bank.bytes(k);
+      }
+    });
+  }
+  return true;
+}
+
+void hybrid_release_prefill(const Pass& ps, const MoeBlock&) {
+  auto* ws = ps.s->m->offload ? ps.s->m->offload->experts() : nullptr;
+  if (!ws) return;
+  auto& hold = ws->layer_hold;
+  if (hold.pipe)
+    for (size_t i = 0; i < 2; ++i)
+      if (hold.pipe->pending(i)) hold.pipe->release(i);
+  hold = {};
+}
 
 void cold_visit_host(ColdWorkspace& ws, const ColdDriver::Visit& v, double waited) {
   std::lock_guard lock(ws.mutex);

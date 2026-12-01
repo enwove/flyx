@@ -16,9 +16,9 @@ void pack_expert_nvfp4(const uint8_t* in, size_t blocks, uint8_t* qo, uint8_t* s
   }
 }
 
-void ColdMatrix::pack_banks(const ExpertLayout& layout, size_t all, uint8_t* pinned) {
+void ColdMatrix::pack_banks(const ExpertLayout& layout, size_t all, uint8_t* pinned, size_t most) {
   const size_t cold = all - first;
-  bank = ExpertBankLayout::from(layout, all, cold);
+  bank = ExpertBankLayout::from(layout, all, cold, most);
   const size_t total_bytes = bank.archive_bytes(cold);
   archive_pinned = pinned;
   archive_size_ = total_bytes;

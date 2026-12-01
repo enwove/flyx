@@ -25,6 +25,14 @@ struct ColdWorkspace {
   std::unique_ptr<ColdPool> cold_pool;  // expert_cpu_pool: a visit's projections on these workers instead
   StagingRing<2> staging;
   size_t next_slot = 0;
+  // A layer-major pass's MoE node (hybrid_hold_prefill): the layer's cold gate|up banks in staging slot 0 and its down
+  // banks in slot 1, in the archive's order, for all its sub-passes.
+  struct LayerHold {
+    const MoeBlock* f = nullptr;
+    std::unique_ptr<StagingRing<2>::Pipeline> pipe;
+    uint8_t* dev[2] = {};
+    bool waited[2] = {};
+  } layer_hold;
   std::map<const ColdMatrix*, ExpertResidency> placements;
   size_t sessions = 0;
   bool pending_counts = false, failed = false;

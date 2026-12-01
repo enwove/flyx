@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <optional>
 #include <chrono>
 #include <cmath>
 #include <random>
@@ -129,19 +130,47 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
   }
 }
 
+void ExpertAddressSpace::hold_prefill(const MoeBlock& f, cudaStream_t stream) {
+  release_prefill();
+  hold_.pipe = std::make_unique<StagingRing<2>::Pipeline>(prefill_ring_, stream);
+  hold_.pair = f.mapped;
+  for (int i = 0; i < 2; ++i) {
+    const auto& projection = i ? f.mapped->down : f.mapped->gate;
+    hold_.pipe->enqueue_with(size_t(i), [&](uint8_t*, size_t, cudaStream_t copy) {
+      for (const auto& plane : projection.planes) plane.upload(copy);
+    });
+  }
+}
+
+void ExpertAddressSpace::release_prefill() {
+  if (hold_.pipe)
+    for (size_t i = 0; i < 2; ++i)
+      if (hold_.pipe->pending(i)) hold_.pipe->release(i);
+  hold_ = {};
+}
+
 void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate,
                                  bool fused) {
   const auto& b = ps.v.b;
   const auto& launch = ps.v.L;
   const int H = f.hidden, I = f.inter, K = f.top_k, R = ps.rows;
   int grouped = 0;
+  // A layer-major pass's sub-pass (hold_prefill): the projections already staged for the node, the slots released
+  // after the last sub-pass's use.
+  const bool held = hold_.pair == f.mapped && hold_.pipe && ps.sub >= 0;
   for (int i = 0; i < 2; ++i) {
     const auto& projection = i ? f.mapped->down : f.mapped->gate;
     const auto& mat = projection.prompt;
-    StagingRing<2>::Lease lease(prefill_ring_, i, launch.st, [&](uint8_t*, size_t, cudaStream_t copy) {
-      for (const auto& plane : projection.planes) plane.upload(copy);
-    });
-    lease.wait();
+    std::optional<StagingRing<2>::Lease> lease;
+    if (held) {
+      if (!hold_.waited[i]) hold_.pipe->wait(size_t(i));
+      hold_.waited[i] = true;
+    } else {
+      lease.emplace(prefill_ring_, i, launch.st, [&](uint8_t*, size_t, cudaStream_t copy) {
+        for (const auto& plane : projection.planes) plane.upload(copy);
+      });
+      lease->wait();
+    }
     if (!i) {
       grouped = moe_gate_up(b.h, H, mat, b.moe_idx, R, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
                             fused ? b.moe_act : b.moe_gu, fused ? I : 2 * I, sc, launch);
@@ -151,7 +180,8 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
     } else {
       moe_down(b.moe_act, I, mat, b.moe_idx, b.moe_w, R, K, H, I, out, H, accumulate, sc, launch, nullptr, grouped);
     }
-    lease.release();
+    if (lease) lease->release();
+    else if (ps.sub + 1 == ps.subs && hold_.pipe->pending(size_t(i))) hold_.pipe->release(size_t(i));
   }
 }
 
