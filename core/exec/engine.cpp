@@ -2121,7 +2121,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // its session did not fit beside them, the session's shortfall is not known, and the ladder's next step is the
     // split (the passes at their least, their size the caller's, or kept for a named drafter): measured on the open
     // model (measure_shortfall), so the split goes down once by it instead of a reload for one expert, then two, four.
-    // A fit the estimate's session priced (ABI 62) whose plans lowered but whose session found no room: the session at
+    // A fit the estimate's session priced (ABI 63) whose plans lowered but whose session found no room: the session at
     // this open's passes against the estimate's (it lacks the round graphs' room, which only the plans lowered size),
     // and where the open's is larger, the fit and the passes' pricing again from the caller's caps with the
     // difference counted, once, in the same load: the width priced kept for an expert fewer, where the ladder halved
