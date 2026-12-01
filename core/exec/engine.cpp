@@ -699,6 +699,13 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& r
                                                                           : 0;
     };
     double least = cost(rows, layout, before);
+    auto where = [&](const flyx_seq_layout& l, const flyx_seq_size& s) {
+      return std::to_string(std::min(l.device_positions, ctx)) + " positions on the GPU, " +
+             std::to_string(std::min(l.copy_host, s.copies)) + " of " + std::to_string(s.copies) +
+             " layers' copies in host memory";
+    };
+    std::string priced = std::to_string(rows) + " rows " + std::to_string(int(least)) + " ms (" +
+                         where(layout, before) + ")";
     for (int r = std::min(most, restore->rows / base) * base; r > rows; r -= base) {
       const uint64_t grow = workspace_at(r) - ws;
       if (grow >= budget_.sessions_room) continue;
@@ -709,8 +716,13 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& r
       if (!plan::place_in_room(api_, bm_, tiers, budget_, each - session_more(r), host_room / sessions, &l, &s, ctx,
                                layout.strata_from))
         continue;
-      if (const double c = cost(r, l, s); c < least) least = c, rows = r, layout = l;
+      const double c = cost(r, l, s);
+      priced += ", " + std::to_string(r) + " rows " + std::to_string(int(c)) + " ms (" + where(l, s) + ")";
+      if (c < least) least = c, rows = r, layout = l;
     }
+    if (opt_.verbose)
+      log::info("flyx: prefill passes priced against the session's room (the reference requests' link time): %s",
+                priced.c_str());
   }
   if (rows <= base) return true;
   retry_rows = std::max(base, rows - std::max(base, rows / 4 / base * base));
@@ -1927,11 +1939,22 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           }
           // The split stands at the least passes; where the automatic passes do not fit beside it and a session, the
           // first open lowers the least (the ladder's cut, made here rather than by a reload a width), and the room
-          // the session's placement leaves widens them back as priced (widen_prefill).
+          // the session's placement leaves widens them back as priced (widen_prefill).  Where the fit took weights
+          // off the GPU (dense layers streamed, experts mapped), too: what the split leaves past the least session is
+          // less than a layer or an expert, and wider passes there take what the session's placement would hold (its
+          // K/V positions and low-bit copies on the GPU), which price_widths and the restore price; taking it unpriced
+          // wherever they happen to fit made one configuration load two ways (Qwen3.8-27B Q4_K_M at --ctx 32768, 59 of
+          // 64 layers: 1,024-row passes and 14 of 16 layers' copies in host memory, or 256-row passes with all copies
+          // and 2,048 positions on the GPU, by a few MB of free memory).  Not where cold experts run on the CPU (no
+          // price: their passes' cost is not link bytes), nor on a split the caller gave.
           const int least = fit_rows(est, free_vram), wide = auto_prefill_rows(free_vram - std::min(free_vram,
                                                                                                     est.weights_bytes));
+          const bool fit_off_gpu =
+              !est.cpu_experts &&
+              ((fit_layers && resident_layers >= 0 && resident_layers < est.dense_layers) ||
+               (fit_experts && resident_experts >= 0 && resident_experts < est.experts_per_layer));
           if (est.session_bytes && !opt_.prefill_chunk && !drafter_named && least < wide && !prefill_cap_ &&
-              runtime_at(est, wide) - runtime > room) {
+              (runtime_at(est, wide) - runtime > room || fit_off_gpu)) {
             prefill_cap_ = least;
             passes_before_cut = wide;
             upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(least),

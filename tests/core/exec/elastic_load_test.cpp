@@ -151,6 +151,9 @@ std::vector<int> g_est_ctx;  // with g_est_runtime: the contexts the estimates w
 bool g_est_quiet = false;    // the hooks' own estimate (hook_open's): not recorded
 uint64_t g_est_session_less = 0;  // with g_est_runtime: the estimate's session this much short of the device's
 uint64_t g_est_gather_row = 0;    // with g_est_runtime: the estimate's expert gather buffers a round row (ABI 64)
+// With g_est_runtime and sessions sized by their positions (g_seq_per_ctx_bytes, g_session_bytes 0): the estimate's
+// session, the least one (its K/V in host memory).
+uint64_t g_est_session = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -210,7 +213,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   out->min_runtime_bytes = 512ull << 20;
   if (g_est_runtime) {
     if (!g_est_quiet) g_est_ctx.push_back(opts ? opts->max_ctx : 0);
-    out->session_bytes = g_session_bytes - std::min(g_session_bytes, g_est_session_less);
+    out->session_bytes = g_est_session ? g_est_session : g_session_bytes - std::min(g_session_bytes, g_est_session_less);
     out->gather_row_bytes = g_est_gather_row;
     out->prefill_row_bytes = g_ws_per_row;
   }
@@ -605,6 +608,7 @@ void reset_hooks() {
   g_est_ctx.clear();
   g_est_session_less = 0;
   g_est_gather_row = 0;
+  g_est_session = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -763,6 +767,42 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
           "the session larger than the estimate: the fit again with it measured, the width priced kept (" +
               std::to_string(experts) + " experts, " + std::to_string(rows) + " rows, opens " +
               std::to_string(g_open_calls) + "): " + err);
+  }
+  // Passes of 64 KiB a row, the automatic 1,024 rows 48 MiB more than 256, less than an expert a layer: beside the 20
+  // experts that fit with the least session and 256-row passes, 52 or 44 MiB past them, the automatic passes fit in
+  // one, not in the other.  The session of 64 MiB fixed state and its K/V, 40 MiB a 1,024 positions, on the GPU as
+  // room allows (the estimate's: the fixed state alone).  Either way the widths are priced (price_widths, then the
+  // restore against the session's positions): both load alike, one open.  Before: in the first, 20 experts and
+  // 1,024-row passes taken unpriced, the session's positions left what they did not take.
+  {
+    int experts[2] = {}, rows[2] = {}, positions[2] = {};
+    for (const uint64_t over : {52ull << 20, 44ull << 20}) {
+      EngineOptions eo = setup(4096);
+      g_ws_per_row = 64ull << 10;
+      g_session_bytes = 0;
+      g_seq_fixed_bytes = 64ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 40ull << 10;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;  // the device's part of the positions reported (every position read exactly: kv_method exact)
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                    20 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row + over;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      const int i = over == (52ull << 20) ? 0 : 1;
+      experts[i] = int(g_used_experts) - 1;
+      rows[i] = loaded ? e.prefill_chunk() : -1;
+      positions[i] = loaded ? e.kv_layout().device_positions : -1;
+      check(loaded && g_open_calls == 1,
+            "pass widths beside the session's positions (" + std::to_string(over >> 20) + " MiB past the least): one "
+                "open (" + std::to_string(experts[i]) + " experts, " + std::to_string(rows[i]) + " rows, " +
+                std::to_string(positions[i]) + " positions, opens " + std::to_string(g_open_calls) + "): " + err);
+    }
+    check(experts[0] == experts[1] && rows[0] == rows[1] && positions[0] == positions[1],
+          "pass widths priced whether the automatic passes fit beside the split or not (" +
+              std::to_string(experts[0]) + " experts, " + std::to_string(rows[0]) + " rows, " +
+              std::to_string(positions[0]) + " positions; " + std::to_string(experts[1]) + ", " +
+              std::to_string(rows[1]) + ", " + std::to_string(positions[1]) + ")");
   }
   // The same where the backend moves mapped experts' residency (set_expert_residency): the 8 MiB taken back in place,
   // an expert a layer to host memory, the session placed again on the same open: 18 experts at 512 rows, one open.
@@ -3359,6 +3399,53 @@ int main(int argc, char** argv) {
                 tokens(same, 300) == restored,
             "the restored passes give the tokens of the same split at its own 256-row passes: " + err);
     }
+    // The estimate sizing the session (640 MiB of fixed state, its K/V in host memory) and the passes: the fit streams a
+    // layer (7 of 8) or maps an expert a layer (7 of 8, mapped), and what the split leaves past the least session is
+    // less than a layer or an expert, here 400 or 380 MiB, the automatic 1,024-row passes 384 MiB more than 256 rows':
+    // they fit beside it in one, not in the other.  Either way the load opens at 256 rows and the restore prices wider
+    // passes against the session's positions on the GPU, so both load alike.  Before: in the first, 1,024-row passes
+    // taken unpriced and the positions the session then found room for (Qwen3.8-27B Q4_K_M at --ctx 32768, 59 of 64
+    // layers: 1,024-row passes and 14 of 16 layers' copies in host memory, or 256-row passes with every copy and 2,048
+    // positions on the GPU, by a few MB).
+    for (const bool experts : {false, true})
+      for (const int at : {1024, 4096}) {
+        const std::string split = experts ? "mapped experts" : "streamed layers";
+        int rows[2] = {}, positions[2] = {};
+        for (const uint64_t over : {400ull << 20, 380ull << 20}) {
+          device(512ull << 10, 0, 0);
+          g_expert_caps = g_mapped_experts = experts;
+          g_layer_caps = !experts;
+          g_expert_bytes = 512ull << 20;
+          g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;  // positions in steps of 1,024: 160 MiB
+          g_seq_fixed_bytes = 640ull << 20;
+          g_est_runtime = true;
+          g_est_session = g_seq_fixed_bytes;
+          g_strata = true;
+          // 7 layers' (experts') weights and the least session beside 256-row passes, and `over` past them.
+          g_free_vram = g_target_bytes + 7 * g_expert_bytes +
+                        plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_seq_fixed_bytes +
+                        256 * g_ws_per_row + over;
+          EngineOptions eo = options();
+          eo.kv_ram = int64_t(4ull << 30);
+          eo.backend_options = "strata_from=" + std::to_string(at);
+          Engine e;
+          err.clear();
+          const bool loaded = e.load(model, eo, &err);
+          const int i = over == (400ull << 20) ? 0 : 1, kept = int(experts ? g_used_experts : g_used_layers) - 1;
+          rows[i] = loaded ? e.prefill_chunk() : -1;
+          positions[i] = loaded ? e.kv_layout().device_positions : -1;
+          check(loaded && kept == 7 && g_open_calls == 1,
+                split + ", the estimate's session (switch " + std::to_string(at) + ", " + std::to_string(over >> 20) +
+                    " MiB past the least): 7 kept, one open (" + std::to_string(kept) + ", opens " +
+                    std::to_string(g_open_calls) + ", " + std::to_string(rows[i]) + " rows, " +
+                    std::to_string(positions[i]) + " positions): " + err);
+        }
+        check(rows[0] == rows[1] && rows[0] < 1024 && positions[0] == positions[1],
+              split + ": the passes priced against the session's positions whether the automatic ones fit beside the "
+                      "split or not (switch " + std::to_string(at) + ": " + std::to_string(rows[0]) + " rows beside " +
+                  std::to_string(positions[0]) + " positions, " + std::to_string(rows[1]) + " beside " +
+                  std::to_string(positions[1]) + ")");
+      }
     // The default context (8,192; the GPU cuts it to 5,120 beside every expert, 132 MiB short of all of it): an expert
     // fewer and the whole context, one reload.  Before: 5,120 tokens.  --ctx max, the model's whole context gigabytes
     // short, more than every expert holds: the shorter context stays, every expert with it.
