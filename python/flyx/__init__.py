@@ -28,7 +28,7 @@ __all__ = [
 
 # The version of the C API the structures below mirror (FLYX_API_VERSION in include/flyx/flyx.h): they
 # change together.  A library of another version lays its structs out differently, so it is refused when loaded.
-_API_VERSION = 3
+_API_VERSION = 4
 
 FLYX_EVENT_TEXT = 1
 FLYX_EVENT_DONE = 2
@@ -61,7 +61,8 @@ class _LoadOpts(C.Structure):
                 ("prefill_chunk", C.c_int32), ("kv", C.c_int32),
                 ("backend_options", C.c_char_p), ("activations", C.c_char_p), ("chat_template", C.c_char_p),
                 ("drafter_file", C.c_char_p), ("mmproj_file", C.c_char_p), ("no_vision", C.c_int32),
-                ("vision_device", C.c_char_p), ("vision_quant", C.c_char_p), ("vision_max_tokens", C.c_int32)]
+                ("vision_device", C.c_char_p), ("vision_quant", C.c_char_p), ("vision_max_tokens", C.c_int32),
+                ("shard_file", C.c_char_p)]
 
 
 class _Msg(C.Structure):
@@ -156,7 +157,8 @@ class Engine:
                  chat_template: str | None = None, drafter_file: str | list[str] | None = None,
                  mmproj_file: str | None = None, vision: bool = True,
                  vision_device: str | None = None, vision_quant: str | None = None,
-                 vision_max_tokens: int = 0, ple: str | None = None, ple_hot_mb: int | None = None):
+                 vision_max_tokens: int = 0, ple: str | None = None, ple_hot_mb: int | None = None,
+                 shard_file: str | list[str] | None = None):
         """max_ctx: tokens, or "max": the model's own context, or the longest the GPU and host memory hold.
         width: drafts per round (0: chosen each round by the speculation controller).
         activations: None (as the file has it), "exact" (every format's own rounding everywhere) or "nvfp4"
@@ -172,7 +174,9 @@ class Engine:
         vision_quant: "q8" (default), "exact", or "nvfp4" for float vision linears.
         vision_max_tokens: per-image merged visual token cap (0 = auto).
         ple: placement of packed n-gram rows ("auto", "gpu", "host", "disk" or "hybrid").
-        ple_hot_mb: hybrid cache budget in MiB, including row directory overhead."""
+        ple_hot_mb: hybrid cache budget in MiB, including row directory overhead.
+        shard_file: more files of a GGUF model, one path or a list (--shard): one of its split's files from another
+        directory, or an extra shard such as llama.cpp's PLE-only GGUF beside its PLE-less one."""
         if ple is not None:
             if ple not in {"auto", "gpu", "host", "disk", "hybrid"}:
                 raise ValueError(f"unknown PLE placement {ple!r}")
@@ -185,6 +189,10 @@ class Engine:
             drafter_file = "\n".join(os.path.expanduser(os.fspath(p)) for p in drafter_file)
         elif drafter_file is not None:
             drafter_file = os.path.expanduser(os.fspath(drafter_file))
+        if isinstance(shard_file, (list, tuple)):
+            shard_file = "\n".join(os.path.expanduser(os.fspath(p)) for p in shard_file)
+        elif shard_file is not None:
+            shard_file = os.path.expanduser(os.fspath(shard_file))
         self._lock = threading.Lock()
         self._active = 0
         self._h = None
@@ -206,7 +214,8 @@ class Engine:
                          0 if vision else 1,
                          vision_device.encode() if vision_device else None,
                          vision_quant.encode() if vision_quant else None,
-                         int(vision_max_tokens))
+                         int(vision_max_tokens),
+                         shard_file.encode() if shard_file else None)
         err = _Err()
         self._h = self._lib.flyx_load(os.path.expanduser(model).encode(), C.byref(opts), C.byref(err))
         if not self._h:

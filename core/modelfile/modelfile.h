@@ -30,7 +30,10 @@ class ModelFile {
   // Maps the file and reads it with the reader its first bytes name.  A file
   // that holds a drafter alone ("kind": "drafter", or a GGUF file whose
   // general.architecture is "dflash") is no model: it goes beside one (add).
-  bool open(const std::string& path, std::string* err, const PathAllowFn& allow_path = {});
+  // `shards`: more files of a GGUF model given beside it (--shard): one of its split's numbered files from another
+  // directory, or an extra shard such as llama.cpp's PLE-only file (modelfile/readers.h: read_gguf).
+  bool open(const std::string& path, std::string* err, const PathAllowFn& allow_path = {},
+            const std::vector<std::string>& shards = {});
   // Another file of the same model holding a part this one lacks (a
   // companion: unsloth ships the Qwen3.8-27B GGUF's MTP layer as a GGUF of its
   // own, a DFlash2 drafter file, 0038, its authors'
@@ -66,6 +69,8 @@ class ModelFile {
   uint64_t bytes() const;
   // Every file mapped for this file and its companions (a split GGUF's shards, a drafter directory's), as opened.
   std::vector<std::string> mapped_paths() const;
+  // The files mapped for this file alone (a split GGUF's shards and the extra ones given with it), as opened.
+  std::vector<std::string> own_paths() const;
   // Reads this file and then its companions from disk, front to back a piece at a time (os::MappedFile::read_ahead),
   // until done or `stop`: on a thread of its own while a backend reads the weights.
   void read_ahead(const std::atomic<bool>& stop) const;

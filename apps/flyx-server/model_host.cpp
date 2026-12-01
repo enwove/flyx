@@ -54,6 +54,7 @@ ojson want_json(const ModelHost::Want& w) {
           {"draft_weights", w.draft_weights.empty() ? ojson(nullptr) : ojson(w.draft_weights)},
           {"mmproj", w.eo.mmproj_file.empty() ? ojson(nullptr) : ojson(w.eo.mmproj_file)},
           {"lora", w.eo.lora_file.empty() ? ojson(nullptr) : ojson(w.eo.lora_file)},
+          {"shards", w.eo.shards},
           {"vision", w.eo.vision},
           {"vision_device", w.eo.vision_device.empty() ? ojson("disk") : ojson(w.eo.vision_device)},
           {"vision_quant", w.eo.vision_quant.empty() ? ojson("q8") : ojson(w.eo.vision_quant)},
@@ -290,6 +291,7 @@ void save_settings(const ModelHost::Want& w) {
   for (size_t i = 0; i < w.drafters.size(); ++i) last["drafters"][i] = remember_path(w.drafters[i]);
   if (!w.eo.mmproj_file.empty()) last["mmproj"] = remember_path(w.eo.mmproj_file);
   if (!w.eo.lora_file.empty()) last["lora"] = remember_path(w.eo.lora_file);
+  for (size_t i = 0; i < w.eo.shards.size(); ++i) last["shards"][i] = remember_path(w.eo.shards[i]);
   std::string err;
   if (!update_settings([&](ojson& root) { root["last"] = std::move(last); }, &err))
     std::fprintf(stderr, "flyx-server: could not save the last model: %s\n", err.c_str());
@@ -331,6 +333,15 @@ bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* 
   out.eo.drafter_files.clear();
   out.eo.mmproj_file.clear();
   out.eo.lora_file.clear();
+  out.eo.shards.clear();
+  // More files of the model (--shard): paths on the server's machine; absent or null: none.
+  if (j.contains("shards") && !j["shards"].is_null()) {
+    if (!j["shards"].is_array()) return *err = "\"shards\": a list of paths of the model's other files", false;
+    for (const auto& f : j["shards"]) {
+      if (!f.is_string()) return *err = "\"shards\": a list of paths of the model's other files", false;
+      if (!f.get<std::string>().empty()) out.eo.shards.push_back(f.get<std::string>());
+    }
+  }
   if (j.contains("drafters") && !j["drafters"].is_null()) {
     if (!j["drafters"].is_array()) return *err = "\"drafters\": a list of paths or Hub names", false;
     for (const auto& d : j["drafters"]) {

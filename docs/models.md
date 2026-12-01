@@ -14,7 +14,28 @@ Reference for supported model architectures (Qwen3.5 / Qwen3.8, Qwen3, Qwen4Exp,
 
 Qwen4Exp loads the Coder GGUF and the text trunk of the parent's split GGUF. Its hyper-connections mix four residual streams around the attention, GDN and expert layers. A zero compression ratio uses dense causal attention. Positive ratios rank complete groups and retain the trailing tokens. Parent files can contain a per-layer n-gram table. `--ple gpu|host|disk|hybrid|auto` selects its placement, and `--ple-hot-mb N` sets the hybrid cache budget. CUDA reads resident and staged rows with one packed-row decoder. Disk placement keeps the original GGUF shards available for positioned reads throughout the engine lifetime. Coder files omit the table. Both models run every drafter family: their own hyper-connection MoE MTP layer (embedded, or a full or shared MTP file), DFlash2 and DSpark (Hub safetensors, SpecForge's `DSparkDraftModel` included, or GGUF), DSpine, EAGLE-4 chains and trees, and prompt lookup. Images go through the ViT and merger Qwen3.5 uses, with 3D MRoPE positions.
 
-Inkling-2-Mini stores 24 layers. Running its 12-layer core three times gives 48 effective layer applications. It combines sliding-window and global relative attention, ShortConv and AttnRes with 128 experts, routing each token to eight. Its trained window is 1,048,576 tokens. The usable window depends on available VRAM and host RAM.
+### Qwen4 GGUF names and layouts
+
+Qwen4 (`Qwen/Qwen4-35B-A3B-1118`) is Qwen3.8-Flash-Next's network (SGLang serves it as `qwen4_exp`). A GGUF whose `general.architecture` is `qwen4` or `qwen4moe`, the names llama.cpp gives a Qwen release and its sparse MoE, opens as `qwen4exp`, its metadata read under its own name (`qwen4moe.block_count`, ...). The `qwen4exp` reader also takes the layout llama.cpp's converter writes from an unquantized checkpoint: `attn_qkv_gate` (a GDN layer's `attn_qkv` and `attn_gate`), `ssm_beta_alpha` (`ssm_beta`, `ssm_alpha`) and `hc_attn_down_inject` / `hc_ffn_down_inject` (a hyper-connection's `down` and `inject`), each read as views of its rows. `ssm.output_gate_type` (`sigmoid` or `silu`, Transformers' `output_gate_type`) names the GDN output gate's activation; a file without the key has Flash-Next's sigmoid. Rotary scaling (`rope.scaling.type` other than `none`) is refused, not read as plain rotary.
+
+### A GGUF's files in other places (`--shard`)
+
+`--shard` (also `--ple-file`; repeatable, comma-separated) takes more files of a GGUF model the way llama.cpp's `--shard` does (llama.cpp's `--ple` alias is `--ple-file` here, as flyx's `--ple` is the n-gram table's placement):
+
+- A file named like one of the model's numbered split files (`model-00002-of-00003.gguf`) is that file, wherever it is. A split whose first file is not named so takes its other files from `--shard`, in order.
+- Any other file is an extra shard: its tensors join the model's, its own split numbering ignored. A tensor the model already has is refused, except that an extra file of one tensor replaces the model's tensor of that name.
+- With such a one-tensor file given, a numbered split holding only that tensor is skipped, and may be absent: the split's `split.tensors.count` must then equal the tensors found plus the ones given beside them.
+
+This lets one PLE table (llama.cpp's `convert_hf_to_gguf.py --ple-only`, `ple-*.gguf`) serve several quantizations of a model (`--no-ple`, `no-ple-*.gguf`), from another drive too:
+
+```sh
+flyx run model-Q4_K_M-no-ple.gguf --shard /fast/ple-model.gguf -p "Hello"
+flyx serve model-Q4_K_M-00001-of-00003.gguf --shard /fast/ple-Q8_0.gguf   # its third split holds the table
+```
+
+Every n-gram table placement (`--ple auto|gpu|host|disk|hybrid`) reads a table from such a file as from the model's own. `flyx pack --shard` packs them into one `.flyx` file; the C API takes them as `flyx_load_options.shard_file` (one path a line) and the Python binding as `Engine(..., shard_file=...)`.
+
+## Packing a GGUF with its drafters Running its 12-layer core three times gives 48 effective layer applications. It combines sliding-window and global relative attention, ShortConv and AttnRes with 128 experts, routing each token to eight. Its trained window is 1,048,576 tokens. The usable window depends on available VRAM and host RAM.
 
 Key execution properties:
 - **Packed GGUF blocks:** GGML block weights remain packed on GPU, decoded in registers, and multiplied by 8-bit quantized activations (matching `llama.cpp` precision; `--activations exact` forces exact activations).

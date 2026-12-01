@@ -796,7 +796,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   if (!set_kv_method(opt_, &tiers, err)) return false;
   // The load's steps, for its report (verbose): file, tokenizer and chat, backend, model, open, plans, rounds, memory.
   double t[7] = {os::now_ms()};
-  if (!file_.open(path, err, opt_.allow_path)) return false;
+  if (!file_.open(path, err, opt_.allow_path, opt_.shards)) return false;
   std::vector<std::string> later_drafters;  // the file's other recommended drafters, tried for a longer context
   const bool recommended = apply_recommended(file_.header(), &opt_, &later_drafters);
   const std::string first_drafter = opt_.drafter;  // the file's first recommended drafter, when it recommends one

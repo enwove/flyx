@@ -120,6 +120,13 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     eo->drafter = v;
   } else if (a == "--drafter-file") {
     eo->drafter_files.push_back(value());
+  } else if (a == "--shard" || a == "--ple-file") {
+    const std::string v = value();
+    for (size_t at = 0; at <= v.size();) {
+      const size_t comma = std::min(v.find(',', at), v.size());
+      if (comma > at) eo->shards.push_back(v.substr(at, comma - at));
+      at = comma + 1;
+    }
   } else if (a == "--lora") {
     eo->lora_file = value();
   } else if (a == "--mmproj") {
@@ -212,6 +219,11 @@ std::string engine_flags_help(int ctx) {
          "                       file from python/convert --draft alone, its authors' directory, or its GGUF file),\n"
          "                       z-lab's DFlash, DeepSpec's DSpark, Tencent's DSpine or EAGLE-4 (its directory or\n"
          "                       .flyx file), for a model of either format\n"
+         "  --shard F[,F...]     more files of a GGUF model (repeatable; also --ple-file): one of its split's\n"
+         "                       files from another directory, or an extra shard such as llama.cpp's PLE-only\n"
+         "                       GGUF (--ple-only) beside its PLE-less one (--no-ple); an extra file of one tensor\n"
+         "                       replaces that tensor, a split holding only it may be absent (llama.cpp's --shard;\n"
+         "                       its --ple alias is --ple-file here: --ple is the table's placement)\n"
          "  --lora DIR|HF        a LoRA adapter as Hugging Face PEFT saves it (adapter_config.json and\n"
          "                       adapter_model.safetensors): its folder, or org/name[:FOLDER] on the Hub; run\n"
          "                       unmerged beside the model's linears\n"

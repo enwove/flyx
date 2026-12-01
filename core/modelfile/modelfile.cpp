@@ -12,7 +12,7 @@ namespace {
 
 bool read(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string& path, ModelFile::Contents* c,
           std::string* err, bool need_tokenizer, const PathAllowFn& allow_path,
-          std::vector<modelfile::Bundled>* bundled = nullptr) {
+          std::vector<modelfile::Bundled>* bundled = nullptr, const std::vector<std::string>& shards = {}) {
   if (allow_path && !allow_path(path))
     return *err = path + ": path is not allowed by remote path policy", false;
   maps->clear();
@@ -20,10 +20,12 @@ bool read(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string&
   os::MappedFile* first = maps->back().get();
   if (!first->open(path, err)) return false;
   *c = {};
-  if (modelfile::is_flyx(first->data(), first->size()))
+  if (modelfile::is_flyx(first->data(), first->size())) {
+    if (!shards.empty()) return *err = path + ": files beside a model (--shard) go with a GGUF model", false;
     return modelfile::read_flyx(*first, path, c, err, bundled);
+  }
   if (modelfile::is_gguf(first->data(), first->size()))
-    return modelfile::read_gguf(maps, path, c, err, need_tokenizer, allow_path);
+    return modelfile::read_gguf(maps, path, c, err, need_tokenizer, allow_path, shards);
   *err = path + ": not a model file this build reads (.flyx or .gguf)";
   return false;
 }
@@ -49,7 +51,8 @@ bool holds_drafter_alone(const std::string& path, const PathAllowFn& allow_path)
   return g.valid && g.arch == "dflash";  // a block drafter's GGUF (DFlash2, DSpark), as file_type refuses it
 }
 
-bool ModelFile::open(const std::string& path, std::string* err, const PathAllowFn& allow_path) {
+bool ModelFile::open(const std::string& path, std::string* err, const PathAllowFn& allow_path,
+                     const std::vector<std::string>& shards) {
   companions_.clear();
   maps_.clear();
   bundled_ = 0;
@@ -58,7 +61,7 @@ bool ModelFile::open(const std::string& path, std::string* err, const PathAllowF
   if (holds_drafter_alone(path, allow_path))
     return *err = path + " holds a drafter alone, not a model: give it beside the model (--drafter-file)", false;
   std::vector<modelfile::Bundled> bundled;
-  if (!read(&maps_, path, &c_, err, /*need_tokenizer=*/true, allow_path, &bundled)) return false;
+  if (!read(&maps_, path, &c_, err, /*need_tokenizer=*/true, allow_path, &bundled, shards)) return false;
   if (c_.header.is_object()) c_.header.erase("companions");  // add() lists them; what a file put there is not one
   for (auto& b : bundled) {  // in this file's mapping: the companions own no mapping of their own
     auto more = std::make_unique<Companion>();
@@ -139,6 +142,12 @@ std::vector<std::string> ModelFile::mapped_paths() const {
   for (const auto& m : maps_) out.push_back(m->path());
   for (const auto& c : companions_)
     for (const auto& m : c->maps) out.push_back(m->path());
+  return out;
+}
+
+std::vector<std::string> ModelFile::own_paths() const {
+  std::vector<std::string> out;
+  for (const auto& m : maps_) out.push_back(m->path());
   return out;
 }
 

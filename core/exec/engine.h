@@ -64,6 +64,10 @@ struct EngineOptions {
   // layer (unsloth ships Qwen3.8-27B's so: MTP/mtp-*.gguf), a block drafter's file (python/convert --draft
   // alone).  Empty: none.
   std::vector<std::string> drafter_files;
+  // More files of a GGUF model (--shard): one of its split's numbered files from another directory, or an extra shard,
+  // such as llama.cpp's PLE-only GGUF beside a PLE-less one (convert_hf_to_gguf.py --ple-only / --no-ple), whose
+  // table one file may serve to several quantizations of a model (ModelFile::open).  Empty: none.
+  std::vector<std::string> shards;
   // A LoRA adapter beside the model file, as Hugging Face PEFT saves it (a directory of adapter_config.json and
   // adapter_model.safetensors: core/modelfile/peft_dir.cpp), run unmerged on every pass.  Empty: none.
   std::string lora_file;
