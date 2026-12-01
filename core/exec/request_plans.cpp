@@ -33,6 +33,17 @@ constexpr size_t kPlanChanges = 32;     // the changes kept for the telemetry
 constexpr double kOutputGuess = 512;    // a reply's tokens before any was seen (the EWMA's start)
 constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of its figures
 constexpr size_t kRefusedMoves = 8;     // the undone or refused moves remembered (plan_refused)
+constexpr size_t kRecentMoves = 8;      // the moves' measurements a move's price follows (their lower median)
+
+// The lower median of `samples` (none: 0): one measurement far off, a move another program slowed, does not set it;
+// as many as half of the recent ones do.
+double lower_median(const std::deque<double>& samples) {
+  if (samples.empty()) return 0;
+  std::vector<double> v(samples.begin(), samples.end());
+  const size_t at = (v.size() - 1) / 2;
+  std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(at), v.end());
+  return v[at];
+}
 constexpr int kLeastLearnRounds = 16;   // decode rounds a request needs to teach the cold cost
 constexpr size_t kRoundSamples = 16;    // the requests' rounds the cold cost is fitted over
 
@@ -603,22 +614,33 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_.since_switch = 0;
     dyn_.last_direction = moved_to > before_experts ? 1 : moved_to < before_experts ? -1 : dyn_.last_direction;
-    // What the move took against its price, each part apart and kept at the most (moves whose price runs low are the
-    // ones that hurt): the state's legs at the slowest rate a move gave; the residency change, where it planned pages,
-    // by the backend's own time for it against those pages at the seed's rate and fixed time; the rest of the move
-    // (sequences made again, graphs captured) as relayout_ms.  A move of the placement alone, priced against no pages
-    // at the seed's fixed time (on CUDA the residency's time covers its whole call, so that is a call's overhead),
-    // drove the scale to its cap and priced every later page eight times over.
+    // What the move took against its price, each part apart: the state's legs at the slowest rate a move gave; the
+    // residency change, where it planned pages, by the backend's own time for it against those pages at the seed's
+    // rate and fixed time; the rest of the move (sequences made again, graphs captured) as relayout_ms.  The scale and
+    // the relayout time follow the recent moves (their lower medians), not the most one took: a move another program
+    // slowed (or the WDDM's paging) priced every later one at it for the rest of the load, and plans stopped moving.
+    // A move of the placement alone, priced against no pages at the seed's fixed time (on CUDA the residency's time
+    // covers its whole call, so that is a call's overhead), drove the scale to eight before.
     if (ok && !undone && r.bytes && state_ms > 0) {
       const double rate = 2.0 * double(r.bytes) / state_ms;
       dyn_.link.state_bytes_per_ms =
           dyn_.link.state_bytes_per_ms > 0 ? std::min(dyn_.link.state_bytes_per_ms, rate) : rate;
     }
     if (ok && !undone) {
-      if (const double priced = plan::pages_ms(planned, dyn_.link); planned > 0 && cost.ms > 0 && priced > 0)
-        dyn_.link.switch_scale = std::max(dyn_.link.switch_scale, cost.ms / priced);
-      const double rest = seconds * 1000 - cost.ms - (r.bytes ? state_ms : 0.0);
-      dyn_.link.relayout_ms = std::max(dyn_.link.relayout_ms, rest);
+      if (const double priced = plan::pages_ms(planned, dyn_.link); planned > 0 && cost.ms > 0 && priced > 0) {
+        dyn_.scale_samples.push_back(cost.ms / priced);
+        while (dyn_.scale_samples.size() > kRecentMoves) dyn_.scale_samples.pop_front();
+        dyn_.link.switch_scale = std::max(1.0, lower_median(dyn_.scale_samples));
+      }
+      const double rest = std::max(0.0, seconds * 1000 - cost.ms - (r.bytes ? state_ms : 0.0));
+      if (dyn_.first_relayout_ms < 0) {
+        dyn_.first_relayout_ms = rest;
+      } else {
+        dyn_.relayout_samples.push_back(rest);
+        while (dyn_.relayout_samples.size() > kRecentMoves) dyn_.relayout_samples.pop_front();
+      }
+      dyn_.link.relayout_ms =
+          dyn_.relayout_samples.empty() ? dyn_.first_relayout_ms : lower_median(dyn_.relayout_samples);
     }
   }
   log::info("flyx: request plan %llu: %s -> %s in %.2f s (%u expert pages, %.2f GB; %s)",

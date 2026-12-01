@@ -454,6 +454,11 @@ class Engine {
     plan::SwitchPolicy policy;
     std::deque<plan::RequestSpan> recent;  // newest first
     std::deque<plan::RoundSample> rounds;  // the recent requests' decode, newest first (plan::fit_rounds)
+    // The recent moves' measurements the price follows (link.switch_scale and link.relayout_ms, their lower medians):
+    // each page move's residency time over its pages' price (the seed's own, 1, first), and each move's time beside
+    // its residency and state; the first move's apart (it may carry a first capture), counted only until another.
+    std::deque<double> scale_samples{1.0}, relayout_samples;
+    double first_relayout_ms = -1;
     double output_ewma = 0;    // a reply's tokens (0: none seen)
     double tokens_per_round = 1;
     double rows = 1;           // a decode round's rows (1 + drafts verified)

@@ -51,12 +51,12 @@ struct LinkModel {
   double bytes_per_ms = 0;         // a round's and a pass's reads over the link
   double switch_bytes_per_ms = 0;  // a switch's pages moved: one expert a layer down and back at load (the seed)
   double switch_fixed_ms = 0;      // a switch's time beyond its pages' copies (remaps): likewise
-  // The most a residency change took against that price (the backend's own time for it over the price of the pages
-  // it planned): 1 until one took longer.  Only changes that planned pages count: a move of the session's placement
-  // alone has none to price, its time is relayout_ms's.
+  // What residency changes took against that price (the backend's own time for one over the price of the pages it
+  // planned), the recent ones' lower median: 1 until changes took longer.  Only changes that planned pages count: a
+  // move of the session's placement alone has none to price, its time is relayout_ms's.
   double switch_scale = 1;
-  // The most a move took beside its residency change and its state's legs: the session's sequences freed and made
-  // again, their graphs captured.  0 until a move was measured.
+  // What moves took beside their residency change and their state's legs (the session's sequences freed and made
+  // again, their graphs captured), the recent ones' lower median.  0 until a move was measured.
   double relayout_ms = 0;
   // A session's state through host memory and back (the snapshot's bytes each way, both counted, a millisecond): its
   // pieces allocated, saved, loaded, as a move takes it; the calibration's scratch state at load, then the slowest a

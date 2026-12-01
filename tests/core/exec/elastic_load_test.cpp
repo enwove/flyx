@@ -1294,8 +1294,11 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
           "a failed residency query: the move refused, not the plan from there again (" + qc.why + ")");
   }
   {  // A move's price, measured: the load's seed (one expert a layer down and back) gives the pages' rate (here a
-     // relocation's 40 ms of driver work, the call's whole time), and a residency change slower than its price raises
-     // the next ones' (the most it took).  At the copy rate alone a 104 -> 105 move was priced 7 ms and took 1.90 s.
+     // relocation's 40 ms of driver work, the call's whole time).  The price follows the recent moves' measurements:
+     // two moves ten times slower than their pages' price (the device slowed) raise it, and three normal ones after
+     // them bring it back (it kept the most one took for the rest of the load: one move another program slowed priced
+     // every later one at it, and plans stopped moving).  At the copy rate alone a 104 -> 105 move was priced 7 ms and
+     // took 1.90 s.
     setup();
     g_residency_sleep_ms = 40;
     Engine m;
@@ -1311,24 +1314,36 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     Engine::PlanQuery lq;
     lq.prompt = 3500;
     lq.expected_length = 3532;
-    Engine::PlanEstimate go = m.plan_estimate(lq, ps.plan());
+    const Engine::PlanEstimate go = m.plan_estimate(lq, ps.plan());
     const double seeded = go.switch_ms;
-    const int moved_experts = std::abs(go.experts - 3);
-    go.request_ms = 1e300;
-    g_residency_sleep_ms = 1200;  // the move itself ten times slower than its pages' price
-    Engine::PlanChange pc;
-    m.plan_move(ps, go, long_prompt, "test: a slow move", &pc);
-    g_residency_sleep_ms = 40;
-    Engine::PlanQuery sq;
-    sq.prompt = 24;
-    sq.expected_length = 32;
-    const Engine::PlanEstimate back = m.plan_estimate(sq, ps.plan());
-    check(go.ok && moved_experts > 0 && seeded >= 35.0 && seeded < 40.0 * moved_experts + 200 && pc.epoch > 0 &&
-              back.switch_ms > 4 * seeded * std::max(1, std::abs(back.experts - go.experts)) / moved_experts,
-          "a move's price from the seed (" + std::to_string(int(seeded)) + " ms for " +
-              std::to_string(moved_experts) + " experts a layer), raised by a slower move (" +
-              std::to_string(int(back.switch_ms)) + " ms for " + std::to_string(std::abs(back.experts - go.experts)) +
-              " after it; " + pc.why + ")");
+    const int at = m.plan_facts(ps.plan()).experts, moved_experts = std::abs(go.experts - at);
+    // Forced moves between the load's split and the long request's, `n` of them, each `ms` of driver work.
+    std::string why;
+    auto moves = [&](int n, int ms) {
+      g_residency_sleep_ms = ms;
+      for (int k = 0; k < n; ++k) {
+        Engine::PlanEstimate t = m.plan_estimate(lq, ps.plan());
+        t.experts = m.plan_facts(ps.plan()).experts == at ? go.experts : at;
+        t.request_ms = 1e300;
+        Engine::PlanChange c;
+        m.plan_move(ps, t, long_prompt, "test: a move", &c);
+        why = c.why;
+      }
+      g_residency_sleep_ms = 40;
+    };
+    auto price = [&] {  // an expert move's price from the load's split to the long request's
+      if (m.plan_facts(ps.plan()).experts != at) moves(1, 40);
+      return m.plan_estimate(lq, ps.plan()).switch_ms;
+    };
+    moves(2, 1200);  // slower: out and back
+    const double slowed = price();
+    moves(4, 40);  // normal: out, back, out, back
+    const double again = price();
+    check(go.ok && moved_experts > 0 && seeded >= 35.0 && seeded < 40.0 * moved_experts + 200 && slowed > 4 * seeded &&
+              again < 2 * seeded,
+          "a move's price from the seed (" + std::to_string(int(seeded)) + " ms for " + std::to_string(moved_experts) +
+              " experts a layer), raised by moves ten times slower (" + std::to_string(int(slowed)) +
+              " ms), back with normal ones (" + std::to_string(int(again)) + " ms; " + why + ")");
   }
   {  // A grow that stops part way (pages moved), its way back down refused before a page moved (no host room): the
      // split was the one it left, which the pages are not at; now unknown there, the next count down lands one
@@ -1394,6 +1409,18 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
           "a move of the placement alone prices no page: the expert move's " + std::to_string(int(pages.switch_ms)) +
               " ms before it, " + std::to_string(int(after.switch_ms)) + " ms after (its relayout time added; " +
               pc.why + ")");
+    // The first move's relayout time apart (it may carry a first capture): two moves of the placement alone at a
+    // normal pace after it bring the price back.
+    for (int k = 0; k < 2; ++k) {
+      Engine::PlanEstimate again = lo.plan_estimate(lq, ls.plan());
+      again.experts = lo.plan_facts(ls.plan()).experts;
+      again.request_ms = 1e300;
+      lo.plan_move(ls, again, long_prompt, "test: the placement alone again", &pc);
+    }
+    const Engine::PlanEstimate settled = lo.plan_estimate(lq, ls.plan());
+    check(settled.switch_ms < pages.switch_ms + 75,
+          "the relayout time back with normal moves (" + std::to_string(int(settled.switch_ms)) + " ms, " +
+              std::to_string(int(pages.switch_ms)) + " before the slow one)");
   }
   {  // The seed's way back refused for a moment (the driver's remap): the same count again, the load's split recorded
      // where the pages are.  Refused every time: plans off, the weights' lease following what the device holds (one
