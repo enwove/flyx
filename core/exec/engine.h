@@ -474,6 +474,8 @@ class Engine {
   bool plan_follow_weights(uint64_t weights, std::string* why);
   // Per-request plans off from now on (the backend's residency stopped moving: set_expert_residency's 2).
   void plans_off(const char* why);
+  // `target` is not chosen again from where the engine is (`from_experts`) and `session` is (plan_refused).
+  void plan_remember_refused(const PlanEstimate& target, int from_experts, const plan::SessionPlan& session);
   void setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
                            const flyx_open_options& open, const std::string& open_text, int session_limit);
   // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the

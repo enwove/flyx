@@ -475,6 +475,17 @@ const char* hook_last_error() { return g_err.c_str(); }
 // Sequences that take no snapshot of the state, the next this many (as a layout adding or dropping a copy takes none
 // of another's; the layout the snapshot came from takes it).
 int g_refuse_snapshots = 0;
+// snapshot_save's calls, and the next this many refused (no host memory for the state, say).
+int g_save_calls = 0, g_refuse_saves = 0;
+int hook_snapshot_save(flyx_seq* s, int32_t slot, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes) {
+  ++g_save_calls;
+  if (g_refuse_saves > 0) {
+    --g_refuse_saves;
+    g_err = "snapshot_save: no host memory (the test's)";
+    return -1;
+  }
+  return g_backend->snapshot_save(s, slot, begin, dst, bytes);
+}
 int hook_snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
   if (g_refuse_snapshots > 0) {
     --g_refuse_snapshots;
@@ -526,6 +537,7 @@ void reset_hooks() {
   g_active_dw.clear();
   g_strata = false;
   g_refuse_snapshots = 0;
+  g_refuse_saves = 0;
   g_lock = -1;
   g_copy_bytes = 0;
   g_advice_calls = 0;
@@ -901,6 +913,40 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
           "the way back stopped part way: the split recorded is where the pages are (" + std::to_string(recorded) +
               " experts recorded, " + std::to_string(int(g_used_experts) - 1) + " on the device; " + wc.why + ")");
   }
+  {  // A move whose session's state cannot be saved (no host memory for it, say): refused before anything moved, and
+     // not the plan from there again (each try overwrote a checkpoint and took the state's host memory and gave it
+     // back).
+    setup();
+    Engine v;
+    if (!v.load(model, options(""), &err)) {
+      check(false, "request plans: unsaved: load: " + err);
+      return;
+    }
+    Session vs(&v);
+    if (!vs.init(&err)) {
+      check(false, "request plans: unsaved: session: " + err);
+      return;
+    }
+    request(vs, short_prompt, 8, &r);  // a state to save
+    Engine::PlanQuery lq;
+    lq.prompt = 3500;
+    lq.expected_length = 3532;
+    const int at = v.plan_facts(vs.plan()).experts;
+    const Engine::PlanEstimate unsaved = v.plan_estimate(lq, vs.plan());
+    const int saves = g_save_calls;
+    g_refuse_saves = 1;
+    Engine::PlanChange vc;
+    const bool saved = v.plan_move(vs, unsaved, long_prompt, "test: no host memory for the state", &vc);
+    g_refuse_saves = 0;
+    const Engine::PlanEstimate after = v.plan_estimate(lq, vs.plan());
+    check(unsaved.ok && unsaved.experts != at && !saved && vs.seq() && g_save_calls == saves + 1 &&
+              !(after.experts == unsaved.experts && after.device_positions == unsaved.device_positions &&
+                after.copies_host == unsaved.copies_host),
+          "the state not saved: the move refused before anything moved, and not the plan from there again (" +
+              std::to_string(unsaved.experts) + " experts and " + std::to_string(unsaved.device_positions) +
+              " positions refused, " + std::to_string(after.experts) + " and " + std::to_string(after.device_positions) +
+              " now; " + vc.why + ")");
+  }
   {  // the options that give the placement keep it
     setup();
     Engine pinned;
@@ -1117,6 +1163,7 @@ int main(int argc, char** argv) {
   delegated.estimate_load = hook_estimate_load;
   delegated.draft_weights = hook_draft_weights;
   delegated.snapshot_load = hook_snapshot_load;
+  delegated.snapshot_save = hook_snapshot_save;
   delegated.set_expert_residency = nullptr;  // the residency scenario (request_plans) sets its own
   flyx_test_delegate(&delegated);
   if (plans_only) {

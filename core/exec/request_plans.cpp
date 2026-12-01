@@ -374,11 +374,16 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
              false;
     }
   }
-  // The move.  The session's state goes first: its memory is the engine's to place again.
+  // The move.  The session's state goes first: its memory is the engine's to place again.  A state that cannot go
+  // (no host memory for it, its latest exact position inside an image) is the move's refusal too: each try overwrote
+  // a checkpoint and took the state's host memory and gave it back.
   const double t0 = os::now_ms();
   std::string err;
   Session::Parked parked;
-  if (!s.detach(&parked, &err)) return out->why = err, false;
+  if (!s.detach(&parked, &err)) {
+    plan_remember_refused(target, before_experts, s.plan());
+    return out->why = err, false;
+  }
   flyx_memory_info held{};
   api_->memory(bm_, &held);
   const uint64_t weights_before = held.weights;
@@ -539,20 +544,8 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     err = refused + (back_err.empty() ? "" : "; " + back_err);
   }
   const double seconds = (os::now_ms() - t0) / 1000;
-  if (undone && s.seq()) {  // where it is now, the move it went for: not chosen again from here (plan_refused)
-    const plan::PlanPoint at = plan_point(s.plan(), moved_to);
-    DynamicPlans::Refused f;
-    f.experts = target.experts;
-    f.to_positions = target.device_positions;
-    f.to_hosted = target.copies_host;
-    f.from_experts = moved_to;
-    f.positions = at.device_positions;
-    f.hosted = at.hosted;
-    f.available = ledger_.available();
-    std::lock_guard<std::mutex> lock(plan_mu_);
-    dyn_.refused.push_front(f);
-    if (dyn_.refused.size() > 8) dyn_.refused.pop_back();
-  }
+  // Where it is now, the move it went for: not chosen again from here (plan_refused).
+  if (undone && s.seq()) plan_remember_refused(target, moved_to, s.plan());
   PlanChange& c = *out;
   c.type = "layout";
   c.from = plan_text(now);
@@ -586,6 +579,21 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
             static_cast<unsigned long long>(c.epoch), c.from.c_str(), c.to.c_str(), seconds, c.pages, c.bytes / 1e9,
             c.why.c_str());
   return true;
+}
+
+void Engine::plan_remember_refused(const PlanEstimate& target, int from_experts, const plan::SessionPlan& session) {
+  const plan::PlanPoint at = plan_point(session, from_experts);
+  DynamicPlans::Refused f;
+  f.experts = target.experts;
+  f.to_positions = target.device_positions;
+  f.to_hosted = target.copies_host;
+  f.from_experts = from_experts;
+  f.positions = at.device_positions;
+  f.hosted = at.hosted;
+  f.available = ledger_.available();
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  dyn_.refused.push_front(f);
+  if (dyn_.refused.size() > 8) dyn_.refused.pop_back();
 }
 
 void Engine::plans_off(const char* why) {
