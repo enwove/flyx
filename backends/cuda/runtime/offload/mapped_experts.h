@@ -217,7 +217,7 @@ private:
   // learned_, kept between loads beside the decode profile (read by load_profile; written after a request's end that
   // learned, outside the locks, one write at a time under save_mu_).
   std::filesystem::path learned_file() const;
-  void save_learned();
+  void save_learned() noexcept;
   // A kernel's time to copy host page bytes (a gathered round's, and a move's), measured once: host pages copied in
   // turn.
   void measure_copies();

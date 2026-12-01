@@ -22,9 +22,12 @@
 #include "backends/cuda/runtime/row_pool.h"
 #include <vector>
 
+#include <atomic>
+#include <fstream>
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "core/interfaces/atomic_file.h"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
 
@@ -115,6 +118,127 @@ int main() {
     test::check(cuda::decode_learned(cuda::encode_learned(none), &back) && back.rows == -1 &&
                     back.mixture.at(3000, -1) == -1,
                 "nothing learned yet reads back as nothing learned");
+
+    // Shared atomic file writer and bounded reader: creates missing non-ASCII parent directories (wide-path safe on
+    // Windows), stages via a unique sibling file (never touching a pre-existing .part), cleans up temp files on
+    // failure, handles concurrent writers cleanly, retries transient Windows sharing violations, and bounds reads.
+    namespace fs = std::filesystem;
+    const fs::path uni_root = fs::temp_directory_path() / std::u8string(u8"flyx_atomic_测试_日本語");
+    const fs::path target = uni_root / std::u8string(u8"子目录") / std::u8string(u8"learned-0123456789abcdef.txt");
+    std::error_code ec;
+    fs::remove_all(uni_root, ec);
+    const std::string payload_a = cuda::encode_learned(l);
+    cuda::LearnedPlacement l2;
+    l2.rows = 1024;
+    l2.mixture.learn(8192, 0.25);
+    const std::string payload_b = cuda::encode_learned(l2);
+    test::check(interfaces::write_file_atomic(target, payload_a),
+                "write_file_atomic creates missing nested non-ASCII directories and writes file");
+    {
+      const auto got = interfaces::read_small_file(target, 4096);
+      cuda::LearnedPlacement parsed;
+      test::check(got && *got == payload_a && cuda::decode_learned(*got, &parsed) && parsed.rows == 412.5,
+                  "write_file_atomic non-ASCII path reads back identical bytes via read_small_file");
+      test::check(!interfaces::read_small_file(target, payload_a.size() - 1).has_value(),
+                  "read_small_file rejects files exceeding max_bytes");
+    }
+    // Pre-existing read-only .part beside target must not block replacement or be modified.
+    fs::path fixed_part = target;
+    fixed_part += ".part";
+    {
+      std::ofstream pf(fixed_part, std::ios::binary | std::ios::trunc);
+      pf << "sentinel";
+    }
+    fs::permissions(fixed_part, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
+                    fs::perm_options::replace, ec);
+    test::check(interfaces::write_file_atomic(target, payload_b),
+                "write_file_atomic overwrites target despite read-only .part");
+    {
+      std::ifstream pf(fixed_part, std::ios::binary);
+      std::string part_text;
+      std::getline(pf, part_text);
+      const auto got = interfaces::read_small_file(target, 4096);
+      test::check(part_text == "sentinel" && got && *got == payload_b,
+                  "write_file_atomic leaves .part untouched and replaces target atomically");
+    }
+    fs::permissions(fixed_part, fs::perms::owner_all, fs::perm_options::replace, ec);
+    fs::remove(fixed_part, ec);
+    // Failure path: target is an existing directory -> returns false, never throws, removes staging temp file.
+    const fs::path dir_target = target.parent_path() / std::u8string(u8"existing_dir_测试");
+    fs::create_directories(dir_target, ec);
+    test::check(!interfaces::write_file_atomic(dir_target, payload_a),
+                "write_file_atomic returns false when target is an existing directory");
+    {
+      int entries = 0;
+      for (const auto& entry : fs::directory_iterator(target.parent_path(), ec)) {
+        (void)entry;
+        ++entries;
+      }
+      test::check(entries == 2, "write_file_atomic cleans up temp file on rename failure");
+    }
+    fs::remove_all(dir_target, ec);
+    // Concurrent writers on the same non-ASCII target: every reader observes a complete valid file and
+    // zero temp files remain afterwards.
+    {
+      std::atomic<int> active{2};
+      int corrupt = 0;
+      auto writer = [&](const std::string& data) {
+        for (int i = 0; i < 30; ++i) interfaces::write_file_atomic(target, data);
+        active.fetch_sub(1);
+      };
+      std::thread w1(writer, payload_a);
+      std::thread w2(writer, payload_b);
+      while (active.load() > 0) {
+        std::ifstream in(target, std::ios::binary);
+        if (in) {
+          const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+          if (!got.empty() && got != payload_a && got != payload_b) ++corrupt;
+        }
+        std::this_thread::yield();
+      }
+      w1.join();
+      w2.join();
+      int entries = 0;
+      for (const auto& entry : fs::directory_iterator(target.parent_path(), ec)) {
+        (void)entry;
+        ++entries;
+      }
+      const auto final_got = interfaces::read_small_file(target, 4096);
+      test::check(corrupt == 0 && entries == 1 && final_got && (*final_got == payload_a || *final_got == payload_b),
+                  "write_file_atomic concurrent writers leave one intact record and zero temp files");
+    }
+#ifdef _WIN32
+    // Windows rename retry: a reader holding `target` open without FILE_SHARE_DELETE (standard std::ifstream / fopen)
+    // causes MoveFileExW to fail transiently with ERROR_SHARING_VIOLATION / ERROR_ACCESS_DENIED; write_file_atomic
+    // must retry boundedly and succeed once the reader closes its handle.
+    {
+      test::check(interfaces::write_file_atomic(target, payload_a), "seed target before Windows rename retry test");
+      std::atomic<bool> held{false};
+      std::thread reader([&] {
+        HANDLE h = CreateFileW(target.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+          held.store(true);
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+          CloseHandle(h);
+        } else {
+          held.store(true);
+        }
+      });
+      while (!held.load()) std::this_thread::yield();
+      const bool ok_retry = interfaces::write_file_atomic(target, payload_b);
+      reader.join();
+      int entries = 0;
+      for (const auto& entry : fs::directory_iterator(target.parent_path(), ec)) {
+        (void)entry;
+        ++entries;
+      }
+      const auto got = interfaces::read_small_file(target, 4096);
+      test::check(ok_retry && entries == 1 && got && *got == payload_b,
+                  "write_file_atomic retries transient Windows sharing violation while a reader holds target");
+    }
+#endif
+    fs::remove_all(uni_root, ec);
   }
   // The moves that pay: in the order of their gain, each saving gain ms a row over the rows expected against its cost.
   {

@@ -1975,9 +1975,26 @@ int main() {
               "\npin_overhead_ppm=100\ncgroup_kernel_accounted=0\n");
     check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
           "read_host_keep rejects measured_extra above max_measured_extra");
-
-    // Concurrent writers leave a valid record and zero stray staging files.
     {
+      std::string oversize = key + "\nmeasured_extra=12345\npin_overhead_ppm=100\ncgroup_kernel_accounted=0\n";
+      oversize.append((64u << 10) + 16, '\n');
+      write_raw(oversize);
+      check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
+            "read_host_keep rejects oversize file (> 64 KiB)");
+    }
+
+    // Concurrent writers leave a valid record and zero stray staging files, and leave any pre-existing .part alone.
+    {
+      auto fixed_part = rec_path;
+      fixed_part += ".part";
+      {
+        std::ofstream pf(fixed_part, std::ios::binary | std::ios::trunc);
+        pf << "sentinel";
+      }
+      std::filesystem::permissions(fixed_part,
+                                   std::filesystem::perms::owner_read | std::filesystem::perms::group_read |
+                                       std::filesystem::perms::others_read,
+                                   std::filesystem::perm_options::replace, ec);
       std::vector<std::thread> writers;
       for (int t = 0; t < 4; ++t) {
         writers.emplace_back([&, t]() {
@@ -1994,9 +2011,33 @@ int main() {
         (void)entry;
         ++after_files;
       }
+      std::string part_text;
+      {
+        std::ifstream pf(fixed_part, std::ios::binary);
+        std::getline(pf, part_text);
+      }
+      std::filesystem::permissions(fixed_part, std::filesystem::perms::owner_all,
+                                   std::filesystem::perm_options::replace, ec);
+      std::filesystem::remove(fixed_part, ec);
       const auto final_rec = plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB);
-      check(after_files == 1 && final_rec.has_value() && final_rec->has_measurement,
-            "concurrent write_host_keep leaves exactly one valid record and no stray staging files");
+      check(after_files == 2 && part_text == "sentinel" && final_rec.has_value() && final_rec->has_measurement,
+            "concurrent write_host_keep leaves one valid record, zero temp files, and read-only .part untouched");
+    }
+    // Non-ASCII nested missing directory round-trips cleanly via write_file_atomic.
+    {
+      const std::filesystem::path uni_root =
+          std::filesystem::temp_directory_path() / std::u8string(u8"flyx_host_keep_测试_日本語");
+      const std::filesystem::path uni_dir = uni_root / std::u8string(u8"子目录");
+      std::filesystem::remove_all(uni_root, ec);
+      const std::string uni_utf8 = os::from_path(uni_dir);
+      check(plan::write_host_keep(uni_utf8, key, measured, m128.host_total / 2),
+            "write_host_keep creates missing nested non-ASCII directory");
+      const auto uni_rec = plan::read_host_keep(uni_utf8, key, m128.host_total / 2);
+      check(uni_rec.has_value() && uni_rec->measured_extra == measured.measured_extra &&
+                uni_rec->pin_overhead_ppm == measured.pin_overhead_ppm &&
+                uni_rec->cgroup_kernel_accounted == measured.cgroup_kernel_accounted,
+            "read_host_keep reads back record from non-ASCII directory");
+      std::filesystem::remove_all(uni_root, ec);
     }
     std::filesystem::remove_all(tmp_dir, ec);
   }

@@ -9,9 +9,10 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <random>
+#include <sstream>
 #include <string_view>
 
+#include "core/interfaces/atomic_file.h"
 #include "core/os/path.h"
 
 namespace flyx::plan {
@@ -366,7 +367,10 @@ std::string host_keep_path(const std::string& dir, const std::string& key) {
 std::optional<HostKeepProfile> read_host_keep(const std::string& dir, const std::string& key,
                                               uint64_t max_measured_extra) {
   if (dir.empty() || key.empty()) return std::nullopt;
-  std::ifstream in(os::to_path(host_keep_path(dir, key)), std::ios::binary);
+  constexpr size_t kMaxHostKeepFileBytes = 64u << 10;
+  const auto text = interfaces::read_small_file(os::to_path(host_keep_path(dir, key)), kMaxHostKeepFileBytes);
+  if (!text) return std::nullopt;
+  std::istringstream in(*text);
   std::string line;
   if (!std::getline(in, line)) return std::nullopt;
   if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -410,69 +414,10 @@ bool write_host_keep(const std::string& dir, const std::string& key, const HostK
   if (dir.empty() || key.empty() || !profile.has_measurement) return false;
   const uint64_t extra_cap = effective_extra_cap(max_measured_extra);
   if (profile.measured_extra > extra_cap || profile.pin_overhead_ppm > kMaxPinOverheadPpm) return false;
-  const std::filesystem::path target = os::to_path(host_keep_path(dir, key));
-  std::error_code ec;
-  std::filesystem::create_directories(target.parent_path(), ec);
-  // Staged beside the record under a unique name created exclusively ("wbx", matching write_session_room and
-  // flyx_pack.cpp), so concurrent loads never clobber one another's temp file and failures leave no stray files.
-  struct Staging {
-    std::filesystem::path path;
-    std::FILE* f = nullptr;
-    bool placed = false;
-    ~Staging() {
-      if (f) std::fclose(f);
-      std::error_code ignored;
-      if (!path.empty() && !placed) std::filesystem::remove(path, ignored);
-    }
-  };
-  Staging staging;
-  std::random_device rd;
-  for (int attempt = 0; attempt < 16 && !staging.f; ++attempt) {
-    char name[48];
-    std::snprintf(name, sizeof(name), ".host-keep-%08x%08x.tmp", unsigned(rd()), unsigned(rd()));
-    std::filesystem::path p = target.parent_path() / name;
-    errno = 0;
-#ifdef _WIN32
-    std::FILE* f = _wfopen(p.c_str(), L"wbx");
-#else
-    std::FILE* f = std::fopen(p.c_str(), "wbx");
-#endif
-    if (f) {
-      staging.f = f;
-      staging.path = std::move(p);
-    } else if (errno != EEXIST) {
-      return false;
-    }
-  }
-  if (!staging.f) return false;
   const std::string text = key + "\nmeasured_extra=" + std::to_string(profile.measured_extra) +
                            "\npin_overhead_ppm=" + std::to_string(profile.pin_overhead_ppm) +
                            "\ncgroup_kernel_accounted=" + (profile.cgroup_kernel_accounted ? "1" : "0") + "\n";
-  std::FILE* f = staging.f;
-  const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size() && std::fflush(f) == 0;
-  staging.f = nullptr;
-  const bool closed = std::fclose(f) == 0;
-  if (!wrote || !closed) return false;
-#ifdef _WIN32
-  // On Windows, replacing a target another process is concurrently reading or replacing can return a transient
-  // sharing violation / access denied; retry briefly before giving up.
-  bool renamed = false;
-  for (int attempt = 0; attempt < 8; ++attempt) {
-    ec.clear();
-    std::filesystem::rename(staging.path, target, ec);
-    if (!ec) {
-      renamed = true;
-      break;
-    }
-    os::sleep_ms(1 + attempt * 2);
-  }
-  if (!renamed) return false;
-#else
-  std::filesystem::rename(staging.path, target, ec);
-  if (ec) return false;
-#endif
-  staging.placed = true;
-  return true;
+  return interfaces::write_file_atomic(os::to_path(host_keep_path(dir, key)), text);
 }
 
 }  // namespace flyx::plan

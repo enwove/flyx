@@ -12,6 +12,7 @@
 #include <limits>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -19,6 +20,7 @@
 #include <utility>
 
 #include "core/exec/generation.h"
+#include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
@@ -231,61 +233,25 @@ std::string session_room_path(const std::string& dir, const std::string& key) {
   return dir + name;
 }
 
+constexpr size_t kMaxCacheFileBytes = 64u << 10;  // key + one number is < 1 KiB; larger files are not cache records
+
 std::optional<uint64_t> read_session_room(const std::string& dir, const std::string& key) {
   if (dir.empty() || key.empty()) return std::nullopt;
-  std::ifstream in(os::to_path(session_room_path(dir, key)), std::ios::binary);
+  const auto text = interfaces::read_small_file(os::to_path(session_room_path(dir, key)), kMaxCacheFileBytes);
+  if (!text) return std::nullopt;
+  std::istringstream in(*text);
   std::string stored;
   uint64_t bytes = 0;
-  if (!in || !std::getline(in, stored) || stored != key || !(in >> bytes)) return std::nullopt;
+  if (!std::getline(in, stored)) return std::nullopt;
+  if (!stored.empty() && stored.back() == '\r') stored.pop_back();
+  if (stored != key || !(in >> bytes)) return std::nullopt;
   return bytes;
 }
 
 void write_session_room(const std::string& dir, const std::string& key, uint64_t bytes) {
   if (dir.empty() || key.empty()) return;
-  const std::filesystem::path target = os::to_path(session_room_path(dir, key));
-  std::error_code ec;
-  std::filesystem::create_directories(target.parent_path(), ec);
-  // Staged beside the record under a unique name created exclusively ("wbx", as flyx_pack.cpp stages files), so
-  // concurrent loads of the same configuration never truncate one another's temp file, and removed unless renamed
-  // into place.
-  struct Staging {
-    std::filesystem::path path;
-    std::FILE* f = nullptr;
-    bool placed = false;
-    ~Staging() {
-      if (f) std::fclose(f);
-      std::error_code ignored;
-      if (!path.empty() && !placed) std::filesystem::remove(path, ignored);
-    }
-  };
-  Staging staging;
-  std::random_device rd;
-  for (int attempt = 0; attempt < 16 && !staging.f; ++attempt) {
-    char name[48];
-    std::snprintf(name, sizeof(name), ".session-room-%08x%08x.tmp", unsigned(rd()), unsigned(rd()));
-    std::filesystem::path p = target.parent_path() / name;
-    errno = 0;
-#ifdef _WIN32
-    std::FILE* f = _wfopen(p.c_str(), L"wbx");
-#else
-    std::FILE* f = std::fopen(p.c_str(), "wbx");
-#endif
-    if (f) {
-      staging.f = f;
-      staging.path = std::move(p);
-    } else if (errno != EEXIST) {
-      return;
-    }
-  }
-  if (!staging.f) return;
-  const std::string text = key + "\n" + std::to_string(bytes) + "\n";
-  std::FILE* f = staging.f;
-  const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-  staging.f = nullptr;
-  const bool closed = std::fclose(f) == 0;
-  if (!wrote || !closed) return;
-  std::filesystem::rename(staging.path, target, ec);
-  if (!ec) staging.placed = true;
+  interfaces::write_file_atomic(os::to_path(session_room_path(dir, key)),
+                                key + "\n" + std::to_string(bytes) + "\n");
 }
 
 // What the joint fit reads of a model (core/plan/joint_fit.h): its decode round's MoE visits (looped layers count each

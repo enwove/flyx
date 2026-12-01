@@ -5,6 +5,7 @@
 #include "backends/cuda/runtime/offload/cpu_budget.h"
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
+#include "core/interfaces/atomic_file.h"
 
 #include <algorithm>
 #include <chrono>
@@ -828,24 +829,25 @@ std::filesystem::path ExpertAddressSpace::learned_file() const {
   return profile_ / name;
 }
 
-void ExpertAddressSpace::save_learned() {
+void ExpertAddressSpace::save_learned() noexcept {
   std::lock_guard saving(save_mu_);
   std::string text;
-  {
+  std::filesystem::path file;
+  try {
     std::lock_guard lock(mutex_);
-    if (!learned_due_) return;
+    if (!learned_due_ || profile_.empty()) return;
     learned_due_ = false;
     text = encode_learned(learned_);
+    file = learned_file();
+  } catch (...) {
+    return;
   }
-  // Written whole and renamed into place: a reader never sees half of it; a failure keeps the last one.
-  std::error_code ec;
-  const auto file = learned_file(), part = std::filesystem::path(file.string() + ".part");
-  {
-    std::ofstream out(part, std::ios::binary | std::ios::trunc);
-    out << text;
-    if (!out) return;
+  // Written whole through a unique sibling temp file and renamed into place: a reader never sees half of it,
+  // missing parent directories are created, wide paths stay intact on Windows, and a failure keeps the last file.
+  if (!interfaces::write_file_atomic(file, text)) {
+    std::lock_guard lock(mutex_);
+    learned_due_ = true;
   }
-  std::filesystem::rename(part, file, ec);
 }
 
 std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts) const {
