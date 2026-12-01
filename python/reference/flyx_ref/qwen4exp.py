@@ -56,7 +56,8 @@ def _gdn(x, g):
         outputs.append(torch.einsum("hd,hdv->hv", q[t], state))
     z = _linear(x, g.in_proj_z).reshape_as(v)
     y = rms_norm(torch.stack(outputs), g.norm.weight.double(), g.norm.variance_epsilon)
-    return _linear((y * z.sigmoid()).flatten(1), g.out_proj)
+    gated = F.silu(z) if g.norm.activation == "silu" else z.sigmoid()  # output_gate_type
+    return _linear((y * gated).flatten(1), g.out_proj)
 
 
 def _attention(x, a, cfg):
