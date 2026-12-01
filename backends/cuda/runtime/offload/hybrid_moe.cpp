@@ -108,7 +108,8 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
                 moe_situ_exact(L, ps.rows, f.gate_up));
     if (f.down.n_experts) launch(true, f.down, 0);
     held(true);
-    moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast);
+    moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast,
+                  scratch.down16);
     return;
   }
   // Produce all gate/up rows before touching down_buf. Generic gate/up and down_buf share the same allocation.
