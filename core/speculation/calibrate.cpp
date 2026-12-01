@@ -18,10 +18,20 @@ class Scratch {
  public:
   // Room past the prompt: the rounds a calibration runs (four, of up to FLYX_MAX_WIDE_ROWS tokens each) and a round's.
   static constexpr int kRoom = 512;
+  // layout (where given): the sequence's placement and read method (its max_ctx the prompt's and the room's), as
+  // seq_new_in makes it; else seq_new's.
   Scratch(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
-          const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by)
+          const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by,
+          const flyx_seq_layout* layout = nullptr)
       : api_(api), prefill_(prefill), chunk_(std::max(1, chunk)), prompt_(prompt) {
-    if ((rc_ = api_->seq_new(bm, static_cast<int32_t>(prompt.size()) + kRoom, &seq_)) != 0) {
+    const int32_t ctx = static_cast<int32_t>(prompt.size()) + kRoom;
+    flyx_seq_layout l{};
+    if (layout) {
+      l = *layout;
+      l.max_ctx = ctx;
+    }
+    if ((rc_ = layout ? (api_->seq_new_in ? api_->seq_new_in(bm, &l, &seq_) : -1) : api_->seq_new(bm, ctx, &seq_)) !=
+        0) {
       seq_ = nullptr;
       return;
     }
@@ -93,13 +103,13 @@ class Scratch {
 
 int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<int32_t>& prompt, const std::vector<TimedGroup>& groups, int verbose, size_t plain,
-                uint64_t keep_free, uint64_t* short_by, double* prefill_ms) {
+                uint64_t keep_free, uint64_t* short_by, double* prefill_ms, const flyx_seq_layout* layout) {
   if (prefill_ms) *prefill_ms = 0;
   for (const TimedGroup& grp : groups) {
     grp.out->assign(grp.rounds->size(), 1.0);
     if (grp.timed) grp.timed->assign(grp.rounds->size(), false);
   }
-  Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by);
+  Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by, layout);
   flyx_seq* seq = scratch.seq();
   if (!seq) return scratch.rc() ? scratch.rc() : -1;
   flyx_gen_params g{};
