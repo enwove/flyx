@@ -169,7 +169,7 @@ __global__ void k_gdn_conv(const TIn* __restrict__ mixed, int ld_mixed, const fl
   if (snap_local == 0) st.store_window(ws, C, ck, c);
 
   constexpr int kPipe = 4;
-  float* out_dst = c < kd ? B + bufs.o_qn() + c
+  float* out_dst = c < kd ? bufs.qn_ptr(B) + c
                           : (c < 2 * kd ? B + bufs.o_kn() + (c - kd) : B + bufs.o_v() + (c - 2 * kd));
   const size_t out_stride = c < 2 * kd ? size_t(kd) : size_t(vd);
   for (int rb = 0; rb < n; rb += kPipe) {
@@ -236,7 +236,7 @@ __global__ void k_gdn_conv_tree(const float* mixed, int ld_mixed, const float* c
         acc = __fmaf_rn(xs[ck - 1 + (e >= 0 ? int(t_path[r][e]) : e)][threadIdx.x], in.cw[j], acc);
       }
     const float y = silu(acc);
-    if (c < kd) B[bufs.o_qn() + size_t(r) * kd + c] = y;
+    if (c < kd) bufs.qn_ptr(B)[size_t(r) * kd + c] = y;
     else if (c < 2 * kd) B[bufs.o_kn() + size_t(r) * kd + (c - kd)] = y;
     else B[bufs.o_v() + size_t(r) * vd + (c - 2 * kd)] = y;
     if (bufs.slot_stride > 0) B[size_t(r) * C + c] = xs[r + ck - 1][threadIdx.x];
@@ -298,7 +298,7 @@ __global__ void k_gdn_prep(GdnBufs bufs, int bufs_sel, const TIn* b, const TIn* 
     __shared__ float sq[2][4], sk[2][4];
     const int lane = i & 31, warp = i >> 5;
     const float inv_sq_dk = __frsqrt_rn(float(d.dk));
-    float* q0 = B + bufs.o_qn() + (size_t(r0) * d.nk + kh) * d.dk;
+    float* q0 = bufs.qn_ptr(B) + (size_t(r0) * d.nk + kh) * d.dk;
     float* k0 = B + bufs.o_kn() + (size_t(r0) * d.nk + kh) * d.dk;
     const size_t stride = size_t(d.nk) * d.dk;
     float q = i < d.dk ? q0[i] : 0.f;
@@ -356,7 +356,7 @@ __global__ void __launch_bounds__(256) k_gdn_recur(float* S, size_t s_stride, in
   }
   for (int r = 0; r < rows; ++r) {
     const float* kn = B + bufs.o_kn() + (size_t(r) * d.nk + kh) * d.dk;
-    const float* qn = B + bufs.o_qn() + (size_t(r) * d.nk + kh) * d.dk;
+    const float* qn = bufs.qn_ptr(B) + (size_t(r) * d.nk + kh) * d.dk;
     const float decay = __expf(B[bufs.o_g() + size_t(r) * d.nv + h]);
     const float beta = B[bufs.o_beta() + size_t(r) * d.nv + h];
     const float vj = vbuf[size_t(r) * vd + h * d.dv + j];
@@ -528,8 +528,10 @@ __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stri
   if (rows_dev) rows = *rows_dev + 1;
   const int kh = d.key_head(h), vd = d.nv * d.dv;
   const float* B = slot_base(bufs, P, bufs_sel);
+  const float* Q = bufs.qn_ptr(B);
   const bool b_aligned16 = (reinterpret_cast<uintptr_t>(B) & 15u) == 0;
-  const bool k_aligned16 = b_aligned16 && ((bufs.o_kn() & 3u) == 0) && (FOLD || ((bufs.o_qn() & 3u) == 0));
+  const bool k_aligned16 = b_aligned16 && ((bufs.o_kn() & 3u) == 0) &&
+                           (FOLD || !out || (reinterpret_cast<uintptr_t>(Q) & 15u) == 0);
   const int jn = min(kGdnJB, d.dv - j0);
   const bool v_aligned16 = b_aligned16 && ((bufs.o_v() & 3u) == 0) && ((d.dv & 3) == 0) && ((jn & 3) == 0);
 
@@ -542,7 +544,7 @@ __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stri
         const size_t at = (size_t(r0 + r) * d.nk + kh) * DK + i;
         cp_async16(&sm[buf].k[r][i], B + bufs.o_kn() + at);
         if constexpr (!FOLD)
-          if (out) cp_async16(&sm[buf].q[r][i], B + bufs.o_qn() + at);
+          if (out) cp_async16(&sm[buf].q[r][i], Q + at);
       }
     } else {
       for (int idx = tid; idx < n * DK; idx += 128) {
@@ -550,7 +552,7 @@ __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stri
         const size_t at = (size_t(r0 + r) * d.nk + kh) * DK + i;
         cp_async4(&sm[buf].k[r][i], B + bufs.o_kn() + at);
         if constexpr (!FOLD)
-          if (out) cp_async4(&sm[buf].q[r][i], B + bufs.o_qn() + at);
+          if (out) cp_async4(&sm[buf].q[r][i], Q + at);
       }
     }
     if (v_aligned16) {
@@ -622,7 +624,7 @@ __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stri
 }
 
 // After a tree round's accept: the accepted path's rows taken[1 ..] of the round's replay slot (kSlotLast) to rows
-// 1 .. n_taken, where the commit's fold and a rewind read them: the conv inputs and outputs, the normalised q and k,
+// 1 .. n_taken, where the commit's fold and a rewind read them: the conv inputs and outputs, the normalised k,
 // beta and g.  Rows go in order (taken[d] >= d, so a row is read before anything lands on it).  layers non-null: layer
 // blockIdx.y of them.
 __global__ void k_gdn_compact(GdnBufs bufs, const GdnLayer* layers, const DevParams* P, const TreeRows* tree) {
@@ -637,10 +639,7 @@ __global__ void k_gdn_compact(GdnBufs bufs, const GdnLayer* layers, const DevPar
     if (from == e) continue;
     if (i < C) B[size_t(e) * C + i] = B[size_t(from) * C + i];
     if (i < vd) B[bufs.o_v() + size_t(e) * vd + i] = B[bufs.o_v() + size_t(from) * vd + i];
-    if (i < kd) {
-      B[bufs.o_qn() + size_t(e) * kd + i] = B[bufs.o_qn() + size_t(from) * kd + i];
-      B[bufs.o_kn() + size_t(e) * kd + i] = B[bufs.o_kn() + size_t(from) * kd + i];
-    }
+    if (i < kd) B[bufs.o_kn() + size_t(e) * kd + i] = B[bufs.o_kn() + size_t(from) * kd + i];
     if (i < d.nv) {
       B[bufs.o_beta() + size_t(e) * d.nv + i] = B[bufs.o_beta() + size_t(from) * d.nv + i];
       B[bufs.o_g() + size_t(e) * d.nv + i] = B[bufs.o_g() + size_t(from) * d.nv + i];
@@ -817,10 +816,7 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
       const float qn = sq[r][tid] * iq * __frsqrt_rn(float(DK)), kn = sk[r][tid] * ik;
       sq[r][tid] = qn;
       sk[r][tid] = kn;
-      if (lead && save_replay) {
-        B[bufs.o_qn() + (size_t(r) * d.nk + kh) * DK + tid] = qn;
-        B[bufs.o_kn() + (size_t(r) * d.nk + kh) * DK + tid] = kn;
-      }
+      if (lead && save_replay) B[bufs.o_kn() + (size_t(r) * d.nk + kh) * DK + tid] = kn;
     }
   __syncthreads();
   for (int r = warp; r < rows; r += 4) {

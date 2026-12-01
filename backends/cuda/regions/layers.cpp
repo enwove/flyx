@@ -731,7 +731,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     else rmsnorm_split(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, R, H, L, g.w_in.q8_inputs());
     bf16* p16 = reinterpret_cast<bf16*>(rv.b.proj);
     if (gemm_staged_bf16(g.w_in.q, g.w_in.s, g.w_in.rs, g.n_in(), H, p16, rv.ld_proj, R, L)) {
-      const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd};
+      const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr};
       const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
       const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
       gdn_conv(p16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, R, st, snap_sel,
@@ -786,7 +786,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
                                " (16 to 128 with an aligned state are taken)");
     }
   } else {
-    const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd};  // the shared prefill scratch, this block's dims
+    const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr};  // the shared prefill scratch, this block's dims
     // The pass's chunk boundary for checkpoint() (runner.cpp): window and state there to the snapshot slot.
     const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
     const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;

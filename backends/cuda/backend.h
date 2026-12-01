@@ -975,6 +975,7 @@ struct flyx_seq {
   // state, as the model's state table declares it
   std::vector<flyx::cuda::KvBuf> kv;
   std::vector<flyx::cuda::GdnBuf> gdn;
+  float* gdn_qn = nullptr;  // shared round normalized-q scratch across GDN layers (never replayed)
   std::vector<flyx::cuda::ShortConvBuf> sconv;
   std::vector<flyx::cuda::IndexBuf> index_bufs;
   int index_tile = flyx::cuda::kIndexTile;

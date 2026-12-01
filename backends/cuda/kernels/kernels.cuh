@@ -1395,19 +1395,24 @@ struct GdnBufs {
   size_t slot_stride = 0;  // floats between slots (0 = prefill)
   int rows_cap = 0;
   GdnDims d{};
+  float* qn = nullptr;     // external normalized-q scratch for rounds (never replayed); null = in-slot (prefill)
   __host__ __device__ size_t o_v() const {
     if (slot_stride) return size_t(rows_cap) * d.C();
     const size_t max_chunks = size_t(rows_cap + 2 * kGdnChunkSize - 2) / kGdnChunkSize;
     return max_chunks * size_t(d.nv) * (2 * kGdnChunkSize * kGdnChunkSize + 2 * kGdnChunkSize);
   }
   __host__ __device__ size_t o_qn() const { return o_v() + size_t(rows_cap) * d.nv * d.dv; }
-  __host__ __device__ size_t o_kn() const { return o_qn() + size_t(rows_cap) * d.nk * d.dk; }
+  __host__ __device__ size_t o_kn() const {
+    return o_v() + size_t(rows_cap) * d.nv * d.dv + (slot_stride ? 0 : size_t(rows_cap) * d.nk * d.dk);
+  }
   __host__ __device__ size_t o_beta() const { return o_kn() + size_t(rows_cap) * d.nk * d.dk; }
   __host__ __device__ size_t o_g() const { return o_beta() + size_t(rows_cap) * d.nv; }
   __host__ __device__ size_t floats() const { return o_g() + size_t(rows_cap) * d.nv; }
-  static GdnBufs prefill(int rows, GdnDims dims) { return {nullptr, 0, rows, dims}; }
+  __host__ __device__ float* qn_ptr(float* slot) const { return qn ? qn : slot + o_qn(); }
+  __host__ __device__ const float* qn_ptr(const float* slot) const { return qn ? qn : slot + o_qn(); }
+  static GdnBufs prefill(int rows, GdnDims dims) { return {nullptr, 0, rows, dims, nullptr}; }
   static GdnBufs round(int rows, GdnDims dims) {
-    GdnBufs b{nullptr, 1, rows, dims};
+    GdnBufs b{nullptr, 1, rows, dims, nullptr};
     b.slot_stride = (b.floats() + 3) / 4 * 4;
     return b;
   }

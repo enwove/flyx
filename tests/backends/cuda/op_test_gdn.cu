@@ -1135,7 +1135,11 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
   float *dS = up(S4), *dW = up(W4), *dproj = up(proj), *dcw = up(convw), *dal = up(alog), *ddt = up(dtb), *dgw = up(gw);
   float *dout = dev<float>(size_t(rows) * vd), *dy = dev<float>(size_t(rows) * vd);
   GdnBufs bf = GdnBufs::round(std::max(16, rows), d);
+  const bool qn_omitted = bf.o_kn() == bf.o_v() + size_t(bf.rows_cap) * d.nv * d.dv;
+  std::printf("  %-4s %-48s\n", qn_omitted ? "ok" : "FAIL", "round replay buffer omits qn");
+  g_fail += !qn_omitted;
   bf.base = dev<float>(4 * bf.slot_stride);
+  bf.qn = dev<float>(size_t(bf.rows_cap) * d.nk * d.dk);
   DevParams* P = params(0, 1);
   // verify-style pass: outputs, state untouched
   gdn_conv(dproj, ld, dcw, dW, w_stride, kSlotCur, -1, kSkipNever, bf, kSlotCur, P, rows, 0);
@@ -1200,7 +1204,8 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
       CK(cudaMemcpy(bf.base + bf.slot_stride, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
     }
   }
-  // fold all rows from slot 1 into slot 3 (explicit slots)
+  // fold all rows from slot 1 into slot 3 (explicit slots); poison qn scratch to prove fold never reads it.
+  CK(cudaMemset(bf.qn, 0xff, size_t(bf.rows_cap) * d.nk * d.dk * sizeof(float)));
   gdn_recur(dS, s_stride, kSlotExplicit + 1, kSlotExplicit + 3, bf, kSlotExplicit + 1, P, nullptr, rows, nullptr, false, 0);
   gdn_conv_fold(dW, w_stride, kSlotExplicit + 1, kSlotExplicit + 3, bf, kSlotExplicit + 1, P, rows, nullptr, false, 0);
   Sdev = down(dS, 4 * s_stride);

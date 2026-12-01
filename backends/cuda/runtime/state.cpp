@@ -1843,6 +1843,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     s->page_spill_vram = extra_vram;
     s->page_spill_host = worst_host > cur_host ? worst_host - cur_host : 0;
   }
+  size_t gdn_qn_floats = 0;
+  for (const GdnDims& gd : m->states.gdn)
+    gdn_qn_floats = std::max(gdn_qn_floats, size_t(m->wide_rows) * gd.nk * gd.dk);
+  if (gdn_qn_floats) s->gdn_qn = s->alloc<float>(gdn_qn_floats);
   for (const GdnDims& gd : m->states.gdn) {
     GdnBuf b;
     b.s_stride = size_t(gd.nv) * gd.dv * gd.dk;
@@ -1851,6 +1855,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     b.win = s->alloc<float>(FLYX_ROUND_SLOTS * b.w_stride);
     b.replay = GdnBufs::round(m->wide_rows, gd);  // a round's rows: 64 where lookup rounds may be wide
     b.replay.base = s->alloc<float>(kGdnReplaySlots * b.replay.slot_stride);
+    b.replay.qn = s->gdn_qn;
     // Checkpoint host buffers are allocated lazily per slot in checkpoint (checkpoint_slot_bytes).
     s->gdn.push_back(b);
   }
