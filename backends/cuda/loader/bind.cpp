@@ -11,13 +11,16 @@
 #include "backends/cuda/runtime/offload/offload_plan.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
+#include "ops/dtype/ref.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <tuple>
 
 namespace flyx::cuda {
 namespace {
@@ -1535,6 +1538,31 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   return std::nullopt;
 }
 
+// Whether lin_f32 keeps a float copy of matrix `w` beside its bf16 one (WeightLoader::round_weight): a float matrix
+// (f32, f16, f64) whose values, with the weight's gain, are not all exact in bf16 (a router of random floats; one
+// converted from bf16 keeps none).  Decided once a tensor: the fit asks the estimate for every split.
+bool keeps_f32_copy(const flyx_weight& w) {
+  const flyx_tensor_view* v = w.t;
+  if (!v || !v->data || v->ndim != 2 || (v->dtype != FLYX_DT_F32 && v->dtype != FLYX_DT_F16 && v->dtype != FLYX_DT_F64))
+    return false;
+  const flyx_tensor_view* s2 = w.scale2;
+  const double g = s2 && s2->ndim >= 0 && s2->data && s2->nbytes == sizeof(float) ? flyx::ops::load(s2, 0) : 1;
+  static std::mutex mu;
+  static std::map<std::tuple<const void*, uint64_t, int, double>, bool> seen;
+  const auto key = std::make_tuple(v->data, v->nbytes, v->dtype, g);
+  std::lock_guard<std::mutex> lock(mu);
+  if (const auto it = seen.find(key); it != seen.end()) return it->second;
+  const size_t n = size_t(v->shape[0]) * size_t(v->shape[1]);
+  bool exact = true;
+  for (size_t i = 0; i < n && exact; ++i) {
+    const float f = static_cast<float>(flyx::ops::load(v, i) * g);
+    uint32_t word;
+    std::memcpy(&word, &f, sizeof(word));
+    exact = (word & 0xffffu) == 0;
+  }
+  return seen[key] = !exact;
+}
+
 // The expert gather buffers a session keeps where the split maps experts (alloc_rows: gather_rows, the widest round
 // the load lowers, up to FLYX_MAX_ROWS rows, times top_k pairs of the largest mapped projection's experts, as
 // ExpertAddressSpace's gather_bytes lays them out from the projection's planes, then their ids and slots), a round
@@ -2399,6 +2427,28 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       target_bytes += held_bytes(*v, *held);
     } else if (!is_host_embed[size_t(i)]) {
       target_bytes += tensor_dev_bytes(v, v->ndim == 2, DraftQuant::kNone);
+    }
+  }
+  // lin_f32's float copies (a MoE block's router, a relative attention's sink and conv projections) beside the bf16
+  // copies counted above, where their values are not all exact in bf16; none of a streamed layer's (host memory).
+  for (int i = 0; i < desc->n_blocks; ++i) {
+    const flyx_block& b = desc->blocks[i];
+    std::vector<int> ws;
+    if (b.kind == FLYX_BLOCK_MOE) ws = {b.moe.router};
+    if (b.kind == FLYX_BLOCK_REL_ATTN) ws = {b.rel_attn.sink_proj, b.rel_attn.k_conv_proj, b.rel_attn.v_conv_proj};
+    for (const int w : ws) {
+      if (w < 0 || w >= nw || !desc->weights[w].t || is_vis[size_t(w)] ||
+          (!streamed.host_weight.empty() && streamed.host_weight[size_t(w)] && !is_drafter[size_t(w)]) ||
+          !keeps_f32_copy(desc->weights[w]))
+        continue;
+      const uint64_t bytes = uint64_t(desc->weights[w].t->shape[0]) * uint64_t(desc->weights[w].t->shape[1]) *
+                             sizeof(float);
+      if (is_drafter[size_t(w)]) {
+        cur_draft_bytes += bytes;
+        nvfp4_draft_bytes += bytes;
+      } else {
+        target_bytes += bytes;
+      }
     }
   }
   if (const auto held = drafter_stack_bytes(dflash_ctx_ws)) {  // the context k|v stack, as the layers' above

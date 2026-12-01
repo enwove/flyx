@@ -1153,6 +1153,53 @@ void route_budget_and_ticket() {
           "wrapped route ticket publishes every resident slot including a second CTA-sized group");
 }
 
+// A MoE block's router bound by lin_f32 keeps a float copy beside its bf16 one where its values are not all exact in
+// bf16 (WeightLoader::round_weight: a router of random floats, as a synthetic file's); the estimate counts it then and
+// not otherwise: what the loader allocates either way.
+void router_f32_estimates() {
+  constexpr int e = 4, k = 256;
+  std::vector<uint8_t> experts(size_t(e) * 2 * k * k * sizeof(uint16_t), 0);
+  for (const bool exact : {true, false}) {
+    std::vector<float> router(size_t(e) * k);
+    for (size_t i = 0; i < router.size(); ++i) router[i] = exact ? float(int(i % 7) - 3) : 1.f / float(3 + i % 5);
+    flyx_tensor_view gu{"gate_up", FLYX_DT_BF16, 3, {e, 2 * k, k}, experts.data(), size_t(e) * 2 * k * k * 2};
+    flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {e, k, k}, experts.data(), size_t(e) * k * k * 2};
+    flyx_tensor_view rt{"router", FLYX_DT_F32, 2, {e, k}, router.data(), router.size() * sizeof(float)};
+    flyx_weight weights[] = {{&gu}, {&down}, {&rt}};
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MOE;
+    b.moe.hidden = b.moe.inter = k;
+    b.moe.n_experts = e;
+    b.moe.top_k = 2;
+    b.moe.router = 2;
+    b.moe.router_bias = -1;
+    b.moe.down = 1;
+    flyx_model_desc d{};
+    d.weights = weights;
+    d.n_weights = 3;
+    d.blocks = &b;
+    d.n_blocks = 1;
+    flyx_open_options opts{};
+    opts.options = "blocks=bf16";
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate a block with a float router");
+    BackendOptions options;
+    options.packed_blocks = false;
+    flyx_bmodel m(options);
+    auto plan = plan_offload(d, m.opt);
+    WeightLoader loader(&m, d);
+    std::shared_ptr<ColdMatrix> cold_gu, cold_down;
+    loader.expert_mat(0, plan.hot[0], plan.direct, cold_gu);
+    loader.expert_mat(1, plan.hot[1], plan.direct, cold_down);
+    loader.lin_f32(2);
+    loader.finish();
+    require(m.bytes == est.weights_bytes,
+            (std::string("a float router ") + (exact ? "exact" : "not exact") + " in bf16: the estimate's " +
+                std::to_string(est.weights_bytes) + " bytes, the loader's " + std::to_string(m.bytes))
+                .c_str());
+  }
+}
+
 void expert_estimates() {
   constexpr int e = 2, k = 256;
   struct Case { int dtype, file_row, device_row; bool packed, scale; };
@@ -1660,6 +1707,7 @@ int main(int argc, char** argv) {
     kv_estimates();
     copy_layout();
     expert_estimates();
+    router_f32_estimates();
     ple_beside_offload();
     layer_estimates();
     staging_rollover();
