@@ -906,7 +906,8 @@ void test_mapped_separate(const std::string& dir, bool fused) {
 }
 // Every prompt position's logits, a row a pass, as `backend` gives them for `file` (and `shards` beside it).
 std::vector<float> trace_of(const std::string& file, const std::vector<std::string>& shards, const std::string& backend,
-                            bool fused, int tier, const std::vector<int32_t>& prompt, const std::string& extra = "") {
+                            bool fused, int tier, const std::vector<int32_t>& prompt, const std::string& extra = "",
+                            uint64_t* weights = nullptr) {
   EngineOptions opt = base_opts(backend, fused);
   if (!extra.empty()) opt.backend_options += "," + extra;
   opt.ple_placement = tier;
@@ -914,6 +915,11 @@ std::vector<float> trace_of(const std::string& file, const std::vector<std::stri
   opt.shards = shards;
   Engine engine;
   load_or_throw(engine, file, opt, file);
+  if (weights) {  // the device bytes the load keeps (memory().weights)
+    flyx_memory_info info{};
+    require(engine.api()->memory(engine.bmodel(), &info) == 0, "memory()");
+    *weights = info.weights;
+  }
   Session session(&engine);
   std::string error;
   require(session.init(&error), error);
@@ -1054,16 +1060,24 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
                   trace_of(dir + "/qwen4_q8_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt)),
         "Q8_0 merged matrices == Q8_0 parts, bit for bit (" + backend + ")");
 
-  // The offload paths over the merged matrices' views: the dense layers past the first streamed through VRAM
-  // (gpu_layers=1: the GDN layers' qkv|gate and beta|alpha and the hyper-connections' down|inject, row views all), and
-  // experts asked off the device (gpu_experts=2: planes this small take no mapped pages, so gate and up stored apart
-  // stay whole off that path), the whole model's bits.
+  // The offload paths over the merged matrices' views.  gpu_layers=1 streams the attention and GDN layers past the
+  // first through VRAM, the GDN layers' qkv|gate and beta|alpha views among them (hyper-connection blocks never stream:
+  // their down|inject views stay resident), so the device keeps fewer weight bytes.  gpu_experts=2 asks experts off the
+  // device, but planes this small take no mapped pages, so gate and up stored apart stay whole off that path: the
+  // device keeps the whole model's bytes.  Every placement gives the whole model's bits.
   if (backend == "cuda")
     for (const std::string& file : {moe + ".gguf", dir + "/qwen4_q8.gguf"}) {
-      const auto at = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt);
-      for (const std::string place : {"gpu_layers=1", "gpu_experts=2", "gpu_layers=1,gpu_experts=2"})
-        check(same_bits(trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place), at),
+      uint64_t whole = 0;
+      const auto at = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, "", &whole);
+      for (const auto& [place, streams] : std::vector<std::pair<std::string, bool>>{
+               {"gpu_layers=1", true}, {"gpu_experts=2", false}, {"gpu_layers=1,gpu_experts=2", true}}) {
+        uint64_t weights = 0;
+        check(same_bits(trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights), at),
               file + " with " + place + ": the whole model's bits");
+        check(streams ? weights < whole : weights == whole,
+              file + " with " + place + ": the device keeps " + std::to_string(weights) +
+                  " weight bytes against the whole model's " + std::to_string(whole));
+      }
     }
 }
 
