@@ -297,7 +297,8 @@ flyx_backend_entry_fn find_builtin_backend(const std::string& name) {
 }  // namespace
 
 bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib, const flyx_backend_api** out_api,
-                  flyx_device_info* out_info, std::string* err) {
+                  flyx_device_info* out_info, std::string* err, std::string* out_path) {
+  if (out_path) out_path->clear();
   std::string dir = opt.backend_dir.empty() ? os::executable_dir() : opt.backend_dir;
   // The backend asked for; else the build's own: cuda where it ships one, cpu_ref (the float64 reference) where it
   // has none.  A cuda backend that is there but cannot run on this machine (no GPU, a GPU before sm_80, a driver too
@@ -362,6 +363,7 @@ bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib
       *out_lib = std::move(lib);
       *out_api = api;
       *out_info = info;
+      if (out_path) *out_path = path;
       return true;
     }
     tried += failures.empty() ? "\n  " + file + " not found in backend paths relative to " + dir : failures;
@@ -402,7 +404,19 @@ void register_builtin_backend(const char* name, flyx_backend_entry_fn entry) {
 
 bool Engine::load_backend(std::string* err) {
   flyx_device_info info{};
-  if (!open_backend(opt_, &lib_, &api_, &info, err)) return false;  // lib_ stays loaded for the engine's lifetime
+  std::string path;
+  if (!open_backend(opt_, &lib_, &api_, &info, err, &path)) return false;  // lib_ stays loaded for the engine's lifetime
+  // The build a measured figure was taken with (the session-room cache's key): the library's file by path, size and
+  // modification time, as files_id_ names the model's files.
+  backend_build_ = "built in";
+  if (!path.empty()) {
+    std::error_code ec;
+    const auto at = os::to_path(path);
+    const auto size = std::filesystem::file_size(at, ec);
+    const auto time = ec ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(at, ec);
+    backend_build_ = path + " " + (ec ? std::string("?") : std::to_string(size) + " " +
+                                                         std::to_string(time.time_since_epoch().count()));
+  }
   if (opt_.verbose) log::info("flyx: backend %s on %s", api_->name, info.name);
   backend_name_ = api_->name;
   device_ = info;
@@ -1491,6 +1505,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   uint64_t session_extra = 0;
   bool extra_measured = false;  // an open of this load measured it (the fit again at most once for it)
   bool refitted = false;        // the fit ran again for it (what the cache keeps for the next load)
+  uint64_t room_kept = 0;        // measured on an open whose context was traded: kept for the next load alone
+  std::optional<uint64_t> room_cached;  // what the cache gave this load
+  std::optional<uint64_t> room_final;   // measured on the open the load kept
   std::string room_key;          // the cache's key for this load's session room (dense loads only), "" without one
   const std::string room_dir = os::strata_profile_dir();
   // The estimate's session beside passes of `rows` rows (0 where the backend sizes none): with the expert gather
@@ -2016,7 +2033,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (query_estimate(device_.mem_free, device_.mem_total, &e) && e.session_bytes && e.experts_per_layer == 0) {
       room_key = "flyx session room 1|files " + std::to_string(files_id_) + "|device " + device_.name + " " +
                  std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
-                 std::to_string(device_.sm_minor) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|ctx " +
+                 std::to_string(device_.sm_minor) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " +
+                 backend_build_ + "|ctx " +
                  std::to_string(joint_ctx) + "|kv " + std::to_string(opt_.kv) + " " + std::to_string(tiers.method) +
                  ":" + std::to_string(tiers.method_arg) + "|rounds " +
                  (opt_.speculative && opt_.lookup ? "lookup " : "") + opt_.drafter + "|options " + clean_backend_opts +
@@ -2024,6 +2042,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                  std::to_string(e.gather_row_bytes);
       if (const auto cached = read_session_room(room_dir, room_key)) {
         session_extra = *cached;
+        room_cached = *cached;
         log::info("flyx: a session takes %s more GPU memory than the load's estimate, from the cache of an earlier "
                   "load of this configuration (%s)", gb(session_extra).c_str(), room_dir.c_str());
       }
@@ -2220,21 +2239,27 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // the passes (Inkling-2-Mini NVFP4 at --ctx 32768 on an RTX 5070 Ti: 105 experts at 512 rows 20 MB short, then 105
     // at 256 rows, its prompt 5.2 s instead of 2.9).
     bool refit = false;
+    const flyx_seq_layout least{joint_ctx, 0, attempt_tiers.method, attempt_tiers.method_arg, INT32_MAX,
+                                FLYX_STRATA_INHERIT};
+    // The session's bytes on this open past the estimate's (the least session at the load's context beside these
+    // passes), and the room this open left the sessions short of what the estimate left them beside its weights and
+    // passes (the last piece of the weights' arena, the reserve's floor).  nullopt: not measured.
+    auto measure_extra = [&](flyx_load_estimate* now, flyx_seq_size* open) -> std::optional<int64_t> {
+      if (!query_estimate(attempt_free, attempt_total, now) || !now->session_bytes || !budget_.sessions_room ||
+          api_->seq_size(bm_, &least, open) != 0)
+        return std::nullopt;
+      const int64_t estimated = session_at(*now, prefill_chunk_);
+      const int64_t room = int64_t(attempt_free) - int64_t(device_reserve(attempt_total)) -
+                           int64_t(now->weights_bytes) - int64_t(now->prefill_fixed_bytes) -
+                           int64_t(prefill_chunk_) * int64_t(now->prefill_row_bytes);
+      return int64_t(open->device) - estimated + std::max<int64_t>(0, room - int64_t(budget_.sessions_room));
+    };
     if (!ok && oom && opened && lowered && !extra_measured && opt_.elastic_load && (fit_experts || fit_layers) &&
         probe == Probe::none) {
       flyx_load_estimate now{};
-      const flyx_seq_layout least{joint_ctx, 0, attempt_tiers.method, attempt_tiers.method_arg, INT32_MAX,
-                                  FLYX_STRATA_INHERIT};
       flyx_seq_size open{};
-      if (query_estimate(attempt_free, attempt_total, &now) && now.session_bytes && budget_.sessions_room &&
-          api_->seq_size(bm_, &least, &open) == 0) {
-        // The session's bytes past the estimate's, and the room this open left the sessions short of what the estimate
-        // left them beside its weights and passes (the last piece of the weights' arena, the reserve's floor).
-        const int64_t estimated = session_at(now, prefill_chunk_);
-        const int64_t room = int64_t(attempt_free) - int64_t(device_reserve(attempt_total)) -
-                             int64_t(now.weights_bytes) - int64_t(now.prefill_fixed_bytes) -
-                             int64_t(prefill_chunk_) * int64_t(now.prefill_row_bytes);
-        const int64_t extra = int64_t(open.device) - estimated + std::max<int64_t>(0, room - int64_t(budget_.sessions_room));
+      if (const auto measured = measure_extra(&now, &open)) {
+        const int64_t extra = *measured;
         extra_measured = true;
         if (extra > int64_t(session_extra)) {  // past what the fit counted (a cached value too small: once more)
           session_extra = uint64_t(extra);
@@ -2343,6 +2368,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         !cpu_path()) {
       flyx_load_estimate est{};
       const int had = opt_.max_ctx;
+      // Where the cache keeps this configuration's session room (a dense load), what the session took past the
+      // estimate on this open is what the next load's fit counts from the start, so it opens once at the split this
+      // trade reaches (the synthetic Qwen4 27B Q4_K at the default 8,192 tokens: 47 layers, the context cut to 7,168
+      // for 0.02 GB, the trade to 46 on every load).  This load trades as before.
+      if (!room_key.empty() && !extra_measured) {
+        flyx_load_estimate now{};
+        flyx_seq_size open{};
+        if (const auto measured = measure_extra(&now, &open); measured && *measured > int64_t(room_kept))
+          room_kept = uint64_t(*measured);
+      }
       if (query_estimate(attempt_free, attempt_total, &est) &&
           fit_weights(est, attempt_free, attempt_total, true, budget_.ctx_need_more)) {
         ++context_trades;
@@ -2351,9 +2386,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             budget_.ctx_host_cap > 0
                 ? "at least " + std::to_string(budget_.ctx_host_cap) + " tokens, the longest host memory holds"
                 : std::string("all of it");
-        log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %s", had, asked_ctx,
+        const std::string kept =
+            room_kept > session_extra
+                ? " (a session takes " + gb(room_kept) + " more GPU memory than the load's estimate, measured on this "
+                  "open: kept for the next load of this configuration)"
+                : std::string();
+        log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %s%s", had, asked_ctx,
                   gb(budget_.ctx_need_more).c_str(), reach.c_str(),
-                  load_adjustments_.empty() ? "a smaller split" : load_adjustments_.back().detail.c_str());
+                  load_adjustments_.empty() ? "a smaller split" : load_adjustments_.back().detail.c_str(), kept.c_str());
         attempt_err = "the context asked for";
         ok = false;
         reopen = true;
@@ -2549,6 +2589,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (ok) {
       loaded_tiers = attempt_tiers;
+      // The room on the open the load keeps, for the cache's record (below).
+      if (!room_key.empty()) {
+        flyx_load_estimate now{};
+        flyx_seq_size open{};
+        if (const auto measured = measure_extra(&now, &open)) room_final = uint64_t(std::max<int64_t>(0, *measured));
+      }
       break;
     }
 
@@ -2673,7 +2719,21 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
   // The room a refit measured, for the next load of this configuration (dense loads; mapped experts take theirs back in
   // place on the same open).
-  if (refitted && !room_key.empty()) write_session_room(room_dir, room_key, session_extra);
+  // The cache's record: where this load fit again (a refit, a context traded), the most it measured; where it took a
+  // record, what its own open measured, so a value too large (another driver, a build the key does not tell apart)
+  // is corrected by the next load rather than costing every later one a layer: the load succeeds without a refit
+  // whatever it holds back.  The most of this load's measures, so a refit's value from a larger split stays.
+  if (!room_key.empty()) {
+    const bool fitted_again = refitted || room_kept > session_extra;
+    uint64_t keep = fitted_again ? std::max(session_extra, room_kept) : 0;
+    if (room_final && (fitted_again || room_cached)) keep = fitted_again ? std::max(keep, *room_final) : *room_final;
+    if (fitted_again || (room_cached && room_final && keep != *room_cached)) {
+      write_session_room(room_dir, room_key, keep);
+      if (room_cached && !fitted_again)
+        log::info("flyx: the session room kept for this configuration %s to %s, as measured on this open",
+                  keep < *room_cached ? "lowered" : "raised", gb(keep).c_str());
+    }
+  }
 
   // Record effective active drafter weight precision directly from the backend (ABI 48).
   if (drafter_ != "none" && api_->draft_weights) {

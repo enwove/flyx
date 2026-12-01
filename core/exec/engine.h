@@ -191,9 +191,9 @@ bool recommended_drafters(const nlohmann::json& drafter, std::vector<std::string
 bool apply_recommended(const nlohmann::json& header, EngineOptions* o, std::vector<std::string>* later = nullptr);
 
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
-// stay loaded while *api is used.
+// stay loaded while *api is used.  *path (where given): the library's file ("" for a backend built in).
 bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, const flyx_backend_api** api,
-                  flyx_device_info* info, std::string* err);
+                  flyx_device_info* info, std::string* err, std::string* path = nullptr);
 // The device a model would run on, before one is named (flyx serve: which files fit).  The library stays loaded for
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
@@ -567,6 +567,7 @@ class Engine {
   mutable std::atomic<uint64_t> generation_epoch_{0};
   int round_ms_at_ = 0, round_ms_again_at_ = 0;
   uint64_t files_id_ = 0;  // the model's files by name, size and time (flyx_strata_request::plan_id)
+  std::string backend_build_;  // the backend library's file by path, size and time ("built in": none)
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)

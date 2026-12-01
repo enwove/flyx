@@ -1198,6 +1198,39 @@ void router_f32_estimates() {
                 std::to_string(est.weights_bytes) + " bytes, the loader's " + std::to_string(m.bytes))
                 .c_str());
   }
+  // One buffer, its values changed between two estimates (another model's router where a closed one's was mapped):
+  // the second estimate decides by the values it is given, not by the address the first one memoized.
+  std::vector<float> router(size_t(e) * k);
+  flyx_tensor_view gu{"gate_up", FLYX_DT_BF16, 3, {e, 2 * k, k}, experts.data(), size_t(e) * 2 * k * k * 2};
+  flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {e, k, k}, experts.data(), size_t(e) * k * k * 2};
+  flyx_tensor_view rt{"router", FLYX_DT_F32, 2, {e, k}, router.data(), router.size() * sizeof(float)};
+  flyx_weight weights[] = {{&gu}, {&down}, {&rt}};
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  b.moe.hidden = b.moe.inter = k;
+  b.moe.n_experts = e;
+  b.moe.top_k = 2;
+  b.moe.router = 2;
+  b.moe.router_bias = -1;
+  b.moe.down = 1;
+  flyx_model_desc d{};
+  d.weights = weights;
+  d.n_weights = 3;
+  d.blocks = &b;
+  d.n_blocks = 1;
+  flyx_open_options opts{};
+  opts.options = "blocks=bf16";
+  uint64_t bytes[2] = {};
+  for (const bool exact : {true, false}) {
+    for (size_t i = 0; i < router.size(); ++i) router[i] = exact ? float(int(i % 7) - 3) : 1.f / float(3 + i % 5);
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate a block with a float router (one buffer)");
+    bytes[exact ? 0 : 1] = est.weights_bytes;
+  }
+  require(bytes[1] == bytes[0] + uint64_t(e) * k * sizeof(float),
+          ("one buffer, its values no longer exact in bf16: the float copy counted (" + std::to_string(bytes[0]) +
+           " then " + std::to_string(bytes[1]) + " bytes)")
+              .c_str());
 }
 
 void expert_estimates() {
