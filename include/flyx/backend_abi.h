@@ -1554,8 +1554,10 @@ typedef struct flyx_backend_api {
    * to, were each layer to keep what set_expert_residency(n) keeps, as the placement ranks them (its routing profile,
    * the scores it places by): out[n] for n = 0 .. n_out - 1, the expected distinct (visit, expert) pairs over every
    * mapped MoE visit, each expert taken by a row as often as top_k times its share of the layer's scores, the rows
-   * independent.  rows 1: a decoded token's cold routes; a prompt pass's rows: the cold experts it reads.  Returns the
-   * entries written (at most n_out; 0 where the model maps no experts).  Reads only: no page moves, any time. */
+   * independent.  rows 1: a decoded token's cold routes; a prompt pass's rows: the cold experts it reads.  Where the
+   * CPU path computes the cold experts, the same of the experts its placement ranks first (a load at n keeps those on
+   * the device).  Returns the entries written (at most n_out; 0 where no experts are offloaded or no placement ranks
+   * them).  Reads only: no page moves, any time. */
   int32_t (*expert_cold_routes)(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out);
   /* ABI 66: optional.  The host link's rate as measured: bytes a millisecond of a copy from pinned host memory to the
    * device (the copies a prompt pass's cold experts and a residency change's pages take), measured once a process the
