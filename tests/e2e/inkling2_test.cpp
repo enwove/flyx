@@ -3852,6 +3852,50 @@ int main(int argc, char** argv) {
               check(flyx::plan::lower_prefill(eng_ds->api(), eng_ds->bmodel(), eng_ds->model(), max_w + 1, &bad) != 0 &&
                         bad == nullptr,
                     "lower_prefill(max_prefill_rows + 1) rejected");
+
+              // Temporary wide prefill plan lowered while a narrow session is live: allocates plan-owned
+              // loan buffers without disturbing base workspace, runs on the narrow session (including SWA ring
+              // chunking and >rows_cap token staging), produces bit-identical output, and returns workspace on free.
+              auto eng_narrow = load_engine(tc.path, "cuda",
+                                            {.max_ctx = wide_ctx, .prefill_chunk = 256, .kv = tc.kv, .kv_method = "exact"});
+              std::string sess_err;
+              Session s(eng_narrow.get());
+              check(s.init(&sess_err), "loan workspace: init narrow session: " + sess_err);
+              flyx_memory_info mi_base{}, mi_loan{}, mi_after{};
+              check(eng_narrow->api()->memory(eng_narrow->bmodel(), &mi_base) == 0, "loan workspace: base memory()");
+              const int loan_w = 4096;
+              flyx_plan* loan_plan = nullptr;
+              check(flyx::plan::lower_prefill(eng_narrow->api(), eng_narrow->bmodel(), eng_narrow->model(), loan_w,
+                                              &loan_plan) == 0 &&
+                        loan_plan != nullptr,
+                    "loan workspace: lower temporary wide plan");
+              check(eng_narrow->api()->memory(eng_narrow->bmodel(), &mi_loan) == 0 &&
+                        mi_loan.workspace > mi_base.workspace,
+                    "loan workspace: workspace grows while loan plan is live");
+              const int n_tok = int(long_prompt.size());
+              for (int pos = 0; pos < n_tok;) {
+                const int cnt = std::min(loan_w, n_tok - pos);
+                const bool last = pos + cnt == n_tok;
+                flyx_gen_params gp{};
+                gp.temperature = 0.0f;
+                gp.seed = 1;
+                check(eng_narrow->api()->prefill(loan_plan, s.seq(), long_prompt.data() + pos, cnt,
+                                                 last ? &gp : nullptr) == 0,
+                      "loan workspace: wide prefill on narrow session");
+                pos += cnt;
+              }
+              flyx_round_result rr{};
+              check(eng_narrow->api()->read(s.seq(), &rr) == 0, "loan workspace: read");
+              std::vector<float> loan_logits(spec.vocab_unpadded);
+              check(eng_narrow->api()->logits(s.seq(), 0, loan_logits.data()) == 0, "loan workspace: logits");
+              eng_narrow->api()->plan_free(loan_plan);
+              check(eng_narrow->api()->memory(eng_narrow->bmodel(), &mi_after) == 0 &&
+                        mi_after.workspace == mi_base.workspace,
+                    "loan workspace: workspace restored after plan_free");
+              check(std::memcmp(loan_logits.data(), ref_prefill_logits.data(),
+                                ref_prefill_logits.size() * sizeof(float)) == 0,
+                    "loan workspace: bit-identical prefill logits vs w=256");
+              check(rr.tokens[0] == ref_tokens[0], "loan workspace: identical first token vs w=256");
             }
           }
         }

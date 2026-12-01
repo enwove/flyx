@@ -733,6 +733,10 @@ struct flyx_bmodel : ModelAllocations {
   flyx_seq* prefill_owner = nullptr;    // session whose strata pool currently occupies prefill_slab (under prefill_mu)
   bool prefill_dirty = false;           // true when prefill_slab was written by a strata session since last prefill
   size_t prefill_bytes = 0;
+  std::atomic<int> live_sessions{0};         // non-capture sessions currently open
+  std::atomic<size_t> loan_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
+  int* prefill_tok_host = nullptr;           // pinned staging for passes wider than s->rows_cap (under prefill_mu)
+  size_t prefill_tok_host_cap = 0;
   // Reusable device staging for multimodal prefill_ex (guarded by prefill_mu; allocated lazily on first VLM prefill).
   float* prefill_embeds = nullptr;
   size_t prefill_embeds_cap = 0;
@@ -758,6 +762,7 @@ struct flyx_bmodel : ModelAllocations {
   ~flyx_bmodel() {
     batch.reset();  // its graphs and stream before the memory they use
     if (prefill_ev) cudaEventDestroy(prefill_ev);
+    if (prefill_tok_host) cudaFreeHost(prefill_tok_host);
     if (prefill_embeds) cudaFree(prefill_embeds);
     if (prefill_embed_rows) cudaFree(prefill_embed_rows);
     if (prefill_pos3d) cudaFree(prefill_pos3d);
@@ -879,6 +884,11 @@ struct flyx_plan {
   std::vector<int> checkpoints;  // sorted verify checkpoints for adaptive conditional round graph (empty: fixed width)
   bool earlier_checkpoints = false;  // flyx_program's: a stop may verify a checkpoint before the one it drafted to
   bool adaptive() const { return checkpoints.size() > 1; }
+  // Temporary wide prefill buffers owned by this plan (allocated when lowering wider than m->prefill_rows while
+  // sessions are live; freed immediately on plan_free without disturbing m->prefill_slab).
+  void* loan_alloc = nullptr;
+  size_t loan_bytes = 0;
+  flyx::cuda::RowBufs loan_bufs{};
 };
 
 namespace flyx::cuda {
@@ -937,7 +947,8 @@ struct flyx_seq {
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
-  int max_ctx = 0, cap = 0, rows_cap = 0;
+  int max_ctx = 0, cap = 0, rows_cap = 0, max_pass_rows = flyx::cuda::kMaxPrefillRows;
+  int ring_snap_cap = flyx::cuda::kMaxPrefillRows;  // max distance from pass end to pass_snap before a ring wraps
   cudaStream_t st = nullptr;
   flyx::cuda::SideStream side{};  // a round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   // A round's expert reads ahead (moe_prefetch): a stream of its own, so they never queue before Launch::side's GEMMs.
@@ -1605,6 +1616,8 @@ void run_batch(const BatchPass& bp);
 RowNeeds row_needs(const flyx_bmodel* m);
 int max_drafts(const Block& drafter);  // most drafts a round of this drafter can verify (0: not a drafter)
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
+int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows);
+void free_loan_prefill(flyx_bmodel* m, flyx_plan* p);
 // The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
 // granularity's pieces), allocating nothing.
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
