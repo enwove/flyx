@@ -587,6 +587,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     eo.max_ctx = 4096;
     eo.prefill_chunk = 256;
     eo.kv_method = "exact";
+    eo.kv_ram = 32ll << 30;  // the host's K/V and offloaded weights: a fixed budget, not what the machine has free now
     eo.speculative = false;
     eo.backend_options = backend_options;
     eo.verbose = std::getenv("FLYX_TEST_VERBOSE") != nullptr;
