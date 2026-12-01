@@ -230,7 +230,11 @@ bool Engine::plan_refused(const plan::SessionPlan& session, int experts, int row
   for (const DynamicPlans::Refused& r : dyn_.refused) {
     // The device's free memory within 64 MiB: a session's lease grown by a few positions is the same room.
     const uint64_t apart = r.available > available ? r.available - available : available - r.available;
-    if (r.experts == experts && r.rows == rows && r.from_experts == dyn_.experts && r.from_rows == prefill_chunk_ &&
+    // A split the device ran short of part way: none as large either (the device had less room than its ledger, by
+    // an amount a refusal does not tell), so a later request tries a smaller one instead of the next large one.
+    const bool target = r.short_of_room ? experts >= r.experts && experts > dyn_.experts
+                                        : r.experts == experts && r.rows == rows;
+    if (target && r.from_experts == dyn_.experts && r.from_rows == prefill_chunk_ &&
         r.positions == now.device_positions && r.hosted == now.hosted && apart < (64ull << 20))
       return true;
   }
@@ -579,6 +583,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   flyx_residency_cost cost{};
   int moved_to = before_experts;
   bool lease_short = false;  // the weights' lease found no room for what the pages took (a move then undoes)
+  bool short_of_room = false;  // the device or the lease ran short of the residency part way
   auto set_residency = [&](int experts, flyx_residency_cost* c) {
     flyx_memory_info before{}, after{};
     api_->memory(bm_, &before);
@@ -625,6 +630,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   if (rows_ok && target.experts != before_experts) {
     const int rc = set_residency(target.experts, &cost);
     residency_ok = rc == 0 && !lease_short;
+    short_of_room = rc == FLYX_ERR_OOM || lease_short;
     if (rc == 0 && lease_short) {
       moved_to = target.experts;  // moved, so undone from there
       residency_note = "; the weights' lease found no room for the pages";
@@ -753,6 +759,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     f.positions = at.device_positions;
     f.hosted = at.hosted;
     f.available = ledger_.available();
+    f.short_of_room = short_of_room;
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_.refused.push_front(f);
     if (dyn_.refused.size() > 8) dyn_.refused.pop_back();

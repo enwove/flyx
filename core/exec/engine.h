@@ -462,6 +462,7 @@ class Engine {
       int experts = -1, rows = 0;
       int from_experts = -1, from_rows = 0, positions = 0, hosted = 0;
       uint64_t available = 0;
+      bool short_of_room = false;  // the device ran short part way: no split as large either, at any width
     };
     std::deque<Refused> refused;  // newest first, a few
   };
