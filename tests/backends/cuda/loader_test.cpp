@@ -351,8 +351,31 @@ int probe_refused_main() {
   vmm_fault_for_test(1, 1 << 20, CUDA_ERROR_OUT_OF_MEMORY);  // every host page of experts refused
   opts.gpu_experts_plus_one = flyx_encode_cap(e);
   flyx_load_estimate resident{};
-  require(estimate_load(&d, &opts, 0, 0, &resident) == 0 && resident.cpu_experts == 0,
-          "every expert on the device: no probe, the estimate as ever");
+  require(estimate_load(&d, &opts, 0, 0, &resident) == 0 && resident.cpu_experts == 0 &&
+              vmm_fault_calls_for_test() == 0,
+          "every expert on the device: no probe (its first host page would be the first driver call counted), the "
+          "estimate as ever");
+  // Gate and up stored apart (Qwen4Exp's), every expert on the device: no probe either; the experts still an axis the
+  // fit may take.
+  flyx_tensor_view gate{"gate", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
+  flyx_tensor_view up{"up", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
+  flyx_weight apart[] = {{&gate}, {&up}, {&down}, {&router}};
+  apart[0].activations = apart[1].activations = apart[2].activations = FLYX_ACT_Q8;
+  flyx_block sb = b;
+  sb.moe.separate_gate_up = 1;
+  sb.moe.gate = 0;
+  sb.moe.up = 1;
+  sb.moe.gate_up = -1;
+  sb.moe.down = 2;
+  sb.moe.router = 3;
+  flyx_model_desc sd = d;
+  sd.weights = apart;
+  sd.n_weights = 4;
+  sd.blocks = &sb;
+  flyx_load_estimate separate{};
+  require(estimate_load(&sd, &opts, 0, 0, &separate) == 0 && separate.experts_per_layer == e &&
+              vmm_fault_calls_for_test() == 0,
+          "gate and up apart, every expert on the device: no probe, the experts an axis");
   opts.gpu_experts_plus_one = flyx_encode_cap(1);
   flyx_load_estimate cold{};
   require(estimate_load(&d, &opts, 0, 0, &cold) == 0, "cold experts, the probe refused: the estimate, no error");
@@ -362,6 +385,8 @@ int probe_refused_main() {
   // The host short every time: probed again at each later call up to three refusals in all, then kept: no mapped
   // experts once the host has room again either.  (The reason asked does not probe again.)
   require(!expert_pages_supported() && !expert_pages_supported(), "refused again at later calls");
+  require(!vmm_supported() || vmm_fault_calls_for_test() == 3,
+          "three probes: the cold estimate's and these two (none for the resident estimates or the reasons)");
   vmm_fault_for_test(0, 0, 0);
   require(!expert_pages_supported(), "three refusals for want of host memory: kept, the host's room back or not");
   std::printf("cuda_loader_test probe-refused: %s\n", why.c_str());

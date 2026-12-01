@@ -1885,8 +1885,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       }
     } else if (b.kind == FLYX_BLOCK_MOE) {
       // The experts are the offload plan's (offload.experts: every MoE block's, an MTP drafter's included).
-      // Separately stored gate and up give up experts on mapped pages only (OffloadPlan::separate_resident).
-      if (!b.moe.separate_gate_up || (bo.expert_direct && expert_pages_supported()))
+      // Separately stored gate and up give up experts on mapped pages only (OffloadPlan::separate_resident); whether the
+      // driver maps them is asked only where the split leaves the layer cold experts, as make_plan asks it.
+      if (!b.moe.separate_gate_up || bo.gpu_experts >= b.moe.n_experts ||
+          (bo.expert_direct && expert_pages_supported()))
         out->experts_per_layer = std::max(out->experts_per_layer, b.moe.n_experts);
       if (is_mtp_blk[size_t(i)]) {
         mark_norm(is_drafter, b.moe.norm);

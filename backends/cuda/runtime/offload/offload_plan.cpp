@@ -250,8 +250,10 @@ OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& opti
   auto said = [&](OffloadPlan& p, std::string why) {
     if (p.cold.pairs || p.separate_resident) p.cpu_why = std::move(why);
   };
+  // The refusal is asked only where it is said: asking it probes the driver, which a plan with no cold expert and no
+  // layer kept whole must not (make_plan's rule).
   if (!options.expert_direct) said(plan, "expert_direct=0 asks for it");
-  else if (!plan.direct) said(plan, expert_pages_refusal());
+  else if (!plan.direct && (plan.cold.pairs || plan.separate_resident)) said(plan, expert_pages_refusal());
   if (!plan.direct && !plan.pinned_bytes) return plan;
   const uint64_t live = query_pinned_budget(options);
   const uint64_t budget = live == UINT64_MAX ? live : live + std::min(held_pinned, UINT64_MAX - live);

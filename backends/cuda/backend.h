@@ -593,6 +593,8 @@ bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long han
 // CUresult) instead of reaching the driver; `count` 0 disarms.  Off unless a test, or the backend option vmm_faults
 // (after its load, until the model closes), arms it.
 void vmm_fault_for_test(int first, int count, int result);
+// Testing: the driver calls vmm_fault_for_test has counted since it was last armed.
+int vmm_fault_calls_for_test();
 // A driver result (a CUresult) for an expert page of `bytes`: nothing where it succeeded.  A refusal for want of
 // memory is OutOfHostMemory for a page of host memory (`host`) and OutOfDeviceMemory for one of device memory; another
 // error a std::runtime_error naming `what`.

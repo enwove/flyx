@@ -339,6 +339,8 @@ CUresult move_access(const Vmm& v, CUdeviceptr at) {
 
 }  // namespace
 
+int vmm_fault_calls_for_test() { return g_fault_call.load(std::memory_order_relaxed); }
+
 void vmm_fault_for_test(int first, int count, int result) {
   g_fault_count.store(0, std::memory_order_relaxed);
   g_fault_call.store(0, std::memory_order_relaxed);
