@@ -105,7 +105,8 @@ public:
   void open();
   // A sole request's prompt has run (its last pass): rank the experts by the mixture of its routes and the prior its
   // kind of request was fitted to (PromptMixture), and price the moves the decode after it repays, `decode_limit`
-  // tokens at most (negative: not known).  The moves wait for its first round (start_rounds).
+  // tokens at most (negative: the request named none, its limit the context's end).  The moves wait for its first
+  // round (start_rounds).
   void finish_prompt(cudaStream_t stream, int decode_limit);
   // A round is about to be submitted on `stream`: the moves a prompt's end left due go first (quiescent, the request
   // still the only one), after its first token has gone out.
@@ -203,13 +204,20 @@ private:
   // in slots that are not, the swaps `rows` rows repay; the bytes swapped.
   size_t exchange_experts(double rows);
   // At a sole request's prompt end: the scores, the mixture of its prompt's routes and the prior (h.heat) by the
-  // weight its prompt's length was fitted to; the distributions kept for the fit.
-  void rank_by_prompt();
-  // At its end: the weight its decode supports (fit_mixture), learned for prompts of its length, and its decode rows.
-  void fit_prompt_mixture();
-  // The decode rows a placement made now is expected to serve: the recent requests' (decode_rows_), at most the
-  // request's own limit (`decode_limit` tokens of planned_rows() rows); the limit alone before any request has ended.
-  double expected_rows(int decode_limit) const;
+  // weight its prompt's length was fitted to (the session's on `stream` where it has fitted one, else this machine's);
+  // the distributions kept for the fit.
+  void rank_by_prompt(cudaStream_t stream);
+  // At its end: the weight its decode supports (fit_mixture), learned for prompts of its length, and its decode rows,
+  // the session's and this machine's.
+  void fit_prompt_mixture(cudaStream_t stream);
+  // The decode rows a placement made now is expected to serve: the recent replies' (the session's on `stream`, else
+  // this machine's, kept between loads), at most the request's own limit (`decode_limit` tokens of planned_rows() rows;
+  // negative: none named).  Before any reply: that limit, or where it names none the prompt's rows.
+  double expected_rows(int decode_limit, cudaStream_t stream) const;
+  // learned_, kept between loads beside the decode profile (read by load_profile; written after a request's end that
+  // learned, outside the locks, one write at a time under save_mu_).
+  std::filesystem::path learned_file() const;
+  void save_learned();
   // A kernel's time to copy host page bytes (a gathered round's, and a move's), measured once: host pages copied in
   // turn.
   void measure_copies();
@@ -254,17 +262,21 @@ private:
   int hybrid_K_ = 0, hybrid_N_ = 0;
   int hybrid_kept_ = -1;  // the row classes with the hybrid's kernels at the last placement, for the verbose report
   int gathering_ = -1;    // the layers whose multirow rounds gather, at the last choice, for the verbose report
-  // The prompt-end ranking's weight by prompt length (fitted at each sole request's end), the prompt rows of the
-  // request whose fit is due (mix_due_), and the decode rows a request has had (decaying; negative before the first).
-  PromptMixture mixture_;
-  bool mix_due_ = false;
-  double mix_rows_ = 0, decode_rows_ = -1;
+  // What the requests taught: the prompt-end ranking's weight by prompt length (fitted at each sole request's end)
+  // and the decode rows a request has had (decaying; negative before the first): this machine's (learned_, kept
+  // between loads; learned_due_: changed since written) and each session's, by its stream.  The prompt rows of the
+  // request whose fit is due (mix_due_).
+  LearnedPlacement learned_;
+  std::map<cudaStream_t, LearnedPlacement> sessions_learned_;
+  bool mix_due_ = false, learned_due_ = false;
+  double mix_rows_ = 0;
   // A prompt end's moves, due at the request's first round (start_rounds), priced over move_rows_ decode rows.
   std::atomic<bool> move_due_{false};
   double move_rows_ = 0;
   // Measured on this machine: ms a host page byte takes decode to read in place (measure_reads) and a kernel to copy
-  // (measure_copies), a swapped expert byte (the swaps' copies) and a page pair (copies and remaps); 0 until measured,
-  // the last two decaying.
+  // (measure_copies), a swapped expert byte (the swaps' copies, decaying) and a page pair (copies and remaps: every
+  // exchange's time over its pairs since the load, pair_time_ / pairs_timed_); 0 until measured.
   double read_ms_per_byte_ = 0, copy_ms_per_byte_ = 0, swap_ms_per_byte_ = 0, pair_ms_ = 0;
+  double pair_time_ = 0, pairs_timed_ = 0;
 };
 } // namespace flyx::cuda

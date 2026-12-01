@@ -574,8 +574,9 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     if (sample_last && m->offload) {
       lock.unlock();
       if (reads.owns_lock()) reads.unlock();
-      // The tokens the request may still decode after this one: an upper bound on what a page moved now serves.
-      m->offload->finish_prompt(s->st, std::max(0, sample->limit - s->position));
+      // The tokens the request may still decode after this one: an upper bound on what a page moved now serves; a
+      // limit at the context's end is the one a request naming none gets (-1).
+      m->offload->finish_prompt(s->st, sample->limit >= s->max_ctx ? -1 : std::max(0, sample->limit - s->position));
     }
     return 0;
   });

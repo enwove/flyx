@@ -4,8 +4,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <numeric>
 #include <span>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace flyx::cuda {
@@ -92,6 +95,49 @@ struct PromptMixture {
     return unknown;
   }
 };
+
+// What a machine's (or a session's) requests taught the placement, kept between loads (ExpertAddressSpace's file
+// beside the decode profile): the prompt's weight by prompt length (PromptMixture) and the decode rows a request has
+// had (decaying; negative: none yet).  Text, one value a line.
+struct LearnedPlacement {
+  PromptMixture mixture;
+  double rows = -1;
+};
+inline std::string encode_learned(const LearnedPlacement& l) {
+  std::string out = "flyx-expert-learned 1\n";
+  char line[64];
+  std::snprintf(line, sizeof(line), "rows %.17g\n", l.rows);
+  out += line;
+  for (int o = 0; o < PromptMixture::kOctaves; ++o)
+    if (l.mixture.fitted[o]) {
+      std::snprintf(line, sizeof(line), "octave %d %.17g\n", o, l.mixture.lambda[o]);
+      out += line;
+    }
+  return out;
+}
+// False (and *l untouched) for anything but encode_learned's text: another version, a value out of range.
+inline bool decode_learned(const std::string& text, LearnedPlacement* l) {
+  std::istringstream in(text);
+  std::string word;
+  int version = 0;
+  if (!(in >> word >> version) || word != "flyx-expert-learned" || version != 1) return false;
+  LearnedPlacement got;
+  while (in >> word) {
+    if (word == "rows") {
+      if (!(in >> got.rows) || !std::isfinite(got.rows)) return false;
+    } else if (word == "octave") {
+      int o = -1;
+      double lambda = -1;
+      if (!(in >> o >> lambda) || o < 0 || o >= PromptMixture::kOctaves || !(lambda >= 0 && lambda <= 1)) return false;
+      got.mixture.lambda[o] = lambda;
+      got.mixture.fitted[o] = true;
+    } else {
+      return false;
+    }
+  }
+  *l = got;
+  return true;
+}
 
 // How many of a placement's moves pay, taken in the order of their gain: move i saves gain_ms[i] ms a decode row over
 // the `rows` rows it is expected to serve and costs cost_ms (each move measured alike), so it goes ahead while

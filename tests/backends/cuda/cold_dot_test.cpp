@@ -92,6 +92,30 @@ int main() {
     tie.learn(1 << 14, 0.3);
     test::check(tie.at(1 << 12, 0.25) == 0.7, "equally near octaves: the shorter prompts'");
   }
+  // What a machine's requests taught, kept between loads: written and read back the same, every octave's weight and
+  // the decode rows; anything else (another version, a weight out of range, a stray word, nothing) read as nothing.
+  {
+    cuda::LearnedPlacement l;
+    l.rows = 412.5;
+    l.mixture.learn(3000, 0.6);
+    l.mixture.learn(524288, 0.125);
+    cuda::LearnedPlacement back;
+    const bool read = cuda::decode_learned(cuda::encode_learned(l), &back);
+    test::check(read && back.rows == 412.5 && back.mixture.at(3000, -1) == 0.6 &&
+                    back.mixture.at(400000, -1) == 0.125 && back.mixture.at(64, -1) == 0.6,
+                "the learned weights and decode rows read back as written");
+    cuda::LearnedPlacement kept;
+    kept.rows = 7;
+    test::check(!cuda::decode_learned("flyx-expert-learned 2\nrows 5\n", &kept) &&
+                    !cuda::decode_learned("flyx-expert-learned 1\noctave 3 1.5\n", &kept) &&
+                    !cuda::decode_learned("flyx-expert-learned 1\nrows 5\nmore 1\n", &kept) &&
+                    !cuda::decode_learned("", &kept) && kept.rows == 7,
+                "another version, a weight out of range, a stray word or nothing: not read, nothing changed");
+    cuda::LearnedPlacement none;
+    test::check(cuda::decode_learned(cuda::encode_learned(none), &back) && back.rows == -1 &&
+                    back.mixture.at(3000, -1) == -1,
+                "nothing learned yet reads back as nothing learned");
+  }
   // The moves that pay: in the order of their gain, each saving gain ms a row over the rows expected against its cost.
   {
     const std::vector<double> gains{5, 3, 1, 0.5, 0.25};

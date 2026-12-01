@@ -2061,6 +2061,47 @@ void test_sole_request_placement(const std::filesystem::path& dir, const TinySpe
         "two requests decoding at once, either one's prompt end able to place the experts, give their own tokens");
 }
 
+// A prompt end's swaps within a layer (exchange_experts): priced, a request's own decode rows repay some on the tiny
+// model, so they happen (the report's "MB of experts swapped" above 0 at some boundary) and change no token.  A page
+// pair's exchange is no measure of them (expert_move_pairs forces those alone), nor is a report of 0 pages moved.
+void test_prompt_end_swaps(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
+  TinySpec wide = base;
+  wide.H = 256;
+  wide.inter = 512;
+  wide.n_experts = 8;
+  const auto path = dir / "tiny_inkling2_swaps.gguf";
+  write_tiny_inkling2(path, wide, false, 2005);
+  const std::string options = "head_cert=0,blocks=packed,expert_profile=0,gpu_experts=4";
+  std::vector<int32_t> other;
+  for (int i = 0; i < 24; ++i) other.push_back(40 + (i * 13) % 200);
+  std::vector<int32_t> want_first, want_other;
+  {
+    auto reference = load_engine(path.string(), "cuda", {.backend_opts = options + ",expert_adapt=0"});
+    want_first = fresh_gen(*reference, prompt, 12);
+    want_other = fresh_gen(*reference, other, 12);
+  }
+  auto e = load_engine(path.string(), "cuda", {.backend_opts = options, .verbose = 1});
+  bool same = true;
+  std::string report;
+  {
+    StderrCapture capture(dir / "prompt_end_swaps.log");
+    for (int k = 0; k < 4; ++k) same = same && fresh_gen(*e, k % 2 ? other : prompt, 12) == (k % 2 ? want_other : want_first);
+    report = capture.finish();
+  }
+  check(same, "four requests whose prompt ends swap experts within layers: the tokens of a placement that never moves");
+  if (report.find("expert cache hit rate") == std::string::npos) {
+    std::printf("  (the backend's report did not reach the capture: the swaps not checked)\n");
+    return;
+  }
+  double swapped = 0;
+  const std::string mark = " MB of experts swapped";
+  for (size_t at = report.find(mark); at != std::string::npos; at = report.find(mark, at + 1)) {
+    size_t from = report.rfind(", ", at);
+    if (from != std::string::npos) swapped += std::strtod(report.c_str() + from + 2, nullptr);
+  }
+  check(swapped > 0, "a prompt end swaps experts within a layer (" + std::to_string(swapped) + " MB in all)");
+}
+
 // WDDM refuses a page remap now and then (the backend option vmm_faults injects it here): a refused page move leaves
 // the pages where they were, mapped again from the backend's tables, and the request goes on with them; later request
 // boundaries move pages again (the next one, then after 1, 3 ... more).  Before, the first refusal latched the
@@ -2805,6 +2846,7 @@ int main(int argc, char** argv) {
       test_mapped_residency(dir, prompt);
       test_sole_request_placement(dir, spec, prompt);
       test_refused_page_moves(dir, spec, prompt);
+      test_prompt_end_swaps(dir, spec, prompt);
       test_rewind_unread_rounds(bf16_gguf, prompt);
       test_hybrid_experts(dir, spec, prompt);
       {
