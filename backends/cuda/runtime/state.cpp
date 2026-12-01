@@ -1069,6 +1069,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->process = gpu_process_memory();
   out->reserve_floor = device_reserve_floor();
   out->speed = head_speed_bytes(m);
+  out->trimmable = out->speed + draft_speed_bytes(m);
+  out->granularity = vmm_piece_bytes();
   return 0;
 }
 

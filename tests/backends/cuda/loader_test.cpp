@@ -91,6 +91,72 @@ void certified_head_capability() {
           "trimming the certificate preserves the requested option");
 }
 
+// flyx_memory_info::speed stays target-only (trim steps 1-2: W12 + certified head) so speed_in_the_way() never trims
+// draft heads, while flyx_memory_info::trimmable includes trim steps 3-4 (h.draft, h.coarse, d.markov_coarse) so
+// session-room accounting never mistakes optional draft-head copies for fixed session overhead, and granularity
+// reports vmm_piece_bytes().
+void trimmable_and_granularity() {
+  flyx_bmodel m;
+  HeadBlock h{};
+  h.hidden = 128;
+  h.vocab = 256;
+  auto* w = m.alloc<bf16>(size_t(h.hidden) * h.vocab);
+  CK(cudaMemset(w, 0, size_t(h.hidden) * h.vocab * sizeof(bf16)));
+  h.w = w;
+  m.blocks.emplace_back(h);
+  DSparkBlock d{};
+  d.head = 0;
+  d.markov_rank = 128;
+  m.blocks.emplace_back(d);
+  m.dspark_block = 1;
+  const size_t base = m.bytes;
+
+  make_head_fp8(&m);
+  const size_t cert_bytes = m.bytes - base;
+  require(m.has_certified_head && cert_bytes > 0, "certified head allocated");
+
+  auto& hb = std::get<HeadBlock>(m.blocks[0]);
+  auto& db = std::get<DSparkBlock>(m.blocks[1]);
+  const size_t VH = size_t(hb.vocab) * size_t(hb.hidden);
+  hb.draft.q = m.alloc<uint8_t>(VH / 2);
+  hb.draft.s = m.alloc<uint8_t>(VH / 16);
+  hb.draft.rs = m.alloc<float>(hb.vocab);
+  const size_t draft_nvfp4 = VH / 2 + VH / 16 + size_t(hb.vocab) * sizeof(float);
+
+  const size_t tiled = size_t(hb.vocab + 255) / 256 * 256;
+  hb.coarse.bits = m.alloc<uint32_t>(tiled * size_t(hb.hidden) / 32);
+  hb.coarse.scales = m.alloc<bf16>(tiled * size_t(hb.hidden) / 64);
+  const size_t head_coarse = tiled * size_t(hb.hidden) / 32 * sizeof(uint32_t) +
+                             tiled * size_t(hb.hidden) / 64 * sizeof(bf16);
+
+  db.markov_coarse.bits = m.alloc<uint32_t>(tiled * size_t(db.markov_rank) / 32);
+  db.markov_coarse.scales = m.alloc<bf16>(tiled * size_t(db.markov_rank) / 64);
+  const size_t markov_coarse = tiled * size_t(db.markov_rank) / 32 * sizeof(uint32_t) +
+                               tiled * size_t(db.markov_rank) / 64 * sizeof(bf16);
+
+  const uint64_t want_draft = draft_nvfp4 + head_coarse + markov_coarse;
+  require(head_speed_bytes(&m) == cert_bytes, "head_speed_bytes stays target-only (excludes draft-head copies)");
+  require(draft_speed_bytes(&m) == want_draft, "draft_speed_bytes matches h.draft + h.coarse + d.markov_coarse");
+
+  flyx_memory_info mi{};
+  require(memory(&m, &mi) == 0, "memory() succeeds");
+  require(mi.speed == cert_bytes && mi.trimmable == cert_bytes + want_draft,
+          "memory() reports target speed in mi.speed and all 4 trim() steps in mi.trimmable");
+  require(mi.granularity == vmm_piece_bytes() && mi.granularity > 0, "memory() reports vmm_piece_bytes() granularity");
+
+  // Trimming mi.speed frees target head copies while leaving draft-head copies intact.
+  require(trim(&m, mi.speed) == cert_bytes, "trim(mi.speed) frees target head copies only");
+  require(memory(&m, &mi) == 0 && mi.speed == 0 && draft_speed_bytes(&m) == want_draft &&
+              mi.trimmable == want_draft && m.bytes == base + want_draft,
+          "after trimming mi.speed, draft-head copies remain intact and reported in mi.trimmable");
+
+  // Trimming UINT64_MAX frees every remaining draft-head copy and brings m.bytes back to base.
+  require(trim(&m, UINT64_MAX) == want_draft, "trim(UINT64_MAX) frees every remaining draft-head copy");
+  require(memory(&m, &mi) == 0 && mi.speed == 0 && draft_speed_bytes(&m) == 0 && mi.trimmable == 0 &&
+              m.bytes == base,
+          "after full trim, mi.speed == 0, mi.trimmable == 0, and weights return to base");
+}
+
 void oom_paths() {
   flyx_seq dry;
   dry.dry = true;
@@ -2344,6 +2410,7 @@ int main(int argc, char** argv) {
     drafter_dimensions();
     staging_width();
     certified_head_capability();
+    trimmable_and_granularity();
     strata_scratch_rows();
     copy_chunk_plans();
     copy_ring_shapes();

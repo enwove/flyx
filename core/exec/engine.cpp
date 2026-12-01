@@ -1585,8 +1585,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   uint64_t room_kept = 0;        // measured on an open whose context was traded: kept for the next load alone
   std::optional<uint64_t> room_cached;  // what the cache gave this load
   std::optional<uint64_t> room_final;   // measured on the open the load kept (before widen_prefill)
-  bool room_final_external_free = false;  // free VRAM rose past weights+workspace during the kept open
-  uint64_t room_final_layer_bytes = 0;    // one resident dense layer's device weight bytes (lowering threshold)
+  uint64_t room_final_deadband = 0;     // backend-reported allocator granularity jitter bound (2 * mi.granularity)
   std::string room_key;          // the cache's key for this load's session room (dense loads only), "" without one
   std::vector<std::pair<std::string, uint64_t>> pending_room_writes;  // records measured under earlier drafters
   const std::string strata_dir = os::strata_profile_dir();
@@ -1608,17 +1607,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
            uint64_t(std::max(rows, 0)) * e.prefill_row_bytes;
   };
   // The cache record value to persist for the current room_key, if any.  A refit or context trade keeps the largest
-  // measure; a cached record without refit raises immediately, and lowers only when free VRAM did not jump externally
-  // during the open and the drop is at least one resident dense layer (the quantization unit of a dense elastic split:
-  // smaller drops cannot recover a layer, and split-to-split arena/graph jitter would otherwise oscillate the record).
+  // measure; a cached record without refit raises immediately, and lowers whenever the drop exceeds the backend's
+  // allocator granularity deadband (2 * mi.granularity: absorbs arena/piece rounding jitter across adjacent splits
+  // without trapping stale excess values).
   auto compute_room_write = [&]() -> std::optional<uint64_t> {
     if (room_key.empty()) return std::nullopt;
     const bool fitted_again = refitted || room_kept > session_extra;
     if (fitted_again) return std::max({session_extra, room_kept, room_final.value_or(0)});
     if (room_cached && room_final && *room_final != *room_cached) {
       const bool raise = *room_final > *room_cached;
-      const bool lower = !room_final_external_free && room_final_layer_bytes > 0 &&
-                         *room_cached > *room_final && (*room_cached - *room_final) >= room_final_layer_bytes;
+      const bool lower = *room_cached > *room_final && (*room_cached - *room_final) > room_final_deadband;
       if (raise || lower) return *room_final;
     }
     return std::nullopt;
@@ -1634,9 +1632,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       pending_room_writes.emplace_back(room_key, *keep);
     }
   };
+  // Caller residency caps kept across drafter transitions (restart_fit) and canonical room_key queries.
+  const int caps_experts = resident_experts, caps_layers = resident_layers;
   // A dense load (no expert to move in place) takes the session's room past the estimate from the cache, where an
   // earlier load of this configuration reopened for it; a key that does not match, or a file that does not read, leaves
-  // it to be measured as before.  Re-run whenever the active drafter changes so each drafter keeps its own record.
+  // it to be measured as before.  Re-run whenever the active drafter changes so each drafter keeps its own record,
+  // querying estimate_load at caller caps so the key is canonical across drafter transitions.
   auto init_room_cache = [&] {
     session_extra = 0;
     extra_measured = false;
@@ -1644,12 +1645,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     room_kept = 0;
     room_cached.reset();
     room_final.reset();
-    room_final_external_free = false;
-    room_final_layer_bytes = 0;
+    room_final_deadband = 0;
     room_key.clear();
     if (!opt_.elastic_load || !fit_layers || !api_->estimate_load || room_dir.empty()) return;
+    flyx_open_options oo = estimate_options();
+    oo.gpu_experts_plus_one = flyx_encode_cap(caps_experts);
+    oo.gpu_layers_plus_one = flyx_encode_cap(caps_layers);
     flyx_load_estimate e{};
-    if (!query_estimate(device_.mem_free, device_.mem_total, &e) || !e.session_bytes || e.experts_per_layer != 0) return;
+    if (api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, &e) != 0 || !e.session_bytes ||
+        e.experts_per_layer != 0)
+      return;
     room_key = "flyx session room 1|files " + std::to_string(files_id_) + "|device " + device_.name + " " +
                std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
                std::to_string(device_.sm_minor) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " +
@@ -2118,7 +2123,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
   // The fit before the first open, its drafter's (below); a later drafter of the file's list (#114) fits again from
   // the caller's caps (restart_fit).
-  const int caps_experts = resident_experts, caps_layers = resident_layers;
   std::string fast_fail_err;
   auto fit_before_open = [&] {
     fit_ctx = joint_ctx;
@@ -2493,7 +2497,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // Another drafter of the file's list: the fit's state back at its start (the caller's caps, no probe, no retry, the
   // placed joint step not taken), the drafter's own fit before its open.  The splits and prefill passes the drafter
   // before found are its own: the next drafter's weights fit apart.
-  auto restart_fit = [&] {
+  auto restart_fit = [&](bool drafter_changed = false) {
     resident_experts = caps_experts;
     resident_layers = caps_layers;
     fitter = plan::ResidencyFitter{};
@@ -2511,12 +2515,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     context_trades = 0;
     std::erase_if(load_adjustments_,
                   [](const LoadAdjustment& x) { return x.kind == "gpu_experts" || x.kind == "gpu_layers"; });
+    if (drafter_changed) on_drafter_changed();
     fit_before_open();
   };
   auto advance = [&]() -> bool {
     if (!next_or_longest()) return false;
-    on_drafter_changed();
-    restart_fit();
+    restart_fit(/*drafter_changed=*/true);
     return true;
   };
 
@@ -2667,21 +2671,23 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const flyx_seq_layout least{fit_ctx, 0, attempt_tiers.method, attempt_tiers.method_arg, INT32_MAX,
                                 FLYX_STRATA_INHERIT};
     // The session's bytes on this open past the estimate's (the least session at the load's context beside these
-    // passes), and the room this open left the sessions short of what the estimate left them beside its weights and
-    // passes (the last piece of the weights' arena, the reserve's floor).  Optional speed copies the backend kept on
-    // this open (mi.speed: head_w12, head_cert) are excluded from the estimate's weights_bytes yet already deducted
-    // from budget_.sessions_room, so credit them back before comparing.  nullopt: not measured.
+    // passes), plus any fixed model/workspace bytes the open actually holds past what estimate_load predicted.
+    // Using backend-reported mi.weights - trimmable + mi.workspace (rather than attempt_free - mi.free) makes the
+    // measurement immune to external processes allocating or freeing VRAM during open() and excludes all optional
+    // trimmable copies (mi.trimmable: target head copies in mi.speed plus draft-head copies h.draft/h.coarse/markov).
+    // nullopt: not measured.
     auto measure_extra = [&](flyx_load_estimate* now, flyx_seq_size* open) -> std::optional<int64_t> {
       if (!query_estimate(attempt_free, attempt_total, now) || !now->session_bytes || !budget_.sessions_room ||
           api_->seq_size(bm_, &least, open) != 0)
         return std::nullopt;
       flyx_memory_info mi{};
-      const uint64_t speed = api_->memory && api_->memory(bm_, &mi) == 0 ? mi.speed : 0;
+      if (!api_->memory || api_->memory(bm_, &mi) != 0) return std::nullopt;
+      const uint64_t trimmable = std::min(mi.weights, std::max(mi.speed, mi.trimmable));
       const int64_t estimated = session_at(*now, prefill_chunk_);
-      const int64_t room = int64_t(attempt_free) - int64_t(device_reserve(attempt_total)) -
-                           int64_t(now->weights_bytes) - int64_t(now->prefill_fixed_bytes) -
-                           int64_t(prefill_chunk_) * int64_t(now->prefill_row_bytes);
-      return int64_t(open->device) - estimated + std::max<int64_t>(0, room - int64_t(budget_.sessions_room + speed));
+      const int64_t est_fixed = int64_t(now->weights_bytes) + int64_t(now->prefill_fixed_bytes) +
+                                int64_t(prefill_chunk_) * int64_t(now->prefill_row_bytes);
+      const int64_t actual_fixed = int64_t(mi.weights - trimmable) + int64_t(mi.workspace);
+      return int64_t(open->device) - estimated + std::max<int64_t>(0, actual_fixed - est_fixed);
     };
     if (!ok && oom && !host_ctx_oom && opened && lowered && !extra_measured && opt_.elastic_load &&
         (fit_experts || fit_layers) && probe == Probe::none) {
@@ -3028,8 +3034,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // widening runs at a wider pass width whose scratch/workspace can diverge from the linear estimate at fit_rows.
     // Skip the measurement altogether on a cold cache without refit/trade, which never writes a record.
     std::optional<uint64_t> measured_final;
-    bool measured_external_free = false;
-    uint64_t measured_layer_bytes = 0;
+    uint64_t measured_deadband = 0;
     if (ok && probe == Probe::none && !room_key.empty() &&
         (room_cached || refitted || room_kept > session_extra)) {
       flyx_load_estimate now{};
@@ -3037,21 +3042,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       if (const auto measured = measure_extra(&now, &open)) {
         measured_final = uint64_t(std::max<int64_t>(0, *measured));
         flyx_memory_info mi{};
-        if (api_->memory && api_->memory(bm_, &mi) == 0) {
-          const uint64_t used = mi.weights + mi.workspace;
-          measured_external_free = attempt_free < mi.free || attempt_free - mi.free < used;
-        }
-        if (now.dense_layers >= 1 && api_->estimate_load) {
-          const int have = resident_layers >= 0 ? std::min(resident_layers, now.dense_layers) : now.dense_layers;
-          const int adj_layers = have < now.dense_layers ? have + 1 : have - 1;
-          auto adj_oo = estimate_options();
-          adj_oo.gpu_layers_plus_one = flyx_encode_cap(adj_layers);
-          flyx_load_estimate adj{};
-          if (api_->estimate_load(&model_->desc(), &adj_oo, attempt_free, attempt_total, &adj) == 0) {
-            measured_layer_bytes = adj.weights_bytes > now.weights_bytes ? adj.weights_bytes - now.weights_bytes
-                                                                         : now.weights_bytes - adj.weights_bytes;
-          }
-        }
+        if (api_->memory && api_->memory(bm_, &mi) == 0 && mi.granularity > 0)
+          measured_deadband = 2 * mi.granularity;
       }
     }
     // Passes the ladder shortened before the split went down (the shortening came first, its room then freed by the
@@ -3104,8 +3096,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (ok && measured_final) {
       room_final = measured_final;
-      room_final_external_free = measured_external_free;
-      room_final_layer_bytes = measured_layer_bytes;
+      room_final_deadband = measured_deadband;
     }
     // A drafter of the file's list that stands only on a split this load found by loading the target alone (the
     // refusal below the loop) is passed over for the next; one the caller named, or the last, is refused there.

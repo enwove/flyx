@@ -274,6 +274,7 @@ uint64_t host_pinned_budget();
 uint64_t pinned_left(uint64_t budget, uint64_t usage);
 // CUDA VMM allocation granularity (typically 2 MiB; fallback 2 MiB if VMM is unavailable).
 size_t vmm_granularity();
+size_t vmm_piece_bytes();
 // Windows: device memory device_malloc keeps free.  Past what its video memory manager keeps free, which grows with
 // the allocation's size (device_stats.cpp: 70 MiB for pieces of 2 MiB, 130 for 8 MiB, 250 for 32 MiB, up to 630 MiB for
 // 256 MiB to 1 GiB), allocations land in host memory.  kPagedFloor for one allocation of any size; kPiecesFloor for
@@ -1572,6 +1573,7 @@ void make_head_fp8(flyx_bmodel* m);
 void make_head_w12(flyx_bmodel* m);
 uint64_t trim(flyx_bmodel* m, uint64_t bytes);  // the ABI's trim: speed-only copies of the head
 uint64_t head_speed_bytes(const flyx_bmodel* m);  // flyx_memory_info::speed: what trim() gives back first
+uint64_t draft_speed_bytes(const flyx_bmodel* m);  // trim() steps 3-4: optional draft-head copies (h.draft, h.coarse, markov_coarse)
 
 // regions/linear.cpp (gemm and gemm_presplit above)
 void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int rows, const Launch& L);

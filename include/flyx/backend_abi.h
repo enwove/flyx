@@ -31,8 +31,9 @@ extern "C" {
 #endif
 
 /* ABI 65: optional flyx_backend_api::link_rate (pinned host-to-device staging transfer rate in bytes/ms).
- * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned)
- *         and flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited). */
+ * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned),
+ *         flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited), and
+ *         flyx_memory_info::trimmable / granularity (all trim() copies and device piece granularity). */
 #define FLYX_BACKEND_ABI_VERSION 66u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1155,6 +1156,13 @@ typedef struct {
    * run faster (ABI 54).  The engine gives them back rather than put K/V of the context it was asked for in host
    * memory, where without them that context's K/V fits on the device.  0: none. */
   uint64_t speed;
+  /* Of `weights`, all optional copies trim() can release (ABI 66): `speed` (steps 1-2: target head copies) plus
+   * draft-head copies (steps 3-4: NVFP4 draft head and 1-bit SignHead copies).  0: unknown or none (callers fall
+   * back to `speed`). */
+  uint64_t trimmable;
+  /* Device memory allocation piece granularity in bytes (ABI 66, e.g. VMM piece size): small session-room variations
+   * attributable to allocator rounding scale with this granularity rather than a hardcoded constant.  0: unknown. */
+  uint64_t granularity;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;

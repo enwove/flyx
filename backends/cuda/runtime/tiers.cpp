@@ -189,6 +189,11 @@ size_t vmm_granularity() {
   return v.missing.empty() && v.gran > 0 ? v.gran : (2ull << 20);
 }
 
+size_t vmm_piece_bytes() {
+  const Vmm& v = vmm();
+  return v.missing.empty() && v.gran > 0 ? piece_of(v) : kPieceBytes;
+}
+
 void DevicePieces::release() {
   if (!va && handles.empty()) return;
   const Vmm& v = vmm();
