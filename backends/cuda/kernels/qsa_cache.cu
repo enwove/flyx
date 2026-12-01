@@ -119,32 +119,64 @@ __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach
   if (threadIdx.x == 0 && hits) atomicAdd(&c.ctl->hits, (unsigned long long)hits);
 }
 
-// A thread a missed group: the next slot round the hand that this tile does not read (nor, with protect, one read in
-// the last protect tiles, the first time round); none after the hand has gone round twice (this tile reads them all):
-// the next place in spill (as many as a tile's rows keep: always one).
-__global__ void k_qsa_place(QsaCache c) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= c.ctl->n_miss) return;
-  const int g = c.misses[i], now = c.ctl->now, round = c.ctl->round;
-  atomicAdd(&c.ctl->missed, 1ull);
-  if (round) atomicAdd(&c.ctl->round_missed, 1ull);
-  for (int tries = 0; tries < 2 * c.slots; ++tries) {
-    const int h = int(unsigned(atomicAdd(&c.ctl->hand, 1)) % unsigned(c.slots));
-    const int s = *static_cast<volatile int*>(c.stamp + h);
-    if (s == now || (c.protect > 0 && tries < c.slots && now - s < c.protect)) continue;
-    if (atomicCAS(c.stamp + h, s, now) != s) continue;
-    const int old = c.owner[h];
-    if (old >= 0) c.map[old] = -1;
-    c.owner[h] = g;
-    c.placed[i] = h;
-    c.map[g] = c.sink + h * c.group;
-    return;
+constexpr int kPlaceThreads = 1024;
+
+// One block: the slots round the hand from where it stopped that this tile does not read (with protect, first those
+// not read in the last protect tiles), in the hand's order, one for each missed group while they last; the hand stops
+// past the last slot taken.  The groups left come into spill.  Each pass over the slots finds a chunk's free ones at
+// once (a ballot a warp, a scan of the warps), so no thread waits on another's claim.
+__global__ void __launch_bounds__(kPlaceThreads) k_qsa_place(QsaCache c) {
+  __shared__ int warps[kPlaceThreads / 32], found, scanned;
+  const int n = c.ctl->n_miss, now = c.ctl->now, round = c.ctl->round, start = c.ctl->hand;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  if (threadIdx.x == 0) found = 0, scanned = 0;
+  __syncthreads();
+  for (int strict = c.protect > 0 ? 1 : 0; strict >= 0; --strict) {
+    for (int at = 0; at < c.slots && found < n; at += kPlaceThreads) {
+      const int k = at + int(threadIdx.x), s = (start + k) % c.slots;
+      const int stamp = k < c.slots ? c.stamp[s] : now;
+      const bool free = stamp != now && (!strict || now - stamp >= c.protect);
+      const unsigned mask = __ballot_sync(0xffffffffu, free);
+      if (lane == 0) warps[warp] = __popc(mask);
+      __syncthreads();
+      if (warp == 0) {  // an exclusive scan of the warps' counts
+        int v = lane < kPlaceThreads / 32 ? warps[lane] : 0;
+        const int own = v;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+          const int u = __shfl_up_sync(0xffffffffu, v, o);
+          if (lane >= o) v += u;
+        }
+        if (lane < kPlaceThreads / 32) warps[lane] = v - own;
+      }
+      __syncthreads();
+      const int i = found + warps[warp] + __popc(mask & ((1u << lane) - 1));
+      if (free && i < n) {
+        const int g = c.misses[i], old = c.owner[s];
+        if (old >= 0) c.map[old] = -1;
+        c.owner[s] = g;
+        c.stamp[s] = now;
+        c.placed[i] = s;
+        c.map[g] = c.sink + s * c.group;
+        atomicMax(&scanned, k + 1);
+      }
+      __syncthreads();
+      if (threadIdx.x == kPlaceThreads - 1) found = min(n, i + int(free));
+      __syncthreads();
+    }
   }
-  const int at = atomicAdd(&c.ctl->n_spill, 1);
-  c.placed[i] = -2 - at;
-  c.map[g] = -2 - at * c.group;
-  atomicAdd(&c.ctl->overflow, 1ull);
-  if (round) atomicAdd(&c.ctl->round_overflow, 1ull);
+  for (int i = found + int(threadIdx.x); i < n; i += kPlaceThreads) {  // the rest into spill
+    const int g = c.misses[i], at = i - found;
+    c.placed[i] = -2 - at;
+    c.map[g] = -2 - at * c.group;
+  }
+  if (threadIdx.x == 0) {
+    c.ctl->hand = (start + scanned) % c.slots;
+    c.ctl->n_spill = n - found;
+    c.ctl->missed += unsigned(n);
+    c.ctl->overflow += unsigned(n - found);
+    if (round) c.ctl->round_missed += unsigned(n), c.ctl->round_overflow += unsigned(n - found);
+  }
 }
 
 __global__ void k_qsa_fetch(QsaCache c, KvRef kv) {
@@ -208,7 +240,7 @@ void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int r
                  const DevParams* p, const TreeRows* tree, cudaStream_t st) {
   k_qsa_begin<<<ceil_div(kIndexTile * c.keep, kThreads), kThreads, 0, st>>>(c);
   k_qsa_mark<<<n, kThreads, 0, st>>>(c, selected, first, reach, p, tree);
-  k_qsa_place<<<ceil_div(n * c.keep, kThreads), kThreads, 0, st>>>(c);
+  k_qsa_place<<<1, kPlaceThreads, 0, st>>>(c);
   k_qsa_fetch<<<blocks_for(size_t(n) * c.keep * c.group * (c.row / 16)), kThreads, 0, st>>>(c, kv);
 }
 
