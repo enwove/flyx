@@ -1201,6 +1201,136 @@ void tier_mixes(const std::string& dir, const std::string& backend) {
   check(nan.find("not a positive finite number") != std::string::npos, "a NaN NAME.scale refused: " + nan);
 }
 
+// Online Fast Walsh-Hadamard Transform (prism.hadamard.* GGUF metadata): algebraically equivalent rotated-basis models
+// (W_rot = W D H_B) reproduce the unrotated models' exact tokens and logits across v1 untied, v2 tied output
+// (token_embd.weight inverse-rotated), Q8_0 quantized rotated weights, and Qwen3.5 Bonsai-2 with gdn_v_grouped=true
+// and split unrotated ssm_alpha/ssm_beta projections; unsupported parameters and unknown keys are refused loudly.
+void hadamard(const std::string& dir, const std::string& backend) {
+  auto run_with_logits = [](Engine& e, const std::vector<int32_t>& prompt, int n, std::vector<float>* logits) {
+    Session s(&e);
+    std::string error;
+    if (!s.init(&error)) throw std::runtime_error(error);
+    auto toks = generate_tokens(s, prompt, n);
+    if (logits) {
+      logits->assign(size_t(e.model().desc().vocab), 0.f);
+      if (e.api()->logits(s.seq(), 0, logits->data()) != 0) logits->clear();
+    }
+    return toks;
+  };
+  auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.empty() || a.size() != b.size()) return 1e9f;
+    float d = 0.f;
+    for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::fabs(a[i] - b[i]));
+    return d;
+  };
+
+  const std::string logit_opt = backend != "cpu_ref" ? "head_cert=0" : "";
+  // On cpu_ref, F32 linear weights stay in float64 so W_rot (H_B D x) == W x to ~1e-6.
+  // On CUDA, F32 GGUF linear weights are rounded to BF16 at load, and BF16 rounding does not commute with
+  // orthogonal rotation (bf16(W D H_B) != bf16(W) D H_B), so we check exact greedy token equivalence and bound
+  // rotated-vs-unrotated logit drift against the unrotated model's own BF16-vs-float64 drift (floor 0.1f, cap 0.5f).
+  auto check_rot_pair = [&](const std::string& label, const std::string& base_path, const std::string& rot_path,
+                            const std::vector<int32_t>& prompt, int chunk, bool check_unfused) {
+    auto base = engine(base_path, backend, {.prefill_chunk = chunk, .options = logit_opt});
+    auto rot = engine(rot_path, backend, {.prefill_chunk = chunk, .options = logit_opt});
+    std::vector<float> lb, lr;
+    const auto tb = run_with_logits(*base, prompt, 24, &lb);
+    const auto tr = run_with_logits(*rot, prompt, 24, &lr);
+    const float diff = max_abs_diff(lb, lr);
+    float tol = 1e-4f;
+    std::string note = "max_diff=" + std::to_string(diff);
+    if (backend != "cpu_ref") {
+      auto ref = engine(base_path, "cpu_ref", {.prefill_chunk = chunk});
+      std::vector<float> lref;
+      run_with_logits(*ref, prompt, 24, &lref);
+      const float bf16_diff = max_abs_diff(lb, lref);
+      tol = std::min(0.5f, std::max(0.1f, 3.0f * bf16_diff));
+      note += ", base_bf16_diff=" + std::to_string(bf16_diff);
+    }
+    check(same_tokens(tr, tb) && diff < tol,
+          label + " (chunk=" + std::to_string(chunk) + "): rotated basis matches unrotated tokens and logits (" + note +
+              ")");
+    if (check_unfused && backend != "cpu_ref") {
+      auto unfused = engine(rot_path, backend, {.prefill_chunk = chunk, .options = "fusion=0,head_cert=0"});
+      std::vector<float> lu;
+      const auto tu = run_with_logits(*unfused, prompt, 24, &lu);
+      const float udiff = max_abs_diff(lr, lu);
+      check(same_tokens(tu, tr) && udiff < 1e-5f,
+            label + " (chunk=" + std::to_string(chunk) + "): fusion=0 matches fused tokens and logits (max_diff=" +
+                std::to_string(udiff) + ")");
+    }
+  };
+  const std::vector<int32_t> q3_prompt = {11, 42, 7, 103, 55, 19, 88, 3, 210, 14, 77, 61, 9, 130, 28, 45, 91, 12, 64, 5};
+
+  // 1. Qwen3 v1 untied, explicit signs, B=64 (CTA shared-memory FWHT path): rotated == unrotated tokens & logits.
+  for (int chunk : {16, 64})
+    check_rot_pair("hadamard v1 Qwen3 (B=64)", dir + "/tiny_qwen3_gguf.gguf", dir + "/tiny_qwen3_hadamard_v1.gguf",
+                   q3_prompt, chunk, true);
+
+  // 2. Qwen3 v2 tied output, explicit signs, B=16 (warp-shuffle FWHT path), inverse token_embd.weight,
+  //    split attn_q/k/v & ffn_gate/up on layer 0: rotated == unrotated tied model tokens & logits.
+  for (int chunk : {16, 64})
+    check_rot_pair("hadamard v2 tied Qwen3 (B=16)", dir + "/tiny_qwen3_tied.gguf",
+                   dir + "/tiny_qwen3_hadamard_v2_tied.gguf", q3_prompt, chunk, false);
+
+  // 3. Qwen3 v1 Q8_0 quantized rotated weights, identity signs, B=32: matches cpu_ref teacher-forced,
+  //    fusion=0 == fused, and Gate 4 prefill chunk invariance (chunk=1 vs 16 vs 64).
+  {
+    const std::string q8_path = dir + "/tiny_qwen3_hadamard_q8.gguf";
+    std::vector<int32_t> long_prompt;
+    for (int i = 0; i < 40; ++i) long_prompt.push_back(q3_prompt[size_t(i) % q3_prompt.size()]);
+    if (backend != "cpu_ref") {
+      const auto ref_want = tokens_of(*engine(q8_path, "cpu_ref"), long_prompt, 32);
+      for (int chunk : {16, 64}) {
+        const int agree = forced_agreement(*engine(q8_path, backend, {.prefill_chunk = chunk}), long_prompt, ref_want);
+        check(agree >= 30, "hadamard Q8_0 Qwen3 (B=32, chunk=" + std::to_string(chunk) +
+                               "): teacher-forced agreement with cpu_ref " + std::to_string(agree) + "/32");
+      }
+      auto fused = engine(q8_path, backend, {.prefill_chunk = 16, .options = logit_opt});
+      auto unfused = engine(q8_path, backend, {.prefill_chunk = 16, .options = "fusion=0,head_cert=0"});
+      std::vector<float> lf, lu;
+      const auto tf = run_with_logits(*fused, long_prompt, 24, &lf);
+      const auto tu = run_with_logits(*unfused, long_prompt, 24, &lu);
+      check(same_tokens(tf, tu) && max_abs_diff(lf, lu) == 0.f,
+            "hadamard Q8_0 Qwen3 (B=32): fusion=0 bit-identical to fused");
+    }
+    // Short rounds / single-row decode vs 16-row prefill chunk (Gate 4 row-count invariance on rounds).
+    const auto t1 = tokens_of(*engine(q8_path, backend, {.prefill_chunk = 1}), q3_prompt, 24);
+    const auto t16 = tokens_of(*engine(q8_path, backend, {.prefill_chunk = 16}), q3_prompt, 24);
+    check(same_tokens(t1, t16), "hadamard Q8_0 Qwen3 (B=32): prefill_chunk=1 matches prefill_chunk=16 (Gate 4)");
+  }
+
+  // 4. Qwen3.5 Bonsai-2 style (v1, gdn_v_grouped=true, explicit signs, B=32, unrotated ssm_alpha/ssm_beta):
+  //    rotated == unrotated tiny_gguf.gguf tokens & logits.
+  {
+    std::ifstream f(dir + "/golden.json");
+    const json golden_data = json::parse(f);
+    const auto prompt = golden_data.at("cases")[0].at("prompt").get<std::vector<int32_t>>();
+    for (int chunk : {16, 64})
+      check_rot_pair("hadamard Qwen3.5 Bonsai-2 (gdn_v_grouped=true, B=32)", dir + "/tiny_gguf.gguf",
+                     dir + "/tiny_qwen35_hadamard_bonsai2.gguf", prompt, chunk, true);
+  }
+
+  // 5. Loud rejections for unsupported prism.hadamard.* parameters and unknown keys.
+  struct RefusalCase {
+    const char* file;
+    const char* expect;
+    const char* label;
+  };
+  const RefusalCase bad_cases[] = {
+      {"tiny_hadamard_bad_block.gguf", "not a power of two", "non-power-of-two block_size refused"},
+      {"tiny_hadamard_unknown_key.gguf", "unsupported metadata key prism.hadamard.custom_perm",
+       "unknown prism.hadamard.* key refused"},
+      {"tiny_hadamard_bad_transform.gguf", "unsupported transform", "unsupported transform refused"},
+      {"tiny_hadamard_bad_sign.gguf", "must be -1 or +1", "invalid sign value refused"},
+      {"tiny_hadamard_missing_weight.gguf", "unsupported or absent tensor", "missing tensor in weight_names refused"},
+  };
+  for (const auto& c : bad_cases) {
+    const std::string why = refusal(dir + "/" + c.file, backend, {});
+    check(why.find(c.expect) != std::string::npos, std::string("hadamard refusal: ") + c.label + " (" + why + ")");
+  }
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 3 && argc != 4) return 2;
@@ -1216,6 +1346,7 @@ int main(int argc, char** argv) {
     dflash_file(dir, backend);
     dspine_file(dir, backend);
     tier_mixes(dir, backend);
+    hadamard(dir, backend);
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);

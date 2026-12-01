@@ -53,13 +53,23 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
     return linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);
   }
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);
-  if (L.round_rows && rows > 16) {  // a wide round: the 1..16-row bits for every row
-    if (W.q && !W.packed()) return gemm_fp4_rows(x, ldx, W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
-    // bf16: k_gemm_skinny_mt, the weights read once for every 16-row tile (gemm's round rows)
-    if (!W.packed()) return flyx::cuda::gemm(x, ldx, W.w, N, K, y, ldy, rows, accumulate, L);
+  if (L.round_rows && rows > 16 && W.packed()) {  // a wide round on packed weights: 16-row slices, same bits
     for (int r0 = 0; r0 < rows; r0 += 16)
       gemm(x + size_t(r0) * ldx, ldx, W, N, K, y + size_t(r0) * ldy, ldy, std::min(16, rows - r0), accumulate, L);
     return;
+  }
+  if (W.hadamard) {
+    if (!L.scratch || !L.scratch->fwht || size_t(rows) * size_t(K) > L.scratch->fwht_cap)
+      throw std::logic_error("cuda: FWHT scratch missing or undersized");
+    fwht_f32(x, ldx, L.scratch->fwht, K, rows, K, W.hadamard.block, W.hadamard.signs, false, L.st,
+             W.hadamard.gdn_nk, W.hadamard.gdn_rep, W.hadamard.gdn_dv);
+    x = L.scratch->fwht;
+    ldx = K;
+  }
+  if (L.round_rows && rows > 16) {  // a wide round: the 1..16-row bits for every row
+    if (W.q) return gemm_fp4_rows(x, ldx, W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
+    // bf16: k_gemm_skinny_mt, the weights read once for every 16-row tile (gemm's round rows)
+    return flyx::cuda::gemm(x, ldx, W.w, N, K, y, ldy, rows, accumulate, L);
   }
   if (W.packed()) {
     blocks_stage(x, ldx, K, rows, L, W.blk[0].q8);
@@ -72,11 +82,19 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
 // that no exact control projection stands in for.  Then a producer that writes the parts itself, and gemm_presplit
 // after it, give the same bits.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L) {
-  return !W.round.f32 && !W.round.b16 && !W.packed() && !W.q && W.w && gemm_skinny_takes(x, ldx, W.w, K, L);
+  return !W.hadamard && !W.round.f32 && !W.round.b16 && !W.packed() && !W.q && W.w &&
+         gemm_skinny_takes(x, ldx, W.w, K, L);
 }
 
 // Draft logits for `rows` rows of x.
 void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int rows, const Launch& L) {
+  if (h.hadamard) {
+    if (!L.scratch || !L.scratch->fwht || size_t(rows) * size_t(h.hidden) > L.scratch->fwht_cap)
+      throw std::logic_error("cuda: FWHT scratch missing or undersized");
+    fwht_f32(x, ldx, L.scratch->fwht, h.hidden, rows, h.hidden, h.hadamard.block, h.hadamard.signs, false, L.st);
+    x = L.scratch->fwht;
+    ldx = h.hidden;
+  }
   if (h.draft.q)
     gemm(x, ldx, h.draft, h.vocab, h.hidden, y, h.vocab, rows, false, L);
   else if (h.wb.data)

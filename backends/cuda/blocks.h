@@ -20,6 +20,15 @@
 
 namespace flyx::cuda {
 
+// Online normalized block-wise Walsh-Hadamard input rotation attached to a linear/embed/head weight.
+struct HadamardSpec {
+  int block = 0;              // 0 = none; else power of two in [2, 4096]
+  int flags = 0;              // FLYX_HADAMARD_*
+  const int8_t* signs = nullptr;  // device pointer [K] of +/-1, or null for identity
+  int gdn_nk = 0, gdn_rep = 0, gdn_dv = 0;  // tiled->grouped value-head permutation dims (when gdn_rep > 1)
+  explicit operator bool() const { return block > 0; }
+};
+
 // A linear layer's weight [N, K]: bf16 (w), NVFP4 (q, s, rs; see kernels.cuh),
 // or GGML blocks kept packed (blk: the tensors stacked in it, in row order;
 // neighbouring tensors of one block type are one matrix, a GEMM each).
@@ -30,6 +39,8 @@ struct Lin {
   // Control projections use these exact values with float32 inputs in rounds. Larger prefill passes use w.
   RoundWeight round{};
   std::vector<BlockMat> blk{};
+  HadamardSpec hadamard{};
+  bool present() const { return w != nullptr || q != nullptr || !blk.empty(); }
   bool packed() const { return !blk.empty(); }
   // Block weights whose inputs are 8 bits in every pass (FLYX_ACT_Q8): a fused producer writes them so.
   bool q8_inputs() const { return packed() && blk[0].q8; }
@@ -107,6 +118,7 @@ struct EmbedBlock {
   BlockMat blk;           // the table as packed GGML blocks (data null: bf16)
   bool has_norm = false;
   Norm norm{};            // optional post-embedding RMSNorm (Inkling-2)
+  HadamardSpec hadamard{};
 };
 
 // norm -> q (| output gate) | k | v -> q/k norms, rotary on the first `rot`
@@ -120,7 +132,7 @@ struct AttnBlock {
   bool body_only = false;
   bool gate = false;           // the q projection is [q (nh*hd) | gate (nh*hd)]
   Norm norm, q_norm, k_norm;   // q_norm and k_norm share offset and eps; w null: none (Llama's heads as projected)
-  Lin w_in, w_out;             // w_in: the projections stacked as above
+  Lin w_in, w_k, w_v, w_out;   // w_in: q|k|v stacked, or q alone when split_in() (differing Hadamard specs)
   Adapters lora;               // its own adapters on q, k, v and o (never with a gate)
   int kv = -1;                 // its cache (StateTable::kv)
   int index_state = -1, index_heads = 0, index_dim = 0, group = 0, budget = 0;
@@ -128,6 +140,10 @@ struct AttnBlock {
   Norm index_q_norm, index_k_norm;
   int q_width() const { return (gate ? 2 : 1) * nh * hd; }
   int n_in() const { return q_width() + 2 * nkv * hd; }
+  bool split_in() const { return w_k.present() || w_v.present(); }
+  bool has_hadamard() const {
+    return bool(w_in.hadamard) || bool(w_k.hadamard) || bool(w_v.hadamard) || bool(w_out.hadamard);
+  }
   MRoPE mrope(const int32_t* pos_3d = nullptr) const {
     return MRoPE{{mrope_section[0], mrope_section[1], mrope_section[2]}, mrope_interleaved, pos_3d};
   }
@@ -140,21 +156,30 @@ struct GdnBlock {
   int hidden = 0;
   GdnDims gd{};
   Norm norm, gated;
-  Lin w_in, w_out;
+  // w_in holds qkv|z|b|a stacked when all 4 share Hadamard rotation; when qkv|z and b|a split
+  // (e.g. PrismML Bonsai 2), w_in holds qkv|z and w_ba holds b|a; if all 4 differ, w_in/w_z/w_b/w_a hold each.
+  Lin w_in, w_ba, w_z, w_b, w_a, w_out;
   float *conv_w = nullptr, *A_log = nullptr, *dt_bias = nullptr;
   int state = -1;              // StateTable::gdn
   Adapters lora;               // its own adapters on qkv, z, b, a and out (ABI 50)
   int v_width() const { return gd.nv * gd.dv; }
   int n_in() const { return gd.C() + v_width() + 2 * gd.nv; }
+  bool split_in() const { return w_ba.present() || w_z.present() || w_b.present() || w_a.present(); }
+  bool has_hadamard() const {
+    return bool(w_in.hadamard) || bool(w_ba.hadamard) || bool(w_z.hadamard) || bool(w_b.hadamard) ||
+           bool(w_a.hadamard) || bool(w_out.hadamard);
+  }
 };
 
 // norm -> gate | up -> silu(gate) * up -> down, added to the residual; a body (ABI 61): no norm, written, not added.
 struct MlpBlock {
   int hidden = 0, inter = 0;
   Norm norm;                   // none for a body
-  Lin w_gu, w_down;
+  Lin w_gu, w_up, w_down;      // w_gu: gate|up stacked, or gate alone when split_gu() (differing Hadamard specs)
   Adapters lora;               // its own adapters on gate, up and down
   bool body_only = false;      // a hyper-connection's body: its input mixed already, its projection the block's output
+  bool split_gu() const { return w_up.present(); }
+  bool has_hadamard() const { return bool(w_gu.hadamard) || bool(w_up.hadamard) || bool(w_down.hadamard); }
 };
 
 // Final norm -> logits -> the token choice per row.
@@ -171,6 +196,7 @@ struct HeadBlock {
   int w12_escapes = 0;         // its escape list's length as allocated (what trim() gives back)
   SignHead coarse;             // drafts' 1-bit copy (draft_pick); bits null: none
   float* cert = nullptr;       // head_cert_coef: bound coefficients followed by e4m3 weight norms, each [vocab]
+  HadamardSpec hadamard{};
 };
 
 // Multi-token prediction: from (target hidden, next token) pairs one decoder

@@ -139,20 +139,41 @@ def _retype(path, names, code):
     Path(path).write_bytes(bytes(data))
 
 
+def _fwht_rows(a: np.ndarray, block: int, signs: np.ndarray | None = None) -> np.ndarray:
+    """Normalized Sylvester FWHT along blocks of the last dimension: W_rot = W @ D @ H_B."""
+    x = np.ascontiguousarray(a, dtype=np.float64)
+    if signs is not None:
+        x = x * signs.astype(np.float64)[None, :]
+    orig = x.shape
+    x = x.reshape(-1, block)
+    stride = 1
+    while stride < block:
+        x = x.reshape(-1, block // (2 * stride), 2, stride)
+        u, v = x[:, :, 0, :].copy(), x[:, :, 1, :].copy()
+        x[:, :, 0, :] = u + v
+        x[:, :, 1, :] = u - v
+        x = x.reshape(-1, block)
+        stride <<= 1
+    x *= 1.0 / np.sqrt(float(block))
+    return x.reshape(orig).astype(np.float32)
+
+
 def export(source: Path, tokenizer_dir: Path, target: Path, *, storage="f32", pre="qwen35", nfc=True, quant=None,
-           encode=None, part=None, shards=1, keys=()):
+           encode=None, part=None, shards=1, keys=(), skip_tensors=(), hadamard=None):
     """The model of a .flyx file as GGUF.  quant: per tensor name, blocks to
     store instead of its values (they are in GGUF's layout already).  encode:
     per tensor name, the block type to quantize its values to (None: as storage says), BF16, F8_E4M3, or a pair of
     a type and a per-tensor scale g: the values / g stored, and g as NAME.scale (float32 [1]) beside them, as
-    llama.cpp's NVFP4 and F8_E4M3 files keep ModelOpt's weight_scale_2.  keys: (key, uint32) pairs added.
+    llama.cpp's NVFP4 and F8_E4M3 files keep ModelOpt's weight_scale_2.  keys: (key, value) metadata pairs added.
     part: "target" the model without its MTP layer, "mtp" a file of the MTP layer
     alone (with the embedding, head and final norm), as unsloth ships Qwen3.8-27B's.
     shards: when > 1, writes <target_stem>-00001-of-NNNNN.gguf .. NNNNN shards.
+    hadamard: optional dict {"block": B, "signs": {K: int8 array} or None, "names": set[str], "gdn_v_grouped": bool}.
     """
     with Reader(str(source)) as r:
         _export_from_reader(r, tokenizer_dir, target, storage=storage, pre=pre, nfc=nfc, quant=quant,
-                            encode=encode, part=part, shards=shards, keys=keys)
+                            encode=encode, part=part, shards=shards, keys=keys, skip_tensors=skip_tensors,
+                            hadamard=hadamard)
 
 
 def _block_values(spec):
@@ -167,7 +188,7 @@ def _bf16_bits(a):
 
 
 def _export_from_reader(r, tokenizer_dir, target, *, storage="f32", pre="qwen35", nfc=True, quant=None,
-                        encode=None, part=None, shards=1, keys=()):
+                        encode=None, part=None, shards=1, keys=(), skip_tensors=(), hadamard=None):
     h, c = r.header, r.header["config"]
     arch = h["arch"]
     mtp = h.get("mtp") is not None and part != "target"
@@ -190,7 +211,14 @@ def _export_from_reader(r, tokenizer_dir, target, *, storage="f32", pre="qwen35"
             w.add_uint32(f"{arch}.{key}", value)
         w.add_array(f"{arch}.attention.recurrent_layers", [t == "gdn" for t in c["layer_types"]] + ([False] if mtp else []))
     for key, value in keys:
-        w.add_uint32(key, value)
+        if isinstance(value, bool):
+            w.add_bool(key, value)
+        elif isinstance(value, str):
+            w.add_string(key, value)
+        elif isinstance(value, (list, tuple, np.ndarray)):
+            w.add_array(key, value)
+        else:
+            w.add_uint32(key, value)
     w.add_string("tokenizer.ggml.model", "gpt2")
     w.add_string("tokenizer.ggml.pre", pre)
     w.add_bool("tokenizer.ggml.normalizer.nfc", nfc)
@@ -252,13 +280,19 @@ def _export_from_reader(r, tokenizer_dir, target, *, storage="f32", pre="qwen35"
                 if kind in {"gdn.qkv", "gdn.conv"}:
                     a[2 * nk * dk:] = heads(a[2 * nk * dk:], dv)
                 elif kind == "gdn.out":
-                    a = heads(a.T.copy(), dv).T.copy()
+                    if not (hadamard and hadamard.get("gdn_v_grouped") and dest in hadamard["names"]):
+                        a = heads(a.T.copy(), dv).T.copy()
                 elif kind == "gdn.z":
                     a = heads(a, dv)
                 elif kind in {"gdn.a", "gdn.b", "gdn.dt_bias", "gdn.A_log"}:
                     if kind == "gdn.A_log":
                         a = -np.exp(a)
                     a = heads(a, 1)
+        if dest in skip_tensors:
+            continue
+        if hadamard and dest in hadamard["names"]:
+            signs = None if hadamard["signs"] is None else hadamard["signs"][a.shape[1]]
+            a = _fwht_rows(a, hadamard["block"], signs)
         if arch == "qwen35" and norm:
             a = a + np.float32(1)
         if storage == "f16":
@@ -681,6 +715,126 @@ def dflash2_ggufs(out: Path):
                         pattern=[i % 2 == 0 for i in range(sliding)])
 
 
+def hadamard_models(out: Path):
+    """Algebraically equivalent Hadamard-rotated GGUF checkpoints (PrismML Bonsai v1 & v2 layouts) and
+    malformed/unsupported prism.hadamard.* fixtures that must fail loudly at open time."""
+    T = gguf.GGMLQuantizationType
+    rng = np.random.default_rng(20261201)
+
+    def make_signs(widths):
+        ws = sorted(set(int(w) for w in widths))
+        s_map = {w: rng.choice(np.array([-1, 1], dtype=np.int8), size=w) for w in ws}
+        flat = np.concatenate([s_map[w] for w in ws]).astype(np.int8)
+        return s_map, ws, flat
+
+    def h_keys(version, block, sign_mode, weight_names, *, inverse_names=(), gdn_v_grouped=None,
+               tied_output=None, sign_widths=None, sign_values=None, extra=()):
+        ks = [
+            ("prism.hadamard.version", int(version)),
+            ("prism.hadamard.block_size", int(block)),
+            ("prism.hadamard.transform", "normalized-sylvester-walsh-hadamard"),
+            ("prism.hadamard.axis", "input-last-dimension"),
+            ("prism.hadamard.sign_mode", sign_mode),
+            ("prism.hadamard.weight_names", list(weight_names)),
+        ]
+        if inverse_names:
+            ks.append(("prism.hadamard.inverse_weight_names", list(inverse_names)))
+        if gdn_v_grouped is not None:
+            ks.append(("prism.hadamard.gdn_v_grouped", bool(gdn_v_grouped)))
+        if tied_output is not None:
+            ks.append(("prism.hadamard.tied_output", bool(tied_output)))
+        if sign_widths is not None:
+            ks.append(("prism.hadamard.sign_widths", [int(x) for x in sign_widths]))
+        if sign_values is not None:
+            ks.append(("prism.hadamard.sign_values", [int(x) for x in sign_values]))
+        ks.extend(extra)
+        return ks
+
+    # 1) Qwen3 v1 untied, explicit signs, B=64 (exercises CTA block kernel path B > 32)
+    with Reader(str(out / "tiny_qwen3.flyx")) as r:
+        c = r.header["config"]
+        q3_layers, H, I, q_dim = c["layers"], c["hidden"], c["inter"], c["n_heads"] * c["head_dim"]
+    b_v1 = 64 if (H % 64 == 0 and I % 64 == 0 and q_dim % 64 == 0) else 32
+    q3_all = ["output.weight"]
+    for i in range(q3_layers):
+        for suf in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                    "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"):
+            q3_all.append(f"blk.{i}.{suf}")
+    s_map, s_ws, s_vals = make_signs([H, I, q_dim])
+    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_qwen3_hadamard_v1.gguf", pre="qwen35",
+           keys=h_keys(1, b_v1, "explicit", q3_all, sign_widths=s_ws, sign_values=s_vals),
+           hadamard={"block": b_v1, "signs": s_map, "names": set(q3_all), "gdn_v_grouped": False})
+
+    # 2) Qwen3 v2 tied_output=True, explicit signs, B=16 (exercises warp kernel, inverse embed, tied head,
+    #    and split attn_q/k/v + split ffn_gate/up on layer 0 where attn_k and ffn_up are unrotated).
+    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_qwen3_tied.gguf", pre="qwen35",
+           skip_tensors=("output.weight",))
+    q3_split = []
+    for i in range(q3_layers):
+        for suf in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                    "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"):
+            if i == 0 and suf in ("attn_k.weight", "ffn_up.weight"):
+                continue
+            q3_split.append(f"blk.{i}.{suf}")
+    s_map2, s_ws2, s_vals2 = make_signs([H, I, q_dim])
+    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_qwen3_hadamard_v2_tied.gguf", pre="qwen35",
+           skip_tensors=("output.weight",),
+           keys=h_keys(2, 16, "explicit", q3_split, inverse_names=["token_embd.weight"], tied_output=True,
+                       sign_widths=s_ws2, sign_values=s_vals2),
+           hadamard={"block": 16, "signs": s_map2, "names": set(q3_split) | {"token_embd.weight"},
+                     "gdn_v_grouped": False})
+
+    # 3) Qwen3 v1 Q8_0 quantized rotated weights, identity signs, B=32 (exercises packed GGML block path).
+    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_qwen3_hadamard_q8.gguf", pre="qwen35",
+           encode=lambda name: T.Q8_0,
+           keys=h_keys(1, 32, "identity", q3_all),
+           hadamard={"block": 32, "signs": None, "names": set(q3_all), "gdn_v_grouped": False})
+
+    # 4) Qwen3.5 Bonsai-2 layout (target-only, gdn_v_grouped=True, explicit signs, B=32, ssm_alpha/ssm_beta unrotated).
+    with Reader(str(out / "tiny.flyx")) as r:
+        c35 = r.header["config"]
+        ltypes = c35["layer_types"]
+        H35, I35 = c35["hidden"], c35["inter"]
+        q35_dim = c35["n_heads"] * c35["head_dim"]
+        v35_dim = c35["lin_nv"] * c35["lin_dv"]
+        has_lm_head = "target.lm_head" in r.header["tensors"]
+    q35_names = ["output.weight"] if has_lm_head else []
+    for i, lt in enumerate(ltypes):
+        if lt == "gdn":
+            for suf in ("attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"):
+                q35_names.append(f"blk.{i}.{suf}")
+        else:
+            for suf in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"):
+                q35_names.append(f"blk.{i}.{suf}")
+        for suf in ("ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"):
+            q35_names.append(f"blk.{i}.{suf}")
+    s_map35, s_ws35, s_vals35 = make_signs([H35, I35, q35_dim, v35_dim])
+    export(out / "tiny.flyx", out / "hf_target", out / "tiny_qwen35_hadamard_bonsai2.gguf", part="target",
+           keys=h_keys(1, 32, "explicit", q35_names, gdn_v_grouped=True, sign_widths=s_ws35, sign_values=s_vals35),
+           hadamard={"block": 32, "signs": s_map35, "names": set(q35_names), "gdn_v_grouped": True})
+
+    # 5) Loud-rejection fixtures for unsupported/malformed prism.hadamard.* metadata.
+    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_hadamard_bad_block.gguf", pre="qwen35",
+           keys=h_keys(1, 48, "identity", q3_all))
+    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_hadamard_unknown_key.gguf", pre="qwen35",
+           keys=h_keys(1, 32, "identity", q3_all, extra=[("prism.hadamard.custom_perm", 1)]))
+    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_hadamard_bad_transform.gguf", pre="qwen35",
+           keys=[
+               ("prism.hadamard.version", 1),
+               ("prism.hadamard.block_size", 32),
+               ("prism.hadamard.transform", "dct"),
+               ("prism.hadamard.axis", "input-last-dimension"),
+               ("prism.hadamard.sign_mode", "identity"),
+               ("prism.hadamard.weight_names", q3_all),
+           ])
+    bad_vals = s_vals.copy()
+    bad_vals[0] = 2
+    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_hadamard_bad_sign.gguf", pre="qwen35",
+           keys=h_keys(1, b_v1, "explicit", q3_all, sign_widths=s_ws, sign_values=bad_vals))
+    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_hadamard_missing_weight.gguf", pre="qwen35",
+           keys=h_keys(1, 32, "identity", q3_all + ["blk.0.nonexistent.weight"]))
+
+
 def main(out):
     out = Path(out)
     export(out / "tiny.flyx", out / "hf_target", out / "tiny_gguf.gguf")
@@ -707,6 +861,7 @@ def main(out):
     quant_models(out)
     quantized_tiny(out)
     tier_mixes(out)
+    hadamard_models(out)
     explicit_head_dim(out)
     dflash2_ggufs(out)
     print("wrote GGUF model, tokenizer and independent quantization fixtures")

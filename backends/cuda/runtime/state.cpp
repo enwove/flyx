@@ -41,6 +41,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.act = std::max(n.act, hc->rank);
       ks({hc->streams * hc->hidden, hc->rank});
       n.q8 |= hc->down.q8_inputs() || hc->up.q8_inputs() || hc->inject.q8_inputs();
+    } else if (const auto* e = std::get_if<EmbedBlock>(&blk)) {
+      if (e->hadamard) n.fwht = true;
     } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       if (a->index_state >= 0) {
         n.index_proj = std::max(n.index_proj, (1 + a->index_heads) * a->index_dim);
@@ -55,7 +57,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.split_state = std::max(n.split_state, a->nh * kSplitStateFloats(a->hd));
       n.lora = std::max(n.lora, 3 * a->lora.rank);
       lora_part(3, a->lora.rank, a->hidden, a->nh * a->hd);
-      if (a->w_in.q8_inputs() || a->w_out.q8_inputs()) n.q8 = true;
+      if (a->w_in.q8_inputs() || a->w_k.q8_inputs() || a->w_v.q8_inputs() || a->w_out.q8_inputs()) n.q8 = true;
+      if (a->has_hadamard()) n.fwht = true;
       ks({a->hidden, a->nh * a->hd, a->lora.rank});
     } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
       n.proj = std::max(n.proj, g->n_in());
@@ -63,13 +66,18 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.gdn_o = std::max(n.gdn_o, g->v_width());
       n.lora = std::max(n.lora, 4 * g->lora.rank);  // qkv|z|b|a's
       lora_part(4, g->lora.rank, g->hidden, g->v_width());
-      if (g->w_in.q8_inputs() || g->w_out.q8_inputs()) n.q8 = true;
+      if (g->w_in.q8_inputs() || g->w_ba.q8_inputs() || g->w_z.q8_inputs() || g->w_b.q8_inputs() ||
+          g->w_a.q8_inputs() || g->w_out.q8_inputs())
+        n.q8 = true;
+      if (g->has_hadamard()) n.fwht = true;
       ks({g->hidden, g->v_width(), g->lora.rank});
     } else if (const auto* f = std::get_if<MlpBlock>(&blk)) {
       n.proj = std::max(n.proj, 2 * f->inter);
       n.act = std::max(n.act, f->inter);
-      if (!f->w_gu.packed() && !f->w_down.packed()) n.glu = true;
-      if (f->w_gu.q8_inputs() || f->w_down.q8_inputs()) n.q8 = true;
+      if (!f->w_gu.packed() && !f->w_up.packed() && !f->w_down.packed() && !f->has_hadamard() && !f->split_gu())
+        n.glu = true;
+      if (f->w_gu.q8_inputs() || f->w_up.q8_inputs() || f->w_down.q8_inputs()) n.q8 = true;
+      if (f->has_hadamard()) n.fwht = true;
       n.lora = std::max(n.lora, 2 * f->lora.rank);
       lora_part(2, f->lora.rank, f->hidden, f->inter);
       ks({f->hidden, f->inter, f->lora.rank});
@@ -103,6 +111,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
       if (h->wb.data && h->wb.q8) n.q8 = true;
+      if (h->hadamard) n.fwht = true;
       ks({h->hidden});
     } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {
       n.mtp = true;
@@ -349,9 +358,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const bool f32_rows = prefill && m->opt.kernels.prefill_fp4;
   const bool need_glu = prefill && n.glu;
   const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
-  const size_t scratch_size = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
-  b->scratch =
-      scratch_carve(alloc(scratch_size), scratch_size, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
+  const size_t scratch_size = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, n.fwht);
+  b->scratch = scratch_carve(alloc(scratch_size), scratch_size, scratch_rows, n.k_max, n.q8, f32_rows, need_glu,
+                             f32_rows, n.fwht);
 }
 
 template <class Alloc>

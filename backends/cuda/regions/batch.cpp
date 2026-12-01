@@ -21,6 +21,7 @@ void embed_rows(const BatchPass& bp, const EmbedBlock& e) {
 }
 
 void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
+  if (g.has_hadamard() || g.split_in()) fused = false;
   const bool fused_mixer = fused;  // adapters beside the generic producers, the mixer gdn_round's (gdn_layer)
   if (g.lora) fused = false;
   const RowView& v = bp.v;
@@ -28,7 +29,10 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   const int H = g.hidden, R = bp.rows, C = gd.C(), vd = g.v_width();
   const int ldu = bp.seq[0].s->m->need.lora;
   cudaStream_t st = v.L.st;
-  if (g.lora) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters (gdn_layer)
+  if (g.split_in()) {
+    rmsnorm(v.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, v.b.h, H, R, H, st);
+    gdn_project_in(v.b.h, g, v.b.proj, v.ld_proj, R, v.L);
+  } else if (g.lora) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters (gdn_layer)
     norm_project_adapted(v, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, 4, ldu);
     const int out[4] = {C, vd, gd.nv, gd.nv};
     lora_in_end(v, g.lora, 4, out, v.b.h, H, H, R, ldu, v.L);
@@ -83,11 +87,15 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
 }
 
 void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
+  if (a.has_hadamard() || a.split_in()) fused = false;
   const RowView& v = bp.v;
   const int H = a.hidden, R = bp.rows, nh = a.nh, nkv = a.nkv, hd = a.hd, w = nh * hd;
   const int ldu = bp.seq[0].s->m->need.lora;
   cudaStream_t st = v.L.st;
-  if (a.lora) {  // the producer's float32 rows, which the adapters read (attn_layer)
+  if (a.split_in()) {
+    rmsnorm(v.b.x, H, a.norm.w, a.norm.offset, a.norm.eps, v.b.h, H, R, H, st);
+    attn_project_in(v.b.h, a, v.b.proj, v.ld_proj, R, v.L);
+  } else if (a.lora) {  // the producer's float32 rows, which the adapters read (attn_layer)
     norm_project_adapted(v, R, a.norm, a.w_in, a.n_in(), H, fused, a.lora, 3, ldu);
     const int out[3] = {a.q_width(), nkv * hd, nkv * hd};  // q's covers the gate's rows (with one)
     lora_in_end(v, a.lora, 3, out, v.b.h, H, H, R, ldu, v.L);
@@ -178,8 +186,9 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
     for (int j = 0; j < A; ++j) {
       flyx_seq* s = bp.seq[active[size_t(j)]].s;
       float* hj = v.b.h + size_t(j) * H;
-      if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, hj, 1, st);
-      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, hj,
+      if (E.blk.data || E.hadamard) embed_tokens(E, s->mtok + i, hj, 1, st);
+      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i,
+                 (E.blk.data || E.hadamard) ? nullptr : E.table, hj,
                  b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1,
                  v.b.mcat + size_t(j) * 2 * H, st);
     }
@@ -372,10 +381,11 @@ void mtp_context_rows(const BatchPass& bp, const MtpBlock& b, bool fused) {
   cudaStream_t st = v.L.st;
   const Launch& L = v.L;
   rmsnorm(v.b.x, H, head.norm.w, head.norm.offset, head.norm.eps, v.b.mhn, H, R, H, st);
-  if (E.blk.data) embed_blocks(v.b.tokens, E.blk, H, v.b.h, R, st);
+  if (E.blk.data || E.hadamard) embed_tokens(E, v.b.tokens, v.b.h, R, st);
+  const bf16* mtp_table = (E.blk.data || E.hadamard) ? nullptr : E.table;
   for (const Pass& ps : bp.seq) {
     const RowView& rv = ps.v;
-    mtp_gather(ps.s->P, kPosStart, true, nullptr, ps.s->ring, rv.b.mhn, H, rv.b.tokens, E.table, rv.b.h, b.norm_emb.w,
+    mtp_gather(ps.s->P, kPosStart, true, nullptr, ps.s->ring, rv.b.mhn, H, rv.b.tokens, mtp_table, rv.b.h, b.norm_emb.w,
                b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, ps.rows, rv.b.mcat, st);
     hring_put(ps.s->P, kPosStart, true, rv.b.mhn, H, ps.rows, ps.s->ring, H, st);
   }

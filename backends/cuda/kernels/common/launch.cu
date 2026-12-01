@@ -52,7 +52,7 @@ struct Carve {
 // exclusive per launch (1..16-row round staging vs >16-row 8-bit block GEMMs vs >16-row bf16/NVFP4/non-Q8 GEMMs) and
 // share one union base.
 uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4,
-                  Scratch* s) {
+                  bool need_fwht, Scratch* s) {
   Carve c{base};
   // Dedicated zeroed tile counters and per-row scales (tiny, shared across paths).
   s->row_scale = c.take<float>(size_t(std::max(rows, 16) + 3) / 4 * 4, 16);
@@ -126,20 +126,26 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
     }
     end = std::max(end, std::max(cblk.at, cfp.at));
   }
+  if (need_fwht) {
+    Carve cf{(end + kScratchAlign - 1) / kScratchAlign * kScratchAlign};
+    s->fwht_cap = size_t(std::max(rows, 16)) * size_t(k_max);
+    s->fwht = cf.take<float>(s->fwht_cap, 256);
+    end = cf.at;
+  }
   return end;
 }
 }  // namespace
 
-size_t scratch_bytes(int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4) {
+size_t scratch_bytes(int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4, bool need_fwht) {
   Scratch s;
-  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, &s);
+  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, need_fwht, &s);
 }
 
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu,
-                      bool need_q4) {
+                      bool need_q4, bool need_fwht) {
   Scratch s;
   const uintptr_t base = reinterpret_cast<uintptr_t>(mem);
-  const uintptr_t end = lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, &s);
+  const uintptr_t end = lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, need_fwht, &s);
   if (base % kScratchAlign || end - base > bytes) {  // a sizing bug in the caller, not a condition to recover from
     std::fprintf(stderr, "flyx-cuda: scratch for %d rows of %d needs %zu bytes from a %zu-byte boundary, has %zu\n",
                  rows, k_max, size_t(end - base), size_t(kScratchAlign), bytes);
@@ -148,8 +154,8 @@ Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_part
   return s;
 }
 
-Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows) {
-  Scratch s = scratch_carve(mem, bytes, rows, k_max, q8_parts, f32_rows);
+Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_fwht) {
+  Scratch s = scratch_carve(mem, bytes, rows, k_max, q8_parts, f32_rows, true, true, need_fwht);
   // The tiles' counters start at zero; every GEMM leaves them so.  Waited for: callers launch on streams that do
   // not wait for the default one.
   if ((s.q8_count && cudaMemset(s.q8_count, 0, kQ8Tiles * sizeof(int)) != cudaSuccess) ||

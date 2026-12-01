@@ -236,15 +236,16 @@ const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err
 // and is staged: layers.cpp.)
 bool fused_attn(const flyx_bmodel*, const Block& blk) {
   const auto* a = std::get_if<AttnBlock>(&blk);
-  return a && a->hidden % 64 == 0 && a->nh * a->hd % 64 == 0;
+  return a && a->hidden % 64 == 0 && a->nh * a->hd % 64 == 0 && !a->has_hadamard() && !a->split_in();
 }
 bool fused_gdn(const flyx_bmodel*, const Block& blk) {
   const auto* g = std::get_if<GdnBlock>(&blk);
-  return g && g->hidden % 64 == 0 && g->v_width() % 64 == 0 && (!g->w_out.q8_inputs() || g->gd.dv % 32 == 0);
+  return g && g->hidden % 64 == 0 && g->v_width() % 64 == 0 && (!g->w_out.q8_inputs() || g->gd.dv % 32 == 0) &&
+         !g->has_hadamard() && !g->split_in();
 }
 bool fused_mlp(const flyx_bmodel*, const Block& blk) {
   const auto* f = std::get_if<MlpBlock>(&blk);
-  return f && f->hidden % 64 == 0 && f->inter % 64 == 0;
+  return f && f->hidden % 64 == 0 && f->inter % 64 == 0 && !f->has_hadamard() && !f->split_gu();
 }
 bool fused_mtp_draft(const flyx_bmodel* m, const Block& blk) {
   const auto* t = std::get_if<MtpBlock>(&blk);

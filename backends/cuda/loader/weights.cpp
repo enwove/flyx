@@ -7,6 +7,7 @@
 #include <exception>
 
 #include "backends/cuda/loader/exact_bf16.h"
+#include "ops/fwht/ref.h"
 
 namespace flyx::cuda {
 
@@ -707,6 +708,50 @@ bool WeightLoader::packable(int w) const {
   return m_->opt.packed_blocks && v->ndim == 2 && blocks_supported(v->dtype, int(v->shape[1]));
 }
 
+bool WeightLoader::same_hadamard(int a, int b) const {
+  if (a < 0 || a >= n_weights_ || b < 0 || b >= n_weights_) return false;
+  const flyx_weight& wa = weights_[a];
+  const flyx_weight& wb = weights_[b];
+  if (wa.hadamard_block != wb.hadamard_block || wa.hadamard_flags != wb.hadamard_flags) return false;
+  if (wa.hadamard_block == 0) return true;
+  if (wa.hadamard_signs == wb.hadamard_signs) return true;
+  if (!wa.hadamard_signs || !wb.hadamard_signs) return false;
+  const flyx_tensor_view* ta = t(a);
+  const flyx_tensor_view* tb = t(b);
+  if (ta->ndim != 2 || tb->ndim != 2 || ta->shape[1] != tb->shape[1]) return false;
+  return std::memcmp(wa.hadamard_signs, wb.hadamard_signs, size_t(ta->shape[1])) == 0;
+}
+
+HadamardSpec WeightLoader::hadamard(int w) {
+  const flyx_tensor_view* v = t(w);
+  const flyx_weight& fw = weights_[w];
+  HadamardSpec spec{};
+  if (fw.hadamard_block == 0) return spec;
+  if (v->ndim != 2)
+    throw std::runtime_error(std::string(v->name) + ": Hadamard rotation requires a 2D tensor");
+  const int64_t K = v->shape[1];
+  if (!flyx::ops::fwht_valid_block(fw.hadamard_block) || K <= 0 || K % fw.hadamard_block != 0)
+    throw std::runtime_error(std::string(v->name) + ": invalid Hadamard block size " +
+                             std::to_string(fw.hadamard_block) + " for width " + std::to_string(K));
+  if (fw.hadamard_flags & ~(FLYX_HADAMARD_INVERSE | FLYX_HADAMARD_GDN_V_GROUPED))
+    throw std::runtime_error(std::string(v->name) + ": unsupported Hadamard flags");
+  spec.block = fw.hadamard_block;
+  spec.flags = fw.hadamard_flags;
+  if (fw.hadamard_signs) {
+    for (int64_t i = 0; i < K; ++i)
+      if (fw.hadamard_signs[i] != 1 && fw.hadamard_signs[i] != -1)
+        throw std::runtime_error(std::string(v->name) + ": Hadamard sign vector must contain only -1 or +1");
+    auto it = hadamard_signs_.find(fw.hadamard_signs);
+    if (it == hadamard_signs_.end()) {
+      int8_t* dev = m_->alloc<int8_t>(size_t(K));
+      CK(cudaMemcpy(dev, fw.hadamard_signs, size_t(K), cudaMemcpyHostToDevice));
+      it = hadamard_signs_.emplace(fw.hadamard_signs, dev).first;
+    }
+    spec.signs = it->second;
+  }
+  return spec;
+}
+
 bool WeightLoader::can_stack(const std::vector<int>& ws) const {
   if (ws.empty()) return false;
   const int w0 = ws[0];
@@ -718,12 +763,17 @@ bool WeightLoader::can_stack(const std::vector<int>& ws) const {
     if (t(w)->ndim != 2 || t(w)->shape[1] != K0) return false;
     if (packable(w) != p0 || is_fp4(w) != f0) return false;
     if (p0 && weights_[w].activations != weights_[w0].activations) return false;
+    if (!same_hadamard(w, w0)) return false;
   }
   return true;
 }
 
 Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std::vector<RowOrder>& orders) {
   if (ws.empty()) throw std::runtime_error("a stacked linear without weights");
+  for (size_t i = 1; i < ws.size(); ++i)
+    if (!same_hadamard(ws[0], ws[i]))
+      throw std::runtime_error(std::string(t(ws[i])->name) +
+                               ": cannot stack weights with different Hadamard rotations");
   bool any_order = false;
   for (const auto& o : orders)
     if (o) any_order = true;
@@ -738,6 +788,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     }
   }
   Lin L;
+  L.hadamard = hadamard(ws[0]);
   auto is_fp4 = [&](int w) { return t(w)->dtype == FLYX_DT_NVFP4 || t(w)->dtype == FLYX_DT_GGML_NVFP4; };
   // The form the kernels take a member in.  A stack of several (llama.cpp's quantizers keep a gated delta net's two
   // small gate projections apart: BF16 or NVFP4 beside Q5_K, BF16 beside NVFP4) takes the form of most of its

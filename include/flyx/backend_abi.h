@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 61u
+#define FLYX_BACKEND_ABI_VERSION 62u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -192,6 +192,17 @@ typedef struct {
   uint64_t piece_bytes;  /* every piece; at least 4096 */
 } flyx_host_pieces;
 
+/* Online Hadamard rotation flags on a weight (ABI 62, prism.hadamard.*):
+ * default (0) applies forward rotation H_B(D x) to inputs before matmul;
+ * FLYX_HADAMARD_INVERSE marks a Hadamard-latent embedding table whose lookups
+ * apply inverse rotation D(H_B e_rot) (and a tied lm_head applies forward H_B(D h));
+ * FLYX_HADAMARD_GDN_V_GROUPED permutes tiled GDN value heads [rep, nk, dv] to
+ * grouped [nk, rep, dv] before signs and FWHT on ssm_out.weight. */
+enum {
+  FLYX_HADAMARD_INVERSE = 1 << 0,
+  FLYX_HADAMARD_GDN_V_GROUPED = 1 << 1
+};
+
 /* A weight: a tensor of the model file; an NVFP4 tensor comes with its scales. */
 typedef struct {
   const flyx_tensor_view* t;
@@ -199,6 +210,9 @@ typedef struct {
   const flyx_tensor_view* scale2;   /* NVFP4: F32 [1]; else NULL */
   int32_t activations;                 /* flyx_activations */
   int32_t pad0;
+  int32_t hadamard_block;           /* ABI 62: 0 = none, else power-of-2 FWHT block size */
+  int32_t hadamard_flags;           /* ABI 62: FLYX_HADAMARD_* bitmask */
+  const int8_t* hadamard_signs;     /* ABI 62: NULL = identity (+1), else [K] in {-1, +1} */
 } flyx_weight;
 
 /* RMSNorm: y = x / sqrt(mean(x^2) + eps) * (offset + w).  w -1: no norm, y = x, where a block says it may be

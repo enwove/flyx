@@ -314,9 +314,23 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   };
   const WeightLoader::RowOrder q_rows = gate_rows(b.gate);
   int rows = 0;
-  a.w_in = L.lin_stack_quant({b.q, b.k, b.v}, dq, &rows, {q_rows});
-  expect(rows == a.n_in(), "attention q|k|v rows do not match its dimensions");
+  if (L.same_hadamard(b.q, b.k) && L.same_hadamard(b.q, b.v)) {
+    a.w_in = L.lin_stack_quant({b.q, b.k, b.v}, dq, &rows, {q_rows});
+    expect(rows == a.n_in(), "attention q|k|v rows do not match its dimensions");
+  } else {
+    int rq = 0, rk = 0, rv = 0;
+    a.w_in = L.lin_stack_quant({b.q}, dq, &rq, {q_rows});
+    a.w_k = L.lin_stack_quant({b.k}, dq, &rk);
+    a.w_v = L.lin_stack_quant({b.v}, dq, &rv);
+    expect(rq == a.q_width() && rk == a.nkv * a.hd && rv == a.nkv * a.hd,
+           "attention split q/k/v rows do not match its dimensions");
+  }
   a.w_out = L.lin_quant(b.o, dq);
+  expect(!(a.w_in.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED) &&
+             !(a.w_k.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED) &&
+             !(a.w_v.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED) &&
+             !(a.w_out.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED),
+         "GDN Hadamard permutation flag is only valid on GDN output projections");
   a.q_norm = head_norm(L, b.q_norm);
   a.k_norm = head_norm(L, b.k_norm);
   a.kv = state_of(sm.kv, b.kv, "K/V");
@@ -335,6 +349,7 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     a.index_q_norm = norm(L, b.index_q_norm);
     a.index_k_norm = norm(L, b.index_k_norm);
     a.index_in = L.lin_stack_quant({b.index_q, b.index_k}, dq, &rows);
+    expect(!a.index_in.hadamard, "Hadamard rotation on sparse attention indexer weights is not supported");
   }
   int in[4], out[4];
   attn_dims(b, in, out);
@@ -344,6 +359,7 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   AdapterOrder order;
   if (a.gate) order.b_rows = {gate_rows(b.lora_gate)};
   a.lora = block_lora(L, b.lora, 4, in, out, carve, order);
+  expect(!a.lora || !a.has_hadamard(), "Hadamard-rotated attention blocks with LoRA adapters are not supported");
   // An adapter's GEMM reads its input as the linear's bf16 or NVFP4 GEMM does (three bf16 parts, or prefill's bf16
   // rows); beside GGML block weights, whose kernels stage theirs in 8 bits or binary16 pairs, the generic producers'
   // float32 rows (regions/layers.cpp attn_layer).  Its q adapter covers the gate's rows too, uploaded as the weight's.
@@ -375,9 +391,37 @@ GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, Adapt
   g.body_only = b.body_only != 0;
   g.norm = g.body_only ? Norm{} : norm(L, b.norm);
   int rows = 0;
-  g.w_in = L.lin_stack({b.qkv, b.z, b.b, b.a}, &rows);
-  expect(rows == g.n_in(), "GDN qkv|z|b|a rows do not match its dimensions");
+  if (L.same_hadamard(b.qkv, b.z) && L.same_hadamard(b.qkv, b.b) && L.same_hadamard(b.qkv, b.a)) {
+    g.w_in = L.lin_stack({b.qkv, b.z, b.b, b.a}, &rows);
+    expect(rows == g.n_in(), "GDN qkv|z|b|a rows do not match its dimensions");
+  } else if (L.same_hadamard(b.qkv, b.z) && L.same_hadamard(b.b, b.a)) {
+    int r_qz = 0, r_ba = 0;
+    g.w_in = L.lin_stack({b.qkv, b.z}, &r_qz);
+    g.w_ba = L.lin_stack({b.b, b.a}, &r_ba);
+    expect(r_qz == g.gd.C() + g.v_width() && r_ba == 2 * g.gd.nv,
+           "GDN split qkv|z and b|a rows do not match its dimensions");
+  } else {
+    int rqkv = 0, rz = 0, rb = 0, ra = 0;
+    g.w_in = L.lin_stack({b.qkv}, &rqkv);
+    g.w_z = L.lin_stack({b.z}, &rz);
+    g.w_b = L.lin_stack({b.b}, &rb);
+    g.w_a = L.lin_stack({b.a}, &ra);
+    expect(rqkv == g.gd.C() && rz == g.v_width() && rb == g.gd.nv && ra == g.gd.nv,
+           "GDN split qkv/z/b/a rows do not match its dimensions");
+  }
   g.w_out = L.lin(b.out);
+  expect(!(g.w_in.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED) &&
+             !(g.w_ba.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED) &&
+             !(g.w_z.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED) &&
+             !(g.w_b.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED) &&
+             !(g.w_a.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED),
+         "GDN Hadamard permutation flag is only valid on GDN output projections");
+  if (g.w_out.hadamard && (g.w_out.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED) && g.gd.tiled &&
+      g.gd.nv > g.gd.nk) {
+    g.w_out.hadamard.gdn_nk = g.gd.nk;
+    g.w_out.hadamard.gdn_rep = g.gd.rep();
+    g.w_out.hadamard.gdn_dv = g.gd.dv;
+  }
   g.conv_w = L.vec(b.conv_w);
   if (b.decay == FLYX_GDN_DECAY_NEG_EXP) {  // the kernels take A_log: the file has -exp(A_log)
     std::vector<float> a = L.host_f32(b.A_log);
@@ -399,6 +443,7 @@ GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, Adapt
   int in[5], out[5];
   gdn_dims(b, in, out);
   g.lora = block_lora(L, b.lora, 5, in, out, carve, gdn_adapter_order(b));
+  expect(!g.lora || !g.has_hadamard(), "Hadamard-rotated GDN blocks with LoRA adapters are not supported");
   return g;
 }
 
@@ -410,12 +455,24 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
   expect(!f.body_only || !block_rank(b.lora, 3), "an MLP body (body_only) with adapters");
   f.norm = f.body_only ? Norm{} : norm(L, b.norm);
   int rows = 0;
-  f.w_gu = L.lin_stack_quant({b.gate, b.up}, dq, &rows);
-  expect(rows == 2 * f.inter, "MLP gate|up rows do not match its dimensions");
+  if (L.same_hadamard(b.gate, b.up)) {
+    f.w_gu = L.lin_stack_quant({b.gate, b.up}, dq, &rows);
+    expect(rows == 2 * f.inter, "MLP gate|up rows do not match its dimensions");
+  } else {
+    int rg = 0, ru = 0;
+    f.w_gu = L.lin_stack_quant({b.gate}, dq, &rg);
+    f.w_up = L.lin_stack_quant({b.up}, dq, &ru);
+    expect(rg == f.inter && ru == f.inter, "MLP split gate/up rows do not match its dimensions");
+  }
   f.w_down = L.lin_quant(b.down, dq);
+  expect(!(f.w_gu.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED) &&
+             !(f.w_up.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED) &&
+             !(f.w_down.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED),
+         "GDN Hadamard permutation flag is only valid on GDN output projections");
   int in[3], out[3];
   mlp_dims(b, in, out);
   f.lora = block_lora(L, b.lora, 3, in, out, carve);
+  expect(!f.lora || !f.has_hadamard(), "Hadamard-rotated MLP blocks with LoRA adapters are not supported");
   return f;
 }
 
@@ -1103,7 +1160,7 @@ TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_d
   for (int i = 0; i < d.n_blocks; ++i) {
     if (is_draft[size_t(i)]) continue;
     const auto& b = d.blocks[i];
-    flyx::backends::for_each_target_stack(b, stack);
+    flyx::backends::for_each_target_stack(b, d.weights, stack);
     if (b.kind == FLYX_BLOCK_MLP) {
       linears({b.mlp.down});
     } else if (b.kind == FLYX_BLOCK_ATTN) {
@@ -1294,6 +1351,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         e.vocab = b.embed.vocab;
         e.has_norm = b.embed.has_norm != 0;
         if (e.has_norm) e.norm = norm(L, b.embed.norm);
+        e.hadamard = L.hadamard(b.embed.table);
+        expect(!(e.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED),
+               "GDN Hadamard permutation flag is not valid on embeddings");
         // Every kernel that reads the table gathers the rows of a pass's tokens, a few kilobytes: a table no head
         // reads stays in host memory and frees its size on the GPU, unless the GPU has room (embed=auto, open_model).
         const bool host = m->opt.embed == 1 && !head_reads(d, b.embed.table);
@@ -1383,6 +1443,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
         h.softcap = b.head.softcap;
         h.norm = head_norm(L, b.head.norm);
+        h.hadamard = L.hadamard(b.head.w);
+        expect(!(h.hadamard.flags & FLYX_HADAMARD_GDN_V_GROUPED),
+               "GDN Hadamard permutation flag is not valid on LM head");
         if (L.packable(b.head.w)) {
           h.wb = L.pack(b.head.w);  // a tied head: the embedding's blocks
           h.wb.rows = h.vocab;      // truncate padded output rows to vocab_out
@@ -1407,6 +1470,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         const int head = ref(i, b.dv.head, FLYX_BLOCK_HEAD, "head");
         expect(block<EmbedBlock>(m, e).table && block<HeadBlock>(m, head).w,
                "the DV drafter reads a bf16 embedding and head");
+        expect(!block<EmbedBlock>(m, e).hadamard && !block<HeadBlock>(m, head).hadamard,
+               "the DV drafter is not supported with Hadamard-rotated embedding or head weights");
         expect(m->dv_block < 0, "more than one DV drafter");
         expect(m->head_block < 0 || m->head_block == head, "drafters that read different heads");
         m->dv_block = i;
@@ -1507,6 +1572,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         expect((E.table || E.blk.data) && (Hd.w || Hd.wb.data),
                std::string("the ") + (spine ? "DSpine" : "DFlash2") +
                    " drafter reads an embedding and a head of bf16 or packed GGML blocks");
+        expect(!spine || !Hd.hadamard, "the DSpine drafter is not supported with a Hadamard-rotated head");
         expect(m->dflash_block < 0, "more than one block drafter");
         m->dflash_block = i;
         if (m->head_block < 0) m->head_block = head;
@@ -1589,6 +1655,32 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     const flyx_tensor_view* v = d.weights[w].t;
     if (v && v->ndim == 1 && v->shape[0] == d.hidden && WeightLoader::numbers(v) && !L.asked(w))
       m->vec_weights[w] = L.vec(w);
+  }
+  // Verify no unsupported block or drafter carries a Hadamard-rotated weight.
+  {
+    std::vector<char> allowed(size_t(d.n_weights), 0);
+    auto allow = [&](int w) {
+      if (w >= 0 && w < d.n_weights) allowed[size_t(w)] = 1;
+    };
+    for (int i = 0; i < d.n_blocks; ++i) {
+      if (is_draft[size_t(i)]) continue;
+      const flyx_block& b = d.blocks[i];
+      if (b.kind == FLYX_BLOCK_EMBED) allow(b.embed.table);
+      else if (b.kind == FLYX_BLOCK_HEAD) allow(b.head.w);
+      else if (b.kind == FLYX_BLOCK_ATTN)
+        allow(b.attn.q), allow(b.attn.k), allow(b.attn.v), allow(b.attn.o);
+      else if (b.kind == FLYX_BLOCK_GDN)
+        allow(b.gdn.qkv), allow(b.gdn.z), allow(b.gdn.b), allow(b.gdn.a), allow(b.gdn.out);
+      else if (b.kind == FLYX_BLOCK_MLP)
+        allow(b.mlp.gate), allow(b.mlp.up), allow(b.mlp.down);
+    }
+    for (int w = 0; w < d.n_weights; ++w) {
+      if (d.weights[w].hadamard_block != 0 && !allowed[size_t(w)]) {
+        const char* name = d.weights[w].t && d.weights[w].t->name ? d.weights[w].t->name : "<unnamed>";
+        throw std::runtime_error(std::string(name) +
+                                 ": Hadamard rotation is not supported on this weight or block kind");
+      }
+    }
   }
   m->vision_disk.flush_clean();
   L.finish();
@@ -1763,7 +1855,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       for (int w : ws)
         if (w >= 0 && w < nw && linear_format(*desc, w, bo.packed_blocks) != q) held_as[size_t(w)] = q;
     };
-    flyx::backends::for_each_target_stack(b, stack);
+    flyx::backends::for_each_target_stack(b, desc->weights, stack);
   }
 
   std::vector<char> is_expert(size_t(nw), 0);
@@ -1947,7 +2039,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   for (int i = 0; i < desc->n_blocks; ++i) {
     if (!is_draft_blk[size_t(i)]) continue;
     const auto& b = desc->blocks[i];
-    flyx::backends::for_each_target_stack(b, [&](std::initializer_list<int> ws) { drafter_stack(ws); });
+    flyx::backends::for_each_target_stack(b, desc->weights, [&](std::initializer_list<int> ws) { drafter_stack(ws); });
     if (b.kind == FLYX_BLOCK_DFLASH2_LAYER) {
       drafter_stack({b.dflash2_layer.q, b.dflash2_layer.k, b.dflash2_layer.v});
       drafter_stack({b.dflash2_layer.gate, b.dflash2_layer.up});

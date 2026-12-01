@@ -43,6 +43,13 @@ int fail(const std::string& msg) {
 
 using Vec = std::vector<double>;
 
+struct WeightHadamard {
+  int block = 0;
+  int flags = 0;
+  int gdn_nk = 0, gdn_rep = 0, gdn_dv = 0;
+  std::vector<int8_t> signs;
+};
+
 struct RefModel {
   int hidden = 0, vocab = 0;
   std::vector<flyx_block> blocks;
@@ -50,6 +57,8 @@ struct RefModel {
   // Per weight; every floating-point one (bf16, f16, f32, NVFP4, GGML blocks) decoded to float64 at open, so the
   // ops read doubles instead of decoding each element again in every call.
   std::vector<const flyx_tensor_view*> W;
+  std::vector<WeightHadamard> hadamard;
+  bool has_hadamard = false;
   std::unordered_map<int, std::unique_ptr<flyx::backends::PackedRows>> packed;
   std::vector<std::unique_ptr<std::vector<double>>> owned;
   std::vector<std::unique_ptr<flyx_tensor_view>> owned_views;
@@ -115,11 +124,20 @@ double residual_add(const RefModel* M, int rows, double x, double y) {
 // GEMM takes together (the pass's, for a layer it runs over the whole pass).
 void lin(const RefModel* M, int wi, const double* x, int rows, int K, int N, double* y, int gemm_rows) {
   const flyx_tensor_view* w = M->w(wi);
-  if (M->q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);
-  else if (gemm_rows > FLYX_MAX_ROWS && M->a4.count(w)) flyx::ops::linear_a4(x, rows, K, w, N, y);
-  else if (M->a16h.count(w)) flyx::ops::linear_a16h(x, rows, K, w, N, y);
-  else if (M->a16.count(w)) flyx::ops::linear_a16(x, rows, K, w, N, y);
-  else flyx::ops::linear(x, rows, K, w, N, y);
+  Vec rotated;
+  const double* in = x;
+  if (wi >= 0 && wi < int(M->hadamard.size()) && M->hadamard[size_t(wi)].block > 0) {
+    const WeightHadamard& hm = M->hadamard[size_t(wi)];
+    rotated.resize(size_t(rows) * size_t(K));
+    flyx::ops::fwht_forward(x, rows, K, hm.block, hm.signs.empty() ? nullptr : hm.signs.data(), rotated.data(),
+                            hm.gdn_nk, hm.gdn_rep, hm.gdn_dv);
+    in = rotated.data();
+  }
+  if (M->q8.count(w)) flyx::ops::linear_a8(in, rows, K, w, N, y);
+  else if (gemm_rows > FLYX_MAX_ROWS && M->a4.count(w)) flyx::ops::linear_a4(in, rows, K, w, N, y);
+  else if (M->a16h.count(w)) flyx::ops::linear_a16h(in, rows, K, w, N, y);
+  else if (M->a16.count(w)) flyx::ops::linear_a16(in, rows, K, w, N, y);
+  else flyx::ops::linear(in, rows, K, w, N, y);
 }
 
 // Single-row linear against expert `e` of a 3D weight [E, N, K] decoded to FLYX_DT_F64, with the same input rounding.
@@ -285,9 +303,19 @@ void reset_state(RefSeq* s) {
   s->stopped = false;
 }
 
+void lookup_embed_row(const RefModel* M, const flyx_embed_block& e, int32_t tok, double* dst) {
+  const auto* E = M->w(e.table);
+  const int H = e.hidden;
+  for (int c = 0; c < H; ++c) dst[c] = load(E, size_t(tok) * size_t(H) + size_t(c));
+  if (e.table >= 0 && e.table < int(M->hadamard.size())) {
+    const WeightHadamard& hm = M->hadamard[size_t(e.table)];
+    if (hm.block > 0 && (hm.flags & FLYX_HADAMARD_INVERSE))
+      flyx::ops::fwht_inverse(dst, 1, H, hm.block, hm.signs.empty() ? nullptr : hm.signs.data(), dst);
+  }
+}
+
 // residual16: a target pass whose residual is bf16 (residual_add), where an injected row is stored so too.
 void embed_rows(RefSeq* s, const flyx_embed_block& e, const int32_t* ids, int n, Vec* x, bool residual16 = false) {
-  const auto* E = s->m->w(e.table);
   const int H = e.hidden;
   x->assign(size_t(n) * H, 0.0);
   for (int r = 0; r < n; ++r) {
@@ -297,7 +325,7 @@ void embed_rows(RefSeq* s, const flyx_embed_block& e, const int32_t* ids, int n,
       for (int c = 0; c < H; ++c)
         row[c] = residual16 ? flyx::ops::round_bf16(double(ov->second[c])) : double(ov->second[c]);
     } else {
-      for (int c = 0; c < H; ++c) row[c] = load(E, size_t(ids[r]) * H + c);
+      lookup_embed_row(s->m, e, ids[r], row);
       if (e.has_norm) norm(s->m, e.norm, row, H, row);
     }
   }
@@ -463,7 +491,7 @@ void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
     for (const flyx_lora& l : B.lora) adapted = adapted || l.rank > 0;
     // NVFP4 inputs in a pass: the engine holds the in-projection's rows in bf16 (as vLLM and SGLang do); beside
     // adapters, whose products it adds in float32, in float32
-    if (s->rows > FLYX_MAX_ROWS && M->a4.count(M->w(B.qkv)) && !adapted)
+    if (s->rows > FLYX_MAX_ROWS && M->a4.count(M->w(B.qkv)) && !adapted && !M->has_hadamard)
       for (Vec* v : {&mixed, &z, &b, &a})
         for (double& e : *v) e = flyx::ops::round_bf16(e);
     conv_row(win.data(), mixed.data(), cw.data(), cdim, ck, conv.data());
@@ -621,7 +649,7 @@ void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R) {
     lora(M, B.lora[1], h.data(), 1, H, I, u.data());
     for (int i = 0; i < I; ++i) g[i] = silu(g[i]) * u[i];
     // NVFP4 inputs in a pass: the engine's gate|up GEMM leaves its SwiGLU rows in bf16 (as vLLM's and SGLang's)
-    if (R > FLYX_MAX_ROWS && M->a4.count(M->w(B.down)))
+    if (R > FLYX_MAX_ROWS && M->a4.count(M->w(B.down)) && !M->has_hadamard)
       for (int i = 0; i < I; ++i) g[i] = flyx::ops::round_bf16(g[i]);
     lin(M, B.down, g.data(), 1, I, H, y.data(), R);
     lora(M, B.lora[2], g.data(), 1, I, H, y.data());
@@ -1160,8 +1188,7 @@ void dspark_draft(RefSeq* s, const flyx_dspark_block& d, int width) {
   const int ctx = s->position;
   Vec x(size_t(B) * size_t(H), 0.0);
   // Row 0: anchor embedding followed by DSpark tok_norm; rows 1..B-1: mask_embd[0..B-2].
-  const auto* E = M->w(M->block(d.embed).embed.table);
-  for (int c = 0; c < H; ++c) x[size_t(c)] = load(E, size_t(s->anchor) * size_t(H) + size_t(c));
+  lookup_embed_row(M, M->block(d.embed).embed, s->anchor, x.data());
   norm(M, d.tok_norm, x.data(), H, x.data());
   const Vec& masks = M->vec(d.mask_embd);
   for (int r = 1; r < B; ++r)
@@ -1308,8 +1335,7 @@ void mtp_input(RefSeq* s, const flyx_mtp_block& B, const double* h, int tok, dou
   if (emb_override) {
     for (int c = 0; c < H; ++c) emb[c] = double(emb_override[c]);
   } else {
-    const auto* E = M->w(e.table);
-    for (int c = 0; c < H; ++c) emb[c] = load(E, size_t(tok) * H + c);
+    lookup_embed_row(M, e, tok, emb.data());
   }
   norm(M, B.norm_emb, emb.data(), H, enorm.data());
   if (B.has_hc) {
@@ -1519,8 +1545,7 @@ void eagle4_qkv(RefSeq* s, const flyx_eagle4_block& B, const double* h, int tok,
   if (emb_override) {
     for (int c = 0; c < H; ++c) emb[c] = double(emb_override[c]);
   } else {
-    const auto* E = M->w(e.table);
-    for (int c = 0; c < H; ++c) emb[c] = load(E, size_t(tok) * H + c);
+    lookup_embed_row(M, e, tok, emb.data());
   }
   norm(M, B.in_norm, emb.data(), H, x.data());
   norm(M, B.hidden_norm, h, H, x.data() + H);
@@ -1996,7 +2021,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       };
       for (int i = 0; i < desc->n_blocks; ++i) {
         const flyx_block& b = desc->blocks[i];
-        if (!drafting.count(i)) flyx::backends::for_each_target_stack(b, stack);
+        if (!drafting.count(i)) flyx::backends::for_each_target_stack(b, desc->weights, stack);
       }
     }
     // The vision stem's matrices the CUDA backend reads as float32 (patch embedding, position table), not bf16.
@@ -2007,9 +2032,32 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     std::unordered_set<int> lookup_tables;
     for (const auto& b : m->blocks)
       if (b.kind == FLYX_BLOCK_PLE) lookup_tables.insert(b.ple.table);
+    m->hadamard.resize(size_t(desc->n_weights));
     for (int i = 0; i < desc->n_weights; ++i) {
       const flyx_weight& w = desc->weights[i];
       if (!w.t) throw std::runtime_error("weight " + std::to_string(i) + " has no tensor");
+      if (w.hadamard_block != 0) {
+        if (!flyx::ops::fwht_valid_block(w.hadamard_block) || w.hadamard_block > 4096)
+          throw std::runtime_error(std::string(w.t->name) + ": invalid Hadamard block size " +
+                                   std::to_string(w.hadamard_block));
+        if (w.hadamard_flags & ~(FLYX_HADAMARD_INVERSE | FLYX_HADAMARD_GDN_V_GROUPED))
+          throw std::runtime_error(std::string(w.t->name) + ": unsupported Hadamard flags");
+        if (w.t->ndim != 2 || w.t->shape[1] <= 0 || (w.t->shape[1] % w.hadamard_block) != 0)
+          throw std::runtime_error(std::string(w.t->name) + ": Hadamard weight width is not divisible by block size");
+        if (lookup_tables.count(i))
+          throw std::runtime_error(std::string(w.t->name) + ": Hadamard rotation on PLE table is not supported");
+        WeightHadamard& hm = m->hadamard[size_t(i)];
+        hm.block = w.hadamard_block;
+        hm.flags = w.hadamard_flags;
+        if (w.hadamard_signs) {
+          const size_t K = size_t(w.t->shape[1]);
+          hm.signs.assign(w.hadamard_signs, w.hadamard_signs + K);
+          for (int8_t s : hm.signs)
+            if (s != -1 && s != 1)
+              throw std::runtime_error(std::string(w.t->name) + ": Hadamard sign value must be -1 or +1");
+        }
+        m->has_hadamard = true;
+      }
       if (lookup_tables.count(i)) {
         m->packed[i] = std::make_unique<flyx::backends::PackedRows>(*w.t, opts ? opts->ple_placement : FLYX_PLE_AUTO,
                                                                     opts ? opts->ple_hot_bytes : 0,
@@ -2275,7 +2323,20 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             drafter[size_t(t.hc_head)] = 1;
           }
         }
-      bool ok = !m->a4.empty();
+      bool ok = !m->a4.empty() && !m->has_hadamard;
+      for (int i = 0; i < desc->n_blocks; ++i) {
+        const flyx_block& b = desc->blocks[i];
+        if (b.kind == FLYX_BLOCK_GDN && b.gdn.out >= 0 && b.gdn.out < int(m->hadamard.size())) {
+          WeightHadamard& hm = m->hadamard[size_t(b.gdn.out)];
+          if (hm.block > 0 && (hm.flags & FLYX_HADAMARD_GDN_V_GROUPED) && b.gdn.nv > b.gdn.nk) {
+            if (b.gdn.nk <= 0 || (b.gdn.nv % b.gdn.nk) != 0)
+              throw std::runtime_error("GDN Hadamard gdn_v_grouped requires nv divisible by nk");
+            hm.gdn_nk = b.gdn.nk;
+            hm.gdn_rep = b.gdn.nv / b.gdn.nk;
+            hm.gdn_dv = b.gdn.dv;
+          }
+        }
+      }
       // A block with adapters (ABI 43) adds them in float32 to float32 rows, as the CUDA backend (residual16).
       auto adapters = [](const flyx_lora* l, int n) {
         for (int i = 0; i < n; ++i)

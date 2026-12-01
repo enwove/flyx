@@ -8,6 +8,20 @@
 
 namespace flyx::cuda {
 
+namespace {
+
+// Forward Hadamard rotation for a HeadBlock whose rows are stored in rotated basis (W_rot = W D H^T).
+// Rotates x into L.scratch->fwht so the caller's unrotated x (e.g., v.b.h / head_h) is preserved.
+const float* rotate_head_input(const HeadBlock& h, const float* x, int rows, const Launch& L) {
+  if (!h.hadamard) return x;
+  if (!L.scratch || !L.scratch->fwht || size_t(rows) * size_t(h.hidden) > L.scratch->fwht_cap)
+    throw std::logic_error("cuda: FWHT scratch missing or undersized");
+  fwht_f32(x, h.hidden, L.scratch->fwht, h.hidden, rows, h.hidden, h.hadamard.block, h.hadamard.signs, false, L.st);
+  return L.scratch->fwht;
+}
+
+}  // namespace
+
 // Draft head top-k / argmax dispatch (1-bit rough pick on packed or bf16 head, else full draft logits).  k > the
 // pick's kDraftCands (a wide walk's): that many candidates scored exactly, laid out in a row's room (2 k + 1 floats of
 // max(V, kDraftPickFloats)); a vocabulary with less room reads the full draft logits.
@@ -16,8 +30,10 @@ void draft_head_pick(const HeadBlock& head, const float* x, int nr, int k, int* 
   const int H = head.hidden, V = head.vocab;
   const bool pick = head.coarse.bits && (k <= kDraftCands || 2 * k + 1 <= std::max(V, kDraftPickFloats));
   if (pick && head.wb.data) {
+    x = rotate_head_input(head, x, nr, L);
     draft_pick_blocks(x, H, head.coarse, head.wb, V, H, nr, k, idx, val, sc.logits, L, exact_1row, prob, margin);
   } else if (pick) {
+    x = rotate_head_input(head, x, nr, L);
     draft_pick(x, H, head.coarse, head.w, V, H, nr, k, idx, val, sc.logits, L, exact_1row, prob, margin);
   } else {
     draft_logits(head, x, H, sc.logits, nr, L);
@@ -38,6 +54,7 @@ void draft_head_pick_additive_step(const HeadBlock& head, const float* x_base, c
                                    const DevParams* P, int pos_add, const DevGen* G) {
   const int H = head.hidden, V = head.vocab;
   cudaStream_t st = L.st;
+  x_base = rotate_head_input(head, x_base, 1, L);
   gemm_sign_rough_add(x_extra, K_extra, extra_coarse, extra_bias, V, K_extra, cand_row, ld, L);
   draft_select_cands(cand_row, ld, V, 1, L);
   int* cand_i = reinterpret_cast<int*>(cand_row);
@@ -59,6 +76,7 @@ void draft_head_pick_additive_step(const HeadBlock& head, const float* x_base, c
 
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused) {
+  if (w.hadamard) fused = false;
   if (fused) {
     rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs());
     gemm_presplit(w, N, H, out, ld_out, R, false, L);
@@ -70,6 +88,44 @@ void norm_project(const float* x, float* h, float* out, int ld_out, int R, const
 
 void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int N, int H, bool fused) {
   norm_project(v.b.x, v.b.h, v.b.proj, v.ld_proj, R, n, w, N, H, v.L, fused);
+}
+
+void attn_project_in(const float* h, const AttnBlock& a, float* proj, int ld_proj, int R, const Launch& L) {
+  const int H = a.hidden, qw = a.q_width(), kvw = a.nkv * a.hd;
+  if (!a.split_in()) {
+    gemm(h, H, a.w_in, a.n_in(), H, proj, ld_proj, R, false, L);
+    return;
+  }
+  gemm(h, H, a.w_in, qw, H, proj, ld_proj, R, false, L);
+  gemm(h, H, a.w_k, kvw, H, proj + qw, ld_proj, R, false, L);
+  gemm(h, H, a.w_v, kvw, H, proj + qw + kvw, ld_proj, R, false, L);
+}
+
+void gdn_project_in(const float* h, const GdnBlock& g, float* proj, int ld_proj, int R, const Launch& L) {
+  const int H = g.hidden, C = g.gd.C(), vd = g.v_width(), nv = g.gd.nv;
+  if (!g.split_in()) {
+    gemm(h, H, g.w_in, g.n_in(), H, proj, ld_proj, R, false, L);
+    return;
+  }
+  if (g.w_ba.present()) {
+    gemm(h, H, g.w_in, C + vd, H, proj, ld_proj, R, false, L);
+    gemm(h, H, g.w_ba, 2 * nv, H, proj + C + vd, ld_proj, R, false, L);
+    return;
+  }
+  gemm(h, H, g.w_in, C, H, proj, ld_proj, R, false, L);
+  gemm(h, H, g.w_z, vd, H, proj + C, ld_proj, R, false, L);
+  gemm(h, H, g.w_b, nv, H, proj + C + vd, ld_proj, R, false, L);
+  gemm(h, H, g.w_a, nv, H, proj + C + vd + nv, ld_proj, R, false, L);
+}
+
+void mlp_project_gu(const float* h, const MlpBlock& f, float* proj, int ld_proj, int R, const Launch& L) {
+  const int H = f.hidden, I = f.inter;
+  if (!f.split_gu()) {
+    gemm(h, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
+    return;
+  }
+  gemm(h, H, f.w_gu, I, H, proj, ld_proj, R, false, L);
+  gemm(h, H, f.w_up, I, H, proj + I, ld_proj, R, false, L);
 }
 
 bool residual16_model(flyx_bmodel* m) {
@@ -84,14 +140,18 @@ bool residual16_model(flyx_bmodel* m) {
     for (size_t i = 0; i < m->blocks.size() && ok; ++i) {
       if (drafter_parts[i]) continue;
       const Block& b = m->blocks[i];
-      if (const auto* e = std::get_if<EmbedBlock>(&b)) ok = e->table != nullptr && !e->has_norm;
+      if (const auto* e = std::get_if<EmbedBlock>(&b)) ok = e->table != nullptr && !e->has_norm && !e->hadamard;
       else if (const auto* g = std::get_if<GdnBlock>(&b))
-        ok = g->w_in.q && g->w_out.q && g->hidden % 128 == 0 && g->v_width() % 128 == 0 && !g->lora;
+        ok = g->w_in.q && g->w_out.q && g->hidden % 128 == 0 && g->v_width() % 128 == 0 && !g->lora &&
+             !g->has_hadamard() && !g->split_in();
       else if (const auto* a = std::get_if<AttnBlock>(&b))  // adapters (ABI 43) add float32 products: float32 rows
         ok = a->w_in.q && a->w_out.q && a->hidden % 128 == 0 && a->nh * a->hd % 128 == 0 && !a->lora &&
-             a->index_state < 0;  // a QSA indexer reads the float32 rows (attn_layer)
+             a->index_state < 0 && !a->has_hadamard() && !a->split_in();  // QSA reads float32 rows
       else if (const auto* f = std::get_if<MlpBlock>(&b))
-        ok = f->w_gu.q && f->w_down.q && f->hidden % 128 == 0 && f->inter % 128 == 0 && !f->lora && !f->body_only;
+        ok = f->w_gu.q && f->w_down.q && f->hidden % 128 == 0 && f->inter % 128 == 0 && !f->lora && !f->body_only &&
+             !f->has_hadamard() && !f->split_gu();
+      else if (const auto* h = std::get_if<HeadBlock>(&b))
+        ok = !h->hadamard;
       else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b) ||
                std::holds_alternative<HcBlock>(b) || std::holds_alternative<PleBlock>(b))
         ok = false;  // hyper-connections keep their wide residual and their bodies' rows in float32
@@ -112,10 +172,12 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
               const Launch& L, bool fused, bool add16) {
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
+  if (f.has_hadamard() || f.split_gu()) fused = false;
   if (f.body_only) {  // a hyper-connection's body (ABI 61): x mixed already, x = down(silu(gate(x)) * up(x)), no add
-    gemm(x, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
+    mlp_project_gu(x, f, proj, ld_proj, R, L);
     swiglu(proj, ld_proj, I, act, ld_act, R, L.st);
-    if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && prefill_rows_bf16(L, f.w_down.q, I))
+    if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && !f.has_hadamard() && !f.split_gu() &&
+        prefill_rows_bf16(L, f.w_down.q, I))
       round_rows_bf16(act, ld_act, I, R, L.st);  // as the generic producer below: the rows cpu_ref rounds
     gemm(act, ld_act, f.w_down, H, I, x, H, R, false, L);
     return;
@@ -148,11 +210,12 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
     return;
   }
   rmsnorm(x, H, n.w, n.offset, n.eps, h, H, R, H, L.st);
-  gemm(h, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
+  mlp_project_gu(h, f, proj, ld_proj, R, L);
   swiglu(proj, ld_proj, I, act, ld_act, R, L.st);
   // The fused gate|up GEMM keeps the SwiGLU rows in bf16 (gemm_glu_staged); a down projection of NVFP4 inputs rounds
   // them from those rows (gemm_on_glu), whatever the gate|up weights are.
-  if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && prefill_rows_bf16(L, f.w_down.q, I))
+  if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && !f.has_hadamard() && !f.split_gu() &&
+      prefill_rows_bf16(L, f.w_down.q, I))
     round_rows_bf16(act, ld_act, I, R, L.st);
   if (add16) {  // h, H wide, is free past the gate|up GEMM
     gemm(act, ld_act, f.w_down, H, I, h, H, R, false, L);
@@ -166,6 +229,7 @@ void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, boo
   const GdnDims gd = g.gd;
   const int H = g.hidden, C = gd.C(), vd = g.v_width();
   const float* z = v.b.proj + C;
+  if (g.w_out.hadamard) fused = false;
   if (fused) {
     gdn_gated_norm_split(v.b.gdn_o, z, v.ld_proj, g.gated.w, g.gated.eps, R, gd, v.L, g.w_out.q8_inputs());
     gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, v.L);
@@ -189,17 +253,18 @@ void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, 
 
 void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko) {
   const int H = h.hidden, V = h.vocab;
+  const float* hx = rotate_head_input(h, v.b.h, n, v.L);
   if (h.w8 && n <= 16 && ko.head_fp8) {  // option head_fp8: the copy's scores
-    gemm_fp8_skinny(v.b.h, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
+    gemm_fp8_skinny(hx, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
   } else if (h.cert && n <= 16 && cert && !ko.row_gemms) {  // option head_cert
-    gemm_fp8_skinny(v.b.h, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
-    head_certify(v.b.h, H, h.w, h.cert, V, H, v.logits, V, n, cs.norms, cs.key, cs.cols, cs.count, v.L);
+    gemm_fp8_skinny(hx, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
+    head_certify(hx, H, h.w, h.cert, V, H, v.logits, V, n, cs.norms, cs.key, cs.cols, cs.count, v.L);
   } else if (h.w12.hi && n <= 16 && !ko.row_gemms) {
-    gemm_w12_skinny(v.b.h, H, h.w12, V, H, v.logits, V, n, false, v.L);
+    gemm_w12_skinny(hx, H, h.w12, V, H, v.logits, V, n, false, v.L);
   } else if (h.wb.data) {
-    gemm_blocks(v.b.h, H, h.wb, H, v.logits, V, n, false, v.L);
+    gemm_blocks(hx, H, h.wb, H, v.logits, V, n, false, v.L);
   } else {
-    gemm(v.b.h, H, h.w, V, H, v.logits, V, n, false, v.L);
+    gemm(hx, H, h.w, V, H, v.logits, V, n, false, v.L);
   }
 }
 
@@ -409,9 +474,10 @@ void mtp_draft(flyx_seq* s, const MtpBlock& b, int width, const Launch& L, bool 
     mp.v = rows_of(s);
     mp.v.L = L;
     for (int i = start; i < width; ++i) {
-      if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, own.h, 1, st);
-      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, own.h,
-                 b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st, C, 0);
+      if (E.blk.data || E.hadamard) embed_tokens(E, s->mtok + i, own.h, 1, st);
+      const bf16* mtp_table = (E.blk.data || E.hadamard) ? nullptr : E.table;
+      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, mtp_table,
+                 own.h, b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st, C, 0);
       gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.hc_wide, H, C, false, L);
       hc_layer(mp, hc_attn);
       gemm(own.x, H, a.w_in, a.n_in(), H, own.proj, s->ld_proj, 1, false, L);
@@ -446,8 +512,9 @@ void mtp_draft(flyx_seq* s, const MtpBlock& b, int width, const Launch& L, bool 
   }
   const auto& f = block<MlpBlock>(m, b.mlp);
   for (int i = start; i < width; ++i) {
-    if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the layer's norm
-    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, own.h,
+    if (E.blk.data || E.hadamard) embed_tokens(E, s->mtok + i, own.h, 1, st);  // own.h is free until the layer's norm
+    const bf16* mtp_table = (E.blk.data || E.hadamard) ? nullptr : E.table;
+    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, mtp_table, own.h,
                b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st);
     gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.mx, H, 1, false, L);
     norm_project(own.mx, own.h, own.proj, s->ld_proj, 1, a.norm, a.w_in, a.n_in(), H, L, fused);
@@ -480,9 +547,10 @@ void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L,
   cudaStream_t st = L.st;
   if (start == 0) build_rows(s->P, nullptr, 0, s->mtok, 1, st);  // mtok[0] = anchor
   for (int i = start; i < width; ++i) {
-    if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the step's norm
+    if (E.blk.data || E.hadamard) embed_tokens(E, s->mtok + i, own.h, 1, st);  // own.h is free until the step's norm
+    const bf16* e_table = (E.blk.data || E.hadamard) ? nullptr : E.table;
     // [in_norm(embed[token]) | hidden_norm(h)], and h itself: the residual the attention and MLP add to
-    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, own.h,
+    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, e_table, own.h,
                b.in_norm.w, b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, 1, own.mcat, st);
     pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : s->mg, s->ring, H, own.mx, st);
     gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, 1, false, L);
@@ -531,8 +599,9 @@ static void eagle4_tree_step(flyx_seq* s, const Eagle4Block& b, const int* tok, 
   const int H = b.hidden, nh = a.nh, nkv = a.nkv, hd = a.hd, V = b.vocab;
   const int ld = std::max(V, kDraftPickFloats);
   cudaStream_t st = L.st;
-  if (E.blk.data) embed_blocks(tok, E.blk, H, own.h, rows, st);
-  mtp_gather(s->P, kPosPosition, false, h, s->ring, h + H, H, tok, E.table, own.h, b.in_norm.w, b.hidden_norm.w,
+  if (E.blk.data || E.hadamard) embed_tokens(E, tok, own.h, rows, st);
+  const bf16* e_table = (E.blk.data || E.hadamard) ? nullptr : E.table;
+  mtp_gather(s->P, kPosPosition, false, h, s->ring, h + H, H, tok, e_table, own.h, b.in_norm.w, b.hidden_norm.w,
              b.in_norm.offset, b.in_norm.eps, H, rows, own.mcat, st);
   CK(cudaMemcpyAsync(own.mx, h, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice, st));
   gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, rows, false, L);
@@ -589,14 +658,11 @@ void eagle4_context(const Pass& ps, const Eagle4Block& b, bool) {
     rmsnorm(taps + size_t(t) * Ht, rv.ld_feats, b.fc_norm[t].w, b.fc_norm[t].offset, b.fc_norm[t].eps,
             taps + size_t(t) * Ht, rv.ld_feats, R, Ht, st);
   gemm(taps, rv.ld_feats, b.fc, H, b.n_taps * Ht, rv.b.mhn, H, R, false, L);
-  if (E.blk.data) {
-    embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);  // rv.b.h is free here
+  if (E.blk.data || E.hadamard || ps.n_embeds > 0) {
+    embed_tokens(E, rv.b.tokens, rv.b.h, R, st);  // rv.b.h is free here
     if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
-  } else if (ps.n_embeds > 0) {
-    embed(rv.b.tokens, E.table, H, rv.b.h, R, st);
-    embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
   }
-  const bf16* table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
+  const bf16* table = (E.blk.data || E.hadamard || ps.n_embeds > 0) ? nullptr : E.table;
   mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, table, rv.b.h, b.in_norm.w,
              b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, R, rv.b.mcat, st);
   if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
@@ -633,14 +699,11 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   if (b.has_hc) {
     const auto& hc_attn = block<HcBlock>(m, b.hc_attn);
     const int C = hc_attn.streams, W = C * H;
-    if (E.blk.data) {
-      embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);
+    if (E.blk.data || E.hadamard || ps.n_embeds > 0) {
+      embed_tokens(E, rv.b.tokens, rv.b.h, R, st);
       if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
-    } else if (ps.n_embeds > 0) {
-      embed(rv.b.tokens, E.table, H, rv.b.h, R, st);
-      embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
     }
-    const bf16* mtp_table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
+    const bf16* mtp_table = (E.blk.data || E.hadamard || ps.n_embeds > 0) ? nullptr : E.table;
     const int cap = ps.round ? m->wide_rows : m->prefill_rows;
     const int chunk = std::max(1, cap / C);
     for (int r0 = 0; r0 < R; r0 += chunk) {
@@ -674,14 +737,11 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   }
   if (residual16(ps)) rmsnorm(x16_of(rv), H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
   else rmsnorm(rv.b.x, H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
-  if (E.blk.data) {
-    embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);  // rv.b.h is free until the layer's norm
+  if (E.blk.data || E.hadamard || ps.n_embeds > 0) {
+    embed_tokens(E, rv.b.tokens, rv.b.h, R, st);  // rv.b.h is free until the layer's norm
     if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
-  } else if (ps.n_embeds > 0) {
-    embed(rv.b.tokens, E.table, H, rv.b.h, R, st);
-    embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
   }
-  const bf16* mtp_table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
+  const bf16* mtp_table = (E.blk.data || E.hadamard || ps.n_embeds > 0) ? nullptr : E.table;
   mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, mtp_table, rv.b.h, b.norm_emb.w,
              b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, R, rv.b.mcat, st);
   if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
@@ -706,7 +766,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   // norm_project_adapted) and the gated norm's output (gdn_round writes them beside its staged ones in a round, else
   // the generic producer); their products go to the in-projection's rows before the convolution and the gates read
   // them, then to the residual after the out projection.
-  if (g.body_only || g.gd.sigmoid_output) fused = false;
+  if (g.body_only || g.gd.sigmoid_output || g.has_hadamard() || g.split_in()) fused = false;
   const bool fused_mixer = fused;
   if (g.lora) fused = false;  // outside gdn_round: the generic producers
   const RowView& rv = ps.v;
@@ -721,7 +781,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   const bool x16 = residual16(ps);
   if (x16 && !fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
   if (g.body_only) {
-    gemm(rv.b.x, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
+    gdn_project_in(rv.b.x, g, rv.b.proj, rv.ld_proj, R, L);
   } else if (!ps.round && fused && R > 16 && !g.w_in.packed() && g.w_in.q) {
     if (x16) rmsnorm_split(x16_of(rv), H, g.norm.w, g.norm.offset, g.norm.eps, R, H, L, g.w_in.q8_inputs());
     else rmsnorm_split(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, R, H, L, g.w_in.q8_inputs());
@@ -744,12 +804,21 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     if (x16) throw std::logic_error("cuda: a bf16 residual's in-projection is a W4A4 GEMM");
     gemm_presplit(g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
   } else if (g.lora) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters
-    norm_project_adapted(rv, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, 4, s->m->need.lora);
+    if (g.split_in()) {
+      rmsnorm(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, rv.b.h, H, R, H, st);
+      lora_begin(rv, g.lora.a_in, 4 * g.lora.rank, rv.b.h, H, H, R, s->m->need.lora, L);
+      gdn_project_in(rv.b.h, g, rv.b.proj, rv.ld_proj, R, L);
+    } else {
+      norm_project_adapted(rv, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, 4, s->m->need.lora);
+    }
     const int out[4] = {C, vd, gd.nv, gd.nv};
     lora_in_end(rv, g.lora, 4, out, rv.b.h, H, H, R, s->m->need.lora, L);
+  } else if (g.split_in()) {
+    rmsnorm(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, rv.b.h, H, R, H, st);
+    gdn_project_in(rv.b.h, g, rv.b.proj, rv.ld_proj, R, L);
   } else {
     norm_and_project(rv, R, g.norm, g.w_in, g.n_in(), H, fused);
-    if (!ps.round && R > 16 && !g.w_in.packed() && prefill_rows_bf16(L, g.w_in.q, H))  // the fused path's bf16 rows
+    if (!ps.round && R > 16 && !g.w_in.packed() && !g.has_hadamard() && prefill_rows_bf16(L, g.w_in.q, H))
       round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);
   }
   const float* b = rv.b.proj + C + vd;
@@ -961,6 +1030,7 @@ void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w,
 }
 
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
+  if (a.has_hadamard() || a.split_in()) fused = false;
   const RowView& rv = ps.v;
   auto* s = ps.s;
   const int H = a.hidden, R = ps.rows, nh = a.nh, nkv = a.nkv, hd = a.hd;
@@ -972,15 +1042,24 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // its output in float32 (rv.b.act), which the out projection's GEMM stages.
   const int ldu = s->m->need.lora;
   if (a.body_only) {
-    gemm(rv.b.x, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
+    attn_project_in(rv.b.x, a, rv.b.proj, rv.ld_proj, R, L);
   } else if (x16) {
     if (!fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
     rmsnorm_split(x16_of(rv), H, a.norm.w, a.norm.offset, a.norm.eps, R, H, L, a.w_in.q8_inputs());
     gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
   } else if (a.lora) {
-    norm_project_adapted(rv, R, a.norm, a.w_in, a.n_in(), H, fused, a.lora, 3, ldu);
+    if (a.split_in()) {
+      rmsnorm(rv.b.x, H, a.norm.w, a.norm.offset, a.norm.eps, rv.b.h, H, R, H, st);
+      lora_begin(rv, a.lora.a_in, 3 * a.lora.rank, rv.b.h, H, H, R, ldu, L);
+      attn_project_in(rv.b.h, a, rv.b.proj, rv.ld_proj, R, L);
+    } else {
+      norm_project_adapted(rv, R, a.norm, a.w_in, a.n_in(), H, fused, a.lora, 3, ldu);
+    }
     const int out[3] = {a.q_width(), nkv * hd, nkv * hd};  // q's covers the gate's rows (with one)
     lora_in_end(rv, a.lora, 3, out, rv.b.h, H, H, R, ldu, L);
+  } else if (a.split_in()) {
+    rmsnorm(rv.b.x, H, a.norm.w, a.norm.offset, a.norm.eps, rv.b.h, H, R, H, st);
+    attn_project_in(rv.b.h, a, rv.b.proj, rv.ld_proj, R, L);
   } else {
     norm_and_project(rv, R, a.norm, a.w_in, a.n_in(), H, fused);
   }
@@ -1086,7 +1165,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     return;
   }
   // The attention writes the out projection's input itself, but not in 8 bits: for such weights it stays float32.
-  const bool split = fused && !a.w_out.q8_inputs() && !a.lora;
+  const bool split = fused && !a.w_out.q8_inputs() && !a.lora && !a.w_out.hadamard;
   if (ps.reads_cache(kb)) {
     if (const int windows = ps.round ? 0 : s->windows(kb, R)) {
       attn_windows(ps, a, kb, windows, split ? nullptr : rv.b.act, nh * hd);
@@ -1148,6 +1227,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
 }
 
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
+  if (f.has_hadamard() || f.split_gu()) fused = false;
   const RowView& rv = ps.v;
   if (residual16(ps)) {  // norm from the bf16 rows, SwiGLU in the gate|up GEMM, the down GEMM added to them
     const int H = f.hidden, I = f.inter, R = ps.rows;
@@ -1170,7 +1250,13 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
   const int gu[2] = {I, I};
-  norm_project_adapted(rv, R, n, f.w_gu, 2 * I, H, fused, f.lora, 2, ldu);
+  if (f.split_gu()) {
+    rmsnorm(rv.b.x, H, n.w, n.offset, n.eps, rv.b.h, H, R, H, st);
+    lora_begin(rv, f.lora.a_in, 2 * f.lora.rank, rv.b.h, H, H, R, ldu, L);
+    mlp_project_gu(rv.b.h, f, rv.b.proj, rv.ld_proj, R, L);
+  } else {
+    norm_project_adapted(rv, R, n, f.w_gu, 2 * I, H, fused, f.lora, 2, ldu);
+  }
   // the SwiGLU rows: I apart beside staged ones, rv.ld_act apart from the generic producer
   const int lda = fused ? I : rv.ld_act;
   const float* act = rv.b.act;  // the SwiGLU's float32 rows (beside the staged ones), the adapters' (attn_layer)

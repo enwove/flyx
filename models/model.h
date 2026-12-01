@@ -101,6 +101,8 @@ CompanionLora find_lora(const ModelFile& file, const std::set<std::string>& line
 // Whether companion i is a LoRA adapter, which the architectures' own companion readers pass by.
 bool is_lora_companion(const ModelFile& file, int i);
 
+struct PrismHadamard;
+
 // The tables of a description, built from a file's tensors by name.
 class Tables {
  public:
@@ -146,6 +148,8 @@ class Tables {
   // ("bf16", "nvfp4", or "": NVFP4); `fp4_inputs` whether the device computes NVFP4 inputs (else bf16 ones by
   // default, asked for, NVFP4 ones, which the backend refuses). False with *err set for anything else.
   bool set_activations(const std::string& how, const std::string& declared, bool fp4_inputs, std::string* err);
+  // Attaches validated prism.hadamard.* metadata onto the built weight table and verifies 100% tensor coverage.
+  void apply_hadamard(const PrismHadamard& h);
 
   std::vector<flyx_weight> weights;
   std::vector<flyx_state> states;
@@ -155,6 +159,7 @@ class Tables {
   const ModelFile* file_;
   std::map<std::string, flyx_tensor_view> views_;  // model-owned names and slices of mapped directory tensors
   std::map<std::string, int> index_;
+  std::map<int, std::vector<int8_t>> hadamard_signs_;  // model-owned sign vectors keyed by width K
   bool exact_ = false;
   bool nvfp4_inputs_ = true;  // NVFP4 weights take NVFP4 inputs in passes of more rows
 };

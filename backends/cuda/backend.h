@@ -299,6 +299,7 @@ struct RowNeeds {
   int rel_q = 0, max_rel_nh = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   bool dspark = false;
+  bool fwht = false;                        // online FWHT input rotation staging buffer
 };
 
 // option head_cert: head_certify's scratch (row norms, bound keys, surviving columns and their count), shared in shape

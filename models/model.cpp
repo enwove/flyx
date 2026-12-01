@@ -465,6 +465,144 @@ int Tables::mlp_block(const std::string& prefix, int hidden, int inter, double n
   return block(b);
 }
 
+void Tables::apply_hadamard(const PrismHadamard& h) {
+  if (!h.active) return;
+  auto fail = [](const std::string& msg) -> void {
+    throw std::runtime_error("GGUF weights in a Hadamard-rotated basis: " + msg);
+  };
+  hadamard_signs_ = h.signs_by_width;
+
+  // Identify drafter sub-blocks so rotated weights are never silently bound to drafter layers.
+  std::set<int> draft_blocks;
+  for (size_t bi = 0; bi < blocks.size(); ++bi) {
+    const flyx_block& b = blocks[bi];
+    if (b.kind == FLYX_BLOCK_MTP) {
+      draft_blocks.insert(int(bi));
+      if (b.mtp.attn >= 0) draft_blocks.insert(b.mtp.attn);
+      if (b.mtp.mlp >= 0) draft_blocks.insert(b.mtp.mlp);
+    } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DSPARK || b.kind == FLYX_BLOCK_DSPINE ||
+               b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_DV) {
+      draft_blocks.insert(int(bi));
+    }
+  }
+
+  std::set<int> linear_weights, gdn_out_weights, disallowed_weights;
+  int embed_table_wi = -1, head_w_wi = -1;
+  auto add_lora_disallowed = [&](const flyx_lora* loras, int n) {
+    for (int i = 0; i < n; ++i) {
+      if (loras[i].rank > 0) {
+        if (loras[i].a >= 0) disallowed_weights.insert(loras[i].a);
+        if (loras[i].b >= 0) disallowed_weights.insert(loras[i].b);
+      }
+    }
+  };
+
+  for (size_t bi = 0; bi < blocks.size(); ++bi) {
+    const flyx_block& b = blocks[bi];
+    const bool is_draft = draft_blocks.count(int(bi)) > 0;
+    switch (b.kind) {
+      case FLYX_BLOCK_EMBED:
+        embed_table_wi = b.embed.table;
+        break;
+      case FLYX_BLOCK_HEAD:
+        head_w_wi = b.head.w;
+        disallowed_weights.insert(b.head.norm.w);
+        break;
+      case FLYX_BLOCK_ATTN: {
+        const bool draft_attn = is_draft || (b.attn.kv >= 0 && states[size_t(b.attn.kv)].draft);
+        disallowed_weights.insert(b.attn.norm.w);
+        if (b.attn.q_norm.w >= 0) disallowed_weights.insert(b.attn.q_norm.w);
+        if (b.attn.k_norm.w >= 0) disallowed_weights.insert(b.attn.k_norm.w);
+        add_lora_disallowed(b.attn.lora, 4);
+        for (int wi : {b.attn.q, b.attn.k, b.attn.v, b.attn.o}) {
+          if (draft_attn) disallowed_weights.insert(wi);
+          else linear_weights.insert(wi);
+        }
+        break;
+      }
+      case FLYX_BLOCK_MLP:
+        disallowed_weights.insert(b.mlp.norm.w);
+        add_lora_disallowed(b.mlp.lora, 3);
+        for (int wi : {b.mlp.gate, b.mlp.up, b.mlp.down}) {
+          if (is_draft) disallowed_weights.insert(wi);
+          else linear_weights.insert(wi);
+        }
+        break;
+      case FLYX_BLOCK_GDN:
+        disallowed_weights.insert(b.gdn.norm.w);
+        disallowed_weights.insert(b.gdn.conv_w);
+        disallowed_weights.insert(b.gdn.A_log);
+        disallowed_weights.insert(b.gdn.dt_bias);
+        disallowed_weights.insert(b.gdn.out_norm.w);
+        add_lora_disallowed(b.gdn.lora, FLYX_GDN_LINS);
+        for (int wi : {b.gdn.qkv, b.gdn.z, b.gdn.b, b.gdn.a, b.gdn.out}) {
+          if (is_draft) disallowed_weights.insert(wi);
+          else linear_weights.insert(wi);
+        }
+        if (!is_draft && h.gdn_v_grouped && b.gdn.head_order == FLYX_GDN_HEADS_TILED && b.gdn.nv > b.gdn.nk)
+          gdn_out_weights.insert(b.gdn.out);
+        break;
+      default:
+        break;
+    }
+  }
+
+  const bool tied = (embed_table_wi >= 0 && head_w_wi == embed_table_wi);
+  const bool embed_inv = h.inverse_weight_names.count("token_embd.weight") > 0;
+  if (h.tied_output) {
+    if (!tied) fail("prism.hadamard.tied_output is true, but output.weight is present");
+    if (!embed_inv)
+      fail("prism.hadamard.tied_output is true, but token_embd.weight is not in prism.hadamard.inverse_weight_names");
+  } else if (tied && embed_inv) {
+    fail("token_embd.weight is in prism.hadamard.inverse_weight_names with tied output, which requires "
+         "prism.hadamard.version = 2 and prism.hadamard.tied_output = true");
+  }
+
+  auto lookup_signs = [&](int64_t K, const std::string& name) -> const int8_t* {
+    if (!h.explicit_signs) return nullptr;
+    auto it = hadamard_signs_.find(int(K));
+    if (it == hadamard_signs_.end())
+      fail("prism.hadamard.sign_widths is missing width " + std::to_string(K) + " required by '" + name + "'");
+    return it->second.data();
+  };
+
+  std::set<std::string> matched_fwd, matched_inv;
+  for (size_t wi = 0; wi < weights.size(); ++wi) {
+    flyx_weight& w = weights[wi];
+    const std::string name = (w.t && w.t->name) ? std::string(w.t->name) : std::string();
+    if (name.empty()) continue;
+
+    if (h.weight_names.count(name)) {
+      const bool allowed_head = (int(wi) == head_w_wi && int(wi) != embed_table_wi);
+      if (disallowed_weights.count(int(wi)) || (!linear_weights.count(int(wi)) && !allowed_head))
+        fail("tensor '" + name + "' in prism.hadamard.weight_names is not a supported linear projection");
+      if (w.t->ndim != 2 || w.t->shape[1] <= 0 || (w.t->shape[1] % h.block_size) != 0)
+        fail("tensor '" + name + "' input width is not a positive multiple of block_size " +
+             std::to_string(h.block_size));
+      w.hadamard_block = h.block_size;
+      w.hadamard_flags = gdn_out_weights.count(int(wi)) ? FLYX_HADAMARD_GDN_V_GROUPED : 0;
+      w.hadamard_signs = lookup_signs(w.t->shape[1], name);
+      matched_fwd.insert(name);
+    } else if (h.inverse_weight_names.count(name)) {
+      if (disallowed_weights.count(int(wi)) || int(wi) != embed_table_wi)
+        fail("tensor '" + name + "' in prism.hadamard.inverse_weight_names is not the embedding table");
+      if (w.t->ndim != 2 || w.t->shape[1] <= 0 || (w.t->shape[1] % h.block_size) != 0)
+        fail("tensor '" + name + "' width is not a positive multiple of block_size " + std::to_string(h.block_size));
+      w.hadamard_block = h.block_size;
+      w.hadamard_flags = FLYX_HADAMARD_INVERSE;
+      w.hadamard_signs = lookup_signs(w.t->shape[1], name);
+      matched_inv.insert(name);
+    }
+  }
+
+  for (const auto& name : h.weight_names)
+    if (!matched_fwd.count(name))
+      fail("prism.hadamard.weight_names lists unsupported or absent tensor '" + name + "'");
+  for (const auto& name : h.inverse_weight_names)
+    if (!matched_inv.count(name))
+      fail("prism.hadamard.inverse_weight_names lists unsupported or absent tensor '" + name + "'");
+}
+
 void Model::finish(int hidden, int vocab) {
   desc_ = {};
   desc_.hidden = hidden;
@@ -506,14 +644,15 @@ struct ArchEntry {
   bool vision;  // its build opens a vision projector (--mmproj)
   const char* reads;  // a part a file may require (format 2's "requires") that the model reads, or null
   const char* ple_table = nullptr;
+  bool hadamard = false;  // reads prism.hadamard.* rotated-basis GGUF weights
 };
 
 constexpr ArchEntry kArchitectures[] = {
-    {"qwen35", qwen35::open, true, true, nullptr},
-    {"qwen4exp", qwen4exp::open, true, true, nullptr, qwen4exp::kPleTable},
-    {"qwen3", llama::open, true, false, "lora"},  // Llama's layer with q/k norms; their own adapters (a V-LoRA)
-    {"llama", llama::open, false, false, "lora"},
-    {"inkling2_loop", inkling2::open, true, true, nullptr},
+    {"qwen35", qwen35::open, true, true, nullptr, nullptr, true},
+    {"qwen4exp", qwen4exp::open, true, true, nullptr, qwen4exp::kPleTable, false},
+    {"qwen3", llama::open, true, false, "lora", nullptr, true},  // Llama's layer with q/k norms; their own adapters
+    {"llama", llama::open, false, false, "lora", nullptr, false},
+    {"inkling2_loop", inkling2::open, true, true, nullptr, nullptr, false},
 };
 
 // Other names a GGUF's general.architecture gives a model one of the entries above reads, as llama.cpp names a
@@ -581,7 +720,7 @@ std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::s
     if (entry->reads) reads.emplace_back(entry->reads);
     if (!reads_required(file, reads, err)) return nullptr;
     try {
-      if (std::string why = GgufMeta::rotated_basis(file.header()); !why.empty())
+      if (std::string why = GgufMeta::rotated_basis(file.header(), entry->hadamard); !why.empty())
         return *err = "bad model file: " + why, nullptr;
       return entry->open(file, o, err);
     } catch (const std::exception& e) {

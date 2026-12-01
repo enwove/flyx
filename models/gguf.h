@@ -7,22 +7,38 @@
 #pragma once
 
 #include <climits>
+#include <cstdint>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/modelfile/modelfile.h"
 
 namespace flyx::models {
 
+// Validated PrismML Hadamard rotation specification (prism.hadamard.* GGUF metadata).
+struct PrismHadamard {
+  bool active = false;
+  int version = 0;         // 1 or 2
+  int block_size = 0;      // power of 2 in [2, 4096]
+  bool explicit_signs = false;
+  bool gdn_v_grouped = false;
+  bool tied_output = false;
+  std::map<int, std::vector<int8_t>> signs_by_width;  // K -> [K] values in {-1, +1}
+  std::set<std::string> weight_names;
+  std::set<std::string> inverse_weight_names;
+};
+
 class GgufMeta {
  public:
   static bool is(const ModelFile& file) { return is_header(file.header()); }
-  // A model file whose weights, or one of its companions' (a drafter, a projector), are stored in another basis
-  // than the one its model computes in, which no reader here undoes: PrismML's Hadamard-rotated weights
-  // (prism.hadamard.*, the Bonsai models), whose inputs are to be rotated before each matrix.  Read as plain
-  // weights they run to a fluent stream of wrong tokens.  The reason, naming the file and the key, or "".
-  static std::string rotated_basis(const nlohmann::json& header) {
+  // Checks whether a GGUF header or any companion carries prism.hadamard.* metadata that this loader refuses.
+  // When `allow_main` is true, the primary file's prism.hadamard.* keys are left for parse_hadamard() to validate
+  // and wire into the model; companions with prism.hadamard.* are always refused.
+  static std::string rotated_basis(const nlohmann::json& header, bool allow_main = false) {
     auto rotated = [](const nlohmann::json& h) -> std::string {
       if (is_header(h) && h["gguf"].is_object())
         for (const auto& [key, value] : h["gguf"].items())
@@ -30,13 +46,171 @@ class GgufMeta {
             return "GGUF weights in a Hadamard-rotated basis (" + key + ", PrismML's) are not supported";
       return "";
     };
-    std::string why = rotated(header);
+    std::string why = allow_main ? std::string() : rotated(header);
     const auto companions = header.is_object() ? header.find("companions") : header.end();
     if (why.empty() && companions != header.end() && companions->is_array())
       for (size_t i = 0; i < companions->size() && why.empty(); ++i)
         if (why = rotated((*companions)[i]); !why.empty()) why = "companion " + std::to_string(i + 1) + ": " + why;
     return why;
   }
+
+  // Parses and strictly validates prism.hadamard.* metadata on the primary GGUF file.
+  // Returns active == false when no prism.hadamard.* key is present; throws on any unknown key or invalid parameter.
+  static PrismHadamard parse_hadamard(const nlohmann::json& header) {
+    PrismHadamard out{};
+    if (!is_header(header) || !header["gguf"].is_object()) return out;
+    const auto& g = header["gguf"];
+
+    auto fail = [](const std::string& msg) -> void {
+      throw std::runtime_error("GGUF weights in a Hadamard-rotated basis: " + msg);
+    };
+    static const std::set<std::string_view> kKnownKeys = {
+        "prism.hadamard.version",
+        "prism.hadamard.block_size",
+        "prism.hadamard.transform",
+        "prism.hadamard.axis",
+        "prism.hadamard.sign_mode",
+        "prism.hadamard.sign_widths",
+        "prism.hadamard.sign_values",
+        "prism.hadamard.weight_names",
+        "prism.hadamard.inverse_weight_names",
+        "prism.hadamard.gdn_v_grouped",
+        "prism.hadamard.tied_output",
+    };
+
+    bool any = false;
+    for (const auto& [key, value] : g.items()) {
+      if (!key.starts_with("prism.hadamard.")) continue;
+      any = true;
+      if (!kKnownKeys.count(key)) fail("unsupported metadata key " + key);
+    }
+    if (!any) return out;
+    out.active = true;
+
+    auto req_int = [&](const char* key, int64_t lo, int64_t hi) -> int {
+      if (!g.contains(key)) fail(std::string("missing required key ") + key);
+      const auto& v = g.at(key);
+      if (!v.is_number_integer() || (v.is_number_unsigned() && v.get<uint64_t>() > uint64_t(hi)))
+        fail(std::string(key) + ": expected an integer in range");
+      const int64_t n = v.get<int64_t>();
+      if (n < lo || n > hi) fail(std::string(key) + ": value " + std::to_string(n) + " out of range");
+      return int(n);
+    };
+    auto req_str = [&](const char* key) -> std::string {
+      if (!g.contains(key)) fail(std::string("missing required key ") + key);
+      const auto& v = g.at(key);
+      if (!v.is_string()) fail(std::string(key) + ": expected a string");
+      return v.get<std::string>();
+    };
+    auto opt_bool = [&](const char* key, bool fallback) -> bool {
+      if (!g.contains(key)) return fallback;
+      const auto& v = g.at(key);
+      if (!v.is_boolean()) fail(std::string(key) + ": expected a boolean");
+      return v.get<bool>();
+    };
+
+    out.version = req_int("prism.hadamard.version", 1, 2);
+    out.block_size = req_int("prism.hadamard.block_size", 2, 4096);
+    if ((out.block_size & (out.block_size - 1)) != 0)
+      fail("prism.hadamard.block_size: " + std::to_string(out.block_size) + " is not a power of two");
+
+    const std::string transform = req_str("prism.hadamard.transform");
+    if (transform != "normalized-sylvester-walsh-hadamard")
+      fail("prism.hadamard.transform: unsupported transform '" + transform + "'");
+
+    const std::string axis = req_str("prism.hadamard.axis");
+    if (axis != "input-last-dimension") fail("prism.hadamard.axis: unsupported axis '" + axis + "'");
+
+    const std::string sign_mode = req_str("prism.hadamard.sign_mode");
+    if (sign_mode != "explicit" && sign_mode != "identity")
+      fail("prism.hadamard.sign_mode: unsupported mode '" + sign_mode + "'");
+    out.explicit_signs = (sign_mode == "explicit");
+
+    out.gdn_v_grouped = opt_bool("prism.hadamard.gdn_v_grouped", false);
+    out.tied_output = opt_bool("prism.hadamard.tied_output", false);
+    if (out.version == 1 && out.tied_output)
+      fail("prism.hadamard.tied_output requires prism.hadamard.version = 2");
+    if (out.version == 2 && !out.tied_output)
+      fail("prism.hadamard.version = 2 requires prism.hadamard.tied_output = true");
+
+    if (out.explicit_signs) {
+      if (!g.contains("prism.hadamard.sign_widths") || !g.at("prism.hadamard.sign_widths").is_array())
+        fail("prism.hadamard.sign_widths: required array for sign_mode = 'explicit'");
+      if (!g.contains("prism.hadamard.sign_values") || !g.at("prism.hadamard.sign_values").is_array())
+        fail("prism.hadamard.sign_values: required array for sign_mode = 'explicit'");
+      const auto& widths = g.at("prism.hadamard.sign_widths");
+      const auto& values = g.at("prism.hadamard.sign_values");
+      if (widths.empty()) fail("prism.hadamard.sign_widths: must not be empty for sign_mode = 'explicit'");
+      std::vector<int> wlist;
+      wlist.reserve(widths.size());
+      uint64_t total = 0;
+      for (const auto& wv : widths) {
+        if (!wv.is_number_integer() || (wv.is_number_unsigned() && wv.get<uint64_t>() > uint64_t(1 << 20)))
+          fail("prism.hadamard.sign_widths: width is not an integer in range");
+        const int64_t w = wv.get<int64_t>();
+        if (w <= 0 || w > (1 << 20) || (w % out.block_size) != 0)
+          fail("prism.hadamard.sign_widths: width " + std::to_string(w) +
+               " must be positive and divisible by block_size");
+        if (out.signs_by_width.count(int(w)))
+          fail("prism.hadamard.sign_widths: duplicate width " + std::to_string(w));
+        out.signs_by_width[int(w)] = {};
+        wlist.push_back(int(w));
+        total += uint64_t(w);
+      }
+      if (values.size() != total)
+        fail("prism.hadamard.sign_values: length " + std::to_string(values.size()) +
+             " does not match sum of sign_widths (" + std::to_string(total) + ")");
+      size_t off = 0;
+      for (int w : wlist) {
+        auto& vec = out.signs_by_width[w];
+        vec.resize(size_t(w));
+        for (int i = 0; i < w; ++i) {
+          const auto& sv = values[off++];
+          if (!sv.is_number_integer()) fail("prism.hadamard.sign_values: non-integer sign value");
+          const int64_t s = sv.get<int64_t>();
+          if (s != -1 && s != 1)
+            fail("prism.hadamard.sign_values: sign value " + std::to_string(s) + " must be -1 or +1");
+          vec[size_t(i)] = int8_t(s);
+        }
+      }
+    } else {
+      for (const char* k : {"prism.hadamard.sign_widths", "prism.hadamard.sign_values"})
+        if (g.contains(k) && (!g.at(k).is_array() || !g.at(k).empty()))
+          fail(std::string(k) + ": non-empty sign arrays are only valid with sign_mode = 'explicit'");
+    }
+
+    auto read_name_set = [&](const char* key, bool required, std::set<std::string>* dst) {
+      if (!g.contains(key)) {
+        if (required) fail(std::string("missing required key ") + key);
+        return;
+      }
+      const auto& arr = g.at(key);
+      if (!arr.is_array()) fail(std::string(key) + ": expected an array of tensor names");
+      for (const auto& el : arr) {
+        if (!el.is_string() || el.get<std::string>().empty())
+          fail(std::string(key) + ": expected non-empty string tensor names");
+        const std::string name = el.get<std::string>();
+        if (!dst->insert(name).second) fail(std::string(key) + ": duplicate tensor name '" + name + "'");
+      }
+    };
+
+    read_name_set("prism.hadamard.weight_names", /*required=*/true, &out.weight_names);
+    read_name_set("prism.hadamard.inverse_weight_names", /*required=*/false, &out.inverse_weight_names);
+
+    if (out.weight_names.empty() && out.inverse_weight_names.empty())
+      fail("prism.hadamard.weight_names and inverse_weight_names are both empty");
+    if (out.weight_names.count("token_embd.weight"))
+      fail("token_embd.weight belongs in prism.hadamard.inverse_weight_names, not weight_names");
+    for (const auto& name : out.inverse_weight_names) {
+      if (out.weight_names.count(name))
+        fail("tensor '" + name + "' appears in both weight_names and inverse_weight_names");
+      if (name != "token_embd.weight")
+        fail("prism.hadamard.inverse_weight_names: unsupported tensor '" + name +
+             "' (only token_embd.weight is supported)");
+    }
+    return out;
+  }
+
   static bool is_header(const nlohmann::json& h) {
     return h.is_object() && h.contains("source") && h["source"].is_object() &&
            h["source"].value("format", "") == "gguf" && h.contains("gguf") && h.contains("arch");

@@ -140,6 +140,10 @@ class WeightLoader {
   float* vecs(const std::vector<int>& ws);
   float* put(const std::vector<float>& values);
 
+  // Online Walsh-Hadamard spec attached to weight w (empty when hadamard_block == 0), uploading deduplicated signs.
+  HadamardSpec hadamard(int w);
+  bool same_hadamard(int a, int b) const;
+
   // Vision encoder loaders: honor BackendOptions::vision (GPU vs pinned host RAM) and vision_quant (exact/q8/nvfp4).
   VisionVec vision_vec(int w) { return vision_put(host_f32(w)); }
   VisionVec vision_put(const std::vector<float>& values);
@@ -161,6 +165,7 @@ class WeightLoader {
   std::map<std::vector<int>, Lin> lins_;     // stacked/single linears uploaded once (shared across loop passes)
   std::map<std::vector<int>, std::string> mixed_;  // lin_stack's stacks of several formats, for finish()'s report
   std::unordered_map<int, ExpertMat> experts_;  // 3D expert tensors uploaded once (shared across loop passes)
+  std::unordered_map<const int8_t*, int8_t*> hadamard_signs_;  // deduplicated device sign vectors [K]
   std::unique_ptr<PackedQuantScratch> packed_scratch_;
   std::unique_ptr<LoadStaging> staging_;     // destroyed before packed_scratch_ (syncs st before scratch frees)
   std::unique_ptr<RowPool> pool_;            // destroyed before staging_ if unwinding without finish()

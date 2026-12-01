@@ -258,6 +258,7 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
       add_drafter(kind, blk, reach);
     }
   }
+  if (c.gguf) tables_.apply_hadamard(GgufMeta::parse_hadamard(file.header()));
   finish(H, V);
   return true;
 }

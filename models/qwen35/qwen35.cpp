@@ -372,6 +372,7 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
     add_drafter(kind, blk, reach);
   }
   build_vision(file, c);
+  if (c.gguf) tables_.apply_hadamard(GgufMeta::parse_hadamard(file.header()));
   finish(c.hidden, c.vocab);
   return true;
 }

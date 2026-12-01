@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ops/dtype/ref.h"
+#include "ops/fwht/ref.h"
 #include "ops/linear/ref.h"
 #include "ops/norm/ref.h"
 #include "ops/activation/ref.h"

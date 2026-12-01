@@ -249,6 +249,9 @@ struct Scratch {
   float* glu_amax = nullptr;
   // Whether the last gemm_glu_staged ran W4A4 (glu_amax holds its rows' maxima; host state of the launches).
   mutable bool glu_w4a4 = false;
+  // Online Hadamard (FWHT) input rotation staging [rows][K] (dedicated, non-aliased; allocated only when needed).
+  float* fwht = nullptr;
+  size_t fwht_cap = 0;
 };
 // Scratch for passes of up to `rows` rows whose GEMMs have K <= k_max: its
 // bytes, and its buffers carved from `bytes` of memory at a 256-byte boundary
@@ -258,10 +261,11 @@ struct Scratch {
 // also sets the tiles' counters to zero, which memory that starts zeroed
 // already has.
 size_t scratch_bytes(int rows, int k_max, bool q8_parts = true, bool f32_rows = false, bool need_glu = true,
-                     bool need_q4 = true);
+                     bool need_q4 = true, bool need_fwht = false);
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
-                      bool need_glu = true, bool need_q4 = true);
-Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false);
+                      bool need_glu = true, bool need_q4 = true, bool need_fwht = false);
+Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
+                   bool need_fwht = false);
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
 // silu(gate) * up in 8 bits in its scratch (Scratch::q8_glu), the bits swiglu_split(..., q8) gives.
 struct RoundGlu {
@@ -2070,5 +2074,16 @@ void dspark_combine_logits(const float* base, const float* bias, const float* w2
                            cudaStream_t st);
 // Commit step's picked token (or oracle when P->oracle_len > 0) to drafts[step] and prev_tok.
 void dspark_pick_step(const DevParams* P, const int* oracle, int step, int* prev_tok, int* drafts, cudaStream_t st);
+
+// ---- Walsh-Hadamard transform kernels (fwht.cu) ---------------------------------------------
+// Normalized block-wise Sylvester Walsh-Hadamard transform (ops/fwht/ref.h):
+//   !inverse: y = H_B(D(P x))   (P = optional GDN tiled-to-grouped permutation when gdn_rep > 1)
+//    inverse: y = D(H_B x)
+void fwht_f32(const float* x, int ldx, float* y, int ldy, int rows, int K, int B, const int8_t* signs, bool inverse,
+              cudaStream_t st, int gdn_nk = 0, int gdn_rep = 0, int gdn_dv = 0);
+void fwht_bf16(const bf16* x, int ldx, bf16* y, int ldy, int rows, int K, int B, const int8_t* signs, bool inverse,
+               cudaStream_t st);
+void fwht_f16(const __half* x, int ldx, __half* y, int ldy, int rows, int K, int B, const int8_t* signs, bool inverse,
+              cudaStream_t st);
 
 }  // namespace flyx::cuda

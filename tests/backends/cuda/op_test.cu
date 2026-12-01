@@ -37,10 +37,11 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_inkling2_sublayer_fusion;
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
+    if (std::strcmp(argv[2], "fwht") == 0) filtered_test = test_fwht;
   }
   if (argc != 1 && !filtered_test) {
     std::fprintf(stderr,
-                 "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe]\n");
+                 "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|fwht]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -236,5 +237,6 @@ int main(int argc, char** argv) {
   test_inkling2_rel_strata();
   test_inkling2_moe();
   test_dspark();
+  test_fwht();
   return report_result();
 }

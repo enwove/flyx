@@ -16,6 +16,8 @@ namespace flyx::cuda {
 inline void embed_tokens(const EmbedBlock& e, const int* tokens, float* x, int rows, cudaStream_t st) {
   if (e.blk.data) embed_blocks(tokens, e.blk, e.hidden, x, rows, st);
   else embed(tokens, e.table, e.hidden, x, rows, st);
+  if (e.hadamard && (e.hadamard.flags & FLYX_HADAMARD_INVERSE))
+    fwht_f32(x, e.hidden, x, e.hidden, rows, e.hidden, e.hadamard.block, e.hadamard.signs, true, st);
 }
 // A prefill pass whose residual rows are bf16 (as vLLM, SGLang and basalt keep them): more than 16 rows, NVFP4
 // inputs in the scratch, and a model whose every residual add is a W4A4 GEMM (layers.cpp).  The fused producers
@@ -29,6 +31,9 @@ inline bf16* x16_of(const RowView& v) { return reinterpret_cast<bf16*>(v.b.x); }
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused);
 void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int N, int H, bool fused);
+void attn_project_in(const float* h, const AttnBlock& a, float* proj, int ld_proj, int R, const Launch& L);
+void gdn_project_in(const float* h, const GdnBlock& g, float* proj, int ld_proj, int R, const Launch& L);
+void mlp_project_gu(const float* h, const MlpBlock& f, float* proj, int ld_proj, int R, const Launch& L);
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
                          int ld_proj, float* q, float* out, float* part, const Launch& L);
 // add16 (the generic ops of a pass with a bf16 residual, residual16_pass): the down or out projection into h (H
