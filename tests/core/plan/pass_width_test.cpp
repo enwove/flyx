@@ -1,0 +1,99 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Prefill passes against resident experts (core/plan/pass_width.h) on two shapes: Inkling-2-Mini NVFP4's
+// (request_plan_test's: 128 experts a layer, eight a token, 48 MoE visits, 4.9 MB an expert a visit) and Qwen3.8
+// Flash-Next UD-IQ1_S's (512 experts, ten a token, 48 visits, about 1.5 MB an expert a visit), with the splits an
+// RTX 5070 Ti's elastic load finds beside passes of 256, 512 and 1,024 rows (NVFP4: 105, 104, 102 experts; the
+// Flash-Next model at --ctx 4096: 168, 163, 159), priced on the reference requests (a 3,584-token fresh prompt and a
+// 512-token reply).
+#include <string>
+#include <vector>
+
+#include "core/plan/pass_width.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using flyx::test::check;
+
+namespace {
+
+plan::JointShape nvfp4() {
+  plan::JointShape s;
+  s.moe_visits = 48;
+  s.topk = 8;
+  s.experts = 128;
+  s.expert_bytes = 4.9e6;
+  s.copy_bytes = 576;
+  s.states = 8;
+  s.kv_bytes = 16896;
+  return s;
+}
+
+plan::JointShape flash_next() {
+  plan::JointShape s;
+  s.moe_visits = 48;
+  s.topk = 10;
+  s.experts = 512;
+  s.expert_bytes = 1.5e6;
+  s.states = 12;
+  s.kv_bytes = 4096;
+  return s;
+}
+
+std::string costs_text(const std::vector<double>& c) {
+  std::string s;
+  for (double v : c) s += (s.empty() ? "" : ", ") + std::to_string(int(v)) + " ms";
+  return s;
+}
+
+}  // namespace
+
+int main() {
+  // The Flash-Next model at 4,096 tokens: a 3,584-token prompt in 14, 7 or 4 passes, each reading nearly all of its
+  // ~345 cold experts (about 25 GB: 1.5 s at 16 GB/s), against a few experts fewer in each of 512 rounds (each expert
+  // about 1.4 MB a round): the widest passes.  (Measured on an RTX 5070 Ti, PCIe 4.0 x8: 17.9 s at 168 experts and
+  // 256 rows, 11.0 s at 163 and 512, decode 24.3 and 23.0 tokens/s.)
+  {
+    const std::vector<plan::PassWidth> c{{168, 256}, {163, 512}, {159, 1024}};
+    std::vector<double> costs;
+    const int best = plan::cheapest_width(flash_next(), c, 4096, &costs);
+    check(best == 2 && costs.size() == 3 && costs[0] > costs[1] && costs[1] > costs[2],
+          "Flash-Next at 4,096 tokens: the widest passes, a few experts fewer (" + costs_text(costs) + ")");
+    check(costs[0] == plan::pass_width_cost(flash_next(), c[0], 4096), "the costs given are pass_width_cost's");
+  }
+  // NVFP4: 512-row passes for an expert pay (the 3,584-token prompt's 14 passes halved), 1,024 rows for two more no
+  // longer (they cost the rounds as much as they save the prompt: within kJointTie, more experts).  The same at 32K and
+  // at 1M: the reference prompt is a turn's fresh tokens, not the context (its rounds there read no cold expert more).
+  {
+    const std::vector<plan::PassWidth> c{{105, 256}, {104, 512}, {102, 1024}};
+    std::vector<double> costs;
+    for (const int ctx : {4096, 32768, 1048576})
+      check(plan::cheapest_width(nvfp4(), c, ctx, &costs) == 1,
+            "NVFP4 at " + std::to_string(ctx) + " tokens: 512 rows for an expert (" + costs_text(costs) + ")");
+  }
+  // The reference requests: 3,584 fresh tokens and a 512-token reply ending at a conversation's start (4,096), the
+  // middle of the context and its end, the rest of it a prefix the cache holds; a shorter context's turn its whole.
+  {
+    plan::RequestSpan s[3];
+    plan::reference_spans(32768, 512, s);
+    check(s[0].reused == 0 && s[0].begin == 3584 && s[0].end == 4096 && s[1].reused == 12288 &&
+              s[1].begin == 15872 && s[1].end == 16384 && s[2].reused == 28672 && s[2].begin == 32256 &&
+              s[2].end == 32768 && s[2].chunk == 512,
+          "the reference turns at 32K: the start, the middle and the end, 3,584 fresh tokens each");
+    plan::reference_spans(2048, 256, s);
+    check(s[0].reused == 0 && s[0].begin == 1536 && s[0].end == 2048 && s[2].begin == 1536,
+          "a 2,048-token context: its whole, 1,536 tokens and the reply");
+  }
+  // A context of one pass at any width: the prompt saves nothing, the most experts stay.
+  {
+    const std::vector<plan::PassWidth> c{{105, 256}, {104, 512}, {102, 1024}};
+    check(plan::cheapest_width(nvfp4(), c, 512) == 0, "a context of one pass: the most experts");
+  }
+  // Wider passes for no expert always pay; every expert resident reads nothing cold, so the widths tie and the first
+  // stands; no candidate, no choice.
+  {
+    check(plan::cheapest_width(nvfp4(), {{105, 256}, {105, 512}}, 4096) == 1, "wider passes at no expert's cost");
+    check(plan::cheapest_width(nvfp4(), {{128, 256}, {128, 1024}}, 4096) == 0, "every expert resident: a tie");
+    check(plan::cheapest_width(nvfp4(), {}, 4096) == -1, "no candidate");
+  }
+  return flyx::test::finish("pass_width_test");
+}

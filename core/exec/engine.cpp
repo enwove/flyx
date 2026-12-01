@@ -19,6 +19,7 @@
 #include "core/os/path.h"
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
+#include "core/plan/pass_width.h"
 #include "core/plan/residency_fitter.h"
 #include "core/speculation/calibrate.h"
 
@@ -628,28 +629,20 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& r
   // spare room alone never widens them (Qwen3.8-27B Q4_K_M at --ctx 4096, 58 of 64 layers: 256-row passes beside
   // 2,048 positions on the GPU).  Up to their rows before the cut, a wider pass also takes the sessions' room, each
   // session placed again in what the passes leave (account()'s placement, at the load's frozen switch: the same
-  // tokens), where a request filling the context costs less link time with it: its prompt in fewer passes (each
-  // streams the layers left in host memory and reads the cold experts and the prompt's K/V in host memory once,
-  // plan::request_cost's prefill) against its decode rounds reading what then stays in host memory (its K/V below
-  // the switch, the hosted copies past it).  A reply of kReplyGuess tokens (request_plans' prior for a reply not seen
-  // yet); the link's rate prices both alike.  Positions past the switch cost no round (a round reads the copy there),
-  // so they go first.  The 27B's do not pay: its positions come in steps of 2,048 there, so 512-row passes would
+  // tokens), where the reference requests (plan::reference_spans: a 3,584-token fresh prompt and a 512-token reply,
+  // at a conversation's start, middle and end) cost less link time with it: their prompts in fewer passes (each
+  // streams the layers left in host memory and reads the cold experts and the K/V before it in host memory once,
+  // plan::request_cost's prefill) against their rounds reading what then stays in host memory (the K/V below the
+  // switch, the hosted copies past it); the link's rate prices both alike.  Positions past the switch cost no round (a
+  // round reads the copy there), so they go first.  The 27B's do not pay: its positions come in steps of 2,048 there, so 512-row passes would
   // leave none, and its rounds would read the 1,377 below the switch (39.5 MB) over the link.
   flyx_seq_layout layout = budget_.layout;  // the sessions' placement beside the passes chosen
   if (restore && restore->rows > rows) {
-    constexpr int kReplyGuess = 512;
     const int ctx = layout.max_ctx;
-    plan::RequestSpan span;
-    span.end = ctx;
-    span.begin = std::max(1, ctx - kReplyGuess);
-    const plan::LinkModel link{};
     auto cost = [&](int r, const flyx_seq_layout& l, const flyx_seq_size& s) {
       const plan::PlanPoint p{restore->experts, std::min(l.device_positions, ctx), std::min(l.copy_host, s.copies),
                               std::min(s.strata_from, ctx)};
-      span.chunk = r;
-      const double passes = double((span.begin + r - 1) / r);
-      return plan::request_cost(restore->shape, p, span, link).total() +
-             passes * restore->streamed_bytes / plan::kDefaultLinkBytesPerMs;
+      return plan::reference_cost(restore->shape, p, ctx, r, restore->streamed_bytes);
     };
     // A wider pass's room: its workspace as an attempt of this load saw it (else on the line through the widest one
     // seen, else this one's scaled, its fixed part too), and as much more a session as the whole session at the
@@ -1774,6 +1767,82 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
   int context_trades = 0;  // reopens at a smaller split for the context asked for (below)
 
+  // A split of mapped experts fitted at the least passes (`least` rows) where the automatic ones (`wide`) do not fit
+  // beside it: each wider width up to `wide`, doubling, at the most experts that fit beside it (the estimate's session
+  // and pass buffers), priced against it on the reference requests (plan::cheapest_width, plan::reference_spans: a
+  // 3,584-token fresh prompt and a 512-token reply; their passes' cold expert reads against their rounds'), and the
+  // cheapest taken; the restore then widens the
+  // passes into what the session's placement leaves (widen_prefill).  Qwen3.8 Flash-Next UD-IQ1_S at --ctx 4096 on an
+  // RTX 5070 Ti: 168 experts and 256-row passes, its 3K prompt 17.9 s, or 163 at 512 rows, 11.0 s, decode 24.3 and
+  // 23.0 tokens/s.  Not on the CPU path (its passes' cost is not link bytes, and the split changes its tokens).
+  auto price_widths = [&](const flyx_load_estimate& est, uint64_t free_vram, uint64_t total_vram, int least,
+                          int wide) {
+    if (!fit_experts || resident_experts < 0 || resident_experts >= est.experts_per_layer ||
+        !est.offload_pinned_bytes || est.cpu_experts)
+      return;
+    const plan::JointShape shape = joint_shape(*model_, est, tiers.method, tiers.method_arg);
+    if (shape.moe_visits <= 0) return;
+    const uint64_t room = free_vram - std::min(free_vram, device_reserve(total_vram));
+    auto at = [&](int n) -> std::optional<flyx_load_estimate> {
+      auto opts = estimate_options();
+      opts.gpu_experts_plus_one = flyx_encode_cap(n);
+      flyx_load_estimate e{};
+      if (n < 0 || api_->estimate_load(&model_->desc(), &opts, free_vram, total_vram, &e) != 0) return std::nullopt;
+      return e;
+    };
+    auto fits = [&](const flyx_load_estimate& e, int rows) {
+      const uint64_t runtime = runtime_at(e, rows);
+      return runtime <= room && e.weights_bytes <= room - runtime;
+    };
+    const auto fewer = at(resident_experts - 1);
+    if (!fewer || fewer->weights_bytes >= est.weights_bytes) return;
+    const uint64_t expert = est.weights_bytes - fewer->weights_bytes;  // an expert a layer's bytes, near enough
+    std::vector<plan::PassWidth> widths{{resident_experts, least}};
+    for (int rows = least * 2; rows <= wide; rows *= 2) {
+      // From the experts the wider buffers' bytes displace, down to the most that fit.
+      const uint64_t more = runtime_at(est, rows) - runtime_at(est, least);
+      int n = resident_experts - int((more + expert - 1) / expert);
+      auto e = at(n);
+      while (e && !fits(*e, rows) && n > 0) e = at(--n);
+      if (!e || !fits(*e, rows)) break;
+      while (n + 1 < resident_experts)
+        if (auto up = at(n + 1); up && fits(*up, rows)) ++n;
+        else break;
+      widths.push_back({n, rows});
+    }
+    if (widths.size() < 2) return;
+    std::vector<double> costs;
+    const int pick = plan::cheapest_width(shape, widths, joint_ctx, &costs);
+    if (opt_.verbose) {
+      std::string all;
+      for (size_t i = 0; i < widths.size(); ++i)
+        all += (i ? ", " : "") + std::to_string(widths[i].experts) + " experts at " + std::to_string(widths[i].rows) +
+               " rows " + std::to_string(int(costs[i])) + " ms";
+      plan::RequestSpan spans[3];
+      plan::reference_spans(joint_ctx, least, spans);
+      log::info("flyx: prefill passes priced against resident experts (a %d-token fresh prompt and a %d-token reply, "
+                "uniform routing at the link's default rate): %s", spans[0].begin - spans[0].reused,
+                spans[0].end - spans[0].begin, all.c_str());
+    }
+    if (pick <= 0) return;
+    const plan::PassWidth w = widths[size_t(pick)];
+    resident_experts = w.experts;
+    const auto n = std::to_string(w.experts);
+    upsert_adj("gpu_experts", "all", n,
+               n + " resident experts per layer on average, remaining weights in host memory (for prefill passes of " +
+                   std::to_string(w.rows) + " rows)");
+    if (w.rows >= wide) {
+      prefill_cap_ = 0;
+      passes_before_cut = 0;
+      erase_adj("prefill_chunk");
+    } else {
+      prefill_cap_ = w.rows;
+      upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(w.rows),
+                 "Prefill passes of " + std::to_string(w.rows) + " rows instead of " + std::to_string(wide) +
+                     " (a slower prompt)");
+    }
+  };
+
   // The fit before the first open, its drafter's (below); a later drafter of the file's list (#114) fits again from
   // the caller's caps (restart_fit).
   const int caps_experts = resident_experts, caps_layers = resident_layers;
@@ -1816,6 +1885,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(least),
                        "Prefill passes of " + std::to_string(least) + " rows instead of " + std::to_string(wide) +
                            " (a slower prompt)");
+            price_widths(est, free_vram, total_vram, least, wide);
           }
           break;
         }

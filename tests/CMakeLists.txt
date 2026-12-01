@@ -234,6 +234,7 @@ flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
+flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
@@ -523,6 +524,9 @@ add_test(NAME joint_fit COMMAND joint_fit_test)
 # A request's plan: a request priced on two plans by its prefill passes' and decode rounds' link bytes, and the rule
 # that moves to the faster one where it pays for the move (no model, no GPU).
 add_test(NAME request_plan COMMAND request_plan_test)
+# Prefill passes against resident experts: the reference requests (a turn's fresh prompt and reply) priced on each split
+# and pass width the load can take, the cheapest kept (no model, no GPU).
+add_test(NAME pass_width COMMAND pass_width_test)
 # The round plans: a drafter whose state follows its own rounds (DV) beside plain decoding's and lookup's (pinned:
 # alone) where the backend runs them, else as without it.
 add_test(NAME round_plans COMMAND plans_test)
@@ -636,6 +640,10 @@ flyx_register_test(elastic_load elastic_load_test ${ASSETS}/tiny.flyx)
 add_test(NAME request_plans
          COMMAND elastic_load_test --plans ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf)
 set_tests_properties(request_plans PROPERTIES FIXTURES_REQUIRED inkling2_models)
+# Prefill passes against resident experts on the tiny Qwen4Exp of 32 experts a layer (engine.cpp's price_widths): an
+# expert for 512-row passes at 4,096 tokens and at 32K, one open, the tokens of the least passes'.
+add_test(NAME pass_widths COMMAND elastic_load_test --widths ${qwen4exp_assets}/qwen4exp_wide.gguf)
+set_tests_properties(pass_widths PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 # The K/V of the context asked for before the copies the backend keeps only for speed (flyx_memory_info::speed).
 flyx_register_test(speed_copies speed_copies_test ${ASSETS}/tiny.flyx)
 # The C API: a chat request with the file's template, and with the one the load options give.

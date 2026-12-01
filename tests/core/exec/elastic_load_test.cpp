@@ -642,6 +642,64 @@ std::vector<int32_t> tokens(Engine& e, int prompt_length = 0, bool sampled = fal
   return out;
 }
 
+// Prefill passes against resident experts (engine.cpp's price_widths, plan::cheapest_width) on a tiny MoE model of 32
+// experts a layer, four a token (qwen4exp_wide), its experts mapped, 64 MiB an expert a layer, a session of 128 MiB,
+// 256 KiB of pass buffers a row, the estimate sizing both (g_est_runtime): beside 256-row passes 20 experts fit, beside
+// 512 rows 19, beside 1,024 (the automatic size) 17.  The reference requests' 3,584 fresh prompt tokens read the
+// ~12 cold experts once a pass, their 512-token replies an eighth of them a round: 19 experts at 512 rows (14 passes
+// halved for an expert; 1,024 rows' two more cost the rounds more than their three passes save), at 4,096 tokens and
+// at 32K alike (a turn's fresh tokens, not the context, make the passes).  One open each, at the split and passes
+// priced, the same tokens as the split at the least passes.  Before: 20 experts at 256 rows both times.
+void pass_widths(const std::string& model) {
+  auto setup = [](int ctx) {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = true;
+    g_model_experts = 32;
+    g_target_bytes = 1ull << 30;
+    g_expert_bytes = 64ull << 20;
+    g_ws_per_row = 256ull << 10;
+    g_session_bytes = 128ull << 20;
+    g_est_runtime = true;
+    g_total_vram = 16ull << 30;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 20 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (8ull << 20);
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = ctx;
+    eo.ctx_given = true;
+    eo.kv_method = "exact";
+    eo.kv_ram = 32ll << 30;
+    eo.speculative = false;
+    eo.drafter = "none";
+    eo.verbose = std::getenv("FLYX_TEST_VERBOSE") != nullptr;
+    return eo;
+  };
+  std::string err;
+  std::vector<int32_t> least_tokens;
+  {
+    EngineOptions eo = setup(4096);
+    eo.gpu_experts = 20;
+    eo.prefill_chunk = 256;
+    Engine e;
+    check(e.load(model, eo, &err), "pass widths: the split at the least passes, given: " + err);
+    least_tokens = tokens(e, 300);
+  }
+  for (const int ctx : {4096, 32768}) {
+    const EngineOptions eo = setup(ctx);
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    const int experts = int(g_used_experts) - 1, rows = loaded ? e.prefill_chunk() : 0;
+    const std::string what = std::to_string(experts) + " experts, " + std::to_string(rows) + " rows, opens " +
+                             std::to_string(g_open_calls) + "): " + err;
+    check(loaded && experts == 19 && rows == 512 && g_open_calls == 1,
+          std::to_string(ctx) + " tokens: an expert for 512-row passes, not three for 1,024 (" + what);
+    if (loaded)
+      check(!least_tokens.empty() && tokens(e, 300) == least_tokens,
+            "pass widths: the tokens of the split at the least passes (" + std::to_string(ctx) + ")");
+  }
+}
+
 // Per-request plans (core/exec/request_plans.cpp) on a tiny MoE model (4 experts a layer of 256 MB each, mapped): three
 // of them and the session's first 1,024 positions on the GPU at load.  A long prompt's rounds read the rest of
 // its exact K/V over the link, so it moves to fewer experts and its K/V on the GPU; a follow-up stays there; the
@@ -1251,13 +1309,13 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: elastic_load_test TINY_MODEL.flyx [BACKEND] | --plans TINY_MOE_MODEL [BACKEND]\n");
     return 2;
   }
-  const bool plans_only = std::string_view(argv[1]) == "--plans";
-  if (plans_only && argc < 3) {
-    std::fprintf(stderr, "usage: elastic_load_test --plans TINY_MOE_MODEL [BACKEND]\n");
+  const bool plans_only = std::string_view(argv[1]) == "--plans", widths_only = std::string_view(argv[1]) == "--widths";
+  if ((plans_only || widths_only) && argc < 3) {
+    std::fprintf(stderr, "usage: elastic_load_test --plans|--widths TINY_MOE_MODEL [BACKEND]\n");
     return 2;
   }
-  const std::string model = plans_only ? argv[2] : argv[1];
-  const int backend_arg = plans_only ? 3 : 2;
+  const std::string model = plans_only || widths_only ? argv[2] : argv[1];
+  const int backend_arg = plans_only || widths_only ? 3 : 2;
 
   // Delegate execution to cpu_ref or CUDA while our hooks control VRAM, estimate_load, and FLYX_ERR_OOM.
   EngineOptions probe_eo;
@@ -1296,6 +1354,10 @@ int main(int argc, char** argv) {
     request_plans(model, &delegated);
     request_admission(model, &delegated);
     return flyx::test::finish("elastic_load_test --plans");
+  }
+  if (widths_only) {
+    pass_widths(model);
+    return flyx::test::finish("elastic_load_test --widths");
   }
 
   // Reference greedy tokens from plain decoding (Gate 4: degradation never changes output tokens).
