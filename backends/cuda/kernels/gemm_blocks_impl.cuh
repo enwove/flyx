@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_blocks_ops.h"
@@ -1088,6 +1089,11 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
   const Scratch& sc = scratch(L);
   const int runs =
       want_runs > 0 ? std::min(want_runs, (K + kWindow - 1) / kWindow) : gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
+  if constexpr (std::is_same_v<F, FQ8_0>) {  // option q8_tma: the same bits from TMA-fed tiles where it runs
+    if (opts(L).q8_tma && gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, W.rows, K, y, ldy, rows, accumulate,
+                                        runs, L.st))
+      return;
+  }
   const int64_t tiles = int64_t(ceil_div(rows, BM)) * ceil_div(W.rows, BN);
   const bool fits = runs > 1 && tiles <= kQ8Tiles;
   float* parts = size_t(runs) * rows * W.rows <= sc.q8_parts_cap ? sc.q8_parts : nullptr;  // else in order

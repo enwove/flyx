@@ -319,7 +319,7 @@ void test_blocks() {
         expect(tag + "150 rows of a longer row, inputs in 8 bits", y8, want3, 2e-5);
         // Every compiled configuration, its runs of K in turn or side by side (their sums through the scratch, or with
         // no room there folded onto y in order), onto y or not: one set of bits.  For the table's runs (the bits of the
-        // pass above), and for two and a run a window (other bits, by the same rules).
+        // pass above), and for one, two and a run a window (other bits, by the same rules).
         const int windows = (K2 + 255) / 256;
         Scratch no_parts = *TL.scratch;
         no_parts.q8_parts_cap = 0;
@@ -328,7 +328,7 @@ void test_blocks() {
         const Vec y0 = randv(want3.size());
         Vec want_acc(want3.size());
         for (size_t i = 0; i < want3.size(); ++i) want_acc[i] = double(float(y0[i])) + want3[i];
-        for (int want_runs : {0, 2, windows}) {
+        for (int want_runs : {0, 1, 2, windows}) {
           const int runs =
               want_runs ? std::min(want_runs, windows) : gemm_blocks_q8_runs(TL.opt ? TL.opt->tuning : -1, N2, K2);
           const std::string in_runs = "K in " + std::to_string(runs) + (want_runs ? " runs" : " runs (the table's)");
@@ -353,6 +353,28 @@ void test_blocks() {
               if (acc8.empty()) acc8 = on_y;
               same_acc = same_acc && on_y == acc8;
             }
+          }
+          // Q8_0 with option q8_tma (sm_120a's TMA-fed tiles), where it runs: the same bits, onto y or not.
+          if (W8.dtype == FLYX_DT_GGML_Q8_0 && gemm_q8_0_tma_supported()) {
+            KernelOptions tma = opts(TL);
+            tma.q8_tma = true;
+            Launch Lt = TL;
+            Lt.opt = &tma;
+            int cfg0 = 0;
+            while (cfg0 < kBlocksQ8ConfigCount && !gemm_blocks_q8_cfg_compiled(W8.dtype, cfg0)) ++cfg0;
+            CK(cudaMemset(dy3, 0xFF, want3.size() * sizeof(float)));
+            gemm_blocks_q8_cfg(cfg0, W8, K2, dy3, N2, R3, false, Lt, -1, want_runs);
+            CK(cudaGetLastError());
+            const bool same_tma = down(dy3, want3.size()) == base;
+            CK(cudaMemcpy(dy3, std::vector<float>(y0.begin(), y0.end()).data(), want3.size() * sizeof(float),
+                          cudaMemcpyHostToDevice));
+            gemm_blocks_q8_cfg(cfg0, W8, K2, dy3, N2, R3, true, Lt, -1, want_runs);
+            CK(cudaGetLastError());
+            const bool same_tma_acc = down(dy3, want3.size()) == acc8;
+            std::printf("  %-4s %sq8_tma, %s: the bits of the configured kernels (onto y: %s)\n",
+                        same_tma && same_tma_acc ? "ok" : "FAIL", tag.c_str(), in_runs.c_str(),
+                        same_tma_acc ? "same" : "DIFFER");
+            g_fail += !(same_tma && same_tma_acc);
           }
           std::printf("  %-4s %sinputs in 8 bits, %s: the same bits from every configuration, in turn or side by "
                       "side\n", same8 ? "ok" : "FAIL", tag.c_str(), in_runs.c_str());

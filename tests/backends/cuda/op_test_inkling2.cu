@@ -871,6 +871,10 @@ void test_inkling2_rel_attn() {
       {"swa fp8 hd64 R=5", 8, 4, 64, 8, 16, 16, 64, 70, 5, true},
       {"global f16 hd32 R=8", 4, 2, 32, 8, 16, 0, 0, 40, 8, false},
       {"global fp8 hd32 R=1", 4, 2, 32, 8, 32, 0, 0, 40, 1, true},
+      // Three blocks of 64 rows of a query group of three (the prompt-pass options' block shapes), a bias extent
+      // shorter than the span, a window that starts inside the tiles
+      {"global fp8 G3 hd128 R=150", 6, 2, 128, 16, 64, 0, 0, 200, 150, true},
+      {"swa ring fp8 G3 hd128 R=150", 6, 2, 128, 16, 96, 96, 256, 230, 150, true},
   };
   // Two KV heads exercise the cache/scales' head stride while keeping the long float64 checks inexpensive.
   for (bool fp8 : {false, true}) {
@@ -1013,6 +1017,56 @@ void test_inkling2_rel_attn() {
     rel_attn_prep(d_qin, q_dim, d_kin, kv_dim, d_vin, kv_dim, d_rin, c.nh * c.d_rel, d_qcw, d_rcw, qk_clip, rel_clip,
                   v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, c.rows, P, kPosPosition, is_swa, d_qout,
                   d_rout, kv, 0);
+    {  // option attn_prep_warp (head dim 128): q, r, every cache byte and scale the bits of the block prep's, with the
+       // new rows' cells poisoned first so that a value it failed to write shows
+      const size_t elem = c.fp8 ? 1 : 2, kv_bytes = size_t(kv_slots) * kv_dim * elem, cells = size_t(kv_slots) * c.nkv;
+      std::vector<uint8_t> k0(kv_bytes), v0(kv_bytes);
+      std::vector<float> ks0(c.fp8 ? cells : 0), vs0(ks0.size());
+      CK(cudaMemcpy(k0.data(), d_k, kv_bytes, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(v0.data(), d_v, kv_bytes, cudaMemcpyDeviceToHost));
+      if (c.fp8) {
+        CK(cudaMemcpy(ks0.data(), d_ks, cells * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(vs0.data(), d_vs, cells * 4, cudaMemcpyDeviceToHost));
+      }
+      const Vec q0 = down(d_qout, size_t(c.rows) * q_dim), r0 = down(d_rout, size_t(c.rows) * c.nh * c.d_rel);
+      std::vector<uint8_t> kp = k0, vp = v0;
+      std::vector<float> ksp = ks0, vsp = vs0;
+      for (int r = 0; r < c.rows; ++r) {
+        const size_t pos = size_t(c.ctx + r), slot = c.ring > 0 ? pos % size_t(c.ring) : pos;
+        std::fill_n(kp.begin() + slot * kv_dim * elem, kv_dim * elem, uint8_t(0x7B));
+        std::fill_n(vp.begin() + slot * kv_dim * elem, kv_dim * elem, uint8_t(0x7B));
+        if (c.fp8) {
+          std::fill_n(ksp.begin() + slot * c.nkv, c.nkv, -1.f);
+          std::fill_n(vsp.begin() + slot * c.nkv, c.nkv, -1.f);
+        }
+      }
+      CK(cudaMemcpy(d_k, kp.data(), kv_bytes, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_v, vp.data(), kv_bytes, cudaMemcpyHostToDevice));
+      if (c.fp8) {
+        CK(cudaMemcpy(d_ks, ksp.data(), cells * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_vs, vsp.data(), cells * 4, cudaMemcpyHostToDevice));
+      }
+      CK(cudaMemset(d_qout, 0xFF, size_t(c.rows) * q_dim * 4));
+      CK(cudaMemset(d_rout, 0xFF, size_t(c.rows) * c.nh * c.d_rel * 4));
+      rel_attn_prep(d_qin, q_dim, d_kin, kv_dim, d_vin, kv_dim, d_rin, c.nh * c.d_rel, d_qcw, d_rcw, qk_clip,
+                    rel_clip, v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, c.rows, P, kPosPosition, is_swa,
+                    d_qout, d_rout, kv, 0, 0, 0, nullptr, true);
+      CK(cudaGetLastError());
+      std::vector<uint8_t> k1(kv_bytes), v1(kv_bytes);
+      std::vector<float> ks1(ks0.size()), vs1(vs0.size());
+      CK(cudaMemcpy(k1.data(), d_k, kv_bytes, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(v1.data(), d_v, kv_bytes, cudaMemcpyDeviceToHost));
+      if (c.fp8) {
+        CK(cudaMemcpy(ks1.data(), d_ks, cells * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(vs1.data(), d_vs, cells * 4, cudaMemcpyDeviceToHost));
+      }
+      const bool same = k1 == k0 && v1 == v0 && ks1 == ks0 && vs1 == vs0 &&
+                        down(d_qout, size_t(c.rows) * q_dim) == q0 &&
+                        down(d_rout, size_t(c.rows) * c.nh * c.d_rel) == r0;
+      std::printf("  %-4s rel_attn_prep attn_prep_warp == block prep (%s): q, r, K/V cache%s\n", same ? "ok" : "FAIL",
+                  c.name, c.fp8 ? " and scales" : "");
+      g_fail += !same;
+    }
     // The attention's reference reads what the kernels read (gate 1: the same rounding first): with a binary16 cache,
     // the q and r the prep wrote and the new rows' K/V as the cache holds them.  The prep rounds its float32 values
     // to binary16 and the float64 reference its own, so where a value sits at a tie between two binary16 neighbours
@@ -1083,6 +1137,36 @@ void test_inkling2_rel_attn() {
       rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       expect_bits(std::string("rel_attn attn_kv_prefetch == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
+                  got_o);
+      // attn_gqa_block (a key/value head's query group in one block; cases with three query heads a group), alone and
+      // with the other two
+      staged.attn_kv_prefetch = false;
+      staged.attn_gqa_block = true;
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+      expect_bits(std::string("rel_attn attn_gqa_block == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
+                  got_o);
+      staged.attn_rb_stage = staged.attn_kv_prefetch = true;
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+      expect_bits(std::string("rel_attn attn_gqa_block + rb_stage + kv_prefetch == generic ") + c.name,
+                  down(d_os, size_t(c.rows) * q_dim), got_o);
+      // attn_full_tiles (a warp's key tiles with every pair in range and all or none biased, without a branch a pair;
+      // head dim 128): with the others, on one-head blocks, and alone (no staged bias: only its unbiased tiles)
+      staged.attn_full_tiles = true;
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+      expect_bits(std::string("rel_attn attn_full_tiles + gqa_block + rb_stage + kv_prefetch == generic ") + c.name,
+                  down(d_os, size_t(c.rows) * q_dim), got_o);
+      staged.attn_gqa_block = false;
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+      expect_bits(std::string("rel_attn attn_full_tiles + rb_stage + kv_prefetch == generic ") + c.name,
+                  down(d_os, size_t(c.rows) * q_dim), got_o);
+      staged.attn_rb_stage = staged.attn_kv_prefetch = false;
+      rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                    c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+      expect_bits(std::string("rel_attn attn_full_tiles == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
                   got_o);
       cudaFree(d_os);
     }

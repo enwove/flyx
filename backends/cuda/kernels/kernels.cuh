@@ -230,6 +230,12 @@ struct KernelOptions {
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
   bool attn_rb_stage = true;      // relative attention's prefill: a key tile's bias rows staged in shared memory
   bool attn_kv_prefetch = true;   // ... FP8 caches: the next key tile's rows read during this tile's compute
+  bool attn_gqa_block = false;     // ... a block takes a key/value head's whole query group (each key tile read once)
+  bool attn_full_tiles = false;    // ... a warp's key tiles whose pairs are all in range and all or none biased: the
+                                   // logits without a branch a pair
+  bool attn_prep_warp = false;     // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
+  bool q8_tma = false;             // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
+                                   // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
 };
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
 // GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the
@@ -1802,6 +1808,15 @@ void gemm_w4a4(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint
                const float* RS, int N, int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st,
                int cfg = -1, bf16* glu = nullptr, float* glu_amax = nullptr, bf16* y16 = nullptr);
 
+// ---- Q8_0 prefill GEMM on 8-bit inputs with TMA loads (sm_120a; KernelOptions::q8_tma) ----
+// Whether this build has it and the device runs it (compute capability 12.x).
+bool gemm_q8_0_tma_supported();
+// y [M][ldy] (=|+=) A W^T: A the rows in 8 bits (codes [M][K], float32 scales [M][K/32]), W Q8_0 (codes [N][K],
+// binary16 scales [N][K/32]); K added up in `runs` runs of whole 256-value windows (gemm_blocks_q8_runs), the bits of
+// k_gemm_blocks_q8<FQ8_0> in every configuration.  false (nothing launched): the shapes or pointers do not fit it.
+bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
+                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st);
+
 // ---- Device-side intra-round confidence stopping (CUDA conditional graphs) ----
 struct DevStopState {
   float survival;
@@ -1969,7 +1984,8 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
                    const float* r_in, int ldr, const float* q_clip_w, const float* r_clip_w, float qk_clip,
                    float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd, int d_rel,
                    int rows, const DevParams* P, int pos_sel, bool is_swa, float* q_out, float* r_out, KvRef kv,
-                   cudaStream_t st, int pos_add = 0, int strata_base = 0, const KvShortConv* kv_sc = nullptr);
+                   cudaStream_t st, int pos_add = 0, int strata_base = 0, const KvShortConv* kv_sc = nullptr,
+                   bool warp_heads = false);
 // Precompute relative-position bias table out[r, h, dist] = dot(rel_bias[dist], r_q[r, h]) for Strata attention.
 void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, int rel_extent, int rows, float* out,
                     cudaStream_t st);

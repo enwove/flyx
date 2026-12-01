@@ -42,12 +42,13 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "moe_prompt_fast") == 0) filtered_test = test_moe_prompt_fast;
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
+    if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
   }
   if (argc != 1 && !filtered_test) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up]\n");
+                 "separate_gate_up|hybrid_gate_up|blocks]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -66,9 +67,10 @@ int main(int argc, char** argv) {
     return 2;
   }
   {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384)
-    const int rows = filtered_test ? 16 : 1024, width = filtered_test ? 5120 : 16384;
-    const size_t bytes = scratch_bytes(rows, width, !filtered_test);
-    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !filtered_test);
+    const bool small = filtered_test && filtered_test != test_blocks;  // the block GEMMs' tests stage prompt passes
+    const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
+    const size_t bytes = scratch_bytes(rows, width, !small);
+    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small);
     TL.scratch = &sc;
   }
   // The tests' baseline options: the prompt-pass options that are on by default (each the same bits as its generic

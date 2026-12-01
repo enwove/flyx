@@ -1577,10 +1577,12 @@ __host__ __device__ constexpr int rel_flash_kt() {
 // Option attn_rb_stage: a key tile's relative-bias rows (d_rel 16) staged in shared memory, one row a distance the
 // tile's 64 queries and KT keys span, padded to 20 floats so a quarter warp's eight distances fall in distinct banks.
 constexpr int kRelRbLd = 20;
+// HG: the query heads a block takes (option attn_gqa_block: a key/value head's whole group, so each key tile is read
+// and converted once for all of them), 64 rows each.
 template <int HD>
-constexpr size_t rel_flash_smem(int d_rel, bool rb_stage = false) {
+constexpr size_t rel_flash_smem(int d_rel, bool rb_stage = false, int HG = 1) {
   const int rs_ld = d_rel > 0 ? ((d_rel + 3) / 4) * 4 : 0;
-  return size_t(64 + 2 * rel_flash_kt<HD>()) * (HD + 8) * sizeof(kv16) + size_t(64) * rs_ld * sizeof(float) +
+  return size_t(64 * HG + 2 * rel_flash_kt<HD>()) * (HD + 8) * sizeof(kv16) + size_t(64 * HG) * rs_ld * sizeof(float) +
          (rb_stage ? size_t(64 + rel_flash_kt<HD>() - 1) * kRelRbLd * sizeof(float) : 0);
 }
 
@@ -1591,6 +1593,16 @@ struct RelKvRegs {
   uint2 k[PER], v[PER];
   float ks[PER], vs[PER];
 };
+
+// A row's relative bias at one distance, d_rel 16: its r_q (rq0..rq3) dotted with the distance's bias row (b0..b3) in
+// this one order of roundings (every prefill path of k_rel_flash_prefill takes it).
+__device__ __forceinline__ float rel_bias_dot16(float4 rq0, float4 rq1, float4 rq2, float4 rq3, float4 b0, float4 b1,
+                                                float4 b2, float4 b3) {
+  float rb = __fmaf_rn(rq0.x, b0.x, __fmaf_rn(rq0.y, b0.y, __fmaf_rn(rq0.z, b0.z, __fmul_rn(rq0.w, b0.w))));
+  rb = __fmaf_rn(rq1.x, b1.x, __fmaf_rn(rq1.y, b1.y, __fmaf_rn(rq1.z, b1.z, __fmaf_rn(rq1.w, b1.w, rb))));
+  rb = __fmaf_rn(rq2.x, b2.x, __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
+  return __fmaf_rn(rq3.x, b3.x, __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
+}
 
 template <int NT>
 __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh, int h, int wrow0, int rows, int g,
@@ -1621,8 +1633,12 @@ __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh
 // Prefill relative-position-bias attention on tensor cores (mma.m16n8k16 binary16 in, fp32 accumulate).
 // Supports linear and SWA ring caches (kv.slot_of), binary16 and FP8 caches, windowed prefill (RelWindow),
 // exact fp32 relative-bias dot products, virtual 0 sink (m=0, l=(t==0?1:0)), and output sigmoid gate.
-template <int HD, bool FP8>
-__global__ void __launch_bounds__(128)
+// A block takes 64 positions of HG query heads (HG = 1, or a key/value head's whole group with option attn_gqa_block),
+// four warps a head, warp w the head's 16 rows (w % 4); every warp's rows go through the same key tiles and the same
+// arithmetic whatever HG is, so HG changes no bit.  FT: option attn_full_tiles (below), its own instances so that the
+// kernels without it keep their registers.
+template <int HD, bool FP8, int HG = 1, bool FT = false>
+__global__ void __launch_bounds__(128 * HG)
     k_rel_flash_prefill(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
                         const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink,
                         const float* __restrict__ gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
@@ -1631,35 +1647,38 @@ __global__ void __launch_bounds__(128)
                         int rb_stage, int kv_prefetch) {
   pdl_trigger();
   constexpr int KT = rel_flash_kt<HD>(), LD = HD + 8, NT = HD / 8, ST = KT / 8;
+  constexpr int kThreads = 128 * HG, kRows = 64 * HG;  // a block's threads, and its (head, position) rows
   constexpr float kLog2e = 1.4426950408889634f;
   const int rs_ld = d_rel > 0 ? ((d_rel + 3) / 4) * 4 : 0;
 
+  // Qs and Rs hold the block's heads one after another, 64 rows each: warp w's 16 rows start at row 16 w.
   extern __shared__ __align__(16) unsigned char sm_raw[];
   kv16(*Qs)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw);
-  kv16(*Ks)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw + size_t(64) * LD * sizeof(kv16));
-  kv16(*Vs)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw + size_t(64 + KT) * LD * sizeof(kv16));
-  float* Rs = reinterpret_cast<float*>(sm_raw + size_t(64 + 2 * KT) * LD * sizeof(kv16));
+  kv16(*Ks)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw + size_t(kRows) * LD * sizeof(kv16));
+  kv16(*Vs)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw + size_t(kRows + KT) * LD * sizeof(kv16));
+  float* Rs = reinterpret_cast<float*>(sm_raw + size_t(kRows + 2 * KT) * LD * sizeof(kv16));
 
-  const int h = blockIdx.x, r0 = blockIdx.y * 64, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int r0 = blockIdx.y * 64, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int h = blockIdx.x * HG + (warp >> 2);  // the warp's query head
   const int g = lane >> 2, t = lane & 3;
   const int kvh = h / (nh / nkv);
   const int base = P->position + pos_add;
 
-  for (int i = tid; i < 64 * HD / 2; i += 128) {
-    const int r = i / (HD / 2), c = 2 * (i % (HD / 2));
+  for (int i = tid; i < kRows * HD / 2; i += kThreads) {
+    const int rr = i / (HD / 2), c = 2 * (i % (HD / 2)), r = rr % 64, hh = blockIdx.x * HG + rr / 64;
     float2 v = make_float2(0.f, 0.f);
-    if (r0 + r < rows) v = *reinterpret_cast<const float2*>(q + (size_t(r0 + r) * nh + h) * HD + c);
-    *reinterpret_cast<__half2*>(&Qs[r][c]) = __floats2half2_rn(v.x, v.y);
+    if (r0 + r < rows) v = *reinterpret_cast<const float2*>(q + (size_t(r0 + r) * nh + hh) * HD + c);
+    *reinterpret_cast<__half2*>(&Qs[rr][c]) = __floats2half2_rn(v.x, v.y);
   }
   const bool use_rel = d_rel > 0 && rel_extent > 0 && rel_bias != nullptr;
   if (use_rel) {
-    for (int i = tid; i < 64 * d_rel; i += 128) {
-      const int r = i / d_rel, dm = i - r * d_rel;
-      Rs[r * rs_ld + dm] = (r0 + r < rows) ? r_q[(size_t(r0 + r) * nh + h) * d_rel + dm] : 0.f;
+    for (int i = tid; i < kRows * d_rel; i += kThreads) {
+      const int rr = i / d_rel, dm = i - rr * d_rel, r = rr % 64, hh = blockIdx.x * HG + rr / 64;
+      Rs[rr * rs_ld + dm] = (r0 + r < rows) ? r_q[(size_t(r0 + r) * nh + hh) * d_rel + dm] : 0.f;
     }
   }
 
-  const int wrow0 = r0 + warp * 16;
+  const int wrow0 = r0 + (warp & 3) * 16;
   const int last_row = min(rows, r0 + 64) - 1;
   const int w_first = window > 0 ? max(0, base + r0 - window + 1) : 0;
   // Skip whole key tiles so moving a row to another query block preserves its online softmax groups.
@@ -1684,16 +1703,16 @@ __global__ void __launch_bounds__(128)
   // rb_stage (option attn_rb_stage, the launcher's smem has room): each key tile's bias rows read once into RBs, the
   // same values the global loads below read, so the same FMAs.
   const bool stage_rb = rb_stage && rb_aligned16;
-  float* RBs = Rs + size_t(64) * rs_ld;
+  float* RBs = Rs + size_t(kRows) * rs_ld;
 
   // kv_prefetch: the FP8 tile's loads for k0 + KT go out before tile k0 is computed, and are converted and stored at
   // the top of their own turn, as the direct loads below convert them (an out-of-range key reads as zeros either way).
-  constexpr int kPieces = KT * HD / 8, kPer = (kPieces + 127) / 128;
+  constexpr int kPieces = KT * HD / 8, kPer = (kPieces + kThreads - 1) / kThreads;
   RelKvRegs<kPer> nx;
   auto fetch_kv = [&](int kn) {
 #pragma unroll
     for (int u = 0; u < kPer; ++u) {
-      const int i = tid + u * 128, r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = kn + r;
+      const int i = tid + u * kThreads, r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = kn + r;
       nx.k[u] = nx.v[u] = make_uint2(0, 0);
       nx.ks[u] = nx.vs[u] = 0.f;
       if (i < kPieces && pos >= w_first && pos < kwin) {
@@ -1713,7 +1732,7 @@ __global__ void __launch_bounds__(128)
     if (FP8 && kv_prefetch) {
 #pragma unroll
       for (int u = 0; u < kPer; ++u) {
-        const int i = tid + u * 128, r = i / (HD / 8), c = 8 * (i % (HD / 8));
+        const int i = tid + u * kThreads, r = i / (HD / 8), c = 8 * (i % (HD / 8));
         if (i >= kPieces) break;
         float kf[8], vf[8];
         e4m3x4_to_float(nx.k[u].x, kf);
@@ -1730,7 +1749,7 @@ __global__ void __launch_bounds__(128)
       }
       if (k0 + KT < kwin) fetch_kv(k0 + KT);
     } else if constexpr (FP8) {
-      for (int i = tid; i < KT * HD / 8; i += 128) {
+      for (int i = tid; i < KT * HD / 8; i += kThreads) {
         const int r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = k0 + r;
         uint4 kb = make_uint4(0, 0, 0, 0), vb = kb;
         if (pos >= w_first && pos < kwin) {
@@ -1756,7 +1775,7 @@ __global__ void __launch_bounds__(128)
     } else {
       const kv16* Kc = static_cast<const kv16*>(kv.k);
       const kv16* Vc = static_cast<const kv16*>(kv.v);
-      for (int i = tid; i < KT * HD / 8; i += 128) {
+      for (int i = tid; i < KT * HD / 8; i += kThreads) {
         const int r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = k0 + r;
         const bool ok = pos >= w_first && pos < kwin;
         const int cell = ok ? kv.slot_of(pos) : 0;
@@ -1770,7 +1789,7 @@ __global__ void __launch_bounds__(128)
     // The tile's distances qpos - key run from d_lo (the first query, the last key) over 64 + KT - 1 values.
     const int d_lo = base + r0 - (k0 + KT - 1);
     if (stage_rb) {
-      for (int i = tid; i < (64 + KT - 1) * 4; i += 128) {
+      for (int i = tid; i < (64 + KT - 1) * 4; i += kThreads) {
         const int dd = i >> 2, c4 = i & 3, dist = d_lo + dd;
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
         if (dist >= 0 && dist < rel_extent)
@@ -1780,6 +1799,15 @@ __global__ void __launch_bounds__(128)
     }
     __syncthreads();
     if (wrow0 >= rows || base + wrow0 + 15 < k0 || (window > 0 && k0 + KT - 1 < base + wrow0 - window + 1)) continue;
+
+    // FT (option attn_full_tiles): where every (row, key) pair of this warp's tile is in range and the bias applies to
+    // all of them (from the staged rows) or to none, the logits below are computed without a branch per pair: the same
+    // operations on the same values, so the same bits, but the pairs' bias chains can interleave.
+    const int q_lo = base + wrow0, q_hi = q_lo + 15;
+    const bool full = FT && wrow0 + 15 < rows && k0 + KT - 1 <= q_lo && k0 + KT - 1 < kwin &&
+                      (window <= 0 || k0 >= q_hi - window + 1);
+    const bool full_bias = full && use_rel && stage_rb && q_hi - k0 < rel_extent;
+    const bool full_plain = full && (!use_rel || q_lo - (k0 + KT - 1) >= rel_extent);
 
     float s[ST][4];
 #pragma unroll
@@ -1810,44 +1838,72 @@ __global__ void __launch_bounds__(128)
         rq3 = *reinterpret_cast<const float4*>(rq_ptr + 12);
       }
       float mx = -INFINITY;
+      if (full_bias) {
+        // the staged bias row of distance qpos - key is RBs row qpos - key - d_lo
+        const float* rb_row = RBs + (qpos - d_lo - k0) * kRelRbLd;
 #pragma unroll
-      for (int j = 0; j < ST; ++j)
+        for (int j = 0; j < ST; ++j)
 #pragma unroll
-        for (int e = 0; e < 2; ++e) {
-          const int key = k0 + j * 8 + 2 * t + e;
-          float& v = s[j][2 * half + e];
-          if (row < rows && key >= row_first && key <= qpos && key < kwin) {
-            float rb = 0.f;
-            if (use_rel) {
-              const int dist = qpos - key;
-              if (dist >= 0 && dist < rel_extent) {
-                const float* br = rel_bias + size_t(dist) * d_rel;
-                if (rb_aligned16) {
-                  float4 b0, b1, b2, b3;
-                  if (stage_rb) {
-                    const float4* s4 = reinterpret_cast<const float4*>(RBs + (dist - d_lo) * kRelRbLd);
-                    b0 = s4[0], b1 = s4[1], b2 = s4[2], b3 = s4[3];
+          for (int e = 0; e < 2; ++e) {
+            const float4* s4 = reinterpret_cast<const float4*>(rb_row - (j * 8 + 2 * t + e) * kRelRbLd);
+            const float4 b0 = s4[0], b1 = s4[1], b2 = s4[2], b3 = s4[3];
+            const float rb = rel_bias_dot16(rq0, rq1, rq2, rq3, b0, b1, b2, b3);
+            float& v = s[j][2 * half + e];
+            v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+            mx = fmaxf(mx, v);
+          }
+      } else if (full_plain) {
+#pragma unroll
+        for (int j = 0; j < ST; ++j)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            float& v = s[j][2 * half + e];
+            v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
+            mx = fmaxf(mx, v);
+          }
+      } else {
+#pragma unroll
+        for (int j = 0; j < ST; ++j)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            const int key = k0 + j * 8 + 2 * t + e;
+            float& v = s[j][2 * half + e];
+            if (row < rows && key >= row_first && key <= qpos && key < kwin) {
+              float rb = 0.f;
+              if (use_rel) {
+                const int dist = qpos - key;
+                if (dist >= 0 && dist < rel_extent) {
+                  const float* br = rel_bias + size_t(dist) * d_rel;
+                  if (rb_aligned16) {
+                    float4 b0, b1, b2, b3;
+                    if (stage_rb) {
+                      const float4* s4 = reinterpret_cast<const float4*>(RBs + (dist - d_lo) * kRelRbLd);
+                      b0 = s4[0], b1 = s4[1], b2 = s4[2], b3 = s4[3];
+                    } else {
+                      b0 = __ldg(reinterpret_cast<const float4*>(br));
+                      b1 = __ldg(reinterpret_cast<const float4*>(br + 4));
+                      b2 = __ldg(reinterpret_cast<const float4*>(br + 8));
+                      b3 = __ldg(reinterpret_cast<const float4*>(br + 12));
+                    }
+                    rb = __fmaf_rn(rq0.x, b0.x, __fmaf_rn(rq0.y, b0.y, __fmaf_rn(rq0.z, b0.z, __fmul_rn(rq0.w, b0.w))));
+                    rb = __fmaf_rn(rq1.x, b1.x,
+                                   __fmaf_rn(rq1.y, b1.y, __fmaf_rn(rq1.z, b1.z, __fmaf_rn(rq1.w, b1.w, rb))));
+                    rb = __fmaf_rn(rq2.x, b2.x,
+                                   __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
+                    rb = __fmaf_rn(rq3.x, b3.x,
+                                   __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
                   } else {
-                    b0 = __ldg(reinterpret_cast<const float4*>(br));
-                    b1 = __ldg(reinterpret_cast<const float4*>(br + 4));
-                    b2 = __ldg(reinterpret_cast<const float4*>(br + 8));
-                    b3 = __ldg(reinterpret_cast<const float4*>(br + 12));
+                    for (int dm = 0; dm < d_rel; ++dm) rb = __fmaf_rn(rq_ptr[dm], __ldg(br + dm), rb);
                   }
-                  rb = __fmaf_rn(rq0.x, b0.x, __fmaf_rn(rq0.y, b0.y, __fmaf_rn(rq0.z, b0.z, __fmul_rn(rq0.w, b0.w))));
-                  rb = __fmaf_rn(rq1.x, b1.x, __fmaf_rn(rq1.y, b1.y, __fmaf_rn(rq1.z, b1.z, __fmaf_rn(rq1.w, b1.w, rb))));
-                  rb = __fmaf_rn(rq2.x, b2.x, __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
-                  rb = __fmaf_rn(rq3.x, b3.x, __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
-                } else {
-                  for (int dm = 0; dm < d_rel; ++dm) rb = __fmaf_rn(rq_ptr[dm], __ldg(br + dm), rb);
                 }
               }
+              v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+            } else {
+              v = -INFINITY;
             }
-            v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
-          } else {
-            v = -INFINITY;
+            mx = fmaxf(mx, v);
           }
-          mx = fmaxf(mx, v);
-        }
+      }
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
       const float mnew = fmaxf(m[half], mx);
@@ -2604,7 +2660,6 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   if (d_rel > 64) return false;
   const bool rb_stage = opts(L).attn_rb_stage && d_rel == 16;
   const bool kv_prefetch = FP8 && opts(L).attn_kv_prefetch;
-  const size_t smem = rel_flash_smem<HD>(d_rel, rb_stage);
   static const bool ready = set_dynamic_smem(k_rel_flash_prefill<HD, FP8>, rel_flash_smem<HD>(64, true));
   (void)ready;
   const int k_lo = win.state ? win.k_lo : 0;
@@ -2613,9 +2668,35 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   const int last_win = win.state ? int(win.last) : 1;
   const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, false))
                                            : Out{nullptr, nullptr, nullptr};
-  k_rel_flash_prefill<HD, FP8><<<dim3(nh, ceil_div(rows, 64)), 128, smem, L.st>>>(
-      q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
-      k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(rb_stage), int(kv_prefetch));
+  auto run = [&](auto kernel, int blocks_x, int threads, size_t smem) {
+    kernel<<<dim3(blocks_x, ceil_div(rows, 64)), threads, smem, L.st>>>(
+        q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
+        k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(rb_stage), int(kv_prefetch));
+  };
+  // Head dim 128 (Inkling-2: 24 query heads over 8): option attn_gqa_block, a block takes a key/value head's three
+  // query heads, 12 warps, where their shared memory fits; option attn_full_tiles, FT's instances.  Every row's bits
+  // are the one-head block's.
+  if constexpr (HD == 128) {
+    constexpr int kGqa = 3;
+    constexpr size_t kGqaSmem = rel_flash_smem<HD>(16, true, kGqa);  // up to d_rel 16 with the staged bias: 87.4 KiB
+    const bool fits_gqa = kGqaSmem <= size_t(device_max_smem_optin());
+    static const bool ready_gqa = fits_gqa && set_dynamic_smem(k_rel_flash_prefill<HD, FP8, kGqa>, kGqaSmem);
+    static const bool ready_gqa_ft = fits_gqa && set_dynamic_smem(k_rel_flash_prefill<HD, FP8, kGqa, true>, kGqaSmem);
+    static const bool ready_ft = set_dynamic_smem(k_rel_flash_prefill<HD, FP8, 1, true>, rel_flash_smem<HD>(64, true));
+    const bool ft = opts(L).attn_full_tiles;
+    const size_t gqa_smem = rel_flash_smem<HD>(d_rel, rb_stage, kGqa);
+    if (opts(L).attn_gqa_block && (ft ? ready_gqa_ft : ready_gqa) && gqa_smem <= kGqaSmem && nkv > 0 &&
+        nh == kGqa * nkv) {
+      if (ft) run(k_rel_flash_prefill<HD, FP8, kGqa, true>, nkv, 128 * kGqa, gqa_smem);
+      else run(k_rel_flash_prefill<HD, FP8, kGqa>, nkv, 128 * kGqa, gqa_smem);
+      return true;
+    }
+    if (ft && ready_ft) {
+      run(k_rel_flash_prefill<HD, FP8, 1, true>, nh, 128, rel_flash_smem<HD>(d_rel, rb_stage));
+      return true;
+    }
+  }
+  run(k_rel_flash_prefill<HD, FP8>, nh, 128, rel_flash_smem<HD>(d_rel, rb_stage));
   return true;
 }
 
@@ -2916,6 +2997,117 @@ void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, floa
   throw std::invalid_argument("shortconv_res_mix_norm: unsupported norm and query count");
 }
 
+namespace {
+
+// Option attn_prep_warp (prompt passes; head dim 128, d_rel <= 128, no fused K/V ShortConv, no low-bit copy): a warp
+// per (row, head), four heads a block, lane l holding a head's values l, l + 32, l + 64 and l + 96, and no barrier.
+// Its sums are k_rel_attn_prep's block sums over 128 threads to the bit: each 32-value quarter by warp_sum's xor tree
+// (as each warp there), then the quarters as block_sum's second level adds them, (s0 + s2) + (s1 + s3) (its other
+// lanes add +0, and every sum here is of squares); maxima are exact in any order.
+__device__ __forceinline__ float prep_quarter_sum(const float (&x)[4]) {
+  float s[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) s[j] = warp_sum(x[j]);
+  return (s[0] + s[2]) + (s[1] + s[3]);
+}
+
+__global__ void __launch_bounds__(128)
+    k_rel_attn_prep_warp(const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk,
+                         const float* __restrict__ v_in, int ldv, const float* __restrict__ r_in, int ldr,
+                         const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
+                         float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd,
+                         int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
+                         float* __restrict__ r_out, KvRef kv, int pos_add) {
+  pdl_trigger();
+  const int lane = threadIdx.x & 31, hidx = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
+  if (hidx >= nh + nkv) return;
+  const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
+  const int pos = base + r;
+
+  if (hidx < nh) {
+    const int hh = hidx;
+    const float tau =
+        (!is_swa && log_floor > 0 && log_alpha > 0.f)
+            ? float(1.0 + double(log_alpha) * log(fmax(1.0, double(pos + 1) / double(log_floor))))
+            : 1.f;
+    float x[4], sq[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {  // Q: L2 clip with q_clip_w, then * tau
+      const int d = lane + 32 * j;
+      x[j] = d < hd ? q_in[size_t(r) * ldq + hh * hd + d] * q_clip_w[size_t(hh) * hd + d] : 0.f;
+      sq[j] = x[j] * x[j];
+    }
+    const float qfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(prep_quarter_sum(sq)) + 1e-6f))) * tau;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      if (lane + 32 * j < hd) q_out[(size_t(r) * nh + hh) * hd + lane + 32 * j] = x[j] * qfac;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {  // R: L2 clip with r_clip_w, then * tau
+      const int d = lane + 32 * j;
+      x[j] = d < d_rel ? r_in[size_t(r) * ldr + hh * d_rel + d] * r_clip_w[size_t(hh) * d_rel + d] : 0.f;
+      sq[j] = x[j] * x[j];
+    }
+    const float rfac = fminf(1.f, fmaxf(0.f, rel_clip / (sqrtf(prep_quarter_sum(sq)) + 1e-6f))) * tau;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      if (lane + 32 * j < d_rel) r_out[(size_t(r) * nh + hh) * d_rel + lane + 32 * j] = x[j] * rfac;
+    return;
+  }
+
+  // K and V of a key/value head: K L2 clip (no scale), V no-gamma RMSNorm, written to kv.slot_of(pos)
+  if (pos < 0) return;
+  const int kh = hidx - nh;
+  float kx[4], vx[4], ks[4], vs[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int d = lane + 32 * j;
+    kx[j] = d < hd ? k_in[size_t(r) * ldk + kh * hd + d] : 0.f;
+    vx[j] = d < hd ? v_in[size_t(r) * ldv + kh * hd + d] : 0.f;
+    ks[j] = kx[j] * kx[j];
+    vs[j] = vx[j] * vx[j];
+  }
+  const float kfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(prep_quarter_sum(ks)) + 1e-6f)));
+  const float vinv = rsqrtf(prep_quarter_sum(vs) / float(hd) + v_eps);
+  float ko[4], vo[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) ko[j] = kx[j] * kfac, vo[j] = vx[j] * vinv;
+  const int cell = kv.slot_of(pos);
+  const size_t at = (size_t(cell) * nkv + kh) * hd + lane;
+  if (kv.fp8()) {
+    float ka = 0.f, va = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      if (lane + 32 * j < hd) ka = fmaxf(ka, fabsf(ko[j])), va = fmaxf(va, fabsf(vo[j]));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, o));
+      va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, o));
+    }
+    const float ksc = ka / 448.f, vsc = va / 448.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (lane + 32 * j >= hd) continue;
+      static_cast<uint8_t*>(kv.k)[at + 32 * j] =
+          ksc > 0.f ? __nv_cvt_float_to_fp8(ko[j] / ksc, __NV_SATFINITE, __NV_E4M3) : 0;
+      static_cast<uint8_t*>(kv.v)[at + 32 * j] =
+          vsc > 0.f ? __nv_cvt_float_to_fp8(vo[j] / vsc, __NV_SATFINITE, __NV_E4M3) : 0;
+    }
+    if (lane == 0) {
+      kv.kscales(cell)[size_t(cell) * nkv + kh] = ksc;
+      kv.vscales(cell)[size_t(cell) * nkv + kh] = vsc;
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (lane + 32 * j >= hd) continue;
+      static_cast<kv16*>(kv.k)[at + 32 * j] = __float2half_rn(ko[j]);
+      static_cast<kv16*>(kv.v)[at + 32 * j] = __float2half_rn(vo[j]);
+    }
+  }
+}
+
+}  // namespace
+
 void shortconv_fold(const ShortConvLayer* layers, int n, size_t win_stride, size_t replay_stride, int in_sel,
                     int out_sel, int replay_sel, int channels, int conv, const DevParams* P, int rows,
                     const int* rows_dev, bool skip_if_noop, cudaStream_t st) {
@@ -2930,8 +3122,14 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
                    const float* r_in, int ldr, const float* q_clip_w, const float* r_clip_w, float qk_clip,
                    float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd, int d_rel,
                    int rows, const DevParams* P, int pos_sel, bool is_swa, float* q_out, float* r_out, KvRef kv,
-                   cudaStream_t st, int pos_add, int strata_base, const KvShortConv* kv_sc) {
+                   cudaStream_t st, int pos_add, int strata_base, const KvShortConv* kv_sc, bool warp_heads) {
   const int threads = std::max(32, ((std::max(hd, d_rel) + 31) / 32) * 32);
+  if (warp_heads && threads == 128 && !kv.kq && !(kv_sc && kv_sc->k_w && kv_sc->v_w)) {  // option attn_prep_warp
+    k_rel_attn_prep_warp<<<dim3(ceil_div(nh + nkv, 4), rows), 128, 0, st>>>(
+        q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor, log_alpha,
+        nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add);
+    return;
+  }
   const size_t smem = kv.kq ? size_t(2) * size_t(hd) * sizeof(float) : 0;
   const bool compact = kv.kq && hd == 256 && kv.bits == 3 && kv.words == 24;
   const bool has_sc = kv_sc && kv_sc->k_w && kv_sc->v_w;
