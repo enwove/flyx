@@ -431,7 +431,7 @@ refused is read again if it is sent again: only documents read are cached.
 
 | Method & Path | Behavior & Response Fields |
 |---|---|
-| `GET /health` | `{"status":"ok", "model": ID\|null, "queued": N, "loaded": bool, "load": state}` |
+| `GET /health` | `{"status":"ok", "model": ID\|null, "queued": N, "loaded": bool, "load": state}`; `503` with `"status":"error"` and `"error"` once the GPU's context failed (a sticky CUDA error: an illegal address, a launch failure, an unknown error), after which every request is refused (`503`, the same message) until flyx restarts |
 | `GET /v1/telemetry?recent=N` | Schema version 1 live metrics snapshot (`recent` default `20`, max `100`). See [docs/monitor.md](monitor.md). |
 | `GET /v1/requests?limit=N` | Last ≤ 50 finished requests (in-memory only; supports `ETag` / `If-None-Match` → 304). Fields: `enabled`, `requests[]` (`id`, `api`, `model`, `started_at`, `finished_at`, `stream`, `status`, `error`, `usage`, `ttft_ms`, `request`, `reasoning`, `content`, `tool_calls`, optional `timing`, `cancel_reason`, `client_hints`). Clips large request/reply strings (64 KiB cap; down to 1 KiB if body > 256 KiB); of a reply's tool calls the first 64 are kept, each argument string clipped at 64 KiB. |
 | `GET /v1/logs?after=SEQ&limit=N` | Last ≤ 2000 stderr lines (8 KiB/line, in-memory; default `limit=500`). Returns `enabled`, `lines[{seq, t, text}]`, `next`, `missed`. |

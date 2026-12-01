@@ -211,6 +211,16 @@ class Engine {
   bool device_stats(flyx_device_stats* out) const {
     return api_ && api_->device_stats && api_->device_stats(out) == 0;
   }
+  // Whether the device's context failed (the backend answers FLYX_ERR_DEVICE from then on, memory() among its
+  // calls): nothing more runs until the process restarts; *why the backend's message, which names the first error.
+  // Asked after a request failed, never on the way of one that runs.
+  bool device_failed(std::string* why) const {
+    flyx_memory_info info{};
+    if (!api_ || !bm_ || !api_->memory || api_->memory(bm_, &info) != FLYX_ERR_DEVICE) return false;
+    const char* message = api_->last_error ? api_->last_error() : nullptr;
+    *why = message && *message ? message : "the GPU's context failed: restart flyx";
+    return true;
+  }
   const interfaces::Model& model() const { return *model_; }
   // The drafters in use ("mtp+dflash2", "none"): the model's, but one whose rounds the backend runs at no width (DV on
   // a backend without its kernels: refused() says why).

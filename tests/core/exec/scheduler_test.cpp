@@ -871,6 +871,50 @@ void check_interrupted_prewarm(const char* model, EngineOptions eo, const Schedu
         "when another job takes the prewarm slot, the retry uses the freed title slot while the other job runs");
 }
 
+// A device whose context failed (FLYX_ERR_DEVICE): the backend answers it from every call from then on, memory()
+// among them.  The request it ends and every later one answer with the backend's message, as unavailable (503), and
+// the scheduler says so (device_failure, which /health reports); a request before it is untouched.
+std::atomic<bool> context_failed{false};
+constexpr const char* kContextFailed = "the GPU's CUDA context failed (test); restart flyx";
+void check_device_failure(const char* model, EngineOptions eo, const SchedulerOptions& so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  auto failing = *cpu;
+  failing.prefill = [](flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+    return context_failed ? FLYX_ERR_DEVICE : cpu->prefill(p, s, t, n, g);
+  };
+  failing.rewind = [](flyx_seq* s, int32_t pos, int32_t anchor) {
+    return context_failed ? FLYX_ERR_DEVICE : cpu->rewind(s, pos, anchor);
+  };
+  failing.memory = [](flyx_bmodel* m, flyx_memory_info* out) {
+    return context_failed ? FLYX_ERR_DEVICE : cpu->memory(m, out);
+  };
+  failing.last_error = [] { return context_failed ? kContextFailed : cpu->last_error(); };
+  flyx_test_delegate(&failing);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  Scheduler sched(model, eo, so);
+  if (!sched.ok(&err)) return check(false, err);
+  auto before = send(sched, raw(sched, "before", "Write a short line.", 8));
+  before->wait();
+  check(before->done && sched.device_failure().empty(), "a request before the failure runs " + before->error);
+  context_failed = true;
+  auto ended = send(sched, raw(sched, "ended", "Write another line.", 8));
+  ended->wait();
+  check(!ended->done && ended->unavailable && ended->error == kContextFailed,
+        "the request the failed context ends answers unavailable with the backend's message (" + ended->error + ")");
+  check(sched.device_failure() == kContextFailed, "the scheduler reports the failed context (" +
+                                                      sched.device_failure() + ")");
+  Request later = raw(sched, "later", "And one more.", 8);
+  int status = 0;
+  const auto job = sched.submit(later, &err, &status);
+  check(!job && status == 503 && err == kContextFailed,
+        "a later request is refused at once, 503, with the same message (" + std::to_string(status) + ": " + err + ")");
+  context_failed = false;
+}
+
 // A DV file's rounds in requests that run at once: every round DV's warm-up (EngineOptions::cycle),
 // so that the sessions' rounds of several sessions are all warm-ups (launch_batch: plain decoding's rows together,
 // the canvas pass a sequence at a time); a cycle of its warm-up, its trees and plain decoding (the trees alone, the
@@ -1006,6 +1050,10 @@ int main(int argc, char** argv) {
   if (mode == "session-keys") {
     check_session_keys(argv[1], eo, so);
     return flyx::test::finish("scheduler session keys");
+  }
+  if (mode == "device-failure") {
+    check_device_failure(argv[1], eo, so);
+    return flyx::test::finish("scheduler device failure");
   }
   if (mode == "raw-clients") so.max_sessions = 1;
   if (mode == "interrupted-prewarm" || mode == "reassigned-prewarm" || mode == "repeated-prewarm") {

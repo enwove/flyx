@@ -177,6 +177,13 @@ class Scheduler {
     return max_sessions_;
   }
   int queued() const;
+  // Empty while the device works.  Once a failed request found the device's context failed (Engine::device_failed),
+  // the message that request, every later one and /health answer with (503): nothing runs until flyx restarts.  Any
+  // thread.
+  std::string device_failure() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return device_failure_;
+  }
   // Ends every request, queued and running (each at its next round), and refuses new ones (503): the server is about
   // to serve another model, and this one's memory is wanted back.  Any thread.
   void close();
@@ -243,6 +250,7 @@ class Scheduler {
   std::vector<const flyx_gen_params*> batch_gens_;
   bool admit_due_ = false;   // the queue or the sessions in use changed since admit() last looked
   bool closed_ = false;      // close(): no new requests
+  std::string device_failure_;  // device_failure(): refuses every request from then on
   double admitted_at_ = 0;
   bool stop_ = false;
   double last_active_ = 0;

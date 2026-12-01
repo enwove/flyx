@@ -320,9 +320,13 @@ bool dashboard_file(const std::string& dir, const std::string& path, std::string
 void add_base_routes(httplib::Server& http, ModelHost& models, const std::string& dashboard_dir) {
   http.Get("/health", [&models](const httplib::Request&, httplib::Response& res) {
     const ModelHost::Served m = models.served();
-    send_json(res, 200, {{"status", "ok"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
-                         {"queued", m.sched ? m.sched->queued() : 0}, {"loaded", m.sched && m.sched->is_loaded()},
-                         {"load", models.status().value("state", "none")}});
+    // A device whose context failed serves nothing more (Scheduler::device_failure): unhealthy until flyx restarts.
+    const std::string failure = m.sched ? m.sched->device_failure() : std::string();
+    ojson body{{"status", failure.empty() ? "ok" : "error"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
+               {"queued", m.sched ? m.sched->queued() : 0}, {"loaded", m.sched && m.sched->is_loaded()},
+               {"load", models.status().value("state", "none")}};
+    if (!failure.empty()) body["error"] = failure;
+    send_json(res, failure.empty() ? 200 : 503, body);
   });
   // no-cache: the browser asks again each time, so a new build (or a file edited under --dashboard-dir) is what loads.
   auto file = [dashboard_dir](const std::string& path, httplib::Response& res) {

@@ -1261,8 +1261,15 @@ typedef struct {
 
 /* All functions return 0 on success unless stated otherwise; on failure
  * last_error() describes what happened.  FLYX_ERR_OOM (-2, ABI 48) signals
- * device memory exhaustion (open, lower, seq_new, seq_new_in, seq_size). */
+ * device memory exhaustion (open, lower, seq_new, seq_new_in, seq_size).
+ * FLYX_ERR_DEVICE (-3) signals that the device's context failed (CUDA's
+ * "sticky" errors: an illegal address, a launch failure, an unknown error):
+ * the call that found it and every later one that touches the device return
+ * it, memory() among them, so an engine can ask after any failure; only a new
+ * process serves again.  A backend that never returns it is still conforming
+ * (an engine treats it as any other error). */
 #define FLYX_ERR_OOM (-2)
+#define FLYX_ERR_DEVICE (-3)
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;

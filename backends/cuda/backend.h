@@ -61,6 +61,18 @@ void* device_malloc(size_t bytes);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);
+// A call that threw: FLYX_ERR_OOM for device memory, FLYX_ERR_DEVICE where the device's context failed (told by the
+// device, not the message: past the error it still fails to synchronize twice over, the second time with any error
+// the context does not keep cleared first), else -1; `what` before the exception's message.  The probe runs only
+// here, on a call that already failed: a call that succeeds waits for nothing more.  The failed context is latched
+// for the process (device_lost), its first error kept for every later message.
+int fail_exception(const std::exception& e, const std::string& what = {});
+// Whether the device's context failed earlier in this process (fail_exception); fail_device_lost() records the
+// message naming its first error and returns FLYX_ERR_DEVICE.
+bool device_lost();
+int fail_device_lost();
+// Testing: what fail_exception's probe answers (1 failed, 0 working), as if the device had said so; -1 the device's own.
+void device_lost_for_test(int answer);
 // fail() for a call given no sequence (a session whose seq_new failed or was never made): an error, not a crash.
 int no_sequence(const char* call);
 

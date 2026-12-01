@@ -248,6 +248,35 @@ void pieces_and_alias() {
   require(!counted || held_now() <= before + int64_t(2 * kMiB), "expert pages released after cross-layer exchange");
 }
 
+// A sticky error (a kernel's illegal address): fail_exception tells it by the device, not by its message, latches it
+// for the process, and from then on every call that touches the device answers FLYX_ERR_DEVICE naming the first
+// error, memory() among them; an error the context does not keep (a refused allocation) does neither.  The context
+// stays broken: the last check of a run of its own (cuda_loader_test sticky).
+int sticky_main() {
+  CK(cudaSetDevice(0));
+  void* huge = nullptr;
+  require(cudaMalloc(&huge, size_t(1) << 50) != cudaSuccess, "a refused allocation");
+  require(fail_exception(CudaError("cudaMalloc: out of memory"), "test: ") == -1 && !device_lost(),
+          "an error the context does not keep: -1, nothing latched");
+  uint8_t* src = nullptr;
+  CK(cudaMalloc(&src, 4096));
+  copy_page_bytes(reinterpret_cast<void*>(uintptr_t(0x1000)), src, 4096, nullptr);
+  const cudaError_t e = cudaDeviceSynchronize();
+  require(e != cudaSuccess, "a copy to an illegal address faults");
+  const int rc = fail_exception(CudaError(std::string("cudaStreamSynchronize: ") + cudaGetErrorString(e)), "test: ");
+  require(rc == FLYX_ERR_DEVICE && device_lost() && g_error.find("restart flyx") != std::string::npos &&
+              g_error.find("cudaStreamSynchronize") != std::string::npos,
+          "a sticky error: FLYX_ERR_DEVICE, latched, the message naming the first error and the restart");
+  const std::string first = g_error;
+  flyx_bmodel m;
+  flyx_memory_info info{};
+  require(memory(&m, &info) == FLYX_ERR_DEVICE && g_error == first, "memory() answers it, the same message");
+  require(fail_exception(std::runtime_error("a later failure"), "test: ") == FLYX_ERR_DEVICE && g_error == first,
+          "a later failure: the first error's message");
+  std::printf("cuda_loader_test sticky: %s\n", first.c_str());
+  return 0;
+}
+
 void residual_query_extent() {
   RelAttnBlock a;
   a.hidden = 2304;
@@ -1378,9 +1407,10 @@ cudaError_t test_cuda_malloc(void** ptr, size_t bytes) {
 }
 }  // namespace flyx::cuda
 
-int main() {
+int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
+    if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     expert_page_refusals();
     vision_estimates();
     companion_estimates();

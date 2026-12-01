@@ -15,11 +15,13 @@
 #include "backends/cuda/regions/layers.h"
 #include "core/interfaces/memory_policy.h"
 
+#include <atomic>
 #include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace flyx::cuda {
 
@@ -93,6 +95,61 @@ int fail(const std::string& m) {
 int fail_oom(const std::string& m) {
   g_error = m;
   return FLYX_ERR_OOM;
+}
+
+namespace {
+std::atomic<bool> g_device_lost{false};
+std::mutex g_device_lost_mu;
+std::string g_device_lost_why;  // under g_device_lost_mu: the message naming the first error
+std::atomic<int> g_device_lost_answer{-1};
+
+// Whether the device's context failed: a sticky error (cudaErrorIllegalAddress, cudaErrorLaunchFailure,
+// cudaErrorUnknown, ...) comes back from every call after it, so the device still fails to synchronize once an error
+// the context does not keep (cleared by cudaGetLastError) is gone.  *why: the device's error.
+bool context_failed(std::string* why) {
+  if (const int answer = g_device_lost_answer.load(std::memory_order_relaxed); answer >= 0) {
+    *why = "the device's error (test)";
+    return answer == 1;
+  }
+  (void)cudaGetLastError();
+  if (cudaDeviceSynchronize() == cudaSuccess) return false;
+  (void)cudaGetLastError();
+  const cudaError_t again = cudaDeviceSynchronize();
+  if (again == cudaSuccess) return false;
+  *why = std::string(cudaGetErrorName(again)) + ": " + cudaGetErrorString(again);
+  return true;
+}
+}  // namespace
+
+bool device_lost() { return g_device_lost.load(std::memory_order_acquire); }
+
+int fail_device_lost() {
+  std::lock_guard<std::mutex> lock(g_device_lost_mu);
+  g_error = g_device_lost_why;
+  return FLYX_ERR_DEVICE;
+}
+
+int fail_exception(const std::exception& e, const std::string& what) {
+  if (dynamic_cast<const OutOfDeviceMemory*>(&e)) return fail_oom(what + e.what());
+  if (device_lost()) return fail_device_lost();
+  std::string device;
+  if (!context_failed(&device)) return fail(what + e.what());
+  {
+    std::lock_guard<std::mutex> lock(g_device_lost_mu);
+    if (g_device_lost_why.empty())
+      g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
+                          "); every later call on the GPU fails the same way: restart flyx";
+  }
+  g_device_lost.store(true, std::memory_order_release);
+  return fail_device_lost();
+}
+
+void device_lost_for_test(int answer) {
+  g_device_lost_answer.store(answer, std::memory_order_relaxed);
+  if (answer >= 0) return;
+  std::lock_guard<std::mutex> lock(g_device_lost_mu);
+  g_device_lost_why.clear();
+  g_device_lost.store(false, std::memory_order_release);
 }
 
 int no_sequence(const char* call) {
@@ -753,6 +810,7 @@ int probe(flyx_device_info* out) {
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   if (!out) return fail("missing model output");
   *out = nullptr;
+  if (device_lost()) return fail_device_lost();
   if (!desc || desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
@@ -959,7 +1017,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
                        : "Use a smaller quantization.");
     return fail_oom(std::string(head) + " " + advice);
   } catch (const std::exception& e) {
-    return fail(std::string("uploading weights: ") + e.what());
+    return fail_exception(e, "uploading weights: ");
   }
   if (m->verbose) {
     std::fprintf(stderr, "flyx-cuda: weights %.2f GB on the GPU", m->bytes / 1e9);

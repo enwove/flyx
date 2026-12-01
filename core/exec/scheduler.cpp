@@ -415,6 +415,11 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
       *status = 503;
       return nullptr;
     }
+    if (!device_failure_.empty()) {
+      *err = device_failure_;
+      *status = 503;
+      return nullptr;
+    }
     if (static_cast<int>(queue_.size()) >= opt_.queue_limit) {
       *err = "server busy: " + std::to_string(queue_.size()) + " requests waiting";
       *status = 503;
@@ -560,10 +565,12 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     std::shared_ptr<Job> job = queue_[i];
     const bool cancelled = job->cancelled_.load();
     const double waited_ms = os::now_ms() - job->queued_at_;
-    if (cancelled || waited_ms > opt_.queue_timeout_ms) {
+    const bool device_failed = !device_failure_.empty();
+    if (cancelled || device_failed || waited_ms > opt_.queue_timeout_ms) {
       // A time limit says what the job waited for (it waited without a thread turning: loop()).
       const std::string reason = job->closed_.load() ? "the server is changing models"
                                  : cancelled         ? "cancelled"
+                                 : device_failed     ? device_failure_
                                  : job->waits_for_.empty()
                                      ? "timed out waiting in the queue"
                                      : "timed out waiting in the queue for " + job->waits_for_;
@@ -606,6 +613,21 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
 }
 
 void Scheduler::failed(Running& r, JobEvent ev) {
+  // A device whose context failed fails this request and every later one the same way: say so, once, and refuse the
+  // rest (submit, admit) rather than let each fail on its own.
+  std::string why;
+  if (engine_ && engine_->device_failed(&why)) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (device_failure_.empty()) {
+        device_failure_ = why;
+        admit_due_ = true;
+        log::error("flyx: %s", why.c_str());
+      }
+    }
+    ev.text = why;
+    ev.unavailable = true;
+  }
   r.rec.finished_at = os::unix_seconds();
   r.rec.ttft_ms = r.job->ttft_ms_;
   r.rec.status = "error";

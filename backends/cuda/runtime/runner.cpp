@@ -36,12 +36,11 @@ void copy_ring(flyx_seq* s, bool drain = true) { copy_ring(s, s->st, drain); }
 
 template <class Fn>
 int guarded(Fn&& fn) {
+  if (device_lost()) return fail_device_lost();  // its context failed: nothing more runs on the device
   try {
     return fn();
-  } catch (const OutOfDeviceMemory& e) {
-    return fail_oom(e.what());
   } catch (const std::exception& e) {
-    return fail(e.what());
+    return fail_exception(e);
   }
 }
 
