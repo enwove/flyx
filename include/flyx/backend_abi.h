@@ -1129,6 +1129,10 @@ typedef struct {
    * run faster (ABI 54).  The engine gives them back rather than put K/V of the context it was asked for in host
    * memory, where without them that context's K/V fits on the device.  0: none. */
   uint64_t speed;
+  /* ABI 62: of `workspace`, what narrower prefill passes keep on the device: the shared prefill buffers' memory a
+   * session's own use maps (CUDA: the strata pools over the prefill slab).  A narrower width gives back the workspace
+   * past max(its own, this).  0: all of it. */
+  uint64_t workspace_kept;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;

@@ -515,6 +515,9 @@ class Engine {
   // pass's cost beside its rows' (the request plans' price of a pass, plan_seed_link).
   double calib_pass_ms_ = 0;
   int calib_pass_rows_ = 0;
+  // Of the workspace, what narrower prefill passes keep on the device (memory()'s workspace_kept: the shared buffers'
+  // memory a session's strata pool maps), read at each request plan's estimate and move.
+  mutable uint64_t ws_kept_ = 0;
   // The plans lowered and their rounds timed (build_and_calibrate_plans), again after each step of what the backend
   // keeps only to run faster (a second copy of the head: the same output, slower; e.g. an 8 GB card beside a desktop)
   // is given back, where lowering finds no room for the prefill buffers; the time over every pass in lower_ms_ and

@@ -34,6 +34,7 @@
 #include "core/exec/request.h"
 #include "core/grammar/grammar.h"
 #include "core/os/os.h"
+#include "core/plan/plans.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
 #include "nlohmann/json.hpp"
@@ -1786,6 +1787,29 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     check(api->host_copy_rate && api->host_copy_rate(e->bmodel(), &rate) == 0 && rate > 1e6 && rate < 1e9 &&
               api->host_copy_rate(e->bmodel(), &again) == 0 && again == rate,
           "host_copy_rate: " + std::to_string(rate / 1e6) + " GB/s");
+  }
+  {  // The shared prefill buffers resize at their own addresses (VMM): a wider plan widens them, and once it is gone a
+     // narrower plan's lowering gives the device its memory back (a new narrower slab beside an old one a session's
+     // pool kept took new room); no session's pool maps them here, so nothing is kept; the tokens stay the same.
+    const int rows = e->prefill_chunk(), wider = std::min(4096, rows * 4);
+    flyx_memory_info at{}, wide{}, back{};
+    api->memory(e->bmodel(), &at);
+    flyx_plan* w = nullptr;
+    const bool widened = plan::lower_prefill(api, e->bmodel(), e->model(), wider, &w) == 0;
+    api->memory(e->bmodel(), &wide);
+    if (w) api->plan_free(w);
+    flyx_plan* n = nullptr;
+    const bool narrowed = plan::lower_prefill(api, e->bmodel(), e->model(), rows, &n) == 0;
+    api->memory(e->bmodel(), &back);
+    if (n) api->plan_free(n);
+    const uint64_t taken = wide.workspace - std::min(wide.workspace, at.workspace);
+    check(widened && narrowed && taken > 0 && back.workspace == at.workspace && back.workspace_kept == 0 &&
+              back.free + taken / 2 >= at.free && wide.free + taken / 2 <= at.free,
+          "prefill buffers " + std::to_string(rows) + " -> " + std::to_string(wider) + " -> " + std::to_string(rows) +
+              " rows in place: " + std::to_string(at.workspace >> 20) + " -> " + std::to_string(wide.workspace >> 20) +
+              " -> " + std::to_string(back.workspace >> 20) + " MiB, the device's free " + std::to_string(at.free >> 20) +
+              " -> " + std::to_string(wide.free >> 20) + " -> " + std::to_string(back.free >> 20) + " MiB");
+    check(fresh_gen(*e, prompt, 12) == want, "after the buffers widened and narrowed again: full residency's tokens");
   }
   for (int n : {2, 8, 4}) {
     flyx_memory_info before{}, after{};

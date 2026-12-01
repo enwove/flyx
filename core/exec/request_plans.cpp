@@ -177,7 +177,9 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   // The room the session would have: what the ledger has free, its own lease, and what the split and the prefill
   // passes' shared buffers give back or take.
   uint64_t room = ledger_.budget() ? ledger_.available() + (own_held ? session.size.device : 0) : UINT64_MAX / 2;
-  const uint64_t ws_now = budget_.workspace.bytes(), ws = rows == prefill_chunk_ ? ws_now : workspace_at(rows);
+  // Narrower passes give back the workspace past what they take and what a session's own use keeps (ws_kept_).
+  const uint64_t ws_now = budget_.workspace.bytes(),
+                 ws = rows == prefill_chunk_ ? ws_now : std::max(workspace_at(rows), std::min(ws_now, ws_kept_));
   const int64_t grows = int64_t(w->first) - int64_t(now->first) + (int64_t(ws) - int64_t(ws_now)) +
                         (w->first > now->first ? int64_t(dyn_.overshoot) : 0);
   if (grows > 0) {
@@ -196,12 +198,9 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   flyx_seq_layout l{};
   flyx_seq_size sz{};
   if (keep) {
-    // Where it is, its bill as it is: its sequence kept, so no wider passes than it holds, and narrower ones only
-    // where their buffers go.  A session with copies, on the GPU or in host memory, can map the prefill slab under
-    // them and keep its pages: narrower buffers then need new room, and where the device had none the backend was
-    // left without any (NVFP4 at --ctx 1048576, 4,096-row passes to 2,048 with the copies on the GPU).
+    // Where it is, its bill as it is: its sequence kept, so no wider passes than it holds; narrower ones give back
+    // what a session's strata pool does not keep of the buffers (ws above).
     if (room < session.size.device || host < session.size.host) return false;
-    if (rows < prefill_chunk_ && session.size.copies > 0) return false;
     l = session.layout;
     sz = session.size;
   } else if (!plan::place_in_room(api_, bm_, dyn_.tiers, budget_, room, host, &l, &sz, session.layout.max_ctx,
@@ -254,6 +253,7 @@ bool Engine::plan_fits(const plan::SessionPlan& session, int experts, int rows) 
 Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::SessionPlan& session) const {
   PlanEstimate e;
   if (!dyn_.on) return e.why = dyn_.off_why, e;
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0) ws_kept_ = mi.workspace_kept;
   if (q.cpu_path) return e.why = "cold experts on the CPU: the split changes the tokens", e;
   if (q.drafter == PlanQuery::Drafter::kReleased)
     return e.why = "a released drafter's weights are not priced (the engine keeps its drafter)", e;
@@ -368,7 +368,7 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   // In place where the session's placement stays and its sequence holds the passes' rows, and narrower passes free
   // their buffers (a session with copies in host memory keeps the slab it overlays: plan_move would find no room).
   e.in_place = moves && best_point.device_positions == now.device_positions && best_point.hosted == now.hosted &&
-               best_rows <= seq_rows && (best_rows >= prefill_chunk_ || now.hosted == 0);
+               best_rows <= seq_rows;
   const uint64_t state = moves && !e.in_place ? 2 * uint64_t(span.reused) * shape.kv_bytes : 0;
   e.expert_pages = uint32_t(pages >> 21);
   e.state_bytes = state / 2;

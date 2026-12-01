@@ -521,15 +521,29 @@ inline double load_clock() {
 void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
 
 // Physical VMM pieces backing the model's prefill workspace, shared with sessions' strata copy pools.
-// Ref-counted so existing sessions keep valid mappings if a wider plan grows the slab.
+// Ref-counted so existing sessions keep valid mappings if a wider plan grows the slab past its addresses.  At one range
+// of addresses reserved for wider ones (prefill_vmm_resize): handles back [0, bytes) of it; kept, the pieces after
+// them a narrowing unmapped that a pool still maps (the device keeps them while it does), mapped again first when it
+// widens; holders, the pieces each pool maps from the start (hold, unhold).
 struct VmmSlab {
-  std::vector<unsigned long long> handles;
+  std::vector<unsigned long long> handles, kept;
   size_t gran = 0, bytes = 0;
+  std::mutex mu;
+  std::multiset<size_t> holders;
+  void hold(size_t pieces);
+  void unhold(size_t pieces);
+  size_t held();  // the most pieces a pool maps
   ~VmmSlab();  // runtime/tiers.cpp
 };
 
-void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes);
+// reserve: the addresses to reserve for the slab and the wider ones it may become (at least `bytes`).
+void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve = 0);
 void prefill_vmm_free(flyx_bmodel* m);
+// The slab made `bytes` (rounded to pieces) at its own addresses: narrower, the pieces past it unmapped and released
+// but those a pool still maps (kept); wider, kept pieces mapped again and new ones made, those zeroed.  false where it
+// cannot (no slab, or past its reserved addresses: the caller makes a new one); throws as allocations do where wider
+// pieces find no room, the slab then as it was.  *fresh: the first byte of the pieces made new (bytes where none).
+bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh);
 
 // Device memory as one address range mapped from pieces of kPieceBytes (the last one shorter), so Windows places it
 // as it does allocations that small (kPiecesFloor); freed with the object.  alias: one piece of the granularity
@@ -674,7 +688,8 @@ struct flyx_bmodel : ModelAllocations {
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
   unsigned long long prefill_va = 0;
-  size_t prefill_va_bytes = 0;
+  size_t prefill_va_bytes = 0;     // mapped at prefill_va (prefill_slab's bytes)
+  size_t prefill_va_reserved = 0;  // the addresses reserved there: prefill_vmm_resize widens within them
   void* prefill_zero_ptr = nullptr;     // scratch counter header re-zeroed after a strata session borrowed the slab
   size_t prefill_zero_bytes = 0;
   flyx_seq* prefill_owner = nullptr;    // session whose strata pool currently occupies prefill_slab (under prefill_mu)
