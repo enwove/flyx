@@ -1053,6 +1053,7 @@ hub::ProgressFn make_progress_logger(const char* prefix, double interval_ms, hub
 
 bool fetch_named(std::string* model, EngineOptions* eo, std::string* err) {
   auto progress = make_progress_logger("flyx", 2000);
+  const bool had_user_drafters = !eo->drafter_files.empty();
   Fetched f;
   if (!fetch_model(*model, eo->drafter_files, wants_mtp(*eo), progress, nullptr, &f, err, eo->mmproj_file, eo->vision,
                    wants_dspark(*eo, eo->drafter_files), eo->lora_file, {}, eo->shards))
@@ -1064,6 +1065,7 @@ bool fetch_named(std::string* model, EngineOptions* eo, std::string* err) {
   for (const std::string& n : f.notes) std::fprintf(stderr, "flyx: %s\n", n.c_str());
   *model = f.model;
   eo->drafter_files = f.drafters;
+  eo->drafter_files_auto = !had_user_drafters && !f.drafters.empty();
   eo->mmproj_file = f.mmproj;
   if (f.lora != eo->lora_file) std::fprintf(stderr, "flyx: %s is %s\n", eo->lora_file.c_str(), f.lora.c_str());
   eo->lora_file = f.lora;

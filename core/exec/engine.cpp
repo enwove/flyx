@@ -283,6 +283,37 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
   return s;
 }
 
+// Three short diverse prompts (prose, code, technical Q&A) for offload drafter acceptance calibration so acceptance
+// is not measured on a single prompt genre.
+std::vector<std::vector<int32_t>> make_calibration_prompts(const Tokenizer& tok) {
+  static constexpr const char* kTexts[3] = {
+      "The quick brown fox jumps over the lazy dog. In the beginning was the word, and "
+      "the word was with the engine, and the engine was fast. When the evening "
+      "came, the travellers",
+      "def binary_search(items, target):\n"
+      "    lo, hi = 0, len(items) - 1\n"
+      "    while lo <= hi:\n"
+      "        mid = (lo + hi) // 2\n"
+      "        if items[mid] == target:\n"
+      "            return mid\n",
+      "Question: Why does caching reduce memory bandwidth pressure in a processor?\n"
+      "Answer: Because frequently accessed data stays close to the execution units, avoiding",
+  };
+  std::vector<std::vector<int32_t>> prompts;
+  prompts.reserve(3);
+  const int vocab = std::max(1, tok.n_tokens());
+  for (int p = 0; p < 3; ++p) {
+    std::vector<int32_t> ids = tok.encode(kTexts[p]);
+    if (ids.size() > 64) ids.erase(ids.begin(), ids.end() - 64);
+    if (ids.size() < 4) {
+      ids.clear();
+      for (int k = 0; k < 16; ++k) ids.push_back((1 + p * 7 + k) % vocab);
+    }
+    prompts.push_back(std::move(ids));
+  }
+  return prompts;
+}
+
 std::mutex& builtin_backends_mu() {
   static std::mutex mu;
   return mu;
@@ -496,6 +527,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     if (d != refused) drafter_ += (drafter_.empty() ? "" : "+") + std::string(model_->drafter_name(d));
   if (drafter_.empty()) drafter_ = "none";
   round_ms_.assign(plans_.widths.size(), 1.0);
+  round_ms_se_.assign(plans_.widths.size(), 0.0);
   round_timed_.assign(plans_.widths.size(), false);
   round_ms_per_token_.assign(plans_.widths.size(), 0.0);
   round_tokens_.resize(plans_.widths.size());
@@ -541,8 +573,13 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     bool restarting = false;
     for (size_t i = 0; i < plans_.widths.size(); ++i)
       restarting = restarting || (plans_.drafters[i] >= 0 && plans_.widths[i] == 0);
-    std::vector<spec::TimedGroup> groups = {
-        {&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1, &round_timed_}};
+    // When offloading weights with a drafter under elastic loading, time 3 independent repetitions and keep the median
+    // + sample SE so offload drafter policy uses a noise-derived hysteresis margin instead of a single noisy draw.
+    const bool offload_multi =
+        offloading_weights_ && model_->drafters() > 0 && opt_.elastic_load && opt_.width < 0 && opt_.cycle.empty();
+    const int reps = offload_multi ? std::max(restarting ? 2 : 1, 3) : (restarting ? 2 : 1);
+    std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &round_ms_, reps, &round_timed_,
+                                             offload_multi ? &round_ms_se_ : nullptr, 3}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
     if (const int rc = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose,
                                          plain_round(), scratch_keep_, &scratch_short_, &calib_times_))
@@ -1560,11 +1597,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // A drafter the caller named explicitly is never skipped: a load that cannot keep it
   // fails, as one without elastic loading does.  auto and all leave the drafters to the load.
   interfaces::DrafterMode asked_drafter = interfaces::DrafterMode::kAuto;
+  const bool user_drafter_file = opt_.drafter.empty() && !opt_.drafter_files.empty() && !opt_.drafter_files_auto;
   // Not once the file's recommended drafters all failed to load and the load went on without one.
-  bool drafter_named = interfaces::parse_drafter_mode(opt_.drafter, &asked_drafter) &&
-                             asked_drafter != interfaces::DrafterMode::kAuto &&
-                             asked_drafter != interfaces::DrafterMode::kAll &&
-                             asked_drafter != interfaces::DrafterMode::kNone;
+  bool drafter_named = (interfaces::parse_drafter_mode(opt_.drafter, &asked_drafter) &&
+                        asked_drafter != interfaces::DrafterMode::kAuto &&
+                        asked_drafter != interfaces::DrafterMode::kAll &&
+                        asked_drafter != interfaces::DrafterMode::kNone) ||
+                       user_drafter_file;
 
   // What a split's load takes beside its weights, by the load estimate: the session at the context (its buffers follow
   // the passes' rows) and the shared prefill buffers the backend sizes on the model's shapes
@@ -2530,6 +2569,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
 
   int asked_ctx = 0;
+  std::vector<std::string> offload_drafter_checked;
+  std::vector<std::string> offload_slow_drafters;
   for (;;) {
     if (!fast_fail_err.empty()) {
       if (!settled && advance()) {
@@ -2569,6 +2610,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // non-offloading servers keep their original default full_context_sessions.
     bool wide_prefill = false;
     bool fully_resident = false;
+    offloading_weights_ = false;
     uint64_t open_pinned = 0, open_pageable = 0, open_est_weights = 0;
     {
       flyx_load_estimate est{};
@@ -2578,6 +2620,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         open_pinned = est.offload_pinned_bytes;
         open_pageable = est.offload_pageable_bytes;
         open_est_weights = est.weights_bytes;
+        offloading_weights_ =
+            (resident_experts >= 0 && est.experts_per_layer > 0 && resident_experts < est.experts_per_layer) ||
+            (resident_layers >= 0 && est.dense_layers > 0 && resident_layers < est.dense_layers);
         if (!opt_.prefill_chunk && (!prefill_cap_ || retry_wide_rows > prefill_cap_) && probe != Probe::plain) {
           const bool mapped = resident_experts >= 0 && resident_experts < est.experts_per_layer &&
                               est.offload_pinned_bytes && !est.cpu_experts;
@@ -3119,6 +3164,303 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 opt_.drafter.c_str());
       if (advance()) continue;
     }
+    // Evaluate whether the active drafter actually beats plain decoding while offloading weights.
+    // On tight VRAM where experts or dense layers are offloaded, speculative verification reads more cold
+    // weights per round and the drafter's own VRAM displaces resident target weights.
+    if (ok && !probe_split && opt_.elastic_load && opt_.width < 0 && opt_.cycle.empty() && model_->drafters() > 0 &&
+        api_->estimate_load &&
+        std::find(offload_drafter_checked.begin(), offload_drafter_checked.end(), drafter_) ==
+            offload_drafter_checked.end()) {
+      flyx_load_estimate cur_est{};
+      uint64_t free_now = 0, total_now = 0;
+      query_vram(&free_now, &total_now);
+      const uint64_t eval_free = attempt_free ? attempt_free : free_now;
+      const uint64_t eval_total = attempt_total ? attempt_total : total_now;
+      if (query_estimate(eval_free, eval_total, &cur_est)) {
+        const bool off_exp =
+            resident_experts >= 0 && cur_est.experts_per_layer > 0 && resident_experts < cur_est.experts_per_layer;
+        const bool off_lay =
+            resident_layers >= 0 && cur_est.dense_layers > 0 && resident_layers < cur_est.dense_layers;
+        const size_t plain_idx = plain_round();
+        if ((off_exp || off_lay) && plain_idx < round_ms_.size() && round_timed_[plain_idx] &&
+            round_ms_[plain_idx] > 0.0) {
+          offload_drafter_checked.push_back(drafter_);
+          const double plain_ms = round_ms_[plain_idx];
+          // Estimate plain decoding latency after reclaiming the drafter's VRAM footprint.
+          // Compare both sides symmetrically without one-sided session_extra or joint-fit headroom so the
+          // reclaimed budget reflects only the drafter's actual VRAM footprint.
+          double plain_ms_est = plain_ms;
+          {
+            interfaces::ModelOptions mo_plain = mo;
+            mo_plain.drafter = "none";
+            mo_plain.speculative = false;
+            std::string why;
+            if (auto plain_m = interfaces::open_model(file_, mo_plain, &why)) {
+              const auto eval_oo = make_open_options();
+              auto gpu_footprint = [&](const flyx_load_estimate& e, bool wide) -> uint64_t {
+                uint64_t rt = e.min_runtime_bytes;
+                if (e.session_bytes) {
+                  const int64_t gather = wide ? int64_t(FLYX_MAX_ROWS) * int64_t(e.gather_row_bytes) : 0;
+                  const int64_t sess =
+                      std::max<int64_t>(
+                          0, int64_t(e.session_bytes) +
+                                 int64_t(prefill_chunk_ - 256) * int64_t(e.session_row_bytes)) +
+                      gather;
+                  rt = uint64_t(sess) + e.graph_room_bytes + e.prefill_fixed_bytes +
+                       uint64_t(std::max(prefill_chunk_, 0)) * e.prefill_row_bytes;
+                }
+                return e.weights_bytes + rt;
+              };
+              const bool cur_wide = opt_.speculative && (opt_.lookup || model_->drafters() > 0);
+              const bool plain_wide = opt_.speculative && opt_.lookup;
+              const uint64_t target_fp = gpu_footprint(cur_est, cur_wide);
+
+              int plain_exp = resident_experts;
+              int plain_lay = resident_layers;
+              flyx_load_estimate plain_cur{};
+              if (api_->estimate_load(&plain_m->desc(), &eval_oo, eval_free, eval_total, &plain_cur) == 0) {
+                flyx_load_estimate plain_after_exp = plain_cur;
+                if (off_exp && fit_experts && !cur_est.cpu_experts) {
+                  int lo = resident_experts, hi = cur_est.experts_per_layer;
+                  while (lo <= hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    auto opts = eval_oo;
+                    opts.gpu_experts_plus_one = flyx_encode_cap(mid);
+                    flyx_load_estimate e{};
+                    if (api_->estimate_load(&plain_m->desc(), &opts, eval_free, eval_total, &e) == 0 &&
+                        gpu_footprint(e, plain_wide) <= target_fp) {
+                      plain_exp = mid;
+                      plain_after_exp = e;
+                      lo = mid + 1;
+                    } else {
+                      hi = mid - 1;
+                    }
+                  }
+                }
+                flyx_load_estimate plain_best = plain_after_exp;
+                if (off_lay && fit_layers) {
+                  int lo = resident_layers, hi = cur_est.dense_layers;
+                  while (lo <= hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    auto opts = eval_oo;
+                    if (plain_exp >= 0) opts.gpu_experts_plus_one = flyx_encode_cap(plain_exp);
+                    opts.gpu_layers_plus_one = flyx_encode_cap(mid);
+                    flyx_load_estimate e{};
+                    if (api_->estimate_load(&plain_m->desc(), &opts, eval_free, eval_total, &e) == 0 &&
+                        gpu_footprint(e, plain_wide) <= target_fp) {
+                      plain_lay = mid;
+                      plain_best = e;
+                      lo = mid + 1;
+                    } else {
+                      hi = mid - 1;
+                    }
+                  }
+                }
+                if (plain_exp > resident_experts || plain_lay > resident_layers) {
+                  double mapped_rate = 0.0;
+                  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0)
+                    mapped_rate = mi.mapped_read_bytes_per_ms;
+                  if (mapped_rate <= 0.0 || plain_lay > resident_layers) measure_link_rate();
+                  const double dma_rate =
+                      link_bytes_per_ms_ > 0.0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
+                  if (mapped_rate <= 0.0) mapped_rate = dma_rate;
+                  double saved_ms = 0.0;
+                  if (plain_exp > resident_experts) {
+                    const plan::JointShape shape =
+                        joint_shape(*plain_m, cur_est, attempt_tiers.method, attempt_tiers.method_arg);
+                    double exp_saved_bytes = 0.0;
+                    if (shape.moe_visits > 0 && shape.experts > 0 && shape.expert_bytes > 0) {
+                      exp_saved_bytes = double(shape.moe_visits) * double(plain_exp - resident_experts) *
+                                        (double(shape.topk) / double(shape.experts)) * double(shape.expert_bytes);
+                    } else if (plain_cur.offload_pinned_bytes > plain_after_exp.offload_pinned_bytes) {
+                      exp_saved_bytes =
+                          double(plain_cur.offload_pinned_bytes - plain_after_exp.offload_pinned_bytes);
+                    }
+                    saved_ms += exp_saved_bytes / mapped_rate;
+                  }
+                  if (plain_lay > resident_layers &&
+                      plain_after_exp.offload_pageable_bytes > plain_best.offload_pageable_bytes) {
+                    saved_ms +=
+                        double(plain_after_exp.offload_pageable_bytes - plain_best.offload_pageable_bytes) / dma_rate;
+                  }
+                  plain_ms_est = std::max(0.0, plain_ms - saved_ms);
+                }
+              }
+            }
+          }
+
+          spec::OffloadAcceptStats accept_stats;
+          const auto prompts = make_calibration_prompts(tok_);
+          if (spec::measure_drafter_acceptance(api_, bm_, plans_.prefill, prefill_chunk_, prompts, plans_,
+                                               model_->drafters(), scratch_keep_, &accept_stats)) {
+            const spec::OffloadDrafterEval ev = spec::evaluate_offload_drafter(
+                plans_.widths, plans_.drafters, plans_.drafter_trees, round_trunks_, round_ms_, round_ms_se_,
+                round_timed_, plain_idx, plain_ms_est, model_->drafters(), accept_stats);
+            const bool user_named_drafter =
+                (!recommended && drafter_named) || (!opt_.drafter_files.empty() && !opt_.drafter_files_auto);
+            double best_ms_tok = std::numeric_limits<double>::infinity();
+            for (double v : ev.best_ms_per_tok_per_drafter)
+              if (std::isfinite(v) && v < best_ms_tok) best_ms_tok = v;
+            if (ev.drafters_beating_reclaimed == 0) {
+              char rate_buf[160];
+              if (plain_ms_est + 1e-6 < plain_ms) {
+                std::snprintf(rate_buf, sizeof(rate_buf),
+                              "best %.1f ms/tok vs plain %.1f ms/tok (est. %.1f ms/tok without drafter)", best_ms_tok,
+                              plain_ms, plain_ms_est);
+              } else {
+                std::snprintf(rate_buf, sizeof(rate_buf), "best %.1f ms/tok vs plain %.1f ms/tok", best_ms_tok,
+                              plain_ms);
+              }
+              if (user_named_drafter) {
+                log::warn("flyx: drafter %s is slower than plain decoding while offloading weights (%s); "
+                          "keeping it as requested (pass --drafter none for faster decoding)",
+                          drafter_.c_str(), rate_buf);
+              } else if (!settled && (next_drafter < later_drafters.size() || !drafted.empty())) {
+                const std::string prev = drafter_;
+                offload_slow_drafters.push_back(prev);
+                log::info("flyx: drafter %s is slower than plain decoding while offloading weights (%s); "
+                          "trying next recommended drafter",
+                          prev.c_str(), rate_buf);
+                tear_down();
+                if (advance()) continue;
+                std::vector<LoadAdjustment> kept = load_adjustments_;
+                std::erase_if(kept, [](const LoadAdjustment& a) { return a.kind == "draft_weights"; });
+                if (draft_with("none", req_dw, kept)) {
+                  drafter_named = false;
+                  settled = true;
+                  upsert_adj("drafter", prev, "none",
+                             "Speculative drafter (" + prev + ") disabled while offloading weights (" + rate_buf +
+                                 ")");
+                  on_drafter_changed();
+                  restart_fit();
+                  continue;
+                }
+              } else {
+                const std::string prev = drafter_;
+                log::info("flyx: disabling drafter %s while offloading weights (%s)", prev.c_str(), rate_buf);
+                tear_down();
+                std::vector<LoadAdjustment> kept = load_adjustments_;
+                std::erase_if(kept, [](const LoadAdjustment& a) { return a.kind == "draft_weights"; });
+                if (draft_with("none", req_dw, kept)) {
+                  drafter_named = false;
+                  settled = true;
+                  upsert_adj("drafter", prev, "none",
+                             "Speculative drafter (" + prev + ") disabled while offloading weights (" + rate_buf +
+                                 ")");
+                  on_drafter_changed();
+                  restart_fit();
+                  continue;
+                }
+              }
+            } else if (ev.dropped_any) {
+              // Keep only rounds not proven slower than plain decoding at the current split; free dropped plans
+              // and update adaptive plans and drafter_ to match the surviving rounds.
+              std::vector<int> kept_widths, kept_drafters, kept_trunks;
+              std::vector<bool> kept_trees, kept_timed;
+              std::vector<flyx_plan*> kept_rounds;
+              std::vector<double> kept_ms, kept_se, kept_ms_per_tok;
+              for (size_t i = 0; i < plans_.rounds.size(); ++i) {
+                if (ev.keep_round[i]) {
+                  kept_widths.push_back(plans_.widths[i]);
+                  kept_drafters.push_back(plans_.drafters[i]);
+                  kept_trees.push_back(plans_.drafter_trees[i]);
+                  kept_rounds.push_back(plans_.rounds[i]);
+                  kept_ms.push_back(round_ms_[i]);
+                  kept_se.push_back(i < round_ms_se_.size() ? round_ms_se_[i] : 0.0);
+                  kept_timed.push_back(round_timed_[i]);
+                  kept_ms_per_tok.push_back(round_ms_per_token_[i]);
+                  kept_trunks.push_back(round_trunks_[i]);
+                } else if (plans_.rounds[i]) {
+                  api_->plan_free(plans_.rounds[i]);
+                }
+              }
+              plans_.widths = std::move(kept_widths);
+              plans_.drafters = std::move(kept_drafters);
+              plans_.drafter_trees = std::move(kept_trees);
+              plans_.rounds = std::move(kept_rounds);
+              round_ms_ = std::move(kept_ms);
+              round_ms_se_ = std::move(kept_se);
+              round_timed_ = std::move(kept_timed);
+              round_ms_per_token_ = std::move(kept_ms_per_tok);
+              round_trunks_ = std::move(kept_trunks);
+              round_tokens_.resize(plans_.widths.size());
+
+              // Update per-drafter adaptive plans so no pruned width remains reachable through adaptive execution.
+              for (int d = 0; d < model_->drafters(); ++d) {
+                const size_t ud = size_t(d);
+                if (ud >= plans_.adaptive.size() || !plans_.adaptive[ud]) continue;
+                std::vector<int> filtered;
+                if (ud < plans_.adaptive_checkpoints.size()) {
+                  for (int cp : plans_.adaptive_checkpoints[ud]) {
+                    bool found = false;
+                    for (size_t i = 0; i < plans_.widths.size(); ++i)
+                      if (plans_.drafters[i] == d && !plans_.drafter_trees[i] && plans_.widths[i] == cp) {
+                        found = true;
+                        break;
+                      }
+                    if (found) filtered.push_back(cp);
+                  }
+                }
+                if (ud < plans_.adaptive_checkpoints.size() && filtered == plans_.adaptive_checkpoints[ud]) continue;
+                api_->plan_free(plans_.adaptive[ud]);
+                plans_.adaptive[ud] = nullptr;
+                if (ud < plans_.adaptive_checkpoints.size()) plans_.adaptive_checkpoints[ud].clear();
+                if (filtered.size() >= 2 && filtered.size() <= FLYX_MAX_STOP_BUCKETS) {
+                  auto rnd = model_->round_program(filtered.back(), d, false);
+                  flyx_program rp{FLYX_PHASE_ROUND,
+                                  filtered.back(),
+                                  filtered.back() + 1,
+                                  static_cast<int32_t>(rnd.size()),
+                                  rnd.data(),
+                                  static_cast<int32_t>(filtered.size()),
+                                  filtered.data(),
+                                  model_->draft_steps_cheap(d) ? 1 : 0};
+                  flyx_plan* plan = nullptr;
+                  if (api_->lower(bm_, &rp, &plan) == 0 && plan) {
+                    plans_.adaptive[ud] = plan;
+                    if (ud < plans_.adaptive_checkpoints.size()) plans_.adaptive_checkpoints[ud] = std::move(filtered);
+                  }
+                }
+              }
+
+              costs_chosen_ = plans_.widths.size() > 1 || !plans_.given.empty();
+              std::vector<int> narrower(plans_.widths.size(), -1);
+              for (size_t i = 0; i < plans_.widths.size(); ++i) {
+                const int d = plans_.drafters[i];
+                if (d < 0 || plans_.drafter_trees[i]) continue;
+                for (size_t j = 0; j < plans_.widths.size(); ++j)
+                  if (plans_.drafters[j] == d && !plans_.drafter_trees[j] && plans_.widths[j] < plans_.widths[i] &&
+                      (narrower[i] < 0 || plans_.widths[j] > plans_.widths[size_t(narrower[i])]))
+                    narrower[i] = int(j);
+              }
+              round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
+
+              const std::string prev_drafter = drafter_;
+              drafter_.clear();
+              for (int d = 0; d < model_->drafters(); ++d) {
+                if (ev.widest_kept_per_drafter[size_t(d)] > 0)
+                  drafter_ += (drafter_.empty() ? "" : "+") + std::string(model_->drafter_name(d));
+              }
+              if (drafter_.empty()) drafter_ = "none";
+              if (drafter_ != prev_drafter) {
+                log::info("flyx: pruned slow offloaded drafter(s): %s -> %s", prev_drafter.c_str(), drafter_.c_str());
+                upsert_adj("drafter", prev_drafter, drafter_,
+                           "Dropped offloaded drafter(s) slower than plain decoding; keeping " + drafter_);
+              } else {
+                std::string caps;
+                for (int d = 0; d < model_->drafters(); ++d) {
+                  if (ev.widest_kept_per_drafter[size_t(d)] > 0)
+                    caps += (caps.empty() ? "" : ", ") + std::string(model_->drafter_name(d)) + " <= " +
+                            std::to_string(ev.widest_kept_per_drafter[size_t(d)]);
+                }
+                log::info("flyx: capped offloaded draft widths to rounds faster than plain decoding (%s)",
+                          caps.c_str());
+              }
+            }
+          }
+        }
+      }
+    }
     if (ok && !settled) {
       int longest = 0;
       for (const Drafted& d : drafted) longest = std::max(longest, d.ctx);
@@ -3141,6 +3483,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       for (const Drafted& d : drafted)
         if (d.drafter != opt_.drafter)
           others += (others.empty() ? "" : ", ") + d.drafter + " " + std::to_string(d.ctx);
+      for (const std::string& slow : offload_slow_drafters)
+        if (slow != opt_.drafter)
+          others += (others.empty() ? "" : ", ") + slow + " slower while offloading";
       upsert_adj("drafter", first_drafter, opt_.drafter,
                  "Drafter " + opt_.drafter + " for the longest context (" + std::to_string(opt_.max_ctx) +
                      " tokens; " + (others.empty() ? first_drafter + " does not load" : others) +

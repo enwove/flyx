@@ -2,6 +2,7 @@
 #include "core/speculation/calibrate.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 #include "core/os/log.h"
@@ -17,12 +18,12 @@ namespace {
 // prefilled again where the backend's checkpoint lies before the prompt's end or it keeps none.
 class Scratch {
  public:
-  // Room past the prompt: the rounds a calibration runs (four, of up to FLYX_MAX_WIDE_ROWS tokens each) and a round's.
+  // Room past the prompt: the rounds a calibration runs (up to several rounds of FLYX_MAX_WIDE_ROWS tokens each).
   static constexpr int kRoom = 512;
   Scratch(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
-          const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by)
-      : api_(api), prefill_(prefill), chunk_(std::max(1, chunk)), prompt_(prompt) {
-    const int32_t ctx = static_cast<int32_t>(prompt.size()) + kRoom;
+          const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by, size_t max_prompt_len = 0)
+      : api_(api), prefill_(prefill), chunk_(std::max(1, chunk)), prompt_(&prompt) {
+    const int32_t ctx = static_cast<int32_t>(std::max(prompt.size(), max_prompt_len)) + kRoom;
     if ((rc_ = api_->seq_new(bm, ctx, &seq_)) != 0) {
       seq_ = nullptr;
       // Refused for want of memory: what it asked (seq_new's layout: every position on the device, read exactly) and
@@ -55,17 +56,21 @@ class Scratch {
   flyx_seq* seq() const { return seq_; }
   // The status of the last call that failed (0: none, or a call whose failure gave no status).
   int rc() const { return rc_; }
+  void set_prompt(const std::vector<int32_t>& prompt) {
+    prompt_ = &prompt;
+    anchor_ = -1;
+  }
 
   // The sequence at the prompt's end with nothing in flight; false on an error.
   bool start(const flyx_gen_params& g) {
-    const int n = static_cast<int>(prompt_.size());
+    const int n = static_cast<int>(prompt_->size());
     if (!seq_) return false;
     if (anchor_ >= 0) return api_->restore(seq_, kSlot, anchor_) == n;
     flyx_round_result r{};
     if (api_->rewind(seq_, 0, 0) < 0) return false;
     for (int at = 0; at < n; at += chunk_) {  // in passes of the prefill plan's rows, the last choosing the anchor
       const int len = std::min(chunk_, n - at);
-      if ((rc_ = api_->prefill(prefill_, seq_, prompt_.data() + at, len, at + len == n ? &g : nullptr)) != 0)
+      if ((rc_ = api_->prefill(prefill_, seq_, prompt_->data() + at, len, at + len == n ? &g : nullptr)) != 0)
         return false;
     }
     if ((rc_ = api_->read(seq_, &r)) != 0) return false;
@@ -77,7 +82,7 @@ class Scratch {
   // checkpoint's snapshot saved to pieces of the backend's host memory, allocated then, and loaded into the sequence
   // again; timed (wall clock).  false where the backend keeps no checkpoint at the prompt's end or a call failed.
   bool timed_state(ScratchTimes* out) {
-    const int n = static_cast<int>(prompt_.size());
+    const int n = static_cast<int>(prompt_->size());
     if (!seq_ || anchor_ < 0 || !api_->snapshot_bytes || !api_->snapshot_save || !api_->snapshot_load ||
         api_->restore(seq_, kSlot, anchor_) != n)
       return false;
@@ -106,7 +111,7 @@ class Scratch {
   const flyx_backend_api* api_;
   flyx_plan* prefill_;
   int chunk_;
-  const std::vector<int32_t>& prompt_;
+  const std::vector<int32_t>* prompt_;
   flyx_seq* seq_ = nullptr;
   int32_t anchor_ = -1;  // the token the prompt's prefill chose, once its state is checkpointed
   int rc_ = 0;
@@ -121,6 +126,7 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
   for (const TimedGroup& grp : groups) {
     grp.out->assign(grp.rounds->size(), 1.0);
     if (grp.timed) grp.timed->assign(grp.rounds->size(), false);
+    if (grp.se) grp.se->assign(grp.rounds->size(), 0.0);
   }
   Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by);
   flyx_seq* seq = scratch.seq();
@@ -178,12 +184,15 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
           break;
         }
       }
-      // One round untimed (its graph captured, its kernels' modules loaded), then three timed: the device takes the
-      // same time for the same work, to well under the 2 ms one more draft row costs the 27B.  The group's repeats,
-      // the fastest kept.
-      const int warm = 1, timed = 3;
+      // One round untimed (its graph captured, its kernels' modules loaded), then `timed` timed rounds per repetition.
+      // When grp.se is requested, keep the median across repetitions (resistant to scheduling outliers) and compute
+      // the sample standard error; otherwise keep the fastest repetition as before.
+      const int warm = 1, timed = std::max(1, grp.timed_rounds);
+      const int reps = std::max(1, grp.repeats);
       double best = 0;
-      for (int rep = 0; ok && rep < std::max(1, grp.repeats); ++rep) {
+      std::vector<double> rep_samples;
+      if (grp.se) rep_samples.reserve(static_cast<size_t>(reps));
+      for (int rep = 0; ok && rep < reps; ++rep) {
         ok = start();
         double t0 = 0;
         int in_flight = 0;
@@ -207,10 +216,31 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
           if (ok) --in_flight;
         }
         const double t = (os::now_ms() - t0) / timed;
-        if (ok && (rep == 0 || t < best)) best = t;
+        if (ok) {
+          if (rep == 0 || t < best) best = t;
+          if (grp.se) rep_samples.push_back(t);
+        }
       }
       if (ok) {
-        ms[i] = best;
+        if (grp.se && !rep_samples.empty()) {
+          std::vector<double> sorted = rep_samples;
+          std::sort(sorted.begin(), sorted.end());
+          const size_t n = sorted.size();
+          ms[i] = (n & 1u) ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+          if (n >= 2) {
+            double mean = 0.0;
+            for (double v : rep_samples) mean += v;
+            mean /= double(n);
+            double ss = 0.0;
+            for (double v : rep_samples) {
+              const double d = v - mean;
+              ss += d * d;
+            }
+            (*grp.se)[i] = std::sqrt(ss / (double(n - 1) * double(n)));
+          }
+        } else {
+          ms[i] = best;
+        }
         if (grp.timed) (*grp.timed)[i] = true;
       } else {
         if (verbose) log::warn("flyx: calibrating %s failed: %s", labels[i].c_str(), api->last_error());
@@ -260,6 +290,272 @@ int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
   }
   if (times && !scratch.timed_state(times)) *times = {};
   return 0;
+}
+
+int tree_depth(const int32_t* parents, int n_drafts) {
+  int best = 0;
+  for (int i = 0; i < n_drafts; ++i) {
+    int depth = 1;
+    int p = parents[i];
+    for (int hops = 0; p >= 0 && p < i && hops < n_drafts; ++hops) {
+      ++depth;
+      p = parents[p];
+    }
+    if (depth > best) best = depth;
+  }
+  return best;
+}
+
+bool measure_drafter_acceptance(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
+                                const std::vector<std::vector<int32_t>>& prompts, const plan::Plans& plans,
+                                int n_drafters, uint64_t keep_free, OffloadAcceptStats* out,
+                                int chain_rounds_per_prompt, int tree_rounds_per_prompt) {
+  *out = {};
+  if (n_drafters <= 0 || prompts.empty() || plans.rounds.empty()) return false;
+  out->chain_accepted.assign(static_cast<size_t>(n_drafters), 0);
+  out->chain_trials.assign(static_cast<size_t>(n_drafters), 0);
+  out->round_tok_sum.assign(plans.rounds.size(), 0.0);
+  out->round_tok_sq_sum.assign(plans.rounds.size(), 0.0);
+  out->round_samples.assign(plans.rounds.size(), 0);
+  out->tree_depth.assign(plans.rounds.size(), 0);
+
+  // Pick one representative chain plan per drafter (widest <= 4, else narrowest chain) and note warm-up rounds.
+  std::vector<size_t> chain_probe(static_cast<size_t>(n_drafters), plans.rounds.size());
+  std::vector<size_t> warmup_plan(static_cast<size_t>(n_drafters), plans.rounds.size());
+  std::vector<size_t> tree_plans;
+  for (size_t i = 0; i < plans.rounds.size(); ++i) {
+    const int d = plans.drafters[i];
+    if (d < 0 || d >= n_drafters) continue;
+    const int w = plans.widths[i];
+    if (w == 0) {
+      warmup_plan[static_cast<size_t>(d)] = i;
+      continue;
+    }
+    if (plans.drafter_trees[i]) {
+      tree_plans.push_back(i);
+      continue;
+    }
+    size_t& cur = chain_probe[static_cast<size_t>(d)];
+    if (cur == plans.rounds.size()) {
+      cur = i;
+    } else {
+      const int cw = plans.widths[cur];
+      // Prefer the widest chain width <= 4 (more Bernoulli trials per round without excessive cold-expert overhead);
+      // if all available chain widths exceed 4, pick the narrowest.
+      const bool cur_ok = cw <= 4, cand_ok = w <= 4;
+      if ((cand_ok && (!cur_ok || w > cw)) || (!cand_ok && !cur_ok && w < cw)) cur = i;
+    }
+  }
+
+  size_t max_prompt = 0;
+  size_t first_nonempty = prompts.size();
+  for (size_t p = 0; p < prompts.size(); ++p) {
+    if (!prompts[p].empty()) {
+      if (first_nonempty == prompts.size()) first_nonempty = p;
+      max_prompt = std::max(max_prompt, prompts[p].size());
+    }
+  }
+  if (first_nonempty == prompts.size()) return false;
+
+  Scratch scratch(api, bm, prefill, chunk, prompts[first_nonempty], keep_free, nullptr, max_prompt);
+  flyx_seq* seq = scratch.seq();
+  if (!seq) return false;
+
+  flyx_gen_params g{};
+  g.limit = 0;
+  flyx_round_result r{};
+  int prompts_run = 0;
+
+  for (size_t p = first_nonempty; p < prompts.size(); ++p) {
+    if (prompts[p].empty()) continue;
+    scratch.set_prompt(prompts[p]);
+    if (!scratch.start(g)) continue;
+    ++prompts_run;
+
+    // Chain probes: one per active drafter.
+    for (int d = 0; d < n_drafters; ++d) {
+      const size_t idx = chain_probe[static_cast<size_t>(d)];
+      if (idx >= plans.rounds.size()) continue;
+      if (!scratch.start(g)) break;
+      const size_t wu = warmup_plan[static_cast<size_t>(d)];
+      if (wu < plans.rounds.size()) {
+        if (api->launch(plans.rounds[wu], seq, &g) != 0 || api->read(seq, &r) != 0) continue;
+      }
+      for (int step = 0; step < std::max(1, chain_rounds_per_prompt); ++step) {
+        if (api->launch(plans.rounds[idx], seq, &g) != 0 || api->read(seq, &r) != 0) break;
+        const int w = r.n_drafts > 0 ? int(r.n_drafts) : plans.widths[idx];
+        const int acc = std::clamp(int(r.n_accepted), 0, w);
+        out->chain_accepted[static_cast<size_t>(d)] += acc;
+        out->chain_trials[static_cast<size_t>(d)] += acc + (acc < w ? 1 : 0);
+        if (r.stopped) break;
+      }
+    }
+
+    // Tree plans: empirically measure tokens/round and tree depth directly on each tree plan.
+    for (const size_t idx : tree_plans) {
+      const int d = plans.drafters[idx];
+      if (!scratch.start(g)) break;
+      const size_t wu = warmup_plan[static_cast<size_t>(d)];
+      if (wu < plans.rounds.size()) {
+        if (api->launch(plans.rounds[wu], seq, &g) != 0 || api->read(seq, &r) != 0) continue;
+      }
+      for (int step = 0; step < std::max(1, tree_rounds_per_prompt); ++step) {
+        if (api->launch(plans.rounds[idx], seq, &g) != 0 || api->read(seq, &r) != 0) break;
+        const double tok = double(std::max(1, int(r.n_tokens)));
+        out->round_tok_sum[idx] += tok;
+        out->round_tok_sq_sum[idx] += tok * tok;
+        out->round_samples[idx] += 1;
+        if (r.n_drafts > 0)
+          out->tree_depth[idx] = std::max(out->tree_depth[idx], tree_depth(r.parents, int(r.n_drafts)));
+        if (r.stopped) break;
+      }
+    }
+  }
+  return prompts_run > 0;
+}
+
+OffloadDrafterEval evaluate_offload_drafter(const std::vector<int>& widths, const std::vector<int>& drafters,
+                                            const std::vector<bool>& drafter_trees,
+                                            const std::vector<int>& round_trunks, const std::vector<double>& round_ms,
+                                            const std::vector<double>& round_se, const std::vector<bool>& round_timed,
+                                            size_t plain_idx, double plain_ms_est, int n_drafters,
+                                            const OffloadAcceptStats& stats) {
+  OffloadDrafterEval ev;
+  const size_t n = widths.size();
+  ev.keep_round.assign(n, true);
+  ev.beats_reclaimed.assign(n, false);
+  const int nd = std::max(0, n_drafters);
+  ev.widest_kept_per_drafter.assign(static_cast<size_t>(nd), 0);
+  ev.best_ms_per_tok_per_drafter.assign(static_cast<size_t>(nd), 0.0);
+  ev.best_se_per_drafter.assign(static_cast<size_t>(nd), 0.0);
+
+  if (plain_idx >= n || !round_timed[plain_idx] || round_ms[plain_idx] <= 0.0) {
+    for (size_t i = 0; i < n; ++i) {
+      if (drafters[i] >= 0 && drafters[i] < nd && widths[i] > 0) {
+        ev.beats_reclaimed[i] = true;
+        ev.widest_kept_per_drafter[static_cast<size_t>(drafters[i])] =
+            std::max(ev.widest_kept_per_drafter[static_cast<size_t>(drafters[i])], widths[i]);
+      }
+    }
+    for (int d = 0; d < nd; ++d)
+      if (ev.widest_kept_per_drafter[static_cast<size_t>(d)] > 0) {
+        ++ev.drafters_beating_reclaimed;
+        ++ev.drafters_kept;
+      }
+    return ev;
+  }
+
+  const double plain_ms = round_ms[plain_idx];
+  const double se_plain = (plain_idx < round_se.size() && round_se[plain_idx] > 0.0) ? round_se[plain_idx] : 0.0;
+  std::vector<bool> drafter_beats_reclaimed(static_cast<size_t>(nd), false);
+
+  auto geom_tokens = [](int depth, int64_t accepted, int64_t trials, double* out_e, double* out_se) {
+    const double p = std::clamp(double(accepted) / double(trials), 0.0, 1.0);
+    double e = 1.0, p_pow = 1.0, de_dp = 0.0;
+    for (int k = 1; k <= depth; ++k) {
+      de_dp += double(k) * p_pow;
+      p_pow *= p;
+      e += p_pow;
+    }
+    // Jeffreys-smoothed binomial variance keeps a realistic SE even at boundary p=0 or p=1.
+    const double nf = double(trials);
+    const double var_p =
+        ((double(accepted) + 0.5) * (double(trials - accepted) + 0.5)) / ((nf + 1.0) * (nf + 1.0) * (nf + 2.0));
+    *out_e = e;
+    *out_se = de_dp * std::sqrt(std::max(0.0, var_p));
+  };
+
+  for (size_t i = 0; i < n; ++i) {
+    const int d = drafters[i];
+    const int w = widths[i];
+    if (d < 0 || d >= nd || w <= 0) continue;
+
+    // Untimed or invalid timing: cannot prove slower, keep conservatively.
+    if (!round_timed[i] || round_ms[i] <= 0.0) {
+      ev.beats_reclaimed[i] = true;
+      drafter_beats_reclaimed[static_cast<size_t>(d)] = true;
+      ev.widest_kept_per_drafter[static_cast<size_t>(d)] =
+          std::max(ev.widest_kept_per_drafter[static_cast<size_t>(d)], w);
+      continue;
+    }
+
+    double exp_tok = 0.0, se_tok = 0.0;
+    bool have_tok = false;
+    const bool is_tree = i < drafter_trees.size() && drafter_trees[i];
+    if (is_tree) {
+      if (i < stats.round_samples.size() && stats.round_samples[i] >= 2) {
+        const int m = stats.round_samples[i];
+        exp_tok = std::max(1.0, stats.round_tok_sum[i] / double(m));
+        const double var = std::max(0.0, (stats.round_tok_sq_sum[i] - double(m) * exp_tok * exp_tok) / double(m - 1));
+        se_tok = std::sqrt(var / double(m));
+        have_tok = true;
+      } else {
+        // Fallback when tree plan was not directly sampled: use trunk length or observed tree depth (never node count w).
+        const int trunk = (i < round_trunks.size() && round_trunks[i] > 0) ? round_trunks[i] : 0;
+        const int depth = trunk > 0 ? trunk : (i < stats.tree_depth.size() ? stats.tree_depth[i] : 0);
+        if (depth > 0 && static_cast<size_t>(d) < stats.chain_trials.size() &&
+            stats.chain_trials[static_cast<size_t>(d)] > 0) {
+          geom_tokens(depth, stats.chain_accepted[static_cast<size_t>(d)], stats.chain_trials[static_cast<size_t>(d)],
+                      &exp_tok, &se_tok);
+          have_tok = true;
+        }
+      }
+    } else if (static_cast<size_t>(d) < stats.chain_trials.size() && stats.chain_trials[static_cast<size_t>(d)] > 0) {
+      geom_tokens(w, stats.chain_accepted[static_cast<size_t>(d)], stats.chain_trials[static_cast<size_t>(d)], &exp_tok,
+                  &se_tok);
+      have_tok = true;
+    }
+
+    if (!have_tok || exp_tok <= 0.0) {
+      ev.beats_reclaimed[i] = true;
+      drafter_beats_reclaimed[static_cast<size_t>(d)] = true;
+      ev.widest_kept_per_drafter[static_cast<size_t>(d)] =
+          std::max(ev.widest_kept_per_drafter[static_cast<size_t>(d)], w);
+      continue;
+    }
+
+    const double ms_per_tok = round_ms[i] / exp_tok;
+    const double se_t = (i < round_se.size() && round_se[i] > 0.0) ? round_se[i] : 0.0;
+    const double sigma_draft = std::hypot(se_t / exp_tok, (round_ms[i] * se_tok) / (exp_tok * exp_tok));
+    const double sigma_delta = std::hypot(sigma_draft, se_plain);
+
+    auto& best_ms = ev.best_ms_per_tok_per_drafter[static_cast<size_t>(d)];
+    if (best_ms == 0.0 || ms_per_tok < best_ms) {
+      best_ms = ms_per_tok;
+      ev.best_se_per_drafter[static_cast<size_t>(d)] = sigma_delta;
+    }
+
+    const bool slower_than_reclaimed =
+        ms_per_tok > plain_ms_est + sigma_delta && (ms_per_tok - plain_ms_est) > 1e-6;
+    const bool slower_than_current = ms_per_tok > plain_ms + sigma_delta && (ms_per_tok - plain_ms) > 1e-6;
+
+    if (!slower_than_reclaimed) {
+      ev.beats_reclaimed[i] = true;
+      drafter_beats_reclaimed[static_cast<size_t>(d)] = true;
+    }
+    if (!slower_than_current) {
+      ev.widest_kept_per_drafter[static_cast<size_t>(d)] =
+          std::max(ev.widest_kept_per_drafter[static_cast<size_t>(d)], w);
+    } else {
+      ev.keep_round[i] = false;
+      ev.dropped_any = true;
+    }
+  }
+
+  // Drop warm-up (width 0) rounds belonging to a drafter that lost all its drafting rounds.
+  for (size_t i = 0; i < n; ++i) {
+    const int d = drafters[i];
+    if (d >= 0 && d < nd && widths[i] == 0 && ev.widest_kept_per_drafter[static_cast<size_t>(d)] == 0) {
+      ev.keep_round[i] = false;
+      ev.dropped_any = true;
+    }
+  }
+
+  for (int d = 0; d < nd; ++d) {
+    if (drafter_beats_reclaimed[static_cast<size_t>(d)]) ++ev.drafters_beating_reclaimed;
+    if (ev.widest_kept_per_drafter[static_cast<size_t>(d)] > 0) ++ev.drafters_kept;
+  }
+  return ev;
 }
 
 }  // namespace flyx::spec

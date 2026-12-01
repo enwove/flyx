@@ -775,7 +775,9 @@ bool ModelHost::work(const Want& w, std::string* err) {
   retire(std::move(old));
   std::string why;
   double load_s = 0;
-  auto sched = open(w.model, f, w.eo, &load_s, &why);
+  EngineOptions open_eo = w.eo;
+  open_eo.drafter_files_auto = w.drafters.empty() && !f.drafters.empty();
+  auto sched = open(w.model, f, open_eo, &load_s, &why);
   if (!sched) {
     std::fprintf(stderr, "flyx-server: %s did not load: none served\n", w.model.c_str());
     std::lock_guard<std::mutex> lock(mu_);

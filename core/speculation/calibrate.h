@@ -23,6 +23,11 @@ struct TimedGroup {
   // Where given: which rounds were timed (a round whose timing failed, or that the group's failure skipped, keeps
   // out's 1.0, a stand-in no device measured).
   std::vector<bool>* timed = nullptr;
+  // Where given: sample standard error (ms) across repetitions.  When non-null, `out` receives the median across
+  // repetitions instead of the minimum, avoiding downward selection bias on noisy measurements.
+  std::vector<double>* se = nullptr;
+  // Timed rounds per repetition (default 3).
+  int timed_rounds = 3;
 };
 
 // Milliseconds per round for each group of rounds (named by `labels`, e.g. "mtp 3") on one shared scratch sequence
@@ -63,5 +68,58 @@ struct ScratchTimes {
   uint64_t state_bytes = 0;  // the prompt's state, a checkpoint's snapshot ...
   double state_ms = 0;       // ... to host memory and back (pieces allocated, saved, loaded): a relayout's state
 };
+
+// Maximum root-to-leaf draft depth of a tree encoded by `parents[0..n_drafts-1]` (-1 = anchor).
+int tree_depth(const int32_t* parents, int n_drafts);
+
+// Acceptance statistics gathered across multiple calibration prompts for offload drafter speed evaluation.
+struct OffloadAcceptStats {
+  // Per-drafter geometric chain counts (indexed by drafter d): right-censored at the probed chain width.
+  std::vector<int64_t> chain_accepted;
+  std::vector<int64_t> chain_trials;
+  // Per-round empirical tokens produced per round (indexed by round index i, populated for tree plans).
+  std::vector<double> round_tok_sum;
+  std::vector<double> round_tok_sq_sum;
+  std::vector<int> round_samples;
+  // Observed max root-to-leaf depth per round plan (from flyx_round_result::parents).
+  std::vector<int> tree_depth;
+};
+
+// Runs greedy calibration rounds across `prompts` on one scratch sequence (checking `keep_free`) to measure
+// per-drafter chain acceptance and per-tree-plan empirical tokens/round.  Returns false if the scratch sequence
+// cannot be created or no prompt could be prefilled.
+bool measure_drafter_acceptance(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
+                                const std::vector<std::vector<int32_t>>& prompts, const plan::Plans& plans,
+                                int n_drafters, uint64_t keep_free, OffloadAcceptStats* out,
+                                int chain_rounds_per_prompt = 5, int tree_rounds_per_prompt = 4);
+
+// Result of evaluating offloaded drafter rounds against plain decoding with propagated timing & acceptance SE.
+struct OffloadDrafterEval {
+  // True for plain decoding and every round not proven slower than plain decoding at the current split.
+  std::vector<bool> keep_round;
+  // True for drafted rounds not proven slower than plain decoding after reclaiming drafter VRAM (plain_ms_est).
+  std::vector<bool> beats_reclaimed;
+  // Widest kept width per drafter (0 when a drafter has no beneficial round left).
+  std::vector<int> widest_kept_per_drafter;
+  // Lowest measured ms/token and combined 1-sigma SE per drafter (for diagnostic logging).
+  std::vector<double> best_ms_per_tok_per_drafter;
+  std::vector<double> best_se_per_drafter;
+  int drafters_beating_reclaimed = 0;  // distinct drafters with >= 1 round beating plain_ms_est
+  int drafters_kept = 0;               // distinct drafters with >= 1 round kept at current split
+  bool dropped_any = false;            // true if any drafted round was pruned by keep_round
+};
+
+// Evaluates each drafter independently against plain decoding:
+// - Chain rounds use geometric expected tokens sum_{k=0..w} p^k with delta-method SE from per-drafter (A, N).
+// - Tree rounds use directly measured empirical tokens/round and SE when sampled, else geometric sum over the
+//   tree's trunk length (`round_trunks[i]`) or observed `tree_depth[i]` (never linear sum over node count `w`).
+// - A round is marked slower only when ms_per_tok exceeds the reference plain ms/tok by more than the combined
+//   1-sigma standard error propagated from round timing SE, plain timing SE, and acceptance SE.
+OffloadDrafterEval evaluate_offload_drafter(const std::vector<int>& widths, const std::vector<int>& drafters,
+                                            const std::vector<bool>& drafter_trees,
+                                            const std::vector<int>& round_trunks, const std::vector<double>& round_ms,
+                                            const std::vector<double>& round_se, const std::vector<bool>& round_timed,
+                                            size_t plain_idx, double plain_ms_est, int n_drafters,
+                                            const OffloadAcceptStats& stats);
 
 }  // namespace flyx::spec

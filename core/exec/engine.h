@@ -85,6 +85,9 @@ struct EngineOptions {
   // layer (unsloth ships Qwen3.8-27B's so: MTP/mtp-*.gguf), a block drafter's file (python/convert --draft
   // alone).  Empty: none.
   std::vector<std::string> drafter_files;
+  // True when `drafter_files` was auto-populated by Hub companion lookup rather than named by the caller via
+  // --drafter-file, so offload drafter policy may step it down automatically while preserving explicit --drafter-file.
+  bool drafter_files_auto = false;
   // More files of a GGUF model (--shard): one of its split's numbered files from another directory, or an extra shard,
   // such as llama.cpp's PLE-only GGUF beside a PLE-less one (convert_hf_to_gguf.py --ple-only / --no-ple), whose
   // table one file may serve to several quantizations of a model (ModelFile::open).  Empty: none.
@@ -593,7 +596,9 @@ class Engine {
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
   std::vector<LoadAdjustment> load_adjustments_;  // automatic VRAM adjustments applied during load()
   std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
+  std::vector<double> round_ms_se_;         // ... sample SE across timing repetitions (ms; 0 when single rep)
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
+  bool offloading_weights_ = false;         // current open offloads target experts or dense layers
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
