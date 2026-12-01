@@ -365,7 +365,7 @@ void set_drafts(flyx_seq* s, const flyx_gen_params* g) {
   if (given) {
     const int n = std::min(g->n_drafts, s->m->wide_rows - 1);
     std::memcpy(slot, g->drafts, sizeof(int) * size_t(n));
-    CK(cudaMemcpyAsync(s->oracle + g->drafts_at, slot, sizeof(int) * size_t(n), cudaMemcpyHostToDevice, s->st));
+    CK(cudaMemcpyAsync(s->oracle + g->drafts_at, slot, sizeof(int) * size_t(n), cudaMemcpyDefault, s->st));
     len = g->drafts_at + n;
   }
   slot[FLYX_MAX_WIDE_ROWS] = len;
@@ -2677,7 +2677,7 @@ int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n) {
     n = std::min(n, s->oracle_cap);
     s->test_oracle_len = std::max(n, 0);
     // Through the session's stream (set_params), and waited for: the sources are the caller's.
-    if (n > 0) CK(cudaMemcpyAsync(s->oracle, tokens, sizeof(int) * n, cudaMemcpyHostToDevice, s->st));
+    if (n > 0) CK(cudaMemcpyAsync(s->oracle, tokens, sizeof(int) * n, cudaMemcpyDefault, s->st));
     CK(cudaMemcpyAsync(&s->P->oracle_len, &n, sizeof(int), cudaMemcpyHostToDevice, s->st));
     sync_stream(s);
     return 0;

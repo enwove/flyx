@@ -858,6 +858,26 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     load(full, "");
     want = fresh_generate(full, greedy);
     want_sampled = fresh_generate(full, sampled);
+    // s->oracle lives in mapped host memory rather than GPU VRAM: on qwen4exp_wide (one dense KV layer,
+    // nkv=1, hd=32, bf16 -> 128 B/pos, no QSA indexer), growing max_ctx from 4K to 1M with all KV on GPU
+    // adds 128 MiB of KV to device bytes (2 MiB VMM aligned) and moves the ~4 MiB oracle buffer to host bytes.
+    flyx_seq_layout l4{}, l1m{};
+    l4.max_ctx = 4096;
+    l4.device_positions = INT32_MAX;
+    l1m.max_ctx = 1048576;
+    l1m.device_positions = INT32_MAX;
+    flyx_seq_size sz4{}, sz1m{};
+    require(full.api()->seq_size(full.bmodel(), &l4, &sz4) == 0 &&
+                full.api()->seq_size(full.bmodel(), &l1m, &sz1m) == 0,
+            "seq_size (qwen4exp_wide, 4K vs 1M)");
+    const uint64_t oracle_delta = (1048576ull - 4096ull) * sizeof(int32_t);
+    const uint64_t kv_1m_aligned = 128ull << 20;
+    check(sz1m.device >= sz4.device && (sz1m.device - sz4.device) <= kv_1m_aligned &&
+              sz1m.host >= sz4.host + oracle_delta,
+          "s->oracle in mapped host memory: 1M-4K device delta " +
+              std::to_string(sz1m.device - sz4.device) + " B <= " + std::to_string(kv_1m_aligned) +
+              " B, host delta " + std::to_string(sz1m.host - sz4.host) + " B >= " +
+              std::to_string(oracle_delta) + " B");
     full_weights = weights(full);
     const auto est = estimate(full, "");
     check(est.experts_per_layer == 32 && !est.cpu_experts,

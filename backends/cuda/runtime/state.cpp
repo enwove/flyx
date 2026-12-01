@@ -2215,9 +2215,14 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   }
   alloc_cert_scratch(m, &s->cert, seq_bytes_alloc);
   // Drafts by position: the test oracle's and the given drafts of a round
-  // (gen.drafts), which a model with no drafter takes too.
+  // (gen.drafts), which a model with no drafter takes too. Mapped host memory:
+  // only read when a round carries given drafts or the test oracle.
   s->oracle_cap = s->cap;
-  s->oracle = s->alloc<int>(s->cap);
+  int* oracle_host = s->host_alloc<int>(s->cap);
+  if (!s->dry && oracle_host)
+    CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->oracle), oracle_host, 0));
+  else
+    s->oracle = oracle_host;
   if (m->eagle4_block >= 0) {
     s->ld_feats = n.feats;
     const auto& e = block<Eagle4Block>(m, m->eagle4_block);
