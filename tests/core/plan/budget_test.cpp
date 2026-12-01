@@ -1654,6 +1654,59 @@ int main() {
             "nested cgroup v2 host_pinnable_available preserves 4 GiB parent headroom instead of clamping to 0");
     }
 
+    // Linux >= 7.0 warm driver pool inside a memory-limited cgroup v2: cuMemCreate(HOST) reuses the idle pool
+    // (cgroup_pinnable_available = 24 GiB) without raising memory.current, while pageable/anon allocations stay capped
+    // by cgroup_available (6 GiB) so they cannot OOM-kill the container when global MemFree is high.
+    {
+      os::HostMemory warm = m128;
+      warm.host_total = 64 * kGiB;
+      warm.host_available = 31 * kGiB;
+      warm.cma_free = 300 * kMiB;
+      warm.cgroup_v2 = true;
+      warm.cgroup_limit = 45 * kGiB;
+      warm.cgroup_current = 39 * kGiB;
+      warm.cgroup_anon = 20 * kGiB;
+      warm.cgroup_kernel = 18 * kGiB + 512 * kMiB;
+      warm.cgroup_kernel_reclaimable = 18 * kGiB;
+      warm.cgroup_available = 6 * kGiB;
+      warm.cgroup_non_file_available = 6 * kGiB;
+      warm.cgroup_pinnable_available = 24 * kGiB;
+      warm.total = warm.cgroup_limit;
+      warm.available = warm.cgroup_available;
+
+      plan::HostKeepProfile p_warm;
+      p_warm.cgroup_kernel_accounted = true;
+      p_warm.exec_working_set = 256 * kMiB;
+      const uint64_t keep = plan::host_keep(warm, p_warm);
+      check(plan::host_pinnable_available(warm, p_warm) == 24 * kGiB,
+            "warm driver pool: host_pinnable_available exposes reusable pool headroom (24 GiB)");
+      const auto rooms = plan::ResidencyFitter::host_rooms(warm, 0, -1, p_warm);
+      check(rooms.pinned == 24 * kGiB - keep && rooms.pageable == 6 * kGiB - keep,
+            "warm driver pool: host_rooms separates pinned (24 GiB - keep) from pageable (6 GiB - keep)");
+      check(rooms.fits(16 * kGiB, 0),
+            "warm driver pool: 16 GiB pinned cuMemCreate(HOST) offload fits via idle pool");
+      check(rooms.fits(16 * kGiB, 2 * kGiB),
+            "warm driver pool: 16 GiB pinned + 2 GiB pageable fits within both ceilings");
+      check(!rooms.fits(0, 8 * kGiB),
+            "warm driver pool: 8 GiB pageable malloc offload is rejected to prevent cgroup OOM");
+      check(!rooms.fits(22 * kGiB, 2 * kGiB),
+            "warm driver pool: combined pinned + pageable past pinned ceiling is rejected");
+      check(rooms.limiting(0, 8 * kGiB) == rooms.pageable && rooms.limiting(25 * kGiB, 0) == rooms.pinned,
+            "warm driver pool: HostRoom::limiting reports the ceiling that actually rejected the split");
+      check(plan::ResidencyFitter::ple_host_room(warm, 0, -1, p_warm) == rooms.pageable,
+            "warm driver pool: pageable PLE host room stays capped by pageable headroom");
+
+      // Reusing 6 GiB from an 18 GiB warm driver pool keeps cgroup_kernel flat while reducing cgroup_kernel_reclaimable
+      // by 6 GiB (live kernel grows by 6 GiB); observe_open still detects cgroup_kernel_accounted.
+      os::HostMemory after_reuse = warm;
+      after_reuse.cgroup_kernel_reclaimable -= 6 * kGiB;
+      after_reuse.cgroup_pinnable_available -= 6 * kGiB;
+      after_reuse.host_available -= 6 * kGiB;
+      plan::HostKeepProfile cold_detect;
+      check(plan::observe_open(&cold_detect, warm, after_reuse, 6 * kGiB, 0) && cold_detect.cgroup_kernel_accounted,
+            "warm driver pool: observe_open detects cgroup_kernel_accounted when cuMemCreate reuses pool in place");
+    }
+
     // Cgroup v2 kernel-accounted pinned memory detection (at open and first session) and cgroup ceiling.
     os::HostMemory cg_before = m128;
     cg_before.cgroup_v2 = true;

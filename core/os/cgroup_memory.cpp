@@ -75,8 +75,10 @@ void take(CgroupMemory* m, uint64_t limit, uint64_t used, uint64_t reclaimable) 
 }  // namespace
 
 CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
-                           const std::function<std::string(const std::string&)>& read) {
+                           const std::function<std::string(const std::string&)>& read,
+                           uint64_t host_kernel_misc_reclaimable) {
   CgroupMemory m;
+  const auto sat_add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
   bool v2 = false;
   const std::string unified = cgroup_path(proc_self_cgroup, "", &v2);
   if (v2) {
@@ -91,6 +93,19 @@ CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
       const uint64_t anon = stat_value(stat, "anon");
       const uint64_t shmem = stat_value(stat, "shmem");
       const uint64_t kernel = stat_value(stat, "kernel");
+      const uint64_t slab_reclaimable = stat_value(stat, "slab_reclaimable");
+      const uint64_t slab_unreclaimable = stat_value(stat, "slab_unreclaimable");
+      const uint64_t slab_stat = stat_value(stat, "slab");
+      const uint64_t slab = slab_stat > 0 ? slab_stat : sat_add(slab_reclaimable, slab_unreclaimable);
+      const uint64_t kernel_known =
+          sat_add(slab, sat_add(stat_value(stat, "kernel_stack"),
+                                sat_add(stat_value(stat, "pagetables"),
+                                        sat_add(stat_value(stat, "sec_pagetables"),
+                                                sat_add(stat_value(stat, "percpu"),
+                                                        sat_add(stat_value(stat, "sock"),
+                                                                stat_value(stat, "vmalloc")))))));
+      const uint64_t kernel_misc = kernel > kernel_known ? kernel - kernel_known : 0;
+      const uint64_t kernel_reclaimable = std::min(kernel_misc, host_kernel_misc_reclaimable);
       const uint64_t file_mapped = stat_value(stat, "file_mapped");
       const uint64_t active_file = stat_value(stat, "active_file");
       const uint64_t inactive_file = stat_value(stat, "inactive_file");
@@ -104,6 +119,8 @@ CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
         m.anon = anon;
         m.shmem = shmem;
         m.kernel = kernel;
+        m.slab_reclaimable = slab_reclaimable;
+        m.kernel_reclaimable = kernel_reclaimable;
         m.file_mapped = file_mapped;
         m.active_file = active_file;
         m.inactive_file = inactive_file;
@@ -113,20 +130,28 @@ CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
       if (!has_max && !has_high) continue;
       const uint64_t limit = std::min(has_max ? max : UINT64_MAX, has_high ? high : UINT64_MAX);
       if (limit >= kNoLimit) continue;
-      const uint64_t held = used - std::min(used, active_file + inactive_file);
+      const uint64_t reclaimable = sat_add(sat_add(active_file, inactive_file), slab_reclaimable);
+      const uint64_t held = used - std::min(used, reclaimable);
       const uint64_t avail = limit - std::min(limit, held);
-      const auto sat_add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
-      const uint64_t non_file = std::max(held, sat_add(sat_add(anon, shmem), kernel));
+      const uint64_t kernel_unreclaimable = kernel - std::min(kernel, slab_reclaimable);
+      const uint64_t non_file = std::max(held, sat_add(sat_add(anon, shmem), kernel_unreclaimable));
       const uint64_t non_file_avail = limit - std::min(limit, non_file);
+      const uint64_t held_pinnable = held - std::min(held, kernel_reclaimable);
+      const uint64_t kernel_live = kernel_unreclaimable - std::min(kernel_unreclaimable, kernel_reclaimable);
+      const uint64_t non_file_pinnable = std::max(held_pinnable, sat_add(sat_add(anon, shmem), kernel_live));
+      const uint64_t pinnable_avail = limit - std::min(limit, non_file_pinnable);
       const bool tighter = !m.limited() || avail < m.available;
       m.limit = std::min(m.limit, limit);
       m.available = std::min(m.available, avail);
       m.non_file_available = std::min(m.non_file_available, non_file_avail);
+      m.pinnable_available = std::min(m.pinnable_available, pinnable_avail);
       if (tighter) {
         m.current = used;
         m.anon = anon;
         m.shmem = shmem;
         m.kernel = kernel;
+        m.slab_reclaimable = slab_reclaimable;
+        m.kernel_reclaimable = kernel_reclaimable;
         m.file_mapped = file_mapped;
         m.active_file = active_file;
         m.inactive_file = inactive_file;

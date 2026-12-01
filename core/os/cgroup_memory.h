@@ -15,31 +15,44 @@ namespace flyx::os {
 struct CgroupMemory {
   uint64_t limit = UINT64_MAX;               // the tightest limit of the process's cgroup and its parents
   uint64_t available = UINT64_MAX;           // the least headroom among them: limit less what that cgroup holds for good
-  uint64_t non_file_available = UINT64_MAX;  // v2: least per-level (limit - max(held, anon + shmem + kernel))
+  uint64_t non_file_available = UINT64_MAX;  // v2: least per-level (limit - max(held, anon + shmem + unreclaimable kernel))
+  uint64_t pinnable_available = UINT64_MAX;  // v2: least per-level headroom for cuMemCreate(HOST) (reuses kernel_reclaimable pool)
   bool v2 = false;                           // true when a cgroup v2 hierarchy was read
   uint64_t current = 0;                      // memory.current of the limiting cgroup (or deepest v2 cgroup when unlimited)
   uint64_t anon = 0;                         // memory.stat: anonymous pages
   uint64_t shmem = 0;                        // memory.stat: shared / cudaHostAlloc page-locked pages
   uint64_t kernel = 0;                       // memory.stat: kernel pages (on Linux >= 7.0, cuMemCreate(HOST) / pinned driver pages)
+  uint64_t slab_reclaimable = 0;             // memory.stat: reclaimable slab (part of kernel, reclaimed by cgroup v2)
+  uint64_t kernel_reclaimable = 0;           // idle driver-pooled kernel pages (bounded by misc kernel and host KReclaimable - SReclaimable)
   uint64_t file_mapped = 0;                  // memory.stat: mapped file pages (executables, shared libraries, mmaps)
   uint64_t active_file = 0;                  // memory.stat: active reclaimable file cache
   uint64_t inactive_file = 0;                // memory.stat: inactive reclaimable file cache
   uint64_t swap_limit = UINT64_MAX;          // tightest memory.swap.max (0 when swap is disabled; UINT64_MAX when unlimited)
 
   bool limited() const { return limit != UINT64_MAX; }
-  uint64_t held() const { return current - std::min(current, active_file + inactive_file); }
+  uint64_t held() const {
+    const uint64_t file = active_file > UINT64_MAX - inactive_file ? UINT64_MAX : active_file + inactive_file;
+    const uint64_t reclaimable = file > UINT64_MAX - slab_reclaimable ? UINT64_MAX : file + slab_reclaimable;
+    return current - std::min(current, reclaimable);
+  }
 };
 
 // read(path) returns a file's text, empty when it cannot be read.  proc_self_cgroup: /proc/self/cgroup's text.
-// A cgroup's headroom is its limit less what it holds, its page cache's file pages (active and inactive, which
-// reclaim gives back before the limit stops anything) not counted.  Pinned host memory is shared memory (shmem) or,
-// on Linux >= 7.0 with cgroup v2, kernel memory (kernel), not file pages, so it counts as held.  cgroup v2
+// A cgroup's headroom is its limit less what it holds, its reclaimable file cache (active_file + inactive_file) and
+// reclaimable slab (slab_reclaimable) not counted.  Pinned host memory is shared memory (shmem) or, on Linux >= 7.0
+// with cgroup v2, kernel memory (kernel), not file pages, so live pinned pages count as held.  On Linux >= 7.0 with
+// NVIDIA drivers that keep freed cuMemCreate(HOST) pages in a reclaimable driver pool (NR_KERNEL_MISC_RECLAIMABLE =
+// KReclaimable - SReclaimable in /proc/meminfo), those idle pool pages stay charged to cgroup v2's `kernel` counter
+// and are not shrunk by cgroup-local anonymous reclaim, but subsequent cuMemCreate(HOST) allocations reuse them in
+// place without raising memory.current; passing `host_kernel_misc_reclaimable` exposes that per-level reusable headroom
+// in `pinnable_available` without overstating `available` for anonymous/pageable allocations.  cgroup v2
 // (memory.max, memory.high, memory.current, memory.stat, memory.swap.max) is read first, then v1
 // (memory.limit_in_bytes, memory.usage_in_bytes, memory.stat's total_ fields); a private cgroup namespace shows its
 // own cgroup as the root, which is read as well.  No limit anywhere: limit and available are UINT64_MAX (v2 stat
 // counters are still filled from the deepest readable v2 cgroup).
 CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
-                           const std::function<std::string(const std::string&)>& read);
+                           const std::function<std::string(const std::string&)>& read,
+                           uint64_t host_kernel_misc_reclaimable = 0);
 
 // Parses Linux /proc/zoneinfo and returns sum_zones(max(0, high - low)) * page_size.
 // /proc/meminfo MemAvailable already deducts totalreserve_pages (WMARK_HIGH + lowmem_reserve per zone, while counting

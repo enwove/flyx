@@ -16,11 +16,14 @@ constexpr uint64_t GiB = 1ull << 30, MiB = 1ull << 20;
 
 struct Files {
   std::map<std::string, std::string> f;
-  os::CgroupMemory of(const std::string& self) const {
-    return os::cgroup_memory(self, [this](const std::string& p) {
-      const auto it = f.find(p);
-      return it == f.end() ? std::string() : it->second;
-    });
+  os::CgroupMemory of(const std::string& self, uint64_t host_kernel_misc_reclaimable = 0) const {
+    return os::cgroup_memory(
+        self,
+        [this](const std::string& p) {
+          const auto it = f.find(p);
+          return it == f.end() ? std::string() : it->second;
+        },
+        host_kernel_misc_reclaimable);
   }
 };
 
@@ -216,6 +219,65 @@ int main() {
           "zoneinfo_watermark_headroom sums (high - low) * page_size and ignores pagesets high:");
     check(os::zoneinfo_watermark_headroom("", 4096) == 0 && os::zoneinfo_watermark_headroom(zi, 0) == 0,
           "zoneinfo_watermark_headroom handles empty text and 0 page_size");
+  }
+  {  // v2 slab_reclaimable is reclaimable by cgroup pressure: excluded from held(), available, and non_file_available.
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(32 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(12 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/memory.stat"] =
+        "anon " + std::to_string(6 * GiB) + "\nkernel " + std::to_string(4 * GiB) + "\nslab_reclaimable " +
+        std::to_string(1 * GiB) + "\nslab_unreclaimable " + std::to_string(512 * MiB) + "\nactive_file " +
+        std::to_string(1 * GiB) + "\ninactive_file " + std::to_string(1 * GiB) + "\n";
+    const auto m = fs.of("0::/\n");
+    check(m.slab_reclaimable == 1 * GiB && m.held() == 9 * GiB && m.available == 23 * GiB &&
+              m.non_file_available == 23 * GiB && m.pinnable_available == 23 * GiB,
+          "v2: slab_reclaimable counts as reclaimable in held(), available, non_file_available, and pinnable_available");
+  }
+  {  // Linux >= 7.0 warm driver-pooled kernel pages (KReclaimable - SReclaimable): cuMemCreate(HOST) reuses them in
+     // place without raising memory.current, so pinnable_available includes them while available does NOT (keeping
+     // anonymous / pageable allocations safe from cgroup OOM-kill when global MemFree is high).
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(45 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(39 * GiB + 8 * MiB) + "\n";
+    fs.f["/sys/fs/cgroup/memory.stat"] =
+        "anon " + std::to_string(20 * GiB) + "\nshmem " + std::to_string(8 * MiB) + "\nkernel " +
+        std::to_string(18 * GiB + 512 * MiB) + "\nslab_reclaimable " + std::to_string(64 * MiB) +
+        "\nslab_unreclaimable " + std::to_string(64 * MiB) + "\nkernel_stack " + std::to_string(8 * MiB) +
+        "\npagetables " + std::to_string(32 * MiB) + "\nactive_file " + std::to_string(256 * MiB) + "\ninactive_file " +
+        std::to_string(256 * MiB) + "\n";
+    // kernel_misc = 18.5 GiB - (64 + 64 + 8 + 32) MiB = 18 GiB + 344 MiB; host reports 18 GiB idle pool.
+    const uint64_t host_kmisc = 18 * GiB;
+    const auto m = fs.of("0::/\n", host_kmisc);
+    // held = (39 GiB + 8 MiB) - 512 MiB (file) - 64 MiB (slab_reclaimable) = 38 GiB + 456 MiB -> avail = 6 GiB + 568 MiB.
+    const uint64_t want_avail = 45 * GiB - (39 * GiB + 8 * MiB - 576 * MiB);
+    check(m.kernel_reclaimable == host_kmisc && m.available == want_avail &&
+              m.pinnable_available == want_avail + host_kmisc,
+          "v2: warm driver pool raises pinnable_available without inflating pageable available");
+    // Multi-tenant cap: if host KReclaimable - SReclaimable exceeds this cgroup's unaccounted kernel_misc, cap at
+    // this cgroup's kernel_misc (never attribute another container's pool to us).
+    const uint64_t expected_misc = (18 * GiB + 512 * MiB) - (64 + 64 + 8 + 32) * MiB;
+    const auto capped = fs.of("0::/\n", 30 * GiB);
+    check(capped.kernel_reclaimable == expected_misc && capped.pinnable_available == want_avail + expected_misc,
+          "v2: kernel_reclaimable is capped by this cgroup's own unaccounted kernel bytes");
+    // Live pinned pages (host KReclaimable - SReclaimable == 0): kernel_reclaimable is 0, no double counting.
+    const auto live = fs.of("0::/\n", 0);
+    check(live.kernel_reclaimable == 0 && live.pinnable_available == want_avail,
+          "v2: live pinned kernel pages (host_kmisc == 0) add 0 to pinnable_available");
+  }
+  {  // Nested cgroup v2: pinnable_available is computed per level and picks the tightest ancestor.
+    Files fs;
+    fs.f["/sys/fs/cgroup/a/b/memory.max"] = std::to_string(20 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/a/b/memory.current"] = std::to_string(18 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/a/b/memory.stat"] =
+        "anon " + std::to_string(6 * GiB) + "\nkernel " + std::to_string(12 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/a/memory.max"] = std::to_string(40 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/a/memory.current"] = std::to_string(36 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/a/memory.stat"] =
+        "anon " + std::to_string(24 * GiB) + "\nkernel " + std::to_string(12 * GiB) + "\n";
+    // With 10 GiB idle driver pool: child has 2+10 = 12 GiB pinnable; parent has 4+10 = 14 GiB -> child wins (12 GiB).
+    const auto m = fs.of("0::/a/b\n", 10 * GiB);
+    check(m.available == 2 * GiB && m.pinnable_available == 12 * GiB,
+          "nested v2: pinnable_available picks tightest ancestor per level");
   }
   return flyx::test::finish("cgroup_memory_test");
 }

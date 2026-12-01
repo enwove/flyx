@@ -1373,9 +1373,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   std::optional<int> joint_split;
   std::optional<flyx_load_estimate> joint_estimate;
   const int joint_ctx = opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
-  auto joint_host_room = [&] {
+  auto joint_host_rooms = [&] {
     const auto ram = os::host_memory();
-    return plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+    return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
   };
   // Of the splits `model`'s weights fit at (resident experts a layer, the other axis as asked), the one whose rounds of
   // `rows` rows move the fewest bytes over the link at the session's context, its K/V and low-bit copies placed beside
@@ -1391,15 +1391,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // The host memory the split's offloaded weights may take beside the session's exact K/V at the context (every
     // position of it, the most a session keeps there): a split that moves more weights to the host than that leaves
     // the session no room at a long context.
-    const uint64_t room_host = joint_host_room();
+    plan::ResidencyFitter::HostRoom host = joint_host_rooms();
     const uint64_t session_host = uint64_t(std::max(1, joint_ctx)) * whole.target_kv_bytes_per_position;
-    const uint64_t host = room_host - std::min(room_host, session_host);
+    if (host.pinned != UINT64_MAX) host.pinned -= std::min(host.pinned, session_host);
     auto estimate_at = [&](int experts) -> std::optional<flyx_load_estimate> {
       auto opts = make_open_options();
       opts.gpu_experts_plus_one = flyx_encode_cap(experts);  // every split asked by its count, whatever the load's now
       flyx_load_estimate est{};
       if (api_->estimate_load(&model.desc(), &opts, device_.mem_free, device_.mem_total, &est) != 0 ||
-          est.offload_pinned_bytes > host || est.offload_pageable_bytes > host - est.offload_pinned_bytes)
+          !host.fits(est.offload_pinned_bytes, est.offload_pageable_bytes))
         return std::nullopt;
       return est;
     };
@@ -1510,7 +1510,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             };
             auto host_room = [&] {
               const auto ram = os::host_memory();
-              return plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+              return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
             };
             plan::ResidencyFitter target_fit;
             if (const auto cap = target_fit.fit_weights(before, limits, false, at, host_room, [] {}))
@@ -1845,9 +1845,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                          uint64_t shortfall) {
     auto host_room = [&] {
       const auto ram = os::host_memory();
-      const uint64_t r =
-          plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
-      return r == UINT64_MAX ? r : r - std::min(r, session_host_least);
+      return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_)
+          .minus(session_host_least);
     };
     auto reclaim = [&] {
       ahead.stop();
@@ -2165,21 +2164,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               };
               auto host_avail_now = [&] {
                 const auto ram = os::host_memory();
-                const uint64_t r =
-                    plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
-                return r == UINT64_MAX ? r : r - std::min(r, session_host_least);
+                return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_)
+                    .minus(session_host_least);
               };
-              uint64_t hroom = host_avail_now();
+              plan::ResidencyFitter::HostRoom hrooms = host_avail_now();
               bool reclaimed = false;
               auto host_ok = [&](const flyx_load_estimate& e) {
-                const uint64_t off = e.offload_pinned_bytes + e.offload_pageable_bytes;
-                if (off <= hroom) return true;
+                if (hrooms.fits(e.offload_pinned_bytes, e.offload_pageable_bytes)) return true;
                 if (!reclaimed) {
                   reclaimed = true;
                   ahead.stop();
                   file_.release_pages();
-                  hroom = host_avail_now();
-                  return off <= hroom;
+                  hrooms = host_avail_now();
+                  return hrooms.fits(e.offload_pinned_bytes, e.offload_pageable_bytes);
                 }
                 return false;
               };
@@ -2235,17 +2232,38 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               }
               const auto e_min_least = est_for(plan::kLeastCtx, min_exp, min_lay);
               const auto e_min_full = est_for(fit_ctx, min_exp, min_lay);
-              // Distinguish true GPU-resident K/V growth (e.g. QSA) from tiny per-token non-KV metadata (such as
-              // CUDA's 4 B/token oracle array or FP8 scale vectors on host-tierable models) so host-tierable and
-              // fully resident loads never falsely fast-fail or offload before open().
-              const uint64_t sess_growth = e_min_least && e_min_full &&
-                                                   e_min_full->session_bytes > e_min_least->session_bytes
-                                               ? e_min_full->session_bytes - e_min_least->session_bytes
+              // Distinguish true GPU-resident K/V growth (e.g. QSA) from both tiny per-token non-KV metadata (such as
+              // CUDA's 4 B/token oracle array or FP8 scale vectors on host-tierable models) and bounded sliding-window
+              // K/V rings (window_kv_bytes_per_position).  Sliding-window layers stay GPU-resident and grow up to
+              // `window + span` before capping as a fixed ring, so probing below the window (e.g. --ctx 4096 on
+              // Inkling-2-Mini with 40 SWA layers and window 4096) would falsely treat bounded SWA growth as unbounded
+              // GPU-only global K/V and fast-fail shorter contexts where longer contexts load.
+              int max_swa_window = 0;
+              const flyx_model_desc& desc = model_->desc();
+              for (int i = 0; i < desc.n_states; ++i)
+                if (desc.states[i].kind == FLYX_STATE_KV && !desc.states[i].draft &&
+                    desc.states[i].window > max_swa_window)
+                  max_swa_window = desc.states[i].window;
+              int probe_lo = plan::kLeastCtx, probe_hi = fit_ctx;
+              const int swa_span = std::max<int>(4096, std::max(opt_.prefill_chunk, max_auto_prefill_rows()) + 1024);
+              if (max_swa_window > 0 && max_swa_window <= (INT_MAX / 2) - swa_span) {
+                probe_lo = std::max<int>(plan::kLeastCtx, max_swa_window + swa_span);
+                probe_hi = probe_lo + std::max<int>(plan::kLeastCtx, 4096);
+              } else if (e_min_full && e_min_full->window_kv_bytes_per_position > 0) {
+                probe_lo = std::max<int>(plan::kLeastCtx, 4096 + swa_span);
+                probe_hi = probe_lo + std::max<int>(plan::kLeastCtx, 4096);
+              }
+              const auto e_probe_lo = probe_lo == plan::kLeastCtx ? e_min_least : est_for(probe_lo, min_exp, min_lay);
+              const auto e_probe_hi = probe_hi == fit_ctx ? e_min_full : est_for(probe_hi, min_exp, min_lay);
+              const uint64_t sess_growth = e_probe_lo && e_probe_hi &&
+                                                   e_probe_hi->session_bytes > e_probe_lo->session_bytes
+                                               ? e_probe_hi->session_bytes - e_probe_lo->session_bytes
                                                : 0;
-              const uint64_t per_tok = sess_growth / uint64_t(fit_ctx - plan::kLeastCtx);
+              const uint64_t per_tok = sess_growth / uint64_t(probe_hi - probe_lo);
+              const uint64_t kv_thresh =
+                  std::max<uint64_t>(128, e_min_full ? e_min_full->target_kv_bytes_per_position / 2 : 0);
               const bool gpu_only_kv =
-                  e_min_least && e_min_full &&
-                  per_tok >= std::max<uint64_t>(128, e_min_full->target_kv_bytes_per_position / 2);
+                  e_min_least && e_min_full && e_probe_lo && e_probe_hi && per_tok >= kv_thresh;
               if (gpu_only_kv) {
                 int max_fit_ctx = 0;
                 if (fits_est(*e_min_least)) {
@@ -2276,6 +2294,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   std::string msg;
                   if (host_reason) {
                     const uint64_t off_need = e_min_full->offload_pinned_bytes + e_min_full->offload_pageable_bytes;
+                    const uint64_t hroom =
+                        hrooms.limiting(e_min_full->offload_pinned_bytes, e_min_full->offload_pageable_bytes);
                     msg = "Not enough host memory for " + std::to_string(fit_ctx) +
                           "-token context (offloaded weights need " + gb(off_need) + ", " + gb(hroom) +
                           " available).";
