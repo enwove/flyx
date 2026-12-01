@@ -278,7 +278,10 @@ with tempfile.TemporaryDirectory() as out:
           and "Timed on: 8 GB: RTX 5060 Ti; 12 GB: RTX 5070; * RTX 5090." in text,
           "--cards: the first model's tier, the next model's where the first offers none", text)
     # one ppl basis: ranked across models by ppl (Small's Q8 beats Big's IQ2 on 12 GB)
-    for m, ppl in ((big, {"IQ2": 4.4, "IQ3": 4.2}), (small, {"Q4": 4.6, "Q8": 4.3})):
+    # Big's 16 GB candidate IQ3b: of lower ppl than its pick IQ3 (by noise), of higher KL: not the pick
+    big["cards"]["16"].append({"pick": "candidate", "tier": "IQ3b", "drafter": "mtp", "tok_s": 190.0,
+                               "tok_s_card": True, "kl": 0.08, "ctx": {"16": 262144, "32": 262144}})
+    for m, ppl in ((big, {"IQ2": 4.4, "IQ3": 4.2, "IQ3b": 4.19}), (small, {"Q4": 4.6, "Q8": 4.3})):
         m["ppl_basis"], m["rank_ram"] = "qwen:abc", "32"
         for ps in m["cards"].values():
             for p in ps:
@@ -288,6 +291,6 @@ with tempfile.TemporaryDirectory() as out:
     code, text, _ = run("--cards", os.path.join(out, "big.json"), os.path.join(out, "small.json"))
     check(code == 0 and "| 12 | both | Small | Q8 | df |" in text and "| 16 | both | Big | IQ3 | mtp |" in text
           and "Ranked across models by ppl" in text,
-          "--cards: one ppl basis ranks the models' tiers by ppl", text)
+          "--cards: one ppl basis ranks the models' picks by ppl, a model's own by KL", text)
 
 sys.exit(finish("tiers_table_test"))

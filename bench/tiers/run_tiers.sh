@@ -17,6 +17,8 @@
 #                                 measured order, tiers_table.py --order), into $OUT/pack (flyx pack), then run as a
 #                                 user would: the packed file with no flag against the GGUF with the first drafter
 #                                 named, and the packed file plain against plain decoding, text byte for byte
+#   run_tiers.sh manifest CONFIG  $OUT/pack/flyx-tiers.json from $OUT/cards.json (table after fit): the tier flyx
+#                                 run picks per card from the repository of the packed files (docs/models.md)
 #   run_tiers.sh verify CONFIG [TIER...]   on a real card: each packed file loaded as fit loaded the tiers (--ctx
 #                                 max, VRAM_OTHERS held, half of RANK_RAM for K/V), its drafter and context against
 #                                 fit's for the card of this size
@@ -66,6 +68,7 @@ MIN_CTX=32768                  # the fewest tokens of context a tier offered for
 VRAM_OTHERS=2.5                # GiB of a card the system and other programs hold (a desktop: Windows', a browser)
 HEADLESS=1                     # fit also loads each card headless (nothing else holds its memory: <V>hG in fit/)
 PPL_BASIS=                     # models with the same (one tokenizer) are ranked against each other by ppl (--cards)
+SMALLER=                       # flyx-tiers.json: the repository of a smaller model, for cards too small for this one
 MAX_KL=                        # the most KL a recommended tier may have (none: any)
 # card_mib V: nvidia-smi's memory.total of the smallest NVIDIA card of V GB (RTX 5060, 5070, 5070 Ti / 5080, RTX A4500,
 # 4090, 5090); a size not listed is V GiB.
@@ -317,6 +320,20 @@ pack() {
   [ -n "$ok" ]
 }
 
+# manifest: $OUT/pack/flyx-tiers.json, what flyx run picks for a card from the repository the packed files go to
+# (docs/models.md), from $OUT/cards.json (table after fit)
+manifest() {
+  local files=() mibs=() t v
+  for t in "${TIERS[@]}"; do
+    split_tier "$t"
+    files+=("$name=$(basename "${file%.gguf}").flyx")
+  done
+  for v in "${VRAM_SIZES[@]}"; do mibs+=("$v=$(card_mib "$v")"); done
+  mkdir -p "$OUT/pack"
+  python3 "$HERE/tiers_table.py" --manifest "$OUT" --mib "${mibs[*]}" --others "$VRAM_OTHERS" \
+    ${SMALLER:+--smaller "$SMALLER"} -- "${files[@]}" > "$OUT/pack/flyx-tiers.json"
+}
+
 # verify: the packed files on this real card, loaded as fit loaded the tiers, against fit's card of this size
 verify() {
   local dir=$OUT/verify t total used reserve card= v best= m kv tiers=("$@")
@@ -411,6 +428,7 @@ case $PHASE in
     fi ;;
   fit) fit ;;
   pack) pack "$@" ;;
+  manifest) manifest ;;
   verify) verify "$@" ;;
   *) echo "unknown phase $PHASE" >&2; exit 2 ;;
 esac

@@ -334,15 +334,15 @@ def recommended(out, tier, named, drafters):
 def cards_table(paths):
     """One card table of several models' --fit candidates (run_tiers.sh table's OUT/cards.json), the models in the
     order given (the one to prefer first). Where every model's ppl_basis is the same (one tokenizer, the same KL
-    texts: the ppl of one is the ppl of another), a card's tiers are ranked across models by ppl, at the first model's
-    RANK_RAM and MIN_CTX: quality, the lowest ppl of the tiers that get MIN_CTX; long context, the lowest of those
-    that get their model's own context; no drafter, a tier of lower ppl than that decoding plainly to it. Otherwise
+    texts: the ppl of one is the ppl of another), a card's picks are each model's own (KL ranks a model's tiers: a
+    tier's ppl differs from the next one's by less than the texts' noise, Qwen3.8-27B's Q4_K_M 0.0085 KL and ppl
+    4.144 beside IQ4_XS's 0.0133 and 4.127), ranked against the other models' by ppl: quality, the lowest ppl of the
+    models' quality tiers; long context, of their long-context tiers; no drafter, of their no-drafter tiers one of
+    lower ppl than the long-context tier. Otherwise
     a card's quality tier is the first model's that offers one, its long-context tier the first model's that gets that
     model's own context (KL ranks one model's tiers only)."""
     models = [json.load(open(p)) for p in paths]
     rams = models[0]["rams"]
-    rank = str(models[0].get("rank_ram", rams[0]))
-    min_ctx = models[0].get("min_ctx", 0)
     by_ppl = len({m.get("ppl_basis") or None for m in models}) == 1 and models[0].get("ppl_basis")
     order_key = lambda c: (card_size(c), str(c).endswith("h"))  # noqa: E731
     cards = sorted({str(c) for m in models for c in list(m["cards"]) + m["measured"]}, key=order_key)
@@ -354,15 +354,13 @@ def cards_table(paths):
     for c in cards:
         rows = []
         if by_ppl:
-            cands = [(m, p) for m in models for p in m["cards"].get(c, []) if p.get("ppl") is not None]
-            at = lambda p: p["ctx"].get(rank, 0)  # noqa: E731
-            plain = lambda m, p: p["pick"] == "no drafter"  # noqa: E731
-            drafted = [(m, p) for m, p in cands if not plain(m, p)]
-            q = min(((m, p) for m, p in drafted if at(p) >= min_ctx), key=lambda x: x[1]["ppl"], default=None)
-            lg = min(((m, p) for m, p in drafted if m["own"] and at(p) >= m["own"]), key=lambda x: x[1]["ppl"],
-                     default=None)
-            nd = min(((m, p) for m, p in cands if plain(m, p) and (lg is None or p["ppl"] < lg[1]["ppl"])),
-                     key=lambda x: x[1]["ppl"], default=None)
+            def best(picks, below=math.inf):  # the models' picks of these kinds: the lowest ppl
+                return min(((m, p) for m in models for p in m["cards"].get(c, [])
+                            if p["pick"] in picks and p.get("ppl") is not None and p["ppl"] < below),
+                           key=lambda x: x[1]["ppl"], default=None)
+            q = best(("quality", "both"))
+            lg = best(("long context", "both"))
+            nd = best(("no drafter",), lg[1]["ppl"] if lg else math.inf)
             rows = ([("both",) + q] if q and lg and q[1] is lg[1] else
                     ([("quality",) + q] if q else []) + ([("long context",) + lg] if lg else []))
             rows += [("no drafter",) + nd] if nd else []
@@ -426,6 +424,42 @@ def verify(out, card, ram, tiers):
     return 1 if differ else 0
 
 
+def manifest(out, mib, others, smaller, files):
+    """The repository's flyx-tiers.json (docs/models.md: what flyx run org/name picks for a card) from --fit's
+    OUT/cards.json: per card its quality and long-context tiers, as the .flyx files flyx pack makes of them. The
+    no-drafter row is the user's choice to make (--drafter none), not flyx's: it is left out."""
+    cards = json.load(open(os.path.join(out, "cards.json")))
+    head = open(os.path.join(out, "speed-header.txt")).read().splitlines()
+    stamp = re.match(r"# (\d{4}-\d\d-\d\d)T\S*, flyx (\S+),", head[0]) if head else None
+    rams = [int(r) for r in cards["rams"]]
+    entries = []
+    for c, picks in cards["cards"].items():
+        entry = {"vram_gb": card_size(c), "card_mib": mib[card_size(c)], "headless": c.endswith("h")}
+        for key, names in (("quality", ("quality", "both")), ("long_context", ("long context", "both"))):
+            p = next((p for p in picks if p["pick"] in names), None)
+            if p is None:
+                continue
+            if p["tier"] not in files:
+                sys.exit(f"{p['tier']}: no .flyx file named for it")
+            entry[key] = {"file": files[p["tier"]], "drafter": p["drafter"], "tok_s": p["tok_s"],
+                          "ctx": {str(r): p["ctx"].get(str(r), 0) for r in rams}}
+        if "quality" in entry or "long_context" in entry:
+            entries.append(entry)
+    entries.sort(key=lambda e: (e["vram_gb"], e["headless"]))
+    doc = {"format": 1, "model": cards["model"],
+           "measured": {"flyx": stamp[2] if stamp else "unknown", "date": stamp[1] if stamp else "unknown",
+                        "min_ctx": cards["min_ctx"], "vram_others_gib": others, "gpus": cards["gpus"],
+                        "timing_gpu": cards["timing_gpu"]},
+           "rams": rams}
+    if smaller:
+        doc["smaller"] = smaller
+    doc["cards"] = entries
+    print(json.dumps(doc, indent=1))
+    named = sorted({p["file"] for e in entries for p in (e.get("quality"), e.get("long_context")) if p})
+    print("the files it names (publish them beside it): " + " ".join(named), file=sys.stderr)
+    return 0
+
+
 def main(argv):
     if argv[0] == "--fit":
         out, rest, opts = argv[1], argv[2:], {}
@@ -451,6 +485,13 @@ def main(argv):
         return 0
     if argv[0] == "--cards":
         return cards_table(argv[1:])
+    if argv[0] == "--manifest":
+        out, rest, opts = argv[1], argv[2:], {}
+        while rest and rest[0] in ("--mib", "--others", "--smaller"):
+            opts[rest[0]], rest = rest[1], rest[2:]
+        mib = {int(v): int(m) for v, m in (x.split("=") for x in opts["--mib"].split())}
+        files = dict(x.split("=", 1) for x in rest[rest.index("--") + 1:])
+        return manifest(out, mib, float(opts.get("--others", 0)), opts.get("--smaller"), files)
     if argv[0] == "--verify":
         return verify(argv[1], argv[2], argv[3], argv[4:])
     out = argv[0]
