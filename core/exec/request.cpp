@@ -325,6 +325,7 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
 
   // A tool call required of a request with no function among its tools, or forced to a function not among them: the
   // request's own fault, whatever the format can constrain (in rules_from_openai's order: the forced function first).
+  // The API readers refuse both before a request is queued; this refuses them for the C API's requests too.
   const bool call = rq.rules.tools == ReplyRules::kRequired || rq.rules.tools == ReplyRules::kForced;
   if (rq.rules.tools == ReplyRules::kForced && !has_tool(rq.tools, rq.rules.forced)) {
     out->invalid = true;

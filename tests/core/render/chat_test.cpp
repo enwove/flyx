@@ -308,6 +308,21 @@ int main(int argc, char** argv) {
       {"type": "json_schema", "schema": {"type": "object"}}}})"), ta, &rules, &err) && rules.json &&
               rules.tools == ReplyRules::kAuto,
           "Anthropic tool_choice auto and output_config.format: taken " + err);
+    // A call required of a request with no function among its tools: refused by the reader, before the request is
+    // queued, in prepare_request's words.
+    const std::vector<ojson> no_function = {ojson::parse(R"({"type": "web_search"})")};
+    const std::pair<std::vector<ojson>, std::string> toolless[] = {
+        {no_function, "tool_choice requires a tool call, but none of the tools is a function"},
+        {{}, "tool_choice requires a tool call, but no tools are given"}};
+    for (const auto& [tools, why] : toolless) {
+      std::string got;
+      check(!rules_from_openai(ojson::parse(R"({"tool_choice": "required"})"), tools, &rules, &got) && got == why,
+            "chat tool_choice required, no function among the tools: refused (" + got + ")");
+      got.clear();
+      check(!rules_from_anthropic(ojson::parse(R"({"tool_choice": {"type": "any"}})"), tools, &rules, &got) &&
+                got == why,
+            "Anthropic tool_choice any, no function among the tools: refused (" + got + ")");
+    }
     // A format that is no JSON answer's, in each API's name for the field.
     const std::pair<const char*, bool> formats[] = {
         {R"({"type": "xml"})", false}, {R"({"type": 5})", false}, {R"({"type": "json_schema", "json_schema": 5})", true}};

@@ -438,8 +438,10 @@ bool chat_rules(const ojson& req, const std::vector<ojson>& tools, ReplyRules* o
   }
   if (out->tools == ReplyRules::kForced && !has_tool(tools, out->forced))
     return *err = "tool_choice names the function '" + out->forced + "', which is not among the tools", false;
-  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && tools.empty())
-    return *err = "tool_choice requires a tool call, but no tools are given", false;
+  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && !has_function(tools))
+    return *err = tools.empty() ? "tool_choice requires a tool call, but no tools are given"
+                                : "tool_choice requires a tool call, but none of the tools is a function",
+           false;
   // response_format: a JSON answer (when the reply is not a tool call).
   const std::string named = format;
   if (const auto rf_it = req.find("response_format"); rf_it != req.end() && !rf_it->is_null()) {
@@ -656,8 +658,10 @@ bool rules_from_anthropic(const ojson& req, const std::vector<ojson>& tools, Rep
   } else {
     return *err = "tool_choice type must be auto, any, tool or none", false;
   }
-  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && tools.empty())
-    return *err = "tool_choice requires a tool call, but no tools are given", false;
+  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && !has_function(tools))
+    return *err = tools.empty() ? "tool_choice requires a tool call, but no tools are given"
+                                : "tool_choice requires a tool call, but none of the tools is a function",
+           false;
   return call_or_json(*out, "any", "output_config.format", err);
 }
 
