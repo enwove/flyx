@@ -42,8 +42,9 @@ CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
                            const std::function<std::string(const std::string&)>& read);
 
 // Parses Linux /proc/zoneinfo and returns sum_zones(max(0, high - low)) * page_size.
-// /proc/meminfo MemAvailable already deducts WMARK_LOW (totalreserve_pages); this returns the exact additional
-// headroom above WMARK_LOW needed to stay above WMARK_HIGH (avoiding kswapd/direct-reclaim stalls).
+// /proc/meminfo MemAvailable already deducts totalreserve_pages (WMARK_HIGH + lowmem_reserve per zone, while counting
+// reclaimable file/slab pages buffered by WMARK_LOW); this returns Linux's kswapd watermark hysteresis band
+// (WMARK_HIGH - WMARK_LOW) to buffer transient kernel/page-cache bursts without a fixed RAM fraction.
 uint64_t zoneinfo_watermark_headroom(const std::string& proc_zoneinfo, uint64_t page_size);
 
 }  // namespace flyx::os

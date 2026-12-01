@@ -44,7 +44,7 @@ struct SessionObservation {
 };
 
 // Physical floor derived solely from OS and process counters (zero hardcoded GiB or RAM fractions):
-//   watermark_headroom (Linux /proc/zoneinfo sum_zones(high - low) above WMARK_LOW already deducted by MemAvailable;
+//   watermark_headroom (Linux /proc/zoneinfo sum_zones(high - low), Linux's kswapd watermark hysteresis band;
 //   falls back to min_free / 4 when zoneinfo is unavailable) + active executable/shared-library working set.
 uint64_t physical_host_floor(const os::HostMemory& mem, const HostKeepProfile& profile);
 
@@ -78,10 +78,11 @@ void observe_lower(HostKeepProfile* profile, const os::HostMemory& before_lower,
 
 // Measure first-session + first-request host growth past `planned_host_bytes` (of which `planned_mapped_bytes` is
 // device-mapped) by comparing `after_peak` directly against `before_alloc` (so lazy checkpoints and pageable K/V
-// budgeted in `planned_host_bytes` are never double-counted). Detects cgroup v2 kernel accounting, updates
-// measured_extra and pin_overhead_ppm, and when `allow_decrease` is true (a clean completed first request), allows
-// downward correction across loads (keeping `floor_extra` / `floor_ppm` from earlier in the same load and guarding
-// `cgroup_kernel_accounted` against warm driver pool reuse). Returns true if persisted fields changed.
+// budgeted in `planned_host_bytes` are never double-counted). A GPU-only session (`planned_host_bytes == 0`) has no
+// host allocation to measure and returns false without modifying `profile`. Detects cgroup v2 kernel accounting,
+// updates measured_extra and pin_overhead_ppm, and when `allow_decrease` is true (a clean completed first request),
+// allows downward correction across loads (keeping `floor_extra` / `floor_ppm` from earlier in the same load and
+// guarding `cgroup_kernel_accounted` against warm driver pool reuse). Returns true if persisted fields changed.
 bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& before_alloc,
                            const os::HostMemory& after_peak, uint64_t planned_host_bytes,
                            uint64_t planned_mapped_bytes, bool allow_decrease = false, uint64_t floor_extra = 0,

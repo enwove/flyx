@@ -1849,6 +1849,60 @@ int main() {
             "cold cgroup with dk==0 heals stale cgroup_kernel_accounted back to false");
     }
 
+    // Hybrid pinned + lazy pageable session where planned_in_proc > mapped (e.g. 2 GiB mapped + 6 GiB lazy pageable):
+    // when mapped is counted in process counters and only part of the lazy pageable budget is faulted (e.g. 4.5 GiB,
+    // so p_delta = 6.5 GiB lies in (planned_in_proc, planned_in_proc + mapped / 2)), measured_extra must stay 0 on
+    // both Linux and Windows (never miscounting up to mapped / 2 as extra). Same for observe_open with hybrid weights.
+    {
+      constexpr uint64_t kMapped = 2 * kGiB;
+      constexpr uint64_t kPageable = 6 * kGiB;
+      constexpr uint64_t kTotal = kMapped + kPageable;  // 8 GiB, planned_in_proc (6 GiB) > mapped (2 GiB)
+      constexpr uint64_t kFaulted = 4500 * kMiB;        // 2 + 4.5 = 6.5 GiB in (6 GiB, 7 GiB)
+
+      os::HostMemory hyb_base = m128;
+      os::HostMemory hyb_linux = hyb_base;
+      hyb_linux.process_shmem += kMapped;
+      hyb_linux.process_anon += kFaulted;
+      hyb_linux.process_rss += kMapped + kFaulted;
+      plan::HostKeepProfile p_hyb_linux;
+      check(plan::observe_first_session(&p_hyb_linux, hyb_base, hyb_linux, kTotal, kMapped) &&
+                p_hyb_linux.has_measurement && p_hyb_linux.measured_extra == 0,
+            "hybrid planned_in_proc > mapped (Linux RssShmem) does not miscount mapped/2 into measured_extra");
+
+      os::HostMemory hyb_win = hyb_base;
+      hyb_win.process_anon += kMapped + kFaulted;
+      hyb_win.process_rss += kMapped + kFaulted;
+      plan::HostKeepProfile p_hyb_win;
+      check(plan::observe_first_session(&p_hyb_win, hyb_base, hyb_win, kTotal, kMapped) &&
+                p_hyb_win.has_measurement && p_hyb_win.measured_extra == 0,
+            "hybrid planned_in_proc > mapped (Windows PrivateWS) does not miscount mapped/2 into measured_extra");
+
+      os::HostMemory hyb_extra = hyb_base;
+      hyb_extra.process_shmem += kMapped;
+      hyb_extra.process_anon += kPageable + 250 * kMiB;
+      hyb_extra.process_rss += kTotal + 250 * kMiB;
+      plan::HostKeepProfile p_hyb_extra;
+      check(plan::observe_first_session(&p_hyb_extra, hyb_base, hyb_extra, kTotal, kMapped) &&
+                p_hyb_extra.measured_extra == 250 * kMiB,
+            "hybrid planned_in_proc > mapped still measures real overshoot above total planned bytes");
+
+      plan::HostKeepProfile p_hyb_open;
+      plan::observe_open(&p_hyb_open, hyb_base, hyb_win, kMapped, kPageable);
+      check(p_hyb_open.load_runtime_growth == 0,
+            "hybrid observe_open with pageable > pinned does not miscount pinned/2 into load_runtime_growth");
+
+      // GPU-only session (planned_host_bytes == 0) must not modify or heal down a cached profile.
+      plan::HostKeepProfile p_gpu_only;
+      p_gpu_only.has_measurement = true;
+      p_gpu_only.measured_extra = 512 * kMiB;
+      p_gpu_only.pin_overhead_ppm = 12000;
+      p_gpu_only.cgroup_kernel_accounted = true;
+      check(!plan::observe_first_session(&p_gpu_only, hyb_base, hyb_base, 0, 0, /*allow_decrease=*/true) &&
+                p_gpu_only.measured_extra == 512 * kMiB && p_gpu_only.pin_overhead_ppm == 12000 &&
+                p_gpu_only.cgroup_kernel_accounted,
+            "observe_first_session ignores GPU-only session (planned_host_bytes == 0)");
+    }
+
     // Atomic per-machine persistence round-trip, v2 key differentiation (driver + backend build), strict read/write
     // validation of corrupt/truncated/out-of-range files, concurrent writes, and cache opt-out checks.
     const std::filesystem::path tmp_dir =

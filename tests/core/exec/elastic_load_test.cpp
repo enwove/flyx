@@ -2705,13 +2705,24 @@ void test_host_keep_engine_path(const std::string& model) {
 
   auto make_opts = [] {
     reset_hooks();
+    g_custom_memory = true;
+    g_strata = true;
     g_total_vram = 16ull << 30;
     g_free_vram = 14ull << 30;
+    g_mem_weights = 256ull << 20;
+    g_mem_workspace = 256ull << 20;
     g_target_bytes = 256ull << 20;
+    // 32 KiB/token tiered K/V with 6144 GPU positions: an 8192-token full session holds 64 MiB of host K/V
+    // (plan.size.host > 0), while a short 5120-token session fits wholly on the GPU (plan.size.host == 0)
+    // and still satisfies request_capacity() (4096 base tier + 1024 guard headroom).
+    g_seq_per_ctx_bytes = 32ull << 10;
     EngineOptions eo;
     eo.backend = "test-host-kv";
-    eo.max_ctx = 512;
+    eo.max_ctx = 8192;
     eo.ctx_given = true;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_gpu = 6144;
     eo.speculative = false;
     eo.drafter = "none";
     eo.plan_switch = "off";
@@ -2726,13 +2737,17 @@ void test_host_keep_engine_path(const std::string& model) {
     return generate(s, rq, {}, &res, err) == 0;
   };
 
-  // 1. Cold load -> Session::init() -> 1st generate() measures and persists v2 host-keep-*.txt on disk.
+  // 1. Cold load -> host-K/V Session::init() (plan.size.host > 0) -> 1st generate() measures and persists v2
+  // host-keep-*.txt on disk.
   std::string key;
   uint64_t after_first = 0;
   {
     Engine e;
     std::string err;
     check(e.load(model, make_opts(), &err), "host_keep engine load #1: " + err);
+    check(e.full_session().size.host == (64ull << 20),
+          "host_keep engine full_session has positive host K/V (" + std::to_string(e.full_session().size.host >> 20) +
+              " MiB)");
     key = e.host_keep_key();
     check(key.rfind("v2|", 0) == 0, "Engine host_keep_key uses v2 format: " + key);
     check(!e.host_keep_profile().has_measurement, "cold Engine starts without a cached host_keep measurement");
@@ -2744,12 +2759,13 @@ void test_host_keep_engine_path(const std::string& model) {
     const auto disk1 = plan::read_host_keep(tmp_dir.string(), key);
     check(p1.has_measurement && disk1.has_value() && disk1->has_measurement &&
               disk1->measured_extra == p1.measured_extra,
-          "Engine -> Session::init() -> generate() persists readable host-keep-*.txt");
+          "Engine -> host-K/V Session::init() -> generate() persists readable host-keep-*.txt");
 
-    // 2. Bounded single-request window: faulting 64 MiB of private memory before/during a 2nd request on the same
-    // session must NOT ratchet measured_extra upward (host_keep_measured_ is sealed after the 1st request).
+    // 2. Bounded single-request window: faulting 128 MiB (> 64 MiB planned host K/V) of private memory before/during
+    // a 2nd request on the same session must NOT ratchet measured_extra upward (host_keep_measured_ is sealed after
+    // the 1st host-K/V request).
     volatile unsigned char sink = 0;
-    std::vector<unsigned char> spike(64ull << 20, 0xA5);
+    std::vector<unsigned char> spike(128ull << 20, 0xA5);
     for (size_t i = 0; i < spike.size(); i += 4096) sink ^= spike[i];
     (void)sink;
     check(run_one(s, &err), "host_keep engine generate #2: " + err);
@@ -2760,8 +2776,10 @@ void test_host_keep_engine_path(const std::string& model) {
               std::to_string(p2.measured_extra) + " == " + std::to_string(after_first) + ")");
   }
 
-  // 3. Reload + downward healing: seed an inflated valid cached record (512 MiB), reload Engine, confirm cache hit,
-  // then complete 1st request and confirm measured_extra heals downward both in memory and on disk.
+  // 3. GPU-only session guard + downward healing: seed an inflated valid cached record (512 MiB), reload Engine,
+  // first run a GPU-only session (plan.size.host == 0) and confirm it neither decreases cached measured_extra nor
+  // seals host_keep_measured_; then run a host-K/V session (plan.size.host == 64 MiB > 0) on the SAME Engine and
+  // confirm it still measures and heals downward both in memory and on disk.
   {
     constexpr uint64_t kInflated = 512ull << 20;
     plan::HostKeepProfile inflated;
@@ -2773,17 +2791,32 @@ void test_host_keep_engine_path(const std::string& model) {
     check(e2.load(model, make_opts(), &err), "host_keep engine load #2: " + err);
     check(e2.host_keep_profile().has_measurement && e2.host_keep_profile().measured_extra == kInflated,
           "Engine::load() reads cached host-keep record");
-    Session s2(&e2);
-    check(s2.init(&err), "host_keep engine session init #2: " + err);
-    check(e2.host_keep_profile().measured_extra == kInflated,
-          "Session::init() alone does not decrease cached host_keep before 1st request finishes");
-    check(run_one(s2, &err), "host_keep engine generate #2 (heal): " + err);
-    const auto healed = e2.host_keep_profile();
-    const auto disk_healed = plan::read_host_keep(tmp_dir.string(), key);
-    check(healed.measured_extra < kInflated && disk_healed.has_value() &&
-              disk_healed->measured_extra == healed.measured_extra,
-          "Engine heals inflated host_keep downward after clean 1st request (" +
-              std::to_string(healed.measured_extra >> 20) + " MiB < 512 MiB)");
+    {
+      const plan::SessionPlan gpu_only = e2.plan_for_capacity(5120);
+      check(gpu_only.size.host == 0 && gpu_only.layout.max_ctx == 5120,
+            "short session plan is GPU-only (size.host == 0, max_ctx == 5120)");
+      Session s_gpu(&e2);
+      check(s_gpu.init(gpu_only, &err), "host_keep GPU-only session init: " + err);
+      check(run_one(s_gpu, &err), "host_keep GPU-only session generate: " + err);
+      const auto after_gpu = e2.host_keep_profile();
+      const auto disk_after_gpu = plan::read_host_keep(tmp_dir.string(), key);
+      check(after_gpu.measured_extra == kInflated && disk_after_gpu.has_value() &&
+                disk_after_gpu->measured_extra == kInflated,
+            "GPU-only session (size.host == 0) does not overwrite cached host_keep downward");
+    }
+    {
+      Session s_host(&e2);
+      check(s_host.init(&err), "host_keep engine session init #2 (host K/V): " + err);
+      check(e2.host_keep_profile().measured_extra == kInflated,
+            "Session::init() alone does not decrease cached host_keep before 1st request finishes");
+      check(run_one(s_host, &err), "host_keep engine generate #2 (heal): " + err);
+      const auto healed = e2.host_keep_profile();
+      const auto disk_healed = plan::read_host_keep(tmp_dir.string(), key);
+      check(healed.measured_extra < kInflated && disk_healed.has_value() &&
+                disk_healed->measured_extra == healed.measured_extra,
+            "host-K/V session after GPU-only session still measures and heals inflated host_keep downward (" +
+                std::to_string(healed.measured_extra >> 20) + " MiB < 512 MiB)");
+    }
   }
 
   // 4. Corrupt / out-of-range record on disk is rejected on Engine::load() (starts cold without poisoned reserve).

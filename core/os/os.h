@@ -131,8 +131,8 @@ struct HostMemory {
   // CmaFree with CmaTotal=0.
   uint64_t cma_free = 0;
   uint64_t min_free = 0;                        // OS reserve watermark (Linux /proc/sys/vm/min_free_kbytes; 0 unknown)
-  // Linux headroom above WMARK_LOW (already deducted by MemAvailable) to WMARK_HIGH: sum_zones(high - low) * page_size
-  // from /proc/zoneinfo (fallback from min_free / watermark_scale_factor when /proc/zoneinfo is unreadable; 0 elsewhere).
+  // Linux kswapd watermark hysteresis band: sum_zones(high - low) * page_size from /proc/zoneinfo (fallback from
+  // min_free / watermark_scale_factor when /proc/zoneinfo is unreadable; 0 elsewhere).
   uint64_t watermark_headroom = 0;
   uint64_t process_rss = 0;                     // process resident set (Linux VmRSS / Windows WorkingSetSize)
   uint64_t process_anon = 0;                    // process private resident bytes (Linux RssAnon / Windows PrivateWorkingSetSize)

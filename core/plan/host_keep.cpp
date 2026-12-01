@@ -27,7 +27,10 @@ constexpr uint64_t kMaxMeasuredExtra = 16ull << 30;
 // Minimum pinned allocation required before inferring cgroup v2 kernel accounting or proportional pin overhead.
 constexpr uint64_t kKernelDetectMinBytes = 16ull << 20;
 constexpr uint64_t kOverheadMinBytes = 256ull << 20;
-// Minimum change in measured_extra (16 MiB) or pin_overhead_ppm (2,000 ppm = 0.2%) to rewrite an existing record.
+// Disk-write-reduction heuristics (not physical floor parameters): on warm loads with an existing record, suppress
+// redundant atomic rewrites of host-keep-*.txt when run-to-run allocator jitter is below 16 MiB (smaller than a
+// typical 1024-token host K/V alignment step) or 2,000 ppm (0.2%); in-memory values still update and cold loads always
+// persist after the first completed host-K/V request.
 constexpr uint64_t kPersistExtraDelta = 16ull << 20;
 constexpr uint64_t kPersistPpmDelta = 2'000ull;
 
@@ -114,11 +117,11 @@ uint64_t sample_exec_working_set(const os::HostMemory& before_model) {
 }
 
 uint64_t physical_host_floor(const os::HostMemory& mem, const HostKeepProfile& profile) {
-  // Headroom above Linux's WMARK_LOW (which MemAvailable already deducts via totalreserve_pages) up to WMARK_HIGH:
-  // read directly from /proc/zoneinfo (sum_zones(high - low) * page_size) when available, else the kernel's
-  // minimum watermark step (min_free / 4, since low = min + tmp and high = low + tmp with tmp >= min / 4).
-  // exec_ws protects active file-backed executable/shared-library pages that MemAvailable and cgroup_available treat
-  // as reclaimable.
+  // Linux's /proc/meminfo MemAvailable already subtracts totalreserve_pages (WMARK_HIGH + lowmem_reserve per zone,
+  // while counting reclaimable file/slab pages buffered by WMARK_LOW). Keeping one kswapd watermark hysteresis band
+  // (sum_zones(high - low) * page_size from /proc/zoneinfo, or min_free / 4 fallback) buffers transient kernel and
+  // page-cache bursts without a fixed RAM fraction. exec_ws protects active file-backed executable/shared-library
+  // pages that MemAvailable and cgroup_available treat as reclaimable.
   const uint64_t watermark = mem.watermark_headroom > 0 ? mem.watermark_headroom : (mem.min_free / 4);
   const uint64_t exec_ws = profile.exec_working_set > 0 ? profile.exec_working_set : fallback_exec_working_set(mem);
   return sat_add(watermark, exec_ws);
@@ -179,13 +182,13 @@ bool observe_open(HostKeepProfile* profile, const os::HostMemory& before_open, c
   }
   // Measure non-weight runtime growth during backend open (CUDA context, host metadata) for cold-start floor.
   // On Linux, pinned weights appear in RssShmem or cgroup kernel; on Windows, pinned allocations raise
-  // PrivateWorkingSetSize (process_anon) while process_shmem stays near 0. Subtract offloaded_pinned_bytes from
-  // the combined process delta whenever process counters reflect the pinned allocation.
+  // PrivateWorkingSetSize (process_anon) while process_shmem stays near 0. Test against offloaded_pinned_bytes / 2
+  // directly (not offloaded_pageable_bytes + offloaded_pinned_bytes / 2) so partially-faulted pageable weights can
+  // never hide pinned weights in proc_delta and falsely charge up to offloaded_pinned_bytes / 2 to load_runtime_growth.
   const uint64_t anon_delta = sat_sub(after_open.process_anon, before_open.process_anon);
   const uint64_t shmem_delta = sat_sub(after_open.process_shmem, before_open.process_shmem);
   const uint64_t proc_delta = sat_add(anon_delta, shmem_delta);
-  const bool proc_includes_pinned =
-      offloaded_pinned_bytes > 0 && proc_delta >= sat_add(offloaded_pageable_bytes, offloaded_pinned_bytes / 2);
+  const bool proc_includes_pinned = offloaded_pinned_bytes > 0 && proc_delta >= offloaded_pinned_bytes / 2;
   const uint64_t planned_open_in_proc =
       sat_add(offloaded_pageable_bytes, proc_includes_pinned ? offloaded_pinned_bytes : 0);
   const uint64_t open_runtime = sat_sub(proc_delta, planned_open_in_proc);
@@ -222,7 +225,7 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
                            const os::HostMemory& after_peak, uint64_t planned_host_bytes,
                            uint64_t planned_mapped_bytes, bool allow_decrease, uint64_t floor_extra,
                            uint64_t floor_ppm, SessionObservation* obs_out) {
-  if (!profile) return false;
+  if (!profile || planned_host_bytes == 0) return false;
   bool changed = false;
 
   // 1. Detect Linux cgroup v2 accounting of pinned / device-mapped K/V.
@@ -257,13 +260,16 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
   // so unrelated host processes cannot inflate measured_extra, and lazy checkpoints/pageable K/V already budgeted in
   // planned_host_bytes are never double-counted).
   // On Linux, cuMemCreate(HOST) + cuMemMap is counted in RssShmem alongside cudaHostAlloc; on Windows, pinned/mapped
-  // allocations raise PrivateWorkingSetSize (process_anon). Detect via combined p_delta whenever process counters
-  // reflect the mapped allocation so planned mapped K/V is never mistaken for extra growth on either OS.
+  // allocations raise PrivateWorkingSetSize (process_anon). Because `mapped` is allocated eagerly while
+  // `planned_in_proc` (pageable K/V and checkpoints) may be faulted lazily (0..planned_in_proc), compare p_delta
+  // against `mapped / 2` rather than `planned_in_proc + mapped / 2`: when process counters include `mapped`,
+  // p_delta >= mapped >= mapped / 2 always holds even on hybrid sessions with planned_in_proc > mapped / 2, so
+  // partially faulted lazy bytes can never cause up to mapped / 2 to be miscounted as measured_extra.
   const uint64_t planned_in_proc = sat_sub(planned_host_bytes, mapped);
   const uint64_t p_anon = sat_sub(after_peak.process_anon, before_alloc.process_anon);
   const uint64_t p_shmem = sat_sub(after_peak.process_shmem, before_alloc.process_shmem);
   const uint64_t p_delta = sat_add(p_anon, p_shmem);
-  const bool proc_includes_mapped = mapped > 0 && p_delta >= sat_add(planned_in_proc, mapped / 2);
+  const bool proc_includes_mapped = mapped > 0 && p_delta >= mapped / 2;
   const uint64_t planned_for_proc = proc_includes_mapped ? planned_host_bytes : planned_in_proc;
   uint64_t ov = sat_sub(p_delta, planned_for_proc);
   uint64_t accounted_delta = sat_add(planned_host_bytes, ov);

@@ -3552,15 +3552,17 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
 }
 
 std::optional<os::HostMemory> Engine::begin_host_keep_measure(const plan::SessionPlan& plan) {
-  if (host_keep_measured_.load(std::memory_order_acquire)) return std::nullopt;
+  if (plan.size.host == 0 || host_keep_measured_.load(std::memory_order_acquire)) return std::nullopt;
   std::lock_guard<std::mutex> lock(host_keep_mu_);
-  // Measure only when this session is the sole live host allocation; this also lets the first real host-K/V
-  // session replace the GPU-only placeholder held at load once PrefixCache releases it.
+  // Measure only when this session actually allocates host memory and is the sole live host allocation; GPU-only
+  // sessions (plan.size.host == 0) have no host K/V or checkpoints to measure and must neither seal
+  // host_keep_measured_ nor overwrite the per-machine cached profile.
   if (host_keep_measured_.load(std::memory_order_relaxed) || host_in_use() != plan.size.host) return std::nullopt;
   return os::host_memory();
 }
 
 void Engine::observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before) {
+  if (plan.size.host == 0) return;
   const os::HostMemory after = os::host_memory();
   std::lock_guard<std::mutex> lock(host_keep_mu_);
   if (host_keep_measured_.load(std::memory_order_relaxed) || host_in_use() != plan.size.host) return;
@@ -3586,7 +3588,7 @@ void Engine::observe_first_request(uint64_t snapshot_reserved) {
   if (host_keep_measured_.load(std::memory_order_acquire)) return;
   const os::HostMemory after = os::host_memory();
   std::lock_guard<std::mutex> lock(host_keep_mu_);
-  if (!host_keep_session_pending_) return;
+  if (!host_keep_session_pending_ || host_keep_planned_host_ == 0) return;
   // Bound observation strictly to the first completed request so a long-lived single-session server never
   // ratchets measured_extra upward over subsequent requests; also skip updating if another session or a parked
   // SnapshotStore conversation modified host allocations during the first request.
