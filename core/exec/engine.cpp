@@ -2437,6 +2437,11 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
     dyn_.planned = int(kept);
     dyn_.planned_room = kept * one;
   }
+  flyx_memory_info held{};
+  api_->memory(bm_, &held);
+  dyn_.weights_at_load = held.weights;
+  dyn_.lease_at_load = budget_.weights.bytes();
+  dyn_.room_at_load = budget_.sessions_room;
   dyn_.on = true;
   if (opt_.verbose)
     log::info("flyx: per-request plans on: %d of %d experts a layer resident, at most %d (policy: %.0f%% of a request "

@@ -883,6 +883,44 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
   check(turn == again && !next.pressure && ran && after.usage.reused_tokens >= state - 1,
         "its next request admitted at once and reusing the state (" + std::to_string(after.usage.reused_tokens) +
             " tokens reused of " + std::to_string(state) + (turn ? "" : "; " + err) + ")");
+  if (!turn) return;
+  // A move whose pages take more than the ledger has left (the residency's bytes past its estimate): the weights' lease
+  // records them past the budget, the move undoes, and back where it was the lease, the sessions' room and the ledger
+  // are what they were, as the device's weights are (the lease was left the whole grow short, the room the ledger
+  // over-reported then handed to sessions).  A short session's move (no state: a request takes a 4,096-token one),
+  // the room taken but for what leaves the grow 1 MB short of it with the session's own room back (plan_move detaches
+  // it first): a grow of 512 MB.
+  cache.clear();  // its sessions' room for the short one
+  Session small(&e);
+  if (!small.init(e.plan_for_capacity(512), &err)) return check(false, "admission: a short session: " + err);
+  flyx_memory_info held{};
+  e.api()->memory(e.bmodel(), &held);
+  const uint64_t grow = 512ull << 20, own = small.bytes().device;
+  const uint64_t left = grow - (1ull << 20) > own ? grow - (1ull << 20) - own : 0;
+  std::string why;
+  Lease taken = e.ledger().reserve("test", "the room", e.ledger().available() - std::min(e.ledger().available(), left),
+                                   &why);
+  const uint64_t lease = e.budget().weights.bytes(), room = e.budget().sessions_room, used = e.ledger().used();
+  const uint64_t short_of = e.ledger().available() + own + (1ull << 20);
+  check(taken.bytes() > 0 && short_of >= g_expert_bytes && short_of < lease,
+        "the test's grow: past the room the move has, within the lease (" + std::to_string(short_of >> 20) + " MiB of " +
+            std::to_string(lease >> 20) + ")");
+  Engine::PlanEstimate past = e.plan_estimate(q, small.plan());
+  past.experts = experts + 1;
+  past.request_ms = 1e300;
+  g_sticky_bytes = short_of - g_expert_bytes;
+  e.plan_move(small, past, {}, "test: pages past the lease", &c);
+  g_sticky_bytes = 0;
+  flyx_memory_info now{};
+  e.api()->memory(e.bmodel(), &now);
+  check(c.epoch == 0 && small.seq() && now.weights == held.weights && e.budget().weights.bytes() == lease &&
+            e.budget().sessions_room == room && e.ledger().used() == used &&
+            c.why.find("the weights' lease found no room") != std::string::npos,
+        "pages past the weights' lease: undone, the lease " + std::to_string(e.budget().weights.bytes() >> 20) +
+            " MiB as before (" + std::to_string(lease >> 20) + "), the sessions' room " +
+            std::to_string(e.budget().sessions_room >> 20) + " MiB (" + std::to_string(room >> 20) + "), the ledger " +
+            std::to_string(e.ledger().used() >> 20) + " MiB in use (" + std::to_string(used >> 20) +
+            "), the device's weights back (" + c.why + ")");
 }
 
 int main(int argc, char** argv) {
