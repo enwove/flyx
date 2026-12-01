@@ -79,6 +79,24 @@ void resolved_switch(const flyx_backend_api* api, const flyx_model_desc& desc, f
     check(at(bm, 10000, FLYX_STRATA_INHERIT) == 777 && at(bm, 10000, 1000) == 777 &&
               at(bm, 10000, FLYX_STRATA_ADVISE) == 777 && at(bm, 10000, FLYX_STRATA_AT_ZERO) == 777,
           path + ": --backend-opt strata_from=777 outranks the layout's and the open's");
+    // The engine asks the backend once for a pinned switch too (freeze_auto_switch), with the rounds it timed: the
+    // copy's kernels are launched, nothing is measured (no depth, no profile record), and the advice is the option's.
+    if (api->prepare_strata_advice) {
+      flyx_strata_request req{};
+      req.n_widths = 1;
+      req.rows[0] = 1;
+      req.round_ms[0] = 10.0;
+      req.round_at = 64;
+      req.plan_id = 1;
+      req.cache_dir = "";
+      const flyx_seq_layout l{kCtx, 10000, FLYX_KV_AUTO, 2, 0, FLYX_STRATA_INHERIT};
+      flyx_strata_report r{};
+      const int rc = api->prepare_strata_advice(bm, &l, &req, &r);
+      check(rc == 0 && r.source == FLYX_STRATA_PINNED && r.points == 0 && r.strata_from == 777,
+            path + ": a pinned switch's advice: the option's, no depth measured (rc " + std::to_string(rc) +
+                ", source " + std::to_string(r.source) + ", " + std::to_string(r.points) + " depths, switch " +
+                std::to_string(r.strata_from) + ")");
+    }
     api->close(bm);
   }
 }
