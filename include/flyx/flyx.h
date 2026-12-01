@@ -29,7 +29,8 @@ extern "C" {
  * the structs (python/flyx/__init__.py) carries the number it was written
  * for and refuses a library that answers another, rather than reading a
  * struct laid out differently from the one it writes. */
-#define FLYX_API_VERSION 3u  /* 3: added mmproj_file, no_vision, vision_device, vision_quant, vision_max_tokens to flyx_load_options */
+#define FLYX_API_VERSION 4u  /* 4: added shard_file to flyx_load_options (3: mmproj_file, no_vision, vision_device,
+                                 vision_quant, vision_max_tokens) */
 FLYX_API uint32_t flyx_api_version(void);
 
 typedef struct flyx_engine flyx_engine;
@@ -77,6 +78,9 @@ typedef struct {
   const char* vision_device; /* "disk" | "host" | "gpu" | "auto" (NULL = disk: 0 VRAM, 0 locked host RAM) */
   const char* vision_quant;  /* "q8" | "exact" | "nvfp4" (NULL = q8: Q8_0 on float vision linears) */
   int32_t vision_max_tokens; /* per-image merged visual token cap (0 = auto by context size) */
+  const char* shard_file;    /* more files of a GGUF model (--shard), several separated by newlines: one of its split's
+                                files from another directory, or an extra shard such as llama.cpp's PLE-only GGUF
+                                beside its PLE-less one; NULL = none */
 } flyx_load_options;
 
 typedef struct {

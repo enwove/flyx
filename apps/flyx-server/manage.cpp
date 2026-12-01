@@ -494,6 +494,8 @@ void add_manage_routes(httplib::Server& http, Server* s) {
       return;
     for (const std::string& d : w.drafters)
       if (!require_local_path(*s, q, r, d)) return;
+    for (const std::string& f : w.eo.shards)
+      if (!require_local_path(*s, q, r, f)) return;
     w.eo.allow_path = remote_path_policy(*s, q);
     if (!s->host->start(w, &err)) return error(r, 409, err, "conflict");
     send_json(r, 202, s->host->status());

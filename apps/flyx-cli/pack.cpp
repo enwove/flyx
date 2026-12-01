@@ -38,6 +38,8 @@ namespace {
                "  --drafter-file F     a drafter to bundle (repeatable; a path or a Hugging Face name)\n"
                "  --no-auto-drafters   only the drafters named: not the repository's MTP file or DSpark drafter\n"
                "  --mmproj F           a vision projector to bundle\n"
+               "  --shard F[,F...]     more files of the GGUF model (repeatable; also --ple-file): a split's file\n"
+               "                       from another directory, or an extra shard such as llama.cpp's PLE-only GGUF\n"
                "  --recommended FILE   a JSON object: the settings measured best for this file (its header's\n"
                "                       \"recommended\")\n");
   std::exit(asked ? 0 : 2);
@@ -100,7 +102,7 @@ std::string source_name(const std::string& source) {
 
 int run(int argc, char** argv) {
   std::string model, out, mmproj, recommended_file;
-  std::vector<std::string> drafters;
+  std::vector<std::string> drafters, shards;
   bool auto_drafters = true;
   for (int i = 2; i < argc; ++i) {
     const std::string s = argv[i];
@@ -113,6 +115,14 @@ int run(int argc, char** argv) {
     else if (s == "--drafter-file") drafters.push_back(next());
     else if (s == "--no-auto-drafters") auto_drafters = false;
     else if (s == "--mmproj") mmproj = next();
+    else if (s == "--shard" || s == "--ple-file") {
+      const std::string v = next();
+      for (size_t at = 0; at <= v.size();) {
+        const size_t comma = std::min(v.find(',', at), v.size());
+        if (comma > at) shards.push_back(v.substr(at, comma - at));
+        at = comma + 1;
+      }
+    }
     else if (s == "--recommended") recommended_file = next();
     else if (!s.empty() && s[0] == '-') bad_usage("unknown option " + s);
     else if (model.empty()) model = s;
@@ -139,14 +149,14 @@ int run(int argc, char** argv) {
   // named (apps::wants_dspark).
   if (!apps::fetch_model(model, drafters, /*want_mtp=*/auto_drafters, apps::make_progress_logger("pack", 2000, {}),
                          nullptr, &fetched, &err, mmproj, /*want_vision=*/!mmproj.empty(),
-                         /*want_dspark=*/auto_drafters && drafters.empty(), /*lora=*/"", {})) {
+                         /*want_dspark=*/auto_drafters && drafters.empty(), /*lora=*/"", {}, shards)) {
     std::fprintf(stderr, "error: %s\n", err.c_str());
     return 1;
   }
   for (const auto& note : fetched.notes) std::fprintf(stderr, "pack: %s\n", note.c_str());
 
   ModelFile file;
-  if (!file.open(fetched.model, &err)) {
+  if (!file.open(fetched.model, &err, {}, fetched.shards)) {
     std::fprintf(stderr, "error: %s\n", err.c_str());
     return 1;
   }
@@ -160,9 +170,13 @@ int run(int argc, char** argv) {
   std::vector<std::filesystem::path> inputs;
   if (!recommended_file.empty()) inputs.push_back(os::to_path(recommended_file));
   auto packed_file = [&](const std::string& role, const std::string& path, const std::string& source,
-                         const nlohmann::json& header) {
+                         const nlohmann::json& header, const std::vector<std::string>& read_from = {}) {
     std::fprintf(stderr, "pack: %s %s\n", role.c_str(), source.c_str());
-    for (const auto& [name, physical] : physical_files(path, header)) {
+    // The model's files as the reader opened them (a split's, the extra shards given with it), else by its header.
+    std::vector<std::pair<std::string, std::filesystem::path>> parts;
+    for (const std::string& f : read_from) parts.push_back({os::from_path(os::to_path(f).filename()), os::to_path(f)});
+    if (parts.empty()) parts = physical_files(path, header);
+    for (const auto& [name, physical] : parts) {
       inputs.push_back(physical);
       const auto sha = sha256_of(physical);
       if (!sha) {
@@ -173,7 +187,7 @@ int run(int argc, char** argv) {
       files.push_back({{"role", role}, {"name", name}, {"source", source_name(source)}, {"sha256", *sha}});
     }
   };
-  packed_file("model", fetched.model, model, file.header());
+  packed_file("model", fetched.model, model, file.header(), file.own_paths());
   // drafter_sources lists the model file's own MTP layer first when it has one: the files' sources are its last ones.
   const size_t first_source = fetched.drafter_sources.size() - fetched.drafters.size();
   for (size_t i = 0; i < fetched.drafters.size(); ++i) {

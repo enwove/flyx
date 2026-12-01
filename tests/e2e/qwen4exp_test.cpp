@@ -14,6 +14,8 @@
 
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
+#include "core/exec/scheduler.h"
+#include "core/grammar/grammar.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/session/session.h"
@@ -144,10 +146,11 @@ std::vector<float> reference_trace(const std::string& stem, const std::vector<in
   return trace;
 }
 
-// `file`: the model file run (stem.gguf when empty), stem.json the logits it gives; `extra`: more backend
-// options.
+// `file`: the model file run (stem.gguf when empty), stem.json the logits it gives; `shards` beside it (--shard);
+// `extra`: more backend options.
 void fixture(const std::string& stem, bool parent, const std::string& backend, bool fused,
-             const std::string& file = "", const std::string& extra = "") {
+             const std::string& file = "", const std::vector<std::string>& shards = {},
+             const std::string& drafter = "", const std::string& extra = "") {
   const auto golden = nlohmann::json::parse(std::ifstream(stem + ".json"));
   const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
   const auto wanted = golden.at("logits").get<std::vector<std::vector<float>>>();
@@ -165,6 +168,8 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     opt.max_ctx = 128;
     opt.ple_placement = tier;
     opt.ple_hot_bytes = 1024;
+    opt.shards = shards;
+    opt.drafter = drafter;
     Engine engine;
     std::string err;
     require(engine.load(file.empty() ? stem + ".gguf" : file, opt, &err), err);
@@ -899,6 +904,318 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     check(fresh_generate(e, greedy) == want, "expert_direct=0: full residency's tokens");
   }
 }
+// Every prompt position's logits, a row a pass, as `backend` gives them for `file` (and `shards` beside it).
+std::vector<float> trace_of(const std::string& file, const std::vector<std::string>& shards, const std::string& backend,
+                            bool fused, int tier, const std::vector<int32_t>& prompt) {
+  EngineOptions opt = base_opts(backend, fused);
+  opt.ple_placement = tier;
+  opt.ple_hot_bytes = 1024;
+  opt.shards = shards;
+  Engine engine;
+  load_or_throw(engine, file, opt, file);
+  Session session(&engine);
+  std::string error;
+  require(session.init(&error), error);
+  const auto* api = engine.api();
+  const int vocab = engine.model().desc().vocab;
+  std::vector<float> trace(prompt.size() * vocab);
+  flyx_gen_params gen{};
+  for (size_t i = 0; i < prompt.size(); ++i) {
+    flyx_round_result result{};
+    require(api->prefill(engine.prefill_plan(), session.seq(), &prompt[i], 1, &gen) == 0, api->last_error());
+    require(api->read(session.seq(), &result) == 0, api->last_error());
+    require(api->logits(session.seq(), 0, trace.data() + i * vocab) == 0, api->last_error());
+  }
+  return trace;
+}
+
+std::string load_error(const std::string& file, const std::vector<std::string>& shards, const std::string& backend) {
+  EngineOptions opt = base_opts(backend, true);
+  opt.shards = shards;
+  Engine engine;
+  std::string err;
+  return engine.load(file, opt, &err) ? std::string() : err;
+}
+
+// Qwen4-35B-A3B's shape (make_qwen4exp.py write_qwen4) as llama.cpp writes its GGUF: under its own architecture name
+// (qwen4moe, read as qwen4exp) with the matrices that read one input merged, against Transformers in every PLE
+// placement; the same weights under qwen4exp's name with them apart giving the same bits; the GDN gate's SiLU
+// (output_gate_type); llama.cpp's PLE-less and PLE-only files (--shard) and a split whose table is a file of its own,
+// the same bits as the whole file in every placement; and its MTP layer drafting what plain decoding gives (Gate 4).
+void test_qwen4(const std::string& dir, const std::string& backend, bool fused) {
+  const std::string moe = dir + "/qwen4_moe", table = dir + "/ple-qwen4_moe.gguf";
+  const std::string split = dir + "/qwen4_split/qwen4_moe-00001-of-00003.gguf";
+  const std::string partial = dir + "/qwen4_split_partial/qwen4_moe-00001-of-00003.gguf";
+  {
+    ModelFile f;
+    std::string err;
+    require(f.open(moe + ".gguf", &err), err);
+    check(f.arch() == "qwen4moe" && f.tensor("blk.0.attn_qkv_gate.weight") && !f.tensor("blk.0.attn_qkv.weight") &&
+              f.tensor("blk.4.hc_attn_down_inject.weight"),
+          "the Qwen4 fixture is llama.cpp's layout: its architecture name, merged matrices (the MTP layer's too)");
+  }
+  fixture(moe, true, backend, fused, "", {}, "none");
+  fixture(moe, true, backend, fused, dir + "/qwen4_exp.gguf", {}, "none");
+  fixture(dir + "/qwen4_silu", true, backend, fused, "", {}, "none");
+
+  const auto prompt = nlohmann::json::parse(std::ifstream(moe + ".json")).at("prompt").get<std::vector<int32_t>>();
+  const auto whole = trace_of(moe + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt);
+  check(same_bits(trace_of(dir + "/qwen4_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt), whole),
+        "qwen4moe with merged matrices == qwen4exp with them apart, bit for bit (" + backend + ")");
+  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+    const std::string at = " (" + backend + ", PLE placement " + std::to_string(tier) + ")";
+    check(same_bits(trace_of(moe + "-no-ple.gguf", {table}, backend, fused, tier, prompt), whole),
+          "the PLE-less file with the PLE-only one beside it (--shard) == the whole file" + at);
+    check(same_bits(trace_of(split, {}, backend, fused, tier, prompt), whole),
+          "the split, its table's file in it" + at);
+    check(same_bits(trace_of(partial, {table}, backend, fused, tier, prompt), whole),
+          "the split without its table's file, the table given (--shard)" + at);
+    check(same_bits(trace_of(split, {table}, backend, fused, tier, prompt), whole),
+          "the table given takes the place of the split's own" + at);
+  }
+  if (backend == "cpu_ref") {
+    const std::string none = load_error(moe + "-no-ple.gguf", {}, backend);
+    check(none.find("--shard") != std::string::npos, "the PLE-less file alone is refused, naming --shard: " + none);
+    for (const auto& [file, why] : std::vector<std::pair<std::string, std::string>>{
+             {"qwen4_bad_both", "also holds its parts apart"},
+             {"qwen4_bad_rows", "rows"},
+             {"qwen4_yarn", "rotary scaling"},
+             {"qwen4_bad_gate", "ssm.output_gate_type"}}) {
+      const std::string err = load_error(dir + "/" + file + ".gguf", {}, backend);
+      check(err.find(why) != std::string::npos, file + " is refused: " + err);
+    }
+    const std::string again = load_error(moe + "-no-ple.gguf", {table, table}, backend);
+    check(again.find("is in") != std::string::npos, "an extra file's tensor another extra file holds: " + again);
+    {  // a split not named as one: its other files given in order
+      const auto tmp =
+          std::filesystem::temp_directory_path() / ("flyx-qwen4-split-" + std::to_string(os::process_id()));
+      std::filesystem::create_directories(tmp);
+      const std::string names[3] = {"a.gguf", "b.gguf", "c.gguf"};
+      for (int i = 0; i < 3; ++i)
+        std::filesystem::copy_file(dir + "/qwen4_split/qwen4_moe-0000" + std::to_string(i + 1) + "-of-00003.gguf",
+                                   tmp / names[i], std::filesystem::copy_options::overwrite_existing);
+      const std::string a = (tmp / names[0]).string(), b = (tmp / names[1]).string(), c = (tmp / names[2]).string();
+      check(same_bits(trace_of(a, {b, c}, backend, fused, FLYX_PLE_GPU, prompt), whole),
+            "a split not named as one, its other files given in order");
+      const std::string few = load_error(a, {b}, backend);
+      check(few.find("in order (--shard)") != std::string::npos, "... and refused with one of them missing: " + few);
+      std::error_code ignored;
+      std::filesystem::remove_all(tmp, ignored);
+    }
+    {  // the server's scheduler opens the model file itself, with the files given beside it
+      EngineOptions eo = base_opts(backend, fused);
+      SchedulerOptions so;
+      so.max_sessions = 1;
+      std::string err;
+      eo.shards = {table};
+      Scheduler with(partial, eo, so);
+      check(with.ok(&err), "a scheduler opens the split without its table's file, the table given: " + err);
+      eo.shards.clear();
+      Scheduler without(partial, eo, so);
+      check(!without.ok(&err) && err.find("missing split GGUF shard 3 of 3") != std::string::npos,
+            "... and without it is refused: " + err);
+    }
+    const std::string missing = load_error(partial, {}, backend);
+    check(missing.find("missing split GGUF shard 3 of 3") != std::string::npos,
+          "a split's missing file without the table beside it is refused: " + missing);
+    const std::string twice = load_error(moe + ".gguf", {moe + "-no-ple.gguf"}, backend);
+    check(twice.find("is in") != std::string::npos, "an extra file of tensors the model has is refused: " + twice);
+    const std::string moved = std::filesystem::path(split).filename().string();
+    check(load_error(dir + "/qwen4_split_partial/" + moved, {dir + "/qwen4_split/qwen4_moe-00003-of-00003.gguf"},
+                     backend)
+              .empty(),
+          "a split's file given from another directory is that file");
+  }
+
+  // Gate 4: the file's MTP layer drafts what plain decoding gives, greedy and sampled.
+  auto opt = base_opts(backend, fused);
+  Engine plain;
+  load_or_throw(plain, moe + ".gguf", opt, "qwen4 plain");
+  const auto want_greedy = fresh_generate(plain, make_text_req(prompt, 12, false));
+  const auto want_sampled = fresh_generate(plain, make_text_req(prompt, 12, true));
+  opt.drafter = "mtp";
+  Engine mtp;
+  load_or_throw(mtp, moe + ".gguf", opt, "qwen4 mtp");
+  check(mtp.model().drafters() == 1, "the Qwen4 file's MTP layer drafts");
+  check(fresh_generate(mtp, make_text_req(prompt, 12, false)) == want_greedy, "qwen4 MTP greedy == plain (Gate 4)");
+  check(fresh_generate(mtp, make_text_req(prompt, 12, true)) == want_sampled, "qwen4 MTP sampled == plain (Gate 4)");
+  // The target without its MTP layer (qwen4moe) beside that layer in a file under qwen4exp's name: one model.
+  opt.drafter_files = {dir + "/mtp-qwen4_moe.gguf"};
+  Engine beside;
+  load_or_throw(beside, moe + "-no-mtp.gguf", opt, "qwen4 mtp beside");
+  check(beside.model().drafters() == 1, "an MTP layer's qwen4exp file drafts beside a qwen4moe target");
+  check(fresh_generate(beside, make_text_req(prompt, 12, false)) == want_greedy &&
+            fresh_generate(beside, make_text_req(prompt, 12, true)) == want_sampled,
+        "... the tokens plain decoding gives (Gate 4)");
+
+  // GGML blocks: the merged matrices' rows as views of Q8_0 blocks, the bits of the separate ones'.
+  check(same_bits(trace_of(dir + "/qwen4_q8.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt),
+                  trace_of(dir + "/qwen4_q8_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt)),
+        "Q8_0 merged matrices == Q8_0 parts, bit for bit (" + backend + ")");
+}
+
+// A prompt across the boundary of a QSA layer's rows that attend to every position before them (qwen4_wide: 16 groups
+// kept, positions 0 to 66 dense) in passes laid out two ways, every one longer than a round's rows: fresh (64 + 56
+// rows: 3 dense rows in the second pass) and resumed at 32 (32 + 64 + 24: 35 dense rows in the second).  A row's
+// result does not depend on its pass (numerics.md: K): the same state byte for byte, the same last logits, and those
+// against Transformers.
+void test_qwen4_passes(const std::string& dir, const std::string& backend, bool fused) {
+  const auto golden = nlohmann::json::parse(std::ifstream(dir + "/qwen4_wide.json"));
+  const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
+  const auto wanted = golden.at("logits").back().get<std::vector<double>>();
+  EngineOptions opt = base_opts(backend, fused);
+  opt.max_ctx = 256;
+  opt.prefill_chunk = 64;
+  Engine engine;
+  load_or_throw(engine, dir + "/qwen4_wide.gguf", opt, "qwen4_wide");
+  const auto* api = engine.api();
+  const int vocab = engine.model().desc().vocab;
+  auto state = [&](const std::vector<int>& passes, std::vector<float>* last) {
+    Session s(&engine);
+    std::string err;
+    require(s.init(&err), err);
+    flyx_gen_params gen{};
+    int at = 0;
+    for (int n : passes) {
+      require(api->prefill(engine.prefill_plan(), s.seq(), prompt.data() + at, n, &gen) == 0, api->last_error());
+      flyx_round_result r{};
+      require(api->read(s.seq(), &r) == 0, api->last_error());
+      at += n;
+    }
+    require(at == int(prompt.size()), "the passes cover the prompt");
+    last->resize(size_t(vocab));
+    require(api->logits(s.seq(), backend == "cuda" ? 0 : passes.back() - 1, last->data()) == 0, api->last_error());
+    require(api->checkpoint(s.seq(), 0) == at, "checkpoint at the prompt's end");
+    uint64_t bytes = 0;
+    require(api->snapshot_bytes(s.seq(), 0, 0, &bytes) == 0, api->last_error());
+    std::vector<uint8_t> out(static_cast<size_t>(bytes));
+    void* data = out.data();
+    const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, bytes)};
+    require(api->snapshot_save(s.seq(), 0, 0, &pieces, bytes) == at, api->last_error());
+    return out;
+  };
+  std::vector<float> fresh_last, resumed_last;
+  const auto fresh = state({64, 56}, &fresh_last), resumed = state({32, 64, 24}, &resumed_last);
+  check(fresh == resumed, "a prompt's state across the dense/QSA boundary does not depend on its passes (" + backend +
+                              ")");
+  check(same_bits(fresh_last, resumed_last), "... nor its last logits");
+  double maximum = 0;
+  for (int j = 0; j < vocab; ++j)
+    maximum = std::max(maximum, std::abs(double(fresh_last[size_t(j)]) - wanted[size_t(j)]));
+  std::printf("qwen4_wide last logits max absolute error %.8g\n", maximum);
+  check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "qwen4_wide against Transformers");
+}
+
+// A conversation of one user message.
+std::vector<ChatMessage> user_says(const std::string& text) {
+  ChatMessage m;
+  m.role = "user";
+  m.content = text;
+  return {m};
+}
+
+// A small ChatML template of Qwen's tagged replies (thinking, XML tool calls), standing in for the one a Qwen4 GGUF
+// lacks (--chat-template): Qwen4Tokenizer renders in code and is not public.
+constexpr const char* kTaggedTemplate = R"({%- if tools %}<|im_start|>system
+<tools>{% for t in tools %}{{ t | tojson }}{% endfor %}</tools>
+<tool_call>
+<function=NAME>
+<parameter=NAME>
+VALUE
+</parameter>
+</function>
+</tool_call><|im_end|>
+{% endif %}{%- for m in messages %}<|im_start|>{{ m.role }}
+{{ m.content }}<|im_end|>
+{% endfor %}{%- if add_generation_prompt %}<|im_start|>assistant
+{% if enable_thinking is defined and enable_thinking is false %}<think>
+
+</think>
+
+{% else %}<think>
+{% endif %}{%- endif %})";
+
+// Qwen4's tokenizer marks <think>, </think>, <tool_call> and <tool_response> (and their closers) special, which
+// Qwen3.x's does not.  Here: text a client sends holding them is text (only what the template writes is read for
+// special tokens), a reply's special markers decode to their text and split its thinking, and grammars and thinking
+// budgets write the special token, never the tag spelled out (formats.cpp reply_tokens).  A file without a template
+// says to give one.
+void test_qwen4_chat(const std::string& dir) {
+  const std::string file = dir + "/qwen4_moe.gguf";
+  const auto markers = nlohmann::json::parse(std::ifstream(dir + "/qwen4_moe.json")).at("markers");
+  const int32_t think = markers.at("<think>"), think_end = markers.at("</think>");
+  const int32_t call = markers.at("<tool_call>"), call_end = markers.at("</tool_call>");
+  EngineOptions opt = base_opts("cpu_ref", true);
+  {
+    Engine bare;
+    load_or_throw(bare, file, opt, "qwen4 without a template");
+    RenderedChat rc;
+    std::string err;
+    check(!bare.chat().ok() && !bare.chat().render(user_says("hi"), {}, ChatOptions{}, &rc, &err) &&
+              err.find("--chat-template") != std::string::npos,
+          "a file without a chat template says to give one: " + err);
+  }
+  opt.chat_template = kTaggedTemplate;
+  Engine engine;
+  load_or_throw(engine, file, opt, "qwen4 with a template");
+  const Tokenizer& tok = engine.tokenizer();
+  for (int32_t id : {think, think_end, call, call_end}) check(tok.special(id), "the marker is a special token");
+  check(tok.decode({think, think_end}) == "<think></think>", "special markers decode to their text");
+  const std::vector<TextSpan> all = {{0, std::string("</think>").size()}};
+  check(tok.encode("</think>", &all) == std::vector<int32_t>{think_end}, "a template's marker is its special token");
+  const std::vector<TextSpan> client;  // no span of it the template's
+  check(tok.encode("</think>", &client).size() > 1, "a client's marker text is text");
+
+  // A user's markers stay text; the template's are its tokens.
+  RenderedChat rc;
+  std::string err;
+  require(engine.chat().render(user_says("say <think> or </tool_call>"), {}, ChatOptions{}, &rc, &err), err);
+  const auto ids = tok.encode(rc.text, &rc.literal);
+  check(std::count(ids.begin(), ids.end(), think) == 1 && std::count(ids.begin(), ids.end(), call_end) == 0,
+        "the user's <think> and </tool_call> are text, the generation prompt's <think> its token");
+  check(rc.in_reasoning && std::string(engine.chat().format()) == "qwen3_coder", "a tagged format, thinking open");
+
+  // A reply's special markers decode to text the parser splits on.
+  auto parser = engine.chat().parser(rc, nullptr);
+  std::string reasoning, content;
+  const std::string reply = tok.decode(tok.encode("ab", &client)) + tok.decode({think_end}) + "\n";
+  for (const auto& events : {parser->feed(reply), parser->feed("answer"), parser->finish()})
+    for (const auto& e : events) (e.kind == OutputEvent::kReasoning ? reasoning : content) += e.text;
+  check(reasoning == "ab" && content.find("answer") != std::string::npos,
+        "the reply's </think> token ends its thinking: '" + reasoning + "' / '" + content + "'");
+
+  // The thinking budget's markers: the format's text, as the tokenizer writes it with special tokens read.
+  std::string open, close;
+  check(engine.chat().thinking_markers(&open, &close) && close == "</think>", "the format's thinking markers");
+
+  // A grammar takes the special tokens where it writes a tag, and never the tag spelled out.
+  const std::vector<ojson> tools = {ojson::parse(R"({"type": "function", "function": {"name": "get_time",
+    "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}, "required": ["tz"]}}})")};
+  ChatOptions off;
+  off.enable_thinking = false;
+  require(engine.chat().render(user_says("time?"), tools, off, &rc, &err), err);
+  ReplyRules rules;
+  rules.tools = ReplyRules::kForced;
+  rules.forced = "get_time";
+  const std::string tag = engine.chat().reply_grammar(tools, rules, rc);
+  require(!tag.empty(), "a forced call's grammar");
+  Grammar& g = engine.grammar();
+  auto admits = [&](const std::vector<int32_t>& reply) {
+    std::string why;
+    auto m = g.matcher(tag, &why);
+    require(m != nullptr, why);
+    for (int32_t t : reply)
+      if (!m->accept(t)) return false;
+    return m->can_end();
+  };
+  const std::string body = "\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n";
+  std::vector<int32_t> with_tokens{call};
+  for (int32_t t : tok.encode(body, &client)) with_tokens.push_back(t);
+  with_tokens.push_back(call_end);
+  check(admits(with_tokens), "a forced call written with the special <tool_call> and </tool_call>");
+  check(!admits(tok.encode("<tool_call>" + body + "</tool_call>", &client)), "never the tags spelled out in text");
+}
+
 }  // namespace
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
@@ -926,7 +1243,10 @@ int main(int argc, char** argv) {
     fixture(dir + "/qwen4exp_mixed", true, backend, fused);
     // Separately stored gate and up in MXFP4: the prompt pass takes the 64-row kernel, and with moe_mmq=0 the 16-row.
     fixture(dir + "/qwen4exp_mmq", true, backend, fused);
-    if (backend == "cuda") fixture(dir + "/qwen4exp_mmq", true, backend, fused, "", ",moe_mmq=0");
+    if (backend == "cuda") fixture(dir + "/qwen4exp_mmq", true, backend, fused, "", {}, "", ",moe_mmq=0");
+    test_qwen4(dir, backend, fused);
+    test_qwen4_passes(dir, backend, fused);
+    if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);
     if (backend == "cuda") test_mapped_separate(dir, fused);

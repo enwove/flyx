@@ -351,6 +351,7 @@ void test_ring_publish();
 void test_quantize_nvfp4();
 void test_hc();
 void test_sparse_index();
+void test_sparse_index_wide(bool fp8, bool rotary);
 void test_ple();
 void test_gdn(const GdnDims d, const int rows, const double tol);
 void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const double tol);

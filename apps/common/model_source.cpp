@@ -808,7 +808,7 @@ bool attach_dspark(const hub::Repo& repo, const std::vector<HubGguf>& ggufs, con
     // that the tap indices, vocabulary and tensor dimensions are compatible with this target.
     if (!target) {
       target.emplace();
-      if (!target->open(out->model, err, allow_path)) return false;
+      if (!target->open(out->model, err, allow_path, out->shards)) return false;
     }
     std::string why;
     if (target->add(path, &why, allow_path, ModelFile::CompanionRole::Drafter)) {
@@ -838,8 +838,12 @@ bool attach_dspark(const hub::Repo& repo, const std::vector<HubGguf>& ggufs, con
 bool fetch_model(const std::string& model, const std::vector<std::string>& drafters, bool want_mtp,
                  const hub::ProgressFn& progress, const std::atomic<bool>* stop, Fetched* out, std::string* err,
                  const std::string& mmproj, bool want_vision, bool want_dspark, const std::string& lora,
-                 const PathAllowFn& allow_path) {
+                 const PathAllowFn& allow_path, const std::vector<std::string>& shards) {
   *out = {};
+  for (const std::string& f : shards) {  // a path as given where it is one, else with its "~" expanded
+    if (allow_path && !allow_path(f)) return *err = f + ": path is not allowed by remote path policy", false;
+    out->shards.push_back(exists_on_disk(f) ? f : expand_tilde(f));
+  }
   hub::Repo repo;
   if (!one(model, progress, stop, &out->model, &repo, err, allow_path)) return false;
   out->name = model_name_of(out->model, repo.id.empty());
@@ -1051,7 +1055,7 @@ bool fetch_named(std::string* model, EngineOptions* eo, std::string* err) {
   auto progress = make_progress_logger("flyx", 2000);
   Fetched f;
   if (!fetch_model(*model, eo->drafter_files, wants_mtp(*eo), progress, nullptr, &f, err, eo->mmproj_file, eo->vision,
-                   wants_dspark(*eo, eo->drafter_files), eo->lora_file))
+                   wants_dspark(*eo, eo->drafter_files), eo->lora_file, {}, eo->shards))
     return false;
   if (f.model != *model) std::fprintf(stderr, "flyx: %s is %s\n", model->c_str(), f.model.c_str());
   for (size_t i = 0; i < eo->drafter_files.size() && i < f.drafters.size(); ++i)
@@ -1063,6 +1067,7 @@ bool fetch_named(std::string* model, EngineOptions* eo, std::string* err) {
   eo->mmproj_file = f.mmproj;
   if (f.lora != eo->lora_file) std::fprintf(stderr, "flyx: %s is %s\n", eo->lora_file.c_str(), f.lora.c_str());
   eo->lora_file = f.lora;
+  eo->shards = f.shards;
   return true;
 }
 

@@ -99,13 +99,24 @@ bool write_packed(const ModelFile& file, const nlohmann::json& extra, const std:
 // metadata becomes header["gguf"], the vocabulary the tokenizer tables, and
 // the tensors keep their GGUF names; models/<arch> knows which is which.
 // The multi-file overload also opens and maps all shards of a split GGUF
-// (split.count > 1), keeping them alive in `maps`.
+// (split.count > 1), keeping them alive in `maps`, and the files given
+// beside it (`shards`, --shard: ModelFile::open), as llama.cpp's loader takes
+// them (ggml-org/llama.cpp#31185):
+//   * a file named like one of the split's numbered files is that file, from
+//     where it is given; a split whose first file is not named so takes its
+//     other files given in order;
+//   * any other file is an extra shard, its tensors added to the model's (its
+//     own split numbering ignored, the tensors counted as found);
+//   * an extra shard of one tensor (llama.cpp's PLE-only file) replaces the
+//     model's tensor of that name, and a numbered split holding only that
+//     tensor is skipped, or may be absent: then the split's declared tensor
+//     count must be the ones found and the ones given beside it.
 bool is_gguf(const uint8_t* data, size_t size);
 bool read_gguf(const uint8_t* data, size_t size, const std::string& path, ModelFile::Contents* out,
                std::string* err, bool need_tokenizer = true);
 bool read_gguf(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string& path,
                ModelFile::Contents* out, std::string* err, bool need_tokenizer = true,
-               const PathAllowFn& allow_path = {});
+               const PathAllowFn& allow_path = {}, const std::vector<std::string>& shards = {});
 
 // A block drafter as published (drafter_dir.cpp): a directory with its config.json and *.safetensors,
 // read with its original tensor names and configuration.  The shards stay mapped in `maps`.

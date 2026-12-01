@@ -184,7 +184,7 @@ The image is the release build of this checkout — 218 MB for two GPU architect
 
 | Dimension | Supported | Notes |
 |---|---|---|
-| Architectures | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, text and vision), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, sparse MoE), Llama (MiniCPM5-1B) | Llama from `.flyx` only |
+| Architectures | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, text and vision), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, sparse MoE), Llama (MiniCPM5-1B) | Llama from `.flyx` only |
 | Speculative drafters | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, prompt lookup | MTP and DSpark attach automatically; DFlash2, DFlash, DSpine and EAGLE-4 are companion files (`--drafter-file`, or **Draft with it** in the dashboard) |
 | Vision | Image input with an `mmproj` projector, fetched automatically from the model's Hub repo | Qwen3.5, Qwen3.8, Qwen4Exp and Inkling-2-Mini |
 | Documents | PDF, Word, PowerPoint, Excel and text files in the OpenAI and Anthropic APIs, read in process ([document input](docs/server.md#document-input)) | Scanned PDF pages go as images to a model with vision |

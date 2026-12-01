@@ -80,7 +80,8 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
         throw std::runtime_error(what + "the model has a DSpark drafter already");
       sources_.block_beside = true;
       block_companion_ = i;
-    } else if (mtp && GgufMeta::is_header(h) && h.value("arch", "") == target.arch) {
+    } else if (mtp && GgufMeta::is_header(h) &&
+               canonical_architecture(h.value("arch", "")) == canonical_architecture(target.arch)) {
       if (!target.gguf) throw std::runtime_error(what + "an MTP layer from a GGUF file goes with a GGUF model");
       if (sources_.mtp) throw std::runtime_error(what + "the model has its MTP layer already");
       const GgufMeta cm(h);

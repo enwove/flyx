@@ -222,9 +222,13 @@ int32_t find_added_token(const ModelFile& file, std::string_view content);
 // The model in a file, by its architecture; null with *err set if the file
 // cannot be read as one.
 std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::string* err);
-// The architectures open() knows, as model files name theirs, whose GGUF files it reads (a Llama: .flyx only).
+// The architectures open() knows, as model files name theirs, whose GGUF files it reads (a Llama: .flyx only),
+// another name for one of them included (qwen4moe: qwen4exp's model).
 std::vector<std::string> architectures();
 // The architectures open() opens with a vision projector (--mmproj).
 std::vector<std::string> vision_architectures();
+// The architecture whose model open() builds for a file of architecture `name` (`name` for an architecture it
+// does not know): files of one model under two names (a target and its MTP layer's file) compare by it.
+std::string canonical_architecture(std::string_view name);
 
 }  // namespace flyx::models

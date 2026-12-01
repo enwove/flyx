@@ -1,6 +1,9 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """Claude Code sessions and their subagents can submit identical histories concurrently.
 
+OpenAI chat completions do the same with x-flyx-session-id and the body's prompt_cache_key: a request that names
+its session supersedes only its own conversation, as a Messages request naming its Claude Code session does.
+
 See https://code.claude.com/docs/en/llm-gateway-protocol#request-headers
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -94,6 +97,43 @@ def check(url):
                 failures.append(("running", first, second, first_status, second_status))
             elif expected == 200:
                 assert queued == 1 and first_reply["usage"]["output_tokens"] == 1024, queued
+
+        # OpenAI chat completions name a session with x-flyx-session-id (and Claude Code's headers, and the body's
+        # prompt_cache_key): a named session supersedes only its own conversation, as a Messages one does.
+        def chat(identity, content, tokens=8):
+            session, agent = identity
+            headers = {}
+            if session:
+                headers["x-flyx-session-id"] = session
+            if agent:
+                headers["x-claude-code-agent-id"] = agent
+            body = {"model": model, "max_tokens": tokens, "temperature": 0,
+                    "messages": [{"role": "user", "content": content}]}
+            return post(client, "/v1/chat/completions", body, headers)
+
+        def keyed(cache):
+            body = {"model": model, "max_tokens": 8, "temperature": 0, "prompt_cache_key": cache,
+                    "messages": [{"role": "user", "content": "Hello"}]}
+            return post(client, "/v1/chat/completions", body, {})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for first, second, expected in (
+                (*main, 200), (*agent, 200), (main[0], agent[0], 200), (agent[0], agent[0], 409),
+                (main[0], unknown, 409), (unknown, main[0], 409), (unknown, unknown, 409),
+            ):
+                (first_status, _), (second_status, _), queued = queued_pair(
+                    client, pool, blocker, lambda: chat(first, "Hello"), lambda: chat(second, "Hello"))
+                if (first_status, second_status) != (expected, 200):
+                    failures.append(("chat", first, second, first_status, second_status))
+                elif expected == 200:
+                    assert queued == 2, queued
+            for pair, expected in ((("cache-one", "cache-two"), 200), (("cache-one", "cache-one"), 409)):
+                (first_status, _), (second_status, _), queued = queued_pair(
+                    client, pool, blocker, lambda: keyed(pair[0]), lambda: keyed(pair[1]))
+                if (first_status, second_status) != (expected, 200):
+                    failures.append(("prompt_cache_key", pair, first_status, second_status))
+                elif expected == 200:
+                    assert queued == 2, queued
 
         # A live Messages stream superseded by a replacement for the same conversation ends cleanly
         # with message_stop (no SSE error event, which would trigger SDK retries).

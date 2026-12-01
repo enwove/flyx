@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // What each program node runs on its block: the generic implementation of every
 // region; fused=true is the override regions/plan.cpp may pick.
+#include <algorithm>
 #include <bit>
 
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
@@ -1035,9 +1036,39 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                    a.index_k_norm.w,
                    a.index_q_norm.eps,
                    a.index_q_norm.offset};
-    indexed_attention(ix, rv.b.index_proj, s->index_keys.at(a.index_state), s->index_scores,
-                      s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf, kv, nh, nkv, hd,
-                      a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, R, s->P, tree, st);
+    float* keys = s->index_keys.at(a.index_state);
+    // A prompt pass's rows that see no more groups than the layer keeps attend to every position before them: the
+    // causal attention a layer without an indexer runs in a pass of R rows, their index keys written for the rows
+    // after them.  The kernel is the pass's, never by how many of its rows are such (numerics.md: K): a pass of more
+    // than a round's rows takes the tensor cores where attention() would give it them, else attention() as for R; a
+    // pass of a round's rows or fewer computes as a round, its rows all QSA as a round's (the device keeps their
+    // positions), whatever they see.
+    const int keep = a.budget / a.group;
+    const bool wide = !ps.round && !tree && R > FLYX_MAX_ROWS;
+    const int dense = wide ? std::clamp((keep + 1) * a.group - 1 - s->position, 0, R) : 0;
+    if (dense > 0) {
+      index_keys(ix, rv.b.index_proj, keys, dense, s->P, st);
+      const float scale = 1.f / std::sqrt(float(hd));
+      const float* gate = a.gate ? rv.b.proj + nh * hd : nullptr;
+      const bool tensor_cores = !L.round_rows && opts(L).attention != kAttnSplit;
+      if (!tensor_cores || !attention_flash(rv.b.qbuf, kb.ref(), nh, nkv, hd, dense, scale, s->P, gate, rv.ld_proj,
+                                            rv.b.act, nh * hd, L))
+        attention_split(rv.b.qbuf, kb.ref(), nh, nkv, hd, dense, true, 0, scale, s->P, gate, rv.ld_proj, rv.b.act,
+                        nh * hd, rv.b.part, kPrefillSplits, L);
+    }
+    if (dense < R) {
+      const DevParams* P = s->P;
+      if (dense > 0) {
+        shift_params(s->P, s->P_shift, dense, st);
+        P = s->P_shift;
+        if (ix.rope.pos_3d) ix.rope.pos_3d += 3 * dense;
+      }
+      const size_t q_row = size_t(nh) * hd;
+      indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, keys, s->index_scores,
+                        s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf + dense * q_row, kv, nh,
+                        nkv, hd, a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
+                        rv.b.act + dense * q_row, R - dense, P, tree, st);
+    }
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
     return;
   }

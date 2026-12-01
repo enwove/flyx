@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <climits>
 #include <limits>
+#include <set>
 #include <vector>
 
 #include "models/drafters/registry.h"
@@ -72,6 +73,8 @@ class Decoder final : public Model {
   };
   int hc_block(int phase, const std::string& prefix, int rank, double eps);
   int gdn_block(const std::string& prefix);
+  void split_merged(const std::string& prefix, const char* merged, const char* first, int64_t first_rows,
+                    const char* second, int64_t second_rows);
   int attn_block(const std::string& prefix, int ratio, bool draft, const GgufMeta& m, double eps);
   int moe_block(const std::string& prefix, const GgufMeta& m);
   int ple_block(const std::string& prefix);
@@ -79,11 +82,43 @@ class Decoder final : public Model {
   int h_ = 0, streams_ = 0, rank_ = 0, wide_ = 0, vocab_ = 0;
   int embed_ = -1, head_ = -1;
   bool dense_only_ = false;
+  int out_gate_act_ = 1;  // flyx_gdn_block::out_gate_act
   double eps_ = 0;
   std::vector<uint64_t> multipliers_, offsets_, moduli_;
+  std::set<std::string> split_;  // merged matrices whose parts are views already
   std::vector<flyx_node> trunk_;
   drafters::DrafterRegistry drafters_reg_;
 };
+
+// llama.cpp's converter writes two matrices that read the same input as one, their rows one after the other
+// (ggml-org/llama.cpp#31028, #32102: [a | b] along the output rows), from an unquantized checkpoint: a GDN layer's
+// attn_qkv and attn_gate as attn_qkv_gate, ssm_beta and ssm_alpha as ssm_beta_alpha, and every layer's hyper-connection
+// down and inject as hc_{attn,ffn}_down_inject.  Its loader takes either.  Here each part is a view of its rows of the
+// merged matrix under the part's own name (rows are whole blocks in every GGUF type: a row range is a byte range), so
+// the blocks read the weights they read from a file with them apart; no tensor is rewritten.
+void Decoder::split_merged(const std::string& prefix, const char* merged, const char* first, int64_t first_rows,
+                           const char* second, int64_t second_rows) {
+  const flyx_tensor_view* m = tables_.tensor(prefix + merged);
+  if (!m || !split_.insert(prefix + merged).second) return;
+  require(!tables_.has(prefix + first) && !tables_.has(prefix + second),
+          prefix + merged + ": the file also holds its parts apart");
+  // A scale beside it (F8_E4M3, NVFP4: NAME.scale) would be its parts' to apply, which their views do not find.
+  const std::string stem = std::string(merged).substr(0, std::string(merged).size() - std::string(".weight").size());
+  require(!tables_.has(prefix + stem + ".scale"), prefix + merged + ": a merged matrix with a scale is not read");
+  require(m->ndim == 2 && m->shape[0] == first_rows + second_rows && m->nbytes % uint64_t(m->shape[0]) == 0,
+          prefix + merged + ": not " + std::to_string(first_rows) + " + " + std::to_string(second_rows) + " rows");
+  const uint64_t row_bytes = m->nbytes / uint64_t(m->shape[0]);
+  int64_t at = 0;
+  for (const auto& [name, rows] : {std::pair{first, first_rows}, std::pair{second, second_rows}}) {
+    flyx_tensor_view part = *m;
+    part.shape[0] = rows;
+    part.data = static_cast<const uint8_t*>(m->data) + uint64_t(at) * row_bytes;
+    part.nbytes = uint64_t(rows) * row_bytes;
+    part.file_offset = m->file_offset + uint64_t(at) * row_bytes;
+    tables_.add_view(prefix + name, part);
+    at += rows;
+  }
+}
 
 int Decoder::hc_block(int phase, const std::string& prefix, int rank, double eps) {
   flyx_block b{};
@@ -94,6 +129,7 @@ int Decoder::hc_block(int phase, const std::string& prefix, int rank, double eps
   c.streams = streams_;
   c.rank = rank;
   c.norm.w = c.down = c.up = c.inject = -1;
+  if (phase == FLYX_HC_MIX) split_merged(prefix, "down_inject.weight", "down.weight", rank, "inject.weight", streams_);
   if (phase == FLYX_HC_MIX || phase == FLYX_HC_COLLAPSE) {
     c.norm = tables_.norm(prefix + "norm.weight", wide_, 0, eps);
     c.down = tables_.weight(prefix + "down.weight", {rank, wide_});
@@ -107,7 +143,8 @@ int Decoder::gdn_block(const std::string& p) {
   flyx_block b{};
   b.kind = FLYX_BLOCK_GDN;
   auto& g = b.gdn;
-  g.body_only = g.out_gate_act = 1;
+  g.body_only = 1;
+  g.out_gate_act = out_gate_act_;
   g.norm.w = -1;
   g.hidden = h_;
   g.nk = meta_.count("ssm.group_count");
@@ -117,6 +154,8 @@ int Decoder::gdn_block(const std::string& p) {
   const int v = product(g.nv, g.dv), q = product(2, product(g.nk, g.dk));
   require(g.nv % g.nk == 0 && q <= INT_MAX - v && v == meta_.count("ssm.inner_size"), "inconsistent GDN dimensions");
   const int channels = q + v;
+  split_merged(p, "attn_qkv_gate.weight", "attn_qkv.weight", channels, "attn_gate.weight", v);
+  split_merged(p, "ssm_beta_alpha.weight", "ssm_beta.weight", g.nv, "ssm_alpha.weight", g.nv);
   g.head_order = FLYX_GDN_HEADS_TILED;
   g.decay = FLYX_GDN_DECAY_NEG_EXP;
   g.qkv = tables_.weight(p + "attn_qkv.weight", {channels, h_});
@@ -162,6 +201,11 @@ int Decoder::attn_block(const std::string& p, int ratio, bool draft, const GgufM
   require(sections[0] + sections[1] + sections[2] == uint64_t(a.rot_dim / 2) && sections[3] == 0,
           "invalid RoPE sections");
   a.mrope_interleaved = 1;
+  // Rotary scaling (llama.cpp's converter writes rope.scaling.type and .factor where the checkpoint's
+  // rope_parameters name a rope_type other than "default"): the rotary here is the plain one, which scaled
+  // positions would read as other positions.
+  require(m.text_or("rope.scaling.type", "none") == "none" && m.real_or("rope.scaling.factor", 1) == 1,
+          "rotary scaling (rope.scaling.type '" + m.text_or("rope.scaling.type", "none") + "') is not supported");
   a.theta = m.real_or("rope.freq_base", 10000000);
   a.gate = FLYX_GATE_PER_HEAD;
   const int q = product(a.n_heads, a.head_dim), kv = product(a.n_kv, a.head_dim);
@@ -308,6 +352,13 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   require(h_ <= kMaxWidth && token && token->ndim == 2 && token->shape[0] <= kMaxVocab, "invalid embedding dimensions");
   vocab_ = int(token->shape[0]);
   eps_ = m.real_or("attention.layer_norm_rms_epsilon", 1e-6);
+  // The GDN output gate's activation (Transformers' output_gate_type, its hidden_act where unset): sigmoid in
+  // Qwen3.8-Flash-Next, the only one llama.cpp's qwen4exp graph computes, so a file that does not name it has that.
+  const std::string gate = m.has("ssm.output_gate_type") && m.at("ssm.output_gate_type").is_string()
+                               ? m.at("ssm.output_gate_type").get<std::string>()
+                               : m.has("ssm.output_gate_type") ? "" : "sigmoid";
+  require(gate == "sigmoid" || gate == "silu", "ssm.output_gate_type '" + gate + "' (sigmoid or silu)");
+  out_gate_act_ = gate == "sigmoid" ? 1 : 0;
   trained_ctx_ = m.count("context_length");
   kv_fp8_by_default_ = false;
   verify_scales_with_width_ = true;
@@ -327,7 +378,10 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
     require(layers[0] < uint64_t(n) && (layers[0] + 1) % interval != 0, "invalid PLE layer");
     ple_layer = int(layers[0]);
   }
-  require((ple_layer >= 0) == tables_.has(kPleTable), "incomplete PLE table metadata");
+  require(ple_layer < 0 || tables_.has(kPleTable),
+          std::string("PLE metadata without its table (") + kPleTable +
+              "): give the model's PLE-only GGUF beside it with --shard");
+  require(ple_layer >= 0 || !tables_.has(kPleTable), "a PLE table without its metadata (ple.layers)");
 
   drafters::TargetSpec target{};
   target.arch = file.arch();
