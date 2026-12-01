@@ -70,7 +70,12 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     return std::all_of(ws.begin(), ws.end() - 1, [&](int w) { return w != f.down && partner[w] == f.down; }) &&
            partner[f.down] == first(f);
   };
-  const bool mapped = o.expert_direct && expert_pages_supported();
+  // The driver's host pages are probed only where a layer has cold experts: a model that keeps every expert on the
+  // device (a dense one too) never maps one, and a refused probe must not fail its load.
+  const bool any_cold = std::any_of(d.blocks, d.blocks + d.n_blocks, [&](const flyx_block& b) {
+    return b.kind == FLYX_BLOCK_MOE && o.gpu_experts < b.moe.n_experts;
+  });
+  const bool mapped = any_cold && o.expert_direct && expert_pages_supported();
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
     if (o.gpu_layers != INT_MAX && b.kind == FLYX_BLOCK_MTP) {

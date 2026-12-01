@@ -319,6 +319,50 @@ void page_move_faults() {
   require(reads(v, 0x11) && reads(v + gran, 0x33), "the view page, unrefused, reads its new backing");
 }
 
+// The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
+// never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
+// Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
+// the probe ran again at each.  The probe is the process's once: a run of its own (cuda_loader_test probe-refused).
+int probe_refused_main() {
+  CK(cudaSetDevice(0));
+  constexpr int e = 2, k = 256;
+  std::vector<uint8_t> data(e * 2 * k * 272);
+  flyx_tensor_view gu{"gate_up", FLYX_DT_GGML_Q8_0, 3, {e, 2 * k, k}, data.data(), data.size()};
+  flyx_tensor_view down{"down", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
+  flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
+  flyx_weight weights[] = {{&gu}, {&down}, {&router}};
+  weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  b.moe.hidden = b.moe.inter = k;
+  b.moe.n_experts = e;
+  b.moe.top_k = 2;
+  b.moe.router = 2;
+  b.moe.router_bias = -1;
+  b.moe.down = 1;
+  flyx_model_desc d{};
+  d.weights = weights;
+  d.n_weights = 3;
+  d.blocks = &b;
+  d.n_blocks = 1;
+  flyx_open_options opts{};
+  opts.options = "blocks=packed";
+  vmm_fault_for_test(1, 1 << 20, CUDA_ERROR_OUT_OF_MEMORY);  // every host page of experts refused
+  opts.gpu_experts_plus_one = flyx_encode_cap(e);
+  flyx_load_estimate resident{};
+  require(estimate_load(&d, &opts, 0, 0, &resident) == 0 && resident.cpu_experts == 0,
+          "every expert on the device: no probe, the estimate as ever");
+  opts.gpu_experts_plus_one = flyx_encode_cap(1);
+  flyx_load_estimate cold{};
+  require(estimate_load(&d, &opts, 0, 0, &cold) == 0, "cold experts, the probe refused: the estimate, no error");
+  const std::string why = expert_pages_refusal();
+  require(!vmm_supported() || why.find("refused a host-backed page of experts: out of host memory") != std::string::npos,
+          ("the refusal kept as the reason: " + why).c_str());
+  vmm_fault_for_test(0, 0, 0);
+  std::printf("cuda_loader_test probe-refused: %s\n", why.c_str());
+  return 0;
+}
+
 // A sticky error (a kernel's illegal address): fail_exception tells it by the device, not by its message, latches it
 // for the process, and from then on every call that touches the device answers FLYX_ERR_DEVICE naming the first
 // error, memory() among them; an error the context does not keep (a refused allocation) does neither.  The context
@@ -1482,6 +1526,7 @@ int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
+    if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
     expert_page_refusals();
     vision_estimates();
     companion_estimates();

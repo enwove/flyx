@@ -711,6 +711,8 @@ if(TARGET flyx-cuda)
   flyx_register_test(cuda_loader cuda_loader_test)
   # A sticky CUDA error told by the device and latched (FLYX_ERR_DEVICE): a process of its own, its context broken.
   flyx_register_test(cuda_sticky_error cuda_loader_test sticky)
+  # The driver refusing the host-page probe: no load fails, the CPU path where experts are cold (a process of its own).
+  flyx_register_test(cuda_expert_probe_refused cuda_loader_test probe-refused)
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.

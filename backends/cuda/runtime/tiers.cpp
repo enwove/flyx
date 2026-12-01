@@ -459,8 +459,9 @@ void* expert_pages(size_t bytes, size_t resident, DevicePieces* out) {
                            : CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, v.device};
       CUmemGenericAllocationHandle handle{};
       // A host page refused is the machine's memory short (the open fails saying so); a device page, the GPU's.
-      expert_page_check(v.create(&handle, v.gran, &prop, 0), host, host ? total - resident : v.gran,
-                        "allocating expert page");
+      CUresult made = host ? injected() : CUDA_SUCCESS;  // vmm_fault_for_test: a host page refused too
+      if (made == CUDA_SUCCESS) made = v.create(&handle, v.gran, &prop, 0);
+      expert_page_check(made, host, host ? total - resident : v.gran, "allocating expert page");
       out->handles.push_back(handle);
       piece_check(v.map(va + offset, v.gran, 0, handle, 0), "mapping expert page", v.gran);
       out->mapped += v.gran;
@@ -468,13 +469,24 @@ void* expert_pages(size_t bytes, size_t resident, DevicePieces* out) {
   }, /*device_only=*/false);
 }
 
+namespace {
+std::string g_expert_pages_refusal;  // why the probe refused, where it threw (set once, by the probe's initializer)
+}  // namespace
+
 // The driver's answer is probed once; a later refusal of device pieces turns VMM off for the process (map_range sets
 // g_vmm_fallback), and then expert_pages maps nothing either, so the plan takes the CPU path rather than fail to load.
+// A probe the driver refuses otherwise (its host page short of memory, another error) is the same: no mapped experts,
+// its reason kept for expert_pages_refusal, never an error of the load.
 bool expert_pages_supported() {
   static const bool supported = [] {
     if (!vmm_supported()) return false;
-    DevicePieces probe;
-    return expert_pages(vmm_granularity(), 0, &probe) != nullptr;
+    try {
+      DevicePieces probe;
+      return expert_pages(vmm_granularity(), 0, &probe) != nullptr;
+    } catch (const std::exception& e) {
+      g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
+      return false;
+    }
   }();
   return supported && vmm_supported();
 }
@@ -486,7 +498,7 @@ std::string expert_pages_refusal() {
   if (const Vmm& v = vmm(); !v.missing.empty()) return v.missing + " (no virtual memory management)";
   if (g_vmm_fallback.load(std::memory_order_relaxed))
     return "the driver refused device memory in pieces earlier in this process, so virtual memory management is off";
-  return "the driver refused a host-backed page of experts";
+  return g_expert_pages_refusal.empty() ? "the driver refused a host-backed page of experts" : g_expert_pages_refusal;
 }
 
 void* device_alias(size_t bytes, DevicePieces* out) {
