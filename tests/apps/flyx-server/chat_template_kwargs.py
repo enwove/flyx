@@ -179,6 +179,13 @@ def check_template_kwargs(exe, model, root):
                                                       "chat_template_kwargs": {"enable_thinking": True},
                                                       "sampling_profile": "thinking_coding"})
         assert status == 200 and body["temperature"] == 0.25, body
+        status, body = client.post("/v1/responses", {"input": "hello", "max_output_tokens": 1,
+                                                      "chat_template_kwargs": {"enable_thinking": True},
+                                                      "sampling_profile": "thinking"})
+        assert status == 200 and math.isclose(body["temperature"], 0.6, rel_tol=1e-6), body
+        status, body = client.post("/v1/responses", {"input": "hello", "max_output_tokens": 1,
+                                                      "sampling_profile": "thinking"})
+        assert status == 400 and "error" in body, (status, body)
         status, body = client.post("/v1/responses", {"input": "hello", "max_output_tokens": 1, "temperature": 0})
         assert status == 200 and body["temperature"] == 0, body
         status, body = client.post("/v1/load", {"model": str(original), "name": "second", "ctx": 128})
