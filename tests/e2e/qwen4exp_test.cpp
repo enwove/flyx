@@ -404,6 +404,30 @@ GenerateRequest make_multimodal_req(Engine& engine, const interfaces::ImageInput
   return req;
 }
 
+// The device memory a load holds before its sessions (the backend's memory(): its weights and the buffers it keeps).
+uint64_t weight_bytes(const Engine& e) {
+  flyx_memory_info mi{};
+  require(e.api()->memory && e.api()->memory(e.bmodel(), &mi) == 0, "memory() failed");
+  return mi.weights;
+}
+
+// The load estimate of e's description with the options it was opened with against what its open holds: memory()'s
+// weights less what trim() can give back (copies the estimate leaves out).  *same: the two are equal.
+std::string estimate_against_open(const Engine& e, bool* same) {
+  const flyx_backend_api* api = e.api();
+  flyx_memory_info held{};
+  flyx_load_estimate est{};
+  flyx_device_info di{};
+  flyx_open_options opts{};
+  opts.options = e.options().backend_options.c_str();
+  opts.max_ctx = e.options().max_ctx;
+  *same = api->memory && api->estimate_load && api->probe(&di) == 0 && api->memory(e.bmodel(), &held) == 0 &&
+          api->estimate_load(&e.model().desc(), &opts, di.mem_free, di.mem_total, &est) == 0 &&
+          held.weights - held.trimmable == est.weights_bytes;
+  return std::to_string(held.weights - held.trimmable) + " bytes held beside " + std::to_string(held.trimmable) +
+         " trimmable, estimated " + std::to_string(est.weights_bytes);
+}
+
 void load_or_throw(Engine& eng, const std::string& path, const EngineOptions& opt, const std::string& ctx) {
   std::string err;
   if (!eng.load(path, opt, &err)) throw std::runtime_error(ctx + ": " + err);
@@ -510,6 +534,16 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
         check(taps > 0 && bad.empty(), tag + "/" + dc.name + ": " + std::to_string(taps) +
                                            " taps read the next layer's block input" +
                                            (bad.empty() ? "" : ", not at" + bad));
+      }
+      if (backend == "cuda" && dc.name == "dflash2_gguf") {
+        // A hyper-connected model's rounds of several sessions run one after the other (serial_batch_model): its open
+        // makes none of run_batch's buffers, among them the grouped DFlash rows of a DFlash2 that drafts its chains
+        // with other sequences' (DFlashBlock::groups: this one's convolutions, gated selector and block of 8), and the
+        // load estimate counts none (batch_dflash_bytes on the shape model).
+        bool same = false;
+        const std::string held = estimate_against_open(eng, &same);
+        check(same, tag + "/" + dc.name + ": the estimate holds the open's weights, no batch DFlash rows (" + held +
+                        ")");
       }
 
       // Gate 4: greedy and fixed-seed sampled parity.
@@ -1740,6 +1774,29 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
     EngineOptions opt = base_opts(backend, fused);
     Engine plain;
     load_or_throw(plain, stem + ".gguf", opt, tag);
+    if (backend == "cuda") {
+      // wide=auto takes wide rows only where every projection's GEMM of 17..64 rows reads its weights once: a
+      // hyper-connected model's bf16 GEMMs run on three bf16 parts 16 rows at a time, so it keeps FLYX_MAX_ROWS (wide=1
+      // still gives it FLYX_MAX_WIDE_ROWS).  A model whose rounds of several sessions run a session at a time
+      // (serial_batch_model's: hyper-connections, QSA, routed experts, PLE) holds no batch head for them, wide or not;
+      // the others hold the logits of a wide batch's rows.
+      check(!z.hc || plain.batch_rows() == FLYX_MAX_ROWS, tag + ": wide=auto keeps 16 rows on hyper-connections");
+      auto rows_of = [&](const char* wide) {
+        EngineOptions w = opt;
+        w.backend_options += std::string(",wide=") + wide;
+        auto e = std::make_unique<Engine>();
+        load_or_throw(*e, stem + ".gguf", w, tag + " wide=" + wide);
+        return e;
+      };
+      const auto wide = rows_of("1"), narrow = rows_of("0");
+      check(wide->batch_rows() == FLYX_MAX_WIDE_ROWS && narrow->batch_rows() == FLYX_MAX_ROWS,
+            tag + ": wide=1 and wide=0 rows");
+      const bool serial = z.hc || z.ple || z.experts > 0 || z.index_states > 0;
+      const uint64_t wide_bytes = weight_bytes(*wide), narrow_bytes = weight_bytes(*narrow);
+      check(serial ? wide_bytes == narrow_bytes : wide_bytes > narrow_bytes,
+            tag + ": a wide batch's head buffers exactly where batches run together (" + std::to_string(wide_bytes) +
+                " bytes with wide=1, " + std::to_string(narrow_bytes) + " with wide=0)");
+    }
     const flyx_model_desc& d = plain.model().desc();
     int hc = 0, mlp = 0, bodies = 0, moe = 0, head = -1, embed = -1;
     for (int i = 0; i < d.n_blocks; ++i) {

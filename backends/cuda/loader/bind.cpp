@@ -1343,8 +1343,9 @@ std::vector<const Lin*> drafter_lins(const flyx_bmodel* m, int block) {
 // host memory, and the shared prefill buffers, sized by the session code itself (seq_size's dry build, alloc_rows) on a
 // model of the description's shapes: its states as bind_states declares them and every block with the dimensions and
 // weight kinds its binder reads from the description, no weight allocated.  A block kind sized otherwise (DV) or an
-// adapter leaves the session and the prefill buffers to min_runtime_bytes; the wide batch's head the open makes beside
-// it is sized all the same (settle_rows' rows: of such blocks it reads DV's widest round alone).
+// adapter leaves the session and the prefill buffers to min_runtime_bytes; the batch rounds' buffers the open makes
+// beside it, a wide batch's head and the grouped DFlash rows, are sized all the same (settle_rows' rows: of such
+// blocks it reads DV's widest round alone).
 
 // An address nothing reads: a weight the shape model has, of the kind the sizing asks about (packed GGML blocks and
 // their 8-bit inputs, NVFP4 planes, bf16 copies, a DFlash2 selector's unit gate), no bytes behind it.
@@ -1839,13 +1840,15 @@ struct RuntimeShape {
   uint64_t session = 0, session_row = 0, prefill_fixed = 0, prefill_row = 0;
   size_t gather_pool = 0, gather_lse = 0;
   uint64_t batch_logits = 0;  // weights: a wide batch's head (batch_logits_bytes)
+  uint64_t batch_dflash = 0;  // weights: the batch's grouped DFlash rows (batch_dflash_bytes)
 };
 
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
 // window rings and staging hold a pass's rows: alloc_state's rows_cap, the model's prefill_rows), and its prefill
 // buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows, where every block is shaped
-// for them and a context is given (sessions); and the weights of a wide batch's head (batch_logits_bytes), which the
-// open makes beside any block it binds, with or without options and a context.  nullopt: a model the open refuses.
+// for them and a context is given (sessions); and the weights of the batch rounds' buffers, a wide batch's head
+// (batch_logits_bytes) and the grouped DFlash rows (batch_dflash_bytes), which the open makes beside any block it
+// binds, with or without options and a context.  nullopt: a model the open refuses.
 std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptions bo, const flyx_open_options* opts,
                                           int ple_placement, const DraftQuants& dq, DraftQuant hc_dq,
                                           const std::vector<char>& is_mtp_blk,
@@ -1868,6 +1871,7 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   init_qsa_stage_shape(&m);
   RuntimeShape r;
   r.batch_logits = batch_logits_bytes(&m);
+  r.batch_dflash = batch_dflash_bytes(&m);
   if (!sessions || !opts || opts->max_ctx <= 0) return r;  // no session sized: the estimate's zeros, as without one
   // A session with its K/V and copies in host memory, read through the open's switch (lock_auto_from: --kv-method
   // auto's) or every position exactly.
@@ -3114,10 +3118,11 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       out->prefill_row_bytes = r->prefill_row;
       out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
     }
-    // A wide batch's head, where the open makes the batch rounds' buffers: not beside streamed layers or cold experts
-    // on the CPU (OffloadRuntime::allows_batched_rounds).
+    // The batch rounds' buffers, a wide batch's head and the grouped DFlash rows, where the open makes them
+    // (alloc_batch, after the weights are bound: outside the arena): not beside streamed layers or cold experts on the
+    // CPU (OffloadRuntime::allows_batched_rounds).
     if (offload.stream.blocks.empty() && !offload.cold.pairs)
-      out->weights_bytes = size_add(out->weights_bytes, r->batch_logits);
+      out->weights_bytes = size_add(out->weights_bytes, size_add(r->batch_logits, r->batch_dflash));
   }
   out->kv_mapping_granularity = uint32_t(vmm_granularity());
   // ABI 72: the path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu including any
@@ -3135,15 +3140,6 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->link_rate = r.link * 1e9;
     out->cold_dot_rate = (bo.cpu_uses_gpu_order() ? r.cpu_gpu : r.cpu_ggml) * 1e9;
   }
-  // The batch rounds' grouped DFlash rows beside the model's first DFlash block (the description's first DFlash2 or
-  // DSpine block), where the open makes the batch rounds' buffers (alloc_batch, after the weights are bound: outside
-  // the arena): not beside streamed layers or cold experts on the CPU (OffloadRuntime::allows_batched_rounds).
-  if (offload.stream.blocks.empty() && !offload.cold.pairs)
-    for (int i = 0; i < desc->n_blocks; ++i)
-      if (desc->blocks[i].kind == FLYX_BLOCK_DFLASH2 || desc->blocks[i].kind == FLYX_BLOCK_DSPINE) {
-        out->weights_bytes = size_add(out->weights_bytes, batch_dflash_bytes(shape_dflash(*desc, desc->blocks[i])));
-        break;
-      }
   // Extra headroom above hard_need to keep drafter weights at full auto precision (vs compacting to NVFP4).
   out->comfort_margin_bytes =
       total_vram > 0 ? std::clamp<uint64_t>(total_vram / 8, 1ull << 30, 2560ull << 20) : (1536ull << 20);

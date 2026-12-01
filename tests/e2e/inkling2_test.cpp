@@ -4966,11 +4966,13 @@ int main(int argc, char** argv) {
               "saturating softcap: " + std::to_string(ties) + " ids tie at the cap, the lowest (" +
                   std::to_string(lowest) + ") chosen");
         check(weight_bytes(*cert) == weight_bytes(*whole), "a softcapped head holds no certified copy");
-        {  // rounds of several sessions of up to 64 rows (wide=1): the batch's head_certify scratch goes with the copy
+        {  // wide=1: this model's rounds of several sessions run one after the other (serial_batch_model: the depth
+           // residual bank its relative attention keeps, routed experts), so it holds no wide batch's head nor
+           // head_certify scratch for one
           auto whole_wide = load_engine(path.string(), "cuda", {.backend_opts = "head_cert=0,wide=1"});
           auto cert_wide = load_engine(path.string(), "cuda", {.backend_opts = "wide=1"});
           check(weight_bytes(*cert_wide) == weight_bytes(*whole_wide),
-                "a softcapped head holds no certified copy, nor a wide batch's scratch for one (" +
+                "a softcapped head holds no certified copy with wide=1 either (" +
                     std::to_string(weight_bytes(*cert_wide)) + " bytes against " +
                     std::to_string(weight_bytes(*whole_wide)) + ")");
         }

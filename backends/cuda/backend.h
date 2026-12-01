@@ -560,8 +560,9 @@ struct RowNeeds {
   // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
   // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out)
   bool fp4 = false;
-  // every projection of the stack NVFP4 or bf16 (an MTP layer's aside): its 17..64-row GEMMs read the weights once,
-  // where GGML blocks take 16-row strips (settle_rows' wide=auto)
+  // every projection of the stack (an MTP layer's aside) NVFP4, or bf16 where the model has no hyper-connections
+  // (parts3_model: Launch::parts3 runs its bf16 GEMMs on three parts 16 rows at a time): its 17..64-row GEMMs read
+  // the weights once, where GGML blocks take 16-row strips (settle_rows' wide=auto)
   bool once = false;
   bool dspark = false;
   // the stack (an MTP layer's aside) has routed experts (parts2_model)
@@ -720,7 +721,9 @@ struct BatchRounds {
   };
   cudaStream_t st = nullptr;
   SideStream side{};  // the round's narrow GEMMs of a stack beside its wide ones (Launch::side)
-  BatchDFlash dflash{};     // allocated only when the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS
+  // run_batch's own buffers, none where a model's batches run a session at a time (serial_batch_model).  The DFlash
+  // rows: where the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS.
+  BatchDFlash dflash{};
   // Where rounds are wide (wide_rows > FLYX_MAX_ROWS): the head's logits of a batch's rows (wide_rows x vocab), all
   // of them at once, and its certified head's scratch for as many rows (option head_cert).
   float* logits = nullptr;
@@ -1308,6 +1311,14 @@ inline bool parts3_model(const flyx_bmodel* m) { return m->need.hc_streams > 0; 
 // (Launch::parts2, rows_of): on one bf16 part a near tie of a router's top k turned with the rounding before it
 // (docs/design/numerics.md, "Against llama.cpp").
 inline bool parts2_model(const flyx_bmodel* m) { return m->need.routed && !parts3_model(m); }
+
+// A model whose rounds of several sessions run one after the other (launch_batch's launch_serial_batch): run_batch's
+// row-by-row blocks have no AttnRes bank, hyper-connections, DSpark drafter, QSA indexer (nor its cache of a K/V in
+// host memory), MoE or PLE.  Such a model holds none of run_batch's own buffers (alloc_batch).
+inline bool serial_batch_model(const flyx_bmodel* m) {
+  return m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
+         m->need.index_group > 0 || m->need.moe_experts > 0 || m->need.ple_embed > 0;
+}
 
 // The first node a round runs after its drafting (its drafter's, or the drafts it is given).
 inline size_t target_start(const flyx_plan* p) {
@@ -2302,12 +2313,14 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
                         size_t* gather_lse);
 int memory(flyx_bmodel* m, flyx_memory_info* out);
 void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
-// The device bytes of the grouped DFlash rows alloc_batch makes beside DFlash block d, its model's first (BatchDFlash;
-// 0 where the block drafts a sequence at a time).
-uint64_t batch_dflash_bytes(const DFlashBlock& d);
-// The weights alloc_batch takes for a wide batch's head, its logits (wide_rows x vocab floats): the open's, and the
-// load estimate's (its shape model).  The certified head's scratch beside them is the certified head's, a copy kept for
-// speed (head_speed_bytes) that the estimate leaves out.
+// The device bytes of the grouped DFlash rows alloc_batch makes beside a model's first DFlash block (BatchDFlash),
+// where its rounds of several sessions run together (not serial_batch_model): the open's, and the load estimate's (its
+// shape model); 0 where the block drafts a sequence at a time.
+uint64_t batch_dflash_bytes(const flyx_bmodel* m);
+// The weights alloc_batch takes for a wide batch's head, its logits (wide_rows x vocab floats), where the model's
+// rounds of several sessions run together (not serial_batch_model): the open's, and the load estimate's (its shape
+// model).  The certified head's scratch beside them is the certified head's, a copy kept for speed (head_speed_bytes)
+// that the estimate leaves out.
 uint64_t batch_logits_bytes(const flyx_bmodel* m);
 // The batch rounds' head_certify scratch given back (where no head is certified: make_head_fp8, trim), and its bytes.
 void release_batch_cert(flyx_bmodel* m);

@@ -180,7 +180,10 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
     }
   n.fp4 = n.once = true;
-  auto read_once = [](const Lin& l) { return !l.packed() && (l.q || l.w); };  // by a GEMM of 17..64 rows
+  // Read once by a GEMM of 17..64 rows: NVFP4, or bf16 but under Launch::parts3 (parts3_model: hyper-connections),
+  // whose bf16 GEMMs take three parts 16 rows at a time.
+  const bool parts3 = n.hc_streams > 0;
+  auto read_once = [parts3](const Lin& l) { return !l.packed() && (l.q || (l.w && !parts3)); };
   auto stack = [&](const Lin& in, const Lin& out) {
     n.fp4 = n.fp4 && in.q && out.q;
     n.once = n.once && read_once(in) && read_once(out);
@@ -3008,6 +3011,15 @@ void seq_free(flyx_seq* s) {
 
 namespace {
 
+// The block whose grouped DFlash rows the batch rounds hold: the model's first DFlash block, where its rounds of
+// several sessions run together (a serial batch model launches no run_batch: none).
+const DFlashBlock* batch_dflash_block(const flyx_bmodel* m) {
+  if (serial_batch_model(m)) return nullptr;
+  for (const Block& blk : m->blocks)
+    if (const auto* d = std::get_if<DFlashBlock>(&blk)) return d;
+  return nullptr;
+}
+
 // The grouped DFlash rows of the batch rounds beside DFlash block d (BatchDFlash), FLYX_MAX_ROWS rows of each of its
 // buffers, each from alloc(bytes), where the block drafts its chains with other sequences' in one pass (groups());
 // DSpine's and a block without convolutions draft a sequence at a time and have none.
@@ -3034,10 +3046,12 @@ void alloc_batch_dflash(const DFlashBlock& d, BatchDFlash* f, Alloc&& alloc) {
 
 }  // namespace
 
-uint64_t batch_dflash_bytes(const DFlashBlock& d) {
+uint64_t batch_dflash_bytes(const flyx_bmodel* m) {
+  const DFlashBlock* d = batch_dflash_block(m);
+  if (!d) return 0;
   uint64_t bytes = 0;
   BatchDFlash rows;
-  alloc_batch_dflash(d, &rows, [&](size_t n) -> void* {
+  alloc_batch_dflash(*d, &rows, [&](size_t n) -> void* {
     bytes += n;
     return nullptr;
   });
@@ -3045,7 +3059,7 @@ uint64_t batch_dflash_bytes(const DFlashBlock& d) {
 }
 
 uint64_t batch_logits_bytes(const flyx_bmodel* m) {
-  if (m->wide_rows <= FLYX_MAX_ROWS || m->vocab <= 0) return 0;
+  if (serial_batch_model(m) || m->wide_rows <= FLYX_MAX_ROWS || m->vocab <= 0) return 0;
   return uint64_t(m->wide_rows) * uint64_t(m->vocab) * sizeof(float);
 }
 
@@ -3068,18 +3082,14 @@ uint64_t batch_cert_bytes(const flyx_bmodel* m) {
 
 void alloc_batch(flyx_bmodel* m) {
   auto B = std::make_unique<BatchRounds>();
+  // A model whose rounds of several sessions run one after the other launches no run_batch: its graphs, stream and
+  // event only (no DFlash rows, no batch head).
   auto alloc = [&](size_t bytes) {
     unsigned char* p = m->alloc<unsigned char>(bytes);
     CK(cudaMemset(p, 0, bytes));
     return static_cast<void*>(p);
   };
-  const DFlashBlock* d = nullptr;
-  for (const Block& blk : m->blocks)
-    if (const auto* df = std::get_if<DFlashBlock>(&blk)) {
-      d = df;
-      break;
-    }
-  if (d) alloc_batch_dflash(*d, &B->dflash, alloc);
+  if (const DFlashBlock* d = batch_dflash_block(m)) alloc_batch_dflash(*d, &B->dflash, alloc);
   if (const uint64_t logits = batch_logits_bytes(m)) {  // a wide batch's head, all its rows at once (head_rows)
     B->logits = static_cast<float*>(alloc(size_t(logits)));
     // Before make_head_fp8 (open): has_certified_head is not known yet, so where the options ask for a certified head.

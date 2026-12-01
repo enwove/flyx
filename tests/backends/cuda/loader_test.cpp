@@ -2694,7 +2694,8 @@ void graph_room_hosted() {
 // of most of its weights): explicit free_vram honors the 24 GB post-weight threshold across 16/24/32/80 GB budgets
 // where every projection is NVFP4 or bf16 (an NVFP4 MLP, a bf16 one, and attention stacks of two formats held in the
 // majority's: NVFP4 or bf16 q beside Q8_0 k and v), and gives 16 rows at every budget where a stack is held as packed
-// blocks (Q8_0 q beside bf16 k and v); free_vram == 0 (unknown) mirrors open_model()'s live GPU memory minus weights.
+// blocks (Q8_0 q beside bf16 k and v) and where bf16 GEMMs run beside hyper-connections (parts3_model: an NVFP4 MLP
+// there still reads its weights once); free_vram == 0 (unknown) mirrors open_model()'s live GPU memory minus weights.
 void estimate_load_wide_rows() {
   constexpr int H = 2048, I = 8192, V = 1024, kKv = 2, kHd = 128;  // attention: 16 heads of 128 over 2 KV heads
   // Weights 0..5: an NVFP4, a bf16 and a Q8_0 [H, H] (q, o and the MLPs'), then the same three of k and v's [256, H];
@@ -2793,6 +2794,16 @@ void estimate_load_wide_rows() {
   check_rows(desc_of({attn(kFp4, kQ8, kFp4)}), true, "NVFP4 q beside Q8_0 k and v (held as NVFP4)");
   check_rows(desc_of({attn(kBf16, kQ8, kBf16)}), true, "bf16 q beside Q8_0 k and v (held as bf16)");
   check_rows(desc_of({attn(kQ8, kBf16, kBf16)}), false, "Q8_0 q beside bf16 k and v (held as packed blocks)");
+  // A model with hyper-connections runs its bf16 GEMMs of 1..16 rows on three parts, 16 rows at a time
+  // (parts3_model): no wide rows beside them under wide=auto; its NVFP4 GEMMs read their weights once.
+  flyx_block hc{};
+  hc.kind = FLYX_BLOCK_HC;
+  hc.hc.phase = FLYX_HC_EXPAND;
+  hc.hc.hidden = H;
+  hc.hc.streams = 4;
+  hc.hc.down = hc.hc.up = hc.hc.inject = hc.hc.norm.w = -1;
+  check_rows(desc_of({hc, mlp(kBf16)}), false, "bf16 MLP beside hyper-connections");
+  check_rows(desc_of({hc, mlp(kFp4)}), true, "NVFP4 MLP beside hyper-connections");
 
   flyx_open_options opts{};
   opts.max_ctx = 4096;
