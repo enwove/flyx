@@ -7,7 +7,9 @@
 // 64-value step), over a task's routed rows of one expert (moe.cu's group_tasks).  The inputs' two FP4 terms, and a
 // weight fragment taking both into one float32 chain, are Basalt's (src/prefill/moe_fp4.cu, MIT, Copyright (c) 2026
 // Jesús Gulfo): a row rounded to NVFP4, then what that leaves rounded again under the same row scale.
+#include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
@@ -284,6 +286,10 @@ __global__ void __launch_bounds__(kThreads, 1)
               o[col + I_or_H] = u;
             }
           } else if constexpr (OUT16) {
+            if (c == 0 && col + 1 < N_work) {  // both columns in one store (col even, rows of even ld_out)
+              *reinterpret_cast<__half2*>(o16 + col) = __floats2half2_rn(v, acc[mi][i][2 * hr + 1] * rs * ar);
+              break;
+            }
             o16[col] = __float2half_rn(v);
           } else {
             o[col] = v;
@@ -497,6 +503,8 @@ void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, cons
   const size_t codes = size_t(kMoeA4Terms) * a_rows * (K / 2), scales = size_t(kMoeA4Terms) * a_rows * (K / 16);
   const uint8_t* s = planes + (codes + 255) / 256 * 256;
   const float* inv = reinterpret_cast<const float*>(s + (scales + 255) / 256 * 256);
+  if (out16 && ((ld_out & 1) || (reinterpret_cast<uintptr_t>(out) & 3)))
+    throw std::logic_error("moe_w4a4: binary16 pairs need an even row stride and 4-byte aligned rows");
   launch_terms<kMoeA4Terms>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, situ_beta, situ_linear_beta,
                             fuse, out, ld_out, sc, max_tiles, L, out16 && is_down && !paired);
 }
