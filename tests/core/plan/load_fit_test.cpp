@@ -76,35 +76,43 @@ int main() {
                                                 at(102, 4096, 0, 703, 1024), at(100, 12288, 0, 703, 1024),
                                                 at(94, 57344, 0, 703, 2048), at(94, 57344, 0, 703, 4096)};
     std::vector<plan::LoadFitPriced> p;
-    const int pick = plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &p);
-    check(pick == 2, "a 256K load takes the most experts whose session hosts no copy, in 1,024-row passes");
+    plan::LoadFitGuard chat = guard;
+    chat.long_weight = 0;  // the chat alone
+    const int pick = plan::choose_load_fit(shape, link(), c, 0, 262144, chat, &p);
+    check(pick == 2, "a chat alone takes the most experts whose session hosts no copy, in 1,024-row passes");
     check(p[0].full.total() > 2 * p[2].full.total(), "the full request runs much faster there");
-    check(p[2].guarded && p[2].brief_ms_per_token < p[0].brief_ms_per_token,
-          "a short request decodes faster too: no hosted copy to scan");
-    check(p[2].brief.prefill_ms < p[0].brief.prefill_ms, "a short prompt in fewer, wider passes is faster");
+    check(p[2].guarded && p[2].chat_ms_per_token < p[0].chat_ms_per_token,
+          "a chat decodes faster too: no hosted copy to scan");
+    check(p[2].fresh_prefill_ms < p[0].fresh_prefill_ms && p[2].turns_prefill_ms < p[0].turns_prefill_ms,
+          "a chat's prompts in fewer, wider passes are faster");
     check(p[1].full.total() > p[0].full.total(), "fewer experts at the same narrow passes stage more each pass");
-    check(p[5].full.total() < p[2].full.total() && !p[5].guarded,
-          "fewer experts in 4,096-row passes would run the full request faster, but not keep a short one's decode");
+    check(p[5].full.total() < p[2].full.total(), "fewer experts in 4,096-row passes run the full request faster");
+    std::vector<plan::LoadFitPriced> q;
+    const int weighed = plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &q);
+    check(weighed >= 4 && c[size_t(weighed)].point.rows >= 2048 && q[size_t(weighed)].guarded &&
+              q[size_t(weighed)].weighed_ms < q[2].weighed_ms,
+          "the prior's long request takes wider passes the chat's guard still allows");
   }
   {  // a short context: nothing hosted, the passes whole: fewer experts only add cold reads
     const std::vector<plan::LoadFitCandidate> c{at(110, 4096, 0, 4096, 1024), at(100, 4096, 0, 4096, 1024),
                                                 at(100, 4096, 0, 4096, 2048)};
     check(plan::choose_load_fit(shape, link(), c, 0, 4096, guard) == 0, "a 4K load keeps its own split");
   }
-  {  // the guard: where a short request's decode would be more than 1% slower a token, the faster full request loses
-    const std::vector<plan::LoadFitCandidate> c{at(110, 2048, 7, 703, 1024), at(94, 57344, 0, 703, 4096)};
+  {  // the guard: where a chat's decode would be more than 1% slower a token, the faster full request loses
+    const std::vector<plan::LoadFitCandidate> c{at(110, 4096, 0, 703, 1024), at(84, 28672, 0, 703, 4096)};
     std::vector<plan::LoadFitPriced> p;
-    check(plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &p) == 0, "a short request's decode is guarded");
+    check(plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &p) == 0, "a chat's decode is guarded");
     check(p[1].full.total() < p[0].full.total() && !p[1].guarded, "...though the full request is faster there");
     plan::LoadFitGuard loose = guard;
-    loose.decode = 10;
-    check(plan::choose_load_fit(shape, link(), c, 0, 262144, loose) == 1, "a looser bar takes it");
+    loose.decode = loose.ttft = 10;
+    loose.long_weight = 1;
+    check(plan::choose_load_fit(shape, link(), c, 0, 262144, loose) == 1, "a looser bar, the long request alone, takes it");
   }
   {  // the prompt's guard: wider passes are faster, narrower ones are not taken past 5% of a short prompt
     const std::vector<plan::LoadFitCandidate> c{at(110, 2048, 0, 262144, 1024), at(110, 2048, 0, 262144, 256)};
     std::vector<plan::LoadFitPriced> p;
     check(plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &p) == 0, "narrower passes are not taken");
-    check(!p[1].guarded, "...a short prompt is more than 5% slower in them");
+    check(!p[1].guarded, "...a chat's prompts are more than 5% slower in them");
   }
   {  // a gain under 2% of the full request moves nothing; within the tie, the most experts
     const std::vector<plan::LoadFitCandidate> c{at(100, 12288, 0, 703, 1024), at(99, 13312, 0, 703, 1024)};

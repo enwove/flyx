@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -1146,6 +1147,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     else if (mode != "off") return *err = "invalid cost_fit: " + mode + " (on or off)", false;
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "cost_fit");
   }
+  // cost_fit_long=W (0 to 1): the cost fit's prior, the long request's weight against a chat's (plan::LoadFitGuard).
+  double cost_long = plan::LoadFitGuard{}.long_weight;
+  if (const auto w = interfaces::backend_opt_get(clean_backend_opts, "cost_fit_long"); !w.empty()) {
+    char* end = nullptr;
+    cost_long = std::strtod(w.c_str(), &end);
+    if (!end || *end || !(cost_long >= 0 && cost_long <= 1))
+      return *err = "invalid cost_fit_long: " + w + " (0 to 1)", false;
+    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "cost_fit_long");
+  }
   cost_rows_ = 0;
   // plan_switch=auto|on|off (a backend option, as joint_fit): per-request plans (core/exec/request_plans.cpp).  auto
   // and on: where they apply (mapped experts, no --gpu-experts or K/V tiers given); off: the load's plan throughout.
@@ -1839,6 +1849,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (c.point.hosted == 0 && c.point.device_positions >= std::min(ctx, c.point.strata_from)) break;
       }
     plan::LoadFitGuard guard;
+    guard.long_weight = cost_long;
     if (const size_t i = plain_round(); i < round_ms_.size()) guard.round_ms = round_ms_[i];
     std::vector<plan::LoadFitPriced> priced;
     const int pick = plan::choose_load_fit(shape, link, cands, 0, ctx, guard, &priced);
@@ -1846,17 +1857,32 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const auto text = [&](int i) {
       const plan::PlanPoint& p = cands[size_t(i)].point;
       const plan::LoadFitPriced& c = priced[size_t(i)];
-      char s[400];
+      char s[512];
       std::snprintf(s, sizeof(s),
                     "%d experts, %d-row passes, %d of the copies hosted, %d positions on the GPU: a fresh %d-token "
-                    "request %.1f s (prompt %.1f s), a %d-token one's decode %.2f ms a token, prompt %.0f ms",
+                    "request %.1f s (prompt %.1f s); a chat to %d tokens %.2f s (fresh prompt %.0f ms, turns' %.0f ms, "
+                    "%.2f ms a token, the last turn's %.2f)",
                     p.experts, p.rows, p.hosted, p.device_positions, ctx, c.full.total() / 1e3, c.full.prefill_ms / 1e3,
-                    guard.short_prompt, c.brief_ms_per_token, c.brief.prefill_ms);
+                    guard.chat_end, c.chat_ms / 1e3, c.fresh_prefill_ms, c.turns_prefill_ms, c.chat_ms_per_token,
+                    c.last_ms_per_token);
       return std::string(s);
     };
-    log::info("flyx: cost fit (%zu candidates; the link %.1f GB/s, the CPU's dots %.1f GB/s): %s %s", cands.size(),
-              link.bytes_per_ms / 1e6, dot / 1e9, pick == 0 ? "keeps" : "takes", text(pick).c_str());
+    log::info("flyx: cost fit (%zu candidates; the link %.1f GB/s, the CPU's dots %.1f GB/s; the long request weighed "
+              "%.2f): %s %s", cands.size(), link.bytes_per_ms / 1e6, dot / 1e9, guard.long_weight,
+              pick == 0 ? "keeps" : "takes", text(pick).c_str());
     if (pick != 0) log::info("flyx: cost fit: the load's own: %s", text(0).c_str());
+    if (opt_.verbose) {  // how the pick moves with the prior
+      std::string by;
+      for (double w : {0.0, 0.01, 0.1, 0.5, 1.0}) {
+        plan::LoadFitGuard g = guard;
+        g.long_weight = w;
+        const int k = plan::choose_load_fit(shape, link, cands, 0, ctx, g);
+        if (k >= 0)
+          by += " " + std::to_string(w).substr(0, 4) + ": " + std::to_string(cands[size_t(k)].point.experts) + "/" +
+                std::to_string(cands[size_t(k)].point.rows);
+      }
+      log::info("flyx: cost fit by the long request's weight (experts/rows):%s", by.c_str());
+    }
     if (pick == 0) return keep;
     return CostPick{cands[size_t(pick)].point.experts, cands[size_t(pick)].point.rows};
   };
