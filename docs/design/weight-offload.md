@@ -21,6 +21,14 @@ The binder and the memory estimator use the same offload plan. The model owns th
 
 Inkling-2-Mini NVFP4 on 16 GB, which keeps 105 resident experts at every context without the joint fit, keeps every copy on the GPU at 512K and 1M with the joint fit. Its rounds there read the K/V's copies on the device instead of scanning them over PCIe.
 
+**The cost fit.** Per-request plans move mapped experts only; where the cold experts run on the CPU path (`expert_path=auto` picks it on most machines) the resident count is fixed at load. With `cost_fit=on` the load itself takes the split and prompt pass rows a fresh request of its context runs fastest on (`core/plan/load_fit.h`), once a load, on the session it placed, and reopens there.
+
+- **Why:** the experts-first fit halves an automatic pass size before it gives up an expert, and leaves the session's low-bit copies in host memory. Inkling-2-Mini NVFP4 at 262,144 tokens on an RTX 5070 Ti: 110 experts and 256-row passes, so 1,023 passes each staging the cold banks and re-reading every earlier position's K/V (5.5 TB over the link for the prompt), and 7 of 8 copies scanned over PCIe every decode round (1.16 GB a round).
+- **Price:** the per-request plans' (`plan::request_cost`): the prompt's cold banks and exact host K/V at the measured copy rate plus each pass's own time, decode rounds' hosted-copy scans and exact host rows at the link's rate, their cold experts at the CPU path's dot rate (`flyx_plan_facts::cpu_dot`, as `LinkModel::cold_cost`), all cold experts by the CPU path's placement profile (`expert_cold_routes` answers for it too). Candidates: the splits from the load's down, each with passes of the load's (or the ladder's cut) size up to 4,096 rows, its session placed by `plan::place_in_room` at the load's frozen switch.
+- **Choice:** the fastest fresh request of the context (its prompt and 512 outputs), where a fresh short request (4,096 tokens) decodes at most 1% slower a token and prefills at most 5% slower than on the load's own plan, and only for a gain of at least 2%; within half a percent, the most experts, then the narrower passes.
+- **Tokens:** the AUTO switch stays the one the load froze from the target's own estimate, so plain decoding and a drafter read the same rows exactly; the CPU path under q8x gives the GPU's bits at every split. Only the pass size moves the prompt's grid (numerics class K: a last pass of 16 rows or fewer).
+- **The ladder:** passes the cost fit priced stay; a reopen short of room sheds experts, not passes.
+
 ### Per-request plans
 
 A server at a long context serves short requests too, and they run fastest on the most experts. So at each request's boundary the engine can move to the residency and session placement that request runs fastest on (`core/exec/request_plans.cpp`, `core/plan/request_plan.h`).

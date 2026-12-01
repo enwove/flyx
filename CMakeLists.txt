@@ -192,6 +192,7 @@ add_library(flyx_core STATIC
   core/plan/chooser.cpp
   core/plan/joint_fit.cpp
   core/plan/request_plan.cpp
+  core/plan/load_fit.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp

@@ -560,6 +560,7 @@ class Engine {
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
   int prefill_cap_ = 0;  // the elastic load's cap on prefill passes of an automatic size (0: none)
+  int cost_rows_ = 0;    // the cost fit's prefill pass rows (cost_fit=on, core/plan/load_fit.h; 0: the automatic size)
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)

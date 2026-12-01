@@ -5,6 +5,7 @@
 #include <atomic>
 #include <charconv>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -19,6 +20,7 @@
 #include "core/os/path.h"
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
+#include "core/plan/load_fit.h"
 #include "core/plan/residency_fitter.h"
 #include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
@@ -417,7 +419,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   prefill_align_ = std::max(1, int(api_->prefill_align(bm_)));
   unmerged_chunk_ = 0;  // passes widen again (widen_prefill) from this attempt's own size, its workspace measured anew
   workspace_at_.clear();
-  int chunk = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : auto_prefill_chunk();
+  int chunk = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : cost_rows_ > 0 ? cost_rows_ : auto_prefill_chunk();
   if (prefill_cap_ > 0) chunk = std::min(chunk, prefill_cap_);
   prefill_chunk_ = std::max(prefill_align_, chunk / prefill_align_ * prefill_align_);
 
@@ -1134,6 +1136,17 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     else if (mode != "auto") return *err = "invalid joint_fit: " + mode + " (auto, on or off)", false;
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "joint_fit");
   }
+  // cost_fit=on|off (a backend option, as joint_fit): where the opened load's cold experts run on the CPU path, whose
+  // resident count no request boundary moves, the load takes the split and prompt pass rows a request of its context
+  // runs fastest on, a short request's speed kept (core/plan/load_fit.h); one reopen at that split.  off (the default):
+  // the elastic fit's.
+  bool cost_fit_on = false;
+  if (const auto mode = interfaces::backend_opt_get(clean_backend_opts, "cost_fit"); !mode.empty()) {
+    if (mode == "on") cost_fit_on = true;
+    else if (mode != "off") return *err = "invalid cost_fit: " + mode + " (on or off)", false;
+    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "cost_fit");
+  }
+  cost_rows_ = 0;
   // plan_switch=auto|on|off (a backend option, as joint_fit): per-request plans (core/exec/request_plans.cpp).  auto
   // and on: where they apply (mapped experts, no --gpu-experts or K/V tiers given); off: the load's plan throughout.
   bool plan_switch = true;
@@ -1469,7 +1482,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   bool kept_for_drafter = false;
   int passes_before_cut = 0;  // the passes' rows before the ladder first shortened them (0: not shortened)
   auto smaller_prefill = [&] {
-    if (opt_.prefill_chunk > 0) return false;
+    // Passes the cost fit priced stay: its split already gave the experts it judged them worth (shed more instead).
+    if (opt_.prefill_chunk > 0 || cost_rows_ > 0) return false;
     // The size a pass then takes (a whole multiple of the alignment, as build_and_calibrate_plans makes it): a
     // retry only for fewer rows.
     const int cap = std::max(kElasticMinPrefill, prefill_chunk_ / 2);
@@ -1724,6 +1738,129 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
   int context_trades = 0;  // reopens at a smaller split for the context asked for (below)
 
+  // The cost fit's pick on the opened model (core/plan/load_fit.h): the split and pass rows of the candidate it
+  // chooses, experts -1 where the load's own stay.  `now` the estimate of the opened split, `at` the tiers its session
+  // was placed with, `cut_from` the automatic pass rows the ladder shortened (0: none).
+  struct CostPick {
+    int experts = -1, rows = 0;
+  };
+  auto cost_fit = [&](const flyx_load_estimate& now, uint64_t free, uint64_t total, const flyx_plan_facts& facts,
+                      const plan::KvTiers& at, int resident, int cut_from) -> CostPick {
+    const CostPick keep;
+    const int ctx = budget_.layout.max_ctx;
+    const int have = resident < 0 ? now.experts_per_layer : resident;
+    const uint64_t ws_now = budget_.workspace.bytes();
+    plan::JointShape shape = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
+    if (shape.moe_visits == 0 || shape.experts <= 0 || !ws_now || prefill_chunk_ <= 0 || ctx <= 0) return keep;
+    // The placement's routing profile at a decoded token's rows to a wide pass's (uniform routing where none).
+    if (api_->expert_cold_routes) {
+      for (int r = 1; r <= 4096; r *= 2) {
+        std::vector<double> t(size_t(shape.experts) + 1);
+        const int n = api_->expert_cold_routes(bm_, r, t.data(), int(t.size()));
+        if (n <= 0) {
+          shape.cold_rows.clear();
+          shape.cold_touched.clear();
+          break;
+        }
+        t.resize(size_t(n));
+        shape.cold_rows.push_back(r);
+        shape.cold_touched.push_back(std::move(t));
+      }
+    }
+    // The link at its measured copy rate; a decoded token's cold experts at the CPU's dot rate, priced as link bytes
+    // (cold_cost: the link's rate over the dots'); a pass's own time from the calibration's warm pass, less its rows'
+    // cold banks (the per-request plans' seed, plan_seed_link).
+    plan::LinkModel link;
+    if (double rate = 0; api_->host_copy_rate && api_->host_copy_rate(bm_, &rate) == 0 && rate > 0)
+      link.bytes_per_ms = rate;
+    else if (facts.link > 0)
+      link.bytes_per_ms = facts.link / 1e3;
+    if (link.bytes_per_ms <= 0) return keep;
+    const double dot = facts.cpu_dot[facts.cpu_gpu_order ? 1 : 0];
+    if (dot > 0) link.cold_cost = link.bytes_per_ms * 1e3 / dot;
+    if (calib_pass_ms_ > 0 && calib_pass_rows_ > 0)
+      link.pass_ms = std::max(0.0, calib_pass_ms_ - plan::round_cold_bytes(shape, calib_pass_rows_, have) /
+                                                        link.bytes_per_ms);
+    // A split's device and host bytes (the backend's estimate), and the session each candidate leaves room for: the
+    // sessions' room the load has, moved by the weights the split gives back or takes and by the passes' buffers
+    // (taken to grow with their rows, the fixed part too: it errs toward narrower), placed as account() places it at
+    // the switch this load froze.
+    std::map<int, std::pair<uint64_t, uint64_t>> held;
+    auto weights_at = [&](int n) -> const std::pair<uint64_t, uint64_t>* {
+      if (auto it = held.find(n); it != held.end()) return &it->second;
+      auto opts = make_open_options();
+      opts.gpu_experts_plus_one = flyx_encode_cap(n);
+      flyx_load_estimate e{};
+      if (api_->estimate_load(&model_->desc(), &opts, free, total, &e) != 0) return nullptr;
+      return &(held[n] = {e.weights_bytes, e.offload_pinned_bytes + e.offload_pageable_bytes});
+    };
+    const auto* now_w = weights_at(have);
+    if (!now_w) return keep;
+    const auto base_w = *now_w;
+    auto place = [&](int n, int rows) {
+      plan::LoadFitCandidate c;
+      const auto* w = weights_at(n);
+      if (!w) return c;
+      const int64_t ws = int64_t(double(ws_now) * double(rows) / double(prefill_chunk_));
+      const int64_t grows = int64_t(w->first) - int64_t(base_w.first) + ws - int64_t(ws_now);
+      const int64_t room = int64_t(budget_.sessions_room) - grows;
+      const uint64_t more_host = w->second > base_w.second ? w->second - base_w.second : 0;
+      if (room <= 0 || more_host >= budget_.host_budget) return c;
+      flyx_seq_layout l{};
+      flyx_seq_size s{};
+      if (!plan::place_in_room(api_, bm_, at, budget_, uint64_t(room), budget_.host_budget - more_host, &l, &s, ctx,
+                               budget_.layout.strata_from))
+        return c;
+      c.point.experts = n;
+      c.point.device_positions = std::min(l.device_positions, l.max_ctx);
+      c.point.hosted = l.method == FLYX_KV_READ_ALL ? 0 : std::min(l.copy_host, s.copies);
+      c.point.strata_from = s.strata_from;
+      c.point.rows = rows;
+      c.fits = true;
+      return c;
+    };
+    // The load's own first (the incumbent), then each width from the passes the ladder cut (or the load's) to 4,096
+    // rows with the splits from the load's down: past a split whose session hosts no copy and reads every position
+    // below the switch on the GPU, fewer experts only add cold reads.
+    std::vector<plan::LoadFitCandidate> cands{place(have, prefill_chunk_)};
+    std::vector<int> widths;
+    for (int r : {std::max(cut_from, prefill_chunk_), 1024, 2048, 4096}) {
+      const int align = std::max(1, prefill_align_);
+      const int a = std::max(align, r / align * align);
+      if (a >= prefill_chunk_ && a <= ctx && std::find(widths.begin(), widths.end(), a) == widths.end())
+        widths.push_back(a);
+    }
+    for (int rows : widths)
+      for (int n = have; n >= std::max(1, have - 64); --n) {
+        if (n == have && rows == prefill_chunk_) continue;
+        const plan::LoadFitCandidate c = place(n, rows);
+        if (!c.fits) continue;
+        cands.push_back(c);
+        if (c.point.hosted == 0 && c.point.device_positions >= std::min(ctx, c.point.strata_from)) break;
+      }
+    plan::LoadFitGuard guard;
+    if (const size_t i = plain_round(); i < round_ms_.size()) guard.round_ms = round_ms_[i];
+    std::vector<plan::LoadFitPriced> priced;
+    const int pick = plan::choose_load_fit(shape, link, cands, 0, ctx, guard, &priced);
+    if (pick < 0 || !cands[0].fits) return keep;
+    const auto text = [&](int i) {
+      const plan::PlanPoint& p = cands[size_t(i)].point;
+      const plan::LoadFitPriced& c = priced[size_t(i)];
+      char s[400];
+      std::snprintf(s, sizeof(s),
+                    "%d experts, %d-row passes, %d of the copies hosted, %d positions on the GPU: a fresh %d-token "
+                    "request %.1f s (prompt %.1f s), a %d-token one's decode %.2f ms a token, prompt %.0f ms",
+                    p.experts, p.rows, p.hosted, p.device_positions, ctx, c.full.total() / 1e3, c.full.prefill_ms / 1e3,
+                    guard.short_prompt, c.brief_ms_per_token, c.brief.prefill_ms);
+      return std::string(s);
+    };
+    log::info("flyx: cost fit (%zu candidates; the link %.1f GB/s, the CPU's dots %.1f GB/s): %s %s", cands.size(),
+              link.bytes_per_ms / 1e6, dot / 1e9, pick == 0 ? "keeps" : "takes", text(pick).c_str());
+    if (pick != 0) log::info("flyx: cost fit: the load's own: %s", text(0).c_str());
+    if (pick == 0) return keep;
+    return CostPick{cands[size_t(pick)].point.experts, cands[size_t(pick)].point.rows};
+  };
+
   // The fit before the first open, its drafter's (below); a later drafter of the file's list (#114) fits again from
   // the caller's caps (restart_fit).
   const int caps_experts = resident_experts, caps_layers = resident_layers;
@@ -1810,6 +1947,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   t[4] = os::now_ms();
   int retry_wide_rows = 0;
   bool joint_placed = false;  // the joint fit has priced this load's real placement once (below)
+  bool cost_placed = false;   // the cost fit has priced this load once (below)
   plan::KvTiers loaded_tiers = tiers;  // the attempt that loaded
 
   // The file's recommended drafters (the caller naming none), the longest context first: past the first, each in turn
@@ -2002,7 +2140,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // split (the passes at their least, their size the caller's, or kept for a named drafter): measured on the open
     // model (measure_shortfall), so the split goes down once by it instead of a reload for one expert, then two, four.
     uint64_t measured_shortfall = 0;
-    const bool passes_kept = opt_.prefill_chunk > 0 || prefill_chunk_ <= kElasticMinPrefill ||
+    const bool passes_kept = opt_.prefill_chunk > 0 || cost_rows_ > 0 || prefill_chunk_ <= kElasticMinPrefill ||
                              (drafter_named && probe != Probe::plain);
     if (!ok && oom && opened && opt_.elastic_load && (fit_experts || fit_layers) && passes_kept &&
         (!lowered || !budget_.ctx_need_more)) {
@@ -2121,6 +2259,51 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               continue;
             }
           }
+        }
+      }
+    }
+    // The cost fit (cost_fit=on, core/plan/load_fit.h), once a load, on the session it placed: where the cold experts
+    // run on the CPU path (the backend's facts; under q8x the estimate does not say), whose resident count no request
+    // boundary moves, the split and pass rows a fresh request of the context runs fastest on, a short request's speed
+    // kept, priced as the per-request plans price a request: cold experts by the placement's routing profile
+    // (expert_cold_routes), the prompt's cold banks and exact host K/V at the measured copy rate, decode's cold experts
+    // at the CPU's dot rate, hosted copies' scans at the link's.  The switch stays the one this load froze (the
+    // target's own estimate: auto_from), so plain decoding and a drafter keep reading the same rows exactly.  It
+    // reopens at the split it picks, with those passes (cost_rows_: the ladder sheds experts, not passes, from there).
+    if (ok && cost_fit_on && !joint_on && !cost_placed && probe == Probe::none && opt_.elastic_load && fit_experts &&
+        opt_.prefill_chunk <= 0 && api_->plan_facts && api_->estimate_load && budget_.layout.max_ctx > 0) {
+      cost_placed = true;
+      flyx_plan_facts facts{};
+      flyx_load_estimate now{};
+      uint64_t free = 0, total = 0;
+      query_vram(&free, &total);
+      if (api_->plan_facts(bm_, &facts) == 0 && facts.path == 3 && query_estimate(free, total, &now) &&
+          now.experts_per_layer > 0) {
+        const auto pick = cost_fit(now, free, total, facts, attempt_tiers, resident_experts, passes_before_cut);
+        if (pick.experts >= 0) {
+          const bool fewer = pick.experts != (resident_experts < 0 ? now.experts_per_layer : resident_experts);
+          resident_experts = pick.experts;
+          cost_rows_ = pick.rows;
+          prefill_cap_ = 0;
+          passes_before_cut = 0;
+          erase_adj("prefill_chunk");
+          if (fewer) {
+            const auto ns = std::to_string(pick.experts);
+            upsert_adj("gpu_experts", "all", ns,
+                       ns + " resident experts per layer on average, the rest of the GPU for the context's low-bit "
+                            "copies and K/V (the cost fit)");
+          }
+          if (pick.rows != auto_prefill_chunk())
+            upsert_adj("prefill_chunk", std::to_string(auto_prefill_chunk()), std::to_string(pick.rows),
+                       "Prefill passes of " + std::to_string(pick.rows) + " rows (the cost fit)");
+          plans_.free(api_);
+          if (bm_) {
+            api_->close(bm_);
+            bm_ = nullptr;
+          }
+          budget_ = plan::Budget{};
+          ledger_.set_budget(0);
+          continue;
         }
       }
     }
