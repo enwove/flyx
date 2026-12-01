@@ -130,6 +130,8 @@ uint64_t g_sticky_bytes = 0, g_weights_extra = 0;
 int g_partial_grows = 0;
 // Residency changes up the driver refuses at their first remap for a moment (WDDM), nothing moved: the next this many.
 int g_remap_refusals = 0;
+// Queries (set_expert_residency's -1) that fail with an error: the next this many.
+int g_query_errors = 0;
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
 
 
@@ -429,6 +431,11 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   *out = {};
   if (!g_open_mapped) return 2;
   if (g_residency_refuse) return 1;
+  if (experts < 0 && g_query_errors > 0) {
+    --g_query_errors;
+    g_err = "set_expert_residency: the device failed (the test's)";
+    return -1;
+  }
   if (experts < 0) return 0;  // asked only: nothing moves
   const int now = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
   const int to = std::clamp(int(experts), 0, g_model_experts);
@@ -577,6 +584,7 @@ void reset_hooks() {
   g_sticky_bytes = g_weights_extra = 0;
   g_partial_grows = 0;
   g_remap_refusals = 0;
+  g_query_errors = 0;
   g_pass_rows.clear();
 }
 
@@ -1013,6 +1021,32 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
           "a remap refused on the way back: the same count again, back at " + std::to_string(at) + " (" +
               std::to_string(recorded) + " recorded, " + std::to_string(int(g_used_experts) - 1) +
               " on the device; " + rc.why + ")");
+  }
+  {  // A move whose residency query fails with an error: refused before anything moved, and not the plan from there again
+    setup();
+    Engine qe;
+    if (!qe.load(model, options(""), &err)) {
+      check(false, "request plans: query error: load: " + err);
+      return;
+    }
+    Session qs(&qe);
+    if (!qs.init(&err)) {
+      check(false, "request plans: query error: session: " + err);
+      return;
+    }
+    Engine::PlanQuery lq;
+    lq.prompt = 3500;
+    lq.expected_length = 3532;
+    const Engine::PlanEstimate go = qe.plan_estimate(lq, qs.plan());
+    g_query_errors = 1;
+    Engine::PlanChange qc;
+    const bool moved = qe.plan_move(qs, go, long_prompt, "test: the query failed", &qc);
+    g_query_errors = 0;
+    const Engine::PlanEstimate next = qe.plan_estimate(lq, qs.plan());
+    check(go.ok && go.experts != 3 && !moved && qs.seq() && qe.plan_dynamic() &&
+              !(next.experts == go.experts && next.device_positions == go.device_positions &&
+                next.copies_host == go.copies_host),
+          "a failed residency query: the move refused, not the plan from there again (" + qc.why + ")");
   }
   {  // the options that give the placement keep it
     setup();

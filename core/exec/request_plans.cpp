@@ -381,6 +381,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     flyx_residency_cost probe{};
     if (const int rc = api_->set_expert_residency(bm_, -1, &probe); rc != 0) {
       if (rc == 2) plans_off("the backend's residency stopped moving");
+      if (rc < 0) plan_remember_refused(target, before_experts, s.plan());  // not asked again from here
       return out->why = rc == 1   ? "the backend refused the residency (a request open)"
                         : rc == 2 ? "the backend's residency stopped moving: per-request plans off"
                                   : std::string("residency: ") + (api_->last_error() ? api_->last_error() : "failed"),
