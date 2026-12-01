@@ -236,6 +236,7 @@ struct KernelOptions {
                                    // logits without a branch a pair
   bool attn_prep_warp = false;     // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
   bool attn_out_q8 = false;        // ... its output: the flash kernel writes the output projection's 8-bit rows
+  bool loop_ctrl_up_fuse = false;  // Inkling-2 prompt passes: LoopCtrl's up projection and its apply in one kernel
   bool proj_norm_q8 = false;       // ... its q (and global k, v) projections and their companions: the norm writes the
                                    // 8-bit rows both GEMMs read, staged once
   bool q8_tma = false;             // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
@@ -1897,6 +1898,16 @@ void loop_ctrl_apply(const float* cur, const float* msg, const float* gain, int 
 void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,
                           int ld_forget, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
                           float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
+// Option loop_ctrl_up_fuse (prompt passes): whether loop_ctrl_up_apply gives gemm's bits for this up projection (gemm
+// takes k_gemm_tc for it: more than 16 rows, not a round's or a draft's; rank % 32 == 0, up to 128; H % 64 == 0).
+bool loop_ctrl_up_apply_takes(const float* gate, int rank, int rows, int H, const Launch& L);
+// The up projection gate [rows][rank] -> gain | forget (W: the stacked bf16 [2 H][rank]) and loop_ctrl_apply in one
+// kernel: out [rows][H] (may alias cur), the bits of gemm + loop_ctrl_apply.
+void loop_ctrl_up_apply(const float* gate, const bf16* W, int rank, const float* cur, const float* msg, int rows,
+                        int H, float* out, cudaStream_t st);
+// loop_ctrl_apply_norm's norm on rows v [rows][H] the apply already wrote: its bits.
+void loop_ctrl_norm_rows(const float* v, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
+                         float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
 // A row-major matrix for a float32 dot product. Exactly one pointer is set on a bound weight.
 // b16 holds the high words when every float32 value in the matrix has a zero low word.
 struct RoundWeight {

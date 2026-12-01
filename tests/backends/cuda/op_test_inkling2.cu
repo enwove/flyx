@@ -338,6 +338,53 @@ void test_inkling2_loop_ctrl() {
     cudaFree(dfused);
   }
 
+  // Option loop_ctrl_up_fuse (a prompt pass's 150 rows): the stacked up projection and the apply in one kernel, the
+  // bits of gemm + loop_ctrl_apply (also in place), and with loop_ctrl_norm_rows after it those of
+  // loop_ctrl_apply_norm (its rows and their bf16 copy).
+  {
+    const int R2 = 150;
+    Vec gate2 = randv(size_t(R2) * rank, 0.5), cur2 = randv(size_t(R2) * H), msg2 = randv(size_t(R2) * H);
+    Vec stack(w_gain);
+    stack.insert(stack.end(), w_forget.begin(), w_forget.end());
+    Vec nw = randv(size_t(H), 0.3);
+    float *dg2 = up(gate2), *dc2 = up(cur2), *dm2 = up(msg2), *dnw = up(nw);
+    bf16* dws = up_bf16(stack);
+    float* dgf2 = dev<float>(size_t(R2) * 2 * H);
+    float *dwant = dev<float>(size_t(R2) * H), *dgot = dev<float>(size_t(R2) * H), *dv = dev<float>(size_t(R2) * H);
+    bf16 *dab_want = dev<bf16>(size_t(R2) * H), *dab_got = dev<bf16>(size_t(R2) * H);
+    KernelOptions fo = opts(TL);
+    fo.loop_ctrl_up_fuse = true;
+    Launch LF = TL;
+    LF.opt = &fo;
+    if (!loop_ctrl_up_apply_takes(dg2, rank, R2, H, LF)) {
+      std::printf("  FAIL loop_ctrl_up_apply does not take a 150-row pass\n");
+      ++g_fail;
+    }
+    gemm(dg2, rank, dws, 2 * H, rank, dgf2, 2 * H, R2, false, TL);
+    loop_ctrl_apply(dc2, dm2, dgf2, 2 * H, dgf2 + H, 2 * H, R2, H, dwant, 0, true);
+    loop_ctrl_up_apply(dg2, dws, rank, dc2, dm2, R2, H, dgot, 0);
+    CK(cudaGetLastError());
+    const Vec want2 = down(dwant, size_t(R2) * H);
+    expect_bits("loop_ctrl_up_apply == gemm + loop_ctrl_apply (150 rows)", down(dgot, size_t(R2) * H), want2);
+    float* dcur_ip = up(cur2);
+    loop_ctrl_up_apply(dg2, dws, rank, dcur_ip, dm2, R2, H, dcur_ip, 0);
+    expect_bits("loop_ctrl_up_apply in place", down(dcur_ip, size_t(R2) * H), want2);
+    loop_ctrl_apply_norm(dc2, dm2, dgf2, 2 * H, dgf2 + H, 2 * H, dnw, 1.f, 1e-6f, R2, H, dwant, H, 0, dab_want);
+    loop_ctrl_up_apply(dg2, dws, rank, dc2, dm2, R2, H, dv, 0);
+    loop_ctrl_norm_rows(dv, dnw, 1.f, 1e-6f, R2, H, dgot, H, 0, dab_got);
+    CK(cudaGetLastError());
+    expect_bits("loop_ctrl_up_apply + loop_ctrl_norm_rows == loop_ctrl_apply_norm (150 rows)",
+                down(dgot, size_t(R2) * H), down(dwant, size_t(R2) * H));
+    std::vector<uint16_t> ab_w(size_t(R2) * H), ab_g(ab_w.size());
+    CK(cudaMemcpy(ab_w.data(), dab_want, ab_w.size() * 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ab_g.data(), dab_got, ab_g.size() * 2, cudaMemcpyDeviceToHost));
+    std::printf("  %-4s loop_ctrl_norm_rows' bf16 copy == loop_ctrl_apply_norm's\n", ab_w == ab_g ? "ok" : "FAIL");
+    g_fail += ab_w != ab_g;
+    for (void* q : {(void*)dg2, (void*)dc2, (void*)dm2, (void*)dnw, (void*)dws, (void*)dgf2, (void*)dwant,
+                    (void*)dgot, (void*)dv, (void*)dab_want, (void*)dab_got, (void*)dcur_ip})
+      cudaFree(q);
+  }
+
   cudaFree(d_cur);
   cudaFree(d_msg);
   cudaFree(d_wd);

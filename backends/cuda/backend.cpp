@@ -683,6 +683,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("attn_prep_warp", &KernelOptions::attn_prep_warp),
       kernel_flag_opt("proj_norm_q8", &KernelOptions::proj_norm_q8),
       kernel_flag_opt("attn_out_q8", &KernelOptions::attn_out_q8),
+      kernel_flag_opt("loop_ctrl_up_fuse", &KernelOptions::loop_ctrl_up_fuse),
       kernel_flag_opt("q8_tma", &KernelOptions::q8_tma),
       {"warm",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {

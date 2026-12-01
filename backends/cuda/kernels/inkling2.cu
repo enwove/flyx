@@ -424,6 +424,118 @@ __global__ void __launch_bounds__(512, 2)
   }
 }
 
+// ---- loop_ctrl_up_apply (option loop_ctrl_up_fuse) ------------------------------------------------------------
+// A prompt pass's LoopCtrl up projection (the gate [rows][rank] -> gain | forget, the stacked bf16 weight [2 H][rank])
+// and its apply in one kernel.  An output's gain and forget come from k_gemm_tc's arithmetic: the gate rounded to
+// bf16 as rows_to_bf16 rounds it, mma.m16n8k16 over 16 values of the rank at a time from zero, in order; so the
+// float32 values gemm writes.  Then k_loop_ctrl_apply's operations: out = fma(tanh(gain), msg, fma(-tanh(forget),
+// cur, cur)), the bits of gemm + loop_ctrl_apply without the 2 H floats a row written and read back.  A block 64 rows x
+// 64 columns of H, a warp 16 rows; rank % 32 == 0 (gemm's k-tiles), up to kLcMaxRank.  out may alias cur.
+constexpr int kLcRows = 64, kLcCols = 64, kLcMaxRank = 128;
+constexpr size_t lc_smem(int rank) { return size_t(kLcRows + 2 * kLcCols) * (rank + 8) * sizeof(bf16); }
+
+__global__ void __launch_bounds__(128)
+    k_loop_ctrl_up_apply(const float* __restrict__ gate, const bf16* __restrict__ W, int rank, const float* cur,
+                         const float* __restrict__ msg, int rows, int H, float* out) {
+  pdl_trigger();
+  extern __shared__ __align__(16) unsigned char lc_raw[];
+  const int ld = rank + 8;
+  bf16* sa = reinterpret_cast<bf16*>(lc_raw);
+  bf16* sg = sa + kLcRows * ld;
+  bf16* sf = sg + kLcCols * ld;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int m0 = blockIdx.y * kLcRows, n0 = blockIdx.x * kLcCols;
+  for (int i = tid; i < kLcRows * rank / 2; i += 128) {  // the gate rows in bf16 (rows past the pass: zeros)
+    const int r = i / (rank / 2), c = 2 * (i % (rank / 2));
+    float2 v = make_float2(0.f, 0.f);
+    if (m0 + r < rows) v = *reinterpret_cast<const float2*>(gate + size_t(m0 + r) * rank + c);
+    *reinterpret_cast<__nv_bfloat162*>(sa + r * ld + c) = __floats2bfloat162_rn(v.x, v.y);
+  }
+  for (int i = tid; i < kLcCols * rank / 8; i += 128) {  // the gain and forget rows of these columns
+    const int r = i / (rank / 8), c = 8 * (i % (rank / 8));
+    uint4 vg = make_uint4(0u, 0u, 0u, 0u), vf = vg;
+    if (n0 + r < H) {
+      vg = *reinterpret_cast<const uint4*>(W + size_t(n0 + r) * rank + c);
+      vf = *reinterpret_cast<const uint4*>(W + size_t(H + n0 + r) * rank + c);
+    }
+    *reinterpret_cast<uint4*>(sg + r * ld + c) = vg;
+    *reinterpret_cast<uint4*>(sf + r * ld + c) = vf;
+  }
+  __syncthreads();
+  float ag[8][4], af[8][4];
+#pragma unroll
+  for (int ni = 0; ni < 8; ++ni)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) ag[ni][e] = af[ni][e] = 0.f;
+  for (int kk = 0; kk < rank; kk += 16) {
+    uint32_t a[4];
+    ldmatrix_x4(a, sa + (warp * 16 + (lane & 15)) * ld + kk + (lane >> 4) * 8);
+#pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+      uint32_t b[2];
+      ldmatrix_x2(b, sg + (ni * 8 + (lane & 7)) * ld + kk + ((lane >> 3) & 1) * 8);
+      mma_bf16(ag[ni], a, b);
+      ldmatrix_x2(b, sf + (ni * 8 + (lane & 7)) * ld + kk + ((lane >> 3) & 1) * 8);
+      mma_bf16(af[ni], a, b);
+    }
+  }
+#pragma unroll
+  for (int ni = 0; ni < 8; ++ni)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = m0 + warp * 16 + g + 8 * h, c = n0 + ni * 8 + 2 * t;
+      if (r >= rows || c >= H) continue;
+      const size_t at = size_t(r) * H + c;
+      const float2 cv = *reinterpret_cast<const float2*>(cur + at), mv = *reinterpret_cast<const float2*>(msg + at);
+      const float v0 = __fmaf_rn(tanhf(ag[ni][2 * h]), mv.x, __fmaf_rn(-tanhf(af[ni][2 * h]), cv.x, cv.x));
+      const float v1 = __fmaf_rn(tanhf(ag[ni][2 * h + 1]), mv.y, __fmaf_rn(-tanhf(af[ni][2 * h + 1]), cv.y, cv.y));
+      *reinterpret_cast<float2*>(out + at) = make_float2(v0, v1);
+    }
+}
+
+// k_loop_ctrl_apply_norm's norm of rows k_loop_ctrl_up_apply applied: the same values in the same order (each thread
+// its kLoopNormCache values, then the rest, block512_sum), so its bits.
+__global__ void __launch_bounds__(512, 2)
+    k_loop_ctrl_norm_rows(const float* __restrict__ v_in, const float* __restrict__ norm_w, float norm_offset,
+                          float norm_eps, int H, float* __restrict__ y, int ldy, bf16* __restrict__ abuf) {
+  pdl_trigger();
+  const int r = blockIdx.x, tid = threadIdx.x;
+  const float* vr = v_in + size_t(r) * H;
+  float* yr = y + size_t(r) * ldy;
+  bf16* ar = abuf ? abuf + size_t(r) * H : nullptr;
+  float xv[kLoopNormCache], wv[kLoopNormCache];
+  float ss = 0.f;
+#pragma unroll
+  for (int u = 0; u < kLoopNormCache; ++u) {
+    const int i = tid + u * 512;
+    if (i < H) {
+      const float v = vr[i];
+      xv[u] = v;
+      wv[u] = norm_w[i];
+      ss = __fmaf_rn(v, v, ss);
+    }
+  }
+  for (int i = tid + kLoopNormCache * 512; i < H; i += 512) {
+    const float v = vr[i];
+    ss = __fmaf_rn(v, v, ss);
+  }
+  const float inv = rsqrtf(block512_sum(ss) / float(H) + norm_eps);
+#pragma unroll
+  for (int u = 0; u < kLoopNormCache; ++u) {
+    const int i = tid + u * 512;
+    if (i < H) {
+      const float v = (xv[u] * inv) * (norm_offset + wv[u]);
+      yr[i] = v;
+      if (ar) ar[i] = __float2bfloat16_rn(v);
+    }
+  }
+  for (int i = tid + kLoopNormCache * 512; i < H; i += 512) {
+    const float out_v = (vr[i] * inv) * (norm_offset + norm_w[i]);
+    yr[i] = out_v;
+    if (ar) ar[i] = __float2bfloat16_rn(out_v);
+  }
+}
+
 // ---- loop_control & linear_f32: the controllers and the control projections as rounds run them -------------
 // The weights are read cold from device memory each time (a token passes gigabytes of weights between two uses).
 // A matrix with exact bf16 values needs only its high words. Many small blocks each read their share at once.
@@ -2908,6 +3020,27 @@ void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain,
   if (rows <= 0 || H <= 0) return;
   k_loop_ctrl_apply_norm<<<rows, 512, 0, st>>>(cur, msg, gain, ld_gain, forget, ld_forget, norm_w, norm_offset,
                                                norm_eps, H, y, ldy, abuf);
+}
+
+bool loop_ctrl_up_apply_takes(const float* gate, int rank, int rows, int H, const Launch& L) {
+  // where gemm takes k_gemm_tc for the up projection (gemm.cu: more than 16 rows, not a round's or a draft's, no
+  // row_gemms, tc_fits), the stacked weight's halves 64-column tiles
+  return opts(L).loop_ctrl_up_fuse && rows > 16 && !L.round_rows && !L.draft && !opts(L).row_gemms &&
+         rank % 32 == 0 && rank <= kLcMaxRank && H % kLcCols == 0 && (reinterpret_cast<uintptr_t>(gate) % 8) == 0;
+}
+
+void loop_ctrl_up_apply(const float* gate, const bf16* W, int rank, const float* cur, const float* msg, int rows,
+                        int H, float* out, cudaStream_t st) {
+  static const bool ready = set_dynamic_smem(k_loop_ctrl_up_apply, lc_smem(kLcMaxRank));
+  (void)ready;
+  k_loop_ctrl_up_apply<<<dim3(H / kLcCols, ceil_div(rows, kLcRows)), 128, lc_smem(rank), st>>>(gate, W, rank, cur, msg,
+                                                                                              rows, H, out);
+}
+
+void loop_ctrl_norm_rows(const float* v, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
+                         float* y, int ldy, cudaStream_t st, bf16* abuf) {
+  if (rows <= 0 || H <= 0) return;
+  k_loop_ctrl_norm_rows<<<rows, 512, 0, st>>>(v, norm_w, norm_offset, norm_eps, H, y, ldy, abuf);
 }
 
 void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, cudaStream_t st) {

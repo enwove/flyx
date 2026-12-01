@@ -1182,8 +1182,9 @@ bool can_bf16_presplit(const Lin& w, int rows, int K, const Launch& L) {
          L.scratch && !L.scratch->af32 && L.scratch->abuf && size_t(rows) * size_t(K) <= L.scratch->abuf_cap;
 }
 
-void apply_loop_ctrl_gf(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
-                        float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, bool fused, const Launch& L) {
+// The controller's down half: its normed concat and the down projection into ctrl_gate [rows][rank].
+void apply_loop_ctrl_down(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
+                          float* ctrl_cat, float* ctrl_gate, bool fused, const Launch& L) {
   cudaStream_t st = L.st;
   if (fused && opts(L).prefill_proj_fuse && can_bf16_presplit(w.down, rows, 2 * H, L)) {
     loop_ctrl_prep_bf16(cur, msg, rows, H, L.scratch->abuf, st);
@@ -1192,6 +1193,11 @@ void apply_loop_ctrl_gf(const float* cur, const float* msg, int rows, int H, int
     loop_ctrl_prep(cur, msg, rows, H, ctrl_cat, st);
     gemm(ctrl_cat, 2 * H, w.down, rank, 2 * H, ctrl_gate, rank, rows, false, L);
   }
+}
+
+void apply_loop_ctrl_gf(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
+                        float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, bool fused, const Launch& L) {
+  apply_loop_ctrl_down(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, fused, L);
   if (w.stacked) {
     gemm(ctrl_gate, rank, w.gain_forget, 2 * H, rank, ctrl_gf, 2 * H, rows, false, L);
   } else {
@@ -1200,8 +1206,21 @@ void apply_loop_ctrl_gf(const float* cur, const float* msg, int rows, int H, int
   }
 }
 
+// Option loop_ctrl_up_fuse: the stacked bf16 up projection and the apply in one kernel (loop_ctrl_up_apply_takes).
+bool loop_up_fused(const LoopWeights& w, const float* ctrl_gate, int rows, int H, int rank, bool fused,
+                   const Launch& L) {
+  const Lin& u = w.gain_forget;
+  return fused && w.stacked && u.w && !u.q && !u.packed() && !u.round.f32 && !u.round.b16 &&
+         loop_ctrl_up_apply_takes(ctrl_gate, rank, rows, H, L);
+}
+
 void apply_loop_ctrl(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
                      float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* out, bool fused, const Launch& L) {
+  if (loop_up_fused(w, ctrl_gate, rows, H, rank, fused, L)) {
+    apply_loop_ctrl_down(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, fused, L);
+    loop_ctrl_up_apply(ctrl_gate, w.gain_forget.w, rank, cur, msg, rows, H, out, L.st);
+    return;
+  }
   apply_loop_ctrl_gf(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, ctrl_gf, fused, L);
   loop_ctrl_apply(cur, msg, ctrl_gf, 2 * H, ctrl_gf + H, 2 * H, rows, H, out, L.st,
                   fused && opts(L).prefill_proj_fuse);
@@ -1210,6 +1229,12 @@ void apply_loop_ctrl(const float* cur, const float* msg, int rows, int H, int ra
 void apply_loop_ctrl_norm(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
                           const Norm& n, float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* y, int ldy,
                           const Launch& L, bf16* abuf = nullptr) {
+  if (loop_up_fused(w, ctrl_gate, rows, H, rank, true, L)) {  // the applied rows in ctrl_gf, then their norm
+    apply_loop_ctrl_down(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, true, L);
+    loop_ctrl_up_apply(ctrl_gate, w.gain_forget.w, rank, cur, msg, rows, H, ctrl_gf, L.st);
+    loop_ctrl_norm_rows(ctrl_gf, n.w, n.offset, n.eps, rows, H, y, ldy, L.st, abuf);
+    return;
+  }
   apply_loop_ctrl_gf(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, ctrl_gf, true, L);
   loop_ctrl_apply_norm(cur, msg, ctrl_gf, 2 * H, ctrl_gf + H, 2 * H, n.w, n.offset, n.eps, rows, H, y, ldy, L.st,
                        abuf);
