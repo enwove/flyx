@@ -284,6 +284,7 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 | `qsa_window` | `N` (≥ 0) | `0` | Ablation: at most `N` positions before a pass read in the QSA ring rather than cached (`0`: what the ring holds). |
 | `qsa_protect` | `N` (≥ 0) | `0` | Ablation: a cached group read in the last `N` tiles is passed over once by the replacement hand. |
 | `qsa_stats` | `0` \| `1` | `0` | Print each QSA layer's cache counts (groups found, fetched, positions copied to host memory) when a session ends. |
+| `qsa_host_bits` | `0` \| `4` | `0` | Ablation (KL of a 4-bit host store): what a QSA layer's K/V puts in host memory rounded as a 4-bit store would keep it (32 values a scale, symmetric), in the K/V's own format, so that every group read back from host memory has those values; no memory saved. |
 | `qsa_trace` | `N` (≥ 0) | `0` | Write each QSA layer's last `N` tiles' selected groups to `qsa-trace-kvK.bin` in the working directory when a session ends (hit-rate curves). |
 | `mtp_window` | `N` (≥ 0) | `4096` | Above `8 * N` context, MTP reads last `N` positions exact (`0` = full exact device cache). |
 | `mtp_copy` | `0` \| `2..4` | `2` | StrataFlux bit-width for MTP layer beyond `mtp_window` (`0` = disabled). |

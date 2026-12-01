@@ -1446,6 +1446,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.slots = m->opt.qsa_slots > 0 ? m->opt.qsa_slots : int(std::min<long long>(given, s->cap / qs.group + 1));
       c.slots = std::max(c.slots, qs.keep);
       c.protect = m->opt.qsa_protect;
+      c.host_bits = m->opt.qsa_host_bits;
       c.nkv = k.nkv;
       c.row = int(size_t(k.nkv) * k.hd * (k.fp8 ? 1 : sizeof(kv16)));
       positions = b.qsa_cells();

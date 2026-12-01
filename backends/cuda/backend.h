@@ -234,6 +234,7 @@ struct BackendOptions {
   int qsa_host = -1, qsa_slots = 0, qsa_window = 0, qsa_protect = 0;
   bool qsa_stats = false;
   int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end
+  int qsa_host_bits = 0;  // qsa_host_bits=4 (ablation): host memory keeps a 4-bit store's values, in the K/V's format
   strata_profile::Mode strata_profile = strata_profile::Mode::automatic;  // strata_profile=auto|off|nocache
 };
 // The core's placement trial is authoritative over a backend default.

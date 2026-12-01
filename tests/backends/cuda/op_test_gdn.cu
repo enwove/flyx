@@ -330,6 +330,45 @@ void test_qsa_cache(bool fp8, bool overflow) {
   if (fp8) flushed = flushed && std::memcmp(c.host_ks + size_t(at) * nkv, kscale.data() + size_t(at) * nkv, R * nkv * 4) == 0;
   CK(cudaMemcpy(&ctl, c.ctl, sizeof ctl, cudaMemcpyDeviceToHost));
   flushed = flushed && ctl.host_hi == at + R;
+  // qsa_host_bits=4: the same rows to host memory as a 4-bit store keeps them: each block of 32 values a multiple of
+  // its largest magnitude / 7 (binary16; FP8 within its own rounding of that) and within half of that step.
+  c.host_bits = 4;
+  CK(cudaMemcpy(&c.ctl->host_hi, &at, sizeof at, cudaMemcpyHostToDevice));
+  qsa_flush(c, cached, params(at), R, 0);
+  CK(cudaDeviceSynchronize());
+  c.host_bits = 0;
+  bool rounded = true;
+  for (int p = at; p < at + R; ++p)
+    for (int part = 0; part < 2; ++part)
+      for (int h = 0; h < nkv; ++h)
+        for (int b = 0; b < hd / 32; ++b) {
+          const uint8_t* src = (part ? vbytes : kbytes).data() + size_t(p) * row + (size_t(h) * hd + b * 32) * elem;
+          const uint8_t* got = static_cast<const uint8_t*>(part ? c.host_v : c.host_k) + size_t(p) * row +
+                               (size_t(h) * hd + b * 32) * elem;
+          const float scale = fp8 ? (part ? vscale : kscale)[size_t(p) * nkv + h] : 1.f;
+          auto value = [&](const uint8_t* at_, int j) {
+            if (fp8) return ops::e4m3_to_double(at_[j]) * scale;
+            uint16_t u;
+            std::memcpy(&u, at_ + 2 * j, 2);
+            return from_f16(u);
+          };
+          double amax = 0;
+          for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(value(src, j)));
+          const double q = amax / 7;
+          for (int j = 0; j < 32; ++j) {
+            const double x = value(src, j), y = value(got, j);
+            if (fp8) {  // a level, re-encoded in e4m3 on the position's scale (half a step of 3 bits, or of its floor)
+              rounded = rounded && std::fabs(x - y) <= q * 0.5 + std::fabs(y) / 16 + scale * std::ldexp(1.0, -10);
+            } else {  // a level within binary16's rounding of it
+              const double level = q > 0 ? y / q : 0;
+              rounded = rounded && std::fabs(x - y) <= q * 0.501 + 1e-12 &&
+                        std::fabs(level - std::round(level)) <= 0.004;
+            }
+          }
+        }
+  std::printf("  %-4s qsa cache, %s: qsa_host_bits=4 keeps a 4-bit store's values in host memory\n",
+              rounded ? "ok" : "FAIL", fp8 ? "FP8" : "binary16");
+  g_fail += !rounded;
   const std::string f = std::string(fp8 ? "FP8" : "binary16") + (overflow ? ", tiles past the slots" : "");
   std::printf("  %-4s qsa cache, %s: the whole cache's outputs bit for bit (%llu groups found, %llu missed, %llu of "
               "them into spill)\n",

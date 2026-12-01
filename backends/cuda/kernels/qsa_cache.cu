@@ -8,6 +8,8 @@
 // first cell there).  Which cells hold a group changes no value: the attention reads the same bytes.
 #include <climits>
 
+#include <cuda_fp8.h>
+
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -18,13 +20,48 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int kStampFree = INT_MIN / 2;  // a slot no tile has read (now - kStampFree never overflows)
 
+// qsa_host_bits=4 (an ablation, for KL): positions [lo, hi) to host memory as a 4-bit store would keep them, 32
+// values a scale (symmetric: amax / 7), still in the cache's own format (FP8: re-encoded on the position's scale), so
+// that whatever comes back from host memory has a 4-bit store's values.  A thread a block of 32 values.
+__device__ void round_to_host(const QsaCache& c, const KvRef& kv, int lo, int hi) {
+  const bool fp8 = c.host_ks != nullptr;
+  const int hd = c.row / c.nkv / (fp8 ? 1 : 2), blocks = hd / 32;
+  const size_t stride = size_t(gridDim.x) * blockDim.x;
+  const size_t n = size_t(hi - lo) * c.nkv * blocks * 2;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += stride) {
+    const int v_part = int(i % 2), b = int(i / 2 % blocks), head = int(i / 2 / blocks % c.nkv);
+    const int p = lo + int(i / 2 / blocks / c.nkv);
+    const size_t cell = size_t(kv.slot_of(p)) * c.nkv + head, at = cell * hd + size_t(b) * 32;
+    const size_t to = (size_t(p) * c.nkv + head) * hd + size_t(b) * 32;
+    float x[32], amax = 0.f;
+    const float rs = fp8 ? (v_part ? kv.vs : kv.ks)[cell] : 1.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+      x[j] = fp8 ? e4m3_to_float(static_cast<const uint8_t*>(v_part ? kv.v : kv.k)[at + j]) * rs
+                 : __half2float(static_cast<const kv16*>(v_part ? kv.v : kv.k)[at + j]);
+      amax = fmaxf(amax, fabsf(x[j]));
+    }
+    const float q = amax / 7.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+      const float y = q > 0.f ? rintf(x[j] / q) * q : 0.f;
+      if (fp8)
+        static_cast<uint8_t*>(v_part ? c.host_v : c.host_k)[to + j] =
+            rs > 0.f ? __nv_cvt_float_to_fp8(y / rs, __NV_SATFINITE, __NV_E4M3) : 0;
+      else
+        static_cast<kv16*>(v_part ? c.host_v : c.host_k)[to + j] = __float2half_rn(y);
+    }
+  }
+}
+
 // Positions [lo, hi) between their device cells and host memory, 16 bytes a thread; FP8 scales a float a thread.
 __device__ void copy_positions(const QsaCache& c, const KvRef& kv, int lo, int hi, bool to_host) {
   if (hi <= lo) return;
   const int words = c.row / 16;
   const size_t stride = size_t(gridDim.x) * blockDim.x;
   const size_t n = size_t(hi - lo) * words;
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += stride) {
+  if (to_host && c.host_bits == 4) round_to_host(c, kv, lo, hi);
+  else for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += stride) {
     const int p = lo + int(i / words), w = int(i % words);
     const size_t d = size_t(kv.slot_of(p)) * words + w, h = size_t(p) * words + w;
     uint4* dk = static_cast<uint4*>(kv.k) + d;

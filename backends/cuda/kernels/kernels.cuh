@@ -1095,6 +1095,7 @@ struct QsaCache {
   int sink = 0, slots = 0, group = 0, tail = 0, window = 0, keep = 0, wide_rows = 0;
   int protect = 0;  // tiles a slot read lately stays (0: the hand takes any slot this tile did not read)
   int nkv = 0, row = 0;  // bytes a position of k (and of v)
+  int host_bits = 0;     // 4 (qsa_host_bits, an ablation): host memory keeps a 4-bit store's values (qsa_flush)
   int* trace = nullptr;
   int trace_cap = 0;
   // The positions before P->position the ring holds for reading in a pass writing `reach` rows past it.

@@ -692,6 +692,15 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("qsa_protect", &BackendOptions::qsa_protect),
       flag_opt("qsa_stats", &BackendOptions::qsa_stats),
       whole_opt("qsa_trace", &BackendOptions::qsa_trace),
+      {"qsa_host_bits",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"0", "4"}, err)) return false;
+         o->qsa_host_bits = val == "4" ? 4 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.qsa_host_bits != def.qsa_host_bits ? "qsa_host_bits=" + std::to_string(o.qsa_host_bits) : "";
+       }},
       {"strata_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "off", "nocache"}, err)) return false;
