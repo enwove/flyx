@@ -478,6 +478,17 @@ std::string format_oom_error(const TierPlacer& placer, const flyx_memory_info& m
   return msg + vram_fix(held, 0, has_drafter, mostly_bf16);
 }
 
+std::string format_host_oom_error(const TierPlacer& placer, int max_ctx, uint64_t need_host, bool exact_ok) {
+  flyx_seq_layout l{};
+  flyx_seq_size placed{};
+  const int fit_ctx = placer.longest_placed(max_ctx, &l, &placed, exact_ok);
+  std::string msg = "Not enough host memory for " + std::to_string(max_ctx) + "-token context (needs " +
+                    gb(need_host) + ", " + gb(placer.out->host_budget) +
+                    " available for K/V; --kv-ram GB gives more).";
+  if (fit_ctx > 0) msg += " Max supported context: " + std::to_string(fit_ctx) + " tokens.";
+  return msg;
+}
+
 }  // namespace
 
 bool refit_workspace(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, uint64_t sessions,
@@ -576,6 +587,8 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
   const TierPlacer placer{api, bm, tiers, ledger->budget() ? ledger->available() : UINT64_MAX, out};
   const bool tiers_on = tiers.ram != 0 && out->host_budget > 0;
   const bool limited = tiers.gpu >= 0 && tiers.gpu < max_ctx;
+  CtxLimit place_by = CtxLimit::kNone;
+  uint64_t place_need_host = 0;
   if (limited || out->session_bytes > placer.room) {
     flyx_seq_layout l{};
     flyx_seq_size s{};
@@ -583,34 +596,37 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
       out->tier_note = "--kv-ram 0";
     } else if (out->host_budget == 0) {
       out->tier_note = "no host memory to spare for it (--kv-ram GB gives some)";
-    } else if (placer.place(max_ctx, &l, &s, &out->tier_note, !longest)) {
+    } else if (placer.place(max_ctx, &l, &s, &out->tier_note, !longest, &place_by)) {
       out->layout = l;
       out->session_bytes = s.device;
       out->session_host_bytes = s.host;
       out->session_host_mapped = s.host_mapped;
       return true;
-    } else if (longest) {
-      // --ctx max, in place of a refusal: the longest the two hold with auto's copy (every position exact past the
-      // GPU's part would have each step read all of it over the bus: a deep conversation at the bus's speed); only
-      // when the copy fits nowhere, every position exact.
-      bool exact_ok = false;
-      int ctx = placer.longest_placed(max_ctx, &l, &s, exact_ok);
-      if (ctx == 0 && tiers.allow_auto_exact) {
-        exact_ok = true;
-        ctx = placer.place(max_ctx, &l, &s, &out->tier_note) ? max_ctx : placer.longest_placed(max_ctx, &l, &s);
-      }
-      if (ctx > 0) {
-        *fitted_ctx = ctx;
-        out->layout = l;
-        out->session_bytes = s.device;
-        out->session_host_bytes = s.host;
-        out->session_host_mapped = s.host_mapped;
-        out->tier_note.clear();
-        if (ctx < max_ctx) {
-          out->ctx_limit = placer.limit_past(ctx, max_ctx, exact_ok);
-          out->ctx_need_more = placer.need_more_for(max_ctx, out->ctx_limit, exact_ok, ctx, &out->ctx_host_cap);
+    } else {
+      if (place_by == CtxLimit::kHost) place_need_host = s.host;
+      if (longest) {
+        // --ctx max, in place of a refusal: the longest the two hold with auto's copy (every position exact past the
+        // GPU's part would have each step read all of it over the bus: a deep conversation at the bus's speed); only
+        // when the copy fits nowhere, every position exact.
+        bool exact_ok = false;
+        int ctx = placer.longest_placed(max_ctx, &l, &s, exact_ok);
+        if (ctx == 0 && tiers.allow_auto_exact) {
+          exact_ok = true;
+          ctx = placer.place(max_ctx, &l, &s, &out->tier_note) ? max_ctx : placer.longest_placed(max_ctx, &l, &s);
         }
-        return true;
+        if (ctx > 0) {
+          *fitted_ctx = ctx;
+          out->layout = l;
+          out->session_bytes = s.device;
+          out->session_host_bytes = s.host;
+          out->session_host_mapped = s.host_mapped;
+          out->tier_note.clear();
+          if (ctx < max_ctx) {
+            out->ctx_limit = placer.limit_past(ctx, max_ctx, exact_ok);
+            out->ctx_need_more = placer.need_more_for(max_ctx, out->ctx_limit, exact_ok, ctx, &out->ctx_host_cap);
+          }
+          return true;
+        }
       }
     }
   }
@@ -630,10 +646,16 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
       return true;
     }
     out->oom = true;
-    out->ctx_need_more =
-        tiers_on ? placer.need_more_for(max_ctx, CtxLimit::kGpu, tiers.allow_auto_exact, 0, &out->ctx_host_cap)
-                 : sb - placer.room;
-    *err = format_oom_error(placer, mi, reserve, max_ctx, has_drafter, mostly_bf16, tiers_on);
+    if (place_by == CtxLimit::kHost) {
+      out->ctx_limit = CtxLimit::kHost;
+      out->ctx_need_more = place_need_host > out->host_budget ? place_need_host - out->host_budget : 0;
+      *err = format_host_oom_error(placer, max_ctx, place_need_host, !longest);
+    } else {
+      out->ctx_need_more =
+          tiers_on ? placer.need_more_for(max_ctx, CtxLimit::kGpu, tiers.allow_auto_exact, 0, &out->ctx_host_cap)
+                   : sb - placer.room;
+      *err = format_oom_error(placer, mi, reserve, max_ctx, has_drafter, mostly_bf16, tiers_on);
+    }
     if (tiers_on && tiers.method == FLYX_KV_AUTO && !tiers.allow_auto_exact) {
       const flyx_seq_layout al{max_ctx, 0, FLYX_KV_AUTO, tiers.method_arg, INT32_MAX, tiers.strata_from};
       flyx_seq_size as{};

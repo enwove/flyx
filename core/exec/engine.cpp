@@ -2570,9 +2570,26 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       oom = !ok && plans_.oom;
     }
     bool lowered = ok;
+    bool host_ctx_oom = false;
     if (ok) {
       ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
+      if (opt_.kv_ram < 0 && budget_.ctx_limit == plan::CtxLimit::kHost) {
+        const uint64_t before_host = budget_.host_budget;
+        ahead.stop();
+        file_.release_pages();
+        os::release_working_set();
+        plan::KvTiers probe_tiers = attempt_tiers;
+        probe_tiers.ram = opt_.kv_ram;
+        probe_tiers.reserved = opt_.host_reserved;
+        probe_tiers.ram_reserve = opt_.ram_reserve;
+        if (plan::host_budget(probe_tiers) > before_host) {
+          opt_.max_ctx = initial_max_ctx;
+          attempt_err.clear();
+          ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
+        }
+      }
       oom = !ok && budget_.oom;
+      host_ctx_oom = !ok && budget_.oom && budget_.ctx_limit == plan::CtxLimit::kHost;
       if (budget_.whole_bytes) {
         auto [at, fresh] = whole_session_at_.emplace(prefill_chunk_, budget_.whole_bytes);
         if (!fresh) at->second = std::min(at->second, budget_.whole_bytes);
@@ -2608,8 +2625,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                            int64_t(prefill_chunk_) * int64_t(now->prefill_row_bytes);
       return int64_t(open->device) - estimated + std::max<int64_t>(0, room - int64_t(budget_.sessions_room + speed));
     };
-    if (!ok && oom && opened && lowered && !extra_measured && opt_.elastic_load && (fit_experts || fit_layers) &&
-        probe == Probe::none) {
+    if (!ok && oom && !host_ctx_oom && opened && lowered && !extra_measured && opt_.elastic_load &&
+        (fit_experts || fit_layers) && probe == Probe::none) {
       flyx_load_estimate now{};
       flyx_seq_size open{};
       if (const auto measured = measure_extra(&now, &open)) {
@@ -2688,7 +2705,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // reload where halving took one per width before the split moved (Qwen3.8-27B Q4_K_M at --ctx 4096, an RTX 5070 Ti:
     // 61 layers at 1,024, 512 and 256 rows, then 58; qwen4exp UD-IQ1_S: 168 experts at 1,024 and 512, then 163).
     bool to_least = false;
-    if (!refit && !ok && oom && opened && opt_.elastic_load && (fit_experts || fit_layers) &&
+    if (!refit && !ok && oom && !host_ctx_oom && opened && opt_.elastic_load && (fit_experts || fit_layers) &&
         (!lowered || !budget_.ctx_need_more)) {
       const int rows = prefill_chunk_;
       uint64_t at_least = 0;
@@ -3076,7 +3093,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       continue;
     }
     retry_wide_rows = 0;
-    if (ple && ple_placement == FLYX_PLE_AUTO && oo.ple_placement == FLYX_PLE_GPU) {
+    if (!host_ctx_oom && ple && ple_placement == FLYX_PLE_AUTO && oo.ple_placement == FLYX_PLE_GPU) {
       ahead.stop();
       // Off the device: the backend's placement for no free VRAM where it gives one (its host room leaves the
       // offloaded weights theirs), else the table's room alone.
@@ -3093,15 +3110,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     query_vram(&free_vram, &total_vram);
     flyx_load_estimate est{};
     const bool have_est = query_estimate(free_vram, total_vram, &est);
-    const auto fits = [&] { return have_est && total_vram && fit_weights(est, free_vram, total_vram, true, shortfall); };
+    // Moving weights from GPU to host RAM cannot reduce net host RAM usage when host memory capped the context.
+    const auto fits = [&] {
+      return !host_ctx_oom && have_est && total_vram && fit_weights(est, free_vram, total_vram, true, shortfall);
+    };
     bool fitted = step_down(/*comfort_only=*/false, have_est ? &est : nullptr, free_vram, total_vram);
     // The least passes measured short (to_least), or the session shortfall exceeds everything shrinking prefill down to
     // kElasticMinPrefill could free: jump straight to the least passes with a smaller split instead of halving prefill
     // across multiple opens.
     const uint64_t max_prefill_savings =
-        have_est && est.session_bytes && prefill_chunk_ > kElasticMinPrefill
-            ? uint64_t(prefill_chunk_ - kElasticMinPrefill) * (est.prefill_row_bytes + est.session_row_bytes)
-            : UINT64_MAX;
+        have_est && prefill_chunk_ > kElasticMinPrefill && (est.session_bytes || host_ctx_oom)
+            ? uint64_t(prefill_chunk_ - kElasticMinPrefill) *
+                  (host_ctx_oom ? est.prefill_row_bytes : est.prefill_row_bytes + est.session_row_bytes)
+            : (host_ctx_oom ? 0 : UINT64_MAX);
     const bool prefill_insufficient = opened && lowered && shortfall > max_prefill_savings;
     if (!fitted && opened && (to_least || prefill_insufficient)) {
       const auto adjustments = load_adjustments_;
@@ -3109,7 +3130,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       fitted = smaller_prefill(/*least=*/true) && fits();
       if (!fitted) load_adjustments_ = adjustments, prefill_cap_ = cap, passes_before_cut = before_cut;
     }
-    if (!fitted) fitted = (!prefill_insufficient && opened && smaller_prefill()) || fits();
+    if (!fitted && host_ctx_oom && opened && !prefill_insufficient) fitted = smaller_prefill(/*least=*/true);
+    if (!fitted) fitted = (!prefill_insufficient && !host_ctx_oom && opened && smaller_prefill()) || fits();
     // Plain decoding's own load first: the target alone, from the split it was held to.
     if (!fitted && kept_split_for_drafter && probe == Probe::none) fitted = begin_plain_probe();
     if (!fitted) {

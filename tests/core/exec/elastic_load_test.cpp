@@ -5024,6 +5024,33 @@ int main(int argc, char** argv) {
                 ", moves " + std::to_string(g_residency_calls) + ", ctx " + std::to_string(e.options().max_ctx) +
                 ", experts " + std::to_string(int(g_used_experts) - 1) + "): " + err);
     }
+    // Host-RAM-limited explicit --ctx (e.g., Qwen3.8-27B 512K/1M on 12 GB with tight RAM): tiered placement fits on
+    // GPU but exceeds host RAM by gigabytes; fail in 1 open naming max supported context without halving prefill or
+    // offloading layers into host RAM.
+    {
+      const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+      device(256ull << 10, 0, 0);
+      g_expert_caps = g_mapped_experts = g_gpu_only_kv = false;
+      g_layer_caps = g_est_runtime = g_strata = true;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 256ull << 20;     // 8 layers = 2 GiB, whole weights = 4 GiB
+      g_seq_fixed_bytes = 64ull << 20;
+      g_seq_per_ctx_bytes = 512ull << 10;  // 16384 tokens = 8 GiB K/V
+      g_free_vram = (5ull << 30) + reserve;  // 1 GiB free after weights
+      EngineOptions eo = options();
+      eo.ctx_given = true;
+      eo.ctx_max = false;
+      eo.max_ctx = 16384;
+      eo.kv_ram = int64_t(4ull << 30);  // 4 GiB host RAM -> ~4 GiB short
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      check(!loaded && g_open_calls == 1 && g_used_layers == 0 &&
+                err.find("Not enough host memory") != std::string::npos &&
+                err.find("Max supported context: ") != std::string::npos,
+            "host-RAM-limited explicit --ctx fails in 1 open without layer offload or prefill halving (opens " +
+                std::to_string(g_open_calls) + ", cap " + std::to_string(g_used_layers) + "): " + err);
+    }
   }
 
   return flyx::test::finish("elastic_load_test");

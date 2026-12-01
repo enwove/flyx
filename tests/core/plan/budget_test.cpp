@@ -1262,6 +1262,24 @@ int main() {
           "GPU-only session OOM names exact 1024-aligned max context without AUTO switch suffix (" +
               std::to_string(named) + "): " + err);
   }
+  {  // Host-RAM-limited explicit --ctx (e.g., Qwen3.8-27B 512K on tight RAM): GPU holds the tiered layout but host
+     // memory cannot hold max_ctx; account() sets CtxLimit::kHost, records the host shortfall, and names the max
+     // supported context without blaming VRAM.
+    flyx_backend_api api_host = fake();
+    plan::KvTiers tiers{-1, int64_t(4 * kGiB)};
+    ResourceLedger ledger;
+    plan::Budget b;
+    std::string err;
+    int ctx = 262144;
+    const bool ok = plan::account(&api_host, nullptr, false, false, &ctx, 0, tiers, &ledger, &b, &err);
+    const size_t at = err.find("Max supported context: ");
+    const int named = at == std::string::npos ? 0 : std::atoi(err.c_str() + at + 23);
+    check(!ok && b.oom && b.ctx_limit == plan::CtxLimit::kHost && b.ctx_need_more > 0 && named > 0 &&
+              named < 262144 && err.find("Not enough host memory") != std::string::npos &&
+              err.find("Not enough VRAM") == std::string::npos,
+          "host-RAM-limited explicit --ctx reports CtxLimit::kHost and max context (" + std::to_string(named) + "): " +
+              err);
+  }
   {  // the copy: 300,000 positions' copies take 4.6 GiB on the GPU, more than the 4.1 GiB left beside
      // the fixed state; with 4 in host memory the other 12 and two stagings take 4.0 GiB, with 3 4.3 GiB
     flyx_backend_api api_copy = fake();
