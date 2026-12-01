@@ -15,9 +15,11 @@ namespace flyx::plan {
 class ResidencyFitter {
  public:
   using Caps = std::array<int, 2>;
-  // ram_reserve: EngineOptions::ram_reserve, bytes kept free in place of host_keep() (-1: host_keep()).
+  // ram_reserve: EngineOptions::ram_reserve, bytes kept free in place of host_keep() (-1: host_keep()).  Unknown
+  // (UINT64_MAX) only where the machine reports no memory at all: none available is no room (a memory cgroup at its
+  // limit reports 0, and offloading past it gets the process killed).
   static uint64_t host_room(uint64_t total, uint64_t available, uint64_t reserved, int64_t ram_reserve = -1) {
-    if (!total || !available) return UINT64_MAX;
+    if (!total) return UINT64_MAX;
     available -= std::min(available, ram_reserve >= 0 ? uint64_t(ram_reserve) : host_keep(total));
     return available - std::min(available, reserved);
   }

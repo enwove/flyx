@@ -2067,7 +2067,10 @@ int main(int argc, char** argv) {
 
   {
     using Fitter = plan::ResidencyFitter;
-    check(Fitter::host_room(16ull << 30, 0, 0) == UINT64_MAX, "unreported available host RAM leaves the cap open");
+    // Only an unreported machine leaves the cap open: none available is none (a memory cgroup at its limit reports 0,
+    // and offloading into it gets the process killed).
+    check(Fitter::host_room(0, 0, 0) == UINT64_MAX && Fitter::host_room(16ull << 30, 0, 0) == 0,
+          "unreported host RAM leaves the cap open; none available leaves no room");
     // --ram-reserve takes host_keep()'s place (32 GiB: 2 GiB) in the room offloaded weights may take.
     check(Fitter::host_room(32ull << 30, 10ull << 30, 1ull << 30) == (7ull << 30) &&
               Fitter::host_room(32ull << 30, 10ull << 30, 1ull << 30, 0) == (9ull << 30) &&
