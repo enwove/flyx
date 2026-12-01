@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -178,6 +179,12 @@ int g_link_rate_calls = 0;
 // Optional head copies kept for speed only (flyx_memory_info::speed: head_w12, head_cert), excluded from
 // estimate_load::weights_bytes, allocated on open when room allows, and released by trim().
 uint64_t g_speed_bytes = 0, g_open_speed = 0;
+// Optional split/drafter-dependent session extra past the estimate (tests oscillation & drafter key separation).
+std::function<uint64_t(int kept, bool has_df, bool has_mtp)> g_extra_fn;
+// Extra workspace deducted when prefill widens past 256 rows (tests pre-widen_prefill room_final measurement).
+uint64_t g_widen_extra_ws = 0;
+// External VRAM freed during hook_open (tests that external frees do not lower cached session-room records).
+uint64_t g_external_free_on_open = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -323,6 +330,10 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
     g_open_speed = g_speed_bytes && g_open_weights + g_speed_bytes + g_reserve_floor <= g_free_vram ? g_speed_bytes : 0;
     g_ws_rows = 0;
   }
+  if (g_external_free_on_open) {
+    g_free_vram += g_external_free_on_open;
+    g_external_free_on_open = 0;
+  }
   // Forward to cpu_ref without CUDA-specific backend options (cpu_ref rejects unknown keys).
   flyx_open_options clean = *opts;
   clean.options = "";
@@ -371,6 +382,18 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     if (out->host) out->device += g_host_staging_bytes;
   }
   if (!rc && g_session_bytes) out->device = g_session_bytes;
+  if (!rc && g_extra_fn) {
+    const uint32_t used = g_layer_caps ? g_used_layers : g_used_experts;
+    const int kept = used ? std::min(int(used - 1), g_model_experts) : g_model_experts;
+    const uint64_t extra = g_extra_fn(kept, g_opened_dflash, g_opened_mtp);
+    if (g_seq_per_ctx_bytes > 0) {
+      out->device += extra;
+    } else {
+      const uint64_t base =
+          g_est_session ? g_est_session : g_session_bytes - std::min(g_session_bytes, g_est_session_less);
+      out->device = base + extra;
+    }
+  }
   if (!rc) out->host += g_session_host_bytes;
   if (!rc && g_auto_switch >= 0 && layout->method == FLYX_KV_AUTO) out->strata_from = g_auto_switch;
   if (!rc && g_strata) {
@@ -425,7 +448,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->total = g_total_vram;
     out->weights = g_open_weights + g_open_speed;
     out->speed = g_open_speed;
-    out->workspace = uint64_t(g_ws_rows) * g_ws_per_row;
+    out->workspace = uint64_t(g_ws_rows) * g_ws_per_row + (g_ws_rows > 256 ? g_widen_extra_ws : 0);
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace + g_scratch_live);
     out->reserve_floor = g_reserve_floor;
     return 0;
@@ -657,6 +680,9 @@ void reset_hooks() {
   g_link_rate_rc = 0;
   g_link_rate_calls = 0;
   g_speed_bytes = g_open_speed = 0;
+  g_extra_fn = nullptr;
+  g_widen_extra_ws = 0;
+  g_external_free_on_open = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -4045,6 +4071,298 @@ int main(int argc, char** argv) {
       std::filesystem::permissions(fixed_part, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace,
                                    ec);
       std::filesystem::remove_all(dir, ec);
+    }
+    // Session-room cache stability and drafter key isolation:
+    //  1) Split-dependent shortfall (64 MiB at 6L, 32 MiB at 5L) must not oscillate 64 -> 32 -> 64 across loads, while
+    //     a stale 1 GiB record (>= one 512 MiB layer above 32 MiB) still heals and recovers 5L.
+    //  2) room_final is measured BEFORE widen_prefill so non-linear widened workspace never inflates the cached record.
+    //  3) External VRAM freed during open must not lower a cached record even when the apparent drop >= one layer.
+    //  4) Drafter changes mid-load (step_down and recommended-list advance) rebuild room_key and isolate per-drafter
+    //     cache state so one drafter's extra neither leaks into nor gets overwritten by another drafter.
+    {
+      const std::string dir = (std::filesystem::temp_directory_path() / "flyx-elastic-room-stability").string();
+      const auto clear_dir = [&] {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+      };
+      const auto read_all_cached = [&]() -> std::vector<std::pair<std::string, uint64_t>> {
+        std::vector<std::pair<std::string, uint64_t>> out;
+        std::error_code ec;
+        for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+          if (!f.is_regular_file()) continue;
+          std::ifstream in(f.path(), std::ios::binary);
+          std::string key;
+          uint64_t v = 0;
+          if (std::getline(in, key) && (in >> v)) out.emplace_back(key, v);
+        }
+        return out;
+      };
+      const auto read_cached = [&]() -> std::optional<uint64_t> {
+        const auto all = read_all_cached();
+        return all.size() == 1 ? std::optional<uint64_t>(all[0].second) : std::nullopt;
+      };
+      const auto set_cached = [&](uint64_t bytes) {
+        std::error_code ec;
+        for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+          if (!f.is_regular_file()) continue;
+          std::string key;
+          {
+            std::ifstream in(f.path(), std::ios::binary);
+            std::getline(in, key);
+          }
+          std::ofstream out(f.path(), std::ios::binary | std::ios::trunc);
+          out << key << "\n" << bytes << "\n";
+        }
+      };
+      clear_dir();
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+      // 1) Split-dependent shortfall (64 MiB at 6L, 32 MiB at 5L): no 2-load oscillation; stale 1 GiB still heals.
+      const auto run_split_dep = [&] {
+        device(256ull << 10, 640ull << 20, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_est_runtime = true;
+        g_est_session_less = 64ull << 20;
+        g_extra_fn = [](int kept, bool, bool) -> uint64_t { return kept >= 6 ? (64ull << 20) : (32ull << 20); };
+        g_free_vram = g_target_bytes + 6 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                      256 * g_ws_per_row + (g_session_bytes - g_est_session_less) + (40ull << 20);
+        EngineOptions eo = options();
+        eo.ram_reserve = 0;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        return std::tuple{loaded, int(g_used_layers) - 1, g_open_calls, err};
+      };
+      const auto s1 = run_split_dep();
+      const auto sc1 = read_cached();
+      check(std::get<0>(s1) && std::get<1>(s1) == 5 && std::get<2>(s1) == 2 && sc1 && *sc1 == (64ull << 20),
+            "split-dependent extra load 1 refits 6->5L and caches 64 MiB (layers " + std::to_string(std::get<1>(s1)) +
+                ", opens " + std::to_string(std::get<2>(s1)) + ", cached " +
+                (sc1 ? std::to_string(*sc1 >> 20) : "none") + " MiB): " + std::get<3>(s1));
+      for (int load_n : {2, 3, 4}) {
+        const auto sn = run_split_dep();
+        const auto scn = read_cached();
+        check(std::get<0>(sn) && std::get<1>(sn) == 5 && std::get<2>(sn) == 1 && scn && *scn == (64ull << 20),
+              "split-dependent extra load " + std::to_string(load_n) +
+                  " opens once at 5L without oscillating cache below 64 MiB (layers " +
+                  std::to_string(std::get<1>(sn)) + ", opens " + std::to_string(std::get<2>(sn)) + ", cached " +
+                  (scn ? std::to_string(*scn >> 20) : "none") + " MiB): " + std::get<3>(sn));
+      }
+      set_cached(1ull << 30);
+      const auto s_stale = run_split_dep();
+      const auto sc_healed = read_cached();
+      check(std::get<0>(s_stale) && std::get<1>(s_stale) == 4 && std::get<2>(s_stale) == 1 && sc_healed &&
+                *sc_healed == (32ull << 20),
+            "stale 1 GiB record still heals to 32 MiB (>= 512 MiB layer drop; layers " +
+                std::to_string(std::get<1>(s_stale)) + ", cached " +
+                (sc_healed ? std::to_string(*sc_healed >> 20) : "none") + " MiB): " + std::get<3>(s_stale));
+      const auto s_rec = run_split_dep();
+      const auto sc_rec = read_cached();
+      check(std::get<0>(s_rec) && std::get<1>(s_rec) == 5 && sc_rec && *sc_rec == (64ull << 20),
+            "load after stale heal recovers 5L and re-stabilizes at 64 MiB: " + std::get<3>(s_rec));
+      const auto s_steady = run_split_dep();
+      check(std::get<0>(s_steady) && std::get<1>(s_steady) == 5 && std::get<2>(s_steady) == 1,
+            "following load stays at 5L in 1 open: " + std::get<3>(s_steady));
+
+      // 2) Pre-widen_prefill measurement: widening past 256 rows adds 200 MiB non-linear workspace, must not inflate cache.
+      clear_dir();
+      const auto run_widen = [&] {
+        device(256ull << 10, 640ull << 20, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_est_runtime = true;
+        g_est_session_less = 64ull << 20;
+        g_widen_extra_ws = 200ull << 20;
+        g_free_vram = g_target_bytes + 6 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                      256 * g_ws_per_row + (g_session_bytes - g_est_session_less) + (32ull << 20);
+        EngineOptions eo = options();
+        eo.ram_reserve = 0;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        return std::tuple{loaded, int(g_used_layers) - 1, g_open_calls, loaded ? e.prefill_chunk() : 0, err};
+      };
+      const auto w1 = run_widen();
+      const auto wc1 = read_cached();
+      check(std::get<0>(w1) && std::get<1>(w1) == 5 && std::get<2>(w1) == 2 && std::get<3>(w1) > 256 && wc1 &&
+                *wc1 == (64ull << 20),
+            "pre-widen room_final load 1 widens (" + std::to_string(std::get<3>(w1)) +
+                " rows) yet caches pre-widen 64 MiB (cached " + (wc1 ? std::to_string(*wc1 >> 20) : "none") +
+                " MiB): " + std::get<4>(w1));
+      const auto w2 = run_widen();
+      const auto wc2 = read_cached();
+      check(std::get<0>(w2) && std::get<1>(w2) == 5 && std::get<2>(w2) == 1 && std::get<3>(w2) > 256 && wc2 &&
+                *wc2 == (64ull << 20),
+            "pre-widen room_final load 2 widens (" + std::to_string(std::get<3>(w2)) +
+                " rows) in 1 open and keeps 64 MiB (cached " + (wc2 ? std::to_string(*wc2 >> 20) : "none") +
+                " MiB): " + std::get<4>(w2));
+
+      // 3) External VRAM freed during open must not lower a cached 640 MiB record (even though 640 - 0 >= 512 MiB).
+      set_cached(640ull << 20);
+      const auto run_ext_free = [&](uint64_t ext_free) {
+        device(256ull << 10, 640ull << 20, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_est_runtime = true;
+        g_est_session_less = 64ull << 20;
+        g_extra_fn = [](int, bool, bool) -> uint64_t { return 0; };
+        g_external_free_on_open = ext_free;
+        g_free_vram = g_target_bytes + 6 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                      256 * g_ws_per_row + (g_session_bytes - g_est_session_less) + (32ull << 20);
+        EngineOptions eo = options();
+        eo.ram_reserve = 0;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        return std::tuple{loaded, g_open_calls, err};
+      };
+      const auto ef1 = run_ext_free(1ull << 30);
+      const auto efc1 = read_cached();
+      check(std::get<0>(ef1) && std::get<1>(ef1) == 1 && efc1 && *efc1 == (640ull << 20),
+            "external 1 GiB VRAM free during open does not lower cached 640 MiB record (cached " +
+                (efc1 ? std::to_string(*efc1 >> 20) : "none") + " MiB): " + std::get<2>(ef1));
+      const auto ef2 = run_ext_free(0);
+      const auto efc2 = read_cached();
+      check(std::get<0>(ef2) && std::get<1>(ef2) == 1 && efc2 && *efc2 == 0,
+            "without external free, genuine 640 MiB stale record still lowers to 0 (cached " +
+                (efc2 ? std::to_string(*efc2 >> 20) : "none") + " MiB): " + std::get<2>(ef2));
+
+      // 4a) Drafter step_down (auto mtp+dflash2 -> mtp): rebuilds room_key so mtp's 20 MiB never overwrites auto's
+      // 600 MiB record (even though 600 - 20 = 580 MiB >= 512 MiB layer size).
+      clear_dir();
+      const auto run_step_down_drafter = [&] {
+        device(256ull << 10, 640ull << 20, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_dflash_bytes = 256ull << 20;
+        g_dflash_savings = 0;
+        g_mtp_bytes = 128ull << 20;
+        g_est_runtime = true;
+        g_est_session_less = 64ull << 20;
+        g_extra_fn = [](int, bool has_df, bool has_mtp) -> uint64_t {
+          return (has_df && has_mtp) ? (600ull << 20) : (20ull << 20);
+        };
+        g_free_vram = g_target_bytes + 8 * g_expert_bytes + g_dflash_bytes + g_mtp_bytes +
+                      plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + 256 * g_ws_per_row +
+                      (g_session_bytes - g_est_session_less) + (40ull << 20);
+        EngineOptions eo = options();
+        eo.speculative = true;
+        eo.drafter = "all";
+        eo.ram_reserve = 0;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        return std::tuple{loaded, loaded ? std::string(e.drafter()) : std::string(), g_open_calls, err};
+      };
+      const auto sd1 = run_step_down_drafter();
+      const auto sdc1 = read_all_cached();
+      check(std::get<0>(sd1) && std::get<1>(sd1) == "mtp" && std::get<2>(sd1) == 2 && sdc1.size() == 1 &&
+                sdc1[0].second == (600ull << 20),
+            "step_down load 1 refits all->mtp and saves all's 600 MiB record (drafter=" + std::get<1>(sd1) +
+                ", opens=" + std::to_string(std::get<2>(sd1)) + ", files=" + std::to_string(sdc1.size()) +
+                (sdc1.empty() ? "" : ", val=" + std::to_string(sdc1[0].second >> 20) + " MiB") + "): " +
+                std::get<3>(sd1));
+      for (int load_n : {2, 3}) {
+        const auto sdn = run_step_down_drafter();
+        const auto sdcn = read_all_cached();
+        check(std::get<0>(sdn) && std::get<1>(sdn) == "mtp" && std::get<2>(sdn) == 1 && sdcn.size() == 1 &&
+                  sdcn[0].second == (600ull << 20),
+              "step_down load " + std::to_string(load_n) +
+                  " steps down pre-open in 1 open without overwriting all's 600 MiB record (drafter=" +
+                  std::get<1>(sdn) + ", opens=" + std::to_string(std::get<2>(sdn)) +
+                  (sdcn.empty() ? "" : ", val=" + std::to_string(sdcn[0].second >> 20) + " MiB") + "): " +
+                  std::get<3>(sdn));
+      }
+
+      // 4b) Recommended-list advance (["dflash2", "mtp"]): dflash2's 600 MiB extra neither leaks into mtp's fit (which
+      // would cost mtp a layer: 7L instead of 8L) nor gets overwritten by mtp's 20 MiB on load 2.
+      clear_dir();
+      const std::string packed_adv =
+          (std::filesystem::temp_directory_path() /
+           ("elastic_load_room_adv-" + std::to_string(os::process_id()) + ".flyx"))
+              .string();
+      {
+        const auto assets = std::filesystem::path(model).parent_path();
+        ModelFile two;
+        std::string werr;
+        check(two.open((assets / "tiny_gguf.gguf").string(), &werr) &&
+                  two.add((assets / "tiny_draft_q8.gguf").string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                  modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed_adv,
+                                          &werr),
+              "write packed model for advance room-key test: " + werr);
+      }
+      const auto run_advance_drafter = [&] {
+        device(256ull << 10, 0, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_dflash_bytes = 4200ull << 20;
+        g_dflash_savings = 0;
+        g_mtp_bytes = 128ull << 20;
+        g_seq_per_ctx_bytes = g_kv_row_bytes = 64ull << 10;
+        g_seq_fixed_bytes = 64ull << 20;
+        g_est_runtime = true;
+        g_est_session = 64ull << 20;
+        g_extra_fn = [](int, bool has_df, bool) -> uint64_t {
+          return has_df ? (600ull << 20) : (20ull << 20);
+        };
+        g_free_vram = g_target_bytes + 8 * g_expert_bytes + g_mtp_bytes +
+                      plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + 256 * g_ws_per_row +
+                      g_est_session + (512ull << 20) + (80ull << 20);
+        EngineOptions eo = options();
+        eo.speculative = true;
+        eo.drafter = "";
+        eo.prefill_chunk = 256;
+        eo.max_ctx = 8192;
+        eo.ctx_given = true;
+        eo.kv_ram = 0;
+        eo.ram_reserve = 0;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(packed_adv, eo, &err);
+        const int layers = g_used_layers ? int(g_used_layers) - 1 : 8;
+        return std::tuple{loaded, loaded ? std::string(e.drafter()) : std::string(), layers,
+                          loaded ? e.options().max_ctx : 0, g_open_calls, err};
+      };
+      const auto adv1 = run_advance_drafter();
+      const auto advc1 = read_all_cached();
+      check(std::get<0>(adv1) && std::get<1>(adv1) == "mtp" && std::get<2>(adv1) == 8 && std::get<3>(adv1) == 8192 &&
+                std::get<4>(adv1) == 3 && advc1.size() == 1 && advc1[0].second == (600ull << 20),
+            "advance load 1 isolates dflash2's 600 MiB extra from mtp (drafter=" + std::get<1>(adv1) + ", layers=" +
+                std::to_string(std::get<2>(adv1)) + ", ctx=" + std::to_string(std::get<3>(adv1)) + ", opens=" +
+                std::to_string(std::get<4>(adv1)) + ", files=" + std::to_string(advc1.size()) +
+                (advc1.empty() ? "" : ", val=" + std::to_string(advc1[0].second >> 20) + " MiB") + "): " +
+                std::get<5>(adv1));
+      for (int load_n : {2, 3}) {
+        const auto advn = run_advance_drafter();
+        const auto advcn = read_all_cached();
+        check(std::get<0>(advn) && std::get<1>(advn) == "mtp" && std::get<2>(advn) == 8 && std::get<3>(advn) == 8192 &&
+                  std::get<4>(advn) == 2 && advcn.size() == 1 && advcn[0].second == (600ull << 20),
+              "advance load " + std::to_string(load_n) +
+                  " skips dflash2 refit (2 opens) and preserves dflash2's 600 MiB record (drafter=" +
+                  std::get<1>(advn) + ", layers=" + std::to_string(std::get<2>(advn)) + ", ctx=" +
+                  std::to_string(std::get<3>(advn)) + ", opens=" + std::to_string(std::get<4>(advn)) +
+                  (advcn.empty() ? "" : ", val=" + std::to_string(advcn[0].second >> 20) + " MiB") + "): " +
+                  std::get<5>(advn));
+      }
+      {
+        std::error_code ec;
+        std::filesystem::remove(packed_adv, ec);
+      }
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, "");
+#else
+      unsetenv(env::kStrataProfileDir);
+#endif
+      clear_dir();
     }
     // The same streamed layers beside a session the placer gives the room the split freed: 640 MiB of fixed state (a
     // gated delta net's) and 128 MiB a 1,024 positions of K/V on the GPU, the rest in host memory; 512 KiB of pass
