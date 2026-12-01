@@ -1543,7 +1543,8 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
 // converted from bf16 keeps none).  Decided once a tensor: the fit asks the estimate for every split, and a matrix
 // exact in bf16 is read whole each time.  The memo's key holds 64 of the matrix's values, evenly spaced, beside its
 // address, size, type and gain, so another model's matrix where a closed one's was mapped is another key; it is
-// emptied when a model closes (forget_f32_copies), so a server's loads do not grow it.
+// emptied when a model closes or fails to open (forget_f32_copies) and bounded to 4,096 entries so estimate-only
+// callers do not grow it unboundedly.
 std::mutex g_f32_copies_mu;
 std::map<std::tuple<const void*, uint64_t, int, double, uint64_t>, bool> g_f32_copies;
 
@@ -1571,6 +1572,7 @@ bool keeps_f32_copy(const flyx_weight& w) {
     std::memcpy(&word, &f, sizeof(word));
     exact = (word & 0xffffu) == 0;
   }
+  if (g_f32_copies.size() >= 4096) g_f32_copies.clear();
   return g_f32_copies[key] = !exact;
 }
 

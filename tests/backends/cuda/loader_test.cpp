@@ -20,6 +20,8 @@
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "core/plan/budget.h"
 
+extern "C" const flyx_backend_api* flyx_backend_get_api(void);
+
 namespace flyx::cuda {
 namespace {
 bool refuse_room = false;
@@ -1231,6 +1233,48 @@ void router_f32_estimates() {
           ("one buffer, its values no longer exact in bf16: the float copy counted (" + std::to_string(bytes[0]) +
            " then " + std::to_string(bytes[1]) + " bytes)")
               .c_str());
+
+  // Failed open_model and close_model both flush the memo (forget_f32_copies): mutating an unsampled element
+  // (index 1, outside the 64 evenly-spaced sample points of 1,024 elements) must be noticed after either call.
+  const flyx_backend_api* api = flyx_backend_get_api();
+  require(api && api->open && api->close, "cuda backend api exposes open and close");
+  {
+    for (size_t i = 0; i < router.size(); ++i) router[i] = float(int(i % 7) - 3);
+    flyx_load_estimate before{};
+    require(estimate_load(&d, &opts, 0, 0, &before) == 0 && before.weights_bytes == bytes[0],
+            "exact router memoized before failed open");
+    router[1] = 1.f / 3.f;  // unsampled index: memo would still return exact unless cleared
+    flyx_open_options bad = opts;
+    bad.options = "unknown_option_for_test=1";
+    flyx_bmodel* failed_m = nullptr;
+    require(api->open(&d, &bad, &failed_m) != 0 && !failed_m, "open_model fails on unknown option");
+    flyx_load_estimate after{};
+    const int est_rc = estimate_load(&d, &opts, 0, 0, &after);
+    require(est_rc == 0 && after.weights_bytes == bytes[1],
+            ("failed open_model flushes f32-copy memo for unsampled change (got " +
+             std::to_string(after.weights_bytes) + ", want " + std::to_string(bytes[1]) + ")")
+                .c_str());
+  }
+  {
+    forget_f32_copies();
+    for (size_t i = 0; i < router.size(); ++i) router[i] = float(int(i % 7) - 3);
+    flyx_load_estimate before{};
+    require(estimate_load(&d, &opts, 0, 0, &before) == 0 && before.weights_bytes == bytes[0],
+            "exact router memoized before open/close");
+    flyx_model_desc empty_d{};
+    empty_d.hidden = k;
+    empty_d.vocab = 32;
+    flyx_bmodel* opened_m = nullptr;
+    require(api->open(&empty_d, &opts, &opened_m) == 0 && opened_m, "open_model succeeds for minimal desc");
+    router[1] = 1.f / 3.f;  // unsampled index: memo would still return exact unless close_model clears it
+    api->close(opened_m);
+    flyx_load_estimate after{};
+    const int est_rc = estimate_load(&d, &opts, 0, 0, &after);
+    require(est_rc == 0 && after.weights_bytes == bytes[1],
+            ("close_model flushes f32-copy memo for unsampled change (got " + std::to_string(after.weights_bytes) +
+             ", want " + std::to_string(bytes[1]) + ")")
+                .c_str());
+  }
 }
 
 void expert_estimates() {

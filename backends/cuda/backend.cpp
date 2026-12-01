@@ -888,6 +888,12 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d) {
 }
 
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+  struct ForgetOnFail {
+    bool armed = true;
+    ~ForgetOnFail() {
+      if (armed) forget_f32_copies();
+    }
+  } forget_on_fail;
   if (!out) return fail("missing model output");
   *out = nullptr;
   if (device_lost()) return fail_device_lost();
@@ -1095,6 +1101,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   if (m->opt.vmm_fault_count) vmm_fault_for_test(m->opt.vmm_fault_first, m->opt.vmm_fault_count, 2 /* OUT_OF_MEMORY */);
   note_open_model(m.get(), true);
   *out = m.release();
+  forget_on_fail.armed = false;
   return 0;
 }
 
