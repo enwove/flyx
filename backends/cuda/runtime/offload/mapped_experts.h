@@ -131,6 +131,10 @@ private:
     size_t stride = 0;
     uint8_t* data = nullptr;
     std::vector<uint8_t> hot;
+    // Pages evicted by set_resident() since the last promote(), in eviction order (LIFO). Returning a temporary
+    // prefill loan before promote() runs restores these exact pages so gate/up/down stay aligned across 2 MiB VMM
+    // pages and pending ColdPrompt expert exchanges (start_rounds) pack hot experts cleanly.
+    std::vector<size_t> lent_pages;
     bool host_reads = false;  // its host pages readable by the CPU (start_hybrid, promote)
     std::vector<MappedExpertPair::PromptPlane*> views;
   };
