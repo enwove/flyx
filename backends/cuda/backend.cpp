@@ -503,6 +503,7 @@ const std::vector<OptionSpec>& option_specs() {
                     ? std::string("expert_cpu_order=") + (o.expert_cpu_gpu_order ? "gpu" : "ggml")
                     : "";
        }},
+      flag_opt("expert_cpu_planes", &BackendOptions::expert_cpu_planes),
       whole_opt("expert_cpu_profile", &BackendOptions::expert_cpu_profile),
       flag_opt("expert_cpu_pool", &BackendOptions::expert_cpu_pool),
       whole_opt("expert_cpu_spin_us", &BackendOptions::expert_cpu_spin_us),

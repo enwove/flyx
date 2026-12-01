@@ -1835,6 +1835,7 @@ void expert_estimates() {
       options.packed_blocks = c.packed;
       options.gpu_experts = hot;
       options.expert_path_cache = "0";
+      resolve_nvfp4_decode(d, &options);
       resolve_expert_path(d, &options);  // as the load does (expert_path=auto: NVFP4 experts on this machine's path)
       flyx_bmodel m(options);
       m.packing = true;
@@ -2619,6 +2620,105 @@ void resource_oom_and_retry() {
   device_lost_for_test(-1);
   reset_resource_faults();
 }
+
+void cold_planes_drop_copy() {
+  constexpr int e = 2, k = 256;
+  struct Case {
+    int dtype;
+    size_t file_row;
+    bool scale;
+  };
+  for (const auto& c : {Case{FLYX_DT_GGML_NVFP4, 144, true}, Case{FLYX_DT_GGML_Q8_0, 272, false}}) {
+    std::vector<uint8_t> data(e * 2 * k * c.file_row);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i % 31);
+    float scales[e] = {1.f, 2.f};
+    flyx_tensor_view gu{"gate_up", c.dtype, 3, {e, 2 * k, k}, data.data(), data.size()};
+    flyx_tensor_view down{"down", c.dtype, 3, {e, k, k}, data.data(), data.size() / 2};
+    flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
+    flyx_tensor_view s{"scales", FLYX_DT_F32, 1, {e}, scales, sizeof(scales)};
+    flyx_weight weights[] = {
+        {&gu, nullptr, c.scale ? &s : nullptr}, {&down, nullptr, c.scale ? &s : nullptr}, {&router}};
+    if (c.dtype == FLYX_DT_GGML_Q8_0) weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MOE;
+    b.moe.hidden = b.moe.inter = k;
+    b.moe.n_experts = e;
+    b.moe.top_k = 2;
+    b.moe.router = 2;
+    b.moe.router_bias = -1;
+    b.moe.down = 1;
+    flyx_model_desc d{};
+    d.weights = weights;
+    d.n_weights = 3;
+    d.blocks = &b;
+    d.n_blocks = 1;
+
+    auto run = [&](const char* opt_str, bool want_planes, bool want_pinned) -> flyx_load_estimate {
+      flyx_open_options opts{};
+      opts.options = opt_str;
+      opts.gpu_experts_plus_one = flyx_encode_cap(1);
+      flyx_load_estimate est{};
+      require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate_load for cold_planes_drop_copy");
+      BackendOptions options;
+      std::string err;
+      require(resolve_options(opt_str, &options, &err), err.c_str());
+      options.gpu_experts = 1;
+      resolve_nvfp4_decode(d, &options);
+      resolve_expert_path(d, &options);
+      flyx_bmodel m(options);
+      auto plan = plan_offload(d, m.opt);
+      require(!plan.direct, "CPU path must not be direct");
+      WeightLoader loader(&m, d);
+      MoeBlock f{};
+      f.hidden = f.inter = k;
+      f.n_experts = e;
+      f.top_k = 2;
+      f.gate_up = loader.expert_mat(0, plan.hot[0], plan.direct, f.cold_gu, !plan.cold.bounce);
+      f.down = loader.expert_mat(1, plan.hot[1], plan.direct, f.cold_down, !plan.cold.bounce);
+      loader.lin(2);
+      loader.finish();
+      m.blocks.emplace_back(f);
+      if (plan.cold.pairs) {
+        m.offload = std::make_unique<OffloadRuntime>();
+        m.offload->init_experts(&m, plan);
+      }
+      require(m.bytes == est.weights_bytes && m.pinned_bytes == est.offload_pinned_bytes &&
+                  m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
+              "plane-reading CPU path host/pinned estimates match loaded bytes");
+      for (const auto& mat : {f.cold_gu, f.cold_down}) {
+        require(mat->uses_planes == want_planes, "uses_planes matches expected mode");
+        require(mat->data.empty() == want_planes && mat->scales.empty() == (want_planes || !c.scale),
+                "ColdMatrix::data and scales dropped iff uses_planes");
+        if (want_planes) {
+          require(mat->uses_quant() && mat->plane_quant_dot && mat->plane_shared_kernel && !mat->quant_dot,
+                  "plane-reading ColdMatrix resolves plane kernels");
+          require(bool(mat->archive_pinned) == want_pinned && mat->archive.empty() == want_pinned,
+                  "plane-reading ColdMatrix respects pinned vs bounce archive");
+          const std::vector<uint8_t> packed(mat->archive_data(), mat->archive_data() + mat->archive_bytes());
+          mat->exchange(0, 1, e, nullptr);
+          mat->exchange(0, 1, e, nullptr);
+          const std::vector<uint8_t> after(mat->archive_data(), mat->archive_data() + mat->archive_bytes());
+          require(packed == after && mat->data.empty(),
+                  "exchange round-trips bank planes without ColdMatrix::data");
+        }
+      }
+      return est;
+    };
+
+    const auto with_copy =
+        run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=0,expert_path_cache=0", false, true);
+    const auto with_planes =
+        run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_path_cache=0", true, true);
+    const size_t dropped = (gu.nbytes + down.nbytes) / e + (c.scale ? 2 * sizeof(float) : 0);
+    require(with_copy.offload_pageable_bytes - with_planes.offload_pageable_bytes == dropped &&
+                with_copy.offload_pinned_bytes == with_planes.offload_pinned_bytes,
+            "expert_cpu_planes=1 drops exact ColdMatrix::data + scales from pageable estimate");
+    run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,pinned_pool_mb=0,expert_path_cache=0", true, false);
+    run("expert_path=cpu,expert_cpu_order=ggml,expert_cpu_planes=1,expert_path_cache=0", false, true);
+    run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_prefill_min=0,expert_path_cache=0", false,
+        false);
+  }
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -2663,6 +2763,7 @@ int main(int argc, char** argv) {
     expert_estimates();
     cold_archive_bounce();
     router_f32_estimates();
+    cold_planes_drop_copy();
     ple_beside_offload();
     layer_estimates();
     staging_rollover();

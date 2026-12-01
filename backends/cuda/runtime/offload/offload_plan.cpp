@@ -305,9 +305,12 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         }
         plan.cold.archive_bytes = size_add(plan.cold.archive_bytes, bank.archive_bytes(e - hot));
       }
-      const size_t raw = layout.format == ExpertLayout::bf16_rows ? layout.payload_bytes() : src.t->nbytes;
-      plan.pageable_bytes =
-          size_add(plan.pageable_bytes, size_mul(e - hot, raw / e + (src.scale2 ? sizeof(float) : 0)));
+      if (!cold_uses_planes(src, layout, o.expert_cpu_planes, o.keep_expert_archive, o.expert_cpu_kernels,
+                            o.expert_cpu_gpu_order)) {
+        const size_t raw = layout.format == ExpertLayout::bf16_rows ? layout.payload_bytes() : src.t->nbytes;
+        plan.pageable_bytes =
+            size_add(plan.pageable_bytes, size_mul(e - hot, raw / e + (src.scale2 ? sizeof(float) : 0)));
+      }
     }
   }
   if (plan.direct) {
