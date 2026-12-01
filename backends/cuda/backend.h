@@ -1668,6 +1668,9 @@ int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms);
 // loader/bind.cpp: estimate_load's companion (ABI 67).
 int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
                              int32_t n_out);
+// runtime/state.cpp: a round's attention at depths, exact and through the copy (ABI 68).
+int32_t measure_attention(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
+                          flyx_attention_point* out);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 void seq_free(flyx_seq* s);
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out);

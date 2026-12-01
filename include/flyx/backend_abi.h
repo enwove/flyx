@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 67u
+#define FLYX_BACKEND_ABI_VERSION 68u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1330,6 +1330,14 @@ typedef struct {
   char note[160];      /* why, for the load's log (NUL-terminated) */
 } flyx_strata_report;
 
+/* A decode round's attention at one depth (ABI 68, flyx_backend_api::measure_attention): its rows at positions
+ * [depth, depth + rows), every attention visit that reads a copy, the keys on the device. */
+typedef struct {
+  int32_t depth, rows;
+  double exact_ms;   /* every key read exactly */
+  double strata_ms;  /* through the low-bit copy from position 0, the positions each row attends to most exactly */
+} flyx_attention_point;
+
 /* A sequence's round graphs (ABI 35; measurement and tests): the device bytes counted for the graphs it holds (its
  * own and its shares of rounds of several sequences') and for its room, which seq_bytes counts; its rounds launched
  * from a graph and without one, and the graphs captured for it (its own and the batch graphs it is in); the largest
@@ -1576,6 +1584,15 @@ typedef struct flyx_backend_api {
    * (no CPU path, or no trained profile).  Reads only. */
   int32_t (*estimate_cold_routes)(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows,
                                   double* out, int32_t n_out);
+  /* ABI 68: optional.  What a decode round's attention takes at each of `n` depths on the open model, read exactly
+   * and through the low-bit copy (FLYX_KV_AUTO's two ways), every attention visit of a round that reads a copy, its
+   * keys on the device: out[i] for depths[i] (ascending), rows 1, measured once each (CUDA: the eager one-layer probe
+   * prepare_strata_advice runs, runtime/strata_probe.cpp).  What the copy saves or costs against exact attention at a
+   * depth, which a load's choice of its switch prices; reads over the link (positions in host memory, hosted copies)
+   * are not in it.  budget_ms: the time it may take, its kernels' first launches apart.  Returns the depths measured
+   * (a prefix of `depths`; 0 where none: the model keeps no copy, no memory for the shortest depth, the budget). */
+  int32_t (*measure_attention)(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
+                               flyx_attention_point* out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

@@ -998,6 +998,43 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
   }
 }
 
+// ABI 68: the probe prepare_strata_advice runs, at the caller's depths, on a layout whose keys and copies are all on
+// the device (what the attention itself takes, exactly and through the copy; reads over the link are the caller's to
+// price), plain decoding's rows.  Kept nowhere: the caller prices with it once.
+int32_t measure_attention(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
+                          flyx_attention_point* out) {
+  if (!m || !depths || !out || n <= 0) return 0;
+  try {
+    if (!strata_takes(m, 2) || m->opt.kernels.strata_from >= 0) return 0;  // no copy, or a switch the user set
+    std::vector<int> asked;
+    for (int i = 0; i < n && depths[i] > 0 && (asked.empty() || depths[i] > asked.back()); ++i)
+      asked.push_back(depths[i]);
+    if (asked.empty()) return 0;
+    const flyx_seq_layout layout{asked.back() + FLYX_MAX_ROWS, INT32_MAX, FLYX_KV_AUTO, 0, 0, FLYX_STRATA_AT_ZERO};
+    ResolvedPlacement placed;
+    std::string why;
+    if (!resolve_placement(m, layout, &placed, &why) || placed.caches.empty() || placed.pageable()) return 0;
+    StrataProbe plan;
+    plan.widths = {{1, 0.0}};
+    plan.depths = asked;
+    plan.round_at = asked.front();
+    plan.budget_ms = plan.target_ms = budget_ms > 0 && std::isfinite(budget_ms) ? budget_ms : strata_profile::kBudgetMs;
+    strata_profile::Evidence e;
+    double warm = 0;
+    if (!probe_strata(m, layout, placed, plan, &e, &warm, &why) && e.points.empty()) return 0;
+    int32_t got = 0;
+    for (const int d : asked) {
+      const auto p = std::find_if(e.points.begin(), e.points.end(),
+                                  [d](const strata_profile::Point& q) { return q.depth == d && q.rows == 1; });
+      if (p == e.points.end()) break;  // the budget or the memory ended there
+      out[got++] = flyx_attention_point{d, 1, p->exact_ms, p->strata_ms};
+    }
+    return got;
+  } catch (...) {
+    return 0;
+  }
+}
+
 namespace {
 int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, flyx_seq** out) {
   // Sample the WDDM pinned budget once so dry-run sizing and real allocation choose the identical hybrid split.
