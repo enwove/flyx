@@ -685,6 +685,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("proj_norm_q8", &KernelOptions::proj_norm_q8),
       kernel_flag_opt("attn_out_q8", &KernelOptions::attn_out_q8),
       kernel_flag_opt("loop_ctrl_up_fuse", &KernelOptions::loop_ctrl_up_fuse),
+      kernel_flag_opt("attn_res_lean", &KernelOptions::attn_res_lean),
       kernel_flag_opt("moe_pairs_f16", &KernelOptions::moe_pairs_f16),
       kernel_flag_opt("q8_tma", &KernelOptions::q8_tma),
       {"warm",

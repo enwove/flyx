@@ -141,11 +141,13 @@ __device__ __forceinline__ void attn_res_dot_batch(const T* src, const T* querie
   }
 }
 
-template <class T, int NQ>
+// Lean (option attn_res_lean): smaller load batches, so that the prompt pass's kernels fit two blocks of 512 threads
+// on an SM (three with one query).  The batch groups loads only: the same sums in the same order.
+template <bool Lean, class T, int NQ>
 __device__ __forceinline__ void attn_res_state_dots(const T* src, const T* queries, int count, int lane,
                                                     float& ss, float (&dq)[NQ]) {
   // Bound the number of live float4s when several queries share the same state load.
-  constexpr int batch = NQ == 1 ? 6 : 3;
+  constexpr int batch = Lean ? (NQ == 4 ? 1 : 2) : NQ == 1 ? 6 : 3;
   int i = lane;
   for (; i < count - 32 * (batch - 1); i += 32 * batch)
     attn_res_dot_batch<batch>(src, queries, count, i, ss, dq);
@@ -154,7 +156,7 @@ __device__ __forceinline__ void attn_res_state_dots(const T* src, const T* queri
 
 // CL > 1 (RowSpan): each state's values stay in the block of the warp that took them and every block copies all M,
 // so each takes the same softmax.
-template <int NQ, int CL = 1>
+template <int NQ, int CL = 1, bool Lean = false>
 __device__ __forceinline__ void attn_res_weights(const AttnResRow& row, int M, const float* queries, int H,
                                                  bool vec4, float (&alpha)[NQ][kMaxResStates]) {
   const int lane = threadIdx.x & 31, warp = RowSpan<CL>::tid() >> 5;
@@ -166,10 +168,10 @@ __device__ __forceinline__ void attn_res_weights(const AttnResRow& row, int M, c
     const float* src = row.state(m);
     float ss = 0.f, dq[NQ]{};
     if (vec4)
-      attn_res_state_dots(reinterpret_cast<const float4*>(src), reinterpret_cast<const float4*>(queries),
-                          H / 4, lane, ss, dq);
+      attn_res_state_dots<Lean>(reinterpret_cast<const float4*>(src), reinterpret_cast<const float4*>(queries),
+                                H / 4, lane, ss, dq);
     else
-      attn_res_state_dots(src, queries, H, lane, ss, dq);
+      attn_res_state_dots<Lean>(src, queries, H, lane, ss, dq);
     const float inv_rms = rsqrtf(warp_sum(ss) / float(H) + 1e-6f);
     const float scale = inv_rms * inv_sqrt_h;
     if (lane == 0) inv[m] = inv_rms;
@@ -261,12 +263,12 @@ __device__ __forceinline__ void attn_res_mix_channels(const AttnResRow& row, int
   }
 }
 
-template <int NQ, int CL = 1>
+template <int NQ, int CL = 1, bool Lean = false>
 __device__ __forceinline__ void attn_res_mix_row(const AttnResRow& row, const float* queries, int H, bool vec4,
                                                  float* out0, float* out) {
   const int M = row.n_blocks + int(row.pushed != nullptr) + 1;
   __shared__ float alpha[NQ][kMaxResStates];
-  attn_res_weights<NQ, CL>(row, M, queries, H, vec4, alpha);
+  attn_res_weights<NQ, CL, Lean>(row, M, queries, H, vec4, alpha);
   if (vec4 && ((reinterpret_cast<uintptr_t>(out0) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0)
     attn_res_mix_channels<CL>(row, M, H / 4, alpha, reinterpret_cast<float4*>(out0),
                               reinterpret_cast<float4*>(out), row.stride / 4);
@@ -274,10 +276,10 @@ __device__ __forceinline__ void attn_res_mix_row(const AttnResRow& row, const fl
     attn_res_mix_channels<CL>(row, M, H, alpha, out0, out, row.stride);
 }
 
-template <int NQ>
-__global__ void __launch_bounds__(512) k_attn_res_mix(const float* __restrict__ bank, int n_blocks,
-                                                      const float* __restrict__ cur, const float* __restrict__ queries,
-                                                      int q0, int rows, int H, float* __restrict__ out) {
+template <int NQ, bool Lean>
+__device__ __forceinline__ void attn_res_mix_block(const float* __restrict__ bank, int n_blocks,
+                                                   const float* __restrict__ cur, const float* __restrict__ queries,
+                                                   int q0, int rows, int H, float* __restrict__ out) {
   pdl_trigger();
   const size_t offset = size_t(blockIdx.x) * H, stride = size_t(rows) * H;
   const AttnResRow row{n_blocks ? bank + offset : nullptr, stride, n_blocks, nullptr, cur + offset};
@@ -285,7 +287,22 @@ __global__ void __launch_bounds__(512) k_attn_res_mix(const float* __restrict__ 
                                       reinterpret_cast<uintptr_t>(queries)) & 15u) == 0;
   const int query = q0 + int(blockIdx.y);
   float* dest = out + size_t(query) * stride + offset;
-  attn_res_mix_row<NQ>(row, queries + size_t(query) * H, H, vec4, dest, dest);
+  attn_res_mix_row<NQ, 1, Lean>(row, queries + size_t(query) * H, H, vec4, dest, dest);
+}
+
+template <int NQ>
+__global__ void __launch_bounds__(512) k_attn_res_mix(const float* __restrict__ bank, int n_blocks,
+                                                      const float* __restrict__ cur, const float* __restrict__ queries,
+                                                      int q0, int rows, int H, float* __restrict__ out) {
+  attn_res_mix_block<NQ, false>(bank, n_blocks, cur, queries, q0, rows, H, out);
+}
+
+// Option attn_res_lean: two blocks an SM, three with one query (the defaults: one with four queries, two else).
+template <int NQ>
+__global__ void __launch_bounds__(512, NQ == 1 ? 3 : 2)
+    k_attn_res_mix_lean(const float* __restrict__ bank, int n_blocks, const float* __restrict__ cur,
+                        const float* __restrict__ queries, int q0, int rows, int H, float* __restrict__ out) {
+  attn_res_mix_block<NQ, true>(bank, n_blocks, cur, queries, q0, rows, H, out);
 }
 
 // ---- loop_ctrl_prep, loop_ctrl_apply & loop_ctrl_apply_norm --------------------------------
@@ -2968,7 +2985,7 @@ void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_
 }
 
 void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries, int rows,
-                  int H, float* out, cudaStream_t st) {
+                  int H, float* out, cudaStream_t st, bool lean) {
   if (n_blocks < 0 || n_blocks >= kMaxResStates)
     throw std::runtime_error("attn_res_mix: bank depth exceeds kMaxResStates");
   if (rows <= 0 || n_queries <= 0) return;
@@ -2976,6 +2993,15 @@ void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float
     // Round queries have independent outputs. One block per (row, query) duplicates only reads and
     // the state RMS, with the same lane order as the grouped queries of a longer pass.
     k_attn_res_mix<1><<<dim3(rows, n_queries), 512, 0, st>>>(bank, n_blocks, cur, queries, 0, rows, H, out);
+    return;
+  }
+  if (lean) {  // option attn_res_lean
+    for (int q0 = 0; q0 < n_queries; q0 += 4) {
+      const int nq = std::min(4, n_queries - q0);
+      auto* k = nq == 1 ? k_attn_res_mix_lean<1> : nq == 2 ? k_attn_res_mix_lean<2>
+              : nq == 3 ? k_attn_res_mix_lean<3> : k_attn_res_mix_lean<4>;
+      k<<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out);
+    }
     return;
   }
   for (int q0 = 0; q0 < n_queries; q0 += 4) {

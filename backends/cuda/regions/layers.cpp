@@ -1397,7 +1397,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       CK(cudaEventRecord(L.side->join, L.side->st));
       loop_msg_side = true;
     } else {
-      attn_res_mix(rv.b.loop_bank, ps.res->loop_n, rv.b.loop_bank_out, a.loop_msg_query, 4, R, H, rv.b.loop_msg, st);
+      attn_res_mix(rv.b.loop_bank, ps.res->loop_n, rv.b.loop_bank_out, a.loop_msg_query, 4, R, H, rv.b.loop_msg, st,
+                   !ps.round && ko.attn_res_lean);
     }
   }
 
@@ -1469,7 +1470,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     in_raw[0] = in_raw[1] = in_raw[2] = cur_x;
     if (a.res_query) {
       const int nq = a.res_queries();
-      attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, st);
+      attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, st,
+                   !ps.round && ko.attn_res_lean);
       in_raw[0] = rv.b.attn_in;
       in_raw[1] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(R) * H;
       in_raw[2] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(2) * R * H;
@@ -2124,7 +2126,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const float* cur_x = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
     cur = cur_x;
     if (f.res_query) {
-      attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, f.res_query, 1, R, H, rv.b.attn_in, st);
+      attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, f.res_query, 1, R, H, rv.b.attn_in, st,
+                   !ps.round && opts(L).attn_res_lean);
       cur = rv.b.attn_in;
     }
   }

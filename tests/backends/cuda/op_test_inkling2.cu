@@ -136,7 +136,7 @@ __global__ void attn_res_order_reference(const float* states, const float* queri
 }
 
 void check_attn_res_mix(int H, int M, int nq, int R, int input_offset = 0, int output_offset = 0,
-                        bool special_values = false) {
+                        bool special_values = false, bool lean = false) {
   const int nb = M - 1;
   seed("inkling2_attn_res", nb, nq, R, H);
   const size_t row_bytes = size_t(H) * sizeof(float), count = size_t(nq) * R * H;
@@ -166,14 +166,14 @@ void check_attn_res_mix(int H, int M, int nq, int R, int input_offset = 0, int o
   float* dout_base = dev<float>(output_offset + count);
   float* dout = dout_base + output_offset;
   float* dref = dev<float>(count);
-  attn_res_mix(nb ? ds : nullptr, nb, ds + size_t(nb) * R * H, dq, nq, R, H, dout, 0);
+  attn_res_mix(nb ? ds : nullptr, nb, ds + size_t(nb) * R * H, dq, nq, R, H, dout, 0, lean);
   const int channels_per_lane = H % 4 == 0 && input_offset == 0 ? 4 : 1;
   attn_res_order_reference<<<dim3(R, nq), 32>>>(ds, dq, M, R, H, channels_per_lane, dref);
   CK(cudaGetLastError());
   const std::string label = "attn_res_mix H=" + std::to_string(H) + " M=" + std::to_string(M) +
                             " nq=" + std::to_string(nq) + " R=" + std::to_string(R) +
                             (input_offset ? " shifted input" : "") + (output_offset ? " shifted output" : "") +
-                            (special_values ? " special values" : "");
+                            (special_values ? " special values" : "") + (lean ? " attn_res_lean" : "");
   expect_device_bits(label + " FMA order", dout, dref, count);
 
   if (!special_values) {
@@ -225,6 +225,13 @@ void test_inkling2_attn_res() {
   check_attn_res_mix(2308, 64, 4, 4);         // maximum depth and one float4 after 18 complete lane strides
   check_attn_res_mix(2304, 10, 5, 8, 1);      // scalar lane order and a second query group
   check_attn_res_mix(2304, 10, 5, 8, 0, 1);   // float4 dots with a scalar output mix
+  // Option attn_res_lean (passes of more than 16 rows): the same FMA order from the kernels with smaller load batches.
+  for (int nq : {1, 2, 3, 4, 7}) check_attn_res_mix(2304, 10, nq, 17, 0, 0, false, true);
+  check_attn_res_mix(260, 5, 4, 17, 0, 0, true, true);
+  check_attn_res_mix(259, 17, 2, 20, 0, 0, false, true);
+  check_attn_res_mix(2308, 64, 4, 17, 0, 0, false, true);
+  check_attn_res_mix(2304, 10, 5, 20, 1, 0, false, true);
+  check_attn_res_mix(2304, 10, 5, 20, 0, 1, false, true);
 }
 
 void test_inkling2_loop_ctrl() {
