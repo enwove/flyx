@@ -322,7 +322,8 @@ void page_move_faults() {
 // The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
 // never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
 // Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
-// the probe ran again at each.  The probe is the process's once: a run of its own (cuda_loader_test probe-refused).
+// the probe ran again at each.  A refusal for want of host memory is probed again at later calls, three refusals in all,
+// then kept.  The probe's answer is the process's: a run of its own (cuda_loader_test probe-refused).
 int probe_refused_main() {
   CK(cudaSetDevice(0));
   constexpr int e = 2, k = 256;
@@ -358,8 +359,32 @@ int probe_refused_main() {
   const std::string why = expert_pages_refusal();
   require(!vmm_supported() || why.find("refused a host-backed page of experts: out of host memory") != std::string::npos,
           ("the refusal kept as the reason: " + why).c_str());
+  // The host short every time: probed again at each later call up to three refusals in all, then kept: no mapped
+  // experts once the host has room again either.  (The reason asked does not probe again.)
+  require(!expert_pages_supported() && !expert_pages_supported(), "refused again at later calls");
   vmm_fault_for_test(0, 0, 0);
+  require(!expert_pages_supported(), "three refusals for want of host memory: kept, the host's room back or not");
   std::printf("cuda_loader_test probe-refused: %s\n", why.c_str());
+  return 0;
+}
+
+// The host-page probe refused once for want of host memory (another program's, for a moment): no mapped experts at that
+// call, the probe again at the next, which maps them.  Before, the first refusal was kept for the process's life: every
+// later load took the CPU path.  A run of its own (cuda_loader_test probe-retry).
+int probe_retry_main() {
+  CK(cudaSetDevice(0));
+  if (!vmm_supported()) {
+    std::printf("  skip probe retry: the driver maps no memory\n");
+    return 0;
+  }
+  vmm_fault_for_test(1, 1, CUDA_ERROR_OUT_OF_MEMORY);  // the first host page of experts refused, once
+  const bool first = expert_pages_supported();
+  const std::string why = expert_pages_refusal();
+  vmm_fault_for_test(0, 0, 0);
+  const bool second = expert_pages_supported();
+  require(!first && why.find("out of host memory") != std::string::npos && second && expert_pages_refusal().empty(),
+          ("a probe refused for host memory once: probed again at the next call, which maps expert pages (" + why +
+           ")").c_str());
   return 0;
 }
 
@@ -1532,6 +1557,7 @@ int main(int argc, char** argv) {
   try {
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
+    if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
     expert_page_refusals();
     vision_estimates();
     companion_estimates();
