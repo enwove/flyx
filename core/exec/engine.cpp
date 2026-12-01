@@ -1744,7 +1744,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // while the GPU is what cut the context the load got short of the one asked (host memory, or --kv-gpu naming the
   // GPU's part, would cut any drafter's alike); the load keeps the drafter of the longest, the earlier of equal ones
   // (the faster: the list's order).  A drafter that cannot load at all is passed over; when none loads, none drafts
-  // (prompt lookup), as for a file recommending none.  flyx bench (no elastic load) takes the first as named.
+  // (prompt lookup), as for a file recommending none.  A load without the elastic fit takes the first as named.
   struct Drafted {
     std::string drafter;
     int ctx = 0;

@@ -313,10 +313,13 @@ std::string widths_str(const Engine& e) {
   return s;
 }
 
-std::unique_ptr<Engine> load(const Args& a, bool elastic = true) {
+// Every command loads as `flyx serve` does, through the elastic fit (EngineOptions::elastic_load): what the command
+// line names (--gpu-experts, --gpu-layers, --prefill-chunk, --ctx, a --drafter) it keeps, the rest fits the device.
+// bench too: loading strictly, it failed for want of memory on loads run and serve make (NVFP4 Inkling-2-Mini or the
+// dense Qwen3.8-27B at 32K on a 16 GB card); its record lists what the load changed (load_adjustments).
+std::unique_ptr<Engine> load(const Args& a) {
   EngineOptions o = a.engine;
   o.verbose = a.verbose;
-  o.elastic_load = elastic;
   auto e = std::make_unique<Engine>();
   std::string err;
   if (!e->load(a.model, o, &err)) {
@@ -482,6 +485,15 @@ nlohmann::json print_device(const Engine& e, const char* when) {
           {"power_limit_w", d.power_limit_w}, {"temp_c", d.temp_c}, {"clocks_limited_by", limits}};
 }
 
+// What the load changed from the command line to fit the device (the elastic fit's steps, as run and serve log them;
+// empty where it loaded as asked), for benchmark records: a measurement says the configuration it ran.
+nlohmann::json load_adjustments(const Engine& e) {
+  nlohmann::json out = nlohmann::json::array();
+  for (const LoadAdjustment& a : e.load_adjustments())
+    out.push_back({{"kind", a.kind}, {"from", a.from}, {"to", a.to}, {"detail", a.detail}});
+  return out;
+}
+
 // --json FILE, opened (emptied) before anything runs: a path that cannot be written fails at once, not after the
 // whole run.
 bool open_record(const Args& a, std::ofstream* f) {
@@ -601,7 +613,7 @@ int cmd_bench_prompts(const Args& a) {
   std::ofstream out;
   if (!open_record(a, &out)) return 1;
 
-  auto e = load(a, /*elastic=*/false);
+  auto e = load(a);
   const int max_new = a.n_given ? a.n : kPromptSetMaxNew;
   // The prompts as tokens (a fresh session's: no history to continue), each one the engine can run.  Each stays with
   // its PreparedRequest, which owns the reply grammar its GenerateRequest points to: a chat without thinking has one
@@ -649,6 +661,7 @@ int cmd_bench_prompts(const Args& a) {
                            {"widths", e->widths()},
                            {"rounds", round_names},
                            {"round_ms", e->round_ms()},
+                           {"load_adjustments", load_adjustments(*e)},
                            {"device_before", print_device(*e, "before")}};
   std::vector<std::string> lines;  // a prompt's record each
   long tok = 0, rounds = 0, ended = 0;
@@ -759,18 +772,20 @@ int cmd_bench(const Args& a) {
   if (!a.prompts.empty()) return cmd_bench_prompts(a);
   std::ofstream out;
   if (!open_record(a, &out)) return 1;
-  auto e = load(a, /*elastic=*/false);
+  auto e = load(a);
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e->widths().size(); ++i) round_names.push_back(e->round_name(i));
   nlohmann::json record = {{"model", a.model},
                            {"backend", e->backend_name()},
                            {"device", std::string(e->device().name)},
                            {"max_new_tokens", a.n},
+                           {"ctx", e->options().max_ctx},
                            {"drafter", e->drafter()},
                            {"drafter_refused", e->refused()},
                            {"widths", e->widths()},
                            {"rounds", round_names},
                            {"round_ms", e->round_ms()},
+                           {"load_adjustments", load_adjustments(*e)},
                            {"device_before", print_device(*e, "before")},
                            {"prompts", nlohmann::json::array()}};
   const char* prompts[] = {
