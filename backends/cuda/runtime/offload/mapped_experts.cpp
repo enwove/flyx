@@ -1485,19 +1485,17 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   }
   // The online take: a share of a visit's candidates, a layer and row class each, which the workers tune from each
   // visit's wait (HybridPool::tune): more while the CPU answers before the GPU looks, less while the GPU waits.
-  void* shares = nullptr;
-  CK(cudaHostAlloc(&shares, kHybridSlots, cudaHostAllocMapped));
+  // ModelAllocations is a base of flyx_bmodel, so offload (and HybridPool's workers) destroys before host_allocs frees.
+  uint8_t* device = nullptr;
+  uint8_t* shares = model->host_pinned<uint8_t>(kHybridSlots, &device);
   std::memset(shares, start, kHybridSlots);
-  hybrid_share_.host = static_cast<uint8_t*>(shares);
-  void* device = nullptr;
-  CK(cudaHostGetDevicePointer(&device, shares, 0));
   int index = 0;
   for (auto& layer : pairs_)
     if (layer.cpu_ok && index < kHybridSlots / 2) {
       layer.hybrid_share = static_cast<const volatile uint8_t*>(device);
       layer.hybrid_index = index++;
     }
-  hybrid_->tune(hybrid_share_.host, start);
+  hybrid_->tune(shares, start);
   if (verbose_ && share == -1)
     std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s), a share of a visit's host experts tuned "
                          "online from half\n", hybrid_->threads(), isa_name);

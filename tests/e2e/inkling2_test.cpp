@@ -2802,16 +2802,28 @@ int main(int argc, char** argv) {
         test_cpu_experts_prompt_split(path, "BF16 trunk, packed gate|up");
       }
       {
-        auto held = [&](RoundMatrixCase round_case, const char* filename) {
+        auto held = [&](RoundMatrixCase round_case, const char* filename, uint64_t* estimated) {
           const auto path = dir / filename;
           write_tiny_inkling2(path, spec, false, 1001, round_case);
-          return weight_bytes(*load_engine(path.string(), "cuda"));
+          auto e = load_engine(path.string(), "cuda");
+          flyx_device_info di{};
+          flyx_open_options oo{};
+          oo.max_ctx = e->options().max_ctx;
+          flyx_load_estimate est{};
+          check(e->api()->probe(&di) == 0 &&
+                    e->api()->estimate_load(&e->model().desc(), &oo, di.mem_free, di.mem_total, &est) == 0,
+                "estimate_load for tiny inkling2 round case");
+          *estimated = est.weights_bytes;
+          return weight_bytes(*e);
         };
-        const uint64_t exact = held(RoundMatrixCase::ExactBf16, "tiny_inkling2_exact_round.gguf");
-        const uint64_t inexact = held(RoundMatrixCase::OneLowBit, "tiny_inkling2_inexact_round.gguf");
-        const size_t router = size_t(spec.n_experts) * spec.H, forget = size_t(spec.H) * spec.gate_rank;
-        check(inexact == exact + (router + forget) * sizeof(float),
-              "one low bit in each repeated core matrix retains exactly one F32 router and one F32 forget matrix");
+        uint64_t est_exact = 0, est_inexact = 0;
+        const uint64_t exact = held(RoundMatrixCase::ExactBf16, "tiny_inkling2_exact_round.gguf", &est_exact);
+        const uint64_t inexact = held(RoundMatrixCase::OneLowBit, "tiny_inkling2_inexact_round.gguf", &est_inexact);
+        check(exact >= est_exact && inexact >= est_inexact && inexact >= exact &&
+                  exact - est_exact == inexact - est_inexact && exact - est_exact < (1ull << 20),
+              "tiny inkling2 exact and inexact round matrices match estimate_load (" + std::to_string(exact) + " vs " +
+                  std::to_string(est_exact) + ", " + std::to_string(inexact) + " vs " + std::to_string(est_inexact) +
+                  ")");
       }
       // A softcap small enough to saturate: cap * tanh(z / cap) is the cap itself for every score well above the
       // cap, and the greedy choice the lowest token id of those, which a screen bounding z apart would have cut.  A

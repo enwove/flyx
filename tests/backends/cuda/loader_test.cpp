@@ -251,14 +251,14 @@ void pieces_and_alias() {
 }
 
 // The weights' arena (ModelAllocations::packing): while packing, alloc() carves each request from one range at 256-byte
-// steps, mapped in pieces as the carving reaches them, and counts what was asked; a carved weight is never given back
-// alone; past packing, alloc() and release() are cudaMalloc's again; a piece the room check refuses is the device's
-// shortage; the arena's memory goes back when the model closes.
+// steps, mapped in pieces as the carving reaches them, and reports the physical VRAM mapped; a carved weight is never
+// given back alone; past packing, alloc() and release() are cudaMalloc's again; a piece the room check refuses is the
+// device's shortage; the arena's memory goes back when the model closes.
 void arena_packing() {
   constexpr size_t kMiB = 1ull << 20;
   CK(cudaSetDevice(0));
   remember_device(0);
-  const size_t gran = vmm_granularity(), piece = std::max(gran, kPieceBytes / gran * gran);
+  const size_t piece = weight_arena_piece();
   const int64_t before = held_now();
   const bool counted = before > 0;
   {
@@ -271,6 +271,7 @@ void arena_packing() {
       std::printf("  skip arena: the driver maps no memory\n");
       return;
     }
+    require(piece > 0, "arena: weight_arena_piece() reports the driver piece size when VMM is active");
     size_t at = 0, asked = 0;
     for (size_t i = 0; i < asks.size(); ++i) {
       at = (at + 255) / 256 * 256;
@@ -279,9 +280,12 @@ void arena_packing() {
       at += asks[i];
       asked += asks[i];
     }
-    require(m.allocs.empty() && m.bytes == asked && m.arena.used == at, "arena: the bytes asked, none allocated alone");
-    require(m.arena.pieces.mapped >= at && m.arena.pieces.mapped < at + piece &&
-                m.arena.pieces.handles.size() == (m.arena.pieces.mapped + piece - 1) / piece,
+    const size_t mapped = m.arena.pieces.mapped;
+    flyx_memory_info mi{};
+    require(memory(&m, &mi) == 0, "arena: memory() succeeds");
+    require(m.allocs.empty() && m.bytes == mapped && mi.weights == mapped && m.arena.used == at && mapped > asked,
+            "arena: m.bytes and memory().weights report the mapped physical VRAM, not just the carved bytes");
+    require(mapped >= at && mapped < at + piece && m.arena.pieces.handles.size() == (mapped + piece - 1) / piece,
             "arena: mapped in pieces as far as the carving reached");
     for (size_t i = 0; i < asks.size(); ++i) CK(cudaMemset(got[i], int(i + 1), asks[i]));
     for (size_t i = 0; i < asks.size(); ++i) {
@@ -296,7 +300,7 @@ void arena_packing() {
     } catch (const std::logic_error&) {
       refused = true;
     }
-    require(refused && m.bytes == asked && m.carved.size() == asks.size(), "arena: a carved weight not given back alone");
+    require(refused && m.bytes == mapped && m.carved.size() == asks.size(), "arena: a carved weight not given back alone");
     // Past the mapped pieces, a piece the room check refuses: the device's shortage, nothing carved.
     refuse_room = true;
     bool short_of_room = false;
@@ -306,18 +310,98 @@ void arena_packing() {
       short_of_room = true;
     }
     refuse_room = false;
-    require(short_of_room && m.arena.used == at && m.bytes == asked, "arena: a refused piece throws, carving nothing");
+    require(short_of_room && m.arena.used == at && m.bytes == mapped, "arena: a refused piece throws, carving nothing");
     m.packing = false;
     void* alone = m.alloc<unsigned char>(kMiB);
-    require(m.allocs.count(alone) == 1 && !m.carved.count(alone) && m.bytes == asked + kMiB,
+    require(m.allocs.count(alone) == 1 && !m.carved.count(alone) && m.bytes == mapped + kMiB,
             "arena: past packing, alloc is cudaMalloc's");
     m.release(alone, kMiB);
-    require(m.allocs.empty() && m.bytes == asked, "arena: past packing, release gives back");
+    require(m.allocs.empty() && m.bytes == mapped, "arena: past packing, release gives back");
     const int64_t took = held_now() - before;
     require(!counted || (took >= int64_t(10 * kMiB) && took <= int64_t(m.arena.pieces.mapped + 4 * kMiB)),
             "arena: what it maps");
   }
   require(!counted || held_now() <= before + int64_t(2 * kMiB), "arena: the memory back when the model closes");
+}
+
+// start_hybrid() allocates the mapped online share table (kHybridSlots bytes) via model->host_pinned so pinned_bytes
+// and host_bytes report it rather than leaking an unaccounted cudaHostAlloc.
+void hybrid_share_accounting() {
+  if (!vmm_supported() || !expert_pages_supported()) {
+    std::printf("  skip hybrid_share_accounting: the driver maps no expert pages\n");
+    return;
+  }
+  constexpr int H = 256, I = 512, E = 32, V = 64;
+  // IQ2_XXS: 66 bytes per 256-element block -> E * 2 * I * (H / 256) * 66 = 2,162,688 bytes (> 2 MiB VMM granule).
+  const std::vector<uint8_t> gu_bytes(size_t(E) * 2 * I * (H / 256) * 66, 0);
+  const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+  const std::vector<float> norm_w(H, 1.f);
+  const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+  const std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gu{"gate_up", FLYX_DT_GGML_IQ2_XXS, 3, {E, 2 * I, H}, gu_bytes.data(), gu_bytes.size()};
+  flyx_tensor_view tv_down{"down", FLYX_DT_BF16, 3, {E, H, I}, down_w.data(), down_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_down}, {&tv_head}};
+  weights[3].activations = FLYX_ACT_Q8;
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 2;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = 3;
+  mb.down = 4;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 6;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  auto open_with = [&](const char* opt_str) {
+    flyx_open_options opts{};
+    opts.options = opt_str;
+    opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, opt_str);
+    return m;
+  };
+  flyx_bmodel* off = open_with("head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=0");
+  const size_t pinned_off = off->pinned_bytes, host_off = off->host_bytes;
+  api->close(off);
+  flyx_bmodel* on =
+      open_with("head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1");
+  const size_t pinned_on = on->pinned_bytes, host_on = on->host_bytes;
+  const bool active = on->offload && on->offload->maps_experts() && on->offload->mapped_experts().hybrid() != nullptr;
+  api->close(on);
+  if (!active) {
+    std::printf("  skip hybrid_share_accounting: host reads on expert pages not supported\n");
+    return;
+  }
+  require(pinned_on == pinned_off + kHybridSlots && host_on == host_off + kHybridSlots,
+          "start_hybrid accounts the kHybridSlots share table in pinned_bytes and host_bytes");
 }
 
 // A page move the driver refuses part way (WDDM does, now and then): each remap of exchange_expert_backing,
@@ -1001,6 +1085,11 @@ void quantized_bytes(DraftQuant quant) {
 }
 
 void vision_estimates() {
+  struct VmmFallbackGuard {
+    ~VmmFallbackGuard() { vmm_fallback_for_test(false); }
+  } guard;
+  const uint64_t piece = weight_arena_piece();
+  auto packed = [&](uint64_t n) { return n && piece ? (n + piece - 1) / piece * piece : n; };
   flyx_tensor_view view{"vision", FLYX_DT_F32, 2, {3, 64}};
   flyx_weight weight{&view};
   flyx_block block{};
@@ -1020,19 +1109,23 @@ void vision_estimates() {
     view.nbytes = 3 * cols * sizeof(float);
     for (int quant : {FLYX_VISION_QUANT_Q8, FLYX_VISION_QUANT_NVFP4}) {
       opts.vision_quant = quant;
-      flyx_load_estimate e{};
-      require(estimate_load(&desc, &opts, 0, 0, &e) == 0, "estimate vision weights");
       const size_t row = quant == FLYX_VISION_QUANT_Q8 ? (cols == 64 ? 68 : 102) : (cols == 64 ? 40 : 76);
-      require(e.weights_bytes == 3 * row, "F32 vision projection padded bytes");
+      flyx_load_estimate e{};
+      vmm_fallback_for_test(true);
+      require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == 3 * row,
+              "F32 vision projection exact padded bytes (no arena)");
+      vmm_fallback_for_test(false);
+      require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == packed(3 * row),
+              "F32 vision projection arena-rounded bytes");
     }
   }
   // A separate Q/K/V stack containing float and file blocks is quantized as a whole.
   view.shape[1] = 64;
   view.nbytes = 3 * 64 * sizeof(float);
-  auto packed = view;
-  packed.dtype = FLYX_DT_GGML_Q4_0;
-  packed.nbytes = 3 * 2 * 18;
-  flyx_weight qkv[3] = {{&packed}, {&view}, {&view}};
+  auto q4 = view;
+  q4.dtype = FLYX_DT_GGML_Q4_0;
+  q4.nbytes = 3 * 2 * 18;
+  flyx_weight qkv[3] = {{&q4}, {&view}, {&view}};
   block = {};
   block.kind = FLYX_BLOCK_VIT_ATTN;
   block.vit_attn.qkv = block.vit_attn.o = -1;
@@ -1043,8 +1136,12 @@ void vision_estimates() {
   desc.n_weights = 3;
   opts.vision_quant = FLYX_VISION_QUANT_Q8;
   flyx_load_estimate e{};
+  vmm_fallback_for_test(true);
   require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == 9 * 68,
           "mixed-format Q/K/V estimate uses the upload format of the stack");
+  vmm_fallback_for_test(false);
+  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == packed(9 * 68),
+          "mixed-format Q/K/V arena-rounded estimate");
 }
 
 // Three distinct floating projections: the target's MLP, DSpine's fc and a co-loaded DSpark layer's q.
@@ -1093,6 +1190,8 @@ void copy_layout() {
 }
 
 void companion_estimates() {
+  const uint64_t piece = weight_arena_piece();
+  auto packed = [&](uint64_t n) { return n && piece ? (n + piece - 1) / piece * piece : n; };
   const flyx_tensor_view matrix{"matrix", FLYX_DT_BF16, 2, {3, 64}, nullptr, 3 * 128};
   const flyx_weight weights[] = {{}, {&matrix}, {&matrix}, {&matrix}};
   flyx_block blocks[4]{};
@@ -1118,7 +1217,7 @@ void companion_estimates() {
   const size_t copies = 2 * spine.hidden * spine.rank + 4 * spine.layers * spine.head_dim;
   const size_t bf16 = 3 * 128, nvfp4 = 3 * 40;
   require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.draft_weights_bytes == nvfp4 + bf16 + copies &&
-              est.weights_bytes == bf16 + est.draft_weights_bytes && est.draft_compact_savings == bf16 - nvfp4,
+              est.weights_bytes == packed(bf16 + est.draft_weights_bytes) && est.draft_compact_savings == bf16 - nvfp4,
           "AUTO beside a float target: DSpine in NVFP4 and DSpark in BF16, including DSpine's fixed copies");
   opts.draft_weights = FLYX_DRAFT_WEIGHTS_NVFP4;
   require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.draft_weights_bytes == 2 * nvfp4 + copies &&
@@ -1331,6 +1430,7 @@ void router_f32_estimates() {
     BackendOptions options;
     options.packed_blocks = false;
     flyx_bmodel m(options);
+    m.packing = true;
     auto plan = plan_offload(d, m.opt);
     WeightLoader loader(&m, d);
     std::shared_ptr<ColdMatrix> cold_gu, cold_down;
@@ -1338,6 +1438,7 @@ void router_f32_estimates() {
     loader.expert_mat(1, plan.hot[1], plan.direct, cold_down);
     loader.lin_f32(2);
     loader.finish();
+    m.packing = false;
     require(m.bytes == est.weights_bytes,
             (std::string("a float router ") + (exact ? "exact" : "not exact") + " in bf16: the estimate's " +
                 std::to_string(est.weights_bytes) + " bytes, the loader's " + std::to_string(m.bytes))
@@ -1345,6 +1446,7 @@ void router_f32_estimates() {
   }
   // One buffer, its values changed between two estimates (another model's router where a closed one's was mapped):
   // the second estimate decides by the values it is given, not by the address the first one memoized.
+  // Check the unrounded byte difference directly with VMM fallback so an arena piece does not absorb the router copy.
   std::vector<float> router(size_t(e) * k);
   flyx_tensor_view gu{"gate_up", FLYX_DT_BF16, 3, {e, 2 * k, k}, experts.data(), size_t(e) * 2 * k * k * 2};
   flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {e, k, k}, experts.data(), size_t(e) * k * k * 2};
@@ -1365,6 +1467,10 @@ void router_f32_estimates() {
   d.n_blocks = 1;
   flyx_open_options opts{};
   opts.options = "blocks=bf16";
+  struct Unpacked {
+    Unpacked() { vmm_fallback_for_test(true); }
+    ~Unpacked() { vmm_fallback_for_test(false); }
+  } unpacked;
   uint64_t bytes[2] = {};
   for (const bool exact : {true, false}) {
     for (size_t i = 0; i < router.size(); ++i) router[i] = exact ? float(int(i % 7) - 3) : 1.f / float(3 + i % 5);
@@ -1478,6 +1584,7 @@ void expert_estimates() {
       options.packed_blocks = c.packed;
       options.gpu_experts = hot;
       flyx_bmodel m(options);
+      m.packing = true;
       auto plan = plan_offload(d, m.opt);
       WeightLoader loader(&m, d);
       MoeBlock f{};
@@ -1491,6 +1598,7 @@ void expert_estimates() {
       require(shared == f.cold_gu, "same weight has a single archive");
       loader.lin(2);
       loader.finish();
+      m.packing = false;
       m.blocks.emplace_back(f);
       if (plan.cold.pairs) {
         m.offload = std::make_unique<OffloadRuntime>();
@@ -1952,6 +2060,7 @@ int main(int argc, char** argv) {
     memory_figures();
     pieces_and_alias();
     arena_packing();
+    hybrid_share_accounting();
     page_move_faults();
     refused_page_moves();
     quantized_bytes(DraftQuant::kQ8);

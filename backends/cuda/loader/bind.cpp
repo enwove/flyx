@@ -2491,12 +2491,24 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   out->offload_pinned_bytes = offload.pinned_bytes;
   out->offload_pageable_bytes = offload.pageable_bytes;
   out->cpu_experts = offload.cold.pairs != 0;  // ColdShape::include: a layer's cold experts on the CPU
-  out->weights_bytes =
-      size_add(size_add(target_bytes, vision_gpu_bytes),
-               size_add(out->draft_weights_bytes, size_add(offload.resident_expert_bytes, offload.workspace_bytes)));
+  // DeviceArena maps physical VRAM in weight_arena_piece() chunks for weights carved while m->packing is true;
+  // mapped expert pages and post-packing allocations bypass the arena.
+  const uint64_t arena_base = size_add(
+      size_add(target_bytes, vision_gpu_bytes),
+      size_add(out->draft_weights_bytes - dv_extra,
+               size_add(offload.resident_expert_bytes - offload.mapped_expert_bytes,
+                        offload.workspace_bytes - offload.post_bind_workspace_bytes)));
+  const uint64_t direct_bytes =
+      size_add(dv_extra, size_add(offload.mapped_expert_bytes, offload.post_bind_workspace_bytes));
+  const uint64_t piece = weight_arena_piece();
+  auto packed_total = [&](uint64_t arena) {
+    if (arena > 0 && piece > 0) arena = size_add(arena, piece - 1) / piece * piece;
+    return size_add(arena, direct_bytes);
+  };
+  out->weights_bytes = packed_total(arena_base);
   // Minimum non-weight device headroom: CUDA context + kernel modules + workspace + minimal KV/graphs.
   if (ple_tables) {
-    const uint64_t resident = size_add(out->weights_bytes, ple_tables);
+    const uint64_t resident = packed_total(size_add(arena_base, ple_tables));
     const uint64_t hot_bytes = opts ? opts->ple_hot_bytes : 0;
     out->ple_placement = opts ? opts->ple_placement : FLYX_PLE_AUTO;
     if (out->ple_placement == FLYX_PLE_AUTO) {

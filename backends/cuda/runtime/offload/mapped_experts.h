@@ -241,13 +241,6 @@ private:
   std::mutex mutex_;
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
   std::atomic<int> max_rows_{0};
-  // The online take's shares (kHybridSlots bytes of mapped host memory, HybridPool::tune): freed after the pool's workers.
-  struct HostShare {
-    uint8_t* host = nullptr;
-    ~HostShare() {
-      if (host) cudaFreeHost(host);
-    }
-  } hybrid_share_;
   std::unique_ptr<HybridPool> hybrid_;
   // Host copies of small scale planes in device memory, for the CPU's workers: rank_experts moves experts between
   // slots in them too, so promote takes them again before the workers resume.

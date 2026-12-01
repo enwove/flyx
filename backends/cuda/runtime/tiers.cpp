@@ -215,6 +215,11 @@ std::atomic<bool> g_vmm_fallback{false};
 
 bool vmm_supported() { return vmm().missing.empty() && !g_vmm_fallback.load(std::memory_order_relaxed); }
 
+size_t weight_arena_piece() {
+  const Vmm& v = vmm();
+  return v.missing.empty() && !g_vmm_fallback.load(std::memory_order_relaxed) ? piece_of(v) : 0;
+}
+
 size_t pieces_floor() {
   const Vmm& v = vmm();
   return v.missing.empty() && !g_vmm_fallback.load(std::memory_order_relaxed) ? floor_of(v) : kPagedFloor;

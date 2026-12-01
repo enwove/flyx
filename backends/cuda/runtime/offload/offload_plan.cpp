@@ -191,6 +191,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
           const size_t device = size_mul(hot, bytes / e) / granule * granule;
           const size_t total = size_add(bytes, granule - 1) / granule * granule;
           plan.resident_expert_bytes = size_add(plan.resident_expert_bytes, device);
+          plan.mapped_expert_bytes = size_add(plan.mapped_expert_bytes, device);
           plan.pinned_bytes = size_add(plan.pinned_bytes, total - device);
           plan.pageable_bytes =
               size_add(plan.pageable_bytes, size_mul(total / granule, sizeof(uint8_t) + sizeof(unsigned long long)));
@@ -210,7 +211,10 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     }
   }
   if (plan.direct) {
-    for (const size_t bytes : plan.prefill_slots) plan.workspace_bytes = size_add(plan.workspace_bytes, bytes);
+    for (const size_t bytes : plan.prefill_slots) {
+      plan.workspace_bytes = size_add(plan.workspace_bytes, bytes);
+      plan.post_bind_workspace_bytes = size_add(plan.post_bind_workspace_bytes, bytes);
+    }
     std::set<std::pair<int, int>> pairs;
     if (o.expert_adapt) plan.workspace_bytes = size_add(plan.workspace_bytes, vmm_granularity());
     for (int i = 0; i < d.n_blocks; ++i) {
@@ -234,11 +238,14 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       continue;
     plan.placement_blocks.push_back(i);
     const size_t n = f.n_experts;
-    plan.workspace_bytes = size_add(plan.workspace_bytes, n * (sizeof(int) + sizeof(uint32_t)));
+    const size_t place_bytes = n * (sizeof(int) + sizeof(uint32_t));
+    plan.workspace_bytes = size_add(plan.workspace_bytes, place_bytes);
+    plan.post_bind_workspace_bytes = size_add(plan.post_bind_workspace_bytes, place_bytes);
     plan.pageable_bytes = size_add(plan.pageable_bytes, n * (2 * sizeof(int) + sizeof(uint64_t) + sizeof(uint32_t)));
   }
   plan.stream = estimate_stream(d, draft, o);
   plan.workspace_bytes = size_add(plan.workspace_bytes, size_add(plan.stream.ring_bytes, plan.cold.device_bytes()));
+  plan.post_bind_workspace_bytes = size_add(plan.post_bind_workspace_bytes, plan.cold.device_bytes());
   plan.pageable_bytes = size_add(plan.pageable_bytes, plan.cold.pageable_bytes());
   plan.pinned_bytes = size_add(plan.pinned_bytes, size_add(plan.cold.pinned_bytes(), plan.stream.host_bytes));
   return plan;

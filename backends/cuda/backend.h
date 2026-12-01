@@ -623,6 +623,8 @@ bool grant_host_reads(const DevicePieces& pieces, size_t page);
 // device_room keeps below memory made of them: kPiecesFloor for pieces of kPieceBytes at most, kPagedFloor where the
 // granularity is larger or there is no VMM (one allocation instead).
 bool vmm_supported();
+// The physical piece size DeviceArena maps when VMM is active (0 when VMM is off and alloc() uses cudaMalloc).
+size_t weight_arena_piece();
 bool expert_pages_supported();
 // Why expert pages are not supported here (empty where they are): the driver's VMM missing, turned off in this process
 // by a refusal of device pieces, or host-backed pages refused.
@@ -766,12 +768,22 @@ struct flyx_bmodel : ModelAllocations {
   template <class T>
   T* alloc(size_t n) {
     const size_t amount = flyx::cuda::size_mul(n, sizeof(T));
-    const size_t total = flyx::cuda::size_add(bytes, amount);
-    if (void* p = packing && amount ? arena.carve(amount) : nullptr) {
-      carved.emplace(p, amount);
-      bytes = total;
-      return static_cast<T*>(p);
+    if (packing && amount) {
+      const size_t before = arena.pieces.mapped;
+      void* p = nullptr;
+      try {
+        p = arena.carve(amount);
+      } catch (...) {
+        bytes = flyx::cuda::size_add(bytes, arena.pieces.mapped - before);
+        throw;
+      }
+      bytes = flyx::cuda::size_add(bytes, arena.pieces.mapped - before);
+      if (p) {
+        carved.emplace(p, amount);
+        return static_cast<T*>(p);
+      }
     }
+    const size_t total = flyx::cuda::size_add(bytes, amount);
     void* p = flyx::cuda::device_malloc(amount);
     try {
       allocs.emplace(p, amount);
