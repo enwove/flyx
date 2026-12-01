@@ -20,6 +20,7 @@
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/plans.h"
+#include "core/plan/prefill_loan.h"
 #include "core/plan/request_plan.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
@@ -332,6 +333,17 @@ class Engine {
     return device_.max_prefill_rows > 0 ? device_.max_prefill_rows : INT32_MAX;
   }
   int prefill_end(int pos, int tokens, int next_cut) const;
+  // Temporary prefill expert loan (core/plan/prefill_loan.h, core/exec/request_plans.cpp): while a sole generation
+  // prefills, temporarily lend cold resident experts to widen passes and return them before decode or between passes
+  // if another request arrives.
+  flyx_plan* active_prefill_plan() const;
+  int active_prefill_chunk() const;
+  int active_prefill_end(int pos, int tokens, int next_cut) const;
+  bool begin_prefill_loan(Session& s, int from, int to, std::string* note = nullptr);
+  void end_prefill_loan(Session& s, bool inside_request);
+  bool prefill_loan_active() const { return loan_.active.load(std::memory_order_acquire); }
+  void request_loan_yield() { loan_.yield_requested.store(true, std::memory_order_release); }
+  bool loan_yield_requested() const { return loan_.yield_requested.load(std::memory_order_acquire); }
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   int max_auto_prefill_rows() const;  // min(kAutoMaxPrefillRows, device_.max_prefill_rows) when backend caps rows
   int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left
@@ -473,7 +485,10 @@ class Engine {
     flyx_open_options open{};  // the load's open options, for estimates at other splits
     std::string open_text;     // their backend options
     uint64_t estimate_free = 0, estimate_total = 0;
+    uint64_t prefill_fixed_bytes = 0, prefill_row_bytes = 0;  // from estimate_load, for temporary loan workspaces
     plan::LinkModel link;
+    plan::LoanRates loan_rates;
+    std::deque<double> lend_rate_samples, return_rate_samples, alloc_rate_samples, free_ms_samples;
     plan::SwitchPolicy policy;
     std::deque<plan::RequestSpan> recent;  // newest first
     std::deque<plan::RoundSample> rounds;  // the recent requests' decode, newest first (plan::fit_rounds)
@@ -502,6 +517,19 @@ class Engine {
     };
     std::deque<Refused> refused;  // newest first, a few
   };
+  // State of an active temporary prefill expert loan (owned by the sole prefilling generation).
+  struct PrefillLoan {
+    std::atomic<bool> active{false};
+    std::atomic<bool> yield_requested{false};
+    flyx_plan* wide_plan = nullptr;
+    int wide_chunk = 0;
+    int base_experts = -1;
+    int current_experts = -1;
+    uint64_t lend_bytes = 0;
+    uint64_t ws_bytes = 0;
+    Lease ws_lease;
+  };
+  uint64_t loan_workspace_at(int rows) const;
   // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
   std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
   // The weights' lease, the sessions' room and the K/V's host budget where the device holds `weights` (memory()), from
@@ -524,6 +552,9 @@ class Engine {
   mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread
   mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;
   DynamicPlans dyn_;
+  PrefillLoan loan_;
+  double prefill_lower_ms_ = 0;
+  uint64_t prefill_lower_bytes_ = 0;
 
   // load()'s body; joint_lowered_: the joint fit kept fewer experts than the weights' fit (a retry without it follows
   // where such a load fails).

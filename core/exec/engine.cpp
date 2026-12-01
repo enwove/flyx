@@ -190,6 +190,11 @@ bool apply_recommended(const nlohmann::json& h, EngineOptions* o, std::vector<st
 
 Engine::~Engine() {
   if (api_) {
+    if (loan_.wide_plan) {
+      api_->plan_free(loan_.wide_plan);
+      loan_.wide_plan = nullptr;
+    }
+    loan_.ws_lease.release();
     plans_.free(api_);
     if (bm_) api_->close(bm_);
   }
@@ -503,12 +508,18 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   prefill_chunk_ = std::max(prefill_align_, chunk / prefill_align_ * prefill_align_);
 
   // Lookup rounds are speculation too: none when the caller asks for plain decoding.
+  const double lower_t0 = os::now_ms();
   if (!plan::build(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative, opt_.draft_trees,
                    &plans_, err, opt_.adaptive))
     return false;
+  const double lower_wall = os::now_ms() - lower_t0;
   if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace) {
     auto [at, fresh] = workspace_at_.emplace(prefill_chunk_, mi.workspace);
     if (!fresh) at->second = std::min(at->second, mi.workspace);
+    if (lower_wall > 0 && mi.workspace > prefill_lower_bytes_) {
+      prefill_lower_bytes_ = mi.workspace;
+      prefill_lower_ms_ = lower_wall;
+    }
   }
   // A drafter whose rounds the backend runs at no width is not in use: named by the caller, the load fails (as a
   // drafter's refused round does, plans.h); chosen by default, the rounds are the ones without it.
@@ -3397,6 +3408,8 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   if (api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &whole) != 0) whole = est;
   dyn_.shape = joint_shape(*model_, est, budget_.layout.method, budget_.layout.method_arg);
   if (dyn_.shape.moe_visits == 0 || dyn_.shape.experts <= 0) return off("no routed experts a round reads");
+  dyn_.prefill_fixed_bytes = est.prefill_fixed_bytes;
+  dyn_.prefill_row_bytes = est.prefill_row_bytes;
   dyn_.tiers = tiers;
   dyn_.experts = dyn_.load_experts = resident_experts >= 0 ? resident_experts : est.experts_per_layer;
   dyn_.high = std::min(dyn_.shape.experts, std::max(whole.experts_per_layer, dyn_.experts));
@@ -3418,49 +3431,95 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
     return off(rc == 2 ? "the load maps no expert whose residency moves (every expert resident, or residency changes "
                          "off)"
                        : "the backend refused a residency change at load");
-  // A move's own rate and fixed time: one expert a layer down (up at none) and back now, before any session (a change
-  // and its way back return every plane's pages, a warm start's placement across layers among them; no token
-  // changes).  A page's relocation is driver work beside its copy, and a split's pages move beyond the estimates'
-  // difference: at the copy rate alone a first request's move from 104 experts a layer to 105 was priced 7 ms and
-  // took 1.90 s (766 pages).
+  // A move's own rate and fixed time: step past any VMM page plateau down (up at none) and back now, before any
+  // session, timing shrink (lend) and grow (return) independently so asymmetric costs are measured directly rather
+  // than assumed symmetric.
   // The load's figures the residency changes are set from (plan_follow_weights), taken before the seed moves anything.
   api_->memory(bm_, &held);
   dyn_.weights_at_load = held.weights;
   dyn_.lease_at_load = budget_.weights.bytes();
   dyn_.room_at_load = budget_.sessions_room;
   dyn_.host_at_load = host_ledger_.budget();  // --kv-ram 0: the host's spare memory, not budget_.host_budget (0)
-  if (const int e = dyn_.experts, other = e > 0 ? e - 1 : e + 1; e >= 0 && other <= dyn_.high) {
-    flyx_residency_cost down{}, up{};
-    const double t0 = os::now_ms();
-    const int rd = api_->set_expert_residency(bm_, other, &down);
-    // Back at the load's split, as a plan's way back is (plan_move): after a change out that landed, or one that
-    // stopped with pages moved; a refusal for a moment (a remap, WDDM) tries the same count again, three times.
-    int rb = 0;
-    if (rd == 0 || down.pages)
-      for (int tries = 0; tries < 3 && (rb = api_->set_expert_residency(bm_, e, &up)) < 0; ++tries) {
+  if (const int e = dyn_.experts; e >= 0) {
+    const int dir = e > 0 ? -1 : 1;
+    int other = e + dir;
+    const int max_step = std::max(1, dyn_.shape.experts / 8);
+    if (const auto base_w = plan_weights_at(e)) {
+      for (int s = 1; s <= max_step; ++s) {
+        const int cand = e + dir * s;
+        if (cand < 0 || cand > dyn_.high) break;
+        other = cand;
+        if (const auto cw = plan_weights_at(cand); cw && cw->first != base_w->first) break;
       }
-    const double wall = os::now_ms() - t0, copies = down.ms + up.ms;
-    if (rb != 0) {
-      // The pages at no split a count names: the weights' lease, the sessions' room and the host budget follow what
-      // the device holds (a lease short of it counted device pages as free), and plans stop.
-      flyx_memory_info now{};
-      api_->memory(bm_, &now);
-      plan_follow_weights(now.weights, nullptr);
-      log::warn("flyx: the request plans' residency seed did not come back to %d experts a layer: %s", e,
-                api_->last_error() ? api_->last_error() : "refused");
-      return off("the residency seed did not come back to the load's split");
     }
-    if (rd == 0 && down.bytes + up.bytes > 0 && copies > 0) {
-      dyn_.link.switch_bytes_per_ms = double(down.bytes + up.bytes) / copies;
-      dyn_.link.switch_fixed_ms = std::max(0.0, wall - copies) / 2;
+    if (other >= 0 && other <= dyn_.high && other != e) {
+      flyx_residency_cost down{}, up{};
+      const double t_d0 = os::now_ms();
+      const int rd = api_->set_expert_residency(bm_, other, &down);
+      const double wall_down = os::now_ms() - t_d0;
+      // Back at the load's split, as a plan's way back is (plan_move): after a change out that landed, or one that
+      // stopped with pages moved; a refusal for a moment (a remap, WDDM) tries the same count again, three times.
+      int rb = 0;
+      const double t_u0 = os::now_ms();
+      if (rd == 0 || down.pages)
+        for (int tries = 0; tries < 3 && (rb = api_->set_expert_residency(bm_, e, &up)) < 0; ++tries) {
+        }
+      const double wall_up = os::now_ms() - t_u0;
+      const double wall = wall_down + wall_up, copies = down.ms + up.ms;
+      if (rb != 0) {
+        // The pages at no split a count names: the weights' lease, the sessions' room and the host budget follow what
+        // the device holds (a lease short of it counted device pages as free), and plans stop.
+        flyx_memory_info now{};
+        api_->memory(bm_, &now);
+        plan_follow_weights(now.weights, nullptr);
+        log::warn("flyx: the request plans' residency seed did not come back to %d experts a layer: %s", e,
+                  api_->last_error() ? api_->last_error() : "refused");
+        return off("the residency seed did not come back to the load's split");
+      }
+      if (rd == 0 && down.bytes + up.bytes > 0 && copies > 0) {
+        dyn_.link.switch_bytes_per_ms = double(down.bytes + up.bytes) / copies;
+        dyn_.link.switch_fixed_ms = std::max(0.0, wall - copies) / 2;
+      }
+      if (rd == 0) {
+        const auto base_w = plan_weights_at(e), other_w = plan_weights_at(other);
+        const uint64_t planned_delta =
+            base_w && other_w
+                ? (base_w->first > other_w->first ? base_w->first - other_w->first : other_w->first - base_w->first)
+                : 0;
+        const flyx_residency_cost& shrink = other < e ? down : up;
+        const flyx_residency_cost& grow = other < e ? up : down;
+        const double wall_shrink = other < e ? wall_down : wall_up;
+        const double wall_grow = other < e ? wall_up : wall_down;
+        const uint64_t shrink_bytes = shrink.bytes ? shrink.bytes : planned_delta;
+        const uint64_t grow_bytes = grow.bytes ? grow.bytes : planned_delta;
+        if (shrink_bytes > 0 && shrink.ms > 0) {
+          dyn_.loan_rates.lend_bytes_per_ms = double(shrink_bytes) / shrink.ms;
+          dyn_.loan_rates.lend_fixed_ms = std::max(0.0, wall_shrink - shrink.ms);
+        } else if (shrink_bytes > 0 && wall_shrink > 0) {
+          dyn_.loan_rates.lend_bytes_per_ms = double(shrink_bytes) / wall_shrink;
+        }
+        if (grow_bytes > 0 && grow.ms > 0) {
+          dyn_.loan_rates.return_bytes_per_ms = double(grow_bytes) / grow.ms;
+          dyn_.loan_rates.return_fixed_ms = std::max(0.0, wall_grow - grow.ms);
+        } else if (grow_bytes > 0 && wall_grow > 0) {
+          dyn_.loan_rates.return_bytes_per_ms = double(grow_bytes) / wall_grow;
+        }
+      }
+      if (opt_.verbose)
+        log::info("flyx: request plans' seed: %d -> %d -> %d experts in %.0f ms (shrink %.1f ms / %.2f GB, grow %.1f ms "
+                  "/ %.2f GB)",
+                  e, other, e, wall, other < e ? wall_down : wall_up,
+                  double((other < e ? down : up).bytes) / 1e9, other < e ? wall_up : wall_down,
+                  double((other < e ? up : down).bytes) / 1e9);
     }
-    if (opt_.verbose)
-      log::info("flyx: request plans' seed: one expert a layer and back in %.0f ms (%u pages, %.2f GB in "
-                "%.0f ms of copies)",
-                wall, down.pages + up.pages, (down.bytes + up.bytes) / 1e9, copies);
   }
   measure_link_rate();
-  if (link_bytes_per_ms_ > 0) dyn_.link.bytes_per_ms = link_bytes_per_ms_;
+  if (link_bytes_per_ms_ > 0) {
+    dyn_.link.bytes_per_ms = link_bytes_per_ms_;
+    dyn_.loan_rates.link_bytes_per_ms = link_bytes_per_ms_;
+  }
+  if (prefill_lower_bytes_ > 0 && prefill_lower_ms_ > 0)
+    dyn_.loan_rates.alloc_bytes_per_ms = double(prefill_lower_bytes_) / prefill_lower_ms_;
   // A session's state through host memory and back: the calibration's scratch state, timed as a move takes it.
   if (calib_times_.state_bytes && calib_times_.state_ms > 0) {
     dyn_.link.state_bytes_per_ms = 2.0 * double(calib_times_.state_bytes) / calib_times_.state_ms;
