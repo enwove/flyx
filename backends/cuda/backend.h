@@ -240,7 +240,7 @@ struct BackendOptions {
   int qsa_host = -1, qsa_slots = 0, qsa_window = 0, qsa_protect = 0;
   bool qsa_stats = false;
   int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end
-  int qsa_host_store = 0;  // qsa_host_store=sym4|q4_0|k8v4 (ablation): host memory keeps such a store's values
+  int qsa_host_store = 0;  // qsa_host_store=sym4|q4_0|k8v4|nvfp4: query-relative exact window [q-W, q] + rounded store
   strata_profile::Mode strata_profile = strata_profile::Mode::automatic;  // strata_profile=auto|off|nocache
 };
 // The core's placement trial is authoritative over a backend default.

@@ -1029,15 +1029,14 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   // A QSA layer's K/V in host memory: the positions before a pass are there before its rows take their ring cells
   // (a round's rows before a prompt pass among them); a prompt pass's rows, final once written, go there after, by
-  // copies on the session's copy stream (beside the pass's work; joined when the pass ends, prefill_ex), or with an
-  // emulated store (qsa_host_store, an ablation) by the flush's kernel.
+  // copies on the session's copy stream (beside the pass's work; joined when the pass ends, prefill_ex).  With
+  // qsa_host_store, the ring and host store stay exact while qsa_prepare rounds fetched groups for [sink, q - W).
   const QsaCache* qsa = kb.qsa_host() ? &kb.qsa : nullptr;
   const bool qsa_copies = qsa && !ps.round && s->qsa_side.st;
   if (qsa) qsa_flush(*qsa, kv, s->P, 0, qsa_copies ? R : 0, st);
   attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
             a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf, kv, st, 0, tree,
             use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d));
-  if (qsa && qsa->host_store) qsa_round_rows(*qsa, kv, s->P, R, tree, st);
   if (qsa_copies) {
     CK(cudaEventRecord(s->qsa_side.fork, st));
     CK(cudaStreamWaitEvent(s->qsa_side.st, s->qsa_side.fork, 0));

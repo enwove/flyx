@@ -647,7 +647,7 @@ void test_qsa_cache(bool fp8, bool overflow) {
   c.sink = (keep + 1) * G;
   c.slots = overflow ? keep : kQsaCacheTile * keep;
   c.window = G;
-  c.tail = c.window + std::max(R, FLYX_MAX_ROWS) + 2 * G;
+  c.tail = std::max(c.window, 12) + std::max(std::max(R, 20), FLYX_MAX_ROWS) + 3 * G;
   c.nkv = nkv;
   c.row = int(row);
   auto pinned = [](const void* from, size_t bytes) {
@@ -758,10 +758,8 @@ void test_qsa_cache(bool fp8, bool overflow) {
   CK(cudaMemcpy(&c.ctl->host_hi, &at, sizeof at, cudaMemcpyHostToDevice));
   qsa_flush(c, cached, params(at), R, 0, 0);
   CK(cudaDeviceSynchronize());
-  // qsa_host_store: the same rows to host memory as each smaller store gives them back.  sym4: each block of 32 values
-  // a multiple of its largest magnitude / 7 (binary16; FP8 within its own rounding) and within half that step.  q4_0,
-  // k8v4, nvfp4: a row's error within the L2 norm its codes' half steps allow (in the Walsh-Hadamard basis where they
-  // transform: it keeps the norm), plus the cache format's own rounding of what comes back; and not the row itself.
+  // qsa_host_store (query-relative exact window: p < sink || p >= q - W exact, sink <= p < q - W store-rounded):
+  // 1) Fetch rounding error bounds across sym4, q4_0, k8v4, nvfp4 while leaving exact ring and host_k/v untouched.
   auto hadamard = [](std::vector<double> v) {
     for (size_t s = 1; s < v.size(); s <<= 1)
       for (size_t i = 0; i < v.size(); ++i)
@@ -773,112 +771,382 @@ void test_qsa_cache(bool fp8, bool overflow) {
     return v;
   };
   const char* store_names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
+  auto read_slot_bytes = [&](const KvRef& ref, int slot, std::vector<uint8_t>& kb, std::vector<uint8_t>& vb,
+                             std::vector<float>& ks, std::vector<float>& vs) {
+    CK(cudaMemcpy(kb.data(), static_cast<const uint8_t*>(ref.k) + size_t(slot) * row, row, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(vb.data(), static_cast<const uint8_t*>(ref.v) + size_t(slot) * row, row, cudaMemcpyDeviceToHost));
+    if (fp8) {
+      CK(cudaMemcpy(ks.data(), ref.ks + size_t(slot) * nkv, nkv * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(vs.data(), ref.vs + size_t(slot) * nkv, nkv * 4, cudaMemcpyDeviceToHost));
+    }
+  };
   for (int mode : {kQsaStoreSym4, kQsaStoreQ4_0, kQsaStoreK8V4, kQsaStoreNvfp4}) {
-    for (int p = at; p < at + R; ++p) place(p);
+    constexpr int W_f = 12;
+    const int base_f = base0 + 20;  // 3020 (group 755); test groups before base_f (host) and >= base_f (ring)
+    const int R_f = 20;             // base_f + R_f = 3040; last q = 3039, win_lo = 3027 -> group 755 [3020..3023] < win_lo
+    for (int p = base_f - W_f; p < base_f + R_f; ++p) place(p);
+    qsa_init(c, groups + 1, 0);
+    const int hi_f = base_f + R_f;
+    CK(cudaMemcpy(&c.ctl->host_hi, &hi_f, sizeof hi_f, cudaMemcpyHostToDevice));
     c.host_store = mode;
-    qsa_round_rows(c, cached, params(at), R, nullptr, 0);
-    CK(cudaMemcpy(&c.ctl->host_hi, &at, sizeof at, cudaMemcpyHostToDevice));
-    qsa_flush(c, cached, params(at), R, 0, 0);
+    c.exact_window = W_f;
+    // Select keep groups for the last row (r = R_f - 1, q = base_f + R_f - 1): include group 754 (< base_f, host) and
+    // group 755 (>= base_f, ring), both strictly in [sink, q - W_f).
+    std::vector<int> sel_f(keep);
+    for (int k = 0; k < keep - 2; ++k) sel_f[size_t(k)] = c.sink / G + k;
+    sel_f[keep - 2] = base_f / G - 1;  // host read (pos < base_f)
+    sel_f[keep - 1] = base_f / G;      // ring read (pos >= base_f)
+    int* d_sel_f = upload_values(sel_f.data(), sel_f.size());
+    qsa_prepare(c, d_sel_f, R_f - 1, 1, R_f, cached, params(base_f), nullptr, 0);
     CK(cudaDeviceSynchronize());
-    c.host_store = 0;
+    std::vector<int> map_h = down_i(c.map, groups + 1);
     bool rounded = true, changed = false;
-    std::vector<uint8_t> dev_k(row), dev_v(row);
-    for (int p = at; p < at + R; ++p) {
-      const size_t cell = size_t(cached.slot_of(p));
-      CK(cudaMemcpy(dev_k.data(), static_cast<const uint8_t*>(cached.k) + cell * row, row, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(dev_v.data(), static_cast<const uint8_t*>(cached.v) + cell * row, row, cudaMemcpyDeviceToHost));
-      rounded = rounded &&
-                std::memcmp(dev_k.data(), static_cast<const uint8_t*>(c.host_k) + size_t(p) * row, row) == 0 &&
-                std::memcmp(dev_v.data(), static_cast<const uint8_t*>(c.host_v) + size_t(p) * row, row) == 0;
-      for (int part = 0; part < 2; ++part)
-        for (int h = 0; h < nkv; ++h) {
-          const uint8_t* src = (part ? vbytes : kbytes).data() + size_t(p) * row + size_t(h) * hd * elem;
-          const uint8_t* got = static_cast<const uint8_t*>(part ? c.host_v : c.host_k) + size_t(p) * row +
-                               size_t(h) * hd * elem;
-          const double scale = fp8 ? (part ? vscale : kscale)[size_t(p) * nkv + h] : 1.0;
-          auto value = [&](const uint8_t* at_, int j) {
-            if (fp8) return ops::e4m3_to_double(at_[j]) * scale;
-            uint16_t u;
-            std::memcpy(&u, at_ + 2 * j, 2);
-            return from_f16(u);
-          };
-          std::vector<double> x(hd), y(hd);
-          for (int j = 0; j < hd; ++j) x[size_t(j)] = value(src, j), y[size_t(j)] = value(got, j);
-          double own = 0, err = 0, bound = 0;  // squares
-          for (int j = 0; j < hd; ++j) {
-            const double e = fp8 ? std::fabs(y[j]) / 16 + scale * std::ldexp(1.0, -9) : std::fabs(y[j]) * std::ldexp(1.0, -10);
-            own += e * e, err += (y[j] - x[j]) * (y[j] - x[j]);
-            changed = changed || y[j] != x[j];
-          }
-          if (mode == kQsaStoreSym4) {
-            for (int b = 0; b < hd / 32; ++b) {
-              double amax = 0;
-              for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[b * 32 + j]));
-              const double q = amax / 7;
-              for (int j = 0; j < 32; ++j) {
-                // and the cache format's own rounding of the multiple of the step it keeps (binary16: up to half an
-                // ulp, 6.5 q to 7 q is 3.4e-3 q, past the 1e-3 q margin for about one block in 300 of random rows)
-                const double d = std::fabs(x[b * 32 + j] - y[b * 32 + j]);
-                const double own = fp8 ? std::fabs(y[b * 32 + j]) / 16 + scale / 512
-                                       : std::fabs(y[b * 32 + j]) * std::ldexp(1.0, -10);
-                rounded = rounded && d <= q * 0.501 + own;
-              }
+    std::vector<uint8_t> got_k(row), got_v(row), ring_k(row), ring_v(row);
+    std::vector<float> got_ks(nkv), got_vs(nkv), ring_ks(nkv), ring_vs(nkv);
+    for (int g : {base_f / G - 1, base_f / G}) {
+      const int m = map_h[size_t(g)];
+      rounded = rounded && (m >= 0 || m <= -2);
+      if (!(m >= 0 || m <= -2)) continue;
+      for (int off = 0; off < G; ++off) {
+        const int p = g * G + off;
+        const KvRef& src_ref = m >= 0 ? cached : c.spill;
+        const int cell = m >= 0 ? m + off : -2 - m + off;
+        read_slot_bytes(src_ref, cell, got_k, got_v, got_ks, got_vs);
+        // Exact ring and exact host_k/v must remain bit-exact untouched.
+        read_slot_bytes(cached, cached.slot_of(p), ring_k, ring_v, ring_ks, ring_vs);
+        rounded = rounded &&
+                  std::memcmp(ring_k.data(), kbytes.data() + size_t(p) * row, row) == 0 &&
+                  std::memcmp(ring_v.data(), vbytes.data() + size_t(p) * row, row) == 0 &&
+                  std::memcmp(static_cast<const uint8_t*>(c.host_k) + size_t(p) * row,
+                              kbytes.data() + size_t(p) * row, row) == 0 &&
+                  std::memcmp(static_cast<const uint8_t*>(c.host_v) + size_t(p) * row,
+                              vbytes.data() + size_t(p) * row, row) == 0;
+        for (int part_i = 0; part_i < 2; ++part_i)
+          for (int h = 0; h < nkv; ++h) {
+            const uint8_t* src = (part_i ? vbytes : kbytes).data() + size_t(p) * row + size_t(h) * hd * elem;
+            const uint8_t* got = (part_i ? got_v : got_k).data() + size_t(h) * hd * elem;
+            const double scale = fp8 ? (part_i ? vscale : kscale)[size_t(p) * nkv + h] : 1.0;
+            const double gscale = fp8 ? (part_i ? got_vs : got_ks)[size_t(h)] : 1.0;
+            rounded = rounded && (!fp8 || gscale == scale);
+            auto value = [&](const uint8_t* at_, int j, double sc) {
+              if (fp8) return ops::e4m3_to_double(at_[j]) * sc;
+              uint16_t u;
+              std::memcpy(&u, at_ + 2 * j, 2);
+              return from_f16(u);
+            };
+            std::vector<double> x(hd), y(hd);
+            for (int j = 0; j < hd; ++j)
+              x[size_t(j)] = value(src, j, scale), y[size_t(j)] = value(got, j, gscale);
+            double own = 0, err = 0, bound = 0;
+            for (int j = 0; j < hd; ++j) {
+              const double e = fp8 ? std::fabs(y[j]) / 16 + scale * std::ldexp(1.0, -9)
+                                   : std::fabs(y[j]) * std::ldexp(1.0, -10);
+              own += e * e, err += (y[j] - x[j]) * (y[j] - x[j]);
+              changed = changed || y[j] != x[j];
             }
-            continue;
+            if (mode == kQsaStoreSym4) {
+              for (int b = 0; b < hd / 32; ++b) {
+                double amax = 0;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[b * 32 + j]));
+                const double q_step = amax / 7;
+                for (int j = 0; j < 32; ++j) {
+                  const double d = std::fabs(x[b * 32 + j] - y[b * 32 + j]);
+                  const double own_j = fp8 ? std::fabs(y[b * 32 + j]) / 16 + scale / 512
+                                           : std::fabs(y[b * 32 + j]) * std::ldexp(1.0, -10);
+                  rounded = rounded && d <= q_step * 0.501 + own_j;
+                }
+              }
+              continue;
+            }
+            const bool q4 = mode == kQsaStoreQ4_0 || (mode == kQsaStoreK8V4 && part_i);
+            const bool turn = q4 || (mode == kQsaStoreNvfp4 && !part_i);
+            const std::vector<double> tx = turn ? hadamard(x) : x;
+            const int block = q4 ? 32 : mode == kQsaStoreK8V4 ? 64 : 16;
+            for (int b = 0; b < hd / block; ++b) {
+              double amax = 0;
+              for (int j = 0; j < block; ++j) amax = std::max(amax, std::fabs(tx[size_t(b * block + j)]));
+              const double most = q4 ? amax / 16 * 1.002 : mode == kQsaStoreK8V4 ? amax / 254 * 1.002
+                                                           : std::max(amax, 6.0 / 512) / 6 * 1.07 + amax / 16;
+              bound += block * most * most;
+            }
+            rounded = rounded && std::sqrt(err) <= std::sqrt(bound) + std::sqrt(own) + 1e-9;
           }
-          const bool q4 = mode == kQsaStoreQ4_0 || (mode == kQsaStoreK8V4 && part);
-          const bool turn = q4 || (mode == kQsaStoreNvfp4 && !part);
-          const std::vector<double> tx = turn ? hadamard(x) : x;
-          const int block = q4 ? 32 : mode == kQsaStoreK8V4 ? 64 : 16;
-          for (int b = 0; b < hd / block; ++b) {
-            double amax = 0;
-            for (int j = 0; j < block; ++j) amax = std::max(amax, std::fabs(tx[size_t(b * block + j)]));
-            // the largest error a value of the block can take: half a step (a step: amax / 8, amax / 127), or for E2M1
-            // the half gap of its widest pair (1 of a scale amax / 6, which E4M3 rounds by up to 1/16)
-            const double most = q4 ? amax / 16 * 1.002 : mode == kQsaStoreK8V4 ? amax / 254 * 1.002
-                                                         : std::max(amax, 6.0 / 512) / 6 * 1.07 + amax / 16;
-            bound += block * most * most;
-          }
-          rounded = rounded && std::sqrt(err) <= std::sqrt(bound) + std::sqrt(own) + 1e-9;
-        }
+      }
     }
     rounded = rounded && changed;
-    std::printf("  %-4s qsa cache, %s: qsa_round_rows(%s) rounds in place and flushes exact rounded bytes\n",
+    std::printf("  %-4s qsa cache, %s: qsa_prepare(%s) rounds fetched groups while keeping ring/host exact\n",
                 rounded ? "ok" : "FAIL", fp8 ? "FP8" : "binary16", store_names[mode]);
     g_fail += !rounded;
   }
-  // Sink boundary and tree depths: positions < sink stay bit-exact unchanged while logical positions >= sink round.
-  {
-    const int base_s = c.sink - 2;
-    for (int r = 0; r < 4; ++r) place(base_s + r);
-    TreeRows tr{};
-    tr.n = 4;
-    tr.depth[0] = 0;  // pos = sink - 2 (< sink -> exact)
-    tr.depth[1] = 1;  // pos = sink - 1 (< sink -> exact)
-    tr.depth[2] = 1;  // pos = sink - 1 (< sink, even though slot is base_s + 2 == sink -> exact!)
-    tr.depth[3] = 2;  // pos = sink     (>= sink -> rounded)
-    TreeRows* d_tr = dev<TreeRows>(1);
-    CK(cudaMemcpy(d_tr, &tr, sizeof tr, cudaMemcpyHostToDevice));
-    c.host_store = kQsaStoreQ4_0;
-    qsa_round_rows(c, cached, params(base_s), 4, d_tr, 0);
-    CK(cudaDeviceSynchronize());
-    c.host_store = 0;
-    bool sink_ok = true;
-    std::vector<uint8_t> dev_k(row), dev_v(row);
-    for (int r = 0; r < 4; ++r) {
-      const int slot = cached.slot_of(base_s + r);
-      CK(cudaMemcpy(dev_k.data(), static_cast<const uint8_t*>(cached.k) + size_t(slot) * row, row,
-                    cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(dev_v.data(), static_cast<const uint8_t*>(cached.v) + size_t(slot) * row, row,
-                    cudaMemcpyDeviceToHost));
-      const bool same_k = std::memcmp(dev_k.data(), kbytes.data() + size_t(base_s + r) * row, row) == 0;
-      const bool same_v = std::memcmp(dev_v.data(), vbytes.data() + size_t(base_s + r) * row, row) == 0;
-      if (base_s + tr.depth[r] < c.sink) sink_ok = sink_ok && same_k && same_v;
-      else sink_ok = sink_ok && (!same_k || !same_v);
+
+  // 2) Query-relative exact window invariants (q4_0 & k8v4):
+  //    a) Boundary-straddling groups at all 4 remainders (q - W) % 4 in {0, 1, 2, 3} against an explicit hybrid oracle
+  //       (exact for p < sink || p >= q - W, store-rounded for sink <= p < q - W), for decode GQA, prefill TC, and
+  //       uncached on-the-fly fallback; plus strict difference vs all-exact (host_store=0) and all-rounded (W=0).
+  //    b) Multi-row R > W prefill pass (R=20, W=12) crossing q - W into in-pass rows: single pass vs 20x 1-row passes
+  //       bit-for-bit on both decode GQA and prefill TC.
+  //    c) Branching TreeRows draft tree with depth up to 13 > W=8: tree round vs plain 1-row decode along every branch
+  //       path bit-for-bit.
+  for (int mode : {kQsaStoreQ4_0, kQsaStoreK8V4}) {
+    constexpr int W_win = 12, R_win = 20;
+    const int base_w = base0;  // 3000 (group 750)
+    // Helper: capture store-rounded bytes for a set of groups into a host buffer by fetching them via qsa_prepare.
+    std::vector<uint8_t> r_kbytes = kbytes, r_vbytes = vbytes;
+    auto round_groups_host = [&](const std::vector<int>& gs) {
+      qsa_init(c, groups + 1, 0);
+      const int hi_all = positions;
+      CK(cudaMemcpy(&c.ctl->host_hi, &hi_all, sizeof hi_all, cudaMemcpyHostToDevice));
+      c.host_store = mode;
+      c.exact_window = 0;
+      for (size_t i = 0; i < gs.size(); i += size_t(keep)) {
+        std::vector<int> batch(keep, gs[i]);
+        for (size_t j = 0; j < size_t(keep) && i + j < gs.size(); ++j) batch[j] = gs[i + j];
+        int* d_b = upload_values(batch.data(), batch.size());
+        qsa_prepare(c, d_b, 0, 1, 1, cached, params(positions - 1), nullptr, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<int> mh = down_i(c.map, groups + 1);
+        for (size_t j = 0; j < size_t(keep) && i + j < gs.size(); ++j) {
+          const int g = gs[i + j], m = mh[size_t(g)];
+          if (m >= 0 || m <= -2) {
+            for (int off = 0; off < G; ++off) {
+              const int p = g * G + off;
+              const KvRef& ref = m >= 0 ? cached : c.spill;
+              const int cell = m >= 0 ? m + off : -2 - m + off;
+              CK(cudaMemcpy(r_kbytes.data() + size_t(p) * row,
+                            static_cast<const uint8_t*>(ref.k) + size_t(cell) * row, row, cudaMemcpyDeviceToHost));
+              CK(cudaMemcpy(r_vbytes.data() + size_t(p) * row,
+                            static_cast<const uint8_t*>(ref.v) + size_t(cell) * row, row, cudaMemcpyDeviceToHost));
+            }
+          }
+        }
+      }
+    };
+    // Round all groups we will reference in the hybrid oracle: [sink/G, (base_w + R_win) / G].
+    std::vector<int> oracle_groups;
+    for (int g = c.sink / G; g <= (base_w + R_win) / G; ++g)
+      if (g < c.sink / G + 20 || g >= base_w / G - 20) oracle_groups.push_back(g);
+    round_groups_host(oracle_groups);
+    KvRef full_rounded{};
+    full_rounded.k = upload_values(r_kbytes.data(), r_kbytes.size());
+    full_rounded.v = upload_values(r_vbytes.data(), r_vbytes.size());
+    if (fp8) full_rounded.ks = full.ks, full_rounded.vs = full.vs;
+
+    // 2a) Boundary-straddling groups for (q - W_win) % 4 in {0, 1, 2, 3}.
+    bool boundary_ok = true, distinct_from_exact = true, distinct_from_all_round = true;
+    float* out_a = dev<float>(size_t(R_win) * nh * hd);
+    float* out_b = dev<float>(size_t(R_win) * nh * hd);
+    float* out_c = dev<float>(size_t(R_win) * nh * hd);
+    float* out_d = dev<float>(size_t(R_win) * nh * hd);
+    const Vec q_one = randv(size_t(nh) * hd), g_one = randv(size_t(nh) * hd);
+    float *d_q1 = up(q_one), *d_g1 = up(g_one);
+    for (int rem = 0; rem < G; ++rem) {
+      const int q_pos = base_w + rem;  // win_lo = 3000 + rem - 12 = 2988 + rem -> (win_lo % 4) == rem
+      const int win_lo = q_pos - W_win;
+      const int g_bound = win_lo / G;
+      // Build selected groups: sink group 0, old store groups, g_bound - 1, g_bound (boundary!), g_bound + 1, g_bound + 2.
+      std::vector<int> sel_b;
+      sel_b.push_back(0);
+      for (int k = 0; k < keep - 5; ++k) sel_b.push_back(c.sink / G + k);
+      sel_b.push_back(g_bound - 1);
+      sel_b.push_back(g_bound);
+      sel_b.push_back(g_bound + 1);
+      sel_b.push_back(g_bound + 2);
+      int* d_sel_b = upload_values(sel_b.data(), sel_b.size());
+
+      // Construct exact hybrid linear KvRef for this single query q_pos.
+      std::vector<uint8_t> hyb_k = kbytes, hyb_v = vbytes;
+      for (int g : sel_b)
+        for (int off = 0; off < G; ++off) {
+          const int p = g * G + off;
+          if (p >= c.sink && p < win_lo) {
+            std::memcpy(hyb_k.data() + size_t(p) * row, r_kbytes.data() + size_t(p) * row, row);
+            std::memcpy(hyb_v.data() + size_t(p) * row, r_vbytes.data() + size_t(p) * row, row);
+          }
+        }
+      KvRef hyb{};
+      hyb.k = upload_values(hyb_k.data(), hyb_k.size());
+      hyb.v = upload_values(hyb_v.data(), hyb_v.size());
+      if (fp8) hyb.ks = full.ks, hyb.vs = full.vs;
+
+      for (int p = q_pos - W_win - G; p <= q_pos; ++p) place(p);
+      qsa_init(c, groups + 1, 0);
+      CK(cudaMemcpy(&c.ctl->host_hi, &q_pos, sizeof q_pos, cudaMemcpyHostToDevice));
+      c.host_store = mode;
+      c.exact_window = W_win;
+      qsa_prepare(c, d_sel_b, 0, 1, 1, cached, params(q_pos), nullptr, 0);
+      const QsaExactWindow ew_fast{c.sink, W_win, mode, false};
+      const QsaExactWindow ew_fb{c.sink, W_win, mode, true};
+      for (bool tc : {false, true}) {
+        const int sp = tc ? 1 : kQsaDecodeSplits;
+        // Oracle on hybrid linear KvRef (host_store=0)
+        qsa_selected_attention(ix, d_sel_b, d_q1, hyb, nh, nkv, hd, d_g1, nh * hd, out_a, 0, 1, params(q_pos), nullptr,
+                               0, part, sp, tc);
+        // Cached (slots or spill) with exact window
+        qsa_selected_attention(ix, d_sel_b, d_q1, cached, nh, nkv, hd, d_g1, nh * hd, out_b, 0, 1, params(q_pos),
+                               nullptr, 0, part, sp, tc, c.map, c.spill, ew_fast);
+        const auto va = down(out_a, nh * hd), vb = down(out_b, nh * hd);
+        boundary_ok = boundary_ok && std::memcmp(va.data(), vb.data(), va.size() * sizeof(double)) == 0;
+        if (!tc) {
+          // Uncached on-the-fly fallback (group_to_slot == nullptr)
+          qsa_selected_attention(ix, d_sel_b, d_q1, full, nh, nkv, hd, d_g1, nh * hd, out_c, 0, 1, params(q_pos),
+                                 nullptr, 0, part, sp, false, nullptr, KvRef{}, ew_fb);
+          const auto vc = down(out_c, nh * hd);
+          boundary_ok = boundary_ok && std::memcmp(va.data(), vc.data(), va.size() * sizeof(double)) == 0;
+          // Distinct from all-exact (host_store=0) and all-rounded (W=0)
+          qsa_selected_attention(ix, d_sel_b, d_q1, full, nh, nkv, hd, d_g1, nh * hd, out_c, 0, 1, params(q_pos),
+                                 nullptr, 0, part, sp, false);
+          qsa_selected_attention(ix, d_sel_b, d_q1, full_rounded, nh, nkv, hd, d_g1, nh * hd, out_d, 0, 1,
+                                 params(q_pos), nullptr, 0, part, sp, false);
+          const auto vex = down(out_c, nh * hd), vrnd = down(out_d, nh * hd);
+          distinct_from_exact = distinct_from_exact && std::memcmp(va.data(), vex.data(), va.size() * sizeof(double)) != 0;
+          distinct_from_all_round =
+              distinct_from_all_round && std::memcmp(va.data(), vrnd.data(), va.size() * sizeof(double)) != 0;
+        }
+      }
     }
-    std::printf("  %-4s qsa cache, %s: qsa_round_rows keeps < sink exact and rounds >= sink (tree depths)\n",
-                sink_ok ? "ok" : "FAIL", fp8 ? "FP8" : "binary16");
-    g_fail += !sink_ok;
+
+    // 2b) Multi-row R > W prefill pass (R_win = 20, W_win = 12): single pass vs 20x 1-row passes (both decode GQA & TC).
+    const Vec q_multi = randv(size_t(R_win) * nh * hd), g_multi = randv(size_t(R_win) * nh * hd);
+    float *d_qm = up(q_multi), *d_gm = up(g_multi);
+    std::vector<int> sel_m(size_t(R_win) * keep);
+    for (int r = 0; r < R_win; ++r) {
+      const int q_pos = base_w + r;
+      const int g_bound = (q_pos - W_win) / G;
+      sel_m[size_t(r) * keep + 0] = 0;
+      for (int k = 1; k < keep - 4; ++k) sel_m[size_t(r) * keep + k] = c.sink / G + k + (r % 3);
+      sel_m[size_t(r) * keep + keep - 4] = g_bound - 1;
+      sel_m[size_t(r) * keep + keep - 3] = g_bound;
+      sel_m[size_t(r) * keep + keep - 2] = g_bound + 1;
+      sel_m[size_t(r) * keep + keep - 1] = g_bound + 2;
+    }
+    int* d_sel_m = upload_values(sel_m.data(), sel_m.size());
+    bool r_gt_w_ok = true;
+    for (bool tc : {false, true}) {
+      const int sp = tc ? 1 : kQsaDecodeSplits;
+      // Single R_win=20 pass with host_hi = base_w + R_win (prefill contract)
+      for (int p = base_w - W_win - G; p < base_w + R_win; ++p) place(p);
+      qsa_init(c, groups + 1, 0);
+      const int hi_m = base_w + R_win;
+      CK(cudaMemcpy(&c.ctl->host_hi, &hi_m, sizeof hi_m, cudaMemcpyHostToDevice));
+      c.host_store = mode;
+      c.exact_window = W_win;
+      const QsaExactWindow ew_pass{c.sink, W_win, mode, R_win > W_win - G + 1};
+      for (int at_t = 0; at_t < R_win; at_t += kQsaCacheTile) {
+        const int m = std::min(kQsaCacheTile, R_win - at_t);
+        qsa_prepare(c, d_sel_m + size_t(at_t) * keep, at_t, m, R_win, cached, params(base_w), nullptr, 0);
+        qsa_selected_attention(ix, d_sel_m + size_t(at_t) * keep, d_qm, cached, nh, nkv, hd, d_gm, nh * hd, out_a,
+                               at_t, m, params(base_w), nullptr, 0, part, sp, tc, c.map, c.spill, ew_pass);
+      }
+      // 20 separate 1-row passes (round_fallback = false, fast GQA / TC)
+      qsa_init(c, groups + 1, 0);
+      const QsaExactWindow ew_one{c.sink, W_win, mode, false};
+      for (int r = 0; r < R_win; ++r) {
+        const int q_pos = base_w + r;
+        CK(cudaMemcpy(&c.ctl->host_hi, &q_pos, sizeof q_pos, cudaMemcpyHostToDevice));
+        qsa_prepare(c, d_sel_m + size_t(r) * keep, 0, 1, 1, cached, params(q_pos), nullptr, 0);
+        qsa_selected_attention(ix, d_sel_m + size_t(r) * keep, d_qm + size_t(r) * nh * hd, cached, nh, nkv, hd,
+                               d_gm + size_t(r) * nh * hd, nh * hd, out_b + size_t(r) * nh * hd, 0, 1, params(q_pos),
+                               nullptr, 0, part, sp, tc, c.map, c.spill, ew_one);
+      }
+      const auto va = down(out_a, size_t(R_win) * nh * hd), vb = down(out_b, size_t(R_win) * nh * hd);
+      r_gt_w_ok = r_gt_w_ok && std::memcmp(va.data(), vb.data(), va.size() * sizeof(double)) == 0;
+    }
+
+    // 2c) Speculative TreeRows draft tree with depth up to 13 > W_t=8: tree round vs plain 1-row decode along every path.
+    bool tree_ok = true;
+    {
+      constexpr int W_t = 8, N_t = 16;
+      const int base_t = base0;  // 3000
+      TreeRows tr{};
+      tr.n = N_t;
+      for (int r = 0; r < 14; ++r) {
+        tr.depth[r] = r;
+        for (int d = 0; d <= r; ++d) tr.path[r][d] = static_cast<unsigned char>(d);
+      }
+      // Second branch off depth 2 (row 2): row 14 (depth 3) -> row 15 (depth 4)
+      tr.depth[14] = 3;
+      tr.path[14][0] = 0; tr.path[14][1] = 1; tr.path[14][2] = 2; tr.path[14][3] = 14;
+      tr.depth[15] = 4;
+      tr.path[15][0] = 0; tr.path[15][1] = 1; tr.path[15][2] = 2; tr.path[15][3] = 14; tr.path[15][4] = 15;
+      TreeRows* d_tr = dev<TreeRows>(1);
+      CK(cudaMemcpy(d_tr, &tr, sizeof tr, cudaMemcpyHostToDevice));
+      // Use distinct KV rows for tree slots [base_t .. base_t + N_t - 1] (copied from [base_t .. base_t + N_t - 1]).
+      for (int p = base_t - W_t - G; p < base_t + N_t; ++p) place(p);
+      std::vector<int> sel_t(size_t(N_t) * keep);
+      for (int r = 0; r < N_t; ++r) {
+        const int q_pos = base_t + tr.depth[r];
+        const int g_max = (q_pos + 1) / G - 1;
+        sel_t[size_t(r) * keep + 0] = 0;
+        for (int k = 1; k < keep - 4; ++k) sel_t[size_t(r) * keep + k] = c.sink / G + k;
+        sel_t[size_t(r) * keep + keep - 4] = g_max - 3;
+        sel_t[size_t(r) * keep + keep - 3] = g_max - 2;
+        sel_t[size_t(r) * keep + keep - 2] = g_max - 1;
+        sel_t[size_t(r) * keep + keep - 1] = g_max;
+      }
+      int* d_sel_t = upload_values(sel_t.data(), sel_t.size());
+      qsa_init(c, groups + 1, 0);
+      CK(cudaMemcpy(&c.ctl->host_hi, &base_t, sizeof base_t, cudaMemcpyHostToDevice));
+      c.host_store = mode;
+      c.exact_window = W_t;
+      const QsaExactWindow ew_tree{c.sink, W_t, mode, N_t > W_t - G + 1};
+      for (int at_t = 0; at_t < N_t; at_t += kQsaCacheTile) {
+        const int m = std::min(kQsaCacheTile, N_t - at_t);
+        qsa_prepare(c, d_sel_t + size_t(at_t) * keep, at_t, m, N_t, cached, params(base_t), d_tr, 0);
+        qsa_selected_attention(ix, d_sel_t + size_t(at_t) * keep, d_qm, cached, nh, nkv, hd, d_gm, nh * hd, out_a,
+                               at_t, m, params(base_t), d_tr, 0, part, kQsaDecodeSplits, false, c.map, c.spill,
+                               ew_tree);
+      }
+      // Compare each tree node r against plain 1-row decode along its exact ancestor path!
+      const QsaExactWindow ew_plain{c.sink, W_t, mode, false};
+      for (int r = 0; r < N_t; ++r) {
+        const int q_pos = base_t + tr.depth[r];
+        // Materialize node r's ancestor path into [base_t .. q_pos] in both ring and host_k/v.
+        for (int p = base_t - W_t - G; p < base_t; ++p) place(p);
+        for (int d = 0; d <= tr.depth[r]; ++d) {
+          const int src_p = base_t + tr.path[r][d];
+          const int dst_p = base_t + d;
+          const int cell = cached.slot_of(dst_p);
+          CK(cudaMemcpy(static_cast<uint8_t*>(cached.k) + size_t(cell) * row, kbytes.data() + size_t(src_p) * row, row,
+                        cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(static_cast<uint8_t*>(cached.v) + size_t(cell) * row, vbytes.data() + size_t(src_p) * row, row,
+                        cudaMemcpyHostToDevice));
+          std::memcpy(static_cast<uint8_t*>(c.host_k) + size_t(dst_p) * row, kbytes.data() + size_t(src_p) * row, row);
+          std::memcpy(static_cast<uint8_t*>(c.host_v) + size_t(dst_p) * row, vbytes.data() + size_t(src_p) * row, row);
+          if (fp8) {
+            CK(cudaMemcpy(cached.ks + size_t(cell) * nkv, kscale.data() + size_t(src_p) * nkv, nkv * 4,
+                          cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(cached.vs + size_t(cell) * nkv, vscale.data() + size_t(src_p) * nkv, nkv * 4,
+                          cudaMemcpyHostToDevice));
+            std::memcpy(c.host_ks + size_t(dst_p) * nkv, kscale.data() + size_t(src_p) * nkv, nkv * 4);
+            std::memcpy(c.host_vs + size_t(dst_p) * nkv, vscale.data() + size_t(src_p) * nkv, nkv * 4);
+          }
+        }
+        qsa_init(c, groups + 1, 0);
+        CK(cudaMemcpy(&c.ctl->host_hi, &q_pos, sizeof q_pos, cudaMemcpyHostToDevice));
+        qsa_prepare(c, d_sel_t + size_t(r) * keep, 0, 1, 1, cached, params(q_pos), nullptr, 0);
+        qsa_selected_attention(ix, d_sel_t + size_t(r) * keep, d_qm + size_t(r) * nh * hd, cached, nh, nkv, hd,
+                               d_gm + size_t(r) * nh * hd, nh * hd, out_b + size_t(r) * nh * hd, 0, 1, params(q_pos),
+                               nullptr, 0, part, kQsaDecodeSplits, false, c.map, c.spill, ew_plain);
+      }
+      // Restore host_k/v [base_t .. base_t + N_t) from kbytes/vbytes for subsequent iterations.
+      std::memcpy(static_cast<uint8_t*>(c.host_k) + size_t(base_t) * row, kbytes.data() + size_t(base_t) * row,
+                  size_t(N_t) * row);
+      std::memcpy(static_cast<uint8_t*>(c.host_v) + size_t(base_t) * row, vbytes.data() + size_t(base_t) * row,
+                  size_t(N_t) * row);
+      if (fp8) {
+        std::memcpy(c.host_ks + size_t(base_t) * nkv, kscale.data() + size_t(base_t) * nkv, size_t(N_t) * nkv * 4);
+        std::memcpy(c.host_vs + size_t(base_t) * nkv, vscale.data() + size_t(base_t) * nkv, size_t(N_t) * nkv * 4);
+      }
+      const auto va = down(out_a, size_t(N_t) * nh * hd), vb = down(out_b, size_t(N_t) * nh * hd);
+      tree_ok = std::memcmp(va.data(), vb.data(), va.size() * sizeof(double)) == 0;
+    }
+    c.host_store = 0;
+    c.exact_window = 0;
+    const bool win_ok = boundary_ok && distinct_from_exact && distinct_from_all_round && r_gt_w_ok && tree_ok;
+    std::printf("  %-4s qsa cache, %s%s: exact window (%s) boundary=%d distinct=(%d,%d) R>W=%d tree=%d\n",
+                win_ok ? "ok" : "FAIL", fp8 ? "FP8" : "binary16", overflow ? ", spill" : "", store_names[mode],
+                int(boundary_ok), int(distinct_from_exact), int(distinct_from_all_round), int(r_gt_w_ok), int(tree_ok));
+    g_fail += !win_ok;
   }
   const std::string f = std::string(fp8 ? "FP8" : "binary16") + (overflow ? ", tiles past the slots" : "");
   std::printf("  %-4s qsa cache, %s: the whole cache's outputs bit for bit (%llu groups found, %llu missed, %llu of "
