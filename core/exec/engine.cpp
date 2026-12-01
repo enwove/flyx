@@ -412,6 +412,32 @@ bool Engine::round_refused(int rc, std::string* err) {
   return false;
 }
 
+// Layer-major prompt passes (a backend option, prefill_rows_like): the passes the load settled on (the automatic size,
+// a retry's cap, the widening into the room left, or --prefill-chunk) become as many rows as take the buffers those
+// plain passes take, at most an anchor interval (a disk or prompt-prefix checkpoint comes at a pass's start).  Once,
+// after the elastic fit, whose retries and widening reason in plain passes; the buffers take no more memory than the
+// fit verified.  The same bits (numerics.md: K).
+bool Engine::layer_major_passes(std::string* err) {
+  if (!api_->prefill_rows_like) return true;
+  int rows = std::min(int(api_->prefill_rows_like(bm_, prefill_chunk_, opt_.prefill_chunk > 0)), kAnchorTokens);
+  rows = rows / prefill_align_ * prefill_align_;
+  if (rows <= prefill_chunk_) return true;
+  flyx_plan* wide = nullptr;
+  if (plan::lower_prefill(api_, bm_, *model_, rows, &wide) != 0) {
+    log::warn("flyx: layer-major prompt passes of %d rows did not lower (%s): passes of %d rows", rows,
+              api_->last_error(), prefill_chunk_);
+    if (plan::lower_prefill(api_, bm_, *model_, prefill_chunk_, &wide) != 0)  // the buffers the plan had
+      return *err = std::string("prefill plan: ") + api_->last_error(), false;
+    rows = prefill_chunk_;
+  }
+  api_->plan_free(plans_.prefill);
+  plans_.prefill = wide;
+  if (opt_.verbose && rows > prefill_chunk_)
+    log::info("flyx: layer-major prompt passes of up to %d rows in the memory of %d-row passes", rows, prefill_chunk_);
+  prefill_chunk_ = rows;
+  return true;
+}
+
 bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err) {
   // Prefill passes run whole multiples of the backend's alignment (numerics.md: K).
   prefill_align_ = std::max(1, int(api_->prefill_align(bm_)));
@@ -2348,6 +2374,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   }
   wanted_ctx_ = asked_ctx;
   setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts);
+  if (!layer_major_passes(err)) return false;
   if (opt_.verbose)
     log::info("flyx: prefill passes of %d rows, %.1f MiB shared workspace", prefill_chunk_,
               double(budget_.workspace.bytes()) / (1 << 20));

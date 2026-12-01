@@ -434,7 +434,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   const int32_t n = in->n;
   const int sample_last = sample != nullptr;
   if (p->phase != FLYX_PHASE_PREFILL) return fail("not a prefill plan");
-  if (n <= 0 || n > p->max_rows || n > s->rows_cap) return fail("prefill chunk size out of range");
+  if (n <= 0 || n > p->max_rows || n > s->pass_cap) return fail("prefill chunk size out of range");
   if (in->n_embeds < 0 || in->n_embeds > n) return fail("prefill_ex: n_embeds out of range");
   if (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)) return fail("prefill_ex: missing embeds or embed_rows");
   return guarded([&] {
@@ -472,18 +472,43 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     }
     Pass ps{p, s, n, false, sample_last != 0, sample && certified(s, sample), sample && penalized(sample)};
     ps.v = rows_of(s, &m->prefill_bufs);  // the prefill buffers it borrows
+    // A layer-major pass (LayerMajor): each sub-pass's embedding rows counted from its first row, the embeds of
+    // sub-pass j at [embed_lo[j], embed_lo[j + 1]) (rows in ascending order, as the engine gives them).
+    const int sub_rows = m->layer_major.sub_rows;
+    const int subs = sub_rows > 0 && n > sub_rows ? layer_major_subs(n, sub_rows) : 0;
+    std::vector<int> embed_lo;
+    std::vector<int32_t> sub_rows_of;  // kept alive until the copy below is done (sync_stream at the end)
     if (in->n_embeds > 0) {
       for (int i = 0; i < in->n_embeds; ++i)
         if (in->embed_rows[i] < 0 || in->embed_rows[i] >= n) return fail("prefill_ex: embed_row out of range");
+      const int32_t* rows = in->embed_rows;
+      if (subs) {
+        for (int i = 1; i < in->n_embeds; ++i)
+          if (in->embed_rows[i] <= in->embed_rows[i - 1])
+            return fail("prefill_ex: a layer-major pass's embed rows must ascend");
+        embed_lo.resize(size_t(subs) + 1);
+        sub_rows_of.resize(size_t(in->n_embeds));
+        int i = 0;
+        for (int j = 0; j < subs; ++j) {
+          embed_lo[size_t(j)] = i;
+          const int lo = layer_major_first(n, subs, j), hi = layer_major_first(n, subs, j + 1);
+          for (; i < in->n_embeds && in->embed_rows[i] < hi; ++i) sub_rows_of[size_t(i)] = in->embed_rows[i] - lo;
+        }
+        embed_lo[size_t(subs)] = i;
+        rows = sub_rows_of.data();
+      }
       const size_t need_e = size_t(in->n_embeds) * size_t(m->hidden);
       reserve_prefill_inputs(m, in->n_embeds, 0);
       CK(cudaMemcpyAsync(m->prefill_embeds, in->embeds, need_e * sizeof(float), cudaMemcpyHostToDevice, s->st));
-      CK(cudaMemcpyAsync(m->prefill_embed_rows, in->embed_rows, size_t(in->n_embeds) * sizeof(int32_t),
+      CK(cudaMemcpyAsync(m->prefill_embed_rows, rows, size_t(in->n_embeds) * sizeof(int32_t),
                          cudaMemcpyHostToDevice, s->st));
       ps.embeds = m->prefill_embeds;
       ps.embed_rows = m->prefill_embed_rows;
       ps.n_embeds = in->n_embeds;
+      if (subs) ps.embed_lo = embed_lo.data();
     }
+    bool pages_flushed = false;
+    ps.pages_flushed = &pages_flushed;
     std::vector<int32_t> pos3d_host;  // kept alive until sync_stream(s) below
     if (in->pos_3d) {
       const size_t need_p = size_t(n) * 6;  // [pos_3d (3*n) | mtp_pos_3d (3*n)]
@@ -518,7 +543,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       sync_stream(s);
       if (invalid) throw std::runtime_error("invalid MoE router expert ID");
     }
-    s->flush_page_prefill(s->position, n);
+    if (!pages_flushed) s->flush_page_prefill(s->position, n);
     s->snap_pos = s->pass_snap;
     s->pass_snap = -1;
     if (in->pos_3d) {
@@ -591,6 +616,16 @@ int request_boundary(flyx_seq* s, int32_t begin) {
     if (!begin && s->bus_bill) {
       s->bus_bill->publish(s->m->verbose);
       s->bus_bill.reset();
+    }
+    // Option checkpoint_ahead: the session's next empty checkpoint slots pinned now, between its requests (the reply
+    // sent, the device idle), rather than at the next request's checkpoints on its way to the first token.
+    if (!begin && s->m->opt.checkpoint_ahead > 0 && s->pending.empty()) {
+      int added = 0;
+      for (int c = 0; c < FLYX_CHECKPOINTS && added < s->m->opt.checkpoint_ahead; ++c)
+        if (!s->ckp_arena[c]) {
+          ensure_checkpoint_slot(s, c);
+          ++added;
+        }
     }
     return 0;
   });

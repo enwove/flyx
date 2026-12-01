@@ -462,6 +462,7 @@ class Engine {
   bool joint_lowered_ = false;
   bool load_backend(std::string* err);
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
+  bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
   // What the calibration's scratch sequence must leave the device (the memory plan's reserve), and what it lacked.

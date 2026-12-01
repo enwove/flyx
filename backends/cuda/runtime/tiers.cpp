@@ -1033,6 +1033,21 @@ void flyx_seq::stage_begin(std::vector<StageItem> order, cudaStream_t s) {
 
 // What the item's attention reads that was written before the pass, on the stage stream.
 void flyx_seq::stage_ahead(const StageItem& x) {
+  // A layer-major pass's sub-pass reads what was written before it (the sub-passes before it included), with its own
+  // position and parameters; the copy waits for its staging's earlier reader, which comes after those sub-passes.
+  struct At {
+    flyx_seq* s;
+    int position;
+    DevParams* P;
+    ~At() {
+      s->position = position;
+      s->P = P;
+    }
+  } restore{this, position, P};
+  if (x.pass_at >= 0) {
+    position = x.pass_at;
+    P = x.pass_params;
+  }
   const KvBuf& b = kv[size_t(x.kv)];
   const int blocks = m->opt.kernels.stage_blocks;
   if (x.copy) {  // a chunk of a copy in host memory to its ring buffer (copy_calendar: its place in the ring)
@@ -1570,12 +1585,16 @@ void flyx_seq::release_prefill_pool() {
 }
 
 void flyx_seq::flush_page_prefill(int start, int n) {
-  if (page_layers.empty() || n <= 0) return;
-  for (int idx : page_layers) {
+  for (int idx : page_layers) flush_page_layer(idx, start, n);
+}
+
+void flyx_seq::flush_page_layer(int idx, int start, int n) {
+  if (n <= 0 || std::find(page_layers.begin(), page_layers.end(), idx) == page_layers.end()) return;
+  {
     const KvBuf& b = kv[size_t(idx)];
     const int lo = std::max(b.device_positions, start);
     const int hi = start + n;
-    if (lo >= hi) continue;
+    if (lo >= hi) return;
     const int base = b.page_ring_base;
     const int tail = b.page_ring - base;
     for (int p = lo; p < hi;) {

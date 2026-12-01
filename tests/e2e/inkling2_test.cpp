@@ -1694,6 +1694,108 @@ void test_cpu_experts_prompt_split(const std::filesystem::path& path, const std:
         model + ": experts on the CPU, a prompt in passes of 32 and 24 rows == in one pass of 56 (class K)");
 }
 
+// Layer-major prompt passes (option prefill_layer_major; numerics class K): a pass of more rows than a sub-pass runs
+// each node of the plan over its sub-passes in turn, an offloaded MoE's cold experts staged once for all of them, the
+// buffers a node leaves to the next in a slot a sub-pass (on the CPU path a projection's cold experts staged as one bank
+// and launched once, which passes of their own stage and launch a bank at a time).  Every sub-pass has more than 16
+// rows, so every row has the
+// bits a pass of any length gives it: the prompt's last logits after one layer-major pass of 300 rows (5 sub-passes
+// of 60), and after two (200 rows, then 100), equal those after passes of 64 rows, and so do the greedy tokens, with
+// every expert on the GPU, with cold experts mapped, on the CPU path, with the K/V in host memory read through staging
+// windows (the copies ahead of a sub-pass hold what the sub-passes before it wrote) or pageable (each sub-pass's rows
+// moved to host memory after its attention), fused and generic, plain and with
+// DSpark (its taps and context a sub-pass at a time).  The pass's buffers take less than a plain pass of as many rows.
+void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& base) {
+  TinySpec wide = base;  // the mapped path's planes span VMM pages (test_mapped_experts)
+  wide.H = 256;
+  wide.inter = 512;
+  wide.n_experts = 8;
+  const auto path = dir / "tiny_inkling2_layer_major.gguf";
+  write_tiny_inkling2(path, wide, false, 2104);
+  const auto draft = dir / "tiny_inkling2_layer_major_dspark.gguf";
+  write_tiny_dspark(draft, wide, false, 3104);
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 300; ++i) prompt.push_back(10 + (i * 13) % 240);
+  struct Place {
+    const char* what;
+    std::string opts;
+    bool host_kv;
+    std::string kv_method = "exact";
+  };
+  const Place places[] = {{"every expert on the GPU", "", false},
+                          {"cold experts mapped", ",gpu_experts=4", false},
+                          {"cold experts on the CPU path", ",expert_path=cpu,gpu_experts=4", false},
+                          // passes of 64 stage the cold experts a bank an expert, the layer-major pass them all at once
+                          {"cold experts on the CPU path, banks of one expert",
+                           ",expert_path=cpu,gpu_experts=4,expert_bank_experts=1", false},
+                          {"K/V in host memory, staging windows", ",gpu_experts=4,stage_window=64", true},
+                          // pageable host K/V (WDDM's overflow): each sub-pass's rows to host memory after its attention
+                          {"K/V in pageable host memory", ",gpu_experts=4,stage_window=64,pageable_kv=on,"
+                           "strata_denom=8,strata_least=1", true, "strata"}};
+  for (const Place& place : places)
+    for (const std::string fusion : {",fusion=0", ",fusion=1"})
+      for (const bool drafted : {false, true}) {
+        const std::string opts = "head_cert=0,expert_profile=0" + place.opts + fusion;
+        const std::string what = std::string(" (") + place.what + fusion + (drafted ? ", DSpark)" : ")");
+        auto engine = [&](int chunk, const std::string& extra) {
+          LoadOpts o;
+          o.prefill_chunk = chunk;
+          o.backend_opts = opts + extra;
+          if (place.host_kv) {
+            o.kv = FLYX_KV_FP8;
+            o.kv_gpu = 0;
+            o.kv_ram = 256ll << 20;
+          }
+          o.kv_method = place.kv_method;
+          if (drafted) {
+            o.speculative = true;
+            o.drafter = "dspark";
+            o.drafter_files = {draft.string()};
+          }
+          return load_engine(path.string(), "cuda", o);
+        };
+        auto last_logits = [&](Engine& e, const std::vector<int>& ends) {
+          Session sess(&e);
+          std::string err;
+          if (!sess.init(&err)) throw std::runtime_error("session init: " + err);
+          const auto* api = e.api();
+          flyx_gen_params plain{};
+          plain.top_p = 1.f;
+          flyx_round_result r{};
+          for (size_t i = 0, at = 0; i < ends.size(); at = size_t(ends[i++]))
+            if (api->prefill(e.prefill_plan(), sess.seq(), prompt.data() + at, ends[i] - int(at),
+                             i + 1 == ends.size() ? &plain : nullptr))
+              throw std::runtime_error(api->last_error());
+          if (api->read(sess.seq(), &r)) throw std::runtime_error(api->last_error());
+          std::vector<float> logits(size_t(e.model().desc().vocab));
+          if (api->logits(sess.seq(), 0, logits.data())) throw std::runtime_error(api->last_error());
+          return logits;
+        };
+        auto passes = engine(64, "");
+        auto layered = engine(320, ",prefill_layer_major=64");
+        const auto want = last_logits(*passes, {64, 128, 192, 256, 300});
+        check(last_logits(*layered, {300}) == want,
+              "layer-major: one pass of 300 rows in 5 sub-passes, the last logits those of passes of 64" + what);
+        check(last_logits(*layered, {200, 300}) == want,
+              "layer-major: passes of 200 and 100 rows, the last logits those of passes of 64" + what);
+        const auto tokens = fresh_gen(*passes, prompt, 8);
+        check(tokens.size() == 8 && fresh_gen(*layered, prompt, 8) == tokens,
+              "layer-major: the greedy tokens of passes of 64" + what);
+        if (fusion == ",fusion=1" && !drafted) {
+          // With every expert resident a pass stages nothing: the option keeps plain passes (layer_major_takes).
+          flyx_memory_info one{}, lm{};
+          auto whole = engine(320, "");
+          const bool read = whole->api()->memory(whole->bmodel(), &one) == 0 &&
+                            layered->api()->memory(layered->bmodel(), &lm) == 0;
+          const bool staged = !place.opts.empty();
+          check(read && (staged ? lm.workspace < one.workspace : lm.workspace == one.workspace),
+                std::string("layer-major: a pass of 320 rows' buffers take ") + (staged ? "less than" : "what") +
+                    " a plain pass's (" + std::to_string(lm.workspace) + (staged ? " < " : " == ") +
+                    std::to_string(one.workspace) + " bytes)" + what);
+        }
+      }
+}
+
 // A prompt pass of 16 rows or fewer takes the rounds' expert kernels with experts on the CPU too.  The resident
 // experts' down projection there runs a row a routed pair (top_k 1), so it names the pass's rows (Launch::pass_rows):
 // without them a pass of 12 rows (24 pairs) took the prompt kernel (moe_mmq) on the MXFP4 and Q2_0 layers.  With
@@ -2829,6 +2931,7 @@ int main(int argc, char** argv) {
       test_cpu_experts_short_pass(mixed_gguf, "mixed weights");
       test_mapped_experts(dir, spec, prompt);
       test_mapped_residency(dir, prompt);
+      test_layer_major_prefill(dir, spec);
       test_sole_request_placement(dir, spec, prompt);
       test_hybrid_experts(dir, spec, prompt);
       {
