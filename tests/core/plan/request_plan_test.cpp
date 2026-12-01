@@ -167,6 +167,13 @@ int main() {
     check(uncapped < -10 * back_ms && capped >= -back_ms && capped < 0,
           "later requests' losses capped at the switch back (" + std::to_string(uncapped) + " ms uncapped, " +
               std::to_string(capped) + " ms capped)");
+    {  // A move that took longer than its price scales the next ones' (LinkModel::switch_scale, the most measured).
+      plan::LinkModel scaled = link;
+      scaled.switch_scale = 2.8;
+      check(std::abs(plan::switch_ms(pages, scaled) - 2.8 * plan::switch_ms(pages, link)) < 1e-6 &&
+                plan::switch_ms(pages, link) == back_ms,
+            "a move's price scaled by the most a move took against it");
+    }
     plan::LinkModel measured = link;  // a switch's remaps as measured on the mapped path: 1.5 s besides its copies
     measured.switch_fixed_ms = 1500;
     const auto fewer = plan::judge_switch(shape, kJoint, kElastic, span(2884, 16), pages, 0, measured, policy, false);

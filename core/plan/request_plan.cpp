@@ -170,7 +170,7 @@ double switch_ms(uint64_t bytes, const LinkModel& link) {
   const double rate = link.switch_bytes_per_ms > 0 ? link.switch_bytes_per_ms
                       : link.bytes_per_ms > 0      ? link.bytes_per_ms
                                                    : kDefaultLinkBytesPerMs;
-  return link.switch_fixed_ms + double(bytes) / rate;
+  return (link.switch_fixed_ms + double(bytes) / rate) * std::max(1.0, link.switch_scale);
 }
 
 double expected_gain(const JointShape& shape, const PlanPoint& now, const PlanPoint& next, const RequestSpan* recent,

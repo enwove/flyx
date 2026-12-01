@@ -384,7 +384,10 @@ class Engine {
     // passes move alone, its state not copied (plan_move).
     bool in_place = false;
     double request_ms = 0;     // the request's predicted link time on it
-    double switch_ms = 0;      // the switch's predicted time
+    double switch_ms = 0;      // the switch's predicted time (a width change's with it)
+    // The most a later request loses on this plan: a move back (switch_ms), or without bound where none exists (a
+    // continued state cannot come back from wider passes: plan_estimate).
+    double back_ms = 0;
     bool switch_pays = false;  // the rule would move there (judge_switch)
     plan::SessionPlan session; // the session's plan there
     plan::RequestSpan span;    // the request it priced

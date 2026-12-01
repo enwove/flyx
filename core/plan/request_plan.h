@@ -50,8 +50,15 @@ struct RequestSpan {
 // The link's rates; 0 where not known (kDefaultLinkBytesPerMs stands in).
 struct LinkModel {
   double bytes_per_ms = 0;         // a round's and a pass's reads over the link
-  double switch_bytes_per_ms = 0;  // a switch's copies (pages moved, snapshots): measured at the last switch
-  double switch_fixed_ms = 0;      // a switch's time beyond its bytes (remaps, sequences created)
+  double switch_bytes_per_ms = 0;  // a switch's copies (pages moved, snapshots): measured at load (the seed)
+  double switch_fixed_ms = 0;      // a switch's time beyond its bytes (remaps, sequences created): likewise
+  // The most a move took against that price (its time beside its width change's over switch_ms at the rate and fixed
+  // time above): 1 until a move took longer (pages the residency moved beyond the split's difference, a session's
+  // sequences made again).  A move is priced at it (switch_ms).
+  double switch_scale = 1;
+  // A change of the prefill passes' width: its plan lowered (twice where narrower) and the shared buffers resized; the
+  // most measured (one lowering timed at load, then every move's).
+  double width_ms = 0;
   // A prefill pass's own time beside its rows' and its link reads (its experts' GEMMs launched however few rows each
   // takes: 6,000 a pass on Inkling-2): what fewer, wider passes save beside the cold reads.  Measured at load.
   double pass_ms = 0;

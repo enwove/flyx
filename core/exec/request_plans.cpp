@@ -32,6 +32,16 @@ constexpr size_t kRecentRequests = 8;   // the requests a boundary expects the n
 constexpr size_t kPlanChanges = 32;     // the changes kept for the telemetry
 constexpr double kOutputGuess = 512;    // a reply's tokens before any was seen (the EWMA's start)
 constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of its figures
+// The most a move's measured time may scale its price by: a move slowed by something else (another process's copies)
+// would otherwise keep every later move from paying.
+constexpr double kMostSwitchScale = 8;
+
+// The link a move is priced with: a width change's own time beside its pages' where it changes the passes' width
+// (plan::switch_ms scales the fixed part by switch_scale, so the width's goes in unscaled).
+plan::LinkModel priced_move(plan::LinkModel link, bool width) {
+  if (width) link.switch_fixed_ms += link.width_ms / std::max(1.0, link.switch_scale);
+  return link;
+}
 constexpr int kLeastLearnRounds = 16;   // decode rounds a request needs to teach the cold cost
 constexpr size_t kRoundSamples = 16;    // the requests' rounds the cold cost is fitted over
 
@@ -375,7 +385,9 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   e.state_bytes = state / 2;
   e.link_bytes = pages + state;
   e.graph_rebuilds = moves && !e.in_place ? 1 : 0;
-  e.switch_ms = moves ? plan::switch_ms(e.link_bytes, link) : 0;
+  const plan::LinkModel move_link = priced_move(link, best_rows != prefill_chunk_);
+  e.switch_ms = moves ? plan::switch_ms(e.link_bytes, move_link) : 0;
+  e.back_ms = e.switch_ms;
   if (moves) {
     std::vector<plan::RequestSpan> past{span};  // requests like this one and the recent ones
     past.insert(past.end(), recent.begin(), recent.end());
@@ -396,9 +408,10 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
                                 : 0;
       if (need > returned + best_room) back_ms = std::numeric_limits<double>::infinity();
     }
+    e.back_ms = back_ms;
     const double later = plan::expected_gain(shape, now, best_point, past.data(), int(past.size()), link,
                                              dyn_.policy.ewma, back_ms);
-    e.switch_pays = plan::judge_switch(shape, now, best_point, span, e.link_bytes, later, link, dyn_.policy,
+    e.switch_pays = plan::judge_switch(shape, now, best_point, span, e.link_bytes, later, move_link, dyn_.policy,
                                        false)
                         .go;
   }
@@ -489,12 +502,21 @@ void Engine::plan_seed_link() {
       }
     }
   }
+  // A width change's own time: a prefill plan of the load's rows lowered twice (a narrower width lowers it again so the
+  // buffers follow it down), the buffers as they are; moves then raise it to what theirs take.
+  if (dyn_.widths) {
+    const double w0 = os::now_ms();
+    for (int k = 0; k < 2; ++k)
+      if (flyx_plan* p = nullptr; plan::lower_prefill(api_, bm_, *model_, prefill_chunk_, &p) == 0) api_->plan_free(p);
+    dyn_.link.width_ms = os::now_ms() - w0;
+  }
   if (opt_.verbose)
     log::info("flyx: request plans' link: copies %.1f GB/s (measured in %.0f ms), a move's pages %.1f GB/s and %.0f ms "
               "beside them (one expert a layer down and back in %.0f ms, up %.0f MB past its estimate), a prompt pass "
-              "%.1f ms beside its rows and reads (%d rows timed in %.1f ms at load)",
+              "%.1f ms beside its rows and reads (%d rows timed in %.1f ms at load), a width change %.0f ms",
               dyn_.link.bytes_per_ms / 1e6, t1 - t0, dyn_.link.switch_bytes_per_ms / 1e6, dyn_.link.switch_fixed_ms,
-              os::now_ms() - t1, dyn_.overshoot / 1e6, dyn_.link.pass_ms, calib_pass_rows_, calib_pass_ms_);
+              os::now_ms() - t1, dyn_.overshoot / 1e6, dyn_.link.pass_ms, calib_pass_rows_, calib_pass_ms_,
+              dyn_.link.width_ms);
 }
 
 bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, std::string* note) {
@@ -553,10 +575,13 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   // Requests like this one and the recent ones, this one the newest; a later request the new plan would slow moves back
   // at its own boundary: it loses a switch's time at most.
   past.insert(past.begin(), span);
+  // ... where it can come back (est.back_ms: none from wider passes a continued state cannot leave).
+  const plan::LinkModel priced = priced_move(link, est.rows > 0 && est.rows != prefill_chunk_);
   const double later = plan::expected_gain(dyn_.shape, now, next, past.data(), int(past.size()), link,
-                                           dyn_.policy.ewma, plan::switch_ms(est.link_bytes, link));
+                                           dyn_.policy.ewma, est.back_ms > 0 ? est.back_ms
+                                                                              : plan::switch_ms(est.link_bytes, priced));
   const plan::SwitchVerdict v =
-      plan::judge_switch(dyn_.shape, now, next, span, est.link_bytes, later, link, dyn_.policy, reverses);
+      plan::judge_switch(dyn_.shape, now, next, span, est.link_bytes, later, priced, dyn_.policy, reverses);
   if (!v.go) return *note = "kept " + plan_text(now) + " over " + plan_text(next) + ": " + v.why, false;
   if (opt_.verbose) log::info("flyx: request plan decided in %.1f ms", os::now_ms() - decided);
 
@@ -638,10 +663,14 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   // The prefill passes' width (set_pass_rows): narrower before the residency (their room for the experts coming back),
   // wider after it (in the room the experts leaving gave).
   const int rows_before = prefill_chunk_;
+  double width_spent = 0;  // the move's time changing the passes' width
   auto set_rows = [&](int rows) {
     if (rows <= 0 || rows == prefill_chunk_) return true;
     std::string why;
-    if (set_pass_rows(rows, &why)) return true;
+    const double w0 = os::now_ms();
+    const bool done = set_pass_rows(rows, &why);
+    width_spent += os::now_ms() - w0;
+    if (done) return true;
     residency_note += "; " + why;
     return false;
   };
@@ -803,15 +832,17 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_.since_switch = 0;
     dyn_.last_direction = moved_to > before_experts ? 1 : moved_to < before_experts ? -1 : dyn_.last_direction;
-    // The switch's rate, measured: its pages at their copy rate, the rest of its time fixed.
-    if (cost.bytes && cost.ms > 0) {
-      const double rate = double(cost.bytes) / cost.ms;
-      dyn_.link.switch_bytes_per_ms =
-          dyn_.link.switch_bytes_per_ms > 0 ? (1 - kObserved) * dyn_.link.switch_bytes_per_ms + kObserved * rate : rate;
-    }
-    const double fixed = std::max(0.0, seconds * 1000 - cost.ms);
-    dyn_.link.switch_fixed_ms =
-        dyn_.link.switch_fixed_ms > 0 ? (1 - kObserved) * dyn_.link.switch_fixed_ms + kObserved * fixed : fixed;
+    // The switch's price, measured: the most a move took against the price the seed's rate and fixed time give it
+    // (its width change apart), and the most a width change took.  An average priced an in-place move back 94 ms
+    // where it took 260 (Q2_K_XL at 8 GB free: pages the residency moved beyond the split's difference, two prefill
+    // plans lowered), so short second requests moved for less than they paid.
+    if (width_spent > 0) dyn_.link.width_ms = std::max(dyn_.link.width_ms, width_spent);
+    plan::LinkModel base = dyn_.link;
+    base.switch_scale = 1;
+    const double priced = plan::switch_ms(target.link_bytes, base);
+    const double took = seconds * 1000 - width_spent;
+    if (priced > 0 && took > priced)
+      dyn_.link.switch_scale = std::min(kMostSwitchScale, std::max(dyn_.link.switch_scale, took / priced));
   }
   log::info("flyx: request plan %llu: %s -> %s in %.2f s (%u expert pages, %.2f GB; %s)",
             static_cast<unsigned long long>(c.epoch), c.from.c_str(), c.to.c_str(), seconds, c.pages, c.bytes / 1e9,
