@@ -699,6 +699,17 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.qsa_host == def.qsa_host ? "" : std::string("qsa_host=") + (o.qsa_host < 0 ? "auto" : o.qsa_host ? "1" : "0");
        }},
+      {"qsa_stage",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "0", "1"}, err)) return false;
+         o->qsa_stage = val == "auto" ? -1 : val == "1" ? 1 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.qsa_stage == def.qsa_stage
+                    ? ""
+                    : std::string("qsa_stage=") + (o.qsa_stage < 0 ? "auto" : o.qsa_stage ? "1" : "0");
+       }},
       whole_opt("qsa_slots", &BackendOptions::qsa_slots),
       whole_opt("qsa_window", &BackendOptions::qsa_window),
       whole_opt("qsa_protect", &BackendOptions::qsa_protect),
@@ -1023,6 +1034,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     m->ple_hot_bytes = ple_hot_bytes;
     m->verbose = opts ? opts->verbose : 0;
     m->kv_fp8 = opts && opts->kv_fp8;
+    m->max_ctx = opts ? opts->max_ctx : 0;
     m->graph_prices = graph_prices(dev_cc);
     if (m->verbose) {
       const std::string table = gemm_tuning_label(m->opt.kernels.tuning, arch_cc, dev_cc);
@@ -1057,6 +1069,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     make_draft_weights(m.get());
     t[3] = load_clock();
     settle_rows(m.get(), *desc);
+    init_qsa_stage_shape(m.get());
     // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
     // (device_malloc) and go without where none is.
     if (!m->offload || m->offload->allows_batched_rounds()) alloc_batch(m.get());  // rounds of several sequences

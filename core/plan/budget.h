@@ -90,6 +90,9 @@ struct KvTiers {
   // The switch every layout placed from these tiers takes (flyx_seq_layout::strata_from): 0 the open's, as before
   // the load freezes one; then a literal position (freeze_auto_switch), the same in every placement tried.
   int strata_from = FLYX_STRATA_INHERIT;
+  // Minimum prefill workspace to reserve even if a backend released prefill-only buffers (e.g. QSA staging) during
+  // round calibration before account() ran.
+  uint64_t min_workspace = 0;
 };
 
 // The host memory kv_ram's auto leaves to the system and other programs, of a machine with `total_ram` bytes: a

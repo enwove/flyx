@@ -34,12 +34,14 @@ double reference_cost(const JointShape& shape, const PlanPoint& p, int ctx, int 
 
 // A split and the prefill passes it holds beside a session.
 struct PassWidth {
-  int experts = 0;  // resident experts a layer
-  int rows = 0;     // a prefill pass's rows
+  int experts = 0;         // resident experts a layer
+  int rows = 0;            // a prefill pass's rows
+  bool qsa_stage = false;  // stage QSA layers' host K/V on the device during wide prefill passes
+  bool qsa_hosted = false; // QSA layers' K/V live in host memory (staging cost applies)
 };
 
-// The reference requests' cost on `w` (reference_cost: its passes' cold expert reads and its rounds'), every position
-// exact on the device.
+// The reference requests' cost on `w` (reference_cost: its passes' cold expert reads, QSA host K/V prefill reads when
+// qsa_hosted is set, and its rounds'), every other position exact on the device.
 double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, const LinkModel& link = {});
 
 // Of the candidates (the most experts first), the index of the cheapest by pass_width_cost, the earliest within

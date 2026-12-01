@@ -34,7 +34,35 @@ double reference_cost(const JointShape& shape, const PlanPoint& p, int ctx, int 
 
 double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, const LinkModel& link) {
   const int all = std::max(2, ctx);
-  return reference_cost(shape, PlanPoint{w.experts, all, 0, all}, ctx, w.rows, 0, link);
+  double total = reference_cost(shape, PlanPoint{w.experts, all, 0, all}, ctx, w.rows, 0, link);
+  if (w.qsa_hosted && shape.qsa_states > 0 && shape.qsa_keep > 0 && shape.qsa_group > 0 && shape.qsa_kv_bytes > 0) {
+    // Unstaged wide prefill fetches selected groups over PCIe in 8-row micro-tiles (scattered reads achieve ~1/4 the
+    // contiguous DMA link rate); staging copies [sink, at) contiguously per QSA layer at the contiguous link rate.
+    constexpr int kQsaMicroTile = 8;
+    constexpr double kQsaScatterRate = 0.25;
+    const double rate = link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
+    const int sink = (shape.qsa_keep + 1) * shape.qsa_group;
+    RequestSpan spans[3];
+    reference_spans(ctx, w.rows, spans);
+    double qsa_ms = 0;
+    for (const RequestSpan& s : spans) {
+      for (int at = s.reused; at < s.begin; at += s.chunk) {
+        if (at <= sink) continue;
+        const int r = std::min(s.chunk, s.begin - at);
+        const int host_pos = at - sink;
+        if (w.qsa_stage) {
+          qsa_ms += double(shape.qsa_states) * double(host_pos) * double(shape.qsa_kv_bytes) / rate;
+        } else {
+          const int tiles = (r + kQsaMicroTile - 1) / kQsaMicroTile;
+          const int per_tile = std::min(host_pos, shape.qsa_keep * shape.qsa_group);
+          qsa_ms += double(shape.qsa_states) * double(tiles) * double(per_tile) * double(shape.qsa_kv_bytes) /
+                    (rate * kQsaScatterRate);
+        }
+      }
+    }
+    total += qsa_ms / 3.0;
+  }
+  return total;
 }
 
 int cheapest_width(const JointShape& shape, const std::vector<PassWidth>& candidates, int ctx,

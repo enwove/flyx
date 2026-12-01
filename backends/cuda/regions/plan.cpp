@@ -386,6 +386,23 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   // would cross them, so its attentions stage in their own stream (the same copies, so the same bits).
   if (ps.split) staged.clear();
   s->stage_begin(std::move(staged), ps.v.L.st);
+  std::vector<int> qsa_staged;
+  if (!ps.round && !ps.split && !s->qsa_layers.empty() && s->m->qsa_stage_ready() && ps.rows > FLYX_MAX_ROWS) {
+    for (size_t i = begin; i < end; ++i) {
+      if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i]) continue;
+      const auto* a = std::get_if<AttnBlock>(ps.p->block[i]);
+      if (!a || a->index_state < 0 || a->kv < 0) continue;
+      const KvBuf& kb = s->kv[size_t(a->kv)];
+      if (!kb.qsa_host()) continue;
+      const QsaCache& c = kb.qsa;
+      if (s->position <= c.sink || s->position - c.sink > s->m->qsa_stage_positions) continue;
+      if (c.row != size_t(s->m->qsa_stage_row) || c.nkv != s->m->qsa_stage_nkv ||
+          (kb.ks != nullptr) != s->m->qsa_stage_fp8)
+        continue;
+      qsa_staged.push_back(a->kv);
+    }
+  }
+  s->qsa_stage_begin(std::move(qsa_staged), ps.v.L.st);
   ResState res_state{};
   res_state.x_cur = ps.v.b.x;
   Pass cur = ps;
@@ -423,6 +440,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   }
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   flush_pending_post_conv(cur, true);
+  s->qsa_stage_end(ps.v.L.st);
   s->stage_end(ps.v.L.st);
   if (!prof) return;
   CK(cudaEventSynchronize(s->prof_ev[nn]));

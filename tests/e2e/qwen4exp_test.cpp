@@ -1538,6 +1538,83 @@ void test_qsa_host(const std::string& dir, bool fused) {
     require(aliased.api()->logits(sa.seq(), 0, la.data()) == 0, aliased.api()->last_error());
     check(lr == la, "QSA host + mapped cold experts + MTP: post-round logits intact bit for bit");
   }
+  // QSA prefill staging (qsa_stage=1): bit-identical to full residency and unstaged across BF16 and FP8 K/V,
+  // multi-turn prefill after decode rounds straddling base % group != 0 (dirty-round flush + partial group),
+  // staging VRAM released on decode rounds and re-acquired on Turn 2 wide prefill, and parity with qsa_host_store.
+  auto check_stage = [&](int kv, const std::string& extra, const std::string& tag) {
+    auto mk = [&](const std::string& opt) {
+      EngineOptions o = opts(opt + extra);
+      o.kv = kv;
+      o.prefill_chunk = 32;
+      return o;
+    };
+    Engine ref_e, stg_e;
+    load_or_throw(ref_e, moe, mk(",qsa_host=1,qsa_window=4,qsa_stage=0"), "qwen4_moe " + tag + " unstaged");
+    load_or_throw(stg_e, moe, mk(",qsa_host=1,qsa_window=4,qsa_stage=1"), "qwen4_moe " + tag + " staged");
+    auto ws_of = [](Engine& e) {
+      flyx_memory_info mi{};
+      require(e.api()->memory(e.bmodel(), &mi) == 0, e.api()->last_error());
+      return mi.workspace;
+    };
+    const uint64_t ws_ref = ws_of(ref_e);
+    check(fresh_generate(stg_e, long_greedy) == fresh_generate(ref_e, long_greedy) &&
+              fresh_generate(stg_e, long_sampled) == fresh_generate(ref_e, long_sampled),
+          "qsa_stage=1 (" + tag + "): bit-identical greedy and sampled tokens vs unstaged");
+    auto multi_turn = [&](Engine& e, uint64_t* ws_after_p1, uint64_t* ws_after_d1, uint64_t* ws_after_p2,
+                          uint64_t* ws_after_d2, std::vector<float>* logits_out, std::vector<uint8_t>* snap_out) {
+      const size_t V = static_cast<size_t>(e.model().desc().vocab);
+      auto append_logits = [&](Session& s) {
+        const size_t at = logits_out->size();
+        logits_out->resize(at + V);
+        require(e.api()->logits(s.seq(), 0, logits_out->data() + at) == 0, e.api()->last_error());
+      };
+      Session s(&e);
+      std::string err;
+      require(s.init(&err), err);
+      // Turn 1: 16 tokens (> sink=12) followed by 3 decode rounds (position=19, 19 % 4 != 0, pos 18 unflushed in ring).
+      // Turn 2 (32 tokens) runs staged prefill with only 5 groups so group 4 / pos 18 is selected and must be flushed
+      // before staging DMA reads [sink, 19) from host memory.
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), long_prompt.data(), 16, &g) == 0, e.api()->last_error());
+      read(e, s);
+      auto d0 = decode(e, s, 3);
+      std::vector<int32_t> turn1b{d0.back()};
+      for (int i = 0; turn1b.size() < 32; ++i) turn1b.push_back((i * 29 + 7) % 250);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), turn1b.data(), int(turn1b.size()), &g) == 0,
+              e.api()->last_error());
+      read(e, s);
+      append_logits(s);
+      if (ws_after_p1) *ws_after_p1 = ws_of(e);
+      auto d1 = decode(e, s, 3);  // position becomes 54 (54 % 4 != 0, qsa_round_dirty = true)
+      if (ws_after_d1) *ws_after_d1 = ws_of(e);
+      std::vector<int32_t> turn2{d1.back()};
+      for (int i = 0; turn2.size() < 32; ++i) turn2.push_back((i * 41 + 19) % 250);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), turn2.data(), int(turn2.size()), &g) == 0,
+              e.api()->last_error());
+      read(e, s);
+      append_logits(s);
+      if (ws_after_p2) *ws_after_p2 = ws_of(e);
+      auto d2 = decode(e, s, 30);
+      if (ws_after_d2) *ws_after_d2 = ws_of(e);
+      *snap_out = snapshot(e, s);
+      d0.insert(d0.end(), d1.begin(), d1.end());
+      d0.insert(d0.end(), d2.begin(), d2.end());
+      return d0;
+    };
+    uint64_t ws_p1 = 0, ws_d1 = 0, ws_p2 = 0, ws_d2 = 0;
+    std::vector<float> lg_ref, lg_stg;
+    std::vector<uint8_t> sn_ref, sn_stg;
+    const auto t_ref = multi_turn(ref_e, nullptr, nullptr, nullptr, nullptr, &lg_ref, &sn_ref);
+    const auto t_stg = multi_turn(stg_e, &ws_p1, &ws_d1, &ws_p2, &ws_d2, &lg_stg, &sn_stg);
+    check(t_stg == t_ref && lg_stg == lg_ref && sn_stg == sn_ref,
+          "qsa_stage=1 (" + tag + "): multi-turn post-round partial-group prefill matches unstaged bit for bit");
+    check(ws_p1 > ws_ref && ws_d1 == ws_ref && ws_p2 == ws_p1 && ws_d2 == ws_ref,
+          "qsa_stage=1 (" + tag + "): staging workspace held on prefill, released on decode, re-acquired on Turn 2 (" +
+              std::to_string(ws_ref) + " ref; " + std::to_string(ws_p1) + " -> " + std::to_string(ws_d1) + " -> " +
+              std::to_string(ws_p2) + " -> " + std::to_string(ws_d2) + ")");
+  };
+  check_stage(FLYX_KV_16, "", "bf16");
+  check_stage(FLYX_KV_FP8, "", "fp8");
+  check_stage(FLYX_KV_FP8, ",qsa_host_store=q4_0", "fp8+q4_0");
 }
 
 // A conversation of one user message.

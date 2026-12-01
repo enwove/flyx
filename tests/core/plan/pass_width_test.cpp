@@ -95,5 +95,31 @@ int main() {
     check(plan::cheapest_width(nvfp4(), {{128, 256}, {128, 1024}}, 4096) == 0, "every expert resident: a tie");
     check(plan::cheapest_width(nvfp4(), {}, 4096) == -1, "no candidate");
   }
+  // QSA prefill staging priced against resident experts (Flash-Next-like QSA shape: 10 QSA layers, keep=64, group=64,
+  // FP8 K/V 1,040 B/pos/layer): at 128K staging displaces ~7 experts and saves net link time; at 1M staging displaces
+  // ~58 experts and costs more link time than unstaged; at 4K (<= sink) staging saves nothing; when not hosted,
+  // staging adds no QSA cost.
+  {
+    plan::JointShape qsa = flash_next();
+    qsa.moe_visits = 40;
+    qsa.expert_bytes = 0.95e6;
+    qsa.qsa_states = 10;
+    qsa.qsa_keep = 64;
+    qsa.qsa_group = 64;
+    qsa.qsa_kv_bytes = 1040;
+    std::vector<double> costs;
+    const std::vector<plan::PassWidth> at128k{{153, 256, false, true}, {146, 256, true, true}};
+    check(plan::cheapest_width(qsa, at128k, 131072, &costs) == 1 && costs[1] < costs[0],
+          "QSA staging at 128K beats unstaged despite displacing 7 experts (" + costs_text(costs) + ")");
+    const std::vector<plan::PassWidth> at1m{{153, 256, false, true}, {95, 256, true, true}};
+    check(plan::cheapest_width(qsa, at1m, 1048576, &costs) == 0 && costs[0] < costs[1],
+          "QSA staging at 1M loses to unstaged when displacing 58 experts (" + costs_text(costs) + ")");
+    const std::vector<plan::PassWidth> at4k{{153, 256, false, true}, {152, 256, true, true}};
+    check(plan::cheapest_width(qsa, at4k, 4096, &costs) == 0,
+          "QSA staging at 4K (<= sink) saves nothing and keeps more experts (" + costs_text(costs) + ")");
+    check(plan::pass_width_cost(qsa, {153, 256, true, false}, 131072) ==
+              plan::pass_width_cost(qsa, {153, 256, false, false}, 131072),
+          "QSA staging cost applies only when QSA K/V is hosted");
+  }
   return flyx::test::finish("pass_width_test");
 }

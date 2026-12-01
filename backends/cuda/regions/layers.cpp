@@ -1103,11 +1103,30 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       const size_t q_row = size_t(nh) * hd;
       const bool prefill_tc = wide && opts(L).attention != kAttnSplit;
       const int max_splits = prefill_tc ? 1 : kQsaDecodeSplits;
-      indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, cache, s->index_scores,
-                        s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf + dense * q_row, kv, nh,
-                        nkv, hd, a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
-                        rv.b.act + dense * q_row, R - dense, P, tree, st, s->index_tile, rv.b.part, max_splits,
-                        prefill_tc, s->index_select_scratch, qsa);
+      if (dense == 0 && qsa && !tree && s->qsa_stage_matches(a.kv)) {
+        const int score_stride = s->cap / s->m->need.index_group + 1;
+        const int slot = s->qsa_stage_slot();
+        const int step = std::max(1, s->index_tile);
+        qsa_write_index(ix, rv.b.index_proj, cache, R, P, nullptr, st);
+        qsa_stage_map(s->m->qsa_stage_map, qsa->sink, s->position, a.group, st);
+        for (int first = 0; first < R; first += step) {
+          const int n = std::min(step, R - first);
+          qsa_score_and_select(ix, rv.b.index_proj, cache, first, n, s->index_scores, score_stride, s->index_selected,
+                               P, nullptr, st, prefill_tc, s->index_select_scratch);
+          if (first == 0) s->qsa_stage_wait(st);
+          qsa_selected_attention(ix, s->index_selected, rv.b.qbuf, kv, nh, nkv, hd,
+                                 a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, first, n, P, nullptr,
+                                 st, rv.b.part, max_splits, prefill_tc, s->m->qsa_stage_map,
+                                 s->m->qsa_stage_kv[slot]);
+        }
+        s->qsa_stage_after(st);
+      } else {
+        indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, cache, s->index_scores,
+                          s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf + dense * q_row, kv, nh,
+                          nkv, hd, a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
+                          rv.b.act + dense * q_row, R - dense, P, tree, st, s->index_tile, rv.b.part, max_splits,
+                          prefill_tc, s->index_select_scratch, qsa);
+      }
     }
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
     return;

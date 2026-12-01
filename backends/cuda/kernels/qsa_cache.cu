@@ -349,6 +349,12 @@ __global__ void k_qsa_init(QsaCache c, int groups) {
   if (blockIdx.x == 0 && threadIdx.x == 0) *c.ctl = QsaCtl{};
 }
 
+__global__ void k_qsa_stage_map(int* map, int sink, int groups, int group) {
+  const int stride = gridDim.x * blockDim.x;
+  for (int g = blockIdx.x * blockDim.x + threadIdx.x; g < groups; g += stride)
+    map[g] = (g + 1) * group <= sink ? g * group : -2 - (g * group - sink);
+}
+
 int blocks_for(size_t work) { return int(std::min<size_t>(std::max<size_t>((work + kThreads - 1) / kThreads, 1), 512)); }
 
 }  // namespace
@@ -386,6 +392,12 @@ void qsa_sync(const QsaCache& c, const KvRef& kv, int committed, int pos, cudaSt
 
 void qsa_init(const QsaCache& c, int groups, cudaStream_t st) {
   k_qsa_init<<<blocks_for(size_t(std::max(groups, c.slots))), kThreads, 0, st>>>(c, groups);
+}
+
+void qsa_stage_map(int* map, int sink, int base, int group, cudaStream_t st) {
+  if (!map || base <= 0 || group <= 0) return;
+  const int groups = (base + group - 1) / group;
+  k_qsa_stage_map<<<blocks_for(size_t(groups)), kThreads, 0, st>>>(map, sink, groups, group);
 }
 
 }  // namespace flyx::cuda

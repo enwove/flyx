@@ -1512,12 +1512,14 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   m.hidden = d.hidden;
   m.vocab = d.vocab;
   m.kv_fp8 = opts->kv_fp8 != 0;
+  m.max_ctx = opts->max_ctx;
   m.auto_from = opts->lock_auto_from ? std::max(0, opts->auto_from) : -1;
   m.ple_placement = ple_placement;
   const StateMap sm = bind_states(&m, d);
   m.blocks.resize(size_t(d.n_blocks));
   if (!shape_blocks(&m, d, sm)) return std::nullopt;
   settle_rows(&m, d);
+  init_qsa_stage_shape(&m);
   // A session with its K/V and copies in host memory, read through the open's switch (lock_auto_from: --kv-method
   // auto's) or every position exactly.
   const int ctx = opts->max_ctx;

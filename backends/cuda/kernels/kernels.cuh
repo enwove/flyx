@@ -1158,6 +1158,9 @@ void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int r
 void qsa_sync(const QsaCache& c, const KvRef& kv, int committed, int pos, cudaStream_t st);
 // The map and the slots as allocated: no group cached, host_hi 0.
 void qsa_init(const QsaCache& c, int groups, cudaStream_t st);
+// Prefill staging map for groups covering [0, base): groups below `sink` map in place to device `kv` (g * group),
+// groups from `sink` up to `base` map into the staged `far` buffer (-2 - (g * group - sink)).
+void qsa_stage_map(int* map, int sink, int base, int group, cudaStream_t st);
 
 // Stage 1: rotate indexer queries in `proj`, write raw keys into `cache.raw`, and (when not in a tree) materialize any
 // newly completed groups into `cache.groups`.

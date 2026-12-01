@@ -154,7 +154,10 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, std::s
   bool has_indexer = false;
   for (int i = 0; i < model->desc().n_blocks; ++i)
     if (model->desc().blocks[i].kind == FLYX_BLOCK_ATTN && model->desc().blocks[i].attn.has_indexer) has_indexer = true;
-  if (has_indexer) one_case(api, model->desc(), name, 65536, true, 0, windowed, -1, nullptr, "index_prec=fp32");
+  if (has_indexer) {
+    one_case(api, model->desc(), name, 65536, true, 0, windowed, -1, nullptr, "index_prec=fp32");
+    one_case(api, model->desc(), name, 65536, true, 0, windowed, -1, nullptr, "qsa_host=1,qsa_stage=1");
+  }
 }
 
 }  // namespace

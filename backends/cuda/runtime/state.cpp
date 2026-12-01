@@ -481,11 +481,127 @@ size_t prefill_layout_bytes(const flyx_bmodel* m, int rows) {
   });
   return total;
 }
+
+size_t qsa_stage_layout_bytes(const flyx_bmodel* m) {
+  if (!m || m->qsa_stage_positions <= 0 || m->qsa_stage_slots <= 0 || m->qsa_stage_row <= 0) return 0;
+  auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+  size_t total = 0;
+  const size_t kv_bytes = size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_row));
+  const size_t sc_bytes =
+      m->qsa_stage_fp8 ? size_mul(size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_nkv)), sizeof(float))
+                       : 0;
+  for (int i = 0; i < m->qsa_stage_slots; ++i) {
+    total += align256(kv_bytes);
+    total += align256(kv_bytes);
+    if (sc_bytes) {
+      total += align256(sc_bytes);
+      total += align256(sc_bytes);
+    }
+  }
+  total += align256(size_mul(size_t(m->qsa_stage_groups), sizeof(int)));
+  return total;
+}
 }  // namespace
+
+void init_qsa_stage_shape(flyx_bmodel* m) {
+  m->qsa_stage_positions = m->qsa_stage_groups = m->qsa_stage_row = m->qsa_stage_nkv = m->qsa_stage_slots = 0;
+  m->qsa_stage_fp8 = false;
+  m->qsa_stage_cap_bytes = 0;
+  if (!m || m->opt.qsa_stage != 1 || m->opt.qsa_host == 0 || m->max_ctx <= 0) return;
+  int layers = 0, min_sink = INT_MAX, min_group = INT_MAX, max_row = 0, max_nkv = 0;
+  bool any_fp8 = false;
+  for (const Block& blk : m->blocks) {
+    const auto* a = std::get_if<AttnBlock>(&blk);
+    if (!a || a->index_state < 0 || a->group <= 0 || a->budget <= 0 || a->kv < 0 ||
+        size_t(a->kv) >= m->states.kv.size())
+      continue;
+    const KvSpec& k = m->states.kv[size_t(a->kv)];
+    if (!k.sparse) continue;
+    const int keep = a->budget / a->group;
+    if (keep <= 0) continue;
+    const int sink = (keep + 1) * a->group;
+    ++layers;
+    min_sink = std::min(min_sink, sink);
+    min_group = std::min(min_group, a->group);
+    max_row = std::max(max_row, k.nkv * k.hd * (k.fp8 ? 1 : 2));
+    max_nkv = std::max(max_nkv, k.nkv);
+    any_fp8 = any_fp8 || k.fp8;
+  }
+  if (layers == 0 || m->max_ctx <= min_sink) return;
+  m->qsa_stage_positions = m->max_ctx - min_sink;
+  m->qsa_stage_groups = (m->max_ctx + min_group - 1) / min_group + 1;
+  m->qsa_stage_row = max_row;
+  m->qsa_stage_nkv = max_nkv;
+  m->qsa_stage_fp8 = any_fp8;
+  m->qsa_stage_slots = layers >= 2 ? 2 : 1;
+  const size_t raw = qsa_stage_layout_bytes(m);
+  const size_t gran = vmm_granularity();
+  m->qsa_stage_cap_bytes = raw ? (raw + gran - 1) / gran * gran : 0;
+}
+
+void release_qsa_stage(flyx_bmodel* m) {
+  if (!m) return;
+  if (m->qsa_stage_held.load(std::memory_order_acquire) == 0 && !m->qsa_stage_raw && !m->qsa_stage_pieces.va) return;
+  if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
+  m->qsa_stage_pieces.release();
+  if (m->qsa_stage_raw) {
+    cudaFree(m->qsa_stage_raw);
+    m->qsa_stage_raw = nullptr;
+  }
+  m->qsa_stage_kv[0] = {};
+  m->qsa_stage_kv[1] = {};
+  m->qsa_stage_map = nullptr;
+  m->qsa_stage_held.store(0, std::memory_order_release);
+}
+
+bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
+  if (!m || m->qsa_stage_cap_bytes == 0) return false;
+  if (m->qsa_stage_held.load(std::memory_order_acquire) > 0 && m->qsa_stage_map) return true;
+  auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+  try {
+    const size_t raw = qsa_stage_layout_bytes(m);
+    size_t actual = 0;
+    void* base = device_pieces(m->qsa_stage_cap_bytes, &m->qsa_stage_pieces);
+    if (base) {
+      actual = m->qsa_stage_pieces.mapped;
+    } else {
+      base = device_malloc(raw);
+      m->qsa_stage_raw = base;
+      actual = raw;
+    }
+    unsigned char* cur = static_cast<unsigned char*>(base);
+    auto take = [&](size_t bytes) -> void* {
+      void* p = bytes ? cur : nullptr;
+      cur += align256(bytes);
+      return p;
+    };
+    const size_t kv_bytes = size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_row));
+    const size_t sc_bytes =
+        m->qsa_stage_fp8 ? size_mul(size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_nkv)), sizeof(float))
+                         : 0;
+    m->qsa_stage_kv[0] = {};
+    m->qsa_stage_kv[1] = {};
+    for (int i = 0; i < m->qsa_stage_slots; ++i) {
+      m->qsa_stage_kv[i].k = take(kv_bytes);
+      m->qsa_stage_kv[i].v = take(kv_bytes);
+      if (sc_bytes) {
+        m->qsa_stage_kv[i].ks = static_cast<float*>(take(sc_bytes));
+        m->qsa_stage_kv[i].vs = static_cast<float*>(take(sc_bytes));
+      }
+    }
+    m->qsa_stage_map = static_cast<int*>(take(size_mul(size_t(m->qsa_stage_groups), sizeof(int))));
+    m->qsa_stage_held.store(actual, std::memory_order_release);
+    return true;
+  } catch (const OutOfDeviceMemory&) {
+    release_qsa_stage(m);
+    if (allow_oom) return false;
+    throw;
+  }
+}
 
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows) {
   const size_t gran = vmm_granularity();
-  return (prefill_layout_bytes(m, rows) + gran - 1) / gran * gran;
+  return (prefill_layout_bytes(m, rows) + gran - 1) / gran * gran + m->qsa_stage_cap_bytes;
 }
 
 // The prefill buffers all sessions share, for passes of up to `rows` rows: a
@@ -536,6 +652,7 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
         m->prefill_zero_bytes = size_t(hi - lo);
       }
     }
+    if (m->qsa_stage_cap_bytes > 0) ensure_qsa_stage(m, /*allow_oom=*/false);
     // Pre-allocate multimodal prefill staging when the model has vision blocks so memory() reports it before planning.
     bool has_vision = false;
     for (const Block& b : m->blocks)
@@ -546,6 +663,7 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
     if (has_vision) reserve_prefill_inputs(m, rows, rows);
     CK(cudaDeviceSynchronize());  // zero before any session's stream uses them: those do not wait for this one
   } catch (const std::exception& e) {
+    release_qsa_stage(m);
     prefill_vmm_free(m);
     for (void* q : m->prefill_allocs) cudaFree(q);
     m->prefill_allocs.clear();
@@ -1096,7 +1214,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   *out = {};
   if (device_lost()) return fail_device_lost();  // an engine asks after a failure (FLYX_ERR_DEVICE)
   out->weights = m->bytes;
-  out->workspace = m->prefill_bytes + m->prefill_embeds_cap * sizeof(float) +
+  out->workspace = m->prefill_bytes + m->qsa_stage_held.load(std::memory_order_acquire) +
+                   m->prefill_embeds_cap * sizeof(float) +
                    m->prefill_embed_rows_cap * sizeof(int32_t) +
                    m->prefill_pos3d_cap * sizeof(int32_t);
   size_t fr = 0, tot = 0;
@@ -1635,6 +1754,13 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       if (!s->dry && !s->capture_only) {
         qsa_init(c, groups, s->st);
         if (!s->qsa_side.st) create_side(&s->qsa_side);
+        if (!s->qsa_stage_side.st) {
+          create_side(&s->qsa_stage_side);
+          for (int i = 0; i < 2; ++i) {
+            CK(cudaEventCreateWithFlags(&s->qsa_stage_ready[i], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&s->qsa_stage_free[i], cudaEventDisableTiming));
+          }
+        }
       }
       s->qsa_layers.push_back(int(s->kv.size()));
     }
@@ -2291,6 +2417,10 @@ void seq_free(flyx_seq* s) {
         std::fclose(f);
       }
     }
+    if (s->m->opt.qsa_stats && s->qsa_staged_passes)
+      std::fprintf(stderr, "flyx-cuda: qsa stage: %llu layer passes, %.1f MiB staged (%d slots, %.1f MiB cap)\n",
+                   s->qsa_staged_passes, double(s->qsa_staged_bytes) / 1048576.0, s->m->qsa_stage_slots,
+                   double(s->m->qsa_stage_cap_bytes) / 1048576.0);
   }
   // -v: what its rounds ran from (a run's rounds without a graph: the sum of these lines).
   if (s && s->m && s->m->verbose && s->m->allows_graphs() &&

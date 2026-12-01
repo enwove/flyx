@@ -531,10 +531,21 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     ring_wrote(s, s->position, s->position + n);  // its context rows, counted first: a pass that fails wrote some
     s->head_pos = -1;
     s->head_captured = false;
+    if (!s->qsa_layers.empty() && m->qsa_stage_cap_bytes > 0 && n > FLYX_MAX_ROWS && !m->qsa_stage_ready()) {
+      for (int idx : s->qsa_layers) {
+        if (s->position > s->kv[size_t(idx)].qsa.sink) {
+          ensure_qsa_stage(m, /*allow_oom=*/true);
+          break;
+        }
+      }
+    }
     {
       struct QsaJoin {  // the pass's QSA copies before what the stream does next, the pass thrown or not
         flyx_seq* s;
-        ~QsaJoin() { s->qsa_join(); }
+        ~QsaJoin() {
+          s->qsa_stage_end(s->st);
+          s->qsa_join();
+        }
       } qsa_join{s};
       forward(ps);
     }
@@ -1734,6 +1745,14 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     const bool shared = s->uses_shared_prefill();
     std::unique_lock<std::mutex> prefill_lock(s->m->prefill_mu, std::defer_lock);
     if (shared) prefill_lock.lock();
+    if (!s->qsa_layers.empty()) {
+      s->qsa_round_dirty = true;
+      if (s->m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
+        if (!prefill_lock.owns_lock()) prefill_lock.lock();
+        release_qsa_stage(s->m);
+        if (!shared) prefill_lock.unlock();
+      }
+    }
     const RoundPass r = round_pass(p, s, g, shared);
     const Pass& ps = r.ps;
     const auto& key = r.key;
@@ -1942,14 +1961,26 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   std::sort(ord, ord + n, [&](int a, int b) { return uintptr_t(seqs[a]) < uintptr_t(seqs[b]); });
 
   BatchRounds& B = *m->batch;
-  bool any_shared = false;
-  for (int i = 0; i < n; ++i) any_shared = any_shared || seqs[ord[i]]->uses_shared_prefill();
+  bool any_shared = false, any_qsa = false;
+  for (int i = 0; i < n; ++i) {
+    any_shared = any_shared || seqs[ord[i]]->uses_shared_prefill();
+    any_qsa = any_qsa || !seqs[ord[i]]->qsa_layers.empty();
+  }
   return guarded([&] {
     // Lock order: the expert page lock, then prefill_mu before B.mu (make_graph_room acquires B.mu while launch() may
     // hold prefill_mu).
     auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     std::unique_lock<std::mutex> prefill_lock(m->prefill_mu, std::defer_lock);
     if (any_shared) prefill_lock.lock();
+    if (any_qsa) {
+      for (int i = 0; i < n; ++i)
+        if (!seqs[ord[i]]->qsa_layers.empty()) seqs[ord[i]]->qsa_round_dirty = true;
+      if (m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
+        if (!prefill_lock.owns_lock()) prefill_lock.lock();
+        release_qsa_stage(m);
+        if (!any_shared) prefill_lock.unlock();
+      }
+    }
     std::lock_guard<std::mutex> lock(B.mu);
     flyx_seq* lead = seqs[ord[0]];
     BatchPass bp;

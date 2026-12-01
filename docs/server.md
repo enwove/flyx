@@ -282,6 +282,7 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 | `strata_grid` | `range` \| `normal` | `range` | StrataFlux low-bit quantization grid mode. |
 | `strata_chunk` | `N` (≥ 1) | `16384` | Selection chunk size in pairs (test/debug knob). |
 | `qsa_host` | `auto` \| `0` \| `1` | `auto` | A QSA layer's K/V (qwen4exp) in page-locked host memory, its selected groups read through a device cache of as many positions as the layout gives the device (`auto`: where the layout puts K/V positions in host memory; `1`: always; `0`: never). The output bits are full residency's. |
+| `qsa_stage` | `auto` \| `0` \| `1` | `auto` | Stage QSA layers' host K/V `[sink, base)` into a double-buffered device staging area with cross-layer prefetch during wide prefill passes, releasing the staging buffer during decode (`auto`: priced against resident experts by the loader; `1`: always; `0`: never). Bit-identical to unstaged. |
 | `qsa_slots` | `N` (≥ 0) | `0` | Ablation: the QSA cache's groups a layer (`0`: from the layout's device positions; never fewer than 8 times the groups a row keeps). |
 | `qsa_window` | `N` (≥ 0) | `0` | Ablation: at most `N` positions before a pass read in the QSA ring rather than cached (`0`: what the ring holds). |
 | `qsa_protect` | `N` (≥ 0) | `0` | Ablation: a cached group read in the last `N` tiles is passed over once by the replacement hand. |

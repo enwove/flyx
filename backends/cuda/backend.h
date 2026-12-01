@@ -238,6 +238,7 @@ struct BackendOptions {
   // read lately stays (0: the hand takes any slot the tile does not read); qsa_stats=1 prints each layer's cache
   // counts when its session ends; qsa_trace=N writes its tiles' selections.
   int qsa_host = -1, qsa_slots = 0, qsa_window = 0, qsa_protect = 0;
+  int qsa_stage = -1;  // qsa_stage=auto|0|1: stage QSA layers' host K/V on the device during wide prefill passes
   bool qsa_stats = false;
   int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end
   int qsa_host_store = 0;  // qsa_host_store=sym4|q4_0|k8v4 (ablation): host memory keeps such a store's values
@@ -753,6 +754,19 @@ struct flyx_bmodel : ModelAllocations {
   flyx_seq* prefill_owner = nullptr;    // session whose strata pool currently occupies prefill_slab (under prefill_mu)
   bool prefill_dirty = false;           // true when prefill_slab was written by a strata session since last prefill
   size_t prefill_bytes = 0;
+  // Shared prefill staging for QSA layers' host K/V ([sink, base) in 1 or 2 slots, double-buffered across QSA layers):
+  // allocated with prefill buffers (and priced in prefill_rows_bytes), released when decode rounds run, re-acquired on
+  // wide prefill passes under prefill_mu.
+  int max_ctx = 0;
+  int qsa_stage_positions = 0, qsa_stage_groups = 0, qsa_stage_row = 0, qsa_stage_nkv = 0, qsa_stage_slots = 0;
+  bool qsa_stage_fp8 = false;
+  size_t qsa_stage_cap_bytes = 0;
+  std::atomic<size_t> qsa_stage_held{0};
+  flyx::cuda::DevicePieces qsa_stage_pieces;
+  void* qsa_stage_raw = nullptr;
+  flyx::cuda::KvRef qsa_stage_kv[2]{};
+  int* qsa_stage_map = nullptr;
+  bool qsa_stage_ready() const { return qsa_stage_held.load(std::memory_order_acquire) > 0 && qsa_stage_map != nullptr; }
   // Reusable device staging for multimodal prefill_ex (guarded by prefill_mu; allocated lazily on first VLM prefill).
   float* prefill_embeds = nullptr;
   size_t prefill_embeds_cap = 0;
@@ -781,6 +795,7 @@ struct flyx_bmodel : ModelAllocations {
     if (prefill_embeds) cudaFree(prefill_embeds);
     if (prefill_embed_rows) cudaFree(prefill_embed_rows);
     if (prefill_pos3d) cudaFree(prefill_pos3d);
+    if (qsa_stage_raw) cudaFree(qsa_stage_raw);
     flyx::cuda::prefill_vmm_free(this);
     for (void* p : prefill_allocs) cudaFree(p);
     if (vision_disk_stage) cudaFreeHost(vision_disk_stage);
@@ -1181,6 +1196,7 @@ struct flyx_seq {
     if (expert_side.st) cudaStreamSynchronize(expert_side.st);
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
+    if (qsa_stage_side.st) cudaStreamSynchronize(qsa_stage_side.st);
     release_prefill_pool();
     if (profile) print_profile();
     for (auto e : prof_ev) cudaEventDestroy(e);
@@ -1205,6 +1221,11 @@ struct flyx_seq {
     if (gather_gate) cudaEventDestroy(gather_gate);
     flyx::cuda::destroy_side(gather_side);
     flyx::cuda::destroy_side(qsa_side);
+    for (auto& e : qsa_stage_ready)
+      if (e) cudaEventDestroy(e);
+    for (auto& e : qsa_stage_free)
+      if (e) cudaEventDestroy(e);
+    flyx::cuda::destroy_side(qsa_stage_side);
     if (st) cudaStreamDestroy(st);
   }
   // dry: count the bytes the allocations would take, allocate nothing (seq_bytes).
@@ -1368,6 +1389,24 @@ struct flyx_seq {
   flyx::cuda::SideStream qsa_side{};
   bool qsa_copying = false;
   void qsa_join() noexcept;
+  // Cross-layer prefill staging for QSA layers' host K/V: qsa_stage_begin prefetches the first 1..2 layers on
+  // qsa_stage_side, qsa_stage_wait synchronizes before attention, qsa_stage_after releases the slot and starts the
+  // next layer's copy while intervening layers run, qsa_stage_end joins the stream.
+  flyx::cuda::SideStream qsa_stage_side{};
+  cudaEvent_t qsa_stage_ready[2]{}, qsa_stage_free[2]{};
+  std::vector<int> qsa_stage_order;
+  size_t qsa_stage_next = 0, qsa_stage_issued = 0;
+  bool qsa_stage_on = false, qsa_round_dirty = false;
+  unsigned long long qsa_staged_passes = 0, qsa_staged_bytes = 0;
+  void qsa_stage_begin(std::vector<int> order, cudaStream_t st);
+  void qsa_stage_copy(int kv_idx, int slot);
+  bool qsa_stage_matches(int kv_idx) const {
+    return qsa_stage_on && qsa_stage_next < qsa_stage_order.size() && qsa_stage_order[qsa_stage_next] == kv_idx;
+  }
+  int qsa_stage_slot() const { return int(qsa_stage_next % size_t(m->qsa_stage_slots)); }
+  void qsa_stage_wait(cudaStream_t st);
+  void qsa_stage_after(cudaStream_t st);
+  void qsa_stage_end(cudaStream_t st) noexcept;
   void* page_pinned_host = nullptr;                 // single mapped pinned allocation for gather bounce + round drain
   void* page_pinned_dev = nullptr;
   flyx::cuda::PageDrainLayer* page_drain_dev = nullptr;
@@ -1642,6 +1681,10 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows);
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d);
+// QSA prefill staging shape and lifetime (runtime/state.cpp; ensure/release require m->prefill_mu held).
+void init_qsa_stage_shape(flyx_bmodel* m);
+bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom);
+void release_qsa_stage(flyx_bmodel* m);
 // Whether NVFP4 weights take FP4 inputs in prefill passes (*on), as the open sets the kernels' prefill_fp4.
 bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);

@@ -251,23 +251,37 @@ void write_session_room(const std::string& dir, const std::string& key, uint64_t
 // What the joint fit reads of a model (core/plan/joint_fit.h): its decode round's MoE visits (looped layers count each
 // visit), their routed experts and an expert's mean bytes over them, the low-bit copy's bytes a position and state
 // (none for exact K/V), its full-attention states and the estimate's exact K/V bytes a position.
-plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_estimate& est, int method, int bits) {
+plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_estimate& est, int method, int bits,
+                             bool kv_fp8 = false) {
   plan::JointShape s;
   const flyx_model_desc& d = model.desc();
   double experts = 0;
+  uint64_t qsa_kv_sum = 0;
   for (const flyx_node& n : model.round_program(0, -1, false)) {
-    if (n.block < 0 || n.block >= d.n_blocks || d.blocks[n.block].kind != FLYX_BLOCK_MOE) continue;
-    const flyx_moe_block& f = d.blocks[n.block].moe;
-    if (f.n_experts <= 0) continue;
-    double bytes = 0;
-    for (int w : {f.gate_up, f.down, f.separate_gate_up ? f.gate : -1, f.separate_gate_up ? f.up : -1})
-      if (w >= 0 && w < d.n_weights && d.weights[w].t) bytes += double(d.weights[w].t->nbytes);
-    ++s.moe_visits;
-    s.topk = f.top_k;
-    s.experts = std::max(s.experts, f.n_experts);
-    experts += bytes / f.n_experts;
+    if (n.block < 0 || n.block >= d.n_blocks) continue;
+    if (d.blocks[n.block].kind == FLYX_BLOCK_MOE) {
+      const flyx_moe_block& f = d.blocks[n.block].moe;
+      if (f.n_experts <= 0) continue;
+      double bytes = 0;
+      for (int w : {f.gate_up, f.down, f.separate_gate_up ? f.gate : -1, f.separate_gate_up ? f.up : -1})
+        if (w >= 0 && w < d.n_weights && d.weights[w].t) bytes += double(d.weights[w].t->nbytes);
+      ++s.moe_visits;
+      s.topk = f.top_k;
+      s.experts = std::max(s.experts, f.n_experts);
+      experts += bytes / f.n_experts;
+    } else if (d.blocks[n.block].kind == FLYX_BLOCK_ATTN) {
+      const flyx_attn_block& a = d.blocks[n.block].attn;
+      if (!a.has_indexer || a.group_size <= 0 || a.token_budget <= 0 || a.n_kv <= 0 || a.head_dim <= 0) continue;
+      ++s.qsa_states;
+      s.qsa_group = a.group_size;
+      s.qsa_keep = a.token_budget / a.group_size;
+      const uint64_t row = uint64_t(a.n_kv) * uint64_t(a.head_dim) * (kv_fp8 ? 1u : 2u);
+      const uint64_t scales = kv_fp8 ? uint64_t(a.n_kv) * sizeof(float) : 0u;
+      qsa_kv_sum += 2 * (row + scales);
+    }
   }
   if (s.moe_visits) s.expert_bytes = experts / s.moe_visits;
+  if (s.qsa_states) s.qsa_kv_bytes = qsa_kv_sum / uint64_t(s.qsa_states);
   for (int i = 0; i < d.n_states; ++i) {
     const flyx_state& st = d.states[i];
     if (st.kind == FLYX_STATE_KV && !st.draft && st.window == 0) s.states += std::max(1, st.layers);
@@ -823,6 +837,10 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   tiers->min_vram_reserve = device_.reserve_floor;
   tiers->ram_reserve = opt_.ram_reserve;
   tiers->gpu_paged = os::gpu_memory_paged();
+  if (const auto ws = workspace_at_.find(prefill_chunk_); ws != workspace_at_.end())
+    tiers->min_workspace = ws->second;
+  else
+    tiers->min_workspace = 0;
   // --ctx max: the longest the GPU and host memory hold, or with no host memory for K/V the longest the GPU holds.
   const int min_ctx = opt_.ctx_max ? 1024 : opt_.ctx_given ? 0 : kMinFittedCtx;
   // Not even one session fits (in any layout account() takes, its K/V in host memory or its context shrunk
@@ -1270,6 +1288,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     else if (mode != "auto" && mode != "on") return *err = "invalid plan_switch: " + mode + " (auto, on or off)", false;
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "plan_switch");
   }
+  const std::string req_qsa_stage = interfaces::backend_opt_get(clean_backend_opts, "qsa_stage");
+  const bool qsa_stage_auto = req_qsa_stage.empty() || req_qsa_stage == "auto";
+  const std::string req_qsa_host = interfaces::backend_opt_get(clean_backend_opts, "qsa_host");
+  const std::string base_backend_opts = clean_backend_opts;
   const bool fit_experts = resident_experts < 0, fit_layers = resident_layers < 0;
   auto make_open_options = [&]() {
     flyx_open_options oo{};
@@ -1856,40 +1878,94 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // passes into what the session's placement leaves (widen_prefill).  Qwen3.8 Flash-Next UD-IQ1_S at --ctx 4096 on an
   // RTX 5070 Ti: 168 experts and 256-row passes, its 3K prompt 17.9 s, or 163 at 512 rows, 11.0 s, decode 24.3 and
   // 23.0 tokens/s.  Not on the CPU path (its passes' cost is not link bytes, and the split changes its tokens).
+  auto with_qsa_stage = [](const std::string& base) {
+    const std::string stripped = interfaces::backend_opt_strip(base, "qsa_stage");
+    return stripped.empty() ? std::string("qsa_stage=1") : stripped + ",qsa_stage=1";
+  };
   auto price_widths = [&](const flyx_load_estimate& est, uint64_t free_vram, uint64_t total_vram, int least,
-                          int wide) {
-    if (!fit_experts || resident_experts < 0 || resident_experts >= est.experts_per_layer ||
-        !est.offload_pinned_bytes || est.cpu_experts)
-      return;
-    const plan::JointShape shape = joint_shape(*model_, est, tiers.method, tiers.method_arg);
-    if (shape.moe_visits <= 0) return;
+                          int wide, bool vary_rows) {
+    const plan::JointShape shape =
+        joint_shape(*model_, est, tiers.method, tiers.method_arg, opt_.kv == FLYX_KV_FP8);
     const uint64_t room = free_vram - std::min(free_vram, device_reserve(total_vram));
-    auto at = [&](int n) -> std::optional<flyx_load_estimate> {
+    const bool offloaded = fit_experts && resident_experts >= 0 && resident_experts < est.experts_per_layer &&
+                           est.offload_pinned_bytes && !est.cpu_experts && shape.moe_visits > 0;
+    const int qsa_sink = shape.qsa_keep > 0 && shape.qsa_group > 0 ? (shape.qsa_keep + 1) * shape.qsa_group : 0;
+    const bool qsa_eligible =
+        qsa_stage_auto && req_qsa_host != "0" && shape.qsa_states > 0 && qsa_sink > 0 && joint_ctx > qsa_sink &&
+        (req_qsa_host == "1" || offloaded ||
+         (est.target_kv_bytes_per_position > 0 &&
+          uint64_t(joint_ctx) * est.target_kv_bytes_per_position >
+              room - std::min(room, est.weights_bytes + runtime_at(est, least))));
+    if (!offloaded && !qsa_eligible) return;
+
+    const std::string staged_opts = qsa_eligible ? with_qsa_stage(clean_backend_opts) : std::string();
+    auto at_opt = [&](int n, bool staged) -> std::optional<flyx_load_estimate> {
       auto opts = estimate_options();
-      opts.gpu_experts_plus_one = flyx_encode_cap(n);
+      if (n >= 0) opts.gpu_experts_plus_one = flyx_encode_cap(n);
+      if (staged) opts.options = staged_opts.c_str();
       flyx_load_estimate e{};
-      if (n < 0 || api_->estimate_load(&model_->desc(), &opts, free_vram, total_vram, &e) != 0) return std::nullopt;
+      if (api_->estimate_load(&model_->desc(), &opts, free_vram, total_vram, &e) != 0) return std::nullopt;
       return e;
     };
     auto fits = [&](const flyx_load_estimate& e, int rows) {
       const uint64_t runtime = runtime_at(e, rows);
       return runtime <= room && e.weights_bytes <= room - runtime;
     };
-    const auto fewer = at(resident_experts - 1);
-    if (!fewer || fewer->weights_bytes >= est.weights_bytes) return;
-    const uint64_t expert = est.weights_bytes - fewer->weights_bytes;  // an expert a layer's bytes, near enough
-    std::vector<plan::PassWidth> widths{{resident_experts, least}};
-    for (int rows = least * 2; rows <= wide; rows *= 2) {
-      // From the experts the wider buffers' bytes displace, down to the most that fit.
-      const uint64_t more = runtime_at(est, rows) - runtime_at(est, least);
-      int n = resident_experts - int((more + expert - 1) / expert);
-      auto e = at(n);
-      while (e && !fits(*e, rows) && n > 0) e = at(--n);
-      if (!e || !fits(*e, rows)) break;
-      while (n + 1 < resident_experts)
-        if (auto up = at(n + 1); up && fits(*up, rows)) ++n;
-        else break;
-      widths.push_back({n, rows});
+    std::vector<plan::PassWidth> widths;
+    if (offloaded) {
+      // One expert a layer can share a VMM allocation page with its neighbours (e.g. IQ1_S packs several experts per
+      // 2 MiB page), so resident_experts - 1 may report the same weights_bytes; widen the step until weights drop.
+      uint64_t expert = 0;
+      for (int step = 1; step <= resident_experts; step = std::min(resident_experts, step * 2)) {
+        const auto fewer = at_opt(resident_experts - step, false);
+        if (fewer && fewer->weights_bytes < est.weights_bytes) {
+          expert =
+              std::max<uint64_t>(1, (est.weights_bytes - fewer->weights_bytes + uint64_t(step) - 1) / uint64_t(step));
+          break;
+        }
+        if (step == resident_experts) break;
+      }
+      if (!expert) return;
+      const int max_rows = vary_rows ? wide : least;
+      auto fit_experts_for = [&](int start_n, int max_n, int rows, bool staged) -> std::optional<int> {
+        int n = std::clamp(start_n, 0, max_n);
+        auto e = at_opt(n, staged);
+        while (e && !fits(*e, rows) && n > 0) e = at_opt(--n, staged);
+        if (!e || !fits(*e, rows)) return std::nullopt;
+        while (n + 1 <= max_n)
+          if (auto up = at_opt(n + 1, staged); up && fits(*up, rows)) ++n;
+          else break;
+        return n;
+      };
+      const auto est_stg = qsa_eligible ? at_opt(resident_experts, true) : std::nullopt;
+      const uint64_t stg_more =
+          est_stg && runtime_at(*est_stg, least) > runtime_at(est, least)
+              ? runtime_at(*est_stg, least) - runtime_at(est, least)
+              : 0;
+      const int max_traded = std::max(0, resident_experts - 1);
+      for (int rows = least; rows <= max_rows; rows *= 2) {
+        int n = resident_experts;
+        if (rows > least) {
+          const uint64_t more = runtime_at(est, rows) - runtime_at(est, least);
+          const auto fitted =
+              fit_experts_for(resident_experts - int((more + expert - 1) / expert), max_traded, rows, false);
+          if (!fitted) break;
+          n = *fitted;
+        }
+        widths.push_back({n, rows, false, qsa_eligible});
+        if (qsa_eligible && stg_more > 0) {
+          const int guess = n - int((stg_more + expert - 1) / expert);
+          if (const auto n_stg = fit_experts_for(guess, max_traded, rows, true))
+            widths.push_back({*n_stg, rows, true, true});
+        }
+      }
+    } else {
+      const int rows = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : wide;
+      const auto est_stg = at_opt(-1, true);
+      if (!est_stg || !fits(*est_stg, rows)) return;
+      const int all_exp = est.experts_per_layer;
+      widths.push_back({all_exp, rows, false, true});
+      widths.push_back({all_exp, rows, true, true});
     }
     if (widths.size() < 2) return;
     std::vector<double> costs;
@@ -1897,8 +1973,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.verbose) {
       std::string all;
       for (size_t i = 0; i < widths.size(); ++i)
-        all += (i ? ", " : "") + std::to_string(widths[i].experts) + " experts at " + std::to_string(widths[i].rows) +
-               " rows " + std::to_string(int(costs[i])) + " ms";
+        all += (i ? ", " : "") + std::to_string(widths[i].experts) + " experts at " +
+               std::to_string(widths[i].rows) + " rows" + (widths[i].qsa_stage ? " +qsa_stage" : "") + " " +
+               std::to_string(int(costs[i])) + " ms";
       plan::RequestSpan spans[3];
       plan::reference_spans(joint_ctx, least, spans);
       log::info("flyx: prefill passes priced against resident experts (a %d-token fresh prompt and a %d-token reply, "
@@ -1907,20 +1984,28 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (pick <= 0) return;
     const plan::PassWidth w = widths[size_t(pick)];
-    resident_experts = w.experts;
-    const auto n = std::to_string(w.experts);
-    upsert_adj("gpu_experts", "all", n,
-               n + " resident experts per layer on average, remaining weights in host memory (for prefill passes of " +
-                   std::to_string(w.rows) + " rows)");
-    if (w.rows >= wide) {
-      prefill_cap_ = 0;
-      passes_before_cut = 0;
-      erase_adj("prefill_chunk");
-    } else {
-      prefill_cap_ = w.rows;
-      upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(w.rows),
-                 "Prefill passes of " + std::to_string(w.rows) + " rows instead of " + std::to_string(wide) +
-                     " (a slower prompt)");
+    if (w.qsa_stage) {
+      clean_backend_opts = staged_opts;
+      upsert_adj("qsa_stage", "auto", "1", "QSA prefill host K/V staged on GPU (released for decode)");
+    }
+    if (offloaded) {
+      resident_experts = w.experts;
+      const auto n = std::to_string(w.experts);
+      upsert_adj("gpu_experts", "all", n,
+                 n + " resident experts per layer on average, remaining weights in host memory (for prefill passes of " +
+                     std::to_string(w.rows) + " rows" + (w.qsa_stage ? ", QSA staging" : "") + ")");
+      if (vary_rows) {
+        if (w.rows >= wide) {
+          prefill_cap_ = 0;
+          passes_before_cut = 0;
+          erase_adj("prefill_chunk");
+        } else {
+          prefill_cap_ = w.rows;
+          upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(w.rows),
+                     "Prefill passes of " + std::to_string(w.rows) + " rows instead of " + std::to_string(wide) +
+                         " (a slower prompt)");
+        }
+      }
     }
   };
 
@@ -1977,7 +2062,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(least),
                        "Prefill passes of " + std::to_string(least) + " rows instead of " + std::to_string(wide) +
                            " (a slower prompt)");
-            price_widths(est, free_vram, total_vram, least, wide);
+            price_widths(est, free_vram, total_vram, least, wide, /*vary_rows=*/true);
+          } else if (est.session_bytes && qsa_stage_auto) {
+            price_widths(est, free_vram, total_vram, least, wide, /*vary_rows=*/false);
           }
           break;
         }
@@ -2138,8 +2225,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     retry_wide_rows = 0;
     joint_placed = false;
     context_trades = 0;
-    std::erase_if(load_adjustments_,
-                  [](const LoadAdjustment& x) { return x.kind == "gpu_experts" || x.kind == "gpu_layers"; });
+    clean_backend_opts = base_backend_opts;
+    std::erase_if(load_adjustments_, [](const LoadAdjustment& x) {
+      return x.kind == "gpu_experts" || x.kind == "gpu_layers" || x.kind == "qsa_stage";
+    });
     fit_before_open();
   };
   auto advance = [&]() -> bool {
