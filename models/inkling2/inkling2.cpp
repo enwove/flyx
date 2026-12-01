@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -24,6 +25,39 @@ namespace flyx::models::inkling2 {
 namespace {
 
 using nlohmann::json;
+
+struct DefaultRow {
+  uint64_t router;
+  uint16_t scores[128];
+};
+#include "models/inkling2/default_expert_scores.inc"
+
+constexpr uint64_t kFingerprintSeed = 14695981039346656037ull;
+
+// FNV-1a over 8-byte words, the tail's bytes zero-padded (matches bench/expert_profiles/generate.py).
+uint64_t fingerprint_bytes(uint64_t h, const void* data, size_t bytes) {
+  const auto* p = static_cast<const unsigned char*>(data);
+  for (size_t i = 0; i < bytes; i += 8) {
+    uint64_t word = 0;
+    std::memcpy(&word, p + i, std::min<size_t>(8, bytes - i));
+    h = (h ^ word) * 1099511628211ull;
+  }
+  return h;
+}
+
+uint64_t fingerprint_tensor_whole(uint64_t h, const flyx_tensor_view* v) {
+  if (!v) return h;
+  const int64_t meta[6] = {v->dtype, v->ndim, v->shape[0], v->shape[1], v->shape[2], int64_t(v->nbytes)};
+  h = fingerprint_bytes(h, meta, sizeof(meta));
+  if (!v->data) return h;
+  return fingerprint_bytes(h, v->data, v->nbytes);
+}
+
+const uint16_t* lookup_expert_prior(const flyx_tensor_view* router, const flyx_tensor_view* bias, size_t experts) {
+  const uint64_t fp = fingerprint_tensor_whole(fingerprint_tensor_whole(kFingerprintSeed, router), bias);
+  const auto scores = default_expert_scores(fp, experts);
+  return scores.empty() ? nullptr : scores.data();
+}
 
 int int_or_uniform_arr(const GgufMeta& m, const std::string& key, int expected_len, int min_v = 1) {
   const auto& v = m.at(key);
@@ -252,6 +286,9 @@ Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Con
   m.norm = T.norm(blk + "ffn_norm.weight", H, 0.0, c.eps);
   m.router = T.weight(blk + "ffn_gate_inp.weight", {c.n_experts, H});
   m.router_bias = T.has(blk + "exp_probs_b.bias") ? T.weight(blk + "exp_probs_b.bias", {c.n_experts}) : -1;
+  m.expert_prior = lookup_expert_prior(T.weights[size_t(m.router)].t,
+                                       m.router_bias >= 0 ? T.weights[size_t(m.router_bias)].t : nullptr,
+                                       size_t(c.n_experts));
   m.gate_up = T.weight(blk + "ffn_gate_up_exps.weight", {c.n_experts, 2 * c.inter, H}, blk + "ffn_gate_up_exps.scale");
   m.down = T.weight(blk + "ffn_down_exps.weight", {c.n_experts, H, c.inter}, blk + "ffn_down_exps.scale");
   m.post_conv = T.weight(blk + "ffn_post_conv.weight", {H, c.conv});
@@ -523,6 +560,12 @@ std::vector<flyx_node> Inkling2::round_program(int width, int d, bool given) con
 std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::string* err) {
   auto m = std::make_unique<Inkling2>(file);
   return m->build(file, o, err) ? std::move(m) : nullptr;
+}
+
+std::span<const uint16_t> default_expert_scores(uint64_t router, size_t experts) {
+  for (const auto& row : kDefaultRows)
+    if (router == row.router && experts == std::size(row.scores)) return row.scores;
+  return {};
 }
 
 }  // namespace flyx::models::inkling2

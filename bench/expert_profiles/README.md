@@ -23,7 +23,7 @@ SHA-256 digests and verifies the corpus manifest before training.
 python bench/expert_profiles/generate.py --flyx build/bin/flyx \
   --model /models/Inkling-2-Mini-NVFP4.gguf \
   --drafter /models/dspark-Inkling-2-Mini-Q8_0.gguf \
-  --output backends/cuda/runtime/offload/default_expert_scores.inc
+  --output models/inkling2/default_expert_scores.inc
 ```
 
 Each request generates 128 greedy tokens with DSpark width 3 in a fresh session.

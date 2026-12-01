@@ -30,8 +30,9 @@
 extern "C" {
 #endif
 
-/* ABI 65: optional flyx_backend_api::link_rate (pinned host-to-device staging transfer rate in bytes/ms). */
-#define FLYX_BACKEND_ABI_VERSION 65u
+/* ABI 65: optional flyx_backend_api::link_rate (pinned host-to-device staging transfer rate in bytes/ms).
+ * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned). */
+#define FLYX_BACKEND_ABI_VERSION 66u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -781,6 +782,11 @@ typedef struct {
   int32_t sconv, sconv_offset;         /* FLYX_STATE_SHORTCONV index and channel offset */
   int32_t body_only, separate_gate_up, gate, up;
   int32_t has_shared, shared_inter, shared_gate, shared_up, shared_down, shared_router;
+  /* ABI 66: optional routing count prior per expert, [n_experts] non-negative counts
+   * (0-65535, lossless integer routing counts from a model-provided reference corpus;
+   * NULL = none).  Used only as an initial placement hint for expert offloading; never
+   * affects math.  Model-owned until close (matching flyx_ple_block::multipliers). */
+  const uint16_t* expert_prior;
 } flyx_moe_block;
 
 /* One layer of a DSpark parallel block drafter (ABI 45): per-layer context tap mix + K/V projection,

@@ -77,10 +77,10 @@ class ExpertAddressSpace {
 public:
   void* allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot);
   // views: router, router bias, gate|up (or gate) and down; up >= 0: the layer's separately stored up (block.up) and
-  // its view.
+  // its view; expert_prior: optional model-supplied routing count prior [block.n_experts] (NULL = none).
   void attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
               const std::array<const flyx_tensor_view*, 4>& views, int up = -1,
-              const flyx_tensor_view* up_view = nullptr);
+              const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr);
   void load_profile();
   void request_boundary(bool begin, cudaStream_t stream);
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
@@ -154,7 +154,7 @@ private:
     int* slots = nullptr;
     std::vector<uint32_t> decode, recorded;
     std::vector<uint64_t> heat, unsaved;  // lifetime decode counts and the increments awaiting a cache merge
-    std::span<const uint16_t> prior;
+    std::vector<uint16_t> prior;
     size_t desired = 0;
     std::atomic<bool> gather{false};
     int top_k = 0, visits = 0;  // visits: the program's to the layer (a repeated layer counts each route of each)

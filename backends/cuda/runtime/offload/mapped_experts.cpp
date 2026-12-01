@@ -197,7 +197,7 @@ void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes,
 
 void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
                                 const std::array<const flyx_tensor_view*, 4>& views, int up,
-                                const flyx_tensor_view* up_view) {
+                                const flyx_tensor_view* up_view, const uint16_t* expert_prior) {
   verbose_ = model->verbose != 0;
   const size_t n = block.n_experts;
   if (up >= 0 && !ups_.emplace(gate, up).second && ups_.at(gate) != up)
@@ -208,11 +208,13 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     profiles_enabled_ = model->opt.expert_adapt && model->opt.expert_profile != "0";
     if (profiles_enabled_) {
       profile_ = expert_profile_folder(model->opt.expert_profile);
-      const uint64_t router = fingerprint_tensor(fingerprint_tensor(kFingerprintSeed, views[0], true), views[1], true);
-      h.prior = default_expert_scores(router, n);
-      if (verbose_ && model->opt.profile)
+      if (expert_prior && std::any_of(expert_prior, expert_prior + n, [](uint16_t v) { return v != 0; }))
+        h.prior.assign(expert_prior, expert_prior + n);
+      if (verbose_ && model->opt.profile) {
+        const uint64_t router = fingerprint_tensor(fingerprint_tensor(kFingerprintSeed, views[0], true), views[1], true);
         std::fprintf(stderr, "flyx-cuda: expert router %d %d %016llx\n", gate, down,
                      static_cast<unsigned long long>(router));
+      }
     }
     if (!profile_.empty()) {
       for (size_t i = 0; i < views.size(); ++i)

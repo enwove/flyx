@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -402,6 +403,94 @@ void hybrid_share_accounting() {
   }
   require(pinned_on == pinned_off + kHybridSlots && host_on == host_off + kHybridSlots,
           "start_hybrid accounts the kHybridSlots share table in pinned_bytes and host_bytes");
+}
+
+// flyx_moe_block::expert_prior (ABI 66): the backend reads a model-supplied per-expert routing count prior generically
+// for any n_experts (here 32, not 128), places higher-scoring experts on device pages at load, and ignores the prior
+// when expert_profile=0.
+void generic_expert_prior() {
+  if (!vmm_supported() || !expert_pages_supported() || vmm_granularity() > (4u << 20)) {
+    std::printf("  skip generic_expert_prior: the driver maps no expert pages at <= 4 MiB granularity\n");
+    return;
+  }
+  constexpr int H = 256, I = 512, E = 32, V = 64;
+  const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+  const std::vector<float> norm_w(H, 1.f);
+  const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+  const std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
+  const std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+  std::array<uint16_t, E> prior{};
+  for (int e = 0; e < E; ++e) prior[size_t(e)] = e < E / 2 ? 1 : 1000;
+
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gu{"gate_up", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
+  flyx_tensor_view tv_down{"down", FLYX_DT_BF16, 3, {E, H, I}, down_w.data(), down_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_down}, {&tv_head}};
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 4;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = 3;
+  mb.down = 4;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  mb.expert_prior = prior.data();
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 6;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-generic-prior";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  auto check_residency = [&](const std::string& opt_str, bool want_upper_half_hot, const char* msg) {
+    flyx_open_options opts{};
+    opts.options = opt_str.c_str();
+    opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, msg);
+    const auto& f = std::get<MoeBlock>(m->blocks[1]);
+    require(f.mapped != nullptr && f.route_slots != nullptr && f.mapped->resident != nullptr, msg);
+    std::vector<int> slots(E);
+    std::vector<uint8_t> resident(E);
+    CK(cudaMemcpy(slots.data(), f.route_slots, E * sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(resident.data(), f.mapped->resident, E * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+    api->close(m);
+    for (int e = 0; e < E; ++e) {
+      const bool hot = resident[size_t(slots[size_t(e)])] != 0;
+      const bool expect = want_upper_half_hot ? (e >= E / 2) : (e < E / 2);
+      require(hot == expect, msg);
+    }
+  };
+  check_residency("head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string(), true,
+                  "generic 32-expert prior places higher-scoring experts on device pages at load");
+  check_residency("head_cert=0,blocks=bf16,expert_profile=0", false,
+                  "expert_profile=0 ignores model-supplied expert_prior");
+  std::filesystem::remove_all(tmp_dir, ec);
 }
 
 // A page move the driver refuses part way (WDDM does, now and then): each remap of exchange_expert_backing,
@@ -2061,6 +2150,7 @@ int main(int argc, char** argv) {
     pieces_and_alias();
     arena_packing();
     hybrid_share_accounting();
+    generic_expert_prior();
     page_move_faults();
     refused_page_moves();
     quantized_bytes(DraftQuant::kQ8);

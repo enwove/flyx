@@ -36,6 +36,7 @@
 #include "core/os/os.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
+#include "models/inkling2/inkling2.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
@@ -2517,6 +2518,34 @@ int main(int argc, char** argv) {
     // Use more query heads than the target (8 > 4) so wide-block DFlash2 rounds (B=16) guard attention partial sizing.
     write_tiny_dflash2_gguf(dflash2_q8, spec, true, /*padded_codebook=*/false, 6006, 32, spec.nh * 2);
     write_tiny_dflash2_dir(dflash2_dir, spec, 7007);
+
+    // Model-owned Inkling-2-Mini routing prior table (moved out of backends/cuda/ in ABI 66).
+    {
+      constexpr uint64_t known_router = 0x8ea2955866f6a8f5ull;
+      const auto prior = models::inkling2::default_expert_scores(known_router, 128);
+      check(prior.size() == 128 && std::any_of(prior.begin(), prior.end(), [](uint16_t n) { return n > 0; }),
+            "Inkling-2-Mini router has trained routing count prior in models/inkling2/");
+      check(models::inkling2::default_expert_scores(known_router + 1, 128).empty() &&
+                models::inkling2::default_expert_scores(known_router, 64).empty(),
+            "unrecognized router or expert count returns empty prior");
+      ModelFile mf;
+      std::string err;
+      check(mf.open(bf16_gguf.string(), &err), "open tiny inkling2 ModelFile: " + err);
+      interfaces::ModelOptions mo;
+      auto mod = models::inkling2::open(mf, mo, &err);
+      check(mod != nullptr, "open tiny inkling2 model: " + err);
+      if (mod) {
+        int moe_blocks = 0;
+        bool all_null = true;
+        const auto& desc = mod->desc();
+        for (int i = 0; i < desc.n_blocks; ++i)
+          if (desc.blocks[i].kind == FLYX_BLOCK_MOE) {
+            ++moe_blocks;
+            if (desc.blocks[i].moe.expert_prior != nullptr) all_null = false;
+          }
+        check(moe_blocks > 0 && all_null, "synthetic tiny Inkling-2 leaves flyx_moe_block::expert_prior NULL");
+      }
+    }
 
     for (bool drafter : {false, true}) {
       const auto bad = dir / (drafter ? "dspark_excess_heads.gguf" : "inkling_excess_heads.gguf");
