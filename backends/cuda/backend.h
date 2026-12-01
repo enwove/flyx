@@ -106,8 +106,8 @@ inline void destroy_side(SideStream& s) {
 //                         it its rank divides into), not lora_lanes' choice; other bits
 //   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (one-lane ranks)
 //   attention=split|head  prefill attention in float32 / no KV-head grouping (and no FP8 K/V)
-//   index_prec=fp32|fp16|fp8  QSA materialized group-key precision (default: fp32 exact; fp16: half memory; fp8: e4m3
-//                         with per-group float32 scale, ~1/4 memory)
+//   index_prec=fp32|fp16|fp8  QSA materialized group-key precision (default: fp8 e4m3 with per-group float32 scale,
+//                         ~1/4 memory; fp16: half memory; fp32: exact)
 //   gemm=rows             every GEMM on the CUDA-core row path
 //   pdl=0|1 programmatic dependent launch off / on (default: the GPU's table)
 //   head_cert=0 greedy choices read the whole head, not the certified head (a softcapped head is never certified)

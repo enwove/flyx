@@ -167,7 +167,8 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     EngineOptions opt;
     opt.backend = backend;
     if (backend == "cuda")
-      opt.backend_options = std::string(fused ? "head_cert=0" : "head_cert=0,fusion=0") + extra;
+      opt.backend_options =
+          std::string(fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0") + extra;
     opt.prefill_chunk = 32;
     opt.max_ctx = 128;
     opt.ple_placement = tier;
@@ -547,7 +548,7 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
         auto opt15 = base_opts(backend, fused);
         opt15.drafter = "mtp";
         opt15.drafter_files = {mfile};
-        if (backend == "cuda") opt15.backend_options += ",draft_weights=exact";
+        if (backend == "cuda") opt15.backend_options += ",draft_weights=exact,index_prec=fp32";
         opt15.lookup = false;
         opt15.lookup_given = true;
         opt15.adaptive = false;
@@ -1273,7 +1274,28 @@ void test_qsa_host(const std::string& dir, bool fused) {
   const auto greedy = make_text_req(prompt, 360, false), sampled = make_text_req(prompt, 360, true);
   Engine full;
   load_or_throw(full, moe, opts(",qsa_host=0"), "qwen4_moe, full residency");
+  {
+    const auto* api = full.api();
+    const auto& desc = full.model().desc();
+    auto est_prec = [&](const char* opt_str) {
+      flyx_open_options oo{};
+      oo.max_ctx = 512;
+      oo.options = opt_str;
+      flyx_load_estimate est{};
+      require(api->estimate_load(&desc, &oo, 0, 0, &est) == 0, api->last_error());
+      return est.target_kv_bytes_per_position;
+    };
+    const uint64_t def_b = est_prec(""), fp8_b = est_prec("index_prec=fp8"), fp32_b = est_prec("index_prec=fp32");
+    check(def_b == fp8_b && def_b < fp32_b,
+          "default QSA group-key precision is fp8 (estimate " + std::to_string(def_b) + " B/pos == fp8 " +
+              std::to_string(fp8_b) + " < fp32 " + std::to_string(fp32_b) + ")");
+  }
   const auto want = fresh_generate(full, greedy), want_sampled = fresh_generate(full, sampled);
+  {
+    Engine fp8_full;
+    load_or_throw(fp8_full, moe, opts(",qsa_host=0,index_prec=fp8"), "qwen4_moe, index_prec=fp8");
+    check(fresh_generate(fp8_full, greedy) == want, "default index_prec matches explicit index_prec=fp8 tokens");
+  }
   const std::string small = ",qsa_host=1,qsa_window=4";
   for (const std::string& host : {small, std::string(",qsa_host=1"), small + ",qsa_protect=3", small + ",qsa_slots=40"}) {
     Engine e;
