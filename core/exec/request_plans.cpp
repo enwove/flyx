@@ -489,20 +489,37 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     undone = true;
     const std::string refused = err;
     if (moved_to != before_experts || cost.pages) {
+      // The split it left, else fewer experts, until a change lands whole with the weights within their bytes (a
+      // backend whose way back leaves more on the device).  A change short of room part way leaves its pages at no
+      // split a count names: the next count down gives back what it took.  The split recorded is the last one that
+      // landed; none landing, the pages' split is unknown and plans stop.
       flyx_residency_cost back{};
-      set_residency(before_experts, &back);
-      moved_to = before_experts;
-      flyx_memory_info m{};
-      api_->memory(bm_, &m);
-      // A backend whose way back leaves more on the device: fewer experts until the weights are within their bytes.
-      for (int e = before_experts - 1; m.weights > weights_before && e >= 0; --e) {
-        if (set_residency(e, &back) != 0) break;
-        moved_to = e;
+      int landed = moved_to;
+      bool known = true;
+      for (int e = before_experts; e >= 0; --e) {
+        const int rc = set_residency(e, &back);
+        if (rc > 0) {  // refused, nothing moved
+          if (rc == 2) plans_off("the backend's residency stopped moving");
+          break;
+        }
+        if (rc < 0) {
+          known = false;
+          log::warn("flyx: a request plan's way back to %d experts a layer stopped part way: %s", e,
+                    api_->last_error() ? api_->last_error() : "failed");
+          continue;
+        }
+        landed = e;
+        known = true;
+        flyx_memory_info m{};
         api_->memory(bm_, &m);
+        if (m.weights <= weights_before) break;
       }
+      moved_to = landed;
       set_experts(moved_to);
-      residency_note += moved_to == before_experts ? "; the split undone"
-                                                   : "; the split undone to " + std::to_string(moved_to);
+      if (!known) plans_off("a residency change stopped part way: the pages' split is unknown");
+      residency_note += !known                       ? "; the way back stopped part way: per-request plans off"
+                        : moved_to == before_experts ? "; the split undone"
+                                                     : "; the split undone to " + std::to_string(moved_to);
     }
     std::string back_err;
     ok = s.attach(parked.plan, parked, next, &r, &back_err);

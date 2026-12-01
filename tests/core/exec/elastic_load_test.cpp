@@ -120,6 +120,9 @@ bool g_fault_under_reserve = false, g_faulted = false;
 // leaves on the device besides (a backend whose way back is not exact; a change down takes them off).
 int g_fail_seqs_on_move = 0, g_seq_failures = 0;
 uint64_t g_sticky_bytes = 0, g_weights_extra = 0;
+// Residency changes up that move half the way, then find the device short (FLYX_ERR_OOM, the pages moved standing),
+// the next this many.
+int g_partial_grows = 0;
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
 
 
@@ -419,6 +422,15 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   if (g_residency_refuse) return 1;
   const int now = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
   const int to = std::clamp(int(experts), 0, g_model_experts);
+  if (g_partial_grows > 0 && to > now) {
+    --g_partial_grows;
+    const int part = now + (to - now) / 2;
+    out->bytes = uint64_t(part - now) * g_expert_bytes;
+    out->pages = uint32_t(out->bytes >> 21);
+    g_used_experts = uint32_t(part + 1);
+    g_err = "set_expert_residency: no room for the next expert page (the test's)";
+    return FLYX_ERR_OOM;
+  }
   out->bytes = uint64_t(std::abs(to - now)) * g_expert_bytes;
   out->pages = uint32_t(out->bytes >> 21);
   out->ms = 1;
@@ -533,6 +545,7 @@ void reset_hooks() {
   g_prefill_rc = 0;
   g_fail_seqs_on_move = g_seq_failures = 0;
   g_sticky_bytes = g_weights_extra = 0;
+  g_partial_grows = 0;
   g_pass_rows.clear();
 }
 
@@ -855,6 +868,38 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(go.device_positions) + " positions refused, " + std::to_string(next.experts) + " and " +
               std::to_string(next.device_positions) + " now), another placement at its split not refused (" +
               uc.why + ")");
+  }
+  {  // A move down whose session finds no room, its way back up stopping part way (the device short): the split
+     // recorded is the one the pages landed at whole (the next count down), not the one the way back went for.
+    setup();
+    Engine w;
+    if (!w.load(model, options(""), &err)) {
+      check(false, "request plans: the way back: load: " + err);
+      return;
+    }
+    Session ws(&w);
+    if (!ws.init(&err)) {
+      check(false, "request plans: the way back: session: " + err);
+      return;
+    }
+    Engine::PlanQuery sq;
+    sq.prompt = 24;
+    sq.expected_length = 32;
+    Engine::PlanEstimate fewer = w.plan_estimate(sq, ws.plan());
+    const int at = w.plan_facts(ws.plan()).experts;
+    fewer.experts = at - 1;
+    fewer.request_ms = 1e300;
+    g_fail_seqs_on_move = 1;
+    g_partial_grows = 1;
+    Engine::PlanChange wc;
+    w.plan_move(ws, fewer, {}, "test: the way back short", &wc);
+    g_partial_grows = 0;
+    g_seq_failures = 0;
+    const int recorded = w.plan_facts(ws.plan()).experts;
+    check(at > 0 && ws.seq() && recorded == int(g_used_experts) - 1 && recorded == at - 1 &&
+              wc.why.find("undone to " + std::to_string(at - 1)) != std::string::npos,
+          "the way back stopped part way: the split recorded is where the pages are (" + std::to_string(recorded) +
+              " experts recorded, " + std::to_string(int(g_used_experts) - 1) + " on the device; " + wc.why + ")");
   }
   {  // the options that give the placement keep it
     setup();
