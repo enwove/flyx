@@ -89,10 +89,8 @@ __global__ void k_vision_residual_add(float* x, const float* y, const float* sca
 
 __device__ __forceinline__ float eval_vact(float v, int act) {
   switch (act) {
-    case FLYX_VACT_GELU_TANH: {
-      constexpr float kSqrt2OverPi = 0.7978845608028654f;
-      return 0.5f * v * (1.f + tanhf(kSqrt2OverPi * (v + 0.044715f * v * v * v)));
-    }
+    case FLYX_VACT_GELU_TANH:
+      return gelu_tanh(v);
     case FLYX_VACT_GELU: {
       constexpr float kInvSqrt2 = 0.7071067811865475f;
       return 0.5f * v * (1.f + erff(v * kInvSqrt2));

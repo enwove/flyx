@@ -24,7 +24,7 @@ add_custom_target(flyx_gemm_tables DEPENDS ${FLYX_GEMM_TABLES})
 # block weights compile as one unit per group of block types (gemm_blocks_<group>.cu, side by side: as one they
 # took 100 s of a build's 99) and one for their staging and API (gemm_blocks.cu); so do their rounds in 8 bits
 # (gemm_blocks_round_<group>.cu: every configuration the variants compile, for every type, alone and before a run in
-# Q8_0; gemm_blocks_round.cu), and the dp4a kernel's SwiGLU variant for every type (gemm_blocks_round_glu.cu).
+# Q8_0; gemm_blocks_round.cu), and the dp4a kernel's GLU variant for every type (gemm_blocks_round_glu.cu).
 # Non-FP8 heavy kernel units (GGML block GEMMs, strata attention, GDN): they use no sm_86-only instructions, so when
 # sm_80 is built its cubin runs on sm_86 via CUDA minor-version binary compatibility.  sm_89 keeps its own: the
 # prefill GEMM in 8 bits converts its sums exactly from zero there (kMagic's note), 5% faster prefill on an L4 and an
@@ -46,11 +46,11 @@ set(FLYX_CUDA_TABLE_SOURCES
 set(FLYX_CUDA_KERNEL_SOURCES
     kernels/common/launch.cu
     kernels/gemm.cu kernels/gemm_decode.cu kernels/gemm_prefill.cu
-    kernels/gemm_blocks.cu kernels/gemm_blocks_round.cu kernels/gemm_blocks_tables.cu
+    kernels/gemm_blocks.cu kernels/gemm_blocks_round.cu kernels/gemm_blocks_tables.cu kernels/gemm_q8_0_pass.cu
     kernels/attention.cu kernels/attention_flash.cu kernels/attention_rows.cu kernels/strata_probe.cu kernels/tree.cu
     kernels/gdn_chunk.cu kernels/rows.cu kernels/sampling.cu kernels/draft.cu kernels/draft_head.cu kernels/eagle4.cu
     kernels/dv.cu kernels/head_cert.cu kernels/stop_decide.cu kernels/vision.cu kernels/inkling2.cu kernels/hyper_connection.cu kernels/indexed_attention.cu kernels/ple.cu
-    kernels/moe.cu kernels/dspark.cu kernels/dspine.cu)
+    kernels/moe.cu kernels/moe_mxfp4_bf16.cu kernels/moe_mxfp4_q8.cu kernels/dspark.cu kernels/dspine.cu)
 
 # The device code's flags: line tables unless left out, the fatbinary's compression (top-level CMakeLists.txt).
 set(FLYX_CUDA_DEVICE_FLAGS "")
@@ -108,11 +108,11 @@ target_link_libraries(flyx_cuda_kernels PUBLIC flyx_cuda_compat_kernels)
 set(flyx_arch_numbers ${FLYX_CUDA_ARCHS})
 list(TRANSFORM flyx_arch_numbers REPLACE "-(real|virtual)$" "")
 if("120" IN_LIST flyx_arch_numbers)
-  add_library(flyx_cuda_sm120a STATIC kernels/gemm_w4a4.cu)
+  add_library(flyx_cuda_sm120a STATIC kernels/gemm_w4a4.cu kernels/moe_mxfp4_mxfp8.cu)
   flyx_configure_cuda_lib(flyx_cuda_sm120a "120a-real")
   target_link_libraries(flyx_cuda_kernels PUBLIC flyx_cuda_sm120a)
 else()
-  target_sources(flyx_cuda_kernels PRIVATE kernels/gemm_w4a4_none.cu)
+  target_sources(flyx_cuda_kernels PRIVATE kernels/gemm_w4a4_none.cu kernels/moe_mxfp4_mxfp8_none.cu)
 endif()
 
 set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp

@@ -8,10 +8,15 @@
 //   cuda_bench gdn [27b]   a GDN layer between its projections: four kernels or one (the 4B's, or the 27B's)
 //   cuda_bench decode      the NVFP4 decode GEMMs in graphs, against a read of their bytes
 //   cuda_bench tc          the prefill GEMM's configurations by shape and rows
+//   cuda_bench tcg [ROWS...]  the same on Gemma 4's dense shapes at a short prompt's rows (24..256 by default), us
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
+//   cuda_bench place KMAX [w12:|unlisted:]NxK...  the 1..16-row GEMMs at 8 placements of a scratch for 16 rows of
+//                          KMAX values, in graphs: bf16 in the table's configuration (unlisted: as a shape no table
+//                          lists) with the driver's carveout and with skinny_l1, the table's marked; a W12 head in
+//                          every configuration compiled
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
 //   cuda_bench host_read the GPU reading pinned host memory in place, mapped and write-combined
 //   cuda_bench w4a4        NVFP4 prefill GEMMs: bf16 activations against NVFP4 ones (W4A4, sm_120a)
@@ -24,6 +29,14 @@
 //   cuda_bench rounds [T]  rounds of 1, 2, 4 and 8 rows in 8 bits on dp4a on those layers: every compiled
 //                          configuration (columns a warp, groups ahead; the numbers behind blocks_round)
 //   cuda_bench moe         Inkling-2-Mini's fused gate|up and weighted down projections, per dp4a variant and rows
+//   cuda_bench moe_pass MODE [E [N ...]]  gpt-oss's expert GEMMs in a prefill pass (MXFP4 experts, MODE mxfp8, bf16
+//                          or q8 inputs) on every tile of the pass kernels, N rows an expert (behind
+//                          moe_mxfp4_mxfp8_pass_rows, moe_mxfp4_bf16_pass_plan and moe_mxfp4_q8_pass_rows)
+//   cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  a prefill pass's router and its routing: moe_route_pass,
+//                          its fusion=0 launches and the bf16 GEMM with moe_route (behind moe_route_pass's shapes)
+//   cuda_bench moe_prefill [gptoss|q8_0|mxfp4|bf16] [ROWS...]  experts in prefill passes of many rows, each model's
+//                          activation fused: Gemma 4 26B-A4B's (Q4_K/Q5_1, Q8_0, MXFP4, BF16), gpt-oss-20b's
+//                          (MXFP4); MXFP4 on the gpt-oss pass kernels (moe_mxfp4_q8_pass)
 //   cuda_bench round T LAYER ROWS [KERNEL [CFG]]  one round on one layer, 43 launches (for a profiler)
 //   cuda_bench pass T LAYER ROWS  one prefill pass's GEMM (inputs in 8 bits) on one layer (for a profiler)
 //   cuda_bench stack ROWS K T:N [T:N ...]  a stack of projections of one input, one launch per run of a block type,
@@ -38,11 +51,22 @@
 //   cuda_bench mt [ROWS]   bf16 GEMMs of 17..64 rows on MiniCPM5-1B's layers, DV's adapters and head: the prefill
 //                          kernel, the 1..16-row kernel a tile of 16 rows at a time, and every k_gemm_skinny_mt
 //                          configuration (bf16_mt), us and GB/s of weights
+//   cuda_bench planes N K ROWS K_MAX [PAGES [KIB,...]]  the 1..16-row bf16 GEMM (this GPU's table's configuration)
+//                          on the planes a producer leaves it from the start of each of PAGES 2 MiB pages (8),
+//                          plane_gap(K) apart (a session's round set: lay_out) and each spacing listed apart (KiB),
+//                          against planes 16 rows of K_MAX values apart from random 256-byte offsets of the pages
+//   cuda_bench planes4 N K ROWS K_MAX [PAGES [KIB,...]]  the same for the NVFP4 GEMM, which reads the high plane
+//                          alone: that plane where an NVFP4 stack's round set has it (lay_out: the GPU's table's
+//                          nvfp4_planes_kib into a page) and at each offset listed from each page's start
 //
 // Weights rotate through enough copies to exceed the L2 cache, as in a real
 // forward pass where every weight is read once per round.  Kernels launch as
-// programmatic dependents where the GPU's table says so (FLYX_BENCH_PDL=0|1
-// otherwise), as the engine launches them.
+// the engine launches them: as programmatic dependents where the GPU's table
+// says so (FLYX_BENCH_PDL=0|1 otherwise), the 1..16-row bf16 GEMM with the
+// carveout its rule in the table gives it, in an explicit configuration the
+// table's default (FLYX_BENCH_SKINNY_L1=0|1: every one the driver's / the least
+// that keeps its occupancy); the configurations are the GPU's table's, or
+// FLYX_BENCH_TUNING's (a table's name: the option tuning=NAME).
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -51,6 +75,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
+#include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -254,7 +281,8 @@ void bench_moe_projection(int dtype, bool down) {
         if (down)
           moe_down(x, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch, nvfp4 ? act : nullptr);
         else
-          moe_gate_up(x, K, W, eidx, rows, top, I, K, 6.f, 8.f, true, nullptr, I, &sc, launch, true, act);
+          moe_gate_up(x, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, nullptr, I, &sc, launch,
+                      true, act);
       }
       CK(cudaStreamEndCapture(st, &graph));
       CK(cudaGraphInstantiate(&exec, graph, 0));
@@ -286,6 +314,386 @@ void bench_moe() {
   for (int dtype : kMoeDp4aTypes) bench_moe_projection(dtype, false);
   bench_moe_projection(FLYX_DT_GGML_NVFP4, true);
   bench_moe_projection(FLYX_DT_GGML_Q4_K, true);
+}
+
+// MXFP4 experts' exponents as the loader keeps them for the passes: a byte a block on rows of `pitch` (e8), and the
+// bf16 scales 2^(e - 128) (scales); either null.  e in 118..123: scales 2^-10 to 2^-5.
+__global__ void k_fill_mxfp4_exps(uint8_t* e8, int pitch, uint16_t* scales, size_t rows, int units, uint32_t seed) {
+  const size_t n = rows * units;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const uint32_t e = 118u + weight_hash(i, seed) % 6u;
+    if (e8) e8[(i / units) * pitch + i % units] = uint8_t(e);
+    if (scales) scales[i] = uint16_t((e - 1u) << 7);
+  }
+}
+
+// gpt-oss's expert GEMMs in a prefill pass on every tile of a mode's pass kernels, the numbers behind
+// moe_mxfp4_mxfp8_pass_rows, moe_mxfp4_bf16_pass_plan and moe_mxfp4_q8_pass_rows:
+//   cuda_bench moe_pass MODE [E [N ...]]
+// MODE mxfp8, bf16 or q8 (--activations); E experts (32: gpt-oss-20b's, 128: gpt-oss-120b's) of H = I = 2880 in the
+// planes the loader makes for MODE; N rows an expert on average (N E / 4 rows, each routed to 4 experts drawn at random,
+// the same draws every run).  The rows staged as moe_gate_up stages them, the tasks a tile each as moe_gate_up groups
+// them (bf16: also in the plan's classes, a launch a class); then per tile the gate|up pass writing the down pass's
+// inputs (moe_gate_up's act8 / act_bf16) and the down pass, in turn, 10 times after 3: us a call of each and their sum,
+// * the tasks the rule picks.
+void bench_moe_pass(int argc, char** argv) {
+  const std::string mode = argc > 2 ? argv[2] : "";
+  const int E = argc > 3 ? std::atoi(argv[3]) : 32;
+  std::vector<int> per;
+  for (int i = 4; i < argc; ++i) per.push_back(std::atoi(argv[i]));
+  if (per.empty()) per = {16, 20, 24, 32, 64, 72, 80, 96, 128, 192, 256};
+  constexpr int top_k = 4, H = 2880, I = 2880;
+  const bool mx = mode == "mxfp8", b16 = mode == "bf16", q8 = mode == "q8";
+  const int most = *std::max_element(per.begin(), per.end());
+  bool rows_ok = size_t(most) * E / top_k <= 16384;  // a prefill pass's rows (kMaxPrefillRows), more than 16
+  for (int n : per) rows_ok = rows_ok && n * E % top_k == 0 && n * E / top_k > FLYX_MAX_ROWS;
+  if ((!mx && !b16 && !q8) || E < top_k || E > 256 || !rows_ok) {
+    std::printf("usage: cuda_bench moe_pass mxfp8|bf16|q8 [E [ROWS_AN_EXPERT ...]]  (E 4..256; N E / 4 rows: "
+                "17..16384)\n");
+    std::exit(2);
+  }
+  if (mx && !moe_mxfp4_mxfp8_supported()) {
+    std::printf("MXFP8 inputs need sm_120's block-scaled tensor cores\n");
+    std::exit(2);
+  }
+  header();
+  blocks_init();
+  std::vector<void*> mem;
+  auto alloc = [&](size_t bytes) {
+    void* p = nullptr;
+    CK(cudaMalloc(&p, bytes));
+    CK(cudaMemset(p, 0, bytes));
+    mem.push_back(p);
+    return p;
+  };
+  // the experts: random codes, their exponents in the planes MODE reads (mxfp8: E8M0 alone; bf16, q8: the scales)
+  auto experts = [&](int N, int K, uint32_t seed) {
+    const size_t rows = size_t(E) * N, units = size_t(K / 32), pitch = size_t(mxfp4_e8_pitch(K));
+    ExpertMat W{};
+    W.n_experts = E;
+    W.N = N;
+    auto* data = static_cast<uint8_t*>(alloc(rows * units * 16));
+    k_fill<<<1024, 256>>>(data, rows * units * 16, seed, 0, 0);
+    auto* e8 = mx ? static_cast<uint8_t*>(alloc(rows * pitch)) : nullptr;
+    auto* scales = mx ? nullptr : static_cast<uint16_t*>(alloc(rows * units * 2));
+    k_fill_mxfp4_exps<<<1024, 256>>>(e8, int(pitch), scales, rows, int(units), seed + 1);
+    W.blk = BlockMat{data, scales, FLYX_DT_GGML_MXFP4, int(rows)};
+    W.blk.e8 = e8;
+    W.blk.mxfp8 = mx;
+    W.blk.bf16 = b16;
+    W.blk.q8 = q8;
+    return W;
+  };
+  const ExpertMat w_gu = experts(2 * I, H, 101u), w_dn = experts(H, I, 201u);
+  auto* bias = static_cast<float*>(alloc(size_t(E) * 2 * I * 4));
+  k_fill_f<<<64, 256>>>(bias, size_t(E) * 2 * I, 7u, -0.5f, 1.f);
+  const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, bias};
+  const int R_max = most * E / top_k, M_max = R_max * top_k;
+  MoeScratch sc{};
+  sc.pairs = static_cast<int*>(alloc(size_t(M_max) * 4));
+  sc.tasks = static_cast<MoeTask*>(alloc(size_t(moe_task_room(M_max, E, R_max)) * sizeof(MoeTask)));
+  sc.n_tasks = static_cast<int*>(alloc(kMoeTaskClasses * sizeof(int)));
+  sc.down_buf = static_cast<float*>(alloc(size_t(M_max) * 2 * I * 4));
+  sc.stage_elems = std::max(size_t(R_max) * H, size_t(M_max) * I);
+  const size_t q8_a = (sc.stage_elems + 255) / 256 * 256, q8_d = (sc.stage_elems / 32 * 4 + 255) / 256 * 256;
+  auto* stage = static_cast<uint8_t*>(alloc(std::max(sc.stage_elems * 2, q8_a + 2 * q8_d)));
+  sc.q8_a = reinterpret_cast<int8_t*>(stage);
+  sc.q8_d = reinterpret_cast<float*>(stage + q8_a);
+  sc.q8_s = reinterpret_cast<float*>(stage + q8_a + q8_d);
+  sc.bf16_a = reinterpret_cast<bf16*>(stage);
+  sc.chunk_rows = R_max;
+  sc.max_experts = E;
+  sc.max_top_k = top_k;
+  auto* x = static_cast<float*>(alloc(size_t(R_max) * H * 4));
+  k_fill_f<<<64, 256>>>(x, size_t(R_max) * H, 31u, -1.f, 2.f);
+  auto* staged = static_cast<uint8_t*>(alloc(size_t(M_max) * I * 2 + 64));  // the down pass's inputs
+  auto* eidx = static_cast<int*>(alloc(size_t(M_max) * 4));
+  const Launch L = BL(0);
+  const std::vector<int> tiles = mx ? std::vector<int>{16, 64, 128} : std::vector<int>{32, 64, 128};
+  std::printf("gpt-oss's experts, E %d, top-4, H = I = 2880, %s passes: us a call, 10 runs after 3\n"
+              "rows/expert   rows  tile   gate|up      down       sum\n", E, mode.c_str());
+  for (int n : per) {
+    const int R = n * E / top_k, M = R * top_k;
+    std::vector<int> route(static_cast<size_t>(M));
+    uint32_t h = 12345u + uint32_t(n);
+    for (int r = 0; r < R; ++r)
+      for (int k = 0; k < top_k; ++k) {  // 4 experts apart
+        int e = 0;
+        do {
+          h = h * 1664525u + 1013904223u;
+          e = int((h >> 8) % uint32_t(E));
+        } while (std::find(route.begin() + r * top_k, route.begin() + r * top_k + k, e) != route.begin() + r * top_k + k);
+        route[size_t(r) * top_k + k] = e;
+      }
+    CK(cudaMemcpy(eidx, route.data(), size_t(M) * 4, cudaMemcpyHostToDevice));
+    // the rows staged where the passes read them (and a pass as the engine runs it)
+    uint8_t* a8 = q8 || mx ? staged : nullptr;
+    bf16* a16 = b16 ? reinterpret_cast<bf16*>(staged) : nullptr;
+    moe_gate_up(x, H, w_gu, eidx, R, top_k, I, H, act, true, nullptr, I, &sc, L, false, a16, a8);
+    const int rule = mx ? moe_mxfp4_mxfp8_pass_rows(M, E) : q8 ? moe_mxfp4_q8_pass_rows(M, E, false) : 0;
+    std::vector<int> cnt(static_cast<size_t>(E), 0);
+    for (int e : route) ++cnt[size_t(e)];
+    // the plan's tasks as moe_gate_up groups them (ascending experts, an expert's pairs in row order), a class's
+    // launch at a time
+    auto run_plan = [&](const MoeTaskPlan& plan, const std::string& label, bool picked) {
+      std::vector<int> pairs;
+      std::vector<MoeTask> tasks(size_t(plan.off[plan.n - 1] + plan.cap[plan.n - 1]));
+      std::vector<int> n_tasks(static_cast<size_t>(plan.n), 0);
+      for (int e = 0; e < E; ++e) {
+        const int p0 = int(pairs.size());
+        for (int i = 0; i < M; ++i)
+          if (route[size_t(i)] == e) pairs.push_back(i);
+        const int c = int(pairs.size()) - p0;
+        int k = 0;
+        while (k + 1 < plan.n && c > plan.hi[k]) ++k;
+        for (int off = 0; off < c; off += plan.tok[k])
+          tasks[size_t(plan.off[k] + n_tasks[size_t(k)]++)] = MoeTask{e, p0 + off, std::min(plan.tok[k], c - off)};
+      }
+      CK(cudaMemcpy(sc.pairs, pairs.data(), pairs.size() * 4, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(sc.tasks, tasks.data(), tasks.size() * sizeof(MoeTask), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(sc.n_tasks, n_tasks.data(), n_tasks.size() * 4, cudaMemcpyHostToDevice));
+      auto gemms = [&](bool gu) {
+        for (int k = 0; k < plan.n; ++k) {
+          MoeScratch sk = sc;
+          sk.tasks = sc.tasks + plan.off[k];
+          sk.n_tasks = sc.n_tasks + k;
+          const int tok = plan.tok[k], mt = plan.cap[k];
+          if (gu && mx)
+            moe_mxfp4_mxfp8_pass(true, false, tok, reinterpret_cast<const uint8_t*>(sc.q8_a),
+                                 reinterpret_cast<const uint8_t*>(sc.q8_d), w_gu, I, I, H, sk, mt, top_k, act, nullptr,
+                                 I, L, staged, staged + size_t(M) * I);
+          else if (gu && q8)
+            moe_mxfp4_q8_pass(true, false, tok, sc.q8_a, sc.q8_d, w_gu, I, I, H, sk, mt, top_k, act, nullptr, I, L,
+                              reinterpret_cast<int8_t*>(staged), reinterpret_cast<float*>(staged + size_t(M) * I));
+          else if (gu)
+            moe_mxfp4_bf16_pass(true, false, tok, sc.bf16_a, w_gu, I, I, H, sk, mt, top_k, act, nullptr, I, L, a16);
+          else if (mx)
+            moe_mxfp4_mxfp8_pass(false, true, tok, staged, staged + size_t(M) * I, w_dn, H, H, I, sk, mt, top_k,
+                                 MoeAct{}, sc.down_buf, H, L);
+          else if (q8)
+            moe_mxfp4_q8_pass(false, true, tok, reinterpret_cast<const int8_t*>(staged),
+                              reinterpret_cast<const float*>(staged + size_t(M) * I), w_dn, H, H, I, sk, mt, top_k,
+                              MoeAct{}, sc.down_buf, H, L);
+          else moe_mxfp4_bf16_pass(false, true, tok, a16, w_dn, H, H, I, sk, mt, top_k, MoeAct{}, sc.down_buf, H, L);
+        }
+      };
+      constexpr int kWarm = 3, kRuns = 10;
+      cudaEvent_t ev[3 * kRuns];
+      for (cudaEvent_t& e : ev) CK(cudaEventCreate(&e));
+      for (int i = 0; i < kWarm + kRuns; ++i) {
+        const int t = i - kWarm;
+        if (t >= 0) CK(cudaEventRecord(ev[3 * t]));
+        gemms(true);
+        if (t >= 0) CK(cudaEventRecord(ev[3 * t + 1]));
+        gemms(false);
+        if (t >= 0) CK(cudaEventRecord(ev[3 * t + 2]));
+      }
+      CK(cudaDeviceSynchronize());
+      double gu = 0, dn = 0;
+      for (int t = 0; t < kRuns; ++t) {
+        float a = 0, b = 0;
+        CK(cudaEventElapsedTime(&a, ev[3 * t], ev[3 * t + 1]));
+        CK(cudaEventElapsedTime(&b, ev[3 * t + 1], ev[3 * t + 2]));
+        gu += a, dn += b;
+      }
+      for (cudaEvent_t& e : ev) CK(cudaEventDestroy(e));
+      gu *= 1e3 / kRuns, dn *= 1e3 / kRuns;
+      std::printf("%11d %6d %5s %9.1f %9.1f %9.1f%s\n", n, R, label.c_str(), gu, dn, gu + dn, picked ? " *" : "");
+    };
+    for (int tok : tiles) {
+      const int k_max = std::min(E, M);
+      run_plan(moe_task_plan(tok, k_max + (M - k_max) / tok), std::to_string(tok), tok == rule);
+    }
+    if (b16) {  // the experts in classes by their rows, each class's tasks of its own rows, a launch a class
+      const MoeTaskPlan plan = moe_mxfp4_bf16_pass_plan(M, E, R);
+      std::string label;
+      for (int k = 0; k < plan.n; ++k) label += (k ? "/" : "") + std::to_string(plan.tok[k]);
+      run_plan(plan, label, true);
+    }
+    std::fflush(stdout);
+  }
+  for (void* p : mem) CK(cudaFree(p));
+}
+
+// A prefill pass's router on exact weights and its routing, the numbers behind moe_route_pass's shapes:
+//   cuda_bench route E K TOP softmax|sigmoid [ROWS ...]
+// E experts over K, the TOP best (gpt-oss-120b: 128 2880 4 softmax, with a logit bias; Inkling-2-Mini: 128 2304 8
+// sigmoid, with a selection bias), the router's values bf16 values (read 16 bits a value, as both models' are), a
+// pass of ROWS rows: moe_route_pass, linear_f32_pass then moe_route (its fusion=0, the same experts and weights,
+// checked), and the bf16 GEMM then moe_route (a router moe_route_pass does not take), us a call, 20 runs after 3.
+void bench_route(int argc, char** argv) {
+  const int E = argc > 2 ? std::atoi(argv[2]) : 128, K = argc > 3 ? std::atoi(argv[3]) : 2880,
+            top = argc > 4 ? std::atoi(argv[4]) : 4;
+  const bool sigmoid = argc > 5 && std::string(argv[5]) == "sigmoid";
+  std::vector<int> rows_list;
+  for (int i = 6; i < argc; ++i) rows_list.push_back(std::atoi(argv[i]));
+  if (rows_list.empty()) rows_list = {17, 64, 256, 1023, 1024, 2048, 4096, 8192, 16384};
+  const int most = *std::max_element(rows_list.begin(), rows_list.end());
+  if (E < 1 || E > kMoeRouteMaxExperts || top < 1 || top > E || K < 8 || K % 8 || most > 16384) {
+    std::printf("usage: cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  (K %% 8 == 0, rows up to 16384)\n");
+    std::exit(2);
+  }
+  header();
+  std::vector<void*> mem;
+  auto alloc = [&](size_t bytes) {
+    void* p = nullptr;
+    CK(cudaMalloc(&p, bytes));
+    CK(cudaMemset(p, 0, bytes));
+    mem.push_back(p);
+    return p;
+  };
+  const size_t sbytes = scratch_bytes(most, K);
+  Scratch sc = scratch_in(alloc(sbytes), sbytes, most, K);
+  Launch L = BL(0);
+  L.scratch = &sc;
+  auto* x = static_cast<float*>(alloc(size_t(most) * K * 4));
+  k_fill_f<<<256, 256>>>(x, size_t(most) * K, 11u, -2.f, 4.f);
+  auto* w16 = static_cast<bf16*>(alloc(size_t(E) * K * 2));
+  k_fill_bf16<<<256, 256>>>(w16, size_t(E) * K, 12u, -0.1f, 0.2f);
+  auto* lb = static_cast<float*>(alloc(size_t(E) * 4));
+  k_fill_f<<<4, 256>>>(lb, size_t(E), 13u, -0.5f, 1.f);
+  const float* logit_bias = sigmoid ? nullptr : lb;  // gpt-oss: the router's bias; Inkling-2: a selection bias
+  const float* sel_bias = sigmoid ? lb : nullptr;
+  const RoundWeight rw{nullptr, w16};
+  auto* logits = static_cast<float*>(alloc(size_t(most) * E * 4));
+  auto* scratch = static_cast<float*>(alloc(size_t(most) * E * 4));  // moe_route_pass's
+  auto* i1 = static_cast<int*>(alloc(size_t(most) * top * 4));
+  auto* i2 = static_cast<int*>(alloc(size_t(most) * top * 4));
+  auto* w1 = static_cast<float*>(alloc(size_t(most) * top * 4));
+  auto* w2 = static_cast<float*>(alloc(size_t(most) * top * 4));
+  CK(cudaDeviceSynchronize());
+  std::printf("router of %d experts over %d, the %d best (%s), bf16 values: us a call\n"
+              "   rows  moe_route_pass  linear_f32_pass+moe_route  bf16 GEMM+moe_route  same\n",
+              E, K, top, sigmoid ? "sigmoid" : "softmax");
+  for (int R : rows_list) {
+    auto route = [&](int* idx, float* w) {
+      moe_route(logits, sel_bias, R, E, top, sigmoid, true, 1e-20f, 1.f, idx, w, L, logit_bias);
+    };
+    const bool takes = moe_route_pass_takes(x, K, rw, R, E, K, top, L);
+    const double fused = takes ? 1e3 * time_ms([&] {
+      moe_route_pass(x, K, rw, R, E, K, top, sel_bias, sigmoid, true, 1e-20f, 1.f, i2, w2, scratch, L, logit_bias);
+    }, 20) : 0.0;
+    const double apart = 1e3 * time_ms([&] {
+      linear_f32_pass(x, K, rw, E, K, logits, E, R, false, 0);
+      route(i1, w1);
+    }, 20);
+    bool same = false;
+    if (takes) {
+      std::vector<int> a(size_t(R) * top), b(a.size());
+      std::vector<float> c(a.size()), d(a.size());
+      CK(cudaMemcpy(a.data(), i1, a.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(b.data(), i2, b.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(c.data(), w1, c.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(d.data(), w2, d.size() * 4, cudaMemcpyDeviceToHost));
+      same = a == b && std::memcmp(c.data(), d.data(), c.size() * 4) == 0;
+    }
+    const double bf16_path = 1e3 * time_ms([&] {
+      gemm(x, K, w16, E, K, logits, E, R, false, L);
+      route(i1, w1);
+    }, 20);
+    std::printf("%7d  %14.1f  %25.1f  %19.1f  %s\n", R, fused, apart, bf16_path,
+                takes ? (same ? "yes" : "NO") : "-");
+    std::fflush(stdout);
+  }
+  for (void* p : mem) CK(cudaFree(p));
+}
+
+// Experts in prefill passes (`cuda_bench moe_prefill [gptoss|q8_0|mxfp4|bf16] [ROWS...]`, by default 256 1024 4096 rows):
+// Gemma 4 26B-A4B's (128 experts, 8 a row, H 2816, I 704; gate|up in Q4_K and down in Q5_1, the UD-Q4_K_M file's
+// types, or both in Q8_0, MXFP4 or BF16, its Q8_0, MXFP4_MOE and BF16 files') or gpt-oss-20b's (32 experts, 4 a
+// row, H = I = 2880, MXFP4); the rows' experts random, gate|up with the model's activation fused (Gemma 4's GELU
+// (tanh), gpt-oss's clamped SwiGLU); us a call (the rows' 8-bit staging and grouping included) and TOPS.  MXFP4
+// experts' passes take the gpt-oss pass kernels (moe_mxfp4_q8_pass), the other GGML types moe_blocks_q8's, BF16
+// experts moe_bf16_pass: the default (the GPU table's, moe_bf16_k64), then each configuration of kMoeBf16PassConfigs.
+void bench_moe_prefill(int argc, char** argv) {
+  header();
+  const std::string shape = argc > 2 && !std::isdigit(static_cast<unsigned char>(argv[2][0])) ? argv[2] : "";
+  const bool gptoss = shape == "gptoss";
+  const int H = gptoss ? 2880 : 2816, I = gptoss ? 2880 : 704, E = gptoss ? 32 : 128, top = gptoss ? 4 : 8;
+  const int one = shape == "q8_0" ? FLYX_DT_GGML_Q8_0 : shape == "mxfp4" || gptoss ? FLYX_DT_GGML_MXFP4 : 0;
+  const int gu_type = one ? one : FLYX_DT_GGML_Q4_K, dn_type = one ? one : FLYX_DT_GGML_Q5_1;
+  std::vector<int> list;
+  for (int i = shape.empty() ? 2 : 3; i < argc; ++i) list.push_back(std::atoi(argv[i]));
+  if (list.empty()) list = {256, 1024, 4096};
+  const int max_rows = *std::max_element(list.begin(), list.end()), max_pairs = max_rows * top;
+  MoeBenchBuffers mem;
+  const bool bf = shape == "bf16";
+  std::vector<BlockMat> gu, dn;
+  if (!bf) gu = block_copies(gu_type, E * 2 * I, H), dn = block_copies(dn_type, E * H, I);
+  float* rs = mem.alloc<float>(E);
+  k_fill_f<<<1, 256>>>(rs, E, 7u, 0.5f, 0.5f);
+  ExpertMat Wgu{}, Wdn{};
+  Wgu.n_experts = Wdn.n_experts = E;
+  Wgu.N = 2 * I;
+  Wdn.N = H;
+  Wgu.rs = Wdn.rs = rs;
+  if (bf) {
+    bf16* wg = mem.alloc<bf16>(size_t(E) * 2 * I * H);
+    bf16* wd = mem.alloc<bf16>(size_t(E) * H * I);
+    k_fill_bf16<<<1024, 256>>>(wg, size_t(E) * 2 * I * H, 41u, -0.05f, 0.1f);
+    k_fill_bf16<<<1024, 256>>>(wd, size_t(E) * H * I, 43u, -0.05f, 0.1f);
+    Wgu.w = wg;
+    Wdn.w = wd;
+  } else {
+    Wgu.blk = gu.front();
+    Wdn.blk = dn.front();
+    Wgu.blk.q8 = Wdn.blk.q8 = true;
+  }
+  MoeScratch sc{};
+  sc.chunk_rows = max_rows;
+  sc.max_experts = E;
+  sc.max_top_k = top;
+  sc.pairs = mem.alloc<int>(max_pairs);
+  sc.tasks = mem.alloc<MoeTask>(max_pairs);
+  sc.n_tasks = mem.alloc<int>(1);
+  sc.stage_elems = std::max(size_t(max_rows) * H, size_t(max_pairs) * I);
+  sc.q8_a = mem.alloc<int8_t>(sc.stage_elems);
+  sc.q8_d = mem.alloc<float>(sc.stage_elems / 32);
+  sc.q8_s = mem.alloc<float>(sc.stage_elems / 16);
+  sc.bf16_a = mem.alloc<bf16>(sc.stage_elems);  // (bf16 experts)
+  sc.down_buf = mem.alloc<float>(size_t(max_pairs) * std::max(H, 2 * I));
+  float* x = mem.alloc<float>(size_t(max_rows) * H);
+  k_fill_f<<<256, 256>>>(x, size_t(max_rows) * H, 31u, -1.f, 2.f);
+  float* act = mem.alloc<float>(size_t(max_pairs) * I);
+  float* y = mem.alloc<float>(size_t(max_rows) * H);
+  float* ew = mem.alloc<float>(max_pairs);
+  k_fill_f<<<64, 256>>>(ew, max_pairs, 23u, 0.1f, 0.05f);
+  int* eidx = mem.alloc<int>(max_pairs);
+  std::vector<int> routes(max_pairs);
+  std::mt19937 rng(5);
+  for (int r = 0; r < max_rows; ++r) {
+    std::vector<int> e(E);
+    for (int i = 0; i < E; ++i) e[i] = i;
+    for (int k = 0; k < top; ++k) {
+      std::swap(e[k], e[k + rng() % (E - k)]);
+      routes[size_t(r) * top + k] = e[k];
+    }
+  }
+  CK(cudaMemcpy(eidx, routes.data(), routes.size() * sizeof(int), cudaMemcpyHostToDevice));
+  const Launch launch{0, nullptr, &g_bench_opts};
+  std::printf("%s experts (E %d, top %d, H %d, I %d): gate|up %s fused, down %s\n"
+              "   rows   gate|up us  TOPS     down us  TOPS\n", gptoss ? "gpt-oss-20b" : "Gemma 4 26B-A4B", E, top, H, I,
+              bf ? "BF16" : block_type_name(gu_type), bf ? "BF16" : block_type_name(dn_type));
+  const MoeAct mact = gptoss ? MoeAct{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, nullptr}  // alpha, limit
+                             : MoeAct{FLYX_MOE_GELU_TANH, 0.f, 0.f, nullptr};
+  std::vector<int> configs = {-1};  // the default; bf16 experts: then every configuration of their GEMMs
+  if (bf) configs.insert(configs.end(), std::begin(kMoeBf16PassConfigs), std::end(kMoeBf16PassConfigs));
+  for (int rows : list)
+    for (const int c : configs) {
+      g_bench_opts.moe_tc = c;
+      const double pairs = double(rows) * top;
+      const double gu_ms = time_ms([&] {
+        moe_gate_up(x, H, Wgu, eidx, rows, top, I, H, mact, true, act, I, &sc, launch);
+      }, 10);
+      const double dn_ms = time_ms([&] { moe_down(act, I, Wdn, eidx, ew, rows, top, H, I, y, H, false, &sc, launch); },
+                                   10);
+      std::printf("  %5d %11.1f %5.1f %11.1f %5.1f", rows, gu_ms * 1e3, 2 * pairs * 2 * I * H / (gu_ms * 1e9),
+                  dn_ms * 1e3, 2 * pairs * H * I / (dn_ms * 1e9));
+      std::printf(c >= 0 ? "  (configuration %d)\n" : "\n", c);
+    }
+  g_bench_opts.moe_tc = -1;
+  free_copies(gu);
+  free_copies(dn);
 }
 
 // NVFP4 weights: bytes streamed are K/2 + K/16 (+4) per output column.
@@ -555,6 +963,41 @@ void bench_tc() {
     cudaFree(q);
     cudaFree(sc);
     cudaFree(rs);
+    cudaFree(x);
+    cudaFree(y);
+  }
+}
+
+// The prefill GEMM's configurations on Gemma 4's dense shapes at the row counts of short prompts
+// (`cuda_bench tcg [ROWS...]`): us a call and the weights' GB/s, bf16 weights; auto: the default's choice.
+void bench_tcg(int argc, char** argv) {
+  header();
+  const Shape shapes[] = {{"12B qkv", 8192, 3840},    {"12B o", 3840, 4096},     {"12B gate|up", 30720, 3840},
+                          {"12B down", 3840, 15360},  {"31B qkv", 16384, 5376},  {"31B o", 5376, 8192},
+                          {"31B gate|up", 43008, 5376}, {"31B down", 5376, 21504}, {"E4B qkv", 3072, 2560},
+                          {"E4B gate|up", 20480, 2560}, {"E4B down", 2560, 10240}, {"E2B gate|up", 12288, 1536},
+                          {"E2B down", 1536, 6144}};
+  std::vector<int> rows_list;
+  for (int i = 2; i < argc; ++i) rows_list.push_back(std::atoi(argv[i]));
+  if (rows_list.empty()) rows_list = {24, 48, 64, 96, 128, 160, 192, 256};
+  const int max_rows = *std::max_element(rows_list.begin(), rows_list.end());
+  std::printf("us a call (GB/s of weights): auto, then cfg 0..%d\n", kTcConfigs - 1);
+  for (const auto& s : shapes) {
+    Weights W(s, true);
+    float *x, *y;
+    CK(cudaMalloc(&x, size_t(max_rows) * s.K * 4));
+    k_fill_f<<<1024, 256>>>(x, size_t(max_rows) * s.K, 19u, -2.f, 4.f);
+    CK(cudaMalloc(&y, size_t(max_rows) * s.N * 4));
+    const double gb = double(s.N) * s.K * 2 / 1e9;
+    for (int rows : rows_list) {
+      std::printf("%-12s r%-4d", s.name, rows);
+      for (int c = -1; c < kTcConfigs; ++c) {
+        const double ms =
+            time_ms([&] { gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0), c); }, 20);
+        std::printf(" %s%7.1f(%4.0f)", c < 0 ? "auto" : "", ms * 1e3, gb / (ms / 1e3));
+      }
+      std::printf("\n");
+    }
     cudaFree(x);
     cudaFree(y);
   }
@@ -830,12 +1273,15 @@ void bench_fp4rows(int argc, char** argv) {
 // Decode attention (one row, Qwen3.5-4B: 16 query heads, 4 KV heads, head dim
 // 256, 32 key splits) over 8 layers' caches in a graph, by context length,
 // against a streaming read of the same K/V bytes.
-// cuda_bench attn [NH [SPLITS [CTX]]]: NH query heads over 4 KV heads of 256 (16: Qwen3.5-4B; 24: Qwen3.8-27B), SPLITS
-// the partials' slots (32; rounds run 64, kRoundSplits); CTX: only the short-context part, 1 row at that context (its
-// last launch is the one a profiler takes).
-void bench_attn(int nh, int splits, int only_ctx) {
+// cuda_bench attn [NH [SPLITS [CTX [NKV HD]]]]: NH query heads over NKV KV heads of HD (4 of 256 by default; 16:
+// Qwen3.5-4B, 24: Qwen3.8-27B; Gemma 4's global layers 32 4 512 (31B), 16 2 512 (26B-A4B), 8 1 512 (E2B)), SPLITS the
+// partials' slots (32; rounds run 64, kRoundSplits); CTX: only the short-context part, 1 row at that context (its last
+// launch is the one a profiler takes).  Long contexts (to 200K) on 2 layers' caches.
+void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
   header();
-  const int nkv = 4, hd = 256, layers = 8;
+  // FLYX_BENCH_ROWS_MMA=0: rounds' rows on the float32 kernels (head dim 512: the per-head one) at every length
+  if (const char* e = std::getenv("FLYX_BENCH_ROWS_MMA")) g_bench_opts.rows_mma = std::string(e) != "0";
+  const int layers = 8;
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
   unsigned* sink;
@@ -862,11 +1308,15 @@ void bench_attn(int nh, int splits, int only_ctx) {
     return ms * 1e3 / layers;
   };
   std::printf("decode attention, us per layer (graph of %d) | K/V MB | attention GB/s | read GB/s\n", layers);
-  for (int ctx : {1024, 4096, 8192, 16384, 32768}) {
+  for (int ctx : {1024, 4096, 8192, 16384, 32768, 65536, 131072, 200000}) {
     if (only_ctx) break;
     const size_t n = size_t(ctx) * nkv * hd;  // values per cache (binary16)
+    size_t free_b = 0, total_b = 0;
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    if (4 * n * 2 > free_b) break;  // two layers' K and V
+    const int ls = ctx > 32768 ? 2 : layers;
     std::vector<kv16*> K(layers), V(layers);
-    for (int i = 0; i < layers; ++i) {
+    for (int i = 0; i < ls; ++i) {
       CK(cudaMalloc(&K[i], n * 2));
       CK(cudaMemset(K[i], 0, n * 2));
       CK(cudaMalloc(&V[i], n * 2));
@@ -877,17 +1327,18 @@ void bench_attn(int nh, int splits, int only_ctx) {
     CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
     const double att = graph_us([&] {
       for (int i = 0; i < layers; ++i)
-        attention(q, K[i], V[i], nh, nkv, hd, 1, true, 0, 0.0625f, P, nullptr, 0, out, nh * hd, part, splits, BL(st), 0);
+        attention(q, K[i % ls], V[i % ls], nh, nkv, hd, 1, true, 0, 0.0625f, P, nullptr, 0, out, nh * hd, part, splits,
+                  BL(st), 0);
     });
     const double rd = graph_us([&] {
       for (int i = 0; i < layers; ++i) {
-        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(K[i]), n * 2 / 16, sink);
-        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(V[i]), n * 2 / 16, sink);
+        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(K[i % ls]), n * 2 / 16, sink);
+        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(V[i % ls]), n * 2 / 16, sink);
       }
     });
     const double mb = 2.0 * n * 2 / 1e6;
-    std::printf("  ctx %5d | %6.1f us | %6.1f | %5.0f | %5.0f\n", ctx, att, mb, mb * 1e3 / att, mb * 1e3 / rd);
-    for (int i = 0; i < layers; ++i) {
+    std::printf("  ctx %6d | %7.1f us | %7.1f | %5.0f | %5.0f\n", ctx, att, mb, mb * 1e3 / att, mb * 1e3 / rd);
+    for (int i = 0; i < ls; ++i) {
       cudaFree(K[i]);
       cudaFree(V[i]);
     }
@@ -907,7 +1358,7 @@ void bench_attn(int nh, int splits, int only_ctx) {
   float* part4;
   CK(cudaMalloc(&part4, attention_partial_floats(4, nh, hd, splits) * 4));
   std::printf("short contexts, cache from DRAM: us per layer, rows 1 | rows 4\n");
-  for (int ctx : {64, 128, 256, 512, 1024, 2048}) {
+  for (int ctx : {64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384}) {
     if (only_ctx) ctx = only_ctx;
     const size_t n = size_t(ctx) * nkv * hd;
     std::vector<kv16*> K(layers), V(layers);
@@ -1105,13 +1556,14 @@ void bench_mlp() {
 
 
 // Prefill attention of one long prompt in 1024-row passes (by default Qwen3.5-4B: 16 query heads over 4 KV heads,
-// head dim 256, the 5760-token prefill of the perf records; `cuda_bench flash NH NKV TOKENS CHUNK` another: the 27B
-// 24 4), random queries, keys and values, over a binary16 cache and an FP8 one (e4m3, a scale per position and
-// head: the default); ms per pass and in all.
+// head dim 256, the 5760-token prefill of the perf records; `cuda_bench flash NH NKV TOKENS CHUNK [HD]` another: the
+// 27B 24 4, Gemma 4 26B-A4B's global layers 16 2 200000 4096 512), random queries, keys and values, over a binary16
+// cache and an FP8 one (e4m3, a scale per position and head: the default; not at head dim 512); ms per pass and in all.
 void bench_flash(int argc, char** argv) {
   header();
-  const int nh = argc > 2 ? std::atoi(argv[2]) : 16, nkv = argc > 3 ? std::atoi(argv[3]) : 4, hd = 256;
+  const int nh = argc > 2 ? std::atoi(argv[2]) : 16, nkv = argc > 3 ? std::atoi(argv[3]) : 4;
   const int total = argc > 4 ? std::atoi(argv[4]) : 5760, chunk = argc > 5 ? std::atoi(argv[5]) : 1024;
+  const int hd = argc > 6 ? std::atoi(argv[6]) : 256, caches_n = hd > 256 ? 1 : 2;
   float *q, *out, *gate, *ks, *vs;
   kv16 *K, *V;
   uint8_t *K8, *V8;
@@ -1135,7 +1587,7 @@ void bench_flash(int argc, char** argv) {
   DevParams* P;
   CK(cudaMalloc(&P, sizeof(DevParams)));
   CK(cudaMemset(P, 0, sizeof(DevParams)));
-  const float scale = 1.f / 16.f;
+  const float scale = float(1.0 / std::sqrt(double(hd)));
   const KvRef caches[2] = {KvRef{K, V, nullptr, nullptr}, KvRef{K8, V8, ks, vs}};
   double sum[2] = {0, 0};
   std::printf("prefill attention, %d tokens in %d-row passes: ms per pass (TFLOPS), binary16 | FP8 cache\n", total,
@@ -1144,7 +1596,7 @@ void bench_flash(int argc, char** argv) {
     const int rows = std::min(chunk, total - p0);
     const double pairs = double(rows) * p0 + double(rows) * (rows + 1) / 2;  // causal (query, key) pairs
     std::printf("  rows %5d at %5d:", rows, p0);
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < caches_n; ++c) {
       const double ms = time_ms([&] {
         attention_flash(q, caches[c], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, BL(0), p0);
       }, 10);
@@ -1154,8 +1606,10 @@ void bench_flash(int argc, char** argv) {
     std::printf("\n");
   }
   const double pairs = double(total) * (total + 1) / 2;
-  std::printf("  all: %.3f ms (%.1f TFLOPS) | %.3f ms (%.1f TFLOPS) a layer\n", sum[0],
-              4.0 * pairs * hd * nh / (sum[0] * 1e9), sum[1], 4.0 * pairs * hd * nh / (sum[1] * 1e9));
+  std::printf("  all:");
+  for (int c = 0; c < caches_n; ++c)
+    std::printf(" %s%.3f ms (%.1f TFLOPS)", c ? "| " : "", sum[c], 4.0 * pairs * hd * nh / (sum[c] * 1e9));
+  std::printf(" a layer\n");
   for (void* p : {(void*)q, (void*)gate, (void*)out, (void*)K, (void*)V, (void*)K8, (void*)V8, (void*)ks, (void*)vs,
                   (void*)P})
     cudaFree(p);
@@ -1382,6 +1836,157 @@ void bench_w12() {
   for (void* p : {(void*)w, (void*)c.hi, (void*)c.lo, (void*)c.e0, (void*)c.esc_start, (void*)c.esc_k, (void*)c.esc_v,
                   (void*)x, (void*)y})
     cudaFree(p);
+}
+
+// The 1..16-row GEMMs where a session's scratch lands.  Every block of them reads all of its rows' K values, a few
+// hundred lines of the scratch's three planes, and which L2 slices serve those lines follows their physical
+// addresses: here the planes of a round set's scratch for 16 rows of KMAX values (first in it, plane_gap(K) apart, as
+// a session's are: lay_out), at 8 placements of the scratch 256 KB apart in a 2 MB page, the rows presplit there as a
+// fused producer leaves them (Scratch::plane).  Each shape and row count in its configuration from this GPU's table
+// (unlisted:NxK, the rules for shapes no table lists whatever the tables list), timed as graphs of launches over
+// weights past the L2: us a launch, the best, median and worst placement, with the driver's carveout and with
+// skinny_l1 (the least carveout that keeps the blocks an SM, its percent), and the one the table's rule gives the
+// shape at those rows.  An output head in W12 (w12:NxK): every configuration the build compiled (a release build: the
+// ones a table gives), the table's marked.
+void bench_place(int argc, char** argv) {
+  header();
+  const int kmax = argc > 2 ? std::atoi(argv[2]) : 0;
+  if (kmax <= 0 || kmax % 32) {
+    std::printf("usage: cuda_bench place KMAX [w12:|unlisted:]NxK...\n");
+    return;
+  }
+  constexpr int kPlacements = 8;
+  const size_t page = size_t(2) << 20, sbytes = scratch_bytes(16, kmax, false, false, true, true, 0);
+  char* region = nullptr;
+  CK(cudaMalloc(&region, sbytes + 2 * page));
+  const uintptr_t base = (reinterpret_cast<uintptr_t>(region) + page - 1) / page * page;
+  cudaStream_t st;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  float* y = nullptr;
+  KernelOptions off = g_bench_opts, on = g_bench_opts;
+  off.skinny_l1 = 0;
+  on.skinny_l1 = 1;
+  // us a launch of `launches` calls of f(i) as one graph (captured as the engine captures a round's): the median of
+  // three timings of three replays
+  auto graph_us = [&](int launches, auto&& f) {
+    cudaGraph_t g;
+    cudaGraphExec_t ge;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    for (int i = 0; i < launches; ++i) f(i);
+    CK(cudaStreamEndCapture(st, &g));
+    CK(cudaGraphInstantiate(&ge, g, 0));
+    double t[3];
+    for (double& v : t) v = time_ms([&] { CK(cudaGraphLaunch(ge, 0)); }, 3) * 1e3 / launches;
+    CK(cudaGraphExecDestroy(ge));
+    CK(cudaGraphDestroy(g));
+    std::sort(t, t + 3);
+    return t[1];
+  };
+  auto spread = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    char s[64];
+    std::snprintf(s, sizeof s, "%7.2f %7.2f %7.2f", v.front(), v[v.size() / 2], v.back());
+    return std::string(s);
+  };
+  std::printf("a round set's planes for 16 rows of %d values (plane_gap(K) apart), %d placements 256 KB apart; us a "
+              "launch: best, median, worst placement\n", kmax, kPlacements);
+  for (int a = 3; a < argc; ++a) {
+    const std::string arg = argv[a];
+    const bool w12 = arg.rfind("w12:", 0) == 0, listed = arg.rfind("unlisted:", 0) != 0;
+    int N = 0, K = 0;
+    if (std::sscanf(arg.c_str() + (w12 ? 4 : listed ? 0 : 9), "%dx%d", &N, &K) != 2 || N <= 0 || K <= 0 || K > kmax ||
+        K % (w12 ? 64 : 32)) {
+      std::printf("%s: not a shape this scratch takes\n", arg.c_str());
+      continue;
+    }
+    CK(cudaMalloc(&y, size_t(16) * N * 4));
+    std::vector<bf16*> W;  // bf16 copies past the L2
+    W12 head{};
+    const size_t wbytes = size_t(N) * K * 2;
+    for (size_t i = 0, copies = w12 ? 1 : std::max<size_t>(2, (size_t(384) << 20) / wbytes + 1); i < copies; ++i) {
+      bf16* w = nullptr;
+      CK(cudaMalloc(&w, wbytes));
+      k_fill_bf16<<<1024, 256>>>(w, size_t(N) * K, 11u + uint32_t(i), -0.05f, 0.1f);
+      W.push_back(w);
+    }
+    if (w12) {
+      CK(cudaMalloc(&head.hi, size_t(N) * K));
+      CK(cudaMalloc(&head.lo, size_t(N) * K / 2));
+      CK(cudaMalloc(&head.e0, N));
+      CK(cudaMalloc(&head.esc_start, (size_t(N) + 1) * 4));
+      std::vector<int> starts(size_t(N) + 1);
+      const int esc = w12_encode(W[0], N, K, &head, starts.data(), 0);
+      CK(cudaMalloc(&head.esc_k, std::max(esc, 1) * 2));
+      CK(cudaMalloc(&head.esc_v, std::max(esc, 1) * 2));
+      if (w12_finish(W[0], N, K, &head, 0) != 0) std::abort();
+      CK(cudaFree(W[0]));
+      W.clear();
+    }
+    // times[rows][configuration (bf16: 0 the driver's carveout, 1 skinny_l1)][placement]
+    const int rows_of[] = {1, 4, 8, 16}, kinds = w12 ? kSkinnyConfigs : 2;
+    std::vector<std::vector<std::vector<double>>> times(4, std::vector<std::vector<double>>(kinds));
+    for (int p = 0; p < kPlacements; ++p) {
+      const Scratch sc = scratch_carve(reinterpret_cast<void*>(base + p * (page / kPlacements)), sbytes, 16, kmax,
+                                       false, false, true, true, 0);
+      k_fill_bf16<<<1024, 256>>>(sc.planes, 2 * plane_gap(kmax) + size_t(16) * kmax, 7u, -1.f, 2.f);
+      CK(cudaDeviceSynchronize());
+      for (int r = 0; r < 4; ++r) {
+        const int rows = rows_of[r];
+        if (w12) {
+          const Launch L{st, &sc, &g_bench_opts};
+          for (int c = 0; c < kSkinnyConfigs; ++c) {
+            if (!gemm_skinny_cfg_compiled(c, rows, true)) continue;  // its launch would abort
+            times[r][c].push_back(graph_us(20, [&](int) {
+              gemm_w12_skinny_cfg(c, nullptr, K, head, N, K, y, N, rows, false, L);
+            }));
+          }
+          continue;
+        }
+        const int cfg = gemm_config(g_bench_opts.tuning, 0, N, K, rows, listed);
+        const int launches = int(std::clamp<size_t>((size_t(2048) << 20) / wbytes, 20, 400));
+        std::vector<double> t[2];
+        for (int rep = 0; rep < 3; ++rep)  // the two in turn, each first in turn
+          for (int m = 0; m < 2; ++m) {
+            const int l1 = (rep + m) % 2;
+            const Launch L{st, &sc, l1 ? &on : &off};
+            t[l1].push_back(graph_us(launches, [&](int i) {
+              gemm_skinny_cfg(cfg, nullptr, K, W[size_t(i) % W.size()], N, K, y, N, rows, false, L);
+            }));
+          }
+        for (int l1 = 0; l1 < 2; ++l1) {
+          std::sort(t[l1].begin(), t[l1].end());
+          times[r][l1].push_back(t[l1][1]);
+        }
+      }
+    }
+    for (int r = 0; r < 4; ++r) {
+      const int rows = rows_of[r];
+      if (w12) {
+        const int picked = gemm_config(g_bench_opts.tuning, 2, N, K, rows);
+        for (int c = 0; c < kSkinnyConfigs; ++c) {
+          if (times[r][c].empty()) continue;
+          const Bf16Config& b = kBf16Configs[c];
+          std::printf("w12 %6d x %5d r%-2d cfg%d nt%d w%2d u%2d %s %s\n", N, K, rows, c, b.nt, b.warps, b.unroll,
+                      spread(times[r][c]).c_str(), c == picked ? "(the table's)" : "");
+        }
+        continue;
+      }
+      const int cfg = gemm_config(g_bench_opts.tuning, 0, N, K, rows, listed);
+      int slower = 0;  // placements where skinny_l1 takes over 1% longer
+      for (int p = 0; p < kPlacements; ++p) slower += times[r][1][p] > 1.01 * times[r][0][p];
+      std::printf("%s %5d x %5d r%-2d cfg%d | driver's %s | skinny_l1 (%2d%%) %s | %d slower | the table's: %s\n",
+                  listed ? "bf16    " : "unlisted", N, K, rows, cfg, spread(times[r][0]).c_str(),
+                  gemm_skinny_least_carveout(cfg, rows), spread(times[r][1]).c_str(), slower,
+                  gemm_skinny_l1(g_bench_opts.tuning, N, K, rows, listed) ? "skinny_l1" : "driver's");
+    }
+    std::fflush(stdout);
+    for (bf16* w : W) cudaFree(w);
+    for (void* q : {(void*)head.hi, (void*)head.lo, (void*)head.e0, (void*)head.esc_start, (void*)head.esc_k,
+                    (void*)head.esc_v, (void*)y})
+      if (q) cudaFree(q);
+  }
+  cudaStreamDestroy(st);
+  cudaFree(region);
 }
 
 // GEMMs on packed GGML block weights, per block type, on the
@@ -2418,6 +3023,153 @@ void bench_mt(int argc, char** argv) {
   }
 }
 
+// The planes' place (lay_out: a session's round set's 1..16-row GEMMs' planes first in its arena, plane_gap(K) apart):
+// the GEMM on inputs a producer left (gemm_presplit) with its planes from the start of each of PAGES 2 MiB pages
+// (physical pages of their own), plane_gap(K) apart and every spacing of the list apart (KiB), against the same planes
+// 16 rows of K_MAX values apart from 24 random 256-byte offsets of each page (a scratch anywhere in a page, its planes
+// one after the other); every placement in a shuffled order, three times, the median of each.  fp4 (planes4): the
+// NVFP4 GEMM (gemm_fp4_presplit), which reads the high plane alone: that plane where an NVFP4 stack's round set has it
+// in a scratch at each page's start (gemm_tuning_nvfp4_planes_at on), and at every offset of the list (KiB) from each
+// page's start.
+void bench_planes(int argc, char** argv, bool fp4) {
+  const int N = argc > 2 ? std::atoi(argv[2]) : 0, K = argc > 3 ? std::atoi(argv[3]) : 0;
+  const int rows = argc > 4 ? std::atoi(argv[4]) : 0, k_max = argc > 5 ? std::atoi(argv[5]) : 0;
+  const int pages = argc > 6 ? std::atoi(argv[6]) : 8;
+  std::vector<size_t> list{0};  // bytes: a spacing (bf16) or an offset (fp4), after the engine's placement
+  for (const char* at = argc > 7 ? argv[7] : ""; *at;) {
+    char* stop = nullptr;
+    const long kib = std::strtol(at, &stop, 10);
+    if (stop == at || kib < 0) break;
+    list.push_back(size_t(kib) * 1024);
+    at = *stop == ',' ? stop + 1 : stop;
+  }
+  bool fit = true;
+  for (size_t i = 1; i < list.size(); ++i)
+    fit = fit && (fp4 ? list[i] % 256 == 0 : list[i] >= size_t(rows) * K * sizeof(bf16));
+  if (N < 1 || rows < 1 || rows > 16 || K < 64 || K % 64 || k_max % 64 || K > k_max || pages < 1 || !fit) {
+    std::printf("usage: cuda_bench planes|planes4 N K ROWS K_MAX [PAGES [KIB,...]]  (ROWS 1..16, K %% 64 == 0, K <= "
+                "K_MAX, K_MAX %% 64 == 0; planes: each spacing ROWS x K values or more; planes4: offsets)\n");
+    return;
+  }
+  header();
+  constexpr size_t kPage = size_t(2) << 20;
+  constexpr int kRandom = 24;
+  // where an NVFP4 stack's round set, or another's, has them on this GPU
+  const size_t where = fp4 ? gemm_tuning_nvfp4_planes_at(g_bench_opts.tuning) : 0;
+  const size_t bytes = scratch_bytes(16, k_max, false, false, true, true, where);
+  const size_t most = *std::max_element(list.begin(), list.end()) + 2 * plane_gap(k_max) * sizeof(bf16);
+  const size_t span = size_t(pages + 1) * kPage + 2 * most + size_t(96) * k_max + bytes;
+  unsigned char* raw = nullptr;
+  CK(cudaMalloc(&raw, span + kPage));
+  unsigned char* region = raw + (kPage - reinterpret_cast<uintptr_t>(raw) % kPage) % kPage;
+  k_fill_bf16<<<1024, 256>>>(reinterpret_cast<bf16*>(region), span / sizeof(bf16), 7u, -1.f, 2.f);
+  // bf16 weights, or NVFP4 codes, block scales and row factors, in copies past the L2
+  std::optional<Weights> W;
+  if (!fp4) W.emplace(Shape{"", N, K}, true);
+  const size_t qb = size_t(N) * K / 2, sb = size_t(N) * K / 16;
+  const size_t copies = fp4 ? std::max<size_t>(1, (512ull << 20) / (qb + sb) + 1) : 0;
+  std::vector<uint8_t*> Q(copies), S(copies);
+  for (size_t i = 0; i < copies; ++i) {
+    CK(cudaMalloc(&Q[i], qb));
+    CK(cudaMemset(Q[i], 0x11, qb));
+    CK(cudaMalloc(&S[i], sb));
+    CK(cudaMemset(S[i], 0x38, sb));
+  }
+  float *rs = nullptr, *y = nullptr;
+  CK(cudaMalloc(&rs, size_t(N) * sizeof(float)));
+  CK(cudaMemset(rs, 0, size_t(N) * sizeof(float)));
+  CK(cudaMalloc(&y, size_t(16) * N * sizeof(float)));
+  std::vector<Scratch> at;  // a page's: its list's, then its random offsets'
+  uint32_t h = 12345u;
+  for (int p = 0; p < pages; ++p) {
+    unsigned char* page = region + size_t(p) * kPage;
+    const Scratch sc = scratch_carve(page, bytes, 16, k_max, false, false, true, true, where);
+    for (size_t j = 0; j < list.size(); ++j) {  // the first the engine's placement, the rest the list's
+      Scratch s = sc;
+      if (j && fp4) {  // the high plane at page + list[j]
+        s.planes = reinterpret_cast<bf16*>(page + list[j]);
+      } else if (j) {
+        s.planes_gap = list[j] / sizeof(bf16);
+      }
+      at.push_back(s);
+    }
+    for (int i = 0; i < kRandom; ++i) {
+      h = h * 1664525u + 1013904223u;
+      Scratch r = sc;
+      r.planes = reinterpret_cast<bf16*>(page + size_t(h >> 8) % (kPage / 256) * 256);
+      r.planes_gap = size_t(16) * k_max;
+      at.push_back(r);
+    }
+  }
+  std::vector<std::vector<double>> us(at.size());
+  std::vector<size_t> order(at.size());
+  std::iota(order.begin(), order.end(), size_t(0));
+  size_t next = 0;
+  for (int rep = 0; rep < 3; ++rep) {
+    for (size_t i = order.size(); i > 1; --i) {  // a shuffle of its own: the same order on every run
+      h = h * 1664525u + 1013904223u;
+      std::swap(order[i - 1], order[size_t(h >> 8) % i]);
+    }
+    for (size_t i : order) {
+      const Launch L{nullptr, &at[i], &g_bench_opts};
+      us[i].push_back(1e3 * time_ms([&] {
+        if (fp4) {
+          const size_t c = next++ % copies;
+          gemm_fp4_presplit(Q[c], S[c], rs, N, K, y, N, rows, false, L);
+        } else {
+          gemm_presplit(W->next(), N, K, y, N, rows, false, L);
+        }
+      }, 48));
+    }
+  }
+  auto median = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+  };
+  const size_t per_page = list.size() + kRandom;
+  std::vector<double> random;
+  for (size_t i = 0; i < at.size(); ++i)
+    if (i % per_page >= list.size()) random.push_back(median(us[i]));
+  std::sort(random.begin(), random.end());
+  const double mean = std::accumulate(random.begin(), random.end(), 0.0) / double(random.size());
+  auto pct = [&](double t) { return 100.0 * (t / mean - 1.0); };
+  const char* table = gemm_tuning_name(g_bench_opts.tuning);
+  const int c = gemm_config(g_bench_opts.tuning, fp4 ? 1 : 0, N, K, rows);
+  if (fp4)
+    std::printf("%d x %d, %d rows, NVFP4 (table %s: configuration %d): us a launch, the median of 3, on %d pages\n", N,
+                K, rows, table ? table : "defaults", c, pages);
+  else
+    std::printf("%d x %d, %d rows (table %s: nt %d, %d warps, unroll %d): us a launch, the median of 3, on %d pages\n",
+                N, K, rows, table ? table : "defaults", kBf16Configs[c].nt, kBf16Configs[c].warps,
+                kBf16Configs[c].unroll, pages);
+  for (size_t v = 0; v < list.size(); ++v) {
+    std::vector<double> t;
+    for (int p = 0; p < pages; ++p) t.push_back(median(us[size_t(p) * per_page + v]));
+    const double m = std::accumulate(t.begin(), t.end(), 0.0) / double(t.size());
+    const double worst = *std::max_element(t.begin(), t.end());
+    const unsigned char* page0 = region;
+    if (fp4)
+      std::printf("  high plane at %4zu KiB%s from each page's start:",
+                  size_t(reinterpret_cast<const unsigned char*>(at[v].plane(0, rows, K, "planes4")) - page0) / 1024,
+                  v ? "" : " (lay_out)");
+    else
+      std::printf("  %4zu KiB apart%s from each page's start:", (v ? list[v] : plane_gap(K) * sizeof(bf16)) / 1024,
+                  v ? "" : " (plane_gap)");
+    for (double x : t) std::printf(" %.2f", x);
+    std::printf("  mean %.2f (%+.1f%%) worst %.2f (%+.1f%%)\n", m, pct(m), worst, pct(worst));
+  }
+  std::printf("  %zu random offsets, planes %zu KiB apart: min %.2f (%+.1f%%) mean %.2f p90 %.2f (%+.1f%%) max %.2f "
+              "(%+.1f%%)\n", random.size(), size_t(32) * k_max / 1024, random.front(), pct(random.front()), mean,
+              random[random.size() * 9 / 10], pct(random[random.size() * 9 / 10]), random.back(), pct(random.back()));
+  for (size_t i = 0; i < copies; ++i) {
+    CK(cudaFree(Q[i]));
+    CK(cudaFree(S[i]));
+  }
+  CK(cudaFree(rs));
+  CK(cudaFree(y));
+  CK(cudaFree(raw));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2435,23 +3187,44 @@ int main(int argc, char** argv) {
   {
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
-    // The table the engine takes for this device (backend.cpp, option tuning=table).
+    // The table the engine takes for this device (backend.cpp, option tuning=table), or the one named.
     g_bench_opts.tuning = gemm_tuning_auto(prop.name, prop.major * 10 + prop.minor, compiled_arch());
-    // Kernels launch as the engine launches them on this GPU; FLYX_BENCH_PDL=0|1 says otherwise.
+    if (const char* e = std::getenv("FLYX_BENCH_TUNING"); e && *e) {
+      g_bench_opts.tuning = gemm_tuning_named(e);
+      if (g_bench_opts.tuning < 0) {
+        std::fprintf(stderr, "FLYX_BENCH_TUNING: no tuning table named \"%s\" (%s)\n", e, gemm_tuning_names().c_str());
+        return 2;
+      }
+    }
+    // Kernels launch as the engine launches them on this GPU; FLYX_BENCH_PDL=0|1 and FLYX_BENCH_SKINNY_L1=0|1 say
+    // otherwise.
     g_bench_opts.pdl = gemm_tuning_pdl(g_bench_opts.tuning);
     if (const char* e = std::getenv("FLYX_BENCH_PDL")) g_bench_opts.pdl = std::string(e) == "1";
+    if (const char* e = std::getenv("FLYX_BENCH_SKINNY_L1")) g_bench_opts.skinny_l1 = std::string(e) == "1" ? 1 : 0;
   }
   if (what == "moe") {  // uses its own routing and staging scratch
     bench_moe();
     return 0;
   }
+  if (what == "moe_pass") {  // the same
+    bench_moe_pass(argc, argv);
+    return 0;
+  }
+  if (what == "route") {  // its own scratch, for its passes' rows
+    bench_route(argc, argv);
+    return 0;
+  }
+  if (what == "moe_prefill") {  // the same
+    bench_moe_prefill(argc, argv);
+    return 0;
+  }
   if (what == "paging") return bench_paging(argc, argv);  // the device's memory as it is, no scratch beside it
   {
     void* mem = nullptr;
-    // K up to the 27B's MLP down projection (17408).
-    const size_t bytes = scratch_bytes(2048, 17408);
+    // K up to Gemma 4 31B's MLP down projection (21504; Qwen3.8-27B's is 17408).
+    const size_t bytes = scratch_bytes(2048, 21504);
     CK(cudaMalloc(&mem, bytes));
-    g_bench_scratch = scratch_in(mem, bytes, 2048, 17408);
+    g_bench_scratch = scratch_in(mem, bytes, 2048, 21504);
   }
   if (what == "gemm") bench_gemm();
   else if (what == "skinny") bench_skinny();
@@ -2462,14 +3235,17 @@ int main(int argc, char** argv) {
   else if (what == "fp4cfgs") bench_fp4cfgs(argc, argv);
   else if (what == "fp4rows") bench_fp4rows(argc, argv);
   else if (what == "tc") bench_tc();
+  else if (what == "tcg") bench_tcg(argc, argv);
   else if (what == "attn") bench_attn(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atoi(argv[3]) : 32,
-                                       argc > 4 ? std::atoi(argv[4]) : 0);
+                                       argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? std::atoi(argv[5]) : 4,
+                                       argc > 6 ? std::atoi(argv[6]) : 256);
   else if (what == "mlp") bench_mlp();
   else if (what == "w4a4") bench_w4a4();
   else if (what == "flash") bench_flash(argc, argv);
   else if (what == "strata") bench_strata(argc, argv);
   else if (what == "attnhost") bench_attn_host(argc, argv);
   else if (what == "w12") bench_w12();
+  else if (what == "place") bench_place(argc, argv);
   else if (what == "pick") bench_pick();
   else if (what == "dots") bench_dots();
   else if (what == "blocks") bench_blocks(argc > 2 ? argv[2] : nullptr, argc > 3);
@@ -2484,9 +3260,11 @@ int main(int argc, char** argv) {
   else if (what == "stream") bench_stream();
   else if (what == "graphs") bench_graphs(argc, argv);
   else if (what == "mt") bench_mt(argc, argv);
+  else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
-    std::printf("usage: cuda_bench gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|q8runs|rounds|"
-                "round|moe|glu|pass|stack|mma|host_read|stream|graphs|paging|mt\n");
+    std::printf("usage: cuda_bench gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|strata|mlp|w4a4|"
+                "w12|place|pick|dots|blocks|q8runs|rounds|round|moe|moe_pass|route|moe_prefill|glu|pass|stack|mma|"
+                "host_read|stream|graphs|paging|mt|planes|planes4\n");
     return 2;
   }
   return 0;

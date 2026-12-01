@@ -129,6 +129,31 @@ struct ReplyRules {
   bool thinking = true;
 };
 
+// What a reply may not write once its thinking budget is spent and the section it was spent in has closed, for a
+// format whose reply goes on there by choices of its own (Chat::spent_budget: harmony's message headers), so that it
+// goes on only as its answer or a tool call.  Tokens are known by their text, the text the reply's parser reads; what
+// the rule reads of the reply's text since the section closed is held in a string of its own, `after`, empty at the
+// close, as follow() keeps it.
+class SpentBudget {
+ public:
+  virtual ~SpentBudget() = default;
+  // How the rule holds the tokens whose texts begin with `beginning`, after `after`: kFree, it refuses none of them but
+  // those may_refuse() names, each asked (refuses()); kAsk, it may refuse any, each asked; kAll, it refuses them all.
+  // A mask asks it with "" and, where that is not kFree, with each first byte, so that it asks few tokens one by one.
+  enum class Hold { kFree, kAsk, kAll };
+  virtual Hold holds(std::string_view after, std::string_view beginning) const = 0;
+  // Whether a token whose text is `token` may be refused where the rule holds tokens free (kFree): asked once of each
+  // token of a model's vocabulary.
+  virtual bool may_refuse(std::string_view token) const = 0;
+  // Whether a token whose text is `token` may not come next, after `after`.  A token that ends the reply (a stop
+  // token) is not asked: it may come where may_stop() says.
+  virtual bool refuses(std::string_view after, std::string_view token) const = 0;
+  // Whether the reply may end after `after`.
+  virtual bool may_stop(std::string_view after) const = 0;
+  // `after` with the text of the token that came, `token`, after it, kept as refuses() reads it.
+  virtual void follow(std::string* after, std::string_view token) const = 0;
+};
+
 // A piece of a reply, as the client sees it.
 // A tool call streams as kToolCallStart (call.name), zero or more kToolCallDelta
 // (text: incremental JSON argument fragments), and finally kToolCall (complete call).
@@ -187,9 +212,15 @@ class Chat {
   // end a reply and are not named here.  None where the markers are ordinary tokens (<think>, <tool_call>).
   virtual std::vector<std::string> reply_tokens() const { return {}; }
   // The text that opens a thinking section in a reply and the text that closes it (<think> and </think>; Inkling-2's
-  // <|content_thinking|> and <|end_message|>): what a thinking budget counts between and writes to end thinking.
-  // false for a format whose replies have no thinking sections.
+  // <|content_thinking|> and <|end_message|>; harmony's analysis message header, from its <|start|>assistant, which
+  // the generation prompt writes for the first, and <|end|>): what a thinking budget counts between and writes to end
+  // thinking.  false for a format whose replies have no thinking sections this build reads.
   virtual bool thinking_markers(std::string* open, std::string* close) const { return false; }
+  // What a spent thinking budget refuses where a reply goes on by choices of its own after a section (harmony's
+  // message headers: one may end only where it begins the final message or a tool call), so that the reply goes on
+  // only as its answer or a tool call; calls: the request offers tools the reply may call.  Null where nothing is: a
+  // section the reply opens again is closed at once (<think>, Inkling-2's).
+  virtual const SpentBudget* spent_budget(bool calls) const { return nullptr; }
   // Template variables that say what the engine's own options say, for a template that has other names for them:
   // one with a thinking effort and no enable_thinking is given the effort of thinking switched off.  The request's
   // own variables (ChatOptions::kwargs) come before these.

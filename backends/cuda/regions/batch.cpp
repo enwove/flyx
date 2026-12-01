@@ -106,8 +106,8 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
     if (ps.reads_cache(kb)) {
       s->stage_before(kb, 0, ps.rows, st);  // all its positions in host memory
       attention(q, kb.staged(), nh, nkv, hd, ps.rows, true, 0, 1.f / std::sqrt(float(hd)), s->P,
-                a.gate ? proj + w : nullptr, v.ld_proj, v.b.act + size_t(bp.first[i]) * w, w, v.b.part, kRoundSplits,
-                v.L);
+                a.gate ? proj + w : nullptr, v.ld_proj, v.b.act + size_t(bp.first[i]) * w, w, v.b.part,
+                round_splits(hd, nkv), v.L);
     }
     if (ps.reads_copy(kb)) {
       s->check_strata_rows(ps.rows);
@@ -407,6 +407,25 @@ void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
 
 }  // namespace
 
+bool batch_takes(const flyx_plan* p) {
+  for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
+    if (p->nodes[k].kind != FLYX_NODE_RUN) continue;
+    const Block* b = p->block[k];
+    if (const auto* a = std::get_if<AttnBlock>(b)) {
+      // what attn_rows runs: q|k|v from w_in and the q and k norms (no biases, no v of k's projection or v norm, no
+      // K/V read from another block's), 1 / sqrt(hd) as the scores' scale, every key (no window, sinks or YaRN's
+      // factors), o added straight to x (no norm after it)
+      if (a->qkv_b || a->o_b || a->sinks || a->window > 0 || a->rope || a->v_from_k || a->v_eps > 0.f ||
+          a->kv_shared || a->post_norm.w || a->scale != 1.f / std::sqrt(float(a->hd)))
+        return false;
+    } else if (!std::holds_alternative<EmbedBlock>(*b) && !std::holds_alternative<GdnBlock>(*b) &&
+               !std::holds_alternative<MlpBlock>(*b) && !std::holds_alternative<HeadBlock>(*b)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void run_batch(const BatchPass& bp) {
   // Multi-stream HC models are serialized in launch_batch (runtime/runner.cpp) because slice() does not offset
   // per-sequence hc_wide/hc_norm buffers; fail loudly if that invariant is ever relaxed without updating slice().
@@ -521,17 +540,16 @@ void run_batch(const BatchPass& bp) {
       }
       continue;
     }
-    // Share drafter context GEMMs across all batch rows; DV's canvas pass (a warm-up's: its trees run alone),
-    // DSpark's per-layer K/V + Markov context update, HC MTP, and EAGLE-4's context run a sequence at a time below.
-    if (n.kind == FLYX_NODE_CONTEXT && !std::holds_alternative<DvBlock>(*b) &&
-        !std::holds_alternative<DSparkBlock>(*b) && !std::holds_alternative<Eagle4Block>(*b)) {
-      if (const auto* t = std::get_if<MtpBlock>(b)) {
-        if (!t->has_hc) {
-          mtp_context_rows(bp, *t, fused);
-          continue;
-        }
-      } else {
-        draft_context_rows(bp, std::get<DFlashBlock>(*b), fused);
+    // Share MTP's (but an MTP layer's on hyper-connection streams) and DFlash2's context GEMMs across all batch rows;
+    // the other drafters' contexts (DV's canvas pass, a warm-up's: its trees run alone; DSpark's per-layer K/V +
+    // Markov context update; HC MTP's; EAGLE-4's; Gemma 4's assistant's) run a sequence at a time below.
+    if (n.kind == FLYX_NODE_CONTEXT) {
+      if (const auto* t = std::get_if<MtpBlock>(b); t && !t->has_hc) {
+        mtp_context_rows(bp, *t, fused);
+        continue;
+      }
+      if (const auto* d = std::get_if<DFlashBlock>(b)) {
+        draft_context_rows(bp, *d, fused);
         continue;
       }
     }

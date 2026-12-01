@@ -71,7 +71,7 @@
 
 ## パフォーマンス
 
-4 種の GPU で検証した v0.2.1 のデコード速度（トークン/秒、greedy デコード）。**通常**はドラフターなしのデコード、2 つの**投機**列はチャットとコードのプロンプトでドラフターを有効にした結果で、括弧内は通常デコードに対する高速化率です。
+4 種の GPU で検証したデコード速度（トークン/秒、greedy デコード）。**通常**はドラフターなしのデコード、2 つの**投機**列はチャットとコードのプロンプトでドラフターを有効にした結果で、括弧内は通常デコードに対する高速化率です。
 
 **Qwen3.8-27B + DFlash2** — チャット / 混合：プロンプト 3 件 × 128 トークン、コード：プロンプト 1 件 × 128 トークン。
 
@@ -93,7 +93,7 @@
 
 <sub>**×** は同じプロンプトでの通常デコードに対する高速化率で、丸める前の速度から算出しています。**通常**列はチャット / 混合の測定値です。トークン ID を記録したすべての測定で、投機デコードの出力は通常デコードとトークン単位で一致しました（ID を記録していないのは Windows の Qwen 混合測定のみ）。RTX 5070 Ti のみネイティブ Windows 11、ほかは Linux です。</sub>
 
-<sub>**そのほかの測定：** Qwen3.8-27B 内蔵の **MTP** ドラフター（追加ファイル不要）は、混合プロンプトで **286.6 / 158.0 / 121.7 / 167.2 tok/s**（5090 / 4090 / 3090 / 5070 Ti）。**RTX 5090 `NVFP4`：** W4A4 プリフィルは **15,496 tok/s**、128K コンテキストでの MTP は **203.8 tok/s**（通常：73.4）、256K では **164.5 tok/s** で長文検索の再現率 **100%**（v0.2.0 の測定）。ハードウェア、ドライバ、実行コマンドは [docs/benchmarks.md](../benchmarks.md#v021-four-gpu-verified-benchmarks) を参照してください。</sub>
+<sub>**そのほかの測定：** Qwen3.8-27B 内蔵の **MTP** ドラフター（追加ファイル不要）は、混合プロンプトで **286.6 / 158.0 / 121.7 / 167.2 tok/s**（5090 / 4090 / 3090 / 5070 Ti）。**RTX 5090 `NVFP4`：** W4A4 プリフィルは **15,496 tok/s**、128K コンテキストでの MTP は **203.8 tok/s**（通常：73.4）、256K では **164.5 tok/s** で長文検索の再現率 **100%**。ハードウェア、ドライバ、実行コマンドは [docs/benchmarks.md](../benchmarks.md#decode-and-prefill-on-four-gpus) を参照してください。</sub>
 
 ## クイックスタート
 
@@ -169,7 +169,7 @@ print(reply["content"])
 
 | 項目 | 対応範囲 | 備考 |
 |---|---|---|
-| アーキテクチャ | Qwen3.5 / Qwen3.8（`qwen35`）、Qwen4Exp（`qwen4exp`、テキストとビジョン）、Qwen3（`qwen3`）、Inkling-2-Mini（`inkling2_loop`、疎な MoE）、Llama（MiniCPM5-1B） | Llama は `.flyx` のみ |
+| アーキテクチャ | Qwen3.5 / Qwen3.8（`qwen35`）、Qwen4Exp（`qwen4exp`、テキストとビジョン）、Qwen3（`qwen3`）、Inkling-2-Mini（`inkling2_loop`、疎な MoE）、gpt-oss-20b / 120b（`gpt-oss`、疎な MoE、GGUF）、Gemma 4 31B / 12B、26B-A4B（疎な MoE）、E2B / E4B（`gemma4`、GGUF と `.flyx`；専用アシスタントを MTP ドラフターとして使用）、Llama（MiniCPM5-1B） | Llama は `.flyx` のみ |
 | 投機ドラフター | MTP、DFlash2、DFlash、DSpark、DSpine、EAGLE-4、プロンプト検索 | MTP と DSpark は自動で接続。DFlash2、DFlash、DSpine、EAGLE-4 は付属ファイル（`--drafter-file`、またはダッシュボードの **Draft with it**） |
 | ビジョン | `mmproj` プロジェクターによる画像入力（モデルの Hub リポジトリから自動取得） | Qwen3.5 / Qwen3.8 / Qwen4Exp / Inkling-2-Mini |
 | モデル形式 | GGUF（`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4）；`.flyx`（BF16, NVFP4；フォーマット 2 では対象モデル付属の LoRA アダプター V-LoRA を未マージのまま実行可能。DV ドラフターは `--drafter dv` 指定時のみ有効、[設計](../design/dv.md)） | 分割 GGUF の全ファイルは同じフォルダーに置きます。 |

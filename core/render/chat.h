@@ -71,6 +71,8 @@ class ChatTemplate {
   std::vector<std::string> reply_tokens() const;
   // The text that opens and closes a reply's thinking section (interfaces::Chat::thinking_markers); false for none.
   bool thinking_markers(std::string* open, std::string* close) const;
+  // What a spent thinking budget refuses (interfaces::Chat::spent_budget); null for nothing, or without a template.
+  const interfaces::SpentBudget* spent_budget(bool calls) const;
 
  private:
   struct Impl;

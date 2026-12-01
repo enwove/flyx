@@ -138,7 +138,7 @@ of the checkpoints. The 32-slot DV weights take 0.38 GB on the GPU beside MiniCP
 
 After long prompts DV's rounds accept little: after the three `bench/prompts/summarize_*.txt` prompts (3110 to 5949
 tokens) `minicpm5-1b-dv-res2.flyx`'s rounds of 31 drafts give 1.75 to 1.95 tokens a round against 5.02 on GSM8K's
-first 100 questions ([benchmarks](../benchmarks.md#5-minicpm5-1b-with-dv-rtx-5060-ti-8-gb)), and each row, verify or
+first 100 questions ([benchmarks](../benchmarks.md#6-minicpm5-1b-with-dv-rtx-5060-ti-8-gb)), and each row, verify or
 canvas, reads every key. So the controller (`SpecController`, `core/speculation/controller.h`) chooses DV's rounds
 where they pay:
 
@@ -309,8 +309,10 @@ canvas rows run the base linears. flyx does the same:
 * **Backends.** `cpu_ref` adds `scale b (a x)` in float64 (`ops::linear_lora`). The CUDA backend runs each block's
   adapters beside its linears on the rows they read (`lora_down`, then `gemm` on its product, after the linear's own),
   so a round's rows past 16 keep their one-row bits on `k_gemm_skinny_mt`, and a fused region gives the generic one's
-  bits (`test_lora`). Adapters on GGML block weights, on an attention with an output gate, or on an MTP layer are
-  refused.
+  bits (`test_lora`). Adapters on an MTP layer, on an MLP but a plain SwiGLU one (another activation, a norm after
+  down, a layer scalar or a per-layer stage), on an attention with a norm after o or reading another block's K/V, on
+  k and v where v is k's projection, or on an output gate whose adapter rows are laid out otherwise than after q or
+  per head are refused at load.
 * **Numerics.** float32 sums; unmerged, because a bf16 merge `bf16(W + B A)` loses about 70% of the delta.
 
 On GSM8K's 1319 questions with `lora_g_b2h`, plain decoding gives 846 correct answers (bifill-dv's own plain decoding

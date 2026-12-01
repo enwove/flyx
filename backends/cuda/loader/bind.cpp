@@ -8,8 +8,12 @@
 #include "backends/common/target_stacks.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/ple_budget.h"
+#include "backends/cuda/regions/layers.h"
+#include "ops/rope/ref.h"
+#include "ops/sampling/sampling.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <optional>
 
@@ -298,7 +302,37 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   a.mrope_section[1] = b.mrope_section[1];
   a.mrope_section[2] = b.mrope_section[2];
   a.mrope_interleaved = b.mrope_interleaved;
-  rope_register(a.theta, a.rot);  // attn_prep's rotary factors, once
+  // q.k's scale: the block's own (Gemma 4's, ABI 63), else 1 / sqrt(head_dim); YaRN's mscale squared on either
+  a.scale = b.scale > 0.f ? b.scale : 1.f / std::sqrt(float(b.head_dim));
+  if (b.rope.kind == FLYX_ROPE_YARN) {  // its factors from the float64 reference's formula, q and k's mscale in scale
+    expect(b.rot_dim == b.head_dim && b.mrope_section[0] == 0 && b.mrope_section[1] == 0 && b.mrope_section[2] == 0,
+           "YaRN rotary on part of a head or with 3D sections");
+    std::vector<double> inv(size_t(b.rot_dim / 2));
+    flyx::ops::yarn_inv_freq(b.theta, b.rot_dim, b.rope.factor, b.rope.orig_ctx, b.rope.beta_fast, b.rope.beta_slow,
+                             b.rope.truncate != 0, inv.data());
+    double* tab = L.model()->alloc<double>(inv.size());
+    CK(cudaMemcpy(tab, inv.data(), inv.size() * sizeof(double), cudaMemcpyHostToDevice));
+    a.rope = tab;
+    const double ms = flyx::ops::yarn_mscale(b.rope.factor);
+    a.scale = b.scale > 0.f ? float(ms * ms * double(b.scale)) : float(ms * ms / std::sqrt(double(b.head_dim)));
+  } else if (b.rope.kind == FLYX_ROPE_PROPORTIONAL) {  // the whole head's pairs, those past rot_dim / 2 at 0 (still)
+    expect(b.rot_dim > 0 && b.rot_dim <= b.head_dim && b.rot_dim % 2 == 0 && b.mrope_section[0] == 0 &&
+               b.mrope_section[1] == 0 && b.mrope_section[2] == 0,
+           "proportional rotary over more dims than the head's, or with 3D sections");
+    std::vector<double> inv(size_t(b.head_dim / 2));
+    flyx::ops::proportional_inv_freq(b.theta, b.head_dim, b.rot_dim, inv.data());
+    double* tab = L.model()->alloc<double>(inv.size());
+    CK(cudaMemcpy(tab, inv.data(), inv.size() * sizeof(double), cudaMemcpyHostToDevice));
+    a.rope = tab;
+    a.rot = b.head_dim;  // attn_prep turns the whole head's pairs, by the table
+  } else {
+    expect(b.rope.kind == FLYX_ROPE_PLAIN, "unknown rotary scaling");
+    rope_register(a.theta, a.rot);  // attn_prep's rotary factors, once
+  }
+  a.v_from_k = b.v_from_k != 0;
+  if (b.v_norm) a.v_eps = float(b.k_norm.eps);
+  expect(!b.v_norm || (b.k_norm.w >= 0 && b.k_norm.eps > 0), "a weightless v norm without k's norm (its eps)");
+  if (b.has_post_norm) a.post_norm = norm(L, b.post_norm);
   a.gate = b.gate != FLYX_GATE_NONE;
   a.body_only = b.body_only != 0;
   a.norm = a.body_only ? Norm{} : norm(L, b.norm);
@@ -314,7 +348,15 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   };
   const WeightLoader::RowOrder q_rows = gate_rows(b.gate);
   int rows = 0;
-  a.w_in = L.lin_stack_quant({b.q, b.k, b.v}, dq, &rows, {q_rows});
+  expect(!a.v_from_k || (b.v < 0 && b.v_b < 0 && b.lora[FLYX_LIN_V].rank <= 0 && b.lora[FLYX_LIN_K].rank <= 0),
+         "v from k's projection beside a v weight, bias or adapter (or an adapter on k)");
+  a.kv_shared = b.kv_shared != 0;
+  expect(!a.kv_shared || (b.k < 0 && b.v < 0 && b.k_norm.w < 0 && !b.v_norm && !a.v_from_k && b.q_b < 0 &&
+                          !a.gate && b.sinks < 0 && block_rank(b.lora, 4) == 0),
+         "an attention block reading another's K/V with a k or v (or biases, a gate, sinks, adapters) of its own");
+  a.w_in = a.kv_shared ? L.lin_stack_quant({b.q}, dq, &rows, {q_rows})
+           : a.v_from_k ? L.lin_stack_quant({b.q, b.k}, dq, &rows, {q_rows})
+                        : L.lin_stack_quant({b.q, b.k, b.v}, dq, &rows, {q_rows});
   expect(rows == a.n_in(), "attention q|k|v rows do not match its dimensions");
   a.w_out = L.lin_quant(b.o, dq);
   a.q_norm = head_norm(L, b.q_norm);
@@ -333,6 +375,28 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     a.index_k_norm = norm(L, b.index_k_norm);
     a.index_in = L.lin_stack_quant({b.index_q, b.index_k}, dq, &rows);
   }
+  expect((b.q_b >= 0) == (b.k_b >= 0) && (b.k_b >= 0) == (b.v_b >= 0) && (b.q_b < 0 || !a.gate),
+         "an attention block's q, k and v biases: all three or none, never with an output gate");
+  if (b.q_b >= 0) {  // stacked as w_in's rows
+    std::vector<float> qkv;
+    for (int w : {b.q_b, b.k_b, b.v_b}) {
+      const std::vector<float> v = L.host_f32(w);
+      qkv.insert(qkv.end(), v.begin(), v.end());
+    }
+    expect(int(qkv.size()) == a.n_in(), "an attention block's q|k|v biases do not match its rows");
+    a.qkv_b = L.model()->alloc<float>(qkv.size());
+    CK(cudaMemcpy(a.qkv_b, qkv.data(), qkv.size() * sizeof(float), cudaMemcpyHostToDevice));
+  }
+  if (b.o_b >= 0) a.o_b = L.vec(b.o_b);
+  if (b.sinks >= 0) {
+    expect(L.t(b.sinks)->ndim == 1 && L.t(b.sinks)->shape[0] == b.n_heads, "an attention block's sinks are not [nh]");
+    a.sinks = L.vec(b.sinks);
+  }
+  expect(b.window >= 0 && b.window == L.model()->states.kv[size_t(a.kv)].window,
+         "an attention block's window is not its cache's");
+  a.window = b.window;
+  // a window's attention takes the per-head kernel, which reads binary16 caches
+  if (b.window > 0) L.model()->states.kv[size_t(a.kv)].fp8 = false;
   int in[4], out[4];
   attn_dims(b, in, out);
   expect(!a.gate || b.lora[FLYX_LIN_Q].rank <= 0 || b.lora_gate == FLYX_GATE_AFTER_Q ||
@@ -399,7 +463,8 @@ GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, Adapt
   return g;
 }
 
-MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, DraftQuant dq = DraftQuant::kNone) {
+MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, DraftQuant dq = DraftQuant::kNone,
+             const flyx_model_desc* d = nullptr) {
   MlpBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
@@ -408,6 +473,31 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
   f.w_gu = L.lin_stack_quant({b.gate, b.up}, dq, &rows);
   expect(rows == 2 * f.inter, "MLP gate|up rows do not match its dimensions");
   f.w_down = L.lin_quant(b.down, dq);
+  // an MLP's activation: a flyx_moe_act without parameters (an MoE block holds SITU's and SWIGLU_OAI's)
+  expect(b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_GELU_TANH,
+         "an MLP block's activation is not SwiGLU or GELU (tanh)");
+  f.act = b.act;
+  if (b.has_post_norm) f.post_norm = norm(L, b.post_norm);
+  if (b.has_out_scale) {  // mlp_body applies it with the norm after down (norm_add), which it comes with
+    expect(b.has_post_norm && L.t(b.out_scale)->ndim >= 1 && L.t(b.out_scale)->shape[0] == 1,
+           "an MLP block's out scale is not [1], or comes without its norm after down");
+    f.out_scale = L.vec(b.out_scale);
+  }
+  if (b.has_per_layer) {  // Gemma 4's E2B / E4B: its layer's input of its own
+    expect(d && b.per_layer_input >= 0 && b.per_layer_input < d->n_blocks &&
+               d->blocks[b.per_layer_input].kind == FLYX_BLOCK_PER_LAYER_INPUT && b.has_post_norm && dq == DraftQuant::kNone,
+           "an MLP block's per-layer stage without a per-layer input block (or a norm after down)");
+    const auto& q = d->blocks[b.per_layer_input].per_layer_input;
+    expect(b.per_layer_index >= 0 && b.per_layer_index < q.layers && q.hidden == b.hidden,
+           "an MLP block's per-layer slice outside its per-layer inputs");
+    f.per_layer = b.per_layer_index;
+    f.per_layer_dim = q.dim;
+    f.w_pl_gate = L.lin(b.per_layer_gate);
+    f.w_pl_proj = L.lin(b.per_layer_proj);
+    f.pl_norm = norm(L, b.per_layer_norm);
+  }
+  expect(f.plain() || (!b.lora[0].rank && !b.lora[1].rank && !b.lora[2].rank),
+         "adapters on an MLP block of another activation, a post-norm or an out scale");
   int in[3], out[3];
   mlp_dims(b, in, out);
   f.lora = block_lora(L, b.lora, 3, in, out, carve);
@@ -780,7 +870,7 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
-MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm) {
+MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const flyx_model_desc& d) {
   MoeBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
@@ -791,18 +881,43 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm) {
   f.norm_weights = b.norm_weights != 0;
   f.route_scale = b.route_scale;
   f.norm_eps = b.norm_eps;
-  f.situ_beta = b.situ_beta;
-  f.situ_linear_beta = b.situ_linear_beta;
+  expect(b.act == FLYX_MOE_SWIGLU || (b.act == FLYX_MOE_SITU && b.situ_beta > 0.f) ||
+             (b.act == FLYX_MOE_SWIGLU_OAI && b.act_limit > 0.f) || b.act == FLYX_MOE_GELU_TANH,
+         "an MoE block's activation out of range");
+  const bool oai = b.act == FLYX_MOE_SWIGLU_OAI;
+  f.act = MoeAct{b.act, oai ? b.act_alpha : b.situ_beta, oai ? b.act_limit : b.situ_linear_beta, nullptr};
   f.body_only = b.body_only != 0;
   f.norm = f.body_only ? Norm{} : norm(L, b.norm);
   f.router = L.lin_f32(b.router);
   if (b.router_bias >= 0) f.router_bias = L.vec(b.router_bias);
+  if (b.router_logit_b >= 0) f.router_logit_b = L.vec(b.router_logit_b);
+  expect((b.gate_up >= 0) != (b.gate >= 0) && (b.gate >= 0) == (b.up >= 0),
+         "an MoE block names its gate and up fused or apart, one way");
+  const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
+  // Gate and up apart with per-expert scales of their own (GGML's NVFP4 experts), stacked into one GEMM: under
+  // gate's, each expert's routed weight times up's over gate's, as SiLU(gate) up and GELU(gate) up are linear in up.
+  // Not with biases, which the ratio would scale too: up's before the activation, down's inside w (down + b).
+  std::vector<float> up_over_gate;
+  if (b.gate_up < 0 && b.separate_gate_up == 0) {
+    const std::vector<float> sg = L.expert_scales(b.gate), su = L.expert_scales(b.up);
+    if (sg != su) {
+      expect((b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_GELU_TANH) && b.gate_b < 0 && b.up_b < 0 && b.down_b < 0,
+             "an MoE block's gate and up with scales apart, under an activation not linear in up or with biases");
+      up_over_gate.resize(E);
+      for (size_t e = 0; e < E; ++e) {
+        expect(sg[e] > 0.f && std::isfinite(su[e] / sg[e]), "an MoE block's gate scale is not positive");
+        up_over_gate[e] = su[e] / sg[e];
+      }
+    }
+  }
   f.separate_gate_up = b.separate_gate_up != 0;
   if (f.separate_gate_up) {
+    expect(b.gate >= 0 && b.act == FLYX_MOE_SWIGLU && b.gate_b < 0 && b.up_b < 0,
+           "an MoE block's separately run gate and up: SwiGLU without biases");
     f.gate_up = L.expert_mat(b.gate);
     f.up = L.expert_mat(b.up);
   } else {
-    f.gate_up = L.expert_mat(b.gate_up);
+    f.gate_up = b.gate_up >= 0 ? L.expert_mat(b.gate_up) : L.expert_mat(std::vector<int>{b.gate, b.up}, true);
   }
   if (b.has_shared) {
     f.shared_inter = b.shared_inter;
@@ -811,6 +926,25 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm) {
     f.shared_router = L.vec(b.shared_router);
   }
   f.down = L.expert_mat(b.down);
+  if (b.gate_b >= 0 || b.up_b >= 0) {  // an expert's gate then up biases, as its fused rows
+    expect(b.gate_up < 0, "biases on an MoE block's fused gate|up");
+    std::vector<float> gu(E * 2 * I, 0.f);
+    for (auto [w, off] : {std::pair{b.gate_b, size_t(0)}, {b.up_b, I}}) {
+      if (w < 0) continue;
+      const std::vector<float> v = L.host_f32(w);
+      expect(v.size() == E * I, "an MoE block's gate or up biases are not [E, I]");
+      for (size_t e = 0; e < E; ++e) std::copy_n(v.data() + e * I, I, gu.data() + e * 2 * I + off);
+    }
+    float* bias = L.model()->alloc<float>(gu.size());
+    CK(cudaMemcpy(bias, gu.data(), gu.size() * sizeof(float), cudaMemcpyHostToDevice));
+    f.act.bias = bias;
+  }
+  if (b.down_b >= 0) {
+    expect(b.post_conv < 0, "down biases on an MoE block with a post-FFN ShortConv");
+    expect(L.t(b.down_b)->ndim == 2 && size_t(L.t(b.down_b)->shape[0]) == E && size_t(L.t(b.down_b)->shape[1]) == H,
+           "an MoE block's down biases are not [E, H]");
+    f.down_b = L.vec(b.down_b);
+  }
   if (b.post_conv >= 0) f.post_conv = L.vec(b.post_conv);
   if (b.res_query >= 0) f.res_query = L.vec(b.res_query);
   f.loop_rank = b.loop_rank;
@@ -819,6 +953,56 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm) {
   if (b.sconv >= 0) {
     f.sconv = state_of(sm.sconv, b.sconv, "ShortConv");
     f.sconv_offset = b.sconv_offset;
+  }
+  // ABI 63: an MLP beside the experts, the norm after them and the norm after their sum, which moe_layer takes
+  // together (its mlp_y path, where the experts' output lands in h, the input shared experts would read, and nothing
+  // else follows the experts)
+  const bool beside_mlp = b.has_mlp || b.has_post_norm || b.has_out_norm;
+  expect(!beside_mlp || (b.has_mlp && b.has_post_norm && b.has_out_norm && b.post_conv < 0 && b.res_query < 0 &&
+                         b.loop_rank == 0 && b.down_b < 0 && !b.has_shared),
+         "an MoE block with some but not all of an MLP beside its experts, the norm after them and the norm after "
+         "their sum (CUDA takes the three together), or with them beside a ShortConv, a depth-residual mix, a loop "
+         "controller, down biases or shared experts");
+  if (beside_mlp) {
+    // what mlp_body runs beside experts (its branch): an MLP block of this width with its norm after down, without a
+    // layer scalar or a per-layer stage
+    const bool is_mlp = b.mlp >= 0 && b.mlp < d.n_blocks && d.blocks[b.mlp].kind == FLYX_BLOCK_MLP;
+    const flyx_mlp_block* g = is_mlp ? &d.blocks[b.mlp].mlp : nullptr;
+    expect(g && g->hidden == b.hidden && g->has_post_norm && !g->has_out_scale && !g->has_per_layer,
+           "an MoE block's MLP beside its experts: not an MLP block of its width with its norm after down, or one "
+           "with a layer scalar or a per-layer stage");
+    f.mlp = b.mlp;
+    f.post_norm = norm(L, b.post_norm);
+    f.out_norm = norm(L, b.out_norm);
+    if (b.out_scale >= 0) f.out_scale = L.vec(b.out_scale);
+  }
+  if (b.has_router_norm) {  // its norm's weight, its scale and router_mul in one weight of the router's norm
+    expect(b.router_norm.w >= 0 || b.router_norm.offset == 0.0, "a weightless router norm with an offset");
+    std::vector<float> w(H, 1.f);
+    if (b.router_norm.w >= 0) {
+      const std::vector<float> v = L.host_f32(b.router_norm.w);
+      expect(v.size() == H, "an MoE block's router norm is not [H]");
+      for (size_t c = 0; c < H; ++c) w[c] = float(b.router_norm.offset) + v[c];
+    }
+    if (b.router_in >= 0) {
+      const std::vector<float> v = L.host_f32(b.router_in);
+      expect(v.size() == H, "an MoE block's router scale is not [H]");
+      for (size_t c = 0; c < H; ++c) w[c] *= v[c];
+    }
+    if (b.router_mul != 0.f)
+      for (float& x : w) x *= b.router_mul;
+    f.router_in = L.model()->alloc<float>(H);
+    CK(cudaMemcpy(f.router_in, w.data(), H * sizeof(float), cudaMemcpyHostToDevice));
+    f.router_eps = float(b.router_norm.eps);
+  }
+  if (b.has_expert_scale || !up_over_gate.empty()) {
+    std::vector<float> s(E, 1.f);
+    if (b.has_expert_scale) {
+      s = L.host_f32(b.expert_scale);
+      expect(s.size() == E, "an MoE block's expert scales are not [E]");
+    }
+    for (size_t e = 0; e < up_over_gate.size(); ++e) s[e] *= up_over_gate[e];
+    f.expert_scale = L.put(s);
   }
   return f;
 }
@@ -1053,6 +1237,78 @@ bool head_reads(const flyx_model_desc& d, int table) {
   return false;
 }
 
+// Where a table whose rows a pass gathers by token lives (an embedding's, Gemma 4's per-layer inputs'), with embed
+// the option as resolved (open_model: auto is host unless the GPU has room).  Every kernel that reads it gathers the
+// rows of a pass's tokens, a few kilobytes: in host memory it frees its size on the GPU, unless a head reads it whole.
+// bind() puts it there and estimate_load counts it there.
+bool token_table_on_host(const flyx_model_desc& d, int table, int embed) {
+  return embed == 1 && !head_reads(d, table);
+}
+
+// Such a table where token_table_on_host says, into e: packed GGML blocks kept packed (e.blk), else bf16 (e.table).
+// what names it in a refusal of the host memory.
+void place_token_table(WeightLoader& L, const flyx_model_desc& d, int table, EmbedBlock& e, const char* what) {
+  const bool host = token_table_on_host(d, table, L.model()->opt.embed);
+  try {
+    if (L.packable(table)) e.blk = host ? L.pack_host(table) : L.pack(table);
+    else e.table = host ? L.mat_host(table) : L.mat(table);
+  } catch (const OutOfDeviceMemory&) {
+    throw;  // Packed host embeddings can still require tables on the device.
+  } catch (const CudaError& err) {
+    if (!host) throw;
+    throw std::runtime_error(std::string(what) + " in host memory: " + err.what() +
+                             " (backend option embed=gpu keeps it on the GPU)");
+  }
+}
+
+// The drafters' blocks (draft: what bind() binds in its Pass 2, after the target's blocks), and of those the ones
+// whose linears take MTP's precision (mtp, DraftQuants::mtp: MTP's block and layer, the kv-shared MTP block and its
+// layers).  bind() and estimate_load both read them: what the load binds as a drafter's the estimate counts as one.
+struct DrafterBlocks {
+  std::vector<char> draft, mtp;  // by block index
+};
+
+DrafterBlocks drafter_blocks(const flyx_model_desc& d) {
+  const size_t n = size_t(std::max(d.n_blocks, 0));
+  DrafterBlocks out{std::vector<char>(n, 0), std::vector<char>(n, 0)};
+  auto ref = [&](int owner, int j, int kind, const char* what) {
+    expect(j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind,
+           "block " + std::to_string(owner) + " names no " + what + " block");
+    return size_t(j);
+  };
+  auto mtp = [&](size_t i) { out.draft[i] = out.mtp[i] = 1; };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP) {
+      mtp(size_t(i));
+      mtp(ref(i, b.mtp.attn, FLYX_BLOCK_ATTN, "attention"));
+      expect(b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
+                 (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
+             "block " + std::to_string(i) + " names no MLP or MoE block");
+      mtp(size_t(b.mtp.mlp));
+      if (b.mtp.has_hc) {
+        mtp(ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn"));
+        mtp(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"));
+        mtp(ref(i, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head"));
+      }
+    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {  // its layers beside MTP's; its head with the target's (Pass 1)
+      const auto& g = b.kv_shared_mtp;
+      expect(g.layers >= 1 && g.first_layer >= 0 && int64_t(g.first_layer) + 2 * int64_t(g.layers) <= d.n_blocks,
+             "the kv-shared MTP drafter names layers past the blocks");
+      mtp(size_t(i));
+      for (int j = 0; j < g.layers; ++j) {
+        mtp(ref(i, g.first_layer + 2 * j, FLYX_BLOCK_ATTN, "attention"));
+        mtp(ref(i, g.first_layer + 2 * j + 1, FLYX_BLOCK_MLP, "MLP"));
+      }
+    } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPINE ||
+               b.kind == FLYX_BLOCK_DSPINE_LAYER || b.kind == FLYX_BLOCK_DSPARK || b.kind == FLYX_BLOCK_DSPARK_LAYER ||
+               b.kind == FLYX_BLOCK_EAGLE4) {  // EAGLE-4's bound beside the block drafters
+      out.draft[size_t(i)] = 1;
+    }
+  }
+  return out;
+}
+
 enum class TargetQuant { kFloat, kNvfp4, kPacked };
 
 TargetQuant linear_format(const flyx_model_desc& d, int w, bool packed_blocks) {
@@ -1107,7 +1363,7 @@ TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_d
       linears({b.gdn.out});
     } else if (b.kind == FLYX_BLOCK_MOE) {
       const auto& e = b.moe;
-      if (e.separate_gate_up)
+      if (e.gate_up < 0)
         linears({e.gate, e.up, e.down, e.router});
       else
         linears({e.gate_up, e.down, e.router});
@@ -1130,6 +1386,17 @@ struct DraftQuants {
   DraftQuant mtp, dflash, dspine, dspark, eagle4;
 };
 
+// Under draft_weights=auto a sequential drafter with a width of its own (a kv-shared MTP block's hidden, beside its
+// target's) keeps its float linears as stored, beside any target, where it is this wide or narrower; a wider one
+// takes MTP's NVFP4.  Gemma 4's assistants (flyx bench MODEL.gguf --prompts SET -n 256 --drafter mtp --drafter-file
+// ASSISTANT --no-lookup, as stored against --backend-opt draft_weights=nvfp4, A B B A; GSM8K, MATH-500, HumanEval,
+// MBPP, MT-Bench and chat; an RTX PRO 6000 and an H100, driver 620.70.06): the 256-wide ones (E2B's beside E2B BF16
+// and Q4_K_M, E4B's beside E4B BF16) 2-10% faster as stored on every set on both GPUs, NVFP4 costing them 8% of their
+// tokens a round; the 1024-wide ones (12B's beside 12B BF16, 31B's beside 31B Q8_0) as fast or up to 6% faster in
+// NVFP4 on GSM8K and chat, as many tokens a round within 1.5% (docs/benchmarks.md).  Not MTP's: an MTP layer has no
+// width of its own (its fc and its ring are its target's), so only a test model's is narrow, and none was measured.
+constexpr int kNarrowSequentialDrafterWidth = 512;
+
 DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeightsMode mode, TargetQuant tq) {
   using Mode = interfaces::DraftWeightsMode;
   if (mode != Mode::kAuto) {
@@ -1142,6 +1409,17 @@ DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeigh
                            : tq == TargetQuant::kPacked ? DraftQuant::kQ8
                                                         : DraftQuant::kNone;
   DraftQuants q{DraftQuant::kNvfp4, block, block, block, block};
+  // The kv-shared MTP drafter's float linears (its layers take q.mtp) beside any target: what its block asks for (as
+  // stored, Q8_0 or NVFP4), else as stored where narrow (kNarrowSequentialDrafterWidth), MTP's NVFP4 where wider.
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_KV_SHARED_MTP) continue;
+    const flyx_kv_shared_mtp_block& g = d.blocks[i].kv_shared_mtp;
+    if (g.float_weights == FLYX_DRAFT_WEIGHTS_EXACT ||
+        (g.float_weights == FLYX_DRAFT_WEIGHTS_AUTO && g.hidden <= kNarrowSequentialDrafterWidth))
+      q.mtp = DraftQuant::kNone;
+    else if (g.float_weights == FLYX_DRAFT_WEIGHTS_Q8)
+      q.mtp = DraftQuant::kQ8;
+  }
   if (block == DraftQuant::kNone) {
     q.dspine = q.eagle4 = DraftQuant::kNvfp4;
     for (int i = 0; i < d.n_blocks; ++i) {
@@ -1192,6 +1470,13 @@ std::vector<const Lin*> drafter_lins(const flyx_bmodel* m, int block) {
     }
   } else if (const auto* e = std::get_if<Eagle4Block>(&m->blocks[size_t(block)])) {
     out = {&e->fc, &e->attn.w_in, &e->attn.w_out, &e->mlp.w_gu, &e->mlp.w_down};
+  } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&m->blocks[size_t(block)])) {
+    out = {&g->pre_proj, &g->post_proj};
+    for (int j = 0; j < g->layers; ++j) {
+      const auto& a = std::get<AttnBlock>(m->blocks[size_t(g->first_layer + 2 * j)]);
+      const auto& f = std::get<MlpBlock>(m->blocks[size_t(g->first_layer + 2 * j + 1)]);
+      for (const Lin* x : {&a.w_in, &a.w_out, &f.w_gu, &f.w_down}) out.push_back(x);
+    }
   } else if (const auto* d = std::get_if<DSparkBlock>(&m->blocks[size_t(block)])) {
     for (int j = 0; j < d->layers(); ++j) {
       const auto& l = std::get<DSparkLayer>(m->blocks[size_t(d->first_layer + j)]);
@@ -1232,38 +1517,12 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
 
   // Identify drafter blocks up front so Pass 1 binds all target, vision, and DV blocks first.
   // That establishes target precision and remaining GPU VRAM before Pass 2 stream-quantizes drafter weights.
-  std::vector<char> is_mtp(size_t(d.n_blocks), 0), is_dflash(size_t(d.n_blocks), 0), is_dspark(size_t(d.n_blocks), 0);
+  const std::vector<char> is_draft = drafter_blocks(d).draft;
   auto ref = [&](int owner, int j, int kind, const char* what) {
     expect(j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind,
            "block " + std::to_string(owner) + " names no " + what + " block");
     return j;
   };
-  for (int i = 0; i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP) {
-      is_mtp[size_t(i)] = 1;
-      is_mtp[size_t(ref(i, b.mtp.attn, FLYX_BLOCK_ATTN, "attention"))] = 1;
-      expect(b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
-                 (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
-             "block " + std::to_string(i) + " names no MLP or MoE block");
-      is_mtp[size_t(b.mtp.mlp)] = 1;
-      if (b.mtp.has_hc) {
-        is_mtp[size_t(ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn"))] = 1;
-        is_mtp[size_t(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"))] = 1;
-        is_mtp[size_t(ref(i, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head"))] = 1;
-      }
-    } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPINE ||
-               b.kind == FLYX_BLOCK_DSPINE_LAYER) {
-      is_dflash[size_t(i)] = 1;
-    } else if (b.kind == FLYX_BLOCK_DSPARK || b.kind == FLYX_BLOCK_DSPARK_LAYER) {
-      is_dspark[size_t(i)] = 1;
-    } else if (b.kind == FLYX_BLOCK_EAGLE4) {
-      is_dflash[size_t(i)] = 1;  // bound beside the block drafters, after the target
-    }
-  }
-  std::vector<char> is_draft(size_t(d.n_blocks), 0);
-  for (int i = 0; i < d.n_blocks; ++i)
-    is_draft[size_t(i)] = is_mtp[size_t(i)] || is_dflash[size_t(i)] || is_dspark[size_t(i)];
 
   AdapterCarve carve;
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -1289,19 +1548,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         e.vocab = b.embed.vocab;
         e.has_norm = b.embed.has_norm != 0;
         if (e.has_norm) e.norm = norm(L, b.embed.norm);
-        // Every kernel that reads the table gathers the rows of a pass's tokens, a few kilobytes: a table no head
-        // reads stays in host memory and frees its size on the GPU, unless the GPU has room (embed=auto, open_model).
-        const bool host = m->opt.embed == 1 && !head_reads(d, b.embed.table);
-        try {
-          if (L.packable(b.embed.table)) e.blk = host ? L.pack_host(b.embed.table) : L.pack(b.embed.table);
-          else e.table = host ? L.mat_host(b.embed.table) : L.mat(b.embed.table);
-        } catch (const OutOfDeviceMemory&) {
-          throw;  // Packed host embeddings can still require tables on the device.
-        } catch (const CudaError& err) {
-          if (!host) throw;
-          throw std::runtime_error(std::string("the embedding in host memory: ") + err.what() +
-                                   " (backend option embed=gpu keeps it on the GPU)");
-        }
+        if (b.embed.scale > 0.f) e.scale = b.embed.scale;
+        expect(e.scale == 1.f || !e.has_norm, "an embedding scaled and normed");
+        place_token_table(L, d, b.embed.table, e, "the embedding");
         put_block(m, i, std::move(e));
         break;
       }
@@ -1374,7 +1623,14 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
       case FLYX_BLOCK_HEAD: {
         HeadBlock h;
         h.hidden = b.head.hidden;
-        expect(h.hidden == m->hidden, "head hidden width does not match model hidden width");
+        // replay_head's pre-head vector is the target head's input, the model's width.  The one head of another
+        // width is the kv-shared MTP drafter's own (Gemma 4's assistant's), bound here beside the target's; its block
+        // checks it in Pass 2.
+        bool drafters_own = false;
+        for (int j = 0; j < d.n_blocks && !drafters_own; ++j)
+          drafters_own = d.blocks[j].kind == FLYX_BLOCK_KV_SHARED_MTP && d.blocks[j].kv_shared_mtp.head == i &&
+                         d.blocks[j].kv_shared_mtp.target_head != i;
+        expect(h.hidden == m->hidden || drafters_own, "head hidden width does not match model hidden width");
         h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
         h.softcap = b.head.softcap;
         h.norm = head_norm(L, b.head.norm);
@@ -1394,9 +1650,27 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         break;
       }
       case FLYX_BLOCK_GDN: put_block(m, i, gdn(L, b.gdn, sm, carve)); break;
-      case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve)); break;
+      case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve, DraftQuant::kNone, &d)); break;
+      case FLYX_BLOCK_PER_LAYER_INPUT: {  // Gemma 4's E2B / E4B
+        const auto& q = b.per_layer_input;
+        PerLayerInputBlock p;
+        p.layers = q.layers;
+        p.dim = q.dim;
+        p.table.hidden = q.layers * q.dim;
+        p.table.vocab = q.vocab;
+        place_token_table(L, d, q.table, p.table, "the per-layer input table");  // its rows gathered as an embedding's
+        p.w_proj = L.lin(q.proj);
+        p.norm = norm(L, q.norm);
+        p.table_scale = q.table_scale;
+        p.proj_scale = q.proj_scale;
+        p.mix = q.mix;
+        expect(q.dim > 0 && q.layers > 0 && q.hidden == d.hidden && q.norm.w >= 0,
+               "a per-layer input block's dimensions, or its norm without a weight");
+        put_block(m, i, std::move(p));
+        break;
+      }
       case FLYX_BLOCK_REL_ATTN: put_block(m, i, rel_attn(L, b.rel_attn, sm)); break;
-      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm)); break;
+      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm, d)); break;
       case FLYX_BLOCK_DV: {
         const int e = ref(i, b.dv.embed, FLYX_BLOCK_EMBED, "embedding");
         const int head = ref(i, b.dv.head, FLYX_BLOCK_HEAD, "head");
@@ -1431,7 +1705,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     switch (b.kind) {
       case FLYX_BLOCK_ATTN: put_block(m, i, attention(L, b.attn, sm, carve, q.mtp)); break;
       case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve, q.mtp)); break;
-      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm)); break;
+      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm, d)); break;
       case FLYX_BLOCK_HC: {
         HcBlock hc{};
         hc.phase = b.hc.phase;
@@ -1527,6 +1801,71 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         put_block(m, i, eagle4(L, d, b.eagle4, sm, q.eagle4));
         break;
       }
+      case FLYX_BLOCK_KV_SHARED_MTP: {
+        const auto& g = b.kv_shared_mtp;
+        KvSharedMtpBlock t;
+        t.hidden = g.hidden;
+        t.target_hidden = g.target_hidden;
+        t.vocab = g.vocab;
+        t.embed = ref(i, g.embed, FLYX_BLOCK_EMBED, "embedding");
+        t.head = ref(i, g.head, FLYX_BLOCK_HEAD, "head");
+        t.target_head = ref(i, g.target_head, FLYX_BLOCK_HEAD, "head");
+        t.first_layer = g.first_layer;
+        t.layers = g.layers;
+        if (g.centroids >= 0) {  // its clustered head (E2B / E4B)
+          const int V = g.vocab;
+          expect(g.n_centroids > 0 && V % g.n_centroids == 0 && g.top_k > 0 &&
+                     g.top_k <= std::min(g.n_centroids, kWalkMax) &&
+                     cluster_pick_room(g.n_centroids, g.top_k, V / g.n_centroids, ops::kMtpCands).end <=
+                         std::max(V, kDraftPickFloats),
+                 "the kv-shared MTP drafter: clusters that do not split its vocabulary, or more than its pick's room");
+          t.centroids = L.lin(g.centroids);
+          t.n_centroids = g.n_centroids;
+          t.top_k = g.top_k;
+          const flyx_tensor_view* o = L.t(g.token_order);
+          expect(o && (o->dtype == FLYX_DT_I32 || o->dtype == FLYX_DT_I64) && WeightLoader::numel(o) == size_t(V),
+                 "the kv-shared MTP drafter: its token order is not one int32 or int64 a token");
+          std::vector<int> order(static_cast<size_t>(V));
+          for (size_t j = 0; j < order.size(); ++j) {
+            int64_t v = 0;
+            if (o->dtype == FLYX_DT_I32) v = static_cast<const int32_t*>(o->data)[j];
+            else std::memcpy(&v, static_cast<const uint8_t*>(o->data) + 8 * j, 8);
+            expect(v >= 0 && v < V,
+                   "the kv-shared MTP drafter: its token order names a token outside its vocabulary");
+            order[j] = int(v);
+          }
+          t.token_order = m->alloc<int>(order.size());
+          CK(cudaMemcpy(t.token_order, order.data(), order.size() * sizeof(int), cudaMemcpyHostToDevice));
+        }
+        expect(g.target_hidden == d.hidden && d.blocks[t.head].head.hidden == g.hidden &&
+                   d.blocks[t.head].head.vocab == g.vocab,
+               "the kv-shared MTP drafter: its widths are not its head's and its target's");
+        for (int j = 0; j < g.layers; ++j) {
+          const flyx_attn_block& a = d.blocks[g.first_layer + 2 * j].attn;
+          const flyx_mlp_block& f = d.blocks[g.first_layer + 2 * j + 1].mlp;
+          expect(a.kv_shared && a.hidden == g.hidden && f.hidden == g.hidden,
+                 "the kv-shared MTP drafter: a layer of another width, or one with K/V of its own");
+          // Its draft steps (regions/layers.cpp kv_shared_mtp_draft) run q, its norms, rotary and window, o, the norm
+          // after o and mlp_body; kv_shared refused an output gate, q's bias, sinks and the attention's adapters.
+          expect(a.o_b < 0 && a.mrope_section[0] == 0 && a.mrope_section[1] == 0 && a.mrope_section[2] == 0 &&
+                     !a.has_indexer && !a.body_only && a.has_post_norm && !block_rank(f.lora, 3) && !f.has_per_layer,
+                 "the kv-shared MTP drafter: a layer with what its draft steps do not run (o's bias, 3D rotary, an "
+                 "indexer, adapters, a per-layer stage), or without its norm after o");
+        }
+        expect(g.float_weights == FLYX_DRAFT_WEIGHTS_AUTO || g.float_weights == FLYX_DRAFT_WEIGHTS_EXACT ||
+                   g.float_weights == FLYX_DRAFT_WEIGHTS_Q8 || g.float_weights == FLYX_DRAFT_WEIGHTS_NVFP4,
+               "the kv-shared MTP drafter's float linears: the backend's own, as stored, Q8_0 or NVFP4");
+        t.pre_proj = L.lin_quant(g.pre_proj, q.mtp);
+        t.post_proj = L.lin_quant(g.post_proj, q.mtp);
+        expect(g.ring >= 0 && g.ring < d.n_states && sm.ring[size_t(g.ring)] &&
+                   d.states[g.ring].width == g.target_hidden,
+               "the kv-shared MTP drafter names no ring of its target's width");
+        expect(m->mtp_block < 0 && m->eagle4_block < 0 && m->kv_shared_mtp_block < 0,
+               "the kv-shared MTP drafter beside another drafter of its kind (MTP's, EAGLE-4's)");
+        m->kv_shared_mtp_block = i;
+        put_block(m, i, std::move(t));
+        break;
+      }
       default: throw std::runtime_error("unexpected draft block kind " + std::to_string(b.kind));
     }
   }
@@ -1539,12 +1878,15 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   const std::string dflash_held = held_precision(drafter_lins(m, m->dflash_block));
   const std::string dspark_held = held_precision(drafter_lins(m, m->dspark_block));
   const std::string eagle4_held = held_precision(drafter_lins(m, m->eagle4_block));
-  if (m->eagle4_block >= 0) m->active_draft_weights = eagle4_held;
+  const std::string kv_shared_mtp_held = held_precision(drafter_lins(m, m->kv_shared_mtp_block));
+  if (m->kv_shared_mtp_block >= 0) m->active_draft_weights = kv_shared_mtp_held;
+  else if (m->eagle4_block >= 0) m->active_draft_weights = eagle4_held;
   else if (m->dflash_block >= 0) m->active_draft_weights = dflash_held;
   else if (m->dspark_block >= 0) m->active_draft_weights = dspark_held;
   else if (m->mtp_block >= 0) m->active_draft_weights = mtp_held;
   else if (m->dv_block >= 0) m->active_draft_weights = "exact";
-  if (m->verbose && (m->mtp_block >= 0 || m->dflash_block >= 0 || m->dspark_block >= 0 || m->eagle4_block >= 0)) {
+  if (m->verbose && (m->mtp_block >= 0 || m->dflash_block >= 0 || m->dspark_block >= 0 || m->eagle4_block >= 0 ||
+                     m->kv_shared_mtp_block >= 0)) {
     std::string what;
     auto say = [&](const char* name, const std::string& held) {
       what += (what.empty() ? "" : ", ") + std::string(name) + "=" + held;
@@ -1553,6 +1895,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     if (m->dflash_block >= 0) say(block<DFlashBlock>(m, m->dflash_block).name(), dflash_held);
     if (m->dspark_block >= 0) say("dspark", dspark_held);
     if (m->eagle4_block >= 0) say("eagle4", eagle4_held);
+    if (m->kv_shared_mtp_block >= 0) say("kv-shared mtp", kv_shared_mtp_held);
     std::fprintf(stderr, "flyx-cuda: drafter weights %s (%.2f GB on GPU)\n", what.c_str(),
                  double(m->bytes - pre_draft_bytes) / 1e9);
   }
@@ -1701,26 +2044,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   };
   auto mark_norm = [&](std::vector<char>& vec, const flyx_norm& n) { mark(vec, n.w); };
 
-  // Identify MTP's referenced attn/mlp blocks so they are accounted as drafter weights rather than target weights.
-  std::vector<char> is_draft_blk(size_t(desc->n_blocks), 0), is_mtp_blk(size_t(desc->n_blocks), 0);
-  for (int i = 0; i < desc->n_blocks; ++i) {
-    const flyx_block& b = desc->blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP) {
-      is_draft_blk[size_t(i)] = is_mtp_blk[size_t(i)] = 1;
-      if (b.mtp.attn >= 0 && b.mtp.attn < desc->n_blocks)
-        is_draft_blk[size_t(b.mtp.attn)] = is_mtp_blk[size_t(b.mtp.attn)] = 1;
-      if (b.mtp.mlp >= 0 && b.mtp.mlp < desc->n_blocks)
-        is_draft_blk[size_t(b.mtp.mlp)] = is_mtp_blk[size_t(b.mtp.mlp)] = 1;
-      if (b.mtp.has_hc) {
-        for (int hb : {b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head})
-          if (hb >= 0 && hb < desc->n_blocks) is_draft_blk[size_t(hb)] = is_mtp_blk[size_t(hb)] = 1;
-      }
-    } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPARK ||
-               b.kind == FLYX_BLOCK_DSPARK_LAYER || b.kind == FLYX_BLOCK_DSPINE || b.kind == FLYX_BLOCK_DSPINE_LAYER ||
-               b.kind == FLYX_BLOCK_EAGLE4) {
-      is_draft_blk[size_t(i)] = 1;
-    }
-  }
+  // The drafters' blocks as bind() binds them, their weights accounted as drafter weights rather than target weights.
+  const DrafterBlocks drafters = drafter_blocks(*desc);
+  const std::vector<char>& is_draft_blk = drafters.draft;
+  const std::vector<char>& is_mtp_blk = drafters.mtp;
 
   const TargetQuant tq = target_quant(*desc, is_draft_blk, bo.packed_blocks);
   const DraftQuants q = resolve_draft_quant(*desc, bo.draft_weights, tq);
@@ -1762,7 +2089,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   for (int i = 0; i < desc->n_blocks; ++i) {
     const flyx_block& b = desc->blocks[i];
     if (b.kind == FLYX_BLOCK_EMBED) {
-      if (bo.embed == 1 && !head_reads(*desc, b.embed.table)) mark(is_host_embed, b.embed.table);
+      if (token_table_on_host(*desc, b.embed.table, bo.embed)) mark(is_host_embed, b.embed.table);
+    } else if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) {
+      const int table = b.per_layer_input.table;
+      if (token_table_on_host(*desc, table, bo.embed)) mark(is_host_embed, table);
     } else if (b.kind == FLYX_BLOCK_PLE) {
       mark(is_host_embed, b.ple.table);
       const auto& table = *desc->weights[b.ple.table].t;
@@ -1780,20 +2110,30 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     } else if (b.kind == FLYX_BLOCK_ATTN) {
       if (is_mtp_blk[size_t(i)]) {
         mark_norm(is_drafter, b.attn.norm), mark_norm(is_drafter, b.attn.q_norm), mark_norm(is_drafter, b.attn.k_norm);
+        if (b.attn.has_post_norm) mark_norm(is_drafter, b.attn.post_norm);
         for (int w : {b.attn.q, b.attn.k, b.attn.v, b.attn.o}) mark_linear(w, q.mtp);
       }
     } else if (b.kind == FLYX_BLOCK_MLP) {
       if (is_mtp_blk[size_t(i)]) {
         mark_norm(is_drafter, b.mlp.norm);
+        if (b.mlp.has_post_norm) mark_norm(is_drafter, b.mlp.post_norm);
+        if (b.mlp.has_out_scale) mark(is_drafter, b.mlp.out_scale);
         for (int w : {b.mlp.gate, b.mlp.up, b.mlp.down}) mark_linear(w, q.mtp);
       }
+    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
+      // Its projections at its layers' precision; its own head (bound with the target's, as stored), its clusters'
+      // centroids (as stored) and their token order (int32 on the device) beside them.
+      const flyx_kv_shared_mtp_block& g = b.kv_shared_mtp;
+      mark_linear(g.pre_proj, q.mtp), mark_linear(g.post_proj, q.mtp);
+      const bool own_head = g.head >= 0 && g.head < desc->n_blocks && g.head != g.target_head &&
+                            desc->blocks[g.head].kind == FLYX_BLOCK_HEAD;
+      if (own_head) {
+        const flyx_head_block& h = desc->blocks[g.head].head;
+        mark(is_drafter, h.w), mark_norm(is_drafter, h.norm);
+      }
+      mark(is_drafter, g.centroids), mark(is_drafter, g.token_order);
     } else if (b.kind == FLYX_BLOCK_MOE) {
-      if (b.moe.separate_gate_up) {
-        mark(is_expert, b.moe.gate);
-        mark(is_expert, b.moe.up);
-      } else
-        mark(is_expert, b.moe.gate_up);
-      mark(is_expert, b.moe.down);
+      for (int w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down}) mark(is_expert, w);
       if (is_mtp_blk[size_t(i)]) {
         mark_norm(is_drafter, b.moe.norm);
         for (int w : {b.moe.router, b.moe.router_bias, b.moe.shared_router, b.moe.shared_gate, b.moe.shared_up,

@@ -22,6 +22,45 @@ namespace flyx {
 
 namespace {
 
+// The inputs each kind of quantized weight takes, PREFILL/DECODE as --activations names them (one name: the same in
+// both), e.g. "GGML blocks q8, MXFP4 experts mxfp8/q8"; empty for a model of floating-point weights alone.
+std::string activations_summary(const flyx_model_desc& d) {
+  std::vector<std::pair<std::string, std::string>> kinds;  // kind, mode, in the order first met
+  auto add = [&](const std::string& kind, const std::string& mode) {
+    for (const auto& k : kinds)
+      if (k.first == kind && k.second == mode) return;
+    kinds.emplace_back(kind, mode);
+  };
+  for (int i = 0; i < d.n_weights; ++i) {
+    const flyx_weight& w = d.weights[i];
+    if (!w.t) continue;
+    const int32_t dt = w.t->dtype;
+    const bool nvfp4 = dt == FLYX_DT_NVFP4 || dt == FLYX_DT_GGML_NVFP4;
+    if (nvfp4) {
+      add(w.t->ndim == 3 ? "NVFP4 experts" : "NVFP4", w.activations == FLYX_ACT_NVFP4_BF16 ? "nvfp4/bf16" : "bf16");
+    } else if (flyx_block_values(dt)) {
+      const char* mode = w.activations == FLYX_ACT_Q8         ? "q8"
+                         : w.activations == FLYX_ACT_BF16     ? "bf16"
+                         : w.activations == FLYX_ACT_MXFP8    ? "mxfp8"
+                         : w.activations == FLYX_ACT_MXFP8_Q8 ? "mxfp8/q8"
+                                                              : "exact";
+      add(dt == FLYX_DT_GGML_MXFP4 ? "MXFP4" : "GGML blocks", mode);
+    }
+  }
+  // MXFP4 weights taking what the other GGML blocks take are told among them
+  auto blocks_take = [&](const std::string& mode) {
+    for (const auto& k : kinds)
+      if (k.first == "GGML blocks" && k.second == mode) return true;
+    return false;
+  };
+  std::string out;
+  for (const auto& [kind, mode] : kinds) {
+    if (kind == "MXFP4" && blocks_take(mode)) continue;
+    out += (out.empty() ? "" : ", ") + (kind == "MXFP4" ? std::string("MXFP4 experts") : kind) + " " + mode;
+  }
+  return out;
+}
+
 int32_t to_abi_vision_device(interfaces::VisionDeviceMode m) {
   switch (m) {
     case interfaces::VisionDeviceMode::kDisk: return FLYX_VISION_DEV_DISK;
@@ -201,6 +240,8 @@ void apply_environment(EngineOptions* o) {
     if (const auto v = os::env_bool(env::kAdaptive)) o->adaptive = *v;
   if (!o->learn_costs_given)
     if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
+  if (!o->warm_prefill_given)
+    if (const auto v = os::env_bool(env::kWarmPrefill)) o->warm_prefill = *v;
 }
 
 namespace {
@@ -348,6 +389,17 @@ Grammar& Engine::grammar() {
   return grammar_;
 }
 
+// Prose, not a count: after "1, 2, 3, 4, 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a
+// round of those few tokens to few experts, so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms
+// timed, +1.5 ms on chat prompts).  A tokenizer that makes more than 64 tokens of it keeps its end.
+std::vector<int32_t> Engine::timing_prompt() const {
+  std::vector<int32_t> prompt = tok_.encode("The quick brown fox jumps over the lazy dog. In the beginning was the word, and "
+                                            "the word was with the engine, and the engine was fast. When the evening "
+                                            "came, the travellers");
+  if (prompt.size() > 64) prompt.erase(prompt.begin(), prompt.end() - 64);
+  return prompt;
+}
+
 bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err) {
   // Prefill passes run whole multiples of the backend's alignment (numerics.md: K).
   prefill_align_ = std::max(1, int(api_->prefill_align(bm_)));
@@ -394,14 +446,9 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
                              : std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
     }
   *t_plans = os::now_ms();
-  // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
-  // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
-  // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
-  // that makes more than 64 tokens of it keeps its end, and the longer context below ends with it too.
-  std::vector<int32_t> prompt = tok_.encode("The quick brown fox jumps over the lazy dog. In the beginning was the word, and "
-                                            "the word was with the engine, and the engine was fast. When the evening "
-                                            "came, the travellers");
-  if (prompt.size() > 64) prompt.erase(prompt.begin(), prompt.end() - 64);
+  // The rounds are timed where timing_prompt() ends, on the drafts that follow it; the longer context below ends
+  // with it too.
+  const std::vector<int32_t> prompt = timing_prompt();
   std::vector<std::string> labels, given_labels;
   for (size_t i = 0; i < plans_.widths.size(); ++i) labels.push_back(round_name(i));
   for (int k : plans_.given_widths) given_labels.push_back(std::to_string(k));
@@ -511,16 +558,50 @@ bool Engine::lower_and_time(std::string* err) {
   }
 }
 
-// Passes of 4096 rows where the weights leave the device 16 GB or more, 2048 from 8 GB, else 1024: the K/V and the
-// passes' buffers (about 1.5 GB for the 27B at 4096 rows) still fit beside them, and a prompt's rows take fewer
-// passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000 (96 GB),
-// QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 350-390 -> 295 ms.  The same bits at any pass length
+// Passes of 8192 rows where the weights leave the device 48 GB or more, 4096 from 16 GB, 2048 from 8 GB, else 1024: the
+// K/V and the passes' buffers (about 1.5 GB for the 27B at 4096 rows) still fit beside them, and a prompt's rows take
+// fewer passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000 (96 GB),
+// QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 295 ms with 4096 against 350-390 with 1024; gpt-oss-20b, a
+// 16K-token prompt: q8 544 ms with 8192 against 561 with 4096, bf16 577 against 593, mxfp8 430 against 442.  A model
+// with a sparse MoE block whose MXFP4 experts get fewer than 256 rows of a 4096-row pass on average (4096 top_k /
+// n_experts) takes 8192 from 24 GB: the MXFP4 expert pass kernels are short of rows at 4096, and its passes' buffers
+// double (the shared ones, and a sliding-window layer's ring in each session).  gpt-oss-120b (128 experts, 4 a token:
+// 128 rows) on an RTX PRO 6000 (driver 620.70.06), where its weights leave 30 to 38 GB, one prompt of 16K/64K/128K
+// tokens each (no prefix cache, the mean of two): bf16 681/4093/11947 ms with 8192 against 841/4669/13065 with 4096, q8
+// 691/4093/11863 against 738/4264/12195, mxfp8 527/3452/10604 against 600/3707/11086, mxfp8/q8 525/3440/10572 against
+// 600/3694/11044; its passes' buffers 2.21 GB against 1.10, a session's 5.22 GB against 5.07 at 131072 tokens.  At 24
+// to 48 GB other models gain nothing or lose: gpt-oss-20b (MXFP4 experts at 512 rows) on an L40S, 34 GB left, 16K/64K
+// q8 718/4798 ms against 728/4782, bf16 715/4776 against 727/4776; Qwen3.8-27B BF16, 30 GB left, on an A100 7858/44271
+// against 6901/41410, on an H100 4196/22828 against 4138/22651; Qwen3.8-Flash-Next (GGML experts at 80 rows: its passes
+// bound elsewhere) on an RTX PRO 6000, 4K/16K/64K 7710/44674/275226 ms against 7729/44771/276610, its buffers 3.91 GB
+// against 1.96.  On a Hopper GPU (sm_90) such a model takes 8192 from 16 GB: gpt-oss-120b on an H100 80 GB, its
+// weights leaving 17.75 GB, 16K/64K/128K q8 984/5420/15044 ms with 8192 against 1100/5869/15897 with 4096, bf16
+// 773/4696/13643 against 884/5052/14330, its passes' buffers 2.21 GB against 1.10.  The same bits at any pass length
 // (numerics.md: K).
+int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int sm_major) {
+  // A weight of the description stored as MXFP4 (an index past the table or without a view: not).
+  auto mxfp4 = [&](int32_t w) {
+    return w >= 0 && w < desc.n_weights && desc.weights[w].t && desc.weights[w].t->dtype == FLYX_DT_GGML_MXFP4;
+  };
+  bool few_rows = false;  // an MoE block's MXFP4 experts under 256 rows a 4096-row pass on average
+  for (int i = 0; i < desc.n_blocks; ++i)
+    if (const flyx_block& b = desc.blocks[i]; b.kind == FLYX_BLOCK_MOE) {
+      const int32_t gate_up = b.moe.gate_up >= 0 ? b.moe.gate_up : b.moe.gate;
+      few_rows = few_rows || (mxfp4(gate_up) && mxfp4(b.moe.down) &&
+                              int64_t(4096) * b.moe.top_k < int64_t(256) * b.moe.n_experts);
+    }
+  const double free_gb = double(free_bytes) / 1e9;
+  const double few_rows_gb = sm_major == 9 ? 16 : 24;
+  return free_gb >= 48 || (few_rows && free_gb >= few_rows_gb) ? 8192
+         : free_gb >= 16                                    ? 4096
+         : free_gb >= 8                                     ? 2048
+                                                            : 1024;
+}
+
 int Engine::auto_prefill_chunk() const {
   flyx_memory_info info{};
   if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return 1024;
-  const double free_gb = double(info.free) / 1e9;
-  return free_gb >= 16 ? 4096 : free_gb >= 8 ? 2048 : 1024;
+  return prefill_chunk_for(info.free, model_->desc(), device_.sm_major);
 }
 
 bool Engine::give_back() {
@@ -841,6 +922,15 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     if (!opt_.chat_template.empty()) return *err = chat_err, false;
     if (opt_.verbose) log::warn("flyx: no chat: %s", chat_err.c_str());
   }
+  // What a spent thinking budget refuses, as the tokenizer has it: the vocabulary read once, here, so that preparing a
+  // request (on the scheduler's thread) reads none of it.
+  for (bool calls : {false, true}) {
+    const interfaces::SpentBudget* rule = chat_.spent_budget(calls);
+    thinking_refusals_[calls ? 1 : 0] =
+        rule ? std::make_shared<const ThinkingBudget::Refusals>(
+                   *rule, tok_.n_tokens(), [&tok = tok_](int32_t id) -> std::string_view { return tok.token_bytes(id); })
+             : nullptr;
+  }
   t[2] = os::now_ms();
   // The device first: the inputs NVFP4 weights take depend on it.
   if (!load_backend(err)) return false;
@@ -910,15 +1000,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   const bool requested_trees = opt_.draft_trees;
   if (opt_.vision && !opt_.mmproj_file.empty() && !model_->vision())
     return *err = "--mmproj " + opt_.mmproj_file + ": file is not a supported vision projector (mmproj)", false;
-  if (opt_.verbose && device_.fp4_inputs == 0 && opt_.activations.empty()) {
-    int nvfp4 = 0;
-    for (int i = 0; i < model_->desc().n_weights; ++i) {
-      const flyx_tensor_view* w = model_->desc().weights[i].t;
-      nvfp4 += w && (w->dtype == FLYX_DT_NVFP4 || w->dtype == FLYX_DT_GGML_NVFP4);
-    }
-    if (nvfp4)
-      log::info("flyx: %d NVFP4 weights take bf16 inputs on this GPU (no FP4 tensor cores)", nvfp4);
-  }
+  if (const std::string modes = activations_summary(model_->desc()); !modes.empty())
+    log::info("flyx: activations (prefill/decode): %s%s", modes.c_str(),
+              device_.fp4_inputs == 0 && modes.find("NVFP4 bf16") != std::string::npos
+                  ? " (no FP4 tensor cores on this GPU)"
+                  : "");
   eos_ = file_.eos_ids();
   model_max_new_ = file_.max_new_tokens();
 
@@ -1377,6 +1463,22 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
               load_adjustments_.back().detail.c_str());
   }
 
+  // Prefill passes past the rounds' rows (these prefilled the timing prompt's 64), where the device loads kernels on
+  // their first launch (a GPU), once the load has succeeded: 256 rows, then twice as many up to the longest pass, the
+  // kernels' configurations changing with the rows (gpt-oss-20b: its experts' tiles by the rows an expert gets).
+  const double warm_t0 = os::now_ms();
+  if (device_.sm_major > 0 && opt_.warm_prefill) {
+    std::vector<int> lengths;
+    for (int n = 256; n < 2 * prefill_chunk_; n *= 2) {
+      const int len = std::min(n, prefill_chunk_) / prefill_align_ * prefill_align_;
+      if (len > 64 && (lengths.empty() || len > lengths.back())) lengths.push_back(len);
+    }
+    if (const std::string why = spec::warm_prefill(api_, bm_, plans_.prefill, lengths, timing_prompt());
+        !why.empty() && opt_.verbose)
+      log::info("flyx: prefill warm-up stopped at %s", why.c_str());
+  }
+  const double warm_ms = os::now_ms() - warm_t0;
+
   // Record effective active drafter weight precision directly from the backend (ABI 48).
   if (drafter_ != "none" && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
@@ -1418,10 +1520,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   t[6] = os::now_ms();
   if (opt_.verbose)
     log::info("flyx: load %.2f s: file %.2f s (%s), tokenizer and chat template %.2f s, backend library "
-              "%.2f s, model %.2f s, backend open %.2f s, plans %.2f s, rounds timed %.2f s, memory %.2f s",
+              "%.2f s, model %.2f s, backend open %.2f s, plans %.2f s, rounds timed %.2f s, prefill warm-up %.2f s, "
+              "memory %.2f s",
               (t[6] - t[0]) / 1000, (t[1] - t[0]) / 1000, ahead.what().c_str(), (t[2] - t[1]) / 1000,
               (t[3] - t[2]) / 1000, (t[4] - t[3]) / 1000, (t[5] - t[4]) / 1000, lower_ms_ / 1000, timed_ms_ / 1000,
-              std::max(0.0, t[6] - t[5] - lower_ms_ - timed_ms_) / 1000);
+              warm_ms / 1000, std::max(0.0, t[6] - t[5] - lower_ms_ - timed_ms_ - warm_ms) / 1000);
   return true;
 }
 

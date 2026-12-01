@@ -140,6 +140,128 @@ void pieces_and_alias() {
   require(!counted || held_now() <= before + int64_t(2 * kMiB), "device_alias: the memory back when released");
 }
 
+// plane_gap: room for 16 rows of K values, never less for a wider K, and 16 rows of each of the three planes in a
+// round set's first 2 MiB page up to K = 16384; the spacings measured (launch.cu) at the K of the shapes they were
+// measured on.  lay_out: a round set's 1..16-row GEMMs' planes first, planes_at into it (0, or an NVFP4 stack's on
+// its GPU: gemm_tuning_nvfp4_planes_at, a table's nvfp4_planes_kib, which the RTX PRO 6000's sets), each
+// plane_gap(K) past the last for rows of K values, before anything else of the scratch; another scratch's one after
+// the other, min(rows, 16) rows of k_max values apart, between its 8-bit staging and its pairs (in the union with its
+// prefill rows); every plane of up to 16 rows of up to k_max values in the room sized for them, as carved from any
+// 256-byte boundary.
+void scratch_planes() {
+  constexpr size_t kPage = size_t(2) << 20;
+  auto addr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  size_t most_at = 0;  // the farthest offset any table gives
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const int tuning = gemm_tuning_named(names.substr(at, end - at).c_str());
+    most_at = std::max(most_at, gemm_tuning_nvfp4_planes_at(tuning));
+    at = end + 2;
+  }
+  require(most_at == gemm_tuning_nvfp4_planes_at(gemm_tuning_named("rtxpro6000")), "the tables' offsets listed");
+  size_t last = 0;
+  for (int K = 32; K <= 32768; K += 32) {
+    const size_t gap = plane_gap(K);
+    require(gap >= size_t(16) * K && gap >= last, "plane_gap: room for 16 rows, no less for a wider K");
+    require(K > 16384 || most_at + (2 * gap + size_t(16) * K) * sizeof(bf16) <= kPage,
+            "plane_gap: 16 rows of each plane in a round set's first page");
+    last = gap;
+  }
+  const std::pair<int, int> measured[] = {{1536, 512},  {2880, 512},  {4096, 512},   {5120, 512},
+                                          {6144, 512},  {12288, 512}, {15360, 512},  {17408, 768},
+                                          {20480, 768}, {25600, 1024}, {28672, 1024}};  // K, KiB
+  for (const auto& [K, kib] : measured)
+    require(plane_gap(K) * sizeof(bf16) == size_t(kib) << 10, "plane_gap: the spacings measured");
+  // an NVFP4 stack's planes 192 KiB into its round set on the RTX PRO 6000 (its table and the Workstation Edition's,
+  // which inherits it), none on the L40S, H100 and A100 (measured: the RTX PRO 6000's table) or without a table
+  require(gemm_tuning_nvfp4_planes_at(gemm_tuning_named("rtxpro6000")) == size_t(192) << 10 &&
+              gemm_tuning_nvfp4_planes_at(gemm_tuning_named("rtxpro6000ws")) == size_t(192) << 10 &&
+              gemm_tuning_nvfp4_planes_at(gemm_tuning_named("l40s")) == 0 &&
+              gemm_tuning_nvfp4_planes_at(gemm_tuning_named("h100sxm")) == 0 && gemm_tuning_nvfp4_planes_at(-1) == 0,
+          "the tables' NVFP4 planes offsets");
+  for (int k_max : {64, 1536, 2880, 5760, 12288, 16384, 17408, 20480, 24576, 25600, 28672})
+    for (int rows : {1, 8, 16, 64, 1024})
+      for (bool q8 : {false, true})
+        for (size_t where : {kPlanesStaged, size_t(0), size_t(192) << 10})
+          for (size_t at : {size_t(0), size_t(256), size_t(77) * 256}) {
+            const bool first = where != kPlanesStaged;
+            const size_t bytes = scratch_bytes(rows, k_max, q8, false, true, true, where);
+            unsigned char* base = reinterpret_cast<unsigned char*>(uintptr_t(1) << 40) + at;
+            // aborts where the sizing falls short
+            const Scratch s = scratch_carve(base, bytes, rows, k_max, q8, false, true, true, where);
+            const int r16 = std::min(rows, 16);
+            const size_t fixed = size_t(r16) * k_max;
+            const uintptr_t end = addr(s.planes) + (2 * (first ? plane_gap(k_max) : fixed) + fixed) * sizeof(bf16);
+            require(s.planes_rows == r16 && s.planes_k == k_max && s.planes_gap == (first ? 0 : fixed),
+                    "the planes' rows, K and spacing");
+            for (int K : {32, std::max(32, k_max / 64 * 32), k_max})
+              for (int r : {1, r16}) {
+                const size_t gap = first ? plane_gap(K) : fixed;
+                for (int i = 0; i < 3; ++i)
+                  require(addr(s.plane(i, r, K, "the test")) == addr(s.planes) + i * gap * sizeof(bf16) &&
+                              addr(s.plane(i, r, K, "the test")) + size_t(r) * K * sizeof(bf16) <= end,
+                          "plane(): each the spacing past the last, in the planes' room");
+              }
+            if (first)
+              require(addr(s.planes) == addr(base) + where &&
+                          end <= addr(s.row_scale) && end <= addr(s.q8) && (!s.abuf || end <= addr(s.abuf)),
+                      "a round set's planes first, nothing else among them");
+            else
+              require(addr(s.planes) >= addr(s.q8_scale) + size_t(std::max(rows, 16)) * k_max / 32 * sizeof(float) &&
+                          end <= addr(s.pairs),
+                      "another scratch's planes between its 8-bit staging and its pairs");
+          }
+}
+
+// A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
+// planes at the arena's start (for an NVFP4 stack its table's offset on), plane_gap(K) apart, whatever the context, the
+// prefill passes and the rest the arena holds (a K/V cache as long as the context, 8-bit staging, a wide round set's
+// rows); the arena from a boundary of the mapping's granularity where the driver maps memory in pieces; what the
+// arena holds the dry run's count.
+void round_planes_placement() {
+  CK(cudaSetDevice(0));
+  auto addr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  for (int k_max : {5760, 17408, 25600})
+    for (bool q8 : {false, true})
+      for (int wide : {FLYX_MAX_ROWS, FLYX_MAX_WIDE_ROWS})
+        for (int ctx : {64, 8205, 32768})
+          for (int pass : {0, 8192})
+            for (bool fp4 : {false, true}) {  // an NVFP4 stack on the RTX PRO 6000's table, or not
+              flyx_bmodel m;
+              if (fp4) m.opt.kernels.tuning = gemm_tuning_named("rtxpro6000");
+              m.hidden = 64;
+              m.vocab = 4096;
+              m.need.k_max = k_max;
+              m.need.q8 = q8;
+              m.need.fp4 = fp4;
+              m.wide_rows = wide;
+              m.prefill_rows = pass;
+              m.states.kv = {KvSpec{1, 2, 64}};
+              const flyx_seq_layout layout{ctx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0};
+              flyx_seq* seq = nullptr;
+              require(seq_new_in(&m, &layout, &seq) == 0 && seq, "a session");
+              const Scratch& sc = seq->own.scratch;
+              const uintptr_t planes =
+                  addr(seq->dev_arena) + (fp4 ? gemm_tuning_nvfp4_planes_at(m.opt.kernels.tuning) : 0);
+              for (int K : {64, 5120, k_max})
+                for (int i = 0; i < 3; ++i)
+                  require(addr(sc.plane(i, 16, K, "the test")) == planes + i * plane_gap(K) * sizeof(bf16),
+                          "the round set's planes from the start of the session's arena, or the table's offset on");
+              const uintptr_t end = planes + (2 * plane_gap(k_max) + size_t(16) * k_max) * sizeof(bf16);
+              require(end <= addr(sc.row_scale) && end <= addr(sc.q8) &&
+                          (wide > FLYX_MAX_ROWS) == (sc.abuf != nullptr) && (!sc.abuf || end <= addr(sc.abuf)) &&
+                          end <= addr(seq->kv.at(0).k) && end <= addr(seq->kv.at(0).v),
+                      "nothing else among the planes");
+              require(!seq->arena_pieces.va || addr(seq->dev_arena) % vmm_granularity() == 0,
+                      "the arena from a boundary of the granularity");
+              require(seq->dev_arena_off == seq->dev_arena_cap &&
+                          seq->allocs.size() == (seq->arena_pieces.va ? 0u : 1u),
+                      "the arena as the dry run sized it");
+              seq_free(seq);
+            }
+}
+
 void residual_query_extent() {
   RelAttnBlock a;
   a.hidden = 2304;
@@ -180,6 +302,129 @@ void drafter_dimensions() {
   require(kernel_limits(desc, &why), "largest padded DSpine tap row");
   ++desc.hidden;
   require(!kernel_limits(desc, &why), "DSpine tap padding would overflow");
+}
+
+// A clustered assistant head is refused at load unless cluster_head_pick can score it: its bf16 rows, no softcap.
+void clustered_assistant_head() {
+  flyx_bmodel m;
+  m.hidden = m.states.ring_width = 64;
+  HeadBlock h;
+  h.hidden = 32;
+  h.vocab = 512;
+  h.w = reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
+  KvSharedMtpBlock g;
+  g.target_hidden = 64;
+  g.head = 0;
+  g.n_centroids = 16;
+  m.blocks = {h, g};
+  std::string why;
+  require(supported(&m, g, &why), "a clustered assistant head of bf16 rows");
+  h.softcap = 30.f;
+  m.blocks[0] = h;
+  require(!supported(&m, g, &why), "a clustered assistant head with a softcap is refused");
+  h.softcap = 0.f;
+  h.w = nullptr;
+  h.wb.data = reinterpret_cast<const uint8_t*>(uintptr_t(16));
+  m.blocks[0] = h;
+  require(!supported(&m, g, &why), "a clustered assistant head of GGML blocks is refused");
+  g.n_centroids = 0;
+  require(supported(&m, g, &why), "an assistant head scored whole, of GGML blocks");
+}
+
+// An FP8 cache is refused at load where its kernels do not take the attention's shape, head dim 512 (Gemma 4's global
+// layers) among them, with the shapes an FP8 cache takes.
+void fp8_cache_shapes() {
+  flyx_bmodel m;
+  KvSpec k;
+  k.nkv = 4;
+  k.hd = 512;
+  k.fp8 = true;
+  m.states.kv = {k};
+  AttnBlock a;
+  a.hd = 512;
+  a.rot = 128;
+  a.nh = 16;
+  a.nkv = 4;
+  a.kv = 0;
+  std::string why;
+  require(!supported(&m, a, &why) && why.find("head dim 256 or less") != std::string::npos,
+          "an FP8 cache at head dim 512 is refused with the head dims FP8 caches take");
+  a.hd = m.states.kv[0].hd = 256;
+  a.rot = 64;
+  require(supported(&m, a, &why), "an FP8 cache at head dim 256, 4 query heads a KV head");
+}
+
+// An attention block with a norm after o (Gemma's) takes no adapters (its out projection's adapter adds to the
+// residual past the norm): refused at load, not at its first pass.
+void post_norm_adapters() {
+  flyx_bmodel m;
+  m.states.kv = {KvSpec{}};
+  AttnBlock a;
+  a.hidden = a.hd = 64;
+  a.nh = a.nkv = 1;
+  a.kv = 0;
+  a.lora.rank = 8;
+  std::string why;
+  require(supported(&m, a, &why), "an attention block's adapters without a norm after o");
+  a.post_norm.w = reinterpret_cast<float*>(uintptr_t(16));  // only the pointer's presence is read
+  require(!supported(&m, a, &why) && why.find("norm after o") != std::string::npos,
+          "adapters on an attention block with a norm after o are refused");
+  a.lora.rank = 0;
+  require(supported(&m, a, &why), "a norm after o without adapters");
+}
+
+// MTP's, EAGLE-4's and DV's drafts gather the target's embedding rows as stored: each is refused beside an embedding
+// with a scale (Gemma's), and opens beside one without.
+void drafters_beside_scaled_embedding() {
+  flyx_bmodel m;
+  m.hidden = m.states.ring_width = 64;
+  m.states.kv = {KvSpec{}};
+  EmbedBlock e;
+  e.hidden = 64;
+  AttnBlock a;
+  a.hidden = a.hd = 64;
+  a.nh = a.nkv = 1;
+  a.kv = 0;
+  MtpBlock t;
+  t.embed = 0;
+  t.attn = 1;
+  Eagle4Block g;
+  g.hidden = g.target_hidden = 64;
+  g.vocab = 512;
+  g.n_cands = 64;
+  g.embed = 0;
+  g.attn = a;
+  DvBlock v;
+  v.hidden = 64;
+  v.topk = v.res_k = 16;
+  v.embed = 0;
+  std::string why;
+  for (const bool with_scale : {false, true}) {
+    e.scale = with_scale ? 8.f : 1.f;
+    m.blocks = {e, a};
+    require(supported(&m, t, &why) != with_scale, with_scale ? "an MTP layer beside a scaled embedding is refused"
+                                                             : "an MTP layer beside an embedding as stored opens");
+    require(supported(&m, g, &why) != with_scale, with_scale ? "EAGLE-4 beside a scaled embedding is refused"
+                                                             : "EAGLE-4 beside an embedding as stored opens");
+    require(supported(&m, v, &why) != with_scale, with_scale ? "DV beside a scaled embedding is refused"
+                                                             : "DV beside an embedding as stored opens");
+  }
+}
+
+// Sessions' rounds launch together only on the attention attn_rows runs: a plain block's, not one that reads
+// another block's K/V (kv_shared), whose w_in holds q alone.
+void batched_attention() {
+  AttnBlock a;
+  a.hd = 64;
+  a.scale = 0.125f;  // 1 / sqrt(hd)
+  Block blk = a;
+  flyx_plan p{};
+  p.nodes = {flyx_node{FLYX_NODE_RUN, 0, 0}};
+  p.block = {&blk};
+  require(batch_takes(&p), "a plain attention block's rounds are batched");
+  a.kv_shared = true;
+  blk = a;
+  require(!batch_takes(&p), "an attention block reading another's K/V is not batched");
 }
 
 void staging_width() {
@@ -518,6 +763,39 @@ void vision_estimates() {
           "mixed-format Q/K/V estimate uses the upload format of the stack");
 }
 
+// A table whose rows a pass gathers by token (an embedding's, Gemma 4's per-layer inputs') is counted where bind()
+// puts it: in host memory under embed=host (and auto without the room) unless a head reads it, else on the GPU.
+void token_table_estimates() {
+  const flyx_tensor_view table{"table", FLYX_DT_BF16, 2, {8, 64}, nullptr, 8 * 64 * 2};
+  const flyx_weight weights[] = {{&table}, {&table}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed.table = 0;
+  blocks[1].kind = FLYX_BLOCK_PER_LAYER_INPUT;
+  blocks[1].per_layer_input.table = 1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;  // tied to the embedding, from n_blocks 3
+  blocks[2].head.w = 0;
+  flyx_model_desc desc{};
+  desc.blocks = blocks;
+  desc.n_blocks = 2;
+  desc.weights = weights;
+  desc.n_weights = 2;
+  flyx_open_options opts{};
+  flyx_load_estimate est{};
+  const uint64_t bytes = 8 * 64 * 2;
+  for (const char* embed : {"embed=host", "embed=auto"}) {  // auto: host, no 32 GB to spare (free_vram 0)
+    opts.options = embed;
+    require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == 0,
+            "the embedding and the per-layer input table in host memory");
+  }
+  opts.options = "embed=gpu";
+  require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == 2 * bytes, "both tables on the GPU");
+  desc.n_blocks = 3;
+  opts.options = "embed=host";
+  require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == bytes,
+          "an embedding a head reads on the GPU under embed=host");
+}
+
 // Three distinct floating projections: the target's MLP, DSpine's fc and a co-loaded DSpark layer's q.
 // The K/V a position the estimate counts (target_kv_bytes_per_position, which places FLYX_KV_AUTO's switch): the
 // target's full-attention caches, FP8 with their scales or binary16; not a sliding window's ring (Inkling-2's 40
@@ -610,23 +888,111 @@ void companion_estimates() {
   }
 }
 
+// Gemma 4's assistant counted as the drafter bind() binds: its layers' linears and projections at MTP's precision
+// (NVFP4 under auto, a wide one's), its own head, clusters and token order as stored, its layers' norms beside them.
+struct AssistantDesc {
+  flyx_tensor_view matrix{"matrix", FLYX_DT_BF16, 2, {3, 64}, nullptr, 3 * 128};
+  flyx_tensor_view vec{"vec", FLYX_DT_F32, 1, {64}, nullptr, 64 * 4};
+  flyx_tensor_view scalar{"scalar", FLYX_DT_F32, 1, {1}, nullptr, 4};
+  flyx_tensor_view order{"order", FLYX_DT_I32, 1, {8}, nullptr, 8 * 4};
+  // 0: none (what a field left 0 names); 1..7 the linears, 8 the head, 9 the centroids, 10 the token order, 11..13
+  // the norms and the layer scalar
+  flyx_weight weights[14] = {{},        {&matrix}, {&matrix}, {&matrix}, {&matrix}, {&matrix}, {&matrix},
+                             {&matrix}, {&matrix}, {&matrix}, {&order},  {&vec},    {&vec},    {&scalar}};
+  flyx_block blocks[4]{};
+  flyx_model_desc desc{};
+  static constexpr uint64_t kLinears = 7, kBf16 = 3 * 128, kNvfp4 = 3 * 40, kQ8 = 3 * 64 + 3 * 2 * 2;
+  static constexpr uint64_t kFixed = 3 * 128 + 3 * 128 + 8 * 4 + 64 * 4 + 64 * 4 + 4;  // head, centroids, order, ...
+
+  AssistantDesc() {
+    flyx_attn_block& a = blocks[0].attn;  // its layer: q only (the target's K/V), o, its norm, its norm after o
+    blocks[0].kind = FLYX_BLOCK_ATTN;
+    a.kv_shared = 1;
+    a.q = 1, a.o = 2, a.k = a.v = -1;
+    a.norm.w = 11, a.q_norm.w = a.k_norm.w = -1;
+    a.has_post_norm = 1, a.post_norm.w = 12;
+    flyx_mlp_block& f = blocks[1].mlp;
+    blocks[1].kind = FLYX_BLOCK_MLP;
+    f.gate = 3, f.up = 4, f.down = 5;
+    f.norm.w = -1;
+    f.has_out_scale = 1, f.out_scale = 13;
+    blocks[2].kind = FLYX_BLOCK_HEAD;  // its own
+    blocks[2].head.w = 8;
+    blocks[2].head.norm.w = -1;
+    flyx_kv_shared_mtp_block& g = blocks[3].kv_shared_mtp;
+    blocks[3].kind = FLYX_BLOCK_KV_SHARED_MTP;
+    g.hidden = 1024;  // a wide one's
+    g.first_layer = 0, g.layers = 1;
+    g.head = 2, g.target_head = -1, g.embed = -1;
+    g.pre_proj = 6, g.post_proj = 7;
+    g.centroids = 9, g.token_order = 10;
+    desc.blocks = blocks;
+    desc.n_blocks = 4;
+    desc.weights = weights;
+    desc.n_weights = 14;
+  }
+  // its draft weights' bytes as estimated under draft_weights (the open options') and their savings in NVFP4
+  std::pair<uint64_t, uint64_t> estimate(int32_t draft_weights) {
+    flyx_open_options opts{};
+    opts.draft_weights = draft_weights;
+    flyx_load_estimate est{};
+    require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == est.draft_weights_bytes,
+            "the assistant's weights, all a drafter's");
+    return {est.draft_weights_bytes, est.draft_compact_savings};
+  }
+};
+
+void assistant_estimates() {
+  AssistantDesc a;
+  using A = AssistantDesc;
+  const auto nvfp4 = std::make_pair(A::kLinears * A::kNvfp4 + A::kFixed, uint64_t(0));
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "a wide assistant's linears in NVFP4 under auto");
+  const auto stored = std::make_pair(A::kLinears * A::kBf16 + A::kFixed, A::kLinears * (A::kBf16 - A::kNvfp4));
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) == stored, "the assistant's linears as stored under exact");
+  // Under auto a narrow one (512 wide or less: E2B's and E4B's, 256) keeps them as stored; its block's request
+  // (float_weights) decides over its width, an explicit draft_weights over both.
+  flyx_kv_shared_mtp_block& g = a.blocks[3].kv_shared_mtp;
+  for (const int narrow : {256, 512}) {
+    g.hidden = narrow;
+    require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == stored, "a narrow assistant's linears as stored under auto");
+    require(a.estimate(FLYX_DRAFT_WEIGHTS_NVFP4) == nvfp4, "an explicit nvfp4 over its width");
+  }
+  g.float_weights = FLYX_DRAFT_WEIGHTS_NVFP4;
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "a narrow assistant asking for NVFP4");
+  g.hidden = 1024;
+  g.float_weights = FLYX_DRAFT_WEIGHTS_EXACT;
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == stored, "a wide assistant asking for its linears as stored");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_NVFP4) == nvfp4, "an explicit nvfp4 over its request");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_Q8).first == A::kLinears * A::kQ8 + A::kFixed, "an explicit q8 over it");
+  g.float_weights = FLYX_DRAFT_WEIGHTS_Q8;
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO).first == A::kLinears * A::kQ8 + A::kFixed,
+          "an assistant asking for Q8_0");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) == stored, "an explicit exact over it");
+}
+
 void expert_estimates() {
   constexpr int e = 2, n = 3, k = 256;
-  struct Case { int dtype, file_row, device_row; bool packed, scale; };
+  // MXFP4: 8 blocks a row, 16 bytes of codes and a binary16 scale each; with MXFP8 inputs their E8M0 exponents on a
+  // 16-byte stride, in place of the scales (every pass MXFP8) or beside them (8-bit rounds)
+  struct Case { int dtype, file_row, device_row; bool packed, scale; int act = FLYX_ACT_FORMAT; };
   for (const auto& c : {
            Case{FLYX_DT_GGML_Q4_K, 144, 148, true, false}, Case{FLYX_DT_GGML_Q4_K, 144, 148, true, true},
            Case{FLYX_DT_GGML_Q4_K, 144, 512, false, true}, Case{FLYX_DT_GGML_Q8_0, 272, 272, true, false},
            Case{FLYX_DT_GGML_NVFP4, 144, 144, true, false}, Case{FLYX_DT_GGML_NVFP4, 144, 144, false, true},
-           Case{FLYX_DT_F32, 1024, 512, true, true}, Case{FLYX_DT_BF16, 512, 512, true, false}}) {
+           Case{FLYX_DT_F32, 1024, 512, true, true}, Case{FLYX_DT_BF16, 512, 512, true, false},
+           Case{FLYX_DT_GGML_MXFP4, 136, 144, true, false},
+           Case{FLYX_DT_GGML_MXFP4, 136, 144, true, false, FLYX_ACT_MXFP8},
+           Case{FLYX_DT_GGML_MXFP4, 136, 160, true, false, FLYX_ACT_MXFP8_Q8}}) {
     std::vector<uint8_t> data(e * n * c.file_row);
     float scales[e] = {1.f, 2.f};
     flyx_tensor_view v{"experts", c.dtype, 3, {e, n, k}, data.data(), data.size()};
     flyx_tensor_view s{"scales", FLYX_DT_F32, 1, {e}, scales, sizeof(scales)};
-    flyx_weight w{&v, nullptr, c.scale ? &s : nullptr};
+    flyx_weight w{&v, nullptr, c.scale ? &s : nullptr, c.act};
     flyx_block b{};
     b.kind = FLYX_BLOCK_MOE;
     b.moe.gate_up = b.moe.down = 0;
     b.moe.router = -1;
+    b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
     flyx_model_desc d{};
     d.weights = &w;
     d.n_weights = 1;
@@ -646,6 +1012,101 @@ void expert_estimates() {
   }
 }
 
+// The planes WeightLoader::expert_mat stages for MXFP4 experts with MXFP8 or 8-bit inputs, as the host packs them:
+// gpt-oss's gate and up stacked expert by expert, random blocks (every exponent), K 2880 (90 units: E8M0 rows of 96
+// bytes, 6 of them zeros), more rows than a staging slot holds in every mode (chunks starting inside an expert, the
+// last one short).  Every pass MXFP8: no scales; 8-bit rounds: the scales beside the exponents; q8: no exponents.
+void expert_staging() {
+  constexpr size_t E = 4, N = 11000, K = 2880, units = K / 32, pitch = 96, file_row = units * 17, rows = E * 2 * N;
+  require(mxfp4_e8_pitch(int(K)) == int(pitch), "E8M0 rows of 90 units on 96 bytes");
+  std::vector<uint8_t> gate(E * N * file_row), up(gate.size());
+  uint32_t h = 2166136261u;
+  for (auto* v : {&gate, &up})
+    for (uint8_t& b : *v) b = uint8_t((h = h * 1664525u + 1013904223u) >> 24);
+  // the stack's rows as the host packs them: expert e's gate rows, then its up rows
+  std::vector<uint8_t> codes(rows * units * 16), e8(rows * pitch, 0);
+  std::vector<uint16_t> scales(rows * units);
+  for (size_t r = 0; r < rows; ++r) {
+    const size_t e = r / (2 * N), j = r % (2 * N);
+    const uint8_t* src = (j < N ? gate : up).data() + (e * N + j % N) * file_row;
+    blocks_pack(FLYX_DT_GGML_MXFP4, src, units, codes.data() + r * units * 16, scales.data() + r * units);
+    blocks_e8m0(src, units, e8.data() + r * pitch);
+  }
+  for (int act : {FLYX_ACT_MXFP8, FLYX_ACT_MXFP8_Q8, FLYX_ACT_Q8}) {
+    const int64_t shape[3] = {int64_t(E), int64_t(N), int64_t(K)};
+    flyx_tensor_view vg{"gate", FLYX_DT_GGML_MXFP4, 3, {shape[0], shape[1], shape[2]}, gate.data(), gate.size()};
+    flyx_tensor_view vu{"up", FLYX_DT_GGML_MXFP4, 3, {shape[0], shape[1], shape[2]}, up.data(), up.size()};
+    flyx_weight ws[2] = {{&vg, nullptr, nullptr, act}, {&vu, nullptr, nullptr, act}};
+    flyx_model_desc d{};
+    d.weights = ws;
+    d.n_weights = 2;
+    flyx_bmodel m;
+    WeightLoader loader(&m, d);
+    const ExpertMat em = loader.expert_mat(std::vector<int>{0, 1});
+    loader.finish();
+    const size_t slot_rows = (kLoadSlotBytes - 32) / (units * 16 + (act == FLYX_ACT_MXFP8 ? 0 : units * 2) +
+                                                      (act == FLYX_ACT_Q8 ? 0 : pitch));
+    require(rows > 2 * slot_rows && rows % slot_rows && (slot_rows % (2 * N)) % N, "chunks inside the experts");
+    auto plane = [](const void* dev_ptr, size_t bytes) {
+      std::vector<uint8_t> v(bytes);
+      CK(cudaMemcpy(v.data(), dev_ptr, bytes, cudaMemcpyDeviceToHost));
+      return v;
+    };
+    const auto* sb = reinterpret_cast<const uint8_t*>(scales.data());
+    const std::vector<uint8_t> scale_bytes(sb, sb + scales.size() * sizeof(uint16_t));
+    require(size_t(em.n_experts) == E && size_t(em.N) == 2 * N && plane(em.blk.data, codes.size()) == codes,
+            "the staged codes");
+    require(act == FLYX_ACT_MXFP8 ? !em.blk.scales : plane(em.blk.scales, scale_bytes.size()) == scale_bytes,
+            "the staged scales, where rounds read them");
+    require(act == FLYX_ACT_Q8 ? !em.blk.e8 : plane(em.blk.e8, e8.size()) == e8,
+            "the staged E8M0 exponents, rows of 96 bytes ending in zeros");
+  }
+}
+
+// The MXFP8 pass kernels' offsets in 32 bits (kernel_limits, before a load allocates): the experts' codes and a
+// prefill pass's staged rows under 4 GiB; and bf16 or MXFP8 inputs on MXFP4 experts kept packed alone (mxfp4_inputs).
+// Shapes alone: nothing is read or allocated.
+void mxfp8_limits() {
+  flyx_tensor_view gu{"gate_up", FLYX_DT_GGML_MXFP4, 3, {128, 2 * 2880, 2880}};
+  flyx_tensor_view dn{"down", FLYX_DT_GGML_MXFP4, 3, {128, 2880, 2880}};
+  flyx_weight ws[2] = {{&gu, nullptr, nullptr, FLYX_ACT_MXFP8}, {&dn, nullptr, nullptr, FLYX_ACT_MXFP8}};
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  b.moe.hidden = b.moe.inter = 2880;
+  b.moe.n_experts = 128;
+  b.moe.top_k = 4;
+  b.moe.gate_up = 0, b.moe.down = 1;
+  b.moe.gate = b.moe.up = b.moe.post_conv = -1;
+  flyx_model_desc d{};
+  d.weights = ws;
+  d.n_weights = 2;
+  d.blocks = &b;
+  d.n_blocks = 1;
+  std::string why;
+  require(kernel_limits(d, &why), "gpt-oss-120b's experts with MXFP8 inputs (1.06 GB of codes a matrix)");
+  b.moe.n_experts = 1024;  // 8.5 GB of codes
+  require(!kernel_limits(d, &why) && why.find("32-bit") != std::string::npos, "experts' codes past 4 GiB");
+  for (auto& w : ws) w.activations = FLYX_ACT_MXFP8_Q8;
+  require(!kernel_limits(d, &why), "... with MXFP8 inputs in passes alone");
+  for (auto& w : ws) w.activations = FLYX_ACT_Q8;
+  require(kernel_limits(d, &why), "... with 8-bit inputs: no 32-bit offsets");
+  for (auto& w : ws) w.activations = FLYX_ACT_MXFP8;
+  b.moe.n_experts = 64;
+  b.moe.top_k = 64;
+  b.moe.inter = 8192;  // 16384 rows x 64 x 8192: 8.6 GB staged for the down pass
+  require(!kernel_limits(d, &why) && why.find("32-bit") != std::string::npos, "a pass's staged rows past 4 GiB");
+  b.moe.inter = 2048;  // 2.1 GB
+  require(kernel_limits(d, &why), "a pass's staged rows under 4 GiB");
+
+  for (int act : {FLYX_ACT_BF16, FLYX_ACT_MXFP8, FLYX_ACT_MXFP8_Q8}) {
+    for (auto& w : ws) w.activations = act;
+    require(!mxfp4_inputs(d, false, &why) && why.find("blocks=bf16") != std::string::npos,
+            "bf16 and MXFP8 inputs on MXFP4 experts decoded at load (blocks=bf16): refused");
+    require(mxfp4_inputs(d, true, &why) == (act == FLYX_ACT_BF16 || moe_mxfp4_mxfp8_supported()),
+            "bf16 and MXFP8 inputs on MXFP4 experts kept packed");
+  }
+}
+
 void packed_drafter(bool compact) {
   constexpr int cols = 64;
   std::vector<uint8_t> data(68);  // two zero Q8_0 blocks
@@ -662,6 +1123,29 @@ void packed_drafter(bool compact) {
   require(compact ? lin.q && m.bytes == 40 : lin.packed() && m.bytes == 68, "packed drafter policy and bytes");
   // What is reported is what the drafter holds: a Q8_0 file kept packed under auto is q8, not the nvfp4 asked.
   require(std::string(held_precision({&lin})) == (compact ? "nvfp4" : "q8"), "a drafter's precision as it is held");
+}
+
+// Gemma 4's assistant's own head gets a 1-bit copy where its drafts score it whole, none where it is clustered (its
+// drafts score its best clusters' tokens on the head itself).
+void assistant_head_copy() {
+  for (const int clusters : {0, 16}) {
+    flyx_bmodel m;
+    HeadBlock h;
+    h.hidden = 128;
+    h.vocab = kDraftPickFloats;
+    const size_t n = size_t(h.vocab) * size_t(h.hidden);
+    h.w = m.alloc<bf16>(n);
+    CK(cudaMemset(h.w, 0, n * sizeof(bf16)));
+    KvSharedMtpBlock g;
+    g.head = 0;
+    g.n_centroids = clusters;
+    m.blocks = {h, g};
+    m.kv_shared_mtp_block = 1;
+    make_draft_weights(&m);
+    const bool copied = block<HeadBlock>(&m, 0).coarse.bits != nullptr;
+    require(copied == !clusters, clusters ? "no 1-bit copy of a clustered assistant head"
+                                          : "a 1-bit copy of an assistant head scored whole");
+  }
 }
 
 void held_labels() {
@@ -797,12 +1281,22 @@ int main() {
   using namespace flyx::cuda;
   try {
     vision_estimates();
+    token_table_estimates();
     companion_estimates();
     kv_estimates();
     copy_layout();
+    assistant_estimates();
     expert_estimates();
+    expert_staging();
+    mxfp8_limits();
     residual_query_extent();
+    scratch_planes();
     drafter_dimensions();
+    clustered_assistant_head();
+    fp8_cache_shapes();
+    post_norm_adapters();
+    drafters_beside_scaled_embedding();
+    batched_attention();
     staging_width();
     strata_scratch_rows();
     copy_chunk_plans();
@@ -813,10 +1307,12 @@ int main() {
     oom_paths();
     memory_figures();
     pieces_and_alias();
+    round_planes_placement();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
     packed_drafter(true);
+    assistant_head_copy();
     held_labels();
     env_aliases();
   } catch (const std::exception& e) {

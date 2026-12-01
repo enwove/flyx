@@ -17,6 +17,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   int k = 0;  // largest GEMM K
   int pass0_pushes = 0;
   bool has_rel_attn = false;
+  bool mxfp4_moe = false, other_moe = false;  // sparse MoEs with MXFP4 experts, and with others
+  bool nvfp4_moe = false;                     // ... with NVFP4 experts (not GGML blocks)
   auto ks = [&](std::initializer_list<int> l) { k = std::max(k, std::max(l)); };
   // lora_down_rows' slice sums a row: the stacked a's (`linears` of them on the block's input, K `in`), the last's (K
   // `last_in`)
@@ -65,9 +67,18 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       lora_part(4, g->lora.rank, g->hidden, g->v_width());
       if (g->w_in.q8_inputs() || g->w_out.q8_inputs()) n.q8 = true;
       ks({g->hidden, g->v_width(), g->lora.rank});
+    } else if (const auto* q = std::get_if<PerLayerInputBlock>(&blk)) {
+      n.per_layer = std::max(n.per_layer, q->width());
+      n.proj = std::max(n.proj, q->width());  // the embedded rows' projection
+      if (q->w_proj.q8_inputs()) n.q8 = true;
+      ks({q->table.hidden});
     } else if (const auto* f = std::get_if<MlpBlock>(&blk)) {
       n.proj = std::max(n.proj, 2 * f->inter);
       n.act = std::max(n.act, f->inter);
+      if (f->per_layer >= 0) {
+        if (f->w_pl_gate.q8_inputs() || f->w_pl_proj.q8_inputs()) n.q8 = true;
+        ks({f->per_layer_dim});
+      }
       if (!f->w_gu.packed() && !f->w_down.packed()) n.glu = true;
       if (f->w_gu.q8_inputs() || f->w_down.q8_inputs()) n.q8 = true;
       n.lora = std::max(n.lora, 2 * f->lora.rank);
@@ -99,6 +110,9 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.moe_experts = std::max(n.moe_experts, e->n_experts);
       n.moe_topk = std::max(n.moe_topk, e->top_k);
       n.moe_inter = std::max(n.moe_inter, e->inter);
+      (e->down.packed() && e->down.blk.dtype == FLYX_DT_GGML_MXFP4 ? mxfp4_moe : other_moe) = true;
+      if (!e->down.packed() && e->down.q) nvfp4_moe = true;
+      if (e->router_in) n.act = std::max(n.act, e->hidden);  // the router's own input rows (moe_layer)
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
       ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
@@ -108,6 +122,11 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.mtp = true;
       if (t->fc.q8_inputs()) n.q8 = true;
       ks({2 * m->hidden});
+    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
+      n.mtp = true;  // MTP's row buffers: its step's input (mcat, 2 target_hidden), its residual (mx), the ring's (mhn)
+      for (const Lin* l : {&g->pre_proj, &g->post_proj})
+        if (l->q8_inputs()) n.q8 = true;
+      ks({2 * g->target_hidden, g->hidden});
     } else if (const auto* e = std::get_if<Eagle4Block>(&blk)) {
       // MTP's row buffers (mcat, mx, mhn), its taps; its context's q|k|v of a prefill pass go to act (mcat and mhn
       // are in proj's slot there: eagle4_context)
@@ -150,6 +169,23 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   }
   if (has_rel_attn) n.max_bank = std::max(pass0_pushes + 2, 4);
   n.k_max = (k + 63) / 64 * 64;
+  n.moe_mxfp4 = mxfp4_moe && !other_moe;
+  n.moe_pass = (mxfp4_moe || other_moe) && !nvfp4_moe;
+  std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks
+  for (const Block& b : m->blocks)
+    if (const auto* t = std::get_if<MtpBlock>(&b)) {
+      if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
+      if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
+    }
+  n.fp4 = true;
+  for (size_t i = 0; i < m->blocks.size(); ++i) {
+    if (mtp_parts[i]) continue;
+    const Block& b = m->blocks[i];
+    if (const auto* g = std::get_if<GdnBlock>(&b)) n.fp4 = n.fp4 && g->w_in.q && g->w_out.q;
+    else if (const auto* a = std::get_if<AttnBlock>(&b)) n.fp4 = n.fp4 && a->w_in.q && a->w_out.q;
+    else if (const auto* f = std::get_if<MlpBlock>(&b)) n.fp4 = n.fp4 && f->w_gu.q && f->w_down.q;
+    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = false;
+  }
   return n;
 }
 
@@ -159,8 +195,10 @@ int max_drafts(const Block& drafter) {
     return d->dspine ? d->block - 1 : std::max(d->block, FLYX_MAX_ROWS) - 1;
   if (const auto* ds = std::get_if<DSparkBlock>(&drafter)) return ds->block - 1;
   if (const auto* v = std::get_if<DvBlock>(&drafter)) return v->tree_width;
-  return std::holds_alternative<MtpBlock>(drafter) || std::holds_alternative<Eagle4Block>(drafter) ? FLYX_MAX_ROWS - 1
-                                                                                                  : 0;
+  return std::holds_alternative<MtpBlock>(drafter) || std::holds_alternative<Eagle4Block>(drafter) ||
+                 std::holds_alternative<KvSharedMtpBlock>(drafter)
+             ? FLYX_MAX_ROWS - 1
+             : 0;
 }
 
 // Row buffers for R rows; `prefill`: the prefill set (attention partials for
@@ -172,6 +210,21 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const int H = m->hidden;
   auto align_f = [](size_t floats) { return (floats + 63) / 64 * 64; };
   auto f = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
+  // Both allocators give zeroed memory (the tiles' counters too), so carving is all; it does no device work, so
+  // seq_bytes' dry run carves too.
+  // A prefill set's rows in float32 too when NVFP4 weights take NVFP4 inputs.
+  const bool f32_rows = prefill && m->opt.kernels.prefill_fp4;
+  const bool need_glu = prefill && n.glu;
+  const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
+  const size_t planes = prefill ? kPlanesStaged : n.fp4 ? gemm_tuning_nvfp4_planes_at(m->opt.kernels.tuning) : 0;
+  auto carve_scratch = [&] {
+    const size_t bytes = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes);
+    b->scratch =
+        scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes);
+  };
+  // A round set's scratch first, its GEMMs' planes first in it (lay_out): a session's arena starts with its round set
+  // (build_seq), which puts them at the same places in the arena whatever the context and the passes.
+  if (!prefill) carve_scratch();
   b->tokens = static_cast<int*>(alloc(size_t(R) * sizeof(int)));
   b->choice = static_cast<int*>(alloc(size_t(R) * sizeof(int)));
   if (n.mtp && !prefill) {  // a batched MTP step's candidates (mtp_choose)
@@ -193,14 +246,15 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (n.lora) b->lora = f(size_t(R) * n.lora);  // live beside every buffer below: a layer's linears read it
   if (n.lora_part) b->lora_part = f(size_t(std::min(R, kLoraEarlyRows)) * n.lora_part);
   // Prefill attention runs on tensor cores (no partials) above FLYX_MAX_ROWS rows, every head dim the backend
-  // loads (attention_head_dim) included; the split kernel then only takes a last chunk of at most that many rows.
+  // loads (attention_block_head_dim) included; the split kernel then only takes a last chunk of at most that many
+  // rows (at head dim 512 a pass the tensor-core kernel does not take too, a slice at a time: attention()).
   size_t part = 0;
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       const bool flash = m->opt.kernels.attention != kAttnSplit;
       part = std::max(part, prefill ? attention_partial_floats(flash ? std::min(R, FLYX_MAX_ROWS) : R, a->nh, a->hd,
                                                                kPrefillSplits)
-                                    : attention_partial_floats(R, a->nh, a->hd, kRoundSplits));
+                                    : attention_partial_floats(R, a->nh, a->hd, round_splits(a->hd, a->nkv)));
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       part = std::max(part, attention_partial_floats(R, r->nh, r->hd, prefill ? kPrefillSplits : kRoundSplits));
     } else if (const auto* d = std::get_if<DFlashBlock>(&blk); d && !prefill) {
@@ -211,6 +265,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     }
   }
   if (n.feats) b->feats = f(size_t(R) * n.feats);  // DFlash2/DSpark taps survive across layers
+  if (n.per_layer) b->pli = f(size_t(R) * n.per_layer);  // every layer reads its slice
   if (n.max_bank > 0) {
     b->res_bank = f(size_t(n.max_bank) * R * H);
     b->attn_in = f(size_t(3) * R * H);
@@ -245,10 +300,18 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
     b->moe_gu = f(size_t(R) * size_t(n.moe_topk) * gu_or_down);
     b->moe_act = f(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter));
-    const int chunk = std::min(R, 256);
+    // The rows a chunk of the expert GEMMs takes: 256 (the scratch's size bounded), a pass's rows at once where every
+    // expert is MXFP4 (gpt-oss), whose kernels give a row the same bits at any rows an expert gets
+    // (moe_mxfp4_mxfp8_pass, moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass): each expert's weights read once a pass, not
+    // once every 256 rows.
+    // The same for GGML blocks of other types (moe_blocks_q8_wide) and bf16 experts (moe_bf16_pass): 26B-A4B's
+    // 200K-token prompt on an RTX PRO 6000, its experts 30 -> 21 s; the staged rows grow with the chunk (passes of
+    // 4096 rows: 46 MB, from 3).  NVFP4 experts keep chunks of 256.
+    const int chunk = n.moe_mxfp4 || n.moe_pass ? R : std::min(R, 256);
     b->moe_sc.pairs = static_cast<int*>(alloc(size_t(chunk) * size_t(n.moe_topk) * sizeof(int)));
-    b->moe_sc.tasks = static_cast<MoeTask*>(alloc(size_t(chunk) * size_t(n.moe_topk) * sizeof(MoeTask)));
-    b->moe_sc.n_tasks = static_cast<int*>(alloc(sizeof(int)));
+    b->moe_sc.tasks = static_cast<MoeTask*>(
+        alloc(size_t(moe_task_room(chunk * n.moe_topk, n.moe_experts, chunk)) * sizeof(MoeTask)));
+    b->moe_sc.n_tasks = static_cast<int*>(alloc(kMoeTaskClasses * sizeof(int)));
     b->moe_sc.down_buf = b->moe_gu;
     const size_t stage_elems =
         std::max(size_t(chunk) * size_t(H), size_t(chunk) * size_t(n.moe_topk) * size_t(n.moe_inter));
@@ -343,15 +406,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->mhn = f(size_t(R) * H);
     }
   }
-  // Both allocators give zeroed memory (the tiles' counters too), so carving is all; it does no device work, so
-  // seq_bytes' dry run carves too.
-  // A prefill set's rows in float32 too when NVFP4 weights take NVFP4 inputs.
-  const bool f32_rows = prefill && m->opt.kernels.prefill_fp4;
-  const bool need_glu = prefill && n.glu;
-  const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
-  const size_t scratch_size = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
-  b->scratch =
-      scratch_carve(alloc(scratch_size), scratch_size, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
+  if (prefill) carve_scratch();
 }
 
 template <class Alloc>
@@ -493,18 +548,26 @@ size_t kv_row_bytes(const KvSpec& k) { return size_t(k.nkv) * k.hd * (k.fp8 ? 1 
 // stagings on the device (as large as one's host part): a cache alone of its size would save no device memory.  A
 // drafter's stays on the device: its draft steps read it a row at a time.
 bool tiered_cache(const flyx_bmodel* m, const KvSpec& k) {
-  if (k.layers != 1 || k.draft || k.window > 0 || k.sparse) return false;
+  // Head dim 512 (Gemma 4's global layers) stays on the device: Gemma 4's assistant reads those caches in its draft
+  // steps a row at a time, at the position before the round's (stage_before(kb, -1, 1)), which a cache in tiers does
+  // not take (stage-ahead stages a pass's own rows and refuses others; without it each step restages the host
+  // part), and no whole-model test runs a cache of 512 in tiers.  k_flash_prefill512 keeps its windows of keys
+  // (FlashWindow, attn_windows'), whose bits op_test checks, for when these caches go to tiers.
+  if (k.layers != 1 || k.draft || k.window > 0 || k.sparse || !attention_head_dim(k.hd)) return false;
   int n = 0;
   for (const KvSpec& o : m->states.kv)
     n += o.layers == 1 && !o.draft && !o.sparse && o.window == 0 && kv_row_bytes(o) == kv_row_bytes(k);
   return n >= 2;
 }
 
-// Whether strata attention's kernels take every attention block that reads a cache in tiers, at `bits` bits.
+// Whether strata attention's kernels take every attention block that reads a cache in tiers, at `bits` bits (none
+// with sinks or YaRN's rotary: the low-bit copy's kernels have neither).
 bool strata_takes(const flyx_bmodel* m, int bits) {
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
-      if (tiered_cache(m, m->states.kv[size_t(a->kv)]) && !strata_supported(a->nh, a->nkv, a->hd, bits)) return false;
+      if (tiered_cache(m, m->states.kv[size_t(a->kv)]) &&
+          (a->sinks || a->rope || !strata_supported(a->nh, a->nkv, a->hd, bits)))
+        return false;
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       if (tiered_cache(m, m->states.kv[size_t(r->kv)]) && !strata_supported(r->nh, r->nkv, r->hd, bits)) return false;
     }
@@ -1055,12 +1118,16 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
 // The state the table declares, for positions [0, s->cap).
 void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // Strata attention reads those caches through a low-bit copy; the query heads each one's attention
-  // blocks have, for the shapes its kernels take and the scratch.
+  // blocks have, for the shapes its kernels take and the scratch (and none with sinks or YaRN's rotary, which the
+  // copy's kernels do not have: strata_takes).
   const bool strata = s->kv_method == FLYX_KV_STRATA;
   int nh_most = 0, nkv_most = 0, hd_most = 0, g_hd_most = 0;  // the most of each, and of query heads times head dim
-  auto check_strata = [&](int kv_idx, int nh, int nkv, int hd) {
+  auto check_strata = [&](int kv_idx, int nh, int nkv, int hd, bool sinks_or_yarn = false) {
     const KvSpec& k = m->states.kv[size_t(kv_idx)];
     if (!strata || !tiered_cache(m, k)) return;
+    if (sinks_or_yarn)
+      throw std::runtime_error("strata attention: its low-bit copy's kernels take no attention sinks or YaRN's "
+                               "rotary");
     if (!strata_supported(nh, nkv, hd, s->kv_bits))
       throw std::runtime_error("strata attention: not compiled for " + std::to_string(nh) + " query heads of " +
                                std::to_string(hd) + " over " + std::to_string(nkv) + " KV heads at " +
@@ -1071,7 +1138,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     hd_most = std::max(hd_most, hd);
   };
   for (const Block& blk : m->blocks) {
-    if (const auto* a = std::get_if<AttnBlock>(&blk)) check_strata(a->kv, a->nh, a->nkv, a->hd);
+    if (const auto* a = std::get_if<AttnBlock>(&blk)) check_strata(a->kv, a->nh, a->nkv, a->hd, a->sinks || a->rope);
     else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) check_strata(r->kv, r->nh, r->nkv, r->hd);
   }
   // The stagings' size: with strata attention a prefill reads keys past them a window at a time, on
@@ -1765,6 +1832,13 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->ring_host = s->pinned_alloc<flyx_round_result>(size_t(kRing));
   if (!s->dry) CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->ring_host_dev), s->ring_host, 0));
   s->tok_host = s->pinned_alloc<int>(size_t(prefill_rows));
+  // The round buffers first in the arena, their scratch at its start (alloc_rows): their GEMMs' planes the same
+  // offsets into the arena whatever the context and the prefill passes, and the same places in a 2 MiB page where the
+  // arena is mapped in pieces (device_pieces: from a boundary of the granularity; device_malloc's has none).
+  s->ld_proj = n.proj;
+  s->ld_act = n.act;
+  auto seq_bytes_alloc = [&](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); };
+  alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
   s->P = s->alloc<DevParams>(1);
   s->G = s->alloc<DevGen>(1);
   s->mask_words = (m->vocab + 31) / 32;
@@ -1776,14 +1850,11 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   if (H > 0) s->head_h = s->alloc<float>(size_t(H));
   alloc_state(m, s);
 
-  s->ld_proj = n.proj;
-  s->ld_act = n.act;
-  auto seq_bytes_alloc = [&](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); };
-  alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
   if (m->wide_rows > FLYX_MAX_ROWS) s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
-  const int logit_cols = std::max(V, (d || ds || m->mtp_block >= 0 || m->eagle4_block >= 0) ? kDraftPickFloats : 0);
+  const int logit_cols = std::max(
+      V, (d || ds || m->mtp_block >= 0 || m->eagle4_block >= 0 || m->kv_shared_mtp_block >= 0) ? kDraftPickFloats : 0);
   const int chunks = (V + 4095) / 4096;
   s->argv = s->alloc<float>(size_t(head_rows) * chunks);
   s->argi = s->alloc<int>(size_t(head_rows) * chunks);
@@ -1885,7 +1956,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->eval = s->alloc<float>(cands);
     s->eprob = s->alloc<float>(size_t(kEagleBeamMax));
   }
-  if (m->mtp_block >= 0 || m->eagle4_block >= 0) {
+  if (m->mtp_block >= 0 || m->eagle4_block >= 0 || m->kv_shared_mtp_block >= 0) {
     s->mg = s->alloc<float>(std::max(H, m->states.ring_width));
     s->mtok = s->alloc<int>(FLYX_MAX_ROWS + 1);
     s->mcand = s->alloc<int>(ops::kMtpCands);

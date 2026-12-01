@@ -61,14 +61,19 @@ typedef struct {
                                rounds, the model decodes as without it (plain decoding and lookup rounds) and says
                                why; named here ("dv"), the load fails instead */
   int32_t width;            /* drafts per round; 0 = choose each round (default) */
-  int32_t prefill_chunk;    /* prompt rows per prefill pass; 0 = by the device memory the weights leave (1024 to 4096) */
+  int32_t prefill_chunk;    /* prompt rows per prefill pass; 0 = by the device memory the weights leave and the
+                               model's sparse MoE blocks of MXFP4 experts (1024 to 8192) */
   int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: binary16 where 32 GB of GPU memory are left after
                                the weights or on Llama models, else FP8), FLYX_KV_FP8 (e4m3, a scale per position
                                and head: half the memory) or FLYX_KV_16 (binary16, llama.cpp's) */
   const char* backend_options; /* "key=value,..." for the backend (see its documentation); NULL = none */
-  const char* activations;  /* NULL = as each weight's file has it; "exact" = every format's own rounding everywhere;
-                               "nvfp4" = NVFP4 weights take NVFP4 inputs in prefill passes whatever the file says
-                               (a backend that cannot compute them refuses the model) */
+  const char* activations;  /* PREFILL[/DECODE], the inputs of prefill passes then of rounds (DECODE = PREFILL where
+                               left out); NULL = as each weight's file has it. "q8": GGML blocks in 8 bits (their
+                               default, llama.cpp's); "bf16", "mxfp8", "mxfp8/q8": MXFP4 weights (gpt-oss's experts)
+                               as vLLM, as SGLang, or SGLang's prefill with llama.cpp's rounds; "nvfp4/bf16": NVFP4
+                               weights' NVFP4 prefill whatever the file says; "exact": every format's own rounding
+                               everywhere. Other weights as without the word; a backend that cannot compute a mode
+                               refuses the model (docs/models.md, Precision) */
   const char* chat_template; /* a Jinja chat template's source, used instead of the model file's; NULL = the file's */
   const char* drafter_file; /* drafters in files of their own: a GGUF holding the MTP layer, or a block drafter's file
                                (python/convert --draft alone); several separated by newlines; NULL = none */
@@ -113,7 +118,9 @@ typedef struct {
    * text): tool_choice ("auto", "none", "required" or {"type": "function",
    * "function": {"name": ...}}) and response_format ({"type": "json_object"}
    * or {"type": "json_schema", "json_schema": {"schema": {...}}}). Tool calls
-   * are held to their tools' schemas and a JSON answer to its schema. */
+   * are held to their tools' schemas and a JSON answer to its schema; a
+   * tool_choice that requires a call ("required" or a function) together with
+   * a JSON response_format is refused. */
   const char* tool_choice_json;
   const char* response_format_json;
   int32_t single_tool_call;  /* chat only: 1 = at most one tool call per reply */

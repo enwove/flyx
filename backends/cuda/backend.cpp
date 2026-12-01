@@ -285,6 +285,7 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
          return (o.kernels.pdl || o.pdl_given) ? (o.kernels.pdl ? "pdl=1" : "pdl=0") : "";
        }},
+      kernel_int_choice_opt("skinny_l1", &KernelOptions::skinny_l1, {"0", "1"}),
       kernel_flag_opt("head_fp8", &KernelOptions::head_fp8),
       kernel_flag_opt("head_cert", &KernelOptions::head_cert),
       kernel_flag_opt("head_w12", &KernelOptions::head_w12),
@@ -613,7 +614,7 @@ bool parse_options(const char* text, BackendOptions* o, std::string* err) {
   return true;
 }
 
-// Whether the model's NVFP4 weights take NVFP4 inputs in passes of more than 16 rows (FLYX_ACT_NVFP4: the W4A4
+// Whether the model's NVFP4 weights take NVFP4 inputs in passes of more than 16 rows (FLYX_ACT_NVFP4_BF16: the W4A4
 // kernels): all of them or none, on a device that has those kernels, every K a multiple of 128 (their tile).
 // A contract this backend cannot compute fails here rather than turning into another one.
 bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err) {
@@ -621,7 +622,7 @@ bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err) {
   for (int i = 0; i < desc.n_weights; ++i) {
     const flyx_weight& w = desc.weights[i];
     if (!w.t || (w.t->dtype != FLYX_DT_NVFP4 && w.t->dtype != FLYX_DT_GGML_NVFP4)) continue;
-    if (w.activations != FLYX_ACT_NVFP4) {
+    if (w.activations != FLYX_ACT_NVFP4_BF16) {
       if (w.t->ndim == 2) ++without;  // 3D MoE experts always use bf16 activations (FLYX_ACT_FORMAT)
       continue;
     }
@@ -634,6 +635,23 @@ bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err) {
     return *err = "the model's NVFP4 weights take NVFP4 inputs, which this device or build cannot compute (use "
                   "--activations exact)", false;
   *on = with > 0;
+  return true;
+}
+
+bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err) {
+  for (int i = 0; i < desc.n_weights; ++i) {
+    const flyx_weight& w = desc.weights[i];
+    const bool mxfp8 = w.activations == FLYX_ACT_MXFP8 || w.activations == FLYX_ACT_MXFP8_Q8;
+    if (!w.t || (w.activations != FLYX_ACT_BF16 && !mxfp8)) continue;
+    const char* what = w.activations == FLYX_ACT_BF16 ? "bf16" : "MXFP8";
+    if (w.t->dtype != FLYX_DT_GGML_MXFP4 || w.t->ndim != 3)
+      return *err = std::string(w.t->name) + ": " + what + " inputs on CUDA are MXFP4 experts' alone", false;
+    if (!packed_blocks)
+      return *err = std::string(w.t->name) + ": " + what + " inputs on MXFP4 experts kept packed alone (the option "
+                    "blocks=bf16 decodes them, whose kernels take float32 inputs)", false;
+    if (mxfp8 && !moe_mxfp4_mxfp8_supported())
+      return *err = "MXFP8 inputs need block-scaled tensor cores this device or build does not have (sm_120)", false;
+  }
   return true;
 }
 
@@ -727,6 +745,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         m->ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
         break;
       }
+    if (!mxfp4_inputs(*desc, m->opt.packed_blocks, &err)) return fail(err);
     if (m->opt.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
       // free after the weights the memory is not missed, and a prefill pass reads its rows faster on the GPU (the
@@ -773,16 +792,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     if (!m->opt.pdl_given) m->opt.kernels.pdl = gemm_tuning_pdl(m->opt.kernels.tuning);
     if (m->verbose) {
       const std::string table = gemm_tuning_label(m->opt.kernels.tuning, arch_cc, dev_cc);
-      int q8 = 0, a4 = 0;  // the weights' inputs, as their file says
-      for (int i = 0; i < desc->n_weights; ++i) {
-        q8 += desc->weights[i].activations == FLYX_ACT_Q8;
-        a4 += desc->weights[i].activations == FLYX_ACT_NVFP4;
-      }
-      std::string inputs = q8 ? std::to_string(q8) + " weights 8-bit (every pass)" : "";
-      if (a4) inputs += (q8 ? ", " : "") + std::to_string(a4) + " weights NVFP4 (prefill)";
-      if (inputs.empty()) inputs = "exact";
-      std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s; inputs %s\n", describe(m->opt).c_str(),
-                   table.c_str(), inputs.c_str());
+      std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s\n", describe(m->opt).c_str(), table.c_str());
     }
   }
   // The kernels' hard limits, before anything is allocated for the model.
@@ -804,7 +814,9 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     make_draft_weights(m.get());
     t[3] = load_clock();
     m->need = row_needs(m.get());
-    for (int i = 0; i < desc->n_weights; ++i) m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8;
+    for (int i = 0; i < desc->n_weights; ++i)
+      m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8 ||
+                   desc->weights[i].activations == FLYX_ACT_MXFP8_Q8;
     // Prefill passes must start at multiples of the chunk to reproduce a longer pass (numerics.md: K).
     bool chunked = !m->states.gdn.empty();
     for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd);
@@ -813,24 +825,9 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     // every projection of the stack is NVFP4 (17..64-row GEMMs that read the weights once) and 24 GB of the GPU stay
     // free for the sequences' wider round buffers.
     if (m->opt.wide != 1) {
-      bool nvfp4 = true;
-      std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks run no wide round
-      for (const Block& b : m->blocks)
-        if (const auto* t = std::get_if<MtpBlock>(&b)) {
-          if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
-          if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
-        }
-      for (size_t i = 0; i < m->blocks.size(); ++i) {
-        if (mtp_parts[i]) continue;
-        const Block& b = m->blocks[i];
-        if (const auto* g = std::get_if<GdnBlock>(&b)) nvfp4 = nvfp4 && g->w_in.q && g->w_out.q;
-        else if (const auto* a = std::get_if<AttnBlock>(&b)) nvfp4 = nvfp4 && a->w_in.q && a->w_out.q;
-        else if (const auto* f = std::get_if<MlpBlock>(&b)) nvfp4 = nvfp4 && f->w_gu.q && f->w_down.q;
-        else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) nvfp4 = false;
-      }
       size_t free_b = 0, total_b = 0;
       const bool roomy = gpu_memory(&free_b, &total_b) && free_b >= size_t(24) * 1000000000;
-      if (m->opt.wide == 2 || (nvfp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;
+      if (m->opt.wide == 2 || (m->need.fp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::fp4
     }
     // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
     // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of

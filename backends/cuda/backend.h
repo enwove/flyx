@@ -82,7 +82,7 @@ inline void destroy_side(SideStream& s) {
 //   fusion=0              the generic implementation of every region, no fused overrides
 //   gdn_round=0           a GDN layer's round as four kernels, not one
 //   stacks=0              every run of one block type in a stack its own round launch (gemm_blocks_staged_runs)
-//   round_glu=0           a round's SwiGLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
+//   round_glu=0           a round's GLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
 //   lora_lanes=1|2|4|8    measurement: an adapter's second product with that many lanes an output (or the most below
 //                         it its rank divides into), not lora_lanes' choice; other bits
@@ -90,6 +90,8 @@ inline void destroy_side(SideStream& s) {
 //   attention=split|head  prefill attention in float32 / no KV-head grouping (and no FP8 K/V)
 //   gemm=rows             every GEMM on the CUDA-core row path
 //   pdl=0|1 programmatic dependent launch off / on (default: the GPU's table)
+//   skinny_l1=0|1         every 1..16-row bf16 GEMM with the driver's shared memory carveout / with the least that
+//                         keeps its blocks an SM, the rest L1 (the same bits; default: the GPU's table, by rule)
 //   head_cert=0 greedy choices read the whole head, not the certified head (a softcapped head is never certified)
 //   wait=spin|poll|auto   wait for the device by spinning (lowest latency, one core busy), by polling with short sleeps
 //                         (the default on Linux), or (auto, the default on Windows) spinning while the last waits for a
@@ -192,6 +194,10 @@ void apply_env_aliases(BackendOptions* o, EnvLookup lookup = nullptr);
 // The options a load runs with: those environment spellings, then `text` (FLYX_BACKEND_OPTIONS and --backend-opt),
 // which overrides them.
 bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvLookup lookup = nullptr);
+// The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): MXFP4 experts alone, kept
+// packed (BackendOptions::packed_blocks), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and the block-scaled
+// ones (moe_mxfp4_mxfp8.cu, sm_120) take; refused here otherwise rather than computed another way.
+bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err);
 
 // runtime/device_stats.cpp: NVML figures of the device probe() chose.
 void remember_device(int device);
@@ -233,13 +239,15 @@ uint16_t float_to_bf16(float f);
 // first), s [N][K / 16] (an e4m3 scale per 16); its row scale is 1. order (optional): the stored row of row r.
 void ggml_nvfp4_planes(const flyx_tensor_view* v, const std::function<size_t(size_t)>& order, uint8_t* q,
                        uint8_t* s);
-// y (+)= x W^T for a weight in either format; gemm_presplit: x is in the launch's scratch already.
+// y (+)= x W^T (+ bias: N values, or null) for a weight in either format; gemm_presplit: x is in the launch's scratch
+// already.  The bias is add_bias's add onto y after the GEMM (where a kernel adds it in its epilogue, the same add).
 void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-          const Launch& L);
-void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
+          const Launch& L, const float* bias = nullptr);
+void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
+                   const float* bias = nullptr);
 // Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
-// A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
+// A prefill MLP (rows > 16): gate|up with the GLU, act(g) u, in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L);
 void gemm_on_glu(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
@@ -256,6 +264,7 @@ struct RowBufs {
         *ckv = nullptr, *mcat = nullptr, *mx = nullptr, *mhn = nullptr;
   float* lora = nullptr;  // the target's adapters' first products (RowNeeds::lora a row; none without adapters)
   float* lora_part = nullptr;  // their slices' sums (lora_down_rows; RowNeeds::lora_part a row, kLoraEarlyRows rows)
+  float* pli = nullptr;  // the pass's per-layer inputs (RowNeeds::per_layer a row; Gemma 4's E2B / E4B)
   // Inkling-2 pass-local scratch (null for models without RelAttnBlock / MoeBlock).
   float *ple_embed = nullptr, *ple_input = nullptr;
   int* ple_ids = nullptr;
@@ -289,6 +298,7 @@ struct RowNeeds {
   int lora = 0;                             // the target's adapters' first products: q|k|v's (3 rank), gate|up's
   int lora_part = 0;                        // their slices' sums a row, the most of any linear (lora_down_rows)
   int feats = 0, cx = 0, ckv = 0;           // DFlash2/DSpark context: tapped features, fc output, K/V projections
+  int per_layer = 0;                        // per-layer inputs: layers x dim floats (Gemma 4's E2B / E4B)
   bool mtp = false;                         // MTP context rows (2 x hidden, hidden, hidden)
   bool glu = false;                         // non-packed MLP weights (prefill gemm_glu_staged)
   int k_max = 0;                            // largest GEMM K: the scratch staging GEMM inputs is sized by it
@@ -298,6 +308,12 @@ struct RowNeeds {
   int max_bank = 0, max_loop_rank = 0;      // Inkling-2 AttnRes bank depth & loop gate rank
   int rel_q = 0, max_rel_nh = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
+  bool moe_mxfp4 = false;  // every sparse MoE's experts MXFP4 (gpt-oss): a pass's rows through the experts at once
+  bool moe_pass = false;   // every sparse MoE's experts GGML blocks or bf16 (Gemma 4's): the same
+  // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
+  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
+  // (wide=auto)
+  bool fp4 = false;
   bool dspark = false;
 };
 
@@ -567,6 +583,7 @@ struct flyx_bmodel {
   int mtp_block = -1, dflash_block = -1;  // the drafters (at most one of each), -1: none
   int dv_block = -1, dspark_block = -1;   // DV and DSpark drafters, -1: none
   int eagle4_block = -1;                  // the EAGLE-4 drafter (it drafts a step a draft, as MTP), -1: none
+  int kv_shared_mtp_block = -1;           // the kv-shared MTP drafter (a step a draft, as MTP), -1: none
   int head_block = -1;                    // the head they read
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
@@ -717,9 +734,6 @@ inline size_t target_start(const flyx_plan* p) {
   return i;
 }
 
-// Key splits of a round's attention (the partials' slots): the tensor-core kernel uses up to 64, the float32 ones up
-// to kAttnCoresSplits (fewer at short contexts).
-constexpr int kRoundSplits = 64;
 // What a round's attention reads of a cache with a low-bit copy: the cache (every position), the
 // copy (strata attention), or both, the copy's output replacing the rows at the switch or past it.
 enum StrataPhase { kStrataNone, kStrataAll, kStrataBoth };
@@ -734,7 +748,7 @@ constexpr int kStrataHostExact = 0;
 // at: the prefix's next span, the rows of the rounds in flight past it and a wide round's.
 constexpr int kCopyPrefixSpan = 4096;
 constexpr int kCopyPlanReach = kCopyPrefixSpan + 16 + (FLYX_MAX_IN_FLIGHT + 1) * FLYX_MAX_WIDE_ROWS;
-constexpr int kMaxPrefillRows = 4096;
+constexpr int kMaxPrefillRows = 16384;
 constexpr int kPrefillSplits = 8;
 
 }  // namespace flyx::cuda
@@ -1319,6 +1333,7 @@ struct ResState {
   float* x_cur = nullptr;       // active residual buffer (rv.b.x or rv.b.post_out)
   PendingPostConv pending{};    // deferred post_conv to fuse into next sublayer
   bool expert_work = false;     // this pass forked onto expert_side and must rejoin before leaving capture
+  const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
 };
 
 struct Pass {
@@ -1344,6 +1359,7 @@ struct Pass {
   ResState* res = nullptr;  // pass-local AttnRes / loop bank counters (stack-owned by forward_nodes)
   const MoeBlock* next_moe = nullptr;       // the MoE right after this node (forward_nodes): its L2 warm-up
   const RelAttnBlock* next_attn = nullptr;  // the attention right after this node: its L2 warm-up
+  const AttnBlock* next_fused_attn = nullptr;  // the attention right after this node, on its fused producers
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }
@@ -1401,6 +1417,10 @@ struct BatchPass {
   bool cert = false;       // every sequence chooses with the certified head
 };
 void run_batch(const BatchPass& bp);
+// Whether run_batch computes a plan's target nodes: embeddings, gated delta nets, attention without gpt-oss's biases,
+// sinks, window or YaRN, MLPs and the head (a sparse MoE, gpt-oss's attention: each sequence's round alone).  Checked
+// before anything of the batch is queued.
+bool batch_takes(const flyx_plan* p);
 
 // runtime/state.cpp
 RowNeeds row_needs(const flyx_bmodel* m);

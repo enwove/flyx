@@ -5,6 +5,7 @@
 #include <memory>
 
 #include "core/os/os.h"
+#include "core/render/chat_json.h"
 
 namespace flyx {
 namespace {
@@ -246,6 +247,13 @@ bool render_request(const ChatTemplate& chat, const Tokenizer& tok, const Reques
                     std::string* err, bool branch_points) {
   *out = {};
   if (rq.chat) {
+    // Thinking asked of a format whose replies have none: refused as tools are where the format has no tool calls
+    // (ChatTemplate::render), before anything runs.
+    std::string open, close;
+    if (rq.thinking_required && chat.ok() && !chat.thinking_markers(&open, &close))
+      return *err = std::string("thinking: this model's chat template has no thinking markers this build reads (") +
+                    chat.format() + "): thinking cannot be enabled",
+             false;
     if (chat.render(rq.messages, rq.tools, rq.chat_options, out, err, branch_points, rq.cache_points)) return true;
     if (!rq.join_leading_system || !rq.cache_points.empty() || rq.messages.size() < 2 ||
         rq.messages[0].role != "system" || rq.messages[1].role != "system") return false;
@@ -314,18 +322,43 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
   if (rq.chat && !rq.messages.empty() && rq.messages.back().role == "user" && !gen.checkpoints.empty())
     gen.keep_checkpoint = gen.checkpoints.back();
   if (!rq.chat || gen.prefill_only) return true;
+  if (rq.thinking_budget == 0) return out->invalid = true, *err = kZeroThinkingBudget, false;
 
+  // A tool call required of a request with no function among its tools, or forced to a function not among them: the
+  // request's own fault, whatever the format can constrain (in rules_from_openai's order: the forced function first).
+  const bool call = rq.rules.tools == ReplyRules::kRequired || rq.rules.tools == ReplyRules::kForced;
+  if (rq.rules.tools == ReplyRules::kForced && !has_tool(rq.tools, rq.rules.forced)) {
+    out->invalid = true;
+    return *err = "tool_choice names the function '" + rq.rules.forced + "', which is not among the tools", false;
+  }
+  if (call && !has_function(rq.tools)) {
+    out->invalid = true;
+    return *err = rq.tools.empty() ? "tool_choice requires a tool call, but no tools are given"
+                                   : "tool_choice requires a tool call, but none of the tools is a function",
+           false;
+  }
+  // A call required and a JSON answer: a reply is one or the other (the API readers refuse the two together, in their
+  // names for them), refused here before any format is asked, whether its grammars hold tool calls or not.
+  if (call && rq.rules.json) {
+    out->invalid = true;
+    return *err = "a tool call required by tool_choice cannot be combined with a JSON answer", false;
+  }
   // The grammar the reply must match: tool calls in the format's syntax with
   // arguments that fit their schemas, tool_choice, a JSON answer (core/grammar).
   const std::string tag = e.chat().reply_grammar(rq.tools, reply_rules(rq), rc);
+  const bool must = call || rq.rules.json;
+  if (tag.empty() && must) {  // the format writes no grammar for it (harmony's replies)
+    out->invalid = true;
+    return *err = rq.rules.json ? "this model's reply format cannot constrain a JSON answer"
+                                : "this model's reply format cannot constrain a required tool call",
+           false;
+  }
   if (!tag.empty()) {
     const double t0 = os::now_ms();
     std::string why;
     out->grammar = e.grammar().matcher(tag, &why, &out->grammar_cached);
     out->grammar_ms = os::now_ms() - t0;
     if (!out->grammar) {
-      const bool must = rq.rules.tools == ReplyRules::kRequired || rq.rules.tools == ReplyRules::kForced ||
-                        rq.rules.json;
       if (must) {
         out->invalid = e.grammar().ready();  // the compiler is there: what it was given is at fault
         return *err = why, false;
@@ -335,7 +368,9 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
   }
   gen.grammar = out->grammar.get();
   // A thinking budget: the format's markers as the model's tokenizer writes them, special tokens read (Inkling-2's
-  // are control tokens), so that what is counted and written is the model's own, never a number fixed here.
+  // and harmony's are control tokens), so that what is counted and written is the model's own, never a number fixed
+  // here; and what a spent budget refuses, made at load (Engine::thinking_refusals), as the reply's parser reads it:
+  // whether the reply may call tools (the request offers some).
   std::string open, close;
   if (rq.thinking_budget >= 0 && e.chat().thinking_markers(&open, &close)) {
     auto tokens = [&](const std::string& text) {
@@ -346,6 +381,7 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
     gen.thinking_open = tokens(open);
     gen.thinking_close = tokens(close);
     gen.thinking_inside = rc.in_reasoning;
+    gen.thinking_refusals = e.thinking_refusals(rq.rules.tools != ReplyRules::kNone && !rq.tools.empty());
   }
   if (rq.split_output)
     out->parser = e.chat().parser(rc, rq.rules.tools == ReplyRules::kNone ? nullptr : &rq.tools);

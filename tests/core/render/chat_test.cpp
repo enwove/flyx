@@ -14,8 +14,10 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/modelfile/modelfile.h"
@@ -71,7 +73,10 @@ ojson defused(const ojson& j) {
 }
 
 // A reply with one call to get_weather(location="Paris"), in the format's own words.
-std::string reply_with_call(const std::string& format) {
+std::string reply_with_call(const std::string& format, bool in_reasoning) {
+  if (format == "gemma4")  // its thought reopened by the prompt after tool results, else the reply's own
+    return std::string(in_reasoning ? "" : "<|channel>thought\n") +
+           "Need the weather.\n<channel|><|tool_call>call:get_weather{location:<|\"|>Paris<|\"|>,days:3}<tool_call|>";
   if (format == "qwen35" || format == "qwen3_coder")
     return "Need the weather.\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n"
            "</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
@@ -173,7 +178,7 @@ int main(int argc, char** argv) {
     // The reply parser for this format reads a call in the format's own words.
     if (!tools.empty() && c["thinking"].get<bool>()) {
       auto parser = ct->parser(r, &tools);
-      std::vector<OutputEvent> ev = parser->feed(reply_with_call(ct->format()));
+      std::vector<OutputEvent> ev = parser->feed(reply_with_call(ct->format(), r.in_reasoning));
       for (auto& e : parser->finish()) ev.push_back(std::move(e));
       bool reasoning = false, call = false;
       for (const auto& e : ev) {
@@ -181,11 +186,29 @@ int main(int argc, char** argv) {
         call |= e.kind == OutputEvent::kToolCall && e.call.name == "get_weather" &&
                 e.call.arguments == ojson{{"location", "Paris"}, {"days", 3}};
       }
-      check(reasoning && call && parser->tool_calls() == 1, label + ": reply parser reads thinking and the call");
+      std::string got;  // what it read, where it reads otherwise
+      for (const auto& e : ev)
+        got += " [" + std::to_string(int(e.kind)) + " " + (e.kind == OutputEvent::kToolCall ? e.call.name + " " +
+                                                           e.call.arguments.dump() : e.text) + "]";
+      check(reasoning && call && parser->tool_calls() == 1,
+            label + ": reply parser reads thinking and the call" + (reasoning && call ? "" : ":" + got));
     }
   }
   // A cases file that holds none (or none this build renders) compares nothing: that is no pass.
   check(n > 0, std::string(argv[2]) + ": no case rendered, nothing compared with transformers");
+  // Nor does one that leaves a template's conversation out: every template has every one, thinking on and off.
+  {
+    std::map<std::string, std::set<std::string>> rendered;  // template -> its conversations
+    std::set<std::string> all;
+    for (const auto& c : cases) {
+      const std::string row = c["case"].get<std::string>() + (c["thinking"].get<bool>() ? " / thinking" : "");
+      rendered[c["template"].get<std::string>()].insert(row);
+      all.insert(row);
+    }
+    for (const auto& [name, rows] : rendered)
+      check(rows == all, name + ": " + std::to_string(rows.size()) + " of the " + std::to_string(all.size()) +
+                             " conversations in " + argv[2]);
+  }
 
   // A request that continues an earlier one branches where the earlier conversation ended:
   // an agent loop, one call and its result, then the next.
@@ -208,10 +231,11 @@ int main(int argc, char** argv) {
               r2.text.compare(0, r1.boundaries.back(), r1.text, 0, r1.boundaries.back()) == 0,
           c["template"].get<std::string>() + ": the next turn branches where the previous conversation ended " +
               ojson(r1.boundaries).dump() + " -> " + ojson(r2.boundaries).dump());
-    // Where the first user message ends: the same in both, inside the shared text.
-    check(r1.first_user_end > 0 && r1.first_user_end == r2.first_user_end &&
+    // Where the first user message ends: the same in both, inside the shared text, after the turn's end.
+    const std::string turn_end = std::string(ct.format()) == "gemma4" ? "<turn|>\n" : "<|im_end|>\n";
+    check(r1.first_user_end > turn_end.size() && r1.first_user_end == r2.first_user_end &&
               r2.text.compare(0, r1.first_user_end, r1.text, 0, r1.first_user_end) == 0 &&
-              r1.text.compare(r1.first_user_end - 11, 11, "<|im_end|>\n") == 0,
+              r1.text.compare(r1.first_user_end - turn_end.size(), turn_end.size(), turn_end) == 0,
           c["template"].get<std::string>() + ": the first user message ends at " + std::to_string(r1.first_user_end));
   }
   check(loops > 0, std::string(argv[2]) + ": no agent loop with thinking in a template with calls (the branch "
@@ -265,10 +289,64 @@ int main(int argc, char** argv) {
           "a Responses conversation renders as its chat");
     ReplyRules rules;
     check(rules_from_responses(ojson::parse(R"({"tool_choice": {"type": "function", "name": "get_weather"},
-      "parallel_tool_calls": false, "text": {"format": {"type": "json_schema", "name": "x",
-      "schema": {"type": "object"}}}})"), tb, &rules, &err) && rules.tools == ReplyRules::kForced &&
-              rules.forced == "get_weather" && !rules.parallel && rules.json && rules.schema == ojson{{"type", "object"}},
-          "Responses tool_choice, parallel_tool_calls and text.format: " + err);
+      "parallel_tool_calls": false})"), tb, &rules, &err) && rules.tools == ReplyRules::kForced &&
+              rules.forced == "get_weather" && !rules.parallel && !rules.json,
+          "Responses tool_choice and parallel_tool_calls: " + err);
+    check(rules_from_responses(ojson::parse(R"({"tool_choice": "auto", "text": {"format": {"type": "json_schema",
+      "name": "x", "schema": {"type": "object"}}}})"), tb, &rules, &err) && rules.tools == ReplyRules::kAuto &&
+              rules.json && rules.schema == ojson{{"type", "object"}},
+          "Responses text.format, tool_choice auto: " + err);
+    // A call required (tool_choice "required", Anthropic's "any", or a named tool) together with a JSON answer, on
+    // each API, in its names; tool_choice auto or none with one taken.
+    const std::string with_text = R"(, "text": {"format": {"type": "json_object"}}})";
+    for (const char* choice : {R"("required")", R"({"type": "function", "name": "get_weather"})"}) {
+      std::string why;
+      const bool taken = rules_from_responses(ojson::parse(std::string(R"({"tool_choice": )") + choice + with_text),
+                                              tb, &rules, &why);
+      check(!taken && why == "tool_choice 'required' or a named tool cannot be combined with text.format",
+            std::string("Responses tool_choice ") + choice + " and text.format: refused (" + why + ")");
+    }
+    for (const char* choice : {R"("required")", R"({"type": "function", "function": {"name": "get_weather"}})"}) {
+      std::string why;
+      const bool taken = rules_from_openai(ojson::parse(std::string(R"({"tool_choice": )") + choice +
+                                                        R"(, "response_format": {"type": "json_schema",
+        "json_schema": {"name": "x", "schema": {"type": "object"}}}})"), ta, &rules, &why);
+      check(!taken && why == "tool_choice 'required' or a named tool cannot be combined with response_format",
+            std::string("chat tool_choice ") + choice + " and response_format: refused (" + why + ")");
+    }
+    for (const char* choice : {R"("auto")", R"("none")"})
+      check(rules_from_openai(ojson::parse(std::string(R"({"tool_choice": )") + choice +
+                                           R"(, "response_format": {"type": "json_object"}})"), ta, &rules, &err) &&
+                rules.json && rules.tools != ReplyRules::kRequired,
+            std::string("chat tool_choice ") + choice + " and response_format: taken " + err);
+    for (const char* choice : {R"({"type": "any"})", R"({"type": "tool", "name": "get_weather"})"}) {
+      std::string why;
+      const bool taken = rules_from_anthropic(ojson::parse(std::string(R"({"tool_choice": )") + choice +
+                                                           R"(, "output_config": {"format": {"type": "json_schema",
+        "schema": {"type": "object"}}}})"), ta, &rules, &why);
+      check(!taken && why == "tool_choice 'any' or a named tool cannot be combined with output_config.format",
+            std::string("Anthropic tool_choice ") + choice + " and output_config.format: refused (" + why + ")");
+    }
+    check(rules_from_anthropic(ojson::parse(R"({"tool_choice": {"type": "auto"}, "output_config": {"format":
+      {"type": "json_schema", "schema": {"type": "object"}}}})"), ta, &rules, &err) && rules.json &&
+              rules.tools == ReplyRules::kAuto,
+          "Anthropic tool_choice auto and output_config.format: taken " + err);
+    // A format that is no JSON answer's, in each API's name for the field.
+    const std::pair<const char*, bool> formats[] = {
+        {R"({"type": "xml"})", false}, {R"({"type": 5})", false}, {R"({"type": "json_schema", "json_schema": 5})", true}};
+    for (const auto& [format, json_schema] : formats) {
+      std::string chat_why, responses_why;
+      const bool chat_taken = rules_from_openai(ojson::parse(std::string(R"({"response_format": )") + format + "}"),
+                                                ta, &rules, &chat_why);
+      const bool responses_taken = rules_from_responses(
+          ojson::parse(std::string(R"({"text": {"format": )") + format + "}}"), tb, &rules, &responses_why);
+      const std::string says = json_schema ? ".json_schema must be an object"
+                                           : R"( type must be "text", "json_object" or "json_schema")";
+      check(!chat_taken && chat_why == "response_format" + says && !responses_taken &&
+                responses_why == "text.format" + says,
+            std::string("a format ") + format + ": refused, as response_format and as text.format (" + chat_why +
+                "; " + responses_why + ")");
+    }
     ojson grouped = ojson::parse(R"([
       {"type":"function","name":"read"},
       {"type":"namespace","name":"files","description":"Project files.","tools":[

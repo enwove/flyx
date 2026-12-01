@@ -144,6 +144,29 @@ def check_close(model, library):
         assert not closed_lib.mock_calls
 
 
+def check_call_or_json(model, library):
+    # tool_choice "required" or a named function with a JSON response_format: a reply is a call or the answer, so the
+    # request is refused before anything runs, the C API's words raised; tool_choice auto with the same answer is taken,
+    # on a template whose tool calls this build reads (XML ones).
+    template = "{# XML tool syntax: <tool_call> <function= <parameter= #}{% for m in messages %}{{ m.content }}|{% endfor %}"
+    engine = flyx.Engine(model, lib=library, backend="cpu_ref", backend_dir=library.parent, max_ctx=256,
+                         speculative=False, chat_template=template)
+    session = engine.session()
+    tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+    messages = [{"role": "user", "content": "The weather in Paris, as JSON."}]
+    for choice in ("required", {"type": "function", "function": {"name": "get_weather"}}):
+        with TestCase().assertRaisesRegex(flyx.FlyxError, "^tool_choice 'required' or a named tool cannot be combined "
+                                                          "with response_format$"):
+            session.chat_full(messages, tools=tools, tool_choice=choice, response_format={"type": "json_object"},
+                              max_new_tokens=2)
+    reply = session.chat_full(messages, tools=tools, tool_choice="auto", response_format={"type": "json_object"},
+                              max_new_tokens=2)
+    assert set(reply) == {"content", "reasoning", "tool_calls"}, reply
+    session.close()
+    engine.close()
+
+
 def check_threaded_close():
     # Park calls at the C boundary so their ordering does not depend on model speed.
     lib = Mock()
@@ -205,4 +228,5 @@ if __name__ == "__main__":
     check_paths(model, library)
     check_callback(model, library)
     check_close(model, library)
+    check_call_or_json(model, library)
     check_threaded_close()

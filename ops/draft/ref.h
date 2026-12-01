@@ -89,6 +89,15 @@ void best_first_tree(int width, int depths, int k, int32_t anchor, const int32_t
   }
 }
 
+// Gemma 4's clustered assistant head (E2B, E4B; flyx_kv_shared_mtp_block): the tokens a step scores are those of its
+// top_k clusters, cluster by cluster as ranked (clusters[0] the best), each cluster's per tokens as the token order
+// lists them: cand[c per + j] = order[clusters[c] per + j].
+inline void cluster_candidates(const int32_t* clusters, int top_k, const int32_t* order, int per, int32_t* cand) {
+  for (int c = 0; c < top_k; ++c)
+    for (int j = 0; j < per; ++j)
+      cand[size_t(c) * size_t(per) + size_t(j)] = order[size_t(clusters[c]) * size_t(per) + size_t(j)];
+}
+
 // ---- DV's trees (bifill-dv's drafter, docs/prior-art.md; python/reference/flyx_ref/dv.py) ---------------------------
 //
 // After a round the canvas holds, for depths d + 1 = 1 .. depths after the next anchor, slot d's k candidates

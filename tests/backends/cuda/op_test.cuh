@@ -328,6 +328,44 @@ inline flyx_tensor_view view_of(const Vec& w, std::vector<uint16_t>* store, int 
   return t;
 }
 
+// The expert GEMMs' scratch for R rows of top_k experts of E (H wide, I an expert), as the engine sizes it: the
+// pairs and their tasks, down_buf max(H, 2 I) floats a pair (the down GEMM's outputs, and a bf16 experts' pass's
+// gate | up ahead of their activation), and one buffer for the staged rows (8-bit with their scales and sums, or
+// bf16).
+inline MoeScratch moe_scratch(int R, int top_k, int E, int H, int I) {
+  MoeScratch msc{};
+  msc.pairs = dev<int>(size_t(R) * top_k);
+  msc.tasks = dev<MoeTask>(size_t(moe_task_room(R * top_k, E, R)));
+  msc.n_tasks = dev<int>(kMoeTaskClasses);
+  msc.down_buf = dev<float>(size_t(R) * top_k * std::max(H, 2 * I));
+  msc.stage_elems = std::max(size_t(R) * H, size_t(R) * top_k * I);
+  const size_t q8_a = (msc.stage_elems + 255) / 256 * 256;
+  const size_t q8_d = (((msc.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
+  const size_t q8_s = (((msc.stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
+  uint8_t* stage = dev<uint8_t>(std::max(msc.stage_elems * sizeof(bf16), q8_a + q8_d + q8_s));
+  msc.q8_a = reinterpret_cast<int8_t*>(stage);
+  msc.q8_d = reinterpret_cast<float*>(stage + q8_a);
+  msc.q8_s = reinterpret_cast<float*>(stage + q8_a + q8_d);
+  msc.bf16_a = reinterpret_cast<bf16*>(stage);
+  msc.chunk_rows = R;
+  msc.max_experts = E;
+  msc.max_top_k = top_k;
+  return msc;
+}
+inline void free_scratch(const MoeScratch& msc) {  // q8_a: the staging buffer's start
+  for (void* p : {static_cast<void*>(msc.pairs), static_cast<void*>(msc.tasks), static_cast<void*>(msc.n_tasks),
+                  static_cast<void*>(msc.down_buf), static_cast<void*>(msc.q8_a)})
+    CK(cudaFree(p));
+}
+// A row as GGML block weights take it in 8 bits (FLYX_ACT_Q8, ops::round_q8): each value its integer times its
+// group's scale.
+inline void round_q8_row(double* row, int K) {
+  std::vector<int8_t> p(static_cast<size_t>(K));
+  std::vector<float> d(static_cast<size_t>(K / 32));
+  ops::round_q8(row, K, p.data(), d.data());
+  for (int i = 0; i < K; ++i) row[i] = double(p[size_t(i)]) * double(d[size_t(i / 32)]);
+}
+
 void test_gemm();
 void test_gemm_round();
 void test_gemm_draft_tables();
@@ -336,11 +374,13 @@ void test_gemm_tuning_auto();
 void test_rmsnorm();
 void test_round_rows_bf16();
 void test_blocks();
+void test_q8_0_pass();
 void test_blocks_round_stacks();
 void test_blocks_round_glu();
 void test_blocks_round_side();
 void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool causal, double theta, int window = 0,
                     bool qk_norm = true);
+void test_attention_staged(int nh, int nkv, int ctx);
 void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
 void test_kv16_saturation();
@@ -398,6 +438,7 @@ void test_inkling2_attn_res();
 void test_inkling2_loop_ctrl();
 void test_inkling2_loop_control();
 void test_inkling2_linear_f32();
+void test_linear_f32_pass();
 void test_inkling2_shortconv();
 void test_inkling2_sublayer_fusion();
 void test_inkling2_rel_prep_kv_sc();
@@ -405,5 +446,7 @@ void test_inkling2_rel_attn();
 void test_inkling2_rel_strata();
 void test_inkling2_moe();
 void test_dspark();
+void test_gpt_oss();
+void test_gemma4();
 
 }  // namespace flyx::optest

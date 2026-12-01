@@ -115,7 +115,7 @@ void round_q8(int kernel, int cfg, const BlockMat& W, int K, float* y, int ldy, 
   if (L.glu) {
     if (!(kernel == 0 && !kRoundWindows[cfg] && kRoundParts[cfg] == 1 && kRoundRows[cfg] <= kRoundGluRows)) {
       // gemm_blocks_round_glu_takes said so
-      std::fprintf(stderr, "flyx-cuda: a round's SwiGLU in a GEMM whose kernel does not write it (kernel %d, "
+      std::fprintf(stderr, "flyx-cuda: a round's GLU in a GEMM whose kernel does not write it (kernel %d, "
                            "configuration %d)\n", kernel, cfg);
       std::abort();
     }

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/exec/telemetry.h"
+#include "core/exec/thinking_budget.h"
 #include "core/grammar/grammar.h"
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
@@ -83,15 +84,17 @@ struct EngineOptions {
   // Optional cap on merged visual tokens per image (0 = auto by context size and detail level).
   int vision_max_tokens = 0;
   int verbose = 0;
-  // Prompt rows per prefill pass.  Larger chunks keep the GEMMs busier; the
-  // buffers for one chunk are shared by all sessions.
-  // 0: by the device memory the weights leave (Engine::auto_prefill_chunk).
+  // Prompt rows per prefill pass: the buffers for one chunk are shared by all sessions, and a sliding-window
+  // layer's ring in each session holds a chunk more than its window.
+  // 0: by the device memory the weights leave and the model's sparse MoE blocks of MXFP4 experts
+  // (prefill_chunk_for).
   int prefill_chunk = 0;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and the attention reads, the
   // next-token distributions as close to binary16's as the 8-bit inputs of the weights already make them),
   // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: binary16 where the device has room for it (Engine::load:
   // 32 GB or more left after the weights), which is finer and faster to fill, or where the model asks for it
-  // (interfaces::Model::kv_fp8_by_default: binary16 on Llama, whose next tokens FP8 moves visibly), else FP8.
+  // (interfaces::Model::kv_fp8_by_default: binary16 on Llama, whose next tokens FP8 moves visibly, and on gpt-oss),
+  // else FP8.
   int kv = FLYX_KV_DEFAULT;
   // Where the K/V caches go: GPU memory first, then page-locked host memory the GPU reads over the
   // bus (the same bits; decoding past the GPU's part reads the rest over the bus every step).  kv_gpu: positions
@@ -150,6 +153,11 @@ struct EngineOptions {
   // timings throughout.  FLYX_LEARN_COSTS=0 turns it off.  The output is the same either way.
   bool learn_costs = true;
   bool learn_costs_given = false;
+  // On a GPU, once the load succeeds: prefill passes of 256 rows, then twice as many up to the longest, untimed, so a
+  // prompt's first pass of a length waits for no kernel's module.  FLYX_WARM_PREFILL=0 turns it off.  The output is
+  // the same either way.
+  bool warm_prefill = true;
+  bool warm_prefill_given = false;
   // Automatically step down VRAM-heavy optional features on tight GPUs (vision gpu->disk, draft_weights->nvfp4,
   // drop DFlash2 keeping MTP, drop drafters keeping prompt lookup). Never changes target output tokens.
   // Benchmarks set this to false so measurements never silently alter configuration.
@@ -182,6 +190,10 @@ bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, cons
 // The device a model would run on, before one is named (flyx serve: which files fit).  The library stays loaded for
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
+// The rows of a prefill pass of an automatic size (EngineOptions::prefill_chunk 0): by the device memory the weights
+// leave, free_bytes, the sparse MoE blocks of MXFP4 experts of the model desc describes and the GPU's compute
+// capability major, sm_major (engine.cpp says why).
+int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int sm_major);
 
 class Engine {
  public:
@@ -192,6 +204,12 @@ class Engine {
   const Tokenizer& tokenizer() const { return tok_; }
   // The chat template (check ok(): a file without one still runs raw prompts).
   const ChatTemplate& chat() const { return chat_; }
+  // What a spent thinking budget refuses as this model's tokenizer has it (ChatTemplate::spent_budget with each
+  // token's text, the vocabulary read once, at load), for a request whose reply may call tools (calls) or one whose
+  // reply may not; null where the format refuses nothing.
+  std::shared_ptr<const ThinkingBudget::Refusals> thinking_refusals(bool calls) const {
+    return thinking_refusals_[calls ? 1 : 0];
+  }
   const ModelFile& model_file() const { return file_; }
   const flyx_backend_api* api() const { return api_; }
   const std::string& backend_name() const { return backend_name_; }
@@ -282,7 +300,7 @@ class Engine {
   // Rows per prefill pass: the option, as a multiple of prefill_align().
   int prefill_chunk() const { return prefill_chunk_; }
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
-  int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left
+  int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: prefill_chunk_for the device memory left
   const std::vector<int32_t>& eos() const { return eos_; }
   // A reply's limit where its request names none (EngineOptions::max_new_tokens, else the model file's); 0: none,
   // the context's end.
@@ -319,6 +337,8 @@ class Engine {
  private:
   bool load_backend(std::string* err);
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
+  // The prompt the load's rounds and prefill warm-up run on: up to 64 tokens of prose.
+  std::vector<int32_t> timing_prompt() const;
   // The plans lowered and their rounds timed (build_and_calibrate_plans), again after each step of what the backend
   // keeps only to run faster (a second copy of the head: the same output, slower; e.g. an 8 GB card beside a desktop)
   // is given back, where lowering finds no room for the prefill buffers; the time over every pass in lower_ms_ and
@@ -337,6 +357,7 @@ class Engine {
   ModelFile file_;
   Tokenizer tok_;
   ChatTemplate chat_;
+  std::shared_ptr<const ThinkingBudget::Refusals> thinking_refusals_[2];  // without calls, with
   std::unique_ptr<os::DynLib> lib_;
   const flyx_backend_api* api_ = nullptr;
   std::string backend_name_;

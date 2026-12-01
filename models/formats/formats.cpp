@@ -13,6 +13,8 @@
 #include "core/interfaces/chat.h"
 #include "core/modelfile/modelfile.h"
 #include "models/formats/family.h"
+#include "models/formats/gemma4.h"
+#include "models/formats/harmony.h"
 #include "models/formats/inkling2.h"
 #include "models/formats/qwen35.h"
 #include "models/formats/tags.h"
@@ -53,6 +55,17 @@ class Chat : public interfaces::Chat {
       inkling2_tools_ = has(source_, "<|content_invoke_tool_json|>");
       return;
     }
+    if (is_harmony_template(source_)) {  // gpt-oss: tools are messages to functions.NAME
+      format_ = "harmony";
+      harmony_ = true;
+      return;
+    }
+    if (is_gemma4_template(source_)) {  // Gemma 4: <|channel>thought..<channel|>, <|tool_call>call:NAME{..}<tool_call|>
+      format_ = "gemma4";
+      gemma4_ = true;
+      syntax_ = kGemma4Syntax;
+      return;
+    }
     // Tool calls written as XML: Qwen3.5, Qwen3-Coder (llama.cpp's test, chat.cpp "Qwen3-Coder").
     if (has(source_, "<tool_call>") && has(source_, "<function=") && has(source_, "<parameter=")) {
       format_ = "qwen3_coder";
@@ -69,16 +82,21 @@ class Chat : public interfaces::Chat {
   const std::string& template_source() const override { return source_; }
   const ojson& template_tokens() const override { return tokens_; }
   const char* format() const override { return format_; }
-  bool reads_tool_calls() const override { return inkling2_ ? inkling2_tools_ : (syntax_.calls != nullptr); }
+  bool reads_tool_calls() const override {
+    return harmony_ || gemma4_ || (inkling2_ ? inkling2_tools_ : (syntax_.calls != nullptr));
+  }
 
   bool opens_reasoning(std::string_view gen) const override {
+    if (harmony_) return harmony_opens_reasoning(gen);
     if (inkling2_ || !syntax_.thinking) return false;
-    size_t open = gen.rfind("<think>");
-    return open != std::string_view::npos && gen.find("</think>", open) == std::string_view::npos;
+    size_t open = gen.rfind(syntax_.think_open);
+    return open != std::string_view::npos && gen.find(syntax_.think_close, open) == std::string_view::npos;
   }
 
   std::unique_ptr<interfaces::OutputParser> parser(bool in_reasoning, const std::vector<ojson>* tools) const override {
     if (inkling2_) return make_inkling2_parser(inkling2_tools_ ? tools : nullptr);
+    if (harmony_) return make_harmony_parser(in_reasoning, tools);
+    if (gemma4_) return make_gemma4_parser(in_reasoning, tools);
     TagSyntax s = syntax_;
     if (!tools || tools->empty()) s.calls = nullptr;
     if (!s.thinking && !s.calls) return std::make_unique<PlainParser>();
@@ -88,17 +106,23 @@ class Chat : public interfaces::Chat {
   std::string reply_grammar(const std::vector<ojson>& tools, const interfaces::ReplyRules& rules,
                             bool in_reasoning) const override {
     if (inkling2_) return inkling2_reply_grammar(inkling2_tools_ ? tools : std::vector<ojson>{}, rules);
+    if (harmony_) return {};  // no reply grammar for harmony's channels yet: replies unconstrained
     return formats::reply_grammar(syntax_, tools, rules, in_reasoning);
   }
 
   std::vector<std::string> reply_tokens() const override {
-    return inkling2_ ? inkling2_reply_tokens() : std::vector<std::string>();
+    return inkling2_ ? inkling2_reply_tokens() : harmony_ ? harmony_reply_tokens() : std::vector<std::string>();
   }
 
   bool thinking_markers(std::string* open, std::string* close) const override {
     if (inkling2_) return *open = "<|content_thinking|>", *close = "<|end_message|>", true;
+    if (harmony_) return harmony_thinking_markers(open, close), true;
     if (!syntax_.thinking) return false;
-    return *open = "<think>", *close = "</think>", true;
+    return *open = syntax_.think_open, *close = syntax_.think_close, true;
+  }
+
+  const interfaces::SpentBudget* spent_budget(bool calls) const override {
+    return harmony_ ? harmony_spent_budget(calls) : nullptr;
   }
 
   // Inkling-2's template has no enable_thinking: it writes a thinking effort, 0.9 unless told (reasoning_effort),
@@ -122,7 +146,9 @@ class Chat : public interfaces::Chat {
   const char* format_ = "plain";
   bool inkling2_ = false;
   bool inkling2_tools_ = false;
-  TagSyntax syntax_;
+  bool harmony_ = false;
+  bool gemma4_ = false;  // its marks are text tokens (llama.cpp's USER_DEFINED): no reply_tokens
+  TagSyntax syntax_{.thinking = false};  // the tag formats' (set above); Inkling-2's and harmony's replies are no tags
 };
 
 }  // namespace

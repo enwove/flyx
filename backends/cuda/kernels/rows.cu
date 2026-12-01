@@ -161,6 +161,80 @@ __global__ void __launch_bounds__(512) k_rmsnorm_spread(const float* x, int ldx,
   if (i < n) put<true>(o, size_t(blockIdx.x) * ldy + i, size_t(blockIdx.x) * n + i, rms_value(xi, inv, offset, wi));
 }
 
+// A pass's weighted sum of its experts' down rows (k_moe_weighted_sum's, moe.cu: each column's sum over its top_k <=
+// kSumNormTop experts in order, the same bits) and the next block's norm of the rows it leaves, in 8 bits as
+// rmsnorm_split writes them, without reading the rows again: a block of 256 threads a row, the sums 4 columns a thread
+// (their row kept in shared memory), then k_rmsnorm's sums and put_q8's groups as its 512 threads make them, thread t
+// those of its threads t and t + 256; the down rows, read once, loaded evict-first.  RTX PRO 6000, gpt-oss-20b's passes
+// of 8192 rows: 389 us, against 396 + 82 for k_moe_weighted_sum and k_rmsnorm apart, 421 with the down rows loaded as
+// usual, 444 with a block of 512 threads (k_rmsnorm's own).
+constexpr int kSumNormTop = 8, kSumNormThreads = 256;
+__global__ void __launch_bounds__(kSumNormThreads, 4)
+    k_moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,
+                            int accumulate, const int* eidx, const float* bias, const float* w, float offset, float eps,
+                            Out o) {
+  pdl_trigger();
+  pdl_wait();
+  extern __shared__ __align__(16) float xs[];  // [H]: the row the sums leave
+  __shared__ float sh[16];
+  const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  float ek[kSumNormTop];
+  const float* bk[kSumNormTop];
+#pragma unroll
+  for (int k = 0; k < kSumNormTop; ++k)
+    if (k < top_k) {
+      ek[k] = ew[size_t(r) * top_k + k];
+      bk[k] = bias ? bias + size_t(eidx[size_t(r) * top_k + k]) * H : nullptr;
+    }
+  const float* dr = down_buf + size_t(r) * top_k * H;
+  float* xr = out + size_t(r) * ld_out;
+  constexpr int kIters = kNormCache * 512 / (4 * kSumNormThreads);  // H <= 5120
+#pragma unroll
+  for (int j = 0; j < kIters; ++j) {
+    const int c = 4 * (threadIdx.x + kSumNormThreads * j);
+    if (c >= H) break;
+    float4 t = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int k = 0; k < kSumNormTop; ++k)
+      if (k < top_k) {
+        float4 v = __ldcs(reinterpret_cast<const float4*>(dr + size_t(k) * H + c));  // read once: L2's last choice
+        if (bias) {
+          const float4 b = *reinterpret_cast<const float4*>(bk[k] + c);
+          v.x += b.x, v.y += b.y, v.z += b.z, v.w += b.w;
+        }
+        t.x = __fmaf_rn(ek[k], v.x, t.x), t.y = __fmaf_rn(ek[k], v.y, t.y);
+        t.z = __fmaf_rn(ek[k], v.z, t.z), t.w = __fmaf_rn(ek[k], v.w, t.w);
+      }
+    if (accumulate) {
+      const float4 x = *reinterpret_cast<const float4*>(xr + c);
+      t.x = x.x + t.x, t.y = x.y + t.y, t.z = x.z + t.z, t.w = x.w + t.w;
+    }
+    *reinterpret_cast<float4*>(xr + c) = t;
+    *reinterpret_cast<float4*>(xs + c) = t;
+  }
+  __syncthreads();
+  // block512_sum of k_rmsnorm's partial sums: its warps w and w + 8 here as warp w's two halves
+  float ss[2] = {0.f, 0.f};
+#pragma unroll
+  for (int h = 0; h < 2; ++h)
+#pragma unroll
+    for (int u = 0; u < kNormCache; ++u) {
+      const int i = threadIdx.x + kSumNormThreads * h + 512 * u;
+      if (i < H) ss[h] = __fmaf_rn(xs[i], xs[i], ss[h]);
+    }
+  const float v0 = warp_sum(ss[0]), v1 = warp_sum(ss[1]);
+  if (lane == 0) sh[warp] = v0, sh[warp + 8] = v1;
+  __syncthreads();
+  const float inv = rsqrtf(warp_sum(lane < 16 ? sh[lane] : 0.f) / H + eps);
+#pragma unroll
+  for (int h = 0; h < 2; ++h)
+#pragma unroll
+    for (int u = 0; u < kNormCache; ++u) {
+      const int i = threadIdx.x + kSumNormThreads * h + 512 * u;
+      if (i < H) put_q8<false, true>(o, blockIdx.x, i >> 5, rms_value(xs[i], inv, offset, w[i]));
+    }
+}
+
 __global__ void k_embed(const int* tokens, const bf16* E, int H, float* x) {
   pdl_trigger();
   const size_t row = size_t(tokens[blockIdx.x]) * H;
@@ -237,7 +311,7 @@ __device__ __forceinline__ float lora_dot(const float* u, const bf16* b, int ran
 // them to the rows (y + its sum).
 template <int G>
 __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const Out& o, int ld_out, const LoraGlu& lg,
-                                           int row, int i) {
+                                           int row, int i, int act) {
   const float* r = gu + size_t(row) * ld;
   auto adapt = [&](float& g, float& u, int at) {
     if constexpr (G > 0) {
@@ -249,7 +323,7 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
   if (i + 1 >= I) {
     float g = r[i], u = r[I + i];
     adapt(g, u, i);
-    put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i, silu(g) * u);
+    put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i, glu_act(act, g) * u);
     return;
   }
   float g0, g1, u0, u1;
@@ -262,8 +336,8 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
   }
   adapt(g0, u0, i);
   adapt(g1, u1, i + 1);
-  const float a = silu(g0) * u0;
-  const float b = silu(g1) * u1;
+  const float a = glu_act(act, g0) * u0;
+  const float b = glu_act(act, g1) * u1;
   if (o.also && !o.q8) {  // (put_q8_pairs writes its own)
     o.also[size_t(row) * I + i] = a;
     o.also[size_t(row) * I + i + 1] = b;
@@ -289,15 +363,78 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
 // grid (ceil(rows / RT), pairs / 256): RT rows a block (an adapter's b rows read once for them, from L1 after), one
 // pair of values a thread a row.
 template <int G = 0, int RT = 1>
-__global__ void k_swiglu(const float* gu, int ld, int I, Out o, int ld_out, int rows, LoraGlu lg = {}) {
+__global__ void k_swiglu(const float* gu, int ld, int I, Out o, int ld_out, int rows, LoraGlu lg = {},
+                         int act = FLYX_MOE_SWIGLU) {
   pdl_trigger();
   const int i = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
   if (i >= I) return;
   for (int t = 0; t < RT; ++t) {
     const int row = int(blockIdx.x) * RT + t;
     if (row >= rows) break;
-    swiglu_row<G>(gu, ld, I, o, ld_out, lg, row, i);
+    swiglu_row<G>(gu, ld, I, o, ld_out, lg, row, i, act);
   }
+}
+
+// x = (x + rmsnorm(y) (offset + w)) * scale, scale null: 1 (Gemma's norms after attention and the MLP, its layer
+// scalar).  A block of 512 a row, rms_inv's order: a row's bits whatever the rows; the sum and product not
+// contracted (rule 2).
+__global__ void __launch_bounds__(512, 2) k_norm_add(float* x, int ldx, const float* y, int ldy, const float* w,
+                                                     float offset, float eps, const float* scale, int n) {
+  pdl_trigger();
+  const float* yr = y + size_t(blockIdx.x) * ldy;
+  float* xr = x + size_t(blockIdx.x) * ldx;
+  float yv[kNormCache], wv[kNormCache];
+  const float inv = rms_inv(yr, w, n, eps, yv, wv);
+  const float s = scale ? *scale : 1.f;
+  auto put_one = [&](int i, float v) {
+    const float sum = __fadd_rn(xr[i], v);
+    xr[i] = scale ? __fmul_rn(sum, s) : sum;
+  };
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = threadIdx.x + u * 512;
+    if (i < n) put_one(i, rms_value<true>(yv[u], inv, offset, wv[u]));
+  }
+  for (int i = threadIdx.x + kNormCache * 512; i < n; i += 512)
+    put_one(i, rms_value<true>(yr[i], inv, offset, w[i]));
+}
+
+// Gemma 4's per-layer inputs (E2B, E4B): pli = (rmsnorm(y) (offset + w) + pli * table_scale) * mix over each of a
+// row's dim-wide slices (blockIdx.y), y the scaled projection of the row, pli its table row.  A block of 512 a slice,
+// rms_inv's order: a row's bits whatever the rows.
+__global__ void __launch_bounds__(512, 2) k_per_layer_inputs(const float* y, int ldy, float* pli, int ldp, int dim,
+                                                             const float* w, float offset, float eps,
+                                                             float table_scale, float mix) {
+  pdl_trigger();
+  const float* yr = y + size_t(blockIdx.x) * ldy + size_t(blockIdx.y) * dim;
+  float* pr = pli + size_t(blockIdx.x) * ldp + size_t(blockIdx.y) * dim;
+  float yv[kNormCache], wv[kNormCache];
+  const float inv = rms_inv(yr, w, dim, eps, yv, wv);
+  auto put = [&](int i, float v) { pr[i] = __fmul_rn(__fadd_rn(v, __fmul_rn(pr[i], table_scale)), mix); };
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = threadIdx.x + u * 512;
+    if (i < dim) put(i, rms_value<true>(yv[u], inv, offset, wv[u]));
+  }
+  for (int i = threadIdx.x + kNormCache * 512; i < dim; i += 512) put(i, rms_value<true>(yr[i], inv, offset, w[i]));
+}
+
+// g = act(g) * p, dim values a row (Gemma 4's per-layer gate; act as swiglu's)
+__global__ void k_per_layer_gate(float* g, int ldg, const float* p, int ldp, int dim, int act) {
+  pdl_trigger();
+  float* gr = g + size_t(blockIdx.y) * ldg;
+  const float* pr = p + size_t(blockIdx.y) * ldp;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < dim; i += gridDim.x * blockDim.x)
+    gr[i] = __fmul_rn(glu_act(act, gr[i]), pr[i]);
+}
+
+// x *= s, each value one correctly rounded product.  Launched as a dependent (scale_rows on a Launch: lora_down's
+// scale), it starts before the kernel that writes x has ended, so it waits for it first.
+__global__ void k_scale_rows(float* x, int ld, int n, float s) {
+  pdl_trigger();
+  pdl_wait();
+  float* r = x + size_t(blockIdx.y) * ld;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) r[i] = __fmul_rn(r[i], s);
 }
 
 __global__ void k_round_rows_bf16(float* x, int ld, int n, const float* y, int ldy) {
@@ -348,6 +485,18 @@ void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float
   k_rmsnorm_q8<Q8Also::Float><<<dim3(rows, ceil_div(n, 512)), 512, 0, st>>>(x, ldx, w, offset, eps, o, ldy, n);
 }
 
+void moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,
+                           bool accumulate, const int* eidx, const float* bias, const NextNorm& norm, int rows, int r0,
+                           int total_rows, const Launch& L) {
+  if (total_rows <= FLYX_MAX_ROWS || H % 32 || H > kNormCache * 512 || top_k < 1 || top_k > kSumNormTop ||
+      ld_out % 4 || reinterpret_cast<uintptr_t>(out) % 16 || reinterpret_cast<uintptr_t>(down_buf) % 16 ||
+      reinterpret_cast<uintptr_t>(bias) % 16)
+    throw std::logic_error("moe_weighted_sum_norm: a pass's 16-byte rows of H <= 5120 (H % 32), 8 experts or fewer");
+  const Out o = split_out_slice(L, total_rows, r0, H, true);
+  k_moe_weighted_sum_norm<<<rows, kSumNormThreads, size_t(H) * sizeof(float), L.st>>>(
+      down_buf, ew, top_k, H, out, ld_out, int(accumulate), eidx, bias, norm.w, norm.offset, norm.eps, o);
+}
+
 void embed(const int* tokens, const bf16* E, int H, float* x, int rows, cudaStream_t st) {
   k_embed<<<rows, 256, 0, st>>>(tokens, E, H, x);
 }
@@ -371,8 +520,34 @@ void build_rows(const DevParams* P, const int* drafts, int fill, int* tokens, in
   k_build_rows<<<1, 32, 0, st>>>(P, drafts, fill, tokens, rows);
 }
 
-void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st) {
-  k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, st>>>(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows);
+void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st, int act) {
+  k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, st>>>(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows,
+                                                            LoraGlu{}, act);
+}
+
+void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
+              const float* scale, int rows, int n, cudaStream_t st) {
+  if (rows > 0 && n > 0) k_norm_add<<<rows, 512, 0, st>>>(x, ldx, y, ldy, w, offset, eps, scale, n);
+}
+
+void per_layer_inputs(const float* y, int ldy, float* pli, int ldp, int layers, int dim, const float* w, float offset,
+                      float eps, float table_scale, float mix, int rows, cudaStream_t st) {
+  if (rows > 0 && layers > 0 && dim > 0)
+    k_per_layer_inputs<<<dim3(rows, layers), 512, 0, st>>>(y, ldy, pli, ldp, dim, w, offset, eps, table_scale, mix);
+}
+
+void per_layer_gate(float* g, int ldg, const float* p, int ldp, int dim, int act, int rows, cudaStream_t st) {
+  if (rows > 0 && dim > 0) k_per_layer_gate<<<dim3((dim + 255) / 256, rows), 256, 0, st>>>(g, ldg, p, ldp, dim, act);
+}
+
+void scale_rows(float* x, int ld, int n, float s, int rows, cudaStream_t st) {
+  if (rows > 0 && n > 0 && s != 1.f)
+    k_scale_rows<<<dim3(std::min(ceil_div(n, 256), 32), rows), 256, 0, st>>>(x, ld, n, s);
+}
+
+void scale_rows(float* x, int ld, int n, float s, int rows, const Launch& L) {
+  if (rows > 0 && n > 0 && s != 1.f)
+    launch_dependent(k_scale_rows, dim3(std::min(ceil_div(n, 256), 32), rows), dim3(256), L, x, ld, n, s);
 }
 
 void round_rows_bf16(float* x, int ld, int n, int rows, cudaStream_t st) {
@@ -386,13 +561,15 @@ void add_rows_bf16(float* x, int ld, const float* y, int ldy, int n, int rows, c
 }
 
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8, float* also,
-                  const LoraGlu& lora) {
+                  const LoraGlu& lora, int act) {
   Out o = split_out(L, rows, I, q8);
   o.also = also;
   if (!lora.rank) {
-    k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, L.st>>>(gu, ld, I, o, I, rows);
+    k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, L.st>>>(gu, ld, I, o, I, rows, LoraGlu{}, act);
     return;
   }
+  if (act != FLYX_MOE_SWIGLU)
+    throw std::logic_error("swiglu_split: an adapter's products beside another activation than SiLU");
   if (lora.rank % 8 || lora.ldu % 4 || reinterpret_cast<uintptr_t>(lora.u) % 16)
     throw std::logic_error("swiglu_split: an adapter's rank no multiple of 8, or u rows not on 16 bytes");
   // a round's rows a block each; a prefill pass's 16 a block (b's rows reused from L1)

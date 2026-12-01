@@ -113,7 +113,7 @@ struct RoundColumns {
   }
   // The columns' sums with the round's rows (a: their 8-bit values [rows][K], da: the scales [rows][K / 32], sa: the
   // sums [rows][K / 16]), into y [rows][ldy] at columns n0 .. (those below N).
-  // sm: the columns' sums also to sm[r 64 + sj + c] (a SwiGLU's group, round_glu).
+  // sm: the columns' sums also to sm[r 64 + sj + c] (a GLU's group, round_glu).
   __device__ __forceinline__ void finish(const Tables& T, const typename F::Local& local, const int8_t* a,
                                          const float* da, const float* sa, int K, int units, int rows, int n0, int N,
                                          float* y, int ldy, int accumulate, float* sm = nullptr, int sj = 0) {
@@ -204,17 +204,18 @@ struct RoundColumns {
   }
 };
 
-// A round's SwiGLU in its gate|up GEMM (Launch::glu): the launch's y is column col0 of the gate|up rows gu [rows][ld]
+// A round's GLU in its gate|up GEMM (Launch::glu): the launch's y is column col0 of the gate|up rows gu [rows][ld]
 // (gate 0..I-1, up I..2I-1), all of them (N = 2 I) or the up run's alone (col0 = I; the gate's launch before has
-// written the gate's).  silu(gate) * up goes to o in 8 bits as swiglu_split leaves it: put_q8 gives put_q8_pairs's
+// written the gate's).  act(gate) * up goes to o in 8 bits as swiglu_split leaves it: put_q8 gives put_q8_pairs's
 // bits (the same largest magnitude, integers and sums).
 struct RoundGluArgs {
-  const float* gu = nullptr;  // null: no SwiGLU
+  const float* gu = nullptr;  // null: no GLU
   int ld = 0, I = 0, col0 = 0;
   Out o{nullptr, nullptr, nullptr, nullptr};
+  int act = FLYX_MOE_SWIGLU;  // the gate's activation (RoundGlu::act)
 };
 
-// The launch's column of a SwiGLU's group g whose j-th column (0..63: 32 of gate, then 32 of up; the up run alone:
+// The launch's column of a GLU's group g whose j-th column (0..63: 32 of gate, then 32 of up; the up run alone:
 // 0..31) a warp takes; N where j is past the group's (a block of 64 columns a pass on the up run alone).
 __device__ __forceinline__ int glu_column(const RoundGluArgs& g, int N, int grp, int j) {
   if (N == 2 * g.I) return j < 32 ? 32 * grp + j : g.I + 32 * grp + j - 32;
@@ -376,11 +377,12 @@ __device__ __forceinline__ void round_windows(const Tables& T, const typename F:
   (void)RP;
 }
 
-// The columns of a round's gate|up GEMM that also writes its SwiGLU (k_round_blocks_q8, GLU): block b takes the groups of
+// The columns of a round's gate|up GEMM that also writes its GLU (k_round_blocks_q8, GLU): block b takes the groups of
 // 32 outputs b, b + gridDim.x, ..., a group's 64 columns (32 of gate, then 32 of up; the up run alone: its 32) NW C a
 // pass, each warp C of them as ever (the same sums, into y), and their sums also in shared memory; once the block's
-// warps are done with a group (a barrier), one warp (the group's turn) writes silu(gate) * up in 8 bits, the gate's
-// from shared memory or, the up run alone, from y.  No warp waits on another block: a group's columns are one block's.
+// warps are done with a group (a barrier), one warp (the group's turn) writes act(gate) * up (RoundGluArgs::act) in
+// 8 bits, the gate's from shared memory or, the up run alone, from y.  No warp waits on another block: a group's
+// columns are one block's.
 template <class F, int R, int C, int U, int NW>
 __device__ __forceinline__ void round_glu(const Tables& T, const typename F::Local& local, const int8_t* a,
                                           const float* da, const float* sa, int K, int units, int rows,
@@ -408,7 +410,7 @@ __device__ __forceinline__ void round_glu(const Tables& T, const typename F::Loc
     if (w == k % NW) {
       for (int r = 0; r < rows; ++r) {
         const float gate = both ? s[r * 64 + lane] : __ldcg(glu.gu + size_t(r) * glu.ld + 32 * g + lane);
-        put_q8(glu.o, r, g, silu(gate) * s[r * 64 + 32 + lane]);
+        put_q8(glu.o, r, g, glu_act(glu.act, gate) * s[r * 64 + 32 + lane]);
       }
     }
   }
@@ -424,7 +426,7 @@ __device__ __forceinline__ void round_glu(const Tables& T, const typename F::Loc
 // even out the last turn.  Which warp takes a column changes no bits.
 // P: neighbouring warps that take the same columns, each R / P of the rows (part p rows p R / P ..): more warps on
 // a layer of few columns, each with a shorter row loop between its loads; a row's sums are the same 32 chains.
-// GLU: the launch also writes a round's SwiGLU (glu; round_glu takes the columns a block a group at a time).
+// GLU: the launch also writes a round's GLU (glu; round_glu takes the columns a block a group at a time).
 template <class F, int R, int C, int U, int NW, int STAGED, int P = 1, class Fn = void, class Fn2 = void,
           bool GLU = false>
 __global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int8_t* A, const float* dA, const float* sA,
@@ -432,7 +434,7 @@ __global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int
                                                              const uint16_t* __restrict__ D, int N, int K,
                                                              float* __restrict__ y, int ldy, int rows, int accumulate,
                                                              RoundMore more, RoundGluArgs glu) {
-  static_assert(!GLU || (P == 1 && STAGED != 2 && std::is_void_v<Fn>), "a SwiGLU: one part of the rows, one run");
+  static_assert(!GLU || (P == 1 && STAGED != 2 && std::is_void_v<Fn>), "a GLU: one part of the rows, one run");
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!round_kernel_active<F, R, C, U, NW, STAGED, P, !std::is_void_v<Fn>, GLU>(__CUDA_ARCH__ / 10)) {
     __trap();
@@ -1630,7 +1632,7 @@ size_t round_rows_bytes(int K) {
   return size_t(R) * K + size_t(R) * (K / 32) * 4 + (mins ? size_t(R) * (K / 32) * 8 : 0);
 }
 
-// The SwiGLU a launch of the dp4a kernel on W into y (rows of ldy) writes as well (Launch::glu): none (gu null) without
+// The GLU a launch of the dp4a kernel on W into y (rows of ldy) writes as well (Launch::glu): none (gu null) without
 // one, and in the gate's launch of a layer whose gate and up are runs of their own (the up's launch writes it).
 inline RoundGluArgs round_glu_args(const Launch& L, const BlockMat& W, const float* y, int ldy, int rows,
                                    bool accumulate) {
@@ -1643,7 +1645,7 @@ inline RoundGluArgs round_glu_args(const Launch& L, const BlockMat& W, const flo
              up = col0 == u.I && W.rows == u.I;
   if (ldy != u.ld || !(gate || both || up) || accumulate || u.I % 64 || rows < 1 || rows > kRoundGluRows ||
       size_t(rows) * u.I > sc.q8_round_cap) {
-    std::fprintf(stderr, "flyx-cuda: a round's SwiGLU in its GEMM takes 1..%d rows of the whole gate|up layer or of "
+    std::fprintf(stderr, "flyx-cuda: a round's GLU in its GEMM takes 1..%d rows of the whole gate|up layer or of "
                          "its gate or up run, I %% 64 == 0, no accumulation (I %d, rows %d)\n", kRoundGluRows, u.I,
                  rows);
     std::abort();
@@ -1653,6 +1655,7 @@ inline RoundGluArgs round_glu_args(const Launch& L, const BlockMat& W, const flo
   g.ld = u.ld;
   g.I = u.I;
   g.col0 = int(col0);
+  g.act = u.act;
   g.o.q8 = sc.q8_glu;
   g.o.q8_d = sc.q8_glu_scale;
   g.o.q8_sums = sc.q8_glu_sums;
@@ -1660,7 +1663,7 @@ inline RoundGluArgs round_glu_args(const Launch& L, const BlockMat& W, const flo
   return g;
 }
 
-// A launch of the dp4a kernel that writes a SwiGLU too: as launch_round's, a block a group of 32 outputs at a time.
+// A launch of the dp4a kernel that writes a GLU too: as launch_round's, a block a group of 32 outputs at a time.
 template <class F, int R, int C, int U, int NW, int S>
 void launch_round_glu(const BlockMat& W, int K, float* y, int ldy, int rows, const Launch& L, const RoundGluArgs& glu) {
   const Scratch& sc = scratch(L);
@@ -1697,8 +1700,8 @@ void launch_round(const BlockMat& W, int K, float* y, int ldy, int rows, bool ac
   static constexpr int C = kRoundColumns<F, CC>, U = kUnitsAhead<F, CC, CU>;
   const Scratch& sc = scratch(L);
   const int turns = ceil_div(W.rows, C) + more.run[0].N + more.run[1].N;
-  if (more.run[0].N && L.glu) {  // the SwiGLU's launches are round_glu's (gemm_blocks_round_glu.cu); a stack takes none
-    std::fprintf(stderr, "flyx-cuda: a round's SwiGLU in a stack\n");
+  if (more.run[0].N && L.glu) {  // the GLU's launches are round_glu's (gemm_blocks_round_glu.cu); a stack takes none
+    std::fprintf(stderr, "flyx-cuda: a round's GLU in a stack\n");
     std::abort();
   }
   if constexpr (S == 2) {

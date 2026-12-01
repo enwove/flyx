@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdint>
 
 namespace flyx::cuda {
 
@@ -23,6 +24,7 @@ std::string node_name(const flyx_node& n, const Block* b) {
       if (std::holds_alternative<VitMlpBlock>(*b)) return "vit mlp";
       if (std::holds_alternative<VisionMergeBlock>(*b)) return "vision merge";
       if (std::holds_alternative<MoeBlock>(*b)) return "moe";
+      if (std::holds_alternative<PerLayerInputBlock>(*b)) return "per-layer inputs";
       return "head + choose";
     case FLYX_NODE_TAP: return "tap";
     case FLYX_NODE_DRAFT:
@@ -30,12 +32,14 @@ std::string node_name(const flyx_node& n, const Block* b) {
       if (std::holds_alternative<DSparkBlock>(*b)) return "dspark block";
       if (const auto* d = std::get_if<DFlashBlock>(b)) return std::string(d->name()) + " block";
       if (std::holds_alternative<Eagle4Block>(*b)) return "eagle4 draft";
+      if (std::holds_alternative<KvSharedMtpBlock>(*b)) return "kv-shared mtp draft";
       return "mtp draft";
     case FLYX_NODE_CONTEXT:
       if (std::holds_alternative<DvBlock>(*b)) return "dv canvas";
       if (std::holds_alternative<DSparkBlock>(*b)) return "dspark context";
       if (const auto* d = std::get_if<DFlashBlock>(b)) return std::string(d->name()) + " context";
       if (std::holds_alternative<Eagle4Block>(*b)) return "eagle4 context";
+      if (std::holds_alternative<KvSharedMtpBlock>(*b)) return "kv-shared mtp context";
       return "mtp context";
     case FLYX_NODE_ACCEPT: return "accept";
     case FLYX_NODE_COMMIT: return "commit (fold)";
@@ -51,23 +55,35 @@ std::string node_name(const flyx_node& n, const Block* b) {
 // ---- which blocks the kernels take ----------------------------------------------------------
 bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   auto no = [&](const std::string& w) { return *why = w, false; };
+  // The drafts that gather the target's embedding rows themselves (mtp_gather: MTP's and EAGLE-4's; canvas_input:
+  // DV's) take them as stored: beside an embedding with a scale (Gemma's) they would draft from rows it never reads.
+  auto scaled = [&](int embed) { return block<EmbedBlock>(m, embed).scale != 1.f; };
   if (const auto* a = std::get_if<AttnBlock>(&blk)) {
-    if (!attention_head_dim(a->hd) || a->rot > a->hd || a->rot % 2 || a->nkv < 1 || a->nh % a->nkv)
-      return no("attention dimensions outside what the CUDA kernels take (head dim 32, 64, 128 or 256)");
-    if (!a->q_norm.w != !a->k_norm.w) return no("the attention prep takes q and k norms both or neither");
-    if (a->q_norm.w && (a->q_norm.offset != a->k_norm.offset || a->q_norm.eps != a->k_norm.eps))
+    if (!attention_block_head_dim(a->hd) || a->rot > a->hd || a->rot % 2 || a->nkv < 1 || a->nh % a->nkv)
+      return no("attention dimensions outside what the CUDA kernels take (head dim 32, 64, 128, 256 or 512)");
+    // (a block reading another's K/V preps q alone)
+    if (!a->kv_shared && !a->q_norm.w != !a->k_norm.w)
+      return no("the attention prep takes q and k norms both or neither");
+    if (!a->kv_shared && a->q_norm.w && (a->q_norm.offset != a->k_norm.offset || a->q_norm.eps != a->k_norm.eps))
       return no("the attention prep takes one offset and eps for the q and k norms");
+    // attn_layer adds the out projection's adapter to the residual (lora_out_end), past a norm after o
+    if (a->lora && a->post_norm.w) return no("adapters on an attention block with a norm after o");
     if (m->states.kv[size_t(a->kv)].fp8 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
-                    : "an FP8 KV cache needs 1, 2 or 4 query heads per KV head, or 6 or 8 at head dim 128 or 256 "
-                      "(binary16 K/V: --kv 16)");
+                    : "an FP8 KV cache needs head dim 256 or less with 1, 2 or 4 query heads per KV head, 6 at head "
+                      "dim 128 or 256, or 8 at 64, 128 or 256 (binary16 K/V: --kv 16)");
   } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
     if (!attention_head_dim(r->hd) || r->nkv < 1 || r->nh % r->nkv || r->d_rel < 1 || r->conv < 2 || r->conv > 64)
       return no("rel_attn dimensions outside what the CUDA kernels take (head dim 32, 64, 128 or 256, conv 2..64)");
   } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
     if (e->n_experts < 1 || e->top_k < 1 || e->top_k > e->n_experts || (e->post_conv && (e->conv < 2 || e->conv > 64)))
       return no("MoE dimensions outside what the CUDA kernels support");
+    if (e->mlp >= 0) {  // Gemma 4's MLP beside the experts: of their width, its norm after it
+      const auto* sm = e->mlp < int(m->blocks.size()) ? std::get_if<MlpBlock>(&m->blocks[size_t(e->mlp)]) : nullptr;
+      if (!sm || sm->hidden != e->hidden || !sm->post_norm.w || sm->lora)
+        return no("an MoE block's MLP beside its experts: an MLP of their width with its norm after it");
+    }
     if (e->top_k > kMoeRouteMaxTopK || e->n_experts > kMoeRouteMaxExperts)
       return no("MoE routing outside what the CUDA kernels take (top_k up to " + std::to_string(kMoeRouteMaxTopK) +
                 ", up to " + std::to_string(kMoeRouteMaxExperts) + " experts)");
@@ -81,6 +97,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     const int ring_w = t->has_hc ? block<HcBlock>(m, t->hc_attn).streams * block<AttnBlock>(m, t->attn).hidden
                                  : block<AttnBlock>(m, t->attn).hidden;
     if (m->states.ring_width != ring_w) return no("the MTP ring keeps one hidden vector per position");
+    if (scaled(t->embed)) return no("an MTP layer beside a scaled embedding (the MTP gather reads its rows unscaled)");
   } else if (const auto* d = std::get_if<DFlashBlock>(&blk)) {
     if (!attention_head_dim(d->hd) || d->sel_topk > kWalkMax || d->block < 2 || d->block > FLYX_MAX_ROWS ||
         (d->conv() && (d->conv_group < 1 || d->hidden % d->conv_group)) || d->nkv < 1 || d->nh % d->nkv)
@@ -106,6 +123,22 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
       return no("the EAGLE-4 gather takes one offset and eps for its two norms");
     if (m->states.ring_width != e->hidden) return no("the EAGLE-4 ring keeps one hidden vector per position");
     if (m->states.kv[size_t(a.kv)].fp8) return no("the EAGLE-4 cache in binary16 (its window's attention reads it)");
+    if (scaled(e->embed)) return no("an EAGLE-4 drafter beside a scaled embedding (its gather reads the rows unscaled)");
+  } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
+    if (m->states.ring_width != g->target_hidden || g->target_hidden != m->hidden)
+      return no("the kv-shared MTP ring keeps its target's hidden vector a position");
+    if (g->n_centroids) {  // cluster_head_pick scores its candidates on the head's bf16 rows, their logits uncapped
+      const auto& h = block<HeadBlock>(m, g->head);
+      if (!h.w || h.softcap > 0.f) return no("the kv-shared MTP drafter's clustered head: bf16 rows without a softcap");
+    }
+    for (int j = 0; j < g->layers; ++j) {
+      const auto& a = block<AttnBlock>(m, g->first_layer + 2 * j);
+      if (!a.kv_shared || a.hidden != g->hidden || a.gate || a.lora || !a.post_norm.w || a.sinks || a.qkv_b ||
+          (a.window > 0 && a.window < 2))
+        return no("a kv-shared MTP layer outside what its draft step runs");
+      if (m->states.kv[size_t(a.kv)].fp8)
+        return no("the kv-shared MTP drafter reads binary16 K/V caches only (--kv 16)");
+    }
   } else if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
     if (!attention_head_dim(ds->hd) || ds->block < 2 || ds->block > FLYX_MAX_ROWS || ds->nkv < 1 || ds->nh % ds->nkv ||
         ds->hidden != m->hidden || ds->markov_rank < 1)
@@ -114,6 +147,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* v = std::get_if<DvBlock>(&blk)) {
     if (v->hidden != m->hidden || v->topk != 16 || v->res_k != 16)  // a slot's 16 candidates (DV's kernels: kDvTop)
       return no("DV dimensions outside what the CUDA backend takes (its hidden size, 16 candidates a slot)");
+    if (scaled(v->embed)) return no("a DV drafter beside a scaled embedding (its canvas reads the rows unscaled)");
   } else if (const auto* va = std::get_if<VitAttnBlock>(&blk)) {
     if (va->nh < 1 || va->hd < 1 || va->hd > 256 || va->hidden % 8 || (va->nh * va->hd) % 8)
       return no("vit_attn dimensions outside what the CUDA kernels support (head_dim <= 256, widths multiple of 8)");
@@ -133,9 +167,9 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
 }
 
 // The kernels' hard limits on a model description, before the load allocates anything (supported() checks the bound
-// blocks again): MoE routing (moe_route), the AttnRes bank's depth (row_needs: max_bank, which attn_res_mix and
-// shortconv_res_mix_norm read with the current state), the ShortConvs' taps.  Counts in 64 bits: a description's
-// int32 fields can multiply past an int.
+// blocks again): MoE routing (moe_route), the MXFP8 expert passes' 32-bit offsets, the AttnRes bank's depth
+// (row_needs: max_bank, which attn_res_mix and shortconv_res_mix_norm read with the current state), the ShortConvs'
+// taps.  Counts in 64 bits: a description's int32 fields can multiply past an int.
 bool kernel_limits(const flyx_model_desc& d, std::string* why) {
   auto no = [&](const std::string& w) { return *why = w, false; };
   if (d.n_blocks < 0 || (d.n_blocks > 0 && !d.blocks)) return no("a model description without its blocks");
@@ -165,6 +199,20 @@ bool kernel_limits(const flyx_model_desc& d, std::string* why) {
       if (e.post_conv >= 0 && (e.conv < 2 || e.conv > 64))
         return no("MoE block " + std::to_string(i) + ": ShortConv of " + std::to_string(e.conv) +
                   " taps, where the CUDA kernels take 2..64");
+      // MXFP4 experts with MXFP8 inputs: the pass kernels' 32-bit offsets (moe_mxfp4_mxfp8_pass) into the experts'
+      // codes (gate|up's E x 2 I rows of H / 2 bytes, as many as down's) and into the rows a prefill pass stages for
+      // them (gate|up's of H bytes, top_k as many of I for down)
+      bool mxfp8 = false;
+      for (int w : {e.gate_up, e.gate, e.up, e.down})
+        mxfp8 = mxfp8 || (w >= 0 && w < d.n_weights && (d.weights[w].activations == FLYX_ACT_MXFP8 ||
+                                                        d.weights[w].activations == FLYX_ACT_MXFP8_Q8));
+      const int64_t plane = int64_t(e.inter) * e.hidden;  // n_experts: at most kMoeRouteMaxExperts (above)
+      const int64_t codes = plane > INT64_MAX / kMoeRouteMaxExperts ? INT64_MAX : plane * e.n_experts;
+      const int64_t staged = int64_t(kMaxPrefillRows) * std::max<int64_t>(e.hidden, int64_t(e.top_k) * e.inter);
+      if (mxfp8 && std::max(codes, staged) > int64_t(UINT32_MAX))
+        return no("MoE block " + std::to_string(i) + ": MXFP8 inputs on experts of " + std::to_string(codes) +
+                  " bytes of codes, " + std::to_string(staged) + " of a prefill pass's staged rows: past the kernels' "
+                  "32-bit offsets");
     } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
       const flyx_rel_attn_block& r = b.rel_attn;
       if (r.d_rel < 1 || r.d_rel > 1024) return no("CUDA relative attention width must be in 1..1024");
@@ -200,7 +248,7 @@ const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err
   const Block* b = &m->blocks[size_t(n.block)];
   const bool drafter = std::holds_alternative<MtpBlock>(*b) || std::holds_alternative<DFlashBlock>(*b) ||
                        std::holds_alternative<DvBlock>(*b) || std::holds_alternative<DSparkBlock>(*b) ||
-                       std::holds_alternative<Eagle4Block>(*b);
+                       std::holds_alternative<Eagle4Block>(*b) || std::holds_alternative<KvSharedMtpBlock>(*b);
   bool fits = false;
   switch (n.kind) {
     case FLYX_NODE_RUN:
@@ -209,7 +257,8 @@ const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err
              std::holds_alternative<HeadBlock>(*b) || std::holds_alternative<VisionStemBlock>(*b) ||
              std::holds_alternative<VitAttnBlock>(*b) || std::holds_alternative<VitMlpBlock>(*b) ||
              std::holds_alternative<VisionMergeBlock>(*b) || std::holds_alternative<RelAttnBlock>(*b) ||
-             std::holds_alternative<MoeBlock>(*b) || std::holds_alternative<HcBlock>(*b) || std::holds_alternative<PleBlock>(*b);
+             std::holds_alternative<MoeBlock>(*b) || std::holds_alternative<HcBlock>(*b) ||
+             std::holds_alternative<PleBlock>(*b) || std::holds_alternative<PerLayerInputBlock>(*b);
       break;
     case FLYX_NODE_TAP: {
       const bool ok_flag = n.arg1 == 0 || n.arg1 == FLYX_TAP_NORMED ||
@@ -275,6 +324,13 @@ bool fused_eagle4_draft(const flyx_bmodel*, const Block& blk) {
   const auto* e = std::get_if<Eagle4Block>(&blk);
   return e && e->hidden % 64 == 0 && e->mlp.inter % 64 == 0;
 }
+bool fused_kv_shared_mtp_draft(const flyx_bmodel* m, const Block& blk) {
+  const auto* g = std::get_if<KvSharedMtpBlock>(&blk);
+  if (!g || g->hidden % 64) return false;
+  for (int j = 0; j < g->layers; ++j)
+    if (block<MlpBlock>(m, g->first_layer + 2 * j + 1).inter % 64) return false;
+  return true;
+}
 bool fused_dspark_draft(const flyx_bmodel*, const Block& blk) {
   const auto* d = std::get_if<DSparkBlock>(&blk);
   return d && d->hidden % 64 == 0 && d->inter % 64 == 0;
@@ -307,6 +363,10 @@ const RegionImpl kOverrides[] = {
      [](const Pass& ps, const flyx_node& n, const Block* b) {
        if (n.arg1 == FLYX_DRAFT_TREE) eagle4_draft_tree(ps.s, std::get<Eagle4Block>(*b), n.arg0, ps.v.L, true);
        else eagle4_draft(ps.s, std::get<Eagle4Block>(*b), n.arg0, ps.v.L, true);
+     }},
+    {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_kv_shared_mtp_draft,
+     [](const Pass& ps, const flyx_node& n, const Block* b) {
+       kv_shared_mtp_draft(ps.s, std::get<KvSharedMtpBlock>(*b), n.arg0, ps.v.L, true);
      }},
     {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_dspark_draft,
      [](const Pass& ps, const flyx_node& n, const Block* b) {
@@ -374,8 +434,15 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
       for (int c = 0; c < s->copy_plan.n; ++c)
         staged.push_back({kv_idx, true, dma_end, 0, -1, c, copy_items++ % s->copy_ring});
   };
+  // A prefill pass that samples nothing skips the blocks only the head reads (FLYX_RUN_SAMPLED), unless it keeps a
+  // checkpoint (the drafter's context of the row before it is the residual of every block).
+  auto skipped = [&](size_t i) {
+    const flyx_node& nd = ps.p->nodes[i];
+    return nd.kind == FLYX_NODE_RUN && (nd.arg1 & FLYX_RUN_SAMPLED) && !ps.round && !ps.sample_last &&
+           s->pass_snap < 0;
+  };
   for (size_t i = begin; i < end; ++i) {
-    if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i]) continue;
+    if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i] || skipped(i)) continue;
     if (const auto* a = std::get_if<AttnBlock>(ps.p->block[i])) stage_kv(a->kv);
     else if (const auto* r = std::get_if<RelAttnBlock>(ps.p->block[i])) stage_kv(r->kv);
   }
@@ -384,9 +451,15 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   res_state.x_cur = ps.v.b.x;
   Pass cur = ps;
   cur.res = &res_state;
+  bool skipped_any = false;
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
+    if (skipped(i)) {
+      skipped_any = true;
+      if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
+      continue;
+    }
     const bool takes_pending =
         nd.kind == FLYX_NODE_RUN && blk &&
         (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
@@ -399,12 +472,18 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
                      std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
                         ? &std::get<RelAttnBlock>(*ps.p->block[i + 1])
                         : nullptr;
+    cur.next_fused_attn = (i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1] &&
+                           ps.p->impl[i + 1] != &kGeneric && std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
+                              ? &std::get<AttnBlock>(*ps.p->block[i + 1])
+                              : nullptr;
     ps.p->impl[i]->fn(cur, nd, blk);
     if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
   }
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   flush_pending_post_conv(cur, true);
   s->stage_end(ps.v.L.st);
+  // replay_head's pre-head vector: none from a pass that skipped blocks, whose last row is not the head's input
+  if (skipped_any) s->head_captured = false;
   if (!prof) return;
   CK(cudaEventSynchronize(s->prof_ev[nn]));
   const std::string phase = ps.round ? "round " + std::to_string(ps.width()) + ": " : "prefill: ";
@@ -430,7 +509,8 @@ bool sequential_draft(const flyx_plan* p) {
   for (size_t i = 0; i < p->nodes.size(); ++i)
     if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->block[i])
       return std::holds_alternative<MtpBlock>(*p->block[i]) || std::holds_alternative<DSparkBlock>(*p->block[i]) ||
-             std::holds_alternative<Eagle4Block>(*p->block[i]);
+             std::holds_alternative<Eagle4Block>(*p->block[i]) ||
+             std::holds_alternative<KvSharedMtpBlock>(*p->block[i]);
   return false;
 }
 
@@ -442,6 +522,8 @@ void draft_step_range(const Pass& ps, int start, int end) {
       mtp_draft(ps.s, *t, end, ps.v.L, fused, start);
     } else if (const auto* e = std::get_if<Eagle4Block>(ps.p->block[i])) {
       eagle4_draft(ps.s, *e, end, ps.v.L, fused, start);
+    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(ps.p->block[i])) {
+      kv_shared_mtp_draft(ps.s, *g, end, ps.v.L, fused, start);
     } else if (const auto* d = std::get_if<DFlashBlock>(ps.p->block[i])) {
       draft_block(ps.s, *d, end, ps.v.L, ps.p->nodes[i].arg1 == FLYX_DRAFT_TREE, fused);
     } else if (const auto* ds = std::get_if<DSparkBlock>(ps.p->block[i])) {
@@ -479,6 +561,8 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         hc_layer(ps, *hc);
       } else if (const auto* p = std::get_if<PleBlock>(b)) {
         ple_layer(ps, *p);
+      } else if (const auto* q = std::get_if<PerLayerInputBlock>(b)) {
+        per_layer_input_layer(ps, *q);
       } else if (const auto* g = std::get_if<GdnBlock>(b)) {
         gdn_layer(ps, *g);
       } else if (const auto* a = std::get_if<AttnBlock>(b)) {
@@ -543,6 +627,7 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       if (const auto* t = std::get_if<MtpBlock>(b)) mtp_draft(s, *t, n.arg0, rv.L);
       else if (const auto* e = std::get_if<Eagle4Block>(b))
         n.arg1 == FLYX_DRAFT_TREE ? eagle4_draft_tree(s, *e, n.arg0, rv.L) : eagle4_draft(s, *e, n.arg0, rv.L);
+      else if (const auto* g = std::get_if<KvSharedMtpBlock>(b)) kv_shared_mtp_draft(s, *g, n.arg0, rv.L);
       else if (const auto* v = std::get_if<DvBlock>(b)) dv_draft(s, *v, n.arg0, rv.L);
       else if (const auto* ds = std::get_if<DSparkBlock>(b)) dspark_draft(s, *ds, n.arg0, rv.L);
       else draft_block(s, std::get<DFlashBlock>(*b), n.arg0, rv.L, n.arg1 == FLYX_DRAFT_TREE);
@@ -550,6 +635,7 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
     case FLYX_NODE_CONTEXT:
       if (const auto* t = std::get_if<MtpBlock>(b)) mtp_context(ps, *t);
       else if (const auto* e = std::get_if<Eagle4Block>(b)) eagle4_context(ps, *e);
+      else if (const auto* g = std::get_if<KvSharedMtpBlock>(b)) kv_shared_mtp_context(ps, *g);
       else if (const auto* v = std::get_if<DvBlock>(b); v && ps.round) dv_context_unless_noop(ps, *v);
       else if (v) forget_canvas(s, st);  // a prefill's: the canvas starts over
       else if (const auto* ds = std::get_if<DSparkBlock>(b)) dspark_context(ps, *ds);
@@ -662,6 +748,10 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     *out = p.release();
     return 0;
   }
+  if (prog->phase == FLYX_PHASE_PREFILL && prog->max_rows > kMaxPrefillRows)
+    return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
+                std::to_string(kMaxPrefillRows) + " at most (--prefill-chunk 1 to " + std::to_string(kMaxPrefillRows) +
+                ")");
   if (prog->max_rows < 1 || (prog->phase == FLYX_PHASE_ROUND && prog->max_rows > m->wide_rows) ||
       prog->max_rows > kMaxPrefillRows)
     return fail("bad row count");

@@ -28,12 +28,12 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "common"))
 from check import check, finish  # noqa: E402
 import export_dv  # noqa: E402
 from flyx_convert.convert import (canonical_dense_config, canonical_draft_config,  # noqa: E402
-                                  canonical_target_config, convert)
+                                  canonical_gemma4_config, canonical_target_config, convert)
 from flyx_convert import eagle4  # noqa: E402
 from flyx_convert.dv import add_dv, parse_tree, pool_size  # noqa: E402
 from flyx_convert.fileformat import MAGIC, Reader, Writer  # noqa: E402
 from flyx_convert.lora import add_lora  # noqa: E402
-from flyx_convert.tokenizer_export import MINICPM5_NUMBERS, MINICPM5_SPLIT, export  # noqa: E402
+from flyx_convert.tokenizer_export import GEMMA4_TEXT_MARKS, MINICPM5_NUMBERS, MINICPM5_SPLIT, export  # noqa: E402
 
 
 def refused(f, arg, because: str) -> bool:
@@ -84,6 +84,48 @@ def rotary():
         cfg = {**QWEN35, "rope_parameters": {**plain, key: "yarn", "factor": 4.0}}
         check(refused(canonical_target_config, cfg, "unsupported rope type yarn"),
               f"Qwen3.5 with {key} yarn: refused")
+
+
+# A Gemma 4 text config, the global layers' heads as Google's configs give them; its own partial_rotary_factor null,
+# none as transformers takes it.
+GEMMA4_ROPE = {"sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+               "full_attention": {"rope_type": "proportional", "partial_rotary_factor": 0.25, "rope_theta": 1000000.0}}
+GEMMA4 = {"model_type": "gemma4_text", "hidden_size": 64, "num_hidden_layers": 2, "vocab_size": 512,
+          "intermediate_size": 96, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32,
+          "global_head_dim": 64, "num_global_key_value_heads": 1, "attention_k_eq_v": True, "sliding_window": 8,
+          "layer_types": ["sliding_attention", "full_attention"], "rms_norm_eps": 1e-6,
+          "rope_parameters": GEMMA4_ROPE, "partial_rotary_factor": None}
+
+
+def gemma4_rotary():
+    """Gemma 4's global rotary as transformers turns it (Gemma4TextRotaryEmbedding, its proportional rotary): the
+    share its rope_parameters give, else the config's own partial_rotary_factor, else the whole head; without
+    rope_parameters Gemma4TextConfig's, a quarter.  A config transformers fails on (a kind or a theta missing) or
+    turns another way (a global rotary without its rope_type turns the whole head whatever the share) is refused.
+    models/gemma4/assistant.cpp reads an assistant's alike (drafter_dir_test)."""
+    def with_global(**changes):
+        full = {k: v for k, v in {**GEMMA4_ROPE["full_attention"], **changes}.items() if v is not None}
+        return {**GEMMA4, "rope_parameters": {**GEMMA4_ROPE, "full_attention": full}}
+
+    def turned(cfg):
+        return canonical_gemma4_config(cfg)["rot_dim_full"]
+    check(turned(GEMMA4) == 16, "Gemma 4's global heads of 64: a quarter turned, its share")
+    check(turned(with_global(partial_rotary_factor=None)) == 64,
+          "without partial_rotary_factor: the whole head (proportional rotary's 1.0), not a quarter")
+    check(turned({**with_global(partial_rotary_factor=None), "partial_rotary_factor": 0.5}) == 32,
+          "without it, the config's own share")
+    c = canonical_gemma4_config({k: v for k, v in GEMMA4.items() if k != "rope_parameters"})
+    check(c["rot_dim_full"] == 16 and c["rope_theta"] == 1e6 and c["rope_theta_swa"] == 1e4,
+          f"without rope_parameters: Gemma4TextConfig's (a quarter, thetas 1e6 and 1e4): {c['rot_dim_full']}")
+    for what, cfg in (("a global rotary without its rope_type", with_global(rope_type=None)),
+                      ("a global rotary without its theta", with_global(rope_theta=None)),
+                      ("a scaled global rotary", with_global(factor=2.0)),
+                      ("a share of 0", with_global(partial_rotary_factor=0.0)),
+                      ("a share that is no number", with_global(partial_rotary_factor="0.25")),
+                      ("no sliding rotary", {**GEMMA4, "rope_parameters": {k: v for k, v in GEMMA4_ROPE.items()
+                                                                           if k == "full_attention"}}),
+                      ("empty rope_parameters", {**GEMMA4, "rope_parameters": {}})):
+        check(refused(canonical_gemma4_config, cfg, "unsupported Gemma 4 rotary"), f"{what}: refused")
 
 
 def tokenizer_json(path: str, special_s: bool, post_processor) -> str:
@@ -151,6 +193,90 @@ def post_processor(tmp: str):
     not_special = tokenizer_json(os.path.join(tmp, "t.json"), False,
                                  lambda s, e: template([special("<s>"), text()], {"<s>": s}))
     check(refused(export, not_special, "not all special"), "a prefix token that is not special: refused")
+
+
+def metaspace(tmp: str):
+    """Gemma 4's SentencePiece BPE (its spaces written U+2581, a character the vocabulary lacks as its bytes' <0xNN>
+    tokens), as its tokenizer.json has it: the tables the engine reads (core/tokenizer's pipeline gemma4, the byte
+    tokens' ids in the header), the marks of its replies read as text as its GGUF files have them, and what is refused
+    rather than tokenized otherwise than tokenizers does.  Its tokens against tokenizers' own: ctest's
+    flyx_gemma4_tok, on the tokenizer.json of tests/core/modelfile/gemma4_tokenizer.py."""
+    specials, marks = ["<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>"], sorted(GEMMA4_TEXT_MARKS)
+    vocab = {t: i for i, t in enumerate(specials + marks)}
+    for b in range(256):
+        vocab[f"<0x{b:02X}>"] = len(vocab)
+    for piece in ("▁", "a", "b", "é", "\n", "▁a", "ab", "▁ab", "\n\n"):
+        vocab[piece] = len(vocab)
+    merges = [["▁", "a"], ["a", "b"], ["▁a", "b"], ["\n", "\n"]]
+
+    def tokenizer_json(edit=None) -> str:
+        model = {"type": "BPE", "dropout": None, "unk_token": "<unk>", "continuing_subword_prefix": None,
+                 "end_of_word_suffix": None, "fuse_unk": True, "byte_fallback": True, "ignore_merges": False,
+                 "vocab": dict(vocab), "merges": [list(m) for m in merges]}
+        tj = {"version": "1.0", "truncation": None, "padding": None,
+              "added_tokens": [{"id": vocab[t], "content": t, "single_word": False, "lstrip": False, "rstrip": False,
+                                "normalized": False, "special": True} for t in specials + marks],
+              "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+              "pre_tokenizer": {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious",
+                                "invert": False},
+              "post_processor": {"type": "TemplateProcessing", "single": [text()], "pair": [text(), text("B")],
+                                 "special_tokens": {}},
+              "decoder": {"type": "Sequence", "decoders": [
+                  {"type": "Replace", "pattern": {"String": "▁"}, "content": " "}, {"type": "ByteFallback"},
+                  {"type": "Fuse"}]},
+              "model": model}
+        if edit:
+            edit(tj)
+        path = os.path.join(tmp, "tokenizer.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(tj, f, ensure_ascii=False)
+        return path
+
+    info, blobs = export(tokenizer_json())
+    check(info.get("pretokenizer") == "gemma4" and info.get("normalizer") == "none" and not info.get("ignore_merges")
+          and "prefix_ids" not in info and info.get("n_tokens") == len(vocab),
+          f"Gemma 4's pipeline: gemma4, no NFC, no tokens before a text: {dict(info, byte_ids='...')}")
+    check(info.get("byte_ids") == [vocab[f"<0x{b:02X}>"] for b in range(256)], "byte_ids: each byte's <0xNN> token")
+    n = len(vocab)
+    offsets = struct.unpack_from(f"<{n + 1}I", blobs["tokenizer.vocab"])
+    data = blobs["tokenizer.vocab"][4 * (n + 1):]
+
+    def bytes_of(token):
+        return data[offsets[vocab[token]]:offsets[vocab[token] + 1]]
+    check(all(bytes_of(f"<0x{b:02X}>") == bytes([b]) for b in range(256)), "a byte token's text: its byte")
+    check(bytes_of("▁ab") == b" ab" and bytes_of("▁") == b" " and bytes_of("é") == "é".encode() and
+          bytes_of("\n\n") == b"\n\n" and bytes_of("<|channel>") == b"<|channel>",
+          "a piece's text with U+2581 a space again, an added token's its content")
+    check(list(struct.unpack(f"<{3 * len(merges)}I", blobs["tokenizer.merges"])) ==
+          [vocab[t] for a, b in merges for t in (a, b, a + b)], "the merges in rank order, (left, right, merged)")
+    added = {a["content"]: a["special"] for a in json.loads(blobs["tokenizer.added"])}
+    check(set(added) == set(specials + marks) and not any(added[m] for m in marks) and all(added[s] for s in specials),
+          f"its replies' marks text, as its GGUF files have them; <bos>, <eos> and its turns special: {added}")
+
+    def pop(key):
+        return lambda tj: tj["model"]["vocab"].pop(key)
+
+    def add(piece):
+        return lambda tj: tj["model"]["vocab"].update({piece: n})
+    refusals = {
+        "the token of a byte missing": (pop("<0x41>"), "byte fallback without the token of byte 65"),
+        "a piece with a space in it": (add("a b"), "with a space in it"),
+        # the engine cuts a text at its newlines: a merge into such a piece would join what the cut keeps apart
+        "a piece that mixes a newline with other text": (add("a\n"), "mixes a newline with other text"),
+        "dropout": (lambda tj: tj["model"].update(dropout=0.1), "unsupported SentencePiece BPE"),
+        "no byte fallback (no pipeline the engine runs)": (lambda tj: tj["model"].update(byte_fallback=False),
+                                                           "unsupported normalizer"),
+    }
+    for what, (edit, because) in refusals.items():
+        check(refused(export, tokenizer_json(edit), because), f"Gemma 4's pipeline with {what}: refused")
+
+    def added_token(tj):  # matched whole where it stands, before the cut and the merges
+        tj["model"]["vocab"]["<br>\n"] = n
+        tj["added_tokens"].append({"id": n, "content": "<br>\n", "single_word": False, "lstrip": False,
+                                   "rstrip": False, "normalized": False, "special": False})
+    info, blobs = export(tokenizer_json(added_token))
+    check(info["n_tokens"] == n + 1 and {"id": n, "content": "<br>\n", "special": False} in
+          json.loads(blobs["tokenizer.added"]), "an added token that mixes a newline with other text: taken")
 
 
 def save_safetensors(path: str, tensors: dict):
@@ -647,11 +773,14 @@ def dspark_config():
 
 def main():
     rotary()
+    gemma4_rotary()
     draft_taps()
     dspark_config()
     eagle4_config()
     with tempfile.TemporaryDirectory() as tmp:
         post_processor(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        metaspace(tmp)
     with tempfile.TemporaryDirectory() as tmp:
         dv_drafter(tmp)
     with tempfile.TemporaryDirectory() as tmp:

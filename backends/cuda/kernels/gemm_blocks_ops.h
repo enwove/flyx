@@ -26,9 +26,9 @@ const BlockOps* block_ops_iq_high(int dtype);  // IQ3_XXS IQ3_S IQ4_NL IQ4_XS
 
 // A group's rounds with inputs in 8 bits (gemm_blocks_round_<group>.cu, gemm_blocks_round_impl.cuh): kernel 0 dp4a
 // in configuration cfg (variants: blocks_round), 1 the integer tensor cores; nullptr for another type.
-// The most rows of the dp4a configurations compiled with a SwiGLU (Launch::glu): each, one part of the rows and not in
+// The most rows of the dp4a configurations compiled with the GLU (Launch::glu): each, one part of the rows and not in
 // windows, has another kernel beside its own, in gemm_blocks_round_glu.cu.  round_glu: a round's launch in
-// configuration cfg that writes the SwiGLU too; false, nothing run, for the gate run's own launch where gate and up
+// configuration cfg that writes the GLU too; false, nothing run, for the gate run's own launch where gate and up
 // are runs of their own (the plain kernel's).
 constexpr int kRoundGluRows = 4;
 bool round_glu(int cfg, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);

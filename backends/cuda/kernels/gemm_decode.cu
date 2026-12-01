@@ -1117,16 +1117,16 @@ bool skinny_fits(const float* x, int ldx, const bf16* W, int K) {
 }
 
 namespace {
-// The scratch's three planes (split_out writes the same ones).
-Parts parts_of(const Scratch& sc) { return {sc.split, sc.split + sc.split_cap, sc.split + 2 * sc.split_cap}; }
+// The scratch's three planes for rows x K (split_out gives a producer the same ones).
+Parts parts_of(const Scratch& sc, int rows, int K) {
+  constexpr const char* what = "a 1..16-row GEMM";
+  return {sc.plane(0, rows, K, what), sc.plane(1, rows, K, what), sc.plane(2, rows, K, what)};
+}
 
 // Splits rows x K of x into the scratch; the three planes, stride K.
 Parts split_rows(const Launch& L, const float* x, int ldx, int rows, int K) {
-  const Scratch& sc = scratch(L);
-  const size_t n = size_t(rows) * K;
-  check_fits(n, sc.split_cap, "a 1..16-row GEMM");
-  const int total = int(n / 2);
-  const Parts p = parts_of(sc);
+  const Parts p = parts_of(scratch(L), rows, K);
+  const int total = int(size_t(rows) * K / 2);
   k_split<<<ceil_div(total, 256), 256, 0, L.st>>>(
       x, ldx, K, total, reinterpret_cast<uint32_t*>(const_cast<bf16*>(p.hi)),
       reinterpret_cast<uint32_t*>(const_cast<bf16*>(p.mid)), reinterpret_cast<uint32_t*>(const_cast<bf16*>(p.lo)));
@@ -1134,7 +1134,28 @@ Parts split_rows(const Launch& L, const float* x, int ldx, int rows, int K) {
 }
 
 // The input a fused producer left for x == nullptr.
-Parts presplit(const Launch& L) { return parts_of(scratch(L)); }
+Parts presplit(const Launch& L, int rows, int K) { return parts_of(scratch(L), rows, K); }
+
+// The carveout a launch of k_gemm_skinny asks for (launch_dependent_carved).  Every block reads all of its rows' K
+// values in three planes (at 8 rows three times the weight bytes an nt = 1 block streams), from L1 as far as the
+// shared memory beside it leaves room.  The driver's carveout leaves L1 little of it (an RTX PRO 6000: 64 KB of the
+// SM's 128 shared at nt = 1, 100 KB at nt = 2), and the reads L1 misses go to the L2 slices the planes' addresses map
+// to, a few hundred hot lines: the kernel's speed then follows where a session's scratch lands.  l1 (the tables'
+// skinny_l1, by rule): the least carveout that keeps the blocks an SM, the rest L1, a property of the kernel and the
+// device found once an instance; else -1, the driver's.  No instruction changes, so no bits.
+template <int NT, bool R16, int WARPS, int UNROLL>
+int skinny_carveout(bool l1) {
+  if (!l1) return -1;
+  static const int least = [] {
+    cudaFuncAttributes kernel{};
+    if (cudaFuncGetAttributes(&kernel, k_gemm_skinny<NT, R16, WARPS, UNROLL>) != cudaSuccess) {
+      cudaGetLastError();
+      return -1;
+    }
+    return least_carveout(kernel, 32 * WARPS);
+  }();
+  return least;
+}
 
 // Rows of a round of more than 16 (gemm_fp4_rows) as bf16 in abuf: the high part split_rows() gives them (the same
 // rounding), without the two parts after it, for as many rows as the prefill rows the scratch holds.
@@ -1148,30 +1169,63 @@ const bf16* rows_hi(const Launch& L, const float* x, int ldx, int rows, int K) {
 
 template <int NT, int WARPS, int UNROLL>
 void launch_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-                   const Launch& L) {
-  const Parts p = x ? split_rows(L, x, ldx, rows, K) : presplit(L);  // x == nullptr: a producer split it
+                   bool l1, const Launch& L) {
+  const Parts p = x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K);  // x == nullptr: a producer split it
   const dim3 grid(ceil_div(N, 8 * NT));
   if (rows <= 8) {
     if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, false>(0))
-      launch_dependent(k_gemm_skinny<NT, false, WARPS, UNROLL>, grid, dim3(32 * WARPS), L, p, K, W, N, K, y, ldy, rows,
-                       int(accumulate));
+      launch_dependent_carved(k_gemm_skinny<NT, false, WARPS, UNROLL>, grid, dim3(32 * WARPS), 0,
+                              skinny_carveout<NT, false, WARPS, UNROLL>(l1), L, p, K, W, N, K, y, ldy, rows,
+                              int(accumulate));
     else std::abort();
   } else {
     if constexpr (bf16_skinny_active<NT, true, WARPS, UNROLL, false>(0))
-      launch_dependent(k_gemm_skinny<NT, true, WARPS, UNROLL>, grid, dim3(32 * WARPS), L, p, K, W, N, K, y, ldy, rows,
-                       int(accumulate));
+      launch_dependent_carved(k_gemm_skinny<NT, true, WARPS, UNROLL>, grid, dim3(32 * WARPS), 0,
+                              skinny_carveout<NT, true, WARPS, UNROLL>(l1), L, p, K, W, N, K, y, ldy, rows,
+                              int(accumulate));
     else std::abort();
+  }
+}
+
+void gemm_skinny_launch(int cfg, bool l1, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy,
+                        int rows, bool accumulate, const Launch& L) {
+  switch (cfg) {
+#define X(i, nt, w, u) \
+  case i: launch_skinny<nt, w, u>(x, ldx, W, N, K, y, ldy, rows, accumulate, l1, L); break;
+    FLYX_BF16_SKINNY(X)
+#undef X
+    default: std::abort();
   }
 }
 
 void gemm_skinny_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
                      bool accumulate, const Launch& L) {
+  const int l1 = opts(L).skinny_l1;
+  gemm_skinny_launch(cfg, l1 >= 0 ? l1 == 1 : gemm_tuning_skinny_l1(opts(L).tuning), x, ldx, W, N, K, y, ldy, rows,
+                     accumulate, L);
+}
+
+namespace {
+template <int NT, int WARPS, int UNROLL>
+int least_skinny_carveout(int rows) {
+  if (rows <= 8) {
+    if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, false>(0))
+      return skinny_carveout<NT, false, WARPS, UNROLL>(true);
+  } else {
+    if constexpr (bf16_skinny_active<NT, true, WARPS, UNROLL, false>(0))
+      return skinny_carveout<NT, true, WARPS, UNROLL>(true);
+  }
+  return -1;  // not compiled for this GPU (a release build): never launched
+}
+}  // namespace
+
+int gemm_skinny_least_carveout(int cfg, int rows) {
   switch (cfg) {
 #define X(i, nt, w, u) \
-  case i: launch_skinny<nt, w, u>(x, ldx, W, N, K, y, ldy, rows, accumulate, L); break;
+  case i: return least_skinny_carveout<nt, w, u>(rows);
     FLYX_BF16_SKINNY(X)
 #undef X
-    default: std::abort();
+    default: return -1;
   }
 }
 
@@ -1253,7 +1307,7 @@ void gemm_draft_cfg(int cfg, const bf16* x, int ldx, int K, const MtGroups& gs, 
 template <int NT, int WARPS, int UNROLL>
 void launch_skinny_w12(const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
                        bool accumulate, const Launch& L) {
-  const Parts p = x ? split_rows(L, x, ldx, rows, K) : presplit(L);
+  const Parts p = x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K);
   const dim3 grid(ceil_div(N, 8 * NT));
   if (rows <= 8) {
     if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, true>(0))
@@ -1364,7 +1418,7 @@ bool gemm_mt_cfg_compiled(int cfg) {
 template <int SPAN, int CH, int NT, int WARPS, int UNROLL>
 void launch_skinny_fp4(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
                        float* y, int ldy, int rows, bool accumulate, const Launch& L) {
-  const bf16* xh = (x ? split_rows(L, x, ldx, rows, K) : presplit(L)).hi;  // only the high part is used
+  const bf16* xh = (x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K)).hi;  // only the high part is used
   const dim3 grid(ceil_div(N, 8 * NT));
   if (rows <= 8) {
     if constexpr (fp4_skinny_active<SPAN, CH, NT, false, WARPS, UNROLL>(0))

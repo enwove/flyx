@@ -2,6 +2,7 @@
 // Pointwise activations.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 
 #include "flyx/backend_abi.h"
@@ -20,6 +21,12 @@ inline double situ(double gate, double up, double beta, double linear_beta) {
 }
 
 // Exact Gaussian Error Linear Unit (PyTorch nn.GELU(approximate='none')).
+// gpt-oss's expert activation (flyx_moe_act FLYX_MOE_SWIGLU_OAI): g = min(gate, limit), u = clamp(up, -limit,
+// limit), (u + 1) * g * sigmoid(alpha * g).
+inline double swiglu_oai(double gate, double up, double alpha, double limit) {
+  const double g = std::min(gate, limit), u = std::clamp(up, -limit, limit);
+  return (u + 1.0) * g * sigmoid(alpha * g);
+}
 inline double gelu(double v) { return 0.5 * v * (1.0 + std::erf(v * 0.70710678118654752440)); }
 
 // Tanh-approximated GELU (PyTorch nn.GELU(approximate='tanh') / gelu_pytorch_tanh).
@@ -39,5 +46,9 @@ inline double vact(double v, int kind) {
     default: return v;
   }
 }
+
+// An MLP block's gate activation (flyx_mlp_block.act, a flyx_moe_act): GELU's tanh form for FLYX_MOE_GELU_TANH, else
+// SiLU (FLYX_MOE_SWIGLU; the backends refuse the other codes on an MLP block).  The block's output is glu_act(gate) up.
+inline double glu_act(int act, double gate) { return act == FLYX_MOE_GELU_TANH ? gelu_tanh(gate) : silu(gate); }
 
 }  // namespace flyx::ops
