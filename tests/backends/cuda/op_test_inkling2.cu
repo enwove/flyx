@@ -816,6 +816,8 @@ void test_inkling2_rel_attn() {
       {"swa ring fp8 hd64 R=101", 4, 2, 64, 8, 48, 48, 160, 176, 101, true},
       {"global f16 hd128 R=37", 8, 2, 128, 16, 128, 0, 0, 50, 37, false},
       {"global fp8 hd128 R=37", 12, 4, 128, 16, 128, 0, 0, 50, 37, true},
+      {"global f16 hd128 G3 R=70 skip-rel", 6, 2, 128, 16, 32, 0, 0, 256, 70, false},
+      {"global fp8 hd128 G3 R=70 skip-rel", 6, 2, 128, 16, 32, 0, 0, 256, 70, true},
       {"swa fp8 hd64 R=5", 8, 4, 64, 8, 16, 16, 64, 70, 5, true},
       {"global f16 hd32 R=8", 4, 2, 32, 8, 16, 0, 0, 40, 8, false},
       {"global fp8 hd32 R=1", 4, 2, 32, 8, 32, 0, 0, 40, 1, true},
@@ -955,7 +957,7 @@ void test_inkling2_rel_attn() {
     float* d_sink = up(sink);
     float* d_gate = up(gate);
     float* d_out = dev<float>(size_t(c.rows) * q_dim);
-    const int splits = c.rows == 16 ? kAttnCoresSplits : 16;
+    const int splits = c.rows == 16 ? 64 : 16;
     float* d_part = dev<float>(attention_partial_floats(c.rows, c.nh, c.hd, splits));
 
     rel_attn_prep(d_qin, q_dim, d_kin, kv_dim, d_vin, kv_dim, d_rin, c.nh * c.d_rel, d_qcw, d_rcw, qk_clip, rel_clip,
@@ -1167,7 +1169,8 @@ void test_inkling2_rel_attn() {
       Launch separate = round;
       separate.scratch = nullptr;  // float output without the last-block counter uses the separate reducer
       auto launch = [&](int first_row, int count, const DevParams* base, int add, float* dst, const Launch& L,
-                        int cap = kAttnCoresSplits) {
+                        int cap = -1) {
+        if (cap < 0) cap = splits;
         CK(cudaMemsetAsync(dst, 0xff, size_t(count) * q_dim * sizeof(float), L.st));
         rel_attention(d_qout + size_t(first_row) * q_dim, d_rout + size_t(first_row) * c.nh * c.d_rel, kv, d_rb,
                       d_sink + size_t(first_row) * c.nh, c.nh, d_gate + size_t(first_row) * q_dim, q_dim, c.nh, c.nkv,
@@ -1190,7 +1193,7 @@ void test_inkling2_rel_attn() {
       int worst_pos = 0, mismatch_rows = -1, mismatch_pos = -1;
       for (int boundary : boundaries) {
         // Input rows 6, 7, 8 see boundary - 1, boundary, boundary + 1 causal keys. Move those three queries
-        // between different indices (and both lanes of a row pair) while keeping their absolute positions fixed.
+        // between different indices (and across RT=1/2/4/6/8 tiles) while keeping their absolute positions fixed.
         const int first_pos = boundary - 8;
         for (int i = 0; i < 3; ++i) {
           DevParams decode{};
@@ -1216,12 +1219,16 @@ void test_inkling2_rel_attn() {
         }
 
         // R=1 also exercises a query addressed by its offset from the graph's base position. Compare the
-        // two-kernel fallback once per boundary with both grouped rows live, using the same float output contract.
-        for (int rows : {1, 3, 4, 8, 16}) {
+        // two-kernel fallback once per boundary with grouped rows live, using the same float output contract.
+        for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
           int offset = 0;
           if (rows == 1) {
             for (int i = 0; i < 3; ++i)
               launch(6 + i, 1, P_round, first_pos + 6 + i, d_out + i * q_dim, round);
+          } else if (rows == 2) {
+            launch(6, 2, P_round, first_pos + 6, d_out, round);
+            launch(8, 1, P_round, first_pos + 8, d_out + 2 * q_dim, round);
+            offset = 0;
           } else if (rows == 16) {
             DevParams base{};
             base.position = first_pos;
@@ -1230,7 +1237,7 @@ void test_inkling2_rel_attn() {
             CK(cudaStreamSynchronize(replay.st));
             offset = 6;
           } else {
-            const int first_row = rows == 3 ? 6 : rows == 4 ? 5 : 3;
+            const int first_row = rows <= 4 ? (9 - rows) : (10 - rows);
             launch(first_row, rows, P_round, first_pos + first_row, d_out, round);
             offset = 6 - first_row;
           }
@@ -1239,22 +1246,22 @@ void test_inkling2_rel_attn() {
             mismatch_pos = first_pos + 6;
           }
         }
-        launch(5, 4, P_round, first_pos + 5, d_out, separate);
-        if (!matches_decode(1) && mismatch_pos < 0) {
+        launch(3, 8, P_round, first_pos + 3, d_out, separate);
+        if (!matches_decode(3) && mismatch_pos < 0) {
           mismatch_rows = 0;  // separate reducer
           mismatch_pos = first_pos + 6;
         }
-        // Exercise the single slot and an odd number of slots at their first reuse and on both ring seams.
-        for (int cap : {1, 3}) {
+        // Exercise 1, 3 and 32 slots at their first reuse and on both ring seams (against RT=8).
+        for (int cap : {1, 3, 32}) {
           if (boundary != 16 * cap && !(c.ring && total > c.ring)) continue;
-          launch(5, 4, P_round, first_pos + 5, d_out, round, cap);
+          launch(3, 8, P_round, first_pos + 3, d_out, round, cap);
           for (int i = 0; i < 3; ++i)
             launch(6 + i, 1, P_round, first_pos + 6 + i, d_decode + i * q_dim, round, cap);
           CK(cudaMemcpy(decoded.data(), d_decode, decoded.size() * sizeof(float), cudaMemcpyDeviceToHost));
-          const bool same = matches_decode(1);
+          const bool same = matches_decode(3);
           const std::string tag = std::string(c.name) + " boundary=" + std::to_string(boundary) +
                                   " splits=" + std::to_string(cap);
-          std::printf("  %-4s relative attention decode vs R=4 (%s)\n", same ? "ok" : "FAIL", tag.c_str());
+          std::printf("  %-4s relative attention decode vs R=8 (%s)\n", same ? "ok" : "FAIL", tag.c_str());
           g_fail += !same;
           expect("rel_attn " + tag, Vec(begin, begin + c.hd), ref, c.fp8 ? 5e-4 : 3e-5);
         }
@@ -1263,7 +1270,7 @@ void test_inkling2_rel_attn() {
       std::printf("  %-4s relative attention boundaries vs float64 (%s, ctx=%d): worst %.2e at position %d\n",
                   max_error <= tol ? "ok" : "FAIL", c.name, c.ctx, max_error, worst_pos);
       g_fail += max_error > tol;
-      std::printf("  %-4s relative attention decode vs 1/3/4/8/16 and separate combine (%s, ctx=%d, %zu boundaries)\n",
+      std::printf("  %-4s relative attention decode vs 1..8/16 and separate combine (%s, ctx=%d, %zu boundaries)\n",
                   mismatch_pos < 0 ? "ok" : "FAIL", c.name, c.ctx, boundaries.size());
       if (mismatch_pos >= 0) {
         std::printf("       mismatch in positions %d..%d, rows=%d (0 for separate combine)\n",
