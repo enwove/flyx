@@ -32,8 +32,10 @@ extern "C" {
 
 /* ABI 65: optional flyx_backend_api::link_rate (pinned host-to-device staging transfer rate in bytes/ms).
  * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned)
- *         and flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited). */
-#define FLYX_BACKEND_ABI_VERSION 66u
+ *         and flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited).
+ * Placeholder ABI 67 on pmzzs/prefill-loans: request_boundary begin=2 prefill quiescence barrier (takes the next
+ * unused ABI number on rebase onto main). */
+#define FLYX_BACKEND_ABI_VERSION 67u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1461,13 +1463,19 @@ typedef struct flyx_backend_api {
    * on error (the advice then as without measurements).  NULL: the advice needs no preparation. */
   int (*prepare_strata_advice)(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
                                flyx_strata_report* out);
-  /* ABI 62: optional request lifetime notification. A successful begin is paired with an end after the
-   * reply, including on cancellation or error. Concurrent requests can use different sequences. */
+  /* ABI 62: optional request lifetime notification. A successful begin (1) is paired with an end (0) after the
+   * reply, including on cancellation or error. Concurrent requests can use different sequences.
+   * Prefill quiescence barrier (begin = 2, placeholder ABI 67): when this request is the sole open request and its
+   * prefill pass has completed (no decode rounds in flight), marks the request quiescent so set_expert_residency may
+   * return temporarily lent experts before decode begins or between passes while preserving prompt-end route rankings
+   * and move_due. Cleared automatically on the next submission (prefill/launch/launch_batch), on another request's
+   * begin = 1, or on begin = 0. Ignored if more than one request is open. */
   int (*request_boundary)(flyx_seq* s, int32_t begin);
   /* ABI 62: optional.  Change how many routed experts a layer keeps in device memory, on average, where the experts
    * are mapped over host pages (the split changes no value): pages move between device and pinned host memory with
    * their addresses kept, the coldest leaving and the hottest coming first, and memory() reports the device bytes
-   * after.  Only at quiescence: 1 (refused, nothing moved) while any request is open (request_boundary); 2 (refused,
+   * after.  Only at quiescence: 1 (refused, nothing moved) while any request is open (request_boundary) unless the
+   * sole open request entered the prefill quiescence barrier (begin = 2); 2 (refused,
    * nothing moved, and never otherwise for this load) where it maps no expert whose residency moves (every expert
    * resident, cold experts computed on the CPU or exchanged, residency changes off, or its pages failed before); 0
    * with *out filled; negative on error (the device's room: FLYX_ERR_OOM, the pages that moved standing).

@@ -82,7 +82,7 @@ public:
               const std::array<const flyx_tensor_view*, 4>& views, int up = -1,
               const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr);
   void load_profile();
-  void request_boundary(bool begin, cudaStream_t stream);
+  void request_boundary(int begin, cudaStream_t stream);
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
   void set_split(std::vector<ExpertGroup> groups) { split_ = std::move(groups); }
   // The device keeps `experts` a layer: each plane changes by what the load's formula changes between the count its
@@ -236,6 +236,7 @@ private:
   std::filesystem::path profile_;
   uint64_t fingerprint_ = kFingerprintSeed;
   size_t requests_ = 0;
+  std::atomic<bool> prefill_barrier_{false};
   bool profiles_enabled_ = false, has_prior_ = false, warm_start_ = false, user_started_ = false;
   std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   std::mutex mutex_;

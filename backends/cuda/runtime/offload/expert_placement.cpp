@@ -89,9 +89,9 @@ void OffloadRuntime::hybrid_wake() const {
   if (auto* pool = hybrid()) pool->wake();
 }
 
-void OffloadRuntime::request_boundary(bool begin, cudaStream_t stream) {
+void OffloadRuntime::request_boundary(int begin, cudaStream_t stream) {
   if (mapped_) mapped_->request_boundary(begin, stream);
-  if (cold_ && begin) {
+  if (cold_ && begin == 1) {
     std::lock_guard lock(cold_->mutex);
     cold_->user_started = true;
   }

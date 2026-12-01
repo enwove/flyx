@@ -327,6 +327,10 @@ class Engine {
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
+  // Maximum rows per prefill pass reported by the backend (flyx_device_info::max_prefill_rows; 0 = unlimited).
+  int backend_max_prefill_rows() const {
+    return device_.max_prefill_rows > 0 ? device_.max_prefill_rows : INT32_MAX;
+  }
   int prefill_end(int pos, int tokens, int next_cut) const;
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   int max_auto_prefill_rows() const;  // min(kAutoMaxPrefillRows, device_.max_prefill_rows) when backend caps rows
