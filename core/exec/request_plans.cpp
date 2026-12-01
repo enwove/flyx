@@ -96,8 +96,31 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
   flyx_plan* next = nullptr;
   if (plan::lower_prefill(api_, bm_, *model_, rows, &next) != 0) {
     const char* detail = api_->last_error();
-    return *err = "prefill passes of " + std::to_string(rows) + " rows: " + (detail && *detail ? detail : "refused"),
-           false;
+    *err = "prefill passes of " + std::to_string(rows) + " rows: " + (detail && *detail ? detail : "refused");
+    // A refused width can leave the backend without the shared buffers (the old ones go before the new ones are
+    // made, and the device may have less room than before: a request then copied its tokens to a null buffer).  The
+    // passes as they are lowered again, else the load's own, so the next pass has buffers.
+    flyx_memory_info mi{};
+    if (api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace == 0) {
+      for (const int again_rows : {had, base}) {
+        flyx_plan* again = nullptr;
+        if (plan::lower_prefill(api_, bm_, *model_, again_rows, &again) != 0) continue;
+        api_->plan_free(plans_.prefill);
+        plans_.prefill = again;
+        prefill_chunk_ = again_rows;
+        unmerged_chunk_ = again_rows > base ? base : 0;
+        if (api_->memory(bm_, &mi) == 0) {
+          const uint64_t before = budget_.workspace.bytes();
+          std::string why;
+          if (mi.workspace != before) ledger_.resize(&budget_.workspace, mi.workspace, &why);
+          if (mi.workspace > before) budget_.sessions_room -= std::min(budget_.sessions_room, mi.workspace - before);
+          else budget_.sessions_room += before - mi.workspace;
+        }
+        *err += "; the buffers made again for " + std::to_string(again_rows) + " rows";
+        break;
+      }
+    }
+    return false;
   }
   api_->plan_free(plans_.prefill);
   plans_.prefill = next;
@@ -699,7 +722,9 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
       residency_note += moved_to == before_experts ? "; the split undone"
                                                    : "; the split undone to " + std::to_string(moved_to);
     }
-    set_rows(rows_before);
+    // The passes back only where the move widened them: narrower ones serve any session (Session::pass_rows), and
+    // widening again could find the room the move's pages took still short.
+    if (prefill_chunk_ > rows_before) set_rows(rows_before);
     std::string back_err;
     if (!in_place) ok = s.attach(parked.plan, parked, next, &r, &back_err);
     if (!in_place && !s.seq()) {
