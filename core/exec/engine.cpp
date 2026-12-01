@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -224,6 +225,52 @@ void apply_environment(EngineOptions* o) {
 }
 
 namespace {
+
+// Plain decoding's cost fit decision (cost_fit and cost_switch), kept between loads of this user beside the switch's
+// measurements (os::strata_profile_dir): one file a key, the key's text on its first line, the decision on its second.
+// A load of the same target, device, options, context and estimate takes it: a drafter's or prompt lookup's its switch
+// without fitting the target alone first, plain decoding's its split, passes and switch without the ladder's attempts
+// and the fit.  A stale record (free memory moved the estimate: the key) is a miss.
+struct CostRecord {
+  bool pick = false;  // a split the fit took (else the load's own, kept)
+  int experts = -1, rows = 0, strata_from = -1;
+};
+std::string cost_record_path(const std::string& dir, const std::string& key) {
+  uint64_t h = 1469598103934665603ull;  // FNV-1a
+  for (const char c : key) h = (h ^ uint8_t(c)) * 1099511628211ull;
+  char name[48];
+  std::snprintf(name, sizeof(name), "/costfit-%016llx.txt", static_cast<unsigned long long>(h));
+  return dir + name;
+}
+bool load_cost_record(const std::string& key, CostRecord* out) {
+  const std::string dir = os::strata_profile_dir();
+  if (dir.empty() || key.empty()) return false;
+  std::ifstream f(os::to_path(cost_record_path(dir, key)));
+  std::string k, v;
+  if (!std::getline(f, k) || k != key || !std::getline(f, v)) return false;
+  int pick = 0;
+  CostRecord r;
+  if (std::sscanf(v.c_str(), "%d %d %d %d", &pick, &r.experts, &r.rows, &r.strata_from) != 4 || r.strata_from < 0)
+    return false;
+  r.pick = pick != 0;
+  *out = r;
+  return true;
+}
+void store_cost_record(const std::string& key, const CostRecord& r) {
+  const std::string dir = os::strata_profile_dir();
+  if (dir.empty() || key.empty() || r.strata_from < 0) return;
+  std::error_code ec;
+  std::filesystem::create_directories(os::to_path(dir), ec);
+  const std::string path = cost_record_path(dir, key), tmp = path + ".tmp";
+  {
+    std::ofstream f(os::to_path(tmp), std::ios::trunc);
+    if (!f) return;
+    f << key << '\n' << (r.pick ? 1 : 0) << ' ' << r.experts << ' ' << r.rows << ' ' << r.strata_from << '\n';
+    if (!f) return;
+  }
+  std::filesystem::rename(os::to_path(tmp), os::to_path(path), ec);
+  if (ec) std::filesystem::remove(os::to_path(tmp), ec);
+}
 
 // What the joint fit reads of a model (core/plan/joint_fit.h): its decode round's MoE visits (looped layers count each
 // visit), their routed experts and an expert's mean bytes over them, the low-bit copy's bytes a position and state
@@ -1518,6 +1565,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
   std::unique_ptr<interfaces::Model> cost_drafted;
   std::optional<CostProbeState> cost_before;
+  std::string cost_key;           // plain decoding's cost fit record (cost_switch): its key, "" where none is kept
+  std::string cost_key_own;       // ... a drafter's or prompt lookup's own load's (its split and passes at that switch)
+  bool cost_from_record = false;  // the load took its decision from the record: no fit, no check
+  bool cost_own_hit = false;      // ... its own (a drafter's or prompt lookup's) decision
   bool kept_for_drafter = false;
   int passes_before_cut = 0;  // the passes' rows before the ladder first shortened them (0: not shortened)
   auto smaller_prefill = [&] {
@@ -2147,10 +2198,76 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // for plain decoding, prompt lookup and a drafter, so the same tokens (AGENTS.md rule 4).  The load's own split and
   // passes are its own fit's, at that switch.
   bool cost_lookup = false;  // the caller's prompt lookup, off while the target fits alone
-  if (cost_fit_on && cost_switch_on && (model_->drafters() > 0 || (opt_.lookup && opt_.speculative)) &&
-      opt_.elastic_load && fit_experts && opt_.prefill_chunk <= 0 &&
-      interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty() &&
-      auto_from < initial_max_ctx) {  // a switch that matters: a copy
+  // The record's key: the target's file, the device, the context asked, the K/V's options, the backend's options and
+  // the target's own estimate's switch (the free memory the load starts from, as the estimate reads it).
+  if (cost_fit_on && cost_switch_on && opt_.elastic_load && fit_experts && opt_.prefill_chunk <= 0 &&
+      interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty()) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(os::to_path(path), ec);
+    const auto time = ec ? 0 : int64_t(std::filesystem::last_write_time(os::to_path(path), ec).time_since_epoch().count());
+    char head[512];
+    std::snprintf(head, sizeof(head),
+                  "flyx cost fit 1|%s|%llu|%lld|%s|%llu|ctx %d%s|kv %d/%d gpu %d ram %lld copy %d|vram %lld ram %lld|"
+                  "auto_from %d|", path.c_str(), static_cast<unsigned long long>(ec ? 0 : size),
+                  static_cast<long long>(time), device_.name, static_cast<unsigned long long>(device_.mem_total),
+                  initial_max_ctx, opt_.ctx_max ? " max" : "", tiers.method, tiers.method_arg, opt_.kv_gpu,
+                  static_cast<long long>(opt_.kv_ram), opt_.kv_copy_gpu, static_cast<long long>(opt_.vram_reserve),
+                  static_cast<long long>(opt_.ram_reserve), auto_from);
+    cost_key = head + clean_backend_opts;
+  }
+  const bool plain_only = model_->drafters() == 0 && !(opt_.lookup && opt_.speculative);
+  if (!cost_key.empty() && !plain_only)
+    cost_key_own = cost_key + "|drafter " + opt_.drafter + " " + std::to_string(model_->drafters()) + "|lookup " +
+                   std::to_string(int(opt_.lookup && opt_.speculative));
+  if (CostRecord own; !cost_key_own.empty() && load_cost_record(cost_key_own, &own)) {
+    // A drafter's or prompt lookup's load as recorded: plain decoding's switch, its own split and passes.
+    const auto recorded = std::to_string(own.strata_from);
+    clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" + recorded;
+    cost_from_record = true;
+    cost_own_hit = true;
+    if (own.pick) {
+      resident_experts = own.experts;
+      cost_rows_ = own.rows;
+      const auto ns = std::to_string(own.experts);
+      upsert_adj("gpu_experts", "all", ns, ns + " resident experts per layer on average (the cost fit, as recorded)");
+      // (No model is open yet: the automatic pass size is not known here, so the adjustment says "auto".)
+      upsert_adj("prefill_chunk", "auto", std::to_string(own.rows),
+                 "Prefill passes of " + std::to_string(own.rows) + " rows (the cost fit, as recorded)");
+    }
+    upsert_adj("strata_from", "auto", recorded,
+               "K/V read exactly up to " + recorded + " tokens, plain decoding's switch (the cost fit, as recorded)");
+    log::info("flyx: cost fit: this load's decision as recorded: %s, the switch at %s",
+              own.pick ? ("a split of " + std::to_string(own.experts) + " experts, " + std::to_string(own.rows) +
+                          "-row passes").c_str()
+                       : "its own split",
+              recorded.c_str());
+  } else if (CostRecord r; !cost_key.empty() && load_cost_record(cost_key, &r)) {
+    // A drafter's or prompt lookup's load takes plain decoding's switch from it; plain decoding's load its split,
+    // passes and switch, without the ladder's attempts or the fit.
+    const auto recorded = std::to_string(r.strata_from);
+    clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" + recorded;
+    cost_from_record = true;
+    if (plain_only && r.pick) {
+      resident_experts = r.experts;
+      cost_rows_ = r.rows;
+      const auto ns = std::to_string(r.experts);
+      upsert_adj("gpu_experts", "all", ns,
+                 ns + " resident experts per layer on average, the rest of the GPU for the context's low-bit copies "
+                      "and K/V (the cost fit, as recorded)");
+      upsert_adj("prefill_chunk", "auto", std::to_string(r.rows),
+                 "Prefill passes of " + std::to_string(r.rows) + " rows (the cost fit, as recorded)");
+      upsert_adj("strata_from", "auto", recorded,
+                 "K/V read exactly up to " + recorded + " tokens, where the cost fit's split keeps it on the GPU (as "
+                 "recorded)");
+    } else if (!plain_only) {
+      upsert_adj("strata_from", "auto", recorded,
+                 "K/V read exactly up to " + recorded + " tokens, plain decoding's switch (the cost fit, as recorded)");
+    }
+    log::info("flyx: cost fit: plain decoding's decision as recorded for this target, device, options and context: %s",
+              r.pick ? ("a split of " + std::to_string(r.experts) + " experts, " + std::to_string(r.rows) +
+                        "-row passes, the switch at " + recorded).c_str()
+                     : ("its own split, the switch at " + recorded).c_str());
+  } else if (!cost_key.empty() && !plain_only && auto_from < initial_max_ctx) {  // a switch that matters: a copy
     interfaces::ModelOptions base = mo;
     base.drafter = "none";
     base.speculative = false;
@@ -2169,8 +2286,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   t[4] = os::now_ms();
   int retry_wide_rows = 0;
   bool joint_placed = false;  // the joint fit has priced this load's real placement once (below)
-  bool cost_placed = false;   // the cost fit has priced this load once (below)
+  // the cost fit has priced this load once (below), or the record decided it
+  bool cost_placed = (cost_from_record && plain_only) || cost_own_hit;
   std::optional<CostCheck> cost_check;  // what the plan the cost fit's reopen places is priced against
+  // Plain decoding's decision (the probe's included, which loads the target alone without lookup), for the record.
+  auto record_cost = [&](const CostRecord& r) {
+    const bool plain = model_->drafters() == 0 && !(opt_.lookup && opt_.speculative);
+    store_cost_record(plain ? cost_key : cost_key_own, r);  // an empty key keeps nothing
+  };
   bool cost_switch_pinned = false;      // the cost fit pinned the switch (strata_from) for its reopen
   plan::KvTiers loaded_tiers = tiers;  // the attempt that loaded
 
@@ -2513,6 +2636,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         CostCheck check;
         const auto pick = cost_fit(now, free, total, facts, attempt_tiers, resident_experts, passes_before_cut,
                                    switch_follows, &check);
+        if (pick.experts < 0) {  // the load's own plan kept: its switch, for the record
+          flyx_seq_size sz{};
+          if (api_->seq_size(bm_, &budget_.layout, &sz) == 0)
+            record_cost(CostRecord{false, resident_experts < 0 ? now.experts_per_layer : resident_experts,
+                                   prefill_chunk_, std::min(sz.strata_from, budget_.layout.max_ctx)});
+        }
         if (pick.experts >= 0) {
           const bool fewer = pick.experts != (resident_experts < 0 ? now.experts_per_layer : resident_experts);
           cost_check = check;
@@ -2574,6 +2703,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         log::info("flyx: cost fit: the reopened plan: %d experts, %d-row passes, %d of the copies hosted, %d positions "
                   "on the GPU, the switch at %d: %s", p.experts, p.rows, p.hosted, p.device_positions, p.strata_from,
                   verdict == 1 ? "kept" : "the guard or the gain does not hold on it: back to the load's own");
+        record_cost(verdict == 1 ? CostRecord{true, p.experts, p.rows, p.strata_from}
+                                 : CostRecord{false, c.incumbent.point.experts, c.incumbent.point.rows,
+                                              c.incumbent.point.strata_from});
         if (verdict != 1) {
           const plan::PlanPoint& own = c.incumbent.point;
           resident_experts = own.experts;
