@@ -27,10 +27,12 @@ namespace flyx {
 
 namespace {
 
+// Hand-picked (docs/design/weight-offload.md, "Per-request plans"): no measurement gives them.
 constexpr size_t kRecentRequests = 8;   // the requests a boundary expects the next ones from
 constexpr size_t kPlanChanges = 32;     // the changes kept for the telemetry
 constexpr double kOutputGuess = 512;    // a reply's tokens before any was seen (the EWMA's start)
 constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of its figures
+constexpr size_t kRefusedMoves = 8;     // the undone or refused moves remembered (plan_refused)
 constexpr int kLeastLearnRounds = 16;   // decode rounds a request needs to teach the cold cost
 constexpr size_t kRoundSamples = 16;    // the requests' rounds the cold cost is fitted over
 
@@ -103,8 +105,15 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
                             plan::SessionPlan* placed, uint64_t* room_left) const {
   const auto now = plan_weights_at(dyn_.experts), w = plan_weights_at(experts);
   if (!now || !w) return false;
-  // The room the session would have: what the ledger has free, its own lease, and what the split gives back or takes.
-  uint64_t room = ledger_.budget() ? ledger_.available() + (own_held ? session.size.device : 0) : UINT64_MAX / 2;
+  // What a ledger does not hold for others: its budget less their leases, the session's own counted free where it
+  // holds it (a ledger past its budget, a lease recording what the device holds, has none; one of no budget grants
+  // every lease, and the session keeps its own).
+  auto room_of = [](const ResourceLedger& l, uint64_t own) {
+    const uint64_t used = l.used(), others = used - std::min(used, own);
+    return l.budget() > others ? l.budget() - others : l.budget() ? 0 : own;
+  };
+  // The room the session would have: that, and what the split gives back or takes.
+  uint64_t room = ledger_.budget() ? room_of(ledger_, own_held ? session.size.device : 0) : UINT64_MAX / 2;
   // A plan that takes room, or keeps the split it is at, leaves the full-context sessions the load planned
   // (dyn_.planned) their room at the load's placement: admission sizes a new or grown session by that placement
   // (full_session, plan_for_capacity), so a split that took the room left a conversation growing past its capacity
@@ -130,8 +139,8 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
     if (share <= 0) return false;
     room = std::min(room, uint64_t(share));
   }
-  // The host memory: the K/V's budget free and the session's own, less what the split's offloaded weights take more.
-  uint64_t host = host_ledger_.available() + (own_held ? session.size.host : 0);
+  // The host memory: the K/V's budget not held for others, less what the split's offloaded weights take more.
+  uint64_t host = room_of(host_ledger_, own_held ? session.size.host : 0);
   if (w->second > now->second) {
     const uint64_t more = w->second - now->second;
     if (more >= host) return false;
@@ -152,13 +161,17 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
 bool Engine::plan_refused(const plan::SessionPlan& session, const plan::PlanPoint& to) const {
   const plan::PlanPoint now = plan_point(session, dyn_.experts);
   const uint64_t available = ledger_.available();
+  // The device's free memory within what one expert a layer takes at the split: a room no other split fits in is the
+  // same room (a session's lease grown by a few positions, the pages' bytes a little past their estimate).
+  const int e = dyn_.experts;
+  const auto a = plan_weights_at(e > 0 ? e - 1 : e), b = plan_weights_at(e > 0 ? e : e + 1);
+  const uint64_t same = a && b ? (a->first > b->first ? a->first - b->first : b->first - a->first) : 0;
   std::lock_guard<std::mutex> lock(plan_mu_);
   for (const DynamicPlans::Refused& r : dyn_.refused) {
-    // The device's free memory within 64 MiB: a session's lease grown by a few positions is the same room.
     const uint64_t apart = r.available > available ? r.available - available : available - r.available;
     if (r.experts == to.experts && r.to_positions == to.device_positions && r.to_hosted == to.hosted &&
         r.from_experts == dyn_.experts && r.positions == now.device_positions && r.hosted == now.hosted &&
-        apart < (64ull << 20))
+        apart <= same)
       return true;
   }
   return false;
@@ -593,7 +606,7 @@ void Engine::plan_remember_refused(const PlanEstimate& target, int from_experts,
   f.available = ledger_.available();
   std::lock_guard<std::mutex> lock(plan_mu_);
   dyn_.refused.push_front(f);
-  if (dyn_.refused.size() > 8) dyn_.refused.pop_back();
+  if (dyn_.refused.size() > kRefusedMoves) dyn_.refused.pop_back();
 }
 
 void Engine::plans_off(const char* why) {

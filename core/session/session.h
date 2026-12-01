@@ -47,7 +47,7 @@ class Session {
   const std::string& init_error() const { return init_error_; }
   const plan::SessionPlan& plan() const { return plan_; }
 
-  // ---- the same state in another layout (a request's plan, Engine::relayout_plan) ----------
+  // ---- the same state in another layout (a request's plan, Engine::plan_move) ----------------
   struct Relayout {
     bool moved = false;   // the session is on the new layout (false: still on its old one, or on none)
     uint64_t bytes = 0;   // the state's snapshot: these bytes went to host memory and came back
