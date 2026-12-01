@@ -1575,7 +1575,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         c.trace_cap = m->opt.qsa_trace;
         c.trace = s->alloc<int>(size_t(c.trace_cap) * (c.keep + 1));
       }
-      if (!s->dry && !s->capture_only) qsa_init(c, groups, s->st);
+      if (!s->dry && !s->capture_only) {
+        qsa_init(c, groups, s->st);
+        if (!s->qsa_side.st) create_side(&s->qsa_side);
+      }
       s->qsa_layers.push_back(int(s->kv.size()));
     }
     if (mtp.copy) {  // every position's copy (strata's layout), read by strata attention

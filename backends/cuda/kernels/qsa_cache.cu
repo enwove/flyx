@@ -197,14 +197,14 @@ __device__ bool last_block(const QsaCache& c) {
   return last;
 }
 
-__global__ void k_qsa_flush(QsaCache c, KvRef kv, const DevParams* P, int add) {
+__global__ void k_qsa_flush(QsaCache c, KvRef kv, const DevParams* P, int add, int coming) {
   const int base = P->position, hi = base + add, old = c.ctl->host_hi, lo = min(old, base);
   if (old > base) forget_from(c, base);
   copy_positions(c, kv, lo, hi, true);
   host_writes_done();  // host memory a later kernel reads (qsa_prepare's fetch)
   if (last_block(c) && threadIdx.x == 0) {
-    c.ctl->host_hi = hi;
-    c.ctl->flushed += unsigned(max(0, hi - lo));
+    c.ctl->host_hi = hi + coming;
+    c.ctl->flushed += unsigned(max(0, hi - lo) + coming);
     c.ctl->done = 0;
   }
 }
@@ -358,10 +358,10 @@ int blocks_for(size_t work) { return int(std::min<size_t>(std::max<size_t>((work
 
 }  // namespace
 
-void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, cudaStream_t st) {
+void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, int coming, cudaStream_t st) {
   // Enough threads for a pass's rows (a round's, or a prompt pass's add); more positions take a thread in turn.
   const size_t rows = size_t(std::max(add, FLYX_MAX_ROWS));
-  k_qsa_flush<<<blocks_for(rows * size_t(c.row / 16)), kThreads, 0, st>>>(c, kv, p, add);
+  k_qsa_flush<<<blocks_for(rows * size_t(c.row / 16)), kThreads, 0, st>>>(c, kv, p, add, coming);
 }
 
 void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int reach, const KvRef& kv,

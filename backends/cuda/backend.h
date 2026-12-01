@@ -1140,6 +1140,7 @@ struct flyx_seq {
     if (side.st) cudaStreamSynchronize(side.st);
     if (expert_side.st) cudaStreamSynchronize(expert_side.st);
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
+    if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
     release_prefill_pool();
     if (profile) print_profile();
     for (auto e : prof_ev) cudaEventDestroy(e);
@@ -1163,6 +1164,7 @@ struct flyx_seq {
     flyx::cuda::destroy_side(expert_side);
     if (gather_gate) cudaEventDestroy(gather_gate);
     flyx::cuda::destroy_side(gather_side);
+    flyx::cuda::destroy_side(qsa_side);
     if (st) cudaStreamDestroy(st);
   }
   // dry: count the bytes the allocations would take, allocate nothing (seq_bytes).
@@ -1314,6 +1316,15 @@ struct flyx_seq {
   void qsa_resync(int committed, int pos, int reload);
   // The positions [0, pos) of every QSA layer's K/V in host memory, final (after qsa_resync's copy).
   void qsa_settle(int pos);
+  // A QSA layer's positions [lo, hi) between its device cells (`r`, where its passes write) and host memory, by
+  // copies on stream `on` (the cells below sink in place, the others in the ring, to its end at a time).
+  void qsa_copy(const flyx::cuda::QsaCache& c, const flyx::cuda::KvRef& r, int lo, int hi, bool to_host,
+                cudaStream_t on);
+  // A prompt pass's QSA rows go to host memory on qsa_side (layers.cpp; a session that runs passes has it), copies
+  // qsa_join puts the session's stream after (when the pass ends, and before anything else touches those cells).
+  flyx::cuda::SideStream qsa_side{};
+  bool qsa_copying = false;
+  void qsa_join() noexcept;
   void* page_pinned_host = nullptr;                 // single mapped pinned allocation for gather bounce + round drain
   void* page_pinned_dev = nullptr;
   flyx::cuda::PageDrainLayer* page_drain_dev = nullptr;

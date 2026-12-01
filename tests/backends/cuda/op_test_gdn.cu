@@ -321,7 +321,7 @@ void test_qsa_cache(bool fp8, bool overflow) {
   std::memset(static_cast<uint8_t*>(c.host_v) + size_t(at) * row, 0, R * row);
   if (fp8) std::memset(c.host_ks + size_t(at) * nkv, 0, R * nkv * 4);
   CK(cudaMemcpy(&c.ctl->host_hi, &at, sizeof at, cudaMemcpyHostToDevice));
-  qsa_flush(c, cached, params(at), R, 0);
+  qsa_flush(c, cached, params(at), R, 0, 0);
   CK(cudaDeviceSynchronize());
   bool flushed = std::memcmp(static_cast<uint8_t*>(c.host_k) + size_t(at) * row, kbytes.data() + size_t(at) * row,
                              R * row) == 0 &&
@@ -330,6 +330,19 @@ void test_qsa_cache(bool fp8, bool overflow) {
   if (fp8) flushed = flushed && std::memcmp(c.host_ks + size_t(at) * nkv, kscale.data() + size_t(at) * nkv, R * nkv * 4) == 0;
   CK(cudaMemcpy(&ctl, c.ctl, sizeof ctl, cudaMemcpyDeviceToHost));
   flushed = flushed && ctl.host_hi == at + R;
+  // `coming`: host_hi past the rows the caller copies itself (a prompt pass's, on the copy stream), none of them
+  // written by the flush; then the rows again as they were.
+  std::memset(static_cast<uint8_t*>(c.host_k) + size_t(at) * row, 0xab, R * row);
+  CK(cudaMemcpy(&c.ctl->host_hi, &at, sizeof at, cudaMemcpyHostToDevice));
+  qsa_flush(c, cached, params(at), 0, R, 0);
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemcpy(&ctl, c.ctl, sizeof ctl, cudaMemcpyDeviceToHost));
+  const std::vector<uint8_t> marked(R * row, 0xab);
+  flushed = flushed && ctl.host_hi == at + R &&
+            std::memcmp(static_cast<uint8_t*>(c.host_k) + size_t(at) * row, marked.data(), R * row) == 0;
+  CK(cudaMemcpy(&c.ctl->host_hi, &at, sizeof at, cudaMemcpyHostToDevice));
+  qsa_flush(c, cached, params(at), R, 0, 0);
+  CK(cudaDeviceSynchronize());
   // qsa_host_store: the same rows to host memory as each smaller store gives them back.  sym4: each block of 32 values
   // a multiple of its largest magnitude / 7 (binary16; FP8 within its own rounding) and within half that step.  q4_0,
   // k8v4, nvfp4: a row's error within the L2 norm its codes' half steps allow (in the Walsh-Hadamard basis where they
@@ -348,7 +361,7 @@ void test_qsa_cache(bool fp8, bool overflow) {
   for (int mode : {kQsaStoreSym4, kQsaStoreQ4_0, kQsaStoreK8V4, kQsaStoreNvfp4}) {
     c.host_store = mode;
     CK(cudaMemcpy(&c.ctl->host_hi, &at, sizeof at, cudaMemcpyHostToDevice));
-    qsa_flush(c, cached, params(at), R, 0);
+    qsa_flush(c, cached, params(at), R, 0, 0);
     CK(cudaDeviceSynchronize());
     c.host_store = 0;
     bool rounded = true, changed = false;

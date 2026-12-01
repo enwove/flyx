@@ -1010,14 +1010,24 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       kv.vqs = kb.vqs + goff;
     }
   }
-  // A QSA layer's K/V in host memory: a round's positions before it are final there before its rows take their ring
-  // cells; a prompt pass's rows are final once written.
+  // A QSA layer's K/V in host memory: the positions before a pass are there before its rows take their ring cells
+  // (a round's rows before a prompt pass among them); a prompt pass's rows, final once written, go there after, by
+  // copies on the session's copy stream (beside the pass's work; joined when the pass ends, prefill_ex), or with an
+  // emulated store (qsa_host_store, an ablation) by the flush's kernel.
   const QsaCache* qsa = kb.qsa_host() ? &kb.qsa : nullptr;
-  if (qsa && ps.round) qsa_flush(*qsa, kv, s->P, 0, st);
+  const bool qsa_copies = qsa && !ps.round && s->qsa_side.st && !qsa->host_store;
+  if (qsa) qsa_flush(*qsa, kv, s->P, 0, qsa_copies ? R : 0, st);
   attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
             a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf, kv, st, 0, tree,
             use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d));
-  if (qsa && !ps.round) qsa_flush(*qsa, kv, s->P, R, st);
+  if (qsa_copies) {
+    CK(cudaEventRecord(s->qsa_side.fork, st));
+    CK(cudaStreamWaitEvent(s->qsa_side.st, s->qsa_side.fork, 0));
+    s->qsa_copy(*qsa, kv, s->position, s->position + R, true, s->qsa_side.st);
+    s->qsa_copying = true;
+  } else if (qsa && !ps.round) {
+    qsa_flush(*qsa, kv, s->P, R, 0, st);
+  }
   if (use_stage) {
     const size_t woff = strata_words_at(s->position, 0, nkv, kb.words);
     CK(cudaMemcpyAsync(kb.kq + woff, stg_kq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));

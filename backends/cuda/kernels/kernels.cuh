@@ -1109,10 +1109,12 @@ struct QsaCache {
     return window > 0 && window < w ? window : w;
   }
 };
-// Before a pass writes (a round: rows not yet accepted) or after (a prompt pass, whose rows are final): the positions
-// [host_hi, P->position + add) from the device cells to host memory; a position below host_hi (a rewind) drops the
-// cached groups from it on first.
-void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, cudaStream_t st);
+// Before a pass writes (its rows take ring cells that positions before it may hold) or after (a prompt pass, whose
+// rows are final): the positions [host_hi, P->position + add) from the device cells to host memory; a position below
+// host_hi (a rewind) drops the cached groups from it on first.  host_hi is then P->position + add + coming: the
+// `coming` positions past them the caller copies to host memory itself (flyx_seq::qsa_copy), ordered before anything
+// reads them there.
+void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, int coming, cudaStream_t st);
 // Between a tile's selection and its attention: the groups its rows selected that neither sink nor the ring holds,
 // into slots (from host memory), map updated (rows first .. first + n of a pass of `reach` rows past P->position;
 // `selected` the tile's).

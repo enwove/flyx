@@ -522,7 +522,13 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     ring_wrote(s, s->position, s->position + n);  // its context rows, counted first: a pass that fails wrote some
     s->head_pos = -1;
     s->head_captured = false;
-    forward(ps);
+    {
+      struct QsaJoin {  // the pass's QSA copies before what the stream does next, the pass thrown or not
+        flyx_seq* s;
+        ~QsaJoin() { s->qsa_join(); }
+      } qsa_join{s};
+      forward(ps);
+    }
     if (s->route_error) {
       int invalid = 0;
       CK(cudaMemcpyAsync(&invalid, s->route_error, sizeof(invalid), cudaMemcpyDeviceToHost, s->st));

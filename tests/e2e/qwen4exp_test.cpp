@@ -1250,6 +1250,37 @@ void test_qsa_host(const std::string& dir, bool fused) {
   }
   require(host.api()->restore(b.seq(), 0, anchor) == int(prompt.size()), host.api()->last_error());
   check(decode(host, b, 300) == ta, "the prompt's checkpoint restored after 300 rounds: the same 300 tokens again");
+  // A prompt pass of the plan's rows right after a round that wrote as many rows as a round can (given drafts, all of
+  // them accepted): together more than the ring holds, so the round's rows must reach host memory before the pass's
+  // rows take their cells (a chat's next turn after a reply).
+  {
+    const auto& widths = full.lookup_widths();
+    require(!widths.empty() && widths == host.lookup_widths(), "given-draft plans");
+    const size_t widest = size_t(std::max_element(widths.begin(), widths.end()) - widths.begin());
+    const int width = widths[widest];
+    require(width < int(ta.size()), "drafts to give");
+    auto turn = [&](Engine& e, Session& s) {
+      start(e, s);
+      auto given = g;
+      given.drafts = ta.data();
+      given.n_drafts = width;
+      given.drafts_at = int(prompt.size()) + 1;
+      require(e.api()->launch(e.lookup_plan(widest), s.seq(), &given) == 0, e.api()->last_error());
+      const auto r = read(e, s);
+      require(r.n_accepted == width && r.n_tokens == width + 1, "every given draft accepted");
+      std::vector<int32_t> next{r.tokens[width]};
+      for (int i = 0; next.size() < 32; ++i) next.push_back((i * 53 + 7) % 250);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), next.data(), int(next.size()), &g) == 0,
+              e.api()->last_error());
+      read(e, s);
+      return decode(e, s, 60);
+    };
+    Session c(&full), d(&host);
+    const auto tc = turn(full, c), td = turn(host, d);
+    check(td == tc, "a prompt pass right after a round of " + std::to_string(width + 1) +
+                        " rows, the K/V in host memory: full residency's tokens");
+    check(snapshot(full, c) == snapshot(host, d), "... and the state after them byte for byte");
+  }
 }
 
 // A conversation of one user message.
