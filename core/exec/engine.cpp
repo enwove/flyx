@@ -2473,11 +2473,12 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   }
   flyx_memory_info held{};
   api_->memory(bm_, &held);
-  // Whether this load's residency moves at all, asked with a change to where it is (no page moves): a load that maps
-  // no expert (every expert resident, the default where the model fits; residency changes off) refuses every move,
-  // each one after its session's whole state went to host memory and back (plan_move).
+  // Whether this load's residency moves at all, asked only (-1: no page moves; a change to the split it is at moves
+  // the pages back to the formula's split, undoing a warm start's placement across layers): a load that maps no
+  // expert (every expert resident, the default where the model fits; residency changes off) refuses every move, each
+  // one after its session's whole state went to host memory and back (plan_move).
   flyx_residency_cost probe{};
-  if (const int rc = api_->set_expert_residency(bm_, dyn_.experts, &probe); rc != 0)
+  if (const int rc = api_->set_expert_residency(bm_, -1, &probe); rc != 0)
     return off(rc == 2 ? "the load maps no expert whose residency moves (every expert resident, or residency changes "
                          "off)"
                        : "the backend refused a residency change at load");

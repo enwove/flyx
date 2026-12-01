@@ -589,7 +589,8 @@ int request_boundary(flyx_seq* s, int32_t begin) {
 }
 
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out) {
-  if (!m || !out || experts_per_layer < 0) return fail("set_expert_residency: a null model or result, or a negative count");
+  if (!m || !out || experts_per_layer < -1)
+    return fail("set_expert_residency: a null model or result, or a count below -1 (the query)");
   *out = {};
   if (!m->offload) return 2;  // every expert resident: nothing mapped to move
   return guarded([&] { return m->offload->set_expert_residency(m, experts_per_layer, out); });

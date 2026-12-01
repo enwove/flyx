@@ -1771,6 +1771,14 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     return;
   }
   check(fresh_gen(*e, prompt, 12) == want, "4 of 8 experts resident: full residency's tokens");
+  {  // asked only (-1): it would move, and nothing moves
+    flyx_memory_info before{}, after{};
+    api->memory(e->bmodel(), &before);
+    flyx_residency_cost cost{};
+    const int rc = api->set_expert_residency(e->bmodel(), -1, &cost);
+    api->memory(e->bmodel(), &after);
+    check(rc == 0 && cost.pages == 0 && after.weights == before.weights, "asked only: 0, no page moved");
+  }
   for (int n : {2, 8, 4}) {
     flyx_memory_info before{}, after{};
     api->memory(e->bmodel(), &before);
@@ -1810,8 +1818,9 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     api->request_boundary(s.seq(), 1);
     flyx_residency_cost cost{};
     const int rc = api->set_expert_residency(e->bmodel(), 2, &cost);
+    const int asked = api->set_expert_residency(e->bmodel(), -1, &cost);
     api->request_boundary(s.seq(), 0);
-    check(rc == 1 && cost.pages == 0, "refused while a request is open, nothing moved");
+    check(rc == 1 && asked == 1 && cost.pages == 0, "refused while a request is open (asked only too), nothing moved");
   }
   check(fresh_gen(*e, prompt, 12) == want, "after the refusal: full residency's tokens");
 }

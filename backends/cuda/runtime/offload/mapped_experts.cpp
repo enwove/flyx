@@ -677,6 +677,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   // open request's rounds read the pages (request_boundary counts them).
   if (failed_ || !scratch_) return 2;
   if (requests_ != 0) return 1;
+  if (experts < 0) return 0;  // asked only (set_expert_residency's -1): a change would run now
   CK(cudaDeviceSynchronize());  // what idle sessions still have queued drains before a backing moves
   struct Quiet {  // the CPU's workers leave the pages alone meanwhile (as promote's)
     ExpertAddressSpace* space;

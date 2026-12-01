@@ -1444,7 +1444,8 @@ typedef struct flyx_backend_api {
    * after.  Only at quiescence: 1 (refused, nothing moved) while any request is open (request_boundary); 2 (refused,
    * nothing moved, and never otherwise for this load) where it maps no expert whose residency moves (every expert
    * resident, cold experts computed on the CPU or exchanged, residency changes off, or its pages failed before); 0
-   * with *out filled; negative on error (the device's room: FLYX_ERR_OOM, the pages that moved standing). */
+   * with *out filled; negative on error (the device's room: FLYX_ERR_OOM, the pages that moved standing).
+   * experts_per_layer -1 asks only: 0 where a change would run now, else 1 or 2 as above; nothing moves. */
   int (*set_expert_residency)(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
 } flyx_backend_api;
 

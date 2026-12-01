@@ -103,6 +103,11 @@ bool g_split_memory = false;
 int g_residency_calls = 0;
 bool g_residency_refuse = false;
 bool g_open_mapped = false;  // the open kept fewer experts than the model has: some mapped, the residency moves
+// The resident experts of each of four layers, as the CUDA backend places pages per plane: the open's split in each, a
+// warm start's placement (g_warm_open: one expert moved from the first layer to the second, as promote(Load) moves pages
+// across layers by the profile), and a residency change setting every layer to its count (set_resident's formula).
+std::vector<int> g_layer_experts;
+bool g_warm_open = false;
 // The device as memory, for the load's retry ladder: the weights the open's split holds (g_open_weights, the estimate's
 // bytes), a prefill pass's buffers g_ws_per_row bytes a row (the rows of the pass lowered last), the sessions beside
 // them.  A prefill pass whose buffers do not fit beside the weights in the free memory less the backend's floor is
@@ -199,6 +204,8 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_used_experts = opts->gpu_experts_plus_one;
   g_used_layers = opts->gpu_layers_plus_one;
   g_open_mapped = g_used_experts != 0 && int(g_used_experts) - 1 < g_model_experts;
+  g_layer_experts.assign(4, g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts);
+  if (g_warm_open && g_open_mapped && g_layer_experts[0] > 0) --g_layer_experts[0], ++g_layer_experts[1];
   g_file_bytes = 0;
   for (int i = 0; i < desc->n_weights; ++i)
     if (auto* t = desc->weights[i].t) g_file_bytes += t->nbytes;
@@ -420,6 +427,7 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   *out = {};
   if (!g_open_mapped) return 2;
   if (g_residency_refuse) return 1;
+  if (experts < 0) return 0;  // asked only: nothing moves
   const int now = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
   const int to = std::clamp(int(experts), 0, g_model_experts);
   if (g_partial_grows > 0 && to > now) {
@@ -435,6 +443,7 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   out->pages = uint32_t(out->bytes >> 21);
   out->ms = 1;
   g_used_experts = uint32_t(to + 1);
+  g_layer_experts.assign(4, to);
   g_weights_extra = to > now ? g_sticky_bytes : to < now ? 0 : g_weights_extra;
   g_seq_failures += std::exchange(g_fail_seqs_on_move, 0);
   return 0;
@@ -550,6 +559,8 @@ void reset_hooks() {
   g_residency_calls = 0;
   g_residency_refuse = false;
   g_open_mapped = false;
+  g_layer_experts.clear();
+  g_warm_open = false;
   g_ws_per_row = g_open_weights = 0;
   g_scratch_bytes = g_scratch_live = 0;
   g_fault_under_reserve = g_faulted = false;
@@ -807,6 +818,20 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(loaded.device_positions) + " (" + r.plan_note + ")");
     const auto again = request(fs, follow, 16, &r);
     check(again == want_follow && fs.seq(), what + ": the session serves its follow-up (" + r.plan_note + ")");
+  }
+  {  // a warm start's placement across layers (the profile's) survives the load: plans asked whether the residency
+     // moves without moving it (a change to the split it was at set every layer back to the formula's)
+    setup();
+    g_warm_open = true;
+    Engine warm;
+    if (!warm.load(model, options(""), &err)) {
+      check(false, "request plans: warm: load: " + err);
+      return;
+    }
+    check(warm.plan_dynamic() && g_layer_experts == std::vector<int>{2, 4, 3, 3},
+          "a warm start's placement across layers kept through the load (" + std::to_string(g_layer_experts[0]) + " " +
+              std::to_string(g_layer_experts[1]) + " " + std::to_string(g_layer_experts[2]) + " " +
+              std::to_string(g_layer_experts[3]) + " experts in its four layers)");
   }
   {  // a load keeping every expert maps none (the default where the model fits): its residency never moves, so plans
      // are off, asked once at load (each move was refused after its session's state went to host memory and back)

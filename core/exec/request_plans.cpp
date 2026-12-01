@@ -375,11 +375,11 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   if (generations() > 1) return out->why = "other generations run", false;
   const plan::PlanPoint now = plan_point(s.plan(), dyn_.experts);
   const int before_experts = dyn_.experts;
-  // A residency change asked first where it is (no page moves): one the backend refuses now is refused before the
-  // session's state goes to host memory and back for nothing.
+  // A residency change asked first (-1: nothing moves): one the backend refuses now is refused before the session's
+  // state goes to host memory and back for nothing.
   if (target.experts != before_experts) {
     flyx_residency_cost probe{};
-    if (const int rc = api_->set_expert_residency(bm_, before_experts, &probe); rc != 0) {
+    if (const int rc = api_->set_expert_residency(bm_, -1, &probe); rc != 0) {
       if (rc == 2) plans_off("the backend's residency stopped moving");
       return out->why = rc == 1   ? "the backend refused the residency (a request open)"
                         : rc == 2 ? "the backend's residency stopped moving: per-request plans off"
