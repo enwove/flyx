@@ -253,17 +253,30 @@ HostMemory host_memory() {
     uint64_t kb = 0;
     if (mf >> kb) m.min_free = kb * 1024;
   }
-  // The machine's figures, bounded by the memory cgroup's (core/os/cgroup_memory.h): past its limit the kernel stops
-  // the process, however much the machine has free.
   const auto read = [](const std::string& path) {
     std::ifstream f(path);
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     return text;
   };
+  const long page = sysconf(_SC_PAGESIZE);
+  const uint64_t page_size = page > 0 ? uint64_t(page) : 4096ull;
+  m.watermark_headroom = zoneinfo_watermark_headroom(read("/proc/zoneinfo"), page_size);
+  if (m.watermark_headroom == 0 && (m.min_free > 0 || m.host_total > 0)) {
+    uint64_t wsf = 10;  // Linux default /proc/sys/vm/watermark_scale_factor (0.1%)
+    if (std::ifstream sf("/proc/sys/vm/watermark_scale_factor"); sf) {
+      uint64_t v = 0;
+      if (sf >> v) wsf = v;
+    }
+    const uint64_t scaled = (m.host_total / 10000) * wsf + ((m.host_total % 10000) * wsf) / 10000;
+    m.watermark_headroom = std::max(m.min_free / 4, scaled);
+  }
+  // The machine's figures, bounded by the memory cgroup's (core/os/cgroup_memory.h): past its limit the kernel stops
+  // the process, however much the machine has free.
   const CgroupMemory cg = cgroup_memory(read("/proc/self/cgroup"), read);
   m.cgroup_v2 = cg.v2;
   m.cgroup_limit = cg.limit;
   m.cgroup_available = cg.available;
+  m.cgroup_non_file_available = cg.non_file_available;
   m.cgroup_current = cg.current;
   m.cgroup_anon = cg.anon;
   m.cgroup_shmem = cg.shmem;
@@ -287,6 +300,38 @@ std::string os_release() {
   utsname u{};
   if (uname(&u) == 0) return std::string(u.sysname) + " " + u.release;
   return "posix";
+}
+
+std::string gpu_driver_version() {
+#if defined(__linux__)
+  auto trim = [](std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    return s.substr(i);
+  };
+  if (std::ifstream f("/sys/module/nvidia/version"); f) {
+    std::string line;
+    if (std::getline(f, line)) {
+      line = trim(std::move(line));
+      if (!line.empty()) return line;
+    }
+  }
+  if (std::ifstream f("/proc/driver/nvidia/version"); f) {
+    std::string line;
+    if (std::getline(f, line)) {
+      const size_t pos = line.find("Module");
+      if (pos != std::string::npos) {
+        size_t i = pos + 6;
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+        size_t j = i;
+        while (j < line.size() && line[j] != ' ' && line[j] != '\t' && line[j] != '\r' && line[j] != '\n') ++j;
+        if (j > i) return line.substr(i, j - i);
+      }
+    }
+  }
+#endif
+  return "";
 }
 
 double system_cpu_seconds() {

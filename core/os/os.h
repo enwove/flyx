@@ -126,16 +126,23 @@ SystemMemory system_memory();
 struct HostMemory {
   uint64_t total = 0, available = 0;            // effective total / available (clamped by cgroup if tighter)
   uint64_t host_total = 0, host_available = 0;  // machine physical RAM before cgroup clamp
-  uint64_t cma_free = 0;  // Linux /proc/meminfo CmaFree: counted in MemAvailable, unclaimable by pinned allocations
+  // Linux /proc/meminfo max(CmaTotal, CmaFree): unmovable pinned allocations cannot claim MIGRATE_CMA pages even when
+  // clean file cache currently occupies CMA (counted in MemAvailable) or Linux 7.0 reports dynamic hugetlb CMA in
+  // CmaFree with CmaTotal=0.
+  uint64_t cma_free = 0;
   uint64_t min_free = 0;                        // OS reserve watermark (Linux /proc/sys/vm/min_free_kbytes; 0 unknown)
-  uint64_t process_rss = 0;                     // process resident set (VmRSS / WorkingSetSize)
-  uint64_t process_anon = 0;                    // process anonymous RSS (RssAnon / PrivateUsage)
-  uint64_t process_file = 0;                    // process file-backed RSS (RssFile: executable, shared libs, mmaps)
-  uint64_t process_shmem = 0;                   // process shared RSS (RssShmem: cudaHostAlloc)
+  // Linux headroom above WMARK_LOW (already deducted by MemAvailable) to WMARK_HIGH: sum_zones(high - low) * page_size
+  // from /proc/zoneinfo (fallback from min_free / watermark_scale_factor when /proc/zoneinfo is unreadable; 0 elsewhere).
+  uint64_t watermark_headroom = 0;
+  uint64_t process_rss = 0;                     // process resident set (Linux VmRSS / Windows WorkingSetSize)
+  uint64_t process_anon = 0;                    // process private resident bytes (Linux RssAnon / Windows PrivateWorkingSetSize)
+  uint64_t process_file = 0;                    // process file-backed resident bytes (Linux RssFile / Windows shared file WS)
+  uint64_t process_shmem = 0;                   // process shared resident bytes (Linux RssShmem / Windows SharedCommitUsage)
   bool cgroup_v2 = false;                       // true when a Linux cgroup v2 hierarchy was read
   uint64_t cgroup_limit = UINT64_MAX;           // tightest cgroup limit (UINT64_MAX when unlimited)
   uint64_t cgroup_available = UINT64_MAX;       // least cgroup headroom (UINT64_MAX when unlimited)
-  uint64_t cgroup_current = 0;                  // cgroup memory.current
+  uint64_t cgroup_non_file_available = UINT64_MAX;  // v2: least per-level (limit - max(held, anon + shmem + kernel))
+  uint64_t cgroup_current = 0;                  // cgroup memory.current (of tightest-headroom level)
   uint64_t cgroup_anon = 0;                     // cgroup memory.stat: anon
   uint64_t cgroup_shmem = 0;                    // cgroup memory.stat: shmem
   uint64_t cgroup_kernel = 0;                   // cgroup memory.stat: kernel
@@ -151,9 +158,13 @@ struct HostMemory {
 };
 HostMemory host_memory();
 
-// Operating system name and kernel release (e.g. "Linux 7.0.0-43-generic", "Windows"): distinguishes hosts whose
-// kernel memory accounting differs when persisting per-machine measurements.
+// Operating system name and kernel release (e.g. "Linux 7.0.0-43-generic", "Windows 10.0.26300"): distinguishes hosts
+// whose kernel memory accounting differs when persisting per-machine measurements.
 std::string os_release();
+
+// Installed GPU driver version string (Linux /sys/module/nvidia/version, Windows nvcuda.dll file version; empty when
+// unavailable): invalidates per-machine host-memory measurements across driver updates without touching the GPU.
+std::string gpu_driver_version();
 
 // The seconds the machine's processors have been busy since it started, all of them added up (a second of 16 busy
 // processors is 16): two readings give its load between them.  0 where the system does not say.

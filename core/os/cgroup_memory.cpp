@@ -115,9 +115,13 @@ CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
       if (limit >= kNoLimit) continue;
       const uint64_t held = used - std::min(used, active_file + inactive_file);
       const uint64_t avail = limit - std::min(limit, held);
+      const auto sat_add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
+      const uint64_t non_file = std::max(held, sat_add(sat_add(anon, shmem), kernel));
+      const uint64_t non_file_avail = limit - std::min(limit, non_file);
       const bool tighter = !m.limited() || avail < m.available;
       m.limit = std::min(m.limit, limit);
       m.available = std::min(m.available, avail);
+      m.non_file_available = std::min(m.non_file_available, non_file_avail);
       if (tighter) {
         m.current = used;
         m.anon = anon;
@@ -145,6 +149,54 @@ CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
     if (m.limit != prev_limit) m.v2 = false;
   }
   return m;
+}
+
+uint64_t zoneinfo_watermark_headroom(const std::string& proc_zoneinfo, uint64_t page_size) {
+  if (proc_zoneinfo.empty() || page_size == 0) return 0;
+  uint64_t total_pages = 0;
+  bool in_watermarks = false, have_low = false, have_high = false;
+  uint64_t low = 0, high = 0;
+  auto flush_zone = [&]() {
+    if (have_low && have_high && high > low) {
+      const uint64_t diff = high - low;
+      total_pages = total_pages > UINT64_MAX - diff ? UINT64_MAX : total_pages + diff;
+    }
+    in_watermarks = false;
+    have_low = false;
+    have_high = false;
+    low = high = 0;
+  };
+  std::istringstream lines(proc_zoneinfo);
+  for (std::string line; std::getline(lines, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.compare(0, 5, "Node ") == 0) {
+      flush_zone();
+      continue;
+    }
+    size_t i = 0;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (i >= line.size()) continue;
+    if (line.compare(i, 10, "pages free") == 0) {
+      in_watermarks = true;
+      continue;
+    }
+    if (!in_watermarks) continue;
+    size_t j = i;
+    while (j < line.size() && line[j] != ' ' && line[j] != '\t') ++j;
+    const std::string key = line.substr(i, j - i);
+    // Zone watermarks use bare "low <N>" / "high <N>" before "spanned"/"protection:"/"pagesets";
+    // per-CPU pagesets use "high: <N>" with a colon and are intentionally ignored.
+    if (key == "low" && j < line.size()) {
+      have_low = number(line.substr(j), &low);
+    } else if (key == "high" && j < line.size()) {
+      have_high = number(line.substr(j), &high);
+    } else if (key == "spanned" || key == "protection:" || key == "pagesets") {
+      in_watermarks = false;
+    }
+  }
+  flush_zone();
+  if (total_pages > UINT64_MAX / page_size) return UINT64_MAX;
+  return total_pages * page_size;
 }
 
 }  // namespace flyx::os

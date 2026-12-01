@@ -21,16 +21,18 @@
 #include <psapi.h>
 #include <userenv.h>
 #pragma comment(lib, "userenv.lib")  // CreateEnvironmentBlock
+#pragma comment(lib, "version.lib")  // GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <string>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace flyx::os {
 
@@ -317,6 +319,27 @@ ProcessUsage process_usage() {
 
 bool gpu_memory_paged() { return false; }  // the CUDA backend keeps Windows' floors itself (os.h)
 
+namespace {
+
+// ABI-exact layout of Windows 10 2004+ PROCESS_MEMORY_COUNTERS_EX2 (defined locally so older Windows SDKs compile).
+struct WinProcessMemoryCountersEx2 {
+  DWORD cb;
+  DWORD PageFaultCount;
+  SIZE_T PeakWorkingSetSize;
+  SIZE_T WorkingSetSize;
+  SIZE_T QuotaPeakPagedPoolUsage;
+  SIZE_T QuotaPagedPoolUsage;
+  SIZE_T QuotaPeakNonPagedPoolUsage;
+  SIZE_T QuotaNonPagedPoolUsage;
+  SIZE_T PagefileUsage;
+  SIZE_T PeakPagefileUsage;
+  SIZE_T PrivateUsage;
+  SIZE_T PrivateWorkingSetSize;
+  ULONG64 SharedCommitUsage;
+};
+
+}  // namespace
+
 HostMemory host_memory() {
   HostMemory m;
   MEMORYSTATUSEX s{};
@@ -325,10 +348,23 @@ HostMemory host_memory() {
     m.total = m.host_total = s.ullTotalPhys;
     m.available = m.host_available = s.ullAvailPhys;
   }
-  PROCESS_MEMORY_COUNTERS_EX pm{};
-  if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof(pm))) {
-    m.process_rss = pm.WorkingSetSize;
-    m.process_anon = pm.PrivateUsage;
+  WinProcessMemoryCountersEx2 pm2{};
+  pm2.cb = sizeof(pm2);
+  if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm2), sizeof(pm2))) {
+    m.process_rss = pm2.WorkingSetSize;
+    m.process_anon = pm2.PrivateWorkingSetSize;
+    const uint64_t shared_ws =
+        pm2.WorkingSetSize > pm2.PrivateWorkingSetSize ? pm2.WorkingSetSize - pm2.PrivateWorkingSetSize : 0;
+    m.process_shmem = std::min<uint64_t>(pm2.SharedCommitUsage, shared_ws);
+    m.process_file = shared_ws - m.process_shmem;
+  } else {
+    PROCESS_MEMORY_COUNTERS_EX pm{};
+    pm.cb = sizeof(pm);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof(pm))) {
+      m.process_rss = pm.WorkingSetSize;
+      m.process_anon = std::min<uint64_t>(pm.PrivateUsage, pm.WorkingSetSize);
+      m.process_file = pm.WorkingSetSize - m.process_anon;
+    }
   }
   return m;
 }
@@ -338,7 +374,32 @@ SystemMemory system_memory() {
   return {m.total, m.available};
 }
 
-std::string os_release() { return "Windows"; }
+std::string os_release() {
+  using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+  if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+    if (auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"))) {
+      OSVERSIONINFOW vi{};
+      vi.dwOSVersionInfoSize = sizeof(vi);
+      if (fn(&vi) == 0 && vi.dwMajorVersion > 0)
+        return "Windows " + std::to_string(vi.dwMajorVersion) + "." + std::to_string(vi.dwMinorVersion) + "." +
+               std::to_string(vi.dwBuildNumber);
+    }
+  }
+  return "Windows";
+}
+
+std::string gpu_driver_version() {
+  DWORD handle = 0;
+  const DWORD sz = GetFileVersionInfoSizeW(L"nvcuda.dll", &handle);
+  if (sz == 0) return "";
+  std::vector<unsigned char> buf(sz);
+  if (!GetFileVersionInfoW(L"nvcuda.dll", 0, sz, buf.data())) return "";
+  VS_FIXEDFILEINFO* ffi = nullptr;
+  UINT len = 0;
+  if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&ffi), &len) || !ffi || len < sizeof(*ffi)) return "";
+  return std::to_string(HIWORD(ffi->dwFileVersionMS)) + "." + std::to_string(LOWORD(ffi->dwFileVersionMS)) + "." +
+         std::to_string(HIWORD(ffi->dwFileVersionLS)) + "." + std::to_string(LOWORD(ffi->dwFileVersionLS));
+}
 
 double system_cpu_seconds() {
   FILETIME idle, kernel, user;  // kernel's time counts the idle time in

@@ -13,17 +13,18 @@
 namespace flyx::os {
 
 struct CgroupMemory {
-  uint64_t limit = UINT64_MAX;       // the tightest limit of the process's cgroup and its parents
-  uint64_t available = UINT64_MAX;   // the least headroom among them: limit less what that cgroup holds for good
-  bool v2 = false;                   // true when a cgroup v2 hierarchy was read
-  uint64_t current = 0;              // memory.current of the limiting cgroup (or deepest v2 cgroup when unlimited)
-  uint64_t anon = 0;                 // memory.stat: anonymous pages
-  uint64_t shmem = 0;                // memory.stat: shared / cudaHostAlloc page-locked pages
-  uint64_t kernel = 0;               // memory.stat: kernel pages (on Linux >= 7.0, cuMemCreate(HOST) / pinned driver pages)
-  uint64_t file_mapped = 0;          // memory.stat: mapped file pages (executables, shared libraries, mmaps)
-  uint64_t active_file = 0;          // memory.stat: active reclaimable file cache
-  uint64_t inactive_file = 0;        // memory.stat: inactive reclaimable file cache
-  uint64_t swap_limit = UINT64_MAX;  // tightest memory.swap.max (0 when swap is disabled; UINT64_MAX when unlimited)
+  uint64_t limit = UINT64_MAX;               // the tightest limit of the process's cgroup and its parents
+  uint64_t available = UINT64_MAX;           // the least headroom among them: limit less what that cgroup holds for good
+  uint64_t non_file_available = UINT64_MAX;  // v2: least per-level (limit - max(held, anon + shmem + kernel))
+  bool v2 = false;                           // true when a cgroup v2 hierarchy was read
+  uint64_t current = 0;                      // memory.current of the limiting cgroup (or deepest v2 cgroup when unlimited)
+  uint64_t anon = 0;                         // memory.stat: anonymous pages
+  uint64_t shmem = 0;                        // memory.stat: shared / cudaHostAlloc page-locked pages
+  uint64_t kernel = 0;                       // memory.stat: kernel pages (on Linux >= 7.0, cuMemCreate(HOST) / pinned driver pages)
+  uint64_t file_mapped = 0;                  // memory.stat: mapped file pages (executables, shared libraries, mmaps)
+  uint64_t active_file = 0;                  // memory.stat: active reclaimable file cache
+  uint64_t inactive_file = 0;                // memory.stat: inactive reclaimable file cache
+  uint64_t swap_limit = UINT64_MAX;          // tightest memory.swap.max (0 when swap is disabled; UINT64_MAX when unlimited)
 
   bool limited() const { return limit != UINT64_MAX; }
   uint64_t held() const { return current - std::min(current, active_file + inactive_file); }
@@ -39,5 +40,10 @@ struct CgroupMemory {
 // counters are still filled from the deepest readable v2 cgroup).
 CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
                            const std::function<std::string(const std::string&)>& read);
+
+// Parses Linux /proc/zoneinfo and returns sum_zones(max(0, high - low)) * page_size.
+// /proc/meminfo MemAvailable already deducts WMARK_LOW (totalreserve_pages); this returns the exact additional
+// headroom above WMARK_LOW needed to stay above WMARK_HIGH (avoiding kswapd/direct-reclaim stalls).
+uint64_t zoneinfo_watermark_headroom(const std::string& proc_zoneinfo, uint64_t page_size);
 
 }  // namespace flyx::os
