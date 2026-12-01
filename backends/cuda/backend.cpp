@@ -1111,6 +1111,7 @@ void close_model(flyx_bmodel* m) {
                  batch->captured);
   if (m->offload) m->offload->report(stderr);
   delete m;
+  forget_f32_copies();
 }
 
 const char* last_error() { return g_error.c_str(); }

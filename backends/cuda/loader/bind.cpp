@@ -1540,19 +1540,30 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
 
 // Whether lin_f32 keeps a float copy of matrix `w` beside its bf16 one (WeightLoader::round_weight): a float matrix
 // (f32, f16, f64) whose values, with the weight's gain, are not all exact in bf16 (a router of random floats; one
-// converted from bf16 keeps none).  Decided once a tensor: the fit asks the estimate for every split.
+// converted from bf16 keeps none).  Decided once a tensor: the fit asks the estimate for every split, and a matrix
+// exact in bf16 is read whole each time.  The memo's key holds 64 of the matrix's values, evenly spaced, beside its
+// address, size, type and gain, so another model's matrix where a closed one's was mapped is another key; it is
+// emptied when a model closes (forget_f32_copies), so a server's loads do not grow it.
+std::mutex g_f32_copies_mu;
+std::map<std::tuple<const void*, uint64_t, int, double, uint64_t>, bool> g_f32_copies;
+
 bool keeps_f32_copy(const flyx_weight& w) {
   const flyx_tensor_view* v = w.t;
   if (!v || !v->data || v->ndim != 2 || (v->dtype != FLYX_DT_F32 && v->dtype != FLYX_DT_F16 && v->dtype != FLYX_DT_F64))
     return false;
   const flyx_tensor_view* s2 = w.scale2;
   const double g = s2 && s2->ndim >= 0 && s2->data && s2->nbytes == sizeof(float) ? flyx::ops::load(s2, 0) : 1;
-  static std::mutex mu;
-  static std::map<std::tuple<const void*, uint64_t, int, double>, bool> seen;
-  const auto key = std::make_tuple(v->data, v->nbytes, v->dtype, g);
-  std::lock_guard<std::mutex> lock(mu);
-  if (const auto it = seen.find(key); it != seen.end()) return it->second;
   const size_t n = size_t(v->shape[0]) * size_t(v->shape[1]);
+  uint64_t sample = 1469598103934665603ull;  // FNV-1a over the sampled values' bits
+  for (size_t k = 0; n && k < 64; ++k) {
+    const double x = flyx::ops::load(v, n == 1 ? 0 : k * (n - 1) / 63);
+    uint64_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    sample = (sample ^ bits) * 1099511628211ull;
+  }
+  const auto key = std::make_tuple(static_cast<const void*>(v->data), v->nbytes, v->dtype, g, sample);
+  std::lock_guard<std::mutex> lock(g_f32_copies_mu);
+  if (const auto it = g_f32_copies.find(key); it != g_f32_copies.end()) return it->second;
   bool exact = true;
   for (size_t i = 0; i < n && exact; ++i) {
     const float f = static_cast<float>(flyx::ops::load(v, i) * g);
@@ -1560,7 +1571,7 @@ bool keeps_f32_copy(const flyx_weight& w) {
     std::memcpy(&word, &f, sizeof(word));
     exact = (word & 0xffffu) == 0;
   }
-  return seen[key] = !exact;
+  return g_f32_copies[key] = !exact;
 }
 
 // The expert gather buffers a session keeps where the split maps experts (alloc_rows: gather_rows, the widest round
@@ -2527,6 +2538,11 @@ void make_dv_tables(flyx_bmodel* m, int i) {
   CK(cudaDeviceSynchronize());  // before any session's stream (non-blocking) reads them
   v.sel_ta = t;
   v.sel_tb = t + n;
+}
+
+void forget_f32_copies() {
+  std::lock_guard<std::mutex> lock(g_f32_copies_mu);
+  g_f32_copies.clear();
 }
 
 }  // namespace flyx::cuda
