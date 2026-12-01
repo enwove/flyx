@@ -278,6 +278,7 @@ if(TARGET flyx-cuda)
 endif()
 flyx_add_unit_test(inkling2_test e2e/inkling2_test.cpp)
 flyx_add_unit_test(strata_copy_bytes_test e2e/strata_copy_bytes_test.cpp)  # strata_copy_bytes_cuda: the GPU's tests
+flyx_add_unit_test(runtime_estimate_test e2e/runtime_estimate_test.cpp)  # runtime_estimate_cuda: the GPU's tests
 add_dependencies(inkling2_test flyx-cpu_ref)
 # Each run writes the models it reads: a directory of its own, so the two can run at once (ctest -j).
 flyx_register_test(inkling2_cpu_ref inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref cpu_ref)
@@ -723,6 +724,15 @@ if(TARGET flyx-cuda)
                      ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
                      ${qwen4exp_assets}/qwen4exp_coder.gguf)
   set_tests_properties(strata_copy_bytes_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
+  # The load estimate's session and prefill buffers (ABI 63) against the opened model's: the tiny Qwen3.5 (gated delta
+  # net layers among attention ones, alone and with its MTP layer), the tiny Llama in NVFP4, Inkling-2 (sliding
+  # windows) and Qwen4Exp (with and without per-layer embeddings).
+  add_dependencies(runtime_estimate_test flyx-cuda)
+  flyx_register_test(runtime_estimate_cuda runtime_estimate_test cuda ${ASSETS}/tiny.flyx ${ASSETS}/tiny.flyx:mtp
+                     ${ASSETS}/tiny_llama_nvfp4.flyx
+                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
+                     ${qwen4exp_assets}/qwen4exp_coder.gguf ${qwen4exp_assets}/qwen4exp_parent.gguf)
+  set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
 
   # Packed block weights against the float64 backend on the same files; the generic regions too.  Programmatic
   # dependent launch (each kernel starts while the one before finishes) on and off: the same tokens.  Whatever the

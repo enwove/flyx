@@ -135,6 +135,11 @@ int g_remap_refusals = 0;
 // Queries (set_expert_residency's -1) that fail with an error: the next this many.
 int g_query_errors = 0;
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
+// The estimate sizes the runtime (ABI 63) as the device here takes it: a session g_session_bytes, a prefill pass
+// g_ws_per_row bytes a row.  False: it leaves them to min_runtime_bytes.
+bool g_est_runtime = false;
+std::vector<int> g_est_ctx;  // with g_est_runtime: the contexts the estimates were asked at
+bool g_est_quiet = false;    // the hooks' own estimate (hook_open's): not recorded
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -192,6 +197,11 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   out->draft_weights_bytes = draft_b;
   out->draft_compact_savings = savings;
   out->min_runtime_bytes = 512ull << 20;
+  if (g_est_runtime) {
+    if (!g_est_quiet) g_est_ctx.push_back(opts ? opts->max_ctx : 0);
+    out->session_bytes = g_session_bytes;
+    out->prefill_row_bytes = g_ws_per_row;
+  }
   out->comfort_margin_bytes = total_vram > 0 ? (1536ull << 20) : 0;
   return 0;
 }
@@ -267,7 +277,9 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   }
   if (g_ws_per_row) {
     flyx_load_estimate est{};
+    g_est_quiet = true;
     hook_estimate_load(desc, opts, g_free_vram, g_total_vram, &est);
+    g_est_quiet = false;
     g_open_weights = est.weights_bytes;
     g_ws_rows = 0;
   }
@@ -563,6 +575,8 @@ void reset_hooks() {
   g_expert_bytes = 64ull << 20;
   g_session_host_bytes = 0;
   g_session_bytes = 0;
+  g_est_runtime = false;
+  g_est_ctx.clear();
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -2837,6 +2851,48 @@ int main(int argc, char** argv) {
             "once (opens " +
                 std::to_string(g_open_calls) + ", " + std::to_string(e.prefill_chunk()) + " rows, " +
                 std::to_string(int(g_used_experts) - 1) + " experts): " + err);
+    }
+    // The same device with the estimate sizing the session and the passes' buffers: the split priced at the least
+    // passes before the first open, which lands at 13 experts and 256-row passes.  Before: the first open at every
+    // expert and 1,024 rows, priced by min_runtime_bytes, then the reload above (two opens).
+    {
+      device(3ull << 20, 128ull << 20, 0);
+      g_model_experts = 16;
+      g_free_vram = g_target_bytes + 16 * g_expert_bytes + (700ull << 20);
+      g_est_runtime = true;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, options(), &err);
+      const auto& adj = e.load_adjustments();
+      const bool cut = std::any_of(adj.begin(), adj.end(), [](const auto& a) { return a.kind == "prefill_chunk"; });
+      check(loaded && g_open_calls == 1 && e.prefill_chunk() == kElasticMinPrefill && int(g_used_experts) - 1 == 13 &&
+                cut,
+            "the estimate's session and pass buffers: the split priced at the least passes, one open (opens " +
+                std::to_string(g_open_calls) + ", " + std::to_string(e.prefill_chunk()) + " rows, " +
+                std::to_string(int(g_used_experts) - 1) + " experts, the passes' cut reported " +
+                std::to_string(int(cut)) + "): " + err);
+    }
+    // --ctx max: the sessions are placed at the model's own context (plan_memory), the open sized at the default one;
+    // the fit's estimates size the session at the model's, as it is placed.  Before: at the default context
+    // (Inkling-2-Mini NVFP4: 8,192 tokens, its 1M then cut to 13,312 and an expert traded for it in a reload).
+    {
+      device(3ull << 20, 128ull << 20, 0);
+      g_model_experts = 16;
+      g_free_vram = g_target_bytes + 16 * g_expert_bytes + (700ull << 20);
+      g_est_runtime = true;
+      EngineOptions eo = options();
+      eo.ctx_given = false;
+      eo.ctx_max = true;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      const int placed = loaded ? e.options().max_ctx : -1;
+      check(loaded && !g_est_ctx.empty() && std::all_of(g_est_ctx.begin(), g_est_ctx.end(), [&](int c) {
+              return c == placed;
+            }),
+            "--ctx max: the fit's estimates at the context the sessions are placed at (" + std::to_string(placed) +
+                " tokens; asked at " + (g_est_ctx.empty() ? std::string("none") : std::to_string(g_est_ctx.front())) +
+                "): " + err);
     }
     // Beside a named drafter (MTP, 300 MiB: its passes kept at 1,024 rows), the calibration's scratch sequence of 1,200
     // MiB (and a session as large) refused at the estimate's 13 experts and again at the least passes: what it lacks

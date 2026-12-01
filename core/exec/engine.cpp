@@ -589,7 +589,11 @@ bool Engine::lower_and_time(std::string* err) {
 int Engine::auto_prefill_chunk() const {
   flyx_memory_info info{};
   if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return 1024;
-  const double free_gb = double(info.free) / 1e9;
+  return auto_prefill_rows(info.free);
+}
+
+int Engine::auto_prefill_rows(uint64_t free_after_weights) {
+  const double free_gb = double(free_after_weights) / 1e9;
   return free_gb >= 16 ? 4096 : free_gb >= 8 ? 2048 : 1024;
 }
 
@@ -1393,10 +1397,17 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
   }
 
+  // The load's estimates, at the context the load places its sessions at (--ctx max: the model's own, which
+  // plan_memory places, where the open is sized at the default context): the session they size is that one's.
+  auto estimate_options = [&] {
+    flyx_open_options oo = make_open_options();
+    oo.max_ctx = joint_ctx;
+    return oo;
+  };
   auto query_estimate = [&](uint64_t free_vram, uint64_t total_vram, flyx_load_estimate* out) -> bool {
     *out = {};
     if (!api_->estimate_load) return false;
-    const flyx_open_options oo = make_open_options();
+    const flyx_open_options oo = estimate_options();
     return api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, out) == 0;
   };
 
@@ -1423,6 +1434,23 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                              asked_drafter != interfaces::DrafterMode::kAuto &&
                              asked_drafter != interfaces::DrafterMode::kAll &&
                              asked_drafter != interfaces::DrafterMode::kNone;
+
+  // What a split's load takes beside its weights, by the load estimate: the session at the context (its buffers follow
+  // the passes' rows) and the shared prefill buffers the backend sizes on the model's shapes
+  // (flyx_load_estimate::session_bytes, ABI 63), at the rows
+  // the fit prices: the caller's passes, the automatic ones a named drafter keeps, else the least (kElasticMinPrefill:
+  // the split is priced at the least passes, which wider ones then widen from by the room left, widen_prefill); where
+  // the backend sizes none, its min_runtime_bytes.
+  auto fit_rows = [&](const flyx_load_estimate& e, uint64_t free) {
+    if (opt_.prefill_chunk > 0) return opt_.prefill_chunk;
+    return drafter_named ? auto_prefill_rows(free - std::min(free, e.weights_bytes)) : kElasticMinPrefill;
+  };
+  auto runtime_at = [](const flyx_load_estimate& e, int rows) -> uint64_t {
+    if (!e.session_bytes) return e.min_runtime_bytes;
+    const int64_t session = int64_t(e.session_bytes) + int64_t(rows - 256) * int64_t(e.session_row_bytes);
+    return uint64_t(std::max<int64_t>(session, 0)) + e.prefill_fixed_bytes +
+           uint64_t(std::max(rows, 0)) * e.prefill_row_bytes;
+  };
 
   // Ordered VRAM degradation ladder (each step preserves identical target output tokens):
   //   1) vision_device: gpu -> disk (frees 100% vision VRAM while keeping multimodal)
@@ -1597,13 +1625,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                       resident_layers < 0 ? current.dense_layers : resident_layers};
     auto estimate_at = [&](const interfaces::Model& model, Caps trial, const flyx_load_estimate& from,
                            uint64_t less) -> std::optional<flyx_load_estimate> {
-      auto opts = make_open_options();
+      auto opts = estimate_options();
       if (trial[0] != before[0]) opts.gpu_experts_plus_one = flyx_encode_cap(trial[0]);
       if (trial[1] != before[1]) opts.gpu_layers_plus_one = flyx_encode_cap(trial[1]);
       flyx_load_estimate est{};
       if (api_->estimate_load(&model.desc(), &opts, free, total, &est) != 0 ||
-          est.weights_bytes >= from.weights_bytes || from.weights_bytes - est.weights_bytes < less ||
-          est.min_runtime_bytes > room || est.weights_bytes > room - est.min_runtime_bytes)
+          est.weights_bytes >= from.weights_bytes || from.weights_bytes - est.weights_bytes < less)
+        return std::nullopt;
+      if (const uint64_t runtime = runtime_at(est, fit_rows(est, free));
+          runtime > room || est.weights_bytes > room - runtime)
         return std::nullopt;
       return est;
     };
@@ -1616,10 +1646,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       base.speculative = false;
       std::string why;
       if (auto plain = interfaces::open_model(file_, base, &why)) {
-        const auto opts = make_open_options();
+        const auto opts = estimate_options();
         flyx_load_estimate whole{};
-        if (api_->estimate_load(&plain->desc(), &opts, free, total, &whole) == 0 &&
-            (whole.min_runtime_bytes > room || whole.weights_bytes > room - whole.min_runtime_bytes)) {
+        const bool known = api_->estimate_load(&plain->desc(), &opts, free, total, &whole) == 0;
+        const uint64_t runtime = runtime_at(whole, fit_rows(whole, free));
+        if (known && (runtime > room || whole.weights_bytes > room - runtime)) {
           plan::ResidencyFitter target_only;
           const auto cap = target_only.fit_weights(
               before, limits, false, [&](Caps trial) { return estimate_at(*plain, trial, whole, 0); }, host_room,
@@ -1761,16 +1792,30 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           flyx_load_estimate est{};
           if (!query_estimate(free_vram, total_vram, &est)) break;
           uint64_t room = free_vram - std::min(reserve, free_vram);
-          if (est.min_runtime_bytes > room || est.weights_bytes > room - est.min_runtime_bytes) {
+          const uint64_t runtime = runtime_at(est, fit_rows(est, free_vram));
+          if (runtime > room || est.weights_bytes > room - runtime) {
             if (!step_down(/*comfort_only=*/false, &est, free_vram, total_vram) &&
                 !fit_weights(est, free_vram, total_vram, false, 0))
               break;
             continue;
           }
-          room -= est.min_runtime_bytes + est.weights_bytes;
+          room -= runtime + est.weights_bytes;
           if (req_dw == interfaces::DraftWeightsMode::kAuto && cur_dw == interfaces::DraftWeightsMode::kAuto &&
               meaningful_draft_savings(est) && est.comfort_margin_bytes > room) {
             if (step_down(/*comfort_only=*/true, &est, free_vram, total_vram)) continue;
+          }
+          // The split stands at the least passes; where the automatic passes do not fit beside it and a session, the
+          // first open lowers the least (the ladder's cut, made here rather than by a reload a width), and the room
+          // the session's placement leaves widens them back as priced (widen_prefill).
+          const int least = fit_rows(est, free_vram), wide = auto_prefill_rows(free_vram - std::min(free_vram,
+                                                                                                    est.weights_bytes));
+          if (est.session_bytes && !opt_.prefill_chunk && !drafter_named && least < wide && !prefill_cap_ &&
+              runtime_at(est, wide) - runtime > room) {
+            prefill_cap_ = least;
+            passes_before_cut = wide;
+            upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(least),
+                       "Prefill passes of " + std::to_string(least) + " rows instead of " + std::to_string(wide) +
+                           " (a slower prompt)");
           }
           break;
         }

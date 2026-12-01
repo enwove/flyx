@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 62u
+#define FLYX_BACKEND_ABI_VERSION 63u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1108,6 +1108,14 @@ typedef struct {
   /* ABI 62: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
    * split (CUDA without mapped expert pages); zero where every split gives the same tokens. */
   int32_t cpu_experts;
+  /* ABI 63: what the open takes beside the weights, sized by the backend's own session code on the description's
+   * shapes: session_bytes, a session's device bytes at opts->max_ctx with its K/V and low-bit copies in host memory
+   * (read through the open's switch where lock_auto_from, else every position exactly) beside prefill passes of 256
+   * rows: its fixed state (a gated delta net's states and their round slots, rings, stagings) and round buffers;
+   * session_row_bytes, its growth for each row passes take past 256 (its window rings and stagings hold a pass's rows);
+   * and the prefill buffers sessions share for passes of R rows, prefill_fixed_bytes + R * prefill_row_bytes.  Zero
+   * where not sized (min_runtime_bytes, a coarser figure the AUTO switch's rule keeps reading, stands in). */
+  uint64_t session_bytes, session_row_bytes, prefill_fixed_bytes, prefill_row_bytes;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the

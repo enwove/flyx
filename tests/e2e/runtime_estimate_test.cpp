@@ -1,0 +1,139 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The load estimate's runtime (ABI 63: flyx_load_estimate::session_bytes, session_row_bytes, prefill_fixed_bytes,
+// prefill_row_bytes), which the CUDA backend sizes on a model of the description's shapes before any weight is read,
+// against what the opened model takes once a prefill plan of R rows is lowered, at the rows the estimate's lines were
+// drawn through (256, 1,024) and between them (512): the workspace it holds, and seq_size of a session at the context
+// with its K/V and copies in host memory (read exactly, or through the open's AUTO switch where the open locks one),
+// whose window rings and stagings hold a pass's rows.  Only prefill plans are lowered: a session's round graphs are
+// sized by the round plans lowered, which the estimate cannot see (elastic loading measures them after the open).  A
+// second implementation of the session's sizing drifts from the session code where they part; this test fails where
+// they part by more than kSlack.
+//   runtime_estimate_test BACKEND MODEL[:DRAFTER]...
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/exec/engine.h"
+#include "core/interfaces/model.h"
+#include "core/modelfile/modelfile.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using flyx::test::check;
+
+namespace {
+
+// Both sizings lay their buffers out alike; the slack covers a VMM granule of rounding in either.
+constexpr int64_t kSlack = 2ll << 20;
+
+int64_t abs64(int64_t v) { return v < 0 ? -v : v; }
+
+std::string mib(int64_t bytes) {
+  char s[32];
+  std::snprintf(s, sizeof(s), "%.3f MiB", double(bytes) / 1048576.0);
+  return s;
+}
+
+// The workspace the model holds once a prefill plan of `rows` rows is lowered (its buffers only grow).
+int64_t prefill_workspace(const flyx_backend_api* api, flyx_bmodel* bm, int rows, const std::string& at) {
+  flyx_node node{FLYX_NODE_COMMIT, 0, 0};
+  flyx_program prog{FLYX_PHASE_PREFILL, 0, rows, 1, &node};
+  flyx_plan* plan = nullptr;
+  if (api->lower(bm, &prog, &plan) != 0) {
+    check(false, at + ": lowering a prefill plan of " + std::to_string(rows) + " rows: " + api->last_error());
+    return -1;
+  }
+  api->plan_free(plan);
+  flyx_memory_info mi{};
+  check(api->memory(bm, &mi) == 0, at + ": memory");
+  return int64_t(mi.workspace);
+}
+
+void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const std::string& name, int ctx, bool fp8,
+              int lock, bool* windowed) {
+  flyx_open_options oo{};
+  oo.max_ctx = ctx;
+  oo.kv_fp8 = fp8;
+  oo.lock_auto_from = lock > 0;
+  oo.auto_from = lock;
+  oo.options = "";
+  const std::string at = name + " (context " + std::to_string(ctx) + (fp8 ? ", fp8 K/V" : ", bf16 K/V") +
+                         (lock > 0 ? ", the open's switch at " + std::to_string(lock) : ", read exactly") + ")";
+  flyx_load_estimate est{};
+  const bool estimated = api->estimate_load(&desc, &oo, 0, 0, &est) == 0;
+  check(estimated && est.session_bytes > 0 && est.prefill_row_bytes > 0,
+        at + ": the estimate sizes the session and the prefill buffers (session " + mib(int64_t(est.session_bytes)) +
+            ", prefill " + mib(int64_t(est.prefill_fixed_bytes)) + " + " + std::to_string(est.prefill_row_bytes) +
+            " bytes a row)");
+  if (!estimated || !est.session_bytes) return;
+  if (est.window_kv_bytes_per_position) *windowed = true;
+
+  flyx_bmodel* bm = nullptr;
+  if (api->open(&desc, &oo, &bm) != 0) return check(false, at + ": open: " + api->last_error());
+  const flyx_seq_layout least{ctx, 0, lock > 0 ? FLYX_KV_AUTO : FLYX_KV_READ_ALL, 0, INT32_MAX, FLYX_STRATA_INHERIT};
+  for (int rows : {256, 512, 1024}) {
+    const std::string passes = at + ", passes of " + std::to_string(rows) + " rows";
+    const int64_t took = prefill_workspace(api, bm, rows, at);
+    if (took < 0) break;
+    const int64_t want = int64_t(est.prefill_fixed_bytes + uint64_t(rows) * est.prefill_row_bytes);
+    check(abs64(took - want) <= kSlack, passes + ": the prefill buffers estimated " + mib(want) + ", the workspace " +
+                                            mib(took) + " (" + mib(want - took) + ")");
+    flyx_seq_size size{};
+    if (api->seq_size(bm, &least, &size) != 0) {
+      check(false, passes + ": seq_size: " + api->last_error());
+      break;
+    }
+    const int64_t session = int64_t(est.session_bytes) + int64_t(rows - 256) * int64_t(est.session_row_bytes);
+    check(abs64(session - int64_t(size.device)) <= kSlack,
+          passes + ": the session estimated " + mib(session) + ", the open's " + mib(int64_t(size.device)) + " (" +
+              mib(session - int64_t(size.device)) + ")");
+  }
+  api->close(bm);
+}
+
+void one_model(const flyx_backend_api* api, const flyx_device_info& info, const std::string& arg, bool* windowed) {
+  const size_t colon = arg.rfind(':');
+  const bool drafted = colon != std::string::npos && colon > 1;  // not a Windows drive's colon
+  const std::string path = drafted ? arg.substr(0, colon) : arg, drafter = drafted ? arg.substr(colon + 1) : "none";
+  ModelFile file;
+  std::string err;
+  if (!file.open(path, &err)) return check(false, path + ": " + err);
+  interfaces::ModelOptions mo;
+  mo.drafter = drafter;
+  mo.speculative = drafter != "none";
+  mo.vision = false;
+  mo.fp4_inputs = info.fp4_inputs != 0;
+  const auto model = interfaces::open_model(file, mo, &err);
+  if (!model) return check(false, path + ": " + err);
+  const std::string name = path.substr(path.find_last_of("/\\") + 1) + (drafted ? " with " + drafter : "");
+  for (int ctx : {4096, 65536})
+    for (bool fp8 : {true, false}) one_case(api, model->desc(), name, ctx, fp8, 0, windowed);
+  one_case(api, model->desc(), name, 65536, true, 8192, windowed);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  flyx::test::print_passes = true;
+  if (argc < 3) {
+    std::fprintf(stderr, "usage: runtime_estimate_test BACKEND MODEL[:DRAFTER]...\n");
+    return 2;
+  }
+  EngineOptions eo;
+  eo.backend = argv[1];
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* api = nullptr;
+  flyx_device_info info{};
+  std::string err;
+  if (!open_backend(eo, &lib, &api, &info, &err)) {
+    std::fprintf(stderr, "cannot open the %s backend: %s\n", argv[1], err.c_str());
+    return 1;
+  }
+  bool windowed = false;
+  for (int i = 2; i < argc; ++i) one_model(api, info, argv[i], &windowed);
+  check(windowed, "a model with sliding-window caches among them");
+  return flyx::test::finish("runtime_estimate_test");
+}
