@@ -1608,10 +1608,12 @@ void test_pageable_kv_ops() {
   // ends inside a window: the split before it reads the state the launch before left while the one after it leaves
   // its own, two blocks of one launch; and windows of 384 keys at 1100, which hold a whole split between those two.
   struct WindowCase {
-    int ctx, win_len;
+    int ctx, win_len, hd, nh, nkv;
   };
-  for (const WindowCase wc : {WindowCase{400, 64}, WindowCase{280, 64}, WindowCase{1100, 64}, WindowCase{1100, 384}}) {
-    const int hd = 128, nh = 8, nkv = 2, rows = 9, ctx = wc.ctx, cap = ctx + rows + 16, splits = 8;
+  for (const WindowCase wc : {WindowCase{400, 64, 128, 8, 2}, WindowCase{280, 64, 128, 8, 2},
+                              WindowCase{1100, 64, 128, 8, 2}, WindowCase{1100, 384, 128, 8, 2},
+                              WindowCase{280, 64, 256, 24, 2}}) {
+    const int hd = wc.hd, nh = wc.nh, nkv = wc.nkv, rows = 9, ctx = wc.ctx, cap = ctx + rows + 16, splits = 8;
     const int from = 64, win_len = wc.win_len, end = ctx + rows;
     const float scale = float(1.0 / std::sqrt(hd));
     const Vec q = randv(size_t(rows) * nh * hd), gate = randv(size_t(rows) * nh * hd);

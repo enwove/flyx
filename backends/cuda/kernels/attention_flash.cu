@@ -626,10 +626,11 @@ void launch_flash(const float* q, KvRef kv, int nh, int nkv, int rows, float sca
   (void)attr;
   if constexpr (HD == 256 || HD == 128) {
     // The query heads of a KV head together: Qwen3.5's 16 over 4 and Qwen3's 32 over 8 (G 4), Qwen3's 64 over 8
-    // (G 8: two blocks of 4), the 27B's 24 over 4 (G 6: two blocks of 3, two blocks an SM; 21K tokens of its shape
-    // took 49.3 ms a layer against 51.9 with one block of 6 and 54.8 with a block a head: cuda_bench flash 24 4).
+    // (G 8: two blocks of 4), Qwen3.8-Flash-Next's 24 over 2 (G 12: three blocks of 4), the 27B's 24 over 4 (G 6:
+    // two blocks of 3, two blocks an SM; 21K tokens of its shape took 49.3 ms a layer against 51.9 with one block of
+    // 6 and 54.8 with a block a head: cuda_bench flash 24 4).
     // FP8 caches too (k_flash_prefill read and converted a tile once for every query head).
-    if (nh == 4 * nkv || nh == 8 * nkv) {
+    if (nh == 4 * nkv || nh == 8 * nkv || nh == 12 * nkv) {
       launch_flash_gqa<HD, 4, FP8>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, st, win);
       return;
     }

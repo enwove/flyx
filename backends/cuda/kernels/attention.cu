@@ -429,7 +429,8 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
   __shared__ __align__(16) float Qs[QN][HD];
   __shared__ float s_m[4][QN], s_l[4][QN];
   __shared__ float s_acc[4][QN][HD];
-  const int kvh = blockIdx.y, split = blockIdx.z, splits = gridDim.z, r0 = blockIdx.x * RT;
+  const int qblk = blockIdx.y, qh0 = qblk * G, kvh = qh0 / (nh / nkv);
+  const int split = blockIdx.z, splits = gridDim.z, r0 = blockIdx.x * RT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int canvas_from = CANVAS ? P->start + 1 : 0;  // the first key in the canvas's slots
   const int base = (CANVAS ? canvas_from : P->position) + pos_add;
@@ -465,7 +466,7 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
         if (sw.first) {
           for (int idx = threadIdx.x; idx < QN * (HD + 2); idx += blockDim.x) {
             const int qi = idx / (HD + 2), e = idx - qi * (HD + 2);
-            part[((size_t(r0) * nh + kvh * G + qi) * slots + split) * (HD + 2) + e] = e == 0 ? -INFINITY : 0.f;
+            part[((size_t(r0) * nh + qh0 + qi) * slots + split) * (HD + 2) + e] = e == 0 ? -INFINITY : 0.f;
           }
         }
         return;
@@ -481,7 +482,7 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
     for (int idx = threadIdx.x; idx < QN * (HD + 2); idx += blockDim.x) {
       const int qi = idx / (HD + 2), e = idx - qi * (HD + 2), i = qi / G, g = qi - i * G;
       if (!own[i]) continue;
-      part[((size_t(r0 + i) * nh + kvh * G + g) * slots + split) * (HD + 2) + e] = e == 0 ? -INFINITY : 0.f;
+      part[((size_t(r0 + i) * nh + qh0 + g) * slots + split) * (HD + 2) + e] = e == 0 ? -INFINITY : 0.f;
     }
     return;
   }
@@ -492,7 +493,7 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
     for (int u = 0; u < PER; ++u) {
       const int idx = int(threadIdx.x) + 128 * u, qi = 4 * idx / HD, d = 4 * idx - qi * HD, i = qi / G, g = qi - i * G;
       qv[u] = idx < Q4 && i < nrows
-                  ? *reinterpret_cast<const float4*>(q + (size_t(r0 + i) * nh + kvh * G + g) * HD + d)
+                  ? *reinterpret_cast<const float4*>(q + (size_t(r0 + i) * nh + qh0 + g) * HD + d)
                   : make_float4(0.f, 0.f, 0.f, 0.f);
     }
 #pragma unroll
@@ -518,7 +519,7 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
     if (sw.state && orig_ks < sw.k_lo) {
 #pragma unroll
       for (int qi = 0; qi < QN; ++qi) {
-        const float* wp = sw.carry + (size_t(r0) * nh + kvh * G + qi) * kSplitStateFloats(HD) + warp * (HD + 40);
+        const float* wp = sw.carry + (size_t(r0) * nh + qh0 + qi) * kSplitStateFloats(HD) + warp * (HD + 40);
         m[qi] = wp[0];
         lp[qi] = wp[1 + lane];
 #pragma unroll
@@ -683,7 +684,7 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
     if (sw.state && orig_ke > sw.k_hi) {
 #pragma unroll
       for (int qi = 0; qi < QN; ++qi) {
-        float* wp = sw.state + (size_t(r0) * nh + kvh * G + qi) * kSplitStateFloats(HD) + warp * (HD + 40);
+        float* wp = sw.state + (size_t(r0) * nh + qh0 + qi) * kSplitStateFloats(HD) + warp * (HD + 40);
         if (lane == 0) wp[0] = m[qi];
         wp[1 + lane] = lp[qi];
 #pragma unroll
@@ -736,7 +737,7 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
         const float f = s_f[w][qi];
         A += s_acc[w][qi][d] * f;
       }
-    float* pr = part + ((size_t(r0 + i) * nh + kvh * G + g) * slots + split) * (HD + 2);
+    float* pr = part + ((size_t(r0 + i) * nh + qh0 + g) * slots + split) * (HD + 2);
     if (d == 0) {
       pr[0] = M;
       pr[1] = s_L[qi];
@@ -1003,24 +1004,26 @@ void launch_gqa(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal
   // floats a query and dim); else one (the 27B's 6 query heads of 256 dims a KV head), and one for a tree (rows of
   // other branches read other keys of the round), a canvas, or a split window.  A row's result does not depend on RT.
   constexpr bool kTwoRows = size_t(5) * 2 * G * HD * sizeof(float) <= 48 * 1024;
+  const int qblks = nh / G;
   if (canvas.s0 >= 0) {
-    k_attention_gqa<HD, G, 1, FP8, true><<<dim3(rows, nkv, std::min(splits, kAttnCoresSplits)), 128, 0, st>>>(
+    k_attention_gqa<HD, G, 1, FP8, true><<<dim3(rows, qblks, std::min(splits, kAttnCoresSplits)), 128, 0, st>>>(
         q, kv, nh, nkv, rows, causal, extra, scale, P, partial, pos_add, below, splits, nullptr, canvas.s0);
   } else if (tree || sw.state || rows == 1 || !kTwoRows) {
-    k_attention_gqa<HD, G, 1, FP8><<<dim3(rows, nkv, std::min(splits, kAttnCoresSplits)), 128, 0, st>>>(
+    k_attention_gqa<HD, G, 1, FP8><<<dim3(rows, qblks, std::min(splits, kAttnCoresSplits)), 128, 0, st>>>(
         q, kv, nh, nkv, rows, causal, extra, scale, P, partial, pos_add, below, splits, tree, -1, sw);
   } else if constexpr (kTwoRows) {
-    k_attention_gqa<HD, G, 2, FP8><<<dim3(ceil_div(rows, 2), nkv, std::min(splits, kAttnCoresSplits)), 128, 0, st>>>(
+    k_attention_gqa<HD, G, 2, FP8><<<dim3(ceil_div(rows, 2), qblks, std::min(splits, kAttnCoresSplits)), 128, 0, st>>>(
         q, kv, nh, nkv, rows, causal, extra, scale, P, partial, pos_add, below, splits, nullptr, -1);
   }
 }
 
 namespace {
 // The query heads a KV head has that the grouped kernel is compiled for: 1, 2 and 4 at every head dim; 6 (Qwen3.5's
-// 27B: 24 over 4) and 8 (Qwen3's 32B: 64 over 8) at the head dims of real models.
+// 27B: 24 over 4), 8 (Qwen3's 32B: 64 over 8) and 12 (Qwen3.8-Flash-Next: 24 over 2, two blocks of 6) at the head
+// dims of real models.
 bool gqa_compiled(int hd, int g) {
   if (g == 1 || g == 2 || g == 4) return attention_head_dim(hd);
-  return (g == 6 || g == 8) && (hd == 128 || hd == 256);
+  return (g == 6 || g == 8 || g == 12) && (hd == 128 || hd == 256);
 }
 }  // namespace
 
@@ -1037,21 +1040,23 @@ bool attention_gqa(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, 
                    const SplitWindow& sw) {
   if (!kv_fp8_supported(opt, nh, nkv, hd)) return false;  // the shapes this kernel takes, FP8 or not
   const int g = nh / nkv;
-#define FLYX_GQA(HD_, G_)                                                                                     \
-  if (hd == HD_ && g == G_) {                                                                                 \
-    if (kv.fp8())                                                                                             \
-      launch_gqa<HD_, G_, true>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, st, pos_add,  \
-                                below, tree, canvas, sw);                                                     \
-    else                                                                                                      \
-      launch_gqa<HD_, G_, false>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, st, pos_add, \
-                                 below, tree, canvas, sw);                                                    \
-    return true;                                                                                              \
+#define FLYX_GQA_AS(HD_, G_, BG_)                                                                              \
+  if (hd == HD_ && g == G_) {                                                                                  \
+    if (kv.fp8())                                                                                              \
+      launch_gqa<HD_, BG_, true>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, st, pos_add,  \
+                                 below, tree, canvas, sw);                                                     \
+    else                                                                                                       \
+      launch_gqa<HD_, BG_, false>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, st, pos_add, \
+                                  below, tree, canvas, sw);                                                    \
+    return true;                                                                                               \
   }
+#define FLYX_GQA(HD_, G_) FLYX_GQA_AS(HD_, G_, G_)
   FLYX_GQA(32, 1) FLYX_GQA(32, 2) FLYX_GQA(32, 4)
   FLYX_GQA(64, 1) FLYX_GQA(64, 2) FLYX_GQA(64, 4)
-  FLYX_GQA(128, 1) FLYX_GQA(128, 2) FLYX_GQA(128, 4) FLYX_GQA(128, 6) FLYX_GQA(128, 8)
-  FLYX_GQA(256, 1) FLYX_GQA(256, 2) FLYX_GQA(256, 4) FLYX_GQA(256, 6) FLYX_GQA(256, 8)
+  FLYX_GQA(128, 1) FLYX_GQA(128, 2) FLYX_GQA(128, 4) FLYX_GQA(128, 6) FLYX_GQA(128, 8) FLYX_GQA_AS(128, 12, 6)
+  FLYX_GQA(256, 1) FLYX_GQA(256, 2) FLYX_GQA(256, 4) FLYX_GQA(256, 6) FLYX_GQA(256, 8) FLYX_GQA_AS(256, 12, 6)
 #undef FLYX_GQA
+#undef FLYX_GQA_AS
   return false;
 }
 }  // namespace
