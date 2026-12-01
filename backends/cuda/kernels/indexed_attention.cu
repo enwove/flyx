@@ -232,8 +232,8 @@ constexpr int kAttendWarps = 16, kAttendBatch = 4;
 // positions in turn, four at a time (warp w positions 4w.., 4w + 64.., ...), each its own running softmax, which the
 // block then adds up in warp order: a row's output depends on its own positions alone.  A lane holds HD / 32
 // adjacent values of the head.  Where a position is (map: group_to_slot, null for none): a selected group's position
-// before P->position at map[g] + pos % group where map[g] >= 0, in host memory (`far`: K/V and FP8 scales as kv's,
-// position by position) at -2 - map[g] + pos % group where map[g] <= -2; every other at kv.slot_of(tree_slot(pos)).
+// before P->position at map[g] + pos % group where map[g] >= 0, in `far` (cells as kv's: a tile's groups past its
+// cache's slots) at -2 - map[g] + pos % group where map[g] <= -2; every other at kv.slot_of(tree_slot(pos)).
 template <int HD>
 __global__ void __launch_bounds__(kAttendWarps * 32)
     selected_attention(SparseIndex ix, const int* selected, const float* q, KvRef kv, int nh, int nkv,
@@ -350,10 +350,8 @@ void indexed_attention(SparseIndex ix, float* proj, float* keys, float* scores, 
     select_groups<<<n, kSelectThreads, 0, st>>>(ix, scores, stride, selected, first, p, tree);
     if (cache) qsa_prepare(*cache, selected, first, n, rows, kv, p, tree, st);
     auto attend = [&](auto kernel) {
-      KvRef far{};
-      if (cache) far.k = cache->host_k, far.v = cache->host_v, far.ks = cache->host_ks, far.vs = cache->host_vs;
       kernel<<<dim3(nh, n), kAttendWarps * 32, 0, st>>>(ix, selected, q, kv, nh, nkv, gate, ld, out, first, p, tree,
-                                                         cache ? cache->map : nullptr, far);
+                                                         cache ? cache->map : nullptr, cache ? cache->spill : KvRef{});
     };
     if (hd == 32) attend(selected_attention<32>);
     else if (hd == 64) attend(selected_attention<64>);

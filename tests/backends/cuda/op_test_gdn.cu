@@ -198,7 +198,7 @@ void test_sparse_index_wide(bool fp8, bool rotary) {
 // window a group) bit for bit as with every position in place, the same groups kept, the groups the cache found and
 // fetched counted; and qsa_flush copying a pass's rows from the ring to host memory.  Binary16 or FP8.  `overflow`:
 // steps of a whole tile's rows (8) and as many slots as a row keeps, so that most tiles' groups outnumber the slots
-// and the rest are read in host memory, the same bits.
+// and the rest come into the spill cells, the same bits.
 void test_qsa_cache(bool fp8, bool overflow) {
   constexpr int D = 128, G = 4, Q = 4, keep = 16, nh = 4, nkv = 2, hd = 256, steps = 24, base0 = 3000;
   const int R = overflow ? kIndexTile : 3;
@@ -261,6 +261,10 @@ void test_qsa_cache(bool fp8, bool overflow) {
   c.misses = dev<int>(size_t(kIndexTile) * keep);
   c.placed = dev<int>(size_t(kIndexTile) * keep);
   c.ctl = dev<QsaCtl>(1);
+  const size_t spill = size_t(kIndexTile) * keep * G;
+  c.spill.k = dev<uint8_t>(spill * row);
+  c.spill.v = dev<uint8_t>(spill * row);
+  if (fp8) c.spill.ks = dev<float>(spill * nkv), c.spill.vs = dev<float>(spill * nkv);
   qsa_init(c, groups + 1, 0);
   // Position p's bytes to its cell (as a pass writes it).
   auto place = [&](int p) {
@@ -328,7 +332,7 @@ void test_qsa_cache(bool fp8, bool overflow) {
   flushed = flushed && ctl.host_hi == at + R;
   const std::string f = std::string(fp8 ? "FP8" : "binary16") + (overflow ? ", tiles past the slots" : "");
   std::printf("  %-4s qsa cache, %s: the whole cache's outputs bit for bit (%llu groups found, %llu missed, %llu of "
-              "them read in host memory)\n",
+              "them into spill)\n",
               same && same_groups ? "ok" : "FAIL", f.c_str(), (unsigned long long)ctl.hits,
               (unsigned long long)ctl.missed, (unsigned long long)ctl.overflow);
   std::printf("  %-4s qsa cache, %s: slots given back, counted\n", counted ? "ok" : "FAIL", f.c_str());

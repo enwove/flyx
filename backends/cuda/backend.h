@@ -1305,6 +1305,7 @@ struct flyx_seq {
   std::deque<flyx::cuda::PageGatherCtx> page_ctxs;  // stable pointers captured by cudaLaunchHostFunc graph nodes
   std::vector<int> page_layers;                     // kv[] indices backed by pageable host RAM
   std::vector<int> qsa_layers;                      // kv[] indices of QSA layers whose K/V is in host memory (KvBuf::qsa)
+  flyx::cuda::KvRef qsa_spill;                      // their tiles' groups past the slots (QsaCache::spill), shared
   // QSA layers' K/V in host memory (qsa_cache.cu): `committed` the position whose earlier positions are final, `pos`
   // the position the sequence goes on from (a rewind, a restore, a snapshot loaded): what host memory lacks of them
   // copied there, the cached groups from the earlier of the two on forgotten, the ring's window and the positions below

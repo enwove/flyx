@@ -4,8 +4,8 @@
 // are final.  A tile's selected groups that are neither below sink nor in the ring's window come from host memory into
 // slots of the cache before its attention reads them: a slot this tile reads stays, the others go round a hand (and,
 // with `protect`, a slot read in the last `protect` tiles is passed over once round).  A group no slot is left for
-// (a tile's groups outnumbering the slots) is read where it is, in host memory (map: -2 - its first position), until
-// the next tile.  Which slot holds a group, or none, changes no value: the attention reads the same bytes.
+// (a tile's groups outnumbering the slots) comes into the session's spill cells for this tile alone (map: -2 - its
+// first cell there).  Which cells hold a group changes no value: the attention reads the same bytes.
 #include <climits>
 
 #include "backends/cuda/kernels/common/device.cuh"
@@ -121,7 +121,7 @@ __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach
 
 // A thread a missed group: the next slot round the hand that this tile does not read (nor, with protect, one read in
 // the last protect tiles, the first time round); none after the hand has gone round twice (this tile reads them all):
-// read in host memory.
+// the next place in spill (as many as a tile's rows keep: always one).
 __global__ void k_qsa_place(QsaCache c) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= c.ctl->n_miss) return;
@@ -140,8 +140,9 @@ __global__ void k_qsa_place(QsaCache c) {
     c.map[g] = c.sink + h * c.group;
     return;
   }
-  c.placed[i] = -1;
-  c.map[g] = -2 - g * c.group;
+  const int at = atomicAdd(&c.ctl->n_spill, 1);
+  c.placed[i] = -2 - at;
+  c.map[g] = -2 - at * c.group;
   atomicAdd(&c.ctl->overflow, 1ull);
   if (round) atomicAdd(&c.ctl->round_overflow, 1ull);
 }
@@ -150,31 +151,33 @@ __global__ void k_qsa_fetch(QsaCache c, KvRef kv) {
   const int n = c.ctl->n_miss, words = c.row / 16, per = c.group * words;
   const size_t stride = size_t(gridDim.x) * blockDim.x;
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < size_t(n) * per; i += stride) {
-    const int m = int(i / per), rest = int(i % per), j = rest / words, w = rest % words;
-    if (c.placed[m] < 0) continue;  // read in host memory
-    const size_t pos = size_t(c.misses[m]) * c.group + j, cell = size_t(c.sink) + size_t(c.placed[m]) * c.group + j;
-    static_cast<uint4*>(kv.k)[cell * words + w] = static_cast<const uint4*>(c.host_k)[pos * words + w];
-    static_cast<uint4*>(kv.v)[cell * words + w] = static_cast<const uint4*>(c.host_v)[pos * words + w];
+    const int m = int(i / per), rest = int(i % per), j = rest / words, w = rest % words, at = c.placed[m];
+    const KvRef& to = at >= 0 ? kv : c.spill;
+    const size_t pos = size_t(c.misses[m]) * c.group + j;
+    const size_t cell = (at >= 0 ? size_t(c.sink) + size_t(at) * c.group : size_t(-2 - at) * c.group) + j;
+    static_cast<uint4*>(to.k)[cell * words + w] = static_cast<const uint4*>(c.host_k)[pos * words + w];
+    static_cast<uint4*>(to.v)[cell * words + w] = static_cast<const uint4*>(c.host_v)[pos * words + w];
   }
   if (!c.host_ks) return;
   const int sper = c.group * c.nkv;
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < size_t(n) * sper; i += stride) {
-    const int m = int(i / sper), rest = int(i % sper);
-    if (c.placed[m] < 0) continue;
+    const int m = int(i / sper), rest = int(i % sper), at = c.placed[m];
+    const KvRef& to = at >= 0 ? kv : c.spill;
     const size_t pos = size_t(c.misses[m]) * c.group * c.nkv + rest;
-    const size_t cell = (size_t(c.sink) + size_t(c.placed[m]) * c.group) * c.nkv + rest;
-    kv.ks[cell] = c.host_ks[pos];
-    kv.vs[cell] = c.host_vs[pos];
+    const size_t cell = (at >= 0 ? size_t(c.sink) + size_t(at) * c.group : size_t(-2 - at) * c.group) * c.nkv + rest;
+    to.ks[cell] = c.host_ks[pos];
+    to.vs[cell] = c.host_vs[pos];
   }
 }
 
-// Before a tile: the last tile's groups read in host memory forgotten, its misses cleared, the next tile's number.
+// Before a tile: the last tile's groups in spill forgotten, its misses cleared, the next tile's number.
 __global__ void k_qsa_begin(QsaCache c) {
   const int n = c.ctl->n_miss;
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
     if (c.placed[i] < 0) c.map[c.misses[i]] = -1;
   if (last_block(c) && threadIdx.x == 0) {
     c.ctl->n_miss = 0;
+    c.ctl->n_spill = 0;
     ++c.ctl->now;
     c.ctl->done = 0;
   }

@@ -1433,9 +1433,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       // The ring: the most rows a pass writes and two groups (the one before the pass's first position, and one
       // the rows of a round before it may have reached past it); in a round it holds the positions before the round
       // that a prompt pass's rows would take.  The slots: the cells the layout gives the device past sink and the
-      // ring (the fits size them as positions on the device), never fewer than a row keeps (a tile reads more where
-      // its rows' groups outnumber the slots: in host memory), nor more than the context's groups; qsa_slots=N
-      // instead (ablation).
+      // ring (the fits size them as positions on the device), never fewer than a row keeps (a tile's groups past
+      // them come into the session's spill cells), nor more than the context's groups; qsa_slots=N instead
+      // (ablation).
       const int rows = std::max({s->rows_cap, m->wide_rows, FLYX_MAX_ROWS, m->eagle4_block >= 0 ? kEagleSlots : 0});
       c.tail = (rows + 3 * qs.group - 1) / qs.group * qs.group;
       c.wide_rows = std::max(m->wide_rows, FLYX_MAX_ROWS);
@@ -1557,6 +1557,17 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.misses = s->alloc<int>(size_t(kIndexTile) * c.keep);
       c.placed = s->alloc<int>(size_t(kIndexTile) * c.keep);
       c.ctl = s->alloc<QsaCtl>(1);
+      // The session's spill cells, which every QSA layer's tiles take in turn: a tile's groups, its rows' keep.
+      const size_t spill_cells = size_t(kIndexTile) * m->need.index_keep * c.group;
+      if (!s->qsa_spill.k) {
+        s->qsa_spill.k = s->alloc<uint8_t>(spill_cells * c.row);
+        s->qsa_spill.v = s->alloc<uint8_t>(spill_cells * c.row);
+        if (k.fp8) {
+          s->qsa_spill.ks = s->alloc<float>(spill_cells * k.nkv);
+          s->qsa_spill.vs = s->alloc<float>(spill_cells * k.nkv);
+        }
+      }
+      c.spill = s->qsa_spill;
       if (m->opt.qsa_trace > 0) {
         c.trace_cap = m->opt.qsa_trace;
         c.trace = s->alloc<int>(size_t(c.trace_cap) * (c.keep + 1));
@@ -2135,9 +2146,8 @@ void seq_free(flyx_seq* s) {
       const double group_mib = double(c.group) * c.row * 2 / 1048576.0;  // a group's K and V
       if (s->m->opt.qsa_stats)
         std::fprintf(stderr, "flyx-cuda: qsa cache kv %d: %d slots of %d, window %d (a round), tail %d; %d tiles: %llu "
-                             "groups found, %llu missed (%llu of them read in host memory; %.1f MiB), %llu positions "
-                             "to host memory (%.1f MiB); rounds: %llu tiles, %llu missed (%llu in host memory), %.3f "
-                             "MiB a round\n",
+                             "groups found, %llu missed (%llu of them into spill; %.1f MiB), %llu positions to host "
+                             "memory (%.1f MiB); rounds: %llu tiles, %llu missed (%llu into spill), %.3f MiB a round\n",
                      idx, c.slots, c.group, c.ring_window(1), c.tail, ctl.now, ctl.hits, ctl.missed, ctl.overflow,
                      double(ctl.missed) * group_mib, ctl.flushed, double(ctl.flushed) * c.row * 2 / 1048576.0,
                      ctl.round_tiles, ctl.round_missed, ctl.round_overflow,

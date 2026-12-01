@@ -1068,8 +1068,9 @@ struct SparseIndex {
 // on the device the KvRef the layer writes and its attention reads: positions [0, sink) whole, then `slots` slots of a
 // group's positions each, then a ring of `tail` cells (KvRef::slot_of: ring = sink + slots * group + tail, ring_pad
 // = slots * group).  map (group_to_slot, [cap / group + 1]): the cell of group g's first position where g is cached
-// or below sink, -2 - its first position where the tile reads it in host memory (no slot left), else -1; owner and
-// stamp a slot's group (-1: none) and the tile that last read it.  The ring holds a
+// or below sink, -2 - its first cell in `spill` where the tile reads it there (no slot left: spill, the session's,
+// holds a tile's groups past the slots, kIndexTile * keep at most), else -1; owner and stamp a slot's group (-1:
+// none) and the tile that last read it.  The ring holds a
 // pass's rows, what qsa_flush has not yet copied to host memory, and before P->position as many positions as the rows
 // of this pass and of a round before it (wide_rows) leave of its tail, less a group: a selected group from there on is
 // read in the ring (`window`, when set, at most that many: an ablation).  trace (qsa_trace, null: none): per tile its
@@ -1077,7 +1078,8 @@ struct SparseIndex {
 struct QsaCtl {
   int hand, now, host_hi, n_miss, done;  // now: the tiles prepared
   int round;                             // the tile is a round's (a pass of at most wide_rows rows)
-  // Groups found and missed (fetched, or read in host memory: overflow); positions copied to host memory; of those,
+  int n_spill;                           // the tile's groups in spill
+  // Groups found and missed (fetched into slots, or into spill: overflow); positions copied to host memory; of those,
   // the rounds' tiles and what they missed.
   unsigned long long hits, missed, overflow, flushed;
   unsigned long long round_tiles, round_missed, round_overflow;
@@ -1087,7 +1089,8 @@ struct QsaCache {
   float *host_ks = nullptr, *host_vs = nullptr;
   int *map = nullptr, *owner = nullptr, *stamp = nullptr;
   int* misses = nullptr;  // [kIndexTile * keep]: a tile's missed groups, then their slots (placed)
-  int* placed = nullptr;
+  int* placed = nullptr;   // a miss's slot, or -2 - its group's place in spill
+  KvRef spill;             // device cells, kIndexTile * keep groups (null k: none)
   QsaCtl* ctl = nullptr;
   int sink = 0, slots = 0, group = 0, tail = 0, window = 0, keep = 0, wide_rows = 0;
   int protect = 0;  // tiles a slot read lately stays (0: the hand takes any slot this tile did not read)
