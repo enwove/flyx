@@ -2022,6 +2022,43 @@ void test_sole_request_placement(const std::filesystem::path& dir, const TinySpe
         "two requests decoding at once, either one's prompt end able to place the experts, give their own tokens");
 }
 
+// A call that failed leaves rounds no one read.  A rewind then waits for them (an error of the device's that ended
+// them would be its own) and drops them: to the start the sequence is usable at once, inside the prompt the state is
+// reset (0, outside the window).  Before, every later rewind refused ("rounds still in flight"), so the session failed
+// every later request with that message.
+void test_rewind_unread_rounds(const std::filesystem::path& path, const std::vector<int32_t>& prompt) {
+  auto e = load_engine(path.string(), "cuda", {});
+  const auto want = fresh_gen(*e, prompt, 1);
+  Session s(e.get());
+  std::string err;
+  if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+  const auto* api = e->api();
+  const int n = int(prompt.size());
+  flyx_gen_params plain{};
+  plain.top_p = 1.f;
+  flyx_round_result r{};
+  auto unread = [&] {
+    if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), n, &plain)) throw std::runtime_error(api->last_error());
+  };
+  auto first_token = [&] {
+    unread();
+    if (api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
+    return r.n_tokens == 1 && r.tokens[0] == want[0];
+  };
+  unread();
+  const int inside = api->rewind(s.seq(), n / 2, prompt[size_t(n / 2)]);
+  const bool fresh = first_token();
+  check(inside == 0 && fresh, "a rewind inside the prompt past an unread round: the state reset (0), then the "
+                              "prompt's first token (" + std::to_string(inside) + ")");
+  if (api->rewind(s.seq(), 0, prompt[0]) != 1) throw std::runtime_error(api->last_error());
+  unread();
+  const int start = api->rewind(s.seq(), 0, prompt[0]);
+  const std::string why = start == 1 ? "" : api->last_error();
+  const bool again = start == 1 && first_token();
+  check(again, "a rewind to the start past an unread round: done (1), then the prompt's first token (" +
+                   std::to_string(start) + why + ")");
+}
+
 // The hybrid cold experts (expert_hybrid) end to end: a tiny model whose gate|up is IQ2_XXS in a plane of the VMM
 // granule (8 experts of 512 x 1024), split 4 of 8 on the mapped path, so every expert's gate|up stays in host pages
 // the CPU's workers read (the scale plane, small, in device memory with a host copy for them).  With the CPU taking
@@ -2674,6 +2711,7 @@ int main(int argc, char** argv) {
       test_mapped_experts(dir, spec, prompt);
       test_mapped_residency(dir, prompt);
       test_sole_request_placement(dir, spec, prompt);
+      test_rewind_unread_rounds(bf16_gguf, prompt);
       test_hybrid_experts(dir, spec, prompt);
       {
         TinySpec experts = spec;

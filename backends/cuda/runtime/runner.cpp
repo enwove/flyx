@@ -9,6 +9,7 @@
 #include <exception>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include "backends/common/snapshot_format.h"
 #include "backends/cuda/backend.h"
@@ -298,6 +299,7 @@ void reset_state(flyx_seq* s, int anchor) {
   set_params(s, 0, anchor, 0);
   s->want_snap = -1;
   s->ple_failed.store(false, std::memory_order_release);
+  s->unread_dropped = false;
 }
 
 namespace {
@@ -416,11 +418,21 @@ void check_ple_io(flyx_seq* s) {
   if (drain_failed_ple(s, sync_stream)) throw std::runtime_error("PLE packed row read failed");
 }
 
+// recover (rewind, restore, a whole snapshot's load): what a failed call left behind is dropped.  Rounds no one read
+// are waited for, so that an error of the device's that ended them is this call's error (sync_stream throws it, and
+// fail_exception tells a failed context), then dropped; the state is then unknown past the host's position
+// (state_unknown), which the caller recovers from.
 void check_idle(flyx_seq* s, bool recover = false) {
   if (recover && !s->pending.empty() && !s->ple_stages.empty())
     sync_stream(s);  // the callback may not have reported its failure yet
   if (recover) drain_failed_ple(s, sync_stream);
   else check_ple_io(s);
+  if (recover && !s->pending.empty()) {
+    sync_stream(s);
+    s->pending.clear();
+    s->read_no = s->seq_no;
+    s->unread_dropped = true;
+  }
   if (!s->pending.empty()) throw std::runtime_error("rounds still in flight");
   sync_stream(s);
   if (!recover) check_ple_io(s);
@@ -2147,7 +2159,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
   if (!s) return no_sequence("rewind");
   return guarded([&] {
     check_idle(s, true);
-    if (s->ple_failed.load(std::memory_order_acquire)) {
+    if (s->state_unknown()) {
       for (auto& ck : s->ckp) ck.valid = false;
       reset_state(s, anchor);
       return int(pos == 0);
@@ -2249,11 +2261,11 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
   if (!s->dring.kept(c)) return fail("restore: the drafter's window of that checkpoint is no longer in its ring");
   return guarded([&] {
     check_idle(s, true);
-    const bool failed = s->ple_failed.load(std::memory_order_acquire);
+    const bool failed = s->state_unknown();
     // Older exact K/V positions survive failed appends. An unread round can wrap a drafter window
     // before its overwrite reaches host bookkeeping, so that layout requires a full snapshot or reset.
     if (failed && (s->dring.slots() || s->ckp[c].pos > s->position))
-      return fail("PLE recovery requires a full snapshot or rewind to zero");
+      return fail("restore after a failed call: a whole snapshot or a rewind to zero recovers its state");
     copy_checkpoint_state(s, c, flyx_round_slot(s->round), s->ckp[c].pos, false);
     for (auto& mt : s->meta) mt = {};
     s->rope_delta = s->ckp[c].rope_delta;
@@ -2269,6 +2281,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
       for (auto& ck : s->ckp)
         if (ck.pos > s->position) ck.valid = false;
       s->ple_failed.store(false, std::memory_order_release);
+      s->unread_dropped = false;
     }
     return s->position;
   });
@@ -2543,7 +2556,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     set_params(s, h.pos, anchor, s->round);
     s->dring.loaded(h.pos);
     sync_stream(s);  // the bytes are the caller's
-    if (s->ple_failed.exchange(false)) {
+    if (s->ple_failed.exchange(false) || std::exchange(s->unread_dropped, false)) {
       for (auto& ck : s->ckp) ck.valid = false;
     }
     return s->position;

@@ -865,6 +865,10 @@ struct flyx_seq {
   };
   std::vector<PleStage> ple_stages;
   std::atomic<bool> ple_failed{false};
+  // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
+  // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
+  bool unread_dropped = false;
+  bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
   int max_ctx = 0, cap = 0, rows_cap = 0;
