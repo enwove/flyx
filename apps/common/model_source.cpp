@@ -660,15 +660,17 @@ bool pick_tier(const std::string& manifest, const std::vector<std::string>& file
     return a->headless && !b->headless;
   });
   const std::string card_mib = std::to_string(m.gpu_mib) + " MiB";
+  const std::string try_smaller = smaller.empty() ? "" : "; try " + smaller;
   if (fit.empty()) {
     if (measured_smaller)
       return *err = "this repository's tiers were measured on headless cards alone, and this card (" + card_mib +
-                    ") has a display on it" + (m.display ? "" : " as far as flyx can tell"),
+                    ") has a display on it" + (m.display ? "" : " as far as flyx can tell") + try_smaller +
+                    (smaller.empty() ? "; " : ", or ") + "move the display to another GPU",
              false;
     uint64_t least = UINT64_MAX;
     for (const ManifestCard& c : cards) least = std::min(least, c.card_mib);
     return *err = "this card (" + card_mib + ") is smaller than the smallest this repository was measured for (" +
-                  std::to_string(least) + " MiB)" + (smaller.empty() ? "" : "; try " + smaller),
+                  std::to_string(least) + " MiB)" + try_smaller,
            false;
   }
   // The RAM column: the most RAM the machine has, which reports a few percent less than is fitted.
@@ -708,7 +710,7 @@ bool pick_tier(const std::string& manifest, const std::vector<std::string>& file
     return true;
   }
   return *err = "no tier this repository was measured with loads on this card (" + card_mib + ") with " +
-                std::to_string(col) + " GB RAM",
+                std::to_string(col) + " GB RAM" + try_smaller,
          false;
 }
 

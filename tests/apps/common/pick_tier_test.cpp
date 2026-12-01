@@ -132,7 +132,16 @@ int main() {
   const std::string headless_only = R"({"format": 1, "rams": [32], "cards": [{"vram_gb": 16, "card_mib": 16303,
       "headless": true, "long_context": )" + pick("Qwen3.8-27B-UD-IQ3_XXS.flyx", R"({"32": 131072})") + "}]}";
   g = choose(headless_only, machine(16303, true, 32));
-  check(!g.ok && g.err.find("measured on headless cards alone") != std::string::npos, "headless only: " + g.err);
+  check(!g.ok && g.err == "this repository's tiers were measured on headless cards alone, and this card "
+                          "(16303 MiB) has a display on it; move the display to another GPU",
+        "headless only: " + g.err);
+  std::string headless_smaller = headless_only;
+  headless_smaller.replace(headless_smaller.find(R"("cards")"), 0, R"("smaller": "Enwove/Qwen3.5-9B-flyx", )");
+  g = choose(headless_smaller, machine(16303, std::nullopt, 32));
+  check(!g.ok && g.err == "this repository's tiers were measured on headless cards alone, and this card "
+                          "(16303 MiB) has a display on it as far as flyx can tell; try Enwove/Qwen3.5-9B-flyx, "
+                          "or move the display to another GPU",
+        "headless only, the smaller repository named: " + g.err);
   g = choose(headless_only, machine(16303, false, 32));
   check(g.ok && g.pick.file == "Qwen3.8-27B-UD-IQ3_XXS.flyx", "headless only, on a headless card");
   const std::string none_loads = R"({"format": 1, "rams": [32], "cards": [{"vram_gb": 16, "card_mib": 16303,
