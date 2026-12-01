@@ -519,9 +519,10 @@ constexpr ArchEntry kArchitectures[] = {
 // Other names a GGUF's general.architecture gives a model one of the entries above reads, as llama.cpp names a
 // family's next release before its own loader is written: the file opens as the entry's model, its metadata read
 // under its own name (GgufMeta's prefix is the file's architecture).  Qwen4 (Qwen/Qwen4-35B-A3B-1118) is
-// Qwen3.8-Flash-Next's network, served as qwen4_exp until transformers names it (sgl-project/sglang#54234); llama.cpp
-// names a release qwen<N> and its sparse MoE qwen<N>moe (qwen3, qwen3moe, qwen35, qwen35moe).  A file of another
-// network under one of these names fails as the entry's model does on a key or tensor it lacks.
+// Qwen3.8-Flash-Next's network, served as qwen4_exp until transformers names it (sgl-project/sglang#54234).  llama.cpp
+// names a dense release qwen<N> and its sparse MoE qwen<N>moe (qwen3, qwen3moe, qwen35, qwen35moe), but its hybrid MoE
+// families without the suffix (qwen3next, qwen4exp), so the 35B-A3B may come as either.  A file of another network
+// under one of these names (a dense Qwen4) fails as the entry's model does on a key or tensor it lacks (expert_count).
 struct ArchAlias {
   const char* name;
   const char* canonical;  // an entry's name

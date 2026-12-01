@@ -102,6 +102,9 @@ void Decoder::split_merged(const std::string& prefix, const char* merged, const 
   if (!m || !split_.insert(prefix + merged).second) return;
   require(!tables_.has(prefix + first) && !tables_.has(prefix + second),
           prefix + merged + ": the file also holds its parts apart");
+  // A scale beside it (F8_E4M3, NVFP4: NAME.scale) would be its parts' to apply, which their views do not find.
+  const std::string stem = std::string(merged).substr(0, std::string(merged).size() - std::string(".weight").size());
+  require(!tables_.has(prefix + stem + ".scale"), prefix + merged + ": a merged matrix with a scale is not read");
   require(m->ndim == 2 && m->shape[0] == first_rows + second_rows && m->nbytes % uint64_t(m->shape[0]) == 0,
           prefix + merged + ": not " + std::to_string(first_rows) + " + " + std::to_string(second_rows) + " rows");
   const uint64_t row_bytes = m->nbytes / uint64_t(m->shape[0]);
@@ -375,7 +378,10 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
     require(layers[0] < uint64_t(n) && (layers[0] + 1) % interval != 0, "invalid PLE layer");
     ple_layer = int(layers[0]);
   }
-  require((ple_layer >= 0) == tables_.has(kPleTable), "incomplete PLE table metadata");
+  require(ple_layer < 0 || tables_.has(kPleTable),
+          std::string("PLE metadata without its table (") + kPleTable +
+              "): give the model's PLE-only GGUF beside it with --shard");
+  require(ple_layer >= 0 || !tables_.has(kPleTable), "a PLE table without its metadata (ple.layers)");
 
   drafters::TargetSpec target{};
   target.arch = file.arch();
