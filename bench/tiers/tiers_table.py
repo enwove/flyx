@@ -234,9 +234,10 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
         offered = {(t, d): pick for pick, t, d in picks}
         for t in sorted(set(best) | {no_drafter} - {None}, key=tiers.index):
             for d in {best[t][0] if t in best else None, plain if t == no_drafter else None} - {None}:
-                v, _ = tok_s(c, t, d)
+                v, mark = tok_s(c, t, d)
                 picked.setdefault(c, []).append({"pick": offered.get((t, d), "candidate"), "tier": t, "drafter": d,
-                                                 "tok_s": round(v, 1), "kl": kl[t], "ppl": ppl[t],
+                                                 "tok_s": round(v, 1), "tok_s_card": not mark, "kl": kl[t],
+                                                 "ppl": ppl[t],
                                                  "ctx": {r: ctx_of(c, r, t, d) for r in rams}})
         for pick, t, d in picks:
             cells = [k(ctx_of(c, r, t, d)) if ctx_of(c, r, t, d) else "no" for r in rams]
@@ -360,8 +361,10 @@ def cards_table(paths):
                   + " | - | no model offers a tier | - |")
         for want, m, p in rows:
             cells = [k(p["ctx"].get(str(r), 0)) if p["ctx"].get(str(r)) else "no" for r in rams]
+            speed = f"{p['tok_s']}{'' if p['tok_s_card'] else '*'}"  # *: the timing GPU's, not the card's own
             print(f"| {card_label(c)} | {want} | {m['model']} | {p['tier']} | {p['drafter']} | " + " | ".join(cells)
-                  + f" | {p['tok_s']} | {fmt(p['kl'])} | {fmt(p.get('ppl'))} |")
+                  + f" | {speed} | {fmt(p['kl'])} | {fmt(p.get('ppl'))} |")
+    print("\ntok/s: the card's own, or * the timing GPU's (the card did not time that tier and drafter).")
     print("\n" + ("Ranked across models by ppl over the same texts with one tokenizer (" + by_ppl + "); KL is "
                   "against each model's own unquantized weights." if by_ppl else
                   "KL is against each model's own unquantized weights: it ranks one model's tiers, not one model "

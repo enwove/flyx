@@ -254,20 +254,20 @@ with tempfile.TemporaryDirectory() as out:
 
     # --cards: several models' picks in one table, the first model's where it offers one
     big = {"model": "Big", "rams": ["16", "32"], "own": 262144, "min_ctx": 32768, "measured": [8, 12, 16],
-           "cards": {"12": [{"pick": "quality", "tier": "IQ2", "drafter": "df", "tok_s": 99.0, "kl": 0.1,
-                             "ctx": {"16": 40000, "32": 65536}}],
-                     "16": [{"pick": "both", "tier": "IQ3", "drafter": "mtp", "tok_s": 180.0, "kl": 0.06,
-                             "ctx": {"16": 200000, "32": 262144}}]}}
+           "cards": {"12": [{"pick": "quality", "tier": "IQ2", "drafter": "df", "tok_s": 99.0, "tok_s_card": False,
+                             "kl": 0.1, "ctx": {"16": 40000, "32": 65536}}],
+                     "16": [{"pick": "both", "tier": "IQ3", "drafter": "mtp", "tok_s": 180.0, "tok_s_card": True,
+                             "kl": 0.06, "ctx": {"16": 200000, "32": 262144}}]}}
     small = {"model": "Small", "rams": ["16", "32"], "own": 262144, "min_ctx": 32768, "measured": [8, 12, 16],
-             "cards": {"8": [{"pick": "both", "tier": "Q4", "drafter": "df", "tok_s": 150.0, "kl": 0.02,
-                              "ctx": {"16": 262144, "32": 262144}}],
-                       "12": [{"pick": "both", "tier": "Q8", "drafter": "df", "tok_s": 140.0, "kl": 0.001,
-                               "ctx": {"16": 262144, "32": 262144}}]}}
+             "cards": {"8": [{"pick": "both", "tier": "Q4", "drafter": "df", "tok_s": 150.0, "tok_s_card": True,
+                              "kl": 0.02, "ctx": {"16": 262144, "32": 262144}}],
+                       "12": [{"pick": "both", "tier": "Q8", "drafter": "df", "tok_s": 140.0, "tok_s_card": True,
+                               "kl": 0.001, "ctx": {"16": 262144, "32": 262144}}]}}
     for name, m in (("big.json", big), ("small.json", small)):
         write(os.path.join(out, name), json.dumps(m))
     code, text, _ = run("--cards", os.path.join(out, "big.json"), os.path.join(out, "small.json"))
     check(code == 0 and "| 8 | both | Small | Q4 | df | 256K | 256K | 150.0 | 0.02 | - |" in text
-          and "| 12 | quality | Big | IQ2 | df | 39K | 64K | 99.0 | 0.1 | - |" in text
+          and "| 12 | quality | Big | IQ2 | df | 39K | 64K | 99.0* | 0.1 | - |" in text
           and "| 12 | long context | Small | Q8 | df |" in text and "| 16 | both | Big | IQ3 | mtp |" in text,
           "--cards: the first model's tier, the next model's where the first offers none", text)
     # one ppl basis: ranked across models by ppl (Small's Q8 beats Big's IQ2 on 12 GB)
