@@ -91,8 +91,15 @@ class Chat : public interfaces::Chat {
     return formats::reply_grammar(syntax_, tools, rules, in_reasoning);
   }
 
+  // The tags a tagged format writes replies with.  Where the vocabulary marks one special (Qwen4's tokenizer marks
+  // <think>, </think>, <tool_call> and </tool_call> so; Qwen3.x's are ordinary text) the engine takes it as a reply
+  // marker (Engine::grammar keeps the special ones): a grammar writes such a tag as its token, never spelled out.
   std::vector<std::string> reply_tokens() const override {
-    return inkling2_ ? inkling2_reply_tokens() : std::vector<std::string>();
+    if (inkling2_) return inkling2_reply_tokens();
+    std::vector<std::string> tags;
+    if (syntax_.thinking) tags = {"<think>", "</think>"};
+    if (syntax_.calls) tags.insert(tags.end(), {"<tool_call>", "</tool_call>"});
+    return tags;
   }
 
   bool thinking_markers(std::string* open, std::string* close) const override {
@@ -141,7 +148,8 @@ std::unique_ptr<Chat> open_chat(const ModelFile& file, const std::string& templa
   std::string source = template_override;
   if (source.empty()) source = std::string(file.blob("chat_template.jinja"));
   if (source.empty()) {
-    *err = "the model file has no chat template";
+    // Some makers ship none and render chats in code (Qwen4's Qwen4Tokenizer.apply_chat_template): no template here.
+    *err = "the model file has no chat template: give one with --chat-template FILE (a Jinja template)";
     return nullptr;
   }
   // The special tokens a template may print by name ({{ bos_token }}); files
