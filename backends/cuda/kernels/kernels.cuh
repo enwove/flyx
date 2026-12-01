@@ -227,7 +227,7 @@ struct Scratch {
   int* q8_count = nullptr;
   // A round's GEMM in 8 bits whose streams are split among blocks of threads (k_round_blocks_split): each set's sums
   // a tile of 8 columns (round_parts_cap floats), and a counter per tile (round_count_cap), zero between launches.
-  // k_rel_round_gqa also shares round_count as its zero-between-launch last-block combine counters.
+  // k_rel_round_gqa and DIRECT_R1 k_moe_nvfp4_mma also share round_count as zero-between-launch combine counters.
   float* round_parts = nullptr;
   size_t round_parts_cap = 0;
   int* round_count = nullptr;
