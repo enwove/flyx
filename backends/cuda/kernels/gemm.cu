@@ -50,6 +50,38 @@ __global__ void k_quantize_nvfp4(const bf16* __restrict__ W, int K, uint8_t* __r
   }
 }
 
+// grid E; block 256.  Expert e: RS[e] = max|W[e, :, :]| / (6 * 448) keeps every block scale in e4m3 range;
+// each 16-weight block gets scale e4m3(max / 6 / RS[e]) and codes e2m1(w / (scale * RS[e])), matching ExpertMat.
+__global__ void k_quantize_nvfp4_experts(const bf16* __restrict__ W, int N, int K, uint8_t* __restrict__ Q,
+                                         uint8_t* __restrict__ S, float* __restrict__ RS) {
+  pdl_trigger();
+  const int e = blockIdx.x;
+  const size_t n_elems = size_t(N) * size_t(K);
+  const bf16* w = W + size_t(e) * n_elems;
+  float amax = 0.f;
+  for (size_t i = threadIdx.x; i < n_elems; i += blockDim.x) amax = fmaxf(amax, fabsf(__bfloat162float(w[i])));
+  amax = block_max(amax);
+  const float rs = amax > 0.f ? amax / (6.f * 448.f) : 1.f;
+  if (threadIdx.x == 0) RS[e] = rs;
+  const size_t n_blocks = n_elems / 16;
+  uint8_t* q_out = Q + size_t(e) * (n_elems / 2);
+  uint8_t* s_out = S + size_t(e) * n_blocks;
+  for (size_t b = threadIdx.x; b < n_blocks; b += blockDim.x) {
+    float v[16], bmax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      v[i] = __bfloat162float(w[b * 16 + i]);
+      bmax = fmaxf(bmax, fabsf(v[i]));
+    }
+    const uint8_t sc = __nv_cvt_float_to_fp8(bmax / 6.f / rs, __NV_SATFINITE, __NV_E4M3);
+    const float scale = e4m3_value(sc) * rs, inv = scale > 0.f ? 1.f / scale : 0.f;
+    s_out[b] = sc;
+#pragma unroll
+    for (int i = 0; i < 16; i += 2)
+      q_out[b * 8 + i / 2] = uint8_t(e2m1_nearest(v[i] * inv) | (e2m1_nearest(v[i + 1] * inv) << 4));
+  }
+}
+
 // ---- Q8_0 copy of a bf16 matrix -----------------------------------------------------------
 // A thread a block of 32 weights: d = binary16(max |w| / 127), q = round(w / d) (|q| <= 127), the codes as the
 // kernels hold a Q8_0 block's payload (32 bytes) and d in the scales' plane; weight = d q.
@@ -136,6 +168,11 @@ bool device_supported() { return compiled_arch() > 0; }
 
 void quantize_nvfp4(const bf16* W, int N, int K, uint8_t* Q, uint8_t* S, float* RS, cudaStream_t st) {
   k_quantize_nvfp4<<<N, 256, 0, st>>>(W, K, Q, S, RS);
+}
+
+void quantize_nvfp4_experts(const bf16* W, int E, int N, int K, uint8_t* Q, uint8_t* S, float* RS, cudaStream_t st) {
+  if (E <= 0 || N <= 0 || K <= 0) return;
+  k_quantize_nvfp4_experts<<<E, 256, 0, st>>>(W, N, K, Q, S, RS);
 }
 
 namespace {

@@ -1487,6 +1487,231 @@ void companion_estimates() {
   }
 }
 
+void mtp_moe_compact_estimates() {
+  constexpr int H = 128, I = 128, E = 8, V = 64, C = 2, W = C * H, R = 64, D = 64;
+  constexpr size_t q8_row_H = size_t(H) / 32 * 34;
+  constexpr size_t q8_row_W = size_t(W) / 32 * 34;
+  constexpr size_t q8_row_R = size_t(R) / 32 * 34;
+  std::vector<uint8_t> buf(size_t(E) * I * q8_row_H, 0);
+  std::vector<float> f32_norm(size_t(W), 1.f);
+  std::vector<uint16_t> bf16_buf(size_t(V) * H, 0);
+
+  auto make_tv = [](const char* name, int32_t dtype, int32_t ndim, std::initializer_list<int64_t> sh, void* data,
+                    uint64_t nb) {
+    flyx_tensor_view tv{};
+    tv.name = name;
+    tv.dtype = dtype;
+    tv.ndim = ndim;
+    size_t j = 0;
+    for (int64_t s : sh) tv.shape[j++] = s;
+    tv.data = data;
+    tv.nbytes = nb;
+    return tv;
+  };
+  auto make_w = [](const flyx_tensor_view* tv) {
+    flyx_weight w{};
+    w.t = tv;
+    return w;
+  };
+  auto make_norm = [](int32_t w) {
+    flyx_norm n{};
+    n.w = w;
+    n.eps = 1e-6;
+    return n;
+  };
+
+  // Build a minimal packed-Q8 target + Q8_0 HC-MTP MoE (separate_gate_up=1, shared expert, 3 HC blocks).
+  flyx_tensor_view t_emb = make_tv("emb", FLYX_DT_BF16, 2, {V, H}, bf16_buf.data(), size_t(V) * H * 2);
+  flyx_tensor_view t_head = make_tv("head", FLYX_DT_BF16, 2, {V, H}, bf16_buf.data(), size_t(V) * H * 2);
+  flyx_tensor_view t_normH = make_tv("normH", FLYX_DT_F32, 1, {H}, f32_norm.data(), size_t(H) * 4);
+  flyx_tensor_view t_normW = make_tv("normW", FLYX_DT_F32, 1, {W}, f32_norm.data(), size_t(W) * 4);
+  flyx_tensor_view t_q8_HH = make_tv("q8_hh", FLYX_DT_GGML_Q8_0, 2, {H, H}, buf.data(), size_t(H) * q8_row_H);
+  flyx_tensor_view t_q8_fc = make_tv("q8_fc", FLYX_DT_GGML_Q8_0, 2, {H, W}, buf.data(), size_t(H) * q8_row_W);
+  flyx_tensor_view t_q8_dn = make_tv("q8_dn", FLYX_DT_GGML_Q8_0, 2, {R, W}, buf.data(), size_t(R) * q8_row_W);
+  flyx_tensor_view t_q8_up = make_tv("q8_up", FLYX_DT_GGML_Q8_0, 2, {W, R}, buf.data(), size_t(W) * q8_row_R);
+  flyx_tensor_view t_q8_in = make_tv("q8_in", FLYX_DT_GGML_Q8_0, 2, {C, W}, buf.data(), size_t(C) * q8_row_W);
+  flyx_tensor_view t_router = make_tv("router", FLYX_DT_BF16, 2, {E, H}, bf16_buf.data(), size_t(E) * H * 2);
+  flyx_tensor_view t_exp_g = make_tv("exp_g", FLYX_DT_GGML_Q8_0, 3, {E, I, H}, buf.data(), size_t(E) * I * q8_row_H);
+  flyx_tensor_view t_exp_u = make_tv("exp_u", FLYX_DT_GGML_Q8_0, 3, {E, I, H}, buf.data(), size_t(E) * I * q8_row_H);
+  flyx_tensor_view t_exp_d = make_tv("exp_d", FLYX_DT_GGML_Q8_0, 3, {E, H, I}, buf.data(), size_t(E) * H * q8_row_H);
+
+  const flyx_weight weights[] = {
+      make_w(&t_emb),     // 0
+      make_w(&t_head),    // 1
+      make_w(&t_normH),   // 2
+      make_w(&t_normW),   // 3
+      make_w(&t_q8_HH),   // 4 target MLP gate
+      make_w(&t_q8_HH),   // 5 target MLP up
+      make_w(&t_q8_HH),   // 6 target MLP down
+      make_w(&t_q8_fc),   // 7 MTP fc
+      make_w(&t_q8_HH),   // 8 MTP attn q
+      make_w(&t_q8_HH),   // 9 MTP attn k
+      make_w(&t_q8_HH),   // 10 MTP attn v
+      make_w(&t_q8_HH),   // 11 MTP attn o
+      make_w(&t_router),  // 12 MTP router
+      make_w(&t_exp_g),   // 13 MTP gate_exps
+      make_w(&t_exp_u),   // 14 MTP up_exps
+      make_w(&t_exp_d),   // 15 MTP down_exps
+      make_w(&t_q8_HH),   // 16 MTP shared_gate
+      make_w(&t_q8_HH),   // 17 MTP shared_up
+      make_w(&t_q8_HH),   // 18 MTP shared_down
+      make_w(&t_q8_dn),   // 19 HC attn down
+      make_w(&t_q8_up),   // 20 HC attn up
+      make_w(&t_q8_in),   // 21 HC attn inject
+      make_w(&t_q8_dn),   // 22 HC ffn down
+      make_w(&t_q8_up),   // 23 HC ffn up
+      make_w(&t_q8_in),   // 24 HC ffn inject
+      make_w(&t_q8_dn),   // 25 HC head down
+      make_w(&t_q8_up),   // 26 HC head up
+  };
+
+  flyx_state states[2]{};
+  states[0].kind = FLYX_STATE_KV;
+  states[0].layers = 1;
+  states[0].n_kv = 2;
+  states[0].head_dim = D;
+  states[0].draft = 1;
+  states[1].kind = FLYX_STATE_RING;
+  states[1].width = W;
+  states[1].draft = 1;
+
+  flyx_block blocks[9]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed.hidden = H;
+  blocks[0].embed.vocab = V;
+  blocks[0].embed.table = 0;
+  blocks[0].embed.norm = make_norm(-1);
+
+  blocks[1].kind = FLYX_BLOCK_MLP;
+  blocks[1].mlp.hidden = H;
+  blocks[1].mlp.inter = H;
+  blocks[1].mlp.norm = make_norm(2);
+  blocks[1].mlp.gate = 4;
+  blocks[1].mlp.up = 5;
+  blocks[1].mlp.down = 6;
+
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head.hidden = H;
+  blocks[2].head.vocab = V;
+  blocks[2].head.norm = make_norm(2);
+  blocks[2].head.w = 1;
+
+  blocks[3].kind = FLYX_BLOCK_ATTN;
+  blocks[3].attn.hidden = H;
+  blocks[3].attn.n_heads = 2;
+  blocks[3].attn.n_kv = 2;
+  blocks[3].attn.head_dim = D;
+  blocks[3].attn.rot_dim = D;
+  blocks[3].attn.theta = 10000.0;
+  blocks[3].attn.norm = make_norm(-1);
+  blocks[3].attn.q_norm = make_norm(-1);
+  blocks[3].attn.k_norm = make_norm(-1);
+  blocks[3].attn.q = 8;
+  blocks[3].attn.k = 9;
+  blocks[3].attn.v = 10;
+  blocks[3].attn.o = 11;
+  blocks[3].attn.kv = 0;
+  blocks[3].attn.body_only = 1;
+  blocks[3].attn.index_q = blocks[3].attn.index_k = -1;
+  blocks[3].attn.index_state = -1;
+  blocks[3].attn.index_q_norm = blocks[3].attn.index_k_norm = make_norm(-1);
+
+  blocks[4].kind = FLYX_BLOCK_MOE;
+  blocks[4].moe.hidden = H;
+  blocks[4].moe.inter = I;
+  blocks[4].moe.n_experts = E;
+  blocks[4].moe.top_k = 2;
+  blocks[4].moe.norm = make_norm(-1);
+  blocks[4].moe.router = 12;
+  blocks[4].moe.router_bias = -1;
+  blocks[4].moe.separate_gate_up = 1;
+  blocks[4].moe.gate = 13;
+  blocks[4].moe.up = 14;
+  blocks[4].moe.down = 15;
+  blocks[4].moe.has_shared = 1;
+  blocks[4].moe.shared_inter = I;
+  blocks[4].moe.shared_gate = 16;
+  blocks[4].moe.shared_up = 17;
+  blocks[4].moe.shared_down = 18;
+  blocks[4].moe.shared_router = 2;
+  blocks[4].moe.post_conv = blocks[4].moe.res_query = blocks[4].moe.sconv = -1;
+  blocks[4].moe.loop_ctrl_down = blocks[4].moe.loop_ctrl_gain = blocks[4].moe.loop_ctrl_forget = -1;
+  blocks[4].moe.body_only = 1;
+
+  const int hc_ws[3][3] = {{19, 20, 21}, {22, 23, 24}, {25, 26, -1}};
+  for (int k = 0; k < 3; ++k) {
+    auto& hc = blocks[5 + k];
+    hc.kind = FLYX_BLOCK_HC;
+    hc.hc.phase = (k == 2) ? FLYX_HC_COLLAPSE : FLYX_HC_MIX;
+    hc.hc.hidden = H;
+    hc.hc.streams = C;
+    hc.hc.rank = R;
+    hc.hc.norm = make_norm(3);
+    hc.hc.down = hc_ws[k][0];
+    hc.hc.up = hc_ws[k][1];
+    hc.hc.inject = hc_ws[k][2];
+  }
+
+  blocks[8].kind = FLYX_BLOCK_MTP;
+  blocks[8].mtp.embed = 0;
+  blocks[8].mtp.head = 2;
+  blocks[8].mtp.attn = 3;
+  blocks[8].mtp.mlp = 4;
+  blocks[8].mtp.norm_emb = make_norm(2);
+  blocks[8].mtp.norm_hidden = make_norm(3);
+  blocks[8].mtp.norm = make_norm(-1);
+  blocks[8].mtp.fc = 7;
+  blocks[8].mtp.ring = 1;
+  blocks[8].mtp.has_hc = 1;
+  blocks[8].mtp.hc_attn = 5;
+  blocks[8].mtp.hc_ffn = 6;
+  blocks[8].mtp.hc_head = 7;
+
+  flyx_model_desc desc{};
+  desc.hidden = H;
+  desc.vocab = V;
+  desc.weights = weights;
+  desc.n_weights = int(std::size(weights));
+  desc.blocks = blocks;
+  desc.n_blocks = int(std::size(blocks));
+  desc.states = states;
+  desc.n_states = int(std::size(states));
+
+  flyx_open_options opts{};
+  opts.options = "blocks=packed";
+  opts.draft_weights = FLYX_DRAFT_WEIGHTS_AUTO;
+  flyx_load_estimate est_auto{};
+  require(estimate_load(&desc, &opts, 0, 0, &est_auto) == 0, "estimate_load Q8 MTP MoE AUTO");
+  const uint64_t q8_exp_bytes = 3ull * E * I * q8_row_H;
+  const uint64_t nvfp4_exp_bytes = mtp_moe_nvfp4_bytes(blocks[4].moe);
+  require(est_auto.draft_weights_bytes > q8_exp_bytes,
+          "AUTO draft_weights_bytes includes full Q8_0 MTP MoE experts");
+  require(est_auto.draft_compact_savings >= q8_exp_bytes - nvfp4_exp_bytes,
+          "AUTO draft_compact_savings reports Q8_0 -> NVFP4 MTP MoE expert savings");
+
+  opts.draft_weights = FLYX_DRAFT_WEIGHTS_NVFP4;
+  flyx_load_estimate est_fp4{};
+  require(estimate_load(&desc, &opts, 0, 0, &est_fp4) == 0, "estimate_load Q8 MTP MoE NVFP4");
+  require(est_fp4.draft_compact_savings == 0, "NVFP4 draft_compact_savings is 0");
+  require(est_fp4.draft_weights_bytes + est_auto.draft_compact_savings == est_auto.draft_weights_bytes,
+          "AUTO savings equals exact AUTO - NVFP4 draft_weights_bytes delta");
+
+  // Actual bind() under draft_weights=nvfp4 must match est_fp4.weights_bytes and compact MTP experts to stacked NVFP4.
+  BackendOptions bo;
+  bo.packed_blocks = true;
+  bo.draft_weights = interfaces::DraftWeightsMode::kNvfp4;
+  flyx_bmodel m(bo);
+  bind(&m, desc);
+  require(m.bytes == est_fp4.weights_bytes, "bound NVFP4 MTP MoE model bytes match estimate_load");
+  require(m.active_draft_weights == "nvfp4", "bound NVFP4 MTP MoE reports active_draft_weights=nvfp4");
+  const auto& moe_b = std::get<MoeBlock>(m.blocks[4]);
+  require(moe_b.gate_up.q != nullptr && moe_b.down.q != nullptr && !moe_b.separate_gate_up,
+          "bound NVFP4 MTP MoE stacks separate gate/up into compact NVFP4 experts");
+  const auto& hc_b = std::get<HcBlock>(m.blocks[5]);
+  require(hc_b.up.q != nullptr && (hc_b.down_inject.q != nullptr || hc_b.down.q != nullptr),
+          "bound NVFP4 MTP HC compacts projections to NVFP4");
+}
+
 void route_budget_and_ticket() {
   constexpr int experts = 32, layers = 4, h = 256;
   std::vector<uint16_t> data(experts * 2 * h * h);
@@ -2476,6 +2701,7 @@ int main(int argc, char** argv) {
     expert_page_refusals();
     vision_estimates();
     companion_estimates();
+    mtp_moe_compact_estimates();
     route_budget_and_ticket();
     kv_estimates();
     copy_layout();

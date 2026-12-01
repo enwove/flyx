@@ -586,6 +586,20 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
                     fresh_generate(e_adapt, make_text_req(prompt, 12, true)) == want_sampled,
                 mname + " adaptive HC-MTP online stop_policy greedy+sampled == plain");
 
+          if (mname == "mtp_full") {
+            auto opt_nvfp4 = base_opts(backend, fused);
+            opt_nvfp4.drafter = "mtp";
+            opt_nvfp4.drafter_files = {mfile};
+            opt_nvfp4.backend_options += ",draft_weights=nvfp4";
+            Engine e_nvfp4;
+            load_or_throw(e_nvfp4, model_path, opt_nvfp4, mname + " draft_weights=nvfp4");
+            check(e_nvfp4.draft_weights() == "nvfp4",
+                  mname + " draft_weights=nvfp4 reports nvfp4 held precision");
+            check(fresh_generate(e_nvfp4, make_text_req(prompt, 12, false)) == want_greedy &&
+                      fresh_generate(e_nvfp4, make_text_req(prompt, 12, true)) == want_sampled,
+                  mname + " compact NVFP4 MTP greedy+sampled == plain (Gate 4)");
+          }
+
           // Compare exact CUDA HC-MTP drafts directly against cpu_ref.
           auto opt_cpu = opt15;
           opt_cpu.backend = "cpu_ref";

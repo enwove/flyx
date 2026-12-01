@@ -817,7 +817,8 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
-MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const OffloadPlan& plan) {
+MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const OffloadPlan& plan,
+             DraftQuant dq = DraftQuant::kNone) {
   MoeBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
@@ -835,7 +836,18 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   f.router = L.lin_f32(b.router);
   if (b.router_bias >= 0) f.router_bias = L.vec(b.router_bias);
   f.separate_gate_up = b.separate_gate_up != 0;
-  if (f.separate_gate_up) {
+  const int first_exp = f.separate_gate_up ? b.gate : b.gate_up;
+  const bool compact_nvfp4 =
+      dq == DraftQuant::kNvfp4 && first_exp >= 0 && b.down >= 0 && !plan.experts[size_t(first_exp)] &&
+      !plan.experts[size_t(b.down)] &&
+      mtp_moe_compact_nvfp4(L.desc(), L.model()->opt, b,
+                            L.model()->opt.draft_weights == interfaces::DraftWeightsMode::kNvfp4);
+  if (compact_nvfp4) {
+    // Stack separate gate/up into a single [E, 2*I, H] NVFP4 ExpertMat so all NVFP4 MoE kernels run directly.
+    f.gate_up = f.separate_gate_up ? L.expert_mat_nvfp4(b.gate, b.up) : L.expert_mat_nvfp4(b.gate_up);
+    f.down = L.expert_mat_nvfp4(b.down);
+    f.separate_gate_up = false;
+  } else if (f.separate_gate_up) {
     // Gate, up and down take mapped pages as stacked gate|up and down do (the same kernels, any split's tokens); off
     // the mapped path they stay whole on the device (OffloadPlan::separate_resident: the CPU path stacks gate|up).
     const int hot = plan.hot[b.gate];
@@ -861,8 +873,8 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   }
   if (b.has_shared) {
     f.shared_inter = b.shared_inter;
-    f.shared_gu = L.lin_stack({b.shared_gate, b.shared_up});
-    f.shared_down = L.lin(b.shared_down);
+    f.shared_gu = L.lin_stack_quant({b.shared_gate, b.shared_up}, dq);
+    f.shared_down = L.lin_quant(b.shared_down, dq);
     f.shared_router = L.vec(b.shared_router);
   }
   if (b.post_conv >= 0) f.post_conv = L.vec(b.post_conv);
@@ -1487,6 +1499,10 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       }
       case FLYX_BLOCK_MOE: {
         const flyx_moe_block& x = b.moe;
+        const DraftQuant q = is_mtp_blk[size_t(i)] ? dq.mtp : DraftQuant::kNone;
+        const bool compact_nvfp4 =
+            q == DraftQuant::kNvfp4 &&
+            mtp_moe_compact_nvfp4(d, o, x, o.draft_weights == interfaces::DraftWeightsMode::kNvfp4);
         MoeBlock f;
         f.hidden = x.hidden;
         f.inter = x.inter;
@@ -1495,17 +1511,26 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         f.conv = x.conv;
         f.body_only = x.body_only != 0;
         f.separate_gate_up = x.separate_gate_up != 0;
-        if (f.separate_gate_up) {
+        if (compact_nvfp4) {
+          f.separate_gate_up = false;
+          f.gate_up.n_experts = x.n_experts;
+          f.gate_up.N = 2 * x.inter;
+          f.gate_up.q = kShaped;
+          f.down.n_experts = x.n_experts;
+          f.down.N = x.hidden;
+          f.down.q = kShaped;
+        } else if (f.separate_gate_up) {
           f.gate_up = shape_experts(d, o, x.gate, x.n_experts);
           f.up = shape_experts(d, o, x.up, x.n_experts);
+          f.down = shape_experts(d, o, x.down, x.n_experts);
         } else {
           f.gate_up = shape_experts(d, o, x.gate_up, x.n_experts);
+          f.down = shape_experts(d, o, x.down, x.n_experts);
         }
-        f.down = shape_experts(d, o, x.down, x.n_experts);
         if (x.has_shared) {
           f.shared_inter = x.shared_inter;
-          f.shared_gu = shape_lin(d, o, {x.shared_gate, x.shared_up});
-          f.shared_down = shape_lin(d, o, {x.shared_down});
+          f.shared_gu = shape_lin_quant(d, o, {x.shared_gate, x.shared_up}, q);
+          f.shared_down = shape_lin_quant(d, o, {x.shared_down}, q);
         }
         f.loop_rank = x.loop_rank;
         if (x.sconv >= 0) {
@@ -1516,17 +1541,21 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         break;
       }
       case FLYX_BLOCK_HC: {
+        const DraftQuant hq = (is_mtp_blk[size_t(i)] && dq.mtp == DraftQuant::kNvfp4 &&
+                               o.draft_weights == interfaces::DraftWeightsMode::kNvfp4)
+                                  ? DraftQuant::kNvfp4
+                                  : hc_dq;
         HcBlock hc{};
         hc.phase = b.hc.phase;
         hc.hidden = b.hc.hidden;
         hc.streams = b.hc.streams;
         hc.rank = b.hc.rank;
         if (hc.phase == FLYX_HC_MIX || hc.phase == FLYX_HC_COLLAPSE) {
-          hc.down = shape_lin_quant(d, o, {b.hc.down}, hc_dq);
-          hc.up = shape_lin_quant(d, o, {b.hc.up}, hc_dq);
+          hc.down = shape_lin_quant(d, o, {b.hc.down}, hq);
+          hc.up = shape_lin_quant(d, o, {b.hc.up}, hq);
           if (hc.phase == FLYX_HC_MIX) {
-            hc.inject = shape_lin_quant(d, o, {b.hc.inject}, hc_dq);
-            hc.down_inject = shape_lin_quant(d, o, {b.hc.down, b.hc.inject}, hc_dq);
+            hc.inject = shape_lin_quant(d, o, {b.hc.inject}, hq);
+            hc.down_inject = shape_lin_quant(d, o, {b.hc.down, b.hc.inject}, hq);
           }
         }
         put_block(m, i, std::move(hc));
@@ -2106,8 +2135,15 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     switch (b.kind) {
       case FLYX_BLOCK_ATTN: put_block(m, i, attention(L, b.attn, sm, carve, q.mtp)); break;
       case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve, q.mtp)); break;
-      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm, offload)); break;  // the plan's, as the target's
-      case FLYX_BLOCK_HC: put_block(m, i, bind_hc(L, b.hc, hc_dq)); break;
+      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm, offload, q.mtp)); break;
+      case FLYX_BLOCK_HC: {
+        const DraftQuant mtp_hc_dq =
+            (q.mtp == DraftQuant::kNvfp4 && m->opt.draft_weights == interfaces::DraftWeightsMode::kNvfp4)
+                ? DraftQuant::kNvfp4
+                : hc_dq;
+        put_block(m, i, bind_hc(L, b.hc, mtp_hc_dq));
+        break;
+      }
       case FLYX_BLOCK_MTP: {
         MtpBlock t;
         t.embed = ref(i, b.mtp.embed, FLYX_BLOCK_EMBED, "embedding");
@@ -2451,7 +2487,24 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   }
 
   const auto& is_expert = offload.experts;
+  std::vector<char> is_mtp_exp_w(size_t(nw), 0);
   uint64_t dv_extra = 0, block_extra = 0, ple_bytes = 0, ple_tables = 0;
+  uint64_t mtp_compact_exp_bytes = 0, mtp_offload_exp_cur = 0, mtp_exp_savings = 0;
+  auto offload_exp_resident = [&](int w, int n_experts) -> uint64_t {
+    if (w < 0 || w >= nw || !desc->weights[w].t || !is_expert[size_t(w)]) return 0;
+    const auto layout = expert_layout(desc->weights[w], bo.packed_blocks);
+    const size_t e = size_t(n_experts), hot = std::min(e, size_t(offload.hot[size_t(w)]));
+    if (offload.direct && hot < e) {
+      const size_t granule = vmm_granularity();
+      uint64_t dev = 0;
+      for (size_t bytes : {layout.payload_bytes(), layout.scale_bytes(), layout.expert_scales * sizeof(float)}) {
+        if (bytes < granule && hot) dev = size_add(dev, bytes);
+        else dev = size_add(dev, size_mul(hot, bytes / e) / granule * granule);
+      }
+      return dev;
+    }
+    return size_mul(hot, layout.bytes() / e);
+  };
   bool file_backed = true;
   std::vector<int> dflash_ctx_ws;  // stacked second copy of each DFlash2 or DSpine layer's k|v (f.ctx)
   for (int i = 0; i < desc->n_blocks; ++i) {
@@ -2471,9 +2524,12 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     } else if (b.kind == FLYX_BLOCK_HC) {
       if (is_mtp_blk[size_t(i)]) {
         mark_norm(is_drafter, b.hc.norm);
-        for (int w : {b.hc.down, b.hc.up, b.hc.inject}) mark(is_drafter, w);
-      }
-      if (hc_dq != DraftQuant::kNone) {
+        const DraftQuant mtp_hc_q =
+            (q.mtp == DraftQuant::kNvfp4 && bo.draft_weights == interfaces::DraftWeightsMode::kNvfp4)
+                ? DraftQuant::kNvfp4
+                : hc_dq;
+        for (int w : {b.hc.down, b.hc.up, b.hc.inject}) mark_linear(w, mtp_hc_q);
+      } else if (hc_dq != DraftQuant::kNone) {
         for (int w : {b.hc.down, b.hc.up, b.hc.inject})
           if (w >= 0 && w < nw) hc_q[size_t(w)] = hc_dq;
       }
@@ -2488,17 +2544,37 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
         for (int w : {b.mlp.gate, b.mlp.up, b.mlp.down}) mark_linear(w, q.mtp);
       }
     } else if (b.kind == FLYX_BLOCK_MOE) {
-      // The experts are the offload plan's (offload.experts: every MoE block's, an MTP drafter's included).
+      const int first_exp = b.moe.separate_gate_up ? b.moe.gate : b.moe.gate_up;
+      const bool compacted_now =
+          is_mtp_blk[size_t(i)] && q.mtp == DraftQuant::kNvfp4 && first_exp >= 0 && first_exp < nw &&
+          b.moe.down >= 0 && b.moe.down < nw && !is_expert[size_t(first_exp)] && !is_expert[size_t(b.moe.down)] &&
+          mtp_moe_compact_nvfp4(*desc, bo, b.moe, bo.draft_weights == interfaces::DraftWeightsMode::kNvfp4);
+      // The experts are the offload plan's (offload.experts: every non-compacted MoE block's).
       // Separately stored gate and up give up experts on mapped pages only (OffloadPlan::separate_resident); whether the
       // driver maps them is asked only where the split leaves the layer cold experts, as make_plan asks it.
-      if (!b.moe.separate_gate_up || bo.gpu_experts >= b.moe.n_experts ||
-          (bo.expert_direct && expert_pages_supported()))
+      if (!compacted_now && (!b.moe.separate_gate_up || bo.gpu_experts >= b.moe.n_experts ||
+                             (bo.expert_direct && expert_pages_supported())))
         out->experts_per_layer = std::max(out->experts_per_layer, b.moe.n_experts);
       if (is_mtp_blk[size_t(i)]) {
         mark_norm(is_drafter, b.moe.norm);
-        for (int w : {b.moe.router, b.moe.router_bias, b.moe.shared_router, b.moe.shared_gate, b.moe.shared_up,
-                      b.moe.shared_down})
-          mark(is_drafter, w);
+        for (int w : {b.moe.router, b.moe.router_bias, b.moe.shared_router}) mark(is_drafter, w);
+        if (b.moe.has_shared)
+          for (int w : {b.moe.shared_gate, b.moe.shared_up, b.moe.shared_down}) mark_linear(w, q.mtp);
+        const std::vector<int> exp_ws = b.moe.separate_gate_up
+                                            ? std::vector<int>{b.moe.gate, b.moe.up, b.moe.down}
+                                            : std::vector<int>{b.moe.gate_up, b.moe.down};
+        if (compacted_now) {
+          for (int w : exp_ws) mark(is_mtp_exp_w, w);
+          mtp_compact_exp_bytes = size_add(mtp_compact_exp_bytes, mtp_moe_nvfp4_bytes(b.moe));
+        } else {
+          uint64_t cur_exp = 0;
+          for (int w : exp_ws) cur_exp = size_add(cur_exp, offload_exp_resident(w, b.moe.n_experts));
+          mtp_offload_exp_cur = size_add(mtp_offload_exp_cur, cur_exp);
+          if (cur_exp > 0 && mtp_moe_compact_nvfp4(*desc, bo, b.moe, /*compact_packed=*/true)) {
+            const uint64_t nvfp4_exp = mtp_moe_nvfp4_bytes(b.moe);
+            if (cur_exp > nvfp4_exp) mtp_exp_savings = size_add(mtp_exp_savings, cur_exp - nvfp4_exp);
+          }
+        }
       }
     } else if (b.kind == FLYX_BLOCK_DSPARK) {
       // Its block's norms, vectors, Markov head and joint projection stay as stored (dspark(): not quantized).
@@ -2656,7 +2732,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     if (!v || is_vis[size_t(i)]) continue;
     if (!streamed.host_weight.empty() && streamed.host_weight[size_t(i)] && !is_drafter[size_t(i)] &&
         !is_dv_w[size_t(i)] && !is_expert[size_t(i)]) continue;
-    if (is_expert[size_t(i)]) {
+    if (is_expert[size_t(i)] || is_mtp_exp_w[size_t(i)]) {
       continue;
     } else if (is_drafter[size_t(i)] && drafter_held[size_t(i)]) {
       cur_draft_bytes += *drafter_held[size_t(i)];
@@ -2720,8 +2796,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
         2ull * state.layers * state.n_kv * head_bytes;
   }
   target_bytes = size_add(target_bytes, ple_bytes);
-  out->draft_weights_bytes = cur_draft_bytes + dv_bytes + block_extra;
-  out->draft_compact_savings = cur_draft_bytes > nvfp4_draft_bytes ? cur_draft_bytes - nvfp4_draft_bytes : 0;
+  out->draft_weights_bytes = size_add(cur_draft_bytes + dv_bytes + block_extra,
+                                      size_add(mtp_compact_exp_bytes, mtp_offload_exp_cur));
+  out->draft_compact_savings = size_add(
+      cur_draft_bytes > nvfp4_draft_bytes ? cur_draft_bytes - nvfp4_draft_bytes : 0, mtp_exp_savings);
   out->offload_pinned_bytes = offload.pinned_bytes;
   out->offload_pageable_bytes = offload.pageable_bytes;
   out->cpu_experts = offload.cold.pairs != 0;  // ColdShape::include: a layer's cold experts on the CPU
@@ -2729,7 +2807,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   // mapped expert pages and post-packing allocations bypass the arena.
   const uint64_t arena_base = size_add(
       size_add(target_bytes, vision_gpu_bytes),
-      size_add(out->draft_weights_bytes - dv_extra,
+      size_add(out->draft_weights_bytes - dv_extra - mtp_offload_exp_cur,
                size_add(offload.resident_expert_bytes - offload.mapped_expert_bytes,
                         offload.workspace_bytes - offload.post_bind_workspace_bytes)));
   const uint64_t direct_bytes =

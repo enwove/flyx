@@ -349,6 +349,7 @@ void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx);
 void test_pageable_kv_ops();
 void test_ring_publish();
 void test_quantize_nvfp4();
+void test_quantize_nvfp4_experts();
 void test_hc();
 void test_sparse_index();
 void test_sparse_index_wide(bool fp8, bool rotary);

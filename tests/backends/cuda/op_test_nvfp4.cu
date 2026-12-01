@@ -64,6 +64,77 @@ void test_quantize_nvfp4() {
   if (!same) ++g_fail;
 }
 
+void test_quantize_nvfp4_experts() {
+  std::printf("nvfp4 per-expert quantization\n");
+  seed("nvfp4 per-expert quantization");
+  const int E = 7, N = 37, K = 128;
+  Vec w = randv(size_t(E) * N * K);
+  for (int e = 0; e < E; ++e) {
+    const double mult = (e == 2) ? 20.0 : (e == 5) ? 0.05 : 1.0;
+    for (int i = 0; i < N * K; ++i) {
+      size_t idx = (size_t(e) * N) * K + size_t(i);
+      if (e == 3) w[idx] = 0.0;  // an all-zero expert
+      else w[idx] *= mult;
+      if (e != 3 && i % 13 == 0) w[idx] *= 8.0;  // spread of block maxima inside each expert
+    }
+  }
+  round_bf16(w);
+  bf16* dw = up_bf16(w);
+  const size_t total_rows = size_t(E) * N;
+  uint8_t *dq = dev<uint8_t>(total_rows * K / 2), *ds = dev<uint8_t>(total_rows * K / 16);
+  float* drs = dev<float>(E);
+  quantize_nvfp4_experts(dw, E, N, K, dq, ds, drs, 0);
+  std::vector<uint8_t> q(total_rows * K / 2), sc(total_rows * K / 16);
+  std::vector<float> rs(E);
+  CK(cudaMemcpy(q.data(), dq, q.size(), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(sc.data(), ds, sc.size(), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(rs.data(), drs, rs.size() * 4, cudaMemcpyDeviceToHost));
+
+  double worst = 0;
+  for (int e = 0; e < E; ++e) {
+    for (int n = 0; n < N; ++n) {
+      const size_t row = size_t(e) * N + size_t(n);
+      for (int b = 0; b < K / 16; ++b) {
+        double bmax = 0;
+        for (int i = 0; i < 16; ++i) bmax = std::max(bmax, std::fabs(w[row * K + b * 16 + i]));
+        const double scale = ops::e4m3_to_double(sc[row * (K / 16) + b]) * rs[e];
+        for (int i = 0; i < 16; ++i) {
+          const int k = b * 16 + i;
+          const uint8_t byte = q[row * (K / 2) + k / 2];
+          const double v = ops::e2m1_to_double((k & 1) ? byte >> 4 : byte & 0xF) * scale;
+          if (bmax > 0) worst = std::max(worst, std::fabs(v - w[row * K + k]) / bmax);
+          else worst = std::max(worst, std::fabs(v));
+        }
+      }
+    }
+  }
+  const double limit = 1.0 / 6 * 1.07;
+  const bool ok = worst <= limit;
+  std::printf("  %-4s %-48s %.3f (limit %.3f)\n", ok ? "ok" : "FAIL", "round trip: |error| / block max", worst, limit);
+  if (!ok) ++g_fail;
+
+  // Expert-chunked streaming on a stream must match whole-tensor quantization bit for bit.
+  uint8_t *dq2 = dev<uint8_t>(total_rows * K / 2), *ds2 = dev<uint8_t>(total_rows * K / 16);
+  float* drs2 = dev<float>(E);
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreate(&st));
+  for (int e0 = 0; e0 < E; e0 += 3) {
+    const int ne = std::min(3, E - e0);
+    quantize_nvfp4_experts(dw + size_t(e0) * N * K, ne, N, K, dq2 + size_t(e0) * N * K / 2,
+                           ds2 + size_t(e0) * N * K / 16, drs2 + e0, st);
+  }
+  CK(cudaStreamSynchronize(st));
+  CK(cudaStreamDestroy(st));
+  std::vector<uint8_t> q2(q.size()), sc2(sc.size());
+  std::vector<float> rs2(E);
+  CK(cudaMemcpy(q2.data(), dq2, q2.size(), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(sc2.data(), ds2, sc2.size(), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(rs2.data(), drs2, rs2.size() * 4, cudaMemcpyDeviceToHost));
+  const bool same = q == q2 && sc == sc2 && std::memcmp(rs.data(), rs2.data(), rs.size() * 4) == 0;
+  std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", "expert-chunked streaming == whole tensor (bit-identical)");
+  if (!same) ++g_fail;
+}
+
 void test_gemm_w4a4(int M, int N, int K) {
   std::printf("W4A4 prefill GEMM (%d x %d x %d)\n", M, N, K);
   seed("w4a4", M, N, K);

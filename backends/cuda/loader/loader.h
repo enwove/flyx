@@ -77,6 +77,7 @@ class WeightLoader {
   WeightLoader& operator=(const WeightLoader&) = delete;
 
   flyx_bmodel* model() const { return m_; }
+  const flyx_model_desc& desc() const { return *desc_; }
   const LoadTimes& times() const { return times_; }
 
   // Wait for any in-flight asynchronous packed-weight copies and release the staging buffers and worker pool.
@@ -120,6 +121,9 @@ class WeightLoader {
   Lin lin_stack(const std::vector<int>& ws, int* rows_out = nullptr, const std::vector<RowOrder>& orders = {});
   // A 3D stacked MoE expert weight [E, N, K] (NVFP4 with optional per-expert scale2, packed GGML blocks, or bf16).
   ExpertMat expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold);
+  // Compact 3D MTP MoE expert weight stream-quantized directly into per-expert NVFP4; when w_up >= 0, stacks
+  // gate[e] [N0, K] and up[e] [N0, K] into a single [E, 2*N0, K] ExpertMat.
+  ExpertMat expert_mat_nvfp4(int w, int w_up = -1);
   // Drafter linear with zero-spike GPU streaming quantization directly into NVFP4 or Q8_0 when requested.
   Lin lin_quant(int w, DraftQuant q) { return lin_stack_quant({w}, q); }
   Lin lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int* rows_out = nullptr,
@@ -152,6 +156,7 @@ class WeightLoader {
   void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
 
   flyx_bmodel* m_ = nullptr;
+  const flyx_model_desc* desc_ = nullptr;
   const flyx_weight* weights_ = nullptr;
   int n_weights_ = 0;
   mutable std::vector<bool> asked_;          // t(w) was called
@@ -163,6 +168,7 @@ class WeightLoader {
   std::unordered_map<int, std::shared_ptr<ColdMatrix>> cold_experts_;
   std::map<std::vector<int>, std::string> mixed_;  // lin_stack's stacks of several formats, for finish()'s report
   std::unordered_map<int, ExpertMat> experts_;  // 3D expert tensors uploaded once (shared across loop passes)
+  std::map<std::pair<int, int>, ExpertMat> experts_nvfp4_;  // compact NVFP4 MTP expert tensors keyed by (w, w_up)
   std::unique_ptr<PackedQuantScratch> packed_scratch_;
   std::unique_ptr<LoadStaging> staging_;     // destroyed before packed_scratch_ (syncs st before scratch frees)
   std::unique_ptr<RowPool> pool_;            // destroyed before staging_ if unwinding without finish()

@@ -423,6 +423,7 @@ void ggml_nvfp4_planes(const flyx_tensor_view* v, const std::function<size_t(siz
 // ---- WeightLoader --------------------------------------------------------------------------
 WeightLoader::WeightLoader(flyx_bmodel* model, const flyx_model_desc& desc)
     : m_(model),
+      desc_(&desc),
       weights_(desc.weights),
       n_weights_(desc.n_weights),
       asked_(size_t(std::max(desc.n_weights, 0))) {}
@@ -936,6 +937,177 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
   em.rs = gains;
   if (cold) cold->resident = {dst, nullptr, gains};
   return experts_[w] = em;
+}
+
+ExpertMat WeightLoader::expert_mat_nvfp4(int w, int w_up) {
+  const std::pair<int, int> key{w, w_up};
+  if (auto it = experts_nvfp4_.find(key); it != experts_nvfp4_.end()) return it->second;
+  const auto* v0 = t(w);
+  const auto* v1 = w_up >= 0 ? t(w_up) : nullptr;
+  if (v0->ndim != 3 || (v1 && (v1->ndim != 3 || v1->shape[0] != v0->shape[0] || v1->shape[1] != v0->shape[1] ||
+                               v1->shape[2] != v0->shape[2])))
+    throw std::runtime_error(std::string(v0->name) + ": invalid 3D MTP MoE expert dimensions");
+  const size_t E = size_t(v0->shape[0]), N0 = size_t(v0->shape[1]), K = size_t(v0->shape[2]);
+  if (E == 0 || N0 == 0 || K == 0 || (K % 64) != 0)
+    throw std::runtime_error(std::string(v0->name) + ": MTP MoE NVFP4 width must be a positive multiple of 64");
+  const size_t N = v1 ? 2 * N0 : N0;
+  const size_t total_rows = E * N;
+
+  ExpertMat em{};
+  em.n_experts = int(E);
+  em.N = int(N);
+  uint8_t* q_dev = m_->alloc<uint8_t>(total_rows * K / 2);
+  uint8_t* s_dev = m_->alloc<uint8_t>(total_rows * K / 16);
+  float* rs_dev = m_->alloc<float>(E);
+  em.q = q_dev;
+  em.s = s_dev;
+  em.rs = rs_dev;
+
+  const bool packed0 = m_->opt.packed_blocks && blocks_supported(v0->dtype, int(K));
+  const bool packed1 = v1 && m_->opt.packed_blocks && blocks_supported(v1->dtype, int(K));
+
+  auto expert_gain = [&](int idx, size_t e) -> double {
+    const auto* s2 = weights_[idx].scale2;
+    if (!s2) return 1.0;
+    const size_t sn = numel(s2);
+    if (sn == E) return flyx::ops::load(s2, e);
+    if (sn == 1) return flyx::ops::load(s2, 0);
+    throw std::runtime_error(std::string(t(idx)->name) + ": unexpected per-expert scale length");
+  };
+
+  auto fill_float_part = [&](int idx, const flyx_tensor_view* vp, size_t e0, size_t ne, size_t row_off,
+                             uint16_t* dst_bf16) {
+    if (!numbers(vp)) throw std::runtime_error(std::string(vp->name) + ": unsupported MTP MoE expert dtype");
+    const size_t row_bytes = K * sizeof(uint16_t);
+    parallel_rows(ne * N0, [&](size_t a, size_t end) {
+      for (size_t idx_row = a; idx_row < end; ++idx_row) {
+        const size_t el = idx_row / N0, r = idx_row % N0;
+        const size_t dst_r = el * N + row_off + r;
+        const size_t src_r = (e0 + el) * N0 + r;
+        const double g = expert_gain(idx, e0 + el);
+        if (vp->dtype == FLYX_DT_BF16 && g == 1.0) {
+          std::memcpy(dst_bf16 + dst_r * K, static_cast<const uint8_t*>(vp->data) + src_r * row_bytes, row_bytes);
+        } else {
+          const size_t from = src_r * K;
+          for (size_t k = 0; k < K; ++k)
+            dst_bf16[dst_r * K + k] = float_to_bf16(static_cast<float>(flyx::ops::load(vp, from + k) * g));
+        }
+      }
+    });
+  };
+
+  if (packed0 || packed1) {
+    blocks_init();
+    size_t max_row_bytes = 0, max_row_scales = 0;
+    auto measure_packed = [&](const flyx_tensor_view* vp) {
+      const BlockLayout lo = blocks_layout(vp->dtype);
+      const size_t per_row = K / size_t(lo.values);
+      max_row_bytes = std::max(max_row_bytes, per_row * size_t(lo.stride));
+      max_row_scales = std::max(max_row_scales, per_row * size_t(lo.scales));
+    };
+    if (packed0) measure_packed(v0);
+    if (packed1) measure_packed(v1);
+
+    if (!staging_) staging_ = std::make_unique<LoadStaging>();
+    if (!packed_scratch_) packed_scratch_ = std::make_unique<PackedQuantScratch>();
+    cudaStream_t st = staging_->st;
+    const size_t kExpChunk = std::max<size_t>(1, (size_t(16) << 20) / (N * K * sizeof(float)));
+    packed_scratch_->ensure(kExpChunk * N, max_row_bytes, max_row_scales, K, st);
+    int* dids = packed_scratch_->dids;
+    uint8_t* d_data = packed_scratch_->d_data;
+    uint16_t* d_scales = packed_scratch_->d_scales;
+    float* f32 = packed_scratch_->f32;
+    bf16* b16 = packed_scratch_->b16;
+
+    std::vector<uint8_t> h_data(kExpChunk * N0 * max_row_bytes);
+    std::vector<uint16_t> h_scales(kExpChunk * N0 * max_row_scales);
+    std::vector<uint16_t> h_bf16((!packed0 || (v1 && !packed1)) ? kExpChunk * N * K : 0);
+
+    for (size_t e0 = 0; e0 < E; e0 += kExpChunk) {
+      const size_t ne = std::min(kExpChunk, E - e0);
+      auto stage_part = [&](int idx, const flyx_tensor_view* vp, bool is_packed, size_t row_off) {
+        if (is_packed) {
+          const BlockLayout lo = blocks_layout(vp->dtype);
+          const size_t per_row = K / size_t(lo.values);
+          const size_t row_bytes = per_row * size_t(lo.stride);
+          const size_t row_scales = per_row * size_t(lo.scales);
+          const size_t file_row = per_row * size_t(lo.bytes);
+          const size_t nrows = ne * N0;
+          const auto* file = static_cast<const uint8_t*>(vp->data) + e0 * N0 * file_row;
+          times_.file_bytes += nrows * file_row;
+          const double t0 = load_clock();
+          parallel_rows(nrows, [&](size_t a, size_t end) {
+            blocks_pack(vp->dtype, file + a * file_row, (end - a) * per_row, h_data.data() + a * row_bytes,
+                        h_scales.data() + a * row_scales);
+          });
+          times_.pack_s += load_clock() - t0;
+          CK(cudaMemcpyAsync(d_data, h_data.data(), nrows * row_bytes, cudaMemcpyHostToDevice, st));
+          CK(cudaMemcpyAsync(d_scales, h_scales.data(), nrows * row_scales * sizeof(uint16_t), cudaMemcpyHostToDevice,
+                             st));
+          const BlockMat chunk_bm{d_data, d_scales, vp->dtype, int(nrows), false};
+          embed_blocks(dids, chunk_bm, int(K), f32, int(nrows), st);
+          if (!v1) {
+            rows_to_bf16(f32, int(K), int(nrows), int(K), b16, st);
+          } else {
+            for (size_t el = 0; el < ne; ++el)
+              rows_to_bf16(f32 + el * N0 * K, int(K), int(N0), int(K), b16 + (el * N + row_off) * K, st);
+          }
+        } else {
+          fill_float_part(idx, vp, e0, ne, row_off, h_bf16.data());
+          if (!v1) {
+            CK(cudaMemcpyAsync(b16, h_bf16.data(), ne * N0 * K * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
+          } else {
+            for (size_t el = 0; el < ne; ++el)
+              CK(cudaMemcpyAsync(b16 + (el * N + row_off) * K, h_bf16.data() + (el * N + row_off) * K,
+                                 N0 * K * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
+          }
+        }
+      };
+      stage_part(w, v0, packed0, 0);
+      if (v1) stage_part(w_up, v1, packed1, N0);
+      quantize_nvfp4_experts(b16, int(ne), int(N), int(K), q_dev + e0 * N * K / 2, s_dev + e0 * N * K / 16,
+                             rs_dev + e0, st);
+      CK(cudaStreamSynchronize(st));
+    }
+    return experts_nvfp4_[key] = em;
+  }
+
+  // Pure floating-point (BF16/F16/F32/F64/F8E4M3) experts: stream via double-buffered pinned + device staging.
+  const size_t exp_bf16_bytes = N * K * sizeof(uint16_t);
+  if (!staging_) staging_ = std::make_unique<LoadStaging>();
+  LoadStaging& S = *staging_;
+  if (exp_bf16_bytes <= LoadStaging::kBytes) {
+    S.ensure_quant_staging(exp_bf16_bytes);
+    const size_t stage_cap = std::min(LoadStaging::kBytes, S.d_quant_bytes);
+    const size_t kExpChunk = std::max<size_t>(1, stage_cap / exp_bf16_bytes);
+    for (size_t e0 = 0; e0 < E; e0 += kExpChunk) {
+      const size_t ne = std::min(kExpChunk, E - e0);
+      const int b = S.next;
+      S.next ^= 1;
+      CK(cudaEventSynchronize(S.slots[b].done));
+      auto* hp = reinterpret_cast<uint16_t*>(S.slots[b].buf);
+      fill_float_part(w, v0, e0, ne, 0, hp);
+      if (v1) fill_float_part(w_up, v1, e0, ne, N0, hp);
+      CK(cudaMemcpyAsync(S.d_quant[b], hp, ne * exp_bf16_bytes, cudaMemcpyHostToDevice, S.st));
+      quantize_nvfp4_experts(S.d_quant[b], int(ne), int(N), int(K), q_dev + e0 * N * K / 2, s_dev + e0 * N * K / 16,
+                             rs_dev + e0, S.st);
+      CK(cudaEventRecord(S.slots[b].done, S.st));
+    }
+  } else {
+    // Oversized single expert (> 32 MiB in BF16): stream 1 expert at a time through packed_scratch_->b16.
+    if (!packed_scratch_) packed_scratch_ = std::make_unique<PackedQuantScratch>();
+    packed_scratch_->ensure(N, 0, 0, K, S.st);
+    std::vector<uint16_t> h_bf16(N * K);
+    for (size_t e0 = 0; e0 < E; ++e0) {
+      fill_float_part(w, v0, e0, 1, 0, h_bf16.data());
+      if (v1) fill_float_part(w_up, v1, e0, 1, N0, h_bf16.data());
+      CK(cudaMemcpyAsync(packed_scratch_->b16, h_bf16.data(), exp_bf16_bytes, cudaMemcpyHostToDevice, S.st));
+      quantize_nvfp4_experts(packed_scratch_->b16, 1, int(N), int(K), q_dev + e0 * N * K / 2,
+                             s_dev + e0 * N * K / 16, rs_dev + e0, S.st);
+      CK(cudaStreamSynchronize(S.st));
+    }
+  }
+  return experts_nvfp4_[key] = em;
 }
 
 PackedQuantScratch::~PackedQuantScratch() {

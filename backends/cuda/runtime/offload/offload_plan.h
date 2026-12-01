@@ -53,4 +53,43 @@ struct OffloadPlan {
 // back to the pinned budget, which Windows counts their pages against (DXGI's non-local usage); 0 for an open.
 OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned = 0);
 uint64_t query_pinned_budget(const BackendOptions& options);
+
+// Whether a 3D MoE expert weight [E, N, K] can be stream-quantized to compact per-expert NVFP4 at load without
+// inflating already-narrow GGML quantizations (mirrors WeightLoader::lin_stack_quant's >= 10% savings guard).
+inline bool expert_can_compact_nvfp4(const flyx_weight& w, bool packed_blocks, bool compact_packed) {
+  if (!w.t || w.t->ndim != 3) return false;
+  const int64_t E = w.t->shape[0], N = w.t->shape[1], K = w.t->shape[2];
+  if (E <= 0 || N <= 0 || K <= 0 || K > INT_MAX || (K % 64) != 0) return false;
+  if (w.t->dtype == FLYX_DT_NVFP4 || w.t->dtype == FLYX_DT_GGML_NVFP4) return false;
+  if (packed_blocks && blocks_supported(w.t->dtype, int(K))) {
+    if (!compact_packed || w.scale2) return false;
+    const BlockLayout lo = blocks_layout(w.t->dtype);
+    const size_t per_row = size_t(K) / size_t(lo.values);
+    const size_t packed_b = size_mul(size_mul(size_t(E), size_t(N)),
+                                     per_row * (size_t(lo.stride) + size_t(lo.scales) * sizeof(uint16_t)));
+    const size_t nvfp4_b = size_mul(size_mul(size_t(E), size_t(N)), size_t(K)) / 2 +
+                           size_mul(size_mul(size_t(E), size_t(N)), size_t(K)) / 16 + size_t(E) * sizeof(float);
+    return packed_b * 10 >= nvfp4_b * 11;
+  }
+  return w.t->dtype == FLYX_DT_BF16 || w.t->dtype == FLYX_DT_F16 || w.t->dtype == FLYX_DT_F32 ||
+         w.t->dtype == FLYX_DT_F64 || w.t->dtype == FLYX_DT_F8E4M3;
+}
+
+// Whether an MTP MoE block's expert projections all qualify for compact resident NVFP4 (stacking separate gate/up
+// into [E, 2*I, H] + down [E, H, I]).
+inline bool mtp_moe_compact_nvfp4(const flyx_model_desc& d, const BackendOptions& o, const flyx_moe_block& f,
+                                  bool compact_packed) {
+  auto ok = [&](int w) {
+    return w >= 0 && w < d.n_weights && expert_can_compact_nvfp4(d.weights[w], o.packed_blocks, compact_packed);
+  };
+  return (f.separate_gate_up ? (ok(f.gate) && ok(f.up)) : ok(f.gate_up)) && ok(f.down);
+}
+
+// Exact resident GPU bytes for an MTP MoE block compacted to stacked NVFP4 gate_up [E, 2*I, H] + down [E, H, I].
+inline uint64_t mtp_moe_nvfp4_bytes(const flyx_moe_block& f) {
+  const uint64_t E = uint64_t(f.n_experts), H = uint64_t(f.hidden), I = uint64_t(f.inter);
+  const uint64_t gu = E * (2 * I) * H / 2 + E * (2 * I) * H / 16 + E * sizeof(float);
+  const uint64_t dn = E * H * I / 2 + E * H * I / 16 + E * sizeof(float);
+  return gu + dn;
+}
 }  // namespace flyx::cuda

@@ -474,6 +474,9 @@ bool gemm_mt_cfg_compiled(int cfg);  // a kMtConfigs index
 // the layout gemm_fp4 reads) of a bf16 matrix W [N, K], K % 16 == 0; values
 // round to nearest.
 void quantize_nvfp4(const bf16* W, int N, int K, uint8_t* Q, uint8_t* S, float* RS, cudaStream_t st);
+// Per-expert NVFP4 copy (codes Q [E][N][K/2], e4m3 block scales S [E][N][K/16], per-expert scales RS [E],
+// matching ExpertMat's layout) of a bf16 3D expert tensor W [E, N, K], K % 16 == 0; values round to nearest.
+void quantize_nvfp4_experts(const bf16* W, int E, int N, int K, uint8_t* Q, uint8_t* S, float* RS, cudaStream_t st);
 // Q8_0 copy of a bf16 matrix W [N, K], K % 32 == 0, as the block kernels hold a GGUF's Q8_0 weights (payload [N][K /
 // 32][32] codes, scales [N][K / 32] binary16): d = binary16(max |w| / 127) a block of 32, q = round(w / d).
 void quantize_q8_0(const bf16* W, int N, int K, uint8_t* payload, uint16_t* scales, cudaStream_t st);

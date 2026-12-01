@@ -40,11 +40,12 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
+    if (std::strcmp(argv[2], "quantize_nvfp4_experts") == 0) filtered_test = test_quantize_nvfp4_experts;
   }
   if (argc != 1 && !filtered_test) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
-                 "separate_gate_up|hybrid_gate_up|hc]\n");
+                 "separate_gate_up|hybrid_gate_up|hc|quantize_nvfp4_experts]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -169,6 +170,7 @@ int main(int argc, char** argv) {
       test_attention_fp8(hd, hd / 2, 8, 2, 37, 300, 1e4);
     }
   test_quantize_nvfp4();
+  test_quantize_nvfp4_experts();
   test_fused_producers();
   test_lora();
   test_lora_kernels();
