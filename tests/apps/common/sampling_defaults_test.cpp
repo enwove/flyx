@@ -92,16 +92,109 @@ void precedence() {
   cli.thinking_profile = Mode::ThinkingCoding;
   auto coding = sampling_defaults(h, cli);
   check_row(coding.get(Mode::Thinking), .25f, .95f, 0, 0, "operator selects curated coding row");
+  check_row(coding.get(Mode::Thinking, false, true), .8f, .95f, 0, 1.5f,
+            "explicit thinking profile overrides operator thinking_coding");
   check_row(coding.get(Mode::NonThinking), .9f, .8f, 0, 1.5f, "operator leaves non-thinking selection alone");
   cli.temperature = .5f;
-  auto r = sampling_defaults(h, cli).thinking;
+  auto coding_with_cli = sampling_defaults(h, cli);
+  auto r = coding_with_cli.thinking;
   check(r.temperature.value == .5f && r.temperature.origin == Origin::Cli, "explicit CLI wins");
+  check(coding_with_cli.get(Mode::Thinking, false, true).temperature.value == .5f &&
+            coding_with_cli.get(Mode::Thinking, false, true).presence_penalty.value == 1.5f,
+        "explicit thinking profile still inherits CLI numeric override");
   SamplingFields request;
   request.temperature = -0.f;
   r.overlay(request, Origin::Request);
   check(r.params().temperature == 0 && !std::signbit(r.params().temperature) &&
         r.describe()["temperature"]["origin"] == "request", "explicit request wins");
   check(d.thinking.temperature.value == .8f, "request left the loaded defaults untouched");
+
+  // 0.8B vision row when switching back to explicit thinking under --sampling-profile thinking_coding.
+  ChatSamplingOptions coding_only;
+  coding_only.thinking_profile = Mode::ThinkingCoding;
+  auto d08 = sampling_defaults(gguf("qwen35", "Qwen3.5-0.8B"), coding_only);
+  check_row(d08.get(Mode::Thinking, false, false), .6f, .95f, 20, 0, "0.8B coding text row");
+  check_row(d08.get(Mode::Thinking, false, true), 1.f, .95f, 20, 1.5f, "0.8B explicit general thinking text row");
+  check_row(d08.get(Mode::Thinking, true, true), .6f, .95f, 20, 0, "0.8B explicit general thinking vision row");
+}
+
+void flyx_identities() {
+  // Local BF16 directory conversion without --repo (README front matter lists Qwen/Qwen3.5-4B-Base).
+  json bf16_local = {{"arch", "qwen35"},
+                     {"source", {{"model", "Qwen3.5-4B"}, {"base_models", {"Qwen/Qwen3.5-4B-Base"}}}}};
+  auto d = sampling_defaults(bf16_local, {});
+  check(d.profile_model == "Qwen/Qwen3.5-4B", "local BF16 Qwen3.5-4B dir matches profile");
+  check_row(d.thinking, 1.f, .95f, 20, 1.5f, "local BF16 Qwen3.5-4B thinking defaults");
+  check_row(d.non_thinking, .7f, .8f, 20, 1.5f, "local BF16 Qwen3.5-4B non-thinking defaults");
+
+  // Local BF16 directory without base_models (e.g. Qwen3.5-27B README has no base_model field).
+  json bf16_27b = {{"arch", "qwen35"}, {"source", {{"model", "Qwen3.5-27B"}, {"base_models", json::array()}}}};
+  check(sampling_defaults(bf16_27b, {}).profile_model == "Qwen/Qwen3.5-27B", "local BF16 27B dir matches profile");
+
+  // Local Qwen3 BF16 directory conversion.
+  json q3_local = {{"arch", "qwen3"}, {"source", {{"model", "Qwen3-8B"}, {"base_models", {"Qwen/Qwen3-8B-Base"}}}}};
+  d = sampling_defaults(q3_local, {});
+  check(d.profile_model == "Qwen/Qwen3-8B", "local BF16 Qwen3-8B dir matches profile");
+  check_row(d.non_thinking, .7f, .8f, 20, 0, "local BF16 Qwen3-8B non-thinking defaults");
+
+  // Local NVFP4 directory conversion (e.g. AxionML/Qwen3.5-4B-NVFP4 downloaded locally without --repo).
+  json nvfp4_local = {{"arch", "qwen35"},
+                      {"quant", {{"format", "nvfp4"}}},
+                      {"source", {{"model", "Qwen3.5-4B-NVFP4"}, {"base_models", {"Qwen/Qwen3.5-4B"}}}}};
+  d = sampling_defaults(nvfp4_local, {});
+  check(d.profile_model == "Qwen/Qwen3.5-4B", "local NVFP4 Qwen3.5-4B dir matches profile");
+  check_row(d.non_thinking, .7f, .8f, 20, 1.5f, "local NVFP4 Qwen3.5-4B non-thinking presence penalty is 1.5");
+
+  // Quantized conversion with explicit third-party --repo and official base_model provenance.
+  json nvfp4_repo = nvfp4_local;
+  nvfp4_repo["source"]["repo"] = "AxionML/Qwen3.5-4B-NVFP4";
+  check(sampling_defaults(nvfp4_repo, {}).profile_model == "Qwen/Qwen3.5-4B",
+        "third-party NVFP4 repo with matching name and official base_model matches profile");
+
+  // Local NVFP4 directory with no README base_models or retaining the official -Base entry.
+  json nvfp4_no_readme = {{"arch", "qwen35"}, {"quant", {{"format", "nvfp4"}}}, {"source", {{"model", "Qwen3.5-4B-NVFP4"}}}};
+  check(sampling_defaults(nvfp4_no_readme, {}).profile_model == "Qwen/Qwen3.5-4B",
+        "local NVFP4 dir without README matches official name + quant suffix");
+  json nvfp4_base_entry = nvfp4_no_readme;
+  nvfp4_base_entry["source"]["base_models"] = {"Qwen/Qwen3.5-4B-Base"};
+  check(sampling_defaults(nvfp4_base_entry, {}).profile_model == "Qwen/Qwen3.5-4B",
+        "local NVFP4 dir retaining official -Base entry matches profile");
+
+  // Rejections: third-party repos without provenance, fine-tunes, Base quantizations, merges, wrong arch, baked LoRA.
+  json third_party_no_base = nvfp4_no_readme;
+  third_party_no_base["source"]["repo"] = "acme/Qwen3.5-4B-NVFP4";
+  check(sampling_defaults(third_party_no_base, {}).profile_model.empty(),
+        "third-party quantized repo without base_models cannot inherit profile");
+
+  for (const char* bad_name : {"Domain-Qwen3.5-4B-NVFP4", "Qwen3.5-4B-Coder-NVFP4", "Qwen3.5-4B-Base-NVFP4",
+                               "Qwen3.5-4B-QUASAR-NVFP4", "Qwen3.5-4B-NVFP4-"}) {
+    json bad = nvfp4_local;
+    bad["source"]["model"] = bad_name;
+    check(sampling_defaults(bad, {}).profile_model.empty(),
+          std::string("quantized non-official name rejected: ") + bad_name);
+  }
+
+  json unquantized_finetune = {{"arch", "qwen35"},
+                               {"source", {{"model", "Qwen3.5-4B"}, {"base_models", {"Qwen/Qwen3.5-4B"}}}}};
+  check(sampling_defaults(unquantized_finetune, {}).profile_model.empty(),
+        "unquantized local dir with base_model pointing to instruct checkpoint is treated as fine-tune");
+
+  json multi_base = nvfp4_local;
+  multi_base["source"]["base_models"] = {"Qwen/Qwen3.5-4B", "acme/helper"};
+  check(sampling_defaults(multi_base, {}).profile_model.empty(), "multi-base merge cannot inherit profile");
+
+  json conflicting_official = {{"arch", "qwen35"},
+                               {"source", {{"repo", "Qwen/Qwen3.5-4B"}, {"base_models", {"acme/other"}}}}};
+  check(sampling_defaults(conflicting_official, {}).profile_model.empty(),
+        "official source.repo with conflicting base_models is rejected");
+
+  json wrong_arch = nvfp4_local;
+  wrong_arch["arch"] = "qwen3";
+  check(sampling_defaults(wrong_arch, {}).profile_model.empty(), "wrong arch cannot match Qwen3.5 profile");
+
+  json with_lora = bf16_local;
+  with_lora["lora"] = {{"rank", 16}};
+  check(sampling_defaults(with_lora, {}).profile_model.empty(), "baked-in LoRA cannot inherit publisher profile");
 }
 
 void other_metadata() {
@@ -136,6 +229,7 @@ void other_metadata() {
 
 int main() {
   identities();
+  flyx_identities();
   precedence();
   other_metadata();
   return flyx::test::finish("sampling_defaults_test");

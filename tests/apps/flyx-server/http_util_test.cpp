@@ -614,6 +614,56 @@ void test_session_key() {
   check(session_key(request({}), &metadata).empty(), "Anthropic's metadata.user_id is not a session");
 }
 
+void test_read_sampling() {
+  using flyx::ojson;
+  using Mode = flyx::apps::SamplingMode;
+  flyx::apps::SamplingOverrides request;
+  Mode mode;
+  bool explicit_profile = true;
+  std::string err;
+  check(read_sampling({{"top_p", 0}, {"top_k", 20}, {"seed", 7}}, false, &request, &mode, &err, &explicit_profile) &&
+            request.top_k == 1 && request.top_p == 1 && request.seed == 7 && !request.temperature &&
+            mode == Mode::NonThinking && !explicit_profile,
+        "explicit HTTP top_p zero requests one candidate");
+
+  request = {};
+  explicit_profile = true;
+  check(read_sampling(ojson::object(), true, &request, &mode, &err, &explicit_profile) &&
+            mode == Mode::Thinking && !explicit_profile,
+        "omitted sampling_profile leaves explicit_profile false");
+
+  request = {};
+  explicit_profile = true;
+  check(read_sampling({{"sampling_profile", nullptr}}, true, &request, &mode, &err, &explicit_profile) &&
+            mode == Mode::Thinking && !explicit_profile,
+        "null sampling_profile leaves explicit_profile false");
+
+  request = {};
+  explicit_profile = false;
+  check(read_sampling({{"sampling_profile", "thinking"}}, true, &request, &mode, &err, &explicit_profile) &&
+            mode == Mode::Thinking && explicit_profile,
+        "sampling_profile thinking selects Thinking with explicit_profile true");
+
+  request = {};
+  explicit_profile = false;
+  check(read_sampling({{"sampling_profile", "thinking_coding"}}, true, &request, &mode, &err, &explicit_profile) &&
+            mode == Mode::ThinkingCoding && explicit_profile,
+        "sampling_profile thinking_coding selects ThinkingCoding with explicit_profile true");
+
+  for (const ojson& bad : {ojson("thinking"), ojson("thinking_coding")}) {
+    request = {};
+    err.clear();
+    check(!read_sampling({{"sampling_profile", bad}}, false, &request, &mode, &err, &explicit_profile) && !err.empty(),
+          "sampling_profile refused with thinking disabled: " + bad.dump());
+  }
+  for (const ojson& bad : {ojson("non_thinking"), ojson("unknown"), ojson(123), ojson(true)}) {
+    request = {};
+    err.clear();
+    check(!read_sampling({{"sampling_profile", bad}}, true, &request, &mode, &err, &explicit_profile) && !err.empty(),
+          "invalid sampling_profile value refused: " + bad.dump());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -625,13 +675,6 @@ int main() {
   test_forwarded_and_management_policy();
   test_remote_unc_and_device_paths();
   test_session_key();
-  {
-    flyx::apps::SamplingOverrides request;
-    flyx::apps::SamplingMode mode;
-    std::string err;
-    check(flyx::server::read_sampling({{"top_p", 0}, {"top_k", 20}, {"seed", 7}}, false, &request, &mode, &err) &&
-          request.top_k == 1 && request.top_p == 1 && request.seed == 7 && !request.temperature,
-          "explicit HTTP top_p zero requests one candidate");
-  }
+  test_read_sampling();
   return flyx::test::finish("http_util_test");
 }
