@@ -138,11 +138,15 @@ RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const Requ
   return c;
 }
 
-double switch_ms(uint64_t bytes, const LinkModel& link) {
+double switch_ms(uint64_t bytes, const LinkModel& link, uint64_t state_bytes) {
   const double rate = link.switch_bytes_per_ms > 0 ? link.switch_bytes_per_ms
                       : link.bytes_per_ms > 0      ? link.bytes_per_ms
                                                    : kDefaultLinkBytesPerMs;
-  return link.switch_fixed_ms + double(bytes) / rate;
+  const double scale = std::max(1.0, link.switch_scale);
+  const double pages = (link.switch_fixed_ms + double(bytes) / rate) * scale;
+  if (!state_bytes) return pages;
+  return pages + (link.state_bytes_per_ms > 0 ? 2.0 * double(state_bytes) / link.state_bytes_per_ms
+                                              : 2.0 * double(state_bytes) / rate * scale);
 }
 
 double expected_gain(const JointShape& shape, const PlanPoint& now, const PlanPoint& next, const RequestSpan* recent,
@@ -159,13 +163,13 @@ double expected_gain(const JointShape& shape, const PlanPoint& now, const PlanPo
 
 SwitchVerdict judge_switch(const JointShape& shape, const PlanPoint& now, const PlanPoint& next,
                            const RequestSpan& span, uint64_t switch_bytes, double later_ms, const LinkModel& link,
-                           const SwitchPolicy& policy, bool reverses) {
+                           const SwitchPolicy& policy, bool reverses, uint64_t state_bytes) {
   SwitchVerdict v;
   const RequestCost a = request_cost(shape, now, span, link), b = request_cost(shape, next, span, link);
   v.request_ms = a.total();
   v.gain_ms = a.total() - b.total();
   v.later_ms = later_ms;
-  v.cost_ms = switch_ms(switch_bytes, link);
+  v.cost_ms = switch_ms(switch_bytes, link, state_bytes);
   const double margin = (reverses ? 2.0 : 1.0) * policy.cost_factor;
   const int later = std::max(1, policy.horizon) - 1;
   const double over_horizon = v.gain_ms + double(later) * later_ms;

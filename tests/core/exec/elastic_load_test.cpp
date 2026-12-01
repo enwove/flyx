@@ -5,6 +5,7 @@
 // error message mentions VRAM), Gate 4 bit-identical greedy outputs across every degraded tier, and a packed file's
 // recommended drafters tried in order for the longest context.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -134,6 +136,8 @@ int g_partial_grows = 0;
 int g_remap_refusals = 0;
 // Queries (set_expert_residency's -1) that fail with an error: the next this many.
 int g_query_errors = 0;
+// A residency change's driver work beside its copies (which report 1 ms): it takes this much more of the wall clock.
+int g_residency_sleep_ms = 0;
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
 // The estimate sizes the runtime (ABI 63) as the device here takes it: a session g_session_bytes, a prefill pass
 // g_ws_per_row bytes a row.  False: it leaves them to min_runtime_bytes.
@@ -471,6 +475,7 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   out->bytes = uint64_t(std::abs(to - now)) * g_expert_bytes;
   out->pages = uint32_t(out->bytes >> 21);
   out->ms = 1;
+  if (g_residency_sleep_ms > 0 && to != now) std::this_thread::sleep_for(std::chrono::milliseconds(g_residency_sleep_ms));
   g_used_experts = uint32_t(to + 1);
   for (int& l : g_layer_experts) l = std::clamp(l + to - now, 0, g_model_experts);
   g_weights_extra = to > now ? g_sticky_bytes : to < now ? 0 : g_weights_extra;
@@ -612,6 +617,7 @@ void reset_hooks() {
   g_partial_grows = 0;
   g_remap_refusals = 0;
   g_query_errors = 0;
+  g_residency_sleep_ms = 0;
   g_pass_rows.clear();
 }
 
@@ -805,9 +811,10 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     return;
   }
   const flyx_seq_layout at_load = e.kv_layout();
-  const int probed = g_residency_calls;  // the load asked once whether its residency moves
+  // The load asked whether its residency moves, then timed one expert a layer down and back (a move's seed).
+  const int probed = g_residency_calls;
   check(e.plan_dynamic() && e.plan_facts(e.full_session()).experts == 3 && at_load.device_positions < 4096 &&
-            probed == 1,
+            probed == 3 && int(g_used_experts) - 1 == 3,
         "at load three experts of four on the GPU and the session's K/V partly in host memory (" +
             std::to_string(e.plan_facts(e.full_session()).experts) + " experts, " +
             std::to_string(at_load.device_positions) +
@@ -1179,6 +1186,44 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
               !(next.experts == go.experts && next.device_positions == go.device_positions &&
                 next.copies_host == go.copies_host),
           "a failed residency query: the move refused, not the plan from there again (" + qc.why + ")");
+  }
+  {  // A move's price, measured: the load's seed (one expert a layer down and back) gives the pages' rate and fixed time
+     // (here a relocation's 40 ms of driver work beside 1 ms of copies), and a move slower than its price raises the
+     // next ones' (the most it took, here eight times).  At the copy rate alone a 104 -> 105 move was priced 7 ms and
+     // took 1.90 s.
+    setup();
+    g_residency_sleep_ms = 40;
+    Engine m;
+    if (!m.load(model, options(""), &err)) {
+      check(false, "request plans: priced: load: " + err);
+      return;
+    }
+    Session ps(&m);
+    if (!ps.init(&err)) {
+      check(false, "request plans: priced: session: " + err);
+      return;
+    }
+    Engine::PlanQuery lq;
+    lq.prompt = 3500;
+    lq.expected_length = 3532;
+    Engine::PlanEstimate go = m.plan_estimate(lq, ps.plan());
+    const double seeded = go.switch_ms;
+    const int moved_experts = std::abs(go.experts - 3);
+    go.request_ms = 1e300;
+    g_residency_sleep_ms = 400;  // the move itself ten times slower
+    Engine::PlanChange pc;
+    m.plan_move(ps, go, long_prompt, "test: a slow move", &pc);
+    g_residency_sleep_ms = 40;
+    Engine::PlanQuery sq;
+    sq.prompt = 24;
+    sq.expected_length = 32;
+    const Engine::PlanEstimate back = m.plan_estimate(sq, ps.plan());
+    check(go.ok && moved_experts > 0 && seeded >= 35.0 && seeded < 40.0 * moved_experts + 200 && pc.epoch > 0 &&
+              back.switch_ms > 4 * seeded * std::max(1, std::abs(back.experts - go.experts)) / moved_experts,
+          "a move's price from the seed (" + std::to_string(int(seeded)) + " ms for " +
+              std::to_string(moved_experts) + " experts a layer), raised by a slower move (" +
+              std::to_string(int(back.switch_ms)) + " ms for " + std::to_string(std::abs(back.experts - go.experts)) +
+              " after it; " + pc.why + ")");
   }
   {  // the options that give the placement keep it
     setup();

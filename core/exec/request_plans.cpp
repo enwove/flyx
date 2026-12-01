@@ -34,6 +34,7 @@ constexpr double kOutputGuess = 512;    // a reply's tokens before any was seen 
 constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of its figures
 constexpr size_t kRefusedMoves = 8;     // the undone or refused moves remembered (plan_refused)
 constexpr int kLeastLearnRounds = 16;   // decode rounds a request needs to teach the cold cost
+constexpr double kMostSwitchScale = 8;  // the most a move's overrun scales the next ones' price (LinkModel)
 constexpr size_t kRoundSamples = 16;    // the requests' rounds the cold cost is fitted over
 
 std::string layout_text(int experts, const plan::PlanPoint& p) {
@@ -271,19 +272,20 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   const uint64_t pages = from && to ? (from->first > to->first ? from->first - to->first : to->first - from->first) : 0;
   const bool moves = best != experts || best_point.device_positions != now.device_positions ||
                      best_point.hosted != now.hosted;
-  const uint64_t state = moves ? 2 * uint64_t(span.reused) * dyn_.shape.kv_bytes : 0;
+  const uint64_t state = moves ? uint64_t(span.reused) * dyn_.shape.kv_bytes : 0;
   e.expert_pages = uint32_t(pages >> 21);
-  e.state_bytes = state / 2;
-  e.link_bytes = pages + state;
+  e.state_bytes = state;
+  e.link_bytes = pages + 2 * state;
   e.graph_rebuilds = moves ? 1 : 0;
-  e.switch_ms = moves ? plan::switch_ms(e.link_bytes, link) : 0;
+  // Its pages at the move's measured price, the state out and back at the state's own rate.
+  e.switch_ms = moves ? plan::switch_ms(pages, link, state) : 0;
   if (moves) {
     std::vector<plan::RequestSpan> past{span};  // requests like this one and the recent ones
     past.insert(past.end(), recent.begin(), recent.end());
     const double later = plan::expected_gain(dyn_.shape, now, best_point, past.data(), int(past.size()), link,
                                              dyn_.policy.ewma, e.switch_ms);
-    e.switch_pays = plan::judge_switch(dyn_.shape, now, best_point, span, e.link_bytes, later, link, dyn_.policy,
-                                       false)
+    e.switch_pays = plan::judge_switch(dyn_.shape, now, best_point, span, pages, later, link, dyn_.policy, false,
+                                       state)
                         .go;
   }
   return e;
@@ -354,10 +356,11 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   // Requests like this one and the recent ones, this one the newest; a later request the new plan would slow moves back
   // at its own boundary: it loses a switch's time at most.
   past.insert(past.begin(), span);
+  const uint64_t pages = est.link_bytes - std::min(est.link_bytes, 2 * est.state_bytes);
   const double later = plan::expected_gain(dyn_.shape, now, next, past.data(), int(past.size()), link,
-                                           dyn_.policy.ewma, plan::switch_ms(est.link_bytes, link));
-  const plan::SwitchVerdict v =
-      plan::judge_switch(dyn_.shape, now, next, span, est.link_bytes, later, link, dyn_.policy, reverses);
+                                           dyn_.policy.ewma, plan::switch_ms(pages, link, est.state_bytes));
+  const plan::SwitchVerdict v = plan::judge_switch(dyn_.shape, now, next, span, pages, later, link, dyn_.policy,
+                                                   reverses, est.state_bytes);
   if (!v.go) return *note = "kept " + plan_text(now) + " over " + plan_text(next) + ": " + v.why, false;
   if (opt_.verbose) log::info("flyx: request plan decided in %.1f ms", os::now_ms() - decided);
 
@@ -394,7 +397,9 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   const double t0 = os::now_ms();
   std::string err;
   Session::Parked parked;
-  if (!s.detach(&parked, &err)) {
+  const bool detached = s.detach(&parked, &err);
+  double state_ms = os::now_ms() - t0;  // the state's legs: out here, back at the attach that holds
+  if (!detached) {
     plan_remember_refused(target, before_experts, s.plan());
     return out->why = err, false;
   }
@@ -498,7 +503,9 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
                       target.request_ms, stay_ms);
         residency_note += text;
       }
+      const double a0 = os::now_ms();
       ok = s.attach(placed, parked, next, &r, &err);
+      if (ok) state_ms += os::now_ms() - a0;
     }
   }
   bool undone = false;
@@ -588,19 +595,31 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     return true;
   }
   c.epoch = plan_record(c);
+  // The pages it planned (the estimates' difference; plan_weights_at takes plan_mu_ itself).
+  const auto from = plan_weights_at(before_experts), to = plan_weights_at(moved_to);
+  const uint64_t planned =
+      from && to ? (from->first > to->first ? from->first - to->first : to->first - from->first) : cost.bytes;
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_.since_switch = 0;
     dyn_.last_direction = moved_to > before_experts ? 1 : moved_to < before_experts ? -1 : dyn_.last_direction;
-    // The switch's rate, measured: its pages at their copy rate, the rest of its time fixed.
-    if (cost.bytes && cost.ms > 0) {
-      const double rate = double(cost.bytes) / cost.ms;
-      dyn_.link.switch_bytes_per_ms =
-          dyn_.link.switch_bytes_per_ms > 0 ? (1 - kObserved) * dyn_.link.switch_bytes_per_ms + kObserved * rate : rate;
+    // What the move took against its price, kept at the most (moves whose price runs low are the ones that hurt): the
+    // state's legs at the slowest rate a move gave; the rest against its planned pages at the seed's rate and fixed
+    // time.  These were averages of the whole move's time before, the state's legs among the fixed time: a 512K
+    // document's move (24.6 GB of state) then priced a stateless one after it 26.9 s, which took 1.0 s.
+    if (ok && !undone && r.bytes && state_ms > 0) {
+      const double rate = 2.0 * double(r.bytes) / state_ms;
+      dyn_.link.state_bytes_per_ms =
+          dyn_.link.state_bytes_per_ms > 0 ? std::min(dyn_.link.state_bytes_per_ms, rate) : rate;
     }
-    const double fixed = std::max(0.0, seconds * 1000 - cost.ms);
-    dyn_.link.switch_fixed_ms =
-        dyn_.link.switch_fixed_ms > 0 ? (1 - kObserved) * dyn_.link.switch_fixed_ms + kObserved * fixed : fixed;
+    if (ok && !undone) {
+      plan::LinkModel unscaled = dyn_.link;
+      unscaled.switch_scale = 1;
+      const double priced = plan::switch_ms(planned, unscaled);
+      const double rest = std::max(0.0, seconds * 1000 - (r.bytes ? state_ms : 0.0));
+      if (priced > 0)
+        dyn_.link.switch_scale = std::min(kMostSwitchScale, std::max(dyn_.link.switch_scale, rest / priced));
+    }
   }
   log::info("flyx: request plan %llu: %s -> %s in %.2f s (%u expert pages, %.2f GB; %s)",
             static_cast<unsigned long long>(c.epoch), c.from.c_str(), c.to.c_str(), seconds, c.pages, c.bytes / 1e9,

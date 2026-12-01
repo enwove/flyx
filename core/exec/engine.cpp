@@ -489,7 +489,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
         {&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1, &round_timed_}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
     if (const int rc = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose,
-                                         plain_round(), scratch_keep_, &scratch_short_))
+                                         plain_round(), scratch_keep_, &scratch_short_, &calib_times_))
       return round_refused(rc, err);
     round_ms_at_ = static_cast<int>(prompt.size());
     // And after a longer context: a round's attention reads every key, the more the more rows it has (DV's 32 verify
@@ -538,7 +538,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
       round_ms_again_at_ = longer;
     }
   } else if (const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt,
-                                              plain_round(), scratch_keep_, &scratch_short_)) {
+                                              plain_round(), scratch_keep_, &scratch_short_, &calib_times_)) {
     return round_refused(rc, err);
   }
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
@@ -2645,6 +2645,33 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
     return off(rc == 2 ? "the load maps no expert whose residency moves (every expert resident, or residency changes "
                          "off)"
                        : "the backend refused a residency change at load");
+  // A move's own rate and fixed time: one expert a layer down (up at none) and back now, before any session (a change
+  // and its way back return every plane's pages, a warm start's placement across layers among them; no token
+  // changes).  A page's relocation is driver work beside its copy, and a split's pages move beyond the estimates'
+  // difference: at the copy rate alone a first request's move from 104 experts a layer to 105 was priced 7 ms and
+  // took 1.90 s (766 pages).
+  if (const int e = dyn_.experts, other = e > 0 ? e - 1 : e + 1; e >= 0 && other <= dyn_.high) {
+    flyx_residency_cost down{}, up{};
+    const double t0 = os::now_ms();
+    if (api_->set_expert_residency(bm_, other, &down) == 0) {
+      const int back = api_->set_expert_residency(bm_, e, &up);
+      const double wall = os::now_ms() - t0, copies = down.ms + up.ms;
+      if (back == 0 && down.bytes + up.bytes > 0 && copies > 0) {
+        dyn_.link.switch_bytes_per_ms = double(down.bytes + up.bytes) / copies;
+        dyn_.link.switch_fixed_ms = std::max(0.0, wall - copies) / 2;
+      } else if (back != 0) {
+        log::warn("flyx: the request plans' residency seed did not come back to %d experts a layer: %s", e,
+                  api_->last_error() ? api_->last_error() : "refused");
+      }
+      if (opt_.verbose)
+        log::info("flyx: request plans' seed: one expert a layer and back in %.0f ms (%u pages, %.2f GB in "
+                  "%.0f ms of copies)",
+                  wall, down.pages + up.pages, (down.bytes + up.bytes) / 1e9, copies);
+    }
+  }
+  // A session's state through host memory and back: the calibration's scratch state, timed as a move takes it.
+  if (calib_times_.state_bytes && calib_times_.state_ms > 0)
+    dyn_.link.state_bytes_per_ms = 2.0 * double(calib_times_.state_bytes) / calib_times_.state_ms;
   api_->memory(bm_, &held);
   dyn_.weights_at_load = held.weights;
   dyn_.lease_at_load = budget_.weights.bytes();
