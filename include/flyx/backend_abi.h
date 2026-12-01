@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 64u
+#define FLYX_BACKEND_ABI_VERSION 65u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1462,6 +1462,12 @@ typedef struct flyx_backend_api {
    * with *out filled; negative on error (the device's room: FLYX_ERR_OOM, the pages that moved standing).
    * experts_per_layer -1 asks only: 0 where a change would run now, else 1 or 2 as above; nothing moves. */
   int (*set_expert_residency)(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
+  /* ABI 65: optional.  Measure the device's pinned host-to-device staging transfer rate in bytes per millisecond
+   * along the copy path prefill uses (CUDA: portable page-locked 64 MiB buffer with 16 MiB fallback, one warmup copy
+   * plus the median of three event-timed async copies).  Returns 0 with *bytes_per_ms > 0 on success, non-zero on
+   * failure (leaves no persistent allocations).  NULL when the backend has no host-to-device bus (e.g. cpu_ref), in
+   * which case the planner falls back to kDefaultLinkBytesPerMs. */
+  int (*link_rate)(double* bytes_per_ms);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

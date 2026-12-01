@@ -400,6 +400,7 @@ class Engine {
   };
   bool plan_dynamic() const { return dyn_.on; }
   const std::string& plan_dynamic_off() const { return dyn_.off_why; }
+  double link_bytes_per_ms() const { return link_bytes_per_ms_; }
   uint64_t plan_epoch() const;
   std::vector<PlanChange> plan_changes() const;  // the recent ones, oldest first
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
@@ -530,6 +531,7 @@ class Engine {
     int experts = 0;
     double streamed_bytes = 0;
     int rows = 0;
+    plan::LinkModel link;
   };
   bool widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows,
                      const PassPrice* restore = nullptr);
@@ -573,6 +575,7 @@ class Engine {
   int round_ms_at_ = 0, round_ms_again_at_ = 0;
   uint64_t files_id_ = 0;  // the model's files by name, size and time (flyx_strata_request::plan_id)
   std::string backend_build_;  // the backend library's file by path, size and time ("built in": none)
+  double link_bytes_per_ms_ = 0;  // measured H2D pinned staging rate (ABI 65 link_rate; 0 = fallback)
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)

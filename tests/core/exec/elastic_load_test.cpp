@@ -157,6 +157,9 @@ uint64_t g_est_session = 0;
 // With g_seq_per_ctx_bytes: what a session with any position in host memory keeps on the GPU besides (its stagings),
 // so that a tiered session can take more of the GPU than a short context wholly on it.
 uint64_t g_host_staging_bytes = 0;
+double g_link_rate_bytes_per_ms = 0;
+int g_link_rate_rc = 0;
+int g_link_rate_calls = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -573,6 +576,16 @@ int hook_snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes,
   return g_backend->snapshot_load(s, src, bytes, anchor);
 }
 
+int hook_link_rate(double* bytes_per_ms) {
+  ++g_link_rate_calls;
+  if (g_link_rate_rc != 0) {
+    g_err = "link_rate: simulated failure";
+    return g_link_rate_rc;
+  }
+  if (bytes_per_ms) *bytes_per_ms = g_link_rate_bytes_per_ms;
+  return 0;
+}
+
 void reset_hooks() {
   g_err.clear();
   g_size_max_rows = g_prefill_rows = g_align = 0;
@@ -614,6 +627,9 @@ void reset_hooks() {
   g_est_gather_row = 0;
   g_est_session = 0;
   g_host_staging_bytes = 0;
+  g_link_rate_bytes_per_ms = 0;
+  g_link_rate_rc = 0;
+  g_link_rate_calls = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -1462,6 +1478,143 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     }
     check(!pinned.plan_dynamic() && pinned.plan_dynamic_off() == "--gpu-experts gives the split",
           "--gpu-experts: the load's plan throughout");
+  }
+  {  // Measured H2D link rate (ABI 65): probed once and cached beside session-room, wired into dyn_.link.bytes_per_ms
+     // (scaling plan_estimate's request_ms and Policy A's switch_pays), with 16 GB/s fallback when NULL or failed.
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    auto set_dir = [](const std::string& v) {
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, v.c_str());
+#else
+      if (v.empty()) unsetenv(env::kStrataProfileDir);
+      else setenv(env::kStrataProfileDir, v.c_str(), 1);
+#endif
+    };
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-elastic-link-rate").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    struct RestoreDir {
+      std::string saved;
+      std::string dir;
+      flyx_backend_api* api;
+      ~RestoreDir() {
+        api->link_rate = nullptr;
+        std::error_code e;
+        std::filesystem::remove_all(dir, e);
+#if defined(_WIN32)
+        _putenv_s(env::kStrataProfileDir, saved.c_str());
+#else
+        if (saved.empty()) unsetenv(env::kStrataProfileDir);
+        else setenv(env::kStrataProfileDir, saved.c_str(), 1);
+#endif
+      }
+    } restore{saved_dir, dir, delegated};
+
+    Engine::PlanQuery lq;
+    lq.prompt = 3500;
+    lq.expected_length = 3532;
+
+    // 1. NULL link_rate: fallback to 16 GB/s.
+    delegated->link_rate = nullptr;
+    set_dir("off");
+    double fallback_ms = 0;
+    {
+      setup();
+      Engine e_null;
+      check(e_null.load(model, options(""), &err) && e_null.link_bytes_per_ms() == 0.0,
+            "link_rate NULL: uses fallback (0 stored): " + err);
+      Session sn(&e_null);
+      check(sn.init(&err), "link_rate NULL: session: " + err);
+      const Engine::PlanEstimate est = e_null.plan_estimate(lq, sn.plan());
+      fallback_ms = est.request_ms;
+      check(est.ok && fallback_ms > 0, "link_rate NULL: plan_estimate produces positive request_ms");
+    }
+
+    // 2. Failing link_rate: falls back to 16 GB/s and still loads cleanly.
+    delegated->link_rate = hook_link_rate;
+    {
+      setup();
+      g_link_rate_rc = -1;
+      Engine e_fail;
+      check(e_fail.load(model, options(""), &err) && g_link_rate_calls == 1 && e_fail.link_bytes_per_ms() == 0.0,
+            "link_rate failure: falls back to 16 GB/s: " + err);
+      Session sf(&e_fail);
+      check(sf.init(&err), "link_rate failure: session: " + err);
+      const Engine::PlanEstimate est = e_fail.plan_estimate(lq, sf.plan());
+      check(est.ok && std::abs(est.request_ms - fallback_ms) <= 1e-6 * fallback_ms,
+            "link_rate failure: request_ms matches 16 GB/s fallback");
+    }
+
+    // 3. Measured link_rate (64 GB/s = 4x fallback): cached across loads, scales request_ms by 1/4, re-measures on corrupt cache.
+    set_dir(dir);
+    double fast_ms = 0;
+    {
+      setup();
+      g_link_rate_bytes_per_ms = 64e6;
+      Engine e1;
+      check(e1.load(model, options(""), &err) && g_link_rate_calls == 1 && e1.link_bytes_per_ms() == 64e6,
+            "link_rate cold: probed once and stored 64 GB/s: " + err);
+      Session s1(&e1);
+      check(s1.init(&err), "link_rate cold: session: " + err);
+      const Engine::PlanEstimate est1 = e1.plan_estimate(lq, s1.plan());
+      fast_ms = est1.request_ms;
+      check(est1.ok && std::abs(fast_ms * 4.0 - fallback_ms) <= 0.02 * fallback_ms,
+            "link_rate 64 GB/s: dyn_.link.bytes_per_ms scales request_ms to 1/4 of 16 GB/s fallback");
+    }
+    {
+      setup();
+      g_link_rate_bytes_per_ms = 8e6;  // must NOT be read when cache hits
+      Engine e2;
+      check(e2.load(model, options(""), &err) && g_link_rate_calls == 0 && e2.link_bytes_per_ms() == 64e6,
+            "link_rate warm: read 64 GB/s from cache without probing: " + err);
+      Session s2(&e2);
+      check(s2.init(&err), "link_rate warm: session: " + err);
+      const Engine::PlanEstimate est2 = e2.plan_estimate(lq, s2.plan());
+      check(est2.ok && std::abs(est2.request_ms - fast_ms) <= 1e-6 * fast_ms,
+            "link_rate warm: request_ms matches cold load");
+    }
+    for (const auto& f : std::filesystem::directory_iterator(dir, ec)) std::ofstream(f.path()) << "corrupt";
+    {
+      setup();
+      g_link_rate_bytes_per_ms = 8e6;
+      Engine e3;
+      check(e3.load(model, options(""), &err) && g_link_rate_calls == 1 && e3.link_bytes_per_ms() == 8e6,
+            "link_rate corrupt cache: re-measured 8 GB/s: " + err);
+      Session s3(&e3);
+      check(s3.init(&err), "link_rate corrupt cache: session: " + err);
+      const Engine::PlanEstimate est3 = e3.plan_estimate(lq, s3.plan());
+      check(est3.ok && std::abs(est3.request_ms - fallback_ms * 2.0) <= 0.02 * fallback_ms,
+            "link_rate 8 GB/s: request_ms doubles relative to 16 GB/s fallback");
+    }
+
+    // 4. Policy A switch_pays flips with measured link rate against the same measured switch cost.
+    set_dir("off");
+    Engine::PlanEstimate est_slow, est_fast;
+    {
+      setup();
+      g_residency_sleep_ms = 80;
+      g_link_rate_bytes_per_ms = 16e6;
+      Engine es;
+      check(es.load(model, options(""), &err), "link_rate Policy A slow: load: " + err);
+      Session ss(&es);
+      check(ss.init(&err), "link_rate Policy A slow: session: " + err);
+      est_slow = es.plan_estimate(lq, ss.plan());
+    }
+    {
+      setup();
+      g_residency_sleep_ms = 80;
+      g_link_rate_bytes_per_ms = 512e6;
+      Engine ef;
+      check(ef.load(model, options(""), &err), "link_rate Policy A fast: load: " + err);
+      Session sf(&ef);
+      check(sf.init(&err), "link_rate Policy A fast: session: " + err);
+      est_fast = ef.plan_estimate(lq, sf.plan());
+    }
+    check(est_slow.switch_pays && !est_fast.switch_pays,
+          "link_rate Policy A: switch pays on 16 GB/s (" + std::to_string(int(est_slow.request_ms)) +
+              " ms, switch " + std::to_string(int(est_slow.switch_ms)) + " ms) and stops paying on 512 GB/s (" +
+              std::to_string(int(est_fast.request_ms)) + " ms, switch " + std::to_string(int(est_fast.switch_ms)) +
+              " ms)");
   }
   delegated->set_expert_residency = nullptr;
 }

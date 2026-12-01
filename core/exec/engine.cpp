@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -244,6 +245,41 @@ void write_session_room(const std::string& dir, const std::string& key, uint64_t
   {
     std::ofstream out(os::to_path(part), std::ios::binary | std::ios::trunc);
     if (!(out << key << '\n' << bytes << '\n')) return;
+  }
+  std::filesystem::rename(os::to_path(part), os::to_path(path), ec);
+}
+
+// Host-to-device pinned staging rate (flyx_backend_api::link_rate, ABI 65), kept between loads in the strata profile
+// cache's directory beside session-room: one file per device and backend build, named by its key's FNV-1a hash,
+// holding the key and bytes per millisecond.  A mismatched key or unreadable file returns nullopt.
+std::string link_rate_path(const std::string& dir, const std::string& key) {
+  uint64_t h = 1469598103934665603ull;  // FNV-1a
+  for (const char c : key) h = (h ^ uint8_t(c)) * 1099511628211ull;
+  char name[48];
+  std::snprintf(name, sizeof(name), "/link-rate-%016llx.txt", static_cast<unsigned long long>(h));
+  return dir + name;
+}
+
+std::optional<double> read_link_rate(const std::string& dir, const std::string& key) {
+  if (dir.empty() || key.empty()) return std::nullopt;
+  std::ifstream in(os::to_path(link_rate_path(dir, key)), std::ios::binary);
+  std::string stored;
+  double rate = 0;
+  if (!in || !std::getline(in, stored) || stored != key || !(in >> rate) || !std::isfinite(rate) || !(rate > 0))
+    return std::nullopt;
+  return rate;
+}
+
+void write_link_rate(const std::string& dir, const std::string& key, double bytes_per_ms) {
+  if (dir.empty() || key.empty() || !std::isfinite(bytes_per_ms) || !(bytes_per_ms > 0)) return;
+  std::error_code ec;
+  std::filesystem::create_directories(os::to_path(dir), ec);
+  const std::string path = link_rate_path(dir, key), part = path + ".part";
+  {
+    std::ofstream out(os::to_path(part), std::ios::binary | std::ios::trunc);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.17g", bytes_per_ms);
+    if (!(out << key << '\n' << buf << '\n')) return;
   }
   std::filesystem::rename(os::to_path(part), os::to_path(path), ec);
 }
@@ -692,7 +728,7 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& r
     auto cost = [&](int r, const flyx_seq_layout& l, const flyx_seq_size& s) {
       const plan::PlanPoint p{restore->experts, std::min(l.device_positions, ctx), std::min(l.copy_host, s.copies),
                               std::min(s.strata_from, ctx)};
-      return plan::reference_cost(restore->shape, p, ctx, r, restore->streamed_bytes);
+      return plan::reference_cost(restore->shape, p, ctx, r, restore->streamed_bytes, restore->link);
     };
     // A wider pass's room: its workspace as an attempt of this load saw it (else on the line through the widest one
     // seen, else this one's scaled, its fixed part too), and as much more a session as the whole session at the
@@ -1054,6 +1090,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   }
   opt_ = opt;
   joint_lowered_ = false;
+  link_bytes_per_ms_ = 0;
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
@@ -1893,7 +1930,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (widths.size() < 2) return;
     std::vector<double> costs;
-    const int pick = plan::cheapest_width(shape, widths, joint_ctx, &costs);
+    plan::LinkModel link;
+    link.bytes_per_ms = link_bytes_per_ms_;
+    const int pick = plan::cheapest_width(shape, widths, joint_ctx, &costs, link);
     if (opt_.verbose) {
       std::string all;
       for (size_t i = 0; i < widths.size(); ++i)
@@ -1901,9 +1940,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                " rows " + std::to_string(int(costs[i])) + " ms";
       plan::RequestSpan spans[3];
       plan::reference_spans(joint_ctx, least, spans);
+      const double rate_gb_s = (link.bytes_per_ms > 0 ? link.bytes_per_ms : plan::kDefaultLinkBytesPerMs) / 1e6;
       log::info("flyx: prefill passes priced against resident experts (a %d-token fresh prompt and a %d-token reply, "
-                "uniform routing at the link's default rate): %s", spans[0].begin - spans[0].reused,
-                spans[0].end - spans[0].begin, all.c_str());
+                "uniform routing at %.1f GB/s%s): %s", spans[0].begin - spans[0].reused,
+                spans[0].end - spans[0].begin, rate_gb_s, link.bytes_per_ms > 0 ? "" : " fallback", all.c_str());
     }
     if (pick <= 0) return;
     const plan::PassWidth w = widths[size_t(pick)];
@@ -2045,6 +2085,35 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         room_cached = *cached;
         log::info("flyx: a session takes %s more GPU memory than the load's estimate, from the cache of an earlier "
                   "load of this configuration (%s)", gb(session_extra).c_str(), room_dir.c_str());
+      }
+    }
+  }
+  // Host-to-device pinned staging rate (ABI 65 link_rate): measured once per device and backend build before the first
+  // open (while device memory is free) and cached beside session-room so price_widths, widen_prefill and per-request
+  // plans (dyn_.link.bytes_per_ms) all price link bytes at the machine's own rate rather than the 16 GB/s fallback.
+  if (api_->link_rate) {
+    const std::string link_key =
+        "flyx link rate 1|backend " + backend_name_ + "|device " + device_.name + " " +
+        std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
+        std::to_string(device_.sm_minor) + " sms " + std::to_string(device_.sm_count) + "|abi " +
+        std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " + backend_build_;
+    if (const auto cached = read_link_rate(room_dir, link_key)) {
+      link_bytes_per_ms_ = *cached;
+      if (opt_.verbose)
+        log::info("flyx: host-to-device link rate %.1f GB/s (from cache %s)", link_bytes_per_ms_ / 1e6,
+                  room_dir.c_str());
+    } else {
+      const double t_link = os::now_ms();
+      double measured = 0;
+      if (api_->link_rate(&measured) == 0 && std::isfinite(measured) && measured > 0) {
+        link_bytes_per_ms_ = measured;
+        write_link_rate(room_dir, link_key, measured);
+        if (opt_.verbose)
+          log::info("flyx: host-to-device link rate %.1f GB/s (measured in %.1f ms)", link_bytes_per_ms_ / 1e6,
+                    os::now_ms() - t_link);
+      } else if (opt_.verbose) {
+        log::info("flyx: host-to-device link rate unavailable (%s); falling back to %.1f GB/s",
+                  api_->last_error() ? api_->last_error() : "failed", plan::kDefaultLinkBytesPerMs / 1e6);
       }
     }
   }
@@ -2528,6 +2597,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         p.shape = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
         p.experts = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
         p.rows = passes_before_cut;
+        p.link.bytes_per_ms = link_bytes_per_ms_;
         // The layers left in host memory, streamed whole every pass: the split's offloaded bytes past every layer's.
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
           auto every = make_open_options();
@@ -2897,15 +2967,21 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
                 "%.0f ms of copies)",
                 wall, down.pages + up.pages, (down.bytes + up.bytes) / 1e9, copies);
   }
+  if (link_bytes_per_ms_ > 0) dyn_.link.bytes_per_ms = link_bytes_per_ms_;
   // A session's state through host memory and back: the calibration's scratch state, timed as a move takes it.
   if (calib_times_.state_bytes && calib_times_.state_ms > 0)
     dyn_.link.state_bytes_per_ms = 2.0 * double(calib_times_.state_bytes) / calib_times_.state_ms;
   dyn_.on = true;
-  if (opt_.verbose)
-    log::info("flyx: per-request plans on: %d of %d experts a layer resident, at most %d (policy: %.0f%% of a request "
-              "and %.0fx the switch over %d requests); a plan leaves %d full-context sessions %.2f GB",
-              dyn_.experts, dyn_.shape.experts, dyn_.high, dyn_.policy.min_gain * 100, dyn_.policy.cost_factor,
+  if (opt_.verbose) {
+    const double rate_gb_s =
+        (dyn_.link.bytes_per_ms > 0 ? dyn_.link.bytes_per_ms : plan::kDefaultLinkBytesPerMs) / 1e6;
+    log::info("flyx: per-request plans on: %d of %d experts a layer resident, at most %d, link %.1f GB/s%s "
+              "(policy: %.0f%% of a request and %.0fx the switch over %d requests); a plan leaves %d full-context "
+              "sessions %.2f GB",
+              dyn_.experts, dyn_.shape.experts, dyn_.high, rate_gb_s,
+              dyn_.link.bytes_per_ms > 0 ? "" : " fallback", dyn_.policy.min_gain * 100, dyn_.policy.cost_factor,
               dyn_.policy.horizon, dyn_.planned, double(dyn_.planned_room) / 1e9);
+  }
 }
 
 bool Engine::session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const {

@@ -46,9 +46,9 @@ struct RequestSpan {
   double tokens_per_round = 1;
 };
 
-// The link's rates; 0 where not known (kDefaultLinkBytesPerMs stands in).
+// The link's rates; 0 where the backend provides no measurement (kDefaultLinkBytesPerMs is the fallback).
 struct LinkModel {
-  double bytes_per_ms = 0;         // a round's and a pass's reads over the link
+  double bytes_per_ms = 0;         // measured host-to-device pinned staging rate (flyx_backend_api::link_rate)
   double switch_bytes_per_ms = 0;  // a switch's pages moved: one expert a layer down and back at load (the seed)
   double switch_fixed_ms = 0;      // a switch's time beyond its pages' copies (remaps): likewise
   // What residency changes took against that price (the backend's own time for one over the price of the pages it
@@ -65,8 +65,9 @@ struct LinkModel {
   // A decode round's parts against their bytes at the link's rate (fit_rounds, from the measured rounds; 1: as priced).
   // cold_cost, its cold experts' (uniform routing's bytes): below 1 where the backend keeps the experts the routes
   // favour, above 1 where scattered cold reads run under the link's rate (a few experts resident: about 6).
-  // other_cost, its hosted copies' scans and exact host reads (whole streams: the link's own rate against the default
-  // one; x8, PCIe 5.0 x8: about 0.5).  A prefill pass's rows touch nearly every expert and read at the link's rate.
+  // other_cost, its hosted copies' scans and exact host reads (whole streams: near 1 against the measured link rate,
+  // or the ratio to the fallback when the backend provides no link_rate).  A prefill pass's rows touch nearly every
+  // expert and read at the link's rate.
   double cold_cost = 1, other_cost = 1;
 };
 constexpr double kColdLeast = 0.02, kColdMost = 50;  // the cold cost's bounds
@@ -85,7 +86,9 @@ struct RoundFit {
   double cold = 1, other = 1, compute_ms = 0;
 };
 RoundFit fit_rounds(const RoundSample* samples, int n);
-constexpr double kDefaultLinkBytesPerMs = 16e6;  // 16 GB/s: a PCIe 4.0 x16 link's copies, or 5.0 x8
+// Fallback host-to-device rate used ONLY when the backend does not provide flyx_backend_api::link_rate (e.g. cpu_ref)
+// or its measurement fails; not a tuned constant for GPU links.
+constexpr double kDefaultLinkBytesPerMs = 16e6;
 
 struct SwitchPolicy {
   double min_gain = 0.02;   // of the request's predicted time

@@ -1135,6 +1135,82 @@ void pinned_free(void* p) {
 
 const char* draft_weights_active(flyx_bmodel* m) { return m ? m->active_draft_weights.c_str() : ""; }
 
+// Measures host-to-device transfer rate along prefill's pinned staging path (portable page-locked host memory ->
+// device memory via cudaMemcpyAsync on a non-blocking stream). Tries 64 MiB first (falls back to 16 MiB if memory
+// is tight), pre-touches host pages, runs one warmup copy plus three event-timed copies, and takes the median.
+int measure_link_rate(double* bytes_per_ms) {
+  if (!bytes_per_ms) return fail("link_rate: null output");
+  *bytes_per_ms = 0;
+  if (device_lost()) return fail_device_lost();
+  if (cudaSetDevice(0) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return fail("link_rate: no CUDA device");
+  }
+  void* host = nullptr;
+  void* dev = nullptr;
+  size_t bytes = 0;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t t0 = nullptr, t1 = nullptr;
+  struct Guard {
+    void*& host;
+    void*& dev;
+    cudaStream_t& stream;
+    cudaEvent_t& t0;
+    cudaEvent_t& t1;
+    ~Guard() {
+      if (t0) (void)cudaEventDestroy(t0);
+      if (t1) (void)cudaEventDestroy(t1);
+      if (stream) (void)cudaStreamDestroy(stream);
+      if (dev) (void)cudaFree(dev);
+      if (host) (void)cudaFreeHost(host);
+    }
+  } guard{host, dev, stream, t0, t1};
+
+  for (const size_t try_bytes : {size_t(64) << 20, size_t(16) << 20}) {
+    if (cudaHostAlloc(&host, try_bytes, cudaHostAllocPortable) != cudaSuccess) {
+      (void)cudaGetLastError();
+      host = nullptr;
+      continue;
+    }
+    try {
+      dev = device_malloc(try_bytes);
+      bytes = try_bytes;
+      break;
+    } catch (const OutOfDeviceMemory&) {
+      (void)cudaFreeHost(host);
+      host = nullptr;
+      dev = nullptr;
+    } catch (const CudaError& e) {
+      return fail_exception(e, "link_rate: ");
+    }
+  }
+  if (!bytes) return fail("link_rate: out of memory for staging probe");
+
+  std::memset(host, 0x5a, bytes);
+  try {
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CK(cudaEventCreate(&t0));
+    CK(cudaEventCreate(&t1));
+    // Warmup copy to settle DMA queues and page tables before timing.
+    CK(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream));
+    CK(cudaStreamSynchronize(stream));
+    float ms[3] = {0, 0, 0};
+    for (int i = 0; i < 3; ++i) {
+      CK(cudaEventRecord(t0, stream));
+      CK(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream));
+      CK(cudaEventRecord(t1, stream));
+      CK(cudaEventSynchronize(t1));
+      CK(cudaEventElapsedTime(&ms[i], t0, t1));
+    }
+    std::sort(ms, ms + 3);
+    if (!(ms[1] > 0.0f)) return fail("link_rate: zero elapsed transfer time");
+    *bytes_per_ms = double(bytes) / double(ms[1]);
+    return 0;
+  } catch (const CudaError& e) {
+    return fail_exception(e, "link_rate: ");
+  }
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -1142,7 +1218,7 @@ const flyx_backend_api kApi = {
     prefill_align, device_stats, ready, set_reply, snapshot_bytes, snapshot_save, snapshot_load, launch_batch,
     pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size, trim, graph_stats, prefill_snapshot,
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
-    request_boundary, set_expert_residency,
+    request_boundary, set_expert_residency, measure_link_rate,
 };
 
 }  // namespace flyx::cuda
