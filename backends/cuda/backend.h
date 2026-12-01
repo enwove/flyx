@@ -204,9 +204,11 @@ struct BackendOptions {
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
-  // off).  share: the percent of a visit's host experts the CPU takes (-1: the measured crossover); threads: its
-  // workers (0: the cores but one); wait_us: how long a round waits for them before computing those experts itself.
-  int expert_hybrid = 0, expert_hybrid_share = -1, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
+  // off).  share: the percent of a visit's host experts the CPU takes (-1: online-tuned from half; -2: the measured
+  // take); threads: its workers (0: the cores but one, at most 16; explicit values capped at 64); wait_us: how long a
+  // round waits for them before computing those experts itself.
+  bool expert_hybrid = false;
+  int expert_hybrid_share = -1, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
   int embed = 0;                 // embed=auto (0: host memory unless the GPU has room, open_model), host (1), gpu (2)

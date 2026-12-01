@@ -333,7 +333,7 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),
       whole_opt("expert_threads", &BackendOptions::expert_threads),
       whole_opt("expert_simd", &BackendOptions::expert_simd),
-      whole_opt("expert_hybrid", &BackendOptions::expert_hybrid),
+      flag_opt("expert_hybrid", &BackendOptions::expert_hybrid),
       share_opt("expert_hybrid_share", &BackendOptions::expert_hybrid_share),
       whole_opt("expert_hybrid_threads", &BackendOptions::expert_hybrid_threads),
       whole_opt("expert_hybrid_wait_us", &BackendOptions::expert_hybrid_wait_us),

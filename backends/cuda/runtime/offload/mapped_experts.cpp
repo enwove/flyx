@@ -1394,7 +1394,7 @@ std::string hybrid_machine(int threads, CpuIsa isa, int wait_us) {
 
 void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   const auto& o = model->opt;
-  if (o.expert_hybrid <= 0 || pairs_.empty() || hybrid_) return;
+  if (!o.expert_hybrid || pairs_.empty() || hybrid_) return;
   const CpuIsa widest = cpu_gate_up_isa();
   const CpuIsa isa =
       o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
