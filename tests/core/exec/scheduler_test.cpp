@@ -293,6 +293,9 @@ void check_session_keys(const char* model, EngineOptions eo, SchedulerOptions so
   // A template whose generation prompt is the same for every conversation: a follow-up extends the whole history.
   eo.chat_template = "{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}"
                      "{% if add_generation_prompt %}assistant:{% endif %}";
+  // A short reply by default, so that the session the load reserves (sized for a request with no max_tokens) is a
+  // request-sized slot like the ones this reads, not the whole context's.  Every request here names its own length.
+  eo.max_new_tokens = 64;
   const std::string kS(32, 'a'), kT(32, 'b'), kR(32, 'c');
   auto chat = [](const std::string& label, const std::string& key, std::vector<ChatMessage> messages, int n) {
     Request rq;
@@ -663,13 +666,16 @@ void check_no_room(const char* model, EngineOptions eo, flyx_backend_api mock) {
   ResourceLedger& ledger = sched.engine()->ledger();
   std::string why;
   Lease taken = ledger.reserve("test", "the room taken", ledger.available(), &why);
-  // The room taken after the load (another program's, on a desktop): a short request still runs, in the session the
-  // load reserved for the first request (before, every request was refused until the room came back).
+  // The room taken after the load (another program's, on a desktop): a short request still runs, in a session made in
+  // the GPU memory the load held for the first request (the 1M context's session has host K/V: check_first_unbounded).
+  // Before, every request was refused until the room came back.
   auto reserved = job(96, 2);
   reserved->wait();
   check(taken && reserved->done && finished_as(sched, "96").record.session == 1,
-        "the room taken after the load: the first request runs in the session reserved at load " + reserved->error);
-  // One that needs a larger session than any it could free: refused at once.
+        "the room taken after the load: the first request runs in the memory held at load " + reserved->error);
+  // What the held memory had beyond that request's session taken too; then one that needs a larger session than any
+  // it could free: refused at once.
+  Lease rest = ledger.reserve("test", "the rest taken", ledger.available(), &why);
   const double asked = os::now_ms();
   auto none = job(97, 32768);
   none->wait();
@@ -678,9 +684,57 @@ void check_no_room(const char* model, EngineOptions eo, flyx_backend_api mock) {
             none->error.find("no running request would free any") != std::string::npos,
         "no room while nothing runs: refused at once (" + std::to_string(int(took)) + " ms: " + none->error + ")");
   taken.release();
+  rest.release();
   auto again = job(98, 2);
   again->wait();
   check(again->done, "the room back: the next request completes");
+}
+
+// The room taken after the load, then a chat request with no max_tokens, the first: the engine's default output limit,
+// here to the context's end, so its session is the whole context's.  It runs: at 32K in the session the load reserved
+// (every position on the GPU: made with the load, no new sequence), at 1M in a session made in the GPU memory the load
+// held (the K/V past the GPU's part is host memory, which the load does not pin: the held session has none).  Before,
+// the load reserved a session for a one-token reply, which such a request outgrew: refused at once.
+void check_first_unbounded(const char* model, EngineOptions eo, flyx_backend_api mock, int ctx) {
+  flyx_test_delegate(&mock);
+  eo.max_ctx = ctx;
+  eo.max_new_tokens = 0;
+  eo.chat_template = "{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}"
+                     "{% if add_generation_prompt %}assistant:{% endif %}";
+  SchedulerOptions options;
+  options.queue_timeout_ms = 20000;
+  Scheduler sched(model, eo, options);
+  std::string err;
+  if (!sched.ok(&err)) return check(false, err);
+  const plan::SessionPlan& full = sched.engine()->full_session();
+  const bool whole = full.size.device_positions >= full.layout.max_ctx;
+  ResourceLedger& ledger = sched.engine()->ledger();
+  const uint64_t loaded = ledger.used(), loaded_host = sched.engine()->host_in_use();
+  std::string why;
+  Lease taken = ledger.reserve("test", "the room taken", ledger.available(), &why);
+  const int made = sequence_attempts;
+  Request chat;
+  chat.label = "unbounded";
+  chat.messages = {{"user", "Tell me about two birds and their nests"}};
+  chat.gen.ignore_eos = true;  // no max_tokens
+  auto first = send(sched, chat);
+  first->wait_started();
+  first->job->cancel();
+  first->wait();
+  const std::string at = " (context " + std::to_string(ctx) + "): ";
+  check(taken && first->started && first->done && finished_as(sched, "unbounded").record.session == 1 &&
+            sequence_attempts == made + (whole ? 0 : 1),
+        std::string("the room taken after the load: a chat request with no max_tokens runs in ") +
+            (whole ? "the session reserved at load" : "a session made in the GPU memory held at load") + at +
+            first->error);
+  // mixed_bill's for a position on the GPU with its low-bit copies: the held session's positions are the fewest whose
+  // bill reaches the whole context's session's GPU part.
+  constexpr uint64_t kPositionBill = 16384 + 8 * 512;
+  const uint64_t held = loaded - kWeights - kWorkspace;
+  check(whole == (ctx == 32768) && held >= full.size.device && held < full.size.device + kPositionBill &&
+            loaded_host < kPositionBill,
+        "at 32K the context's whole session on the GPU, at 1M a host part: its GPU memory taken with the load, to a "
+        "position, and no host K/V" + at + std::to_string(held) + " of " + std::to_string(full.size.device) + " held");
 }
 
 void check_mixed_capacity(const char* model, EngineOptions eo) {
@@ -820,6 +874,8 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   eo.max_new_tokens = 0;
   check_byte_queue(model, eo, mock);
   check_no_room(model, eo, mock);
+  check_first_unbounded(model, eo, mock, kMillion);
+  check_first_unbounded(model, eo, mock, 32768);
 }
 
 void check_interrupted_prewarm(const char* model, EngineOptions eo, const SchedulerOptions& so, const std::string& mode) {

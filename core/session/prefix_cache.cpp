@@ -188,6 +188,10 @@ void PrefixCache::cache_room(uint64_t pending_host, const SnapshotStore::Entry* 
 
 Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vector<int32_t>& prompt,
                               const std::vector<interfaces::MediaSpan>& media, Choice* choice, std::string* err) {
+  if (held_) {  // the GPU memory held at load (hold): back for the session this request takes
+    held_.reset();
+    cache_room(0);
+  }
   const auto& plan = max_ == 1 ? e_->full_session() : requested;
   auto restore = [&]() -> const SnapshotStore::Entry* {
     if (!store_ || prompt.empty()) return nullptr;
@@ -324,8 +328,20 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   }
 }
 
+Session* PrefixCache::hold(const plan::SessionPlan& plan, std::string* err) {
+  if (!slots_.empty() || held_) return *err = "sessions already made", nullptr;
+  cache_room(plan.size.host);
+  auto session = std::make_unique<Session>(e_);
+  if (!session->init(plan, err)) {
+    cache_room(0);
+    return nullptr;
+  }
+  held_ = std::move(session);
+  return held_.get();
+}
+
 Session* PrefixCache::reserve(const plan::SessionPlan& plan, std::string* err) {
-  if (!slots_.empty()) return *err = "sessions already made", nullptr;
+  if (!slots_.empty() || held_) return *err = "sessions already made", nullptr;
   cache_room(plan.size.host);
   auto session = std::make_unique<Session>(e_);
   if (!session->init(plan, err)) {
@@ -348,6 +364,7 @@ void PrefixCache::clear() {
   }
   slots_.clear();
   reserved_ = 0;
+  held_.reset();
   cache_room(0);
 }
 

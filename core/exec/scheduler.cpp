@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <thread>
 
@@ -235,27 +236,74 @@ bool Scheduler::load(std::string* err) {
   return true;
 }
 
-// One session made with the load, in the plan's layout (the room the load counted for sessions holds it): a program
-// that takes the GPU's memory after the load would otherwise leave no request any session.  The tier a short request
-// gets (request_capacity: a prompt and a reply of a token), so a long context's host K/V is not pinned until a request
-// needs it; the load's whole session where a session is never anything else (one session; plan_for_capacity with a
-// drafter).  A request that needs more grows it (PrefixCache::acquire).
+namespace {
+
+// The loaded sessions' method with every K/V position and copy on the GPU, at the fewest positions whose device bytes
+// reach `like`'s, or where those exceed `room`, the most that stay within it (seq_size grows with the positions:
+// bisected): `like`'s GPU memory without its host part.
+bool gpu_part_of(const Engine& engine, const plan::SessionPlan& like, uint64_t room, plan::SessionPlan* out,
+                 std::string* err) {
+  flyx_seq_layout layout = like.layout;
+  layout.device_positions = INT32_MAX;
+  layout.copy_host = 0;
+  plan::SessionPlan reaching, within;
+  for (int lo = 1, hi = like.layout.max_ctx; lo <= hi;) {
+    layout.max_ctx = lo + (hi - lo) / 2;
+    plan::SessionPlan p;
+    if (!engine.session_plan(layout, &p, err)) return false;
+    if (p.size.device >= like.size.device) {
+      reaching = p;
+      hi = layout.max_ctx - 1;
+    } else {
+      within = p;
+      lo = layout.max_ctx + 1;
+    }
+  }
+  *out = reaching.layout.max_ctx && reaching.size.device <= room ? reaching : within;
+  if (!out->layout.max_ctx || out->size.device > room) *err = "not one position on the GPU in the room left";
+  return out->layout.max_ctx && out->size.device <= room;
+}
+
+}  // namespace
+
+// The GPU memory the load counted for the first request's session, taken with the load: a program that takes the GPU's
+// memory after the load would otherwise leave that request no session.  Sized for a request with no max_tokens (the
+// engine's default output limit: --max-tokens, the model's own, else to the context's end), which a chat request
+// takes unless it names a shorter reply; a long context's host K/V is not pinned for it:
+// - where that session keeps every K/V position and copy on the GPU, it is made now (PrefixCache::reserve), and the
+//   first request runs in it, as does any request it is long enough for; one that needs more grows it;
+// - where part of it would be host memory (K/V past the GPU's part, copies kept there), only its GPU memory is held,
+//   in a session with every position on the GPU that no request runs in (PrefixCache::hold), given back as the first
+//   request asks for its session, which is then made in that memory.
 void Scheduler::reserve_session() {
-  GenerateRequest shortest;
-  shortest.prompt = {0};
-  shortest.max_new_tokens = 1;
-  const plan::SessionPlan plan = max_sessions_ == 1 ? engine_->full_session()
-                                                    : engine_->plan_for_capacity(request_capacity(*engine_, shortest));
+  GenerateRequest unbounded;
+  unbounded.prompt = {0};
+  const plan::SessionPlan wanted = max_sessions_ == 1 ? engine_->full_session()
+                                                      : engine_->plan_for_capacity(request_capacity(*engine_, unbounded));
+  const bool on_gpu = wanted.size.device_positions >= wanted.layout.max_ctx &&
+                      std::min(wanted.layout.copy_host, wanted.size.copies) == 0;
   const double t0 = os::now_ms();
   std::string err;
-  const Session* s = prefix_cache_->reserve(plan, &err);
+  plan::SessionPlan part;
+  const uint64_t room = engine_->ledger().budget() ? engine_->ledger().available() : UINT64_MAX;
+  const Session* s = on_gpu                                           ? prefix_cache_->reserve(wanted, &err)
+                     : gpu_part_of(*engine_, wanted, room, &part, &err) ? prefix_cache_->hold(part, &err)
+                                                                        : nullptr;
   if (!s) {
     log::warn("flyx: no session reserved at load (%s): the first request makes its own", err.c_str());
     return;
   }
-  log::info("flyx: a session reserved at load for the first request: %d tokens, %s of GPU memory and %s of host "
-            "memory (%.0f ms); a request needing more grows it",
-            s->capacity(), gb(s->bytes().device).c_str(), gb(s->bytes().host).c_str(), os::now_ms() - t0);
+  if (on_gpu) {
+    log::info("flyx: a session reserved at load for the first request: %d tokens (a request with no max_tokens fits), "
+              "%s of GPU memory and %s of host memory (%.0f ms); a request needing more grows it",
+              s->capacity(), gb(s->bytes().device).c_str(), gb(s->bytes().host).c_str(), os::now_ms() - t0);
+  } else {
+    log::info("flyx: GPU memory held at load for the first request's session: %s (and %s of host memory, %.0f ms), "
+              "the GPU part of the %d-token session a request with no max_tokens takes (%s on the GPU, %s in host "
+              "memory), made in it when the first request comes",
+              gb(s->bytes().device).c_str(), gb(s->bytes().host).c_str(), os::now_ms() - t0, wanted.layout.max_ctx,
+              gb(wanted.size.device).c_str(), gb(wanted.size.host).c_str());
+  }
   telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
 }
 

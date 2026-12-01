@@ -74,6 +74,10 @@ class PrefixCache {
   // session is (acquire: the new one made first, then this one released).  Null where it could not be made (*err):
   // none reserved, the requests make theirs as before.
   Session* reserve(const plan::SessionPlan& plan, std::string* err);
+  // GPU memory held before any request for the first one's session where that session cannot be made then without
+  // pinning host memory (a long context's K/V past the GPU's part): a session of `plan` that no request runs in, in no
+  // slot, given back as acquire begins so that the session it makes has that memory.  Null where it could not be made.
+  Session* hold(const plan::SessionPlan& plan, std::string* err);
   int size() const { return static_cast<int>(slots_.size()); }
   // The resident sessions (id, tokens in the state), most recently used first.
   struct SlotInfo {
@@ -101,6 +105,7 @@ class PrefixCache {
   uint64_t clock_ = 0;
   int next_id_ = 1;
   int reserved_ = 0;  // reserve()'s slot until a request takes it or it is released (0: none)
+  std::unique_ptr<Session> held_;  // hold()'s, until the first acquire
 };
 
 }  // namespace flyx
