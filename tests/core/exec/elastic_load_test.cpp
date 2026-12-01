@@ -189,6 +189,8 @@ std::function<uint64_t(int kept, bool has_df, bool has_mtp)> g_extra_fn;
 uint64_t g_widen_extra_ws = 0;
 // External VRAM freed during hook_open (tests that external frees do not lower cached session-room records).
 uint64_t g_external_free_on_open = 0;
+// Optional backend prefill row cap reported by hook_probe and enforced in hook_lower (0 = pass through backend).
+int32_t g_max_prefill_rows = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -203,6 +205,7 @@ int hook_probe(flyx_device_info* out) {
   out->mem_total = g_total_vram;
   out->mem_free = g_free_vram;
   out->reserve_floor = g_reserve_floor;
+  if (g_max_prefill_rows > 0) out->max_prefill_rows = g_max_prefill_rows;
   return 0;
 }
 
@@ -368,6 +371,10 @@ void hook_close(flyx_bmodel* m) {
 
 int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
   if (p->phase == FLYX_PHASE_PREFILL) g_prefill_rows = std::max(g_prefill_rows, int(p->max_rows));
+  if (g_max_prefill_rows > 0 && p->phase == FLYX_PHASE_PREFILL && p->max_rows > g_max_prefill_rows) {
+    g_err = "bad row count";
+    return -1;
+  }
   if (g_ws_per_row && p->phase == FLYX_PHASE_PREFILL) {
     if (g_open_weights + uint64_t(p->max_rows) * g_ws_per_row + g_reserve_floor > g_free_vram) {
       g_err = "prefill buffers: out of GPU memory: " + std::to_string((uint64_t(p->max_rows) * g_ws_per_row) >> 20) +
@@ -710,6 +717,7 @@ void reset_hooks() {
   g_extra_fn = nullptr;
   g_widen_extra_ws = 0;
   g_external_free_on_open = 0;
+  g_max_prefill_rows = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -2316,6 +2324,67 @@ int main(int argc, char** argv) {
     check(e.prefill_chunk() == want_rows && e.sessions_that_fit() == want_sessions && g_open_calls == 1,
           "mapped offload, --sessions " + std::to_string(sessions) + ": " + std::to_string(e.prefill_chunk()) +
               "-row passes, " + std::to_string(e.sessions_that_fit()) + " sessions fit");
+  }
+  // Backend-reported flyx_device_info::max_prefill_rows (ABI 66) clamps both automatic initial prefill widths
+  // (auto_prefill_chunk / auto_prefill_rows) and widen_prefill so lower() is never asked for rows past the cap.
+  {
+    reset_hooks();
+    g_total_vram = 32ull << 30;
+    g_free_vram = 28ull << 30;
+    g_session_bytes = 1ull << 30;
+    g_ws_per_row = 1ull << 20;
+    g_max_prefill_rows = 1536;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.speculative = false;
+    eo.elastic_load = false;
+    Engine e;
+    const bool ok = e.load(model, eo, &err, 0);
+    check(ok && e.prefill_chunk() == 1536 && g_prefill_rows == 1536 && g_open_calls == 1,
+          "max_prefill_rows=1536 clamps automatic 4096-row pass without hitting bad row count (ok=" +
+              std::to_string(ok) + ", chunk=" + std::to_string(e.prefill_chunk()) +
+              ", lowered=" + std::to_string(g_prefill_rows) + ", err=" + err + ")");
+  }
+  {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = true;
+    g_total_vram = 16ull << 30;
+    g_free_vram = 15ull << 30;
+    g_session_bytes = 1ull << 30;
+    g_ws_per_row = 1ull << 20;
+    g_max_prefill_rows = 2048;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.gpu_experts = 7;
+    eo.speculative = false;
+    eo.elastic_load = false;
+    Engine e;
+    const bool ok = e.load(model, eo, &err, 0);
+    check(ok && e.prefill_chunk() == 2048 && g_prefill_rows == 2048 && g_open_calls == 1,
+          "max_prefill_rows=2048 clamps widen_prefill below 4096 (ok=" + std::to_string(ok) +
+              ", chunk=" + std::to_string(e.prefill_chunk()) + ", lowered=" + std::to_string(g_prefill_rows) +
+              ", err=" + err + ")");
+  }
+  {
+    reset_hooks();
+    g_target_bytes = 2ull << 30;
+    g_total_vram = 8ull << 30;
+    g_free_vram = 6ull << 30;
+    g_session_bytes = 512ull << 20;
+    g_ws_per_row = 1ull << 20;
+    g_max_prefill_rows = 512;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.speculative = false;
+    Engine e;
+    const bool ok = e.load(model, eo, &err, 0);
+    check(ok && e.prefill_chunk() == 512 && g_prefill_rows == 512,
+          "max_prefill_rows=512 clamps below 1024-row default on elastic load (ok=" + std::to_string(ok) +
+              ", chunk=" + std::to_string(e.prefill_chunk()) + ", lowered=" + std::to_string(g_prefill_rows) +
+              ", err=" + err + ")");
   }
 
   for (bool experts : {false, true}) {

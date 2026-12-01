@@ -1887,6 +1887,7 @@ int probe(flyx_device_info* out) {
   *out = {};
   std::snprintf(out->name, sizeof(out->name), "cpu (float64 reference)");
   out->fp4_inputs = 1;  // round_nvfp4, in float64
+  out->max_prefill_rows = 0;  // unlimited
   return 0;
 }
 

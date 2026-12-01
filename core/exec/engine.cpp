@@ -712,15 +712,23 @@ bool Engine::lower_and_time(std::string* err) {
 // passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000 (96 GB),
 // QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 350-390 -> 295 ms.  The same bits at any pass length
 // (numerics.md: K).
-int Engine::auto_prefill_chunk() const {
-  flyx_memory_info info{};
-  if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return 1024;
-  return auto_prefill_rows(info.free);
+int Engine::max_auto_prefill_rows() const {
+  return device_.max_prefill_rows > 0 ? std::min(kAutoMaxPrefillRows, int(device_.max_prefill_rows))
+                                      : kAutoMaxPrefillRows;
 }
 
-int Engine::auto_prefill_rows(uint64_t free_after_weights) {
+int Engine::auto_prefill_chunk() const {
+  const int cap = max_auto_prefill_rows();
+  flyx_memory_info info{};
+  if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return std::min(1024, cap);
+  return auto_prefill_rows(info.free, cap);
+}
+
+int Engine::auto_prefill_rows(uint64_t free_after_weights, int max_rows) {
+  const int cap = max_rows > 0 ? std::min(kAutoMaxPrefillRows, max_rows) : kAutoMaxPrefillRows;
   const double free_gb = double(free_after_weights) / 1e9;
-  return free_gb >= 16 ? kAutoMaxPrefillRows : free_gb >= 8 ? 2048 : 1024;
+  const int rows = free_gb >= 16 ? kAutoMaxPrefillRows : free_gb >= 8 ? 2048 : 1024;
+  return std::min(rows, cap);
 }
 
 // Spend only the room left after placing the experts, K/V and `keep_sessions` full-context sessions, on passes of at
@@ -737,14 +745,15 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
   if (before.host) sessions = std::min(sessions, host_room / before.host);
   if (!sessions) return true;
   const uint64_t spare = budget_.sessions_room - sessions * before.device;
-  // Use the same upper bound as the automatic pass size (kAutoMaxPrefillRows), in whole passes of the load's own size:
-  // prefill_end joins them, so a prompt's passes still end where the load's do (the same bits, numerics.md: K), and
-  // the width follows the spare room a pass at a time rather than by halving.  The workspace is taken to grow with the
-  // rows (its fixed part too, which errs toward narrower), then the actual workspace and sequence bills are verified
+  // Use the same upper bound as the automatic pass size (max_auto_prefill_rows()), in whole passes of the load's own
+  // size: prefill_end joins them, so a prompt's passes still end where the load's do (the same bits, numerics.md: K),
+  // and the width follows the spare room a pass at a time rather than by halving.  The workspace is taken to grow with
+  // the rows (its fixed part too, which errs toward narrower), then the actual workspace and sequence bills are verified
   // with the unchanged layout; a refusal (a reload) retries narrower by 1 / kWidenBackoffDivisor (a whole base pass at
   // least) so intermediate pass multiples are checked before halving.
+  const int cap = std::min(most_rows, max_auto_prefill_rows());
   const int base = prefill_chunk_;
-  const int most = std::min(opt_.max_ctx, retry_rows ? retry_rows : most_rows) / base;
+  const int most = std::min(opt_.max_ctx, retry_rows ? std::min(retry_rows, cap) : cap) / base;
   const double fits = 1.0 + double(spare) / double(budget_.workspace.bytes());
   int rows = base * std::max(1, int(std::min<double>(most, fits)));
   // Passes the ladder shortened (restore): the split it then took down freed room the session's placement took (the
@@ -1581,7 +1590,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // the backend sizes none, its min_runtime_bytes.
   auto fit_rows = [&](const flyx_load_estimate& e, uint64_t free) {
     if (opt_.prefill_chunk > 0) return opt_.prefill_chunk;
-    return drafter_named ? auto_prefill_rows(free - std::min(free, e.weights_bytes)) : kElasticMinPrefill;
+    const int max_rows = max_auto_prefill_rows();
+    return drafter_named ? auto_prefill_rows(free - std::min(free, e.weights_bytes), max_rows)
+                         : std::min(kElasticMinPrefill, max_rows);
   };
   // What a session takes past the estimate's, measured on an open of this load (the round graphs' room, which only
   // the plans lowered size: 17-29 MB on an RTX 5070 Ti, Inkling-2-Mini NVFP4 to Qwen3.8-27B), once measured.
@@ -1791,7 +1802,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.prefill_chunk > 0) return false;
     // The size a pass then takes (a whole multiple of the alignment, as build_and_calibrate_plans makes it): a
     // retry only for fewer rows.
-    const int cap = least ? kElasticMinPrefill : std::max(kElasticMinPrefill, prefill_chunk_ / 2);
+    const int min_pf = std::min(kElasticMinPrefill, max_auto_prefill_rows());
+    const int cap = least ? min_pf : std::max(min_pf, prefill_chunk_ / 2);
     const int next = std::max(prefill_align_, cap / prefill_align_ * prefill_align_);
     if (next >= prefill_chunk_) return false;
     if (drafter_named && probe != Probe::plain) return kept_for_drafter = true, false;  // as plain decoding's load
@@ -1948,7 +1960,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // lowered at the least rows whose calibration ran short count as lowered here: the session is what is measured.
   auto measure_shortfall = [&](plan::KvTiers at, int sessions, uint64_t* at_least = nullptr) -> uint64_t {
     const int rows = prefill_chunk_, cap = prefill_cap_;
-    const bool relower = rows > kElasticMinPrefill;
+    const int min_pf = std::min(kElasticMinPrefill, max_auto_prefill_rows());
+    const bool relower = rows > min_pf;
     std::string why;
     bool lowered_least = !relower && plans_.prefill != nullptr;  // at the least rows already: the plans as they are
     if (at_least) *at_least = 0;
@@ -1956,7 +1969,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (flyx_memory_info mi{}; relower && api_->memory && api_->memory(bm_, &mi) == 0) wide = mi.workspace;
     if (relower) {
       plans_.free(api_);
-      prefill_cap_ = kElasticMinPrefill;
+      prefill_cap_ = min_pf;
       lowered_least = lower_and_time(&why) || (at_least && plans_.prefill != nullptr);
     }
     uint64_t need = 0;
@@ -2295,8 +2308,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           // 64 layers: 1,024-row passes and 14 of 16 layers' copies in host memory, or 256-row passes with all copies
           // and 2,048 positions on the GPU, by a few MB of free memory).  Not where cold experts run on the CPU (no
           // price: their passes' cost is not link bytes), nor on a split the caller gave.
-          const int least = fit_rows(est, free_vram), wide = auto_prefill_rows(free_vram - std::min(free_vram,
-                                                                                                    est.weights_bytes));
+          const int least = fit_rows(est, free_vram),
+                    wide = auto_prefill_rows(free_vram - std::min(free_vram, est.weights_bytes),
+                                             max_auto_prefill_rows());
           const bool fit_off_gpu =
               !est.cpu_experts &&
               ((fit_layers && resident_layers >= 0 && resident_layers < est.dense_layers) ||
@@ -2679,7 +2693,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
     }
     uint64_t measured_shortfall = 0;
-    const bool passes_kept = opt_.prefill_chunk > 0 || prefill_chunk_ <= kElasticMinPrefill ||
+    const bool passes_kept = opt_.prefill_chunk > 0 ||
+                             prefill_chunk_ <= std::min(kElasticMinPrefill, max_auto_prefill_rows()) ||
                              (drafter_named && probe != Probe::plain);
     // Passes the ladder would shorten next: where even the least of them and a session lack room at this split, no
     // width between fits either, so the passes go to the least at once and the split down by what they lack there: one
@@ -2978,10 +2993,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     bool retry_prefill = false;
     const int keep_sessions =
         session_limit > 0 ? session_limit : fully_resident ? kDefaultSessions : kOffloadDefaultSessions;
+    const int max_auto = max_auto_prefill_rows();
     if (ok && (wide_prefill || restore) && asked_ctx == opt_.max_ctx &&
-        prefill_chunk_ < std::min(opt_.max_ctx, kAutoMaxPrefillRows) &&
+        prefill_chunk_ < std::min(opt_.max_ctx, max_auto) &&
         !widen_prefill(attempt_tiers, keep_sessions, retry_wide_rows,
-                       wide_prefill ? kAutoMaxPrefillRows : passes_before_cut, price ? &*price : nullptr)) {
+                       wide_prefill ? max_auto : std::min(passes_before_cut, max_auto), price ? &*price : nullptr)) {
       // A wider plan can replace the backend's shared scratch even when lowering fails.
       // Reopen at the proven size and placement. If an intermediate pass remains, check its exact bill too.
       prefill_cap_ = prefill_chunk_;

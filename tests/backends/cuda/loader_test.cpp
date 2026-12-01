@@ -2124,6 +2124,11 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
     if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
+    {
+      flyx_device_info dev{};
+      require(flyx_backend_get_api()->probe(&dev) == 0 && dev.max_prefill_rows == kMaxPrefillRows,
+              "CUDA probe reports max_prefill_rows == kMaxPrefillRows");
+    }
     expert_page_refusals();
     vision_estimates();
     companion_estimates();

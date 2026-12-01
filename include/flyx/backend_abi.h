@@ -31,7 +31,8 @@ extern "C" {
 #endif
 
 /* ABI 65: optional flyx_backend_api::link_rate (pinned host-to-device staging transfer rate in bytes/ms).
- * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned). */
+ * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned)
+ *         and flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited). */
 #define FLYX_BACKEND_ABI_VERSION 66u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1008,6 +1009,9 @@ typedef struct {
   /* Minimum free device bytes the backend's allocator enforces (ABI 53; e.g. Windows WDDM pieces/paged floor, 0 when
    * unconstrained).  The planner clamps any smaller --vram-reserve to this floor. */
   uint64_t reserve_floor;
+  /* Maximum rows a FLYX_PHASE_PREFILL program accepts in lower() (ABI 66; 0 = unlimited).  Filled by probe().
+   * Core clamps automatic and widened prefill pass widths to min(kAutoMaxPrefillRows, max_prefill_rows) when > 0. */
+  int32_t max_prefill_rows;
 } flyx_device_info;
 
 /* Why the clocks are below their maximum (flyx_device_stats.clock_limits). */
