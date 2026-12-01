@@ -154,7 +154,7 @@ void check_queue(Scheduler& sched) {
         "a cancellation behind the queue head returns while the only slot remains busy");
   head->wait();
   busy->wait();
-  check(head->error == "timed out waiting in the queue" && busy->done,
+  check(head->error.rfind("timed out waiting in the queue", 0) == 0 && busy->done,
         "the queued request reaches its timeout while the running one completes");
   TelemetrySnapshot t;
   flyx_device_stats device{};
@@ -629,11 +629,46 @@ void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock
   first->wait();
   older->wait();
   timeout->wait();
-  check(timeout->error == "timed out waiting in the queue" && timeout->unavailable && older->done,
-        "full-context wait times out without blocking the active request's cancellation");
+  check(timeout->error.rfind("timed out waiting in the queue", 0) == 0 && timeout->unavailable && older->done,
+        "full-context wait times out without blocking the active request's cancellation (" + timeout->error + ")");
   auto next = job(82, 2);
   next->wait();
   check(next->done, "new work completes after queued expiry and active cancellation");
+}
+
+// A request whose session the room cannot take while nothing runs (the room taken after the load, as a request plan's
+// residency once took it): no running request will free memory, so it is refused at once.  It waited out the queue's
+// limit before, the scheduler's thread spinning on it meanwhile (a core at 100%, the GPU idle).
+void check_no_room(const char* model, EngineOptions eo, flyx_backend_api mock) {
+  flyx_test_delegate(&mock);
+  SchedulerOptions options;
+  options.queue_timeout_ms = 20000;
+  Scheduler sched(model, eo, options);
+  std::string err;
+  if (!sched.ok(&err)) return check(false, err);
+  auto job = [&](int token, int limit) {
+    Request r;
+    r.label = std::to_string(token);
+    r.chat = false;
+    r.tokens.assign(64, token);
+    r.gen.max_new_tokens = limit;
+    r.gen.ignore_eos = true;
+    return send(sched, r);
+  };
+  ResourceLedger& ledger = sched.engine()->ledger();
+  std::string why;
+  Lease taken = ledger.reserve("test", "the room taken", ledger.available(), &why);
+  const double asked = os::now_ms();
+  auto none = job(97, 2);
+  none->wait();
+  const double took = os::now_ms() - asked;
+  check(taken && !none->done && none->unavailable && took < options.queue_timeout_ms / 4.0 &&
+            none->error.find("no running request would free any") != std::string::npos,
+        "no room while nothing runs: refused at once (" + std::to_string(int(took)) + " ms: " + none->error + ")");
+  taken.release();
+  auto again = job(98, 2);
+  again->wait();
+  check(again->done, "the room back: the next request completes");
 }
 
 void check_mixed_capacity(const char* model, EngineOptions eo) {
@@ -772,6 +807,7 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   }
   eo.max_new_tokens = 0;
   check_byte_queue(model, eo, mock);
+  check_no_room(model, eo, mock);
 }
 
 void check_interrupted_prewarm(const char* model, EngineOptions eo, const SchedulerOptions& so, const std::string& mode) {

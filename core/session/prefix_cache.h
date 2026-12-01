@@ -54,6 +54,8 @@ class PrefixCache {
     int sibling = 0, share = 0;  // related resident slots, when this conversation has no continuation
     bool busy = false;
     bool pressure = false;
+    // With pressure: the session's bill (device, host) and what could be had for it (free, and the sessions at rest).
+    uint64_t need_device = 0, need_host = 0, room_device = 0, room_host = 0;
     bool park = false;  // save the displaced conversation once the incoming prompt is known
     std::string key;    // the request's session key (empty: none), as history() was given it
     // Where a request with a key went: a slot its key last ran (continued, grown or reused), another key's slot

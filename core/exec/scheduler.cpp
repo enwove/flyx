@@ -472,9 +472,13 @@ void Scheduler::loop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (true) {
     if (running_.empty()) {
-      cv_.wait_for(lock, std::chrono::seconds(1), [&] { return stop_ || !queue_.empty(); });
+      // Nothing runs: wait for the queue or the sessions to change (admit_due_: a job added or cancelled, a session
+      // freed), else a second for the queue's time limits.  Woken by a queue that only held a job waiting, the thread
+      // spun: admit() retried it at once, a core at 100% with the GPU idle.
+      cv_.wait_for(lock, std::chrono::seconds(1), [&] { return stop_ || (admit_due_ && !queue_.empty()); });
       if (stop_) break;
       if (queue_.empty()) {
+        admit_due_ = false;  // a session freed with nothing queued: nothing to admit
         const double idle = os::now_ms() - last_active_;
         if (opt_.idle_unload_ms > 0 && prefix_cache_ && prefix_cache_->size() > 0 && idle > opt_.idle_unload_ms) {
           const uint64_t before = engine_->ledger().used();
@@ -491,7 +495,6 @@ void Scheduler::loop() {
         }
         continue;
       }
-      admit_due_ = true;
     }
     // Queued requests start when the queue or the sessions in use changed, and
     // now and then for the ones that have waited too long.  Shutting down:
@@ -535,28 +538,36 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
   // where it is and does not hold up the ones behind it.  Only this thread
   // takes jobs out of the queue, so an index stays good while mu_ is released.
   bool waiting_for_bytes = false;
+  // A job out of the queue before it starts: its error (or cancellation) goes out, recorded as such.
+  auto refuse = [&](size_t at, const std::shared_ptr<Job>& job, const std::string& reason, bool cancelled,
+                    double waited_ms) {
+    queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(at));
+    RequestRecord rec;
+    rec.label = job->in_.label;
+    rec.response_id = job->in_.response_id;
+    rec.finished_at = os::unix_seconds();
+    rec.queue_ms = waited_ms;
+    rec.status = cancelled ? "cancelled" : "error";
+    rec.superseded = cancelled && job->superseded_.load();
+    if (!cancelled) rec.error = reason;
+    JobEvent refused{JobEvent::kError, reason, {}, {}, 0};
+    refused.superseded = rec.superseded;
+    refused.unavailable = !cancelled || job->closed_.load();
+    telemetry_->finish(0, std::move(rec));
+    job->push(std::move(refused));
+  };
   for (size_t i = 0; i < queue_.size();) {
     std::shared_ptr<Job> job = queue_[i];
     const bool cancelled = job->cancelled_.load();
     const double waited_ms = os::now_ms() - job->queued_at_;
     if (cancelled || waited_ms > opt_.queue_timeout_ms) {
-      queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(i));
-      const bool closing = job->closed_.load();
-      const char* reason =
-          closing ? "the server is changing models" : cancelled ? "cancelled" : "timed out waiting in the queue";
-      RequestRecord rec;
-      rec.label = job->in_.label;
-      rec.response_id = job->in_.response_id;
-      rec.finished_at = os::unix_seconds();
-      rec.queue_ms = waited_ms;
-      rec.status = cancelled ? "cancelled" : "error";
-      rec.superseded = cancelled && job->superseded_.load();
-      if (!cancelled) rec.error = reason;
-      JobEvent refused{JobEvent::kError, reason, {}, {}, 0};
-      refused.superseded = rec.superseded;
-      refused.unavailable = !cancelled || closing;
-      telemetry_->finish(0, std::move(rec));
-      job->push(std::move(refused));
+      // A time limit says what the job waited for (it waited without a thread turning: loop()).
+      const std::string reason = job->closed_.load() ? "the server is changing models"
+                                 : cancelled         ? "cancelled"
+                                 : job->waits_for_.empty()
+                                     ? "timed out waiting in the queue"
+                                     : "timed out waiting in the queue for " + job->waits_for_;
+      refuse(i, job, reason, cancelled, waited_ms);
       continue;
     }
     if (waiting_for_bytes || static_cast<int>(running_.size()) >= max_sessions_) {
@@ -567,6 +578,16 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     std::unique_ptr<Running> r;
     const Start how = start(job, &r);
     lock.lock();
+    if (how == Start::kPressure && running_.empty()) {
+      // No request runs, so none will free memory: the sessions at rest were counted as its room
+      // (PrefixCache::acquire) and still the device or host memory is short.  Refused now, not left to its time
+      // limit (it waited 600 s for room nothing would give).
+      refuse(i, job,
+             "not enough memory for this request's session, and no running request would free any (" + job->waits_for_ +
+                 ")",
+             false, os::now_ms() - job->queued_at_);
+      continue;
+    }
     if (how == Start::kWaits || how == Start::kPressure) {
       // A busy history blocks only its continuations. Once a request needs memory,
       // younger jobs cannot claim the bytes it is waiting for. Still service cancellation and expiry.
@@ -622,7 +643,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
   }
   PrefixCache::Choice choice;
   Session* history = prefix_cache_->history(job->prompt_, &choice, job->resume_assignment_, in.session_key);
-  if (choice.busy) return Start::kWaits;
+  if (choice.busy) return job->waits_for_ = "its conversation's session, busy with another request", Start::kWaits;
   plan::SessionPlan plan;
   if (job->pending_) {
     r->prepared = std::move(job->pending_->request);
@@ -661,6 +682,16 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
     if (choice.busy || choice.pressure) {
       job->pending_ = std::make_unique<Job::Pending>(Job::Pending{std::move(r->prepared), plan});
+      if (choice.pressure) {
+        char text[200];
+        std::snprintf(text, sizeof text,
+                      "room for its session: it needs %.2f GB of GPU memory and %.2f GB of host memory, %.2f GB and "
+                      "%.2f GB to be had with every session at rest released",
+                      choice.need_device / 1e9, choice.need_host / 1e9, choice.room_device / 1e9, choice.room_host / 1e9);
+        job->waits_for_ = text;
+      } else {
+        job->waits_for_ = "its conversation's session, busy with another request";
+      }
       return choice.pressure ? Start::kPressure : Start::kWaits;
     }
     return failed(*r, "no session: " + err), Start::kOver;

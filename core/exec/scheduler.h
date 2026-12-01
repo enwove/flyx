@@ -99,6 +99,7 @@ class Job {
     plan::SessionPlan placement;
   };
   std::unique_ptr<Pending> pending_;  // tokenization and sizing survive a wait for bytes
+  std::string waits_for_;              // what it waits for, where it waits (start(); the scheduler's thread only)
   double arrived_at_ = 0, queued_at_ = 0;
   double ttft_ms_ = -1;              // set by the scheduler when it emits its first output
   mutable std::mutex mu_;

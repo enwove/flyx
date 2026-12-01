@@ -220,8 +220,12 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   auto by_id = [&](int id) {
     return std::find_if(slots_.begin(), slots_.end(), [&](const Slot& slot) { return slot.id == id; });
   };
-  auto wait = [&]() -> Session* {
+  auto wait = [&](uint64_t room_device, uint64_t room_host) -> Session* {
     choice->pressure = true;
+    choice->need_device = plan.size.device;
+    choice->need_host = plan.size.host;
+    choice->room_device = room_device;
+    choice->room_host = room_host;
     return nullptr;
   };
   const int previous = choice->id;
@@ -253,7 +257,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       cache_room(0, restore());
       if (failure == Session::InitFailure::kError) return nullptr;
       backend_oom = failure == Session::InitFailure::kBackendOom;
-      if (!backend_oom) return wait();  // a concurrent reservation won the race
+      if (!backend_oom) return wait(device, host);  // a concurrent reservation won the race
     }
 
     auto sibling = by_id(choice->sibling);
@@ -296,8 +300,9 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       choice->park = store_ && store_->keeps() && slot.s->resident_tokens();
       return give(slot);
     }
-    if (possible_device < plan.size.device || possible_host < plan.size.host) return wait();
-    if (victim == slots_.end()) return backend_oom ? nullptr : wait();
+    if (possible_device < plan.size.device || possible_host < plan.size.host)
+      return wait(possible_device, possible_host);
+    if (victim == slots_.end()) return backend_oom ? nullptr : wait(possible_device, possible_host);
     park(victim);
     release(victim);  // checkpoint and release both leases before retrying the allocator
   }
