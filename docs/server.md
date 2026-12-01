@@ -11,7 +11,7 @@ Single reference for the `flyx` CLI, `flyx serve` HTTP endpoints, environment va
 | `serve` | `flyx serve [MODEL] [serve-opts] [engine-opts]` | Start OpenAI + Anthropic HTTP API server and dashboard. Without `MODEL`, restores the last served model (`~/.config/flyx/serve.json` or `%APPDATA%\flyx\serve.json`), or starts unloaded (HTTP 503 until loaded via `/v1/load` or dashboard). |
 | `run` | `flyx run MODEL (-p TEXT \| -f FILE) [--image FILE]... [--chat] [--no-think] [-n N] [opts]` | Single-shot generation. Use `-f FILE` for prompts > 128 KB; `--image` attaches local images (implies `--chat`). |
 | `chat` | `flyx chat MODEL [opts]` | Interactive multi-turn terminal chat. |
-| `bench` | `flyx bench MODEL [-n N] [--prompts FILE.jsonl] [--json [FILE]] [opts]` | Benchmark decode `tok/s`, tokens/round, and GPU telemetry across 3 fixed prompts, or across a prompt set (`--prompts`). `--json` emits one JSON record on stdout, or into `FILE`. |
+| `bench` | `flyx bench MODEL [-n N] [--prompts FILE.jsonl] [--json [FILE]] [--strict] [opts]` | Benchmark decode `tok/s`, tokens/round, and GPU telemetry across 3 fixed prompts, or across a prompt set (`--prompts`). `--json` emits one JSON record on stdout, or into `FILE`. Loads elastically by default (reporting adjustments on `stderr` and in `load_adjustments`); pass `--strict` to refuse elastic load adjustments. |
 | `tokenize` | `flyx tokenize MODEL "TEXT"` | Print token IDs for `TEXT`. |
 | `template` | `flyx template MODEL MESSAGES.json [--no-think] [--chat-template-kwargs JSON]` | Render a JSON message array through the model's chat template. |
 | `pack` | `flyx pack MODEL -o FILE.flyx [--drafter-file F]... [--no-auto-drafters] [--mmproj F] [--shard F]... [--recommended FILE]` | Pack a GGUF (a path or `org/name:QUANT`, with the files `--shard` names beside it) with its drafters (the repository's MTP file and DSpark drafter unless `--no-auto-drafters`, plus each `--drafter-file`), an optional vision projector and its measured settings into one `.flyx` file (format 2); the GGML blocks are kept byte for byte ([models](models.md#packing-a-gguf-with-its-drafters)). |
@@ -88,6 +88,7 @@ All commands that load a model share the parser in `apps/common/engine_flags.cpp
 | `--prompts FILE` | `bench` | path | — | A prompt set, one JSON object a line (`{"question": ...}`, `{"messages": [...]}` or `{"ids": [...]}`, the prompt as tokens), each prompt in a fresh session to its end token (`-n` defaults to 512 for a prompt set); `--json` then records every prompt's tokens and every round (for `tests/e2e/check_dv.py`). |
 | `--suffix S` | `bench --prompts` | string | none | Text after each question (`\n` in `S` a newline, `\\` a backslash, any other backslash itself). |
 | `--limit N` | `bench --prompts` | `≥ 0` | all | Run the set's first `N` prompts. |
+| `--strict` | `bench` | flag | off | Refuse elastic VRAM load adjustments: fail load instead of stepping down drafters, vision placement, or prefill chunk size. Without `--strict`, `flyx bench` prints any elastic load adjustments to `stderr` and lists them in `--json`'s `load_adjustments`. |
 
 ---
 

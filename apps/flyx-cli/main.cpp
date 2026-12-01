@@ -63,7 +63,7 @@ namespace {
 
 struct Args {
   std::string cmd, model, prompt, extra, rounds;
-  bool chat = false, ignore_eos = false, json = false;
+  bool chat = false, ignore_eos = false, json = false, strict = false;
   ChatOptions chat_options;
   int n = 256, verbose = 0;
   bool n_given = false;     // -n was on the command line (a prompt set's default is its own)
@@ -119,6 +119,7 @@ constexpr int kPromptSetMaxNew = 512;
                "                       round's [tokens, accepted drafts, 1 when its last token was a draft]\n"
                "  --suffix S           bench --prompts: after each question (\\n in S a newline, \\\\ a backslash)\n"
                "  --limit N            bench --prompts: the set's first N prompts\n"
+               "  --strict             bench: refuse elastic load adjustments (fail instead of adapting to VRAM)\n"
                "  --rounds FILE        run: every round the device gave, a JSON line each (position, tokens, drafts,\n"
                "                       accepted)\n"
                "  -v                   verbose\n"
@@ -181,7 +182,10 @@ Args parse(int argc, char** argv) {
     } else if (s == "--prompts") a.prompts = next();
     else if (s == "--suffix") a.suffix = next();
     else if (s == "--limit") a.limit = apps::whole_flag("--limit", next(), 0, INT_MAX);
-    else if (s == "--rounds") a.rounds = next();
+    else if (s == "--strict") {
+      if (a.cmd != "bench") bad_usage("--strict applies to bench");
+      a.strict = true;
+    } else if (s == "--rounds") a.rounds = next();
     else if (apps::engine_flag(s, next, &a.engine)) continue;
     else if (a.extra.empty() && !s.empty() && s[0] != '-') a.extra = s;
     else bad_usage(!s.empty() && s[0] == '-' ? "unknown option " + s : "unexpected argument '" + s + "'");
@@ -315,11 +319,13 @@ std::string widths_str(const Engine& e) {
 
 // Every command loads as `flyx serve` does, through the elastic fit (EngineOptions::elastic_load): what the command
 // line names (--gpu-experts, --gpu-layers, --prefill-chunk, --ctx, a --drafter) it keeps, the rest fits the device.
-// bench too: loading strictly, it failed for want of memory on loads run and serve make (NVFP4 Inkling-2-Mini or the
-// dense Qwen3.8-27B at 32K on a 16 GB card); its record lists what the load changed (load_adjustments).
+// bench loads elastically by default so it benchmarks the same configuration run and serve load (any adjustments are
+// printed to stderr and listed in load_adjustments); `bench --strict` disables elastic adjustments so load fails
+// instead of silently adapting to VRAM.
 std::unique_ptr<Engine> load(const Args& a) {
   EngineOptions o = a.engine;
   o.verbose = a.verbose;
+  o.elastic_load = !a.strict;
   auto e = std::make_unique<Engine>();
   std::string err;
   if (!e->load(a.model, o, &err)) {
@@ -494,6 +500,13 @@ nlohmann::json load_adjustments(const Engine& e) {
   return out;
 }
 
+void print_load_adjustments(const Engine& e) {
+  for (const LoadAdjustment& a : e.load_adjustments()) {
+    std::fprintf(stderr, "flyx bench: load adjusted %s (%s -> %s%s%s); pass --strict to fail instead\n",
+                 a.kind.c_str(), a.from.c_str(), a.to.c_str(), a.detail.empty() ? "" : ", ", a.detail.c_str());
+  }
+}
+
 // The per-request plans' changes since `epoch` (expert residency and the session's placement moved at a request's
 // boundary), for benchmark records: a prompt after a move runs on another split, which its timings carry.  bench
 // loads as run and serve do, with the plans on where they apply, so its record says where they moved.
@@ -631,6 +644,7 @@ int cmd_bench_prompts(const Args& a) {
   if (!open_record(a, &out)) return 1;
 
   auto e = load(a);
+  print_load_adjustments(*e);
   const int max_new = a.n_given ? a.n : kPromptSetMaxNew;
   // The prompts as tokens (a fresh session's: no history to continue), each one the engine can run.  Each stays with
   // its PreparedRequest, which owns the reply grammar its GenerateRequest points to: a chat without thinking has one
@@ -793,6 +807,7 @@ int cmd_bench(const Args& a) {
   std::ofstream out;
   if (!open_record(a, &out)) return 1;
   auto e = load(a);
+  print_load_adjustments(*e);
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e->widths().size(); ++i) round_names.push_back(e->round_name(i));
   nlohmann::json record = {{"model", a.model},

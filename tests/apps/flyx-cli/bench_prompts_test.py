@@ -174,5 +174,13 @@ with tempfile.TemporaryDirectory() as tmp:
     r = flyx("bench", MODEL, "--backend", "cpu_ref", "-n", "8", "--json", out)
     check(r.returncode == 0 and os.path.exists(out) and "decode:" in r.stdout,
           "the built-in prompts: --json FILE, the summary on stdout", r.stdout)
+    r = flyx("bench", MODEL, "--backend", "cpu_ref", "--strict", "-n", "8", "--json")
+    try:
+        strict_rec = json.loads(r.stdout)
+    except ValueError:
+        strict_rec = None
+    check(r.returncode == 0 and strict_rec is not None and strict_rec.get("load_adjustments") == [],
+          "bench --strict succeeds when the requested configuration fits without adjustments",
+          (r.returncode, r.stdout[:200], r.stderr[:200]))
 
 sys.exit(finish("bench_prompts_test"))
