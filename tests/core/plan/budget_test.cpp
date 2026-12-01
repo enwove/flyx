@@ -844,6 +844,18 @@ void check_whole_layout() {
 
 int main() {
   flyx::test::print_passes = true;
+  // Isolate unit tests from the runner's physical RAM, CMA, cgroup limits, and /proc/zoneinfo.
+  const os::ScopedHostMemoryForTest default_host_mem([] {
+    os::HostMemory m;
+    m.total = m.host_total = 64 * kGiB;
+    m.available = m.host_available = 32 * kGiB;
+    m.min_free = 64 * kMiB;
+    m.watermark_headroom = 16 * kMiB;
+    m.process_rss = 128 * kMiB;
+    m.process_anon = 96 * kMiB;
+    m.process_file = 32 * kMiB;
+    return m;
+  });
   {  // a lease resized (the weights' after a residency change at a request's boundary)
     ResourceLedger ledger;
     ledger.set_budget(10 * kGiB);
@@ -2130,13 +2142,38 @@ int main() {
     check(plan::account(&api, nullptr, false, false, &c0, 0, t_zero, &l0, &b0, &err), "ram_reserve=0: " + err);
     check(plan::account(&api, nullptr, false, false, &c1, 0, t_auto, &l1, &b1, &err), "ram_reserve=auto: " + err);
     check(plan::account(&api, nullptr, false, false, &c2, 0, t_large, &l2, &b2, &err), "ram_reserve=4GiB: " + err);
-    if (b0.host_budget > 0) {
-      check(b0.host_budget > b1.host_budget,
-            "ram_reserve=0 grants more host KV budget than auto (" + std::to_string(b0.host_budget) + " > " +
-                std::to_string(b1.host_budget) + ")");
-      check(b0.host_budget >= b2.host_budget + 3 * kGiB || b2.host_budget == 0,
-            "explicit ram_reserve reduces host KV budget");
+    check(b0.host_budget == 32 * kGiB && b1.host_budget == 32 * kGiB - 48 * kMiB && b2.host_budget == 28 * kGiB,
+          "injected host memory gives exact deterministic host_budget for ram_reserve=0/auto/4GiB (" +
+              std::to_string(b0.host_budget) + ", " + std::to_string(b1.host_budget) + ", " +
+              std::to_string(b2.host_budget) + ")");
+
+    // Nested 8 GiB tight host with 1.5 GiB CMA and 256 MiB /proc/zoneinfo watermark headroom.
+    {
+      const os::ScopedHostMemoryForTest tight_8g([] {
+        os::HostMemory m;
+        m.total = m.host_total = 8 * kGiB;
+        m.available = m.host_available = 6 * kGiB;
+        m.cma_free = 1536 * kMiB;
+        m.min_free = 64 * kMiB;
+        m.watermark_headroom = 256 * kMiB;
+        m.process_rss = 192 * kMiB;
+        m.process_anon = 128 * kMiB;
+        m.process_file = 64 * kMiB;
+        return m;
+      });
+      const auto sm = os::system_memory();
+      ResourceLedger lt0, lt1;
+      plan::Budget bt0, bt1;
+      int ct0 = 65536, ct1 = 65536;
+      check(sm.total == 8 * kGiB && sm.available == 6 * kGiB &&
+                plan::account(&api, nullptr, false, false, &ct0, 0, t_zero, &lt0, &bt0, &err) &&
+                plan::account(&api, nullptr, false, false, &ct1, 0, t_auto, &lt1, &bt1, &err) &&
+                bt0.host_budget == 6 * kGiB - 1536 * kMiB &&
+                bt1.host_budget == 6 * kGiB - 1536 * kMiB - (256 * kMiB + 64 * kMiB),
+            "8 GiB tight-host override applies CMA and zoneinfo watermark headroom deterministically");
     }
+    check(os::system_memory().total == 64 * kGiB,
+          "ScopedHostMemoryForTest restores outer host memory override on scope exit");
   }
   {
     // Without per-process accounting (Linux), ~0.65 GiB of CUDA context is not misreported as closable other apps.

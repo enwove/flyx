@@ -158,6 +158,19 @@ struct HostMemory {
 };
 HostMemory host_memory();
 
+// Test hook: overrides host_memory() (and therefore system_memory()) so unit tests do not depend on the host
+// machine's physical RAM, CMA, cgroup limits, or /proc/zoneinfo. Returns the previous override; pass an empty
+// function to restore real OS queries.
+std::function<HostMemory()> set_host_memory_for_test(std::function<HostMemory()> fn);
+
+struct ScopedHostMemoryForTest {
+  std::function<HostMemory()> prev;
+  explicit ScopedHostMemoryForTest(std::function<HostMemory()> fn) : prev(set_host_memory_for_test(std::move(fn))) {}
+  ~ScopedHostMemoryForTest() { set_host_memory_for_test(std::move(prev)); }
+  ScopedHostMemoryForTest(const ScopedHostMemoryForTest&) = delete;
+  ScopedHostMemoryForTest& operator=(const ScopedHostMemoryForTest&) = delete;
+};
+
 // Operating system name and kernel release (e.g. "Linux 7.0.0-43-generic", "Windows 10.0.26300"): distinguishes hosts
 // whose kernel memory accounting differs when persisting per-machine measurements.
 std::string os_release();

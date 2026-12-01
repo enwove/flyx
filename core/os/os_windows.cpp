@@ -338,9 +338,32 @@ struct WinProcessMemoryCountersEx2 {
   ULONG64 SharedCommitUsage;
 };
 
+std::mutex& host_memory_override_mu() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::function<HostMemory()>& host_memory_override_fn() {
+  static std::function<HostMemory()> fn;
+  return fn;
+}
+
 }  // namespace
 
+std::function<HostMemory()> set_host_memory_for_test(std::function<HostMemory()> fn) {
+  std::lock_guard<std::mutex> lock(host_memory_override_mu());
+  std::function<HostMemory()> prev = std::move(host_memory_override_fn());
+  host_memory_override_fn() = std::move(fn);
+  return prev;
+}
+
 HostMemory host_memory() {
+  std::function<HostMemory()> override_fn;
+  {
+    std::lock_guard<std::mutex> lock(host_memory_override_mu());
+    override_fn = host_memory_override_fn();
+  }
+  if (override_fn) return override_fn();
   HostMemory m;
   MEMORYSTATUSEX s{};
   s.dwLength = sizeof(s);

@@ -220,7 +220,24 @@ uint64_t proc_kb(const char* path, const std::string& key) {
   return 0;
 }
 
+std::mutex& host_memory_override_mu() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::function<HostMemory()>& host_memory_override_fn() {
+  static std::function<HostMemory()> fn;
+  return fn;
+}
+
 }  // namespace
+
+std::function<HostMemory()> set_host_memory_for_test(std::function<HostMemory()> fn) {
+  std::lock_guard<std::mutex> lock(host_memory_override_mu());
+  std::function<HostMemory()> prev = std::move(host_memory_override_fn());
+  host_memory_override_fn() = std::move(fn);
+  return prev;
+}
 
 ProcessUsage process_usage() {
   ProcessUsage u;
@@ -232,6 +249,12 @@ ProcessUsage process_usage() {
 }
 
 HostMemory host_memory() {
+  std::function<HostMemory()> override_fn;
+  {
+    std::lock_guard<std::mutex> lock(host_memory_override_mu());
+    override_fn = host_memory_override_fn();
+  }
+  if (override_fn) return override_fn();
   HostMemory m;
   m.host_total = proc_kb("/proc/meminfo", "MemTotal:");
   m.host_available = proc_kb("/proc/meminfo", "MemAvailable:");

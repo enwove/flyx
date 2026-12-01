@@ -2737,6 +2737,19 @@ void test_host_keep_engine_path(const std::string& model) {
     return generate(s, rq, {}, &res, err) == 0;
   };
 
+  uint64_t fake_anon = 96ull << 20;
+  const os::ScopedHostMemoryForTest hk_host_mem([&] {
+    os::HostMemory m;
+    m.total = m.host_total = 64ull << 30;
+    m.available = m.host_available = 32ull << 30;
+    m.min_free = 64ull << 20;
+    m.watermark_headroom = 16ull << 20;
+    m.process_anon = fake_anon;
+    m.process_file = 32ull << 20;
+    m.process_rss = fake_anon + m.process_file;
+    return m;
+  });
+
   // 1. Cold load -> host-K/V Session::init() (plan.size.host > 0) -> 1st generate() measures and persists v2
   // host-keep-*.txt on disk.
   std::string key;
@@ -2753,21 +2766,19 @@ void test_host_keep_engine_path(const std::string& model) {
     check(!e.host_keep_profile().has_measurement, "cold Engine starts without a cached host_keep measurement");
     Session s(&e);
     check(s.init(&err), "host_keep engine session init #1: " + err);
+    // Simulate 64 MiB mapped K/V + 24 MiB non-KV runtime growth during the 1st request.
+    fake_anon += (64ull << 20) + (24ull << 20);
     check(run_one(s, &err), "host_keep engine generate #1: " + err);
     const auto p1 = e.host_keep_profile();
     after_first = p1.measured_extra;
     const auto disk1 = plan::read_host_keep(tmp_dir.string(), key);
-    check(p1.has_measurement && disk1.has_value() && disk1->has_measurement &&
+    check(p1.has_measurement && p1.measured_extra == (24ull << 20) && disk1.has_value() && disk1->has_measurement &&
               disk1->measured_extra == p1.measured_extra,
-          "Engine -> host-K/V Session::init() -> generate() persists readable host-keep-*.txt");
+          "Engine -> host-K/V Session::init() -> generate() persists exact measured_extra (24 MiB) in host-keep-*.txt");
 
-    // 2. Bounded single-request window: faulting 128 MiB (> 64 MiB planned host K/V) of private memory before/during
-    // a 2nd request on the same session must NOT ratchet measured_extra upward (host_keep_measured_ is sealed after
-    // the 1st host-K/V request).
-    volatile unsigned char sink = 0;
-    std::vector<unsigned char> spike(128ull << 20, 0xA5);
-    for (size_t i = 0; i < spike.size(); i += 4096) sink ^= spike[i];
-    (void)sink;
+    // 2. Bounded single-request window: +128 MiB private memory growth before/during a 2nd request on the same
+    // session must NOT ratchet measured_extra upward (host_keep_measured_ is sealed after the 1st host-K/V request).
+    fake_anon += 128ull << 20;
     check(run_one(s, &err), "host_keep engine generate #2: " + err);
     const auto p2 = e.host_keep_profile();
     const auto disk2 = plan::read_host_keep(tmp_dir.string(), key);
@@ -2781,6 +2792,7 @@ void test_host_keep_engine_path(const std::string& model) {
   // seals host_keep_measured_; then run a host-K/V session (plan.size.host == 64 MiB > 0) on the SAME Engine and
   // confirm it still measures and heals downward both in memory and on disk.
   {
+    fake_anon = 96ull << 20;
     constexpr uint64_t kInflated = 512ull << 20;
     plan::HostKeepProfile inflated;
     inflated.has_measurement = true;
@@ -2809,18 +2821,20 @@ void test_host_keep_engine_path(const std::string& model) {
       check(s_host.init(&err), "host_keep engine session init #2 (host K/V): " + err);
       check(e2.host_keep_profile().measured_extra == kInflated,
             "Session::init() alone does not decrease cached host_keep before 1st request finishes");
+      fake_anon += (64ull << 20) + (20ull << 20);
       check(run_one(s_host, &err), "host_keep engine generate #2 (heal): " + err);
       const auto healed = e2.host_keep_profile();
       const auto disk_healed = plan::read_host_keep(tmp_dir.string(), key);
-      check(healed.measured_extra < kInflated && disk_healed.has_value() &&
+      check(healed.measured_extra == (20ull << 20) && disk_healed.has_value() &&
                 disk_healed->measured_extra == healed.measured_extra,
             "host-K/V session after GPU-only session still measures and heals inflated host_keep downward (" +
-                std::to_string(healed.measured_extra >> 20) + " MiB < 512 MiB)");
+                std::to_string(healed.measured_extra >> 20) + " MiB == 20 MiB < 512 MiB)");
     }
   }
 
   // 4. Corrupt / out-of-range record on disk is rejected on Engine::load() (starts cold without poisoned reserve).
   {
+    fake_anon = 96ull << 20;
     const std::filesystem::path rec_path = os::to_path(plan::host_keep_path(tmp_dir.string(), key));
     std::ofstream out(rec_path, std::ios::binary | std::ios::trunc);
     out << key << "\nmeasured_extra=999999999999999\npin_overhead_ppm=0\ncgroup_kernel_accounted=0\n";
@@ -2831,16 +2845,62 @@ void test_host_keep_engine_path(const std::string& model) {
     check(!e3.host_keep_profile().has_measurement,
           "Engine::load() ignores corrupt / out-of-range host-keep record on disk");
   }
+
+  // 5. Tight 8 GiB host with 1.5 GiB CMA and 256 MiB /proc/zoneinfo watermark headroom: Engine::load() computes
+  // exact host_room() from the injected HostMemory without touching real OS counters.
+  {
+    const os::ScopedHostMemoryForTest tight_8g([] {
+      os::HostMemory m;
+      m.total = m.host_total = 8ull << 30;
+      m.available = m.host_available = 6ull << 30;
+      m.cma_free = 1536ull << 20;
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 256ull << 20;
+      m.process_anon = 96ull << 20;
+      m.process_file = 32ull << 20;
+      m.process_rss = 128ull << 20;
+      return m;
+    });
+    Engine e4;
+    std::string err;
+    check(e4.load(model, make_opts(), &err), "host_keep engine load #4 (8 GiB tight host): " + err);
+    const uint64_t expected_room = (6ull << 30) - (1536ull << 20) - (256ull << 20) - (32ull << 20);
+    check(e4.host_room() == expected_room,
+          "8 GiB tight-host Engine::load() computes exact host_room (" + std::to_string(e4.host_room() >> 20) +
+              " MiB == " + std::to_string(expected_room >> 20) + " MiB)");
+  }
 }
 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
+  // Isolate tests from the host machine's physical RAM, CMA, cgroup limits, and /proc/zoneinfo so results are
+  // identical across 8 GB, 16 GB CI runners, and large workstations.
+  const os::ScopedHostMemoryForTest default_host_mem([] {
+    os::HostMemory m;
+    m.total = m.host_total = 64ull << 30;
+    m.available = m.host_available = 32ull << 30;
+    m.min_free = 64ull << 20;
+    m.watermark_headroom = 16ull << 20;
+    m.process_rss = 128ull << 20;
+    m.process_anon = 96ull << 20;
+    m.process_file = 32ull << 20;
+    return m;
+  });
   if (argc < 2) {
     std::fprintf(stderr, "usage: elastic_load_test TINY_MODEL.flyx [BACKEND] | --plans TINY_MOE_MODEL [BACKEND]\n");
     return 2;
   }
   const bool plans_only = std::string_view(argv[1]) == "--plans", widths_only = std::string_view(argv[1]) == "--widths",
              room_writer = std::string_view(argv[1]) == "--room-writer";
+  const std::string saved_profile_dir = os::getenv_str(env::kStrataProfileDir);
+  struct ProfileDirGuard {
+    std::string saved;
+    bool active = false;
+    ~ProfileDirGuard() {
+      if (active) set_profile_dir(saved);
+    }
+  } profile_dir_guard{saved_profile_dir, !room_writer};
+  if (!room_writer) set_profile_dir("off");
   if ((plans_only || widths_only) && argc < 3) {
     std::fprintf(stderr, "usage: elastic_load_test --plans|--widths TINY_MOE_MODEL [BACKEND]\n");
     return 2;
