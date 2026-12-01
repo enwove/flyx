@@ -140,6 +140,7 @@ std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last 
 bool g_est_runtime = false;
 std::vector<int> g_est_ctx;  // with g_est_runtime: the contexts the estimates were asked at
 bool g_est_quiet = false;    // the hooks' own estimate (hook_open's): not recorded
+uint64_t g_est_session_less = 0;  // with g_est_runtime: the estimate's session this much short of the device's
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -199,7 +200,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   out->min_runtime_bytes = 512ull << 20;
   if (g_est_runtime) {
     if (!g_est_quiet) g_est_ctx.push_back(opts ? opts->max_ctx : 0);
-    out->session_bytes = g_session_bytes;
+    out->session_bytes = g_session_bytes - std::min(g_session_bytes, g_est_session_less);
     out->prefill_row_bytes = g_ws_per_row;
   }
   out->comfort_margin_bytes = total_vram > 0 ? (1536ull << 20) : 0;
@@ -577,6 +578,7 @@ void reset_hooks() {
   g_session_bytes = 0;
   g_est_runtime = false;
   g_est_ctx.clear();
+  g_est_session_less = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -697,6 +699,24 @@ void pass_widths(const std::string& model) {
     if (loaded)
       check(!least_tokens.empty() && tokens(e, 300) == least_tokens,
             "pass widths: the tokens of the split at the least passes (" + std::to_string(ctx) + ")");
+  }
+  // The estimate's session 24 MiB short of the device's (the round graphs' room, which only the plans lowered size)
+  // and 16 MiB less free (the estimate's 512-row split then 16 MiB to spare): the priced 19 experts at 512 rows open,
+  // the session 8 MiB short of room.  Measured on that
+  // open, the difference goes into the fit and the pricing again: 18 experts at 512 rows, the width priced kept, two
+  // opens.  Before: the ladder halved the passes, 19 at 256 rows.
+  {
+    EngineOptions eo = setup(4096);
+    g_free_vram -= 16ull << 20;
+    g_est_session_less = 24ull << 20;
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    const int experts = int(g_used_experts) - 1, rows = loaded ? e.prefill_chunk() : 0;
+    check(loaded && experts == 18 && rows == 512 && g_open_calls == 2,
+          "the session larger than the estimate: the fit again with it measured, the width priced kept (" +
+              std::to_string(experts) + " experts, " + std::to_string(rows) + " rows, opens " +
+              std::to_string(g_open_calls) + "): " + err);
   }
 }
 

@@ -1438,9 +1438,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.prefill_chunk > 0) return opt_.prefill_chunk;
     return drafter_named ? auto_prefill_rows(free - std::min(free, e.weights_bytes)) : kElasticMinPrefill;
   };
-  auto runtime_at = [](const flyx_load_estimate& e, int rows) -> uint64_t {
+  // What a session takes past the estimate's, measured on an open of this load (the round graphs' room, which only
+  // the plans lowered size: 17-29 MB on an RTX 5070 Ti, Inkling-2-Mini NVFP4 to Qwen3.8-27B), once measured.
+  uint64_t session_extra = 0;
+  auto runtime_at = [&session_extra](const flyx_load_estimate& e, int rows) -> uint64_t {
     if (!e.session_bytes) return e.min_runtime_bytes;
-    const int64_t session = int64_t(e.session_bytes) + int64_t(rows - 256) * int64_t(e.session_row_bytes);
+    const int64_t session = int64_t(e.session_bytes) + int64_t(session_extra) +
+                            int64_t(rows - 256) * int64_t(e.session_row_bytes);
     return uint64_t(std::max<int64_t>(session, 0)) + e.prefill_fixed_bytes +
            uint64_t(std::max(rows, 0)) * e.prefill_row_bytes;
   };
@@ -2117,6 +2121,38 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // its session did not fit beside them, the session's shortfall is not known, and the ladder's next step is the
     // split (the passes at their least, their size the caller's, or kept for a named drafter): measured on the open
     // model (measure_shortfall), so the split goes down once by it instead of a reload for one expert, then two, four.
+    // A fit the estimate's session priced (ABI 62) whose plans lowered but whose session found no room: the session at
+    // this open's passes against the estimate's (it lacks the round graphs' room, which only the plans lowered size),
+    // and where the open's is larger, the fit and the passes' pricing again from the caller's caps with the
+    // difference counted, once, in the same load: the width priced kept for an expert fewer, where the ladder halved
+    // the passes (Inkling-2-Mini NVFP4 at --ctx 32768 on an RTX 5070 Ti: 105 experts at 512 rows 20 MB short, then 105
+    // at 256 rows, its prompt 5.2 s instead of 2.9).
+    bool refit = false;
+    if (!ok && oom && opened && lowered && !session_extra && opt_.elastic_load && (fit_experts || fit_layers) &&
+        probe == Probe::none) {
+      flyx_load_estimate now{};
+      const flyx_seq_layout least{joint_ctx, 0, attempt_tiers.method, attempt_tiers.method_arg, INT32_MAX,
+                                  FLYX_STRATA_INHERIT};
+      flyx_seq_size open{};
+      if (query_estimate(attempt_free, attempt_total, &now) && now.session_bytes && budget_.sessions_room &&
+          api_->seq_size(bm_, &least, &open) == 0) {
+        // The session's bytes past the estimate's, and the room this open left the sessions short of what the estimate
+        // left them beside its weights and passes (the last piece of the weights' arena, the reserve's floor).
+        const int64_t estimated = int64_t(now.session_bytes) +
+                                  int64_t(prefill_chunk_ - 256) * int64_t(now.session_row_bytes);
+        const int64_t room = int64_t(attempt_free) - int64_t(device_reserve(attempt_total)) -
+                             int64_t(now.weights_bytes) - int64_t(now.prefill_fixed_bytes) -
+                             int64_t(prefill_chunk_) * int64_t(now.prefill_row_bytes);
+        const int64_t extra = int64_t(open.device) - estimated + std::max<int64_t>(0, room - int64_t(budget_.sessions_room));
+        if (extra > 0) {
+          session_extra = uint64_t(extra);
+          refit = true;
+          log::info("flyx: a session beside %d-row passes takes %s more GPU memory than the load's estimate left it (the "
+                    "round graphs' room, sized once the plans are lowered): the fit again with it",
+                    prefill_chunk_, gb(session_extra).c_str());
+        }
+      }
+    }
     uint64_t measured_shortfall = 0;
     const bool passes_kept = opt_.prefill_chunk > 0 || prefill_chunk_ <= kElasticMinPrefill ||
                              (drafter_named && probe != Probe::plain);
@@ -2125,7 +2161,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // reload where halving took one per width before the split moved (Qwen3.8-27B Q4_K_M at --ctx 4096, an RTX 5070 Ti:
     // 61 layers at 1,024, 512 and 256 rows, then 58; qwen4exp UD-IQ1_S: 168 experts at 1,024 and 512, then 163).
     bool to_least = false;
-    if (!ok && oom && opened && opt_.elastic_load && (fit_experts || fit_layers) &&
+    if (!refit && !ok && oom && opened && opt_.elastic_load && (fit_experts || fit_layers) &&
         (!lowered || !budget_.ctx_need_more)) {
       const int rows = prefill_chunk_;
       uint64_t at_least = 0;
@@ -2397,6 +2433,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     ledger_.set_budget(0);
 
     if (retry_prefill || reopen) continue;
+    if (refit) {
+      prefill_cap_ = 0;
+      passes_before_cut = 0;
+      erase_adj("prefill_chunk");
+      restart_fit();
+      continue;
+    }
     retry_wide_rows = 0;
     if (ple && ple_placement == FLYX_PLE_AUTO && oo.ple_placement == FLYX_PLE_GPU) {
       ahead.stop();
