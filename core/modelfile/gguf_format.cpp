@@ -710,9 +710,14 @@ bool read_gguf(const uint8_t* data, size_t size, const std::string& path, ModelF
 
 namespace {
 
+// A path's file name, as the file system compares names (Windows': without case).
 std::string file_name_of(const std::string& path) {
   const size_t slash = path.find_last_of("/\\");
-  return slash == std::string::npos ? path : path.substr(slash + 1);
+  std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+#ifdef _WIN32
+  for (char& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+#endif
+  return name;
 }
 
 // Opens `path` when the policy allows it; false with *why where it cannot be opened.
@@ -725,14 +730,18 @@ bool map_file(const std::string& path, const PathAllowFn& allow_path, const std:
   return true;
 }
 
-// Adds a file's tensors to the model's.  replaces: a tensor of a name the model has already takes its place (an extra
-// shard of one tensor); else such a name is refused.  The number of tensors that were new.
-int merge_tensors(ModelFile::Contents* into, ModelFile::Contents&& from, bool replaces, const std::string& file) {
+// Adds a file's tensors to the model's.  A tensor of a name the model has already is refused, but one of the first
+// `replaceable` (the numbered files') takes the place of `from`'s where `replaces` (an extra shard of one tensor, as
+// llama.cpp lets its PLE-only file replace the model's table and nothing another extra file holds).  The number of
+// tensors that were new.
+int merge_tensors(ModelFile::Contents* into, ModelFile::Contents&& from, bool replaces, size_t replaceable,
+                  const std::string& file) {
   int added = 0;
   for (size_t i = 0; i < from.names.size(); ++i) {
     const auto it = into->index.find(from.names[i]);
     if (it != into->index.end()) {
-      if (!replaces) invalid("tensor " + from.names[i] + " is in " + file + " and in another file of the model");
+      if (!replaces || it->second >= replaceable)
+        invalid("tensor " + from.names[i] + " is in " + file + " and in another file of the model");
       into->tensors[it->second] = from.tensors[i];
       continue;
     }
@@ -859,11 +868,12 @@ void read_gguf_files(std::vector<std::unique_ptr<os::MappedFile>>* maps, const s
       ++skipped;
       continue;
     }
-    found += merge_tensors(&result, std::move(part), false, numbered[size_t(i)]);
+    found += merge_tensors(&result, std::move(part), false, 0, numbered[size_t(i)]);
   }
+  const size_t model_tensors = result.tensors.size();
   int given = 0;  // tensors the extra files add
   for (size_t e = 0; e < extras.size(); ++e)
-    given += merge_tensors(&result, std::move(extras[e]), extras[e].names.size() == 1, extra_paths[e]);
+    given += merge_tensors(&result, std::move(extras[e]), extras[e].names.size() == 1, model_tensors, extra_paths[e]);
   if (skipped) {
     if (expected_tensors < 0 || skipped > int(replaced.size()) || found + given != expected_tensors)
       invalid("incomplete split GGUF: " + std::to_string(skipped) + " of its files missing or skipped, " +

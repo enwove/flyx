@@ -648,6 +648,7 @@ bool ModelHost::with_files_in_use(const std::function<void(const std::vector<std
       in_use.insert(in_use.end(), fetched_.drafters.begin(), fetched_.drafters.end());
       if (!fetched_.mmproj.empty()) in_use.push_back(fetched_.mmproj);
       if (!fetched_.lora.empty()) in_use.push_back(fetched_.lora);
+      in_use.insert(in_use.end(), fetched_.shards.begin(), fetched_.shards.end());
     }
   }
   BusyGuard guard(this);
@@ -661,6 +662,7 @@ std::shared_ptr<Scheduler> ModelHost::open(const std::string& model, const apps:
   eo.drafter_files = f.drafters;
   eo.mmproj_file = f.mmproj;
   eo.lora_file = f.lora;
+  eo.shards = f.shards;
   std::fprintf(stderr, "flyx-server: loading %s\n", f.model.c_str());
   const double t0 = os::now_ms();
   // Each request that runs to its end and drafts counts for the speed of the Hub drafters the model drafts with
@@ -744,7 +746,8 @@ bool ModelHost::work(const Want& w, std::string* err) {
     progress_ = p;
   });
   if (!apps::fetch_model(w.model, w.drafters, apps::wants_mtp(w.eo), logged, &stop_, &f, err, w.eo.mmproj_file,
-                         w.eo.vision, apps::wants_dspark(w.eo, w.drafters), w.eo.lora_file, w.eo.allow_path)) {
+                         w.eo.vision, apps::wants_dspark(w.eo, w.drafters), w.eo.lora_file, w.eo.allow_path,
+                         w.eo.shards)) {
     std::fprintf(stderr, "flyx-server: %s: %s\n", w.model.c_str(), err->c_str());
     std::lock_guard<std::mutex> lock(mu_);
     error_ = *err, state_ = served_.sched ? "ready" : "failed";

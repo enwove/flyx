@@ -844,7 +844,8 @@ int cmd_tokenize(const Args& a) {
   ModelFile file;
   Tokenizer tok;
   std::string err;
-  if (!file.open(a.model, &err) || !tok.load(file, &err)) return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+  if (!file.open(a.model, &err, {}, a.engine.shards) || !tok.load(file, &err))
+    return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
   auto ids = tok.encode_prompt(a.extra.empty() ? a.prompt : a.extra);  // what `flyx run` feeds for this text
   for (size_t i = 0; i < ids.size(); ++i) std::printf(i ? " %d" : "%d", ids[i]);
   std::printf("\n");
@@ -860,7 +861,8 @@ int cmd_template(const Args& a) {
   Tokenizer tok;
   ChatTemplate chat;
   std::string err;
-  if (!file.open(a.model, &err) || !tok.load(file, &err) || !chat.load(file, a.engine.chat_template, &err))
+  if (!file.open(a.model, &err, {}, a.engine.shards) || !tok.load(file, &err) ||
+      !chat.load(file, a.engine.chat_template, &err))
     return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
   std::ifstream f(os::to_path(a.extra));
   if (!f) return std::fprintf(stderr, "error: cannot read %s\n", a.extra.c_str()), 1;

@@ -149,14 +149,14 @@ int run(int argc, char** argv) {
   // named (apps::wants_dspark).
   if (!apps::fetch_model(model, drafters, /*want_mtp=*/auto_drafters, apps::make_progress_logger("pack", 2000, {}),
                          nullptr, &fetched, &err, mmproj, /*want_vision=*/!mmproj.empty(),
-                         /*want_dspark=*/auto_drafters && drafters.empty(), /*lora=*/"", {})) {
+                         /*want_dspark=*/auto_drafters && drafters.empty(), /*lora=*/"", {}, shards)) {
     std::fprintf(stderr, "error: %s\n", err.c_str());
     return 1;
   }
   for (const auto& note : fetched.notes) std::fprintf(stderr, "pack: %s\n", note.c_str());
 
   ModelFile file;
-  if (!file.open(fetched.model, &err, {}, shards)) {
+  if (!file.open(fetched.model, &err, {}, fetched.shards)) {
     std::fprintf(stderr, "error: %s\n", err.c_str());
     return 1;
   }
