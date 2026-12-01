@@ -232,7 +232,6 @@ private:
   size_t granule_ = 0, sessions_ = 0;
   uint64_t hits_ = 0, slots_ = 0, full_routes_ = 0;
   bool failed_ = false, pending_ = false, verbose_ = false;
-  int forced_pairs_ = 0;  // option expert_move_pairs (testing): the page pairs a request boundary exchanges at least
   double observed_rows_ = 0;  // decaying decode rows observed (nonzero: the warm placement has served some)
   std::filesystem::path profile_;
   uint64_t fingerprint_ = kFingerprintSeed;

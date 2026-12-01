@@ -21,6 +21,9 @@ namespace flyx::cuda {
 // Each embedded training slot contributes two pseudo-slots. The file contains only local observations.
 constexpr uint64_t kPriorWeight = 2;
 
+std::atomic<int> g_forced_pairs{0};
+void expert_move_pairs_for_test(int pairs) { g_forced_pairs.store(std::max(pairs, 0), std::memory_order_relaxed); }
+
 size_t MappedExpertPair::Projection::gather_bytes(int pairs) const {
   return checkpoint_align(size_mul(pairs, payload / mat.n_experts)) +
          checkpoint_align(size_mul(pairs, scales / mat.n_experts)) + pairs * sizeof(float);
@@ -196,7 +199,6 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
                                 const std::array<const flyx_tensor_view*, 4>& views, int up,
                                 const flyx_tensor_view* up_view) {
   verbose_ = model->verbose != 0;
-  forced_pairs_ = model->opt.expert_move_pairs;
   const size_t n = block.n_experts;
   if (up >= 0 && !ups_.emplace(gate, up).second && ups_.at(gate) != up)
     throw std::logic_error("a mapped layer's gate with two separately stored ups");
@@ -572,9 +574,11 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
   if (priced) limit = pays ? moves_that_pay(gains(0, limit), rows, pair_ms_ > 0 ? pair_ms_ : 2 * double(granule_) *
                                                                                                 copy_ms_per_byte_)
                            : 0;
-  // Testing (expert_move_pairs): at least that many pairs, the best by their saving even where it is none.
+  // Testing (expert_move_pairs_for_test): at least that many pairs, the best by their saving even where it is none.
   const size_t forced =
-      mode == Placement::Load ? 0 : std::min({size_t(std::max(forced_pairs_, 0)), device.size(), host.size()});
+      mode == Placement::Load
+          ? 0
+          : std::min({size_t(g_forced_pairs.load(std::memory_order_relaxed)), device.size(), host.size()});
   limit = std::max(limit, forced);
   size_t exchanged = 0;  // the pairs whose backings changed places: device[k] and host[k], k < exchanged
   std::string refusal;

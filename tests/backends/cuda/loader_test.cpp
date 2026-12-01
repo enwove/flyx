@@ -391,6 +391,149 @@ void page_move_faults() {
   require(reads(v, 0x11) && reads(v + gran, 0x33), "the view page, unrefused, reads its new backing");
 }
 
+// WDDM refuses a page remap now and then (vmm_fault_for_test injects it here): a refused page move at a request
+// boundary leaves the pages where they were, mapped again from the backend's tables, and the request goes on with them;
+// later request boundaries move pages again (the next one, then after 1, 3 ... more).  Every request's tokens match a
+// load where every move went through.  expert_move_pairs_for_test(1) forces at least one page pair per boundary so the
+// refusal and later recovery run even on a tiny model whose short replies would otherwise repay no move.
+void refused_page_moves() {
+  if (!vmm_supported() || !expert_pages_supported()) {
+    std::printf("  skip refused page moves: the driver maps no expert pages\n");
+    return;
+  }
+  constexpr int H = 256, I = 512, E = 8, V = 64;
+  auto make_bf16 = [](size_t n, uint32_t seed) {
+    std::vector<uint16_t> v(n);
+    uint32_t s = seed;
+    for (size_t i = 0; i < n; ++i) {
+      s = s * 1664525u + 1013904223u;
+      const float x = (float(int32_t(s >> 8) & 0xFFFF) / 32768.f - 1.f) * 0.25f;
+      uint32_t bits = 0;
+      std::memcpy(&bits, &x, sizeof(bits));
+      v[i] = uint16_t(bits >> 16);
+    }
+    return v;
+  };
+  const auto embed_w = make_bf16(size_t(V) * H, 101u);
+  const std::vector<float> norm_w(H, 1.f);
+  const auto router_w = make_bf16(size_t(E) * H, 202u);
+  const auto gu_w = make_bf16(size_t(E) * 2 * I * H, 303u);   // 4 MiB (2 VMM granules)
+  const auto down_w = make_bf16(size_t(E) * H * I, 404u);     // 2 MiB (1 VMM granule)
+  const auto head_w = make_bf16(size_t(V) * H, 505u);
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gu{"gate_up", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
+  flyx_tensor_view tv_down{"down", FLYX_DT_BF16, 3, {E, H, I}, down_w.data(), down_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_down}, {&tv_head}};
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 2;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = 3;
+  mb.down = 4;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 6;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_node pf_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 1, 0}};
+  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 32, 3, pf_nodes, 0, nullptr, 0};
+  const flyx_node rd_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 5, rd_nodes, 0, nullptr, 0};
+
+  std::vector<int32_t> p0(16), p1(16);
+  for (int i = 0; i < 16; ++i) {
+    p0[i] = (i * 5 + 3) % V;
+    p1[i] = (i * 11 + 7) % V;
+  }
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  auto run_all = [&](bool inject, int* fault_calls) {
+    struct Guard {
+      ~Guard() {
+        expert_move_pairs_for_test(0);
+        vmm_fault_for_test(0, 0, 0);
+      }
+    } guard;
+    flyx_open_options opts{};
+    opts.options = "head_cert=0,blocks=bf16,expert_profile=0";
+    opts.gpu_experts_plus_one = flyx_encode_cap(4);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open tiny MoE model for refused_page_moves");
+    flyx_plan *pf = nullptr, *rd = nullptr;
+    flyx_seq* seq = nullptr;
+    auto cleanup = [&]() {
+      if (seq) api->seq_free(seq);
+      if (rd) api->plan_free(rd);
+      if (pf) api->plan_free(pf);
+      if (m) api->close(m);
+    };
+    try {
+      require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0, "lower prefill and round plans");
+      require(api->seq_new(m, 64, &seq) == 0 && seq != nullptr, "allocate sequence for refused_page_moves");
+      if (inject) {
+        expert_move_pairs_for_test(1);
+        vmm_fault_for_test(1, 2, CUDA_ERROR_OUT_OF_MEMORY);
+      }
+      std::vector<int32_t> out;
+      for (int k = 0; k < 6; ++k) {
+        const auto& prompt = k % 2 ? p1 : p0;
+        require(api->request_boundary(seq, 1) == 0, "request_boundary begin");
+        require(api->rewind(seq, 0, 0) >= 0, "rewind sequence between requests");
+        flyx_gen_params gen{};
+        gen.top_p = 1.f;
+        gen.limit = 64;
+        require(api->prefill(pf, seq, prompt.data(), int32_t(prompt.size()), &gen) == 0, "prefill request");
+        flyx_round_result r{};
+        require(api->read(seq, &r) == 0 && r.n_tokens == 1, "read prefill token");
+        out.push_back(r.tokens[0]);
+        for (int step = 0; step < 6; ++step) {
+          require(api->launch(rd, seq, &gen) == 0, "launch decode round");
+          require(api->read(seq, &r) == 0 && r.n_tokens == 1, "read decode token");
+          out.push_back(r.tokens[0]);
+        }
+        require(api->request_boundary(seq, 0) == 0, "request_boundary end");
+      }
+      if (fault_calls) *fault_calls = vmm_fault_calls_for_test();
+      cleanup();
+      return out;
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  };
+
+  const auto want = run_all(false, nullptr);
+  int calls = 0;
+  const auto got = run_all(true, &calls);
+  require(got == want, "six requests with refused page moves match reference tokens bit for bit");
+  require(calls >= 8, "first two page-move calls refused and a later request boundary exchanged pages");
+}
+
 // The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
 // never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
 // Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
@@ -1740,12 +1883,11 @@ void env_aliases() {
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);
   }
-  // An ablation taken out keeps no key: the CPU path's scores pooled across layers (expert_global, 57.99% decode hits
-  // against 74.85% for each layer's own, weight-offload.md).
-  {
+  // Test-only knobs and removed ablations keep no public option key.
+  for (const char* removed : {"expert_global=1", "vmm_faults=1:2", "expert_move_pairs=1"}) {
     BackendOptions o;
     std::string err;
-    require(!parse_options("expert_global=1", &o, &err) && !err.empty(), "expert_global is no longer an option");
+    require(!parse_options(removed, &o, &err) && !err.empty(), removed);
   }
 
   // The process environment (no lookup given: std::getenv), read again at each load.
@@ -1811,6 +1953,7 @@ int main(int argc, char** argv) {
     pieces_and_alias();
     arena_packing();
     page_move_faults();
+    refused_page_moves();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);

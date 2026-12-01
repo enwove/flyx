@@ -191,13 +191,6 @@ struct BackendOptions {
   // Local decode route cache: auto, 0 (disabled), or a directory.
   std::string expert_profile = "auto";
   std::string expert_hybrid_cache = "auto";  // the hybrid's measured take tables between loads: auto, 0 or a folder
-  // vmm_faults=FIRST[:COUNT] (testing): after the load, page moves' driver calls FIRST to FIRST + COUNT - 1 refused
-  // (vmm_fault_for_test); 0: none.
-  int vmm_fault_first = 0, vmm_fault_count = 0;
-  // expert_move_pairs=N (testing): every request boundary that moves pages exchanges at least N page pairs, the best
-  // by what they save even where they save nothing, so that a test can count on a page move (vmm_faults' refusals among
-  // them) whatever the moves would repay; 0: none forced.
-  int expert_move_pairs = 0;
   bool expert_ticket = true, expert_mapped_output = true, expert_direct = true;
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
   bool keep_expert_archive = true;
@@ -611,11 +604,14 @@ void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device);
 bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long handle) noexcept;
 // Testing (the moves above, as WDDM refuses a remap now and then): the driver calls of page moves, and those making the
 // host pages of expert_pages, numbered from 1 once armed, calls `first` to `first + count - 1` fail with `result` (a
-// CUresult) instead of reaching the driver; `count` 0 disarms.  Off unless a test, or the backend option vmm_faults
-// (after its load, until the model closes), arms it.
+// CUresult) instead of reaching the driver; `count` 0 disarms.  Off unless a test arms it.
 void vmm_fault_for_test(int first, int count, int result);
 // Testing: the driver calls vmm_fault_for_test has counted since it was last armed.
 int vmm_fault_calls_for_test();
+// Testing: every request boundary that moves mapped expert pages exchanges at least `pairs` page pairs, the best by
+// what they save even where they save nothing, so a test can count on a page move whatever the moves would repay; 0
+// disarms.
+void expert_move_pairs_for_test(int pairs);
 // A driver result (a CUresult) for an expert page of `bytes`: nothing where it succeeded.  A refusal for want of
 // memory is OutOfHostMemory for a page of host memory (`host`) and OutOfDeviceMemory for one of device memory; another
 // error a std::runtime_error naming `what`.

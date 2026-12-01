@@ -2063,7 +2063,7 @@ void test_sole_request_placement(const std::filesystem::path& dir, const TinySpe
 
 // A prompt end's swaps within a layer (exchange_experts): priced, a request's own decode rows repay some on the tiny
 // model, so they happen (the report's "MB of experts swapped" above 0 at some boundary) and change no token.  A page
-// pair's exchange is no measure of them (expert_move_pairs forces those alone), nor is a report of 0 pages moved.
+// pair's exchange is no measure of them, nor is a report of 0 pages moved.
 void test_prompt_end_swaps(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
   TinySpec wide = base;
   wide.H = 256;
@@ -2100,60 +2100,6 @@ void test_prompt_end_swaps(const std::filesystem::path& dir, const TinySpec& bas
     if (from != std::string::npos) swapped += std::strtod(report.c_str() + from + 2, nullptr);
   }
   check(swapped > 0, "a prompt end swaps experts within a layer (" + std::to_string(swapped) + " MB in all)");
-}
-
-// WDDM refuses a page remap now and then (the backend option vmm_faults injects it here): a refused page move leaves
-// the pages where they were, mapped again from the backend's tables, and the request goes on with them; later request
-// boundaries move pages again (the next one, then after 1, 3 ... more).  Before, the first refusal latched the
-// placement as failed and every later request threw.  Every request's tokens are a load's whose moves went through.
-// Every boundary exchanges a page pair (expert_move_pairs=1): priced, a tiny model's 12-token replies repay none (once
-// each layer's experts are sorted, no host page is hotter than any device page), so no page would move and nothing be
-// refused; the test is of the refusal, whatever the moves would repay.
-void test_refused_page_moves(const std::filesystem::path& dir, const TinySpec& base,
-                             const std::vector<int32_t>& prompt) {
-  TinySpec wide = base;
-  wide.H = 256;
-  wide.inter = 512;
-  wide.n_experts = 8;
-  const auto path = dir / "tiny_inkling2_refused.gguf";
-  write_tiny_inkling2(path, wide, false, 2004);
-  const std::string options = "head_cert=0,blocks=packed,expert_profile=0,gpu_experts=4";
-  std::vector<int32_t> other;
-  for (int i = 0; i < 24; ++i) other.push_back(40 + (i * 13) % 200);
-  std::vector<int32_t> want_first, want_other;
-  {
-    auto reference = load_engine(path.string(), "cuda", {.backend_opts = options});
-    want_first = fresh_gen(*reference, prompt, 12);
-    want_other = fresh_gen(*reference, other, 12);
-  }
-  // The first two page moves' first remaps refused: the first boundary that moves pages, and the next.
-  auto e = load_engine(path.string(), "cuda",
-                       {.backend_opts = options + ",expert_move_pairs=1,vmm_faults=1:2", .verbose = 1});
-  bool same = true;
-  std::string report;
-  {
-    StderrCapture capture(dir / "refused_moves.log");
-    for (int k = 0; k < 6; ++k) same = same && fresh_gen(*e, k % 2 ? other : prompt, 12) == (k % 2 ? want_other : want_first);
-    report = capture.finish();
-  }
-  check(same, "six requests, the first page moves refused: each request's tokens as where every move went through");
-  if (report.find("expert cache hit rate") == std::string::npos) {
-    std::printf("  (the backend's report did not reach the capture: the refusals and later moves not checked)\n");
-    return;
-  }
-  size_t refusals = 0, last = std::string::npos;
-  for (size_t at = report.find("expert pages stay where they were"); at != std::string::npos;
-       at = report.find("expert pages stay where they were", at + 1))
-    ++refusals, last = at;
-  // After the last refusal a later boundary's move goes through: the pages the refused ones left where they were
-  // move then (a placement marked failed would have thrown instead).
-  size_t moved_after = 0;
-  for (size_t at = last == std::string::npos ? last : report.find("redistributed ", last); at != std::string::npos;
-       at = report.find("redistributed ", at + 1))
-    moved_after += std::strtoull(report.c_str() + at + std::string("redistributed ").size(), nullptr, 10);
-  check(refusals >= 1 && moved_after > 0,
-        "the refused move reported, and a later request boundary moves the pages (" + std::to_string(refusals) +
-            " refusals, " + std::to_string(moved_after) + " pages moved after the last)");
 }
 
 // A call that failed leaves rounds no one read.  A rewind then waits for them (an error of the device's that ended
@@ -2845,7 +2791,6 @@ int main(int argc, char** argv) {
       test_mapped_experts(dir, spec, prompt);
       test_mapped_residency(dir, prompt);
       test_sole_request_placement(dir, spec, prompt);
-      test_refused_page_moves(dir, spec, prompt);
       test_prompt_end_swaps(dir, spec, prompt);
       test_rewind_unread_rounds(bf16_gguf, prompt);
       test_hybrid_experts(dir, spec, prompt);
