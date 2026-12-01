@@ -2142,7 +2142,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // Neither stepping down optional components nor offloading weights fits fit_ctx.  Where the backend's
             // session estimate scales with context (e.g., GPU-resident K/V on QSA models), find the longest context
             // that fits at the minimum host-feasible GPU weights: fail fast on an explicit --ctx N naming that max,
-            // and under --ctx max / default shorten fit_ctx when whole weights do not fit on the GPU either.
+            // shorten fit_ctx under --ctx max so it never trails an explicit --ctx N, and under default context
+            // shorten fit_ctx when whole weights do not fit on the GPU either.
             const bool ple_may_move = ple && ple_placement == FLYX_PLE_AUTO && est.ple_placement == FLYX_PLE_GPU;
             if (est.session_bytes && fit_ctx > 1024 && !ple_may_move &&
                 !(kept_split_for_drafter && probe == Probe::none)) {
@@ -2270,8 +2271,17 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   fast_fail_err = format_fast_fail();
                   break;
                 }
-                // --ctx max or default: keep whole weights on GPU if they fit at 1024 tokens (plan_memory picks the
-                // longest GPU context beside them); only when whole weights exceed VRAM do we offload at max_fit_ctx.
+                if (opt_.ctx_max) {
+                  if (max_fit_ctx > 0) {
+                    fit_ctx = max_fit_ctx;
+                    continue;
+                  }
+                  fast_fail_err = format_fast_fail();
+                  break;
+                }
+                // Default context (no --ctx given): keep whole weights on GPU if they fit at 1024 tokens
+                // (plan_memory picks the longest GPU context beside them); only when whole weights exceed VRAM do we
+                // offload at max_fit_ctx.
                 const auto e_cur_1024 = est_for(1024, resident_experts, resident_layers);
                 if (!e_cur_1024 || !fits_est(*e_cur_1024)) {
                   if (max_fit_ctx > 0) {

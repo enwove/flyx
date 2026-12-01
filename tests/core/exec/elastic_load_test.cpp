@@ -4851,20 +4851,20 @@ int main(int argc, char** argv) {
                 std::to_string(g_open_calls) + ", ctx " + std::to_string(e2.options().max_ctx) + ", cap " +
                 std::to_string(g_used_experts) + "): " + err);
     }
-    // QSA-style dense model whose whole weights fit on GPU (e.g., Qwen4 4B on 32/16 GB): explicit --ctx past what 0
-    // resident layers hold fails fast with 0 opens (never halving prefill across 5-6 opens); --ctx max keeps whole
-    // weights on GPU and picks the longest context beside them in 1 open.
+    // QSA-style dense model whose whole weights fit on GPU (e.g., Qwen4 4B on 12 GB, Qwen4 27B on 24/32 GB): explicit
+    // --ctx past what 0 resident layers hold fails fast with 0 opens; --ctx max offloads layers to reach the longest
+    // fitting context in 1 open (never shorter than an explicit --ctx N); default context keeps all layers on GPU.
     {
       const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
       auto setup_qsa_dense_fits = [&] {
         device(256ull << 10, 0, 0);
         g_expert_caps = g_mapped_experts = false;
         g_layer_caps = g_est_runtime = g_gpu_only_kv = true;
-        g_target_bytes = 2ull << 30;
-        g_expert_bytes = 256ull << 20;  // 8 layers = 2 GiB, whole weights = 4 GiB <= 6.5 GiB room
+        g_target_bytes = 3ull << 30;
+        g_expert_bytes = 128ull << 20;  // 8 layers = 1 GiB, whole weights = 4 GiB <= 6.5 GiB room
         g_seq_fixed_bytes = 64ull << 20;
-        g_seq_per_ctx_bytes = 1ull << 20;  // 4096 trained_ctx = 4 GiB (exceeds even 0-layer 4.5 GiB - prefill? wait: 5.5 GiB room)
-        g_free_vram = (5ull << 30) + (512ull << 20) + reserve;  // 5.5 GiB room: whole weights 4 GiB fit 1024 ctx, 0 layers (2 GiB) cannot fit 4096 ctx (4 GiB)
+        g_seq_per_ctx_bytes = 1ull << 20;  // 2048 fits all-GPU; 3072 fits with layer offload; 4096 exceeds VRAM
+        g_free_vram = (6ull << 30) + (512ull << 20) + reserve;
       };
       setup_qsa_dense_fits();
       EngineOptions eo = options();
@@ -4884,10 +4884,57 @@ int main(int argc, char** argv) {
       Engine e2;
       err.clear();
       const bool loaded2 = e2.load(model, eo, &err);
-      check(loaded2 && g_open_calls == 1 && g_used_layers == 0 && e2.options().max_ctx == 1024,
-            "QSA dense --ctx max with fitting weights keeps all layers on GPU in 1 open (opens " +
+      check(loaded2 && g_open_calls == 1 && g_used_layers > 0 && e2.options().max_ctx == 3072,
+            "QSA dense --ctx max with fitting weights offloads layers for longest context in 1 open (opens " +
                 std::to_string(g_open_calls) + ", cap " + std::to_string(g_used_layers) + ", ctx " +
                 std::to_string(e2.options().max_ctx) + "): " + err);
+      setup_qsa_dense_fits();
+      g_seq_per_ctx_bytes = 512ull << 10;  // 4096 (kMinFittedCtx) fits all-GPU; 8192 exceeds VRAM even at 0 layers
+      eo.ctx_given = false;
+      eo.ctx_max = false;
+      eo.max_ctx = 8192;
+      Engine e3;
+      err.clear();
+      const bool loaded3 = e3.load(model, eo, &err);
+      check(loaded3 && g_open_calls == 1 && g_used_layers == 0 && e3.options().max_ctx == 4096,
+            "QSA dense default context with fitting weights keeps all layers on GPU in 1 open (opens " +
+                std::to_string(g_open_calls) + ", cap " + std::to_string(g_used_layers) + ", ctx " +
+                std::to_string(e3.options().max_ctx) + "): " + err);
+    }
+    // QSA-style MoE whose whole weights fit on GPU (e.g., Qwen4 35B-A3B on 24 GB): --ctx max offloads mapped experts
+    // in 1 open to reach the longest fitting context (at least as long as explicit --ctx N), not all-GPU short ctx.
+    {
+      const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+      auto setup_qsa_moe_fits = [&] {
+        device(256ull << 10, 0, 0);
+        g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
+        g_layer_caps = false;
+        g_target_bytes = 2ull << 30;
+        g_expert_bytes = 256ull << 20;  // 8 experts = 2 GiB, whole weights = 4 GiB <= 5.5 GiB room
+        g_seq_fixed_bytes = 64ull << 20;
+        g_seq_per_ctx_bytes = 1ull << 20;  // 4096 trained_ctx = 4 GiB; max_fit_ctx at 0 experts = 3072
+        g_free_vram = (5ull << 30) + (512ull << 20) + reserve;
+      };
+      setup_qsa_moe_fits();
+      EngineOptions eo = options();
+      eo.ctx_given = true;
+      eo.ctx_max = false;
+      eo.max_ctx = 3072;
+      eo.kv_ram = int64_t(16ull << 30);
+      Engine e_exp;
+      err.clear();
+      const bool ok_exp = e_exp.load(model, eo, &err);
+      setup_qsa_moe_fits();
+      eo.ctx_max = true;
+      Engine e_max;
+      err.clear();
+      const bool ok_max = e_max.load(model, eo, &err);
+      check(ok_exp && ok_max && g_open_calls == 1 && g_used_experts > 0 &&
+                e_max.options().max_ctx >= e_exp.options().max_ctx && e_max.options().max_ctx == 3072,
+            "QSA MoE --ctx max with fitting weights offloads experts to match longest explicit --ctx in 1 open (opens " +
+                std::to_string(g_open_calls) + ", cap " + std::to_string(g_used_experts) + ", max_ctx " +
+                std::to_string(e_max.options().max_ctx) + ", explicit " + std::to_string(e_exp.options().max_ctx) +
+                "): " + err);
     }
     // QSA-style dense model whose whole weights exceed VRAM (e.g., Qwen4 27B on 16/12 GB): explicit --ctx past what
     // layer offloading holds fails fast with 0 opens; --ctx max offloads layers and picks the longest fitting context
