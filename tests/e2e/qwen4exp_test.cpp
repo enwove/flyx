@@ -13,6 +13,7 @@
 
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
+#include "core/exec/scheduler.h"
 #include "core/grammar/grammar.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
@@ -844,7 +845,8 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
     const std::string at = " (" + backend + ", PLE placement " + std::to_string(tier) + ")";
     check(same_bits(trace_of(moe + "-no-ple.gguf", {table}, backend, fused, tier, prompt), whole),
           "the PLE-less file with the PLE-only one beside it (--shard) == the whole file" + at);
-    check(same_bits(trace_of(split, {}, backend, fused, tier, prompt), whole), "the split, its table's file in it" + at);
+    check(same_bits(trace_of(split, {}, backend, fused, tier, prompt), whole),
+          "the split, its table's file in it" + at);
     check(same_bits(trace_of(partial, {table}, backend, fused, tier, prompt), whole),
           "the split without its table's file, the table given (--shard)" + at);
     check(same_bits(trace_of(split, {table}, backend, fused, tier, prompt), whole),
@@ -852,7 +854,46 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
   }
   if (backend == "cpu_ref") {
     const std::string none = load_error(moe + "-no-ple.gguf", {}, backend);
-    check(none.find("PLE") != std::string::npos, "the PLE-less file alone is refused: " + none);
+    check(none.find("--shard") != std::string::npos, "the PLE-less file alone is refused, naming --shard: " + none);
+    for (const auto& [file, why] : std::vector<std::pair<std::string, std::string>>{
+             {"qwen4_bad_both", "also holds its parts apart"},
+             {"qwen4_bad_rows", "rows"},
+             {"qwen4_yarn", "rotary scaling"},
+             {"qwen4_bad_gate", "ssm.output_gate_type"}}) {
+      const std::string err = load_error(dir + "/" + file + ".gguf", {}, backend);
+      check(err.find(why) != std::string::npos, file + " is refused: " + err);
+    }
+    const std::string again = load_error(moe + "-no-ple.gguf", {table, table}, backend);
+    check(again.find("is in") != std::string::npos, "an extra file's tensor another extra file holds: " + again);
+    {  // a split not named as one: its other files given in order
+      const auto tmp =
+          std::filesystem::temp_directory_path() / ("flyx-qwen4-split-" + std::to_string(os::process_id()));
+      std::filesystem::create_directories(tmp);
+      const std::string names[3] = {"a.gguf", "b.gguf", "c.gguf"};
+      for (int i = 0; i < 3; ++i)
+        std::filesystem::copy_file(dir + "/qwen4_split/qwen4_moe-0000" + std::to_string(i + 1) + "-of-00003.gguf",
+                                   tmp / names[i], std::filesystem::copy_options::overwrite_existing);
+      const std::string a = (tmp / names[0]).string(), b = (tmp / names[1]).string(), c = (tmp / names[2]).string();
+      check(same_bits(trace_of(a, {b, c}, backend, fused, FLYX_PLE_GPU, prompt), whole),
+            "a split not named as one, its other files given in order");
+      const std::string few = load_error(a, {b}, backend);
+      check(few.find("in order (--shard)") != std::string::npos, "... and refused with one of them missing: " + few);
+      std::error_code ignored;
+      std::filesystem::remove_all(tmp, ignored);
+    }
+    {  // the server's scheduler opens the model file itself, with the files given beside it
+      EngineOptions eo = base_opts(backend, fused);
+      SchedulerOptions so;
+      so.max_sessions = 1;
+      std::string err;
+      eo.shards = {table};
+      Scheduler with(partial, eo, so, nullptr);
+      check(with.ok(&err), "a scheduler opens the split without its table's file, the table given: " + err);
+      eo.shards.clear();
+      Scheduler without(partial, eo, so, nullptr);
+      check(!without.ok(&err) && err.find("missing split GGUF shard 3 of 3") != std::string::npos,
+            "... and without it is refused: " + err);
+    }
     const std::string missing = load_error(partial, {}, backend);
     check(missing.find("missing split GGUF shard 3 of 3") != std::string::npos,
           "a split's missing file without the table beside it is refused: " + missing);
@@ -877,6 +918,71 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
   check(mtp.model().drafters() == 1, "the Qwen4 file's MTP layer drafts");
   check(fresh_generate(mtp, make_text_req(prompt, 12, false)) == want_greedy, "qwen4 MTP greedy == plain (Gate 4)");
   check(fresh_generate(mtp, make_text_req(prompt, 12, true)) == want_sampled, "qwen4 MTP sampled == plain (Gate 4)");
+  // The target without its MTP layer (qwen4moe) beside that layer in a file under qwen4exp's name: one model.
+  opt.drafter_files = {dir + "/mtp-qwen4_moe.gguf"};
+  Engine beside;
+  load_or_throw(beside, moe + "-no-mtp.gguf", opt, "qwen4 mtp beside");
+  check(beside.model().drafters() == 1, "an MTP layer's qwen4exp file drafts beside a qwen4moe target");
+  check(fresh_generate(beside, make_text_req(prompt, 12, false)) == want_greedy &&
+            fresh_generate(beside, make_text_req(prompt, 12, true)) == want_sampled,
+        "... the tokens plain decoding gives (Gate 4)");
+
+  // GGML blocks: the merged matrices' rows as views of Q8_0 blocks, the bits of the separate ones'.
+  check(same_bits(trace_of(dir + "/qwen4_q8.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt),
+                  trace_of(dir + "/qwen4_q8_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt)),
+        "Q8_0 merged matrices == Q8_0 parts, bit for bit (" + backend + ")");
+}
+
+// A prompt across the boundary of a QSA layer's rows that attend to every position before them (qwen4_wide: 16 groups
+// kept, positions 0 to 66 dense) in passes laid out two ways, every one longer than a round's rows: fresh (64 + 56
+// rows: 3 dense rows in the second pass) and resumed at 32 (32 + 64 + 24: 35 dense rows in the second).  A row's
+// result does not depend on its pass (numerics.md: K): the same state byte for byte, the same last logits, and those
+// against Transformers.
+void test_qwen4_passes(const std::string& dir, const std::string& backend, bool fused) {
+  const auto golden = nlohmann::json::parse(std::ifstream(dir + "/qwen4_wide.json"));
+  const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
+  const auto wanted = golden.at("logits").back().get<std::vector<double>>();
+  EngineOptions opt = base_opts(backend, fused);
+  opt.max_ctx = 256;
+  opt.prefill_chunk = 64;
+  Engine engine;
+  load_or_throw(engine, dir + "/qwen4_wide.gguf", opt, "qwen4_wide");
+  const auto* api = engine.api();
+  const int vocab = engine.model().desc().vocab;
+  auto state = [&](const std::vector<int>& passes, std::vector<float>* last) {
+    Session s(&engine);
+    std::string err;
+    require(s.init(&err), err);
+    flyx_gen_params gen{};
+    int at = 0;
+    for (int n : passes) {
+      require(api->prefill(engine.prefill_plan(), s.seq(), prompt.data() + at, n, &gen) == 0, api->last_error());
+      flyx_round_result r{};
+      require(api->read(s.seq(), &r) == 0, api->last_error());
+      at += n;
+    }
+    require(at == int(prompt.size()), "the passes cover the prompt");
+    last->resize(size_t(vocab));
+    require(api->logits(s.seq(), backend == "cuda" ? 0 : passes.back() - 1, last->data()) == 0, api->last_error());
+    require(api->checkpoint(s.seq(), 0) == at, "checkpoint at the prompt's end");
+    uint64_t bytes = 0;
+    require(api->snapshot_bytes(s.seq(), 0, 0, &bytes) == 0, api->last_error());
+    std::vector<uint8_t> out(static_cast<size_t>(bytes));
+    void* data = out.data();
+    const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, bytes)};
+    require(api->snapshot_save(s.seq(), 0, 0, &pieces, bytes) == at, api->last_error());
+    return out;
+  };
+  std::vector<float> fresh_last, resumed_last;
+  const auto fresh = state({64, 56}, &fresh_last), resumed = state({32, 64, 24}, &resumed_last);
+  check(fresh == resumed, "a prompt's state across the dense/QSA boundary does not depend on its passes (" + backend +
+                              ")");
+  check(same_bits(fresh_last, resumed_last), "... nor its last logits");
+  double maximum = 0;
+  for (int j = 0; j < vocab; ++j)
+    maximum = std::max(maximum, std::abs(double(fresh_last[size_t(j)]) - wanted[size_t(j)]));
+  std::printf("qwen4_wide last logits max absolute error %.8g\n", maximum);
+  check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "qwen4_wide against Transformers");
 }
 
 // A small ChatML template of Qwen's tagged replies (thinking, XML tool calls), standing in for the one a Qwen4 GGUF
@@ -1007,6 +1113,7 @@ int main(int argc, char** argv) {
     }
     fixture(dir + "/qwen4exp_mixed", true, backend, fused);
     test_qwen4(dir, backend, fused);
+    test_qwen4_passes(dir, backend, fused);
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);

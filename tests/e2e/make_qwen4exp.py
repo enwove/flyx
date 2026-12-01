@@ -371,6 +371,8 @@ def _write_gguf(path, arch, keys, tensors, tokenizer=None, split=None):
                 w.add_float32(name, v)
             elif kind == "str":
                 w.add_string(name, v)
+            elif kind == "bool":
+                w.add_bool(name, v)
             else:
                 w.add_key_value(name, v, gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.UINT64)
         if tokenizer:
@@ -413,7 +415,51 @@ def _merged(tensors, gdn_layers):
     return out
 
 
-def write_qwen4(out, gate="sigmoid", stem="qwen4_moe"):
+def _write_qwen4_variants(out, stem, keys, apart, merged, gdn_layers, tokenizer):
+    """The Qwen4 fixture's other files: its merged and separate matrices as Q8_0 blocks (llama-quantize keeps a merged
+    matrix's rows; Q8_0 blocks never cross one), which must give the same bits; files a load refuses (both layouts at
+    once, a merged matrix of other rows, YaRN, an unknown gate activation); and the target without its MTP layer beside
+    that layer in a file under qwen4exp's name (the alias's companion)."""
+    q8 = gguf.GGMLQuantizationType.Q8_0
+    merged_names = {"attn_qkv_gate", "ssm_beta_alpha", "hc_attn_down_inject", "hc_ffn_down_inject"}
+    part_names = {"attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha", "hc_attn_down", "hc_attn_inject", "hc_ffn_down",
+                  "hc_ffn_inject"}
+
+    def quantized(items, names):
+        res = []
+        for name, value, raw in items:
+            short = name.split(".")[-2] if name.startswith("blk.") else ""
+            if short in names and raw is None:
+                res.append((name, gguf.quants.quantize(np.ascontiguousarray(value, np.float32), q8), q8))
+            else:
+                res.append((name, value, raw))
+        return res
+
+    _write_gguf(out / "qwen4_q8.gguf", "qwen4moe", keys, quantized(merged, merged_names), tokenizer)
+    _write_gguf(out / "qwen4_q8_exp.gguf", "qwen4exp", keys, quantized(apart, part_names), tokenizer)
+    extra = [x for x in apart if x[0] == "blk.0.attn_qkv.weight"]
+    _write_gguf(out / "qwen4_bad_both.gguf", "qwen4moe", keys, merged + extra, tokenizer)
+    short = [(n, v[:-1] if n == "blk.0.attn_qkv_gate.weight" else v, r) for n, v, r in merged]
+    _write_gguf(out / "qwen4_bad_rows.gguf", "qwen4moe", keys, short, tokenizer)
+    yarn = keys + [("str", "rope.scaling.type", "yarn"), ("f32", "rope.scaling.factor", 4.0),
+                   ("u32", "rope.scaling.original_context_length", 32)]
+    _write_gguf(out / "qwen4_yarn.gguf", "qwen4moe", yarn, merged, tokenizer)
+    _write_gguf(out / "qwen4_bad_gate.gguf", "qwen4moe", keys + [("str", "ssm.output_gate_type", "gelu")], merged,
+                tokenizer)
+
+    def without(ks, names):
+        return [k for k in ks if k[1] not in names]
+
+    trunk_keys = without(keys, {"block_count", "nextn_predict_layers", "attention.compress_ratios"})
+    trunk_keys += [("u32", "block_count", 4), ("arr", "attention.compress_ratios", [0, 0, 0, 4])]
+    _write_gguf(out / (stem + "-no-mtp.gguf"), "qwen4moe", trunk_keys,
+                [x for x in merged if not x[0].startswith("blk.4.")], tokenizer)
+    mtp_keys = [k for k in keys if not k[1].startswith("ple.") and k[1] != "embedding_length_per_layer_input"]
+    mtp_keys.append(("bool", "nextn_shared_target_tensors", True))
+    _write_gguf(out / ("mtp-" + stem + ".gguf"), "qwen4exp", mtp_keys, [x for x in apart if x[0].startswith("blk.4.")])
+
+
+def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
     """Qwen4-35B-A3B's shape scaled down (Qwen/Qwen4-35B-A3B-1118, served as qwen4_exp by sgl-project/sglang#54234;
     its dimensions from the SGLang and aiter PRs): three GDN layers to one QSA layer, 16 query heads over 2 K/V heads,
     partial rotary 0.25, a hyper-connection rank other than Flash-Next's, 8 of 16 routed experts and a shared one, PLE
@@ -422,8 +468,11 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe"):
     unquantized checkpoint (its name for the release, qwen4moe, and the matrices that read one input merged); for the
     sigmoid gate also as the qwen4exp file of the same weights with them apart, which must give the same logits, and
     as the PLE-less and PLE-only files of llama.cpp's --no-ple / --ple-only (#31185), whole and as a split in three
-    whose third file holds the table alone (qwen4_split/, and qwen4_split_partial/ without that file)."""
+    whose third file holds the table alone (qwen4_split/, and qwen4_split_partial/ without that file).  budget: the
+    indexer's tokens; past 8, a 120-token prompt (qwen4_wide: 16 groups kept, the first 67 positions attending to every
+    one before them, a boundary past a round's 16 rows)."""
     torch.manual_seed(27182)
+    ctx = 128 if budget <= 8 else 256
     H, C, R, D, I, E, DI = 64, 4, 32, 64, 32, 16, 32
     nk, nv, dk = 2, 4, 32
     tokens = sorted(ByteLevel.alphabet()) + ["aa", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
@@ -449,7 +498,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe"):
         num_experts_per_tok=8,
         moe_intermediate_size=I,
         shared_expert_intermediate_size=I,
-        max_position_embeddings=128,
+        max_position_embeddings=ctx,
         output_gate_type=gate,
         eos_token_id=eos,
         rope_parameters=dict(
@@ -470,7 +519,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe"):
         indexer_kv_heads=1,
         indexer_head_dim=DI,
         indexer_compress_ratio=4,
-        indexer_budget=8,
+        indexer_budget=budget,
     )
     cfg._attn_implementation = "eager"
     model = Qwen4ExpForCausalLM(cfg).cpu().eval()
@@ -488,7 +537,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe"):
 
     keys = [("u32", k, v) for k, v in {
         "embedding_length": H,
-        "context_length": 128,
+        "context_length": ctx,
         "block_count": 5,
         "nextn_predict_layers": 1,
         "full_attention_interval": 4,
@@ -506,7 +555,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe"):
         "rope.dimension_count": D // 4,
         "attention.indexer.head_count": 4,
         "attention.indexer.key_length": DI,
-        "attention.indexer.top_k": 8,
+        "attention.indexer.top_k": budget,
         "expert_count": E,
         "expert_used_count": 8,
         "expert_feed_forward_length": I,
@@ -608,12 +657,13 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe"):
 
     merged = _merged(t.items, gdn_layers)
     _write_gguf(out / (stem + ".gguf"), "qwen4moe", keys, merged, tokenizer)
-    if gate == "sigmoid":
+    if gate == "sigmoid" and budget == 8:
         _write_gguf(out / "qwen4_exp.gguf", "qwen4exp", keys, t.items, tokenizer)
         table = [x for x in merged if x[0] == "per_layer_token_embd.weight"]
         rest = [x for x in merged if x[0] != "per_layer_token_embd.weight"]
         _write_gguf(out / (stem + "-no-ple.gguf"), "qwen4moe", keys, rest, tokenizer)
         _write_gguf(out / ("ple-" + stem + ".gguf"), "qwen4moe", keys, table)
+        _write_qwen4_variants(out, stem, keys, t.items, merged, gdn_layers, tokenizer)
         for sub, files in (("qwen4_split", 3), ("qwen4_split_partial", 2)):
             (out / sub).mkdir(exist_ok=True)
             half = len(rest) // 2
@@ -622,6 +672,8 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe"):
                             tokenizer if no == 0 else None, split=(no, 3, len(merged)))
 
     prompt = [42, 43, 44, 2, 57, 8, 11, 32, 7, 13, 39, 81, 49, 0, 28, 34, 12, eos, 42, 99, 101, 17, 18, 63]
+    if budget > 8:
+        prompt = [(37 * i + 11) % first_special for i in range(119)] + [eos]
     with torch.inference_mode():
         logits = model(torch.tensor([prompt]), use_cache=False).logits[0]
     reference = reference_logits(model, prompt)
@@ -1164,6 +1216,7 @@ if __name__ == "__main__":
     write_fixture(target, True, embedded_mtp=True)
     write_qwen4(target)
     write_qwen4(target, gate="silu", stem="qwen4_silu")
+    write_qwen4(target, stem="qwen4_wide", budget=64)
     write_mmproj(target, proj_dim=64, stem="qwen4exp_mmproj")
     write_mmproj(target, proj_dim=32, stem="qwen4exp_mmproj_bad")
     write_mtp_companion(target, vocab, shared=False, stem="qwen4exp_mtp_full", seed=7201)
