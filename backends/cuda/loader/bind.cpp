@@ -1810,7 +1810,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   }
 
   bo.keep_expert_archive = bo.expert_prefill_min != 0;
-  auto offload = plan_offload(*desc, bo);
+  // The open this estimates follows the close of the models open now (an engine's next split): their expert pages' pins
+  // back in the budget, which Windows counts them against while they are open.
+  auto offload = plan_offload(*desc, bo, open_models_pinned());
   const auto& streamed = offload.stream;
   const TargetQuant tq = target_quant(*desc, is_draft_blk, bo.packed_blocks);
   const DraftQuants q = resolve_draft_quant(*desc, bo.draft_weights, tq);

@@ -73,6 +73,9 @@ bool device_lost();
 int fail_device_lost();
 // Testing: what fail_exception's probe answers (1 failed, 0 working), as if the device had said so; -1 the device's own.
 void device_lost_for_test(int answer);
+// The pinned host bytes the models open in this process hold (flyx_bmodel::pinned_bytes, open_model to close_model):
+// what an estimate taken with a model open adds back to the pinned budget they count against (plan_offload).
+uint64_t open_models_pinned();
 // fail() for a call given no sequence (a session whose seq_new failed or was never made): an error, not a crash.
 int no_sequence(const char* call);
 

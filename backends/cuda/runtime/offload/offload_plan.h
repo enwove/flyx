@@ -44,6 +44,9 @@ struct OffloadPlan {
   int separate_resident = 0;
   void fit_pinned(uint64_t budget);
 };
-OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options);
+// held_pinned: pinned host bytes the models open in this process hold, where the open this plans comes after they
+// close (estimate_load's: an engine estimates its next split with its model open, then closes it, then opens), added
+// back to the pinned budget, which Windows counts their pages against (DXGI's non-local usage); 0 for an open.
+OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned = 0);
 uint64_t query_pinned_budget(const BackendOptions& options);
 }  // namespace flyx::cuda

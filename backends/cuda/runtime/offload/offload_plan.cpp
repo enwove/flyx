@@ -243,7 +243,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   plan.pinned_bytes = size_add(plan.pinned_bytes, size_add(plan.cold.pinned_bytes(), plan.stream.host_bytes));
   return plan;
 }
-OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options) {
+OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned) {
   auto plan = make_plan(desc, options);
   // Cold experts on the CPU, or layers of separately stored gate and up kept whole: expert_direct=0 asks for it, else
   // what keeps them off mapped pages (said at load).
@@ -253,7 +253,8 @@ OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& opti
   if (!options.expert_direct) said(plan, "expert_direct=0 asks for it");
   else if (!plan.direct) said(plan, expert_pages_refusal());
   if (!plan.direct && !plan.pinned_bytes) return plan;
-  const auto budget = query_pinned_budget(options);
+  const uint64_t live = query_pinned_budget(options);
+  const uint64_t budget = live == UINT64_MAX ? live : live + std::min(held_pinned, UINT64_MAX - live);
   // No expert resident (gpu_experts=0) stays mapped: every page in host memory, read by the GPU's kernels, the same
   // tokens as any split.  The CPU path's arithmetic makes the tokens depend on the split, so only a mapping that cannot
   // be made takes it: host pages past the pinned budget, or planes under the driver's mapping granularity.

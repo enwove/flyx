@@ -15,6 +15,7 @@
 #include "backends/cuda/regions/layers.h"
 #include "core/interfaces/memory_policy.h"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <climits>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 namespace flyx::cuda {
 
@@ -150,6 +152,25 @@ void device_lost_for_test(int answer) {
   std::lock_guard<std::mutex> lock(g_device_lost_mu);
   g_device_lost_why.clear();
   g_device_lost.store(false, std::memory_order_release);
+}
+
+// The models open_model opened and close_model has not closed yet (open_models_pinned).
+namespace {
+std::mutex g_open_models_mu;
+std::vector<const flyx_bmodel*> g_open_models;
+
+void note_open_model(const flyx_bmodel* m, bool open) {
+  std::lock_guard<std::mutex> lock(g_open_models_mu);
+  if (open) g_open_models.push_back(m);
+  else g_open_models.erase(std::remove(g_open_models.begin(), g_open_models.end(), m), g_open_models.end());
+}
+}  // namespace
+
+uint64_t open_models_pinned() {
+  std::lock_guard<std::mutex> lock(g_open_models_mu);
+  uint64_t held = 0;
+  for (const flyx_bmodel* m : g_open_models) held += m->pinned_bytes;
+  return held;
 }
 
 int no_sequence(const char* call) {
@@ -1063,12 +1084,14 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   }
   // Testing (vmm_faults): page moves after the load refused, as WDDM refuses a remap now and then.
   if (m->opt.vmm_fault_count) vmm_fault_for_test(m->opt.vmm_fault_first, m->opt.vmm_fault_count, 2 /* OUT_OF_MEMORY */);
+  note_open_model(m.get(), true);
   *out = m.release();
   return 0;
 }
 
 void close_model(flyx_bmodel* m) {
   if (!m) return;
+  note_open_model(m, false);
   if (m->opt.vmm_fault_count) vmm_fault_for_test(0, 0, 0);  // vmm_faults: this model's, not the next load's
   const auto& batch = m->batch;
   if (batch && m->verbose && batch->launched)
