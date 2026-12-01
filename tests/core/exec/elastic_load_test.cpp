@@ -4817,36 +4817,36 @@ int main(int argc, char** argv) {
     {
       const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
       auto setup_qsa_moe = [&] {
-        device(256ull << 10, 0, 0);
+        device(16ull << 10, 0, 0);
         g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
-        g_target_bytes = 4ull << 30;
-        g_expert_bytes = 1ull << 30;  // 8 experts = 8 GiB, whole weights = 12 GiB > 7 GiB room
-        g_seq_fixed_bytes = 64ull << 20;
-        g_seq_per_ctx_bytes = 256ull << 10;  // 16384 tokens = 4 GiB + 64 MiB
-        g_free_vram = (7ull << 30) + reserve;
+        g_target_bytes = 256ull << 20;
+        g_expert_bytes = 16ull << 20;  // 8 experts = 128 MiB (+ 128 MiB pinned), whole = 384 MiB > 352 MiB room
+        g_seq_fixed_bytes = 8ull << 20;
+        g_seq_per_ctx_bytes = 8ull << 10;  // 16384 tokens = 128 MiB + 8 MiB
+        g_free_vram = (352ull << 20) + reserve;
       };
       setup_qsa_moe();
       EngineOptions eo = options();
       eo.ctx_given = true;
       eo.ctx_max = false;
       eo.max_ctx = 16384;
-      eo.kv_ram = int64_t(16ull << 30);
+      eo.kv_ram = int64_t(1ull << 30);
       Engine e1;
       err.clear();
       const bool loaded1 = e1.load(model, eo, &err);
       const size_t at = err.find("Max supported context: ");
       const int max_named = at == std::string::npos ? 0 : std::atoi(err.c_str() + at + 23);
-      check(!loaded1 && g_open_calls == 0 && max_named == 11264 &&
+      check(!loaded1 && g_open_calls == 0 && max_named == 10240 &&
                 err.find("with weight offloading") != std::string::npos &&
                 err.find("AUTO attention switch") == std::string::npos,
             "QSA MoE explicit --ctx exceeding VRAM fails fast with 0 opens naming max context (opens " +
                 std::to_string(g_open_calls) + ", max " + std::to_string(max_named) + "): " + err);
       setup_qsa_moe();
-      eo.max_ctx = max_named > 0 ? max_named : 11264;
+      eo.max_ctx = max_named > 0 ? max_named : 10240;
       Engine e2;
       err.clear();
       const bool loaded2 = e2.load(model, eo, &err);
-      check(loaded2 && g_open_calls == 1 && e2.options().max_ctx == 11264 && g_used_experts == 1,
+      check(loaded2 && g_open_calls == 1 && e2.options().max_ctx == 10240 && g_used_experts == 1,
             "QSA MoE at reported max context loads in 1 open with expert offloading (opens " +
                 std::to_string(g_open_calls) + ", ctx " + std::to_string(e2.options().max_ctx) + ", cap " +
                 std::to_string(g_used_experts) + "): " + err);
@@ -4857,21 +4857,21 @@ int main(int argc, char** argv) {
     {
       const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
       auto setup_qsa_dense_fits = [&] {
-        device(256ull << 10, 0, 0);
+        device(16ull << 10, 0, 0);
         g_expert_caps = g_mapped_experts = false;
         g_layer_caps = g_est_runtime = g_gpu_only_kv = true;
-        g_target_bytes = 3ull << 30;
-        g_expert_bytes = 128ull << 20;  // 8 layers = 1 GiB, whole weights = 4 GiB <= 6.5 GiB room
-        g_seq_fixed_bytes = 64ull << 20;
-        g_seq_per_ctx_bytes = 1ull << 20;  // 2048 fits all-GPU; 3072 fits with layer offload; 4096 exceeds VRAM
-        g_free_vram = (6ull << 30) + (512ull << 20) + reserve;
+        g_target_bytes = 192ull << 20;
+        g_expert_bytes = 8ull << 20;  // 8 layers = 64 MiB, whole weights = 256 MiB <= 416 MiB room
+        g_seq_fixed_bytes = 4ull << 20;
+        g_seq_per_ctx_bytes = 64ull << 10;  // 2048 fits all-GPU; 3072 fits with layer offload; 4096 exceeds VRAM
+        g_free_vram = (416ull << 20) + reserve;
       };
       setup_qsa_dense_fits();
       EngineOptions eo = options();
       eo.ctx_given = true;
       eo.ctx_max = false;
       eo.max_ctx = 4096;
-      eo.kv_ram = int64_t(16ull << 30);
+      eo.kv_ram = int64_t(1ull << 30);
       Engine e1;
       err.clear();
       const bool loaded1 = e1.load(model, eo, &err);
@@ -4889,7 +4889,7 @@ int main(int argc, char** argv) {
                 std::to_string(g_open_calls) + ", cap " + std::to_string(g_used_layers) + ", ctx " +
                 std::to_string(e2.options().max_ctx) + "): " + err);
       setup_qsa_dense_fits();
-      g_seq_per_ctx_bytes = 512ull << 10;  // 4096 (kMinFittedCtx) fits all-GPU; 8192 exceeds VRAM even at 0 layers
+      g_seq_per_ctx_bytes = 32ull << 10;  // 4096 (kMinFittedCtx) fits all-GPU; 8192 exceeds VRAM even at 0 layers
       eo.ctx_given = false;
       eo.ctx_max = false;
       eo.max_ctx = 8192;
@@ -4906,21 +4906,21 @@ int main(int argc, char** argv) {
     {
       const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
       auto setup_qsa_moe_fits = [&] {
-        device(256ull << 10, 0, 0);
+        device(16ull << 10, 0, 0);
         g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
         g_layer_caps = false;
-        g_target_bytes = 2ull << 30;
-        g_expert_bytes = 256ull << 20;  // 8 experts = 2 GiB, whole weights = 4 GiB <= 5.5 GiB room
-        g_seq_fixed_bytes = 64ull << 20;
-        g_seq_per_ctx_bytes = 1ull << 20;  // 4096 trained_ctx = 4 GiB; max_fit_ctx at 0 experts = 3072
-        g_free_vram = (5ull << 30) + (512ull << 20) + reserve;
+        g_target_bytes = 128ull << 20;
+        g_expert_bytes = 16ull << 20;  // 8 experts = 128 MiB (+ 128 MiB pinned), whole = 256 MiB <= 352 MiB room
+        g_seq_fixed_bytes = 4ull << 20;
+        g_seq_per_ctx_bytes = 64ull << 10;  // 4096 trained_ctx = 256 MiB; max_fit_ctx at 0 experts = 3072
+        g_free_vram = (352ull << 20) + reserve;
       };
       setup_qsa_moe_fits();
       EngineOptions eo = options();
       eo.ctx_given = true;
       eo.ctx_max = false;
       eo.max_ctx = 3072;
-      eo.kv_ram = int64_t(16ull << 30);
+      eo.kv_ram = int64_t(1ull << 30);
       Engine e_exp;
       err.clear();
       const bool ok_exp = e_exp.load(model, eo, &err);
@@ -4942,21 +4942,21 @@ int main(int argc, char** argv) {
     {
       const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
       auto setup_qsa_dense_big = [&] {
-        device(256ull << 10, 0, 0);
+        device(16ull << 10, 0, 0);
         g_expert_caps = g_mapped_experts = false;
         g_layer_caps = g_est_runtime = g_gpu_only_kv = true;
-        g_target_bytes = 4ull << 30;
-        g_expert_bytes = 1ull << 30;  // 8 layers = 8 GiB, whole weights = 12 GiB > 7 GiB room
-        g_seq_fixed_bytes = 64ull << 20;
-        g_seq_per_ctx_bytes = 1ull << 20;  // 4096 trained_ctx = 4 GiB > 3 GiB left at 0 layers; max_fit_ctx = 2048
-        g_free_vram = (7ull << 30) + reserve;
+        g_target_bytes = 256ull << 20;
+        g_expert_bytes = 32ull << 20;  // 8 layers = 256 MiB, whole weights = 512 MiB > 448 MiB room
+        g_seq_fixed_bytes = 4ull << 20;
+        g_seq_per_ctx_bytes = 64ull << 10;  // 4096 trained_ctx = 256 MiB > 192 MiB left at 0 layers; max_fit_ctx = 2048
+        g_free_vram = (448ull << 20) + reserve;
       };
       setup_qsa_dense_big();
       EngineOptions eo = options();
       eo.ctx_given = true;
       eo.ctx_max = false;
       eo.max_ctx = 4096;
-      eo.kv_ram = int64_t(16ull << 30);
+      eo.kv_ram = int64_t(1ull << 30);
       Engine e1;
       err.clear();
       const bool loaded1 = e1.load(model, eo, &err);
@@ -4977,14 +4977,14 @@ int main(int argc, char** argv) {
     // down to kElasticMinPrefill can free and no weights can be offloaded, fail immediately instead of halving prefill.
     {
       const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
-      device(256ull << 10, 0, 0);
+      device(16ull << 10, 0, 0);
       g_expert_caps = g_mapped_experts = g_layer_caps = false;
       g_est_runtime = g_gpu_only_kv = true;
-      g_target_bytes = 2ull << 30;
-      g_seq_fixed_bytes = 64ull << 20;
-      g_seq_per_ctx_bytes = 256ull << 10;
-      g_est_session_less = 3ull << 30;  // pre-open estimate underreports so open #1 happens; real shortfall > 2 GiB
-      g_free_vram = (4ull << 30) + reserve;
+      g_target_bytes = 128ull << 20;
+      g_seq_fixed_bytes = 4ull << 20;
+      g_seq_per_ctx_bytes = 16ull << 10;
+      g_est_session_less = 192ull << 20;  // pre-open estimate underreports so open #1 happens; real shortfall > 128 MiB
+      g_free_vram = (256ull << 20) + reserve;
       EngineOptions eo = options();
       eo.ctx_given = true;
       eo.ctx_max = false;
@@ -5000,19 +5000,19 @@ int main(int argc, char** argv) {
     // experts in place via set_expert_residency and re-runs plan_memory in 1 open instead of reopening the model.
     {
       const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
-      device(256ull << 10, 0, 0);
+      device(16ull << 10, 0, 0);
       g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
-      g_target_bytes = 2ull << 30;
-      g_expert_bytes = 512ull << 20;      // 8 experts = 4 GiB, whole = 6 GiB
-      g_seq_fixed_bytes = 64ull << 20;
-      g_seq_per_ctx_bytes = 256ull << 10;  // 4096 trained_ctx = 1088 MiB
-      g_est_session_less = 512ull << 20;   // pre-open fit picks 6 mapped experts; 5 experts fit full 4096 context
-      g_free_vram = (5952ull << 20) + reserve;
+      g_target_bytes = 128ull << 20;
+      g_expert_bytes = 32ull << 20;      // 8 experts = 256 MiB (+ 256 MiB pinned), whole = 384 MiB
+      g_seq_fixed_bytes = 4ull << 20;
+      g_seq_per_ctx_bytes = 16ull << 10;  // 4096 trained_ctx = 68 MiB
+      g_est_session_less = 32ull << 20;   // pre-open fit picks 6 mapped experts; 5 experts fit full 4096 context
+      g_free_vram = (372ull << 20) + reserve;
       delegated.set_expert_residency = hook_set_residency;
       EngineOptions eo = options();
       eo.ctx_given = true;
       eo.ctx_max = true;
-      eo.kv_ram = int64_t(16ull << 30);
+      eo.kv_ram = int64_t(1ull << 30);
       eo.plan_switch = "off";
       Engine e;
       err.clear();
@@ -5029,19 +5029,19 @@ int main(int argc, char** argv) {
     // offloading layers into host RAM.
     {
       const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
-      device(256ull << 10, 0, 0);
+      device(16ull << 10, 0, 0);
       g_expert_caps = g_mapped_experts = g_gpu_only_kv = false;
       g_layer_caps = g_est_runtime = g_strata = true;
-      g_target_bytes = 2ull << 30;
-      g_expert_bytes = 256ull << 20;     // 8 layers = 2 GiB, whole weights = 4 GiB
-      g_seq_fixed_bytes = 64ull << 20;
-      g_seq_per_ctx_bytes = 512ull << 10;  // 16384 tokens = 8 GiB K/V
-      g_free_vram = (5ull << 30) + reserve;  // 1 GiB free after weights
+      g_target_bytes = 128ull << 20;
+      g_expert_bytes = 16ull << 20;     // 8 layers = 128 MiB, whole weights = 256 MiB
+      g_seq_fixed_bytes = 4ull << 20;
+      g_seq_per_ctx_bytes = 32ull << 10;  // 16384 tokens = 512 MiB K/V
+      g_free_vram = (320ull << 20) + reserve;  // 64 MiB free after weights
       EngineOptions eo = options();
       eo.ctx_given = true;
       eo.ctx_max = false;
       eo.max_ctx = 16384;
-      eo.kv_ram = int64_t(4ull << 30);  // 4 GiB host RAM -> ~4 GiB short
+      eo.kv_ram = int64_t(256ull << 20);  // 256 MiB host RAM -> ~256 MiB short
       Engine e;
       err.clear();
       const bool loaded = e.load(model, eo, &err);
