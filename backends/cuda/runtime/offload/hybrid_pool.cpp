@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <iterator>
+#include <system_error>
 #include <thread>
 
 #include "backends/cuda/runtime/offload/cpu_budget.h"
@@ -30,38 +31,52 @@ void relax() {
 
 HybridPool::HybridPool(int threads, CpuIsa isa) : isa_(isa) {
   const int n = threads > 0 ? std::min(threads, 64) : pool_threads(cpu_budget(), kDefaultMaxThreads);
-  for (int i = 0; i < n; ++i) workers_.emplace_back([this, i] {
-    uint64_t seen = 0;  // a helper's: the last visit it woke for
-    while (!stop_.load(std::memory_order_relaxed)) {
-      if (take_chunk()) continue;
-      if (i == 0) {
-        // One worker, the lead, watches the doorbells (the GPU writes them into host memory: nothing wakes a
-        // sleeper) and starts the visits, so the boxes' lock is not contended.
-        if (lead()) continue;
-        if (now_ns() < awake_until_.load()) {
-          relax();
-          continue;
-        }
-        std::unique_lock lock(sleep_mu_);
-        ++sleeping_;
-        sleep_cv_.wait_for(lock, std::chrono::milliseconds(200),
-                           [&] { return stop_.load() || now_ns() < awake_until_.load(); });
-        --sleeping_;
-        continue;
-      }
-      // The helpers block between visits: the lead wakes them as it starts one (a visit's chunks outlast their
-      // wake-up), so a decoding round keeps one core spinning, not the pool's.
-      std::unique_lock lock(visit_mu_);
-      ++helpers_waiting_;
-      visit_cv_.wait_for(lock, std::chrono::milliseconds(200),
-                         [&] { return stop_.load() || visits_started_ != seen; });
-      --helpers_waiting_;
-      seen = visits_started_;
+  workers_.reserve(size_t(n));
+  try {
+    for (int i = 0; i < n; ++i) {
+      if (i == fail_worker_for_test.load(std::memory_order_relaxed))
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "a hybrid worker");
+      workers_.emplace_back([this, i] { work(i); });
     }
-  });
+  } catch (...) {
+    stop_workers();  // else the started threads' destructors, still joinable, would terminate the process
+    throw;
+  }
 }
 
-HybridPool::~HybridPool() {
+void HybridPool::work(int index) {
+  uint64_t seen = 0;  // a helper's: the last visit it woke for
+  while (!stop_.load(std::memory_order_relaxed)) {
+    if (take_chunk()) continue;
+    if (index == 0) {
+      // One worker, the lead, watches the doorbells (the GPU writes them into host memory: nothing wakes a
+      // sleeper) and starts the visits, so the boxes' lock is not contended.
+      if (lead()) continue;
+      if (now_ns() < awake_until_.load()) {
+        relax();
+        continue;
+      }
+      std::unique_lock lock(sleep_mu_);
+      ++sleeping_;
+      sleep_cv_.wait_for(lock, std::chrono::milliseconds(200),
+                         [&] { return stop_.load() || now_ns() < awake_until_.load(); });
+      --sleeping_;
+      continue;
+    }
+    // The helpers block between visits: the lead wakes them as it starts one (a visit's chunks outlast their
+    // wake-up), so a decoding round keeps one core spinning, not the pool's.
+    std::unique_lock lock(visit_mu_);
+    ++helpers_waiting_;
+    visit_cv_.wait_for(lock, std::chrono::milliseconds(200),
+                       [&] { return stop_.load() || visits_started_ != seen; });
+    --helpers_waiting_;
+    seen = visits_started_;
+  }
+}
+
+HybridPool::~HybridPool() { stop_workers(); }
+
+void HybridPool::stop_workers() noexcept {
   stop_ = true;
   {
     std::lock_guard lock(sleep_mu_);
@@ -71,7 +86,8 @@ HybridPool::~HybridPool() {
     std::lock_guard lock(visit_mu_);
   }
   visit_cv_.notify_all();
-  for (auto& t : workers_) t.join();
+  for (auto& t : workers_)
+    if (t.joinable()) t.join();
 }
 
 void HybridPool::add_plane(const uint8_t* base, size_t pages, size_t granule) {

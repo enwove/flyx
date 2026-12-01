@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <new>
+#include <system_error>
 #include <thread>
 
 namespace flyx::optest {
@@ -580,6 +581,20 @@ void test_hybrid_gate_up() {
       for (bool fused : {true, false})
         for (HybridMode mode : {HybridMode::in_time, HybridMode::late})
           hybrid_round_case(dtype, R, fused, mode, HybridRoundShape{16, 8, 2304, 1152});
+  // A worker the system cannot start: the pool's constructor throws after joining the workers it started (before, their
+  // threads, still joinable, terminated the process), and a pool after it starts all of its own.
+  {
+    HybridPool::fail_worker_for_test = 3;
+    bool thrown = false;
+    try {
+      HybridPool pool(8, cpu_gate_up_isa());
+    } catch (const std::system_error&) {
+      thrown = true;
+    }
+    HybridPool::fail_worker_for_test = -1;
+    HybridPool again(8, cpu_gate_up_isa());
+    check(thrown && again.threads() == 8, "a hybrid worker refused its thread: the pool throws, the process lives");
+  }
   // 64 workers, more than the machine's CPUs, and 48 rounds of two mailboxes one after the other, so visits alternate
   // slots and workers are preempted mid-visit: one preempted as its chunk counts as done must not take the count of a
   // later visit that reused the slot and answer that visit early (each round's bits checked).

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <random>
+#include <system_error>
 #include <thread>
 #include <tuple>
 
@@ -1036,7 +1037,13 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   const CpuIsa widest = cpu_gate_up_isa();
   const CpuIsa isa =
       o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
-  hybrid_ = std::make_unique<HybridPool>(o.expert_hybrid_threads, isa);
+  try {
+    hybrid_ = std::make_unique<HybridPool>(o.expert_hybrid_threads, isa);
+  } catch (const std::system_error& e) {
+    // The hybrid only shares the GPU's work, the same bits either way: without workers the GPU computes it all.
+    std::fprintf(stderr, "flyx-cuda: expert_hybrid off: its CPU workers could not start (%s)\n", e.what());
+    return;
+  }
   const MappedExpertPair* widest_layer = nullptr;
   {
     std::unique_lock pages(pages_mu_);
