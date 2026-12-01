@@ -91,9 +91,9 @@ what every column means; and the recommendation:
 - the caveats: texts and positions behind KL, repetitions, one GPU;
 - the card table (step 6).
 
-Ship drafters by name (`--drafter NAME`): a packed file records those and not a per-round chooser (`auto-df2` in
-the example configuration), which on Qwen3.8-27B was 2-6% slower than forcing DFlash2. Where a chooser measured
-fastest, recommend the fastest named drafter and give its gap to the chooser.
+Ship drafters by name (`--drafter NAME`): a packed file records those and not a chooser (`--drafter auto`, `all`, or
+a per-round chooser such as `auto-df2`, which on Qwen3.8-27B was 2-6% slower than forcing DFlash2), nor `none`. Where
+a chooser measured fastest, recommend the fastest named drafter and give its gap to the chooser.
 
 Speed claims follow `AGENTS.md`: model, quantization, GPU, driver, workloads and exact command, every time.
 
@@ -142,19 +142,21 @@ python3 bench/tiers/tiers_table.py --cards out-27b/cards.json out-9b/cards.json 
 ```
 
 KL is against each model's own unquantized weights: it ranks one model's tiers, not one model against another. Where the
-models share a tokenizer, `PPL_BASIS` (the same word in each configuration; run_tiers.sh adds the KL texts' hash) ranks
-them against each other by perplexity over the KL texts, which `kl` measures for every tier: each model picks its own
-tiers by KL as above, and a card's quality tier is the lowest ppl of the models' quality picks there, its long-context
-tier the lowest of their long-context picks. Within a model ppl does not rank: neighbouring tiers differ by less than
-its noise (Qwen3.8-27B UD-Q4_K_M KL 0.0085, ppl 4.1435; UD-IQ4_XS KL 0.0133, ppl 4.1265). Qwen3.8-27B, Qwen3.5-9B and
-Qwen3.5-4B share one vocabulary and its merges (the 27B's tokenizer adds audio tokens no text uses). Without one basis,
-a card's quality tier is the first model's that offers one, and its long-context tier the first model's that gets that
-model's own context: which model a card gets past the first is the order given and `MAX_KL` (set it in the larger
-model's configuration where its smallest tiers are too far from it).
+models share a tokenizer, `PPL_BASIS` (the same word in each configuration; run_tiers.sh adds the KL texts' hash and
+`KL_TOKENS`) ranks them against each other by perplexity over the KL texts, which `kl` measures for every tier: each
+model picks its own tiers by KL as above, and a card's quality tier is the lowest ppl of the models' quality picks
+there, its long-context tier the lowest of their long-context picks (a pick without ppl, its `kl` not run, is refused).
+Within a model ppl does not rank: neighbouring tiers differ by less than its noise (Qwen3.8-27B UD-Q4_K_M KL 0.0085, ppl
+4.1435; UD-IQ4_XS KL 0.0133, ppl 4.1265). Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B share one vocabulary and its merges
+(the 27B's tokenizer adds audio tokens no text uses). Without one basis, a card's quality tier is the first model's that
+offers one, and its long-context tier the first model's that gets that model's own context: which model a card gets past
+the first is the order given and `MAX_KL` (set it in the larger model's configuration where its smallest tiers are too
+far from it).
 
 The speeds are the timing GPU's unless the card's own were measured: run `speed` on the real card too (`REPS=1` is
-enough: the drafters' order is the timing GPU's), and copy its `speed/`, `mismatches.txt` and `speed-header.txt` into
-the timing machine's `$OUT` as `speed.<V>G/`; the table gives that card's tok/s, marks the timing GPU's with `*`, and
+enough: the drafters' order is the timing GPU's), and copy its `speed/` into the timing machine's `$OUT` as
+`speed.<V>G/` (its tier directories directly in it: `cp -r card-out/speed OUT/speed.16G`), with its `mismatches.txt`
+and `speed-header.txt` beside them; the table gives that card's tok/s, marks the timing GPU's with `*`, and
 names the GPU each size was timed on (a size no consumer card has, such as 20 GB, is a workstation card's: say so). A
 smaller card has less memory bandwidth: the order of the drafters mostly holds, the tok/s do not. What a desktop holds
 is a fixed number, `VRAM_OTHERS`; the headless rows are the other end. A card's two tiers are often a tier apart, and
@@ -195,17 +197,27 @@ A drafter must be one the configuration names with `--drafter WORD` (`dflash2`, 
 such as `auto` has nothing to record. Copy `$OUT/pack/` home before destroying the machine. Uploading the files to the
 Hub is the people's decision: say where they are and their sizes in `results.md`.
 
-Then write the repository's manifest, what `flyx run <org>/<name>` reads to pick the tier for the user's card
-([models](../../docs/models.md)):
+Then write the repository's manifest, `flyx-tiers.json`, for `flyx run <org>/<name>` to pick the tier for the user's
+card (flyx reads it from a follow-up pull request on; until then a tier is named, `<org>/<name>:UD-IQ3_S`):
 
 ```
 bash bench/tiers/run_tiers.sh manifest bench/tiers/models/<model>.sh
 ```
 
-It writes `$OUT/pack/flyx-tiers.json` from `$OUT/cards.json`: per card of the table (with a display and headless), its
-quality and long-context tiers by file name, their drafter and tok/s, and the context each gets at every RAM size. The
-"no drafter" rows are the table's alone. `SMALLER` in the configuration names the smaller model's repository, which
-flyx names to a card no tier suits. Publish it beside the `.flyx` files, at the repository's top, with them.
+It writes `$OUT/pack/flyx-tiers.json` from `$OUT/cards.json`, and names on stderr the `.flyx` files it refers to:
+publish them first, then it beside them at the repository's top (a manifest naming a file the repository does not hold
+is refused whole). Format 1:
+
+| Field | Meaning |
+|---|---|
+| `format` | 1. |
+| `model`, `measured` | What was measured: the flyx commits (the timing GPU's and every real card's), the date, `min_ctx`, `vram_others_gib`, the GPU each card size was timed on and the timing GPU. For the reader. |
+| `rams` | The RAM sizes (GiB) fit loaded each card in, ascending. |
+| `smaller` | Optional (`SMALLER` in the configuration): a smaller model's repository, for a card no entry suits. |
+| `cards[]` | One entry a card of the table: `vram_gb` (its size as sold), `card_mib` (the smallest card of that size, `nvidia-smi`'s `memory.total`), `headless`, and its picks `quality` and `long_context` (both the same where the table has one row). |
+| pick | `file` (the `.flyx` tier), `drafter` (its `--drafter` word), `tok_s` with `tok_s_card` (false: the timing GPU's, the card did not time it), and `ctx`: the context it gets at each of `rams` (a string key; `0`: it does not load). |
+
+The "no drafter" rows are the table's alone: decoding plainly is the user's choice (`--drafter none`), not flyx's.
 
 ## 8. Check on a real card
 
@@ -219,8 +231,10 @@ its size. Copy `$OUT` without its models to it, fetch the tiers and drafters, pa
 bash bench/tiers/run_tiers.sh verify bench/tiers/models/<model>.sh [<tier>...]
 ```
 
-It loads each packed file as `fit` loaded the tiers (`--ctx max`, `VRAM_OTHERS` held, half of `RANK_RAM` for K/V,
-no drafter named), on the card of `VRAM_SIZES` nearest this GPU's memory, and prints `$OUT/verify/verify.md`: per tier,
-the drafter and context `fit`'s loads give the file's list there, and the ones it got here. A difference exits 1:
-report it with both logs (`$OUT/fit/<card>G.<RAM>G/` and `$OUT/verify/`), since the card table then promises what a
-user's card will not give. Give the table in `results.md` with the card, its driver and memory.total.
+It loads each packed file as `fit` loaded the tiers (`--ctx max`, `VRAM_OTHERS` held as `fit` held it, half of
+`RANK_RAM` for K/V, no drafter named), on the card of `VRAM_SIZES` within 1 GiB of this GPU's memory (none: it stops),
+and prints `$OUT/verify/verify.md`: per tier, the drafter and context `fit`'s loads give the file's list there, and the
+ones it got here, where the load must also log that it took the file's drafters and draft (as `pack` checks). A
+difference, a tier not packed, or one the configuration does not name exits non-zero: report it with both logs
+(`$OUT/fit/<card>G.<RAM>G/` and `$OUT/verify/`), since the card table then promises what a user's card will not give.
+Give the table in `results.md` with the card, its driver and memory.total.

@@ -85,13 +85,25 @@ with tempfile.TemporaryDirectory() as out:
     check("| fail |" in row, "table: a workload at 0.0 tok/s fails its configuration", row)
     check("| 0.0133 | 0.105 | 95.35 | 4.127 (4.100) |" in row, "table: KL, p99, top-1, ppl", row)
     check(row.endswith("| 3.0 |"), "table: the best's peak VRAM in GB", row)
+    write(os.path.join(out, "speed.16G", "mismatches.txt"), "\nT slow list: DIFFERENT from plain\n")
+    code, table, _ = run(out, "T", "--", *drafters)
+    row = next((line for line in table.splitlines() if line.startswith("| T | 14.35 |")), "")
+    check(code == 0 and "300.0 (3.00/r) MISMATCH" in row and "| - | nan |" in row,
+          "table: a real card's mismatch too (a blank line skipped)", row)
+    os.remove(os.path.join(out, "speed.16G", "mismatches.txt"))
 
-    code, text, _ = run("--recommended", out, "T", "slow=sl", "plain=none", "--", *drafters)
+    code, text, _ = run("--recommended", out, "T", "slow=sl", "zero=ze", "--", *drafters)
+    check(code != 0, "--recommended: a configuration with a failed workload refused", code)
+    code, text, _ = run("--recommended", out, "T", "slow=sl", "plain=pl", "--", *drafters)
     rec = json.loads(text) if code == 0 else {}
-    check(rec.get("drafter") == ["sl", "none"], "--recommended: the drafters' words, in order", text)
+    check(rec.get("drafter") == ["sl", "pl"], "--recommended: the drafters' words, in order", text)
     check(rec.get("measured", {}).get("configurations") == ["slow", "plain"]
           and rec.get("measured", {}).get("peak_vram_gib") == {"slow": 3.0},
           "--recommended: the configurations and their peak VRAM", text)
+    for named, why in ((("slow=sl", "plain=none"), "names no drafter"), (("slow=sl", "plain=auto"), "names no drafter"),
+                       (("slow=sl", "plain=sl"), "named twice")):
+        code, _, err = run("--recommended", out, "T", *named, "--", *drafters)
+        check(code != 0 and why in err, f"--recommended: {' '.join(named)} refused (engine.cpp refuses it)", err)
     m = rec.get("measured", {})
     check(m.get("flyx") == "abc1234" and m.get("date") == "2026-11-29", "--recommended: commit and date", m)
     check(m.get("gpu") == "NVIDIA GeForce RTX 5090, driver 610.57.04", "--recommended: the timing GPU", m)
@@ -224,7 +236,7 @@ with tempfile.TemporaryDirectory() as out:
     picks()
     write(os.path.join(out, "speed-header.txt"), "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\nNVIDIA X\n")
     code, text, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--others",
-                          "2.5", "--smaller", "S/small", "--", "A=M-A.flyx", "B=M-B.flyx")
+                          "2.5", "--smaller", "S/small", "--words", "df=dflash2", "--", "A=M-A.flyx", "B=M-B.flyx")
     doc = json.loads(text) if code == 0 else {}
     by = {(c["vram_gb"], c["headless"]): c for c in doc.get("cards", [])}
     check(code == 0 and doc["format"] == 1 and doc["smaller"] == "S/small" and doc["rams"] == [16, 32]
@@ -232,6 +244,8 @@ with tempfile.TemporaryDirectory() as out:
           and by[(16, False)]["card_mib"] == 16303
           and by[(16, False)]["quality"]["file"] == "M-A.flyx" and by[(16, False)]["quality"]["drafter"] == "mtp"
           and by[(16, False)]["long_context"]["ctx"] == {"16": 204800, "32": 262144}
+          and by[(16, False)]["long_context"]["drafter"] == "dflash2"
+          and by[(24, False)]["quality"]["tok_s_card"] is False and by[(12, False)]["quality"]["tok_s_card"] is True
           and by[(24, False)]["quality"] == by[(24, False)]["long_context"]
           and "plain" not in [p["drafter"] for c in doc["cards"] for p in (c.get("quality"), c.get("long_context"))
                               if p]
@@ -240,6 +254,14 @@ with tempfile.TemporaryDirectory() as out:
           "none left out; every commit measured with", (text, err))
     code, _, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--", "A=M-A.flyx")
     check(code != 0 and "B: no .flyx file named" in err, "--manifest: a pick with no file named refused", err)
+    code, _, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303", "--", "A=M-A.flyx", "B=M-B.flyx")
+    check(code != 0 and "no card_mib for 20 GB, 24 GB" in err, "--manifest: a card with no card_mib refused", err)
+    code, _, err = run("--fit", out, "--cards", "16", "--ram", "16 32", "--rank-ram", "48", "A", "--", "plain", "df")
+    check(code != 0 and "--rank-ram 48 is none of --ram 16 32" in err, "fit: --rank-ram not a RAM size refused", err)
+    os.makedirs(os.path.join(out, "speed.12G", "speed"))
+    code, _, err = run("--fit", out, "--cards", "12", "--ram", "16 32", "--rank-ram", "32", "A", "--", "plain", "df")
+    check(code != 0 and "speed.12G/speed: copy" in err, "fit: a real card's speed/ copied as a directory refused", err)
+    os.rmdir(os.path.join(out, "speed.12G", "speed"))
 
 with tempfile.TemporaryDirectory() as out:
     # --order: of the named, matched, timed drafters, the fastest, then each slower one only on less VRAM
@@ -264,18 +286,35 @@ with tempfile.TemporaryDirectory() as out:
     fit_load(out, 16, 32, "U", "df", 262144, 2048)
     fit_load(out, 16, 32, "U", "mtp", 262144, 2048)
     vdir = os.path.join(out, "verify")
-    write(os.path.join(vdir, "T.err"), "flyx: --ctx max: context 262144 tokens, the model's own\nflyx: adjusted load "
-          "for available VRAM:\nflyx:   - Drafter mtp for the longest context (262144 tokens; dflash2 91136): the "
-          "model file's recommended drafters, in order\n")
+    took = "flyx: the model file's recommended settings: drafter dflash2 (then mtp for a longer context)\n"
+    drafted = "[prompt 4 (reused 0) | prefill 9.0 ms | 16 tokens in 80.0 ms = 200.0 tok/s | 6 rounds, 2.67 tokens/" \
+              "round, 1.67 drafts/round]\n"
+    write(os.path.join(vdir, "T.err"), took + "flyx: --ctx max: context 262144 tokens, the model's own\nflyx: "
+          "adjusted load for available VRAM:\nflyx:   - Drafter mtp for the longest context (262144 tokens; dflash2 "
+          "91136): the model file's recommended drafters, in order\n" + drafted)
     write(os.path.join(vdir, "T.ok"), "")
-    write(os.path.join(vdir, "U.err"), "flyx: --ctx max: context 196608 tokens, the longest the GPU and host memory "
-          "hold (the model's own: 262144)\n")
+    write(os.path.join(vdir, "U.err"), took + "flyx: --ctx max: context 196608 tokens, the longest the GPU and host "
+          "memory hold (the model's own: 262144)\n" + drafted)
     write(os.path.join(vdir, "U.ok"), "")
     code, text, _ = run("--verify", out, "16", "32", "T", "U", "V")
     check(code != 0 and "| T | dflash2 mtp | mtp | 256K | mtp | 256K | yes |" in text
-          and "| U | dflash2 mtp | dflash2 | 256K | dflash2 | 192K | **no** |" in text and "| V |" in text
-          and "not packed" in text, "--verify: the drafter kept and its context, the same or not; a tier not packed",
-          text)
+          and "| U | dflash2 mtp | dflash2 | 256K | dflash2 | 192K | **no** |" in text
+          and "| V | - | - | - | - | - | **not packed** |" in text,
+          "--verify: the drafter kept and its context, the same or not; a tier not packed", text)
+    code, text, _ = run("--verify", out, "16", "32", "T")
+    check(code == 0, "--verify: exits 0 when every file loads as fit's loads say", text)
+    # the same context, but the file's drafters not taken, or no drafted round: not the same
+    write(os.path.join(vdir, "T.err"), "flyx: --ctx max: context 262144 tokens, the model's own\n" + drafted)
+    code, text, _ = run("--verify", out, "16", "32", "T")
+    check(code != 0 and "| not the file's drafters | 256K | **no** |" in text,
+          "--verify: a load that did not take the file's drafters", text)
+    write(os.path.join(vdir, "T.err"), took + "flyx: --ctx max: context 262144 tokens, the model's own\nflyx:   - "
+          "Drafter mtp for the longest context (262144 tokens; dflash2 91136)\n" + drafted.replace("1.67", "0.00"))
+    code, text, _ = run("--verify", out, "16", "32", "T")
+    check(code != 0 and "| did not draft | 256K | **no** |" in text, "--verify: a load that did not draft", text)
+    write(os.path.join(out, "pack", "W.json"), json.dumps({"drafter": [], "measured": {"configurations": []}}))
+    code, text, _ = run("--verify", out, "16", "32", "W")
+    check(code != 0 and "records no drafter" in text, "--verify: a file recording no drafter", text)
 
     # --cards: several models' picks in one table, the first model's where it offers one
     big = {"model": "Big", "rams": ["16", "32"], "own": 262144, "min_ctx": 32768, "measured": [8, 12, 16],
@@ -283,7 +322,9 @@ with tempfile.TemporaryDirectory() as out:
            "cards": {"12": [{"pick": "quality", "tier": "IQ2", "drafter": "df", "tok_s": 99.0, "tok_s_card": False,
                              "kl": 0.1, "ctx": {"16": 40000, "32": 65536}}],
                      "16": [{"pick": "both", "tier": "IQ3", "drafter": "mtp", "tok_s": 180.0, "tok_s_card": True,
-                             "kl": 0.06, "ctx": {"16": 200000, "32": 262144}}]}}
+                             "kl": 0.06, "ctx": {"16": 200000, "32": 262144}},
+                            {"pick": "no drafter", "tier": "IQ4", "drafter": "plain", "tok_s": 60.0,
+                             "tok_s_card": True, "kl": 0.01, "ctx": {"16": 200000, "32": 262144}}]}}
     small = {"model": "Small", "rams": ["16", "32"], "own": 262144, "min_ctx": 32768, "measured": [8, 12, 16],
              "gpus": {"8": "RTX 5060 Ti"}, "timing_gpu": None,
              "cards": {"8": [{"pick": "both", "tier": "Q4", "drafter": "df", "tok_s": 150.0, "tok_s_card": True,
@@ -298,11 +339,14 @@ with tempfile.TemporaryDirectory() as out:
           and "| 12 | long context | Small | Q8 | df |" in text and "| 16 | both | Big | IQ3 | mtp |" in text
           and "Timed on: 8 GB: RTX 5060 Ti; 12 GB: RTX 5070; * RTX 5090." in text,
           "--cards: the first model's tier, the next model's where the first offers none", text)
+    check(code == 0 and [line for line in text.splitlines() if "no drafter" in line]
+          == ["| 16 | no drafter | Big | IQ4 | plain | 195K | 256K | 60.0 | 0.01 | - |"],
+          "--cards: a no-drafter row a model's own only, never a tier both picks (a drafted one)", text)
     # one ppl basis: ranked across models by ppl (Small's Q8 beats Big's IQ2 on 12 GB)
     # Big's 16 GB candidate IQ3b: of lower ppl than its pick IQ3 (by noise), of higher KL: not the pick
     big["cards"]["16"].append({"pick": "candidate", "tier": "IQ3b", "drafter": "mtp", "tok_s": 190.0,
                                "tok_s_card": True, "kl": 0.08, "ctx": {"16": 262144, "32": 262144}})
-    for m, ppl in ((big, {"IQ2": 4.4, "IQ3": 4.2, "IQ3b": 4.19}), (small, {"Q4": 4.6, "Q8": 4.3})):
+    for m, ppl in ((big, {"IQ2": 4.4, "IQ3": 4.2, "IQ3b": 4.19, "IQ4": 4.15}), (small, {"Q4": 4.6, "Q8": 4.3})):
         m["ppl_basis"], m["rank_ram"] = "qwen:abc", "32"
         for ps in m["cards"].values():
             for p in ps:
@@ -313,5 +357,13 @@ with tempfile.TemporaryDirectory() as out:
     check(code == 0 and "| 12 | both | Small | Q8 | df |" in text and "| 16 | both | Big | IQ3 | mtp |" in text
           and "Ranked across models by ppl" in text,
           "--cards: one ppl basis ranks the models' picks by ppl, a model's own by KL", text)
+    small["cards"]["8"][0]["ppl"] = None
+    write(os.path.join(out, "small.json"), json.dumps(small))
+    code, _, err = run("--cards", os.path.join(out, "big.json"), os.path.join(out, "small.json"))
+    check(code != 0 and "no ppl for Small Q4" in err, "--cards: a pick without ppl refused when ranking by it", err)
+    small["cards"]["8"][0]["ppl"], small["rams"] = 4.6, ["16", "32", "64"]
+    write(os.path.join(out, "small.json"), json.dumps(small))
+    code, _, err = run("--cards", os.path.join(out, "big.json"), os.path.join(out, "small.json"))
+    check(code != 0 and "different RAM sizes" in err, "--cards: models fit at different RAM sizes refused", err)
 
 sys.exit(finish("tiers_table_test"))
