@@ -143,7 +143,8 @@ __global__ void __launch_bounds__(kThreads, 1)
                      const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S, const float* __restrict__ RS,
                      int N_exp, int I_or_H, int K, const MoeTask* tasks, const int* n_tasks, const int* pairs,
                      int pairs_a_row, float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out,
-                     int fuse) {
+                     int fuse, const uint8_t* __restrict__ Q_up, const uint8_t* __restrict__ S_up,
+                     const float* __restrict__ RS_up) {
   pdl_trigger();
   pdl_wait();  // the planes, the experts and the tasks: the kernels before
   const int task = int(blockIdx.y);
@@ -172,7 +173,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   // Weight row of the block's B row br, and whether its output column is real.
   auto b_row = [&](int br, bool* ok) {
     const int oc = n0 + (PAIRED ? (br & (kBN / 2 - 1)) : br);
-    const int col = PAIRED && br >= kBN / 2 ? I_or_H + oc : oc;
+    const int col = (PAIRED && !Q_up && br >= kBN / 2) ? I_or_H + oc : oc;
     *ok = oc < N_work && col < N_exp;
     return size_t(e) * N_exp + min(col, N_exp - 1);
   };
@@ -184,9 +185,11 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
     for (int idx = tid; idx < kBN * 4; idx += kThreads) {  // B codes
       const int br = idx >> 2, c = idx & 3;
+      const bool is_up = PAIRED && Q_up && br >= kBN / 2;
       bool ok;
       const size_t wr = b_row(br, &ok);
-      cp_async16(&sm.b[st][br][swz(br, c)], ok ? Q + wr * RB + kt * kKB + 16 * c : Q, ok);
+      const uint8_t* base_q = is_up ? Q_up : Q;
+      cp_async16(&sm.b[st][br][swz(br, c)], ok ? base_q + wr * RB + kt * kKB + 16 * c : base_q, ok);
     }
     for (int idx = tid; idx < TERMS * kRows + kBN; idx += kThreads) {  // the scales: 8 bytes a row
       if (idx < TERMS * kRows) {
@@ -194,9 +197,11 @@ __global__ void __launch_bounds__(kThreads, 1)
         cp_async8(&sm.sa[st][t][r][0], ar >= 0 ? As + t * plane_s + size_t(ar) * KS + kt * (kKB / 8) : As, ar >= 0);
       } else {
         const int br = idx - TERMS * kRows;
+        const bool is_up = PAIRED && Q_up && br >= kBN / 2;
         bool ok;
         const size_t wr = b_row(br, &ok);
-        cp_async8(&sm.sb[st][br][0], ok ? S + wr * KS + kt * (kKB / 8) : S, ok);
+        const uint8_t* base_s = is_up ? S_up : S;
+        cp_async8(&sm.sb[st][br][0], ok ? base_s + wr * KS + kt * (kKB / 8) : base_s, ok);
       }
     }
   };
@@ -256,7 +261,8 @@ __global__ void __launch_bounds__(kThreads, 1)
   }
   cp_async_wait<0>();
   if (!live) return;
-  const float rs = RS ? RS[e] : 1.f;
+  const float rs_g = RS ? RS[e] : 1.f;
+  const float rs_u = Q_up ? (RS_up ? RS_up[e] : 1.f) : rs_g;
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi) {
     if (mi >= slices) break;
@@ -272,9 +278,9 @@ __global__ void __launch_bounds__(kThreads, 1)
         for (int c = 0; c < 2; ++c) {
           const int col = n0 + w0 + 8 * i + 2 * t4 + c;
           if (col >= N_work) continue;
-          const float v = acc[mi][i][2 * hr + c] * rs * ar;
+          const float v = acc[mi][i][2 * hr + c] * rs_g * ar;
           if constexpr (PAIRED) {
-            const float u = acc[mi][i + 2][2 * hr + c] * rs * ar;
+            const float u = acc[mi][i + 2][2 * hr + c] * rs_u * ar;
             if (fuse) {
               o[col] = situ_of(v, u, situ_beta, situ_linear_beta);
             } else {
@@ -302,14 +308,17 @@ bool prepare_one() {
 template <int TERMS>
 void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s, const float* inv, int a_rows,
                   const ExpertMat& W, int I_or_H, int K, int top_k, float beta, float lbeta, bool fuse, float* out,
-                  int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L) {
+                  int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, const ExpertMat* W_up) {
   const int N_work = paired ? I_or_H : W.N;
   const dim3 grid(ceil_div(N_work, paired ? kBN / 2 : kBN), max_tiles);
   const size_t smem = sizeof(Smem<TERMS>);
+  const uint8_t* q_up = W_up ? W_up->q : nullptr;
+  const uint8_t* s_up = W_up ? W_up->s : nullptr;
+  const float* rs_up = W_up ? W_up->rs : nullptr;
   auto go = [&](auto kernel) {
     launch_dependent_smem(kernel, grid, dim3(kThreads), smem, L, q, s, inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K,
                           sc->tasks, sc->n_tasks, sc->pairs, is_down ? 1 : top_k, beta, lbeta, out, ld_out,
-                          int(fuse));
+                          int(fuse), q_up, s_up, rs_up);
   };
   if (paired) go(k_moe_w4a4_tiles<TERMS, true>);
   else go(k_moe_w4a4_tiles<TERMS, false>);
@@ -343,12 +352,12 @@ void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, con
 
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
               int top_k, float situ_beta, float situ_linear_beta, bool fuse, float* out, int ld_out,
-              const MoeScratch* sc, int max_tiles, const Launch& L) {
+              const MoeScratch* sc, int max_tiles, const Launch& L, const ExpertMat* W_up) {
   const size_t codes = size_t(kMoeA4Terms) * a_rows * (K / 2), scales = size_t(kMoeA4Terms) * a_rows * (K / 16);
   const uint8_t* s = planes + (codes + 255) / 256 * 256;
   const float* inv = reinterpret_cast<const float*>(s + (scales + 255) / 256 * 256);
   launch_terms<kMoeA4Terms>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, situ_beta, situ_linear_beta,
-                            fuse, out, ld_out, sc, max_tiles, L);
+                            fuse, out, ld_out, sc, max_tiles, L, W_up);
 }
 
 }  // namespace flyx::cuda

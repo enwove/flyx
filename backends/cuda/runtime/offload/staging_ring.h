@@ -101,6 +101,50 @@ class StagingRing {
     bool released_ = false;
   };
 
+  class DualLease {
+   public:
+    template <class Upload0, class Upload1>
+    DualLease(StagingRing& ring, size_t index0, size_t index1, cudaStream_t consumer, Upload0 upload0, Upload1 upload1)
+        : ring_(ring), lock_(ring.mutex_), index0_(index0), index1_(index1), consumer_(consumer) {
+      auto& s0 = ring_.slots_.at(index0);
+      auto& s1 = ring_.slots_.at(index1);
+      try {
+        CK(cudaStreamWaitEvent(ring_.copy_, s0.consumed));
+        upload0(s0.device, s0.capacity, cudaStream_t(ring_.copy_));
+        CK(cudaEventRecord(s0.uploaded, ring_.copy_));
+        CK(cudaStreamWaitEvent(ring_.copy_, s1.consumed));
+        upload1(s1.device, s1.capacity, cudaStream_t(ring_.copy_));
+        CK(cudaEventRecord(s1.uploaded, ring_.copy_));
+      } catch (...) {
+        cudaStreamSynchronize(ring_.copy_);
+        throw;
+      }
+    }
+    DualLease(const DualLease&) = delete;
+    ~DualLease() {
+      if (!released_) {
+        cudaStreamSynchronize(ring_.copy_);
+        cudaStreamSynchronize(consumer_);
+      }
+    }
+    void wait() {
+      CK(cudaStreamWaitEvent(consumer_, ring_.slots_[index0_].uploaded));
+      CK(cudaStreamWaitEvent(consumer_, ring_.slots_[index1_].uploaded));
+    }
+    void release() {
+      CK(cudaEventRecord(ring_.slots_[index0_].consumed, consumer_));
+      CK(cudaEventRecord(ring_.slots_[index1_].consumed, consumer_));
+      released_ = true;
+    }
+
+   private:
+    StagingRing& ring_;
+    std::unique_lock<std::mutex> lock_;
+    size_t index0_, index1_;
+    cudaStream_t consumer_;
+    bool released_ = false;
+  };
+
   void allocate(flyx_bmodel* model, const std::array<size_t, N>& capacities, bool bounce, RowPool* pool = nullptr,
                 const std::array<uint8_t*, N>& backing = {}) {
     pool_ = pool;

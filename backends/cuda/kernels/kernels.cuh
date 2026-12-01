@@ -2134,7 +2134,7 @@ void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, con
 // down_buf's rows (is_down).  K % 128 == 0.
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
               int top_k, float situ_beta, float situ_linear_beta, bool fuse, float* out, int ld_out,
-              const MoeScratch* sc, int max_tiles, const Launch& L);
+              const MoeScratch* sc, int max_tiles, const Launch& L, const ExpertMat* W_up = nullptr);
 // The rows of x in 8 bits where the expert GEMMs on packed blocks read them (sc.q8_a): a scale per 32 values and
 // the integers in place, not in round_q8_at's order; mins: also the scale times the sum of each 16 integers, which
 // a format with minima takes (moe_q8_mins).
@@ -2198,7 +2198,7 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
 // what moe_down takes as `grouped` for the same eidx and rows.
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                 float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
-                const Launch& L, bool q8_ready = false, bf16* act_bf16 = nullptr);
+                const Launch& L, bool q8_ready = false, bf16* act_bf16 = nullptr, const ExpertMat* W_up = nullptr);
 // Weighted down-projection: out[r, n] (=|+=) sum_{k=0..top_k-1} ew[r, k] * down_{eidx[r, k]}(act[r * top_k + k])[n].
 // act_bf16 (with moe_round_bf16_down): its input [rows*top_k, K] in bf16 already, read in place of act.
 // grouped: moe_gate_up's return for these eidx and rows, sc untouched since; its work tiles are taken where they are
@@ -2311,7 +2311,8 @@ struct BankDispatch {
 };
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
-                     const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank);
+                     const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank,
+                     const ExpertMat* W_up = nullptr);
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch);

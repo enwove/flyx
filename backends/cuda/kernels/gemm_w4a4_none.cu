@@ -19,7 +19,7 @@ bool moe_w4a4_supported() { return false; }
 size_t moe_a4_bytes(int, int) { return 0; }
 void moe_quant_a4(const float*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
 void moe_w4a4(bool, bool, const uint8_t*, int, const ExpertMat&, int, int, int, float, float, bool, float*, int,
-              const MoeScratch*, int, const Launch&) {
+              const MoeScratch*, int, const Launch&, const ExpertMat*) {
   std::abort();
 }
 

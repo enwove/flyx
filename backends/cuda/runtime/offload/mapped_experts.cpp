@@ -140,8 +140,26 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
   const auto& launch = ps.v.L;
   const int H = f.hidden, I = f.inter, K = f.top_k, R = ps.rows;
   const bool separate = f.mapped->separate;
+  const bool fuse_sep = separate && fused && f.mapped->gate.prompt.q && f.mapped->up.prompt.q &&
+                        f.mapped->gate.prompt.N == I && f.mapped->up.prompt.N == I;
   int grouped = 0;
-  for (int k = 0; k < 3; ++k) {
+  if (fuse_sep) {
+    const auto& gate_proj = f.mapped->gate;
+    const auto& up_proj = f.mapped->up;
+    StagingRing<2>::DualLease lease(
+        prefill_ring_, size_t(prompt_slot(true, 0)), size_t(prompt_slot(true, 1)), launch.st,
+        [&](uint8_t*, size_t, cudaStream_t copy) {
+          for (const auto& plane : gate_proj.planes) plane.upload(copy);
+        },
+        [&](uint8_t*, size_t, cudaStream_t copy) {
+          for (const auto& plane : up_proj.planes) plane.upload(copy);
+        });
+    lease.wait();
+    grouped = moe_gate_up(b.h, H, gate_proj.prompt, b.moe_idx, R, K, I, H, 0, 0, true, b.moe_act, I, sc, launch, false,
+                          nullptr, &up_proj.prompt);
+    lease.release();
+  }
+  for (int k = fuse_sep ? 2 : 0; k < 3; ++k) {
     if (k == 1 && !separate) continue;
     const auto& projection = k == 0 ? f.mapped->gate : k == 1 ? f.mapped->up : f.mapped->down;
     const auto& mat = projection.prompt;

@@ -306,7 +306,9 @@ __global__ void __launch_bounds__(32 * NW)
     k_moe_nvfp4_mma(const float* x, int ldx, const bf16* bf16_a, const uint8_t* __restrict__ Q,
                     const uint8_t* __restrict__ S, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
                     const int* eidx, const MoeTask* tasks, const int* n_tasks, const int* pairs, int top_k,
-                    float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out) {
+                    float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out,
+                    const uint8_t* __restrict__ Q_up = nullptr, const uint8_t* __restrict__ S_up = nullptr,
+                    const float* __restrict__ RS_up = nullptr) {
   pdl_trigger();
   pdl_wait();  // x or bf16_a, the experts and the tasks: the kernels before
   static constexpr int VPL = SPAN / 4, WORDS = VPL / 8, BW = VPL / 2;
@@ -344,6 +346,7 @@ __global__ void __launch_bounds__(32 * NW)
   const int n_base = (int(blockIdx.x) * NW + warp) * 8 * NT;
   const int spans = K / SPAN;
   const float rs = RS ? RS[e] : 1.f;
+  const float rs_u = Q_up ? (RS_up ? RS_up[e] : 1.f) : rs;
 
   const uint8_t *qp0[NT], *sp0[NT];
   const uint8_t *qp1[FUSE_ACT ? NT : 1], *sp1[FUSE_ACT ? NT : 1];
@@ -358,9 +361,9 @@ __global__ void __launch_bounds__(32 * NW)
     sp0[i] = S + r0 * (K >> 4) + (VPL / 16) * t4;
     acc0[i][0] = acc0[i][1] = acc0[i][2] = acc0[i][3] = 0.f;
     if constexpr (FUSE_ACT) {
-      const size_t r1 = size_t(e) * N_exp + min(col + I_or_H, N_exp - 1);
-      qp1[i] = Q + r1 * (K >> 1) + (VPL / 2) * t4;
-      sp1[i] = S + r1 * (K >> 4) + (VPL / 16) * t4;
+      const size_t r1 = size_t(e) * N_exp + min(Q_up ? col : col + I_or_H, N_exp - 1);
+      qp1[i] = (Q_up ? Q_up : Q) + r1 * (K >> 1) + (VPL / 2) * t4;
+      sp1[i] = (S_up ? S_up : S) + r1 * (K >> 4) + (VPL / 16) * t4;
       acc1[i][0] = acc1[i][1] = acc1[i][2] = acc1[i][3] = 0.f;
     }
   }
@@ -514,7 +517,7 @@ __global__ void __launch_bounds__(32 * NW)
           if (col < N_work) {
             const float gv = acc0[i][e_row + j] * rs;
             if constexpr (FUSE_ACT) {
-              const float uv = acc1[i][e_row + j] * rs;
+              const float uv = acc1[i][e_row + j] * rs_u;
               out[out_row + col] = situ_val(gv, uv, situ_beta, situ_linear_beta);
             } else {
               out[out_row + col] = gv;
@@ -539,7 +542,8 @@ template <bool FUSE_ACT, bool IS_DOWN, int BMAX>
 __device__ __forceinline__ void nvfp4_vec_products(const float* x, int ldx, const uint8_t* Q, const uint8_t* S,
                                                     const float* RS, int N_exp, int I_or_H, int K, int top_k, int e,
                                                     const int (&pid)[BMAX], int nb, int c0,
-                                                    float (&acc)[BMAX][kVecRows]) {
+                                                    float (&acc)[BMAX][kVecRows], const uint8_t* Q_up = nullptr,
+                                                    const uint8_t* S_up = nullptr, const float* RS_up = nullptr) {
   const int lane = threadIdx.x & 31;
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
   const uint8_t* qr[kVecRows];
@@ -547,10 +551,11 @@ __device__ __forceinline__ void nvfp4_vec_products(const float* x, int ldx, cons
 #pragma unroll
   for (int i = 0; i < kVecRows; ++i) {
     const int col = min(c0 + (FUSE_ACT ? i / 2 : i), N_work - 1);
-    const int row = FUSE_ACT && (i & 1) ? col + I_or_H : col;
+    const bool is_up = FUSE_ACT && (i & 1);
+    const int row = is_up && !Q_up ? col + I_or_H : col;
     const size_t r0 = size_t(e) * N_exp + row;
-    qr[i] = Q + r0 * size_t(K >> 1);
-    sr[i] = S + r0 * size_t(K >> 4);
+    qr[i] = (is_up && Q_up ? Q_up : Q) + r0 * size_t(K >> 1);
+    sr[i] = (is_up && S_up ? S_up : S) + r0 * size_t(K >> 4);
   }
   const float* xr[BMAX];
 #pragma unroll
@@ -603,12 +608,16 @@ __device__ __forceinline__ void nvfp4_vec_products(const float* x, int ldx, cons
     }
   }
 
-  const float rs = RS ? RS[e] : 1.f;
+  const float rs_g = RS ? RS[e] : 1.f;
+  const float rs_u = Q_up ? (RS_up ? RS_up[e] : 1.f) : rs_g;
 #pragma unroll
   for (int b = 0; b < BMAX; ++b) {
     if (b >= nb) break;
 #pragma unroll
-    for (int i = 0; i < kVecRows; ++i) acc[b][i] = __fmul_rn(warp_tree_sum(acc[b][i]), rs);
+    for (int i = 0; i < kVecRows; ++i) {
+      const float rs = (FUSE_ACT && (i & 1)) ? rs_u : rs_g;
+      acc[b][i] = __fmul_rn(warp_tree_sum(acc[b][i]), rs);
+    }
   }
 }
 
@@ -617,7 +626,8 @@ __global__ void __launch_bounds__(32 * kVecWarps)
     k_moe_nvfp4_vec(const float* x, int ldx, const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S,
                     const float* __restrict__ RS, int N_exp, int I_or_H, int K, const int* eidx, const MoeTask* tasks,
                     const int* n_tasks, const int* pairs, int top_k, float situ_beta, float situ_linear_beta,
-                    float* __restrict__ out, int ld_out) {
+                    float* __restrict__ out, int ld_out, const uint8_t* __restrict__ Q_up = nullptr,
+                    const uint8_t* __restrict__ S_up = nullptr, const float* __restrict__ RS_up = nullptr) {
   pdl_trigger();
   pdl_wait();  // x, the experts and the tasks: the kernels before
   int e, nb;
@@ -641,7 +651,8 @@ __global__ void __launch_bounds__(32 * kVecWarps)
   if (c0 >= N_work) return;
 
   float acc[BMAX][kVecRows];
-  nvfp4_vec_products<FUSE_ACT, IS_DOWN>(x, ldx, Q, S, RS, N_exp, I_or_H, K, top_k, e, pid, nb, c0, acc);
+  nvfp4_vec_products<FUSE_ACT, IS_DOWN>(x, ldx, Q, S, RS, N_exp, I_or_H, K, top_k, e, pid, nb, c0, acc, Q_up, S_up,
+                                        RS_up);
   if (lane != 0) return;
 #pragma unroll
   for (int b = 0; b < BMAX; ++b) {
@@ -843,18 +854,21 @@ int nvfp4_chunk_rows(const Launch& L, int rows, int top_k, int K, size_t row_val
 template <int SPAN>
 int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                     float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
-                    const MoeScratch* sc, const Launch& L, int first) {
+                    const MoeScratch* sc, const Launch& L, int first, const ExpertMat* W_up = nullptr) {
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
   const bool has_sc = sc && sc->tasks && sc->n_tasks && sc->pairs && W.n_experts <= sc->max_experts &&
                       top_k <= sc->max_top_k;
   const bool vec = opts(L).moe_vec;
+  const uint8_t* q_up = W_up ? W_up->q : nullptr;
+  const uint8_t* s_up = W_up ? W_up->s : nullptr;
+  const float* rs_up = W_up ? W_up->rs : nullptr;
+  const bool a4_ok = !fuse_act || W.N == 2 * I || (W_up && W_up->q && W.N == I && W_up->N == I);
   bool a4 = false;
-  const int capacity = has_sc ? nvfp4_chunk_rows(L, rows, top_k, K, size_t(K), sc, !fuse_act || W.N == 2 * I, &a4)
-                              : rows;
+  const int capacity = has_sc ? nvfp4_chunk_rows(L, rows, top_k, K, size_t(K), sc, a4_ok, &a4) : rows;
   if (a4) {
     // A prompt pass's groups on NVFP4 inputs: 64-row tasks (one group: its tiles serve the down GEMM).  Gate|up
-    // stacked and fused: SiTU of the pairs; otherwise the matrix's raw columns.
+    // stacked or paired separate and fused: SiTU of the pairs; otherwise the matrix's raw columns.
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += capacity) {
       const int rc = std::min(capacity, rows - r0), M = rc * top_k;
@@ -863,7 +877,7 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       grouped = rc == rows ? kMoeA4Rows : 0;
       moe_quant_a4(x + size_t(r0) * ldx, ldx, rc, K, sc->a4, L);
       moe_w4a4(fuse_act, false, sc->a4, rc, W, fuse_act ? I : W.N, K, top_k, situ_beta, situ_linear_beta, fuse_act,
-               out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L);
+               out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L, W_up);
     }
     return grouped;
   }
@@ -880,11 +894,11 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
         if (fuse_act)
           launch_dependent(k_moe_nvfp4_vec<true, false, 1>, dim3(gx, rc * top_k), dim3(32 * kVecWarps), L,
                            xc, ldx, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k, situ_beta,
-                           situ_linear_beta, oc, ld_out);
+                           situ_linear_beta, oc, ld_out, q_up, s_up, rs_up);
         else
           launch_dependent(k_moe_nvfp4_vec<false, false, 1>, dim3(gx, rc * top_k), dim3(32 * kVecWarps), L,
                            xc, ldx, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k, situ_beta,
-                           situ_linear_beta, oc, ld_out);
+                           situ_linear_beta, oc, ld_out, nullptr, nullptr, nullptr);
       } else {
         const int M = rc * top_k;
         const int mt = max_work_tiles(M, W.n_experts, 4);
@@ -893,11 +907,11 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
         if (fuse_act)
           launch_dependent(k_moe_nvfp4_vec<true, false, 4>, dim3(gx, mt), dim3(32 * kVecWarps), L,
                            xc, ldx, W.q, W.s, W.rs, W.N, I, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k,
-                           situ_beta, situ_linear_beta, oc, ld_out);
+                           situ_beta, situ_linear_beta, oc, ld_out, q_up, s_up, rs_up);
         else
           launch_dependent(k_moe_nvfp4_vec<false, false, 4>, dim3(gx, mt), dim3(32 * kVecWarps), L,
                            xc, ldx, W.q, W.s, W.rs, W.N, I, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k,
-                           situ_beta, situ_linear_beta, oc, ld_out);
+                           situ_beta, situ_linear_beta, oc, ld_out, nullptr, nullptr, nullptr);
       }
       continue;
     }
@@ -910,11 +924,11 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       if (fuse_act)
         launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, true, 4, 1>, dim3(ceil_div(N_work, 32), top_k),
                          dim3(128), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k,
-                         situ_beta, situ_linear_beta, oc, ld_out);
+                         situ_beta, situ_linear_beta, oc, ld_out, q_up, s_up, rs_up);
       else
         launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, true, 4, 2>, dim3(ceil_div(N_work, 64), top_k),
                          dim3(128), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k,
-                         situ_beta, situ_linear_beta, oc, ld_out);
+                         situ_beta, situ_linear_beta, oc, ld_out, nullptr, nullptr, nullptr);
     } else if (has_sc) {
       const int M = rc * top_k;
       const int mt = max_work_tiles(M, W.n_experts, 16);
@@ -923,11 +937,11 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       if (fuse_act)
         launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, false, 4, 1>, dim3(ceil_div(N_work, 32), mt), dim3(128), L,
                          xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k,
-                         situ_beta, situ_linear_beta, oc, ld_out);
+                         situ_beta, situ_linear_beta, oc, ld_out, q_up, s_up, rs_up);
       else
         launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, false, 4, 2>, dim3(ceil_div(N_work, 64), mt), dim3(128),
                          L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k,
-                         situ_beta, situ_linear_beta, oc, ld_out);
+                         situ_beta, situ_linear_beta, oc, ld_out, nullptr, nullptr, nullptr);
     } else {
       // No-scratch multi-row fallback: 1 row at a time via DIRECT_R1 (exact same bits).
       for (int rr = 0; rr < rc; ++rr) {
@@ -935,12 +949,12 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
           launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, true, 4, 1>, dim3(ceil_div(N_work, 32), top_k),
                            dim3(128), L, xc + size_t(rr) * ldx, ldx, nullptr, W.q, W.s, W.rs, W.N, I, K,
                            ec + size_t(rr) * top_k, nullptr, nullptr, nullptr, top_k, situ_beta, situ_linear_beta,
-                           oc + size_t(rr) * top_k * ld_out, ld_out);
+                           oc + size_t(rr) * top_k * ld_out, ld_out, q_up, s_up, rs_up);
         else
           launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, true, 4, 2>, dim3(ceil_div(N_work, 64), top_k),
                            dim3(128), L, xc + size_t(rr) * ldx, ldx, nullptr, W.q, W.s, W.rs, W.N, I, K,
                            ec + size_t(rr) * top_k, nullptr, nullptr, nullptr, top_k, situ_beta, situ_linear_beta,
-                           oc + size_t(rr) * top_k * ld_out, ld_out);
+                           oc + size_t(rr) * top_k * ld_out, ld_out, nullptr, nullptr, nullptr);
       }
     }
   }
@@ -995,13 +1009,15 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
       if (rc == 1) {
         launch_dependent(k_moe_nvfp4_vec<false, true, 1>, dim3(gx, top_k), dim3(32 * kVecWarps), L,
                          ac, ld_act, W.q, W.s, W.rs, H, H, K, ec, nullptr, nullptr, nullptr, top_k, 0.f, 0.f,
-                         sc->down_buf, H);
+                         sc->down_buf, H, static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
+                         static_cast<const float*>(nullptr));
       } else {
         const int mt = max_work_tiles(M, W.n_experts, 4);
         if (rc != rows || !tiles_serve(grouped, 4, rc)) group_tasks(ec, M, W.n_experts, 4, sc, st, first);
         launch_dependent(k_moe_nvfp4_vec<false, true, 4>, dim3(gx, mt), dim3(32 * kVecWarps), L,
                          ac, ld_act, W.q, W.s, W.rs, H, H, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k,
-                         0.f, 0.f, sc->down_buf, H);
+                         0.f, 0.f, sc->down_buf, H, static_cast<const uint8_t*>(nullptr),
+                         static_cast<const uint8_t*>(nullptr), static_cast<const float*>(nullptr));
       }
       if (!defer_reduce)
         launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf,
@@ -1016,13 +1032,15 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
     if (rc == 1) {
       launch_dependent(k_moe_nvfp4_mma<SPAN, false, true, true, 4, 1>, dim3(ceil_div(H, 32), top_k), dim3(128), L,
                        ac, ld_act, bf_a, W.q, W.s, W.rs, H, H, K, ec, nullptr, nullptr, nullptr, top_k, 0.f, 0.f,
-                       sc->down_buf, H);
+                       sc->down_buf, H, static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
+                       static_cast<const float*>(nullptr));
     } else {
       const int mt = max_work_tiles(M, W.n_experts, 16);
       if (rc != rows || !tiles_serve(grouped, 16, rc)) group_tasks(ec, M, W.n_experts, 16, sc, st, first);
       launch_dependent(k_moe_nvfp4_mma<SPAN, false, true, false, 4, 2>, dim3(ceil_div(H, 64), mt), dim3(128), L,
                        ac, ld_act, bf_a, W.q, W.s, W.rs, H, H, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f,
-                       0.f, sc->down_buf, H);
+                       0.f, sc->down_buf, H, static_cast<const uint8_t*>(nullptr),
+                       static_cast<const uint8_t*>(nullptr), static_cast<const float*>(nullptr));
     }
     if (!defer_reduce)
       launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf,
@@ -1698,8 +1716,11 @@ void check_bank(BankRange bank, const ExpertMat& weights, int rows, int k, const
 
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
-                     const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank) {
+                     const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank,
+                     const ExpertMat* W_up) {
   check_bank(bank, W, rows, top_k, sc, L);
+  if (W_up && (!W.q || !W_up->q || !fuse_act || W.N != I || W_up->N != I || W_up->n_experts != W.n_experts))
+    throw std::runtime_error("moe_gate_up: separate W_up requires fused NVFP4 gate and up of width I");
   const int first = bank.first;
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
@@ -1742,10 +1763,10 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
   if (W.q) {
     if (K % 128 == 0)
       return launch_nvfp4_gu<128>(x, ldx, W, eidx, rows, top_k, I, K, situ_beta, situ_linear_beta, fuse_act, out,
-                                  ld_out, sc, L, first);
+                                  ld_out, sc, L, first, W_up);
     if (K % 64 == 0)
       return launch_nvfp4_gu<64>(x, ldx, W, eidx, rows, top_k, I, K, situ_beta, situ_linear_beta, fuse_act, out,
-                                 ld_out, sc, L, first);
+                                 ld_out, sc, L, first, W_up);
     throw std::runtime_error("moe_gate_up: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
   }
   const bool tiled = rows > 1 && sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts &&
@@ -1860,9 +1881,9 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
 
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                 float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
-                const Launch& L, bool q8_ready, bf16* act_bf16) {
+                const Launch& L, bool q8_ready, bf16* act_bf16, const ExpertMat* W_up) {
   return moe_bank_gate_up(x, ldx, W, eidx, rows, top_k, I, K, situ_beta, situ_linear_beta, fuse_act, out, ld_out, sc, L,
-                          q8_ready, act_bf16, {});
+                          q8_ready, act_bf16, {}, W_up);
 }
 
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
