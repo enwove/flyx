@@ -36,6 +36,11 @@ struct PlanPoint {
   int strata_from = 0;       // AUTO's switch (the context or past it: every position exact)
 };
 
+// Pre-request reply length prior (tokens) before any request finishes: shared by load-time pass-width pricing
+// (pass_width.cpp) and per-request plan estimation (request_plans.cpp), replaced on the first completed request by the
+// online reply-length EWMA (dyn_.output_ewma) or an explicit max_tokens.
+inline constexpr int kReplyGuess = 512;
+
 // A request as expected at its boundary.
 struct RequestSpan {
   int reused = 0;   // positions already in the session's state

@@ -1046,11 +1046,11 @@ std::shared_lock<std::shared_mutex> ExpertAddressSpace::reading() {
   return lock;
 }
 
-// Before any request has ended the prompt-end ranking takes the prompt's routes at this weight (fit_mixture's lambda):
-// the likelihood maximum over the decode of the D1 prompts (a source-code document and a review question: 3.8K, 32K and
-// 131K tokens, 128 tokens decoded) on Inkling-2-Mini NVFP4 and Q2_K_XL, 0.367 pooled; each request's own fit was 0.33
-// to 0.41, at every length alike, and the hit rate it gives is flat from 0.35 to 0.5 (docs/design/weight-offload.md).
-constexpr double kUnfittedPromptWeight = 0.37;
+// Before any request has ended, the prompt-end ranking starts from a neutral equal-weight mixture of the prompt's
+// routes and the prior (lambda = 0.5, docs/design/weight-offload.md).  As soon as the first request completes,
+// fit_prompt_mixture replaces this prior with the maximum-likelihood lambda for that prompt length (persisted per
+// session and per machine).
+constexpr double kUnfittedPromptWeight = 0.5;
 
 void ExpertAddressSpace::rank_by_prompt(cudaStream_t stream) {
   double rows = 0;

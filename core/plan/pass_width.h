@@ -16,10 +16,8 @@
 
 namespace flyx::plan {
 
-constexpr int kReplyGuess = 512;  // a reply's tokens before any was seen (request_plans.cpp's kOutputGuess)
-
 // The requests a load prices its prefill passes on: a turn as the request plans expect one before any was seen, a
-// reply of kReplyGuess tokens after a prompt computed fresh, ending at each of the joint fit's three lengths
+// reply of kReplyGuess tokens (request_plan.h) after a prompt computed fresh, ending at each of the joint fit's three lengths
 // (joint_lengths: the start of a conversation, the middle and the end of the context), the fresh prompt the first's
 // (4,096 positions, the context where it is shorter, less the reply: 3,584 tokens) and the rest of the context before
 // it a prefix the cache holds.  Not a prompt filling the context: a long prompt is mostly a prefix the cache already

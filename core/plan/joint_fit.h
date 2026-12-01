@@ -61,10 +61,17 @@ struct JointCandidate {
   double mean_bytes = 0;
 };
 
-constexpr double kJointTie = 0.005;  // within half a percent of the least: the candidate with more experts
-constexpr double kJointGain = 0.10;  // fewer experts than the most that fit only for a tenth fewer bytes a round
+// Pre-request heuristics for the load-time link-byte model (docs/design/weight-offload.md, "The joint fit"):
+// - kJointMinContext: shortest reference conversation length (matches the 4K minimum session tier / AUTO's exact floor).
+// - kJointGain / kJointTie: dimensionless hysteresis and tie margins so noisy pre-request estimates do not give up
+//   resident experts for marginal predicted savings.
+// Once requests run, per-request plans (core/plan/request_plan.h) replace this static model with actual prompt/reply
+// spans and online-fitted round costs (fit_rounds, SwitchPolicy).
+inline constexpr int kJointMinContext = 4096;
+inline constexpr double kJointTie = 0.005;  // within 0.5% of least bytes: prefer the candidate with more experts
+inline constexpr double kJointGain = 0.10;  // lower experts below elastic max only for >= 10% fewer link bytes
 
-// The three lengths a round is priced at: the start of a conversation, the middle and the end of the context.
+// The three lengths a round is priced at: the start of a conversation (kJointMinContext), the middle and the end of the context.
 void joint_lengths(int ctx, int lengths[3]);
 
 // A round's link bytes at the three lengths with `experts` resident a layer and a session placed with

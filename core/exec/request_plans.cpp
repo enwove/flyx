@@ -30,7 +30,6 @@ namespace {
 // Hand-picked (docs/design/weight-offload.md, "Per-request plans"): no measurement gives them.
 constexpr size_t kRecentRequests = 8;   // the requests a boundary expects the next ones from
 constexpr size_t kPlanChanges = 32;     // the changes kept for the telemetry
-constexpr double kOutputGuess = 512;    // a reply's tokens before any was seen (the EWMA's start)
 constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of its figures
 constexpr size_t kRefusedMoves = 8;     // the undone or refused moves remembered (plan_refused)
 constexpr size_t kRecentMoves = 8;      // the moves' measurements a move's price follows (their lower median)
@@ -211,7 +210,7 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
     link = dyn_.link;
     recent = dyn_.recent;
     experts = dyn_.experts;
-    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : kOutputGuess;
+    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : double(plan::kReplyGuess);
     span.reused = std::clamp(q.reused, 0, q.prompt);
     span.begin = q.prompt;
     span.end = q.expected_length > 0 ? q.expected_length : q.prompt + int(output);
@@ -352,7 +351,7 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     std::lock_guard<std::mutex> lock(plan_mu_);
     link = dyn_.link;
     past.assign(dyn_.recent.begin(), dyn_.recent.end());
-    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : kOutputGuess;
+    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : double(plan::kReplyGuess);
     span.reused = reused;
     span.begin = q.prompt;
     span.end = std::min(q.expected_length > 0 ? q.expected_length : q.prompt + int(output), current.layout.max_ctx);
