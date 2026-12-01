@@ -61,6 +61,9 @@ share a task, so the grouping of a pass changes no bit.  Three modes:
   was measured slower than this on both cards and is not kept.
 - `2`: NVFP4 inputs on sm_120a's FP4 tensor cores where they run (below), else as `1`.  `2` is the default (since
   2026-11-30, the owner's choice): on sm_120a GPUs (RTX 50 series, RTX PRO Blackwell) the FP4 inputs, elsewhere `1`.
+  It applies to every 3D NVFP4 expert tensor, so GGML files that keep some experts in NVFP4 change tokens under it too:
+  unsloth's UD-Q2_K_XL and UD-IQ3_XXS of Inkling-2-Mini hold `ffn_down_exps` in NVFP4 in 20 layers, and their
+  output differs from `moe_nvfp4=1`'s (the owner kept the default for them, 2026-12-01).
 Rounds keep the 16-row kernel however many rows they have (`Launch::round_rows`), and so do passes of 16 rows or
 fewer (a call of a pass's pairs as rows names its pass in `Launch::pass_rows`), so rule 4 holds in every mode.
 
