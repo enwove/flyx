@@ -1034,14 +1034,23 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                    a.index_q_norm.offset};
     float* keys = s->index_keys.at(a.index_state);
     // A prompt pass's rows that see no more groups than the layer keeps attend to every position before them: the
-    // causal attention a layer without an indexer runs (its tensor-core prefill), their index keys written for the
-    // rows after them.  A round's rows (positions the device keeps) take the QSA kernels whatever they see.
+    // causal attention a layer without an indexer runs in a pass of R rows, their index keys written for the rows
+    // after them.  The kernel is the pass's, never by how many of its rows are such (numerics.md: K): a pass of more
+    // than a round's rows takes the tensor cores where attention() would give it them, else attention() as for R; a
+    // pass of a round's rows or fewer computes as a round, its rows all QSA as a round's (the device keeps their
+    // positions), whatever they see.
     const int keep = a.budget / a.group;
-    const int dense = ps.round || tree ? 0 : std::clamp((keep + 1) * a.group - 1 - s->position, 0, R);
+    const bool wide = !ps.round && !tree && R > FLYX_MAX_ROWS;
+    const int dense = wide ? std::clamp((keep + 1) * a.group - 1 - s->position, 0, R) : 0;
     if (dense > 0) {
       index_keys(ix, rv.b.index_proj, keys, dense, s->P, st);
-      attention(rv.b.qbuf, kb.ref(), nh, nkv, hd, dense, true, 0, 1.f / std::sqrt(float(hd)), s->P,
-                a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, nh * hd, rv.b.part, kPrefillSplits, L);
+      const float scale = 1.f / std::sqrt(float(hd));
+      const float* gate = a.gate ? rv.b.proj + nh * hd : nullptr;
+      const bool tensor_cores = !L.round_rows && opts(L).attention != kAttnSplit;
+      if (!tensor_cores || !attention_flash(rv.b.qbuf, kb.ref(), nh, nkv, hd, dense, scale, s->P, gate, rv.ld_proj,
+                                            rv.b.act, nh * hd, L))
+        attention_split(rv.b.qbuf, kb.ref(), nh, nkv, hd, dense, true, 0, scale, s->P, gate, rv.ld_proj, rv.b.act,
+                        nh * hd, rv.b.part, kPrefillSplits, L);
     }
     if (dense < R) {
       const DevParams* P = s->P;

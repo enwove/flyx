@@ -107,13 +107,15 @@ __device__ float group_score(const SparseIndex& ix, const float* q, const float 
 }
 
 constexpr int kScoreWarps = 8;
+constexpr size_t kScoreShared = 48 << 10;  // without opting in to more
 
 // A warp a group: the scores of rows [first, first + rows) of every group they see, the rows' rotated queries in
 // shared memory.  A group none of a round's rows wrote (every group outside a tree) has one key for all rows: it is
 // made once and scored with each of them.
 template <int E>
-__global__ void score_groups(SparseIndex ix, const float* proj, const float* keys, int first, int rows, float* scores,
-                             int stride, const DevParams* p, const TreeRows* tree) {
+__global__ void __launch_bounds__(kScoreWarps * 32)
+    score_groups(SparseIndex ix, const float* proj, const float* keys, int first, int rows, float* scores, int stride,
+                 const DevParams* p, const TreeRows* tree) {
   extern __shared__ float sh[];
   const int width = ix.heads * ix.dim, base = p->position;
   int seen = 0;  // the most groups a row of these scores (none where it sees no more than it keeps)
@@ -231,9 +233,9 @@ constexpr int kAttendWarps = 16, kAttendBatch = 4;
 // block then adds up in warp order: a row's output depends on its own positions alone.  A lane holds HD / 32
 // adjacent values of the head.
 template <int HD>
-__global__ void selected_attention(SparseIndex ix, const int* selected, const float* q, KvRef kv, int nh, int nkv,
-                                   const float* gate, int ld, float* out, int first, const DevParams* p,
-                                   const TreeRows* tree) {
+__global__ void __launch_bounds__(kAttendWarps * 32)
+    selected_attention(SparseIndex ix, const int* selected, const float* q, KvRef kv, int nh, int nkv,
+                       const float* gate, int ld, float* out, int first, const DevParams* p, const TreeRows* tree) {
   constexpr int E = HD / 32;
   __shared__ float partial[kAttendWarps][HD];
   __shared__ float maxima[kAttendWarps], denoms[kAttendWarps];
@@ -306,6 +308,11 @@ __global__ void move_index(float* keys, int width, const DevParams* p, const Tre
   for (int i = 0; i <= tree->n_taken; ++i) keys[size_t(i) * width] = keys[size_t(tree->taken[i]) * width];
 }
 }  // namespace
+
+bool index_fits(int heads, int dim) {
+  return heads > 0 && dim > 0 && dim <= 256 &&
+         (size_t(kIndexTile) * heads + kScoreWarps) * size_t(dim) * sizeof(float) <= kScoreShared;
+}
 
 void indexed_attention(SparseIndex ix, float* proj, float* keys, float* scores, int stride, int* selected,
                        const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate, int ld, float* out,

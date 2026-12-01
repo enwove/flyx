@@ -1040,7 +1040,9 @@ void ple_convolve(flyx_ple_block b, PleWindow w, const float* weights, const flo
 void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* tree, cudaStream_t st);
 
 constexpr int kIndexTile = 8;
-constexpr int kMaxIndexDim = 256;  // an indexer head's dims (indexed_attention.cu: 8 values a lane of a warp)
+// Whether indexed_attention's kernels take an indexer of `heads` heads of `dim` dims (a key in a warp, 8 values a
+// lane: dims at most 256; a tile's queries in 48 KB of shared memory).
+bool index_fits(int heads, int dim);
 struct SparseIndex {
   int dim, heads, group, keep, rot;
   double theta;

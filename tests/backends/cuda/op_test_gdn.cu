@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Kernel tests: gated delta nets: the round kernel, the chunked prefill recurrence, the grouped conv.
 #include "tests/backends/cuda/op_test.cuh"
+#include "ops/attention/ref.h"
 #include "ops/ple/ref.h"
 #include "ops/qsa/ref.h"
 
@@ -60,19 +61,25 @@ void test_sparse_index() {
       }
 }
 
-// Qwen4's widths (indexer heads 4 x 128, attention heads of 256 over 2 K/V heads, groups of 4) at 20000 positions:
-// 5000 groups, 16 kept.  Ten groups' keys point along the queries and three nearly so (scores above zero), the rest
-// against them (ReLU: exactly zero), so the kept set is the thirteen and the three earliest of the zeros, tied: the
-// groups each row keeps (in order) and its outputs against float64.  Binary16 or FP8 K/V.
-void test_sparse_index_wide(bool fp8) {
-  constexpr int R = 3, D = 128, G = 4, Q = 4, keep = 16, nh = 4, nkv = 2, hd = 256, base = 20000;
-  constexpr int positions = base + R, groups = positions / G;
-  seed("sparse index wide", fp8);
-  const Vec query = randv(Q * D);
+// Qwen4's widths (indexer heads 4 x 128, attention heads of 256 over 2 K/V heads, groups of 4), 16 groups kept, at
+// 20000 positions (5000 groups), or, rotary, with the indexer's rotary at Qwen4's (64 of the 128 dims, interleaved
+// sections [11, 11, 10]) at 40000 (10000 groups: more than the scoring grid's warps, which take groups in turn).  Ten
+// groups' keys point along the queries and three nearly so (scores above zero), the rest against them (ReLU: exactly
+// zero), where the dims the rotary leaves are concerned (the rotary's carry small values), so the kept set is the
+// thirteen and the three earliest of the zeros, tied: the groups each row keeps (in order), its scores and its outputs
+// against float64.  Binary16 or FP8 K/V.
+void test_sparse_index_wide(bool fp8, bool rotary) {
+  constexpr int R = 3, D = 128, G = 4, Q = 4, keep = 16, nh = 4, nkv = 2, hd = 256;
+  const int base = rotary ? 40000 : 20000, positions = base + R, groups = positions / G;
+  const int rot = rotary ? 64 : 0, sec[3] = {11, 11, 10};
+  const double theta = 10000000.0;
+  seed("sparse index wide", fp8, rotary);
+  Vec query = randv(Q * D);
+  for (double& x : query) x = double(float(x));  // as the kernel reads it
   Vec nq(Q * D), toward(D, 0.0), weights(D, 1.0);
   for (int h = 0; h < Q; ++h) ops::rmsnorm(&query[h * D], weights.data(), D, 1e-6, 0, nq.data() + h * D);
   for (int h = 0; h < Q; ++h)
-    for (int d = 0; d < D; ++d) toward[d] += nq[h * D + d];
+    for (int d = rot; d < D; ++d) toward[d] += nq[h * D + d];
   const std::vector<int> high = {3, 777, 1234, 2500, 2501, 3999, 4000, 4500, 4998, 4999}, near = {10, 2222, 4444};
   std::vector<Vec> raw(groups);
   for (int g = 0; g < groups; ++g) {
@@ -85,9 +92,11 @@ void test_sparse_index_wide(bool fp8) {
     }
   }
   Vec keys(size_t(base) * (D + 3), 0.0), packed(size_t(R) * (Q + 1) * D);
+  const Vec small = randv(size_t(base) * rot, 0.05);  // the rotary's dims: a little of everything
   for (int t = 0; t < base; ++t) {
-    for (int d = 0; d < D; ++d) keys[size_t(t) * (D + 3) + d] = float(raw[t / G][d]);
-    for (int a = 0; a < 3; ++a) keys[size_t(t) * (D + 3) + D + a] = 0;  // coordinates (no rotary here)
+    for (int d = 0; d < D; ++d)
+      keys[size_t(t) * (D + 3) + d] = float(d < rot ? small[size_t(t) * rot + d] : raw[t / G][d]);
+    for (int a = 0; a < 3; ++a) keys[size_t(t) * (D + 3) + D + a] = 0;
   }
   for (int r = 0; r < R; ++r) {
     for (int i = 0; i < Q * D; ++i) packed[size_t(r) * (Q + 1) * D + i] = query[i];
@@ -118,27 +127,41 @@ void test_sparse_index_wide(bool fp8) {
     kv.k = up_f16(kvals);
     kv.v = up_f16(vvals);
   }
+  // Keys hold their coordinates as float bits (write_index's layout): every axis the position, as text's.
+  std::vector<float> key_floats = as_f32(keys);
+  for (int t = 0; t < base; ++t)
+    for (int a = 0; a < 3; ++a) std::memcpy(&key_floats[size_t(t) * (D + 3) + D + a], &t, sizeof(float));
   auto* ones = up(Vec(D, 1));
-  SparseIndex ix{D, Q, G, keep, 0, 10000.0, {}, ones, ones, 1e-6f, 0.f};
+  MRoPE mrope{};
+  if (rotary) mrope = MRoPE{{sec[0], sec[1], sec[2]}, 1, nullptr};
+  SparseIndex ix{D, Q, G, keep, rot, theta, mrope, ones, ones, 1e-6f, 0.f};
   float *out = dev<float>(R * nh * hd), *key_rows = dev<float>(size_t(positions) * (D + 3));
-  CK(cudaMemcpy(key_rows, as_f32(keys).data(), keys.size() * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(key_rows, key_floats.data(), key_floats.size() * 4, cudaMemcpyHostToDevice));
   int* selected = dev<int>(kIndexTile * keep);
-  indexed_attention(ix, up(packed), key_rows, dev<float>(size_t(kIndexTile) * (groups + 1)), groups + 1, selected,
-                    up(q), kv, nh, nkv, hd, up(gate), nh * hd, out, R, params(base), nullptr, 0);
+  float* scores = dev<float>(size_t(kIndexTile) * (groups + 1));
+  indexed_attention(ix, up(packed), key_rows, scores, groups + 1, selected, up(q), kv, nh, nkv, hd, up(gate), nh * hd,
+                    out, R, params(base), nullptr, 0);
   const auto got_groups = down_i(selected, R * keep);
-  Vec expected(R * nh * hd, 0.0);
+  const auto got_scores = down(scores, size_t(R) * (groups + 1));
+  Vec expected(R * nh * hd, 0.0), want_scores, kernel_scores;
   bool same_groups = true;
   for (int r = 0; r < R; ++r) {
-    const int visible = base + r + 1, seen = visible / G;
-    Vec scores(seen), pooled(D);
+    const int visible = base + r + 1, seen = visible / G, pos_r = base + r;
+    Vec rq(Q * D), pooled(D), scores_r(seen);
+    for (int h = 0; h < Q; ++h)
+      ops::prep_head_3d(&query[h * D], weights.data(), D, 1e-6, 0, pos_r, pos_r, pos_r, theta, rot, sec, true,
+                        rq.data() + h * D);
     for (int g = 0; g < seen; ++g) {
       std::fill(pooled.begin(), pooled.end(), 0.0);
       for (int j = 0; j < G; ++j)
-        for (int d = 0; d < D; ++d) pooled[d] += keys[size_t(g * G + j) * (D + 3) + d] / G;
-      ops::rmsnorm(pooled.data(), weights.data(), D, 1e-6, 0, pooled.data());
-      scores[g] = ops::qsa_score(nq.data(), pooled.data(), Q, D);
+        for (int d = 0; d < D; ++d) pooled[d] += double(key_floats[size_t(g * G + j) * (D + 3) + d]) / G;
+      ops::prep_head_3d(pooled.data(), weights.data(), D, 1e-6, 0, g * G, g * G, g * G, theta, rot, sec, true,
+                        pooled.data());
+      scores_r[g] = ops::qsa_score(rq.data(), pooled.data(), Q, D);
+      want_scores.push_back(scores_r[g]);
+      kernel_scores.push_back(got_scores[size_t(r) * (groups + 1) + g]);
     }
-    const auto pos = ops::qsa_positions(scores, visible, G, keep * G);
+    const auto pos = ops::qsa_positions(scores_r, visible, G, keep * G);
     for (int i = 0; i < keep; ++i) same_groups = same_groups && got_groups[r * keep + i] == pos[size_t(i) * G] / G;
     for (int h = 0; h < nh; ++h) {
       const int c = h / (nh / nkv);
@@ -160,11 +183,13 @@ void test_sparse_index_wide(bool fp8) {
       }
     }
   }
-  std::printf("  %-4s sparse index, 5000 groups: the groups kept, ties to the earliest (%s)\n",
-              same_groups ? "ok" : "FAIL", fp8 ? "FP8" : "binary16");
+  const std::string what =
+      std::string(rotary ? "rotary, 10000 groups, " : "5000 groups, ") + (fp8 ? "FP8" : "binary16");
+  std::printf("  %-4s sparse index, %s: the groups kept, ties to the earliest\n", same_groups ? "ok" : "FAIL",
+              what.c_str());
   if (!same_groups) ++g_fail;
-  expect(std::string("sparse selected attention, Qwen4 widths, ") + (fp8 ? "FP8" : "binary16"),
-         down(out, R * nh * hd), expected, 2e-6);
+  expect("sparse index scores, " + what, kernel_scores, want_scores, 1e-5);
+  expect("sparse selected attention, " + what, down(out, R * nh * hd), expected, 2e-6);
 }
 
 void test_ple() {
