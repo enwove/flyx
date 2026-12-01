@@ -1193,12 +1193,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   }
   // cost_fit=on|off (a backend option, as joint_fit): where the opened load's cold experts run on the CPU path, whose
   // resident count no request boundary moves, the load takes the split and prompt pass rows a request of its context
-  // runs fastest on, a short request's speed kept (core/plan/load_fit.h); one reopen at that split.  off (the default):
-  // the elastic fit's.
-  bool cost_fit_on = false;
+  // runs fastest on, a short request's speed kept (core/plan/load_fit.h); one reopen at that split (the default).
+  // off: the elastic fit's.
+  bool cost_fit_on = true;
   if (const auto mode = interfaces::backend_opt_get(clean_backend_opts, "cost_fit"); !mode.empty()) {
-    if (mode == "on") cost_fit_on = true;
-    else if (mode != "off") return *err = "invalid cost_fit: " + mode + " (on or off)", false;
+    if (mode == "off") cost_fit_on = false;
+    else if (mode != "on") return *err = "invalid cost_fit: " + mode + " (on or off)", false;
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "cost_fit");
   }
   // cost_fit_long=W (0 to 1): the cost fit's prior, the long request's weight against a chat's (plan::LoadFitGuard).
@@ -1215,12 +1215,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // where its session's exact K/V stops fitting the GPU (or earlier, where the load's measured attention reads the copy
   // faster), priced with it (exact attention below it, the copy past it: measure_attention), pinned (strata_from) for
   // the reopened load.  A drafter's load takes the switch plain decoding's would (the target alone, fitted first: one
-  // switch, the same tokens).  off (the default): the switch the experts-first estimate freezes, as without the cost
-  // fit (today's tokens).
-  bool cost_switch_on = false;
+  // switch, the same tokens).  On by default; off: the switch the experts-first estimate freezes, as without the
+  // cost fit.
+  bool cost_switch_on = true;
   if (const auto mode = interfaces::backend_opt_get(clean_backend_opts, "cost_switch"); !mode.empty()) {
-    if (mode == "on") cost_switch_on = true;
-    else if (mode != "off") return *err = "invalid cost_switch: " + mode + " (on or off)", false;
+    if (mode == "off") cost_switch_on = false;
+    else if (mode != "on") return *err = "invalid cost_switch: " + mode + " (on or off)", false;
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "cost_switch");
   }
   // plan_switch=auto|on|off (a backend option, as joint_fit): per-request plans (core/exec/request_plans.cpp).  auto
