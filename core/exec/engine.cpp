@@ -895,6 +895,14 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
     const uint64_t copy_round = plan::copy_position_bytes(model_->desc(), bits) * uint64_t(budget_.layout.max_ctx);
     return plan::speed_frees_copies(api_, bm_, *tiers, budget_, mi.speed, copy_round);
   };
+  if (!plans_.prefill) {
+    if (!lower_and_time(err)) {
+      budget_.oom = plans_.oom;
+      return false;
+    }
+    const uint64_t f = current_floor();
+    if (f > tiers->min_vram_reserve) device_.reserve_floor = tiers->min_vram_reserve = f;
+  }
   for (;;) {
     for (;;) {
       tiers->strata_from = FLYX_STRATA_INHERIT;  // placed with the open's switch; frozen once it is placed
@@ -2785,6 +2793,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       flyx_load_estimate est{};
       const int had = opt_.max_ctx;
       const int had_experts = resident_experts;
+      const int had_layers = resident_layers;
       // Where the cache keeps this configuration's session room (a dense load), what the session took past the
       // estimate on this open is what the next load's fit counts from the start, so it opens once at the split this
       // trade reaches (the synthetic Qwen4 27B Q4_K at the default 8,192 tokens: 47 layers, the context cut to 7,168
@@ -2811,33 +2820,66 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 ? " (a session takes " + gb(room_kept) + " more GPU memory than the load's estimate, measured on this "
                   "open: kept for the next load of this configuration)"
                 : std::string();
-        // Where mapped experts are already active (had_experts > 0), reclaim the needed VRAM in place via
-        // set_expert_residency and re-run plan_memory instead of tearing down and reopening the model.
+        // Where mapped experts are already active (had_experts > 0) and fit_weights did not also lower dense layers,
+        // reclaim the needed VRAM in place via set_expert_residency and re-run plan_memory instead of tearing down and
+        // reopening the model.
         bool in_place = false;
         flyx_memory_info held{};
-        if (fit_experts && had_experts > 0 && resident_experts < had_experts && api_->set_expert_residency &&
-            !est.cpu_experts && api_->memory && api_->memory(bm_, &held) == 0) {
+        if (fit_experts && had_experts > 0 && resident_experts < had_experts && resident_layers == had_layers &&
+            api_->set_expert_residency && !est.cpu_experts && api_->memory && api_->memory(bm_, &held) == 0) {
           const uint64_t before = held.weights;
+          const auto ram_start = os::system_memory();
+          const uint64_t hroom_start =
+              plan::ResidencyFitter::host_room(ram_start.total, ram_start.available, opt_.host_reserved,
+                                               opt_.ram_reserve);
+          auto host_allows_step = [&](int from_exp, int next_exp) {
+            if (next_exp >= resident_experts) return true;  // fit_weights() already checked host_room for resident_experts
+            auto oo_from = estimate_options();
+            oo_from.gpu_experts_plus_one = flyx_encode_cap(from_exp);
+            auto oo_next = estimate_options();
+            oo_next.gpu_experts_plus_one = flyx_encode_cap(next_exp);
+            flyx_load_estimate e_from{}, e_next{};
+            if (api_->estimate_load(&model_->desc(), &oo_from, attempt_free, attempt_total, &e_from) != 0 ||
+                api_->estimate_load(&model_->desc(), &oo_next, attempt_free, attempt_total, &e_next) != 0)
+              return true;
+            const uint64_t off_from = e_from.offload_pinned_bytes + e_from.offload_pageable_bytes;
+            const uint64_t off_next = e_next.offload_pinned_bytes + e_next.offload_pageable_bytes;
+            const uint64_t added_step = off_next > off_from ? off_next - off_from : 0;
+            const uint64_t sess_host = std::max(session_host_least, budget_.session_host_bytes);
+            const auto ram_now = os::system_memory();
+            const uint64_t hroom_now =
+                plan::ResidencyFitter::host_room(ram_now.total, ram_now.available, opt_.host_reserved,
+                                                 opt_.ram_reserve);
+            const bool total_ok =
+                hroom_start == UINT64_MAX || (off_next <= hroom_start && sess_host <= hroom_start - off_next);
+            const bool step_ok =
+                hroom_now == UINT64_MAX || (added_step <= hroom_now && sess_host <= hroom_now - added_step);
+            return total_ok && step_ok;
+          };
           uint64_t moved = 0;
           const double t0 = os::now_ms();
           int to = had_experts;
           int next = resident_experts;
+          bool last_plan_ok = false;
           while (to > 0) {
+            if (!host_allows_step(to, next)) break;
             flyx_residency_cost cost{};
             if (api_->set_expert_residency(bm_, next, &cost) != 0 || api_->memory(bm_, &held) != 0) break;
             to = next;
             moved += cost.bytes;
             std::string why;
             opt_.max_ctx = initial_max_ctx;
-            if (plan_memory(&attempt_tiers, session_limit, &asked_ctx, &why)) {
-              if (opt_.max_ctx >= target_ctx || budget_.ctx_limit != plan::CtxLimit::kGpu ||
-                  budget_.ctx_need_more == 0) {
-                in_place = true;
-                break;
-              }
+            last_plan_ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &why);
+            if (last_plan_ok && (opt_.max_ctx >= target_ctx || budget_.ctx_limit != plan::CtxLimit::kGpu ||
+                                 budget_.ctx_need_more == 0)) {
+              in_place = true;
+              break;
             }
             next = to - 1;
           }
+          // Keep valid in-place progress when further stepping stopped (e.g., hit to == 0, host RAM limit, or
+          // set_expert_residency refusal) rather than tearing down to reopen at the disproven resident_experts split.
+          if (!in_place && last_plan_ok && opt_.max_ctx >= had && plans_.prefill) in_place = true;
           if (in_place) {
             resident_experts = to;
             const auto n = std::to_string(to);

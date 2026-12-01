@@ -180,6 +180,10 @@ bool g_gpu_only_kv = false;
 // Per-token non-KV metadata (like CUDA's 4 B/token s->oracle) and conservative pre-open session overestimate.
 uint64_t g_est_oracle_per_tok = 0;
 uint64_t g_est_session_more = 0;
+// Separate per-layer weight size when both g_expert_caps and g_layer_caps are active (hybrid MoE+dense).
+uint64_t g_layer_bytes = 0;
+// Number of prefill hook_lower calls to fail with OOM immediately after hook_trim releases speed memory.
+int g_lower_oom_after_trim = 0;
 double g_link_rate_bytes_per_ms = 0;
 int g_link_rate_rc = 0;
 int g_link_rate_calls = 0;
@@ -238,7 +242,21 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   }
   if (has_mtp) draft_b += g_mtp_bytes;
   out->weights_bytes = g_target_bytes + draft_b;
-  if (g_expert_caps || g_layer_caps) {
+  if (g_expert_caps && g_layer_caps && g_layer_bytes > 0) {
+    const int kept_e =
+        opts->gpu_experts_plus_one ? std::min(int(opts->gpu_experts_plus_one - 1), g_model_experts) : g_model_experts;
+    const int kept_l = opts->gpu_layers_plus_one ? std::min(int(opts->gpu_layers_plus_one - 1), 8) : 8;
+    out->experts_per_layer = g_model_experts;
+    out->dense_layers = 8;
+    const uint64_t total_exp = uint64_t(g_model_experts) * g_expert_bytes;
+    const uint64_t kept_exp = uint64_t(kept_e) * g_expert_bytes;
+    const uint64_t total_lay = 8ull * g_layer_bytes;
+    const uint64_t kept_lay = uint64_t(kept_l) * g_layer_bytes;
+    out->weights_bytes = g_target_bytes + draft_b + kept_exp + kept_lay;
+    out->offload_pageable_bytes = (total_exp - kept_exp) + (total_lay - kept_lay);
+    if (g_mapped_experts) out->offload_pinned_bytes = total_exp - kept_exp;
+    out->cpu_experts = g_cpu_experts && kept_e < g_model_experts;
+  } else if (g_expert_caps || g_layer_caps) {
     const uint32_t requested = g_expert_caps ? opts->gpu_experts_plus_one : opts->gpu_layers_plus_one;
     const int kept = requested ? std::min(int(requested - 1), g_model_experts) : g_model_experts;
     out->experts_per_layer = g_expert_caps ? g_model_experts : 0;
@@ -386,6 +404,11 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
       return FLYX_ERR_OOM;
     }
     g_ws_rows = int(p->max_rows);
+  }
+  if (p->phase == FLYX_PHASE_PREFILL && g_lower_oom_after_trim > 0 && g_speed_bytes > 0 && g_open_speed == 0) {
+    --g_lower_oom_after_trim;
+    g_err = "prefill re-lower after trim refused";
+    return FLYX_ERR_OOM;
   }
   if (g_refusal == Refusal::lower && g_open_calls == 1) {
     g_err = "prefill allocation refused";
@@ -717,6 +740,8 @@ void reset_hooks() {
   g_gpu_only_kv = false;
   g_est_oracle_per_tok = 0;
   g_est_session_more = 0;
+  g_layer_bytes = 0;
+  g_lower_oom_after_trim = 0;
   g_link_rate_bytes_per_ms = 0;
   g_link_rate_rc = 0;
   g_link_rate_calls = 0;
@@ -2530,6 +2555,129 @@ void test_qsa_fit(const std::string& model, flyx_backend_api& delegated) {
     check(!loaded && g_open_calls == 0 && err.find("Not enough host memory") != std::string::npos,
           "pre-open fast-fail blocked by host RAM reports host memory instead of VRAM (opens " +
               std::to_string(g_open_calls) + "): " + err);
+  }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_reclaim_invariants(const std::string& model, flyx_backend_api& delegated) {
+  const auto device = [](uint64_t per_row, uint64_t session, uint64_t over) {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = true;
+    g_target_bytes = 4ull << 30;
+    g_expert_bytes = 256ull << 20;
+    g_ws_per_row = per_row;
+    g_session_bytes = session;
+    g_total_vram = 16ull << 30;
+    g_free_vram =
+        g_target_bytes + 8 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + over;
+  };
+  const auto options = [] {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.ctx_given = true;
+    eo.kv_ram = 0;
+    eo.speculative = false;
+    eo.drafter = "none";
+    return eo;
+  };
+  std::string err;
+
+  // [B2] Hybrid MoE+dense model where context_trades lowers BOTH resident_experts and resident_layers (2D fit): must
+  // NOT use in-place expert-only reclaim (which would leave bm_ holding all dense layers), must reopen with streamed
+  // layers to reach 4096 tokens.
+  {
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    device(16ull << 10, 0, 0);
+    g_expert_caps = g_mapped_experts = g_layer_caps = g_est_runtime = g_gpu_only_kv = true;
+    g_target_bytes = 64ull << 20;
+    g_expert_bytes = 20ull << 20;  // 8 experts = 160 MiB (6 kept = 120 MiB remaining)
+    g_layer_bytes = 12ull << 20;   // 8 dense layers = 96 MiB (whole = 320 MiB)
+    g_seq_fixed_bytes = 4ull << 20;
+    g_seq_per_ctx_bytes = 56ull << 10;  // 1024 = 60 MiB, 4096 = 228 MiB
+    g_est_session_less = 172ull << 20;  // pre-open picks 6 experts, 8 layers (280 MiB); open fits 1024, needs +164 MiB
+    g_free_vram = (348ull << 20) + reserve;
+    delegated.set_expert_residency = hook_set_residency;
+    EngineOptions eo = options();
+    eo.ctx_given = true;
+    eo.ctx_max = true;
+    eo.kv_ram = int64_t(1ull << 30);
+    eo.plan_switch = "off";
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    delegated.set_expert_residency = nullptr;
+    check(loaded && g_open_calls == 2 && g_residency_calls == 0 && g_used_layers > 0 && e.options().max_ctx == 4096,
+          "hybrid MoE+dense context_trades lowering experts and layers skips in-place reclaim and reopens (opens " +
+              std::to_string(g_open_calls) + ", moves " + std::to_string(g_residency_calls) + ", layers_cap " +
+              std::to_string(g_used_layers) + ", ctx " + std::to_string(e.options().max_ctx) + "): " + err);
+  }
+  // [B3] + [I2] In-place context_trades reclaim must stop before breaching --ram-reserve on next = to - 1, and must
+  // keep the improved in-place state (5 experts, 3072 ctx) in 1 open instead of reopening at the disproven split.
+  {
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    device(16ull << 10, 0, 0);
+    g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
+    g_target_bytes = 128ull << 20;
+    g_expert_bytes = 32ull << 20;       // 8 experts = 256 MiB (+ 256 MiB pinned -> 64 MiB host per offloaded expert)
+    g_seq_fixed_bytes = 4ull << 20;
+    g_seq_per_ctx_bytes = 16ull << 10;  // 2048 = 36 MiB, 3072 = 52 MiB, 4096 = 68 MiB
+    g_est_session_less = 44ull << 20;   // pre-open picks 6 experts (320 MiB); open fits 2048, needs +30 MiB (1 expert)
+    g_extra_fn = [](int kept, bool, bool) -> uint64_t { return kept >= 6 ? 0 : (18ull << 20); };  // 5 experts fits 3072
+    g_free_vram = (362ull << 20) + reserve;
+    delegated.set_expert_residency = hook_set_residency;
+    const auto ram = os::system_memory();
+    EngineOptions eo = options();
+    eo.ctx_given = true;
+    eo.ctx_max = true;
+    eo.kv_ram = int64_t(1ull << 30);
+    eo.plan_switch = "off";
+    // Allow up to 200 MiB of offloaded weights (5 experts = 192 MiB ok, 4 experts = 256 MiB breaches --ram-reserve).
+    eo.ram_reserve = ram.available > (200ull << 20) ? ram.available - (200ull << 20) : ram.available;
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    delegated.set_expert_residency = nullptr;
+    check(loaded && g_open_calls == 1 && g_residency_calls == 1 && int(g_used_experts) - 1 == 5 &&
+              e.options().max_ctx == 3072,
+          "in-place reclaim respects --ram-reserve and keeps improved state in 1 open (opens " +
+              std::to_string(g_open_calls) + ", moves " + std::to_string(g_residency_calls) + ", experts " +
+              std::to_string(int(g_used_experts) - 1) + ", ctx " + std::to_string(e.options().max_ctx) + "): " + err);
+  }
+  // [B4] When give_back() frees plans_.prefill and lower_and_time() fails in iteration 1 of in-place reclaim, the
+  // next iteration's plan_memory() must re-lower plans_.prefill before returning true so generation works.
+  {
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    device(16ull << 10, 0, 0);
+    g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
+    g_target_bytes = 128ull << 20;
+    g_expert_bytes = 32ull << 20;
+    g_speed_bytes = 24ull << 20;        // held on open #1 (30 > 24); released by give_back() at 5 experts (16 <= 24)
+    g_lower_oom_after_trim = 1;         // fail re-lower after trim at 5 experts; succeed on re-lower at 4 experts
+    g_seq_fixed_bytes = 4ull << 20;
+    g_seq_per_ctx_bytes = 16ull << 10;  // 2048 = 36 MiB, 3072 = 52 MiB, 4096 = 68 MiB
+    g_est_session_less = 20ull << 20;   // pre-open picks 6 experts (320 + 4 + 48 = 372 <= 386)
+    g_extra_fn = [](int kept, bool, bool) -> uint64_t { return kept >= 6 ? 0 : (18ull << 20); };
+    g_free_vram = (386ull << 20) + reserve;  // open #1: 386 - 320 - 24(speed) - 4(ws) = 38 MiB -> fits 2048
+    delegated.set_expert_residency = hook_set_residency;
+    EngineOptions eo = options();
+    eo.ctx_given = true;
+    eo.ctx_max = true;
+    eo.kv_ram = int64_t(1ull << 30);
+    eo.plan_switch = "off";
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    delegated.set_expert_residency = nullptr;
+    const auto out = loaded ? tokens(e) : std::vector<int32_t>{};
+    check(loaded && g_open_calls == 1 && g_lower_oom_after_trim == 0 && e.options().max_ctx == 4096 && !out.empty(),
+          "in-place reclaim re-lowers plans_.prefill after give_back() + failed lower_and_time() (opens " +
+              std::to_string(g_open_calls) + ", remaining_oom " + std::to_string(g_lower_oom_after_trim) + ", ctx " +
+              std::to_string(e.options().max_ctx) + ", toks " + std::to_string(out.size()) + "): " + err);
   }
 }
 
@@ -5163,6 +5311,7 @@ int main(int argc, char** argv) {
                   " tokens, cap " + std::to_string(g_used_experts) + "): " + err);
     }
     test_qsa_fit(model, delegated);
+    test_reclaim_invariants(model, delegated);
   }
 
   return flyx::test::finish("elastic_load_test");
