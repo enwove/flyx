@@ -44,7 +44,14 @@ struct JointShape {
   // Of kv_bytes, the QSA layers' K/V and index keys: never read over the link a position at a time (the K/V a
   // layout puts in host memory comes to a device cache by selection: PlanPoint::qsa_round, the index keys stay).
   uint64_t qsa_bytes = 0;
+  // Before any measurement (the load's joint fit), the QSA caches' reads as if each row's `qsa_keep` groups of
+  // `qsa_group` positions were drawn at random from the context's: qsa_layers of them, qsa_group_bytes a group.
+  int qsa_layers = 0, qsa_keep = 0, qsa_group = 0;
+  double qsa_group_bytes = 0;
 };
+
+// That prior: a row's reads into the caches of a layout with `device_positions` on the device at context `ctx`.
+double qsa_prior_row_bytes(const JointShape& shape, int device_positions, int ctx);
 
 struct JointRequest {
   int ctx = 0;            // the session's context

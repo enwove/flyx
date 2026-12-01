@@ -1167,13 +1167,15 @@ int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
 
 namespace {
 
-// The groups a decode round's tile of one row fetches into a QSA layer's cache of `slots` groups, from the reuse
-// distances measured on the model's rounds: the cache holds about the groups selected in the last T tiles, T where
-// their count (n x the sum over t < T of P(distance > t), Denning's working set) reaches the slots, and a tile misses
-// n x P(distance > T) of its n groups.  Before any round was measured, as if a row's `keep` groups were drawn at
-// random from the context's `groups`.
+// The groups a row (a round's, or a prompt pass's) fetches into a QSA layer's cache of `slots` groups, from the
+// reuse distances measured on the model's tiles of that kind: the cache holds about the groups selected in the last
+// T tiles, T where their count (n x the sum over t < T of P(distance > t), Denning's working set) reaches the slots,
+// and a tile of n groups misses n x P(distance > T), shared by its rows.  Before any tile of the kind was measured, as
+// if each row's `keep` groups were drawn at random from the context's `groups`.
 double qsa_fetched(const flyx_bmodel::QsaReuse& r, int slots, int keep, int groups) {
-  if (r.n == 0 || r.tiles == 0) return keep * std::max(0.0, 1.0 - double(slots) / double(std::max(1, groups)));
+  if (r.n == 0 || r.tiles == 0 || r.rows == 0)
+    return keep * std::max(0.0, 1.0 - double(slots) / double(std::max(1, groups)));
+  const double per_row = double(r.tiles) / double(r.rows);  // a tile's misses, a row's share
   const double n = double(r.n) / double(r.tiles), total = double(r.n);
   auto survival = [&](double t) {  // P(distance > t): integer distances uniform within a bucket [2^b, 2^(b+1))
     double above = double(r.cold);
@@ -1189,27 +1191,30 @@ double qsa_fetched(const flyx_bmodel::QsaReuse& r, int slots, int keep, int grou
   while (t < end) {
     const double next = t < 16 ? t + 1 : t * 1.0905077326652577;  // 2^(1/8)
     const double s_next = survival(next), add = n * (s + s_next) / 2 * (next - t);
-    if (w + add >= slots) return n * (s + (s_next - s) * (slots - w) / add);
+    if (w + add >= slots) return per_row * n * (s + (s_next - s) * (slots - w) / add);
     w += add, t = next, s = s_next;
   }
-  return n * s;  // the cache outlasts every distance measured: the cold groups alone
+  return per_row * n * s;  // the cache outlasts every distance measured: the cold groups alone
 }
 
-// What a decode round of one row reads into the caches of the QSA layers in host memory (flyx_seq_size::qsa_round_bytes).
-uint64_t qsa_round_bytes(flyx_bmodel* m, const flyx_seq& s) {
-  flyx_bmodel::QsaReuse r;
+// What a row of a decode round, and of a prompt pass, reads into the caches of the QSA layers in host memory
+// (flyx_seq_size::qsa_round_bytes, qsa_prompt_bytes).
+void qsa_row_bytes(flyx_bmodel* m, const flyx_seq& s, uint64_t* round, uint64_t* prompt) {
+  flyx_bmodel::QsaReuse r, p;
   {
     std::lock_guard<std::mutex> lock(m->qsa_mu);
-    r = m->qsa_reuse;
+    r = m->qsa_reuse, p = m->qsa_prompt_reuse;
   }
-  double bytes = 0;
-  for (const KvBuf& b : s.kv) {
-    if (!b.qsa_host()) continue;
-    const QsaCache& c = b.qsa;
-    const double group = double(c.group) * (2.0 * c.row + (b.ks ? 2.0 * c.nkv * sizeof(float) : 0.0));
-    bytes += qsa_fetched(r, c.slots, c.keep, std::max(1, s.max_ctx / c.group)) * group;
+  double a = 0, b = 0;
+  for (const KvBuf& kb : s.kv) {
+    if (!kb.qsa_host()) continue;
+    const QsaCache& c = kb.qsa;
+    const double group = double(c.group) * (2.0 * c.row + (kb.ks ? 2.0 * c.nkv * sizeof(float) : 0.0));
+    const int groups = std::max(1, s.max_ctx / c.group);
+    a += qsa_fetched(r, c.slots, c.keep, groups) * group;
+    b += qsa_fetched(p, c.slots, c.keep, groups) * group;
   }
-  return uint64_t(bytes + 0.5);
+  *round = uint64_t(a + 0.5), *prompt = uint64_t(b + 0.5);
 }
 
 }  // namespace
@@ -1242,7 +1247,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
-  out->qsa_round_bytes = qsa_round_bytes(m, s);
+  qsa_row_bytes(m, s, &out->qsa_round_bytes, &out->qsa_prompt_bytes);
   if (gather_pool) *gather_pool = s.transient_pool_bytes;
   if (gather_lse) *gather_lse = s.strata.lse ? s.strata_lse_bytes : 0;
   return 0;

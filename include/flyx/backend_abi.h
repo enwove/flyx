@@ -1202,8 +1202,9 @@ typedef struct {
   uint64_t host_mapped;
   /* ABI 65: the bytes a decode round of one row is expected to read from host memory into the device's cache of
    * the QSA layers whose K/V the layout puts in host memory (the working set of the reuse distances the backend
-   * measured on this model's rounds; before any, as if groups were selected at random); 0: none there. */
-  uint64_t qsa_round_bytes;
+   * measured on this model's rounds; before any, as if groups were selected at random); 0: none there.
+   * qsa_prompt_bytes: the same for a row of a prompt pass (measured on prompt passes' tiles). */
+  uint64_t qsa_round_bytes, qsa_prompt_bytes;
 } flyx_seq_size;
 
 /* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a

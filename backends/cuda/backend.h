@@ -782,10 +782,10 @@ struct flyx_bmodel : ModelAllocations {
   // The QSA caches' reuse distances over every session's rounds (QsaCtl::reuse, collected at request boundaries and
   // when a session ends: qsa_collect), what seq_size prices a cache of a layout with (qsa_round_bytes).
   struct QsaReuse {
-    uint64_t hist[flyx::cuda::kQsaReuseBuckets] = {}, cold = 0, n = 0, tiles = 0;
+    uint64_t hist[flyx::cuda::kQsaReuseBuckets] = {}, cold = 0, n = 0, tiles = 0, rows = 0;
   };
   std::mutex qsa_mu;
-  QsaReuse qsa_reuse;
+  QsaReuse qsa_reuse, qsa_prompt_reuse;  // rounds' tiles (a row each), prompt passes' (rows: theirs)
   bool kv_fp8 = false;   // the target's K/V caches in e4m3 (open option)
   bool has_certified_head = false;       // an optional head copy survived bind and trim
   const flyx::cuda::BackendOptions opt;  // open()'s options; opt.kernels is what every launch for this model consults

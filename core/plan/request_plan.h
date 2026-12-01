@@ -35,6 +35,7 @@ struct PlanPoint {
   int hosted = 0;            // low-bit copies in host memory
   int strata_from = 0;       // AUTO's switch (the context or past it: every position exact)
   double qsa_round = 0;      // a round's reads into the QSA layers' device caches (flyx_seq_size::qsa_round_bytes)
+  double qsa_prompt = 0;     // a prompt row's (flyx_seq_size::qsa_prompt_bytes)
 };
 
 // A request as expected at its boundary.

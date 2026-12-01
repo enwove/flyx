@@ -224,6 +224,7 @@ __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach
   if (blockIdx.x == 0 && threadIdx.x == 0) {
     c.ctl->round = reach <= c.wide_rows;
     if (reach <= c.wide_rows) ++c.ctl->round_tiles;
+    else ++c.ctl->prompt_tiles, c.ctl->prompt_rows += gridDim.x;
   }
   if (c.trace && blockIdx.x == 0) {  // qsa_trace: the tile's first row
     int* t = c.trace + size_t((now - 1) % c.trace_cap) * (c.keep + 1);
@@ -238,7 +239,7 @@ __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach
   for (int k = threadIdx.x; k < c.keep; k += blockDim.x) {
     const int g = selected[size_t(blockIdx.x) * c.keep + k];
     if ((g + 1) * c.group <= c.sink || g * c.group >= ring_lo) continue;
-    if (const int before = c.last ? atomicExch(c.last + g, now) : now; round && before != now)  // once a tile
+    if (const int before = c.last ? atomicExch(c.last + g, now) : now; before != now)  // once a tile
       atomicAdd(reuse + (before ? min(31 - __clz(now - before), kQsaReuseBuckets - 1) : kQsaReuseBuckets), 1u);
     const int m = c.map[g];
     if (m >= 0) hits += atomicExch(c.stamp + (m - c.sink) / c.group, now) != now;  // a group once a tile
@@ -248,8 +249,10 @@ __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach
   if (threadIdx.x == 0 && hits) atomicAdd(&c.ctl->hits, (unsigned long long)hits);
   for (int b = threadIdx.x; b <= kQsaReuseBuckets; b += blockDim.x)
     if (reuse[b]) {
-      atomicAdd(b < kQsaReuseBuckets ? c.ctl->reuse + b : &c.ctl->reuse_cold, (unsigned long long)reuse[b]);
-      atomicAdd(&c.ctl->reuse_n, (unsigned long long)reuse[b]);
+      unsigned long long* to = round ? (b < kQsaReuseBuckets ? c.ctl->reuse + b : &c.ctl->reuse_cold)
+                                     : (b < kQsaReuseBuckets ? c.ctl->prompt_reuse + b : &c.ctl->prompt_cold);
+      atomicAdd(to, (unsigned long long)reuse[b]);
+      atomicAdd(round ? &c.ctl->reuse_n : &c.ctl->prompt_n, (unsigned long long)reuse[b]);
     }
 }
 

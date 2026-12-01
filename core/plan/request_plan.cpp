@@ -117,7 +117,8 @@ double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p
   // read the cache, never the copy.
   for (int at = from; at < to;) {
     const int end = std::min(to, at + c);
-    bytes += cold_bytes(shape, end - at, p.experts) + exact_host_bytes(shape, p, end, false);
+    bytes += cold_bytes(shape, end - at, p.experts) + exact_host_bytes(shape, p, end, false) +
+             double(std::max(0, end - std::max(at, p.device_positions))) * p.qsa_prompt;
     at = end;
   }
   return bytes;

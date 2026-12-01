@@ -363,6 +363,7 @@ class Engine {
     int copies = 0;       // the session's caches with a low-bit copy (flyx_seq_size::copies)
     int strata_from = 0;  // the first position its rounds read through the copy (flyx_seq_size::strata_from)
     double qsa_round = 0;  // a round's reads into its QSA caches (flyx_seq_size::qsa_round_bytes)
+    double qsa_prompt = 0;  // a prompt row's (flyx_seq_size::qsa_prompt_bytes)
   };
   // One change at a request's boundary: "layout" (expert residency and the session's placement), from and to, its
   // measured time and bytes (pages moved, the session's state out and back), the pages moved and why.
@@ -388,6 +389,7 @@ class Engine {
     int copies_gpu = 0, copies_host = 0;
     int device_positions = 0, strata_from = 0;
     double qsa_round = 0;      // a round's reads into its QSA caches (flyx_seq_size::qsa_round_bytes)
+    double qsa_prompt = 0;     // a prompt row's (flyx_seq_size::qsa_prompt_bytes)
     uint64_t room_left = 0;    // device bytes the session leaves free
     bool gate4 = false;        // every plan gives the same tokens (mapped experts), drafted or not
     uint64_t link_bytes = 0;   // the switch's: expert pages and the session's state, out and back

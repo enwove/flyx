@@ -1706,19 +1706,24 @@ void flyx_seq::qsa_collect() {
   for (size_t i = 0; i < qsa_layers.size(); ++i)
     CK(cudaMemcpyAsync(&now[i], kv[size_t(qsa_layers[i])].qsa.ctl, sizeof(QsaCtl), cudaMemcpyDeviceToHost, st));
   CK(cudaStreamSynchronize(st));
-  flyx_bmodel::QsaReuse add;
+  flyx_bmodel::QsaReuse add, prompt;
   for (size_t i = 0; i < qsa_layers.size(); ++i) {
     const QsaCtl &a = now[i], &b = qsa_seen[i];
-    for (int k = 0; k < kQsaReuseBuckets; ++k) add.hist[k] += a.reuse[k] - b.reuse[k];
-    add.cold += a.reuse_cold - b.reuse_cold;
-    add.n += a.reuse_n - b.reuse_n;
-    add.tiles += a.round_tiles - b.round_tiles;
+    for (int k = 0; k < kQsaReuseBuckets; ++k) {
+      add.hist[k] += a.reuse[k] - b.reuse[k];
+      prompt.hist[k] += a.prompt_reuse[k] - b.prompt_reuse[k];
+    }
+    add.cold += a.reuse_cold - b.reuse_cold, add.n += a.reuse_n - b.reuse_n;
+    add.tiles += a.round_tiles - b.round_tiles, add.rows += a.round_tiles - b.round_tiles;
+    prompt.cold += a.prompt_cold - b.prompt_cold, prompt.n += a.prompt_n - b.prompt_n;
+    prompt.tiles += a.prompt_tiles - b.prompt_tiles, prompt.rows += a.prompt_rows - b.prompt_rows;
     qsa_seen[i] = a;
   }
   std::lock_guard<std::mutex> lock(m->qsa_mu);
-  flyx_bmodel::QsaReuse& r = m->qsa_reuse;
-  for (int k = 0; k < kQsaReuseBuckets; ++k) r.hist[k] += add.hist[k];
-  r.cold += add.cold, r.n += add.n, r.tiles += add.tiles;
+  for (auto [r, d] : {std::pair{&m->qsa_reuse, &add}, std::pair{&m->qsa_prompt_reuse, &prompt}}) {
+    for (int k = 0; k < kQsaReuseBuckets; ++k) r->hist[k] += d->hist[k];
+    r->cold += d->cold, r->n += d->n, r->tiles += d->tiles, r->rows += d->rows;
+  }
 }
 
 void flyx_seq::qsa_settle(int pos) {

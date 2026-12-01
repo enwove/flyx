@@ -299,6 +299,13 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
     }
     if (a.index_state >= 0 && a.index_state < d.n_states)
       s.qsa_bytes += uint64_t(d.states[a.index_state].head_dim + 3) * sizeof(float);
+    if (a.kv >= 0 && a.kv < d.n_states && a.group_size > 0) {  // the prior (joint_fit.h)
+      const flyx_state& st = d.states[a.kv];
+      ++s.qsa_layers;
+      s.qsa_group = a.group_size;
+      s.qsa_keep = std::max(s.qsa_keep, a.token_budget / a.group_size);
+      s.qsa_group_bytes = 2.0 * a.group_size * st.n_kv * (fp8 ? st.head_dim + 4.0 : st.head_dim * 2.0);
+    }
   }
   return s;
 }
@@ -717,7 +724,7 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& r
     const int ctx = layout.max_ctx;
     auto cost = [&](int r, const flyx_seq_layout& l, const flyx_seq_size& s) {
       const plan::PlanPoint p{restore->experts, std::min(l.device_positions, ctx), std::min(l.copy_host, s.copies),
-                              std::min(s.strata_from, ctx), double(s.qsa_round_bytes)};
+                              std::min(s.strata_from, ctx), double(s.qsa_round_bytes), double(s.qsa_prompt_bytes)};
       return plan::reference_cost(restore->shape, p, ctx, r, restore->streamed_bytes);
     };
     // A wider pass's room: its workspace as an attempt of this load saw it (else on the line through the widest one
