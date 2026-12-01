@@ -1769,6 +1769,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     bo.cpu_cap = opts->cpu_cap;
     bo.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
     bo.cpu_quota_milli = opts->cpu_quota_milli;
+    bo.host_room = opts->ple_host_room;
   }
   resolve_nvfp4_decode(*desc, &bo);  // the load's own choices (expert_path.h): the same options, rates and path
   resolve_expert_path(*desc, &bo);

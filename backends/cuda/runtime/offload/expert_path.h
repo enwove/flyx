@@ -71,8 +71,16 @@ constexpr double kCpuPathRatio = 0.7, kHybridPathMargin = 1.25;
 // The choice from the rates.  Per byte of a round's cold experts (a SwiGLU expert's gate|up two thirds of its bytes,
 // down one third): mapped 1 / link; the hybrid the CPU's share s of gate|up at `exact` beside the rest over the link,
 // s balancing the two, and never faster than the CPU reads memory (`cpu`); the CPU path 1 / cpu.  No link measured:
-// mapped, today's default.
-ExpertPath choose_expert_path(const PathRates& r);
+// mapped, today's default.  cpu false: the faster of the other two (the CPU path refused, cpu_path_fits_host).
+ExpertPath choose_expert_path(const PathRates& r, bool cpu = true);
+// Whether the CPU path's host bytes (its pinned bank planes, and the CPU kernels' own copy of the cold experts in the
+// file's blocks, pageable: twice the mapped path's pages) fit in kCpuPathHostShare of the host room the core gives
+// (BackendOptions::host_room; 0: not given, no limit).  Past it auto takes the faster of the other two paths: on a
+// 31 GB Windows host at 71/128 the CPU path held 25.6 GB private against the mapped path's 13.1 GB, Windows paged the
+// copy out, and it decoded at 8.5 tok/s against the mapped path's 67.6.  The rest of the room is left to the
+// sessions' host K/V and to what a first request allocates past its plan.
+constexpr double kCpuPathHostShare = 0.75;
+bool cpu_path_fits_host(uint64_t cpu_host_bytes, uint64_t host_room);
 // The predicted seconds per byte of each path, for the report.
 void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu);
 

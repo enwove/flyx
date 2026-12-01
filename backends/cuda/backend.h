@@ -271,6 +271,9 @@ struct BackendOptions {
   const volatile int32_t* cpu_cap = nullptr;
   std::string cpu_brand;
   int cpu_quota_milli = 0;
+  // Not an option: the host room the core gives the load (flyx_open_options::ple_host_room: available host memory less
+  // the core's reserves; 0: not given), which expert_path=auto's CPU path must fit in (cpu_path_fits_host).
+  uint64_t host_room = 0;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
   // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
   //   auto: keep low-bit copies and as many K/V layers as fit in WDDM pinned budget, spill remaining K/V layers to

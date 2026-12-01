@@ -74,13 +74,17 @@ double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c)
   return c.path == ExpertPath::cpu ? cpu : c.path == ExpertPath::hybrid ? hybrid : mapped;
 }
 
-ExpertPath choose_expert_path(const PathRates& r) {
+ExpertPath choose_expert_path(const PathRates& r, bool cpu_allowed) {
   if (!(r.link > 0)) return ExpertPath::mapped;
   double mapped, hybrid, cpu;
   expert_path_times(r, &mapped, &hybrid, &cpu);
-  if (r.cpu >= kCpuPathRatio * r.link) return ExpertPath::cpu;
+  if (cpu_allowed && r.cpu >= kCpuPathRatio * r.link) return ExpertPath::cpu;
   if (hybrid * kHybridPathMargin < mapped) return ExpertPath::hybrid;
   return ExpertPath::mapped;
+}
+
+bool cpu_path_fits_host(uint64_t cpu_host_bytes, uint64_t host_room) {
+  return !host_room || double(cpu_host_bytes) <= kCpuPathHostShare * double(host_room);
 }
 
 bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts) {

@@ -1170,6 +1170,8 @@ typedef struct {
    * switch still wins. A zero-initialized direct caller retains layout-dependent AUTO. */
   int32_t lock_auto_from, auto_from;
   int32_t ple_placement;
+  /* ple_host_room: the host memory the load may take, available memory less the core's reserves (0: unknown); a PLE
+   * table's placement reads it, and the CUDA backend's expert_path=auto keeps its CPU path inside it. */
   uint64_t ple_hot_bytes, ple_host_room;
   /* ABI 61: an elastic placement chosen from estimate_load. Zero keeps the backend option/default.
    * A nonzero value is one plus the number of experts per layer or dense layers retained on device. */

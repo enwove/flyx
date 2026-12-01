@@ -20,6 +20,7 @@
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "backends/cuda/runtime/offload/offload_plan.h"
 #include "backends/cuda/runtime/row_pool.h"
 
 namespace flyx::cuda {
@@ -284,7 +285,7 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
 
 void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why) {
   auto path = ExpertPath(std::clamp(o->expert_path, 0, 3));
-  char reason[256] = "the option";
+  char reason[512] = "the option";
   if (path == ExpertPath::automatic) {
     // The older options decide where given, and auto leaves everything else as it was: a model whose offload is not
     // mostly NVFP4 experts (Q2 and IQ GGUFs keep the mapped path), none past the cap, no mapped pages here.
@@ -303,10 +304,35 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
     o->expert_path_chosen = true;
     double mapped, hybrid, cpu;
     expert_path_times(r, &mapped, &hybrid, &cpu);
-    std::snprintf(reason, sizeof(reason),
-                  "auto, %s rates: link %.1f GB/s, the CPU path %.1f GB/s on %d threads, the hybrid's CPU %.1f GB/s "
-                  "on %d; predicted cold reads mapped %.1f, hybrid %.1f, cpu %.1f GB/s",
-                  source, r.link, r.cpu, r.cpu_threads, r.exact, r.hybrid_threads, 1 / mapped, 1 / hybrid, 1 / cpu);
+    int n = std::snprintf(reason, sizeof(reason),
+                          "auto, %s rates: link %.1f GB/s, the CPU path %.1f GB/s on %d threads, the hybrid's CPU "
+                          "%.1f GB/s on %d; predicted cold reads mapped %.1f, hybrid %.1f, cpu %.1f GB/s",
+                          source, r.link, r.cpu, r.cpu_threads, r.exact, r.hybrid_threads, 1 / mapped, 1 / hybrid,
+                          1 / cpu);
+    if (path == ExpertPath::cpu && o->host_room) {
+      // The CPU path's host bytes at this split, as the load's estimate counts them (offload_plan.cpp: the pinned
+      // bank planes and the CPU kernels' copy of the cold experts); the profile's per-layer counts keep the split's
+      // bytes, so the count reads no profile.  A plan that cannot be made (its staging past the pinned budget) fits
+      // nowhere.
+      BackendOptions cpu_path = *o;
+      cpu_path.expert_direct = false;
+      cpu_path.expert_hybrid = 0;
+      cpu_path.expert_cpu_profile = 0;
+      uint64_t bytes = UINT64_MAX;
+      try {
+        const OffloadPlan plan = plan_offload(d, cpu_path);
+        bytes = uint64_t(plan.pinned_bytes) + uint64_t(plan.pageable_bytes);
+      } catch (const std::exception&) {
+      }
+      if (!cpu_path_fits_host(bytes, o->host_room)) {
+        path = choose_expert_path(r, false);
+        if (n > 0 && size_t(n) < sizeof(reason))
+          std::snprintf(reason + n, sizeof(reason) - size_t(n),
+                        "; not the CPU path: its host memory (%.2f GiB: the cold experts' planes and the CPU's copy "
+                        "of them) is past %.0f%% of the host room (%.2f GiB)",
+                        double(bytes) / (1 << 30), 100 * kCpuPathHostShare, double(o->host_room) / (1 << 30));
+      }
+    }
   }
   switch (path) {
     case ExpertPath::mapped:

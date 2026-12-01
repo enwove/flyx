@@ -928,6 +928,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       resolved.cpu_cap = opts->cpu_cap;
       resolved.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
       resolved.cpu_quota_milli = opts->cpu_quota_milli;
+      resolved.host_room = opts->ple_host_room;
     }
     std::string nvfp4_decode, expert_path;
     resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);

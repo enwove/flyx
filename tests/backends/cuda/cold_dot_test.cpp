@@ -61,6 +61,21 @@ int main() {
                 "expert path: the CPU path at its ratio of the link or past it");
     test::check(pick(20, 0, 40) == ExpertPath::hybrid && pick(20, 0, 3) == ExpertPath::mapped,
                 "expert path: the hybrid where its predicted cold reads beat the link by its margin");
+    // The CPU path refused (its host bytes past kCpuPathHostShare of the host room): the faster of the other two.
+    auto pick_without_cpu = [](double link, double cpu, double exact) {
+      PathRates r;
+      r.link = link, r.cpu = cpu, r.exact = exact;
+      return cuda::choose_expert_path(r, false);
+    };
+    test::check(pick_without_cpu(19.2, 27.7, 26.6) == ExpertPath::hybrid &&
+                    pick_without_cpu(50, 35, 0) == ExpertPath::mapped &&
+                    pick_without_cpu(0, 60, 40) == ExpertPath::mapped,
+                "expert path: without the CPU path, the hybrid where it beats the link by its margin, else mapped");
+    const uint64_t gib = 1ull << 30;
+    test::check(cuda::cpu_path_fits_host(25 * gib, 0) && cuda::cpu_path_fits_host(18 * gib, 24 * gib) &&
+                    !cuda::cpu_path_fits_host(18 * gib + 1, 24 * gib) &&
+                    !cuda::cpu_path_fits_host(UINT64_MAX, 24 * gib),
+                "expert path: the CPU path's host bytes within kCpuPathHostShare of the room (none given: no limit)");
     PathRates r;
     r.link = 27.25, r.cpu = 58.5, r.exact = 41.125, r.cpu_threads = 7, r.hybrid_threads = 6;
     r.cpu_ggml = 58.5, r.cpu_gpu = 52.75, r.exact_vec = 41.125, r.exact_q8 = 47.5;
