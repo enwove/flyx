@@ -297,7 +297,8 @@ flyx_backend_entry_fn find_builtin_backend(const std::string& name) {
 }  // namespace
 
 bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib, const flyx_backend_api** out_api,
-                  flyx_device_info* out_info, std::string* err) {
+                  flyx_device_info* out_info, std::string* err, std::string* out_path) {
+  if (out_path) out_path->clear();
   std::string dir = opt.backend_dir.empty() ? os::executable_dir() : opt.backend_dir;
   // The backend asked for; else the build's own: cuda where it ships one, cpu_ref (the float64 reference) where it
   // has none.  A cuda backend that is there but cannot run on this machine (no GPU, a GPU before sm_80, a driver too
@@ -362,6 +363,7 @@ bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib
       *out_lib = std::move(lib);
       *out_api = api;
       *out_info = info;
+      if (out_path) *out_path = path;
       return true;
     }
     tried += failures.empty() ? "\n  " + file + " not found in backend paths relative to " + dir : failures;
@@ -402,7 +404,19 @@ void register_builtin_backend(const char* name, flyx_backend_entry_fn entry) {
 
 bool Engine::load_backend(std::string* err) {
   flyx_device_info info{};
-  if (!open_backend(opt_, &lib_, &api_, &info, err)) return false;  // lib_ stays loaded for the engine's lifetime
+  std::string path;
+  if (!open_backend(opt_, &lib_, &api_, &info, err, &path)) return false;  // lib_ stays loaded for the engine's lifetime
+  // The build a measured figure was taken with (the session-room cache's key): the library's file by path, size and
+  // modification time, as files_id_ names the model's files.
+  backend_build_ = "built in";
+  if (!path.empty()) {
+    std::error_code ec;
+    const auto at = os::to_path(path);
+    const auto size = std::filesystem::file_size(at, ec);
+    const auto time = ec ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(at, ec);
+    backend_build_ = path + " " + (ec ? std::string("?") : std::to_string(size) + " " +
+                                                         std::to_string(time.time_since_epoch().count()));
+  }
   if (opt_.verbose) log::info("flyx: backend %s on %s", api_->name, info.name);
   backend_name_ = api_->name;
   device_ = info;
@@ -2017,7 +2031,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (query_estimate(device_.mem_free, device_.mem_total, &e) && e.session_bytes && e.experts_per_layer == 0) {
       room_key = "flyx session room 1|files " + std::to_string(files_id_) + "|device " + device_.name + " " +
                  std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
-                 std::to_string(device_.sm_minor) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|ctx " +
+                 std::to_string(device_.sm_minor) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " +
+                 backend_build_ + "|ctx " +
                  std::to_string(joint_ctx) + "|kv " + std::to_string(opt_.kv) + " " + std::to_string(tiers.method) +
                  ":" + std::to_string(tiers.method_arg) + "|rounds " +
                  (opt_.speculative && opt_.lookup ? "lookup " : "") + opt_.drafter + "|options " + clean_backend_opts +
