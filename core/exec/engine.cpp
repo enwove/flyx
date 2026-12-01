@@ -2317,16 +2317,20 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                 FLYX_STRATA_INHERIT};
     // The session's bytes on this open past the estimate's (the least session at the load's context beside these
     // passes), and the room this open left the sessions short of what the estimate left them beside its weights and
-    // passes (the last piece of the weights' arena, the reserve's floor).  nullopt: not measured.
+    // passes (the last piece of the weights' arena, the reserve's floor).  Optional speed copies the backend kept on
+    // this open (mi.speed: head_w12, head_cert) are excluded from the estimate's weights_bytes yet already deducted
+    // from budget_.sessions_room, so credit them back before comparing.  nullopt: not measured.
     auto measure_extra = [&](flyx_load_estimate* now, flyx_seq_size* open) -> std::optional<int64_t> {
       if (!query_estimate(attempt_free, attempt_total, now) || !now->session_bytes || !budget_.sessions_room ||
           api_->seq_size(bm_, &least, open) != 0)
         return std::nullopt;
+      flyx_memory_info mi{};
+      const uint64_t speed = api_->memory && api_->memory(bm_, &mi) == 0 ? mi.speed : 0;
       const int64_t estimated = session_at(*now, prefill_chunk_);
       const int64_t room = int64_t(attempt_free) - int64_t(device_reserve(attempt_total)) -
                            int64_t(now->weights_bytes) - int64_t(now->prefill_fixed_bytes) -
                            int64_t(prefill_chunk_) * int64_t(now->prefill_row_bytes);
-      return int64_t(open->device) - estimated + std::max<int64_t>(0, room - int64_t(budget_.sessions_room));
+      return int64_t(open->device) - estimated + std::max<int64_t>(0, room - int64_t(budget_.sessions_room + speed));
     };
     if (!ok && oom && opened && lowered && !extra_measured && opt_.elastic_load && (fit_experts || fit_layers) &&
         probe == Probe::none) {
@@ -2446,14 +2450,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       // estimate on this open is what the next load's fit counts from the start, so it opens once at the split this
       // trade reaches (the synthetic Qwen4 27B Q4_K at the default 8,192 tokens: 47 layers, the context cut to 7,168
       // for 0.02 GB, the trade to 46 on every load).  This load trades as before.
+      std::optional<int64_t> trade_extra;
       if (!room_key.empty() && !extra_measured) {
         flyx_load_estimate now{};
         flyx_seq_size open{};
-        if (const auto measured = measure_extra(&now, &open); measured && *measured > int64_t(room_kept))
-          room_kept = uint64_t(*measured);
+        trade_extra = measure_extra(&now, &open);
       }
       if (query_estimate(attempt_free, attempt_total, &est) &&
           fit_weights(est, attempt_free, attempt_total, true, budget_.ctx_need_more)) {
+        if (trade_extra && *trade_extra > int64_t(room_kept)) room_kept = uint64_t(*trade_extra);
         ++context_trades;
         // Host memory short of the whole context: the shortfall is the GPU's for the longest it holds.
         const std::string reach =

@@ -160,6 +160,9 @@ uint64_t g_host_staging_bytes = 0;
 double g_link_rate_bytes_per_ms = 0;
 int g_link_rate_rc = 0;
 int g_link_rate_calls = 0;
+// Optional head copies kept for speed only (flyx_memory_info::speed: head_w12, head_cert), excluded from
+// estimate_load::weights_bytes, allocated on open when room allows, and released by trim().
+uint64_t g_speed_bytes = 0, g_open_speed = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -302,6 +305,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
     hook_estimate_load(desc, opts, g_free_vram, g_total_vram, &est);
     g_est_quiet = false;
     g_open_weights = est.weights_bytes;
+    g_open_speed = g_speed_bytes && g_open_weights + g_speed_bytes + g_reserve_floor <= g_free_vram ? g_speed_bytes : 0;
     g_ws_rows = 0;
   }
   // Forward to cpu_ref without CUDA-specific backend options (cpu_ref rejects unknown keys).
@@ -404,7 +408,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
   if (g_ws_per_row) {
     *out = {};
     out->total = g_total_vram;
-    out->weights = g_open_weights;
+    out->weights = g_open_weights + g_open_speed;
+    out->speed = g_open_speed;
     out->workspace = uint64_t(g_ws_rows) * g_ws_per_row;
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace + g_scratch_live);
     out->reserve_floor = g_reserve_floor;
@@ -439,6 +444,12 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->workspace = g_mem_workspace;
   out->reserve_floor = g_reserve_floor;
   return 0;
+}
+
+uint64_t hook_trim(flyx_bmodel*, uint64_t) {
+  const uint64_t freed = g_open_speed;
+  g_open_speed = 0;
+  return freed;
 }
 
 int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
@@ -630,6 +641,7 @@ void reset_hooks() {
   g_link_rate_bytes_per_ms = 0;
   g_link_rate_rc = 0;
   g_link_rate_calls = 0;
+  g_speed_bytes = g_open_speed = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -1845,6 +1857,7 @@ int main(int argc, char** argv) {
   delegated.close = hook_close;
   delegated.lower = hook_lower;
   delegated.memory = hook_memory;
+  delegated.trim = hook_trim;
   delegated.seq_size = hook_size;
   delegated.seq_new_in = hook_seq_new_in;
   delegated.prefill_align = hook_align;
@@ -3684,6 +3697,151 @@ int main(int argc, char** argv) {
       unsetenv(env::kStrataProfileDir);
 #endif
       std::filesystem::remove_all(dir, ec);
+    }
+    // Optional head speed copies (mi.speed > 0, excluded from estimate_load::weights_bytes) left untrimmed on an open
+    // that succeeds must be credited back in measure_extra so they do not inflate or ratchet the session-room cache:
+    //   1) refit from 6 to 5 layers where mi.speed fits untrimmed at 5 layers keeps 64 MiB (not 64 + speed);
+    //   2) a stale 1 GiB record landing on 4 layers with 768 MiB untrimmed mi.speed heals to 64 MiB (not 832 MiB,
+    //      which would pin the next load at 4 layers);
+    //   3) a context trade where speed_in_the_way() is false leaves mi.speed untrimmed and keeps 64 MiB;
+    //   4) a context-trade attempt where fit_weights cannot drop another layer (0 resident layers) writes no record.
+    {
+      const std::string dir = (std::filesystem::temp_directory_path() / "flyx-elastic-speed-room").string();
+      std::error_code ec;
+      auto clear_dir = [&] { std::filesystem::remove_all(dir, ec); };
+      auto read_cached = [&]() -> std::optional<uint64_t> {
+        if (!std::filesystem::exists(dir, ec)) return std::nullopt;
+        for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+          std::ifstream in(f.path(), std::ios::binary);
+          std::string key;
+          uint64_t bytes = 0;
+          if (std::getline(in, key) && (in >> bytes)) return bytes;
+        }
+        return std::nullopt;
+      };
+      auto set_cached = [&](uint64_t bytes) {
+        for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+          std::ifstream in(f.path(), std::ios::binary);
+          std::string key;
+          std::getline(in, key);
+          in.close();
+          std::ofstream(f.path(), std::ios::binary | std::ios::trunc) << key << "\n" << bytes << "\n";
+        }
+      };
+      clear_dir();
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+      const auto dense_speed = [&](uint64_t speed) {
+        device(1ull << 20, 768ull << 20, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_free_vram = g_target_bytes + 8 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) -
+                      (32ull << 20);
+        g_est_runtime = true;
+        g_est_session_less = 64ull << 20;
+        g_speed_bytes = speed;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, options(), &err);
+        return std::tuple{loaded, int(g_used_layers) - 1, g_open_calls, g_open_speed, err};
+      };
+      // 1) Refit 6 -> 5 layers with 384 MiB untrimmed mi.speed on the 5-layer open: cache keeps 64 MiB, not 448 MiB.
+      const auto r1 = dense_speed(384ull << 20);
+      const auto c1 = read_cached();
+      check(std::get<0>(r1) && std::get<1>(r1) == 5 && std::get<2>(r1) == 2 && std::get<3>(r1) == (384ull << 20) &&
+                c1 && *c1 == (64ull << 20),
+            "refit with untrimmed mi.speed keeps 64 MiB in cache (" + std::to_string(std::get<1>(r1)) + " layers, " +
+                std::to_string(std::get<2>(r1)) + " opens, speed " + std::to_string(std::get<3>(r1) >> 20) +
+                " MiB, cached " + (c1 ? std::to_string(*c1 >> 20) : "none") + " MiB): " + std::get<4>(r1));
+      const auto r2 = dense_speed(384ull << 20);
+      const auto c2 = read_cached();
+      check(std::get<0>(r2) && std::get<1>(r2) == 5 && std::get<2>(r2) == 1 && c2 && *c2 == (64ull << 20),
+            "next load with untrimmed mi.speed opens once at 5 layers without ratcheting (cached " +
+                (c2 ? std::to_string(*c2 >> 20) : "none") + " MiB): " + std::get<4>(r2));
+      // 2) Stale 1 GiB record with 768 MiB untrimmed mi.speed on the 4-layer open heals to 64 MiB (not 832 MiB),
+      // so the following load recovers 5 layers in one open.
+      set_cached(1ull << 30);
+      const auto stale = dense_speed(768ull << 20);
+      const auto c_healed = read_cached();
+      check(std::get<0>(stale) && std::get<1>(stale) == 4 && std::get<2>(stale) == 1 &&
+                std::get<3>(stale) == (768ull << 20) && c_healed && *c_healed == (64ull << 20),
+            "stale 1 GiB record heals to 64 MiB despite 768 MiB untrimmed mi.speed (" +
+                std::to_string(std::get<1>(stale)) + " layers, cached " +
+                (c_healed ? std::to_string(*c_healed >> 20) : "none") + " MiB): " + std::get<4>(stale));
+      const auto recovered = dense_speed(384ull << 20);
+      check(std::get<0>(recovered) && std::get<1>(recovered) == 5 && std::get<2>(recovered) == 1,
+            "load after stale-record heal recovers 5 layers in one open (" + std::to_string(std::get<1>(recovered)) +
+                " layers, opens " + std::to_string(std::get<2>(recovered)) + "): " + std::get<4>(recovered));
+      // 3) Context trade with 128 MiB untrimmed mi.speed (speed_in_the_way() is false: whole_bytes - sessions_room
+      // = 160 MiB > 128 MiB): cache keeps 64 MiB, not 192 MiB.
+      clear_dir();
+      const auto trade_speed = [&] {
+        device(256ull << 10, 0, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_seq_per_ctx_bytes = g_kv_row_bytes = 32ull << 10;
+        g_seq_fixed_bytes = 64ull << 20;
+        g_host_staging_bytes = 256ull << 20;
+        g_est_runtime = true;
+        g_est_session = g_seq_fixed_bytes + g_host_staging_bytes - (64ull << 20);
+        g_free_vram = g_target_bytes + 6 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                      256 * g_ws_per_row + g_est_session + (32ull << 20);
+        g_speed_bytes = 128ull << 20;
+        EngineOptions eo = options();
+        eo.max_ctx = 8192;
+        eo.ctx_given = false;
+        eo.kv_ram = int64_t(4ull << 30);
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        return std::tuple{loaded, int(g_used_layers) - 1, g_open_calls, loaded ? e.options().max_ctx : 0, err};
+      };
+      const auto t1 = trade_speed();
+      const auto ct = read_cached();
+      check(std::get<0>(t1) && std::get<1>(t1) == 5 && std::get<2>(t1) == 2 && std::get<3>(t1) == 8192 && ct &&
+                *ct == (64ull << 20),
+            "context trade with untrimmed mi.speed keeps 64 MiB in cache (cached " +
+                (ct ? std::to_string(*ct >> 20) : "none") + " MiB): " + std::get<4>(t1));
+      const auto t2 = trade_speed();
+      check(std::get<0>(t2) && std::get<1>(t2) == 5 && std::get<2>(t2) == 1 && std::get<3>(t2) == 8192,
+            "next load after context trade with mi.speed opens once at 5 layers: " + std::get<4>(t2));
+      // 4) Failed context trade (0 resident layers: fit_weights cannot trade further) does not write room_kept.
+      clear_dir();
+      {
+        device(256ull << 10, 0, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_seq_per_ctx_bytes = g_kv_row_bytes = 32ull << 10;
+        g_seq_fixed_bytes = 64ull << 20;
+        g_host_staging_bytes = 256ull << 20;
+        g_est_runtime = true;
+        g_est_session = g_seq_fixed_bytes + g_host_staging_bytes - (64ull << 20);
+        g_free_vram = g_target_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                      256 * g_ws_per_row + g_est_session + (32ull << 20);
+        EngineOptions eo = options();
+        eo.max_ctx = 8192;
+        eo.ctx_given = false;
+        eo.kv_ram = int64_t(4ull << 30);
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        const auto c_none = read_cached();
+        check(loaded && int(g_used_layers) - 1 == 0 && g_open_calls == 1 && !c_none.has_value(),
+              "failed context trade at 0 resident layers writes no session-room record (cached " +
+                  (c_none ? std::to_string(*c_none >> 20) : "none") + " MiB): " + err);
+      }
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, "");
+#else
+      unsetenv(env::kStrataProfileDir);
+#endif
+      clear_dir();
     }
     // The same streamed layers beside a session the placer gives the room the split freed: 640 MiB of fixed state (a
     // gated delta net's) and 128 MiB a 1,024 positions of K/V on the GPU, the rest in host memory; 512 KiB of pass
