@@ -884,7 +884,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   // Never with residency changes off (no scratch page: expert_adapt=0) or after pages failed; only at quiescence: an
   // open request's rounds read the pages (request_boundary counts them).
   if (failed_ || !scratch_) return 2;
-  if (requests_ != 0) return 1;
+  if (requests_ != 0 && !(requests_ == 1 && prefill_barrier_.load(std::memory_order_acquire))) return 1;
   if (experts < 0) return 0;  // asked only (set_expert_residency's -1): a change would run now
   CK(cudaDeviceSynchronize());  // what idle sessions still have queued drains before a backing moves
   struct Quiet {  // the CPU's workers leave the pages alone meanwhile (as promote's)
@@ -1043,6 +1043,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
 std::shared_lock<std::shared_mutex> ExpertAddressSpace::reading() {
   std::shared_lock lock(pages_mu_);
   if (failed_) throw std::runtime_error("mapped expert placement failed");
+  prefill_barrier_.store(false, std::memory_order_release);
   return lock;
 }
 
@@ -1214,13 +1215,22 @@ void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
   }
 }
 
-void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
+void ExpertAddressSpace::request_boundary(int begin, cudaStream_t stream) {
   if (!scratch_) return;
-  if (begin) {
+  if (begin == 2) {
+    // Prefill quiescence barrier (placeholder ABI 67): when this is the sole open request and no rounds are in flight,
+    // permit set_expert_residency to return temporarily lent experts while preserving user_started_ and move_due_.
+    std::lock_guard lock(mutex_);
+    if (failed_) throw std::runtime_error("mapped expert placement failed");
+    if (requests_ == 1) prefill_barrier_.store(true, std::memory_order_release);
+    return;
+  }
+  if (begin != 0) {
     // A request's start only counts it (mutex_): no page moves, so the sessions' submissions in flight, which hold
     // pages_mu_ shared, need not drain first, nor new ones wait behind a writer.
     std::lock_guard lock(mutex_);
     if (failed_) throw std::runtime_error("mapped expert placement failed");
+    prefill_barrier_.store(false, std::memory_order_release);
     user_started_ = true;
     // Idle sessions do not contribute routes. Overlapping requests share the histogram.
     mix_due_ = false;  // a fit is for the request whose prompt end ranked (and the decode counts would mix two)
@@ -1234,6 +1244,7 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
   {
     std::unique_lock pages(pages_mu_);
     std::lock_guard lock(mutex_);
+    prefill_barrier_.store(false, std::memory_order_release);
     if (--requests_ || failed_) return;
     move_due_.store(false, std::memory_order_relaxed);  // the request ended before a round: nothing to repay
     const auto started = std::chrono::steady_clock::now();

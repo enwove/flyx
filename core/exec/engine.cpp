@@ -714,8 +714,8 @@ bool Engine::lower_and_time(std::string* err) {
 // (numerics.md: K).
 int Engine::auto_prefill_chunk() const {
   flyx_memory_info info{};
-  if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return 1024;
-  return auto_prefill_rows(info.free);
+  const int rows = (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) ? 1024 : auto_prefill_rows(info.free);
+  return std::min(rows, backend_max_prefill_rows());
 }
 
 int Engine::auto_prefill_rows(uint64_t free_after_weights) {
@@ -744,7 +744,7 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
   // with the unchanged layout; a refusal (a reload) retries narrower by 1 / kWidenBackoffDivisor (a whole base pass at
   // least) so intermediate pass multiples are checked before halving.
   const int base = prefill_chunk_;
-  const int most = std::min(opt_.max_ctx, retry_rows ? retry_rows : most_rows) / base;
+  const int most = std::min({opt_.max_ctx, backend_max_prefill_rows(), retry_rows ? retry_rows : most_rows}) / base;
   const double fits = 1.0 + double(spare) / double(budget_.workspace.bytes());
   int rows = base * std::max(1, int(std::min<double>(most, fits)));
   // Passes the ladder shortened (restore): the split it then took down freed room the session's placement took (the

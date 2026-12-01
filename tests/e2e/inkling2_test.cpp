@@ -34,6 +34,7 @@
 #include "core/exec/request.h"
 #include "core/grammar/grammar.h"
 #include "core/os/os.h"
+#include "core/plan/plans.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
 #include "nlohmann/json.hpp"
@@ -1821,10 +1822,25 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     flyx_residency_cost cost{};
     const int rc = api->set_expert_residency(e->bmodel(), 2, &cost);
     const int asked = api->set_expert_residency(e->bmodel(), -1, &cost);
-    api->request_boundary(s.seq(), 0);
     check(rc == 1 && asked == 1 && cost.pages == 0, "refused while a request is open (asked only too), nothing moved");
+    // Prefill quiescence barrier (begin = 2): sole open request may change residency; a second open request blocks it.
+    api->request_boundary(s.seq(), 2);
+    const int barrier_asked = api->set_expert_residency(e->bmodel(), -1, &cost);
+    flyx_residency_cost down{}, up{};
+    const int barrier_down = api->set_expert_residency(e->bmodel(), 2, &down);
+    const int barrier_up = api->set_expert_residency(e->bmodel(), 4, &up);
+    check(barrier_asked == 0 && barrier_down == 0 && barrier_up == 0 && down.pages > 0 && up.pages > 0,
+          "request_boundary(2) permits set_expert_residency for sole open request");
+    Session s2(e.get());
+    if (!s2.init(&error)) throw std::runtime_error(error);
+    api->request_boundary(s2.seq(), 1);
+    api->request_boundary(s.seq(), 2);
+    const int concurrent = api->set_expert_residency(e->bmodel(), -1, &cost);
+    api->request_boundary(s2.seq(), 0);
+    api->request_boundary(s.seq(), 0);
+    check(concurrent == 1, "request_boundary(2) refuses set_expert_residency when a second request is open");
   }
-  check(fresh_gen(*e, prompt, 12) == want, "after the refusal: full residency's tokens");
+  check(fresh_gen(*e, prompt, 12) == want, "after the refusal and barrier round trip: full residency's tokens");
 }
 
 // The mapped expert path: experts past the split stay in host pages behind the GPU addresses the resident ones have,
@@ -3688,11 +3704,11 @@ int main(int argc, char** argv) {
         }
       }
 
-      // ---- 7. Numerics Contract Class K: prefill pass width invariance (256..4096 rows) ----
-      // Full-residence loads widen prefill passes up to 4096 rows. Prompt length 4300 exceeds 4096 and leaves a 204-row
-      // tail for every tested width (4300 % w == 204 > 16), exercising both full wide passes and remainder passes across
-      // BF16, mixed-quant (NVFP4 + MXFP4 + Q2_0 + Q8_0), F16 KV, and FP8 KV.
-      std::printf("Inkling-2 Class K: prefill width invariance (256, 512, 1024, 2048, 4096 rows)\n");
+      // ---- 7. Numerics Contract Class K: prefill pass width invariance (256..max_prefill_rows) ----
+      // Prefill loans and wide passes scale up to the backend's reported max_prefill_rows (65,535 on CUDA).
+      // First verify 256..4096 on a 4300-token prompt (tail 204 > 16) across BF16, mixed-quant F16 KV, and FP8 KV;
+      // then verify wide passes up to max_prefill_rows on a (max_prefill_rows + 204)-token prompt against w=256.
+      std::printf("Inkling-2 Class K: prefill width invariance (256..max_prefill_rows)\n");
       {
         std::vector<int32_t> k_prompt(4300);
         for (size_t i = 0; i < k_prompt.size(); ++i)
@@ -3709,6 +3725,7 @@ int main(int argc, char** argv) {
             {"mixed fp8", mixed_gguf.string(), FLYX_KV_FP8},
         };
         constexpr int kWidths[] = {256, 512, 1024, 2048, 4096};
+        int reported_max_rows = 0;
 
         for (const auto& tc : cases) {
           std::vector<float> ref_prefill_logits(spec.vocab_unpadded);
@@ -3718,6 +3735,7 @@ int main(int argc, char** argv) {
           for (const int w : kWidths) {
             auto eng = load_engine(tc.path, "cuda",
                                    {.max_ctx = 5120, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
+            if (!reported_max_rows) reported_max_rows = eng->device().max_prefill_rows;
             check(eng->prefill_chunk() == w,
                   std::string("Class K ") + tc.tag + " w=" + std::to_string(w) + ": prefill_chunk honored");
 
@@ -3770,6 +3788,85 @@ int main(int argc, char** argv) {
             check(eng_ds->prefill_chunk() == 4096, "Class K mixed f16 DSpark w=4096: prefill_chunk honored");
             check(same_tokens(fresh_gen(*eng_ds, k_prompt, 16, false), ref_tokens),
                   "Class K mixed f16 Gate 4: DSpark w=4096 == plain w=256 (exact)");
+          }
+        }
+
+        // Wide Class K sweep up to backend-reported max_prefill_rows (e.g. 65,535 on CUDA).
+        check(reported_max_rows >= 16384,
+              "CUDA reports max_prefill_rows >= 16384 (got " + std::to_string(reported_max_rows) + ")");
+        if (reported_max_rows > 4096) {
+          const int max_w = reported_max_rows;
+          const int wide_ctx = max_w + 512;
+          std::vector<int32_t> long_prompt(size_t(max_w + 204));
+          for (size_t i = 0; i < long_prompt.size(); ++i)
+            long_prompt[i] = int32_t(10 + (i * 37 + (i / 17) * 13) % 240);
+          std::vector<int> wide_widths{256, 8192, 16384};
+          if (max_w >= 32768) wide_widths.push_back(32768);
+          if (wide_widths.back() != max_w) wide_widths.push_back(max_w);
+
+          for (const auto& tc : cases) {
+            std::vector<float> ref_prefill_logits(spec.vocab_unpadded);
+            std::vector<float> ref_decode_logits(spec.vocab_unpadded);
+            std::vector<int32_t> ref_tokens;
+            for (const int w : wide_widths) {
+              auto eng = load_engine(tc.path, "cuda",
+                                     {.max_ctx = wide_ctx, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
+              check(eng->prefill_chunk() == w,
+                    std::string("Class K wide ") + tc.tag + " w=" + std::to_string(w) + ": prefill_chunk honored");
+              std::vector<float> prefill_logits(spec.vocab_unpadded);
+              std::vector<float> decode_logits(spec.vocab_unpadded);
+              std::vector<int32_t> tokens;
+              {
+                Session s1(eng.get());
+                std::string err;
+                if (!s1.init(&err)) throw std::runtime_error("session init: " + err);
+                (void)run_gen(s1, long_prompt, 1, false);
+                if (eng->api()->logits(s1.seq(), 0, prefill_logits.data()) != 0)
+                  throw std::runtime_error("logits(prefill) failed");
+              }
+              {
+                Session s2(eng.get());
+                std::string err;
+                if (!s2.init(&err)) throw std::runtime_error("session init: " + err);
+                tokens = run_gen(s2, long_prompt, 16, false);
+                if (eng->api()->logits(s2.seq(), 0, decode_logits.data()) != 0)
+                  throw std::runtime_error("logits(decode) failed");
+              }
+              if (w == wide_widths[0]) {
+                ref_prefill_logits = std::move(prefill_logits);
+                ref_decode_logits = std::move(decode_logits);
+                ref_tokens = std::move(tokens);
+              } else {
+                const std::string label =
+                    std::string("Class K wide ") + tc.tag + " w=" + std::to_string(w) + " vs w=256";
+                check(std::memcmp(prefill_logits.data(), ref_prefill_logits.data(),
+                                  ref_prefill_logits.size() * sizeof(float)) == 0,
+                      label + ": bit-identical prefill logits");
+                check(same_tokens(tokens, ref_tokens), label + ": identical greedy tokens");
+                check(std::memcmp(decode_logits.data(), ref_decode_logits.data(),
+                                  ref_decode_logits.size() * sizeof(float)) == 0,
+                      label + ": bit-identical post-decode logits");
+              }
+            }
+            if (tc.path == mixed_gguf.string() && tc.kv == FLYX_KV_16) {
+              auto eng_ds = load_engine(tc.path, "cuda",
+                                        {.speculative = true,
+                                         .max_ctx = wide_ctx,
+                                         .prefill_chunk = max_w,
+                                         .kv = tc.kv,
+                                         .kv_method = "exact",
+                                         .drafter = "dspark",
+                                         .drafter_files = {dspark_q8.string()}});
+              check(eng_ds->prefill_chunk() == max_w,
+                    "Class K wide mixed f16 DSpark w=" + std::to_string(max_w) + ": prefill_chunk honored");
+              check(same_tokens(fresh_gen(*eng_ds, long_prompt, 16, false), ref_tokens),
+                    "Class K wide mixed f16 Gate 4: DSpark w=" + std::to_string(max_w) + " == plain w=256");
+              // Exceeding max_prefill_rows must be rejected by lower().
+              flyx_plan* bad = nullptr;
+              check(flyx::plan::lower_prefill(eng_ds->api(), eng_ds->bmodel(), eng_ds->model(), max_w + 1, &bad) != 0 &&
+                        bad == nullptr,
+                    "lower_prefill(max_prefill_rows + 1) rejected");
+            }
           }
         }
       }
