@@ -1827,6 +1827,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   std::optional<ProbeState> before_probe;
   bool kept_for_drafter = false;
   int passes_before_cut = 0;  // the passes' rows before the ladder first shortened them (0: not shortened)
+  bool priced_cut = false;    // prefill_cap_ came from resident_auto pricing (spare room may still widen to 4,096)
   // least: to kElasticMinPrefill rows at once (the split's shortfall at them measured: no width between fits).
   auto smaller_prefill = [&](bool least = false) {
     if (opt_.prefill_chunk > 0) return false;
@@ -2183,6 +2184,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     fast_fail_err.clear();
     compute_least = compute_wide = 0;
     price_widths_ran = false;
+    priced_cut = false;
     // Beside a drafter, where a split would leave experts to the CPU, the split plain decoding keeps is the target's joint
     // split: plain decoding's own load takes it (below), and fit_weights holds the drafter to it.
     if (joint_split && model_->drafters() > 0) plain_experts = *joint_split;
@@ -2409,9 +2411,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           // The split stands at the least passes; where the automatic passes do not fit beside it and a session, the
           // first open lowers the least (the ladder's cut, made here rather than by a reload a width), and the room
           // the session's placement leaves widens them back as priced (widen_prefill).  Where the fit took weights
-          // off the GPU (dense layers streamed, experts mapped), too: what the split leaves past the least session is
-          // less than a layer or an expert, and wider passes there take what the session's placement would hold (its
-          // K/V positions and low-bit copies on the GPU), which price_widths and the restore price; taking it unpriced
+          // off the GPU (dense layers streamed, experts mapped), or kept every weight resident under automatic fitting,
+          // too: wider passes take what the session's placement would hold (its K/V positions and low-bit copies on the
+          // GPU), which price_widths and the restore price with link + measured compute time; taking them unpriced
           // wherever they happen to fit made one configuration load two ways (Qwen3.8-27B Q4_K_M at --ctx 32768, 59 of
           // 64 layers: 1,024-row passes and 14 of 16 layers' copies in host memory, or 256-row passes with all copies
           // and 2,048 positions on the GPU, by a few MB of free memory).  Not where cold experts run on the CPU (no
@@ -2423,10 +2425,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               !est.cpu_experts &&
               ((fit_layers && resident_layers >= 0 && resident_layers < est.dense_layers) ||
                (fit_experts && resident_experts >= 0 && resident_experts < est.experts_per_layer));
+          const bool resident_auto =
+              !est.cpu_experts && !est.offload_pinned_bytes && !est.offload_pageable_bytes &&
+              (fit_experts || est.experts_per_layer == 0) && (fit_layers || est.dense_layers == 0);
           if (est.session_bytes && !opt_.prefill_chunk && !drafter_named && least < wide && !prefill_cap_ &&
-              (runtime_at(est, wide) - runtime > room || fit_off_gpu)) {
+              (runtime_at(est, wide) - runtime > room || fit_off_gpu || resident_auto)) {
             prefill_cap_ = least;
             passes_before_cut = wide;
+            priced_cut = resident_auto;
             compute_least = least;
             compute_wide = std::min(wide, fit_ctx);
             upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(least),
@@ -2643,13 +2649,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     bool fully_resident = false;
     uint64_t open_pinned = 0, open_pageable = 0;
     {
+      // Probe before open: the load estimate tests its host backing against available pinned RAM.
       flyx_load_estimate est{};
       uint64_t free = 0, total = 0;
       query_vram(&free, &total);
       if (query_estimate(free, total, &est)) {
         open_pinned = est.offload_pinned_bytes;
         open_pageable = est.offload_pageable_bytes;
-        if (!opt_.prefill_chunk && (!prefill_cap_ || retry_wide_rows > prefill_cap_) && probe != Probe::plain) {
+        if (!opt_.prefill_chunk && (!prefill_cap_ || priced_cut || retry_wide_rows > prefill_cap_) &&
+            probe != Probe::plain) {
           const bool mapped = resident_experts >= 0 && resident_experts < est.experts_per_layer &&
                               est.offload_pinned_bytes && !est.cpu_experts;
           fully_resident = !est.offload_pinned_bytes && !est.offload_pageable_bytes;
@@ -3316,6 +3324,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         // A wider plan can replace the backend's shared scratch even when lowering fails.
         // Reopen at the proven size and placement. If an intermediate pass remains, check its exact bill too.
         prefill_cap_ = prefill_chunk_;
+        priced_cut = false;
         retry_prefill = true;
         ok = false;
       } else if (restore) {

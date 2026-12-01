@@ -5884,6 +5884,129 @@ int main(int argc, char** argv) {
                   std::to_string(positions[0]) + " positions, " + std::to_string(rows[1]) + " beside " +
                   std::to_string(positions[1]) + ")");
       }
+    // Fully resident loads: the same consistency across the 400 vs 380 MiB threshold (every layer resident on the GPU,
+    // no offload), plus compute-vs-K/V trade with measured pass compute C(rows) (Load 1 == Load 2).
+    for (const int at : {1024, 4096}) {
+      int rows[2] = {}, positions[2] = {};
+      for (const uint64_t over : {400ull << 20, 380ull << 20}) {
+        device(512ull << 10, 0, 0);
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+        g_seq_fixed_bytes = 640ull << 20;
+        g_est_runtime = true;
+        g_est_session = g_seq_fixed_bytes;
+        g_strata = true;
+        // All 8 layers resident + least session beside 256-row passes + `over` past them.
+        g_free_vram = g_target_bytes + 8 * g_expert_bytes +
+                      plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_seq_fixed_bytes +
+                      256 * g_ws_per_row + over;
+        EngineOptions eo = options();
+        eo.kv_ram = int64_t(4ull << 30);
+        eo.backend_options = "strata_from=" + std::to_string(at);
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        const int i = over == (400ull << 20) ? 0 : 1;
+        rows[i] = loaded ? e.prefill_chunk() : -1;
+        positions[i] = loaded ? e.kv_layout().device_positions : -1;
+        check(loaded && g_used_layers == 0 && g_open_calls == 1,
+              "fully resident, the estimate's session (switch " + std::to_string(at) + ", " +
+                  std::to_string(over >> 20) + " MiB past the least): all resident, one open (cap " +
+                  std::to_string(g_used_layers) + ", opens " + std::to_string(g_open_calls) + ", " +
+                  std::to_string(rows[i]) + " rows, " + std::to_string(positions[i]) + " positions): " + err);
+      }
+      check(rows[0] == rows[1] && rows[0] < 1024 && positions[0] == positions[1],
+            "fully resident: passes priced against the session's positions whether the automatic ones fit or not "
+            "(switch " + std::to_string(at) + ": " + std::to_string(rows[0]) + " rows beside " +
+                std::to_string(positions[0]) + " positions, " + std::to_string(rows[1]) + " beside " +
+                std::to_string(positions[1]) + ")");
+    }
+    // Fully resident with measured pass compute C(rows): a non-linear compute curve trades GPU K/V positions for
+    // 1,024-row passes (both cold Load 1 via refit and warm Load 2), while a linear curve keeps narrow passes and
+    // more GPU K/V positions.
+    {
+      const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+      const std::string dir = (std::filesystem::temp_directory_path() / "flyx-resident-compute-test").string();
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+      delegated.link_rate = hook_link_rate;
+      auto run_res = [&](const std::string& bopt, const std::vector<std::pair<int, int>>& curve) {
+        device(512ull << 10, 0, 0);
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+        g_seq_fixed_bytes = 640ull << 20;
+        g_est_runtime = true;
+        g_est_session = g_seq_fixed_bytes;
+        g_strata = true;
+        g_free_vram = g_target_bytes + 8 * g_expert_bytes +
+                      plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_seq_fixed_bytes +
+                      256 * g_ws_per_row + (400ull << 20);
+        g_link_rate_bytes_per_ms = 50e6;  // 50 GB/s (PCIe 5.0 x16)
+        g_pass_ms = curve;
+        g_pass_ms_mock = true;
+        EngineOptions eo = options();
+        eo.kv_ram = int64_t(4ull << 30);
+        eo.backend_options = "strata_from=1024," + bopt;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        g_pass_ms_mock = false;
+        g_pass_ms.clear();
+        const int rows = loaded ? e.prefill_chunk() : -1;
+        const int pos = loaded ? e.kv_layout().device_positions : -1;
+        const int opens = g_open_calls;
+        int timed = 0;
+        for (const int n : g_pass_rows)
+          if (n >= 256) ++timed;
+        return std::tuple{loaded, rows, pos, opens, timed, err};
+      };
+      const std::vector<std::pair<int, int>> nonlinear = {{256, 150}, {512, 160}, {1024, 170}};
+      const auto nl_cold = run_res("moe_nvfp4=2", nonlinear);
+      const auto nl_warm = run_res("moe_nvfp4=2", nonlinear);
+      check(std::get<0>(nl_cold) && std::get<1>(nl_cold) > 256 && std::get<3>(nl_cold) == 2 &&
+                std::get<4>(nl_cold) >= 9,
+            "fully resident compute (non-linear, cold): widens past 256 rows via refit (" +
+                std::to_string(std::get<1>(nl_cold)) + " rows, " + std::to_string(std::get<2>(nl_cold)) +
+                " positions, opens " + std::to_string(std::get<3>(nl_cold)) + ", timed " +
+                std::to_string(std::get<4>(nl_cold)) + "): " + std::get<5>(nl_cold));
+      check(std::get<0>(nl_warm) && std::get<1>(nl_warm) == std::get<1>(nl_cold) &&
+                std::get<2>(nl_warm) == std::get<2>(nl_cold) && std::get<3>(nl_warm) == 1 && std::get<4>(nl_warm) == 0,
+            "fully resident compute (non-linear, warm): matches cold load in 1 open (" +
+                std::to_string(std::get<1>(nl_warm)) + " rows, " + std::to_string(std::get<2>(nl_warm)) +
+                " positions, opens " + std::to_string(std::get<3>(nl_warm)) + ", timed " +
+                std::to_string(std::get<4>(nl_warm)) + "): " + std::get<5>(nl_warm));
+      const std::vector<std::pair<int, int>> linear = {{256, 0}, {512, 0}, {1024, 0}};
+      const auto lin_cold = run_res("moe_nvfp4=1", linear);
+      const auto lin_warm = run_res("moe_nvfp4=1", linear);
+      check(std::get<0>(lin_cold) && std::get<1>(lin_cold) == 256 &&
+                std::get<2>(lin_cold) > std::get<2>(nl_cold) && std::get<3>(lin_cold) == 2 &&
+                std::get<4>(lin_cold) >= 9,
+            "fully resident compute (flat/fast, cold): keeps 256-row passes and more GPU K/V (" +
+                std::to_string(std::get<1>(lin_cold)) + " rows vs " + std::to_string(std::get<1>(nl_cold)) + ", " +
+                std::to_string(std::get<2>(lin_cold)) + " positions vs " + std::to_string(std::get<2>(nl_cold)) +
+                ", opens " + std::to_string(std::get<3>(lin_cold)) + "): " + std::get<5>(lin_cold));
+      check(std::get<0>(lin_warm) && std::get<1>(lin_warm) == std::get<1>(lin_cold) &&
+                std::get<2>(lin_warm) == std::get<2>(lin_cold) && std::get<3>(lin_warm) == 1 &&
+                std::get<4>(lin_warm) == 0,
+            "fully resident compute (linear, warm): matches cold load in 1 open (" +
+                std::to_string(std::get<1>(lin_warm)) + " rows, " + std::to_string(std::get<2>(lin_warm)) +
+                " positions, opens " + std::to_string(std::get<3>(lin_warm)) + "): " + std::get<5>(lin_warm));
+      delegated.link_rate = nullptr;
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, saved_dir.c_str());
+#else
+      if (saved_dir.empty()) unsetenv(env::kStrataProfileDir);
+      else setenv(env::kStrataProfileDir, saved_dir.c_str(), 1);
+#endif
+      std::filesystem::remove_all(dir, ec);
+    }
     // The default context (8,192; the GPU cuts it to 5,120 beside every expert, 132 MiB short of all of it): an expert
     // fewer and the whole context, one reload.  Before: 5,120 tokens.  --ctx max, the model's whole context gigabytes
     // short, more than every expert holds: the shorter context stays, every expert with it.
