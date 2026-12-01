@@ -255,6 +255,15 @@ void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes) {
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p) {
   std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs.erase(p);
+  if (m->offload && m->offload->maps_experts()) {
+    int rows = 0;
+    for (const auto& [plan, g] : m->round_graphs) {
+      (void)g;
+      const int r = plan->width + 1;
+      if (r > 1 && r <= FLYX_MAX_ROWS && r > rows) rows = r;
+    }
+    m->offload->mapped_experts().set_planned_rows(rows);
+  }
 }
 
 namespace {

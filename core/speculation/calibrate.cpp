@@ -189,11 +189,15 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
       // the sample standard error; otherwise keep the fastest repetition as before.
       const int warm = 1, timed = std::max(1, grp.timed_rounds);
       const int reps = std::max(1, grp.repeats);
+      const bool use_given_drafts = grp.draft_tokens && !grp.draft_tokens->empty() && grp.widths &&
+                                    i < grp.widths->size() && (*grp.widths)[i] > 0;
+      const int seq_cap = static_cast<int>(prompt.size()) + Scratch::kRoom;
       double best = 0;
       std::vector<double> rep_samples;
       if (grp.se) rep_samples.reserve(static_cast<size_t>(reps));
       for (int rep = 0; ok && rep < reps; ++rep) {
         ok = start();
+        int seq_pos = static_cast<int>(prompt.size());
         double t0 = 0;
         int in_flight = 0;
         for (int k = 0; ok && k < warm + timed; ++k) {
@@ -205,10 +209,23 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
             if (!ok) break;
             t0 = os::now_ms();
           }
-          ok = call(api->launch(rounds[i], seq, &g));
-          if (++in_flight == FLYX_MAX_IN_FLIGHT && ok) {
-            ok = call(api->read(seq, &r));
-            --in_flight;
+          if (use_given_drafts) {
+            // ABI contract: gen.drafts is passed only with no other round in flight.
+            flyx_gen_params lg = g;
+            const int n_d = std::min((*grp.widths)[i], static_cast<int>(grp.draft_tokens->size()));
+            if (seq_pos + 1 + n_d <= seq_cap) {
+              lg.drafts = grp.draft_tokens->data();
+              lg.n_drafts = n_d;
+              lg.drafts_at = seq_pos + 1;
+            }
+            ok = call(api->launch(rounds[i], seq, &lg)) && call(api->read(seq, &r));
+            if (ok) seq_pos += std::max(1, int(r.n_tokens));
+          } else {
+            ok = call(api->launch(rounds[i], seq, &g));
+            if (++in_flight == FLYX_MAX_IN_FLIGHT && ok) {
+              ok = call(api->read(seq, &r));
+              --in_flight;
+            }
           }
         }
         while (ok && in_flight > 0) {
@@ -554,6 +571,151 @@ OffloadDrafterEval evaluate_offload_drafter(const std::vector<int>& widths, cons
   for (int d = 0; d < nd; ++d) {
     if (drafter_beats_reclaimed[static_cast<size_t>(d)]) ++ev.drafters_beating_reclaimed;
     if (ev.widest_kept_per_drafter[static_cast<size_t>(d)] > 0) ++ev.drafters_kept;
+  }
+  return ev;
+}
+
+OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, const std::vector<double>& lookup_ms,
+                                          const std::vector<double>& lookup_se, const std::vector<bool>& lookup_timed,
+                                          double plain_ms, double plain_se, bool plain_timed,
+                                          double plain_ms_no_lookup, const std::vector<double>& plain_ms_at_cap,
+                                          double hit_rate) {
+  OffloadLookupEval ev;
+  const size_t n = given_widths.size();
+  ev.keep_width.assign(n, false);
+  if (n == 0) return ev;
+
+  auto geom_expected = [](int w, double p) -> double {
+    double e = 1.0, p_pow = 1.0;
+    for (int k = 1; k <= w; ++k) {
+      p_pow *= p;
+      e += p_pow;
+    }
+    return e;
+  };
+
+  if (!plain_timed || plain_ms <= 0.0) {
+    ev.keep_width.assign(n, true);
+    ev.keep_any = true;
+    for (int w : given_widths)
+      if (w <= FLYX_MAX_ROWS - 1) ev.max_narrow_width = std::max(ev.max_narrow_width, w);
+    return ev;
+  }
+
+  constexpr double kNarrowPrior = 0.75;           // matches RoundChooser::lookup_accept_
+  constexpr double kWidePrior = 1.0 - 0.25 / 16;  // matches RoundChooser::kLookPriorMisses / kLookPriorDrafts
+  const double h = std::clamp(hit_rate, 1e-3, 1.0);
+  const double se_plain = plain_se > 0.0 ? plain_se : 0.0;
+  const double t_plain_0 = std::clamp(plain_ms_no_lookup, 0.0, plain_ms);
+
+  // First pass: evaluate narrow widths (<= FLYX_MAX_ROWS - 1) to find the widest narrow cap that beats disabling
+  // lookup (accounting for both per-hit speed and the permanent gather-buffer displacement penalty on misses).
+  size_t max_narrow_idx = n;
+  for (size_t i = 0; i < n; ++i) {
+    const int w = given_widths[i];
+    if (w <= 0 || w > FLYX_MAX_ROWS - 1) continue;
+    const bool timed = i < lookup_timed.size() && lookup_timed[i] && i < lookup_ms.size() && lookup_ms[i] > 0.0;
+    if (!timed) {
+      // Untimed width cannot be proven slower; keep conservatively.
+      if (w > ev.max_narrow_width) {
+        ev.max_narrow_width = w;
+        max_narrow_idx = i;
+      }
+      continue;
+    }
+    const double t_plain_cap =
+        (i < plain_ms_at_cap.size() && plain_ms_at_cap[i] > 0.0) ? std::min(plain_ms, plain_ms_at_cap[i]) : plain_ms;
+    const double scale = t_plain_cap / plain_ms;
+    const double l_est = lookup_ms[i] * scale;
+    const double se_l = (i < lookup_se.size() && lookup_se[i] > 0.0) ? lookup_se[i] * scale : 0.0;
+    const double exp_tok = geom_expected(w, kNarrowPrior);
+    const double hit_ms_tok = l_est / exp_tok;
+    const double sigma_delta_hit = std::hypot(se_l / exp_tok, se_plain);
+    const bool slower_on_hit = hit_ms_tok > t_plain_cap + sigma_delta_hit && (hit_ms_tok - t_plain_cap) > 1e-6;
+
+    const double e_blend = h * exp_tok + (1.0 - h);
+    const double blend_ms_tok = (h * l_est + (1.0 - h) * t_plain_cap) / e_blend;
+    const double penalty = std::max(0.0, t_plain_cap - t_plain_0);
+    const double delta = (h * exp_tok / e_blend) * (hit_ms_tok - t_plain_cap) + penalty;
+    const double sigma_delta = (h * exp_tok / e_blend) * sigma_delta_hit;
+    const bool slower_than_disabled = delta > sigma_delta && delta > 1e-6;
+
+    if (ev.best_hit_ms_per_tok == 0.0 || hit_ms_tok < ev.best_hit_ms_per_tok) ev.best_hit_ms_per_tok = hit_ms_tok;
+    if (ev.best_blended_ms_per_tok == 0.0 || blend_ms_tok < ev.best_blended_ms_per_tok)
+      ev.best_blended_ms_per_tok = blend_ms_tok;
+
+    if (!slower_on_hit && !slower_than_disabled && w > ev.max_narrow_width) {
+      ev.max_narrow_width = w;
+      max_narrow_idx = i;
+    }
+  }
+
+  if (ev.max_narrow_width == 0) {
+    ev.keep_any = false;
+    ev.dropped_any = true;
+    return ev;
+  }
+
+  // Second pass: under the selected narrow cap (max_narrow_width), keep every narrow width <= max_narrow_width
+  // that is not proven slower than plain decoding on a hit (narrower widths add zero extra gather rows), and keep
+  // wide widths (> FLYX_MAX_ROWS - 1) only if FLYX_MAX_ROWS - 1 survived and they beat plain decoding at kWidePrior.
+  const double t_plain_kept =
+      (max_narrow_idx < plain_ms_at_cap.size() && plain_ms_at_cap[max_narrow_idx] > 0.0)
+          ? std::min(plain_ms, plain_ms_at_cap[max_narrow_idx])
+          : plain_ms;
+  const double scale_kept = t_plain_kept / plain_ms;
+
+  for (size_t i = 0; i < n; ++i) {
+    const int w = given_widths[i];
+    if (w <= 0) continue;
+    if (w <= FLYX_MAX_ROWS - 1) {
+      if (w > ev.max_narrow_width) {
+        ev.dropped_any = true;
+        continue;
+      }
+      const bool timed = i < lookup_timed.size() && lookup_timed[i] && i < lookup_ms.size() && lookup_ms[i] > 0.0;
+      if (!timed) {
+        ev.keep_width[i] = true;
+        ev.keep_any = true;
+        continue;
+      }
+      const double l_est = lookup_ms[i] * scale_kept;
+      const double se_l = (i < lookup_se.size() && lookup_se[i] > 0.0) ? lookup_se[i] * scale_kept : 0.0;
+      const double exp_tok = geom_expected(w, kNarrowPrior);
+      const double hit_ms_tok = l_est / exp_tok;
+      const double sigma_delta_hit = std::hypot(se_l / exp_tok, se_plain);
+      const bool slower_on_hit = hit_ms_tok > t_plain_kept + sigma_delta_hit && (hit_ms_tok - t_plain_kept) > 1e-6;
+      if (!slower_on_hit) {
+        ev.keep_width[i] = true;
+        ev.keep_any = true;
+      } else {
+        ev.dropped_any = true;
+      }
+    } else {
+      // Wide lookup rounds (> FLYX_MAX_ROWS - 1) only fire after full runs of FLYX_MAX_ROWS - 1.
+      if (ev.max_narrow_width < FLYX_MAX_ROWS - 1) {
+        ev.dropped_any = true;
+        continue;
+      }
+      const bool timed = i < lookup_timed.size() && lookup_timed[i] && i < lookup_ms.size() && lookup_ms[i] > 0.0;
+      if (!timed) {
+        ev.keep_width[i] = true;
+        ev.keep_any = true;
+        continue;
+      }
+      const double l_est = lookup_ms[i] * scale_kept;
+      const double se_l = (i < lookup_se.size() && lookup_se[i] > 0.0) ? lookup_se[i] * scale_kept : 0.0;
+      const double exp_tok = geom_expected(w, kWidePrior);
+      const double hit_ms_tok = l_est / exp_tok;
+      const double sigma_delta_hit = std::hypot(se_l / exp_tok, se_plain);
+      const bool slower_on_hit = hit_ms_tok > t_plain_kept + sigma_delta_hit && (hit_ms_tok - t_plain_kept) > 1e-6;
+      if (!slower_on_hit) {
+        ev.keep_width[i] = true;
+        ev.keep_any = true;
+      } else {
+        ev.dropped_any = true;
+      }
+    }
   }
   return ev;
 }

@@ -301,10 +301,14 @@ bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot
   return payload && scale && layer.cpu_scales;
 }
 
-// plan_lowered serializes writers with the model graph mutex. A sequence freezes its row capacity
+// plan_lowered and forget_graphs serialize writers with the model graph mutex. A sequence freezes its row capacity
 // before sizing its arena and uses ordinary mapped loads for a wider plan lowered later.
 void ExpertAddressSpace::note_rows(int rows) {
   if (rows > 1 && rows <= FLYX_MAX_ROWS && rows > planned_rows()) max_rows_.store(rows, std::memory_order_relaxed);
+}
+
+void ExpertAddressSpace::set_planned_rows(int rows) {
+  max_rows_.store((rows > 1 && rows <= FLYX_MAX_ROWS) ? rows : 0, std::memory_order_relaxed);
 }
 
 bool ExpertAddressSpace::holds(std::pair<int, int> layer, int weight) const {

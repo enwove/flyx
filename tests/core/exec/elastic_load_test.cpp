@@ -220,6 +220,7 @@ struct HookPlanMeta {
   int width = 0;
   int drafter_kind = 0;  // 0 = plain/given, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_MTP, ...
   bool is_adaptive = false;
+  bool is_given = false;
 };
 std::vector<int> g_open_block_kinds;
 std::unordered_map<flyx_plan*, HookPlanMeta> g_plan_meta;
@@ -227,6 +228,8 @@ bool g_allow_adaptive_mock = false;
 int g_adaptive_lowered = 0;
 int g_adaptive_freed = 0;
 std::vector<int> g_last_adaptive_checkpoints;
+bool g_size_add_gather = false;
+int g_given_non_null_drafts = 0;
 std::function<int(int drafter_kind, int width, bool is_adaptive)> g_round_delay_us_fn;
 
 
@@ -477,6 +480,7 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
     meta.width = p->width;
     meta.is_adaptive = adaptive_req;
     for (int i = 0; i < p->n_nodes; ++i) {
+      if (p->nodes[i].kind == FLYX_NODE_GIVEN) meta.is_given = true;
       if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->nodes[i].block >= 0 &&
           size_t(p->nodes[i].block) < g_open_block_kinds.size()) {
         meta.drafter_kind = g_open_block_kinds[size_t(p->nodes[i].block)];
@@ -501,9 +505,10 @@ void hook_plan_free(flyx_plan* p) {
 }
 
 int hook_round_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  HookPlanMeta meta;
+  if (auto it = g_plan_meta.find(p); it != g_plan_meta.end()) meta = it->second;
+  if (meta.is_given && g && g->drafts && g->n_drafts > 0) ++g_given_non_null_drafts;
   if (g_round_delay_us_fn) {
-    HookPlanMeta meta;
-    if (auto it = g_plan_meta.find(p); it != g_plan_meta.end()) meta = it->second;
     const int delay_us = g_round_delay_us_fn(meta.drafter_kind, meta.width, meta.is_adaptive);
     if (delay_us > 0) {
       const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us);
@@ -538,6 +543,14 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     }
   }
   if (!rc && g_session_bytes) out->device = g_session_bytes;
+  if (!rc && g_size_add_gather && g_est_gather_row > 0) {
+    int planned_rows = 0;
+    for (const auto& [_, pm] : g_plan_meta) {
+      const int r = pm.width + 1;
+      if (r > 1 && r <= FLYX_MAX_ROWS && r > planned_rows) planned_rows = r;
+    }
+    out->device += uint64_t(planned_rows) * g_est_gather_row;
+  }
   if (!rc && g_extra_fn) {
     const uint32_t used = g_layer_caps ? g_used_layers : g_used_experts;
     const int kept = used ? std::min(int(used - 1), g_model_experts) : g_model_experts;
@@ -879,6 +892,8 @@ void reset_hooks() {
   g_adaptive_lowered = 0;
   g_adaptive_freed = 0;
   g_last_adaptive_checkpoints.clear();
+  g_size_add_gather = false;
+  g_given_non_null_drafts = 0;
   g_round_delay_us_fn = nullptr;
   g_target_options.clear();
   g_kv_row_bytes = 0;
@@ -1011,6 +1026,7 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
     EngineOptions eo = setup(4096);
     eo.speculative = true;
     eo.lookup = true;
+    eo.lookup_given = true;
     g_est_session_less = 64ull << 20;
     g_est_gather_row = 4ull << 20;
     Engine e;
@@ -3510,6 +3526,175 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
     run_explicit("", true, true, 4, "none", 2,
                  "auto-fetched companion drafter file is auto-disabled after offload calibration");
     run_explicit("mtp", false, false, -1, "mtp", 1, "explicit --drafter mtp is preserved even when slow");
+  }
+
+  // 8) Prompt lookup offload evaluation: unit tests for evaluate_offload_lookup() plus end-to-end gather-buffer
+  //    reclamation, narrow width capping, explicit --lookup preservation, and combined drafter+lookup disable.
+  {
+    // 8a) Unit tests for spec::evaluate_offload_lookup().
+    {
+      // Zero displacement penalty (plain_ms_no_lookup == plain_ms): 1-sigma hysteresis keeps borderline w=3,
+      // drops clearly slower w=7 and w=15, and drops wide w=31 when w=15 is dropped.
+      // geom_expected(3, 0.75) = 2.734375 -> 28.0 / 2.734375 = 10.24 ms/tok vs plain 10.0 (SE 0.4 -> within 1-sigma).
+      const std::vector<int> gw = {3, 7, 15, 31};
+      const std::vector<double> lms = {28.0, 50.0, 60.0, 40.0};
+      const std::vector<double> lse = {0.5, 0.3, 0.3, 0.3};
+      const std::vector<bool> ltimed = {true, true, true, true};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 10.0, 0.4, true, 10.0, {});
+      check(ev.keep_any && ev.dropped_any && ev.max_narrow_width == 3 && ev.keep_width[0] && !ev.keep_width[1] &&
+                !ev.keep_width[2] && !ev.keep_width[3],
+            "evaluate_offload_lookup: 1-sigma hysteresis keeps borderline w=3 and drops slower w=7/15 and dependent "
+            "wide w=31");
+    }
+    {
+      // Gather-buffer displacement penalty: plain drops from 20.0 ms to 15.0 ms without lookup (5.0 ms penalty).
+      // Even though w=3 hits at 12.0 ms/tok (< 20.0 ms), 10% hit rate cannot repay 5.0 ms penalty on 90% misses ->
+      // disables all lookup widths.
+      const std::vector<int> gw = {3, 7, 15};
+      const std::vector<double> lms = {32.8, 70.0, 120.0};
+      const std::vector<double> lse = {0.2, 0.2, 0.2};
+      const std::vector<bool> ltimed = {true, true, true};
+      const std::vector<double> t_cap = {18.5, 19.2, 20.0};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 20.0, 0.2, true, 15.0, t_cap);
+      check(!ev.keep_any && ev.dropped_any && ev.max_narrow_width == 0,
+            "evaluate_offload_lookup: permanent gather-buffer displacement penalty disables lookup");
+    }
+    {
+      // Narrower width wins: w=3 is fast (4.0 ms -> ~1.46 ms/tok) and small penalty (0.5 ms vs disabled), while
+      // w=7 and w=15 are slow -> caps to max_narrow_width == 3.
+      const std::vector<int> gw = {3, 7, 15, 31};
+      const std::vector<double> lms = {4.0, 60.0, 120.0, 80.0};
+      const std::vector<double> lse = {0.1, 0.2, 0.2, 0.2};
+      const std::vector<bool> ltimed = {true, true, true, true};
+      const std::vector<double> t_cap = {18.0, 19.0, 20.0, 20.0};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 20.0, 0.1, true, 17.5, t_cap);
+      check(ev.keep_any && ev.dropped_any && ev.max_narrow_width == 3 && ev.keep_width[0] && !ev.keep_width[1] &&
+                !ev.keep_width[2] && !ev.keep_width[3],
+            "evaluate_offload_lookup: caps to narrow width w=3 when w=3 beats reclaimed plain and w>=7 lose");
+    }
+
+    // 8b) End-to-end mapped MoE offload with gather-buffer displacement (32 MiB/row -> 16 rows = 512 MiB = 4 experts).
+    auto setup_lookup = [&](double mapped_rate, std::function<int(int, int, bool)> delay_fn) {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 256ull << 20;
+      g_dflash_savings = 0;
+      g_session_bytes = 256ull << 20;
+      g_est_gather_row = 32ull << 20;  // 16 rows = 512 MiB (4 experts), 4 rows = 128 MiB (1 expert)
+      g_size_add_gather = true;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = mapped_rate;
+      // Room for target (2 GiB) + 8 experts (1 GiB) + session (256 MiB) + 256-row prefill + 64 MiB.
+      // With 16-row lookup gather buffers (512 MiB), only 4 experts fit; 4-row cap fits 7; disabled fits all 8!
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = std::move(delay_fn);
+    };
+    auto find_adj = [](const Engine& e, const std::string& kind) -> const LoadAdjustment* {
+      for (const auto& a : e.load_adjustments())
+        if (a.kind == kind) return &a;
+      return nullptr;
+    };
+
+    std::string err;
+    {  // Default lookup=true (auto): slow lookup disabled, reclaims all 16 gather rows -> 8 experts, real drafts sent.
+      setup_lookup(35e6, [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 20000;
+        return 40000;
+      });
+      EngineOptions eo = base_opts();
+      eo.drafter = "none";
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      const LoadAdjustment* la = find_adj(e, "lookup");
+      check(loaded && kept == 8 && e.lookup_widths().empty() && g_given_non_null_drafts > 0 && la && la->from == "on" &&
+                la->to == "off" && tokens(e) == plain_ref_tokens,
+            "offload lookup auto-disables when slower, passes real calibration drafts, reclaims all 8 experts, and "
+            "matches plain tokens (kept=" +
+                std::to_string(kept) + ", drafts=" + std::to_string(g_given_non_null_drafts) + "): " + err);
+    }
+    {  // Narrower lookup width wins: w=3 fast, w>=7 slow -> caps to {3}, shrinks gather buffers -> 7 experts.
+      setup_lookup(200e6, [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 20000;
+        if (w <= 3) return 100;
+        return 150000;
+      });
+      EngineOptions eo = base_opts();
+      eo.drafter = "none";
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      const LoadAdjustment* la = find_adj(e, "lookup");
+      const std::vector<int> expect_w = {3};
+      check(loaded && kept == 7 && e.lookup_widths() == expect_w && la && la->from == "on" && la->to == "max 3" &&
+                tokens(e) == plain_ref_tokens,
+            "offload lookup caps to winning narrow width {3}, shrinks gather buffers to reclaim 7 experts, and "
+            "matches plain tokens (kept=" +
+                std::to_string(kept) + ", n_w=" + std::to_string(e.lookup_widths().size()) + "): " + err);
+    }
+    {  // Explicit --lookup (lookup_given = true): preserved in 1 open even when slow, advisory warning only.
+      setup_lookup(35e6, [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 20000;
+        return 40000;
+      });
+      EngineOptions eo = base_opts();
+      eo.drafter = "none";
+      eo.lookup = true;
+      eo.lookup_given = true;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      check(loaded && kept == 4 && !e.lookup_widths().empty() && g_open_calls == 1 && !find_adj(e, "lookup") &&
+                tokens(e) == plain_ref_tokens,
+            "explicit --lookup preserves lookup in 1 open even when slower on offload (kept=" + std::to_string(kept) +
+                ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+    {  // Explicit --no-lookup: 0 gather buffers, 8 experts in 1 open.
+      setup_lookup(35e6, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 40000; });
+      EngineOptions eo = base_opts();
+      eo.drafter = "none";
+      eo.lookup = false;
+      eo.lookup_given = true;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      check(loaded && kept == 8 && e.lookup_widths().empty() && g_open_calls == 1 && !find_adj(e, "lookup") &&
+                tokens(e) == plain_ref_tokens,
+            "explicit --no-lookup allocates 0 gather buffers and fits all 8 experts in 1 open (kept=" +
+                std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+    {  // 8c) Combined slow recommended DFlash2 + slow default lookup -> both disabled, all 8 experts reclaimed,
+       //     and drafter adjustment text updated from "running with prompt lookup" to "running plain decoding".
+      setup_lookup(35e6, [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 20000;
+        return 40000;
+      });
+      EngineOptions eo = base_opts();
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      const LoadAdjustment* da = find_adj(e, "drafter");
+      const LoadAdjustment* la = find_adj(e, "lookup");
+      const bool stale_lookup_msg = da && da->detail.find("running with prompt lookup") != std::string::npos;
+      check(loaded && std::string_view(e.drafter()) == "none" && kept == 8 && e.lookup_widths().empty() && da && la &&
+                la->to == "off" && !stale_lookup_msg && tokens(e) == plain_ref_tokens,
+            "combined slow recommended drafter + slow default lookup disables both, reclaims all 8 experts, and "
+            "updates drafter adjustment text (drafter=" +
+                std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+    }
   }
   {
     std::error_code ec;

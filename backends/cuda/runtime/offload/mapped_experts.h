@@ -98,6 +98,7 @@ public:
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
   void note_rows(int rows);
+  void set_planned_rows(int rows);
   int planned_rows() const { return max_rows_.load(std::memory_order_relaxed); }
   void init_prefill(flyx_bmodel* model, const std::array<size_t, 2>& slots);
   void count_resident(size_t routes);

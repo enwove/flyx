@@ -56,6 +56,7 @@ All commands that load a model share the parser in `apps/common/engine_flags.cpp
 | `--width` | `N` (`0..64`) | adaptive | Pin model drafter width (up to drafter max). Prompt lookup still runs unless `--no-lookup`, but not beside a DV drafter: its widest tree of at most `N` drafts then runs every round. |
 | `--cycle` | `I,J,...` | off | Measurements and tests: launch these rounds in turn (indices into the rounds `-v` lists), no lookup round, instead of the controller's choice. An index past the rounds fails the load. |
 | `--no-spec` | flag | off | Disable all speculative decoding (drafters + lookup). |
+| `--lookup` | flag | on (auto) | Explicitly enable prompt-lookup rounds and keep them even when weight offloading makes them slower than plain decoding (logging a warning instead of capping or disabling lookup to reclaim gather-buffer VRAM). |
 | `--no-lookup` | flag | off | Disable prompt-lookup rounds (15 drafts, wider with the `wide` backend option) on repeated text. |
 | `--draft-trees` | flag | off (on with a DSpark drafter on a Qwen3 or Llama target, or an EAGLE-4 drafter) | Enable best-first draft trees (DFlash2, DSpark, EAGLE-4) alongside chains, chosen per round by measured cost and acceptance (also `FLYX_DRAFT_TREES=1`). |
 | `--no-draft-trees` | flag | off | Chains only, even with a DSpark or EAGLE-4 drafter (also `FLYX_DRAFT_TREES=0`). |
@@ -156,7 +157,7 @@ The engine and server register their environment variables in `core/os/env.h`. E
 | `FLYX_BACKEND_OPTIONS` | `K=V,K2=V2` | Prepended before `--backend-opt` flags. |
 | `FLYX_DRAFTER` | `mtp` \| `dflash2` \| `dflash` \| `dspark` \| `dspine` \| `eagle4` \| `dv` \| `all` \| `none` | Default drafter mode when `--drafter` is unset. |
 | `FLYX_ACTIVATIONS` | `exact` \| `nvfp4` | Default activation mode when `--activations` is unset. |
-| `FLYX_LOOKUP` | `0` \| `1` | Enable/disable prompt lookup (`0` = `--no-lookup`). |
+| `FLYX_LOOKUP` | `0` \| `1` | Explicitly enable or disable prompt lookup (`1` = `--lookup`, `0` = `--no-lookup`). |
 | `FLYX_DRAFT_TREES` | `0` \| `1` | Enable/disable draft trees (`1` = `--draft-trees`, `0` = `--no-draft-trees`; unset: on with a DSpark drafter on a Qwen3 or Llama target, or an EAGLE-4 drafter on a Qwen3, Qwen3.5/3.8 or Llama target, EAGLE-4's under `--kv-method auto` only where the whole context reads exactly). |
 | `FLYX_ADAPTIVE` | `0` \| `1` | Enable/disable intra-round confidence optimal stopping on adaptive drafter plans (`1`, default). Enabled for sequential drafters (MTP) and for drafters (DSpark, with step-wise Markov early stopping and optimal prefix verification, and DFlash2) on targets whose verify cost scales steeply with width (such as sparse MoE `inkling2_loop`, across checkpoints up to the drafter's trained block `{1, 2, 3, 5, 7}`, with sustained high-acceptance runs widening past the trained block when supported); dense targets paired with block drafters (DFlash2) verify the chooser's fixed widths. |
 | `FLYX_LEARN_COSTS` | `0` \| `1` | Learn each round's cost at the context from the rounds a session reads alone (`1`, default), the load's timings the start; `0` keeps the load's timings throughout. The output is the same either way. |

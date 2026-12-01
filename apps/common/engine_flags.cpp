@@ -106,8 +106,8 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     eo->backend = value();
   } else if (a == "--no-spec") {
     eo->speculative = false;
-  } else if (a == "--no-lookup") {
-    eo->lookup = false;
+  } else if (a == "--lookup" || a == "--no-lookup") {
+    eo->lookup = a == "--lookup";
     eo->lookup_given = true;
   } else if (a == "--draft-trees" || a == "--no-draft-trees") {
     eo->draft_trees = a == "--draft-trees";
@@ -218,7 +218,9 @@ std::string engine_flags_help(int ctx) {
          "  --plan-switch M      per-request residency and K/V placement switching: auto (default: on), on or off\n"
          "  --backend-opt K=V    a backend option (repeatable; also FLYX_BACKEND_OPTIONS=K=V,...)\n"
          "  --no-spec            plain decoding, ignore the drafter\n"
-         "  --no-lookup          no rounds drafted from the text itself where it repeats\n"
+         "  --lookup             keep rounds drafted from repeated text even while offloading weights (also\n"
+         "                       FLYX_LOOKUP=1)\n"
+         "  --no-lookup          no rounds drafted from the text itself where it repeats (also FLYX_LOOKUP=0)\n"
          "  --draft-trees        the drafter also drafts trees (DFlash2, DSpark: its candidates, best first; EAGLE-4:\n"
          "                       a beam a step), chosen per round by cost and acceptance like its chains (also\n"
          "                       FLYX_DRAFT_TREES=1); on by default with a DSpark drafter on a Qwen3 or Llama target\n"

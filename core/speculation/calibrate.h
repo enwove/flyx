@@ -28,6 +28,11 @@ struct TimedGroup {
   std::vector<double>* se = nullptr;
   // Timed rounds per repetition (default 3).
   int timed_rounds = 3;
+  // Optional round widths and diverse draft tokens for FLYX_NODE_GIVEN plans (prompt lookup):
+  // when non-null, launches each round with in_flight == 0 (per ABI contract) and g.drafts pointing to
+  // real prompt tokens instead of repeated token 0, so sparse-MoE lookup rounds route distinct tokens.
+  const std::vector<int>* widths = nullptr;
+  const std::vector<int32_t>* draft_tokens = nullptr;
 };
 
 // Milliseconds per round for each group of rounds (named by `labels`, e.g. "mtp 3") on one shared scratch sequence
@@ -121,5 +126,35 @@ OffloadDrafterEval evaluate_offload_drafter(const std::vector<int>& widths, cons
                                             const std::vector<double>& round_se, const std::vector<bool>& round_timed,
                                             size_t plain_idx, double plain_ms_est, int n_drafters,
                                             const OffloadAcceptStats& stats);
+
+// Result of evaluating prompt lookup rounds against plain decoding while offloading weights.
+struct OffloadLookupEval {
+  // True for each lookup width kept under the selected narrow cap.
+  std::vector<bool> keep_width;
+  // Widest kept narrow lookup width (<= FLYX_MAX_ROWS - 1), or 0 when prompt lookup should be disabled.
+  int max_narrow_width = 0;
+  // Lowest blended ms/token across timed narrow lookup widths (0 if none timed).
+  double best_blended_ms_per_tok = 0.0;
+  // Lowest per-hit ms/token across timed narrow lookup widths (0 if none timed).
+  double best_hit_ms_per_tok = 0.0;
+  bool keep_any = false;
+  bool dropped_any = false;
+};
+
+// Evaluates prompt lookup widths against plain decoding while offloading weights:
+// - Narrow widths (<= FLYX_MAX_ROWS - 1) use RoundChooser's default continuation prior (p = 0.75); wide widths
+//   (> FLYX_MAX_ROWS - 1) use p = 63/64 (RoundChooser's wide-copy prior) and survive only if FLYX_MAX_ROWS - 1
+//   survives (RoundChooser enters wide mode only after full runs of FLYX_MAX_ROWS - 1).
+// - plain_ms_no_lookup is the estimated plain latency when lookup is disabled and its gather buffers are reclaimed;
+//   plain_ms_at_cap[k] is the estimated plain latency when lookup is capped to given_widths[k].
+// - Blended ms/tok prices the permanent gather-buffer displacement penalty on non-lookup rounds (1 - hit_rate)
+//   against the gain on lookup hits (hit_rate), with propagated 1-sigma SE from lookup_se and plain_se.  When
+//   plain_ms_at_cap[k] == plain_ms_no_lookup (no displaced weights), hit_rate cancels identically and the decision
+//   reduces to per-hit ms/tok vs plain_ms with 1-sigma SE.
+OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, const std::vector<double>& lookup_ms,
+                                          const std::vector<double>& lookup_se, const std::vector<bool>& lookup_timed,
+                                          double plain_ms, double plain_se, bool plain_timed,
+                                          double plain_ms_no_lookup, const std::vector<double>& plain_ms_at_cap,
+                                          double hit_rate = 0.10);
 
 }  // namespace flyx::spec

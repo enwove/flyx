@@ -600,6 +600,9 @@ class Engine {
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
   bool offloading_weights_ = false;         // current open offloads target experts or dense layers
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
+  std::vector<double> lookup_ms_se_;        // ... sample SE across timing repetitions (ms; 0 when single rep)
+  std::vector<bool> lookup_timed_;          // ... whether each lookup plan was timed
+  int lookup_max_width_ = -1;               // active prompt lookup width cap (-1: uncapped, 0: disabled)
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()

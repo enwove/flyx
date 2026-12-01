@@ -2538,6 +2538,116 @@ void resource_oom_and_retry() {
   device_lost_for_test(-1);
   reset_resource_faults();
 }
+
+void gather_rows_shrink_on_plan_free() {
+  using namespace flyx::cuda;
+  constexpr int H = 256, I = 256, V = 64, E = 8;
+  std::vector<uint16_t> embed_w(size_t(V) * H, 0x3c00);
+  std::vector<uint16_t> norm_w(H, 0x3f80);
+  std::vector<uint16_t> router_w(size_t(E) * H, 0x3c00);
+  std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0x3c00);
+  std::vector<uint16_t> down_w(size_t(E) * H * I, 0x3c00);
+  std::vector<uint16_t> head_w(size_t(V) * H, 0x3c00);
+
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_BF16, 1, {H}, norm_w.data(), norm_w.size() * 2};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gu{"gate_up", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
+  flyx_tensor_view tv_down{"down", FLYX_DT_BF16, 3, {E, H, I}, down_w.data(), down_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_down}, {&tv_head}};
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 2;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = 3;
+  mb.down = 4;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 6;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options opts{};
+  opts.options = "head_cert=0,blocks=bf16,expert_profile=0";
+  opts.gpu_experts_plus_one = flyx_encode_cap(4);
+  flyx_bmodel* m = nullptr;
+  require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open tiny MoE model for gather_rows_shrink_on_plan_free");
+  flyx_plan *rd0 = nullptr, *rd3 = nullptr, *rd15 = nullptr;
+  auto cleanup = [&]() {
+    if (rd15) api->plan_free(rd15);
+    if (rd3) api->plan_free(rd3);
+    if (rd0) api->plan_free(rd0);
+    if (m) api->close(m);
+  };
+  try {
+    if (!m->offload || !m->offload->maps_experts()) {
+      cleanup();
+      return;
+    }
+    const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+    const flyx_node rd0_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                   {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+    const flyx_program rd0_prog{FLYX_PHASE_ROUND, 0, 1, 5, rd0_nodes, 0, nullptr, 0};
+    const flyx_node rd3_nodes[] = {{FLYX_NODE_GIVEN, -1, 3, 0}, {FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0},
+                                   {FLYX_NODE_RUN, 2, 0, 0}, {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+    const flyx_program rd3_prog{FLYX_PHASE_ROUND, 3, 4, 6, rd3_nodes, 0, nullptr, 0};
+    const flyx_node rd15_nodes[] = {{FLYX_NODE_GIVEN, -1, 15, 0}, {FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0},
+                                    {FLYX_NODE_RUN, 2, 0, 0}, {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+    const flyx_program rd15_prog{FLYX_PHASE_ROUND, 15, 16, 6, rd15_nodes, 0, nullptr, 0};
+
+    require(api->lower(m, &rd0_prog, &rd0) == 0, "lower w=0 round");
+    flyx_seq_size sz0{};
+    require(api->seq_size(m, &layout, &sz0) == 0, "seq_size with w=0 only");
+    require(m->offload->mapped_experts().planned_rows() == 0, "w=0 only plans 0 gather rows");
+
+    require(api->lower(m, &rd3_prog, &rd3) == 0 && api->lower(m, &rd15_prog, &rd15) == 0,
+            "lower w=3 and w=15 given rounds");
+    flyx_seq_size sz16{};
+    require(api->seq_size(m, &layout, &sz16) == 0, "seq_size with w=15");
+    require(m->offload->mapped_experts().planned_rows() == 16 && sz16.device > sz0.device,
+            "w=15 plans 16 gather rows and increases seq_size");
+
+    api->plan_free(rd15);
+    rd15 = nullptr;
+    flyx_seq_size sz4{};
+    require(api->seq_size(m, &layout, &sz4) == 0, "seq_size after freeing w=15");
+    require(m->offload->mapped_experts().planned_rows() == 4 && sz4.device < sz16.device && sz4.device > sz0.device,
+            "freeing w=15 shrinks planned_rows to 4 and reduces seq_size");
+
+    api->plan_free(rd3);
+    rd3 = nullptr;
+    flyx_seq_size sz_back{};
+    require(api->seq_size(m, &layout, &sz_back) == 0, "seq_size after freeing w=3");
+    require(m->offload->mapped_experts().planned_rows() == 0 && sz_back.device == sz0.device,
+            "freeing w=3 shrinks planned_rows back to 0 and restores plain seq_size");
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -2606,6 +2716,7 @@ int main(int argc, char** argv) {
     generic_expert_prior();
     page_move_faults();
     refused_page_moves();
+    gather_rows_shrink_on_plan_free();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
