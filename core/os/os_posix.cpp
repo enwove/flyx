@@ -109,15 +109,44 @@ bool DirectFile::open(const std::string& path, std::string* err) {
   if (fstat(fd, &st) != 0 || st.st_size <= 0) {
     set_err(err, path + ": cannot stat or empty");
     ::close(fd);
+    direct_ = false;
     return false;
   }
   size_ = static_cast<uint64_t>(st.st_size);
+#if defined(__linux__) && defined(STATX_DIOALIGN)
+  struct statx stx {};
+  if (statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 && (stx.stx_mask & STATX_DIOALIGN)) {
+    const size_t dio = std::max<size_t>(stx.stx_dio_mem_align, stx.stx_dio_offset_align);
+    if (dio > 0) {
+      size_t align = kDefaultAlignment;
+      while (align < dio) align *= 2;
+      alignment_ = align;
+    }
+  } else
+#endif
+  if (st.st_blksize > 0) {
+    const size_t blk = static_cast<size_t>(st.st_blksize);
+    if (blk <= (64u << 10)) {
+      size_t align = kDefaultAlignment;
+      while (align < blk) align *= 2;
+      alignment_ = align;
+    }
+  }
   if (direct_) {
     // Some filesystems (e.g. tmpfs/overlayfs) accept O_DIRECT on open but reject aligned pread with EINVAL.
-    alignas(kDefaultAlignment) uint8_t probe[kDefaultAlignment];
+    void* probe = alloc_aligned(alignment_, alignment_);
+    if (!probe) {
+      ::close(fd);
+      size_ = 0;
+      direct_ = false;
+      set_err(err, path + ": probe allocation failed");
+      return false;
+    }
     ssize_t r = 0;
     do { r = pread(fd, probe, alignment_, 0); } while (r < 0 && errno == EINTR);
-    if (r < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
+    const int why = errno;
+    free_aligned(probe);
+    if (r < 0 && (why == EINVAL || why == EOPNOTSUPP)) {
       ::close(fd);
       fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
       if (fd < 0) {
@@ -128,7 +157,6 @@ bool DirectFile::open(const std::string& path, std::string* err) {
       }
       direct_ = false;
     } else if (r <= 0) {
-      const int why = errno;
       ::close(fd);
       size_ = 0;
       direct_ = false;
@@ -338,8 +366,9 @@ bool MappedFile::read_direct(uint64_t offset, void* data, size_t n) const {
 
 bool MappedFile::read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const {
   if (const DirectFile* df = ensure_direct()) return df->read_pages_batch(reqs, count, nullptr);
+  if (count > 0 && !reqs) return false;
   for (size_t i = 0; i < count; ++i) {
-    if (reqs[i].offset >= size_) return false;
+    if (!reqs[i].dst || reqs[i].bytes == 0 || reqs[i].offset >= size_) return false;
     const size_t want = static_cast<size_t>(std::min<uint64_t>(reqs[i].bytes, size_ - reqs[i].offset));
     if (!read_at(reqs[i].offset, reqs[i].dst, want)) return false;
     if (want < reqs[i].bytes) std::memset(static_cast<uint8_t*>(reqs[i].dst) + want, 0, reqs[i].bytes - want);

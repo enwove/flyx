@@ -1799,10 +1799,11 @@ void ple_prefetch_begin(const Pass& ps, const PleBlock& b) {
   CK(cudaMemcpyAsync(b0.ids, buf.ple_ids, size_t(n0) * sizeof(int), cudaMemcpyDeviceToHost, ple_st));
   CK(cudaLaunchHostFunc(ple_st, ple_issue_cb, &b0.ops[rows0]));
 
+  int rows1 = 0;
   // When a pass spans multiple chunks (prefill), kick off chunk 1 on the background I/O pool
   // before collecting chunk 0 so both chunks overlap with Embed + Layer 0 and with each other.
   if (R > kPleStage) {
-    const int rows1 = std::min(kPleStage, R - kPleStage);
+    rows1 = std::min(kPleStage, R - kPleStage);
     const int n1 = rows1 * heads;
     auto& b1 = stage.bufs[1];
     CK(cudaMemcpyAsync(b1.ids, buf.ple_ids + size_t(kPleStage) * heads, size_t(n1) * sizeof(int),
@@ -1816,6 +1817,22 @@ void ple_prefetch_begin(const Pass& ps, const PleBlock& b) {
 
   ps.res->ple_prefetched = true;
   ps.res->ple_prefetched_state = b.state;
+  ps.res->ple_prefetched_rows1 = rows1;
+}
+
+void ple_prefetch_discard(const Pass& ps) {
+  if (!ps.res || !ps.res->ple_prefetched) return;
+  auto* s = ps.s;
+  cudaStream_t ple_st = s->ple_side.st;
+  if (ps.res->ple_prefetched_rows1 > 0 && ps.res->ple_prefetched_state >= 0) {
+    auto& b1 = s->ple_stages.at(ps.res->ple_prefetched_state).bufs[1];
+    CK(cudaLaunchHostFunc(ple_st, ple_collect_cb, &b1.ops[ps.res->ple_prefetched_rows1]));
+  }
+  CK(cudaEventRecord(s->ple_side.join, ple_st));
+  CK(cudaStreamWaitEvent(ps.v.L.st, s->ple_side.join, 0));
+  ps.res->ple_prefetched = false;
+  ps.res->ple_prefetched_state = -1;
+  ps.res->ple_prefetched_rows1 = 0;
 }
 
 void ple_layer(const Pass& ps, const PleBlock& b) {
@@ -1833,11 +1850,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
     ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st);
   } else if (ps.res && s->ple_side.st && st == s->st) {
     if (!ps.res->ple_prefetched || ps.res->ple_prefetched_state != b.state) {
-      if (ps.res->ple_prefetched) {
-        CK(cudaEventRecord(s->ple_side.join, s->ple_side.st));
-        CK(cudaStreamWaitEvent(st, s->ple_side.join, 0));
-        ps.res->ple_prefetched = false;
-      }
+      if (ps.res->ple_prefetched) ple_prefetch_discard(ps);
       ple_prefetch_begin(ps, b);
     }
     auto& stage = s->ple_stages.at(b.state);
@@ -1875,6 +1888,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
     CK(cudaStreamWaitEvent(st, s->ple_side.join, 0));
     ps.res->ple_prefetched = false;
     ps.res->ple_prefetched_state = -1;
+    ps.res->ple_prefetched_rows1 = 0;
   } else {
     ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
     auto& stage = s->ple_stages.at(b.state);

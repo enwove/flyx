@@ -31,8 +31,12 @@
 namespace flyx::backends {
 
 struct PackedRowsOptions {
-  size_t io_threads = 4;            // dedicated background I/O workers (0 = inline on caller thread)
-  bool keepalive = false;           // optional NVMe APST keep-alive (periodic idle 4 KiB read)
+  // Heuristic worker count: 4 concurrent 4 KiB unbuffered readers saturate typical NVMe random-read
+  // latency hiding without oversubscribing small host CPUs (0 runs page reads inline on caller thread).
+  size_t io_threads = 4;
+  // Opt-in only (default off so idle servers never defeat NVMe APST sleep or poll network storage).
+  bool keepalive = false;
+  // Heuristic idle interval matching common NVMe APST power-state transitions when keepalive is enabled.
   uint32_t keepalive_interval_ms = 200;
 };
 
@@ -41,6 +45,8 @@ struct PackedRowsOptions {
 // cache hot rows in an 8-way set-associative CLOCK cache, and support async issue()/collect().
 class PackedRows {
  public:
+  // Heuristic 8-way associativity: cuts n-gram hash conflicts vs direct-mapped caches while keeping
+  // per-set linear tag scans and CLOCK sweeps within a single cache line.
   static constexpr int kWays = 8;
   static constexpr size_t kPageSize = 4096;
   using Options = PackedRowsOptions;
@@ -198,50 +204,31 @@ class PackedRows {
         payload_.resize(sets_ * kWays * stride_);
       }
     }
-    io_threads_ = opts.io_threads;
-    if (io_threads_ > 0) {
-      if (!slab_.allocate(io_threads_ * kPageSize, kPageSize))
-        throw std::runtime_error("PLE: failed to allocate aligned page slab");
-      workers_.reserve(io_threads_);
-      for (size_t w = 0; w < io_threads_; ++w) {
-        workers_.emplace_back([this, w] { worker_loop(w); });
+    try {
+      io_threads_ = opts.io_threads;
+      if (io_threads_ > 0) {
+        if (!slab_.allocate(io_threads_ * kPageSize, kPageSize))
+          throw std::runtime_error("PLE: failed to allocate aligned page slab");
+        workers_.reserve(io_threads_);
+        for (size_t w = 0; w < io_threads_; ++w) {
+          workers_.emplace_back([this, w] { worker_loop(w); });
+        }
       }
+      last_io_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+      if (opts.keepalive) set_keepalive(true, opts.keepalive_interval_ms);
+    } catch (...) {
+      shutdown();
+      throw;
     }
-    last_io_ns_.store(steady_now_ns(), std::memory_order_relaxed);
-    if (opts.keepalive) set_keepalive(true, opts.keepalive_interval_ms);
   }
 
-  ~PackedRows() {
-    set_keepalive(false);
-    if (!workers_.empty()) {
-      {
-        std::lock_guard<std::mutex> lk(queue_mu_);
-        stop_workers_ = true;
-      }
-      queue_cv_.notify_all();
-      for (auto& t : workers_) {
-        if (t.joinable()) t.join();
-      }
-      // Fail any unstarted batches cleanly so no waiter can stall.
-      std::deque<std::shared_ptr<BatchState>> leftover;
-      {
-        std::lock_guard<std::mutex> lk(queue_mu_);
-        leftover.swap(queue_);
-      }
-      for (auto& batch : leftover) {
-        std::lock_guard<std::mutex> lk(batch->mu);
-        if (!batch->failed.exchange(true, std::memory_order_acq_rel)) batch->error = "PLE: reader closed";
-        batch->done_pages.store(batch->pages.size(), std::memory_order_release);
-        batch->cv.notify_all();
-      }
-    }
-  }
+  ~PackedRows() { shutdown(); }
 
   PackedRows(const PackedRows&) = delete;
   PackedRows& operator=(const PackedRows&) = delete;
 
   size_t stride() const { return stride_; }
-  size_t storage_bytes() const { return resident_.size() + payload_.size() + sets_ * sizeof(Set); }
+  size_t storage_bytes() const { return resident_.size() + payload_.size() + sets_ * sizeof(Set) + slab_.bytes; }
   bool is_disk_backed() const { return resident_.empty(); }
   int cache_ways() const { return kWays; }
   size_t cache_sets() const { return sets_; }
@@ -266,9 +253,10 @@ class PackedRows {
   }
 
   // Starts or stops periodic 4 KiB aligned keep-alive reads during idle periods to prevent NVMe APST sleep.
-  // Guaranteed instant clean teardown on disable or destruction.
+  // Opt-in only; guaranteed instant clean teardown on disable or destruction.
   void set_keepalive(bool enabled, uint32_t interval_ms = 200) {
     if (!is_disk_backed()) return;
+    std::lock_guard<std::mutex> ctrl(keepalive_ctrl_mu_);
     std::thread to_join;
     {
       std::lock_guard<std::mutex> lk(keepalive_mu_);
@@ -293,7 +281,12 @@ class PackedRows {
 
     std::lock_guard<std::mutex> lk(keepalive_mu_);
     keepalive_active_ = true;
-    keepalive_thread_ = std::thread([this] { keepalive_loop(); });
+    try {
+      keepalive_thread_ = std::thread([this] { keepalive_loop(); });
+    } catch (...) {
+      keepalive_active_ = false;
+      throw;
+    }
   }
 
   // Submits a batch of row lookups asynchronously. `rows` is consumed synchronously before return;
@@ -523,13 +516,44 @@ class PackedRows {
     return false;
   }
 
+  void shutdown() noexcept {
+    set_keepalive(false);
+    if (!workers_.empty()) {
+      {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        stop_workers_ = true;
+      }
+      queue_cv_.notify_all();
+      for (auto& t : workers_) {
+        if (t.joinable()) t.join();
+      }
+      workers_.clear();
+      // Fail any unstarted batches cleanly so no waiter can stall.
+      std::deque<std::shared_ptr<BatchState>> leftover;
+      {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        leftover.swap(queue_);
+      }
+      for (auto& batch : leftover) {
+        std::lock_guard<std::mutex> lk(batch->mu);
+        if (!batch->failed.exchange(true, std::memory_order_acq_rel)) batch->error = "PLE: reader closed";
+        batch->done_pages.store(batch->pages.size(), std::memory_order_release);
+        batch->cv.notify_all();
+      }
+    }
+  }
+
   void insert(int32_t id, const uint8_t* src) {
     if (!sets_) return;
     const size_t index = size_t(id) % sets_;
     auto& set = cache_[index];
     std::lock_guard<std::mutex> guard(set.lock);
-    for (auto key : set.id)
-      if (key == id) return;
+    for (int i = 0; i < kWays; ++i) {
+      if (set.id[i] == id) {
+        set.used[i] = true;
+        return;
+      }
+    }
     while (set.used[set.hand]) {
       set.used[set.hand] = false;
       set.hand = (set.hand + 1) % kWays;
@@ -557,6 +581,7 @@ class PackedRows {
   bool stop_workers_ = false;
   std::vector<std::thread> workers_;
 
+  std::mutex keepalive_ctrl_mu_;
   std::mutex keepalive_mu_;
   std::condition_variable keepalive_cv_;
   bool keepalive_active_ = false;

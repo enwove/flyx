@@ -1984,7 +1984,6 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
           }
           if (!p.table) {
             p.store = std::make_shared<backends::PackedRows>(t, m->ple_placement, m->ple_hot_bytes, 0);
-            if (p.store->is_disk_backed() && t.nbytes >= (64ull << 20)) p.store->set_keepalive(true);
             m->host_bytes += p.store->storage_bytes();
           }
         }

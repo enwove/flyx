@@ -1039,6 +1039,8 @@ struct MRoPE {
   __host__ __device__ bool active() const { return sec[0] > 0 || sec[1] > 0 || sec[2] > 0; }
 };
 
+// Heuristic rows per double-buffered PLE staging slot: covers typical decode/speculative rounds in one
+// stage while amortizing prefill D2H/disk/H2D overhead without inflating per-session pinned staging RAM.
 constexpr int kPleStage = 64;
 struct PleWindow {
   float *win, *replay;

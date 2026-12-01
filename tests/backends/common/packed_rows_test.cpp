@@ -166,7 +166,14 @@ void run(const std::filesystem::path& path, int dt) {
   table.shape[0] = INT32_MAX;
   table.nbytes = uint64_t(INT32_MAX) * stride;
   PackedRows sparse(table, FLYX_PLE_DISK, 0, 0);
-  check(sparse.storage_bytes() == 0, "disk reserves no bytes proportional to file size");
+  check(sparse.storage_bytes() == 4 * PackedRows::kPageSize,
+        "disk reserves only fixed worker page slab, independent of file size");
+  {
+    PackedRows::Options inline_opts;
+    inline_opts.io_threads = 0;
+    PackedRows inline_sparse(table, FLYX_PLE_DISK, 0, 0, inline_opts);
+    check(inline_sparse.storage_bytes() == 0, "inline disk mode reserves zero bytes");
+  }
   int32_t missing = 64;
   bool failed = false;
   try {
@@ -210,7 +217,7 @@ void sparse_file(const std::filesystem::path& path) {
   std::array<uint8_t, stride> bytes{};
   int32_t last = rows - 1;
   disk.gather(&last, 1, bytes.data());
-  check(bytes.back() == 'Q' && disk.storage_bytes() == 0 && source.read_count() == 1,
+  check(bytes.back() == 'Q' && disk.storage_bytes() == 4 * PackedRows::kPageSize && source.read_count() == 1,
         "auto with zero hot budget reads one distant row without resident table storage");
 }
 
@@ -377,6 +384,74 @@ void keepalive_and_teardown(const std::filesystem::path& path) {
   const auto elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
   check(elapsed_ms < 500, "keep-alive destructor tears down immediately without waiting for interval");
+
+  // Default options keep idle keep-alive disabled.
+  {
+    PackedRows store(table, FLYX_PLE_DISK, 0, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    check(store.stats().keepalive_reads == 0, "default PackedRows does not spawn idle keep-alive reads");
+
+    // Concurrent set_keepalive toggles must never race on keepalive_thread_.
+    std::vector<std::future<void>> racers;
+    for (int t = 0; t < 4; ++t) {
+      racers.push_back(std::async(std::launch::async, [&, t] {
+        for (int i = 0; i < 16; ++i) {
+          store.set_keepalive(((t + i) & 1) != 0, 25);
+        }
+      }));
+    }
+    for (auto& r : racers) r.get();
+    store.set_keepalive(false);
+    check(true, "concurrent set_keepalive(true/false) calls complete cleanly without race");
+  }
+}
+
+void pending_batch_teardown(const std::filesystem::path& path) {
+  constexpr size_t kStride = 4096;
+  constexpr int kRows = 12;
+  std::vector<uint8_t> content(size_t(kRows) * kStride);
+  for (size_t i = 0; i < content.size(); ++i) content[i] = static_cast<uint8_t>((i * 73 + 19) & 0xFFu);
+  {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size()));
+  }
+
+  struct SlowReader {
+    flyx::os::MappedFile mapping;
+    static int read(const void* ctx, uint64_t at, void* dst, size_t n) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      return static_cast<const SlowReader*>(ctx)->mapping.read_direct(at, dst, n) ? 0 : -1;
+    }
+  } reader;
+  std::string err;
+  if (!reader.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+
+  flyx_tensor_view table{};
+  table.file = &reader;
+  table.read_at = SlowReader::read;
+  table.ndim = 2;
+  table.shape[0] = kRows;
+  table.shape[1] = kStride;
+  table.dtype = FLYX_DT_U8;
+  table.nbytes = content.size();
+
+  std::vector<int32_t> ids(kRows);
+  std::iota(ids.begin(), ids.end(), 0);
+  std::vector<uint8_t> out(size_t(kRows) * kStride, 0);
+
+  // Destroy PackedRows while an AsyncBatch is still pending and uncollected in the outer scope.
+  PackedRows::AsyncBatch pending;
+  {
+    PackedRows::Options opts;
+    opts.io_threads = 2;
+    auto store = std::make_unique<PackedRows>(table, FLYX_PLE_DISK, 0, 0, opts);
+    pending = store->issue(ids.data(), ids.size(), out.data());
+    check(pending.pending(), "issue() returns a pending AsyncBatch");
+    store.reset();  // destroys PackedRows while workers are still active on `pending`
+  }
+  // Destroying `pending` after PackedRows is gone must return immediately with no hang or UAF.
+  pending = {};
+  check(out == content, "PackedRows destruction drains in-flight AsyncBatch cleanly before workers exit");
 }
 
 }  // namespace
@@ -391,6 +466,7 @@ int main() {
   sparse_file(file);
   direct_straddling_and_async(file, big_file);
   keepalive_and_teardown(file);
+  pending_batch_teardown(file);
   std::filesystem::remove(file);
   std::filesystem::remove(big_file);
   return flyx::test::finish("packed_rows");

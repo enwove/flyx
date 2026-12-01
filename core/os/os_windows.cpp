@@ -159,6 +159,7 @@ bool DirectFile::open(const std::string& path, std::string* err) {
   if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) {
     set_err(err, path + ": cannot stat or empty");
     CloseHandle(h);
+    direct_ = false;
     return false;
   }
   size_ = static_cast<uint64_t>(sz.QuadPart);
@@ -281,6 +282,8 @@ bool DirectFile::read_pages_batch(const PageRead* reqs, size_t count, std::strin
     set_err(err, path_ + ": invalid direct batch arguments");
     return false;
   }
+  // Heuristic Win32 overlapped window: matches MAXIMUM_WAIT_OBJECTS and bounds per-thread EventPool handles
+  // while keeping NVMe queues saturated across batched 4 KiB page reads.
   static constexpr size_t kMaxInFlight = 64;
   thread_local EventPool pool;
   const size_t max_chunk = (size_t(1) << 30) / alignment_ * alignment_;
@@ -344,24 +347,40 @@ bool DirectFile::read_pages_batch(const PageRead* reqs, size_t count, std::strin
         first_err = path_ + ": " + (ok || code == ERROR_HANDLE_EOF ? "shorter than expected" : last_error(code));
         continue;
       }
-      const size_t done = static_cast<size_t>(got);
+      size_t done = static_cast<size_t>(got);
       const size_t want = wants[i];
-      if (done < want) {
+      auto* p = static_cast<uint8_t*>(r.dst);
+      while (done < want) {
         if (direct_ && (done % alignment_) != 0) {
           failed = true;
           first_err = path_ + ": short unaligned direct read";
-          continue;
+          break;
         }
-        auto* p = static_cast<uint8_t*>(r.dst);
-        std::string rem_err;
-        if (!read_pages(r.offset + done, p + done, r.bytes - done, nullptr, &rem_err)) {
+        const size_t left = want - done;
+        const size_t req_raw = direct_ ? ((left + alignment_ - 1) / alignment_) * alignment_ : left;
+        const size_t req = std::min(req_raw, max_chunk);
+        const uint64_t off = r.offset + done;
+        ResetEvent(pool.events[i]);
+        OVERLAPPED rem_ov{};
+        rem_ov.Offset = DWORD(off);
+        rem_ov.OffsetHigh = DWORD(off >> 32);
+        rem_ov.hEvent = pool.events[i];
+        DWORD rem_got = 0;
+        BOOL rem_ok = ReadFile(h, p + done, DWORD(req), nullptr, &rem_ov);
+        DWORD rem_code = rem_ok ? ERROR_SUCCESS : GetLastError();
+        if (rem_ok || rem_code == ERROR_IO_PENDING) {
+          rem_ok = GetOverlappedResult(h, &rem_ov, &rem_got, TRUE);
+          rem_code = rem_ok ? ERROR_SUCCESS : GetLastError();
+        }
+        if (!rem_ok || rem_got == 0) {
           failed = true;
-          first_err = std::move(rem_err);
-          continue;
+          first_err =
+              path_ + ": " + (rem_ok || rem_code == ERROR_HANDLE_EOF ? "shorter than expected" : last_error(rem_code));
+          break;
         }
-      } else if (want < r.bytes) {
-        std::memset(static_cast<uint8_t*>(r.dst) + want, 0, r.bytes - want);
+        done += static_cast<size_t>(rem_got);
       }
+      if (!failed && want < r.bytes) std::memset(p + want, 0, r.bytes - want);
     }
 
     if (failed) {
@@ -413,7 +432,7 @@ MappedFile::~MappedFile() {
 
 bool MappedFile::open(const std::string& path, std::string* err) {
   path_ = path;
-  HANDLE f = CreateFileW(wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+  HANDLE f = CreateFileW(wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (f == INVALID_HANDLE_VALUE) {
     *err = path + ": " + last_error();
@@ -474,8 +493,12 @@ bool MappedFile::read_direct(uint64_t offset, void* dst, size_t bytes) const {
 
 bool MappedFile::read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const {
   if (const DirectFile* df = ensure_direct()) return df->read_pages_batch(reqs, count);
+  if (count > 0 && !reqs) return false;
   for (size_t i = 0; i < count; ++i) {
-    if (!read_at(reqs[i].offset, reqs[i].dst, reqs[i].bytes)) return false;
+    if (!reqs[i].dst || reqs[i].bytes == 0 || reqs[i].offset >= size_) return false;
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(reqs[i].bytes, size_ - reqs[i].offset));
+    if (!read_at(reqs[i].offset, reqs[i].dst, want)) return false;
+    if (want < reqs[i].bytes) std::memset(static_cast<uint8_t*>(reqs[i].dst) + want, 0, reqs[i].bytes - want);
   }
   return true;
 }

@@ -1196,10 +1196,12 @@ struct flyx_seq {
     if (ready_ev) cudaEventDestroy(ready_ev);
     for (auto& ps : ple_stages) {
       for (auto& b : ps.bufs) {
+        b.pending = {};
         if (b.ready_ev) cudaEventDestroy(b.ready_ev);
         if (b.free_ev) cudaEventDestroy(b.free_ev);
       }
     }
+    ple_stages.clear();
     flyx::cuda::destroy_side(ple_side);
     for (void* p : allocs) cudaFree(p);
     for (void* p : host_allocs) cudaFreeHost(p);
@@ -1539,6 +1541,7 @@ struct ResState {
   const PleBlock* pass_ple = nullptr;  // first disk-backed PLE block in this pass for early prefetch
   bool ple_prefetched = false;       // this pass forked onto ple_side and must rejoin before leaving capture
   int ple_prefetched_state = -1;     // sconv state index of the prefetched PleBlock
+  int ple_prefetched_rows1 = 0;      // rows issued onto bufs[1] by ple_prefetch_begin (0 when R <= kPleStage)
 };
 
 struct Pass {

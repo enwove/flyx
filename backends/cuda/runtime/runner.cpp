@@ -244,10 +244,15 @@ void wait_round(flyx_seq* s, cudaEvent_t e) {
 void sync_stream(flyx_seq* s) {
   if (s->m->opt.wait == WaitMode::spin) {
     CK(cudaStreamSynchronize(s->st));
-    return;
+  } else {
+    CK(cudaEventRecord(s->idle_ev, s->st));
+    poll_event(s->idle_ev, 0);
   }
-  CK(cudaEventRecord(s->idle_ev, s->st));
-  poll_event(s->idle_ev, 0);
+  if (s->ple_side.st) {
+    CK(cudaStreamSynchronize(s->ple_side.st));
+    for (auto& ps : s->ple_stages)
+      for (auto& b : ps.bufs) b.pending = {};
+  }
 }
 
 // The session's stream does not wait for the legacy default stream, and a

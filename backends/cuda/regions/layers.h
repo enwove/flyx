@@ -93,6 +93,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused = false);
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused = false);
 void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);
 void ple_prefetch_begin(const Pass& ps, const PleBlock& b);
+void ple_prefetch_discard(const Pass& ps);
 void ple_layer(const Pass& ps, const PleBlock& b);
 void hc_layer(const Pass& ps, const HcBlock& hc);
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);

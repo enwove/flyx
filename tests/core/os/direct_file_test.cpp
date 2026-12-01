@@ -147,6 +147,11 @@ void test_main_file(const std::filesystem::path& path) {
   check(mf.open(path.string(), &err), "MappedFile opens same file: " + err);
 #ifdef _WIN32
   check(mf.direct_active(), "MappedFile activates DirectFile beside active Windows file mapping");
+  {
+    // FILE_SHARE_WRITE is not granted on MappedFile::open, so external writers cannot mutate a live mapping.
+    std::fstream writer(path, std::ios::binary | std::ios::in | std::ios::out);
+    check(!writer.is_open(), "Windows MappedFile rejects concurrent write open");
+  }
 #endif
   for (const auto& sp : spans) {
     std::vector<uint8_t> direct_buf(sp.len), buffered_buf(sp.len);
@@ -154,6 +159,24 @@ void test_main_file(const std::filesystem::path& path) {
     check(mf.read_at(sp.off, buffered_buf.data(), sp.len), "MappedFile::read_at succeeds");
     check(direct_buf == buffered_buf && std::memcmp(direct_buf.data(), mf.data() + sp.off, sp.len) == 0,
           "MappedFile::read_direct is bit-identical to buffered read_at and mmap");
+  }
+  {
+    auto* mf_batch = static_cast<uint8_t*>(DirectFile::alloc_aligned(3 * align, align));
+    check(mf_batch != nullptr, "MappedFile batch slab allocated");
+    std::memset(mf_batch, 0xDD, 3 * align);
+    const DirectFile::PageRead mf_reqs[3] = {
+        {0, mf_batch, align},
+        {5 * align, mf_batch + align, align},
+        {last_page_off, mf_batch + 2 * align, align},
+    };
+    check(mf.read_direct_batch(mf_reqs, 3), "MappedFile::read_direct_batch succeeds (interior + tail page)");
+    bool mf_batch_ok = std::memcmp(mf_batch, data.data(), align) == 0 &&
+                       std::memcmp(mf_batch + align, data.data() + 5 * align, align) == 0 &&
+                       std::memcmp(mf_batch + 2 * align, data.data() + last_page_off, tail_valid) == 0;
+    for (size_t i = tail_valid; i < align; ++i)
+      if (mf_batch[2 * align + i] != 0) mf_batch_ok = false;
+    check(mf_batch_ok, "MappedFile::read_direct_batch matches bytes and zero-fills tail page");
+    DirectFile::free_aligned(mf_batch);
   }
 
   // 7. Concurrent multithreaded reads (exercises thread_local bounce buffer and Win32 EventPool).
@@ -206,6 +229,55 @@ void test_subpage_file(const std::filesystem::path& path) {
   DirectFile::free_aligned(buf);
 }
 
+void test_failed_open_and_fallback(const std::filesystem::path& empty_path, const std::filesystem::path& fb_path,
+                                   const std::filesystem::path& fb_moved) {
+  // Empty and nonexistent files must fail cleanly with both is_open() and is_direct() false.
+  write_file(empty_path, {});
+  {
+    DirectFile df;
+    std::string err;
+    check(!df.open(empty_path.string(), &err), "DirectFile rejects empty file");
+    check(!df.is_open() && !df.is_direct(), "failed open on empty file clears direct_ flag");
+    check(!df.open((empty_path.string() + ".nonexistent"), &err), "DirectFile rejects missing file");
+    check(!df.is_open() && !df.is_direct(), "failed open on missing file clears direct_ flag");
+  }
+
+  // Fallback path for MappedFile::read_direct / read_direct_batch when DirectFile::open cannot reopen the path:
+  // rename the file after MappedFile opens it (permitted by FILE_SHARE_DELETE on Windows and POSIX rename).
+  constexpr size_t kAlign = DirectFile::kDefaultAlignment;
+  constexpr size_t kTail = 333;
+  constexpr size_t kSize = 2 * kAlign + kTail;
+  const auto data = make_pattern(kSize, 0x51A7F00Du);
+  write_file(fb_path, data);
+
+  std::string err;
+  MappedFile mf;
+  check(mf.open(fb_path.string(), &err), "MappedFile opens fallback test file: " + err);
+  std::error_code ec;
+  std::filesystem::rename(fb_path, fb_moved, ec);
+  check(!ec, "renaming open MappedFile succeeds so ensure_direct() exercises buffered fallback");
+  check(!mf.direct_active(), "MappedFile reports direct_active() == false when DirectFile reopen fails");
+
+  std::vector<uint8_t> single(kTail);
+  check(mf.read_direct(2 * kAlign, single.data(), kTail), "fallback MappedFile::read_direct reads tail bytes");
+  check(std::memcmp(single.data(), data.data() + 2 * kAlign, kTail) == 0, "fallback read_direct bytes match");
+
+  std::vector<uint8_t> batch_buf(2 * kAlign, 0xBB);
+  const DirectFile::PageRead reqs[2] = {
+      {0, batch_buf.data(), kAlign},
+      {2 * kAlign, batch_buf.data() + kAlign, kAlign},  // non-4K tail page
+  };
+  check(mf.read_direct_batch(reqs, 2), "fallback MappedFile::read_direct_batch handles non-4K tail page");
+  bool fb_ok = std::memcmp(batch_buf.data(), data.data(), kAlign) == 0 &&
+               std::memcmp(batch_buf.data() + kAlign, data.data() + 2 * kAlign, kTail) == 0;
+  for (size_t i = kTail; i < kAlign; ++i)
+    if (batch_buf[kAlign + i] != 0) fb_ok = false;
+  check(fb_ok, "fallback MappedFile::read_direct_batch clamps tail bytes and zero-fills past EOF");
+
+  const DirectFile::PageRead past_eof{3 * kAlign, batch_buf.data(), kAlign};
+  check(!mf.read_direct_batch(&past_eof, 1), "fallback MappedFile::read_direct_batch rejects past-EOF offset");
+}
+
 }  // namespace
 
 int main() {
@@ -213,9 +285,17 @@ int main() {
   const auto pid = std::to_string(flyx::os::process_id());
   const auto f1 = dir / ("flyx-direct-file-" + pid + ".bin");
   const auto f2 = dir / ("flyx-direct-subpage-" + pid + ".bin");
+  const auto f3 = dir / ("flyx-direct-empty-" + pid + ".bin");
+  const auto f4 = dir / ("flyx-direct-fb-" + pid + ".bin");
+  const auto f4_moved = dir / ("flyx-direct-fb-moved-" + pid + ".bin");
   test_main_file(f1);
   test_subpage_file(f2);
-  std::filesystem::remove(f1);
-  std::filesystem::remove(f2);
+  test_failed_open_and_fallback(f3, f4, f4_moved);
+  std::error_code ec;
+  std::filesystem::remove(f1, ec);
+  std::filesystem::remove(f2, ec);
+  std::filesystem::remove(f3, ec);
+  std::filesystem::remove(f4, ec);
+  std::filesystem::remove(f4_moved, ec);
   return flyx::test::finish("direct_file");
 }
